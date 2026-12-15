@@ -297,33 +297,27 @@ func (runner Runner) register(ctx context.Context) error {
 		}
 		select {
 		case err := <-done:
-			if err == nil || ctx.Err() != nil {
-				return err
-			}
-			switch account.CommandErrorCode(err) {
-			case "rate_limited":
-				return errors.New("too many attempts, please try again later")
-			case "account_service_unreachable":
-				return errors.New("could not reach the official relay service, please try again")
-			case "account_changed":
-				return errors.New("the account changed, run wind account status to check it")
-			case "account_denied":
-				return errors.New("this account was denied access to the official relay service")
-			case "account_storage_error":
-				return errors.New("local account file is unreadable or invalid; back it up, then repair or remove it and try again")
-			default:
-				return errors.New("could not create your account, please try again")
-			}
+			return err
 		case <-changed:
 		}
 	}
 }
 
+func requireAccount(snapshot account.Snapshot) error {
+	if snapshot.State == account.StorageError {
+		return localMessage(storageMessage(snapshot.StorageErr))
+	}
+	if snapshot.Account == "" {
+		return localMessage("account setup is still pending")
+	}
+	return nil
+}
+
 func (runner Runner) setPassword(ctx context.Context, username string, stdin bool) error {
 	// Bind the update to the current account before password entry can block.
 	snapshot, _ := runner.Service.Snapshot()
-	if snapshot.Account == "" {
-		return errors.New("account setup is still pending")
+	if err := requireAccount(snapshot); err != nil {
+		return err
 	}
 	password, err := runner.password(ctx, stdin)
 	if err != nil {
@@ -334,8 +328,8 @@ func (runner Runner) setPassword(ctx context.Context, username string, stdin boo
 
 func (runner Runner) revoke(ctx context.Context, credential [16]byte) error {
 	snapshot, _ := runner.Service.Snapshot()
-	if snapshot.Account == "" {
-		return errors.New("account setup is still pending")
+	if err := requireAccount(snapshot); err != nil {
+		return err
 	}
 	return runner.Service.RevokeCredential(ctx, snapshot.Account, credential)
 }
@@ -343,11 +337,11 @@ func (runner Runner) revoke(ctx context.Context, credential [16]byte) error {
 func (runner Runner) password(ctx context.Context, stdin bool) (string, error) {
 	if stdin {
 		if runner.Input == nil {
-			return "", errors.New("standard input is unavailable")
+			return "", localMessage("standard input is unavailable")
 		}
 		text, err := commandinput.ReadLine(ctx, bufio.NewReader(io.LimitReader(runner.Input, 258)))
 		if err != nil && !errors.Is(err, io.EOF) {
-			return "", err
+			return "", localMessage("could not read the password from standard input")
 		}
 		return strings.TrimRight(text, "\r\n"), nil
 	}
@@ -356,14 +350,17 @@ func (runner Runner) password(ctx context.Context, stdin bool) (string, error) {
 		return "", usageError{message: "Account: use --password-stdin when input is redirected"}
 	}
 	if runner.Output == nil {
-		return "", command.ErrOutputUnavailable
+		return "", localMessage(command.ErrOutputUnavailable.Error())
 	}
 	secret, err := commandinput.ReadTerminalPassword(ctx, input, func() error {
 		return runner.Output.WritePrompt(ctx, "Password:")
 	})
 	defer clear(secret)
 	if err != nil {
-		return "", err
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", localMessage(err.Error())
 	}
 	return string(secret), nil
 }
@@ -377,10 +374,10 @@ func (runner Runner) refresh(ctx context.Context) error {
 	case account.RefreshSucceeded:
 		return nil
 	case account.RefreshNeedsRegistration:
-		return errors.New(Describe(account.Snapshot{State: account.RegistrationRequired}))
+		return localMessage(Describe(account.Snapshot{State: account.RegistrationRequired}))
 	case account.RefreshNeedsEmail:
-		return errors.New(Describe(account.Snapshot{State: account.EmailRequired}))
+		return localMessage(Describe(account.Snapshot{State: account.EmailRequired}))
 	default:
-		return errors.New("account refresh did not complete")
+		return localMessage("account refresh did not complete")
 	}
 }

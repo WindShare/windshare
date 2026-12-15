@@ -142,7 +142,7 @@ func TestExplicitRegistrationPreservesDenialBeforeCredentialRecovery(t *testing.
 		return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: "account_blocked"}), nil
 	})
 	service := testService(t, config)
-	if err := service.Register(t.Context()); CommandErrorCode(err) != "account_denied" {
+	if err := service.Register(t.Context()); CommandErrorCode(err) != FailureAccountBlocked {
 		t.Fatal(err)
 	}
 	current, err := service.load(t.Context())

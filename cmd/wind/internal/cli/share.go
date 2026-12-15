@@ -80,10 +80,8 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 			case account.RegistrationRequired, account.EmailRequired:
 				detail = accountcommand.Describe(snapshot)
 			case account.StorageError:
-				if snapshot.Reason != "" {
-					a.writeCompleteLine("Account: %s", snapshot.Reason)
-				}
-				runtime.StageCommandFailure(ExitFailure, engine.Failure{Code: engine.FailureAccountStorageError})
+				detail = accountcommand.Describe(snapshot) + " Alternatively, " + humanoutput.ConfigureRelaysGuidance + "."
+				runtime.StageCommandFailureWithOverride(ExitFailure, engine.Failure{Code: engine.FailureAccountStorageError}, detail)
 				return ExitFailure
 			}
 		}
@@ -113,6 +111,10 @@ func (a *App) startupAuthorizationDetail(authorization *engine.ShareAuthorizatio
 	}
 	snapshot, _ := accounts.Snapshot()
 	if snapshot.State == account.Denied && snapshot.Reason != "" {
+		// The share renderer already sanitizes operator-defined policy reasons.
+		if account.DenialCode(snapshot.Reason) == account.FailureDenied {
+			return "Official-service access denied: " + snapshot.Reason
+		}
 		return accountcommand.Describe(snapshot)
 	}
 	if failure.Code != engine.FailureRelayAnonymousDisallowed {

@@ -24,26 +24,40 @@ func (service *Service) ReloadSelection(ctx context.Context) error {
 func (service *Service) load(ctx context.Context) (Record, error) {
 	record, err := service.config.Store.Load(ctx)
 	if err != nil {
+		return Record{}, storeFailure(errReadState, err)
+	}
+	if err := service.validateStoredRecord(record); err != nil {
 		return Record{}, err
 	}
-	issuer := base64.RawURLEncoding.EncodeToString(service.config.Root[:])
-	if record.Issuer != "" && record.Issuer != issuer {
-		return Record{}, fmt.Errorf("%w: account store belongs to another issuer", ErrInvalidState)
-	}
-	if record.Certificate != "" {
-		service.mu.Lock()
-		verified := service.verifiedCertificate == record.Certificate
-		service.mu.Unlock()
-		if !verified {
-			if _, err := serviceauthority.VerifyGeneration(record.Certificate, service.config.Root); err != nil {
-				return Record{}, fmt.Errorf("%w: %w", ErrInvalidState, err)
-			}
-			service.mu.Lock()
-			service.verifiedCertificate = record.Certificate
-			service.mu.Unlock()
-		}
-	}
 	return record, nil
+}
+
+// Setup reads the store inside an update. It must enforce the same trust
+// checks as a read before adopting or changing the existing identity.
+func (service *Service) validateStoredRecord(record Record) error {
+	if record.Issuer != "" && record.Issuer != service.issuer() {
+		return errIssuerMismatch
+	}
+	if record.Certificate == "" {
+		return nil
+	}
+	service.mu.Lock()
+	verified := service.verifiedCertificate == record.Certificate
+	service.mu.Unlock()
+	if verified {
+		return nil
+	}
+	if _, err := serviceauthority.VerifyGeneration(record.Certificate, service.config.Root); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidState, err)
+	}
+	service.mu.Lock()
+	service.verifiedCertificate = record.Certificate
+	service.mu.Unlock()
+	return nil
+}
+
+func (service *Service) issuer() string {
+	return base64.RawURLEncoding.EncodeToString(service.config.Root[:])
 }
 
 // syncSelection publishes the stored identity and binds any waiting shares to
@@ -89,13 +103,27 @@ func (service *Service) syncSelection(ctx context.Context, read func(context.Con
 	return service.record, nil
 }
 
+// A rejected edit (for example a concurrent account switch) is not a failed
+// write. Preserve the callback's error identity even with an injected Store.
+func (service *Service) updateRecord(ctx context.Context, apply func(Record) (Record, error)) (Record, error) {
+	var rejected bool
+	record, err := service.config.Store.Update(ctx, func(current Record) (Record, error) {
+		next, err := apply(current)
+		rejected = err != nil
+		return next, err
+	})
+	if err != nil && !rejected {
+		return Record{}, storeFailure(errSaveState, err)
+	}
+	return record, err
+}
+
 func (service *Service) initialize(ctx context.Context) (Record, error) {
-	return service.config.Store.Update(ctx, func(record Record) (Record, error) {
-		issuer := base64.RawURLEncoding.EncodeToString(service.config.Root[:])
-		if record.Issuer != "" && record.Issuer != issuer {
-			return Record{}, fmt.Errorf("%w: %w", ErrInvalidState, serviceauthority.ErrSignature)
+	return service.updateRecord(ctx, func(record Record) (Record, error) {
+		if err := service.validateStoredRecord(record); err != nil {
+			return Record{}, err
 		}
-		record.Issuer = issuer
+		record.Issuer = service.issuer()
 		if record.Credential == nil && record.SetupSecret == "" {
 			var secret [32]byte
 			if _, err := rand.Read(secret[:]); err != nil {
@@ -189,7 +217,7 @@ func (service *Service) verifySession(previous Record, response session, login b
 		return Record{}, serviceauthority.Generation{}, err
 	}
 	record := Record{
-		Issuer:      base64.RawURLEncoding.EncodeToString(service.config.Root[:]),
+		Issuer:      service.issuer(),
 		Credential:  &Credential{Account: response.Account, ID: response.Credential, Secret: secret, Username: response.Username},
 		Certificate: response.Certificate,
 		Ticket:      response.Ticket,
@@ -215,7 +243,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 		service.mu.Unlock()
 	}
 	var denied Record
-	record, err := service.config.Store.Update(ctx, func(current Record) (Record, error) {
+	record, err := service.updateRecord(ctx, func(current Record) (Record, error) {
 		if !sameIdentity(current, previous) {
 			return Record{}, ErrSuperseded
 		}
@@ -281,12 +309,12 @@ func (service *Service) recordDenial(ctx context.Context, record Record, reason 
 		service.mu.Lock()
 		service.rememberDenialLocked(record, reason)
 		service.mu.Unlock()
-		return err
+		return storeFailure(errSaveState, err)
 	}
 	defer func() { <-service.local }()
 	service.mu.Lock()
 	service.rememberDenialLocked(record, reason)
 	service.mu.Unlock()
-	_, err := service.config.Store.Update(ctx, update)
+	_, err := service.updateRecord(ctx, update)
 	return err
 }

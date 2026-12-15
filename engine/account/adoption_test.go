@@ -174,7 +174,7 @@ func TestRefreshOnceReportsDenialWithCachedSetupChallenge(t *testing.T) {
 		return nil, nil
 	})
 	service := testService(t, config)
-	if outcome, err := service.RefreshOnce(t.Context()); outcome != "" || err == nil || CommandErrorCode(err) != "account_denied" {
+	if outcome, err := service.RefreshOnce(t.Context()); outcome != "" || err == nil || CommandErrorCode(err) != FailureAccountBlocked {
 		t.Fatalf("known denial returned a setup outcome: %s, %v", outcome, err)
 	}
 }
@@ -292,7 +292,7 @@ func TestRequestIssuanceDenialSerializesWithLocalGate(t *testing.T) {
 		}
 
 		<-service.local
-		if err := <-done; CommandErrorCode(err) != "account_denied" {
+		if err := <-done; CommandErrorCode(err) != FailureCredentialRevoked {
 			t.Fatalf("expected denial fault, got %v", err)
 		}
 		stored, err := service.load(t.Context())
@@ -321,7 +321,7 @@ func TestLateRefreshDoesNotOverwriteNewerDenial(t *testing.T) {
 			name:   "concurrent account block",
 			reason: denialAccountBlocked,
 			deny: func(t *testing.T, cli *Service, _ Snapshot, _ session) {
-				if _, err := cli.RefreshOnce(t.Context()); CommandErrorCode(err) != "account_denied" {
+				if _, err := cli.RefreshOnce(t.Context()); CommandErrorCode(err) != FailureAccountBlocked {
 					t.Fatalf("cli block refresh: %v", err)
 				}
 			},
@@ -379,8 +379,8 @@ func TestLateRefreshDoesNotOverwriteNewerDenial(t *testing.T) {
 			tc.deny(t, cli, active, issued)
 			close(release)
 
-			if refreshErr := <-done; CommandErrorCode(refreshErr) != "account_denied" {
-				t.Fatalf("late refresh error = %v (%s), want account_denied", refreshErr, CommandErrorCode(refreshErr))
+			if refreshErr := <-done; CommandErrorCode(refreshErr) != DenialCode(tc.reason) {
+				t.Fatalf("late refresh error = %v (%s), want %s", refreshErr, CommandErrorCode(refreshErr), DenialCode(tc.reason))
 			}
 			stored, err := config.Store.Load(t.Context())
 			if err != nil || stored.Denial != tc.reason {
@@ -442,7 +442,7 @@ func TestAccountUnblockStillRecoversWhileRevokedCredentialRequiresNewLogin(t *te
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.RefreshOnce(t.Context()); CommandErrorCode(err) != "account_denied" {
+	if _, err := service.RefreshOnce(t.Context()); CommandErrorCode(err) != FailureCredentialRevoked {
 		t.Fatalf("revoked refresh = %v, want account_denied", err)
 	}
 	if stored, err := config.Store.Load(t.Context()); err != nil || stored.Denial != denialCredentialRevoked {

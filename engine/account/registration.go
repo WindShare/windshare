@@ -113,7 +113,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 	}
 	// A changed policy or source can invalidate completed work. Let the user retry
 	// against the newly saved challenge instead of repeatedly consuming their CPU.
-	return errors.New("account setup changed, try creating the account again")
+	return errSetupChanged
 }
 
 // A successful issuance and a new challenge are distinct outcomes for both callers.
@@ -175,7 +175,8 @@ func (service *Service) emitRegistrationFailed(challengeID string, err error) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
-	fields := diagnostics.Fields{"error": diagnostics.Text(err.Error())}
+	fields := diagnostics.Fields{}
+	commandFailureFields(fields, err)
 	if challengeID != "" {
 		fields["challenge_id"] = diagnostics.Text(challengeID)
 	}

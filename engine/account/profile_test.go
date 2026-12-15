@@ -130,7 +130,7 @@ func TestPasswordEditRejectsAnAccountSwitchBeforeSending(t *testing.T) {
 	if err := service.SetPassword(t.Context(), current.Account, "bad user", "new-password"); CommandErrorCode(err) != "invalid_account_input" || calls != 0 {
 		t.Fatalf("invalid username should fail locally: err = %v, calls = %d", err, calls)
 	}
-	if err := service.Login(t.Context(), "new-login", strings.Repeat("a", serviceauthority.PasswordMaxBytes+1)); CommandErrorCode(err) != "invalid_credentials" || calls != 0 {
+	if err := service.Login(t.Context(), "new-login", strings.Repeat("a", serviceauthority.PasswordMaxBytes+1)); CommandErrorCode(err) != FailureInvalidLogin || calls != 0 {
 		t.Fatalf("oversized login password should fail locally: err = %v, calls = %d", err, calls)
 	}
 	if err := service.SetPassword(t.Context(), current.Account, "  New-Login ", "new-password"); err != nil {

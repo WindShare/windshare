@@ -62,6 +62,17 @@ const fn should_show_account_notice(
     }
 }
 
+pub(super) fn denial_text(reason: &str) -> Option<Text> {
+    match reason {
+        "account_blocked" => Some(Text::AccountBlocked),
+        "credentials" | "invalid_device_credential" => Some(Text::AccountCredentialInvalid),
+        "credential_revoked" => Some(Text::AccountCredentialRevoked),
+        "unknown_account" => Some(Text::AccountUnknown),
+        "credential_owner" => Some(Text::AccountCredentialOwner),
+        _ => None,
+    }
+}
+
 pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
     let value = &view.status;
     if value.state == AccountState::StorageError
@@ -77,7 +88,7 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
         AccountState::Refreshing => Text::AccountRefreshing,
         AccountState::TemporarilyUnavailable => Text::AccountUnavailable,
         AccountState::StorageError => Text::AccountStorageError,
-        AccountState::Denied => Text::AccountDenied,
+        AccountState::Denied => denial_text(&value.reason).unwrap_or(Text::AccountDenied),
         AccountState::Ready => match value.allowance {
             Allowance::PrioritySpent => Text::AccountPrioritySpent,
             Allowance::Spent => Text::AccountSpent,

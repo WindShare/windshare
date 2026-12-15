@@ -297,7 +297,7 @@ func (service *Service) RefreshOnce(ctx context.Context) (RefreshOutcome, error)
 		fields := diagnostics.Fields{"outcome": diagnostics.Text(string(outcome))}
 		credentialFields(fields, record.Credential)
 		if err != nil {
-			fields["error"] = diagnostics.Text(err.Error())
+			commandFailureFields(fields, err)
 		}
 		service.emitDiagnostic("account_refresh_attempt_completed", fields)
 	}
@@ -377,7 +377,7 @@ func (service *Service) updateProof(ctx context.Context, previous Record, update
 		return err
 	}
 	defer func() { <-service.local }()
-	record, err := service.config.Store.Update(ctx, func(current Record) (Record, error) {
+	record, err := service.updateRecord(ctx, func(current Record) (Record, error) {
 		if !sameIdentity(current, previous) {
 			return Record{}, ErrSuperseded
 		}

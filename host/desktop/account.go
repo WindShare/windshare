@@ -163,7 +163,7 @@ func (a *Application) syncAccountLocked() <-chan struct{} {
 	if status.State == account.StorageError && status.StorageErr != nil {
 		// Project only genuine sharing-configuration errors (such as empty
 		// WINDSHARE_CONFIG_FILE), never local .account.json storage PathErrors.
-		view.ConfigFailure = configFailure("account_storage_error", status.StorageErr)
+		view.ConfigFailure = configFailure(string(account.FailureStorage), status.StorageErr)
 	}
 	view.Account.StorageErr = nil
 	a.accountView = &view
@@ -285,12 +285,15 @@ func (a *Application) accountCommand(request Request) error {
 		a.syncAccountLocked()
 		result := &AccountOperation{ID: request.OperationID, State: "succeeded"}
 		if err != nil {
-			result.State, result.Error = "failed", failure(account.CommandErrorCode(err), err)
+			result.State, result.Error = "failed", failure(string(account.CommandErrorCode(err)), err)
 		}
 		a.accountView.Operation = result
 		fields := map[string]string{"operation_id": request.OperationID, "action": input.Action, "state": result.State}
 		if result.Error != nil {
 			fields["error_code"] = result.Error.Code
+			if storage, ok := account.DescribeStorageFailure(err); ok {
+				fields["storage_kind"] = string(storage.Kind)
+			}
 		}
 		a.deps.log("host.account_completed", fields)
 		a.resumeOfficialAuthorizationLocked(err == nil && refreshesOfficialAuthorization(input.Action))

@@ -239,7 +239,6 @@ func TestAccountRevokeAcceptsLeadingDashCredentialIDs(t *testing.T) {
 }
 
 func TestAccountRefreshUsesAttemptResult(t *testing.T) {
-	denied := errors.New("account_blocked")
 	for _, scenario := range []struct {
 		name    string
 		outcome account.RefreshOutcome
@@ -248,7 +247,7 @@ func TestAccountRefreshUsesAttemptResult(t *testing.T) {
 		hint    string
 	}{
 		{name: "refreshed", outcome: account.RefreshSucceeded, code: command.ExitOK},
-		{name: "denied", err: denied, code: command.ExitFailure, hint: denied.Error()},
+		{name: "selection changed", err: account.ErrSuperseded, code: command.ExitFailure, hint: "wind account status"},
 		{name: "timed out", err: context.DeadlineExceeded, code: command.ExitFailure},
 		{name: "register", outcome: account.RefreshNeedsRegistration, code: command.ExitFailure, hint: "wind account register"},
 		{name: "verify email", outcome: account.RefreshNeedsEmail, code: command.ExitFailure, hint: "wind account verify"},
@@ -352,15 +351,15 @@ func TestAccountStatusAndErrors(t *testing.T) {
 	}
 	output.Reset()
 	storageService := &commandService{
-		value:   account.Snapshot{State: account.StorageError, Reason: account.ErrInvalidState.Error()},
+		value:   account.Snapshot{State: account.StorageError, StorageErr: account.ErrInvalidState},
 		failure: account.ErrInvalidState,
 	}
 	storageRunner := Runner{Service: storageService, Output: output}
-	if code := storageRunner.Run(context.Background(), []string{"status"}); code != command.ExitOK || !strings.Contains(output.String(), "Local account file needs repair") {
+	if code := storageRunner.Run(context.Background(), []string{"status"}); code != command.ExitOK || !strings.Contains(output.String(), "account file") {
 		t.Fatalf("storage status returned %d output=%q", code, output.String())
 	}
 	output.Reset()
-	if code := storageRunner.Run(context.Background(), []string{"register"}); code != command.ExitFailure || !strings.Contains(output.String(), "local account file is unreadable or invalid") {
+	if code := storageRunner.Run(context.Background(), []string{"register"}); code != command.ExitFailure || !strings.Contains(output.String(), "account file") {
 		t.Fatalf("storage register returned %d output=%q", code, output.String())
 	}
 }

@@ -6,6 +6,42 @@ use crate::localization::{Text, language};
 use gpui::{App, Context, Div, Entity, Role, Window, prelude::*, px};
 use windshare_ui::{Button, ButtonStyle, Icon, Input, Theme, Tone, column, row};
 
+fn account_failure_text(code: &str, page: AccountPage) -> Text {
+    if let Some(denial) = super::notice::denial_text(code) {
+        return denial;
+    }
+    match code {
+        "invalid_login_credentials" => Text::InvalidCredentials,
+        "email_registration_disabled" => Text::EmailRegistrationDisabled,
+        "email_required" => Text::AccountEmailNeeded,
+        "already_registered" => Text::AccountAlreadyRegistered,
+        "account_setup_changed" | "account_setup_expired" => Text::AccountSetupChanged,
+        "account_service_response" => Text::AccountResponseInvalid,
+        "username_taken" => Text::UsernameTaken,
+        "email_taken" => Text::EmailTaken,
+        "invalid_nickname" => Text::InvalidNickname,
+        "nickname_cooldown" => Text::NicknameInterval,
+        "invalid_email" => Text::InvalidEmail,
+        "unsupported_email" => Text::UnsupportedEmail,
+        "email_delivery_unavailable" => Text::EmailDeliveryUnavailable,
+        "account_denied" => Text::AccountDenied,
+        "email_code_incorrect" => Text::EmailCodeIncorrect,
+        "email_code_rejected" => Text::EmailCodeRejected,
+        "rate_limited" => Text::AccountRateLimited,
+        "invalid_account_input" => Text::InvalidAccountInput,
+        "account_service_unreachable" | "account_timeout" => Text::AccountUnavailable,
+        "account_storage_error" => Text::AccountStorageError,
+        _ if matches!(
+            page,
+            AccountPage::Registration | AccountPage::Email(EmailPurpose::Registration, _)
+        ) =>
+        {
+            Text::AccountRegistrationFailed
+        }
+        _ => Text::AccountOperationFailed,
+    }
+}
+
 pub(super) fn account_feedback_banner(
     feedback: Option<&Result<Text, AccountFormError>>,
     page: AccountPage,
@@ -23,35 +59,12 @@ pub(super) fn account_feedback_banner(
             if error.config_failure.is_some() {
                 (locale.failure_message(error), Tone::Rose)
             } else {
-                let text = match error.code.as_str() {
-                    "invalid_credentials" => Some(Text::InvalidCredentials),
-                    "username_taken" => Some(Text::UsernameTaken),
-                    "email_taken" => Some(Text::EmailTaken),
-                    "invalid_nickname" => Some(Text::InvalidNickname),
-                    "nickname_cooldown" => Some(Text::NicknameInterval),
-                    "invalid_email" => Some(Text::InvalidEmail),
-                    "unsupported_email" => Some(Text::UnsupportedEmail),
-                    "email_delivery_unavailable" => Some(Text::EmailDeliveryUnavailable),
-                    "account_denied" => Some(Text::AccountDenied),
-                    "email_code_incorrect" => Some(Text::EmailCodeIncorrect),
-                    "email_code_rejected" => Some(Text::EmailCodeRejected),
-                    "rate_limited" => Some(Text::AccountRateLimited),
-                    "invalid_account_input" => Some(Text::InvalidAccountInput),
-                    "account_service_unreachable" => Some(Text::AccountUnavailable),
-                    "account_storage_error" => Some(Text::AccountStorageError),
-                    _ if matches!(
-                        page,
-                        AccountPage::Registration
-                            | AccountPage::Email(EmailPurpose::Registration, _)
-                    ) =>
-                    {
-                        Some(Text::AccountRegistrationFailed)
-                    }
-                    _ => None,
-                };
-                let text =
-                    text.map_or_else(|| error.message.clone(), |key| locale.text(key).to_owned());
-                (text, Tone::Rose)
+                (
+                    locale
+                        .text(account_failure_text(&error.code, page))
+                        .to_owned(),
+                    Tone::Rose,
+                )
             }
         }
     };

@@ -191,7 +191,7 @@ func (service *Service) emitRetainedCredentialBackoff(credential *Credential, de
 	fields := diagnostics.Fields{"retry_in_ms": diagnostics.Millis(delay)}
 	credentialFields(fields, credential)
 	if err != nil {
-		fields["error"] = diagnostics.Text(err.Error())
+		commandFailureFields(fields, err)
 	}
 	service.emitDiagnostic("account_retained_credential_refresh_backoff", fields)
 }
@@ -230,7 +230,7 @@ func (service *Service) persistRetained(ctx context.Context, previous, record Re
 	var supersededReason string
 	// Every live publication shares the issuer's rollback barrier, while the
 	// selected login remains independent from credentials retained by old shares.
-	_, err := service.config.Store.Update(ctx, func(selected Record) (Record, error) {
+	_, err := service.updateRecord(ctx, func(selected Record) (Record, error) {
 		if err := service.checkGeneration(selected.Certificate, generation); err != nil {
 			return Record{}, err
 		}

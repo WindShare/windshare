@@ -4,16 +4,49 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/windshare/windshare/core/serviceauthority"
 )
+
+// The HTTP status is part of the wire contract. Only recognized pairs can
+// trigger recovery actions or change the local account state.
+var authorityFaults = map[string]struct {
+	status int
+	code   FailureCode
+}{
+	"invalid":                    {http.StatusBadRequest, FailureInvalidInput},
+	"invalid_nickname":           {http.StatusBadRequest, FailureInvalidNickname},
+	"invalid_email":              {http.StatusBadRequest, FailureInvalidEmail},
+	"unsupported_email":          {http.StatusBadRequest, FailureUnsupportedEmail},
+	"email_code_rejected":        {http.StatusBadRequest, FailureEmailCodeRejected},
+	"denied":                     {http.StatusForbidden, FailureDenied},
+	"verification":               {http.StatusPreconditionRequired, FailureServiceResponse},
+	"rate_limited":               {http.StatusTooManyRequests, FailureRateLimited},
+	"nickname_cooldown":          {http.StatusTooManyRequests, FailureNicknameCooldown},
+	"email_delivery_unavailable": {http.StatusServiceUnavailable, FailureEmailDeliveryUnavailable},
+}
+
+// Keep the original cause available to errors.As, while snapshots and logs
+// that stringify a request failure get no host, proxy or URL.
+type requestFailure struct{ cause error }
+
+func (failure *requestFailure) Unwrap() error { return failure.cause }
+func (failure *requestFailure) Error() string {
+	if issue := DescribeConnectionIssue(failure.cause); issue != "" {
+		return "account request failed: " + string(issue)
+	}
+	return "account request failed"
+}
+
+// HTTPStatusError keeps the status useful without including response bodies or URLs.
+type HTTPStatusError int
+
+func (status HTTPStatusError) Error() string { return fmt.Sprintf("authority HTTP %d", status) }
 
 func (service *Service) call(ctx context.Context, route, bearer string, input, output any) error {
 	return service.callWithTimeout(ctx, route, bearer, input, output, RequestTimeout)
@@ -37,30 +70,27 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	}
 	response, err := service.config.Client.Do(request)
 	if err != nil {
-		return err
+		return &requestFailure{cause: err}
 	}
 	defer response.Body.Close()
 	data, err = io.ReadAll(io.LimitReader(response.Body, serviceauthority.MaximumResponseBytes+1))
-	if err != nil || len(data) > serviceauthority.MaximumResponseBytes {
-		return errors.Join(serviceauthority.ErrFormat, err)
+	if err != nil {
+		return &requestFailure{cause: err}
+	}
+	if len(data) > serviceauthority.MaximumResponseBytes {
+		return serviceauthority.ErrFormat
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		var failure fault
 		if json.Unmarshal(data, &failure) == nil {
-			switch {
-			case response.StatusCode == http.StatusBadRequest && slices.Contains([]string{"invalid", "invalid_nickname", "invalid_email", "unsupported_email", "email_code_rejected"}, failure.Kind):
-				return &failure
-			case failure.Kind == "denied" && response.StatusCode == http.StatusForbidden:
-				return &failure
-			case failure.Kind == "verification" && response.StatusCode == http.StatusPreconditionRequired:
-				return &failure
-			case (failure.Kind == "rate_limited" || failure.Kind == "nickname_cooldown") && response.StatusCode == http.StatusTooManyRequests:
-				return &failure
-			case failure.Kind == "email_delivery_unavailable" && response.StatusCode == http.StatusServiceUnavailable:
+			if spec, known := authorityFaults[failure.Kind]; known && spec.status == response.StatusCode {
 				return &failure
 			}
 		}
-		return fmt.Errorf("authority HTTP %d", response.StatusCode)
+		return HTTPStatusError(response.StatusCode)
 	}
-	return json.Unmarshal(data, output)
+	if err := json.Unmarshal(data, output); err != nil {
+		return fmt.Errorf("%w: %w", serviceauthority.ErrFormat, err)
+	}
+	return nil
 }

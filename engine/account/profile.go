@@ -69,7 +69,7 @@ func (service *Service) RequestProfileEmail(ctx context.Context, accountID, addr
 			return err
 		}
 		if pending.Address == "" || !service.validEmailChallenge(pending.Challenge) {
-			return errors.New("invalid email challenge")
+			return errInvalidRegistrationChallenge
 		}
 		return service.saveProfileEdit(ctx, record, func(current *Record) {
 			current.PendingEmail = pending
@@ -123,7 +123,7 @@ func (service *Service) saveProfileEdit(ctx context.Context, previous Record, ap
 		return err
 	}
 	defer func() { <-service.local }()
-	record, err := service.config.Store.Update(ctx, func(current Record) (Record, error) {
+	record, err := service.updateRecord(ctx, func(current Record) (Record, error) {
 		if !sameIdentity(current, previous) {
 			return Record{}, ErrSuperseded
 		}

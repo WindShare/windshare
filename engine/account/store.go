@@ -20,10 +20,12 @@ var (
 	// ErrUnreadableState reports a local account file that cannot be read due
 	// to filesystem permissions or an unexpected file type.
 	ErrUnreadableState = errors.New("account state unreadable")
+	errWriteDenied     = errors.New("account state update denied")
+	errIssuerMismatch  = fmt.Errorf("%w: account store belongs to another issuer", ErrInvalidState)
 )
 
 func isLocalStoreError(err error) bool {
-	return errors.Is(err, ErrInvalidState) || errors.Is(err, ErrUnreadableState)
+	return errors.Is(err, ErrInvalidState) || errors.Is(err, ErrUnreadableState) || errors.Is(err, errWriteDenied)
 }
 
 type FileStore struct{ Path string }
@@ -43,11 +45,11 @@ func (store FileStore) Load(ctx context.Context) (Record, error) {
 		return Record{}, nil
 	}
 	if err != nil {
-		return Record{}, err
+		return Record{}, storeFailure(errReadState, err)
 	}
 	var record Record
 	if json.Unmarshal(data, &record) != nil {
-		return Record{}, ErrInvalidState
+		return Record{}, &os.PathError{Op: "decode", Path: store.Path, Err: ErrInvalidState}
 	}
 	return record, nil
 }
@@ -58,13 +60,9 @@ func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, e
 		return result, fmt.Errorf("%w: account storage path is empty", ErrInvalidState)
 	}
 	err := statefile.WithLock(ctx, store.Path, func() error {
-		var previous Record
-		data, err := readRecord(store.Path)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		previous, err := store.Load(ctx)
+		if err != nil {
 			return err
-		}
-		if err == nil && json.Unmarshal(data, &previous) != nil {
-			return ErrInvalidState
 		}
 		result, err = apply(cloneRecord(previous))
 		if err != nil {
@@ -73,14 +71,14 @@ func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, e
 		if reflect.DeepEqual(previous, result) {
 			return nil
 		}
-		data, err = json.Marshal(result)
+		data, err := json.Marshal(result)
 		if err != nil {
 			return err
 		}
 		return statefile.Write(ctx, store.Path, data)
 	})
 	if errors.Is(err, os.ErrPermission) && !isLocalStoreError(err) {
-		return result, fmt.Errorf("%w: %w", ErrUnreadableState, err)
+		return result, fmt.Errorf("%w: %w", errWriteDenied, err)
 	}
 	return result, err
 }
@@ -88,10 +86,7 @@ func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, e
 func readRecord(path string) ([]byte, error) {
 	file, err := statefile.OpenRegular(path)
 	if err != nil {
-		if errors.Is(err, statefile.ErrNotRegularFile) {
-			return nil, fmt.Errorf("%w: account state must be a regular file", ErrUnreadableState)
-		}
-		if errors.Is(err, os.ErrPermission) {
+		if errors.Is(err, statefile.ErrNotRegularFile) || errors.Is(err, os.ErrPermission) {
 			return nil, fmt.Errorf("%w: %w", ErrUnreadableState, err)
 		}
 		return nil, err
@@ -106,7 +101,7 @@ func readRecord(path string) ([]byte, error) {
 		return nil, err
 	}
 	if len(data) > maximumRecordBytes {
-		return nil, fmt.Errorf("%w: account state too large", ErrInvalidState)
+		return nil, &os.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: account state too large", ErrInvalidState)}
 	}
 	return data, nil
 }

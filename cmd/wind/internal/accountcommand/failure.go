@@ -1,112 +1,129 @@
 package accountcommand
 
 import (
-	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
-	"io/fs"
-	"net"
-	"os"
-	"syscall"
+	"fmt"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
-	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/engine/account"
 )
 
-// failureMessages mirrors the desktop account dialog's recovery wording for the
-// stable account.CommandErrorCode values, so both clients tell the user which
-// input to correct instead of exposing authority protocol or transport details.
-// Codes absent here ("account_operation_failed") carry no recoverable meaning.
-// invalid_nickname and nickname_cooldown are deliberately omitted: the CLI has
-// no nickname command, so it can never return them. The service URL and the raw
-// transport error are never printed because they can embed proxy credentials.
-var failureMessages = map[string]string{
-	"invalid_credentials":         "Check your username and password and try again.",
-	"username_taken":              "This username is taken. Choose another.",
-	"email_taken":                 "This email address is already linked to another account.",
-	"email_registration_disabled": "Registering with an email address is currently disabled.",
-	"invalid_email":               "Enter a valid email address.",
-	"unsupported_email":           "This email domain is unsupported. Try another provider.",
-	"email_delivery_unavailable":  "The verification email could not be sent. Try again later.",
-	"email_code_incorrect":        "The code is incorrect. Check it and try again.",
-	"email_code_rejected":         "The code is invalid or has expired. Run " + command.Name + " account email <address> to request a new one.",
-	"rate_limited":                "Too many attempts. Try again later.",
-	"invalid_account_input":       "Check the details you entered and try again.",
-	"account_denied":              "The account service denied this request.",
-	"account_changed":             "The active account changed. Run wind account status to check it.",
-	"account_service_unreachable": "Could not reach the account service. Check your network or proxy settings and try again.",
-	"account_storage_error":       "Local account file cannot be read or is invalid. Back it up, then repair or remove it and retry.",
+// Only the CLI can opt a local diagnostic (such as a terminal failure) into
+// verbatim output. Unknown service errors can contain URLs or proxy credentials.
+type localMessage string
+
+func (message localMessage) Error() string { return string(message) }
+
+const (
+	requestCode  = "Run " + command.Name + " account email <address> to request a new code."
+	loginAgain   = "If you have a username, sign in again with " + command.Name + " account login <username>."
+	checkAccount = "Run " + command.Name + " account status to check the active account."
+)
+
+var failureMessages = map[account.FailureCode]string{
+	account.FailureInvalidLogin:              "Check your username and password and try again.",
+	account.FailureInvalidDeviceCredential:   "This device's credential is invalid. " + loginAgain,
+	account.FailureCredentialRevoked:         "This device's credential was revoked. " + loginAgain,
+	account.FailureAccountBlocked:            "This account is blocked from using the official relay.",
+	account.FailureUnknownAccount:            "The service does not recognize this account. " + checkAccount,
+	account.FailureCredentialOwner:           "That credential belongs to another account. " + checkAccount,
+	account.FailureUsernameTaken:             "This username is taken. Choose another.",
+	account.FailureEmailTaken:                "This email address is already linked to another account.",
+	account.FailureEmailRegistrationDisabled: "Email registration is currently disabled.",
+	account.FailureInvalidEmail:              "Enter a valid email address.",
+	account.FailureUnsupportedEmail:          "This email domain is unsupported. Try another provider.",
+	account.FailureEmailDeliveryUnavailable:  "The verification email could not be sent. Try again later.",
+	account.FailureEmailCodeIncorrect:        "The code is incorrect. Check it and try again.",
+	account.FailureEmailCodeRejected:         "The code is invalid or has expired. " + requestCode,
+	account.FailureEmailRequired:             requestCode,
+	account.FailureAlreadyRegistered:         "This account is already registered. " + checkAccount,
+	account.FailureSetupChanged:              "Account setup changed. Run " + command.Name + " account register again.",
+	account.FailureSetupExpired:              "Account setup expired. Run " + command.Name + " account register again.",
+	account.FailureRateLimited:               "Too many attempts. Try again later.",
+	account.FailureInvalidInput:              "Check the details you entered and try again.",
+	account.FailureDenied:                    "The account service denied this request.",
+	account.FailureAccountChanged:            "The active account changed. " + checkAccount,
+	account.FailureTimeout:                   "The account operation timed out. Try again.",
+	account.FailureOperation:                 "The account operation failed. Try again later.",
 }
 
-// failureMessage keeps locally authored messages (for example "account setup is
-// still pending") verbatim and replaces only errors the account service
-// classifies, whose raw text would otherwise leak "account authority: denied
-// credentials" or a Go transport error carrying the service URL.
 func failureMessage(err error) string {
+	if message, ok := errors.AsType[localMessage](err); ok {
+		return message.Error()
+	}
 	code := account.CommandErrorCode(err)
-	message, ok := failureMessages[code]
-	if !ok {
-		return err.Error()
-	}
 	switch code {
-	case "account_service_unreachable":
-		if reason := unreachableReason(err); reason != "" {
-			message += " (" + reason + ")"
+	case account.FailureStorage:
+		return storageMessage(err)
+	case account.FailureUnreachable:
+		return connectionMessage(account.DescribeConnectionIssue(err))
+	case account.FailureServiceResponse:
+		if status, ok := errors.AsType[account.HTTPStatusError](err); ok {
+			return fmt.Sprintf("The account service returned HTTP %d. Try again later.", status)
 		}
-	case "account_storage_error":
-		message = storageMessage(err, message)
+		return "The account service returned an invalid response. Try again later."
+	}
+
+	message := failureMessages[code]
+	if message == "" {
+		message = failureMessages[account.FailureOperation]
+	}
+	// An explicit refusal is still authoritative if updating the shared file fails.
+	if storage, ok := account.DescribeStorageFailure(err); ok {
+		message += " " + describeStorage(storage)
+	} else if code != account.FailureAccountChanged && errors.Is(err, account.ErrSuperseded) {
+		message += " " + failureMessages[account.FailureAccountChanged]
 	}
 	return message
 }
 
-// storageMessage never suggests deleting a file whose contents may be the only
-// copy of the credentials, and names a file only when the error carries its path.
-func storageMessage(err error, fallback string) string {
-	message := fallback
-	switch {
-	case errors.Is(err, serviceauthority.ErrSignature):
-		message = "Local account file failed signature or issuer verification. Back it up and check that it belongs to this service; removing it discards its credentials."
-	case errors.Is(err, os.ErrPermission):
-		message = "Local account file cannot be read (permission denied). Check its permissions and retry."
+func storageMessage(err error) string {
+	storage, _ := account.DescribeStorageFailure(err)
+	return describeStorage(storage)
+}
+
+func describeStorage(storage account.StorageFailure) string {
+	var message string
+	switch storage.Kind {
+	case account.StorageIssuerMismatch:
+		message = "The local account file belongs to another service. Keep the file and check your service configuration."
+	case account.StorageSignature:
+		message = "The local account file failed signature verification. Keep a backup and check the service configuration."
+	case account.StorageWrongType:
+		message = "Check the local account file path. It must point to a regular file."
+	case account.StorageInvalid:
+		message = "The local account file is invalid. Back it up before repairing it or restoring a known good copy."
+	case account.StorageReadDenied:
+		message = "Permission denied reading the local account file. Check its read permissions."
+	case account.StorageWriteDenied:
+		message = "Permission denied saving account changes. Check write permissions on the file and its directory."
+	case account.StorageFull:
+		message = "Could not save account changes. Free some disk space and retry."
+	case account.StorageWriteFailed:
+		message = "Could not save account changes. Check the local account file and its directory."
+	default:
+		message = "Could not read the local account file. Check the path and permissions."
 	}
-	// Only a filesystem error carries a path we can trust; invalid-content
-	// errors do not name the file, so none is guessed.
-	if pathError, found := errors.AsType[*fs.PathError](err); found && pathError.Path != "" {
-		message += " File: " + pathError.Path
+	if storage.Path != "" {
+		message += " Path: " + terminalcanvas.EscapeText(storage.Path)
 	}
 	return message
 }
 
-// unreachableReason names the kind of transport failure from the error's type
-// alone. The text is fixed so the service URL, host, proxy address and any
-// credentials embedded in them can never reach the output; an unrecognized
-// failure yields no reason.
-func unreachableReason(err error) string {
-	if opError, ok := errors.AsType[*net.OpError](err); ok && opError.Op == "proxyconnect" {
-		return "proxy error"
+func connectionMessage(issue account.ConnectionIssue) string {
+	switch issue {
+	case account.ConnectionProxy:
+		return "Could not connect through the proxy. Check your proxy settings."
+	case account.ConnectionDNS:
+		return "DNS lookup failed for the account service. Check your network and DNS settings."
+	case account.ConnectionTLS:
+		return "Could not verify the account service's TLS certificate. Check your system clock and network settings."
+	case account.ConnectionTimeout:
+		return "The account service request timed out. Check your connection and retry."
+	case account.ConnectionRefused:
+		return "The connection to the account service was refused. Check your network or proxy settings."
+	default:
+		return "Could not reach the account service. Check your network or proxy settings and try again."
 	}
-	if _, ok := errors.AsType[*net.DNSError](err); ok {
-		return "DNS lookup failed"
-	}
-	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
-		return "TLS certificate error"
-	}
-	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
-		return "TLS certificate error"
-	}
-	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
-		return "TLS certificate error"
-	}
-	if _, ok := errors.AsType[x509.HostnameError](err); ok {
-		return "TLS certificate error"
-	}
-	if timeout, ok := errors.AsType[net.Error](err); (ok && timeout.Timeout()) || errors.Is(err, context.DeadlineExceeded) {
-		return "timed out"
-	}
-	if errno, ok := errors.AsType[syscall.Errno](err); ok && (errno == syscall.ECONNREFUSED || uintptr(errno) == 10061) { // 10061 is Windows WSAECONNREFUSED
-		return "connection refused"
-	}
-	return ""
 }

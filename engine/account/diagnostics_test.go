@@ -3,9 +3,10 @@ package account
 import (
 	"bytes"
 	"encoding/base64"
-	"errors"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -128,7 +129,7 @@ func TestAccountDiagnosticsCaptureRegistrationFallbackAndStorageErrorWithoutSlog
 		case 1:
 			return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: challenge}), nil
 		case 2:
-			return nil, errors.New("network lost")
+			return nil, &url.Error{Op: "Post", URL: "https://private-host.invalid", Err: &net.DNSError{Name: "private-host.invalid"}}
 		default:
 			return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "unavailable", Reason: "busy"}), nil
 		}
@@ -169,6 +170,12 @@ func TestAccountDiagnosticsCaptureRegistrationFallbackAndStorageErrorWithoutSlog
 	seen := map[string]bool{}
 	for _, record := range drainDiagnostics(stream) {
 		seen[record.Name()] = true
+		if record.Name() == "account_registration_failed" {
+			payload := record.Payload()
+			if payload.Get("error_code").Text() != string(FailureUnreachable) || payload.Get("connection_issue").Text() != string(ConnectionDNS) || strings.Contains(payload.Text(), "private-host.invalid") {
+				t.Fatalf("registration failure diagnostic = %s", payload.Text())
+			}
+		}
 	}
 	for _, want := range []string{
 		"account_registration_challenge_received",

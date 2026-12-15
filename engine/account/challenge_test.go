@@ -66,7 +66,7 @@ func TestFreshChallengesSurviveLocalClockBehindAuthority(t *testing.T) {
 		t.Fatalf("email challenge was not saved: %+v", proof)
 	}
 	expiresAt.Store(uint64(config.Now().Unix()) + 60*60)
-	if err := service.RequestEmail(t.Context(), "person@example.com"); err == nil || err.Error() != "invalid email challenge" {
+	if err := service.RequestEmail(t.Context(), "person@example.com"); !errors.Is(err, errInvalidRegistrationChallenge) {
 		t.Fatalf("challenge lifetime beyond the authority's: %v", err)
 	}
 }
@@ -153,7 +153,7 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 		prompt   func(Challenge) Challenge
 		replyLag time.Duration
 		want     error
-		wantCode string
+		wantCode FailureCode
 		pending  bool
 	}{
 		{
@@ -175,14 +175,14 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 				delivered.ID = "other"
 				return delivered
 			},
-			want: errInvalidRegistrationChallenge, wantCode: "account_operation_failed", pending: true,
+			want: errInvalidRegistrationChallenge, wantCode: FailureServiceResponse, pending: true,
 		},
 		{
 			name: "changed expiry on the same ID", prompt: func(delivered Challenge) Challenge {
 				delivered.ExpiresAt++
 				return delivered
 			},
-			want: errInvalidRegistrationChallenge, wantCode: "account_operation_failed", pending: true,
+			want: errInvalidRegistrationChallenge, wantCode: FailureServiceResponse, pending: true,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -279,17 +279,17 @@ func TestChallengeExpiryBoundaries(t *testing.T) {
 				})
 				service := testService(t, config)
 				var err error
-				want := "invalid account challenge"
+
 				if path == "registration" {
 					_, err = service.RefreshOnce(t.Context())
 				} else {
-					err, want = service.RequestEmail(t.Context(), "person@example.com"), "invalid email challenge"
+					err = service.RequestEmail(t.Context(), "person@example.com")
 				}
 				if test.accept && err != nil {
 					t.Fatalf("%s rejected expiry offset %d: %v", path, test.offset, err)
 				}
-				if !test.accept && (err == nil || err.Error() != want) {
-					t.Fatalf("%s expiry offset %d: got %v, want %q", path, test.offset, err, want)
+				if !test.accept && !errors.Is(err, errInvalidRegistrationChallenge) {
+					t.Fatalf("%s expiry offset %d: got %v, want invalid challenge", path, test.offset, err)
 				}
 			}
 		})

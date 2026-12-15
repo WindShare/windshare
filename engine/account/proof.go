@@ -69,7 +69,7 @@ func (service *Service) solve(ctx context.Context, challenge Challenge) (string,
 				return "", err
 			}
 			if uint64(service.config.Now().Unix()) >= challenge.ExpiresAt {
-				return "", errors.New("account setup expired, please try again")
+				return "", errSetupExpired
 			}
 			if time.Since(progress) >= proofProgressInterval {
 				service.setRegistrationProgress(estimatedRegistrationPermille(nonce, challenge.Bits))

@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"net/url"
+	"fmt"
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
@@ -17,79 +17,6 @@ var (
 	errEmailCodeIncorrect = errors.New("verification code is incorrect; check it and try again")
 )
 
-// Command error codes are the stable values CommandErrorCode returns. They are
-// exported as a list (CommandErrorCodes) so clients can check that they handle
-// every code without re-reading this file.
-const (
-	codeEmailCodeIncorrect     = "email_code_incorrect"
-	codeEmailCodeRejected      = "email_code_rejected"
-	codeAccountChanged         = "account_changed"
-	codeAccountStorageError    = "account_storage_error"
-	codeInvalidCredentials     = "invalid_credentials"
-	codeUsernameTaken          = "username_taken"
-	codeEmailTaken             = "email_taken"
-	codeEmailRegistrationOff   = "email_registration_disabled"
-	codeAccountDenied          = "account_denied"
-	codeInvalidAccountInput    = "invalid_account_input"
-	codeRateLimited            = "rate_limited"
-	codeInvalidNickname        = "invalid_nickname"
-	codeNicknameCooldown       = "nickname_cooldown"
-	codeInvalidEmail           = "invalid_email"
-	codeUnsupportedEmail       = "unsupported_email"
-	codeEmailDeliveryUnavail   = "email_delivery_unavailable"
-	codeAccountServiceUnreach  = "account_service_unreachable"
-	codeAccountOperationFailed = "account_operation_failed"
-)
-
-// CommandErrorCodes lists every value CommandErrorCode can return.
-func CommandErrorCodes() []string {
-	return []string{
-		codeEmailCodeIncorrect, codeEmailCodeRejected, codeAccountChanged, codeAccountStorageError,
-		codeInvalidCredentials, codeUsernameTaken, codeEmailTaken, codeEmailRegistrationOff,
-		codeAccountDenied, codeInvalidAccountInput, codeRateLimited, codeInvalidNickname,
-		codeNicknameCooldown, codeInvalidEmail, codeUnsupportedEmail, codeEmailDeliveryUnavail,
-		codeAccountServiceUnreach, codeAccountOperationFailed,
-	}
-}
-
-// CommandErrorCode lets interactive clients localize a recovery action without parsing authority messages.
-func CommandErrorCode(err error) string {
-	switch {
-	case errors.Is(err, errEmailCodeIncorrect):
-		return codeEmailCodeIncorrect
-	case errors.Is(err, errEmailCodeRejected):
-		return codeEmailCodeRejected
-	case errors.Is(err, ErrSuperseded):
-		return codeAccountChanged
-	case isLocalStoreError(err):
-		return codeAccountStorageError
-	}
-	if remote, ok := errors.AsType[*fault](err); ok {
-		switch remote.Kind {
-		case "denied":
-			switch remote.Reason {
-			case "credentials":
-				return codeInvalidCredentials
-			case "username_taken":
-				return codeUsernameTaken
-			case "email_taken":
-				return codeEmailTaken
-			case "email_registration_disabled":
-				return codeEmailRegistrationOff
-			}
-			return codeAccountDenied
-		case "invalid":
-			return codeInvalidAccountInput
-		case codeRateLimited, codeInvalidNickname, codeNicknameCooldown, codeInvalidEmail, codeUnsupportedEmail, codeEmailCodeRejected, codeEmailDeliveryUnavail:
-			return remote.Kind
-		}
-	}
-	if _, ok := errors.AsType[*url.Error](err); ok {
-		return codeAccountServiceUnreach
-	}
-	return codeAccountOperationFailed
-}
-
 func (service *Service) Login(ctx context.Context, username, password string) error {
 	if service == nil {
 		return ErrNotConfigured
@@ -99,7 +26,7 @@ func (service *Service) Login(ctx context.Context, username, password string) er
 		return &fault{Kind: "invalid"}
 	}
 	if !serviceauthority.ValidLoginPassword(password) {
-		return &fault{Kind: "denied", Reason: "credentials"}
+		return errInvalidLogin
 	}
 	if err := service.lockOperation(ctx); err != nil {
 		return err
@@ -118,6 +45,10 @@ func (service *Service) Login(ctx context.Context, username, password string) er
 		Username         string `json:"username"`
 		PasswordVerifier string `json:"password_verifier"`
 	}{canonical, verifier}, &result); err != nil {
+		// Only login authenticates a password. The other endpoints use the saved device credential.
+		if remote, ok := errors.AsType[*fault](err); ok && remote.Kind == "denied" && remote.Reason == denialCredentials {
+			return fmt.Errorf("%w: %w", errInvalidLogin, err)
+		}
 		return err
 	}
 	return service.install(ctx, previous, result, true)
@@ -177,7 +108,7 @@ func (service *Service) RequestEmail(ctx context.Context, email string) error {
 		return err
 	}
 	if previous.Credential != nil {
-		return errors.New("account is already registered")
+		return errAlreadyRegistered
 	}
 	var challenge Challenge
 	if err := service.callWithTimeout(ctx, "/v1/accounts/email", "", struct {
@@ -187,7 +118,7 @@ func (service *Service) RequestEmail(ctx context.Context, email string) error {
 		return err
 	}
 	if !service.validEmailChallenge(challenge) {
-		return errors.New("invalid email challenge")
+		return errInvalidRegistrationChallenge
 	}
 	// Issuing the email replaces the authority's previous challenge.
 	if err := service.updateProof(ctx, previous, func(*Proof) (*Proof, error) {
@@ -213,10 +144,10 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) error {
 		return err
 	}
 	if previous.Proof == nil || previous.Proof.Challenge.Mode != "email" || previous.Proof.Challenge.ID == "" {
-		return errors.New("request a verification email first")
+		return errEmailRequired
 	}
 	if len(code) == 0 || len(code) > 128 {
-		return errors.New("invalid verification code")
+		return errInvalidCode
 	}
 	// The setup secret makes retries idempotent, so the submitted email code
 	// can stay in memory while we wait for the authority's decision.
@@ -240,7 +171,7 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) error {
 		}
 		return errEmailCodeRejected
 	}
-	return errors.New("registration requirements changed; retry account setup")
+	return errSetupChanged
 }
 
 func (service *Service) RevokeCredential(ctx context.Context, accountID string, credential [16]byte) error {
