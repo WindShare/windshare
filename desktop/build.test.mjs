@@ -69,15 +69,27 @@ test('the desktop and Windows installer require their own binaries even with all
   const bootstrap = compilerArtifact('desktop', 'windshare-bootstrap', 'bin', '/debug/windshare-bootstrap.exe');
   const probe = compilerArtifact('desktop', 'windshare-probe', 'bin', '/debug/windshare-probe.exe');
   const renderer = compilerArtifact('shell', 'package_assets', 'example', '/custom/examples/package_assets.exe');
-  const shared = [hostArtifact, hostBuild(hostDirectory), probe];
+  const dll = '/custom/examples/windshare_runtime.dll';
+  const runtime = {
+    ...compilerArtifact('desktop', 'windshare_runtime', 'example', null),
+    filenames: [dll + '.lib', dll + '.exp', dll], fresh: true,
+  };
+  const shared = [hostArtifact, hostBuild(hostDirectory), probe, runtime];
   const messages = [...shared, app, bootstrap, { ...renderer, fresh: true }];
   assert.equal(desktopArtifacts(messages).executable, app.executable);
   const installer = windowsInstallerArtifacts(messages);
   assert.equal(installer.executable, bootstrap.executable);
   assert.equal(installer.probe, probe.executable);
   assert.equal(installer.assetRenderer, renderer.executable);
+  assert.equal(installer.runtime, dll);
   assert.equal(installer.library, join(hostDirectory, 'windshare_host.dll'));
 
+  assert.throws(() => windowsInstallerArtifacts([
+    hostArtifact, hostBuild(hostDirectory), bootstrap, probe, renderer,
+    { ...runtime, profile: { test: true } },
+    { ...runtime, filenames: [dll + '.lib'] },
+    { ...compilerArtifact('desktop', 'windshare_desktop', 'cdylib', null), filenames: ['/stale/runtime.dll'] },
+  ]), /desktop runtime/u);
   assert.throws(() => windowsInstallerArtifacts([
     ...shared, bootstrap,
     compilerArtifact('other', 'package_assets', 'bin', '/wrong/package_assets.exe'),

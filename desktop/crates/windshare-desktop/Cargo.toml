@@ -20,6 +20,14 @@ name = "windshare-probe"
 path = "src/probe.rs"
 required-features = ["windows-installer"]
 
+# Cargo only allows one [lib]. A feature-gated library example links the
+# installer DLL against that same rlib without building it for ordinary runs.
+[[example]]
+name = "windshare_runtime"
+path = "src/windows_runtime.rs"
+crate-type = ["cdylib"]
+required-features = ["windows-installer"]
+
 [[test]]
 name = "windows_dispatch_tests"
 required-features = ["windows-installer"]
