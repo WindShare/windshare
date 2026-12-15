@@ -13,13 +13,9 @@ COMPOSITE_TARGETS := ci ci-parallel ci-full browser-weekly $(CI_PARALLEL_LANES)
 PORTABLE_TARGETS := rust desktop-check
 PLATFORM_TARGETS := $(filter-out $(COMPOSITE_TARGETS) $(PORTABLE_TARGETS),$(PUBLIC_TARGETS) $(INTERNAL_TARGETS))
 
-# rustup run fails when stable is missing instead of installing it during a gate.
-# Bound Cargo workers because two other CI lanes can be active at the same time.
-RUST_CARGO := rustup run stable cargo
-RUST_WORKSPACE := relay-rust
+# Bound Cargo workers because two other local CI lanes can be active at once.
 RUST_BUILD_JOBS := 2
-RUST_COVERAGE_MIN := 60
-RUST_COVERAGE_PACKAGE_MIN := 50
+include scripts/ci/rust/gates.mk
 
 ifeq ($(OS),Windows_NT)
 RUN_PLATFORM_GATE = pwsh -NoLogo -NoProfile -NonInteractive -File scripts/ci/windows/$@.ps1
@@ -62,53 +58,6 @@ browser-weekly: browser browser-weekly-supplement
 	@echo "browser-weekly: all gates passed"
 
 check: rust desktop-check
-
-# Cargo owns its bounded workers; MSYS Make's jobserver handles cannot be used by
-# native Windows Cargo. Keep scheduler state out of this leaf gate on all hosts
-# without GNU Make 3.82+ `private` syntax so stock macOS Make 3.81 works too.
-rust: export MAKEFLAGS :=
-rust: export MFLAGS :=
-rust: export CARGO_MAKEFLAGS :=
-rust:
-	@echo "== rust =="
-	cd $(RUST_WORKSPACE) && $(RUST_CARGO) fmt --all -- --check
-	cd $(RUST_WORKSPACE) && $(RUST_CARGO) clippy --workspace --all-targets --locked --jobs $(RUST_BUILD_JOBS) -- -D warnings
-	node --test scripts/ci/rust/*.test.mjs
-	node scripts/ci/rust/check-coverage.mjs "$(RUST_WORKSPACE)" $(RUST_COVERAGE_MIN) $(RUST_COVERAGE_PACKAGE_MIN) $(RUST_BUILD_JOBS)
-	cd $(RUST_WORKSPACE) && $(RUST_CARGO) test --workspace --doc --locked --jobs $(RUST_BUILD_JOBS)
-	cd $(RUST_WORKSPACE) && $(RUST_CARGO) clippy -p windshare-relay-cloudflare -p windshare-network-authority --target wasm32-unknown-unknown --locked --jobs $(RUST_BUILD_JOBS) -- -D warnings
-	cd $(RUST_WORKSPACE) && $(RUST_CARGO) build -p windshare-relay-core -p windshare-relay-cloudflare -p windshare-network-authority --target wasm32-unknown-unknown --locked --jobs $(RUST_BUILD_JOBS)
-	@echo "== rust: PASS =="
-
-# Native UI dependencies have their own workspace and CI cache. Staging uses
-# Cargo artifact messages because intermediate directory layouts are private.
-DESKTOP_BUILD = $(RUST_CARGO) build --manifest-path desktop/Cargo.toml --locked --jobs $(RUST_BUILD_JOBS) $(DESKTOP_CARGO_ARGS)
-.PHONY: desktop desktop-preview desktop-package
-
-desktop-package: export CARGO_BUILD_JOBS := $(RUST_BUILD_JOBS)
-desktop-package:
-	node desktop/package.mjs release $(RUST_CARGO)
-
-desktop:
-	node desktop/build.mjs $(DESKTOP_BUILD) -- $(DESKTOP_ARGS)
-
-desktop-preview:
-	node desktop/build.mjs $(DESKTOP_BUILD) -- --preview $(DESKTOP_ARGS)
-
-ifeq ($(OS),Windows_NT)
-# Dispatch tests exercise the bootstrap with a missing runtime. Enabling the
-# entire installer would also make cargo test link the runtime DLL.
-desktop-check: DESKTOP_TEST_FEATURES := --features windshare-desktop/windows-bootstrap
-endif
-desktop-check: export MAKEFLAGS :=
-desktop-check: export MFLAGS :=
-desktop-check: export CARGO_MAKEFLAGS :=
-desktop-check:
-	$(RUST_CARGO) fmt --manifest-path desktop/Cargo.toml --all -- --check
-	$(RUST_CARGO) clippy --manifest-path desktop/Cargo.toml --workspace --all-targets --all-features --locked --jobs $(RUST_BUILD_JOBS) -- -D warnings
-	$(RUST_CARGO) test --manifest-path desktop/Cargo.toml --workspace --locked --jobs $(RUST_BUILD_JOBS) $(DESKTOP_TEST_FEATURES)
-	node --test "desktop/*.test.mjs" "desktop/install/**/*.test.mjs"
-	node desktop/build.mjs $(DESKTOP_BUILD)
 
 $(PLATFORM_TARGETS):
 	$(RUN_PLATFORM_GATE)

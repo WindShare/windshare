@@ -370,9 +370,7 @@ async function packageDesktop(plan) {
       deb = await buildDebPackage({
         staging,
         outputDir: outDir,
-        id: linux.plan.identity,
-        filename: linux.debFilename,
-        requireShlibDeps: linux.plan.requireShlibDeps,
+        plan: linux.plan,
       });
       debSha256 = await checksums.record(deb);
     }

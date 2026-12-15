@@ -375,12 +375,12 @@ jobs:
           IMAGE_TAR: ${{ runner.temp }}/linux-desktop-build-image.tar
         run: rm -f -- "$IMAGE_TAR"
       - name: Check desktop formatting, Clippy, tests, and native Linux build
-        run: bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check
+        run: bash scripts/ci/linux/desktop/run-in-container.sh make -j2 -f scripts/ci/rust/gates.mk desktop-check
       - name: Package Linux development .deb and .tar.gz
         env:
           # Keep WINDSHARE_INSTALL_CHANNEL unset (matching make desktop-check) so Cargo reuses compiled artifacts.
           WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-linux-amd64
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: default
         run: bash scripts/ci/linux/desktop/run-in-container.sh node desktop/package.mjs debug rustup run stable cargo
       - name: Smoke-test packaged Linux desktop .deb and .tar.gz
         run: >-
@@ -410,8 +410,8 @@ jobs:
       - uses: ./.github/actions/setup-windows-desktop
         with:
           save-rust-cache: 'true'
-      - name: Check desktop formatting, Clippy, and native build
-        run: make desktop-check
+      - name: Check desktop formatting, Clippy, tests, and native build
+        run: make -j2 -f scripts/ci/rust/gates.mk desktop-check
 
   desktop-windows-recovery:
     name: Windows installer recovery
@@ -522,15 +522,30 @@ jobs:
           workspaces: desktop -> target
           cache-bin: false
           cmd-format: rustup run stable {0}
-      - name: Check desktop formatting, Clippy, and native build
-        run: make desktop-check
+      - name: Check desktop formatting, Clippy, tests, and native build
+        run: make -j2 -f scripts/ci/rust/gates.mk desktop-check
       - name: Package and verify macOS .app bundle
+        env:
+          CARGO_BUILD_JOBS: default
         run: node desktop/package.mjs debug
-      - name: Verify drag-and-drop installation from a macOS disk image
+      - name: Build the macOS disk image and test the profiling CLI
+        shell: bash
         run: |
           set -euo pipefail
-          node desktop/install/macos/dmg.mjs debug dist/desktop "$RUNNER_TEMP/desktop-dmg" unnotarized
-          bash scripts/ci/macos/smoke-dmg.sh "$RUNNER_TEMP/desktop-dmg" arm64 dev unnotarized
+          # The DMG reads only the completed archive. Cargo can now replace
+          # the debug executable without profiling the app we distribute.
+          node desktop/install/macos/dmg.mjs debug dist/desktop "$RUNNER_TEMP/desktop-dmg" unnotarized &
+          image_pid=$!
+          cli_status=0
+          image_status=0
+          rustup run stable cargo test --locked --manifest-path desktop/Cargo.toml \
+            -p windshare-desktop --features motion-profile --test motion_profile_tests || cli_status=$?
+          wait "$image_pid" || image_status=$?
+          echo "event=macos_fixtures_finished cli_status=$cli_status image_status=$image_status"
+          (( cli_status == 0 && image_status == 0 ))
+          cp desktop/target/debug/windshare "$RUNNER_TEMP/profiling-cli"
+      - name: Verify drag-and-drop installation from a macOS disk image
+        run: bash scripts/ci/macos/smoke-dmg.sh "$RUNNER_TEMP/desktop-dmg" arm64 dev unnotarized
       - name: Verify extracted macOS archive, Launch Services contract, and installer lifecycle
         shell: bash
         run: |
@@ -602,7 +617,7 @@ jobs:
           test ! -e "$persisted_uninstall"
           "$lsregister" -f "$app_bundle"
           swift scripts/ci/macos/verify-launch-services.swift "$app_bundle"
-          bash scripts/ci/macos/verify-cli.sh "$work_dir"
+          bash scripts/ci/macos/verify-cli.sh "$work_dir" "$RUNNER_TEMP/profiling-cli"
           "$lsregister" -u "$app_bundle"
       - uses: actions/upload-artifact@v7
         with:

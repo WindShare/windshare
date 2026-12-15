@@ -1,6 +1,10 @@
 import { resolvePackagingReleaseContext } from '../plan-validation.mjs';
 import { linuxIdentity } from './entries.mjs';
 
+// Keep dpkg's distribution codec. Level 6 avoids Ubuntu's slow high-ratio
+// Zstandard default on disposable debug packages and is also valid for XZ.
+const DEBUG_DEB_COMPRESSION_LEVEL = 6;
+
 function artifactBaseName(releaseVersion, channel, profile, identity) {
   const arch = identity.debArchitecture;
   if (releaseVersion) {
@@ -54,6 +58,7 @@ export function resolveLinuxPackagingPlan({
     explicitVersion: explicitVersion !== null,
     plannedArchiveFilename: `${base}.tar.gz`,
     plannedDebFilename: `${base}.deb`,
+    debCompressionLevel: channel === 'development' && profile === 'debug' ? DEBUG_DEB_COMPRESSION_LEVEL : null,
     requireDeb: stampedRelease,
     requireShlibDeps: stampedRelease,
   };

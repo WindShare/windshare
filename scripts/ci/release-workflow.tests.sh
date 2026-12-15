@@ -134,7 +134,10 @@ case "$mac_completion" in
   *MACOS_CERTIFICATE_*|*'notary-release.mjs submit'*|*'dmg.mjs release'*)
     fail 'macOS completion must never sign or resubmit the image' ;;
 esac
+# A profiling build replaces the Cargo executable. The distributable archive must already be sealed.
+assert_job_precedes "$ci" desktop-macos 'node desktop/package.mjs debug' '--features motion-profile'
 assert_job_precedes "$ci" desktop-macos 'node desktop/install/macos/dmg.mjs debug' 'bash scripts/ci/macos/smoke-dmg.sh'
+assert_job_precedes "$ci" desktop-macos 'bash scripts/ci/macos/smoke-dmg.sh' 'bash scripts/ci/macos/verify-cli.sh'
 assert_job_precedes "$workflow" publish 'stage_macos_dmgs' '> SHA256SUMS'
 bash scripts/ci/macos/dmg-assets.tests.sh
 assert_contains "$workflow" 'runner: macos-15'
@@ -191,7 +194,10 @@ assert_job_precedes "$ci" desktop-windows-package \
   'name: windshare-desktop-windows'
 assert_contains "$ci" 'linux-desktop-build-image-v1-'
 assert_contains "$ci" "if: always() && steps.linux-desktop-image-cache.outcome == 'success' && steps.linux-desktop-image-cache.outputs.cache-hit != 'true'"
-assert_contains "$ci" 'bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check'
+desktop_check='make -j2 -f scripts/ci/rust/gates.mk desktop-check'
+linux_desktop_check="bash scripts/ci/linux/desktop/run-in-container.sh $desktop_check"
+assert_job_precedes "$ci" desktop-windows 'setup-windows-desktop' "$desktop_check"
+assert_job_precedes "$ci" desktop-macos "$desktop_check" 'node desktop/package.mjs debug'
 assert_contains "$ci" 'bash scripts/ci/linux/desktop/smoke-installer.sh'
 assert_contains "$ci" '--deb-images ubuntu:22.04'
 assert_job_precedes "$ci" desktop-linux \
@@ -199,9 +205,9 @@ assert_job_precedes "$ci" desktop-linux \
   'Remove temporary Linux desktop baseline Docker image archive'
 assert_job_precedes "$ci" desktop-linux \
   'Remove temporary Linux desktop baseline Docker image archive' \
-  'bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check'
+  "$linux_desktop_check"
 assert_job_precedes "$ci" desktop-linux \
-  'bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check' \
+  "$linux_desktop_check" \
   'bash scripts/ci/linux/desktop/smoke-installer.sh'
 assert_contains "$workflow" 'run: worker-build --release --locked'
 assert_not_contains "$workflow" 'shared-key: relay-cloudflare-wasm'
