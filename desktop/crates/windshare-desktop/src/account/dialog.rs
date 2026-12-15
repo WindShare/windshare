@@ -493,33 +493,36 @@ impl AccountDialog {
         };
         let previous_page = self.page();
         let mut completed_toast = None;
-        if self.target_changed(view) {
-            self.close_stale_edit(cx);
-        } else {
-            if let Some(tracked) = self.in_flight_id.as_deref() {
-                match &model.account_request {
-                    AccountRequest::Succeeded { id } if id == tracked => {
-                        self.in_flight_id = None;
-                        completed_toast = self.completed(view, cx);
-                    }
-                    AccountRequest::Failed { id, error } if id == tracked => {
-                        self.in_flight_id = None;
-                        let form_error = AccountFormError::from(error.clone());
-                        if matches!(form_error, AccountFormError::AccountChanged)
-                            && self.page.target().is_some()
-                        {
-                            self.close_stale_edit(cx);
-                        } else {
-                            self.feedback = Some(Err(form_error));
-                        }
-                    }
-                    _ => {}
+        let switched = self.target_changed(view);
+        let tracked = self.in_flight_id.as_deref();
+        match &model.account_request {
+            AccountRequest::Failed { id, error } if tracked == Some(id.as_str()) => {
+                self.in_flight_id = None;
+                let mut receipt = error.clone();
+                receipt.issue.selection_changed |= switched
+                    || matches!(self.feedback, Some(Err(AccountFormError::AccountChanged)));
+                if receipt.ends_edit() {
+                    self.leave_editor(cx);
                 }
+                self.feedback = Some(Err(AccountFormError::Command(receipt)));
             }
-            if !self.target_changed(view) {
-                self.reconcile_page(view, cx);
+            _ if switched => {
+                // The new selection may arrive before the old command finishes.
+                // Close the form immediately but keep tracking its receipt.
+                if !matches!(&model.account_request, AccountRequest::Pending { id, .. } if tracked == Some(id.as_str()))
+                {
+                    self.in_flight_id = None;
+                }
+                self.leave_editor(cx);
+                self.feedback = Some(Err(AccountFormError::AccountChanged));
             }
+            AccountRequest::Succeeded { id } if tracked == Some(id.as_str()) => {
+                self.in_flight_id = None;
+                completed_toast = self.completed(view, cx);
+            }
+            _ => {}
         }
+        self.reconcile_page(view, cx);
         if let Some(event) =
             self.host_update_event(previous_page, previous_model, view, completed_toast)
         {
@@ -583,10 +586,8 @@ impl AccountDialog {
         }
     }
 
-    fn close_stale_edit(&mut self, cx: &mut Context<Self>) {
+    fn leave_editor(&mut self, cx: &mut Context<Self>) {
         self.page = AccountScreen::Overview;
-        self.in_flight_id = None;
-        self.feedback = Some(Err(AccountFormError::AccountChanged));
         self.clear_secrets(cx);
     }
 

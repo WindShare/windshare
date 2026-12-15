@@ -53,7 +53,7 @@ func (service *Service) validEmailChallenge(challenge Challenge) bool {
 
 func (service *Service) SetNickname(ctx context.Context, accountID, nickname string) error {
 	return service.editAccount(ctx, accountID, func(record Record) error {
-		return service.submitProfile(ctx, record, "/v1/accounts/profile/nickname", struct {
+		return service.submitProfile(ctx, record, NicknameChanged, "/v1/accounts/profile/nickname", struct {
 			Nickname string `json:"nickname"`
 		}{nickname})
 	})
@@ -66,14 +66,14 @@ func (service *Service) RequestProfileEmail(ctx context.Context, accountID, addr
 			Email string `json:"email"`
 		}{address}, &pending, EmailRequestTimeout)
 		if err != nil {
-			return err
+			return mutationFailure(err)
 		}
 		if pending.Address == "" || !service.validEmailChallenge(pending.Challenge) {
-			return errInvalidRegistrationChallenge
+			return mutationFailure(errInvalidRegistrationChallenge)
 		}
-		return service.saveProfileEdit(ctx, record, func(current *Record) {
+		return afterConfirmation(VerificationSent, service.saveProfileEdit(ctx, record, func(current *Record) {
 			current.PendingEmail = pending
-		})
+		}))
 	})
 }
 
@@ -83,7 +83,7 @@ func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, chal
 		if challengeID == "" || challengeID != pending.Challenge.ID {
 			return errEmailCodeRejected
 		}
-		return service.submitProfile(ctx, record, "/v1/accounts/profile/email/verify", struct {
+		return service.submitProfile(ctx, record, EmailChanged, "/v1/accounts/profile/email/verify", struct {
 			Email     string `json:"email"`
 			Challenge string `json:"challenge"`
 			Code      string `json:"code"`
@@ -91,19 +91,22 @@ func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, chal
 	})
 }
 
-func (service *Service) submitProfile(ctx context.Context, record Record, path string, input any) error {
+func (service *Service) submitProfile(ctx context.Context, record Record, change ChangeOutcome, path string, input any) error {
 	var profile Profile
 	err := service.call(ctx, path, record.Credential.Secret, input, &profile)
 	if err != nil {
 		remote, ok := errors.AsType[*fault](err)
 		if !ok || remote.Kind != "nickname_cooldown" {
-			return err
+			return mutationFailure(err)
 		}
 		// Another device already changed the nickname. Publish its name and deadline with the refusal.
 		profile = remote.Profile
 	}
 	if profile.Revision == 0 {
-		return serviceauthority.ErrFormat
+		if err != nil {
+			return err
+		}
+		return mutationFailure(serviceauthority.ErrFormat)
 	}
 	if saveErr := service.saveProfileEdit(ctx, record, func(current *Record) {
 		if profile.Revision >= current.Profile.Revision {
@@ -113,7 +116,10 @@ func (service *Service) submitProfile(ctx context.Context, record Record, path s
 			current.PendingEmail = PendingEmail{}
 		}
 	}); saveErr != nil {
-		return errors.Join(err, saveErr)
+		if err != nil {
+			return errors.Join(err, saveErr)
+		}
+		return afterConfirmation(change, saveErr)
 	}
 	return err
 }

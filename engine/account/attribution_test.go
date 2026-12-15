@@ -44,7 +44,7 @@ func TestAnonymousAttributionWaitsForEveryRegistrationOutcome(t *testing.T) {
 				service.nodes.put(address, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 			}
 			first := reserveBearer(t, &Source{share: share, address: "primary"}, "")
-			if err := service.install(t.Context(), Record{}, ticket, true); err != nil {
+			if err := service.install(t.Context(), Record{}, ticket, sessionLogin); err != nil {
 				t.Fatal(err)
 			}
 			second := reserveBearer(t, &Source{share: share, address: "secondary"}, "")
@@ -139,7 +139,7 @@ func TestFirstShareUsesNewTicketAfterAnonymousUpgradeFailure(t *testing.T) {
 			t.Fatalf("anonymous upgrade or waiting account fallback was not reached: %v", ctx.Err())
 		}
 	}
-	if err := service.install(ctx, Record{}, ticket, true); err != nil {
+	if err := service.install(ctx, Record{}, ticket, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 	close(failUpgrade)
@@ -213,7 +213,7 @@ func TestFirstShareUsesNewTicketAfterStaleAnonymousAccessDenied(t *testing.T) {
 			t.Fatalf("stale anonymous dial or pending-attribution wait not reached: %v", ctx.Err())
 		}
 	}
-	if err := service.install(ctx, Record{}, ticket, true); err != nil {
+	if err := service.install(ctx, Record{}, ticket, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 	close(releaseDeny)
@@ -296,7 +296,7 @@ func TestSoleRelayReauthorizesAfterStaleAnonymousAccessDenied(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := service.install(ctx, current, ticket, true); err != nil {
+		if err := service.install(ctx, current, ticket, sessionLogin); err != nil {
 			t.Fatal(err)
 		}
 		if err := set.WaitReady(ctx); err != nil {
@@ -395,7 +395,7 @@ func TestSoleRelayReauthorizesAfterStaleAnonymousAccessDenied(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := service.install(ctx, current, ticket, true); err != nil {
+		if err := service.install(ctx, current, ticket, sessionLogin); err != nil {
 			t.Fatal(err)
 		}
 		if err := set.WaitReady(ctx); err != nil {
@@ -591,7 +591,7 @@ func TestStaleAnonymousSiblingRetiresCleanlyOnAnonymousCommitAndSurvivesRollback
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := service.install(ctx, current, ticket, true); err != nil {
+		if err := service.install(ctx, current, ticket, sessionLogin); err != nil {
 			t.Fatal(err)
 		}
 		close(releaseR0)
@@ -612,7 +612,7 @@ func TestAccountReservationNotSentReleasesTentativeCredential(t *testing.T) {
 	// Share created before any account exists has no pre-bound credential.
 	unbound := service.NewShareAuthorization(t.Context())
 	defer unbound.Close()
-	if err := service.install(t.Context(), Record{}, first, true); err != nil {
+	if err := service.install(t.Context(), Record{}, first, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 	// Share created after login explicitly owns the pre-bound credential.
@@ -646,7 +646,7 @@ func TestAccountReservationNotSentReleasesTentativeCredential(t *testing.T) {
 		t.Fatal("pre-bound share lost its selected credential on unsent attempt")
 	}
 
-	if err := service.install(t.Context(), cachedRecord(first), second, true); err != nil {
+	if err := service.install(t.Context(), cachedRecord(first), second, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 	requireBearer(t, &Source{share: unbound, address: "primary"}, second.Ticket)
@@ -698,7 +698,7 @@ func TestAnonymousShareExcludesKnownAccountOnlyRelayWithoutDialing(t *testing.T)
 	}
 
 	// Account-bound shares must never set Anonymous=true and keep account-only nodes eligible.
-	if err := service.install(t.Context(), Record{}, ticket, true); err != nil {
+	if err := service.install(t.Context(), Record{}, ticket, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 	accountShare := service.NewShareAuthorization(t.Context())

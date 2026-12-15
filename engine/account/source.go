@@ -366,7 +366,10 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 	}
 	record = service.withDenialLocked(record)
 	if record.Denial != "" {
-		return deniedAuthorization(record.Denial)
+		return serviceauthority.RegistrationAuthorization{
+			State: serviceauthority.AdmissionDenied,
+			Cause: admissionFailure{issue: denialFailure(record.Denial)},
+		}
 	}
 	identity := share.attribution
 	if share.reservation != nil {
@@ -394,9 +397,9 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 		}
 		authorization.State = serviceauthority.AdmissionExpired
 	case service.state == StorageError:
-		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, errors.New(string(service.issue.Code))
+		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, admissionFailure{issue: service.issue}
 	case service.state == Unavailable:
-		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, errors.New(string(service.issue.Code))
+		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, admissionFailure{issue: service.issue}
 	case record.Credential != nil:
 		authorization.State = serviceauthority.AdmissionExpired
 	case service.state == RegistrationRequired || service.state == EmailRequired:

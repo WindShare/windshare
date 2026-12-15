@@ -101,6 +101,45 @@ func TestAccountSelectionReloadCoalescesOpenings(t *testing.T) {
 	})
 }
 
+type supersededEditor struct{ *controlledAccount }
+
+func (*supersededEditor) SetNickname(context.Context, string, string) error {
+	return account.ErrSuperseded
+}
+
+func TestSupersededEditorReloadsSelectionWithoutObserver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service := &supersededEditor{&controlledAccount{
+			status:  account.Snapshot{State: account.Ready, Account: "previous"},
+			changed: make(chan struct{}),
+		}}
+		service.reload = func(context.Context) error {
+			service.status.Account = "current"
+			return nil
+		}
+		app := newApplication("test", dependencies{
+			accounts: service, log: func(string, any) {}, close: func(context.Context) error { return nil },
+		})
+		t.Cleanup(func() { _ = app.close() })
+
+		reply := app.execute(Request{
+			ID: "submit", OperationID: "edit", Command: "account",
+			Account: &AccountInput{Action: "nickname", AccountID: "previous"},
+		})
+		if reply.Error != nil {
+			t.Fatal(reply.Error)
+		}
+		synctest.Wait()
+		view := app.snapshot().Account
+		if view.Account.Account != "current" || service.renewals != 0 {
+			t.Fatalf("wrong selection or unexpected renewal: %+v, renewals=%d", view.Account, service.renewals)
+		}
+		if view.Operation == nil || view.Operation.ID != "edit" || view.Operation.Error == nil || !view.Operation.Error.SelectionChanged {
+			t.Fatalf("reload lost the editor's receipt: %+v", view.Operation)
+		}
+	})
+}
+
 func TestAccountViewRenewalFollowsItsControlSubscription(t *testing.T) {
 	service := &controlledAccount{changed: make(chan struct{})}
 	app := newApplication("test", dependencies{

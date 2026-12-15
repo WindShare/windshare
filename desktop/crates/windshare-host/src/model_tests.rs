@@ -1062,9 +1062,12 @@ fn account_refresh_keeps_independent_recovery_steps() {
     let crate::AccountRequest::Failed { error, .. } = model.account_request else {
         panic!("missing refresh failure");
     };
-    assert_eq!(error.code, crate::AccountFailureCode::CredentialRevoked);
     assert_eq!(
-        error.storage,
+        error.issue.code,
+        crate::AccountFailureCode::CredentialRevoked
+    );
+    assert_eq!(
+        error.issue.storage,
         Some(crate::AccountStorageFailure::WriteDenied)
     );
 }

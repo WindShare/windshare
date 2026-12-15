@@ -13,8 +13,7 @@ pub use notice::account_status_summary;
 
 use crate::localization::Text;
 use windshare_host::{
-    AccountAction, AccountFailure, AccountFailureCode, AccountRequest, AccountState, AccountView,
-    Model,
+    AccountAction, AccountFailure, AccountRequest, AccountState, AccountView, Model,
 };
 
 #[cfg(test)]
@@ -168,16 +167,6 @@ pub enum AccountFormError {
     Command(AccountFailure),
 }
 
-impl From<AccountFailure> for AccountFormError {
-    fn from(error: AccountFailure) -> Self {
-        if error.code == AccountFailureCode::AccountChanged {
-            Self::AccountChanged
-        } else {
-            Self::Command(error)
-        }
-    }
-}
-
 pub const fn can_register_account(view: &AccountView, busy: bool) -> bool {
     !busy
         && view.status.account.is_empty()
@@ -241,7 +230,7 @@ impl AccountSettingsState {
             AccountRequest::Failed {
                 id: failed_id,
                 error,
-            } if failed_id == id => Some(AccountFormError::from(error.clone())),
+            } if failed_id == id => Some(AccountFormError::Command(error.clone())),
             _ => None,
         }
     }
@@ -342,7 +331,7 @@ impl AccountSettingsState {
         };
         match &model.account_request {
             AccountRequest::Failed { id, error } if id == tracked => {
-                Some(Err(AccountFormError::from(error.clone())))
+                Some(Err(AccountFormError::Command(error.clone())))
             }
             _ => None,
         }

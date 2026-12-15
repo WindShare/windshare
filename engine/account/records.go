@@ -227,13 +227,47 @@ func (service *Service) verifySession(previous Record, response session, login b
 	return record, generation, nil
 }
 
-func (service *Service) install(ctx context.Context, previous Record, response session, login bool) error {
-	issued, generation, err := service.verifySession(previous, response, login)
-	if err != nil {
+type sessionPurpose uint8
+
+const (
+	sessionRefresh sessionPurpose = iota
+	sessionRegistration
+	sessionLogin
+	sessionPassword
+)
+
+// Only a verified issuance can confirm a change. A subsequent refusal can
+// supersede the new ticket without undoing the password change that issued it.
+func (purpose sessionPurpose) localFailure(err error) error {
+	switch purpose {
+	case sessionRegistration:
+		return afterConfirmation(AccountIssued, err)
+	case sessionLogin:
+		return afterConfirmation(LoginAuthorized, err)
+	case sessionPassword:
+		return afterConfirmation(PasswordChanged, err)
+	default:
 		return err
 	}
+}
+
+func (purpose sessionPurpose) invalidResponse(err error) error {
+	// Registration retries reuse the setup secret. Repeating a password
+	// change after an invalid response can overwrite a successful change.
+	if purpose == sessionPassword {
+		return mutationFailure(err)
+	}
+	return err
+}
+
+func (service *Service) install(ctx context.Context, previous Record, response session, purpose sessionPurpose) error {
+	login := purpose == sessionLogin
+	issued, generation, err := service.verifySession(previous, response, login)
+	if err != nil {
+		return purpose.invalidResponse(err)
+	}
 	if err := service.lockLocal(ctx); err != nil {
-		return err
+		return purpose.localFailure(storeFailure(errSaveState, err))
 	}
 	defer func() { <-service.local }()
 	var memoryReason string
@@ -243,6 +277,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 		service.mu.Unlock()
 	}
 	var denied Record
+	var generationErr error
 	record, err := service.updateRecord(ctx, func(current Record) (Record, error) {
 		if !sameIdentity(current, previous) {
 			return Record{}, ErrSuperseded
@@ -254,13 +289,16 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 				return Record{}, &fault{Kind: "denied", Reason: reason}
 			}
 		}
-		if err := service.checkGeneration(current.Certificate, generation); err != nil {
-			return Record{}, err
+		if generationErr = service.checkGeneration(current.Certificate, generation); generationErr != nil {
+			return Record{}, generationErr
 		}
 		next := cloneRecord(issued)
 		next.mergeIssuance(current)
 		return next, nil
 	})
+	if generationErr != nil {
+		return purpose.invalidResponse(generationErr)
+	}
 	if err != nil {
 		if denied.Denial != "" {
 			service.mu.Lock()
@@ -269,19 +307,19 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 			service.transition(denied, Denied, denialFailure(denied.Denial), time.Time{})
 			service.emitIssuanceSupersededByDenial(denied, denied.Denial)
 		}
-		return err
+		return purpose.localFailure(err)
 	}
 	service.mu.Lock()
 	if !service.currentGenerationLocked(record) {
 		service.mu.Unlock()
-		return serviceauthority.ErrSignature
+		return purpose.invalidResponse(serviceauthority.ErrSignature)
 	}
 	if !login {
 		if reason := service.memoryDenialLocked(previous, record); supersededByDenial(previous.Denial, reason) {
 			service.mu.Unlock()
 			service.transition(record, Denied, denialFailure(reason), time.Time{})
 			service.emitIssuanceSupersededByDenial(record, reason)
-			return &fault{Kind: "denied", Reason: reason}
+			return purpose.localFailure(&fault{Kind: "denied", Reason: reason})
 		}
 	}
 	service.issuedLocked(record)

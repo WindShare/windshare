@@ -79,3 +79,66 @@ fn allowance_reset_local_requires_ready_non_stale_allowance() {
         );
     }
 }
+
+#[test]
+fn engine_receipts_preserve_the_outcome_and_recovery_context() {
+    use super::{
+        AccountChange as Change, AccountConnectionIssue as Connection, AccountFailure,
+        AccountFailureCode as Code, AccountResponseIssue as Response,
+        AccountStorageFailure as Storage,
+    };
+    let receipts: std::collections::HashMap<String, AccountFailure> = serde_json::from_str(
+        include_str!("../../../../testdata/network/account-failures.json"),
+    )
+    .unwrap();
+    for (key, outcome) in [
+        ("password", Change::PasswordChanged),
+        ("revoke", Change::CredentialRevoked),
+        ("nickname", Change::NicknameChanged),
+        ("profile_email", Change::EmailChanged),
+        ("email_delivery", Change::VerificationSent),
+        ("login", Change::LoginAuthorized),
+        ("registration", Change::AccountIssued),
+    ] {
+        let receipt = &receipts[key];
+        assert_eq!(receipt.change, Some(outcome));
+        assert_eq!(receipt.issue.storage, Some(Storage::DiskFull));
+        assert_eq!(receipt.issue.code, Code::AccountStorageError);
+    }
+    let refused = &receipts["refusal"];
+    assert_eq!(refused.change, None);
+    assert_eq!(refused.issue.code, Code::CredentialRevoked);
+    assert_eq!(refused.issue.storage, Some(Storage::DiskFull));
+    assert_eq!(receipts["switched"].issue.code, Code::NicknameCooldown);
+    assert!(receipts["switched"].ends_edit());
+    assert!(!AccountFailure::new(Code::NicknameCooldown).ends_edit());
+    assert!(receipts["password"].ends_edit());
+    assert_eq!(receipts["reply_lost"].change, Some(Change::Unconfirmed));
+    assert_eq!(
+        receipts["reply_lost"].issue.code,
+        Code::AccountServiceUnreachable {
+            connection_issue: Some(Connection::Timeout)
+        }
+    );
+    assert_eq!(
+        receipts["dns"].issue.code,
+        Code::AccountServiceUnreachable {
+            connection_issue: Some(Connection::Dns)
+        }
+    );
+    assert_eq!(
+        receipts["http"].issue.code,
+        Code::AccountServiceResponse {
+            http_status: Some(503),
+            response_issue: None
+        }
+    );
+    assert_eq!(receipts["clock"].change, Some(Change::Unconfirmed));
+    assert_eq!(
+        receipts["clock"].issue.code,
+        Code::AccountServiceResponse {
+            http_status: None,
+            response_issue: Some(Response::Expired)
+        }
+    );
+}

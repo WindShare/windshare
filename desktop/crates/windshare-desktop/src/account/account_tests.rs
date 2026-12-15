@@ -1,5 +1,9 @@
 use super::*;
-use windshare_host::{AccountProfile, AccountStatus, Allowance};
+use windshare_host::{AccountFailureCode, AccountProfile, AccountStatus, Allowance};
+
+const UNREACHABLE: AccountFailureCode = AccountFailureCode::AccountServiceUnreachable {
+    connection_issue: None,
+};
 
 fn account_view(account: &str, state: AccountState) -> AccountView {
     AccountView {
@@ -17,6 +21,7 @@ fn account_view(account: &str, state: AccountState) -> AccountView {
             remaining_priority_seconds: 0,
             reset_at: String::new(),
             failure: None,
+            retry_at: None,
         },
         storage_path: String::new(),
         reset_local: String::new(),
@@ -51,7 +56,7 @@ fn dismissed_registration_surfaces_failure_once_on_account_settings() {
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:1".into(),
-            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
+            error: AccountFailure::new(UNREACHABLE),
         },
     );
 
@@ -78,7 +83,7 @@ fn dismissed_registration_surfaces_failure_once_on_account_settings() {
     assert_eq!(state.enter_settings(&failed), Some("account:1"));
     assert!(matches!(
         state.inline_feedback(&failed),
-        Some(Err(AccountFormError::Command(ref err))) if err.code == AccountFailureCode::AccountServiceUnreachable
+        Some(Err(AccountFormError::Command(ref err))) if err.issue.code == UNREACHABLE
     ));
 
     // Leaving after viewing clears the settled error so it does not resurface.
@@ -125,7 +130,7 @@ fn inline_registration_survives_navigation_round_trip_while_running() {
     assert!(state.inline_feedback(&pending).is_none());
     assert!(matches!(
         state.inline_feedback(&failed),
-        Some(Err(AccountFormError::Command(ref err))) if err.code == AccountFailureCode::RateLimited
+        Some(Err(AccountFormError::Command(ref err))) if err.issue.code == AccountFailureCode::RateLimited
     ));
 }
 
@@ -186,14 +191,14 @@ fn settled_dialog_failure_does_not_resurface_and_preserves_other_overlays() {
         AccountState::TemporarilyUnavailable,
         AccountRequest::Failed {
             id: "account:5".into(),
-            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
+            error: AccountFailure::new(UNREACHABLE),
         },
     );
     state.track_refresh(Some("account:5".into()));
     assert_eq!(state.observe_overlay_dismissed(&failed_refresh, true), None);
     assert!(matches!(
         state.inline_feedback(&failed_refresh),
-        Some(Err(AccountFormError::Command(ref err))) if err.code == AccountFailureCode::AccountServiceUnreachable
+        Some(Err(AccountFormError::Command(ref err))) if err.issue.code == UNREACHABLE
     ));
 }
 
@@ -204,7 +209,7 @@ fn feedback_respects_onboarding_versus_active_account_scope() {
         AccountState::Ready,
         AccountRequest::Failed {
             id: "account:6".into(),
-            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
+            error: AccountFailure::new(UNREACHABLE),
         },
     );
     let mut state = AccountSettingsState::BackgroundRegistration("account:6".into());
@@ -228,7 +233,7 @@ fn feedback_respects_onboarding_versus_active_account_scope() {
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:7".into(),
-            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
+            error: AccountFailure::new(UNREACHABLE),
         },
     );
     let refresh = AccountSettingsState::Refresh("account:7".into());
@@ -279,7 +284,7 @@ fn reopening_registration_modal_consumes_unseen_background_failure_once() {
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:10".into(),
-            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
+            error: AccountFailure::new(UNREACHABLE),
         },
     );
 
@@ -299,9 +304,7 @@ fn reopening_registration_modal_consumes_unseen_background_failure_once() {
         handoff,
         Some(RegistrationFailureHandoff {
             request_id: "account:10".into(),
-            error: AccountFormError::Command(AccountFailure::new(
-                AccountFailureCode::AccountServiceUnreachable
-            )),
+            error: AccountFormError::Command(AccountFailure::new(UNREACHABLE)),
         })
     );
     assert_eq!(state, AccountSettingsState::Idle);
@@ -404,7 +407,7 @@ fn non_registration_modals_preserve_unseen_background_failure_and_clear_viewed_i
         AccountState::TemporarilyUnavailable,
         AccountRequest::Failed {
             id: "account:14".into(),
-            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
+            error: AccountFailure::new(UNREACHABLE),
         },
     );
     let mut viewed_refresh = AccountSettingsState::Refresh("account:14".into());
@@ -422,7 +425,7 @@ fn reopening_registration_modal_drops_background_failure_after_external_login() 
         AccountState::Ready,
         AccountRequest::Failed {
             id: "account:15".into(),
-            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
+            error: AccountFailure::new(UNREACHABLE),
         },
     );
     let mut state = AccountSettingsState::BackgroundRegistration("account:15".into());

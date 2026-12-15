@@ -18,6 +18,7 @@ fn account_status(active: bool, state: AccountState, allowance: Allowance) -> Ac
         remaining_priority_seconds: 0,
         reset_at: String::new(),
         failure: None,
+        retry_at: None,
     }
 }
 

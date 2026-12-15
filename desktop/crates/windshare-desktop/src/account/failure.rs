@@ -1,7 +1,9 @@
 use super::{AccountPage, EmailPurpose};
 use crate::localization::{Language, Text};
 use windshare_host::{
-    AccountFailure, AccountFailureCode as Code, AccountStorageFailure as Storage, AccountView,
+    AccountChange, AccountConnectionIssue as Connection, AccountFailure,
+    AccountFailureCode as Code, AccountIssue, AccountResponseIssue as Response,
+    AccountStorageFailure as Storage, AccountView,
 };
 
 const fn storage_text(storage: Option<Storage>) -> Text {
@@ -19,7 +21,7 @@ const fn storage_text(storage: Option<Storage>) -> Text {
     }
 }
 
-const fn primary_text(failure: &AccountFailure, page: AccountPage, view: &AccountView) -> Text {
+const fn primary_text(failure: AccountIssue, page: AccountPage, view: &AccountView) -> Text {
     match failure.code {
         Code::AccountBlocked => Text::AccountBlocked,
         Code::InvalidDeviceCredential if view.status.username.is_empty() => {
@@ -37,7 +39,15 @@ const fn primary_text(failure: &AccountFailure, page: AccountPage, view: &Accoun
         Code::EmailRequired => Text::AccountEmailNeeded,
         Code::AlreadyRegistered => Text::AccountAlreadyRegistered,
         Code::AccountSetupChanged | Code::AccountSetupExpired => Text::AccountSetupChanged,
-        Code::AccountServiceResponse => Text::AccountResponseInvalid,
+        Code::AccountServiceResponse {
+            response_issue: Some(Response::Expired),
+            ..
+        } => Text::AccountClock,
+        Code::AccountServiceResponse {
+            http_status: Some(_),
+            ..
+        } => Text::AccountHttp,
+        Code::AccountServiceResponse { .. } => Text::AccountResponseInvalid,
         Code::UsernameTaken => Text::UsernameTaken,
         Code::EmailTaken => Text::EmailTaken,
         Code::InvalidNickname => Text::InvalidNickname,
@@ -51,7 +61,14 @@ const fn primary_text(failure: &AccountFailure, page: AccountPage, view: &Accoun
         Code::EmailCodeRejected => Text::EmailCodeRejected,
         Code::RateLimited => Text::AccountRateLimited,
         Code::InvalidAccountInput => Text::InvalidAccountInput,
-        Code::AccountServiceUnreachable => Text::AccountUnavailable,
+        Code::AccountServiceUnreachable { connection_issue } => match connection_issue {
+            Some(Connection::Dns) => Text::AccountDns,
+            Some(Connection::Proxy) => Text::AccountProxy,
+            Some(Connection::TlsCertificate) => Text::AccountTls,
+            Some(Connection::Timeout) => Text::AccountConnectionTimeout,
+            Some(Connection::Refused) => Text::AccountConnectionRefused,
+            Some(Connection::Other) | None => Text::AccountUnavailable,
+        },
         Code::AccountTimeout => Text::AccountTimeout,
         Code::AccountStorageError => storage_text(failure.storage),
         Code::Other
@@ -66,25 +83,65 @@ const fn primary_text(failure: &AccountFailure, page: AccountPage, view: &Accoun
     }
 }
 
-pub(super) fn failure_message(
-    failure: &AccountFailure,
+pub(super) fn issue_message(
+    issue: AccountIssue,
     page: AccountPage,
     view: &AccountView,
     locale: Language,
 ) -> String {
-    if let Some(config) = failure.config_failure.as_deref() {
-        return locale.config_failure_error(config);
-    }
-    let primary = locale.text(primary_text(failure, page, view));
-    // An authority refusal can outlive the current process only when the
-    // local update succeeds. Keep both recovery steps visible on failure.
-    if failure.code != Code::AccountStorageError
-        && let Some(storage) = failure.storage
+    let mut message = locale.text(primary_text(issue, page, view)).to_owned();
+    if let Code::AccountServiceResponse {
+        http_status: Some(status),
+        ..
+    } = issue.code
     {
-        return format!("{primary} {}", locale.text(storage_text(Some(storage))));
+        use std::fmt::Write as _;
+        let _ = write!(message, " (HTTP {status})");
     }
-    if failure.selection_changed {
-        return format!("{primary} {}", locale.text(Text::AccountChanged));
+    if issue.code != Code::AccountStorageError
+        && let Some(storage) = issue.storage
+    {
+        message.push(' ');
+        message.push_str(locale.text(storage_text(Some(storage))));
     }
-    primary.to_owned()
+    if issue.selection_changed && issue.code != Code::AccountChanged {
+        message.push(' ');
+        message.push_str(locale.text(Text::AccountChanged));
+    }
+    message
+}
+
+pub(super) fn failure_message(
+    receipt: &AccountFailure,
+    page: AccountPage,
+    view: &AccountView,
+    locale: Language,
+) -> String {
+    let problem = receipt.config_failure.as_deref().map_or_else(
+        || issue_message(receipt.issue, page, view, locale),
+        |config| locale.config_failure_error(config),
+    );
+    let Some(change) = receipt.change else {
+        if receipt.config_failure.is_none()
+            && !receipt.issue.selection_changed
+            && matches!(
+                receipt.issue.code,
+                Code::RateLimited | Code::AccountTimeout | Code::Other
+            )
+        {
+            return format!("{problem} {}", locale.text(Text::AccountRetryLater));
+        }
+        return problem;
+    };
+    let outcome = match change {
+        AccountChange::Unconfirmed => Text::AccountChangeUnconfirmed,
+        AccountChange::PasswordChanged => Text::AccountPasswordChanged,
+        AccountChange::CredentialRevoked => Text::AccountRevocationConfirmed,
+        AccountChange::NicknameChanged => Text::AccountNicknameChanged,
+        AccountChange::EmailChanged => Text::AccountEmailChanged,
+        AccountChange::VerificationSent => Text::AccountEmailDispatched,
+        AccountChange::AccountIssued => Text::AccountCredentialIssued,
+        AccountChange::LoginAuthorized => Text::AccountLoginAuthorized,
+    };
+    format!("{} {problem}", locale.text(outcome))
 }

@@ -79,7 +79,7 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 	}{
 		{name: "registered"},
 		{name: "expired at the authority", want: errEmailCodeRejected},
-		{name: "email replaced during verification", want: ErrSuperseded, superseded: true},
+		{name: "email replaced during verification", want: errSetupChanged, superseded: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config, session := accountFixture(t)

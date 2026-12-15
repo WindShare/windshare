@@ -179,7 +179,7 @@ func (service *Service) emitRegistrationFailed(challengeID string, err error) {
 		return
 	}
 	fields := diagnostics.Fields{}
-	DescribeFailure(err).AddDiagnosticFields(fields)
+	DescribeCommandFailure(err).AddDiagnosticFields(fields)
 	if challengeID != "" {
 		fields["challenge_id"] = diagnostics.Text(challengeID)
 	}

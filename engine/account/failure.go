@@ -100,8 +100,8 @@ const (
 	ResponseChallenge ResponseIssue = "invalid_challenge"
 )
 
-// Failure is shared by command receipts and ongoing account status. A refusal
-// remains authoritative even when saving it fails or a new selection wins.
+// Failure describes why the account operation could not finish locally.
+// A refusal may coincide with a failed write or a concurrent account switch.
 type Failure struct {
 	Code             FailureCode     `json:"code"`
 	Storage          StorageFailure  `json:"storage,omitzero"`
@@ -111,6 +111,12 @@ type Failure struct {
 	SelectionChanged bool            `json:"selection_changed,omitempty"`
 }
 
+// The relay admission port carries errors. Keep the classification available
+// to consumers while its text remains safe for transport diagnostics.
+type admissionFailure struct{ issue Failure }
+
+func (err admissionFailure) Error() string { return string(err.issue.Code) }
+
 func denialFailure(reason string) Failure {
 	return Failure{Code: denialCode(reason)}
 }
@@ -118,6 +124,9 @@ func denialFailure(reason string) Failure {
 func DescribeFailure(err error) Failure {
 	if err == nil {
 		return Failure{}
+	}
+	if admission, ok := errors.AsType[admissionFailure](err); ok {
+		return admission.issue
 	}
 	if errors.Is(err, errInvalidLogin) {
 		return Failure{Code: FailureInvalidLogin}
@@ -127,7 +136,7 @@ func DescribeFailure(err error) Failure {
 		return Failure{Code: remote.code(), Storage: storage, SelectionChanged: errors.Is(err, ErrSuperseded)}
 	}
 	if errors.Is(err, ErrSuperseded) {
-		return Failure{Code: FailureAccountChanged}
+		return Failure{Code: FailureAccountChanged, SelectionChanged: true}
 	}
 	if storage.Kind != "" {
 		return Failure{Code: FailureStorage, Storage: storage}

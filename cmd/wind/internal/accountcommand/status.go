@@ -33,17 +33,11 @@ func Describe(value account.Snapshot) string {
 	case account.Refreshing:
 		return "Refreshing account access…"
 	case account.Unavailable, account.StorageError, account.Denied:
-		// Status already includes the active identity. Only failed commands
-		// need to direct the user here to check it.
 		message := describeFailure(value.Failure)
-		switch value.Failure.Code {
-		case account.FailureUnknownAccount, account.FailureInvalidDeviceCredential, account.FailureCredentialRevoked:
-			if value.Username == "" {
-				return message + " To share without this account, " + humanoutput.ConfigureRelaysGuidance + "."
-			}
-			return message + " Sign in again with " + loginCommand + "."
+		if value.State == account.Unavailable && value.Active && !value.RetryAt.IsZero() {
+			return message + " WindShare will retry automatically."
 		}
-		return message
+		return withRecovery(message, value.Failure, value)
 	case account.Ready:
 		return describeAllowance(value)
 	default:

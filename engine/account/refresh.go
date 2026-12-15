@@ -291,7 +291,7 @@ func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome
 		defer func() {
 			fields := diagnostics.Fields{"outcome": diagnostics.Text(string(outcome))}
 			credentialFields(fields, record.Credential)
-			DescribeFailure(err).AddDiagnosticFields(fields)
+			DescribeCommandFailure(err).AddDiagnosticFields(fields)
 			service.emitDiagnostic("account_refresh_attempt_completed", fields)
 		}()
 	}
@@ -348,7 +348,10 @@ func (service *Service) requestIssuance(ctx context.Context, record Record, path
 	var result session
 	err := service.call(ctx, path, secret, request, &result)
 	if err == nil {
-		return service.install(ctx, record, result, false)
+		if record.Credential == nil {
+			return service.install(ctx, record, result, sessionRegistration)
+		}
+		return service.install(ctx, record, result, sessionRefresh)
 	}
 	failure, ok := errors.AsType[*fault](err)
 	if !ok || failure.Kind != "denied" {
@@ -368,7 +371,7 @@ func (service *Service) saveProof(ctx context.Context, previous Record, proof *P
 	return service.updateProof(ctx, previous, func(current *Proof) (*Proof, error) {
 		// Another process can replace the challenge while a request is in flight.
 		if !reflect.DeepEqual(current, previous.Proof) {
-			return nil, ErrSuperseded
+			return nil, errSetupChanged
 		}
 		return proof, nil
 	})

@@ -153,6 +153,7 @@ impl Runtime {
                     remaining_priority_seconds: PREVIEW_REMAINING_PRIORITY_SECONDS,
                     reset_at: String::new(),
                     failure: None,
+                    retry_at: None,
                 },
                 storage_path: String::new(),
                 reset_local: "2026-11-21 08:00 CST".into(),

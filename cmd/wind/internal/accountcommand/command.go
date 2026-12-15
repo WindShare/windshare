@@ -232,7 +232,8 @@ func (runner Runner) Execute(ctx context.Context, request Request) command.ExitC
 			runner.writeLines(usage.message)
 			return command.ExitUsage
 		}
-		runner.writeLines("Account: " + failureMessage(err))
+		snapshot, _ := runner.Service.Snapshot()
+		runner.writeLines("Account: " + failureMessage(err, snapshot))
 		return command.ExitFailure
 	}
 	snapshot, _ := runner.Service.Snapshot()

@@ -1,0 +1,15 @@
+{
+  "password": {"code":"account_storage_error","storage":{"kind":"disk_full"},"change":"password_changed"},
+  "revoke": {"code":"account_storage_error","storage":{"kind":"disk_full"},"change":"credential_revoked"},
+  "nickname": {"code":"account_storage_error","storage":{"kind":"disk_full"},"change":"nickname_changed"},
+  "profile_email": {"code":"account_storage_error","storage":{"kind":"disk_full"},"change":"email_changed"},
+  "email_delivery": {"code":"account_storage_error","storage":{"kind":"disk_full"},"change":"verification_sent"},
+  "login": {"code":"account_storage_error","storage":{"kind":"disk_full"},"change":"login_authorized"},
+  "registration": {"code":"account_storage_error","storage":{"kind":"disk_full"},"change":"account_issued"},
+  "switched": {"code":"nickname_cooldown","selection_changed":true},
+  "refusal": {"code":"credential_revoked","storage":{"kind":"disk_full"}},
+  "dns": {"code":"account_service_unreachable","connection_issue":"dns"},
+  "http": {"code":"account_service_response","http_status":503},
+  "clock": {"code":"account_service_response","response_issue":"expired","change":"unconfirmed"},
+  "reply_lost": {"code":"account_service_unreachable","connection_issue":"timeout","change":"unconfirmed"}
+}

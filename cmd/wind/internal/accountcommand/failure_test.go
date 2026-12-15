@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/engine/account"
@@ -77,7 +78,7 @@ func TestCredentialRecoveryDependsOnAuthenticationMethod(t *testing.T) {
 	}
 	for _, args := range [][]string{{"refresh"}, {"revoke", "AAAAAAAAAAAAAAAAAAAAAA"}} {
 		got = runAccount(t, savedAccount(t), client, args...)
-		if strings.Contains(got, "password") || !strings.Contains(got, "wind account login") {
+		if strings.Contains(got, "password") || strings.Contains(got, "wind account login") || !strings.Contains(got, "--relay") {
 			t.Fatalf("%v should recover the device credential: %s", args, got)
 		}
 	}
@@ -159,7 +160,7 @@ func TestCommandFailureDoesNotPrintServiceDetails(t *testing.T) {
 			t.Fatalf("%s missing %s: %s", test.action, test.hint, got)
 		}
 	}
-	if got := failureMessage(fmt.Errorf("private-detail: %w", io.ErrUnexpectedEOF)); strings.Contains(got, "private-detail") {
+	if got := failureMessage(fmt.Errorf("private-detail: %w", io.ErrUnexpectedEOF), account.Snapshot{}); strings.Contains(got, "private-detail") {
 		t.Fatalf("unknown failure fell back to raw output: %q", got)
 	}
 }
@@ -239,5 +240,45 @@ func TestStoragePathIsLocalToHumanOutput(t *testing.T) {
 	if err := json.Unmarshal([]byte(encoded.String()), &status); err != nil || status.Failure.Storage.Kind != account.StorageInvalid ||
 		strings.Contains(encoded.String(), filepath.Base(path)) {
 		t.Fatalf("expected a path-free storage classification: %v %s", err, encoded.String())
+	}
+}
+
+func TestConfirmedRevocationDoesNotRecommendRevokingAgain(t *testing.T) {
+	store := failedUpdate{savedAccount(t), syscall.ENOSPC}
+	got := runAccount(t, store, reply(http.StatusOK, "{}"), "revoke", "AgAAAAAAAAAAAAAAAAAAAA")
+	if !strings.Contains(got, "revoked") || !strings.Contains(got, "disk space") || strings.Contains(got, "retry") {
+		t.Fatalf("lost the confirmed change or suggested repeating it: %s", got)
+	}
+}
+
+func TestStatusOnlyAnnouncesScheduledRetries(t *testing.T) {
+	status := account.Snapshot{
+		State: account.Unavailable, Active: true, RetryAt: time.Unix(100, 0),
+		Failure: account.Failure{Code: account.FailureServiceResponse, HTTPStatus: http.StatusServiceUnavailable},
+	}
+	if got := Describe(status); !strings.Contains(got, "503") || !strings.Contains(got, "automatically") || strings.Contains(got, "Try again") {
+		t.Fatalf("conflicting recovery instructions: %s", got)
+	}
+	for _, idle := range []account.Snapshot{
+		{State: status.State, Active: true, Failure: status.Failure},
+		{State: status.State, RetryAt: status.RetryAt, Failure: status.Failure},
+	} {
+		if got := Describe(idle); strings.Contains(got, "automatically") {
+			t.Fatalf("announced an unscheduled retry: %s", got)
+		}
+	}
+}
+
+func TestNamedAccountRecoveryAfterRevocation(t *testing.T) {
+	store := savedAccount(t)
+	if _, err := store.Update(t.Context(), func(record account.Record) (account.Record, error) {
+		record.Credential.Username = "alice"
+		return record, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := runAccount(t, store, reply(http.StatusForbidden, `{"kind":"denied","reason":"credential_revoked"}`), "refresh")
+	if !strings.Contains(got, "wind account login") || strings.Contains(got, "--relay") {
+		t.Fatalf("named account recovery: %s", got)
 	}
 }

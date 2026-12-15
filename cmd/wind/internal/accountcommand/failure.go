@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
+	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/engine/account"
 )
@@ -40,29 +41,61 @@ var failureMessages = map[account.FailureCode]string{
 	account.FailureAlreadyRegistered:         "This account is already registered. " + checkAccount,
 	account.FailureSetupChanged:              "Account setup changed. Run " + command.Name + " account register again.",
 	account.FailureSetupExpired:              "Account setup expired. Run " + command.Name + " account register again.",
-	account.FailureRateLimited:               "Too many attempts. Try again later.",
+	account.FailureRateLimited:               "Too many attempts.",
 	account.FailureInvalidInput:              "Check the details you entered and try again.",
 	account.FailureDenied:                    "The account service denied this request.",
 	account.FailureAccountChanged:            "The active account changed. " + checkAccount,
-	account.FailureTimeout:                   "The account operation timed out. Try again.",
-	account.FailureOperation:                 "The account operation failed. Try again later.",
+	account.FailureTimeout:                   "The account operation timed out.",
+	account.FailureOperation:                 "The account operation failed.",
 }
 
-func failureMessage(err error) string {
+var confirmedChanges = map[account.ChangeOutcome]string{
+	account.PasswordChanged:   "The service updated your username and password.",
+	account.CredentialRevoked: "The service revoked the credential.",
+	account.NicknameChanged:   "The service updated your nickname.",
+	account.EmailChanged:      "The service updated your email address.",
+	account.VerificationSent:  "The service sent the verification email.",
+	account.AccountIssued:     "The service issued an account credential.",
+	account.LoginAuthorized:   "The service accepted your sign-in.",
+}
+
+func failureMessage(err error, snapshot account.Snapshot) string {
 	if message, ok := errors.AsType[localMessage](err); ok {
 		return message.Error()
 	}
-	failure := account.DescribeFailure(err)
-	message := describeFailure(failure)
-	if failure.SelectionChanged {
-		message += " " + failureMessages[account.FailureAccountChanged]
+	receipt := account.DescribeCommandFailure(err)
+	message := describeFailure(receipt.Failure)
+	if receipt.Change == account.ChangeUnconfirmed {
+		return "Could not confirm whether the change took effect. Check the account before trying again. " + message
+	}
+	if change := confirmedChanges[receipt.Change]; change != "" {
+		message = change + " " + message
+	}
+	if receipt.SelectionChanged {
+		if receipt.Code != account.FailureAccountChanged {
+			message += " " + failureMessages[account.FailureAccountChanged]
+		}
 		return message
 	}
+	if receipt.Code == account.FailureCredentialOwner {
+		return message + " " + checkAccount
+	}
+	return withRecovery(message, receipt.Failure, snapshot)
+}
+
+func withRecovery(message string, failure account.Failure, snapshot account.Snapshot) string {
 	switch failure.Code {
-	case account.FailureInvalidDeviceCredential, account.FailureCredentialRevoked:
-		message += " If you have a username, sign in again with " + loginCommand + "."
-	case account.FailureUnknownAccount, account.FailureCredentialOwner:
-		message += " " + checkAccount
+	case account.FailureTimeout, account.FailureOperation, account.FailureRateLimited:
+		return message + " Try again later."
+	case account.FailureServiceResponse:
+		if failure.ResponseIssue != account.ResponseExpired {
+			return message + " Try again later."
+		}
+	case account.FailureUnknownAccount, account.FailureInvalidDeviceCredential, account.FailureCredentialRevoked:
+		if snapshot.Username == "" {
+			return message + " To share without this account, " + humanoutput.ConfigureRelaysGuidance + "."
+		}
+		return message + " Sign in again with " + loginCommand + "."
 	}
 	return message
 }
@@ -82,13 +115,7 @@ func failureCause(failure account.Failure) string {
 	case account.FailureUnreachable:
 		return connectionMessage(failure.ConnectionIssue)
 	case account.FailureServiceResponse:
-		if failure.HTTPStatus != 0 {
-			return fmt.Sprintf("The account service returned HTTP %d. Try again later.", failure.HTTPStatus)
-		}
-		if failure.ResponseIssue == account.ResponseExpired {
-			return "The service returned an expired or not yet valid authorization. Check your system clock and retry."
-		}
-		return "The account service returned an invalid response. Try again later."
+		return serviceProblem(failure)
 	}
 
 	if message := failureMessages[failure.Code]; message != "" {
@@ -97,13 +124,24 @@ func failureCause(failure account.Failure) string {
 	return failureMessages[account.FailureOperation]
 }
 
+func serviceProblem(failure account.Failure) string {
+	switch {
+	case failure.HTTPStatus != 0:
+		return fmt.Sprintf("The account service returned HTTP %d.", failure.HTTPStatus)
+	case failure.ResponseIssue == account.ResponseExpired:
+		return "The service returned an expired or not yet valid authorization. Check your system clock."
+	default:
+		return "The account service returned an invalid response."
+	}
+}
+
 func describeStorage(storage account.StorageFailure) string {
 	var message string
 	switch storage.Kind {
 	case account.StorageLockTimeout:
-		message = "Timed out waiting for access to the local account file. Retry when other account operations finish."
+		message = "Timed out waiting for access to the local account file. Wait for other account operations to finish."
 	case account.StorageTimeout:
-		message = "Access to the local account file timed out. Try again."
+		message = "Access to the local account file timed out."
 	case account.StorageIssuerMismatch:
 		message = "The local account file belongs to another service. Keep the file and check your service configuration."
 	case account.StorageSignature:
@@ -115,11 +153,11 @@ func describeStorage(storage account.StorageFailure) string {
 	case account.StorageReadDenied:
 		message = "Permission denied reading the local account file. Check its read permissions."
 	case account.StorageWriteDenied:
-		message = "Permission denied saving account changes. Check write permissions on the file and its directory."
+		message = "Permission denied saving the local account file. Check write permissions on the file and its directory."
 	case account.StorageFull:
-		message = "Could not save account changes. Free some disk space and retry."
+		message = "Could not save the local account file. Free some disk space."
 	case account.StorageWriteFailed:
-		message = "Could not save account changes. Check the local account file and its directory."
+		message = "Could not save the local account file. Check the file and its directory."
 	default:
 		message = "Could not read the local account file. Check the path and permissions."
 	}
@@ -138,10 +176,10 @@ func connectionMessage(issue account.ConnectionIssue) string {
 	case account.ConnectionTLS:
 		return "Could not verify the account service's TLS certificate. Check your system clock and network settings."
 	case account.ConnectionTimeout:
-		return "The account service request timed out. Check your connection and retry."
+		return "The account service request timed out. Check your connection."
 	case account.ConnectionRefused:
 		return "The connection to the account service was refused. Check your network or proxy settings."
 	default:
-		return "Could not reach the account service. Check your network or proxy settings and try again."
+		return "Could not reach the account service. Check your network or proxy settings."
 	}
 }

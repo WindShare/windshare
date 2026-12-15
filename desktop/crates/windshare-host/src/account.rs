@@ -94,7 +94,9 @@ pub struct AccountStatus {
     #[serde(default)]
     pub reset_at: String,
     #[serde(default)]
-    pub failure: Option<AccountFailure>,
+    pub failure: Option<AccountIssue>,
+    #[serde(default)]
+    pub retry_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -180,37 +182,105 @@ impl AccountAction {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AccountFailure {
-    pub code: AccountFailureCode,
-    pub storage: Option<AccountStorageFailure>,
+    #[serde(flatten)]
+    pub issue: AccountIssue,
+    pub change: Option<AccountChange>,
     pub config_failure: Option<Box<ConfigFailure>>,
-    #[serde(default)]
-    pub selection_changed: bool,
 }
 
 impl AccountFailure {
     pub const fn new(code: AccountFailureCode) -> Self {
         Self {
-            code,
-            storage: None,
+            issue: AccountIssue {
+                code,
+                storage: None,
+                selection_changed: false,
+            },
+            change: None,
             config_failure: None,
-            selection_changed: false,
         }
+    }
+
+    // A concurrent switch invalidates the editor even when a refusal also
+    // arrived. Confirmed edits must not be resubmitted from the stale form.
+    pub const fn ends_edit(&self) -> bool {
+        self.issue.selection_changed
+            || matches!(self.issue.code, AccountFailureCode::AccountChanged)
+            || matches!(
+                self.change,
+                Some(
+                    AccountChange::PasswordChanged
+                        | AccountChange::NicknameChanged
+                        | AccountChange::EmailChanged
+                )
+            )
     }
 }
 
-// Local dispatch rejections have no authority decision. The transport message
-// can contain implementation details and is never a recovery instruction.
 impl From<Failure> for AccountFailure {
     fn from(error: Failure) -> Self {
+        // Dispatch errors can contain transport details. Preserve only known,
+        // actionable categories and the structured local configuration error.
+        let code = match error.code.as_str() {
+            Failure::CODE_REQUEST_TOO_LARGE => AccountFailureCode::InvalidAccountInput,
+            _ => AccountFailureCode::Other,
+        };
         Self {
             config_failure: error.config_failure,
-            ..Self::new(AccountFailureCode::Other)
+            ..Self::new(code)
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum AccountChange {
+    PasswordChanged,
+    CredentialRevoked,
+    NicknameChanged,
+    EmailChanged,
+    VerificationSent,
+    AccountIssued,
+    LoginAuthorized,
+    #[serde(other)]
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct AccountIssue {
+    #[serde(flatten)]
+    pub code: AccountFailureCode,
+    pub storage: Option<AccountStorageFailure>,
+    #[serde(default)]
+    pub selection_changed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountConnectionIssue {
+    Dns,
+    Proxy,
+    TlsCertificate,
+    Timeout,
+    Refused,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountResponseIssue {
+    InvalidFormat,
+    SignatureRejected,
+    Expired,
+    GenerationRollback,
+    InvalidChallenge,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "code", rename_all = "snake_case")]
 pub enum AccountFailureCode {
     InvalidLoginCredentials,
     InvalidDeviceCredential,
@@ -221,8 +291,13 @@ pub enum AccountFailureCode {
     AccountDenied,
     AccountChanged,
     AccountStorageError,
-    AccountServiceUnreachable,
-    AccountServiceResponse,
+    AccountServiceUnreachable {
+        connection_issue: Option<AccountConnectionIssue>,
+    },
+    AccountServiceResponse {
+        response_issue: Option<AccountResponseIssue>,
+        http_status: Option<u16>,
+    },
     InvalidAccountInput,
     UsernameTaken,
     EmailTaken,

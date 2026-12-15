@@ -183,7 +183,7 @@ impl Desktop {
             return column();
         };
         if view.status.state == AccountState::StorageError {
-            return Self::account_storage_error_page(theme, view, cx);
+            return self.account_storage_error_page(theme, view, cx);
         }
         if view.status.account.is_empty() {
             return self.account_onboarding_page(theme, view, cx);
@@ -191,9 +191,10 @@ impl Desktop {
         // The allowance card already describes a persistent refusal. A receipt
         // with additional context (such as a failed save) still needs an alert.
         let feedback = self.account_inline_feedback(cx).filter(|result| {
-            !matches!(result, Err(AccountFormError::Command(issue))
+            !matches!(result, Err(AccountFormError::Command(receipt))
                 if matches!(view.status.state, AccountState::Denied | AccountState::TemporarilyUnavailable)
-                    && view.status.failure.as_ref() == Some(issue))
+                    && receipt.change.is_none() && receipt.config_failure.is_none()
+                    && view.status.failure == Some(receipt.issue))
         });
         column()
             .gap(px(SECTION_GAP))
@@ -223,7 +224,12 @@ impl Desktop {
             }))
     }
 
-    fn account_storage_error_page(theme: Theme, view: &AccountView, cx: &Context<Self>) -> Div {
+    fn account_storage_error_page(
+        &self,
+        theme: Theme,
+        view: &AccountView,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
         let (badge_label, badge_tone) = status_badge(view);
         let empty_env = view
@@ -237,11 +243,17 @@ impl Desktop {
                 .child(theme.heading(locale.text(Text::Account), 18.))
                 .child(theme.badge(locale.text(badge_label), badge_tone)),
         );
-        details = details.child(
-            theme
-                .caption(account_status_summary(view, locale))
-                .text_color(Tone::Rose.text(theme)),
-        );
+        // A registration receipt can confirm issuance even when the new
+        // credential could not be saved. Show the shared storage cause once.
+        let message = match self.account_inline_feedback(cx) {
+            Some(Err(AccountFormError::Command(receipt)))
+                if receipt.change.is_some() && view.status.failure == Some(receipt.issue) =>
+            {
+                super::failure::failure_message(&receipt, AccountPage::Overview, view, locale)
+            }
+            _ => account_status_summary(view, locale),
+        };
+        details = details.child(theme.caption(message).text_color(Tone::Rose.text(theme)));
         if !view.storage_path.is_empty() {
             details = details.child(theme.caption(view.storage_path.clone()));
         }

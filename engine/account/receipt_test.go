@@ -1,0 +1,164 @@
+package account
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"reflect"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type fullAccountStore struct{ Store }
+
+func (store fullAccountStore) Update(ctx context.Context, apply func(Record) (Record, error)) (Record, error) {
+	current, err := store.Load(ctx)
+	if err != nil {
+		return Record{}, err
+	}
+	next, err := apply(cloneRecord(current))
+	if err != nil || reflect.DeepEqual(current, next) {
+		return current, err
+	}
+	return Record{}, &fs.PathError{Op: "write", Path: "private.account.json", Err: syscall.ENOSPC}
+}
+
+// Rust consumes the same wire values. Exercise the command boundary here so
+// a change in error composition cannot silently erase a recovery step.
+func TestAccountFailureReceipts(t *testing.T) {
+	data, err := os.ReadFile("../../testdata/network/account-failures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want map[string]any
+	if err := json.Unmarshal(data, &want); err != nil {
+		t.Fatal(err)
+	}
+
+	config, issued := accountFixture(t)
+	record := cachedRecord(issued)
+	record.PendingEmail = PendingEmail{Address: "new@example.test", Challenge: Challenge{ID: "delivered"}}
+	store := &MemoryStore{record: record}
+	config.Store = fullAccountStore{store}
+	var response *http.Response
+	var requestErr error
+	config.Client = clientFunc(func(*http.Request) (*http.Response, error) { return response, requestErr })
+	service := testService(t, config)
+	before, _ := service.Snapshot()
+	ctx := t.Context()
+	got := make(map[string]CommandFailure)
+	check := func(name string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s unexpectedly succeeded", name)
+		}
+		got[name] = DescribeCommandFailure(err)
+	}
+
+	issued.Username = "alice"
+	response = accountReply(t, http.StatusOK, issued)
+	check("password", service.SetPassword(ctx, before.Account, "alice", "test-password"))
+	response = accountReply(t, http.StatusOK, issued)
+	check("login", service.Login(ctx, "alice", "test-password"))
+	response = accountReply(t, http.StatusOK, Profile{Revision: 1, Nickname: Nickname{Value: "Alice"}})
+	check("nickname", service.SetNickname(ctx, before.Account, "Alice"))
+	response = accountReply(t, http.StatusOK, Profile{Revision: 1, Email: record.PendingEmail.Address})
+	check("profile_email", service.ConfirmProfileEmail(ctx, before.Account, "delivered", "code"))
+	if status, _ := service.Snapshot(); status.Username != before.Username || status.Profile != before.Profile || status.Failure.Code != "" {
+		t.Fatal("an unsaved command replaced persistent account status")
+	}
+
+	response = accountReply(t, http.StatusServiceUnavailable, struct{}{})
+	_, err = service.RefreshOnce(ctx)
+	check("http", err)
+	response = nil
+	requestErr = &net.DNSError{Name: "private.invalid"}
+	check("dns", service.RevokeCredential(ctx, before.Account, issued.Credential))
+	requestErr = context.DeadlineExceeded
+	check("reply_lost", service.RevokeCredential(ctx, before.Account, issued.Credential))
+	requestErr = nil
+	response = accountReply(t, http.StatusOK, struct{}{})
+	check("revoke", service.RevokeCredential(ctx, before.Account, issued.Credential))
+	if status, _ := service.Snapshot(); status.Failure.Code != FailureCredentialRevoked {
+		t.Fatal("failed persistence undid the confirmed revocation")
+	}
+	response = accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentialRevoked})
+	_, err = service.RefreshOnce(ctx)
+	check("refusal", err)
+	skewed := config
+	skewed.Now = func() time.Time { return time.Unix(int64(issued.ExpiresAt)+1, 0) }
+	response = accountReply(t, http.StatusOK, issued)
+	check("clock", testService(t, skewed).SetPassword(ctx, before.Account, "alice", "test-password"))
+
+	setup := Record{Issuer: service.issuer(), SetupSecret: issued.Secret}
+	config.Store = fullAccountStore{&MemoryStore{record: setup}}
+	fresh := testService(t, config)
+	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60})
+	check("email_delivery", fresh.RequestEmail(ctx, "new@example.test"))
+	response = accountReply(t, http.StatusOK, issued)
+	check("registration", fresh.Register(ctx))
+
+	config.Store = store
+	replacement := cachedRecord(otherAccount(t, config, issued))
+	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+		_, err := store.Update(ctx, func(Record) (Record, error) { return replacement, nil })
+		return accountReply(t, http.StatusTooManyRequests, fault{Kind: "nickname_cooldown", Profile: Profile{Revision: 2}}), err
+	})
+	editor := testService(t, config)
+	err = editor.SetNickname(ctx, before.Account, "another")
+	if !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("switch lost: %v", err)
+	}
+	check("switched", err)
+
+	wire, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actual map[string]any
+	if err := json.Unmarshal(wire, &actual); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(actual, want) {
+		t.Fatalf("unexpected command receipts: %s", wire)
+	}
+}
+
+func TestVerifiedPasswordChangeSurvivesConcurrentRevocation(t *testing.T) {
+	config, issued := accountFixture(t)
+	store := &MemoryStore{record: cachedRecord(issued)}
+	config.Store = store
+	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+		_, err := store.Update(t.Context(), func(current Record) (Record, error) {
+			current.Denial = denialCredentialRevoked
+			return current, nil
+		})
+		issued.Username = "alice"
+		return accountReply(t, http.StatusOK, issued), err
+	})
+	service := testService(t, config)
+	before, _ := service.Snapshot()
+	err := service.SetPassword(t.Context(), before.Account, "alice", "test-password")
+	got := DescribeCommandFailure(err)
+	after, _ := service.Snapshot()
+	if got.Change != PasswordChanged || got.Code != FailureCredentialRevoked || after.State != Denied {
+		t.Fatalf("lost the password change or replaced a newer denial: %+v, state %s", got, after.State)
+	}
+}
+
+func TestAdmissionRetainsFailureClassification(t *testing.T) {
+	config, _ := accountFixture(t)
+	service := testService(t, config)
+	issue := Failure{Code: FailureStorage, Storage: StorageFailure{Kind: StorageWriteFailed, Path: "private.account.json"}}
+	service.transition(Record{}, StorageError, issue, config.Now())
+	source := &Source{share: &ShareAuthorization{service: service}, address: "primary"}
+	got := source.ReserveRegistrationAuthorization()
+	if got.Cause == nil || got.Cause.Error() != string(FailureStorage) || DescribeFailure(got.Cause) != issue {
+		t.Fatalf("unexpected admission failure: %+v", got)
+	}
+}

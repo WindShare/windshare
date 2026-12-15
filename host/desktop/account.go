@@ -41,7 +41,7 @@ type AccountOperation struct {
 }
 
 type AccountFailure struct {
-	account.Failure
+	account.CommandFailure
 	ConfigFailure *ConfigFailure `json:"config_failure,omitempty"`
 }
 
@@ -297,9 +297,9 @@ func (a *Application) accountCommand(request Request) error {
 		a.syncAccountLocked()
 		result := &AccountOperation{ID: request.OperationID, State: "succeeded"}
 		if err != nil {
-			issue := account.DescribeFailure(err)
+			issue := account.DescribeCommandFailure(err)
 			result.State = "failed"
-			result.Error = &AccountFailure{Failure: issue, ConfigFailure: configFailure(string(issue.Code), err)}
+			result.Error = &AccountFailure{CommandFailure: issue, ConfigFailure: configFailure(string(issue.Code), err)}
 		}
 		a.accountView.Operation = result
 		fields := diagnostics.Fields{
@@ -309,6 +309,11 @@ func (a *Application) accountCommand(request Request) error {
 		}
 		if result.Error != nil {
 			result.Error.AddDiagnosticFields(fields)
+			// Editors may have suspended background monitoring. Reconcile the
+			// winning selection even if no other account view is visible.
+			if result.Error.SelectionChanged {
+				_ = a.requestAccountReload(request.OperationID)
+			}
 		}
 		a.deps.log("host.account_completed", fields)
 		a.resumeOfficialAuthorizationLocked(err == nil && refreshesOfficialAuthorization(input.Action))

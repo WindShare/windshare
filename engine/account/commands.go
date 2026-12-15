@@ -51,7 +51,7 @@ func (service *Service) Login(ctx context.Context, username, password string) er
 		}
 		return err
 	}
-	return service.install(ctx, previous, result, true)
+	return service.install(ctx, previous, result, sessionLogin)
 }
 
 // Resolve the credential from the shared store because another process may have
@@ -89,9 +89,9 @@ func (service *Service) SetPassword(ctx context.Context, accountID, username, pa
 			Username         string `json:"username"`
 			PasswordVerifier string `json:"password_verifier"`
 		}{canonical, verifier}, &result); err != nil {
-			return err
+			return mutationFailure(err)
 		}
-		return service.install(ctx, record, result, false)
+		return service.install(ctx, record, result, sessionPassword)
 	})
 }
 
@@ -115,16 +115,16 @@ func (service *Service) RequestEmail(ctx context.Context, email string) error {
 		Email        string `json:"email"`
 		ClientSecret string `json:"client_secret"`
 	}{Email: email, ClientSecret: previous.SetupSecret}, &challenge, EmailRequestTimeout); err != nil {
-		return err
+		return mutationFailure(err)
 	}
 	if !service.validEmailChallenge(challenge) {
-		return errInvalidRegistrationChallenge
+		return mutationFailure(errInvalidRegistrationChallenge)
 	}
 	// Issuing the email replaces the authority's previous challenge.
 	if err := service.updateProof(ctx, previous, func(*Proof) (*Proof, error) {
 		return &Proof{Challenge: challenge}, nil
 	}); err != nil {
-		return err
+		return afterConfirmation(VerificationSent, err)
 	}
 	service.transition(previous, EmailRequired, Failure{}, time.Time{})
 	return nil
@@ -184,14 +184,15 @@ func (service *Service) RevokeCredential(ctx context.Context, accountID string, 
 			struct {
 				Credential [16]byte `json:"credential"`
 			}{credential}, &result); err != nil {
-			return err
+			return mutationFailure(err)
 		}
 		target := Record{Credential: &Credential{ID: credential, Account: previous.Credential.Account}}
-		return service.recordDenial(ctx, target, denialCredentialRevoked, func(current Record) (Record, error) {
+		err := service.recordDenial(ctx, target, denialCredentialRevoked, func(current Record) (Record, error) {
 			if current.Credential != nil && current.Credential.ID == credential {
 				current.Denial = denialCredentialRevoked
 			}
 			return current, nil
 		})
+		return afterConfirmation(CredentialRevoked, err)
 	})
 }
