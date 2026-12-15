@@ -1,0 +1,152 @@
+package account
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestRecoverySeparatesTheCommandFromBackgroundRenewal(t *testing.T) {
+	failure := Failure{Code: FailureRateLimited}
+	for _, test := range []struct {
+		name     string
+		active   bool
+		deadline time.Time
+		want     RecoveryAction
+	}{
+		{"scheduled", true, time.Unix(100, 0), WaitForRetry},
+		{"inactive", false, time.Unix(100, 0), RetryLater},
+		{"no deadline", true, time.Time{}, RetryLater},
+	} {
+		status := Snapshot{State: Unavailable, Active: test.active, RetryAt: test.deadline, Failure: failure}
+		status.Recovery = status.recovery(issuancePendingVerification, "")
+		if status.Recovery != test.want {
+			t.Errorf("%s: recovery=%q", test.name, status.Recovery)
+		}
+		receipt := CommandFailure{Failure: failure, Attempt: Attempt{Operation: CommandRefresh, Outcome: Rejected}}
+		if got := commandRecovery(receipt, status); got != test.want {
+			t.Errorf("%s: refresh recovery=%q", test.name, got)
+		}
+		receipt.Attempt.Operation = CommandPassword
+		if got := commandRecovery(receipt, status); got != RetryLater {
+			t.Errorf("%s: password recovery=%q", test.name, got)
+		}
+	}
+}
+
+func TestCommandAdviceBelongsToTheOriginalCredential(t *testing.T) {
+	config, issued := accountFixture(t)
+	original := cachedRecord(issued)
+	config.Store = &MemoryStore{record: original}
+	current, _ := testService(t, config).Snapshot()
+	denial := &fault{Kind: "denied", Reason: denialCredentialRevoked}
+	err := CommandPassword.bindFailure(original, Confirmed.failure(denial))
+	if !errors.Is(err, denial) {
+		t.Fatal("lost the underlying refusal")
+	}
+	for _, replacement := range []Snapshot{
+		{Selection: Selected, Account: "another", Credential: "other", Username: "alice"},
+		{Selection: Selected, Account: current.Account, Credential: "replacement"},
+	} {
+		receipt := ResolveCommandFailure(err, replacement)
+		if receipt.Attempt != (Attempt{Operation: CommandPassword, Outcome: Confirmed}) || receipt.Code != FailureCredentialRevoked || !receipt.SelectionChanged || receipt.Recovery != CheckAccount {
+			t.Fatalf("applied an old credential failure to the new selection: %+v", receipt)
+		}
+	}
+}
+
+func TestCommandRecoveryPriority(t *testing.T) {
+	for _, test := range []struct {
+		code      FailureCode
+		operation Operation
+		outcome   RemoteOutcome
+		want      RecoveryAction
+	}{
+		{FailureCredentialRevoked, CommandPassword, Confirmed, UseNewPassword},
+		{FailureInvalidDeviceCredential, CommandPassword, Confirmed, UseNewPassword},
+		{FailureStorage, CommandPassword, Confirmed, ""},
+		{FailureCredentialRevoked, CommandPassword, Rejected, SignInIfConfigured},
+		{FailureAccountBlocked, CommandPassword, Confirmed, ""},
+		{FailureInvalidLogin, CommandLogin, Rejected, ""},
+		{FailureEmailCodeIncorrect, CommandVerify, Rejected, EnterEmailCode},
+		{FailureEmailCodeRejected, CommandVerify, Rejected, RequestEmailCode},
+		{FailureRateLimited, CommandNickname, Confirmed, ""},
+		{FailureTimeout, CommandNickname, Unconfirmed, CheckChange},
+		{FailureStorage, CommandRevoke, Confirmed, ""},
+		{FailureSetupExpired, CommandRegister, NotSubmitted, RestartRegistration},
+		{FailureUnreachable, CommandPassword, Unconfirmed, UseNewPassword},
+		{FailureUnreachable, CommandRevokeCurrent, Unconfirmed, CheckDevice},
+		{FailureUnreachable, CommandRevoke, Unconfirmed, RetryRevocation},
+		{FailureUnreachable, CommandVerify, Unconfirmed, CheckRegistration},
+		{FailureUnreachable, CommandResume, Unconfirmed, CheckRegistration},
+		{FailureUnreachable, CommandResume, NotSubmitted, CheckRegistration},
+		{FailureUnreachable, CommandEmail, Unconfirmed, CheckDelivery},
+		{FailureUnreachable, CommandRegister, Unconfirmed, CheckRegistration},
+	} {
+		receipt := CommandFailure{Code: test.code, Attempt: Attempt{Operation: test.operation, Outcome: test.outcome}}
+		current := Snapshot{}
+		switch test.operation {
+		case CommandVerify:
+			current.EmailCodePending = test.code == FailureEmailCodeIncorrect
+		case CommandNickname:
+			current.ProfileReview.Nickname = test.outcome == Unconfirmed
+		}
+		if got := commandRecovery(receipt, current); got != test.want {
+			t.Errorf("%+v: recovery=%q, want %q", receipt, got, test.want)
+		}
+	}
+}
+
+func TestFeedbackFollowsOnlyTheOriginalDelivery(t *testing.T) {
+	for _, op := range []Operation{CommandEmail, CommandRequestProfileEmail} {
+		t.Run(string(op), func(t *testing.T) {
+			active := Snapshot{State: EmailRequired, Recovery: EnterEmailCode, registrationCodeID: "first"}
+			expired := Snapshot{State: EmailRequired, Recovery: RequestEmailCode}
+			replacement := active
+			replacement.registrationCodeID = "second"
+			if op == CommandRequestProfileEmail {
+				expired = Snapshot{State: Ready, Account: "alice", Credential: "device"}
+				active, replacement = expired, expired
+				active.PendingEmail.Challenge.ID = "first"
+				replacement.PendingEmail.Challenge.ID = "second"
+			}
+			for _, action := range []RecoveryAction{EnterEmailCode, UseSessionCode} {
+				sent := CommandFailure{owner: commandOwner{delivery: deliveryKey{id: "first"}}, Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: action}
+				if got := sent.FollowUp(active); got != sent {
+					t.Fatalf("live delivery changed: %+v", got)
+				}
+				if got := sent.FollowUp(expired); got.Recovery != RequestEmailCode || got.Attempt != sent.Attempt {
+					t.Fatalf("expired: %+v", got)
+				}
+				retired := sent.FollowUp(replacement)
+				if retired.Recovery != "" || retired.Attempt != sent.Attempt || retired.FollowUp(active) != retired {
+					t.Fatalf("another delivery inherited the original suggestion: %+v", retired)
+				}
+			}
+		})
+	}
+}
+
+func TestFeedbackRetiresOnlyUnavailableActions(t *testing.T) {
+	current := Snapshot{Account: "alice", Credential: "original", State: Ready}
+	current.PendingLogin.ID = "login"
+	current.ProfileReview.Nickname = true
+	next := current
+	next.PendingLogin.ID = "other"
+	login := CommandFailure{owner: commandOwner{loginID: current.PendingLogin.ID}, Attempt: Attempt{Operation: CommandLogin, Outcome: Confirmed}, Effect: AwaitingSave, Recovery: FinishLogin}
+	if got := login.FollowUp(next); got.Recovery != "" || got.Effect != AwaitingSave || got.Attempt != login.Attempt {
+		t.Fatalf("inherited another sign-in: %+v", got)
+	}
+	edit := CommandFailure{Attempt: Attempt{Operation: CommandNickname, Outcome: Unconfirmed}, Recovery: CheckChange}
+	if got := edit.FollowUp(next); got != edit {
+		t.Fatal("an unrelated login retired the profile review")
+	}
+	next.ProfileReview = ProfileReview{Email: true}
+	if got := edit.FollowUp(next); got.Recovery != "" || got.Attempt != edit.Attempt {
+		t.Fatalf("another field kept nickname review active: %+v", got)
+	}
+	next.State, next.Failure.Code, next.Recovery = Denied, FailureCredentialRevoked, SignInAgain
+	if got := edit.FollowUp(next); got.Code != FailureCredentialRevoked || got.Recovery != SignInAgain || got.Attempt != edit.Attempt {
+		t.Fatalf("lost original edit after refusal: %+v", got)
+	}
+}

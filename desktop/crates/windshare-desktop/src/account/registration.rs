@@ -1,24 +1,82 @@
+use super::{AccountFormError, account_status_summary};
 use crate::{
     localization::{Text, language},
     motion::{SpiritMood, frame_ticker, scaled_spirit},
 };
 use gpui::{App, Context, Div, Role, Window, prelude::*, px};
 use std::time::{Duration, Instant};
-use windshare_host::{AccountState, AccountView};
+use windshare_host::{AccountCommand, AccountRecovery, AccountState, AccountView};
 use windshare_ui::{Button, Icon, Theme, Tone, column, row};
+
+// The active setup owns the next action. Dismissing an alert must not
+// turn a read of an existing issuance into a new registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationIntent {
+    Create,
+    Check,
+    Finish,
+}
+
+impl RegistrationIntent {
+    pub(super) const fn for_view(view: &AccountView) -> Self {
+        match view.status.recovery {
+            Some(AccountRecovery::CheckRegistration) => Self::Check,
+            Some(AccountRecovery::ResumeRegistration) => Self::Finish,
+            _ => Self::Create,
+        }
+    }
+
+    // A fresh verification can be required while relay access remains blocked.
+    pub(super) const fn needs_email(view: &AccountView) -> bool {
+        view.status.signed_out()
+            && matches!(
+                view.status.recovery,
+                Some(AccountRecovery::RequestEmailCode | AccountRecovery::EnterEmailCode)
+            )
+    }
+
+    pub(super) const fn is_lookup(self) -> bool {
+        matches!(self, Self::Check | Self::Finish)
+    }
+
+    pub(super) const fn detail(self) -> Text {
+        match self {
+            Self::Create => Text::AccountRegistrationDetail,
+            Self::Check => Text::RegistrationPending,
+            Self::Finish => Text::RegistrationUnsaved,
+        }
+    }
+
+    pub(super) const fn label(self, retry: bool) -> Text {
+        match self {
+            Self::Check => Text::CheckRegistration,
+            Self::Finish => Text::FinishRegistration,
+            Self::Create if retry => Text::RetryConnection,
+            Self::Create => Text::CreateAccount,
+        }
+    }
+
+    pub(super) const fn command(self) -> AccountCommand {
+        match self {
+            Self::Check | Self::Finish => AccountCommand::Resume,
+            Self::Create => AccountCommand::Register,
+        }
+    }
+}
 
 pub(super) fn registration_panel_view(
     theme: Theme,
     view: &AccountView,
     registering: bool,
     visible: bool,
-    create_button: Button,
-    login_button: Button,
+    actions: [Button; 2],
+    feedback: Option<&Result<Text, AccountFormError>>,
     cx: &App,
 ) -> Div {
     let locale = language(cx);
+    let intent = RegistrationIntent::for_view(view);
     let progress = match view.status.state {
-        AccountState::Ready if !view.status.account.is_empty() => Some(1000),
+        AccountState::Ready if view.status.selected().is_some() => Some(1000),
         AccountState::Registering {
             registration_permille,
         } => Some(registration_permille),
@@ -39,11 +97,31 @@ pub(super) fn registration_panel_view(
                         0.45,
                         cx.reduce_motion() || !visible,
                     ))
-                    .child(theme.heading(locale.text(Text::AccountSetup), 20.)),
+                    .child(theme.heading(
+                        locale.text(if intent.is_lookup() {
+                            Text::CheckingRegistration
+                        } else {
+                            Text::AccountSetup
+                        }),
+                        20.,
+                    )),
             )
             .child(RegistrationProgress { permille, visible })
             .child(theme.caption(locale.text(Text::AccountRegistrationWait)));
     }
+    // A receipt already explains the unresolved registration. After it is
+    // dismissed, use the current setup state to describe the same action.
+    let detail = if feedback.is_none()
+        && matches!(
+            view.status.state,
+            AccountState::TemporarilyUnavailable | AccountState::Denied
+        ) {
+        Some(account_status_summary(view, locale))
+    } else if intent.is_lookup() && feedback.is_some() {
+        None
+    } else {
+        Some(locale.text(intent.detail()).to_owned())
+    };
     column()
         .gap(px(24.))
         .child(
@@ -56,16 +134,10 @@ pub(super) fn registration_panel_view(
                         .min_w_0()
                         .gap(px(5.))
                         .child(theme.heading(locale.text(Text::AccountRegistrationBenefit), 18.))
-                        .child(theme.caption(locale.text(Text::AccountRegistrationDetail))),
+                        .when_some(detail, |col, text| col.child(theme.caption(text))),
                 ),
         )
-        .child(
-            row()
-                .flex_wrap()
-                .gap(px(8.))
-                .child(create_button)
-                .child(login_button),
-        )
+        .child(row().flex_wrap().gap(px(8.)).children(actions))
 }
 
 #[derive(IntoElement)]

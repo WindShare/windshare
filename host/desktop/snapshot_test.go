@@ -287,7 +287,7 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 			changed: make(chan struct{}),
 			status: account.Snapshot{
 				State:      account.StorageError,
-				Reason:     relayconfig.ErrEmptyConfigFileEnv.Error(),
+				Failure:    account.Failure{Code: account.FailureStorage},
 				StorageErr: relayconfig.ErrEmptyConfigFileEnv,
 			},
 		},
@@ -312,7 +312,7 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 			changed: make(chan struct{}),
 			status: account.Snapshot{
 				State:      account.StorageError,
-				Reason:     localAccountErr.Error(),
+				Failure:    account.DescribeFailure(localAccountErr),
 				StorageErr: localAccountErr,
 			},
 		},
@@ -321,7 +321,7 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 		close: func(context.Context) error { return nil },
 	})
 	t.Cleanup(func() { _ = localAccountApp.close() })
-	if view := localAccountApp.snapshot().Account; view == nil || view.ConfigFailure != nil {
+	if view := localAccountApp.snapshot().Account; view == nil || view.ConfigFailure != nil || view.StoragePath != "/tmp/windshare/config.json.account.json.lock" {
 		t.Fatalf("local .account.json failure wrongly projected ConfigFailure: %+v", view)
 	}
 
@@ -371,8 +371,8 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 	accountApp.work.Wait()
 	if acctView := accountApp.snapshot().Account; acctView == nil || acctView.Operation == nil ||
 		acctView.Operation.State != "failed" || acctView.Operation.Error == nil ||
-		acctView.Operation.Error.EngineCode != "" {
-		t.Fatalf("account command error = %+v, want failed without EngineCode", acctView)
+		acctView.Operation.Error.Code != account.FailureUnreachable {
+		t.Fatalf("account command error = %+v, want account service unreachable", acctView)
 	}
 
 	// Engine boundaries preserve structured EngineCode.

@@ -1,5 +1,9 @@
+mod feedback;
+mod login;
+
 use super::{
-    AccountFormError, AccountPage, AccountScreen, EmailPurpose, EmailStep, can_register_account,
+    AccountEntry, AccountFormError, AccountPage, AccountScreen, EmailPurpose, EmailStep,
+    RegistrationIntent, can_register_account, review::ProfileReview,
 };
 use crate::{
     flow_state::COPY_FEEDBACK_MS,
@@ -11,7 +15,9 @@ use gpui::{
     Subscription, Window,
 };
 use std::time::Duration;
-use windshare_host::{AccountCommand, AccountRequest, AccountState, AccountView};
+use windshare_host::{
+    AccountAction, AccountCommand, AccountRequest, AccountView, EmailCodeDelivery,
+};
 use windshare_ui::{Input, InputEvent};
 
 #[derive(Clone)]
@@ -47,10 +53,12 @@ pub struct AccountDialog {
     pub(super) password: Entity<Input>,
     pub(super) email: Entity<Input>,
     pub(super) code: Entity<Input>,
+    delivery: Option<EmailCodeDelivery>,
     pub(super) page: AccountScreen<String>,
     pub(super) origin: AccountOrigin,
     source: AccountSource,
     in_flight_id: Option<String>,
+    pub(super) review: ProfileReview,
     pub(super) feedback: Option<Result<Text, AccountFormError>>,
     pub(super) uid_copied: bool,
     copy_sequence: usize,
@@ -101,7 +109,11 @@ impl AccountDialog {
                 }));
                 match &host.read(cx).model().account_request {
                     AccountRequest::Pending { id, action }
-                        if initial_page.matches_pending_action(*action) =>
+                        if initial_page.matches_pending_action(*action)
+                            || *action == windshare_host::AccountAction::RefreshProfile
+                                && host.read(cx).model().account.as_ref().is_some_and(|view| {
+                                    super::ProfileField::pending(initial_page, view).is_some()
+                                }) =>
                     {
                         Some(id.clone())
                     }
@@ -116,10 +128,12 @@ impl AccountDialog {
             password,
             email,
             code,
+            delivery: None,
             page: AccountScreen::Overview,
             origin,
             source,
             in_flight_id,
+            review: ProfileReview::Idle,
             feedback: None,
             uid_copied: false,
             copy_sequence: 0,
@@ -171,7 +185,7 @@ impl AccountDialog {
     pub fn will_complete_on(&self, model: &windshare_host::Model) -> bool {
         self.page() != AccountPage::Overview
             && self.in_flight_id.as_deref().is_some_and(|tracked| {
-                matches!(&model.account_request, AccountRequest::Succeeded { id } if id == tracked)
+                matches!(&model.account_request, AccountRequest::Succeeded { id, .. } if id == tracked)
             })
     }
 
@@ -197,18 +211,28 @@ impl AccountDialog {
     }
 
     fn target_changed(&self, view: &AccountView) -> bool {
-        self.page
-            .target()
-            .is_some_and(|target| target != &view.status.account)
+        self.review.stale(view)
+            || self.page.target().is_some_and(|target| {
+                view.status.signed_out()
+                    || view
+                        .status
+                        .selected()
+                        .is_some_and(|device| target != &device.account)
+            })
     }
 
     fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
+        if self.review.required() {
+            return None;
+        }
         let input = match self.page {
             AccountScreen::Login | AccountScreen::Credentials(_) => &self.username,
             AccountScreen::Nickname(_) => &self.nickname,
             AccountScreen::Email(_, EmailStep::Code) => &self.code,
             AccountScreen::Email(_, EmailStep::Address) => &self.email,
-            AccountScreen::Overview | AccountScreen::Registration => return None,
+            AccountScreen::Overview | AccountScreen::Registration | AccountScreen::PendingLogin => {
+                return None;
+            }
         };
         Some(input.read(cx).focus_handle(cx))
     }
@@ -222,11 +246,14 @@ impl AccountDialog {
         let Some(view) = self.view(cx) else {
             return false;
         };
-        if self.busy(cx) || self.target_changed(view) {
+        if self.busy(cx) || view.status.unknown() || self.target_changed(view) {
             return false;
         }
+        if self.review.required() {
+            return view.can_edit_profile() && self.page.target().is_some();
+        }
         match self.page() {
-            AccountPage::Overview => false,
+            AccountPage::Overview | AccountPage::PendingLogin => false,
             AccountPage::Registration => self.can_register(cx),
             AccountPage::Login | AccountPage::Credentials(()) => {
                 !self.username.read(cx).value().trim().is_empty()
@@ -256,7 +283,7 @@ impl AccountDialog {
         cx: &Context<Self>,
     ) -> bool {
         let available = match purpose {
-            EmailPurpose::Registration => view.status.state == AccountState::EmailRequired,
+            EmailPurpose::Registration => RegistrationIntent::needs_email(view),
             EmailPurpose::Profile(()) => view.can_edit_profile(),
         };
         if !available {
@@ -264,7 +291,9 @@ impl AccountDialog {
         }
         match step {
             EmailStep::Code => {
-                purpose.has_code(view) && !self.code.read(cx).value().trim().is_empty()
+                purpose.has_code(view)
+                    && self.delivery.is_some()
+                    && !self.code.read(cx).value().trim().is_empty()
             }
             EmailStep::Address => {
                 let address = self.email.read(cx).value().trim();
@@ -288,7 +317,8 @@ impl AccountDialog {
         let Some(view) = self.view(cx).cloned() else {
             return false;
         };
-        if page.target().is_some() && (view.status.account.is_empty() || self.target_changed(&view))
+        if page.target().is_some()
+            && (view.status.selected().is_none() || self.target_changed(&view))
         {
             return false;
         }
@@ -321,7 +351,14 @@ impl AccountDialog {
             }
             _ => None,
         };
-        self.page = page.map_target(|()| view.status.account.clone());
+        self.review = ProfileReview::for_page(page, &view);
+        self.page = page.map_target(|()| {
+            view.status
+                .selected()
+                .expect("account page requires a selected device")
+                .account
+                .clone()
+        });
         if page == AccountPage::Nickname(()) {
             self.nickname
                 .update(cx, |input, cx| input.set_value(nickname, cx));
@@ -332,21 +369,10 @@ impl AccountDialog {
         }
         self.feedback = None;
         self.clear_secrets(cx);
+        self.delivery = self.page.code_delivery(&view);
         self.username
             .update(cx, |input, cx| input.set_value(username, cx));
         true
-    }
-
-    pub(super) fn register(&mut self, cx: &mut Context<Self>) {
-        if !self.can_register(cx) {
-            return;
-        }
-        self.page = AccountScreen::Registration;
-        self.feedback = None;
-        self.dispatch_command(AccountCommand::Register, cx);
-        // The primary button leaves the tree while the account is being created.
-        cx.emit(AccountDialogEvent::FocusChanged);
-        cx.notify();
     }
 
     pub(super) fn submit(&mut self, cx: &mut Context<Self>) {
@@ -362,6 +388,9 @@ impl AccountDialog {
         };
         let registering = self.page() == AccountPage::Registration;
         self.feedback = None;
+        if !self.review.required() {
+            self.review = ProfileReview::Idle;
+        }
         self.dispatch_command(command, cx);
         // The primary button leaves the tree while the account is being created.
         if registering {
@@ -379,9 +408,14 @@ impl AccountDialog {
     }
 
     fn build_command(&self, cx: &Context<Self>) -> Option<AccountCommand> {
+        if self.review.required() {
+            return self.review.command(self.page.target()?);
+        }
         match &self.page {
-            AccountScreen::Overview => None,
-            AccountScreen::Registration => Some(AccountCommand::Register),
+            AccountScreen::Overview | AccountScreen::PendingLogin => None,
+            AccountScreen::Registration => {
+                Some(RegistrationIntent::for_view(self.view(cx)?).command())
+            }
             AccountScreen::Login | AccountScreen::Credentials(_) => {
                 let username = self.username.read(cx).value().trim().to_owned();
                 let password = self.password.read(cx).value().to_owned();
@@ -399,11 +433,11 @@ impl AccountDialog {
                 account_id: account_id.clone(),
                 nickname: self.nickname.read(cx).value().trim().into(),
             }),
-            AccountScreen::Email(EmailPurpose::Registration, EmailStep::Code) => {
-                Some(AccountCommand::Verify {
-                    code: self.code.read(cx).value().trim().into(),
-                })
-            }
+            AccountScreen::Email(_, EmailStep::Code) => Some(
+                self.delivery
+                    .as_ref()?
+                    .command(self.code.read(cx).value().trim().into()),
+            ),
             AccountScreen::Email(EmailPurpose::Registration, EmailStep::Address) => {
                 Some(AccountCommand::Email {
                     email: self.email.read(cx).value().trim().into(),
@@ -413,14 +447,6 @@ impl AccountDialog {
                 Some(AccountCommand::RequestProfileEmail {
                     account_id: account_id.clone(),
                     email: self.email.read(cx).value().trim().into(),
-                })
-            }
-            AccountScreen::Email(EmailPurpose::Profile(account_id), EmailStep::Code) => {
-                let pending = self.view(cx)?.status.pending_email.as_ref()?;
-                Some(AccountCommand::ConfirmProfileEmail {
-                    account_id: account_id.clone(),
-                    challenge: pending.challenge.id.clone(),
-                    code: self.code.read(cx).value().trim().into(),
                 })
             }
         }
@@ -450,8 +476,8 @@ impl AccountDialog {
     pub(super) fn copy_uid(&mut self, cx: &mut Context<Self>) {
         let Some(uid) = self
             .view(cx)
-            .map(|view| view.status.account.clone())
-            .filter(|uid| !uid.is_empty())
+            .and_then(|view| view.status.selected())
+            .map(|device| device.account.clone())
         else {
             return;
         };
@@ -492,38 +518,73 @@ impl AccountDialog {
             return;
         };
         let previous_page = self.page();
+        let was_reviewing = self.review.required();
         let mut completed_toast = None;
-        if self.target_changed(view) {
-            self.close_stale_edit(cx);
-        } else {
-            if let Some(tracked) = self.in_flight_id.as_deref() {
-                match &model.account_request {
-                    AccountRequest::Succeeded { id } if id == tracked => {
-                        self.in_flight_id = None;
-                        completed_toast = self.completed(view, cx);
-                    }
-                    AccountRequest::Failed { id, error } if id == tracked => {
-                        self.in_flight_id = None;
-                        let form_error = AccountFormError::from(error.clone());
-                        if matches!(form_error, AccountFormError::AccountChanged)
-                            && self.page.target().is_some()
-                        {
-                            self.close_stale_edit(cx);
-                        } else {
-                            self.feedback = Some(Err(form_error));
-                        }
-                    }
-                    _ => {}
+        let switched = self.target_changed(view);
+        if let Some(previous) = &previous_model.account {
+            self.reconcile_feedback(previous, model, view, cx);
+        }
+        let tracked = self.in_flight_id.as_deref();
+        match &model.account_request {
+            AccountRequest::Failed { id, .. } if tracked == Some(id.as_str()) => {
+                self.in_flight_id = None;
+                self.show_failure(model, id, view, switched, cx);
+            }
+            _ if switched => {
+                // The new selection may arrive before the old command finishes.
+                // Close the form immediately but keep tracking its receipt.
+                if !matches!(&model.account_request, AccountRequest::Pending { id, .. } if tracked == Some(id.as_str()))
+                {
+                    self.in_flight_id = None;
+                }
+                self.leave_editor(cx);
+                if !matches!(self.feedback, Some(Err(AccountFormError::Command { .. }))) {
+                    self.feedback = Some(Err(AccountFormError::AccountChanged));
                 }
             }
-            if !self.target_changed(view) {
-                self.reconcile_page(view, cx);
+            AccountRequest::Rejected { id, action, error } if tracked == Some(id.as_str()) => {
+                self.in_flight_id = None;
+                if !matches!(self.feedback, Some(Err(AccountFormError::AccountChanged))) {
+                    self.feedback = Some(Err(AccountFormError::Submission {
+                        action: *action,
+                        error: error.clone(),
+                    }));
+                }
+            }
+            AccountRequest::Succeeded { id, completed } if tracked == Some(id.as_str()) => {
+                self.in_flight_id = None;
+                if previous_page == AccountPage::PendingLogin {
+                    let switched = matches!(completed, AccountAction::CompleteLogin);
+                    cx.emit(AccountDialogEvent::Completed(
+                        switched.then_some(Text::AccountSignedIn),
+                    ));
+                    return;
+                }
+                if !self.review.checked() {
+                    completed_toast = self.completed(*completed, view, cx);
+                }
+            }
+            _ => {}
+        }
+        // The account snapshot can arrive before its command receipt. Keep the
+        // submitting page until we know which action actually completed.
+        if self.in_flight_id.is_none()
+            && (!view.status.unknown() || self.page() == AccountPage::PendingLogin)
+        {
+            self.reconcile_page(previous_model.account.as_ref(), view, cx);
+        }
+        if !view.status.unknown() {
+            self.reconcile_delivery(view, cx);
+            if self.in_flight_id.is_none() {
+                self.review.reconcile(self.page(), view);
             }
         }
         if let Some(event) =
             self.host_update_event(previous_page, previous_model, view, completed_toast)
         {
             cx.emit(event);
+        } else if was_reviewing != self.review.required() {
+            cx.emit(AccountDialogEvent::FocusChanged);
         }
         cx.notify();
     }
@@ -542,39 +603,55 @@ impl AccountDialog {
             let had_no_account = previous_model
                 .account
                 .as_ref()
-                .is_some_and(|prev| prev.status.account.is_empty());
-            if self.feedback.is_none() && had_no_account && !view.status.account.is_empty() {
+                .is_some_and(|prev| prev.status.signed_out());
+            if self.feedback.is_none() && had_no_account && view.status.selected().is_some() {
                 return Some(AccountDialogEvent::Completed(None));
             }
         }
         (self.page() != previous_page).then_some(AccountDialogEvent::PageChanged)
     }
 
-    fn reconcile_page(&mut self, view: &AccountView, cx: &mut Context<Self>) {
+    fn reconcile_page(
+        &mut self,
+        previous: Option<&AccountView>,
+        view: &AccountView,
+        cx: &mut Context<Self>,
+    ) {
+        let checking_registration = RegistrationIntent::for_view(view).is_lookup();
         match &mut self.page {
+            AccountScreen::PendingLogin if view.status.pending_login.is_none() => {
+                self.reconcile_login(previous, view, cx);
+            }
             AccountScreen::Registration | AccountScreen::Email(EmailPurpose::Registration, _)
-                if !view.status.account.is_empty() =>
+                if view.status.selected().is_some() =>
             {
                 self.page = AccountScreen::Overview;
-                self.feedback = None;
+                if !matches!(&self.feedback, Some(Err(AccountFormError::Command { receipt, .. })) if receipt.issue.selection_changed || receipt.belongs_to_registration(&view.status))
+                {
+                    self.feedback = None;
+                }
                 self.clear_secrets(cx);
             }
-            AccountScreen::Registration if view.status.state == AccountState::EmailRequired => {
+            AccountScreen::Email(EmailPurpose::Registration, _) if checking_registration => {
+                self.page = AccountScreen::Registration;
+                self.clear_secrets(cx);
+            }
+            AccountScreen::Registration if RegistrationIntent::needs_email(view) => {
                 self.page = EmailPurpose::Registration.entry(view);
-                self.feedback = None;
             }
             AccountScreen::Email(EmailPurpose::Registration, _)
-                if view.status.state != AccountState::EmailRequired =>
+                if !RegistrationIntent::needs_email(view) =>
             {
-                self.page = AccountScreen::entry(view).0;
+                self.page = AccountEntry::for_selection(view).page();
+                self.clear_secrets(cx);
             }
             AccountScreen::Nickname(_) | AccountScreen::Email(EmailPurpose::Profile(_), _)
                 if !view.can_edit_profile() =>
             {
-                self.page = AccountScreen::Overview;
+                self.leave_editor(cx);
             }
             AccountScreen::Nickname(_) if view.nickname_locked_until().is_some() => {
-                self.page = AccountScreen::Overview;
+                self.leave_editor(cx);
             }
             AccountScreen::Email(purpose, step @ EmailStep::Code) if !purpose.has_code(view) => {
                 *step = EmailStep::Address;
@@ -583,10 +660,9 @@ impl AccountDialog {
         }
     }
 
-    fn close_stale_edit(&mut self, cx: &mut Context<Self>) {
+    fn leave_editor(&mut self, cx: &mut Context<Self>) {
+        self.review = ProfileReview::Idle;
         self.page = AccountScreen::Overview;
-        self.in_flight_id = None;
-        self.feedback = Some(Err(AccountFormError::AccountChanged));
         self.clear_secrets(cx);
     }
 
@@ -596,9 +672,19 @@ impl AccountDialog {
         self.code.update(cx, |input, cx| input.set_value("", cx));
     }
 
-    fn completed(&mut self, view: &AccountView, cx: &mut Context<Self>) -> Option<Text> {
+    fn completed(
+        &mut self,
+        completed: AccountAction,
+        view: &AccountView,
+        cx: &mut Context<Self>,
+    ) -> Option<Text> {
         let message = match &mut self.page {
-            AccountScreen::Registration if view.status.state == AccountState::EmailRequired => {
+            AccountScreen::Email(EmailPurpose::Registration, _) | AccountScreen::Registration
+                if completed == AccountAction::Resume =>
+            {
+                Text::AccountRestored
+            }
+            AccountScreen::Registration if RegistrationIntent::needs_email(view) => {
                 self.page = EmailPurpose::Registration.entry(view);
                 return None;
             }
@@ -608,7 +694,6 @@ impl AccountDialog {
             AccountScreen::Nickname(_) => Text::NicknameSaved,
             AccountScreen::Email(purpose, step @ EmailStep::Address) => {
                 *step = purpose.step(view);
-                self.code.update(cx, |input, cx| input.set_value("", cx));
                 return None;
             }
             AccountScreen::Email(EmailPurpose::Registration, EmailStep::Code) => {
@@ -617,7 +702,7 @@ impl AccountDialog {
             AccountScreen::Email(EmailPurpose::Profile(_), EmailStep::Code) => {
                 Text::ProfileEmailSaved
             }
-            AccountScreen::Overview => return None,
+            AccountScreen::Overview | AccountScreen::PendingLogin => return None,
         };
         self.clear_secrets(cx);
         self.page = AccountScreen::Overview;

@@ -282,7 +282,7 @@ func failureRecoveryAdvice(code engine.FailureCode) string {
 	case engine.FailureRelayAnonymousDisallowed:
 		return "Run wind account register or wind account login, then retry."
 	case engine.FailureAccountStorageError:
-		return "Repair or remove it, then retry."
+		return "Check the file and its permissions. Back it up before making changes."
 	case engine.FailureRelayNotFound:
 		return "Retry the original link."
 	case engine.FailureOutputNoSpace:

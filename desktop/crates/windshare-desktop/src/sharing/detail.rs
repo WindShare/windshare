@@ -56,7 +56,7 @@ impl Desktop {
         if share.has_link_stage() {
             self.active_share_detail(theme, share, window, cx)
         } else {
-            Self::settled_share_detail(theme, share, cx)
+            self.settled_share_detail(theme, share, cx)
         }
     }
 
@@ -159,8 +159,20 @@ impl Desktop {
             .children(omission_details(theme, share, locale))
     }
 
-    fn settled_share_detail(theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
+    fn settled_share_detail(&self, theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
         let locale = language(cx);
+        let choices = match share.state {
+            ShareState::AwaitingAuthorization(windshare_host::ShareAuthorization::Official) => {
+                self.account_view(cx).and_then(|view| {
+                    Self::share_account_choices(
+                        view,
+                        crate::account::ShareAccountEntries::for_view(view),
+                        cx,
+                    )
+                })
+            }
+            _ => None,
+        };
         let (status_text, status_tone) = share.status();
         let (control_text, control_icon, control_action) = share.control();
         let tile_tone = share.visual_tone();
@@ -189,14 +201,17 @@ impl Desktop {
                     .pt(px(16.))
                     .border_t_1()
                     .border_color(theme.border())
-                    .child(Self::button(
-                        "detail-toggle",
-                        locale.text(control_text),
-                        control_icon,
-                        control_style,
-                        control_action,
-                        cx,
-                    )),
+                    .when(choices.is_none(), |row| {
+                        row.child(Self::button(
+                            "detail-toggle",
+                            locale.text(control_text),
+                            control_icon,
+                            control_style,
+                            control_action,
+                            cx,
+                        ))
+                    })
+                    .children(choices),
             )
             .children(omission_details(theme, share, locale))
     }

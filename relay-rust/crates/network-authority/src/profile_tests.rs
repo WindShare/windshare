@@ -149,11 +149,15 @@ fn only_the_current_code_for_the_target_account_and_new_mailbox_can_replace_emai
     );
     let stale = send(&mut authority, "one", next());
     let fresh = send(&mut authority, "one", next());
-    assert!(
+    assert!(stale.0.delivery_revision.unwrap() > code.0.delivery_revision.unwrap());
+    assert!(fresh.0.delivery_revision.unwrap() > stale.0.delivery_revision.unwrap());
+    assert!(matches!(
         authority
             .confirm_email(&first, next(), &stale.0.id, &stale.1)
-            .is_err()
-    );
+            .unwrap_err()
+            .downcast_ref::<Fault>(),
+        Some(Fault::EmailCodeRejected)
+    ));
     assert_eq!(authority.refresh(&first).unwrap().profile, verified);
     let changed = authority
         .confirm_email(&first, next(), &fresh.0.id, &fresh.1)
@@ -169,7 +173,46 @@ fn only_the_current_code_for_the_target_account_and_new_mailbox_can_replace_emai
 }
 
 #[test]
+fn unavailable_delivery_preserves_the_last_code_and_spends_no_email_credit() {
+    let mut authority = fixture();
+    let settings = Settings {
+        registration: RegistrationPolicy::Email,
+        ..Settings::default()
+    };
+    save(&mut authority.store, "settings", &settings).unwrap();
+    let mut request = registration(1);
+    let address = Mailbox::parse("alice@qq.com").unwrap();
+    let (challenge, code) = authority
+        .deliver_email("source", registration_email(&request), &address)
+        .unwrap();
+
+    authority.environment.email_delivery_configured = false;
+    let writes = authority.store.put_count;
+    let error = authority
+        .deliver_email("source", registration_email(&request), &address)
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Fault>(),
+        Some(Fault::EmailDeliveryUnavailable)
+    ));
+    assert_eq!(authority.store.put_count, writes);
+
+    request.challenge = Some(challenge.id);
+    request.solution = Some(code);
+    let session = authority.register("source", request.clone()).unwrap();
+    assert_eq!(session.profile.email.as_deref(), Some(address.as_str()));
+    let retry = authority
+        .deliver_email("source", registration_email(&request), &address)
+        .unwrap_err();
+    assert!(matches!(
+        retry.downcast_ref::<Fault>(),
+        Some(Fault::RegistrationIssued)
+    ));
+}
+
+#[test]
 fn registration_codes_cannot_edit_profiles_and_expired_or_exhausted_codes_cannot_be_redeemed() {
+    const ATTEMPT_LIMIT: u8 = 5;
     let mut authority = fixture();
     let secret = registration(1).client_secret;
     authority.register("one", registration(1)).unwrap();
@@ -191,7 +234,7 @@ fn registration_codes_cannot_edit_profiles_and_expired_or_exhausted_codes_cannot
             .deliver_email("one", registration_email(&registration(1)), &address())
             .unwrap_err()
             .downcast_ref::<Fault>(),
-        Some(Fault::Invalid)
+        Some(Fault::RegistrationIssued)
     ));
     let admission = authority
         .deliver_email("one", registration_email(&registration(2)), &address())
@@ -215,12 +258,17 @@ fn registration_codes_cannot_edit_profiles_and_expired_or_exhausted_codes_cannot
     let code = authority
         .deliver_email("one", profile_email(&secret), &address())
         .unwrap();
-    for _ in 0..5 {
-        assert!(
-            authority
-                .confirm_email(&secret, address(), &code.0.id, "wrong")
-                .is_err()
-        );
+    for attempt in 1..=ATTEMPT_LIMIT {
+        let fault = authority
+            .confirm_email(&secret, address(), &code.0.id, "wrong")
+            .unwrap_err()
+            .downcast::<Fault>()
+            .unwrap();
+        if attempt == ATTEMPT_LIMIT {
+            assert!(matches!(fault, Fault::EmailCodeRejected));
+        } else {
+            assert!(matches!(fault, Fault::EmailCodeIncorrect));
+        }
     }
     assert!(
         authority
@@ -395,7 +443,7 @@ fn canonical_email_uniqueness_protects_profiles_and_releases_moved_addresses() {
             .confirm_email(&second, alias.clone(), &dup_challenge.id, "000000")
             .unwrap_err()
             .downcast_ref::<Fault>(),
-        Some(Fault::EmailCodeRejected)
+        Some(Fault::EmailCodeIncorrect)
     ));
     assert!(matches!(
         authority
@@ -534,7 +582,6 @@ fn email_recipient_account_and_global_throttles_survive_utc_day_rollover() {
     let mut authority = fixture();
     let next_midnight = (authority.environment.now / DAY_SECONDS + 1) * DAY_SECONDS;
     authority.environment.now = next_midnight - 5;
-    authority.environment.registration_email_configured = true;
     let mut settings = authority.settings().unwrap();
     settings.registration = RegistrationPolicy::Email;
     save(&mut authority.store, "settings", &settings).unwrap();

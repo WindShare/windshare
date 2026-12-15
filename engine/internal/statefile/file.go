@@ -27,48 +27,84 @@ var (
 	ErrParentNotDirectory = errors.New("state parent is not a directory")
 )
 
-func Write(ctx context.Context, path string, data []byte) (err error) {
+// Publication describes what the writer established about the destination.
+// Reading back a visible replacement cannot prove crash durability.
+type Publication string
+
+const (
+	NotReplaced         Publication = "not_replaced"
+	ReplacementUnknown  Publication = "replacement_unknown"
+	DurabilityUncertain Publication = "durability_uncertain"
+	Replaced            Publication = "replaced"
+)
+
+func Write(ctx context.Context, path string, data []byte) error {
+	_, err := Publish(ctx, path, data)
+	return err
+}
+
+func Publish(ctx context.Context, path string, data []byte) (Publication, error) {
+	return publish(ctx, path, data, replaceFile, syncDirectory)
+}
+
+func publish(ctx context.Context, path string, data []byte,
+	replace func(context.Context, string, string) error, syncParent func(string) error,
+) (outcome Publication, err error) {
 	if path == "" {
-		return os.ErrInvalid
+		return NotReplaced, os.ErrInvalid
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return NotReplaced, err
 	}
 	if info, failure := os.Lstat(path); failure == nil && !info.Mode().IsRegular() {
-		return &fs.PathError{Op: "write", Path: path, Err: ErrNotRegularFile}
+		return NotReplaced, &fs.PathError{Op: "write", Path: path, Err: ErrNotRegularFile}
 	} else if failure != nil && !errors.Is(failure, os.ErrNotExist) {
 		if parentNotDirectory(path) {
-			return &fs.PathError{Op: "write", Path: path, Err: ErrParentNotDirectory}
+			return NotReplaced, &fs.PathError{Op: "write", Path: path, Err: ErrParentNotDirectory}
 		}
-		return failure
+		return NotReplaced, failure
 	}
 	if err := ensureDirectory(filepath.Dir(path)); err != nil {
 		if errors.Is(err, ErrParentNotDirectory) {
-			return &fs.PathError{Op: "write", Path: path, Err: err}
+			return NotReplaced, &fs.PathError{Op: "write", Path: path, Err: err}
 		}
-		return err
+		return NotReplaced, err
 	}
 	staging := filepath.Join(filepath.Dir(path), stagingPrefix+rand.Text())
 	file, err := createPrivateFile(staging)
 	if err != nil {
-		return err
+		return NotReplaced, err
 	}
 	defer func() {
+		if outcome == Replaced || outcome == DurabilityUncertain {
+			return
+		}
 		_ = file.Close()
 		if failure := os.Remove(staging); failure != nil && !errors.Is(failure, os.ErrNotExist) {
 			err = errors.Join(err, failure)
 		}
 	}()
 	if _, err = file.Write(data); err != nil {
-		return err
+		return NotReplaced, err
 	}
 	if err = file.Sync(); err != nil {
-		return err
+		return NotReplaced, err
 	}
 	if err = file.Close(); err != nil {
-		return err
+		return NotReplaced, err
 	}
-	return replaceFile(ctx, staging, path)
+	// A replacement call can lose its acknowledgement. Only a successful
+	// rename establishes visibility independently of the directory sync.
+	if err := replace(ctx, staging, path); err != nil {
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return NotReplaced, err
+		}
+		return ReplacementUnknown, err
+	}
+	if err := syncParent(path); err != nil {
+		return DurabilityUncertain, err
+	}
+	return Replaced, nil
 }
 
 func Remove(path string) error {

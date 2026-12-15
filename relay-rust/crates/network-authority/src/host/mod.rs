@@ -37,7 +37,7 @@ async fn read_body(request: &mut Request) -> Result<Option<Vec<u8>>> {
 }
 #[derive(Clone)]
 struct WorkerEnvironment {
-    registration_email_configured: bool,
+    email_delivery_configured: bool,
     peppers: PepperRing,
 }
 
@@ -45,8 +45,8 @@ impl Environment for WorkerEnvironment {
     fn now(&self) -> u64 {
         worker::Date::now().as_millis() / 1000
     }
-    fn registration_email_configured(&self) -> bool {
-        self.registration_email_configured
+    fn email_delivery_configured(&self) -> bool {
+        self.email_delivery_configured
     }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
@@ -113,7 +113,7 @@ impl NetworkAuthority {
 
     fn transact<T: 'static>(
         &self,
-        registration_email_configured: bool,
+        email_delivery_configured: bool,
         action: impl FnOnce(&mut Authority<Database, WorkerEnvironment>, &Env) -> anyhow::Result<T>
         + 'static,
     ) -> anyhow::Result<T> {
@@ -122,7 +122,7 @@ impl NetworkAuthority {
         let database = self.database()?;
         let env = self.env.clone();
         let environment = WorkerEnvironment {
-            registration_email_configured,
+            email_delivery_configured,
             peppers,
         };
         storage::transaction(&self.state, move || {
@@ -164,9 +164,10 @@ impl DurableObject for NetworkAuthority {
             _ => {}
         }
         let context = routes::Context::new(&request, &self.env)?;
-        let registration_email_configured = mail::Webhook::configured(&self.env).is_some();
-        match self.transact(registration_email_configured, move |authority, _| {
-            match routes::dispatch(authority, context, &bytes) {
+        let email_delivery_configured = mail::Webhook::configured(&self.env).is_some();
+        match self.transact(
+            email_delivery_configured,
+            move |authority, _| match routes::dispatch(authority, context, &bytes) {
                 Ok(response) => Ok(response),
                 Err(error) => {
                     if let Some(fault) = error.downcast_ref::<Fault>() {
@@ -174,8 +175,8 @@ impl DurableObject for NetworkAuthority {
                     }
                     Err(error)
                 }
-            }
-        }) {
+            },
+        ) {
             Ok(response) => Ok(response),
             Err(error) => {
                 tracing::error!(event = "authority_request_failed", %error);

@@ -208,82 +208,6 @@ fn reconnect_keeps_selections_and_creates_not_yet_admitted() {
 }
 
 #[test]
-fn account_storage_error_deserializes_and_disables_profile_edits() {
-    let view: crate::AccountView = serde_json::from_value(serde_json::json!({
-        "status": {
-            "active": true,
-            "state": "storage_error",
-            "account": "acct-1",
-            "allowance": "stale",
-            "remaining_bytes": 0,
-            "remaining_priority_seconds": 0,
-            "reason": "invalid account state"
-        }
-    }))
-    .unwrap();
-    assert_eq!(view.status.state, crate::AccountState::StorageError);
-    assert_eq!(view.status.reason, "invalid account state");
-    assert!(!view.can_edit_profile());
-}
-
-#[test]
-fn allowance_reset_local_requires_ready_non_stale_allowance() {
-    let cases = [
-        (
-            "ready",
-            "available",
-            "2026-11-21 08:00 CST",
-            Some("2026-11-21 08:00 CST"),
-        ),
-        (
-            "ready",
-            "spent",
-            "2026-11-21 08:00 CST",
-            Some("2026-11-21 08:00 CST"),
-        ),
-        (
-            "ready",
-            "priority_spent",
-            "2026-11-21 08:00 CST",
-            Some("2026-11-21 08:00 CST"),
-        ),
-        ("ready", "stale", "2026-11-21 08:00 CST", None),
-        ("ready", "available", "", None),
-        (
-            "refresh_required",
-            "available",
-            "2026-11-21 08:00 CST",
-            None,
-        ),
-        (
-            "temporarily_unavailable",
-            "available",
-            "2026-11-21 08:00 CST",
-            None,
-        ),
-    ];
-    for (state, allowance, reset_local, expected) in cases {
-        let view: crate::AccountView = serde_json::from_value(serde_json::json!({
-            "status": {
-                "active": true,
-                "state": state,
-                "account": "acct-1",
-                "allowance": allowance,
-                "remaining_bytes": 0,
-                "remaining_priority_seconds": 0
-            },
-            "reset_local": reset_local
-        }))
-        .unwrap();
-        assert_eq!(
-            view.allowance_reset_local(),
-            expected,
-            "state={state} allowance={allowance} reset_local={reset_local:?}"
-        );
-    }
-}
-
-#[test]
 fn waits_for_official_authorization_covers_live_and_repeated_waits() {
     let official = accepted(
         "official",
@@ -609,7 +533,7 @@ fn structured_share_failure_wire_contract_deserializes() {
     let account_view: crate::AccountView = serde_json::from_value(serde_json::json!({
         "status": {
             "active": true,
-            "state": "storage_error",
+            "selection": "unknown", "state": "storage_error",
             "allowance": "stale",
             "remaining_bytes": 0,
             "remaining_priority_seconds": 0,
@@ -661,7 +585,39 @@ fn structured_share_failure_wire_contract_deserializes() {
 }
 
 #[test]
-fn in_flight_registration_id_tracks_only_pending_register_commands() {
+fn registration_email_can_complete_as_a_resume() {
+    let mut model = Model {
+        account_request: crate::AccountRequest::Pending {
+            id: "account:1".into(),
+            action: crate::AccountAction::Email,
+        },
+        ..Model::default()
+    };
+    assert_eq!(model.in_flight_registration_id(), Some("account:1"));
+    let mut recovered = snapshot(1, vec![]);
+    recovered.account = Some(
+        serde_json::from_value(serde_json::json!({
+            "status": {
+                "selection": "selected", "credential":"original-device",
+                "active": true, "state": "ready", "account": "original",
+                "allowance": "available", "remaining_bytes": 100, "remaining_priority_seconds": 10
+            },
+            "operation": {"id": "account:1", "state": "succeeded", "completed": "resume"}
+        }))
+        .unwrap(),
+    );
+    model.reconcile(recovered);
+    assert_eq!(
+        model.account_request,
+        crate::AccountRequest::Succeeded {
+            id: "account:1".into(),
+            completed: crate::AccountAction::Resume,
+        }
+    );
+}
+
+#[test]
+fn in_flight_registration_id_tracks_only_pending_registration_commands() {
     let mut model = Model {
         account_request: crate::AccountRequest::Pending {
             id: "account:1".into(),
@@ -693,7 +649,7 @@ fn in_flight_registration_id_tracks_only_pending_register_commands() {
         serde_json::from_value(serde_json::json!({
             "status": {
                 "active": true,
-                "state": "registration_required",
+                "selection": "signed_out", "state": "registration_required",
                 "allowance": "stale",
                 "remaining_bytes": 0,
                 "remaining_priority_seconds": 0
@@ -701,7 +657,7 @@ fn in_flight_registration_id_tracks_only_pending_register_commands() {
             "operation": {
                 "id": "account:3",
                 "state": "failed",
-                "error": { "code": "rate_limited", "message": "try again later" }
+                "error": { "code": "rate_limited" }
             }
         }))
         .unwrap(),
@@ -712,7 +668,9 @@ fn in_flight_registration_id_tracks_only_pending_register_commands() {
         model.account_request,
         crate::AccountRequest::Failed {
             id: "account:3".into(),
-            error: Failure::new("rate_limited", "try again later"),
+            error: crate::AccountFailure::new(crate::AccountFailureCode::RateLimited {
+                retry_after_seconds: None
+            }),
         }
     );
 }
@@ -1089,4 +1047,42 @@ fn receive_recovery_intent_and_reveal_eligibility() {
     assert!(!omitted_only.has_details());
     omitted_only.omitted_item_failures = 2;
     assert!(omitted_only.has_details());
+}
+
+#[test]
+fn account_refresh_keeps_independent_recovery_steps() {
+    let mut model = Model {
+        account_request: crate::AccountRequest::Pending {
+            id: "refresh".into(),
+            action: crate::AccountAction::Refresh,
+        },
+        ..Model::default()
+    };
+    let mut failed = snapshot(1, vec![]);
+    failed.account = Some(
+        serde_json::from_value(serde_json::json!({
+            "status": {
+                "selection": "selected", "account":"a", "credential":"b", "active": true, "state": "denied", "allowance": "stale",
+                "remaining_bytes": 0, "remaining_priority_seconds": 0,
+                "failure": {"code": "credential_revoked"}
+            },
+            "operation": {
+                "id": "refresh", "state": "failed",
+                "error": {"code": "credential_revoked", "storage": {"kind": "write_denied"}}
+            }
+        }))
+        .unwrap(),
+    );
+    model.reconcile(failed);
+    let crate::AccountRequest::Failed { error, .. } = model.account_request else {
+        panic!("missing refresh failure");
+    };
+    assert_eq!(
+        error.issue.code,
+        crate::AccountFailureCode::CredentialRevoked
+    );
+    assert_eq!(
+        error.issue.storage,
+        Some(crate::AccountStorageFailure::WriteDenied)
+    );
 }

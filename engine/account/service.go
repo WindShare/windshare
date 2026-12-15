@@ -1,9 +1,11 @@
 package account
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,6 +28,7 @@ type Service struct {
 	operation            chan struct{}
 	local                chan struct{}
 	record               Record
+	selection            SelectionState
 	officialShares       map[*ShareAuthorization]struct{}
 	accountViews         int
 	unconfirmedShares    map[*ShareAuthorization]struct{}
@@ -33,8 +36,10 @@ type Service struct {
 	credentialDenials    map[[16]byte]string
 	accountDenials       map[[16]byte]string
 	state                State
-	reason               string
+	issue                Failure
 	storageErr           error
+	workflow             accountWorkflow
+	deliveryExpiry       *time.Timer
 	registrationPermille uint16
 	retryAt              time.Time
 	changed              chan struct{}
@@ -42,6 +47,10 @@ type Service struct {
 	workers              sync.WaitGroup
 	nodes                *nodePolicyCache
 	verifiedCertificate  string
+
+	// Only the next refresh may reuse a read started by the preceding command.
+	// The operation gate orders this handoff with intervening account changes.
+	renewal *ticketLookup
 }
 
 func New(config Config) (*Service, error) {
@@ -63,6 +72,7 @@ func New(config Config) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	service := &Service{
+		selection: SelectionUnknown,
 		operation: make(chan struct{}, 1),
 		local:     make(chan struct{}, 1),
 		config:    config,
@@ -85,10 +95,11 @@ func New(config Config) (*Service, error) {
 	cancelCache()
 	service.mu.Lock()
 	if err != nil {
+		service.issue = DescribeFailure(err)
 		if isLocalStoreError(err) {
-			service.state, service.reason, service.storageErr = StorageError, err.Error(), err
+			service.state, service.storageErr = StorageError, err
 		} else {
-			service.state, service.reason, service.storageErr = Unavailable, err.Error(), nil
+			service.state = Unavailable
 		}
 	} else {
 		service.adoptLocked(record)
@@ -111,14 +122,31 @@ func (service *Service) notify() {
 	service.mu.Unlock()
 }
 
+func (service *Service) beginOperation(ctx context.Context) (*ticketLookup, error) {
+	if err := acquire(ctx, service.operation); err != nil {
+		return nil, err
+	}
+	renewal := service.renewal
+	service.renewal = nil
+	return renewal, nil
+}
+
 func (service *Service) lockOperation(ctx context.Context) error {
-	return acquire(ctx, service.operation)
+	renewal, err := service.beginOperation(ctx)
+	if renewal != nil {
+		renewal.cancel()
+	}
+	return err
 }
 
 // The local gate orders store reads and writes with their in-memory projections
 // without making share creation wait for a remote account operation.
 func (service *Service) lockLocal(ctx context.Context) error {
-	return acquire(ctx, service.local)
+	err := acquire(ctx, service.local)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", errLockTimeout, err)
+	}
+	return err
 }
 
 func acquire(ctx context.Context, gate chan<- struct{}) error {
@@ -153,6 +181,12 @@ func (service *Service) Close() {
 	}
 	service.mu.Lock()
 	service.cancel()
+	service.discardLoginLocked("closed")
+	if service.deliveryExpiry != nil {
+		service.deliveryExpiry.Stop()
+		service.deliveryExpiry = nil
+	}
+	service.releaseVerificationLocked("closed")
 	service.mu.Unlock()
 	service.workers.Wait()
 }
@@ -166,6 +200,54 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	now := service.config.Now()
+	service.pendingLoginLocked()
+	if service.selection == SelectionUnknown {
+		return service.selectionSnapshotLocked(service.state, now), service.changed
+	}
+	var expires time.Time
+	ticket, err := service.verifyTicket(service.record, now)
+	if err == nil {
+		expires = time.Unix(int64(ticket.ExpiresAt), 0).UTC()
+	}
+	// Cached authorization can age without a worker transition.
+	state := service.state
+	switch state {
+	case Pending, Ready, RefreshRequired:
+		switch {
+		case service.record.Credential == nil:
+			state = Pending
+		case service.record.ownsTicket(ticket) && expires.After(now.Add(TicketMargin)):
+			state = Ready
+		default:
+			state = RefreshRequired
+		}
+	}
+	value := service.selectionSnapshotLocked(state, now)
+	value.TicketExpires = expires
+	return value, service.changed
+}
+
+func (service *Service) commitUnresolvedLocked() bool {
+	return service.state == StorageError && service.issue.Storage.Kind == StorageCommitUnknown
+}
+
+// Recovery advice needs the current selection and live options. Observing a
+// failure must never expire a login, wake a subscriber or reverify a ticket.
+func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snapshot {
+	// A lost commit acknowledgement can mean the retained login is already
+	// installed. A failed read alone still permits retrying a known failed save.
+	if service.selection == SelectionUnknown {
+		value := Snapshot{
+			Selection: SelectionUnknown, State: state, Allowance: serviceauthority.AllowanceStale,
+			Active: service.refreshDemandLocked().active(), RetryAt: service.retryAt,
+			Failure: service.issue, StorageErr: service.storageErr,
+		}
+		if pending := service.workflow.login; pending != nil && !service.commitUnresolvedLocked() && now.Unix() < int64(pending.issued.ExpiresAt) {
+			value.PendingLogin = pending.snapshot(value)
+		}
+		value.Recovery = value.recovery(issuanceUnchecked, "")
+		return value
+	}
 	var validUntil time.Time
 	if service.record.Entitlement.Version > 0 && service.record.Entitlement.ValidUntil > 0 {
 		validUntil = time.Unix(int64(service.record.Entitlement.ValidUntil), 0).UTC()
@@ -179,67 +261,91 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 		remainingPrioritySeconds = service.record.Entitlement.RemainingPrioritySeconds
 		resetAt = service.record.Entitlement.ResetAt()
 	}
-	value := Snapshot{Active: service.refreshDemandLocked().active(), State: service.state, Allowance: allowance,
+	value := Snapshot{Selection: service.selection, setup: service.record.registrationKey(), Active: service.refreshDemandLocked().active(), State: state, Allowance: allowance,
 		RemainingBytes: remainingBytes, RemainingPrioritySeconds: remainingPrioritySeconds, ResetAt: resetAt,
 		ValidUntil: validUntil, RetryAt: service.retryAt,
-		RegistrationPermille: service.registrationPermille, Reason: service.reason, StorageErr: service.storageErr}
+		RegistrationPermille: service.registrationPermille, Failure: service.issue, StorageErr: service.storageErr}
+	if value.State == Denied && value.Failure.Code == FailureDenied {
+		value.PolicyReason = service.record.Denial
+	}
+	delivery := verificationOf(service.record).deliveryKey()
+	value.deliveryRevision = delivery.revision
+	if service.workflow.verification == nil {
+		value.storedDeliveryID = delivery.id
+	}
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
-	if proof := service.record.Proof; proof != nil {
-		value.EmailCodePending = proof.Challenge.hasEmailCode(now)
+	if proof := service.record.Proof; proof != nil && service.record.allowsRegistrationEmail() {
+		value.EmailCodePending = proof.Challenge.HasEmailCode(now)
+		if value.EmailCodePending {
+			value.registrationCodeID = proof.Challenge.ID
+			value.RegistrationCodeRevision = proof.Challenge.DeliveryRevision
+		}
 	}
 	credential := service.record.Credential
 	if credential != nil {
 		value.Account = base64.RawURLEncoding.EncodeToString(credential.Account[:])
 		value.Credential = base64.RawURLEncoding.EncodeToString(credential.ID[:])
-		value.Username = credential.Username
-		value.Profile = service.record.Profile
-		if pending := service.record.PendingEmail; pending.Challenge.ExpiresAt > uint64(now.Unix()) && pending.Address != value.Profile.Email {
+		value.Username = cmp.Or(service.workflow.confirmedUsername, credential.Username)
+		value.Profile = service.workflow.profile.visible(service.record.Profile)
+		if value.State != Denied && value.State != StorageError {
+			value.ProfileReview = service.workflow.profile.review
+		}
+		if pending := service.record.PendingEmail; pending.Challenge.HasEmailCode(now) && pending.Address != value.Profile.Email {
 			value.PendingEmail = pending
 		}
 	}
-	ticket, err := service.verifyTicket(service.record, now)
-	if err == nil {
-		value.TicketExpires = time.Unix(int64(ticket.ExpiresAt), 0).UTC()
+	if pending := service.workflow.login; pending != nil && now.Unix() < int64(pending.issued.ExpiresAt) {
+		value.PendingLogin = pending.snapshot(value)
 	}
-	// Cached authorization can age without a worker transition.
-	switch value.State {
-	case Pending, Ready, RefreshRequired:
-		switch {
-		case credential == nil:
-			value.State = Pending
-		case service.record.ownsTicket(ticket) && value.TicketExpires.After(now.Add(TicketMargin)):
-			value.State = Ready
-		default:
-			value.State = RefreshRequired
-		}
-	}
-	return value, service.changed
+	value.Recovery = value.recovery(service.workflow.issuance.state, service.record.Denial)
+	return value
 }
 
-func (service *Service) transition(record Record, state State, reason string, retry time.Time) {
+func (service *Service) transition(ctx context.Context, record Record, state State, issue Failure, retry time.Time) {
 	service.mu.Lock()
-	// A local read can adopt a new selection while an authority request is in flight.
-	if !sameIdentity(service.record, record) || service.state == StorageError {
+	// A local read can replace the selection or the prompt while a request is
+	// in flight. A late result belongs to the command, not the new prompt.
+	stalePrompt := record.Credential == nil && service.state != Registering &&
+		service.record.registrationChallenge() != record.registrationChallenge()
+	var superseded string
+	switch {
+	case !service.record.sameSessionSource(record):
+		superseded = "selection_changed"
+	case stalePrompt:
+		superseded = "prompt_changed"
+	case service.state == StorageError:
+		superseded = "storage_error"
+	}
+	if superseded != "" {
 		service.mu.Unlock()
 		if service.config.Diagnostics.Enabled() {
-			service.emitDiagnostic("account_state_transition_superseded", diagnostics.Fields{
-				"state": diagnostics.Text(string(state)),
+			service.emitCommandEvent(ctx, "account_state_transition_superseded", diagnostics.Fields{
+				"state":  diagnostics.Text(string(state)),
+				"reason": diagnostics.Text(superseded),
 			})
 		}
 		return
 	}
 	previous := service.state
-	if service.record.Denial != "" {
-		state, reason = Denied, service.record.Denial
+	if reason := service.record.Denial; reason != "" {
+		// A failed retry must not attach unrelated transport details to a
+		// previous refusal. A fresh refusal can also carry a failed write.
+		if state != Denied || issue.Code != denialCode(reason) {
+			issue = denialFailure(reason)
+		}
+		if reason == denialCredentialRevoked {
+			retry = time.Time{}
+		}
+		state = Denied
 	}
-	service.state, service.reason, service.retryAt = state, reason, retry
+	service.state, service.issue, service.retryAt = state, issue, retry
 	if state != Registering {
 		service.registrationPermille = 0
 	}
 	service.notifyLocked()
 	service.mu.Unlock()
 	if previous != state {
-		service.emitStateChanged(previous, state, reason, retry, record.Credential)
+		service.emitStateChanged(ctx, previous, state, issue, retry, record.Credential)
 	}
 }
 
@@ -247,7 +353,7 @@ func (service *Service) emitDiagnostic(name string, fields diagnostics.Fields) {
 	service.config.Diagnostics.Emit(diagnostics.New(name, fields).At(service.config.Now()))
 }
 
-func (service *Service) emitStateChanged(from, to State, reason string, retry time.Time, credential *Credential) {
+func (service *Service) emitStateChanged(ctx context.Context, from, to State, issue Failure, retry time.Time, credential *Credential) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
@@ -255,15 +361,13 @@ func (service *Service) emitStateChanged(from, to State, reason string, retry ti
 		"from": diagnostics.Text(string(from)),
 		"to":   diagnostics.Text(string(to)),
 	}
-	if reason != "" {
-		fields["reason"] = diagnostics.Text(reason)
-	}
+	issue.AddDiagnosticFields(fields)
 	timestampField(fields, "retry_at", retry)
 	credentialFields(fields, credential)
-	service.emitDiagnostic("account_state_changed", fields)
+	service.emitCommandEvent(ctx, "account_state_changed", fields)
 }
 
-func (service *Service) emitTicketIssued(record Record, expiresAt uint64, login bool) {
+func (service *Service) emitTicketIssued(ctx context.Context, record Record, expiresAt uint64, login bool) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
@@ -281,7 +385,8 @@ func (service *Service) emitTicketIssued(record Record, expiresAt uint64, login 
 	if record.Entitlement.ValidUntil > 0 {
 		timestampField(fields, "valid_until", time.Unix(int64(record.Entitlement.ValidUntil), 0))
 	}
-	service.emitDiagnostic("account_ticket_issued", fields)
+	fields["remote_outcome"] = diagnostics.Text(string(Confirmed))
+	service.emitCommandEvent(ctx, "account_ticket_issued", fields)
 }
 
 func timestampField(fields diagnostics.Fields, key string, at time.Time) {

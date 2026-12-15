@@ -131,7 +131,7 @@ func TestDescribeAllowance(t *testing.T) {
 	}
 }
 
-func TestFormatPriorityDuration(t *testing.T) {
+func TestFormatDuration(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		seconds uint64
@@ -152,8 +152,8 @@ func TestFormatPriorityDuration(t *testing.T) {
 		{86400, "24h"},
 		{math.MaxUint64, "5124095576030431h 15s"},
 	} {
-		if got := formatPriorityDuration(tc.seconds); got != tc.want {
-			t.Errorf("formatPriorityDuration(%d) = %q, want %q", tc.seconds, got, tc.want)
+		if got := formatDuration(tc.seconds); got != tc.want {
+			t.Errorf("formatDuration(%d) = %q, want %q", tc.seconds, got, tc.want)
 		}
 	}
 }

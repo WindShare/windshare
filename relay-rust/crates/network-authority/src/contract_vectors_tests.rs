@@ -84,6 +84,23 @@ fn email_requires_delivered_secret_and_password_setup_keeps_account_identity() {
     proof.solution = Some(secret);
     let session = authority.register("source", proof).unwrap();
     assert_eq!(session.profile.email.as_deref(), Some("alice@qq.com"));
+    // A device may lose the final local write after its code has been consumed.
+    for policy in [RegistrationPolicy::Email, RegistrationPolicy::Automatic] {
+        settings.registration = policy;
+        save(&mut authority.store, "settings", &settings).unwrap();
+        let result =
+            authority.prepare_email("source", registration_email(&request), "other@qq.com", &[]);
+        let Err(error) = result else {
+            panic!("issued setup prepared another delivery");
+        };
+        assert!(matches!(
+            error.downcast_ref::<Fault>(),
+            Some(Fault::RegistrationIssued)
+        ));
+    }
+    let resumed = authority.refresh(&request.client_secret).unwrap();
+    assert_eq!(resumed.credential, session.credential);
+    assert_eq!(resumed.account, session.account);
     let verifier = test_verifier("correct horse battery");
     let updated = authority
         .set_password("source", &request.client_secret, "Alice", &verifier)
@@ -92,6 +109,35 @@ fn email_requires_delivered_secret_and_password_setup_keeps_account_identity() {
     let sibling = authority.login("source", "alice", &verifier).unwrap();
     assert_eq!(sibling.account, session.account);
     assert_ne!(sibling.credential, session.credential);
+}
+
+#[test]
+fn delivery_order_tracks_provider_acceptance_across_registration_proof_pruning() {
+    let mut authority = fixture();
+    let mut settings = authority.settings().unwrap();
+    settings.registration = RegistrationPolicy::Email;
+    save(&mut authority.store, "settings", &settings).unwrap();
+    let request = registration(7);
+    let prepare = |authority: &mut Authority<Memory, Clock>| {
+        let (_, delivery) = authority
+            .prepare_email("source", registration_email(&request), "alice@qq.com", &[])
+            .unwrap();
+        delivery
+    };
+    let slow = prepare(&mut authority);
+    authority.environment.now += 1;
+    let fast = prepare(&mut authority);
+    let now = authority.environment.now;
+    let first = fast.accepted(&mut authority.store, now).unwrap();
+    let last = slow.accepted(&mut authority.store, now).unwrap();
+    assert!(last.expires_at < first.expires_at);
+    assert!(last.delivery_revision.unwrap() > first.delivery_revision.unwrap());
+
+    authority.environment.now = first.expires_at;
+    let fresh = prepare(&mut authority)
+        .accepted(&mut authority.store, first.expires_at)
+        .unwrap();
+    assert!(fresh.delivery_revision.unwrap() > last.delivery_revision.unwrap());
 }
 
 #[test]
@@ -116,18 +162,20 @@ fn mistyped_registration_email_code_keeps_its_challenge_until_attempts_run_out()
         Fault::Verification { challenge } => challenge,
         other => panic!("expected a verification prompt, got {other:?}"),
     };
-    let same = |left: &Challenge, right: &Challenge| {
-        (&left.id, left.mode, left.bits, left.expires_at)
-            == (&right.id, right.mode, right.bits, right.expires_at)
-    };
+    assert!(
+        delivered
+            .delivery_revision
+            .is_some_and(|revision| revision > 0)
+    );
     // A typo answers with the delivered challenge itself (same id, mode and original
     // expiry), so every client keeps it. Each attempt still counts and persists.
     for _ in 0..4 {
         authority.environment.now += 10;
-        assert!(same(&prompt(&mut authority, &proof), &delivered));
+        assert_eq!(prompt(&mut authority, &proof), delivered);
     }
     // The 5th wrong code uses the challenge up: back to the id-less email prompt.
     let used = prompt(&mut authority, &proof);
+    assert!(used.delivery_revision.is_none());
     assert!(used.id.is_empty() && used.mode == RegistrationMode::Email);
     proof.solution = Some(code);
     assert_eq!(prompt(&mut authority, &proof).id, "");
@@ -140,7 +188,7 @@ fn mistyped_registration_email_code_keeps_its_challenge_until_attempts_run_out()
     proof.solution = Some("mistyped".into());
     assert_eq!(prompt(&mut authority, &proof).id, "");
     proof.challenge = Some(delivered.id.clone());
-    assert!(same(&prompt(&mut authority, &proof), &delivered));
+    assert_eq!(prompt(&mut authority, &proof), delivered);
     proof.solution = Some(code);
     let session = authority.register("source", proof.clone()).unwrap();
     assert_eq!(session.profile.email.as_deref(), Some("alice@qq.com"));
@@ -169,7 +217,6 @@ fn the_last_work_registration_reuses_its_challenge_and_creates_a_profile_without
     };
     save(&mut authority.store, "settings", &settings).unwrap();
     save(&mut authority.store, "account-count", &3_999u64).unwrap();
-    authority.environment.registration_email_configured = true;
     let mut request = registration(9);
     let pending = |error: anyhow::Error| match error.downcast::<Fault>().unwrap() {
         Fault::Verification { challenge } => challenge,

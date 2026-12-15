@@ -146,7 +146,7 @@ impl Desktop {
             Action::StopShare(id) => self.stop_share(id, window, cx),
             Action::ShareAgain(id) => self.share_again(id, window, cx),
             Action::ConfigureShare(id) => self.configure_share(id, window, cx),
-            Action::OpenAccount => self.open_account(window, cx),
+            Action::OpenAccount(entry) => self.open_account(entry, window, cx),
             Action::ReloadAccountSelection => self.reload_account_selection(cx),
             Action::DismissCommunityNotice => {
                 if self.community_notice.dismiss() {

@@ -6,6 +6,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/core/urlhost"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/recovery"
 )
 
@@ -40,7 +41,7 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 	}
 	switch request.Command {
 	case "account":
-		if request.Account != nil {
+		if request.Account != nil && accountHandlerFor(account.Operation(request.Account.Action)) != nil {
 			fields.Action = request.Account.Action
 		}
 	case "switch_relay":

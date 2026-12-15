@@ -5,11 +5,13 @@ use windshare_ui::{Icon, Tone};
 
 fn account_status(active: bool, state: AccountState, allowance: Allowance) -> AccountStatus {
     AccountStatus {
+        pending_login: None,
+        profile_review: windshare_host::PendingProfileReview::default(),
+        registration_code_revision: 0,
         active,
         state,
-        email_code_pending: false,
-        account: String::new(),
-        credential: String::new(),
+        recovery: None,
+        selection: windshare_host::AccountSelection::SignedOut,
         username: String::new(),
         profile: AccountProfile::default(),
         pending_email: None,
@@ -17,7 +19,7 @@ fn account_status(active: bool, state: AccountState, allowance: Allowance) -> Ac
         remaining_bytes: 0,
         remaining_priority_seconds: 0,
         reset_at: String::new(),
-        reason: String::new(),
+        failure: None,
     }
 }
 
@@ -56,6 +58,22 @@ fn transient_background_states_do_not_flash_ambient_notice() {
         assert!(
             !should_show_account_notice(&status, AccountNoticeSurface::Ambient, preparing),
             "expected transient or healthy state {state:?}/{allowance:?} to stay silent"
+        );
+    }
+}
+
+#[test]
+fn a_scheduled_retry_only_needs_attention_when_authorization_is_blocking() {
+    let mut status = account_status(true, AccountState::TemporarilyUnavailable, Allowance::Stale);
+    status.recovery = Some(AccountRecovery::WaitForRetry);
+    for blocked in [false, true] {
+        let demand = ActiveShareDemand {
+            preparing: true,
+            official_auth_wait: blocked,
+        };
+        assert_eq!(
+            should_show_account_notice(&status, AccountNoticeSurface::Ambient, Some(demand)),
+            blocked
         );
     }
 }
@@ -207,8 +225,10 @@ fn account_status_summary_formats_remaining_allowance_with_compact_floor() {
         status.remaining_bytes = remaining_bytes;
         AccountView {
             status,
+            storage_path: String::new(),
             reset_local: String::new(),
             nickname_change_local: String::new(),
+            retry_local: None,
             operation: None,
             config_failure: None,
         }

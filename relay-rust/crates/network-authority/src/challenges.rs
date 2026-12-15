@@ -4,7 +4,7 @@ use crate::{
     registration::{RegistrationAttempt, digest},
     store::{key, load, save},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +14,7 @@ pub const CHALLENGE_SECONDS: u64 = 15 * 60;
 const MAX_ATTEMPTS: u8 = 5;
 const MAX_SOLUTION_BYTES: usize = 128;
 const MAX_CHALLENGE_ID_BYTES: usize = 64;
+const DELIVERY_REVISION_KEY: &str = "email-delivery-revision";
 const EMAIL_CODE_MODULUS: u128 = 1_000_000;
 const EMAIL_SOURCE_RATE: Rate = Rate {
     burst: 3,
@@ -111,6 +112,8 @@ impl ProofMethod {
 #[derive(Serialize, Deserialize)]
 struct Proof {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery_revision: Option<u64>,
     expires_at: u64,
     attempts: u8,
     method: ProofMethod,
@@ -124,6 +127,7 @@ impl Proof {
     fn into_challenge(self) -> Challenge {
         Challenge {
             id: self.id,
+            delivery_revision: self.delivery_revision,
             mode: self.method.kind().mode(),
             bits: match self.method {
                 ProofMethod::Work { bits } => bits,
@@ -213,13 +217,23 @@ impl EmailDelivery {
     ///
     /// # Errors
     /// Propagates errors while pruning expired proofs or saving the delivered proof.
-    pub fn accepted(self, store: &mut impl Store, now: u64) -> Result<Challenge> {
+    pub fn accepted(mut self, store: &mut impl Store, now: u64) -> Result<Challenge> {
         if matches!(self.owner, EmailOwner::Registration(_)) {
             store.prune_registration_proofs(ProofKind::Email, now)?;
         }
+        // Provider calls can finish out of order. Allocate in the same transaction
+        // as the replacement, using one counter that survives redemption and pruning
+        // without retaining a row for every abandoned registration.
+        let revision = load::<u64>(store, DELIVERY_REVISION_KEY)?
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("email delivery revision exhausted"))?;
+        save(store, DELIVERY_REVISION_KEY, &revision)?;
+        self.proof.delivery_revision = Some(revision);
         save(store, &self.owner.key(), &self.proof)?;
         tracing::info!(
             event = "email_verification_delivered",
+            delivery_revision = revision,
             binding = self.owner.binding(),
             challenge_fingerprint = %self.proof.challenge_fingerprint(),
         );
@@ -232,6 +246,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(Proof {
             id: URL_SAFE_NO_PAD.encode(self.environment.random::<32>()?),
             expires_at: self.environment.now() + CHALLENGE_SECONDS,
+            delivery_revision: None,
             attempts: 0,
             method,
         })
@@ -348,8 +363,10 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let checked = self.check_proof(account_email_key(&account), code, |proof| {
             proof.id == id && matches!(&proof.method, ProofMethod::Email { address: target, .. } if target == address)
         })?;
-        let ProofCheck::Accepted(proof) = checked else {
-            return Err(Fault::EmailCodeRejected.into());
+        let proof = match checked {
+            ProofCheck::Accepted(proof) => proof,
+            ProofCheck::Retry(_) => return Err(Fault::EmailCodeIncorrect.into()),
+            ProofCheck::Unavailable => return Err(Fault::EmailCodeRejected.into()),
         };
         proof.consume(&mut self.store)?;
         Ok(())
