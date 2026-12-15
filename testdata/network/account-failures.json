@@ -8,7 +8,7 @@
   "profile_email": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"confirm_profile_email","outcome":"confirmed"}},
   "email_delivery": {"code":"account_storage_error","storage":{"kind":"disk_full"},"recovery":"use_session_code","attempt":{"operation":"email","outcome":"confirmed"}},
   "login": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"login","outcome":"confirmed"}},
-  "registration": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"register","outcome":"confirmed"}},
+  "registration": {"code":"account_storage_error","storage":{"kind":"disk_full"},"recovery":"resume_registration","attempt":{"operation":"register","outcome":"confirmed"}},
   "switched": {"code":"nickname_cooldown","selection_changed":true,"recovery":"check_account","attempt":{"operation":"nickname","outcome":"rejected"}},
   "refusal": {"code":"credential_revoked","storage":{"kind":"disk_full"},"recovery":"sign_in_again","attempt":{"operation":"refresh","outcome":"rejected"}},
   "dns": {"code":"account_service_unreachable","connection_issue":"dns","attempt":{"operation":"revoke_current","outcome":"not_submitted"}},

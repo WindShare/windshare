@@ -1,0 +1,204 @@
+package account
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"syscall"
+	"testing"
+)
+
+func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
+	for _, mode := range []string{"registration", "profile"} {
+		t.Run(mode, func(t *testing.T) {
+			config, issued := accountFixture(t)
+			challenge := Challenge{ID: "delivered", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}
+			const address = "target@example.test"
+			initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
+			if mode == "profile" {
+				initial = cachedRecord(issued)
+				initial.PendingEmail = PendingEmail{Address: address, Challenge: challenge}
+			}
+			config.Store = &MemoryStore{record: initial}
+			calls := 0
+			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+				calls++
+				switch request.URL.Path {
+				case "/v1/accounts/email", "/v1/accounts/profile/email":
+					return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "email_delivery_unavailable"}), nil
+				}
+				var input struct{ Challenge string }
+				if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.Challenge != challenge.ID {
+					t.Fatal("failed resend lost the delivered code")
+				}
+				if mode == "profile" {
+					return accountReply(t, http.StatusOK, Profile{Revision: 2, Email: address}), nil
+				}
+				return accountReply(t, http.StatusOK, issued), nil
+			})
+			service := testService(t, config)
+			start, _ := service.Snapshot()
+			var sendErr, verifyErr error
+			if mode == "profile" {
+				sendErr = service.RequestProfileEmail(t.Context(), start.Account, address)
+				verifyErr = service.ConfirmProfileEmail(t.Context(), start.Account, challenge.ID, "code")
+			} else {
+				sendErr = service.RequestEmail(t.Context(), address)
+				verifyErr = service.VerifyEmail(t.Context(), "code")
+			}
+			if DescribeFailure(sendErr).Code != FailureEmailDeliveryUnavailable || verifyErr != nil || calls != 2 {
+				t.Fatalf("resend=%v verify=%v requests=%d", sendErr, verifyErr, calls)
+			}
+		})
+	}
+}
+
+func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
+	for _, mode := range []string{"retry in app", "resume after restart"} {
+		t.Run(mode, func(t *testing.T) {
+			config, issued := accountFixture(t)
+			challenge := Challenge{ID: "delivered", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}
+			initial := Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
+			store := &toggleWriteStore{Store: &MemoryStore{record: initial}, full: true}
+			config.Store = store
+			calls := 0
+			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+				calls++
+				var input struct {
+					Secret              string `json:"client_secret"`
+					Challenge, Solution string
+				}
+				if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
+					t.Fatal(err)
+				}
+				if calls == 1 {
+					if request.URL.Path != "/v1/accounts" || input.Secret != initial.SetupSecret || input.Challenge != challenge.ID || input.Solution != "code" {
+						t.Fatal("expected the original verification")
+					}
+				} else {
+					if input.Solution != "" || input.Challenge != "" {
+						t.Fatal("recovery repeated verification")
+					}
+					if mode == "resume after restart" {
+						if request.URL.Path != ticketPath || request.Header.Get("Authorization") != "Bearer "+initial.SetupSecret {
+							t.Fatal("resume must only look up the original issuance")
+						}
+					} else if request.URL.Path != "/v1/accounts" || input.Secret != initial.SetupSecret {
+						t.Fatal("retry did not preserve the original setup identity")
+					}
+				}
+				issued.Secret = ""
+				return accountReply(t, http.StatusOK, issued), nil
+			})
+			service := testService(t, config)
+			err := service.VerifyEmail(t.Context(), "code")
+			if reloadErr := service.ReloadSelection(t.Context()); reloadErr != nil {
+				t.Fatal(reloadErr)
+			}
+			status, _ := service.Snapshot()
+			receipt := ResolveCommandFailure(err, status)
+			if receipt.Attempt != (Attempt{Operation: CommandVerify, Outcome: Confirmed}) || receipt.Recovery != ResumeRegistration || receipt.Storage.Kind != StorageFull {
+				t.Fatalf("lost confirmed issuance: %+v", receipt)
+			}
+			if status.EmailCodePending || status.State != RegistrationRequired || status.Account != "" || calls != 1 {
+				t.Fatalf("invalid progress after failed commit: %s, requests=%d", status.State, calls)
+			}
+			store.full = false
+			if mode == "resume after restart" {
+				service = testService(t, config)
+				err = service.ResumeRegistration(t.Context())
+			} else {
+				err = service.Register(t.Context())
+			}
+			if err != nil || calls != 2 {
+				t.Fatalf("recovery: %v, calls=%d", err, calls)
+			}
+			saved, err := store.Load(t.Context())
+			if err != nil || saved.Proof != nil || saved.SetupSecret != "" || saved.Credential == nil ||
+				saved.Credential.Secret != initial.SetupSecret || saved.Credential.ID != issued.Credential {
+				t.Fatal("issued credential was not durably installed")
+			}
+		})
+	}
+}
+
+func TestResumeBeforeIssuancePreservesDeliveredCode(t *testing.T) {
+	config, issued := accountFixture(t)
+	proof := &Proof{Challenge: Challenge{ID: "live", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}}
+	config.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: proof}}
+	config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path != ticketPath {
+			t.Fatal("resume started a new registration")
+		}
+		return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentials}), nil
+	})
+	service := testService(t, config)
+	err := service.ResumeRegistration(t.Context())
+	status, _ := service.Snapshot()
+	if got := ResolveCommandFailure(err, status); got.Recovery != EnterEmailCode || got.Attempt.Outcome != Rejected {
+		t.Fatalf("unissued setup: %+v", got)
+	}
+	current, err := config.Store.Load(t.Context())
+	if err != nil || current.Denial != "" || current.Proof == nil || *current.Proof != *proof {
+		t.Fatal("resume disrupted a live verification")
+	}
+}
+
+func TestTerminalProfileRefusalRetiresOnlyTheSubmittedDelivery(t *testing.T) {
+	for _, mode := range []string{"saved", "full", "replaced"} {
+		t.Run(mode, func(t *testing.T) {
+			config, issued := accountFixture(t)
+			original := cachedRecord(issued)
+			original.PendingEmail = PendingEmail{Address: "target@example.test", Challenge: Challenge{ID: "submitted", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}}
+			store := &toggleWriteStore{Store: &MemoryStore{record: original}, full: mode == "full"}
+			config.Store = store
+			calls := 0
+			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+				calls++
+				if request.URL.Path != "/v1/accounts/profile/email/verify" {
+					t.Fatal("unexpected follow-up request")
+				}
+				if mode == "replaced" {
+					_, err := store.Update(t.Context(), func(record Record) (Record, error) {
+						record.PendingEmail.Challenge.ID = "later"
+						return record, nil
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				return accountReply(t, http.StatusBadRequest, fault{Kind: "email_code_rejected"}), nil
+			})
+			service := testService(t, config)
+			before, _ := service.Snapshot()
+			err := service.ConfirmProfileEmail(t.Context(), before.Account, "submitted", "expired")
+			if reloadErr := service.ReloadSelection(t.Context()); reloadErr != nil {
+				t.Fatal(reloadErr)
+			}
+			after, _ := service.Snapshot()
+			receipt := ResolveCommandFailure(err, after)
+			if receipt.Code != FailureEmailCodeRejected || receipt.Attempt.Outcome != Rejected || errors.Is(err, syscall.ENOSPC) != store.full {
+				t.Fatalf("lost refusal or storage cause: %+v", receipt)
+			}
+			if mode == "replaced" {
+				if after.PendingEmail.Challenge.ID != "later" || !errors.Is(err, errSetupChanged) || receipt.Recovery != CheckAccount {
+					t.Fatal("late refusal erased a new delivery")
+				}
+			} else if after.PendingEmail != (PendingEmail{}) || receipt.Recovery != RequestEmailCode {
+				t.Fatal("retired challenge remained available")
+			}
+			if mode == "saved" {
+				if restarted, _ := testService(t, config).Snapshot(); restarted.PendingEmail != (PendingEmail{}) {
+					t.Fatal("retired challenge returned on restart")
+				}
+			}
+			if err := service.ConfirmProfileEmail(t.Context(), before.Account, "submitted", "again"); !errors.Is(err, errEmailCodeRejected) || calls != 1 {
+				t.Fatal("reused a retired challenge")
+			}
+			if after.Account != before.Account || after.State != Ready || after.Profile != before.Profile {
+				t.Fatal("unsuccessful profile edit changed authorization")
+			}
+		})
+	}
+}

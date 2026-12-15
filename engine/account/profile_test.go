@@ -53,7 +53,7 @@ func TestProfileEmailRequiresDeliveredCodeAndSurvivesRestartAndRefresh(t *testin
 				t.Fatalf("unexpected confirmation: %+v, %v", input, err)
 			}
 			if input.Code != "delivered" {
-				return accountReply(t, http.StatusBadRequest, fault{Kind: "email_code_rejected"}), nil
+				return accountReply(t, http.StatusBadRequest, fault{Kind: "email_code_incorrect"}), nil
 			}
 			return accountReply(t, http.StatusOK, Profile{Revision: 2, Email: target}), nil
 		default:
@@ -70,10 +70,11 @@ func TestProfileEmailRequiresDeliveredCodeAndSurvivesRestartAndRefresh(t *testin
 	if _, err := reopened.RefreshOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := reopened.ConfirmProfileEmail(t.Context(), start.Account, pending.Challenge.ID, "wrong"); DescribeFailure(err).Code != "email_code_rejected" {
-		t.Fatalf("invalid code: %v", err)
-	}
+	err := reopened.ConfirmProfileEmail(t.Context(), start.Account, pending.Challenge.ID, "wrong")
 	waiting, _ := reopened.Snapshot()
+	if receipt := ResolveCommandFailure(err, waiting); receipt.Code != FailureEmailCodeIncorrect || receipt.Recovery != EnterEmailCode {
+		t.Fatalf("mistyped code: %+v", receipt)
+	}
 	if waiting.Profile != issued.Profile || waiting.PendingEmail != pending || waiting.EmailCodePending {
 		t.Fatalf("unverified email replaced profile or registration state: %+v", waiting)
 	}

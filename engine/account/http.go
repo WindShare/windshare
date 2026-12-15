@@ -23,6 +23,7 @@ var authorityFaults = map[string]struct {
 	"invalid_nickname":           {http.StatusBadRequest, FailureInvalidNickname},
 	"invalid_email":              {http.StatusBadRequest, FailureInvalidEmail},
 	"unsupported_email":          {http.StatusBadRequest, FailureUnsupportedEmail},
+	"email_code_incorrect":       {http.StatusBadRequest, FailureEmailCodeIncorrect},
 	"email_code_rejected":        {http.StatusBadRequest, FailureEmailCodeRejected},
 	"denied":                     {http.StatusForbidden, FailureDenied},
 	"verification":               {http.StatusPreconditionRequired, FailureServiceResponse},

@@ -111,6 +111,7 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
         ("revoked_after_restart", Recovery::SignInIfConfigured),
         ("clock", Recovery::UseNewPassword),
         ("email_delivery", Recovery::UseSessionCode),
+        ("registration", Recovery::ResumeRegistration),
         ("refusal", Recovery::SignInAgain),
         ("switched", Recovery::CheckAccount),
         ("http", Recovery::RetryLater),

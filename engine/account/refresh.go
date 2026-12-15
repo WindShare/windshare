@@ -330,7 +330,7 @@ func (service *Service) loadOrInitialize(ctx context.Context) (Record, error) {
 
 func (service *Service) refreshRecord(ctx context.Context, record Record) (RefreshOutcome, error) {
 	if record.Credential != nil {
-		if err := service.requestIssuance(ctx, record, ticketPath, record.Credential.Secret, struct{}{}); err != nil {
+		if err := service.requestTicket(ctx, record); err != nil {
 			return "", err
 		}
 		return RefreshSucceeded, nil
@@ -356,14 +356,35 @@ func (service *Service) refreshRecord(ctx context.Context, record Record) (Refre
 	return RefreshNeedsRegistration, nil
 }
 
-func (service *Service) requestIssuance(ctx context.Context, record Record, path, secret string, request any) error {
+func (service *Service) requestTicket(ctx context.Context, record Record) error {
+	secret := record.SetupSecret
+	if record.Credential != nil {
+		secret = record.Credential.Secret
+	}
 	var result session
-	err := service.call(ctx, path, secret, request, &result)
-	if err == nil {
-		if record.Credential == nil {
-			return service.install(ctx, record, result, sessionRegistration)
+	err := service.call(ctx, ticketPath, secret, struct{}{}, &result)
+	if record.Credential == nil {
+		// A recovery lookup before issuance must leave the live verification
+		// intact. There is no device credential to mark as denied yet.
+		if remote, ok := errors.AsType[*fault](err); ok && remote.code() == FailureInvalidDeviceCredential {
+			return Rejected.failure(errSetupChanged)
 		}
-		return service.install(ctx, record, result, sessionRefresh)
+	}
+	return service.finishIssuance(ctx, record, result, err)
+}
+
+func (service *Service) finishIssuance(ctx context.Context, record Record, result session, err error) error {
+	if err == nil {
+		if record.Credential != nil {
+			return service.install(ctx, record, result, sessionRefresh)
+		}
+		err = service.install(ctx, record, result, sessionRegistration)
+		if remoteOutcome(err) == Confirmed && describeStorageFailure(err).Kind != "" && record.Proof != nil {
+			// The authority consumed the proof. Retain the setup identity
+			// but never offer the redeemed code for submission again.
+			service.retainVerification(record, verification{})
+		}
+		return err
 	}
 	failure, ok := errors.AsType[*fault](err)
 	if !ok || failure.Kind != "denied" {

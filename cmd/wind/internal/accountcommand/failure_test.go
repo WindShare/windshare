@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
+	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/account"
 )
 
@@ -121,7 +122,7 @@ func TestIssuerMismatchKeepsCredentialsAcrossCommands(t *testing.T) {
 		return nil, errors.New("unexpected request")
 	}
 	for _, args := range [][]string{
-		{"status"}, {"refresh"}, {"register"}, {"email", "alice@example.test"}, {"verify", "123456"},
+		{"status"}, {"refresh"}, {"register"}, {"resume"}, {"email", "alice@example.test"}, {"verify", "123456"},
 		{"login", "alice", "--password-stdin"}, {"password", "alice", "--password-stdin"}, {"revoke", "AAAAAAAAAAAAAAAAAAAAAA"},
 	} {
 		got := runAccount(t, account.FileStore{Path: path}, noRequest, args...)
@@ -290,6 +291,68 @@ func TestDeliveredEmailPointsStraightToVerification(t *testing.T) {
 	runner.Run(t.Context(), []string{"status"})
 	if calls != 1 || !strings.Contains(out.String(), "wind account email") || strings.Contains(out.String(), "wind account verify") {
 		t.Fatalf("expired code: requests=%d, feedback=%s", calls, out)
+	}
+}
+
+func TestResumeIssuedAccountFromANewInvocation(t *testing.T) {
+	data, err := os.ReadFile("../../../../testdata/network/authority.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vector struct {
+		Now     int64
+		Root    string
+		Session json.RawMessage
+	}
+	if err := json.Unmarshal(data, &vector); err != nil {
+		t.Fatal(err)
+	}
+	root, err := serviceauthority.PublicKey(vector.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issued struct {
+		Secret string `json:"credential_secret"`
+	}
+	if err := json.Unmarshal(vector.Session, &issued); err != nil {
+		t.Fatal(err)
+	}
+	store := &account.MemoryStore{}
+	if _, err := store.Update(t.Context(), func(account.Record) (account.Record, error) {
+		return account.Record{SetupSecret: issued.Secret, Proof: &account.Proof{Challenge: account.Challenge{
+			Mode: "email", ID: "delivered", ExpiresAt: uint64(vector.Now) + 60,
+		}}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	run := func(storage account.Store, path string, want command.ExitCode, args ...string) string {
+		t.Helper()
+		calls := 0
+		client := accountClient(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if req.URL.Path != path {
+				t.Fatalf("unexpected request to %s", req.URL.Path)
+			}
+			return reply(http.StatusOK, string(vector.Session))(req)
+		})
+		service, err := account.New(account.Config{URL: "https://account.invalid", Root: root, Store: storage, Client: client, Now: func() time.Time { return time.Unix(vector.Now, 0) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer service.Close()
+		out := &lines{}
+		if code := (Runner{Service: service, Output: out}).Run(t.Context(), args); code != want || calls != 1 || strings.Contains(out.String(), issued.Secret) {
+			t.Fatalf("unexpected result for %s: code=%d calls=%d", args[0], code, calls)
+		}
+		return out.String()
+	}
+	got := run(failedUpdate{store, syscall.ENOSPC}, "/v1/accounts", command.ExitFailure, "verify", "code")
+	if !strings.Contains(got, "wind account resume") || strings.Contains(got, "wind account email") {
+		t.Fatal("missing recovery command after successful verification")
+	}
+	run(store, "/v1/accounts/ticket", command.ExitOK, "resume")
+	if record, err := store.Load(t.Context()); err != nil || record.Credential == nil || record.Proof != nil {
+		t.Fatal("resume did not persist the issued account")
 	}
 }
 

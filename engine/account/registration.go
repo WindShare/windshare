@@ -121,6 +121,45 @@ func (service *Service) Register(ctx context.Context) (err error) {
 	return Rejected.failure(errSetupChanged)
 }
 
+// ResumeRegistration recovers an issued account after a failed local commit.
+// A new CLI process cannot distinguish a consumed proof from a live one on
+// disk. Only an explicit recovery may look up the existing issuance.
+func (service *Service) ResumeRegistration(ctx context.Context) (err error) {
+	var record Record
+	if service == nil {
+		return CommandResume.bindFailure(record, ErrNotConfigured)
+	}
+	defer func() {
+		err = CommandResume.bindFailure(record, err)
+		if err != nil {
+			service.emitRegistrationFailed("", err)
+		}
+	}()
+	if err := service.lockOperation(ctx); err != nil {
+		return err
+	}
+	defer func() { <-service.operation }()
+	record, err = service.syncSelection(ctx, service.load, nil)
+	if err != nil {
+		return err
+	}
+	if record.Credential != nil {
+		return errAlreadyRegistered
+	}
+	if record.Denial != "" {
+		return &fault{Kind: "denied", Reason: record.Denial}
+	}
+	if record.SetupSecret == "" {
+		return errSetupExpired
+	}
+	// The authority promotes the durable setup secret to the device
+	// credential. A ticket lookup cannot create a new account or send mail.
+	if _, err := issuedSecret(record, "", false); err != nil {
+		return ErrInvalidState
+	}
+	return service.requestTicket(ctx, record)
+}
+
 // A successful issuance and a new challenge are distinct outcomes for both callers.
 func (service *Service) submitRegistration(ctx context.Context, record Record, proof *Proof) (*Challenge, error) {
 	request := struct {
@@ -131,7 +170,9 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 	if proof != nil && proof.Solution != "" {
 		request.Challenge, request.Solution = &proof.Challenge.ID, &proof.Solution
 	}
-	err := service.requestIssuance(ctx, record, "/v1/accounts", "", request)
+	var result session
+	err := service.call(ctx, "/v1/accounts", "", request, &result)
+	err = service.finishIssuance(ctx, record, result, err)
 	failure, ok := errors.AsType[*fault](err)
 	if !ok || failure.Kind != "verification" {
 		return nil, err

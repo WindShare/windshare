@@ -265,6 +265,7 @@ pub enum Fault {
     InvalidNickname,
     UnsupportedEmail,
     InvalidEmail,
+    EmailCodeIncorrect,
     EmailCodeRejected,
     EmailDeliveryUnavailable,
     NicknameCooldown {

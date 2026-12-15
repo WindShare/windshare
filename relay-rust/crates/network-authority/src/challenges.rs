@@ -348,8 +348,10 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let checked = self.check_proof(account_email_key(&account), code, |proof| {
             proof.id == id && matches!(&proof.method, ProofMethod::Email { address: target, .. } if target == address)
         })?;
-        let ProofCheck::Accepted(proof) = checked else {
-            return Err(Fault::EmailCodeRejected.into());
+        let proof = match checked {
+            ProofCheck::Accepted(proof) => proof,
+            ProofCheck::Retry(_) => return Err(Fault::EmailCodeIncorrect.into()),
+            ProofCheck::Unavailable => return Err(Fault::EmailCodeRejected.into()),
         };
         proof.consume(&mut self.store)?;
         Ok(())

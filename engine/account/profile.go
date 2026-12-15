@@ -84,7 +84,29 @@ func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, chal
 		if err := service.prepareVerification(ctx, record, pending.Challenge); err != nil {
 			return err
 		}
-		return service.submitProfile(ctx, record, "/v1/accounts/profile/email/verify", emailEdit{pending.Address, challengeID, code})
+		err := service.submitProfile(ctx, record, "/v1/accounts/profile/email/verify", emailEdit{pending.Address, challengeID, code})
+		if remoteOutcome(err) == Confirmed {
+			// The mailbox changed remotely even if its new profile could not be saved.
+			service.retainVerification(record, verification{})
+			return err
+		}
+		remote, ok := errors.AsType[*fault](err)
+		if !ok {
+			return err
+		}
+		switch remote.code() {
+		case FailureEmailCodeIncorrect:
+			if pending.Challenge.hasEmailCode(service.config.Now()) {
+				return err
+			}
+			err = Rejected.failure(errEmailCodeRejected)
+		case FailureEmailCodeRejected, FailureEmailTaken:
+			// The authority has either retired this challenge or consumed it
+			// before checking whether the mailbox was already taken.
+		default:
+			return err
+		}
+		return errors.Join(err, service.saveVerification(ctx, record, verification{}))
 	})
 }
 

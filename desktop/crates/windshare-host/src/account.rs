@@ -195,6 +195,7 @@ pub enum AccountRecovery {
     EnterEmailCode,
     RequestEmailCode,
     RestartRegistration,
+    ResumeRegistration,
     RetryLater,
     WaitForRetry,
 }

@@ -19,6 +19,7 @@ const (
 	UseSessionCode      RecoveryAction = "use_session_code"
 	RequestEmailCode    RecoveryAction = "request_email_code"
 	RestartRegistration RecoveryAction = "restart_registration"
+	ResumeRegistration  RecoveryAction = "resume_registration"
 	RetryLater          RecoveryAction = "retry_later"
 	WaitForRetry        RecoveryAction = "wait_for_retry"
 )
@@ -92,12 +93,24 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 			return RetryLater
 		}
 	case Confirmed:
+		if (op == CommandRegister || op == CommandVerify || op == CommandResume) && receipt.Code == FailureStorage {
+			return ResumeRegistration
+		}
 		// A password change keeps the current device credential. A failed
 		// write alone calls for storage repair, not another login.
 		if op == CommandPassword && (receipt.Code == FailureCredentialRevoked || receipt.Code == FailureInvalidDeviceCredential) {
 			return UseNewPassword
 		}
 		return ""
+	}
+	if receipt.Code == FailureSetupChanged && op == CommandResume && current.State == EmailRequired {
+		return current.Recovery
+	}
+	if op == CommandConfirmProfileEmail && (receipt.Code == FailureSetupChanged ||
+		receipt.Code == FailureEmailCodeRejected && current.PendingEmail.Challenge.ID != "") {
+		// A different delivery won the race. The refused code is obsolete,
+		// but asking for more mail would invalidate the new one too.
+		return CheckAccount
 	}
 	if op == CommandRefresh && current.Recovery == WaitForRetry && current.Failure == receipt.Failure {
 		return WaitForRetry

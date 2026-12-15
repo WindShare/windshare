@@ -143,8 +143,12 @@ func (service *Service) retainVerification(previous Record, next verification) {
 	}
 	service.unsavedVerification = &unsavedVerification{stored: stored, replacement: next}
 	service.record = next.apply(service.record)
-	if next.proof != nil && service.record.Denial == "" && service.state != StorageError {
-		service.state, service.issue, service.retryAt = next.proof.Challenge.requiredState(), Failure{}, time.Time{}
+	if service.record.Credential == nil && service.record.Denial == "" && service.state != StorageError {
+		state := RegistrationRequired
+		if next.proof != nil {
+			state = next.proof.Challenge.requiredState()
+		}
+		service.state, service.issue, service.retryAt = state, Failure{}, time.Time{}
 	}
 	service.notifyLocked()
 }

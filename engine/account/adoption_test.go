@@ -261,7 +261,7 @@ func TestRevokeCredentialSerializesWithOperationAndLocalGates(t *testing.T) {
 	})
 }
 
-func TestRequestIssuanceDenialSerializesWithLocalGate(t *testing.T) {
+func TestTicketDenialSerializesWithLocalGate(t *testing.T) {
 	config, issued := accountFixture(t)
 	synctest.Test(t, func(t *testing.T) {
 		config.Store = &MemoryStore{record: cachedRecord(issued)}
@@ -281,7 +281,7 @@ func TestRequestIssuanceDenialSerializesWithLocalGate(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			done <- service.requestIssuance(t.Context(), record, "/v1/accounts/ticket", record.Credential.Secret, struct{}{})
+			done <- service.requestTicket(t.Context(), record)
 		}()
 		<-denied
 		synctest.Wait()

@@ -399,6 +399,7 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         | Fault::InvalidNickname
         | Fault::InvalidEmail
         | Fault::UnsupportedEmail
+        | Fault::EmailCodeIncorrect
         | Fault::EmailCodeRejected => 400,
         Fault::Conflict { .. } => 409,
         Fault::Denied { .. } => 403,

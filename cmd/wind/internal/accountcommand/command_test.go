@@ -37,6 +37,10 @@ func (service *commandService) Register(context.Context) error {
 	service.action = "register"
 	return service.failure
 }
+func (service *commandService) ResumeRegistration(context.Context) error {
+	service.action = "resume"
+	return service.failure
+}
 func (service *commandService) Login(_ context.Context, username, password string) error {
 	service.action, service.username, service.secret = "login", username, password
 	return service.failure
@@ -80,6 +84,7 @@ func TestAccountCommandsDispatchSecretsWithoutEcho(t *testing.T) {
 		action, username, secret string
 	}{
 		{[]string{"register"}, "register", "", ""},
+		{[]string{"resume"}, "resume", "", ""},
 		{[]string{"login", "alice", "--password-stdin"}, "login", "alice", "a local password"},
 		{[]string{"login", "--password-stdin", "alice"}, "login", "alice", "a local password"},
 		{[]string{"password", "alice", "--password-stdin"}, "password", "alice", "a local password"},

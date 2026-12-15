@@ -50,7 +50,7 @@ var failureMessages = map[account.FailureCode]string{
 }
 
 func outcomeMessage(attempt account.Attempt) string {
-	if attempt.Operation == account.CommandRefresh {
+	if attempt.Operation == account.CommandRefresh || attempt.Operation == account.CommandResume {
 		return ""
 	}
 	if attempt.Outcome == account.Unconfirmed {
@@ -107,6 +107,7 @@ var recoveryMessages = map[account.RecoveryAction]string{
 	account.EnterEmailCode:      "Enter the code with " + command.Name + " account verify <code>.",
 	account.RequestEmailCode:    requestCode,
 	account.RestartRegistration: "Run " + command.Name + " account register again.",
+	account.ResumeRegistration:  "After fixing storage, run " + command.Name + " account resume to finish setup without another code.",
 	account.RetryLater:          "Try again later.",
 	account.WaitForRetry:        "WindShare will retry automatically.",
 }

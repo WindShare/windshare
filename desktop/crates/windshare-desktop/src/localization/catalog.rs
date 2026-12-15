@@ -150,6 +150,7 @@ messages! {
     AccountAlreadyRegistered => ("This account is already registered.", "该账号已注册。"),
     AccountSetupChanged => ("Account setup changed or expired.", "账号注册要求已变更或验证已过期。"),
     AccountRestartRegistration => ("Try registering again.", "请重新注册。"),
+    AccountResumeRegistration => ("Fix local storage, then retry to finish setup. No new code is needed.", "请先解决存储问题，再重试以完成账号设置，无需重新获取验证码。"),
     AccountDenied => ("This device was denied access to the official relay.", "这台设备的官方中转授权已被拒绝。"),
     AccountSpent => ("Daily relay data used up. Relayed transfers have lowest priority.", "今日中转流量已用完，中转传输使用最低优先级。"),
     AccountStale => ("Updating daily allowance. Relayed transfers temporarily have lowest priority.", "正在更新今日额度，中转传输暂时使用最低优先级。"),

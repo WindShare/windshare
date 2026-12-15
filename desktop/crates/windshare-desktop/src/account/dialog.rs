@@ -514,6 +514,12 @@ impl AccountDialog {
                     || matches!(self.feedback, Some(Err(AccountFormError::AccountChanged)));
                 if receipt.ends_edit() {
                     self.leave_editor(cx);
+                    if !receipt.issue.selection_changed
+                        && receipt.recovery == Some(AccountRecovery::ResumeRegistration)
+                        && can_register_account(view, false)
+                    {
+                        self.page = AccountScreen::Registration;
+                    }
                 } else if receipt.recovery == Some(AccountRecovery::UseSessionCode)
                     && let AccountScreen::Email(purpose, step) = &mut self.page
                 {
@@ -597,6 +603,7 @@ impl AccountDialog {
             }
             AccountScreen::Email(purpose, step @ EmailStep::Code) if !purpose.has_code(view) => {
                 *step = EmailStep::Address;
+                self.code.update(cx, |input, cx| input.set_value("", cx));
             }
             _ => {}
         }

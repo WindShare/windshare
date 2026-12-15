@@ -18,7 +18,7 @@ import (
 
 // Synopsis is the single source of truth for account command lines shared
 // between accountcommand.Usage and top-level wind usage.
-const Synopsis = "  " + command.Name + " account status [--json] | register | refresh\n" +
+const Synopsis = "  " + command.Name + " account status [--json] | register | resume | refresh\n" +
 	"  " + command.Name + " account login <username> | password <username> [--password-stdin]\n" +
 	"  " + command.Name + " account email <address> | verify <code> | revoke <credential>"
 
@@ -32,6 +32,7 @@ type Service interface {
 	Snapshot() (account.Snapshot, <-chan struct{})
 	RefreshOnce(context.Context) (account.RefreshOutcome, error)
 	Register(context.Context) error
+	ResumeRegistration(context.Context) error
 	Login(context.Context, string, string) error
 	SetPassword(context.Context, string, string, string) error
 	RequestEmail(context.Context, string) error
@@ -100,6 +101,7 @@ func Command(
 		Subcommands: []command.Node{
 			action("status", parseAccountStatus),
 			action("register", parseAccountNoArgAction),
+			action("resume", parseAccountNoArgAction),
 			action("refresh", parseAccountNoArgAction),
 			action("login", parseAccountPasswordAction),
 			action("password", parseAccountPasswordAction),
@@ -260,6 +262,8 @@ func (runner Runner) execute(ctx context.Context, request Request) error {
 	switch request.action {
 	case "register":
 		return runner.register(ctx)
+	case "resume":
+		return runner.Service.ResumeRegistration(ctx)
 	case "status":
 		return nil
 	case "refresh":

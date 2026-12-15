@@ -84,6 +84,10 @@ fn email_requires_delivered_secret_and_password_setup_keeps_account_identity() {
     proof.solution = Some(secret);
     let session = authority.register("source", proof).unwrap();
     assert_eq!(session.profile.email.as_deref(), Some("alice@qq.com"));
+    // A device may lose the final local write after its code has been consumed.
+    let resumed = authority.refresh(&request.client_secret).unwrap();
+    assert_eq!(resumed.credential, session.credential);
+    assert_eq!(resumed.account, session.account);
     let verifier = test_verifier("correct horse battery");
     let updated = authority
         .set_password("source", &request.client_secret, "Alice", &verifier)

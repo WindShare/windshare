@@ -124,6 +124,7 @@ const fn recovery_text(action: Recovery) -> Text {
         Recovery::EnterEmailCode => Text::AccountCheckInbox,
         Recovery::RequestEmailCode => Text::AccountRequestAnother,
         Recovery::RestartRegistration => Text::AccountRestartRegistration,
+        Recovery::ResumeRegistration => Text::AccountResumeRegistration,
         Recovery::RetryLater => Text::AccountRetryLater,
         Recovery::WaitForRetry => Text::AccountRetryScheduled,
     }
