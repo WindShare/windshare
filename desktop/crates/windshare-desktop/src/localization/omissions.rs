@@ -89,6 +89,17 @@ impl Language {
         {
             let _ = write!(heading, " · {}", self.reason_count(reason, count));
         }
+        // Keep the next step ahead of long filenames and show it once per card.
+        if omissions
+            .preview()
+            .iter()
+            .any(|item| matches!(item.cause, Cause::NameCollision { .. }))
+        {
+            heading.push_str(match self {
+                Self::English => " · Share again after making changes",
+                Self::SimplifiedChinese => " · 修改后请新建分享",
+            });
+        }
         let examples = preview_groups(omissions)
             .map(|items| self.preview_label(items, omissions))
             .collect();
@@ -182,6 +193,16 @@ impl Language {
                 Self::English => "\nFor long or deep paths, share the item or its parent directly.",
                 Self::SimplifiedChinese => {
                     "\n路径过长或层级过深时，可单独分享该项目或其上级文件夹。"
+                }
+            });
+        }
+        if omissions.has_source_repairs() {
+            text.push_str(match self {
+                Self::English => {
+                    "\nAfter fixing the issue, create a new share to include skipped items. They won’t appear at the original link."
+                }
+                Self::SimplifiedChinese => {
+                    "\n如需包含修复后的项目，请新建分享。原链接不会补上已跳过的项目。"
                 }
             });
         }

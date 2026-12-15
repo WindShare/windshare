@@ -120,6 +120,24 @@ fn path_recovery_survives_a_full_access_denied_preview() {
 }
 
 #[test]
+fn source_repairs_include_unlisted_items_and_coexist_with_path_limits() {
+    let mut omissions: SourceOmissions = serde_json::from_value(serde_json::json!({
+        "count": 2, "remaining_count": 1,
+        "reason_counts": { "path_too_deep": 1, "symbolic_link": 1, "access_denied": 0 },
+        "examples": [{ "name": "docs", "reason": "path_too_deep" }]
+    }))
+    .unwrap();
+    assert!(omissions.has_path_limit());
+    assert!(!omissions.has_source_repairs());
+
+    omissions.reason_counts.insert(Reason::NameCollision, 2);
+    omissions.count += 2;
+    omissions.remaining_count += 2;
+    assert!(omissions.has_source_repairs());
+    assert!(omissions.has_path_limit());
+}
+
+#[test]
 fn unknown_reasons_share_a_fallback_without_losing_items_or_the_share() {
     let share: Share = serde_json::from_str(
         r#"{

@@ -349,12 +349,30 @@ impl SourceOmissions {
         &self.examples[..self.examples.len().min(CARD_EXAMPLE_LIMIT)]
     }
 
-    /// The preview can be full of access failures while a shorter path would
-    /// still recover other entries in the share.
-    pub fn has_path_limit(&self) -> bool {
+    // A repair may apply to skipped items outside the retained examples.
+    fn reported_reasons(&self) -> impl Iterator<Item = SourceOmissionReason> {
         self.reason_counts
             .iter()
-            .any(|(reason, &count)| count > 0 && reason.is_path_limit())
+            .filter_map(|(&reason, &count)| (count > 0).then_some(reason))
+    }
+
+    pub fn has_path_limit(&self) -> bool {
+        self.reported_reasons()
+            .any(SourceOmissionReason::is_path_limit)
+    }
+
+    /// A new share can pick up source fixes. Path limits instead call for a closer root.
+    pub fn has_source_repairs(&self) -> bool {
+        use SourceOmissionReason as Reason;
+        self.reported_reasons().any(|reason| {
+            matches!(
+                reason,
+                Reason::AccessDenied
+                    | Reason::CloudPlaceholder
+                    | Reason::NameCollision
+                    | Reason::UnrepresentableName
+            )
+        })
     }
 }
 
