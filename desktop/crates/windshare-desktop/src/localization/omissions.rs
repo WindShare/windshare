@@ -65,12 +65,7 @@ impl Language {
                 }
             }
         }
-        if omissions.preview.iter().any(|item| {
-            matches!(
-                item.cause,
-                Cause::PathTooDeep | Cause::PathTooLong | Cause::NativePathTooLong
-            )
-        }) {
+        if omissions.has_path_limit() {
             notice.push_str(match self {
                 Self::English => ". For long or deep paths, share the item or its parent directly.",
                 Self::SimplifiedChinese => {

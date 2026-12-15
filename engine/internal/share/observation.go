@@ -82,6 +82,9 @@ func (o *observations) ObserveSourceOmissions(summary catalog.SourceOmissions) {
 		o.control.NotifyStateChanged()
 	}
 	if o.control.Emit != nil {
+		// Per-directory events only need the name-ordered samples. Keeping
+		// issues on the snapshot avoids queuing a second copy of the evidence.
+		summary.Issues = nil
 		o.control.Emit(SourceOmissionsObserved{Summary: summary})
 	}
 }

@@ -225,7 +225,7 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 			SourceOmissions: &engine.ShareSourceOmissions{
 				Count:        2,
 				ReasonCounts: catalog.SourceOmissionCounts{catalog.SourceOmissionCloudPlaceholder: 1, catalog.SourceOmissionPathTooDeep: 1},
-				Examples: []engine.ShareSourceOmissionExample{
+				Issues: []engine.ShareSourceIssue{
 					{SourceOmission: catalog.SourceOmission{Name: "cloud-only.docx", Reason: catalog.SourceOmissionCloudPlaceholder}},
 					{ParentHint: "docs/…/2026/march", SourceOmission: catalog.SourceOmission{Name: "file.txt", Reason: catalog.SourceOmissionPathTooDeep}},
 				},

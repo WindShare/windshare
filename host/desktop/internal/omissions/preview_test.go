@@ -8,44 +8,78 @@ import (
 	"github.com/windshare/windshare/engine"
 )
 
-func example(dir byte, hint string, item catalog.SourceOmission) engine.ShareSourceOmissionExample {
-	return engine.ShareSourceOmissionExample{Directory: catalog.DirectoryID{dir}, ParentHint: hint, SourceOmission: item}
+func example(dir byte, hint string, item catalog.SourceOmission) engine.ShareSourceIssue {
+	return engine.ShareSourceIssue{Directory: catalog.DirectoryID{dir}, ParentHint: hint, SourceOmission: item}
 }
 
-func TestPreviewPrioritizesRepairsAndWidespreadCausesRegardlessOfDiscoveryOrder(t *testing.T) {
-	first := catalog.NewSiblingCollisionOmission("STRASSE.txt", "Straße.txt")
+func TestPreviewPreservesUrgentRepairsAndCountsRegardlessOfDiscoveryOrder(t *testing.T) {
+	conflict := catalog.NewSiblingCollisionOmission("STRASSE.txt", "Straße.txt")
 	denied := catalog.SourceOmission{Name: "Z-photos", Reason: catalog.SourceOmissionAccessDenied}
-	for _, tc := range []struct {
-		name      string
-		reason    catalog.SourceOmissionReason
-		want      catalog.SourceOmissionReason
-		remaining uint64
-	}{
-		{"incidental links", catalog.SourceOmissionSymbolicLink, first.Reason, 10000},
-		{"cloud-only library", catalog.SourceOmissionCloudPlaceholder, catalog.SourceOmissionCloudPlaceholder, 10001},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			source := &engine.ShareSourceOmissions{
-				Count:        10003,
-				ReasonCounts: catalog.SourceOmissionCounts{first.Reason: 2, tc.reason: 10000, denied.Reason: 1},
-				Examples: []engine.ShareSourceOmissionExample{
-					example(1, "a", first),
-					example(2, "b", catalog.SourceOmission{Name: "tools", Reason: tc.reason}),
-					example(3, "c", denied),
-				},
-			}
-			for range 2 {
-				got := Project(source)
-				if len(got.Preview) != 2 || got.Preview[0].Name != denied.Name || got.Preview[1].Reason != tc.want ||
-					got.ReasonCounts[tc.reason] != 10000 || got.RemainingCount != tc.remaining {
-					t.Fatalf("projection = %+v", got)
-				}
-				if tc.want == first.Reason && (len(got.Preview[1].ConflictingNames) != 1 || got.Preview[1].MemberCount != 2 || got.Preview[1].ConflictKind != catalog.ConflictCaseFold) {
-					t.Fatalf("lost conflict context: %+v", got.Preview[1])
-				}
-				slices.Reverse(source.Examples)
-			}
-		})
+	cloud := catalog.SourceOmission{Name: "remote", Reason: catalog.SourceOmissionCloudPlaceholder}
+	source := &engine.ShareSourceOmissions{
+		Count: 10003, ReasonCounts: catalog.SourceOmissionCounts{conflict.Reason: 2, cloud.Reason: 10000, denied.Reason: 1},
+		Issues: []engine.ShareSourceIssue{example(1, "a", conflict), example(2, "b", cloud), example(3, "c", denied)},
+	}
+	for range 2 {
+		order := slices.Clone(source.Issues)
+		got := Project(source)
+		if len(got.Preview) != 2 || got.Preview[0].Name != denied.Name || got.Preview[1].Reason != conflict.Reason ||
+			got.ReasonCounts[cloud.Reason] != 10000 || got.RemainingCount != 10000 ||
+			len(got.Preview[1].ConflictingNames) != 1 || got.Preview[1].MemberCount != 2 || got.Preview[1].ConflictKind != catalog.ConflictCaseFold {
+			t.Fatalf("projection = %+v", got)
+		}
+		if !slices.Equal(source.Issues, order) {
+			t.Fatal("projection reordered the authoritative snapshot")
+		}
+		slices.Reverse(source.Issues)
+	}
+}
+
+func TestPreviewReplacesOnlyLowerPriorityIssues(t *testing.T) {
+	const denied = catalog.SourceOmissionAccessDenied
+	const link = catalog.SourceOmissionSymbolicLink
+	const cloud = catalog.SourceOmissionCloudPlaceholder
+	source := &engine.ShareSourceOmissions{ReasonCounts: catalog.SourceOmissionCounts{}}
+	add := func(name string, reason catalog.SourceOmissionReason, count uint64, want ...string) {
+		t.Helper()
+		source.Count += count
+		source.ReasonCounts[reason] += count
+		source.Issues = append(source.Issues, example(byte(len(source.Issues)+1), "root", catalog.SourceOmission{Name: name, Reason: reason}))
+		got := Project(source)
+		var names []string
+		for _, item := range got.Preview {
+			names = append(names, item.Name)
+		}
+		if !slices.Equal(names, want) || got.RemainingCount != source.Count-uint64(len(want)) ||
+			got.ReasonCounts[reason] != source.ReasonCounts[reason] {
+			t.Fatalf("after %q got %+v want %v", name, got, want)
+		}
+	}
+	add("old", link, 16, "old")
+	add("remote", cloud, 10000, "remote", "old")
+	add("contracts", denied, 1, "contracts", "remote")
+	add("finance", denied, 1, "contracts", "finance")
+	add("a-new", link, 1, "contracts", "finance")
+	add("deep", catalog.SourceOmissionPathTooDeep, 1, "contracts", "finance")
+}
+
+func TestPreviewKeepsDiscoveryOrderAcrossEquivalentRepairs(t *testing.T) {
+	a, b, c := catalog.SourceOmissionPathTooLong, catalog.SourceOmissionNativePathTooLong, catalog.SourceOmissionPathTooDeep
+	source := &engine.ShareSourceOmissions{
+		Count: 3, ReasonCounts: catalog.SourceOmissionCounts{a: 1, b: 1, c: 1},
+		Issues: []engine.ShareSourceIssue{
+			example(1, "z", catalog.SourceOmission{Name: "z", Reason: a}),
+			example(2, "b", catalog.SourceOmission{Name: "b", Reason: b}),
+			example(3, "a", catalog.SourceOmission{Name: "a", Reason: c}),
+		},
+	}
+	for range 3 {
+		got := Project(source)
+		if len(got.Preview) != 2 || got.Preview[0].Name != "z" || got.Preview[1].Name != "b" {
+			t.Fatalf("unstable preview %+v", got)
+		}
+		source.ReasonCounts[c]++
+		source.Count++
 	}
 }
 
@@ -58,7 +92,7 @@ func TestPreviewReservesPathRepairEvenWhenOtherCausesDominate(t *testing.T) {
 			Count: 102, ReasonCounts: catalog.SourceOmissionCounts{
 				catalog.SourceOmissionCloudPlaceholder: 100, catalog.SourceOmissionAccessDenied: 1, reason: 1,
 			},
-			Examples: []engine.ShareSourceOmissionExample{
+			Issues: []engine.ShareSourceIssue{
 				example(1, "a", catalog.SourceOmission{Name: "cloud", Reason: catalog.SourceOmissionCloudPlaceholder}),
 				example(2, "b", catalog.SourceOmission{Name: "private", Reason: catalog.SourceOmissionAccessDenied}),
 				example(3, parent, catalog.SourceOmission{Name: "file", Reason: reason}),
@@ -81,7 +115,7 @@ func TestPreviewDistinguishesMatchingNamesInDifferentDirectories(t *testing.T) {
 		}
 		got := Project(&engine.ShareSourceOmissions{
 			Count: count, ReasonCounts: catalog.SourceOmissionCounts{item.Reason: count},
-			Examples: []engine.ShareSourceOmissionExample{example(1, "A", item), example(2, "B", item)},
+			Issues: []engine.ShareSourceIssue{example(1, "A", item), example(2, "B", item)},
 		})
 		if len(got.Preview) != 2 || got.Preview[0].ParentHint != "A" || got.Preview[1].ParentHint != "B" || got.RemainingCount != 0 {
 			t.Fatalf("two directories collapsed: %+v", got)
@@ -92,7 +126,7 @@ func TestPreviewDistinguishesMatchingNamesInDifferentDirectories(t *testing.T) {
 func TestPreviewDistinguishesSpellingsSharedOnlyByPartners(t *testing.T) {
 	source := &engine.ShareSourceOmissions{
 		Count: 4,
-		Examples: []engine.ShareSourceOmissionExample{
+		Issues: []engine.ShareSourceIssue{
 			example(1, "left", catalog.NewSiblingCollisionOmission("DOCS", "docs")),
 			example(2, "right", catalog.NewSiblingCollisionOmission("Docs", "docs")),
 		},
@@ -107,7 +141,7 @@ func TestPreviewCountsDisjointGroupsOnce(t *testing.T) {
 	const collision = catalog.SourceOmissionNameCollision
 	source := &engine.ShareSourceOmissions{
 		Count: 5, ReasonCounts: catalog.SourceOmissionCounts{collision: 5},
-		Examples: []engine.ShareSourceOmissionExample{
+		Issues: []engine.ShareSourceIssue{
 			example(1, "docs", catalog.NewSiblingCollisionOmission("ABC", "Abc", "abc")),
 			example(1, "docs", catalog.NewSiblingCollisionOmission("café", "cafe\u0301")),
 		},
@@ -117,8 +151,8 @@ func TestPreviewCountsDisjointGroupsOnce(t *testing.T) {
 		got.Preview[1].ConflictKind != catalog.ConflictNormalization || got.RemainingCount != 0 {
 		t.Fatalf("two groups = %+v", got)
 	}
-	source.Examples = source.Examples[:1]
-	source.Examples[0].SourceOmission = catalog.NewSiblingCollisionOmission("ABC", "ABc", "Abc", "abc")
+	source.Issues = source.Issues[:1]
+	source.Issues[0].SourceOmission = catalog.NewSiblingCollisionOmission("ABC", "ABc", "Abc", "abc")
 	got = Project(source)
 	if len(got.Preview) != 1 || got.Preview[0].MemberCount != 4 || got.RemainingCount != 1 ||
 		!slices.Equal(got.Preview[0].ConflictingNames, []string{"ABc", "Abc"}) {

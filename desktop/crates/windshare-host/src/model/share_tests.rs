@@ -81,3 +81,21 @@ fn collision_preview_requires_the_partner_spelling() {
     let incomplete = serde_json::json!({ "name": "File", "reason": "name_collision", "conflict_kind": "case_fold", "member_count": 2 });
     assert!(serde_json::from_value::<SourceOmission>(incomplete).is_err());
 }
+
+#[test]
+fn path_recovery_survives_a_full_access_denied_preview() {
+    for reason in ["path_too_deep", "path_too_long", "native_path_too_long"] {
+        let mut omissions: super::SourceOmissions = serde_json::from_value(serde_json::json!({
+            "count": 3, "remaining_count": 1,
+            "reason_counts": { "access_denied": 2, (reason): 1 },
+            "preview": [
+                { "name": "contracts", "reason": "access_denied" },
+                { "name": "finance", "reason": "access_denied" }
+            ]
+        }))
+        .unwrap();
+        assert!(omissions.has_path_limit());
+        omissions.reason_counts.remove(reason);
+        assert!(!omissions.has_path_limit());
+    }
+}

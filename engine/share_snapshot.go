@@ -15,9 +15,9 @@ const (
 	ShareStartupFailed
 )
 
-// ShareSourceOmissions counts all skipped entries. Only examples are bounded.
+// ShareSourceOmissions counts all skipped entries. Issues are bounded per cause.
 type ShareSourceOmissions = share.SourceOmissionSummary
-type ShareSourceOmissionExample = share.SourceOmissionExample
+type ShareSourceIssue = share.SourceIssue
 
 // ShareSnapshot separates retained startup from lifecycle and current relay
 // admission. Existing P2P transfers do not depend on relay availability.

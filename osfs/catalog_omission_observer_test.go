@@ -50,6 +50,9 @@ func TestStableScanReportsBoundedOmissionsWithoutDiagnostics(t *testing.T) {
 	}
 	report := reports[0]
 	directory, _ := request.Directory.DirectoryID()
+	if len(report.Issues) != catalog.MaxIssuesPerReason || report.Issues[0].Name == report.Issues[1].Name {
+		t.Fatalf("unexpected independent issues: %+v", report.Issues)
+	}
 	if report.Directory != directory || report.Attempt != request.AttemptID || report.Generation != request.Generation ||
 		report.DirectoryPath != root || report.ParentHint != filepath.Base(root) || report.Count != omitted || len(report.Samples) != catalog.MaxDirectoryOmissionSamples {
 		t.Fatalf("omission report lost source identity or bounded accounting: %+v", report)
@@ -81,5 +84,56 @@ func TestStableScanReportsBoundedOmissionsWithoutDiagnostics(t *testing.T) {
 	cancel()
 	if _, err := source.ScanDirectory(cancelled, request); !errors.Is(err, context.Canceled) || len(reports) != 0 {
 		t.Fatalf("cancelled scan published an omission summary: %v", err)
+	}
+}
+
+func TestDirectoryIssuesIndependentOfNameOrderedSampleBudget(t *testing.T) {
+	const link, denied = catalog.SourceOmissionSymbolicLink, catalog.SourceOmissionAccessDenied
+	root := t.TempDir()
+	source, directory := selectedDirectorySource(t, root, 41)
+	var report catalog.SourceOmissions
+	source.omissions = catalog.SourceOmissionObserverFunc(func(value catalog.SourceOmissions) {
+		report = value
+	})
+	var result catalogOmissions
+	for i := range catalog.MaxDirectoryOmissionSamples {
+		result.recordChild(catalog.SourceOmission{Name: fmt.Sprintf("a-link-%02d", i), Reason: link}, sourceEntryAudit{})
+	}
+	for _, name := range []string{"z-contracts", "z-finance", "y-later"} {
+		result.recordChild(catalog.SourceOmission{Name: name, Reason: denied}, sourceEntryAudit{})
+	}
+	request := catalog.ScanRequest{Directory: directory}
+	source.newScanOmissionReporter(request, sourceLocation{}, root, result).ReportScanOmissions(0, nil)
+	if report.Count != catalog.MaxDirectoryOmissionSamples+3 || report.ReasonCounts[denied] != 3 ||
+		len(report.Samples) != catalog.MaxDirectoryOmissionSamples || report.Samples[len(report.Samples)-1].Name != "y-later" {
+		t.Fatalf("unexpected directory statistics or samples: %+v", report)
+	}
+	if len(report.Issues) != 4 || report.Issues[2].Name != "z-contracts" || report.Issues[3].Name != "z-finance" {
+		t.Fatalf("directory samples displaced earlier issues: %+v", report.Issues)
+	}
+}
+
+func TestLateConflictGroupsReachIssuesBeforeDirectorySampling(t *testing.T) {
+	root := t.TempDir()
+	source, directory := selectedDirectorySource(t, root, 41)
+	var report catalog.SourceOmissions
+	source.omissions = catalog.SourceOmissionObserverFunc(func(value catalog.SourceOmissions) { report = value })
+	var result catalogOmissions
+	for i := range catalog.MaxDirectoryOmissionSamples {
+		result.recordChild(catalog.SourceOmission{Name: fmt.Sprintf("a-link-%02d", i), Reason: catalog.SourceOmissionSymbolicLink}, sourceEntryAudit{})
+	}
+	groups := []catalog.SourceOmission{
+		catalog.NewSiblingCollisionOmission("Docs", "docs", "DOCS"),
+		catalog.NewSiblingCollisionOmission("File", "file"),
+		catalog.NewSiblingCollisionOmission("Notes", "notes"),
+	}
+	request := catalog.ScanRequest{Directory: directory}
+	reporter := source.newScanOmissionReporter(request, sourceLocation{}, root, result)
+	reporter.ReportScanOmissions(7, groups)
+	reporter.ReportScanOmissions(7, groups)
+	if report.Count != catalog.MaxDirectoryOmissionSamples+7 || report.ReasonCounts[catalog.SourceOmissionNameCollision] != 7 ||
+		len(report.Samples) != catalog.MaxDirectoryOmissionSamples || report.Samples[len(report.Samples)-1] != groups[0] ||
+		len(report.Issues) != 4 || report.Issues[2] != groups[0] || report.Issues[3] != groups[1] {
+		t.Fatalf("group feedback = %+v", report)
 	}
 }

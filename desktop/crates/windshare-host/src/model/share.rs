@@ -318,6 +318,16 @@ pub struct SourceOmissions {
     pub preview: Vec<SourceOmission>,
 }
 
+impl SourceOmissions {
+    /// The preview can be full of access failures while a shorter path would
+    /// still recover other entries in the share.
+    pub fn has_path_limit(&self) -> bool {
+        ["path_too_deep", "path_too_long", "native_path_too_long"]
+            .iter()
+            .any(|key| self.reason_counts.get(*key).is_some_and(|&count| count > 0))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Failure {
     pub code: String,

@@ -27,7 +27,7 @@ func TestShareSnapshotTerminalIncludesOmissionsRecordedBeforeDone(t *testing.T) 
 		Directory:    dirID,
 		Count:        2,
 		ReasonCounts: catalog.SourceOmissionCounts{catalog.SourceOmissionCloudPlaceholder: 2},
-		Samples: []catalog.SourceOmission{
+		Issues: []catalog.SourceOmission{
 			{Name: "cloud.docx", Reason: catalog.SourceOmissionCloudPlaceholder},
 		},
 	}
@@ -85,7 +85,7 @@ func TestShareSnapshotTerminalIncludesOmissionsRecordedBeforeDone(t *testing.T) 
 		}
 		if terminal.SourceOmissions == nil || terminal.SourceOmissions.Count != expected.Count ||
 			terminal.SourceOmissions.ReasonCounts[catalog.SourceOmissionCloudPlaceholder] != 2 ||
-			len(terminal.SourceOmissions.Examples) != 1 || terminal.SourceOmissions.Examples[0].SourceOmission != expected.Samples[0] {
+			len(terminal.SourceOmissions.Issues) != 1 || terminal.SourceOmissions.Issues[0].SourceOmission != expected.Issues[0] {
 			t.Fatalf("terminal snapshot tore SourceOmissions: %+v", terminal.SourceOmissions)
 		}
 	}

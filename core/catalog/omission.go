@@ -13,6 +13,9 @@ import (
 const (
 	// MaxDirectoryOmissionSamples bounds local feedback for one committed directory.
 	MaxDirectoryOmissionSamples = 16
+	// MaxIssuesPerReason limits independent repairs, regardless of how many
+	// other causes or names compete for directory sample slots.
+	MaxIssuesPerReason = 2
 )
 
 type SourceOmissionReason string
@@ -121,6 +124,9 @@ type SourceOmissions struct {
 	// Samples cover each reason before filling the remaining slots by name.
 	// Display order within a directory is independent of enumeration order.
 	Samples []SourceOmission
+	// Issues retain independent repairs before the directory samples are
+	// truncated. Each sibling group contributes at most one issue.
+	Issues []SourceOmission
 }
 
 // SourceOmissionCounts covers every skipped child, including unsampled ones.
@@ -203,7 +209,9 @@ func admitSortedSiblings(
 	for _, key := range keys {
 		members := collidingGroups[key]
 		omittedCount += uint64(len(members))
-		if len(samples) >= MaxDirectoryOmissionSamples {
+		// One sorted prefix serves both consumers before native omissions
+		// compete for the directory sample budget.
+		if len(samples) >= max(MaxDirectoryOmissionSamples, MaxIssuesPerReason) {
 			continue
 		}
 		slices.SortFunc(members, func(left, right int) int {

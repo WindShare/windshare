@@ -16,6 +16,7 @@ type catalogOmissions struct {
 	count   uint64
 	reasons catalog.SourceOmissionCounts
 	samples catalog.DirectoryOmissionSamples[sourceEntryAudit]
+	issues  []catalog.SourceOmission
 }
 
 func (result *catalogOmissions) countReason(reason catalog.SourceOmissionReason, count uint64) {
@@ -23,6 +24,17 @@ func (result *catalogOmissions) countReason(reason catalog.SourceOmissionReason,
 		result.reasons = make(catalog.SourceOmissionCounts)
 	}
 	result.reasons[reason] += count
+}
+
+// Each native rejection is a separate issue. Keep discovery order for
+// equal-priority repairs even when a later name sorts earlier in the CLI.
+func (result *catalogOmissions) recordChild(omission catalog.SourceOmission, audit sourceEntryAudit) {
+	result.count++
+	result.countReason(omission.Reason, 1)
+	result.samples.Retain(omission, audit)
+	if result.reasons[omission.Reason] <= catalog.MaxIssuesPerReason {
+		result.issues = append(result.issues, omission)
+	}
 }
 
 // A denied child must not hide readable siblings. Permission fixes take effect
@@ -53,6 +65,8 @@ func (source *SelectedCatalogSource) newScanOmissionReporter(
 			if collisionCount > 0 {
 				// Admission bounds its examples independently of the collision count.
 				initial.countReason(catalog.SourceOmissionNameCollision, collisionCount)
+				issues := collisions[:min(len(collisions), catalog.MaxIssuesPerReason)]
+				initial.issues = append(initial.issues, issues...)
 				for _, collision := range collisions {
 					initial.samples.Retain(collision, sourceEntryAudit{})
 				}
@@ -109,7 +123,7 @@ func (source *SelectedCatalogSource) publishCatalogOmissions(
 	source.omissions.ObserveSourceOmissions(catalog.SourceOmissions{
 		Directory: directory, Generation: request.Generation, Attempt: request.AttemptID,
 		DirectoryPath: path, ParentHint: omissionParentHint(source.selected[parent.RootSlot()].Entry().Name(), parent.RelativePath()),
-		Count: result.count, ReasonCounts: result.reasons, Samples: samples,
+		Count: result.count, ReasonCounts: result.reasons, Samples: samples, Issues: result.issues,
 	})
 }
 
@@ -248,6 +262,7 @@ func (source *SelectedCatalogSource) traceCatalogOmissionSummary(request catalog
 	source.diagnostics.Emit(diag.New("catalog_source_omission_summary", diag.Fields{
 		"omitted_entries": diag.Uint(result.count), "sampled_entries": diag.Uint(sampled),
 		"unsampled_entries": diag.Uint(result.count - sampled),
+		"retained_issues":   diag.Uint(uint64(len(result.issues))),
 		"reason_counts":     result.reasons.DiagnosticValue(),
 	}).Correlate(catalogScanCorrelation(request)))
 }

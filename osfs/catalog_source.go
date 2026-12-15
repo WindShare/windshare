@@ -479,10 +479,10 @@ func (source *SelectedCatalogSource) enumerateCatalogChildren(
 				return catalogOmissions{}, [sha256.Size]byte{}, err
 			}
 			if omission.Reason != catalog.SourceOmissionNone {
-				result.count++
 				if captureSamples {
-					result.countReason(omission.Reason, 1)
-					result.samples.Retain(omission, audit)
+					result.recordChild(omission, audit)
+				} else {
+					result.count++
 				}
 				continue
 			}
