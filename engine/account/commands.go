@@ -17,42 +17,77 @@ var (
 	errEmailCodeIncorrect = errors.New("verification code is incorrect; check it and try again")
 )
 
+// Command error codes are the stable values CommandErrorCode returns. They are
+// exported as a list (CommandErrorCodes) so clients can check that they handle
+// every code without re-reading this file.
+const (
+	codeEmailCodeIncorrect     = "email_code_incorrect"
+	codeEmailCodeRejected      = "email_code_rejected"
+	codeAccountChanged         = "account_changed"
+	codeAccountStorageError    = "account_storage_error"
+	codeInvalidCredentials     = "invalid_credentials"
+	codeUsernameTaken          = "username_taken"
+	codeEmailTaken             = "email_taken"
+	codeEmailRegistrationOff   = "email_registration_disabled"
+	codeAccountDenied          = "account_denied"
+	codeInvalidAccountInput    = "invalid_account_input"
+	codeRateLimited            = "rate_limited"
+	codeInvalidNickname        = "invalid_nickname"
+	codeNicknameCooldown       = "nickname_cooldown"
+	codeInvalidEmail           = "invalid_email"
+	codeUnsupportedEmail       = "unsupported_email"
+	codeEmailDeliveryUnavail   = "email_delivery_unavailable"
+	codeAccountServiceUnreach  = "account_service_unreachable"
+	codeAccountOperationFailed = "account_operation_failed"
+)
+
+// CommandErrorCodes lists every value CommandErrorCode can return.
+func CommandErrorCodes() []string {
+	return []string{
+		codeEmailCodeIncorrect, codeEmailCodeRejected, codeAccountChanged, codeAccountStorageError,
+		codeInvalidCredentials, codeUsernameTaken, codeEmailTaken, codeEmailRegistrationOff,
+		codeAccountDenied, codeInvalidAccountInput, codeRateLimited, codeInvalidNickname,
+		codeNicknameCooldown, codeInvalidEmail, codeUnsupportedEmail, codeEmailDeliveryUnavail,
+		codeAccountServiceUnreach, codeAccountOperationFailed,
+	}
+}
+
 // CommandErrorCode lets interactive clients localize a recovery action without parsing authority messages.
 func CommandErrorCode(err error) string {
 	switch {
 	case errors.Is(err, errEmailCodeIncorrect):
-		return "email_code_incorrect"
+		return codeEmailCodeIncorrect
 	case errors.Is(err, errEmailCodeRejected):
-		return "email_code_rejected"
+		return codeEmailCodeRejected
 	case errors.Is(err, ErrSuperseded):
-		return "account_changed"
+		return codeAccountChanged
 	case isLocalStoreError(err):
-		return "account_storage_error"
+		return codeAccountStorageError
 	}
 	if remote, ok := errors.AsType[*fault](err); ok {
 		switch remote.Kind {
 		case "denied":
 			switch remote.Reason {
 			case "credentials":
-				return "invalid_credentials"
+				return codeInvalidCredentials
 			case "username_taken":
-				return "username_taken"
+				return codeUsernameTaken
 			case "email_taken":
-				return "email_taken"
+				return codeEmailTaken
 			case "email_registration_disabled":
-				return "email_registration_disabled"
+				return codeEmailRegistrationOff
 			}
-			return "account_denied"
+			return codeAccountDenied
 		case "invalid":
-			return "invalid_account_input"
-		case "rate_limited", "invalid_nickname", "nickname_cooldown", "invalid_email", "unsupported_email", "email_code_rejected", "email_delivery_unavailable":
+			return codeInvalidAccountInput
+		case codeRateLimited, codeInvalidNickname, codeNicknameCooldown, codeInvalidEmail, codeUnsupportedEmail, codeEmailCodeRejected, codeEmailDeliveryUnavail:
 			return remote.Kind
 		}
 	}
 	if _, ok := errors.AsType[*url.Error](err); ok {
-		return "account_service_unreachable"
+		return codeAccountServiceUnreach
 	}
-	return "account_operation_failed"
+	return codeAccountOperationFailed
 }
 
 func (service *Service) Login(ctx context.Context, username, password string) error {

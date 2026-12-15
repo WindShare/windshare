@@ -2,19 +2,22 @@ package accountcommand
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+	"net/url"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
+	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/account"
 )
 
@@ -61,7 +64,7 @@ func TestAccountCommandFailuresDescribeTheRecoveryNotTheAuthorityProtocol(t *tes
 		{"server denies the request", accountServer(t, http.StatusForbidden, `{"kind":"denied","reason":"other"}`), []string{"login", "alice", "--password-stdin"}, "secret-password", "Account: The account service denied this request.\n"},
 		{"server rate limits", accountServer(t, http.StatusTooManyRequests, `{"kind":"rate_limited"}`), []string{"login", "alice", "--password-stdin"}, "secret-password", "Account: Too many attempts. Try again later.\n"},
 		{"malformed username", closedLoopbackURL(t), []string{"login", "Bad Name!", "--password-stdin"}, "secret-password", "Account: Check the details you entered and try again.\n"},
-		{"unreachable service", closedLoopbackURL(t), []string{"login", "alice", "--password-stdin"}, "secret-password", "Account: Could not reach the account service. Check your network or proxy settings and try again.\n"},
+		{"unreachable service", closedLoopbackURL(t), []string{"login", "alice", "--password-stdin"}, "secret-password", "Account: Could not reach the account service. Check your network or proxy settings and try again. (connection refused)\n"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			service, err := account.New(account.Config{URL: scenario.url, Root: [32]byte{1}, Store: &account.MemoryStore{}})
@@ -87,51 +90,20 @@ func TestAccountCommandFailuresDescribeTheRecoveryNotTheAuthorityProtocol(t *tes
 	}
 }
 
-// commandErrorCodes returns every code account.CommandErrorCode can produce by
-// reading its source, so a code added there fails this test until classified.
-func commandErrorCodes(t *testing.T) map[string]bool {
-	t.Helper()
-	file, err := parser.ParseFile(token.NewFileSet(), "../../../../engine/account/commands.go", nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Fault kinds and reasons that appear as literals but are not returned codes.
-	notCodes := map[string]bool{"denied": true, "credentials": true, "invalid": true}
-	codes := map[string]bool{}
-	for _, declaration := range file.Decls {
-		function, ok := declaration.(*ast.FuncDecl)
-		if !ok || function.Name.Name != "CommandErrorCode" {
-			continue
-		}
-		ast.Inspect(function, func(node ast.Node) bool {
-			if literal, ok := node.(*ast.BasicLit); ok && literal.Kind == token.STRING {
-				value, _ := strconv.Unquote(literal.Value)
-				if !notCodes[value] {
-					codes[value] = true
-				}
-			}
-			return true
-		})
-	}
-	if len(codes) < 10 {
-		t.Fatalf("found only %d codes; the CommandErrorCode source layout changed", len(codes))
-	}
-	return codes
-}
-
 func TestEveryReachableCommandErrorCodeHasAMessage(t *testing.T) {
 	// account_operation_failed is the catch-all whose original text is kept.
 	// The nickname codes are returned by the service API but no CLI command edits a nickname.
 	exempt := map[string]bool{"account_operation_failed": true, "invalid_nickname": true, "nickname_cooldown": true}
-	codes := commandErrorCodes(t)
-	for code := range codes {
+	codes := map[string]bool{}
+	for _, code := range account.CommandErrorCodes() {
+		codes[code] = true
 		if _, ok := failureMessages[code]; !ok && !exempt[code] {
 			t.Errorf("code %q has no failure message; add one or exempt it with a reason", code)
 		}
 	}
 	for code := range failureMessages {
 		if !codes[code] {
-			t.Errorf("failureMessages has %q, which CommandErrorCode never returns", code)
+			t.Errorf("failureMessages has %q, which CommandErrorCodes does not list", code)
 		}
 		if exempt[code] {
 			t.Errorf("code %q is exempt but still has a message", code)
@@ -139,9 +111,73 @@ func TestEveryReachableCommandErrorCodeHasAMessage(t *testing.T) {
 	}
 }
 
+func TestUnreachableFailureNamesOnlyAFixedReasonCategory(t *testing.T) {
+	const secret = "user:hunter2@proxy.internal.example:8080"
+	wrap := func(inner error) error {
+		return &url.Error{Op: "Post", URL: "https://" + secret + "/v1/accounts", Err: inner}
+	}
+	for _, scenario := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"timeout", wrap(context.DeadlineExceeded), " (timed out)"},
+		{"net timeout", wrap(&net.OpError{Op: "dial", Err: timeoutError{}}), " (timed out)"},
+		{"dns", wrap(&net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host", Name: secret}}), " (DNS lookup failed)"},
+		{"dns timeout is still dns", wrap(&net.DNSError{Err: "i/o timeout", Name: secret, IsTimeout: true}), " (DNS lookup failed)"},
+		{"unknown authority", wrap(&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}), " (TLS certificate error)"},
+		{"hostname mismatch", wrap(x509.HostnameError{Host: secret}), " (TLS certificate error)"},
+		{"refused", wrap(&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}), " (connection refused)"},
+		{"proxy", wrap(&net.OpError{Op: "proxyconnect", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}), " (proxy error)"},
+		{"unclassified", wrap(errors.New("boom " + secret)), ""},
+		{"canceled", wrap(context.Canceled), ""},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			got := failureMessage(scenario.err)
+			want := failureMessages["account_service_unreachable"] + scenario.want
+			if got != want {
+				t.Fatalf("got %q want %q", got, want)
+			}
+			for _, leaked := range []string{"hunter2", "proxy.internal", "https", "8080"} {
+				if strings.Contains(got, leaked) {
+					t.Fatalf("%q leaks %q", got, leaked)
+				}
+			}
+		})
+	}
+}
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+func TestStorageFailureNeverSuggestsDeletingWhenTheFileMayHoldCredentials(t *testing.T) {
+	mismatch := fmt.Errorf("%w: %w", account.ErrInvalidState, serviceauthority.ErrSignature)
+	got := failureMessage(mismatch)
+	if !strings.Contains(got, "Back it up") || strings.Contains(got, "remove it and") || strings.Contains(strings.ToLower(got), "delete") {
+		t.Fatalf("signature failure advice %q must be backup-and-check only", got)
+	}
+	denied := fmt.Errorf("%w: %w", account.ErrUnreadableState, &fs.PathError{Op: "open", Path: "/home/u/account.json", Err: fs.ErrPermission})
+	if got := failureMessage(denied); strings.Contains(got, "remove") || !strings.Contains(got, "permission denied") {
+		t.Fatalf("permission failure advice %q", got)
+	}
+	if got := failureMessage(account.ErrInvalidState); !strings.Contains(got, "Back it up") {
+		t.Fatalf("generic storage advice %q lacks the backup step", got)
+	}
+}
+
+func TestRejectedCodeNamesTheCommandThatRequestsANewOne(t *testing.T) {
+	want := "The code is invalid or has expired. Run wind account email <address> to request a new one."
+	if got := failureMessages["email_code_rejected"]; got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
 func TestFailureMessageNamesTheStorageFileOnlyWhenTheErrorCarriesIt(t *testing.T) {
 	withPath := fmt.Errorf("%w: %w", account.ErrUnreadableState, &fs.PathError{Op: "open", Path: "/home/u/account.json", Err: fs.ErrPermission})
-	if got, want := failureMessage(withPath), failureMessages["account_storage_error"]+" File: /home/u/account.json"; got != want {
+	if got, want := failureMessage(withPath), "Local account file cannot be read (permission denied). Check its permissions and retry. File: /home/u/account.json"; got != want {
 		t.Fatalf("got %q want %q", got, want)
 	}
 	if got := failureMessage(account.ErrInvalidState); got != failureMessages["account_storage_error"] {
