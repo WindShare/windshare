@@ -191,6 +191,7 @@ pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
         Some(Attempt::Unconfirmed(Action::Refresh | Action::RefreshProfile | Action::Resume)) => {
             return None;
         }
+        Some(Attempt::Unconfirmed(Action::Register | Action::Verify)) => Text::RegistrationPending,
         Some(Attempt::Unconfirmed(_)) => Text::AccountChangeUnconfirmed,
         Some(Attempt::Confirmed(operation)) => match operation {
             Action::Password => Text::AccountPasswordChanged,

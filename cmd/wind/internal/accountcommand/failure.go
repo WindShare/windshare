@@ -118,9 +118,9 @@ var recoveryMessages = map[account.RecoveryAction]string{
 	account.UseSessionCode:      "After fixing storage, request a new code with " + command.Name + " account email <address>.",
 	account.EnterEmailCode:      "Enter the code with " + command.Name + " account verify <code>.",
 	account.RequestEmailCode:    requestCode,
-	account.CheckRegistration:   "Run " + command.Name + " account resume to check whether setup finished. No code is needed for this check.",
+	account.CheckRegistration:   "Run " + command.Name + " account resume to check whether registration is complete.",
 	account.RestartRegistration: "Run " + command.Name + " account register again.",
-	account.ResumeRegistration:  "After fixing storage, run " + command.Name + " account resume to finish setup without another code.",
+	account.ResumeRegistration:  "After fixing local storage, run " + command.Name + " account resume to finish setup on this device.",
 	account.RetryLater:          "Try again later.",
 	account.WaitForRetry:        "WindShare will retry automatically.",
 }
