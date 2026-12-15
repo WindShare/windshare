@@ -224,6 +224,12 @@ func TestShareAliasPublishesExactSelectedRoots(t *testing.T) {
 			wantPrefix: "Link: https://front.example/",
 		},
 		{
+			name:       "a directory and explicit children keep their own entries",
+			args:       []string{"s", ".", "notes.txt", "config", "./notes.txt", "--relay", "https://relay.example", "--front-url", "https://front.example"},
+			wantRoots:  []string{filepath.Base(workDir), "notes.txt", "config"},
+			wantPrefix: "Link: https://front.example/",
+		},
+		{
 			name:       "leading and interleaved options",
 			args:       []string{"s", "--split-key", "-v", "notes.txt", "--relay", "https://relay.example", "--front-url", "https://front.example"},
 			wantRoots:  []string{"notes.txt"},

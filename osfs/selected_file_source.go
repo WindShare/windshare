@@ -41,6 +41,10 @@ func NewSelectedFileSource(ctx context.Context, config SelectedCatalogSourceConf
 	return source, nil
 }
 
+func (source *SelectedFileSource) GroupedChildCount() uint64 {
+	return source.selected.groupedChildren
+}
+
 func (source *SelectedFileSource) SelectedRoots() []catalog.NodeRecord {
 	return append([]catalog.NodeRecord(nil), source.roots...)
 }

@@ -82,17 +82,17 @@ impl Language {
     fn selection_collision_error(self, first_path: &str, second_path: &str) -> String {
         match (self, distinguishing_display_names(first_path, second_path)) {
             (Self::English, Some((first, second))) => format!(
-                "“{first}” and “{second}” have conflicting names. Rename one item or remove a duplicate before sharing."
+                "“{first}” and “{second}” have conflicting names. Rename one item or leave it out of the selection."
             ),
             (Self::English, None) => {
-                "Selected items have conflicting names. Rename one item or remove a duplicate before sharing."
+                "Selected items have conflicting names. Rename one item or leave it out of the selection."
                     .into()
             }
             (Self::SimplifiedChinese, Some((first, second))) => format!(
-                "“{first}”与“{second}”名称冲突。请重命名其中一项或移除重复项后再分享。"
+                "“{first}”与“{second}”名称冲突。请重命名其中一项，或取消选择该项。"
             ),
             (Self::SimplifiedChinese, None) => {
-                "所选项目存在名称冲突。请重命名其中一项或移除重复项后再分享。".into()
+                "所选项目存在名称冲突。请重命名其中一项，或取消选择该项。".into()
             }
         }
     }

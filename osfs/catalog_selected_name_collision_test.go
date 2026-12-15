@@ -1,6 +1,7 @@
 package osfs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/diagnostics"
 )
 
 func TestSelectedCatalogSourceRejectsRootsThatShareAName(t *testing.T) {
@@ -26,10 +28,9 @@ func TestSelectedCatalogSourceRejectsRootsThatShareAName(t *testing.T) {
 	first, same, folded, other := write("a", "notes.txt"), write("b", "notes.txt"), write("c", "NOTES.TXT"), write("d", "other.txt")
 	synthetic, _ := catalog.DirectoryIDFromBytes(identity16(1))
 	for name, paths := range map[string][]string{
-		"same name":           {first, same},
-		"case-folded name":    {first, other, folded},
-		"same path twice":     {first, first},
-		"equivalent spelling": {same, filepath.Join(filepath.Dir(same), "..", "b", "notes.txt")},
+		"same name":        {first, same},
+		"case-folded name": {first, other, folded},
+		"after a repeat":   {first, filepath.Dir(first) + "/./notes.txt", same},
 	} {
 		t.Run(name, func(t *testing.T) {
 			source, err := NewSelectedCatalogSource(SelectedCatalogSourceConfig{Paths: paths, SyntheticRoot: synthetic})
@@ -48,6 +49,71 @@ func TestSelectedCatalogSourceRejectsRootsThatShareAName(t *testing.T) {
 		t.Fatalf("distinct names were rejected: %v", err)
 	}
 	_ = source.Close()
+}
+
+func TestSelectedRootsKeepDistinctEntriesAndSkipRepeatedPaths(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+	if err := os.Mkdir("project", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const payload = "read this first"
+	file := filepath.Join("project", "README.md")
+	if err := os.WriteFile(file, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stream, err := diagnostics.NewStream(8, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var identities byte
+	source, err := NewSelectedFileSource(context.Background(), SelectedCatalogSourceConfig{
+		Diagnostics:   stream.Sink(),
+		Paths:         []string{"project", "./project/", filepath.Join(base, "project"), file, file},
+		SyntheticRoot: catalog.DirectoryID{1},
+		Identities: CatalogIdentitySourceFunc(func() ([catalog.IdentityBytes]byte, error) {
+			identities++
+			return [catalog.IdentityBytes]byte{identities + 1}, nil
+		}),
+	})
+	stream.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	var repeated uint64
+	for rec := range stream.Records() {
+		if rec.Payload().Get("decision").Text() == "deduplicated_paths" {
+			repeated = rec.Payload().Get("repeated_count").Uint()
+		}
+	}
+	if repeated != 3 {
+		t.Fatalf("reported %d repeated paths, want 3", repeated)
+	}
+	roots := source.SelectedRoots()
+	if len(roots) != 2 || identities != 2 || roots[0].Entry().Name() != "project" || roots[1].Entry().Name() != "README.md" {
+		t.Fatalf("expected two independently selected roots, got %v (%d identities)", roots, identities)
+	}
+
+	// Skipping an argument must not shift the file onto a different authority.
+	stable, err := source.OpenStable(context.Background(), roots[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stable.Close()
+	buf := make([]byte, len(payload))
+	if _, err := stable.ReadAt(context.Background(), buf, 0); err != nil || string(buf) != payload {
+		t.Fatalf("standalone file = %q, %v", buf, err)
+	}
+
+	children := &collectingScanChildren{}
+	_, err = source.ScanDirectory(context.Background(), catalog.ScanRequest{
+		Directory: roots[0], Work: &countingScanWork{}, Children: children,
+	})
+	if err != nil || len(children.items) != 1 || children.items[0].Name != "README.md" {
+		t.Fatalf("directory children = %v, %v", children.items, err)
+	}
 }
 
 func TestSelectedCatalogSourceRejectsCanonicallyEquivalentNames(t *testing.T) {

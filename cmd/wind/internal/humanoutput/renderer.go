@@ -112,6 +112,17 @@ func (renderer *Renderer) RenderSharingSubject(subject SharingSubject) {
 	renderer.insert(formatSharingSubject(subject, SelectSymbols(caps.Unicode)))
 }
 
+func (renderer *Renderer) RenderGroupedChildren(count uint64) {
+	if renderer == nil {
+		return
+	}
+	renderer.mu.Lock()
+	defer renderer.mu.Unlock()
+	symbols := SelectSymbols(renderer.capabilities.Snapshot().Unicode)
+	message := formatCount(count) + " items were selected with their parent folders. Downloading everything may save some files twice."
+	renderer.insert(statusLine(symbols.Warning, message, terminalcanvas.StyleWarning))
+}
+
 func (renderer *Renderer) RenderRelayConnected(isShare bool) {
 	if renderer == nil {
 		return
