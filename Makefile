@@ -96,8 +96,9 @@ desktop-preview:
 	node desktop/build.mjs $(DESKTOP_BUILD) -- --preview $(DESKTOP_ARGS)
 
 ifeq ($(OS),Windows_NT)
-# The dispatch regression test needs the installed bootstrap as its child process.
-desktop-check: DESKTOP_TEST_FEATURES := --features windshare-desktop/windows-installer
+# Dispatch tests exercise the bootstrap with a missing runtime. Enabling the
+# entire installer would also make cargo test link the runtime DLL.
+desktop-check: DESKTOP_TEST_FEATURES := --features windshare-desktop/windows-bootstrap
 endif
 desktop-check: export MAKEFLAGS :=
 desktop-check: export MFLAGS :=

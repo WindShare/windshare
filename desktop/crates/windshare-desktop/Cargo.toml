@@ -13,7 +13,7 @@ path = "src/main.rs"
 [[bin]]
 name = "windshare-bootstrap"
 path = "src/bootstrap.rs"
-required-features = ["windows-installer"]
+required-features = ["windows-bootstrap"]
 
 [[bin]]
 name = "windshare-probe"
@@ -30,14 +30,15 @@ required-features = ["windows-installer"]
 
 [[test]]
 name = "windows_dispatch_tests"
-required-features = ["windows-installer"]
+required-features = ["windows-bootstrap"]
 
 [[test]]
 name = "motion_profile_tests"
 required-features = ["motion-profile"]
 
 [features]
-windows-installer = ["dep:anyhow", "dep:libloading", "dep:windows"]
+windows-bootstrap = ["dep:anyhow", "dep:libloading"]
+windows-installer = ["windows-bootstrap", "dep:windows"]
 motion-profile = ["gpui/profiler"]
 
 [lints]
