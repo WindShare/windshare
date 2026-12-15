@@ -281,7 +281,7 @@ func (service *Service) transition(ctx context.Context, record Record, state Sta
 		service.record.registrationChallenge() != record.registrationChallenge()
 	var superseded string
 	switch {
-	case !sameIdentity(service.record, record):
+	case !service.record.sameSessionSource(record):
 		superseded = "selection_changed"
 	case stalePrompt:
 		superseded = "prompt_changed"

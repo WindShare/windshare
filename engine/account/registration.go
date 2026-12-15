@@ -17,6 +17,10 @@ const (
 	authorityChallengeLifetime = 15 * time.Minute
 )
 
+func (record Record) sameRegistrationStep(other Record) bool {
+	return record.sameSetup(other) && record.registrationChallenge() == other.registrationChallenge()
+}
+
 func requiredState(challenge Challenge) State {
 	if challenge.Mode == emailChallenge {
 		return EmailRequired
@@ -59,7 +63,7 @@ func (service *Service) resolveRegistration(ctx context.Context, previous Record
 		return original
 	}
 	service.mu.Lock()
-	current := sameIdentity(previous, service.record) && previous.registrationChallenge() == service.record.registrationChallenge()
+	current := previous.sameRegistrationStep(service.record)
 	service.mu.Unlock()
 	if !current {
 		return original
@@ -253,7 +257,7 @@ func (service *Service) installRegistration(ctx context.Context, record Record, 
 func (service *Service) setIssuance(ctx context.Context, previous Record, next issuanceState) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
-	if !sameIdentity(previous, service.record) || previous.registrationChallenge() != service.record.registrationChallenge() {
+	if !previous.sameRegistrationStep(service.record) {
 		return
 	}
 	// A confirmed issuance consumes the proof. Retire it and publish the

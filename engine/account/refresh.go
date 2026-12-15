@@ -27,7 +27,7 @@ func (service *Service) refreshDemandLocked() refreshDemand {
 	demand := refreshDemand{monitor: service.accountViews != 0}
 	for share := range service.officialShares {
 		// A share retaining a previous login refreshes that credential on demand.
-		if share.credential == nil || sameIdentity(share.credential.record, service.record) {
+		if share.credential == nil || share.credential.record.sameDevice(service.record) {
 			demand.setup = true
 			break
 		}
@@ -229,9 +229,9 @@ func (service *Service) observeRefresh(schedule *refreshSchedule, record Record,
 	previousMonitor := schedule.monitor
 	schedule.observed = record
 	schedule.monitor = monitor
-	newIdentity := !sameIdentity(previous, record)
+	sourceChanged := !previous.sameSessionSource(record)
 	newGeneration := previous.Certificate != record.Certificate
-	if newIdentity || newGeneration {
+	if sourceChanged || newGeneration {
 		schedule.next, schedule.backoffUntil, schedule.retry = time.Time{}, time.Time{}, MinimumRetry
 	}
 	if record.Credential == nil {
@@ -244,13 +244,13 @@ func (service *Service) observeRefresh(schedule *refreshSchedule, record Record,
 	// operation lock. Reuse its deadline even if the old ticket was long-lived.
 	if record.Denial != "" {
 		service.mu.Lock()
-		if sameIdentity(record, service.record) {
+		if record.sameDevice(service.record) {
 			schedule.next, schedule.backoffUntil = service.retryAt, service.retryAt
 		}
 		service.mu.Unlock()
 		return
 	}
-	recordChanged := newIdentity || newGeneration || previous.Ticket != record.Ticket || previous.Denial != record.Denial
+	recordChanged := sourceChanged || newGeneration || previous.Ticket != record.Ticket || previous.Denial != record.Denial
 	monitorChanged := previousMonitor != monitor
 	// Profile edits are independent of ticket freshness and retry backoff.
 	if !recordChanged && !monitorChanged {
@@ -400,7 +400,7 @@ type ticketLookup struct {
 }
 
 func (lookup *ticketLookup) appliesTo(record Record) bool {
-	return lookup != nil && sameIdentity(lookup.record, record) && lookup.record.Certificate == record.Certificate
+	return lookup != nil && lookup.record.sameDevice(record) && lookup.record.Certificate == record.Certificate
 }
 
 func (lookup *ticketLookup) wait(ctx context.Context) (session, error) {

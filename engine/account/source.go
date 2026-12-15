@@ -390,8 +390,8 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 	}
 	authorization := serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: service.changed}
 	switch {
-	case identity == attributionAccount || share.credential != nil && !sameIdentity(record, service.record):
-		if !sameIdentity(record, service.record) {
+	case identity == attributionAccount || share.credential != nil && !record.sameDevice(service.record):
+		if !record.sameDevice(service.record) {
 			service.refreshCredentialLocked(share.credential)
 		}
 		authorization.State = serviceauthority.AdmissionExpired
@@ -417,7 +417,7 @@ func (share *ShareAuthorization) allowsAnonymousFallbackLocked(record Record) bo
 	if record.Credential == nil {
 		return true
 	}
-	if share.credential != nil && !sameIdentity(record, share.service.record) {
+	if share.credential != nil && !record.sameDevice(share.service.record) {
 		return share.credential.retry > 0
 	}
 	return share.service.state == Unavailable && share.service.config.Now().Before(share.service.retryAt)

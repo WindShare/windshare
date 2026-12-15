@@ -72,7 +72,7 @@ func (service *Service) SetPassword(ctx context.Context, accountID, username, pa
 		err = service.install(ctx, record, result, sessionPassword)
 		if remoteOutcome(err) == Confirmed {
 			service.mu.Lock()
-			if sameIdentity(service.record, record) {
+			if service.record.sameDevice(record) {
 				service.workflow.passwordConfirmed = true
 				service.notifyLocked()
 			}

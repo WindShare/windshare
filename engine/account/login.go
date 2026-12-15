@@ -39,6 +39,29 @@ type pendingLogin struct {
 	expiry   *time.Timer
 }
 
+// Background setup cannot sign in a device until a credential is installed.
+// Use the same comparison when staging, reloading and committing a login.
+func (record Record) sameLoginSelection(other Record) bool {
+	return record.Credential == nil && other.Credential == nil || record.sameDevice(other)
+}
+
+func (service *Service) reconcileLoginLocked(next Record) {
+	pending := service.workflow.login
+	if pending == nil {
+		return
+	}
+	switch {
+	case !service.record.sameLoginSelection(next):
+		if credential := next.Credential; credential != nil && credential.Account == pending.issued.Account && credential.ID == pending.issued.Credential {
+			service.discardLoginLocked("completed")
+		} else {
+			service.discardLoginLocked("selection_changed")
+		}
+	case next.Credential == nil && !service.record.sameSetup(next):
+		service.emitLoginSwitchLocked("retained_during_setup")
+	}
+}
+
 func (pending *pendingLogin) snapshot(current Snapshot) LoginSwitch {
 	return LoginSwitch{
 		ID: pending.id, Username: pending.username, ExpiresAt: pending.issued.ExpiresAt,
@@ -128,7 +151,7 @@ func (service *Service) retainLogin(ctx context.Context, previous Record, userna
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	lifetime := time.Unix(int64(issued.ExpiresAt), 0).Sub(service.config.Now())
-	if service.ctx.Err() != nil || !sameIdentity(previous, service.record) || lifetime <= 0 || service.workflow.login != nil {
+	if service.ctx.Err() != nil || !previous.sameLoginSelection(service.record) || lifetime <= 0 || service.workflow.login != nil {
 		return id
 	}
 	pending := &pendingLogin{origin: traceOf(ctx), id: id, username: username, issued: issued}

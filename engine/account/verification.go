@@ -16,6 +16,12 @@ type verification struct {
 	retired uint64
 }
 
+// The authority binds profile email to the account across device logins.
+// Registration proofs have no account yet and stay with their setup secret.
+func (record Record) sameVerificationOwner(other Record) bool {
+	return record.sameAccount(other) || record.SetupSecret != "" && record.sameSetup(other)
+}
+
 func verificationOf(record Record) verification {
 	return verification{proof: record.Proof, pending: record.PendingEmail, retired: record.RetiredDeliveryRevision}
 }
@@ -54,16 +60,17 @@ func (next verification) canReplace(base verification, current Record) bool {
 	if revision == base.revision() {
 		return base.matches(current)
 	}
-	if revision < base.revision() {
-		return false
+	return revision > base.revision() && next.supersedes(verificationOf(current))
+}
+
+// Delivery order is independent of the device and of the profile revision.
+// At the same revision, consumption or rejection wins over a delayed delivery.
+func (next verification) supersedes(stored verification) bool {
+	revision := next.revision()
+	if revision != stored.revision() {
+		return revision > stored.revision()
 	}
-	stored := verificationOf(current)
-	if revision == stored.revision() {
-		// A locally retired delivery may have reached disk in the meantime.
-		// Never restore it when the order of those two writes is reversed.
-		return next.retired == revision && stored.challenge().DeliveryRevision == revision
-	}
-	return revision > stored.revision()
+	return revision != 0 && next.retired == revision && stored.challenge().DeliveryRevision == revision
 }
 
 // An idle dialog still needs a new snapshot when a code expires. Only arm
@@ -126,6 +133,8 @@ func (service *Service) resolveVerificationLocked(record Record) {
 	}
 	current := verificationOf(service.record)
 	switch {
+	case !service.record.sameVerificationOwner(record):
+		service.releaseVerificationLocked("selection_changed")
 	case current.matches(record):
 		service.releaseVerificationLocked("saved")
 	case record.RetiredDeliveryRevision >= current.revision() && current.challenge().IsDelivery():
@@ -136,15 +145,37 @@ func (service *Service) resolveVerificationLocked(record Record) {
 }
 
 func (service *Service) withVerificationLocked(record Record) (Record, bool) {
+	if !service.record.sameVerificationOwner(record) {
+		return record, false
+	}
+	local := verificationOf(service.record)
 	pending := service.workflow.verification
-	if pending == nil || !sameIdentity(service.record, record) {
-		return record, false
+	// A persisted registration can move from email to a work challenge.
+	// Only an unsaved change may override that new setup step.
+	if record.Credential != nil && local.supersedes(verificationOf(record)) ||
+		pending != nil && local.canReplace(pending.base, record) {
+		return local.apply(record), true
 	}
-	next := verificationOf(service.record)
-	if !next.canReplace(pending.base, record) {
-		return record, false
+	return record, false
+}
+
+// Merge inside the existing store transaction so an issuance or edit also
+// checkpoints a newer delivery without a second read or write.
+func (service *Service) withVerification(record Record) Record {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	effective, _ := service.withVerificationLocked(record)
+	return effective
+}
+
+func (record Record) checkVerification(current Record) error {
+	if !record.sameSessionSource(current) {
+		return ErrSuperseded
 	}
-	return next.apply(record), true
+	if !verificationOf(record).matches(current) {
+		return errSetupChanged
+	}
+	return nil
 }
 
 // Before consuming a code that only exists in this process, verify that
@@ -154,19 +185,20 @@ func (service *Service) prepareVerification(ctx context.Context, record Record, 
 	service.mu.Lock()
 	current, retained := service.record, service.workflow.verification != nil
 	service.mu.Unlock()
-	if !sameIdentity(current, record) {
-		return ErrSuperseded
-	}
-	if !verificationOf(record).matches(current) {
-		return errSetupChanged
-	}
-	if !retained {
-		return nil
+	if err := record.checkVerification(current); err != nil || !retained {
+		return err
 	}
 	if !challenge.HasEmailCode(service.config.Now()) {
 		return errEmailCodeRejected
 	}
-	return service.saveVerification(ctx, record, verificationOf(record))
+	if err := service.saveVerification(ctx, record, verificationOf(record)); err != nil {
+		return err
+	}
+	// Saving an account's delivery may have discovered a new device. The
+	// subsequent request still carries the original device's credential.
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	return record.checkVerification(service.record)
 }
 
 // A later delivery to the same account must not make an earlier receipt
@@ -207,13 +239,10 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 	defer func() { <-service.local }()
 	base := verificationOf(previous)
 	record, err := service.updateRecord(ctx, verificationChange, func(current Record) (Record, error) {
-		if !sameIdentity(current, previous) {
+		if !current.sameVerificationOwner(previous) {
 			return Record{}, ErrSuperseded
 		}
-		service.mu.Lock()
-		effective, _ := service.withVerificationLocked(current)
-		service.mu.Unlock()
-		if !next.canReplace(base, effective) {
+		if !next.canReplace(base, service.withVerification(current)) {
 			return Record{}, errSetupChanged
 		}
 		return next.apply(current), nil
@@ -254,7 +283,7 @@ func (service *Service) retainVerification(ctx context.Context, previous Record,
 
 func (service *Service) retainVerificationLocked(ctx context.Context, previous Record, next verification) {
 	base := verificationOf(previous)
-	if !sameIdentity(service.record, previous) || !next.canReplace(base, service.record) {
+	if !service.record.sameVerificationOwner(previous) || !next.canReplace(base, service.record) {
 		return
 	}
 	pending := service.workflow.verification
@@ -270,9 +299,6 @@ func (service *Service) retainVerificationLocked(ctx context.Context, previous R
 	service.replaceRecordLocked(next.apply(service.record))
 	if changed {
 		service.emitVerificationLocked("retained")
-	}
-	if previous.registrationChallenge() != service.record.registrationChallenge() {
-		service.workflow.issuance = issuanceNone
 	}
 	if service.record.Credential == nil && service.record.Denial == "" && service.state != StorageError {
 		state := RegistrationRequired

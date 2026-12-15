@@ -64,10 +64,6 @@ type PendingEmail struct {
 	Challenge Challenge `json:"challenge"`
 }
 
-func (record *Record) sameAccount(other Record) bool {
-	return record.Credential != nil && other.Credential != nil && record.Credential.Account == other.Credential.Account
-}
-
 func (record *Record) advanceAccountState(previous Record) {
 	if record.sameAccount(previous) {
 		record.Entitlement = serviceauthority.Advance(previous.Entitlement, record.Entitlement)
@@ -107,7 +103,7 @@ func (service *Service) RefreshProfile(ctx context.Context, accountID, credentia
 		}
 		service.mu.Lock()
 		defer service.mu.Unlock()
-		if sameIdentity(record, service.record) && service.workflow.profile.review != (ProfileReview{}) {
+		if record.sameDevice(service.record) && service.workflow.profile.review != (ProfileReview{}) {
 			service.setProfileReviewLocked(ctx, ProfileReview{})
 		}
 		return nil
@@ -211,7 +207,7 @@ func (service *Service) rememberProfileResult(ctx context.Context, record Record
 	}
 	service.mu.Lock()
 	defer service.mu.Unlock()
-	if !sameIdentity(record, service.record) {
+	if !record.sameDevice(service.record) {
 		return
 	}
 	p := &service.workflow.profile
@@ -257,12 +253,7 @@ func (service *Service) submitProfile(ctx context.Context, record Record, path s
 		// Another device already changed the nickname. Publish its name and deadline with the refusal.
 		profile = remote.Profile
 	}
-	if saveErr := service.saveProfileEdit(ctx, record, func(current *Record) {
-		if profile.Revision >= current.Profile.Revision {
-			current.Profile = profile
-		}
-		current.retireConfirmedEmail()
-	}); saveErr != nil {
+	if saveErr := service.saveConfirmedProfile(ctx, record, profile); saveErr != nil {
 		if err != nil {
 			return errors.Join(err, saveErr)
 		}
@@ -296,21 +287,26 @@ func (service *Service) checkProfile(ctx context.Context, previous Record, edit 
 	return reply.Profile, err
 }
 
-func (service *Service) saveProfileEdit(ctx context.Context, previous Record, apply func(*Record)) error {
+// A confirmed profile revision belongs to the account. Device-specific
+// recovery evidence stays in rememberProfileResult and never crosses logins.
+func (service *Service) saveConfirmedProfile(ctx context.Context, previous Record, profile Profile) error {
 	if err := service.lockLocal(ctx); err != nil {
 		return err
 	}
 	defer func() { <-service.local }()
 	record, err := service.updateRecord(ctx, profileChange, func(current Record) (Record, error) {
-		if !sameIdentity(current, previous) {
+		if !current.sameAccount(previous) {
 			return Record{}, ErrSuperseded
 		}
-		// A successful write can also commit a delivered challenge that was
-		// previously held only in this process.
-		service.mu.Lock()
-		current, _ = service.withVerificationLocked(current)
-		service.mu.Unlock()
-		apply(&current)
+		current = service.withVerification(current)
+		if profile.Revision >= current.Profile.Revision {
+			current.Profile = profile
+		} else if profile.Email != "" && profile.Email == previous.PendingEmail.Address && current.PendingEmail == previous.PendingEmail {
+			// A later mailbox change can overtake the reply that consumed this
+			// delivery. Retire only that delivery without rolling back the profile.
+			return retireVerification(current).apply(current), nil
+		}
+		current.retireConfirmedEmail()
 		return current, nil
 	})
 	if err != nil {

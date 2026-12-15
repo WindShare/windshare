@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
@@ -85,6 +86,65 @@ func TestLoginSwitchCommitsLocallyWithoutReassigningShares(t *testing.T) {
 	}
 	if len(reasons) != 2 || reasons[0] != "pending_save" || reasons[1] != "completed" {
 		t.Fatalf("login lifecycle: %v", reasons)
+	}
+}
+
+func TestPendingLoginSurvivesSetupBeforeFirstCredential(t *testing.T) {
+	for _, mode := range []string{"official share", "another process"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				store := &toggleWriteStore{Store: &MemoryStore{}, full: true}
+				cfg.Store = store
+				var requests int
+				cfg.Client = clientFunc(func(r *http.Request) (*http.Response, error) {
+					requests++
+					if r.URL.Path != "/v1/accounts" {
+						t.Errorf("unexpected request: %s", r.URL.Path)
+					}
+					prompt := Challenge{Mode: emailChallenge, ExpiresAt: uint64(cfg.Now().Unix()) + 120}
+					return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: prompt}), nil
+				})
+				s := testService(t, cfg)
+				err := s.commitLogin(ctx, Record{}, "alice", issued)
+				before, _ := s.Snapshot()
+				if before.PendingLogin.ID == "" || ResolveCommandFailure(err, before).Recovery != FinishLogin {
+					t.Fatalf("missing local recovery: %v", err)
+				}
+				store.full = false
+				wantRequests := 0
+				if mode == "official share" {
+					share := s.NewShareAuthorization(ctx)
+					share.beginOfficialUse()
+					source := &Source{share: share, address: "primary"}
+					synctest.Wait()
+					wantRequests = 1
+					waiting, _ := s.Snapshot()
+					if waiting.State != EmailRequired || waiting.PendingLogin != before.PendingLogin ||
+						waiting.Account != "" || source.ReserveRegistrationAuthorization().Bearer != "" {
+						t.Fatal("registration cancelled or activated the pending login")
+					}
+					share.Close()
+					synctest.Wait()
+				} else {
+					// The transaction can observe setup before a reload does.
+					if _, err := testService(t, cfg).initialize(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := s.CompleteLogin(ctx, before.PendingLogin.ID); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				after, _ := s.Snapshot()
+				saved, err := store.Load(ctx)
+				if err != nil || saved.SetupSecret != "" || saved.Proof != nil || saved.Credential == nil || saved.Credential.ID != issued.Credential ||
+					after.PendingLogin.ID != "" || after.State != Ready || requests != wantRequests {
+					t.Fatalf("local completion: state=%s requests=%d err=%v", after.State, requests, err)
+				}
+			})
+		})
 	}
 }
 

@@ -33,7 +33,7 @@ func deniedIssuance(previous, stored, memory string) (string, bool) {
 func (service *Service) rememberDenialLocked(record Record, reason string) {
 	if record.Credential == nil {
 		// A lost issuance reply can leave a denied account identified only by its setup secret.
-		if record.SetupSecret != "" && sameIdentity(service.record, record) {
+		if record.SetupSecret != "" && service.record.sameSetup(record) {
 			service.record.Denial = reason
 		}
 		return
@@ -74,7 +74,7 @@ func (service *Service) memoryDenialLocked(previous, issued Record) string {
 			return reason
 		}
 	}
-	if previous.Credential == nil && previous.SetupSecret != "" && sameIdentity(service.record, previous) {
+	if previous.Credential == nil && previous.SetupSecret != "" && service.record.sameSetup(previous) {
 		return service.record.Denial
 	}
 	return ""
@@ -97,7 +97,6 @@ func (record Record) registrationChallenge() Challenge {
 	return record.Proof.Challenge
 }
 
-// Only evidence scoped to the selected setup or device may survive a reload.
 // The snapshot of an earlier command remains independent of these live options.
 type accountWorkflow struct {
 	profile  profileWorkflow
@@ -109,35 +108,24 @@ type accountWorkflow struct {
 	passwordConfirmed bool
 }
 
-func (service *Service) reconcileWorkflowLocked(record Record, changed bool) Record {
-	workflow := &service.workflow
-	if changed {
-		if workflow.login != nil && record.Credential != nil && record.Credential.ID == workflow.login.issued.Credential {
-			service.discardLoginLocked("completed")
-		} else {
-			service.discardLoginLocked("selection_changed")
-		}
-		service.releaseVerificationLocked("selection_changed")
-		*workflow = accountWorkflow{}
-		return record
-	}
-	if record.Credential != nil && record.Credential.Username != "" {
-		workflow.passwordConfirmed = false
-	}
-	var retained bool
-	record, retained = service.withVerificationLocked(record)
-	if !retained && workflow.verification != nil {
-		service.resolveVerificationLocked(record)
-	}
-	if record.registrationChallenge() != service.record.registrationChallenge() {
-		workflow.issuance = issuanceNone
-	}
-	return record
-}
-
+// Both an adopted record and an in-memory verification change can invalidate a
+// pending action. Each action follows its own owner, independently of ticket state.
 func (service *Service) replaceRecordLocked(record Record) {
 	previous := service.record
-	service.workflow.profile.reconcile(previous, record)
+	service.reconcileLoginLocked(record)
+	workflow := &service.workflow
+	if !previous.sameRegistrationStep(record) {
+		workflow.issuance = issuanceNone
+	}
+	if !previous.sameDevice(record) {
+		workflow.profile = profileWorkflow{}
+		workflow.passwordConfirmed = false
+	} else {
+		workflow.profile.reconcile(previous, record)
+		if record.Credential.Username != "" {
+			workflow.passwordConfirmed = false
+		}
+	}
 	service.record = record
 	if before, after := verificationOf(previous).challenge(), verificationOf(record).challenge(); before != after {
 		service.scheduleDeliveryExpiryLocked(after)
@@ -157,15 +145,18 @@ func (service *Service) adoptLocked(record Record) {
 		service.rememberDenialLocked(record, record.Denial)
 	}
 	record = service.withDenialLocked(record)
-	selectionChanged := !sameIdentity(service.record, record)
-	record = service.reconcileWorkflowLocked(record, selectionChanged)
+	sourceChanged := !service.record.sameSessionSource(record)
+	record, retainedVerification := service.withVerificationLocked(record)
+	if !retainedVerification {
+		service.resolveVerificationLocked(record)
+	}
 	// A setup can move between work, email and no prompt without a new
 	// identity. Saving work during an explicit solve must keep its progress.
 	challenge := record.registrationChallenge()
 	preserveProgress := service.state == Registering && challenge.Mode == workChallenge
 	promptChanged := record.Credential == nil && challenge != service.record.registrationChallenge() && !preserveProgress
 	service.replaceRecordLocked(record)
-	if selectionChanged || service.state == "" || recoveredStorage || promptChanged {
+	if sourceChanged || service.state == "" || recoveredStorage || promptChanged {
 		// Progress and retry deadlines belong to the previous selection or local store failure.
 		service.state, service.issue = service.cachedState(record)
 		service.storageErr = nil
@@ -174,7 +165,7 @@ func (service *Service) adoptLocked(record Record) {
 	if previousState != "" && previousState != service.state {
 		service.emitStateChanged(service.ctx, previousState, service.state, service.issue, time.Time{}, record.Credential)
 	}
-	if selectionChanged || recoveredStorage {
+	if sourceChanged || recoveredStorage {
 		if service.config.Diagnostics.Enabled() {
 			fields := diagnostics.Fields{
 				"state":          diagnostics.Text(string(service.state)),

@@ -130,7 +130,7 @@ func (service *Service) applyCredentialRefreshLocked(current *credentialSession,
 	if err == nil {
 		service.clearIssuedDenialLocked(record)
 		service.record.Certificate = record.Certificate
-		if sameIdentity(service.record, record) {
+		if service.record.sameDevice(record) {
 			service.adoptLocked(record)
 		}
 		current.record = service.withDenialLocked(record)
@@ -234,12 +234,12 @@ func (service *Service) persistRetained(ctx context.Context, previous, record Re
 		if err := service.checkGeneration(selected.Certificate, generation); err != nil {
 			return Record{}, err
 		}
-		if sameIdentity(selected, record) {
+		if selected.sameDevice(record) {
 			if reason, blocked := deniedIssuance(previous.Denial, selected.Denial, memoryReason); blocked {
 				supersededReason = reason
 				return Record{}, &fault{Kind: "denied", Reason: reason}
 			}
-			record.mergeIssuance(selected)
+			record.mergeIssuance(service.withVerification(selected))
 			return record, nil
 		}
 		if supersededByDenial(previous.Denial, memoryReason) {

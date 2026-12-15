@@ -215,12 +215,23 @@ func (record Record) ownsTicket(ticket serviceauthority.Ticket) bool {
 	return record.Credential != nil && ticket.Account == record.Credential.Account && ticket.Credential == record.Credential.ID
 }
 
-func sameIdentity(a, b Record) bool {
-	if a.Credential == nil || b.Credential == nil {
-		return a.Credential == nil && b.Credential == nil && a.SetupSecret == b.SetupSecret
-	}
-	return a.Credential.Account == b.Credential.Account && a.Credential.ID == b.Credential.ID &&
-		a.Credential.Secret == b.Credential.Secret
+func (record Record) sameAccount(other Record) bool {
+	return record.Credential != nil && other.Credential != nil && record.Credential.Account == other.Credential.Account
+}
+
+func (record Record) sameDevice(other Record) bool {
+	return record.sameAccount(other) && record.Credential.ID == other.Credential.ID &&
+		record.Credential.Secret == other.Credential.Secret
+}
+
+func (record Record) sameSetup(other Record) bool {
+	return record.Credential == nil && other.Credential == nil && record.SetupSecret == other.SetupSecret
+}
+
+// Registration and renewal results belong to the exact source of the request.
+// Setup initialization changes that source even while the device stays signed out.
+func (record Record) sameSessionSource(other Record) bool {
+	return record.sameSetup(other) || record.sameDevice(other)
 }
 
 func issuedSecret(previous Record, secret string, login bool) (string, error) {
@@ -292,6 +303,19 @@ const (
 	sessionPassword
 )
 
+func (purpose sessionPurpose) accepts(previous, current Record) bool {
+	switch purpose {
+	case sessionLogin:
+		return previous.sameLoginSelection(current)
+	case sessionRegistration:
+		return previous.sameSetup(current)
+	case sessionRefresh, sessionPassword:
+		return previous.sameDevice(current)
+	default:
+		return false
+	}
+}
+
 func (service *Service) install(ctx context.Context, previous Record, response session, purpose sessionPurpose) error {
 	login := purpose == sessionLogin
 	issued, generation, err := service.verifySession(previous, response, login)
@@ -311,7 +335,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 	var denied Record
 	var generationErr error
 	record, err := service.updateRecord(ctx, sessionChange, func(current Record) (Record, error) {
-		if !sameIdentity(current, previous) {
+		if !purpose.accepts(previous, current) {
 			return Record{}, ErrSuperseded
 		}
 		if !login {
@@ -325,7 +349,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 			return Record{}, generationErr
 		}
 		next := cloneRecord(issued)
-		next.mergeIssuance(current)
+		next.mergeIssuance(service.withVerification(current))
 		return next, nil
 	})
 	if generationErr != nil {
@@ -343,7 +367,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 		// Concurrent registration with the same setup secret can return
 		// the very credential already committed by another process.
 		if errors.Is(err, ErrSuperseded) && purpose == sessionRegistration &&
-			sameIdentity(record, issued) && service.validTicket(record) {
+			record.sameDevice(issued) && service.validTicket(record) {
 			return nil
 		}
 		if denied.Denial != "" {
@@ -388,7 +412,7 @@ func (service *Service) emitIssuanceSupersededByDenial(ctx context.Context, reco
 func (service *Service) applyDenial(ctx context.Context, record Record, refusal *fault) error {
 	reason := refusal.Reason
 	storeErr := service.recordDenial(ctx, record, reason, func(current Record) (Record, error) {
-		if !sameIdentity(current, record) {
+		if !current.sameSessionSource(record) {
 			return Record{}, ErrSuperseded
 		}
 		// An older response cannot downgrade another process's permanent refusal.

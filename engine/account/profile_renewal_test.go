@@ -123,7 +123,7 @@ func TestProfileCheckRenewsOnlyVerifiedTicketsForTheSelectedDevice(t *testing.T)
 			before, _ := s.Snapshot()
 			err := s.SetNickname(t.Context(), before.Account, "New")
 			saved, loadErr := config.Store.Load(t.Context())
-			if loadErr != nil || remoteOutcome(err) != Unconfirmed || !sameIdentity(record, saved) || saved.Profile != record.Profile {
+			if loadErr != nil || remoteOutcome(err) != Unconfirmed || !record.sameDevice(saved) || saved.Profile != record.Profile {
 				t.Fatalf("unexpected reconciliation: edit=%v load=%v revision=%d", err, loadErr, saved.Profile.Revision)
 			}
 			if name == "valid" && saved.Ticket != issued.Ticket || name != "valid" && saved.Ticket != "" {
