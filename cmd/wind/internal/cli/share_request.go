@@ -4,7 +4,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,33 +22,6 @@ type shareRequest struct {
 	link         shareLinkPresentation
 	chunkSize    uint32
 	observation  observationOptions
-}
-
-// Shells expand "dir dir/*" before the CLI sees the arguments. A single
-// highlighted child is useful on its own. Only flag groups of distinct direct
-// children, without trying to predict which entries a future scan will admit.
-func (request shareRequest) groupedChildCount() int {
-	const minChildren = 2
-	if len(request.paths) <= minChildren {
-		return 0
-	}
-	children := make(map[string]int, len(request.paths))
-	for _, path := range request.paths {
-		children[filepath.Clean(path)] = 0
-	}
-	for path := range children {
-		parent := filepath.Dir(path)
-		if _, selected := children[parent]; selected && parent != path && filepath.Base(path) != ".." {
-			children[parent]++
-		}
-	}
-	total := 0
-	for _, count := range children {
-		if count >= minChildren {
-			total += count
-		}
-	}
-	return total
 }
 
 const shareHelpSynopsis = "share <path...> [options]"

@@ -266,6 +266,9 @@ func (runtime *commandRuntime) PublishShareReady(summary liveshare.SelectedRootS
 	runtime.human.RenderReady()
 	runtime.human.RenderSharingSubject(subject)
 	runtime.human.RenderRelayConnected(true)
+	if summary.GroupedChildCount() > 0 {
+		runtime.human.RenderGroupedChildren(summary.GroupedChildCount())
+	}
 	if runtime.trace == nil {
 		return
 	}
@@ -276,14 +279,10 @@ func (runtime *commandRuntime) PublishShareReady(summary liveshare.SelectedRootS
 		Payload: sharingSubjectTracePayload(subject),
 	})
 	runtime.recordSource(engine.RelayConnected{Origin: origin})
-}
-
-func (runtime *commandRuntime) ReportGroupedChildren(count int) {
-	runtime.human.RenderGroupedChildren(count)
-	if runtime.trace != nil {
+	if count := summary.GroupedChildCount(); count > 0 {
 		runtime.trace.RecordRun(diaglog.RunRecord{
 			Level: "info", Event: "share_children_selected_with_parent",
-			Payload: diagnostics.Object(diagnostics.Fields{"child_count": diagnostics.Uint(uint64(count))}),
+			Payload: diagnostics.Object(diagnostics.Fields{"child_count": diagnostics.Uint(count)}),
 		})
 	}
 }

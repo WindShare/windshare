@@ -57,6 +57,7 @@ type SelectedCatalogSource struct {
 	mu                   sync.RWMutex
 	roots                []selectedRoot
 	selected             []catalog.NodeRecord
+	groupedChildren      uint64
 	identities           CatalogIdentitySource
 	diagnostics          diagnostics.Sink
 	omissions            catalog.SourceOmissionObserver
@@ -73,7 +74,7 @@ func NewSelectedCatalogSource(config SelectedCatalogSourceConfig) (*SelectedCata
 }
 
 func newSelectedCatalogSource(ctx context.Context, config SelectedCatalogSourceConfig) (*SelectedCatalogSource, error) {
-	if len(config.Paths) == 0 || len(config.Paths) > catalog.MaxSelectedRoots || config.SyntheticRoot.IsZero() {
+	if len(config.Paths) == 0 || config.SyntheticRoot.IsZero() {
 		return nil, fmt.Errorf("osfs: selected catalog source requires 1..%d roots and a synthetic root", catalog.MaxSelectedRoots)
 	}
 	if config.Identities == nil {
@@ -94,38 +95,30 @@ func newSelectedCatalogSource(ctx context.Context, config SelectedCatalogSourceC
 }
 
 func (source *SelectedCatalogSource) selectRoots(ctx context.Context, paths []string, parent catalog.DirectoryID) error {
-	// Each explicit path is a receiver entry, even when it names a descendant
-	// or a link to another selection. Only repeated lexical paths are redundant.
-	selectedPaths := make(map[string]struct{}, len(paths))
-	labelsByName := make(map[string]string, len(paths))
-	for _, label := range paths {
+	selection, err := selectPaths(ctx, paths)
+	if err != nil {
+		return err
+	}
+	labelsByName := make(map[string]string, len(selection.entries))
+	for slot, entry := range selection.entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		absolute, err := absoluteSelectedPath(label)
+		record, root, err := source.openSelectedRoot(entry.absolute, RootSlot(slot), parent)
 		if err != nil {
-			cause := classifySourceError("acquire selected root", catalog.SourceReference{}, err)
-			return &catalog.SelectionError{Label: label, Cause: cause}
-		}
-		if _, repeated := selectedPaths[absolute]; repeated {
-			continue
-		}
-		// A slot indexes retained authorities, so skipped arguments cannot consume one.
-		record, root, err := source.openSelectedRoot(absolute, RootSlot(len(source.roots)), parent)
-		if err != nil {
-			return &catalog.SelectionError{Label: label, Cause: err}
+			return &catalog.SelectionError{Label: entry.label, Cause: err}
 		}
 		nameKey := catalog.SiblingNameKey(record.Entry().Name())
 		if first, collides := labelsByName[nameKey]; collides {
-			collision := &catalog.SelectionNameCollisionError{FirstLabel: first, SecondLabel: label}
+			collision := &catalog.SelectionNameCollisionError{FirstLabel: first, SecondLabel: entry.label}
 			return errors.Join(collision, root.authority.Close())
 		}
-		selectedPaths[absolute] = struct{}{}
-		labelsByName[nameKey] = label
+		labelsByName[nameKey] = entry.label
 		source.roots = append(source.roots, root)
 		source.selected = append(source.selected, record)
 	}
-	source.traceRepeatedPaths(parent, len(paths)-len(source.roots))
+	source.groupedChildren = selection.groupedChildren
+	source.traceRepeatedPaths(parent, len(paths)-len(selection.entries))
 	return nil
 }
 
@@ -149,20 +142,6 @@ func (source *SelectedCatalogSource) openSelectedRoot(
 		return catalog.NodeRecord{}, selectedRoot{}, classifySourceError("acquire selected root", catalog.SourceReference{}, err)
 	}
 	return record, root, nil
-}
-
-func absoluteSelectedPath(selectedPath string) (string, error) {
-	if selectedPath == "" {
-		// filepath.Abs("") is the working directory; an empty selection (typically an
-		// unset variable) must not silently publish it. Report it as any other
-		// missing root.
-		return "", pathfailure.Filesystem("resolve selected root", selectedPath, fs.ErrNotExist)
-	}
-	absolute, err := filepath.Abs(selectedPath)
-	if err != nil {
-		return "", pathfailure.Filesystem("resolve selected root", selectedPath, err)
-	}
-	return absolute, nil
 }
 
 func (source *SelectedCatalogSource) resolveSelectedRoot(absolute string, slot RootSlot) (preparedRootTarget, error) {

@@ -62,8 +62,6 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 			// Service readiness precedes presentation. Even a partial output failure
 			// must stop the share and join its work before this command returns.
 			current.StopShare()
-		} else if count := request.groupedChildCount(); count > 0 {
-			runtime.ReportGroupedChildren(count)
 		}
 	}
 	result, waitErr := current.Wait(context.Background())
