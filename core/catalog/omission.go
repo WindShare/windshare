@@ -1,17 +1,21 @@
 package catalog
 
 import (
-	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/internal/unicode15"
 )
 
 const (
-	// MaxSourceOmissionSamples bounds local feedback without traversing omitted subtrees.
-	MaxSourceOmissionSamples  = 16
-	maxCollisionScalarPreview = 4
+	// MaxDirectoryOmissionSamples bounds local feedback for one committed directory.
+	MaxDirectoryOmissionSamples = 16
+	// MaxIssuesPerReason limits independent repairs, regardless of how many
+	// other causes or names compete for directory sample slots.
+	MaxIssuesPerReason = 2
 )
 
 type SourceOmissionReason string
@@ -53,77 +57,53 @@ func (reason SourceOmissionReason) IsPathLimit() bool {
 type SourceOmission struct {
 	Name   string
 	Reason SourceOmissionReason
-	// Detail explains the rejected spelling or colliding partner, including code points when visually identical.
+	// A single immutable group can safely follow the sample through snapshot copies.
+	collision *siblingCollision
+	// Detail preserves the rejected spelling or bounded collision evidence for local diagnostics.
 	Detail string
-	// ParentHint is a bounded, share-relative display label for local snapshots.
-	// It must never be used to open a file or sent to a receiver.
-	ParentHint string
 }
 
-func NewSiblingCollisionOmission(name, other string) SourceOmission {
-	return SourceOmission{
-		Name:   name,
-		Reason: SourceOmissionNameCollision,
-		Detail: siblingCollisionDetail(name, other),
+// portableSortKey follows the same canonicalization order as catalog admission, even
+// when diagnostics preserve a pre-NFC spelling. Invalid native byte sequences
+// have no Unicode identity and sort by their original bytes.
+func (o SourceOmission) portableSortKey() string {
+	if !utf8.ValidString(o.Name) {
+		return o.Name
 	}
+	return siblingCollisionKey(unicode15.NormalizeNFC(o.Name))
 }
 
-func siblingCollisionDetail(name, other string) string {
-	if name == other {
-		return fmt.Sprintf("duplicate sibling %q", other)
+// EntryCount measures skipped directory entries, independent of the number
+// of problem samples or native spellings retained for display.
+func (o SourceOmission) EntryCount() uint64 {
+	if o.collision != nil {
+		return o.collision.count
 	}
-	// Canonically equivalent spellings (such as NFC vs NFD) render identically on
-	// screen; surface the differing scalar sequences so users know what to rename.
-	if unicode15.NormalizeNFC(name) == unicode15.NormalizeNFC(other) {
-		leftDiff, rightDiff := differingRuneSpan([]rune(name), []rune(other))
-		return fmt.Sprintf("collides with sibling %q (%s vs %s)", other, formatScalarSpan(leftDiff), formatScalarSpan(rightDiff))
-	}
-	return fmt.Sprintf("collides with sibling %q", other)
+	return 1
 }
 
-func differingRuneSpan(left, right []rune) ([]rune, []rune) {
-	prefix := 0
-	for prefix < len(left) && prefix < len(right) && left[prefix] == right[prefix] {
-		prefix++
+// UnrepresentedCount excludes entire groups even when only some spellings fit.
+func (s SourceOmissions) UnrepresentedCount() uint64 {
+	remaining := s.Count
+	for _, sample := range s.Samples {
+		remaining -= min(remaining, sample.EntryCount())
 	}
-	suffix := 0
-	for suffix < len(left)-prefix && suffix < len(right)-prefix &&
-		left[len(left)-1-suffix] == right[len(right)-1-suffix] {
-		suffix++
-	}
-	leftSpan := left[prefix : len(left)-suffix]
-	rightSpan := right[prefix : len(right)-suffix]
-	if len(leftSpan) == 0 || len(rightSpan) == 0 {
-		return left, right
-	}
-	return leftSpan, rightSpan
-}
-
-func formatScalarSpan(scalars []rune) string {
-	limit := min(len(scalars), maxCollisionScalarPreview)
-	parts := make([]string, 0, limit+1)
-	for index := range limit {
-		parts = append(parts, fmt.Sprintf("%U", scalars[index]))
-	}
-	if len(scalars) > limit {
-		parts = append(parts, "...")
-	}
-	return strings.Join(parts, " ")
+	return remaining
 }
 
 // ScanOmissionReporter publishes the complete omission summary for one
-// directory scan once catalog-level admission and commit succeed. Keeping
-// publication on the source preserves native paths and diagnostic correlation
-// without exposing host filesystem layout to catalog storage.
+// directory scan once admission and commit succeed. Admission contributes
+// the full count of colliding siblings and only a bounded set of examples.
+// Native paths and diagnostic correlation stay with the source.
 type ScanOmissionReporter interface {
-	ReportScanOmissions(additionalCount uint64, additionalSamples []SourceOmission)
+	ReportScanOmissions(collisionCount uint64, collisionSamples []SourceOmission)
 }
 
-type ScanOmissionReporterFunc func(additionalCount uint64, additionalSamples []SourceOmission)
+type ScanOmissionReporterFunc func(collisionCount uint64, collisionSamples []SourceOmission)
 
-func (report ScanOmissionReporterFunc) ReportScanOmissions(additionalCount uint64, additionalSamples []SourceOmission) {
+func (report ScanOmissionReporterFunc) ReportScanOmissions(collisionCount uint64, collisionSamples []SourceOmission) {
 	if report != nil {
-		report(additionalCount, additionalSamples)
+		report(collisionCount, collisionSamples)
 	}
 }
 
@@ -136,8 +116,30 @@ type SourceOmissions struct {
 	Generation    DirectoryGeneration
 	Attempt       ScanAttemptID
 	DirectoryPath string
+	Parents       OmissionParents
 	Count         uint64
-	Samples       []SourceOmission
+	ReasonCounts  SourceOmissionCounts
+	// Each sample represents one problem. A collision group takes one slot.
+	// Samples cover each reason before filling the remaining slots by name.
+	// Display order within a directory is independent of enumeration order.
+	Samples []SourceOmission
+	// Issues retain independent repairs before the directory samples are
+	// truncated. Each sibling group contributes at most one issue.
+	Issues []SourceOmission
+}
+
+// SourceOmissionCounts covers every skipped child, including unsampled ones.
+type SourceOmissionCounts map[SourceOmissionReason]uint64
+
+func (counts SourceOmissionCounts) DiagnosticValue() diagnostics.Value {
+	values := make([]diagnostics.Value, 0, len(counts))
+	for _, reason := range slices.Sorted(maps.Keys(counts)) {
+		values = append(values, diagnostics.Object(diagnostics.Fields{
+			"reason": diagnostics.Text(string(reason)),
+			"count":  diagnostics.Uint(counts[reason]),
+		}))
+	}
+	return diagnostics.Array(values...)
 }
 
 // Observers must return promptly; presentation must not backpressure discovery.
@@ -205,22 +207,19 @@ func admitSortedSiblings(
 	var samples []SourceOmission
 	for _, key := range keys {
 		members := collidingGroups[key]
+		omittedCount += uint64(len(members))
+		// One sorted prefix serves both consumers before native omissions
+		// compete for the directory sample budget.
+		if len(samples) >= max(MaxDirectoryOmissionSamples, MaxIssuesPerReason) {
+			continue
+		}
 		slices.SortFunc(members, func(left, right int) int {
 			return strings.Compare(rawNameFor(left), rawNameFor(right))
 		})
-		omittedCount += uint64(len(members))
-		if len(samples) >= MaxSourceOmissionSamples {
-			continue
-		}
-		firstName := rawNameFor(members[0])
-		secondName := rawNameFor(members[1])
-		samples = append(samples, NewSiblingCollisionOmission(firstName, secondName))
-		for _, member := range members[1:] {
-			if len(samples) >= MaxSourceOmissionSamples {
-				break
-			}
-			samples = append(samples, NewSiblingCollisionOmission(rawNameFor(member), firstName))
-		}
+		samples = append(samples, siblingCollisionOmission(len(members), func(i int) (string, string) {
+			index := members[i]
+			return rawNameFor(index), records[index].Entry().Name()
+		}))
 	}
 
 	var omittedBytes uint64

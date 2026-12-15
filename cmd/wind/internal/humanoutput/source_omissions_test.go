@@ -108,7 +108,7 @@ func TestNeedsSkippedDirectoryNote(t *testing.T) {
 	special := catalog.SourceOmission{Reason: catalog.SourceOmissionSpecialFile}
 	junction := catalog.SourceOmission{Reason: catalog.SourceOmissionReparsePoint}
 	denied := catalog.SourceOmission{Reason: catalog.SourceOmissionAccessDenied}
-	links := make([]catalog.SourceOmission, catalog.MaxSourceOmissionSamples)
+	links := make([]catalog.SourceOmission, catalog.MaxDirectoryOmissionSamples)
 	for i := range links {
 		links[i] = link
 	}
@@ -122,8 +122,8 @@ func TestNeedsSkippedDirectoryNote(t *testing.T) {
 		{"links and special files", 2, []catalog.SourceOmission{link, special}, false},
 		{"directory junction", 1, []catalog.SourceOmission{junction}, true},
 		{"possible directory after a link", 2, []catalog.SourceOmission{link, denied}, true},
-		{"all links listed", catalog.MaxSourceOmissionSamples, links, false},
-		{"one unlisted item", catalog.MaxSourceOmissionSamples + 1, links, true},
+		{"all links listed", catalog.MaxDirectoryOmissionSamples, links, false},
+		{"one unlisted item", catalog.MaxDirectoryOmissionSamples + 1, links, true},
 		{"no samples", 1, nil, true},
 		{"count below samples", 1, []catalog.SourceOmission{link, special}, false},
 	} {

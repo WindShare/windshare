@@ -6532,6 +6532,7 @@ dependencies = [
  "polling",
  "serde",
  "serde_json",
+ "strum",
  "tracing",
  "tungstenite",
  "windshare-activation",

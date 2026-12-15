@@ -223,10 +223,11 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 			Startup: engine.ShareReadyReached,
 			Ready:   engine.ShareReady{Capability: capability, Frontend: "https://ws.example"},
 			SourceOmissions: &engine.ShareSourceOmissions{
-				Count: 2,
-				Samples: []catalog.SourceOmission{
-					{Name: "cloud-only.docx", Reason: catalog.SourceOmissionCloudPlaceholder},
-					{Name: "file.txt", ParentHint: "docs/\u2026/2026/march", Reason: catalog.SourceOmissionPathTooDeep},
+				Count:        2,
+				ReasonCounts: catalog.SourceOmissionCounts{catalog.SourceOmissionCloudPlaceholder: 1, catalog.SourceOmissionPathTooDeep: 1},
+				Issues: []engine.ShareSourceIssue{
+					{SourceOmission: catalog.SourceOmission{Name: "cloud-only.docx", Reason: catalog.SourceOmissionCloudPlaceholder}},
+					{Parents: catalog.NewOmissionParents("docs", "team/2026/march"), SourceOmission: catalog.SourceOmission{Name: "file.txt", Reason: catalog.SourceOmissionPathTooDeep}},
 				},
 			},
 			Result: &engine.TaskResult[engine.ShareResult]{Outcome: engine.OutcomeFailed, Err: runtimeErr},
@@ -237,9 +238,10 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 		t.Fatalf("runtime failure = %+v", runtimeView.Error)
 	}
 	if runtimeView.Omissions == nil || runtimeView.Omissions.Count != 2 ||
-		len(runtimeView.Omissions.Samples) != 2 || runtimeView.Omissions.Samples[1].ParentHint != "docs/\u2026/2026/march" ||
-		runtimeView.Omissions.Samples[0].Name != "cloud-only.docx" ||
-		runtimeView.Omissions.Samples[0].Reason != string(catalog.SourceOmissionCloudPlaceholder) {
+		runtimeView.Omissions.ReasonCounts[catalog.SourceOmissionCloudPlaceholder] != 1 ||
+		len(runtimeView.Omissions.Examples) != 2 || runtimeView.Omissions.Examples[0].ParentHint != "docs/…/2026/march" ||
+		runtimeView.Omissions.Examples[1].Name != "cloud-only.docx" ||
+		runtimeView.Omissions.Examples[1].Reason != catalog.SourceOmissionCloudPlaceholder {
 		t.Fatalf("omissions projection = %+v", runtimeView.Omissions)
 	}
 }

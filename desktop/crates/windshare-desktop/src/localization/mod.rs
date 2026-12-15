@@ -6,6 +6,7 @@ mod display_text;
 mod engine_failure;
 mod formatting;
 mod locale;
+mod omissions;
 mod preferences;
 mod receive;
 mod startup;
@@ -17,6 +18,7 @@ pub use bytes::{
 };
 pub use catalog::Text;
 pub use locale::{Language, LanguageChoice};
+pub use omissions::OmissionExample;
 #[cfg_attr(
     not(any(target_os = "macos", test)),
     expect(

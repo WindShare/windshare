@@ -78,7 +78,7 @@ func TestDirectorySortWithholdsCollidingSiblingGroups(t *testing.T) {
 	if committed.EntryCount() != 2 || committed.OmittedCount() != 10 {
 		t.Fatalf("committed = %+v, want 2 entries and 10 omitted", committed)
 	}
-	if reporterCalls != 1 || publishedCount != 9 || len(publishedSamples) != 9 {
+	if reporterCalls != 1 || publishedCount != 9 || len(publishedSamples) != 4 {
 		t.Fatalf("calls=%d publishedCount=%d samples=%+v", reporterCalls, publishedCount, publishedSamples)
 	}
 
@@ -94,21 +94,60 @@ func TestDirectorySortWithholdsCollidingSiblingGroups(t *testing.T) {
 		t.Fatalf("kept entries = %v, want %v", kept, want)
 	}
 
-	detailsByName := make(map[string]SourceOmission, len(publishedSamples))
-	for _, sample := range publishedSamples {
-		if sample.Reason != SourceOmissionNameCollision || sample.Detail == "" {
-			t.Fatalf("invalid collision sample: %+v", sample)
+	if (SourceOmissions{Count: publishedCount, Samples: publishedSamples}).UnrepresentedCount() != 0 {
+		t.Fatalf("four examples should represent all nine entries: %+v", publishedSamples)
+	}
+	for i, want := range []struct {
+		names []string
+		kind  SiblingConflictKind
+	}{
+		{[]string{"cafe\u0301.txt", "caf\u00e9.txt"}, ConflictNormalization},
+		{[]string{"DOCS", "Docs", "docs"}, ConflictCaseFold},
+		{[]string{"README.md", "Readme.md"}, ConflictCaseFold},
+		{[]string{"STRASSE.txt", "Straße.txt"}, ConflictCaseFold},
+	} {
+		sample := publishedSamples[i]
+		if sample.Reason != SourceOmissionNameCollision || sample.ConflictKind() != want.kind ||
+			sample.EntryCount() != uint64(len(want.names)) || sample.Name != want.names[0] ||
+			!slices.Equal(sample.ConflictingNames(), want.names[1:]) {
+			t.Fatalf("group %d: %+v names=%v", i, sample, sample.ConflictingNames())
 		}
-		detailsByName[sample.Name] = sample
 	}
-	if got := detailsByName["caf\u00e9.txt"].Detail; !strings.Contains(got, "U+00E9 vs U+0065 U+0301") {
-		t.Fatalf("NFC collision detail = %q, want scalar disambiguation", got)
+	if got := publishedSamples[0].Detail; !strings.Contains(got, "U+0065 U+0301 vs U+00E9") {
+		t.Fatalf("missing Unicode scalar disambiguation: %q", got)
 	}
-	if got := detailsByName["cafe\u0301.txt"].Detail; !strings.Contains(got, "U+0065 U+0301 vs U+00E9") {
-		t.Fatalf("NFD collision detail = %q, want scalar disambiguation", got)
+}
+
+func TestSiblingCollisionEvidenceAndCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		sample SourceOmission
+		kind   SiblingConflictKind
+	}{
+		{NewSiblingCollisionOmission("A\u030a", "Å", "\u212b"), ConflictNormalization},
+		{NewSiblingCollisionOmission("E\u0301", "e\u0301"), ConflictCaseFold},
+		{NewSiblingCollisionOmission("CAFÉ", "cafe\u0301", "café"), ConflictMixed},
+	} {
+		if tc.sample.ConflictKind() != tc.kind {
+			t.Fatalf("group %q: got %s, want %s", tc.sample.Name, tc.sample.ConflictKind(), tc.kind)
+		}
 	}
-	if got := detailsByName["README.md"].Detail; got != `collides with sibling "Readme.md"` {
-		t.Fatalf("case-fold collision detail = %q", got)
+	// The first pair is canonically equivalent. A third spelling also
+	// requires folding, so the fix cannot be inferred from the pair.
+	mixed := NewSiblingCollisionOmission("CAFE\u0301", "CAFÉ", "café")
+	if mixed.ConflictKind() != ConflictMixed || mixed.EntryCount() != 3 ||
+		!strings.Contains(mixed.Detail, "U+0301") || !strings.Contains(mixed.Detail, "café") {
+		t.Fatalf("mixed group = %+v", mixed)
+	}
+	report := SourceOmissions{Count: 7, Samples: []SourceOmission{
+		mixed, NewSiblingCollisionOmission("Doc", "doc"), {Name: "link", Reason: SourceOmissionSymbolicLink},
+	}}
+	if got := report.UnrepresentedCount(); got != 1 {
+		t.Fatalf("unrepresented = %d, want one entry", got)
+	}
+	names := mixed.ConflictingNames()
+	names[0] = "mutated"
+	if report.Samples[0].ConflictingNames()[0] != "CAFÉ" {
+		t.Fatal("returned spellings mutated the shared snapshot")
 	}
 }
 
@@ -142,7 +181,7 @@ func TestWideCollisionGroupBoundsSamplesAndSuppressesPublicationOnPageLimit(t *t
 	session := generousBudget(t, "session")
 	directory := prepareScannableDirectory(t, store, session, 110, 112)
 
-	const groupSize = MaxSourceOmissionSamples + 5
+	const groupSize = maxCollisionSpellings + 5
 	var samples []SourceOmission
 	var count uint64
 	scanner := DirectoryScannerFunc(func(ctx context.Context, request ScanRequest) (ScanResult, error) {
@@ -158,6 +197,11 @@ func TestWideCollisionGroupBoundsSamplesAndSuppressesPublicationOnPageLimit(t *t
 				return ScanResult{}, err
 			}
 		}
+		for i, name := range []string{"Zulu", "zulu"} {
+			if err := request.Children.Add(ctx, scannedFile(t, byte(200+i), name, 1)); err != nil {
+				return ScanResult{}, err
+			}
+		}
 		return ScanResult{
 			Omissions: ScanOmissionReporterFunc(func(additionalCount uint64, additionalSamples []SourceOmission) {
 				count = additionalCount
@@ -170,7 +214,9 @@ func TestWideCollisionGroupBoundsSamplesAndSuppressesPublicationOnPageLimit(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if committed.OmittedCount() != groupSize || count != groupSize || len(samples) != MaxSourceOmissionSamples {
+	if committed.OmittedCount() != groupSize+2 || count != groupSize+2 || len(samples) != 2 ||
+		samples[1].Name != "Zulu" || samples[1].EntryCount() != 2 ||
+		samples[0].EntryCount() != groupSize || len(samples[0].ConflictingNames()) != maxCollisionSpellings-1 {
 		t.Fatalf("committed=%+v count=%d samples=%d", committed, count, len(samples))
 	}
 

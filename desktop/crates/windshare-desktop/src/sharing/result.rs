@@ -2,6 +2,7 @@ use super::{
     SharePublication,
     intro::IntroFrame,
     link_views::{LINK_COLUMN_GAP, LINK_PANEL_WIDTH, link_columns_fit},
+    notice::result_notice,
     qr_slot::{Arrival, QrSlot},
     stage_height,
 };
@@ -19,7 +20,6 @@ use gpui::{
 use std::time::Duration;
 use windshare_ui::{
     ButtonStyle, COMPACT_BUTTON_HEIGHT, Icon, MOTION_MS, Theme, Tone, column, icon, row,
-    text_tooltip,
 };
 
 const RESULT_SECTION_GAP: f32 = 24.;
@@ -68,8 +68,8 @@ impl Desktop {
                 theme, share, settled, pending, playback, locale,
             ))
             .child(file_summary(theme, share, Tone::Mint, locale))
-            .when(revealed && share.has_notice(), |el| {
-                el.child(Self::share_notice(theme, share, cx))
+            .when(revealed, |el| {
+                el.children(result_notice(theme, share, locale))
             })
             .child(
                 self.result_action(theme, share.id, publication, cx)
@@ -156,9 +156,7 @@ impl Desktop {
             .gap(px(RESULT_SECTION_GAP))
             .child(settled_status(theme, share, failed, locale))
             .child(file_summary(theme, share, share.visual_tone(), locale))
-            .when(share.has_notice(), |el| {
-                el.child(Self::share_notice(theme, share, cx))
-            })
+            .children(result_notice(theme, share, locale))
             .child(self.settled_footer(theme, share, failed, cx))
             .with_animation(
                 ("share-settled", share.id),
@@ -309,46 +307,6 @@ impl Desktop {
                     .min_h(px(COMPACT_BUTTON_HEIGHT))
                     .child(self.share_link_disclosure(theme, id, publication, cx)),
             )
-    }
-
-    pub(crate) fn share_notice(theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
-        let locale = language(cx);
-        column()
-            .w_full()
-            .min_w_0()
-            .gap(px(8.))
-            .when_some(share.error_message(locale), |el, error| {
-                el.child(
-                    theme
-                        .label(error, 15.)
-                        .w_full()
-                        .min_w_0()
-                        .text_color(Tone::Rose.text(theme)),
-                )
-            })
-            .when_some(share.relay_notice(), |el, message| {
-                el.child(
-                    theme
-                        .caption(locale.text(message))
-                        .w_full()
-                        .min_w_0()
-                        .text_color(Tone::Peach.text(theme)),
-                )
-            })
-            .when_some(share.omission_notice(locale), |el, message| {
-                // Long filenames can push the recovery hint past the three visible lines.
-                let message = gpui::SharedString::from(message);
-                el.child(
-                    theme
-                        .caption(message.clone())
-                        .id(("share-omissions", share.id))
-                        .tooltip(text_tooltip(message))
-                        .w_full()
-                        .min_w_0()
-                        .line_clamp(3)
-                        .text_color(Tone::Peach.text(theme)),
-                )
-            })
     }
 }
 

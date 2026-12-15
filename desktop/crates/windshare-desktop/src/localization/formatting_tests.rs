@@ -1,7 +1,7 @@
 use super::*;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
-    Failure, SelectionCollision, SourceInvalidName,
+    Failure, SelectionCollision, SourceInvalidName, SourceOmissionReason as Reason,
 };
 
 #[test]
@@ -859,36 +859,49 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
 
     let omissions = windshare_host::SourceOmissions {
         count: 2,
-        samples: vec![
+        remaining_count: 0,
+        reason_counts: [(Reason::UnrepresentableName, 1), (Reason::SymbolicLink, 1)].into(),
+        examples: vec![
             windshare_host::SourceOmission {
                 parent_hint: String::new(),
                 name: "hidden\u{200B}.txt".into(),
-                reason: "unrepresentable_name".into(),
-                detail: String::new(),
+                cause: windshare_host::SourceOmissionCause::UnrepresentableName,
             },
             windshare_host::SourceOmission {
                 parent_hint: String::new(),
                 name: "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}".into(),
-                reason: "symbolic_link".into(),
-                detail: String::new(),
+                cause: windshare_host::SourceOmissionCause::SymbolicLink,
             },
         ],
     };
-    let notice = Language::English.source_omissions_notice(&omissions);
-    assert!(
-        notice.contains(r"hidden\u{200B}.txt")
-            && notice.contains("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
-        "omissions notice = {notice:?}"
-    );
+    let summary = Language::English.source_omissions_summary(&omissions);
+    for notice in [
+        summary
+            .examples
+            .into_iter()
+            .map(|example| match example {
+                crate::localization::OmissionExample::Text(text) => text,
+                crate::localization::OmissionExample::Path { name, .. } => name,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Language::English.source_omissions_details(&omissions),
+    ] {
+        assert!(
+            notice.contains(r"hidden\u{200B}.txt")
+                && notice.contains("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
+            "omissions notice = {notice:?}"
+        );
+    }
 }
 
 #[test]
 fn path_omission_reasons_are_distinct_in_each_language() {
     for locale in [Language::English, Language::SimplifiedChinese] {
-        let fallback = locale.omission_reason_label("unknown");
-        let depth = locale.omission_reason_label("path_too_deep");
-        let length = locale.omission_reason_label("path_too_long");
-        let native = locale.omission_reason_label("native_path_too_long");
+        let fallback = locale.omission_reason_label(Reason::Unknown);
+        let depth = locale.omission_reason_label(Reason::PathTooDeep);
+        let length = locale.omission_reason_label(Reason::PathTooLong);
+        let native = locale.omission_reason_label(Reason::NativePathTooLong);
         assert_ne!(native, length);
         assert_ne!(native, fallback);
         assert_ne!(depth, fallback);

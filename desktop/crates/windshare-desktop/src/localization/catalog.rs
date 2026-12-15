@@ -298,7 +298,7 @@ messages! {
     ScanDiagnosticQr => ("Scan diagnostic link", "扫码打开诊断链接"),
     Diagnostics => ("Diagnostics", "诊断"),
     SenderTrace => ("Transfer trace", "传输追踪"),
-    SenderTraceDetail => ("Record detailed events for shares and receives started while this is on.", "开启后记录新分享与接收任务的详细日志。"),
+    SenderTraceDetail => ("Record details for new shares and downloads. Logs may include file names and relative paths.", "开启后记录新分享和接收任务的详细日志，可能包含文件名和相对路径。"),
     SenderTraceUpdating => ("Updating transfer trace…", "正在切换传输追踪…"),
     SenderTraceUnavailable => ("Local trace storage is unavailable.", "本地日志存储暂不可用。"),
     SenderTraceFailed => ("Couldn’t change transfer trace. Try again.", "无法切换传输追踪，请重试。"),

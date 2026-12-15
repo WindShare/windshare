@@ -1,17 +1,27 @@
 package share
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
 )
 
+// Directory identity is independent of lossy parent labels. Full native paths
+// stay in scan events, even when issues survive the share.
+type SourceIssue struct {
+	Directory catalog.DirectoryID
+	Parents   catalog.OmissionParents
+	catalog.SourceOmission
+}
+
 // SourceOmissionSummary aggregates skipped source items across committed
 // directories discovered so far for authoritative snapshot projection.
 type SourceOmissionSummary struct {
-	Count   uint64
-	Samples []catalog.SourceOmission
+	Count        uint64
+	ReasonCounts catalog.SourceOmissionCounts
+	Issues       []SourceIssue
 }
 
 // Startup never waits and retains failure as well as successful first readiness.
@@ -44,7 +54,7 @@ func (c *Controller) RelayStatus() (relayset.SenderStatus, bool) {
 }
 
 // RecordSourceOmissions records one committed directory's omissions at most
-// once per non-zero DirectoryID, keeping samples bounded for UI summaries.
+// once per non-zero DirectoryID, retaining bounded issues for the share.
 func (c *Controller) RecordSourceOmissions(summary catalog.SourceOmissions) bool {
 	if summary.Count == 0 {
 		return false
@@ -63,15 +73,38 @@ func (c *Controller) RecordSourceOmissions(summary catalog.SourceOmissions) bool
 		}
 		c.omittedDirs[summary.Directory] = struct{}{}
 	}
-	if summary.Count > ^uint64(0)-c.omittedCount {
-		c.omittedCount = ^uint64(0)
-	} else {
-		c.omittedCount += summary.Count
-	}
-	if remaining := catalog.MaxSourceOmissionSamples - len(c.omittedSamples); remaining > 0 && len(summary.Samples) > 0 {
-		c.omittedSamples = append(c.omittedSamples, summary.Samples[:min(len(summary.Samples), remaining)]...)
-	}
+	c.omissions.add(summary)
 	return true
+}
+
+func addOmittedCount(total, additional uint64) uint64 {
+	return total + min(additional, ^uint64(0)-total)
+}
+
+func (s *SourceOmissionSummary) add(summary catalog.SourceOmissions) {
+	s.Count = addOmittedCount(s.Count, summary.Count)
+	if s.ReasonCounts == nil && len(summary.ReasonCounts) != 0 {
+		s.ReasonCounts = make(catalog.SourceOmissionCounts)
+	}
+	for reason, count := range summary.ReasonCounts {
+		s.ReasonCounts[reason] = addOmittedCount(s.ReasonCounts[reason], count)
+	}
+
+	// Appending in commit order makes equal-priority previews stable. The
+	// directory report already emits each sibling group as one issue.
+	held := make(map[catalog.SourceOmissionReason]int)
+	for _, issue := range s.Issues {
+		held[issue.Reason]++
+	}
+	for _, item := range summary.Issues {
+		if !item.Reason.Valid() || held[item.Reason] >= catalog.MaxIssuesPerReason {
+			continue
+		}
+		s.Issues = append(s.Issues, SourceIssue{
+			Directory: summary.Directory, Parents: summary.Parents, SourceOmission: item,
+		})
+		held[item.Reason]++
+	}
 }
 
 // SourceOmissions returns the authoritative omission summary when any item has
@@ -79,11 +112,12 @@ func (c *Controller) RecordSourceOmissions(summary catalog.SourceOmissions) bool
 func (c *Controller) SourceOmissions() (SourceOmissionSummary, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.omittedCount == 0 {
+	if c.omissions.Count == 0 {
 		return SourceOmissionSummary{}, false
 	}
 	return SourceOmissionSummary{
-		Count:   c.omittedCount,
-		Samples: slices.Clone(c.omittedSamples),
+		Count:        c.omissions.Count,
+		ReasonCounts: maps.Clone(c.omissions.ReasonCounts),
+		Issues:       slices.Clone(c.omissions.Issues),
 	}, true
 }

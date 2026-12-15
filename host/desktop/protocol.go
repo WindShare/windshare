@@ -7,6 +7,7 @@ import (
 
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/host/desktop/internal/omissions"
 )
 
 const ProtocolVersion = 1
@@ -245,17 +246,8 @@ type Failure struct {
 	ConfigFailure      *ConfigFailure             `json:"config_failure,omitempty"`
 }
 
-type SourceOmission struct {
-	Name       string `json:"name"`
-	ParentHint string `json:"parent_hint,omitempty"`
-	Reason     string `json:"reason"`
-	Detail     string `json:"detail,omitempty"`
-}
-
-type SourceOmissions struct {
-	Count   uint64           `json:"count"`
-	Samples []SourceOmission `json:"samples,omitempty"`
-}
+type SourceOmission = omissions.Example
+type SourceOmissions = omissions.Summary
 
 type ShareState string
 

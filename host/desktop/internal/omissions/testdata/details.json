@@ -1,0 +1,13 @@
+{
+  "count": 11,
+  "reason_counts": {"access_denied": 2, "path_too_long": 1, "name_collision": 4, "cloud_placeholder": 4},
+  "remaining_count": 2,
+  "examples": [
+    {"name": "contracts", "reason": "access_denied"},
+    {"name": "finance", "reason": "access_denied"},
+    {"name": "report.pdf", "parent_hint": "docs/…/2026/May", "reason": "path_too_long"},
+    {"name": "ABC", "reason": "name_collision", "conflicting_names": ["ABc", "Abc"], "member_count": 4, "conflict_kind": "case_fold"},
+    {"name": "remote-a", "reason": "cloud_placeholder"},
+    {"name": "remote-b", "reason": "cloud_placeholder"}
+  ]
+}

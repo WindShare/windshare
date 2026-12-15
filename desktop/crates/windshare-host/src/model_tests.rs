@@ -527,7 +527,7 @@ fn in_flight_setup_id_respects_operation_ownership() {
 }
 
 #[test]
-fn structured_share_failure_and_omissions_wire_contract_deserializes() {
+fn structured_share_failure_wire_contract_deserializes() {
     let failed: Share = serde_json::from_value(serde_json::json!({
         "operation_id": "cloud-op",
         "state": "finished",
@@ -568,25 +568,6 @@ fn structured_share_failure_and_omissions_wire_contract_deserializes() {
     let future_reason: SourceInvalidName =
         serde_json::from_value(serde_json::json!({ "reason": "future_policy_rule" })).unwrap();
     assert_eq!(future_reason, SourceInvalidName::Unknown);
-
-    let sharing_with_omissions: Share = serde_json::from_value(serde_json::json!({
-        "operation_id": "mixed-op",
-        "state": "sharing",
-        "task_id": "engine:1",
-        "url": "https://ws.example/id#key",
-        "omissions": {
-            "count": 2,
-            "samples": [
-                { "name": "remote.docx", "reason": "cloud_placeholder" }
-            ]
-        }
-    }))
-    .unwrap();
-    let omissions = sharing_with_omissions.omissions.unwrap();
-    assert_eq!(omissions.count, 2);
-    assert_eq!(omissions.samples.len(), 1);
-    assert_eq!(omissions.samples[0].name, "remote.docx");
-    assert_eq!(omissions.samples[0].reason, "cloud_placeholder");
 
     let blocked_config: Share = serde_json::from_value(serde_json::json!({
         "operation_id": "config-op",

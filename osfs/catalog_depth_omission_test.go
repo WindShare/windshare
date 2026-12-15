@@ -56,8 +56,13 @@ func TestCatalogOmitsChildrenWhosePublicPathExceedsTheDepthLimit(t *testing.T) {
 	if len(children.items) != 0 || result.OmittedCount != 2 || len(omissions.Samples) != 2 {
 		t.Fatalf("children=%d omitted=%d samples=%v", len(children.items), result.OmittedCount, omissions.Samples)
 	}
+	parents := omissions.Parents
+	if parents.Depth() != catalog.MaxPathDepth || parents.Ancestor(parents.Depth()-1) != filepath.Base(root) ||
+		parents.Ancestor(0) != "d" || parents.Ancestor(1) != "d" {
+		t.Fatalf("unexpected directory context: %+v", parents)
+	}
 	for _, sample := range omissions.Samples {
-		if sample.Reason != catalog.SourceOmissionPathTooDeep || sample.ParentHint != filepath.Base(root)+"/…/d/d" {
+		if sample.Reason != catalog.SourceOmissionPathTooDeep {
 			t.Fatalf("omitted child = %+v", sample)
 		}
 	}
@@ -126,7 +131,8 @@ func TestNativePathOverflowKeepsRepresentableSibling(t *testing.T) {
 		}
 	}
 	source, selected := selectedDirectorySource(t, root, 41)
-	source.omissions = catalog.SourceOmissionObserverFunc(func(catalog.SourceOmissions) {})
+	var report catalog.SourceOmissions
+	source.omissions = catalog.SourceOmissionObserverFunc(func(summary catalog.SourceOmissions) { report = summary })
 	handle, err := os.Open(root)
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +147,9 @@ func TestNativePathOverflowKeepsRepresentableSibling(t *testing.T) {
 	if len(children.items) != 1 || children.items[0].Name != good || len(children.items[0].SourceReference.Bytes()) != catalog.MaxSourceReferenceBytes {
 		t.Fatal("sibling at the native byte limit was not admitted intact")
 	}
-	if result.count != 1 || len(result.samples) != 1 || result.samples[0].Name != long || result.samples[0].Reason != catalog.SourceOmissionNativePathTooLong {
-		t.Fatalf("omissions = %+v", result)
+	source.newScanOmissionReporter(request, locator, root, result).ReportScanOmissions(0, nil)
+	if report.Count != 1 || report.ReasonCounts[catalog.SourceOmissionNativePathTooLong] != 1 ||
+		len(report.Samples) != 1 || report.Samples[0].Name != long || report.Samples[0].Reason != catalog.SourceOmissionNativePathTooLong {
+		t.Fatalf("omissions = %+v", report)
 	}
 }

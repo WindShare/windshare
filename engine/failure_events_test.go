@@ -552,10 +552,14 @@ func TestCloudPlaceholderFailurePreservesPathAndOmissionRecordRedactsNames(t *te
 
 	event := SourceOmissions{Summary: catalog.SourceOmissions{
 		DirectoryPath: `C:\Users\alice\OneDrive\Private`,
-		Count:         2,
+		Count:         23,
+		ReasonCounts: catalog.SourceOmissionCounts{
+			catalog.SourceOmissionCloudPlaceholder: 3,
+			catalog.SourceOmissionNameCollision:    20,
+		},
 		Samples: []catalog.SourceOmission{
 			{Name: "secret-cloud.docx", Reason: catalog.SourceOmissionCloudPlaceholder},
-			{Name: "Report.txt", Reason: catalog.SourceOmissionNameCollision, Detail: `collides with sibling "report.txt"`},
+			catalog.NewSiblingCollisionOmission("Report.txt", "report.txt"),
 		},
 	}}
 	record := event.DiagnosticRecord()
@@ -563,8 +567,11 @@ func TestCloudPlaceholderFailurePreservesPathAndOmissionRecordRedactsNames(t *te
 		t.Fatalf("unexpected record: %+v", record)
 	}
 	payload := record.Payload()
-	if payload.Get("count").Uint() != 2 {
-		t.Fatalf("count = %v", payload.Get("count"))
+	counts := payload.Get("reason_counts").Elements()
+	if payload.Get("count").Uint() != 23 || len(counts) != 2 ||
+		counts[0].Get("reason").Text() != string(catalog.SourceOmissionCloudPlaceholder) || counts[0].Get("count").Uint() != 3 ||
+		counts[1].Get("reason").Text() != string(catalog.SourceOmissionNameCollision) || counts[1].Get("count").Uint() != 20 {
+		t.Fatalf("support log lost unsampled omissions: %v", payload)
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -574,11 +581,6 @@ func TestCloudPlaceholderFailurePreservesPathAndOmissionRecordRedactsNames(t *te
 	for _, secret := range []string{"secret-cloud.docx", "Report.txt", "report.txt", "Private", "collides"} {
 		if strings.Contains(body, secret) {
 			t.Fatalf("default diagnostic record leaked %q: %s", secret, body)
-		}
-	}
-	for _, want := range []string{`"cloud_placeholder"`, `"name_collision"`} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("diagnostic record missing reason %s: %s", want, body)
 		}
 	}
 }

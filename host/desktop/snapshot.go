@@ -9,6 +9,7 @@ import (
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/host/desktop/internal/omissions"
 )
 
 const publicationFailedCode = "publication_failed"
@@ -195,21 +196,7 @@ func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapsho
 			Terminal:  state.RelayAvailability.Terminal,
 		}
 	}
-	if state.SourceOmissions != nil && state.SourceOmissions.Count > 0 {
-		samples := make([]SourceOmission, 0, len(state.SourceOmissions.Samples))
-		for _, sample := range state.SourceOmissions.Samples {
-			samples = append(samples, SourceOmission{
-				Name:       sample.Name,
-				ParentHint: sample.ParentHint,
-				Reason:     string(sample.Reason),
-				Detail:     sample.Detail,
-			})
-		}
-		view.Omissions = &SourceOmissions{
-			Count:   state.SourceOmissions.Count,
-			Samples: samples,
-		}
-	}
+	view.Omissions = omissions.Project(state.SourceOmissions)
 	if state.Result != nil {
 		projectTaskCompletion(view, current, state, state.Result)
 	}
