@@ -16,7 +16,9 @@ test('sparse shortcut IDs match the Windows package family and manifest applicat
   }), 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App');
 });
 
-const signed = { signingThumbprint: '0123456789ABCDEF', publisher: 'CN=Official Publisher' };
+const signed = {
+  signingThumbprint: 'ab'.repeat(20), publisher: 'CN=Official Publisher', timestampUrl: 'https://tsa.example.com/',
+};
 const sparse = { registrationMode: 'sparse-msix' };
 const official = { channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2' };
 
@@ -38,7 +40,9 @@ test('development and release installations have distinct identities', async () 
   assert.equal(release.payloadKind, 'msix');
   assert.equal(classicRelease.payloadKind, 'classic');
   assert.equal(classicRelease.publisher, null);
-  assert.equal('signingThumbprint' in release, false);
+  assert.equal('signing' in release, false);
+  assert.ok(!JSON.stringify(release).includes(signed.signingThumbprint));
+  assert.ok(!JSON.stringify(release).includes(signed.timestampUrl));
   for (const key of ['name', 'clsid', 'publisher', 'verbKey', 'innoAppId']) {
     assert.notEqual(development[key], release[key], key);
   }
@@ -114,9 +118,11 @@ test('the filename follows the validated channel, tag, profile and payload archi
 
 test('signing is optional for Classic and required for release Sparse packages', () => {
   for (const options of [{}, official]) {
-    const plan = resolveWindowsPackagingPlan({ ...options, signingThumbprint: signed.signingThumbprint });
+    const plan = resolveWindowsPackagingPlan({
+      ...options, signingThumbprint: signed.signingThumbprint, timestampUrl: signed.timestampUrl,
+    });
     assert.equal(plan.payloadKind, 'classic');
-    assert.equal(plan.signingThumbprint, signed.signingThumbprint);
+    assert.deepEqual(plan.signing, { thumbprint: signed.signingThumbprint, timestampUrl: signed.timestampUrl });
   }
   assert.throws(() => resolveWindowsPackagingPlan({ ...official, profile: 'invalid' }), /profile/u);
   assert.throws(() => resolveWindowsPackagingPlan({ ...official, registrationMode: 'unknown' }), /registration mode/u);
@@ -127,12 +133,12 @@ test('signing is optional for Classic and required for release Sparse packages',
     [{ channel: 'release', profile: 'debug', registrationMode: 'classic', releaseVersion: 'v0.3.2' }, /requires the "release" profile/u],
     [{ channel: 'release', releaseVersion: 'v0.3.2' }, /explicit WINDSHARE_WINDOWS_REGISTRATION_MODE/u],
     [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2' }, /requires both/u],
-    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', signingThumbprint: 'ABCDEF1234' }, /requires both/u],
+    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', signingThumbprint: signed.signingThumbprint }, /requires both/u],
     [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', publisher: 'CN=WindShare' }, /requires both/u],
-    [{ channel: 'development', registrationMode: 'sparse-msix', signingThumbprint: 'ABCDEF1234' }, /requires both/u],
+    [{ channel: 'development', registrationMode: 'sparse-msix', signingThumbprint: signed.signingThumbprint }, /requires both/u],
     [{ channel: 'development', registrationMode: 'sparse-msix', publisher: 'CN=WindShare Dev' }, /requires both/u],
     [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', publisher: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
-    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', signingThumbprint: 'ABCDEF1234', publisher: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
+    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', signingThumbprint: signed.signingThumbprint, publisher: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
     [{ channel: 'development', registrationMode: 'classic', publisher: 'CN=WindShare Dev' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
     [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', packageVersion: '9.9.9.0' }, /Conflicting/u],
   ]) {

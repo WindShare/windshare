@@ -265,11 +265,11 @@ func TestImportSurfacesSpecificValidationAndDestinationDiagnostics(t *testing.T)
 
 func TestImportParsePreservesFrontendValidationCause(t *testing.T) {
 	for _, raw := range []string{"", "https://front.example/app\u00a0", "https://front.example/app\u0085", "wss://front.example"} {
-		if _, err := parse([]string{"import", "-", "--front-url", raw}); !errors.Is(err, relayconfig.ErrFrontURL) {
-			t.Fatalf("parse lost frontend validation cause for %q: err=%v", raw, err)
+		if _, err := parseImport([]string{"-", "--front-url", raw}); !errors.Is(err, relayconfig.ErrFrontURL) {
+			t.Fatalf("parseImport lost frontend validation cause for %q: err=%v", raw, err)
 		}
 	}
-	if _, err := parse([]string{"import", "-"}); err != nil {
+	if _, err := parseImport([]string{"-"}); err != nil {
 		t.Fatalf("omitted frontend override was rejected: err=%v", err)
 	}
 }
@@ -358,11 +358,11 @@ func assertImportTrace(t *testing.T, output string, want []string) {
 
 func TestImportParseKeepsTerminatorAndInterleavedSemantics(t *testing.T) {
 	for _, args := range [][]string{
-		{"import", "--front-url", "--", "relay.json", "-v"},
-		{"import", "--front-url=--", "relay.json", "-v"},
+		{"--front-url", "--", "relay.json", "-v"},
+		{"--front-url=--", "relay.json", "-v"},
 	} {
-		if _, err := parse(args); !errors.Is(err, relayconfig.ErrFrontURL) {
-			t.Fatalf("parse(%q) = err=%v, want frontend URL error", args[1:], err)
+		if _, err := parseImport(args); !errors.Is(err, relayconfig.ErrFrontURL) {
+			t.Fatalf("parseImport(%q) = err=%v, want frontend URL error", args, err)
 		}
 	}
 	for _, tc := range []struct {
@@ -371,23 +371,23 @@ func TestImportParseKeepsTerminatorAndInterleavedSemantics(t *testing.T) {
 		verbose  bool
 		frontURL string
 	}{
-		{[]string{"import", "relay.json"}, "relay.json", false, ""},
-		{[]string{"import", "relay.json", "--verbose"}, "relay.json", true, ""},
-		{[]string{"import", "-v", "--", "-profile.json"}, "-profile.json", true, ""},
-		{[]string{"import", "--front-url", "https://front.example", "relay.json"}, "relay.json", false, "https://front.example"},
-		{[]string{"import", "--", "-"}, "-", false, ""},
-		{[]string{"import", "--", "--verbose"}, "--verbose", false, ""},
+		{[]string{"relay.json"}, "relay.json", false, ""},
+		{[]string{"relay.json", "--verbose"}, "relay.json", true, ""},
+		{[]string{"-v", "--", "-profile.json"}, "-profile.json", true, ""},
+		{[]string{"--front-url", "https://front.example", "relay.json"}, "relay.json", false, "https://front.example"},
+		{[]string{"--", "-"}, "-", false, ""},
+		{[]string{"--", "--verbose"}, "--verbose", false, ""},
 	} {
-		request, err := parse(tc.args)
+		request, err := parseImport(tc.args)
 		if err != nil || request.source != tc.source || request.verbose != tc.verbose || request.frontURL != tc.frontURL {
-			t.Fatalf("parse(%q) = %+v err=%v", tc.args[1:], request, err)
+			t.Fatalf("parseImport(%q) = %+v err=%v", tc.args, request, err)
 		}
 	}
-	if _, err := parse([]string{"import", "--", "relay.json", "--verbose"}); err == nil {
-		t.Fatal("parse accepted extra arguments after --")
+	if _, err := parseImport([]string{"--", "relay.json", "--verbose"}); err == nil {
+		t.Fatal("parseImport accepted extra arguments after --")
 	}
-	if _, err := parse([]string{"import", "--help"}); !errors.Is(err, command.ErrHelp) {
-		t.Fatalf("parse(import --help) = err=%v, want ErrHelp", err)
+	if _, err := parseImport([]string{"--help"}); !errors.Is(err, command.ErrHelp) {
+		t.Fatalf("parseImport(--help) = err=%v, want ErrHelp", err)
 	}
 }
 

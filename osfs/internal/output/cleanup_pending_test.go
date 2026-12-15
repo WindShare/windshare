@@ -17,6 +17,7 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func TestCleanupPendingLifecycleListedWithoutRegistryUnknownAndBlocksReopen(t *testing.T) {
@@ -27,11 +28,11 @@ func TestCleanupPendingLifecycleListedWithoutRegistryUnknownAndBlocksReopen(t *t
 	opIDA := intentA.OperationID()
 	opIDB := intentB.OperationID()
 
-	rootDir, _, err := OpenContainer(root, false)
+	rootDir, err := containerfs.OpenExistingContainer(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrlDir, err := openChildDir(rootDir, ControlDirName)
+	ctrlDir, err := containerfs.OpenChildDir(rootDir, ControlDirName)
 	if err != nil {
 		_ = rootDir.Close()
 		t.Fatal(err)
@@ -85,7 +86,7 @@ func TestCleanupPendingLifecycleListedWithoutRegistryUnknownAndBlocksReopen(t *t
 				t.Fatal(err)
 			}
 			defer auth.Close()
-			if err := auth.BindDestination(ctx); err != nil {
+			if err := auth.PrepareDestination(ctx); err != nil {
 				t.Fatal(err)
 			}
 			lookup, err := auth.SelectOperation(ctx, selA, tc.selector)
@@ -213,7 +214,7 @@ func TestEmptyOperationDirListedAsCleanupPendingAndStaysRetryable(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer authByID.Close()
-	if err := authByID.BindDestination(ctx); err != nil {
+	if err := authByID.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookupByID, err := authByID.SelectOperation(ctx, selA, byID)
@@ -232,7 +233,7 @@ func TestEmptyOperationDirListedAsCleanupPendingAndStaysRetryable(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer authAuto.Close()
-	if err := authAuto.BindDestination(ctx); err != nil {
+	if err := authAuto.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookupAuto, err := authAuto.SelectOperation(ctx, selA, receivecontract.AutomaticOperation())
@@ -298,13 +299,13 @@ func TestSettleCreateRecheckLookupLockedTranslatesClaimAndReopenOutcomes(t *test
 			t.Fatal(err)
 		}
 		defer auth.Close()
-		if err := auth.BindDestination(ctx); err != nil {
+		if err := auth.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		auth.admission = &pendingAdmission{selection: sel}
 		auth.stage = stageLookupHeld
 
-		ctrlDir, err := openChildDir(auth.root, ControlDirName)
+		ctrlDir, err := containerfs.OpenChildDir(auth.root, ControlDirName)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -436,7 +437,7 @@ func TestCreateOperationRecheckSurfacesAttentionErrorForCleanupPending(t *testin
 		t.Fatal(err)
 	}
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -447,11 +448,11 @@ func TestCreateOperationRecheckSurfacesAttentionErrorForCleanupPending(t *testin
 	// Another instance creates a matching operation and leaves it cleanup-pending
 	// before auth enters CreateOperation's automatic uniqueness re-check.
 	_, intent, fileID := createPausedSingleFileOp(t, root, 0xa3)
-	rootDir, _, err := OpenContainer(root, false)
+	rootDir, err := containerfs.OpenExistingContainer(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrlDir, err := openChildDir(rootDir, ControlDirName)
+	ctrlDir, err := containerfs.OpenChildDir(rootDir, ControlDirName)
 	if err != nil {
 		_ = rootDir.Close()
 		t.Fatal(err)
@@ -564,7 +565,7 @@ func TestRetireControlDirEarlyFailuresRecordCleanupPendingBeforeRelease(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := reopen.BindDestination(ctx); err != nil {
+			if err := reopen.PrepareDestination(ctx); err != nil {
 				_ = reopen.Close()
 				t.Fatal(err)
 			}
@@ -594,8 +595,8 @@ func TestRetireControlDirEarlyFailuresRecordCleanupPendingBeforeRelease(t *testi
 			auth.root,
 			op.opDirName,
 			op.retirementHooks(),
-			func(*Dir) (*DirLock, error) { return nil, lockErr },
-			openChildDir,
+			func(*containerfs.Dir) (*containerfs.DirLock, error) { return nil, lockErr },
+			containerfs.OpenChildDir,
 		)
 		if retired || !errors.Is(err, lockErr) {
 			t.Fatalf("retireControlDirWith(dirLock fail) = (retired=%t, err=%v), want (false, %v)", retired, err, lockErr)
@@ -619,8 +620,8 @@ func TestRetireControlDirEarlyFailuresRecordCleanupPendingBeforeRelease(t *testi
 			auth.root,
 			op.opDirName,
 			op.retirementHooks(),
-			acquireDirLock,
-			func(*Dir, string) (*Dir, error) { return nil, openErr },
+			containerfs.AcquireDirLock,
+			func(*containerfs.Dir, string) (*containerfs.Dir, error) { return nil, openErr },
 		)
 		if retired || !errors.Is(err, openErr) {
 			t.Fatalf("retireControlDirWith(openCtrl fail) = (retired=%t, err=%v), want (false, %v)", retired, err, openErr)
@@ -663,7 +664,7 @@ func TestRetireControlDirEarlyFailuresRecordCleanupPendingBeforeRelease(t *testi
 			t.Fatal(err)
 		}
 		defer auth.Close()
-		if err := auth.BindDestination(ctx); err != nil {
+		if err := auth.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		sel := testSelectionSpec(t, 0xab)
@@ -694,8 +695,8 @@ func TestRetireControlDirEarlyFailuresRecordCleanupPendingBeforeRelease(t *testi
 			auth.root,
 			op.opDirName,
 			op.retirementHooks(),
-			acquireDirLock,
-			func(*Dir, string) (*Dir, error) { return nil, openErr },
+			containerfs.AcquireDirLock,
+			func(*containerfs.Dir, string) (*containerfs.Dir, error) { return nil, openErr },
 		)
 		if retired || !errors.Is(retireErr, openErr) {
 			t.Fatalf("retireControlDirWith = (retired=%t, err=%v), want (false, %v)", retired, retireErr, openErr)

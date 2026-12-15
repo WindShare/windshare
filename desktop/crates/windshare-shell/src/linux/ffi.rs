@@ -13,6 +13,7 @@ pub type GType = usize;
 pub type GTypeFlags = c_uint;
 pub type GConnectFlags = c_uint;
 pub type GPid = c_int;
+pub type GBoolean = c_int;
 pub type GChildWatchFunc = unsafe extern "C" fn(GPid, c_int, *mut c_void);
 
 #[repr(C)]
@@ -133,6 +134,7 @@ pub struct GObjectSymbols {
     pub list_append: unsafe extern "C" fn(*mut GList, *mut c_void) -> *mut GList,
     pub free: unsafe extern "C" fn(*mut c_void),
     pub object_unref: unsafe extern "C" fn(*mut c_void),
+    pub file_is_native: unsafe extern "C" fn(*mut GFile) -> GBoolean,
     pub file_get_path: unsafe extern "C" fn(*mut GFile) -> *mut c_char,
     pub filename_from_uri:
         Option<unsafe extern "C" fn(*const c_char, *mut *mut c_char, *mut c_void) -> *mut c_char>,
@@ -165,15 +167,15 @@ pub struct GtkLaunchSymbols {
 }
 
 pub struct ChildWatchSymbols {
-    pub child_watch_add: Option<unsafe extern "C" fn(GPid, GChildWatchFunc, *mut c_void) -> c_uint>,
-    pub source_remove: Option<unsafe extern "C" fn(c_uint) -> c_int>,
+    pub child_watch_add: unsafe extern "C" fn(GPid, GChildWatchFunc, *mut c_void) -> c_uint,
+    pub source_remove: unsafe extern "C" fn(c_uint) -> GBoolean,
 }
 
 pub struct Symbols {
     pub gobject: GObjectSymbols,
     pub nautilus: NautilusSymbols,
     pub launch: GtkLaunchSymbols,
-    pub watch: ChildWatchSymbols,
+    pub watch: Option<ChildWatchSymbols>,
 }
 
 // SAFETY: Every field is a plain C function pointer resolved from process-global shared libraries.
@@ -246,6 +248,10 @@ fn resolve_gobject_symbols() -> Option<GObjectSymbols> {
         )?,
         free: load_sym!(c"g_free", unsafe extern "C" fn(*mut c_void))?,
         object_unref: load_sym!(c"g_object_unref", unsafe extern "C" fn(*mut c_void))?,
+        file_is_native: load_sym!(
+            c"g_file_is_native",
+            unsafe extern "C" fn(*mut GFile) -> GBoolean
+        )?,
         file_get_path: load_sym!(
             c"g_file_get_path",
             unsafe extern "C" fn(*mut GFile) -> *mut c_char
@@ -316,14 +322,15 @@ fn resolve_launch_symbols() -> GtkLaunchSymbols {
     }
 }
 
-fn resolve_child_watch_symbols() -> ChildWatchSymbols {
-    ChildWatchSymbols {
+fn resolve_child_watch_symbols() -> Option<ChildWatchSymbols> {
+    // A callback into the extension is only safe if shutdown can detach it.
+    Some(ChildWatchSymbols {
         child_watch_add: load_sym!(
             c"g_child_watch_add",
             unsafe extern "C" fn(GPid, GChildWatchFunc, *mut c_void) -> c_uint
-        ),
-        source_remove: load_sym!(c"g_source_remove", unsafe extern "C" fn(c_uint) -> c_int),
-    }
+        )?,
+        source_remove: load_sym!(c"g_source_remove", unsafe extern "C" fn(c_uint) -> GBoolean)?,
+    })
 }
 
 fn dlsym_raw(name: &CStr) -> *mut c_void {

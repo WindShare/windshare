@@ -24,7 +24,6 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
-	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
 const (
@@ -52,6 +51,12 @@ const (
 	// synthetic placeholder that does not match real connectex errors.
 	winErrConnRefused syscall.Errno = 10061
 )
+
+// ErrDiscoveryQuery identifies a discovery address carrying query parameters.
+// Saved relay profiles allow routing queries (except reserved share_id), so
+// rejecting queries during discovery belongs to relaysetup rather than
+// relayconfig's saved-configuration ErrRelayURL diagnostic contract.
+var ErrDiscoveryQuery = errors.New("relay discovery does not accept query parameters; use the relay base URL")
 
 // transportError preserves local network/TLS/body I/O causes for logs and
 // callers while presenting a concise, prefix-free message.
@@ -419,35 +424,37 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	return result, nil
 }
 
-// discoveryBaseURL validates the raw address after ws(s) scheme normalization
-// so spaces, BOMs, or backslashes cannot be masked by url.URL.String() escaping.
+// discoveryBaseURL validates address as a relay discovery base URL and returns
+// its canonical HTTP(S) origin ("http(s)://<host[:port]>") for
+// /.well-known/windshare requests.
+// Base-URL validation runs before checking "?" so broken bases (such as empty
+// or out-of-range ports or numeric hosts) keep their base diagnostic, while a
+// valid base with any query suffix reports ErrDiscoveryQuery directly.
 func discoveryBaseURL(address string) (*url.URL, error) {
-	normalized := normalizeDiscoveryScheme(address)
-	parsed, err := url.Parse(normalized)
+	base, _, hasQuery := strings.Cut(address, "?")
+	endpoint, err := relayconfig.NormalizeRelayURL(base)
 	if err != nil {
-		return nil, errors.New("invalid relay URL")
+		return nil, err
 	}
-	if relayconfig.ValidateFrontURL(normalized) != nil {
-		return nil, errors.New("relay discovery requires an HTTP(S) base URL")
+	if hasQuery {
+		return nil, ErrDiscoveryQuery
 	}
+	parsed, err := url.Parse(endpoint.IdentityURL)
+	if err != nil {
+		return nil, err
+	}
+	if parsed.Scheme == "wss" {
+		parsed.Scheme = "https"
+	} else {
+		parsed.Scheme = "http"
+	}
+	parsed.Path, parsed.RawPath = "", ""
 	return parsed, nil
 }
 
-func normalizeDiscoveryScheme(raw string) string {
-	switch {
-	case len(raw) >= len("wss://") && strings.EqualFold(raw[:len("wss://")], "wss://"):
-		return "https://" + raw[len("wss://"):]
-	case len(raw) >= len("ws://") && strings.EqualFold(raw[:len("ws://")], "ws://"):
-		return "http://" + raw[len("ws://"):]
-	default:
-		return raw
-	}
-}
-
 // validAdvertisedRelayURL enforces the same base-URL contract as discover() in
-// addition to relay endpoint normalization and display-character safety, so
-// echoing a remote relay_url never injects free-form text or suggests an
-// address that discovery itself rejects.
+// addition to display-character safety, so echoing a remote relay_url never
+// injects free-form text or suggests an address that discovery itself rejects.
 func validAdvertisedRelayURL(advertised string) bool {
 	if advertised == "" || len(advertised) > maximumAdvertisedRelayURLBytes || !utf8.ValidString(advertised) {
 		return false
@@ -455,10 +462,7 @@ func validAdvertisedRelayURL(advertised string) bool {
 	if strings.ContainsFunc(advertised, isUnsafeAdvertisedURLRune) {
 		return false
 	}
-	if _, err := discoveryBaseURL(advertised); err != nil {
-		return false
-	}
-	_, err := v2.NormalizeRelayEndpoint(advertised)
+	_, err := discoveryBaseURL(advertised)
 	return err == nil
 }
 
@@ -476,8 +480,8 @@ func isUnsafeAdvertisedURLRune(value rune) bool {
 }
 
 func sameRelay(left, right string) bool {
-	a, errA := v2.NormalizeRelayEndpoint(left)
-	b, errB := v2.NormalizeRelayEndpoint(right)
+	a, errA := networkendpoint.NormalizeRelay(left)
+	b, errB := networkendpoint.NormalizeRelay(right)
 	return errA == nil && errB == nil && a.DialURL == b.DialURL
 }
 func secureEndpoint(address string) bool {

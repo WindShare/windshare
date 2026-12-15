@@ -26,6 +26,7 @@ libc = "0.2"
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tracing.workspace = true
 uuid = "1"
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [

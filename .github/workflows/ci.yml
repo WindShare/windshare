@@ -314,37 +314,89 @@ jobs:
         run: rustup run stable cargo test -p windshare-relay-native --locked
 
   desktop-linux:
-    name: Desktop integration (ubuntu-latest)
+    name: Rust desktop (ubuntu-latest)
     if: *ci-run
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install stable Rust and Clippy
-        run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install stable Rust and desktop validation components
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop -> target
           cache-bin: false
           cmd-format: rustup run stable {0}
-      - name: Lint Linux activation and Nautilus integration
-        working-directory: desktop
-        run: rustup run stable cargo clippy -p windshare-activation -p windshare-shell --all-targets --all-features --locked -- -D warnings
-      - name: Test Linux activation and Nautilus integration
-        working-directory: desktop
-        run: rustup run stable cargo test -p windshare-activation -p windshare-shell --all-features --locked
-      - uses: actions/setup-node@v7
+          key: ${{ hashFiles('scripts/ci/linux/desktop/build.Dockerfile') }}
+      - name: Restore Linux desktop baseline Docker image
+        id: linux-desktop-image-cache
+        uses: actions/cache/restore@v6
         with:
-          node-version: 24
-      - name: Test Linux packaging and installer lifecycle
+          path: ${{ runner.temp }}/linux-desktop-build-image.tar
+          key: linux-desktop-build-image-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/linux/desktop/build.Dockerfile') }}
+      - name: Load or build Linux desktop baseline Docker image
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/linux-desktop-build-image.tar
+          CACHE_HIT: ${{ steps.linux-desktop-image-cache.outputs.cache-hit }}
         run: |
-          # Local tests skip Debian and Thunar checks when these tools are unavailable.
-          dpkg-deb --version
-          dpkg-query --version
-          python3 --version
-          node --test "desktop/*.test.mjs" "desktop/install/linux/*.test.mjs"
+          set -euo pipefail
+          source scripts/ci/linux/desktop/image.sh
+          dockerfile=scripts/ci/linux/desktop/build.Dockerfile
+          image_tag="$(linux_desktop_build_image_tag amd64 "$dockerfile")"
+          if [[ -f "$IMAGE_TAR" ]]; then
+            if ! docker load -i "$IMAGE_TAR"; then
+              printf 'event=linux_desktop_build_image_cache_corrupt action=rebuild\n' >&2
+            fi
+            rm -f -- "$IMAGE_TAR"
+          fi
+          ensure_linux_desktop_build_image "$image_tag" amd64 "$dockerfile"
+          if [[ "$CACHE_HIT" != "true" ]]; then
+            docker save -o "$IMAGE_TAR" "$image_tag"
+          fi
+      # Save immediately after a cold build so the baseline image stays cached even if a later check fails.
+      - name: Save Linux desktop baseline Docker image
+        if: steps.linux-desktop-image-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/linux-desktop-build-image.tar
+          key: ${{ steps.linux-desktop-image-cache.outputs.cache-primary-key }}
+      - name: Remove temporary Linux desktop baseline Docker image archive
+        if: always() && steps.linux-desktop-image-cache.outcome == 'success' && steps.linux-desktop-image-cache.outputs.cache-hit != 'true'
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/linux-desktop-build-image.tar
+        run: rm -f -- "$IMAGE_TAR"
+      - name: Check desktop formatting, Clippy, tests, and native Linux build
+        run: bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check
+      - name: Package Linux development .deb and .tar.gz
+        env:
+          # Keep WINDSHARE_INSTALL_CHANNEL unset (matching make desktop-check) so Cargo reuses compiled artifacts.
+          WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-linux-amd64
+          CARGO_BUILD_JOBS: "2"
+        run: bash scripts/ci/linux/desktop/run-in-container.sh node desktop/package.mjs debug rustup run stable cargo
+      - name: Smoke-test packaged Linux desktop .deb and .tar.gz
+        run: >-
+          bash scripts/ci/linux/desktop/smoke-installer.sh
+          --assets-dir dist/desktop
+          --arch amd64
+          --channel development
+          --profile debug
+          --deb-images ubuntu:22.04
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windshare-desktop-linux
+          path: |
+            dist/desktop/*.deb
+            dist/desktop/*.tar.gz
+            dist/desktop/SHA256SUMS-desktop-linux-amd64
 
   desktop-windows:
     name: Rust desktop (windows-latest)
@@ -409,8 +461,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item Env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST -ErrorAction SilentlyContinue
 
-          # Merge both per-mode manifests into one artifact-wide SHA256SUMS file after the
-          # classic smoke test (which strictly expects a single-entry manifest) has completed.
+          # The downloaded development artifact carries both installers in one manifest.
           $classicManifest = Join-Path 'dist/desktop' 'SHA256SUMS-desktop-windows-amd64'
           $sparseManifest = Join-Path 'dist/desktop' 'SHA256SUMS-desktop-windows-amd64-sparse-msix'
           $combined = @(
@@ -459,6 +510,8 @@ jobs:
             if (-not $classicSig.SignerCertificate -or $classicSig.SignerCertificate.Thumbprint -ne $ciCert.Thumbprint -or $classicSig.Status -eq 'HashMismatch') {
               throw "Expected signed classic installer signed by $($ciCert.Thumbprint), got $($classicSig.Status) / $($classicSig.SignerCertificate.Thumbprint)"
             }
+            node scripts/ci/windows/desktop/signed-recovery.mjs $ciCert.Thumbprint
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item Env:WINDSHARE_DESKTOP_OUT, Env:WINDSHARE_PACKAGE_PUBLISHER, Env:WINDSHARE_SIGNING_THUMBPRINT -ErrorAction SilentlyContinue
             if ($ciCert) {
@@ -489,6 +542,30 @@ jobs:
             dist/desktop/*.exe
             dist/desktop/SHA256SUMS-desktop-windows-amd64
 
+  desktop-windows-sparse:
+    name: Windows Sparse installation and removal
+    if: github.event_name == 'workflow_dispatch'
+    needs: desktop-windows
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: windshare-desktop-windows
+          path: dist/desktop
+      - name: Exercise loose manifest registration on a fresh runner
+        shell: pwsh
+        run: |
+          # Only the disposable runner needs Developer Mode for the unsigned package.
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+          if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key | Out-Null }
+          New-ItemProperty -Path $key -Name AllowDevelopmentWithoutDevLicense -PropertyType DWord -Value 1 -Force | Out-Null
+          ./scripts/ci/windows/smoke-desktop-installer.ps1 `
+            -AssetsDir dist/desktop -Channel development -RegistrationMode sparse-msix -Profile debug -Arch amd64
+
   desktop-macos:
     name: Rust desktop (macos-15)
     if: *ci-run
@@ -516,12 +593,17 @@ jobs:
         run: make desktop-check
       - name: Package and verify macOS .app bundle
         run: node desktop/package.mjs debug
+      - name: Verify drag-and-drop installation from a macOS disk image
+        run: |
+          set -euo pipefail
+          node desktop/install/macos/dmg.mjs debug dist/desktop "$RUNNER_TEMP/desktop-dmg" unnotarized
+          bash scripts/ci/macos/smoke-dmg.sh "$RUNNER_TEMP/desktop-dmg" arm64 dev unnotarized
       - name: Verify extracted macOS archive, Launch Services contract, and installer lifecycle
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          archives=(dist/desktop/windshare-darwin-*-debug.tar.gz)
+          archives=(dist/desktop/windshare-desktop-dev-darwin-*-debug.tar.gz)
           test "${#archives[@]}" -eq 1
           archive="${archives[0]}"
           expected_sha="$(tr -d '[:space:]' < "${archive}.sha256")"
@@ -541,6 +623,11 @@ jobs:
           test -d "$app_bundle"
           test -x "$app_bundle/Contents/MacOS/windshare"
           test -f "$app_bundle/Contents/Frameworks/libwindshare_host.dylib"
+          licenses="$app_bundle/Contents/Resources/Licenses"
+          cmp LICENSE "$licenses/LICENSE"
+          cmp NOTICE "$licenses/NOTICE"
+          cmp third_party/pion/sctp/LICENSE "$licenses/THIRD_PARTY_LICENSES/pion-sctp-LICENSE"
+          cmp desktop/crates/windshare-ui/assets/fonts/OFL.txt "$licenses/THIRD_PARTY_LICENSES/manrope-OFL.txt"
           test ! -e "$app_bundle/Contents/PlugIns"
           plutil -lint -s "$app_bundle/Contents/Info.plist"
           codesign --verify --deep --strict --verbose=4 "$app_bundle"

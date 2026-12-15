@@ -12,8 +12,9 @@ import (
 )
 
 // FilesystemOutput adapts one caller-selected container to receive authority.
-// Destination binding happens after clients have initialized their
-// own presentation resources, and before any remote session is established.
+// PrepareDestination binds an existing container or preflights a missing one
+// read-only before any remote session is established, deferring directory
+// creation until an operation starts writing.
 type FilesystemOutput struct {
 	RootPath   string
 	CreateRoot bool
@@ -42,8 +43,8 @@ type outputAuthority struct {
 
 var _ output.Authority = (*outputAuthority)(nil)
 
-func (authority *outputAuthority) BindDestination(ctx context.Context) error {
-	return sealOutputError(authority.native.BindDestination(ctx))
+func (authority *outputAuthority) PrepareDestination(ctx context.Context) error {
+	return sealOutputError(authority.native.PrepareDestination(ctx))
 }
 
 func (authority *outputAuthority) SelectOperation(

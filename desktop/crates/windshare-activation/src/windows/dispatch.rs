@@ -3,6 +3,7 @@ use crate::{
     Activation, ActivationToken, DispatchAck, DispatchEnvelope, DispatchHandoff,
     ForegroundPresentation, OwnerLaunch,
     handoff::{self, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, SendError, wait_child_exit_until},
+    protocol::EncodedMessage,
     transport::{AcceptOutcome, Channel, Transport},
 };
 use anyhow::Context as _;
@@ -10,10 +11,10 @@ use std::{
     io,
     os::windows::process::CommandExt,
     path::Path,
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus},
     time::Instant,
 };
-use windows::Win32::Foundation::ERROR_TIMEOUT;
+use windows::Win32::Foundation::{ERROR_PROCESS_ABORTED, ERROR_TIMEOUT};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const HANDOFF_FAILED: &str =
@@ -116,28 +117,48 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
     let endpoint = uuid::Uuid::new_v4().to_string();
     let pipe =
         Pipe::listen(&scope.dispatch_pipe(&endpoint)?, &scope.sid).context(HANDOFF_FAILED)?;
-    let mut child = Command::new(executable)
+    let child = Command::new(executable)
         .args(["--dispatch", &endpoint])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(owner_launch_error)?;
-    let deadline = Instant::now() + RECEIPT_TIMEOUT;
-    let result = (|| -> Result<(), SendError> {
-        pipe.accept(deadline)
-            .map_err(|error| SendError::Transport(error.into()))?;
-        let client_pid = pipe.client_pid().map_err(SendError::Transport)?;
-        if client_pid != child.id() {
-            return Err(SendError::Transport(anyhow::anyhow!(
-                "Unexpected dispatcher process"
-            )));
+    handoff_to_child(&pipe, child, envelope)
+}
+
+#[derive(Debug)]
+struct EarlyDispatcherExit {
+    status: ExitStatus,
+}
+
+impl std::fmt::Display for EarlyDispatcherExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WindShare closed before receiving the selection. Try opening WindShare and sharing again.")
+    }
+}
+
+impl std::error::Error for EarlyDispatcherExit {}
+
+fn handoff_to_child(pipe: &Pipe, mut child: Child, envelope: EncodedMessage) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let deadline = started + RECEIPT_TIMEOUT;
+    let result = match pipe.accept_until_child_exit(&child, deadline) {
+        Ok(()) => send_to_dispatcher(pipe, &child, envelope, deadline),
+        Err(error)
+            if error.code() == ERROR_PROCESS_ABORTED.to_hresult()
+                && let Ok(Some(status)) = child.try_wait() =>
+        {
+            // Only this PID may receive the selection. Even a clean exit ends that opportunity.
+            let failure = EarlyDispatcherExit { status };
+            tracing::warn!(
+                event = "activation.dispatcher_exited_before_connect",
+                pid = child.id(),
+                exit_code = failure.status.code(),
+                elapsed_ms = started.elapsed().as_millis(),
+            );
+            return Err(failure.into());
         }
-        // The shell's user invocation passes foreground permission along the handoff.
-        // SAFETY: the verified PID belongs to our live dispatcher process.
-        let _ = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id())
-        };
-        handoff::send(&pipe, envelope, deadline)
-    })();
+        Err(error) => Err(SendError::Transport(error.into())),
+    };
     match result {
         Ok(()) => Ok(()),
         Err(SendError::Rejected(message)) => {
@@ -156,6 +177,25 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
             Err(error.context(HANDOFF_FAILED))
         }
     }
+}
+
+fn send_to_dispatcher(
+    pipe: &Pipe,
+    child: &Child,
+    envelope: EncodedMessage,
+    deadline: Instant,
+) -> Result<(), SendError> {
+    let client_pid = pipe.client_pid().map_err(SendError::Transport)?;
+    if client_pid != child.id() {
+        return Err(SendError::Transport(anyhow::anyhow!(
+            "Unexpected dispatcher process"
+        )));
+    }
+    // The shell's user invocation passes foreground permission along the handoff.
+    // SAFETY: the pipe client PID matches the process we launched.
+    let _ =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(client_pid) };
+    handoff::send(pipe, envelope, deadline)
 }
 
 /// Reports a startup failure before the desktop runtime can receive the handoff.
@@ -187,3 +227,7 @@ pub(super) fn receive_in_scope(scope: &Scope, endpoint: &str) -> anyhow::Result<
     drop(pipe);
     Ok(envelope)
 }
+
+#[cfg(test)]
+#[path = "dispatch_tests.rs"]
+mod tests;

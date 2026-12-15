@@ -1,23 +1,30 @@
-use super::{Loaded, ShareRelayObject, access, failure, io, recovery::Ready};
-use crate::{persistence, revocation::Retirement};
+use super::{HostResult, Loaded, ShareRelayObject, access, failure, io, recovery::Ready};
+use crate::{
+    persistence,
+    revocation::{Authorizations, Retirement},
+    runtime::Host,
+};
 use serde_json::json;
 use std::cell::Cell;
 use windshare_relay_console::text_id;
-use windshare_relay_core::access::{RegistrationDecision, RegistrationRequest};
+use windshare_relay_core::{
+    access::{Attribution, RegistrationDecision, RegistrationRequest},
+    share::Input,
+};
 use worker::{Method, Request, RequestInit, Result, WebSocket};
 
 const RETIREMENT_RETRY_MS: u64 = 5_000;
 
 #[derive(Default)]
 pub(super) struct Maintenance {
-    in_flight: Cell<usize>,
+    authorizations: Authorizations,
     retry_at: Cell<u64>,
 }
 
 impl Maintenance {
     const fn retirement(&self, ready: &Ready) -> Option<Retirement> {
         ready.image.revocation.retirement(
-            self.in_flight.get(),
+            &self.authorizations,
             ready.runtime.registration_credential(),
         )
     }
@@ -29,7 +36,31 @@ impl Maintenance {
 }
 
 impl ShareRelayObject {
-    pub(super) async fn registration_access(
+    pub(super) async fn register(
+        &self,
+        ws: &WebSocket,
+        request: RegistrationRequest,
+    ) -> HostResult<()> {
+        let _pending = self.registrations.authorizations.begin();
+        let decision = self.registration_access(ws, &request).await;
+        self.with_runtime(|runtime, host| {
+            let decision = match decision {
+                RegistrationDecision::Granted(Attribution::Credential { credential, .. })
+                    if host
+                        .database
+                        .get::<bool>(&format!("access-stop:{}", text_id(&credential)))?
+                        .unwrap_or(false) =>
+                {
+                    RegistrationDecision::Denied
+                }
+                decision => decision,
+            };
+            let authorization = request.resolve(decision, host.now());
+            runtime.event(host, Input::Register(authorization))
+        })
+    }
+
+    async fn registration_access(
         &self,
         ws: &WebSocket,
         request: &RegistrationRequest,
@@ -57,8 +88,6 @@ impl ShareRelayObject {
         let Some(digest) = digest else {
             return RegistrationDecision::Denied;
         };
-        let pending = &self.registrations.in_flight;
-        pending.set(pending.get() + 1);
         let resolve = async {
             let generation = self
                 .with_runtime(|_, host| {
@@ -91,10 +120,7 @@ impl ShareRelayObject {
                 serde_json::from_value(value["attribution"].clone()).map_err(failure)?;
             Ok::<_, worker::Error>(RegistrationDecision::Granted(attribution))
         };
-        let result = resolve.await;
-        // No await separates this decrement from the kernel consuming the decision.
-        pending.set(pending.get() - 1);
-        match result {
+        match resolve.await {
             Ok(access) => access,
             Err(error) => {
                 worker::console_log!(
@@ -133,8 +159,18 @@ impl ShareRelayObject {
             .retry_at
             .set(now.saturating_add(RETIREMENT_RETRY_MS));
         // Idle shares need no second wake after a successful retirement.
-        if kernel_deadline.is_some() {
-            self.schedule().await?;
+        if let Some(deadline) = kernel_deadline {
+            self.schedule().await.inspect_err(|error| {
+                worker::console_log!(
+                    "{}",
+                    json!({
+                        "platform": "cloudflare", "event": "registration_retirement_schedule_failed",
+                        "share_id": text_id(&share), "through": retirement.through,
+                        "kernel_deadline_ms": deadline.0, "retry_at": self.registrations.retry_at.get(),
+                        "reason": error.to_string(),
+                    })
+                );
+            })?;
         }
         let result = async {
             let body = access::RetireRegistrations {

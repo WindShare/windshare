@@ -23,7 +23,7 @@ func TestPortablePublicationCollisionRetainsDiscardAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := authority.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -88,7 +88,7 @@ func TestPortableResumePreflightCollisionRetainsDiscardAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := authority.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())

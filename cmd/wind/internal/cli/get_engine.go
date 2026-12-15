@@ -66,7 +66,11 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	a.reportReceiveRecovery(result.Value, report)
 	if result.Value.Job.IsZero() {
 		if hasFailure {
-			runtime.stageCommandFailure(code, failure, "", cleanupFailure, cleanupScope)
+			var detail string
+			if failure.Code == engine.FailureDeadline && engine.IsReceiveWaitExpired(primaryErr) {
+				detail = humanoutput.ReceiveWaitTimeoutMessage(result.Value.Recovery)
+			}
+			runtime.stageCommandFailure(code, failure, detail, cleanupFailure, cleanupScope)
 			return code
 		}
 		if cleanupFailure != nil {
@@ -436,7 +440,7 @@ func (a *App) reportMissingSelection(missing []string, selection receiveSelectio
 	if omitted := len(named) - maxReportedMissingSelections; omitted > 0 {
 		a.writeCompleteLine("  %d more omitted.", omitted)
 	}
-	a.writeCompleteLine("--only paths start with the shared file or folder name (<name>/...) and are case-sensitive.")
+	a.writeCompleteLine("%s and are case-sensitive.", selectionPathHint)
 }
 
 func receiveRecoveryChoices(pause engine.ReceivePause) (string, string) {

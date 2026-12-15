@@ -7,7 +7,6 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/relayprofile"
-	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
 var (
@@ -96,17 +95,28 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 	return candidates, nil
 }
 
-// validateRelayAddress normalizes a relay URL and rejects reserved share_id
-// query parameters under ErrRelayURL so single-address failures share one
-// taxonomy across SelectRelays, Config.Validate, ReplaceIdentity, SetEnabled,
-// and RemoveRelay.
-func validateRelayAddress(address string) (v2.RelayEndpoint, error) {
-	endpoint, err := v2.NormalizeRelayEndpoint(address)
+// NormalizeRelayURL validates address with the saved profile rules and returns
+// its canonical endpoint. Invalid addresses, invalid or empty ports, whitespace,
+// and reserved share_id parameters match ErrRelayURL.
+func NormalizeRelayURL(address string) (networkendpoint.Relay, error) {
+	return validateRelayAddress(address)
+}
+
+// ValidateRelayURL applies the saved profile rules without requiring a saved
+// relay. Invalid addresses, invalid or empty ports, whitespace, and reserved
+// share_id parameters match ErrRelayURL.
+func ValidateRelayURL(address string) error {
+	_, err := validateRelayAddress(address)
+	return err
+}
+
+func validateRelayAddress(address string) (networkendpoint.Relay, error) {
+	endpoint, err := networkendpoint.NormalizeRelay(address)
 	if err != nil {
-		return v2.RelayEndpoint{}, relayAddressError{cause: err}
+		return networkendpoint.Relay{}, relayAddressError{cause: err}
 	}
 	if err := (relayset.Candidate{PublicURL: address}).Validate(); errors.Is(err, ErrReservedRelayQuery) {
-		return v2.RelayEndpoint{}, relayAddressError{cause: ErrReservedRelayQuery}
+		return networkendpoint.Relay{}, relayAddressError{cause: ErrReservedRelayQuery}
 	}
 	return endpoint, nil
 }
@@ -143,15 +153,19 @@ type relayAddressError struct{ cause error }
 
 func (err relayAddressError) Error() string {
 	var detail string
-	switch {
-	case errors.Is(err.cause, v2.ErrRelayEndpointWhitespace):
-		detail = "contains whitespace or invisible spacing; remove it from the address"
-	case errors.Is(err.cause, ErrReservedRelayQuery):
-		detail = `cannot include reserved "` + v2.ShareRouteQuery + `" query parameter`
-	default:
-		if host, ok := errors.AsType[*networkendpoint.NumericHostError](err.cause); ok {
-			detail = fmt.Sprintf("host %q ends in a number; use a DNS name or a canonical IP address", host.Host)
-		} else {
+	if host, ok := errors.AsType[*networkendpoint.NumericHostError](err.cause); ok {
+		detail = fmt.Sprintf("host %q ends in a number; use a DNS name or a canonical IP address", host.Host)
+	} else {
+		switch {
+		case errors.Is(err.cause, networkendpoint.ErrWhitespace):
+			detail = urlWhitespaceDetail
+		case errors.Is(err.cause, networkendpoint.ErrEmptyPort):
+			detail = emptyPortDetail
+		case errors.Is(err.cause, networkendpoint.ErrInvalidPort):
+			detail = invalidPortDetail
+		case errors.Is(err.cause, ErrReservedRelayQuery):
+			detail = `cannot include reserved "` + networkendpoint.ShareRouteQuery + `" query parameter`
+		default:
 			detail = "not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"
 		}
 	}
@@ -163,8 +177,12 @@ func (err relayAddressError) structuredReason() (FailureReason, string) {
 		return ReasonRelayNumericHost, host.Host
 	}
 	switch {
-	case errors.Is(err.cause, v2.ErrRelayEndpointWhitespace):
+	case errors.Is(err.cause, networkendpoint.ErrWhitespace):
 		return ReasonRelayWhitespace, ""
+	case errors.Is(err.cause, networkendpoint.ErrEmptyPort):
+		return ReasonRelayEmptyPort, ""
+	case errors.Is(err.cause, networkendpoint.ErrInvalidPort):
+		return ReasonRelayInvalidPort, ""
 	case errors.Is(err.cause, ErrReservedRelayQuery):
 		return ReasonRelayReservedQuery, ""
 	default:

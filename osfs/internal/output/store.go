@@ -3,7 +3,6 @@ package output
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -16,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const (
@@ -44,7 +44,10 @@ type authorityStage uint8
 
 const (
 	stageConstructed authorityStage = iota + 1
-	stageBound
+	// stageReady means PrepareDestination succeeded: either root is open, pinned,
+	// and capability-certified (root != nil, pending == nil), or a missing
+	// creatable destination was preflighted read-only (root == nil, pending != nil).
+	stageReady
 	stageLookupHeld
 	stageOperationReady
 	stageStopped
@@ -58,18 +61,23 @@ type Authority struct {
 	diagnostics  diagnostics.Sink
 	random       io.Reader
 	now          func() time.Time
-	openJournal  func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)
-	identifyFile func(*os.File) (publicationIdentity, error)
+	openJournal  func(*containerfs.Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)
+	openReadOnly func(*containerfs.Dir, string) (*os.File, error)
+	identifyFile func(*os.File) (nativeObjectID, error)
+	probeDest    func(*containerfs.Dir) (containerfs.Capabilities, error)
 
-	mu          sync.Mutex
-	stage       authorityStage
-	closed      bool
-	root        *Dir
-	disposition RootDisposition
-	caps        DestinationCapabilities
-	bindingID   [32]byte
-	admission   *pendingAdmission
-	operation   *Operation
+	mu     sync.Mutex
+	stage  authorityStage
+	closed bool
+	// Container binding state is orthogonal to operation stage: while stage is
+	// stageReady or stageLookupHeld, exactly one of root (bound and certified)
+	// or pending (read-only preflighted target awaiting materialization) is set.
+	pending   *containerfs.DeferredTarget
+	root      *containerfs.Dir
+	caps      containerfs.Capabilities
+	bindingID [32]byte
+	admission *pendingAdmission
+	operation *Operation
 }
 
 // claimedTask holds an opened operation directory and its exclusive
@@ -78,8 +86,8 @@ type Authority struct {
 type claimedTask struct {
 	opID      receivecontract.OperationID
 	opDirName string
-	opDir     *Dir
-	taskLock  *FileLock
+	opDir     *containerfs.Dir
+	taskLock  *containerfs.FileLock
 }
 
 type pendingAdmission struct {
@@ -131,35 +139,26 @@ func New(cfg Config) (*Authority, error) {
 		random:       rand.Reader,
 		now:          time.Now,
 		openJournal:  openTaskJournal,
-		identifyFile: nativePublicationIdentity,
+		openReadOnly: openReadOnlyChild,
+		identifyFile: containerfs.NativePublicationIdentity,
+		probeDest:    containerfs.ProbeDestination,
 		stage:        stageConstructed,
 	}, nil
 }
 
-func (a *Authority) BindDestination(ctx context.Context) (resultErr error) {
-	var bindingStep destinationBindingStep
-	defer func() {
-		if resultErr == nil {
-			return
-		}
-		resultErr = diagnoseDestinationBindingFailure(bindingStep, resultErr)
-		if a == nil || errors.Is(resultErr, context.Canceled) || errors.Is(resultErr, context.DeadlineExceeded) {
-			return
-		}
-		if diag, ok := DiagnosticFor(resultErr); ok && diag.Stage == FailureDestinationBinding {
-			emitTrace(a.diagnostics, traceEvent{
-				component:                "session",
-				operation:                "admit_destination",
-				decision:                 "rejected",
-				failed:                   true,
-				failureStage:             diag.Stage,
-				destinationBindingReason: diag.DestinationBinding,
-				nativeClass:              diag.NativeErrorClass,
-			})
-		}
-	}()
+func (a *Authority) destinationPreparedLocked() bool {
+	return (a.root != nil && a.pending == nil) || (a.root == nil && a.pending != nil)
+}
+
+func (a *Authority) stopDeferredBindingLocked() {
+	a.pending = nil
+	a.admission = nil
+	a.stage = stageStopped
+}
+
+func (a *Authority) PrepareDestination(ctx context.Context) error {
 	if a == nil || ctx == nil {
-		return transfer.ErrInvalidOutputBinding
+		return a.failDestinationBinding(bindingStepNone, transfer.ErrInvalidOutputBinding, nil, [32]byte{})
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -167,43 +166,30 @@ func (a *Authority) BindDestination(ctx context.Context) (resultErr error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed || a.stage != stageConstructed {
-		return transfer.ErrInvalidOutputBinding
+		return a.failDestinationBindingLocked(bindingStepNone, transfer.ErrInvalidOutputBinding, nil)
 	}
-	bindingStep = bindingStepOpenContainer
-	root, disposition, err := OpenContainer(a.rootPath, a.createRoot)
+	root, pending, err := containerfs.PrepareContainer(a.rootPath, a.createRoot)
 	if err != nil {
-		return wrapOutputFault(ctx, transferfault.OutputOwnership, "open destination container", err)
+		a.stage = stageStopped
+		return a.failOpenContainerLocked(ctx, err)
 	}
-	bindingStep = bindingStepProbeDestination
-	caps, err := ProbeDestination(root)
-	if err != nil {
-		primary := diagnoseDestinationBindingFailure(
-			bindingStepProbeDestination,
-			wrapOutputFault(ctx, transferfault.OutputOwnership, "probe destination capabilities", err),
-		)
-		return freezeFailure(primary, root.Close())
+	if root != nil {
+		if err := a.bindOpenedRootLocked(ctx, root, "admitted", nil); err != nil {
+			a.stage = stageStopped
+			return err
+		}
+		a.stage = stageReady
+		return nil
 	}
-	bindingStep = bindingStepValidateSupport
-	if err := caps.ValidateSupport(); err != nil {
-		primary := diagnoseDestinationBindingFailure(
-			bindingStepValidateSupport,
-			wrapOutputFault(ctx, transferfault.OutputUnsupportedFilesystem, "destination lacks required primitives", err),
-		)
-		return freezeFailure(primary, root.Close())
-	}
-	bindingID := sha256.Sum256([]byte("windshare/destination-binding/v1\x00" + root.path))
-	a.root = root
-	a.disposition = disposition
-	a.caps = caps
+	bindingID := destinationBindingID(pending.TargetPath())
+	a.pending = pending
 	a.bindingID = bindingID
-	a.stage = stageBound
-
+	a.stage = stageReady
 	emitTrace(a.diagnostics, traceEvent{
-		component:    "session",
-		operation:    "admit_destination",
-		decision:     "admitted",
-		bindingID:    bindingID,
-		capabilities: caps,
+		component: "session",
+		operation: "preflight_destination",
+		decision:  "deferred",
+		bindingID: bindingID,
 	})
 	return nil
 }
@@ -226,8 +212,15 @@ func (a *Authority) SelectOperation(
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.closed || a.stage != stageBound || a.root == nil {
+	if a.closed || a.stage != stageReady || !a.destinationPreparedLocked() {
 		return ActiveLookup{}, transfer.ErrInvalidOutputBinding
+	}
+
+	if a.root == nil {
+		if _, err := a.tryBindExistingRootLocked(ctx); err != nil {
+			a.stopDeferredBindingLocked()
+			return ActiveLookup{}, err
+		}
 	}
 
 	switch selector.Kind() {
@@ -238,9 +231,19 @@ func (a *Authority) SelectOperation(
 		return ActiveLookup{authority: a, kind: LookupCreateReady, admission: adm}, nil
 
 	case receivecontract.OperationByID:
+		if a.root == nil {
+			a.stopDeferredBindingLocked()
+			return ActiveLookup{authority: a, kind: LookupNotFound}, nil
+		}
 		return a.selectByIDLocked(ctx, selection, selector.ID())
 
 	case receivecontract.OperationAutomatic:
+		if a.root == nil {
+			adm := &pendingAdmission{selection: selection}
+			a.admission = adm
+			a.stage = stageLookupHeld
+			return ActiveLookup{authority: a, kind: LookupCreateReady, admission: adm}, nil
+		}
 		return a.selectAutomaticLocked(ctx, selection)
 
 	default:
@@ -264,13 +267,13 @@ func (a *Authority) claimByIDUnderDirLock(
 	ctx context.Context,
 	opID receivecontract.OperationID,
 ) (claimedTask, ActiveLookup, error) {
-	dirLock, err := acquireDirLock(a.root)
+	dirLock, err := containerfs.AcquireDirLock(a.root)
 	if err != nil {
 		return claimedTask{}, ActiveLookup{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "lock destination directory", err)
 	}
 	defer dirLock.Close()
 
-	ctrlDir, err := openChildDir(a.root, ControlDirName)
+	ctrlDir, err := containerfs.OpenChildDir(a.root, ControlDirName)
 	if errors.Is(err, fs.ErrNotExist) {
 		a.stage = stageStopped
 		return claimedTask{}, ActiveLookup{authority: a, kind: LookupNotFound}, nil
@@ -298,13 +301,13 @@ func (a *Authority) claimAutomaticUnderDirLock(
 	ctx context.Context,
 	selection transfer.SelectionSpec,
 ) (claimedTask, ActiveLookup, error) {
-	dirLock, err := acquireDirLock(a.root)
+	dirLock, err := containerfs.AcquireDirLock(a.root)
 	if err != nil {
 		return claimedTask{}, ActiveLookup{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "lock destination directory", err)
 	}
 	defer dirLock.Close()
 
-	ctrlDir, err := openChildDir(a.root, ControlDirName)
+	ctrlDir, err := containerfs.OpenChildDir(a.root, ControlDirName)
 	if errors.Is(err, fs.ErrNotExist) {
 		adm := &pendingAdmission{selection: selection}
 		a.admission = adm
@@ -340,12 +343,12 @@ func (a *Authority) claimAutomaticUnderDirLock(
 // or bypasses task.lock isolation. Non-NotExist failures emit structured trace
 // diagnostics for observability.
 func (a *Authority) scanOperationHeadersLocked(
-	ctrlDir *Dir,
+	ctrlDir *containerfs.Dir,
 	scanOp string,
 	stage FailureStage,
 	visit func(opID receivecontract.OperationID, header taskHeader),
 ) error {
-	names, err := readDirNames(ctrlDir)
+	names, err := containerfs.ReadDirNames(ctrlDir)
 	if err != nil {
 		return err
 	}
@@ -354,7 +357,7 @@ func (a *Authority) scanOperationHeadersLocked(
 		if !ok {
 			continue
 		}
-		opDir, openErr := openChildDir(ctrlDir, name)
+		opDir, openErr := containerfs.OpenChildDir(ctrlDir, name)
 		if openErr != nil {
 			if !errors.Is(openErr, fs.ErrNotExist) {
 				a.emitSkippedHeaderTrace(scanOp, stage, opID, openErr)
@@ -407,7 +410,7 @@ func (a *Authority) emitSkippedHeaderTrace(
 // Callers must hold dirLock on ctrlDir so automatic lookup and creation enforce
 // the same uniqueness rule.
 func (a *Authority) findAutomaticMatchesLocked(
-	ctrlDir *Dir,
+	ctrlDir *containerfs.Dir,
 	wantDigest [transfer.SelectionSpecDigestBytes]byte,
 	scanOp string,
 	stage FailureStage,
@@ -430,12 +433,12 @@ func (a *Authority) findAutomaticMatchesLocked(
 // unrelated tasks sharing the destination container.
 func (a *Authority) claimOpUnderDirLock(
 	ctx context.Context,
-	ctrlDir *Dir,
+	ctrlDir *containerfs.Dir,
 	opID receivecontract.OperationID,
 	allowNotFound bool,
 ) (claimedTask, ActiveLookup, error) {
 	opDirName := hex.EncodeToString(opID.Bytes())
-	opDir, err := openChildDir(ctrlDir, opDirName)
+	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if allowNotFound && errors.Is(err, fs.ErrNotExist) {
 		a.stage = stageStopped
 		return claimedTask{}, ActiveLookup{authority: a, kind: LookupNotFound}, nil
@@ -447,7 +450,7 @@ func (a *Authority) claimOpUnderDirLock(
 		}
 		return claimedTask{}, ActiveLookup{}, wrapOutputFault(ctx, transferfault.OutputOwnership, opLabel, err)
 	}
-	taskLock, _, lockErr := acquireLockFile(opDir, taskLockFileName, true)
+	taskLock, _, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName, true)
 	if errors.Is(lockErr, fs.ErrNotExist) {
 		// Do not create task.lock inside an already-emptied operation directory
 		// whose final rmdir failed; creating a lock file there would turn a
@@ -464,7 +467,7 @@ func (a *Authority) claimOpUnderDirLock(
 			})
 			return claimedTask{}, ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionCleanup}, nil
 		}
-		taskLock, _, lockErr = acquireLockFile(opDir, taskLockFileName, false)
+		taskLock, _, lockErr = containerfs.AcquireLockFile(opDir, taskLockFileName, false)
 	}
 	if errors.Is(lockErr, ErrNamespaceLockBusy) {
 		_ = opDir.Close()
@@ -645,10 +648,10 @@ func (a *Authority) rejectResultDirectoryLocked(
 // reason, and no mere name match, grants permission to revive a task.
 func (meta taskMeta) canRecheckDestination() bool {
 	return meta.Lifecycle == journalLifecycleAttn && meta.Attention == AttentionDestination &&
-		(meta.ResultRoot.Method == rootByNumber || meta.ResultRoot.Method == rootByMarker)
+		(meta.ResultRoot.Method == rootByNativeID || meta.ResultRoot.Method == rootByMarker)
 }
 
-func openReservedResult(root *Dir, meta taskMeta) (*Dir, bool, error) {
+func openReservedResult(root *containerfs.Dir, meta taskMeta) (*containerfs.Dir, bool, error) {
 	res, ok := meta.Intent.MaterializationPlan().DestinationReservation()
 	if !ok || res.IsZero() {
 		return nil, false, ErrUnsafeNamespace
@@ -657,7 +660,7 @@ func openReservedResult(root *Dir, meta taskMeta) (*Dir, bool, error) {
 	case receivecontract.ContainerEntrySingleFile:
 		return root, false, nil
 	case receivecontract.ContainerEntryResultRoot:
-		dir, err := openChildDir(root, res.PhysicalName())
+		dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
 		if err != nil {
 			return nil, false, err
 		}
@@ -715,6 +718,7 @@ func (a *Authority) Close() error {
 	a.operation = nil
 	a.admission = nil
 	a.root = nil
+	a.pending = nil
 	a.stage = stageStopped
 	a.mu.Unlock()
 

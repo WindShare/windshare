@@ -150,6 +150,14 @@ func IsRevisionUnavailable(err error) bool {
 		RevisionComparisonOf(err) == RevisionComparisonUnavailable
 }
 
+// IsRevisionInvalidated reports whether a failure revokes an open revision.
+// Store revocation is authoritative. A provider's drift error can also carry
+// explicit evidence that verification was unavailable, leaving leases valid.
+func IsRevisionInvalidated(err error) bool {
+	return errors.Is(err, ErrRevisionDrift) ||
+		(errors.Is(err, ErrSourceDrift) && !IsRevisionUnavailable(err))
+}
+
 func RevisionComparisonOf(err error) RevisionComparison {
 	if err == nil {
 		return RevisionComparisonMetadataAgreement

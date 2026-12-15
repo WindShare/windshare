@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/transfer"
 )
 
 func TestDestinationBindingClassificationSeparatesOpenProbeAndSupport(t *testing.T) {
@@ -23,6 +25,11 @@ func TestDestinationBindingClassificationSeparatesOpenProbeAndSupport(t *testing
 		want DestinationBindingReason
 	}{
 		{"open not a directory", bindingStepOpenContainer, ErrNotDirectory, DestinationBindingNotADirectory},
+		{"open changed", bindingStepOpenContainer, ErrDestinationChanged, DestinationBindingChanged},
+		{"probe changed stays unclassified", bindingStepProbeDestination, ErrDestinationChanged, 0},
+		{"open plain unsafe namespace stays unclassified", bindingStepOpenContainer, ErrUnsafeNamespace, 0},
+		{"open invalid path", bindingStepOpenContainer, ErrNameRejected, DestinationBindingInvalidPath},
+		{"probe invalid path stays unclassified", bindingStepProbeDestination, ErrNameRejected, 0},
 		{"open missing", bindingStepOpenContainer, fs.ErrNotExist, DestinationBindingNotFound},
 		{"open permission denied", bindingStepOpenContainer, fs.ErrPermission, DestinationBindingAccessDenied},
 		{"open unsupported", bindingStepOpenContainer, ErrUnsupportedOutput, DestinationBindingUnsupportedFilesystem},
@@ -58,7 +65,7 @@ func TestDestinationBindingClassificationSeparatesOpenProbeAndSupport(t *testing
 	}
 }
 
-func TestBindDestinationClassifiesRegularFileNestedChildAndEmitsRedactedTrace(t *testing.T) {
+func TestPrepareDestinationClassifiesRegularFileNestedChildAndEmitsRedactedTrace(t *testing.T) {
 	rootParent := filepath.Join(t.TempDir(), "secret-parent")
 	if err := os.MkdirAll(rootParent, 0o755); err != nil {
 		t.Fatal(err)
@@ -97,9 +104,9 @@ func TestBindDestinationClassifiesRegularFileNestedChildAndEmitsRedactedTrace(t 
 			}
 			t.Cleanup(func() { _ = authority.Close() })
 
-			bindErr := authority.BindDestination(context.Background())
+			bindErr := authority.PrepareDestination(context.Background())
 			if bindErr == nil {
-				t.Fatal("expected BindDestination to fail")
+				t.Fatal("expected PrepareDestination to fail")
 			}
 			if tc.wantUnsafe && !errors.Is(bindErr, ErrUnsafeNamespace) {
 				t.Fatalf("bindErr = %v, want ErrUnsafeNamespace preserved", bindErr)
@@ -128,6 +135,9 @@ func TestBindDestinationClassifiesRegularFileNestedChildAndEmitsRedactedTrace(t 
 					rec.Payload().Get("failed").Bool() &&
 					rec.Payload().Get("failure_stage").Text() == "destination_binding" &&
 					rec.Payload().Get("destination_binding_reason").Text() == tc.wantReason.String() {
+					if gotID := rec.Correlation().Get("destination_binding_id").Text(); gotID != "" {
+						t.Fatalf("initial PrepareDestination failure unexpectedly emitted destination_binding_id=%q", gotID)
+					}
 					sawRejected = true
 				}
 			}
@@ -138,5 +148,103 @@ func TestBindDestinationClassifiesRegularFileNestedChildAndEmitsRedactedTrace(t 
 	}
 	if _, err := os.Stat(missingDir); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("CreateRoot=false created missing directory: err=%v", err)
+	}
+}
+
+func TestPrepareDestinationNilContextDoesNotRaceWithBindingID(t *testing.T) {
+	t.Parallel()
+	stream, err := diagnostics.NewStream(16, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority, err := New(Config{
+		RootPath:    filepath.Join(t.TempDir(), "deferred"),
+		CreateRoot:  true,
+		Diagnostics: stream.Sink(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = authority.Close() })
+
+	var wg sync.WaitGroup
+	var nilCtx context.Context
+	wg.Go(func() {
+		if nilErr := authority.PrepareDestination(nilCtx); !errors.Is(nilErr, transfer.ErrInvalidOutputBinding) {
+			t.Errorf("PrepareDestination(nil) = %v, want ErrInvalidOutputBinding", nilErr)
+		}
+	})
+	if bindErr := authority.PrepareDestination(context.Background()); bindErr != nil {
+		t.Fatalf("PrepareDestination(ctx): %v", bindErr)
+	}
+	wg.Wait()
+	_ = stream.Close()
+
+	var sawNilRejected bool
+	for rec := range stream.Records() {
+		if rec.Name() != "filesystem_output" {
+			continue
+		}
+		if rec.Payload().Get("runtime_operation").Text() == "admit_destination" &&
+			rec.Payload().Get("runtime_decision").Text() == "rejected" &&
+			rec.Payload().Get("failure_stage").Text() == "destination_binding" {
+			if gotID := rec.Correlation().Get("destination_binding_id").Text(); gotID != "" {
+				t.Fatalf("PrepareDestination(nil) rejection emitted destination_binding_id=%q", gotID)
+			}
+			sawNilRejected = true
+		}
+	}
+	if !sawNilRejected {
+		t.Fatal("missing rejected admit_destination trace for PrepareDestination(nil)")
+	}
+}
+
+func TestPrepareDestinationClassifiesNonDirectoryAncestorAndMissingParent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	base := t.TempDir()
+	regularFile := filepath.Join(base, "afile")
+	if err := os.WriteFile(regularFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name       string
+		target     string
+		wantReason DestinationBindingReason
+	}{
+		{
+			name:       "regular file parent",
+			target:     filepath.Join(regularFile, "leaf"),
+			wantReason: DestinationBindingNotADirectory,
+		},
+		{
+			name:       "regular file grandparent",
+			target:     filepath.Join(regularFile, "mid", "leaf"),
+			wantReason: DestinationBindingNotADirectory,
+		},
+		{
+			name:       "missing parent directory",
+			target:     filepath.Join(base, "missing", "leaf"),
+			wantReason: DestinationBindingNotFound,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			auth, err := New(Config{RootPath: tc.target, CreateRoot: false})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer auth.Close()
+			bindErr := auth.PrepareDestination(ctx)
+			if bindErr == nil {
+				t.Fatalf("PrepareDestination(%q) succeeded, want %v", tc.target, tc.wantReason)
+			}
+			diag, ok := DiagnosticFor(bindErr)
+			if !ok || diag.Stage != FailureDestinationBinding || diag.DestinationBinding != tc.wantReason {
+				t.Fatalf("DiagnosticFor(%v) = (%+v, %t), want destination_binding/%v", bindErr, diag, ok, tc.wantReason)
+			}
+		})
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const identitySchemePortableV1 = "portable-witness-v1"
@@ -26,7 +27,7 @@ type traceEvent struct {
 	intentDigest             transfer.ReceiveIntentDigest
 	sessionID                transfer.OutputSessionID
 	fileID                   catalog.FileID
-	capabilities             DestinationCapabilities
+	capabilities             containerfs.Capabilities
 	previousRevision         content.FileRevision
 	currentRevision          content.FileRevision
 	recoveryReason           content.RevisionComparisonReason
@@ -78,8 +79,8 @@ func emitTrace(sink diagnostics.Sink, ev traceEvent) {
 				"reason":    diagnostics.Text(ev.capabilities.SafePublishReason),
 			}),
 			"operation_recovery": diagnostics.Object(diagnostics.Fields{
-				"supported": diagnostics.Bool(ev.capabilities.OperationRecovery),
-				"reason":    diagnostics.Text(ev.capabilities.OperationRecoveryReason),
+				"supported": diagnostics.Bool(ev.capabilities.SafePublish),
+				"reason":    diagnostics.Text(ev.capabilities.SafePublishReason),
 			}),
 		})
 	}
@@ -102,17 +103,29 @@ func emitTrace(sink diagnostics.Sink, ev traceEvent) {
 	sink.Emit(diagnostics.New("filesystem_output", fields).Correlate(correlation))
 }
 
-func (s *Session) traceCheckpointDecision(fileID catalog.FileID, decision, checkpointDecision string, err error) {
-	event := traceEvent{
-		component:          "file",
-		operation:          "recover_file",
-		decision:           decision,
-		checkpointDecision: checkpointDecision,
-		operationID:        s.intent.OperationID(),
-		intentDigest:       s.intent.Digest(),
-		sessionID:          s.sessionID,
-		fileID:             fileID,
+func (s *Session) recoveryTrace(fileID catalog.FileID) traceEvent {
+	return traceEvent{
+		component:    "file",
+		operation:    "recover_file",
+		operationID:  s.intent.OperationID(),
+		intentDigest: s.intent.Digest(),
+		sessionID:    s.sessionID,
+		fileID:       fileID,
 	}
+}
+
+func (s *Session) revisionTrace(desc content.FileRevisionDescriptor, previous content.FileRevision, reason content.RevisionComparisonReason) traceEvent {
+	event := s.recoveryTrace(desc.FileID())
+	event.previousRevision = previous
+	event.currentRevision = desc.FileRevision()
+	event.recoveryReason = reason
+	return event
+}
+
+func (s *Session) traceCheckpointDecision(fileID catalog.FileID, decision, checkpointDecision string, err error) {
+	event := s.recoveryTrace(fileID)
+	event.decision = decision
+	event.checkpointDecision = checkpointDecision
 	if err != nil {
 		event.failed = true
 		event.failureStage = FailureCheckpoint

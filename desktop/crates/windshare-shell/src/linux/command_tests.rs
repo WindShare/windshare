@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
 #[test]
 fn locale_matching_selects_chinese_english_and_channel_suffix() {
@@ -85,6 +85,36 @@ fn symlinked_extension_resolves_sibling_executable_in_package_directory() {
 }
 
 #[test]
+fn inaccessible_sibling_is_skipped_only_for_automatic_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let sibling = dir.path().join(EXECUTABLE_NAME);
+    fs::write(&sibling, b"bin").unwrap();
+    // The owner lacks execute permission even though others have it. Root can
+    // bypass that distinction when any execute bit is set.
+    if fs::metadata(&sibling).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&sibling, fs::Permissions::from_mode(0o601)).unwrap();
+    let module = dir.path().join("libwindshare_shell.so");
+    let install = dir.path().join(".local/lib/windshare/development");
+    fs::create_dir_all(&install).unwrap();
+    let fallback = install.join(EXECUTABLE_NAME);
+    fs::write(&fallback, b"bin").unwrap();
+    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let resolve = |explicit| {
+        resolve_executable(
+            InstallChannel::Development,
+            explicit,
+            Some(&module),
+            Some(dir.path()),
+        )
+    };
+    assert_eq!(resolve(None).unwrap(), fallback);
+    assert!(resolve(Some(sibling)).is_err());
+}
+
+#[test]
 fn executable_override_fails_loudly_when_missing_or_non_executable() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing-windshare");
@@ -99,11 +129,12 @@ fn executable_override_fails_loudly_when_missing_or_non_executable() {
 #[test]
 fn gobject_and_nautilus_abi_layouts_match_linux_headers() {
     use super::super::ffi::{
-        GInterfaceInfo, GList, GPid, GType, GTypeInfo, GTypeInterface,
+        GBoolean, GInterfaceInfo, GList, GPid, GType, GTypeInfo, GTypeInterface,
         NautilusMenuProviderInterface,
     };
     use std::mem::{offset_of, size_of};
     assert_eq!(size_of::<GPid>(), size_of::<libc::pid_t>());
+    assert_eq!(size_of::<GBoolean>(), size_of::<libc::c_int>());
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(size_of::<GType>(), 8);

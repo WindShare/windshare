@@ -25,7 +25,7 @@ removed=0
 removed_app=0
 for path in "${!LINK_TARGET[@]}"; do
   exists "$SYSTEM_ROOT$path" || continue
-  if matches_link "$path"; then
+  if matches_link "$path" "${LINK_TARGET[$path]}"; then
     rm -- "$SYSTEM_ROOT$path"
     ((++removed))
   else
@@ -44,7 +44,7 @@ if [[ "$RECEIPT_STATE" != absent ]]; then
     fi
   done
   rm -- "$RECEIPT"
-  rmdir -- "$TARGET_APP_DIR" 2>/dev/null || true
+  rmdir -- "$TARGET_APP_DIR/THIRD_PARTY_LICENSES" "$TARGET_APP_DIR" 2>/dev/null || true
 fi
 
 # Activation is shared by all installations of this channel for this user.

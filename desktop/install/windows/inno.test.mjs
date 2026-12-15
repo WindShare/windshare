@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { innoSignTool } from './build/signing.mjs';
 import { renderInnoScript } from './inno.mjs';
 import { resolveWindowsPackagingPlan } from './plan.mjs';
 
@@ -8,6 +9,7 @@ function render({ architecture = 'x64', ...options }) {
   const { config } = plan.forTarget(architecture);
   return renderInnoScript({
     config,
+    signTool: innoSignTool({ directory: 'SDK' }, plan.signing)?.name,
     readPayload: () => Buffer.from('Assets\\logo-44.png\r\n'),
     displayVersion: plan.displayVersion,
     stagingDir: 'C:\\stage',
@@ -16,7 +18,9 @@ function render({ architecture = 'x64', ...options }) {
   });
 }
 
-const signed = { signingThumbprint: '0123456789ABCDEF', publisher: 'CN=WindShare' };
+const signed = {
+  signingThumbprint: 'ab'.repeat(20), publisher: 'CN=WindShare', timestampUrl: 'https://tsa.example.com/',
+};
 const release = { channel: 'release', releaseVersion: 'v0.3.2' };
 
 test('each channel has an independent per-user installer and no bundled CLI', () => {
@@ -35,6 +39,20 @@ test('each channel has an independent per-user installer and no bundled CLI', ()
     assert.doesNotMatch(script, /supershare|filesandordirs/iu);
     assert.doesNotMatch(script, /Source:.*windshare-app\.ico/u);
     assert.match(script, /THIRD_PARTY_LICENSES/u);
+  }
+});
+
+test('only signed installers use a compiler-defined SignTool without embedding its arguments', () => {
+  const classic = { ...release, registrationMode: 'classic' };
+  assert.doesNotMatch(render(classic), /^(SignTool|SignedUninstaller)=/mu);
+  for (const options of [
+    { ...classic, signingThumbprint: signed.signingThumbprint, timestampUrl: signed.timestampUrl },
+    { ...release, registrationMode: 'sparse-msix', ...signed },
+  ]) {
+    const script = render(options);
+    assert.match(script, /^SignTool=windshare$/mu);
+    assert.ok(!script.includes(signed.signingThumbprint));
+    assert.ok(!script.includes(signed.timestampUrl));
   }
 });
 

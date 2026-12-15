@@ -6,6 +6,7 @@ function Get-DesktopScope([ValidateSet('development', 'release')][string]$Channe
     $expectedDescription = if ($isRelease) { 'WindShare' } else { 'WindShare (Development)' }
 
     $packageName = if ($isRelease) { 'WindShare.Desktop' } else { 'WindShare.Desktop.Development' }
+    $packages = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
     $clsidKey = "HKCU:\Software\Classes\CLSID\$expectedClsid"
     $defaultFolder = if ($isRelease) { 'WindShare Desktop' } else { 'WindShare Desktop Dev' }
     [pscustomobject]@{
@@ -13,6 +14,7 @@ function Get-DesktopScope([ValidateSet('development', 'release')][string]$Channe
         AppId = $expectedAppId
         Description = $expectedDescription
         PackageName = $packageName
+        PackageKeyPattern = "$packages\${packageName}_*"
         ShortcutKey = "HKCU:\Software\$packageName.Shortcuts"
         Clsid = $expectedClsid
         ClsidKey = $clsidKey
@@ -35,30 +37,96 @@ function Get-ActivePayload([string]$InstallDir) {
     Join-Path $InstallDir "versions\$generation"
 }
 
+function Get-DesktopRegistrationPaths($Scope) {
+    @(
+        $Scope.UninstallKey, $Scope.ClsidKey, $Scope.VerbKey, $Scope.StartShortcut,
+        $Scope.DesktopShortcut, $Scope.ShortcutKey
+    ) + $Scope.LegacyVerbKeys
+}
+
 function Assert-DesktopScopeClean($Scope) {
     # /DIR only isolates binaries. Reserve a clean profile so a regression cannot touch real activation data.
-    $paths = @(
-        $Scope.UninstallKey, $Scope.ClsidKey, $Scope.VerbKey, $Scope.StartShortcut,
-        $Scope.DesktopShortcut, $Scope.ShortcutKey, $Scope.StatePath, $Scope.DefaultDir
-    ) + $Scope.LegacyVerbKeys
+    $paths = (Get-DesktopRegistrationPaths $Scope) + @($Scope.StatePath, $Scope.DefaultDir)
     foreach ($path in $paths) {
         if (Test-Path -LiteralPath $path) {
             throw "Expected a clean $($Scope.Channel) installation scope, found $path"
         }
     }
-    $packages = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
-    if (Test-Path -Path "$packages\$($Scope.PackageName)_*") {
+    if (Test-Path -Path $Scope.PackageKeyPattern) {
         throw "Expected a clean profile without $($Scope.PackageName)"
     }
 }
 
-function Wait-Until([scriptblock]$Condition, [int]$TimeoutSeconds, [string]$Label) {
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    while ((Get-Date) -lt $deadline) {
+function Wait-Until([scriptblock]$Condition, [datetime]$Deadline, [string]$Label) {
+    while ((Get-Date) -lt $Deadline) {
         if (& $Condition) { return }
         Start-Sleep -Milliseconds 250
     }
     throw "Timed out waiting for: $Label"
+}
+
+function Wait-DesktopUninstalled($Scope, [string]$InstallDir, [string]$RegistrationMode) {
+    # Inno's uninstall key can disappear before its temporary copy retires the
+    # uninstaller. Neither personal activation data nor a mapped DLL is a leak.
+    $deadline = (Get-Date).AddSeconds(30)
+    $paths = @(
+        foreach ($file in 'unins000.exe', 'unins000.dat', 'unins000.msg', 'windshare.exe', 'windshare-active') {
+            Join-Path $InstallDir $file
+        }
+    ) + (Get-DesktopRegistrationPaths $Scope) + $Scope.DefaultDir
+    foreach ($path in $paths) {
+        Wait-Until { -not (Test-Path -LiteralPath $path) } $deadline "removal of $path"
+    }
+    if ($RegistrationMode -ceq 'sparse-msix') {
+        Wait-Until {
+            -not (Get-AppxPackage -Name $Scope.PackageName -ErrorAction Stop)
+        } $deadline "package removal ($($Scope.PackageName))"
+    } elseif (Test-Path -Path $Scope.PackageKeyPattern) {
+        throw "Classic unexpectedly registered $($Scope.PackageName)"
+    }
+    Write-Output "event=desktop_smoke_uninstalled channel=$($Scope.Channel) mode=$RegistrationMode"
+}
+
+function Invoke-DesktopUninstall($Scope, [string]$InstallDir, [string]$RegistrationMode) {
+    $file = Join-Path $InstallDir 'unins000.exe'
+    $log = Join-Path ([IO.Path]::GetTempPath()) ("windshare-uninstall-$($Scope.Channel)-" + [Guid]::NewGuid().ToString('N') + '.log')
+    $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"")
+    try {
+        $setup = Start-Process -FilePath $file -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
+        if ($setup.ExitCode -ne 0) { throw "$($Scope.Channel) uninstall failed with exit code $($setup.ExitCode)" }
+        Wait-DesktopUninstalled $Scope $InstallDir $RegistrationMode
+    } catch {
+        if (Test-Path -LiteralPath $log -PathType Leaf) {
+            try {
+                Write-Output "event=desktop_uninstall_log_dump channel=$($Scope.Channel)"
+                Get-Content -LiteralPath $log | Where-Object { $_ -match '\bevent=desktop_|error|failed|exception' } |
+                    Select-Object -Last 40 | ForEach-Object { Write-Output $_ }
+            } catch {
+                Write-Warning "Failed to read uninstall log ${log}: $_"
+            }
+        }
+        throw
+    } finally {
+        Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Undo-DesktopSmokeInstall($Scope, [string]$InstallDir, [string]$RegistrationMode) {
+    try {
+        # A failed postcondition must not start a second copy of a retiring uninstaller.
+        if ((Test-Path -LiteralPath $Scope.UninstallKey) -and
+            (Test-Path -LiteralPath (Join-Path $InstallDir 'unins000.exe') -PathType Leaf)) {
+            Invoke-DesktopUninstall $Scope $InstallDir $RegistrationMode
+        }
+    } catch {
+        Write-Warning "Smoke uninstall cleanup failed for $($Scope.Channel): $_"
+    }
+}
+
+function Remove-DesktopSmokeRoot([string]$Root) {
+    # Keep the original smoke failure visible if a process still holds a temporary file.
+    try { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction Stop }
+    catch { Write-Warning "Smoke directory cleanup failed for ${Root}: $_" }
 }
 
 function New-ShellFixtures([string]$Root) {
@@ -97,15 +165,33 @@ function Assert-DesktopShortcuts($Scope, [string]$InstallDir, [string]$Registrat
         throw "Launcher identity check for '$expected' exited with $($check.ExitCode), expected $expectedExit"
     }
     $launcher = Join-Path $InstallDir 'windshare.exe'
-    $shell = New-Object -ComObject Shell.Application
-    $links = New-Object -ComObject WScript.Shell
-    foreach ($path in $Scope.StartShortcut, $Scope.DesktopShortcut) {
-        if ($path -eq $Scope.DesktopShortcut -and -not (Test-Path -LiteralPath $path)) { continue }
-        $item = $shell.NameSpace((Split-Path -Parent $path)).ParseName((Split-Path -Leaf $path))
-        $actual = $item.ExtendedProperty('System.AppUserModel.ID')
-        $link = $links.CreateShortcut($path)
-        if ($actual -cne $expected -or $link.TargetPath -ine $launcher -or $link.Arguments) {
-            throw "Unexpected shortcut $path (ID '$actual', target '$($link.TargetPath)', arguments '$($link.Arguments)')"
+    $shell = $null
+    $links = $null
+    try {
+        $shell = New-Object -ComObject Shell.Application
+        $links = New-Object -ComObject WScript.Shell
+        foreach ($path in $Scope.StartShortcut, $Scope.DesktopShortcut) {
+            if ($path -eq $Scope.DesktopShortcut -and -not (Test-Path -LiteralPath $path)) { continue }
+            $folder = $null
+            $item = $null
+            $link = $null
+            try {
+                $folder = $shell.NameSpace((Split-Path -Parent $path))
+                $item = $folder.ParseName((Split-Path -Leaf $path))
+                $actual = $item.ExtendedProperty('System.AppUserModel.ID')
+                $link = $links.CreateShortcut($path)
+                if ($actual -cne $expected -or $link.TargetPath -ine $launcher -or $link.Arguments) {
+                    throw "Unexpected shortcut $path (ID '$actual', target '$($link.TargetPath)', arguments '$($link.Arguments)')"
+                }
+            } finally {
+                foreach ($com in @($link, $item, $folder)) {
+                    if ($null -ne $com) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com) }
+                }
+            }
+        }
+    } finally {
+        foreach ($com in @($links, $shell)) {
+            if ($null -ne $com) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com) }
         }
     }
 }

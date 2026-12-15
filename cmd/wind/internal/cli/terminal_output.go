@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"log/slog"
 	"strings"
 	"sync"
@@ -74,6 +75,13 @@ func (output canvasLineOutput) WriteLines(records ...string) {
 		lines = append(lines, splitCompleteLines(record)...)
 	}
 	output.canvas.Insert(lines)
+}
+
+func (output canvasLineOutput) WritePrompt(ctx context.Context, text string) error {
+	if output.canvas == nil {
+		return terminalcanvas.ErrWriterUnavailable
+	}
+	return output.canvas.Prompt(ctx, terminalcanvas.Plain(text))
 }
 
 // writeLine commits a single complete line without splitting embedded line

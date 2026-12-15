@@ -23,6 +23,20 @@ impl Drop for ReapOnDrop {
 }
 
 #[test]
+fn helper_search_ignores_working_directory_entries_and_preserves_absolute_order() {
+    let path = OsStr::new(":/home/user/.local/bin:.:bin::../tools:/usr/bin:");
+    let paths: Vec<_> = super::helper_paths("zenity", Some(path)).collect();
+    assert_eq!(
+        paths,
+        [
+            Path::new("/home/user/.local/bin/zenity"),
+            Path::new("/usr/bin/zenity"),
+        ]
+    );
+    assert!(super::helper_paths("zenity", None).next().is_none());
+}
+
+#[test]
 fn spawn_failure_dialog_returns_without_blocking_when_dialog_helper_stays_open() {
     let dir = tempfile::tempdir().unwrap();
     let args_file = dir.path().join("zenity-args.txt");
@@ -96,6 +110,23 @@ fn spawn_failure_dialog_falls_back_to_next_helper_when_execve_fails() {
     assert_eq!(lines, vec!["--title=WindShare", "--error=launch failed"]);
     let status = child.wait().unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn spawn_failure_dialog_tries_later_paths_before_switching_helpers() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    write_executable(
+        &first.path().join("zenity"),
+        "#!/nonexistent-windshare-test-interpreter\n",
+    );
+    write_executable(&first.path().join("kdialog"), "#!/bin/sh\nexit 1\n");
+    write_executable(&second.path().join("zenity"), "#!/bin/sh\nexit 0\n");
+    let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+
+    let mut child = spawn_failure_dialog_with("launch failed", true, Some("GNOME"), Some(&path))
+        .expect("working zenity should spawn");
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]

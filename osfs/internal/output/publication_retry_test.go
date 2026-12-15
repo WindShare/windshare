@@ -12,6 +12,7 @@ import (
 
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const retrySeed = 0x51
@@ -68,7 +69,7 @@ func (d *displacedDownload) reopen(t *testing.T, size uint64) {
 		t.Fatal(err)
 	}
 	d.auth = auth
-	if err = auth.BindDestination(ctx); err != nil {
+	if err = auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := auth.SelectOperation(ctx, testSelectionSpec(t, retrySeed), receivecontract.AutomaticOperation())
@@ -179,6 +180,103 @@ func TestPublicationRetryProtectsUnknownEntries(t *testing.T) {
 	}
 }
 
+func TestPublicationRetryFileIDChange(t *testing.T) {
+	replacement := func(t *testing.T, d *displacedDownload) transfer.MaterializationFile {
+		t.Helper()
+		return testMaterializationFile(t, d.session, d.session.intent, retrySeed+3, retryLeaf, 2, d.file.ParentMaterialization().Admission())
+	}
+
+	t.Run("old slot occupied", func(t *testing.T) {
+		ctx := t.Context()
+		d := displaceDownload(t)
+		// An interruption before the first write leaves a pending guard with no block reason.
+		if _, err := d.begin(t, 0).Pause(ctx); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, 1)
+		if err := os.WriteFile(d.part, []byte("other"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		d.file = replacement(t, d)
+		tx := d.begin(t, 0)
+		if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.(*fileTransaction).stage.Close(); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, 2)
+		d.file = replacement(t, d)
+		tx = d.begin(t, 1)
+		if err := tx.WriteRange(ctx, 1, []byte{2}); err != nil {
+			t.Fatal(err)
+		}
+		if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
+			t.Fatalf("commit = %v, %v", settled.Kind(), err)
+		}
+		if got, err := os.ReadFile(d.final); err != nil || !bytes.Equal(got, []byte{1, 2}) {
+			t.Fatalf("result = %v, %v", got, err)
+		}
+		if got, err := os.ReadFile(d.part); err != nil || string(got) != "other" {
+			t.Fatalf("old slot = %q, %v", got, err)
+		}
+	})
+
+	t.Run("new slot occupied", func(t *testing.T) {
+		d := displaceDownload(t)
+		file := replacement(t, d)
+		target := file.Target()
+		name := partFileName(target.FileID(), target.Locator().Digest())
+		part := filepath.Join(d.session.op.opDir.Path(), name)
+		if err := os.WriteFile(part, []byte("other"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		start, err := d.session.BeginFile(t.Context(), file)
+		settled, _ := start.ImmediateSettlement()
+		if _, reason, ok := settled.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockOwnedObjectUnknown || settled.Target() != target {
+			t.Fatalf("new slot = %v, %v, %v", settled.Kind(), reason, err)
+		}
+		d.reopen(t, 2)
+		guard, ok := d.session.op.journal.lookupPartial(file.MaterializationRelativePath().String())
+		if !ok || guard.FileID != target.FileID() || guard.PartName != name || guard.BlockedReason != transfer.ItemBlockOwnedObjectUnknown {
+			t.Fatalf("reopened guard = %+v", guard)
+		}
+		if got, err := os.ReadFile(part); err != nil || string(got) != "other" {
+			t.Fatalf("new slot = %q, %v", got, err)
+		}
+	})
+
+	t.Run("occupied destination after ambiguous publication", func(t *testing.T) {
+		d := displaceDownload(t)
+		guard, ok := d.session.op.journal.lookupPartial(d.file.MaterializationRelativePath().String())
+		if !ok {
+			t.Fatal("missing displaced stage guard")
+		}
+		guard.BlockedReason = transfer.ItemBlockPublicationAmbiguous
+		if err := d.session.op.journal.recordPartial(guard, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(d.final, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		start, err := d.session.BeginFile(t.Context(), d.file)
+		settled, _ := start.ImmediateSettlement()
+		if _, reason, ok := settled.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockPublicationAmbiguous {
+			t.Fatalf("original publication = %v, %v, %v", settled.Kind(), reason, err)
+		}
+		d.reopen(t, 2)
+		file := replacement(t, d)
+		start, err = d.session.BeginFile(t.Context(), file)
+		settled, _ = start.ImmediateSettlement()
+		if err != nil || settled.Kind() != transfer.FileCollision || settled.Target() != file.Target() {
+			t.Fatalf("destination = %v, %v", settled.Kind(), err)
+		}
+		if got, err := os.ReadFile(d.final); err != nil || string(got) != "keep" {
+			t.Fatalf("destination = %q, %v", got, err)
+		}
+	})
+}
+
 func TestPublicationRetryExclusiveFirstWrite(t *testing.T) {
 	ctx := t.Context()
 	d := displaceDownload(t)
@@ -214,7 +312,7 @@ func TestPublicationRetryFailedFirstWrite(t *testing.T) {
 	tx := d.begin(t, 0).(*fileTransaction)
 	// A negative offset fails deterministically after the exclusive create,
 	// without requiring a full disk or platform-specific error injection.
-	if err := tx.stage.writeAt([]byte{1}, -1); err == nil {
+	if err := tx.stage.WriteAt([]byte{1}, -1, privateFileMode); err == nil {
 		t.Fatal("invalid write succeeded")
 	}
 	d.reopen(t, 1)
@@ -314,7 +412,7 @@ func TestPublicationRetryCheckpointsOnlyFirstWrite(t *testing.T) {
 			}
 			// Lose the writer before Accept or Pause can flush any more bytes.
 			// Reopen must use the first range, not the uncheckpointed prefix.
-			if err := tx.stage.close(); err != nil {
+			if err := tx.stage.Close(); err != nil {
 				t.Fatal(err)
 			}
 			d.reopen(t, tc.size)
@@ -427,7 +525,7 @@ func TestPublicationRetryEmptyPreparationFailure(t *testing.T) {
 	d.reopen(t, 0)
 	tx := d.begin(t, 0)
 	injected := errors.New("cannot identify writer")
-	d.auth.identifyFile = func(*os.File) (publicationIdentity, error) { return "", injected }
+	d.auth.identifyFile = func(*os.File) (containerfs.NativeObjectID, error) { return "", injected }
 	if _, err := tx.Commit(t.Context()); !errors.Is(err, injected) {
 		t.Fatalf("commit error = %v, want identity failure", err)
 	}

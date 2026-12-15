@@ -1,5 +1,7 @@
 const
   APPMODEL_ERROR_NO_PACKAGE = 15700;
+  ShortcutLockRetryLimit = 12;
+  ShortcutLockRetryDelayMs = 250;
   DesktopTask = 'desktopicon';
   DesktopLink = 'desktop';
   StartMenuLink = 'start_menu';
@@ -48,6 +50,46 @@ begin
   Result := (CompareText(Target, ExpandConstant('{app}\windshare.exe')) = 0) and (Trim(Arguments) = '');
 end;
 
+function TransientShortcutLock(const Path: String; Code: DWORD): Boolean;
+var
+  Attr: DWORD;
+begin
+  if (Code = ERROR_SHARING_VIOLATION_CODE) or (Code = ERROR_LOCK_VIOLATION_CODE) then
+    Result := True
+  else if Code = ERROR_ACCESS_DENIED_CODE then
+  begin
+    // Explorer, antivirus, or a closing delete-pending handle can return
+    // ACCESS_DENIED briefly. Stop immediately when the file is read-only.
+    Attr := GetFileAttributesW(Path);
+    Result := ((Attr <> INVALID_ATTRIBUTES) and ((Attr and FILE_ATTRIBUTE_READONLY) = 0)) or
+      ((Attr = INVALID_ATTRIBUTES) and (DLLGetLastError = ERROR_ACCESS_DENIED_CODE));
+  end
+  else
+    Result := False;
+end;
+
+function HashShortcut(const Path: String): String;
+var
+  Attempt: Integer;
+  Attr: DWORD;
+begin
+  for Attempt := 0 to ShortcutLockRetryLimit do
+  begin
+    try
+      Result := GetSHA256OfFile(Path);
+      if Attempt > 0 then
+        Trace('shortcut_hash_retried', 'file=' + ExtractFileName(Path) + ' attempts=' + IntToStr(Attempt + 1));
+      Exit;
+    except
+      Attr := GetFileAttributesW(Path);
+      if (Attempt = ShortcutLockRetryLimit) or ReplacedFile(Attr) or
+        ((Attr = INVALID_ATTRIBUTES) and MissingPath(DLLGetLastError)) then
+        RaiseException(GetExceptionMessage);
+      Sleep(ShortcutLockRetryDelayMs);
+    end;
+  end;
+end;
+
 function InspectShortcut(const Path, Kind: String): TShortcutState;
 var
   Attr: DWORD;
@@ -58,7 +100,7 @@ begin
     Result := scNotFile
   else if not RegQueryStringValue(HKCU, ShortcutKey, Kind, Receipt) then
     Result := scUnmanaged
-  else if GetSHA256OfFile(Path) <> Receipt then
+  else if HashShortcut(Path) <> Receipt then
     Result := scModified
   else
     Result := scManaged;
@@ -179,9 +221,33 @@ begin
   Result := not VarIsNull(Id) and not VarIsEmpty(Id) and (Id = ShortcutAppUserModelId);
 end;
 
+function CopyShortcutFile(const Staged, Path: String): Boolean;
+var
+  Attempt: Integer;
+  Code: DWORD;
+begin
+  Result := False;
+  for Attempt := 0 to ShortcutLockRetryLimit do
+  begin
+    if Boolean(CopyFileW(Staged, Path, True)) then
+    begin
+      if Attempt > 0 then
+        Trace('shortcut_copy_retried', 'file=' + ExtractFileName(Path) + ' attempts=' + IntToStr(Attempt + 1));
+      Result := True;
+      Exit;
+    end;
+    Code := DLLGetLastError;
+    if (Attempt = ShortcutLockRetryLimit) or not TransientShortcutLock(Path, Code) then
+      Exit;
+    Sleep(ShortcutLockRetryDelayMs);
+  end;
+end;
+
 function ReplaceShortcut(const Staged, Path, Kind: String): Boolean;
 var
   Temp: String;
+  Attempt: Integer;
+  Code: DWORD;
 begin
   // A redirected Programs folder or desktop can be on another volume. Switch
   // locally so a failed copy cannot truncate the existing link.
@@ -190,10 +256,49 @@ begin
   if not FileCopy(Staged, Temp, True) then
     Exit;
   try
-    Result := ManagedShortcut(Path, Kind) and Boolean(MoveFileExW(Temp, Path, MOVE_REPLACE));
+    for Attempt := 0 to ShortcutLockRetryLimit do
+    begin
+      if not ManagedShortcut(Path, Kind) then
+        Exit;
+      if Boolean(MoveFileExW(Temp, Path, MOVE_REPLACE)) then
+      begin
+        if Attempt > 0 then
+          Trace('shortcut_replace_retried', 'file=' + ExtractFileName(Path) + ' attempts=' + IntToStr(Attempt + 1));
+        Result := True;
+        Exit;
+      end;
+      Code := DLLGetLastError;
+      if (Attempt = ShortcutLockRetryLimit) or not TransientShortcutLock(Path, Code) then
+        Exit;
+      Sleep(ShortcutLockRetryDelayMs);
+    end;
   finally
     if not Result then
       DeleteFile(Temp);
+  end;
+end;
+
+function DeleteShortcutFile(const Path: String; var Failure: String): Boolean;
+var
+  Attempt: Integer;
+  Code: DWORD;
+begin
+  Result := False;
+  for Attempt := 0 to ShortcutLockRetryLimit do
+  begin
+    if TryDeleteInstalledFile(Path, Code) then
+    begin
+      if Attempt > 0 then
+        Trace('shortcut_delete_retried', 'file=' + ExtractFileName(Path) + ' attempts=' + IntToStr(Attempt + 1));
+      Result := True;
+      Exit;
+    end;
+    if (Attempt = ShortcutLockRetryLimit) or not TransientShortcutLock(Path, Code) then
+    begin
+      Failure := DeletionFailure(Code);
+      Exit;
+    end;
+    Sleep(ShortcutLockRetryDelayMs);
   end;
 end;
 
@@ -210,7 +315,7 @@ begin
     if not ReplaceShortcut(Staged, Path, Kind) then
       Exit;
   end
-  else if not ForceDirectories(ExtractFileDir(Path)) or not FileCopy(Staged, Path, True) then
+  else if not ForceDirectories(ExtractFileDir(Path)) or not CopyShortcutFile(Staged, Path) then
     Exit;
   if not RegWriteStringValue(HKCU, ShortcutKey, Kind, Digest) then
     Trace('shortcut_untracked', 'link=' + Kind + ' reason=receipt_write_failed recovery=remove_manually');
@@ -227,8 +332,15 @@ begin
   begin
     // Removing a desktop icon must not change a user's taskbar pins.
     if IsUninstaller then
-      UnpinShellLink(Path);
-    if not DeleteInstalledFile(Path, Failure) then
+    begin
+      try
+        UnpinShellLink(Path);
+      except
+        Trace('shortcut_unpin_failed', 'link=' + Kind);
+      end;
+    end;
+    // Explorer (including after UnpinShellLink) and antivirus briefly lock .lnk files.
+    if not DeleteShortcutFile(Path, Failure) then
     begin
       Trace('shortcut_removal_failed', 'link=' + Kind + ' reason=' + Failure + ' recovery=remove_manually');
       Result := srFailed;

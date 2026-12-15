@@ -27,6 +27,18 @@ func TestArgumentParsingReportsActionableDiagnostics(t *testing.T) {
 			wantExact:  true,
 		},
 		{
+			name:       "double-dash short help on share is unknown",
+			args:       []string{"share", "--h"},
+			wantPrefix: "share: unknown option \"--h\"\n",
+			wantExact:  true,
+		},
+		{
+			name:       "help with false value on share fails",
+			args:       []string{"share", "--help=false"},
+			wantPrefix: "share: --help does not take a value\n",
+			wantExact:  true,
+		},
+		{
 			name:       "unknown share alias option",
 			args:       []string{"s", "--not-registered"},
 			wantPrefix: "share: unknown option \"--not-registered\"\n",
@@ -237,6 +249,9 @@ func TestArgumentParsingRedactsURLFragmentsAndProtectsCredentialBoundaries(t *te
 			args []string
 		}{
 			{name: "password-stdin attached password", args: []string{"account", "login", "--password-stdin=" + secretCanary, "alice"}},
+			{name: "help attached secret", args: []string{"share", "--help=" + secretCanary}},
+			{name: "short help attached secret", args: []string{"get", "-h=" + secretCanary}},
+			{name: "double-dash short help attached secret", args: []string{"share", "--h=" + secretCanary}},
 			{name: "malformed triple dash attached secret", args: []string{"share", "---key=" + secretCanary}},
 			{name: "malformed leading equals attached secret", args: []string{"get", "--=" + secretCanary}},
 		} {

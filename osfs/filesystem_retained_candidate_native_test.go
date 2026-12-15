@@ -122,7 +122,7 @@ func reopenRetainedCandidateOutput(t *testing.T, fixture retainedCandidateFixtur
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reopened.BindDestination(ctx); err != nil {
+	if err := reopened.PrepareDestination(ctx); err != nil {
 		t.Fatalf("reopen bind = %v", err)
 	}
 	lookup, err := reopened.SelectOperation(ctx, fixture.intent.SelectionSpec(), receivecontract.AutomaticOperation())

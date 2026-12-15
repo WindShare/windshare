@@ -19,6 +19,7 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func TestReopenTruncatesValidTrailingRecordMissingNewline(t *testing.T) {
@@ -71,7 +72,7 @@ func TestReopenTruncatesValidTrailingRecordMissingNewline(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opDir, err := openDirHandle(opPath)
+	opDir, err := containerfs.OpenExistingContainer(opPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +99,7 @@ func TestReopenTruncatesValidTrailingRecordMissingNewline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := firstReopen.BindDestination(ctx); err != nil {
+	if err := firstReopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup1, err := firstReopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -170,7 +171,7 @@ func TestReadJournalStateRejectsUnterminatedSoleMetaHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opDir, err := openDirHandle(opPath)
+	opDir, err := containerfs.OpenExistingContainer(opPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +190,7 @@ func TestReadJournalStateRejectsUnterminatedSoleMetaHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(context.Background()); err != nil {
+	if err := reopen.PrepareDestination(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	byID, err := receivecontract.SelectOperationID(opID)
@@ -540,7 +541,7 @@ func TestOpenTaskJournalToleratesCompactionFailureWhenFileStaysOpen(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		_ = reopen.Close()
 		t.Fatal(err)
 	}
@@ -628,7 +629,7 @@ func TestJournalCompactionUnlinksTempFileOnCloseFailure(t *testing.T) {
 		t.Fatalf("auth.Close after failed compaction close = %v", err)
 	}
 
-	opDir, err := openDirHandle(opPath)
+	opDir, err := containerfs.OpenExistingContainer(opPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +648,7 @@ func TestJournalRejectsZeroFingerprintNonEmptyPartialWithoutClobberingPublishing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, seed)
@@ -672,7 +673,7 @@ func TestJournalRejectsZeroFingerprintNonEmptyPartialWithoutClobberingPublishing
 	if err := op.journal.recordPublishing(publishingEntry{
 		FileID: fid, Path: filePath, Revision: rev,
 		ExactSize: 1024, PartName: "guarded.part", CheckpointGen: 2, Fingerprint: pubFP,
-		PublicationIdentity: formatPublicationIdentity("publish"),
+		PublicationIdentity: formatNativeObjectID("publish"),
 	}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -707,7 +708,7 @@ func TestJournalRejectsZeroFingerprintNonEmptyPartialWithoutClobberingPublishing
 
 	// Reopening the rolled-back state.log must succeed with publishing preserved.
 	opPath := filepath.Join(root, ControlDirName, hex.EncodeToString(intent.OperationID().Bytes()))
-	opDir, err := openDirHandle(opPath)
+	opDir, err := containerfs.OpenExistingContainer(opPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -849,7 +850,7 @@ func mustEncodeTestMetaLine(t *testing.T, seed byte) []byte {
 		t.Fatal(err)
 	}
 	rec, err := metaToRecord(taskMeta{
-		ResultRoot:      nativeRootIdentity(1),
+		ResultRoot:      resultRootIdentity{Method: rootByNativeID, NativeID: containerfs.NumberedDirIdentity(1).NativeID},
 		Intent:          intent,
 		SelectionDigest: intent.SelectionSpec().Digest(),
 		Lifecycle:       journalLifecycleActive,

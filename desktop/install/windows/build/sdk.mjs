@@ -9,11 +9,11 @@ function hostArchitectures(hostArch) {
   throw new Error('Unsupported Windows SDK host architecture "' + hostArch + '"');
 }
 
-function requiredTools({ payloadKind, signingThumbprint }) {
+function requiredTools({ payloadKind, signing }) {
   const tools = ['rc.exe', 'mt.exe'];
   if (payloadKind !== 'classic') tools.push('makepri.exe');
   if (payloadKind === 'msix') tools.push('makeappx.exe');
-  if (signingThumbprint) tools.push('signtool.exe');
+  if (signing) tools.push('signtool.exe');
   return tools;
 }
 
@@ -36,13 +36,12 @@ export function resolveWindowsSdk(plan, env = process.env, hostArch = process.ar
   const arches = hostArchitectures(hostArch);
   const tools = requiredTools(plan);
   const preferred = env.WindowsSDKVersion?.trim().replace(/[\\/]+$/u, '');
-  const roots = new Set([
-    env.WindowsSdkDir,
+  const bins = new Set([
+    env.WindowsSdkDir?.trim(),
     env['ProgramFiles(x86)'] && join(env['ProgramFiles(x86)'], 'Windows Kits', '10'),
-  ].filter(Boolean));
+  ].filter(Boolean).map(root => join(root, 'bin')));
   const candidates = [];
-  for (const root of roots) {
-    const bin = join(root, 'bin');
+  for (const bin of bins) {
     if (!statSync(bin, { throwIfNoEntry: false })?.isDirectory()) continue;
     for (const entry of readdirSync(bin, { withFileTypes: true })) {
       if (entry.isDirectory() && sdkVersion.test(entry.name)) {

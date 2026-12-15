@@ -1,12 +1,63 @@
 package content
 
 import (
+	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
 )
+
+type observedManualClock struct {
+	testClock
+	reads atomic.Int64
+}
+
+func (c *observedManualClock) Now() time.Time {
+	c.reads.Add(1)
+	return c.testClock.Now()
+}
+
+func TestRevisionExpiryReadsManualClockOnlyOnDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := &observedManualClock{now: time.Unix(100, 0)}
+		file, record := fileRecord(t, 1)
+		stable := &testStableFile{data: []byte{1}}
+		store := newRevisionStore(t, &testRevisionSource{files: []*testStableFile{stable}}, clock, nil, file, record)
+		session := generousSession(t, store, "manual")
+		lease, err := session.OpenRevision(t.Context(), file)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Runtime timers can advance while the store clock is paused just before expiry.
+		const remaining = time.Millisecond
+		clock.Advance(LeaseTTL - remaining)
+		before := clock.reads.Load()
+		synctest.Sleep(LeaseTTL + remaining)
+		if reads := clock.reads.Load() - before; reads != 0 {
+			t.Fatalf("background reads of paused clock = %d", reads)
+		}
+
+		clock.Advance(remaining)
+		if err := session.ValidateLease(lease.ID(), lease.Descriptor()); !errors.Is(err, ErrLeaseExpired) {
+			t.Fatalf("validation at lease expiry = %v", err)
+		}
+		clock.Advance(RevisionResumeGrace)
+		synctest.Sleep(RevisionResumeGrace)
+		if stable.closed.Load() != 0 {
+			t.Fatal("runtime timer retired a manually timed revision")
+		}
+		if err := session.ValidateLease(lease.ID(), lease.Descriptor()); !errors.Is(err, ErrLeaseExpired) {
+			t.Fatalf("validation after grace = %v", err)
+		}
+		if stable.closed.Load() != 1 || store.pool.Snapshot().Used() != (CapacityUsage{}) {
+			t.Fatal("on-demand expiry did not release the idle file and capacity")
+		}
+	})
+}
 
 func TestRevisionExpirySettlesUnrenewedLeaseThenGraceWithoutTraffic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

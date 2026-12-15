@@ -4,9 +4,15 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/windshare/windshare/engine/relayconfig"
 )
 
 func (service *Service) Cancel(ctx context.Context, address string) error {
+	// A malformed target would look like a different relay during matching.
+	if err := relayconfig.ValidateRelayURL(address); err != nil {
+		return err
+	}
 	finish, interrupted, err := service.beginCancellation(ctx, address)
 	if err != nil {
 		return err

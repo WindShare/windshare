@@ -1,8 +1,8 @@
 use super::{
     SetupPage,
     dialog_host::{
-        OtherRunningSetup, ShareDisplay, operation_display, other_running_for_model,
-        setup_shows_progress,
+        DialogFeedback, OtherRunningSetup, ShareDisplay, operation_display,
+        other_running_for_model, setup_shows_progress,
     },
 };
 use crate::{
@@ -48,7 +48,7 @@ pub struct SetupDialog {
     pub(super) access_key: Entity<Input>,
     pub(super) frontend: Entity<Input>,
     pub(super) expanded_relay: Option<String>,
-    pub(super) feedback: Option<Result<Text, Box<windshare_host::Failure>>>,
+    pub(super) feedback: Option<DialogFeedback>,
     pub(super) in_flight_id: Option<String>,
     overlay_scope: FocusHandle,
     _subscriptions: Vec<Subscription>,

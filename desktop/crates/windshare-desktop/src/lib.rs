@@ -225,10 +225,10 @@ fn run(
 ) -> Result<std::process::ExitCode, live::RunError> {
     #[cfg(windows)]
     if arguments.kind() != LaunchKind::Diagnostic
-        && let Some(status) = windshare_activation::windows::share_target::handle_activation()
-            .map_err(|error| {
-                live::RunError::Launch(localization::activation_failure(error.as_ref()))
-            })?
+        && let Some(status) = windshare_activation::windows::share_target::handle_activation(
+            localization::localize_failure,
+        )
+        .map_err(|error| live::RunError::Launch(error.to_string()))?
     {
         return Ok(status);
     }

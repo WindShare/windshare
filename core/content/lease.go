@@ -108,7 +108,7 @@ func (s *RevisionStore) OpenRevisions(ctx context.Context, requests []OpenRevisi
 }
 
 func (s *RevisionStore) RenewLease(id LeaseID) (RevisionLease, error) {
-	now := s.clock.Now()
+	now := s.now()
 	s.reap(now)
 	s.pool.mu.Lock()
 	defer s.pool.mu.Unlock()
@@ -150,7 +150,7 @@ func (s *RevisionStore) EndLease(id LeaseID, kind LeaseEndKind) error {
 	if !kind.valid() {
 		return ErrInvalidLeaseEnd
 	}
-	now := s.clock.Now()
+	now := s.now()
 	// Expiry is authoritative detachment. Reaping first prevents a later caller
 	// from replacing that evidence or extending its recovery deadline.
 	s.reap(now)
@@ -200,7 +200,7 @@ func (s *RevisionStore) ValidateLease(id LeaseID, descriptor FileRevisionDescrip
 	if id.IsZero() || descriptor.ShareInstance().IsZero() || descriptor.FileID().IsZero() || descriptor.FileRevision().IsZero() {
 		return ErrInvalidLease
 	}
-	now := s.clock.Now()
+	now := s.now()
 	s.reap(now)
 	s.pool.mu.Lock()
 	defer s.pool.mu.Unlock()
@@ -325,7 +325,7 @@ func (s *RevisionStore) ReadBlock(ctx context.Context, leaseID LeaseID, ref Bloc
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	now := s.clock.Now()
+	now := s.now()
 	s.reap(now)
 	s.pool.mu.Lock()
 	if s.closed {
@@ -439,7 +439,7 @@ func (s *RevisionStore) finishRead(revision *revisionState, comparison RevisionC
 	if invalidate {
 		cleanups = s.invalidateIdentityLocked(revision.identity(), revision)
 	} else {
-		cleanup, retiredID, retired := s.retireRevisionIfIdleLocked(revision, s.clock.Now())
+		cleanup, retiredID, retired := s.retireRevisionIfIdleLocked(revision, s.now())
 		if retired {
 			s.refreshExpiryLocked()
 		}

@@ -24,7 +24,7 @@ import (
 
 type admissionOutput struct{}
 
-func (admissionOutput) BindDestination(context.Context) error {
+func (admissionOutput) PrepareDestination(context.Context) error {
 	return nil
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const (
@@ -39,14 +40,13 @@ type journalRecord struct {
 	Kind string `json:"k"`
 
 	// Meta record ("meta")
-	Intent               json.RawMessage    `json:"intent,omitempty"`
-	SelectionDigest      string             `json:"sel,omitempty"`
-	Redownload           bool               `json:"redl,omitempty"`
-	ResultRootFileNumber uint64             `json:"root_file_number,omitempty"`
-	ResultRootFallback   rootIdentityMethod `json:"root_fallback,omitempty"`
-	Lifecycle            string             `json:"life,omitempty"`
-	Attention            string             `json:"attn,omitempty"`
-	StateGen             uint64             `json:"sgen,omitempty"`
+	Intent          json.RawMessage    `json:"intent,omitempty"`
+	SelectionDigest string             `json:"sel,omitempty"`
+	Redownload      bool               `json:"redl,omitempty"`
+	ResultRoot      resultRootIdentity `json:"result_root,omitzero"`
+	Lifecycle       string             `json:"life,omitempty"`
+	Attention       string             `json:"attn,omitempty"`
+	StateGen        uint64             `json:"sgen,omitempty"`
 
 	// Name mapping record ("name")
 	LogicalPath       string `json:"lpath,omitempty"`
@@ -55,17 +55,17 @@ type journalRecord struct {
 	Directory         bool   `json:"dir,omitempty"`
 
 	// File state records ("partial", "publishing", "delivered", "retired")
-	FileID              string              `json:"fid,omitempty"`
-	Path                string              `json:"path,omitempty"`
-	Revision            string              `json:"rev,omitempty"`
-	Metadata            string              `json:"meta,omitempty"`
-	ExactSize           uint64              `json:"size,omitempty"`
-	PartName            string              `json:"part,omitempty"`
-	Ranges              []content.Range     `json:"ranges,omitempty"`
-	CheckpointGen       uint64              `json:"cgen,omitempty"`
-	BlockedReason       uint16              `json:"blk,omitempty"`
-	Fingerprint         string              `json:"fp,omitempty"`
-	PublicationIdentity publicationIdentity `json:"pub_id,omitempty"`
+	FileID              string          `json:"fid,omitempty"`
+	Path                string          `json:"path,omitempty"`
+	Revision            string          `json:"rev,omitempty"`
+	Metadata            string          `json:"meta,omitempty"`
+	ExactSize           uint64          `json:"size,omitempty"`
+	PartName            string          `json:"part,omitempty"`
+	Ranges              []content.Range `json:"ranges,omitempty"`
+	CheckpointGen       uint64          `json:"cgen,omitempty"`
+	BlockedReason       uint16          `json:"blk,omitempty"`
+	Fingerprint         string          `json:"fp,omitempty"`
+	PublicationIdentity nativeObjectID  `json:"pub_id,omitempty"`
 }
 
 // taskHeader holds the immutable creation fields persisted on the first record
@@ -133,7 +133,7 @@ type publishingEntry struct {
 	CheckpointGen       uint64
 	BlockedReason       transfer.ItemBlockReason
 	Fingerprint         [stageFingerprintBytes]byte
-	PublicationIdentity publicationIdentity
+	PublicationIdentity nativeObjectID
 }
 
 type deliveredEntry struct {
@@ -186,21 +186,19 @@ func (s *journalState) apply(rec journalRecord) error {
 
 // The chosen evidence is immutable. Reject mixed or absent methods rather
 // than letting a damaged header silently downgrade a directory reservation.
-func decodeRootIdentity(kind receivecontract.ContainerEntryKind, number uint64, fallback rootIdentityMethod) (resultRootIdentity, error) {
+func (id resultRootIdentity) validFor(kind receivecontract.ContainerEntryKind) bool {
 	switch kind {
 	case receivecontract.ContainerEntrySingleFile:
-		if number == 0 && fallback == "" {
-			return resultRootIdentity{}, nil
-		}
+		return id == (resultRootIdentity{})
 	case receivecontract.ContainerEntryResultRoot:
-		if number != 0 && fallback == "" {
-			return nativeRootIdentity(number), nil
-		}
-		if number == 0 && (fallback == rootByMarker || fallback == rootByReservation) {
-			return resultRootIdentity{Method: fallback}, nil
+		switch id.Method {
+		case rootByNativeID:
+			return id.NativeID.Valid()
+		case rootByMarker, rootByReservation:
+			return id.NativeID == ""
 		}
 	}
-	return resultRootIdentity{}, fmt.Errorf("%w: invalid result root identity", errJournalCorrupt)
+	return false
 }
 
 func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
@@ -212,12 +210,11 @@ func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
 		return taskHeader{}, fmt.Errorf("%w: decode intent: %w", errJournalCorrupt, err)
 	}
 	res, _ := intent.MaterializationPlan().DestinationReservation()
-	identity, err := decodeRootIdentity(res.EntryKind(), rec.ResultRootFileNumber, rec.ResultRootFallback)
-	if err != nil {
-		return taskHeader{}, err
+	if !rec.ResultRoot.validFor(res.EntryKind()) {
+		return taskHeader{}, fmt.Errorf("%w: invalid result root identity", errJournalCorrupt)
 	}
 	return taskHeader{
-		ResultRoot:      identity,
+		ResultRoot:      rec.ResultRoot,
 		Intent:          intent,
 		SelectionDigest: intent.SelectionSpec().Digest(),
 		Redownload:      rec.Redownload,
@@ -323,7 +320,7 @@ func (s *journalState) applyPublishing(rec journalRecord) error {
 		return err
 	}
 	if rec.Path == "" || rec.PartName == "" || rec.CheckpointGen == 0 ||
-		(rec.PublicationIdentity != "" && !rec.PublicationIdentity.valid()) {
+		(rec.PublicationIdentity != "" && !rec.PublicationIdentity.Valid()) {
 		return fmt.Errorf("%w: invalid publishing record", errJournalCorrupt)
 	}
 	delete(s.partials, rec.Path)
@@ -426,10 +423,7 @@ func metaToRecord(meta taskMeta, includeIntent bool) (journalRecord, error) {
 		rec.Intent = encoded
 		rec.SelectionDigest = hex.EncodeToString(meta.SelectionDigest[:])
 		rec.Redownload = meta.Redownload
-		rec.ResultRootFileNumber = meta.ResultRoot.Number
-		if meta.ResultRoot.Method != rootByNumber {
-			rec.ResultRootFallback = meta.ResultRoot.Method
-		}
+		rec.ResultRoot = meta.ResultRoot
 	}
 	return rec, nil
 }
@@ -567,8 +561,8 @@ func readBoundedJournalLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 // replaying file-level progress entries. Callers that need mutable lifecycle
 // state, full integrity validation, or per-file checkpoints must use
 // readJournalState.
-func readJournalHeader(opDir *Dir) (taskHeader, error) {
-	f, err := openJournalHeaderFile(opDir)
+func readJournalHeader(opDir *containerfs.Dir) (taskHeader, error) {
+	f, err := containerfs.OpenChildFileRetry(opDir, journalFileName, os.O_RDONLY, 0, containerfs.OpenRetryShort)
 	if err != nil {
 		return taskHeader{}, err
 	}
@@ -604,7 +598,7 @@ func readJournalHeader(opDir *Dir) (taskHeader, error) {
 // enforces that its OperationID matches the enclosing scratch directory name.
 // Binding directory identity and journal OperationID together ensures each
 // per-directory task.lock protects only its own public output reservation.
-func readVerifiedJournalHeader(opDir *Dir, expectedOpID receivecontract.OperationID) (taskHeader, error) {
+func readVerifiedJournalHeader(opDir *containerfs.Dir, expectedOpID receivecontract.OperationID) (taskHeader, error) {
 	header, err := readJournalHeader(opDir)
 	if err != nil {
 		return taskHeader{}, err
@@ -620,8 +614,8 @@ func readVerifiedJournalHeader(opDir *Dir, expectedOpID receivecontract.Operatio
 // mid-write crash, even if the JSON payload and CRC happen to be intact) are
 // treated as an uncommitted torn tail to be truncated before appending.
 // Corruption in earlier lines or a missing meta header returns errJournalCorrupt.
-func readJournalState(opDir *Dir) (journalState, int64, error) {
-	f, err := openChildFile(opDir, journalFileName, os.O_RDONLY, 0)
+func readJournalState(opDir *containerfs.Dir) (journalState, int64, error) {
+	f, err := containerfs.OpenChildFile(opDir, journalFileName, os.O_RDONLY, 0)
 	if err != nil {
 		return newJournalState(), 0, err
 	}

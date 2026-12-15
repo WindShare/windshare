@@ -1,9 +1,6 @@
 import { chmod, copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-const CHANNELS = new Set(['development', 'release']);
-const ARCHITECTURES = new Set(['arm64', 'x64']);
-
 export const MACOS_MIN_SYSTEM_VERSION = '13.0';
 export const MACOS_SERVICE_SELECTOR = 'shareSelection';
 export const MACOS_DOCUMENT_TYPE_ROLE = 'Viewer';
@@ -12,20 +9,11 @@ export const MACOS_DOCUMENT_CONTENT_TYPES = Object.freeze(['public.item', 'publi
 export const MACOS_SERVICE_SEND_FILE_TYPES = Object.freeze(['public.item']);
 export const MACOS_SERVICE_SEND_TYPES = Object.freeze(['public.file-url']);
 
-export function macosIdentity({ channel = 'development', version, architecture = 'arm64' } = {}) {
-  if (!CHANNELS.has(channel)) throw new Error('Unknown installation channel');
-  if (!ARCHITECTURES.has(architecture)) throw new Error('Unsupported macOS architecture');
-  if (channel === 'release' && !version) {
-    throw new Error('Release packaging requires an explicit package version');
-  }
-  const { shortVersion, bundleVersion } = resolveVersions(version);
+export function macosChannelIdentity(channel) {
   const release = channel === 'release';
   const bundleId = release ? 'top.ourworld.WindShare' : 'top.ourworld.WindShare.Development';
   return {
     channel,
-    version: shortVersion,
-    bundleVersion,
-    architecture,
     bundleId,
     appName: release ? 'WindShare.app' : 'WindShare Dev.app',
     bundleName: release ? 'WindShare' : 'WindShare Dev',
@@ -37,25 +25,12 @@ export function macosIdentity({ channel = 'development', version, architecture =
   };
 }
 
-function resolveVersions(version) {
-  if (!version) {
-    const now = new Date();
-    const days = Math.max(
-      0,
-      Math.floor(now.valueOf() / 86_400_000) - Math.floor(Date.UTC(2026, 0, 1) / 86_400_000),
-    );
-    const tick = Math.floor((now.valueOf() % 86_400_000) / 2000);
-    return { shortVersion: `0.1.${days}`, bundleVersion: `0.1.${days}.${tick}` };
+export function macosBundleVersions(bundleVersion) {
+  const match = /^(\d+\.\d+\.\d+)(?:\.\d+)?$/u.exec(bundleVersion);
+  if (!match) {
+    throw new Error(`Invalid macOS bundle version "${bundleVersion}": expected X.Y.Z or X.Y.Z.W`);
   }
-  const clean = String(version).replace(/^v/u, '');
-  if (!/^\d+\.\d+\.\d+(?:\.\d+)?$/u.test(clean)) {
-    throw new Error('macOS package version must use numeric dot-separated components (X.Y.Z or X.Y.Z.W)');
-  }
-  const parts = clean.split('.');
-  return {
-    shortVersion: parts.slice(0, 3).join('.'),
-    bundleVersion: clean,
-  };
+  return { version: match[1], bundleVersion };
 }
 
 const xml = value => String(value)

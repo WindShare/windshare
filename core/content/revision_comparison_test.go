@@ -38,6 +38,24 @@ func TestSourceMetadataSeparatesReopenFromObservedChange(t *testing.T) {
 	}
 }
 
+func TestOnlyConfirmedDriftInvalidatesAnOpenRevision(t *testing.T) {
+	for _, test := range []struct {
+		err  error
+		want bool
+	}{
+		{ErrRevisionDrift, true},
+		{ErrSourceDrift, true},
+		{WithRevisionComparison(ErrSourceDrift, RevisionComparisonMismatch), true},
+		{WithRevisionComparison(ErrSourceDrift, RevisionComparisonUnavailable), false},
+		{ErrRevisionUnavailable, false},
+		{ErrRevisionStale, false},
+	} {
+		if got := IsRevisionInvalidated(test.err); got != test.want {
+			t.Errorf("IsRevisionInvalidated(%v, comparison=%v) = %t, want %t", test.err, RevisionComparisonOf(test.err), got, test.want)
+		}
+	}
+}
+
 func TestRevisionComparisonExplainsApplicabilityWithoutClaimingByteAgreement(t *testing.T) {
 	evidence := knownRevisionEvidence(t)
 	geometry, _ := NewFileGeometry(evidence.ExpectedSize(), evidence.ChunkSize())

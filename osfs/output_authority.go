@@ -36,11 +36,11 @@ func NewOutputAuthority(cfg OutputConfig) (*OutputAuthority, error) {
 	return &OutputAuthority{runtime: runtimeAuthority}, nil
 }
 
-func (authority *OutputAuthority) BindDestination(ctx context.Context) error {
+func (authority *OutputAuthority) PrepareDestination(ctx context.Context) error {
 	if authority == nil || authority.runtime == nil {
 		return output.DiagnoseFailure(output.FailureDestinationBinding, transfer.ErrInvalidOutputBinding)
 	}
-	return authority.runtime.BindDestination(ctx)
+	return authority.runtime.PrepareDestination(ctx)
 }
 
 func (authority *OutputAuthority) SelectOperation(

@@ -1,0 +1,223 @@
+//go:build windows || linux || darwin
+
+package output
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/windshare/windshare/core/content"
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/transfer"
+)
+
+const recoveryFileSize = 2
+
+func prepareRecoveryCheckpoint(t *testing.T, kind string) *displacedDownload {
+	t.Helper()
+	ctx := t.Context()
+	d := newPublicationIdentityDownload(t, recoveryFileSize, nil, diagnostics.Sink{})
+	tx := d.begin(t, 0).(*fileTransaction)
+	if err := tx.WriteRange(ctx, 0, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if kind == "publishing" {
+		if err := tx.WriteRange(ctx, 1, []byte("b")); err != nil {
+			t.Fatal(err)
+		}
+		// Fail after the intent is durable, without depending on a platform rename race.
+		tx.physLeaf = ""
+		if _, err := tx.Commit(ctx); err == nil {
+			t.Fatal("expected publication failure")
+		}
+	}
+	d.reopen(t, recoveryFileSize)
+	if !tx.settled || len(tx.session.activeFiles) != 0 || tx.parentState.activeFiles != 0 {
+		t.Fatal("PauseTree left the old transaction active")
+	}
+	return d
+}
+
+func changedRecoverySource(t *testing.T, d *displacedDownload) transfer.MaterializationFile {
+	t.Helper()
+	return testMaterializationFileWithIDs(t, d.session, d.session.intent, d.file.Descriptor().FileID(),
+		testID16[content.FileRevision](retrySeed+4), retryLeaf, recoveryFileSize+1, d.file.ParentMaterialization().Admission())
+}
+
+func blockChangedSource(t *testing.T, d *displacedDownload) {
+	t.Helper()
+	start, err := d.session.BeginFile(t.Context(), changedRecoverySource(t, d))
+	settlement, _ := start.ImmediateSettlement()
+	if _, reason, ok := settlement.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockRevisionConflict {
+		t.Fatalf("changed source = %v, %v, %v", settlement.Kind(), reason, err)
+	}
+}
+
+func assertSavedRecoveryItem(t *testing.T, d *displacedDownload, want RecoveryItemState, bytes uint64) {
+	t.Helper()
+	if _, err := d.session.PauseTree(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := ListOperations(t.Context(), d.root)
+	if err != nil || len(inv.Summaries()) != 1 {
+		t.Fatalf("inventory = %+v, %v", inv, err)
+	}
+	summary := inv.Summaries()[0]
+	items := summary.Items()
+	if len(items) != 1 || items[0].State() != want || summary.StagedBytes() != bytes {
+		t.Fatalf("saved items = %+v, bytes = %d, want state %v and %d bytes", items, summary.StagedBytes(), want, bytes)
+	}
+}
+
+func TestRecoveryJournalRetriesRejectedRevisionUpdates(t *testing.T) {
+	for _, tc := range []struct {
+		kind  string
+		bytes uint64
+	}{{"partial", 1}, {"publishing", 2}} {
+		t.Run(tc.kind, func(t *testing.T) {
+			d := prepareRecoveryCheckpoint(t, tc.kind)
+			failOnce := func(kind string) error {
+				if kind != tc.kind {
+					t.Fatalf("record = %s, want %s", kind, tc.kind)
+				}
+				d.session.op.journal.appendHook = nil
+				return fs.ErrPermission
+			}
+			d.session.op.journal.appendHook = failOnce
+			blockChangedSource(t, d)
+			assertSavedRecoveryItem(t, d, RecoveryItemBlocked, tc.bytes)
+
+			d.reopen(t, recoveryFileSize)
+			d.session.op.journal.appendHook = failOnce
+			d.begin(t, tc.bytes)
+			assertSavedRecoveryItem(t, d, RecoveryItemResumable, tc.bytes)
+		})
+	}
+}
+
+func TestRecoveryJournalKeepsVerifiedProgressOnAnnotationFailure(t *testing.T) {
+	d := prepareRecoveryCheckpoint(t, "partial")
+	stream, err := diagnostics.NewStream(32, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.auth.diagnostics = stream.Sink()
+	attempts := 0
+	d.session.op.journal.appendHook = func(string) error { attempts++; return fs.ErrPermission }
+	blockChangedSource(t, d)
+	if attempts != 2 {
+		t.Fatalf("append attempts = %d", attempts)
+	}
+	stream.Close()
+	sawFailure := false
+	for rec := range stream.Records() {
+		p := rec.Payload()
+		if p.Get("runtime_decision").Text() == "retained" && p.Get("checkpoint_decision").Text() == "partial_revision_conflict" &&
+			p.Get("failed").Bool() && p.Get("native_error_class").Text() == NativeErrorAccessDenied.String() &&
+			rec.Correlation().Get("file_id").Text() == diagnostics.Identity(d.file.Descriptor().FileID().Bytes()).Text() {
+			sawFailure = true
+		}
+	}
+	if !sawFailure {
+		t.Fatal("missing correlated recovery failure trace")
+	}
+
+	d.reopen(t, recoveryFileSize)
+	blockChangedSource(t, d)
+	d.reopen(t, recoveryFileSize)
+	d.session.op.journal.appendHook = func(string) error { return fs.ErrPermission }
+	tx := d.begin(t, 1)
+	d.session.op.journal.appendHook = nil
+	if err := tx.WriteRange(t.Context(), 1, []byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Pause(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertSavedRecoveryItem(t, d, RecoveryItemResumable, recoveryFileSize)
+}
+
+func TestRecoveryJournalFlushesAppliedUpdateWithoutAppendingTwice(t *testing.T) {
+	d := prepareRecoveryCheckpoint(t, "partial")
+	j := d.session.op.journal
+	writes, syncs := 0, 0
+	j.file = &settlementFaultJournalFile{
+		base:      j.file,
+		writeHook: func(base journalFile, b []byte, off int64) (int, error) { writes++; return base.WriteAt(b, off) },
+		syncHook: func(base journalFile) error {
+			syncs++
+			if syncs == 1 {
+				return fs.ErrPermission
+			}
+			return base.Sync()
+		},
+	}
+	blockChangedSource(t, d)
+	assertSavedRecoveryItem(t, d, RecoveryItemBlocked, 1)
+	if writes != 1 || syncs != 2 {
+		t.Fatalf("writes = %d, syncs = %d", writes, syncs)
+	}
+}
+
+func TestRecoveryJournalUnavailableStopsAdmission(t *testing.T) {
+	d := prepareRecoveryCheckpoint(t, "publishing")
+	blockChangedSource(t, d)
+	d.reopen(t, recoveryFileSize)
+	j := d.session.op.journal
+	attempts := 0
+	j.appendHook = func(string) error { attempts++; return fs.ErrClosed }
+	_, err := d.session.BeginFile(t.Context(), d.file)
+	assertOutputStateIODiagnostic(t, err, FailureDurability, fs.ErrClosed)
+	if attempts != 1 || len(d.session.activeFiles) != 0 {
+		t.Fatalf("attempts=%d, active files=%d", attempts, len(d.session.activeFiles))
+	}
+	d.reopen(t, recoveryFileSize)
+	d.begin(t, recoveryFileSize)
+}
+
+func TestRecoveryJournalFailedRollbackPausesImmediately(t *testing.T) {
+	d := prepareRecoveryCheckpoint(t, "partial")
+	j := d.session.op.journal
+	broken := &faultyJournalFile{
+		base:         j.file,
+		writeAtHook:  func(base journalFile, b []byte, off int64) (int, error) { return base.WriteAt(b[:len(b)/2], off) },
+		truncateHook: func(journalFile, int64) error { return fs.ErrPermission },
+	}
+	j.file = broken
+	_, err := d.session.BeginFile(t.Context(), changedRecoverySource(t, d))
+	assertOutputStateIODiagnostic(t, err, FailureDurability, errJournalTailDirty)
+	if broken.writeCalls != 1 || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("writes=%d, error=%v", broken.writeCalls, err)
+	}
+	d.reopen(t, recoveryFileSize)
+	d.begin(t, 1)
+}
+
+func TestRecoveryJournalRequiresRetirementBeforeReplacingFileID(t *testing.T) {
+	for _, kind := range []string{"partial", "publishing"} {
+		t.Run(kind, func(t *testing.T) {
+			d := prepareRecoveryCheckpoint(t, kind)
+			other := testMaterializationFile(t, d.session, d.session.intent, retrySeed+3, retryLeaf, recoveryFileSize, d.file.ParentMaterialization().Admission())
+			target := other.Target()
+			path := filepath.Join(d.session.op.opDir.Path(), partFileName(target.FileID(), target.Locator().Digest()))
+			d.session.op.journal.appendHook = func(string) error { return fs.ErrPermission }
+			_, err := d.session.BeginFile(t.Context(), other)
+			assertFileLocalOutputStateIOFault(t, err, fs.ErrPermission)
+			if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("fresh stage created before retirement: %v", err)
+			}
+			d.session.op.journal.appendHook = nil
+			d.file = other
+			d.begin(t, 0)
+		})
+	}
+}

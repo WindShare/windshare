@@ -1,8 +1,6 @@
-use super::ACTIVATION_TOKEN_ENV;
+use super::{ACTIVATION_TOKEN_ENV, is_executable_file};
 use std::{
     ffi::OsStr,
-    fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -12,7 +10,6 @@ use std::{
 mod tests;
 
 const TITLE: &str = "WindShare";
-const EXECUTABLE_BIT_MASK: u32 = 0o111;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DialogCommand {
@@ -64,7 +61,10 @@ fn spawn_failure_dialog_with(
         return None;
     }
     for candidate in dialog_candidates(desktop_env, message) {
-        if let Some(child) = spawn_dialog_candidate(&candidate, path_var) {
+        if let Some(child) = helper_paths(candidate.program, path_var)
+            .filter(|path| is_executable_file(path))
+            .find_map(|path| spawn_dialog_candidate(&candidate, &path))
+        {
             return Some(child);
         }
     }
@@ -75,9 +75,18 @@ fn spawn_failure_dialog_with(
     None
 }
 
-fn spawn_dialog_candidate(candidate: &DialogCommand, path_var: Option<&OsStr>) -> Option<Child> {
-    let executable = find_executable_in_path(candidate.program, path_var)?;
-    match Command::new(&executable)
+fn helper_paths(program: &'static str, path_var: Option<&OsStr>) -> impl Iterator<Item = PathBuf> {
+    path_var
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        // Empty and relative entries would let the host's working directory
+        // influence which program displays an error.
+        .filter(|dir| dir.is_absolute())
+        .map(move |dir| dir.join(program))
+}
+
+fn spawn_dialog_candidate(candidate: &DialogCommand, executable: &Path) -> Option<Child> {
+    match Command::new(executable)
         .args(&candidate.args)
         .env_remove(ACTIVATION_TOKEN_ENV)
         .stdin(Stdio::null())
@@ -143,18 +152,5 @@ fn prefers_kde_dialog(desktop_env: Option<&str>) -> bool {
         value
             .split(':')
             .any(|segment| segment.trim().eq_ignore_ascii_case("kde"))
-    })
-}
-
-fn find_executable_in_path(program: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
-    let path_var = path_var?;
-    std::env::split_paths(path_var)
-        .map(|dir| dir.join(program))
-        .find(|candidate| is_executable_file(candidate))
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|metadata| {
-        metadata.is_file() && metadata.permissions().mode() & EXECUTABLE_BIT_MASK != 0
     })
 }

@@ -1,14 +1,17 @@
 package relaysetup
 
-import (
-	"context"
-)
+import "context"
 
 func ownsPending(current Snapshot, pending *PendingSetup) error {
-	if current.Pending == nil || current.Pending.OperationID != pending.OperationID {
-		return ErrSetupSuperseded
+	if current.Pending != nil && current.Pending.OperationID == pending.OperationID {
+		return nil
 	}
-	return nil
+	// Cancellation frees the pairing slot before the relay confirms revocation.
+	// Another pairing may already own that slot when this operation resumes.
+	if work, ok := current.revocations[pending.OperationID]; ok {
+		return work.failure(ErrSetupSuperseded)
+	}
+	return ErrSetupSuperseded
 }
 
 func (run *workflow) currentPending(pending *PendingSetup) (Snapshot, error) {

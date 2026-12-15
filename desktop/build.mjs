@@ -1,7 +1,7 @@
+import './node-runtime.mjs';
 import { spawnSync } from 'node:child_process';
 import { copyFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 
 const MAX_CARGO_OUTPUT_BYTES = 64 * 1024 * 1024;
 const WINDOWS_BOOTSTRAP = 'windshare-bootstrap';
@@ -90,7 +90,7 @@ export async function buildDesktop(command, env = process.env) {
   return { executable, library, ...(shell ? { shell } : {}) };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
   const args = process.argv.slice(2);
   const separator = args.indexOf('--');
   const command = separator < 0 ? args : args.slice(0, separator);

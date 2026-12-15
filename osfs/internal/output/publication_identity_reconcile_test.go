@@ -13,12 +13,13 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func newPublicationIdentityDownload(
 	t *testing.T,
 	size uint64,
-	identify func(*os.File) (publicationIdentity, error),
+	identify func(*os.File) (containerfs.NativeObjectID, error),
 	sink diagnostics.Sink,
 ) *displacedDownload {
 	t.Helper()
@@ -31,7 +32,7 @@ func newPublicationIdentityDownload(
 	if identify != nil {
 		auth.identifyFile = identify
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := auth.SelectOperation(ctx, testSelectionSpec(t, retrySeed), receivecontract.AutomaticOperation())
@@ -66,7 +67,7 @@ func reopenWithIdentity(
 	t *testing.T,
 	d *displacedDownload,
 	size uint64,
-	identify func(*os.File) (publicationIdentity, error),
+	identify func(*os.File) (containerfs.NativeObjectID, error),
 	sink diagnostics.Sink,
 ) {
 	t.Helper()
@@ -85,7 +86,7 @@ func reopenWithIdentity(
 		auth.identifyFile = identify
 	}
 	d.auth = auth
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := auth.SelectOperation(ctx, testSelectionSpec(t, retrySeed), receivecontract.AutomaticOperation())
@@ -102,40 +103,13 @@ func reopenWithIdentity(
 	d.file = testMaterializationFile(t, s, intent, retrySeed+2, retryLeaf, size, dir)
 }
 
-func volatileFileIdentity(*os.File) (publicationIdentity, error) { return "", nil }
+func volatileFileIdentity(*os.File) (containerfs.NativeObjectID, error) { return "", nil }
 
 func TestRecoveryDoesNotInferDeliveryForAnotherFile(t *testing.T) {
 	ctx := t.Context()
 	const size = 32 << 10
-	d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
 	data := makePatternPayload(size, retrySeed)
-	tx := d.begin(t, 0)
-	if err := tx.WriteRange(ctx, 0, data); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Checkpoint(ctx); err != nil {
-		t.Fatal(err)
-	}
-	lost := errors.New("lost receipt")
-	j := d.session.op.journal
-	j.appendHook = func(kind string) error {
-		if kind == "delivered" {
-			return lost
-		}
-		return nil
-	}
-	_, err := tx.Commit(ctx)
-	j.appendHook = nil
-	if !errors.Is(err, lost) {
-		t.Fatalf("commit = %v", err)
-	}
-	pub, ok := j.lookupPublishing(d.file.MaterializationRelativePath().String())
-	if !ok {
-		t.Fatal("missing publishing record")
-	}
-	if pub.PublicationIdentity == "" {
-		t.Skip("test filesystem does not provide persistent native file identities")
-	}
+	d := publishWithoutReceipt(t, data)
 	original := filepath.Join(d.root, "original")
 	if err := os.Rename(d.final, original); err != nil {
 		t.Fatal(err)
@@ -180,11 +154,10 @@ func TestRecoveryDoesNotInferDeliveryForAnotherFile(t *testing.T) {
 	}
 }
 
-func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
+func publishWithoutReceipt(t *testing.T, data []byte) *displacedDownload {
+	t.Helper()
 	ctx := t.Context()
-	const size = 32 << 10
-	d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
-	data := makePatternPayload(size, retrySeed)
+	d := newPublicationIdentityDownload(t, uint64(len(data)), nil, diagnostics.Sink{})
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, data); err != nil {
 		t.Fatal(err)
@@ -205,12 +178,61 @@ func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
 	}
 	j.appendHook = nil
 	pub, ok := j.lookupPublishing(d.file.MaterializationRelativePath().String())
-	if !ok || pub.PublicationIdentity == "" {
+	if !ok {
+		t.Fatal("missing publishing record")
+	}
+	if pub.PublicationIdentity == "" {
 		t.Skip("test filesystem does not provide persistent native file identities")
 	}
+	return d
+}
 
+func TestInferredDeliveryRetriesTransientOpenOnce(t *testing.T) {
+	ctx := t.Context()
+	const size = 32 << 10
+	d := publishWithoutReceipt(t, makePatternPayload(size, retrySeed))
+	d.reopen(t, size)
+	id, path := d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String()
+	attempts := 0
+	cause := os.ErrPermission
+	d.auth.openReadOnly = func(*containerfs.Dir, string) (*os.File, error) {
+		attempts++
+		return nil, &os.PathError{Op: "stat", Path: d.final, Err: cause}
+	}
+	if _, found, err := d.session.LookupDelivery(ctx, id, path); found || !errors.Is(err, os.ErrPermission) || attempts != 1 {
+		t.Fatalf("permission failure: found=%v err=%v attempts=%d", found, err, attempts)
+	}
+	attempts = 0
+	cause = testMetadataIO
+	if _, found, err := d.session.LookupDelivery(ctx, id, path); found || !errors.Is(err, testMetadataIO) || attempts != 2 {
+		t.Fatalf("persistent I/O failure: found=%v err=%v attempts=%d", found, err, attempts)
+	}
+	attempts = 0
+	if _, err := d.session.BeginFile(ctx, d.file); !errors.Is(err, testMetadataIO) || attempts != 2 {
+		t.Fatalf("admission: err=%v attempts=%d", err, attempts)
+	}
+	if _, ok := d.session.op.journal.lookupPublishing(path); !ok {
+		t.Fatal("lost publishing evidence after I/O failure")
+	}
+	attempts = 0
+	d.auth.openReadOnly = func(dir *containerfs.Dir, name string) (*os.File, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, testMetadataIO
+		}
+		return openReadOnlyChild(dir, name)
+	}
+	if _, found, err := d.session.LookupDelivery(ctx, id, path); !found || err != nil || attempts != 2 {
+		t.Fatalf("transient I/O failure: found=%v err=%v attempts=%d", found, err, attempts)
+	}
+}
+
+func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
+	ctx := t.Context()
+	const size = 32 << 10
+	d := publishWithoutReceipt(t, makePatternPayload(size, retrySeed))
 	injected := errors.New("transient identity query failure")
-	reopenWithIdentity(t, d, size, func(*os.File) (publicationIdentity, error) {
+	reopenWithIdentity(t, d, size, func(*os.File) (containerfs.NativeObjectID, error) {
 		return "", injected
 	}, diagnostics.Sink{})
 	if _, found, err := d.session.LookupDelivery(ctx, d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String()); found || !errors.Is(err, injected) {
@@ -359,20 +381,20 @@ func TestVolatileVolumeRecoversCorruptedStageByRedownloading(t *testing.T) {
 }
 
 func TestJournalValidatesPublicationIdentity(t *testing.T) {
-	for _, good := range []publicationIdentity{
-		formatPublicationIdentity("sample"),
+	for _, good := range []containerfs.NativeObjectID{
+		containerfs.FormatNativeObjectID("sample"),
 	} {
-		if !good.valid() {
+		if !good.Valid() {
 			t.Fatalf("valid identity rejected: %q", good)
 		}
 	}
-	for _, bad := range []publicationIdentity{
+	for _, bad := range []containerfs.NativeObjectID{
 		"",
-		publicationIdentity("coverage-v1:" + strings.Repeat("a", 64)),
+		containerfs.NativeObjectID("coverage-v1:" + strings.Repeat("a", 64)),
 		"native-v1:abcd",
-		publicationIdentity("native-v1:" + strings.Repeat("z", 64)),
+		containerfs.NativeObjectID("native-v1:" + strings.Repeat("z", 64)),
 	} {
-		if bad.valid() {
+		if bad.Valid() {
 			t.Fatalf("malformed identity accepted: %q", bad)
 		}
 	}
@@ -394,7 +416,7 @@ func TestJournalValidatesPublicationIdentity(t *testing.T) {
 
 	// Partial records must never carry a publication identity.
 	partialWithID := partialToRecord(p)
-	partialWithID.PublicationIdentity = formatPublicationIdentity("unexpected")
+	partialWithID.PublicationIdentity = containerfs.FormatNativeObjectID("unexpected")
 	state := newJournalState()
 	if err := state.apply(partialWithID); !errors.Is(err, errJournalCorrupt) {
 		t.Fatalf("partial with pub_id = %v, want errJournalCorrupt", err)
@@ -410,7 +432,7 @@ func TestJournalValidatesPublicationIdentity(t *testing.T) {
 	if err := state.apply(pubRec); err != nil {
 		t.Fatalf("publishing with empty pub_id failed: %v", err)
 	}
-	pubRec.PublicationIdentity = formatPublicationIdentity("ok")
+	pubRec.PublicationIdentity = containerfs.FormatNativeObjectID("ok")
 	state = newJournalState()
 	if err := state.apply(pubRec); err != nil {
 		t.Fatalf("publishing with valid pub_id failed: %v", err)
@@ -434,7 +456,7 @@ func TestVolatileVolumePendingPublishBeforeRenameResumes(t *testing.T) {
 	if _, err := tx.Checkpoint(ctx); err != nil {
 		t.Fatal(err)
 	}
-	partHandle, err := openChildFile(d.session.op.opDir, filepath.Base(d.part), os.O_RDONLY, 0)
+	partHandle, err := containerfs.OpenChildFile(d.session.op.opDir, filepath.Base(d.part), os.O_RDONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

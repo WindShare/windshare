@@ -14,11 +14,18 @@ mod server_tests;
 #[path = "socket_tests.rs"]
 mod tests;
 
-use std::ffi::OsStr;
+use rustix::fs::{Access, AtFlags, CWD, accessat};
+use std::{ffi::OsStr, path::Path};
 
 pub const ACTIVATION_TOKEN_ENV: &str = "XDG_ACTIVATION_TOKEN";
 pub(super) const WAYLAND_DISPLAY_ENV: &str = "WAYLAND_DISPLAY";
 pub(super) const X11_DISPLAY_ENV: &str = "DISPLAY";
+
+/// Checks candidate files with the launcher's effective credentials. A set
+/// execute bit may apply only to another user. The actual spawn can still fail.
+pub fn is_executable_file(path: &Path) -> bool {
+    path.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+}
 
 /// Captures a Wayland activation token supplied by the desktop shell or file manager.
 pub fn env_activation_token() -> Option<crate::ActivationToken> {

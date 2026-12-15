@@ -32,11 +32,9 @@ if (-not [string]::IsNullOrWhiteSpace($Version)) {
     if ($Channel -ceq 'release') {
         throw 'Release smoke verification requires -Version'
     }
-    $installerName = if ($RegistrationMode -ceq 'sparse-msix') {
-        "windshare-desktop-windows-$Arch-$Profile-sparse-msix.exe"
-    } else {
-        "windshare-desktop-windows-$Arch-$Profile.exe"
-    }
+    $classicInstaller = "windshare-desktop-windows-$Arch-$Profile.exe"
+    $sparseInstaller = "windshare-desktop-windows-$Arch-$Profile-sparse-msix.exe"
+    $installerName = if ($RegistrationMode -ceq 'sparse-msix') { $sparseInstaller } else { $classicInstaller }
 }
 
 $checksumName = "SHA256SUMS-desktop-windows-$Arch"
@@ -52,20 +50,17 @@ if (-not (Test-Path -LiteralPath $checksumPath -PathType Leaf)) {
 }
 
 $checksumLines = @(Get-Content -LiteralPath $checksumPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-if ($checksumLines.Count -ne 1) {
-    throw "Expected 1 checksum line in $checksumPath (got $($checksumLines.Count))"
+# CI publishes the development pair together. Release assets always have a single entry.
+$expectedFiles = @($installerName)
+if ($Channel -ceq 'development' -and $checksumLines.Count -eq 2) {
+    $expectedFiles = @($classicInstaller, $sparseInstaller)
 }
-if ($checksumLines[0] -cnotmatch '^([0-9a-f]{64})  (.+)$') {
-    throw "Malformed checksum line in ${checksumPath}: $($checksumLines[0])"
-}
-$expectedHash = $Matches[1]
-$checksumFile = $Matches[2]
-if ($checksumFile -cne $installerName) {
-    throw "Checksum manifest entry '$checksumFile' does not match '$installerName'"
-}
-$actualHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($actualHash -cne $expectedHash) {
-    throw "Installer SHA-256 mismatch: expected $expectedHash, got $actualHash"
+if ($checksumLines.Count -ne $expectedFiles.Count) { throw "Unexpected checksum count in $checksumPath" }
+foreach ($file in $expectedFiles) {
+    $hash = (Get-FileHash -LiteralPath (Join-Path $resolvedAssets $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($checksumLines -cnotcontains "$hash  $file") {
+        throw "Missing or incorrect SHA-256 for $file in $checksumPath"
+    }
 }
 
 . "$PSScriptRoot/desktop/installation.ps1"
@@ -119,7 +114,7 @@ public static class NativeDllLoader {
     Wait-Until {
         if ($proc.HasExited) { throw "Lock helper ($Mode) exited prematurely with code $($proc.ExitCode)" }
         Test-Path -LiteralPath $ReadyFile -PathType Leaf
-    } 15 "lock helper ready ($Mode)"
+    } ((Get-Date).AddSeconds(15)) "lock helper ready ($Mode)"
     return [pscustomobject]@{ Process = $proc; ScriptFile = $scriptFile; ReadyFile = $ReadyFile }
 }
 
@@ -382,12 +377,15 @@ try {
     $shellDll = Join-Path $payload 'windshare_shell.dll'
     $dllLockHelper = Start-LockHelper -Mode 'dll' -TargetPath $shellDll -ReadyFile (Join-Path $smokeRoot 'dll-lock-upgrade.ready')
     $upgradeProc = Start-Process -FilePath $installerPath `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=contextmenu') `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=contextmenu,desktopicon') `
         -WindowStyle Hidden -Wait -PassThru
     if ($upgradeProc.ExitCode -ne 0) {
         throw "Silent upgrade while windshare_shell.dll was locked failed with exit code $($upgradeProc.ExitCode)"
     }
     Assert-CliUnchanged 'upgrade'
+    if (-not (Test-Path -LiteralPath $scope.DesktopShortcut -PathType Leaf)) {
+        throw 'Upgrade did not create the requested desktop shortcut'
+    }
     Assert-DesktopShortcuts $scope $installDir $RegistrationMode
     Assert-DesktopHost $installDir
     if ($RegistrationMode -ceq 'classic' -and -not (Test-Path -LiteralPath $scope.VerbKey)) {
@@ -432,20 +430,9 @@ try {
     # The uninstaller owns only the installed files, even when Explorer still maps the DLL.
     Write-Output 'event=desktop_smoke_locked_dll_uninstall_start'
     $dllLockHelper = Start-LockHelper -Mode 'dll' -TargetPath $shellDll -ReadyFile (Join-Path $smokeRoot 'dll-lock-uninstall.ready')
-    $uninstallProc = Start-Process -FilePath $uninstaller `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
-        -WindowStyle Hidden -Wait -PassThru
-    if ($uninstallProc.ExitCode -ne 0) {
-        throw "Silent uninstall while windshare_shell.dll was locked failed with exit code $($uninstallProc.ExitCode)"
-    }
+    Invoke-DesktopUninstall $scope $installDir $RegistrationMode
     $installed = $false
-
-    # Inno Setup's uninstaller copies itself to %TEMP% and finishes cleanup asynchronously after exit.
-    Wait-Until { -not (Test-Path -LiteralPath $windshareExe) } 30 'windshare.exe removal'
-    Wait-Until { -not (Test-Path -LiteralPath $uninstaller) } 30 'uninstaller removal'
-    if ((Test-Path -LiteralPath $payload) -or (Test-Path -LiteralPath (Join-Path $installDir 'windshare-active'))) {
-        throw 'Uninstall left a retired generation or an active selection behind'
-    }
+    if (Test-Path -LiteralPath $payload) { throw 'Uninstall left a retired generation behind' }
     $unexpected = @(Get-ChildItem -LiteralPath $installDir -File -Recurse -Force | Where-Object {
         $_.FullName -notin @($extraFile, $shellDll, (Join-Path $replacement '.windshare'))
     })
@@ -454,13 +441,7 @@ try {
     if (@(Get-ChildItem -LiteralPath $smokeRoot -Filter "windshare-shell-stale.$($scope.AppId.Trim('{}')).*.old" -ErrorAction SilentlyContinue).Count -ne 0) {
         throw "Uninstall unexpectedly wrote stale shell DLL into install parent directory: $smokeRoot"
     }
-    Wait-Until { -not (Test-Path -LiteralPath $scope.UninstallKey) } 30 'uninstall registry cleanup'
     Assert-CliUnchanged 'uninstall'
-    if ($RegistrationMode -ceq 'classic') {
-        foreach ($regKey in @($scope.ClsidKey, $scope.VerbKey)) {
-            Wait-Until { -not (Test-Path -LiteralPath $regKey) } 15 "registry cleanup ($regKey)"
-        }
-    }
     Stop-LockHelper $dllLockHelper
     $dllLockHelper = $null
 
@@ -470,18 +451,6 @@ try {
     if ($null -ne $cliLock) { $cliLock.Dispose() }
     Stop-LockHelper $exeLockHelper
     Stop-LockHelper $dllLockHelper
-    if ($installed) {
-        $uninstaller = Join-Path $installDir 'unins000.exe'
-        if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
-            try {
-                Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -WindowStyle Hidden -Wait | Out-Null
-            } catch {
-                Write-Warning "Best-effort smoke uninstall failed: $($_.Exception.Message)"
-            }
-        }
-    }
-    if (Test-Path -LiteralPath $smokeRoot) {
-        Start-Sleep -Milliseconds 500
-        Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
+    if ($installed) { Undo-DesktopSmokeInstall $scope $installDir $RegistrationMode }
+    Remove-DesktopSmokeRoot $smokeRoot
 }

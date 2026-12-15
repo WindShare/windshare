@@ -163,7 +163,7 @@ export class RetainedTaskActions {
       let sessionInput: SessionRunInput
       try {
         const selection = policyFromSelectionSpec(task.selection)
-        if (this.#options.outputTrace?.current && task.selection.rules.length > 1) {
+        if (this.#options.outputTrace?.current && task.selection.rules.length > 0) {
           const targets = task.selection.rules.filter(rule => rule.selected)
           emitOutputTrace(this.#options.outputTrace, 'continuation', {
             task_id: taskId, backend: diagnosticBackendName(task.backend), transition: 'selection_restored',

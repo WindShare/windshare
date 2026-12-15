@@ -3,6 +3,7 @@ import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { innoSignTool } from './build/signing.mjs';
 import { renderInnoScript } from './inno.mjs';
 
 export function findInnoCompiler(env = process.env) {
@@ -30,11 +31,13 @@ export function findInnoCompiler(env = process.env) {
 }
 
 export async function buildWindowsInstaller({ staging, outputDir, config, filename, plan, sdk, isccPath }) {
-  const { profile, signingThumbprint, displayVersion } = plan;
+  const { profile, signing, displayVersion } = plan;
+  const signTool = innoSignTool(sdk, signing);
   const outputBaseName = basename(filename, '.exe');
   const compression = profile === 'debug' ? 'lzma2/fast' : 'lzma2';
   const script = renderInnoScript({
     config,
+    signTool: signTool?.name,
     stagingDir: staging,
     setupIconFile: join(staging, 'windshare-app.ico'),
     outputDir,
@@ -47,7 +50,8 @@ export async function buildWindowsInstaller({ staging, outputDir, config, filena
   try {
     const scriptPath = join(workDir, 'windshare.iss');
     await writeFile(scriptPath, '\uFEFF' + script, 'utf8');
-    const compile = spawnSync(isccPath, ['/Q', scriptPath], { stdio: 'inherit' });
+    const args = ['/Q', ...(signTool ? [signTool.option] : []), scriptPath];
+    const compile = spawnSync(isccPath, args, { stdio: 'inherit' });
     if (compile.error || compile.status !== 0) {
       throw compile.error ?? new Error(`ISCC.exe failed with exit code ${compile.status}`);
     }
@@ -59,16 +63,6 @@ export async function buildWindowsInstaller({ staging, outputDir, config, filena
   const info = await stat(installerPath);
   if (!info.isFile() || info.size === 0) {
     throw new Error(`Inno Setup did not produce a valid installer at ${installerPath}`);
-  }
-
-  if (signingThumbprint) {
-    const signTool = join(sdk.directory, 'signtool.exe');
-    const sign = spawnSync(signTool, [
-      'sign', '/fd', 'SHA256', '/sha1', signingThumbprint, '/s', 'My', installerPath,
-    ], { stdio: 'inherit' });
-    if (sign.error || sign.status !== 0) {
-      throw sign.error ?? new Error(`signtool.exe failed signing ${filename} (exit ${sign.status})`);
-    }
   }
 
   return { installerPath, filename };

@@ -329,8 +329,10 @@ func (p *pagePipeline) runWorker(index uint32, transport PageTransport, verifier
 
 	verified, err := p.fetchOne(index, transport, verifier)
 
-	// Record local completion state before releasing the shared slot so any
-	// consumer woken by pageSlots sees updated dirInFlight, ready, and failure bounds.
+	// Record local completion state and release the shared slot under p.mu
+	// (respecting the p.mu -> c.mu lock order) so no consumer can pop the
+	// completed page and observe a stale active slot count or miss freed
+	// capacity on its immediate refill.
 	p.mu.Lock()
 	p.dirInFlight--
 	if !p.stopped {
@@ -340,9 +342,9 @@ func (p *pagePipeline) runWorker(index uint32, transport PageTransport, verifier
 			p.firstFailurePage = index
 		}
 	}
+	p.client.releasePageSlot()
 	p.mu.Unlock()
 
-	p.client.releasePageSlot()
 	p.signalNotify()
 }
 

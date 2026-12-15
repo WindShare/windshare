@@ -1,6 +1,7 @@
 const
   MOVE_REPLACE = 1;
   MOVE_WRITE_THROUGH = 8;
+  ERROR_NOT_SAME_DEVICE_CODE = 17;
 
 type
   TIntegrationAction = (iaUnavailable, iaRegister, iaRemove);
@@ -24,6 +25,9 @@ begin
   else
     Result := 'none';
 end;
+
+function CopyFileW(ExistingPath, NewPath: String; FailIfExists: BOOL): BOOL;
+  external 'CopyFileW@kernel32.dll stdcall';
 
 function MoveFileExW(FromPath, ToPath: String; Flags: DWORD): BOOL;
   external 'MoveFileExW@kernel32.dll stdcall';
@@ -103,6 +107,23 @@ begin
     Result := Result + ' requested=' + PackageVersion + ' mode=' + RequestedMode;
 end;
 
+function PublishDiagnostic(const Temp, Dest: String): Boolean;
+var
+  Stage: String;
+begin
+  Result := Boolean(MoveFileExW(Temp, Dest, MOVE_REPLACE));
+  if Result or (DLLGetLastError <> ERROR_NOT_SAME_DEVICE_CODE) then
+    Exit;
+  // TMP and TEMP can be on different volumes. Copy only to a new sibling,
+  // so the public log is still replaced by rename even if it is a link.
+  Stage := Dest + '.' + OperationId + '.tmp';
+  if not CopyFileW(Temp, Stage, True) then
+    Exit;
+  Result := Boolean(MoveFileExW(Stage, Dest, MOVE_REPLACE));
+  if not Result then
+    DeleteFile(Stage);
+end;
+
 procedure ReportProblem(const Event, Stage, Reason, Recovery: String);
 var
   Line, Temp, Dest: String;
@@ -118,7 +139,7 @@ begin
     Temp := ExpandConstant('{tmp}\failure.txt');
     Dest := AddBackslash(GetEnv('TEMP')) + IdentityName + '-last-failure.log';
     if SaveStringToFile(Temp, AnsiString(Line + #13#10), False) then
-      if MoveFileExW(Temp, Dest, MOVE_REPLACE) then
+      if PublishDiagnostic(Temp, Dest) then
         Exit;
   except
     // Diagnostics must never change the outcome of an install or removal.

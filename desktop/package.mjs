@@ -1,24 +1,30 @@
-import { createHash } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsPayload } from './build.mjs';
+import { createArtifactRecorder, parseChecksumManifestName } from './install/checksums.mjs';
+import { stageLicenses } from './install/licenses.mjs';
+import { DESKTOP_PROFILES } from './install/plan-validation.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
+import { prepareWindowsPayload } from './install/windows/build/payload.mjs';
 import { resolveWindowsSdk } from './install/windows/build/sdk.mjs';
 import { windowsPayloadArchitecture } from './install/windows/build/target.mjs';
 import { resolveWindowsPackagingPlan } from './install/windows/plan.mjs';
 import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build-installer.mjs';
-import { linuxIdentity, stageLinuxInstaller } from './install/linux/entries.mjs';
-import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
+import { normalizeDirectoryPermissions, stageLinuxInstaller } from './install/linux/entries.mjs';
+import { buildDebPackage, hasDpkgDeb, hasDpkgShlibDeps } from './install/linux/build-deb.mjs';
+import { resolveLinuxPackagingPlan } from './install/linux/plan.mjs';
 import { buildMacosAppBundle } from './install/macos/bundle.mjs';
-import { macosIdentity, stageMacosInstaller } from './install/macos/entries.mjs';
+import { stageMacosInstaller } from './install/macos/entries.mjs';
+import { resolveMacosPackagingPlan } from './install/macos/plan.mjs';
 
-const SAFE_MANIFEST_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u;
 const DEFAULT_CARGO_COMMAND = ['rustup', 'run', 'stable', 'cargo'];
+const HOST_CHECK_TIMEOUT_MS = 60_000;
+const HOST_CHECK_STDERR_TAIL_CHARS = 4096;
+export const LINUX_ARCHIVE_ROOT_DIR = 'windshare-desktop';
 
-const desktop = dirname(fileURLToPath(import.meta.url));
+const desktop = import.meta.dirname;
 const root = dirname(desktop);
 
 function parseBooleanEnv(name, raw, defaultValue) {
@@ -27,15 +33,6 @@ function parseBooleanEnv(name, raw, defaultValue) {
   if (['1', 'true', 'yes'].includes(normalized)) return true;
   if (['0', 'false', 'no'].includes(normalized)) return false;
   throw new Error(`${name} must be a boolean (0/1/true/false), got "${raw}"`);
-}
-
-function parseChecksumManifestName(raw) {
-  const trimmed = raw?.trim() || null;
-  if (!trimmed) return null;
-  if (!SAFE_MANIFEST_NAME_PATTERN.test(trimmed)) {
-    throw new Error(`Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST filename: "${trimmed}"`);
-  }
-  return trimmed;
 }
 
 export function resolveDesktopPackagingPlan({
@@ -47,9 +44,13 @@ export function resolveDesktopPackagingPlan({
   findInnoCompilerFn = findInnoCompiler,
   resolveWindowsSdkFn = resolveWindowsSdk,
   hasDpkgDebFn = hasDpkgDeb,
+  hasDpkgShlibDepsFn = hasDpkgShlibDeps,
 } = {}) {
+  if (!['win32', 'linux', 'darwin'].includes(platform)) {
+    throw new Error(`Unsupported desktop platform: ${platform}`);
+  }
   const profile = argv[0] ?? 'release';
-  if (!['debug', 'release'].includes(profile)) {
+  if (!DESKTOP_PROFILES.includes(profile)) {
     throw new Error('Expected debug or release profile');
   }
   const cargo = argv.length > 1 ? argv.slice(1) : [...DEFAULT_CARGO_COMMAND];
@@ -78,16 +79,22 @@ export function resolveDesktopPackagingPlan({
       releaseVersion: env.WINDSHARE_RELEASE_VERSION,
       packageVersion: env.WINDSHARE_PACKAGE_VERSION,
       signingThumbprint: env.WINDSHARE_SIGNING_THUMBPRINT,
+      timestampUrl: env.WINDSHARE_SIGNING_TIMESTAMP_URL,
       publisher: env.WINDSHARE_PACKAGE_PUBLISHER,
     })
     : null;
-  const packageIdentity = {
-    channel,
-    version: env.WINDSHARE_PACKAGE_VERSION,
-    architecture: arch === 'arm64' ? 'arm64' : 'x64',
-  };
-  const linuxConfig = platform === 'linux' ? linuxIdentity(packageIdentity) : null;
-  const macosConfig = platform === 'darwin' ? macosIdentity(packageIdentity) : null;
+  const linuxPlan = platform === 'linux'
+    ? resolveLinuxPackagingPlan({
+      channel,
+      profile,
+      releaseVersion: env.WINDSHARE_RELEASE_VERSION,
+      packageVersion: env.WINDSHARE_PACKAGE_VERSION,
+      architecture: arch,
+    })
+    : null;
+  const macosConfig = platform === 'darwin'
+    ? resolveMacosPackagingPlan({ channel, profile, env })
+    : null;
 
   // Validate required packaging tools and non-empty outputs before compiling Rust/Go so missing
   // prerequisites fail immediately rather than after a full build.
@@ -101,8 +108,22 @@ export function resolveDesktopPackagingPlan({
     }
     windows = { plan: windowsPlan, isccPath, sdk: resolveWindowsSdkFn(windowsPlan, env, arch) };
   }
-  const includeDeb = platform === 'linux' && hasDpkgDebFn();
-  if (!includeArchive && !windows && !includeDeb) {
+  let linux = null;
+  if (linuxPlan) {
+    const hasDebTool = hasDpkgDebFn();
+    if (linuxPlan.requireDeb && !hasDebTool) {
+      throw new Error('dpkg-deb is required for stamped Linux release packaging');
+    }
+    if (linuxPlan.requireShlibDeps && !hasDpkgShlibDepsFn()) {
+      throw new Error('dpkg-shlibdeps is required for stamped Linux release packaging (install dpkg-dev)');
+    }
+    linux = {
+      plan: linuxPlan,
+      archiveName: includeArchive ? linuxPlan.plannedArchiveFilename : null,
+      debFilename: hasDebTool ? linuxPlan.plannedDebFilename : null,
+    };
+  }
+  if (!includeArchive && !windows && !linux?.debFilename) {
     throw new Error(
       platform === 'linux'
         ? 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb'
@@ -112,21 +133,25 @@ export function resolveDesktopPackagingPlan({
 
   return {
     platform,
-    arch,
     profile,
     cargo,
     outDir,
-    includeArchive,
-    includeDeb,
     checksumManifestName,
     windows,
-    linuxConfig,
+    linux,
     macosConfig,
   };
 }
 
-async function sha256File(filePath) {
-  return createHash('sha256').update(await readFile(filePath)).digest('hex');
+export async function normalizeLinuxStagingPermissions(staging) {
+  await normalizeDirectoryPermissions(staging, new Set([
+    join(staging, 'windshare'),
+    join(staging, 'libwindshare_host.so'),
+    join(staging, 'libwindshare_shell.so'),
+    join(staging, 'install.sh'),
+    join(staging, 'uninstall.sh'),
+    join(staging, 'thunar-uca.py'),
+  ]));
 }
 
 function buildPackageReadme(platform) {
@@ -144,7 +169,7 @@ function buildPackageReadme(platform) {
   } else if (platform === 'linux') {
     lines.push(
       'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).',
-      'Remove a .deb with apt. For an archive installation, run its installed uninstall.sh.',
+      'Remove a .deb with apt. For archives, run the installed uninstall.sh with sudo only for system installs.',
     );
   } else if (platform === 'darwin') {
     lines.push(
@@ -155,18 +180,60 @@ function buildPackageReadme(platform) {
   return lines.join('\n') + '\n';
 }
 
+export function resolveStagingPaths(stagingParent, platform) {
+  return {
+    stagingParent,
+    staging: platform === 'linux' ? join(stagingParent, LINUX_ARCHIVE_ROOT_DIR) : stagingParent,
+  };
+}
+
+export async function buildDesktopArchiveCommand({ platform, archive, stagingParent, staging, env = process.env }) {
+  if (platform === 'linux') {
+    // Wrap Linux payloads in one fixed 0755 root directory so `tar -xzf` never scatters
+    // files across the caller's working directory or alters its permissions.
+    return {
+      args: [
+        '--owner=0', '--group=0', '--numeric-owner',
+        '-czf', archive, '-C', stagingParent, '--', LINUX_ARCHIVE_ROOT_DIR,
+      ],
+      env,
+    };
+  }
+  // Archive explicit top-level entries instead of `.` so extracting never overwrites
+  // the target directory's permissions with mkdtemp's 0700 mode.
+  const entries = (await readdir(staging)).sort((left, right) => left.localeCompare(right, 'en'));
+  return {
+    args: ['-czf', archive, '-C', staging, '--', ...entries],
+    // Keep AppleDouble metadata out of the archive without changing the signing environment.
+    env: platform === 'darwin' ? { ...env, COPYFILE_DISABLE: '1' } : env,
+  };
+}
+
+export function verifyPackagedHost(executable, staging, run = spawnSync) {
+  const { error, status, signal, stderr } = run(executable, ['--host-check'], {
+    cwd: staging, timeout: HOST_CHECK_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  if (!error && status === 0) return;
+
+  const reason = [
+    error?.message,
+    status != null && `exit ${status}`,
+    signal && `signal ${signal}`,
+  ].filter(Boolean).join(', ');
+  const detail = stderr?.trim().slice(-HOST_CHECK_STDERR_TAIL_CHARS);
+  const message = `Packaged --host-check failed (${reason})`;
+  throw new Error(detail ? `${message}\n${detail}` : message, error && { cause: error });
+}
+
 async function packageDesktop(plan) {
   const {
     platform,
-    arch,
     profile,
     cargo,
     outDir,
-    includeArchive,
-    includeDeb,
     checksumManifestName,
     windows,
-    linuxConfig,
+    linux,
     macosConfig,
   } = plan;
 
@@ -196,30 +263,31 @@ async function packageDesktop(plan) {
   const windowsTarget = windows
     ? windows.plan.forTarget(await windowsPayloadArchitecture(artifacts))
     : null;
+  const macosTarget = macosConfig?.forPayload(artifacts);
+  const archiveName = macosTarget?.archiveName ?? linux?.archiveName;
+  if (macosTarget) {
+    console.log(JSON.stringify({ event: 'macos_payload_verified', arch: macosTarget.arch, archiveName }));
+  }
   const executable = windows ? 'windshare.exe' : basename(artifacts.executable);
   await mkdir(outDir, { recursive: true });
   // Always stage in the OS temp directory so clean-room checkouts and custom output dirs
   // never create leftover directories inside the repository tree.
-  const staging = await mkdtemp(join(tmpdir(), 'windshare-desktop-stage-'));
+  const { stagingParent, staging } = resolveStagingPaths(
+    await mkdtemp(join(tmpdir(), 'windshare-desktop-stage-')),
+    platform,
+  );
   let archive = null;
   let hash = null;
   let installer = null;
   let installerSha256 = null;
   let deb = null;
   let debSha256 = null;
-  const manifestEntries = [];
-
-  async function recordArtifactChecksum(filePath, filename = basename(filePath)) {
-    const digest = await sha256File(filePath);
-    if (checksumManifestName) {
-      manifestEntries.push({ hash: digest, filename });
-    } else {
-      await writeFile(filePath + '.sha256', digest + '\n');
-    }
-    return digest;
-  }
+  const checksums = createArtifactRecorder(outDir, checksumManifestName);
 
   try {
+    if (staging !== stagingParent) {
+      await mkdir(staging, { mode: 0o755 });
+    }
     let hostCheckExecutable = join(staging, executable);
     if (macosConfig) {
       const bundle = await buildMacosAppBundle({
@@ -228,9 +296,10 @@ async function packageDesktop(plan) {
         cargo,
         executable: artifacts.executable,
         hostLibrary: artifacts.library,
-        id: macosConfig,
+        id: macosConfig.appIdentity,
+        signingIdentity: macosConfig.signingIdentity,
       });
-      await stageMacosInstaller(staging, macosConfig);
+      await stageMacosInstaller(staging, macosConfig.appIdentity);
       hostCheckExecutable = bundle.executablePath;
     } else {
       await copyFile(artifacts.executable, hostCheckExecutable);
@@ -238,15 +307,7 @@ async function packageDesktop(plan) {
         await copyFile(source, join(staging, basename(source)));
       }
     }
-    await copyFile(join(root, 'LICENSE'), join(staging, 'LICENSE'));
-    await copyFile(join(root, 'NOTICE'), join(staging, 'NOTICE'));
-    const thirdPartyLicenses = join(staging, 'THIRD_PARTY_LICENSES');
-    await mkdir(thirdPartyLicenses, { recursive: true });
-    await copyFile(join(root, 'third_party', 'pion', 'sctp', 'LICENSE'), join(thirdPartyLicenses, 'pion-sctp-LICENSE'));
-    await copyFile(
-      join(desktop, 'crates', 'windshare-ui', 'assets', 'fonts', 'OFL.txt'),
-      join(thirdPartyLicenses, 'manrope-OFL.txt'),
-    );
+    await stageLicenses(staging);
     await writeFile(join(staging, 'README.txt'), buildPackageReadme(platform));
 
     if (windows) {
@@ -275,62 +336,56 @@ async function packageDesktop(plan) {
           join(staging, 'register-identity.ps1'),
         );
       }
-      const payloadPrepArgs = [
-        '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', join(desktop, 'install', 'windows', 'prepare-payload.ps1'),
-        '-Directory', staging, '-SdkBin', windows.sdk.directory,
-      ];
-      if (windows.plan.signingThumbprint) {
-        payloadPrepArgs.push('-SigningThumbprint', windows.plan.signingThumbprint);
-      }
-      const payloadPrep = spawnSync('powershell.exe', payloadPrepArgs, { stdio: 'inherit' });
-      if (payloadPrep.error || payloadPrep.status !== 0) {
-        throw payloadPrep.error ?? new Error('Windows payload preparation failed');
-      }
+      prepareWindowsPayload(windows, staging);
     }
 
-    if (platform === 'linux') {
+    if (linux) {
       if (!artifacts.shell) throw new Error('Cargo did not report the Linux Nautilus shell extension');
       const iconDirectory = join(staging, 'icons');
       const assets = spawnSync(cargo[0], [...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
         '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
-        '--linux', linuxConfig.appId, iconDirectory], { stdio: 'inherit' });
+        '--linux', linux.plan.identity.appId, iconDirectory], { stdio: 'inherit', env: buildEnv });
       if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Linux icon rendering failed');
-      await stageLinuxInstaller(staging, linuxConfig);
+      await stageLinuxInstaller(staging, linux.plan.identity);
+      await normalizeLinuxStagingPermissions(staging);
     }
 
-    const check = spawnSync(hostCheckExecutable, ['--host-check'], { cwd: staging, timeout: 60_000 });
-    if (check.error || check.status !== 0) throw check.error ?? new Error('Packaged host check failed');
+    verifyPackagedHost(hostCheckExecutable, staging);
 
-    if (includeArchive) {
-      archive = join(outDir, `windshare-${platform}-${arch}-${profile}.tar.gz`);
-      const tar = spawnSync('tar', ['-czf', archive, '-C', staging, '.'], { stdio: 'inherit' });
+    if (archiveName) {
+      archive = join(outDir, archiveName);
+      const { args: tarArgs, env: tarEnv } = await buildDesktopArchiveCommand({
+        platform, archive, stagingParent, staging,
+      });
+      const tar = spawnSync('tar', tarArgs, { stdio: 'inherit', env: tarEnv });
       if (tar.error || tar.status !== 0) throw tar.error ?? new Error('Desktop archive failed');
-      hash = await recordArtifactChecksum(archive);
+      hash = await checksums.record(archive);
     }
 
     if (windows) {
       const built = await buildWindowsInstaller({ ...windows, ...windowsTarget, staging, outputDir: outDir });
       installer = built.installerPath;
-      installerSha256 = await recordArtifactChecksum(installer, built.filename);
+      installerSha256 = await checksums.record(installer);
     }
 
-    if (includeDeb) {
-      deb = await buildDebPackage({ staging, outputDir: outDir, id: linuxConfig });
-      debSha256 = await recordArtifactChecksum(deb);
+    if (linux?.debFilename) {
+      deb = await buildDebPackage({
+        staging,
+        outputDir: outDir,
+        id: linux.plan.identity,
+        filename: linux.debFilename,
+        requireShlibDeps: linux.plan.requireShlibDeps,
+      });
+      debSha256 = await checksums.record(deb);
     }
 
     if (!archive && !installer && !deb) {
       throw new Error('Desktop packaging produced no output artifacts');
     }
 
-    if (checksumManifestName) {
-      manifestEntries.sort((left, right) => left.filename.localeCompare(right.filename, 'en'));
-      const content = manifestEntries.map(entry => `${entry.hash}  ${entry.filename}\n`).join('');
-      await writeFile(join(outDir, checksumManifestName), content, 'utf8');
-    }
+    await checksums.finish();
   } finally {
-    await rm(staging, { recursive: true, force: true });
+    await rm(stagingParent, { recursive: true, force: true });
   }
 
   console.log(JSON.stringify({
@@ -340,20 +395,19 @@ async function packageDesktop(plan) {
       installerSha256,
       architecture: windowsTarget.config.architecture,
       payloadKind: windows.plan.payloadKind,
-      signed: Boolean(windows.plan.signingThumbprint),
+      signed: Boolean(windows.plan.signing),
+      timestamped: Boolean(windows.plan.signing?.timestampUrl),
     } : {}),
     ...(deb ? { deb, debSha256 } : {}),
+    ...(linux ? {
+      architecture: linux.plan.identity.debArchitecture,
+      channel: linux.plan.channel,
+      version: linux.plan.identity.version,
+    } : {}),
     ...(checksumManifestName ? { checksumManifest: join(outDir, checksumManifestName) } : {}),
   }));
 }
 
-function isEntrypoint(metaUrl) {
-  if (!process.argv[1]) return false;
-  const entry = resolve(process.argv[1]);
-  const self = fileURLToPath(metaUrl);
-  return process.platform === 'win32' ? entry.toLowerCase() === self.toLowerCase() : entry === self;
-}
-
-if (isEntrypoint(import.meta.url)) {
+if (import.meta.main) {
   await packageDesktop(resolveDesktopPackagingPlan());
 }

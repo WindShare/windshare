@@ -21,7 +21,7 @@ type bindingOnlyGetOutputAuthority struct {
 	events *[]string
 }
 
-func (authority *bindingOnlyGetOutputAuthority) BindDestination(context.Context) error {
+func (authority *bindingOnlyGetOutputAuthority) PrepareDestination(context.Context) error {
 	*authority.events = append(*authority.events, "bind")
 	return nil
 }

@@ -164,7 +164,7 @@ func TestWindowsDiscardPreservesJournalWhenPartLockedWithoutDeleteShare(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		_ = reopen.Close()
 		t.Fatal(err)
 	}
@@ -434,7 +434,7 @@ func TestWindowsDiscardWhenOpDirLockedWithoutDeleteShareRemainsRetryable(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		_ = reopen.Close()
 		t.Fatal(err)
 	}
@@ -556,7 +556,7 @@ func TestWindowsExclusiveControlDirLockMarksCleanupPendingBeforeRelease(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := reopen.BindDestination(ctx); err != nil {
+			if err := reopen.PrepareDestination(ctx); err != nil {
 				_ = reopen.Close()
 				t.Fatal(err)
 			}

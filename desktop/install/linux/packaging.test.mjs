@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { LICENSE_FILES, stageLicenses } from '../licenses.mjs';
 import { FALLBACK_DEB_DEPENDS, buildDebPackage, debPostinstScript, hasDpkgDeb, parseShlibDeps } from './build-deb.mjs';
+import { resolveLinuxPackagingPlan } from './plan.mjs';
 import {
   DOLPHIN_LOCAL_PROTOCOLS,
   EXEC_DESKTOP_PLACEHOLDER,
@@ -30,6 +32,22 @@ import {
 } from './entries.mjs';
 
 const linuxInstallDir = dirname(fileURLToPath(import.meta.url));
+
+const desktopEscapes = [
+  ['\\', String.raw`\\\\`],
+  ['$', String.raw`\\$`],
+  ['"', String.raw`\\"`],
+  ['`', '\\\\`'],
+  ['\n', String.raw`\n`],
+  ['\r', String.raw`\r`],
+  ['\t', String.raw`\t`],
+];
+
+test('Desktop entries encode quoted Exec arguments as single-line strings', () => {
+  for (const [literal, encoded] of desktopEscapes) {
+    assert.equal(quoteDesktopArg(`/home/a${literal}b/app`), `"/home/a${encoded}b/app"`);
+  }
+});
 
 test('Linux channel identities and file manager integration entries stay isolated and valid', async () => {
   const dev = linuxIdentity({ version: '0.1.0' });
@@ -117,10 +135,11 @@ test('Debian shlibdeps parser and fallback cover GPUI Linux runtime libraries', 
     'libc6 (>= 2.34), libxcb1',
   );
   assert.equal(parseShlibDeps('other=value\n'), null);
-  for (const pkg of ['libc6', 'libgcc-s1', 'libvulkan1', 'libfontconfig1', 'libfreetype6',
+  for (const pkg of ['libc6', 'libgcc-s1', 'libvulkan1',
     'libxkbcommon0', 'libxkbcommon-x11-0', 'libxcb1']) {
     assert.ok(FALLBACK_DEB_DEPENDS.includes(pkg), `missing fallback dependency ${pkg}`);
   }
+  assert.doesNotMatch(FALLBACK_DEB_DEPENDS, /\b(libfontconfig1|libfreetype6)\b/u);
 });
 
 test('Unified shadow checks cover deb postinst and install.sh without eval or variable leakage', async () => {
@@ -444,7 +463,8 @@ test('Thunar uca.py preserves system defaults, quotes paths, refuses corrupt XML
 async function stageFixture(root, id) {
   const staging = join(root, 'staging');
   await stageLinuxInstaller(staging, id);
-  for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'LICENSE', 'README.txt']) {
+  await stageLicenses(staging);
+  for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'README.txt']) {
     await writeFile(join(staging, file), `fixture:${file}\n`);
   }
   for (const size of LINUX_ICON_SIZES) {
@@ -462,14 +482,26 @@ async function stageFixture(root, id) {
   return staging;
 }
 
+async function assertInstalledLicenses(staging, app) {
+  for (const name of LICENSE_FILES) {
+    const installed = join(app, name);
+    assert.deepEqual(await readFile(installed), await readFile(join(staging, name)), name);
+    assert.equal((await stat(installed)).mode & 0o777, 0o644);
+  }
+}
+
 const linuxOnly = { skip: process.platform !== 'linux' };
 
-async function archiveFixture(t) {
+function bashWord(value) {
+  return execFileSync('bash', ['-c', 'printf %q "$1"', 'test', value], { encoding: 'utf8' });
+}
+
+async function archiveFixture(t, homeName = 'home') {
   const root = await mkdtemp(join(tmpdir(), 'windshare-archive-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const id = linuxIdentity({ channel: 'release', version: '1.2.3' });
   const staging = await stageFixture(root, id);
-  const home = join(root, 'home');
+  const home = join(root, homeName);
   const system = join(root, 'system');
   const share = join(home, '.local', 'share');
   const app = join(home, '.local', 'lib', 'windshare', id.channel);
@@ -501,6 +533,54 @@ async function archiveFixture(t) {
     activation: join(share, 'windshare', 'desktop', id.channel, 'supershare'),
   };
 }
+
+test('User archive launchers match packaged entries for special executable paths', linuxOnly, async t => {
+  const home = '100% & ' + desktopEscapes.map(([literal]) => literal).join('x');
+  const { id, app, share, install, run } = await archiveFixture(t, home);
+  run(install, '--user');
+  const exe = join(app, 'windshare');
+  const entries = [
+    [join('applications', `${id.appId}.desktop`), desktopEntry(id, exe)],
+    [join('kio', 'servicemenus', id.serviceMenuName), dolphinServiceMenu(id, exe)],
+    [join('kservices5', 'ServiceMenus', id.serviceMenuName), dolphinServiceMenu(id, exe, { plasma5: true })],
+    [join('nemo', 'actions', id.nemoActionName), nemoAction(id, exe)],
+    [join('nautilus', 'scripts', id.scriptName), nautilusScript(id, exe)],
+  ];
+  for (const [path, expected] of entries) {
+    assert.equal(await readFile(join(share, path), 'utf8'), expected, path);
+  }
+});
+
+test('User archives reject a home made entirely of slashes', linuxOnly, async t => {
+  const { staging, refuse } = await archiveFixture(t);
+  // Exercise selection alone so a regression cannot write to the filesystem root.
+  refuse('-c', 'SCRIPT_DIR="$0"; source "$SCRIPT_DIR/installation.sh"; HOME=/// select_installation install --user', staging);
+});
+
+test('Live system archives require root before locking or creating installation files', linuxOnly, async t => {
+  if (process.geteuid() === 0) return t.skip('requires an unprivileged caller');
+  const { staging, install, uninstall, invoke, tools } = await archiveFixture(t);
+  // Ignore any local WindShare package and stop before host writes even if the check regresses.
+  const query = join(tools, 'dpkg-query');
+  await writeFile(query, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await appendFile(join(staging, 'installation.sh'), '\nlock_archive() { exit 2; }\n');
+
+  const live = (script, destdir = '') => invoke('-c', 'DESTDIR="$1" exec bash "$0" --system', script, destdir);
+  for (const [script, destdir] of [[install, ''], [uninstall, '/'], [install, '/.']]) {
+    const result = live(script, destdir);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /requires root/u);
+    assert.ok(result.stderr.includes(`sudo ${bashWord(script)} --system`), result.stderr);
+  }
+
+  if (existsSync('/var/lib/dpkg')) {
+    await writeFile(query, '#!/bin/sh\necho "windshare-desktop: /usr/bin/windshare"\n');
+    const result = live(uninstall);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /package manager/u);
+    assert.doesNotMatch(result.stderr, /sudo/u);
+  }
+});
 
 async function interruptArchive(tools, command, script) {
   const hook = join(tools, command);
@@ -615,7 +695,9 @@ test('Archive upgrades use the previous receipt and uninstall preserves unknown 
   assert.equal(existsSync(desktop), false);
   await rm(exe);
 
-  run(install, '--user');
+  // The default XDG roots must match their explicit equivalents on upgrade.
+  run('-c', 'HOME="$HOME///" XDG_DATA_HOME= XDG_CONFIG_HOME= exec bash "$0" --user', install);
+  assert.equal(await readlink(launcher), exe);
   await writeFile(join(staging, 'windshare'), 'v2');
   run(install, '--user');
   assert.equal(await readFile(exe, 'utf8'), 'v2');
@@ -625,6 +707,8 @@ test('Archive upgrades use the previous receipt and uninstall preserves unknown 
   await writeFile(launcher, 'local wrapper');
   await writeFile(menu, 'custom menu');
   await writeFile(join(app, 'README.txt'), 'local documentation');
+  const modifiedLicense = join(app, 'THIRD_PARTY_LICENSES', 'manrope-OFL.txt');
+  await appendFile(modifiedLicense, 'local note');
   await rm(desktop);
   await symlink(backup, desktop);
   await writeFile(join(staging, 'windshare'), 'v3');
@@ -639,6 +723,8 @@ test('Archive upgrades use the previous receipt and uninstall preserves unknown 
   assert.equal(await readFile(menu, 'utf8'), 'custom menu');
   assert.equal(await readFile(join(app, 'README.txt'), 'utf8'), 'local documentation');
   assert.equal(await readFile(launcher, 'utf8'), 'local wrapper');
+  assert.ok((await readFile(modifiedLicense, 'utf8')).endsWith('local note'));
+  assert.equal(existsSync(join(app, 'THIRD_PARTY_LICENSES', 'pion-sctp-LICENSE')), false);
   if (!existsSync(join('/usr/lib', id.installSubdir, 'windshare'))) assert.equal(existsSync(activation), false);
 });
 
@@ -662,6 +748,13 @@ test('Archive cleanup respects redirects, independent links and shared activatio
   assert.equal(await readlink(launcher), join(app, 'windshare'));
   await rm(app);
   await rename(moved, app);
+  const licenses = join(app, 'THIRD_PARTY_LICENSES');
+  await rename(licenses, moved);
+  await symlink(moved, licenses);
+  refuse(install, '--user');
+  refuse(uninstall, '--user');
+  await rm(licenses);
+  await rename(moved, licenses);
   const receipt = app + '.receipt';
   const proof = await readFile(receipt);
   await writeFile(receipt, 'unrelated');
@@ -677,10 +770,99 @@ test('Archive cleanup respects redirects, independent links and shared activatio
   assert.equal(await readFile(activation, 'utf8'), 'active');
 });
 
-test('System archive refuses dpkg paths even after an overlay leaves its own receipt behind', linuxOnly, async t => {
+test('Both system uninstallers follow the original Nautilus directory after relocation', linuxOnly, async t => {
+  const { id, system, install, uninstall, run, extension } = await archiveFixture(t);
+  const old = join(system, extension, id.nautilusLibName);
+  const other = join(system, 'usr/lib', id.multiarch, 'nautilus/extensions-4', id.nautilusLibName);
+  const target = '/usr/lib/' + id.installSubdir + '/libwindshare_shell.so';
+  await mkdir(dirname(other), { recursive: true });
+  await symlink(target, other);
+  const moved = system + ' moved';
+  for (const script of [join(moved, 'usr/lib', id.installSubdir, 'uninstall.sh'), uninstall]) {
+    run(install, '--system');
+    assert.equal(await readlink(old), target);
+    await rename(system, moved);
+    run('-c', 'DESTDIR="$1" EXTENSION="" exec bash "$0" --system', script, moved);
+    await rename(moved, system);
+    await assert.rejects(readlink(old), { code: 'ENOENT' });
+    assert.equal(await readlink(other), target);
+  }
+});
+
+test('Nautilus migrations survive interrupted retirement and forget retired destinations', linuxOnly, async t => {
+  const { id, system, install, uninstall, run, tools, invoke, extension } = await archiveFixture(t);
+  const old = join(system, extension, id.nautilusLibName);
+  const next = join(system, 'opt/gnome apps/nautilus/extensions-4', id.nautilusLibName);
+  const upgrade = 'EXTENSION="/opt/gnome apps/nautilus/extensions-4/" exec bash "$0" --system';
+  run(install, '--system');
+  const target = await readlink(old);
+  const resume = await interruptArchive(tools, 'rm', 'if [[ "${!#}" == ' + bashWord(old) + ' ]]; then exit 1; fi');
+  const interrupted = invoke('-c', upgrade, install);
+  await resume();
+  assert.equal(interrupted.status, 1, interrupted.stderr);
+  assert.equal(await readlink(old), target);
+  assert.equal(await readlink(next), target);
+  run('-c', upgrade, install);
+  await assert.rejects(readlink(old), { code: 'ENOENT' });
+  await symlink(target, old);
+  run(uninstall, '--system');
+  assert.equal(await readlink(old), target);
+  await assert.rejects(readlink(next), { code: 'ENOENT' });
+});
+
+test('Only verified Nautilus locations and unchanged archive links can be retired', linuxOnly, async t => {
+  const { id, system, sysApp, install, uninstall, run, refuse, extension } = await archiveFixture(t);
+  const old = join(system, extension, id.nautilusLibName);
+  const record = join(sysApp, '.nautilus-dirs');
+  const drift = 'EXTENSION="" exec bash "$0" --system';
+  run(install, '--system');
+  const target = await readlink(old);
+  const elsewhere = join(system, 'elsewhere');
+  await rename(dirname(old), elsewhere);
+  await symlink(elsewhere, dirname(old));
+  refuse('-c', drift, uninstall);
+  assert.equal(await readlink(old), target);
+  await rm(dirname(old));
+  await rename(elsewhere, dirname(old));
+
+  // A changed target must survive even when command substitution would strip its suffix.
+  await rm(old);
+  await symlink(target + '\n', old);
+  run('-c', drift, install);
+  assert.equal(await readlink(old), target + '\n');
+  await rm(old);
+  await symlink(target, old);
+  await writeFile(record, extension + '\n');
+  run(uninstall, '--system');
+  assert.equal(await readlink(old), target);
+  assert.equal(await readFile(record, 'utf8'), extension + '\n');
+});
+
+test('Debian control and Nautilus extension use the same package architecture', linuxOnly, async t => {
+  if (!hasDpkgDeb()) return t.skip('requires dpkg-deb');
+  const root = await mkdtemp(join(tmpdir(), 'windshare-deb-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const plan = resolveLinuxPackagingPlan({ architecture: process.arch === 'arm64' ? 'x64' : 'arm64' });
+  const { identity: id, plannedDebFilename: filename } = plan;
+  const staging = await stageFixture(root, id);
+  const deb = await buildDebPackage({ staging, outputDir: root, id, filename });
+  const unpacked = join(root, 'unpacked');
+  assert.equal(execFileSync('dpkg-deb', ['-f', deb, 'Architecture'], { encoding: 'utf8' }).trim(), id.debArchitecture);
+  execFileSync('dpkg-deb', ['-x', deb, unpacked]);
+  const extension = join(unpacked, 'usr/lib', id.multiarch, 'nautilus/extensions-4', id.nautilusLibName);
+  assert.equal(await readlink(extension), `../../../${id.installSubdir}/libwindshare_shell.so`);
+  assert.equal(await readFile(extension, 'utf8'), 'fixture:libwindshare_shell.so\n');
+});
+
+test('Debian packages carry all notices and retain ownership over an archive overlay', linuxOnly, async t => {
   if (!hasDpkgDeb() || spawnSync('dpkg-query', ['--version']).status !== 0) return t.skip('requires dpkg');
-  const { root, id, staging, install, uninstall, system, sysApp, run, refuse } = await archiveFixture(t);
-  const deb = await buildDebPackage({ staging, outputDir: root, id });
+  const { root, id, staging, install, uninstall, system, sysApp, extension, run, refuse, invoke } = await archiveFixture(t);
+  const { plannedDebFilename: filename } = resolveLinuxPackagingPlan({
+    channel: id.channel,
+    packageVersion: id.version,
+    architecture: id.architecture,
+  });
+  const deb = await buildDebPackage({ staging, outputDir: root, id, filename });
   const control = join(root, 'control');
   const preinst = join(control, 'preinst');
   const executable = join(sysApp, 'windshare');
@@ -694,6 +876,10 @@ test('System archive refuses dpkg paths even after an overlay leaves its own rec
   run(install, '--system');
   refuse(preinst, 'install');
   unpack('-x', deb, system);
+  const copyright = await readFile(join(system, 'usr/share/doc', id.packageName, 'copyright'));
+  for (const name of LICENSE_FILES) {
+    assert.ok(copyright.includes(await readFile(join(staging, name))), name);
+  }
   run(preinst, 'upgrade');
   // Only one path is registered, so dpkg-query prints a match but exits 1.
   const db = join(system, 'var/lib/dpkg');
@@ -702,7 +888,15 @@ test('System archive refuses dpkg paths even after an overlay leaves its own rec
     'Package: ' + id.packageName, 'Status: install ok installed', 'Architecture: all',
     'Version: 1.2.3', 'Maintainer: Fixture <test@example.invalid>', 'Description: Fixture', '',
   ].join('\n'));
-  await writeFile(join(db, 'info', id.packageName + '.list'), '/usr/lib/' + id.installSubdir + '/windshare\n');
+  const list = join(db, 'info', id.packageName + '.list');
+  // Even an extension outside the new plan remains subject to package ownership.
+  await writeFile(list, join(extension, id.nautilusLibName) + '\n');
+  for (const script of [install, uninstall]) {
+    const result = invoke('-c', 'EXTENSION="" exec bash "$0" --system', script);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /package manager/u);
+  }
+  await writeFile(list, '/usr/lib/' + id.installSubdir + '/windshare\n');
   const packageLink = await readlink(launcher);
   refuse(join(sysApp, 'uninstall.sh'), '--system');
   refuse(uninstall, '--system');
@@ -727,7 +921,7 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
     const staging = await stageFixture(root, id);
 
     // System mode: install only WindShare's 7 icons with 0644 and leave unrelated hicolor directories untouched.
-    const destdir = join(root, 'destdir');
+    const destdir = join(root, 'staging root');
     const unrelatedDir = join(destdir, 'usr', 'share', 'icons', 'hicolor', 'unrelated');
     const existingAppsDir = join(destdir, 'usr', 'share', 'icons', 'hicolor', '16x16', 'apps');
     await mkdir(unrelatedDir, { recursive: true });
@@ -743,6 +937,11 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
       encoding: 'utf8',
     });
     assert.equal(run.status, 0, run.stderr);
+    const systemApp = join(destdir, 'usr', 'lib', id.installSubdir);
+    await assertInstalledLicenses(staging, systemApp);
+    assert.equal((await stat(join(systemApp, '.archive-receipt'))).mode & 0o777, 0o600);
+    const remove = `DESTDIR=${bashWord(destdir)} ${bashWord(join(systemApp, 'uninstall.sh'))} --system`;
+    assert.ok(run.stdout.includes(remove), run.stdout);
     assert.equal((await stat(unrelatedDir)).mode & 0o777, 0o750);
     assert.equal((await stat(existingAppsDir)).mode & 0o777, 0o700);
     assert.equal((await stat(unrelatedIcon)).mode & 0o777, 0o600);
@@ -791,12 +990,14 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
       await writeFile(thunarUca, brokenUcaContent);
     }
 
+    // Reinstall and remove with different spellings of the same XDG directories.
     run = spawnSync('bash', [join(staging, 'install.sh'), '--user'], {
-      env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig },
+      env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData + '///', XDG_CONFIG_HOME: xdgConfig + '/' },
       encoding: 'utf8',
     });
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /WindShare \(release\) installed to/u);
+    await assertInstalledLicenses(staging, join(home, '.local', 'lib', 'windshare', id.channel));
     if (hasPython3) {
       assert.match(run.stderr, /Warning: skipped XFCE Thunar integration/u);
       assert.ok(run.stderr.includes(thunarUca));
@@ -836,7 +1037,7 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
     );
 
     run = spawnSync('bash', [join(home, '.local', 'lib', 'windshare', id.channel, 'uninstall.sh'), '--user'], {
-      env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig },
+      env: { ...process.env, HOME: home + '/', XDG_DATA_HOME: xdgData + '//', XDG_CONFIG_HOME: xdgConfig },
       encoding: 'utf8',
     });
     assert.equal(run.status, 0, run.stderr);

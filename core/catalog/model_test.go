@@ -211,9 +211,10 @@ func TestCanonicalNameAndPathPolicy(t *testing.T) {
 		}
 	}
 	tooDeep := "a" + strings.Repeat("/a", MaxPathDepth)
-	if _, err := CanonicalPath(tooDeep); !errors.Is(err, ErrPathTooDeep) {
+	if _, err := CanonicalPath(tooDeep); !errors.Is(err, ErrPathTooDeep) || !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("deep path error = %v", err)
 	}
+	assertCanonicalPathClassifications(t)
 
 	decomposed := "Cafe\u0301/report.txt"
 	locator, err := NewSourceReference([]byte("object:" + decomposed))
@@ -234,6 +235,85 @@ func TestCanonicalNameAndPathPolicy(t *testing.T) {
 	}
 	if nested, err := CanonicalPath("folder/.WSRESUME-state"); err != nil || nested != "folder/.WSRESUME-state" {
 		t.Fatalf("nested output-prefix path = %q, %v", nested, err)
+	}
+}
+
+func assertCanonicalPathClassifications(t *testing.T) {
+	t.Helper()
+	tooLong := strings.Repeat("a", MaxPathBytes+1)
+	exactMaxDepth := "a" + strings.Repeat("/a", MaxPathDepth-1)
+	tooDeep := "a" + strings.Repeat("/a", MaxPathDepth)
+	tooLongName := "tree/" + strings.Repeat("n", MaxNameBytes+1)
+	for _, tc := range []struct {
+		path              string
+		want              InvalidPathReason
+		componentIndex    int
+		hasComponentIndex bool
+		byteLength        int
+		depth             int
+		nameReason        InvalidNameReason
+	}{
+		{string([]byte{0xff}), InvalidPathInvalidUTF8, 0, false, 0, 0, 0},
+		{"", InvalidPathEmpty, 0, false, 0, 0, 0},
+		{tooLong, InvalidPathTooLong, 0, false, MaxPathBytes + 1, 0, 0},
+		{`a\b`, InvalidPathBackslash, 0, false, 0, 0, 0},
+		{"/", InvalidPathLeadingSlash, 0, false, 0, 0, 0},
+		{"/a/b", InvalidPathLeadingSlash, 0, false, 0, 0, 0},
+		{"a/b/", InvalidPathTrailingSlash, 0, false, 0, 0, 0},
+		{tooDeep, InvalidPathTooDeep, 0, false, 0, MaxPathDepth + 1, 0},
+		{tooDeep + "/", InvalidPathTooDeep, 0, false, 0, MaxPathDepth + 1, 0},
+		{tooDeep + "//", InvalidPathTooDeep, 0, false, 0, MaxPathDepth + 1, 0},
+		{"./" + tooDeep, InvalidPathTooDeep, 0, false, 0, MaxPathDepth + 1, 0},
+		{"./" + exactMaxDepth, InvalidPathCurrentDir, 0, true, 0, 0, 0},
+		{"../" + exactMaxDepth, InvalidPathParentDir, 0, true, 0, 0, 0},
+		{exactMaxDepth + "//", InvalidPathEmptyComponent, MaxPathDepth, true, 0, 0, 0},
+		{"a" + strings.Repeat("/", MaxPathDepth+1), InvalidPathEmptyComponent, 1, true, 0, 0, 0},
+		{"./" + strings.Repeat("a/", MaxPathDepth-1) + "a\tb", InvalidPathInvalidName, MaxPathDepth, true, 0, 0, InvalidNameControlOrFormat},
+		{"a//b", InvalidPathEmptyComponent, 1, true, 0, 0, 0},
+		{"./a", InvalidPathCurrentDir, 0, true, 0, 0, 0},
+		{"a/../b", InvalidPathParentDir, 1, true, 0, 0, 0},
+		{"a/./b\tc", InvalidPathInvalidName, 2, true, 0, 0, InvalidNameControlOrFormat},
+		{"a/../" + strings.Repeat("n", MaxNameBytes+1), InvalidPathInvalidName, 2, true, 0, 0, InvalidNameTooLong},
+		{tooLongName, InvalidPathInvalidName, 1, true, 0, 0, InvalidNameTooLong},
+	} {
+		_, err := CanonicalPath(tc.path)
+		invalid, ok := errors.AsType[*InvalidPathError](err)
+		if !errors.Is(err, ErrInvalidPath) || !ok || invalid.Reason != tc.want ||
+			invalid.ComponentIndex != tc.componentIndex || invalid.HasComponentIndex != tc.hasComponentIndex ||
+			invalid.ByteLength != tc.byteLength || invalid.Depth != tc.depth {
+			t.Fatalf("CanonicalPath(%.40q) = %v (%+v), want reason=%v idx=%d(%v) bytes=%d depth=%d",
+				tc.path, err, invalid, tc.want, tc.componentIndex, tc.hasComponentIndex, tc.byteLength, tc.depth)
+		}
+		if !invalid.Reason.Valid() || invalid.Reason.String() == "" || err.Error() == "" {
+			t.Fatalf("InvalidPathReason(%d) invalid or empty diagnostics: %q", invalid.Reason, err.Error())
+		}
+		if tc.want == InvalidPathTooDeep && !errors.Is(err, ErrPathTooDeep) {
+			t.Fatalf("CanonicalPath(tooDeep) lost ErrPathTooDeep: %v", err)
+		}
+		if tc.nameReason != 0 {
+			if invalid.NameError == nil || invalid.NameError.Reason != tc.nameReason || !errors.Is(err, ErrInvalidName) {
+				t.Fatalf("CanonicalPath(%.40q) nameError = %+v, want %v", tc.path, invalid.NameError, tc.nameReason)
+			}
+		}
+	}
+	if InvalidPathReason(0).Valid() || InvalidPathReason(0).String() != "" {
+		t.Fatal("zero InvalidPathReason reported valid")
+	}
+	if msg := (&InvalidPathError{Reason: InvalidPathTooLong}).Error(); strings.Contains(msg, "is 0 UTF-8 bytes") {
+		t.Fatalf("unset too-long path error fabricated 0 bytes: %q", msg)
+	}
+	if msg := (&InvalidPathError{Reason: InvalidPathTooDeep}).Error(); strings.Contains(msg, "got 0") {
+		t.Fatalf("unset too-deep path error fabricated 0 components: %q", msg)
+	}
+	for _, reason := range []InvalidPathReason{
+		InvalidPathEmptyComponent,
+		InvalidPathCurrentDir,
+		InvalidPathParentDir,
+		InvalidPathInvalidName,
+	} {
+		if msg := (&InvalidPathError{Reason: reason}).Error(); strings.Contains(msg, "component 0") {
+			t.Fatalf("unset component-indexed error %v fabricated component 0: %q", reason, msg)
+		}
 	}
 }
 

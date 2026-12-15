@@ -32,7 +32,7 @@ impl Transport for Scope {
     }
 
     fn bind_owner(&self) -> anyhow::Result<Self::Listener> {
-        Listener::bind(&self.socket)
+        Listener::bind_owner(&self.socket)
     }
 
     fn accept(

@@ -19,11 +19,14 @@ type RevisionStoreConfig struct {
 	HandlePool     *HandlePool
 	ShareLimits    CapacityLimits
 	CapacityTracer CapacityTracer
-	Clock          Clock
 	RevisionIDs    RevisionIDGenerator
 	LeaseIDs       LeaseIDGenerator
 	Cache          RevisionCache
 	Tracer         RevisionTracer
+
+	// ManualClock leaves expiry to store operations. With nil, runtime timers
+	// also reclaim idle resources when no receiver is active.
+	ManualClock Clock
 }
 
 type RevisionStore struct {
@@ -37,7 +40,7 @@ type RevisionStore struct {
 	handleLedger   *capacityledger.Ledger
 	leaseLedger    *capacityledger.Ledger
 	capacityTracer CapacityTracer
-	clock          Clock
+	manualClock    Clock
 	revisionIDs    RevisionIDGenerator
 	leaseIDs       LeaseIDGenerator
 	cache          RevisionCache
@@ -173,9 +176,6 @@ func NewRevisionStore(config RevisionStoreConfig) (*RevisionStore, error) {
 	if limits == (CapacityLimits{}) {
 		limits = DefaultShareCapacityLimits()
 	}
-	if config.Clock == nil {
-		config.Clock = wallClock{}
-	}
 	if config.RevisionIDs == nil {
 		config.RevisionIDs = randomRevisionIDs{}
 	}
@@ -189,7 +189,7 @@ func NewRevisionStore(config RevisionStoreConfig) (*RevisionStore, error) {
 		source:           config.Source,
 		pool:             config.HandlePool,
 		capacityTracer:   config.CapacityTracer,
-		clock:            config.Clock,
+		manualClock:      config.ManualClock,
 		revisionIDs:      config.RevisionIDs,
 		leaseIDs:         config.LeaseIDs,
 		cache:            config.Cache,

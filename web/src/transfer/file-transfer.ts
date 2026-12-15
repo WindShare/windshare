@@ -382,7 +382,7 @@ function outputFailureOutcome(ctx: FileTransferContext, error: unknown): Transfe
   return ctx.output.capabilities.resumable && reason !== undefined ? { kind: 'paused', reason } : { kind: 'failed', error }
 }
 
-function isMemberFailureOutcome(outcome: SingleFileTransferOutcome): boolean {
+export function isMemberFailureOutcome(outcome: SingleFileTransferOutcome): boolean {
   return outcome.kind === 'source-changed' ||
     outcome.kind === 'source-unavailable' ||
     outcome.kind === 'source-busy' ||

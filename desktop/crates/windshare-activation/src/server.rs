@@ -5,6 +5,7 @@ use crate::{
 };
 use std::{
     borrow::Borrow as _,
+    ops::ControlFlow,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -67,42 +68,61 @@ fn run<T: Transport>(
     );
     let _entered = span.enter();
     while !stop.load(Ordering::Acquire) {
-        match transport.accept(listener, Instant::now() + ACCEPT_POLL) {
-            AcceptOutcome::Accepted(session) => {
-                let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-                if let Err(error) = serve(session.borrow(), deadline, receive) {
-                    tracing::warn!(event = "activation.connection_failed", %error);
-                }
-                if let Err(error) = transport.end_session(session) {
-                    tracing::error!(
-                        event = "activation.listener_failed",
-                        stage = "end_session",
-                        error = %format_args!("{error:#}")
-                    );
-                    break;
-                }
-            }
-            AcceptOutcome::TimedOut => {}
-            AcceptOutcome::Retryable(error) => {
-                tracing::warn!(
-                    event = "activation.accept_failed",
-                    backoff_ms = ACCEPT_RETRY_BACKOFF.as_millis(),
-                    %error
-                );
-                if !stop.load(Ordering::Acquire) {
-                    std::thread::sleep(ACCEPT_RETRY_BACKOFF);
-                }
-            }
-            AcceptOutcome::Fatal(error) => {
-                tracing::error!(
-                    event = "activation.listener_failed",
-                    stage = "accept",
-                    error = %format_args!("{error:#}")
-                );
-                break;
-            }
+        if poll_once(transport, listener, stop, receive).is_break() {
+            break;
         }
     }
+}
+
+fn poll_once<T: Transport>(
+    transport: &T,
+    listener: &mut T::Listener,
+    stop: &AtomicBool,
+    receive: &impl Fn(Request) -> Reply,
+) -> ControlFlow<()> {
+    match transport.accept(listener, Instant::now() + ACCEPT_POLL) {
+        AcceptOutcome::Accepted(session) => handle_accepted(transport, session, receive),
+        AcceptOutcome::TimedOut => ControlFlow::Continue(()),
+        AcceptOutcome::Retryable(error) => {
+            tracing::warn!(
+                event = "activation.accept_failed",
+                backoff_ms = ACCEPT_RETRY_BACKOFF.as_millis(),
+                %error
+            );
+            if !stop.load(Ordering::Acquire) {
+                std::thread::sleep(ACCEPT_RETRY_BACKOFF);
+            }
+            ControlFlow::Continue(())
+        }
+        AcceptOutcome::Fatal(error) => {
+            tracing::error!(
+                event = "activation.listener_failed",
+                stage = "accept",
+                error = %format_args!("{error:#}")
+            );
+            ControlFlow::Break(())
+        }
+    }
+}
+
+fn handle_accepted<T: Transport>(
+    transport: &T,
+    session: T::Session<'_>,
+    receive: &impl Fn(Request) -> Reply,
+) -> ControlFlow<()> {
+    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    if let Err(error) = serve(session.borrow(), deadline, receive) {
+        tracing::warn!(event = "activation.connection_failed", %error);
+    }
+    if let Err(error) = transport.end_session(session) {
+        tracing::error!(
+            event = "activation.listener_failed",
+            stage = "end_session",
+            error = %format_args!("{error:#}")
+        );
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
 }
 
 fn serve<C: Channel>(

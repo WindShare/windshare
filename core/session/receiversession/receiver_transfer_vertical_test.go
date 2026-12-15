@@ -54,7 +54,7 @@ func TestCompositeRuntimeTransferJobPublishesDurableFilesystemOutput(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := authority.BindDestination(context.Background()); err != nil {
+	if err := authority.PrepareDestination(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := authority.SelectOperation(context.Background(), selection, receivecontract.AutomaticOperation())
@@ -175,7 +175,7 @@ func TestResolveShapeAndTransferJobReuseRootCatalogPageOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = authority.Close() })
-	if err := authority.BindDestination(context.Background()); err != nil {
+	if err := authority.PrepareDestination(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := authority.SelectOperation(context.Background(), selection, receivecontract.AutomaticOperation())
@@ -423,7 +423,7 @@ func TestResolveShapeAndTransferJobReuseMultiPageDirectoryOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = authority.Close() })
-		if err := authority.BindDestination(context.Background()); err != nil {
+		if err := authority.PrepareDestination(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		lookup, err := authority.SelectOperation(context.Background(), selection, receivecontract.AutomaticOperation())

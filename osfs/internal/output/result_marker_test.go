@@ -14,25 +14,28 @@ import (
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func TestResultRootEvidenceIsExclusive(t *testing.T) {
 	const root = receivecontract.ContainerEntryResultRoot
 	const file = receivecontract.ContainerEntrySingleFile
+	native := resultRootIdentity{Method: rootByNativeID, NativeID: containerfs.NumberedDirIdentity(42).NativeID}
 	for _, tc := range []struct {
-		kind     receivecontract.ContainerEntryKind
-		number   uint64
-		fallback rootIdentityMethod
+		kind receivecontract.ContainerEntryKind
+		id   resultRootIdentity
 	}{
-		{root, 0, ""},
-		{root, 42, rootByMarker},
-		{root, 42, rootByReservation},
-		{root, 0, "unknown"},
-		{file, 0, rootByMarker},
-		{file, 42, ""},
+		{root, resultRootIdentity{}},
+		{root, resultRootIdentity{Method: rootByNativeID}},
+		{root, resultRootIdentity{Method: rootByNativeID, NativeID: "native-v1:bad"}},
+		{root, resultRootIdentity{Method: rootByMarker, NativeID: native.NativeID}},
+		{root, resultRootIdentity{Method: rootByReservation, NativeID: native.NativeID}},
+		{root, resultRootIdentity{Method: "unknown"}},
+		{file, resultRootIdentity{Method: rootByMarker}},
+		{file, native},
 	} {
-		if _, err := decodeRootIdentity(tc.kind, tc.number, tc.fallback); !errors.Is(err, errJournalCorrupt) {
-			t.Fatalf("accepted invalid evidence %+v: %v", tc, err)
+		if tc.id.validFor(tc.kind) {
+			t.Fatalf("accepted invalid evidence %+v", tc)
 		}
 	}
 }
@@ -99,6 +102,27 @@ func TestMarkerConflictPreservesUnownedEntryAndJournal(t *testing.T) {
 	}
 }
 
+func TestDiscardOperationRemovesOwnedMarkerWithoutTaskLock(t *testing.T) {
+	owner, op, marker := openMarkerReservation(t)
+	root, id := owner.root.Path(), op.intent.OperationID()
+	lockPath := filepath.Join(op.opDir.Path(), taskLockFileName)
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A partial cleanup can remove task.lock while leaving state.log for retry.
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := DiscardOperation(t.Context(), root, id)
+	if err != nil || summary.State() != RecoveryOperationDiscarded {
+		t.Fatalf("discard = %v, %v", summary.State(), err)
+	}
+	if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("discard left an owned marker: %v", err)
+	}
+}
+
 func TestAbortedRetirementKeepsMarkerUntilDiscard(t *testing.T) {
 	owner, op, marker := openMarkerReservation(t)
 	root, id := owner.root.Path(), op.intent.OperationID()
@@ -141,7 +165,7 @@ func TestMarkerRetirementToleratesOnlyTimePermissionErrors(t *testing.T) {
 				t.Fatal(err)
 			}
 			owner.diagnostics = stream.Sink()
-			hooks := op.retirementHooksWith(func(*Dir, time.Time) error {
+			hooks := op.retirementHooksWith(func(*containerfs.Dir, time.Time) error {
 				if _, statErr := os.Lstat(marker); !errors.Is(statErr, fs.ErrNotExist) {
 					t.Errorf("marker still present at time restoration: %v", statErr)
 				}
@@ -175,7 +199,7 @@ func TestOwnedMarkerRetirementPreservesRootTime(t *testing.T) {
 	_, op, marker := openMarkerReservation(t)
 	path := op.resultDir.Path()
 	when := time.Date(2022, time.April, 8, 10, 0, 0, 0, time.UTC)
-	if err := setDirModifiedTime(op.resultDir, when); err != nil {
+	if err := containerfs.SetDirModifiedTime(op.resultDir, when); err != nil {
 		t.Fatal(err)
 	}
 	if err := op.Discard(t.Context()); err != nil {

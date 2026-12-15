@@ -21,34 +21,28 @@ func (output *recordedLines) String() string {
 	return strings.Join(output.lines, "\n")
 }
 
-func TestHelpTokenClassification(t *testing.T) {
+func TestHelpFlagClassification(t *testing.T) {
 	for _, token := range []string{"-h", "-help", "--help"} {
-		if !IsHelpFlag(token) || !IsHelpToken(token) {
+		if !IsHelpFlag(token) {
 			t.Fatalf("%q was not recognized as a help flag", token)
 		}
 	}
-	if IsHelpFlag("help") || !IsHelpToken("help") {
-		t.Fatal("help verb classification was wrong")
-	}
-	for _, token := range []string{"", "status", "-v", "--json", "--"} {
-		if IsHelpFlag(token) || IsHelpToken(token) {
-			t.Fatalf("%q was misclassified as help", token)
+	for _, token := range []string{"", "help", "status", "-v", "--json", "--", "--h", "-h=1", "-help=1", "--help=1", "--help=false"} {
+		if IsHelpFlag(token) {
+			t.Fatalf("%q was misclassified as a help flag", token)
 		}
 	}
 }
 
-func TestVersionTokenClassification(t *testing.T) {
+func TestVersionFlagClassification(t *testing.T) {
 	for _, token := range []string{"-V", "-version", "--version"} {
-		if !IsVersionFlag(token) || !IsVersionToken(token) {
+		if !IsVersionFlag(token) {
 			t.Fatalf("%q was not recognized as a version flag", token)
 		}
 	}
-	if IsVersionFlag("version") || !IsVersionToken("version") {
-		t.Fatal("version verb classification was wrong")
-	}
-	for _, token := range []string{"", "-v", "--verbose", "--version=1", "help", "--"} {
-		if IsVersionFlag(token) || IsVersionToken(token) {
-			t.Fatalf("%q was misclassified as version", token)
+	for _, token := range []string{"", "version", "-v", "--verbose", "--version=1", "help", "--"} {
+		if IsVersionFlag(token) {
+			t.Fatalf("%q was misclassified as a version flag", token)
 		}
 	}
 }
@@ -68,6 +62,27 @@ func TestRedactTokenStripsURLFragments(t *testing.T) {
 	for _, tc := range tests {
 		if got := RedactToken(tc.input); got != tc.want {
 			t.Fatalf("RedactToken(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestRedactCommandTokenStripsAttachedFlagSecretsAndFragments(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"not-a-command", "not-a-command"},
+		{"-v", "-v"},
+		{"--key=SECRET_VALUE", "--key=<redacted>"},
+		{"-k=SECRET_VALUE", "-k=<redacted>"},
+		{"--=SECRET_VALUE", "--=<redacted>"},
+		{"--flag#frag=SECRET_VALUE", "--flag#<redacted>=<redacted>"},
+		{"--flag=val#SECRET_FRAG", "--flag=<redacted>"},
+		{"https://ws.example/id?a=1#secret", "https://ws.example/id?a=1#<redacted>"},
+	}
+	for _, tc := range tests {
+		if got := RedactCommandToken(tc.input); got != tc.want {
+			t.Fatalf("RedactCommandToken(%q) = %q, want %q", tc.input, got, tc.want)
 		}
 	}
 }
@@ -93,7 +108,7 @@ func TestParseInterleavedHandlesMixedPositionalsTerminatorAndErrors(t *testing.T
 	})
 
 	t.Run("help before and after positional", func(t *testing.T) {
-		for _, args := range [][]string{{"-h"}, {"--help"}, {"-help"}, {"--h"}, {"--help=1"}, {"pos", "--help"}, {"--help", "pos"}} {
+		for _, args := range [][]string{{"-h"}, {"--help"}, {"-help"}, {"pos", "--help"}, {"--help", "pos"}} {
 			fs := NewFlagSet("example")
 			if _, err := ParseInterleaved(fs, args); !errors.Is(err, ErrHelp) || ParseExitCode(err) != ExitOK {
 				t.Fatalf("args=%q err=%v exit=%v", args, err, ParseExitCode(err))
@@ -111,6 +126,14 @@ func TestParseInterleavedHandlesMixedPositionalsTerminatorAndErrors(t *testing.T
 			{"unknown long option", []string{"--nope"}, ExitUsage, `unknown option "--nope"`},
 			{"unknown short option", []string{"-x"}, ExitUsage, `unknown option "-x"`},
 			{"unknown option drops attached value", []string{"--nope=secret"}, ExitUsage, `unknown option "--nope"`},
+			{"double-dash short help is unknown", []string{"--h"}, ExitUsage, `unknown option "--h"`},
+			{"double-dash short help drops attached value", []string{"--h=secret"}, ExitUsage, `unknown option "--h"`},
+			{"short help rejects attached value", []string{"-h=secret"}, ExitUsage, `-h does not take a value`},
+			{"short help rejects empty value", []string{"-h="}, ExitUsage, `-h does not take a value`},
+			{"single-dash help rejects attached value", []string{"-help=secret"}, ExitUsage, `-help does not take a value`},
+			{"long help rejects false value", []string{"--help=false"}, ExitUsage, `--help does not take a value`},
+			{"long help rejects attached value", []string{"--help=secret"}, ExitUsage, `--help does not take a value`},
+			{"long help rejects empty value", []string{"--help="}, ExitUsage, `--help does not take a value`},
 			{"missing long value", []string{"--count"}, ExitUsage, `--count requires a value`},
 			{"missing short value", []string{"-c"}, ExitUsage, `-c requires a value`},
 			{"invalid int value", []string{"--count", "abc"}, ExitUsage, `invalid value "abc" for --count: parse error`},

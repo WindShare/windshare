@@ -55,9 +55,6 @@ begin
   Result := ExpandConstant('{app}\windshare-integration');
 end;
 
-function CopyFileW(ExistingPath, NewPath: String; FailIfExists: BOOL): BOOL;
-  external 'CopyFileW@kernel32.dll stdcall';
-
 function ReplaceStagedFile(const Temp, Dest, Step: String; var Failure: TFailureDetail): Boolean;
 begin
   Result := Boolean(MoveFileExW(Temp, Dest, MOVE_REPLACE or MOVE_WRITE_THROUGH));

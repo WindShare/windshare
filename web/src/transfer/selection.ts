@@ -121,16 +121,13 @@ export function selectionSpecFromPolicy(
 }
 
 /**
- * Only resumable tasks need this index. Shared ancestors cost one link each,
- * even for thousands of siblings selected on different pages.
+ * Even a single target can lack an artifact path, for example when reselected
+ * inside an excluded folder. Shared ancestors cost one link each.
  */
 export function selectionForResume(spec: SelectionSpec, policy: FrozenSelectionPolicy): SelectionSpec {
-  // A single positive rule already has the artifact's source-path lookup.
-  if (spec.rules.length < 2) return spec
-  const targets = spec.rules.filter(rule => rule.selected)
-  if (targets.length < 2) return spec
   const parents = new Map<string, string>()
-  for (const target of targets) {
+  for (const target of spec.rules) {
+    if (!target.selected) continue
     const ancestry = policy.parentAncestryHint(target.id)
     if (ancestry?.[0] !== spec.syntheticRoot) continue
     let child = target.id

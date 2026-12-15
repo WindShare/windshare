@@ -145,7 +145,7 @@ func TestPublishedTransferCompletesAfterReleaseAcknowledgementLoss(t *testing.T)
 		t.Fatal(err)
 	}
 	defer output.Close()
-	if err := output.BindDestination(t.Context()); err != nil {
+	if err := output.PrepareDestination(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	rules, _ := transfer.NewSelectionRules(true, nil)

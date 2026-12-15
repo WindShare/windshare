@@ -136,7 +136,7 @@ func TestPublicationRejectsDisplacedStage(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopened.Close()
-			if err = reopened.BindDestination(ctx); err != nil {
+			if err = reopened.PrepareDestination(ctx); err != nil {
 				t.Fatal(err)
 			}
 			lookup, err := reopened.SelectOperation(ctx, testSelectionSpec(t, seed), receivecontract.AutomaticOperation())

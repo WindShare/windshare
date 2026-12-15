@@ -14,6 +14,7 @@ import (
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 type dirState struct {
@@ -21,7 +22,7 @@ type dirState struct {
 	logicalPath   string
 	materialized  bool
 	isSessionRoot bool
-	dir           *Dir
+	dir           *containerfs.Dir
 	activeFiles   int
 	finalized     bool
 	settlement    transfer.DirectorySettlement
@@ -146,11 +147,26 @@ func newSession(a *Authority, op *Operation) (*Session, error) {
 func (s *Session) SessionID() transfer.OutputSessionID           { return s.sessionID }
 func (s *Session) Capabilities() transfer.DirectTreeCapabilities { return s.capabilities }
 
-func (s *Session) identifyFile(file *os.File) (publicationIdentity, error) {
+func (s *Session) identifyFile(file *os.File) (nativeObjectID, error) {
 	if s.authority != nil && s.authority.identifyFile != nil {
 		return s.authority.identifyFile(file)
 	}
-	return nativePublicationIdentity(file)
+	return containerfs.NativePublicationIdentity(file)
+}
+
+// A transient metadata failure can otherwise force a new transfer attempt
+// before the source is even opened. Retry only this read-only open once.
+// The returned file still needs both identity and fingerprint checks.
+func (s *Session) openPublishedFile(ctx context.Context, fileID catalog.FileID, parent *containerfs.Dir, name string) (*os.File, error) {
+	file, err := s.authority.openReadOnly(parent, name)
+	if err == nil || ctx.Err() != nil || errors.Is(err, ErrUnsafeNamespace) {
+		return file, err
+	}
+	if class, _ := ClassifyNativeError(err); class != NativeErrorIO {
+		return nil, err
+	}
+	s.traceCheckpointDecision(fileID, "retry", "open_published_file", err)
+	return s.authority.openReadOnly(parent, name)
 }
 
 func (s *Session) LookupDelivery(
@@ -265,7 +281,7 @@ func (s *Session) AdmitDirectory(
 
 type fileParent struct {
 	state *dirState
-	dir   *Dir
+	dir   *containerfs.Dir
 }
 
 func (s *Session) resolveFileParentLocked(file transfer.MaterializationFile) (fileParent, error) {
@@ -289,7 +305,7 @@ func (s *Session) resolveFileParentLocked(file transfer.MaterializationFile) (fi
 	return fileParent{state: state, dir: reopened}, nil
 }
 
-func (s *Session) reopenLogicalDirLocked(logicalPath string) (*Dir, error) {
+func (s *Session) reopenLogicalDirLocked(logicalPath string) (*containerfs.Dir, error) {
 	phys, err := s.names.resolve(logicalPath)
 	if err != nil {
 		return nil, err
@@ -298,13 +314,13 @@ func (s *Session) reopenLogicalDirLocked(logicalPath string) (*Dir, error) {
 	return dir, err
 }
 
-func (s *Session) openRelativeDir(physRel string) (*Dir, bool, error) {
+func (s *Session) openRelativeDir(physRel string) (*containerfs.Dir, bool, error) {
 	if physRel == "" {
 		return s.op.resultDir, false, nil
 	}
 	cur := s.op.resultDir
 	for seg := range strings.SplitSeq(physRel, "/") {
-		next, err := openChildDir(cur, seg)
+		next, err := containerfs.OpenChildDir(cur, seg)
 		if cur != s.op.resultDir {
 			_ = cur.Close()
 		}
@@ -320,7 +336,7 @@ func (s *Session) openAdmittedDirLocked(
 	ctx context.Context,
 	logicalPath string,
 	parentAdmission transfer.DirectoryAdmission,
-) (*Dir, bool, error) {
+) (*containerfs.Dir, bool, error) {
 	if parentAdmission.IsZero() {
 		if s.names.entryKind != receivecontract.ContainerEntryResultRoot || logicalPath != s.names.requestedRoot {
 			return nil, false, transfer.ErrInvalidOutputBinding
@@ -339,38 +355,38 @@ func (s *Session) openAdmittedDirLocked(
 	return childDir, false, nil
 }
 
-func createFreshSubdir(parent *Dir, name string) (*Dir, error) {
-	if err := mkdirChild(parent, name, publicDirMode); err != nil {
+func createFreshSubdir(parent *containerfs.Dir, name string) (*containerfs.Dir, error) {
+	if err := containerfs.MkdirChild(parent, name, publicDirMode); err != nil {
 		return nil, err
 	}
-	childDir, err := openChildDir(parent, name)
+	childDir, err := containerfs.OpenChildDir(parent, name)
 	if err != nil {
-		_ = removeChild(parent, name, true)
+		_ = containerfs.RemoveChild(parent, name, true)
 		return nil, err
 	}
 	return childDir, nil
 }
 
-func ensureSubdirNoAlias(parent *Dir, name string) (*Dir, error) {
-	err := mkdirChild(parent, name, publicDirMode)
+func ensureSubdirNoAlias(parent *containerfs.Dir, name string) (*containerfs.Dir, error) {
+	err := containerfs.MkdirChild(parent, name, publicDirMode)
 	if err == nil {
-		return openChildDir(parent, name)
+		return containerfs.OpenChildDir(parent, name)
 	}
 	if !errors.Is(err, ErrNamespaceCollision) && !errors.Is(err, fs.ErrExist) {
 		return nil, err
 	}
-	kind, _, statErr := lstatChild(parent, name)
+	kind, _, statErr := containerfs.LstatChild(parent, name)
 	if statErr != nil {
 		return nil, statErr
 	}
-	if kind != EntryDirectory {
+	if kind != containerfs.EntryDirectory {
 		return nil, ErrUnsafeNamespace
 	}
-	exact, matchErr := entryMatchesSpelling(parent, name)
+	exact, matchErr := containerfs.EntryMatchesSpelling(parent, name)
 	if matchErr != nil || !exact {
 		return nil, errors.Join(ErrUnsafeNamespace, matchErr)
 	}
-	return openChildDir(parent, name)
+	return containerfs.OpenChildDir(parent, name)
 }
 
 func (s *Session) FinalizeDirectory(

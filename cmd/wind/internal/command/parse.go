@@ -50,6 +50,19 @@ func RedactToken(token string) string {
 	return prefix + "#<redacted>"
 }
 
+// RedactCommandToken prepares an unrecognized command, action, or target token
+// for error output. In addition to RedactToken's URL fragment stripping, it
+// omits any value attached with "=" on a dash-led token so mistyped flags like
+// "--key=<secret>" or "--password-stdin=<secret>" never echo their secret.
+func RedactCommandToken(token string) string {
+	if strings.HasPrefix(token, "-") {
+		if prefix, _, hasEquals := strings.Cut(token, "="); hasEquals {
+			return RedactToken(prefix) + "=<redacted>"
+		}
+	}
+	return RedactToken(token)
+}
+
 // NewFlagSet creates a FlagSet with a discard-only output sink because all wind
 // diagnostics flow through LineOutput and TerminalCanvas rather than raw stderr.
 func NewFlagSet(name string) *flag.FlagSet {
@@ -118,8 +131,7 @@ type boolFlag interface {
 	IsBoolFlag() bool
 }
 
-func parseFlagOccurrence(fs *flag.FlagSet, args []string) (int, error) {
-	arg := args[0]
+func parseOptionHeader(arg string) (prefix, name, value string, hasValue bool, err error) {
 	numMinuses := 1
 	if arg[1] == '-' {
 		numMinuses++
@@ -130,15 +142,36 @@ func parseFlagOccurrence(fs *flag.FlagSet, args []string) (int, error) {
 		if hasEquals {
 			syntaxToken += "="
 		}
-		return 0, fmt.Errorf("invalid option syntax %q", RedactToken(syntaxToken))
+		return "", "", "", false, fmt.Errorf("invalid option syntax %q", RedactToken(syntaxToken))
 	}
-	name, value, hasValue := strings.Cut(nameAndValue, "=")
+	name, value, hasValue = strings.Cut(nameAndValue, "=")
+	return arg[:numMinuses], name, value, hasValue, nil
+}
+
+// classifyUnregisteredOption interprets an option header that does not match a
+// registered flag. Only exact standard help flags (-h, -help, --help) stop
+// parsing with ErrHelp; attaching "=" to a help flag fails without echoing the
+// value so inputs like --help=false or --help=<secret> never print help or
+// leak secrets, and all other names (including --h) report an unknown option.
+func classifyUnregisteredOption(prefix, name string, hasValue bool) error {
+	option := prefix + name
+	if IsHelpFlag(option) {
+		if hasValue {
+			return fmt.Errorf("%s does not take a value", option)
+		}
+		return ErrHelp
+	}
+	return fmt.Errorf("unknown option %q", prefix+RedactToken(name))
+}
+
+func parseFlagOccurrence(fs *flag.FlagSet, args []string) (int, error) {
+	prefix, name, value, hasValue, err := parseOptionHeader(args[0])
+	if err != nil {
+		return 0, err
+	}
 	registered := fs.Lookup(name)
 	if registered == nil {
-		if name == "h" || name == "help" {
-			return 0, ErrHelp
-		}
-		return 0, fmt.Errorf("unknown option %q", arg[:numMinuses]+RedactToken(name))
+		return 0, classifyUnregisteredOption(prefix, name, hasValue)
 	}
 	option := formatOptionName(registered.Name)
 	if candidate, ok := registered.Value.(boolFlag); ok && candidate.IsBoolFlag() {

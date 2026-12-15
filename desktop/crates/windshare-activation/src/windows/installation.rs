@@ -1,11 +1,12 @@
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
 };
 
 const VERSIONS: &str = "versions";
+const GENERATION_MODES: [&str; 4] = ["classic", "manifest", "msix", "none"];
 const ACTIVE: &str = "windshare-active";
 
 pub const REPAIR_MESSAGE: &str = "Could not start WindShare. Run Setup to repair the installation.";
@@ -49,21 +50,21 @@ pub fn active_payload(root: &Path) -> io::Result<PathBuf> {
 }
 
 fn valid_generation(name: &str) -> bool {
-    let mut parts = name.split('-');
-    let Some(version) = parts.next() else {
-        return false;
-    };
-    version.split('.').count() == 4
+    generation_mode(name).is_some_and(|mode| GENERATION_MODES.contains(&mode))
+}
+
+fn generation_mode(name: &str) -> Option<&str> {
+    let (version, rest) = name.split_once('-')?;
+    let (id, mode) = rest.split_once('-')?;
+    (version.split('.').count() == 4
         && version.split('.').all(|n| {
             (n.len() == 1 || !n.starts_with('0'))
                 && n.bytes().all(|b| b.is_ascii_digit())
                 && n.parse::<u16>().is_ok()
         })
-        && parts
-            .next()
-            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-        && matches!(parts.next(), Some("classic" | "manifest" | "msix" | "none"))
-        && parts.next().is_none()
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit()))
+    .then_some(mode)
 }
 
 /// An installed shell extension can stay mapped across publications. Share targets
@@ -71,10 +72,22 @@ fn valid_generation(name: &str) -> bool {
 fn installation_root(module: &Path) -> Option<&Path> {
     let directory = module.parent()?;
     let versions = directory.parent()?;
-    if versions.ends_with(VERSIONS) && valid_generation(directory.file_name()?.to_str()?) {
-        return versions.parent();
+    // The loader can change ASCII casing. Only paths get this latitude, never
+    // the installer's published selector.
+    if !versions
+        .file_name()?
+        .eq_ignore_ascii_case(OsStr::new(VERSIONS))
+    {
+        return None;
     }
-    None
+    let mode = generation_mode(directory.file_name()?.to_str()?)?;
+    if !GENERATION_MODES
+        .iter()
+        .any(|known| mode.eq_ignore_ascii_case(known))
+    {
+        return None;
+    }
+    versions.parent()
 }
 
 pub enum EntryPoint {
@@ -123,6 +136,21 @@ pub fn application_executable(module: &Path) -> io::Result<PathBuf> {
         module.parent().ok_or(io::ErrorKind::InvalidInput)?
     };
     Ok(directory.join("windshare.exe"))
+}
+
+/// Share entry points can offer repair advice. Setup uses [`application_executable`]
+/// directly because its diagnostics need the original OS status.
+///
+/// # Errors
+/// Preserves the OS reason as the local fallback for temporary failures.
+pub fn share_owner_executable(module: &Path) -> anyhow::Result<PathBuf> {
+    application_executable(module).map_err(|error| {
+        if needs_repair(&error) {
+            anyhow::Error::new(error).context(REPAIR_MESSAGE)
+        } else {
+            error.into()
+        }
+    })
 }
 
 /// # Errors

@@ -1,6 +1,9 @@
 package relaysetup
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // RecoveryAction describes what the last observed transaction permits, rather
 // than equating every persisted checkpoint with a resumable installation.
@@ -29,7 +32,15 @@ type SetupError struct {
 	cause    error
 }
 
-func (failure *SetupError) Error() string { return failure.cause.Error() }
+func (failure *SetupError) Error() string {
+	// The receipt identifies why setup ended. Keep the broader supersession
+	// error in the chain without suggesting installation might have succeeded.
+	if failure.Recovery.Action == RecoveryRevoke && errors.Is(failure.cause, ErrSetupSuperseded) {
+		return ErrRevocationPending.Error()
+	}
+	return failure.cause.Error()
+}
+
 func (failure *SetupError) Unwrap() error { return failure.cause }
 
 // recoveryStore observes existing transactions only; it performs no extra I/O.

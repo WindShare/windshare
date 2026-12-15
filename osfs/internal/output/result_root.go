@@ -1,0 +1,157 @@
+package output
+
+import (
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"time"
+
+	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
+)
+
+var errResultDirectoryUnverified = errors.New("osfs: cannot verify reserved directory identity")
+
+type nativeObjectID = containerfs.NativeObjectID
+
+func formatNativeObjectID(key string) nativeObjectID {
+	return containerfs.FormatNativeObjectID(key)
+}
+
+// The reservation already carries a random ID and a digest binding the task,
+// name and authority. Only filesystems with volatile numbers need to put that
+// evidence inside the result root itself.
+type resultRootIdentity struct {
+	Method   rootIdentityMethod `json:"method"`
+	NativeID nativeObjectID     `json:"native_id,omitempty"`
+}
+
+type rootIdentityMethod string
+
+const (
+	rootByNativeID    rootIdentityMethod = "native-id"
+	rootByMarker      rootIdentityMethod = "reservation-marker"
+	rootByReservation rootIdentityMethod = "reservation-only"
+)
+
+func resultIdentityFor(dir *containerfs.Dir) (resultRootIdentity, error) {
+	id, err := containerfs.DirPersistentIdentity(dir)
+	if err != nil {
+		return resultRootIdentity{}, err
+	}
+	switch id.Kind {
+	case containerfs.DirIdentityNativeID:
+		return resultRootIdentity{Method: rootByNativeID, NativeID: id.NativeID}, nil
+	case containerfs.DirIdentityVolatile:
+		return resultRootIdentity{Method: rootByMarker}, nil
+	default:
+		return resultRootIdentity{Method: rootByReservation}, nil
+	}
+}
+
+func (id resultRootIdentity) verify(dir *containerfs.Dir, res receivecontract.DestinationReservation) error {
+	switch id.Method {
+	case rootByNativeID:
+		current, err := resultIdentityFor(dir)
+		if err != nil || current.Method != rootByNativeID {
+			return errors.Join(errResultDirectoryUnverified, err)
+		}
+		if current.NativeID != id.NativeID {
+			return ErrUnsafeNamespace
+		}
+	case rootByMarker:
+		f, err := openResultMarker(dir, res)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	case rootByReservation:
+		// The no-follow directory open is the strongest evidence available.
+	default:
+		return errResultDirectoryUnverified
+	}
+	return nil
+}
+
+func resultMarkerName(res receivecontract.DestinationReservation) string {
+	return ControlDirName + "." + hex.EncodeToString(res.ID().Bytes()) + ".root"
+}
+
+func publishResultMarker(opDir, resultDir *containerfs.Dir, res receivecontract.DestinationReservation) error {
+	// Stage privately so a short write or a crash cannot leave a partial
+	// credential in the user's tree. Publication never replaces another entry.
+	name := resultMarkerName(res)
+	f, err := containerfs.OpenChildFile(opDir, name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, privateFileMode)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(res.Digest().Bytes()); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	stage := containerfs.NewStagedFile(opDir, name, f)
+	return stage.Publish(resultDir, name)
+}
+
+func openReadOnlyChild(dir *containerfs.Dir, name string) (*os.File, error) {
+	return containerfs.OpenChildFile(dir, name, os.O_RDONLY, 0)
+}
+
+func openResultMarker(dir *containerfs.Dir, res receivecontract.DestinationReservation) (*os.File, error) {
+	f, err := openReadOnlyChild(dir, resultMarkerName(res))
+	if err != nil {
+		return nil, err
+	}
+	digest := res.Digest()
+	data, err := io.ReadAll(io.LimitReader(f, int64(len(digest)+1)))
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	if !bytes.Equal(data, digest[:]) {
+		return nil, errors.Join(ErrUnsafeNamespace, f.Close())
+	}
+	return f, nil
+}
+
+// A marker may have been moved or replaced by the user. Only the exact
+// reservation can authorize cleanup outside the operation's private directory.
+func removeResultMarker(
+	dir *containerfs.Dir,
+	res receivecontract.DestinationReservation,
+	restoreTime func(*containerfs.Dir, time.Time) error,
+) (mtimeDenied bool, err error) {
+	f, err := openResultMarker(dir, res)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// The root may already have its final source timestamp.
+	modTime, err := dir.ModTime()
+	if err != nil {
+		return false, errors.Join(err, f.Close())
+	}
+	unlinkErr := containerfs.UnlinkVerifiedFile(dir, resultMarkerName(res), f)
+	closeErr := f.Close()
+	if unlinkErr != nil {
+		if errors.Is(unlinkErr, errStageDisplaced) || errors.Is(unlinkErr, fs.ErrNotExist) {
+			return false, closeErr
+		}
+		return false, errors.Join(unlinkErr, closeErr)
+	}
+
+	// FAT can allow unlink but deny explicit timestamps. Once the marker is
+	// gone, retrying cleanup cannot recover the previous directory time.
+	restoreErr := restoreTime(dir, modTime)
+	if errors.Is(restoreErr, fs.ErrPermission) {
+		return true, closeErr
+	}
+	return false, errors.Join(restoreErr, closeErr)
+}

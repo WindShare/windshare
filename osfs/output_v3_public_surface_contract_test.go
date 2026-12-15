@@ -25,7 +25,7 @@ func TestOutputAuthorityExportsOnlyIntentionalSurface(t *testing.T) {
 	for method := range authorityType.Methods() {
 		methods = append(methods, method.Name)
 	}
-	if want := []string{"BindDestination", "Close", "SelectOperation"}; !slices.Equal(methods, want) {
+	if want := []string{"Close", "PrepareDestination", "SelectOperation"}; !slices.Equal(methods, want) {
 		t.Fatalf("public output-authority methods = %v, want %v", methods, want)
 	}
 

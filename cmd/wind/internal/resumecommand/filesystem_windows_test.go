@@ -228,7 +228,7 @@ func createPausedCLISingleFileOp(
 		t.Fatal(err)
 	}
 	defer authority.Close()
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var share catalog.ShareInstance

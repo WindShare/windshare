@@ -10,18 +10,25 @@ import (
 	"github.com/windshare/windshare/engine/output"
 )
 
-// Parse validates resume list/discard arguments before the caller acquires
-// engine or destination authority. When ready is false, code is the terminal exit status.
-func Parse(args []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+// Command returns the resume command node sharing execution dispatch and help
+// routing. List and discard arguments are parsed before execute is invoked so
+// callers can initialize engine and destination authority lazily. Callers that
+// own additional actions (such as cli's "retry") mount them through extra.
+func Command(
+	output command.LineOutput,
+	execute func(context.Context, Request) command.ExitCode,
+	extra ...command.Node,
+) command.Node {
 	logger := logFunc(func(format string, values ...any) {
 		command.WriteLinef(output, format, values...)
 	})
-	return parseRequest(
-		args,
+	return buildCommand(
 		flagRequestParser{},
 		textRenderer{}.Usage,
 		func(usage string) { command.WriteLines(output, usage) },
 		logger,
+		execute,
+		extra...,
 	)
 }
 
@@ -36,17 +43,13 @@ func newRunner(dependencies resumeDependencies) Runner {
 }
 
 func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
-	request, code, ready := parseRequest(
-		args,
+	return buildCommand(
 		runner.dependencies.parser,
 		runner.dependencies.renderer.Usage,
 		runner.dependencies.output.WriteUsage,
 		runner.dependencies.logger,
-	)
-	if !ready {
-		return code
-	}
-	return runner.Execute(ctx, request)
+		runner.Execute,
+	).Execute(ctx, args)
 }
 
 func (runner Runner) Execute(ctx context.Context, request Request) command.ExitCode {
@@ -60,40 +63,69 @@ func (runner Runner) Execute(ctx context.Context, request Request) command.ExitC
 	}
 }
 
-func parseRequest(
-	args []string,
+type loggerLineOutput struct {
+	logger resumeLogger
+}
+
+func (output loggerLineOutput) WriteLines(records ...string) {
+	if output.logger == nil {
+		return
+	}
+	for _, record := range records {
+		output.logger.Logf("%s", record)
+	}
+}
+
+func buildCommand(
 	parser resumeRequestParser,
 	usage func() string,
 	writeUsage func(string),
 	logger resumeLogger,
-) (Request, command.ExitCode, bool) {
-	if len(args) == 0 {
-		logger.Logf("resume: exactly one action is required")
-		writeUsage(usage())
-		return Request{}, command.ExitUsage, false
-	}
-	if command.IsHelpToken(args[0]) {
-		writeUsage(usage())
-		return Request{}, command.ExitOK, false
-	}
-	switch args[0] {
-	case "list":
-		parsed, err := parser.ParseRoot("resume list", args[1:])
-		if err != nil {
-			return Request{}, unreadyRequest("resume list", err, usage, writeUsage, logger), false
+	execute func(context.Context, Request) command.ExitCode,
+	extra ...command.Node,
+) command.Node {
+	run := func(ctx context.Context, request Request) command.ExitCode {
+		if execute == nil {
+			return command.ExitFailure
 		}
-		return Request{action: "list", rootPath: parsed.rootPath}, command.ExitOK, true
-	case "discard":
-		parsed, err := parser.ParseDiscard(args[1:])
-		if err != nil {
-			return Request{}, unreadyRequest("resume discard", err, usage, writeUsage, logger), false
-		}
-		return Request{action: "discard", rootPath: parsed.rootPath, itemNumber: parsed.itemNumber}, command.ExitOK, true
-	default:
-		logger.Logf("resume: unknown action %q", command.RedactToken(args[0]))
-		writeUsage(usage())
-		return Request{}, command.ExitUsage, false
+		return execute(ctx, request)
 	}
+	subcommands := make([]command.Node, 0, len(extra)+2)
+	subcommands = append(subcommands, extra...)
+	subcommands = append(subcommands,
+		command.Leaf(command.LeafSpec{
+			Name: "list",
+			Run: func(ctx context.Context, args []string) command.ExitCode {
+				parsed, err := parser.ParseRoot("resume list", args)
+				if err != nil {
+					return unreadyRequest("resume list", err, usage, writeUsage, logger)
+				}
+				return run(ctx, Request{action: "list", rootPath: parsed.rootPath})
+			},
+		}),
+		command.Leaf(command.LeafSpec{
+			Name: "discard",
+			Run: func(ctx context.Context, args []string) command.ExitCode {
+				parsed, err := parser.ParseDiscard(args)
+				if err != nil {
+					return unreadyRequest("resume discard", err, usage, writeUsage, logger)
+				}
+				return run(ctx, Request{action: "discard", rootPath: parsed.rootPath, itemNumber: parsed.itemNumber})
+			},
+		}),
+	)
+	return command.Group(command.GroupSpec{
+		Name:        "resume",
+		UnknownNoun: "action",
+		Output:      loggerLineOutput{logger: logger},
+		Usage:       func() { writeUsage(usage()) },
+		OnEmpty: func(context.Context) command.ExitCode {
+			logger.Logf("resume: exactly one action is required")
+			writeUsage(usage())
+			return command.ExitUsage
+		},
+		Subcommands: subcommands,
+	})
 }
 
 // unreadyRequest answers a request that cannot run. Help is answered before any
@@ -313,6 +345,10 @@ func destinationBindingResumeMessage(detail engine.RecoveryFailureDetail) string
 		return "output directory is in use by another program; no objects were changed"
 	case output.DestinationBindingIO:
 		return "output directory could not be read (I/O error); no objects were changed"
+	case output.DestinationBindingChanged:
+		return "output directory changed before it could be opened; check -o; no objects were changed"
+	case output.DestinationBindingInvalidPath:
+		return "output path is not a valid directory path; check -o; no objects were changed"
 	default:
 		return ""
 	}

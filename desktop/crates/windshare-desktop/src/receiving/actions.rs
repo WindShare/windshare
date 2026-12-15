@@ -421,6 +421,17 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(crate) fn dismiss_explorer_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.page != Page::Receive
+            || self.active_native_explorer_session(cx).is_none()
+            || self.receive_ui.selection_summary().is_empty()
+        {
+            return false;
+        }
+        self.clear_receive_selection(cx);
+        true
+    }
+
     pub(crate) fn handle_receive_explorer_key(
         &mut self,
         key: &gpui::Keystroke,
@@ -482,10 +493,6 @@ impl Desktop {
                 return true;
             }
             return false;
-        }
-        if no_mods && key.key == "escape" && !self.receive_ui.selection_summary().is_empty() {
-            self.clear_receive_selection(cx);
-            return true;
         }
         false
     }

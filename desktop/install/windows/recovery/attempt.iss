@@ -7,7 +7,7 @@ type
 
 function ReadAttempt(const Root: String; Origin: TAttemptOrigin; var Attempt: TInstallationAttempt): Boolean;
 var
-  Saved, Digest: String;
+  Saved: String;
 begin
   Result := False;
   if not DedicatedLocation(Root) or not PlainDirectory(Root) then
@@ -15,14 +15,8 @@ begin
   Attempt.Origin := Origin;
   if Origin = aoRebuild then
   begin
-    Attempt.Snapshot := RegisteredSnapshot;
-    if not ReadRebuild(Root, Attempt.Name, Digest) then
+    if ReadRebuild(Root, Attempt.Name, Attempt.Snapshot) <> rcMatch then
       Exit;
-    if Digest <> RegistrationDigest(Attempt.Snapshot) then
-    begin
-      Trace('attempt_preserved', 'candidate=' + Attempt.Name + ' reason=registration_changed');
-      Exit;
-    end;
   end
   else
   begin
@@ -221,10 +215,27 @@ begin
     else
       Result := IsAvailableDirectory(Root);
     if Result then
+    begin
+      // The old receipts must expire even if Setup stops before the next attempt starts.
+      ForgetAttempt;
       Trace('attempt_recovered', 'candidate=' + Attempt.Name);
+    end;
   finally
     Files.Free;
   end;
+end;
+
+procedure RollbackAttempt(const Root: String);
+begin
+  // Native rollback may already have removed everything. Otherwise keep the
+  // witnesses until the same ownership checks as a restart succeed.
+  if Existing.Ownership = owUnregistered then
+  begin
+    if not CleanAttempt(Root, aoFirstInstall) and IsAvailableDirectory(Root) then
+      ForgetAttempt;
+  end
+  else if not CleanAttempt(Root, aoRebuild) and CanRecreateLocation(Root) then
+    ForgetAttempt;
 end;
 
 function PrepareDestination(const Root: String): Boolean;

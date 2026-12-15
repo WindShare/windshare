@@ -1,16 +1,9 @@
-use super::Language;
-use crate::preferences::{Preference, PreferenceChoice};
+use super::{Language, LanguageChoice};
+use crate::preferences::Preference;
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
 };
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LanguageChoice {
-    #[default]
-    System,
-    Language(Language),
-}
 
 impl LanguageChoice {
     pub const ALL: [Self; 3] = [
@@ -18,33 +11,6 @@ impl LanguageChoice {
         Self::Language(Language::SimplifiedChinese),
         Self::Language(Language::English),
     ];
-
-    pub const fn resolve(self, system: Language) -> Language {
-        match self {
-            Self::System => system,
-            Self::Language(language) => language,
-        }
-    }
-}
-
-impl PreferenceChoice for LanguageChoice {
-    const KEY: &'static str = "language";
-
-    fn code(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Language(language) => language.code(),
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "system" => Some(Self::System),
-            "en" => Some(Self::Language(Language::English)),
-            "zh-CN" => Some(Self::Language(Language::SimplifiedChinese)),
-            _ => None,
-        }
-    }
 }
 
 const LANGUAGE_ENGLISH_CODE: u8 = 0;

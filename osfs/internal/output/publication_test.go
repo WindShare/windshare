@@ -17,18 +17,19 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 	path := t.TempDir()
-	root, _, err := OpenContainer(path, false)
+	root, err := containerfs.OpenExistingContainer(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer root.Close()
 
 	// Create staged file and publish to absent destination.
-	staged, err := openChildFile(root, "staged.part", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
+	staged, err := containerfs.OpenChildFile(root, "staged.part", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,9 +37,9 @@ func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 		_ = staged.Close()
 		t.Fatal(err)
 	}
-	firstStage := stagedFile{dir: root, name: "staged.part", file: staged}
-	publishErr := firstStage.publish(root, "final.txt")
-	if err := errors.Join(publishErr, firstStage.close()); err != nil {
+	firstStage := containerfs.NewStagedFile(root, "staged.part", staged)
+	publishErr := firstStage.Publish(root, "final.txt")
+	if err := errors.Join(publishErr, firstStage.Close()); err != nil {
 		t.Fatalf("publish to absent target failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(path, "staged.part")); !errors.Is(err, fs.ErrNotExist) {
@@ -50,7 +51,7 @@ func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 	}
 
 	// Second publish to existing target must report collision and leave target untouched.
-	second, err := openChildFile(root, "second.part", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
+	second, err := containerfs.OpenChildFile(root, "second.part", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,9 +59,9 @@ func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 		_ = second.Close()
 		t.Fatal(err)
 	}
-	secondStage := stagedFile{dir: root, name: "second.part", file: second}
-	collisionErr := secondStage.publish(root, "final.txt")
-	if err := secondStage.close(); err != nil {
+	secondStage := containerfs.NewStagedFile(root, "second.part", second)
+	collisionErr := secondStage.Publish(root, "final.txt")
+	if err := secondStage.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if !errors.Is(collisionErr, ErrNamespaceCollision) && !errors.Is(collisionErr, fs.ErrExist) {
@@ -83,7 +84,7 @@ func TestSmallFilesFastPathLeavesNoSidecarArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, 0x21)
@@ -164,7 +165,7 @@ func TestCompatibleNameRepairReusesMappingAcrossRestartWithoutJSONDump(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, 0x41)
@@ -222,7 +223,7 @@ func TestCompatibleNameRepairReusesMappingAcrossRestartWithoutJSONDump(t *testin
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -277,7 +278,7 @@ func TestJournalCompactionAndRedownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, 0x51)
@@ -315,7 +316,7 @@ func TestJournalCompactionAndRedownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := check.BindDestination(ctx); err != nil {
+	if err := check.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := check.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -329,7 +330,7 @@ func TestJournalCompactionAndRedownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer redl.Close()
-	if err := redl.BindDestination(ctx); err != nil {
+	if err := redl.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	redlLookup, err := redl.SelectOperation(ctx, sel, receivecontract.RedownloadOperation())
@@ -405,7 +406,7 @@ func TestConcurrentAutomaticCreateRechecksSelectionWhilePreservingRedownload(t *
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := auth.BindDestination(ctx); err != nil {
+		if err := auth.PrepareDestination(ctx); err != nil {
 			_ = auth.Close()
 			t.Fatal(err)
 		}
@@ -542,7 +543,7 @@ func TestSmallFileAcceptClockAndSameSessionPauseReadmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, 0x61)

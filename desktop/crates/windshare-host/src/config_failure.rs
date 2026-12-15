@@ -40,11 +40,14 @@ pub enum ConfigFailureReason {
     RepeatedCaseInsensitive,
     RelayNumericHost,
     RelayWhitespace,
+    RelayEmptyPort,
+    RelayInvalidPort,
     RelayUrlFormat,
     RelayReservedQuery,
     DuplicateRelayIdentity,
     TooManyActiveRelays,
     FrontendWhitespace,
+    FrontendEmptyPort,
     FrontendUrlFormat,
     FrontendInvalidHost,
     FrontendInvalidPort,
@@ -79,3 +82,7 @@ pub struct ConfigFailure {
     #[serde(default)]
     pub reason_arg: Option<String>,
 }
+
+#[cfg(test)]
+#[path = "config_failure_tests.rs"]
+mod tests;
