@@ -517,7 +517,8 @@ func TestRegistrationWarningBelongsToTheInstalledDevice(t *testing.T) {
 	receipt := account.CommandFailure{
 		Attempt: account.Attempt{Operation: account.CommandVerify, Outcome: account.Confirmed},
 		Effect:  account.ChangeApplied,
-		Failure: account.Failure{Code: account.FailureStorage, Storage: account.StorageFailure{Kind: account.StorageDurabilityUncertain}},
+		Code:    account.FailureStorage,
+		Storage: account.StorageFailure{Kind: account.StorageDurabilityUncertain},
 	}
 	op := &AccountOperation{ID: "verify", State: "failed", Error: &AccountFailure{CommandFailure: receipt}}
 	service := &controlledAccount{status: selected}
