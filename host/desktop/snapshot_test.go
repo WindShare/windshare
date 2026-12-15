@@ -227,7 +227,7 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 				ReasonCounts: catalog.SourceOmissionCounts{catalog.SourceOmissionCloudPlaceholder: 1, catalog.SourceOmissionPathTooDeep: 1},
 				Issues: []engine.ShareSourceIssue{
 					{SourceOmission: catalog.SourceOmission{Name: "cloud-only.docx", Reason: catalog.SourceOmissionCloudPlaceholder}},
-					{ParentHint: "docs/…/2026/march", SourceOmission: catalog.SourceOmission{Name: "file.txt", Reason: catalog.SourceOmissionPathTooDeep}},
+					{Parents: catalog.NewOmissionParents("docs", "team/2026/march"), SourceOmission: catalog.SourceOmission{Name: "file.txt", Reason: catalog.SourceOmissionPathTooDeep}},
 				},
 			},
 			Result: &engine.TaskResult[engine.ShareResult]{Outcome: engine.OutcomeFailed, Err: runtimeErr},

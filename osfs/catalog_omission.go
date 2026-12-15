@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -76,33 +75,6 @@ func (source *SelectedCatalogSource) newScanOmissionReporter(
 	})
 }
 
-// The desktop combines samples from many directories. Keep the selected root
-// and two nearest ancestors without retaining a potentially 64 KiB locator.
-func omissionParentHint(root, relative string) string {
-	const edgeRunes = 16
-	const ellipsis = "\u2026"
-	compact := func(name string) string {
-		runes := []rune(name)
-		if len(runes) <= 2*edgeRunes {
-			return name
-		}
-		return string(runes[:edgeRunes]) + ellipsis + string(runes[len(runes)-edgeRunes:])
-	}
-	label := compact(root)
-	if relative == "" {
-		return label
-	}
-	ancestors, parent, nested := strings.CutLast(relative, "/")
-	if nested {
-		_, grandparent, deeper := strings.CutLast(ancestors, "/")
-		if deeper {
-			label += "/" + ellipsis
-		}
-		label += "/" + compact(grandparent)
-	}
-	return label + "/" + compact(parent)
-}
-
 func (source *SelectedCatalogSource) publishCatalogOmissions(
 	request catalog.ScanRequest, parent sourceLocation, path string, result catalogOmissions,
 ) {
@@ -122,8 +94,9 @@ func (source *SelectedCatalogSource) publishCatalogOmissions(
 	directory, _ := request.Directory.DirectoryID()
 	source.omissions.ObserveSourceOmissions(catalog.SourceOmissions{
 		Directory: directory, Generation: request.Generation, Attempt: request.AttemptID,
-		DirectoryPath: path, ParentHint: omissionParentHint(source.selected[parent.RootSlot()].Entry().Name(), parent.RelativePath()),
-		Count: result.count, ReasonCounts: result.reasons, Samples: samples, Issues: result.issues,
+		DirectoryPath: path,
+		Parents:       catalog.NewOmissionParents(source.selected[parent.RootSlot()].Entry().Name(), parent.RelativePath()),
+		Count:         result.count, ReasonCounts: result.reasons, Samples: samples, Issues: result.issues,
 	})
 }
 

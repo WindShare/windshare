@@ -116,10 +116,9 @@ type SourceOmissions struct {
 	Generation    DirectoryGeneration
 	Attempt       ScanAttemptID
 	DirectoryPath string
-	// ParentHint is a bounded share-relative label for local feedback, never a locator.
-	ParentHint   string
-	Count        uint64
-	ReasonCounts SourceOmissionCounts
+	Parents       OmissionParents
+	Count         uint64
+	ReasonCounts  SourceOmissionCounts
 	// Each sample represents one problem. A collision group takes one slot.
 	// Samples cover each reason before filling the remaining slots by name.
 	// Display order within a directory is independent of enumeration order.

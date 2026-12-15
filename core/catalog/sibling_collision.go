@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/windshare/windshare/core/internal/unicode15"
 )
@@ -45,13 +46,34 @@ func (o SourceOmission) ConflictingNames() []string {
 	return slices.Clone(o.collision.otherNames)
 }
 
-// SharesSpelling supports path hints when different directories contain
-// matching names. A partner may be the only spelling common to both samples.
-func (o SourceOmission) SharesSpelling(other SourceOmission) bool {
-	matches := func(name string) bool {
-		return other.Name == name || other.collision != nil && slices.Contains(other.collision.otherNames, name)
+// SharesDisplayName includes collision partners, which may be the only spelling
+// shared by two groups. Case differences stay visible even when catalog
+// admission would reject the names as siblings.
+func (o SourceOmission) SharesDisplayName(other SourceOmission) bool {
+	if o.Name == other.Name {
+		return true
 	}
-	return matches(o.Name) || o.collision != nil && slices.ContainsFunc(o.collision.otherNames, matches)
+	var names [maxCollisionSpellings]string
+	names[0] = displaySpelling(o.Name)
+	count := 1
+	if o.collision != nil {
+		for _, name := range o.collision.otherNames {
+			names[count] = displaySpelling(name)
+			count++
+		}
+	}
+	matches := func(name string) bool {
+		return slices.Contains(names[:count], displaySpelling(name))
+	}
+	return matches(other.Name) || other.collision != nil && slices.ContainsFunc(other.collision.otherNames, matches)
+}
+
+func displaySpelling(name string) string {
+	// Invalid native byte sequences have no Unicode identity.
+	if !utf8.ValidString(name) {
+		return name
+	}
+	return unicode15.NormalizeNFC(name)
 }
 
 // NewSiblingCollisionOmission accepts the native spellings of one known

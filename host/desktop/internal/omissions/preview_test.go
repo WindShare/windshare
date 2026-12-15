@@ -1,15 +1,18 @@
 package omissions
 
 import (
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/engine"
 )
 
-func example(dir byte, hint string, item catalog.SourceOmission) engine.ShareSourceIssue {
-	return engine.ShareSourceIssue{Directory: catalog.DirectoryID{dir}, ParentHint: hint, SourceOmission: item}
+func example(dir byte, path string, item catalog.SourceOmission) engine.ShareSourceIssue {
+	root, relative, _ := strings.Cut(path, "/")
+	return engine.ShareSourceIssue{Directory: catalog.DirectoryID{dir}, Parents: catalog.NewOmissionParents(root, relative), SourceOmission: item}
 }
 
 func TestPreviewPreservesUrgentRepairsAndCountsRegardlessOfDiscoveryOrder(t *testing.T) {
@@ -28,7 +31,7 @@ func TestPreviewPreservesUrgentRepairsAndCountsRegardlessOfDiscoveryOrder(t *tes
 			len(got.Preview[1].ConflictingNames) != 1 || got.Preview[1].MemberCount != 2 || got.Preview[1].ConflictKind != catalog.ConflictCaseFold {
 			t.Fatalf("projection = %+v", got)
 		}
-		if !slices.Equal(source.Issues, order) {
+		if !reflect.DeepEqual(source.Issues, order) {
 			t.Fatal("projection reordered the authoritative snapshot")
 		}
 		slices.Reverse(source.Issues)
@@ -95,7 +98,7 @@ func TestPreviewReservesPathRepairEvenWhenOtherCausesDominate(t *testing.T) {
 			Issues: []engine.ShareSourceIssue{
 				example(1, "a", catalog.SourceOmission{Name: "cloud", Reason: catalog.SourceOmissionCloudPlaceholder}),
 				example(2, "b", catalog.SourceOmission{Name: "private", Reason: catalog.SourceOmissionAccessDenied}),
-				example(3, parent, catalog.SourceOmission{Name: "file", Reason: reason}),
+				example(3, "photos/trips/2026/June", catalog.SourceOmission{Name: "file", Reason: reason}),
 			},
 		})
 		if len(got.Preview) != 2 || got.Preview[1].ParentHint != parent || got.Preview[1].Reason != reason || got.RemainingCount != 100 {

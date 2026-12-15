@@ -54,7 +54,7 @@ func TestStableScanReportsBoundedOmissionsWithoutDiagnostics(t *testing.T) {
 		t.Fatalf("unexpected independent issues: %+v", report.Issues)
 	}
 	if report.Directory != directory || report.Attempt != request.AttemptID || report.Generation != request.Generation ||
-		report.DirectoryPath != root || report.ParentHint != filepath.Base(root) || report.Count != omitted || len(report.Samples) != catalog.MaxDirectoryOmissionSamples {
+		report.DirectoryPath != root || report.Parents.Ancestor(0) != filepath.Base(root) || report.Count != omitted || len(report.Samples) != catalog.MaxDirectoryOmissionSamples {
 		t.Fatalf("omission report lost source identity or bounded accounting: %+v", report)
 	}
 	seen := map[string]bool{}
@@ -84,6 +84,31 @@ func TestStableScanReportsBoundedOmissionsWithoutDiagnostics(t *testing.T) {
 	cancel()
 	if _, err := source.ScanDirectory(cancelled, request); !errors.Is(err, context.Canceled) || len(reports) != 0 {
 		t.Fatalf("cancelled scan published an omission summary: %v", err)
+	}
+}
+
+func TestNestedScanSeparatesLocalPathFromShareRelativeParents(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "team", "Q1")
+	if err := os.MkdirAll(filepath.Join(dir, "skip\u200b"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	source, selected := selectedDirectorySource(t, root, 41)
+	team := discoverChildDirectoryRecord(t, source, selected, "team")
+	quarter := discoverChildDirectoryRecord(t, source, team, "Q1")
+	var report catalog.SourceOmissions
+	source.omissions = catalog.SourceOmissionObserverFunc(func(value catalog.SourceOmissions) { report = value })
+	result, err := source.ScanDirectory(t.Context(), catalog.ScanRequest{
+		Directory: quarter, Work: &countingScanWork{}, Children: &collectingScanChildren{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result.PublishOmissions(0, nil)
+	parents := report.Parents
+	if report.DirectoryPath != dir || parents.Depth() != 3 || parents.Ancestor(2) != filepath.Base(root) ||
+		parents.Ancestor(1) != "team" || parents.Ancestor(0) != "Q1" {
+		t.Fatalf("omission report lost directory context: %+v", report)
 	}
 }
 

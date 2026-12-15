@@ -35,8 +35,9 @@ func Project(source *engine.ShareSourceOmissions) *Summary {
 		ReasonCounts: make(catalog.SourceOmissionCounts, len(source.ReasonCounts)),
 	}
 	maps.Copy(result.ReasonCounts, source.ReasonCounts)
-	for _, item := range selectIssues(source.Issues) {
-		example := Example{Name: item.Name, Reason: item.Reason}
+	ranked := rankIssues(source.Issues)
+	for _, item := range ranked[:min(len(ranked), previewLimit)] {
+		example := Example{Name: item.Name, Reason: item.Reason, ParentHint: parentHint(item, ranked)}
 		if item.Reason == catalog.SourceOmissionNameCollision {
 			// Three spellings fit the short preview. Wider groups still report their full size.
 			const maxOtherNames = 2
@@ -44,9 +45,6 @@ func Project(source *engine.ShareSourceOmissions) *Summary {
 			example.ConflictingNames = others[:min(len(others), maxOtherNames)]
 			example.MemberCount = item.EntryCount()
 			example.ConflictKind = item.ConflictKind()
-		}
-		if item.Reason.IsPathLimit() || ambiguousName(item, source.Issues) {
-			example.ParentHint = item.ParentHint
 		}
 		result.Preview = append(result.Preview, example)
 		result.RemainingCount -= min(result.RemainingCount, item.EntryCount())
@@ -84,7 +82,7 @@ func repairPriority(reason catalog.SourceOmissionReason) priority {
 	}
 }
 
-func selectIssues(issues []engine.ShareSourceIssue) []engine.ShareSourceIssue {
+func rankIssues(issues []engine.ShareSourceIssue) []engine.ShareSourceIssue {
 	if len(issues) < 2 {
 		return issues
 	}
@@ -92,11 +90,5 @@ func selectIssues(issues []engine.ShareSourceIssue) []engine.ShareSourceIssue {
 	slices.SortStableFunc(ranked, func(a, b engine.ShareSourceIssue) int {
 		return cmp.Compare(repairPriority(a.Reason), repairPriority(b.Reason))
 	})
-	return ranked[:min(len(ranked), previewLimit)]
-}
-
-func ambiguousName(item engine.ShareSourceIssue, issues []engine.ShareSourceIssue) bool {
-	return slices.ContainsFunc(issues, func(other engine.ShareSourceIssue) bool {
-		return item.Directory != other.Directory && item.SharesSpelling(other.SourceOmission)
-	})
+	return ranked
 }

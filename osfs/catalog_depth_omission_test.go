@@ -56,8 +56,10 @@ func TestCatalogOmitsChildrenWhosePublicPathExceedsTheDepthLimit(t *testing.T) {
 	if len(children.items) != 0 || result.OmittedCount != 2 || len(omissions.Samples) != 2 {
 		t.Fatalf("children=%d omitted=%d samples=%v", len(children.items), result.OmittedCount, omissions.Samples)
 	}
-	if omissions.ParentHint != filepath.Base(root)+"/…/d/d" {
-		t.Fatalf("unexpected directory label: %q", omissions.ParentHint)
+	parents := omissions.Parents
+	if parents.Depth() != catalog.MaxPathDepth || parents.Ancestor(parents.Depth()-1) != filepath.Base(root) ||
+		parents.Ancestor(0) != "d" || parents.Ancestor(1) != "d" {
+		t.Fatalf("unexpected directory context: %+v", parents)
 	}
 	for _, sample := range omissions.Samples {
 		if sample.Reason != catalog.SourceOmissionPathTooDeep {

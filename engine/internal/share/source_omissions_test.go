@@ -67,9 +67,9 @@ func TestControllerAggregatesSourceOmissionsByDirectoryIDAndNotifiesOnChange(t *
 	}
 
 	obs.ObserveSourceOmissions(catalog.SourceOmissions{
-		Directory:  dirA,
-		ParentHint: "ProjectA",
-		Count:      2,
+		Directory: dirA,
+		Parents:   catalog.NewOmissionParents("ProjectA", ""),
+		Count:     2,
 		Issues: []catalog.SourceOmission{
 			{Name: "a.docx", Reason: catalog.SourceOmissionCloudPlaceholder},
 			{Name: "link", Reason: catalog.SourceOmissionSymbolicLink},
@@ -91,11 +91,11 @@ func TestControllerAggregatesSourceOmissionsByDirectoryIDAndNotifiesOnChange(t *
 		manySamples[i] = catalog.SourceOmission{Name: "cloud.bin", Reason: catalog.SourceOmissionCloudPlaceholder}
 	}
 	obs.ObserveSourceOmissions(catalog.SourceOmissions{
-		Directory:  dirB,
-		ParentHint: "ProjectB",
-		Count:      uint64(len(manySamples)),
-		Samples:    manySamples,
-		Issues:     manySamples[:catalog.MaxIssuesPerReason],
+		Directory: dirB,
+		Parents:   catalog.NewOmissionParents("ProjectB", ""),
+		Count:     uint64(len(manySamples)),
+		Samples:   manySamples,
+		Issues:    manySamples[:catalog.MaxIssuesPerReason],
 	})
 	if notifications != 2 {
 		t.Fatalf("notifications = %d, want 2", notifications)
@@ -104,8 +104,8 @@ func TestControllerAggregatesSourceOmissionsByDirectoryIDAndNotifiesOnChange(t *
 	if !ok || summary.Count != uint64(2+len(manySamples)) || len(summary.Issues) != 1+catalog.MaxIssuesPerReason {
 		t.Fatalf("summary = %+v (ok=%v)", summary, ok)
 	}
-	if summary.Issues[0].Directory != dirA || summary.Issues[0].ParentHint != "ProjectA" ||
-		summary.Issues[2].Directory != dirB || summary.Issues[2].ParentHint != "ProjectB" {
+	if summary.Issues[0].Directory != dirA || summary.Issues[0].Parents.Ancestor(0) != "ProjectA" ||
+		summary.Issues[2].Directory != dirB || summary.Issues[2].Parents.Ancestor(0) != "ProjectB" {
 		t.Fatalf("examples lost directory context: %+v", summary.Issues)
 	}
 	if summary.Issues[0].Name != "a.docx" || summary.Issues[0].Reason != catalog.SourceOmissionCloudPlaceholder {

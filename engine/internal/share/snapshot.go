@@ -8,11 +8,11 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 )
 
-// SourceIssue keeps directory identity separate from the compact,
-// potentially ambiguous display label. Full native paths stay in scan events.
+// Directory identity is independent of lossy parent labels. Full native paths
+// stay in scan events, even when issues survive the share.
 type SourceIssue struct {
-	Directory  catalog.DirectoryID
-	ParentHint string
+	Directory catalog.DirectoryID
+	Parents   catalog.OmissionParents
 	catalog.SourceOmission
 }
 
@@ -101,7 +101,7 @@ func (s *SourceOmissionSummary) add(summary catalog.SourceOmissions) {
 			continue
 		}
 		s.Issues = append(s.Issues, SourceIssue{
-			Directory: summary.Directory, ParentHint: summary.ParentHint, SourceOmission: item,
+			Directory: summary.Directory, Parents: summary.Parents, SourceOmission: item,
 		})
 		held[item.Reason]++
 	}
