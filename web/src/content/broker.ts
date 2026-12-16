@@ -1,3 +1,4 @@
+import { linkAbortSignals } from '../contracts/cancellation'
 import { OrderedBlockWindow, RangeBufferBudget, IMMEDIATE_BLOCK_CONSUMER, type BlockConsumer } from './scheduling/range-window'
 import type { ContentCapacity, ContentPriority as BlockPriority } from './scheduling/selection'
 import { bigintToSafeNumber, byteRange, type ByteRange } from './geometry'
@@ -234,13 +235,15 @@ export class BlockBroker implements RouteAuthorizedBlockRangeReader {
     this.#addPriority(load, priority)
     load.waiters += 1
     this.#lanes.wakeContent()
+    const readiness = linkAbortSignals(load.signal, options.signal ?? this.#lifetime.signal)
     try {
       const record = await awaitWithAbort(load.promise, options.signal)
-      await consumer.ready(AbortSignal.any([load.signal, options.signal ?? this.#lifetime.signal]))
+      await consumer.ready(readiness.signal)
       options.routes.assertActive()
       this.#requireAuthorized(demand)
       return copyRecord(record)
     } finally {
+      readiness.close()
       options.signal?.removeEventListener('abort', abortRoutes)
       load.waiters -= 1
       load.consumers.delete(consumer)
@@ -269,9 +272,7 @@ export class BlockBroker implements RouteAuthorizedBlockRangeReader {
         maximumParallel > BLOCK_BROKER_PARALLEL_READS) {
       throw new RangeError('Range read parallelism exceeds its consumer budget')
     }
-    const controller = new AbortController()
-    const signal = AbortSignal.any([this.#lifetime.signal, ...(options.signal === undefined ? [] : [options.signal])])
-    const unlink = forwardAbort(signal, controller)
+    const controller = linkAbortSignals(this.#lifetime.signal, options.signal)
     const window = new OrderedBlockWindow({
       first: plan.blocks.first, end: plan.blocks.end, parallel: maximumParallel, budget: this.#rangeBudget,
       priority: options.priority ?? 'download',
@@ -305,7 +306,6 @@ export class BlockBroker implements RouteAuthorizedBlockRangeReader {
       }
     } finally {
       stopObservation?.()
-      unlink()
       controller.abort(new DOMException('Range consumer left', 'AbortError'))
       await window.close()
       this.#ranges--
@@ -534,14 +534,6 @@ function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
       },
     )
   })
-}
-
-function forwardAbort(signal: AbortSignal | undefined, controller: AbortController): () => void {
-  if (signal === undefined) return () => undefined
-  const abort = () => controller.abort(signal.reason ?? new DOMException('Range read aborted', 'AbortError'))
-  signal.addEventListener('abort', abort, { once: true })
-  if (signal.aborted) abort()
-  return () => signal.removeEventListener('abort', abort)
 }
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {

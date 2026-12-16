@@ -38,6 +38,18 @@ function advancingClock() {
 }
 
 describe('initial receiver waiting', () => {
+  it('reaches the sender after backoff without AbortSignal.any', async () => {
+    vi.stubGlobal('AbortSignal', class extends EventTarget {})
+    const clock = advancingClock()
+    const connect = vi.fn().mockRejectedValueOnce(unavailable()).mockResolvedValue('connected')
+
+    await expect(runInitialJoin({
+      signal: new AbortController().signal, clock, connect, close: async () => undefined,
+    })).resolves.toBe('connected')
+    expect(connect).toHaveBeenCalledTimes(2)
+    expect(clock.now()).toBeGreaterThan(0)
+  })
+
   it('retries NotFound inside a finite window and reports temporary unavailability', async () => {
     const connect = vi.fn(async () => { throw unavailable() })
     await expect(runInitialJoin({ signal: new AbortController().signal, clock: advancingClock(),

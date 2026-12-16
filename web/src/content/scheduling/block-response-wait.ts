@@ -1,6 +1,6 @@
 import { SessionRuntimeError, type SessionLaneIdentity } from '../../session/runtime-types'
 import { FRAGMENT_INACTIVITY_TIMEOUT_MILLISECONDS } from '../flow'
-import { linkAbortSignals } from './deadlines'
+import { linkAbortSignals } from '../../contracts/cancellation'
 
 export type BlockReceivePhase = 'awaiting_first_fragment' | 'receiving_fragments'
 
@@ -46,7 +46,6 @@ export class BlockResponseQueue {
 export class BlockResponseWait {
   readonly #pending: Set<BlockResponseWait>
   readonly #lane: SessionLaneIdentity | undefined
-  readonly #timeout = new AbortController()
   readonly #linked: ReturnType<typeof linkAbortSignals>
   readonly #started = performance.now()
   #deadline = this.#started + FRAGMENT_INACTIVITY_TIMEOUT_MILLISECONDS
@@ -58,7 +57,7 @@ export class BlockResponseWait {
   constructor(pending: Set<BlockResponseWait>, signal: AbortSignal, lane?: SessionLaneIdentity) {
     this.#pending = pending
     this.#lane = lane
-    this.#linked = linkAbortSignals(signal, this.#timeout.signal)
+    this.#linked = linkAbortSignals(signal)
     this.#timer = globalThis.setTimeout(() => this.#checkDeadline(), FRAGMENT_INACTIVITY_TIMEOUT_MILLISECONDS)
   }
 
@@ -104,7 +103,7 @@ export class BlockResponseWait {
       this.#timer = globalThis.setTimeout(() => this.#checkDeadline(), Math.ceil(remaining))
       return
     }
-    this.#timeout.abort(this.inactivityError())
+    this.#linked.abort(this.inactivityError())
   }
 
   inactivityError(options?: ErrorOptions): BlockInactivityTimeoutError {

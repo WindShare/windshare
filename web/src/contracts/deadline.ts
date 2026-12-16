@@ -1,3 +1,5 @@
+import { linkAbortSignals } from './cancellation'
+
 export function operationDeadlineSignal(
   parent: AbortSignal,
   remainingMilliseconds: number,
@@ -6,12 +8,7 @@ export function operationDeadlineSignal(
   readonly signal: AbortSignal
   readonly close: () => void
 } {
-  const controller = new AbortController()
-  const abort = () => controller.abort(
-    parent.reason ?? new DOMException('Operation aborted', 'AbortError'),
-  )
-  parent.addEventListener('abort', abort, { once: true })
-  if (parent.aborted) abort()
+  const controller = linkAbortSignals(parent)
   const timer = globalThis.setTimeout(() => {
     controller.abort(timeoutReason)
   }, Math.max(0, Math.ceil(remainingMilliseconds)))
@@ -19,7 +16,7 @@ export function operationDeadlineSignal(
     signal: controller.signal,
     close: () => {
       globalThis.clearTimeout(timer)
-      parent.removeEventListener('abort', abort)
+      controller.close()
     },
   }
 }

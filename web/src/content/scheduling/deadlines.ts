@@ -1,24 +1,3 @@
-export function linkAbortSignals(...sources: readonly AbortSignal[]): {
-  readonly signal: AbortSignal
-  readonly close: () => void
-} {
-  const controller = new AbortController()
-  const listeners = sources.map((source) => {
-    const abort = () => controller.abort(
-      source.reason ?? new DOMException('Content operation aborted', 'AbortError'),
-    )
-    source.addEventListener('abort', abort, { once: true })
-    if (source.aborted) abort()
-    return { source, abort }
-  })
-  return {
-    signal: controller.signal,
-    close: () => {
-      for (const { source, abort } of listeners) source.removeEventListener('abort', abort)
-    },
-  }
-}
-
 export { operationDeadlineSignal } from '../../contracts/deadline'
 
 export function delayWithAbort(milliseconds: number, signal: AbortSignal): Promise<void> {

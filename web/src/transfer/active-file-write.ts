@@ -1,3 +1,4 @@
+import { linkAbortSignals } from '../contracts/cancellation'
 import { ByteRangeSet, byteRange, coveredBytes } from '../content/geometry'
 import type { CheckpointOutcome, CheckpointReason, PeriodicCheckpointPolicy, TransferOutputFile } from './output-port'
 
@@ -11,7 +12,7 @@ export class ActiveFileWrite {
   readonly #writer: TransferOutputFile
   readonly #periodic: PeriodicCheckpointPolicy | undefined
   readonly #failed = new AbortController()
-  readonly signal: AbortSignal
+  readonly #linked: ReturnType<typeof linkAbortSignals>
   #tail: Promise<unknown> = Promise.resolve()
   #ranges: ByteRangeSet
   #coverage: bigint
@@ -25,13 +26,16 @@ export class ActiveFileWrite {
     this.#periodic = periodic
     this.#ranges = new ByteRangeSet(size, writer.completedRanges)
     this.#coverage = coveredBytes(this.#ranges.ranges)
-    this.signal = AbortSignal.any([taskSignal, this.#failed.signal])
+    this.#linked = linkAbortSignals(taskSignal, this.#failed.signal)
   }
 
+  get signal(): AbortSignal { return this.#linked.signal }
   get ranges(): ByteRangeSet { return this.#ranges }
   get coverage(): bigint { return this.#coverage }
   get durable(): boolean { return this.#dirtyBytes === 0n && !this.#writing && !this.#finishing && !this.#failed.signal.aborted }
   get failure(): unknown { return this.#failed.signal.reason }
+
+  close(): void { this.#linked.close() }
 
   async write(offset: bigint, data: Uint8Array, onWritten?: (bytes: bigint) => void): Promise<void> {
     this.#writing = true

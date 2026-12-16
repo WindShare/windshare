@@ -1,5 +1,6 @@
 import { compareRevisionDescriptors, type RevisionComparison } from './revision-comparison'
-import { linkAbortSignals, operationDeadlineSignal, delayWithAbort } from './scheduling/deadlines'
+import { linkAbortSignals } from '../contracts/cancellation'
+import { operationDeadlineSignal, delayWithAbort } from './scheduling/deadlines'
 import { BlockResponseQueue, BlockInactivityTimeoutError } from './scheduling/block-response-wait'
 import {
   LEASE_RETIREMENT_WAIT_MILLISECONDS, observeLeaseRetirement, LeaseRetirementQueue,

@@ -1,3 +1,4 @@
+import { linkAbortSignals } from '../contracts/cancellation'
 import {
   hasBlockInactivityTimeout, isTerminalRecoveryFailure, isShareRecoveryFailure,
   isLaneRecoveryFailure, isSessionFailure, latestRecoveryRetry, planRecoveryWait,
@@ -435,16 +436,13 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
   }
 
   async #waitForOperationRetry(milliseconds: number, signal?: AbortSignal): Promise<void> {
-    const wait = new AbortController()
-    const combined = AbortSignal.any([
-      wait.signal, this.#lifetime.signal, ...(signal === undefined ? [] : [signal]),
-    ])
+    const wait = linkAbortSignals(this.#lifetime.signal, signal)
     try {
       // Subscribe before arming the delay so a lane event cannot be lost. The
       // losing branch is cancelled to release both the timer and its waiter.
       await Promise.race([
-        this.#waitForWake(combined),
-        this.#clock.sleep(milliseconds, combined),
+        this.#waitForWake(wait.signal),
+        this.#clock.sleep(milliseconds, wait.signal),
       ])
     } finally {
       wait.abort()

@@ -1,3 +1,4 @@
+import { linkAbortSignals } from '../../contracts/cancellation'
 import type { BlockRouteEligibility, BlockTransportRoute } from '../route-policy'
 import { OperationRetryError, SessionRuntimeError } from '../../session/runtime-types'
 
@@ -82,35 +83,40 @@ export class LaneRequests {
     request: LaneRequest,
     operation: (route: { readonly laneId: number; readonly signal: AbortSignal }) => Promise<T>,
   ): Promise<T> {
-    const signal = AbortSignal.any([this.#lifetime.signal, ...(request.signal === undefined ? [] : [request.signal])])
-    let windowRetries = 0
-    const retriedStates = new Set<RequestState>()
-    while (true) {
-      const reservation = await this.#reserve(request, signal, retriedStates)
-      try {
-        signal.throwIfAborted()
-        request.routes?.assertActive()
-        const state = reservation.state
-        if (this.#states.get(state.lane.id) !== state || !(request.routes?.allows(state.lane.route) ?? true)) continue
-        // Validate and invoke in the same turn: detach or policy changes cannot
-        // invalidate an idle reservation between its last check and dispatch.
-        return await this.#execute(
-          request,
-          signal,
-          reservation,
-          operation,
-          windowRetries < MAXIMUM_OPERATION_WINDOW_RETRIES,
-        )
-      } catch (error) {
-        if (!signal.aborted && error instanceof OperationRetryError && windowRetries < MAXIMUM_OPERATION_WINDOW_RETRIES) {
-          retriedStates.add(reservation.state)
-          windowRetries += 1
-          continue
+    const linked = linkAbortSignals(this.#lifetime.signal, request.signal)
+    const { signal } = linked
+    try {
+      let windowRetries = 0
+      const retriedStates = new Set<RequestState>()
+      while (true) {
+        const reservation = await this.#reserve(request, signal, retriedStates)
+        try {
+          signal.throwIfAborted()
+          request.routes?.assertActive()
+          const state = reservation.state
+          if (this.#states.get(state.lane.id) !== state || !(request.routes?.allows(state.lane.route) ?? true)) continue
+          // Validate and invoke in the same turn: detach or policy changes cannot
+          // invalidate an idle reservation between its last check and dispatch.
+          return await this.#execute(
+            request,
+            signal,
+            reservation,
+            operation,
+            windowRetries < MAXIMUM_OPERATION_WINDOW_RETRIES,
+          )
+        } catch (error) {
+          if (!signal.aborted && error instanceof OperationRetryError && windowRetries < MAXIMUM_OPERATION_WINDOW_RETRIES) {
+            retriedStates.add(reservation.state)
+            windowRetries += 1
+            continue
+          }
+          throw error
+        } finally {
+          reservation.state.pending -= 1
         }
-        throw error
-      } finally {
-        reservation.state.pending -= 1
       }
+    } finally {
+      linked.close()
     }
   }
 

@@ -1,3 +1,4 @@
+import { linkAbortSignals } from '../../contracts/cancellation'
 import { DONATE_API_ORIGIN } from './config'
 import { isValidEpochSeconds } from './format'
 import type {
@@ -180,13 +181,6 @@ async function readErrorCode(response: Response): Promise<string | null> {
   }
 }
 
-// Compose caller cancellation with the transport timeout so passing a lifecycle
-// AbortSignal never disables the bounded request deadline.
-function composeRequestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs)
-  return signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal])
-}
-
 async function readJsonPayload(response: Response, requestSignal: AbortSignal): Promise<unknown> {
   try {
     return await response.json()
@@ -196,46 +190,42 @@ async function readJsonPayload(response: Response, requestSignal: AbortSignal): 
   }
 }
 
-export async function fetchDonationWall(
+async function requestPayload<T>(
+  path: string,
+  init: RequestInit,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  parse: (body: unknown) => T | null,
+): Promise<T> {
+  // Keep the deadline and caller cancellation active through body consumption.
+  const request = linkAbortSignals(signal, AbortSignal.timeout(timeoutMs))
+  try {
+    const response = await fetch(`${DONATE_API_ORIGIN}${path}`, { ...init, signal: request.signal })
+    if (!response.ok) throw new DonateApiError(response.status, await readErrorCode(response))
+    const parsed = parse(await readJsonPayload(response, request.signal))
+    if (parsed === null) throw new DonateApiError(response.status, INVALID_RESPONSE_ERROR_CODE)
+    return parsed
+  } finally {
+    request.close()
+  }
+}
+
+export function fetchDonationWall(
   options: WallFetchOptions = {},
 ): Promise<PublicWallResponse> {
-  const requestSignal = composeRequestSignal(WALL_TIMEOUT_MS, options.signal)
-  const response = await fetch(`${DONATE_API_ORIGIN}/v1/donations/wall`, {
+  return requestPayload('/v1/donations/wall', {
     method: 'GET',
     ...(options.cache === undefined ? {} : { cache: options.cache }),
-    signal: requestSignal,
-  })
-  if (!response.ok) {
-    const code = await readErrorCode(response)
-    throw new DonateApiError(response.status, code)
-  }
-  const body = await readJsonPayload(response, requestSignal)
-  const parsed = parsePublicWallResponse(body)
-  if (parsed === null) {
-    throw new DonateApiError(response.status, INVALID_RESPONSE_ERROR_CODE)
-  }
-  return parsed
+  }, WALL_TIMEOUT_MS, options.signal, parsePublicWallResponse)
 }
 
 export async function createCryptoIntent(
   payload: CryptoIntentRequest,
   signal?: AbortSignal,
 ): Promise<CryptoIntentResponse> {
-  const requestSignal = composeRequestSignal(INTENT_TIMEOUT_MS, signal)
-  const response = await fetch(`${DONATE_API_ORIGIN}/v1/donations/crypto-intents`, {
+  return requestPayload('/v1/donations/crypto-intents', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
-    signal: requestSignal,
-  })
-  if (!response.ok) {
-    const code = await readErrorCode(response)
-    throw new DonateApiError(response.status, code)
-  }
-  const body = await readJsonPayload(response, requestSignal)
-  const parsed = parseCryptoIntentResponse(body)
-  if (parsed === null) {
-    throw new DonateApiError(response.status, INVALID_RESPONSE_ERROR_CODE)
-  }
-  return parsed
+  }, INTENT_TIMEOUT_MS, signal, parseCryptoIntentResponse)
 }
