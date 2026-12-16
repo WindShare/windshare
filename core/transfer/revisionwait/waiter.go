@@ -242,8 +242,12 @@ func NewWaiter(config Config) (*Waiter, error) {
 
 // CanAffordMaxBackoff reports whether a speculative request can tolerate any
 // valid sender hint plus jitter. An exact fit pauses without retrying in sleep.
-func (w *Waiter) CanAffordMaxBackoff() bool {
-	return w.budget-w.Snapshot().AccumulatedWait > MaximumRetryHint+w.jitterLimit
+func (w *Waiter) CanAffordMaxBackoff(ctx context.Context) bool {
+	delay := MaximumRetryHint + w.jitterLimit
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= delay {
+		return false
+	}
+	return w.budget-w.Snapshot().AccumulatedWait > delay
 }
 
 func (w *Waiter) Snapshot() Snapshot {

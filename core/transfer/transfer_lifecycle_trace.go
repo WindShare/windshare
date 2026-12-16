@@ -43,6 +43,7 @@ const (
 	TransferRevisionReleaseSerialized
 	TransferRevisionReleasePipelined
 	TransferRevisionReleaseBudgetGuard
+	TransferRevisionReleaseSessionGuard
 )
 
 // FileSelectionDecision records the authenticated rule that admitted a file
@@ -223,6 +224,8 @@ func (value TransferLifecycleStage) DiagnosticName() string {
 		return "revision_release_serialized"
 	case TransferRevisionReleasePipelined:
 		return "revision_release_pipelined"
+	case TransferRevisionReleaseSessionGuard:
+		return "revision_release_session_guard"
 	case TransferRevisionReleaseBudgetGuard:
 		return "revision_release_budget_guard"
 	case TransferRevisionCleanupSettled:

@@ -524,7 +524,7 @@ func TestOneSlowReleaseDoesNotBlockHealthySiblings(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		output := newJobOutput(transferID[catalog.ShareInstance](95))
 		revisions := &jobRevisionClient{}
-		const fileCount = maximumBackgroundRevisionReleases + 3
+		const fileCount = revisionwait.MaxBackgroundReleases + 3
 		job, files := multiFileJob(t, output, revisions, fileCount)
 		job.settlementTimeout = time.Second
 		lastOpened := make(chan struct{})
@@ -581,7 +581,7 @@ func TestAcceptedFileReleasesStayBounded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		output := newJobOutput(transferID[catalog.ShareInstance](96))
 		revisions := &jobRevisionClient{}
-		const fileCount = maximumBackgroundRevisionReleases + 3
+		const fileCount = revisionwait.MaxBackgroundReleases + 3
 		job, _ := multiFileJob(t, output, revisions, fileCount)
 		job.settlementTimeout = time.Second
 		var mu sync.Mutex
@@ -605,8 +605,8 @@ func TestAcceptedFileReleasesStayBounded(t *testing.T) {
 		if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != fileCount {
 			t.Fatalf("result=%+v", result)
 		}
-		if peak != maximumBackgroundRevisionReleases {
-			t.Fatalf("peak pending releases=%d, want %d", peak, maximumBackgroundRevisionReleases)
+		if peak != revisionwait.MaxBackgroundReleases {
+			t.Fatalf("peak pending releases=%d, want %d", peak, revisionwait.MaxBackgroundReleases)
 		}
 		if len(revisions.released) != fileCount || len(result.RevisionCleanupFailures) != fileCount {
 			t.Fatalf("released=%d cleanup failures=%d", len(revisions.released), len(result.RevisionCleanupFailures))
@@ -713,6 +713,21 @@ func TestSingleSlotSenderOnlyChargesOneCapacityWait(t *testing.T) {
 	}
 }
 
+func TestSingleSlotSenderPreservesCallerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const delay = 40 * time.Millisecond
+		job, client := singleSlotJob(t, 2, delay, revisionwait.DefaultWaitBudget)
+		ctx, cancel := context.WithTimeout(t.Context(), content.DefaultCapacityRetryAfter)
+		defer cancel()
+		start := time.Now()
+		result := job.Run(ctx)
+		if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 2 ||
+			result.Progress.CapacityWait.Attempts != 0 || client.held.Load() || time.Since(start) != 2*delay {
+			t.Fatalf("published=%d wait=%+v elapsed=%v cause=%v", result.SucceededFiles, result.Progress.CapacityWait, time.Since(start), result.TerminationCause)
+		}
+	})
+}
+
 func TestSingleSlotSenderPreservesLastCapacityRetry(t *testing.T) {
 	const hint = content.DefaultCapacityRetryAfter
 	for _, budget := range []time.Duration{2 * hint, revisionwait.DefaultWaitBudget} {
@@ -809,15 +824,19 @@ func TestOldHandleCannotThrottleReplacementSession(t *testing.T) {
 		signal := capacitySignalForSession(t, next, delay)
 		start := time.Now()
 		run.releaseAfterSettlement(t.Context(), plan, oldHandle)
-		before := run.prepareRevisionOpen(plan)
+		before := run.prepareRevisionOpen(t.Context(), plan)
 		run.constrainRevisionReleases(plan, before, signal)
-		if time.Since(start) != 0 || !run.revisionReleases.serialSession.IsZero() {
+		run.releaseAfterSettlement(t.Context(), plannedFile{file: transferID[catalog.FileID](15)}, newHandle)
+		if time.Since(start) != 0 {
 			t.Fatal("an old lease triggered serial cleanup on the replacement")
 		}
-		run.releaseAfterSettlement(t.Context(), plannedFile{file: transferID[catalog.FileID](15)}, newHandle)
 		run.constrainRevisionReleases(plan, next, signal)
-		if time.Since(start) != delay || run.revisionReleases.serialSession != next {
+		if time.Since(start) != delay {
 			t.Fatal("replacement pressure must wait only for the replacement lease")
+		}
+		run.releaseAfterSettlement(t.Context(), plannedFile{file: transferID[catalog.FileID](16)}, transferID[RevisionHandle](17))
+		if time.Since(start) != 2*delay {
+			t.Fatal("replacement pressure did not serialize the next release")
 		}
 		run.drainRevisionReleases()
 		for _, rec := range drainTestDiagnostics(stream) {

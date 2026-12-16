@@ -59,6 +59,11 @@ func (s *Session) RevisionSessionID(handle transfer.RevisionHandle) protocolsess
 	return binding.runtime.ProtocolSessionID()
 }
 
+func (s *Session) TryBackgroundRelease(owner protocolsession.ProtocolSessionID) func() {
+	// The returned reservation stays bound to this runtime across reconnects.
+	return s.Runtime().TryBackgroundRelease(owner)
+}
+
 func (s *Session) ReleaseRevision(ctx context.Context, lease transfer.RevisionHandle) error {
 	s.mu.Lock()
 	binding := s.leases[lease]

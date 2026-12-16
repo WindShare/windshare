@@ -17,6 +17,7 @@ import (
 	"github.com/windshare/windshare/core/session/revisionaccess"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
+	"github.com/windshare/windshare/core/transfer/revisionwait"
 )
 
 const remoteLeaseCleanupTimeout = 5 * time.Second
@@ -66,9 +67,11 @@ type receiverRevisionClient struct {
 	cancel    context.CancelFunc
 	work      sync.WaitGroup
 
-	mu     sync.Mutex
-	closed bool
-	leases map[content.LeaseID]*remoteLeaseState
+	mu                 sync.Mutex
+	closed             bool
+	leases             map[content.LeaseID]*remoteLeaseState
+	leaseChanges       int
+	backgroundReleases int
 }
 
 func newReceiverRevisionClient(
@@ -82,6 +85,35 @@ func newReceiverRevisionClient(
 		rpc: rpc, decoder: decoder, chunkSize: chunkSize, after: after,
 		ctx: ctx, cancel: cancel, leases: make(map[content.LeaseID]*remoteLeaseState),
 	}
+}
+
+// All attached jobs and previews draw on the same sender session. Leave room
+// for one interactive OPEN even when multiple jobs finish a file together.
+// Count each reservation as a potential next OPEN until its RELEASE returns.
+// This is deliberately conservative near the default limit. The sender remains
+// authoritative for smaller pools and for unconfirmed remote cleanup.
+func (client *receiverRevisionClient) tryBackgroundRelease() func() {
+	const interactiveSlots = 1
+	const limit = int(min(content.DefaultSessionActiveLeases, content.DefaultSessionStableHandles))
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	committed := len(client.leases) + client.leaseChanges + client.backgroundReleases
+	if client.closed || client.backgroundReleases >= revisionwait.MaxBackgroundReleases ||
+		committed >= limit-interactiveSlots {
+		return nil
+	}
+	client.backgroundReleases++
+	return func() {
+		client.mu.Lock()
+		client.backgroundReleases--
+		client.mu.Unlock()
+	}
+}
+
+func (client *receiverRevisionClient) finishLeaseChange() {
+	client.mu.Lock()
+	client.leaseChanges--
+	client.mu.Unlock()
 }
 
 func (client *receiverRevisionClient) OpenRevision(
@@ -108,6 +140,11 @@ func (client *receiverRevisionClient) OpenRevision(
 	if err != nil {
 		return revisionaccess.Lease{}, err
 	}
+	// Include OPENs whose authenticated responses have not yet been registered.
+	client.mu.Lock()
+	client.leaseChanges++
+	client.mu.Unlock()
+	defer client.finishLeaseChange()
 	result, err := requestControlResult(ctx, rpc, protocolsession.MessageOpenRevisions, body)
 	if err != nil {
 		return revisionaccess.Lease{}, err
@@ -270,6 +307,11 @@ func (client *receiverRevisionClient) ReleaseRevision(ctx context.Context, lease
 	}
 	state := client.leases[leaseID]
 	delete(client.leases, leaseID)
+	// Removing local read authority does not yet free capacity at the sender.
+	if state != nil {
+		client.leaseChanges++
+		defer client.finishLeaseChange()
+	}
 	client.mu.Unlock()
 	if state != nil {
 		state.close()

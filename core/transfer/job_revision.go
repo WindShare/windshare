@@ -2,7 +2,6 @@ package transfer
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -17,7 +16,7 @@ import (
 func (r *jobRun) openSelectedRevision(ctx context.Context, plan plannedFile) (OpenedRevision, FailureStage, error) {
 	attempt := revisionOpenAttempt{run: r, plan: plan}
 	for {
-		beforeSession := r.prepareRevisionOpen(plan)
+		beforeSession := r.prepareRevisionOpen(ctx, plan)
 		opened, rawOpenErr := r.job.revisions.OpenRevision(ctx, plan.file)
 		signal, capacityBusy := revisionwait.MatchCapacitySignal(rawOpenErr)
 		if capacityBusy {
@@ -163,100 +162,14 @@ func (r *jobRun) admitOpenedRevision(
 	return opened, 0, nil
 }
 
-// A healthy connection usually needs one pending release. Allow a few late
-// responses without letting cleanup consume the default 32-lease session.
-// This window bounds local RPCs and buffered out-of-order failures only.
-// A timeout frees a local slot but cannot prove the sender retired its lease.
-const maximumBackgroundRevisionReleases = 4
-
-// The transfer worker alone owns the queue. Each RPC can complete independently,
-// but only the head can consume diagnostic budget. The zero value pipelines.
-type revisionReleaseQueue struct {
-	pending       []*pendingRevisionRelease
-	completed     chan revisionReleaseResult
-	serialSession protocolsession.ProtocolSessionID
-}
-
-type pendingRevisionRelease struct {
-	session protocolsession.ProtocolSessionID
-	failure *RevisionCleanupFailure
-}
-
-type revisionReleaseResult struct {
-	release *pendingRevisionRelease
-	failure *RevisionCleanupFailure
-}
-
-func (q *revisionReleaseQueue) start(
-	session protocolsession.ProtocolSessionID,
-	release func() *RevisionCleanupFailure,
-	record func(RevisionCleanupFailure),
-) {
-	if q.completed == nil {
-		q.completed = make(chan revisionReleaseResult, maximumBackgroundRevisionReleases)
-	}
-	for len(q.pending) == maximumBackgroundRevisionReleases {
-		q.consume(<-q.completed, record)
-	}
-	entry := &pendingRevisionRelease{session: session}
-	q.pending = append(q.pending, entry)
-	go func() { q.completed <- revisionReleaseResult{release: entry, failure: release()} }()
-}
-
-func (q *revisionReleaseQueue) collectReady(record func(RevisionCleanupFailure)) {
-	for len(q.pending) > 0 {
-		select {
-		case result := <-q.completed:
-			q.consume(result, record)
-		default:
-			return
-		}
-	}
-}
-
-func (q *revisionReleaseQueue) consume(result revisionReleaseResult, record func(RevisionCleanupFailure)) {
-	if result.failure == nil {
-		// Success needs no ordering. Reuse its slot even if the oldest RPC
-		// stalls, so one slow response cannot serialize healthy siblings.
-		index := slices.Index(q.pending, result.release)
-		q.pending = slices.Delete(q.pending, index, index+1)
-	} else {
-		result.release.failure = result.failure
-	}
-	for len(q.pending) > 0 && q.pending[0].failure != nil {
-		record(*q.pending[0].failure)
-		q.pending = slices.Delete(q.pending, 0, 1)
-	}
-}
-
-func (q *revisionReleaseQueue) hasPending(session protocolsession.ProtocolSessionID) bool {
-	return slices.ContainsFunc(q.pending, func(p *pendingRevisionRelease) bool {
-		return p.session == session && p.failure == nil
-	})
-}
-
-func (r *jobRun) awaitSessionReleases(session protocolsession.ProtocolSessionID) {
-	q := &r.revisionReleases
-	for q.hasPending(session) {
-		q.consume(<-q.completed, r.recordRevisionCleanupFailure)
-	}
-}
-
-func (r *jobRun) drainRevisionReleases() {
-	q := &r.revisionReleases
-	for len(q.pending) > 0 {
-		q.consume(<-q.completed, r.recordRevisionCleanupFailure)
-	}
-}
-
-func (r *jobRun) prepareRevisionOpen(plan plannedFile) protocolsession.ProtocolSessionID {
+func (r *jobRun) prepareRevisionOpen(ctx context.Context, plan plannedFile) protocolsession.ProtocolSessionID {
 	// Collect only before OPEN so a release that finishes during the request
 	// or its RetryAfter still counts as overlapping that attempt.
 	q := &r.revisionReleases
-	q.collectReady(r.recordRevisionCleanupFailure)
+	q.CollectReady(r.recordRevisionCleanupFailure)
 	session := r.job.protocolSessionID()
 	wait := r.job.revisionWait
-	if wait == nil || !q.hasPending(session) || wait.CanAffordMaxBackoff() {
+	if wait == nil || !q.HasPending(session) || wait.CanAffordMaxBackoff(ctx) {
 		return session
 	}
 	// Once the sender denies OPEN we must honor its hint, even if our own
@@ -265,31 +178,25 @@ func (r *jobRun) prepareRevisionOpen(plan plannedFile) protocolsession.ProtocolS
 		Stage: TransferRevisionReleaseBudgetGuard, ProtocolSessionID: session,
 		OutputSessionID: r.output.SessionID(), FileID: plan.file, FileSelection: plan.selectionDecision,
 	})
-	r.awaitSessionReleases(session)
+	q.AwaitSession(session, r.recordRevisionCleanupFailure)
 	return r.job.protocolSessionID()
 }
 
-// A retry after an overlapping OPEN may be competing with our own lease.
-// A successful serial OPEN cannot prove that two leases fit. Wait for a new
-// session before probing again, so a long job cannot spend its whole retry
-// budget rediscovering a one-slot limit.
 func (r *jobRun) constrainRevisionReleases(plan plannedFile, before protocolsession.ProtocolSessionID, signal *revisionwait.CapacitySignal) {
 	q := &r.revisionReleases
-	if !q.hasPending(before) {
+	if !q.Constrain(before, r.job.protocolSessionID(), signal) {
 		return
 	}
-	sender := signal.ProtocolSession()
-	current := r.job.protocolSessionID()
-	if (!before.IsZero() && before != sender) || (!current.IsZero() && current != sender) {
-		return
-	}
-	q.serialSession = sender
 	r.job.trace(TransferLifecycleTrace{
-		Stage: TransferRevisionReleaseSerialized, ProtocolSessionID: sender,
-		OutputSessionID: r.output.SessionID(), FileID: plan.file,
+		Stage: TransferRevisionReleaseSerialized, ProtocolSessionID: signal.ProtocolSession(),
+		OutputSessionID: r.output.SessionID(), FileID: plan.file, FileSelection: plan.selectionDecision,
 		CapacityOperationID: signal.ProtocolOperation(),
 	})
-	r.awaitSessionReleases(before)
+	q.AwaitSession(before, r.recordRevisionCleanupFailure)
+}
+
+func (r *jobRun) drainRevisionReleases() {
+	r.revisionReleases.Drain(r.recordRevisionCleanupFailure)
 }
 
 func (j *TransferJob) revisionSessionID(handle RevisionHandle) protocolsession.ProtocolSessionID {
@@ -304,18 +211,33 @@ func (j *TransferJob) revisionSessionID(handle RevisionHandle) protocolsession.P
 func (r *jobRun) releaseAfterSettlement(ctx context.Context, plan plannedFile, handle RevisionHandle) {
 	q := &r.revisionReleases
 	session := r.job.revisionSessionID(handle)
-	if !q.serialSession.IsZero() {
-		if session.IsZero() || q.serialSession == session {
+	mode := q.NextRelease(session)
+	if mode == revisionwait.Inline {
+		r.releaseRevisionSync(ctx, plan, handle, session)
+		return
+	}
+	var returnSlot func()
+	if r.job.session != nil {
+		returnSlot = r.job.session.TryBackgroundRelease(session)
+		if returnSlot == nil {
+			r.job.trace(TransferLifecycleTrace{
+				Stage: TransferRevisionReleaseSessionGuard, ProtocolSessionID: session,
+				OutputSessionID: r.output.SessionID(), FileID: plan.file, FileSelection: plan.selectionDecision,
+			})
 			r.releaseRevisionSync(ctx, plan, handle, session)
 			return
 		}
-		q.serialSession = protocolsession.ProtocolSessionID{}
+	}
+	if mode == revisionwait.ResumeBackground {
 		r.job.trace(TransferLifecycleTrace{
 			Stage: TransferRevisionReleasePipelined, ProtocolSessionID: session,
-			OutputSessionID: r.output.SessionID(), FileID: plan.file,
+			OutputSessionID: r.output.SessionID(), FileID: plan.file, FileSelection: plan.selectionDecision,
 		})
 	}
-	q.start(session, func() *RevisionCleanupFailure {
+	q.Start(session, func() *RevisionCleanupFailure {
+		if returnSlot != nil {
+			defer returnSlot()
+		}
 		return r.executeRevisionRelease(ctx, plan, handle, session)
 	}, r.recordRevisionCleanupFailure)
 }

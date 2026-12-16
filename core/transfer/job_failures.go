@@ -3,6 +3,8 @@ package transfer
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/fault"
@@ -203,11 +205,111 @@ func mustOutputFault(scope fault.Scope, code fault.OutputCode) fault.Fault {
 	return value
 }
 
+const (
+	MaximumRetainedJobFailures      = 4_096
+	MaximumRetainedFailurePathBytes = uint64(1) << 20
+)
+
+// Discovery and the file worker share one failure budget. The release worker
+// reports through the file worker, keeping retention independent of RPC order.
+type failureRetention struct {
+	failureMu                      sync.Mutex
+	directories                    []DirectoryJobFailure
+	files                          []FileJobFailure
+	revisionCleanupFailures        []RevisionCleanupFailure
+	omittedRevisionCleanupFailures uint64
+	itemFailurePathBytes           uint64
+	cleanupPathBytes               uint64
+	omittedDirectories             uint64
+	omittedFiles                   uint64
+	sourceDrift                    sourceDriftAccounting
+	sourceDriftFailure             *fault.BoundaryError
+	discoveryFault                 fault.Fault
+}
+
+func (r *failureRetention) recordRejectedAnchor(failure *fault.BoundaryError, isDirectory bool, suppressedFiles uint64) {
+	r.failureMu.Lock()
+	defer r.failureMu.Unlock()
+	r.retainSourceDriftFailure(failure)
+	r.discoveryFault = fault.Join(r.discoveryFault, failure.Fault())
+	r.sourceDrift.recordRejectedAnchor(isDirectory, suppressedFiles)
+}
+
+func (r *failureRetention) recordDirectoryFailure(failure DirectoryJobFailure) {
+	if !failure.Fault.Valid() {
+		failure.Fault = fault.FaultOf(failure.Cause)
+	}
+	r.failureMu.Lock()
+	r.retainSourceDriftFailure(failure.Cause)
+	if failure.Stage == FailureDirectoryDiscovery {
+		r.discoveryFault = fault.Join(r.discoveryFault, failure.Fault)
+	}
+	failure.Cause = fault.CauseOf(failure.Cause)
+	r.sourceDrift.recordDirectoryFailure(isStaleDirectoryDiscoveryFailure(failure))
+	if r.reserveItemFailure(failure.Path) {
+		r.directories = append(r.directories, failure)
+	} else if r.omittedDirectories != ^uint64(0) {
+		r.omittedDirectories++
+	}
+	r.failureMu.Unlock()
+}
+
+func (r *failureRetention) discoveryFaultSnapshot() fault.Fault {
+	r.failureMu.Lock()
+	defer r.failureMu.Unlock()
+	return r.discoveryFault
+}
+
+func (r *failureRetention) recordFileFailure(failure FileJobFailure) {
+	if !failure.Fault.Valid() {
+		failure.Fault = fault.FaultOf(failure.Cause)
+	}
+	if !failure.Interruption.Valid() {
+		failure.Interruption = closedInterruption(failure.Cause)
+	}
+	if !failure.SettlementFault.Valid() {
+		failure.SettlementFault = fault.FaultOf(failure.SettlementFailure)
+	}
+	r.failureMu.Lock()
+	r.retainSourceDriftFailure(failure.Cause)
+	failure.Cause = fault.CauseOf(failure.Cause)
+	failure.SettlementFailure = fault.CauseOf(failure.SettlementFailure)
+	r.sourceDrift.recordFileFailure(isPureSourceChangedFileFailure(failure))
+	if r.reserveItemFailure(failure.Path) {
+		r.files = append(r.files, failure)
+	} else if r.omittedFiles != ^uint64(0) {
+		r.omittedFiles++
+	}
+	r.failureMu.Unlock()
+}
+
+func (r *failureRetention) retainSourceDriftFailure(cause error) {
+	failure, ok := fault.Admit(cause)
+	if r.sourceDriftFailure == nil && ok && lifecyclePolicyFor(failure).sourceDrift() {
+		r.sourceDriftFailure = failure
+	}
+}
+
+func (r *failureRetention) failureSnapshot() (
+	directories []DirectoryJobFailure,
+	files []FileJobFailure,
+	omittedDirectories uint64,
+	omittedFiles uint64,
+	sourceDrift sourceDriftAccounting,
+	sourceDriftFailure *fault.BoundaryError) {
+	r.failureMu.Lock()
+	defer r.failureMu.Unlock()
+	accounting := r.sourceDrift
+	accounting.recorded = true
+	return slices.Clone(r.directories), slices.Clone(r.files), r.omittedDirectories, r.omittedFiles,
+		accounting, r.sourceDriftFailure
+}
+
 // The shared retention limits protect the job even when every release fails.
 // Only item failures describe unfinished output. A later item can displace
 // cleanup diagnostics from the tail, preserving the earliest retained releases.
 // The caller holds failureMu.
-func (r *jobRun) reserveItemFailure(path string) bool {
+func (r *failureRetention) reserveItemFailure(path string) bool {
 	items := len(r.files) + len(r.directories)
 	size := uint64(len(path))
 	if items >= MaximumRetainedJobFailures || size > MaximumRetainedFailurePathBytes-r.itemFailurePathBytes {
@@ -225,7 +327,7 @@ func (r *jobRun) reserveItemFailure(path string) bool {
 	return true
 }
 
-func (r *jobRun) recordRevisionCleanupFailure(failure RevisionCleanupFailure) {
+func (r *failureRetention) recordRevisionCleanupFailure(failure RevisionCleanupFailure) {
 	r.failureMu.Lock()
 	defer r.failureMu.Unlock()
 	size := uint64(len(failure.Path))
@@ -238,7 +340,7 @@ func (r *jobRun) recordRevisionCleanupFailure(failure RevisionCleanupFailure) {
 	r.cleanupPathBytes += size
 }
 
-func (r *jobRun) omitRevisionCleanupFailure() {
+func (r *failureRetention) omitRevisionCleanupFailure() {
 	if r.omittedRevisionCleanupFailures != ^uint64(0) {
 		r.omittedRevisionCleanupFailures++
 	}

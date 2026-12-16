@@ -124,7 +124,7 @@ func TestMaxBackoffRequiresRoomBeyondHintAndConfiguredJitter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := waiter.CanAffordMaxBackoff(); got != (budget > fullDelay) {
+		if got := waiter.CanAffordMaxBackoff(t.Context()); got != (budget > fullDelay) {
 			t.Fatalf("budget=%v max delay=%v can afford=%t", budget, fullDelay, got)
 		}
 	}

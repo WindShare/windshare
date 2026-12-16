@@ -37,6 +37,10 @@ func (s *changingJobSession) RevisionSessionID(handle RevisionHandle) protocolse
 	return s.id
 }
 
+func (*changingJobSession) TryBackgroundRelease(protocolsession.ProtocolSessionID) func() {
+	return func() {}
+}
+
 func (s *changingJobSession) set(id protocolsession.ProtocolSessionID) {
 	s.mu.Lock()
 	s.id = id

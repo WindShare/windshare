@@ -3,25 +3,19 @@ package transfer
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
-	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/pathselection"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/core/transfer/revisionwait"
 )
 
 const (
 	maximumCatalogNodeClaims       = catalog.DefaultShareCommittedEntries + 1
 	MaximumOpaqueSelectionEvidence = MaxSelectionRuleOverrides * catalog.MaxPathDepth
-)
-
-const (
-	MaximumRetainedJobFailures      = 4_096
-	MaximumRetainedFailurePathBytes = uint64(1) << 20
 )
 
 var (
@@ -246,38 +240,27 @@ type jobRun struct {
 	job *TransferJob
 	// callerCtx retains the outer Run(ctx) authority so remote lease release
 	// follows caller cancellation/deadlines rather than internal runContext stops.
-	callerCtx                      context.Context
-	output                         DirectTreeSession
-	failureMu                      sync.Mutex
-	directories                    []DirectoryJobFailure
-	files                          []FileJobFailure
-	revisionCleanupFailures        []RevisionCleanupFailure
-	omittedRevisionCleanupFailures uint64
-	revisionReleases               revisionReleaseQueue
-	itemFailurePathBytes           uint64
-	cleanupPathBytes               uint64
-	omittedDirectories             uint64
-	omittedFiles                   uint64
-	sourceDrift                    sourceDriftAccounting
-	sourceDriftFailure             *fault.BoundaryError
-	terminationCause               *fault.BoundaryError
-	settlementFailure              *fault.BoundaryError
-	settlement                     DirectTreeSettlement
-	admitted                       bool
-	needsAttention                 bool
-	selectionResolutionFailure     error
-	selectionFailureReason         SelectionFailureReason
-	pathResolution                 pathselection.Resolution
-	missingSelections              []MissingSelection
-	matchedDirectories             map[catalog.DirectoryID]struct{}
-	matchedFiles                   map[catalog.FileID]struct{}
-	unmatchedOpaqueTargets         int
-	activeDirectories              map[catalog.DirectoryID]struct{}
-	discoveryFailed                bool
-	discoveryFault                 fault.Fault
-	catalogTraversalComplete       bool
-	rootGeneration                 catalog.DirectoryGeneration
-	replayCacheRemaining           uint64
+	callerCtx context.Context
+	output    DirectTreeSession
+	failureRetention
+	revisionReleases           revisionwait.Pipeline[RevisionCleanupFailure]
+	terminationCause           *fault.BoundaryError
+	settlementFailure          *fault.BoundaryError
+	settlement                 DirectTreeSettlement
+	admitted                   bool
+	needsAttention             bool
+	selectionResolutionFailure error
+	selectionFailureReason     SelectionFailureReason
+	pathResolution             pathselection.Resolution
+	missingSelections          []MissingSelection
+	matchedDirectories         map[catalog.DirectoryID]struct{}
+	matchedFiles               map[catalog.FileID]struct{}
+	unmatchedOpaqueTargets     int
+	activeDirectories          map[catalog.DirectoryID]struct{}
+	discoveryFailed            bool
+	catalogTraversalComplete   bool
+	rootGeneration             catalog.DirectoryGeneration
+	replayCacheRemaining       uint64
 	// This sender-authenticity ledger covers every discovered catalog node,
 	// including nodes never admitted to output. Destination-mutation claims belong
 	// exclusively behind DirectTreeSession and must never be merged into this ledger.
@@ -469,76 +452,6 @@ func (r *jobRun) recordDiscoveryFailure(directory catalog.DirectoryID, path stri
 
 func isDirectoryDiscoveryFailure(err error) bool {
 	return lifecyclePolicyFor(err).directoryDiscovery()
-}
-
-func (r *jobRun) recordDirectoryFailure(failure DirectoryJobFailure) {
-	if !failure.Fault.Valid() {
-		failure.Fault = fault.FaultOf(failure.Cause)
-	}
-	r.failureMu.Lock()
-	r.retainSourceDriftFailure(failure.Cause)
-	if failure.Stage == FailureDirectoryDiscovery {
-		r.discoveryFault = fault.Join(r.discoveryFault, failure.Fault)
-	}
-	failure.Cause = fault.CauseOf(failure.Cause)
-	r.sourceDrift.recordDirectoryFailure(isStaleDirectoryDiscoveryFailure(failure))
-	if r.reserveItemFailure(failure.Path) {
-		r.directories = append(r.directories, failure)
-	} else if r.omittedDirectories != ^uint64(0) {
-		r.omittedDirectories++
-	}
-	r.failureMu.Unlock()
-}
-
-func (r *jobRun) discoveryFaultSnapshot() fault.Fault {
-	r.failureMu.Lock()
-	defer r.failureMu.Unlock()
-	return r.discoveryFault
-}
-
-func (r *jobRun) recordFileFailure(failure FileJobFailure) {
-	if !failure.Fault.Valid() {
-		failure.Fault = fault.FaultOf(failure.Cause)
-	}
-	if !failure.Interruption.Valid() {
-		failure.Interruption = closedInterruption(failure.Cause)
-	}
-	if !failure.SettlementFault.Valid() {
-		failure.SettlementFault = fault.FaultOf(failure.SettlementFailure)
-	}
-	r.failureMu.Lock()
-	r.retainSourceDriftFailure(failure.Cause)
-	failure.Cause = fault.CauseOf(failure.Cause)
-	failure.SettlementFailure = fault.CauseOf(failure.SettlementFailure)
-	r.sourceDrift.recordFileFailure(isPureSourceChangedFileFailure(failure))
-	if r.reserveItemFailure(failure.Path) {
-		r.files = append(r.files, failure)
-	} else if r.omittedFiles != ^uint64(0) {
-		r.omittedFiles++
-	}
-	r.failureMu.Unlock()
-}
-
-func (r *jobRun) retainSourceDriftFailure(cause error) {
-	failure, ok := fault.Admit(cause)
-	if r.sourceDriftFailure == nil && ok && lifecyclePolicyFor(failure).sourceDrift() {
-		r.sourceDriftFailure = failure
-	}
-}
-
-func (r *jobRun) failureSnapshot() (
-	directories []DirectoryJobFailure,
-	files []FileJobFailure,
-	omittedDirectories uint64,
-	omittedFiles uint64,
-	sourceDrift sourceDriftAccounting,
-	sourceDriftFailure *fault.BoundaryError) {
-	r.failureMu.Lock()
-	defer r.failureMu.Unlock()
-	accounting := r.sourceDrift
-	accounting.recorded = true
-	return slices.Clone(r.directories), slices.Clone(r.files), r.omittedDirectories, r.omittedFiles,
-		accounting, r.sourceDriftFailure
 }
 
 func appendOutputPath(parent, name string) (string, error) {

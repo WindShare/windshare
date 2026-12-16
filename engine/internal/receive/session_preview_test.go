@@ -10,6 +10,7 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
+	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine/internal/preview"
@@ -21,6 +22,15 @@ type fakePreviewReader struct {
 	opens   int
 	reads   int
 	release []transfer.RevisionHandle
+}
+
+func (f *fakePreviewReader) ProtocolSessionID() protocolsession.ProtocolSessionID {
+	return protocolsession.ProtocolSessionID{1}
+}
+
+func (f *fakePreviewReader) WaitSessionChange(ctx context.Context, _ protocolsession.ProtocolSessionID) (protocolsession.ProtocolSessionID, error) {
+	<-ctx.Done()
+	return protocolsession.ProtocolSessionID{}, ctx.Err()
 }
 
 func (f *fakePreviewReader) OpenRevision(ctx context.Context, file catalog.FileID) (transfer.OpenedRevision, error) {
@@ -212,7 +222,7 @@ func TestStreamFilePreviewHandlesSourceDriftAndReusableReopen(t *testing.T) {
 			},
 		}
 		var out bytes.Buffer
-		err := streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+		err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: reader}, FilePreviewRequest{
 			FileID:       prevDesc.FileID(),
 			ExpectedSize: &size,
 			Mode:         FilePreviewManual,
@@ -243,7 +253,7 @@ func TestStreamFilePreviewHandlesSourceDriftAndReusableReopen(t *testing.T) {
 				return content.NewRevisionReopenedError(prevDesc, sameDesc)
 			},
 		}
-		err := streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+		err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: reader}, FilePreviewRequest{
 			FileID:       prevDesc.FileID(),
 			ExpectedSize: &size,
 			Mode:         FilePreviewManual,
@@ -278,7 +288,7 @@ func TestStreamFilePreviewHandlesSourceDriftAndReusableReopen(t *testing.T) {
 				return content.NewRevisionReopenedError(prevDesc, changedDesc)
 			},
 		}
-		err := streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+		err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: reader}, FilePreviewRequest{
 			FileID:       prevDesc.FileID(),
 			ExpectedSize: &size,
 			Mode:         FilePreviewManual,
@@ -306,7 +316,7 @@ func TestStreamFilePreviewHandlesSourceDriftAndReusableReopen(t *testing.T) {
 				return content.NewRevisionReopenedError(noMetaPrev, noMetaNext)
 			},
 		}
-		err := streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+		err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: reader}, FilePreviewRequest{
 			FileID:       noMetaPrev.FileID(),
 			ExpectedSize: &size,
 			Mode:         FilePreviewManual,
@@ -332,7 +342,7 @@ func TestStreamFilePreviewHandlesSourceDriftAndReusableReopen(t *testing.T) {
 				return transfer.OpenedRevision{}, transferfault.Wrap(driftFault, content.ErrRevisionStale)
 			},
 		}
-		err = streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+		err = streamFilePreview(context.Background(), context.Background(), previewSource{reader: reader}, FilePreviewRequest{
 			FileID:       prevDesc.FileID(),
 			ExpectedSize: &size,
 			Mode:         FilePreviewManual,
@@ -445,7 +455,7 @@ func TestStreamFilePreviewAutoPhotoPreservesMultiWindowRuntimeErrors(t *testing.
 					return sink.WriteRange(ctx, req.Offset, validMultiWindow[req.Offset:req.End])
 				},
 			}
-			err := streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+			err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: reader}, FilePreviewRequest{
 				FileID:       prevDesc.FileID(),
 				ExpectedSize: &size,
 				Mode:         FilePreviewAutoPhoto,
@@ -486,7 +496,7 @@ func TestStreamFilePreviewAutoPhotoPreservesMultiWindowRuntimeErrors(t *testing.
 			},
 		}
 		var out bytes.Buffer
-		if err := streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+		if err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: reader}, FilePreviewRequest{
 			FileID:       prevDesc.FileID(),
 			ExpectedSize: &size,
 			Mode:         FilePreviewAutoPhoto,
@@ -511,7 +521,7 @@ func TestStreamFilePreviewAutoPhotoPreservesMultiWindowRuntimeErrors(t *testing.
 				return sink.WriteRange(ctx, req.Offset, validMultiWindow[req.Offset:req.End])
 			},
 		}
-		err := streamFilePreview(context.Background(), context.Background(), exhausted, nil, FilePreviewRequest{
+		err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: exhausted}, FilePreviewRequest{
 			FileID:       prevDesc.FileID(),
 			ExpectedSize: &size,
 			Mode:         FilePreviewAutoPhoto,
@@ -561,7 +571,7 @@ func TestStreamFilePreviewAutoPhotoPreservesMultiWindowRuntimeErrors(t *testing.
 					return sink.WriteRange(ctx, req.Offset, tc.payload[req.Offset:req.End])
 				},
 			}
-			err := streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+			err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: reader}, FilePreviewRequest{
 				FileID:       desc.FileID(),
 				ExpectedSize: &payloadSize,
 				Mode:         FilePreviewAutoPhoto,

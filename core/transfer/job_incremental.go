@@ -553,11 +553,7 @@ func (r *jobRun) recordSelectedProjectionRejection(
 		ordinaryoutput.ArtifactRejectWrongIdentity,
 		ordinaryoutput.ArtifactRejectUnrelatedSource:
 		failure := catalogDirectoryFailure(fault.CatalogDirectoryStale, ErrFrozenSourceDrift)
-		r.failureMu.Lock()
-		r.retainSourceDriftFailure(failure)
-		r.discoveryFault = fault.Join(r.discoveryFault, failure.Fault())
-		r.sourceDrift.recordRejectedAnchor(isDirectory, suppressedFiles)
-		r.failureMu.Unlock()
+		r.recordRejectedAnchor(failure, isDirectory, suppressedFiles)
 		r.discoveryFailed = true
 		r.job.progress.failDiscovery()
 		return nil

@@ -57,6 +57,13 @@ func (runtime *Runtime) RevisionSessionID(transfer.RevisionHandle) protocolsessi
 	return runtime.ProtocolSessionID()
 }
 
+func (runtime *Runtime) TryBackgroundRelease(owner protocolsession.ProtocolSessionID) func() {
+	if owner.IsZero() || owner != runtime.ProtocolSessionID() {
+		return nil
+	}
+	return runtime.revisions.tryBackgroundRelease()
+}
+
 func newReceiverRevisionWait(runtime *Runtime) (*revisionwait.Config, error) {
 	if runtime == nil || runtime.core == nil || runtime.Lifetime() == nil {
 		return nil, session.ErrRuntimeClosed

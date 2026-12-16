@@ -305,6 +305,10 @@ type SessionIdentity interface {
 type TransferSession interface {
 	SessionIdentity
 	RevisionSessionID(RevisionHandle) protocolsession.ProtocolSessionID
+	// TryBackgroundRelease reserves room to overlap the next OPEN with cleanup.
+	// A nil return requires inline release. Otherwise the caller returns the
+	// reservation once the RELEASE finishes, including on timeout or cancellation.
+	TryBackgroundRelease(protocolsession.ProtocolSessionID) func()
 }
 
 type TransferJobConfig struct {

@@ -801,6 +801,10 @@ func (s fixedJobSession) RevisionSessionID(RevisionHandle) protocolsession.Proto
 	return s.ProtocolSessionID()
 }
 
+func (fixedJobSession) TryBackgroundRelease(protocolsession.ProtocolSessionID) func() {
+	return func() {}
+}
+
 // Fixtures explicitly map local handles to their fixed fake wire leases.
 type jobBrokerReader struct{ broker *BlockBroker }
 
