@@ -3,11 +3,11 @@ package ordinaryoutput
 import (
 	"context"
 	"errors"
-	"maps"
 	"slices"
 	"sort"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/transfer/pathselection"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
@@ -18,34 +18,22 @@ var (
 	ErrSelectionUnmatched = errors.New("ordinary output selection matched no catalog paths")
 )
 
-// UnmatchedSelectionError carries the canonical, sorted catalog paths that
-// shape resolution proved absent when no requested target existed in the share.
-// Error text intentionally omits raw catalog paths so diagnostic logs stay
-// privacy-safe; callers inspect MissingPaths directly for user presentation.
+// UnmatchedSelectionError keeps raw paths out of diagnostic logs. Only a
+// complete probe that found no requested target can reject output up front.
 type UnmatchedSelectionError struct {
-	missingPaths        []string
-	omittingDirectories map[string]SelectionOmission
+	missing []pathselection.Missing
 }
 
 func NewUnmatchedSelectionError(paths []string) (*UnmatchedSelectionError, error) {
-	if len(paths) == 0 {
-		return nil, ErrInvalidShapeResolution
+	targets, err := canonicalPathTargets(paths)
+	if err != nil {
+		return nil, err
 	}
-	canonical := make([]string, 0, len(paths))
-	seen := make(map[string]struct{}, len(paths))
-	for _, raw := range paths {
-		path, err := NewSourceCatalogPath(raw)
-		if err != nil {
-			return nil, errors.Join(ErrInvalidShapeResolution, err)
-		}
-		if _, exists := seen[path.String()]; exists {
-			return nil, ErrInvalidShapeResolution
-		}
-		seen[path.String()] = struct{}{}
-		canonical = append(canonical, path.String())
+	missing := make([]pathselection.Missing, len(targets))
+	for i, path := range targets {
+		missing[i].Path = path
 	}
-	sort.Strings(canonical)
-	return &UnmatchedSelectionError{missingPaths: canonical}, nil
+	return &UnmatchedSelectionError{missing: missing}, nil
 }
 
 func (err *UnmatchedSelectionError) Error() string {
@@ -56,29 +44,11 @@ func (err *UnmatchedSelectionError) Unwrap() error {
 	return ErrSelectionUnmatched
 }
 
-func (err *UnmatchedSelectionError) MissingPaths() []string {
+func (err *UnmatchedSelectionError) MissingSelections() []pathselection.Missing {
 	if err == nil {
 		return nil
 	}
-	return slices.Clone(err.missingPaths)
-}
-
-// SelectionOmission names the listed directory that omitted source children on
-// the way to a missing selection path, with how many children it omitted.
-type SelectionOmission struct {
-	Directory string
-	Count     uint64
-}
-
-// OmittingDirectories maps each missing path whose nearest listed ancestor
-// directory omitted source children to that directory and its omitted count.
-// The sender may have skipped the requested item itself, so absence there is
-// not proof of a receiver typo.
-func (err *UnmatchedSelectionError) OmittingDirectories() map[string]SelectionOmission {
-	if err == nil {
-		return nil
-	}
-	return maps.Clone(err.omittingDirectories)
+	return slices.Clone(err.missing)
 }
 
 type ShapeKind uint8
@@ -280,29 +250,37 @@ func NewWholeShareSelection(
 	return selection, nil
 }
 
-func NewCatalogPathSelection(
-	share catalog.ShareInstance,
-	syntheticRoot catalog.DirectoryID,
-	digest [32]byte,
-	targets []string,
-) (Selection, error) {
+func canonicalPathTargets(targets []string) ([]string, error) {
 	if len(targets) == 0 {
-		return Selection{}, ErrInvalidShapeResolution
+		return nil, ErrInvalidShapeResolution
 	}
 	canonicalTargets := make([]string, 0, len(targets))
 	seen := make(map[string]struct{}, len(targets))
 	for _, target := range targets {
 		path, err := NewSourceCatalogPath(target)
 		if err != nil {
-			return Selection{}, errors.Join(ErrInvalidShapeResolution, err)
+			return nil, errors.Join(ErrInvalidShapeResolution, err)
 		}
 		if _, exists := seen[path.String()]; exists {
-			return Selection{}, ErrInvalidShapeResolution
+			return nil, ErrInvalidShapeResolution
 		}
 		seen[path.String()] = struct{}{}
 		canonicalTargets = append(canonicalTargets, path.String())
 	}
 	sort.Strings(canonicalTargets)
+	return canonicalTargets, nil
+}
+
+func NewCatalogPathSelection(
+	share catalog.ShareInstance,
+	syntheticRoot catalog.DirectoryID,
+	digest [32]byte,
+	targets []string,
+) (Selection, error) {
+	canonicalTargets, err := canonicalPathTargets(targets)
+	if err != nil {
+		return Selection{}, err
+	}
 	selection := Selection{
 		mode: SelectionCatalogPaths, share: share, syntheticRoot: syntheticRoot,
 		digest: digest, pathTargets: canonicalTargets,

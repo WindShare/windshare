@@ -569,7 +569,7 @@ func reportGetOutputAdmissionFailure(observation getObservation, displayRoot str
 	if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](err); ok && unmatched != nil {
 		if observation.control.Diagnostics.Enabled() {
 			record := diagnostics.New("receive.selection_unmatched", diagnostics.Fields{
-				"missing_selection_count": diagnostics.Uint(uint64(len(unmatched.MissingPaths()))),
+				"missing_selection_count": diagnostics.Uint(uint64(len(unmatched.MissingSelections()))),
 			})
 			if !observation.session.IsZero() {
 				record = record.Correlate(diagnostics.Fields{

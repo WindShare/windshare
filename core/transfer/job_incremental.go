@@ -8,6 +8,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/catalogwalk"
 	"github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
+	"github.com/windshare/windshare/core/transfer/pathselection"
 )
 
 type incrementalDirectoryRequest struct {
@@ -43,9 +44,7 @@ type incrementalDirectoryDiscovery struct {
 	descendantAdmission        bool
 	descendantDiscoveryPending bool
 	opaqueSelectionFound       bool
-	// tracksSelectionAncestors is true when some path target lies below this
-	// directory, the only case in which its entries can lead to a path target.
-	tracksSelectionAncestors bool
+	listing                    pathselection.Directory
 }
 
 func (r *jobRun) discoverIncremental(ctx context.Context, queue chan<- transferQueueItem) error {
@@ -215,8 +214,7 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 	cursor catalog.DirectoryPageCursor,
 	meter *catalogwalk.Meter,
 ) (bool, error) {
-	discovery.tracksSelectionAncestors = discovery.request.mode != incrementalDiscoveryOpaqueMaterialization &&
-		discovery.run.job.rules.hasPathDescendant(discovery.request.path)
+	discovery.listing = pathselection.NewDirectory(discovery.run.job.rules.pathTargets, discovery.request.path)
 	result, err := catalogwalk.ReadTerminalGeneration(ctx, catalogwalk.WalkRequest{
 		Cursor:            cursor,
 		ExpectedShare:     discovery.run.job.share,
@@ -248,9 +246,6 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 	}
 	discovery.generation = result.Directory.Generation()
 	discovery.omittedCount = result.Directory.OmittedCount()
-	if discovery.omittedCount != 0 && discovery.tracksSelectionAncestors {
-		discovery.run.omittingDirectories[discovery.request.path] = discovery.omittedCount
-	}
 	if discovery.request.selected {
 		discovery.selection.sourceOmittedEntries = discovery.omittedCount
 	}
@@ -261,6 +256,8 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 			ctx, discovery.checkpoint, discovery.request.directory, discovery.request.path, failure,
 		)
 	}
+	discovery.run.pathResolution.Commit(discovery.listing, discovery.omittedCount)
+	discovery.listing = pathselection.Directory{}
 	discovery.beginGeneration(discovery.generation)
 	discovery.adoptRetainedPages(result)
 	return true, nil
@@ -362,13 +359,7 @@ func (discovery *incrementalDirectoryDiscovery) acceptEntry(entry catalog.Entry)
 			return err
 		}
 	}
-	if discovery.request.mode != incrementalDiscoveryOpaqueMaterialization &&
-		discovery.run.job.rules.isPathTarget(entryPath) {
-		discovery.run.matchedPaths[entryPath] = struct{}{}
-	}
-	if discovery.tracksSelectionAncestors && discovery.run.job.rules.hasPathDescendant(entryPath) {
-		discovery.run.pathAncestors[entryPath] = struct{}{}
-	}
+	discovery.listing.Observe(entry)
 	if fileID, isFile := entry.FileID(); isFile {
 		discovery.acceptFile(entry, fileID, entryPath)
 		return nil

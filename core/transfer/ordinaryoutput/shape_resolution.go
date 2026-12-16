@@ -3,12 +3,11 @@ package ordinaryoutput
 import (
 	"context"
 	"errors"
-	"slices"
-	"sort"
 	"strings"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/catalogwalk"
+	"github.com/windshare/windshare/core/transfer/pathselection"
 )
 
 type resolver struct {
@@ -91,70 +90,33 @@ func (state *resolver) resolveWholeShare(ctx context.Context) (ShapeDecision, er
 }
 
 type pathResolution struct {
-	proof      selectionRegionProof
-	hasMissing bool
-	// omittingDirectories maps missing targets to the listed directory whose
-	// generation omitted children where the target would have been.
-	omittingDirectories map[string]SelectionOmission
-}
-
-func (resolution *pathResolution) recordOmittingDirectory(omission SelectionOmission, path string, target *targetTrie) {
-	if target.terminal {
-		if resolution.omittingDirectories == nil {
-			resolution.omittingDirectories = make(map[string]SelectionOmission)
-		}
-		resolution.omittingDirectories[path] = omission
-	}
-	for name, child := range target.children {
-		resolution.recordOmittingDirectory(omission, path+"/"+name, child)
-	}
-}
-
-func (resolution *pathResolution) recordMissing() ShapeFallbackReason {
-	resolution.hasMissing = true
-	if resolution.proof.count != 0 {
-		return ShapeFallbackUnresolvedTarget
-	}
-	return ShapeFallbackNone
+	proof selectionRegionProof
+	paths pathselection.Resolution
 }
 
 func (state *resolver) resolveCatalogPaths(ctx context.Context) (ShapeDecision, error) {
-	trie := newTargetTrie(state.selection.pathTargets)
 	var resolution pathResolution
-	fallback, err := state.resolvePathTrieChildren(
-		ctx,
-		state.selection.syntheticRoot,
-		"",
-		trie,
-		1,
-		nil,
-		&resolution,
-	)
+	fallback, err := state.resolveDirectoryPaths(ctx, state.selection.syntheticRoot, "", 1, nil, &resolution)
 	if err != nil {
 		return ShapeDecision{}, err
 	}
 	if fallback != ShapeFallbackNone {
 		return syntheticShape(fallback)
 	}
-	if resolution.hasMissing {
-		if resolution.proof.count == 0 {
-			// Every requested target was absent within the probe budget, so refuse
-			// shape materialization before any destination entry is reserved.
-			return ShapeDecision{}, &UnmatchedSelectionError{
-				missingPaths:        slices.Clone(state.selection.pathTargets),
-				omittingDirectories: resolution.omittingDirectories,
-			}
+	if resolution.paths.HasMissing() {
+		// Mixed results need a transfer job so matched files can still be published.
+		if resolution.proof.count != 0 {
+			return syntheticShape(ShapeFallbackUnresolvedTarget)
 		}
-		return syntheticShape(ShapeFallbackUnresolvedTarget)
+		return ShapeDecision{}, &UnmatchedSelectionError{missing: resolution.paths.Finish()}
 	}
 	return resolution.proof.decision()
 }
 
-func (state *resolver) resolvePathTrieChildren(
+func (state *resolver) resolveDirectoryPaths(
 	ctx context.Context,
 	parent catalog.DirectoryID,
 	parentPath string,
-	target *targetTrie,
 	depth uint32,
 	ancestors []realDirectoryAnchor,
 	resolution *pathResolution,
@@ -162,94 +124,50 @@ func (state *resolver) resolvePathTrieChildren(
 	if depth > state.budget.Depth() {
 		return ShapeFallbackDepthBudget, nil
 	}
-	matched := make(map[string]catalog.Entry, len(target.children))
+	type match struct {
+		path     string
+		selected bool
+		entry    catalog.Entry
+	}
+	// Committed catalog pages already enforce strictly increasing names.
+	var matches []match
+	listing := pathselection.NewDirectory(state.selection.pathTargets, parentPath)
 	result, fallback, err := state.walkDirectory(ctx, parent, func(entry catalog.Entry) error {
-		if _, requested := target.children[entry.Name()]; requested {
-			matched[entry.Name()] = entry
+		if path, selected := listing.Observe(entry); path != "" {
+			matches = append(matches, match{path, selected, entry})
 		}
 		return nil
 	})
 	if err != nil || fallback != ShapeFallbackNone {
 		return fallback, err
 	}
-	// An omitted synthetic root is a catalog integrity error handled by
-	// TransferJob; non-root directory omissions still treat absent --only
-	// targets as unmatched rather than hiding receiver typos.
+	// TransferJob owns the integrity failure for an omitted synthetic root.
 	if !result.Validated || (parentPath == "" && result.Directory.OmittedCount() != 0) {
 		return ShapeFallbackIncompleteGeneration, nil
 	}
-
-	for _, childName := range target.childNames() {
-		entry, found := matched[childName]
-		if !found && result.Directory.OmittedCount() != 0 {
-			omission := SelectionOmission{Directory: parentPath, Count: result.Directory.OmittedCount()}
-			resolution.recordOmittingDirectory(omission, parentPath+"/"+childName, target.children[childName])
+	resolution.paths.Commit(listing, result.Directory.OmittedCount())
+	if resolution.paths.HasMissing() && resolution.proof.count != 0 {
+		return ShapeFallbackUnresolvedTarget, nil
+	}
+	for _, child := range matches {
+		if child.selected {
+			// Selecting a directory already covers its subtree. The transfer
+			// still checks any explicitly requested descendants for absence.
+			if resolution.paths.HasMissing() {
+				return ShapeFallbackUnresolvedTarget, nil
+			}
+			resolution.proof.addRegion(child.entry, child.path, ancestors)
+			continue
 		}
-		fallback, err := state.resolvePathTrieChild(
-			ctx, parentPath, childName, target.children[childName],
-			entry, found, depth, ancestors, resolution,
-		)
-		if err != nil || fallback != ShapeFallbackNone {
-			return fallback, err
+		if directory, ok := child.entry.DirectoryID(); ok {
+			next := appendDirectoryAnchor(ancestors, directory, child.path)
+			fallback, err := state.resolveDirectoryPaths(ctx, directory, child.path, depth+1, next, resolution)
+			if err != nil || fallback != ShapeFallbackNone {
+				return fallback, err
+			}
 		}
 	}
 	return ShapeFallbackNone, nil
-}
-
-func (state *resolver) resolvePathTrieChild(
-	ctx context.Context,
-	parentPath string,
-	childName string,
-	childTarget *targetTrie,
-	entry catalog.Entry,
-	found bool,
-	depth uint32,
-	ancestors []realDirectoryAnchor,
-	resolution *pathResolution,
-) (ShapeFallbackReason, error) {
-	if !found {
-		return resolution.recordMissing(), nil
-	}
-	path := childName
-	if parentPath != "" {
-		path = parentPath + "/" + childName
-	}
-	if childTarget.terminal {
-		return resolveTerminalPathChild(entry, path, childTarget, ancestors, resolution), nil
-	}
-	directory, ok := entry.DirectoryID()
-	if !ok {
-		// A regular file cannot contain descendants, proving every nested
-		// path beneath it absent without descending further.
-		return resolution.recordMissing(), nil
-	}
-	nextAncestors := appendDirectoryAnchor(ancestors, directory, path)
-	return state.resolvePathTrieChildren(
-		ctx, directory, path, childTarget, depth+1, nextAncestors, resolution,
-	)
-}
-
-func resolveTerminalPathChild(
-	entry catalog.Entry,
-	path string,
-	childTarget *targetTrie,
-	ancestors []realDirectoryAnchor,
-	resolution *pathResolution,
-) ShapeFallbackReason {
-	resolution.proof.addRegion(entry, path, ancestors)
-	if entry.Kind() == catalog.NodeKindDirectory {
-		// A selected directory already selects its entire subtree, so
-		// descendant path targets add no semantic result root.
-		if resolution.hasMissing {
-			return ShapeFallbackUnresolvedTarget
-		}
-		return ShapeFallbackNone
-	}
-	if len(childTarget.children) != 0 || resolution.hasMissing {
-		resolution.hasMissing = true
-		return ShapeFallbackUnresolvedTarget
-	}
-	return ShapeFallbackNone
 }
 
 func (state *resolver) resolveOpaqueNodes(ctx context.Context) (ShapeDecision, error) {
@@ -425,37 +343,6 @@ func (search *opaqueSearch) observeEntry(
 		directory: child, name: entry.Name(), selected: selected,
 		insideRegion: entryInsideRegion,
 	}, true, nil
-}
-
-type targetTrie struct {
-	terminal bool
-	children map[string]*targetTrie
-}
-
-func newTargetTrie(targets []string) *targetTrie {
-	root := &targetTrie{children: make(map[string]*targetTrie)}
-	for _, target := range targets {
-		node := root
-		for component := range strings.SplitSeq(target, "/") {
-			child := node.children[component]
-			if child == nil {
-				child = &targetTrie{children: make(map[string]*targetTrie)}
-				node.children[component] = child
-			}
-			node = child
-		}
-		node.terminal = true
-	}
-	return root
-}
-
-func (trie *targetTrie) childNames() []string {
-	names := make([]string, 0, len(trie.children))
-	for name := range trie.children {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
 }
 
 type realDirectoryAnchor struct {

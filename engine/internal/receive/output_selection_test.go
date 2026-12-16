@@ -196,15 +196,15 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
 		!completed.Value.Operation.IsZero() || !completed.Value.Job.IsZero() ||
 		completed.Value.Destination != outDir ||
-		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"missing-root", "tree/nested/missing.txt"}) ||
-		completed.Value.Transfer.Outcome != 0 || completed.Value.Transfer.MissingSelectionPaths != nil {
+		!slices.Equal(completed.Value.MissingSelections, []transfer.MissingSelection{{Path: "missing-root"}, {Path: "tree/nested/missing.txt"}}) ||
+		completed.Value.Transfer.Outcome != 0 || completed.Value.Transfer.MissingSelections != nil {
 		t.Fatalf("completed=%+v prompts=%d", completed, prompts)
 	}
 
 	// A cleanup error forces OutcomeFailed and inspection while preserving the
 	// primary missing-selection failure, usage class, missing paths, reason,
 	// and teardown share-stop suppression orthogonally.
-	wantMissing := []string{"missing-root", "tree/nested/missing.txt"}
+	wantMissing := []transfer.MissingSelection{{Path: "missing-root"}, {Path: "tree/nested/missing.txt"}}
 	cleanupErr := errors.New("cleanup failed")
 	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
 	enrichedStep, enrichedPeerStop := enrichPreparationFailure(step, failure, preparationFailureEvidence{
@@ -233,7 +233,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 				!cleanupSettled.Settlement.Valid() ||
 				cleanupSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 				cleanupSettled.Value.Recovery.RetryableAfterInspection() ||
-				!slices.Equal(cleanupSettled.Value.MissingSelectionPaths, wantMissing) {
+				!slices.Equal(cleanupSettled.Value.MissingSelections, wantMissing) {
 				t.Fatalf("cleanupSettled=%+v failure=%+v", cleanupSettled, settledFailure)
 			}
 			if tc.wantStopDiag != nil && !errors.Is(cleanupSettled.Err, tc.wantStopDiag) {
@@ -264,7 +264,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		!hasAuthorityFailure || authorityFailure.Local != LocalSelectionMissing ||
 		authorityCloseSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 		authorityCloseSettled.Value.Recovery.RetryableAfterInspection() ||
-		!slices.Equal(authorityCloseSettled.Value.MissingSelectionPaths, wantMissing) {
+		!slices.Equal(authorityCloseSettled.Value.MissingSelections, wantMissing) {
 		t.Fatalf("authorityCloseSettled=%+v failure=%+v", authorityCloseSettled, authorityFailure)
 	}
 	transferCleanupErr := errors.New("cleanup failed")
@@ -273,7 +273,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			Outcome:                    transfer.DirectTreeOutcomePartial,
 			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-			MissingSelectionPaths:      []string{"missing-root"},
+			MissingSelections:          []transfer.MissingSelection{{Path: "missing-root"}},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 		OutputCleanupError: transferCleanupErr,
@@ -289,36 +289,36 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		transferCleanupSettled.Value.Recovery.Reason != RecoverySelectionMissing ||
 		!transferCleanupSettled.Value.Recovery.NeedsInspection() ||
 		transferCleanupSettled.Value.Recovery.RetryableAfterInspection() ||
-		!slices.Equal(transferCleanupSettled.Value.MissingSelectionPaths, []string{"missing-root"}) {
+		!slices.Equal(transferCleanupSettled.Value.MissingSelections, []transfer.MissingSelection{{Path: "missing-root"}}) {
 		t.Fatalf("transferCleanupSettled=%+v failure=%+v err=%v", transferCleanupSettled, transferFailure, err)
 	}
 
-	// Transfer settlement only exposes MissingSelectionPaths when discovery proves
+	// Transfer settlement only exposes MissingSelections when discovery proves
 	// absence, and keeps it when source drift coexists with proved absence.
 	for _, unproved := range []transfer.JobResult{
 		{
 			Outcome:                    transfer.DirectTreeOutcomePaused,
 			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-			MissingSelectionPaths:      []string{"missing-root"},
+			MissingSelections:          []transfer.MissingSelection{{Path: "missing-root"}},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 		{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
 			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-			MissingSelectionPaths:      []string{"missing-root"},
+			MissingSelections:          []transfer.MissingSelection{{Path: "missing-root"}},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: false},
 		},
 		{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
 			SelectionResolutionFailure: spoofedMissingSelectionError{},
-			MissingSelectionPaths:      []string{"missing-root"},
+			MissingSelections:          []transfer.MissingSelection{{Path: "missing-root"}},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 	} {
 		settled, settleErr := Settle(SettlementInput{Result: unproved})
-		if settleErr != nil || settled.Value.MissingSelectionPaths != nil {
+		if settleErr != nil || settled.Value.MissingSelections != nil {
 			t.Fatalf("unproved missing selection leaked paths: settled=%+v err=%v", settled, settleErr)
 		}
 	}
@@ -332,12 +332,12 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			SourceDriftFault:           driftFault,
 			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-			MissingSelectionPaths:      []string{"missing-root"},
+			MissingSelections:          []transfer.MissingSelection{{Path: "missing-root"}},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 	})
 	if err != nil || driftWithMissing.Value.Recovery.Reason != RecoverySelectionMissing ||
-		!slices.Equal(driftWithMissing.Value.MissingSelectionPaths, []string{"missing-root"}) {
+		!slices.Equal(driftWithMissing.Value.MissingSelections, []transfer.MissingSelection{{Path: "missing-root"}}) {
 		t.Fatalf("driftWithMissing=%+v err=%v", driftWithMissing, err)
 	}
 

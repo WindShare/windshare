@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"slices"
 	"time"
 
@@ -85,16 +84,9 @@ type Result struct {
 	OutputAttention recovery.AttentionReason
 	Recovery        RecoveryOutcome
 	CleanupScope    CleanupScope
-	// MissingSelectionPaths is the authoritative consumer-facing list of
-	// unmatched --only catalog paths, populated whenever selection absence is
-	// proved (construction-time rejection with zero Transfer, or transfer-time
-	// complete discovery) and preserved orthogonally if later cleanup fails.
-	MissingSelectionPaths []string
-	// MissingSelectionOmissions maps each MissingSelectionPaths entry whose
-	// nearest listed ancestor directory omitted source children to that
-	// directory and its omitted count, because the sender may have skipped the
-	// target.
-	MissingSelectionOmissions map[string]transfer.SelectionOmission
+	// MissingSelections preserves proven absences across preparation, transfer
+	// and cleanup failures, even when no transfer job was created.
+	MissingSelections []transfer.MissingSelection
 	// ItemFailures is the bounded consumer-facing projection of unfinished files
 	// and directories computed once at settlement time from transfer evidence
 	// and authoritative task verdicts.
@@ -275,8 +267,7 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr erro
 	value := Result{Recovery: rec, CleanupScope: cleanup.scope()}
 	if selectionMissing {
 		if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](cause); ok && unmatched != nil {
-			value.MissingSelectionPaths = unmatched.MissingPaths()
-			value.MissingSelectionOmissions = unmatched.OmittingDirectories()
+			value.MissingSelections = unmatched.MissingSelections()
 		}
 	}
 	if attention, ok := errors.AsType[*output.AttentionError](cause); ok && attention != nil {
@@ -346,7 +337,13 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		FailureClass: class,
 		CleanupError: combinedCleanup,
 		CleanupClass: localCleanupClass(combinedCleanup),
-		Value:        Result{CleanupScope: cleanup.scope(), MissingSelectionPaths: settledMissingSelectionPaths(r), MissingSelectionOmissions: settledMissingSelectionOmissions(r), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
+		Value: Result{
+			CleanupScope:      cleanup.scope(),
+			MissingSelections: settledMissingSelections(r),
+			Transfer:          r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job,
+			Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted,
+			NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity,
+		},
 	}
 	if outcome == task.OutcomeSuccess {
 		result.Value.Recovery = RecoveryOutcome{Reason: RecoveryTransferCompleted}
@@ -585,18 +582,11 @@ func (input SettlementInput) nonRetirementDiagnosticCauses() error {
 		r.SelectionResolutionFailure, r.SourceDriftFailure)
 }
 
-func settledMissingSelectionPaths(r transfer.JobResult) []string {
+func settledMissingSelections(r transfer.JobResult) []transfer.MissingSelection {
 	if !r.ProvesMissingSelection() {
 		return nil
 	}
-	return slices.Clone(r.MissingSelectionPaths)
-}
-
-func settledMissingSelectionOmissions(r transfer.JobResult) map[string]transfer.SelectionOmission {
-	if !r.ProvesMissingSelection() {
-		return nil
-	}
-	return maps.Clone(r.MissingSelectionOmissions)
+	return slices.Clone(r.MissingSelections)
 }
 
 func completedDirectTreeResult(r transfer.JobResult) bool {

@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
+	"github.com/windshare/windshare/core/transfer/pathselection"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
@@ -264,9 +265,8 @@ type jobRun struct {
 	needsAttention                 bool
 	selectionResolutionFailure     error
 	selectionFailureReason         SelectionFailureReason
-	missingSelectionPaths          []string
-	missingSelectionOmissions      map[string]SelectionOmission
-	matchedPaths                   map[string]struct{}
+	pathResolution                 pathselection.Resolution
+	missingSelections              []MissingSelection
 	matchedDirectories             map[catalog.DirectoryID]struct{}
 	matchedFiles                   map[catalog.FileID]struct{}
 	unmatchedOpaqueTargets         int
@@ -281,11 +281,6 @@ type jobRun struct {
 	// exclusively behind DirectTreeSession and must never be merged into this ledger.
 	nodeLedger              nodeIdentityLedger
 	opaqueSelectionEvidence map[catalog.DirectoryID]opaqueSelectionEvidence
-	// pathAncestors and omittingDirectories record the existing entries on the
-	// way to path targets and the listed ones whose generation omitted children,
-	// so a proven missing target can name the folder where the sender skipped items.
-	pathAncestors       map[string]struct{}
-	omittingDirectories map[string]uint64
 }
 
 func newJobRun(job *TransferJob, callerCtx context.Context) (*jobRun, error) {
@@ -299,7 +294,6 @@ func newJobRun(job *TransferJob, callerCtx context.Context) (*jobRun, error) {
 	run := &jobRun{
 		job:                    job,
 		callerCtx:              callerCtx,
-		matchedPaths:           make(map[string]struct{}),
 		matchedDirectories:     make(map[catalog.DirectoryID]struct{}),
 		matchedFiles:           make(map[catalog.FileID]struct{}),
 		unmatchedOpaqueTargets: job.rules.selectedOpaqueTargetCount(),
@@ -307,7 +301,6 @@ func newJobRun(job *TransferJob, callerCtx context.Context) (*jobRun, error) {
 		replayCacheRemaining:   job.multiPageReplayCacheBytes,
 		nodeLedger:             ledger,
 	}
-	run.pathAncestors, run.omittingDirectories = make(map[string]struct{}), make(map[string]uint64)
 	if job.rules.requiresOpaqueSelectionSearch() {
 		run.opaqueSelectionEvidence = make(map[catalog.DirectoryID]opaqueSelectionEvidence)
 	}

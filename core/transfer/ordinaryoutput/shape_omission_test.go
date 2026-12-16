@@ -3,10 +3,11 @@ package ordinaryoutput
 import (
 	"context"
 	"errors"
-	"maps"
+	"slices"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/transfer/pathselection"
 )
 
 func TestResolveShapeUnmatchedPathsNameOmittingDirectory(t *testing.T) {
@@ -28,26 +29,24 @@ func TestResolveShapeUnmatchedPathsNameOmittingDirectory(t *testing.T) {
 			nested: {pages: []catalog.CatalogPage{shapePageWithOmissions(share, nested, nil, 3, 0)}},
 		}}
 	}
+	skipped := pathselection.DirectoryOmission{DirectoryPath: "photos", OmittedChildren: 2}
 	for _, test := range []struct {
 		name    string
 		targets []string
-		want    map[string]SelectionOmission
+		want    []pathselection.Missing
 	}{
-		{"absent beside omitted items", []string{"photos/link.jpg"}, map[string]SelectionOmission{"photos/link.jpg": {Directory: "photos", Count: 2}}},
-		{"below an absent child of an omitting directory", []string{"photos/linked/a.jpg"}, map[string]SelectionOmission{"photos/linked/a.jpg": {Directory: "photos", Count: 2}}},
-		{
-			"several targets below one absent child",
-			[]string{"photos/linked/a.jpg", "photos/linked/b.jpg"},
-			map[string]SelectionOmission{"photos/linked/a.jpg": {Directory: "photos", Count: 2}, "photos/linked/b.jpg": {Directory: "photos", Count: 2}},
-		},
-		{"absent in a completely listed directory", []string{"photos/nested/missing.jpg"}, nil},
-		{"below a regular file", []string{"photos/image.jpg/sub"}, nil},
-		{"absent selected root", []string{"missing"}, nil},
-		{
-			"only targets beside omitted items are named",
-			[]string{"missing", "photos/link.jpg", "photos/nested/missing.jpg"},
-			map[string]SelectionOmission{"photos/link.jpg": {Directory: "photos", Count: 2}},
-		},
+		{"absent beside omitted items", []string{"photos/link.jpg"}, []pathselection.Missing{{Path: "photos/link.jpg", PossibleOmission: skipped}}},
+		{"several targets below one absent child", []string{"photos/linked/b.jpg", "photos/linked/a.jpg", "photos/linked"}, []pathselection.Missing{
+			{Path: "photos/linked", PossibleOmission: skipped},
+			{Path: "photos/linked/a.jpg", PossibleOmission: skipped},
+			{Path: "photos/linked/b.jpg", PossibleOmission: skipped},
+		}},
+		{"mixed ancestors and a regular file", []string{"missing", "photos/link.jpg", "photos/nested/missing.jpg", "photos/image.jpg/sub"}, []pathselection.Missing{
+			{Path: "missing"},
+			{Path: "photos/image.jpg/sub"},
+			{Path: "photos/link.jpg", PossibleOmission: skipped},
+			{Path: "photos/nested/missing.jpg"},
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			decision, err := ResolveShape(
@@ -57,17 +56,13 @@ func TestResolveShapeUnmatchedPathsNameOmittingDirectory(t *testing.T) {
 			if decision.Valid() || !ok {
 				t.Fatalf("decision=%+v err=%v", decision, err)
 			}
-			got := unmatched.OmittingDirectories()
-			if !maps.Equal(got, test.want) || (test.want == nil) != (got == nil) {
-				t.Fatalf("OmittingDirectories() = %v, want %v", got, test.want)
+			got := unmatched.MissingSelections()
+			if !slices.Equal(got, test.want) {
+				t.Fatalf("got %+v, want %+v", got, test.want)
 			}
-			if got != nil {
-				for path := range got {
-					got[path] = SelectionOmission{Directory: "mutated"}
-				}
-				if !maps.Equal(unmatched.OmittingDirectories(), test.want) {
-					t.Fatalf("OmittingDirectories exposed internal map: %v", unmatched.OmittingDirectories())
-				}
+			got[0].PossibleOmission.DirectoryPath = "mutated"
+			if !slices.Equal(unmatched.MissingSelections(), test.want) {
+				t.Fatal("caller mutated the error evidence")
 			}
 		})
 	}
