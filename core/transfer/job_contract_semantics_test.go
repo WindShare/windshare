@@ -183,6 +183,7 @@ func TestTransferJobImmediateSettlementsPreserveOutcomeAndReleaseFailures(t *tes
 			revisions := &jobRevisionClient{}
 			run := immediateSettlementJobRun(binding.ShareInstance(), revisions)
 			err := run.handleImmediateSettlement(context.Background(), plan, opened, settlement)
+			run.drainRevisionReleases()
 			if err != nil {
 				t.Fatalf("immediate settlement error = %v", err)
 			}
@@ -212,7 +213,7 @@ func TestTransferJobImmediateSettlementsPreserveOutcomeAndReleaseFailures(t *tes
 		run := immediateSettlementJobRun(binding.ShareInstance(), revisions)
 		published := immediateDirectTreeSettlements(t, binding, checkpoint)["published"]
 		err := run.handleImmediateSettlement(context.Background(), plan, opened, published)
-		run.revisionReleases.wait()
+		run.drainRevisionReleases()
 		if err != nil || run.job.Progress().PublishedFiles != 1 || len(run.files) != 0 ||
 			len(run.revisionCleanupFailures) != 1 ||
 			run.revisionCleanupFailures[0].Fault != mustSessionFault(fault.ScopeSessionTerminal, fault.SessionProtocol) {
@@ -226,7 +227,7 @@ func TestTransferJobImmediateSettlementsPreserveOutcomeAndReleaseFailures(t *tes
 		run := immediateSettlementJobRun(binding.ShareInstance(), revisions)
 		collision := immediateDirectTreeSettlements(t, binding, checkpoint)["collision"]
 		err := run.handleImmediateSettlement(context.Background(), plan, opened, collision)
-		run.revisionReleases.wait()
+		run.drainRevisionReleases()
 		if err != nil || len(run.files) != 1 ||
 			!errors.Is(run.files[0].Cause, ErrOutputPublishBlocked) ||
 			len(run.revisionCleanupFailures) != 1 ||
@@ -243,6 +244,7 @@ func TestTransferJobImmediateSettlementsPreserveOutcomeAndReleaseFailures(t *tes
 			opened,
 			FileSettlement{kind: FilePaused, target: binding.Target()},
 		)
+		run.drainRevisionReleases()
 		if normalizedFault(err) != mustOutputFault(fault.ScopeOutputPause, fault.OutputContract) ||
 			normalizedFault(run.settlementFailure) != mustOutputFault(fault.ScopeOutputPause, fault.OutputContract) {
 			t.Fatalf("unknown immediate settlement error = %v, settlement failure = %v", err, run.settlementFailure)

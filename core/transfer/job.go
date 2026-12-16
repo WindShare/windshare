@@ -278,13 +278,18 @@ func NewOpenedRevision(handle RevisionHandle, descriptor content.FileRevisionDes
 	return OpenedRevision{Handle: handle, Descriptor: descriptor}, nil
 }
 
+// RevisionClient must support releasing distinct handles concurrently with
+// other releases, OpenRevision, and reads on other handles. TransferJob stops
+// using each handle before handing it back to the client.
 type RevisionClient interface {
 	OpenRevision(context.Context, catalog.FileID) (OpenedRevision, error)
-	// Release relinquishes local ownership even if remote cleanup cannot be confirmed.
+	// ReleaseRevision relinquishes local ownership even on a canceled context.
+	// Remote confirmation must respect the caller's cancellation and deadline.
 	ReleaseRevision(context.Context, RevisionHandle) error
 }
 
 type RangeReader interface {
+	// Reads may overlap ReleaseRevision on other handles.
 	// A direct RevisionReopenedError fences reads of the previous descriptor.
 	// Each handle remains bound to its opened descriptor until ReleaseRevision;
 	// readmission acquires a fresh handle through RevisionClient.OpenRevision.

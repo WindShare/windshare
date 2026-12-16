@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -12,7 +14,10 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
+	"github.com/windshare/windshare/core/transfer/revisionwait"
 )
 
 type deadlineRevisionClient struct{ *jobRevisionClient }
@@ -515,33 +520,36 @@ func multiFileJob(t *testing.T, output *jobOutput, revisions *jobRevisionClient,
 	return job, files
 }
 
-func TestAcceptedFileReleaseDoesNotDelayNextFile(t *testing.T) {
+func TestOneSlowReleaseDoesNotBlockHealthySiblings(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		output := newJobOutput(transferID[catalog.ShareInstance](95))
 		revisions := &jobRevisionClient{}
-		job, files := multiFileJob(t, output, revisions, 2)
+		const fileCount = maximumBackgroundRevisionReleases + 3
+		job, files := multiFileJob(t, output, revisions, fileCount)
 		job.settlementTimeout = time.Second
-		secondOpened := make(chan struct{})
+		lastOpened := make(chan struct{})
 		var openOnce sync.Once
 		revisions.openHook = func() {
 			revisions.mu.Lock()
 			opens := len(revisions.order)
 			revisions.mu.Unlock()
-			if opens == 2 {
-				openOnce.Do(func() { close(secondOpened) })
+			if opens == fileCount {
+				openOnce.Do(func() { close(lastOpened) })
 			}
 		}
 		lastReleaseErr := errors.New("sender did not confirm the last release")
 		job.revisions = blockingReleaseRevisionClient{
 			jobRevisionClient: revisions,
 			onRelease: func(releaseCtx context.Context, handle RevisionHandle) error {
-				if handle == revisions.opened[files[1]].Handle {
+				if handle == revisions.opened[files[fileCount-1]].Handle {
 					return lastReleaseErr
 				}
-				// A remote RELEASE_LEASE response for the first file must not
-				// gate opening the second one.
+				if handle != revisions.opened[files[0]].Handle {
+					return nil
+				}
+				// Later successes should keep freeing slots while the first RPC stalls.
 				select {
-				case <-secondOpened:
+				case <-lastOpened:
 					return nil
 				case <-releaseCtx.Done():
 					return releaseCtx.Err()
@@ -552,17 +560,17 @@ func TestAcceptedFileReleaseDoesNotDelayNextFile(t *testing.T) {
 		started := time.Now()
 		result := job.Run(context.Background())
 		if elapsed := time.Since(started); elapsed >= time.Second {
-			t.Fatalf("next file waited %v for the previous release", elapsed)
+			t.Fatalf("last file waited %v for the previous release", elapsed)
 		}
-		if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 2 || len(result.Files) != 0 {
+		if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != fileCount || len(result.Files) != 0 {
 			t.Fatalf("result=%+v", result)
 		}
-		if len(revisions.released) != 2 {
+		if len(revisions.released) != fileCount {
 			t.Fatalf("released=%v", revisions.released)
 		}
 		// Background releases are joined before the result, so a failed one is
 		// still reported for the file that owned it.
-		if len(result.RevisionCleanupFailures) != 1 || result.RevisionCleanupFailures[0].FileID != files[1] ||
+		if len(result.RevisionCleanupFailures) != 1 || result.RevisionCleanupFailures[0].FileID != files[fileCount-1] ||
 			!errors.Is(result.RevisionCleanupFailures[0].Cause, lastReleaseErr) {
 			t.Fatalf("cleanup failures=%+v", result.RevisionCleanupFailures)
 		}
@@ -642,4 +650,141 @@ func TestRevisionCleanupFailuresKeepFileOrder(t *testing.T) {
 			}
 		}
 	})
+}
+
+type singleSlotRevisions struct {
+	*jobRevisionClient
+	busy         *revisionwait.CapacitySignal
+	held         atomic.Bool
+	releaseDelay time.Duration
+}
+
+func (c *singleSlotRevisions) OpenRevision(ctx context.Context, file catalog.FileID) (OpenedRevision, error) {
+	if !c.held.CompareAndSwap(false, true) {
+		return OpenedRevision{}, c.busy
+	}
+	return c.jobRevisionClient.OpenRevision(ctx, file)
+}
+
+func (c *singleSlotRevisions) ReleaseRevision(ctx context.Context, handle RevisionHandle) error {
+	time.Sleep(c.releaseDelay)
+	c.held.Store(false)
+	return c.jobRevisionClient.ReleaseRevision(ctx, handle)
+}
+
+func TestSingleSlotSenderOnlyChargesOneCapacityWait(t *testing.T) {
+	const hint = content.DefaultCapacityRetryAfter
+	for _, delay := range []time.Duration{hint / 2, hint + hint/2} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const files = 8
+				client := &singleSlotRevisions{
+					jobRevisionClient: &jobRevisionClient{},
+					busy:              capacityJobSignal(t, hint), releaseDelay: delay,
+				}
+				job, _ := multiFileJob(t, newJobOutput(transferID[catalog.ShareInstance](98)), client.jobRevisionClient, files)
+				job.revisions = client
+				session := client.busy.ProtocolSession()
+				job.session = fixedJobSession(session)
+				wait, err := revisionwait.NewWaiter(revisionwait.Config{
+					WaitBudget: 2 * hint, WatchSession: revisionwait.WatchLifetime(session, context.Background()),
+					Jitter: func(time.Duration) (time.Duration, error) { return 0, nil },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				job.revisionWait = wait
+				result := job.Run(context.Background())
+				if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != files ||
+					len(client.released) != files || client.held.Load() {
+					t.Fatalf("published=%d released=%d cause=%v", result.SucceededFiles, len(client.released), result.TerminationCause)
+				}
+				if got := result.Progress.CapacityWait; got.Attempts != 1 || got.AccumulatedWait != max(delay, hint) {
+					t.Fatalf("capacity wait=%+v, want one retry after backoff and release", got)
+				}
+			})
+		})
+	}
+}
+
+func TestReleasePressureBelongsToOverlappingSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first := transferID[protocolsession.ProtocolSessionID](10)
+		next := transferID[protocolsession.ProtocolSessionID](11)
+		session := &changingJobSession{id: first}
+		const delay = 10 * time.Millisecond
+		run := immediateSettlementJobRun(transferID[catalog.ShareInstance](99), blockingReleaseRevisionClient{
+			jobRevisionClient: &jobRevisionClient{},
+			onRelease:         func(context.Context, RevisionHandle) error { time.Sleep(delay); return nil },
+		})
+		run.job.session = session
+		ctx := context.Background()
+		plan := plannedFile{file: transferID[catalog.FileID](12)}
+		signal := capacitySignalForSession(t, first, delay)
+		run.constrainRevisionReleases(plan, first, signal)
+		start := time.Now()
+		run.releaseAfterSettlement(ctx, plan, transferID[RevisionHandle](13))
+		if time.Since(start) != 0 {
+			t.Fatal("a denial without outstanding cleanup disabled overlap")
+		}
+		run.constrainRevisionReleases(plan, first, signal)
+		run.releaseAfterSettlement(ctx, plan, transferID[RevisionHandle](14))
+		if elapsed := time.Since(start); elapsed != 2*delay {
+			t.Fatalf("serial releases took %v", elapsed)
+		}
+		session.set(next)
+		start = time.Now()
+		run.releaseAfterSettlement(ctx, plan, transferID[RevisionHandle](15))
+		run.constrainRevisionReleases(plan, first, signal)
+		if time.Since(start) != 0 {
+			t.Fatal("replacement session inherited old release pressure")
+		}
+		run.drainRevisionReleases()
+	})
+}
+
+func TestCleanupBudgetPrefersEarlierReleasesAndUnfinishedItems(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first := transferID[RevisionHandle](1)
+		run := immediateSettlementJobRun(transferID[catalog.ShareInstance](100), blockingReleaseRevisionClient{
+			jobRevisionClient: &jobRevisionClient{},
+			onRelease: func(_ context.Context, h RevisionHandle) error {
+				if h == first {
+					time.Sleep(time.Millisecond)
+				}
+				return errors.New("unconfirmed")
+			},
+		})
+		for range MaximumRetainedJobFailures - 1 {
+			run.recordDirectoryFailure(DirectoryJobFailure{Path: "dir"})
+		}
+		for i, name := range []string{"a.bin", "b.bin"} {
+			path, err := ordinaryoutput.NewArtifactPath(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run.releaseAfterSettlement(context.Background(), plannedFile{artifactPath: path}, transferID[RevisionHandle](byte(i+1)))
+		}
+		run.drainRevisionReleases()
+		if len(run.revisionCleanupFailures) != 1 || run.revisionCleanupFailures[0].Path != "a.bin" || run.omittedRevisionCleanupFailures != 1 {
+			t.Fatalf("retained=%v omitted=%d", run.revisionCleanupFailures, run.omittedRevisionCleanupFailures)
+		}
+		run.recordFileFailure(FileJobFailure{Path: "unfinished"})
+		if len(run.files) != 1 || len(run.revisionCleanupFailures) != 0 || run.omittedRevisionCleanupFailures != 2 {
+			t.Fatalf("files=%v retained=%v omitted=%d", run.files, run.revisionCleanupFailures, run.omittedRevisionCleanupFailures)
+		}
+	})
+}
+
+func TestItemFailureReclaimsCleanupPathBytesFromTail(t *testing.T) {
+	run := &jobRun{}
+	for _, path := range []string{"a", "bb", "ccc"} {
+		run.recordRevisionCleanupFailure(RevisionCleanupFailure{Path: path})
+	}
+	run.recordDirectoryFailure(DirectoryJobFailure{Path: strings.Repeat("d", int(MaximumRetainedFailurePathBytes)-1)})
+	run.recordRevisionCleanupFailure(RevisionCleanupFailure{Path: "z"})
+	if len(run.directories) != 1 || len(run.revisionCleanupFailures) != 1 ||
+		run.revisionCleanupFailures[0].Path != "a" || run.omittedRevisionCleanupFailures != 3 {
+		t.Fatalf("retained=%v omitted=%d", run.revisionCleanupFailures, run.omittedRevisionCleanupFailures)
+	}
 }

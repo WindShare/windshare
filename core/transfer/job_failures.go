@@ -202,3 +202,44 @@ func mustOutputFault(scope fault.Scope, code fault.OutputCode) fault.Fault {
 	value, _ := fault.NewOutput(scope, code)
 	return value
 }
+
+// The shared retention limits protect the job even when every release fails.
+// Only item failures describe unfinished output. A later item can displace
+// cleanup diagnostics from the tail, preserving the earliest retained releases.
+// The caller holds failureMu.
+func (r *jobRun) reserveItemFailure(path string) bool {
+	items := len(r.files) + len(r.directories)
+	size := uint64(len(path))
+	if items >= MaximumRetainedJobFailures || size > MaximumRetainedFailurePathBytes-r.itemFailurePathBytes {
+		return false
+	}
+	r.itemFailurePathBytes += size
+	for items+len(r.revisionCleanupFailures) >= MaximumRetainedJobFailures ||
+		r.cleanupPathBytes > MaximumRetainedFailurePathBytes-r.itemFailurePathBytes {
+		last := len(r.revisionCleanupFailures) - 1
+		r.cleanupPathBytes -= uint64(len(r.revisionCleanupFailures[last].Path))
+		r.revisionCleanupFailures[last] = RevisionCleanupFailure{}
+		r.revisionCleanupFailures = r.revisionCleanupFailures[:last]
+		r.omitRevisionCleanupFailure()
+	}
+	return true
+}
+
+func (r *jobRun) recordRevisionCleanupFailure(failure RevisionCleanupFailure) {
+	r.failureMu.Lock()
+	defer r.failureMu.Unlock()
+	size := uint64(len(failure.Path))
+	if len(r.directories)+len(r.files)+len(r.revisionCleanupFailures) >= MaximumRetainedJobFailures ||
+		size > MaximumRetainedFailurePathBytes-r.itemFailurePathBytes-r.cleanupPathBytes {
+		r.omitRevisionCleanupFailure()
+		return
+	}
+	r.revisionCleanupFailures = append(r.revisionCleanupFailures, failure)
+	r.cleanupPathBytes += size
+}
+
+func (r *jobRun) omitRevisionCleanupFailure() {
+	if r.omittedRevisionCleanupFailures != ^uint64(0) {
+		r.omittedRevisionCleanupFailures++
+	}
+}

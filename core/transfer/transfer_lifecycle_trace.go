@@ -40,6 +40,8 @@ const (
 	TransferJobSettled
 	TransferDeliverySkipped
 	TransferFileRevisionReadmission
+	TransferRevisionReleaseSerialized
+	TransferRevisionReleasePipelined
 )
 
 // FileSelectionDecision records the authenticated rule that admitted a file
@@ -216,6 +218,10 @@ func (value TransferLifecycleStage) DiagnosticName() string {
 		return "file_first_write"
 	case TransferFileSettled:
 		return "file_settled"
+	case TransferRevisionReleaseSerialized:
+		return "revision_release_serialized"
+	case TransferRevisionReleasePipelined:
+		return "revision_release_pipelined"
 	case TransferRevisionCleanupSettled:
 		return "revision_cleanup_settled"
 	case TransferCapacityRetryScheduled:
@@ -283,9 +289,9 @@ func (v TransferLifecycleTrace) DiagnosticRecord() diag.Record {
 			"protocol_operation_id": diag.Uint(v.CapacityOperationID.Uint64()), "attempt": diag.Uint(v.CapacityAttempt),
 			"hint_ms": diag.Millis(v.CapacityHint), "jitter_ms": diag.Millis(v.CapacityJitter), "delay_ms": diag.Millis(v.CapacityDelay),
 			"accumulated_wait_ms": diag.Millis(v.CapacityAccumulated), "active_waiters": diag.Number(float64(v.CapacityActiveWaiters))})
-		if !v.CapacityOperationID.IsZero() {
-			c["protocol_operation_id"] = diag.Uint(v.CapacityOperationID.Uint64())
-		}
+	}
+	if !v.CapacityOperationID.IsZero() {
+		c["protocol_operation_id"] = diag.Uint(v.CapacityOperationID.Uint64())
 	}
 	if v.Stage == TransferFileRevisionReadmission {
 		revision := v.RevisionReadmission

@@ -90,8 +90,9 @@ func (r *jobRun) transferQueueWorker(
 	workerErr chan<- *fault.BoundaryError, done chan<- struct{},
 ) {
 	defer close(done)
-	// Accepted-file lease releases belong to this worker; join them before done.
-	defer r.revisionReleases.wait()
+	// The worker owns all outstanding releases. Publish done only after their
+	// diagnostics have been collected, including on discovery cancellation.
+	defer r.drainRevisionReleases()
 	for item := range queue {
 		if err := context.Cause(ctx); err != nil {
 			reportTransferWorkerFailure(workerErr, cancel, fault.FromCancellation(ctx, err))

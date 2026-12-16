@@ -254,7 +254,8 @@ type jobRun struct {
 	revisionCleanupFailures        []RevisionCleanupFailure
 	omittedRevisionCleanupFailures uint64
 	revisionReleases               revisionReleaseQueue
-	failurePathBytes               uint64
+	itemFailurePathBytes           uint64
+	cleanupPathBytes               uint64
 	omittedDirectories             uint64
 	omittedFiles                   uint64
 	sourceDrift                    sourceDriftAccounting
@@ -277,11 +278,6 @@ type jobRun struct {
 	catalogTraversalComplete       bool
 	rootGeneration                 catalog.DirectoryGeneration
 	replayCacheRemaining           uint64
-	// nextRevisionReleaseOrder numbers releases in worker order, and
-	// revisionCleanupOrders parallels revisionCleanupFailures so finish can
-	// restore file order after background releases settle out of order.
-	nextRevisionReleaseOrder uint64
-	revisionCleanupOrders    []uint64
 	// This sender-authenticity ledger covers every discovered catalog node,
 	// including nodes never admitted to output. Destination-mutation claims belong
 	// exclusively behind DirectTreeSession and must never be merged into this ledger.
@@ -486,7 +482,7 @@ func (r *jobRun) recordDirectoryFailure(failure DirectoryJobFailure) {
 	}
 	failure.Cause = fault.CauseOf(failure.Cause)
 	r.sourceDrift.recordDirectoryFailure(isStaleDirectoryDiscoveryFailure(failure))
-	if r.reserveFailurePath(failure.Path) {
+	if r.reserveItemFailure(failure.Path) {
 		r.directories = append(r.directories, failure)
 	} else if r.omittedDirectories != ^uint64(0) {
 		r.omittedDirectories++
@@ -515,24 +511,12 @@ func (r *jobRun) recordFileFailure(failure FileJobFailure) {
 	failure.Cause = fault.CauseOf(failure.Cause)
 	failure.SettlementFailure = fault.CauseOf(failure.SettlementFailure)
 	r.sourceDrift.recordFileFailure(isPureSourceChangedFileFailure(failure))
-	if r.reserveFailurePath(failure.Path) {
+	if r.reserveItemFailure(failure.Path) {
 		r.files = append(r.files, failure)
 	} else if r.omittedFiles != ^uint64(0) {
 		r.omittedFiles++
 	}
 	r.failureMu.Unlock()
-}
-
-func (r *jobRun) reserveFailurePath(path string) bool {
-	if len(r.directories)+len(r.files)+len(r.revisionCleanupFailures) >= MaximumRetainedJobFailures {
-		return false
-	}
-	pathBytes := uint64(len(path))
-	if pathBytes > MaximumRetainedFailurePathBytes-r.failurePathBytes {
-		return false
-	}
-	r.failurePathBytes += pathBytes
-	return true
 }
 
 func (r *jobRun) retainSourceDriftFailure(cause error) {
