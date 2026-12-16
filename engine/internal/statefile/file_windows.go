@@ -13,10 +13,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Windows antivirus minifilters and lock-free concurrent readers can briefly
-// hold a handle on either the freshly closed staging file or destination path,
-// causing MoveFileExW to fail with ACCESS_DENIED or SHARING_VIOLATION. Keep
-// total retry delay tightly bounded (315ms across 6 waits) because callers hold
+// Readers and antivirus filters can briefly hold a handle or lock on the
+// staging file or destination. Bound the delay to 315ms because callers hold
 // the statefile lock and permanent ACL errors also return ERROR_ACCESS_DENIED.
 var windowsReplaceBackoff = [...]time.Duration{
 	5 * time.Millisecond,
@@ -97,7 +95,9 @@ func replaceFileOnWindows(
 }
 
 func isTransientWindowsReplaceError(err error) bool {
-	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 
 func waitWindowsReplace(ctx context.Context, delay time.Duration) error {
