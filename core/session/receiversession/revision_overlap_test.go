@@ -254,9 +254,12 @@ func TestFolderTransferYieldsNextOpenToWaitingPreview(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				outcome, err := waiter.WaitForRelease(ctx, busy, release, nil)
+				outcome, err := waiter.WaitInteractive(ctx, busy, nil, nil)
 				if err != nil || outcome != revisionwait.WaitRetry || time.Since(start) != busy.RetryAfter() {
 					t.Fatalf("wait=%v err=%v elapsed=%v", outcome, err, time.Since(start))
+				}
+				if result := <-release; result != revisionwait.ReleaseConfirmed {
+					t.Fatalf("expected authenticated release, got %v", result)
 				}
 				preview, err := deps.OpenRevision(ctx, file)
 				if err != nil {

@@ -1,6 +1,7 @@
 package receive
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/revisionwait"
+	"github.com/windshare/windshare/engine/internal/preview"
 )
 
 func previewCapacitySignal(t *testing.T, owner byte, delay time.Duration) *revisionwait.CapacitySignal {
@@ -65,7 +67,7 @@ func TestPreviewCapacityRetryPreservesRevisionRecovery(t *testing.T) {
 		stream.Close()
 		elapsed := time.Since(start)
 		if err != nil || reader.opens != 3 || ready != 1 || len(reader.release) != 2 ||
-			elapsed < hint || elapsed > hint+revisionwait.DefaultAdditiveJitterLimit {
+			elapsed != hint {
 			t.Fatalf("err=%v opens=%d ready=%d releases=%v elapsed=%v", err, reader.opens, ready, reader.release, elapsed)
 		}
 		if record := <-stream.Records(); record.Correlation().Get("protocol_operation_id").Text() != "7" {
@@ -154,6 +156,8 @@ type waitingPreviewReader struct {
 	confirmation chan revisionwait.ReleaseOutcome
 	turn         context.Context
 	replace      <-chan time.Time
+	replaced     bool
+	sessionErr   error
 }
 
 func (r *waitingPreviewReader) PrioritizeRevisionRetry(ctx context.Context, _ protocolsession.ProtocolSessionID) <-chan revisionwait.ReleaseOutcome {
@@ -161,16 +165,24 @@ func (r *waitingPreviewReader) PrioritizeRevisionRetry(ctx context.Context, _ pr
 	return r.confirmation
 }
 
+func (r *waitingPreviewReader) ProtocolSessionID() protocolsession.ProtocolSessionID {
+	if r.replaced {
+		return protocolsession.ProtocolSessionID{2}
+	}
+	return r.fakePreviewReader.ProtocolSessionID()
+}
+
 func (r *waitingPreviewReader) WaitSessionChange(ctx context.Context, _ protocolsession.ProtocolSessionID) (protocolsession.ProtocolSessionID, error) {
 	select {
 	case <-ctx.Done():
 		return protocolsession.ProtocolSessionID{}, ctx.Err()
 	case <-r.replace:
-		return protocolsession.ProtocolSessionID{2}, nil
+		r.replaced = r.sessionErr == nil
+		return r.ProtocolSessionID(), r.sessionErr
 	}
 }
 
-func TestPreviewWaitsForHintAndReleaseWithinOneBudget(t *testing.T) {
+func TestPreviewProbesAtSenderHintEvenWithPendingRelease(t *testing.T) {
 	const hint = content.DefaultCapacityRetryAfter
 	const early, late = 100 * time.Millisecond, 600 * time.Millisecond
 	const nearBudget = previewCapacityBudget - time.Millisecond
@@ -178,12 +190,11 @@ func TestPreviewWaitsForHintAndReleaseWithinOneBudget(t *testing.T) {
 		name     string
 		hint, at time.Duration
 		result   revisionwait.ReleaseOutcome
-		want     time.Duration
 	}{
-		{"early confirmation", hint, early, revisionwait.ReleaseConfirmed, hint},
-		{"late confirmation", hint, late, revisionwait.ReleaseConfirmed, late},
-		{"no confirmation", hint, late, revisionwait.ReleaseUnconfirmed, late},
-		{"no room for jitter", nearBudget, early, revisionwait.ReleaseConfirmed, nearBudget},
+		{"early confirmation", hint, early, revisionwait.ReleaseConfirmed},
+		{"late confirmation", hint, late, revisionwait.ReleaseConfirmed},
+		{"no confirmation", hint, late, revisionwait.ReleaseUnconfirmed},
+		{"no room for jitter", nearBudget, early, revisionwait.ReleaseConfirmed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -196,8 +207,8 @@ func TestPreviewWaitsForHintAndReleaseWithinOneBudget(t *testing.T) {
 					if attempt == 1 {
 						return transfer.OpenedRevision{}, busy
 					}
-					if elapsed := time.Since(start); elapsed != tc.want || r.turn == nil || r.turn.Err() != nil {
-						t.Fatalf("retry after %v, want %v with priority", elapsed, tc.want)
+					if elapsed := time.Since(start); elapsed != tc.hint || r.turn == nil || r.turn.Err() != nil {
+						t.Fatalf("retry after %v, want %v with priority", elapsed, tc.hint)
 					}
 					// Neither a slow OPEN nor the preview body may hold the download gate indefinitely.
 					time.Sleep(previewCapacityBudget)
@@ -226,6 +237,8 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 		{"cancel", afterHint},
 		{"replace", afterHint},
 		{"timeout", previewCapacityBudget},
+		{"closed", afterHint},
+		{"unconfirmed", afterHint},
 		{"ready", afterHint},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -236,8 +249,11 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 				busy := previewCapacitySignal(t, 1, content.DefaultCapacityRetryAfter)
 				r := &waitingPreviewReader{fakePreviewReader: &fakePreviewReader{}, confirmation: make(chan revisionwait.ReleaseOutcome, 1)}
 				r.openFn = func(_ context.Context, attempt int, _ catalog.FileID) (transfer.OpenedRevision, error) {
-					if attempt == 1 {
+					if attempt <= 2 {
 						return transfer.OpenedRevision{}, busy
+					}
+					if tc.name == "replace" && r.turn.Err() == nil {
+						t.Fatal("old session still had priority on replacement OPEN")
 					}
 					return transfer.OpenedRevision{Handle: previewHandle(attempt), Descriptor: desc}, nil
 				}
@@ -248,6 +264,13 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 					wantErr = context.Canceled
 				case "replace":
 					r.replace = time.After(afterHint)
+				case "closed":
+					r.sessionErr = revisionwait.ErrSessionEnded
+					r.replace = time.After(afterHint)
+					wantErr = r.sessionErr
+				case "unconfirmed":
+					time.AfterFunc(afterHint, func() { r.confirmation <- revisionwait.ReleaseUnconfirmed })
+					wantErr = busy
 				case "ready":
 					time.AfterFunc(afterHint, func() { r.confirmation <- revisionwait.ReleaseConfirmed })
 				case "timeout":
@@ -261,10 +284,94 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 						}
 						return io.Discard, nil
 					})
-				if !errors.Is(err, wantErr) || time.Since(start) != tc.want || r.turn == nil || r.turn.Err() == nil || (wantErr != nil && r.opens != 1) {
+				wantOpens := 3
+				if wantErr != nil {
+					wantOpens = 2
+				}
+				if !errors.Is(err, wantErr) || time.Since(start) != tc.want || r.turn == nil || r.turn.Err() == nil || r.opens != wantOpens {
 					t.Fatalf("err=%v opens=%d elapsed=%v", err, r.opens, time.Since(start))
 				}
 			})
 		})
+	}
+}
+
+func TestPreviewExtraAttemptRequiresFreshReleaseAndLatestHint(t *testing.T) {
+	const hint = content.DefaultCapacityRetryAfter
+	const slowHint = 700 * time.Millisecond
+	const rpc = 100 * time.Millisecond
+	const late = 600 * time.Millisecond
+	const early = 100 * time.Millisecond
+	for _, tc := range []struct {
+		name                             string
+		confirmedAt, secondHint, latency time.Duration
+		opens                            int
+		elapsed                          time.Duration
+	}{
+		{"release after backoff", late, hint, 0, 3, late},
+		{"longer second hint", late, slowHint, 0, 3, hint + slowHint},
+		{"confirmation during first retry", hint + rpc/2, hint, rpc, 3, hint + rpc + hint},
+		{"confirmation already used", early, hint, 0, 2, hint},
+		{"no remaining time", late, previewCapacityBudget - hint, 0, 2, hint},
+		{"retry RPC consumed margin", late, previewCapacityBudget - hint - rpc/2, rpc, 2, hint + rpc},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first := previewCapacitySignal(t, 1, hint)
+				second, err := revisionwait.NewCapacitySignal(tc.secondHint, first.ProtocolSession(), 8)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := &waitingPreviewReader{fakePreviewReader: &fakePreviewReader{}, confirmation: make(chan revisionwait.ReleaseOutcome, 1)}
+				time.AfterFunc(tc.confirmedAt, func() { r.confirmation <- revisionwait.ReleaseConfirmed })
+				start := time.Now()
+				r.openFn = func(_ context.Context, attempt int, _ catalog.FileID) (transfer.OpenedRevision, error) {
+					if attempt == 1 {
+						return transfer.OpenedRevision{}, first
+					}
+					if r.turn == nil || r.turn.Err() != nil {
+						t.Fatal("retry lost priority")
+					}
+					if attempt == 2 {
+						if elapsed := time.Since(start); elapsed != hint {
+							t.Fatalf("initial retry at %v", elapsed)
+						}
+						time.Sleep(tc.latency)
+					}
+					return transfer.OpenedRevision{}, second
+				}
+				err = streamFilePreview(t.Context(), t.Context(), previewSource{reader: r},
+					FilePreviewRequest{FileID: catalog.FileID{1}, Mode: FilePreviewManual}, nil)
+				if err != second || r.opens != tc.opens || time.Since(start) != tc.elapsed || r.turn.Err() == nil {
+					t.Fatalf("err=%v opens=%d elapsed=%v", err, r.opens, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+func TestPreviewDoesNotRestartAfterPublishingHeaders(t *testing.T) {
+	const size = preview.HeaderWindowBytes + 1
+	desc := previewDescriptor(t, 1, 2, 10, size, 100, 0xaa)
+	busy := previewCapacitySignal(t, 1, content.DefaultCapacityRetryAfter)
+	header := make([]byte, preview.HeaderWindowBytes)
+	copy(header, append([]byte{0xff, 0xd8}, jpegSOF0Tail(64, 64)...))
+	var body bytes.Buffer
+	reader := &fakePreviewReader{
+		openFn: func(_ context.Context, attempt int, _ catalog.FileID) (transfer.OpenedRevision, error) {
+			return transfer.OpenedRevision{Handle: previewHandle(attempt), Descriptor: desc}, nil
+		},
+		readFn: func(ctx context.Context, _ int, _ transfer.RevisionHandle, _ content.FileRevisionDescriptor, span content.Range, sink transfer.RangeSink) error {
+			if span.Offset == 0 {
+				return sink.WriteRange(ctx, 0, header)
+			}
+			return busy
+		},
+	}
+	err := streamFilePreview(t.Context(), t.Context(), previewSource{reader: reader},
+		FilePreviewRequest{FileID: desc.FileID(), Mode: FilePreviewManual},
+		func(FilePreviewMeta) (io.Writer, error) { return &body, nil })
+	if err != busy || reader.opens != 1 || len(reader.release) != 1 || !bytes.Equal(body.Bytes(), header) {
+		t.Fatalf("err=%v opens=%d releases=%d bytes=%d", err, reader.opens, len(reader.release), body.Len())
 	}
 }

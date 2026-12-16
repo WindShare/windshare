@@ -22,7 +22,6 @@ const (
 	previewStreamChunkBytes uint64 = 1 << 20
 	previewReleaseTimeout          = 2 * time.Second
 	maxPreviewReopenRetries        = 1
-	previewCapacityBudget          = 2 * time.Second
 )
 
 type previewRevisionReader interface {
@@ -125,7 +124,7 @@ func streamFilePreview(
 	onReady func(FilePreviewMeta) (io.Writer, error),
 ) error {
 	var reopens int
-	var retriedCapacity bool
+	var capacityRecoveryUsed bool
 	before := source.reader.ProtocolSessionID()
 	opened, err := source.reader.OpenRevision(opCtx, request.FileID)
 	for {
@@ -143,10 +142,10 @@ func streamFilePreview(
 			return err
 		}
 		if signal, busy := revisionwait.MatchCapacitySignal(err); busy {
-			if retriedCapacity {
+			if capacityRecoveryUsed {
 				return err
 			}
-			retriedCapacity = true
+			capacityRecoveryUsed = true
 			opened, err = source.retryAfterCapacity(opCtx, request, before, signal)
 			continue
 		}
@@ -158,90 +157,6 @@ func streamFilePreview(
 		reopens++
 		before = source.reader.ProtocolSessionID()
 		opened, err = source.reader.OpenRevision(opCtx, request.FileID)
-	}
-}
-
-func (source previewSource) retryAfterCapacity(
-	ctx context.Context, request FilePreviewRequest, before protocolsession.ProtocolSessionID, signal *revisionwait.CapacitySignal,
-) (transfer.OpenedRevision, error) {
-	current := source.reader.ProtocolSessionID()
-	owner := signal.ProtocolSession()
-	if owner != before && owner != current {
-		return transfer.OpenedRevision{}, signal
-	}
-	trace := func(decision string) {
-		if !source.diagnostics.Enabled() {
-			return
-		}
-		source.diagnostics.Emit(diagnostics.New("receive_preview_capacity", diagnostics.Fields{
-			"file_id": diagnostics.Identity(request.FileID.Bytes()), "decision": diagnostics.Text(decision),
-			"hint_ms": diagnostics.Millis(signal.RetryAfter()),
-		}).Correlate(diagnostics.Fields{
-			"protocol_session_id":   diagnostics.Identity(owner[:]),
-			"protocol_operation_id": diagnostics.Uint(signal.ProtocolOperation().Uint64()),
-		}))
-	}
-	if request.Mode == FilePreviewAutoPhoto {
-		trace("defer")
-		return transfer.OpenedRevision{}, ErrPreviewAutoDeferred
-	}
-	if current != owner && !current.IsZero() {
-		trace("session_replaced")
-		return source.reader.OpenRevision(ctx, request.FileID)
-	}
-	// A manual action can tolerate a short wait for a sibling RELEASE. A long
-	// hint cannot fit this interactive budget and must never be shortened.
-	if signal.RetryAfter() >= previewCapacityBudget {
-		trace("budget_exceeded")
-		return transfer.OpenedRevision{}, signal
-	}
-	waiter, err := revisionwait.NewWaiter(revisionwait.Config{
-		WaitBudget: previewCapacityBudget, WatchSession: source.reader.WaitSessionChange,
-	})
-	if err != nil {
-		return transfer.OpenedRevision{}, err
-	}
-	// The turn must expire even if the retry RPC stalls. The OPEN itself and
-	// the response body retain the caller's lifetime, not the capacity budget.
-	turn, yield := context.WithTimeout(ctx, previewCapacityBudget)
-	defer yield()
-	release := source.reader.PrioritizeRevisionRetry(turn, owner)
-	if release != nil {
-		trace("wait_release")
-	} else {
-		trace("backoff")
-	}
-	outcome, err := waiter.WaitForRelease(ctx, signal, release, func(event revisionwait.Trace) {
-		switch event.Stage {
-		case revisionwait.TraceReleaseConfirmed:
-			trace("release_confirmed")
-		case revisionwait.TraceReleaseUnconfirmed:
-			trace("release_unconfirmed")
-		case revisionwait.TraceWaitCanceled:
-			trace("canceled")
-		case revisionwait.TraceSessionEnded:
-			trace("session_ended")
-		}
-	})
-	switch outcome {
-	case revisionwait.WaitRetry:
-		waiter.Stop(nil)
-		if source.reader.ProtocolSessionID() != owner {
-			yield()
-			trace("session_replaced")
-		}
-		opened, err := source.reader.OpenRevision(ctx, request.FileID)
-		if err == nil {
-			trace("retry_succeeded")
-		} else {
-			trace("retry_failed")
-		}
-		return opened, err
-	case revisionwait.WaitBudgetPaused:
-		trace("budget_exceeded")
-		return transfer.OpenedRevision{}, signal
-	default:
-		return transfer.OpenedRevision{}, err
 	}
 }
 
