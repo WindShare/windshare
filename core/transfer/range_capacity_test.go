@@ -17,13 +17,23 @@ import (
 )
 
 type changingJobSession struct {
-	mu sync.Mutex
-	id protocolsession.ProtocolSessionID
+	mu     sync.Mutex
+	id     protocolsession.ProtocolSessionID
+	owners map[RevisionHandle]protocolsession.ProtocolSessionID
 }
 
 func (s *changingJobSession) ProtocolSessionID() protocolsession.ProtocolSessionID {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.id
+}
+
+func (s *changingJobSession) RevisionSessionID(handle RevisionHandle) protocolsession.ProtocolSessionID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if owner, ok := s.owners[handle]; ok {
+		return owner
+	}
 	return s.id
 }
 

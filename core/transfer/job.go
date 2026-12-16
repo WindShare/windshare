@@ -300,15 +300,21 @@ type SessionIdentity interface {
 	ProtocolSessionID() protocolsession.ProtocolSessionID
 }
 
+// TransferSession distinguishes the current generation used for new requests
+// from the one that owns a handle after its last read.
+type TransferSession interface {
+	SessionIdentity
+	RevisionSessionID(RevisionHandle) protocolsession.ProtocolSessionID
+}
+
 type TransferJobConfig struct {
 	// ReceiveIntent and JobID are established before construction so a job can
 	// never open a materialization namespace before destination confirmation or
 	// change either stable operation identity or per-run trace identity.
 	ReceiveIntent ReceiveIntent
 	JobID         TransferJobID
-	// Session supplies the current authenticated generation for capacity authority
-	// and traces. Its lifetime may span replacements; standalone jobs leave it nil.
-	Session SessionIdentity
+	// Standalone jobs without an authenticated protocol session leave this nil.
+	Session TransferSession
 	// FileQueueCapacity bounds discovery-to-output buffering. A full queue
 	// deliberately blocks the catalog walk instead of buffering an unbounded
 	// whole-tree selection.
@@ -334,7 +340,7 @@ type TransferJob struct {
 	rules                     SelectionRules
 	intent                    ReceiveIntent
 	jobID                     TransferJobID
-	session                   SessionIdentity
+	session                   TransferSession
 	selectionSpec             SelectionSpec
 	catalog                   CatalogReader
 	revisions                 RevisionClient

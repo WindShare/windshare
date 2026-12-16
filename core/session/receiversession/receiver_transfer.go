@@ -52,6 +52,11 @@ func (runtime *Runtime) NewTransferJob(
 	})
 }
 
+// Each runtime owns exactly one authenticated generation.
+func (runtime *Runtime) RevisionSessionID(transfer.RevisionHandle) protocolsession.ProtocolSessionID {
+	return runtime.ProtocolSessionID()
+}
+
 func newReceiverRevisionWait(runtime *Runtime) (*revisionwait.Config, error) {
 	if runtime == nil || runtime.core == nil || runtime.Lifetime() == nil {
 		return nil, session.ErrRuntimeClosed

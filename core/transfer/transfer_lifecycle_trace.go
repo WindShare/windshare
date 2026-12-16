@@ -42,6 +42,7 @@ const (
 	TransferFileRevisionReadmission
 	TransferRevisionReleaseSerialized
 	TransferRevisionReleasePipelined
+	TransferRevisionReleaseBudgetGuard
 )
 
 // FileSelectionDecision records the authenticated rule that admitted a file
@@ -117,7 +118,7 @@ func (j *TransferJob) trace(event TransferLifecycleTrace) {
 	if event.TransferJobID.IsZero() {
 		event.TransferJobID = j.jobID
 	}
-	if event.ProtocolSessionID.IsZero() {
+	if event.ProtocolSessionID.IsZero() && event.Stage != TransferRevisionCleanupSettled {
 		event.ProtocolSessionID = j.protocolSessionID()
 	}
 	if event.ReceiveIntentDigest.IsZero() {
@@ -222,6 +223,8 @@ func (value TransferLifecycleStage) DiagnosticName() string {
 		return "revision_release_serialized"
 	case TransferRevisionReleasePipelined:
 		return "revision_release_pipelined"
+	case TransferRevisionReleaseBudgetGuard:
+		return "revision_release_budget_guard"
 	case TransferRevisionCleanupSettled:
 		return "revision_cleanup_settled"
 	case TransferCapacityRetryScheduled:

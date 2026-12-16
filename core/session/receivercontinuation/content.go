@@ -8,6 +8,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 
+	"github.com/windshare/windshare/core/session/protocolsession"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/fault"
@@ -42,6 +43,20 @@ func (s *Session) OpenRevision(ctx context.Context, file catalog.FileID) (transf
 			return transfer.OpenedRevision{}, err
 		}
 	}
+}
+
+// Discovery can replace the session while output commits. Only a successful
+// refresh of this handle can move its lease to the replacement generation.
+func (s *Session) RevisionSessionID(handle transfer.RevisionHandle) protocolsession.ProtocolSessionID {
+	s.mu.Lock()
+	binding := s.leases[handle]
+	s.mu.Unlock()
+	if binding == nil {
+		return protocolsession.ProtocolSessionID{}
+	}
+	binding.mu.Lock()
+	defer binding.mu.Unlock()
+	return binding.runtime.ProtocolSessionID()
 }
 
 func (s *Session) ReleaseRevision(ctx context.Context, lease transfer.RevisionHandle) error {

@@ -112,6 +112,24 @@ func newTestWaiter(
 	return waiter
 }
 
+func TestMaxBackoffRequiresRoomBeyondHintAndConfiguredJitter(t *testing.T) {
+	const jitterLimit = 73 * time.Millisecond
+	const fullDelay = MaximumRetryHint + jitterLimit
+	session := waitTestID[protocolsession.ProtocolSessionID](1)
+	for _, budget := range []time.Duration{fullDelay - 1, fullDelay, fullDelay + 1} {
+		waiter, err := NewWaiter(Config{
+			WaitBudget: budget, AdditiveJitterLimit: jitterLimit,
+			WatchSession: WatchLifetime(session, t.Context()),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := waiter.CanAffordMaxBackoff(); got != (budget > fullDelay) {
+			t.Fatalf("budget=%v max delay=%v can afford=%t", budget, fullDelay, got)
+		}
+	}
+}
+
 func TestWaiterUsesHintPlusBoundedJitterAndProjectsVisibilityThreshold(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
 	after, waits := instantAfter(clock)

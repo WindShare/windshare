@@ -17,10 +17,7 @@ import (
 func (r *jobRun) openSelectedRevision(ctx context.Context, plan plannedFile) (OpenedRevision, FailureStage, error) {
 	attempt := revisionOpenAttempt{run: r, plan: plan}
 	for {
-		beforeSession := r.job.protocolSessionID()
-		// Preserve evidence of overlap even when the release completes while
-		// OPEN is in flight or while honoring RetryAfter.
-		r.revisionReleases.collectReady(r.recordRevisionCleanupFailure)
+		beforeSession := r.prepareRevisionOpen(plan)
 		opened, rawOpenErr := r.job.revisions.OpenRevision(ctx, plan.file)
 		signal, capacityBusy := revisionwait.MatchCapacitySignal(rawOpenErr)
 		if capacityBusy {
@@ -232,11 +229,44 @@ func (q *revisionReleaseQueue) consume(result revisionReleaseResult, record func
 	}
 }
 
+func (q *revisionReleaseQueue) hasPending(session protocolsession.ProtocolSessionID) bool {
+	return slices.ContainsFunc(q.pending, func(p *pendingRevisionRelease) bool {
+		return p.session == session && p.failure == nil
+	})
+}
+
+func (r *jobRun) awaitSessionReleases(session protocolsession.ProtocolSessionID) {
+	q := &r.revisionReleases
+	for q.hasPending(session) {
+		q.consume(<-q.completed, r.recordRevisionCleanupFailure)
+	}
+}
+
 func (r *jobRun) drainRevisionReleases() {
 	q := &r.revisionReleases
 	for len(q.pending) > 0 {
 		q.consume(<-q.completed, r.recordRevisionCleanupFailure)
 	}
+}
+
+func (r *jobRun) prepareRevisionOpen(plan plannedFile) protocolsession.ProtocolSessionID {
+	// Collect only before OPEN so a release that finishes during the request
+	// or its RetryAfter still counts as overlapping that attempt.
+	q := &r.revisionReleases
+	q.collectReady(r.recordRevisionCleanupFailure)
+	session := r.job.protocolSessionID()
+	wait := r.job.revisionWait
+	if wait == nil || !q.hasPending(session) || wait.CanAffordMaxBackoff() {
+		return session
+	}
+	// Once the sender denies OPEN we must honor its hint, even if our own
+	// release freed the last slot. Avoid that race before spending the budget.
+	r.job.trace(TransferLifecycleTrace{
+		Stage: TransferRevisionReleaseBudgetGuard, ProtocolSessionID: session,
+		OutputSessionID: r.output.SessionID(), FileID: plan.file, FileSelection: plan.selectionDecision,
+	})
+	r.awaitSessionReleases(session)
+	return r.job.protocolSessionID()
 }
 
 // A retry after an overlapping OPEN may be competing with our own lease.
@@ -245,9 +275,7 @@ func (r *jobRun) drainRevisionReleases() {
 // budget rediscovering a one-slot limit.
 func (r *jobRun) constrainRevisionReleases(plan plannedFile, before protocolsession.ProtocolSessionID, signal *revisionwait.CapacitySignal) {
 	q := &r.revisionReleases
-	if !slices.ContainsFunc(q.pending, func(p *pendingRevisionRelease) bool {
-		return p.session == before && p.failure == nil
-	}) {
+	if !q.hasPending(before) {
 		return
 	}
 	sender := signal.ProtocolSession()
@@ -261,17 +289,24 @@ func (r *jobRun) constrainRevisionReleases(plan plannedFile, before protocolsess
 		OutputSessionID: r.output.SessionID(), FileID: plan.file,
 		CapacityOperationID: signal.ProtocolOperation(),
 	})
-	r.drainRevisionReleases()
+	r.awaitSessionReleases(before)
+}
+
+func (j *TransferJob) revisionSessionID(handle RevisionHandle) protocolsession.ProtocolSessionID {
+	if j.session == nil {
+		return protocolsession.ProtocolSessionID{}
+	}
+	return j.session.RevisionSessionID(handle)
 }
 
 // Only a validated output settlement allows the next OPEN to overlap cleanup.
 // Rejected attempts and readmission still give up their handle synchronously.
 func (r *jobRun) releaseAfterSettlement(ctx context.Context, plan plannedFile, handle RevisionHandle) {
 	q := &r.revisionReleases
-	session := r.job.protocolSessionID()
+	session := r.job.revisionSessionID(handle)
 	if !q.serialSession.IsZero() {
 		if session.IsZero() || q.serialSession == session {
-			r.releaseRevision(ctx, plan, handle)
+			r.releaseRevisionSync(ctx, plan, handle, session)
 			return
 		}
 		q.serialSession = protocolsession.ProtocolSessionID{}
@@ -286,7 +321,11 @@ func (r *jobRun) releaseAfterSettlement(ctx context.Context, plan plannedFile, h
 }
 
 func (r *jobRun) releaseRevision(ctx context.Context, plan plannedFile, handle RevisionHandle) {
-	if failure := r.executeRevisionRelease(ctx, plan, handle, r.job.protocolSessionID()); failure != nil {
+	r.releaseRevisionSync(ctx, plan, handle, r.job.revisionSessionID(handle))
+}
+
+func (r *jobRun) releaseRevisionSync(ctx context.Context, plan plannedFile, handle RevisionHandle, session protocolsession.ProtocolSessionID) {
+	if failure := r.executeRevisionRelease(ctx, plan, handle, session); failure != nil {
 		// Start urgent cleanup immediately, but never let its diagnostic jump
 		// ahead of an earlier file still awaiting confirmation.
 		r.drainRevisionReleases()

@@ -672,28 +672,34 @@ func (c *singleSlotRevisions) ReleaseRevision(ctx context.Context, handle Revisi
 	return c.jobRevisionClient.ReleaseRevision(ctx, handle)
 }
 
+func singleSlotJob(t *testing.T, files int, releaseDelay, budget time.Duration) (*TransferJob, *singleSlotRevisions) {
+	t.Helper()
+	client := &singleSlotRevisions{
+		jobRevisionClient: &jobRevisionClient{},
+		busy:              capacityJobSignal(t, content.DefaultCapacityRetryAfter), releaseDelay: releaseDelay,
+	}
+	job, _ := multiFileJob(t, newJobOutput(transferID[catalog.ShareInstance](98)), client.jobRevisionClient, files)
+	job.revisions = client
+	session := client.busy.ProtocolSession()
+	job.session = fixedJobSession(session)
+	wait, err := revisionwait.NewWaiter(revisionwait.Config{
+		WaitBudget: budget, WatchSession: revisionwait.WatchLifetime(session, t.Context()),
+		Jitter: func(time.Duration) (time.Duration, error) { return 0, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.revisionWait = wait
+	return job, client
+}
+
 func TestSingleSlotSenderOnlyChargesOneCapacityWait(t *testing.T) {
 	const hint = content.DefaultCapacityRetryAfter
 	for _, delay := range []time.Duration{hint / 2, hint + hint/2} {
 		t.Run(delay.String(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				const files = 8
-				client := &singleSlotRevisions{
-					jobRevisionClient: &jobRevisionClient{},
-					busy:              capacityJobSignal(t, hint), releaseDelay: delay,
-				}
-				job, _ := multiFileJob(t, newJobOutput(transferID[catalog.ShareInstance](98)), client.jobRevisionClient, files)
-				job.revisions = client
-				session := client.busy.ProtocolSession()
-				job.session = fixedJobSession(session)
-				wait, err := revisionwait.NewWaiter(revisionwait.Config{
-					WaitBudget: 2 * hint, WatchSession: revisionwait.WatchLifetime(session, context.Background()),
-					Jitter: func(time.Duration) (time.Duration, error) { return 0, nil },
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				job.revisionWait = wait
+				job, client := singleSlotJob(t, files, delay, revisionwait.DefaultWaitBudget)
 				result := job.Run(context.Background())
 				if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != files ||
 					len(client.released) != files || client.held.Load() {
@@ -701,6 +707,31 @@ func TestSingleSlotSenderOnlyChargesOneCapacityWait(t *testing.T) {
 				}
 				if got := result.Progress.CapacityWait; got.Attempts != 1 || got.AccumulatedWait != max(delay, hint) {
 					t.Fatalf("capacity wait=%+v, want one retry after backoff and release", got)
+				}
+			})
+		})
+	}
+}
+
+func TestSingleSlotSenderPreservesLastCapacityRetry(t *testing.T) {
+	const hint = content.DefaultCapacityRetryAfter
+	for _, budget := range []time.Duration{2 * hint, revisionwait.DefaultWaitBudget} {
+		t.Run(budget.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const files = 3
+				job, client := singleSlotJob(t, files, 20*time.Millisecond, budget)
+				// Another receiver leaves just one hint in the shared wait budget.
+				// Our own leases must not force a pause once the slot is available.
+				client.held.Store(true)
+				priorWait := budget - hint
+				time.AfterFunc(priorWait-hint/2, func() { client.held.Store(false) })
+				result := job.Run(t.Context())
+				if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != files ||
+					len(client.released) != files || client.held.Load() {
+					t.Fatalf("published=%d released=%d cause=%v", result.SucceededFiles, len(client.released), result.TerminationCause)
+				}
+				if got := result.Progress.CapacityWait; got.AccumulatedWait != priorWait || got.ActiveWaiters != 0 {
+					t.Fatalf("capacity wait=%+v, want only the initial %v", got, priorWait)
 				}
 			})
 		})
@@ -740,6 +771,65 @@ func TestReleasePressureBelongsToOverlappingSession(t *testing.T) {
 			t.Fatal("replacement session inherited old release pressure")
 		}
 		run.drainRevisionReleases()
+	})
+}
+
+func TestOldHandleCannotThrottleReplacementSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first := transferID[protocolsession.ProtocolSessionID](10)
+		next := transferID[protocolsession.ProtocolSessionID](11)
+		oldHandle := transferID[RevisionHandle](12)
+		newHandle := transferID[RevisionHandle](13)
+		const delay = 10 * time.Millisecond
+		run := immediateSettlementJobRun(transferID[catalog.ShareInstance](99), blockingReleaseRevisionClient{
+			jobRevisionClient: &jobRevisionClient{},
+			onRelease: func(_ context.Context, handle RevisionHandle) error {
+				if handle == oldHandle {
+					time.Sleep(5 * delay)
+				} else {
+					time.Sleep(delay)
+				}
+				return nil
+			},
+		})
+		// Discovery has reconnected between the final read and output commit.
+		run.job.session = &changingJobSession{
+			id: next, owners: map[RevisionHandle]protocolsession.ProtocolSessionID{oldHandle: first},
+		}
+		wait, err := revisionwait.NewWaiter(revisionwait.Config{
+			WaitBudget: delay, WatchSession: revisionwait.WatchLifetime(next, t.Context()),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		run.job.revisionWait = wait
+		stream := newTestDiagnosticsStream(t)
+		run.job.diagnostics = stream.Sink()
+		plan := plannedFile{file: transferID[catalog.FileID](14)}
+		signal := capacitySignalForSession(t, next, delay)
+		start := time.Now()
+		run.releaseAfterSettlement(t.Context(), plan, oldHandle)
+		before := run.prepareRevisionOpen(plan)
+		run.constrainRevisionReleases(plan, before, signal)
+		if time.Since(start) != 0 || !run.revisionReleases.serialSession.IsZero() {
+			t.Fatal("an old lease triggered serial cleanup on the replacement")
+		}
+		run.releaseAfterSettlement(t.Context(), plannedFile{file: transferID[catalog.FileID](15)}, newHandle)
+		run.constrainRevisionReleases(plan, next, signal)
+		if time.Since(start) != delay || run.revisionReleases.serialSession != next {
+			t.Fatal("replacement pressure must wait only for the replacement lease")
+		}
+		run.drainRevisionReleases()
+		for _, rec := range drainTestDiagnostics(stream) {
+			if rec.Payload().Get("stage").Text() == TransferRevisionCleanupSettled.DiagnosticName() &&
+				rec.Payload().Get("file_id").Text() == diagnostics.Identity(plan.file.Bytes()).Text() {
+				if got := rec.Correlation().Get("protocol_session_id").Text(); got != diagnostics.Identity(first[:]).Text() {
+					t.Fatalf("old lease attributed to %q", got)
+				}
+				return
+			}
+		}
+		t.Fatal("missing cleanup diagnostic for old lease")
 	})
 }
 
