@@ -211,11 +211,11 @@ func parseNetworkTargetArgs(cmd string, args []string) (networkOptions, error) {
 	var options networkOptions
 	label := cmd + " network"
 	flags := command.NewFlagSet(label)
-	flags.BoolVar(&options.jsonOutput, "json", false, "write the executable rule inspection as JSON")
+	flags.BoolVar(&options.jsonOutput, false, command.Option{Name: "json", Usage: "write the executable rule inspection as JSON"})
 	if cmd == "setup" {
-		flags.BoolVar(&options.skip, "skip", false, "save the preference to stop reminders")
-		flags.BoolVar(&options.remove, "remove", false, "remove only this executable's WindShare rules")
-		flags.BoolVar(&options.noninteractive, "non-interactive", false, "never request elevation")
+		flags.BoolVar(&options.skip, false, command.Option{Name: "skip", Usage: "save the preference to stop reminders"})
+		flags.BoolVar(&options.remove, false, command.Option{Name: "remove", Usage: "remove only this executable's WindShare rules"})
+		flags.BoolVar(&options.noninteractive, false, command.Option{Name: "non-interactive", Usage: "never request elevation"})
 	}
 	if err := command.ParseNoPositionals(flags, args); err != nil {
 		if errors.Is(err, command.ErrHelp) {

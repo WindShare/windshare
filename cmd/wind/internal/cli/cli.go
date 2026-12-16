@@ -6,7 +6,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -526,8 +525,7 @@ func (outcome requestParseOutcome) exitCode() int {
 }
 
 func (a *App) projectFlagParse(
-	name string,
-	fs *flag.FlagSet,
+	fs *command.FlagSet,
 	synopsis string,
 	err error,
 ) requestParseOutcome {
@@ -538,7 +536,7 @@ func (a *App) projectFlagParse(
 		command.WriteFlagHelp(a.stderrLines(), fs, synopsis)
 		return requestParseHelp
 	}
-	a.writeCompleteLine("%s: %v", name, err)
+	a.writeCompleteLine("%s: %v", fs.Name(), err)
 	if errors.Is(err, command.ErrInternal) {
 		return requestParseInternalFailure
 	}

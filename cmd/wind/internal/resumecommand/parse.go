@@ -18,7 +18,7 @@ func (flagRequestParser) ParseRoot(
 ) (resumeRootRequest, error) {
 	flags := command.NewFlagSet(action)
 	var rootPath resumeRootPathFlag
-	flags.Var(&rootPath, "o", "output directory (required)")
+	flags.Var(&rootPath, command.Option{Name: "o", Placeholder: "directory", Usage: "output directory (required)"})
 	if err := command.ParseNoPositionals(flags, args); err != nil {
 		return resumeRootRequest{}, err
 	}
@@ -35,9 +35,9 @@ func (flagRequestParser) ParseRoot(
 func (flagRequestParser) ParseDiscard(args []string) (resumeDiscardRequest, error) {
 	flags := command.NewFlagSet("resume discard")
 	var rootPath resumeRootPathFlag
-	flags.Var(&rootPath, "o", "output directory (required)")
+	flags.Var(&rootPath, command.Option{Name: "o", Placeholder: "directory", Usage: "output directory (required)"})
 	var item resumeItemNumberFlag
-	flags.Var(&item, "item", "one current inventory item number (required)")
+	flags.Var(&item, command.Option{Name: "item", Placeholder: "N", Usage: "one current inventory item number (required)"})
 	if err := command.ParseNoPositionals(flags, args); err != nil {
 		return resumeDiscardRequest{}, err
 	}

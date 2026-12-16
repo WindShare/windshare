@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"flag"
 	"io"
 	"log/slog"
 	"os"
@@ -234,9 +233,12 @@ func (err configParseError) Unwrap() error { return err.cause }
 func parseImport(args []string) (importRequest, error) {
 	var request importRequest
 	flags := command.NewFlagSet("config import")
-	flags.BoolVar(&request.verbose, "v", false, "emit structured import diagnostics")
-	flags.BoolVar(&request.verbose, "verbose", false, "emit structured import diagnostics")
-	flags.StringVar(&request.frontURL, "front-url", "", "save this frontend base URL for future shares")
+	flags.BoolVar(&request.verbose, false, command.Option{
+		Name: "verbose", Aliases: []string{"v"}, Usage: "emit structured import diagnostics",
+	})
+	flags.StringVar(&request.frontURL, "", command.Option{
+		Name: "front-url", Placeholder: "url", Usage: "save this frontend base URL for future shares",
+	})
 	paths, err := command.ParseInterleaved(flags, args)
 	if err != nil {
 		if errors.Is(err, command.ErrHelp) {
@@ -249,14 +251,10 @@ func parseImport(args []string) (importRequest, error) {
 	}
 	// Validate after flag parsing so --front-url preserves relayconfig.ErrFrontURL
 	// while omitting the flag stays valid.
-	var frontErr error
-	flags.Visit(func(option *flag.Flag) {
-		if option.Name == "front-url" {
-			frontErr = relayconfig.ValidateFrontURL(request.frontURL)
+	if flags.WasSet("front-url") {
+		if err := relayconfig.ValidateFrontURL(request.frontURL); err != nil {
+			return importRequest{}, configParseError{label: "config import", cause: err}
 		}
-	})
-	if frontErr != nil {
-		return importRequest{}, configParseError{label: "config import", cause: frontErr}
 	}
 	request.source = paths[0]
 	return request, nil

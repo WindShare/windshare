@@ -114,7 +114,7 @@ func parseAccountStatus(action string, rest []string, output command.LineOutput)
 	var req Request
 	req.action = action
 	flags := command.NewFlagSet("account " + action)
-	flags.BoolVar(&req.jsonOutput, "json", false, "write account status as JSON")
+	flags.BoolVar(&req.jsonOutput, false, command.Option{Name: "json", Usage: "write account status as JSON"})
 	if code, ok := projectAccountFlagParse(output, "account "+action, command.ParseNoPositionals(flags, rest)); !ok {
 		return Request{}, code, false
 	}
@@ -133,7 +133,7 @@ func parseAccountPasswordAction(action string, rest []string, output command.Lin
 	var req Request
 	req.action = action
 	flags := command.NewFlagSet("account " + action)
-	flags.BoolVar(&req.passwordStdin, "password-stdin", false, "read password from standard input")
+	flags.BoolVar(&req.passwordStdin, false, command.Option{Name: "password-stdin", Usage: "read password from standard input"})
 	positionals, err := command.ParseInterleaved(flags, rest)
 	if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
 		return Request{}, code, false

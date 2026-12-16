@@ -4,7 +4,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"strings"
 )
 
@@ -63,36 +62,27 @@ func RedactCommandToken(token string) string {
 	return RedactToken(token)
 }
 
-// NewFlagSet creates a FlagSet with a discard-only output sink because all wind
-// diagnostics flow through LineOutput and TerminalCanvas rather than raw stderr.
-func NewFlagSet(name string) *flag.FlagSet {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	fs.Usage = func() {}
-	return fs
-}
-
 // ParseInterleaved preserves standard flag per-option semantics while allowing
 // positional arguments and options to appear in any order.
-func ParseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
+func ParseInterleaved(fs *FlagSet, args []string) ([]string, error) {
 	return parseFlags(fs, args, true)
 }
 
 // ParseNoPositionals parses options with the same diagnostics as
 // ParseInterleaved, but rejects positional arguments immediately so trailing
 // tokens after an invalid positional or "--" cannot be reinterpreted as help.
-func ParseNoPositionals(fs *flag.FlagSet, args []string) error {
+func ParseNoPositionals(fs *FlagSet, args []string) error {
 	_, err := parseFlags(fs, args, false)
 	return err
 }
 
-func parseFlags(fs *flag.FlagSet, args []string, allowPositionals bool) ([]string, error) {
+func parseFlags(fs *FlagSet, args []string, allowPositionals bool) ([]string, error) {
 	if fs == nil {
 		return nil, ErrInternal
 	}
-	// Mark the FlagSet parsed so fs.Parsed() matches standard flag.Parse semantics
-	// even though individual options are applied through fs.Set.
-	if err := fs.Parse(nil); err != nil {
+	// Keep flag.FlagSet.Parsed accurate even though interleaving requires
+	// applying each occurrence with Set.
+	if err := fs.parser.Parse(nil); err != nil {
 		return nil, ErrInternal
 	}
 	var positionals []string
@@ -118,7 +108,7 @@ func parseFlags(fs *flag.FlagSet, args []string, allowPositionals bool) ([]strin
 			args = args[1:]
 			continue
 		}
-		consumed, err := parseFlagOccurrence(fs, args)
+		consumed, err := parseFlagOccurrence(fs.parser, args)
 		if err != nil {
 			return nil, err
 		}
@@ -214,19 +204,6 @@ func formatOptionValueError(option, value string, err error) error {
 		return err
 	}
 	return fmt.Errorf("invalid value %q for %s: %w", RedactToken(value), option, err)
-}
-
-// WriteFlagHelp renders only registration-time metadata. FlagDefaults uses
-// DefValue rather than the parsed Value, so help after a positional capability
-// cannot reflect that capability back to the terminal.
-func WriteFlagHelp(output LineOutput, fs *flag.FlagSet, synopsis string) {
-	var help strings.Builder
-	fmt.Fprintf(&help, "Usage: %s %s\n", Name, synopsis)
-	if defaults := FlagDefaults(fs); defaults != "" {
-		help.WriteString("\nOptions:\n")
-		help.WriteString(defaults)
-	}
-	WriteLines(output, help.String())
 }
 
 // RepeatedFlag collects repeatable string flags (for example, --only a --only b).

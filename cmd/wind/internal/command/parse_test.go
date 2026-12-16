@@ -1,9 +1,7 @@
 package command
 
 import (
-	"bytes"
 	"errors"
-	"flag"
 	"slices"
 	"strings"
 	"testing"
@@ -90,20 +88,23 @@ func TestRedactCommandTokenStripsAttachedFlagSecretsAndFragments(t *testing.T) {
 func TestParseInterleavedHandlesMixedPositionalsTerminatorAndErrors(t *testing.T) {
 	t.Run("interleaved options and positionals", func(t *testing.T) {
 		fs := NewFlagSet("example")
-		verbose := fs.Bool("v", false, "verbose")
-		target := fs.String("target", "", "target")
+		var verbose bool
+		fs.BoolVar(&verbose, false, Option{Name: "v"})
+		var target string
+		fs.StringVar(&target, "", Option{Name: "target", Placeholder: "path"})
 		positionals, err := ParseInterleaved(fs, []string{"first", "-v", "--target", "--", "second", "--", "-literal", "--help"})
-		if err != nil || !fs.Parsed() || !*verbose || *target != "--" || !slices.Equal(positionals, []string{"first", "second", "-literal", "--help"}) {
-			t.Fatalf("err=%v parsed=%v verbose=%v target=%q positionals=%q", err, fs.Parsed(), *verbose, *target, positionals)
+		if err != nil || !fs.parser.Parsed() || !verbose || target != "--" || !slices.Equal(positionals, []string{"first", "second", "-literal", "--help"}) {
+			t.Fatalf("err=%v parsed=%v verbose=%v target=%q positionals=%q", err, fs.parser.Parsed(), verbose, target, positionals)
 		}
 	})
 
 	t.Run("stdin dash stays positional", func(t *testing.T) {
 		fs := NewFlagSet("example")
-		verbose := fs.Bool("v", false, "verbose")
+		var verbose bool
+		fs.BoolVar(&verbose, false, Option{Name: "v"})
 		positionals, err := ParseInterleaved(fs, []string{"-", "-v"})
-		if err != nil || !*verbose || !slices.Equal(positionals, []string{"-"}) {
-			t.Fatalf("err=%v verbose=%v positionals=%q", err, *verbose, positionals)
+		if err != nil || !verbose || !slices.Equal(positionals, []string{"-"}) {
+			t.Fatalf("err=%v verbose=%v positionals=%q", err, verbose, positionals)
 		}
 	})
 
@@ -149,11 +150,11 @@ func TestParseInterleavedHandlesMixedPositionalsTerminatorAndErrors(t *testing.T
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
 				fs := NewFlagSet("example")
-				fs.Int("count", 0, "count")
-				fs.Int("c", 0, "short count")
-				fs.Bool("flag", false, "flag")
-				fs.Func("item", "item", func(string) error { return OptionError("--item must be positive") })
-				fs.Func("o", "output", func(string) error { return errors.New("read-only destination") })
+				fs.parser.Int("count", 0, "count")
+				fs.parser.Int("c", 0, "short count")
+				fs.BoolVar(new(bool), false, Option{Name: "flag"})
+				fs.Func(Option{Name: "item", Placeholder: "number"}, func(string) error { return OptionError("--item must be positive") })
+				fs.Func(Option{Name: "o", Placeholder: "path"}, func(string) error { return errors.New("read-only destination") })
 				_, err := ParseInterleaved(fs, tc.args)
 				if err == nil || ParseExitCode(err) != tc.wantExit || err.Error() != tc.wantErr {
 					t.Fatalf("err=%v exit=%v want=%q", err, ParseExitCode(err), tc.wantErr)
@@ -182,7 +183,7 @@ func TestParseNoPositionalsRejectsPositionalsBeforeTrailingHelp(t *testing.T) {
 		{[]string{"-o", "dir", "https://ws.example/id#secret"}, `unexpected positional argument "https://ws.example/id#<redacted>"`},
 	} {
 		fs := NewFlagSet("example")
-		fs.String("o", "", "output")
+		fs.StringVar(new(string), "", Option{Name: "o", Placeholder: "path"})
 		err := ParseNoPositionals(fs, tc.args)
 		if err == nil || ParseExitCode(err) != ExitUsage || err.Error() != tc.wantErr {
 			t.Fatalf("args=%q err=%v want=%q", tc.args, err, tc.wantErr)
@@ -191,50 +192,17 @@ func TestParseNoPositionalsRejectsPositionalsBeforeTrailingHelp(t *testing.T) {
 
 	for _, value := range []string{"--", "-h", "--help"} {
 		fs := NewFlagSet("example")
-		out := fs.String("o", "", "output")
-		if err := ParseNoPositionals(fs, []string{"-o", value, "--"}); err != nil || *out != value {
-			t.Fatalf("value=%q err=%v got=%q", value, err, *out)
+		var out string
+		fs.StringVar(&out, "", Option{Name: "o", Placeholder: "path"})
+		if err := ParseNoPositionals(fs, []string{"-o", value, "--"}); err != nil || out != value {
+			t.Fatalf("value=%q err=%v got=%q", value, err, out)
 		}
 	}
 
 	fs := NewFlagSet("example")
-	fs.String("o", "", "output")
+	fs.StringVar(new(string), "", Option{Name: "o", Placeholder: "path"})
 	if err := ParseNoPositionals(fs, []string{"-o", "dir", "--help"}); !errors.Is(err, ErrHelp) || ParseExitCode(err) != ExitOK {
 		t.Fatalf("err=%v exit=%v", err, ParseExitCode(err))
-	}
-}
-
-func TestFlagDefaultsAndHelpRenderRegistrationMetadataOnly(t *testing.T) {
-	const registeredValue = "registered-default"
-	const parsedValue = "parsed-value-CANARY"
-	var output bytes.Buffer
-	flags := flag.NewFlagSet("example", flag.ContinueOnError)
-	flags.SetOutput(&output)
-	flags.String("name", registeredValue, "label")
-	flags.Bool("v", false, "switch")
-	if err := flags.Set("name", parsedValue); err != nil {
-		t.Fatal(err)
-	}
-
-	defaults := FlagDefaults(flags)
-	if flags.Output() != &output || output.Len() != 0 {
-		t.Fatal("rendering defaults changed the parser's output authority")
-	}
-	if strings.ContainsAny(defaults, "\t") || strings.Contains(defaults, `\t`) {
-		t.Fatalf("unexpanded layout tabs: %q", defaults)
-	}
-	if !strings.Contains(defaults, registeredValue) || strings.Contains(defaults, parsedValue) {
-		t.Fatalf("defaults reflected parsed values instead of registration metadata: %q", defaults)
-	}
-
-	var lines recordedLines
-	WriteFlagHelp(&lines, flags, "example [options]")
-	if !strings.HasPrefix(lines.String(), "Usage: "+Name+" example [options]\n\nOptions:\n") ||
-		strings.Contains(lines.String(), parsedValue) {
-		t.Fatalf("unexpected help output: %q", lines.String())
-	}
-	if FlagDefaults(nil) != "" {
-		t.Fatal("nil FlagSet produced defaults")
 	}
 }
 

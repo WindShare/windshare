@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -120,19 +119,23 @@ type relaySetupCommand struct {
 	noBrowser bool
 }
 
-func newRelaySetupFlagSet(operation string) (*flag.FlagSet, *relaySetupCommand) {
+func newRelaySetupFlagSet(operation string) (*command.FlagSet, *relaySetupCommand) {
 	cmd := &relaySetupCommand{request: engine.RelaySetupRequest{Operation: relaysetup.AddProfile}}
 	if operation == "onboard" {
 		cmd.request.Operation = relaysetup.AuthorizeDevice
 	}
 	flags := command.NewFlagSet("relay " + operation)
 	if operation == "add" {
-		flags.BoolVar(&cmd.request.Anonymous, "anonymous", false, "use public guest access without pairing")
-		flags.StringVar(&cmd.request.AccessKey, "access-key", "", "save this relay access `key`")
+		flags.BoolVar(&cmd.request.Anonymous, false, command.Option{Name: "anonymous", Usage: "use public guest access without pairing"})
+		flags.StringVar(&cmd.request.AccessKey, "", command.Option{
+			Name: "access-key", Placeholder: "key", Usage: "save this relay access key",
+		})
 	}
 	hostname, _ := os.Hostname()
-	flags.BoolVar(&cmd.noBrowser, "no-browser", false, "display the approval URL without opening a browser")
-	flags.StringVar(&cmd.request.DeviceName, "name", relaysetup.DefaultDeviceName(hostname), "`device` name displayed for browser approval")
+	flags.BoolVar(&cmd.noBrowser, false, command.Option{Name: "no-browser", Usage: "display the approval URL without opening a browser"})
+	flags.StringVar(&cmd.request.DeviceName, relaysetup.DefaultDeviceName(hostname), command.Option{
+		Name: "name", Placeholder: "device", Usage: "device name displayed for browser approval",
+	})
 	return flags, cmd
 }
 
@@ -159,9 +162,9 @@ func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySe
 	return *cmd, requestParseReady
 }
 
-func (app *App) parseRelayURL(flags *flag.FlagSet, synopsis string, args []string) (string, requestParseOutcome) {
+func (app *App) parseRelayURL(flags *command.FlagSet, synopsis string, args []string) (string, requestParseOutcome) {
 	positionals, err := command.ParseInterleaved(flags, args)
-	if outcome := app.projectFlagParse(flags.Name(), flags, synopsis, err); outcome != requestParseReady {
+	if outcome := app.projectFlagParse(flags, synopsis, err); outcome != requestParseReady {
 		return "", outcome
 	}
 	if len(positionals) != 1 || positionals[0] == "" {

@@ -1,109 +1,86 @@
 package command
 
 import (
-	"flag"
+	"errors"
 	"strings"
 	"testing"
-	"time"
 )
 
-func TestFlagDefaultsSpellOptionsTheWayTheyAreTyped(t *testing.T) {
+func TestExplicitAliasesShareOneOptionAndParserValue(t *testing.T) {
 	flags := NewFlagSet("example")
-	flags.String("o", ".", "output `directory`")
-	flags.String("key", "", "separate `key` string")
-	flags.Bool("redownload", false, "start again")
-	flags.Func("relay", "use this relay `url`", func(string) error { return nil })
-	flags.Duration("wait-timeout", 10*time.Second, "maximum `duration` to wait")
+	var verbose bool
+	aliases := []string{"v", "diagnostics"}
+	flags.BoolVar(&verbose, false, Option{Name: "verbose", Aliases: aliases, Usage: "show milestones"})
+	aliases[0] = "changed"
+	// Sharing storage and usage does not make a separately declared switch an alias.
+	flags.BoolVar(&verbose, false, Option{Name: "other", Usage: "show milestones"})
 
-	want := "" +
-		"  --key <key>\n" +
-		"        separate key string\n" +
-		"  -o <directory>\n" +
-		"        output directory (default \".\")\n" +
-		"  --redownload\n" +
-		"        start again\n" +
-		"  --relay <url>\n" +
-		"        use this relay url\n" +
-		"  --wait-timeout <duration>\n" +
-		"        maximum duration to wait (default 10s)\n"
-	if got := FlagDefaults(flags); got != want {
-		t.Fatalf("FlagDefaults =\n%s\nwant\n%s", got, want)
+	if flags.WasSet("verbose") {
+		t.Fatal("registration marked an option as supplied")
+	}
+	for _, token := range []string{"-v", "--verbose", "--diagnostics", "-verbose"} {
+		verbose = false
+		if err := ParseNoPositionals(flags, []string{token}); err != nil || !verbose || !flags.WasSet("verbose") || flags.WasSet("other") {
+			t.Fatalf("%s: verbose=%t err=%v", token, verbose, err)
+		}
+	}
+	if err := ParseNoPositionals(flags, []string{"--verbose", "-v=false"}); err != nil || verbose {
+		t.Fatalf("last spelling must win: verbose=%t err=%v", verbose, err)
+	}
+	var lines recordedLines
+	WriteFlagHelp(&lines, flags, "example")
+	help := lines.String()
+	if !strings.Contains(help, "-v, --verbose, --diagnostics") || !strings.Contains(help, "--other") ||
+		strings.Count(help, "show milestones") != 2 {
+		t.Fatalf("help grouped independently registered options or split aliases: %q", help)
 	}
 }
 
-type sharedSelectionFlag struct{ target *string }
-
-func (f sharedSelectionFlag) String() string     { return "" }
-func (f sharedSelectionFlag) Set(v string) error { *f.target = v; return nil }
-
-func TestFlagDefaultsMergeOnlySpellingsOfOneDestination(t *testing.T) {
-	flags := NewFlagSet("example")
-	var verbose, quiet, json bool
-	var selection string
-	flags.BoolVar(&verbose, "v", false, "show diagnostic milestones")
-	flags.BoolVar(&verbose, "verbose", false, "show diagnostic milestones")
-	flags.BoolVar(&quiet, "q", false, "show diagnostic milestones")
-	flags.BoolVar(&json, "json", false, "write JSON")
-	// Distinct value structs can share a target yet mean different things,
-	// like --trace and --trace-dir; they must stay separate entries.
-	flags.Var(sharedSelectionFlag{target: &selection}, "trace", "exact `file`")
-	flags.Var(sharedSelectionFlag{target: &selection}, "trace-dir", "generated file in this `directory`")
-
-	got := FlagDefaults(flags)
-	for _, entry := range []string{"  -v, --verbose\n", "  -q\n", "  --json\n", "  --trace <file>\n", "  --trace-dir <directory>\n"} {
-		if strings.Count(got, entry) != 1 {
-			t.Fatalf("want exactly one %q entry in:\n%s", entry, got)
-		}
-	}
-	if strings.Contains(got, "  --verbose\n") || strings.Count(got, "show diagnostic milestones") != 2 {
-		t.Fatalf("alias spellings were not rendered as one option:\n%s", got)
-	}
+type observedValue struct {
+	text  string
+	reads int
 }
 
-func TestFlagDefaultsKeepDifferentlyDescribedSpellingsApart(t *testing.T) {
-	flags := NewFlagSet("example")
-	var quiet, dryRun bool
-	var mode string
-	flags.BoolVar(&quiet, "q", false, "print less")
-	flags.BoolVar(&quiet, "quiet", false, "print less output")
-	flags.StringVar(&mode, "m", "auto", "transfer `mode`")
-	flags.StringVar(&mode, "mode", "fast", "transfer `mode`")
-	// Registration order puts the long spelling first; help still leads with -n.
-	flags.BoolVar(&dryRun, "dry-run", false, "plan only")
-	flags.BoolVar(&dryRun, "n", false, "plan only")
-
-	got := FlagDefaults(flags)
-	for _, entry := range []string{
-		"  -q\n        print less\n",
-		"  --quiet\n        print less output\n",
-		"  -m <mode>\n        transfer mode (default \"auto\")\n",
-		"  --mode <mode>\n        transfer mode (default \"fast\")\n",
-		"  -n, --dry-run\n        plan only\n",
-	} {
-		if strings.Count(got, entry) != 1 {
-			t.Fatalf("want exactly one %q entry in:\n%s", entry, got)
-		}
-	}
+func (v *observedValue) String() string {
+	v.reads++
+	return v.text
 }
 
-func TestFlagDefaultsShowOnlyMeaningfulDefaults(t *testing.T) {
-	flags := flag.NewFlagSet("example", flag.ContinueOnError)
-	flags.String("empty", "", "no default")
-	flags.String("mode", "auto", "policy")
-	flags.Bool("on", true, "enabled")
-	flags.Bool("off", false, "disabled")
-	flags.Int("zero", 0, "count")
-	flags.Uint64("limit", 3, "count")
+func (v *observedValue) Get() any { return v.String() }
 
-	got := FlagDefaults(flags)
-	for _, want := range []string{"policy (default \"auto\")\n", "enabled (default true)\n", "count (default 3)\n"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("missing %q in:\n%s", want, got)
+func (v *observedValue) Set(s string) error {
+	v.text = s
+	return nil
+}
+
+func TestHelpUsesRegistrationMetadataAfterParsing(t *testing.T) {
+	flags := NewFlagSet("example")
+	mode := &observedValue{text: "auto"}
+	flags.Var(mode, Option{Name: "mode", Placeholder: "policy"})
+	flags.StringVar(new(string), ".", Option{Name: "o", Placeholder: "directory"})
+	flags.StringVar(new(string), "", Option{Name: "key", Placeholder: "key-string"})
+	flags.BoolVar(new(bool), false, Option{Name: "quiet"})
+	flags.BoolVar(new(bool), true, Option{Name: "save"})
+	flags.Func(Option{Name: "relay", Placeholder: "url", Usage: "one\ttwo\nthree"}, func(string) error { return nil })
+
+	reads := mode.reads
+	var before, after recordedLines
+	WriteFlagHelp(&before, flags, "example")
+	_, err := ParseInterleaved(flags, []string{"link", "--mode", "custom", "-o", "dest", "--key", "secret", "--help"})
+	if !errors.Is(err, ErrHelp) || mode.text != "custom" {
+		t.Fatalf("mode=%q err=%v", mode.text, err)
+	}
+	WriteFlagHelp(&after, flags, "example")
+	if mode.reads != reads || after.String() != before.String() {
+		t.Fatalf("help read live values or changed after parsing: %q -> %q", before.String(), after.String())
+	}
+	help := after.String()
+	for _, token := range []string{"--mode <policy>", "-o <directory>", "--key <key-string>", "--relay <url>", "auto", `"."`, "true"} {
+		if !strings.Contains(help, token) {
+			t.Errorf("missing %q in %q", token, help)
 		}
 	}
-	for _, unwanted := range []string{"no default (default", "disabled (default", "count (default 0)"} {
-		if strings.Contains(got, unwanted) {
-			t.Fatalf("zero default %q rendered in:\n%s", unwanted, got)
-		}
+	if strings.ContainsAny(help, "\t") || strings.Contains(help, "false") || strings.Contains(help, `""`) {
+		t.Errorf("unexpected tab or zero default in %q", help)
 	}
 }

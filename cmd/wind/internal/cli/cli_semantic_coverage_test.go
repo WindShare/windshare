@@ -9,6 +9,7 @@ import (
 	"math"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -135,11 +136,13 @@ func TestTopLevelHelpStaysAlignedWithSubcommandSynopsesAndFlags(t *testing.T) {
 		}
 	}
 
-	// Verify every flag registered on flag-based commands is surfaced in top-level help.
+	// Match complete synopsis tokens so --verbose cannot stand in for -v.
+	topTokens := strings.Fields(strings.NewReplacer("[", " ", "]", " ", "|", " ").Replace(topLevel))
 	for _, args := range [][]string{
 		{"share", "--help"},
 		{"s", "--help"},
 		{"get", "--help"},
+		{"resume", "retry", "--help"},
 		{"relay", "add", "--help"},
 		{"relay", "onboard", "--help"},
 	} {
@@ -153,17 +156,22 @@ func TestTopLevelHelpStaysAlignedWithSubcommandSynopsesAndFlags(t *testing.T) {
 		}
 		flagCount := 0
 		for line := range strings.SplitSeq(optionsSection, "\n") {
-			entry, isFlagLine := strings.CutPrefix(line, "  -")
-			if !isFlagLine {
-				continue
-			}
-			// Entries list every spelling of one option, then its placeholder:
-			// "-v, --verbose" or "--only <path>".
-			spellings, _, _ := strings.Cut("-"+entry, " <")
-			for spelling := range strings.SplitSeq(spellings, ", ") {
+			fields := strings.Fields(line)
+			for _, field := range fields {
+				if !strings.HasPrefix(field, "-") {
+					break
+				}
 				flagCount++
-				if !strings.Contains(topLevel, spelling) {
-					t.Fatalf("top-level help is missing flag %q registered by %v", spelling, args)
+				name := strings.TrimSuffix(field, ",")
+				index := slices.Index(topTokens, name)
+				if index < 0 {
+					t.Fatalf("top-level help is missing %q registered by %v", name, args)
+				}
+				if index+1 == len(topTokens) {
+					continue
+				}
+				if want := topTokens[index+1]; strings.HasPrefix(want, "<") && !slices.Contains(fields, want) {
+					t.Fatalf("%v: %q should take %s", args, name, want)
 				}
 			}
 		}
