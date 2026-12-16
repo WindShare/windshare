@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -481,5 +482,126 @@ func TestDiscoveryFailureReleasesActiveRevisionWithLiveCallerContext(t *testing.
 				t.Fatalf("result=%+v released=%v", result, revisions.released)
 			}
 		})
+	})
+}
+
+// multiFileJob shares count files of one chunk each directly under the root.
+func multiFileJob(t *testing.T, output *jobOutput, revisions *jobRevisionClient, count int) (*TransferJob, []catalog.FileID) {
+	t.Helper()
+	share := output.share
+	root := transferID[catalog.DirectoryID](131)
+	size := uint64(catalog.MinChunkSize)
+	revisions.opened = make(map[catalog.FileID]OpenedRevision)
+	revisions.failures = make(map[catalog.FileID]error)
+	files := make([]catalog.FileID, 0, count)
+	entries := make([]catalog.Entry, 0, count)
+	for index := range count {
+		file := transferID[catalog.FileID](byte(140 + index))
+		files = append(files, file)
+		entries = append(entries, jobEntry(t, file, fmt.Sprintf("file-%d.bin", index), size))
+		descriptor := jobDescriptor(t, share, file, byte(160+index), size)
+		revisions.opened[file], _ = NewOpenedRevision(transferID[RevisionHandle](byte(180+index)), descriptor)
+	}
+	snapshot := jobSnapshot(t, share, root, 132, entries...)
+	rules, _ := NewSelectionRules(true, nil)
+	job, err := newTestTransferJob(t, testTransferJobConfig{
+		ShareInstance: share, SyntheticRoot: root, Rules: rules,
+		Catalog:   failingCatalog{snapshots: map[catalog.DirectoryID]catalog.DirectorySnapshot{root: snapshot}, failures: make(map[catalog.DirectoryID]error)},
+		Revisions: revisions, Blocks: scriptedRangeReader{}, Materializer: output,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return job, files
+}
+
+func TestAcceptedFileReleaseDoesNotDelayNextFile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		output := newJobOutput(transferID[catalog.ShareInstance](95))
+		revisions := &jobRevisionClient{}
+		job, files := multiFileJob(t, output, revisions, 2)
+		job.settlementTimeout = time.Second
+		secondOpened := make(chan struct{})
+		var openOnce sync.Once
+		revisions.openHook = func() {
+			revisions.mu.Lock()
+			opens := len(revisions.order)
+			revisions.mu.Unlock()
+			if opens == 2 {
+				openOnce.Do(func() { close(secondOpened) })
+			}
+		}
+		lastReleaseErr := errors.New("sender did not confirm the last release")
+		job.revisions = blockingReleaseRevisionClient{
+			jobRevisionClient: revisions,
+			onRelease: func(releaseCtx context.Context, handle RevisionHandle) error {
+				if handle == revisions.opened[files[1]].Handle {
+					return lastReleaseErr
+				}
+				// A remote RELEASE_LEASE response for the first file must not
+				// gate opening the second one.
+				select {
+				case <-secondOpened:
+					return nil
+				case <-releaseCtx.Done():
+					return releaseCtx.Err()
+				}
+			},
+		}
+
+		started := time.Now()
+		result := job.Run(context.Background())
+		if elapsed := time.Since(started); elapsed >= time.Second {
+			t.Fatalf("next file waited %v for the previous release", elapsed)
+		}
+		if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 2 || len(result.Files) != 0 {
+			t.Fatalf("result=%+v", result)
+		}
+		if len(revisions.released) != 2 {
+			t.Fatalf("released=%v", revisions.released)
+		}
+		// Background releases are joined before the result, so a failed one is
+		// still reported for the file that owned it.
+		if len(result.RevisionCleanupFailures) != 1 || result.RevisionCleanupFailures[0].FileID != files[1] ||
+			!errors.Is(result.RevisionCleanupFailures[0].Cause, lastReleaseErr) {
+			t.Fatalf("cleanup failures=%+v", result.RevisionCleanupFailures)
+		}
+	})
+}
+
+func TestAcceptedFileReleasesStayBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		output := newJobOutput(transferID[catalog.ShareInstance](96))
+		revisions := &jobRevisionClient{}
+		const fileCount = maximumBackgroundRevisionReleases + 3
+		job, _ := multiFileJob(t, output, revisions, fileCount)
+		job.settlementTimeout = time.Second
+		var mu sync.Mutex
+		pending, peak := 0, 0
+		job.revisions = blockingReleaseRevisionClient{
+			jobRevisionClient: revisions,
+			onRelease: func(releaseCtx context.Context, _ RevisionHandle) error {
+				mu.Lock()
+				pending++
+				peak = max(peak, pending)
+				mu.Unlock()
+				<-releaseCtx.Done()
+				mu.Lock()
+				pending--
+				mu.Unlock()
+				return releaseCtx.Err()
+			},
+		}
+
+		result := job.Run(context.Background())
+		if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != fileCount {
+			t.Fatalf("result=%+v", result)
+		}
+		if peak != maximumBackgroundRevisionReleases {
+			t.Fatalf("peak pending releases=%d, want %d", peak, maximumBackgroundRevisionReleases)
+		}
+		if len(revisions.released) != fileCount || len(result.RevisionCleanupFailures) != fileCount {
+			t.Fatalf("released=%d cleanup failures=%d", len(revisions.released), len(result.RevisionCleanupFailures))
+		}
 	})
 }

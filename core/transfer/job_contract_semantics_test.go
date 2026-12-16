@@ -212,6 +212,7 @@ func TestTransferJobImmediateSettlementsPreserveOutcomeAndReleaseFailures(t *tes
 		run := immediateSettlementJobRun(binding.ShareInstance(), revisions)
 		published := immediateDirectTreeSettlements(t, binding, checkpoint)["published"]
 		err := run.handleImmediateSettlement(context.Background(), plan, opened, published)
+		run.revisionReleases.wait()
 		if err != nil || run.job.Progress().PublishedFiles != 1 || len(run.files) != 0 ||
 			len(run.revisionCleanupFailures) != 1 ||
 			run.revisionCleanupFailures[0].Fault != mustSessionFault(fault.ScopeSessionTerminal, fault.SessionProtocol) {
@@ -225,6 +226,7 @@ func TestTransferJobImmediateSettlementsPreserveOutcomeAndReleaseFailures(t *tes
 		run := immediateSettlementJobRun(binding.ShareInstance(), revisions)
 		collision := immediateDirectTreeSettlements(t, binding, checkpoint)["collision"]
 		err := run.handleImmediateSettlement(context.Background(), plan, opened, collision)
+		run.revisionReleases.wait()
 		if err != nil || len(run.files) != 1 ||
 			!errors.Is(run.files[0].Cause, ErrOutputPublishBlocked) ||
 			len(run.revisionCleanupFailures) != 1 ||

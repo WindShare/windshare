@@ -3,6 +3,7 @@ package transfer
 import (
 	"context"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/windshare/windshare/core/transfer/fault"
@@ -144,7 +145,7 @@ func (r *jobRun) commitTransferredFile(
 		return r.rejectCommitSettlement(ctx, plan, opened, settlement)
 	}
 	r.traceFileSettlement(plan, settlement, nil)
-	r.releaseRevision(ctx, plan, opened.Handle)
+	r.releaseAcceptedRevision(ctx, plan, opened.Handle)
 	switch settlement.Kind() {
 	case FilePublished:
 	case FileCollision:
@@ -205,6 +206,41 @@ func (r *jobRun) releaseRevision(ctx context.Context, plan plannedFile, lease Re
 		r.failureMu.Unlock()
 	}
 	r.traceFileLifecycle(TransferRevisionCleanupSettled, plan, err)
+}
+
+// maximumBackgroundRevisionReleases bounds accepted-file lease releases still
+// awaiting their RELEASE_LEASE response while the worker opens the next file. It
+// stays well below the sender's per-session active lease limit.
+const maximumBackgroundRevisionReleases = 4
+
+// revisionReleaseQueue runs remote cleanup for accepted files behind the next
+// file instead of spending one response round trip per file before it starts.
+// The zero value is ready to use.
+type revisionReleaseQueue struct {
+	once  sync.Once
+	slots chan struct{}
+	group sync.WaitGroup
+}
+
+func (q *revisionReleaseQueue) start(release func()) {
+	q.once.Do(func() { q.slots = make(chan struct{}, maximumBackgroundRevisionReleases) })
+	q.slots <- struct{}{}
+	q.group.Go(func() {
+		defer func() { <-q.slots }()
+		release()
+	})
+}
+
+// wait joins every started release so cleanup failures and lifecycle traces are
+// complete before the job snapshots its result.
+func (q *revisionReleaseQueue) wait() { q.group.Wait() }
+
+// releaseAcceptedRevision releases the lease of a file whose output settlement
+// was already accepted. Remote cleanup cannot retract that settlement, so it
+// need not delay the next file; releaseRevision still bounds the RPC and
+// records its failure, and the transfer worker joins it before finishing.
+func (r *jobRun) releaseAcceptedRevision(ctx context.Context, plan plannedFile, lease RevisionHandle) {
+	r.revisionReleases.start(func() { r.releaseRevision(ctx, plan, lease) })
 }
 
 func (r *jobRun) finish(ctx context.Context) JobResult {

@@ -253,6 +253,7 @@ type jobRun struct {
 	files                          []FileJobFailure
 	revisionCleanupFailures        []RevisionCleanupFailure
 	omittedRevisionCleanupFailures uint64
+	revisionReleases               revisionReleaseQueue
 	failurePathBytes               uint64
 	omittedDirectories             uint64
 	omittedFiles                   uint64
