@@ -97,15 +97,27 @@ const fn primary_text(failure: AccountIssue, page: AccountPage) -> Text {
     }
 }
 
+// Only verification attempts are bound to the code the user saw. A registration
+// lookup can reopen the same challenge without sending another email.
+const fn code_entry_text(attempt: Option<Attempt>) -> Text {
+    match attempt {
+        Some(
+            Attempt::NotSubmitted(Action::Verify | Action::ConfirmProfileEmail)
+            | Attempt::Rejected(Action::Verify | Action::ConfirmProfileEmail),
+        ) => Text::AccountDeliveryChanged,
+        Some(Attempt::Rejected(Action::Resume)) => Text::AccountDeliveryAvailable,
+        _ => Text::AccountMultipleCodes,
+    }
+}
+
 pub(super) fn issue_message(
     issue: AccountIssue,
     page: AccountPage,
+    attempt: Option<Attempt>,
     recovery: Option<Recovery>,
     retry_local: Option<&str>,
     locale: Language,
 ) -> String {
-    // A replacement may arrive before submission or while the authority rejects
-    // the old code. Only a live delivery lets the editor offer the latest email.
     let code_available = matches!(
         recovery,
         Some(Recovery::EnterEmailCode | Recovery::UseSessionCode)
@@ -123,7 +135,7 @@ pub(super) fn issue_message(
         Code::AccountSetupChanged | Code::EmailCodeRejected
             if code_available && matches!(page, AccountPage::Email(_, EmailStep::Code)) =>
         {
-            Text::AccountDeliveryChanged
+            code_entry_text(attempt)
         }
         _ => primary_text(issue, page),
     };
@@ -206,6 +218,7 @@ pub(super) fn failure_message(
             issue_message(
                 receipt.issue,
                 page,
+                receipt.attempt,
                 receipt.recovery,
                 receipt.retry_local.as_deref(),
                 locale,
