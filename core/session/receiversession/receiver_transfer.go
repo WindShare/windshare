@@ -57,11 +57,11 @@ func (runtime *Runtime) RevisionSessionID(transfer.RevisionHandle) protocolsessi
 	return runtime.ProtocolSessionID()
 }
 
-func (runtime *Runtime) TryBackgroundRelease(owner protocolsession.ProtocolSessionID) func() {
+func (runtime *Runtime) TryReserveReleaseOverlap(owner protocolsession.ProtocolSessionID) func() {
 	if owner.IsZero() || owner != runtime.ProtocolSessionID() {
 		return nil
 	}
-	return runtime.revisions.tryBackgroundRelease()
+	return runtime.revisions.tryReserveReleaseOverlap()
 }
 
 func newReceiverRevisionWait(runtime *Runtime) (*revisionwait.Config, error) {

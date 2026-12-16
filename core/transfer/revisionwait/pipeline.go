@@ -105,7 +105,7 @@ type overlapMode uint8
 const (
 	normal overlapMode = iota
 	cooling
-	recovered
+	probeUsed
 	pinned
 )
 
@@ -124,7 +124,7 @@ func (q *Pipeline[T]) Constrain(before, current protocolsession.ProtocolSessionI
 		return false
 	}
 	mode := cooling
-	if signal.RetryAfter() > maxRecoveryProbeHint || (q.policy.session == sender && q.policy.mode == recovered) {
+	if signal.RetryAfter() > maxRecoveryProbeHint || (q.policy.session == sender && q.policy.mode == probeUsed) {
 		mode = pinned
 	}
 	q.policy = overlapPolicy{session: sender, mode: mode}
@@ -152,7 +152,7 @@ func (q *Pipeline[T]) NextRelease(session protocolsession.ProtocolSessionID) Rel
 	if session != p.session {
 		prior := p.mode
 		*p = overlapPolicy{}
-		if prior == recovered {
+		if prior == probeUsed {
 			return Background
 		}
 		return ResumeBackground
@@ -165,7 +165,8 @@ func (q *Pipeline[T]) NextRelease(session protocolsession.ProtocolSessionID) Rel
 			p.serialFiles++
 			return Inline
 		}
-		p.mode = recovered
+		// Resuming overlap spends the probe even if the session denies the reservation.
+		p.mode = probeUsed
 		return ResumeBackground
 	default:
 		return Background

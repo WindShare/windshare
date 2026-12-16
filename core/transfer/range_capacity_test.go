@@ -37,7 +37,9 @@ func (s *changingJobSession) RevisionSessionID(handle RevisionHandle) protocolse
 	return s.id
 }
 
-func (*changingJobSession) TryBackgroundRelease(protocolsession.ProtocolSessionID) func() {
+func (*changingJobSession) WaitForDownloadOpen(context.Context) error { return nil }
+
+func (*changingJobSession) TryReserveReleaseOverlap(protocolsession.ProtocolSessionID) func() {
 	return func() {}
 }
 

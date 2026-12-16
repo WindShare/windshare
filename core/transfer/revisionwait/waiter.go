@@ -117,6 +117,8 @@ const (
 	TraceBudgetPaused
 	TraceWaitCanceled
 	TraceSessionEnded
+	TraceReleaseConfirmed
+	TraceReleaseUnconfirmed
 )
 
 type Trace struct {
@@ -280,9 +282,44 @@ func (w *Waiter) snapshotLocked(now time.Time) Snapshot {
 	}
 }
 
+// ReleaseOutcome describes the evidence available for a single interactive
+// retry. A failed cleanup ends waiting only when no other release can confirm.
+type ReleaseOutcome uint8
+
+const (
+	ReleaseConfirmed ReleaseOutcome = iota + 1
+	ReleaseUnconfirmed
+)
+
 func (w *Waiter) Wait(
 	ctx context.Context,
 	signal *CapacitySignal,
+	observe func(Snapshot),
+	trace func(Trace),
+) (WaitOutcome, error) {
+	return w.wait(ctx, signal, retryPolicy{jitter: true}, observe, trace)
+}
+
+// WaitForRelease honors the sender's minimum and an optional concurrent release
+// within the same budget. A single user action needs no randomized group backoff.
+func (w *Waiter) WaitForRelease(
+	ctx context.Context,
+	signal *CapacitySignal,
+	release <-chan ReleaseOutcome,
+	trace func(Trace),
+) (WaitOutcome, error) {
+	return w.wait(ctx, signal, retryPolicy{release: release}, nil, trace)
+}
+
+type retryPolicy struct {
+	jitter  bool
+	release <-chan ReleaseOutcome
+}
+
+func (w *Waiter) wait(
+	ctx context.Context,
+	signal *CapacitySignal,
+	policy retryPolicy,
 	observe func(Snapshot),
 	trace func(Trace),
 ) (WaitOutcome, error) {
@@ -312,10 +349,14 @@ func (w *Waiter) Wait(
 	if remaining <= 0 {
 		return w.finish(TraceBudgetPaused, ErrWaitBudgetExhausted, WaitBudgetPaused, observe, trace)
 	}
-	jitter, err := w.jitter(w.jitterLimit)
-	if err != nil || jitter < 0 || jitter > w.jitterLimit {
-		w.Stop(observe)
-		return 0, errors.Join(ErrJitterSource, err)
+	var jitter time.Duration
+	if policy.jitter {
+		var err error
+		jitter, err = w.jitter(w.jitterLimit)
+		if err != nil || jitter < 0 || jitter > w.jitterLimit {
+			w.Stop(observe)
+			return 0, errors.Join(ErrJitterSource, err)
+		}
 	}
 	delay := saturatingDurationAdd(signal.RetryAfter(), jitter)
 	waitFor := min(delay, remaining)
@@ -334,75 +375,97 @@ func (w *Waiter) Wait(
 	if waitFor <= 0 {
 		return w.finish(TraceBudgetPaused, ErrWaitBudgetExhausted, WaitBudgetPaused, observe, trace)
 	}
-	return w.sleep(ctx, signal, waitFor, budgetBound, observe, trace)
+	return w.sleep(ctx, signal, waitFor, budgetBound, policy.release, observe, trace)
 }
 
+type wakeReason uint8
+
+const (
+	timerElapsed wakeReason = iota
+	releaseSettled
+	sessionChanged
+	waitCanceled
+	timerInvalid
+)
+
+// One watch spans both phases. A replacement supersedes the old sender's
+// delay and release, while cancellation must join the watch before returning.
 func (w *Waiter) sleep(
 	ctx context.Context,
 	signal *CapacitySignal,
 	delay time.Duration,
 	budgetBound bool,
+	release <-chan ReleaseOutcome,
 	observe func(Snapshot),
 	trace func(Trace),
 ) (WaitOutcome, error) {
-	timerC, stopTimer := w.after(delay)
-	if timerC == nil {
-		w.Stop(observe)
-		return 0, ErrTimerContract
-	}
 	watchCtx, cancelWatch := context.WithCancel(ctx)
-	type watchResult struct {
-		next protocolsession.ProtocolSessionID
-		err  error
-	}
-	watchDone := make(chan watchResult, 1)
+	var next protocolsession.ProtocolSessionID
+	var sessionErr error
+	changed := make(chan struct{})
 	go func() {
-		next, err := w.watchSession(watchCtx, signal.ProtocolSession())
-		watchDone <- watchResult{next: next, err: err}
+		defer close(changed)
+		next, sessionErr = w.watchSession(watchCtx, signal.ProtocolSession())
 	}()
 
+	reason := w.await(ctx, changed, delay, nil, trace)
+	if reason == timerElapsed && !budgetBound && release != nil {
+		// Confirmation during backoff is already buffered. A later one can
+		// consume only the unspent part of the same wall-clock budget.
+		remaining := w.budget - w.Snapshot().AccumulatedWait
+		if remaining > 0 {
+			reason = w.await(ctx, changed, remaining, release, trace)
+		}
+		budgetBound = true
+	}
+	cancelWatch()
+	<-changed
+	if cause := context.Cause(ctx); cause != nil {
+		return w.finish(TraceWaitCanceled, cause, WaitCanceled, observe, trace)
+	}
+	switch reason {
+	case timerInvalid:
+		w.Stop(observe)
+		return 0, ErrTimerContract
+	case sessionChanged:
+		if sessionErr != nil || next.IsZero() || next == signal.ProtocolSession() {
+			if sessionErr == nil {
+				sessionErr = ErrSessionEnded
+			}
+			return w.finish(TraceSessionEnded, sessionErr, WaitSessionEnded, observe, trace)
+		}
+	}
+	snap := w.Snapshot()
+	callObserve(observe, snap)
+	if reason != sessionChanged && ((reason == timerElapsed && budgetBound) || snap.AccumulatedWait >= w.budget) {
+		return w.finish(TraceBudgetPaused, ErrWaitBudgetExhausted, WaitBudgetPaused, observe, trace)
+	}
+	w.traceLast(TraceRetryReady, nil, snap, trace)
+	return WaitRetry, nil
+}
+
+func (w *Waiter) await(ctx context.Context, changed <-chan struct{}, delay time.Duration, release <-chan ReleaseOutcome, trace func(Trace)) wakeReason {
+	timer, stop := w.after(delay)
+	if timer == nil {
+		return timerInvalid
+	}
+	if stop != nil {
+		defer stop()
+	}
 	select {
 	case <-ctx.Done():
-		if stopTimer != nil {
-			stopTimer()
+		return waitCanceled
+	case <-changed:
+		return sessionChanged
+	case <-timer:
+		return timerElapsed
+	case result := <-release:
+		stage := TraceReleaseUnconfirmed
+		if result == ReleaseConfirmed {
+			stage = TraceReleaseConfirmed
 		}
-		cancelWatch()
-		<-watchDone
-		return w.finish(TraceWaitCanceled, context.Cause(ctx), WaitCanceled, observe, trace)
-	case watched := <-watchDone:
-		if stopTimer != nil {
-			stopTimer()
-		}
-		cancelWatch()
-		if cause := context.Cause(ctx); cause != nil {
-			return w.finish(TraceWaitCanceled, cause, WaitCanceled, observe, trace)
-		}
-		if watched.err == nil && !watched.next.IsZero() && watched.next != signal.ProtocolSession() {
-			// Authenticated session replacement wakes the waiter immediately while
-			// preserving accumulated wall-clock budget across generations.
-			snap := w.Snapshot()
-			callObserve(observe, snap)
-			w.traceLast(TraceRetryReady, nil, snap, trace)
-			return WaitRetry, nil
-		}
-		cause := watched.err
-		if cause == nil {
-			cause = ErrSessionEnded
-		}
-		return w.finish(TraceSessionEnded, cause, WaitSessionEnded, observe, trace)
-	case <-timerC:
-		cancelWatch()
-		<-watchDone
-		if cause := context.Cause(ctx); cause != nil {
-			return w.finish(TraceWaitCanceled, cause, WaitCanceled, observe, trace)
-		}
-		snap := w.Snapshot()
-		callObserve(observe, snap)
-		if budgetBound || snap.AccumulatedWait >= w.budget {
-			return w.finish(TraceBudgetPaused, ErrWaitBudgetExhausted, WaitBudgetPaused, observe, trace)
-		}
-		w.traceLast(TraceRetryReady, nil, snap, trace)
-		return WaitRetry, nil
+		w.traceLast(stage, nil, w.Snapshot(), trace)
+		return releaseSettled
 	}
 }
 

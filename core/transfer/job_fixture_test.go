@@ -801,7 +801,9 @@ func (s fixedJobSession) RevisionSessionID(RevisionHandle) protocolsession.Proto
 	return s.ProtocolSessionID()
 }
 
-func (fixedJobSession) TryBackgroundRelease(protocolsession.ProtocolSessionID) func() {
+func (fixedJobSession) WaitForDownloadOpen(context.Context) error { return nil }
+
+func (fixedJobSession) TryReserveReleaseOverlap(protocolsession.ProtocolSessionID) func() {
 	return func() {}
 }
 

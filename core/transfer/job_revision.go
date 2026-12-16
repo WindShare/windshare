@@ -16,7 +16,11 @@ import (
 func (r *jobRun) openSelectedRevision(ctx context.Context, plan plannedFile) (OpenedRevision, FailureStage, error) {
 	attempt := revisionOpenAttempt{run: r, plan: plan}
 	for {
-		beforeSession := r.prepareRevisionOpen(ctx, plan)
+		beforeSession, err := r.prepareRevisionOpen(ctx, plan)
+		if err != nil {
+			attempt.finishWait(ctx, err)
+			return OpenedRevision{}, FailureRevisionOpen, fault.FromCancellation(ctx, err)
+		}
 		opened, rawOpenErr := r.job.revisions.OpenRevision(ctx, plan.file)
 		signal, capacityBusy := revisionwait.MatchCapacitySignal(rawOpenErr)
 		if capacityBusy {
@@ -162,24 +166,30 @@ func (r *jobRun) admitOpenedRevision(
 	return opened, 0, nil
 }
 
-func (r *jobRun) prepareRevisionOpen(ctx context.Context, plan plannedFile) protocolsession.ProtocolSessionID {
-	// Collect only before OPEN so a release that finishes during the request
-	// or its RetryAfter still counts as overlapping that attempt.
+func (r *jobRun) prepareRevisionOpen(ctx context.Context, plan plannedFile) (protocolsession.ProtocolSessionID, error) {
 	q := &r.revisionReleases
-	q.CollectReady(r.recordRevisionCleanupFailure)
 	session := r.job.protocolSessionID()
-	wait := r.job.revisionWait
-	if wait == nil || !q.HasPending(session) || wait.CanAffordMaxBackoff(ctx) {
-		return session
+	if wait := r.job.revisionWait; wait != nil && q.HasPending(session) && !wait.CanAffordMaxBackoff(ctx) {
+		// Once the sender denies OPEN we must honor its hint, even if our own
+		// release freed the last slot. Avoid that race before spending the budget.
+		q.CollectReady(r.recordRevisionCleanupFailure)
+		if q.HasPending(session) {
+			r.job.trace(TransferLifecycleTrace{
+				Stage: TransferRevisionReleaseBudgetGuard, ProtocolSessionID: session,
+				OutputSessionID: r.output.SessionID(), FileID: plan.file, FileSelection: plan.selectionDecision,
+			})
+			q.AwaitSession(session, r.recordRevisionCleanupFailure)
+		}
 	}
-	// Once the sender denies OPEN we must honor its hint, even if our own
-	// release freed the last slot. Avoid that race before spending the budget.
-	r.job.trace(TransferLifecycleTrace{
-		Stage: TransferRevisionReleaseBudgetGuard, ProtocolSessionID: session,
-		OutputSessionID: r.output.SessionID(), FileID: plan.file, FileSelection: plan.selectionDecision,
-	})
-	q.AwaitSession(session, r.recordRevisionCleanupFailure)
-	return r.job.protocolSessionID()
+	if r.job.session != nil {
+		if err := r.job.session.WaitForDownloadOpen(ctx); err != nil {
+			return protocolsession.ProtocolSessionID{}, err
+		}
+	}
+	// Cleanup finished while yielding did not overlap this OPEN. Count only
+	// releases still pending here, including ones that finish during RetryAfter.
+	q.CollectReady(r.recordRevisionCleanupFailure)
+	return r.job.protocolSessionID(), nil
 }
 
 func (r *jobRun) constrainRevisionReleases(plan plannedFile, before protocolsession.ProtocolSessionID, signal *revisionwait.CapacitySignal) {
@@ -218,7 +228,7 @@ func (r *jobRun) releaseAfterSettlement(ctx context.Context, plan plannedFile, h
 	}
 	var returnSlot func()
 	if r.job.session != nil {
-		returnSlot = r.job.session.TryBackgroundRelease(session)
+		returnSlot = r.job.session.TryReserveReleaseOverlap(session)
 		if returnSlot == nil {
 			r.job.trace(TransferLifecycleTrace{
 				Stage: TransferRevisionReleaseSessionGuard, ProtocolSessionID: session,

@@ -12,6 +12,7 @@ import (
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/core/transfer/revisionwait"
 )
 
 type revisionLease struct {
@@ -59,9 +60,17 @@ func (s *Session) RevisionSessionID(handle transfer.RevisionHandle) protocolsess
 	return binding.runtime.ProtocolSessionID()
 }
 
-func (s *Session) TryBackgroundRelease(owner protocolsession.ProtocolSessionID) func() {
+func (s *Session) WaitForDownloadOpen(ctx context.Context) error {
+	return s.Runtime().WaitForDownloadOpen(ctx)
+}
+
+func (s *Session) PrioritizeRevisionRetry(ctx context.Context, owner protocolsession.ProtocolSessionID) <-chan revisionwait.ReleaseOutcome {
+	return s.Runtime().PrioritizeRevisionRetry(ctx, owner)
+}
+
+func (s *Session) TryReserveReleaseOverlap(owner protocolsession.ProtocolSessionID) func() {
 	// The returned reservation stays bound to this runtime across reconnects.
-	return s.Runtime().TryBackgroundRelease(owner)
+	return s.Runtime().TryReserveReleaseOverlap(owner)
 }
 
 func (s *Session) ReleaseRevision(ctx context.Context, lease transfer.RevisionHandle) error {

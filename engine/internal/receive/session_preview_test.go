@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/core/transfer/revisionwait"
 	"github.com/windshare/windshare/engine/internal/preview"
 )
 
@@ -26,6 +27,10 @@ type fakePreviewReader struct {
 
 func (f *fakePreviewReader) ProtocolSessionID() protocolsession.ProtocolSessionID {
 	return protocolsession.ProtocolSessionID{1}
+}
+
+func (f *fakePreviewReader) PrioritizeRevisionRetry(context.Context, protocolsession.ProtocolSessionID) <-chan revisionwait.ReleaseOutcome {
+	return nil
 }
 
 func (f *fakePreviewReader) WaitSessionChange(ctx context.Context, _ protocolsession.ProtocolSessionID) (protocolsession.ProtocolSessionID, error) {
