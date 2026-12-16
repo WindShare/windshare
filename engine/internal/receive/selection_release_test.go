@@ -29,7 +29,7 @@ func publishedMissingSelectionResult(t *testing.T) transfer.JobResult {
 		Settlement:                 settlement,
 		SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 		SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-		MissingSelectionPaths:      []string{"src/nope"},
+		MissingSelections:          []transfer.MissingSelection{{Path: "src/nope"}},
 		SucceededFiles:             1,
 		Progress: transfer.ReceiveProgressSnapshot{
 			Discovery:          transfer.DiscoveryComplete,
@@ -109,7 +109,7 @@ func TestFullyPublishedMissingSelectionRetiresItsOperation(t *testing.T) {
 			)
 			if authority.discards != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
 				completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
-				!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) {
+				!slices.Equal(completed.Value.MissingSelections, []transfer.MissingSelection{{Path: "src/nope"}}) {
 				t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 			}
 			retired, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
@@ -134,7 +134,7 @@ func TestFullyPublishedMissingSelectionWithTeardownShareStopPreservesMissingPath
 	)
 	if authority.discards != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
 		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
-		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) {
+		!slices.Equal(completed.Value.MissingSelections, []transfer.MissingSelection{{Path: "src/nope"}}) {
 		t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 	}
 
@@ -156,7 +156,7 @@ func TestFullyPublishedMissingSelectionWithTeardownShareStopPreservesMissingPath
 		withCleanup.CleanupClass != task.FailureLocal || !withCleanup.Settlement.Valid() ||
 		withCleanup.Value.Recovery != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 		withCleanup.Value.Recovery.RetryableAfterInspection() ||
-		!slices.Equal(withCleanup.Value.MissingSelectionPaths, []string{"src/nope"}) {
+		!slices.Equal(withCleanup.Value.MissingSelections, []transfer.MissingSelection{{Path: "src/nope"}}) {
 		t.Fatalf("discards=%d completion=%+v failure=%+v", cleanupAuthority.discards, withCleanup, failure)
 	}
 }
@@ -193,7 +193,7 @@ func TestInterruptedMissingSelectionRetiresAfterRetryCompletesMatchedWork(t *tes
 					TerminationFault:           transport,
 					SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 					SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-					MissingSelectionPaths:      []string{"src/nope"},
+					MissingSelections:          []transfer.MissingSelection{{Path: "src/nope"}},
 					SucceededFiles:             1,
 					Progress: transfer.ReceiveProgressSnapshot{
 						Discovery:            transfer.DiscoveryComplete,
@@ -216,7 +216,7 @@ func TestInterruptedMissingSelectionRetiresAfterRetryCompletesMatchedWork(t *tes
 				Settlement:                 partial,
 				SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 				SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-				MissingSelectionPaths:      []string{"src/nope"},
+				MissingSelections:          []transfer.MissingSelection{{Path: "src/nope"}},
 				SucceededFiles:             2,
 				Progress: transfer.ReceiveProgressSnapshot{
 					Discovery:                transfer.DiscoveryComplete,
@@ -236,7 +236,7 @@ func TestInterruptedMissingSelectionRetiresAfterRetryCompletesMatchedWork(t *tes
 	if attempts != 2 || prompts != 1 || authority.discards != 1 || authority.closes != 1 ||
 		completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
 		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
-		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) {
+		!slices.Equal(completed.Value.MissingSelections, []transfer.MissingSelection{{Path: "src/nope"}}) {
 		t.Fatalf("attempts=%d prompts=%d discards=%d closes=%d completion=%+v",
 			attempts, prompts, authority.discards, authority.closes, completed)
 	}
@@ -303,7 +303,7 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		rec.Retention != RetentionCleanupPending || !rec.CleanupPending() ||
 		rec.Reason != RecoverySelectionMissing || !rec.NeedsInspection() ||
 		rec.RetryableAfterInspection() ||
-		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
+		!slices.Equal(completed.Value.MissingSelections, []transfer.MissingSelection{{Path: "src/nope"}}) ||
 		errors.Is(completed.Err, discardErr) || !errors.Is(completed.CleanupError, discardErr) ||
 		completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
 		t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, failure)
@@ -336,7 +336,7 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 			completed.Value.CleanupScope != CleanupScopeRuntime ||
 			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
 			rec.NeedsInspection() || rec.CleanupPending() || rec.RetryableAfterInspection() ||
-			!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
+			!slices.Equal(completed.Value.MissingSelections, []transfer.MissingSelection{{Path: "src/nope"}}) ||
 			errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
 			completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() == nil ||
 			!completed.Settlement.Valid() {
@@ -369,7 +369,7 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 			completed.Value.CleanupScope != CleanupScopeOutput ||
 			rec != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 			rec.CleanupPending() || rec.RetryableAfterInspection() ||
-			!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
+			!slices.Equal(completed.Value.MissingSelections, []transfer.MissingSelection{{Path: "src/nope"}}) ||
 			errors.Is(completed.Err, context.DeadlineExceeded) || !errors.Is(completed.CleanupError, context.DeadlineExceeded) ||
 			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
 			t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, failure)
@@ -422,14 +422,14 @@ func TestFinishedMissingSelectionAuthorityCloseFailureKeepsRetentionNoneAndMissi
 	closeErr := errors.New("authority close failed")
 	for _, tc := range []struct {
 		name        string
-		missingPath []string
+		missingPath []transfer.MissingSelection
 	}{
-		{name: "path selection", missingPath: []string{"src/nope"}},
+		{name: "path selection", missingPath: []transfer.MissingSelection{{Path: "src/nope"}}},
 		{name: "opaque node-ID selection", missingPath: nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			job := publishedMissingSelectionResult(t)
-			job.MissingSelectionPaths = tc.missingPath
+			job.MissingSelections = tc.missingPath
 			completed, authority, _ := runSettledSelectionAttempt(
 				t,
 				SettlementInput{Result: job},
@@ -443,7 +443,7 @@ func TestFinishedMissingSelectionAuthorityCloseFailureKeepsRetentionNoneAndMissi
 				completed.Value.CleanupScope != CleanupScopeRuntime ||
 				rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
 				rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
-				!slices.Equal(completed.Value.MissingSelectionPaths, tc.missingPath) ||
+				!slices.Equal(completed.Value.MissingSelections, tc.missingPath) ||
 				errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
 				completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() == nil ||
 				!completed.Settlement.Valid() {

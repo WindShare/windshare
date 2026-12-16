@@ -236,11 +236,9 @@ type JobResult struct {
 	// the authoritative settlement value.
 	SelectionResolutionFailure error
 	SelectionFailureReason     SelectionFailureReason
-	// MissingSelectionPaths lists the canonical catalog-path targets, sorted,
-	// that a complete catalog proved absent. It is non-empty only alongside
-	// SelectionFailureTargetMissing and is nil for node-ID selections, so
-	// consumers can name the paths without parsing error text.
-	MissingSelectionPaths []string
+	// MissingSelections is sorted by canonical target path and only populated
+	// when complete discovery proves an explicit path selection is missing.
+	MissingSelections []MissingSelection
 	// SourceDriftFailure preserves the first semantic drift outcome even when its
 	// per-file or per-directory diagnostic is omitted by the retention budget.
 	SourceDriftFailure      error
@@ -552,15 +550,15 @@ func (r *jobRun) completeDiscovery(
 		cancel(discoveryFailure)
 	}
 	if !discoveryIncomplete && !r.discoveryFailed {
-		missingPaths := r.job.rules.missingPathTargets(r.matchedPaths)
+		missing := r.pathResolution.Finish()
 		if missingErr := r.job.rules.missingTargetsError(
-			missingPaths, r.matchedDirectories, r.matchedFiles,
+			missing, r.matchedDirectories, r.matchedFiles,
 		); missingErr != nil {
 			// Absence proven by a complete catalog is a closed selection result,
 			// not a resumable transport or output failure.
 			r.selectionFailureReason = SelectionFailureTargetMissing
 			r.selectionResolutionFailure = missingErr
-			r.missingSelectionPaths = missingPaths
+			r.missingSelections = missing
 		}
 	}
 	r.job.progress.finishDiscovery()

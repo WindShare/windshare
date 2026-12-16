@@ -662,7 +662,7 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 						Settlement:                 partial,
 						SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 						SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-						MissingSelectionPaths:      []string{"src/nope"},
+						MissingSelections:          []transfer.MissingSelection{{Path: "src/nope"}},
 						Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 					},
 					RuntimeCleanupError: runtimeErr,

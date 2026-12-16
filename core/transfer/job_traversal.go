@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
+	"github.com/windshare/windshare/core/transfer/pathselection"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
@@ -264,8 +265,8 @@ type jobRun struct {
 	needsAttention                 bool
 	selectionResolutionFailure     error
 	selectionFailureReason         SelectionFailureReason
-	missingSelectionPaths          []string
-	matchedPaths                   map[string]struct{}
+	pathResolution                 pathselection.Resolution
+	missingSelections              []MissingSelection
 	matchedDirectories             map[catalog.DirectoryID]struct{}
 	matchedFiles                   map[catalog.FileID]struct{}
 	unmatchedOpaqueTargets         int
@@ -293,7 +294,6 @@ func newJobRun(job *TransferJob, callerCtx context.Context) (*jobRun, error) {
 	run := &jobRun{
 		job:                    job,
 		callerCtx:              callerCtx,
-		matchedPaths:           make(map[string]struct{}),
 		matchedDirectories:     make(map[catalog.DirectoryID]struct{}),
 		matchedFiles:           make(map[catalog.FileID]struct{}),
 		unmatchedOpaqueTargets: job.rules.selectedOpaqueTargetCount(),

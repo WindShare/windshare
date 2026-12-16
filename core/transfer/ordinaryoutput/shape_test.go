@@ -10,6 +10,7 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/catalogwalk"
+	"github.com/windshare/windshare/core/transfer/pathselection"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
@@ -216,8 +217,12 @@ func TestResolveShapeRejectsCompletelyUnmatchedCatalogPaths(t *testing.T) {
 				context.Background(), source, pathSelection(t, share, root, test.targets), DefaultShapeProbeBudgetV1,
 			)
 			unmatched, ok := errors.AsType[*UnmatchedSelectionError](err)
-			if decision.Valid() || !errors.Is(err, ErrSelectionUnmatched) || !ok || !slices.Equal(unmatched.MissingPaths(), test.want) {
-				t.Fatalf("decision=%+v err=%v missing=%q", decision, err, unmatched.MissingPaths())
+			want := make([]pathselection.Missing, len(test.want))
+			for i, path := range test.want {
+				want[i].Path = path
+			}
+			if decision.Valid() || !errors.Is(err, ErrSelectionUnmatched) || !ok || !slices.Equal(unmatched.MissingSelections(), want) {
+				t.Fatalf("decision=%+v err=%v missing=%+v", decision, err, unmatched.MissingSelections())
 			}
 			for _, raw := range test.want {
 				if strings.Contains(err.Error(), raw) {
@@ -225,10 +230,10 @@ func TestResolveShapeRejectsCompletelyUnmatchedCatalogPaths(t *testing.T) {
 				}
 			}
 			// Mutating the returned slice must not alter the error's internal state.
-			returned := unmatched.MissingPaths()
-			returned[0] = "mutated"
-			if !slices.Equal(unmatched.MissingPaths(), test.want) {
-				t.Fatalf("MissingPaths exposed internal slice: %q", unmatched.MissingPaths())
+			returned := unmatched.MissingSelections()
+			returned[0].Path = "mutated"
+			if !slices.Equal(unmatched.MissingSelections(), want) {
+				t.Fatalf("MissingSelections exposed internal slice: %+v", unmatched.MissingSelections())
 			}
 		})
 	}
@@ -257,8 +262,12 @@ func TestResolveShapeRejectsCompletelyUnmatchedCatalogPaths(t *testing.T) {
 			context.Background(), omittedSubdirCatalog, pathSelection(t, share, root, []string{"photos/missing.jpg"}), DefaultShapeProbeBudgetV1,
 		)
 		unmatched, ok := errors.AsType[*UnmatchedSelectionError](err)
-		if decision.Valid() || !errors.Is(err, ErrSelectionUnmatched) || !ok || !slices.Equal(unmatched.MissingPaths(), []string{"photos/missing.jpg"}) {
-			t.Fatalf("omittedSubdir decision=%+v err=%v missing=%q", decision, err, unmatched.MissingPaths())
+		want := []pathselection.Missing{{
+			Path:             "photos/missing.jpg",
+			PossibleOmission: pathselection.DirectoryOmission{DirectoryPath: "photos", OmittedChildren: 1},
+		}}
+		if decision.Valid() || !errors.Is(err, ErrSelectionUnmatched) || !ok || !slices.Equal(unmatched.MissingSelections(), want) {
+			t.Fatalf("omittedSubdir decision=%+v err=%v missing=%+v", decision, err, unmatched.MissingSelections())
 		}
 	})
 
