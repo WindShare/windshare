@@ -197,7 +197,10 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 		if receipt.Effect == AwaitingSave && (op == CommandVerify || op == CommandRegister || op == CommandResume) {
 			return ResumeRegistration
 		}
-		if op == CommandLogin && receipt.Code == FailureStorage && receipt.Effect != ChangeApplied {
+		if receipt.Effect == LoginNotSaved {
+			if current.Selection == SelectionUnknown {
+				return CheckAccount
+			}
 			return SignInAgain
 		}
 		// A password change keeps the current device credential. A failed
@@ -296,9 +299,10 @@ func (receipt CommandFailure) FollowUp(current Snapshot) CommandFailure {
 	if receipt.SelectionChanged || receipt.Feedback == FeedbackRetired {
 		return receipt
 	}
-	// A delivery's availability can change independently of its write result.
-	// Once its advice is withdrawn, the original receipt is historical only.
-	if receipt.Storage.Kind == StorageCommitUnknown || receipt.deliveryWrite.HasDelivery() && receipt.Recovery != "" {
+	// An unreadable selection can temporarily prevent a new login or hide a
+	// delivery. Recheck ownership before restoring either action.
+	if receipt.Effect == LoginNotSaved || receipt.Storage.Kind == StorageCommitUnknown ||
+		receipt.deliveryWrite.HasDelivery() && receipt.Recovery != "" {
 		return receipt.resolve(current)
 	}
 	if current.Selection == SelectionUnknown {

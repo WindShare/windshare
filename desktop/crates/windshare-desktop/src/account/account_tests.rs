@@ -1,5 +1,8 @@
+use super::tracking::{AccountFailureHandoff, AccountSetup};
 use super::*;
-use windshare_host::{AccountFailureCode, AccountProfile, AccountStatus, Allowance};
+use windshare_host::{
+    AccountFailureCode, AccountProfile, AccountStatus, Allowance, SelectedDevice,
+};
 
 const RATE_LIMITED: AccountFailureCode = AccountFailureCode::RateLimited {
     retry_after_seconds: None,
@@ -11,6 +14,7 @@ const UNREACHABLE: AccountFailureCode = AccountFailureCode::AccountServiceUnreac
 
 fn account_view(account: &str, state: AccountState) -> AccountView {
     AccountView {
+        has_usable_allowance: false,
         status: AccountStatus {
             profile_review: windshare_host::PendingProfileReview::default(),
             registration_code_revision: 0,
@@ -80,7 +84,7 @@ fn dismissed_registration_surfaces_failure_once_on_account_settings() {
     );
     assert_eq!(
         state,
-        AccountSettingsState::BackgroundRegistration("account:1".into())
+        AccountSettingsState::Background(AccountSetup::Registration("account:1".into()))
     );
     assert!(state.inline_feedback(&failed).is_none());
 
@@ -88,7 +92,7 @@ fn dismissed_registration_surfaces_failure_once_on_account_settings() {
     assert_eq!(state.leave_settings(&failed), None);
     assert_eq!(
         state,
-        AccountSettingsState::BackgroundRegistration("account:1".into())
+        AccountSettingsState::Background(AccountSetup::Registration("account:1".into()))
     );
 
     // Entering Official Account settings surfaces the failure once.
@@ -131,13 +135,13 @@ fn inline_registration_survives_navigation_round_trip_while_running() {
     assert_eq!(state.leave_settings(&pending), Some("account:2"));
     assert_eq!(
         state,
-        AccountSettingsState::BackgroundRegistration("account:2".into())
+        AccountSettingsState::Background(AccountSetup::Registration("account:2".into()))
     );
 
     assert_eq!(state.enter_settings(&pending), Some("account:2"));
     assert_eq!(
         state,
-        AccountSettingsState::Registration("account:2".into())
+        AccountSettingsState::Inline(AccountSetup::Registration("account:2".into()))
     );
     assert!(state.inline_feedback(&pending).is_none());
     assert!(matches!(
@@ -147,12 +151,67 @@ fn inline_registration_survives_navigation_round_trip_while_running() {
 }
 
 #[test]
-fn non_registration_modal_requests_never_pollute_account_settings() {
-    for action in [
-        AccountAction::Login,
-        AccountAction::Password,
-        AccountAction::Nickname,
-    ] {
+fn dismissed_login_tracks_only_its_own_unseen_result() {
+    use windshare_host::{AccountAttempt, AccountEffect};
+
+    let id = "login-1";
+    let pending = model_with(
+        "previous",
+        AccountState::Ready,
+        AccountRequest::Pending {
+            id: id.into(),
+            action: AccountAction::Login,
+        },
+    );
+    let mut error = AccountFailure::new(AccountFailureCode::AccountStorageError);
+    error.attempt = Some(AccountAttempt::Confirmed(AccountAction::Login));
+    error.effect = Some(AccountEffect::LoginNotSaved);
+    error.recovery = Some(AccountRecovery::SignInAgain);
+    let mut failed = model_with(
+        "previous",
+        AccountState::Ready,
+        AccountRequest::Failed {
+            id: id.into(),
+            error,
+        },
+    );
+
+    let mut state = AccountSettingsState::default();
+    assert_eq!(state.observe_overlay_dismissed(&pending, false), Some(id));
+    assert!(state.background_login_failed(&pending, &failed));
+    assert!(!state.background_login_failed(&failed, &failed));
+    assert!(
+        state
+            .prepare_modal(AccountPage::Registration, &failed)
+            .is_none()
+    );
+
+    let mut reopened = state.clone();
+    assert_eq!(
+        reopened
+            .prepare_modal(AccountPage::Login, &failed)
+            .unwrap()
+            .request_id,
+        id
+    );
+    assert!(reopened.enter_settings(&failed).is_none());
+    assert_eq!(state.enter_settings(&failed), Some(id));
+    assert!(state.showing_login() && state.inline_feedback(&failed).is_some());
+    state.leave_settings(&failed);
+    assert!(state.enter_settings(&failed).is_none());
+
+    assert_eq!(state.observe_overlay_dismissed(&pending, true), Some(id));
+    assert!(state.inline_feedback(&failed).is_some());
+    assert!(!state.background_login_failed(&pending, &failed));
+    if let AccountRequest::Failed { error, .. } = &mut failed.account_request {
+        error.issue.selection_changed = true;
+    }
+    assert!(state.inline_feedback(&failed).is_none());
+}
+
+#[test]
+fn profile_modal_requests_never_pollute_account_settings() {
+    for action in [AccountAction::Password, AccountAction::Nickname] {
         let pending = model_with(
             "",
             AccountState::RegistrationRequired,
@@ -225,7 +284,8 @@ fn feedback_respects_onboarding_versus_active_account_scope() {
             error: AccountFailure::new(UNREACHABLE),
         },
     );
-    let mut state = AccountSettingsState::BackgroundRegistration("account:6".into());
+    let mut state =
+        AccountSettingsState::Background(AccountSetup::Registration("account:6".into()));
     assert_eq!(
         state.enter_settings(&failed_registration_after_external_login),
         None
@@ -233,7 +293,8 @@ fn feedback_respects_onboarding_versus_active_account_scope() {
     assert_eq!(state, AccountSettingsState::Idle);
 
     // Even if already viewing onboarding when an external login lands, registration errors hide.
-    let active_registration = AccountSettingsState::Registration("account:6".into());
+    let active_registration =
+        AccountSettingsState::Inline(AccountSetup::Registration("account:6".into()));
     assert!(
         active_registration
             .inline_feedback(&failed_registration_after_external_login)
@@ -314,14 +375,14 @@ fn reopening_registration_modal_consumes_unseen_background_failure_once() {
     );
     assert_eq!(
         state,
-        AccountSettingsState::BackgroundRegistration("account:10".into())
+        AccountSettingsState::Background(AccountSetup::Registration("account:10".into()))
     );
 
     // Reopening the Registration modal from Share surfaces and consumes the unseen failure.
     let handoff = state.prepare_modal(AccountPage::Registration, &failed);
     assert_eq!(
         handoff,
-        Some(RegistrationFailureHandoff {
+        Some(AccountFailureHandoff {
             request_id: "account:10".into(),
             error: AccountFormError::Command {
                 id: "account:10".into(),
@@ -354,7 +415,8 @@ fn reopening_registration_modal_while_pending_hands_back_to_dialog() {
         },
     );
 
-    let mut state = AccountSettingsState::BackgroundRegistration("account:11".into());
+    let mut state =
+        AccountSettingsState::Background(AccountSetup::Registration("account:11".into()));
     assert_eq!(
         state.prepare_modal(AccountPage::Registration, &pending),
         None
@@ -368,7 +430,7 @@ fn reopening_registration_modal_while_pending_hands_back_to_dialog() {
     );
     assert_eq!(
         state,
-        AccountSettingsState::BackgroundRegistration("account:11".into())
+        AccountSettingsState::Background(AccountSetup::Registration("account:11".into()))
     );
 }
 
@@ -384,14 +446,15 @@ fn non_registration_modals_preserve_unseen_background_failure_and_clear_viewed_i
     );
 
     // An unseen background failure survives opening an unrelated modal until viewed.
-    let mut state = AccountSettingsState::BackgroundRegistration("account:12".into());
+    let mut state =
+        AccountSettingsState::Background(AccountSetup::Registration("account:12".into()));
     assert_eq!(
         state.prepare_modal(AccountPage::Login, &failed_registration),
         None
     );
     assert_eq!(
         state,
-        AccountSettingsState::BackgroundRegistration("account:12".into())
+        AccountSettingsState::Background(AccountSetup::Registration("account:12".into()))
     );
     assert_eq!(
         state.enter_settings(&failed_registration),
@@ -407,7 +470,8 @@ fn non_registration_modals_preserve_unseen_background_failure_and_clear_viewed_i
             completed: windshare_host::AccountAction::Register,
         },
     );
-    let mut state = AccountSettingsState::BackgroundRegistration("account:13".into());
+    let mut state =
+        AccountSettingsState::Background(AccountSetup::Registration("account:13".into()));
     assert_eq!(
         state.prepare_modal(
             AccountPage::Email(EmailPurpose::Registration, EmailStep::Address),
@@ -418,7 +482,8 @@ fn non_registration_modals_preserve_unseen_background_failure_and_clear_viewed_i
     assert_eq!(state, AccountSettingsState::Idle);
 
     // Already-viewed inline errors on Settings still clear when opening another modal.
-    let mut viewed_registration = AccountSettingsState::Registration("account:12".into());
+    let mut viewed_registration =
+        AccountSettingsState::Inline(AccountSetup::Registration("account:12".into()));
     assert_eq!(
         viewed_registration.prepare_modal(AccountPage::Login, &failed_registration),
         None
@@ -457,7 +522,8 @@ fn reopening_registration_modal_drops_background_failure_after_external_login() 
             error: AccountFailure::new(UNREACHABLE),
         },
     );
-    let mut state = AccountSettingsState::BackgroundRegistration("account:15".into());
+    let mut state =
+        AccountSettingsState::Background(AccountSetup::Registration("account:15".into()));
     assert_eq!(
         state.prepare_modal(AccountPage::Registration, &external_login),
         None
@@ -503,16 +569,18 @@ fn unsaved_login_feedback_names_the_remaining_account_until_selection_changes() 
 
     let mut receipt = AccountFailure::new(AccountFailureCode::AccountStorageError);
     receipt.issue.storage = Some(AccountStorageFailure::DiskFull);
+    receipt.effect = Some(AccountEffect::LoginNotSaved);
     receipt.attempt = Some(AccountAttempt::Confirmed(AccountAction::Login));
     receipt.recovery = Some(AccountRecovery::SignInAgain);
 
     let mut active = account_view("acct-old", AccountState::Ready);
+    active.has_usable_allowance = true;
     active.status.allowance = Allowance::Available;
     active.status.username = "alice".into();
     let active_msg = failure::failure_message(
         &receipt,
         AccountPage::Login,
-        Some(&active.status),
+        Some(&active),
         Language::English,
     );
     assert!(active_msg.contains("alice"));
@@ -521,7 +589,7 @@ fn unsaved_login_feedback_names_the_remaining_account_until_selection_changes() 
     let uid_msg = failure::failure_message(
         &receipt,
         AccountPage::Login,
-        Some(&active.status),
+        Some(&active),
         Language::English,
     );
     assert!(uid_msg.contains("acct-old"));
@@ -531,7 +599,7 @@ fn unsaved_login_feedback_names_the_remaining_account_until_selection_changes() 
     let denied_msg = failure::failure_message(
         &receipt,
         AccountPage::Login,
-        Some(&denied.status),
+        Some(&denied),
         Language::English,
     );
     assert!(denied_msg.contains("alice"));
@@ -541,7 +609,7 @@ fn unsaved_login_feedback_names_the_remaining_account_until_selection_changes() 
     let signed_out_msg = failure::failure_message(
         &receipt,
         AccountPage::Login,
-        Some(&signed_out.status),
+        Some(&signed_out),
         Language::English,
     );
     assert!(!signed_out_msg.contains("alice"));
@@ -551,7 +619,7 @@ fn unsaved_login_feedback_names_the_remaining_account_until_selection_changes() 
     let unknown_msg = failure::failure_message(
         &receipt,
         AccountPage::Login,
-        Some(&unknown.status),
+        Some(&unknown),
         Language::English,
     );
     assert_ne!(unknown_msg, signed_out_msg);
@@ -562,7 +630,7 @@ fn unsaved_login_feedback_names_the_remaining_account_until_selection_changes() 
     let switched_msg = failure::failure_message(
         &switched,
         AccountPage::Login,
-        Some(&denied.status),
+        Some(&denied),
         Language::English,
     );
     assert!(!switched_msg.contains("alice"));
@@ -574,7 +642,7 @@ fn unsaved_login_feedback_names_the_remaining_account_until_selection_changes() 
     let applied_msg = failure::failure_message(
         &applied,
         AccountPage::Overview,
-        Some(&denied.status),
+        Some(&denied),
         Language::English,
     );
     assert!(!applied_msg.contains("alice"));

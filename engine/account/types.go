@@ -119,6 +119,13 @@ type Snapshot struct {
 	deliverySource     deliverySource        `json:"-"`
 }
 
+// HasUsableAllowance describes the current selection for display. A spent
+// priority budget still allows standard traffic. Relay admission is separate.
+func (s Snapshot) HasUsableAllowance() bool {
+	return s.Selection == Selected && s.State == Ready &&
+		(s.Allowance == serviceauthority.AllowanceAvailable || s.Allowance == serviceauthority.AllowancePrioritySpent)
+}
+
 // Equal reports whether two snapshots carry identical wire-visible state,
 // excluding paths, operator-defined policy labels and underlying errors.
 func (s Snapshot) Equal(other Snapshot) bool {

@@ -37,7 +37,7 @@ func TestUnsavedLoginKeepsCurrentAccountUntilReSignIn(t *testing.T) {
 	loginErr := s.Login(WithOperationID(ctx, "login-1"), "alice", "fixture-password")
 	now, _ := s.Snapshot()
 	receipt := ResolveCommandFailure(loginErr, now)
-	if now.Account != before.Account || now.State != Ready || receipt.Recovery != SignInAgain || receipt.Effect != "" || receipt.Storage.Kind != StorageFull || receipt.Attempt != (Attempt{CommandLogin, Confirmed}) {
+	if now.Account != before.Account || now.State != Ready || receipt.Recovery != SignInAgain || receipt.Effect != LoginNotSaved || receipt.Storage.Kind != StorageFull || receipt.Attempt != (Attempt{CommandLogin, Confirmed}) {
 		t.Fatalf("unexpected unsaved login result: snap=%+v receipt=%+v", now, receipt)
 	}
 	wire, err := json.Marshal(now)
@@ -92,7 +92,7 @@ func TestUnsavedLoginFromSignedOutStaysSignedOutAndAllowsSetup(t *testing.T) {
 		err := s.Login(ctx, "alice", "fixture-password")
 		before, _ := s.Snapshot()
 		receipt := ResolveCommandFailure(err, before)
-		if before.Selection != SignedOut || before.Account != "" || receipt.Recovery != SignInAgain || receipt.Effect != "" {
+		if before.Selection != SignedOut || before.Account != "" || receipt.Recovery != SignInAgain || receipt.Effect != LoginNotSaved {
 			t.Fatalf("signed-out unsaved login mutated selection: snap=%+v receipt=%+v", before, receipt)
 		}
 		store.full = false
@@ -131,7 +131,7 @@ func TestUnsavedLoginDoesNotPromiseSharingAfterCommitReadFailure(t *testing.T) {
 	failed, _ := s.Snapshot()
 	receipt := ResolveCommandFailure(err, failed)
 	if !errors.Is(err, ErrUnreadableState) || failed.Selection != SelectionUnknown || failed.State != StorageError ||
-		receipt.Recovery != SignInAgain || receipt.Effect != "" {
+		receipt.Recovery != CheckAccount || receipt.Effect != LoginNotSaved {
 		t.Fatalf("could not confirm selection: state=%s receipt=%+v err=%v", failed.State, receipt, err)
 	}
 	store.setError(nil)
@@ -142,7 +142,7 @@ func TestUnsavedLoginDoesNotPromiseSharingAfterCommitReadFailure(t *testing.T) {
 	if reloaded.Account != before.Account || reloaded.State != Ready || reloaded.Allowance != serviceauthority.AllowanceAvailable {
 		t.Fatalf("selection did not recover to original account: %+v", reloaded)
 	}
-	if followed := receipt.FollowUp(reloaded); followed.SelectionChanged || followed.Recovery != SignInAgain {
+	if followed := receipt.FollowUp(reloaded); followed.SelectionChanged || followed.Recovery != SignInAgain || followed.Effect != LoginNotSaved {
 		t.Fatalf("receipt retired on original account: %+v", followed)
 	}
 }

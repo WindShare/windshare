@@ -31,6 +31,7 @@ pub enum AccountDialogEvent {
     Completed(Option<Text>),
     PreviewEdit(PreviewAccountEdit),
     Close,
+    ReloadSelection,
     PageChanged,
     FocusChanged,
 }
@@ -221,7 +222,7 @@ impl AccountDialog {
     }
 
     fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
-        if self.review.required() {
+        if self.review.required() || self.view(cx)?.status.unknown() {
             return None;
         }
         let input = match self.page {
@@ -519,10 +520,13 @@ impl AccountDialog {
         let previous_page = self.page();
         let was_reviewing = self.review.required();
         let mut completed_toast = None;
-        let switched = self.target_changed(view);
         if let Some(previous) = &previous_model.account {
             self.reconcile_feedback(previous, model, view);
         }
+        let switched = self.target_changed(view)
+            || self.page() == AccountPage::Login
+                && matches!(&self.feedback, Some(Err(AccountFormError::Command { receipt, .. }))
+                    if receipt.issue.selection_changed);
         let tracked = self.in_flight_id.as_deref();
         match &model.account_request {
             AccountRequest::Failed { id, .. } if tracked == Some(id.as_str()) => {
@@ -573,7 +577,12 @@ impl AccountDialog {
             self.host_update_event(previous_page, previous_model, view, completed_toast)
         {
             cx.emit(event);
-        } else if was_reviewing != self.review.required() {
+        } else if was_reviewing != self.review.required()
+            || previous_model
+                .account
+                .as_ref()
+                .is_some_and(|old| old.status.unknown() != view.status.unknown())
+        {
             cx.emit(AccountDialogEvent::FocusChanged);
         }
         cx.notify();

@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime};
 pub struct AccountView {
     pub status: AccountStatus,
     #[serde(default)]
+    pub has_usable_allowance: bool,
+    #[serde(default)]
     pub storage_path: String,
     #[serde(default)]
     pub reset_local: String,
@@ -22,6 +24,12 @@ pub struct AccountView {
 }
 
 impl AccountView {
+    pub fn can_reload_selection(&self) -> bool {
+        self.config_failure
+            .as_deref()
+            .is_none_or(|error| error.kind != crate::ConfigFailureKind::EmptyEnvPath)
+    }
+
     pub fn nickname_deadline(&self) -> Option<SystemTime> {
         let nickname = self.status.profile.nickname.as_ref()?;
         SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(nickname.next_change_at))
@@ -262,6 +270,7 @@ pub enum AccountRecovery {
 pub enum AccountEffect {
     Applied,
     AwaitingSave,
+    LoginNotSaved,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -358,16 +367,8 @@ impl AccountFailure {
         }
     }
 
-    // When a non-login action fails because the device credential is revoked or
-    // the password rotated, the dialog navigates away from that form and offers
-    // a direct sign-in action. A failed Login stays on the login form so the
-    // user can retry after resolving the cause without a duplicate button.
     pub const fn offers_login(&self) -> bool {
         !self.issue.selection_changed
-            && !matches!(
-                self.attempt,
-                Some(AccountAttempt::Confirmed(AccountAction::Login))
-            )
             && matches!(
                 self.recovery,
                 Some(AccountRecovery::SignInAgain | AccountRecovery::UseNewPassword)
@@ -390,12 +391,14 @@ impl AccountFailure {
                 self.issue.storage,
                 Some(AccountStorageFailure::CommitUnknown)
             )
-            || self.offers_login()
             || matches!(self.issue.code, AccountFailureCode::AccountChanged)
-            || matches!(
-                self.effect,
-                Some(AccountEffect::Applied | AccountEffect::AwaitingSave)
-            )
+            || match self.effect {
+                Some(AccountEffect::Applied | AccountEffect::AwaitingSave) => true,
+                // The same editor can resubmit a definite failure. A delayed
+                // readback can offer sign-in after that editor has already closed.
+                Some(AccountEffect::LoginNotSaved) => false,
+                None => self.offers_login(),
+            }
     }
 }
 

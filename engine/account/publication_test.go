@@ -185,7 +185,7 @@ func TestLoginPublicationDeterminesRecoveryAndShareAttribution(t *testing.T) {
 				if err != nil && (receipt.Effect != ChangeApplied || receipt.Storage.Kind != StorageDurabilityUncertain || !errors.Is(err, syscall.EIO)) {
 					t.Fatalf("lost durability warning: %+v", receipt)
 				}
-			} else if receipt.Recovery != SignInAgain || receipt.Effect != "" {
+			} else if receipt.Recovery != SignInAgain || receipt.Effect != LoginNotSaved {
 				t.Fatalf("original account did not require re-sign-in: %+v", receipt)
 			}
 			if snap.Credential != cachedRecord(want).selectionKey().credential {
@@ -262,7 +262,7 @@ func TestLoginUnconfirmedUntilStoreReadable(t *testing.T) {
 			}
 			requireBearer(t, source, b.Ticket)
 		} else {
-			if settled.Effect != "" || settled.Recovery != SignInAgain || settled.Storage.Kind != StorageWriteFailed {
+			if settled.Effect != LoginNotSaved || settled.Recovery != SignInAgain || settled.Storage.Kind != StorageWriteFailed {
 				t.Fatalf("did not ask to sign in again: %+v", settled)
 			}
 			requireBearer(t, source, a.Ticket)

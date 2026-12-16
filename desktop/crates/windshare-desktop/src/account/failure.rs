@@ -3,9 +3,8 @@ use crate::localization::{Language, Text};
 use windshare_host::{
     AccountAction as Action, AccountAttempt as Attempt, AccountConnectionIssue as Connection,
     AccountEffect, AccountFailure, AccountFailureCode as Code, AccountIssue,
-    AccountRecovery as Recovery, AccountResponseIssue as Response, AccountSelection, AccountState,
-    AccountStatus, AccountStorageFailure as Storage, AccountSubmissionError as Submission,
-    Allowance,
+    AccountRecovery as Recovery, AccountResponseIssue as Response, AccountSelection,
+    AccountStorageFailure as Storage, AccountSubmissionError as Submission, AccountView,
 };
 
 pub(super) fn submission_message(error: &Submission, locale: Language) -> String {
@@ -226,19 +225,16 @@ const fn recovery_text(action: Recovery) -> Text {
 
 fn unsaved_login_status(
     receipt: &AccountFailure,
-    status: Option<&AccountStatus>,
+    view: Option<&AccountView>,
     locale: Language,
 ) -> Option<String> {
-    if receipt.attempt != Some(Attempt::Confirmed(Action::Login))
-        || matches!(receipt.effect, Some(AccountEffect::Applied))
-        || receipt.issue.selection_changed
-        || receipt.issue.storage == Some(Storage::CommitUnknown)
-    {
+    if receipt.effect != Some(AccountEffect::LoginNotSaved) || receipt.issue.selection_changed {
         return None;
     }
-    let Some(status) = status else {
+    let Some(view) = view else {
         return Some(locale.text(Text::LoginUnsavedUnknown).to_owned());
     };
+    let status = &view.status;
     let message = match &status.selection {
         AccountSelection::SignedOut => locale.text(Text::LoginUnsavedSignedOut).to_owned(),
         AccountSelection::Unknown => locale.text(Text::LoginUnsavedUnknown).to_owned(),
@@ -248,11 +244,7 @@ fn unsaved_login_status(
             } else {
                 status.username.as_str()
             };
-            let template = if status.state == AccountState::Ready
-                && matches!(
-                    status.allowance,
-                    Allowance::Available | Allowance::PrioritySpent
-                ) {
+            let template = if view.has_usable_allowance {
                 Text::LoginUnsavedActive
             } else {
                 Text::LoginUnsavedSelected
@@ -266,10 +258,10 @@ fn unsaved_login_status(
 pub(super) fn failure_message(
     receipt: &AccountFailure,
     page: AccountPage,
-    status: Option<&AccountStatus>,
+    view: Option<&AccountView>,
     locale: Language,
 ) -> String {
-    let unsaved_login = unsaved_login_status(receipt, status, locale);
+    let unsaved_login = unsaved_login_status(receipt, view, locale);
     let problem = receipt.config_failure.as_deref().map_or_else(
         || {
             format_issue_message(

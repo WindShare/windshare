@@ -37,6 +37,7 @@ type AccountInput struct {
 	Credential       string `json:"credential,omitempty"`
 }
 type AccountView struct {
+	HasUsableAllowance  bool              `json:"has_usable_allowance"`
 	ResetLocal          string            `json:"reset_local,omitempty"`
 	RetryLocal          string            `json:"retry_local,omitempty"`
 	NicknameChangeLocal string            `json:"nickname_change_local,omitempty"`
@@ -67,7 +68,8 @@ func accountViewEqual(left, right *AccountView) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
-	return left.ResetLocal == right.ResetLocal &&
+	return left.HasUsableAllowance == right.HasUsableAllowance &&
+		left.ResetLocal == right.ResetLocal &&
 		left.NicknameChangeLocal == right.NicknameChangeLocal &&
 		left.RetryLocal == right.RetryLocal &&
 		left.StoragePath == right.StoragePath &&
@@ -218,6 +220,7 @@ func (a *Application) syncAccountLocked() <-chan struct{} {
 	status, changed := a.deps.accounts.Snapshot()
 	view := *a.accountView
 	view.Account = status
+	view.HasUsableAllowance = status.HasUsableAllowance()
 	view.RetryLocal = ""
 	if status.Recovery == account.WaitForRetry && !status.RetryAt.IsZero() {
 		view.RetryLocal = status.RetryAt.Local().Format(time.TimeOnly)

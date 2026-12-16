@@ -223,6 +223,7 @@ fn account_status_summary_formats_remaining_allowance_with_compact_floor() {
         let mut status = account_status(true, AccountState::Ready, Allowance::Available);
         status.remaining_bytes = remaining_bytes;
         AccountView {
+            has_usable_allowance: true,
             status,
             storage_path: String::new(),
             reset_local: String::new(),

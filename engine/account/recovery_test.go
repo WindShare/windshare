@@ -156,14 +156,19 @@ func TestFeedbackRetiresOnlyUnavailableActions(t *testing.T) {
 		Attempt:  Attempt{Operation: CommandLogin, Outcome: Confirmed},
 		Code:     FailureStorage,
 		Storage:  StorageFailure{Kind: StorageFull},
+		Effect:   LoginNotSaved,
 		Recovery: SignInAgain,
 	}
 	if got := login.FollowUp(current); got != login {
 		t.Fatalf("unsaved login retired on same device: %+v", got)
 	}
+	unreadable := login.FollowUp(Snapshot{Selection: SelectionUnknown, State: StorageError})
+	if unreadable.Recovery != CheckAccount || unreadable.FollowUp(current) != login {
+		t.Fatalf("reloading the same account did not restore sign-in advice: %+v", unreadable)
+	}
 	switched := current
 	switched.Account, switched.Credential = "bob", "replacement"
-	if got := login.FollowUp(switched); !got.SelectionChanged || got.Recovery != CheckAccount || got.Attempt != login.Attempt {
+	if got := unreadable.FollowUp(switched); !got.SelectionChanged || got.Recovery != CheckAccount || got.Attempt != login.Attempt || got.FollowUp(current) != got {
 		t.Fatalf("unsaved login survived selection change: %+v", got)
 	}
 }

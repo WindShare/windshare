@@ -5,13 +5,13 @@ use super::{
 };
 use crate::localization::{Text, language};
 use gpui::{App, Context, Div, Entity, Role, Window, prelude::*, px};
-use windshare_host::AccountStatus;
+use windshare_host::AccountView;
 use windshare_ui::{Button, ButtonStyle, Icon, Input, Theme, Tone, column, row};
 
 pub(super) fn account_feedback_banner(
     feedback: Option<&Result<Text, AccountFormError>>,
     page: AccountPage,
-    status: Option<&AccountStatus>,
+    view: Option<&AccountView>,
     theme: Theme,
     cx: &App,
 ) -> Option<gpui::Stateful<Div>> {
@@ -27,7 +27,7 @@ pub(super) fn account_feedback_banner(
             Tone::Rose,
         ),
         Err(AccountFormError::Command { receipt: error, .. }) => (
-            super::failure::failure_message(error, page, status, locale),
+            super::failure::failure_message(error, page, view, locale),
             Tone::Rose,
         ),
     };
@@ -45,15 +45,55 @@ pub(super) fn account_feedback_banner(
     )
 }
 
+// A stale form error must not hide the reason that loading the account is
+// blocked. A matching receipt can add the outcome of the remote operation.
+pub(super) fn storage_feedback(
+    view: &AccountView,
+    feedback: Option<&Result<Text, AccountFormError>>,
+    theme: Theme,
+    cx: &App,
+) -> Div {
+    let locale = language(cx);
+    let message = match feedback {
+        Some(Err(AccountFormError::Command { receipt, .. }))
+            if super::failure::outcome_text(receipt).is_some()
+                && view
+                    .status
+                    .failure
+                    .is_some_and(|issue| issue.same_cause(receipt.issue)) =>
+        {
+            super::failure::failure_message(receipt, AccountPage::Overview, Some(view), locale)
+        }
+        _ => super::account_status_summary(view, locale),
+    };
+    column()
+        .gap(px(5.))
+        .child(
+            theme
+                .caption(message.clone())
+                .id("account-storage-error")
+                .role(Role::Alert)
+                .aria_label(message)
+                .text_color(Tone::Rose.text(theme)),
+        )
+        .when(!view.storage_path.is_empty(), |body| {
+            body.child(theme.caption(view.storage_path.clone()))
+        })
+}
+
 impl Render for AccountDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current(window, cx);
+        let view = self.view(cx);
+        if let Some(view) = view.filter(|view| view.status.unknown()) {
+            return self.unreadable_account(theme, view, cx);
+        }
         let mut panel = match self.page() {
             AccountPage::Registration => self.registration_body(theme, cx),
             AccountPage::Overview => self.overview_body(theme, cx),
             _ => self.editor_body(theme, cx),
         };
-        if let Some(view) = self.view(cx)
+        if let Some(view) = view
             && let Some(value) = self.review.current_value(view, language(cx))
         {
             panel = panel.child(
@@ -64,9 +104,8 @@ impl Render for AccountDialog {
                     .aria_label(value),
             );
         }
-        let status = self.view(cx).map(|view| &view.status);
         if let Some(banner) =
-            account_feedback_banner(self.feedback.as_ref(), self.page(), status, theme, cx)
+            account_feedback_banner(self.feedback.as_ref(), self.page(), view, theme, cx)
         {
             panel = panel.child(banner);
             if self.page() != AccountPage::Login
@@ -91,6 +130,24 @@ impl Render for AccountDialog {
 }
 
 impl AccountDialog {
+    // Reloading is local. A recovered draft still requires explicit submission.
+    fn unreadable_account(&self, theme: Theme, view: &AccountView, cx: &Context<Self>) -> Div {
+        column()
+            .gap(px(12.))
+            .child(storage_feedback(view, self.feedback.as_ref(), theme, cx))
+            .when(view.can_reload_selection(), |panel| {
+                panel.child(
+                    Button::new("reload-account", language(cx).text(Text::ReloadAccount))
+                        .style(ButtonStyle::Primary)
+                        .icon(Icon::Refresh)
+                        .disabled(self.busy(cx))
+                        .on_press(cx.listener(|_, (), _, cx| {
+                            cx.emit(AccountDialogEvent::ReloadSelection);
+                        })),
+                )
+            })
+    }
+
     fn registration_body(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let Some(view) = self.view(cx) else {
             return column();

@@ -69,7 +69,7 @@ func TestReadbackSettlesOnlyTheOriginalLogin(t *testing.T) {
 					t.Fatalf("inherited another device: %+v", got)
 				}
 			default:
-				if got.SelectionChanged || got.Recovery != SignInAgain || got.Effect != "" || got.Storage.Kind != StorageWriteFailed {
+				if got.SelectionChanged || got.Recovery != SignInAgain || got.Effect != LoginNotSaved || got.Storage.Kind != StorageWriteFailed {
 					t.Fatalf("unexpected recovery after failed login write: %+v", got)
 				}
 			}
@@ -134,8 +134,12 @@ func TestFailedLoginPreservesInstalledDevice(t *testing.T) {
 			if after.selectionKey() != before.selectionKey() {
 				t.Fatal("failed login changed the installed device")
 			}
-			if got := ResolveCommandFailure(err, after); got.Recovery != tc.recovery || got.Effect != "" {
-				t.Fatalf("recovery=%q effect=%q, want recovery=%q", got.Recovery, got.Effect, tc.recovery)
+			var wantEffect Effect
+			if tc.want == Confirmed {
+				wantEffect = LoginNotSaved
+			}
+			if got := ResolveCommandFailure(err, after); got.Recovery != tc.recovery || got.Effect != wantEffect {
+				t.Fatalf("recovery=%q effect=%q, want recovery=%q effect=%q", got.Recovery, got.Effect, tc.recovery, wantEffect)
 			}
 		})
 	}

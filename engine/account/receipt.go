@@ -53,6 +53,8 @@ type Effect string
 const (
 	ChangeApplied Effect = "applied"
 	AwaitingSave  Effect = "awaiting_save"
+	// A discarded sign-in cannot be resumed like an issued registration.
+	LoginNotSaved Effect = "login_not_saved"
 )
 
 func (attempt Attempt) effect(failure Failure) Effect {
@@ -62,11 +64,7 @@ func (attempt Attempt) effect(failure Failure) Effect {
 	switch attempt.Operation {
 	case CommandPassword, CommandNickname, CommandConfirmProfileEmail, CommandRevoke, CommandRevokeCurrent:
 		return ChangeApplied
-	case CommandLogin:
-		if failure.Storage.Kind == StorageDurabilityUncertain {
-			return ChangeApplied
-		}
-	case CommandRegister, CommandVerify, CommandResume:
+	case CommandLogin, CommandRegister, CommandVerify, CommandResume:
 		switch failure.Storage.Kind {
 		case StorageDurabilityUncertain:
 			return ChangeApplied
@@ -74,6 +72,9 @@ func (attempt Attempt) effect(failure Failure) Effect {
 			return ""
 		}
 		if failure.Code == FailureStorage {
+			if attempt.Operation == CommandLogin {
+				return LoginNotSaved
+			}
 			return AwaitingSave
 		}
 	}

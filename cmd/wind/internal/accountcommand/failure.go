@@ -8,7 +8,6 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
-	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/account"
 )
 
@@ -91,7 +90,7 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 		return withRecovery("Use the latest verification email.", snapshot.Recovery, snapshot.RetryAt)
 	}
 	message := describeFailure(receipt.Failure)
-	if isUnsavedLogin(receipt) {
+	if receipt.Effect == account.LoginNotSaved && !receipt.SelectionChanged {
 		message += " " + unsavedLoginMessage(snapshot)
 	}
 	if receipt.Attempt.Operation == account.CommandLogin && receipt.Effect == account.ChangeApplied && !receipt.SelectionChanged {
@@ -108,21 +107,13 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 	return withRecovery(message, receipt.Recovery, snapshot.RetryAt)
 }
 
-func isUnsavedLogin(receipt account.CommandFailure) bool {
-	return receipt.Attempt.Operation == account.CommandLogin &&
-		receipt.Attempt.Outcome == account.Confirmed &&
-		receipt.Effect != account.ChangeApplied &&
-		!receipt.SelectionChanged &&
-		receipt.Storage.Kind != account.StorageCommitUnknown
-}
-
 func unsavedLoginMessage(snapshot account.Snapshot) string {
 	const unsaved = "Sign-in did not finish. "
 	switch snapshot.Selection {
 	case account.SignedOut:
 		return unsaved + "This device is still signed out."
 	case account.Selected:
-		if snapshot.State == account.Ready && (snapshot.Allowance == serviceauthority.AllowanceAvailable || snapshot.Allowance == serviceauthority.AllowancePrioritySpent) {
+		if snapshot.HasUsableAllowance() {
 			return unsaved + fmt.Sprintf("New shares on official relays still use account %s.", snapshot.Account)
 		}
 		return unsaved + fmt.Sprintf("Account %s is still selected.", snapshot.Account)

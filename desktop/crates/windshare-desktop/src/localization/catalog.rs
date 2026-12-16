@@ -123,6 +123,8 @@ messages! {
     AccountSignInAgain => ("Sign in again.", "请重新登录。"),
     AccountUseNewPassword => ("Try signing in with your new username and password.", "请尝试使用刚设置的用户名和密码登录。"),
     AccountSignInIfConfigured => ("If you set a password, sign in to this account. You can also switch accounts or choose another relay.", "若已设置密码，可重新登录此账号。也可以切换账号或选择其他中转。"),
+    AccountLoginAttention => ("Check your sign-in result.", "请查看登录结果。"),
+    ReloadAccount => ("Reload account", "重新读取账号"),
     AccountCheckSelection => ("Check the active account.", "请确认当前账号。"),
     AccountCredentialOwner => ("That credential belongs to another account.", "该凭据属于其他账号。"),
     EmailRegistrationDisabled => ("Email registration is currently disabled.", "当前未开放邮箱注册。"),

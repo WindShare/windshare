@@ -133,6 +133,7 @@ impl Runtime {
                 at_capacity: false,
             },
             account: AccountView {
+                has_usable_allowance: true,
                 status: AccountStatus {
                     profile_review: windshare_host::PendingProfileReview::default(),
                     registration_code_revision: 0,
@@ -333,6 +334,20 @@ impl Desktop {
             self.refresh_retained_receives(cx);
         }
         self.notify_receive_transitions(previous_model, model, cx);
+        if self
+            .account_ui
+            .background_login_failed(previous_model, model)
+        {
+            self.notify_with_action(
+                Text::AccountLoginAttention,
+                Some((
+                    Text::ViewAccount,
+                    Icon::User,
+                    crate::model::Action::SettingsSection(crate::model::SettingsSection::Account),
+                )),
+                cx,
+            );
+        }
         let notice = model.preferences.community_notice;
         if self.community_notice.observe(notice) {
             tracing::info!(

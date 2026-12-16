@@ -197,9 +197,9 @@ fn unsaved_login_and_superseded_actions_preserve_their_recovery_scope() {
     };
     let receipts = engine_receipts();
     let login = &receipts["login"];
-    assert_eq!(login.effect, None);
+    assert_eq!(login.effect, Some(super::AccountEffect::LoginNotSaved));
     assert_eq!(login.recovery, Some(Recovery::SignInAgain));
-    assert!(!login.offers_login());
+    assert!(login.offers_login());
     assert!(!login.ends_edit());
     assert_eq!(
         receipts["registration"].effect,
