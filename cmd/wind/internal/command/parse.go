@@ -117,8 +117,10 @@ func parseFlags(fs *FlagSet, args []string, allowPositionals bool) ([]string, er
 	return positionals, nil
 }
 
-type boolFlag interface {
-	IsBoolFlag() bool
+// Custom flag values can opt into the same switch syntax as BoolVar.
+func isSwitch(value flag.Value) bool {
+	candidate, ok := value.(interface{ IsBoolFlag() bool })
+	return ok && candidate.IsBoolFlag()
 }
 
 func parseOptionHeader(arg string) (prefix, name, value string, hasValue bool, err error) {
@@ -164,7 +166,7 @@ func parseFlagOccurrence(fs *flag.FlagSet, args []string) (int, error) {
 		return 0, classifyUnregisteredOption(prefix, name, hasValue)
 	}
 	option := formatOptionName(registered.Name)
-	if candidate, ok := registered.Value.(boolFlag); ok && candidate.IsBoolFlag() {
+	if isSwitch(registered.Value) {
 		if !hasValue {
 			value = "true"
 		}

@@ -14,12 +14,19 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
-// Synopsis is the single source of truth for config command lines shared
-// between configcommand.Usage and top-level wind usage.
-const Synopsis = command.Name + " config import <file|-> [--front-url <url>] [-v|--verbose]"
+var (
+	verboseOption  = command.Option{Name: "verbose", Aliases: []string{"v"}}
+	frontURLOption = command.Option{Name: "front-url", Placeholder: "url"}
+)
 
-const Usage = "Usage: " + Synopsis + "\n" +
-	"  Replace sharing defaults; --front-url saves the website address; '-' reads JSON from stdin.\n"
+func Synopsis() string {
+	return command.Name + " config import <file|-> [" + frontURLOption.Syntax() + "] [" + verboseOption.Syntax() + "]"
+}
+
+func importUsage() string {
+	return "Usage: " + Synopsis() + "\n" +
+		"  Replace sharing defaults; --front-url saves the website address; '-' reads JSON from stdin.\n"
+}
 
 // Runner keeps the destination authority injected so embedded callers cannot
 // accidentally modify the developer's personal configuration.
@@ -37,7 +44,7 @@ func (runner Runner) Command() command.Node {
 		Name:        "config",
 		UnknownNoun: "action",
 		Output:      runner.Output,
-		Usage:       func() { command.WriteLines(runner.Output, Usage) },
+		Usage:       func() { command.WriteLines(runner.Output, importUsage()) },
 		Subcommands: []command.Node{
 			command.Leaf(command.LeafSpec{Name: "import", Run: runner.runImport}),
 		},
@@ -168,7 +175,7 @@ func (runner Runner) reportSaveError(log *slog.Logger, err error) command.ExitCo
 
 func (runner Runner) reportParseError(err error) command.ExitCode {
 	if errors.Is(err, command.ErrHelp) {
-		runner.writeLine("%s", Usage)
+		runner.writeLine("%s", importUsage())
 		return command.ExitOK
 	}
 	parsed, ok := errors.AsType[configParseError](err)
@@ -180,7 +187,7 @@ func (runner Runner) reportParseError(err error) command.ExitCode {
 		runner.writeLine("%s", parsed.Error())
 	}
 	if parsed.showUsage {
-		runner.writeLine("%s", Usage)
+		runner.writeLine("%s", importUsage())
 	}
 	return command.ParseExitCode(err)
 }
@@ -233,12 +240,8 @@ func (err configParseError) Unwrap() error { return err.cause }
 func parseImport(args []string) (importRequest, error) {
 	var request importRequest
 	flags := command.NewFlagSet("config import")
-	flags.BoolVar(&request.verbose, false, command.Option{
-		Name: "verbose", Aliases: []string{"v"}, Usage: "emit structured import diagnostics",
-	})
-	flags.StringVar(&request.frontURL, "", command.Option{
-		Name: "front-url", Placeholder: "url", Usage: "save this frontend base URL for future shares",
-	})
+	flags.BoolVar(&request.verbose, false, verboseOption)
+	flags.StringVar(&request.frontURL, "", frontURLOption)
 	paths, err := command.ParseInterleaved(flags, args)
 	if err != nil {
 		if errors.Is(err, command.ErrHelp) {
@@ -251,7 +254,7 @@ func parseImport(args []string) (importRequest, error) {
 	}
 	// Validate after flag parsing so --front-url preserves relayconfig.ErrFrontURL
 	// while omitting the flag stays valid.
-	if flags.WasSet("front-url") {
+	if flags.WasSet(frontURLOption.Name) {
 		if err := relayconfig.ValidateFrontURL(request.frontURL); err != nil {
 			return importRequest{}, configParseError{label: "config import", cause: err}
 		}

@@ -16,13 +16,18 @@ import (
 	"golang.org/x/term"
 )
 
-// Synopsis is the single source of truth for account command lines shared
-// between accountcommand.Usage and top-level wind usage.
-const Synopsis = "  " + command.Name + " account status [--json] | register | resume | refresh\n" +
-	"  " + command.Name + " account login <username> | password <username> [--password-stdin]\n" +
-	"  " + command.Name + " account email <address> | verify <code> | revoke <credential>"
+var (
+	jsonOption          = command.Option{Name: "json"}
+	passwordStdinOption = command.Option{Name: "password-stdin"}
+)
 
-const Usage = "Usage:\n" + Synopsis
+func Synopsis() string {
+	return "  " + command.Name + " account status [" + jsonOption.Syntax() + "] | register | resume | refresh\n" +
+		"  " + command.Name + " account login <username> | password <username> [" + passwordStdinOption.Syntax() + "]\n" +
+		"  " + command.Name + " account email <address> | verify <code> | revoke <credential>"
+}
+
+func accountUsage() string { return "Usage:\n" + Synopsis() }
 
 type usageError struct{ message string }
 
@@ -96,7 +101,7 @@ func Command(
 		Name:        "account",
 		UnknownNoun: "action",
 		Output:      output,
-		Usage:       func() { command.WriteLines(output, Usage) },
+		Usage:       func() { command.WriteLines(output, accountUsage()) },
 		OnEmpty:     func(ctx context.Context) command.ExitCode { return run(ctx, Request{action: "status"}) },
 		Subcommands: []command.Node{
 			action("status", parseAccountStatus),
@@ -116,7 +121,7 @@ func parseAccountStatus(action string, rest []string, output command.LineOutput)
 	var req Request
 	req.action = action
 	flags := command.NewFlagSet("account " + action)
-	flags.BoolVar(&req.jsonOutput, false, command.Option{Name: "json", Usage: "write account status as JSON"})
+	flags.BoolVar(&req.jsonOutput, false, jsonOption)
 	if code, ok := projectAccountFlagParse(output, "account "+action, command.ParseNoPositionals(flags, rest)); !ok {
 		return Request{}, code, false
 	}
@@ -135,13 +140,13 @@ func parseAccountPasswordAction(action string, rest []string, output command.Lin
 	var req Request
 	req.action = action
 	flags := command.NewFlagSet("account " + action)
-	flags.BoolVar(&req.passwordStdin, false, command.Option{Name: "password-stdin", Usage: "read password from standard input"})
+	flags.BoolVar(&req.passwordStdin, false, passwordStdinOption)
 	positionals, err := command.ParseInterleaved(flags, rest)
 	if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
 		return Request{}, code, false
 	}
 	if len(positionals) != 1 || positionals[0] == "" {
-		command.WriteLines(output, Usage)
+		command.WriteLines(output, accountUsage())
 		return Request{}, command.ExitUsage, false
 	}
 	req.value = positionals[0]
@@ -155,7 +160,7 @@ func parseAccountSingleArgAction(action string, rest []string, output command.Li
 		return Request{}, code, false
 	}
 	if len(positionals) != 1 || positionals[0] == "" {
-		command.WriteLines(output, Usage)
+		command.WriteLines(output, accountUsage())
 		return Request{}, command.ExitUsage, false
 	}
 	return Request{action: action, value: positionals[0]}, command.ExitOK, true
@@ -167,7 +172,7 @@ func parseAccountRevoke(action string, rest []string, output command.LineOutput)
 		return Request{}, code, false
 	}
 	if len(positionals) != 1 || positionals[0] == "" {
-		command.WriteLines(output, Usage)
+		command.WriteLines(output, accountUsage())
 		return Request{}, command.ExitUsage, false
 	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(positionals[0])
@@ -200,7 +205,7 @@ func projectAccountFlagParse(output command.LineOutput, label string, err error)
 		return command.ExitOK, true
 	}
 	if errors.Is(err, command.ErrHelp) {
-		command.WriteLines(output, Usage)
+		command.WriteLines(output, accountUsage())
 		return command.ExitOK, false
 	}
 	command.WriteLinef(output, "%s: %v", label, err)
@@ -287,7 +292,7 @@ func (runner Runner) execute(ctx context.Context, request Request) error {
 	case "revoke":
 		return runner.revoke(ctx, request.credential)
 	default:
-		return usageError{message: Usage}
+		return usageError{message: accountUsage()}
 	}
 }
 

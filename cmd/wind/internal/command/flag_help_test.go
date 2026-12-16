@@ -36,6 +36,41 @@ func TestExplicitAliasesShareOneOptionAndParserValue(t *testing.T) {
 	}
 }
 
+type customSwitch struct{ observedValue }
+
+func (*customSwitch) IsBoolFlag() bool { return true }
+
+func TestRegistrationMatchesParserArity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		register func(*FlagSet)
+	}{
+		{"switch with value", func(fs *FlagSet) { fs.BoolVar(new(bool), false, Option{Name: "v", Placeholder: "value"}) }},
+		{"missing string value", func(fs *FlagSet) { fs.StringVar(new(string), "", Option{Name: "o"}) }},
+		{"missing callback value", func(fs *FlagSet) { fs.Func(Option{Name: "set"}, func(string) error { return nil }) }},
+		{"missing custom value", func(fs *FlagSet) { fs.Var(new(observedValue), Option{Name: "mode"}) }},
+		{"custom switch with value", func(fs *FlagSet) { fs.Var(new(customSwitch), Option{Name: "quiet", Placeholder: "value"}) }},
+		{"bracketed value", func(fs *FlagSet) { fs.StringVar(new(string), "", Option{Name: "o", Placeholder: "<path>"}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Error("accepted a declaration that disagrees with the parser")
+				}
+			}()
+			tc.register(NewFlagSet("example"))
+		})
+	}
+
+	fs := NewFlagSet("example")
+	sw := new(customSwitch)
+	fs.Var(sw, Option{Name: "quiet", Aliases: []string{"q"}})
+	rest, err := ParseInterleaved(fs, []string{"-q", "file"})
+	if err != nil || sw.text != "true" || len(rest) != 1 || rest[0] != "file" {
+		t.Fatalf("custom switch consumed a positional: value=%q rest=%v err=%v", sw.text, rest, err)
+	}
+}
+
 type observedValue struct {
 	text  string
 	reads int

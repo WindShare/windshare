@@ -8,6 +8,11 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 )
 
+var (
+	rootOption = command.Option{Name: "o", Placeholder: "directory"}
+	itemOption = command.Option{Name: "item", Placeholder: "N"}
+)
+
 // List and discard accept no positional arguments. ParseNoPositionals stops at
 // the first positional or "--" so later tokens cannot be reinterpreted as help.
 type flagRequestParser struct{}
@@ -18,7 +23,7 @@ func (flagRequestParser) ParseRoot(
 ) (resumeRootRequest, error) {
 	flags := command.NewFlagSet(action)
 	var rootPath resumeRootPathFlag
-	flags.Var(&rootPath, command.Option{Name: "o", Placeholder: "directory", Usage: "output directory (required)"})
+	flags.Var(&rootPath, rootOption)
 	if err := command.ParseNoPositionals(flags, args); err != nil {
 		return resumeRootRequest{}, err
 	}
@@ -35,9 +40,9 @@ func (flagRequestParser) ParseRoot(
 func (flagRequestParser) ParseDiscard(args []string) (resumeDiscardRequest, error) {
 	flags := command.NewFlagSet("resume discard")
 	var rootPath resumeRootPathFlag
-	flags.Var(&rootPath, command.Option{Name: "o", Placeholder: "directory", Usage: "output directory (required)"})
+	flags.Var(&rootPath, rootOption)
 	var item resumeItemNumberFlag
-	flags.Var(&item, command.Option{Name: "item", Placeholder: "N", Usage: "one current inventory item number (required)"})
+	flags.Var(&item, itemOption)
 	if err := command.ParseNoPositionals(flags, args); err != nil {
 		return resumeDiscardRequest{}, err
 	}

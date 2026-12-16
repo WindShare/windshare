@@ -5,6 +5,7 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // Option describes one argument across all its spellings. A placeholder is
@@ -14,7 +15,7 @@ type Option struct {
 	Name        string
 	Aliases     []string
 	Placeholder string // Omit for switches. Value options use the synopsis label without angle brackets.
-	Usage       string
+	Usage       string // Description for detailed help. Compact command groups use Syntax only.
 }
 
 type registeredOption struct {
@@ -70,9 +71,19 @@ func (fs *FlagSet) Var(value flag.Value, opt Option) {
 }
 
 func (fs *FlagSet) register(opt Option, defaultText string) {
+	// Like duplicate names, mismatched arity is a registration bug. Reject it
+	// before a command can advertise syntax its parser will not accept.
+	value := fs.parser.Lookup(opt.Name).Value
+	if isSwitch(value) {
+		if opt.Placeholder != "" {
+			panic(formatOptionName(opt.Name) + ": a switch cannot have a placeholder")
+		}
+	} else if opt.Placeholder == "" || strings.ContainsAny(opt.Placeholder, " <>\t\r\n") {
+		panic(formatOptionName(opt.Name) + ": expected a bare value placeholder")
+	}
 	opt.Aliases = slices.Clone(opt.Aliases)
 	for _, alias := range opt.Aliases {
-		fs.parser.Var(fs.parser.Lookup(opt.Name).Value, alias, opt.Usage)
+		fs.parser.Var(value, alias, opt.Usage)
 	}
 	fs.options = append(fs.options, registeredOption{Option: opt, defaultText: defaultText})
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/cmd/wind/internal/networkcommand"
+	"github.com/windshare/windshare/cmd/wind/internal/resumecommand"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
@@ -179,7 +180,7 @@ func newReceiveFlagSet(cmd receiveCommand) (*command.FlagSet, *receiveFlagValues
 	case receiveResumeRetry:
 		values.admission = engine.ReceiveResumeExisting
 		flags.StringVar(&values.operation, "", command.Option{
-			Name: "operation", Placeholder: "id", Usage: "resume the download identified by operation_id in wind resume list",
+			Name: "operation", Placeholder: "id", Usage: "use operation_id from " + resumecommand.ListSynopsis(),
 		})
 	default:
 		return nil, nil, command.ErrInternal
