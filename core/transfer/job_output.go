@@ -1,8 +1,10 @@
 package transfer
 
 import (
+	"cmp"
 	"context"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -180,6 +182,13 @@ func (r *jobRun) rejectCommitSettlement(
 }
 
 func (r *jobRun) releaseRevision(ctx context.Context, plan plannedFile, lease RevisionHandle) {
+	r.releaseRevisionInOrder(ctx, plan, lease, r.nextRevisionReleaseOrder)
+	r.nextRevisionReleaseOrder++
+}
+
+func (r *jobRun) releaseRevisionInOrder(
+	ctx context.Context, plan plannedFile, lease RevisionHandle, order uint64,
+) {
 	parent := r.callerCtx
 	if parent == nil {
 		parent = ctx
@@ -200,6 +209,7 @@ func (r *jobRun) releaseRevision(ctx context.Context, plan plannedFile, lease Re
 				FileID: plan.file, Path: plan.failurePath(), Cause: fault.CauseOf(err),
 				Fault: fault.FaultOf(err), Interruption: closedInterruption(err),
 			})
+			r.revisionCleanupOrders = append(r.revisionCleanupOrders, order)
 		} else if r.omittedRevisionCleanupFailures != ^uint64(0) {
 			r.omittedRevisionCleanupFailures++
 		}
@@ -209,8 +219,14 @@ func (r *jobRun) releaseRevision(ctx context.Context, plan plannedFile, lease Re
 }
 
 // maximumBackgroundRevisionReleases bounds accepted-file lease releases still
-// awaiting their RELEASE_LEASE response while the worker opens the next file. It
-// stays well below the sender's per-session active lease limit.
+// awaiting their RELEASE_LEASE response while the worker opens the next file.
+// Each file costs the worker at least two response round trips (open and first
+// block) while its release needs one, so normally at most one release is
+// pending; 4 leaves headroom for releases that settle slowly. With stalled
+// releases one receiver therefore holds at most 5 sender leases: well under the
+// per-session limit of 32, though many concurrent receivers of one share could
+// still meet the cross-session share or process limits and wait through
+// revisionwait like any other capacity denial.
 const maximumBackgroundRevisionReleases = 4
 
 // revisionReleaseQueue runs remote cleanup for accepted files behind the next
@@ -222,6 +238,9 @@ type revisionReleaseQueue struct {
 	group sync.WaitGroup
 }
 
+// start blocks while maximumBackgroundRevisionReleases releases are pending.
+// That wait does not watch ctx, but each release uses callerCtx and the
+// settlement timeout, so cancellation returns pending releases promptly.
 func (q *revisionReleaseQueue) start(release func()) {
 	q.once.Do(func() { q.slots = make(chan struct{}, maximumBackgroundRevisionReleases) })
 	q.slots <- struct{}{}
@@ -239,11 +258,39 @@ func (q *revisionReleaseQueue) wait() { q.group.Wait() }
 // was already accepted. Remote cleanup cannot retract that settlement, so it
 // need not delay the next file; releaseRevision still bounds the RPC and
 // records its failure, and the transfer worker joins it before finishing.
+// Call it only from the transfer queue worker: that worker owns the join and
+// the release ordering, and transferPlannedFile runs only there.
 func (r *jobRun) releaseAcceptedRevision(ctx context.Context, plan plannedFile, lease RevisionHandle) {
-	r.revisionReleases.start(func() { r.releaseRevision(ctx, plan, lease) })
+	order := r.nextRevisionReleaseOrder
+	r.nextRevisionReleaseOrder++
+	r.revisionReleases.start(func() { r.releaseRevisionInOrder(ctx, plan, lease, order) })
+}
+
+// sortRevisionCleanupFailures restores worker (file) order, which background
+// releases can otherwise report out of order. Call it only after the releases
+// are joined.
+func (r *jobRun) sortRevisionCleanupFailures() {
+	type ordered struct {
+		order   uint64
+		failure RevisionCleanupFailure
+	}
+	r.failureMu.Lock()
+	defer r.failureMu.Unlock()
+	entries := make([]ordered, len(r.revisionCleanupFailures))
+	for index, failure := range r.revisionCleanupFailures {
+		entries[index] = ordered{order: r.revisionCleanupOrders[index], failure: failure}
+	}
+	slices.SortStableFunc(entries, func(a, b ordered) int { return cmp.Compare(a.order, b.order) })
+	for index, entry := range entries {
+		r.revisionCleanupFailures[index] = entry.failure
+	}
 }
 
 func (r *jobRun) finish(ctx context.Context) JobResult {
+	// The transfer worker already joined its background releases; joining again
+	// is a safety net so the snapshot and its order never race a late release.
+	r.revisionReleases.wait()
+	r.sortRevisionCleanupFailures()
 	if r.terminationCause == nil && r.settlementFailure == nil {
 		if cause := context.Cause(ctx); cause != nil {
 			r.terminationCause = fault.FromCancellation(ctx, cause)

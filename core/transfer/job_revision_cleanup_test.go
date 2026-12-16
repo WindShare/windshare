@@ -605,3 +605,41 @@ func TestAcceptedFileReleasesStayBounded(t *testing.T) {
 		}
 	})
 }
+
+func TestRevisionCleanupFailuresKeepFileOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		output := newJobOutput(transferID[catalog.ShareInstance](97))
+		revisions := &jobRevisionClient{}
+		const fileCount = 3
+		job, files := multiFileJob(t, output, revisions, fileCount)
+		job.settlementTimeout = time.Second
+		releaseErr := errors.New("sender did not confirm the release")
+		lastReleased := make(chan struct{})
+		job.revisions = blockingReleaseRevisionClient{
+			jobRevisionClient: revisions,
+			onRelease: func(releaseCtx context.Context, handle RevisionHandle) error {
+				if handle == revisions.opened[files[0]].Handle {
+					// The first file's release settles only after the last one's.
+					select {
+					case <-lastReleased:
+					case <-releaseCtx.Done():
+					}
+				}
+				if handle == revisions.opened[files[fileCount-1]].Handle {
+					close(lastReleased)
+				}
+				return releaseErr
+			},
+		}
+
+		result := job.Run(context.Background())
+		if result.Outcome != DirectTreeOutcomeSuccess || len(result.RevisionCleanupFailures) != fileCount {
+			t.Fatalf("result=%+v cleanup=%+v", result, result.RevisionCleanupFailures)
+		}
+		for index, failure := range result.RevisionCleanupFailures {
+			if failure.FileID != files[index] {
+				t.Fatalf("cleanup failure %d belongs to %v, want %v", index, failure.FileID, files[index])
+			}
+		}
+	})
+}

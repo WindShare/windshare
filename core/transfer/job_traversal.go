@@ -277,6 +277,11 @@ type jobRun struct {
 	catalogTraversalComplete       bool
 	rootGeneration                 catalog.DirectoryGeneration
 	replayCacheRemaining           uint64
+	// nextRevisionReleaseOrder numbers releases in worker order, and
+	// revisionCleanupOrders parallels revisionCleanupFailures so finish can
+	// restore file order after background releases settle out of order.
+	nextRevisionReleaseOrder uint64
+	revisionCleanupOrders    []uint64
 	// This sender-authenticity ledger covers every discovered catalog node,
 	// including nodes never admitted to output. Destination-mutation claims belong
 	// exclusively behind DirectTreeSession and must never be merged into this ledger.
