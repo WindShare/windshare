@@ -1,6 +1,6 @@
 use super::{AccountFormError, AccountPage, EmailPurpose};
 use crate::localization::Text;
-use windshare_host::{AccountAction, AccountRequest, Model, SelectedDevice};
+use windshare_host::{AccountRecovery, AccountState, Model, SelectedDevice};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct AccountFailureHandoff {
@@ -17,13 +17,9 @@ pub enum AccountSetup {
 }
 
 impl AccountSetup {
-    fn pending(model: &Model) -> Option<Self> {
-        if let AccountRequest::Pending {
-            id,
-            action: AccountAction::Login,
-        } = &model.account_request
-        {
-            return Some(Self::Login(id.clone()));
+    fn unresolved(model: &Model) -> Option<Self> {
+        if let Some(id) = model.unresolved_login_id() {
+            return Some(Self::Login(id.to_owned()));
         }
         model
             .in_flight_registration_id()
@@ -107,7 +103,7 @@ impl AccountSettingsState {
                 error,
             });
         }
-        if error.is_some() || AccountSetup::pending(model).as_ref() == Some(&request) {
+        if error.is_some() || AccountSetup::unresolved(model).as_ref() == Some(&request) {
             *self = Self::Background(request);
         }
         None
@@ -134,7 +130,7 @@ impl AccountSettingsState {
         model: &Model,
         settings_visible: bool,
     ) -> Option<&str> {
-        if let Some(request) = AccountSetup::pending(model) {
+        if let Some(request) = AccountSetup::unresolved(model) {
             return self.attach(request, settings_visible);
         }
         if settings_visible && matches!(self, Self::Background(_)) {
@@ -144,7 +140,7 @@ impl AccountSettingsState {
     }
 
     pub(super) fn enter_settings(&mut self, model: &Model) -> Option<&str> {
-        if let Some(request) = AccountSetup::pending(model) {
+        if let Some(request) = AccountSetup::unresolved(model) {
             return self.attach(request, true);
         }
         if let Self::Background(request) = std::mem::take(self)
@@ -156,7 +152,7 @@ impl AccountSettingsState {
     }
 
     pub(super) fn leave_settings(&mut self, model: &Model) -> Option<&str> {
-        if let Some(request) = AccountSetup::pending(model) {
+        if let Some(request) = AccountSetup::unresolved(model) {
             return self.attach(request, false);
         }
         if !matches!(self, Self::Background(_)) {
@@ -165,10 +161,12 @@ impl AccountSettingsState {
         None
     }
 
-    pub(crate) fn background_login_failed(&self, previous: &Model, current: &Model) -> bool {
+    // The first failure can require a reload. Notify again only when that
+    // read establishes the outcome while the user is still away.
+    pub(crate) fn background_login_changed(&self, previous: &Model, current: &Model) -> bool {
         matches!(self, Self::Background(request @ AccountSetup::Login(_))
-            if previous.account_request.is_pending()
-                && previous.account_request.id() == Some(request.id())
+            if previous.unresolved_login_id() == Some(request.id())
+                && (previous.account_request.is_pending() || current.unresolved_login_id().is_none())
                 && request.feedback(current).is_some())
     }
 
@@ -181,7 +179,23 @@ impl AccountSettingsState {
         match self {
             Self::Inline(request) => request.feedback(model).map(Err),
             Self::Refresh { id, device } if view.status.selected() == Some(device) => {
-                AccountFormError::for_request(model, id).map(Err)
+                // Only a refresh is about the device described by the allowance
+                // card. A sign-in can fail for a different account for the same reason.
+                let error = AccountFormError::for_request(model, id)?;
+                if let AccountFormError::Command { receipt, .. } = &error
+                    && receipt.config_failure.is_none()
+                    && (receipt.recovery == Some(AccountRecovery::WaitForRetry)
+                        || matches!(
+                            view.status.state,
+                            AccountState::Denied | AccountState::TemporarilyUnavailable
+                        ) && view
+                            .status
+                            .failure
+                            .is_some_and(|issue| issue.same_cause(receipt.issue)))
+                {
+                    return None;
+                }
+                Some(Err(error))
             }
             _ => None,
         }

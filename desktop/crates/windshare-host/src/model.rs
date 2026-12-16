@@ -259,6 +259,24 @@ impl Model {
             || self.account.as_ref().is_some_and(crate::AccountView::busy)
     }
 
+    /// A completed command can still be waiting for the account file. Check
+    /// both receipts so a later unrelated read error cannot revive a seen result.
+    pub fn unresolved_login_id(&self) -> Option<&str> {
+        match &self.account_request {
+            crate::AccountRequest::Pending {
+                id,
+                action: crate::AccountAction::Login,
+            } => Some(id),
+            crate::AccountRequest::Failed { id, error } if error.awaits_login_readback() => self
+                .account
+                .as_ref()?
+                .command_feedback(id, error)?
+                .awaits_login_readback()
+                .then_some(id),
+            _ => None,
+        }
+    }
+
     /// A request for another code can also recover an already issued registration.
     pub const fn in_flight_registration_id(&self) -> Option<&str> {
         match &self.account_request {

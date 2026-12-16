@@ -178,8 +178,8 @@ fn dismissed_login_tracks_only_its_own_unseen_result() {
 
     let mut state = AccountSettingsState::default();
     assert_eq!(state.observe_overlay_dismissed(&pending, false), Some(id));
-    assert!(state.background_login_failed(&pending, &failed));
-    assert!(!state.background_login_failed(&failed, &failed));
+    assert!(state.background_login_changed(&pending, &failed));
+    assert!(!state.background_login_changed(&failed, &failed));
     assert!(
         state
             .prepare_modal(AccountPage::Registration, &failed)
@@ -202,11 +202,100 @@ fn dismissed_login_tracks_only_its_own_unseen_result() {
 
     assert_eq!(state.observe_overlay_dismissed(&pending, true), Some(id));
     assert!(state.inline_feedback(&failed).is_some());
-    assert!(!state.background_login_failed(&pending, &failed));
+    assert!(!state.background_login_changed(&pending, &failed));
     if let AccountRequest::Failed { error, .. } = &mut failed.account_request {
         error.issue.selection_changed = true;
     }
     assert!(state.inline_feedback(&failed).is_none());
+}
+
+#[test]
+fn a_dismissed_login_tracks_the_readback_until_the_result_is_seen() {
+    use windshare_host::{AccountEffect, AccountSelection};
+
+    let receipts: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../testdata/network/account-failures.json"
+    ))
+    .unwrap();
+    let id = "login-readback";
+    // The local request keeps its first failure. Only the host operation
+    // changes when a later read settles that write.
+    let snapshot = |account: &str, state, result: &str| {
+        let mut model = model_with(
+            account,
+            state,
+            AccountRequest::Failed {
+                id: id.into(),
+                error: serde_json::from_value(receipts["login_unconfirmed"].clone()).unwrap(),
+            },
+        );
+        let view = model.account.as_mut().unwrap();
+        if state == AccountState::StorageError {
+            view.status.selection = AccountSelection::Unknown;
+        }
+        view.operation = Some(
+            serde_json::from_value(serde_json::json!({
+                "id": id, "state": "failed", "error": receipts[result],
+            }))
+            .unwrap(),
+        );
+        model
+    };
+    let waiting = snapshot("", AccountState::StorageError, "login_unconfirmed");
+    assert!(!waiting.account_busy());
+    let mut state = AccountSettingsState::default();
+    assert_eq!(state.observe_overlay_dismissed(&waiting, true), Some(id));
+    assert_eq!(state.leave_settings(&waiting), Some(id));
+    assert!(!state.background_login_changed(&waiting, &waiting));
+
+    for (account, receipt, effect) in [
+        ("old", "login", AccountEffect::LoginNotSaved),
+        ("new", "login_published", AccountEffect::Applied),
+    ] {
+        let settled = snapshot(account, AccountState::Ready, receipt);
+        let mut away = state.clone();
+        assert!(away.background_login_changed(&waiting, &settled));
+        assert!(!away.background_login_changed(&settled, &settled));
+        assert_eq!(away.enter_settings(&settled), Some(id));
+        assert!(matches!(away.inline_feedback(&settled),
+            Some(Err(AccountFormError::Command { receipt, .. })) if receipt.effect == Some(effect)
+        ));
+        away.leave_settings(&settled);
+        assert_eq!(away.enter_settings(&settled), None);
+    }
+}
+
+#[test]
+fn only_refresh_can_duplicate_the_selected_devices_refusal() {
+    use windshare_host::AccountAttempt;
+
+    let mut failure = AccountFailure::new(AccountFailureCode::AccountBlocked);
+    failure.attempt = Some(AccountAttempt::Rejected(AccountAction::Login));
+    let mut model = model_with(
+        "selected",
+        AccountState::Denied,
+        AccountRequest::Failed {
+            id: "switch".into(),
+            error: failure.clone(),
+        },
+    );
+    let view = model.account.as_mut().unwrap();
+    view.status.failure = Some(failure.issue);
+    let device = view.status.selected().unwrap().clone();
+    let login = AccountSettingsState::Inline(AccountSetup::Login("switch".into()));
+    assert!(login.inline_feedback(&model).is_some());
+
+    failure.attempt = Some(AccountAttempt::Rejected(AccountAction::Refresh));
+    model.account_request = AccountRequest::Failed {
+        id: "refresh".into(),
+        error: failure,
+    };
+    let refresh = AccountSettingsState::Refresh {
+        id: "refresh".into(),
+        device,
+    };
+    assert!(refresh.inline_feedback(&model).is_none());
+    assert!(login.inline_feedback(&model).is_none());
 }
 
 #[test]

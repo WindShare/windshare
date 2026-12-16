@@ -336,7 +336,7 @@ impl Desktop {
         self.notify_receive_transitions(previous_model, model, cx);
         if self
             .account_ui
-            .background_login_failed(previous_model, model)
+            .background_login_changed(previous_model, model)
         {
             self.notify_with_action(
                 Text::AccountLoginAttention,

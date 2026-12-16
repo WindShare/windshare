@@ -311,6 +311,16 @@ impl AccountFailure {
         }
     }
 
+    // The host can finish the request before a local read establishes the
+    // selected device. A superseded request also says CheckAccount, permanently.
+    pub(crate) const fn awaits_login_readback(&self) -> bool {
+        matches!(
+            self.attempt,
+            Some(AccountAttempt::Confirmed(AccountAction::Login))
+        ) && !self.issue.selection_changed
+            && matches!(self.recovery, Some(AccountRecovery::CheckAccount))
+    }
+
     // A published registration ends onboarding before the local durability
     // warning is displayed. Only that operation may follow the new selection.
     pub const fn belongs_to_registration(&self, status: &AccountStatus) -> bool {

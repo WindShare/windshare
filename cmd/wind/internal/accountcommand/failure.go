@@ -114,9 +114,9 @@ func unsavedLoginMessage(snapshot account.Snapshot) string {
 		return unsaved + "This device is still signed out."
 	case account.Selected:
 		if snapshot.HasUsableAllowance() {
-			return unsaved + fmt.Sprintf("New shares on official relays still use account %s.", snapshot.Account)
+			return unsaved + fmt.Sprintf("New shares on official relays still use the previous sign-in for account %s.", snapshot.Account)
 		}
-		return unsaved + fmt.Sprintf("Account %s is still selected.", snapshot.Account)
+		return unsaved + fmt.Sprintf("Account %s is still selected with its previous device credential.", snapshot.Account)
 	default:
 		return unsaved + "The current account could not be confirmed."
 	}

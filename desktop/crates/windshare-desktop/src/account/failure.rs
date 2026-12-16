@@ -136,6 +136,9 @@ fn format_issue_message(
     );
     let editing_address = matches!(page, AccountPage::Email(_, EmailStep::Address));
     let primary = match issue.code {
+        Code::AccountBlocked if matches!(attempt, Some(Attempt::Rejected(Action::Login))) => {
+            Text::AccountLoginBlocked
+        }
         Code::AccountSetupChanged if editing_address && code_available => {
             Text::AccountDeliveryAvailable
         }

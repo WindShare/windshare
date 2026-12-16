@@ -10,7 +10,7 @@ use crate::{
     network::setting_row,
 };
 use gpui::{App, Context, Div, FontWeight, prelude::*, px};
-use windshare_host::{AccountRecovery, AccountState, AccountView, Allowance};
+use windshare_host::{AccountState, AccountView, Allowance};
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
 
 const AVATAR_SIZE: f32 = 46.;
@@ -183,15 +183,7 @@ impl Desktop {
         if view.status.signed_out() {
             return self.account_onboarding_page(theme, view, cx);
         }
-        // The allowance card already describes a persistent refusal. A receipt
-        // with additional context (such as a failed save) still needs an alert.
-        let feedback = self.account_inline_feedback(cx).filter(|result| {
-            !matches!(result, Err(AccountFormError::Command { receipt, .. })
-                if super::failure::outcome_text(receipt).is_none() && receipt.config_failure.is_none()
-                    && (receipt.recovery == Some(AccountRecovery::WaitForRetry)
-                        || matches!(view.status.state, AccountState::Denied | AccountState::TemporarilyUnavailable)
-                            && view.status.failure.is_some_and(|issue| issue.same_cause(receipt.issue))))
-        });
+        let feedback = self.account_inline_feedback(cx);
         column()
             .gap(px(SECTION_GAP))
             .when_some(
@@ -375,7 +367,11 @@ impl Desktop {
                 .when_some(
                     account_feedback_banner(
                         feedback.as_ref(),
-                        AccountPage::Registration,
+                        if self.account_ui.showing_login() {
+                            AccountPage::Login
+                        } else {
+                            AccountPage::Registration
+                        },
                         Some(view),
                         theme,
                         cx,
