@@ -243,6 +243,10 @@ func (discovery *incrementalDirectoryDiscovery) readTerminalGeneration(
 	}
 	discovery.generation = result.Directory.Generation()
 	discovery.omittedCount = result.Directory.OmittedCount()
+	if discovery.omittedCount != 0 && discovery.request.mode != incrementalDiscoveryOpaqueMaterialization &&
+		discovery.run.job.rules.hasPathDescendant(discovery.request.path) {
+		discovery.run.omittingDirectories[discovery.request.path] = struct{}{}
+	}
 	if discovery.request.selected {
 		discovery.selection.sourceOmittedEntries = discovery.omittedCount
 	}
@@ -357,6 +361,10 @@ func (discovery *incrementalDirectoryDiscovery) acceptEntry(entry catalog.Entry)
 	if discovery.request.mode != incrementalDiscoveryOpaqueMaterialization &&
 		discovery.run.job.rules.isPathTarget(entryPath) {
 		discovery.run.matchedPaths[entryPath] = struct{}{}
+	}
+	if discovery.request.mode != incrementalDiscoveryOpaqueMaterialization &&
+		discovery.run.job.rules.hasPathDescendant(entryPath) {
+		discovery.run.pathAncestors[entryPath] = struct{}{}
 	}
 	if fileID, isFile := entry.FileID(); isFile {
 		discovery.acceptFile(entry, fileID, entryPath)

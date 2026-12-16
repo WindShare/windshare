@@ -3,6 +3,7 @@ package ordinaryoutput
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sort"
 
@@ -22,7 +23,8 @@ var (
 // Error text intentionally omits raw catalog paths so diagnostic logs stay
 // privacy-safe; callers inspect MissingPaths directly for user presentation.
 type UnmatchedSelectionError struct {
-	missingPaths []string
+	missingPaths        []string
+	omittingDirectories map[string]string
 }
 
 func NewUnmatchedSelectionError(paths []string) (*UnmatchedSelectionError, error) {
@@ -59,6 +61,17 @@ func (err *UnmatchedSelectionError) MissingPaths() []string {
 		return nil
 	}
 	return slices.Clone(err.missingPaths)
+}
+
+// OmittingDirectories maps each missing path whose nearest listed ancestor
+// directory omitted source children to that directory's catalog path. The
+// sender may have skipped the requested item itself, so absence there is not
+// proof of a receiver typo.
+func (err *UnmatchedSelectionError) OmittingDirectories() map[string]string {
+	if err == nil {
+		return nil
+	}
+	return maps.Clone(err.omittingDirectories)
 }
 
 type ShapeKind uint8

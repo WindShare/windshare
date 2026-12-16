@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"slices"
 	"time"
 
@@ -89,6 +90,10 @@ type Result struct {
 	// proved (construction-time rejection with zero Transfer, or transfer-time
 	// complete discovery) and preserved orthogonally if later cleanup fails.
 	MissingSelectionPaths []string
+	// MissingSelectionOmissions maps each MissingSelectionPaths entry whose
+	// nearest listed ancestor directory omitted source children to that
+	// directory's catalog path, because the sender may have skipped the target.
+	MissingSelectionOmissions map[string]string
 	// ItemFailures is the bounded consumer-facing projection of unfinished files
 	// and directories computed once at settlement time from transfer evidence
 	// and authoritative task verdicts.
@@ -270,6 +275,7 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr erro
 	if selectionMissing {
 		if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](cause); ok && unmatched != nil {
 			value.MissingSelectionPaths = unmatched.MissingPaths()
+			value.MissingSelectionOmissions = unmatched.OmittingDirectories()
 		}
 	}
 	if attention, ok := errors.AsType[*output.AttentionError](cause); ok && attention != nil {
@@ -339,7 +345,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		FailureClass: class,
 		CleanupError: combinedCleanup,
 		CleanupClass: localCleanupClass(combinedCleanup),
-		Value:        Result{CleanupScope: cleanup.scope(), MissingSelectionPaths: settledMissingSelectionPaths(r), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
+		Value:        Result{CleanupScope: cleanup.scope(), MissingSelectionPaths: settledMissingSelectionPaths(r), MissingSelectionOmissions: settledMissingSelectionOmissions(r), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
 	}
 	if outcome == task.OutcomeSuccess {
 		result.Value.Recovery = RecoveryOutcome{Reason: RecoveryTransferCompleted}
@@ -583,6 +589,13 @@ func settledMissingSelectionPaths(r transfer.JobResult) []string {
 		return nil
 	}
 	return slices.Clone(r.MissingSelectionPaths)
+}
+
+func settledMissingSelectionOmissions(r transfer.JobResult) map[string]string {
+	if !r.ProvesMissingSelection() {
+		return nil
+	}
+	return maps.Clone(r.MissingSelectionOmissions)
 }
 
 func completedDirectTreeResult(r transfer.JobResult) bool {

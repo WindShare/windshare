@@ -93,6 +93,21 @@ func (state *resolver) resolveWholeShare(ctx context.Context) (ShapeDecision, er
 type pathResolution struct {
 	proof      selectionRegionProof
 	hasMissing bool
+	// omittingDirectories maps missing targets to the listed directory whose
+	// generation omitted children where the target would have been.
+	omittingDirectories map[string]string
+}
+
+func (resolution *pathResolution) recordOmittingDirectory(directory, path string, target *targetTrie) {
+	if target.terminal {
+		if resolution.omittingDirectories == nil {
+			resolution.omittingDirectories = make(map[string]string)
+		}
+		resolution.omittingDirectories[path] = directory
+	}
+	for name, child := range target.children {
+		resolution.recordOmittingDirectory(directory, path+"/"+name, child)
+	}
 }
 
 func (resolution *pathResolution) recordMissing() ShapeFallbackReason {
@@ -126,7 +141,8 @@ func (state *resolver) resolveCatalogPaths(ctx context.Context) (ShapeDecision, 
 			// Every requested target was absent within the probe budget, so refuse
 			// shape materialization before any destination entry is reserved.
 			return ShapeDecision{}, &UnmatchedSelectionError{
-				missingPaths: slices.Clone(state.selection.pathTargets),
+				missingPaths:        slices.Clone(state.selection.pathTargets),
+				omittingDirectories: resolution.omittingDirectories,
 			}
 		}
 		return syntheticShape(ShapeFallbackUnresolvedTarget)
@@ -165,6 +181,9 @@ func (state *resolver) resolvePathTrieChildren(
 
 	for _, childName := range target.childNames() {
 		entry, found := matched[childName]
+		if !found && result.Directory.OmittedCount() != 0 {
+			resolution.recordOmittingDirectory(parentPath, parentPath+"/"+childName, target.children[childName])
+		}
 		fallback, err := state.resolvePathTrieChild(
 			ctx, parentPath, childName, target.children[childName],
 			entry, found, depth, ancestors, resolution,

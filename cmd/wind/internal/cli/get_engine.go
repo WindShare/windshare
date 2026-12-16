@@ -281,7 +281,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	case engine.ReceiveRetentionDiscarded:
 		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
 	}
-	a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
+	selectionCorrection := a.reportMissingSelection(result.MissingSelectionPaths, result.MissingSelectionOmissions, report.selection)
 	if recovery.ShareStopped() {
 		a.reportStoppedReceiveRecovery(result, outputDir)
 		return
@@ -318,7 +318,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	}
 	switch recovery.Reason {
 	case engine.ReceiveRecoverySelectionMissing:
-		a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
+		a.writeCompleteLine("%s --only and run wind get with the intended selection.", selectionCorrection)
 		a.reportRetainedOperationCleanup(result, outputDir)
 	case engine.ReceiveRecoveryInvalidRequest:
 		a.writeCompleteLine("Correct the request before starting another download.")
@@ -411,36 +411,49 @@ func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, output
 const maxReportedMissingSelections = 20
 
 // reportMissingSelection echoes the --only values whose canonical target the
-// complete catalog proved absent, as typed and in command-line order.
-func (a *App) reportMissingSelection(missing []string, selection receiveSelection) {
+// complete catalog proved absent, as typed and in command-line order. A value
+// whose nearest listed folder had items the sender skipped is marked with that
+// folder, because the sender may have skipped the requested item itself. It
+// returns how the closing --only correction advice starts.
+func (a *App) reportMissingSelection(missing []string, omissions map[string]string, selection receiveSelection) string {
 	if len(missing) == 0 {
-		return
+		return "Correct"
 	}
 	absent := make(map[string]struct{}, len(missing))
 	for _, path := range missing {
 		absent[path] = struct{}{}
 	}
-	named := make([]string, 0, len(missing))
+	named, canonical := make([]string, 0, len(missing)), make([]string, 0, len(missing))
 	for index, path := range selection.paths {
 		if _, found := absent[path]; found {
-			named = append(named, selection.typed[index])
+			named, canonical = append(named, selection.typed[index]), append(canonical, path)
 			delete(absent, path)
 		}
 	}
 	// Name a canonical target the CLI cannot map back rather than hide it.
 	for _, path := range missing {
 		if _, found := absent[path]; found {
-			named = append(named, path)
+			named, canonical = append(named, path), append(canonical, path)
 		}
 	}
 	a.writeCompleteLine("Not found in this share:")
-	for _, value := range named[:min(len(named), maxReportedMissingSelections)] {
+	correction := "Correct"
+	for index, value := range named[:min(len(named), maxReportedMissingSelections)] {
+		if directory, skipped := omissions[canonical[index]]; skipped {
+			a.writeCompleteLine("  --only %q (the sender skipped items in %q)", value, directory)
+			correction = "Otherwise, correct"
+			continue
+		}
 		a.writeCompleteLine("  --only %q", value)
 	}
 	if omitted := len(named) - maxReportedMissingSelections; omitted > 0 {
 		a.writeCompleteLine("  %d more omitted.", omitted)
 	}
 	a.writeCompleteLine("%s and are case-sensitive.", selectionPathHint)
+	if correction != "Correct" {
+		a.writeCompleteLine("A marked path may be one of the skipped items. If it is correct, ask the sender to check the skipped names and reasons, fix the source, and share it again.")
+	}
+	return correction
 }
 
 func receiveRecoveryChoices(pause engine.ReceivePause) (string, string) {

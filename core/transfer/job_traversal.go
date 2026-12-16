@@ -265,6 +265,7 @@ type jobRun struct {
 	selectionResolutionFailure     error
 	selectionFailureReason         SelectionFailureReason
 	missingSelectionPaths          []string
+	missingSelectionOmissions      map[string]string
 	matchedPaths                   map[string]struct{}
 	matchedDirectories             map[catalog.DirectoryID]struct{}
 	matchedFiles                   map[catalog.FileID]struct{}
@@ -280,6 +281,11 @@ type jobRun struct {
 	// exclusively behind DirectTreeSession and must never be merged into this ledger.
 	nodeLedger              nodeIdentityLedger
 	opaqueSelectionEvidence map[catalog.DirectoryID]opaqueSelectionEvidence
+	// pathAncestors and omittingDirectories record the existing entries on the
+	// way to path targets and the listed ones whose generation omitted children,
+	// so a proven missing target can name the folder where the sender skipped items.
+	pathAncestors       map[string]struct{}
+	omittingDirectories map[string]struct{}
 }
 
 func newJobRun(job *TransferJob, callerCtx context.Context) (*jobRun, error) {
@@ -301,6 +307,7 @@ func newJobRun(job *TransferJob, callerCtx context.Context) (*jobRun, error) {
 		replayCacheRemaining:   job.multiPageReplayCacheBytes,
 		nodeLedger:             ledger,
 	}
+	run.pathAncestors, run.omittingDirectories = make(map[string]struct{}), make(map[string]struct{})
 	if job.rules.requiresOpaqueSelectionSearch() {
 		run.opaqueSelectionEvidence = make(map[catalog.DirectoryID]opaqueSelectionEvidence)
 	}

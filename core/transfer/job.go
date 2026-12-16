@@ -241,6 +241,10 @@ type JobResult struct {
 	// SelectionFailureTargetMissing and is nil for node-ID selections, so
 	// consumers can name the paths without parsing error text.
 	MissingSelectionPaths []string
+	// MissingSelectionOmissions maps each MissingSelectionPaths entry whose
+	// nearest listed ancestor directory omitted source children to that
+	// directory's catalog path: the sender may have skipped the target itself.
+	MissingSelectionOmissions map[string]string
 	// SourceDriftFailure preserves the first semantic drift outcome even when its
 	// per-file or per-directory diagnostic is omitted by the retention budget.
 	SourceDriftFailure      error
@@ -561,6 +565,9 @@ func (r *jobRun) completeDiscovery(
 			r.selectionFailureReason = SelectionFailureTargetMissing
 			r.selectionResolutionFailure = missingErr
 			r.missingSelectionPaths = missingPaths
+			r.missingSelectionOmissions = missingPathOmissions(
+				missingPaths, r.pathAncestors, r.omittingDirectories,
+			)
 		}
 	}
 	r.job.progress.finishDiscovery()

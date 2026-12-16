@@ -243,6 +243,38 @@ func (r SelectionRules) selectedOpaqueTargetCount() int {
 	return count
 }
 
+// missingPathOmissions attributes each missing path target to its nearest
+// listed ancestor directory when that directory's generation omitted source
+// children, because the sender may have skipped the target itself. listed holds
+// the existing entries on the way to path targets; omitting holds the listed
+// directories whose generation reported omissions.
+func missingPathOmissions(missing []string, listed, omitting map[string]struct{}) map[string]string {
+	var attributed map[string]string
+	for _, target := range missing {
+		for parent := parentCatalogPath(target); parent != ""; parent = parentCatalogPath(parent) {
+			if _, found := omitting[parent]; found {
+				if attributed == nil {
+					attributed = make(map[string]string)
+				}
+				attributed[target] = parent
+				break
+			}
+			if _, found := listed[parent]; found {
+				break
+			}
+		}
+	}
+	return attributed
+}
+
+func parentCatalogPath(path string) string {
+	index := strings.LastIndexByte(path, '/')
+	if index < 0 {
+		return ""
+	}
+	return path[:index]
+}
+
 // missingPathTargets returns nil rather than an empty slice when nothing is
 // missing so JobResult.MissingSelectionPaths has one representation for "none".
 func (r SelectionRules) missingPathTargets(matched map[string]struct{}) []string {
