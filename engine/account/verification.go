@@ -73,13 +73,21 @@ func retireVerification(record Record) verification {
 }
 
 func (v verification) matches(record Record) bool {
-	return v.retired == record.RetiredDeliveryRevision && v.pending == record.PendingEmail && (v.proof == record.Proof ||
-		v.proof != nil && record.Proof != nil && *v.proof == *record.Proof)
+	// An older retirement can be learned without changing the active delivery.
+	if v.deliveryKey() != verificationOf(record).deliveryKey() || v.pending != record.PendingEmail {
+		return false
+	}
+	return v.proof == record.Proof || v.proof != nil && record.Proof != nil && *v.proof == *record.Proof
 }
 
 func (v verification) apply(record Record) Record {
-	record.Proof, record.PendingEmail, record.RetiredDeliveryRevision = v.proof, v.pending, v.retired
-	record.retireConfirmedEmail()
+	record.Proof, record.PendingEmail = v.proof, v.pending
+	if record.Credential == nil {
+		record.RetiredDeliveryRevision = max(record.RetiredDeliveryRevision, v.retired)
+	} else {
+		record.RetiredDeliveryRevision = v.retired
+		record.retireConfirmedEmail()
+	}
 	return record
 }
 
@@ -178,7 +186,7 @@ func (service *Service) adoptVerificationLocked(stored Record) Record {
 	effective, retained := service.withVerificationLocked(stored)
 	service.workflow.verification.published = verificationOf(stored).deliveryKey()
 	if !retained {
-		service.resolveVerificationLocked(effective)
+		service.resolveVerificationLocked(stored)
 	}
 	return effective
 }
@@ -190,6 +198,11 @@ func (service *Service) withVerificationLocked(record Record) (Record, bool) {
 	local := verificationOf(service.record)
 	if service.workflow.verification.overrides(local, record) {
 		return local.apply(record), true
+	}
+	// A restored setup can change steps without undoing an email retirement.
+	// Compare the original keys first so a retired delivery loses its proof too.
+	if record.Credential == nil {
+		record.RetiredDeliveryRevision = max(record.RetiredDeliveryRevision, local.retired)
 	}
 	return record, false
 }
@@ -242,11 +255,11 @@ func (service *Service) emitVerificationMergeLocked(ctx context.Context, stored,
 		}
 		ctx = service.withCommandOrigin(ctx, pending.origin.id)
 	}
+	selected := verificationOf(effective)
 	source, other := "store", local
-	if fromMemory {
+	if !selected.sameDelivery(disk) {
 		source, other = "memory", disk
 	}
-	selected := verificationOf(effective)
 	service.emitCommandEvent(ctx, "account_verification_merged", diagnostics.Fields{
 		"registration":       diagnostics.Bool(stored.Credential == nil),
 		"source":             diagnostics.Text(source),
@@ -389,7 +402,8 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 		if !current.sameVerificationOwner(previous) {
 			return Record{}, ErrSuperseded
 		}
-		if !next.canReplace(base, service.withVerification(current)) {
+		current = service.withVerification(current)
+		if !next.canReplace(base, current) {
 			return Record{}, errSetupChanged
 		}
 		return next.apply(current), nil
