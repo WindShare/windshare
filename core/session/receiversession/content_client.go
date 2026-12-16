@@ -91,6 +91,7 @@ func newReceiverRevisionClient(
 func (client *receiverRevisionClient) OpenRevision(
 	ctx context.Context,
 	fileID catalog.FileID,
+	intent revisionaccess.OpenIntent,
 ) (revisionaccess.Lease, error) {
 	// RecordDecoder has no context and may execute application-controlled crypto.
 	// Runtime admission is therefore the ownership boundary that keeps its key
@@ -113,9 +114,9 @@ func (client *receiverRevisionClient) OpenRevision(
 		return revisionaccess.Lease{}, err
 	}
 	// Include OPENs whose authenticated responses have not yet been registered.
-	client.mu.Lock()
-	client.opening++
-	client.mu.Unlock()
+	if err := client.beginOpen(intent); err != nil {
+		return revisionaccess.Lease{}, err
+	}
 	defer func() {
 		client.mu.Lock()
 		client.opening--

@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/session/protocolsession"
+	"github.com/windshare/windshare/core/session/revisionaccess"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/revisionwait"
 )
@@ -45,6 +46,24 @@ func TestBackgroundReleaseReservationsShareRuntimeCapacity(t *testing.T) {
 	}
 }
 
+func retrySignal(t *testing.T, id protocolsession.ProtocolSessionID) *revisionwait.CapacitySignal {
+	t.Helper()
+	signal, err := revisionwait.NewCapacitySignal(content.DefaultCapacityRetryAfter, id, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signal
+}
+
+func deferredDownload(t *testing.T, runtime *Runtime) *revisionwait.DownloadDeferred {
+	t.Helper()
+	deferred, ok := revisionwait.MatchDownloadDeferred(runtime.revisions.beginOpen(revisionaccess.OpenDownload))
+	if !ok || runtime.revisions.opening != 0 {
+		t.Fatal("deferred download consumed an OPEN")
+	}
+	return deferred
+}
+
 func TestReleaseOpportunityIsLocalToOneGeneration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		lifetime, stop := context.WithCancel(t.Context())
@@ -54,18 +73,20 @@ func TestReleaseOpportunityIsLocalToOneGeneration(t *testing.T) {
 		runtime := &Runtime{lifecycle: testLifecycle{sessionID: id, ctx: lifetime}, revisions: &receiverRevisionClient{}}
 		turn, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		if runtime.PrioritizeRevisionRetry(turn, id) != nil {
-			t.Fatal("no release is pending")
-		}
+		signal := retrySignal(t, id)
 		first := runtime.TryReserveReleaseOverlap(id)
 		last := runtime.TryReserveReleaseOverlap(id)
-		if runtime.PrioritizeRevisionRetry(context.Background(), id) != nil {
+		if runtime.PrioritizeRevisionRetry(context.Background(), signal) != nil {
 			t.Fatal("unbounded retry could stall all subsequent downloads")
 		}
-		if runtime.PrioritizeRevisionRetry(turn, next) != nil {
+		if runtime.PrioritizeRevisionRetry(turn, retrySignal(t, next)) != nil {
 			t.Fatal("foreign capacity denial claimed a local release")
 		}
-		release := runtime.PrioritizeRevisionRetry(turn, id)
+		priority := runtime.PrioritizeRevisionRetry(turn, signal)
+		if priority == nil {
+			t.Fatal("missing priority")
+		}
+		release := priority.WatchRelease()
 		if release == nil {
 			t.Fatal("missing release notification")
 		}
@@ -80,10 +101,11 @@ func TestReleaseOpportunityIsLocalToOneGeneration(t *testing.T) {
 			t.Fatalf("local completion produced remote confirmation: %v", result)
 		}
 		blocked := make(chan error, 1)
-		go func() { blocked <- runtime.WaitForDownloadOpen(t.Context()) }()
+		deferred := deferredDownload(t, runtime)
+		go func() { blocked <- deferred.Wait(t.Context()) }()
 		synctest.Wait()
 		replacement := &Runtime{lifecycle: testLifecycle{sessionID: next, ctx: t.Context()}, revisions: &receiverRevisionClient{}}
-		if err := replacement.WaitForDownloadOpen(t.Context()); err != nil || turn.Err() != nil {
+		if err := replacement.revisions.beginOpen(revisionaccess.OpenDownload); err != nil || turn.Err() != nil {
 			t.Fatal("replacement waited for a retired generation")
 		}
 		select {
@@ -98,21 +120,51 @@ func TestReleaseOpportunityIsLocalToOneGeneration(t *testing.T) {
 	})
 }
 
+func TestIdleRetryProtectsAdmissionWithoutWaitingForRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		id := protocolsession.ProtocolSessionID{1}
+		client := &receiverRevisionClient{}
+		runtime := &Runtime{lifecycle: testLifecycle{sessionID: id, ctx: t.Context()}, revisions: client}
+		turn, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		signal := retrySignal(t, id)
+		priority := runtime.PrioritizeRevisionRetry(turn, signal)
+		if priority == nil || priority.WatchRelease() != nil {
+			t.Fatal("idle turn needs priority but has no release to await")
+		}
+		if runtime.PrioritizeRevisionRetry(turn, signal) != nil {
+			t.Fatal("competing retry displaced the active turn")
+		}
+		deferred := deferredDownload(t, runtime)
+		if err := client.beginOpen(revisionaccess.OpenRefresh); err != nil {
+			t.Fatal("in-progress read blocked on priority")
+		}
+		if err := deferred.Wait(t.Context()); err != nil || !errors.Is(turn.Err(), context.DeadlineExceeded) {
+			t.Fatalf("idle turn did not expire: %v", err)
+		}
+		if err := client.beginOpen(revisionaccess.OpenDownload); err != nil || client.opening != 2 {
+			t.Fatalf("download admission after expiry: %v opening=%d", err, client.opening)
+		}
+	})
+}
+
 func TestDownloadAndPreviewCanCancelIndependently(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		id := protocolsession.ProtocolSessionID{1}
 		runtime := &Runtime{lifecycle: testLifecycle{sessionID: id, ctx: t.Context()}, revisions: &receiverRevisionClient{releasing: 1}}
 		turn, yield := context.WithTimeout(t.Context(), time.Second)
 		defer yield()
-		if runtime.PrioritizeRevisionRetry(turn, id) == nil {
+		priority := runtime.PrioritizeRevisionRetry(turn, retrySignal(t, id))
+		if priority == nil || priority.WatchRelease() == nil {
 			t.Fatal("inline release invisible")
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		start := time.Now()
 		first, second := make(chan error, 1), make(chan error, 1)
-		go func() { first <- runtime.WaitForDownloadOpen(ctx) }()
-		go func() { second <- runtime.WaitForDownloadOpen(t.Context()) }()
+		a, b := deferredDownload(t, runtime), deferredDownload(t, runtime)
+		go func() { first <- a.Wait(ctx) }()
+		go func() { second <- b.Wait(t.Context()) }()
 		synctest.Wait()
 		cancel()
 		if err := <-first; !errors.Is(err, context.Canceled) {
@@ -159,14 +211,23 @@ func (c *heldFileReleases) ReleaseRevision(ctx context.Context, handle transfer.
 }
 
 func TestFolderTransferYieldsNextOpenToWaitingPreview(t *testing.T) {
+	type registration uint8
+	const (
+		duringRelease registration = iota
+		beforeRelease
+		afterConfirmation
+	)
 	for _, tc := range []struct {
+		register     registration
 		name         string
 		slots        uint64
 		before, late int
 	}{
-		{"two sender slots", 2, 0, 0},
-		{"default with late reader", 0, int(content.DefaultSessionActiveLeases) - 3, 1},
-		{"default without speculative preview reservation", 0, int(content.DefaultSessionActiveLeases) - 2, 0},
+		{beforeRelease, "before release starts", 0, int(content.DefaultSessionActiveLeases) - 1, 0},
+		{afterConfirmation, "after release confirmed", 0, int(content.DefaultSessionActiveLeases) - 2, 0},
+		{duringRelease, "two sender slots", 2, 0, 0},
+		{duringRelease, "default with late reader", 0, int(content.DefaultSessionActiveLeases) - 3, 1},
+		{duringRelease, "default without speculative preview reservation", 0, int(content.DefaultSessionActiveLeases) - 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -227,25 +288,32 @@ func TestFolderTransferYieldsNextOpenToWaitingPreview(t *testing.T) {
 					}
 				}
 				hold(tc.before)
-				client.resume <- struct{}{}
-				nextFile()
-				// A reader can arrive after the first file's overlap decision.
-				hold(tc.late)
-				_, err = deps.OpenRevision(ctx, file)
+				if tc.register != beforeRelease {
+					client.resume <- struct{}{}
+					nextFile()
+					// A reader can arrive after the first file's overlap decision.
+					hold(tc.late)
+				}
+				_, err = deps.OpenRevisionFor(ctx, file, revisionaccess.OpenInteractive)
 				busy, ok := revisionwait.MatchCapacitySignal(err)
 				if !ok {
 					t.Fatalf("expected authenticated capacity denial, got %v", err)
 				}
+				if tc.register == afterConfirmation {
+					client.release <- struct{}{}
+					synctest.Wait()
+				}
 				turn, yield := context.WithTimeout(ctx, 2*time.Second)
 				defer yield()
-				release := receiver.PrioritizeRevisionRetry(turn, busy.ProtocolSession())
-				if release == nil {
-					t.Fatal("pending cleanup was invisible to preview")
+				priority := receiver.PrioritizeRevisionRetry(turn, busy)
+				if priority == nil {
+					t.Fatal("priority depends on release timing")
 				}
 				start := time.Now()
-				client.release <- struct{}{}
-				synctest.Wait()
 				close(client.resume)
+				if tc.register != afterConfirmation {
+					client.release <- struct{}{}
+				}
 				synctest.Wait()
 				if len(client.opened) != 0 {
 					t.Fatal("next file consumed the opportunity during mandatory backoff")
@@ -258,23 +326,40 @@ func TestFolderTransferYieldsNextOpenToWaitingPreview(t *testing.T) {
 				if err != nil || outcome != revisionwait.WaitRetry || time.Since(start) != busy.RetryAfter() {
 					t.Fatalf("wait=%v err=%v elapsed=%v", outcome, err, time.Since(start))
 				}
-				if result := <-release; result != revisionwait.ReleaseConfirmed {
-					t.Fatalf("expected authenticated release, got %v", result)
+				// Prior confirmations cannot fund another probe. Even without a
+				// pending RPC the remaining active handles may later release.
+				watch := priority.WatchRelease()
+				if watch == nil {
+					t.Fatal("active handle lost its future release")
 				}
-				preview, err := deps.OpenRevision(ctx, file)
+				select {
+				case <-watch:
+					t.Fatal("replayed a release from before the probe")
+				default:
+				}
+				preview, err := deps.OpenRevisionFor(ctx, file, revisionaccess.OpenInteractive)
 				if err != nil {
 					t.Fatalf("preview lost the confirmed release: %v", err)
 				}
-				// Make a second slot available before letting the next download OPEN race.
+				// Retire the remaining handles before checking download recovery
+				// so a fresh denial cannot hide an ordering failure.
 				close(client.release)
 				synctest.Wait()
-				yield()
 				held = append(held, preview.Handle)
 				for _, handle := range held {
 					if err := deps.ReleaseRevision(ctx, handle); err != nil {
 						t.Error(err)
 					}
 				}
+				select {
+				case outcome := <-watch:
+					if outcome != revisionwait.ReleaseConfirmed {
+						t.Fatalf("release: %v", outcome)
+					}
+				default:
+					t.Fatal("newly confirmed release did not reach the probe")
+				}
+				yield()
 				result := <-done
 				if result.Outcome != transfer.DirectTreeOutcomeSuccess || result.SucceededFiles != files ||
 					result.Progress.CapacityWait.Attempts != 0 || len(result.RevisionCleanupFailures) != 0 {

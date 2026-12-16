@@ -16,12 +16,20 @@ import (
 func (r *jobRun) openSelectedRevision(ctx context.Context, plan plannedFile) (OpenedRevision, FailureStage, error) {
 	attempt := revisionOpenAttempt{run: r, plan: plan}
 	for {
-		beforeSession, err := r.prepareRevisionOpen(ctx, plan)
-		if err != nil {
-			attempt.finishWait(ctx, err)
-			return OpenedRevision{}, FailureRevisionOpen, fault.FromCancellation(ctx, err)
-		}
+		beforeSession := r.prepareRevisionOpen(ctx, plan)
 		opened, rawOpenErr := r.job.revisions.OpenRevision(ctx, plan.file)
+		if deferred, ok := revisionwait.MatchDownloadDeferred(rawOpenErr); ok && opened.Handle.IsZero() {
+			r.job.trace(TransferLifecycleTrace{
+				Stage: TransferRevisionOpenDeferred, ProtocolSessionID: deferred.Signal.ProtocolSession(),
+				CapacityOperationID: deferred.Signal.ProtocolOperation(), OutputSessionID: r.output.SessionID(),
+				FileID: plan.file, FileSelection: plan.selectionDecision,
+			})
+			if err := deferred.Wait(ctx); err != nil {
+				attempt.finishWait(ctx, err)
+				return OpenedRevision{}, FailureRevisionOpen, fault.FromCancellation(ctx, err)
+			}
+			continue
+		}
 		signal, capacityBusy := revisionwait.MatchCapacitySignal(rawOpenErr)
 		if capacityBusy {
 			retry, err := attempt.waitForCapacity(ctx, beforeSession, opened, signal)
@@ -166,7 +174,7 @@ func (r *jobRun) admitOpenedRevision(
 	return opened, 0, nil
 }
 
-func (r *jobRun) prepareRevisionOpen(ctx context.Context, plan plannedFile) (protocolsession.ProtocolSessionID, error) {
+func (r *jobRun) prepareRevisionOpen(ctx context.Context, plan plannedFile) protocolsession.ProtocolSessionID {
 	q := &r.revisionReleases
 	session := r.job.protocolSessionID()
 	if wait := r.job.revisionWait; wait != nil && q.HasPending(session) && !wait.CanAffordMaxBackoff(ctx) {
@@ -181,15 +189,10 @@ func (r *jobRun) prepareRevisionOpen(ctx context.Context, plan plannedFile) (pro
 			q.AwaitSession(session, r.recordRevisionCleanupFailure)
 		}
 	}
-	if r.job.session != nil {
-		if err := r.job.session.WaitForDownloadOpen(ctx); err != nil {
-			return protocolsession.ProtocolSessionID{}, err
-		}
-	}
 	// Cleanup finished while yielding did not overlap this OPEN. Count only
 	// releases still pending here, including ones that finish during RetryAfter.
 	q.CollectReady(r.recordRevisionCleanupFailure)
-	return r.job.protocolSessionID(), nil
+	return r.job.protocolSessionID()
 }
 
 func (r *jobRun) constrainRevisionReleases(plan plannedFile, before protocolsession.ProtocolSessionID, signal *revisionwait.CapacitySignal) {

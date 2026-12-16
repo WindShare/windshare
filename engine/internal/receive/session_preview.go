@@ -25,11 +25,12 @@ const (
 )
 
 type previewRevisionReader interface {
-	transfer.RevisionClient
+	OpenInteractiveRevision(context.Context, catalog.FileID) (transfer.OpenedRevision, error)
+	ReleaseRevision(context.Context, transfer.RevisionHandle) error
 	transfer.RangeReader
 	transfer.SessionIdentity
 	WaitSessionChange(context.Context, protocolsession.ProtocolSessionID) (protocolsession.ProtocolSessionID, error)
-	PrioritizeRevisionRetry(context.Context, protocolsession.ProtocolSessionID) <-chan revisionwait.ReleaseOutcome
+	PrioritizeRevisionRetry(context.Context, *revisionwait.CapacitySignal) *revisionwait.RetryTurn
 }
 
 type previewSource struct {
@@ -126,7 +127,7 @@ func streamFilePreview(
 	var reopens int
 	var capacityRecoveryUsed bool
 	before := source.reader.ProtocolSessionID()
-	opened, err := source.reader.OpenRevision(opCtx, request.FileID)
+	opened, err := source.reader.OpenInteractiveRevision(opCtx, request.FileID)
 	for {
 		ready := false
 		if err == nil {
@@ -156,7 +157,7 @@ func streamFilePreview(
 		}
 		reopens++
 		before = source.reader.ProtocolSessionID()
-		opened, err = source.reader.OpenRevision(opCtx, request.FileID)
+		opened, err = source.reader.OpenInteractiveRevision(opCtx, request.FileID)
 	}
 }
 

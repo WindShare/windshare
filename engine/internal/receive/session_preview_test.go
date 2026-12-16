@@ -29,7 +29,7 @@ func (f *fakePreviewReader) ProtocolSessionID() protocolsession.ProtocolSessionI
 	return protocolsession.ProtocolSessionID{1}
 }
 
-func (f *fakePreviewReader) PrioritizeRevisionRetry(context.Context, protocolsession.ProtocolSessionID) <-chan revisionwait.ReleaseOutcome {
+func (f *fakePreviewReader) PrioritizeRevisionRetry(context.Context, *revisionwait.CapacitySignal) *revisionwait.RetryTurn {
 	return nil
 }
 
@@ -38,7 +38,7 @@ func (f *fakePreviewReader) WaitSessionChange(ctx context.Context, _ protocolses
 	return protocolsession.ProtocolSessionID{}, ctx.Err()
 }
 
-func (f *fakePreviewReader) OpenRevision(ctx context.Context, file catalog.FileID) (transfer.OpenedRevision, error) {
+func (f *fakePreviewReader) OpenInteractiveRevision(ctx context.Context, file catalog.FileID) (transfer.OpenedRevision, error) {
 	f.opens++
 	return f.openFn(ctx, f.opens, file)
 }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/session/contentflow"
+	"github.com/windshare/windshare/core/session/revisionaccess"
 	"github.com/windshare/windshare/core/transfer"
 )
 
@@ -36,7 +37,7 @@ func TestLostRenewalReauthorizesAtConfirmedExpiryWithoutLosingProgress(t *testin
 				sender, receiver, relaySender, relayReceiver := connectObservedVerticalPair(t, fixture.senderFactory, factory)
 				defer sender.Close()
 				defer receiver.Close()
-				opened, err := receiver.access.OpenRevision(t.Context(), fixture.fileID)
+				opened, err := receiver.access.OpenRevision(t.Context(), fixture.fileID, revisionaccess.OpenDownload)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -2,6 +2,7 @@ package receive
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -43,7 +44,7 @@ func (source previewSource) retryAfterCapacity(
 	return retry.run(ctx)
 }
 
-func (retry previewRetry) run(ctx context.Context) (transfer.OpenedRevision, error) {
+func (retry previewRetry) run(ctx context.Context) (opened transfer.OpenedRevision, err error) {
 	owner := retry.signal.ProtocolSession()
 	reader := retry.source.reader
 	waiter, err := revisionwait.NewWaiter(revisionwait.Config{
@@ -56,10 +57,21 @@ func (retry previewRetry) run(ctx context.Context) (transfer.OpenedRevision, err
 
 	// The priority window spans both attempts, but a slow OPEN or the response
 	// body must never keep downloads waiting beyond the capacity budget.
-	turn, yield := context.WithTimeout(ctx, previewCapacityBudget)
-	defer yield()
-	release := reader.PrioritizeRevisionRetry(turn, owner)
-	if err := retry.wait(ctx, waiter, nil); err != nil {
+	turn, yield := context.WithTimeoutCause(ctx, previewCapacityBudget, revisionwait.ErrWaitBudgetExhausted)
+	priority := reader.PrioritizeRevisionRetry(turn, retry.signal)
+	if priority == nil {
+		defer yield()
+		retry.trace("priority_unavailable")
+	} else {
+		// Keep the first denial's operation ID for the entire priority window.
+		defer func(initial previewRetry) {
+			cause := context.Cause(turn)
+			yield()
+			initial.tracePriorityEnd(cause, err)
+		}(retry)
+		retry.trace("priority_acquired")
+	}
+	if err := retry.wait(turn, waiter, nil); err != nil {
 		return transfer.OpenedRevision{}, err
 	}
 	if reader.ProtocolSessionID() != owner {
@@ -68,20 +80,13 @@ func (retry previewRetry) run(ctx context.Context) (transfer.OpenedRevision, err
 		return retry.open(ctx)
 	}
 
-	// The sender frees a slot before its acknowledgement reaches us. Probe at
-	// RetryAfter even if cleanup is still pending. Evidence already available
-	// now belongs to this probe and cannot justify another one.
-	select {
-	case result := <-release:
-		if result == revisionwait.ReleaseConfirmed {
-			retry.trace("release_confirmed")
-		} else {
-			retry.trace("release_unconfirmed")
-		}
-		release = nil
-	default:
+	// The first probe needs only sender backoff. A confirmation observed
+	// from this point on can authorize one further probe, never an earlier one.
+	var release <-chan revisionwait.ReleaseOutcome
+	if priority != nil {
+		release = priority.WatchRelease()
 	}
-	opened, err := retry.open(ctx)
+	opened, err = retry.open(ctx)
 	next, busy := revisionwait.MatchCapacitySignal(err)
 	if !busy || release == nil || turn.Err() != nil || next.ProtocolSession() != owner {
 		return opened, err
@@ -91,7 +96,7 @@ func (retry previewRetry) run(ctx context.Context) (transfer.OpenedRevision, err
 	// the backoff, intervening RPC and late confirmation share one deadline.
 	retry.signal = next
 	if reader.ProtocolSessionID() == owner {
-		if err := retry.wait(ctx, waiter, release); err != nil {
+		if err := retry.wait(turn, waiter, release); err != nil {
 			return transfer.OpenedRevision{}, err
 		}
 	}
@@ -100,6 +105,21 @@ func (retry previewRetry) run(ctx context.Context) (transfer.OpenedRevision, err
 		retry.trace("session_replaced")
 	}
 	return retry.open(ctx)
+}
+
+func (retry previewRetry) tracePriorityEnd(cause, err error) {
+	switch {
+	case errors.Is(cause, revisionwait.ErrWaitBudgetExhausted):
+		retry.trace("priority_expired")
+	case retry.source.reader.ProtocolSessionID() != retry.signal.ProtocolSession():
+		retry.trace("priority_session_replaced")
+	case cause != nil:
+		retry.trace("priority_canceled")
+	case err != nil:
+		retry.trace("priority_failed")
+	default:
+		retry.trace("priority_admitted")
+	}
 }
 
 func (retry previewRetry) wait(ctx context.Context, waiter *revisionwait.Waiter, release <-chan revisionwait.ReleaseOutcome) error {
@@ -115,16 +135,18 @@ func (retry previewRetry) wait(ctx context.Context, waiter *revisionwait.Waiter,
 		case revisionwait.TraceReleaseUnconfirmed:
 			retry.trace("release_unconfirmed")
 		case revisionwait.TraceWaitCanceled:
-			retry.trace("canceled")
+			if !errors.Is(event.Cause, revisionwait.ErrWaitBudgetExhausted) {
+				retry.trace("canceled")
+			}
 		case revisionwait.TraceSessionEnded:
 			retry.trace("session_ended")
 		}
 	})
-	switch outcome {
-	case revisionwait.WaitBudgetPaused:
+	switch {
+	case outcome == revisionwait.WaitBudgetPaused || errors.Is(err, revisionwait.ErrWaitBudgetExhausted):
 		retry.trace("budget_exceeded")
 		return retry.signal
-	case revisionwait.WaitReleaseUnconfirmed:
+	case outcome == revisionwait.WaitReleaseUnconfirmed:
 		return retry.signal
 	default:
 		return err
@@ -132,7 +154,7 @@ func (retry previewRetry) wait(ctx context.Context, waiter *revisionwait.Waiter,
 }
 
 func (retry previewRetry) open(ctx context.Context) (transfer.OpenedRevision, error) {
-	opened, err := retry.source.reader.OpenRevision(ctx, retry.file)
+	opened, err := retry.source.reader.OpenInteractiveRevision(ctx, retry.file)
 	if err == nil {
 		retry.trace("retry_succeeded")
 	} else {

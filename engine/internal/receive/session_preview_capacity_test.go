@@ -160,9 +160,16 @@ type waitingPreviewReader struct {
 	sessionErr   error
 }
 
-func (r *waitingPreviewReader) PrioritizeRevisionRetry(ctx context.Context, _ protocolsession.ProtocolSessionID) <-chan revisionwait.ReleaseOutcome {
+func (r *waitingPreviewReader) PrioritizeRevisionRetry(ctx context.Context, _ *revisionwait.CapacitySignal) *revisionwait.RetryTurn {
 	r.turn = ctx
-	return r.confirmation
+	return &revisionwait.RetryTurn{WatchRelease: func() <-chan revisionwait.ReleaseOutcome {
+		select {
+		case <-r.confirmation:
+			return nil
+		default:
+			return r.confirmation
+		}
+	}}
 }
 
 func (r *waitingPreviewReader) ProtocolSessionID() protocolsession.ProtocolSessionID {
@@ -234,6 +241,8 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 		name string
 		want time.Duration
 	}{
+		{"no release candidate", content.DefaultCapacityRetryAfter},
+		{"caller deadline", afterHint},
 		{"cancel", afterHint},
 		{"replace", afterHint},
 		{"timeout", previewCapacityBudget},
@@ -245,6 +254,11 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
+				if tc.name == "caller deadline" {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, afterHint)
+					defer stop()
+				}
 				desc := previewDescriptor(t, 1, 2, 10, 0, 100, 0xaa)
 				busy := previewCapacitySignal(t, 1, content.DefaultCapacityRetryAfter)
 				r := &waitingPreviewReader{fakePreviewReader: &fakePreviewReader{}, confirmation: make(chan revisionwait.ReleaseOutcome, 1)}
@@ -259,6 +273,11 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 				}
 				var wantErr error
 				switch tc.name {
+				case "no release candidate":
+					r.confirmation = nil
+					wantErr = busy
+				case "caller deadline":
+					wantErr = context.DeadlineExceeded
 				case "cancel":
 					time.AfterFunc(afterHint, cancel)
 					wantErr = context.Canceled

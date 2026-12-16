@@ -30,9 +30,19 @@ func NewLease(id content.LeaseID, descriptor content.FileRevisionDescriptor) (Le
 	return Lease{LeaseID: id, Descriptor: descriptor}, nil
 }
 
+// Only a new download competes with interactive retries. Readers refreshing
+// an already admitted handle must be able to make progress independently.
+type OpenIntent uint8
+
+const (
+	OpenDownload OpenIntent = iota
+	OpenInteractive
+	OpenRefresh
+)
+
 // Source owns wire operations and their authenticated error classification.
 type Source interface {
-	OpenLease(context.Context, catalog.FileID) (Lease, error)
+	OpenLease(context.Context, catalog.FileID, OpenIntent) (Lease, error)
 	ReleaseLease(context.Context, content.LeaseID) error
 	ReadLeaseRange(context.Context, content.LeaseID, content.FileRevisionDescriptor, content.Range, transfer.RangeSink) error
 }
@@ -59,7 +69,7 @@ func New(ctx context.Context, source Source) *Reader {
 	return &Reader{source: source, ctx: lifetime, cancel: cancel, bindings: make(map[transfer.RevisionHandle]*binding)}
 }
 
-func (r *Reader) OpenRevision(ctx context.Context, file catalog.FileID) (transfer.OpenedRevision, error) {
+func (r *Reader) OpenRevision(ctx context.Context, file catalog.FileID, intent OpenIntent) (transfer.OpenedRevision, error) {
 	ctx, cancel := linkedContext(ctx, r.ctx)
 	defer cancel()
 	if r.ctx.Err() != nil {
@@ -68,7 +78,7 @@ func (r *Reader) OpenRevision(ctx context.Context, file catalog.FileID) (transfe
 	if err := ctx.Err(); err != nil {
 		return transfer.OpenedRevision{}, err
 	}
-	lease, err := r.source.OpenLease(ctx, file)
+	lease, err := r.source.OpenLease(ctx, file, intent)
 	if err != nil {
 		return transfer.OpenedRevision{}, err
 	}
@@ -177,7 +187,7 @@ func (r *Reader) readBindingRange(ctx context.Context, b *binding, descriptor co
 }
 
 func (r *Reader) replace(ctx context.Context, b *binding) error {
-	next, err := r.source.OpenLease(ctx, b.lease.Descriptor.FileID())
+	next, err := r.source.OpenLease(ctx, b.lease.Descriptor.FileID(), OpenRefresh)
 	if err != nil {
 		return err
 	}

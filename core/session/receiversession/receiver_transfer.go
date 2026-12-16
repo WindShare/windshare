@@ -268,8 +268,9 @@ func (cursor receiverDirectoryPageCursor) Close() error {
 func (dependencies receiverLeaseDependencies) OpenLease(
 	ctx context.Context,
 	file catalog.FileID,
+	intent revisionaccess.OpenIntent,
 ) (revisionaccess.Lease, error) {
-	opened, err := dependencies.runtime.revisions.OpenRevision(ctx, file)
+	opened, err := dependencies.runtime.revisions.OpenRevision(ctx, file, intent)
 	// Direct type assertion rejects diagnostic wrappers so only an authenticated
 	// remote response can produce capacity retry authority.
 	if remote, ok := err.(*RemoteRevisionError); ok && remote != nil { //nolint:errorlint // Intentionally rejects wrapped errors.
@@ -535,7 +536,11 @@ type receiverLeaseDependencies struct {
 }
 
 func (dependencies receiverTransferDependencies) OpenRevision(ctx context.Context, file catalog.FileID) (transfer.OpenedRevision, error) {
-	opened, err := dependencies.runtime.access.OpenRevision(ctx, file)
+	return dependencies.OpenRevisionFor(ctx, file, revisionaccess.OpenDownload)
+}
+
+func (dependencies receiverTransferDependencies) OpenRevisionFor(ctx context.Context, file catalog.FileID, intent revisionaccess.OpenIntent) (transfer.OpenedRevision, error) {
+	opened, err := dependencies.runtime.access.OpenRevision(ctx, file, intent)
 	return opened, dependencies.classifyAccess(ctx, err)
 }
 
@@ -563,6 +568,9 @@ func (dependencies receiverTransferDependencies) ReadRange(ctx context.Context, 
 }
 
 func (dependencies receiverTransferDependencies) classifyAccess(ctx context.Context, err error) error {
+	if _, deferred := revisionwait.MatchDownloadDeferred(err); deferred {
+		return err
+	}
 	if _, capacity := revisionwait.MatchCapacitySignal(err); capacity {
 		return err
 	}

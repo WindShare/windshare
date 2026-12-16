@@ -824,10 +824,7 @@ func TestOldHandleCannotThrottleReplacementSession(t *testing.T) {
 		signal := capacitySignalForSession(t, next, delay)
 		start := time.Now()
 		run.releaseAfterSettlement(t.Context(), plan, oldHandle)
-		before, err := run.prepareRevisionOpen(t.Context(), plan)
-		if err != nil {
-			t.Fatal(err)
-		}
+		before := run.prepareRevisionOpen(t.Context(), plan)
 		run.constrainRevisionReleases(plan, before, signal)
 		run.releaseAfterSettlement(t.Context(), plannedFile{file: transferID[catalog.FileID](15)}, newHandle)
 		if time.Since(start) != 0 {

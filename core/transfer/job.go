@@ -282,6 +282,8 @@ func NewOpenedRevision(handle RevisionHandle, descriptor content.FileRevisionDes
 // other releases, OpenRevision, and reads on other handles. TransferJob stops
 // using each handle before handing it back to the client.
 type RevisionClient interface {
+	// A direct DownloadDeferred signals that no OPEN was issued. Retry
+	// admission on wakeup, including after a session replacement.
 	OpenRevision(context.Context, catalog.FileID) (OpenedRevision, error)
 	// ReleaseRevision relinquishes local ownership even on a canceled context.
 	// Remote confirmation must respect the caller's cancellation and deadline.
@@ -305,9 +307,6 @@ type SessionIdentity interface {
 type TransferSession interface {
 	SessionIdentity
 	RevisionSessionID(RevisionHandle) protocolsession.ProtocolSessionID
-	// WaitForDownloadOpen yields only to a contending interactive retry.
-	// Reads and releases must never wait for that retry.
-	WaitForDownloadOpen(context.Context) error
 	// TryReserveReleaseOverlap reserves room to overlap the next OPEN with cleanup.
 	// A nil return requires inline release. Otherwise the caller returns the
 	// reservation once the RELEASE finishes, including on timeout or cancellation.

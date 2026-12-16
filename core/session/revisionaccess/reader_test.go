@@ -23,7 +23,7 @@ type sourceFixture struct {
 	releaseCtx func(context.Context, content.LeaseID) error
 }
 
-func (s *sourceFixture) OpenLease(ctx context.Context, _ catalog.FileID) (Lease, error) {
+func (s *sourceFixture) OpenLease(ctx context.Context, _ catalog.FileID, _ OpenIntent) (Lease, error) {
 	s.opens++
 	if s.open != nil {
 		return s.open(ctx, s.opens)
@@ -52,7 +52,7 @@ func fixture(t *testing.T) (*Reader, *sourceFixture, transfer.OpenedRevision) {
 	source := &sourceFixture{descriptor: descriptor}
 	reader := New(context.Background(), source)
 	t.Cleanup(reader.Stop)
-	opened, err := reader.OpenRevision(context.Background(), descriptor.FileID())
+	opened, err := reader.OpenRevision(context.Background(), descriptor.FileID(), OpenDownload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestReplacementWithMetadataAgreementStillReleasesMismatchedLease(t *testing
 	source := &sourceFixture{descriptor: initial}
 	reader := New(context.Background(), source)
 	t.Cleanup(reader.Stop)
-	opened, err := reader.OpenRevision(context.Background(), initial.FileID())
+	opened, err := reader.OpenRevision(context.Background(), initial.FileID(), OpenDownload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,7 +364,7 @@ func TestReaderBoundariesAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader.Stop()
-	if _, err := reader.OpenRevision(context.Background(), source.descriptor.FileID()); !errors.Is(err, ErrClosed) {
+	if _, err := reader.OpenRevision(context.Background(), source.descriptor.FileID(), OpenDownload); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
 	}
 	if err := reader.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{End: 6}, sink); !errors.Is(err, ErrClosed) {

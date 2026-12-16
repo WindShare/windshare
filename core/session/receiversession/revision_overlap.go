@@ -2,17 +2,18 @@ package receiversession
 
 import (
 	"context"
+	"sync"
 
 	"github.com/windshare/windshare/core/content"
-	"github.com/windshare/windshare/core/session/protocolsession"
+	"github.com/windshare/windshare/core/session/revisionaccess"
 	"github.com/windshare/windshare/core/transfer/revisionwait"
 )
 
 // A single interactive retry can claim the next opportunity on this generation.
 // Its bounded context covers the retry OPEN, never the subsequent read or release.
 type revisionRetry struct {
-	done    <-chan struct{}
-	release chan revisionwait.ReleaseOutcome
+	deferral revisionwait.DownloadDeferred
+	release  chan revisionwait.ReleaseOutcome
 }
 
 // Overlap permits cover the interval before a worker even starts its RELEASE.
@@ -36,6 +37,11 @@ func (client *receiverRevisionClient) tryReserveReleaseOverlap() func() {
 	}
 }
 
+// A handle can still enter cleanup even if nothing is currently releasing.
+func (client *receiverRevisionClient) canObserveRelease() bool {
+	return len(client.leases) > 0 || client.overlaps > 0 || client.releasing > 0
+}
+
 // Called with client.mu held. Only an authenticated RELEASE response proves
 // progress. Losing the last possible confirmation permits a backoff-only retry.
 func (client *receiverRevisionClient) notifyRelease(confirmed bool) {
@@ -45,7 +51,7 @@ func (client *receiverRevisionClient) notifyRelease(confirmed bool) {
 	switch {
 	case confirmed:
 		client.retry.release <- revisionwait.ReleaseConfirmed
-	case client.overlaps == 0 && client.releasing == 0:
+	case !client.canObserveRelease():
 		client.retry.release <- revisionwait.ReleaseUnconfirmed
 	default:
 		return
@@ -53,49 +59,61 @@ func (client *receiverRevisionClient) notifyRelease(confirmed bool) {
 	client.retry.release = nil
 }
 
-// PrioritizeRevisionRetry registers one bounded opportunity after a verified
-// denial. Without a deadline, a stalled caller could block every later OPEN.
-func (runtime *Runtime) PrioritizeRevisionRetry(ctx context.Context, owner protocolsession.ProtocolSessionID) <-chan revisionwait.ReleaseOutcome {
-	if _, bounded := ctx.Deadline(); !bounded || owner.IsZero() || owner != runtime.ProtocolSessionID() || ctx.Err() != nil {
+// Only a bounded request with a denial from this generation may defer
+// subsequent downloads. An idle release pipeline says nothing about who
+// should get the next OPEN.
+func (runtime *Runtime) PrioritizeRevisionRetry(ctx context.Context, signal *revisionwait.CapacitySignal) *revisionwait.RetryTurn {
+	if _, bounded := ctx.Deadline(); !bounded || ctx.Err() != nil || signal == nil ||
+		signal.ProtocolSession().IsZero() || signal.ProtocolSession() != runtime.ProtocolSessionID() {
 		return nil
 	}
 	client := runtime.revisions
 	client.mu.Lock()
 	defer client.mu.Unlock()
-	if client.closed || client.activeRetry() != nil || (client.overlaps == 0 && client.releasing == 0) {
+	if client.closed || runtime.Lifetime().Err() != nil || client.activeRetry() != nil {
 		return nil
 	}
-	client.retry = &revisionRetry{done: ctx.Done(), release: make(chan revisionwait.ReleaseOutcome, 1)}
-	return client.retry.release
+	retry := &revisionRetry{deferral: revisionwait.DownloadDeferred{
+		Signal: signal, TurnDone: ctx.Done(), SessionDone: runtime.Lifetime().Done(),
+	}}
+	client.retry = retry
+	return &revisionwait.RetryTurn{WatchRelease: sync.OnceValue(func() <-chan revisionwait.ReleaseOutcome {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		// A live handle may enter inline or background cleanup during the
+		// probe. Without any such candidate, never wait out an idle budget.
+		if client.activeRetry() != retry || !client.canObserveRelease() {
+			return nil
+		}
+		retry.release = make(chan revisionwait.ReleaseOutcome, 1)
+		return retry.release
+	})}
 }
 
-// Access under client.mu keeps registration atomic with the last release.
-// Keep only the cancellation channel, never a caller's context or payload.
-func (client *receiverRevisionClient) activeRetry() <-chan struct{} {
-	if client.retry != nil {
-		select {
-		case <-client.retry.done:
-			client.retry = nil
-		default:
-			return client.retry.done
+// Registration and the opening count share one linearization point. Never
+// wait under the mutex or keep a protocol operation alive while yielding.
+func (client *receiverRevisionClient) beginOpen(intent revisionaccess.OpenIntent) error {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if intent == revisionaccess.OpenDownload {
+		if retry := client.activeRetry(); retry != nil {
+			return &retry.deferral
 		}
 	}
+	client.opening++
 	return nil
 }
 
-func (runtime *Runtime) WaitForDownloadOpen(ctx context.Context) error {
-	client := runtime.revisions
-	client.mu.Lock()
-	done := client.activeRetry()
-	client.mu.Unlock()
-	if done == nil {
-		return nil
+// Called with client.mu held. Expiry also works if the caller is stuck in OPEN.
+func (client *receiverRevisionClient) activeRetry() *revisionRetry {
+	if client.retry != nil {
+		select {
+		case <-client.retry.deferral.TurnDone:
+			client.retry = nil
+		case <-client.retry.deferral.SessionDone:
+			client.retry = nil
+		default:
+		}
 	}
-	select {
-	case <-done:
-	case <-ctx.Done():
-	case <-runtime.Lifetime().Done():
-		// Let the continuation choose the replacement runtime on OPEN.
-	}
-	return ctx.Err()
+	return client.retry
 }
