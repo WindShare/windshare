@@ -5,7 +5,6 @@ package account
 type RecoveryAction string
 
 const (
-	FinishLogin         RecoveryAction = "finish_login"
 	SignInAgain         RecoveryAction = "sign_in_again"
 	UseNewPassword      RecoveryAction = "use_new_password"
 	SignInIfConfigured  RecoveryAction = "sign_in_if_configured"
@@ -128,15 +127,6 @@ func (receipt CommandFailure) resolve(current Snapshot) CommandFailure {
 	switch {
 	case receipt.SelectionChanged:
 		receipt.Recovery = CheckAccount
-	case receipt.owner.loginID != "":
-		switch current.PendingLogin.ID {
-		case "":
-			receipt.Recovery = SignInAgain
-		case receipt.owner.loginID:
-			receipt.Recovery = FinishLogin
-		default:
-			receipt.Recovery = CheckAccount
-		}
 	case receipt.deliveryWrite.HasDelivery():
 		return receipt.reconcileVerification(current)
 	default:
@@ -206,6 +196,12 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 	case Confirmed:
 		if receipt.Effect == AwaitingSave && (op == CommandVerify || op == CommandRegister || op == CommandResume) {
 			return ResumeRegistration
+		}
+		if receipt.Effect == LoginNotSaved {
+			if current.Selection == SelectionUnknown {
+				return CheckAccount
+			}
+			return SignInAgain
 		}
 		// A password change keeps the current device credential. A failed
 		// write alone calls for storage repair, not another login.
@@ -303,9 +299,10 @@ func (receipt CommandFailure) FollowUp(current Snapshot) CommandFailure {
 	if receipt.SelectionChanged || receipt.Feedback == FeedbackRetired {
 		return receipt
 	}
-	// A delivery's availability can change independently of its write result.
-	// Once its advice is withdrawn, the original receipt is historical only.
-	if receipt.Storage.Kind == StorageCommitUnknown || receipt.deliveryWrite.HasDelivery() && receipt.Recovery != "" {
+	// An unreadable selection can temporarily prevent a new login or hide a
+	// delivery. Recheck ownership before restoring either action.
+	if receipt.Effect == LoginNotSaved || receipt.Storage.Kind == StorageCommitUnknown ||
+		receipt.deliveryWrite.HasDelivery() && receipt.Recovery != "" {
 		return receipt.resolve(current)
 	}
 	if current.Selection == SelectionUnknown {
@@ -333,10 +330,6 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 	}
 	op := receipt.Attempt.Operation
 	switch receipt.Recovery {
-	case FinishLogin:
-		if current.PendingLogin.ID != receipt.owner.loginID {
-			return receipt.withdraw()
-		}
 	case EnterEmailCode, UseSessionCode, RequestEmailCode, CheckDelivery, CheckRegistration, ResumeRegistration:
 		return receipt.reconcileVerification(current)
 	case CheckChange:

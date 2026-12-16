@@ -3,8 +3,8 @@ use crate::localization::{Language, Text};
 use windshare_host::{
     AccountAction as Action, AccountAttempt as Attempt, AccountConnectionIssue as Connection,
     AccountEffect, AccountFailure, AccountFailureCode as Code, AccountIssue,
-    AccountRecovery as Recovery, AccountResponseIssue as Response,
-    AccountStorageFailure as Storage, AccountSubmissionError as Submission,
+    AccountRecovery as Recovery, AccountResponseIssue as Response, AccountSelection,
+    AccountStorageFailure as Storage, AccountSubmissionError as Submission, AccountView,
 };
 
 pub(super) fn submission_message(error: &Submission, locale: Language) -> String {
@@ -118,12 +118,27 @@ pub(super) fn issue_message(
     retry_local: Option<&str>,
     locale: Language,
 ) -> String {
+    format_issue_message(issue, page, attempt, None, recovery, retry_local, locale)
+}
+
+fn format_issue_message(
+    issue: AccountIssue,
+    page: AccountPage,
+    attempt: Option<Attempt>,
+    detail: Option<&str>,
+    recovery: Option<Recovery>,
+    retry_local: Option<&str>,
+    locale: Language,
+) -> String {
     let code_available = matches!(
         recovery,
         Some(Recovery::EnterEmailCode | Recovery::UseSessionCode)
     );
     let editing_address = matches!(page, AccountPage::Email(_, EmailStep::Address));
     let primary = match issue.code {
+        Code::AccountBlocked if matches!(attempt, Some(Attempt::Rejected(Action::Login))) => {
+            Text::AccountLoginBlocked
+        }
         Code::AccountSetupChanged if editing_address && code_available => {
             Text::AccountDeliveryAvailable
         }
@@ -153,6 +168,10 @@ pub(super) fn issue_message(
     {
         message.push(' ');
         message.push_str(locale.text(storage_text(Some(storage))));
+    }
+    if let Some(extra) = detail {
+        message.push(' ');
+        message.push_str(extra);
     }
     if issue.selection_changed {
         if issue.code != Code::AccountChanged {
@@ -188,7 +207,6 @@ pub(super) fn issue_message(
 
 const fn recovery_text(action: Recovery) -> Text {
     match action {
-        Recovery::FinishLogin => Text::PendingLoginRetry,
         Recovery::SignInAgain => Text::AccountSignInAgain,
         Recovery::UseNewPassword => Text::AccountUseNewPassword,
         Recovery::SignInIfConfigured => Text::AccountSignInIfConfigured,
@@ -208,23 +226,63 @@ const fn recovery_text(action: Recovery) -> Text {
     }
 }
 
+fn unsaved_login_status(
+    receipt: &AccountFailure,
+    view: Option<&AccountView>,
+    locale: Language,
+) -> Option<String> {
+    if receipt.effect != Some(AccountEffect::LoginNotSaved) || receipt.issue.selection_changed {
+        return None;
+    }
+    let Some(view) = view else {
+        return Some(locale.text(Text::LoginUnsavedUnknown).to_owned());
+    };
+    let status = &view.status;
+    let message = match &status.selection {
+        AccountSelection::SignedOut => locale.text(Text::LoginUnsavedSignedOut).to_owned(),
+        AccountSelection::Unknown => locale.text(Text::LoginUnsavedUnknown).to_owned(),
+        AccountSelection::Selected(device) => {
+            let current = if status.username.is_empty() {
+                device.account.as_str()
+            } else {
+                status.username.as_str()
+            };
+            let template = if view.has_usable_allowance {
+                Text::LoginUnsavedActive
+            } else {
+                Text::LoginUnsavedSelected
+            };
+            locale.text(template).replace("{account}", current)
+        }
+    };
+    Some(message)
+}
+
 pub(super) fn failure_message(
     receipt: &AccountFailure,
     page: AccountPage,
+    view: Option<&AccountView>,
     locale: Language,
 ) -> String {
+    let unsaved_login = unsaved_login_status(receipt, view, locale);
     let problem = receipt.config_failure.as_deref().map_or_else(
         || {
-            issue_message(
+            format_issue_message(
                 receipt.issue,
                 page,
                 receipt.attempt,
+                unsaved_login.as_deref(),
                 receipt.recovery,
                 receipt.retry_local.as_deref(),
                 locale,
             )
         },
-        |config| locale.config_failure_error(config),
+        |config| {
+            unsaved_login.as_deref().map_or_else(
+                || locale.config_failure_error(config),
+                |detail| format!("{} {detail}", locale.config_failure_error(config)),
+            )
+        },
     );
     match outcome_text(receipt) {
         Some(outcome) => format!("{} {problem}", locale.text(outcome)),
@@ -249,17 +307,14 @@ pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
             Action::ConfirmProfileEmail => Text::AccountEmailChanged,
             Action::Email | Action::RequestProfileEmail => Text::AccountEmailDispatched,
             Action::Register | Action::Verify | Action::Resume => Text::AccountCredentialIssued,
-            Action::Login | Action::CompleteLogin
+            Action::Login
                 if matches!(receipt.effect, Some(AccountEffect::Applied))
                     && !receipt.issue.selection_changed =>
             {
                 Text::AccountLoginApplied
             }
             Action::Login => Text::AccountLoginAuthorized,
-            Action::CompleteLogin
-            | Action::CancelLogin
-            | Action::Refresh
-            | Action::RefreshProfile => return None,
+            Action::Refresh | Action::RefreshProfile => return None,
         },
         _ => return None,
     })

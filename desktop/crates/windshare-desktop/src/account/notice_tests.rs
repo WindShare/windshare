@@ -5,7 +5,6 @@ use windshare_ui::{Icon, Tone};
 
 fn account_status(active: bool, state: AccountState, allowance: Allowance) -> AccountStatus {
     AccountStatus {
-        pending_login: None,
         profile_review: windshare_host::PendingProfileReview::default(),
         registration_code_revision: 0,
         active,
@@ -224,6 +223,7 @@ fn account_status_summary_formats_remaining_allowance_with_compact_floor() {
         let mut status = account_status(true, AccountState::Ready, Allowance::Available);
         status.remaining_bytes = remaining_bytes;
         AccountView {
+            has_usable_allowance: true,
             status,
             storage_path: String::new(),
             reset_local: String::new(),

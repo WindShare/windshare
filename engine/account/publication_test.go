@@ -163,7 +163,7 @@ func TestLoginPublicationDeterminesRecoveryAndShareAttribution(t *testing.T) {
 			requireBearer(t, &Source{share: existing, address: "primary"}, a.Ticket)
 			previous := cachedRecord(a)
 			store.reads = 0
-			err = CommandLogin.bindFailure(previous, s.commitLogin(ctx, previous, "alice", b))
+			err = CommandLogin.bindFailure(previous, s.install(ctx, previous, b, sessionLogin))
 			snap, _ := s.Snapshot()
 			wantReads := 1
 			if tc.check != "" {
@@ -179,14 +179,14 @@ func TestLoginPublicationDeterminesRecoveryAndShareAttribution(t *testing.T) {
 			want := a
 			if tc.visible {
 				want = b
-				if snap.PendingLogin.ID != "" || receipt.Recovery != "" || snap.State != Ready {
+				if receipt.Recovery != "" || snap.State != Ready {
 					t.Fatal("published login offered another switch")
 				}
 				if err != nil && (receipt.Effect != ChangeApplied || receipt.Storage.Kind != StorageDurabilityUncertain || !errors.Is(err, syscall.EIO)) {
 					t.Fatalf("lost durability warning: %+v", receipt)
 				}
-			} else if snap.PendingLogin.Context != LoginShareReady || receipt.Recovery != FinishLogin || receipt.Effect != AwaitingSave {
-				t.Fatalf("original account lost its pending switch: %+v", receipt)
+			} else if receipt.Recovery != SignInAgain || receipt.Effect != LoginNotSaved {
+				t.Fatalf("original account did not require re-sign-in: %+v", receipt)
 			}
 			if snap.Credential != cachedRecord(want).selectionKey().credential {
 				t.Fatal("stale device selection")
@@ -236,11 +236,11 @@ func TestLoginUnconfirmedUntilStoreReadable(t *testing.T) {
 		existing := s.NewShareAuthorization(ctx)
 		defer existing.Close()
 		requireBearer(t, &Source{share: existing, address: "primary"}, a.Ticket)
-		err := CommandLogin.bindFailure(previous, s.commitLogin(ctx, previous, "alice", b))
+		err := CommandLogin.bindFailure(previous, s.install(ctx, previous, b, sessionLogin))
 		snap, _ := s.Snapshot()
 		receipt := ResolveCommandFailure(err, snap)
 		if receipt.Storage.Kind != StorageCommitUnknown || receipt.Recovery != CheckAccount || receipt.Effect != "" || receipt.SelectionChanged ||
-			snap.State != StorageError || snap.PendingLogin.ID != "" || snap.Account != "" || snap.Allowance != serviceauthority.AllowanceStale {
+			snap.State != StorageError || snap.Account != "" || snap.Allowance != serviceauthority.AllowanceStale {
 			t.Fatalf("unverified switch made a claim: %+v", receipt)
 		}
 		waiting := s.NewShareAuthorization(ctx)
@@ -255,20 +255,17 @@ func TestLoginUnconfirmedUntilStoreReadable(t *testing.T) {
 			t.Fatal(err)
 		}
 		after, _ := s.Snapshot()
+		settled := receipt.FollowUp(after)
 		if installed {
-			if after.PendingLogin.ID != "" {
-				t.Fatal("stale switch after rediscovering new account")
+			if settled.Effect != ChangeApplied || settled.Recovery != "" || settled.Storage.Kind != StorageDurabilityUncertain {
+				t.Fatalf("did not recognize installed login: %+v", settled)
 			}
 			requireBearer(t, source, b.Ticket)
 		} else {
-			if after.PendingLogin.Context != LoginShareReady {
-				t.Fatal("lost recoverable login")
+			if settled.Effect != LoginNotSaved || settled.Recovery != SignInAgain || settled.Storage.Kind != StorageWriteFailed {
+				t.Fatalf("did not ask to sign in again: %+v", settled)
 			}
 			requireBearer(t, source, a.Ticket)
-			store.publish = statefile.Publish
-			if err := s.CompleteLogin(ctx, after.PendingLogin.ID); err != nil {
-				t.Fatal(err)
-			}
 		}
 	}
 }
@@ -280,11 +277,11 @@ func TestExternalLoginSupersedesUnconfirmedSwitch(t *testing.T) {
 	store := publicationFixture(t, Record{})
 	cfg.Store = store
 	desktop := testService(t, cfg)
-	id := desktop.retainLogin(ctx, Record{}, "alice", pending)
 	store.failReadback(false)
-	err := desktop.CompleteLogin(ctx, id)
+	err := CommandLogin.bindFailure(Record{}, desktop.install(ctx, Record{}, pending, sessionLogin))
 	unknown, _ := desktop.Snapshot()
-	if receipt := ResolveCommandFailure(err, unknown); receipt.Storage.Kind != StorageCommitUnknown || unknown.PendingLogin.ID != "" {
+	receipt := ResolveCommandFailure(err, unknown)
+	if receipt.Storage.Kind != StorageCommitUnknown || receipt.Recovery != CheckAccount {
 		t.Fatalf("unexpected recovery during failed readback: %+v", receipt)
 	}
 	waiting := desktop.NewShareAuthorization(ctx)
@@ -294,7 +291,7 @@ func TestExternalLoginSupersedesUnconfirmedSwitch(t *testing.T) {
 	// commit a different login before the desktop can read the file again.
 	cfg.Store = store.FileStore
 	cli := testService(t, cfg)
-	if err := cli.commitLogin(ctx, Record{}, "bob", external); err != nil {
+	if err := cli.install(ctx, Record{}, external, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 	store.readErr, store.publish = nil, statefile.Publish
@@ -302,20 +299,20 @@ func TestExternalLoginSupersedesUnconfirmedSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	after, _ := desktop.Snapshot()
-	if after.State != Ready || after.PendingLogin.ID != "" || after.Account != cachedRecord(external).selectionKey().account {
-		t.Fatal("reload did not retire the superseded login")
+	if after.State != Ready || after.Account != cachedRecord(external).selectionKey().account {
+		t.Fatal("reload did not adopt the external login")
 	}
-	if err := desktop.CompleteLogin(ctx, id); !errors.Is(err, ErrSuperseded) {
-		t.Fatalf("stale completion: %v", err)
+	if settled := receipt.FollowUp(after); !settled.SelectionChanged || settled.Recovery != CheckAccount {
+		t.Fatalf("superseded switch did not retire: %+v", settled)
 	}
 	requireBearer(t, &Source{share: waiting, address: "primary"}, external.Ticket)
 	saved, err := store.Load(ctx)
 	if err != nil || !saved.sameDevice(cachedRecord(external)) {
-		t.Fatalf("external login lost after stale completion: %v", err)
+		t.Fatalf("external login lost after reload: %v", err)
 	}
 }
 
-func TestCompletionWithDurabilityWarningNeverReoffersCancel(t *testing.T) {
+func TestLoginWithDurabilityWarningAppliesImmediately(t *testing.T) {
 	cfg, a := accountFixture(t)
 	b := otherAccount(t, cfg, a)
 	ctx := t.Context()
@@ -327,22 +324,13 @@ func TestCompletionWithDurabilityWarningNeverReoffersCancel(t *testing.T) {
 		return accountReply(t, http.StatusOK, b), nil
 	})
 	s := testService(t, cfg)
-	store.publish = func(context.Context, string, []byte) (statefile.Publication, error) {
-		return statefile.NotReplaced, syscall.ENOSPC
-	}
-	if err := s.Login(ctx, "alice", "fixture-password"); !errors.Is(err, syscall.ENOSPC) {
-		t.Fatal(err)
-	}
 	before, _ := s.Snapshot()
 	store.publish = publishWithFailure(statefile.DurabilityUncertain)
-	err := s.CompleteLogin(ctx, before.PendingLogin.ID)
+	err := s.Login(ctx, "alice", "fixture-password")
 	after, _ := s.Snapshot()
 	receipt := ResolveCommandFailure(err, after)
-	if receipt.Effect != ChangeApplied || receipt.SelectionChanged || receipt.Recovery != "" || after.PendingLogin.ID != "" || after.Account == before.Account || calls != 1 {
-		t.Fatalf("completion did not settle login: %+v", receipt)
-	}
-	if err := s.CancelLogin(ctx, before.PendingLogin.ID); !errors.Is(err, ErrSuperseded) {
-		t.Fatal("obsolete cancel succeeded")
+	if receipt.Effect != ChangeApplied || receipt.SelectionChanged || receipt.Recovery != "" || after.Account == before.Account || calls != 1 {
+		t.Fatalf("published login did not settle: %+v", receipt)
 	}
 	if later := ResolveCommandFailure(err, before); !later.SelectionChanged || later.Recovery != CheckAccount || later.Effect != ChangeApplied {
 		t.Fatal("later selection rewrote the original receipt")
@@ -367,11 +355,11 @@ func TestUnexpectedSelectionDuringReadbackCannotBeOverwritten(t *testing.T) {
 		return publishWithFailure(statefile.ReplacementUnknown)(ctx, path, data)
 	}
 	ctx := t.Context()
-	err := s.commitLogin(ctx, previous, "alice", b)
+	err := s.install(ctx, previous, b, sessionLogin)
 	now, _ := s.Snapshot()
 	current, readErr := store.Load(ctx)
-	if !errors.Is(err, ErrSuperseded) || readErr != nil || !current.sameDevice(otherDevice) || now.PendingLogin.ID != "" || now.Credential != otherDevice.selectionKey().credential {
-		t.Fatal("concurrent device replacement was lost or treated as pending")
+	if !errors.Is(err, ErrSuperseded) || readErr != nil || !current.sameDevice(otherDevice) || now.Credential != otherDevice.selectionKey().credential {
+		t.Fatal("concurrent device replacement was lost")
 	}
 }
 
@@ -387,7 +375,7 @@ func loginPublicationReceipt(t *testing.T, unreadable bool) CommandFailure {
 	}
 	cfg.Store = store
 	s := testService(t, cfg)
-	err := CommandLogin.bindFailure(initial, s.commitLogin(t.Context(), initial, "alice", issued))
+	err := CommandLogin.bindFailure(initial, s.install(t.Context(), initial, issued, sessionLogin))
 	now, _ := s.Snapshot()
 	return ResolveCommandFailure(err, now)
 }
@@ -432,7 +420,7 @@ func publishedRegistrationReceipts(t *testing.T) (CommandFailure, CommandFailure
 	return delivery, receipt
 }
 
-func TestSetupDiscoveryDuringReadbackKeepsFirstLogin(t *testing.T) {
+func TestSetupDiscoveryDuringReadbackDoesNotSupersedeLogin(t *testing.T) {
 	cfg, issued := accountFixture(t)
 	ctx := t.Context()
 	store := publicationFixture(t, Record{})
@@ -445,13 +433,14 @@ func TestSetupDiscoveryDuringReadbackKeepsFirstLogin(t *testing.T) {
 		}
 		return publishWithFailure(statefile.ReplacementUnknown)(ctx, path, data)
 	}
-	err := s.commitLogin(ctx, Record{}, "alice", issued)
+	err := CommandLogin.bindFailure(Record{}, s.install(ctx, Record{}, issued, sessionLogin))
 	now, _ := s.Snapshot()
-	if !errors.Is(err, syscall.EIO) || now.PendingLogin.Context != LoginSignedOut || now.PendingLogin.ID == "" {
-		t.Fatal("background setup displaced the pending login")
+	receipt := ResolveCommandFailure(err, now)
+	if !errors.Is(err, syscall.EIO) || now.Selection != SignedOut || receipt.SelectionChanged || receipt.Recovery != SignInAgain {
+		t.Fatalf("background setup superseded signed-out login: %+v", receipt)
 	}
 	store.publish = statefile.Publish
-	if err := s.CompleteLogin(ctx, now.PendingLogin.ID); err != nil {
+	if err := s.install(ctx, Record{}, issued, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -21,8 +21,6 @@ const (
 	CommandRegister            Operation = "register"
 	CommandResume              Operation = "resume"
 	CommandLogin               Operation = "login"
-	CommandCompleteLogin       Operation = "complete_login"
-	CommandCancelLogin         Operation = "cancel_login"
 	CommandPassword            Operation = "password"
 	CommandRevoke              Operation = "revoke"
 	CommandRevokeCurrent       Operation = "revoke_current"
@@ -55,6 +53,8 @@ type Effect string
 const (
 	ChangeApplied Effect = "applied"
 	AwaitingSave  Effect = "awaiting_save"
+	// A discarded sign-in cannot be resumed like an issued registration.
+	LoginNotSaved Effect = "login_not_saved"
 )
 
 func (attempt Attempt) effect(failure Failure) Effect {
@@ -64,7 +64,7 @@ func (attempt Attempt) effect(failure Failure) Effect {
 	switch attempt.Operation {
 	case CommandPassword, CommandNickname, CommandConfirmProfileEmail, CommandRevoke, CommandRevokeCurrent:
 		return ChangeApplied
-	case CommandLogin, CommandCompleteLogin, CommandRegister, CommandVerify, CommandResume:
+	case CommandLogin, CommandRegister, CommandVerify, CommandResume:
 		switch failure.Storage.Kind {
 		case StorageDurabilityUncertain:
 			return ChangeApplied
@@ -72,6 +72,9 @@ func (attempt Attempt) effect(failure Failure) Effect {
 			return ""
 		}
 		if failure.Code == FailureStorage {
+			if attempt.Operation == CommandLogin {
+				return LoginNotSaved
+			}
 			return AwaitingSave
 		}
 	}
@@ -139,7 +142,6 @@ type commandOwner struct {
 	scope    ownership
 	device   selectionKey
 	setup    registrationKey
-	loginID  string
 	delivery challenge.DeliveryKey
 }
 
@@ -184,7 +186,7 @@ func (operation Operation) bindFailure(record Record, err error) error {
 	switch {
 	case record.Credential != nil:
 		owner.scope = deviceOwner
-	case operation == CommandLogin || operation == CommandCompleteLogin:
+	case operation == CommandLogin:
 		if remoteOutcome(err) != NotSubmitted {
 			owner.scope = signedOutOwner
 		}
@@ -312,12 +314,11 @@ func (service *Service) emitCommandResult(ctx context.Context, event string, op 
 	service.emitCommandEvent(ctx, event, fields)
 }
 
-// Registration and refresh can succeed on a cached prompt. Cancelling a
-// pending switch is entirely local. Neither implies an authority confirmation.
+// Registration and refresh can succeed on a cached prompt without an authority confirmation.
 func (op Operation) AddSuccessDiagnosticFields(fields diagnostics.Fields) {
 	fields["operation"] = diagnostics.Text(string(op))
 	switch op {
-	case CommandLogin, CommandCompleteLogin, CommandResume, CommandPassword,
+	case CommandLogin, CommandResume, CommandPassword,
 		CommandNickname, CommandRequestProfileEmail, CommandConfirmProfileEmail,
 		CommandEmail, CommandVerify, CommandRevoke, CommandRefreshProfile:
 		fields["remote_outcome"] = diagnostics.Text(string(Confirmed))
@@ -367,9 +368,6 @@ func describeCommandFailure(err error) CommandFailure {
 			}
 		}
 		result.Effect = result.Attempt.effect(result.Failure)
-	}
-	if login, ok := errors.AsType[*loginCommitFailure](err); ok {
-		result.owner.loginID = login.id
 	}
 	return result
 }

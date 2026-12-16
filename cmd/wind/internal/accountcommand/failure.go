@@ -90,8 +90,8 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 		return withRecovery("Use the latest verification email.", snapshot.Recovery, snapshot.RetryAt)
 	}
 	message := describeFailure(receipt.Failure)
-	if receipt.Recovery == account.FinishLogin {
-		message += " " + pendingLoginMessage(snapshot)
+	if receipt.Effect == account.LoginNotSaved && !receipt.SelectionChanged {
+		message += " " + unsavedLoginMessage(snapshot)
 	}
 	if receipt.Attempt.Operation == account.CommandLogin && receipt.Effect == account.ChangeApplied && !receipt.SelectionChanged {
 		message = fmt.Sprintf("Signed in. Account %s is now selected for new shares on official relays. %s", snapshot.Account, message)
@@ -107,24 +107,22 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 	return withRecovery(message, receipt.Recovery, snapshot.RetryAt)
 }
 
-func pendingLoginMessage(snapshot account.Snapshot) string {
+func unsavedLoginMessage(snapshot account.Snapshot) string {
 	const unsaved = "Sign-in did not finish. "
-	switch snapshot.PendingLogin.Context {
-	case account.LoginSignedOut:
+	switch snapshot.Selection {
+	case account.SignedOut:
 		return unsaved + "This device is still signed out."
-	case account.LoginSameAccount:
-		return unsaved + fmt.Sprintf("Account %s still has its previous device credential.", snapshot.Account)
-	case account.LoginShareReady:
-		return unsaved + fmt.Sprintf("New shares on official relays still use account %s.", snapshot.Account)
-	case account.LoginSelectedOnly:
-		return unsaved + fmt.Sprintf("Account %s is still selected.", snapshot.Account)
+	case account.Selected:
+		if snapshot.HasUsableAllowance() {
+			return unsaved + fmt.Sprintf("New shares on official relays still use the previous sign-in for account %s.", snapshot.Account)
+		}
+		return unsaved + fmt.Sprintf("Account %s is still selected with its previous device credential.", snapshot.Account)
 	default:
 		return unsaved + "The current account could not be confirmed."
 	}
 }
 
 var recoveryMessages = map[account.RecoveryAction]string{
-	account.FinishLogin:        "After fixing storage, sign in again with " + loginCommand + ".",
 	account.SignInAgain:        "Sign in again with " + loginCommand + ".",
 	account.UseNewPassword:     "Try signing in with your new username and password using " + loginCommand + ".",
 	account.SignInIfConfigured: "If you set a password, sign in with " + loginCommand + ". You can also switch accounts. To use another relay, " + humanoutput.ConfigureRelaysGuidance + ".",

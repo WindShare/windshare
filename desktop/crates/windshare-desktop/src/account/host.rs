@@ -88,7 +88,7 @@ impl Desktop {
                 let handoff = self.account_ui.prepare_modal(page, session.model(cx));
                 if let Some(ref handoff) = handoff {
                     tracing::info!(
-                        event = "desktop.account_registration_attached",
+                        event = "desktop.account_request_attached",
                         session = std::process::id(),
                         request_id = handoff.request_id,
                         surface = "modal",
@@ -172,6 +172,7 @@ impl Desktop {
                 self.apply_preview_account_edit(edit.clone(), window, cx);
             }
             AccountDialogEvent::Close => self.close_overlay(window, cx),
+            AccountDialogEvent::ReloadSelection => self.reload_account_selection(cx),
             AccountDialogEvent::PageChanged | AccountDialogEvent::FocusChanged => {
                 let focus = dialog.read(cx).focus_target(cx);
                 window.focus(&focus, cx);
@@ -228,7 +229,7 @@ impl Desktop {
             .observe_overlay_dismissed(session.model(cx), settings_visible)
         {
             tracing::info!(
-                event = "desktop.account_registration_observed",
+                event = "desktop.account_request_observed",
                 session = std::process::id(),
                 request_id,
                 settings_visible,
@@ -247,7 +248,7 @@ impl Desktop {
         if on_account_settings {
             if let Some(request_id) = self.account_ui.enter_settings(model) {
                 tracing::info!(
-                    event = "desktop.account_registration_attached",
+                    event = "desktop.account_request_attached",
                     session = std::process::id(),
                     request_id,
                     surface = "settings",
@@ -255,7 +256,7 @@ impl Desktop {
             }
         } else if let Some(request_id) = self.account_ui.leave_settings(model) {
             tracing::info!(
-                event = "desktop.account_registration_backgrounded",
+                event = "desktop.account_request_backgrounded",
                 session = std::process::id(),
                 request_id,
             );

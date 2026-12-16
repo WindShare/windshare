@@ -181,7 +181,7 @@ func TestUnsavedProfileResendRequiresExplicitRecoveryAfterRestart(t *testing.T) 
 	// Only an explicit attempt may consult the authority about the saved code.
 	store.full = false
 	reopened := testService(t, cfg)
-	if err := reopened.commitLogin(ctx, original, "alice", issued); err != nil {
+	if err := reopened.install(ctx, original, issued, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 	if deliveries != 1 || attempts != 0 {

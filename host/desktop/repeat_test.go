@@ -445,6 +445,3 @@ func TestOfficialAuthorizationRepeatAdmitsImmediatelyWhenAccountAlreadyChanged(t
 		t.Fatalf("repeat did not admit immediately after account already changed: %+v starts=%d", resumed, starts.Load())
 	}
 }
-
-func (*stubOfficialAccount) CompleteLogin(context.Context, string) error { return nil }
-func (*stubOfficialAccount) CancelLogin(context.Context, string) error   { return nil }

@@ -26,7 +26,6 @@ const (
 
 type AccountInput struct {
 	Action           string `json:"action"`
-	SwitchID         string `json:"switch_id,omitempty"`
 	AccountID        string `json:"account_id,omitempty"`
 	Nickname         string `json:"nickname,omitempty"`
 	Challenge        string `json:"challenge,omitempty"`
@@ -38,6 +37,7 @@ type AccountInput struct {
 	Credential       string `json:"credential,omitempty"`
 }
 type AccountView struct {
+	HasUsableAllowance  bool              `json:"has_usable_allowance"`
 	ResetLocal          string            `json:"reset_local,omitempty"`
 	RetryLocal          string            `json:"retry_local,omitempty"`
 	NicknameChangeLocal string            `json:"nickname_change_local,omitempty"`
@@ -68,7 +68,8 @@ func accountViewEqual(left, right *AccountView) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
-	return left.ResetLocal == right.ResetLocal &&
+	return left.HasUsableAllowance == right.HasUsableAllowance &&
+		left.ResetLocal == right.ResetLocal &&
 		left.NicknameChangeLocal == right.NicknameChangeLocal &&
 		left.RetryLocal == right.RetryLocal &&
 		left.StoragePath == right.StoragePath &&
@@ -126,7 +127,7 @@ func (a *Application) officialFailureGrantLocked(op *operation) officialAuthoriz
 
 func refreshesOfficialAuthorization(op account.Operation) bool {
 	switch op {
-	case account.CommandLogin, account.CommandCompleteLogin, account.CommandRegister,
+	case account.CommandLogin, account.CommandRegister,
 		account.CommandResume, account.CommandVerify, account.CommandRefresh:
 		return true
 	default:
@@ -219,6 +220,7 @@ func (a *Application) syncAccountLocked() <-chan struct{} {
 	status, changed := a.deps.accounts.Snapshot()
 	view := *a.accountView
 	view.Account = status
+	view.HasUsableAllowance = status.HasUsableAllowance()
 	view.RetryLocal = ""
 	if status.Recovery == account.WaitForRetry && !status.RetryAt.IsZero() {
 		view.RetryLocal = status.RetryAt.Local().Format(time.TimeOnly)
@@ -446,12 +448,6 @@ var directAccountHandlers = map[account.Operation]func(context.Context, accountS
 	account.CommandRefreshProfile: func(ctx context.Context, s accountService, c accountCall) error {
 		return s.RefreshProfile(ctx, c.AccountID, c.Credential)
 	},
-	account.CommandCompleteLogin: func(ctx context.Context, s accountService, c accountCall) error {
-		return s.CompleteLogin(ctx, c.SwitchID)
-	},
-	account.CommandCancelLogin: func(ctx context.Context, s accountService, c accountCall) error {
-		return s.CancelLogin(ctx, c.SwitchID)
-	},
 	account.CommandLogin: func(ctx context.Context, s accountService, c accountCall) error {
 		return s.Login(ctx, c.Username, c.Password)
 	},
@@ -491,10 +487,6 @@ func prepareAccountCommand(input AccountInput) func(context.Context, accountServ
 		}
 	case account.CommandConfirmProfileEmail:
 		if input.AccountID == "" || input.Challenge == "" {
-			return nil
-		}
-	case account.CommandCompleteLogin, account.CommandCancelLogin:
-		if input.SwitchID == "" {
 			return nil
 		}
 	case account.CommandRevoke:

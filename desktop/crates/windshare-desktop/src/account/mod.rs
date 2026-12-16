@@ -7,11 +7,14 @@ mod notice;
 mod registration;
 mod review;
 mod settings;
+mod tracking;
+
+pub use tracking::AccountSettingsState;
 
 pub use dialog::{
     AccountDialog, AccountDialogEvent, AccountOrigin, AccountSource, PreviewAccountEdit,
 };
-pub use entry::{AccountEntry, ShareAccountEntries};
+pub use entry::AccountEntry;
 pub use notice::account_status_summary;
 
 use crate::localization::Text;
@@ -19,7 +22,7 @@ use registration::RegistrationIntent;
 use review::ProfileField;
 use windshare_host::{
     AccountAction, AccountFailure, AccountRecovery, AccountRequest, AccountState,
-    AccountSubmissionError, AccountView, LoginContext, Model, SelectedDevice,
+    AccountSubmissionError, AccountView, Model,
 };
 
 #[cfg(test)]
@@ -34,7 +37,6 @@ pub enum AccountScreen<Target> {
     Overview,
     Registration,
     Login,
-    PendingLogin,
     Credentials(Target),
     Nickname(Target),
     Email(EmailPurpose<Target>, EmailStep),
@@ -46,7 +48,6 @@ impl<Target> AccountScreen<Target> {
             Self::Overview => AccountScreen::Overview,
             Self::Registration => AccountScreen::Registration,
             Self::Login => AccountScreen::Login,
-            Self::PendingLogin => AccountScreen::PendingLogin,
             Self::Credentials(target) => AccountScreen::Credentials(map(target)),
             Self::Nickname(target) => AccountScreen::Nickname(map(target)),
             Self::Email(EmailPurpose::Registration, step) => {
@@ -104,15 +105,6 @@ impl<Target> EmailPurpose<Target> {
     }
 }
 
-const fn login_completion_label(context: LoginContext) -> Text {
-    match context {
-        LoginContext::SelectedOnly | LoginContext::ShareReady => Text::FinishSwitch,
-        LoginContext::SignedOut | LoginContext::SameAccount | LoginContext::SelectionUnknown => {
-            Text::FinishLogin
-        }
-    }
-}
-
 impl AccountPage {
     pub(crate) const fn title(self, view: &AccountView) -> Text {
         if let Some(field) = ProfileField::pending(self, view) {
@@ -124,10 +116,6 @@ impl AccountPage {
         match self {
             Self::Overview | Self::Registration => Text::Account,
             Self::Login => Text::LoginExisting,
-            Self::PendingLogin => match &view.status.pending_login {
-                Some(pending) => login_completion_label(pending.context),
-                None => Text::FinishLogin,
-            },
             Self::Credentials(()) if view.status.username.is_empty() => Text::SetAccountLogin,
             Self::Credentials(()) => Text::EditAccountLogin,
             Self::Nickname(()) if view.status.profile.nickname.is_none() => Text::SetNickname,
@@ -151,10 +139,6 @@ impl AccountPage {
                     AccountAction::Resume
                 )
                 | (Self::Login, AccountAction::Login)
-                | (
-                    Self::PendingLogin,
-                    AccountAction::CompleteLogin | AccountAction::CancelLogin
-                )
                 | (Self::Credentials(()), AccountAction::Password)
                 | (Self::Nickname(()), AccountAction::Nickname)
                 | (
@@ -180,7 +164,6 @@ impl AccountPage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountFormError {
     AccountChanged,
-    LoginExpired,
     Submission {
         action: AccountAction,
         error: AccountSubmissionError,
@@ -235,160 +218,4 @@ pub const fn can_register_account(view: &AccountView, busy: bool) -> bool {
             }
             _ => true,
         }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RegistrationFailureHandoff {
-    pub request_id: String,
-    pub error: AccountFormError,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum AccountSettingsState {
-    #[default]
-    Idle,
-    /// Tracks an active or settled registration on the onboarding settings page.
-    Registration(String),
-    /// Retains an in-flight registration after the user dismissed its modal or
-    /// navigated away from Official Account settings so an unseen failure
-    /// surfaces once upon returning to check progress.
-    BackgroundRegistration(String),
-    /// Tracks an inline refresh started from the active account settings page.
-    Refresh { id: String, device: SelectedDevice },
-}
-
-impl AccountSettingsState {
-    pub fn clear(&mut self) {
-        *self = Self::Idle;
-    }
-
-    pub fn track_registration(&mut self, request_id: Option<String>) {
-        *self = request_id.map_or(Self::Idle, Self::Registration);
-    }
-
-    pub fn track_refresh(&mut self, request_id: Option<String>, device: SelectedDevice) {
-        *self = request_id.map_or(Self::Idle, |id| Self::Refresh { id, device });
-    }
-
-    pub const fn tracked_id(&self) -> Option<&str> {
-        match self {
-            Self::Idle => None,
-            Self::Registration(id)
-            | Self::BackgroundRegistration(id)
-            | Self::Refresh { id, .. } => Some(id.as_str()),
-        }
-    }
-
-    fn registration_feedback(id: &str, model: &Model) -> Option<AccountFormError> {
-        let view = model.account.as_ref()?;
-        let error = AccountFormError::for_request(model, id)?;
-        let visible = match &error {
-            AccountFormError::Command { receipt, .. } => {
-                receipt.belongs_to_registration(&view.status)
-            }
-            _ => view.status.signed_out(),
-        };
-        visible.then_some(error)
-    }
-
-    /// Reconciles settings/background state before opening an account modal.
-    ///
-    /// Opening `AccountPage::Registration` shows the same registration surface
-    /// as Settings, so an unseen background failure is consumed once and handed
-    /// off to the dialog instead of being discarded or deferred to Settings.
-    pub fn prepare_modal(
-        &mut self,
-        page: AccountPage,
-        model: &Model,
-    ) -> Option<RegistrationFailureHandoff> {
-        if matches!(
-            page,
-            AccountPage::Registration | AccountPage::Email(EmailPurpose::Registration, _)
-        ) {
-            return match std::mem::take(self) {
-                Self::BackgroundRegistration(request_id) => {
-                    Self::registration_feedback(&request_id, model)
-                        .map(|error| RegistrationFailureHandoff { request_id, error })
-                }
-                _ => None,
-            };
-        }
-        let retain = matches!(
-            self,
-            Self::BackgroundRegistration(id)
-                if model.in_flight_registration_id() == Some(id.as_str())
-                    || Self::registration_feedback(id, model).is_some()
-        );
-        if !retain {
-            *self = Self::Idle;
-        }
-        None
-    }
-
-    pub fn observe_overlay_dismissed(
-        &mut self,
-        model: &Model,
-        settings_visible: bool,
-    ) -> Option<&str> {
-        if let Some(id) = model.in_flight_registration_id() {
-            let next = if settings_visible {
-                Self::Registration(id.to_owned())
-            } else {
-                Self::BackgroundRegistration(id.to_owned())
-            };
-            if *self != next {
-                *self = next;
-                return self.tracked_id();
-            }
-            return None;
-        }
-        if settings_visible && matches!(self, Self::BackgroundRegistration(_)) {
-            return self.enter_settings(model);
-        }
-        None
-    }
-
-    pub fn enter_settings(&mut self, model: &Model) -> Option<&str> {
-        if let Some(id) = model.in_flight_registration_id() {
-            let next = Self::Registration(id.to_owned());
-            if *self != next {
-                *self = next;
-                return self.tracked_id();
-            }
-            return None;
-        }
-        if let Self::BackgroundRegistration(id) = std::mem::take(self)
-            && Self::registration_feedback(&id, model).is_some()
-        {
-            *self = Self::Registration(id);
-            return self.tracked_id();
-        }
-        *self = Self::Idle;
-        None
-    }
-
-    pub fn leave_settings(&mut self, model: &Model) -> Option<&str> {
-        if let Some(id) = model.in_flight_registration_id() {
-            let next = Self::BackgroundRegistration(id.to_owned());
-            if *self != next {
-                *self = next;
-                return self.tracked_id();
-            }
-            return None;
-        }
-        if !matches!(self, Self::BackgroundRegistration(_)) {
-            *self = Self::Idle;
-        }
-        None
-    }
-
-    pub fn inline_feedback(&self, model: &Model) -> Option<Result<Text, AccountFormError>> {
-        let view = model.account.as_ref()?;
-        let tracked = match self {
-            Self::Registration(id) => return Self::registration_feedback(id, model).map(Err),
-            Self::Refresh { id, device } if view.status.selected() == Some(device) => id.as_str(),
-            _ => return None,
-        };
-        AccountFormError::for_request(model, tracked).map(Err)
-    }
 }

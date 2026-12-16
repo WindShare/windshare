@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
@@ -47,6 +48,46 @@ func (service *Service) submitDeviceChange(ctx context.Context, record Record, r
 		return service.applyDenial(ctx, record, refusal)
 	}
 	return err
+}
+
+func (service *Service) Login(ctx context.Context, username, password string) (err error) {
+	var previous Record
+	ctx = service.commandContext(ctx, CommandLogin)
+	defer func() { err = service.finishCommand(ctx, CommandLogin, previous, err) }()
+	if service == nil {
+		return ErrNotConfigured
+	}
+	canonical, err := serviceauthority.NormalizeUsername(username)
+	if err != nil {
+		return &fault{Kind: "invalid"}
+	}
+	if !serviceauthority.ValidLoginPassword(password) {
+		return errInvalidLogin
+	}
+	if err := service.lockOperation(ctx); err != nil {
+		return err
+	}
+	defer func() { <-service.operation }()
+	previous, err = service.syncSelection(ctx, service.load, nil)
+	if err != nil {
+		return err
+	}
+	verifier, err := serviceauthority.DerivePasswordVerifier(serviceauthority.PasswordRoleAccount, canonical, password)
+	if err != nil {
+		return &fault{Kind: "invalid"}
+	}
+	var result session
+	if err := service.call(ctx, "/v1/accounts/login", "", struct {
+		Username         string `json:"username"`
+		PasswordVerifier string `json:"password_verifier"`
+	}{canonical, verifier}, &result); err != nil {
+		// Only login authenticates a password. The other endpoints use the saved device credential.
+		if remote, ok := errors.AsType[*fault](err); ok && remote.Kind == "denied" && remote.Reason == denialCredentials {
+			return fmt.Errorf("%w: %w", errInvalidLogin, err)
+		}
+		return err
+	}
+	return service.install(ctx, previous, result, sessionLogin)
 }
 
 func (service *Service) SetPassword(ctx context.Context, accountID, username, password string) error {

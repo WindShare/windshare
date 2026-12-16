@@ -181,7 +181,6 @@ func (service *Service) Close() {
 	}
 	service.mu.Lock()
 	service.cancel()
-	service.discardLoginLocked("closed")
 	if service.deliveryExpiry != nil {
 		service.deliveryExpiry.Stop()
 		service.deliveryExpiry = nil
@@ -200,7 +199,6 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	now := service.config.Now()
-	service.pendingLoginLocked()
 	if service.selection == SelectionUnknown {
 		return service.selectionSnapshotLocked(service.state, now), service.changed
 	}
@@ -232,18 +230,13 @@ func (service *Service) commitUnresolvedLocked() bool {
 }
 
 // Recovery advice needs the current selection and live options. Observing a
-// failure must never expire a login, wake a subscriber or reverify a ticket.
+// failure must never wake a subscriber or reverify a ticket.
 func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snapshot {
-	// A lost commit acknowledgement can mean the retained login is already
-	// installed. A failed read alone still permits retrying a known failed save.
 	if service.selection == SelectionUnknown {
 		value := Snapshot{
 			Selection: SelectionUnknown, State: state, Allowance: serviceauthority.AllowanceStale,
 			Active: service.refreshDemandLocked().active(), RetryAt: service.retryAt,
 			Failure: service.issue, StorageErr: service.storageErr,
-		}
-		if pending := service.workflow.login; pending != nil && !service.commitUnresolvedLocked() && now.Unix() < int64(pending.issued.ExpiresAt) {
-			value.PendingLogin = pending.snapshot(value)
 		}
 		value.Recovery = value.recovery(issuanceUnchecked, "")
 		return value
@@ -290,9 +283,6 @@ func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snap
 		if pending := service.record.PendingEmail; pending.Challenge.HasEmailCode(now) && pending.Address != value.Profile.Email {
 			value.PendingEmail = pending
 		}
-	}
-	if pending := service.workflow.login; pending != nil && now.Unix() < int64(pending.issued.ExpiresAt) {
-		value.PendingLogin = pending.snapshot(value)
 	}
 	value.Recovery = value.recovery(service.workflow.issuance.state, service.record.Denial)
 	return value

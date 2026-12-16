@@ -4,8 +4,7 @@ use super::{
 };
 use gpui::Context;
 use windshare_host::{
-    AccountAction, AccountFailure, AccountRecovery, AccountStorageFailure, AccountView,
-    EmailCodeDelivery, Model,
+    AccountAction, AccountFailure, AccountStorageFailure, AccountView, EmailCodeDelivery, Model,
 };
 
 impl AccountScreen<String> {
@@ -42,7 +41,6 @@ impl AccountDialog {
         previous: &AccountView,
         model: &Model,
         view: &AccountView,
-        cx: &mut Context<Self>,
     ) {
         if self.in_flight_id.is_some() {
             return;
@@ -53,15 +51,11 @@ impl AccountDialog {
             let resolving_write =
                 receipt.issue.storage == Some(AccountStorageFailure::CommitUnknown);
             self.feedback = AccountFormError::for_request(model, id).map(Err);
-            if let Some(Err(AccountFormError::Command { receipt, .. })) = &self.feedback {
-                if receipt.recovery == Some(AccountRecovery::FinishLogin)
-                    && view.status.pending_login.is_some()
-                {
-                    self.page = AccountScreen::PendingLogin;
-                    self.clear_secrets(cx);
-                } else if resolving_write && let Some(page) = Self::delivery_page(receipt, view) {
-                    self.page = page;
-                }
+            if resolving_write
+                && let Some(Err(AccountFormError::Command { receipt, .. })) = &self.feedback
+                && let Some(page) = Self::delivery_page(receipt, view)
+            {
+                self.page = page;
             }
         }
     }
@@ -112,14 +106,7 @@ impl AccountDialog {
         if switched || receipt.ends_edit() {
             self.leave_editor(cx);
         }
-        if receipt.recovery == Some(AccountRecovery::FinishLogin)
-            && view.status.pending_login.is_some()
-        {
-            self.page = AccountScreen::PendingLogin;
-            self.clear_secrets(cx);
-        } else if receipt.offers_registration_lookup()
-            && RegistrationIntent::for_view(view).is_lookup()
-        {
+        if receipt.offers_registration_lookup() && RegistrationIntent::for_view(view).is_lookup() {
             self.page = AccountScreen::Registration;
             self.clear_secrets(cx);
         } else if matches!(self.page, AccountScreen::Email(..))

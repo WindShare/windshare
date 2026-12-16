@@ -289,6 +289,12 @@ func (record Record) sameSessionSource(other Record) bool {
 	return record.sameSetup(other) || record.sameDevice(other)
 }
 
+// Background setup cannot sign in a device until a credential is installed.
+// Keep login commits compatible with an uncredentialed setup that started concurrently.
+func (record Record) sameLoginSelection(other Record) bool {
+	return record.Credential == nil && other.Credential == nil || record.sameDevice(other)
+}
+
 func issuedSecret(previous Record, secret string, login bool) (string, error) {
 	expected := previous.SetupSecret
 	if previous.Credential != nil {
@@ -452,10 +458,6 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 		}
 	}
 	service.issuedLocked(record)
-	// A successful re-login can publish the very same device selection.
-	if login {
-		service.discardLoginLocked("replaced")
-	}
 	next := service.ticketRefreshAt(record, service.config.Now(), service.accountViews != 0)
 	service.mu.Unlock()
 	service.transition(ctx, record, Ready, Failure{}, next)

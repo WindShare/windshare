@@ -260,15 +260,11 @@ func TestAccountCompletionIdentifiesItsSubmission(t *testing.T) {
 	for _, test := range []struct{ id, action, state string }{
 		{"register", "register", "failed"}, {"resume", "resume", "succeeded"}, {"refresh", "refresh", "succeeded"},
 		{"review", "refresh_profile", "succeeded"},
-		{"finish", "complete_login", "succeeded"}, {"cancel", "cancel_login", "succeeded"},
 		{"email-1", "email", "succeeded"}, {"email-2", "email", "succeeded"},
 		{"nickname", "nickname", "succeeded"}, {"send-code", "request_profile_email", "succeeded"},
 		{"confirm-code", "confirm_profile_email", "succeeded"}, {"revoke", "revoke", "succeeded"},
 	} {
 		input := &AccountInput{Action: test.action}
-		if test.action == "complete_login" || test.action == "cancel_login" {
-			input.SwitchID = "pending-device"
-		}
 		if input.Action == "confirm_profile_email" {
 			input.AccountID, input.Challenge = "account", "delivery"
 		}
@@ -449,42 +445,45 @@ func TestAccountRetryTimeBelongsToTheRecoveryAction(t *testing.T) {
 	}
 }
 
-func TestAccountViewResetLocalRequiresFreshReadyAllowance(t *testing.T) {
+func TestAccountViewProjectsUsableAllowanceAndReset(t *testing.T) {
 	resetAt := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
 	wantFormatted := resetAt.Local().Format("2006-01-02 15:04 MST")
 	for _, tc := range []struct {
-		name      string
-		status    account.Snapshot
-		wantReset string
+		name       string
+		status     account.Snapshot
+		wantReset  string
+		wantUsable bool
 	}{
 		{
-			name:      "ready available",
-			status:    account.Snapshot{State: account.Ready, Allowance: serviceauthority.AllowanceAvailable, ResetAt: resetAt},
-			wantReset: wantFormatted,
+			name:       "ready available",
+			status:     account.Snapshot{Selection: account.Selected, State: account.Ready, Allowance: serviceauthority.AllowanceAvailable, ResetAt: resetAt},
+			wantReset:  wantFormatted,
+			wantUsable: true,
 		},
 		{
-			name:      "ready priority spent",
-			status:    account.Snapshot{State: account.Ready, Allowance: serviceauthority.AllowancePrioritySpent, ResetAt: resetAt},
-			wantReset: wantFormatted,
+			name:       "ready priority spent",
+			status:     account.Snapshot{Selection: account.Selected, State: account.Ready, Allowance: serviceauthority.AllowancePrioritySpent, ResetAt: resetAt},
+			wantReset:  wantFormatted,
+			wantUsable: true,
 		},
 		{
 			name:      "ready spent",
-			status:    account.Snapshot{State: account.Ready, Allowance: serviceauthority.AllowanceSpent, ResetAt: resetAt},
+			status:    account.Snapshot{Selection: account.Selected, State: account.Ready, Allowance: serviceauthority.AllowanceSpent, ResetAt: resetAt},
 			wantReset: wantFormatted,
 		},
 		{
 			name:      "ready stale omits past reset",
-			status:    account.Snapshot{State: account.Ready, Allowance: serviceauthority.AllowanceStale, ResetAt: resetAt},
+			status:    account.Snapshot{Selection: account.Selected, State: account.Ready, Allowance: serviceauthority.AllowanceStale, ResetAt: resetAt},
 			wantReset: "",
 		},
 		{
 			name:      "ready unknown allowance omits reset",
-			status:    account.Snapshot{State: account.Ready, ResetAt: resetAt},
+			status:    account.Snapshot{Selection: account.Selected, State: account.Ready, ResetAt: resetAt},
 			wantReset: "",
 		},
 		{
 			name:      "non-ready omits reset",
-			status:    account.Snapshot{State: account.Unavailable, Allowance: serviceauthority.AllowanceAvailable, ResetAt: resetAt},
+			status:    account.Snapshot{Selection: account.Selected, State: account.Unavailable, Allowance: serviceauthority.AllowanceAvailable, ResetAt: resetAt},
 			wantReset: "",
 		},
 	} {
@@ -495,7 +494,11 @@ func TestAccountViewResetLocalRequiresFreshReadyAllowance(t *testing.T) {
 				close:    func(context.Context) error { return nil },
 			})
 			t.Cleanup(func() { _ = app.close() })
-			if got := app.snapshot().Account.ResetLocal; got != tc.wantReset {
+			view := app.snapshot().Account
+			if view.HasUsableAllowance != tc.wantUsable {
+				t.Fatalf("HasUsableAllowance = %t, want %t", view.HasUsableAllowance, tc.wantUsable)
+			}
+			if got := view.ResetLocal; got != tc.wantReset {
 				t.Fatalf("ResetLocal = %q, want %q", got, tc.wantReset)
 			}
 		})
@@ -571,9 +574,6 @@ func TestRefreshReceiptPreservesRefusalAndFailedPersistence(t *testing.T) {
 		t.Fatal("host receipt and engine trace must identify the same request and recovery")
 	}
 }
-
-func (*controlledAccount) CompleteLogin(context.Context, string) error { return nil }
-func (*controlledAccount) CancelLogin(context.Context, string) error   { return nil }
 
 func TestHostPublishesFeedbackChangesWithoutMutatingSnapshots(t *testing.T) {
 	selected := account.Snapshot{Selection: account.Selected, State: account.Ready, Account: "alice", Credential: "first"}

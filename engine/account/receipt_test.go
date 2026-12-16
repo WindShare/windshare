@@ -77,9 +77,6 @@ func TestAccountFailureReceipts(t *testing.T) {
 
 	response = accountReply(t, http.StatusOK, issued)
 	check("login", service, service.Login(ctx, "alice", "test-password"))
-	awaiting, _ := service.Snapshot()
-	check("complete_login", service, service.CompleteLogin(ctx, awaiting.PendingLogin.ID))
-	check("stale_cancel", service, service.CancelLogin(ctx, "previous-switch"))
 	check("stale_profile", service, service.RefreshProfile(ctx, before.Account, "previous-device"))
 	if requests != 2 {
 		t.Fatalf("recovery or obsolete actions contacted the authority: requests=%d", requests)

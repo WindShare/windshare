@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime};
 pub struct AccountView {
     pub status: AccountStatus,
     #[serde(default)]
+    pub has_usable_allowance: bool,
+    #[serde(default)]
     pub storage_path: String,
     #[serde(default)]
     pub reset_local: String,
@@ -22,27 +24,10 @@ pub struct AccountView {
 }
 
 impl AccountView {
-    // Only the engine can retire a pending login. Its deadline distinguishes
-    // passive expiry from an earlier dismissal without a second UI timer.
-    pub fn expired_login_since<'a>(
-        &self,
-        previous: &'a Self,
-        now: SystemTime,
-    ) -> Option<&'a PendingLogin> {
-        let pending = previous.status.pending_login.as_ref()?;
-        if self.status.pending_login.is_some()
-            || self.status.selection != previous.status.selection
-            || self.status.unknown()
-            || self.busy()
-            || self.operation.as_ref().map(|op| &op.id)
-                != previous.operation.as_ref().map(|op| &op.id)
-            || previous.busy()
-        {
-            return None;
-        }
-        let deadline =
-            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(pending.expires_at))?;
-        (now >= deadline).then_some(pending)
+    pub fn can_reload_selection(&self) -> bool {
+        self.config_failure
+            .as_deref()
+            .is_none_or(|error| error.kind != crate::ConfigFailureKind::EmptyEnvPath)
     }
 
     pub fn nickname_deadline(&self) -> Option<SystemTime> {
@@ -118,24 +103,6 @@ pub enum AccountOutcome {
     Failed { error: AccountFailure },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LoginContext {
-    SelectionUnknown,
-    SignedOut,
-    SameAccount,
-    SelectedOnly,
-    ShareReady,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct PendingLogin {
-    pub id: String,
-    pub username: String,
-    pub context: LoginContext,
-    pub expires_at: u64,
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "selection", rename_all = "snake_case")]
 pub enum AccountSelection {
@@ -169,7 +136,6 @@ impl AccountStatus {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AccountStatus {
-    pub pending_login: Option<PendingLogin>,
     pub active: bool,
     #[serde(flatten)]
     pub state: AccountState,
@@ -248,8 +214,6 @@ pub enum AccountAction {
     Refresh,
     RefreshProfile,
     Login,
-    CompleteLogin,
-    CancelLogin,
     Password,
     Nickname,
     RequestProfileEmail,
@@ -268,8 +232,6 @@ impl AccountAction {
             Self::Refresh => "refresh",
             Self::RefreshProfile => "refresh_profile",
             Self::Login => "login",
-            Self::CompleteLogin => "complete_login",
-            Self::CancelLogin => "cancel_login",
             Self::Password => "password",
             Self::Nickname => "nickname",
             Self::RequestProfileEmail => "request_profile_email",
@@ -285,7 +247,6 @@ impl AccountAction {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountRecovery {
-    FinishLogin,
     SignInAgain,
     UseNewPassword,
     SignInIfConfigured,
@@ -309,6 +270,7 @@ pub enum AccountRecovery {
 pub enum AccountEffect {
     Applied,
     AwaitingSave,
+    LoginNotSaved,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -347,6 +309,16 @@ impl AccountFailure {
             recovery: None,
             config_failure: None,
         }
+    }
+
+    // The host can finish the request before a local read establishes the
+    // selected device. A superseded request also says CheckAccount, permanently.
+    pub(crate) const fn awaits_login_readback(&self) -> bool {
+        matches!(
+            self.attempt,
+            Some(AccountAttempt::Confirmed(AccountAction::Login))
+        ) && !self.issue.selection_changed
+            && matches!(self.recovery, Some(AccountRecovery::CheckAccount))
     }
 
     // A published registration ends onboarding before the local durability
@@ -421,20 +393,22 @@ impl AccountFailure {
             )
     }
 
-    // A server acknowledgement can still leave a local switch to finish.
-    // End editing only when the engine has resolved the change or the target is gone.
+    // End editing only when the engine has resolved the change, moved recovery
+    // out of this form, or the target selection is gone.
     pub const fn ends_edit(&self) -> bool {
         self.issue.selection_changed
             || matches!(
                 self.issue.storage,
                 Some(AccountStorageFailure::CommitUnknown)
             )
-            || self.offers_login()
             || matches!(self.issue.code, AccountFailureCode::AccountChanged)
-            || matches!(
-                self.effect,
-                Some(AccountEffect::Applied | AccountEffect::AwaitingSave)
-            )
+            || match self.effect {
+                Some(AccountEffect::Applied | AccountEffect::AwaitingSave) => true,
+                // The same editor can resubmit a definite failure. A delayed
+                // readback can offer sign-in after that editor has already closed.
+                Some(AccountEffect::LoginNotSaved) => false,
+                None => self.offers_login(),
+            }
     }
 }
 
@@ -655,12 +629,6 @@ pub enum AccountCommand {
         account_id: String,
         credential: String,
     },
-    CompleteLogin {
-        switch_id: String,
-    },
-    CancelLogin {
-        switch_id: String,
-    },
     Login {
         username: String,
         password: String,
@@ -704,8 +672,6 @@ impl AccountCommand {
             Self::Refresh => AccountAction::Refresh,
             Self::RefreshProfile { .. } => AccountAction::RefreshProfile,
             Self::Login { .. } => AccountAction::Login,
-            Self::CompleteLogin { .. } => AccountAction::CompleteLogin,
-            Self::CancelLogin { .. } => AccountAction::CancelLogin,
             Self::Password { .. } => AccountAction::Password,
             Self::Nickname { .. } => AccountAction::Nickname,
             Self::RequestProfileEmail { .. } => AccountAction::RequestProfileEmail,
