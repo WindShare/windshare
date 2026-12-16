@@ -1,0 +1,292 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="300" viewBox="0 0 1000 300"
+     fill="none" stroke-linecap="round" stroke-linejoin="round" role="img" aria-labelledby="title desc">
+  <title id="title">Share a selection with WindShare</title>
+  <desc id="desc">Drag to select a folder, a photo, a PDF and a ZIP file. Right-click and choose Share with WindShare to create one link for all four items.</desc>
+  <style>
+    text { font-family: "Segoe UI", Arial, "Liberation Sans", sans-serif; font-weight: 600 }
+    .canvas { fill: #f2f9f6; stroke: #dfeee8 }
+    .surface { fill: #fff; stroke: #c7ded6 }
+    .bar { fill: #eaf4f0 }
+    .ink, .rows text { fill: #193e35 }
+    .muted { fill: #496b61 }
+    .route { stroke: #54a98c }
+    .wind { stroke: #94d1bd }
+    .selection { fill: #cce9ff; stroke: #78b8f3 }
+    .marquee { stroke: #1477d3; fill: #369df2; fill-opacity: .04 }
+    .count { fill: #1764ab }
+    .file { font-size: 16px; font-weight: 500; text-anchor: middle }
+    @media (prefers-color-scheme: dark) {
+      .canvas { fill: #122422; stroke: #233c38 }
+      .surface { fill: #203632; stroke: #415c55 }
+      .bar { fill: #2c4740 }
+      .ink, .rows text { fill: #e4f6ef }
+      .muted { fill: #b4d5cb }
+      .route { stroke: #76c9aa }
+      .wind { stroke: #478573 }
+      .selection { fill: #19466a; stroke: #427da9 }
+      .marquee { stroke: #71c2ff }
+      .count { fill: #89c9ff }
+    }
+    .compact { display: none }
+    @media (max-width: 600px) {
+      .compact { display: inline }
+      .detail, .file { display: none }
+      .count, .location, .total { font-size: 26px }
+      .icons { transform: translate(0, 10px) }
+      .marquee, .route { stroke-width: 4px }
+      .menu-bg { transform: scaleY(1.45) }
+      .menu-icon { transform: translate(11px, 20px) scale(1.05) }
+      .link { transform: translate(445px, 183px) scale(1.3) }
+      .download { transform: translate(215px, 48px) scale(1.4) }
+      .download rect { width: 36px; x: 3px }
+      .rows { font-size: 23px }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      /* Start on the completed share so a frozen first frame also shows the result. */
+      .pointer, .marquee, .picked, .count, .menu, .click, .link, .items, .placeholder {
+        animation: 8s ease-in-out -6.6s infinite;
+      }
+      .pointer { animation-name: point }
+      .marquee { animation-name: drag }
+      .picked { animation-name: select }
+      .count { animation-name: count }
+      .menu { animation-name: open }
+      .click { animation-name: press }
+      .link, .items { animation-name: ready }
+      .placeholder { animation-name: waiting }
+    }
+    @keyframes point {
+      0%, 5% { transform: translate(40px, 81px) }
+      22%, 25% { transform: translate(398px, 189px) }
+      31%, 34% { transform: translate(344px, 153px) }
+      42%, 100% { transform: translate(334px, 234px) }
+      0%, 100% { opacity: 0 }
+      3%, 96% { opacity: 1 }
+    }
+    @keyframes drag {
+      0%, 5% { width: 0; height: 0 }
+      22%, 100% { width: 358px; height: 108px }
+      0%, 22% { fill-opacity: .16 }
+      25%, 100% { fill-opacity: .04 }
+      96% { opacity: 1 }
+      100% { opacity: 0 }
+    }
+    @keyframes select {
+      0%, 8% { clip-path: inset(0 100% 0 0) fill-box; animation-timing-function: steps(4, start) }
+      18%, 100% { clip-path: inset(0) fill-box }
+      96% { opacity: 1 }
+      100% { opacity: 0 }
+    }
+    @keyframes count {
+      0%, 21%, 100% { opacity: 0 }
+      23%, 96% { opacity: 1 }
+    }
+    @keyframes open {
+      0%, 31%, 100% { opacity: 0 }
+      33%, 96% { opacity: 1 }
+    }
+    @keyframes press {
+      0%, 30%, 41% { r: 2px; opacity: 0 }
+      31%, 42% { r: 6px; opacity: 1 }
+      35%, 47%, 100% { r: 25px; opacity: 0 }
+    }
+    @keyframes waiting {
+      0%, 41%, 100% { opacity: .2 }
+      46%, 96% { opacity: 0 }
+    }
+    @keyframes ready {
+      0%, 41%, 100% { opacity: 0 }
+      46%, 96% { opacity: 1 }
+    }
+  </style>
+  <defs>
+    <!-- README images must be self-contained. This is the desktop spirit-mark.svg. -->
+    <g id="spirit">
+      <path d="M19.2 39.6
+        C13.1 40.1 6.7 37.1 3.5 31.9
+        C7.1 33 10.6 31.9 12.8 29.3
+        C9.1 29.1 6.2 27.1 5 24.1
+        C8.1 25.4 11.3 24.8 13.4 22.5
+        C10.7 18.4 13.3 13.3 17.7 12.7
+        C17.1 8.4 20.7 5.2 24.6 6.2
+        C27 2.8 31.6 3 34.4 5.8
+        C36.7 8.2 37 10.7 36.2 13
+        C41.2 14.1 44.9 17.9 44.6 23
+        C47 26.4 46 31 43 33.2
+        C42.9 37.7 39.1 41 34.8 40.4
+        C32.3 43.8 27.7 44.3 24.7 41.7
+        C22.4 42.8 20.2 41.8 19.2 39.6Z"
+        fill="#ADEACB" stroke="#2F6552" stroke-width="1.9" stroke-linejoin="round"/>
+      <path d="M16.1 26.2
+        C15.8 21.6 19.1 18.2 23.9 18.1
+        C27.2 16.2 32.1 17.4 34.2 20.1
+        C38.6 20.7 41.2 24.2 40.6 28.2
+        C39.8 33.1 35.6 36.8 29.9 36.7
+        C24.2 37.1 18.2 34.6 16.8 30.3
+        C16.3 29 16.1 27.5 16.1 26.2Z"
+        fill="#FFFBEF"/>
+      <path d="M21.2 13.5C19.8 11.3 20.9 8.8 23 8.3C25.2 7.7 27.2 9.2 27.2 11.1C27.2 12.5 26 13.2 24.9 12.6"
+        stroke="#2F6552" stroke-width="1.7" stroke-linecap="round"/>
+      <g transform="rotate(-7 28.8 27.2)">
+        <g fill="#ADEACB">
+          <ellipse cx="21.3" cy="29.1" rx="1.65" ry=".75"/>
+          <ellipse cx="36.2" cy="29.1" rx="1.65" ry=".75"/>
+        </g>
+        <g fill="#2F6552">
+          <ellipse cx="24.2" cy="26" rx="1.1" ry="1.5"/>
+          <ellipse cx="33.3" cy="26" rx="1.1" ry="1.5"/>
+        </g>
+        <path d="M26.8 28.8Q28.8 31.3 30.8 28.8"
+          stroke="#2F6552" stroke-width="1.2" stroke-linecap="round"/>
+      </g>
+    </g>
+    <clipPath id="frame">
+      <rect width="128" height="88" rx="8"/>
+    </clipPath>
+    <g id="lake" clip-path="url(#frame)">
+      <rect width="128" height="88" fill="#bfe1f8"/>
+      <circle cx="78" cy="19" r="10" fill="#fff9df"/>
+      <path d="M0 43 26 21 58 50 95 33 128 54V70H0Z" fill="#91bddc"/>
+      <path d="M9 62 55 10 83 44 94 39 121 62Z" fill="#5e91b6"/>
+      <path d="m55 10 17 21-11-5-5 6-5-8-13 5Z" fill="#f8fcff"/>
+      <path d="M0 34 50 61H0ZM128 31 69 61H128Z" fill="#368486"/>
+      <path d="M0 60H128V88H0Z" fill="#82d7cf"/>
+      <path d="M30 68H59M51 75H90M95 66H119" stroke="#d4f5ee" stroke-width="2"/>
+      <path d="M0 52 10 58 14 43 19 61 24 52 29 68 48 88H0ZM128 59 114 65 108 49 102 71 78 88H128Z" fill="#235d59"/>
+    </g>
+    <g id="folder">
+      <path d="M1 48V9Q1 3 7 3H23Q26 3 28 6L33 11H57Q63 11 63 17V48Z" fill="#f8b52a"/>
+      <rect x="4" y="14" width="56" height="29" rx="3" fill="#fff9e9"/>
+      <path d="M1 27Q1 21 7 21H25L32 17H57Q63 17 63 23V47Q63 53 57 53H7Q1 53 1 47Z" fill="#ffd56e" stroke="#eeba4f"/>
+      <path d="M6 23H25L33 19H58" stroke="#ffeaa6" stroke-width="2"/>
+    </g>
+    <g id="photo">
+      <rect y="5" width="64" height="46" rx="5" fill="#fff" stroke="#9cbacf"/>
+      <use href="#lake" transform="translate(2 7) scale(.469 .477)"/>
+    </g>
+    <g id="pdf">
+      <path d="M15 1H41L54 14V50Q54 55 49 55H15Q10 55 10 50V6Q10 1 15 1Z" fill="#fff" stroke="#dfafb0"/>
+      <path d="M41 1V10Q41 14 45 14H54Z" fill="#f5b4af"/>
+      <rect x="6" y="21" width="48" height="25" rx="4" fill="#d85551"/>
+      <text x="30" y="40" font-size="17" font-weight="700" text-anchor="middle" fill="white">PDF</text>
+    </g>
+    <g id="zip">
+      <rect x="5" y="4" width="54" height="48" rx="7" fill="#9a83d2"/>
+      <rect x="5" y="4" width="54" height="14" rx="6" fill="#b49de7"/>
+      <path d="M24 4H40V52H24Z" fill="#69559a"/>
+      <path d="M26 7H32M32 12H38M26 17H32M32 22H38M26 27H32" stroke="#eee8ff" stroke-width="3.5" stroke-linecap="butt"/>
+      <rect x="25" y="31" width="14" height="16" rx="3" fill="#f6f2ff"/>
+      <path d="M30 42H34" stroke="#69559a" stroke-width="3"/>
+    </g>
+    <g id="save" stroke="currentColor" stroke-width="2">
+      <path d="M0-8V3M-5.5-2 0 3.5 5.5-2M-8 5V8H8V5"/>
+    </g>
+    <rect id="tile" class="selection" y="86" width="84" height="98" rx="3"/>
+  </defs>
+
+  <rect class="canvas" x=".5" y=".5" width="999" height="299" rx="20"/>
+  <rect class="surface" x="24" y="26" width="390" height="196" rx="16"/>
+  <path class="bar" d="M25 42Q25 27 40 27H398Q413 27 413 42V70H25Z"/>
+  <use href="#folder" transform="translate(42 36) scale(.42)"/>
+  <text class="location ink" x="79" y="56" font-size="19">Downloads</text>
+  <text class="count" x="393" y="56" text-anchor="end" font-size="17">4 selected</text>
+  <g class="picked">
+    <use href="#tile" x="45"/>
+    <use href="#tile" x="133"/>
+    <use href="#tile" x="221"/>
+    <use href="#tile" x="309"/>
+  </g>
+  <g class="icons">
+    <use href="#folder" x="55" y="95"/>
+    <use href="#photo" x="143" y="95"/>
+    <use href="#pdf" x="231" y="95"/>
+    <use href="#zip" x="319" y="95"/>
+    <g class="file ink">
+      <text x="87" y="173">Photos</text>
+      <text x="175" y="173">Lake.jpg</text>
+      <text x="263" y="173">Map.pdf</text>
+      <text x="351" y="173">Clips.zip</text>
+    </g>
+  </g>
+  <rect class="marquee" x="40" y="81" width="358" height="108" stroke-width="2" stroke-dasharray="6 5"/>
+  <g class="menu" transform="translate(103 190)">
+    <g class="menu-bg">
+      <rect y="4" width="262" height="60" rx="15" fill="#173f35" opacity=".07"/>
+      <rect class="surface" width="262" height="60" rx="15"/>
+      <rect x="6" y="6" width="250" height="48" rx="10" fill="#d5f6e7"/>
+    </g>
+    <use class="menu-icon" href="#spirit" transform="translate(16 14) scale(.67)"/>
+    <text class="detail" x="57" y="36" textLength="183" lengthAdjust="spacingAndGlyphs" font-size="18" fill="#153f33">Share with WindShare</text>
+    <text class="compact" x="69" y="39" font-size="29" fill="#153f33">
+      <tspan textLength="139" lengthAdjust="spacingAndGlyphs">Share with</tspan>
+      <tspan x="69" dy="31" textLength="144" lengthAdjust="spacingAndGlyphs">WindShare</tspan>
+    </text>
+  </g>
+  <g class="pointer" transform="translate(334 234)">
+    <circle class="click" r="1" stroke="#369c81" stroke-width="3" opacity="0"/>
+    <path d="M0 0 8 39 16 28 25 43 32 39 23 24 37 23Z" fill="#193b33" stroke="#fff" stroke-width="3"/>
+  </g>
+
+  <path class="route" d="M432 136C466 139 495 84 469 86S462 158 520 134M594 119Q638 157 671 122"
+        stroke-width="3" stroke-dasharray="5 8"/>
+  <path class="route" d="m656 121 17-2-1 17" stroke-width="3.5"/>
+  <path class="wind" d="M499 91H515M486 104H507M496 117H511" stroke-width="3"/>
+  <use href="#spirit" transform="translate(502 54) scale(2.1)"/>
+  <g class="link" transform="translate(470 183)">
+    <rect width="166" height="46" rx="23" fill="#17664f"/>
+    <g transform="translate(20 11)" stroke="#fff" stroke-width="2.3">
+      <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.8 1.8"/>
+      <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.8-1.8"/>
+    </g>
+    <text x="54" y="30" textLength="94" lengthAdjust="spacingAndGlyphs" font-size="19" fill="#fff">Instant link</text>
+  </g>
+
+  <g transform="translate(687 26)">
+    <rect y="4" width="289" height="248" rx="16" fill="#173f35" opacity=".06"/>
+    <rect class="surface" width="289" height="248" rx="16"/>
+    <path class="bar" d="M1 16Q1 1 16 1H273Q288 1 288 16V45H1Z"/>
+    <g fill="#88afa2">
+      <circle cx="19" cy="23" r="4"/>
+      <circle cx="32" cy="23" r="4"/>
+      <circle cx="45" cy="23" r="4"/>
+    </g>
+    <rect class="surface" x="62" y="9" width="213" height="28" rx="14"/>
+    <g transform="translate(87 15)" stroke="#5da48d" stroke-width="1.8">
+      <rect y="6" width="12" height="9" rx="2"/>
+      <path d="M2.5 6V4a3.5 3.5 0 0 1 7 0V6"/>
+    </g>
+    <text class="muted" x="107" y="29" font-size="16" textLength="142" lengthAdjust="spacingAndGlyphs">windshare.example</text>
+    <path class="placeholder" opacity="0" stroke="#83aca1" stroke-width="14"
+          d="M28 80H93M207 80H258M28 116H40M70 116H188M28 151H40M70 151H153M28 186H40M70 186H175M28 221H40M70 221H135"/>
+    <g class="items">
+      <text class="total ink" x="18" y="80" font-size="19">4 items</text>
+      <g class="download" transform="translate(138 55)">
+        <rect width="136" height="34" rx="9" fill="#d5f6e7"/>
+        <use href="#save" x="21" y="17" color="#175d48"/>
+        <text class="detail" x="36" y="22" textLength="88" lengthAdjust="spacingAndGlyphs" fill="#175d48" font-size="15">Download all</text>
+      </g>
+      <g class="rows" font-size="17" color="#689c8c">
+        <g transform="translate(19 111)">
+          <use href="#folder" transform="translate(0 -13) scale(.46)"/>
+          <text x="42" y="6">Photos</text>
+          <path d="m235-6 6 6-6 6" stroke="currentColor" stroke-width="2"/>
+        </g>
+        <g transform="translate(19 149)">
+          <use href="#photo" transform="translate(0 -13) scale(.46)"/>
+          <text x="42" y="6">Lake.jpg</text>
+          <use href="#save" x="237"/>
+        </g>
+        <g transform="translate(19 187)">
+          <use href="#pdf" transform="translate(0 -13) scale(.46)"/>
+          <text x="42" y="6">Map.pdf</text>
+          <use href="#save" x="237"/>
+        </g>
+        <g transform="translate(19 225)">
+          <use href="#zip" transform="translate(0 -13) scale(.46)"/>
+          <text x="42" y="6">Clips.zip</text>
+          <use href="#save" x="237"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>
