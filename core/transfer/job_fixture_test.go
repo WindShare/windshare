@@ -797,6 +797,14 @@ func (s fixedJobSession) ProtocolSessionID() protocolsession.ProtocolSessionID {
 	return protocolsession.ProtocolSessionID(s)
 }
 
+func (s fixedJobSession) RevisionSessionID(RevisionHandle) protocolsession.ProtocolSessionID {
+	return s.ProtocolSessionID()
+}
+
+func (fixedJobSession) TryReserveReleaseOverlap(protocolsession.ProtocolSessionID) func() {
+	return func() {}
+}
+
 // Fixtures explicitly map local handles to their fixed fake wire leases.
 type jobBrokerReader struct{ broker *BlockBroker }
 

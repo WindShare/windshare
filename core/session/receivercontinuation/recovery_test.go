@@ -72,8 +72,14 @@ func TestInterruptedRangeRetainsOnlyAuthenticatedDeliveredIntervals(t *testing.T
 	if count.Load() != 1 || !bytes.Equal(written, f.payload) {
 		t.Fatalf("replacement=%d output=%d", count.Load(), len(written))
 	}
+	if owner := s.RevisionSessionID(opened.Handle); owner != s.ProtocolSessionID() || owner == runtime.ProtocolSessionID() {
+		t.Fatalf("refreshed handle retained the wrong generation: %v", owner)
+	}
 	if err = s.ReleaseRevision(context.Background(), opened.Handle); err != nil {
 		t.Fatal(err)
+	}
+	if owner := s.RevisionSessionID(opened.Handle); !owner.IsZero() {
+		t.Fatalf("released handle still has an owner: %v", owner)
 	}
 	if err = s.ReleaseRevision(context.Background(), opened.Handle); !errors.Is(err, content.ErrInvalidLease) {
 		t.Fatal(err)
@@ -125,6 +131,9 @@ func TestReplacementRevisionDriftRejectsRetainedProgress(t *testing.T) {
 	err = s.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{Offset: first.End, End: opened.Descriptor.ExactSize()}, sink)
 	if !errors.Is(err, content.ErrRevisionStale) || delivered != first.End {
 		t.Fatalf("drift=%v delivered=%d", err, delivered)
+	}
+	if owner := s.RevisionSessionID(opened.Handle); owner != runtime.ProtocolSessionID() || owner == s.ProtocolSessionID() {
+		t.Fatalf("rejected refresh changed the lease owner: %v", owner)
 	}
 	if err = s.ReleaseRevision(context.Background(), opened.Handle); err != nil {
 		t.Fatal(err)

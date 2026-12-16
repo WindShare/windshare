@@ -569,7 +569,7 @@ func (runtime *Runtime) OpenRevision(
 	ctx context.Context,
 	file catalog.FileID,
 ) (revisionaccess.Lease, error) {
-	return (receiverLeaseDependencies{runtime: runtime}).OpenLease(ctx, file)
+	return (receiverLeaseDependencies{runtime: runtime}).OpenLease(ctx, file, revisionaccess.OpenInteractive)
 }
 
 func (runtime *Runtime) ReleaseRevision(ctx context.Context, lease content.LeaseID) error {

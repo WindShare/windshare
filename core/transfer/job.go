@@ -278,13 +278,20 @@ func NewOpenedRevision(handle RevisionHandle, descriptor content.FileRevisionDes
 	return OpenedRevision{Handle: handle, Descriptor: descriptor}, nil
 }
 
+// RevisionClient must support releasing distinct handles concurrently with
+// other releases, OpenRevision, and reads on other handles. TransferJob stops
+// using each handle before handing it back to the client.
 type RevisionClient interface {
+	// A direct DownloadDeferred signals that no OPEN was issued. Retry
+	// admission on wakeup, including after a session replacement.
 	OpenRevision(context.Context, catalog.FileID) (OpenedRevision, error)
-	// Release relinquishes local ownership even if remote cleanup cannot be confirmed.
+	// ReleaseRevision relinquishes local ownership even on a canceled context.
+	// Remote confirmation must respect the caller's cancellation and deadline.
 	ReleaseRevision(context.Context, RevisionHandle) error
 }
 
 type RangeReader interface {
+	// Reads may overlap ReleaseRevision on other handles.
 	// A direct RevisionReopenedError fences reads of the previous descriptor.
 	// Each handle remains bound to its opened descriptor until ReleaseRevision;
 	// readmission acquires a fresh handle through RevisionClient.OpenRevision.
@@ -295,15 +302,25 @@ type SessionIdentity interface {
 	ProtocolSessionID() protocolsession.ProtocolSessionID
 }
 
+// TransferSession distinguishes the current generation used for new requests
+// from the one that owns a handle after its last read.
+type TransferSession interface {
+	SessionIdentity
+	RevisionSessionID(RevisionHandle) protocolsession.ProtocolSessionID
+	// TryReserveReleaseOverlap reserves room to overlap the next OPEN with cleanup.
+	// A nil return requires inline release. Otherwise the caller returns the
+	// reservation once the RELEASE finishes, including on timeout or cancellation.
+	TryReserveReleaseOverlap(protocolsession.ProtocolSessionID) func()
+}
+
 type TransferJobConfig struct {
 	// ReceiveIntent and JobID are established before construction so a job can
 	// never open a materialization namespace before destination confirmation or
 	// change either stable operation identity or per-run trace identity.
 	ReceiveIntent ReceiveIntent
 	JobID         TransferJobID
-	// Session supplies the current authenticated generation for capacity authority
-	// and traces. Its lifetime may span replacements; standalone jobs leave it nil.
-	Session SessionIdentity
+	// Standalone jobs without an authenticated protocol session leave this nil.
+	Session TransferSession
 	// FileQueueCapacity bounds discovery-to-output buffering. A full queue
 	// deliberately blocks the catalog walk instead of buffering an unbounded
 	// whole-tree selection.
@@ -329,7 +346,7 @@ type TransferJob struct {
 	rules                     SelectionRules
 	intent                    ReceiveIntent
 	jobID                     TransferJobID
-	session                   SessionIdentity
+	session                   TransferSession
 	selectionSpec             SelectionSpec
 	catalog                   CatalogReader
 	revisions                 RevisionClient

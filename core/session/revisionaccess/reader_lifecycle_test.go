@@ -52,7 +52,7 @@ func TestLateOrMalformedOpenCannotLeakWireLease(t *testing.T) {
 				}
 				return lease, nil
 			}
-			if _, err := reader.OpenRevision(ctx, opened.Descriptor.FileID()); err == nil {
+			if _, err := reader.OpenRevision(ctx, opened.Descriptor.FileID(), OpenDownload); err == nil {
 				t.Fatal("invalid open accepted")
 			}
 			if cause != "zero lease" && (len(source.released) != 1 || source.released[0][0] != 2) {

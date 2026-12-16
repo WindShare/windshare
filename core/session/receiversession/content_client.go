@@ -66,9 +66,13 @@ type receiverRevisionClient struct {
 	cancel    context.CancelFunc
 	work      sync.WaitGroup
 
-	mu     sync.Mutex
-	closed bool
-	leases map[content.LeaseID]*remoteLeaseState
+	mu        sync.Mutex
+	closed    bool
+	leases    map[content.LeaseID]*remoteLeaseState
+	opening   int
+	releasing int
+	overlaps  int
+	retry     *revisionRetry
 }
 
 func newReceiverRevisionClient(
@@ -87,6 +91,7 @@ func newReceiverRevisionClient(
 func (client *receiverRevisionClient) OpenRevision(
 	ctx context.Context,
 	fileID catalog.FileID,
+	intent revisionaccess.OpenIntent,
 ) (revisionaccess.Lease, error) {
 	// RecordDecoder has no context and may execute application-controlled crypto.
 	// Runtime admission is therefore the ownership boundary that keeps its key
@@ -108,6 +113,11 @@ func (client *receiverRevisionClient) OpenRevision(
 	if err != nil {
 		return revisionaccess.Lease{}, err
 	}
+	// Include OPENs whose authenticated responses have not yet been registered.
+	if err := client.beginOpen(intent); err != nil {
+		return revisionaccess.Lease{}, err
+	}
+	defer client.endOpen()
 	result, err := requestControlResult(ctx, rpc, protocolsession.MessageOpenRevisions, body)
 	if err != nil {
 		return revisionaccess.Lease{}, err
@@ -218,6 +228,13 @@ func (client *receiverRevisionClient) compensateRemoteLease(
 	cleanupContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), remoteLeaseCleanupTimeout)
 	cleanupErr := client.releaseRemoteLease(cleanupContext, leaseID)
 	cancel()
+	// This lease never entered the registry. Its authenticated compensation
+	// can free a slot just as a normal release can, even though OPEN failed.
+	if cleanupErr == nil {
+		client.mu.Lock()
+		client.notifyRelease(true)
+		client.mu.Unlock()
+	}
 	return errors.Join(cause, cleanupErr)
 }
 
@@ -270,11 +287,22 @@ func (client *receiverRevisionClient) ReleaseRevision(ctx context.Context, lease
 	}
 	state := client.leases[leaseID]
 	delete(client.leases, leaseID)
+	// Removing local read authority does not yet free capacity at the sender.
+	if state != nil {
+		client.releasing++
+	}
 	client.mu.Unlock()
 	if state != nil {
 		state.close()
 	}
-	return client.releaseRemoteLease(ctx, leaseID)
+	err = client.releaseRemoteLease(ctx, leaseID)
+	if state != nil {
+		client.mu.Lock()
+		client.releasing--
+		client.notifyRelease(err == nil)
+		client.mu.Unlock()
+	}
+	return err
 }
 
 func (client *receiverRevisionClient) releaseRemoteLease(ctx context.Context, leaseID content.LeaseID) error {
@@ -386,6 +414,7 @@ func (client *receiverRevisionClient) stop() {
 		return
 	}
 	client.closed = true
+	client.retry = nil
 	states := make([]*remoteLeaseState, 0, len(client.leases))
 	for _, state := range client.leases {
 		states = append(states, state)

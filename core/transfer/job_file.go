@@ -192,7 +192,7 @@ func (r *jobRun) handleImmediateSettlement(
 ) error {
 	r.job.progress.acceptFileSettlement(settlement, plan.expectedSize)
 	r.traceFileSettlement(plan, settlement, nil)
-	r.releaseRevision(ctx, plan, opened.Handle)
+	r.releaseAfterSettlement(ctx, plan, opened.Handle)
 	switch settlement.Kind() {
 	case FilePublished, FilePreviouslyPublished:
 		return nil

@@ -90,6 +90,9 @@ func (r *jobRun) transferQueueWorker(
 	workerErr chan<- *fault.BoundaryError, done chan<- struct{},
 ) {
 	defer close(done)
+	// The worker owns all outstanding releases. Publish done only after their
+	// diagnostics have been collected, including on discovery cancellation.
+	defer r.drainRevisionReleases()
 	for item := range queue {
 		if err := context.Cause(ctx); err != nil {
 			reportTransferWorkerFailure(workerErr, cancel, fault.FromCancellation(ctx, err))
@@ -550,11 +553,7 @@ func (r *jobRun) recordSelectedProjectionRejection(
 		ordinaryoutput.ArtifactRejectWrongIdentity,
 		ordinaryoutput.ArtifactRejectUnrelatedSource:
 		failure := catalogDirectoryFailure(fault.CatalogDirectoryStale, ErrFrozenSourceDrift)
-		r.failureMu.Lock()
-		r.retainSourceDriftFailure(failure)
-		r.discoveryFault = fault.Join(r.discoveryFault, failure.Fault())
-		r.sourceDrift.recordRejectedAnchor(isDirectory, suppressedFiles)
-		r.failureMu.Unlock()
+		r.recordRejectedAnchor(failure, isDirectory, suppressedFiles)
 		r.discoveryFailed = true
 		r.job.progress.failDiscovery()
 		return nil

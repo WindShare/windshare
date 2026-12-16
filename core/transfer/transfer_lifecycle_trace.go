@@ -40,6 +40,11 @@ const (
 	TransferJobSettled
 	TransferDeliverySkipped
 	TransferFileRevisionReadmission
+	TransferRevisionReleaseSerialized
+	TransferRevisionReleasePipelined
+	TransferRevisionReleaseBudgetGuard
+	TransferRevisionReleaseSessionGuard
+	TransferRevisionOpenDeferred
 )
 
 // FileSelectionDecision records the authenticated rule that admitted a file
@@ -115,7 +120,7 @@ func (j *TransferJob) trace(event TransferLifecycleTrace) {
 	if event.TransferJobID.IsZero() {
 		event.TransferJobID = j.jobID
 	}
-	if event.ProtocolSessionID.IsZero() {
+	if event.ProtocolSessionID.IsZero() && event.Stage != TransferRevisionCleanupSettled {
 		event.ProtocolSessionID = j.protocolSessionID()
 	}
 	if event.ReceiveIntentDigest.IsZero() {
@@ -216,6 +221,16 @@ func (value TransferLifecycleStage) DiagnosticName() string {
 		return "file_first_write"
 	case TransferFileSettled:
 		return "file_settled"
+	case TransferRevisionOpenDeferred:
+		return "revision_open_deferred"
+	case TransferRevisionReleaseSerialized:
+		return "revision_release_serialized"
+	case TransferRevisionReleasePipelined:
+		return "revision_release_pipelined"
+	case TransferRevisionReleaseSessionGuard:
+		return "revision_release_session_guard"
+	case TransferRevisionReleaseBudgetGuard:
+		return "revision_release_budget_guard"
 	case TransferRevisionCleanupSettled:
 		return "revision_cleanup_settled"
 	case TransferCapacityRetryScheduled:
@@ -283,9 +298,9 @@ func (v TransferLifecycleTrace) DiagnosticRecord() diag.Record {
 			"protocol_operation_id": diag.Uint(v.CapacityOperationID.Uint64()), "attempt": diag.Uint(v.CapacityAttempt),
 			"hint_ms": diag.Millis(v.CapacityHint), "jitter_ms": diag.Millis(v.CapacityJitter), "delay_ms": diag.Millis(v.CapacityDelay),
 			"accumulated_wait_ms": diag.Millis(v.CapacityAccumulated), "active_waiters": diag.Number(float64(v.CapacityActiveWaiters))})
-		if !v.CapacityOperationID.IsZero() {
-			c["protocol_operation_id"] = diag.Uint(v.CapacityOperationID.Uint64())
-		}
+	}
+	if !v.CapacityOperationID.IsZero() {
+		c["protocol_operation_id"] = diag.Uint(v.CapacityOperationID.Uint64())
 	}
 	if v.Stage == TransferFileRevisionReadmission {
 		revision := v.RevisionReadmission

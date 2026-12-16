@@ -3,7 +3,6 @@ package transfer
 import (
 	"context"
 	"math"
-	"time"
 
 	"github.com/windshare/windshare/core/transfer/fault"
 )
@@ -144,7 +143,7 @@ func (r *jobRun) commitTransferredFile(
 		return r.rejectCommitSettlement(ctx, plan, opened, settlement)
 	}
 	r.traceFileSettlement(plan, settlement, nil)
-	r.releaseRevision(ctx, plan, opened.Handle)
+	r.releaseAfterSettlement(ctx, plan, opened.Handle)
 	switch settlement.Kind() {
 	case FilePublished:
 	case FileCollision:
@@ -176,35 +175,6 @@ func (r *jobRun) rejectCommitSettlement(
 	r.traceFileSettlement(plan, settlement, contractFailure)
 	r.releaseRevision(ctx, plan, opened.Handle)
 	return contractFailure
-}
-
-func (r *jobRun) releaseRevision(ctx context.Context, plan plannedFile, lease RevisionHandle) {
-	parent := r.callerCtx
-	if parent == nil {
-		parent = ctx
-	}
-	releaseContext, cancel := r.job.newRevisionReleaseContext(parent)
-	rawReleaseErr := r.job.revisions.ReleaseRevision(releaseContext, lease)
-	var err error
-	if rawReleaseErr != nil {
-		err = normalizeSourceBoundary(releaseContext, rawReleaseErr)
-	}
-	cancel()
-	// Remote cleanup cannot retract an accepted output settlement. Its bounded
-	// ownership and diagnostic result remain visible without inventing file failure.
-	if err != nil {
-		r.failureMu.Lock()
-		if r.reserveFailurePath(plan.failurePath()) {
-			r.revisionCleanupFailures = append(r.revisionCleanupFailures, RevisionCleanupFailure{
-				FileID: plan.file, Path: plan.failurePath(), Cause: fault.CauseOf(err),
-				Fault: fault.FaultOf(err), Interruption: closedInterruption(err),
-			})
-		} else if r.omittedRevisionCleanupFailures != ^uint64(0) {
-			r.omittedRevisionCleanupFailures++
-		}
-		r.failureMu.Unlock()
-	}
-	r.traceFileLifecycle(TransferRevisionCleanupSettled, plan, err)
 }
 
 func (r *jobRun) finish(ctx context.Context) JobResult {
@@ -513,42 +483,6 @@ func (r *jobRun) completeJob(ctx context.Context, outcome DirectTreeOutcome) {
 func (j *TransferJob) newSettlementContext(parent context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(parent), j.settlementTimeout)
 }
-
-// Unlike local output settlement (which strips cancellation to protect durable
-// checkpoints), remote lease release follows the outer caller context so a
-// canceled run relinquishes local ownership without stalling on remote RPCs,
-// while internal discovery failures against a live session still send a bounded
-// RELEASE_LEASE without fabricating TransferInterruptionCanceled.
-// Stripping parent cancel causes keeps custom caller or sibling causes from
-// being misattributed to revision cleanup diagnostics without duplicating
-// parent's deadline timer.
-func (j *TransferJob) newRevisionReleaseContext(parent context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(withoutCancelCause(parent), j.settlementTimeout)
-}
-
-// standardCauseContext forwards parent's lifetime, deadline, and values while
-// shielding context.Cause from parent's custom CancelCauseFunc error via
-// context.WithoutCancel's Value filtering.
-type standardCauseContext struct {
-	parent context.Context
-	values context.Context
-}
-
-func withoutCancelCause(parent context.Context) context.Context {
-	if parent == nil {
-		return context.Background()
-	}
-	return standardCauseContext{
-		parent: parent,
-		values: context.WithoutCancel(parent),
-	}
-}
-
-func (c standardCauseContext) Deadline() (time.Time, bool)    { return c.parent.Deadline() }
-func (c standardCauseContext) Done() <-chan struct{}          { return c.parent.Done() }
-func (c standardCauseContext) Err() error                     { return c.parent.Err() }
-func (c standardCauseContext) Value(key any) any              { return c.values.Value(key) }
-func (c standardCauseContext) AfterFunc(f func()) func() bool { return context.AfterFunc(c.parent, f) }
 
 func lifecyclePolicyFor(err error) lifecyclePolicy {
 	if err == nil {
