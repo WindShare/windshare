@@ -123,7 +123,7 @@ func TestPasswordPromptImmediateCancellation(t *testing.T) {
 func TestPasswordPromptEOFDoesNotSubmitPartialPassword(t *testing.T) {
 	master, slave := openPTY(t)
 	original := terminalMode(t, slave)
-	service := &commandService{value: account.Snapshot{State: account.Ready, Account: "active-account"}}
+	service := &commandService{value: account.Snapshot{Selection: account.Selected, State: account.Ready, Account: "active-account"}}
 	runner := Runner{Service: service, Input: slave, Output: onPasswordPrompt(func() {
 		// In canonical mode the first EOF releases the pending bytes. The
 		// second makes the next read return EOF without an Enter key.

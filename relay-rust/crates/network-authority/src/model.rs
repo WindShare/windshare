@@ -171,9 +171,11 @@ pub struct Credential {
     pub created_at: u64,
     pub revoked: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Challenge {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_revision: Option<u64>,
     pub mode: RegistrationMode,
     pub bits: u8,
     pub expires_at: u64,
@@ -265,8 +267,10 @@ pub enum Fault {
     InvalidNickname,
     UnsupportedEmail,
     InvalidEmail,
+    EmailCodeIncorrect,
     EmailCodeRejected,
     EmailDeliveryUnavailable,
+    RegistrationIssued,
     NicknameCooldown {
         profile: Profile,
     },

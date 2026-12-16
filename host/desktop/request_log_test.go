@@ -174,7 +174,7 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 	for _, fields := range [][]string{
 		{`"event":"host.request_result"`, `"request_id":"invalid-setup"`, `"accepted":false`, `"error_code":"request_rejected"`},
 		{`"event":"host.request_result"`, `"request_id":"accepted-setup"`, `"setup_id":"relay-setup"`, `"accepted":true`, `"relay_origin":"https://relay.example:8443"`},
-		{`"event":"host.request_result"`, `"request_id":"account-login"`, `"operation_id":"account-operation"`, `"action":"login"`, `"accepted":false`},
+		{`"event":"host.request_result"`, `"request_id":"account-login"`, `"operation_id":"account-operation"`, `"action":"login"`, `"accepted":false`, `"error_code":"account_not_configured"`},
 		{`"event":"host.request_result"`, `"request_id":"redeem-invalid"`, `"command":"redeem_supershare_code"`, `"operation_id":"supershare:0"`, `"accepted":false`, `"error_code":"request_rejected"`},
 		{`"event":"host.request_result"`, `"request_id":"redeem-accepted"`, `"command":"redeem_supershare_code"`, `"operation_id":"supershare:1"`, `"accepted":true`},
 		{`"event":"host.supershare_redeem_completed"`, `"operation_id":"supershare:1"`, `"state":"succeeded"`, `"plan":"month"`},

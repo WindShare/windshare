@@ -154,9 +154,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     },
   });
   assert.equal(linuxDefault.linux.archiveName, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
-  assert.equal(linuxDefault.linux.debFilename, null);
-  assert.equal(linuxDefault.linux.plan.plannedArchiveFilename, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
-  assert.equal(linuxDefault.linux.plan.plannedDebFilename, 'windshare-desktop-dev-linux-amd64-release.deb');
+  assert.equal(linuxDefault.linux.deb, null);
   assert.equal(shlibDepsProbed, 0);
 
   const linuxDebOnly = resolveDesktopPackagingPlan({
@@ -168,8 +166,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     hasDpkgDebFn: () => true,
   });
   assert.equal(linuxDebOnly.linux.archiveName, null);
-  assert.equal(linuxDebOnly.linux.debFilename, 'windshare-desktop-dev-linux-amd64-release.deb');
-  assert.equal(linuxDebOnly.linux.plan.plannedArchiveFilename, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
+  assert.equal(linuxDebOnly.linux.deb.filename, 'windshare-desktop-dev-linux-amd64-release.deb');
 
   const linuxStampedRelease = resolveDesktopPackagingPlan({
     platform: 'linux',
@@ -185,9 +182,10 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     hasDpkgShlibDepsFn: () => true,
   });
   assert.equal(linuxStampedRelease.linux.archiveName, 'windshare-desktop-v0.3.2-linux-arm64.tar.gz');
-  assert.equal(linuxStampedRelease.linux.debFilename, 'windshare-desktop-v0.3.2-linux-arm64.deb');
-  assert.equal(linuxStampedRelease.linux.plan.identity.version, '0.3.2');
-  assert.equal(linuxStampedRelease.linux.plan.requireShlibDeps, true);
+  assert.equal(linuxStampedRelease.linux.deb.filename, 'windshare-desktop-v0.3.2-linux-arm64.deb');
+  assert.equal(linuxStampedRelease.linux.identity.version, '0.3.2');
+  assert.equal(linuxStampedRelease.linux.deb.requireShlibDeps, true);
+  assert.equal(linuxStampedRelease.linux.deb.identity, linuxStampedRelease.linux.identity);
   assert.equal(linuxStampedRelease.checksumManifestName, 'SHA256SUMS-desktop-linux-arm64');
 
   assert.throws(() => resolveDesktopPackagingPlan({

@@ -9,7 +9,24 @@ import (
 const (
 	denialAccountBlocked    = "account_blocked"
 	denialCredentialRevoked = "credential_revoked"
+	// A local refinement of account_blocked. The authority consumed the
+	// verification but a subsequent lookup found no issued credential.
+	denialUnissuedEmail = "blocked_email_registration"
 )
+
+// Only an installed device can renew in the background after a refusal.
+// With just a setup secret, automatic admission could start a new account.
+func (record Record) allowsBackgroundRefresh() bool {
+	return record.Denial == "" || record.Credential != nil && record.Denial != denialCredentialRevoked
+}
+
+func (record Record) allowsRegistrationEmail() bool {
+	return record.Credential == nil && (record.Denial == "" || record.Denial == denialUnissuedEmail)
+}
+
+func (record Record) allowsRegistrationLookup() bool {
+	return record.Credential == nil && (record.Denial == "" || denialCode(record.Denial) == FailureAccountBlocked)
+}
 
 // A non-login issuance cannot clear a permanent credential revocation or a denial
 // recorded after the refresh started, while a retry that began from a reversible
@@ -32,9 +49,8 @@ func deniedIssuance(previous, stored, memory string) (string, bool) {
 // older record cannot turn an explicit refusal into anonymous admission.
 func (service *Service) rememberDenialLocked(record Record, reason string) {
 	if record.Credential == nil {
-		// A lost issuance reply can leave a denied account identified only by its setup secret.
-		if record.SetupSecret != "" && sameIdentity(service.record, record) {
-			service.record.Denial = reason
+		if record.SetupSecret != "" && service.record.sameSetup(record) && service.record.Denial != denialCredentialRevoked {
+			service.publishDenialLocked(reason)
 		}
 		return
 	}
@@ -46,15 +62,23 @@ func (service *Service) rememberDenialLocked(record Record, reason string) {
 	}
 	if reason == denialAccountBlocked {
 		service.accountDenials[record.Credential.Account] = reason
-	} else {
+	} else if service.credentialDenials[record.Credential.ID] != denialCredentialRevoked {
 		service.credentialDenials[record.Credential.ID] = reason
 	}
 	for _, retained := range service.credentials {
 		retained.record = service.withDenialLocked(retained.record)
 	}
-	service.record = service.withDenialLocked(service.record)
-	if service.record.Denial != "" {
-		service.state, service.reason = Denied, service.record.Denial
+	// An old share can report a denial while the selected account is already
+	// in backoff. Only a change to that account may reset its retry deadline.
+	service.publishDenialLocked(service.withDenialLocked(service.record).Denial)
+}
+
+func (service *Service) publishDenialLocked(reason string) {
+	previous := service.record.Denial
+	service.record.Denial = reason
+	if service.state != StorageError && reason != "" && (previous != reason || service.state != Denied) {
+		service.state, service.issue, service.retryAt = Denied, denialFailure(reason), time.Time{}
+		service.registrationPermille = 0
 	}
 	service.notifyLocked()
 }
@@ -71,24 +95,63 @@ func (service *Service) memoryDenialLocked(previous, issued Record) string {
 			return reason
 		}
 	}
-	if previous.Credential == nil && previous.SetupSecret != "" && sameIdentity(service.record, previous) {
+	if previous.Credential == nil && previous.SetupSecret != "" && service.record.sameSetup(previous) {
 		return service.record.Denial
 	}
 	return ""
 }
 
 func (service *Service) withDenialLocked(record Record) Record {
-	if credential := record.Credential; credential != nil {
-		if reason := service.credentialDenials[credential.ID]; reason != "" {
-			record.Denial = reason
-		}
-		if reason := service.accountDenials[credential.Account]; reason != "" {
-			record.Denial = reason
-		}
-	} else if record.SetupSecret != "" && record.Denial == "" && sameIdentity(service.record, record) {
-		record.Denial = service.record.Denial
+	if record.Denial == denialCredentialRevoked {
+		return record
+	}
+	reason := service.memoryDenialLocked(record, record)
+	if reason != "" && (record.Credential != nil || record.Denial == "" || reason == denialCredentialRevoked) {
+		record.Denial = reason
 	}
 	return record
+}
+
+func (record Record) registrationChallenge() Challenge {
+	if record.Proof == nil {
+		return Challenge{}
+	}
+	return record.Proof.Challenge
+}
+
+// The snapshot of an earlier command remains independent of these live options.
+type accountWorkflow struct {
+	profile  profileWorkflow
+	login    *pendingLogin
+	issuance registrationIssuance
+	// The current record carries unsaved verification changes. Keep the
+	// durable base only while it can still be reconciled with the shared store.
+	verification *retainedVerification
+	// The selected record remains the durable baseline for an unsaved rename.
+	confirmedUsername string
+}
+
+// Both an adopted record and an in-memory verification change can invalidate a
+// pending action. Each action follows its own owner, independently of ticket state.
+func (service *Service) replaceRecordLocked(record Record) {
+	previous := service.record
+	service.reconcileLoginLocked(record)
+	workflow := &service.workflow
+	if !previous.sameRegistrationStep(record) {
+		workflow.issuance = registrationIssuance{}
+	}
+	if !previous.sameDevice(record) {
+		workflow.profile = profileWorkflow{}
+	} else {
+		workflow.profile.reconcile(previous, record)
+	}
+	if workflow.confirmedUsername != "" && !previous.sameStoredLogin(record) {
+		workflow.confirmedUsername = ""
+	}
+	service.record = record
+	if before, after := verificationOf(previous).challenge(), verificationOf(record).challenge(); before != after {
+		service.scheduleDeliveryExpiryLocked(after)
+	}
 }
 
 func (service *Service) adoptLocked(record Record) {
@@ -99,26 +162,40 @@ func (service *Service) adoptLocked(record Record) {
 	}
 	record.advanceAccountState(service.record)
 	previousState := service.state
-	recoveredStorage := service.state == StorageError
+	recoveredStorage := service.selection == SelectionUnknown && previousState != ""
+	service.selection = SignedOut
+	if record.Credential != nil {
+		service.selection = Selected
+	}
 	if record.Denial != "" {
 		service.rememberDenialLocked(record, record.Denial)
 	}
 	record = service.withDenialLocked(record)
-	selectionChanged := !sameIdentity(service.record, record)
-	service.record = record
-	if selectionChanged || service.state == "" || recoveredStorage {
+	sourceChanged := !service.record.sameSessionSource(record)
+	record, retainedVerification := service.withVerificationLocked(record)
+	if !retainedVerification {
+		service.resolveVerificationLocked(record)
+	}
+	// A setup can move between work, email and no prompt without a new
+	// identity. Saving work during an explicit solve must keep its progress.
+	challenge := record.registrationChallenge()
+	preserveProgress := service.state == Registering && challenge.Mode == workChallenge
+	promptChanged := record.Credential == nil && challenge != service.record.registrationChallenge() && !preserveProgress
+	service.replaceRecordLocked(record)
+	if sourceChanged || service.state == "" || recoveredStorage || promptChanged {
 		// Progress and retry deadlines belong to the previous selection or local store failure.
-		service.state, service.reason = service.cachedState(record)
+		service.state, service.issue = service.cachedState(record)
 		service.storageErr = nil
 		service.registrationPermille, service.retryAt = 0, time.Time{}
 	}
 	if previousState != "" && previousState != service.state {
-		service.emitStateChanged(previousState, service.state, service.reason, time.Time{}, record.Credential)
+		service.emitStateChanged(service.ctx, previousState, service.state, service.issue, time.Time{}, record.Credential)
 	}
-	if selectionChanged || recoveredStorage {
+	if sourceChanged || recoveredStorage {
 		if service.config.Diagnostics.Enabled() {
 			fields := diagnostics.Fields{
 				"state":          diagnostics.Text(string(service.state)),
+				"selection":      diagnostics.Text(string(service.selection)),
 				"has_credential": diagnostics.Bool(record.Credential != nil),
 			}
 			credentialFields(fields, record.Credential)
@@ -134,42 +211,48 @@ func (service *Service) adoptLocked(record Record) {
 }
 
 func (service *Service) recordStorageErrorLocked(err error) {
-	reason := err.Error()
-	if service.state == StorageError && service.reason == reason {
+	// Another failed read cannot settle a lost replacement acknowledgement.
+	if service.commitUnresolvedLocked() {
+		return
+	}
+	issue := DescribeFailure(err)
+	if service.state == StorageError && service.issue == issue {
 		service.storageErr = err
 		return
 	}
 	previous := service.state
-	service.state, service.reason, service.storageErr = StorageError, reason, err
+	service.selection = SelectionUnknown
+	service.state, service.issue, service.storageErr = StorageError, issue, err
 	service.registrationPermille, service.retryAt = 0, time.Time{}
 	service.notifyLocked()
 	if service.config.Diagnostics.Enabled() {
-		service.emitDiagnostic("account_storage_error", diagnostics.Fields{
-			"from":   diagnostics.Text(string(previous)),
-			"reason": diagnostics.Text(reason),
-		})
+		fields := diagnostics.Fields{"from": diagnostics.Text(string(previous))}
+		issue.AddDiagnosticFields(fields)
+		service.emitDiagnostic("account_storage_error", fields)
 	}
 }
 
-func (service *Service) cachedState(record Record) (State, string) {
+func (service *Service) cachedState(record Record) (State, Failure) {
 	switch {
 	case record.Denial != "":
-		return Denied, record.Denial
+		return Denied, denialFailure(record.Denial)
 	case record.Credential != nil:
 		if service.validTicket(record) {
-			return Ready, ""
+			return Ready, Failure{}
 		}
-		return RefreshRequired, ""
+		return RefreshRequired, Failure{}
 	case record.Proof != nil:
-		return record.Proof.Challenge.requiredState(), ""
+		return requiredState(record.Proof.Challenge), Failure{}
 	default:
-		return Pending, ""
+		return Pending, Failure{}
 	}
 }
 
 // Only a verified, persisted issuance may release a denial. Polling, expiry and
 // switching the currently selected account never clear the retained evidence.
 func (service *Service) issuedLocked(record Record) {
+	// Unlike a local reload, a fresh session can confirm a return to the old name.
+	service.workflow.confirmedUsername = ""
 	service.clearIssuedDenialLocked(record)
 	service.adoptLocked(record)
 }

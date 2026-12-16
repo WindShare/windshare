@@ -259,12 +259,16 @@ impl Model {
             || self.account.as_ref().is_some_and(crate::AccountView::busy)
     }
 
-    /// Returns the active request ID only while a registration command is in flight.
+    /// A request for another code can also recover an already issued registration.
     pub const fn in_flight_registration_id(&self) -> Option<&str> {
         match &self.account_request {
             crate::AccountRequest::Pending {
                 id,
-                action: crate::AccountAction::Register,
+                action:
+                    crate::AccountAction::Register
+                    | crate::AccountAction::Email
+                    | crate::AccountAction::Verify
+                    | crate::AccountAction::Resume,
             } => Some(id.as_str()),
             _ => None,
         }
@@ -584,8 +588,11 @@ impl Model {
         };
         match &operation.outcome {
             crate::AccountOutcome::Running => {}
-            crate::AccountOutcome::Succeeded => {
-                self.account_request = crate::AccountRequest::Succeeded { id: id.clone() };
+            crate::AccountOutcome::Succeeded { completed } => {
+                self.account_request = crate::AccountRequest::Succeeded {
+                    id: id.clone(),
+                    completed: *completed,
+                };
             }
             crate::AccountOutcome::Failed { error } => {
                 self.account_request = crate::AccountRequest::Failed {

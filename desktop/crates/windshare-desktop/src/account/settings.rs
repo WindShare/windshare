@@ -1,6 +1,7 @@
 use super::{
-    AccountPage, EmailPurpose, account_status_summary, can_register_account,
-    dialog_view::account_feedback_banner, registration::registration_panel_view,
+    AccountFormError, AccountPage, EmailPurpose, RegistrationIntent, account_status_summary,
+    can_register_account, dialog_view::account_feedback_banner,
+    registration::registration_panel_view,
 };
 use crate::{
     desktop::Desktop,
@@ -9,7 +10,7 @@ use crate::{
     network::setting_row,
 };
 use gpui::{App, Context, Div, FontWeight, prelude::*, px};
-use windshare_host::{AccountState, AccountView, Allowance, ConfigFailureKind};
+use windshare_host::{AccountRecovery, AccountState, AccountView, Allowance, ConfigFailureKind};
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
 
 const AVATAR_SIZE: f32 = 46.;
@@ -113,12 +114,14 @@ pub(super) fn account_identity_view(
                     header.child(nickname_button)
                 }),
         )
-        .child(account_uid_strip(
-            theme,
-            &view.status.account,
-            copy_uid_button,
-            cx,
-        ))
+        .when_some(view.status.selected(), |body, device| {
+            body.child(account_uid_strip(
+                theme,
+                &device.account,
+                copy_uid_button,
+                cx,
+            ))
+        })
 }
 
 fn account_uid_strip(theme: Theme, account_id: &str, copy_button: Button, cx: &App) -> Div {
@@ -182,13 +185,50 @@ impl Desktop {
         let Some(view) = self.account_view(cx) else {
             return column();
         };
-        if view.status.state == AccountState::StorageError {
-            return Self::account_storage_error_page(theme, view, cx);
+        let body = self.account_settings_body(theme, view, cx);
+        let Some(pending) = &view.status.pending_login else {
+            return body;
+        };
+        let title = language(cx)
+            .text(Text::PendingLogin)
+            .replace("{username}", &pending.username);
+        let button = Self::account_modal_button(
+            "pending-login",
+            AccountPage::PendingLogin.title(view),
+            Icon::Arrow,
+            ButtonStyle::Secondary,
+            AccountPage::PendingLogin,
+            cx,
+        )
+        .disabled(self.account_busy(cx));
+        column()
+            .gap(px(SECTION_GAP))
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(theme.caption(title))
+                    .child(button),
+            )
+            .child(body)
+    }
+
+    fn account_settings_body(&self, theme: Theme, view: &AccountView, cx: &Context<Self>) -> Div {
+        if view.status.unknown() || view.status.state == AccountState::StorageError {
+            return self.account_storage_error_page(theme, view, cx);
         }
-        if view.status.account.is_empty() {
+        if view.status.signed_out() {
             return self.account_onboarding_page(theme, view, cx);
         }
-        let feedback = self.account_inline_feedback(cx);
+        // The allowance card already describes a persistent refusal. A receipt
+        // with additional context (such as a failed save) still needs an alert.
+        let feedback = self.account_inline_feedback(cx).filter(|result| {
+            !matches!(result, Err(AccountFormError::Command { receipt, .. })
+                if super::failure::outcome_text(receipt).is_none() && receipt.config_failure.is_none()
+                    && (receipt.recovery == Some(AccountRecovery::WaitForRetry)
+                        || matches!(view.status.state, AccountState::Denied | AccountState::TemporarilyUnavailable)
+                            && view.status.failure.is_some_and(|issue| issue.same_cause(receipt.issue))))
+        });
         column()
             .gap(px(SECTION_GAP))
             .child(self.account_identity_card(theme, view, cx))
@@ -200,7 +240,7 @@ impl Desktop {
             )
     }
 
-    fn account_modal_button(
+    pub(super) fn account_modal_button(
         id: &'static str,
         label: Text,
         symbol: Icon,
@@ -217,7 +257,12 @@ impl Desktop {
             }))
     }
 
-    fn account_storage_error_page(theme: Theme, view: &AccountView, cx: &Context<Self>) -> Div {
+    fn account_storage_error_page(
+        &self,
+        theme: Theme,
+        view: &AccountView,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = language(cx);
         let (badge_label, badge_tone) = status_badge(view);
         let empty_env = view
@@ -231,21 +276,23 @@ impl Desktop {
                 .child(theme.heading(locale.text(Text::Account), 18.))
                 .child(theme.badge(locale.text(badge_label), badge_tone)),
         );
-        if let Some(failure) = view.config_failure.as_deref() {
-            details = details.child(
-                theme
-                    .caption(locale.config_failure_error(failure))
-                    .text_color(Tone::Rose.text(theme)),
-            );
-        } else {
-            details = details.child(
-                theme
-                    .caption(locale.text(Text::AccountStorageError))
-                    .text_color(Tone::Rose.text(theme)),
-            );
-            if !view.status.reason.is_empty() {
-                details = details.child(theme.caption(view.status.reason.clone()));
+        // A registration receipt can confirm issuance even when the new
+        // credential could not be saved. Show the shared storage cause once.
+        let message = match self.account_inline_feedback(cx) {
+            Some(Err(AccountFormError::Command { receipt, .. }))
+                if super::failure::outcome_text(&receipt).is_some()
+                    && view
+                        .status
+                        .failure
+                        .is_some_and(|issue| issue.same_cause(receipt.issue)) =>
+            {
+                super::failure::failure_message(&receipt, AccountPage::Overview, locale)
             }
+            _ => account_status_summary(view, locale),
+        };
+        details = details.child(theme.caption(message).text_color(Tone::Rose.text(theme)));
+        if !view.storage_path.is_empty() {
+            details = details.child(theme.caption(view.storage_path.clone()));
         }
         let mut card = theme
             .card()
@@ -276,7 +323,8 @@ impl Desktop {
         let locale = language(cx);
         let busy = self.account_busy(cx);
         let feedback = self.account_inline_feedback(cx);
-        let body = if view.status.state == AccountState::EmailRequired {
+        let intent = RegistrationIntent::for_view(view);
+        let body = if RegistrationIntent::needs_email(view) {
             let email_page = EmailPurpose::Registration.entry(view);
             column()
                 .gap(px(18.))
@@ -290,7 +338,7 @@ impl Desktop {
                                 .min_w_0()
                                 .gap(px(4.))
                                 .child(theme.heading(locale.text(Text::AccountEmail), 18.))
-                                .child(theme.caption(locale.text(Text::AccountEmailNeeded))),
+                                .child(theme.caption(account_status_summary(view, locale))),
                         ),
                 )
                 .child(
@@ -327,11 +375,10 @@ impl Desktop {
                 && self.overlays.is_empty();
             let create = Button::new(
                 "create-account",
-                locale.text(if matches!(feedback, Some(Err(_))) {
-                    Text::RetryConnection
-                } else {
-                    Text::CreateAccount
-                }),
+                locale.text(intent.label(matches!(
+                    feedback,
+                    Some(Err(AccountFormError::Command { .. }))
+                ))),
             )
             .icon(Icon::Arrow)
             .style(ButtonStyle::Primary)
@@ -346,7 +393,15 @@ impl Desktop {
                 cx,
             )
             .disabled(busy);
-            registration_panel_view(theme, view, registering, visible, create, login, cx)
+            registration_panel_view(
+                theme,
+                view,
+                registering,
+                visible,
+                [create, login],
+                feedback.as_ref(),
+                cx,
+            )
         };
         column().gap(px(SECTION_GAP)).child(
             theme
@@ -523,13 +578,9 @@ impl Desktop {
                             .caption(account_status_summary(view, locale))
                             .text_color(text_tone),
                     )
-                    .child(
-                        Button::new("retry-account", locale.text(Text::RetryConnection))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Secondary)
-                            .compact()
-                            .disabled(busy)
-                            .on_press(cx.listener(|this, (), _, cx| this.refresh_account(cx))),
+                    .when_some(
+                        Self::account_recovery_button(view, busy, cx),
+                        gpui::ParentElement::child,
                     )
             }
         }
@@ -611,7 +662,8 @@ impl Desktop {
         let locale = language(cx);
         let email = &view.status.profile.email;
         let email_page = EmailPurpose::Profile(()).entry(view);
-        let email_button_label = if view.status.pending_email.is_some() {
+        let verifying = view.status.pending_email.is_some() && !view.status.profile_review.email;
+        let email_button_label = if verifying {
             Text::ContinueVerification
         } else {
             email_page.title(view)
@@ -632,7 +684,7 @@ impl Desktop {
                                     .label(locale.text(Text::AccountEmailLabel), 15.)
                                     .font_weight(FontWeight::MEDIUM),
                             )
-                            .when(view.status.pending_email.is_some(), |r| {
+                            .when(verifying, |r| {
                                 r.child(theme.badge(
                                     locale.text(Text::EmailPendingVerification),
                                     Tone::Peach,

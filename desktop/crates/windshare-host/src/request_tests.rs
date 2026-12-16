@@ -80,6 +80,7 @@ fn credential_commands_project_only_diagnostic_fields() {
         ),
         (
             account(AccountCommand::Verify {
+                delivery_revision: 7.try_into().unwrap(),
                 code: "email-code-fixture".into(),
             }),
             "verify",
@@ -104,6 +105,9 @@ fn credential_commands_project_only_diagnostic_fields() {
         assert!(!format!("{fields:?}").contains(secret));
         let request = serde_json::to_value(&command).unwrap();
         assert_eq!(request.pointer(pointer).unwrap(), secret);
+        if action == "verify" {
+            assert_eq!(request["account"]["delivery_revision"], 7);
+        }
         if matches!(action, "password" | "revoke") {
             assert_eq!(request["account"]["account_id"], "target-account");
         }

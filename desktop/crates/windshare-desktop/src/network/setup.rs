@@ -160,7 +160,8 @@ impl Desktop {
             if finished && anonymous_disallowed && account.status.state == AccountState::Ready {
                 return;
             }
-            self.open_account(window, cx);
+            let entry = crate::account::ShareAccountEntries::for_view(account).primary;
+            self.open_account(entry, window, cx);
             return;
         }
         self.open_sharing_setup(Some(id), window, cx);

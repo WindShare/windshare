@@ -4,7 +4,7 @@ import { mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { desktopArtifacts, windowsInstallerArtifacts } from './build.mjs';
+import { desktopArtifacts, testedDesktopExecutable, windowsInstallerArtifacts } from './build.mjs';
 
 const hostPackage = 'path+file:///checkout/desktop/crates/windshare-host#0.1.0';
 const compilerArtifact = (packageId, name, kind, executable, isTest = false) => ({
@@ -99,6 +99,23 @@ test('the desktop and Windows installer require their own binaries even with all
   assert.throws(() => windowsInstallerArtifacts([...shared, app, {
     ...bootstrap, profile: { test: true },
   }]), /windshare-bootstrap/u);
+});
+
+test('the profiling probe uses the feature-enabled application from the tested package', () => {
+  const suite = 'motion_profile_tests';
+  const feature = 'motion-profile';
+  const harness = compilerArtifact('desktop', suite, 'test', '/tests/harness', true);
+  const app = {
+    ...compilerArtifact('desktop', 'windshare', 'bin', '/custom/target/windshare'),
+    features: [feature], fresh: true,
+  };
+  const unrelated = { ...app, package_id: 'other', executable: '/other/windshare' };
+  const unitTest = { ...app, profile: { test: true }, executable: '/tests/windshare' };
+  const select = messages => testedDesktopExecutable(messages, suite, feature);
+  assert.equal(select([unrelated, unitTest, app, harness]), app.executable);
+  assert.throws(() => select([app]), /integration test/u);
+  assert.throws(() => select([harness, unrelated, unitTest]), /motion-profile/u);
+  assert.throws(() => select([harness, { ...app, features: [] }]), /motion-profile/u);
 });
 
 test('missing host build output cannot reuse another package output', () => {

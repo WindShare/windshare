@@ -36,14 +36,18 @@ type accountService interface {
 	ReloadSelection(context.Context) error
 	ObserveAccount() func()
 	RefreshOnce(context.Context) (account.RefreshOutcome, error)
+	RefreshProfile(context.Context, string, string) error
 	Register(context.Context) error
+	ResumeRegistration(context.Context) error
 	Login(context.Context, string, string) error
+	CompleteLogin(context.Context, string) error
+	CancelLogin(context.Context, string) error
 	SetPassword(context.Context, string, string, string) error
 	SetNickname(context.Context, string, string) error
 	RequestProfileEmail(context.Context, string, string) error
 	ConfirmProfileEmail(context.Context, string, string, string) error
-	RequestEmail(context.Context, string) error
-	VerifyEmail(context.Context, string) error
+	RequestEmail(context.Context, string) (account.Operation, error)
+	VerifyEmailCodeForDelivery(context.Context, uint64, string) error
 	RevokeCredential(context.Context, string, [16]byte) error
 }
 

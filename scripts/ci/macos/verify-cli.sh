@@ -8,12 +8,10 @@ macos="$probe/Contents/MacOS"
 plist="$probe/Contents/Info.plist"
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
-# Cargo builds the feature-enabled CLI for this integration test. The signed
-# archive under test keeps its normal build and never starts profiling.
-rustup run stable cargo test --locked --manifest-path desktop/Cargo.toml \
-  -p windshare-desktop --features motion-profile --test motion_profile_tests
+# Only the probe may use the feature-enabled binary. The archive remains unchanged.
+profiling_cli="${2:?expected the tested profiling CLI}"
 mkdir -p "$macos"
-cp desktop/target/debug/windshare "$macos/windshare"
+cp "$profiling_cli" "$macos/windshare"
 rustup run stable rustc --edition 2024 scripts/ci/macos/launch-probe.rs -o "$macos/probe"
 plutil -create xml1 "$plist"
 plutil -insert CFBundlePackageType -string APPL "$plist"

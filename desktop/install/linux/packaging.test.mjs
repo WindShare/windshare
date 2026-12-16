@@ -842,27 +842,31 @@ test('Debian control and Nautilus extension use the same package architecture', 
   if (!hasDpkgDeb()) return t.skip('requires dpkg-deb');
   const root = await mkdtemp(join(tmpdir(), 'windshare-deb-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const plan = resolveLinuxPackagingPlan({ architecture: process.arch === 'arm64' ? 'x64' : 'arm64' });
-  const { identity: id, plannedDebFilename: filename } = plan;
+  const architecture = process.arch === 'arm64' ? 'x64' : 'arm64';
+  const plan = resolveLinuxPackagingPlan({ architecture });
+  const { identity: id } = plan;
   const staging = await stageFixture(root, id);
-  const deb = await buildDebPackage({ staging, outputDir: root, id, filename });
-  const unpacked = join(root, 'unpacked');
-  assert.equal(execFileSync('dpkg-deb', ['-f', deb, 'Architecture'], { encoding: 'utf8' }).trim(), id.debArchitecture);
-  execFileSync('dpkg-deb', ['-x', deb, unpacked]);
-  const extension = join(unpacked, 'usr/lib', id.multiarch, 'nautilus/extensions-4', id.nautilusLibName);
-  assert.equal(await readlink(extension), `../../../${id.installSubdir}/libwindshare_shell.so`);
-  assert.equal(await readFile(extension, 'utf8'), 'fixture:libwindshare_shell.so\n');
+  const debug = resolveLinuxPackagingPlan({ architecture, profile: 'debug', packageVersion: id.version });
+  for (const variant of [plan, debug]) {
+    const deb = await buildDebPackage({ staging, outputDir: root, plan: variant.deb });
+    const unpacked = join(root, variant.profile);
+    assert.equal(execFileSync('dpkg-deb', ['-f', deb, 'Architecture'], { encoding: 'utf8' }).trim(), id.debArchitecture);
+    execFileSync('dpkg-deb', ['-x', deb, unpacked]);
+    const extension = join(unpacked, 'usr/lib', id.multiarch, 'nautilus/extensions-4', id.nautilusLibName);
+    assert.equal(await readlink(extension), `../../../${id.installSubdir}/libwindshare_shell.so`);
+    assert.equal(await readFile(extension, 'utf8'), 'fixture:libwindshare_shell.so\n');
+  }
 });
 
 test('Debian packages carry all notices and retain ownership over an archive overlay', linuxOnly, async t => {
   if (!hasDpkgDeb() || spawnSync('dpkg-query', ['--version']).status !== 0) return t.skip('requires dpkg');
   const { root, id, staging, install, uninstall, system, sysApp, extension, run, refuse, invoke } = await archiveFixture(t);
-  const { plannedDebFilename: filename } = resolveLinuxPackagingPlan({
+  const plan = resolveLinuxPackagingPlan({
     channel: id.channel,
     packageVersion: id.version,
     architecture: id.architecture,
   });
-  const deb = await buildDebPackage({ staging, outputDir: root, id, filename });
+  const deb = await buildDebPackage({ staging, outputDir: root, plan: plan.deb });
   const control = join(root, 'control');
   const preinst = join(control, 'preinst');
   const executable = join(sysApp, 'windshare');

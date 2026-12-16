@@ -97,11 +97,11 @@ func TestAnonymousAdmissionDuringSetupRequiresFreshSignedNodePolicy(t *testing.T
 	if source.ReserveRegistrationAuthorization().State != serviceauthority.AdmissionPendingSetup {
 		t.Fatal("unknown anonymous policy was assumed")
 	}
-	service.transition(Record{}, RegistrationRequired, "", time.Time{})
+	service.transition(t.Context(), Record{}, RegistrationRequired, Failure{}, time.Time{})
 	if got := source.ReserveRegistrationAuthorization().State; got != serviceauthority.AdmissionUserActionRequired {
 		t.Fatalf("manual registration authorization = %v", got)
 	}
-	service.transition(Record{}, Pending, "", time.Time{})
+	service.transition(t.Context(), Record{}, Pending, Failure{}, time.Time{})
 	service.nodes.put(source.address, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now()})
 	if source.ReserveRegistrationAuthorization().State != serviceauthority.AdmissionPendingSetup {
 		t.Fatal("expired policy permitted anonymous admission")
@@ -287,26 +287,32 @@ func TestSnapshotEqualCoversAllSerializedFields(t *testing.T) {
 		TicketExpires:            now.Add(2 * time.Hour),
 		RetryAt:                  now.Add(3 * time.Hour),
 		RegistrationPermille:     500,
-		Reason:                   "ok",
+		Failure:                  Failure{Code: FailureDenied},
 		StorageErr:               errors.New("first"),
 	}
 	sameWire := base
 	sameWire.StorageErr = errors.New("different non-serialized error")
+	sameWire.PolicyReason = "local policy detail"
+	sameWire.Failure.Storage.Path = "private.account.json"
 	if !base.Equal(sameWire) {
-		t.Fatal("Snapshot.Equal should ignore non-serialized StorageErr")
+		t.Fatal("Snapshot.Equal should ignore local-only details")
 	}
 
 	// Verify every JSON-serialized field affects Snapshot.Equal so future
 	// struct additions cannot silently drift from equality comparison.
 	snapshotType := reflect.TypeFor[Snapshot]()
 	mutations := map[string]func(*Snapshot){
+		"Selection":                func(s *Snapshot) { s.Selection = SelectionUnknown },
+		"PendingLogin":             func(s *Snapshot) { s.PendingLogin = LoginSwitch{ID: "device", Username: "alice"} },
 		"Active":                   func(s *Snapshot) { s.Active = !s.Active },
 		"State":                    func(s *Snapshot) { s.State = Denied },
 		"EmailCodePending":         func(s *Snapshot) { s.EmailCodePending = !s.EmailCodePending },
+		"RegistrationCodeRevision": func(s *Snapshot) { s.RegistrationCodeRevision++ },
 		"Account":                  func(s *Snapshot) { s.Account = "acc-2" },
 		"Credential":               func(s *Snapshot) { s.Credential = "cred-2" },
 		"Username":                 func(s *Snapshot) { s.Username = "bob" },
 		"Profile":                  func(s *Snapshot) { s.Profile.Revision++ },
+		"ProfileReview":            func(s *Snapshot) { s.ProfileReview.Nickname = true },
 		"PendingEmail":             func(s *Snapshot) { s.PendingEmail.Address = "c@example.com" },
 		"Allowance":                func(s *Snapshot) { s.Allowance = serviceauthority.AllowanceSpent },
 		"RemainingBytes":           func(s *Snapshot) { s.RemainingBytes++ },
@@ -316,7 +322,8 @@ func TestSnapshotEqualCoversAllSerializedFields(t *testing.T) {
 		"TicketExpires":            func(s *Snapshot) { s.TicketExpires = s.TicketExpires.Add(time.Second) },
 		"RetryAt":                  func(s *Snapshot) { s.RetryAt = s.RetryAt.Add(time.Second) },
 		"RegistrationPermille":     func(s *Snapshot) { s.RegistrationPermille++ },
-		"Reason":                   func(s *Snapshot) { s.Reason = "changed" },
+		"Recovery":                 func(s *Snapshot) { s.Recovery = SignInAgain },
+		"Failure":                  func(s *Snapshot) { s.Failure = Failure{Code: FailureStorage} },
 	}
 	for field := range snapshotType.Fields() {
 		if field.Tag.Get("json") == "-" {

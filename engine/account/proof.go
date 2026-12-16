@@ -11,21 +11,14 @@ import (
 )
 
 const (
-	maximumWorkBits         = 32
-	maximumChallengeIDBytes = 64
-	proofPollHashes         = 4096
-	proofProgressInterval   = 250 * time.Millisecond
-	registrationWorkStart   = 50
-	registrationWorkEnd     = 950
-	registrationSubmitting  = 960
+	proofPollHashes        = 4096
+	proofProgressInterval  = 250 * time.Millisecond
+	registrationWorkStart  = 50
+	registrationWorkEnd    = 950
+	registrationSubmitting = 960
 )
 
 var errInvalidRegistrationChallenge = errors.New("invalid account challenge")
-
-func (challenge Challenge) validWork() bool {
-	return challenge.Mode == workChallenge && challenge.ID != "" && len(challenge.ID) <= maximumChallengeIDBytes &&
-		challenge.Bits > 0 && challenge.Bits <= maximumWorkBits
-}
 
 // Work has no fixed length. The chance of a solution within this many attempts
 // gives a bounded estimate while reserving the last few percent for issuance.
@@ -56,7 +49,7 @@ func proofMatches(input []byte, difficulty uint8) bool {
 }
 
 func (service *Service) solve(ctx context.Context, challenge Challenge) (string, error) {
-	if !challenge.validWork() {
+	if !challenge.ValidWork() {
 		return "", errInvalidRegistrationChallenge
 	}
 	progress := time.Now()
@@ -69,7 +62,7 @@ func (service *Service) solve(ctx context.Context, challenge Challenge) (string,
 				return "", err
 			}
 			if uint64(service.config.Now().Unix()) >= challenge.ExpiresAt {
-				return "", errors.New("account setup expired, please try again")
+				return "", errSetupExpired
 			}
 			if time.Since(progress) >= proofProgressInterval {
 				service.setRegistrationProgress(estimatedRegistrationPermille(nonce, challenge.Bits))

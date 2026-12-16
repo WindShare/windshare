@@ -1,33 +1,50 @@
 package account
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/engine/account/internal/challenge"
 )
 
 const (
-	workChallenge  = "proof_of_work"
-	emailChallenge = "email"
+	workChallenge  = challenge.Work
+	emailChallenge = challenge.Email
 	// Matches CHALLENGE_SECONDS in the authority's challenge policy.
 	authorityChallengeLifetime = 15 * time.Minute
 )
 
-func (challenge Challenge) requiredState() State {
+func (record Record) sameRegistrationStep(other Record) bool {
+	return record.sameSetup(other) && record.registrationChallenge() == other.registrationChallenge()
+}
+
+func requiredState(challenge Challenge) State {
 	if challenge.Mode == emailChallenge {
 		return EmailRequired
 	}
 	return RegistrationRequired
 }
 
+// A saved prompt becomes the expected challenge for this transition. A
+// newer delivery observed between the commit and notification takes priority.
+func (service *Service) transitionPrompt(ctx context.Context, record Record, challenge Challenge) {
+	record.Proof = &Proof{Challenge: challenge}
+	service.transition(ctx, record, requiredState(challenge), Failure{}, time.Time{})
+}
+
+func (record Record) hasLiveProof(now time.Time) bool {
+	return record.Proof != nil && record.Proof.Challenge.ExpiresAt > uint64(now.Unix())
+}
+
 // Automatic admission can issue a credential immediately. Once the authority asks
 // for user action, even a saved solution from an interrupted run needs a new gesture.
-func (service *Service) pendingRegistration(ctx context.Context, record Record) (*Proof, error) {
-	if proof := record.Proof; proof != nil && proof.Challenge.ExpiresAt > uint64(service.config.Now().Unix()) {
-		return proof, nil
+func (service *Service) pendingRegistration(ctx context.Context, record Record, now time.Time) (*Proof, error) {
+	if record.hasLiveProof(now) {
+		return record.Proof, nil
 	}
 	challenge, err := service.submitRegistration(ctx, record, nil)
 	if err != nil || challenge == nil {
@@ -36,9 +53,80 @@ func (service *Service) pendingRegistration(ctx context.Context, record Record) 
 	return &Proof{Challenge: *challenge}, nil
 }
 
+type issuanceState uint8
+
+const (
+	// A delivery read from the store may have been consumed by a prior process.
+	issuanceUnchecked issuanceState = iota
+	issuancePendingVerification
+	issuanceNeedsCheck
+	issuanceAwaitingSave
+)
+
+// The origin follows an unresolved issuance only within this process. A new
+// setup or challenge retires it together with the state in replaceRecordLocked.
+type registrationIssuance struct {
+	state    issuanceState
+	originID string
+}
+
+func (current registrationIssuance) advance(state issuanceState, trace commandTrace) registrationIssuance {
+	next := registrationIssuance{state: state}
+	if state.lookup() != "" {
+		// Retries keep the first submission, even when a background attempt
+		// without its own command ID encounters another save failure.
+		next.originID = cmp.Or(trace.originID, trace.id, current.originID)
+	}
+	return next
+}
+
+func (service *Service) withRegistrationOrigin(ctx context.Context, record Record) context.Context {
+	if !service.config.Diagnostics.Enabled() {
+		return ctx
+	}
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if !record.sameRegistrationStep(service.record) {
+		return ctx
+	}
+	return service.withCommandOrigin(ctx, service.workflow.issuance.originID)
+}
+
+// Only an interactive submission may spend the short check budget. A negative
+// lookup can race issuance; it never authorizes replaying work or an email code.
+func (service *Service) resolveRegistration(ctx context.Context, previous Record, original error) error {
+	if remoteOutcome(original) != Unconfirmed {
+		return original
+	}
+	service.mu.Lock()
+	current := previous.sameRegistrationStep(service.record)
+	service.mu.Unlock()
+	if !current {
+		return original
+	}
+	if canCheckOutcome(ctx, original) {
+		err := service.lookupRegistration(ctx, previous, outcomeCheckTimeout)
+		confirmed := err == nil || remoteOutcome(err) == Confirmed
+		service.emitOutcomeCheck(ctx, "account_registration_check_completed", original, confirmed, err)
+		if confirmed {
+			return err
+		}
+		if authorityDenial(err) != nil {
+			// The check established an access restriction, but the submission
+			// itself remains unconfirmed. Keep both outcomes on the receipt.
+			return errors.Join(original, err)
+		}
+	}
+	service.setIssuance(ctx, previous, issuanceNeedsCheck)
+	return original
+}
+
 // Register runs one user-requested attempt through issuance or an email handoff.
 // The operation lock also keeps a refresh or a double submission from starting a second solve.
 func (service *Service) Register(ctx context.Context) (err error) {
+	var record Record
+	ctx = service.commandContext(ctx, CommandRegister)
+	defer func() { err = service.finishCommand(ctx, CommandRegister, record, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -46,51 +134,54 @@ func (service *Service) Register(ctx context.Context) (err error) {
 		return err
 	}
 	defer func() { <-service.operation }()
-	record, err := service.syncSelection(ctx, service.initialize, nil)
+	record, err = service.syncSelection(ctx, service.initialize, nil)
 	if err != nil {
 		return err
+	}
+	if record.Denial != "" {
+		return &fault{Kind: "denied", Reason: record.Denial}
 	}
 	if record.Credential != nil {
 		if service.validTicket(record) {
 			service.mu.Lock()
 			monitor := service.accountViews != 0
 			service.mu.Unlock()
-			service.transition(record, Ready, "", service.ticketRefreshAt(record, service.config.Now(), monitor))
+			service.transition(ctx, record, Ready, Failure{}, service.ticketRefreshAt(record, service.config.Now(), monitor))
 			return nil
 		}
-		return ErrSuperseded
+		return errAlreadyRegistered
 	}
-	service.transition(record, Registering, "", time.Time{})
+	ctx = service.withRegistrationOrigin(ctx, record)
+	if record.registrationChallenge().HasEmailCode(service.config.Now()) {
+		return service.continueEmailRegistration(ctx, record)
+	}
+	service.transition(ctx, record, Registering, Failure{}, time.Time{})
 	defer func() {
-		if err != nil {
-			var challengeID string
-			if record.Proof != nil {
-				challengeID = record.Proof.Challenge.ID
-			}
-			service.emitRegistrationFailed(challengeID, err)
-			if isLocalStoreError(err) {
+		if err != nil && authorityDenial(err) == nil {
+			if isLocalStoreError(err) && remoteOutcome(err) != Confirmed {
 				service.mu.Lock()
 				service.recordStorageErrorLocked(err)
 				service.mu.Unlock()
 				return
 			}
-			service.transition(record, RegistrationRequired, "", time.Time{})
+			service.transition(ctx, record, RegistrationRequired, Failure{}, time.Time{})
 		}
 	}()
-	record.Proof, err = service.pendingRegistration(ctx, record)
-	if err != nil || record.Proof == nil {
-		return err
+	pending, err := service.pendingRegistration(ctx, record, service.config.Now())
+	if err != nil || pending == nil {
+		return service.resolveRegistration(ctx, record, err)
 	}
-	proof := *record.Proof
+	record.Proof = pending
+	proof := *pending
 	if proof.Challenge.Mode == emailChallenge {
-		service.transition(record, EmailRequired, "", time.Time{})
+		service.transitionPrompt(ctx, record, proof.Challenge)
 		return nil
 	}
-	if !proof.Challenge.validWork() {
+	if !proof.Challenge.ValidWork() {
 		return errInvalidRegistrationChallenge
 	}
 	if proof.Solution == "" {
-		service.emitRegistrationVerifying(proof.Challenge)
+		service.emitRegistrationVerifying(ctx, proof.Challenge)
 		service.setRegistrationProgress(registrationWorkStart)
 		proof.Solution, err = service.solve(ctx, proof.Challenge)
 		if err != nil {
@@ -102,18 +193,136 @@ func (service *Service) Register(ctx context.Context) (err error) {
 		record.Proof = &proof
 	}
 	service.setRegistrationProgress(registrationSubmitting)
-	service.emitRegistrationSubmitting(proof.Challenge.ID)
+	service.emitRegistrationSubmitting(ctx, proof.Challenge)
 	challenge, err := service.submitRegistration(ctx, record, &proof)
 	if err != nil || challenge == nil {
-		return err
+		return service.resolveRegistration(ctx, record, err)
 	}
 	if challenge.Mode == emailChallenge {
-		service.transition(record, EmailRequired, "", time.Time{})
+		service.transitionPrompt(ctx, record, *challenge)
 		return nil
 	}
 	// A changed policy or source can invalidate completed work. Let the user retry
 	// against the newly saved challenge instead of repeatedly consuming their CPU.
-	return errors.New("account setup changed, try creating the account again")
+	return Rejected.failure(errSetupChanged)
+}
+
+// An explicit retry can resolve a delivery restored from disk. Normal code
+// entry and passive refresh never wait for this lookup.
+func (service *Service) continueEmailRegistration(ctx context.Context, record Record) error {
+	service.mu.Lock()
+	err := record.checkVerification(service.record)
+	issuance := service.workflow.issuance.state
+	service.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if issuance != issuancePendingVerification {
+		err = service.checkRegistration(ctx, record)
+		if !errors.Is(err, errSetupChanged) {
+			return CommandResume.bindFailure(record, err)
+		}
+	}
+	// A negative ticket lookup cannot invalidate a live delivery.
+	service.transitionPrompt(ctx, record, record.registrationChallenge())
+	return nil
+}
+
+// ResumeRegistration looks up an issuance after an inconclusive verification
+// or a failed local commit. The saved proof alone cannot tell a new process
+// whether the authority already consumed it.
+func (service *Service) ResumeRegistration(ctx context.Context) (err error) {
+	var record Record
+	if service == nil {
+		return CommandResume.bindFailure(record, ErrNotConfigured)
+	}
+	ctx = service.commandContext(ctx, CommandResume)
+	defer func() { err = service.finishCommand(ctx, CommandResume, record, err) }()
+	if err := service.lockOperation(ctx); err != nil {
+		return err
+	}
+	defer func() { <-service.operation }()
+	record, err = service.syncSelection(ctx, service.load, nil)
+	if err != nil {
+		return err
+	}
+	if record.Credential != nil {
+		return errAlreadyRegistered
+	}
+	ctx = service.withRegistrationOrigin(ctx, record)
+	return service.checkRegistration(ctx, record)
+}
+
+func (service *Service) lookupRegistration(ctx context.Context, record Record, timeout time.Duration) error {
+	reply, err := service.lookupTicket(ctx, record, timeout)
+	// A setup secret becomes a device credential only after issuance.
+	// A negative read can race verification and is not an access denial.
+	if refusal := authorityDenial(err); refusal != nil && refusal.code() == FailureInvalidDeviceCredential {
+		return Rejected.failure(errSetupChanged)
+	}
+	return service.finishIssuance(ctx, record, reply, err)
+}
+
+func (service *Service) checkRegistration(ctx context.Context, record Record) error {
+	if !record.allowsRegistrationLookup() {
+		return &fault{Kind: "denied", Reason: record.Denial}
+	}
+	if record.SetupSecret == "" {
+		return errSetupExpired
+	}
+	// The authority promotes the durable setup secret to the device
+	// credential. A ticket lookup cannot create a new account or send mail.
+	if _, err := issuedSecret(record, "", false); err != nil {
+		return ErrInvalidState
+	}
+	if service.config.Diagnostics.Enabled() {
+		service.emitCommandEvent(ctx, "account_registration_lookup_started", diagnostics.Fields{
+			"delivery_revision": diagnostics.Uint(record.registrationChallenge().DeliveryRevision),
+			"restricted":        diagnostics.Bool(record.Denial != ""),
+		})
+	}
+	err := service.lookupRegistration(ctx, record, RequestTimeout)
+	if errors.Is(err, errSetupChanged) {
+		if record.Denial == denialAccountBlocked {
+			return service.requireNewRegistrationEmail(ctx, record)
+		}
+		// The authority did not issue a credential. A still-live code can
+		// now be offered again, even if a prior verification timed out.
+		service.setIssuance(ctx, record, issuancePendingVerification)
+	}
+	return err
+}
+
+// Registering an existing mailbox consumes its code before the authority
+// checks the account block. Only a subsequent negative lookup distinguishes
+// that case from a lost reply for an already issued device.
+func (service *Service) requireNewRegistrationEmail(ctx context.Context, previous Record) error {
+	if err := service.lockLocal(ctx); err != nil {
+		return Rejected.failure(storeFailure(errSaveState, err))
+	}
+	defer func() { <-service.local }()
+	record, err := service.updateRecord(ctx, verificationChange, func(current Record) (Record, error) {
+		current = service.withVerification(current)
+		if err := previous.checkVerification(current); err != nil {
+			return Record{}, err
+		}
+		if current.Denial != "" && current.Denial != denialAccountBlocked {
+			return Record{}, ErrSuperseded
+		}
+		current.Denial = denialUnissuedEmail
+		return retireVerification(current).apply(current), nil
+	})
+	if err == nil || writeApplied(err) {
+		service.publishSelection(ctx, record, nil, nil)
+		service.setIssuance(ctx, record, issuancePendingVerification)
+		if service.config.Diagnostics.Enabled() {
+			service.emitCommandEvent(ctx, "account_registration_email_required", diagnostics.Fields{
+				"retired_revision": diagnostics.Uint(record.RetiredDeliveryRevision),
+			})
+		}
+		err = errors.Join(errEmailRequired, err)
+	}
+	return Rejected.failure(err)
 }
 
 // A successful issuance and a new challenge are distinct outcomes for both callers.
@@ -126,29 +335,61 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 	if proof != nil && proof.Solution != "" {
 		request.Challenge, request.Solution = &proof.Challenge.ID, &proof.Solution
 	}
-	err := service.requestIssuance(ctx, record, "/v1/accounts", "", request)
+	var result session
+	err := service.call(ctx, "/v1/accounts", "", request, &result)
+	err = service.finishIssuance(ctx, record, result, err)
 	failure, ok := errors.AsType[*fault](err)
 	if !ok || failure.Kind != "verification" {
 		return nil, err
 	}
 	challenge := failure.Challenge
 	if !service.acceptsRegistrationPrompt(challenge, proof) {
-		return nil, errInvalidRegistrationChallenge
+		return nil, Rejected.failure(errInvalidRegistrationChallenge)
 	}
 	if err := service.saveProof(ctx, record, &Proof{Challenge: challenge}); err != nil {
-		return nil, err
+		if proof != nil && proof.Challenge.Mode == emailChallenge && describeStorageFailure(err).Kind != "" {
+			return nil, Rejected.failure(errors.Join(service.verificationResult(proof.Challenge, challenge), err))
+		}
+		return nil, Rejected.failure(err)
 	}
 	if service.config.Diagnostics.Enabled() {
 		fields := diagnostics.Fields{
-			"challenge_id": diagnostics.Text(challenge.ID),
-			"mode":         diagnostics.Text(challenge.Mode),
+			"delivery_revision": diagnostics.Uint(challenge.DeliveryRevision),
+			"mode":              diagnostics.Text(challenge.Mode),
 		}
 		if challenge.ExpiresAt > 0 {
 			timestampField(fields, "expires_at", time.Unix(int64(challenge.ExpiresAt), 0))
 		}
-		service.emitDiagnostic("account_registration_challenge_received", fields)
+		service.emitCommandEvent(ctx, "account_registration_challenge_received", fields)
 	}
 	return &challenge, nil
+}
+
+func (service *Service) installRegistration(ctx context.Context, record Record, result session) error {
+	err := service.install(ctx, record, result, sessionRegistration)
+	if remoteOutcome(err) == Confirmed && !writeApplied(err) && describeStorageFailure(err).Kind != "" {
+		service.setIssuance(ctx, record, issuanceAwaitingSave)
+	}
+	return err
+}
+
+func (service *Service) setIssuance(ctx context.Context, previous Record, next issuanceState) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if !previous.sameRegistrationStep(service.record) {
+		return
+	}
+	issuance := service.workflow.issuance.advance(next, traceOf(ctx))
+	// A confirmed issuance consumes the proof. Retire it and publish the
+	// lookup together so observers never offer a second verification.
+	if next == issuanceAwaitingSave && previous.Proof != nil {
+		service.retainVerificationLocked(ctx, previous, retireVerification(previous))
+	}
+	changed := service.workflow.issuance.state != next
+	service.workflow.issuance = issuance
+	if changed {
+		service.notifyLocked()
+	}
 }
 
 func (service *Service) acceptsRegistrationPrompt(challenge Challenge, submitted *Proof) bool {
@@ -157,12 +398,8 @@ func (service *Service) acceptsRegistrationPrompt(challenge Challenge, submitted
 		// challenge, even if its original deadline has passed on the local clock.
 		return submitted != nil && submitted.Solution != "" && challenge == submitted.Challenge
 	}
-	return (challenge.validWork() || challenge.Mode == emailChallenge && challenge.Bits == 0) &&
+	return (challenge.ValidWork() || challenge.Mode == emailChallenge && challenge.Bits == 0 && challenge.DeliveryRevision == 0) &&
 		service.acceptsChallengeExpiry(challenge.ExpiresAt)
-}
-
-func (challenge Challenge) hasEmailCode(now time.Time) bool {
-	return challenge.Mode == emailChallenge && challenge.ID != "" && challenge.ExpiresAt > uint64(now.Unix())
 }
 
 // The authority stamps expiry with its own clock, which can run ahead of the client.
@@ -171,32 +408,20 @@ func (service *Service) acceptsChallengeExpiry(expiresAt uint64) bool {
 	return expiresAt > now && expiresAt <= now+uint64(authorityChallengeLifetime/time.Second)+serviceauthority.ClockSkew
 }
 
-func (service *Service) emitRegistrationFailed(challengeID string, err error) {
+func (service *Service) emitRegistrationVerifying(ctx context.Context, challenge Challenge) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
-	fields := diagnostics.Fields{"error": diagnostics.Text(err.Error())}
-	if challengeID != "" {
-		fields["challenge_id"] = diagnostics.Text(challengeID)
-	}
-	service.emitDiagnostic("account_registration_failed", fields)
-}
-
-func (service *Service) emitRegistrationVerifying(challenge Challenge) {
-	if !service.config.Diagnostics.Enabled() {
-		return
-	}
-	service.emitDiagnostic("account_registration_verifying", diagnostics.Fields{
-		"challenge_id": diagnostics.Text(challenge.ID),
-		"bits":         diagnostics.Uint(uint64(challenge.Bits)),
+	service.emitCommandEvent(ctx, "account_registration_verifying", diagnostics.Fields{
+		"bits": diagnostics.Uint(uint64(challenge.Bits)),
 	})
 }
 
-func (service *Service) emitRegistrationSubmitting(challengeID string) {
+func (service *Service) emitRegistrationSubmitting(ctx context.Context, challenge Challenge) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
-	service.emitDiagnostic("account_registration_submitting", diagnostics.Fields{
-		"challenge_id": diagnostics.Text(challengeID),
+	service.emitCommandEvent(ctx, "account_registration_submitting", diagnostics.Fields{
+		"mode": diagnostics.Text(challenge.Mode),
 	})
 }

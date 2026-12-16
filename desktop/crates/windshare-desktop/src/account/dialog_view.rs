@@ -1,6 +1,7 @@
 use super::{
-    AccountDialog, AccountDialogEvent, AccountFormError, AccountOrigin, AccountPage, EmailPurpose,
-    EmailStep, registration::registration_panel_view, settings::account_identity_view,
+    AccountDialog, AccountDialogEvent, AccountEntry, AccountFormError, AccountOrigin, AccountPage,
+    EmailPurpose, EmailStep, RegistrationIntent, registration::registration_panel_view,
+    settings::account_identity_view,
 };
 use crate::localization::{Text, language};
 use gpui::{App, Context, Div, Entity, Role, Window, prelude::*, px};
@@ -19,41 +20,18 @@ pub(super) fn account_feedback_banner(
         Err(AccountFormError::AccountChanged) => {
             (locale.text(Text::AccountChanged).to_owned(), Tone::Rose)
         }
-        Err(AccountFormError::Command(error)) => {
-            if error.config_failure.is_some() {
-                (locale.failure_message(error), Tone::Rose)
-            } else {
-                let text = match error.code.as_str() {
-                    "invalid_credentials" => Some(Text::InvalidCredentials),
-                    "username_taken" => Some(Text::UsernameTaken),
-                    "email_taken" => Some(Text::EmailTaken),
-                    "invalid_nickname" => Some(Text::InvalidNickname),
-                    "nickname_cooldown" => Some(Text::NicknameInterval),
-                    "invalid_email" => Some(Text::InvalidEmail),
-                    "unsupported_email" => Some(Text::UnsupportedEmail),
-                    "email_delivery_unavailable" => Some(Text::EmailDeliveryUnavailable),
-                    "account_denied" => Some(Text::AccountDenied),
-                    "email_code_incorrect" => Some(Text::EmailCodeIncorrect),
-                    "email_code_rejected" => Some(Text::EmailCodeRejected),
-                    "rate_limited" => Some(Text::AccountRateLimited),
-                    "invalid_account_input" => Some(Text::InvalidAccountInput),
-                    "account_service_unreachable" => Some(Text::AccountUnavailable),
-                    "account_storage_error" => Some(Text::AccountStorageError),
-                    _ if matches!(
-                        page,
-                        AccountPage::Registration
-                            | AccountPage::Email(EmailPurpose::Registration, _)
-                    ) =>
-                    {
-                        Some(Text::AccountRegistrationFailed)
-                    }
-                    _ => None,
-                };
-                let text =
-                    text.map_or_else(|| error.message.clone(), |key| locale.text(key).to_owned());
-                (text, Tone::Rose)
-            }
-        }
+        Err(AccountFormError::LoginExpired) => (
+            locale.text(Text::PendingLoginExpired).to_owned(),
+            Tone::Rose,
+        ),
+        Err(AccountFormError::Submission { error, .. }) => (
+            super::failure::submission_message(error, locale),
+            Tone::Rose,
+        ),
+        Err(AccountFormError::Command { receipt: error, .. }) => (
+            super::failure::failure_message(error, page, locale),
+            Tone::Rose,
+        ),
     };
     Some(
         theme
@@ -75,12 +53,51 @@ impl Render for AccountDialog {
         let mut panel = match self.page() {
             AccountPage::Registration => self.registration_body(theme, cx),
             AccountPage::Overview => self.overview_body(theme, cx),
+            AccountPage::PendingLogin => self.pending_login_body(theme, cx),
             _ => self.editor_body(theme, cx),
         };
+        if let Some(view) = self.view(cx)
+            && let Some(value) = self.review.current_value(view, language(cx))
+        {
+            panel = panel.child(
+                theme
+                    .caption(value.clone())
+                    .id("profile-current")
+                    .role(Role::Status)
+                    .aria_label(value),
+            );
+        }
         if let Some(banner) =
             account_feedback_banner(self.feedback.as_ref(), self.page(), theme, cx)
         {
             panel = panel.child(banner);
+            // Keep the rejected attempt editable while naming the different
+            // sign-in that is still available in account settings.
+            if self.page() == AccountPage::Login
+                && let Some(pending) = self
+                    .view(cx)
+                    .and_then(|view| view.status.pending_login.as_ref())
+            {
+                let label = language(cx)
+                    .text(Text::PendingLogin)
+                    .replace("{username}", &pending.username);
+                panel = panel.child(theme.caption(label));
+            }
+            if matches!(&self.feedback, Some(Err(AccountFormError::Command { receipt: error, .. })) if error.offers_login())
+            {
+                panel = panel.child(
+                    Button::new(
+                        "account-recovery-login",
+                        language(cx).text(Text::AccountLogin),
+                    )
+                    .icon(Icon::Lock)
+                    .style(ButtonStyle::Primary)
+                    .disabled(self.busy(cx))
+                    .on_press(
+                        cx.listener(|this, (), _, cx| this.open_page(AccountPage::Login, cx)),
+                    ),
+                );
+            }
         }
         panel
     }
@@ -94,22 +111,33 @@ impl AccountDialog {
         let locale = language(cx);
         let create = Button::new(
             "create-account",
-            locale.text(if matches!(self.feedback, Some(Err(_))) {
-                Text::RetryConnection
+            locale.text(if self.busy(cx) {
+                Text::AccountWorking
             } else {
-                Text::CreateAccount
+                RegistrationIntent::for_view(view).label(matches!(
+                    self.feedback,
+                    Some(Err(AccountFormError::Command { .. }))
+                ))
             }),
         )
         .icon(Icon::Arrow)
         .style(ButtonStyle::Primary)
         .disabled(!self.can_register(cx))
-        .on_press(cx.listener(|this, (), _, cx| this.register(cx)));
+        .on_press(cx.listener(|this, (), _, cx| this.submit(cx)));
         let login = Button::new("registration-login", locale.text(Text::LoginExisting))
             .icon(Icon::Lock)
             .style(ButtonStyle::Quiet)
             .disabled(self.busy(cx))
             .on_press(cx.listener(|this, (), _, cx| this.open_page(AccountPage::Login, cx)));
-        registration_panel_view(theme, view, self.registering(cx), true, create, login, cx)
+        registration_panel_view(
+            theme,
+            view,
+            self.registering(cx),
+            true,
+            [create, login],
+            self.feedback.as_ref(),
+            cx,
+        )
     }
 
     fn overview_body(&self, theme: Theme, cx: &Context<Self>) -> Div {
@@ -125,7 +153,7 @@ impl AccountDialog {
         .icon(Icon::Pencil)
         .style(ButtonStyle::Secondary)
         .compact()
-        .disabled(self.busy(cx) || locked)
+        .disabled(self.busy(cx) || locked || !view.can_edit_profile())
         .on_press(cx.listener(|this, (), _, cx| {
             this.open_page(AccountPage::Nickname(()), cx);
         }));
@@ -157,6 +185,14 @@ impl AccountDialog {
             return column();
         };
         let locale = language(cx);
+        if self.review.required() {
+            return column()
+                .gap(px(16.))
+                .when(self.feedback.is_none(), |panel| {
+                    panel.child(theme.caption(locale.text(Text::AccountChangeUnconfirmed)))
+                })
+                .child(self.editor_actions(Text::ReviewProfile, cx));
+        }
         let field = |input: &Entity<Input>, label| {
             column()
                 .gap(px(7.))
@@ -223,7 +259,9 @@ impl AccountDialog {
                     .child(theme.caption(locale.text(Text::SupportedEmailProviders)));
                 Text::AccountSendCode
             }
-            AccountPage::Overview | AccountPage::Registration => return panel,
+            AccountPage::Overview | AccountPage::PendingLogin | AccountPage::Registration => {
+                return panel;
+            }
         };
         panel.child(self.editor_actions(submit, cx))
     }
@@ -231,6 +269,7 @@ impl AccountDialog {
     fn editor_actions(&self, submit: Text, cx: &Context<Self>) -> Div {
         let locale = language(cx);
         let submit_icon = match submit {
+            Text::ReviewProfile => Icon::Refresh,
             Text::SaveSettings | Text::AccountVerify => Icon::Check,
             _ => Icon::Arrow,
         };
@@ -267,11 +306,18 @@ impl AccountDialog {
         }
         let view = self.view(cx)?;
         let (label, target, icon) = match self.page() {
-            AccountPage::Email(purpose, EmailStep::Address) if purpose.has_code(view) => (
-                Text::EnterExistingCode,
-                Alternative::Open(AccountPage::Email(purpose, EmailStep::Code)),
-                Icon::Shield,
-            ),
+            AccountPage::Email(purpose, EmailStep::Address) if purpose.has_code(view) => {
+                let page = purpose.entry(view);
+                if super::ProfileField::pending(page, view).is_some() {
+                    (page.title(view), Alternative::Open(page), Icon::Refresh)
+                } else {
+                    (
+                        Text::EnterExistingCode,
+                        Alternative::Open(page),
+                        Icon::Shield,
+                    )
+                }
+            }
             AccountPage::Login
             | AccountPage::Credentials(())
             | AccountPage::Nickname(())
@@ -284,7 +330,7 @@ impl AccountDialog {
             | AccountPage::Credentials(())
             | AccountPage::Nickname(())
             | AccountPage::Email(EmailPurpose::Profile(()), _)
-                if !view.status.account.is_empty() =>
+                if view.status.selected().is_some() =>
             {
                 (
                     Text::BackToAccount,
@@ -297,11 +343,14 @@ impl AccountDialog {
                 Alternative::Open(AccountPage::Login),
                 Icon::Arrow,
             ),
-            AccountPage::Login if view.status.account.is_empty() => (
-                Text::SetUpAccount,
-                Alternative::Open(AccountPage::entry(view).0),
-                Icon::User,
-            ),
+            AccountPage::Login if view.status.signed_out() => {
+                let entry = AccountEntry::for_selection(view);
+                (
+                    entry.label(view),
+                    Alternative::Open(entry.page()),
+                    Icon::User,
+                )
+            }
             _ => return None,
         };
         let button = Button::new("account-alternative", language(cx).text(label))

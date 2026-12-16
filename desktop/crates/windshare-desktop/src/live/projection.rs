@@ -13,7 +13,7 @@ pub fn has_official_account(model: &Model) -> bool {
     model
         .account
         .as_ref()
-        .is_some_and(|view| !view.status.account.is_empty())
+        .is_some_and(|view| view.status.selected().is_some())
 }
 
 const fn stopping_cancelled(state: &ShareState) -> bool {

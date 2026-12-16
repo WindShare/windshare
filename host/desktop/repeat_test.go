@@ -194,7 +194,9 @@ func (s *stubOfficialAccount) RefreshOnce(ctx context.Context) (account.RefreshO
 	}
 	return account.RefreshSucceeded, nil
 }
-func (*stubOfficialAccount) Register(context.Context) error { return nil }
+func (*stubOfficialAccount) RefreshProfile(context.Context, string, string) error { return nil }
+func (*stubOfficialAccount) Register(context.Context) error                       { return nil }
+func (*stubOfficialAccount) ResumeRegistration(context.Context) error             { return nil }
 func (s *stubOfficialAccount) Login(ctx context.Context, username, password string) error {
 	if s.onLogin != nil {
 		return s.onLogin(ctx, username, password)
@@ -207,8 +209,12 @@ func (*stubOfficialAccount) RequestProfileEmail(context.Context, string, string)
 func (*stubOfficialAccount) ConfirmProfileEmail(context.Context, string, string, string) error {
 	return nil
 }
-func (*stubOfficialAccount) RequestEmail(context.Context, string) error               { return nil }
-func (*stubOfficialAccount) VerifyEmail(context.Context, string) error                { return nil }
+func (*stubOfficialAccount) RequestEmail(context.Context, string) (account.Operation, error) {
+	return account.CommandEmail, nil
+}
+func (*stubOfficialAccount) VerifyEmailCodeForDelivery(context.Context, uint64, string) error {
+	return nil
+}
 func (*stubOfficialAccount) RevokeCredential(context.Context, string, [16]byte) error { return nil }
 
 func officialAccountFixture(t *testing.T, accounts *stubOfficialAccount) (*Application, *fakeShare, *fakeShare, *atomic.Int32) {
@@ -439,3 +445,6 @@ func TestOfficialAuthorizationRepeatAdmitsImmediatelyWhenAccountAlreadyChanged(t
 		t.Fatalf("repeat did not admit immediately after account already changed: %+v starts=%d", resumed, starts.Load())
 	}
 }
+
+func (*stubOfficialAccount) CompleteLogin(context.Context, string) error { return nil }
+func (*stubOfficialAccount) CancelLogin(context.Context, string) error   { return nil }

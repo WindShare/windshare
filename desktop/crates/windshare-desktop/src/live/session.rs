@@ -3,7 +3,7 @@ use crate::{
     desktop::Desktop,
     flow_state::ShareRun,
     localization::{Text, language},
-    model::{Overlay, Page, ShareSource},
+    model::{Overlay, Page, SettingsSection, ShareSource},
 };
 use gpui::{App, AppContext, Context, Div, Entity, Subscription, Window, prelude::*, px};
 use std::{
@@ -134,11 +134,18 @@ impl Runtime {
             },
             account: AccountView {
                 status: AccountStatus {
+                    pending_login: None,
+                    profile_review: windshare_host::PendingProfileReview::default(),
+                    registration_code_revision: 0,
                     active: true,
                     state: AccountState::Ready,
-                    email_code_pending: false,
-                    account: "k9M4pQ2xL7vN8rT3wY6zBa".into(),
-                    credential: "dR5tY8uI2oP4aS7fG9hJkL".into(),
+                    recovery: None,
+                    selection: windshare_host::AccountSelection::Selected(
+                        windshare_host::SelectedDevice {
+                            account: "k9M4pQ2xL7vN8rT3wY6zBa".into(),
+                            credential: "dR5tY8uI2oP4aS7fG9hJkL".into(),
+                        },
+                    ),
                     username: "alex_dev".into(),
                     profile: AccountProfile {
                         nickname: Some(Nickname {
@@ -152,10 +159,12 @@ impl Runtime {
                     remaining_bytes: PREVIEW_REMAINING_BYTES,
                     remaining_priority_seconds: PREVIEW_REMAINING_PRIORITY_SECONDS,
                     reset_at: String::new(),
-                    reason: String::new(),
+                    failure: None,
                 },
+                storage_path: String::new(),
                 reset_local: "2026-11-21 08:00 CST".into(),
                 nickname_change_local: String::new(),
+                retry_local: None,
                 operation: None,
                 config_failure: None,
             },
@@ -337,6 +346,17 @@ impl Desktop {
         if let Some(toast) = crate::network::relay_removed_toast(previous_model, model) {
             self.notify(toast, cx);
         }
+        if self.page == Page::Settings
+            && self.settings_section == SettingsSection::Account
+            && self.overlays.is_empty()
+            && let (Some(old), Some(current)) = (&previous_model.account, &model.account)
+            && old.status.pending_login.is_some()
+            && current
+                .expired_login_since(old, SystemTime::now())
+                .is_some()
+        {
+            self.notify(Text::PendingLoginExpired, cx);
+        }
         if self.should_close_unblocked_account_overlay(previous_model, model, cx) {
             self.close_overlay(window, cx);
         }
@@ -461,6 +481,7 @@ impl Desktop {
             || matches!(
                 model.account_request,
                 windshare_host::AccountRequest::Failed { .. }
+                    | windshare_host::AccountRequest::Rejected { .. }
             )
         {
             return false;

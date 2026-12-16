@@ -6,11 +6,19 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { stageLicenses } from '../licenses.mjs';
 import { buildDebPackage, hasDpkgDeb } from './build-deb.mjs';
-import { LINUX_ICON_SIZES, linuxIdentity, stageLinuxInstaller } from './entries.mjs';
+import { LINUX_ICON_SIZES, stageLinuxInstaller } from './entries.mjs';
 import { resolveLinuxPackagingPlan } from './plan.mjs';
 
+function planWithDeb(options) {
+  return resolveLinuxPackagingPlan({
+    ...options,
+    hasDpkgDebFn: () => true,
+    hasDpkgShlibDepsFn: () => true,
+  });
+}
+
 test('Linux packaging plan normalizes stamped releases, local channels, and artifact filenames', () => {
-  const stampedAmd64 = resolveLinuxPackagingPlan({
+  const stampedAmd64 = planWithDeb({
     channel: 'release',
     profile: 'release',
     releaseVersion: 'v0.4.1',
@@ -19,54 +27,54 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
   assert.equal(stampedAmd64.releaseVersion, 'v0.4.1');
   assert.equal(stampedAmd64.identity.version, '0.4.1');
   assert.equal(stampedAmd64.identity.debArchitecture, 'amd64');
-  assert.equal(stampedAmd64.plannedArchiveFilename, 'windshare-desktop-v0.4.1-linux-amd64.tar.gz');
-  assert.equal(stampedAmd64.plannedDebFilename, 'windshare-desktop-v0.4.1-linux-amd64.deb');
-  assert.equal(stampedAmd64.requireDeb, true);
-  assert.equal(stampedAmd64.requireShlibDeps, true);
+  assert.equal(stampedAmd64.archiveName, 'windshare-desktop-v0.4.1-linux-amd64.tar.gz');
+  assert.equal(stampedAmd64.deb.filename, 'windshare-desktop-v0.4.1-linux-amd64.deb');
+  assert.equal(stampedAmd64.deb.requireShlibDeps, true);
+  assert.equal(stampedAmd64.deb.compressionLevel, null);
 
-  const matchingBothVersions = resolveLinuxPackagingPlan({
+  const matchingBothVersions = planWithDeb({
     channel: 'release',
     profile: 'release',
     releaseVersion: 'v0.4.1',
     packageVersion: '0.4.1',
     architecture: 'arm64',
   });
-  assert.equal(matchingBothVersions.plannedArchiveFilename, 'windshare-desktop-v0.4.1-linux-arm64.tar.gz');
-  assert.equal(matchingBothVersions.plannedDebFilename, 'windshare-desktop-v0.4.1-linux-arm64.deb');
+  assert.equal(matchingBothVersions.archiveName, 'windshare-desktop-v0.4.1-linux-arm64.tar.gz');
+  assert.equal(matchingBothVersions.deb.filename, 'windshare-desktop-v0.4.1-linux-arm64.deb');
 
-  const devDebug = resolveLinuxPackagingPlan({
+  const devDebug = planWithDeb({
     channel: 'development',
     profile: 'debug',
     architecture: 'x64',
   });
   assert.equal(devDebug.releaseVersion, null);
   assert.equal(devDebug.explicitVersion, false);
-  assert.equal(devDebug.plannedArchiveFilename, 'windshare-desktop-dev-linux-amd64-debug.tar.gz');
-  assert.equal(devDebug.plannedDebFilename, 'windshare-desktop-dev-linux-amd64-debug.deb');
-  assert.equal(devDebug.requireDeb, false);
-  assert.equal(devDebug.requireShlibDeps, false);
+  assert.equal(devDebug.archiveName, 'windshare-desktop-dev-linux-amd64-debug.tar.gz');
+  assert.equal(devDebug.deb.filename, 'windshare-desktop-dev-linux-amd64-debug.deb');
+  assert.equal(devDebug.deb.requireShlibDeps, false);
+  assert.equal(devDebug.deb.compressionLevel, 6);
+  assert.equal(planWithDeb({ channel: 'development', profile: 'release' }).deb.compressionLevel, null);
 
-  const localRelease = resolveLinuxPackagingPlan({
+  const localRelease = planWithDeb({
     channel: 'release',
     profile: 'release',
     packageVersion: '1.2.3',
     architecture: 'x64',
   });
-  assert.equal(localRelease.plannedArchiveFilename, 'windshare-desktop-v1.2.3-linux-amd64.tar.gz');
-  assert.equal(localRelease.plannedDebFilename, 'windshare-desktop-v1.2.3-linux-amd64.deb');
-  assert.equal(localRelease.requireDeb, false);
-  assert.equal(localRelease.requireShlibDeps, false);
+  assert.equal(localRelease.archiveName, 'windshare-desktop-v1.2.3-linux-amd64.tar.gz');
+  assert.equal(localRelease.deb.filename, 'windshare-desktop-v1.2.3-linux-amd64.deb');
+  assert.equal(localRelease.deb.requireShlibDeps, false);
 
-  const localReleaseDebug = resolveLinuxPackagingPlan({
+  const localReleaseDebug = planWithDeb({
     channel: 'release',
     profile: 'debug',
     packageVersion: '1.2.3~rc1',
     architecture: 'x64',
   });
-  assert.equal(localReleaseDebug.plannedArchiveFilename, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.tar.gz');
-  assert.equal(localReleaseDebug.plannedDebFilename, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.deb');
-  assert.equal(localReleaseDebug.requireDeb, false);
-  assert.equal(localReleaseDebug.requireShlibDeps, false);
+  assert.equal(localReleaseDebug.archiveName, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.tar.gz');
+  assert.equal(localReleaseDebug.deb.filename, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.deb');
+  assert.equal(localReleaseDebug.deb.requireShlibDeps, false);
+  assert.equal(localReleaseDebug.deb.compressionLevel, null);
 
   for (const [input, pattern] of [
     [{ channel: 'staging' }, /Unknown installation channel/u],
@@ -78,12 +86,13 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     [{ channel: 'release', profile: 'release', releaseVersion: 'v1.0.0', packageVersion: '1.0.1' }, /Conflicting WINDSHARE_PACKAGE_VERSION/u],
     [{ channel: 'release', profile: 'release' }, /explicit package version/u],
   ]) {
-    assert.throws(() => resolveLinuxPackagingPlan(input), pattern);
+    assert.throws(() => planWithDeb(input), pattern);
   }
 });
 
 test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped releases, and writes Installed-Size', async t => {
-  const id = linuxIdentity({ channel: 'release', version: '0.4.1', architecture: 'x64' });
+  const { deb: plan } = planWithDeb({ channel: 'release', releaseVersion: 'v0.4.1', architecture: 'x64' });
+  const { identity: id } = plan;
   const root = await mkdtemp(join(tmpdir(), 'windshare-deb-plan-'));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -103,33 +112,25 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
   await mkdir(scalable, { recursive: true });
   await writeFile(join(scalable, `${id.appId}.svg`), '<svg/>');
 
-  await assert.rejects(
-    () => buildDebPackage({ staging, outputDir: root, id }),
-    /Invalid Debian package filename/u,
-  );
-  await assert.rejects(
-    () => buildDebPackage({ staging, outputDir: root, id, filename: '../escape.deb' }),
-    /Invalid Debian package filename/u,
-  );
-  await assert.rejects(
-    () => buildDebPackage({ staging, outputDir: root, id, filename: 'windshare-desktop.tar.gz' }),
-    /Invalid Debian package filename/u,
-  );
+  for (const filename of [undefined, '../escape.deb', 'windshare-desktop.tar.gz']) {
+    await assert.rejects(
+      () => buildDebPackage({ staging, outputDir: root, plan: { ...plan, filename } }),
+      /Invalid Debian package filename/u,
+    );
+  }
 
   await assert.rejects(
     () => buildDebPackage({
       staging,
       outputDir: root,
-      id,
-      filename: 'windshare-desktop-v0.4.1-linux-amd64.deb',
-      requireShlibDeps: true,
+      plan,
       runShlibDeps: () => ({ status: 2, stdout: '', stderr: 'dpkg-shlibdeps: error: missing symbols' }),
     }),
     /dpkg-shlibdeps is required.*missing symbols/u,
   );
 
   // Verify Debian tilde pre-release filenames pass filename validation and reach packaging.
-  const preReleasePlan = resolveLinuxPackagingPlan({
+  const { deb: preReleasePlan } = planWithDeb({
     channel: 'release',
     profile: 'debug',
     packageVersion: '1.2.3~rc1',
@@ -139,9 +140,7 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
     () => buildDebPackage({
       staging,
       outputDir: root,
-      id: preReleasePlan.identity,
-      filename: preReleasePlan.plannedDebFilename,
-      requireShlibDeps: true,
+      plan: { ...preReleasePlan, requireShlibDeps: true },
       runShlibDeps: () => ({ status: 1, stdout: '', stderr: 'reached-shlibdeps' }),
     }),
     /dpkg-shlibdeps is required.*reached-shlibdeps/u,
@@ -157,9 +156,7 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
     const runFallback = () => buildDebPackage({
       staging,
       outputDir: fallbackOut,
-      id,
-      filename: 'windshare-desktop-v0.4.1-linux-amd64.deb',
-      requireShlibDeps: false,
+      plan: planWithDeb({ channel: 'release', packageVersion: id.version }).deb,
       runShlibDeps: () => ({ status: 2, stdout: '', stderr: 'dpkg-shlibdeps: missing shlibs' }),
     });
     if (process.platform === 'linux' && hasDpkgDeb()) {
@@ -187,9 +184,7 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
   const debPath = await buildDebPackage({
     staging,
     outputDir: outDir,
-    id,
-    filename: 'windshare-desktop-v0.4.1-linux-amd64.deb',
-    requireShlibDeps: true,
+    plan,
     runShlibDeps: () => ({ status: 0, stdout: 'shlibs:Depends=libc6 (>= 2.35), libxcb1\n', stderr: '' }),
   });
   assert.equal(debPath, join(outDir, 'windshare-desktop-v0.4.1-linux-amd64.deb'));
@@ -206,8 +201,7 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
   const preReleaseDeb = await buildDebPackage({
     staging,
     outputDir: outDir,
-    id: preReleasePlan.identity,
-    filename: preReleasePlan.plannedDebFilename,
+    plan: preReleasePlan,
     runShlibDeps: () => ({ status: 0, stdout: 'shlibs:Depends=libc6 (>= 2.35)\n', stderr: '' }),
   });
   assert.equal(preReleaseDeb, join(outDir, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.deb'));

@@ -399,8 +399,9 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         | Fault::InvalidNickname
         | Fault::InvalidEmail
         | Fault::UnsupportedEmail
+        | Fault::EmailCodeIncorrect
         | Fault::EmailCodeRejected => 400,
-        Fault::Conflict { .. } => 409,
+        Fault::Conflict { .. } | Fault::RegistrationIssued => 409,
         Fault::Denied { .. } => 403,
         Fault::NodeDiscovery { failure } => failure.http_status(),
         Fault::ReportNotFound | Fault::NodeNotFound | Fault::AccountNotFound => 404,

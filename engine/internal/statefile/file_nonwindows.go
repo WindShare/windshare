@@ -12,8 +12,5 @@ func createPrivateFile(path string) (*os.File, error) {
 }
 
 func replaceFile(_ context.Context, source, destination string) error {
-	if err := os.Rename(source, destination); err != nil {
-		return err
-	}
-	return syncDirectory(destination)
+	return os.Rename(source, destination)
 }

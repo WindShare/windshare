@@ -3,17 +3,81 @@ package account
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"slices"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/windshare/windshare/core/serviceauthority"
 )
+
+const registrationEmailPath = "/v1/accounts/email"
+
+var errRegistrationIssued = errors.New("registration credential already issued")
+
+// Only a decoded authority refusal is evidence about access. A cached fault
+// or an error from the transport cannot establish a new denial.
+func authorityDenial(err error) *fault {
+	if remoteOutcome(err) != Rejected {
+		return nil
+	}
+	refusal, ok := errors.AsType[*fault](err)
+	if !ok || refusal.Kind != "denied" || refusal.Reason == "" {
+		return nil
+	}
+	// Only refusals of the caller's identity apply across operations. A
+	// mailbox conflict or a sibling credential error belongs to one command.
+	switch refusal.code() {
+	case FailureAccountBlocked, FailureCredentialRevoked, FailureInvalidDeviceCredential, FailureUnknownAccount, FailureDenied:
+		return refusal
+	default:
+		return nil
+	}
+}
+
+// The HTTP status is part of the wire contract. Only recognized pairs can
+// trigger recovery actions or change the local account state.
+var authorityFaults = map[string]struct {
+	status int
+	code   FailureCode
+}{
+	"invalid":                    {http.StatusBadRequest, FailureInvalidInput},
+	"invalid_nickname":           {http.StatusBadRequest, FailureInvalidNickname},
+	"invalid_email":              {http.StatusBadRequest, FailureInvalidEmail},
+	"unsupported_email":          {http.StatusBadRequest, FailureUnsupportedEmail},
+	"email_code_incorrect":       {http.StatusBadRequest, FailureEmailCodeIncorrect},
+	"email_code_rejected":        {http.StatusBadRequest, FailureEmailCodeRejected},
+	"denied":                     {http.StatusForbidden, FailureDenied},
+	"verification":               {http.StatusPreconditionRequired, FailureServiceResponse},
+	"rate_limited":               {http.StatusTooManyRequests, FailureRateLimited},
+	"nickname_cooldown":          {http.StatusTooManyRequests, FailureNicknameCooldown},
+	"email_delivery_unavailable": {http.StatusServiceUnavailable, FailureEmailDeliveryUnavailable},
+}
+
+// Keep the original cause available to errors.As, while snapshots and logs
+// that stringify a request failure get no host, proxy or URL.
+type requestFailure struct{ cause error }
+
+func (failure *requestFailure) Unwrap() error { return failure.cause }
+func (failure *requestFailure) Error() string {
+	if issue := describeConnectionIssue(failure.cause); issue != "" {
+		return "account request failed: " + string(issue)
+	}
+	return "account request failed"
+}
+
+// HTTPStatusError keeps the status useful without including response bodies or URLs.
+type HTTPStatusError int
+
+func (status HTTPStatusError) Error() string { return fmt.Sprintf("authority HTTP %d", status) }
 
 func (service *Service) call(ctx context.Context, route, bearer string, input, output any) error {
 	return service.callWithTimeout(ctx, route, bearer, input, output, RequestTimeout)
@@ -35,32 +99,88 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	if bearer != "" {
 		request.Header.Set("Authorization", "Bearer "+bearer)
 	}
+	if err := requestContext.Err(); err != nil {
+		return err
+	}
 	response, err := service.config.Client.Do(request)
 	if err != nil {
-		return err
+		failed := &requestFailure{cause: err}
+		switch describeConnectionIssue(err) {
+		case ConnectionDNS, ConnectionProxy, ConnectionTLS, ConnectionRefused:
+			return failed
+		default:
+			return Unconfirmed.failure(failed)
+		}
 	}
 	defer response.Body.Close()
 	data, err = io.ReadAll(io.LimitReader(response.Body, serviceauthority.MaximumResponseBytes+1))
-	if err != nil || len(data) > serviceauthority.MaximumResponseBytes {
-		return errors.Join(serviceauthority.ErrFormat, err)
+	if err != nil {
+		return Unconfirmed.failure(&requestFailure{cause: err})
+	}
+	if len(data) > serviceauthority.MaximumResponseBytes {
+		return Unconfirmed.failure(serviceauthority.ErrFormat)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		var failure fault
-		if json.Unmarshal(data, &failure) == nil {
-			switch {
-			case response.StatusCode == http.StatusBadRequest && slices.Contains([]string{"invalid", "invalid_nickname", "invalid_email", "unsupported_email", "email_code_rejected"}, failure.Kind):
-				return &failure
-			case failure.Kind == "denied" && response.StatusCode == http.StatusForbidden:
-				return &failure
-			case failure.Kind == "verification" && response.StatusCode == http.StatusPreconditionRequired:
-				return &failure
-			case (failure.Kind == "rate_limited" || failure.Kind == "nickname_cooldown") && response.StatusCode == http.StatusTooManyRequests:
-				return &failure
-			case failure.Kind == "email_delivery_unavailable" && response.StatusCode == http.StatusServiceUnavailable:
-				return &failure
-			}
-		}
-		return fmt.Errorf("authority HTTP %d", response.StatusCode)
+		return decodeAuthorityFault(route, response.StatusCode, data)
 	}
-	return json.Unmarshal(data, output)
+	if err := json.Unmarshal(data, output); err != nil {
+		return Unconfirmed.failure(fmt.Errorf("%w: %w", serviceauthority.ErrFormat, err))
+	}
+	return nil
+}
+
+func decodeAuthorityFault(route string, status int, data []byte) error {
+	var failure fault
+	if json.Unmarshal(data, &failure) != nil {
+		return Unconfirmed.failure(HTTPStatusError(status))
+	}
+	// This conflict concerns a setup, never a profile email or a login.
+	if route == registrationEmailPath && status == http.StatusConflict && failure.Kind == "registration_issued" {
+		return Rejected.failure(errRegistrationIssued)
+	}
+	if spec, known := authorityFaults[failure.Kind]; known && spec.status == status {
+		return Rejected.failure(&failure)
+	}
+	return Unconfirmed.failure(HTTPStatusError(status))
+}
+
+type ConnectionIssue string
+
+const (
+	ConnectionProxy   ConnectionIssue = "proxy"
+	ConnectionDNS     ConnectionIssue = "dns"
+	ConnectionTLS     ConnectionIssue = "tls_certificate"
+	ConnectionTimeout ConnectionIssue = "timeout"
+	ConnectionRefused ConnectionIssue = "refused"
+)
+
+// Proxy and DNS operations can themselves time out or be refused. Report the
+// most specific failing step without exposing hosts, URLs or proxy credentials.
+func describeConnectionIssue(err error) ConnectionIssue {
+	if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "proxyconnect" {
+		return ConnectionProxy
+	}
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
+		return ConnectionDNS
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return ConnectionTLS
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return ConnectionTLS
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return ConnectionTLS
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return ConnectionTLS
+	}
+	if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() || errors.Is(err, context.DeadlineExceeded) {
+		return ConnectionTimeout
+	}
+	const winConnectionRefused syscall.Errno = 10061 // WSAECONNREFUSED
+	if errors.Is(err, syscall.ECONNREFUSED) || runtime.GOOS == "windows" && errors.Is(err, winConnectionRefused) {
+		return ConnectionRefused
+	}
+	return ""
 }
