@@ -9,13 +9,13 @@
 </p>
 
 <p align="center">
-  <a href="https://windshare.cc">windshare.cc</a> ·
+  <strong>English</strong> ·
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 ---
 
-WindShare lets you share local files and folders straight from your device. Select what you want to share, send the link, and let anyone browse, preview, and download in their browser, without waiting for cloud uploads or a full directory scan.
+[WindShare](https://windshare.cc) lets you share local files and folders straight from your device. Select what you want to share, send the link, and let anyone browse, preview, and download in their browser, without waiting for cloud uploads or a full directory scan.
 
 <p align="center">
   <img src="docs/assets/one-click-share.svg" alt="Drag to select files and folders, then right-click and choose Share with WindShare. One link opens the entire selection in a browser." width="100%" />

@@ -9,13 +9,13 @@
 </p>
 
 <p align="center">
-  <a href="https://windshare.cc">windshare.cc</a> ·
-  <a href="README.md">English</a>
+  <a href="README.md">English</a> ·
+  <strong>简体中文</strong>
 </p>
 
 ---
 
-选中本地文件和文件夹，用 WindShare 生成一个链接发给对方。对方在浏览器里打开链接，就能浏览目录、预览媒体或下载文件，无需安装应用。**分享期间，请保持发送设备在线，并让 WindShare 继续运行。**
+选中本地文件和文件夹，用 [WindShare](https://windshare.cc) 生成一个链接发给对方。对方在浏览器里打开链接，就能浏览目录、预览媒体或下载文件，无需安装应用。**分享期间，请保持发送设备在线，并让 WindShare 继续运行。**
 
 <p align="center">
   <img src="docs/assets/one-click-share.svg" alt="框选文件和文件夹，右键选择「用 WindShare 分享」，即可生成一个包含所有选中项的链接。" width="100%" />
