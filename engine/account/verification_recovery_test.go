@@ -172,9 +172,8 @@ func TestUnsavedProfileResendRequiresExplicitRecoveryAfterRestart(t *testing.T) 
 	before, _ := s.Snapshot()
 	err := s.RequestProfileEmail(ctx, before.Account, replacement.Address)
 	pending, _ := s.Snapshot()
-	if !errors.Is(err, syscall.ENOSPC) || pending.PendingEmail != (PendingEmail{}) ||
-		ResolveCommandFailure(err, pending).Recovery != RequestEmailCode {
-		t.Fatalf("unsaved replacement remained active: %v, pending=%+v", err, pending.PendingEmail)
+	if !errors.Is(err, syscall.ENOSPC) || pending.PendingEmail != replacement {
+		t.Fatalf("replacement lost before restart: %v", err)
 	}
 	s.Close()
 

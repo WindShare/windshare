@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/engine/account/internal/challenge"
 )
 
 // The verification state belongs to a single setup or signed-in account.
@@ -37,34 +38,30 @@ func (v verification) revision() uint64 {
 	return max(v.retired, v.challenge().DeliveryRevision)
 }
 
-// Expiry and consumption can remove the usable ID without starting a new
-// delivery. Its revision still distinguishes that step from a later resend.
-type deliveryKey struct {
-	id       string
-	revision uint64
+type deliverySource uint8
+
+const (
+	noDelivery deliverySource = iota
+	sessionDelivery
+	storedDelivery
+)
+
+func (service *Service) deliverySourceLocked() deliverySource {
+	if !verificationOf(service.record).challenge().IsDelivery() {
+		return noDelivery
+	}
+	if service.workflow.verification != nil {
+		return sessionDelivery
+	}
+	return storedDelivery
 }
 
-func (v verification) deliveryKey() deliveryKey {
-	key := deliveryKey{revision: v.revision()}
-	if challenge := v.challenge(); challenge.IsDelivery() {
-		key.id = challenge.ID
-	}
-	return key
+func (v verification) deliveryKey() challenge.DeliveryKey {
+	return v.challenge().DeliveryKey(v.retired)
 }
 
 func retireVerification(record Record) verification {
 	return verification{retired: verificationOf(record).revision()}
-}
-
-// A delivery that could not be saved is never retained as usable in memory.
-// Retire its revision locally so an older saved code cannot resurface, while
-// keeping registration in the email-required step when applicable.
-func (v verification) retireUnsaved() verification {
-	retired := verification{retired: v.revision()}
-	if v.proof != nil {
-		retired.proof = &Proof{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: v.proof.Challenge.ExpiresAt}}
-	}
-	return retired
 }
 
 func (v verification) matches(record Record) bool {
@@ -86,17 +83,7 @@ func (next verification) canReplace(base verification, current Record) bool {
 	if revision == base.revision() {
 		return base.matches(current)
 	}
-	return revision > base.revision() && next.supersedes(verificationOf(current))
-}
-
-// Delivery order is independent of the device and of the profile revision.
-// At the same revision, consumption or rejection wins over a delayed delivery.
-func (next verification) supersedes(stored verification) bool {
-	revision := next.revision()
-	if revision != stored.revision() {
-		return revision > stored.revision()
-	}
-	return revision != 0 && next.retired == revision && stored.challenge().DeliveryRevision == revision
+	return revision > base.revision() && next.deliveryKey().Supersedes(verificationOf(current).deliveryKey())
 }
 
 // An idle dialog still needs a new snapshot when a code expires. Only arm
@@ -116,14 +103,18 @@ func (service *Service) scheduleDeliveryExpiryLocked(next Challenge) {
 		defer service.mu.Unlock()
 		if service.ctx.Err() == nil && verificationOf(service.record).challenge() == next {
 			service.deliveryExpiry = nil
+			if service.workflow.verification != nil {
+				// The ordering barrier still prevents replay of an earlier delivery.
+				service.emitVerificationLocked("expired")
+			}
 			service.notifyLocked()
 		}
 	})
 }
 
-// An unsaved retirement or prompt replacement is known only to this process.
-// Deliveries are never retained in memory; failing to save one retires its
-// revision locally so the caller must fix storage and request a new code.
+// An unsaved replacement or retirement is known only to this process.
+// After restart the authority may reject the last saved challenge, but
+// clearing it on startup would also discard valid codes.
 type retainedVerification struct {
 	base   verification
 	origin commandTrace
@@ -137,6 +128,7 @@ func (service *Service) emitVerificationLocked(reason string) {
 	fields := diagnostics.Fields{
 		"reason":            diagnostics.Text(reason),
 		"delivery_revision": diagnostics.Uint(current.revision()),
+		"has_delivery":      diagnostics.Bool(current.challenge().IsDelivery()),
 	}
 	service.workflow.verification.origin.addTo(fields)
 	service.emitDiagnostic("account_verification_retention_changed", fields)
@@ -149,8 +141,8 @@ func (service *Service) releaseVerificationLocked(reason string) {
 	}
 }
 
-// Another writer can persist the same retirement or supersede it with a newer
-// delivery. Only an exact match means the in-memory state was saved.
+// Another writer can persist the very same delivery, replace it, or retire it.
+// Only the first case means the in-memory state was successfully saved.
 func (service *Service) resolveVerificationLocked(record Record) {
 	if service.workflow.verification == nil {
 		return
@@ -161,6 +153,8 @@ func (service *Service) resolveVerificationLocked(record Record) {
 		service.releaseVerificationLocked("selection_changed")
 	case current.matches(record):
 		service.releaseVerificationLocked("saved")
+	case record.RetiredDeliveryRevision >= current.revision() && current.challenge().IsDelivery():
+		service.releaseVerificationLocked("retired")
 	default:
 		service.releaseVerificationLocked("replaced")
 	}
@@ -171,14 +165,23 @@ func (service *Service) withVerificationLocked(record Record) (Record, bool) {
 		return record, false
 	}
 	local := verificationOf(service.record)
-	pending := service.workflow.verification
-	// A persisted registration can move from email to a work challenge.
-	// Only an unsaved change may override that new setup step.
-	if record.Credential != nil && local.supersedes(verificationOf(record)) ||
-		pending != nil && local.canReplace(pending.base, record) {
+	if local.overrides(record, service.workflow.verification) {
 		return local.apply(record), true
 	}
 	return record, false
+}
+
+// Merge decisions inside a transaction must not settle publication until
+// the record is actually adopted. Pending sends follow the authority's order,
+// while a prompt edit still belongs to the exact step it replaced.
+func (local verification) overrides(record Record, pending *retainedVerification) bool {
+	stored := verificationOf(record).deliveryKey()
+	if pending != nil && local.challenge().IsDelivery() {
+		return local.deliveryKey().RetainOver(stored)
+	}
+	// A persisted registration may move from email to a work challenge.
+	return (record.Credential != nil || stored.HasDelivery()) && local.deliveryKey().Supersedes(stored) ||
+		pending != nil && local.canReplace(pending.base, record)
 }
 
 // Solving a work challenge can change its proof while leaving an earlier
@@ -201,7 +204,7 @@ func (service *Service) emitVerificationMergeLocked(ctx context.Context, stored,
 	if local.sameDelivery(disk) {
 		return
 	}
-	// Reapplying an unsaved retirement to its unchanged base is routine. The
+	// Reapplying an unsaved delivery to its unchanged base is routine. The
 	// retention event already explains why it is still in memory.
 	if pending := service.workflow.verification; pending != nil {
 		if fromMemory && pending.base.matches(stored) && local.matches(effective) {
@@ -255,7 +258,7 @@ func (selected verification) mergeReason(other verification) string {
 }
 
 // Merge inside the existing store transaction so an issuance or edit also
-// checkpoints a newer retirement without a second read or write.
+// checkpoints a newer delivery without a second read or write.
 func (service *Service) withVerification(record Record) Record {
 	service.mu.Lock()
 	defer service.mu.Unlock()
@@ -273,10 +276,47 @@ func (record Record) checkVerification(current Record) error {
 	return nil
 }
 
+type deliveryIntent uint8
+
+const (
+	verifyDelivery deliveryIntent = iota
+	replaceDelivery
+)
+
+// A failed checkpoint must neither consume a code nor spend another email
+// quota slot. A stored challenge and a plain prompt need no additional I/O.
+func (service *Service) prepareDelivery(ctx context.Context, record Record, intent deliveryIntent) error {
+	service.mu.Lock()
+	err := record.checkVerification(service.record)
+	if err != nil || service.deliverySourceLocked() != sessionDelivery {
+		service.mu.Unlock()
+		return err
+	}
+	origin := service.workflow.verification.origin
+	service.mu.Unlock()
+	ctx = service.withCommandOrigin(ctx, origin.id)
+	delivery := verificationOf(record)
+	if intent == verifyDelivery && !delivery.challenge().HasEmailCode(service.config.Now()) {
+		return errEmailCodeRejected
+	}
+	if err := service.saveVerification(ctx, record, delivery); err != nil {
+		return err
+	}
+	// Waiting for the file lock can outlast the remaining lifetime of a code.
+	if intent == verifyDelivery && !delivery.challenge().HasEmailCode(service.config.Now()) {
+		return errEmailCodeRejected
+	}
+	// Saving an account's delivery may have discovered a new device. The
+	// subsequent request still carries the original device's credential.
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	return record.checkVerification(service.record)
+}
+
 // A later delivery to the same account must not make an earlier receipt
 // offer a code that has since been replaced.
 type deliveryFailure struct {
-	delivery deliveryKey
+	delivery challenge.DeliveryKey
 	cause    error
 }
 
@@ -305,7 +345,7 @@ func (service *Service) saveProof(ctx context.Context, previous Record, proof *P
 
 func (service *Service) saveVerification(ctx context.Context, previous Record, next verification) error {
 	if err := service.lockLocal(ctx); err != nil {
-		service.retainFailedVerification(ctx, previous, next, err)
+		service.retainVerification(ctx, previous, next)
 		return err
 	}
 	defer func() { <-service.local }()
@@ -328,7 +368,7 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 			})
 		}
 		if !errors.Is(err, ErrSuperseded) && !errors.Is(err, errSetupChanged) {
-			service.retainFailedVerification(ctx, previous, next, err)
+			service.retainVerification(ctx, previous, next)
 		}
 		return err
 	}
@@ -340,33 +380,13 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 	return err
 }
 
-// A failed save never keeps an unsaved email delivery usable in memory.
-// When the commit status is unknown, retain only the retirement of any prior
-// delivery so a delayed readback can still adopt the new delivery if it landed.
-func (service *Service) retainFailedVerification(ctx context.Context, previous Record, next verification, err error) {
-	if !next.challenge().IsDelivery() {
-		service.retainVerification(ctx, previous, next)
-		return
-	}
+func (service *Service) retainVerification(ctx context.Context, previous Record, next verification) {
+	// A rejected answer can echo an already stored challenge. A failed
+	// rewrite must not downgrade that delivery to session-only.
 	if next.matches(previous) {
 		return
 	}
-	if describeStorageFailure(err).Kind == StorageCommitUnknown {
-		prior := verificationOf(previous)
-		if !prior.challenge().IsDelivery() {
-			return
-		}
-		service.retainVerification(ctx, previous, prior.retireUnsaved())
-		return
-	}
-	service.retainVerification(ctx, previous, next.retireUnsaved())
-}
-
-func (service *Service) retainVerification(ctx context.Context, previous Record, next verification) {
-	// Usable email deliveries and solved proofs of work require durable storage.
-	if next.challenge().IsDelivery() {
-		return
-	}
+	// A locally solved proof of work still requires a durable checkpoint.
 	if next.proof != nil {
 		replacesEmail := previous.Proof != nil && previous.Proof.Challenge.Mode == emailChallenge
 		if next.proof.Solution != "" || next.proof.Challenge.Mode != emailChallenge && !replacesEmail {

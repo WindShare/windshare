@@ -110,16 +110,26 @@ func TestFeedbackFollowsOnlyTheOriginalDelivery(t *testing.T) {
 				active.PendingEmail.Challenge.ID = "first"
 				replacement.PendingEmail.Challenge.ID = "second"
 			}
-			sent := CommandFailure{owner: commandOwner{delivery: deliveryKey{id: "first"}}, Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: EnterEmailCode}
-			if got := sent.FollowUp(active); got != sent {
-				t.Fatalf("live delivery changed: %+v", got)
-			}
-			if got := sent.FollowUp(expired); got.Recovery != RequestEmailCode || got.Attempt != sent.Attempt {
-				t.Fatalf("expired: %+v", got)
-			}
-			retired := sent.FollowUp(replacement)
-			if retired.Recovery != "" || retired.Attempt != sent.Attempt || retired.FollowUp(active) != retired {
-				t.Fatalf("another delivery inherited the original suggestion: %+v", retired)
+			active.delivery = Challenge{Mode: emailChallenge, ID: "first", DeliveryRevision: 1}.DeliveryKey(0)
+			expired.delivery = active.delivery
+			replacement.delivery = Challenge{Mode: emailChallenge, ID: "second", DeliveryRevision: 2}.DeliveryKey(0)
+			replacement.deliverySource = storedDelivery
+			for _, tc := range []struct {
+				source deliverySource
+				advice RecoveryAction
+			}{{storedDelivery, EnterEmailCode}, {sessionDelivery, UseSessionCode}} {
+				active.deliverySource, expired.deliverySource = tc.source, tc.source
+				sent := CommandFailure{owner: commandOwner{delivery: active.delivery}, Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: tc.advice}
+				if got := sent.FollowUp(active); got != sent {
+					t.Fatalf("live delivery changed: %+v", got)
+				}
+				if got := sent.FollowUp(expired); got.Recovery != RequestEmailCode || got.Attempt != sent.Attempt {
+					t.Fatalf("expired: %+v", got)
+				}
+				retired := sent.FollowUp(replacement)
+				if retired.Recovery != "" || retired.Attempt != sent.Attempt || retired.FollowUp(active) != retired {
+					t.Fatalf("another delivery inherited the original suggestion: %+v", retired)
+				}
 			}
 		})
 	}

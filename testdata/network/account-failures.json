@@ -12,7 +12,7 @@
   "mistyped_code": {"code":"email_code_incorrect","recovery":"enter_email_code","attempt":{"operation":"verify","outcome":"rejected"}},
   "superseded_code": {"code":"email_code_incorrect","feedback":"retired","attempt":{"operation":"verify","outcome":"rejected"}},
   "retired_code": {"code":"email_code_rejected","recovery":"request_email_code","attempt":{"operation":"verify","outcome":"rejected"}},
-  "email_delivery": {"code":"account_storage_error","storage":{"kind":"disk_full"},"recovery":"request_email_code","attempt":{"operation":"email","outcome":"confirmed"}},
+  "email_delivery": {"code":"account_storage_error","storage":{"kind":"disk_full"},"recovery":"use_session_code","attempt":{"operation":"email","outcome":"confirmed"}},
   "login": {"code":"account_storage_error","storage":{"kind":"disk_full"},"effect":"awaiting_save","recovery":"finish_login","attempt":{"operation":"login","outcome":"confirmed"}},
   "email_published": {"code":"account_storage_error","storage":{"kind":"durability_uncertain"},"recovery":"enter_email_code","attempt":{"operation":"email","outcome":"confirmed"}},
   "registration_published": {"code":"account_storage_error","storage":{"kind":"durability_uncertain"},"effect":"applied","attempt":{"operation":"verify","outcome":"confirmed"}},

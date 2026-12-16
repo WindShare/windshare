@@ -186,8 +186,8 @@ func TestProfileDeliveryRecoveryFollowsMailbox(t *testing.T) {
 	err := s.RequestProfileEmail(ctx, start.Account, delivery.Address)
 	before, _ := s.Snapshot()
 	receipt := ResolveCommandFailure(err, before)
-	if receipt.Recovery != RequestEmailCode || before.PendingEmail != (PendingEmail{}) {
-		t.Fatalf("unsaved email should require resend: %+v", receipt)
+	if receipt.Recovery != UseSessionCode || before.PendingEmail != delivery {
+		t.Fatalf("lost session delivery: %+v", receipt)
 	}
 	store.full = false
 	if err := testService(t, cfg).commitLogin(ctx, initial, "alice", issued); err != nil {
@@ -198,8 +198,8 @@ func TestProfileDeliveryRecoveryFollowsMailbox(t *testing.T) {
 	}
 	after, _ := s.Snapshot()
 	got := receipt.FollowUp(after)
-	if before.Credential == after.Credential || after.PendingEmail != (PendingEmail{}) || got.SelectionChanged || got.Recovery != RequestEmailCode || ResolveCommandFailure(err, after).Recovery != RequestEmailCode {
-		t.Fatalf("same account lost its resend advice: %+v", got)
+	if before.Credential == after.Credential || after.PendingEmail != delivery || got.SelectionChanged || got.Recovery != UseSessionCode || ResolveCommandFailure(err, after).Recovery != UseSessionCode {
+		t.Fatalf("same account lost its session delivery: %+v", got)
 	}
 }
 
@@ -310,8 +310,8 @@ func TestReadbackDistinguishesStoredAndUnsavedDelivery(t *testing.T) {
 					t.Fatalf("stored code was not adopted: %+v code=%q", got, current.registrationCodeID)
 				}
 			case "unsaved", "unsaved over prior":
-				if got.Storage.Kind != StorageWriteFailed || got.Recovery != RequestEmailCode || current.EmailCodePending {
-					t.Fatalf("unsaved delivery must request a new code without reviving prior delivery: %+v pending=%v", got, current.EmailCodePending)
+				if got.Storage.Kind != StorageWriteFailed || got.Recovery != UseSessionCode || current.registrationCodeID != challenge.ID {
+					t.Fatalf("lost the latest session delivery: %+v pending=%v", got, current.EmailCodePending)
 				}
 			default:
 				if got.Code != FailureSetupChanged || got.Recovery != "" || current.EmailCodePending {

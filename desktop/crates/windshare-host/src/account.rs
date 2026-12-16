@@ -295,6 +295,7 @@ pub enum AccountRecovery {
     RetryRevocation,
     CheckRegistration,
     CheckDelivery,
+    UseSessionCode,
     EnterEmailCode,
     RequestEmailCode,
     RestartRegistration,
@@ -372,7 +373,7 @@ impl AccountFailure {
                 ))
     }
 
-    pub const fn delivered_code(&self) -> bool {
+    pub const fn offers_code_entry(&self) -> bool {
         !self.issue.selection_changed
             && matches!(
                 self.attempt,
@@ -380,7 +381,10 @@ impl AccountFailure {
                     AccountAction::Email | AccountAction::RequestProfileEmail
                 ))
             )
-            && matches!(self.recovery, Some(AccountRecovery::EnterEmailCode))
+            && matches!(
+                self.recovery,
+                Some(AccountRecovery::EnterEmailCode | AccountRecovery::UseSessionCode)
+            )
     }
 
     pub const fn offers_login(&self) -> bool {

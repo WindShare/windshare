@@ -23,6 +23,31 @@ func TestEmailLifecycle(t *testing.T) {
 	}
 }
 
+func TestDeliveryOrderingAndPublication(t *testing.T) {
+	sent := Descriptor{Mode: Email, ID: "sent", DeliveryRevision: 2}
+	local := sent.DeliveryKey(0)
+	retired := sent.DeliveryKey(2)
+	if retired.HasDelivery() || !retired.Supersedes(local) {
+		t.Fatal("retirement must take precedence over its delivery")
+	}
+	for _, tc := range []struct {
+		stored     DeliveryKey
+		supersedes bool
+		retain     bool
+	}{
+		{Descriptor{Mode: Email, ID: "prior", DeliveryRevision: 1}.DeliveryKey(0), true, true},
+		{local, false, false},
+		// A different ID cannot prove publication or establish a later send.
+		{Descriptor{Mode: Email, ID: "other", DeliveryRevision: 2}.DeliveryKey(0), false, true},
+		{retired, false, false},
+		{Descriptor{Mode: Email, ID: "next", DeliveryRevision: 3}.DeliveryKey(0), false, false},
+	} {
+		if local.Supersedes(tc.stored) != tc.supersedes || local.RetainOver(tc.stored) != tc.retain {
+			t.Errorf("wrong delivery order for %+v", tc)
+		}
+	}
+}
+
 func TestDeliveryCannotAlsoBeWork(t *testing.T) {
 	work := Descriptor{Mode: Work, ID: "work", Bits: 4}
 	if !work.ValidWork() || work.IsDelivery() {

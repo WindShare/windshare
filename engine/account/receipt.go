@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/engine/account/internal/challenge"
 )
 
 // Operation identifies the work that produced a receipt. The trace keeps the
@@ -138,7 +139,7 @@ type commandOwner struct {
 	device   selectionKey
 	setup    registrationKey
 	loginID  string
-	delivery deliveryKey
+	delivery challenge.DeliveryKey
 }
 
 func (owner commandOwner) matches(s Snapshot) bool {

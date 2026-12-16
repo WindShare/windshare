@@ -52,10 +52,10 @@ func TestProfileDeliverySurvivesDeviceChange(t *testing.T) {
 				s := testService(t, cfg)
 				before, _ := s.Snapshot()
 				var err error
-				want, retired := PendingEmail{}, latest.Challenge.DeliveryRevision
+				want, retired := latest, uint64(0)
 				if change == "retirement" {
 					err = s.ConfirmProfileEmail(ctx, before.Account, initial.PendingEmail.Challenge.ID, "expired")
-					retired = initial.PendingEmail.Challenge.DeliveryRevision
+					want, retired = PendingEmail{}, initial.PendingEmail.Challenge.DeliveryRevision
 				} else {
 					err = s.RequestProfileEmail(ctx, before.Account, latest.Address)
 				}
@@ -215,5 +215,29 @@ func TestProfileConfirmationRacesLogin(t *testing.T) {
 				t.Fatal("confirmation displaced the new device, a later profile or delivery, or left the submitted code active")
 			}
 		})
+	}
+}
+
+func TestProfileCheckpointCannotAuthorizeAnOldDevice(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	ctx := t.Context()
+	initial := previousDevice(issued)
+	cfg.Store = &MemoryStore{record: initial}
+	s := testService(t, cfg)
+	pending := profileDelivery(cfg, "in-memory", 2)
+	s.retainVerification(ctx, initial, verification{pending: pending})
+	// Another process changes the device between the initial read and
+	// checkpoint. The delivery is account-wide, the request is device-bound.
+	if err := testService(t, cfg).commitLogin(ctx, initial, "alice", issued); err != nil {
+		t.Fatal(err)
+	}
+	initial.PendingEmail = pending
+	if err := s.prepareDelivery(ctx, initial, verifyDelivery); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("stale submission: %v", err)
+	}
+	after, _ := s.Snapshot()
+	saved, err := cfg.Store.Load(ctx)
+	if err != nil || saved.Credential == nil || saved.Credential.ID != issued.Credential || saved.PendingEmail != pending || after.PendingEmail != pending {
+		t.Fatal("checkpoint lost the active delivery or replaced the selected device")
 	}
 }

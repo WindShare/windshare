@@ -86,11 +86,11 @@ impl AccountDialog {
         {
             self.page = AccountScreen::Registration;
             self.clear_secrets(cx);
-        } else if receipt.delivered_code()
+        } else if receipt.offers_code_entry()
             && let AccountScreen::Email(purpose, step) = &mut self.page
         {
-            // A durability warning still leaves a usable delivery. Keep the
-            // warning visible without making another send the default action.
+            // Both a session-only code and a published code with a durability
+            // warning can be used without spending another delivery.
             *step = purpose.step(view);
         }
         self.feedback = Some(Err(AccountFormError::Command { id, receipt }));

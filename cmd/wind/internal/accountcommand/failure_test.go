@@ -479,4 +479,13 @@ func TestUnsavedEmailDeliveryRequestsANewCode(t *testing.T) {
 	if !strings.Contains(got, "sent the verification email") || !strings.Contains(got, "disk space") || !strings.Contains(got, "wind account email") || strings.Contains(got, "wind account verify") {
 		t.Fatalf("unsaved delivery message: %s", got)
 	}
+
+	// A later invocation can see only the setup, even after storage recovers.
+	noSubmission := func(*http.Request) (*http.Response, error) {
+		t.Fatal("a new invocation submitted the previous command's code")
+		return nil, nil
+	}
+	if retry := runAccount(t, store.Store, noSubmission, "verify", "123456"); !strings.Contains(retry, "wind account email") {
+		t.Fatalf("missing resend guidance in the next invocation: %s", retry)
+	}
 }

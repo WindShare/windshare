@@ -165,6 +165,7 @@ const fn recovery_text(action: Recovery) -> Text {
         Recovery::RetryRevocation => Text::AccountRetryRevocation,
         Recovery::CheckRegistration => Text::AccountCheckRegistration,
         Recovery::CheckDelivery => Text::AccountCheckDelivery,
+        Recovery::UseSessionCode => Text::AccountSessionCode,
         Recovery::EnterEmailCode => Text::AccountCheckInbox,
         Recovery::RequestEmailCode => Text::AccountRequestAnother,
         Recovery::RestartRegistration => Text::AccountRestartRegistration,

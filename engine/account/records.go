@@ -91,13 +91,14 @@ func (service *Service) publishSelection(ctx context.Context, record Record, wai
 	defer service.mu.Unlock()
 	record = service.withDenialLocked(record)
 	effective, retained := service.withVerificationLocked(record)
-	changed := service.selection == SelectionUnknown || !reflect.DeepEqual(service.record, effective)
 	if service.config.Diagnostics.Enabled() {
 		service.emitVerificationMergeLocked(ctx, record, effective, retained)
 	}
-	// A matching durable write can settle an in-memory retirement without
-	// changing any visible fields.
-	if changed || service.workflow.verification != nil && !retained {
+	// Publishing the same delivery changes the receipt's recovery advice
+	// even if the form itself has not changed.
+	changed := service.selection == SelectionUnknown || !reflect.DeepEqual(service.record, effective) ||
+		service.workflow.verification != nil && !retained
+	if changed {
 		service.adoptLocked(record)
 	}
 	for share := range waiting {

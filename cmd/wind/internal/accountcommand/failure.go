@@ -133,6 +133,7 @@ var recoveryMessages = map[account.RecoveryAction]string{
 	account.CheckDevice:         "Run " + command.Name + " account refresh to check this device's access.",
 	account.RetryRevocation:     "Run " + command.Name + " account revoke <credential> again with the same credential ID. You do not need access to the other device.",
 	account.CheckDelivery:       "If you cannot use the code, request another with " + command.Name + " account email <address>.",
+	account.UseSessionCode:      "After fixing storage, request a new code with " + command.Name + " account email <address>.",
 	account.EnterEmailCode:      "Enter the code with " + command.Name + " account verify <code>.",
 	account.RequestEmailCode:    requestCode,
 	account.CheckRegistration:   "Run " + command.Name + " account resume to check whether registration is complete.",
