@@ -9,12 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://ws.ourworld.top">Website</a> ·
-  <a href="https://github.com/WindShare/windshare/releases">Releases</a> ·
-  <a href="docs/installation.md">Install</a> ·
-  <a href="#self-hosting">Self-Host</a> ·
-  <a href="docs/cli.md">CLI</a> ·
-  <a href="docs/protocol.md">Protocol</a> ·
+  <a href="https://windshare.cc">windshare.cc</a> ·
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 

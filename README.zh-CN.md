@@ -9,12 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://ws.ourworld.top">官网</a> ·
-  <a href="https://github.com/WindShare/windshare/releases">下载</a> ·
-  <a href="docs/installation.md">安装</a> ·
-  <a href="#自托管">自托管</a> ·
-  <a href="docs/cli.md">命令行</a> ·
-  <a href="docs/protocol.md">协议</a> ·
+  <a href="https://windshare.cc">windshare.cc</a> ·
   <a href="README.md">English</a>
 </p>
 
