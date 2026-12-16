@@ -15,7 +15,7 @@
 
 ---
 
-[WindShare](https://windshare.cc) lets you share local files and folders straight from your device. Select what you want to share, send the link, and let anyone browse, preview, and download in their browser, without waiting for cloud uploads or a full directory scan.
+WindShare lets you share local files and folders straight from your device. Select what you want to share, send the link, and let anyone browse, preview, and download in their browser, without waiting for cloud uploads or a full directory scan.
 
 <p align="center">
   <img src="docs/assets/one-click-share.svg" alt="Drag to select files and folders, then right-click and choose Share with WindShare. One link opens the entire selection in a browser." width="100%" />
