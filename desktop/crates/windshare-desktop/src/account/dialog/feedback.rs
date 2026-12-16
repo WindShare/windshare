@@ -2,10 +2,10 @@ use super::{
     AccountDialog, AccountFormError, AccountScreen, EmailPurpose, EmailStep, ProfileReview,
     RegistrationIntent,
 };
-use gpui::{App, Context};
+use gpui::Context;
 use windshare_host::{
-    AccountAction, AccountAttempt, AccountFailure, AccountRecovery, AccountStorageFailure,
-    AccountView, EmailCodeDelivery, Model,
+    AccountAction, AccountFailure, AccountRecovery, AccountStorageFailure, AccountView,
+    EmailCodeDelivery, Model,
 };
 
 impl AccountScreen<String> {
@@ -59,8 +59,7 @@ impl AccountDialog {
                 {
                     self.page = AccountScreen::PendingLogin;
                     self.clear_secrets(cx);
-                } else if resolving_write && let Some(page) = self.delivery_page(receipt, view, cx)
-                {
+                } else if resolving_write && let Some(page) = Self::delivery_page(receipt, view) {
                     self.page = page;
                 }
             }
@@ -68,12 +67,11 @@ impl AccountDialog {
     }
 
     fn delivery_page(
-        &self,
         receipt: &AccountFailure,
         view: &AccountView,
-        cx: &App,
     ) -> Option<AccountScreen<String>> {
-        let purpose = match receipt.code_entry_action()? {
+        let action = receipt.email_continuation()?;
+        let purpose = match action {
             AccountAction::Email | AccountAction::Verify
                 if RegistrationIntent::needs_email(view) =>
             {
@@ -82,29 +80,18 @@ impl AccountDialog {
             AccountAction::RequestProfileEmail | AccountAction::ConfirmProfileEmail
                 if view.can_edit_profile() =>
             {
-                let account = view.status.selected()?;
-                let pending = view.status.pending_email.as_ref()?;
-                // An interrupted change of address must leave the draft editable.
-                // The existing code belongs to the previous mailbox.
-                let draft = self.email.read(cx).value().trim();
-                if matches!(
-                    receipt.attempt,
-                    Some(AccountAttempt::NotSubmitted(
-                        AccountAction::RequestProfileEmail
-                    ))
-                ) && !draft.is_empty()
-                    && !draft.eq_ignore_ascii_case(&pending.address)
-                {
-                    return Some(AccountScreen::Email(
-                        EmailPurpose::Profile(account.account.clone()),
-                        EmailStep::Address,
-                    ));
-                }
-                EmailPurpose::Profile(account.account.clone())
+                EmailPurpose::Profile(view.status.selected()?.account.clone())
             }
             _ => return None,
         };
-        Some(purpose.entry(view))
+        if matches!(
+            action,
+            AccountAction::Email | AccountAction::RequestProfileEmail
+        ) {
+            Some(AccountScreen::Email(purpose, EmailStep::Address))
+        } else {
+            Some(purpose.entry(view))
+        }
     }
 
     pub(super) fn show_failure(
@@ -136,7 +123,7 @@ impl AccountDialog {
             self.page = AccountScreen::Registration;
             self.clear_secrets(cx);
         } else if matches!(self.page, AccountScreen::Email(..))
-            && let Some(page) = self.delivery_page(&receipt, view, cx)
+            && let Some(page) = Self::delivery_page(&receipt, view)
         {
             self.page = page;
         }

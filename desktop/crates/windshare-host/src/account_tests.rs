@@ -475,20 +475,20 @@ fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target
 fn published_deliveries_and_registrations_keep_their_confirmed_effects() {
     use super::{AccountAction, AccountAttempt, AccountRecovery};
     let receipts = engine_receipts();
-    for name in ["email_delivery", "email_published", "email_checkpoint"] {
+    for name in ["email_delivery", "email_published"] {
         let mut sent = receipts[name].clone();
-        assert_eq!(sent.code_entry_action(), Some(AccountAction::Email));
+        assert_eq!(sent.email_continuation(), Some(AccountAction::Verify));
         sent.attempt = Some(AccountAttempt::Confirmed(
             AccountAction::RequestProfileEmail,
         ));
         assert_eq!(
-            sent.code_entry_action(),
-            Some(AccountAction::RequestProfileEmail)
+            sent.email_continuation(),
+            Some(AccountAction::ConfirmProfileEmail)
         );
         sent.recovery = Some(AccountRecovery::RequestEmailCode);
-        assert_eq!(sent.code_entry_action(), None);
+        assert_eq!(sent.email_continuation(), None);
     }
-    assert_eq!(receipts["mistyped_code"].code_entry_action(), None);
+    assert_eq!(receipts["mistyped_code"].email_continuation(), None);
     let mut active: super::AccountStatus = serde_json::from_value(serde_json::json!({
         "selection": "selected", "state": "ready", "account": "alice", "credential": "device",
         "active": true, "allowance": "available", "remaining_bytes": 42, "remaining_priority_seconds": 1
@@ -508,17 +508,37 @@ fn published_deliveries_and_registrations_keep_their_confirmed_effects() {
 }
 
 #[test]
-fn concurrent_delivery_can_be_used_without_claiming_a_new_send() {
-    use super::{
-        AccountAction, AccountAttempt, AccountFailure, AccountFailureCode, AccountRecovery,
-    };
-    for action in [AccountAction::Email, AccountAction::RequestProfileEmail] {
-        let mut stopped = AccountFailure::new(AccountFailureCode::AccountSetupChanged);
-        stopped.attempt = Some(AccountAttempt::NotSubmitted(action));
-        stopped.recovery = Some(AccountRecovery::EnterEmailCode);
-        assert_eq!(stopped.code_entry_action(), Some(action));
+fn stopped_email_requests_keep_their_intent_across_readback_and_expiry() {
+    use super::AccountAction::{ConfirmProfileEmail, Email, RequestProfileEmail, Verify};
+    use super::AccountAttempt::NotSubmitted;
+    use super::AccountRecovery::{CheckAccount, EnterEmailCode, RequestEmailCode, UseSessionCode};
+
+    let receipts = engine_receipts();
+    let checkpoint = &receipts["email_checkpoint"];
+    assert_eq!(checkpoint.attempt, Some(NotSubmitted(Email)));
+    for (request, verify) in [(Email, Verify), (RequestProfileEmail, ConfirmProfileEmail)] {
+        let mut stopped = checkpoint.clone();
+        stopped.attempt = Some(NotSubmitted(request));
+        for advice in [
+            CheckAccount,
+            UseSessionCode,
+            EnterEmailCode,
+            RequestEmailCode,
+        ] {
+            stopped.recovery = Some(advice);
+            assert_eq!(
+                stopped.email_continuation(),
+                (advice != CheckAccount).then_some(request)
+            );
+            let mut verification = stopped.clone();
+            verification.attempt = Some(NotSubmitted(verify));
+            assert_eq!(
+                verification.email_continuation(),
+                matches!(advice, UseSessionCode | EnterEmailCode).then_some(verify)
+            );
+        }
         stopped.issue.selection_changed = true;
-        assert_eq!(stopped.code_entry_action(), None);
+        assert_eq!(stopped.email_continuation(), None);
     }
 }
 
@@ -544,8 +564,8 @@ fn live_feedback_is_scoped_to_the_completed_request() {
     assert_eq!(view.command_feedback("delivery", delivered), Some(&expired));
     assert!(view.command_feedback("other", delivered).is_none());
     assert_eq!(
-        delivered.code_entry_action(),
-        Some(super::AccountAction::Email)
+        delivered.email_continuation(),
+        Some(super::AccountAction::Verify)
     );
     let incorrect = &receipts["mistyped_code"];
     let retired = &receipts["superseded_code"];

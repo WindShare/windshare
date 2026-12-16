@@ -94,11 +94,8 @@ func (service *Service) publishSelection(ctx context.Context, record Record, wai
 	if service.config.Diagnostics.Enabled() {
 		service.emitVerificationMergeLocked(ctx, record, effective, retained)
 	}
-	// Both a checkpoint and a file rollback can change recovery advice
-	// without changing a single field on the visible form.
 	changed := service.selection == SelectionUnknown || !reflect.DeepEqual(service.record, effective) ||
-		service.workflow.publishedDelivery != verificationOf(record).deliveryKey() ||
-		service.workflow.verification != nil && !retained
+		service.workflow.verification.changed(record, retained)
 	if changed {
 		service.adoptLocked(record)
 	}

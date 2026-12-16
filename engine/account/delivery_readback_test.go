@@ -53,6 +53,8 @@ func TestCheckpointReadbackDoesNotClaimSubmission(t *testing.T) {
 			t.Run(string(op)+"/"+tc.name, func(t *testing.T) {
 				cfg, issued := accountFixture(t)
 				ctx := t.Context()
+				now := cfg.Now()
+				cfg.Now = func() time.Time { return now }
 				base := deliveryOwner(cfg, issued, op)
 				store := publicationFixture(t, base)
 				store.failReadback(tc.installed)
@@ -83,6 +85,14 @@ func TestCheckpointReadbackDoesNotClaimSubmission(t *testing.T) {
 					got.Storage.Kind != tc.storage || got.Recovery != tc.recovery ||
 					current.deliveryID(op) != mail.Challenge.ID || store.writes != 1 {
 					t.Fatalf("checkpoint readback: %+v, writes=%d", got, store.writes)
+				}
+
+				now = time.Unix(int64(mail.Challenge.ExpiresAt), 0)
+				expired, _ := s.Snapshot()
+				late := got.FollowUp(expired)
+				if late != ResolveCommandFailure(err, expired) || late.Attempt != initial.Attempt ||
+					late.Storage != got.Storage || late.Recovery != RequestEmailCode || late.Feedback == FeedbackRetired {
+					t.Fatalf("expiry changed the checkpoint outcome: %+v", late)
 				}
 			})
 		}
@@ -135,6 +145,53 @@ func TestRestoredFileRequiresAnotherCheckpoint(t *testing.T) {
 			published := replace(latest, storedDelivery)
 			if got.FollowUp(published).Recovery != EnterEmailCode {
 				t.Fatal("same delivery still requires session recovery after publication")
+			}
+		})
+	}
+}
+
+func TestRegistrationDeliveryAfterFileRestore(t *testing.T) {
+	config, issued := accountFixture(t)
+	base := deliveryOwner(config, issued, CommandEmail)
+	mail := profileDelivery(config, "current", 2)
+	saved := deliveredMail(CommandEmail, mail).apply(base)
+	prompt := &Proof{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: mail.Challenge.ExpiresAt}}
+	for _, tc := range []struct {
+		name  string
+		prior verification
+	}{
+		{"setup", verification{}},
+		{"email prompt", verification{proof: prompt}},
+		{"older retirement", verification{proof: prompt, retired: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			cfg := config
+			prior := tc.prior.apply(base)
+			store := &MemoryStore{record: saved}
+			cfg.Store = store
+			calls := 0
+			cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				checkpoint, err := store.Load(req.Context())
+				if err != nil || req.URL.Path != "/v1/accounts" || checkpoint.registrationChallenge() != mail.Challenge {
+					t.Fatalf("verification did not checkpoint the original delivery: %v", err)
+				}
+				return accountReply(t, http.StatusOK, issued), nil
+			})
+			s := testService(t, cfg)
+			if _, err := store.Update(ctx, func(Record) (Record, error) { return prior, nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ReloadSelection(ctx); err != nil {
+				t.Fatal(err)
+			}
+			current, _ := s.Snapshot()
+			if current.deliverySource != sessionDelivery || current.registrationCodeID != mail.Challenge.ID || current.Recovery != EnterEmailCode {
+				t.Fatalf("lost live delivery after restore: source=%v recovery=%q", current.deliverySource, current.Recovery)
+			}
+			if err := s.VerifyEmailCodeForDelivery(ctx, mail.Challenge.DeliveryRevision, "answer"); err != nil || calls != 1 {
+				t.Fatalf("verification after restore: %v, requests=%d", err, calls)
 			}
 		})
 	}

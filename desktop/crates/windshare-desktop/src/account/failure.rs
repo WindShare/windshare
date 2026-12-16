@@ -106,21 +106,23 @@ pub(super) fn issue_message(
 ) -> String {
     // A replacement may arrive before submission or while the authority rejects
     // the old code. Only a live delivery lets the editor offer the latest email.
-    let entering_code = matches!(page, AccountPage::Email(_, EmailStep::Code))
-        && matches!(
-            recovery,
-            Some(Recovery::EnterEmailCode | Recovery::UseSessionCode)
-        );
-    let other_mailbox = matches!(
-        page,
-        AccountPage::Email(EmailPurpose::Profile(()), EmailStep::Address)
-    ) && matches!(
+    let code_available = matches!(
         recovery,
         Some(Recovery::EnterEmailCode | Recovery::UseSessionCode)
     );
+    let editing_address = matches!(page, AccountPage::Email(_, EmailStep::Address));
     let primary = match issue.code {
-        Code::AccountSetupChanged if other_mailbox => Text::AccountOtherMailbox,
-        Code::AccountSetupChanged | Code::EmailCodeRejected if entering_code => {
+        Code::AccountSetupChanged if editing_address && code_available => {
+            Text::AccountDeliveryAvailable
+        }
+        Code::AccountSetupChanged
+            if editing_address && recovery == Some(Recovery::RequestEmailCode) =>
+        {
+            Text::EmailCodeRejected
+        }
+        Code::AccountSetupChanged | Code::EmailCodeRejected
+            if code_available && matches!(page, AccountPage::Email(_, EmailStep::Code)) =>
+        {
             Text::AccountDeliveryChanged
         }
         _ => primary_text(issue, page),
@@ -145,16 +147,17 @@ pub(super) fn issue_message(
             message.push(' ');
             message.push_str(locale.text(Text::AccountChanged));
         }
-    } else if other_mailbox {
-        if issue.code != Code::AccountSetupChanged {
-            message.push(' ');
-            message.push_str(locale.text(Text::AccountOtherMailbox));
+    } else if let Some(action) = recovery {
+        // The address editor already offers the existing code as an alternative.
+        // It may belong to a different mailbox than the current draft.
+        if matches!(page, AccountPage::Email(..)) && action == Recovery::EnterEmailCode {
+            return message;
         }
-    } else if !(entering_code && recovery == Some(Recovery::EnterEmailCode))
-        && let Some(action) = recovery
-    {
         message.push(' ');
         match (action, retry_local) {
+            (Recovery::UseSessionCode, _) if editing_address => {
+                message.push_str(locale.text(Text::AccountKeepSessionCode));
+            }
             (Recovery::RetryLater, Some(at)) => {
                 message.push_str(&locale.text(Text::AccountRetryAfter).replace("{time}", at));
             }
@@ -223,9 +226,7 @@ pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
         }
         Some(Attempt::Unconfirmed(Action::Register | Action::Verify)) => Text::RegistrationPending,
         Some(Attempt::Unconfirmed(_)) => Text::AccountChangeUnconfirmed,
-        Some(Attempt::NotSubmitted(Action::Email | Action::RequestProfileEmail))
-            if receipt.code_entry_action().is_some() =>
-        {
+        Some(Attempt::NotSubmitted(Action::Email | Action::RequestProfileEmail)) => {
             Text::AccountEmailNotSent
         }
         Some(Attempt::Confirmed(operation)) => match operation {

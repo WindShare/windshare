@@ -373,25 +373,30 @@ impl AccountFailure {
                 ))
     }
 
-    // Recovery may point at an existing delivery even when a local checkpoint
-    // prevented the requested resend. Only the attempt can claim a new send.
-    pub const fn code_entry_action(&self) -> Option<AccountAction> {
+    // An existing delivery can belong to a different address. Only a confirmed
+    // send advances the user's draft to verification. A stopped request can
+    // still be retried after the older code expires.
+    pub const fn email_continuation(&self) -> Option<AccountAction> {
         use AccountAction::{ConfirmProfileEmail, Email, RequestProfileEmail, Verify};
-        if self.issue.selection_changed
-            || !matches!(
-                self.recovery,
-                Some(AccountRecovery::EnterEmailCode | AccountRecovery::UseSessionCode)
-            )
-        {
+        use AccountAttempt::{Confirmed, NotSubmitted};
+        use AccountRecovery::{EnterEmailCode, RequestEmailCode, UseSessionCode};
+
+        if self.issue.selection_changed {
             return None;
         }
-        match self.attempt {
-            Some(
-                AccountAttempt::Confirmed(action @ (Email | RequestProfileEmail))
-                | AccountAttempt::NotSubmitted(
-                    action @ (Email | RequestProfileEmail | Verify | ConfirmProfileEmail),
-                ),
+        match (self.attempt, self.recovery) {
+            (
+                Some(NotSubmitted(action @ (Email | RequestProfileEmail))),
+                Some(EnterEmailCode | UseSessionCode | RequestEmailCode),
             ) => Some(action),
+            (
+                Some(Confirmed(Email) | NotSubmitted(Verify)),
+                Some(EnterEmailCode | UseSessionCode),
+            ) => Some(Verify),
+            (
+                Some(Confirmed(RequestProfileEmail) | NotSubmitted(ConfirmProfileEmail)),
+                Some(EnterEmailCode | UseSessionCode),
+            ) => Some(ConfirmProfileEmail),
             _ => None,
         }
     }

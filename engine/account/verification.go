@@ -46,11 +46,18 @@ const (
 	storedDelivery
 )
 
-func (workflow *accountWorkflow) deliverySource(key challenge.DeliveryKey) deliverySource {
+// The last adopted store record tells us what a restart would see. Only a
+// failed write also needs the original verification step and command trace.
+type verificationWorkflow struct {
+	published challenge.DeliveryKey
+	retained  *retainedVerification
+}
+
+func (workflow *verificationWorkflow) source(key challenge.DeliveryKey) deliverySource {
 	switch {
 	case !key.HasDelivery():
 		return noDelivery
-	case key == workflow.publishedDelivery:
+	case key == workflow.published:
 		return storedDelivery
 	default:
 		return sessionDelivery
@@ -104,7 +111,7 @@ func (service *Service) scheduleDeliveryExpiryLocked(next Challenge) {
 		defer service.mu.Unlock()
 		if service.ctx.Err() == nil && verificationOf(service.record).challenge() == next {
 			service.deliveryExpiry = nil
-			if service.workflow.verification != nil {
+			if service.workflow.verification.retained != nil {
 				// The ordering barrier still prevents replay of an earlier delivery.
 				service.emitVerificationLocked("expired")
 			}
@@ -131,21 +138,21 @@ func (service *Service) emitVerificationLocked(reason string) {
 		"delivery_revision": diagnostics.Uint(current.revision()),
 		"has_delivery":      diagnostics.Bool(current.challenge().IsDelivery()),
 	}
-	service.workflow.verification.origin.addTo(fields)
+	service.workflow.verification.retained.origin.addTo(fields)
 	service.emitDiagnostic("account_verification_retention_changed", fields)
 }
 
 func (service *Service) releaseVerificationLocked(reason string) {
-	if service.workflow.verification != nil {
+	if service.workflow.verification.retained != nil {
 		service.emitVerificationLocked(reason)
-		service.workflow.verification = nil
+		service.workflow.verification.retained = nil
 	}
 }
 
 // Another writer can persist the very same delivery, replace it, or retire it.
 // Only the first case means the in-memory state was successfully saved.
 func (service *Service) resolveVerificationLocked(record Record) {
-	if service.workflow.verification == nil {
+	if service.workflow.verification.retained == nil {
 		return
 	}
 	current := verificationOf(service.record)
@@ -161,28 +168,50 @@ func (service *Service) resolveVerificationLocked(record Record) {
 	}
 }
 
+// A repeated read can settle a write or expose a rollback even when the
+// effective record is identical. Speculative transaction reads cannot do so.
+func (workflow *verificationWorkflow) changed(stored Record, retained bool) bool {
+	return workflow.published != verificationOf(stored).deliveryKey() || workflow.retained != nil && !retained
+}
+
+func (service *Service) adoptVerificationLocked(stored Record) Record {
+	effective, retained := service.withVerificationLocked(stored)
+	service.workflow.verification.published = verificationOf(stored).deliveryKey()
+	if !retained {
+		service.resolveVerificationLocked(effective)
+	}
+	return effective
+}
+
 func (service *Service) withVerificationLocked(record Record) (Record, bool) {
 	if !service.record.sameVerificationOwner(record) {
 		return record, false
 	}
 	local := verificationOf(service.record)
-	if service.workflow.overrides(local, record) {
+	if service.workflow.verification.overrides(local, record) {
 		return local.apply(record), true
 	}
 	return record, false
 }
 
-// Merge decisions inside a transaction must not settle publication until
-// the record is actually adopted. Pending sends follow the authority's order,
-// while a prompt edit still belongs to the exact step it replaced.
-func (workflow *accountWorkflow) overrides(local verification, record Record) bool {
+func (workflow *verificationWorkflow) overrides(local verification, record Record) bool {
 	key, stored := local.deliveryKey(), verificationOf(record).deliveryKey()
-	if workflow.deliverySource(key) == sessionDelivery {
-		return key.RetainOver(stored)
+	if key.HasDelivery() {
+		// An empty setup or email prompt cannot retire a later delivery. A
+		// switch to work is a separate registration step, unless a confirmed
+		// send still has to be reconciled against its pre-write prompt.
+		if workflow.retained == nil && record.registrationChallenge().Mode == workChallenge {
+			return false
+		}
+		if workflow.source(key) == sessionDelivery {
+			return key.RetainOver(stored)
+		}
+		return key.Supersedes(stored)
 	}
-	// A persisted registration may move from email to a work challenge.
+	// Without a delivery on either side, a prompt edit is scoped to the
+	// exact step it replaced. Profile retirements still follow account order.
 	return (record.Credential != nil || stored.HasDelivery()) && key.Supersedes(stored) ||
-		workflow.verification != nil && local.canReplace(workflow.verification.base, record)
+		workflow.retained != nil && local.canReplace(workflow.retained.base, record)
 }
 
 // Solving a work challenge can change its proof while leaving an earlier
@@ -207,7 +236,7 @@ func (service *Service) emitVerificationMergeLocked(ctx context.Context, stored,
 	}
 	// Reapplying an unsaved delivery to its unchanged base is routine. The
 	// retention event already explains why it is still in memory.
-	if pending := service.workflow.verification; pending != nil {
+	if pending := service.workflow.verification.retained; pending != nil {
 		if fromMemory && pending.base.matches(stored) && local.matches(effective) {
 			return
 		}
@@ -291,11 +320,11 @@ func (service *Service) prepareDelivery(ctx context.Context, record Record, inte
 	key := delivery.deliveryKey()
 	service.mu.Lock()
 	err := record.checkVerification(service.record)
-	if err != nil || service.workflow.deliverySource(key) != sessionDelivery {
+	if err != nil || service.workflow.verification.source(key) != sessionDelivery {
 		service.mu.Unlock()
 		return err
 	}
-	if pending := service.workflow.verification; pending != nil {
+	if pending := service.workflow.verification.retained; pending != nil {
 		ctx = service.withCommandOrigin(ctx, pending.origin.id)
 	}
 	service.mu.Unlock()
@@ -409,7 +438,7 @@ func (service *Service) retainVerificationLocked(ctx context.Context, previous R
 	if !service.record.sameVerificationOwner(previous) || !next.canReplace(base, service.record) {
 		return
 	}
-	pending := service.workflow.verification
+	pending := service.workflow.verification.retained
 	changed := pending == nil || !next.matches(service.record)
 	if changed {
 		if pending != nil {
@@ -417,7 +446,7 @@ func (service *Service) retainVerificationLocked(ctx context.Context, previous R
 			base = pending.base
 			service.releaseVerificationLocked("replaced")
 		}
-		service.workflow.verification = &retainedVerification{base: base, origin: traceOf(ctx)}
+		service.workflow.verification.retained = &retainedVerification{base: base, origin: traceOf(ctx)}
 	}
 	service.replaceRecordLocked(next.apply(service.record))
 	if changed {
