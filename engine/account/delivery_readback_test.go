@@ -39,6 +39,83 @@ func retryDelivery(ctx context.Context, s *Service, op Operation, mail PendingEm
 	}
 }
 
+// A concurrent read can hide the selection before a confirmed send fails
+// to save. The failed read says nothing about the lifetime of the delivery.
+func TestDeliveryAdviceAfterUnreadableSelection(t *testing.T) {
+	for _, op := range []Operation{CommandEmail, CommandRequestProfileEmail} {
+		t.Run(string(op), func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			ctx := t.Context()
+			now := cfg.Now()
+			cfg.Now = func() time.Time { return now }
+			store := &interruptedSelectionStore{}
+			store.record = deliveryOwner(cfg, issued, op)
+			cfg.Store = store
+			sent := profileDelivery(cfg, "sent", 1)
+			var s *Service
+			requests := 0
+			cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+				requests++
+				store.setError(ErrUnreadableState)
+				if s.ReloadSelection(ctx) == nil {
+					t.Fatal("expected a failed read during delivery")
+				}
+				if op == CommandRequestProfileEmail {
+					return accountReply(t, http.StatusOK, sent), nil
+				}
+				return accountReply(t, http.StatusOK, sent.Challenge), nil
+			})
+			s = testService(t, cfg)
+			err := retryDelivery(ctx, s, op, sent)
+			unknown, _ := s.Snapshot()
+			pending := ResolveCommandFailure(err, unknown)
+			if unknown.Selection != SelectionUnknown || pending.Attempt != (Attempt{op, Confirmed}) ||
+				pending.Storage.Kind != StorageReadFailed || pending.Recovery != CheckAccount {
+				t.Fatalf("selection=%s attempt=%+v storage=%s recovery=%s", unknown.Selection, pending.Attempt, pending.Storage.Kind, pending.Recovery)
+			}
+
+			store.setError(nil)
+			check := func(want RecoveryAction) Snapshot {
+				t.Helper()
+				if err := s.ReloadSelection(ctx); err != nil {
+					t.Fatal(err)
+				}
+				current, _ := s.Snapshot()
+				got := pending.FollowUp(current)
+				direct := ResolveCommandFailure(err, current)
+				if got != direct || got.Recovery != want || got.Storage != pending.Storage ||
+					got.Attempt != pending.Attempt || requests != 1 {
+					t.Fatalf("want %q, follow-up=%q direct=%q storage=%s attempt=%+v requests=%d",
+						want, got.Recovery, direct.Recovery, got.Storage.Kind, got.Attempt, requests)
+				}
+				return current
+			}
+			live := check(UseSessionCode)
+			if live.deliveryID(op) != sent.Challenge.ID || pending.FollowUp(live).FollowUp(unknown) != pending {
+				t.Fatal("the original delivery must survive another read interruption")
+			}
+			publish := func(mail PendingEmail) {
+				t.Helper()
+				if _, err := store.Update(ctx, func(r Record) (Record, error) {
+					return deliveredMail(op, mail).apply(r), nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			publish(sent)
+			stored := check(EnterEmailCode)
+			now = time.Unix(int64(sent.Challenge.ExpiresAt), 0)
+			check(RequestEmailCode)
+			publish(profileDelivery(cfg, "replacement", 2))
+			replaced := check("")
+			withdrawn := pending.FollowUp(replaced)
+			if withdrawn.FollowUp(unknown).FollowUp(stored) != withdrawn {
+				t.Fatal("a later read revived a superseded delivery")
+			}
+		})
+	}
+}
+
 func TestCheckpointReadbackDoesNotClaimSubmission(t *testing.T) {
 	for _, op := range []Operation{CommandEmail, CommandVerify, CommandRequestProfileEmail, CommandConfirmProfileEmail} {
 		for _, tc := range []struct {

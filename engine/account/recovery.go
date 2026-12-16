@@ -93,7 +93,9 @@ func ResolveCommandFailure(err error, current Snapshot) CommandFailure {
 }
 
 func (receipt CommandFailure) resolve(current Snapshot) CommandFailure {
-	if receipt.Storage.Kind == StorageCommitUnknown && current.Selection == SelectionUnknown {
+	// An unreadable selection hides even a delivery retained in memory.
+	// It cannot establish that the code expired or that a resend is needed.
+	if current.Selection == SelectionUnknown && (receipt.Storage.Kind == StorageCommitUnknown || receipt.deliveryWrite.HasDelivery()) {
 		receipt.Recovery = CheckAccount
 		return receipt
 	}
@@ -136,7 +138,7 @@ func (receipt CommandFailure) resolve(current Snapshot) CommandFailure {
 			receipt.Recovery = CheckAccount
 		}
 	case receipt.deliveryWrite.HasDelivery():
-		receipt.Recovery = current.deliveryAdvice(receipt.Attempt.Operation)
+		return receipt.reconcileVerification(current)
 	default:
 		receipt.Recovery = commandRecovery(receipt, current)
 	}
@@ -301,7 +303,9 @@ func (receipt CommandFailure) FollowUp(current Snapshot) CommandFailure {
 	if receipt.SelectionChanged || receipt.Feedback == FeedbackRetired {
 		return receipt
 	}
-	if receipt.Storage.Kind == StorageCommitUnknown {
+	// A delivery's availability can change independently of its write result.
+	// Once its advice is withdrawn, the original receipt is historical only.
+	if receipt.Storage.Kind == StorageCommitUnknown || receipt.deliveryWrite.HasDelivery() && receipt.Recovery != "" {
 		return receipt.resolve(current)
 	}
 	if current.Selection == SelectionUnknown {
@@ -396,7 +400,7 @@ func (receipt CommandFailure) reconcileVerification(current Snapshot) CommandFai
 	if !current.acceptsEmailAdvice(op) {
 		return receipt.withdraw()
 	}
-	if receipt.Recovery == EnterEmailCode || receipt.Recovery == UseSessionCode {
+	if receipt.deliveryWrite.HasDelivery() || receipt.Recovery == EnterEmailCode || receipt.Recovery == UseSessionCode {
 		receipt.Recovery = current.deliveryAdvice(op)
 	}
 	return receipt
