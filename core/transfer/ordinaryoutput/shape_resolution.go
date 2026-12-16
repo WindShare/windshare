@@ -104,10 +104,6 @@ func (state *resolver) resolveCatalogPaths(ctx context.Context) (ShapeDecision, 
 		return syntheticShape(fallback)
 	}
 	if resolution.paths.HasMissing() {
-		// Mixed results need a transfer job so matched files can still be published.
-		if resolution.proof.count != 0 {
-			return syntheticShape(ShapeFallbackUnresolvedTarget)
-		}
 		return ShapeDecision{}, &UnmatchedSelectionError{missing: resolution.paths.Finish()}
 	}
 	return resolution.proof.decision()
@@ -124,17 +120,20 @@ func (state *resolver) resolveDirectoryPaths(
 	if depth > state.budget.Depth() {
 		return ShapeFallbackDepthBudget, nil
 	}
-	type match struct {
-		path     string
-		selected bool
-		entry    catalog.Entry
-	}
-	// Committed catalog pages already enforce strictly increasing names.
-	var matches []match
+	// Direct matches determine the output shape before any sibling probe can
+	// fail. Keep the proof provisional until this entire listing is validated.
+	proof := resolution.proof
+	var branches []realDirectoryAnchor
 	listing := pathselection.NewDirectory(state.selection.pathTargets, parentPath)
 	result, fallback, err := state.walkDirectory(ctx, parent, func(entry catalog.Entry) error {
-		if path, selected := listing.Observe(entry); path != "" {
-			matches = append(matches, match{path, selected, entry})
+		path, selected := listing.Observe(entry)
+		if selected {
+			// Transfer discovery still checks explicit descendants of a selected directory.
+			proof.addRegion(entry, path, ancestors)
+		} else if path != "" {
+			if directory, ok := entry.DirectoryID(); ok {
+				branches = append(branches, realDirectoryAnchor{directory: directory, path: path})
+			}
 		}
 		return nil
 	})
@@ -145,26 +144,17 @@ func (state *resolver) resolveDirectoryPaths(
 	if !result.Validated || (parentPath == "" && result.Directory.OmittedCount() != 0) {
 		return ShapeFallbackIncompleteGeneration, nil
 	}
+	resolution.proof = proof
 	resolution.paths.Commit(listing, result.Directory.OmittedCount())
-	if resolution.paths.HasMissing() && resolution.proof.count != 0 {
+	if resolution.paths.HasMissing() && proof.count != 0 {
+		// A transfer can publish the matches even if a remaining branch is unavailable.
 		return ShapeFallbackUnresolvedTarget, nil
 	}
-	for _, child := range matches {
-		if child.selected {
-			// Selecting a directory already covers its subtree. The transfer
-			// still checks any explicitly requested descendants for absence.
-			if resolution.paths.HasMissing() {
-				return ShapeFallbackUnresolvedTarget, nil
-			}
-			resolution.proof.addRegion(child.entry, child.path, ancestors)
-			continue
-		}
-		if directory, ok := child.entry.DirectoryID(); ok {
-			next := appendDirectoryAnchor(ancestors, directory, child.path)
-			fallback, err := state.resolveDirectoryPaths(ctx, directory, child.path, depth+1, next, resolution)
-			if err != nil || fallback != ShapeFallbackNone {
-				return fallback, err
-			}
+	for _, branch := range branches {
+		next := appendDirectoryAnchor(ancestors, branch.directory, branch.path)
+		fallback, err := state.resolveDirectoryPaths(ctx, branch.directory, branch.path, depth+1, next, resolution)
+		if err != nil || fallback != ShapeFallbackNone {
+			return fallback, err
 		}
 	}
 	return ShapeFallbackNone, nil

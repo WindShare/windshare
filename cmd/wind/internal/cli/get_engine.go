@@ -6,7 +6,7 @@ import (
 	"errors"
 	"io"
 	"math"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 
@@ -320,6 +320,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	switch recovery.Reason {
 	case engine.ReceiveRecoverySelectionMissing:
 		if selectionPossiblySkipped {
+			a.writeCompleteLine("If you find a typo, correct --only and run wind get again.")
 			a.writeCompleteLine("If a path is correct, ask the sender to check for a skipped item or parent folder and share again.")
 		} else {
 			a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
@@ -411,13 +412,6 @@ func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, output
 	a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
 }
 
-func skippedItemCount(count uint64) string {
-	if count == 1 {
-		return "1 item"
-	}
-	return strconv.FormatUint(count, 10) + " items"
-}
-
 // maxReportedMissingSelections keeps a long mistyped selection from flooding
 // the terminal; the first lines are enough to show the shared mistake.
 const maxReportedMissingSelections = 20
@@ -434,7 +428,8 @@ func (a *App) reportMissingSelection(missing []transfer.MissingSelection, select
 	}
 	a.writeCompleteLine("Not found in this share:")
 	shown := 0
-	possibleSkip, hiddenSkip := false, false
+	var directories []transfer.DirectoryOmission
+	hiddenSkip := false
 	report := func(path, typed string) {
 		omission, found := absent[path]
 		if !found {
@@ -450,8 +445,12 @@ func (a *App) reportMissingSelection(missing []transfer.MissingSelection, select
 			a.writeCompleteLine("  --only %q", typed)
 			return
 		}
-		a.writeCompleteLine("  --only %q (%s skipped in %q)", typed, skippedItemCount(omission.OmittedChildren), omission.DirectoryPath)
-		possibleSkip = true
+		a.writeCompleteLine("  --only %q (possibly skipped)", typed)
+		// Several paths can point into one skipped directory. Its count belongs
+		// to the listing, so report it once, in first-visible-path order.
+		if !slices.Contains(directories, omission) {
+			directories = append(directories, omission)
+		}
 	}
 	for i, path := range selection.paths {
 		report(path, selection.typed[i])
@@ -466,8 +465,11 @@ func (a *App) reportMissingSelection(missing []transfer.MissingSelection, select
 			a.writeCompleteLine("Some paths not shown may be affected by skipped items.")
 		}
 	}
+	for _, directory := range directories {
+		a.writeCompleteLine("%s", humanoutput.FormatSkippedChildren(directory.DirectoryPath, directory.OmittedChildren))
+	}
 	a.writeCompleteLine("%s and are case-sensitive.", selectionPathHint)
-	return possibleSkip || hiddenSkip
+	return len(directories) != 0 || hiddenSkip
 }
 
 func receiveRecoveryChoices(pause engine.ReceivePause) (string, string) {

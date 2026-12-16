@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/core/transfer"
@@ -10,24 +11,32 @@ import (
 
 func TestMissingSelectionReportsDirectoryEvidenceWithTypedPath(t *testing.T) {
 	retired := engine.ReceiveRetentionNone
-	selection, err := normalizeReceiveSelection([]string{"src/a", "src/linked/photo/", "src/nope"})
+	selection, err := normalizeReceiveSelection([]string{"src/a", "src/linked/photo/", "docs/typo", "src/nope", "other/missing"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	job := finishedMissingSelectionJob(t)
+	src := transfer.DirectoryOmission{DirectoryPath: "src", OmittedChildren: 1}
 	job.MissingSelections = []transfer.MissingSelection{
-		{Path: "src/linked/photo", PossibleOmission: transfer.DirectoryOmission{DirectoryPath: "src", OmittedChildren: 1}},
-		{Path: "src/nope", PossibleOmission: transfer.DirectoryOmission{DirectoryPath: "src", OmittedChildren: 1}},
+		{Path: "docs/typo"},
+		{Path: "other/missing", PossibleOmission: transfer.DirectoryOmission{DirectoryPath: "other", OmittedChildren: 2}},
+		{Path: "src/linked/photo", PossibleOmission: src},
+		{Path: "src/nope", PossibleOmission: src},
 	}
 	code, stderr, _ := reportSettledReceive(t, engine.ReceiveSettlementInput{Result: job}, &retired, selection)
 	if code != ExitUsage {
 		t.Fatalf("exit=%d stderr=%q", code, stderr)
 	}
 	assertContainsAndExcludes(t, stderr, []string{
-		`--only "src/linked/photo/" (1 item skipped in "src")`,
-		`--only "src/nope" (1 item skipped in "src")`,
-		"parent folder",
-	}, []string{"Correct --only", "2 items skipped"})
+		`--only "src/linked/photo/" (possibly skipped)`,
+		`--only "src/nope" (possibly skipped)`,
+		`--only "docs/typo"`,
+		`2 items in "other"`,
+		"wind get", "ask the sender",
+	}, []string{`--only "docs/typo" (possibly skipped)`, `--only "src/a"`})
+	if strings.Count(stderr, `1 item in "src"`) != 1 {
+		t.Fatalf("expected one directory count for both missing paths: %q", stderr)
+	}
 }
 
 func TestMissingSelectionFoldKeepsHiddenEvidence(t *testing.T) {
@@ -50,5 +59,5 @@ func TestMissingSelectionFoldKeepsHiddenEvidence(t *testing.T) {
 	if code != ExitUsage {
 		t.Fatalf("exit=%d stderr=%q", code, stderr)
 	}
-	assertContainsAndExcludes(t, stderr, []string{"2 more omitted", "paths not shown", "skipped items"}, []string{hidden, "marked", "Correct --only"})
+	assertContainsAndExcludes(t, stderr, []string{"2 more omitted", "paths not shown", "skipped items", "wind get", "ask the sender"}, []string{hidden, `in "src"`})
 }

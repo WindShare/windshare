@@ -67,3 +67,34 @@ func TestResolveShapeUnmatchedPathsNameOmittingDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveShapeUsesDirectMatchesBeforeProbingBranches(t *testing.T) {
+	share := shapeID[catalog.ShareInstance](1)
+	root := shapeID[catalog.DirectoryID](2)
+	branch := shapeID[catalog.DirectoryID](3)
+	file := shapeID[catalog.FileID](4)
+	unavailable := errors.New("directory unavailable")
+	for _, name := range []string{"a", "c"} {
+		t.Run(name, func(t *testing.T) {
+			source := newShapeCatalog(t, share, map[catalog.DirectoryID][]catalog.Entry{
+				root: {shapeDirectoryEntry(t, branch, "b"), shapeFileEntry(t, file, name)},
+			})
+			source.openErr[branch] = unavailable
+			targets := []string{"b/child", "missing", name}
+			decision, err := ResolveShape(context.Background(), source,
+				pathSelection(t, share, root, targets), DefaultShapeProbeBudgetV1)
+			if err != nil || decision.Kind() != ShapeSyntheticSelection || decision.FallbackReason() != ShapeFallbackUnresolvedTarget {
+				t.Fatalf("targets=%v decision=%+v err=%v", targets, decision, err)
+			}
+
+			// Without both a hit and a miss, the branch can still change the result.
+			for _, unresolved := range [][]string{{"b/child", "missing"}, {"b/child", name}} {
+				_, err := ResolveShape(context.Background(), source,
+					pathSelection(t, share, root, unresolved), DefaultShapeProbeBudgetV1)
+				if !errors.Is(err, unavailable) {
+					t.Fatalf("targets=%v err=%v", unresolved, err)
+				}
+			}
+		})
+	}
+}
