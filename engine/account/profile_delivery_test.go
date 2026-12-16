@@ -67,7 +67,7 @@ func TestProfileDeliverySurvivesDeviceChange(t *testing.T) {
 				wantReads, wantCalls := 0, 1
 				if action == "reload and refresh" {
 					wantReads, wantCalls = 2, 2
-					if err := testService(t, cfg).commitLogin(ctx, initial, "alice", issued); err != nil {
+					if err := testService(t, cfg).install(ctx, initial, issued, sessionLogin); err != nil {
 						t.Fatal(err)
 					}
 					counted.reads, counted.updates = 0, 0
@@ -85,7 +85,7 @@ func TestProfileDeliverySurvivesDeviceChange(t *testing.T) {
 						issued = otherAccount(t, cfg, issued)
 						want, retired = PendingEmail{}, 0
 					}
-					if err := s.commitLogin(ctx, initial, "alice", issued); err != nil {
+					if err := s.install(ctx, initial, issued, sessionLogin); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -130,7 +130,7 @@ func TestProfileDeliveryRacesLogin(t *testing.T) {
 				if r.URL.Path != "/v1/accounts/profile/email" {
 					t.Fatalf("unexpected request %s", r.URL.Path)
 				}
-				if err := other.commitLogin(ctx, initial, "alice", issued); err != nil {
+				if err := other.install(ctx, initial, issued, sessionLogin); err != nil {
 					t.Fatal(err)
 				}
 				if wantErr == errSetupChanged {
@@ -188,7 +188,7 @@ func TestProfileConfirmationRacesLogin(t *testing.T) {
 				if r.URL.Path != "/v1/accounts/profile/email/verify" {
 					t.Fatalf("unexpected request %s", r.URL.Path)
 				}
-				if err := other.commitLogin(ctx, initial, "alice", issued); err != nil {
+				if err := other.install(ctx, initial, issued, sessionLogin); err != nil {
 					t.Fatal(err)
 				}
 				if mode == "later delivery" {
@@ -228,7 +228,7 @@ func TestProfileCheckpointCannotAuthorizeAnOldDevice(t *testing.T) {
 	s.retainVerification(ctx, initial, verification{pending: pending})
 	// Another process changes the device between the initial read and
 	// checkpoint. The delivery is account-wide, the request is device-bound.
-	if err := testService(t, cfg).commitLogin(ctx, initial, "alice", issued); err != nil {
+	if err := testService(t, cfg).install(ctx, initial, issued, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 	initial.PendingEmail = pending

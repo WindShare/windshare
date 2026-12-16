@@ -5,11 +5,13 @@ use super::{
 };
 use crate::localization::{Text, language};
 use gpui::{App, Context, Div, Entity, Role, Window, prelude::*, px};
+use windshare_host::AccountStatus;
 use windshare_ui::{Button, ButtonStyle, Icon, Input, Theme, Tone, column, row};
 
 pub(super) fn account_feedback_banner(
     feedback: Option<&Result<Text, AccountFormError>>,
     page: AccountPage,
+    status: Option<&AccountStatus>,
     theme: Theme,
     cx: &App,
 ) -> Option<gpui::Stateful<Div>> {
@@ -20,16 +22,12 @@ pub(super) fn account_feedback_banner(
         Err(AccountFormError::AccountChanged) => {
             (locale.text(Text::AccountChanged).to_owned(), Tone::Rose)
         }
-        Err(AccountFormError::LoginExpired) => (
-            locale.text(Text::PendingLoginExpired).to_owned(),
-            Tone::Rose,
-        ),
         Err(AccountFormError::Submission { error, .. }) => (
             super::failure::submission_message(error, locale),
             Tone::Rose,
         ),
         Err(AccountFormError::Command { receipt: error, .. }) => (
-            super::failure::failure_message(error, page, locale),
+            super::failure::failure_message(error, page, status, locale),
             Tone::Rose,
         ),
     };
@@ -53,7 +51,6 @@ impl Render for AccountDialog {
         let mut panel = match self.page() {
             AccountPage::Registration => self.registration_body(theme, cx),
             AccountPage::Overview => self.overview_body(theme, cx),
-            AccountPage::PendingLogin => self.pending_login_body(theme, cx),
             _ => self.editor_body(theme, cx),
         };
         if let Some(view) = self.view(cx)
@@ -67,23 +64,13 @@ impl Render for AccountDialog {
                     .aria_label(value),
             );
         }
+        let status = self.view(cx).map(|view| &view.status);
         if let Some(banner) =
-            account_feedback_banner(self.feedback.as_ref(), self.page(), theme, cx)
+            account_feedback_banner(self.feedback.as_ref(), self.page(), status, theme, cx)
         {
             panel = panel.child(banner);
-            // Keep the rejected attempt editable while naming the different
-            // sign-in that is still available in account settings.
-            if self.page() == AccountPage::Login
-                && let Some(pending) = self
-                    .view(cx)
-                    .and_then(|view| view.status.pending_login.as_ref())
-            {
-                let label = language(cx)
-                    .text(Text::PendingLogin)
-                    .replace("{username}", &pending.username);
-                panel = panel.child(theme.caption(label));
-            }
-            if matches!(&self.feedback, Some(Err(AccountFormError::Command { receipt: error, .. })) if error.offers_login())
+            if self.page() != AccountPage::Login
+                && matches!(&self.feedback, Some(Err(AccountFormError::Command { receipt: error, .. })) if error.offers_login())
             {
                 panel = panel.child(
                     Button::new(
@@ -259,7 +246,7 @@ impl AccountDialog {
                     .child(theme.caption(locale.text(Text::SupportedEmailProviders)));
                 Text::AccountSendCode
             }
-            AccountPage::Overview | AccountPage::PendingLogin | AccountPage::Registration => {
+            AccountPage::Overview | AccountPage::Registration => {
                 return panel;
             }
         };
@@ -344,12 +331,8 @@ impl AccountDialog {
                 Icon::Arrow,
             ),
             AccountPage::Login if view.status.signed_out() => {
-                let entry = AccountEntry::for_selection(view);
-                (
-                    entry.label(view),
-                    Alternative::Open(entry.page()),
-                    Icon::User,
-                )
+                let entry = AccountEntry::for_view(view);
+                (entry.label(), Alternative::Open(entry.page()), Icon::User)
             }
             _ => return None,
         };

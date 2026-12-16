@@ -5,7 +5,6 @@ package account
 type RecoveryAction string
 
 const (
-	FinishLogin         RecoveryAction = "finish_login"
 	SignInAgain         RecoveryAction = "sign_in_again"
 	UseNewPassword      RecoveryAction = "use_new_password"
 	SignInIfConfigured  RecoveryAction = "sign_in_if_configured"
@@ -126,15 +125,6 @@ func (receipt CommandFailure) resolve(current Snapshot) CommandFailure {
 	switch {
 	case receipt.SelectionChanged:
 		receipt.Recovery = CheckAccount
-	case receipt.owner.loginID != "":
-		switch current.PendingLogin.ID {
-		case "":
-			receipt.Recovery = SignInAgain
-		case receipt.owner.loginID:
-			receipt.Recovery = FinishLogin
-		default:
-			receipt.Recovery = CheckAccount
-		}
 	case receipt.sentDelivery():
 		receipt.Recovery = UseSessionCode
 	default:
@@ -210,6 +200,9 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 	case Confirmed:
 		if receipt.Effect == AwaitingSave && (op == CommandVerify || op == CommandRegister || op == CommandResume) {
 			return ResumeRegistration
+		}
+		if op == CommandLogin && receipt.Code == FailureStorage && receipt.Effect != ChangeApplied {
+			return SignInAgain
 		}
 		// A password change keeps the current device credential. A failed
 		// write alone calls for storage repair, not another login.
@@ -332,10 +325,6 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 	}
 	op := receipt.Attempt.Operation
 	switch receipt.Recovery {
-	case FinishLogin:
-		if current.PendingLogin.ID != receipt.owner.loginID {
-			return receipt.withdraw()
-		}
 	case EnterEmailCode, UseSessionCode, RequestEmailCode, CheckDelivery, CheckRegistration, ResumeRegistration:
 		return receipt.reconcileVerification(current)
 	case CheckChange:

@@ -24,73 +24,6 @@ fn account_storage_error_deserializes_and_disables_profile_edits() {
 }
 
 #[test]
-fn only_a_retired_login_past_its_deadline_reports_expiry() {
-    use std::time::{Duration, SystemTime};
-
-    let mut original: crate::AccountView = serde_json::from_value(serde_json::json!({
-        "status": {
-            "active": true, "state": "ready", "allowance": "available",
-            "selection": "selected", "account": "account-a", "credential": "device-a",
-            "remaining_bytes": 42, "remaining_priority_seconds": 1,
-            "pending_login": {
-                "id": "device-b", "username": "alice",
-                "context": "share_ready", "expires_at": 100
-            }
-        }
-    }))
-    .unwrap();
-    let deadline = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
-    let mut current = original.clone();
-    assert!(current.expired_login_since(&original, deadline).is_none());
-    let retired = current.status.pending_login.take().unwrap();
-    assert_eq!(retired.context, crate::LoginContext::ShareReady);
-    assert!(
-        current
-            .expired_login_since(&original, deadline - Duration::from_secs(1))
-            .is_none()
-    );
-    assert_eq!(
-        current.expired_login_since(&original, deadline),
-        Some(&retired)
-    );
-
-    // The engine withdraws the finish action in the same update as expiry.
-    let mut login = engine_receipts().remove("login").unwrap();
-    original.operation = Some(super::AccountOperation {
-        id: "login".into(),
-        outcome: crate::AccountOutcome::Failed {
-            error: login.clone(),
-        },
-    });
-    login.recovery = None;
-    current.operation = Some(super::AccountOperation {
-        id: "login".into(),
-        outcome: crate::AccountOutcome::Failed { error: login },
-    });
-    assert_eq!(
-        current.expired_login_since(&original, deadline),
-        Some(&retired)
-    );
-
-    let super::AccountSelection::Selected(device) = &mut current.status.selection else {
-        panic!("missing selected device")
-    };
-    device.credential = "another-device".into();
-    assert!(current.expired_login_since(&original, deadline).is_none());
-    current
-        .status
-        .selection
-        .clone_from(&original.status.selection);
-    current.operation = Some(super::AccountOperation {
-        id: "cancel".into(),
-        outcome: crate::AccountOutcome::Succeeded {
-            completed: crate::AccountAction::CancelLogin,
-        },
-    });
-    assert!(current.expired_login_since(&original, deadline).is_none());
-}
-
-#[test]
 fn allowance_reset_local_requires_ready_non_stale_allowance() {
     let cases = [
         (
@@ -198,7 +131,6 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
         ("profile_email", Action::ConfirmProfileEmail),
         ("email_delivery", Action::Email),
         ("login", Action::Login),
-        ("complete_login", Action::CompleteLogin),
         ("registration", Action::Register),
     ] {
         let receipt = &receipts[key];
@@ -213,8 +145,7 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
         ("clock", Recovery::UseNewPassword),
         ("email_delivery", Recovery::UseSessionCode),
         ("registration", Recovery::ResumeRegistration),
-        ("login", Recovery::FinishLogin),
-        ("complete_login", Recovery::FinishLogin),
+        ("login", Recovery::SignInAgain),
         ("refusal", Recovery::SignInAgain),
         ("switched", Recovery::CheckAccount),
         ("http", Recovery::RetryLater),
@@ -259,29 +190,30 @@ fn login_publication_separates_activation_from_durability() {
 }
 
 #[test]
-fn pending_and_superseded_actions_preserve_their_recovery_scope() {
+fn unsaved_login_and_superseded_actions_preserve_their_recovery_scope() {
     use super::{
         AccountAction as Action, AccountAttempt as Attempt, AccountFailureCode as Code,
         AccountRecovery as Recovery,
     };
     let receipts = engine_receipts();
-    for name in ["login", "complete_login"] {
-        assert_eq!(
-            receipts[name].effect,
-            Some(super::AccountEffect::AwaitingSave)
-        );
-    }
-    for (name, action) in [
-        ("stale_cancel", Action::CancelLogin),
-        ("stale_profile", Action::RefreshProfile),
-    ] {
-        let receipt = &receipts[name];
-        assert_eq!(receipt.attempt, Some(Attempt::NotSubmitted(action)));
-        assert_eq!(receipt.issue.code, Code::AccountChanged);
-        assert!(receipt.issue.selection_changed);
-        assert_eq!(receipt.recovery, Some(Recovery::CheckAccount));
-        assert_eq!(receipt.effect, None);
-    }
+    let login = &receipts["login"];
+    assert_eq!(login.effect, None);
+    assert_eq!(login.recovery, Some(Recovery::SignInAgain));
+    assert!(!login.offers_login());
+    assert!(!login.ends_edit());
+    assert_eq!(
+        receipts["registration"].effect,
+        Some(super::AccountEffect::AwaitingSave)
+    );
+    let stale_profile = &receipts["stale_profile"];
+    assert_eq!(
+        stale_profile.attempt,
+        Some(Attempt::NotSubmitted(Action::RefreshProfile))
+    );
+    assert_eq!(stale_profile.issue.code, Code::AccountChanged);
+    assert!(stale_profile.issue.selection_changed);
+    assert_eq!(stale_profile.recovery, Some(Recovery::CheckAccount));
+    assert_eq!(stale_profile.effect, None);
 }
 
 #[test]

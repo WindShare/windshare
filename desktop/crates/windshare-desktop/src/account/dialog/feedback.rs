@@ -3,7 +3,7 @@ use super::{
     RegistrationIntent,
 };
 use gpui::Context;
-use windshare_host::{AccountRecovery, AccountView, EmailCodeDelivery, Model};
+use windshare_host::{AccountView, EmailCodeDelivery, Model};
 
 impl AccountScreen<String> {
     pub(super) fn code_delivery(&self, view: &AccountView) -> Option<EmailCodeDelivery> {
@@ -39,7 +39,6 @@ impl AccountDialog {
         previous: &AccountView,
         model: &Model,
         view: &AccountView,
-        cx: &mut Context<Self>,
     ) {
         if self.in_flight_id.is_some() {
             return;
@@ -48,13 +47,6 @@ impl AccountDialog {
             && let Some(Err(AccountFormError::Command { id, .. })) = &self.feedback
         {
             self.feedback = AccountFormError::for_request(model, id).map(Err);
-            if let Some(Err(AccountFormError::Command { receipt, .. })) = &self.feedback
-                && receipt.recovery == Some(AccountRecovery::FinishLogin)
-                && view.status.pending_login.is_some()
-            {
-                self.page = AccountScreen::PendingLogin;
-                self.clear_secrets(cx);
-            }
         }
     }
 
@@ -76,14 +68,7 @@ impl AccountDialog {
         if switched || receipt.ends_edit() {
             self.leave_editor(cx);
         }
-        if receipt.recovery == Some(AccountRecovery::FinishLogin)
-            && view.status.pending_login.is_some()
-        {
-            self.page = AccountScreen::PendingLogin;
-            self.clear_secrets(cx);
-        } else if receipt.offers_registration_lookup()
-            && RegistrationIntent::for_view(view).is_lookup()
-        {
+        if receipt.offers_registration_lookup() && RegistrationIntent::for_view(view).is_lookup() {
             self.page = AccountScreen::Registration;
             self.clear_secrets(cx);
         } else if receipt.delivered_code()

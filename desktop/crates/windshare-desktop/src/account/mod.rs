@@ -11,7 +11,7 @@ mod settings;
 pub use dialog::{
     AccountDialog, AccountDialogEvent, AccountOrigin, AccountSource, PreviewAccountEdit,
 };
-pub use entry::{AccountEntry, ShareAccountEntries};
+pub use entry::AccountEntry;
 pub use notice::account_status_summary;
 
 use crate::localization::Text;
@@ -19,7 +19,7 @@ use registration::RegistrationIntent;
 use review::ProfileField;
 use windshare_host::{
     AccountAction, AccountFailure, AccountRecovery, AccountRequest, AccountState,
-    AccountSubmissionError, AccountView, LoginContext, Model, SelectedDevice,
+    AccountSubmissionError, AccountView, Model, SelectedDevice,
 };
 
 #[cfg(test)]
@@ -34,7 +34,6 @@ pub enum AccountScreen<Target> {
     Overview,
     Registration,
     Login,
-    PendingLogin,
     Credentials(Target),
     Nickname(Target),
     Email(EmailPurpose<Target>, EmailStep),
@@ -46,7 +45,6 @@ impl<Target> AccountScreen<Target> {
             Self::Overview => AccountScreen::Overview,
             Self::Registration => AccountScreen::Registration,
             Self::Login => AccountScreen::Login,
-            Self::PendingLogin => AccountScreen::PendingLogin,
             Self::Credentials(target) => AccountScreen::Credentials(map(target)),
             Self::Nickname(target) => AccountScreen::Nickname(map(target)),
             Self::Email(EmailPurpose::Registration, step) => {
@@ -104,15 +102,6 @@ impl<Target> EmailPurpose<Target> {
     }
 }
 
-const fn login_completion_label(context: LoginContext) -> Text {
-    match context {
-        LoginContext::SelectedOnly | LoginContext::ShareReady => Text::FinishSwitch,
-        LoginContext::SignedOut | LoginContext::SameAccount | LoginContext::SelectionUnknown => {
-            Text::FinishLogin
-        }
-    }
-}
-
 impl AccountPage {
     pub(crate) const fn title(self, view: &AccountView) -> Text {
         if let Some(field) = ProfileField::pending(self, view) {
@@ -124,10 +113,6 @@ impl AccountPage {
         match self {
             Self::Overview | Self::Registration => Text::Account,
             Self::Login => Text::LoginExisting,
-            Self::PendingLogin => match &view.status.pending_login {
-                Some(pending) => login_completion_label(pending.context),
-                None => Text::FinishLogin,
-            },
             Self::Credentials(()) if view.status.username.is_empty() => Text::SetAccountLogin,
             Self::Credentials(()) => Text::EditAccountLogin,
             Self::Nickname(()) if view.status.profile.nickname.is_none() => Text::SetNickname,
@@ -151,10 +136,6 @@ impl AccountPage {
                     AccountAction::Resume
                 )
                 | (Self::Login, AccountAction::Login)
-                | (
-                    Self::PendingLogin,
-                    AccountAction::CompleteLogin | AccountAction::CancelLogin
-                )
                 | (Self::Credentials(()), AccountAction::Password)
                 | (Self::Nickname(()), AccountAction::Nickname)
                 | (
@@ -180,7 +161,6 @@ impl AccountPage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountFormError {
     AccountChanged,
-    LoginExpired,
     Submission {
         action: AccountAction,
         error: AccountSubmissionError,

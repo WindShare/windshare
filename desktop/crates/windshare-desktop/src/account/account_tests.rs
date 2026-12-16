@@ -12,7 +12,6 @@ const UNREACHABLE: AccountFailureCode = AccountFailureCode::AccountServiceUnreac
 fn account_view(account: &str, state: AccountState) -> AccountView {
     AccountView {
         status: AccountStatus {
-            pending_login: None,
             profile_review: windshare_host::PendingProfileReview::default(),
             registration_code_revision: 0,
             active: true,
@@ -467,58 +466,118 @@ fn reopening_registration_modal_drops_background_failure_after_external_login() 
 }
 
 #[test]
-fn share_authorization_preserves_both_offers_and_prioritizes_started_registration() {
-    use AccountEntry::{Email, PendingLogin, Registration};
+fn account_entry_tracks_current_selection_and_registration_step() {
+    use AccountEntry::{Email, Overview, Registration};
     use AccountRecovery::{
         CheckRegistration, EnterEmailCode, RequestEmailCode, ResumeRegistration,
     };
 
     let mut view = account_view("", AccountState::EmailRequired);
-    view.status.pending_login = Some(windshare_host::PendingLogin {
-        id: "login-b".into(),
-        username: "ben".into(),
-        context: LoginContext::SignedOut,
-        expires_at: u64::MAX,
-    });
-    for (recovery, primary, alternative) in [
-        (RequestEmailCode, PendingLogin, Email(EmailStep::Address)),
-        (EnterEmailCode, Email(EmailStep::Code), PendingLogin),
-        (
-            CheckRegistration,
-            Registration(RegistrationIntent::Check),
-            PendingLogin,
-        ),
-        (
-            ResumeRegistration,
-            Registration(RegistrationIntent::Finish),
-            PendingLogin,
-        ),
+    for (recovery, expected) in [
+        (RequestEmailCode, Email(EmailStep::Address)),
+        (EnterEmailCode, Email(EmailStep::Code)),
+        (CheckRegistration, Registration(RegistrationIntent::Check)),
+        (ResumeRegistration, Registration(RegistrationIntent::Finish)),
     ] {
         view.status.recovery = Some(recovery);
-        let entries = ShareAccountEntries::for_view(&view);
-        assert_eq!(entries.primary, primary);
-        assert_eq!(entries.alternative, Some(alternative));
-        assert!(primary.available(&view) && alternative.available(&view));
-        assert_eq!(AccountEntry::for_account(&view), PendingLogin);
+        assert_eq!(AccountEntry::for_view(&view), expected);
+        assert!(expected.available(&view));
     }
     assert!(!Email(EmailStep::Code).available(&view));
 
     view.status.state = AccountState::RegistrationRequired;
     view.status.recovery = None;
-    let entries = ShareAccountEntries::for_view(&view);
-    assert_eq!(entries.primary, PendingLogin);
     assert_eq!(
-        entries.alternative,
-        Some(Registration(RegistrationIntent::Create))
-    );
-
-    view.status.pending_login = None;
-    assert!(!PendingLogin.available(&view));
-    assert_eq!(
-        ShareAccountEntries::for_view(&view).primary,
+        AccountEntry::for_view(&view),
         Registration(RegistrationIntent::Create)
     );
-    assert_eq!(ShareAccountEntries::for_view(&view).alternative, None);
+
+    let signed_in = account_view("acct-1", AccountState::Ready);
+    assert_eq!(AccountEntry::for_view(&signed_in), Overview);
+}
+
+#[test]
+fn unsaved_login_feedback_names_the_remaining_account_until_selection_changes() {
+    use crate::localization::Language;
+    use windshare_host::{AccountAttempt, AccountEffect, AccountSelection, AccountStorageFailure};
+
+    let mut receipt = AccountFailure::new(AccountFailureCode::AccountStorageError);
+    receipt.issue.storage = Some(AccountStorageFailure::DiskFull);
+    receipt.attempt = Some(AccountAttempt::Confirmed(AccountAction::Login));
+    receipt.recovery = Some(AccountRecovery::SignInAgain);
+
+    let mut active = account_view("acct-old", AccountState::Ready);
+    active.status.allowance = Allowance::Available;
+    active.status.username = "alice".into();
+    let active_msg = failure::failure_message(
+        &receipt,
+        AccountPage::Login,
+        Some(&active.status),
+        Language::English,
+    );
+    assert!(active_msg.contains("alice"));
+
+    active.status.username.clear();
+    let uid_msg = failure::failure_message(
+        &receipt,
+        AccountPage::Login,
+        Some(&active.status),
+        Language::English,
+    );
+    assert!(uid_msg.contains("acct-old"));
+
+    let mut denied = account_view("acct-old", AccountState::Denied);
+    denied.status.username = "alice".into();
+    let denied_msg = failure::failure_message(
+        &receipt,
+        AccountPage::Login,
+        Some(&denied.status),
+        Language::English,
+    );
+    assert!(denied_msg.contains("alice"));
+    assert_ne!(denied_msg, active_msg);
+
+    let signed_out = account_view("", AccountState::RegistrationRequired);
+    let signed_out_msg = failure::failure_message(
+        &receipt,
+        AccountPage::Login,
+        Some(&signed_out.status),
+        Language::English,
+    );
+    assert!(!signed_out_msg.contains("alice"));
+
+    let mut unknown = account_view("", AccountState::StorageError);
+    unknown.status.selection = AccountSelection::Unknown;
+    let unknown_msg = failure::failure_message(
+        &receipt,
+        AccountPage::Login,
+        Some(&unknown.status),
+        Language::English,
+    );
+    assert_ne!(unknown_msg, signed_out_msg);
+
+    let mut switched = receipt.clone();
+    switched.issue.selection_changed = true;
+    switched.recovery = Some(AccountRecovery::CheckAccount);
+    let switched_msg = failure::failure_message(
+        &switched,
+        AccountPage::Login,
+        Some(&denied.status),
+        Language::English,
+    );
+    assert!(!switched_msg.contains("alice"));
+
+    let mut applied = receipt;
+    applied.effect = Some(AccountEffect::Applied);
+    applied.issue.storage = Some(AccountStorageFailure::DurabilityUncertain);
+    applied.recovery = None;
+    let applied_msg = failure::failure_message(
+        &applied,
+        AccountPage::Overview,
+        Some(&denied.status),
+        Language::English,
+    );
+    assert!(!applied_msg.contains("alice"));
 }
 
 #[test]
@@ -556,7 +615,7 @@ fn registration_lookup_outlives_feedback_but_not_a_new_delivery() {
         ] {
             view.status.recovery = Some(recovery);
             assert_eq!(
-                AccountEntry::for_selection(view).page::<()>(),
+                AccountEntry::for_view(view).page::<()>(),
                 AccountPage::Registration
             );
             assert!(can_register_account(view, false));
@@ -568,7 +627,7 @@ fn registration_lookup_outlives_feedback_but_not_a_new_delivery() {
         view.status.recovery = Some(AccountRecovery::EnterEmailCode);
         assert!(!can_register_account(view, false));
         assert_eq!(
-            AccountEntry::for_selection(view).page::<()>(),
+            AccountEntry::for_view(view).page::<()>(),
             AccountPage::Email(EmailPurpose::Registration, EmailStep::Code)
         );
         state.track_registration(Some("delivery".into()));

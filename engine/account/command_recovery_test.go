@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"syscall"
@@ -27,7 +26,7 @@ func TestReadbackSettlesOnlyTheOriginalLogin(t *testing.T) {
 			cfg.Store = store
 			s := testService(t, cfg)
 			ctx := t.Context()
-			err := CommandLogin.bindFailure(previous, s.commitLogin(ctx, previous, "ben", b))
+			err := CommandLogin.bindFailure(previous, s.install(ctx, previous, b, sessionLogin))
 			unknown, _ := s.Snapshot()
 			pending := ResolveCommandFailure(err, unknown)
 			if unknown.Selection != SelectionUnknown || pending.Storage.Kind != StorageCommitUnknown || pending.SelectionChanged || pending.Recovery != CheckAccount {
@@ -62,16 +61,16 @@ func TestReadbackSettlesOnlyTheOriginalLogin(t *testing.T) {
 			}
 			switch mode {
 			case "proposed":
-				if got.Effect != ChangeApplied || got.SelectionChanged || got.Recovery != "" || got.Storage.Kind != StorageDurabilityUncertain || current.PendingLogin.ID != "" {
+				if got.Effect != ChangeApplied || got.SelectionChanged || got.Recovery != "" || got.Storage.Kind != StorageDurabilityUncertain {
 					t.Fatalf("missed installed login: %+v", got)
 				}
 			case "other device":
-				if !got.SelectionChanged || got.Effect != "" || got.Recovery != CheckAccount || current.PendingLogin.ID != "" {
+				if !got.SelectionChanged || got.Effect != "" || got.Recovery != CheckAccount {
 					t.Fatalf("inherited another device: %+v", got)
 				}
 			default:
-				if got.SelectionChanged || got.Recovery != FinishLogin || got.Effect != AwaitingSave || current.PendingLogin.Username != "ben" {
-					t.Fatalf("lost pending login: %+v", got)
+				if got.SelectionChanged || got.Recovery != SignInAgain || got.Effect != "" || got.Storage.Kind != StorageWriteFailed {
+					t.Fatalf("unexpected recovery after failed login write: %+v", got)
 				}
 			}
 			wire, mErr := json.Marshal(got)
@@ -82,21 +81,21 @@ func TestReadbackSettlesOnlyTheOriginalLogin(t *testing.T) {
 	}
 }
 
-func TestReplacementLoginRequiresVerifiedSession(t *testing.T) {
+func TestFailedLoginPreservesInstalledDevice(t *testing.T) {
 	base, chris := accountFixture(t)
-	ben := otherAccount(t, base, chris)
 	initial := previousDevice(chris)
 	for _, tc := range []struct {
 		name       string
 		want       RemoteOutcome
+		recovery   RecoveryAction
 		reply      *http.Response
 		requestErr error
 	}{
-		{"unreadable selection", NotSubmitted, nil, nil},
-		{"refused", Rejected, accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentials}), nil},
-		{"lost reply", Unconfirmed, nil, context.DeadlineExceeded},
-		{"invalid session", Unconfirmed, accountReply(t, http.StatusOK, session{}), nil},
-		{"verified", Confirmed, accountReply(t, http.StatusOK, chris), nil},
+		{"unreadable selection", NotSubmitted, "", nil, nil},
+		{"refused", Rejected, "", accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentials}), nil},
+		{"lost reply", Unconfirmed, RetryLater, nil, context.DeadlineExceeded},
+		{"invalid session", Unconfirmed, RetryLater, accountReply(t, http.StatusOK, session{}), nil},
+		{"unsaved session", Confirmed, SignInAgain, accountReply(t, http.StatusOK, chris), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := publicationFixture(t, initial)
@@ -115,9 +114,6 @@ func TestReplacementLoginRequiresVerifiedSession(t *testing.T) {
 			})
 			s := testService(t, cfg)
 			ctx := t.Context()
-			if err := s.commitLogin(ctx, initial, "ben", ben); !errors.Is(err, syscall.ENOSPC) {
-				t.Fatal(err)
-			}
 			before, _ := s.Snapshot()
 			if tc.want == NotSubmitted {
 				store.readErr = ErrUnreadableState
@@ -132,43 +128,15 @@ func TestReplacementLoginRequiresVerifiedSession(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else if requests != 1 {
-				t.Fatalf("replacement login made %d requests, want 1", requests)
+				t.Fatalf("login made %d requests, want 1", requests)
 			}
 			after, _ := s.Snapshot()
 			if after.selectionKey() != before.selectionKey() {
-				t.Fatal("failed write changed the installed device")
+				t.Fatal("failed login changed the installed device")
 			}
-			want := ben
-			recovery := ResolveCommandFailure(err, after).Recovery
-			if tc.want == Confirmed {
-				want = chris
-				if after.PendingLogin.Username != "chris" || after.PendingLogin.ID == before.PendingLogin.ID || recovery != FinishLogin {
-					t.Fatal("verified replacement lost")
-				}
-				if err := s.CompleteLogin(ctx, before.PendingLogin.ID); !errors.Is(err, ErrSuperseded) {
-					t.Fatal("obsolete switch was accepted")
-				}
-			} else if after.PendingLogin != before.PendingLogin || recovery == FinishLogin {
-				t.Fatal("failed attempt replaced or claimed the prior login")
+			if got := ResolveCommandFailure(err, after); got.Recovery != tc.recovery || got.Effect != "" {
+				t.Fatalf("recovery=%q effect=%q, want recovery=%q", got.Recovery, got.Effect, tc.recovery)
 			}
-
-			// A visible pending login is useful only if the original issuance can
-			// still be committed locally after storage recovers.
-			store.publish = statefile.Publish
-			if err := s.CompleteLogin(ctx, after.PendingLogin.ID); err != nil {
-				t.Fatal(err)
-			}
-			saved, err := store.Load(ctx)
-			current, _ := s.Snapshot()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !saved.sameDevice(cachedRecord(want)) || current.selectionKey() != saved.selectionKey() || current.PendingLogin.ID != "" {
-				t.Fatal("completed login did not persist and activate the expected device")
-			}
-			share := s.NewShareAuthorization(ctx)
-			defer share.Close()
-			requireBearer(t, &Source{share: share, address: "primary"}, want.Ticket)
 		})
 	}
 }
@@ -190,7 +158,7 @@ func TestProfileDeliveryRecoveryFollowsMailbox(t *testing.T) {
 		t.Fatal("missing retained email")
 	}
 	store.full = false
-	if err := testService(t, cfg).commitLogin(ctx, initial, "alice", issued); err != nil {
+	if err := testService(t, cfg).install(ctx, initial, issued, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ReloadSelection(ctx); err != nil {

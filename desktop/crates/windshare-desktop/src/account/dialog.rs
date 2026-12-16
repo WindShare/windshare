@@ -1,5 +1,4 @@
 mod feedback;
-mod login;
 
 use super::{
     AccountEntry, AccountFormError, AccountPage, AccountScreen, EmailPurpose, EmailStep,
@@ -230,7 +229,7 @@ impl AccountDialog {
             AccountScreen::Nickname(_) => &self.nickname,
             AccountScreen::Email(_, EmailStep::Code) => &self.code,
             AccountScreen::Email(_, EmailStep::Address) => &self.email,
-            AccountScreen::Overview | AccountScreen::Registration | AccountScreen::PendingLogin => {
+            AccountScreen::Overview | AccountScreen::Registration => {
                 return None;
             }
         };
@@ -253,7 +252,7 @@ impl AccountDialog {
             return view.can_edit_profile() && self.page.target().is_some();
         }
         match self.page() {
-            AccountPage::Overview | AccountPage::PendingLogin => false,
+            AccountPage::Overview => false,
             AccountPage::Registration => self.can_register(cx),
             AccountPage::Login | AccountPage::Credentials(()) => {
                 !self.username.read(cx).value().trim().is_empty()
@@ -412,7 +411,7 @@ impl AccountDialog {
             return self.review.command(self.page.target()?);
         }
         match &self.page {
-            AccountScreen::Overview | AccountScreen::PendingLogin => None,
+            AccountScreen::Overview => None,
             AccountScreen::Registration => {
                 Some(RegistrationIntent::for_view(self.view(cx)?).command())
             }
@@ -522,7 +521,7 @@ impl AccountDialog {
         let mut completed_toast = None;
         let switched = self.target_changed(view);
         if let Some(previous) = &previous_model.account {
-            self.reconcile_feedback(previous, model, view, cx);
+            self.reconcile_feedback(previous, model, view);
         }
         let tracked = self.in_flight_id.as_deref();
         match &model.account_request {
@@ -553,13 +552,6 @@ impl AccountDialog {
             }
             AccountRequest::Succeeded { id, completed } if tracked == Some(id.as_str()) => {
                 self.in_flight_id = None;
-                if previous_page == AccountPage::PendingLogin {
-                    let switched = matches!(completed, AccountAction::CompleteLogin);
-                    cx.emit(AccountDialogEvent::Completed(
-                        switched.then_some(Text::AccountSignedIn),
-                    ));
-                    return;
-                }
                 if !self.review.checked() {
                     completed_toast = self.completed(*completed, view, cx);
                 }
@@ -568,10 +560,8 @@ impl AccountDialog {
         }
         // The account snapshot can arrive before its command receipt. Keep the
         // submitting page until we know which action actually completed.
-        if self.in_flight_id.is_none()
-            && (!view.status.unknown() || self.page() == AccountPage::PendingLogin)
-        {
-            self.reconcile_page(previous_model.account.as_ref(), view, cx);
+        if self.in_flight_id.is_none() && !view.status.unknown() {
+            self.reconcile_page(view, cx);
         }
         if !view.status.unknown() {
             self.reconcile_delivery(view, cx);
@@ -611,17 +601,9 @@ impl AccountDialog {
         (self.page() != previous_page).then_some(AccountDialogEvent::PageChanged)
     }
 
-    fn reconcile_page(
-        &mut self,
-        previous: Option<&AccountView>,
-        view: &AccountView,
-        cx: &mut Context<Self>,
-    ) {
+    fn reconcile_page(&mut self, view: &AccountView, cx: &mut Context<Self>) {
         let checking_registration = RegistrationIntent::for_view(view).is_lookup();
         match &mut self.page {
-            AccountScreen::PendingLogin if view.status.pending_login.is_none() => {
-                self.reconcile_login(previous, view, cx);
-            }
             AccountScreen::Registration | AccountScreen::Email(EmailPurpose::Registration, _)
                 if view.status.selected().is_some() =>
             {
@@ -642,7 +624,7 @@ impl AccountDialog {
             AccountScreen::Email(EmailPurpose::Registration, _)
                 if !RegistrationIntent::needs_email(view) =>
             {
-                self.page = AccountEntry::for_selection(view).page();
+                self.page = AccountEntry::for_view(view).page();
                 self.clear_secrets(cx);
             }
             AccountScreen::Nickname(_) | AccountScreen::Email(EmailPurpose::Profile(_), _)
@@ -702,7 +684,7 @@ impl AccountDialog {
             AccountScreen::Email(EmailPurpose::Profile(_), EmailStep::Code) => {
                 Text::ProfileEmailSaved
             }
-            AccountScreen::Overview | AccountScreen::PendingLogin => return None,
+            AccountScreen::Overview => return None,
         };
         self.clear_secrets(cx);
         self.page = AccountScreen::Overview;

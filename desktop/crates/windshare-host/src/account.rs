@@ -22,29 +22,6 @@ pub struct AccountView {
 }
 
 impl AccountView {
-    // Only the engine can retire a pending login. Its deadline distinguishes
-    // passive expiry from an earlier dismissal without a second UI timer.
-    pub fn expired_login_since<'a>(
-        &self,
-        previous: &'a Self,
-        now: SystemTime,
-    ) -> Option<&'a PendingLogin> {
-        let pending = previous.status.pending_login.as_ref()?;
-        if self.status.pending_login.is_some()
-            || self.status.selection != previous.status.selection
-            || self.status.unknown()
-            || self.busy()
-            || self.operation.as_ref().map(|op| &op.id)
-                != previous.operation.as_ref().map(|op| &op.id)
-            || previous.busy()
-        {
-            return None;
-        }
-        let deadline =
-            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(pending.expires_at))?;
-        (now >= deadline).then_some(pending)
-    }
-
     pub fn nickname_deadline(&self) -> Option<SystemTime> {
         let nickname = self.status.profile.nickname.as_ref()?;
         SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(nickname.next_change_at))
@@ -118,24 +95,6 @@ pub enum AccountOutcome {
     Failed { error: AccountFailure },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LoginContext {
-    SelectionUnknown,
-    SignedOut,
-    SameAccount,
-    SelectedOnly,
-    ShareReady,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct PendingLogin {
-    pub id: String,
-    pub username: String,
-    pub context: LoginContext,
-    pub expires_at: u64,
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "selection", rename_all = "snake_case")]
 pub enum AccountSelection {
@@ -169,7 +128,6 @@ impl AccountStatus {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AccountStatus {
-    pub pending_login: Option<PendingLogin>,
     pub active: bool,
     #[serde(flatten)]
     pub state: AccountState,
@@ -248,8 +206,6 @@ pub enum AccountAction {
     Refresh,
     RefreshProfile,
     Login,
-    CompleteLogin,
-    CancelLogin,
     Password,
     Nickname,
     RequestProfileEmail,
@@ -268,8 +224,6 @@ impl AccountAction {
             Self::Refresh => "refresh",
             Self::RefreshProfile => "refresh_profile",
             Self::Login => "login",
-            Self::CompleteLogin => "complete_login",
-            Self::CancelLogin => "cancel_login",
             Self::Password => "password",
             Self::Nickname => "nickname",
             Self::RequestProfileEmail => "request_profile_email",
@@ -285,7 +239,6 @@ impl AccountAction {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountRecovery {
-    FinishLogin,
     SignInAgain,
     UseNewPassword,
     SignInIfConfigured,
@@ -387,8 +340,16 @@ impl AccountFailure {
             )
     }
 
+    // When a non-login action fails because the device credential is revoked or
+    // the password rotated, the dialog navigates away from that form and offers
+    // a direct sign-in action. A failed Login stays on the login form so the
+    // user can retry after resolving the cause without a duplicate button.
     pub const fn offers_login(&self) -> bool {
         !self.issue.selection_changed
+            && !matches!(
+                self.attempt,
+                Some(AccountAttempt::Confirmed(AccountAction::Login))
+            )
             && matches!(
                 self.recovery,
                 Some(AccountRecovery::SignInAgain | AccountRecovery::UseNewPassword)
@@ -403,8 +364,8 @@ impl AccountFailure {
             )
     }
 
-    // A server acknowledgement can still leave a local switch to finish.
-    // End editing only when the engine has resolved the change or the target is gone.
+    // End editing only when the engine has resolved the change, moved recovery
+    // out of this form, or the target selection is gone.
     pub const fn ends_edit(&self) -> bool {
         self.issue.selection_changed
             || matches!(
@@ -637,12 +598,6 @@ pub enum AccountCommand {
         account_id: String,
         credential: String,
     },
-    CompleteLogin {
-        switch_id: String,
-    },
-    CancelLogin {
-        switch_id: String,
-    },
     Login {
         username: String,
         password: String,
@@ -686,8 +641,6 @@ impl AccountCommand {
             Self::Refresh => AccountAction::Refresh,
             Self::RefreshProfile { .. } => AccountAction::RefreshProfile,
             Self::Login { .. } => AccountAction::Login,
-            Self::CompleteLogin { .. } => AccountAction::CompleteLogin,
-            Self::CancelLogin { .. } => AccountAction::CancelLogin,
             Self::Password { .. } => AccountAction::Password,
             Self::Nickname { .. } => AccountAction::Nickname,
             Self::RequestProfileEmail { .. } => AccountAction::RequestProfileEmail,

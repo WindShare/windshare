@@ -26,7 +26,6 @@ const (
 
 type AccountInput struct {
 	Action           string `json:"action"`
-	SwitchID         string `json:"switch_id,omitempty"`
 	AccountID        string `json:"account_id,omitempty"`
 	Nickname         string `json:"nickname,omitempty"`
 	Challenge        string `json:"challenge,omitempty"`
@@ -126,7 +125,7 @@ func (a *Application) officialFailureGrantLocked(op *operation) officialAuthoriz
 
 func refreshesOfficialAuthorization(op account.Operation) bool {
 	switch op {
-	case account.CommandLogin, account.CommandCompleteLogin, account.CommandRegister,
+	case account.CommandLogin, account.CommandRegister,
 		account.CommandResume, account.CommandVerify, account.CommandRefresh:
 		return true
 	default:
@@ -446,12 +445,6 @@ var directAccountHandlers = map[account.Operation]func(context.Context, accountS
 	account.CommandRefreshProfile: func(ctx context.Context, s accountService, c accountCall) error {
 		return s.RefreshProfile(ctx, c.AccountID, c.Credential)
 	},
-	account.CommandCompleteLogin: func(ctx context.Context, s accountService, c accountCall) error {
-		return s.CompleteLogin(ctx, c.SwitchID)
-	},
-	account.CommandCancelLogin: func(ctx context.Context, s accountService, c accountCall) error {
-		return s.CancelLogin(ctx, c.SwitchID)
-	},
 	account.CommandLogin: func(ctx context.Context, s accountService, c accountCall) error {
 		return s.Login(ctx, c.Username, c.Password)
 	},
@@ -491,10 +484,6 @@ func prepareAccountCommand(input AccountInput) func(context.Context, accountServ
 		}
 	case account.CommandConfirmProfileEmail:
 		if input.AccountID == "" || input.Challenge == "" {
-			return nil
-		}
-	case account.CommandCompleteLogin, account.CommandCancelLogin:
-		if input.SwitchID == "" {
 			return nil
 		}
 	case account.CommandRevoke:

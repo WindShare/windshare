@@ -128,18 +128,12 @@ func TestFeedbackFollowsOnlyTheOriginalDelivery(t *testing.T) {
 }
 
 func TestFeedbackRetiresOnlyUnavailableActions(t *testing.T) {
-	current := Snapshot{Account: "alice", Credential: "original", State: Ready}
-	current.PendingLogin.ID = "login"
+	current := Snapshot{Selection: Selected, Account: "alice", Credential: "original", State: Ready}
 	current.ProfileReview.Nickname = true
 	next := current
-	next.PendingLogin.ID = "other"
-	login := CommandFailure{owner: commandOwner{loginID: current.PendingLogin.ID}, Attempt: Attempt{Operation: CommandLogin, Outcome: Confirmed}, Effect: AwaitingSave, Recovery: FinishLogin}
-	if got := login.FollowUp(next); got.Recovery != "" || got.Effect != AwaitingSave || got.Attempt != login.Attempt {
-		t.Fatalf("inherited another sign-in: %+v", got)
-	}
-	edit := CommandFailure{Attempt: Attempt{Operation: CommandNickname, Outcome: Unconfirmed}, Recovery: CheckChange}
+	edit := CommandFailure{owner: commandOwner{scope: deviceOwner, device: current.selectionKey()}, Attempt: Attempt{Operation: CommandNickname, Outcome: Unconfirmed}, Recovery: CheckChange}
 	if got := edit.FollowUp(next); got != edit {
-		t.Fatal("an unrelated login retired the profile review")
+		t.Fatal("active profile review retired unexpectedly")
 	}
 	next.ProfileReview = ProfileReview{Email: true}
 	if got := edit.FollowUp(next); got.Recovery != "" || got.Attempt != edit.Attempt {
@@ -148,5 +142,20 @@ func TestFeedbackRetiresOnlyUnavailableActions(t *testing.T) {
 	next.State, next.Failure.Code, next.Recovery = Denied, FailureCredentialRevoked, SignInAgain
 	if got := edit.FollowUp(next); got.Code != FailureCredentialRevoked || got.Recovery != SignInAgain || got.Attempt != edit.Attempt {
 		t.Fatalf("lost original edit after refusal: %+v", got)
+	}
+	login := CommandFailure{
+		owner:    commandOwner{scope: deviceOwner, device: current.selectionKey()},
+		Attempt:  Attempt{Operation: CommandLogin, Outcome: Confirmed},
+		Code:     FailureStorage,
+		Storage:  StorageFailure{Kind: StorageFull},
+		Recovery: SignInAgain,
+	}
+	if got := login.FollowUp(current); got != login {
+		t.Fatalf("unsaved login retired on same device: %+v", got)
+	}
+	switched := current
+	switched.Account, switched.Credential = "bob", "replacement"
+	if got := login.FollowUp(switched); !got.SelectionChanged || got.Recovery != CheckAccount || got.Attempt != login.Attempt {
+		t.Fatalf("unsaved login survived selection change: %+v", got)
 	}
 }

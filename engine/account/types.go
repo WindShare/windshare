@@ -88,7 +88,6 @@ type Proof struct {
 }
 type Snapshot struct {
 	Selection                SelectionState             `json:"selection"`
-	PendingLogin             LoginSwitch                `json:"pending_login,omitzero"`
 	Active                   bool                       `json:"active"`
 	State                    State                      `json:"state"`
 	EmailCodePending         bool                       `json:"email_code_pending,omitempty"`
@@ -131,7 +130,6 @@ func (s Snapshot) Equal(other Snapshot) bool {
 		s.Account == other.Account &&
 		s.Credential == other.Credential &&
 		s.Username == other.Username &&
-		s.PendingLogin == other.PendingLogin &&
 		s.Profile == other.Profile &&
 		s.ProfileReview == other.ProfileReview &&
 		s.PendingEmail == other.PendingEmail &&

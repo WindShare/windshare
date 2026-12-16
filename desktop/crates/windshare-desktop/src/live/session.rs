@@ -3,7 +3,7 @@ use crate::{
     desktop::Desktop,
     flow_state::ShareRun,
     localization::{Text, language},
-    model::{Overlay, Page, SettingsSection, ShareSource},
+    model::{Overlay, Page, ShareSource},
 };
 use gpui::{App, AppContext, Context, Div, Entity, Subscription, Window, prelude::*, px};
 use std::{
@@ -134,7 +134,6 @@ impl Runtime {
             },
             account: AccountView {
                 status: AccountStatus {
-                    pending_login: None,
                     profile_review: windshare_host::PendingProfileReview::default(),
                     registration_code_revision: 0,
                     active: true,
@@ -345,17 +344,6 @@ impl Desktop {
         }
         if let Some(toast) = crate::network::relay_removed_toast(previous_model, model) {
             self.notify(toast, cx);
-        }
-        if self.page == Page::Settings
-            && self.settings_section == SettingsSection::Account
-            && self.overlays.is_empty()
-            && let (Some(old), Some(current)) = (&previous_model.account, &model.account)
-            && old.status.pending_login.is_some()
-            && current
-                .expired_login_since(old, SystemTime::now())
-                .is_some()
-        {
-            self.notify(Text::PendingLoginExpired, cx);
         }
         if self.should_close_unblocked_account_overlay(previous_model, model, cx) {
             self.close_overlay(window, cx);

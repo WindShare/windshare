@@ -1,10 +1,10 @@
 use crate::{
-    account::{AccountEntry, EmailStep, ShareAccountEntries},
+    account::AccountEntry,
     desktop::Desktop,
     localization::{Language, Text, language},
     model::{Action, ConfigurationRecovery, Share},
 };
-use gpui::{Div, prelude::*, px, relative};
+use gpui::{Div, prelude::*, px};
 use std::time::{Duration, SystemTime};
 use windshare_host::{
     AccountState, AccountView, BlockingReason, ConfigFailureKind, CreationBlock, RecoveryAction,
@@ -50,52 +50,6 @@ impl Desktop {
         )
     }
 
-    pub(crate) fn share_account_choices(
-        view: &AccountView,
-        entries: ShareAccountEntries,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
-        let alternative = entries.alternative?;
-        let pending = view.status.pending_login.as_ref()?;
-        let locale = language(cx);
-        let button = |entry: AccountEntry, style| {
-            let (id, label, icon) = match entry {
-                AccountEntry::PendingLogin => (
-                    "finish-share-login",
-                    locale
-                        .text(Text::FinishLoginAs)
-                        .replace("{username}", &pending.username),
-                    Icon::User,
-                ),
-                AccountEntry::Email(step) => {
-                    let label = match step {
-                        EmailStep::Address => Text::RegisterByEmail,
-                        EmailStep::Code => Text::EnterEmailCode,
-                    };
-                    (
-                        "authorize-share-email",
-                        locale.text(label).to_owned(),
-                        Icon::Mail,
-                    )
-                }
-                _ => (
-                    "authorize-share-setup",
-                    locale.text(entry.label(view)).to_owned(),
-                    Icon::Shield,
-                ),
-            };
-            Self::button(id, label, icon, style, Action::OpenAccount(entry), cx)
-                .max_width(relative(1.))
-        };
-        Some(
-            row()
-                .flex_wrap()
-                .gap(px(10.))
-                .child(button(entries.primary, ButtonStyle::Primary))
-                .child(button(alternative, ButtonStyle::Secondary)),
-        )
-    }
-
     pub fn authorization_share(
         &self,
         theme: Theme,
@@ -112,35 +66,25 @@ impl Desktop {
         if let Some(view) = account.filter(|view| view.status.state == AccountState::StorageError) {
             return Self::account_storage_error_share(theme, share, view, cx);
         }
-        let (label, action, choices) = match (official, account) {
+        let (label, action) = match (official, account) {
             (_, Some(view)) => {
-                let entries = ShareAccountEntries::for_view(view);
-                (
-                    entries.primary.label(view),
-                    Action::OpenAccount(entries.primary),
-                    Self::share_account_choices(view, entries, cx),
-                )
+                let entry = AccountEntry::for_view(view);
+                (entry.label(), Action::OpenAccount(entry))
             }
-            (true, None) => (
-                Text::ChooseRelays,
-                Action::ChooseShareRelays(share.id),
-                None,
-            ),
-            (false, None) => (Text::ApproveDevice, Action::ConfigureShare(share.id), None),
+            (true, None) => (Text::ChooseRelays, Action::ChooseShareRelays(share.id)),
+            (false, None) => (Text::ApproveDevice, Action::ConfigureShare(share.id)),
         };
         let actions = row()
             .gap(px(10.))
             .flex_wrap()
-            .when(choices.is_none(), |row| {
-                row.child(Self::button(
-                    "authorize-share",
-                    locale.text(label),
-                    Icon::Shield,
-                    ButtonStyle::Primary,
-                    action,
-                    cx,
-                ))
-            })
+            .child(Self::button(
+                "authorize-share",
+                locale.text(label),
+                Icon::Shield,
+                ButtonStyle::Primary,
+                action,
+                cx,
+            ))
             .when(account.is_some(), |row| {
                 row.child(Self::button(
                     "other-relays",
@@ -163,7 +107,6 @@ impl Desktop {
                 .when(official, |card| {
                     card.child(theme.caption(locale.text(Text::OfficialAuthorizationRequired)))
                 })
-                .children(choices)
                 .child(actions.child(Self::button(
                     "cancel-authorization",
                     locale.text(Text::Cancel),

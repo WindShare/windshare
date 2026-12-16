@@ -260,15 +260,11 @@ func TestAccountCompletionIdentifiesItsSubmission(t *testing.T) {
 	for _, test := range []struct{ id, action, state string }{
 		{"register", "register", "failed"}, {"resume", "resume", "succeeded"}, {"refresh", "refresh", "succeeded"},
 		{"review", "refresh_profile", "succeeded"},
-		{"finish", "complete_login", "succeeded"}, {"cancel", "cancel_login", "succeeded"},
 		{"email-1", "email", "succeeded"}, {"email-2", "email", "succeeded"},
 		{"nickname", "nickname", "succeeded"}, {"send-code", "request_profile_email", "succeeded"},
 		{"confirm-code", "confirm_profile_email", "succeeded"}, {"revoke", "revoke", "succeeded"},
 	} {
 		input := &AccountInput{Action: test.action}
-		if test.action == "complete_login" || test.action == "cancel_login" {
-			input.SwitchID = "pending-device"
-		}
 		if input.Action == "confirm_profile_email" {
 			input.AccountID, input.Challenge = "account", "delivery"
 		}
@@ -571,9 +567,6 @@ func TestRefreshReceiptPreservesRefusalAndFailedPersistence(t *testing.T) {
 		t.Fatal("host receipt and engine trace must identify the same request and recovery")
 	}
 }
-
-func (*controlledAccount) CompleteLogin(context.Context, string) error { return nil }
-func (*controlledAccount) CancelLogin(context.Context, string) error   { return nil }
 
 func TestHostPublishesFeedbackChangesWithoutMutatingSnapshots(t *testing.T) {
 	selected := account.Snapshot{Selection: account.Selected, State: account.Ready, Account: "alice", Credential: "first"}

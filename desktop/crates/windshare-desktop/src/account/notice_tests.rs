@@ -5,7 +5,6 @@ use windshare_ui::{Icon, Tone};
 
 fn account_status(active: bool, state: AccountState, allowance: Allowance) -> AccountStatus {
     AccountStatus {
-        pending_login: None,
         profile_review: windshare_host::PendingProfileReview::default(),
         registration_code_revision: 0,
         active,

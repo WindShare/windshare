@@ -122,7 +122,6 @@ func (record Record) registrationChallenge() Challenge {
 // The snapshot of an earlier command remains independent of these live options.
 type accountWorkflow struct {
 	profile  profileWorkflow
-	login    *pendingLogin
 	issuance registrationIssuance
 	// The current record carries unsaved verification changes. Keep the
 	// durable base only while it can still be reconciled with the shared store.
@@ -135,7 +134,6 @@ type accountWorkflow struct {
 // pending action. Each action follows its own owner, independently of ticket state.
 func (service *Service) replaceRecordLocked(record Record) {
 	previous := service.record
-	service.reconcileLoginLocked(record)
 	workflow := &service.workflow
 	if !previous.sameRegistrationStep(record) {
 		workflow.issuance = registrationIssuance{}

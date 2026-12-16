@@ -344,8 +344,19 @@ func TestUnsavedLoginExplainsWhichAccountNewSharesUse(t *testing.T) {
 		t.Fatalf("login exit=%d", code)
 	}
 	message := out.String()
-	if before.Account == "" || !strings.Contains(message, before.Account) || !strings.Contains(message, loginCommand) || strings.Contains(message, "test-password") {
+	if before.Account == "" || !strings.Contains(message, "Sign-in did not finish.") ||
+		!strings.Contains(message, before.Account) || !strings.Contains(message, loginCommand) ||
+		strings.Contains(message, "test-password") {
 		t.Fatalf("missing account or recovery command: %s", message)
+	}
+	if got := unsavedLoginMessage(account.Snapshot{Selection: account.SignedOut}); !strings.Contains(got, "signed out") {
+		t.Fatalf("signed-out unsaved login message: %s", got)
+	}
+	if got := unsavedLoginMessage(account.Snapshot{Selection: account.Selected, State: account.Denied, Account: "acc-denied"}); !strings.Contains(got, "acc-denied") || strings.Contains(got, "New shares") {
+		t.Fatalf("selected-only unsaved login message: %s", got)
+	}
+	if got := unsavedLoginMessage(account.Snapshot{Selection: account.SelectionUnknown}); !strings.Contains(got, "could not be confirmed") {
+		t.Fatalf("unknown unsaved login message: %s", got)
 	}
 }
 

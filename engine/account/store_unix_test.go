@@ -47,10 +47,10 @@ func TestLoginSurvivesUnreadableParentAfterRename(t *testing.T) {
 		t.Skip("filesystem does not enforce directory read permission")
 	}
 	ctx := t.Context()
-	err := s.commitLogin(ctx, previous, "alice", b)
+	err := s.install(ctx, previous, b, sessionLogin)
 	now, _ := s.Snapshot()
 	if !errors.Is(err, os.ErrPermission) || describeStorageFailure(err).Kind != StorageDurabilityUncertain ||
-		now.State != Ready || now.Account != cachedRecord(b).selectionKey().account || now.PendingLogin.ID != "" {
+		now.State != Ready || now.Account != cachedRecord(b).selectionKey().account {
 		t.Fatalf("post-rename permission failure lost login: state=%v err=%v", now.State, err)
 	}
 	fresh := s.NewShareAuthorization(ctx)
