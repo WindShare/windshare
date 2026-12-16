@@ -193,9 +193,6 @@ func (service *Service) verifyEmailCode(ctx context.Context, revision *uint64, c
 	if len(code) == 0 || len(code) > 128 {
 		return errInvalidCode
 	}
-	if err := service.prepareVerification(ctx, previous, prompt); err != nil {
-		return err
-	}
 	// The setup secret makes retries idempotent, so the submitted email code
 	// can stay in memory while we wait for the authority's decision.
 	proof := *previous.Proof

@@ -250,7 +250,7 @@ func TestRefreshDiagnosticsDistinguishAuthorityValidationFailures(t *testing.T) 
 		})
 	}
 }
-func TestRetainedDeliveryDiagnosticsFollowOriginalCommand(t *testing.T) {
+func TestUnsavedDeliveryRetirementDiagnosticsFollowOriginalCommand(t *testing.T) {
 	cfg, issued := accountFixture(t)
 	stream, err := diagnostics.NewStream(32, nil)
 	if err != nil {
@@ -262,6 +262,9 @@ func TestRetainedDeliveryDiagnosticsFollowOriginalCommand(t *testing.T) {
 	const address, challengeID, code = "private@example.test", "private-delivery", "private-verification-code"
 	delivered := PendingEmail{Address: address, Challenge: Challenge{
 		ID: challengeID, Mode: emailChallenge, DeliveryRevision: 7, ExpiresAt: uint64(cfg.Now().Unix()) + 60,
+	}}
+	replacement := PendingEmail{Address: address, Challenge: Challenge{
+		ID: "private-replacement", Mode: emailChallenge, DeliveryRevision: 8, ExpiresAt: uint64(cfg.Now().Unix()) + 120,
 	}}
 	calls := 0
 	cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
@@ -277,8 +280,11 @@ func TestRetainedDeliveryDiagnosticsFollowOriginalCommand(t *testing.T) {
 	if err := s.RequestProfileEmail(ctx, before.Account, address); DescribeFailure(err).Storage.Kind != StorageFull {
 		t.Fatalf("expected a failed save, got %v", err)
 	}
+	if err := s.ConfirmProfileEmail(t.Context(), before.Account, challengeID, code); DescribeFailure(err).Code != FailureEmailCodeRejected || calls != 1 {
+		t.Fatalf("unsaved delivery should not reach authority: %v, calls=%d", err, calls)
+	}
 	if _, err := disk.Update(ctx, func(r Record) (Record, error) {
-		r.PendingEmail = delivered
+		r.PendingEmail = replacement
 		return r, nil
 	}); err != nil {
 		t.Fatal(err)
@@ -286,13 +292,13 @@ func TestRetainedDeliveryDiagnosticsFollowOriginalCommand(t *testing.T) {
 	if err := s.ReloadSelection(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ConfirmProfileEmail(t.Context(), before.Account, challengeID, code); DescribeFailure(err).Code != FailureEmailCodeIncorrect || calls != 2 {
+	if err := s.ConfirmProfileEmail(t.Context(), before.Account, replacement.Challenge.ID, code); DescribeFailure(err).Code != FailureEmailCodeIncorrect || calls != 2 {
 		t.Fatalf("unexpected verification result: %v, calls=%d", err, calls)
 	}
 	s.Close()
 	var phases []string
 	for _, event := range drainDiagnostics(stream) {
-		requirePrivateDiagnostics(t, event, address, challengeID, code, issued.Secret, issued.Ticket, "private.account.json")
+		requirePrivateDiagnostics(t, event, address, challengeID, replacement.Challenge.ID, code, issued.Secret, issued.Ticket, "private.account.json")
 		p := event.Payload()
 		if p.Get("operation_id").Text() != "delivery-1" {
 			continue
@@ -313,7 +319,7 @@ func TestRetainedDeliveryDiagnosticsFollowOriginalCommand(t *testing.T) {
 			phases = append(phases, p.Get("recovery").Text())
 		}
 	}
-	if !slices.Equal(phases, []string{"failed", "retained", string(UseSessionCode), "saved"}) {
+	if !slices.Equal(phases, []string{"failed", "retained", string(RequestEmailCode), "replaced"}) {
 		t.Fatalf("delivery lifecycle: %v", phases)
 	}
 }

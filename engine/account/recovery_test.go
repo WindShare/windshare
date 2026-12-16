@@ -110,18 +110,16 @@ func TestFeedbackFollowsOnlyTheOriginalDelivery(t *testing.T) {
 				active.PendingEmail.Challenge.ID = "first"
 				replacement.PendingEmail.Challenge.ID = "second"
 			}
-			for _, action := range []RecoveryAction{EnterEmailCode, UseSessionCode} {
-				sent := CommandFailure{owner: commandOwner{delivery: deliveryKey{id: "first"}}, Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: action}
-				if got := sent.FollowUp(active); got != sent {
-					t.Fatalf("live delivery changed: %+v", got)
-				}
-				if got := sent.FollowUp(expired); got.Recovery != RequestEmailCode || got.Attempt != sent.Attempt {
-					t.Fatalf("expired: %+v", got)
-				}
-				retired := sent.FollowUp(replacement)
-				if retired.Recovery != "" || retired.Attempt != sent.Attempt || retired.FollowUp(active) != retired {
-					t.Fatalf("another delivery inherited the original suggestion: %+v", retired)
-				}
+			sent := CommandFailure{owner: commandOwner{delivery: deliveryKey{id: "first"}}, Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: EnterEmailCode}
+			if got := sent.FollowUp(active); got != sent {
+				t.Fatalf("live delivery changed: %+v", got)
+			}
+			if got := sent.FollowUp(expired); got.Recovery != RequestEmailCode || got.Attempt != sent.Attempt {
+				t.Fatalf("expired: %+v", got)
+			}
+			retired := sent.FollowUp(replacement)
+			if retired.Recovery != "" || retired.Attempt != sent.Attempt || retired.FollowUp(active) != retired {
+				t.Fatalf("another delivery inherited the original suggestion: %+v", retired)
 			}
 		})
 	}

@@ -44,18 +44,27 @@ func TestRegistrationDeliverySurvivesConcurrentPrompt(t *testing.T) {
 			counted := &selectionCountingStore{Store: writes}
 			cfg.Store = counted
 			delivered := Challenge{Mode: emailChallenge, ID: "delivered", ExpiresAt: now + 890, DeliveryRevision: 8}
+			resent := Challenge{Mode: emailChallenge, ID: "resent", ExpiresAt: now + 895, DeliveryRevision: 9}
 			requests := 0
 			cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
 				requests++
 				if req.URL.Path == "/v1/accounts/email" {
 					if mode != "unsaved" {
 						refresh()
+						return accountReply(t, http.StatusOK, delivered), nil
 					}
-					return accountReply(t, http.StatusOK, delivered), nil
+					if requests == 1 {
+						return accountReply(t, http.StatusOK, delivered), nil
+					}
+					return accountReply(t, http.StatusOK, resent), nil
+				}
+				expected := delivered.ID
+				if mode == "unsaved" {
+					expected = resent.ID
 				}
 				var input struct{ Challenge, Solution string }
 				if req.URL.Path != "/v1/accounts" || json.NewDecoder(req.Body).Decode(&input) != nil ||
-					input.Challenge != delivered.ID || input.Solution != "code" {
+					input.Challenge != expected || input.Solution != "code" {
 					t.Fatal("verification did not submit the accepted delivery")
 				}
 				return accountReply(t, http.StatusOK, issued), nil
@@ -75,19 +84,29 @@ func TestRegistrationDeliverySurvivesConcurrentPrompt(t *testing.T) {
 				t.Fatal(err)
 			}
 			status, _ := sender.Snapshot()
+			if mode == "unsaved" {
+				if status.EmailCodePending || status.State != EmailRequired || status.Recovery != RequestEmailCode ||
+					ResolveCommandFailure(err, status).Recovery != RequestEmailCode {
+					t.Fatalf("unsaved delivery must require a new email: state=%s recovery=%s", status.State, status.Recovery)
+				}
+				if err := sender.VerifyLatestEmailCode(ctx, "code"); !errors.Is(err, errEmailRequired) || requests != 1 {
+					t.Fatalf("unsaved delivery was verified: %v, requests=%d", err, requests)
+				}
+				if _, err := sender.RequestEmail(ctx, "new@example.test"); err != nil {
+					t.Fatalf("resend after storage recovery: %v", err)
+				}
+				counted.reads, counted.updates = 0, 0
+				if err := sender.VerifyLatestEmailCode(ctx, "code"); err != nil || requests != 3 || counted.reads != 1 || counted.updates != 1 {
+					t.Fatalf("verify: %v, requests=%d reads=%d updates=%d", err, requests, counted.reads, counted.updates)
+				}
+				return
+			}
 			if status.registrationCodeID != delivered.ID || status.Recovery != EnterEmailCode {
 				t.Fatal("prompt displaced accepted delivery")
 			}
-			if mode == "unsaved" && ResolveCommandFailure(err, status).Recovery != UseSessionCode {
-				t.Fatal("lost in-process recovery")
-			}
 
 			counted.reads, counted.updates = 0, 0
-			expectedUpdates := 1
-			if mode == "unsaved" {
-				expectedUpdates++
-			}
-			if err := sender.VerifyLatestEmailCode(ctx, "code"); err != nil || requests != 2 || counted.reads != 1 || counted.updates != expectedUpdates {
+			if err := sender.VerifyLatestEmailCode(ctx, "code"); err != nil || requests != 2 || counted.reads != 1 || counted.updates != 1 {
 				t.Fatalf("verify: %v, requests=%d reads=%d updates=%d", err, requests, counted.reads, counted.updates)
 			}
 		})
@@ -193,22 +212,28 @@ func TestConcurrentDeliveriesFollowAuthorityCommitOrder(t *testing.T) {
 	}
 }
 
-func TestUnsavedProfileDeliveryFollowsSharedAccount(t *testing.T) {
+func TestUnsavedProfileDeliveryRetiresOlderDeliveries(t *testing.T) {
 	cfg, issued := accountFixture(t)
 	ctx := t.Context()
 	disk := &MemoryStore{record: cachedRecord(issued)}
 	cfg.Store = fullAccountStore{disk}
-	pending := PendingEmail{Address: "new@example.test", Challenge: Challenge{Mode: emailChallenge, ID: "in-memory", DeliveryRevision: 4, ExpiresAt: uint64(cfg.Now().Unix()) + 60}}
+	pending := PendingEmail{Address: "new@example.test", Challenge: Challenge{Mode: emailChallenge, ID: "unsaved", DeliveryRevision: 4, ExpiresAt: uint64(cfg.Now().Unix()) + 60}}
 	cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
 		return accountReply(t, http.StatusOK, pending), nil
 	})
 	service := testService(t, cfg)
 	before, _ := service.Snapshot()
-	if err := service.RequestProfileEmail(ctx, before.Account, pending.Address); !errors.Is(err, syscall.ENOSPC) {
+	err := service.RequestProfileEmail(ctx, before.Account, pending.Address)
+	if !errors.Is(err, syscall.ENOSPC) {
 		t.Fatal(err)
 	}
+	failed, _ := service.Snapshot()
+	receipt := ResolveCommandFailure(err, failed)
+	if failed.PendingEmail != (PendingEmail{}) || receipt.Recovery != RequestEmailCode {
+		t.Fatalf("unsaved profile delivery should require resend: pending=%+v receipt=%+v", failed.PendingEmail, receipt)
+	}
 
-	reload := func(profile Profile, stored, want PendingEmail) {
+	reload := func(profile Profile, stored, want PendingEmail) Snapshot {
 		t.Helper()
 		if _, err := disk.Update(ctx, func(r Record) (Record, error) {
 			r.Profile, r.PendingEmail = profile, stored
@@ -223,16 +248,17 @@ func TestUnsavedProfileDeliveryFollowsSharedAccount(t *testing.T) {
 		if status.PendingEmail != want {
 			t.Fatalf("profile revision %d: pending %q, want %q", profile.Revision, status.PendingEmail.Challenge.ID, want.Challenge.ID)
 		}
+		return status
 	}
 	older := pending
 	older.Challenge.ID, older.Challenge.DeliveryRevision = "earlier", 3
-	reload(Profile{Revision: 1}, older, pending)
-	// Another device can confirm the address without ever sharing the local delivery.
-	reload(Profile{Revision: 2, Email: pending.Address}, PendingEmail{}, PendingEmail{})
-	reload(Profile{Revision: 3, Email: "other@example.test"}, PendingEmail{}, PendingEmail{})
+	reload(Profile{Revision: 1}, older, PendingEmail{})
 	newer := pending
 	newer.Challenge.ID, newer.Challenge.DeliveryRevision = "later", 5
-	reload(Profile{Revision: 3, Email: "other@example.test"}, newer, newer)
+	after := reload(Profile{Revision: 2, Email: "other@example.test"}, newer, newer)
+	if got := receipt.FollowUp(after); got.Recovery != "" {
+		t.Fatalf("newer delivery kept obsolete resend advice: %+v", got)
+	}
 }
 
 func TestDeliveryRevisionIsBoundToItsOriginalSetup(t *testing.T) {

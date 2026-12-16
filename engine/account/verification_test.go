@@ -51,7 +51,7 @@ func TestVerificationReplacementSurvivesFailedWrite(t *testing.T) {
 	}
 }
 
-func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
+func TestUnsavedDeliveryRetiresPriorCodeAndRequiresResend(t *testing.T) {
 	for _, profile := range []bool{false, true} {
 		name := "registration"
 		if profile {
@@ -59,10 +59,13 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			config, issued := accountFixture(t)
-			delivered := Challenge{ID: "new", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
-			old := delivered
-			old.ID = "old"
-			delivered.DeliveryRevision++
+			old := Challenge{ID: "old", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
+			unsaved := old
+			unsaved.ID = "unsaved"
+			unsaved.DeliveryRevision = 2
+			fresh := old
+			fresh.ID = "fresh"
+			fresh.DeliveryRevision = 3
 			const target = "new@example.test"
 			original := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: old}}
 			if profile {
@@ -74,14 +77,18 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 			calls := 0
 			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 				calls++
+				delivery := unsaved
+				if calls > 1 {
+					delivery = fresh
+				}
 				switch request.URL.Path {
 				case "/v1/accounts/email":
-					return accountReply(t, http.StatusOK, delivered), nil
+					return accountReply(t, http.StatusOK, delivery), nil
 				case "/v1/accounts/profile/email":
-					return accountReply(t, http.StatusOK, PendingEmail{Address: target, Challenge: delivered}), nil
+					return accountReply(t, http.StatusOK, PendingEmail{Address: target, Challenge: delivery}), nil
 				}
 				var input struct{ Challenge string }
-				if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.Challenge != delivered.ID {
+				if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.Challenge != fresh.ID {
 					t.Fatalf("submitted stale challenge: %v", err)
 				}
 				if profile {
@@ -91,12 +98,14 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 			})
 			s := testService(t, config)
 			before, _ := s.Snapshot()
-			var err error
-			if profile {
-				err = s.RequestProfileEmail(t.Context(), before.Account, target)
-			} else {
-				_, err = s.RequestEmail(t.Context(), target)
+			requestEmail := func() error {
+				if profile {
+					return s.RequestProfileEmail(t.Context(), before.Account, target)
+				}
+				_, err := s.RequestEmail(t.Context(), target)
+				return err
 			}
+			err := requestEmail()
 			if !errors.Is(err, syscall.ENOSPC) {
 				t.Fatal(err)
 			}
@@ -104,24 +113,32 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 				t.Fatal(err)
 			}
 			pending, _ := s.Snapshot()
-			if profile && pending.PendingEmail.Challenge != delivered || !profile && !pending.EmailCodePending {
-				t.Fatal("delivery lost after reload")
+			if pending.EmailCodePending || pending.PendingEmail != (PendingEmail{}) {
+				t.Fatal("unsaved or superseded delivery remained active")
 			}
-			if receipt := ResolveCommandFailure(err, pending); receipt.Recovery != UseSessionCode || receipt.Attempt.Outcome != Confirmed {
+			if !profile && (pending.State != EmailRequired || pending.Recovery != RequestEmailCode) {
+				t.Fatalf("lost email step after failed save: state=%s recovery=%s", pending.State, pending.Recovery)
+			}
+			if receipt := ResolveCommandFailure(err, pending); receipt.Recovery != RequestEmailCode || receipt.Attempt.Outcome != Confirmed {
 				t.Fatalf("lost delivery receipt: %+v", receipt)
 			}
-			verify := func() error {
+			verify := func(challengeID string) error {
 				if profile {
-					return s.ConfirmProfileEmail(t.Context(), before.Account, delivered.ID, "ok")
+					return s.ConfirmProfileEmail(t.Context(), before.Account, challengeID, "ok")
 				}
 				return s.VerifyLatestEmailCode(t.Context(), "ok")
 			}
-			if err := verify(); !errors.Is(err, syscall.ENOSPC) || calls != 1 || remoteOutcome(err) != NotSubmitted {
-				t.Fatalf("consumed a code with unavailable storage: %v, calls=%d", err, calls)
+			if err := verify(unsaved.ID); err == nil || calls != 1 || remoteOutcome(err) != NotSubmitted {
+				t.Fatalf("submitted an unsaved code: %v, calls=%d", err, calls)
+			}
+			if err := verify(old.ID); err == nil || calls != 1 || remoteOutcome(err) != NotSubmitted {
+				t.Fatalf("resurrected a superseded code: %v, calls=%d", err, calls)
 			}
 			store.full = false
-			err = verify()
-			if err != nil || calls != 2 {
+			if err := requestEmail(); err != nil {
+				t.Fatalf("resend after storage recovery: %v", err)
+			}
+			if err := verify(fresh.ID); err != nil || calls != 3 {
 				t.Fatalf("verification failed: %v, requests=%d", err, calls)
 			}
 			after, _ := testService(t, config).Snapshot()
@@ -132,7 +149,7 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 	}
 }
 
-func TestDeliveryAdviceExpiresWithTheOriginalChallenge(t *testing.T) {
+func TestDeliveryAdviceUpdatesAcrossExpiryAndReplacement(t *testing.T) {
 	config, issued := accountFixture(t)
 	now := config.Now()
 	config.Now = func() time.Time { return now }
@@ -145,19 +162,16 @@ func TestDeliveryAdviceExpiresWithTheOriginalChallenge(t *testing.T) {
 	if !errors.Is(err, syscall.ENOSPC) {
 		t.Fatal(err)
 	}
-	check := func(want RecoveryAction) {
-		t.Helper()
-		snapshot, _ := service.Snapshot()
-		receipt := ResolveCommandFailure(err, snapshot)
-		if receipt.Attempt.Outcome != Confirmed || receipt.Recovery != want {
-			t.Fatalf("advice=%+v, want %q", receipt, want)
-		}
-	}
-	check(UseSessionCode)
 	active, _ := service.Snapshot()
 	sent := ResolveCommandFailure(err, active)
+	if sent.Attempt.Outcome != Confirmed || sent.Recovery != RequestEmailCode || active.EmailCodePending {
+		t.Fatalf("unsaved delivery should request a new code: %+v", sent)
+	}
 	now = now.Add(time.Minute)
-	check(RequestEmailCode)
+	expired, _ := service.Snapshot()
+	if got := ResolveCommandFailure(err, expired); got != sent.FollowUp(expired) || got.Recovery != RequestEmailCode {
+		t.Fatalf("expired unsaved delivery changed advice: %+v", got)
+	}
 	challenge.ID = "replaced"
 	challenge.DeliveryRevision++
 	challenge.ExpiresAt += 120

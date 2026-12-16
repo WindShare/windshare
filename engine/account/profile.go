@@ -145,9 +145,6 @@ func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, chal
 			}
 			return errEmailCodeRejected
 		}
-		if err := service.prepareVerification(ctx, record, pending.Challenge); err != nil {
-			return err
-		}
 		err := service.submitProfile(ctx, record, "/v1/accounts/profile/email/verify", emailEdit{pending.Address, challengeID, code})
 		if remoteOutcome(err) == Confirmed {
 			// The mailbox changed remotely even if its new profile could not be saved.

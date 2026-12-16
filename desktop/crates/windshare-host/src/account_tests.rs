@@ -211,7 +211,7 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
         ("revoked_edit", Recovery::SignInAgain),
         ("revoked_after_restart", Recovery::SignInIfConfigured),
         ("clock", Recovery::UseNewPassword),
-        ("email_delivery", Recovery::UseSessionCode),
+        ("email_delivery", Recovery::RequestEmailCode),
         ("registration", Recovery::ResumeRegistration),
         ("login", Recovery::FinishLogin),
         ("complete_login", Recovery::FinishLogin),
@@ -475,16 +475,15 @@ fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target
 fn published_deliveries_and_registrations_keep_their_confirmed_effects() {
     use super::{AccountAction, AccountAttempt, AccountRecovery};
     let receipts = engine_receipts();
-    for name in ["email_delivery", "email_published"] {
-        let mut sent = receipts[name].clone();
-        assert!(sent.delivered_code());
-        sent.attempt = Some(AccountAttempt::Confirmed(
-            AccountAction::RequestProfileEmail,
-        ));
-        assert!(sent.delivered_code());
-        sent.recovery = Some(AccountRecovery::RequestEmailCode);
-        assert!(!sent.delivered_code());
-    }
+    let mut sent = receipts["email_published"].clone();
+    assert!(sent.delivered_code());
+    sent.attempt = Some(AccountAttempt::Confirmed(
+        AccountAction::RequestProfileEmail,
+    ));
+    assert!(sent.delivered_code());
+    sent.recovery = Some(AccountRecovery::RequestEmailCode);
+    assert!(!sent.delivered_code());
+    assert!(!receipts["email_delivery"].delivered_code());
     assert!(!receipts["mistyped_code"].delivered_code());
     let mut active: super::AccountStatus = serde_json::from_value(serde_json::json!({
         "selection": "selected", "state": "ready", "account": "alice", "credential": "device",

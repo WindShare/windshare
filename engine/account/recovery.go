@@ -15,7 +15,6 @@ const (
 	RetryRevocation     RecoveryAction = "retry_revocation"
 	CheckDelivery       RecoveryAction = "check_delivery"
 	EnterEmailCode      RecoveryAction = "enter_email_code"
-	UseSessionCode      RecoveryAction = "use_session_code"
 	RequestEmailCode    RecoveryAction = "request_email_code"
 	CheckRegistration   RecoveryAction = "check_registration"
 	RestartRegistration RecoveryAction = "restart_registration"
@@ -136,7 +135,11 @@ func (receipt CommandFailure) resolve(current Snapshot) CommandFailure {
 			receipt.Recovery = CheckAccount
 		}
 	case receipt.sentDelivery():
-		receipt.Recovery = UseSessionCode
+		if receipt.Storage.Kind == StorageDurabilityUncertain {
+			receipt.Recovery = EnterEmailCode
+		} else {
+			receipt.Recovery = RequestEmailCode
+		}
 	default:
 		receipt.Recovery = commandRecovery(receipt, current)
 	}
@@ -154,7 +157,7 @@ func (receipt CommandFailure) sentDelivery() bool {
 func (receipt CommandFailure) settleWrite(current Snapshot) CommandFailure {
 	switch {
 	case receipt.proposed.account != "" && current.selectionKey() == receipt.proposed,
-		receipt.sentDelivery() && receipt.owner.delivery.id == current.storedDeliveryID && receipt.owner.delivery.revision == current.deliveryRevision:
+		receipt.sentDelivery() && receipt.owner.delivery == current.delivery:
 		receipt.Storage.Kind = StorageDurabilityUncertain
 	default:
 		// An edit to the same device cannot be proved by its identity alone.
@@ -336,7 +339,7 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 		if current.PendingLogin.ID != receipt.owner.loginID {
 			return receipt.withdraw()
 		}
-	case EnterEmailCode, UseSessionCode, RequestEmailCode, CheckDelivery, CheckRegistration, ResumeRegistration:
+	case EnterEmailCode, RequestEmailCode, CheckDelivery, CheckRegistration, ResumeRegistration:
 		return receipt.reconcileVerification(current)
 	case CheckChange:
 		if !current.reviewPending(op) || op == CommandConfirmProfileEmail && receipt.deliveryReplaced(current) {
@@ -359,7 +362,7 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 func (receipt CommandFailure) deliveryReplaced(current Snapshot) bool {
 	original := receipt.owner.delivery
 	active := current.deliveryID(receipt.Attempt.Operation)
-	return current.deliveryRevision != original.revision || active != "" && active != original.id
+	return current.delivery.revision > original.revision || active != "" && active != original.id
 }
 
 func (receipt CommandFailure) reconcileVerification(current Snapshot) CommandFailure {
@@ -387,10 +390,8 @@ func (receipt CommandFailure) reconcileVerification(current Snapshot) CommandFai
 	if !current.acceptsEmailAdvice(op) {
 		return receipt.withdraw()
 	}
-	if active == "" && (receipt.Recovery == EnterEmailCode || receipt.Recovery == UseSessionCode) {
+	if active == "" && receipt.Recovery == EnterEmailCode {
 		receipt.Recovery = RequestEmailCode
-	} else if receipt.Recovery == UseSessionCode && current.storedDeliveryID == active {
-		receipt.Recovery = EnterEmailCode
 	}
 	return receipt
 }
@@ -401,7 +402,7 @@ func (s Snapshot) acceptsEmailAdvice(op Operation) bool {
 	}
 	// A one-shot command may request its first email before any prompt exists.
 	return s.Recovery == EnterEmailCode || s.Recovery == RequestEmailCode ||
-		s.Recovery == "" && s.deliveryRevision == 0
+		s.Recovery == "" && s.delivery.revision == 0
 }
 
 func (receipt CommandFailure) redirectsToLatestCode(current Snapshot) bool {

@@ -151,7 +151,6 @@ messages! {
     RegistrationUnsaved => ("Your account credential hasn’t been saved on this device yet.", "账号凭据尚未保存到此设备。"),
     CheckRegistration => ("Check registration", "查询注册结果"),
     AccountCheckDelivery => ("If verification is unavailable, request a new code.", "如无法继续验证，请重新获取验证码。"),
-    AccountSessionCode => ("Fix local storage, then enter the code before closing the app.", "请先解决存储问题，再在关闭应用前输入验证码。"),
     AccountCheckChange => ("Refresh your profile and check the current value before trying again.", "请先刷新并核对当前资料，再决定是否重试。"),
     ReviewProfile => ("Refresh and check", "刷新并核对"),
     ReviewNickname => ("Check nickname", "核对昵称"),

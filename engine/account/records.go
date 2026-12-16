@@ -95,7 +95,7 @@ func (service *Service) publishSelection(ctx context.Context, record Record, wai
 	if service.config.Diagnostics.Enabled() {
 		service.emitVerificationMergeLocked(ctx, record, effective, retained)
 	}
-	// A matching durable write can settle an in-memory delivery without
+	// A matching durable write can settle an in-memory retirement without
 	// changing any visible fields.
 	if changed || service.workflow.verification != nil && !retained {
 		service.adoptLocked(record)

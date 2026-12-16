@@ -177,7 +177,7 @@ func TestAccountFailureReceipts(t *testing.T) {
 	response, requestErr = nil, context.DeadlineExceeded
 	check("verify_reply_lost", waiting, waiting.VerifyLatestEmailCode(ctx, "code"))
 	check("resume_reply_lost", waiting, waiting.ResumeRegistration(ctx))
-	// A second process cannot reuse a delivery that was only saved in memory.
+	// A second process starts from the unchanged setup record without any pending delivery.
 	reopened := testService(t, config)
 	check("register_reply_lost", reopened, reopened.Register(ctx))
 	requestErr = nil
