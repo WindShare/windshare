@@ -32,31 +32,32 @@ func (client *receiverRevisionClient) tryReserveReleaseOverlap() func() {
 	return func() {
 		client.mu.Lock()
 		client.overlaps--
-		client.notifyRelease(false)
 		client.mu.Unlock()
 	}
 }
 
-// A handle can still enter cleanup even if nothing is currently releasing.
+// An admitted OPEN may already hold a sender slot before its descriptor is
+// decoded. A background permit alone can outlive the RELEASE reply.
 func (client *receiverRevisionClient) canObserveRelease() bool {
-	return len(client.leases) > 0 || client.overlaps > 0 || client.releasing > 0
+	return client.opening > 0 || len(client.leases) > 0 || client.releasing > 0
 }
 
 // Called with client.mu held. Only an authenticated RELEASE response proves
-// progress. Losing the last possible confirmation permits a backoff-only retry.
+// progress. A failed OPEN or cleanup can retire the last remaining candidate.
 func (client *receiverRevisionClient) notifyRelease(confirmed bool) {
-	if client.retry == nil || client.retry.release == nil {
+	retry := client.activeRetry()
+	if retry == nil || retry.release == nil {
 		return
 	}
 	switch {
 	case confirmed:
-		client.retry.release <- revisionwait.ReleaseConfirmed
+		retry.release <- revisionwait.ReleaseConfirmed
 	case !client.canObserveRelease():
-		client.retry.release <- revisionwait.ReleaseUnconfirmed
+		retry.release <- revisionwait.ReleaseUnconfirmed
 	default:
 		return
 	}
-	client.retry.release = nil
+	retry.release = nil
 }
 
 // Only a bounded request with a denial from this generation may defer
@@ -102,6 +103,13 @@ func (client *receiverRevisionClient) beginOpen(intent revisionaccess.OpenIntent
 	}
 	client.opening++
 	return nil
+}
+
+func (client *receiverRevisionClient) endOpen() {
+	client.mu.Lock()
+	client.opening--
+	client.notifyRelease(false)
+	client.mu.Unlock()
 }
 
 // Called with client.mu held. Expiry also works if the caller is stuck in OPEN.

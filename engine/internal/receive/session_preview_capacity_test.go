@@ -242,6 +242,7 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 		want time.Duration
 	}{
 		{"no release candidate", content.DefaultCapacityRetryAfter},
+		{"replaced during probe without release", content.DefaultCapacityRetryAfter},
 		{"caller deadline", afterHint},
 		{"cancel", afterHint},
 		{"replace", afterHint},
@@ -249,6 +250,7 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 		{"closed", afterHint},
 		{"unconfirmed", afterHint},
 		{"ready", afterHint},
+		{"slow body", afterHint + previewCapacityBudget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -259,14 +261,26 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 					ctx, stop = context.WithTimeout(ctx, afterHint)
 					defer stop()
 				}
-				desc := previewDescriptor(t, 1, 2, 10, 0, 100, 0xaa)
+				desc := previewDescriptor(t, 1, 2, 10, 1, 100, 0xaa)
 				busy := previewCapacitySignal(t, 1, content.DefaultCapacityRetryAfter)
 				r := &waitingPreviewReader{fakePreviewReader: &fakePreviewReader{}, confirmation: make(chan revisionwait.ReleaseOutcome, 1)}
+				r.readFn = func(ctx context.Context, _ int, _ transfer.RevisionHandle, _ content.FileRevisionDescriptor, _ content.Range, sink transfer.RangeSink) error {
+					if r.turn.Err() == nil {
+						t.Fatal("first content read still blocks downloads")
+					}
+					if tc.name == "slow body" {
+						time.Sleep(previewCapacityBudget)
+					}
+					return sink.WriteRange(ctx, 0, []byte("a"))
+				}
 				r.openFn = func(_ context.Context, attempt int, _ catalog.FileID) (transfer.OpenedRevision, error) {
+					if attempt == 2 && tc.name == "replaced during probe without release" {
+						r.replaced = true
+					}
 					if attempt <= 2 {
 						return transfer.OpenedRevision{}, busy
 					}
-					if tc.name == "replace" && r.turn.Err() == nil {
+					if r.replaced && r.turn.Err() == nil {
 						t.Fatal("old session still had priority on replacement OPEN")
 					}
 					return transfer.OpenedRevision{Handle: previewHandle(attempt), Descriptor: desc}, nil
@@ -276,6 +290,8 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 				case "no release candidate":
 					r.confirmation = nil
 					wantErr = busy
+				case "replaced during probe without release":
+					r.confirmation = nil
 				case "caller deadline":
 					wantErr = context.DeadlineExceeded
 				case "cancel":
@@ -290,7 +306,7 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 				case "unconfirmed":
 					time.AfterFunc(afterHint, func() { r.confirmation <- revisionwait.ReleaseUnconfirmed })
 					wantErr = busy
-				case "ready":
+				case "ready", "slow body":
 					time.AfterFunc(afterHint, func() { r.confirmation <- revisionwait.ReleaseConfirmed })
 				case "timeout":
 					wantErr = busy
@@ -367,6 +383,37 @@ func TestPreviewExtraAttemptRequiresFreshReleaseAndLatestHint(t *testing.T) {
 			})
 		})
 	}
+}
+
+type delayedPreviewRegistration struct{ *waitingPreviewReader }
+
+func (r delayedPreviewRegistration) PrioritizeRevisionRetry(ctx context.Context, signal *revisionwait.CapacitySignal) *revisionwait.RetryTurn {
+	time.Sleep(content.DefaultCapacityRetryAfter)
+	return r.waitingPreviewReader.PrioritizeRevisionRetry(ctx, signal)
+}
+
+func TestPreviewRegistrationSharesCapacityDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const hint = content.DefaultCapacityRetryAfter
+		first := previewCapacitySignal(t, 1, hint)
+		second := previewCapacitySignal(t, 1, previewCapacityBudget-hint-hint/2)
+		r := delayedPreviewRegistration{&waitingPreviewReader{
+			fakePreviewReader: &fakePreviewReader{}, confirmation: make(chan revisionwait.ReleaseOutcome, 1),
+		}}
+		var deniedAt time.Time
+		r.openFn = func(_ context.Context, attempt int, _ catalog.FileID) (transfer.OpenedRevision, error) {
+			if attempt == 1 {
+				return transfer.OpenedRevision{}, first
+			}
+			deniedAt = time.Now()
+			return transfer.OpenedRevision{}, second
+		}
+		err := streamFilePreview(t.Context(), t.Context(), previewSource{reader: r},
+			FilePreviewRequest{FileID: catalog.FileID{1}, Mode: FilePreviewManual}, nil)
+		if err != second || r.opens != 2 || time.Since(deniedAt) != 0 || r.turn.Err() == nil {
+			t.Fatalf("unaffordable retry held priority for %v, opens=%d err=%v", time.Since(deniedAt), r.opens, err)
+		}
+	})
 }
 
 func TestPreviewDoesNotRestartAfterPublishingHeaders(t *testing.T) {

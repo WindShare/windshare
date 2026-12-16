@@ -74,8 +74,11 @@ func TestReleaseOpportunityIsLocalToOneGeneration(t *testing.T) {
 		turn, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		signal := retrySignal(t, id)
-		first := runtime.TryReserveReleaseOverlap(id)
-		last := runtime.TryReserveReleaseOverlap(id)
+		for range 2 {
+			if err := runtime.revisions.beginOpen(revisionaccess.OpenDownload); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if runtime.PrioritizeRevisionRetry(context.Background(), signal) != nil {
 			t.Fatal("unbounded retry could stall all subsequent downloads")
 		}
@@ -90,13 +93,13 @@ func TestReleaseOpportunityIsLocalToOneGeneration(t *testing.T) {
 		if release == nil {
 			t.Fatal("missing release notification")
 		}
-		first()
+		runtime.revisions.endOpen()
 		select {
 		case <-release:
 			t.Fatal("one unconfirmed completion hid another pending release")
 		default:
 		}
-		last()
+		runtime.revisions.endOpen()
 		if result := <-release; result != revisionwait.ReleaseUnconfirmed {
 			t.Fatalf("local completion produced remote confirmation: %v", result)
 		}
@@ -120,11 +123,92 @@ func TestReleaseOpportunityIsLocalToOneGeneration(t *testing.T) {
 	})
 }
 
+type pausedRevisionDecoder struct {
+	RecordDecoder
+	entered chan struct{}
+	proceed chan struct{}
+}
+
+func (d pausedRevisionDecoder) DecodeRevision(file catalog.FileID, chunk uint32, data []byte) (content.FileRevisionDescriptor, error) {
+	close(d.entered)
+	<-d.proceed
+	return d.RecordDecoder.DecodeRevision(file, chunk, data)
+}
+
+func TestRetryObservesLeaseAlreadyGrantedDuringOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{
+		{"registered", nil},
+		{"compensated", errors.New("rejected descriptor")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newVerticalFixture(t)
+				config := f.receiverConfig
+				decoder := pausedRevisionDecoder{config.RecordDecoder, make(chan struct{}), make(chan struct{})}
+				if tc.wantErr != nil {
+					decoder.RecordDecoder = failingRecordDecoder{err: tc.wantErr}
+				}
+				config.RecordDecoder = decoder
+				factory, err := NewFactory(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				trackReceiverFactory(factory)
+				sender, receiver := connectVerticalPair(t, f.senderFactory, factory)
+				defer sender.Close()
+				defer receiver.Close()
+
+				// The sender has charged the lease but the receiver has no handle yet.
+				downloads := receiverTransferDependencies{runtime: receiver}
+				done := make(chan error, 1)
+				go func() {
+					opened, err := downloads.OpenRevision(t.Context(), f.fileID)
+					if err == nil {
+						err = downloads.ReleaseRevision(t.Context(), opened.Handle)
+					}
+					done <- err
+				}()
+				select {
+				case <-decoder.entered:
+				case err := <-done:
+					t.Fatalf("open ended before decoding: %v", err)
+				}
+				turn, yield := context.WithTimeout(t.Context(), time.Second)
+				defer yield()
+				priority := receiver.PrioritizeRevisionRetry(turn, retrySignal(t, receiver.ProtocolSessionID()))
+				if priority == nil {
+					close(decoder.proceed)
+					t.Fatal("in-flight download prevented priority registration")
+				}
+				release := priority.WatchRelease()
+				close(decoder.proceed)
+				if err := <-done; !errors.Is(err, tc.wantErr) {
+					t.Fatalf("open/cleanup: %v", err)
+				}
+				select {
+				case result := <-release:
+					if result != revisionwait.ReleaseConfirmed {
+						t.Fatalf("missing authenticated release: %v", result)
+					}
+				default:
+					t.Fatal("missed the release of an in-flight OPEN")
+				}
+			})
+		})
+	}
+}
+
 func TestIdleRetryProtectsAdmissionWithoutWaitingForRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		id := protocolsession.ProtocolSessionID{1}
 		client := &receiverRevisionClient{}
 		runtime := &Runtime{lifecycle: testLifecycle{sessionID: id, ctx: t.Context()}, revisions: client}
+		// A worker can still hold its permit after the remote release was acknowledged.
+		returnPermit := runtime.TryReserveReleaseOverlap(id)
+		defer returnPermit()
 		turn, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		signal := retrySignal(t, id)

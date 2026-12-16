@@ -88,14 +88,18 @@ func (retry previewRetry) run(ctx context.Context) (opened transfer.OpenedRevisi
 	}
 	opened, err = retry.open(ctx)
 	next, busy := revisionwait.MatchCapacitySignal(err)
-	if !busy || release == nil || turn.Err() != nil || next.ProtocolSession() != owner {
+	if !busy || turn.Err() != nil || next.ProtocolSession() != owner {
 		return opened, err
 	}
 
-	// A second denial sets a new minimum. Keep the original waiter active so
-	// the backoff, intervening RPC and late confirmation share one deadline.
+	// Only another attempt on the same generation needs a fresh release.
+	// A replacement during OPEN supersedes both the old hint and its watch.
 	retry.signal = next
 	if reader.ProtocolSessionID() == owner {
+		if release == nil {
+			retry.trace("release_watch_unavailable")
+			return opened, err
+		}
 		if err := retry.wait(turn, waiter, release); err != nil {
 			return transfer.OpenedRevision{}, err
 		}

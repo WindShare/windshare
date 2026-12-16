@@ -117,11 +117,7 @@ func (client *receiverRevisionClient) OpenRevision(
 	if err := client.beginOpen(intent); err != nil {
 		return revisionaccess.Lease{}, err
 	}
-	defer func() {
-		client.mu.Lock()
-		client.opening--
-		client.mu.Unlock()
-	}()
+	defer client.endOpen()
 	result, err := requestControlResult(ctx, rpc, protocolsession.MessageOpenRevisions, body)
 	if err != nil {
 		return revisionaccess.Lease{}, err
@@ -232,6 +228,13 @@ func (client *receiverRevisionClient) compensateRemoteLease(
 	cleanupContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), remoteLeaseCleanupTimeout)
 	cleanupErr := client.releaseRemoteLease(cleanupContext, leaseID)
 	cancel()
+	// This lease never entered the registry. Its authenticated compensation
+	// can free a slot just as a normal release can, even though OPEN failed.
+	if cleanupErr == nil {
+		client.mu.Lock()
+		client.notifyRelease(true)
+		client.mu.Unlock()
+	}
 	return errors.Join(cause, cleanupErr)
 }
 

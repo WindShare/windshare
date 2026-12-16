@@ -348,6 +348,16 @@ func (w *Waiter) wait(
 	w.mu.Unlock()
 
 	callObserve(observe, snap)
+	if policy.interactive {
+		// Priority is acquired before the first wait. Its deadline can therefore
+		// expire sooner than the waiter's clock, even with identical budgets.
+		if cause := context.Cause(ctx); cause != nil {
+			return w.finish(TraceWaitCanceled, cause, WaitCanceled, observe, trace)
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining = min(remaining, deadline.Sub(now))
+		}
+	}
 	if remaining <= 0 || (policy.interactive && signal.RetryAfter() >= remaining) {
 		return w.finish(TraceBudgetPaused, ErrWaitBudgetExhausted, WaitBudgetPaused, observe, trace)
 	}
