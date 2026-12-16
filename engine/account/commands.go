@@ -117,6 +117,9 @@ func (service *Service) RequestEmail(ctx context.Context, email string) (op Oper
 	if !previous.allowsRegistrationEmail() {
 		return CommandEmail, &fault{Kind: "denied", Reason: previous.Denial}
 	}
+	if err := service.prepareDelivery(ctx, previous, replaceDelivery); err != nil {
+		return CommandEmail, err
+	}
 	var challenge Challenge
 	err = service.callWithTimeout(ctx, registrationEmailPath, "", struct {
 		Email        string `json:"email"`
@@ -193,7 +196,7 @@ func (service *Service) verifyEmailCode(ctx context.Context, revision *uint64, c
 	if len(code) == 0 || len(code) > 128 {
 		return errInvalidCode
 	}
-	if err := service.prepareVerification(ctx, previous, prompt); err != nil {
+	if err := service.prepareDelivery(ctx, previous, verifyDelivery); err != nil {
 		return err
 	}
 	// The setup secret makes retries idempotent, so the submitted email code

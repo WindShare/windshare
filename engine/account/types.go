@@ -112,12 +112,12 @@ type Snapshot struct {
 	// An operator's custom policy label is only for the escaped local share renderer.
 	PolicyReason string `json:"-"`
 	StorageErr   error  `json:"-"`
-	// A visible delivery can be retained only in memory. A delayed read
-	// must identify the exact delivery before reporting that it was saved.
-	setup              registrationKey `json:"-"`
-	registrationCodeID string          `json:"-"`
-	deliveryRevision   uint64          `json:"-"`
-	storedDeliveryID   string          `json:"-"`
+	// A visible delivery need not be published. A delayed read must not
+	// mistake the session's own projection for evidence of a write.
+	setup              registrationKey       `json:"-"`
+	registrationCodeID string                `json:"-"`
+	delivery           challenge.DeliveryKey `json:"-"`
+	deliverySource     deliverySource        `json:"-"`
 }
 
 // Equal reports whether two snapshots carry identical wire-visible state,

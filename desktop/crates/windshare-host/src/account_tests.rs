@@ -473,19 +473,15 @@ fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target
 
 #[test]
 fn published_deliveries_and_registrations_keep_their_confirmed_effects() {
-    use super::{AccountAction, AccountAttempt, AccountRecovery};
+    use super::{AccountAction, AccountAttempt};
     let receipts = engine_receipts();
     for name in ["email_delivery", "email_published"] {
-        let mut sent = receipts[name].clone();
-        assert!(sent.delivered_code());
-        sent.attempt = Some(AccountAttempt::Confirmed(
-            AccountAction::RequestProfileEmail,
-        ));
-        assert!(sent.delivered_code());
-        sent.recovery = Some(AccountRecovery::RequestEmailCode);
-        assert!(!sent.delivered_code());
+        assert_eq!(
+            receipts[name].email_continuation(),
+            Some(AccountAction::Verify)
+        );
     }
-    assert!(!receipts["mistyped_code"].delivered_code());
+    assert_eq!(receipts["mistyped_code"].email_continuation(), None);
     let mut active: super::AccountStatus = serde_json::from_value(serde_json::json!({
         "selection": "selected", "state": "ready", "account": "alice", "credential": "device",
         "active": true, "allowance": "available", "remaining_bytes": 42, "remaining_priority_seconds": 1
@@ -502,6 +498,50 @@ fn published_deliveries_and_registrations_keep_their_confirmed_effects() {
     assert!(!applied.belongs_to_registration(&active));
     active.selection = super::AccountSelection::SignedOut;
     assert!(!applied.belongs_to_registration(&active));
+}
+
+#[test]
+fn email_readback_preserves_drafts_and_returns_expired_codes_to_the_address_step() {
+    use super::AccountAction::{ConfirmProfileEmail, Email, RequestProfileEmail, Verify};
+    use super::AccountAttempt::{Confirmed, NotSubmitted};
+    use super::AccountRecovery::{CheckAccount, EnterEmailCode, RequestEmailCode, UseSessionCode};
+    use super::AccountStorageFailure::{CommitUnknown, DurabilityUncertain, WriteFailed};
+
+    let receipts = engine_receipts();
+    let checkpoint = &receipts["email_checkpoint"];
+    assert_eq!(checkpoint.attempt, Some(NotSubmitted(Email)));
+    for (request, verify) in [(Email, Verify), (RequestProfileEmail, ConfirmProfileEmail)] {
+        for (attempt, with_code) in [
+            (NotSubmitted(request), request),
+            (Confirmed(request), verify),
+            (NotSubmitted(verify), verify),
+        ] {
+            let mut receipt = checkpoint.clone();
+            receipt.attempt = Some(attempt);
+            receipt.issue.storage = Some(CommitUnknown);
+            receipt.recovery = Some(CheckAccount);
+            assert!(receipt.ends_edit());
+            assert_eq!(receipt.email_continuation(), None);
+
+            for (storage, advice, next) in [
+                (WriteFailed, UseSessionCode, with_code),
+                (DurabilityUncertain, EnterEmailCode, with_code),
+                (WriteFailed, RequestEmailCode, request),
+                (DurabilityUncertain, RequestEmailCode, request),
+            ] {
+                let mut resolved = receipt.clone();
+                resolved.issue.storage = Some(storage);
+                resolved.recovery = Some(advice);
+                assert_eq!(
+                    resolved.email_continuation(),
+                    Some(next),
+                    "{attempt:?} {advice:?}"
+                );
+                resolved.issue.selection_changed = true;
+                assert_eq!(resolved.email_continuation(), None);
+            }
+        }
+    }
 }
 
 #[test]
@@ -525,7 +565,10 @@ fn live_feedback_is_scoped_to_the_completed_request() {
     });
     assert_eq!(view.command_feedback("delivery", delivered), Some(&expired));
     assert!(view.command_feedback("other", delivered).is_none());
-    assert!(delivered.delivered_code());
+    assert_eq!(
+        delivered.email_continuation(),
+        Some(super::AccountAction::Verify)
+    );
     let incorrect = &receipts["mistyped_code"];
     let retired = &receipts["superseded_code"];
     view.operation = Some(super::AccountOperation {

@@ -373,18 +373,36 @@ impl AccountFailure {
                 ))
     }
 
-    pub const fn delivered_code(&self) -> bool {
-        !self.issue.selection_changed
-            && matches!(
-                self.attempt,
-                Some(AccountAttempt::Confirmed(
-                    AccountAction::Email | AccountAction::RequestProfileEmail
-                ))
-            )
-            && matches!(
-                self.recovery,
-                Some(AccountRecovery::EnterEmailCode | AccountRecovery::UseSessionCode)
-            )
+    // A code can expire before a delayed read settles the write. The next
+    // action follows current recovery advice without changing the original attempt.
+    pub const fn email_continuation(&self) -> Option<AccountAction> {
+        use AccountAction::{ConfirmProfileEmail, Email, RequestProfileEmail, Verify};
+        use AccountAttempt::{Confirmed, NotSubmitted};
+        use AccountRecovery::{EnterEmailCode, RequestEmailCode, UseSessionCode};
+
+        if self.issue.selection_changed {
+            return None;
+        }
+        let code_available = match self.recovery {
+            Some(EnterEmailCode | UseSessionCode) => true,
+            Some(RequestEmailCode) => false,
+            _ => return None,
+        };
+        match self.attempt {
+            // A stopped send may target a different address than the live code.
+            Some(NotSubmitted(action @ (Email | RequestProfileEmail))) => Some(action),
+            Some(Confirmed(Email) | NotSubmitted(Verify)) => {
+                Some(if code_available { Verify } else { Email })
+            }
+            Some(Confirmed(RequestProfileEmail) | NotSubmitted(ConfirmProfileEmail)) => {
+                Some(if code_available {
+                    ConfirmProfileEmail
+                } else {
+                    RequestProfileEmail
+                })
+            }
+            _ => None,
+        }
     }
 
     pub const fn offers_login(&self) -> bool {

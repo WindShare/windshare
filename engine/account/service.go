@@ -268,11 +268,8 @@ func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snap
 	if value.State == Denied && value.Failure.Code == FailureDenied {
 		value.PolicyReason = service.record.Denial
 	}
-	delivery := verificationOf(service.record).deliveryKey()
-	value.deliveryRevision = delivery.revision
-	if service.workflow.verification == nil {
-		value.storedDeliveryID = delivery.id
-	}
+	value.delivery = verificationOf(service.record).deliveryKey()
+	value.deliverySource = service.workflow.verification.source(value.delivery)
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
 	if proof := service.record.Proof; proof != nil && service.record.allowsRegistrationEmail() {
 		value.EmailCodePending = proof.Challenge.HasEmailCode(now)

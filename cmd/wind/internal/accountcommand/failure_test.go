@@ -446,3 +446,46 @@ func TestNamedAccountRecoveryAfterRevocation(t *testing.T) {
 		t.Fatalf("named account recovery: %s", got)
 	}
 }
+
+type failOnWrite struct {
+	account.Store
+	after int
+	err   error
+}
+
+func (store *failOnWrite) Update(ctx context.Context, apply func(account.Record) (account.Record, error)) (account.Record, error) {
+	if store.after == 0 {
+		return account.Record{}, store.err
+	}
+	store.after--
+	return store.Store.Update(ctx, apply)
+}
+
+func TestUnsavedEmailDeliveryRequestsANewCode(t *testing.T) {
+	now := time.Unix(100, 0)
+	store := &failOnWrite{Store: &account.MemoryStore{}, after: 1, err: syscall.ENOSPC}
+	client := reply(http.StatusOK, `{"mode":"email","id":"sent","delivery_revision":1,"expires_at":160}`)
+	service, err := account.New(account.Config{URL: "https://account.invalid", Root: [32]byte{1}, Store: store, Client: client, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	out := &lines{}
+	runner := Runner{Service: service, Output: out}
+	if code := runner.Run(t.Context(), []string{"email", "alice@example.test"}); code != command.ExitFailure {
+		t.Fatalf("email exit = %d, want failure", code)
+	}
+	got := out.String()
+	if !strings.Contains(got, "sent the verification email") || !strings.Contains(got, "disk space") || !strings.Contains(got, "wind account email") || strings.Contains(got, "wind account verify") {
+		t.Fatalf("unsaved delivery message: %s", got)
+	}
+
+	// A later invocation can see only the setup, even after storage recovers.
+	noSubmission := func(*http.Request) (*http.Response, error) {
+		t.Fatal("a new invocation submitted the previous command's code")
+		return nil, nil
+	}
+	if retry := runAccount(t, store.Store, noSubmission, "verify", "123456"); !strings.Contains(retry, "wind account email") {
+		t.Fatalf("missing resend guidance in the next invocation: %s", retry)
+	}
+}

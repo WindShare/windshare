@@ -186,8 +186,8 @@ func TestProfileDeliveryRecoveryFollowsMailbox(t *testing.T) {
 	err := s.RequestProfileEmail(ctx, start.Account, delivery.Address)
 	before, _ := s.Snapshot()
 	receipt := ResolveCommandFailure(err, before)
-	if receipt.Recovery != UseSessionCode {
-		t.Fatal("missing retained email")
+	if receipt.Recovery != UseSessionCode || before.PendingEmail != delivery {
+		t.Fatalf("lost session delivery: %+v", receipt)
 	}
 	store.full = false
 	if err := testService(t, cfg).commitLogin(ctx, initial, "alice", issued); err != nil {
@@ -199,7 +199,7 @@ func TestProfileDeliveryRecoveryFollowsMailbox(t *testing.T) {
 	after, _ := s.Snapshot()
 	got := receipt.FollowUp(after)
 	if before.Credential == after.Credential || after.PendingEmail != delivery || got.SelectionChanged || got.Recovery != UseSessionCode || ResolveCommandFailure(err, after).Recovery != UseSessionCode {
-		t.Fatalf("same mailbox and delivery lost their identity: %+v", got)
+		t.Fatalf("same account lost its session delivery: %+v", got)
 	}
 }
 
@@ -258,15 +258,22 @@ func TestRegistrationFormRejectsReplacedDeliveryOnTheExistingRead(t *testing.T) 
 	}
 }
 
-func TestReadbackDistinguishesStoredAndRetainedDelivery(t *testing.T) {
-	for _, mode := range []string{"stored", "retained", "new setup"} {
+func TestReadbackDistinguishesStoredAndUnsavedDelivery(t *testing.T) {
+	for _, mode := range []string{"stored", "unsaved", "stored over prior", "unsaved over prior", "new setup"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg, issued := accountFixture(t)
 			ctx := t.Context()
-			store := publicationFixture(t, Record{Issuer: base64.RawURLEncoding.EncodeToString(cfg.Root[:]), SetupSecret: issued.Secret})
+			now := uint64(cfg.Now().Unix())
+			initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(cfg.Root[:]), SetupSecret: issued.Secret}
+			hasPrior := mode == "stored over prior" || mode == "unsaved over prior"
+			if hasPrior {
+				initial.Proof = &Proof{Challenge: Challenge{ID: "prior", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: now + 120}}
+			}
+			store := publicationFixture(t, initial)
 			cfg.Store = store
-			store.failReadback(mode == "stored")
-			challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(cfg.Now().Unix()) + 120}
+			stored := mode == "stored" || mode == "stored over prior"
+			store.failReadback(stored)
+			challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 2, ExpiresAt: now + 120}
 			requests := 0
 			cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
 				requests++
@@ -298,13 +305,13 @@ func TestReadbackDistinguishesStoredAndRetainedDelivery(t *testing.T) {
 				t.Fatalf("lost the confirmed delivery on readback: %+v", got)
 			}
 			switch mode {
-			case "stored":
-				if got.Storage.Kind != StorageDurabilityUncertain || got.Recovery != EnterEmailCode {
-					t.Fatalf("stored code reported as temporary: %+v", got)
+			case "stored", "stored over prior":
+				if got.Storage.Kind != StorageDurabilityUncertain || got.Recovery != EnterEmailCode || current.registrationCodeID != challenge.ID {
+					t.Fatalf("stored code was not adopted: %+v code=%q", got, current.registrationCodeID)
 				}
-			case "retained":
-				if got.Storage.Kind != StorageWriteFailed || got.Recovery != UseSessionCode {
-					t.Fatalf("lost the retained code: %+v", got)
+			case "unsaved", "unsaved over prior":
+				if got.Storage.Kind != StorageWriteFailed || got.Recovery != UseSessionCode || current.registrationCodeID != challenge.ID {
+					t.Fatalf("lost the latest session delivery: %+v pending=%v", got, current.EmailCodePending)
 				}
 			default:
 				if got.Code != FailureSetupChanged || got.Recovery != "" || current.EmailCodePending {

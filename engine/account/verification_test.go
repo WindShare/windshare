@@ -51,6 +51,107 @@ func TestVerificationReplacementSurvivesFailedWrite(t *testing.T) {
 	}
 }
 
+func TestRegistrationRetirementSurvivesRestoredSteps(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	ctx := t.Context()
+	original := registrationWithCode(cfg, issued)
+	code := original.registrationChallenge()
+	prompt := Challenge{Mode: emailChallenge, ExpiresAt: code.ExpiresAt}
+	work := Challenge{Mode: workChallenge, ID: "work", Bits: 8, ExpiresAt: code.ExpiresAt}
+	store := &MemoryStore{record: original}
+	cfg.Store = store
+	requests := 0
+	cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+		requests++
+		return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: prompt}), nil
+	})
+	s := testService(t, cfg)
+	if err := s.VerifyLatestEmailCode(ctx, "exhausted"); !errors.Is(err, errEmailCodeRejected) {
+		t.Fatal(err)
+	}
+
+	restore := func(record Record, state State, action RecoveryAction) {
+		t.Helper()
+		if _, err := store.Update(ctx, func(Record) (Record, error) { return record, nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ReloadSelection(ctx); err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := s.Snapshot()
+		if snap.State != state || snap.Recovery != action || snap.EmailCodePending != (action == EnterEmailCode) {
+			t.Fatalf("restored %q: state=%s recovery=%s pending=%t", record.registrationChallenge().Mode, snap.State, snap.Recovery, snap.EmailCodePending)
+		}
+	}
+
+	// The prompt from before delivery has no retirement history.
+	step := Record{SetupSecret: original.SetupSecret, Proof: &Proof{Challenge: prompt}}
+	restore(step, EmailRequired, RequestEmailCode)
+	restore(original, EmailRequired, RequestEmailCode)
+	if err := s.VerifyEmailCodeForDelivery(ctx, code.DeliveryRevision, "obsolete"); !errors.Is(err, errEmailRequired) || requests != 1 {
+		t.Fatalf("retired delivery submitted: %v, requests=%d", err, requests)
+	}
+
+	step.Proof = nil
+	restore(step, Pending, "")
+	restore(original, Pending, "")
+	step.Proof = &Proof{Challenge: work}
+	restore(step, RegistrationRequired, "")
+	restore(original, RegistrationRequired, "")
+
+	newer := code
+	newer.ID, newer.DeliveryRevision = "newer", code.DeliveryRevision+1
+	restore(Record{SetupSecret: original.SetupSecret, Proof: &Proof{Challenge: newer}}, EmailRequired, EnterEmailCode)
+	restore(step, RegistrationRequired, "")
+	restore(original, RegistrationRequired, "")
+	original.SetupSecret = "another-setup"
+	restore(original, EmailRequired, EnterEmailCode)
+}
+
+func TestRegistrationRetirementSurvivesDeliveryCheckpoint(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	ctx := t.Context()
+	const retired, laterRetirement, current = 1, 2, 3
+	next := profileDelivery(cfg, "current", current).Challenge
+	disk := &MemoryStore{record: Record{SetupSecret: issued.Secret, RetiredDeliveryRevision: retired}}
+	store := &toggleWriteStore{Store: disk}
+	cfg.Store = store
+	cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == registrationEmailPath {
+			store.full = true
+			return accountReply(t, http.StatusOK, next), nil
+		}
+		// Another writer can learn about a prior rejection while the same
+		// delivered code is being checked. The retry still belongs to that code.
+		if _, err := disk.Update(ctx, func(saved Record) (Record, error) {
+			if saved.registrationChallenge() != next || saved.RetiredDeliveryRevision != retired {
+				t.Fatal("checkpoint lost the delivery or its retirement history")
+			}
+			saved.RetiredDeliveryRevision = laterRetirement
+			return saved, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: next}), nil
+	})
+	s := testService(t, cfg)
+	// Only the running service still knows the earlier delivery was rejected.
+	if _, err := disk.Update(ctx, func(Record) (Record, error) { return Record{SetupSecret: issued.Secret}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RequestEmail(ctx, "new@example.test"); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("expected unsaved delivery: %v", err)
+	}
+	store.full = false
+	if err := s.VerifyEmailCodeForDelivery(ctx, next.DeliveryRevision, "typo"); !errors.Is(err, errEmailCodeIncorrect) {
+		t.Fatalf("expected a retry on the current code: %v", err)
+	}
+	saved, err := disk.Load(ctx)
+	if err != nil || saved.registrationChallenge() != next || saved.RetiredDeliveryRevision != laterRetirement {
+		t.Fatalf("retry: delivery=%d retired=%d err=%v", saved.registrationChallenge().DeliveryRevision, saved.RetiredDeliveryRevision, err)
+	}
+}
+
 func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 	for _, profile := range []bool{false, true} {
 		name := "registration"
@@ -80,6 +181,11 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 				case "/v1/accounts/profile/email":
 					return accountReply(t, http.StatusOK, PendingEmail{Address: target, Challenge: delivered}), nil
 				}
+				// The checkpoint must precede the request and must never contain the answer.
+				saved, err := store.Load(request.Context())
+				if err != nil || verificationOf(saved).challenge() != delivered || saved.Proof != nil && saved.Proof.Solution != "" {
+					t.Fatalf("wrong checkpoint before verification: %v", err)
+				}
 				var input struct{ Challenge string }
 				if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.Challenge != delivered.ID {
 					t.Fatalf("submitted stale challenge: %v", err)
@@ -91,12 +197,14 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 			})
 			s := testService(t, config)
 			before, _ := s.Snapshot()
-			var err error
-			if profile {
-				err = s.RequestProfileEmail(t.Context(), before.Account, target)
-			} else {
-				_, err = s.RequestEmail(t.Context(), target)
+			send := func() error {
+				if profile {
+					return s.RequestProfileEmail(t.Context(), before.Account, target)
+				}
+				_, err := s.RequestEmail(t.Context(), target)
+				return err
 			}
+			err := send()
 			if !errors.Is(err, syscall.ENOSPC) {
 				t.Fatal(err)
 			}
@@ -114,10 +222,15 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 				if profile {
 					return s.ConfirmProfileEmail(t.Context(), before.Account, delivered.ID, "ok")
 				}
-				return s.VerifyLatestEmailCode(t.Context(), "ok")
+				return s.VerifyEmailCodeForDelivery(t.Context(), pending.RegistrationCodeRevision, "ok")
 			}
-			if err := verify(); !errors.Is(err, syscall.ENOSPC) || calls != 1 || remoteOutcome(err) != NotSubmitted {
-				t.Fatalf("consumed a code with unavailable storage: %v, calls=%d", err, calls)
+			for _, retry := range []func() error{verify, verify, send} {
+				err := retry()
+				current, _ := s.Snapshot()
+				receipt := ResolveCommandFailure(err, current)
+				if !errors.Is(err, syscall.ENOSPC) || calls != 1 || receipt.Attempt.Outcome != NotSubmitted || receipt.Recovery != UseSessionCode {
+					t.Fatalf("failed checkpoint: %+v, calls=%d", receipt, calls)
+				}
 			}
 			store.full = false
 			err = verify()
@@ -158,6 +271,13 @@ func TestDeliveryAdviceExpiresWithTheOriginalChallenge(t *testing.T) {
 	sent := ResolveCommandFailure(err, active)
 	now = now.Add(time.Minute)
 	check(RequestEmailCode)
+	expired, _ := service.Snapshot()
+	if got := sent.FollowUp(expired); got != ResolveCommandFailure(err, expired) || got.Recovery != RequestEmailCode {
+		t.Fatalf("stale session advice: %+v", got)
+	}
+	if err := service.VerifyEmailCodeForDelivery(t.Context(), challenge.DeliveryRevision, "expired"); !errors.Is(err, errEmailCodeRejected) || remoteOutcome(err) != NotSubmitted {
+		t.Fatalf("expired session delivery submitted: %v", err)
+	}
 	challenge.ID = "replaced"
 	challenge.DeliveryRevision++
 	challenge.ExpiresAt += 120
