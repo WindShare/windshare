@@ -1,3 +1,4 @@
+import { linkAbortSignals } from '../contracts/cancellation'
 import type { ReconnectClock } from './recovery-clock'
 
 // Short verification window after confirmed OS wake or network recovery so
@@ -97,12 +98,12 @@ export class RecoveryWake {
 
   async sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted()
-    const delay = new AbortController()
+    const delay = linkAbortSignals(signal)
     let wake!: () => void
     const requested = new Promise<void>(resolve => { wake = resolve })
     this.#waiting.add(wake)
     try {
-      await Promise.race([requested, clock.sleep(milliseconds, AbortSignal.any([signal, delay.signal]))])
+      await Promise.race([requested, clock.sleep(milliseconds, delay.signal)])
       signal.throwIfAborted()
     } finally {
       this.#waiting.delete(wake)

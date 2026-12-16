@@ -1,3 +1,4 @@
+import { linkAbortSignals } from '../../contracts/cancellation'
 import { BandwidthWaitError } from '../../contracts/capacity'
 import type { FrameChannel } from '../../contracts/channel'
 import { RelayEndpointFailure } from '../relay-selection/race'
@@ -27,8 +28,8 @@ export async function runInitialJoinAttempt<T>(options: AttemptOptions<T>): Prom
   const startedAt = options.now()
   const fastDeadline = Math.min(options.deadline, startedAt + FAST_ATTEMPT_MILLISECONDS)
   const finalDeadline = Math.min(options.deadline, startedAt + MAXIMUM_ATTEMPT_MILLISECONDS)
-  const timeout = new AbortController()
-  const signal = AbortSignal.any([options.parent, timeout.signal])
+  const timeout = linkAbortSignals(options.parent)
+  const { signal } = timeout
   const handshakes = new Map<FrameChannel, { relayBase: string; signal: AbortSignal }>()
   const attempt: InitialJoinAttempt = {
     signal,
@@ -78,6 +79,7 @@ export async function runInitialJoinAttempt<T>(options: AttemptOptions<T>): Prom
     return await runAbortableConnection(signal, () => options.connect(attempt), options.close)
   } finally {
     clearTimeout(timer)
+    timeout.unlink()
     handshakes.clear()
   }
 }

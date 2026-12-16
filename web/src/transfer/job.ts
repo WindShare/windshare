@@ -1,3 +1,4 @@
+import { withAbortSignals } from '../contracts/cancellation'
 import type { CatalogClient } from '../catalog/client'
 import type { ShareDescriptor } from '../catalog/records'
 import type { FrozenSelectionPolicy } from '../catalog/selection'
@@ -179,29 +180,30 @@ export class TransferJob {
       this.#tracker.snapshot().materializedBytes > 0n && [...this.#activeWrites].every(file => file.durable)
   }
 
-  async checkpointActive(signal: AbortSignal): Promise<ActiveCheckpointSummary> {
-    const round = AbortSignal.any([signal, this.#abort.signal])
-    let savedFiles = 0, skippedFiles = 0, failedFiles = 0
-    let savedBytes = 0n
-    for (const file of [...this.#activeWrites]) {
-      if (round.aborted || this.#finished) break
-      try {
-        const cut = await file.checkpointOnDisconnect(round)
-        if (cut?.outcome === 'saved') {
-          savedFiles += 1
-          savedBytes += cut.savedBytes
-        } else if (cut?.outcome === 'skipped') {
-          skippedFiles += 1
+  checkpointActive(signal: AbortSignal): Promise<ActiveCheckpointSummary> {
+    return withAbortSignals([signal, this.#abort.signal], async round => {
+      let savedFiles = 0, skippedFiles = 0, failedFiles = 0
+      let savedBytes = 0n
+      for (const file of [...this.#activeWrites]) {
+        if (round.aborted || this.#finished) break
+        try {
+          const cut = await file.checkpointOnDisconnect(round)
+          if (cut?.outcome === 'saved') {
+            savedFiles += 1
+            savedBytes += cut.savedBytes
+          } else if (cut?.outcome === 'skipped') {
+            skippedFiles += 1
+          }
+        } catch (error) {
+          failedFiles += 1
+          this.#handleOutputFailure(error)
         }
-      } catch (error) {
-        failedFiles += 1
-        this.#handleOutputFailure(error)
       }
-    }
-    return {
-      allReceivedSaved: !round.aborted && skippedFiles === 0 && failedFiles === 0 && this.allReceivedSaved,
-      savedFiles, skippedFiles, failedFiles, savedBytes,
-    }
+      return {
+        allReceivedSaved: !round.aborted && skippedFiles === 0 && failedFiles === 0 && this.allReceivedSaved,
+        savedFiles, skippedFiles, failedFiles, savedBytes,
+      }
+    })
   }
 
   #handleOutputFailure(error: unknown): boolean {

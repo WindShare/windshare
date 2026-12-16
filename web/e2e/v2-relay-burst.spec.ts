@@ -10,7 +10,13 @@ const FILE_BYTES = 17 * 1024 * 1024
 const PRODUCTION_BLOCK_BYTES = 1024 * 1024
 const DOWNLOAD_TIMEOUT_MILLISECONDS = 20_000
 
-test('a production-size relay burst preserves the session and downloaded bytes', async ({ page }) => {
+test('a production-size relay burst preserves the session and downloaded bytes', async ({ browserName, page }) => {
+  // Exercise the full join and transfer path on WebKit versions without signal composition.
+  if (browserName === 'webkit') {
+    await page.addInitScript(() => {
+      Object.defineProperty(AbortSignal, 'any', { configurable: true, value: undefined })
+    })
+  }
   const stack = new DirectProductStack('relay-burst-backpressure')
   const payload = randomBytes(FILE_BYTES)
   let relayClosures = 0
