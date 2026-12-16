@@ -373,9 +373,8 @@ impl AccountFailure {
                 ))
     }
 
-    // An existing delivery can belong to a different address. Only a confirmed
-    // send advances the user's draft to verification. A stopped request can
-    // still be retried after the older code expires.
+    // A code can expire before a delayed read settles the write. The next
+    // action follows current recovery advice without changing the original attempt.
     pub const fn email_continuation(&self) -> Option<AccountAction> {
         use AccountAction::{ConfirmProfileEmail, Email, RequestProfileEmail, Verify};
         use AccountAttempt::{Confirmed, NotSubmitted};
@@ -384,19 +383,24 @@ impl AccountFailure {
         if self.issue.selection_changed {
             return None;
         }
-        match (self.attempt, self.recovery) {
-            (
-                Some(NotSubmitted(action @ (Email | RequestProfileEmail))),
-                Some(EnterEmailCode | UseSessionCode | RequestEmailCode),
-            ) => Some(action),
-            (
-                Some(Confirmed(Email) | NotSubmitted(Verify)),
-                Some(EnterEmailCode | UseSessionCode),
-            ) => Some(Verify),
-            (
-                Some(Confirmed(RequestProfileEmail) | NotSubmitted(ConfirmProfileEmail)),
-                Some(EnterEmailCode | UseSessionCode),
-            ) => Some(ConfirmProfileEmail),
+        let code_available = match self.recovery {
+            Some(EnterEmailCode | UseSessionCode) => true,
+            Some(RequestEmailCode) => false,
+            _ => return None,
+        };
+        match self.attempt {
+            // A stopped send may target a different address than the live code.
+            Some(NotSubmitted(action @ (Email | RequestProfileEmail))) => Some(action),
+            Some(Confirmed(Email) | NotSubmitted(Verify)) => {
+                Some(if code_available { Verify } else { Email })
+            }
+            Some(Confirmed(RequestProfileEmail) | NotSubmitted(ConfirmProfileEmail)) => {
+                Some(if code_available {
+                    ConfirmProfileEmail
+                } else {
+                    RequestProfileEmail
+                })
+            }
             _ => None,
         }
     }

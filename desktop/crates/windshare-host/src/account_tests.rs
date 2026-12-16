@@ -473,20 +473,13 @@ fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target
 
 #[test]
 fn published_deliveries_and_registrations_keep_their_confirmed_effects() {
-    use super::{AccountAction, AccountAttempt, AccountRecovery};
+    use super::{AccountAction, AccountAttempt};
     let receipts = engine_receipts();
     for name in ["email_delivery", "email_published"] {
-        let mut sent = receipts[name].clone();
-        assert_eq!(sent.email_continuation(), Some(AccountAction::Verify));
-        sent.attempt = Some(AccountAttempt::Confirmed(
-            AccountAction::RequestProfileEmail,
-        ));
         assert_eq!(
-            sent.email_continuation(),
-            Some(AccountAction::ConfirmProfileEmail)
+            receipts[name].email_continuation(),
+            Some(AccountAction::Verify)
         );
-        sent.recovery = Some(AccountRecovery::RequestEmailCode);
-        assert_eq!(sent.email_continuation(), None);
     }
     assert_eq!(receipts["mistyped_code"].email_continuation(), None);
     let mut active: super::AccountStatus = serde_json::from_value(serde_json::json!({
@@ -508,37 +501,46 @@ fn published_deliveries_and_registrations_keep_their_confirmed_effects() {
 }
 
 #[test]
-fn stopped_email_requests_keep_their_intent_across_readback_and_expiry() {
+fn email_readback_preserves_drafts_and_returns_expired_codes_to_the_address_step() {
     use super::AccountAction::{ConfirmProfileEmail, Email, RequestProfileEmail, Verify};
-    use super::AccountAttempt::NotSubmitted;
+    use super::AccountAttempt::{Confirmed, NotSubmitted};
     use super::AccountRecovery::{CheckAccount, EnterEmailCode, RequestEmailCode, UseSessionCode};
+    use super::AccountStorageFailure::{CommitUnknown, DurabilityUncertain, WriteFailed};
 
     let receipts = engine_receipts();
     let checkpoint = &receipts["email_checkpoint"];
     assert_eq!(checkpoint.attempt, Some(NotSubmitted(Email)));
     for (request, verify) in [(Email, Verify), (RequestProfileEmail, ConfirmProfileEmail)] {
-        let mut stopped = checkpoint.clone();
-        stopped.attempt = Some(NotSubmitted(request));
-        for advice in [
-            CheckAccount,
-            UseSessionCode,
-            EnterEmailCode,
-            RequestEmailCode,
+        for (attempt, with_code) in [
+            (NotSubmitted(request), request),
+            (Confirmed(request), verify),
+            (NotSubmitted(verify), verify),
         ] {
-            stopped.recovery = Some(advice);
-            assert_eq!(
-                stopped.email_continuation(),
-                (advice != CheckAccount).then_some(request)
-            );
-            let mut verification = stopped.clone();
-            verification.attempt = Some(NotSubmitted(verify));
-            assert_eq!(
-                verification.email_continuation(),
-                matches!(advice, UseSessionCode | EnterEmailCode).then_some(verify)
-            );
+            let mut receipt = checkpoint.clone();
+            receipt.attempt = Some(attempt);
+            receipt.issue.storage = Some(CommitUnknown);
+            receipt.recovery = Some(CheckAccount);
+            assert!(receipt.ends_edit());
+            assert_eq!(receipt.email_continuation(), None);
+
+            for (storage, advice, next) in [
+                (WriteFailed, UseSessionCode, with_code),
+                (DurabilityUncertain, EnterEmailCode, with_code),
+                (WriteFailed, RequestEmailCode, request),
+                (DurabilityUncertain, RequestEmailCode, request),
+            ] {
+                let mut resolved = receipt.clone();
+                resolved.issue.storage = Some(storage);
+                resolved.recovery = Some(advice);
+                assert_eq!(
+                    resolved.email_continuation(),
+                    Some(next),
+                    "{attempt:?} {advice:?}"
+                );
+                resolved.issue.selection_changed = true;
+                assert_eq!(resolved.email_continuation(), None);
+            }
         }
-        stopped.issue.selection_changed = true;
-        assert_eq!(stopped.email_continuation(), None);
     }
 }
 
