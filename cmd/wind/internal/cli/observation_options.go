@@ -2,8 +2,8 @@ package cli
 
 import (
 	"errors"
-	"flag"
 
+	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/internal/diaglog"
 )
 
@@ -84,14 +84,20 @@ func (selection *observationTraceSelection) selectTarget(mode observationTraceMo
 	selection.targetErr = err
 }
 
-func bindObservationOptions(flags *flag.FlagSet, options *observationOptions) error {
+func bindObservationOptions(flags *command.FlagSet, options *observationOptions) error {
 	if flags == nil || options == nil {
 		return errObservationOptionsUnavailable
 	}
-	flags.BoolVar(&options.verbose, "v", false, "show diagnostic milestones")
-	flags.BoolVar(&options.verbose, "verbose", false, "show diagnostic milestones")
-	flags.Var(observationTraceFlag{selection: &options.trace, mode: observationTraceExact}, "trace", "write privacy-safe NDJSON trace to an exact new file")
-	flags.Var(observationTraceFlag{selection: &options.trace, mode: observationTraceDirectory}, "trace-dir", "write privacy-safe NDJSON trace to a generated file in this directory, creating it if needed")
+	flags.BoolVar(&options.verbose, false, command.Option{
+		Name: "verbose", Aliases: []string{"v"}, Usage: "show diagnostic milestones",
+	})
+	flags.Var(observationTraceFlag{selection: &options.trace, mode: observationTraceExact}, command.Option{
+		Name: "trace", Placeholder: "file", Usage: "write privacy-safe NDJSON trace to an exact new file",
+	})
+	flags.Var(observationTraceFlag{selection: &options.trace, mode: observationTraceDirectory}, command.Option{
+		Name: "trace-dir", Placeholder: "directory",
+		Usage: "write privacy-safe NDJSON trace to a generated file in this directory, creating it if needed",
+	})
 	return nil
 }
 

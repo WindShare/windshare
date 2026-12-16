@@ -60,7 +60,7 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 ## Download
 
 ```text
-wind get <link> [-o <directory>] [--only <path>]... [--redownload] [--key <key>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>]
+wind get <link> [-o <directory>] [--only <path>]... [--redownload] [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>]
 ```
 
 - `--wait-timeout` limits the wait for the first connection and each later reconnection; `0` uses the default first-join limit and waits indefinitely after joining. A bare integer is seconds (`10` or `10s`).
@@ -110,7 +110,7 @@ CLI and desktop senders use the same `config.json`. Configure up to eight servic
 ## Resume
 
 ```text
-wind resume retry [-o <directory>] [--operation <id>] [--only <path>]... [--wait-timeout <duration>] <link>
+wind resume retry [-o <directory>] [--operation <id>] [--only <path>]... [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>] <link>
 wind resume list -o <directory>
 wind resume discard -o <directory> --item <N>
 ```
@@ -121,7 +121,7 @@ wind resume discard -o <directory> --item <N>
 - Delivered files stay completed within a task even after being moved or deleted. If the sender cannot verify a file's revision, its saved ranges stay on disk. Retry with the same link once the source is available. Only matching revisions can reuse those ranges. Checkpoints survive normal exit; a crash may lose the latest unsaved ranges. See [native output](native-output.md).
 - Items whose source changed after the link was created are listed as `changed at the source` and need a new link; when nothing else is unfinished, the download stops and automatically removes its unfinished `.windshare-tmp/<op>/` scratch directory while keeping completed files.
 - When a share has stopped, ask for a new link; once confirmed while owning the operation, unfinished `.windshare-tmp/<op>/` scratch data is automatically removed while keeping completed files.
-- `resume list` shows recovery state and blocked items.
+- `resume list -o <directory>` shows recovery state, blocked items and the `operation_id` for `resume retry --operation`.
 - `resume discard` re-lists the inventory and confirms the selected operation before removing its private `.windshare-tmp/<op>/` scratch directory. Published and unrelated files in the destination remain.
 
 Ctrl-C, SIGTERM, and SIGHUP request graceful shutdown and return the command's normal exit status. Repeated SIGTERM/SIGHUP keep cleanup running; a second Ctrl-C forces exit 130. `nohup` keeps ignoring SIGHUP.
@@ -130,9 +130,11 @@ Canceling `share` before publication exits 0 after successful cleanup and report
 
 ## Diagnostics
 
-- `-v`, `--verbose`: writes milestone and connection diagnostics to stderr (`share`, `get`, `config import`).
-- `--trace <file>`: writes one run's structured NDJSON trace to a new file (`share`, `get`).
-- `--trace-dir <directory>`: writes a run-specific NDJSON trace file in `<directory>` (`share`, `get`).
+`share`, `get` and `resume retry` support these diagnostics.
+
+- `-v` or `--verbose` writes milestones to stderr. `config import` also accepts this option.
+- `--trace <file>` writes one run's NDJSON trace to a new file.
+- `--trace-dir <directory>` generates a trace file in that directory.
 
 Traces record lifecycle, connectivity, catalog, content, and provider diagnostics while redacting links, keys, credentials, and file content.
 

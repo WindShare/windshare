@@ -6,7 +6,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -46,7 +45,9 @@ const (
 	helpSynopsis    = command.Name + " help [command [subcommand]]"
 )
 
-const usageText = `Usage:
+func usageText() string {
+	const getOptions = "[--only <path>]... [--redownload] [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>] [-v|--verbose] [--trace <file>|--trace-dir <directory>]"
+	return `Usage:
   ` + command.Name + ` share <path...> [--relay <url>]... [--configured-relays-only] [--block-size <bytes>] [--split-key] [--front-url <url>] [--browser-trace] [-v|--verbose] [--trace <file>|--trace-dir <directory>]
   ` + command.Name + ` s <path...> [options] (alias for share)
       Commit selected roots, wait for relay registration, print a suite-02 link, and scan descendants on demand.
@@ -56,8 +57,8 @@ const usageText = `Usage:
       --configured-relays-only disables built-in candidates for this share.
       --relay overrides the saved candidate set, retaining credentials for matching addresses.
 
-  ` + command.Name + ` get <link> [--only <path>]... [--redownload] [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>] [-v|--verbose] [--trace <file>|--trace-dir <directory>]
-  ` + command.Name + ` get -o <directory> <link> [--only <path>]... [--redownload] [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>] [-v|--verbose] [--trace <file>|--trace-dir <directory>]
+  ` + command.Name + ` get <link> ` + getOptions + `
+  ` + command.Name + ` get -o <directory> <link> ` + getOptions + `
       Save one ordinary named result inside the output container; -o defaults to the current directory.
       Compatible active downloads reuse their frozen result name and verified progress.
       --redownload starts a separate download in a new reserved destination while retaining existing progress.
@@ -76,29 +77,30 @@ const usageText = `Usage:
   ` + relayCancelSynopsis + `
       Cancel a pending enrollment.
 
-` + accountcommand.Synopsis + `
+` + accountcommand.Synopsis() + `
       Manage the account shared with the desktop app. Login applies to new shares.
 
-  ` + configcommand.Synopsis + `
+  ` + configcommand.Synopsis() + `
       Validate and replace sharing defaults. --front-url saves the website address; '-' reads JSON from stdin.
 
-  ` + networkcommand.DoctorSynopsis + `
-  ` + networkcommand.SetupSynopsis + `
+  ` + networkcommand.DoctorSynopsis() + `
+  ` + networkcommand.SetupSynopsis() + `
 
   ` + resumecommand.RetrySynopsis + `
       Continue an existing download with its original link and selection.
 
-  ` + resumecommand.ListSynopsis + `
+  ` + resumecommand.ListSynopsis() + `
       List destination-owned incomplete, resumable, cleanup-pending, and attention state.
       Locally ambiguous children are reported as item-blocked.
 
-  ` + resumecommand.DiscardSynopsis + `
+  ` + resumecommand.DiscardSynopsis() + `
       Re-list and exactly confirm one operation on a terminal before removing its .windshare-tmp/<op>/ scratch directory.
       Published and unrelated files in the destination are always preserved.
 
   ` + versionSynopsis + `
   ` + helpSynopsis + `
 `
+}
 
 // App 是一次 CLI 调用的执行环境;字段即全部外部依赖。
 type App struct {
@@ -487,7 +489,7 @@ func (a *App) newApplication(diagnosticSink diagnostics.Sink) (*engine.Engine, e
 }
 
 func (a *App) usage() {
-	a.stderrLines().WriteLines(usageText)
+	a.stderrLines().WriteLines(usageText())
 }
 
 // writeCompleteLine commits exactly one line outside a command event runtime.
@@ -526,8 +528,7 @@ func (outcome requestParseOutcome) exitCode() int {
 }
 
 func (a *App) projectFlagParse(
-	name string,
-	fs *flag.FlagSet,
+	fs *command.FlagSet,
 	synopsis string,
 	err error,
 ) requestParseOutcome {
@@ -538,7 +539,7 @@ func (a *App) projectFlagParse(
 		command.WriteFlagHelp(a.stderrLines(), fs, synopsis)
 		return requestParseHelp
 	}
-	a.writeCompleteLine("%s: %v", name, err)
+	a.writeCompleteLine("%s: %v", fs.Name(), err)
 	if errors.Is(err, command.ErrInternal) {
 		return requestParseInternalFailure
 	}

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"errors"
-	"flag"
 	"fmt"
 	"slices"
 	"strconv"
@@ -38,10 +37,12 @@ type shareFlagValues struct {
 
 // newShareFlagSet builds the share FlagSet shared by argument parsing and
 // "wind help share" so help rendering cannot drift from or trigger request I/O.
-func newShareFlagSet() (*flag.FlagSet, *shareFlagValues, error) {
+func newShareFlagSet() (*command.FlagSet, *shareFlagValues, error) {
 	flags := command.NewFlagSet("share")
 	values := &shareFlagValues{}
-	flags.Func("relay", "override saved relay selection; repeat to use multiple relays", func(value string) error {
+	flags.Func(command.Option{
+		Name: "relay", Placeholder: "url", Usage: "override saved relay selection; repeat to use multiple relays",
+	}, func(value string) error {
 		if value == "" {
 			return command.OptionError("--relay URL must not be empty")
 		}
@@ -54,8 +55,11 @@ func newShareFlagSet() (*flag.FlagSet, *shareFlagValues, error) {
 		values.relayURLs = append(values.relayURLs, value)
 		return nil
 	})
-	flags.Func("block-size", fmt.Sprintf("file-local block size in `bytes`; 0 uses the default, otherwise a power of two from %d to %d",
-		catalog.MinChunkSize, catalog.MaxChunkSize), func(value string) error {
+	flags.Func(command.Option{
+		Name: "block-size", Placeholder: "bytes",
+		Usage: fmt.Sprintf("file-local block size in bytes; 0 uses the default, otherwise a power of two from %d to %d",
+			catalog.MinChunkSize, catalog.MaxChunkSize),
+	}, func(value string) error {
 		parsed, err := parseBlockSize(value)
 		if err != nil {
 			return err
@@ -63,10 +67,12 @@ func newShareFlagSet() (*flag.FlagSet, *shareFlagValues, error) {
 		values.blockSize = parsed
 		return nil
 	})
-	flags.BoolVar(&values.splitKey, "split-key", false, "print a bare link and separate key string")
-	flags.StringVar(&values.frontURL, "front-url", "", "override the saved frontend base URL for this share")
-	flags.BoolVar(&values.configuredOnly, "configured-relays-only", false, "use only configured relays for this share")
-	flags.BoolVar(&values.browserTrace, "browser-trace", false, "enable browser diagnostics when the generated link is opened")
+	flags.BoolVar(&values.splitKey, false, command.Option{Name: "split-key", Usage: "print a bare link and separate key string"})
+	flags.StringVar(&values.frontURL, "", command.Option{
+		Name: "front-url", Placeholder: "url", Usage: "override the saved frontend base URL for this share",
+	})
+	flags.BoolVar(&values.configuredOnly, false, command.Option{Name: "configured-relays-only", Usage: "use only configured relays for this share"})
+	flags.BoolVar(&values.browserTrace, false, command.Option{Name: "browser-trace", Usage: "enable browser diagnostics when the generated link is opened"})
 	if err := bindObservationOptions(flags, &values.observation); err != nil {
 		return nil, nil, err
 	}
@@ -88,7 +94,7 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 		return shareRequest{}, requestParseInternalFailure
 	}
 	paths, err := command.ParseInterleaved(flags, args)
-	if parse := a.projectFlagParse("share", flags, shareHelpSynopsis, err); parse != requestParseReady {
+	if parse := a.projectFlagParse(flags, shareHelpSynopsis, err); parse != requestParseReady {
 		return shareRequest{}, parse
 	}
 	if err := values.observation.validate(); err != nil {
@@ -217,11 +223,10 @@ func invalidBlockSizeMessage() string {
 	)
 }
 
-func shareFrontend(flags *flag.FlagSet, override, saved string) (string, error) {
+func shareFrontend(flags *command.FlagSet, override, saved string) (string, error) {
 	// Presence matters: an explicitly empty override cannot silently restore a
 	// saved frontend the caller intended to replace.
-	explicit := false
-	flags.Visit(func(option *flag.Flag) { explicit = explicit || option.Name == "front-url" })
+	explicit := flags.WasSet("front-url")
 	if !explicit {
 		override = saved
 	}
