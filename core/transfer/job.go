@@ -243,8 +243,9 @@ type JobResult struct {
 	MissingSelectionPaths []string
 	// MissingSelectionOmissions maps each MissingSelectionPaths entry whose
 	// nearest listed ancestor directory omitted source children to that
-	// directory's catalog path: the sender may have skipped the target itself.
-	MissingSelectionOmissions map[string]string
+	// directory and its omitted count: the sender may have skipped the target
+	// itself.
+	MissingSelectionOmissions map[string]SelectionOmission
 	// SourceDriftFailure preserves the first semantic drift outcome even when its
 	// per-file or per-directory diagnostic is omitted by the retention budget.
 	SourceDriftFailure      error

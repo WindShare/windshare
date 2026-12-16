@@ -95,18 +95,18 @@ type pathResolution struct {
 	hasMissing bool
 	// omittingDirectories maps missing targets to the listed directory whose
 	// generation omitted children where the target would have been.
-	omittingDirectories map[string]string
+	omittingDirectories map[string]SelectionOmission
 }
 
-func (resolution *pathResolution) recordOmittingDirectory(directory, path string, target *targetTrie) {
+func (resolution *pathResolution) recordOmittingDirectory(omission SelectionOmission, path string, target *targetTrie) {
 	if target.terminal {
 		if resolution.omittingDirectories == nil {
-			resolution.omittingDirectories = make(map[string]string)
+			resolution.omittingDirectories = make(map[string]SelectionOmission)
 		}
-		resolution.omittingDirectories[path] = directory
+		resolution.omittingDirectories[path] = omission
 	}
 	for name, child := range target.children {
-		resolution.recordOmittingDirectory(directory, path+"/"+name, child)
+		resolution.recordOmittingDirectory(omission, path+"/"+name, child)
 	}
 }
 
@@ -182,7 +182,8 @@ func (state *resolver) resolvePathTrieChildren(
 	for _, childName := range target.childNames() {
 		entry, found := matched[childName]
 		if !found && result.Directory.OmittedCount() != 0 {
-			resolution.recordOmittingDirectory(parentPath, parentPath+"/"+childName, target.children[childName])
+			omission := SelectionOmission{Directory: parentPath, Count: result.Directory.OmittedCount()}
+			resolution.recordOmittingDirectory(omission, parentPath+"/"+childName, target.children[childName])
 		}
 		fallback, err := state.resolvePathTrieChild(
 			ctx, parentPath, childName, target.children[childName],

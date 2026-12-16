@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 )
 
 const (
@@ -243,20 +244,24 @@ func (r SelectionRules) selectedOpaqueTargetCount() int {
 	return count
 }
 
+// SelectionOmission names the listed directory that omitted source children on
+// the way to a missing selection path, with how many children it omitted.
+type SelectionOmission = ordinaryoutput.SelectionOmission
+
 // missingPathOmissions attributes each missing path target to its nearest
 // listed ancestor directory when that directory's generation omitted source
 // children, because the sender may have skipped the target itself. listed holds
-// the existing entries on the way to path targets; omitting holds the listed
-// directories whose generation reported omissions.
-func missingPathOmissions(missing []string, listed, omitting map[string]struct{}) map[string]string {
-	var attributed map[string]string
+// the existing entries on the way to path targets; omitting maps the listed
+// directories whose generation reported omissions to their omitted counts.
+func missingPathOmissions(missing []string, listed map[string]struct{}, omitting map[string]uint64) map[string]SelectionOmission {
+	var attributed map[string]SelectionOmission
 	for _, target := range missing {
 		for parent := parentCatalogPath(target); parent != ""; parent = parentCatalogPath(parent) {
-			if _, found := omitting[parent]; found {
+			if count, found := omitting[parent]; found {
 				if attributed == nil {
-					attributed = make(map[string]string)
+					attributed = make(map[string]SelectionOmission)
 				}
-				attributed[target] = parent
+				attributed[target] = SelectionOmission{Directory: parent, Count: count}
 				break
 			}
 			if _, found := listed[parent]; found {

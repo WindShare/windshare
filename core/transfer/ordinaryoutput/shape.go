@@ -24,7 +24,7 @@ var (
 // privacy-safe; callers inspect MissingPaths directly for user presentation.
 type UnmatchedSelectionError struct {
 	missingPaths        []string
-	omittingDirectories map[string]string
+	omittingDirectories map[string]SelectionOmission
 }
 
 func NewUnmatchedSelectionError(paths []string) (*UnmatchedSelectionError, error) {
@@ -63,11 +63,18 @@ func (err *UnmatchedSelectionError) MissingPaths() []string {
 	return slices.Clone(err.missingPaths)
 }
 
+// SelectionOmission names the listed directory that omitted source children on
+// the way to a missing selection path, with how many children it omitted.
+type SelectionOmission struct {
+	Directory string
+	Count     uint64
+}
+
 // OmittingDirectories maps each missing path whose nearest listed ancestor
-// directory omitted source children to that directory's catalog path. The
-// sender may have skipped the requested item itself, so absence there is not
-// proof of a receiver typo.
-func (err *UnmatchedSelectionError) OmittingDirectories() map[string]string {
+// directory omitted source children to that directory and its omitted count.
+// The sender may have skipped the requested item itself, so absence there is
+// not proof of a receiver typo.
+func (err *UnmatchedSelectionError) OmittingDirectories() map[string]SelectionOmission {
 	if err == nil {
 		return nil
 	}

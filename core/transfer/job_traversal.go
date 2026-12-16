@@ -265,7 +265,7 @@ type jobRun struct {
 	selectionResolutionFailure     error
 	selectionFailureReason         SelectionFailureReason
 	missingSelectionPaths          []string
-	missingSelectionOmissions      map[string]string
+	missingSelectionOmissions      map[string]SelectionOmission
 	matchedPaths                   map[string]struct{}
 	matchedDirectories             map[catalog.DirectoryID]struct{}
 	matchedFiles                   map[catalog.FileID]struct{}
@@ -285,7 +285,7 @@ type jobRun struct {
 	// way to path targets and the listed ones whose generation omitted children,
 	// so a proven missing target can name the folder where the sender skipped items.
 	pathAncestors       map[string]struct{}
-	omittingDirectories map[string]struct{}
+	omittingDirectories map[string]uint64
 }
 
 func newJobRun(job *TransferJob, callerCtx context.Context) (*jobRun, error) {
@@ -307,7 +307,7 @@ func newJobRun(job *TransferJob, callerCtx context.Context) (*jobRun, error) {
 		replayCacheRemaining:   job.multiPageReplayCacheBytes,
 		nodeLedger:             ledger,
 	}
-	run.pathAncestors, run.omittingDirectories = make(map[string]struct{}), make(map[string]struct{})
+	run.pathAncestors, run.omittingDirectories = make(map[string]struct{}), make(map[string]uint64)
 	if job.rules.requiresOpaqueSelectionSearch() {
 		run.opaqueSelectionEvidence = make(map[catalog.DirectoryID]opaqueSelectionEvidence)
 	}

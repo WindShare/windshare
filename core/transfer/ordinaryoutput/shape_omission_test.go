@@ -31,14 +31,14 @@ func TestResolveShapeUnmatchedPathsNameOmittingDirectory(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		targets []string
-		want    map[string]string
+		want    map[string]SelectionOmission
 	}{
-		{"absent beside omitted items", []string{"photos/link.jpg"}, map[string]string{"photos/link.jpg": "photos"}},
-		{"below an absent child of an omitting directory", []string{"photos/linked/a.jpg"}, map[string]string{"photos/linked/a.jpg": "photos"}},
+		{"absent beside omitted items", []string{"photos/link.jpg"}, map[string]SelectionOmission{"photos/link.jpg": {Directory: "photos", Count: 2}}},
+		{"below an absent child of an omitting directory", []string{"photos/linked/a.jpg"}, map[string]SelectionOmission{"photos/linked/a.jpg": {Directory: "photos", Count: 2}}},
 		{
 			"several targets below one absent child",
 			[]string{"photos/linked/a.jpg", "photos/linked/b.jpg"},
-			map[string]string{"photos/linked/a.jpg": "photos", "photos/linked/b.jpg": "photos"},
+			map[string]SelectionOmission{"photos/linked/a.jpg": {Directory: "photos", Count: 2}, "photos/linked/b.jpg": {Directory: "photos", Count: 2}},
 		},
 		{"absent in a completely listed directory", []string{"photos/nested/missing.jpg"}, nil},
 		{"below a regular file", []string{"photos/image.jpg/sub"}, nil},
@@ -46,7 +46,7 @@ func TestResolveShapeUnmatchedPathsNameOmittingDirectory(t *testing.T) {
 		{
 			"only targets beside omitted items are named",
 			[]string{"missing", "photos/link.jpg", "photos/nested/missing.jpg"},
-			map[string]string{"photos/link.jpg": "photos"},
+			map[string]SelectionOmission{"photos/link.jpg": {Directory: "photos", Count: 2}},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -63,7 +63,7 @@ func TestResolveShapeUnmatchedPathsNameOmittingDirectory(t *testing.T) {
 			}
 			if got != nil {
 				for path := range got {
-					got[path] = "mutated"
+					got[path] = SelectionOmission{Directory: "mutated"}
 				}
 				if !maps.Equal(unmatched.OmittingDirectories(), test.want) {
 					t.Fatalf("OmittingDirectories exposed internal map: %v", unmatched.OmittingDirectories())

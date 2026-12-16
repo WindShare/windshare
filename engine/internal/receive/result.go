@@ -92,8 +92,9 @@ type Result struct {
 	MissingSelectionPaths []string
 	// MissingSelectionOmissions maps each MissingSelectionPaths entry whose
 	// nearest listed ancestor directory omitted source children to that
-	// directory's catalog path, because the sender may have skipped the target.
-	MissingSelectionOmissions map[string]string
+	// directory and its omitted count, because the sender may have skipped the
+	// target.
+	MissingSelectionOmissions map[string]transfer.SelectionOmission
 	// ItemFailures is the bounded consumer-facing projection of unfinished files
 	// and directories computed once at settlement time from transfer evidence
 	// and authoritative task verdicts.
@@ -591,7 +592,7 @@ func settledMissingSelectionPaths(r transfer.JobResult) []string {
 	return slices.Clone(r.MissingSelectionPaths)
 }
 
-func settledMissingSelectionOmissions(r transfer.JobResult) map[string]string {
+func settledMissingSelectionOmissions(r transfer.JobResult) map[string]transfer.SelectionOmission {
 	if !r.ProvesMissingSelection() {
 		return nil
 	}
