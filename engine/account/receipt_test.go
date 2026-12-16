@@ -153,6 +153,8 @@ func TestAccountFailureReceipts(t *testing.T) {
 	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60})
 	_, err = fresh.RequestEmail(ctx, "new@example.test")
 	check("email_delivery", fresh, err)
+	_, err = fresh.RequestEmail(ctx, "new@example.test")
+	check("email_checkpoint", fresh, err)
 	delivered := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60}
 	pending := setup
 	pending.Proof = &Proof{Challenge: delivered}

@@ -97,8 +97,8 @@ func (receipt CommandFailure) resolve(current Snapshot) CommandFailure {
 		receipt.Recovery = CheckAccount
 		return receipt
 	}
-	if receipt.proposed.account != "" && current.selectionKey() == receipt.proposed {
-		receipt.owner = commandOwner{scope: deviceOwner, device: receipt.proposed}
+	if receipt.proposedDevice.account != "" && current.selectionKey() == receipt.proposedDevice {
+		receipt.owner = commandOwner{scope: deviceOwner, device: receipt.proposedDevice}
 	} else if current.Selection != SelectionUnknown && !receipt.owner.matches(current) {
 		return receipt.retire(current)
 	}
@@ -135,32 +135,26 @@ func (receipt CommandFailure) resolve(current Snapshot) CommandFailure {
 		default:
 			receipt.Recovery = CheckAccount
 		}
-	case receipt.sentDelivery():
-		receipt.Recovery = UseSessionCode
+	case receipt.deliveryWrite.HasDelivery():
+		receipt.Recovery = current.deliveryAdvice(receipt.Attempt.Operation)
 	default:
 		receipt.Recovery = commandRecovery(receipt, current)
 	}
 	return receipt.reconcileAdvice(current)
 }
 
-func (receipt CommandFailure) sentDelivery() bool {
-	return receipt.Attempt.Outcome == Confirmed &&
-		(receipt.Attempt.Operation == CommandEmail || receipt.Attempt.Operation == CommandRequestProfileEmail) &&
-		receipt.owner.delivery.HasDelivery()
-}
-
 // A delayed read establishes what is visible, never that the directory sync
 // succeeded. The device or delivery must match the proposed write exactly.
 func (receipt CommandFailure) settleWrite(current Snapshot) CommandFailure {
 	switch {
-	case receipt.proposed.account != "" && current.selectionKey() == receipt.proposed,
-		receipt.sentDelivery() && current.deliverySource == storedDelivery && receipt.owner.delivery == current.delivery:
+	case receipt.proposedDevice.account != "" && current.selectionKey() == receipt.proposedDevice,
+		current.deliverySource == storedDelivery && receipt.deliveryWrite == current.delivery:
 		receipt.Storage.Kind = StorageDurabilityUncertain
 	default:
 		// An edit to the same device cannot be proved by its identity alone.
 		receipt.Storage.Kind = StorageWriteFailed
 	}
-	receipt.proposed = selectionKey{}
+	receipt.proposedDevice = selectionKey{}
 	receipt.Effect = receipt.Attempt.effect(receipt.Failure)
 	return receipt
 }
@@ -171,7 +165,7 @@ func (receipt CommandFailure) retire(current Snapshot) CommandFailure {
 	changedSetup := receipt.owner.scope == registrationOwner && current.Selection == SignedOut
 	if receipt.Storage.Kind == StorageCommitUnknown {
 		receipt.Storage = StorageFailure{}
-		receipt.proposed = selectionKey{}
+		receipt.proposedDevice = selectionKey{}
 		if receipt.Code == FailureStorage {
 			receipt.Code = FailureAccountChanged
 		}
@@ -239,7 +233,10 @@ func (current Snapshot) recoveryForFailure(receipt CommandFailure) RecoveryActio
 	if op == CommandResume && (receipt.Code == FailureUnreachable || receipt.Code == FailureTimeout) {
 		return CheckRegistration
 	}
-	if (op == CommandRequestProfileEmail || op == CommandConfirmProfileEmail) && receipt.Code == FailureSetupChanged {
+	if op == CommandRequestProfileEmail && receipt.Code == FailureSetupChanged {
+		return current.deliveryAdvice(op)
+	}
+	if op == CommandConfirmProfileEmail && receipt.Code == FailureSetupChanged {
 		if current.PendingEmail.Challenge.ID == "" {
 			return CheckAccount
 		}
@@ -358,18 +355,30 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 
 func (receipt CommandFailure) deliveryReplaced(current Snapshot) bool {
 	original := receipt.owner.delivery
+	if receipt.deliveryWrite.HasDelivery() {
+		original = receipt.deliveryWrite
+	}
 	active := current.deliveryID(receipt.Attempt.Operation)
 	return current.delivery.Revision != original.Revision || active != "" && current.delivery != original
 }
 
+func (s Snapshot) deliveryAdvice(op Operation) RecoveryAction {
+	if s.deliveryID(op) == "" {
+		return RequestEmailCode
+	}
+	if s.deliverySource == sessionDelivery {
+		return UseSessionCode
+	}
+	return EnterEmailCode
+}
+
 func (receipt CommandFailure) reconcileVerification(current Snapshot) CommandFailure {
 	op := receipt.Attempt.Operation
-	active := current.deliveryID(op)
 	if receipt.deliveryReplaced(current) {
 		// An explicit stale-form refusal directs the user to the latest mail.
 		// A mistyped answer or a lost reply says nothing about the new code.
-		if active != "" && receipt.redirectsToLatestCode(current) {
-			receipt.Recovery = EnterEmailCode
+		if receipt.redirectsToLatestCode(current) {
+			receipt.Recovery = current.deliveryAdvice(op)
 			return receipt
 		}
 		return receipt.withdraw()
@@ -388,14 +397,7 @@ func (receipt CommandFailure) reconcileVerification(current Snapshot) CommandFai
 		return receipt.withdraw()
 	}
 	if receipt.Recovery == EnterEmailCode || receipt.Recovery == UseSessionCode {
-		switch {
-		case active == "":
-			receipt.Recovery = RequestEmailCode
-		case current.deliverySource == storedDelivery:
-			receipt.Recovery = EnterEmailCode
-		case current.deliverySource == sessionDelivery:
-			receipt.Recovery = UseSessionCode
-		}
+		receipt.Recovery = current.deliveryAdvice(op)
 	}
 	return receipt
 }
@@ -420,7 +422,7 @@ func (receipt CommandFailure) redirectsToLatestCode(current Snapshot) bool {
 		return receipt.Code == FailureSetupChanged && current.Recovery == EnterEmailCode
 	case CommandConfirmProfileEmail:
 		return (receipt.Code == FailureSetupChanged || receipt.Code == FailureEmailCodeRejected) &&
-			current.State != Denied && current.State != StorageError
+			current.PendingEmail.Challenge.ID != "" && current.acceptsEmailAdvice(CommandConfirmProfileEmail)
 	}
 	return false
 }

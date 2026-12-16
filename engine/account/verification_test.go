@@ -124,8 +124,11 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 				return s.VerifyEmailCodeForDelivery(t.Context(), pending.RegistrationCodeRevision, "ok")
 			}
 			for _, retry := range []func() error{verify, verify, send} {
-				if err := retry(); !errors.Is(err, syscall.ENOSPC) || calls != 1 || remoteOutcome(err) != NotSubmitted {
-					t.Fatalf("spent a code or another email with unavailable storage: %v, calls=%d", err, calls)
+				err := retry()
+				current, _ := s.Snapshot()
+				receipt := ResolveCommandFailure(err, current)
+				if !errors.Is(err, syscall.ENOSPC) || calls != 1 || receipt.Attempt.Outcome != NotSubmitted || receipt.Recovery != UseSessionCode {
+					t.Fatalf("failed checkpoint: %+v, calls=%d", receipt, calls)
 				}
 			}
 			store.full = false

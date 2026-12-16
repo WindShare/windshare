@@ -124,15 +124,16 @@ func pendingLoginMessage(snapshot account.Snapshot) string {
 }
 
 var recoveryMessages = map[account.RecoveryAction]string{
-	account.FinishLogin:         "After fixing storage, sign in again with " + loginCommand + ".",
-	account.SignInAgain:         "Sign in again with " + loginCommand + ".",
-	account.UseNewPassword:      "Try signing in with your new username and password using " + loginCommand + ".",
-	account.SignInIfConfigured:  "If you set a password, sign in with " + loginCommand + ". You can also switch accounts. To use another relay, " + humanoutput.ConfigureRelaysGuidance + ".",
-	account.CheckAccount:        checkAccount,
-	account.CheckChange:         "Refresh the account and check the updated profile before trying again.",
-	account.CheckDevice:         "Run " + command.Name + " account refresh to check this device's access.",
-	account.RetryRevocation:     "Run " + command.Name + " account revoke <credential> again with the same credential ID. You do not need access to the other device.",
-	account.CheckDelivery:       "If you cannot use the code, request another with " + command.Name + " account email <address>.",
+	account.FinishLogin:        "After fixing storage, sign in again with " + loginCommand + ".",
+	account.SignInAgain:        "Sign in again with " + loginCommand + ".",
+	account.UseNewPassword:     "Try signing in with your new username and password using " + loginCommand + ".",
+	account.SignInIfConfigured: "If you set a password, sign in with " + loginCommand + ". You can also switch accounts. To use another relay, " + humanoutput.ConfigureRelaysGuidance + ".",
+	account.CheckAccount:       checkAccount,
+	account.CheckChange:        "Refresh the account and check the updated profile before trying again.",
+	account.CheckDevice:        "Run " + command.Name + " account refresh to check this device's access.",
+	account.RetryRevocation:    "Run " + command.Name + " account revoke <credential> again with the same credential ID. You do not need access to the other device.",
+	account.CheckDelivery:      "If you cannot use the code, request another with " + command.Name + " account email <address>.",
+	// A new CLI invocation cannot access this process's in-memory delivery.
 	account.UseSessionCode:      "After fixing storage, request a new code with " + command.Name + " account email <address>.",
 	account.EnterEmailCode:      "Enter the code with " + command.Name + " account verify <code>.",
 	account.RequestEmailCode:    requestCode,

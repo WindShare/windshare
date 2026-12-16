@@ -11,17 +11,133 @@ import (
 )
 
 func deliveryOwner(cfg Config, issued session, op Operation) Record {
-	if op == CommandRequestProfileEmail {
+	if op == CommandRequestProfileEmail || op == CommandConfirmProfileEmail {
 		return cachedRecord(issued)
 	}
 	return Record{Issuer: base64.RawURLEncoding.EncodeToString(cfg.Root[:]), SetupSecret: issued.Secret}
 }
 
 func deliveredMail(op Operation, pending PendingEmail) verification {
-	if op == CommandRequestProfileEmail {
+	if op == CommandRequestProfileEmail || op == CommandConfirmProfileEmail {
 		return verification{pending: pending}
 	}
 	return verification{proof: &Proof{Challenge: pending.Challenge}}
+}
+
+func retryDelivery(ctx context.Context, s *Service, op Operation, mail PendingEmail) error {
+	status, _ := s.Snapshot()
+	switch op {
+	case CommandEmail:
+		_, err := s.RequestEmail(ctx, mail.Address)
+		return err
+	case CommandVerify:
+		return s.VerifyEmailCodeForDelivery(ctx, mail.Challenge.DeliveryRevision, "answer")
+	case CommandRequestProfileEmail:
+		return s.RequestProfileEmail(ctx, status.Account, mail.Address)
+	default:
+		return s.ConfirmProfileEmail(ctx, status.Account, mail.Challenge.ID, "answer")
+	}
+}
+
+func TestCheckpointReadbackDoesNotClaimSubmission(t *testing.T) {
+	for _, op := range []Operation{CommandEmail, CommandVerify, CommandRequestProfileEmail, CommandConfirmProfileEmail} {
+		for _, tc := range []struct {
+			name      string
+			installed bool
+			storage   StorageKind
+			recovery  RecoveryAction
+		}{
+			{"visible", true, StorageDurabilityUncertain, EnterEmailCode},
+			{"absent", false, StorageWriteFailed, UseSessionCode},
+		} {
+			t.Run(string(op)+"/"+tc.name, func(t *testing.T) {
+				cfg, issued := accountFixture(t)
+				ctx := t.Context()
+				base := deliveryOwner(cfg, issued, op)
+				store := publicationFixture(t, base)
+				store.failReadback(tc.installed)
+				cfg.Store = store
+				cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+					t.Fatal("a failed checkpoint must stop before submission")
+					return nil, nil
+				})
+				s := testService(t, cfg)
+				mail := profileDelivery(cfg, "session", 2)
+				s.retainVerification(ctx, base, deliveredMail(op, mail))
+
+				err := retryDelivery(ctx, s, op, mail)
+				unknown, _ := s.Snapshot()
+				initial := ResolveCommandFailure(err, unknown)
+				if initial.Storage.Kind != StorageCommitUnknown || initial.Recovery != CheckAccount ||
+					initial.Attempt != (Attempt{op, NotSubmitted}) {
+					t.Fatalf("unresolved checkpoint: %+v", initial)
+				}
+
+				store.readErr = nil
+				if err := s.ReloadSelection(ctx); err != nil {
+					t.Fatal(err)
+				}
+				current, _ := s.Snapshot()
+				got := initial.FollowUp(current)
+				if got != ResolveCommandFailure(err, current) || got.Attempt != initial.Attempt ||
+					got.Storage.Kind != tc.storage || got.Recovery != tc.recovery ||
+					current.deliveryID(op) != mail.Challenge.ID || store.writes != 1 {
+					t.Fatalf("checkpoint readback: %+v, writes=%d", got, store.writes)
+				}
+			})
+		}
+	}
+}
+
+func TestRestoredFileRequiresAnotherCheckpoint(t *testing.T) {
+	for _, op := range []Operation{CommandEmail, CommandVerify, CommandRequestProfileEmail, CommandConfirmProfileEmail} {
+		t.Run(string(op), func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			ctx := t.Context()
+			base := deliveryOwner(cfg, issued, op)
+			mail := profileDelivery(cfg, "latest", 2)
+			latest := deliveredMail(op, mail).apply(base)
+			older := deliveredMail(op, profileDelivery(cfg, "older", 1)).apply(base)
+			disk := &MemoryStore{record: latest}
+			cfg.Store = fullAccountStore{disk}
+			cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+				t.Fatal("an older file cannot establish publication of the current delivery")
+				return nil, nil
+			})
+			s := testService(t, cfg)
+			replace := func(record Record, source deliverySource) Snapshot {
+				t.Helper()
+				_, changed := s.Snapshot()
+				if _, err := disk.Update(ctx, func(Record) (Record, error) { return record, nil }); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.ReloadSelection(ctx); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-changed:
+				default:
+					t.Fatal("observers missed a change in delivery persistence")
+				}
+				snap, _ := s.Snapshot()
+				if snap.deliverySource != source || snap.deliveryID(op) != mail.Challenge.ID {
+					t.Fatalf("delivery source=%v, want %v for the latest mail", snap.deliverySource, source)
+				}
+				return snap
+			}
+			replace(older, sessionDelivery)
+			err := retryDelivery(ctx, s, op, mail)
+			current, _ := s.Snapshot()
+			got := ResolveCommandFailure(err, current)
+			if got.Attempt != (Attempt{op, NotSubmitted}) || got.Storage.Kind != StorageFull || got.Recovery != UseSessionCode {
+				t.Fatalf("retry lost the session delivery: %+v", got)
+			}
+			published := replace(latest, storedDelivery)
+			if got.FollowUp(published).Recovery != EnterEmailCode {
+				t.Fatal("same delivery still requires session recovery after publication")
+			}
+		})
+	}
 }
 
 func TestSessionDeliveryExpiresDuringCheckpoint(t *testing.T) {
@@ -74,6 +190,26 @@ func TestResendCheckpointDefersToConcurrentDelivery(t *testing.T) {
 			if got.Attempt != (Attempt{op, NotSubmitted}) || got.Code != FailureSetupChanged ||
 				got.Recovery != EnterEmailCode || current.delivery != latest.deliveryKey() {
 				t.Fatalf("stale resend: %+v", got)
+			}
+
+			// An observer may miss the entire lifetime of the concurrent send.
+			// The user's own request was stopped, so it still needs feedback.
+			if _, err := cfg.Store.Update(ctx, func(r Record) (Record, error) {
+				next := retireVerification(r)
+				if op == CommandEmail {
+					next.proof = &Proof{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: latest.challenge().ExpiresAt}}
+				}
+				return next.apply(r), nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.ReloadSelection(ctx); err != nil {
+				t.Fatal(err)
+			}
+			expired, _ := s.Snapshot()
+			late := ResolveCommandFailure(op.bindFailure(input, err), expired)
+			if late != got.FollowUp(expired) || late.Recovery != RequestEmailCode || late.Feedback == FeedbackRetired {
+				t.Fatalf("resend disappeared after concurrent retirement: %+v", late)
 			}
 		})
 	}

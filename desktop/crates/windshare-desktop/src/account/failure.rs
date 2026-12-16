@@ -107,8 +107,19 @@ pub(super) fn issue_message(
     // A replacement may arrive before submission or while the authority rejects
     // the old code. Only a live delivery lets the editor offer the latest email.
     let entering_code = matches!(page, AccountPage::Email(_, EmailStep::Code))
-        && recovery == Some(Recovery::EnterEmailCode);
+        && matches!(
+            recovery,
+            Some(Recovery::EnterEmailCode | Recovery::UseSessionCode)
+        );
+    let other_mailbox = matches!(
+        page,
+        AccountPage::Email(EmailPurpose::Profile(()), EmailStep::Address)
+    ) && matches!(
+        recovery,
+        Some(Recovery::EnterEmailCode | Recovery::UseSessionCode)
+    );
     let primary = match issue.code {
+        Code::AccountSetupChanged if other_mailbox => Text::AccountOtherMailbox,
         Code::AccountSetupChanged | Code::EmailCodeRejected if entering_code => {
             Text::AccountDeliveryChanged
         }
@@ -134,7 +145,14 @@ pub(super) fn issue_message(
             message.push(' ');
             message.push_str(locale.text(Text::AccountChanged));
         }
-    } else if !entering_code && let Some(action) = recovery {
+    } else if other_mailbox {
+        if issue.code != Code::AccountSetupChanged {
+            message.push(' ');
+            message.push_str(locale.text(Text::AccountOtherMailbox));
+        }
+    } else if !(entering_code && recovery == Some(Recovery::EnterEmailCode))
+        && let Some(action) = recovery
+    {
         message.push(' ');
         match (action, retry_local) {
             (Recovery::RetryLater, Some(at)) => {
@@ -205,6 +223,11 @@ pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
         }
         Some(Attempt::Unconfirmed(Action::Register | Action::Verify)) => Text::RegistrationPending,
         Some(Attempt::Unconfirmed(_)) => Text::AccountChangeUnconfirmed,
+        Some(Attempt::NotSubmitted(Action::Email | Action::RequestProfileEmail))
+            if receipt.code_entry_action().is_some() =>
+        {
+            Text::AccountEmailNotSent
+        }
         Some(Attempt::Confirmed(operation)) => match operation {
             Action::Password => Text::AccountPasswordChanged,
             Action::Revoke | Action::RevokeCurrent => Text::AccountRevocationConfirmed,

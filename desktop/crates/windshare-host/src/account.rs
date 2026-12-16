@@ -373,18 +373,27 @@ impl AccountFailure {
                 ))
     }
 
-    pub const fn offers_code_entry(&self) -> bool {
-        !self.issue.selection_changed
-            && matches!(
-                self.attempt,
-                Some(AccountAttempt::Confirmed(
-                    AccountAction::Email | AccountAction::RequestProfileEmail
-                ))
-            )
-            && matches!(
+    // Recovery may point at an existing delivery even when a local checkpoint
+    // prevented the requested resend. Only the attempt can claim a new send.
+    pub const fn code_entry_action(&self) -> Option<AccountAction> {
+        use AccountAction::{ConfirmProfileEmail, Email, RequestProfileEmail, Verify};
+        if self.issue.selection_changed
+            || !matches!(
                 self.recovery,
                 Some(AccountRecovery::EnterEmailCode | AccountRecovery::UseSessionCode)
             )
+        {
+            return None;
+        }
+        match self.attempt {
+            Some(
+                AccountAttempt::Confirmed(action @ (Email | RequestProfileEmail))
+                | AccountAttempt::NotSubmitted(
+                    action @ (Email | RequestProfileEmail | Verify | ConfirmProfileEmail),
+                ),
+            ) => Some(action),
+            _ => None,
+        }
     }
 
     pub const fn offers_login(&self) -> bool {

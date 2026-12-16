@@ -94,9 +94,10 @@ func (service *Service) publishSelection(ctx context.Context, record Record, wai
 	if service.config.Diagnostics.Enabled() {
 		service.emitVerificationMergeLocked(ctx, record, effective, retained)
 	}
-	// Publishing the same delivery changes the receipt's recovery advice
-	// even if the form itself has not changed.
+	// Both a checkpoint and a file rollback can change recovery advice
+	// without changing a single field on the visible form.
 	changed := service.selection == SelectionUnknown || !reflect.DeepEqual(service.record, effective) ||
+		service.workflow.publishedDelivery != verificationOf(record).deliveryKey() ||
 		service.workflow.verification != nil && !retained
 	if changed {
 		service.adoptLocked(record)

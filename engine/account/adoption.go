@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/engine/account/internal/challenge"
 )
 
 const (
@@ -127,6 +128,9 @@ type accountWorkflow struct {
 	// The current record carries unsaved verification changes. Keep the
 	// durable base only while it can still be reconciled with the shared store.
 	verification *retainedVerification
+	// A restored file may predate a delivery that was previously saved. Only
+	// the last adopted store record can establish what a restart would see.
+	publishedDelivery challenge.DeliveryKey
 	// The selected record remains the durable baseline for an unsaved rename.
 	confirmedUsername string
 }
@@ -172,7 +176,9 @@ func (service *Service) adoptLocked(record Record) {
 	}
 	record = service.withDenialLocked(record)
 	sourceChanged := !service.record.sameSessionSource(record)
+	published := verificationOf(record).deliveryKey()
 	record, retainedVerification := service.withVerificationLocked(record)
+	service.workflow.publishedDelivery = published
 	if !retainedVerification {
 		service.resolveVerificationLocked(record)
 	}

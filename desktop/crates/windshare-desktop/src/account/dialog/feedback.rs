@@ -2,8 +2,11 @@ use super::{
     AccountDialog, AccountFormError, AccountScreen, EmailPurpose, EmailStep, ProfileReview,
     RegistrationIntent,
 };
-use gpui::Context;
-use windshare_host::{AccountRecovery, AccountView, EmailCodeDelivery, Model};
+use gpui::{App, Context};
+use windshare_host::{
+    AccountAction, AccountAttempt, AccountFailure, AccountRecovery, AccountStorageFailure,
+    AccountView, EmailCodeDelivery, Model,
+};
 
 impl AccountScreen<String> {
     pub(super) fn code_delivery(&self, view: &AccountView) -> Option<EmailCodeDelivery> {
@@ -45,17 +48,63 @@ impl AccountDialog {
             return;
         }
         if previous.operation != view.operation
-            && let Some(Err(AccountFormError::Command { id, .. })) = &self.feedback
+            && let Some(Err(AccountFormError::Command { id, receipt })) = &self.feedback
         {
+            let resolving_write =
+                receipt.issue.storage == Some(AccountStorageFailure::CommitUnknown);
             self.feedback = AccountFormError::for_request(model, id).map(Err);
-            if let Some(Err(AccountFormError::Command { receipt, .. })) = &self.feedback
-                && receipt.recovery == Some(AccountRecovery::FinishLogin)
-                && view.status.pending_login.is_some()
-            {
-                self.page = AccountScreen::PendingLogin;
-                self.clear_secrets(cx);
+            if let Some(Err(AccountFormError::Command { receipt, .. })) = &self.feedback {
+                if receipt.recovery == Some(AccountRecovery::FinishLogin)
+                    && view.status.pending_login.is_some()
+                {
+                    self.page = AccountScreen::PendingLogin;
+                    self.clear_secrets(cx);
+                } else if resolving_write && let Some(page) = self.delivery_page(receipt, view, cx)
+                {
+                    self.page = page;
+                }
             }
         }
+    }
+
+    fn delivery_page(
+        &self,
+        receipt: &AccountFailure,
+        view: &AccountView,
+        cx: &App,
+    ) -> Option<AccountScreen<String>> {
+        let purpose = match receipt.code_entry_action()? {
+            AccountAction::Email | AccountAction::Verify
+                if RegistrationIntent::needs_email(view) =>
+            {
+                EmailPurpose::Registration
+            }
+            AccountAction::RequestProfileEmail | AccountAction::ConfirmProfileEmail
+                if view.can_edit_profile() =>
+            {
+                let account = view.status.selected()?;
+                let pending = view.status.pending_email.as_ref()?;
+                // An interrupted change of address must leave the draft editable.
+                // The existing code belongs to the previous mailbox.
+                let draft = self.email.read(cx).value().trim();
+                if matches!(
+                    receipt.attempt,
+                    Some(AccountAttempt::NotSubmitted(
+                        AccountAction::RequestProfileEmail
+                    ))
+                ) && !draft.is_empty()
+                    && !draft.eq_ignore_ascii_case(&pending.address)
+                {
+                    return Some(AccountScreen::Email(
+                        EmailPurpose::Profile(account.account.clone()),
+                        EmailStep::Address,
+                    ));
+                }
+                EmailPurpose::Profile(account.account.clone())
+            }
+            _ => return None,
+        };
+        Some(purpose.entry(view))
     }
 
     pub(super) fn show_failure(
@@ -86,12 +135,10 @@ impl AccountDialog {
         {
             self.page = AccountScreen::Registration;
             self.clear_secrets(cx);
-        } else if receipt.offers_code_entry()
-            && let AccountScreen::Email(purpose, step) = &mut self.page
+        } else if matches!(self.page, AccountScreen::Email(..))
+            && let Some(page) = self.delivery_page(&receipt, view, cx)
         {
-            // Both a session-only code and a published code with a durability
-            // warning can be used without spending another delivery.
-            *step = purpose.step(view);
+            self.page = page;
         }
         self.feedback = Some(Err(AccountFormError::Command { id, receipt }));
     }

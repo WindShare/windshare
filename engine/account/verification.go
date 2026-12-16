@@ -46,14 +46,15 @@ const (
 	storedDelivery
 )
 
-func (service *Service) deliverySourceLocked() deliverySource {
-	if !verificationOf(service.record).challenge().IsDelivery() {
+func (workflow *accountWorkflow) deliverySource(key challenge.DeliveryKey) deliverySource {
+	switch {
+	case !key.HasDelivery():
 		return noDelivery
-	}
-	if service.workflow.verification != nil {
+	case key == workflow.publishedDelivery:
+		return storedDelivery
+	default:
 		return sessionDelivery
 	}
-	return storedDelivery
 }
 
 func (v verification) deliveryKey() challenge.DeliveryKey {
@@ -165,7 +166,7 @@ func (service *Service) withVerificationLocked(record Record) (Record, bool) {
 		return record, false
 	}
 	local := verificationOf(service.record)
-	if local.overrides(record, service.workflow.verification) {
+	if service.workflow.overrides(local, record) {
 		return local.apply(record), true
 	}
 	return record, false
@@ -174,14 +175,14 @@ func (service *Service) withVerificationLocked(record Record) (Record, bool) {
 // Merge decisions inside a transaction must not settle publication until
 // the record is actually adopted. Pending sends follow the authority's order,
 // while a prompt edit still belongs to the exact step it replaced.
-func (local verification) overrides(record Record, pending *retainedVerification) bool {
-	stored := verificationOf(record).deliveryKey()
-	if pending != nil && local.challenge().IsDelivery() {
-		return local.deliveryKey().RetainOver(stored)
+func (workflow *accountWorkflow) overrides(local verification, record Record) bool {
+	key, stored := local.deliveryKey(), verificationOf(record).deliveryKey()
+	if workflow.deliverySource(key) == sessionDelivery {
+		return key.RetainOver(stored)
 	}
 	// A persisted registration may move from email to a work challenge.
-	return (record.Credential != nil || stored.HasDelivery()) && local.deliveryKey().Supersedes(stored) ||
-		pending != nil && local.canReplace(pending.base, record)
+	return (record.Credential != nil || stored.HasDelivery()) && key.Supersedes(stored) ||
+		workflow.verification != nil && local.canReplace(workflow.verification.base, record)
 }
 
 // Solving a work challenge can change its proof while leaving an earlier
@@ -286,20 +287,25 @@ const (
 // A failed checkpoint must neither consume a code nor spend another email
 // quota slot. A stored challenge and a plain prompt need no additional I/O.
 func (service *Service) prepareDelivery(ctx context.Context, record Record, intent deliveryIntent) error {
+	delivery := verificationOf(record)
+	key := delivery.deliveryKey()
 	service.mu.Lock()
 	err := record.checkVerification(service.record)
-	if err != nil || service.deliverySourceLocked() != sessionDelivery {
+	if err != nil || service.workflow.deliverySource(key) != sessionDelivery {
 		service.mu.Unlock()
 		return err
 	}
-	origin := service.workflow.verification.origin
+	if pending := service.workflow.verification; pending != nil {
+		ctx = service.withCommandOrigin(ctx, pending.origin.id)
+	}
 	service.mu.Unlock()
-	ctx = service.withCommandOrigin(ctx, origin.id)
-	delivery := verificationOf(record)
 	if intent == verifyDelivery && !delivery.challenge().HasEmailCode(service.config.Now()) {
 		return errEmailCodeRejected
 	}
 	if err := service.saveVerification(ctx, record, delivery); err != nil {
+		if describeStorageFailure(err).Kind != "" {
+			return &deliveryFailure{delivery: key, cause: err}
+		}
 		return err
 	}
 	// Waiting for the file lock can outlast the remaining lifetime of a code.
@@ -313,8 +319,8 @@ func (service *Service) prepareDelivery(ctx context.Context, record Record, inte
 	return record.checkVerification(service.record)
 }
 
-// A later delivery to the same account must not make an earlier receipt
-// offer a code that has since been replaced.
+// A checkpoint and a confirmed send can both fail to publish a delivery.
+// Their write targets are independent of whether a request reached the authority.
 type deliveryFailure struct {
 	delivery challenge.DeliveryKey
 	cause    error
