@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/engine/account/internal/challenge"
 )
 
 // Operation identifies the work that produced a receipt. The trace keeps the
@@ -93,8 +94,9 @@ type CommandFailure struct {
 	Feedback FeedbackDisposition `json:"feedback,omitempty"`
 
 	// Never export the identities used for reconciliation to clients or logs.
-	owner    commandOwner
-	proposed selectionKey
+	owner          commandOwner
+	proposedDevice selectionKey
+	deliveryWrite  challenge.DeliveryKey
 }
 
 // Bind only non-secret identity keys. The operation may outlive the selection,
@@ -139,7 +141,7 @@ type commandOwner struct {
 	scope    ownership
 	device   selectionKey
 	setup    registrationKey
-	delivery deliveryKey
+	delivery challenge.DeliveryKey
 }
 
 func (owner commandOwner) matches(s Snapshot) bool {
@@ -177,7 +179,9 @@ func (operation Operation) bindFailure(record Record, err error) error {
 	if _, ok := errors.AsType[*commandError](err); ok {
 		return err
 	}
-	owner := commandOwner{device: record.selectionKey()}
+	// The input identifies stale forms even when the first observer sees
+	// a newer delivery. A local write can have a different target.
+	owner := commandOwner{device: record.selectionKey(), delivery: verificationOf(record).deliveryKey()}
 	switch {
 	case record.Credential != nil:
 		owner.scope = deviceOwner
@@ -187,17 +191,6 @@ func (operation Operation) bindFailure(record Record, err error) error {
 		}
 	case record.SetupSecret != "":
 		owner.scope, owner.setup = registrationOwner, record.registrationKey()
-	}
-	if sent, ok := errors.AsType[*deliveryFailure](err); ok {
-		// A confirmed send owns the new delivery even if persistence failed.
-		owner.delivery = sent.delivery
-		if operation == CommandRequestProfileEmail {
-			owner.scope = accountOwner
-		}
-	} else {
-		// The command's input record is fixed before submission. An observer
-		// may have adopted a replacement by the time it receives the error.
-		owner.delivery = verificationOf(record).deliveryKey()
 	}
 	return &commandError{operation: operation, cause: err, owner: owner}
 }
@@ -358,12 +351,19 @@ func describeCommandFailure(err error) CommandFailure {
 	if command, ok := errors.AsType[*commandError](err); ok {
 		result.owner = command.owner
 		result.Attempt = Attempt{Operation: command.operation, Outcome: remoteOutcome(err)}
-		if write, ok := errors.AsType[*accountWriteError](err); ok && write.proposed.account != "" && command.owner.scope != accountOwner && write.proposed != command.owner.device {
+		if write, ok := errors.AsType[*deliveryFailure](err); ok {
+			result.deliveryWrite = write.delivery
+			// A confirmed delivery follows its mailbox across device switches.
+			// A stopped command still belongs to the submitting device.
+			if command.operation == CommandRequestProfileEmail && result.Attempt.Outcome == Confirmed {
+				result.owner.scope = accountOwner
+			}
+		} else if write, ok := errors.AsType[*accountWriteError](err); ok && write.proposed.account != "" && write.proposed != command.owner.device {
 			switch {
 			case write.applied():
 				result.owner = commandOwner{scope: deviceOwner, device: write.proposed}
 			case result.Storage.Kind == StorageCommitUnknown:
-				result.proposed = write.proposed
+				result.proposedDevice = write.proposed
 			}
 		}
 		result.Effect = result.Attempt.effect(result.Failure)

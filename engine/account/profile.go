@@ -118,6 +118,9 @@ func (service *Service) SetNickname(ctx context.Context, accountID, nickname str
 
 func (service *Service) RequestProfileEmail(ctx context.Context, accountID, address string) error {
 	return service.editAccount(ctx, accountID, CommandRequestProfileEmail, func(ctx context.Context, record Record) error {
+		if err := service.prepareDelivery(ctx, record, replaceDelivery); err != nil {
+			return err
+		}
 		var pending PendingEmail
 		err := service.submitDeviceChange(ctx, record, "/v1/accounts/profile/email", struct {
 			Email string `json:"email"`
@@ -145,7 +148,7 @@ func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, chal
 			}
 			return errEmailCodeRejected
 		}
-		if err := service.prepareVerification(ctx, record, pending.Challenge); err != nil {
+		if err := service.prepareDelivery(ctx, record, verifyDelivery); err != nil {
 			return err
 		}
 		err := service.submitProfile(ctx, record, "/v1/accounts/profile/email/verify", emailEdit{pending.Address, challengeID, code})

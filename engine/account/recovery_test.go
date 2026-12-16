@@ -110,8 +110,16 @@ func TestFeedbackFollowsOnlyTheOriginalDelivery(t *testing.T) {
 				active.PendingEmail.Challenge.ID = "first"
 				replacement.PendingEmail.Challenge.ID = "second"
 			}
-			for _, action := range []RecoveryAction{EnterEmailCode, UseSessionCode} {
-				sent := CommandFailure{owner: commandOwner{delivery: deliveryKey{id: "first"}}, Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: action}
+			active.delivery = Challenge{Mode: emailChallenge, ID: "first", DeliveryRevision: 1}.DeliveryKey(0)
+			expired.delivery = active.delivery
+			replacement.delivery = Challenge{Mode: emailChallenge, ID: "second", DeliveryRevision: 2}.DeliveryKey(0)
+			replacement.deliverySource = storedDelivery
+			for _, tc := range []struct {
+				source deliverySource
+				advice RecoveryAction
+			}{{storedDelivery, EnterEmailCode}, {sessionDelivery, UseSessionCode}} {
+				active.deliverySource, expired.deliverySource = tc.source, tc.source
+				sent := CommandFailure{owner: commandOwner{delivery: active.delivery}, Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: tc.advice}
 				if got := sent.FollowUp(active); got != sent {
 					t.Fatalf("live delivery changed: %+v", got)
 				}

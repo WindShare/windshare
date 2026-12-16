@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/transfer/pathselection"
 )
 
 const (
@@ -192,30 +193,13 @@ func (r SelectionRules) ShouldDiscoverDirectoryAt(id catalog.DirectoryID, path s
 	if selected {
 		return true
 	}
-	if r.hasPathDescendant(path) {
+	if pathselection.HasDescendant(r.pathTargets, path) {
 		return true
 	}
 	// Opaque IDs cannot prove that caller-provided ancestry is complete. Treating
 	// Ancestors as pruning authority would let one omitted parent silently hide an
 	// explicitly selected descendant, so it remains advisory metadata only.
 	return r.hasSelectedOverride
-}
-
-func (r SelectionRules) hasPathDescendant(path string) bool {
-	if len(r.pathTargets) == 0 {
-		return false
-	}
-	prefix := path
-	if prefix != "" {
-		prefix += "/"
-	}
-	index := sort.SearchStrings(r.pathTargets, prefix)
-	return index < len(r.pathTargets) && strings.HasPrefix(r.pathTargets[index], prefix)
-}
-
-func (r SelectionRules) isPathTarget(path string) bool {
-	_, selected := r.pathTargetSet[path]
-	return selected
 }
 
 func (r SelectionRules) isSelectedDirectoryTarget(directory catalog.DirectoryID) bool {
@@ -243,17 +227,8 @@ func (r SelectionRules) selectedOpaqueTargetCount() int {
 	return count
 }
 
-// missingPathTargets returns nil rather than an empty slice when nothing is
-// missing so JobResult.MissingSelectionPaths has one representation for "none".
-func (r SelectionRules) missingPathTargets(matched map[string]struct{}) []string {
-	var missing []string
-	for _, target := range r.pathTargets {
-		if _, found := matched[target]; !found {
-			missing = append(missing, target)
-		}
-	}
-	return missing
-}
+type MissingSelection = pathselection.Missing
+type DirectoryOmission = pathselection.DirectoryOmission
 
 func (r SelectionRules) missingSelectedDirectoryTargets(
 	matched map[catalog.DirectoryID]struct{},
@@ -284,9 +259,9 @@ func (r SelectionRules) missingSelectedFileTargets(matched map[catalog.FileID]st
 }
 
 // missingTargetsError takes the already computed missing paths so the error
-// text and JobResult.MissingSelectionPaths cannot disagree.
+// text and JobResult.MissingSelections cannot disagree.
 func (r SelectionRules) missingTargetsError(
-	paths []string,
+	paths []MissingSelection,
 	matchedDirectories map[catalog.DirectoryID]struct{},
 	matchedFiles map[catalog.FileID]struct{},
 ) error {
@@ -296,8 +271,8 @@ func (r SelectionRules) missingTargetsError(
 		return nil
 	}
 	labels := make([]string, 0, len(paths)+len(directories)+len(files))
-	for _, path := range paths {
-		labels = append(labels, "path "+path)
+	for _, item := range paths {
+		labels = append(labels, "path "+item.Path)
 	}
 	for _, directory := range directories {
 		labels = append(labels, fmt.Sprintf("directory %x", directory.Bytes()))

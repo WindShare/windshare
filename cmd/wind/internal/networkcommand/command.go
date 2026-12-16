@@ -33,21 +33,30 @@ type Runner struct {
 	Interactive func() bool
 }
 
-// DoctorSynopsis and SetupSynopsis are the single source of truth for network
-// command lines shared between subcommand usage and top-level wind usage.
-const (
-	DoctorSynopsis = command.Name + " doctor network [--json]"
-	SetupSynopsis  = command.Name + " setup network [--skip|--remove] [--non-interactive] [--json]"
+var (
+	jsonOption           = command.Option{Name: "json"}
+	skipOption           = command.Option{Name: "skip"}
+	removeOption         = command.Option{Name: "remove"}
+	nonInteractiveOption = command.Option{Name: "non-interactive"}
 )
+
+func DoctorSynopsis() string {
+	return command.Name + " doctor network [" + jsonOption.Syntax() + "]"
+}
+
+func SetupSynopsis() string {
+	return command.Name + " setup network [" + skipOption.Syntax() + "|" + removeOption.Syntax() +
+		"] [" + nonInteractiveOption.Syntax() + "] [" + jsonOption.Syntax() + "]"
+}
 
 func networkUsage(cmd string) string {
 	switch cmd {
 	case "doctor":
-		return "Usage: " + DoctorSynopsis
+		return "Usage: " + DoctorSynopsis()
 	case "setup":
-		return "Usage: " + SetupSynopsis
+		return "Usage: " + SetupSynopsis()
 	default:
-		return "Usage:\n  " + DoctorSynopsis + "\n  " + SetupSynopsis
+		return "Usage:\n  " + DoctorSynopsis() + "\n  " + SetupSynopsis()
 	}
 }
 
@@ -211,11 +220,11 @@ func parseNetworkTargetArgs(cmd string, args []string) (networkOptions, error) {
 	var options networkOptions
 	label := cmd + " network"
 	flags := command.NewFlagSet(label)
-	flags.BoolVar(&options.jsonOutput, "json", false, "write the executable rule inspection as JSON")
+	flags.BoolVar(&options.jsonOutput, false, jsonOption)
 	if cmd == "setup" {
-		flags.BoolVar(&options.skip, "skip", false, "save the preference to stop reminders")
-		flags.BoolVar(&options.remove, "remove", false, "remove only this executable's WindShare rules")
-		flags.BoolVar(&options.noninteractive, "non-interactive", false, "never request elevation")
+		flags.BoolVar(&options.skip, false, skipOption)
+		flags.BoolVar(&options.remove, false, removeOption)
+		flags.BoolVar(&options.noninteractive, false, nonInteractiveOption)
 	}
 	if err := command.ParseNoPositionals(flags, args); err != nil {
 		if errors.Is(err, command.ErrHelp) {

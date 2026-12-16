@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -17,6 +16,7 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/cmd/wind/internal/networkcommand"
+	"github.com/windshare/windshare/cmd/wind/internal/resumecommand"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
@@ -168,7 +168,7 @@ type receiveFlagValues struct {
 // newReceiveFlagSet builds the receive FlagSet shared by argument parsing and
 // "wind help get" / "wind help resume retry" so help rendering never depends on
 // a context or interactive key prompting.
-func newReceiveFlagSet(cmd receiveCommand) (*flag.FlagSet, *receiveFlagValues, error) {
+func newReceiveFlagSet(cmd receiveCommand) (*command.FlagSet, *receiveFlagValues, error) {
 	name := string(cmd)
 	flags := command.NewFlagSet(name)
 	values := &receiveFlagValues{admission: engine.ReceiveCreateOrResume}
@@ -176,10 +176,12 @@ func newReceiveFlagSet(cmd receiveCommand) (*flag.FlagSet, *receiveFlagValues, e
 	// their contracts allow. Retry can never silently become a new download.
 	switch cmd {
 	case receiveGet:
-		flags.BoolVar(&values.redownload, "redownload", false, "start a separate download in a new reserved destination; retain the original task")
+		flags.BoolVar(&values.redownload, false, command.Option{Name: "redownload", Usage: "start a separate download in a new reserved destination; retain the original task"})
 	case receiveResumeRetry:
 		values.admission = engine.ReceiveResumeExisting
-		flags.StringVar(&values.operation, "operation", "", "retained operation ID")
+		flags.StringVar(&values.operation, "", command.Option{
+			Name: "operation", Placeholder: "id", Usage: "use operation_id from " + resumecommand.ListSynopsis(),
+		})
 	default:
 		return nil, nil, command.ErrInternal
 	}
@@ -190,8 +192,13 @@ func newReceiveFlagSet(cmd receiveCommand) (*flag.FlagSet, *receiveFlagValues, e
 	if cmd == receiveResumeRetry {
 		outputHelp = "directory to search for saved downloads"
 	}
-	flags.StringVar(&values.outDir, "o", defaultReceiveOutputDirectory, outputHelp)
-	flags.Func("wait-timeout", "maximum `duration` to wait for initial connection or each reconnection; 0 uses the default (initial 10s, reconnection unlimited), and a bare integer is seconds", func(value string) error {
+	flags.StringVar(&values.outDir, defaultReceiveOutputDirectory, command.Option{
+		Name: "o", Placeholder: "directory", Usage: outputHelp,
+	})
+	flags.Func(command.Option{
+		Name: "wait-timeout", Placeholder: "duration",
+		Usage: "maximum duration to wait for initial connection or each reconnection; 0 uses the default (initial 10s, reconnection unlimited), and a bare integer is seconds",
+	}, func(value string) error {
 		parsed, err := parseWaitTimeout(value)
 		if err != nil {
 			return err
@@ -199,14 +206,15 @@ func newReceiveFlagSet(cmd receiveCommand) (*flag.FlagSet, *receiveFlagValues, e
 		values.waitTimeout = parsed
 		return nil
 	})
-	flags.StringVar(&values.keyString, "key", "", "separate key string when the link has no fragment")
-	flags.StringVar(
-		&values.connectivityName,
-		"connectivity",
-		engine.ConnectivityAuto.String(),
-		"content connectivity policy: auto, relay-only, or p2p-only",
-	)
-	flags.Var(&values.only, "only", "download only this catalog path; repeatable, directories include descendants")
+	flags.StringVar(&values.keyString, "", command.Option{
+		Name: "key", Placeholder: "key-string", Usage: "separate key string for a link without a fragment",
+	})
+	flags.StringVar(&values.connectivityName, engine.ConnectivityAuto.String(), command.Option{
+		Name: "connectivity", Placeholder: "policy", Usage: "content connectivity policy: auto, relay-only, or p2p-only",
+	})
+	flags.Var(&values.only, command.Option{
+		Name: "only", Placeholder: "path", Usage: "download only this catalog path; repeatable, directories include descendants",
+	})
 	return flags, values, nil
 }
 
@@ -228,7 +236,7 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		return receiveRequest{}, requestParseInternalFailure
 	}
 	positional, err := command.ParseInterleaved(flags, args)
-	if parse := a.projectFlagParse(name, flags, receiveHelpSynopsis(cmd), err); parse != requestParseReady {
+	if parse := a.projectFlagParse(flags, receiveHelpSynopsis(cmd), err); parse != requestParseReady {
 		return receiveRequest{}, parse
 	}
 	if err := values.observation.validate(); err != nil {

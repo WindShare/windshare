@@ -232,7 +232,7 @@ func TestProfileCheckpointCannotAuthorizeAnOldDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	initial.PendingEmail = pending
-	if err := s.prepareVerification(ctx, initial, pending.Challenge); !errors.Is(err, ErrSuperseded) {
+	if err := s.prepareDelivery(ctx, initial, verifyDelivery); !errors.Is(err, ErrSuperseded) {
 		t.Fatalf("stale submission: %v", err)
 	}
 	after, _ := s.Snapshot()

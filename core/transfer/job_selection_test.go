@@ -436,7 +436,7 @@ func TestTransferJobMissingOpaqueDirectoryTargetAborts(t *testing.T) {
 		len(result.Directories) != 0 || result.SelectionFailureReason != SelectionFailureTargetMissing ||
 		!errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
 		!result.ProvesMissingSelection() || !result.OnlyMissingSelectionTargets() ||
-		result.MissingSelectionPaths != nil ||
+		result.MissingSelections != nil ||
 		output.aborted || output.pauseCalls != 0 || output.completeCalls != 1 ||
 		!slices.Equal(output.directories, []string{"windshare"}) || !slices.Equal(output.finalized, []string{"windshare"}) {
 		t.Fatalf("result=%+v", result)
@@ -524,7 +524,7 @@ func TestJobResultOnlyMissingSelectionTargets(t *testing.T) {
 			Settlement:                 partial,
 			SelectionFailureReason:     SelectionFailureTargetMissing,
 			SelectionResolutionFailure: ErrSelectionTargetMissing,
-			MissingSelectionPaths:      []string{"src/nope"},
+			MissingSelections:          []MissingSelection{{Path: "src/nope"}},
 			SucceededFiles:             2,
 			Progress: ReceiveProgressSnapshot{
 				Discovery:                DiscoveryComplete,

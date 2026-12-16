@@ -3,7 +3,9 @@ use super::{
     RegistrationIntent,
 };
 use gpui::Context;
-use windshare_host::{AccountView, EmailCodeDelivery, Model};
+use windshare_host::{
+    AccountAction, AccountFailure, AccountStorageFailure, AccountView, EmailCodeDelivery, Model,
+};
 
 impl AccountScreen<String> {
     pub(super) fn code_delivery(&self, view: &AccountView) -> Option<EmailCodeDelivery> {
@@ -44,9 +46,45 @@ impl AccountDialog {
             return;
         }
         if previous.operation != view.operation
-            && let Some(Err(AccountFormError::Command { id, .. })) = &self.feedback
+            && let Some(Err(AccountFormError::Command { id, receipt })) = &self.feedback
         {
+            let resolving_write =
+                receipt.issue.storage == Some(AccountStorageFailure::CommitUnknown);
             self.feedback = AccountFormError::for_request(model, id).map(Err);
+            if resolving_write
+                && let Some(Err(AccountFormError::Command { receipt, .. })) = &self.feedback
+                && let Some(page) = Self::delivery_page(receipt, view)
+            {
+                self.page = page;
+            }
+        }
+    }
+
+    fn delivery_page(
+        receipt: &AccountFailure,
+        view: &AccountView,
+    ) -> Option<AccountScreen<String>> {
+        let action = receipt.email_continuation()?;
+        let purpose = match action {
+            AccountAction::Email | AccountAction::Verify
+                if RegistrationIntent::needs_email(view) =>
+            {
+                EmailPurpose::Registration
+            }
+            AccountAction::RequestProfileEmail | AccountAction::ConfirmProfileEmail
+                if view.can_edit_profile() =>
+            {
+                EmailPurpose::Profile(view.status.selected()?.account.clone())
+            }
+            _ => return None,
+        };
+        if matches!(
+            action,
+            AccountAction::Email | AccountAction::RequestProfileEmail
+        ) {
+            Some(AccountScreen::Email(purpose, EmailStep::Address))
+        } else {
+            Some(purpose.entry(view))
         }
     }
 
@@ -71,12 +109,10 @@ impl AccountDialog {
         if receipt.offers_registration_lookup() && RegistrationIntent::for_view(view).is_lookup() {
             self.page = AccountScreen::Registration;
             self.clear_secrets(cx);
-        } else if receipt.delivered_code()
-            && let AccountScreen::Email(purpose, step) = &mut self.page
+        } else if matches!(self.page, AccountScreen::Email(..))
+            && let Some(page) = Self::delivery_page(&receipt, view)
         {
-            // A durability warning still leaves a usable delivery. Keep the
-            // warning visible without making another send the default action.
-            *step = purpose.step(view);
+            self.page = page;
         }
         self.feedback = Some(Err(AccountFormError::Command { id, receipt }));
     }

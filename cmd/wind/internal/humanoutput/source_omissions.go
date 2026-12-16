@@ -9,6 +9,10 @@ import (
 
 const skippedDirectoryNote = "  If a directory is skipped, it counts as one item. Its contents are excluded."
 
+func FormatSkippedChildren(directory string, count uint64) string {
+	return "The sender skipped " + exactCountedNoun(count, "item", "items") + " in " + strconv.Quote(directory) + "."
+}
+
 func formatSourceOmissions(summary catalog.SourceOmissions, symbols Symbols) []terminalcanvas.Line {
 	lines := []terminalcanvas.Line{
 		statusLine(symbols.Warning, "Sharing skipped "+exactCountedNoun(summary.Count, "source item", "source items")+" in "+escapedDisplay(summary.DirectoryPath), terminalcanvas.StyleWarning),

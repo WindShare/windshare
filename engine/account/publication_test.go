@@ -87,6 +87,10 @@ func TestSuccessfulSetupAndProfileEditSkipRecoveryIO(t *testing.T) {
 					return accountReply(t, http.StatusOK, issued), nil
 				case "/v1/accounts/profile/nickname":
 					return accountReply(t, http.StatusOK, Profile{Revision: 1, Nickname: Nickname{Value: "Alice"}}), nil
+				case "/v1/accounts/profile/email":
+					return accountReply(t, http.StatusOK, PendingEmail{Address: "new@example.test", Challenge: delivery}), nil
+				case "/v1/accounts/profile/email/verify":
+					return accountReply(t, http.StatusOK, Profile{Revision: 2, Email: "new@example.test"}), nil
 				default:
 					t.Fatalf("unexpected recovery request: %s", req.URL.Path)
 					return nil, nil
@@ -116,6 +120,8 @@ func TestSuccessfulSetupAndProfileEditSkipRecoveryIO(t *testing.T) {
 			}
 			current, _ := s.Snapshot()
 			check("/v1/accounts/profile/nickname", 1, s.SetNickname(ctx, current.Account, "Alice"))
+			check("/v1/accounts/profile/email", 1, s.RequestProfileEmail(ctx, current.Account, "new@example.test"))
+			check("/v1/accounts/profile/email/verify", 1, s.ConfirmProfileEmail(ctx, current.Account, delivery.ID, "code"))
 		})
 	}
 }

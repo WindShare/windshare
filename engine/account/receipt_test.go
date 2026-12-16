@@ -150,6 +150,8 @@ func TestAccountFailureReceipts(t *testing.T) {
 	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60})
 	_, err = fresh.RequestEmail(ctx, "new@example.test")
 	check("email_delivery", fresh, err)
+	_, err = fresh.RequestEmail(ctx, "new@example.test")
+	check("email_checkpoint", fresh, err)
 	delivered := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60}
 	pending := setup
 	pending.Proof = &Proof{Challenge: delivered}
@@ -174,7 +176,7 @@ func TestAccountFailureReceipts(t *testing.T) {
 	response, requestErr = nil, context.DeadlineExceeded
 	check("verify_reply_lost", waiting, waiting.VerifyLatestEmailCode(ctx, "code"))
 	check("resume_reply_lost", waiting, waiting.ResumeRegistration(ctx))
-	// A second process cannot reuse a delivery that was only saved in memory.
+	// A second process starts from the unchanged setup record without any pending delivery.
 	reopened := testService(t, config)
 	check("register_reply_lost", reopened, reopened.Register(ctx))
 	requestErr = nil

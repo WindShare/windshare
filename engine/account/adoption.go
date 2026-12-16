@@ -121,11 +121,9 @@ func (record Record) registrationChallenge() Challenge {
 
 // The snapshot of an earlier command remains independent of these live options.
 type accountWorkflow struct {
-	profile  profileWorkflow
-	issuance registrationIssuance
-	// The current record carries unsaved verification changes. Keep the
-	// durable base only while it can still be reconciled with the shared store.
-	verification *retainedVerification
+	profile      profileWorkflow
+	issuance     registrationIssuance
+	verification verificationWorkflow
 	// The selected record remains the durable baseline for an unsaved rename.
 	confirmedUsername string
 }
@@ -170,10 +168,7 @@ func (service *Service) adoptLocked(record Record) {
 	}
 	record = service.withDenialLocked(record)
 	sourceChanged := !service.record.sameSessionSource(record)
-	record, retainedVerification := service.withVerificationLocked(record)
-	if !retainedVerification {
-		service.resolveVerificationLocked(record)
-	}
+	record = service.adoptVerificationLocked(record)
 	// A setup can move between work, email and no prompt without a new
 	// identity. Saving work during an explicit solve must keep its progress.
 	challenge := record.registrationChallenge()

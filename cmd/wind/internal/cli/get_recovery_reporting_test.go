@@ -35,7 +35,7 @@ func finishedMissingSelectionJob(t *testing.T) transfer.JobResult {
 		Settlement:                 partial,
 		SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 		SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-		MissingSelectionPaths:      []string{"src/nope"},
+		MissingSelections:          []transfer.MissingSelection{{Path: "src/nope"}},
 		SucceededFiles:             1,
 		Progress: transfer.ReceiveProgressSnapshot{
 			Discovery:          transfer.DiscoveryComplete,
@@ -221,13 +221,13 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 
 	// Verify cleanup-pending and post-retire close failures, including opaque
 	// node-ID selections (nil missing paths) so CLI never infers retryability
-	// from MissingSelectionPaths presence.
+	// from MissingSelections presence.
 	closeErr := errors.New("authority close failed")
 	for _, tc := range []struct {
 		name           string
 		retention      engine.ReceiveProgressRetention
 		inspect        bool
-		missing        []string
+		missing        []transfer.MissingSelection
 		expectRetained bool
 		present        []string
 		absent         []string
@@ -235,7 +235,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 		{
 			name:           "failed auto-retire keeps missing paths alongside cleanup-pending commands",
 			retention:      engine.ReceiveRetentionCleanupPending,
-			missing:        []string{"src/nope"},
+			missing:        []transfer.MissingSelection{{Path: "src/nope"}},
 			expectRetained: true,
 			present: []string{
 				"Not found in this share:", `--only "src/nope"`, "Scratch directory cleanup did not finish", "Inspect", "scratch directory",
@@ -247,7 +247,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			name:      "post-retire close failure on path selection omits discard and retry claims",
 			retention: engine.ReceiveRetentionNone,
 			inspect:   true,
-			missing:   []string{"src/nope"},
+			missing:   []transfer.MissingSelection{{Path: "src/nope"}},
 			present: []string{
 				"Not found in this share:", `--only "src/nope"`, "Inspect",
 				"Cleanup also failed: An unexpected error occurred while cleaning up temporary files.", "The selected content was not found.",
@@ -269,7 +269,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			operation, jobID := newGetReportingIDs(t)
 			job := finishedJob
-			job.MissingSelectionPaths = tc.missing
+			job.MissingSelections = tc.missing
 			rec := engine.ReceiveRecoveryOutcome{
 				Retention: tc.retention,
 				Reason:    engine.ReceiveRecoverySelectionMissing,
@@ -284,12 +284,12 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 				CleanupError: closeErr,
 				CleanupClass: engine.FailureLocal,
 				Value: engine.ReceiveResult{
-					Operation:             operation,
-					Job:                   jobID,
-					Transfer:              job,
-					MissingSelectionPaths: tc.missing,
-					Recovery:              rec,
-					CleanupScope:          engine.ReceiveCleanupOutput,
+					Operation:         operation,
+					Job:               jobID,
+					Transfer:          job,
+					MissingSelections: tc.missing,
+					Recovery:          rec,
+					CleanupScope:      engine.ReceiveCleanupOutput,
 				},
 			}, selection)
 			if code != ExitFailure {
@@ -363,7 +363,7 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 		cleanupErr     error
 		unowned        bool
 		job            transfer.JobResult
-		missing        []string
+		missing        []transfer.MissingSelection
 		selection      receiveSelection
 		recovery       engine.ReceiveRecoveryOutcome
 		wantExit       int
@@ -437,7 +437,7 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 			err:        engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
 			cleanupErr: closeErr,
 			job:        finishedJob,
-			missing:    []string{"src/nope"},
+			missing:    []transfer.MissingSelection{{Path: "src/nope"}},
 			selection:  selection,
 			recovery: engine.ReceiveRecoveryOutcome{
 				Retention: engine.ReceiveRetentionDiscarded,
@@ -537,7 +537,7 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 			class:     engine.FailureUsage,
 			err:       engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
 			job:       pausedPartialJob(512),
-			missing:   []string{"src/nope"},
+			missing:   []transfer.MissingSelection{{Path: "src/nope"}},
 			selection: selection,
 			recovery: engine.ReceiveRecoveryOutcome{
 				Retention:   engine.ReceiveRetentionCheckpoints,
@@ -572,12 +572,12 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 				CleanupError: tc.cleanupErr,
 				CleanupClass: cleanupClass,
 				Value: engine.ReceiveResult{
-					Operation:             operation,
-					Job:                   jobID,
-					Transfer:              tc.job,
-					MissingSelectionPaths: tc.missing,
-					Recovery:              tc.recovery,
-					CleanupScope:          cleanupScope,
+					Operation:         operation,
+					Job:               jobID,
+					Transfer:          tc.job,
+					MissingSelections: tc.missing,
+					Recovery:          tc.recovery,
+					CleanupScope:      cleanupScope,
 				},
 			}, tc.selection)
 			if code != tc.wantExit {

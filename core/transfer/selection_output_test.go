@@ -84,9 +84,6 @@ func TestPathSelectionRulesDiscoverOnlyAuthenticatedTargetAncestors(t *testing.T
 	if !rules.FileSelectedAt(file, "folder/file.bin", false) || rules.FileSelectedAt(file, "other/file.bin", false) {
 		t.Fatal("path target selection did not use the authenticated cursor path")
 	}
-	if missing := rules.missingPathTargets(map[string]struct{}{"folder/file.bin": {}}); len(missing) != 0 {
-		t.Fatalf("matched path remained missing: %v", missing)
-	}
 	if _, err := NewPathSelectionRules(nil); !errors.Is(err, ErrInvalidSelectionRules) {
 		t.Fatalf("empty path rules error=%v", err)
 	}

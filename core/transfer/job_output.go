@@ -234,7 +234,7 @@ func (r *jobRun) finish(ctx context.Context) JobResult {
 		OmittedRevisionCleanupFailures: r.omittedRevisionCleanupFailures,
 		SelectionResolutionFailure:     r.selectionResolutionFailure,
 		SelectionFailureReason:         r.selectionFailureReason,
-		MissingSelectionPaths:          r.missingSelectionPaths,
+		MissingSelections:              r.missingSelections,
 		SourceDriftFailure:             sourceDriftFailure.Err(),
 		SourceDriftFault:               sourceDriftFailure.Fault(),
 		sourceDrift:                    sourceDrift,

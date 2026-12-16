@@ -83,6 +83,7 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
         return super::failure::issue_message(
             failure,
             AccountPage::Overview,
+            None,
             value.recovery,
             view.retry_local.as_deref(),
             locale,

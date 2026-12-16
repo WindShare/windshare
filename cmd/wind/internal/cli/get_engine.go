@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -281,7 +282,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	case engine.ReceiveRetentionDiscarded:
 		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
 	}
-	a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
+	selectionPossiblySkipped := a.reportMissingSelection(result.MissingSelections, report.selection)
 	if recovery.ShareStopped() {
 		a.reportStoppedReceiveRecovery(result, outputDir)
 		return
@@ -318,7 +319,12 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	}
 	switch recovery.Reason {
 	case engine.ReceiveRecoverySelectionMissing:
-		a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
+		if selectionPossiblySkipped {
+			a.writeCompleteLine("If you find a typo, correct --only and run wind get again.")
+			a.writeCompleteLine("If a path is correct, ask the sender to check for a skipped item or parent folder and share again.")
+		} else {
+			a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
+		}
 		a.reportRetainedOperationCleanup(result, outputDir)
 	case engine.ReceiveRecoveryInvalidRequest:
 		a.writeCompleteLine("Correct the request before starting another download.")
@@ -410,37 +416,60 @@ func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, output
 // the terminal; the first lines are enough to show the shared mistake.
 const maxReportedMissingSelections = 20
 
-// reportMissingSelection echoes the --only values whose canonical target the
-// complete catalog proved absent, as typed and in command-line order.
-func (a *App) reportMissingSelection(missing []string, selection receiveSelection) {
+// Keep the first spelling and argument order even when the catalog uses a
+// normalized path. Only the directory count is known, never the skipped names.
+func (a *App) reportMissingSelection(missing []transfer.MissingSelection, selection receiveSelection) bool {
 	if len(missing) == 0 {
-		return
+		return false
 	}
-	absent := make(map[string]struct{}, len(missing))
-	for _, path := range missing {
-		absent[path] = struct{}{}
-	}
-	named := make([]string, 0, len(missing))
-	for index, path := range selection.paths {
-		if _, found := absent[path]; found {
-			named = append(named, selection.typed[index])
-			delete(absent, path)
-		}
-	}
-	// Name a canonical target the CLI cannot map back rather than hide it.
-	for _, path := range missing {
-		if _, found := absent[path]; found {
-			named = append(named, path)
-		}
+	absent := make(map[string]transfer.DirectoryOmission, len(missing))
+	for _, item := range missing {
+		absent[item.Path] = item.PossibleOmission
 	}
 	a.writeCompleteLine("Not found in this share:")
-	for _, value := range named[:min(len(named), maxReportedMissingSelections)] {
-		a.writeCompleteLine("  --only %q", value)
+	shown := 0
+	var directories []transfer.DirectoryOmission
+	hiddenSkip := false
+	report := func(path, typed string) {
+		omission, found := absent[path]
+		if !found {
+			return
+		}
+		delete(absent, path)
+		if shown == maxReportedMissingSelections {
+			hiddenSkip = hiddenSkip || omission.OmittedChildren != 0
+			return
+		}
+		shown++
+		if omission.OmittedChildren == 0 {
+			a.writeCompleteLine("  --only %q", typed)
+			return
+		}
+		a.writeCompleteLine("  --only %q (possibly skipped)", typed)
+		// Several paths can point into one skipped directory. Its count belongs
+		// to the listing, so report it once, in first-visible-path order.
+		if !slices.Contains(directories, omission) {
+			directories = append(directories, omission)
+		}
 	}
-	if omitted := len(named) - maxReportedMissingSelections; omitted > 0 {
+	for i, path := range selection.paths {
+		report(path, selection.typed[i])
+	}
+	// A recovered operation can lack the original command-line spelling.
+	for _, item := range missing {
+		report(item.Path, item.Path)
+	}
+	if omitted := len(missing) - shown; omitted > 0 {
 		a.writeCompleteLine("  %d more omitted.", omitted)
+		if hiddenSkip {
+			a.writeCompleteLine("Some paths not shown may be affected by skipped items.")
+		}
+	}
+	for _, directory := range directories {
+		a.writeCompleteLine("%s", humanoutput.FormatSkippedChildren(directory.DirectoryPath, directory.OmittedChildren))
 	}
 	a.writeCompleteLine("%s and are case-sensitive.", selectionPathHint)
+	return len(directories) != 0 || hiddenSkip
 }
 
 func receiveRecoveryChoices(pause engine.ReceivePause) (string, string) {
