@@ -79,7 +79,7 @@ export async function runInitialJoinAttempt<T>(options: AttemptOptions<T>): Prom
     return await runAbortableConnection(signal, () => options.connect(attempt), options.close)
   } finally {
     clearTimeout(timer)
-    timeout.close()
+    timeout.unlink()
     handshakes.clear()
   }
 }

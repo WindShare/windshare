@@ -1,4 +1,4 @@
-import { linkAbortSignals } from '../contracts/cancellation'
+import { withAbortSignals } from '../contracts/cancellation'
 import {
   createWindShareFrameChannel,
   type WebRTCFrameChannel,
@@ -427,13 +427,8 @@ class OfferNegotiation {
     // The lifetime candidate budget bounds this serial chain. Relay backpressure
     // must not keep answer, Open, or teardown events behind an outbound send.
     this.#candidateTask = this.#candidateTask.then(async () => {
-      if (!this.#signalingAvailable || this.#localCandidatesStopped || parent.aborted) return
-      const send = linkAbortSignals(parent, this.#candidateStop.signal)
-      try {
-        await this.#sendCandidate(candidate, send.signal)
-      } finally {
-        send.close()
-      }
+      if (!this.#signalingAvailable || this.#candidateStop.signal.aborted || parent.aborted) return
+      await withAbortSignals([parent, this.#candidateStop.signal], signal => this.#sendCandidate(candidate, signal))
     }).catch((reason: unknown) => {
       if (!this.#candidateStop.signal.aborted) this.#interrupt(reason)
     })

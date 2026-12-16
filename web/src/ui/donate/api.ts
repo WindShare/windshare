@@ -1,4 +1,4 @@
-import { linkAbortSignals } from '../../contracts/cancellation'
+import { withAbortSignals } from '../../contracts/cancellation'
 import { DONATE_API_ORIGIN } from './config'
 import { isValidEpochSeconds } from './format'
 import type {
@@ -190,7 +190,7 @@ async function readJsonPayload(response: Response, requestSignal: AbortSignal): 
   }
 }
 
-async function requestPayload<T>(
+function requestPayload<T>(
   path: string,
   init: RequestInit,
   timeoutMs: number,
@@ -198,16 +198,13 @@ async function requestPayload<T>(
   parse: (body: unknown) => T | null,
 ): Promise<T> {
   // Keep the deadline and caller cancellation active through body consumption.
-  const request = linkAbortSignals(signal, AbortSignal.timeout(timeoutMs))
-  try {
-    const response = await fetch(`${DONATE_API_ORIGIN}${path}`, { ...init, signal: request.signal })
+  return withAbortSignals([AbortSignal.timeout(timeoutMs), signal], async requestSignal => {
+    const response = await fetch(`${DONATE_API_ORIGIN}${path}`, { ...init, signal: requestSignal })
     if (!response.ok) throw new DonateApiError(response.status, await readErrorCode(response))
-    const parsed = parse(await readJsonPayload(response, request.signal))
+    const parsed = parse(await readJsonPayload(response, requestSignal))
     if (parsed === null) throw new DonateApiError(response.status, INVALID_RESPONSE_ERROR_CODE)
     return parsed
-  } finally {
-    request.close()
-  }
+  })
 }
 
 export function fetchDonationWall(

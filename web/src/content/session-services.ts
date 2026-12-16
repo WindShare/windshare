@@ -1,5 +1,5 @@
 import { compareRevisionDescriptors, type RevisionComparison } from './revision-comparison'
-import { linkAbortSignals } from '../contracts/cancellation'
+import { withAbortSignals } from '../contracts/cancellation'
 import { operationDeadlineSignal, delayWithAbort } from './scheduling/deadlines'
 import { BlockResponseQueue, BlockInactivityTimeoutError } from './scheduling/block-response-wait'
 import {
@@ -478,24 +478,21 @@ export class SessionBlockLane implements BlockLane {
     this.#responses = new BlockResponseQueue(lane)
   }
 
-  async fetchBlock(demand: BlockDemand, signal: AbortSignal, observer?: BlockReadObserver): Promise<BlockRecord> {
-    const linked = linkAbortSignals(signal, this.#lifetime.signal)
-    try {
-      linked.signal.throwIfAborted()
+  fetchBlock(demand: BlockDemand, signal: AbortSignal, observer?: BlockReadObserver): Promise<BlockRecord> {
+    return withAbortSignals([signal, this.#lifetime.signal], async operationSignal => {
+      operationSignal.throwIfAborted()
       const leaseFailure = this.#revisions.leaseError(demand.leaseId)
       if (leaseFailure !== undefined) throw leaseFailure
       const operation = await this.#session.beginOperation(
         MESSAGE_KIND.requestBlocks,
         encodeBlockRequest(demand.leaseId, [demand.localBlockIndex]),
-        { laneId: this.id, laneEpoch: this.epoch, signal: linked.signal },
+        { laneId: this.id, laneEpoch: this.epoch, signal: operationSignal },
       )
       const assembler = new FragmentAssembler(operation.id)
-      return await this.#receiveBlock(operation, assembler, demand, linked.signal, bytes => {
+      return await this.#receiveBlock(operation, assembler, demand, operationSignal, bytes => {
         try { observer?.received(bytes) } catch { /* Receipt observers cannot grant content authority. */ }
       })
-    } finally {
-      linked.close()
-    }
+    })
   }
 
   close(): void {

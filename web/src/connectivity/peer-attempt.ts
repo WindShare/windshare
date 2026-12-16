@@ -1,3 +1,4 @@
+import { linkAbortSignals } from '../contracts/cancellation'
 import type { TURNGrant } from '../protocol/turn-control'
 import {
   LaneAdmissionRejectedError,
@@ -357,7 +358,7 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     work: (signal: AbortSignal) => Promise<PhaseWorkSettlement<T>>,
   ): Promise<PhaseWorkSettlement<T>> {
     lifecycle.phaseDeadlineArmed(phase, budgetMilliseconds)
-    const phaseController = linkedController(ownerSignal, routeFailureSignal)
+    const phaseController = linkAbortSignals(ownerSignal, routeFailureSignal)
     const timerController = new AbortController()
     let observedWork: PhaseWorkSettlement<T> | undefined
     let workPromise: Promise<PhaseWorkSettlement<T>>
@@ -407,13 +408,13 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
       return failedPhase(timeout, 'local')
     } finally {
       timerController.abort()
-      phaseController.close()
+      phaseController.unlink()
     }
   }
 
   async #negotiate(context: PeerAttemptContext, route: SessionSignalingRoute,
     signal: AbortSignal): Promise<PeerChannel> {
-    const owner = linkedController(signal)
+    const owner = linkAbortSignals(signal)
     let timer: AbortController | undefined
     let stageOrdinal = -1
     const phases = ['signaling', 'ice-check', 'dtls-datachannel'] as const
@@ -441,7 +442,7 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     phaseChanged('signaling')
     try { return await this.#offers.offer(route, owner.signal, observer, context.iceProfile, this.#turnGrant === undefined ? undefined :
       { urls: this.#turnGrant.urls, username: this.#turnGrant.username, credential: this.#turnGrant.password }) }
-    finally { timer?.abort(); owner.close() }
+    finally { timer?.abort(); owner.unlink() }
   }
 
   #classifyFailure(error: unknown): PeerAttemptFailure {
@@ -490,31 +491,6 @@ function isLifecycleTerminationOwner(
     case 'recovery-budget':
     case undefined:
       return false
-  }
-}
-
-function linkedController(...sources: readonly AbortSignal[]): {
-  readonly signal: AbortSignal
-  readonly abort: (reason: unknown) => void
-  readonly close: () => void
-} {
-  const controller = new AbortController()
-  const listeners = sources.map((source) => {
-    const listener = () => {
-      if (!controller.signal.aborted) {
-        controller.abort(source.reason ?? new DOMException('Peer attempt aborted', 'AbortError'))
-      }
-    }
-    source.addEventListener('abort', listener, { once: true })
-    if (source.aborted) listener()
-    return { source, listener }
-  })
-  return {
-    signal: controller.signal,
-    abort: (reason) => controller.abort(reason),
-    close: () => {
-      for (const { source, listener } of listeners) source.removeEventListener('abort', listener)
-    },
   }
 }
 

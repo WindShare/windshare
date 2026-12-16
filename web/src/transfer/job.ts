@@ -1,4 +1,4 @@
-import { linkAbortSignals } from '../contracts/cancellation'
+import { withAbortSignals } from '../contracts/cancellation'
 import type { CatalogClient } from '../catalog/client'
 import type { ShareDescriptor } from '../catalog/records'
 import type { FrozenSelectionPolicy } from '../catalog/selection'
@@ -180,10 +180,8 @@ export class TransferJob {
       this.#tracker.snapshot().materializedBytes > 0n && [...this.#activeWrites].every(file => file.durable)
   }
 
-  async checkpointActive(signal: AbortSignal): Promise<ActiveCheckpointSummary> {
-    const linked = linkAbortSignals(signal, this.#abort.signal)
-    const { signal: round } = linked
-    try {
+  checkpointActive(signal: AbortSignal): Promise<ActiveCheckpointSummary> {
+    return withAbortSignals([signal, this.#abort.signal], async round => {
       let savedFiles = 0, skippedFiles = 0, failedFiles = 0
       let savedBytes = 0n
       for (const file of [...this.#activeWrites]) {
@@ -205,9 +203,7 @@ export class TransferJob {
         allReceivedSaved: !round.aborted && skippedFiles === 0 && failedFiles === 0 && this.allReceivedSaved,
         savedFiles, skippedFiles, failedFiles, savedBytes,
       }
-    } finally {
-      linked.close()
-    }
+    })
   }
 
   #handleOutputFailure(error: unknown): boolean {

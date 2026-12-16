@@ -35,7 +35,7 @@ export class ActiveFileWrite {
   get durable(): boolean { return this.#dirtyBytes === 0n && !this.#writing && !this.#finishing && !this.#failed.signal.aborted }
   get failure(): unknown { return this.#failed.signal.reason }
 
-  close(): void { this.#linked.close() }
+  unlinkCancellation(): void { this.#linked.unlink() }
 
   async write(offset: bigint, data: Uint8Array, onWritten?: (bytes: bigint) => void): Promise<void> {
     this.#writing = true

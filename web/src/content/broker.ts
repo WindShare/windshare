@@ -1,4 +1,4 @@
-import { linkAbortSignals } from '../contracts/cancellation'
+import { linkAbortSignals, withAbortSignals } from '../contracts/cancellation'
 import { OrderedBlockWindow, RangeBufferBudget, IMMEDIATE_BLOCK_CONSUMER, type BlockConsumer } from './scheduling/range-window'
 import type { ContentCapacity, ContentPriority as BlockPriority } from './scheduling/selection'
 import { bigintToSafeNumber, byteRange, type ByteRange } from './geometry'
@@ -235,15 +235,13 @@ export class BlockBroker implements RouteAuthorizedBlockRangeReader {
     this.#addPriority(load, priority)
     load.waiters += 1
     this.#lanes.wakeContent()
-    const readiness = linkAbortSignals(load.signal, options.signal ?? this.#lifetime.signal)
     try {
       const record = await awaitWithAbort(load.promise, options.signal)
-      await consumer.ready(readiness.signal)
+      await withAbortSignals([load.signal, options.signal ?? this.#lifetime.signal], signal => consumer.ready(signal))
       options.routes.assertActive()
       this.#requireAuthorized(demand)
       return copyRecord(record)
     } finally {
-      readiness.close()
       options.signal?.removeEventListener('abort', abortRoutes)
       load.waiters -= 1
       load.consumers.delete(consumer)

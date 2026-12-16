@@ -1,4 +1,4 @@
-import { linkAbortSignals } from '../contracts/cancellation'
+import { withAbortSignals } from '../contracts/cancellation'
 import { BandwidthWaitError } from '../contracts/capacity'
 import { ContentAttemptLifetimes } from './scheduling/attempt-lifetimes'
 import { BlockAttempts, type BlockRetryDecision } from './scheduling/attempts'
@@ -345,11 +345,9 @@ export class LaneSet {
   }
 
   fetchWork(work: ContentWork): Promise<BlockRecord> {
-    const linked = linkAbortSignals(work.signal, this.#lifetime.signal)
-    const task = this.#fetchWork(work, linked.signal)
+    const task = withAbortSignals([work.signal, this.#lifetime.signal], signal => this.#fetchWork(work, signal))
     this.#work.add(task)
     const settled = () => {
-      linked.close()
       this.#work.delete(task)
       if (this.#work.size !== 0) return
       for (const resolve of this.#idleWaiters) resolve()
@@ -393,12 +391,10 @@ export class LaneSet {
     }
   }
 
-  async #admit(
+  #admit(
     work: ContentWork, parent: AbortSignal, attempts: BlockAttempts, failures: readonly unknown[],
   ): Promise<ContentAdmission> {
-    const linked = linkAbortSignals(parent, this.#admissionLifetime.signal)
-    const { signal } = linked
-    try {
+    return withAbortSignals([parent, this.#admissionLifetime.signal], async signal => {
       signal.throwIfAborted()
       while (!this.#availableLanes(work.routes).some(lane => attempts.allows(lane))) {
         await this.#awaitReplacementOrThrow(failures, attempts, work.routes, signal)
@@ -406,9 +402,7 @@ export class LaneSet {
       const admission = await this.#admissions.request(work, signal, lane => attempts.allows(lane))
       if (signal.aborted) { admission.close('cancelled'); throw signal.reason }
       return admission
-    } finally {
-      linked.close()
-    }
+    })
   }
 
   #rescue(

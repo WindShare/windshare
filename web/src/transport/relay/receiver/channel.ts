@@ -1,4 +1,4 @@
-import { linkAbortSignals } from '../../../contracts/cancellation'
+import { withAbortSignals } from '../../../contracts/cancellation'
 import type { ChannelLivenessProbeOptions, ChannelState, Frame, FrameChannel } from '../../../contracts/channel'
 import { capacityWaitFailure, type CapacityPressure } from '../../../contracts/capacity'
 import { CAPACITY_WAIT_MAGIC, decodeCapacityWait } from '../capacity-wait-codec'
@@ -86,10 +86,9 @@ export class OpaqueRelayFrameChannel implements FrameChannel {
       return Promise.reject(error)
     }
     const lifetime = this.#lifetime.signal
-    const linked = signal === undefined ? undefined : linkAbortSignals(signal, lifetime)
-    const sendSignal = linked?.signal ?? lifetime
     const previous = this.#sendTail
-    const operation = waitForSendTurn(previous, sendSignal).then(async () => {
+    const send = async (sendSignal: AbortSignal) => {
+      await waitForSendTurn(previous, sendSignal)
       await this.#credit.waitForCapacity(encoded.byteLength, sendSignal)
       await waitForBufferCapacity(this.#socket, sendSignal)
       sendSignal.throwIfAborted()
@@ -106,12 +105,12 @@ export class OpaqueRelayFrameChannel implements FrameChannel {
         await waitForBufferDrain(this.#socket, sendSignal)
         await this.close()
       }
-    })
+    }
+    const operation = signal === undefined ? send(lifetime) : withAbortSignals([signal, lifetime], send)
     // Aborting a queued caller must be prompt without letting its successor
     // overtake the still-active writer that preceded it.
     this.#sendTail = Promise.all([previous, operation.catch(() => undefined)]).then(() => undefined)
-    return operation.then(linked?.close, (error: unknown) => {
-      linked?.close()
+    return operation.catch((error: unknown) => {
       if (error instanceof DOMException && error.name === 'TimeoutError') throw capacityWaitFailure(this, error)
       throw error
     })

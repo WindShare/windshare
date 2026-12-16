@@ -118,6 +118,6 @@ export class BlockResponseWait {
   close(): void {
     globalThis.clearTimeout(this.#timer)
     this.#pending.delete(this)
-    this.#linked.close()
+    this.#linked.unlink()
   }
 }

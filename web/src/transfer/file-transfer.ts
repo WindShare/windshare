@@ -164,7 +164,7 @@ async function attemptSingleFileTransfer(
     await active?.finishWrites()
     return await handleFileError(ctx, writer, active, initialBytes, active?.failure ?? error, state)
   } finally {
-    active?.close()
+    active?.unlinkCancellation()
     await (release ?? releaseLease(opened))
   }
 }

@@ -16,7 +16,7 @@ export function operationDeadlineSignal(
     signal: controller.signal,
     close: () => {
       globalThis.clearTimeout(timer)
-      controller.close()
+      controller.unlink()
     },
   }
 }

@@ -1,4 +1,4 @@
-import { linkAbortSignals } from '../../contracts/cancellation'
+import { withAbortSignals } from '../../contracts/cancellation'
 import type { BlockRouteEligibility, BlockTransportRoute } from '../route-policy'
 import { OperationRetryError, SessionRuntimeError } from '../../session/runtime-types'
 
@@ -79,13 +79,11 @@ export class LaneRequests {
     }
   }
 
-  async run<T>(
+  run<T>(
     request: LaneRequest,
     operation: (route: { readonly laneId: number; readonly signal: AbortSignal }) => Promise<T>,
   ): Promise<T> {
-    const linked = linkAbortSignals(this.#lifetime.signal, request.signal)
-    const { signal } = linked
-    try {
+    return withAbortSignals([this.#lifetime.signal, request.signal], async signal => {
       let windowRetries = 0
       const retriedStates = new Set<RequestState>()
       while (true) {
@@ -115,9 +113,7 @@ export class LaneRequests {
           reservation.state.pending -= 1
         }
       }
-    } finally {
-      linked.close()
-    }
+    })
   }
 
   async #execute<T>(
