@@ -104,6 +104,7 @@ struct NodePolicyRequest {
     change: NodePolicyChange,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Revoke {
     credential: [u8; 16],
 }
@@ -217,13 +218,18 @@ fn api_routes(
         }
         (Method::Post, "/v1/accounts/credentials/revoke") => {
             let value: Revoke = parse(bytes)?;
-            authority.revoke_credential(&bearer, value.credential)?;
+            authority.revoke_credential(&source, &bearer, value.credential)?;
             serde_json::json!({})
         }
-        (Method::Post, "/v1/node/usage") => serde_json::to_value(authority.usage(bytes)?)?,
-        (Method::Post, "/v1/node/restrictions") => {
-            serde_json::to_value(authority.restriction_page(bytes)?)?
+        (Method::Post, super::maintenance::PRUNE_PATH) => {
+            authority.prune_revocation_log()?;
+            serde_json::json!({})
         }
+        (Method::Post, "/v1/node/revocations") => {
+            serde_json::to_value(authority.revocations(bytes)?)?
+        }
+        (Method::Post, "/v1/node/usage") => serde_json::to_value(authority.usage(bytes)?)?,
+        (Method::Post, "/v1/node/blocks") => serde_json::to_value(authority.block_page(bytes)?)?,
         _ => return Response::error("not found", 404).map_err(|error| anyhow::anyhow!("{error}")),
     };
     Response::from_json(&value).map_err(|error| anyhow::anyhow!("{error}"))
@@ -327,7 +333,7 @@ fn admin_routes(
                 .map(|version| version.parse::<u64>())
                 .transpose()
                 .map_err(|_| Fault::Invalid)?;
-            if known == Some(authority.restriction_version()?) {
+            if known == Some(authority.block_version()?) {
                 serde_json::Value::Null
             } else {
                 serde_json::to_value(authority.blocks()?)?

@@ -200,7 +200,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     /// Enforces login rate limits, verifies the client-derived password verifier,
-    /// and checks account restrictions only after the verifier matches.
+    /// and checks account blocks only after the verifier matches.
     pub(crate) fn verify_account_login(
         &mut self,
         source: &str,
@@ -255,7 +255,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             tracing::debug!(event = "account_login_denied", account = ?id);
             return Err(invalid_credentials().into());
         }
-        // Check account restriction only after password verification so
+        // Check account block only after password verification so
         // unauthenticated callers cannot probe which usernames are blocked.
         self.ensure_account(id)
     }

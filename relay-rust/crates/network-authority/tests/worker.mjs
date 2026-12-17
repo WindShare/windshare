@@ -90,6 +90,8 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(missingCookie.value.reason, 'administrator_session');
   const consoleState = (await call('/v1/admin/console', undefined, { admin: true, method: 'GET' })).value;
   assert.equal(consoleState.username, administrator.username);
+  assert.deepEqual(consoleState.blocks, { version: 0, shares: [], accounts: [] });
+  assert.equal(consoleState.restrictions, undefined);
   await call('/v1/admin/settings', { registration: 'automatic' }, { admin: true, method: 'PATCH' });
   const secret = randomBytes(32).toString('base64url');
   const first = (await call('/v1/accounts', { client_secret: secret })).value;
@@ -139,7 +141,7 @@ test('the local Worker preserves account and node policy across signed reports a
     return decoded.result;
   }
   const usage = (value, options) => nodeRequest('/v1/node/usage',
-    'windshare/node-usage/v2\0', 'windshare/authority-response/v3\0', value, options);
+    'windshare/node-usage/v2\0', 'windshare/authority-response/v4\0', value, options);
   const status = () => usage({ ...batch, id: [...randomBytes(16)] });
   const initial = await status();
   assert.equal(initial.kind, 'status');
@@ -231,7 +233,27 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(afterSecond.acknowledged_seq, 2);
   assert.equal(afterSecond.entitlements[0].entitlement.remaining_bytes, remaining);
   assert.equal(afterSecond.entitlements[0].entitlement.remaining_priority_seconds, allowance.remaining_priority_seconds - 2);
-  await call('/v1/accounts/credentials/revoke', { credential: first.credential }, { secret: second.credential_secret });
+  assert.deepEqual(afterSecond.sync, { block_version: 0, revocation_seq: 0 });
+  const revoke = '/v1/accounts/credentials/revoke';
+  await call(revoke, { credential: first.credential, extra: 1 }, { secret: second.credential_secret, status: 400 });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await call(revoke, { credential: first.credential }, { secret: second.credential_secret });
+  }
+  assert.deepEqual((await status()).sync, { block_version: 0, revocation_seq: 1 });
+  assert.equal((await call('/v1/admin/blocks?version=0', undefined, adminGet)).value, null);
+  const revocations = (body, options) => nodeRequest('/v1/node/revocations',
+    'windshare/node-revocations/v1\0', 'windshare/revocations/v1\0',
+    { id: [...randomBytes(16)], node, issuer: batch.issuer, body }, options);
+  const log = await revocations({ kind: 'pull', since_seq: 0 });
+  assert.equal(log.kind, 'page');
+  assert.equal(log.more, false);
+  assert.equal(log.entries.length, 1);
+  assert.equal(log.entries[0].seq, 1);
+  assert.deepEqual(log.entries[0].credential, first.credential);
+  assert(log.entries[0].expires_at >= batch.created_at + 48 * 3600);
+  assert.deepEqual(await revocations({ kind: 'check', credentials: [first.credential] }),
+    { kind: 'checked', revoked: [first.credential] });
+  await revocations({ kind: 'check', credentials: [first.credential, first.credential] }, { status: 400 });
   await call('/v1/accounts/ticket', {}, { secret, status: 403 });
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret });
   const share = [...randomBytes(12)];
@@ -250,19 +272,20 @@ test('the local Worker preserves account and node policy across signed reports a
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret, status: 403 });
   const blocked = await status();
   const { value: account } = await call(accountDetail, undefined, adminGet);
-  assert(account.restricted && account.has_password);
-  assert.equal(account.restriction_version, blocked.restriction_version);
+  assert(account.blocked && account.has_password);
+  assert.equal(account.block_version, blocked.sync.block_version);
   assert.deepEqual(account.recent_usage.find(entry => entry.day === day), { day, bytes: 12345, priority_seconds: 2 });
-  const requestPage = version => nodeRequest('/v1/node/restrictions',
-    'windshare/node-restrictions/v1\0', 'windshare/restriction-page/v1\0',
+  const requestPage = version => nodeRequest('/v1/node/blocks',
+    'windshare/node-blocks/v1\0', 'windshare/block-page/v1\0',
     { id: [...randomBytes(16)], node, issuer: batch.issuer, version, after: null });
-  const page = await requestPage(blocked.restriction_version);
+  const page = await requestPage(blocked.sync.block_version);
   assert.equal(page.kind, 'page');
   assert(page.entries.some(entry => entry.kind === 'account' && Buffer.from(entry.id).equals(Buffer.from(first.account))));
-  assert(page.entries.some(entry => entry.kind === 'credential' && Buffer.from(entry.id).equals(Buffer.from(first.credential))));
+  assert.equal(page.entries.length, 1);
+  assert.equal(blocked.sync.revocation_seq, 1);
   await call('/v1/admin/blocks', { kind: 'account', id: first.account, blocked: false }, { admin: true });
-  assert.deepEqual(await requestPage(blocked.restriction_version),
-    { kind: 'superseded', version: blocked.restriction_version + 1 });
+  assert.deepEqual(await requestPage(blocked.sync.block_version),
+    { kind: 'superseded', version: blocked.sync.block_version + 1 });
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret });
   await call('/v1/accounts/ticket', {}, { secret, status: 403 });
   const blocksEndpoint = '/v1/admin/blocks';

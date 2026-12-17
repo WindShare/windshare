@@ -276,7 +276,7 @@ fn registration_codes_cannot_edit_profiles_and_expired_or_exhausted_codes_cannot
             .is_err()
     );
     let id = authority.refresh(&secret).unwrap().credential;
-    authority.revoke_credential(&secret, id).unwrap();
+    authority.revoke_credential("source", &secret, id).unwrap();
     assert!(
         authority
             .deliver_email("one", profile_email(&secret), &address())

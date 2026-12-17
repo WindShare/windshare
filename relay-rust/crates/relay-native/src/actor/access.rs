@@ -236,10 +236,10 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         {
             return Some(revocation.reason);
         }
-        // A direct share restriction outlives residency.
+        // A direct share block outlives residency.
         if kind == FrameKind::Join
             && self.residency.is_none()
-            && self.node.access.share_restricted(self.identity.share)
+            && self.node.access.share_blocked(self.identity.share)
         {
             return Some(RevocationReason::AccessPolicy);
         }

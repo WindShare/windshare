@@ -71,12 +71,13 @@ Official accounts spend priority time only when competing with another principal
 saturated bandwidth. The authority unions usage intervals across nodes by UTC day.
 Spending the daily priority time moves an account to Standard. Spending its relay data,
 or waiting for a fresh allowance, moves it to Lowest. Completed socket writes count
-toward daily relay data. Restrictions and revocations independently control access.
+toward daily relay data. Admin blocks and credential revocations independently control access.
 
 REGISTER acknowledgements follow committed SQLite receipts. STOP retains its permanent
 intent through cleanup; process restart recovers committed ownership and grace.
-Schema v7 migrates v6 quota watermarks and refreshes both balances. Roll out the authority,
-official nodes (canary first) and clients together for the signed ticket change.
+Schema v8 requires a fresh node database (which resets local contribution policy and
+relay budgets while keeping the identity file and `.console.sqlite`). Deploy matching
+authority and node builds for signed status v4, block snapshots and incremental credential revocations.
 Unsubmitted frames are discarded on closure;
 already submitted bytes may still arrive. Slow socket writes cannot block share actors.
 

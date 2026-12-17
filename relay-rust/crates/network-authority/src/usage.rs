@@ -13,12 +13,13 @@ use std::{
 };
 use windshare_relay_access::{
     AccountId, Issuer,
+    blocks::{self, PageRequest},
     build::NodeBuild,
-    restrictions::{self, PageRequest},
+    revocations::{REVOCATIONS_REQUEST_DOMAIN, REVOCATIONS_RESPONSE_DOMAIN, RevocationRequest},
     trust,
     usage::{
         AccountEntitlement, Batch, Load, MAX_REPORT_BYTES, NodePolicy, RESPONSE_DOMAIN, Reply,
-        ReportBody, ReportResult, SignedReply, USAGE_DOMAIN, UsageRecord,
+        ReportBody, ReportResult, SignedReply, SyncWatermarks, USAGE_DOMAIN, UsageRecord,
     },
 };
 
@@ -107,7 +108,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     )?,
                     ReportBody::Status { .. } => ReportResult::Status {
                         entitlements: vec![],
-                        restriction_version: 0,
+                        sync: None,
                         policy,
                         acknowledged_seq: self.usage_cursor_seq(&batch.node)?,
                     },
@@ -147,32 +148,64 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     /// # Errors
-    /// Requires a valid signature from a registered node and readable restrictions.
-    pub fn restriction_page(&self, signed: &[u8]) -> Result<SignedReply> {
+    /// Requires a valid signature from a registered node and readable blocks.
+    pub fn block_page(&self, signed: &[u8]) -> Result<SignedReply> {
         let request: PageRequest = parse_signed(signed)?;
         ensure!(request.id != [0; 16], Fault::Invalid);
+        self.require_enrolled(
+            request.issuer,
+            request.node,
+            blocks::BLOCKS_REQUEST_DOMAIN,
+            signed,
+        )?;
+        let result = self.block_page_at(request.version, request.after)?;
+        self.sign_reply(
+            blocks::BLOCKS_RESPONSE_DOMAIN,
+            request.node,
+            request.id,
+            self.environment.now(),
+            result,
+        )
+    }
+
+    /// # Errors
+    /// Only enrolled nodes can pull the log or check resident credentials.
+    pub fn revocations(&self, signed: &[u8]) -> Result<SignedReply> {
+        let request: RevocationRequest = parse_signed(signed)?;
+        ensure!(request.valid(), Fault::Invalid);
+        self.require_enrolled(
+            request.issuer,
+            request.node,
+            REVOCATIONS_REQUEST_DOMAIN,
+            signed,
+        )?;
+        let result = self.revocation_result(request.node, request.body)?;
+        self.sign_reply(
+            REVOCATIONS_RESPONSE_DOMAIN,
+            request.node,
+            request.id,
+            self.environment.now(),
+            result,
+        )
+    }
+
+    fn require_enrolled(
+        &self,
+        issuer: Issuer,
+        node: [u8; 32],
+        domain: &[u8],
+        signed: &[u8],
+    ) -> Result<()> {
         ensure!(
             matches!(
-                self.authenticate_node(
-                    request.issuer,
-                    request.node,
-                    restrictions::REQUEST_DOMAIN,
-                    signed,
-                )?,
+                self.authenticate_node(issuer, node, domain, signed)?,
                 ReportingNode::Enrolled(_)
             ),
             Fault::Denied {
                 reason: "node_unregistered".into()
             }
         );
-        let result = self.restriction_page_at(request.version, request.after)?;
-        self.sign_reply(
-            restrictions::RESPONSE_DOMAIN,
-            request.node,
-            request.id,
-            self.environment.now(),
-            result,
-        )
+        Ok(())
     }
 
     fn authenticate_node(
@@ -459,19 +492,23 @@ impl<R: Store, E: Environment> Authority<R, E> {
         now: u64,
     ) -> Result<ReportResult> {
         let entitlements = self.entitlements(resident_accounts, now)?;
-        let restriction_version = self.restriction_version()?;
+        let block_version = self.block_version()?;
+        let revocation_seq = self.revocation_seq()?;
         tracing::debug!(
             event = "node_status_served",
             ?node,
             batch = ?batch_id,
             entitlements = entitlements.len(),
-            restriction_version,
+            block_version, revocation_seq,
             policy_version = policy.version,
             acknowledged_seq,
         );
         Ok(ReportResult::Status {
             entitlements,
-            restriction_version,
+            sync: Some(SyncWatermarks {
+                block_version,
+                revocation_seq,
+            }),
             policy,
             acknowledged_seq,
         })

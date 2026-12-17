@@ -20,6 +20,7 @@ test('the Worker verifies client-derived password verifiers atomically inside th
   for (const internalPath of [
     '/internal/fleet/enroll',
     '/internal/fleet/tick',
+    '/internal/revocations/prune',
     '/internal/accounts/login/complete',
     '/internal/admin/login/complete',
   ]) {
@@ -69,6 +70,8 @@ test('the Worker verifies client-derived password verifiers atomically inside th
   assert.equal(wrongMethod.status, 404);
   const tick = await object.fetch('https://authority/internal/fleet/tick', { method: 'POST', body: '{}' });
   assert.equal(tick.status, 200);
+  const prune = await object.fetch('https://authority/internal/revocations/prune', { method: 'POST', body: '{}' });
+  assert.equal(prune.status, 200);
   const directory = await worker.fetch(publicURL);
   assert.equal(directory.status, 200);
   assert.deepEqual(await directory.json(), release.snapshot);

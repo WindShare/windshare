@@ -18,8 +18,8 @@ use std::{
 use tokio::{sync::mpsc, time::timeout};
 use windshare_relay_access::{
     Credential, CredentialState, Digest,
+    blocks::{BlockEntry, Blocks},
     entitlement::{DAY_SECONDS, ENTITLEMENT_LIFETIME, Entitlement},
-    restrictions::{Restriction, Restrictions},
     ticket::Ticket,
     trust::Generation as SigningGeneration,
     usage::{Admission, NodePolicy},
@@ -433,28 +433,32 @@ fn apply_policy_revocation(
 ) {
     match kind {
         PolicyRevocation::ShareBan => {
-            let mut restrictions = Restrictions {
+            let mut blocks = Blocks {
                 version: 1,
-                ..Restrictions::default()
+                ..Blocks::default()
             };
-            restrictions.insert(Restriction::Share(share));
-            assert!(node.access.restrict(generation.issuer, restrictions));
+            blocks.insert(BlockEntry::Share(share));
+            assert!(node.access.apply_blocks(generation.issuer, blocks));
         }
         PolicyRevocation::AccountBan => {
-            let mut restrictions = Restrictions {
+            let mut blocks = Blocks {
                 version: 1,
-                ..Restrictions::default()
+                ..Blocks::default()
             };
-            restrictions.insert(Restriction::Account(ACCOUNT_ID));
-            assert!(node.access.restrict(generation.issuer, restrictions));
+            blocks.insert(BlockEntry::Account(ACCOUNT_ID));
+            assert!(node.access.apply_blocks(generation.issuer, blocks));
         }
         PolicyRevocation::CredentialRevocation => {
-            let mut restrictions = Restrictions {
-                version: 1,
-                ..Restrictions::default()
-            };
-            restrictions.insert(Restriction::Credential(CREDENTIAL_ID));
-            assert!(node.access.restrict(generation.issuer, restrictions));
+            node.access
+                .apply_revocations(
+                    generation.issuer,
+                    crate::node::access::RevocationState {
+                        seq: 1,
+                        credentials: [(CREDENTIAL_ID, now + 600)].into(),
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
         }
         PolicyRevocation::LocalServiceKeyRevocation => {
             let mut updated = policy.clone();
@@ -630,12 +634,12 @@ async fn restricted_nonresident_share_refuses_each_join_including_pending_siblin
             }
         }
         let node = Runtime::default();
-        let mut restrictions = Restrictions {
+        let mut blocks = Blocks {
             version: 1,
             ..Default::default()
         };
-        restrictions.insert(Restriction::Share(*identity.share.as_bytes()));
-        assert!(node.access.restrict([7; 32], restrictions));
+        blocks.insert(BlockEntry::Share(*identity.share.as_bytes()));
+        assert!(node.access.apply_blocks([7; 32], blocks));
 
         with_access_actor(node, store, &fixture, async |harness| {
             let mut single = harness.send_join(1, &fixture).await;

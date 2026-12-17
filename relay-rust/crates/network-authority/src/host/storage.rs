@@ -91,6 +91,13 @@ impl Store for Database {
         ))?;
         Ok(())
     }
+    fn delete_range(&mut self, start: &str, end: &str) -> Result<()> {
+        api(self.0.exec(
+            "DELETE FROM authority_records WHERE key BETWEEN ? AND ?",
+            Some(vec![start.into(), end.into()]),
+        ))?;
+        Ok(())
+    }
     fn prune_registration_proofs(&mut self, kind: ProofKind, now: u64) -> Result<()> {
         let index = proof_expiry_index(kind);
         let proof_keys = format!("key GLOB '{}/*'", kind.registration_prefix());

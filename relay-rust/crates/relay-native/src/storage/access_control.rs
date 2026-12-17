@@ -1,22 +1,6 @@
 mod quotas;
 
-pub(super) fn migrate_v6(db: &Connection) -> Result<usize> {
-    if !db.table_exists(None, "access_quotas")? {
-        return Ok(0);
-    }
-    db.execute_batch(
-        "ALTER TABLE access_quotas RENAME TO access_quotas_v6;
-        DROP INDEX IF EXISTS access_quota_days; DROP INDEX IF EXISTS access_quota_expiries;",
-    )?;
-    db.execute_batch(quotas::SCHEMA)?;
-    let migrated_quotas = db.execute(
-        "INSERT INTO access_quotas(issuer,account,day,version,valid_until)
-        SELECT issuer,account,day,version,valid_until FROM access_quotas_v6",
-        [],
-    )?;
-    db.execute_batch("DROP TABLE access_quotas_v6;")?;
-    Ok(migrated_quotas)
-}
+mod revocations;
 
 use super::{Database, node_control::UsageCursorUpdate};
 use crate::node::access::{AccessSnapshot, AccessUpdate, AuthorityState};
@@ -24,7 +8,7 @@ use anyhow::{Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
 use windshare_relay_access::{
     Issuer,
-    restrictions::Restrictions,
+    blocks::Blocks,
     trust::Generation,
     usage::{AccountEntitlement, NodePolicy},
 };
@@ -32,7 +16,7 @@ use windshare_relay_access::{
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS access_authorities(
         issuer BLOB PRIMARY KEY, body BLOB NOT NULL) STRICT, WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS access_restrictions(
+    CREATE TABLE IF NOT EXISTS access_blocks(
         issuer BLOB PRIMARY KEY, version BLOB NOT NULL, body BLOB NOT NULL) STRICT;";
 
 #[derive(Clone, Copy)]
@@ -120,17 +104,13 @@ impl Database {
         Ok(day)
     }
 
-    pub(crate) fn save_restrictions(
-        &self,
-        issuer: Issuer,
-        restrictions: &Restrictions,
-    ) -> Result<()> {
+    pub(crate) fn save_blocks(&self, issuer: Issuer, blocks: &Blocks) -> Result<()> {
         let connection = self
             .0
             .connection
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
-        write_restrictions(&connection, issuer, restrictions)
+        write_blocks(&connection, issuer, blocks)
     }
 }
 
@@ -144,8 +124,8 @@ pub(super) fn restore(db: &Connection, now: u64) -> Result<AccessSnapshot> {
         .query_map([], |row| row.get::<_, Vec<u8>>(0))?
         .map(|row| Ok(serde_json::from_slice(&row?)?))
         .collect::<Result<_>>()?;
-    let mut statement = db.prepare("SELECT issuer,body FROM access_restrictions")?;
-    let restrictions = statement
+    let mut statement = db.prepare("SELECT issuer,body FROM access_blocks")?;
+    let blocks = statement
         .query_map([], |row| {
             Ok((row.get::<_, Issuer>(0)?, row.get::<_, Vec<u8>>(1)?))
         })?
@@ -156,7 +136,8 @@ pub(super) fn restore(db: &Connection, now: u64) -> Result<AccessSnapshot> {
         .collect::<Result<_>>()?;
     Ok(AccessSnapshot {
         authorities,
-        restrictions,
+        blocks,
+        revocations: revocations::restore(db)?,
         quotas: quotas::restore(db)?,
         quota_day_floor,
     })
@@ -188,16 +169,16 @@ pub(super) fn save_authority(db: &Connection, next: AuthorityState) -> Result<Au
     Ok(current)
 }
 
-fn write_restrictions(db: &Connection, issuer: Issuer, restrictions: &Restrictions) -> Result<()> {
+fn write_blocks(db: &Connection, issuer: Issuer, blocks: &Blocks) -> Result<()> {
     // Big-endian bytes preserve the unsigned protocol version's order in SQLite.
     db.execute(
-        "INSERT INTO access_restrictions VALUES(?1,?2,?3)
+        "INSERT INTO access_blocks VALUES(?1,?2,?3)
          ON CONFLICT(issuer) DO UPDATE SET version=excluded.version,body=excluded.body
-         WHERE excluded.version > access_restrictions.version",
+         WHERE excluded.version > access_blocks.version",
         params![
             issuer,
-            restrictions.version.to_be_bytes(),
-            serde_json::to_vec(restrictions)?
+            blocks.version.to_be_bytes(),
+            serde_json::to_vec(blocks)?
         ],
     )?;
     Ok(())
