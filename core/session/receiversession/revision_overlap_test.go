@@ -108,6 +108,12 @@ func TestReleaseOpportunityIsLocalToOneGeneration(t *testing.T) {
 		go func() { blocked <- deferred.Wait(t.Context()) }()
 		synctest.Wait()
 		replacement := &Runtime{lifecycle: testLifecycle{sessionID: next, ctx: t.Context()}, revisions: &receiverRevisionClient{}}
+		if replacement.PrioritizeRevisionRetry(turn, signal) != nil {
+			t.Fatal("retired capacity denial claimed priority on replacement generation")
+		}
+		if replacement.TryReserveReleaseOverlap(id) != nil {
+			t.Fatal("retired generation reserved overlap on replacement generation")
+		}
 		if err := replacement.revisions.beginOpen(revisionaccess.OpenDownload); err != nil || turn.Err() != nil {
 			t.Fatal("replacement waited for a retired generation")
 		}
