@@ -5,9 +5,12 @@ use crate::{
     test_support::{Fixture, connection},
 };
 use std::net::Ipv4Addr;
+use std::time::Duration;
+use windshare_relay_core::registration::RegisterInit;
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+const THIRD: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
 
 fn capacity(slots: usize) -> Arc<Capacity> {
     Capacity::new(
@@ -27,11 +30,13 @@ fn capacity(slots: usize) -> Arc<Capacity> {
 fn open(
     capacity: &Arc<Capacity>,
     source: IpAddr,
+    share: ShareId,
     id: u64,
     frame: &[u8],
 ) -> Result<Arc<Admission>, Refusal> {
     let lease = capacity.accept(
         source,
+        share,
         connection(id),
         UnixMillis(0),
         AdmissionPriority::Authenticated,
@@ -40,33 +45,54 @@ fn open(
     Ok(lease)
 }
 
+fn register_variant(base: &[u8], seed: u8) -> (ShareId, Vec<u8>, Vec<u8>) {
+    use sha2::{Digest, Sha256};
+    let mut fresh = base.to_vec();
+    fresh[20] ^= seed;
+    fresh[36] ^= seed;
+    let derived = Sha256::new()
+        .chain_update(b"windshare/v2 share-id\0")
+        .chain_update(&fresh[36..52])
+        .finalize();
+    fresh[8..20].copy_from_slice(&derived[..12]);
+    let mut resume = fresh.clone();
+    resume[5] = 1;
+    let share = RegisterInit::decode(&fresh)
+        .unwrap()
+        .registration()
+        .route()
+        .share_id();
+    (share, fresh, resume)
+}
+
 #[test]
 fn saturation_is_independent_in_both_directions_and_per_source() {
     let fixture = Fixture::new();
+    let share = fixture.identity().share;
     let register = fixture.bytes("registerInitB64");
     let join = fixture.bytes("joinB64");
     let cap = capacity(2);
-    let sender = open(&cap, LOCAL, 1, &register).unwrap();
+    let sender = open(&cap, LOCAL, share, 1, &register).unwrap();
     assert!(matches!(
-        open(&cap, LOCAL, 2, &register),
+        open(&cap, LOCAL, share, 2, &register),
         Err(Refusal::Source(Pool::Sender))
     ));
-    let second = open(&cap, OTHER, 3, &register).unwrap();
+    let second = open(&cap, OTHER, share, 3, &register).unwrap();
     assert!(matches!(
-        open(&cap, OTHER, 4, &register),
+        open(&cap, OTHER, share, 4, &register),
         Err(Refusal::Global(Pool::Sender))
     ));
-    let receiver = open(&cap, LOCAL, 5, &join).unwrap();
+    let receiver = open(&cap, LOCAL, share, 5, &join).unwrap();
     assert!(matches!(
-        open(&cap, LOCAL, 6, &join),
+        open(&cap, LOCAL, share, 6, &join),
         Err(Refusal::Source(Pool::Receiver))
     ));
-    let peer = open(&cap, OTHER, 7, &join).unwrap();
+    let peer = open(&cap, OTHER, share, 7, &join).unwrap();
     assert!(matches!(
-        open(&cap, OTHER, 8, &join),
+        open(&cap, OTHER, share, 8, &join),
         Err(Refusal::Global(Pool::Receiver))
     ));
-    let stop = open(&cap, OTHER, 9, &fixture.bytes("stopInitB64")).unwrap();
+    let stop = open(&cap, OTHER, share, 9, &fixture.bytes("stopInitB64")).unwrap();
     receiver.inspect(&register).unwrap();
     sender.inspect(&join).unwrap();
     let usage = cap.snapshot();
@@ -79,8 +105,9 @@ fn saturation_is_independent_in_both_directions_and_per_source() {
         (2, 2, 1)
     );
     assert_eq!((usage.senders.refusals, usage.receivers.refusals), (2, 2));
+    assert!(usage.public.is_none());
     drop(sender);
-    let replacement = open(&cap, LOCAL, 10, &register).unwrap();
+    let replacement = open(&cap, LOCAL, share, 10, &register).unwrap();
     drop((receiver, second, peer, stop, replacement));
     let state = cap.state.lock().unwrap();
     assert_eq!(state.public, Usage::default());
@@ -90,7 +117,7 @@ fn saturation_is_independent_in_both_directions_and_per_source() {
 }
 
 #[test]
-fn public_ceiling_reserves_joins_without_raising_the_operator_limit() {
+fn public_ceiling_reserves_joins_without_distorting_pool_thresholds() {
     let cap = Capacity::new(
         ConnectionLimits::default(),
         CONNECTION_ATTEMPTS,
@@ -106,42 +133,71 @@ fn public_ceiling_reserves_joins_without_raising_the_operator_limit() {
         .unwrap();
     assert!(cap.access.set(service).is_ok());
     let fixture = Fixture::new();
+    let share = fixture.identity().share;
     let register = fixture.bytes("registerInitB64");
     let join = fixture.bytes("joinB64");
     let mut held: Vec<_> = (1..=48)
-        .map(|id| open(&cap, LOCAL, id, &register).unwrap())
+        .map(|id| open(&cap, LOCAL, share, id, &register).unwrap())
         .collect();
     assert!(matches!(
-        open(&cap, LOCAL, 49, &register),
-        Err(Refusal::PublicBusiness)
+        open(&cap, LOCAL, share, 49, &register),
+        Err(Refusal::PublicCeiling)
     ));
-    held.extend((50..66).map(|id| open(&cap, LOCAL, id, &join).unwrap()));
+    held.extend((50..66).map(|id| open(&cap, LOCAL, share, id, &join).unwrap()));
     assert!(matches!(
-        open(&cap, LOCAL, 66, &join),
-        Err(Refusal::PublicBusiness)
+        open(&cap, LOCAL, share, 66, &join),
+        Err(Refusal::PublicCeiling)
     ));
+    let owner = cap
+        .accept(
+            OTHER,
+            share,
+            connection(69),
+            UnixMillis(0),
+            AdmissionPriority::Owner,
+        )
+        .unwrap();
+    owner.inspect(&register).unwrap();
     let snapshot = cap.snapshot();
-    assert_eq!(snapshot.senders.authenticated_limit, 48);
-    assert_eq!(snapshot.receivers.authenticated_limit, 16);
+    // Pool thresholds reflect static node pool capacity even when owner traffic
+    // and a public contribution ceiling are both active.
+    assert_eq!(snapshot.senders.authenticated_limit, 448);
+    assert_eq!(snapshot.receivers.authenticated_limit, 224);
+    assert_eq!(snapshot.senders.refusals, 0);
+    assert_eq!(snapshot.receivers.refusals, 0);
+    let public = snapshot.public.expect("configured public ceiling");
+    assert_eq!(
+        (
+            public.senders,
+            public.receivers,
+            public.limit,
+            public.sender_limit,
+            public.refusals
+        ),
+        (48, 16, 64, 48, 2)
+    );
     held.pop();
-    assert!(open(&cap, LOCAL, 67, &register).is_err());
-    assert!(open(&cap, LOCAL, 68, &join).is_ok());
-    drop(held);
+    assert!(open(&cap, LOCAL, share, 67, &register).is_err());
+    assert!(open(&cap, LOCAL, share, 68, &join).is_ok());
+    drop((owner, held));
     assert_eq!(cap.state.lock().unwrap().public, Usage::default());
 }
 
 #[test]
-fn matching_resume_can_replace_a_full_sender_without_borrowing_a_receiver() {
+fn matching_resume_replaces_full_sender_on_same_ip_and_across_roaming_ips() {
     let fixture = Fixture::new();
+    let share = fixture.identity().share;
     let register = fixture.bytes("registerInitB64");
     let resume = fixture.bytes("resumeInitB64");
-    for original_closes_first in [true, false] {
+    for (replacement_source, original_closes_first) in
+        [(LOCAL, true), (LOCAL, false), (OTHER, true), (OTHER, false)]
+    {
         let cap = capacity(1);
-        let original = open(&cap, LOCAL, 1, &register).unwrap();
-        assert!(open(&cap, OTHER, 2, &resume).is_err());
+        let original = open(&cap, LOCAL, share, 1, &register).unwrap();
         let lower_priority = cap
             .accept(
-                LOCAL,
+                replacement_source,
+                share,
                 connection(8),
                 UnixMillis(0),
                 AdmissionPriority::Anonymous,
@@ -149,10 +205,10 @@ fn matching_resume_can_replace_a_full_sender_without_borrowing_a_receiver() {
             .unwrap();
         assert!(lower_priority.inspect(&resume).is_err());
         drop(lower_priority);
-        let replacement = open(&cap, LOCAL, 3, &resume).unwrap();
-        assert!(open(&cap, LOCAL, 4, &resume).is_err());
+        let replacement = open(&cap, replacement_source, share, 3, &resume).unwrap();
+        assert!(open(&cap, replacement_source, share, 4, &resume).is_err());
         assert_eq!(cap.snapshot().controls.in_use, 1);
-        let receiver = open(&cap, LOCAL, 5, &fixture.bytes("joinB64")).unwrap();
+        let receiver = open(&cap, LOCAL, share, 5, &fixture.bytes("joinB64")).unwrap();
         let (first, last) = if original_closes_first {
             (original, replacement)
         } else {
@@ -161,11 +217,200 @@ fn matching_resume_can_replace_a_full_sender_without_borrowing_a_receiver() {
         drop(first);
         assert_eq!(cap.snapshot().controls.in_use, 0);
         assert_eq!(cap.snapshot().senders.in_use, 1);
-        assert!(open(&cap, LOCAL, 6, &register).is_err());
+        let survivor_source = if original_closes_first {
+            replacement_source
+        } else {
+            LOCAL
+        };
+        {
+            let state = cap.state.lock().unwrap();
+            assert_eq!(state.sources[&survivor_source].senders, 1);
+            if survivor_source != LOCAL {
+                assert_eq!(state.sources[&LOCAL].senders, 0);
+            }
+        }
+        assert!(open(&cap, survivor_source, share, 6, &register).is_err());
         drop((last, receiver));
-        assert_eq!(cap.snapshot().senders.in_use, 0);
-        assert!(open(&cap, LOCAL, 7, &register).is_ok());
+        let state = cap.state.lock().unwrap();
+        assert_eq!(state.total, Usage::default());
+        assert_eq!(state.public, Usage::default());
+        assert!(state.sources.is_empty());
+        drop(state);
     }
+}
+
+#[test]
+fn cross_ip_handover_respects_destination_per_source_sender_limit() {
+    let fixture = Fixture::new();
+    let (share_a, reg_a, resume_a) = register_variant(&fixture.bytes("registerInitB64"), 1);
+    let (share_b, reg_b, _) = register_variant(&fixture.bytes("registerInitB64"), 2);
+    let cap = capacity(2);
+    let sender_a = open(&cap, LOCAL, share_a, 1, &reg_a).unwrap();
+    let sender_b = open(&cap, OTHER, share_b, 2, &reg_b).unwrap();
+    // OTHER already holds its 1 allowed sender slot, so share_a cannot roam into OTHER.
+    assert!(matches!(
+        open(&cap, OTHER, share_a, 3, &resume_a),
+        Err(Refusal::Global(Pool::Sender))
+    ));
+    // THIRD has 0 senders, so roaming share_a to THIRD succeeds.
+    let roamed = open(&cap, THIRD, share_a, 4, &resume_a).unwrap();
+    drop((roamed, sender_a, sender_b));
+    assert!(cap.state.lock().unwrap().sources.is_empty());
+}
+
+#[test]
+fn multi_share_concurrent_resumes_and_small_control_limits_allow_handover() {
+    let fixture = Fixture::new();
+    let base = fixture.bytes("registerInitB64");
+    let cap = Capacity::new(
+        ConnectionLimits {
+            senders: 4,
+            receivers: 4,
+            controls: 32,
+            senders_per_source: 4,
+            receivers_per_source: 4,
+            controls_per_source: 8,
+        },
+        CONNECTION_ATTEMPTS,
+        UnixMillis(0),
+    )
+    .unwrap();
+    let shares: Vec<_> = (1..=4).map(|seed| register_variant(&base, seed)).collect();
+    let originals: Vec<_> = shares
+        .iter()
+        .enumerate()
+        .map(|(i, (share, fresh, _))| open(&cap, LOCAL, *share, i as u64 + 1, fresh).unwrap())
+        .collect();
+    // Simulate 4 simultaneous incoming control handshakes from the same NAT IP
+    // before any of the 4 shares deliver their RESUME frames.
+    let pending: Vec<_> = shares
+        .iter()
+        .enumerate()
+        .map(|(i, (share, _, _))| {
+            cap.accept(
+                LOCAL,
+                *share,
+                connection(100 + i as u64),
+                UnixMillis(0),
+                AdmissionPriority::Authenticated,
+            )
+            .unwrap()
+        })
+        .collect();
+    for (lease, (_, _, resume)) in pending.iter().zip(&shares) {
+        lease.inspect(resume).unwrap();
+    }
+    assert_eq!(cap.snapshot().controls.in_use, 4);
+    drop(originals);
+    assert_eq!(cap.snapshot().controls.in_use, 0);
+    assert_eq!(cap.snapshot().senders.in_use, 4);
+    drop(pending);
+    assert!(cap.state.lock().unwrap().sources.is_empty());
+
+    // Even small control limits (controls = 2, controls_per_source = 2) preserve 1 handover.
+    let small = Capacity::new(
+        ConnectionLimits {
+            senders: 1,
+            receivers: 1,
+            controls: 2,
+            senders_per_source: 1,
+            receivers_per_source: 1,
+            controls_per_source: 2,
+        },
+        CONNECTION_ATTEMPTS,
+        UnixMillis(0),
+    )
+    .unwrap();
+    let (share, fresh, resume) = &shares[0];
+    let original = open(&small, LOCAL, *share, 1, fresh).unwrap();
+    let replacement = open(&small, LOCAL, *share, 2, resume).unwrap();
+    drop((original, replacement));
+    assert!(small.state.lock().unwrap().sources.is_empty());
+}
+
+#[test]
+fn mismatched_route_share_and_unrelated_registrations_cannot_poison_handover() {
+    let fixture = Fixture::new();
+    let base = fixture.bytes("registerInitB64");
+    let (share_a, fresh_a, resume_a) = register_variant(&base, 1);
+    let (share_b, fresh_b, _) = register_variant(&base, 2);
+    let cap = Capacity::new(
+        ConnectionLimits {
+            senders: 2,
+            receivers: 2,
+            senders_per_source: 2,
+            receivers_per_source: 2,
+            ..ConnectionLimits::default()
+        },
+        CONNECTION_ATTEMPTS,
+        UnixMillis(0),
+    )
+    .unwrap();
+    let owner_a = open(&cap, LOCAL, share_a, 1, &fresh_a).unwrap();
+    // Connection upgraded for share_b sending a frame naming share_a must not
+    // consume sender/receiver slots or enter share_a's handover table.
+    let misrouted = cap
+        .accept(
+            OTHER,
+            share_b,
+            connection(2),
+            UnixMillis(0),
+            AdmissionPriority::Owner,
+        )
+        .unwrap();
+    misrouted.inspect(&fresh_a).unwrap();
+    assert_eq!(cap.snapshot().senders.in_use, 1);
+    assert_eq!(cap.snapshot().controls.in_use, 1);
+    drop(misrouted);
+
+    // An unrelated registration for share_a (different instance/resume token hash)
+    // occupying the remaining sender slot must not block owner_a's matching RESUME.
+    let mut forged_same_share = fresh_a;
+    forged_same_share[20] ^= 0xff;
+    let bystander = open(&cap, OTHER, share_a, 3, &forged_same_share).unwrap();
+    assert_eq!(cap.snapshot().senders.in_use, 2);
+    assert!(open(&cap, LOCAL, share_b, 4, &fresh_b).is_err());
+    let resumed = open(&cap, LOCAL, share_a, 5, &resume_a).unwrap();
+    drop((owner_a, bystander, resumed));
+    assert!(cap.state.lock().unwrap().sources.is_empty());
+}
+
+#[test]
+fn attempt_rate_refusals_do_not_increment_control_pool_refusals() {
+    let share = Fixture::new().identity().share;
+    let cap = Capacity::new(
+        ConnectionLimits::default(),
+        AttemptRate {
+            burst: 1,
+            refill: Duration::from_secs(10),
+        },
+        UnixMillis(0),
+    )
+    .unwrap();
+    let first = cap
+        .accept(
+            LOCAL,
+            share,
+            connection(1),
+            UnixMillis(0),
+            AdmissionPriority::Owner,
+        )
+        .unwrap();
+    assert_eq!(
+        cap.accept(
+            OTHER,
+            share,
+            connection(2),
+            UnixMillis(0),
+            AdmissionPriority::Owner
+        )
+        .err(),
+        Some(Refusal::AttemptRate)
+    );
+    let snapshot = cap.snapshot();
+    assert_eq!(snapshot.controls.refusals, 0);
+    assert_eq!(snapshot.attempt_rate_refusals, 1);
+    drop(first);
 }
 
 #[test]
@@ -187,6 +432,8 @@ fn metrics_observe_listener_lifetime_and_priority_reserves() {
         ),
         (448, 224, 28)
     );
+    assert_eq!(snapshot.attempt_rate_refusals, 0);
+    assert!(snapshot.public.is_none());
     drop(cap);
     assert!(metrics.snapshot().connections.is_none());
 }

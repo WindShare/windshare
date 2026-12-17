@@ -3,7 +3,9 @@ use crate::fleet::{
     NodeState,
     topology::{Role, Spec},
 };
-use windshare_relay_access::usage::{ConnectionLoad, PoolLoad, REPORT_INTERVAL_SECONDS};
+use windshare_relay_access::usage::{
+    ConnectionLoad, PoolLoad, PublicConnectionLoad, REPORT_INTERVAL_SECONDS,
+};
 
 fn pool_snapshot() -> ConnectionLoad {
     let pool = |limit, in_use| PoolLoad {
@@ -16,6 +18,14 @@ fn pool_snapshot() -> ConnectionLoad {
         senders: pool(512, 448),
         receivers: pool(256, 17),
         controls: pool(32, 1),
+        attempt_rate_refusals: 2,
+        public: Some(PublicConnectionLoad {
+            senders: 48,
+            receivers: 16,
+            limit: 64,
+            sender_limit: 48,
+            refusals: 3,
+        }),
     }
 }
 

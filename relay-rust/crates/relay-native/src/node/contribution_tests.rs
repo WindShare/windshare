@@ -81,7 +81,7 @@ fn policy_validation_accepts_optional_limits_and_rejects_zero_rates_or_overflows
         Policy {
             daily_bytes: Some(0),
             bytes_per_second: None,
-            connections: 1,
+            connections: MIN_PUBLIC_CONNECTIONS,
             host_uplink: None,
             ..Policy::default()
         },
@@ -107,6 +107,10 @@ fn policy_validation_accepts_optional_limits_and_rejects_zero_rates_or_overflows
         },
         Policy {
             connections: 0,
+            ..Policy::default()
+        },
+        Policy {
+            connections: 1,
             ..Policy::default()
         },
         Policy {

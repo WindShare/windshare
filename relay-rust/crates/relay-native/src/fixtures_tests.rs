@@ -199,6 +199,7 @@ pub fn socket_admission() -> std::sync::Arc<crate::connection::Admission> {
     .unwrap()
     .accept(
         "127.0.0.1".parse().unwrap(),
+        Fixture::new().identity().share,
         connection(1),
         windshare_relay_core::clock::UnixMillis(0),
         crate::connection::AdmissionPriority::Authenticated,

@@ -214,6 +214,7 @@ impl RequestService<'_> {
             .capacity
             .accept(
                 source,
+                share,
                 self.connection,
                 self.ingress.environment.now(),
                 self.ingress.node.access.admission_priority(

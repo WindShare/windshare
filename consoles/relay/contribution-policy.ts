@@ -8,9 +8,17 @@ export const BYTES_PER_MEGABIT = 125_000
 // range messages.
 export const MAX_DAILY_GIB = Math.floor(Number.MAX_SAFE_INTEGER / GIB)
 export const MAX_RATE_MBPS = Math.floor(Number.MAX_SAFE_INTEGER / BYTES_PER_MEGABIT)
+export const MIN_CONNECTIONS = 2
 export const MAX_CONNECTIONS = Number.MAX_SAFE_INTEGER
+const RECEIVER_RESERVE_DIVISOR = 4
 const DISPLAY_FRACTION_DIGITS = 2
 const MIN_DISPLAYED_LIMIT = 10 ** -DISPLAY_FRACTION_DIGITS
+
+export function publicConnectionSplit(limit: number): { maxSenders: number; reservedReceivers: number } | null {
+  if (!Number.isSafeInteger(limit) || limit < MIN_CONNECTIONS) return null
+  const reservedReceivers = Math.ceil(limit / RECEIVER_RESERVE_DIVISOR)
+  return { maxSenders: limit - reservedReceivers, reservedReceivers }
+}
 
 export function formatLimit(
   raw: number,
@@ -90,7 +98,7 @@ export function parseContributionChanges(edits: ContributionLimitEdits): Contrib
     changes.bytes_per_second = rate.value
   }
   if (edits.connections !== undefined) {
-    const connections = parseScaledLimit(edits.connections, 1, 1, MAX_CONNECTIONS)
+    const connections = parseScaledLimit(edits.connections, 1, MIN_CONNECTIONS, MAX_CONNECTIONS)
     if (connections === null) return null
     changes.connections = connections
   }

@@ -127,6 +127,10 @@ export const zhCN = {
   appliedPolicy: '已应用 / 请求的策略', residentShares: '驻留分享数',
   senderConnections: '发送端连接', receiverConnections: '接收端连接', controlConnections: '控制连接',
   accountLimit: (limit: number) => `认证接入阈值 ${number.format(limit)}`,
+  attemptRateRefusals: (count: number) => `限速拒绝 ${number.format(count)}`,
+  publicConnectionCeiling: '公共连接上限',
+  publicPoolBreakdown: (senders: number, senderLimit: number, receivers: number) =>
+    `发送端 ${number.format(senders)} / ${number.format(senderLimit)} · 接收端 ${number.format(receivers)}`,
   fleetOperations: '流量管理',
   drain: '排空中转', activate: '启用节点', disable: '停用节点', removeNode: '移除节点',
   confirmDisable: '停用此节点？',

@@ -86,9 +86,10 @@ impl<O: Observer> ShareRelay<O> {
             .map(Connection::phase);
         let first = phase == Some(ConnectionPhase::AwaitingFirstFrame);
         if first
-            && crate::handshake::Initiation::decode(frame)
-                .is_ok_and(|intent| intent.uses_business_capacity())
-            && let Err(error) = self.admit_business(connection, now)
+            && let Some(role) = crate::handshake::Initiation::decode(frame)
+                .ok()
+                .and_then(|intent| intent.role())
+            && let Err(error) = self.admit_role(connection, role, now)
         {
             Self::send(
                 step,

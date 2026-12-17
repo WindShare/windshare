@@ -246,13 +246,12 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
     let (directory, registry, fixture) = registry();
     let now = registry.environment.now();
     let capacity = two_source_capacity(now);
+    let share = fixture.identity().share;
     let source = "192.0.2.1".parse().unwrap();
     let admission = capacity
-        .accept(source, reference(1), now, Authenticated)
+        .accept(source, share, reference(1), now, Authenticated)
         .unwrap();
-    let old = registry
-        .attach(fixture.identity().share, Authenticated)
-        .unwrap();
+    let old = registry.attach(share, Authenticated).unwrap();
     let HeldSocket {
         server,
         mut client,
@@ -294,12 +293,13 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
     let actor = old.task.clone();
     assert!(
         capacity
-            .accept(source, reference(2), now, Authenticated)
+            .accept(source, share, reference(2), now, Authenticated)
             .is_err()
     );
     let other = capacity
         .accept(
             "192.0.2.2".parse().unwrap(),
+            share,
             reference(3),
             registry.environment.now(),
             Authenticated,
@@ -309,6 +309,7 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
         capacity
             .accept(
                 "192.0.2.3".parse().unwrap(),
+                share,
                 reference(4),
                 now,
                 Authenticated
@@ -340,7 +341,7 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
     assert!(reopened.generation() > NonZeroU64::MIN);
     assert!(
         capacity
-            .accept(source, reference(5), now, Authenticated)
+            .accept(source, share, reference(5), now, Authenticated)
             .is_ok()
     );
 }

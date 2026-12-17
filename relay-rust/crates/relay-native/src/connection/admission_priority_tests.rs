@@ -5,6 +5,7 @@ use std::time::Duration;
 #[test]
 fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_capacity() {
     let fixture = Fixture::new();
+    let share = fixture.identity().share;
     for frame in [None, Some("registerInitB64"), Some("joinB64")] {
         let capacity = Capacity::new(
             ConnectionLimits {
@@ -25,6 +26,7 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_ca
         let connect = |priority, id| -> Result<Arc<Admission>, Refusal> {
             let slot = capacity.accept(
                 "192.0.2.1".parse().unwrap(),
+                share,
                 connection(id),
                 UnixMillis(0),
                 priority,
@@ -55,6 +57,7 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_ca
 
 #[test]
 fn anonymous_attempt_churn_preserves_authenticated_then_owner_upgrade_rate() {
+    let share = Fixture::new().identity().share;
     let capacity = Capacity::new(
         ConnectionLimits {
             senders: 32,
@@ -75,7 +78,13 @@ fn anonymous_attempt_churn_preserves_authenticated_then_owner_upgrade_rate() {
     let mut churn = |priority, now| -> Result<(), Refusal> {
         let id = next_id;
         next_id += 1;
-        let slot = capacity.accept("192.0.2.1".parse().unwrap(), connection(id), now, priority)?;
+        let slot = capacity.accept(
+            "192.0.2.1".parse().unwrap(),
+            share,
+            connection(id),
+            now,
+            priority,
+        )?;
         drop(slot);
         Ok(())
     };
@@ -119,8 +128,9 @@ fn anonymous_attempt_churn_preserves_authenticated_then_owner_upgrade_rate() {
     // After full headroom recovers, Anonymous is admitted again.
     assert!(churn(AdmissionPriority::Anonymous, UnixMillis(1_100)).is_ok());
 }
+
 #[test]
-fn lowering_public_business_limit_preserves_existing_and_owner_connections() {
+fn lowering_public_ceiling_preserves_existing_and_owner_connections() {
     use crate::node::access::{Policy, Service};
     let service = Service::default();
     let limit = |n| {
@@ -142,9 +152,17 @@ fn lowering_public_business_limit_preserves_existing_and_owner_connections() {
     )
     .unwrap();
     assert!(capacity.access.set(service.clone()).is_ok());
-    let init = Fixture::new().bytes("registerInitB64");
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let init = fixture.bytes("registerInitB64");
     let open = |id, priority| -> Result<_, Refusal> {
-        let a = capacity.accept([1, 1, 1, 1].into(), connection(id), UnixMillis(0), priority)?;
+        let a = capacity.accept(
+            [1, 1, 1, 1].into(),
+            share,
+            connection(id),
+            UnixMillis(0),
+            priority,
+        )?;
         a.inspect(&init)?;
         Ok(a)
     };
@@ -154,13 +172,13 @@ fn lowering_public_business_limit_preserves_existing_and_owner_connections() {
     first.inspect(&init).unwrap();
     assert!(matches!(
         open(3, AdmissionPriority::Anonymous),
-        Err(Refusal::PublicBusiness)
+        Err(Refusal::PublicCeiling)
     ));
     let owner = open(4, AdmissionPriority::Owner).unwrap();
     drop(first);
     assert!(matches!(
         open(5, AdmissionPriority::Anonymous),
-        Err(Refusal::PublicBusiness)
+        Err(Refusal::PublicCeiling)
     ));
     drop(second);
     assert!(open(6, AdmissionPriority::Anonymous).is_ok());

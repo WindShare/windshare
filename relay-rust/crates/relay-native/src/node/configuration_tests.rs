@@ -59,6 +59,14 @@ fn invalid_ingress_configuration_is_rejected_before_startup() {
         value[field] = invalid;
         assert!(read(&value).1.is_err(), "{field} unexpectedly accepted");
     }
+    for invalid_ceiling in [0, 1] {
+        let mut value = fixture();
+        value["node"]["ceiling"] = json!({"connections": invalid_ceiling});
+        assert!(
+            read(&value).1.is_err(),
+            "ceiling.connections={invalid_ceiling} unexpectedly accepted"
+        );
+    }
 }
 #[test]
 fn shipped_self_hosted_example_is_valid() {

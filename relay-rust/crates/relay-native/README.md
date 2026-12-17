@@ -29,8 +29,9 @@ by changing configuration. JSON readiness goes to stdout; traces go to stderr.
 - `connections`: independent `senders` (512), `receivers` (256), `controls` (32).
   Per-IP limits are `senders_per_source` (128), `receivers_per_source` (128) and
   `controls_per_source` (8). Replace the former `business` settings before restart.
-  Each pool reserves owner and authenticated capacity. Matching same-IP resumes
-  may temporarily retain a control slot during sender replacement.
+  Each pool reserves owner and authenticated capacity. Matching resumes (including
+  across source IPs when destination per-IP capacity allows) may temporarily retain
+  a control slot during sender replacement.
 - `stun`: `udp_addresses`, optional `admin_address`, and `limits`;
   see [STUN](../../../docs/stun.md).
 - `node` sets services, locality hints, STUN endpoints, optional monthly billing
@@ -40,8 +41,8 @@ by changing configuration. JSON readiness goes to stdout; traces go to stderr.
 - Self-hosted contribution lives in SQLite. Edit it in the native console.
   The defaults allow `relay_budget / 60` per UTC day when a monthly `relay_budget`
   is configured (20 GiB per UTC day otherwise), unlimited public bandwidth (with
-  dynamic owner preemption), and 64 public connections. A quarter of the public
-  ceiling (rounded up) is protected from new senders for recipients.
+  dynamic owner preemption), and 64 public connections (minimum 2). A quarter of
+  the public ceiling (rounded up) is protected from new senders for recipients.
   `node.ceiling` can bound `daily_bytes`, `bytes_per_second` and `connections`.
   Owner traffic bypasses public pacing and the public daily budget.
 - `node.access`: local credentials/owner principals, trusted issuer certificates,

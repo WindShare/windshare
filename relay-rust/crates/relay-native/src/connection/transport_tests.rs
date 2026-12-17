@@ -16,8 +16,10 @@ struct DestructionProbe {
 
 impl Drop for DestructionProbe {
     fn drop(&mut self) {
+        let fixture = Fixture::new();
         let attempt = self.capacity.accept(
             SOURCE,
+            fixture.identity().share,
             connection(2),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated,
@@ -26,7 +28,7 @@ impl Drop for DestructionProbe {
             assert!(
                 attempt
                     .unwrap()
-                    .inspect(&Fixture::new().bytes("registerInitB64"))
+                    .inspect(&fixture.bytes("registerInitB64"))
                     .is_err()
             );
         } else {
@@ -51,9 +53,12 @@ fn unpolled_transport_retains_both_budgets_through_its_destructor() {
             UnixMillis(0),
         )
         .unwrap();
+        let fixture = Fixture::new();
+        let share = fixture.identity().share;
         let admission = capacity
             .accept(
                 SOURCE,
+                share,
                 connection(1),
                 UnixMillis(0),
                 crate::connection::AdmissionPriority::Authenticated,
@@ -61,7 +66,7 @@ fn unpolled_transport_retains_both_budgets_through_its_destructor() {
             .unwrap();
         if business {
             admission
-                .inspect(&Fixture::new().bytes("registerInitB64"))
+                .inspect(&fixture.bytes("registerInitB64"))
                 .unwrap();
         }
         let socket = AdmittedSocket::new(
@@ -75,13 +80,14 @@ fn unpolled_transport_retains_both_budgets_through_its_destructor() {
         let replacement = capacity
             .accept(
                 SOURCE,
+                share,
                 connection(3),
                 UnixMillis(0),
                 crate::connection::AdmissionPriority::Authenticated,
             )
             .unwrap();
         replacement
-            .inspect(&Fixture::new().bytes("registerInitB64"))
+            .inspect(&fixture.bytes("registerInitB64"))
             .unwrap();
     }
 }

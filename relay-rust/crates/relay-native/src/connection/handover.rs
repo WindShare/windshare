@@ -6,14 +6,46 @@ use windshare_relay_core::{
     registration::{RegisterInit, Registration, RegistrationMode},
 };
 
-// A replacement may arrive before the old TCP stream releases its slot.
-// Bound the overlap separately so retries cannot occupy every STOP slot.
-const HANDOVER_DIVISOR: usize = 4;
+// Bound global handover overlaps to 1/4 of the control pool (at least 1 when
+// controls >= 2) and per-source overlaps to half of controls_per_source so
+// concurrent multi-share reconnects succeed while leaving dedicated STOP headroom.
+const GLOBAL_HANDOVER_DIVISOR: usize = 4;
+const SOURCE_HANDOVER_DIVISOR: usize = 2;
+
+const fn global_handover_limit(controls: usize) -> usize {
+    if controls < 2 {
+        0
+    } else {
+        let share = controls / GLOBAL_HANDOVER_DIVISOR;
+        if share == 0 { 1 } else { share }
+    }
+}
+
+const fn source_handover_limit(controls_per_source: usize) -> usize {
+    controls_per_source / SOURCE_HANDOVER_DIVISOR
+}
+
+pub(super) enum Release {
+    Pool {
+        source: IpAddr,
+        pool: Pool,
+    },
+    Transfer {
+        old_source: IpAddr,
+        new_source: IpAddr,
+    },
+}
 
 #[derive(Default)]
 pub(super) struct Senders {
     by_share: BTreeMap<ShareId, Vec<Sender>>,
     overlaps: usize,
+    source_overlaps: BTreeMap<IpAddr, usize>,
+}
+
+struct Replacement {
+    connection: ConnectionRef,
+    source: IpAddr,
 }
 
 struct Sender {
@@ -21,7 +53,7 @@ struct Sender {
     source: IpAddr,
     priority: AdmissionPriority,
     registration: Registration,
-    replacement: Option<ConnectionRef>,
+    replacement: Option<Replacement>,
 }
 
 impl Sender {
@@ -50,11 +82,14 @@ impl Senders {
         admission: &Admission,
         init: &RegisterInit,
         limits: ConnectionLimits,
-        source_controls: usize,
+        new_source_senders: usize,
+        new_source_sender_limit: usize,
     ) -> bool {
+        let source = admission.source();
+        let source_overlaps = self.source_overlaps.get(&source).copied().unwrap_or(0);
         if init.mode() != RegistrationMode::Resume
-            || self.overlaps >= limits.controls / HANDOVER_DIVISOR
-            || source_controls > limits.controls_per_source / HANDOVER_DIVISOR
+            || self.overlaps >= global_handover_limit(limits.controls)
+            || source_overlaps >= source_handover_limit(limits.controls_per_source)
         {
             return false;
         }
@@ -62,44 +97,84 @@ impl Senders {
         let Some(senders) = self.by_share.get_mut(&share) else {
             return false;
         };
-        let [old] = senders.as_mut_slice() else {
+        let priority = admission.priority();
+        let registration = *init.registration();
+        // Match by exact registration (which commits the sender-only 256-bit
+        // resume_token_hash) rather than requiring a single entry in by_share,
+        // so unrelated handshakes cannot block a live sender's recovery and
+        // cross-IP roaming can hand over once destination per-source capacity allows.
+        let mut matches = senders
+            .iter_mut()
+            .filter(|sender| sender.priority == priority && sender.registration == registration);
+        let Some(old) = matches.next() else {
             return false;
         };
-        let new = Sender::new(admission, init);
-        // Only interchangeable charges can be handed off. The kernel still
-        // authenticates the resume proof and decides which socket survives.
-        if old.replacement.is_some()
-            || old.source != new.source
-            || old.priority != new.priority
-            || old.registration != new.registration
+        if matches.next().is_some() || old.replacement.is_some() {
+            return false;
+        }
+        if old.source != source
+            && new_source_senders.saturating_add(source_overlaps) >= new_source_sender_limit
         {
             return false;
         }
-        old.replacement = Some(new.connection);
+        old.replacement = Some(Replacement {
+            connection: admission.connection,
+            source,
+        });
         self.overlaps += 1;
+        *self.source_overlaps.entry(source).or_default() += 1;
         true
     }
 
-    /// Both transports remain charged. Until either one is destroyed, the
-    /// pair owns one sender slot and the new connection's initial control slot.
-    pub(super) fn release(&mut self, share: ShareId, connection: ConnectionRef) -> Pool {
+    /// Both transports remain charged. Until either one is destroyed, the pair
+    /// owns one sender slot on the original source and one control slot on the
+    /// replacement source. If the original closes first, ownership transfers to
+    /// the replacement source and the temporary control slot is freed.
+    pub(super) fn release(&mut self, share: ShareId, connection: ConnectionRef) -> Release {
         let senders = self.by_share.get_mut(&share).expect("sender share");
         let index = senders
             .iter()
-            .position(|s| s.connection == connection || s.replacement == Some(connection))
+            .position(|sender| {
+                sender.connection == connection
+                    || sender
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|next| next.connection == connection)
+            })
             .expect("sender lease");
         let sender = &mut senders[index];
         if let Some(replacement) = sender.replacement.take() {
-            if sender.connection == connection {
-                sender.connection = replacement;
-            }
             self.overlaps -= 1;
-            return Pool::Control;
+            let count = self
+                .source_overlaps
+                .get_mut(&replacement.source)
+                .expect("source overlap");
+            *count -= 1;
+            if *count == 0 {
+                self.source_overlaps.remove(&replacement.source);
+            }
+            if sender.connection == connection {
+                let old_source = sender.source;
+                sender.connection = replacement.connection;
+                sender.source = replacement.source;
+                return Release::Transfer {
+                    old_source,
+                    new_source: replacement.source,
+                };
+            }
+            return Release::Pool {
+                source: replacement.source,
+                pool: Pool::Control,
+            };
         }
+        let source = sender.source;
         senders.swap_remove(index);
         if senders.is_empty() {
             self.by_share.remove(&share);
         }
-        Pool::Sender
+        Release::Pool {
+            source,
+            pool: Pool::Sender,
+        }
     }
 }

@@ -24,13 +24,19 @@ fn capacity() -> Arc<Capacity> {
     .unwrap()
 }
 
+fn fixture_share() -> ShareId {
+    Fixture::new().identity().share
+}
+
 #[test]
 fn full_business_capacity_preserves_bounded_stop_ingress() {
     let fixture = Fixture::new();
+    let share = fixture.identity().share;
     let capacity = capacity();
     let first = capacity
         .accept(
             SOURCE_A,
+            share,
             connection(1),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated,
@@ -39,6 +45,7 @@ fn full_business_capacity_preserves_bounded_stop_ingress() {
     let second = capacity
         .accept(
             SOURCE_B,
+            share,
             connection(2),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated,
@@ -57,6 +64,7 @@ fn full_business_capacity_preserves_bounded_stop_ingress() {
     let stop = capacity
         .accept(
             SOURCE_A,
+            share,
             connection(3),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated,
@@ -66,6 +74,7 @@ fn full_business_capacity_preserves_bounded_stop_ingress() {
     let competing = capacity
         .accept(
             SOURCE_B,
+            share,
             connection(4),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated,
@@ -79,6 +88,7 @@ fn full_business_capacity_preserves_bounded_stop_ingress() {
     assert!(matches!(
         capacity.accept(
             other,
+            share,
             connection(5),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated
@@ -104,10 +114,12 @@ fn full_business_capacity_preserves_bounded_stop_ingress() {
 #[test]
 fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets() {
     let fixture = Fixture::new();
+    let share = fixture.identity().share;
     let capacity = capacity();
     let first = capacity
         .accept(
             SOURCE_A,
+            share,
             connection(1),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated,
@@ -116,6 +128,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
     assert!(matches!(
         capacity.accept(
             SOURCE_A,
+            share,
             connection(2),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated
@@ -125,6 +138,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
     let second = capacity
         .accept(
             SOURCE_B,
+            share,
             connection(3),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated,
@@ -135,6 +149,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
     let competing = capacity
         .accept(
             SOURCE_A,
+            share,
             connection(4),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated,
@@ -166,6 +181,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
             capacity
                 .accept(
                     SOURCE_A,
+                    share,
                     connection(id),
                     UnixMillis(0),
                     crate::connection::AdmissionPriority::Owner,
@@ -176,6 +192,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
     assert!(matches!(
         capacity.accept(
             SOURCE_B,
+            share,
             connection(10),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Owner
@@ -188,11 +205,13 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
 #[test]
 fn socket_descendants_keep_both_budgets_until_the_last_owner_is_destroyed() {
     let fixture = Fixture::new();
+    let share = fixture.identity().share;
     for business in [false, true] {
         let capacity = capacity();
         let supervisor = capacity
             .accept(
                 SOURCE_A,
+                share,
                 connection(1),
                 UnixMillis(0),
                 crate::connection::AdmissionPriority::Authenticated,
@@ -220,6 +239,7 @@ fn socket_descendants_keep_both_budgets_until_the_last_owner_is_destroyed() {
         let replacement = capacity
             .accept(
                 SOURCE_A,
+                share,
                 connection(2),
                 UnixMillis(0),
                 crate::connection::AdmissionPriority::Authenticated,
@@ -233,12 +253,14 @@ fn socket_descendants_keep_both_budgets_until_the_last_owner_is_destroyed() {
 
 #[test]
 fn closing_does_not_refund_the_attempt_rate() {
+    let share = fixture_share();
     let capacity = capacity();
     for id in 1..=8 {
         drop(
             capacity
                 .accept(
                     SOURCE_A,
+                    share,
                     connection(id),
                     UnixMillis(0),
                     crate::connection::AdmissionPriority::Owner,
@@ -249,6 +271,7 @@ fn closing_does_not_refund_the_attempt_rate() {
     assert!(matches!(
         capacity.accept(
             SOURCE_B,
+            share,
             connection(9),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Owner
@@ -258,6 +281,7 @@ fn closing_does_not_refund_the_attempt_rate() {
     assert!(matches!(
         capacity.accept(
             SOURCE_B,
+            share,
             connection(10),
             UnixMillis(99),
             crate::connection::AdmissionPriority::Owner
@@ -270,6 +294,7 @@ fn closing_does_not_refund_the_attempt_rate() {
         capacity
             .accept(
                 SOURCE_B,
+                share,
                 connection(11),
                 UnixMillis(100),
                 crate::connection::AdmissionPriority::Owner
@@ -280,10 +305,12 @@ fn closing_does_not_refund_the_attempt_rate() {
 
 #[test]
 fn mapped_ipv4_cannot_create_a_second_source_budget() {
+    let share = fixture_share();
     let capacity = capacity();
     let _first = capacity
         .accept(
             SOURCE_A,
+            share,
             connection(1),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated,
@@ -292,6 +319,7 @@ fn mapped_ipv4_cannot_create_a_second_source_budget() {
     assert!(matches!(
         capacity.accept(
             "::ffff:192.0.2.1".parse().unwrap(),
+            share,
             connection(2),
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated

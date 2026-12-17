@@ -45,6 +45,13 @@ const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// first-frame budget for a sender shutting down on a congested uplink.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Long-lived share connection role reserved after the first control frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionRole {
+    Sender,
+    Receiver,
+}
+
 /// The validated first frame also lets hosts reserve process-wide capacity.
 /// Naming an intent grants no sender authority and never bypasses the handshake.
 #[derive(Debug)]
@@ -66,8 +73,12 @@ impl Initiation {
         }
     }
 
-    pub const fn uses_business_capacity(&self) -> bool {
-        matches!(self, Self::Register(_) | Self::Join(_))
+    pub const fn role(&self) -> Option<ConnectionRole> {
+        match self {
+            Self::Register(_) => Some(ConnectionRole::Sender),
+            Self::Join(_) => Some(ConnectionRole::Receiver),
+            Self::Stop(_) => None,
+        }
     }
 }
 

@@ -2,9 +2,10 @@ use super::*;
 use crate::share::{AttemptLimiter, AttemptRate, HandshakeLimits, admission::CONTROL_LIFETIME};
 use std::collections::VecDeque;
 
-fn bounded(fixture: &Fixture, business: usize, controls: usize) -> Relay {
+fn bounded(fixture: &Fixture, senders: usize, receivers: usize, controls: usize) -> Relay {
     let limits = Limits {
-        business_connections: business,
+        senders,
+        receivers,
         handshakes: HandshakeLimits {
             concurrent: controls,
             ..Fixture::limits().handshakes
@@ -45,13 +46,14 @@ fn finish_stop(relay: &mut Relay, initial: RelayStep, now: UnixMillis) -> bool {
 }
 
 #[test]
-fn full_business_budget_allows_authenticated_stop_without_refunding_delivery() {
+fn full_role_budgets_allow_authenticated_stop_without_refunding_delivery() {
     let fixture = Fixture::new();
-    let mut relay = bounded(&fixture, 2, 1);
+    let mut relay = bounded(&fixture, 1, 1, 1);
     fixture.register(&mut relay);
     let (session, flows) = fixture.join(&mut relay, 2);
     submit_frames(&mut relay, session, flows[0], 1, fixture.at);
-    assert_eq!(relay.connection_usage().business, 2);
+    assert_eq!(relay.connection_usage().senders, 1);
+    assert_eq!(relay.connection_usage().receivers, 1);
     for (index, field) in ["joinB64", "registerInitB64", "resumeInitB64"]
         .into_iter()
         .enumerate()
@@ -75,7 +77,8 @@ fn full_business_budget_allows_authenticated_stop_without_refunding_delivery() {
     }
     fixture.prepare_stop(&mut relay);
     assert_eq!(relay.connection_usage().controls, 1);
-    assert_eq!(relay.connection_usage().business, 2);
+    assert_eq!(relay.connection_usage().senders, 1);
+    assert_eq!(relay.connection_usage().receivers, 1);
     assert!(relay.generations.ledger(&connection(99)).is_none());
     let stop = fixture.stop(&mut relay);
     assert!(finish_stop(&mut relay, stop, fixture.at));
@@ -83,7 +86,8 @@ fn full_business_budget_allows_authenticated_stop_without_refunding_delivery() {
         ledger_of(&relay, session.sender()).usage().submitted,
         ONE_FRAME
     );
-    assert_eq!(relay.connection_usage().business, 2);
+    assert_eq!(relay.connection_usage().senders, 1);
+    assert_eq!(relay.connection_usage().receivers, 1);
     assert!(matches!(
         relay
             .generations
@@ -96,11 +100,36 @@ fn full_business_budget_allows_authenticated_stop_without_refunding_delivery() {
     assert_eq!(relay.connection_usage().controls, 0);
 }
 
+#[test]
+fn full_receiver_capacity_still_allows_live_sender_resume() {
+    let fixture = Fixture::new();
+    let mut relay = bounded(&fixture, 2, 1, 2);
+    fixture.register(&mut relay);
+    let (_, flows) = fixture.join(&mut relay, 2);
+    assert_eq!(relay.connection_usage().senders, 1);
+    assert_eq!(relay.connection_usage().receivers, 1);
+    assert_receiver_capacity_refused(&fixture, &mut relay, connection(4), fixture.at);
+    // The sender can overlap a replacement socket even while the receiver pool is full.
+    let at = fixture.begin_resume(&mut relay, 3);
+    assert_eq!(relay.connection_usage().senders, 2);
+    let ownership = work(&fixture.control(&mut relay, connection(3), "resumeProofB64", at));
+    let completed = complete(&mut relay, &ownership, at);
+    assert!(completed.outputs.iter().any(|output| matches!(
+        output,
+        Output::Close(target) if *target == connection(1)
+    )));
+    for flow in flows {
+        let _ = relay.handle(Input::Discarded(flow), at);
+    }
+    let _ = relay.handle(Input::Closed(connection(1)), at);
+    assert_eq!(relay.connection_usage().senders, 1);
+}
+
 #[cfg(feature = "hibernation")]
 #[test]
-fn hibernation_preserves_stop_capacity_beside_saturated_business_connections() {
+fn hibernation_preserves_stop_capacity_beside_saturated_receivers() {
     let fixture = Fixture::new();
-    let mut relay = bounded(&fixture, 2, 1);
+    let mut relay = bounded(&fixture, 2, 1, 1);
     let stored = fixture.register(&mut relay);
     let (session, flows) = fixture.join(&mut relay, 2);
     submit_frames(&mut relay, session, flows[0], 1, fixture.at);
@@ -118,9 +147,10 @@ fn hibernation_preserves_stop_capacity_beside_saturated_business_connections() {
         fixture.at,
     )
     .unwrap();
-    assert_eq!(restored.connection_usage().business, 2);
+    assert_eq!(restored.connection_usage().senders, 1);
+    assert_eq!(restored.connection_usage().receivers, 1);
     assert_eq!(restored.connection_usage().controls, 0);
-    assert_business_capacity_refused(&fixture, &mut restored, connection(10), fixture.at);
+    assert_receiver_capacity_refused(&fixture, &mut restored, connection(10), fixture.at);
     fixture.prepare_stop(&mut restored);
     assert_eq!(restored.connection_usage().controls, 1);
     let stop = fixture.stop(&mut restored);
@@ -134,7 +164,7 @@ fn hibernation_preserves_stop_capacity_beside_saturated_business_connections() {
 #[test]
 fn reserved_control_capacity_still_requires_a_valid_sender_proof() {
     let fixture = Fixture::new();
-    let mut relay = bounded(&fixture, 1, 1);
+    let mut relay = bounded(&fixture, 1, 1, 1);
     fixture.register(&mut relay);
     fixture.prepare_stop(&mut relay);
     let mut invalid = fixture.frame("stopProofB64");
@@ -153,7 +183,8 @@ fn reserved_control_capacity_still_requires_a_valid_sender_proof() {
             .any(|output| matches!(output, Output::Work(_)))
     );
     assert_eq!(relay.lifecycle.phase(), Phase::Published);
-    assert_eq!(relay.connection_usage().business, 1);
+    assert_eq!(relay.connection_usage().senders, 1);
+    assert_eq!(relay.connection_usage().receivers, 0);
     let _ = relay.handle(Input::Closed(connection(99)), fixture.at);
     fixture.prepare_stop_on(&mut relay, connection(100));
     let stop = fixture.control(&mut relay, connection(100), "stopProofB64", fixture.at);
@@ -217,13 +248,14 @@ fn control_concurrency_and_attempt_rate_remain_bounded() {
             .refusal,
         None
     );
-    assert_eq!(relay.connection_usage().business, 0);
+    assert_eq!(relay.connection_usage().senders, 0);
+    assert_eq!(relay.connection_usage().receivers, 0);
 }
 
 #[test]
 fn pending_stop_storage_cannot_hold_a_control_socket_indefinitely() {
     let fixture = Fixture::new();
-    let mut relay = bounded(&fixture, 1, 1);
+    let mut relay = bounded(&fixture, 1, 1, 1);
     fixture.register(&mut relay);
     fixture.prepare_stop(&mut relay);
     let deadline = relay.generations.control_deadline(&connection(99)).unwrap();

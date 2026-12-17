@@ -57,7 +57,8 @@ impl Fixture {
         let capacity =
             |frames| Counts::new(frames, frames * u64::from(OpaqueHeader::MAX_ENCODED_BYTES));
         Limits {
-            business_connections: 16,
+            senders: 2,
+            receivers: 15,
             handshakes: crate::share::HandshakeLimits {
                 concurrent: 16,
                 attempts: crate::share::AttemptRate {
@@ -648,7 +649,7 @@ fn snapshot_all(relay: &Relay) -> Vec<ConnectionSnapshot> {
         .collect()
 }
 
-fn assert_business_capacity_refused(
+fn assert_receiver_capacity_refused(
     fixture: &Fixture,
     relay: &mut Relay,
     candidate: ConnectionRef,

@@ -121,7 +121,10 @@ impl Settings {
     pub(super) fn validate(&self) -> Result<Vec<Generation>> {
         ensure!(
             self.ceiling.bytes_per_second != Some(0)
-                && self.ceiling.connections != Some(0)
+                && self
+                    .ceiling
+                    .connections
+                    .is_none_or(|n| n >= super::contribution::MIN_PUBLIC_CONNECTIONS)
                 && self
                     .ceiling
                     .daily_bytes

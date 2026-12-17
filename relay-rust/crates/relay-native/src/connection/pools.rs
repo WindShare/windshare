@@ -6,6 +6,18 @@ use windshare_relay_core::identifiers::ShareId;
 // A small node must still have room for a sender and its first recipient.
 const RECEIVER_RESERVE_DIVISOR: usize = 4;
 
+pub(super) const fn receiver_reserve(ceiling: usize) -> usize {
+    if ceiling < 2 {
+        0
+    } else {
+        ceiling.div_ceil(RECEIVER_RESERVE_DIVISOR)
+    }
+}
+
+pub(super) const fn public_sender_limit(ceiling: usize) -> usize {
+    ceiling.saturating_sub(receiver_reserve(ceiling))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool {
     Control,
@@ -49,12 +61,12 @@ pub(super) struct Usage {
 
 impl Usage {
     pub(super) fn threshold(self, pool: Pool, ceiling: usize) -> usize {
+        if ceiling == usize::MAX {
+            return usize::MAX;
+        }
         match pool {
             Pool::Control => usize::MAX,
-            Pool::Sender => ceiling.saturating_sub(
-                self.receivers
-                    .max(ceiling.div_ceil(RECEIVER_RESERVE_DIVISOR)),
-            ),
+            Pool::Sender => ceiling.saturating_sub(self.receivers.max(receiver_reserve(ceiling))),
             Pool::Receiver => ceiling.saturating_sub(self.senders),
         }
     }

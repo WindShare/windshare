@@ -97,10 +97,24 @@ pub struct PoolLoad {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PublicConnectionLoad {
+    pub senders: u64,
+    pub receivers: u64,
+    pub limit: u64,
+    pub sender_limit: u64,
+    pub refusals: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectionLoad {
     pub senders: PoolLoad,
     pub receivers: PoolLoad,
     pub controls: PoolLoad,
+    #[serde(default)]
+    pub attempt_rate_refusals: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<PublicConnectionLoad>,
 }
 
 /// Lightweight node-health counters piggybacked on authority usage reports.

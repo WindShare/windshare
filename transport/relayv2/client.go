@@ -466,6 +466,8 @@ type RelayError struct {
 
 func (err *RelayError) Error() string {
 	switch err.Code {
+	case v2.ErrorAdmission:
+		return "relay capacity temporarily exhausted"
 	case v2.ErrorAccessDenied:
 		return "relay access refused; enroll this device again or install a valid access key"
 	case v2.ErrorAccessUnavailable:

@@ -60,10 +60,11 @@ pub enum RelayDecision {
     HandshakeRateLimited,
     RegistrationAuthorized(crate::access::Attribution),
     RegistrationRefused(crate::error_frame::ErrorFrame),
-    BusinessCapacity {
+    RoleCapacity {
+        role: crate::handshake::ConnectionRole,
         usage: crate::share::ConnectionUsage,
     },
-    BusinessAdmitted,
+    RoleAdmitted(crate::handshake::ConnectionRole),
     CollectedSessionInput {
         session: crate::identifiers::RelaySessionId,
         kind: SessionInputKind,

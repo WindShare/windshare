@@ -38,7 +38,7 @@ impl Observer for NodeTrace {
             Observation::Relay {
                 decision:
                     RelayDecision::HandshakeRateLimited
-                    | RelayDecision::BusinessCapacity { .. }
+                    | RelayDecision::RoleCapacity { .. }
                     | RelayDecision::ControlCapacity { .. }
                     | RelayDecision::RegistrationRefused(_),
                 ..

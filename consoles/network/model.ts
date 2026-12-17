@@ -32,6 +32,22 @@ export interface PoolLoad {
   refusals: number
 }
 
+export interface PublicConnectionLoad {
+  senders: number
+  receivers: number
+  limit: number
+  sender_limit: number
+  refusals: number
+}
+
+export interface ConnectionLoad {
+  senders: PoolLoad
+  receivers: PoolLoad
+  controls: PoolLoad
+  attempt_rate_refusals?: number
+  public?: PublicConnectionLoad
+}
+
 export interface LoadReport {
   created_at: number
   reported_at: number
@@ -44,7 +60,7 @@ export interface LoadReport {
     forwarded_bytes: number
     admission_refusals: number
     wire_bytes: number
-    connections?: { senders: PoolLoad; receivers: PoolLoad; controls: PoolLoad }
+    connections?: ConnectionLoad
   }
 }
 export interface NodeDetails extends RelayNode { report: LoadReport | null; cutoff_ready: boolean; report_stale: boolean }

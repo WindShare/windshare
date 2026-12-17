@@ -1,8 +1,8 @@
 //! Global and source capacity stay with every task that can retain socket resources.
 use super::{
     ConnectionLimits,
-    handover::Senders,
-    pools::{Pool, Slot, Usage},
+    handover::{self, Senders},
+    pools::{Pool, Slot, Usage, public_sender_limit},
 };
 use crate::node::access::Bearer;
 use anyhow::{Result, anyhow};
@@ -12,10 +12,11 @@ use std::{
     net::IpAddr,
     sync::{Arc, Mutex, OnceLock},
 };
-use windshare_relay_access::usage::{ConnectionLoad, PoolLoad};
+use windshare_relay_access::usage::{ConnectionLoad, PoolLoad, PublicConnectionLoad};
 use windshare_relay_core::{
     clock::UnixMillis,
     handshake::Initiation,
+    identifiers::ShareId,
     lifecycle::ConnectionRef,
     share::{AttemptLimiter, AttemptRate},
 };
@@ -59,6 +60,8 @@ pub struct Capacity {
 struct State {
     public: Usage,
     refusals: Usage,
+    attempt_rate_refusals: u64,
+    public_refusals: u64,
     senders: Senders,
     total: Usage,
     sources: BTreeMap<IpAddr, Usage>,
@@ -69,7 +72,7 @@ struct State {
 pub enum Refusal {
     Global(Pool),
     Source(Pool),
-    PublicBusiness,
+    PublicCeiling,
     AttemptRate,
 }
 
@@ -82,7 +85,7 @@ impl fmt::Display for Refusal {
             Self::Source(Pool::Sender) => "source_sender_capacity",
             Self::Global(Pool::Receiver) => "global_receiver_capacity",
             Self::Source(Pool::Receiver) => "source_receiver_capacity",
-            Self::PublicBusiness => "public_connection_limit",
+            Self::PublicCeiling => "public_connection_limit",
             Self::AttemptRate => "connection_attempt_rate",
         })
     }
@@ -95,6 +98,7 @@ pub struct Admission {
     priority: AdmissionPriority,
     capacity: Arc<Capacity>,
     source: IpAddr,
+    share: ShareId,
     pub(super) connection: ConnectionRef,
     slot: Mutex<Slot>,
     bearer: OnceLock<Bearer>,
@@ -114,6 +118,8 @@ impl Capacity {
             state: Mutex::new(State {
                 public: Usage::default(),
                 refusals: Usage::default(),
+                attempt_rate_refusals: 0,
+                public_refusals: 0,
                 senders: Senders::default(),
                 total: Usage::default(),
                 sources: BTreeMap::new(),
@@ -130,32 +136,39 @@ impl Capacity {
     }
 
     pub(crate) fn snapshot(&self) -> ConnectionLoad {
+        // Read the node policy ceiling before locking state to avoid nesting RwLock inside Mutex.
+        let public_limit = self.public_limit();
         let state = self.state.lock().expect("admission lock");
-        let public = self.public_limit();
         let load = |pool: Pool| {
             let (limit, _) = pool.limits(self.limits);
             PoolLoad {
                 in_use: state.total[pool] as u64,
                 limit: limit as u64,
-                authenticated_limit: admission_limit(limit, AdmissionPriority::Authenticated).min(
-                    state
-                        .public
-                        .threshold(pool, public)
-                        .saturating_add(state.total[pool] - state.public[pool]),
-                ) as u64,
+                authenticated_limit: admission_limit(limit, AdmissionPriority::Authenticated)
+                    as u64,
                 refusals: state.refusals[pool] as u64,
             }
         };
+        let public = (public_limit < usize::MAX).then(|| PublicConnectionLoad {
+            senders: state.public.senders as u64,
+            receivers: state.public.receivers as u64,
+            limit: public_limit as u64,
+            sender_limit: public_sender_limit(public_limit) as u64,
+            refusals: state.public_refusals,
+        });
         ConnectionLoad {
             senders: load(Pool::Sender),
             receivers: load(Pool::Receiver),
             controls: load(Pool::Control),
+            attempt_rate_refusals: state.attempt_rate_refusals,
+            public,
         }
     }
 
     pub fn accept(
         self: &Arc<Self>,
         source: IpAddr,
+        share: ShareId,
         connection: ConnectionRef,
         now: UnixMillis,
         priority: AdmissionPriority,
@@ -165,10 +178,14 @@ impl Capacity {
         state
             .accept(self.limits, source, now, priority)
             .inspect_err(|reason| {
-                state.refusals.controls += 1;
+                match reason {
+                    Refusal::AttemptRate => state.attempt_rate_refusals += 1,
+                    _ => state.refusals.controls += 1,
+                }
                 tracing::debug!(
                     event = "connection_admission_refused",
                     ?connection,
+                    ?share,
                     %source,
                     ?priority,
                     %reason
@@ -178,6 +195,7 @@ impl Capacity {
         tracing::debug!(
             event = "control_connection_admitted",
             ?connection,
+            ?share,
             %source,
             ?priority
         );
@@ -186,6 +204,7 @@ impl Capacity {
             priority,
             capacity: Arc::clone(self),
             source,
+            share,
             connection,
             slot: Mutex::new(Slot::Control),
             bearer: OnceLock::new(),
@@ -239,15 +258,16 @@ impl State {
             Initiation::Stop(_) => return Ok(Slot::Control),
         };
         let pool = slot.pool();
-        let local = self.sources.get(&source).expect("admitted source");
+        let local = *self.sources.get(&source).expect("admitted source");
         let (global_limit, source_limit) = pool.limits(limits);
+        let source_cap = admission_limit(source_limit, priority);
         let check = if priority != AdmissionPriority::Owner
             && self.public[pool] >= self.public.threshold(pool, public_limit)
         {
-            Err(Refusal::PublicBusiness)
+            Err(Refusal::PublicCeiling)
         } else if self.total[pool] >= admission_limit(global_limit, priority) {
             Err(Refusal::Global(pool))
-        } else if local[pool] >= admission_limit(source_limit, priority) {
+        } else if local[pool] >= source_cap {
             Err(Refusal::Source(pool))
         } else {
             Ok(())
@@ -256,9 +276,14 @@ impl State {
             if let Initiation::Register(init) = intent
                 && self
                     .senders
-                    .try_handover(admission, init, limits, local.controls)
+                    .try_handover(admission, init, limits, local.senders, source_cap)
             {
-                tracing::debug!(event = "sender_handover_admitted", connection = ?admission.connection, %source);
+                tracing::debug!(
+                    event = "sender_handover_admitted",
+                    connection = ?admission.connection,
+                    share = ?admission.share,
+                    %source
+                );
                 return Ok(slot);
             }
             return Err(reason);
@@ -278,21 +303,39 @@ impl State {
     }
 
     fn release(&mut self, admission: &Admission, slot: Slot) {
-        let pool = match slot {
-            Slot::Sender(share) => self.senders.release(share, admission.connection),
-            _ => slot.pool(),
-        };
-        if pool != Pool::Control && admission.priority != AdmissionPriority::Owner {
+        match slot {
+            Slot::Sender(share) => match self.senders.release(share, admission.connection) {
+                handover::Release::Pool { source, pool } => {
+                    self.release_pool(source, admission.priority, pool);
+                }
+                handover::Release::Transfer {
+                    old_source,
+                    new_source,
+                } => {
+                    self.release_pool(new_source, admission.priority, Pool::Control);
+                    if old_source != new_source {
+                        self.decrement_source(old_source, Pool::Sender);
+                        self.sources.entry(new_source).or_default().senders += 1;
+                    }
+                }
+            },
+            _ => self.release_pool(admission.source, admission.priority, slot.pool()),
+        }
+    }
+
+    fn release_pool(&mut self, source: IpAddr, priority: AdmissionPriority, pool: Pool) {
+        if pool != Pool::Control && priority != AdmissionPriority::Owner {
             self.public[pool] -= 1;
         }
         self.total[pool] -= 1;
-        let usage = self
-            .sources
-            .get_mut(&admission.source)
-            .expect("admitted source");
+        self.decrement_source(source, pool);
+    }
+
+    fn decrement_source(&mut self, source: IpAddr, pool: Pool) {
+        let usage = self.sources.get_mut(&source).expect("admitted source");
         usage[pool] -= 1;
         if *usage == Usage::default() {
-            self.sources.remove(&admission.source);
+            self.sources.remove(&source);
         }
     }
 }
@@ -323,6 +366,16 @@ impl Admission {
         else {
             return Ok(());
         };
+        // Never reserve sender/receiver capacity or pollute handover tracking for
+        // a frame addressed to another share; let the bound share actor reject it.
+        let target_share = match &intent {
+            Initiation::Register(init) => init.registration().route().share_id(),
+            Initiation::Join(join) => join.share_id(),
+            Initiation::Stop(_) => unreachable!(),
+        };
+        if target_share != self.share {
+            return Ok(());
+        }
         let mut slot = self.slot.lock().expect("admission lock");
         if !matches!(*slot, Slot::Control) {
             return Ok(());
@@ -331,17 +384,20 @@ impl Admission {
             Initiation::Register(_) => Pool::Sender,
             _ => Pool::Receiver,
         };
-        let mut state = self.capacity.state.lock().expect("admission lock");
         let public_limit = self.capacity.public_limit();
+        let mut state = self.capacity.state.lock().expect("admission lock");
         *slot = state.promote(self, &intent, public_limit).inspect_err(|reason| {
-            state.refusals[pool] += 1;
+            match reason {
+                Refusal::PublicCeiling => state.public_refusals += 1,
+                _ => state.refusals[pool] += 1,
+            }
             tracing::debug!(event = "connection_admission_refused", connection = ?self.connection,
-                source = %self.source, priority = ?self.priority, ?pool, %reason);
+                share = ?self.share, source = %self.source, priority = ?self.priority, ?pool, %reason);
         })?;
         drop(state);
         drop(slot);
-        tracing::debug!(event = "business_connection_admitted", connection = ?self.connection,
-            source = %self.source, priority = ?self.priority, ?pool);
+        tracing::debug!(event = "connection_role_admitted", connection = ?self.connection,
+            share = ?self.share, source = %self.source, priority = ?self.priority, ?pool);
         Ok(())
     }
 }
@@ -357,6 +413,7 @@ impl Drop for Admission {
         tracing::debug!(
             event = "connection_admission_released",
             connection = ?self.connection,
+            share = ?self.share,
             source = %self.source,
             priority = ?self.priority,
             ?slot

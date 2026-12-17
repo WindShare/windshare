@@ -9,7 +9,7 @@ import { BackLink, Badge, Bytes, DateStamp, EmptyState, Notice, ReadError } from
 import { Icon, type IconName } from '../ui/Icon'
 import type { AuthorityClient } from './api'
 import { encode } from './identity'
-import { servesRelay, type LoadReport, type NodeBuild, type NodeDetails, type NodePage, type NodeSpec, type NodeState, type PoolLoad, type PolicyChange, type Publication, type RelayNode } from './model'
+import { servesRelay, type LoadReport, type NodeBuild, type NodeDetails, type NodePage, type NodeSpec, type NodeState, type PoolLoad, type PolicyChange, type PublicConnectionLoad, type Publication, type RelayNode } from './model'
 
 type BadgeTone = 'neutral' | 'good' | 'warning' | 'info'
 
@@ -32,12 +32,25 @@ function distinctLiveVersionCount(nodes: NodeDetails[]): number {
   return versions.size
 }
 
-function ConnectionPool({ label, pool }: { label: string; pool: PoolLoad }) {
+function ConnectionPool({ label, pool, extra }: { label: string; pool: PoolLoad; extra?: string }) {
   const t = useCopy(networkCopy)
   const usage = `${pool.in_use} / ${pool.limit}`
+  const pressured = pool.in_use > 0 && pool.in_use >= pool.authenticated_limit
   return <><dt>{label}</dt><dd>
-    {pool.in_use >= pool.authenticated_limit ? <Badge tone="warning">{usage}</Badge> : usage}
+    {pressured ? <Badge tone="warning">{usage}</Badge> : usage}
     {' · '}{t.accountLimit(pool.authenticated_limit)} · {t.refusals(pool.refusals)}
+    {extra ? ` · ${extra}` : ''}
+  </dd></>
+}
+
+function PublicConnectionCeiling({ pool }: { pool: PublicConnectionLoad }) {
+  const t = useCopy(networkCopy)
+  const total = pool.senders + pool.receivers
+  const usage = `${total} / ${pool.limit}`
+  const pressured = total >= pool.limit || (pool.sender_limit > 0 && pool.senders >= pool.sender_limit)
+  return <><dt>{t.publicConnectionCeiling}</dt><dd>
+    {pressured ? <Badge tone="warning">{usage}</Badge> : usage}
+    {' · '}{t.publicPoolBreakdown(pool.senders, pool.sender_limit, pool.receivers)} · {t.refusals(pool.refusals)}
   </dd></>
 }
 
@@ -219,10 +232,15 @@ export function NodeDetail({ node, directory, api, saved, refresh }: NodeDetailA
           {report.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}
           <dt>{t.appliedPolicy}</dt><dd>v{report.load.applied_policy_version} / v{node.version}</dd>
           <dt>{t.residentShares}</dt><dd>{report.load.resident_shares}</dd>
-          {report.load.connections && <>
+          {hasRelay && report.load.connections && <>
             <ConnectionPool label={t.senderConnections} pool={report.load.connections.senders} />
             <ConnectionPool label={t.receiverConnections} pool={report.load.connections.receivers} />
-            <ConnectionPool label={t.controlConnections} pool={report.load.connections.controls} />
+            <ConnectionPool
+              label={t.controlConnections}
+              pool={report.load.connections.controls}
+              extra={report.load.connections.attempt_rate_refusals ? t.attemptRateRefusals(report.load.connections.attempt_rate_refusals) : undefined}
+            />
+            {report.load.connections.public && <PublicConnectionCeiling pool={report.load.connections.public} />}
           </>}
           <dt>{t.loadSnapshot} · <DateStamp millis={report.created_at * 1000} /></dt><dd>
           {t.sessions(report.load.active_sessions)} · {t.relayed} <Bytes value={report.load.forwarded_bytes} /> · {t.refusals(report.load.admission_refusals)}</dd></>}

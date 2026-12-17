@@ -20,6 +20,7 @@ fn peer() -> SocketAddr {
 fn admission(ingress: &Ingress) -> Result<Arc<Admission>> {
     Ok(ingress.capacity.accept(
         peer().ip(),
+        crate::test_support::Fixture::new().identity().share,
         connection(1),
         ingress.environment.now(),
         crate::connection::AdmissionPriority::Authenticated,

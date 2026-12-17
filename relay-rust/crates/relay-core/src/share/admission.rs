@@ -1,6 +1,6 @@
-//! Short control lifetimes never reserve payload capacity or business admission.
+//! Short control lifetimes never reserve payload capacity or role admission.
 use super::{ConnectionRef, Error, Observer, RelayDecision, ShareRelay};
-use crate::clock::UnixMillis;
+use crate::{clock::UnixMillis, handshake::ConnectionRole};
 use core::{num::NonZeroU64, time::Duration};
 
 pub const CONTROL_LIFETIME: Duration = Duration::from_secs(30);
@@ -78,16 +78,18 @@ impl AttemptLimiter {
 }
 
 impl<O: Observer> ShareRelay<O> {
-    pub(super) fn admit_business(
+    pub(super) fn admit_role(
         &mut self,
         connection: ConnectionRef,
+        role: ConnectionRole,
         now: UnixMillis,
     ) -> Result<(), Error> {
-        if let Err(error) = self.generations.admit_business(connection) {
+        if let Err(error) = self.generations.admit_role(connection, role) {
             if error == Error::Capacity {
                 self.trace(
                     Some(connection),
-                    RelayDecision::BusinessCapacity {
+                    RelayDecision::RoleCapacity {
+                        role,
                         usage: self.connection_usage(),
                     },
                     now,
@@ -95,7 +97,7 @@ impl<O: Observer> ShareRelay<O> {
             }
             return Err(error);
         }
-        self.trace(Some(connection), RelayDecision::BusinessAdmitted, now);
+        self.trace(Some(connection), RelayDecision::RoleAdmitted(role), now);
         Ok(())
     }
 }

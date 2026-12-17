@@ -125,7 +125,11 @@ export const en = {
   stunOnly: 'STUN only',
   appliedPolicy: 'Applied / requested policy', residentShares: 'Resident shares',
   senderConnections: 'Sender connections', receiverConnections: 'Receiver connections', controlConnections: 'Control connections',
-  accountLimit: (limit: number) => `Authenticated admission threshold ${number.format(limit)}`,
+  accountLimit: (limit: number) => `Authenticated threshold ${number.format(limit)}`,
+  attemptRateRefusals: (count: number) => `${number.format(count)} rate-limited`,
+  publicConnectionCeiling: 'Public connection ceiling',
+  publicPoolBreakdown: (senders: number, senderLimit: number, receivers: number) =>
+    `Senders ${number.format(senders)} / ${number.format(senderLimit)} · Receivers ${number.format(receivers)}`,
   fleetOperations: 'Traffic controls',
   drain: 'Drain relay', activate: 'Activate', disable: 'Disable node', removeNode: 'Remove node',
   confirmDisable: 'Disable this node?',

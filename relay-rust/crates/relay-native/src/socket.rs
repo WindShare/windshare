@@ -12,8 +12,9 @@ use tokio_tungstenite::{
 };
 use windshare_relay_core::lifecycle::ConnectionRef;
 
-// Tungstenite eagerly fills this scratch space on idle sockets. Large frames
-// grow the input buffer on demand without changing the wire size limits.
+// Tungstenite eagerly allocates and zero-fills this scratch size per read on
+// idle sockets. Keeping it at 16 KiB saves tens of MiB across hundreds of
+// waiting senders while larger frames grow the input buffer on demand.
 const SOCKET_READ_BYTES: usize = 16 * 1024;
 
 pub async fn serve(

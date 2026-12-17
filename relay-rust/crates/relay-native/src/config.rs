@@ -49,22 +49,26 @@ pub const TO_RECEIVER_DELIVERY_WINDOW: flow::Counts =
 // waits for WS2S or the 5s settlement timeout.
 pub const TO_SENDER_DELIVERY_WINDOW: flow::Counts = flow::Counts::new(8, MAX_DATA_BYTES as u64);
 const STARTUP_RESERVE_FRAMES: u64 = 2;
-const SHARE_MAX_RECEIVERS: u64 = SHARE_BUSINESS_CONNECTIONS as u64 - 1;
+// Active owner plus one replacement/retiring sender so a full receiver room
+// never blocks sender recovery before the old socket finishes closing.
+const SHARE_MAX_SENDERS: usize = 2;
+const SHARE_MAX_RECEIVERS: usize = 31;
 pub const SHARE_MAX_SESSIONS: usize = 64;
 const CONNECTION_RETAINED_FLOWS: usize = 64;
 const _: () = assert!(
-    TO_SENDER_DELIVERY_WINDOW.frames > 0
+    SHARE_MAX_SENDERS >= 2
+        && TO_SENDER_DELIVERY_WINDOW.frames > 0
         && TO_SENDER_DELIVERY_WINDOW.encoded_bytes >= MAX_DATA_BYTES as u64
         && TO_RECEIVER_DELIVERY_WINDOW.frames > 0
         && TO_RECEIVER_DELIVERY_WINDOW.encoded_bytes >= MAX_DATA_BYTES as u64
-        && TO_SENDER_DELIVERY_WINDOW.frames * SHARE_MAX_RECEIVERS
+        && TO_SENDER_DELIVERY_WINDOW.frames * SHARE_MAX_RECEIVERS as u64
             <= CONNECTION_DATA_FRAMES as u64 - STARTUP_RESERVE_FRAMES
-        && TO_SENDER_DELIVERY_WINDOW.encoded_bytes * SHARE_MAX_RECEIVERS
+        && TO_SENDER_DELIVERY_WINDOW.encoded_bytes * SHARE_MAX_RECEIVERS as u64
             <= CONNECTION_DATA_BYTES as u64 - STARTUP_RESERVE_FRAMES * MAX_DATA_BYTES as u64
         && TO_SENDER_DELIVERY_WINDOW.frames <= FLOW_PENDING_FRAMES as u64
         && TO_RECEIVER_DELIVERY_WINDOW.frames <= FLOW_PENDING_FRAMES as u64
-        && SHARE_MAX_RECEIVERS <= SHARE_MAX_SESSIONS as u64
-        && SHARE_MAX_RECEIVERS <= CONNECTION_RETAINED_FLOWS as u64
+        && SHARE_MAX_RECEIVERS <= SHARE_MAX_SESSIONS
+        && SHARE_MAX_RECEIVERS <= CONNECTION_RETAINED_FLOWS
         && CONNECTION_RETAINED_FLOWS <= CONNECTION_PENDING_FLOWS
         && CONTROL_QUEUE_FRAMES
             >= CONNECTION_LIFECYCLE_CONTROL_FRAMES + SESSION_CONTROL_FRAMES * SHARE_MAX_SESSIONS
@@ -80,7 +84,6 @@ pub const CONNECTION_ATTEMPTS: share::AttemptRate = share::AttemptRate {
     refill: Duration::from_millis(10),
 };
 pub const MAX_RESIDENT_SHARES: usize = 1024;
-const SHARE_BUSINESS_CONNECTIONS: usize = 32;
 const SHARE_CONTROL_CONNECTIONS: usize = 8;
 const SHARE_CONNECTION_ATTEMPTS: share::AttemptRate = share::AttemptRate {
     burst: 64,
@@ -200,7 +203,8 @@ pub fn limits() -> share::Limits {
     let frame_bytes = u64::from(windshare_relay_core::sessions::OpaqueHeader::MAX_ENCODED_BYTES);
     let capacity = |frames| flow::Counts::new(frames, frames * frame_bytes);
     share::Limits {
-        business_connections: SHARE_BUSINESS_CONNECTIONS,
+        senders: SHARE_MAX_SENDERS,
+        receivers: SHARE_MAX_RECEIVERS,
         handshakes: share::HandshakeLimits {
             concurrent: SHARE_CONTROL_CONNECTIONS,
             attempts: SHARE_CONNECTION_ATTEMPTS,

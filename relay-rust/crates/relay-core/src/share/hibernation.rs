@@ -9,6 +9,7 @@ use super::{
 use crate::{
     clock::UnixMillis,
     flow::{ConnectionLedger, Counts, LedgerCheckpoint, Phase as FlowPhase},
+    handshake::ConnectionRole,
     heartbeat::Liveness,
     identifiers::{RelayIdentity, ShareId},
     lifecycle::{Incarnation, Phase as LifecyclePhase, Restoration, SessionRestore},
@@ -333,7 +334,16 @@ impl<O: Observer> ShareRelay<O> {
         connections: &[ConnectionSnapshot],
         now: UnixMillis,
     ) -> Result<(), Error> {
+        let owner = self
+            .lifecycle
+            .session_owner()
+            .map(crate::lifecycle::OwnershipId::connection);
         for snapshot in connections {
+            let role = if owner == Some(snapshot.connection) {
+                ConnectionRole::Sender
+            } else {
+                ConnectionRole::Receiver
+            };
             let ledger = ConnectionLedger::restore(
                 self.identity.relay,
                 snapshot.connection,
@@ -353,8 +363,12 @@ impl<O: Observer> ShareRelay<O> {
             }
             let usage = ledger.usage();
             let flows: Vec<_> = ledger.flows().map(|(flow, _)| flow).collect();
-            self.generations
-                .restore_established(snapshot.connection, snapshot.liveness, ledger);
+            self.generations.restore_established(
+                snapshot.connection,
+                role,
+                snapshot.liveness,
+                ledger,
+            );
             self.sessions.restore_routes(snapshot.connection, flows)?;
             self.trace(
                 Some(snapshot.connection),
@@ -467,11 +481,18 @@ fn validate_hibernated(
     limits: Limits,
     hibernated: &Hibernated<'_>,
 ) -> Result<(), Error> {
-    if hibernated.surviving.len() > limits.business_connections + limits.handshakes.concurrent
-        || hibernated.connections.len() > limits.business_connections
+    let role_capacity = limits.senders + limits.receivers;
+    if hibernated.surviving.len() > role_capacity + limits.handshakes.concurrent
+        || hibernated.connections.len() > role_capacity
     {
         return Err(Error::InvalidCheckpoint);
     }
+    let owner = match hibernated.record {
+        Some(Record::Published(owned)) => Some(owned.ownership().connection()),
+        _ => None,
+    };
+    let mut restored_senders = 0_usize;
+    let mut restored_receivers = 0_usize;
     for (index, connection) in hibernated.surviving.iter().enumerate() {
         if hibernated.surviving[..index].contains(connection) {
             return Err(Error::InvalidCheckpoint);
@@ -489,10 +510,20 @@ fn validate_hibernated(
         {
             return Err(Error::InvalidCheckpoint);
         }
+        if owner == Some(entry.connection) {
+            restored_senders += 1;
+        } else {
+            restored_receivers += 1;
+        }
         entry.validate(limits)?;
         total_sessions = total_sessions
             .checked_add(entry.sessions.len())
             .ok_or(Error::InvalidCheckpoint)?;
+    }
+    if owner.is_some()
+        && (restored_senders > limits.senders || restored_receivers > limits.receivers)
+    {
+        return Err(Error::InvalidCheckpoint);
     }
     if total_sessions > limits.sessions {
         return Err(Error::InvalidCheckpoint);
