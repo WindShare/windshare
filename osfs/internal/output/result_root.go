@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
@@ -154,4 +155,60 @@ func removeResultMarker(
 		return true, closeErr
 	}
 	return false, errors.Join(restoreErr, closeErr)
+}
+
+// pruneEmptyResultRoot removes a retired operation's reserved result root when
+// the whole tree holds only empty directories. Discarding an operation that
+// kept no files then leaves the destination as it was, and the next receive of
+// the same item claims the requested name instead of a collision-adjusted one.
+// Cleanup is best effort: any file, link or special entry, an identity
+// mismatch, or a failed removal leaves the remaining tree in place. Volatile
+// marker roots are skipped because retirement already removed their marker.
+func pruneEmptyResultRoot(root *containerfs.Dir, meta taskMeta) {
+	res, ok := meta.Intent.MaterializationPlan().DestinationReservation()
+	if root == nil || !ok || res.IsZero() || res.EntryKind() != receivecontract.ContainerEntryResultRoot ||
+		(meta.ResultRoot.Method != rootByNativeID && meta.ResultRoot.Method != rootByReservation) {
+		return
+	}
+	dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
+	if err != nil {
+		return
+	}
+	empty := meta.ResultRoot.verify(dir, res) == nil &&
+		walkEmptyDirectories(dir, 0, false) && walkEmptyDirectories(dir, 0, true)
+	if dir.Close() == nil && empty {
+		_ = containerfs.RemoveChild(root, res.PhysicalName(), true)
+	}
+}
+
+// walkEmptyDirectories reports whether dir contains only directories, each of
+// which recursively does too. With remove set, it also removes every such
+// subdirectory deepest-first; the platform removal refuses non-empty entries,
+// so a file created concurrently stops cleanup instead of being deleted.
+func walkEmptyDirectories(dir *containerfs.Dir, depth int, remove bool) bool {
+	if depth > catalog.MaxPathDepth {
+		return false
+	}
+	names, err := containerfs.ReadDirNames(dir)
+	if err != nil {
+		return false
+	}
+	for _, name := range names {
+		kind, _, err := containerfs.LstatChild(dir, name)
+		if err != nil || kind != containerfs.EntryDirectory {
+			return false
+		}
+		child, err := containerfs.OpenChildDir(dir, name)
+		if err != nil {
+			return false
+		}
+		empty := walkEmptyDirectories(child, depth+1, remove)
+		if child.Close() != nil || !empty {
+			return false
+		}
+		if remove && containerfs.RemoveChild(dir, name, true) != nil {
+			return false
+		}
+	}
+	return true
 }
