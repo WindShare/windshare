@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ValidatedForm } from '../ui/ValidatedForm'
 import { useAction } from '../ui/activity'
 import { Badge, Notice } from '../ui/layout'
@@ -35,14 +35,26 @@ export function RestrictionsView(access: AccessProps) {
   const [target, setTarget] = useState<Target | null>(null)
   const t = useCopy(networkCopy)
   const lookup = useAction()
+  const active = useRef<AbortController | null>(null)
+  useEffect(() => () => active.current?.abort(), [])
   return <div className="view"><h1>{t.restrictions}</h1>
     <ValidatedForm className="panel padded stack" onSubmit={event => {
       event.preventDefault()
       const text = String(new FormData(event.currentTarget).get('id'))
-      void lookup.run(async () => setTarget({ kind: 'share', id: requireIdentity(text, 'share') }))
+      setTarget(null)
+      void lookup.run(async () => {
+        const id = requireIdentity(text, 'share')
+        const controller = new AbortController()
+        active.current = controller
+        const next = await access.api.restrictionsSince(access.restrictions.version, controller.signal)
+        if (controller.signal.aborted) return
+        if (next) access.saved(next)
+        setTarget({ kind: 'share', id })
+      })
     }}><div className="field"><label htmlFor="target-id">{t.shareId}</label>
         <div className="account-search"><input id="target-id" name="id" required autoCapitalize="none" spellCheck={false}
-          onChange={() => setTarget(null)} /><button><Icon name="search" size={16} />{t.checkRestriction}</button></div></div>
+          disabled={lookup.busy} onChange={() => { setTarget(null); lookup.clearFeedback() }} />
+          <button disabled={lookup.busy}><Icon name={lookup.busy ? 'loader' : 'search'} size={16} />{t.checkRestriction}</button></div></div>
       <Notice feedback={lookup.feedback} />
     </ValidatedForm>
     {target && <section className="panel padded"><code>{encode(target.id)}</code>

@@ -112,6 +112,8 @@ vi.mock('../../src/receiver/supervisor', () => ({
 
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import release from '../../../deploy/network/release.json'
+import expiredSeed from '../../../deploy/network/history/g0000000000000001-s0000000000000003.json'
+import freshDirectory from '../../../deploy/network/history/g0000000000000001-s0000000000000004.json'
 import { BuiltinNetwork } from '../../src/application/network/builtin'
 import { MemoryDirectoryCache } from '../../src/network/directory-cache'
 import { verifyDirectory } from '../../src/network/contracts/node-directory'
@@ -181,7 +183,9 @@ describe('v2 browser gateway connectivity injection', () => {
     )
     const options = captured.supervisorOptions.at(-1)
 
-    expect(onState).toHaveBeenCalledWith({ kind: 'connecting', mode: 'initial' }, 'share')
+    expect(onState).toHaveBeenCalledWith({ publicShareId: 'share', join: { kind: 'connecting', mode: 'initial' } })
+    expect(joined.publicShareId).toBe('share')
+    expect(joined.recoveryIdentity).toBe(['share', encodeBase64Url(new Uint8Array(32)), 'share-instance'].join('.'))
     expect(options?.offersFactory).toBe(offersFactory)
     expect(options?.nativePeerUsable).toBe(nativePeerUsable)
     expect(options?.connectivityTrace).toBe(connectivityTrace)
@@ -223,6 +227,33 @@ describe('v2 browser gateway connectivity injection', () => {
       expect(prepared).toBe('ready')
       const signed = seed.nodes.flatMap(node => node.stun)
       expect(signed).toContain(planner.select(1, 1, 0).urls[0])
+      expect(fetch).toHaveBeenCalledOnce()
+      await joined.close()
+    } finally { network.close() }
+  })
+
+  it('uses a mirror update received during a URL-only handshake when the local directory has expired', async () => {
+    const verify = (seed: unknown) => verifyDirectory(JSON.stringify(seed), release.network, release.roots)
+    const [old, fresh] = await Promise.all([verify(expiredSeed), verify(freshDirectory)])
+    const now = old.trustedUntil
+    expect(fresh.trustedUntil).toBeGreaterThan(now)
+    let accepted!: () => void
+    const updated = new Promise<void>(resolve => { accepted = resolve })
+    const fetch = vi.fn(async () => new Response(JSON.stringify(freshDirectory)))
+    const network = new BuiltinNetwork(event => {
+      if (event.transition === 'accepted') accepted()
+    }, {
+      release: { ...release, snapshot: expiredSeed },
+      directory: { cache: new MemoryDirectoryCache(), fetch, now: () => now },
+    })
+    // Hold the handshake until the mirror commits, without relying on real network or timer ordering.
+    captured.onConnect = () => updated
+    try {
+      const gateway = new BrowserReceiverGateway({ network })
+      const joined = await gateway.join('https://receiver.test/s/share#key', 'https://receiver.test/s/share')
+      const peer = captured.supervisorOptions.at(-1)?.peerRecovery as PeerRecoveryDependencies
+      const planner = new PeerProfilePlanner(peer.endpoints)
+      expect(fresh.nodes.flatMap(node => node.stun)).toContain(planner.select(1, 1, 0).urls[0])
       expect(fetch).toHaveBeenCalledOnce()
       await joined.close()
     } finally { network.close() }
@@ -359,7 +390,8 @@ describe('v2 joined-share path admission', () => {
     } as never,
     supervisor: {} as never,
     catalog: {} as never,
-    recoveryIdentity: 'path-admission',
+    publicShareId: 'path-admission',
+    senderKeyHash: new Uint8Array(32),
   })
 
   it('rejects synthetic-root and ancestor identity cycles before constructing a child route', () => {
@@ -399,7 +431,8 @@ describe('v2 joined-share projection authority', () => {
       descriptor: {} as never,
       supervisor: { subscribeProtocolGeneration } as never,
       catalog: {} as never,
-      recoveryIdentity: 'generation-subscription',
+      publicShareId: 'generation-subscription',
+      senderKeyHash: new Uint8Array(32),
     })
     const listener = vi.fn()
 
@@ -424,7 +457,8 @@ describe('v2 joined-share projection authority', () => {
       } as never,
       supervisor: supervisor as never,
       catalog: fixture.catalog as never,
-      recoveryIdentity: 'share-wide-projection',
+      publicShareId: 'share-wide-projection',
+      senderKeyHash: new Uint8Array(32),
     })
     const shape = await joined.inspectSelection(joined.selection.snapshot(), new AbortController().signal)
     expect(shape).toEqual({

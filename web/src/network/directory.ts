@@ -65,7 +65,8 @@ export class NetworkDirectory {
     }
     if (!this.#pending) void this.refresh().catch(() => undefined)
   }
-  readonly ready: Promise<void>
+  /** A completed local check can still leave the directory empty or expired. */
+  readonly localVerification: Promise<void>
   #snapshot: NetworkSnapshot | undefined
   #pending: Promise<void> | undefined
   readonly #targets = new Set<string>()
@@ -84,9 +85,9 @@ export class NetworkDirectory {
     this.#now = options.now ?? Date.now
     this.#monotonicNow = options.monotonicNow ?? (() => performance.now())
     this.#initialized = this.#initialize()
-    this.ready = this.#initialized.then(() => undefined)
+    this.localVerification = this.#initialized.then(() => undefined)
     // Local verification is speculative for ICE. Alias resolution still needs the original failure.
-    void this.ready.catch((failure: unknown) => {
+    void this.localVerification.catch((failure: unknown) => {
       this.#observe({ operationId: 'directory-initialize', transition: 'initialization_failed', failure })
     })
   }

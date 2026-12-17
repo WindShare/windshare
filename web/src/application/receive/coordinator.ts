@@ -458,6 +458,7 @@ export class ReceiveCoordinator {
   }
 
   suspendForNewShare(): void {
+    this.#connectionBlock = null
     this.#offerAbort?.abort()
     this.#offers = null
     this.#lastShape = null

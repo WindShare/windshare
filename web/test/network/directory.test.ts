@@ -126,7 +126,7 @@ describe('root-authorized network directory', () => {
     const known = 'https://explicit.example'
     const candidates = resolveLinkRelays({ ...key, relays: [known], nodeAliases: ['jp1', 'missing'] }, directory)
     expect(candidates.bases).toContain(known)
-    await directory.ready
+    await directory.localVerification
     expect(candidates.bases).toEqual([known, 'https://jp1.example'])
     expect(candidates.expanding).toBe(true)
     finish(new Response(envelope('new_generation')))
@@ -142,7 +142,7 @@ describe('root-authorized network directory', () => {
     const publishedGenerations: number[] = []
     directory.observeSnapshot(() => publishedGenerations.push(directory.snapshot!.cursor.generation))
 
-    await directory.ready
+    await directory.localVerification
     expect(publishedGenerations).toEqual([2])
   })
   it('resolves an alias-only link and keeps refreshing when IndexedDB access is denied', async () => {
@@ -174,7 +174,7 @@ describe('root-authorized network directory', () => {
     })
     directories.push(directory)
 
-    await expect(directory.ready).rejects.toBe(failure)
+    await expect(directory.localVerification).rejects.toBe(failure)
     await expect(directory.refresh()).rejects.toBe(failure)
     expect(directory.snapshot).toBeUndefined()
     expect(fetch).not.toHaveBeenCalled()

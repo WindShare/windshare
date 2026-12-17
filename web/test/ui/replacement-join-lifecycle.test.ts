@@ -11,6 +11,7 @@ import type { CatalogEntry } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import * as outputContract from '../../src/output/backends/contract'
+import { ReceiverConnectionState } from '../../src/receiver/connection-state'
 import { RELAY_ERROR } from '../../src/transport/relay/protocol'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
 import type { ReceiverSurfaceState } from '../../src/document/owner'
@@ -27,6 +28,8 @@ import {
 } from './v2-preview-fixture'
 
 const PAGE_URL = 'https://windshare.example/'
+
+function shareId(link: string): string { return new URL(link).pathname.slice('/s/'.length) }
 
 async function makeShareLink(seed: number): Promise<string> {
   const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(seed), new Uint8Array(16).fill(seed))
@@ -75,7 +78,9 @@ function makeMultiPageShare(seed: number) {
   const root = makeDirectory(seed + 100, rootId, [], [rootId])
   let closes = 0
   let inspectCalls = 0
+  const connection = new ReceiverConnectionState()
   const share = {
+    publicShareId: identityText(seed),
     descriptor: {
       shareInstance: identity(seed),
       shareInstanceId: identityText(seed),
@@ -134,10 +139,7 @@ function makeMultiPageShare(seed: number) {
     },
     subscribeCatalogScanProgress: () => () => undefined,
     subscribePathActivity: () => () => undefined,
-    subscribeConnection: (listener: (value: { kind: 'connected' }) => void) => {
-      listener({ kind: 'connected' })
-      return () => undefined
-    },
+    subscribeConnection: connection.subscribe.bind(connection),
     subscribeProtocolGeneration: () => () => undefined,
     beginDownloadConnectivity: () => ({ routes: [], close: vi.fn() }),
     createTransferJob: () => ({
@@ -150,6 +152,7 @@ function makeMultiPageShare(seed: number) {
   } as unknown as JoinedBrowserShare
   return {
     share,
+    connection,
     folderEntry,
     nestedFile,
     get closes() { return closes },
@@ -253,6 +256,7 @@ describe('ReceiverController replacement join lifecycle', () => {
     controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
     const joining = await waitForController(controller, s => s.phase === 'joining')
     expect(joining.share).toBeNull()
+    expect(joining.startAdmission.reason).toBe('connectFirst')
     expect(joining.breadcrumbs).toEqual([])
     expect(joining.rows).toEqual([])
     expect(joining.pageIndex).toBe(0)
@@ -335,23 +339,32 @@ describe('ReceiverController replacement join lifecycle', () => {
     let joinBStarted!: () => void
     const enteredB = new Promise<void>(resolve => { joinBStarted = resolve })
     const gateway = {
-      join: async (input: string, _pageUrl: string, signal?: AbortSignal) => {
+      join: vi.fn<BrowserReceiverGateway['join']>(async (input, _pageUrl, signal, options) => {
         if (input === linkA) return shareA.share
+        options?.onState?.({ publicShareId: shareId(linkB), join: { kind: 'paused', reason: 'unreachable' } })
         joinBSignal = signal
         joinBStarted()
         return await new Promise<JoinedBrowserShare>((_resolve, reject) => {
           signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
         })
-      },
+      }),
     } as unknown as BrowserReceiverGateway
 
     const controller = new ReceiverController(gateway, { windowPort })
     controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
     await waitForController(controller, s => s.phase === 'browsing' && s.output.offers?.kind === 'ready')
 
+    const firstSession = controller.getSnapshot().joinSessionId
     controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
     await enteredB
-    expect(controller.getSnapshot().phase).toBe('joining')
+    const pending = controller.presentation.connection.getSnapshot()
+    expect(pending).toMatchObject({
+      phase: 'joining', publicShareId: shareId(linkB), connection: { kind: 'idle', join: { kind: 'paused' } },
+    })
+    shareA.connection.reconnecting({ kind: 'connecting' })
+    shareA.connection.connected()
+    shareA.connection.reconnecting({ kind: 'connecting' })
+    expect(controller.presentation.connection.getSnapshot()).toBe(pending)
 
     controller.cancelJoin()
     controller.cancelJoin()
@@ -363,7 +376,11 @@ describe('ReceiverController replacement join lifecycle', () => {
     )
     expect(shareA.closes).toBe(0)
     expect(restored.error).toBeNull()
-    expect(restored.connection).toEqual({ kind: 'connected' })
+    expect(restored.joinSessionId).toBe(firstSession)
+    expect(restored.publicShareId).toBe(shareA.share.publicShareId)
+    expect(restored.connection.kind).toBe('reconnecting')
+    shareA.connection.connected()
+    expect(controller.getSnapshot().connection.kind).toBe('connected')
     expect(restored.share?.shareInstance).toBe(shareA.share.descriptor.shareInstanceId)
     expect(restored.breadcrumbs).toHaveLength(1)
     expect(restored.rows).toHaveLength(2)
@@ -516,7 +533,7 @@ describe('ReceiverController joining stage session identity and recovery', () =>
       join: vi.fn((_input, _pageUrl, _signal, recovery) => {
         const gate = deferred<JoinedBrowserShare>()
         pendingJoins.push(gate)
-        recovery?.onState?.({ kind: 'connecting', mode: 'initial' })
+        recovery?.onState?.({ publicShareId: shareId(_input), join: { kind: 'connecting', mode: 'initial' } })
         return gate.promise
       }),
     } as unknown as BrowserReceiverGateway
@@ -572,6 +589,7 @@ describe('ReceiverController joining stage session identity and recovery', () =>
         syntheticRoot: identity(163),
         syntheticRootId: rootId,
       },
+      publicShareId: shareId(linkA),
       recoveryIdentity: 'initial.63',
       protocolSessionId: identityText(113),
       protocolSessionIdentity: identityText(113),
@@ -605,7 +623,7 @@ describe('ReceiverController joining stage session identity and recovery', () =>
     } as unknown as JoinedBrowserShare
     const gateway = {
       join: vi.fn((_input, _pageUrl, _signal, recovery) => {
-        recovery?.onState?.({ kind: 'connecting', mode: 'initial' })
+        recovery?.onState?.({ publicShareId: shareId(_input), join: { kind: 'connecting', mode: 'initial' } })
         return joinGate.promise
       }),
     } as unknown as BrowserReceiverGateway
@@ -724,12 +742,13 @@ describe('ReceiverController viewStage and surface projections', () => {
     let firstJoinGate: ReturnType<typeof deferred<JoinedBrowserShare>> | undefined
     let firstJoinState: ((state: { kind: 'waiting'; mode: 'initial'; reason: 'unreachable'; delayMilliseconds: number; nextAttemptAt: number; cooldownUntil: number }) => void) | undefined
     const gateway = {
-      join: vi.fn((input: string, _pageUrl: string, _signal?: AbortSignal, options?: { onState?: (state: unknown) => void }) => {
+      join: vi.fn<BrowserReceiverGateway['join']>((input, _pageUrl, _signal, options) => {
         attempt += 1
         if (attempt === 1) {
           firstJoinGate = deferred<JoinedBrowserShare>()
-          firstJoinState = state => options?.onState?.(state)
-          options?.onState?.({ kind: 'connecting', mode: 'initial' })
+          const { publicShareId } = shareA
+          firstJoinState = join => options?.onState?.({ publicShareId, join })
+          options?.onState?.({ publicShareId, join: { kind: 'connecting', mode: 'initial' } })
           return firstJoinGate.promise
         }
         if (input === linkA) return Promise.resolve(shareA)

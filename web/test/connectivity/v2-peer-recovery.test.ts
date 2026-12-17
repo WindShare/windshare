@@ -96,7 +96,7 @@ describe('demand-driven peer set', () => {
     let finish!: () => void
     const ready = new Promise<void>(resolve => { finish = resolve })
     const { supervisor, attempts, events } = fixture([admitted()], {
-      endpoints: { prepare: () => ready, current: defaultICEEndpointPool },
+      endpoints: { localVerification: ready, current: defaultICEEndpointPool },
     })
     const browse = supervisor.browse()
     const content = supervisor.activate()
@@ -115,7 +115,7 @@ describe('demand-driven peer set', () => {
   it.each(['timeout', 'failed'] as const)('keeps the first browse attempt usable after ICE preparation %s', async outcome => {
     const { supervisor, attempts, clock, events } = fixture([admitted()], {
       endpoints: {
-        prepare: () => outcome === 'timeout' ? new Promise<void>(() => {}) : Promise.reject(new Error('cache unavailable')),
+        localVerification: outcome === 'timeout' ? new Promise<void>(() => {}) : Promise.reject(new Error('cache unavailable')),
         current: defaultICEEndpointPool,
       },
     })
@@ -130,7 +130,7 @@ describe('demand-driven peer set', () => {
 
   it('cancels a pending ICE wait without spending an attempt or waiting for the cache', async () => {
     const { supervisor, attempts } = fixture([], {
-      endpoints: { prepare: () => new Promise<void>(() => {}), current: defaultICEEndpointPool },
+      endpoints: { localVerification: new Promise<void>(() => {}), current: defaultICEEndpointPool },
     })
     supervisor.browse().close()
     await supervisor.join()

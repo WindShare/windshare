@@ -265,9 +265,15 @@ test('the local Worker preserves account and node policy across signed reports a
     { kind: 'superseded', version: blocked.restriction_version + 1 });
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret });
   await call('/v1/accounts/ticket', {}, { secret, status: 403 });
-  const shareBlock = blocked => call('/v1/admin/blocks', { kind: 'share', id: share, blocked }, { admin: true });
+  const blocksEndpoint = '/v1/admin/blocks';
+  await call(blocksEndpoint, undefined, { method: 'GET', status: 403 });
+  await call(blocksEndpoint + '?version=invalid', undefined, { ...adminGet, status: 400 });
+  const blocksSince = version => call(blocksEndpoint + '?version=' + version, undefined, adminGet);
+  const shareBlock = blocked => call(blocksEndpoint, { kind: 'share', id: share, blocked }, { admin: true });
   for (const restricted of [true, false]) {
     const { value } = await shareBlock(restricted);
+    assert.deepEqual((await blocksSince(value.version - 1)).value, value);
+    assert.equal((await blocksSince(value.version)).value, null);
     const { entries } = await requestPage(value.version);
     assert.equal(entries.some(entry => entry.kind === 'share' && Buffer.from(entry.id).equals(Buffer.from(share))), restricted);
   }

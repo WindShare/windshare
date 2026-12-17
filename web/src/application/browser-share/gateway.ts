@@ -91,6 +91,7 @@ export class BrowseNavigationError extends Error {
 
 export class JoinedBrowserShare {
   readonly descriptor: ShareDescriptor
+  readonly publicShareId: string
   readonly recoveryIdentity: string
   #selection = new SelectionPolicy(true)
 
@@ -114,10 +115,16 @@ export class JoinedBrowserShare {
     readonly descriptor: ShareDescriptor
     readonly supervisor: ReceiverReconnectSupervisor
     readonly catalog: CatalogClient
-    readonly recoveryIdentity: string
+    readonly publicShareId: string
+    readonly senderKeyHash: Uint8Array
   }) {
     this.descriptor = options.descriptor
-    this.recoveryIdentity = options.recoveryIdentity
+    this.publicShareId = options.publicShareId
+    this.recoveryIdentity = [
+      this.publicShareId,
+      encodeBase64Url(options.senderKeyHash),
+      this.descriptor.shareInstanceId,
+    ].join('.')
     this.#supervisor = options.supervisor
     this.#catalog = options.catalog
   }
@@ -290,8 +297,13 @@ export class JoinedBrowserShare {
   }
 }
 
+export interface BrowserJoinProgress {
+  readonly publicShareId: string
+  readonly join: InitialJoinState
+}
+
 interface BrowserJoinOptions extends Omit<InitialJoinOptions, 'onState'> {
-  readonly onState?: (state: InitialJoinState, publicShareId: string) => void
+  readonly onState?: (progress: BrowserJoinProgress) => void
 }
 
 export interface BrowserReceiverGatewayOptions {
@@ -365,7 +377,7 @@ export class BrowserReceiverGateway {
       const initial = await joinBrowserRelays({
         ...recovery,
         // Only the verified public ID belongs in connection details, even for separate-key opens.
-        onState: state => recovery.onState?.(state, publicShareId),
+        onState: join => recovery.onState?.({ publicShareId, join }),
         relayBases,
         capability,
         signal: signal ?? new AbortController().signal,
@@ -384,11 +396,6 @@ export class BrowserReceiverGateway {
         seedPreloadedRootPage(store, descriptor, initial.preloadedRoot, signal)
       }
       signal?.throwIfAborted()
-      const recoveryIdentity = [
-        capability.shareId,
-        encodeBase64Url(capability.pkHash),
-        descriptor.shareInstanceId,
-      ].join('.')
       sessionFactory = new BrowserSessionFactory({
         relayRecovery: initial.relayRecovery,
         capability,
@@ -424,7 +431,8 @@ export class BrowserReceiverGateway {
         descriptor,
         supervisor,
         catalog,
-        recoveryIdentity,
+        publicShareId,
+        senderKeyHash: capability.pkHash,
       })
     } catch (error) {
       await cleanupFailedJoin({

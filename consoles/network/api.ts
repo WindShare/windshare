@@ -92,6 +92,8 @@ export class AuthorityClient {
     }
   }
 
+  restrictionsSince = (version: number, signal: AbortSignal) =>
+    this.read<Restrictions | null>('blocks?version=' + version, signal)
   accounts = (signal: AbortSignal, after?: string) =>
     this.read<AccountPage>(after === undefined ? 'accounts' : 'accounts?after=' + encodeURIComponent(after), signal)
   lookupAccount = async (query: string, signal: AbortSignal) => {

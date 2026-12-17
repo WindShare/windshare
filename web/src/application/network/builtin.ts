@@ -32,7 +32,7 @@ export class BuiltinNetwork {
     this.#release = dependencies.release ?? (release as BuiltinNetworkRelease)
     this.#directoryOptions = dependencies.directory
   }
-  #source(): NetworkDirectory {
+  #liveDirectory(): NetworkDirectory {
     const origin = this.#directoryOptions?.origin ?? (typeof location === 'undefined' ? undefined : location.origin)
     this.#directory ??= new NetworkDirectory({
       network: this.#release.network,
@@ -47,22 +47,20 @@ export class BuiltinNetwork {
       ...(this.#directoryOptions?.fetch === undefined ? {} : { fetch: this.#directoryOptions.fetch }),
       ...(this.#directoryOptions?.now === undefined ? {} : { now: this.#directoryOptions.now }),
     })
+    // Alias resolution and ICE share a single refresh that can finish during the relay handshake.
+    this.#directory.startUpdates()
     return this.#directory
   }
   iceEndpoints(): ICEEndpointSource {
     if (this.#release.roots.length === 0) return defaultICEEndpointPool()
-    const source = this.#source()
+    const source = this.#liveDirectory()
     return {
-      prepare: () => {
-        // Wait only for local verification. Mirrors update later attempts independently.
-        source.startUpdates()
-        return source.ready
-      },
+      localVerification: source.localVerification,
       current: () => directoryICEEndpointPool(source.snapshot),
     }
   }
   resolve(capability: Suite02CapabilityLink): RelayCandidates {
-    const source = capability.nodeAliases.length > 0 ? this.#source() : undefined
+    const source = capability.nodeAliases.length > 0 ? this.#liveDirectory() : undefined
     return resolveLinkRelays(capability, source)
   }
   close(): void {

@@ -16,9 +16,9 @@ export interface ICEEndpoint {
  readonly enabled: boolean
 }
 
-/** A live source may warm local trust data while the relay handshake runs. */
+/** The first attempt may wait for local trust checks, never for a remote refresh. */
 export type ICEEndpointSource = ICEEndpointPool | {
- readonly prepare: () => Promise<void>
+ readonly localVerification: Promise<void>
  readonly current: () => ICEEndpointPool
 }
 

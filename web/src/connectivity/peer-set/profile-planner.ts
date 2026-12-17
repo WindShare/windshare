@@ -10,8 +10,7 @@ import { PeerNetworkGeneration } from './network-generation'
 export const ICE_PREPARATION_BUDGET_MS = 100
 
 export class PeerProfilePlanner {
-  readonly #prepare: (() => Promise<void>) | undefined
-  readonly #pool: () => ICEEndpointPool
+  readonly #source: ICEEndpointSource
   readonly #network: PeerNetworkGeneration
   #wave = 0
   #usedEndpointIDs: string[] = []
@@ -21,23 +20,22 @@ export class PeerProfilePlanner {
   readonly #facts: ICEFactStore
 
   constructor(source: ICEEndpointSource = defaultICEEndpointPool(), network = new PeerNetworkGeneration()) {
-    this.#prepare = source instanceof ICEEndpointPool ? undefined : source.prepare
-    this.#pool = source instanceof ICEEndpointPool ? () => source : source.current
+    this.#source = source
     this.#network = network
     this.#facts = new ICEFactStore(network.id)
   }
 
-  get needsPreparation(): boolean { return this.#prepare !== undefined }
+  get needsPreparation(): boolean { return 'localVerification' in this.#source }
 
   async prepare(clock: PeerRecoveryClock, signal: AbortSignal, waitBudgetMs: number): Promise<'ready' | 'timeout' | 'failed'> {
-    if (!this.#prepare) return 'ready'
+    if (!('localVerification' in this.#source)) return 'ready'
+    const ready = this.#source.localVerification
+    if (waitBudgetMs <= 0) {
+      void ready.catch(() => undefined)
+      return 'timeout'
+    }
     const timer = linkAbortSignals(signal)
     try {
-      const ready = this.#prepare()
-      if (waitBudgetMs <= 0) {
-        void ready.catch(() => undefined)
-        return 'timeout'
-      }
       return await Promise.race([
         ready.then(() => 'ready' as const),
         clock.sleep(Math.min(ICE_PREPARATION_BUDGET_MS, waitBudgetMs), timer.signal).then(() => 'timeout' as const),
@@ -63,7 +61,7 @@ export class PeerProfilePlanner {
       this.#selected = undefined
       this.#rotationConsidered = false
     }
-    const pool = this.#pool()
+    const pool = 'current' in this.#source ? this.#source.current() : this.#source
     if (this.#selected !== undefined && this.#rotationConsidered) {
       return this.#reuse(pool, wave, sequence, nowMs)
     }

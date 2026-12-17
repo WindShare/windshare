@@ -1,6 +1,7 @@
 import { blockedAdmission, terminalConnectionBlock } from '../application/receive/admission'
 import { SelectionPolicy } from '../catalog/selection'
 import { BrowserReceiverGateway, type BrowsePage, type JoinedBrowserShare } from '../application/browser-share/gateway'
+import { JoinedShareObservation } from '../application/browser-share/joined-observation'
 import { CapabilityInputLifecycle } from '../application/browser-share/capability-lifecycle'
 import type {
   ReceiveAction,
@@ -28,7 +29,6 @@ import {
 } from './controller/failures'
 import { ShareJoinCoordinator } from './controller/join-coordinator'
 import { BrowserNavigationCoordinator } from './controller/navigation'
-import { JoinedShareObservation } from './controller/joined-observation'
 import { ReceiverProjections } from './controller/projections'
 import {
   initialReceiverSnapshot,
@@ -97,15 +97,17 @@ export class ReceiverController {
       ...(options.recordFailure === undefined ? {} : { recordFailure: options.recordFailure }),
     })
     this.#joinedObservation = new JoinedShareObservation({
-      ownsJoinedShare: joined => !this.#disposed && this.#joined === joined,
-      isJoining: () => this.#joins.isJoining,
-      onConnection: connection => {
-        this.#receive.observeConnection(terminalConnectionBlock(connection))
-        this.#publish({ ...this.#snapshot, connection })
+      onConnection: session => {
+        // Admission changes can notify synchronously, including on rollback to an ended share.
+        const next = Object.freeze({ ...this.#snapshot, ...session })
+        this.#snapshot = next
+        this.#receive.observeConnection(terminalConnectionBlock(session.connection))
+        if (this.#snapshot === next) this.#publish(next)
       },
-      onPathActivity: pathActivity => this.#publish({ ...this.#snapshot, pathActivity }),
       onCatalogScanProgress: (joined, progress) => this.#browse.catalogScanProgress(joined, progress),
-      onProtocolGeneration: joined => this.#beginSelectionProjection(joined),
+      onProtocolGeneration: joined => {
+        if (!this.#joins.isJoining) this.#beginSelectionProjection(joined)
+      },
     })
     this.#snapshot = this.#applyReceiveSnapshot(initialReceiverSnapshot())
     this.presentation = new ReceiverProjections(
@@ -461,7 +463,7 @@ export class ReceiverController {
   async dispose(): Promise<void> {
     if (this.#disposed) return
     this.#disposed = true
-    this.#joins.dispose()
+    const closingJoins = this.#joins.dispose()
     this.#capabilityLifecycle.clear()
     this.#operationTransitions.cancelPendingReplacement()
     this.#browse.cancel(new DOMException('Receiver disposed', 'AbortError'))
@@ -469,6 +471,7 @@ export class ReceiverController {
     this.#unsubscribeReceive()
     this.#unsubscribePreferences?.()
     await Promise.allSettled([
+      closingJoins,
       this.#receive.dispose(),
       this.#previews.close(),
       ...(this.#joined === undefined ? [] : [this.#joined.close()]),

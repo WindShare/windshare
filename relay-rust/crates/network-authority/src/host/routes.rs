@@ -12,6 +12,7 @@ pub struct Context {
     pub(super) path: String,
     admin_after: Option<String>,
     account_query: Option<String>,
+    known_block_version: Option<String>,
     pub(super) method: Method,
     pub(super) source: String,
     pub(super) bearer: String,
@@ -46,8 +47,14 @@ impl Context {
         } else {
             None
         };
+        let known_block_version = if path == "/v1/admin/blocks" {
+            parameter("version")?
+        } else {
+            None
+        };
         Ok(Self {
             path,
+            known_block_version,
             admin_after,
             account_query,
             method: request.method(),
@@ -231,6 +238,7 @@ fn admin_routes(
         path,
         admin_after,
         account_query,
+        known_block_version,
         method,
         source,
         session,
@@ -312,6 +320,18 @@ fn admin_routes(
             let update = parse::<NodePolicyRequest>(bytes)?;
             let node = authority.set_node_policy(&session, &update.key, update.change)?;
             serde_json::to_value(authority.node_details(node)?)?
+        }
+        (Method::Get, "/v1/admin/blocks") => {
+            authority.require_admin(&session)?;
+            let known = known_block_version
+                .map(|version| version.parse::<u64>())
+                .transpose()
+                .map_err(|_| Fault::Invalid)?;
+            if known == Some(authority.restriction_version()?) {
+                serde_json::Value::Null
+            } else {
+                serde_json::to_value(authority.blocks()?)?
+            }
         }
         (Method::Post, "/v1/admin/blocks") => {
             authority.block(&session, parse::<Block>(bytes)?)?;
