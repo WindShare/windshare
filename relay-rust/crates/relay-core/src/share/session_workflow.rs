@@ -84,7 +84,7 @@ impl<O: Observer> ShareRelay<O> {
         }
     }
 
-    pub(super) fn install_session(
+    fn install_session(
         &mut self,
         joined: Joined,
         now: UnixMillis,

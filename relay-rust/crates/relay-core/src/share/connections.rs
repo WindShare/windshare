@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     clock::UnixMillis,
-    handshake::{AdmissionRequest, Outcome, Step as HandshakeStep},
+    handshake::{AdmissionRequest, ChallengeStep, CloseReason, Outcome, Step as HandshakeStep},
     lifecycle::{Cancellation, Event},
     registration::{RegisterInit, RegistrationMode},
     sessions::{EndReason, Event as SessionEvent},
@@ -110,13 +110,19 @@ impl<O: Observer> ShareRelay<O> {
         seed: crate::challenge::ChallengeSeed,
         now: UnixMillis,
         step: &mut RelayStep,
-        gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
-        let handshake = self.generations.challenge(connection, seed, now)?;
-        self.handshake_step(connection, handshake, now, step, gate)
+        match self.generations.challenge(connection, seed, now)? {
+            ChallengeStep::SendChallenge(bytes) => {
+                Self::send(step, connection, Control::Challenge(bytes.to_vec()));
+            }
+            ChallengeStep::Close(reason) => {
+                self.close_handshake(connection, reason, now, step);
+            }
+        }
+        Ok(())
     }
 
-    pub(super) fn offer_admission(
+    fn offer_admission(
         &mut self,
         connection: ConnectionRef,
         admission: Admission,
@@ -131,6 +137,21 @@ impl<O: Observer> ShareRelay<O> {
         }));
     }
 
+    fn close_handshake(
+        &mut self,
+        connection: ConnectionRef,
+        reason: CloseReason,
+        now: UnixMillis,
+        step: &mut RelayStep,
+    ) {
+        self.trace(
+            Some(connection),
+            RelayDecision::HandshakeClosed(reason),
+            now,
+        );
+        self.disconnect(connection, now, step);
+    }
+
     fn handshake_step(
         &mut self,
         connection: ConnectionRef,
@@ -141,9 +162,6 @@ impl<O: Observer> ShareRelay<O> {
     ) -> Result<(), Error> {
         match handshake {
             HandshakeStep::AwaitFrame => {}
-            HandshakeStep::SendChallenge(bytes) => {
-                Self::send(step, connection, Control::Challenge(bytes.to_vec()));
-            }
             HandshakeStep::RequestAdmission(request) => {
                 return self.request_admission(connection, request, now, step, gate);
             }
@@ -170,12 +188,7 @@ impl<O: Observer> ShareRelay<O> {
                 self.disconnect(connection, now, step);
             }
             HandshakeStep::Close(reason) => {
-                self.trace(
-                    Some(connection),
-                    RelayDecision::HandshakeClosed(reason),
-                    now,
-                );
-                self.disconnect(connection, now, step);
+                self.close_handshake(connection, reason, now, step);
             }
         }
         Ok(())

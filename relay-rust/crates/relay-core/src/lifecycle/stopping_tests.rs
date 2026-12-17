@@ -29,7 +29,7 @@ pub(super) fn authority(fixture: &Fixture, connection: ConnectionRef) -> StopAut
     );
     assert!(matches!(
         handshake.admit(Admission::Stop, seed, at),
-        Step::SendChallenge(_)
+        ChallengeStep::SendChallenge(_)
     ));
     match handshake.receive(&bytes(&vector.stop_proof_b64), fixture.at) {
         Step::Complete(Outcome::Stop(authority)) => authority,

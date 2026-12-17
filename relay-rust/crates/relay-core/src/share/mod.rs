@@ -148,7 +148,7 @@ impl<O: Observer> ShareRelay<O> {
                 if request.incarnation != self.identity.incarnation {
                     return Err(Error::Unavailable);
                 }
-                self.challenge(request.connection, seed, now, step, gate)
+                self.challenge(request.connection, seed, now, step)
             }
             Input::Frame { source, header } => self.receive(source, header, now, step),
             Input::Admitted { sender, frame } => self.admit_session(sender, frame, now, step),
