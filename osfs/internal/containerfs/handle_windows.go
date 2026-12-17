@@ -274,6 +274,33 @@ func RemoveChild(parent *Dir, name string, isDir bool) error {
 	return nil
 }
 
+// RemoveEmptyChildDir deletes an empty non-reparse child directory under parent.
+// Unlike RemoveChild (used for private scratch teardown), it refuses regular
+// files, symlinks/junctions, non-empty directories, and does not override the
+// Windows read-only attribute.
+func RemoveEmptyChildDir(parent *Dir, name string) error {
+	if err := ValidComponent(name); err != nil {
+		return err
+	}
+	h, err := ntCreateAt(parent, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return wrapAtError("unlinkat", parent, name, err, false)
+	}
+	if _, err := verifyOpenHandle(h, true); err != nil {
+		return wrapAtError("unlinkat", parent, name, err, false)
+	}
+	setErr := deleteOpenEmptyDirHandle(h)
+	closeErr := windows.CloseHandle(h)
+	if err := errors.Join(setErr, closeErr); err != nil {
+		return wrapAtError("unlinkat", parent, name, err, false)
+	}
+	return nil
+}
+
 func ReadDirNames(dir *Dir) ([]string, error) {
 	h, err := ntCreateAt(dir, "", windowsDirReadAccess, windows.FILE_OPEN, windowsSyncDirOpts)
 	if err != nil {

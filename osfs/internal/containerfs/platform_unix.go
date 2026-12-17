@@ -315,6 +315,13 @@ func RemoveChild(parent *Dir, name string, isDir bool) error {
 	return nil
 }
 
+// RemoveEmptyChildDir deletes an empty non-symlink child directory under parent.
+// POSIX unlinkat(AT_REMOVEDIR) refuses regular files, symlinks, and non-empty
+// directories.
+func RemoveEmptyChildDir(parent *Dir, name string) error {
+	return RemoveChild(parent, name, true)
+}
+
 func ReadDirNames(dir *Dir) ([]string, error) {
 	parentFD, err := dirFD(dir)
 	if err != nil {

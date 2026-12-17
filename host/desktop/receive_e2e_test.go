@@ -280,7 +280,7 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 			return eng.StartReceive(ctx, req)
 		},
 		discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-			return filesystem.Recovery(root).Discard(ctx, id)
+			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id)
 		},
 	})
 	srv, err := listen(app, "e2e-token")
@@ -566,10 +566,10 @@ func TestHostDesktopReceiveCrossRestartPartialResume(t *testing.T) {
 				return eng.StartReceive(ctx, req)
 			},
 			listRetainedReceives: func(ctx context.Context, root string) (recovery.Snapshot, error) {
-				return filesystem.Recovery(root).List(ctx)
+				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).List(ctx)
 			},
 			discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-				return filesystem.Recovery(root).Discard(ctx, id)
+				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id)
 			},
 		})
 	}
@@ -667,7 +667,7 @@ func TestHostDesktopReceiveCrossRestartPartialResume(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(destRoot, "skipped.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unselected sibling file should not exist: %v", err)
 	}
-	after, err := filesystem.Recovery(destRoot).List(ctx)
+	after, err := filesystem.Recovery(filesystem.RecoveryConfig{RootPath: destRoot}).List(ctx)
 	if err != nil || len(after.Operations) != 0 {
 		t.Fatalf("expected clean .windshare-tmp after resumed completion, got (%+v, %v)", after, err)
 	}

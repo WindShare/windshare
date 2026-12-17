@@ -512,7 +512,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 			state.recordRetry()
 			continue
 		case RecoveryDiscard:
-			_ = discardRetainedOperation(&completed, &state, control, ctx, RetentionDiscarded)
+			_ = discardRetainedOperation(&completed, &state, control, ctx)
 			return
 		}
 	}
@@ -608,14 +608,16 @@ func settleRetainedOutput(
 	// already-published files.
 	ctx, cancel := taskControl.CleanupContext()
 	defer cancel()
-	retiredRetention := RetentionNone
+	var err error
 	if result.Recovery.NeedsNewLink() {
-		// Link-exhausted outcomes discard unfinished staged output or
-		// checkpoints, whereas a finished selection with only missing targets
-		// retires an empty control directory (matching OutcomeSuccess).
-		retiredRetention = RetentionDiscarded
+		// Link-exhausted outcomes discard unfinished staged output, checkpoints,
+		// and an empty result folder when nothing was delivered.
+		err = discardRetainedOperation(completed, state, control, ctx)
+	} else {
+		// A finished selection whose only gap is missing --only targets retires
+		// its empty control directory without touching delivered empty folders.
+		err = retireRetainedOperation(completed, state, control, ctx)
 	}
-	err := discardRetainedOperation(completed, state, control, ctx, retiredRetention)
 	result = &completed.Value
 	taskControl.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
 		"operation":           diagnostics.Identity(result.Operation.Bytes()),
@@ -636,9 +638,26 @@ func discardRetainedOperation(
 	state *operationSettlement,
 	control output.OperationControl,
 	ctx context.Context,
+) error {
+	return settleOperationRetirement(completed, state, control, control.Discard(ctx), RetentionDiscarded)
+}
+
+func retireRetainedOperation(
+	completed *task.Completion[Result],
+	state *operationSettlement,
+	control output.OperationControl,
+	ctx context.Context,
+) error {
+	return settleOperationRetirement(completed, state, control, control.Retire(ctx), RetentionNone)
+}
+
+func settleOperationRetirement(
+	completed *task.Completion[Result],
+	state *operationSettlement,
+	control output.OperationControl,
+	err error,
 	retiredRetention ProgressRetention,
 ) error {
-	err := control.Discard(ctx)
 	retirement := control.Retirement()
 	switch retirement {
 	case output.OperationRetired:

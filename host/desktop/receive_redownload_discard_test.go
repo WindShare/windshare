@@ -418,7 +418,7 @@ func TestReceiveRedownloadAndDiscardProceedWhenScratchAlreadyAbsentOrCloseFails(
 						return secondTask, nil
 					},
 					discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-						return filesystem.Recovery(root).Discard(ctx, id)
+						return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id)
 					},
 				})
 				t.Cleanup(func() { _ = app.close() })
@@ -516,7 +516,7 @@ func TestReceiveRedownloadAndDiscardProceedWhenScratchAlreadyAbsentOrCloseFails(
 				return secondTask, nil
 			},
 			discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-				return filesystem.Recovery(root).Discard(ctx, id)
+				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id)
 			},
 		})
 		t.Cleanup(func() { _ = app.close() })

@@ -100,7 +100,13 @@ type OperationControl interface {
 	// Retirement reports the on-disk retirement state of this operation's
 	// scratch control directory.
 	Retirement() OperationRetirement
+	// Discard drops unfinished output: it retires the scratch control
+	// directory and, when no files were delivered, best-effort removes a
+	// verified result folder holding only empty directories.
 	Discard(context.Context) error
+	// Retire retires a finished operation's scratch control directory and
+	// keeps every destination entry, including published empty directories.
+	Retire(context.Context) error
 	// NameAdjustments returns a bounded value snapshot of compatible-name
 	// repairs made for this operation. It remains readable after terminal close.
 	NameAdjustments() NameAdjustmentSummary

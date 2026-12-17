@@ -4,15 +4,26 @@ import (
 	"context"
 	"errors"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/osfs"
 )
 
+type RecoveryConfig struct {
+	RootPath    string
+	Diagnostics diagnostics.Sink
+}
+
 // Recovery binds no handles until an operation is invoked. Native list and
 // discard each reacquire the selected destination and release it before return.
-func Recovery(rootPath string) recovery.Authority {
-	return &recoveryAuthority{native: osfs.NewRecoveryAuthority(rootPath)}
+func Recovery(cfg RecoveryConfig) recovery.Authority {
+	return &recoveryAuthority{
+		native: osfs.NewRecoveryAuthority(osfs.RecoveryConfig{
+			RootPath:    cfg.RootPath,
+			Diagnostics: cfg.Diagnostics,
+		}),
+	}
 }
 
 type recoveryAuthority struct {

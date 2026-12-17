@@ -18,6 +18,7 @@ type retainedAttemptAuthority struct {
 	getOutputAuthority
 	closes            int
 	discards          int
+	retires           int
 	discardErr        error
 	discardRetirement *output.OperationRetirement
 	closeErr          error
@@ -35,8 +36,7 @@ func (authority *retainedAttemptAuthority) Idle() bool {
 func (authority *retainedAttemptAuthority) Retirement() output.OperationRetirement {
 	return authority.retirement
 }
-func (authority *retainedAttemptAuthority) Discard(context.Context) error {
-	authority.discards++
+func (authority *retainedAttemptAuthority) applyRetirement() error {
 	switch {
 	case authority.discardRetirement != nil:
 		authority.retirement = *authority.discardRetirement
@@ -46,6 +46,14 @@ func (authority *retainedAttemptAuthority) Discard(context.Context) error {
 		authority.retirement = output.OperationRetired
 	}
 	return authority.discardErr
+}
+func (authority *retainedAttemptAuthority) Discard(context.Context) error {
+	authority.discards++
+	return authority.applyRetirement()
+}
+func (authority *retainedAttemptAuthority) Retire(context.Context) error {
+	authority.retires++
+	return authority.applyRetirement()
 }
 func (authority *retainedAttemptAuthority) NameAdjustments() output.NameAdjustmentSummary {
 	return output.NameAdjustmentSummary{}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -24,7 +25,7 @@ const nativeResumeControlDirectoryName = ".windshare-tmp"
 
 func TestFilesystemResumeInventoryBindsExplicitRootWithoutCreatingGlobalState(t *testing.T) {
 	root := newResumeCertifiedOutputTestRoot(t)
-	inventory, err := recovery.Inspect(context.Background(), Recovery(root))
+	inventory, err := recovery.Inspect(context.Background(), Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +42,7 @@ func TestFilesystemResumeInventoryBindsExplicitRootWithoutCreatingGlobalState(t 
 func TestFilesystemResumeInventoryNeverCreatesAMissingRequestedRoot(t *testing.T) {
 	parent := newResumeCertifiedOutputTestRoot(t)
 	missing := filepath.Join(parent, "missing")
-	if _, err := recovery.Inspect(context.Background(), Recovery(missing)); err == nil {
+	if _, err := recovery.Inspect(context.Background(), Recovery(RecoveryConfig{RootPath: missing})); err == nil {
 		t.Fatal("missing resume root was accepted")
 	}
 	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
@@ -68,7 +69,7 @@ func TestFilesystemResumeInventoryRestartsAndDiscardsExactOperationWithoutDeleti
 
 	// Closing the original authority simulates a process boundary: the command
 	// must reacquire root identity, registry ownership, and the exact operation.
-	inventory, err := recovery.Inspect(ctx, Recovery(root))
+	inventory, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +93,7 @@ func TestFilesystemResumeInventoryRestartsAndDiscardsExactOperationWithoutDeleti
 		t.Fatalf("foreign object changed: content=%q err=%v", got, err)
 	}
 
-	reopened, err := recovery.Inspect(ctx, Recovery(root))
+	reopened, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +109,7 @@ func TestFilesystemResumeInventoryReportsLeaseContentionWithoutCheckpointGuessin
 	authority, _ := createNativeResumeOperation(t, ctx, root, 2)
 	t.Cleanup(func() { _ = authority.Close() })
 
-	inventory, err := recovery.Inspect(ctx, Recovery(root))
+	inventory, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +130,7 @@ func TestFilesystemResumeRunnerPreservesCorruptUnknownControlOwnership(t *testin
 	if err := os.WriteFile(foreignControl, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := recovery.Inspect(context.Background(), Recovery(root))
+	_, err := recovery.Inspect(context.Background(), Recovery(RecoveryConfig{RootPath: root}))
 	var failure *recovery.Failure
 	if !errors.As(err, &failure) || failure.Detail.Stage != output.FailureDestinationBinding {
 		t.Fatalf("unverified control ownership error=%v", err)
@@ -212,11 +213,11 @@ func TestFilesystemRecoveryStaleSelectionCannotDiscardReplacementOperation(t *te
 	if err := original.Close(); err != nil {
 		t.Fatal(err)
 	}
-	inventory, err := recovery.Inspect(ctx, Recovery(root))
+	inventory, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report, err := Recovery(root).Discard(ctx, intent.OperationID()); err != nil || report.Status != recovery.Discarded {
+	if report, err := Recovery(RecoveryConfig{RootPath: root}).Discard(ctx, intent.OperationID()); err != nil || report.Status != recovery.Discarded {
 		t.Fatalf("concurrent discard=(%+v, %v)", report, err)
 	}
 	replacement, replacementIntent := createNativeResumeOperation(t, ctx, root, 20)
@@ -227,7 +228,7 @@ func TestFilesystemRecoveryStaleSelectionCannotDiscardReplacementOperation(t *te
 	if result.Successful() || result.Failure == nil || result.Failure.Kind != recovery.FailureChanged {
 		t.Fatalf("stale selection=%+v", result)
 	}
-	current, err := recovery.Inspect(ctx, Recovery(root))
+	current, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +248,7 @@ func TestFilesystemRecoveryDiscardRejectsReplacedOperationIdentityAndPreservesDa
 
 	// Inspect captures the listed identity before releasing all locks, matching
 	// the interactive confirmation gap before Discard reacquires them.
-	inventory, err := recovery.Inspect(ctx, Recovery(root))
+	inventory, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +308,7 @@ func TestFilesystemResumeInventoryListsSiblingWhenRunningOperationHasRevisionCon
 		}
 	})
 
-	inventory, err := recovery.Inspect(ctx, Recovery(root))
+	inventory, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatalf("Inspect() with running conflicted operation = %v, want nil", err)
 	}
@@ -345,7 +346,7 @@ func TestFilesystemResumeInventoryListsSiblingWhenRunningOperationHasRevisionCon
 	}
 	closed = true
 
-	afterClose, err := recovery.Inspect(ctx, Recovery(root))
+	afterClose, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatalf("Inspect() after closing conflicted operation = %v", err)
 	}
@@ -389,7 +390,7 @@ func TestFilesystemRecoveryProjectsEmptyCleanupPendingOpDirAndUnblocksSibling(t 
 		}
 	}
 
-	inventory, err := recovery.Inspect(ctx, Recovery(root))
+	inventory, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatalf("Inspect() over empty opDir = %v", err)
 	}
@@ -413,7 +414,7 @@ func TestFilesystemRecoveryProjectsEmptyCleanupPendingOpDirAndUnblocksSibling(t 
 	if retryRes := inventory.Discard(ctx, intentA.OperationID()); !retryRes.Successful() {
 		t.Fatalf("retry empty opA discard = %+v, want success", retryRes)
 	}
-	after, err := recovery.Inspect(ctx, Recovery(root))
+	after, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +446,7 @@ func TestFilesystemResumeInventoryReportsUnsafeTaskLockAsLeaseAttentionAndPreser
 		t.Fatal(err)
 	}
 
-	inventory, err := recovery.Inspect(ctx, Recovery(root))
+	inventory, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatalf("Inspect() with unsafe task.lock = %v", err)
 	}
@@ -644,7 +645,7 @@ func TestFilesystemResumeInventoryProjectsSafeRetainedMetadataAndProgress(t *tes
 		t.Fatal(err)
 	}
 
-	inventory, err := recovery.Inspect(ctx, Recovery(root))
+	inventory, err := recovery.Inspect(ctx, Recovery(RecoveryConfig{RootPath: root}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -717,5 +718,36 @@ func TestFilesystemSelectOperationReportsBlockingOperationID(t *testing.T) {
 		attentionLookup.Attention != output.AttentionDestination ||
 		attentionLookup.BlockingOperation != intent.OperationID() {
 		t.Fatalf("damaged lookup = (%+v, %v), want NeedsAttention(%q) blocking=%x", attentionLookup, err, output.AttentionDestination, intent.OperationID().Bytes())
+	}
+}
+
+func TestFilesystemRecoveryConfigEmitsPruneDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	root := newResumeCertifiedOutputTestRoot(t)
+	owner, intent := createNativeResumeOperation(t, ctx, root, 19)
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	stream, err := diagnostics.NewStream(16, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := Recovery(RecoveryConfig{RootPath: root, Diagnostics: stream.Sink()}).Discard(ctx, intent.OperationID())
+	if err != nil || report.Status != recovery.Discarded {
+		t.Fatalf("Recovery.Discard = (%+v, %v), want discarded", report, err)
+	}
+	stream.Close()
+
+	sawPrune := false
+	for rec := range stream.Records() {
+		p := rec.Payload()
+		if p.Get("runtime_operation").Text() == "prune_result_root" &&
+			p.Get("runtime_decision").Text() == "removed" {
+			sawPrune = true
+		}
+	}
+	if !sawPrune {
+		t.Fatal("missing prune_result_root removed trace from RecoveryConfig diagnostics sink")
 	}
 }

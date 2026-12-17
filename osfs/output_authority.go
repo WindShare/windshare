@@ -146,6 +146,15 @@ func (operation *OutputOperation) Discard(ctx context.Context) error {
 	return operation.native.Discard(ctx)
 }
 
+// Retire removes only a finished operation's private scratch directory and
+// keeps every destination entry, including published empty directories.
+func (operation *OutputOperation) Retire(ctx context.Context) error {
+	if operation == nil || operation.native == nil {
+		return transfer.ErrInvalidOutputBinding
+	}
+	return operation.native.Retire(ctx)
+}
+
 func (operation *OutputOperation) NameAdjustments() NameAdjustmentSummary {
 	if operation == nil || operation.native == nil {
 		return NameAdjustmentSummary{}

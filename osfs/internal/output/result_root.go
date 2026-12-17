@@ -121,37 +121,173 @@ func openResultMarker(dir *containerfs.Dir, res receivecontract.DestinationReser
 
 // A marker may have been moved or replaced by the user. Only the exact
 // reservation can authorize cleanup outside the operation's private directory.
+// removed reports that the verified reservation marker existed in dir and was
+// unlinked by this call, proving dir belongs to res.
 func removeResultMarker(
 	dir *containerfs.Dir,
 	res receivecontract.DestinationReservation,
 	restoreTime func(*containerfs.Dir, time.Time) error,
-) (mtimeDenied bool, err error) {
+) (removed bool, mtimeDenied bool, err error) {
 	f, err := openResultMarker(dir, res)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	// The root may already have its final source timestamp.
 	modTime, err := dir.ModTime()
 	if err != nil {
-		return false, errors.Join(err, f.Close())
+		return false, false, errors.Join(err, f.Close())
 	}
 	unlinkErr := containerfs.UnlinkVerifiedFile(dir, resultMarkerName(res), f)
 	closeErr := f.Close()
 	if unlinkErr != nil {
 		if errors.Is(unlinkErr, errStageDisplaced) || errors.Is(unlinkErr, fs.ErrNotExist) {
-			return false, closeErr
+			return false, false, closeErr
 		}
-		return false, errors.Join(unlinkErr, closeErr)
+		return false, false, errors.Join(unlinkErr, closeErr)
 	}
 
 	// FAT can allow unlink but deny explicit timestamps. Once the marker is
 	// gone, retrying cleanup cannot recover the previous directory time.
 	restoreErr := restoreTime(dir, modTime)
 	if errors.Is(restoreErr, fs.ErrPermission) {
-		return true, closeErr
+		return true, true, closeErr
 	}
-	return false, errors.Join(restoreErr, closeErr)
+	return true, false, errors.Join(restoreErr, closeErr)
+}
+
+type markerRootState uint8
+
+const (
+	markerRootIdentityMismatch markerRootState = iota
+	markerRootVerified
+	markerRootAbsent
+	markerRootUnavailable
+)
+
+// verifiedMarkerRoot carries a result-root handle whose reservation marker was
+// verified and removed at root/<physicalName>, allowing rootByMarker
+// destinations (such as FAT/exFAT/ReFS) to prune safely after scratch
+// retirement and dirLock release without ever following a renamed replacement.
+type verifiedMarkerRoot struct {
+	state markerRootState
+	dir   *containerfs.Dir
+	err   error
+}
+
+func (m *verifiedMarkerRoot) close() {
+	if m != nil && m.dir != nil {
+		_ = m.dir.Close()
+		m.dir = nil
+	}
+}
+
+// prepareMarkerForRetirement removes a rootByMarker reservation file right
+// before state.log is unlinked. When keepForPrune is true, it verifies the
+// marker directly on root/<physicalName> and keeps that directory handle open
+// for post-retirement pruning; if the reserved directory was moved away,
+// replaced, or cannot be opened by name while fallbackDir is open, fallbackDir
+// still cleans the marker without authorizing pruning or blocking scratch
+// retirement.
+func prepareMarkerForRetirement(
+	root *containerfs.Dir,
+	fallbackDir *containerfs.Dir,
+	res receivecontract.DestinationReservation,
+	restoreTime func(*containerfs.Dir, time.Time) error,
+	keepForPrune bool,
+) (verifiedMarkerRoot, bool, error) {
+	if !keepForPrune {
+		if fallbackDir != nil {
+			_, mtimeDenied, err := removeResultMarker(fallbackDir, res, restoreTime)
+			return verifiedMarkerRoot{}, mtimeDenied, err
+		}
+		dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+			return verifiedMarkerRoot{}, false, nil
+		}
+		if err != nil {
+			return verifiedMarkerRoot{}, false, err
+		}
+		_, mtimeDenied, err := removeResultMarker(dir, res, restoreTime)
+		return verifiedMarkerRoot{}, mtimeDenied, errors.Join(err, dir.Close())
+	}
+
+	dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
+	if err != nil {
+		return prepareMarkerOpenError(fallbackDir, res, restoreTime, err)
+	}
+	removed, mtimeDenied, err := removeResultMarker(dir, res, restoreTime)
+	if err != nil {
+		return verifiedMarkerRoot{}, mtimeDenied, errors.Join(err, dir.Close())
+	}
+	if removed {
+		return verifiedMarkerRoot{state: markerRootVerified, dir: dir}, mtimeDenied, nil
+	}
+	closeErr := dir.Close()
+	if fallbackDir != nil {
+		_, fbDenied, fbErr := removeResultMarker(fallbackDir, res, restoreTime)
+		return verifiedMarkerRoot{}, mtimeDenied || fbDenied, errors.Join(closeErr, fbErr)
+	}
+	return verifiedMarkerRoot{}, mtimeDenied, closeErr
+}
+
+func prepareMarkerOpenError(
+	fallbackDir *containerfs.Dir,
+	res receivecontract.DestinationReservation,
+	restoreTime func(*containerfs.Dir, time.Time) error,
+	openErr error,
+) (verifiedMarkerRoot, bool, error) {
+	state := markerRootUnavailable
+	reportErr := openErr
+	switch {
+	case errors.Is(openErr, fs.ErrNotExist):
+		state = markerRootAbsent
+		reportErr = nil
+	case errors.Is(openErr, ErrUnsafeNamespace):
+		reportErr = nil
+	}
+	if fallbackDir != nil {
+		// Best-effort pruning must not block active scratch retirement when the
+		// already-open result directory handle can still remove its own marker.
+		_, mtimeDenied, fbErr := removeResultMarker(fallbackDir, res, restoreTime)
+		return verifiedMarkerRoot{state: state, err: reportErr}, mtimeDenied, fbErr
+	}
+	return verifiedMarkerRoot{state: state, err: reportErr}, false, reportErr
+}
+
+func (op *Operation) markerRemover(
+	root *containerfs.Dir,
+	meta taskMeta,
+	keepForPrune bool,
+	marker *verifiedMarkerRoot,
+	restoreTime func(*containerfs.Dir, time.Time) error,
+) func() error {
+	if !op.ownsRes || meta.ResultRoot.Method != rootByMarker {
+		return nil
+	}
+	res, _ := op.intent.MaterializationPlan().DestinationReservation()
+	return func() error {
+		verified, mtimeDenied, err := prepareMarkerForRetirement(
+			root, op.resultDir, res, restoreTime, keepForPrune && root != nil && marker != nil,
+		)
+		if marker != nil {
+			*marker = verified
+		} else {
+			verified.close()
+		}
+		if mtimeDenied {
+			emitTrace(op.authority.diagnostics, traceEvent{
+				component:    "session",
+				operation:    "remove_result_marker",
+				decision:     "mtime_restore_denied",
+				nativeClass:  NativeErrorAccessDenied,
+				bindingID:    op.authority.bindingID,
+				operationID:  op.intent.OperationID(),
+				intentDigest: op.intent.Digest(),
+			})
+		}
+		return err
+	}
 }

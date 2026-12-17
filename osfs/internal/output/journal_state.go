@@ -27,7 +27,8 @@ const (
 	journalMaxLineBytes            = 4 << 20
 	stageFingerprintBytes          = sha256.Size
 	journalLifecycleActive         = "active"
-	journalLifecycleCleanupPending = "cleanup_pending"
+	journalLifecycleRetirePending  = "retire_pending"
+	journalLifecycleDiscardPending = "discard_pending"
 	journalLifecycleAttn           = "attention"
 )
 
@@ -84,6 +85,25 @@ type taskMeta struct {
 	Lifecycle string
 	Attention AttentionReason
 	StateGen  uint64
+}
+
+func validJournalLifecycle(lifecycle string) bool {
+	switch lifecycle {
+	case journalLifecycleActive, journalLifecycleRetirePending, journalLifecycleDiscardPending, journalLifecycleAttn:
+		return true
+	default:
+		return false
+	}
+}
+
+func (meta taskMeta) cleanupPending() bool {
+	return meta.Lifecycle == journalLifecycleRetirePending || meta.Lifecycle == journalLifecycleDiscardPending
+}
+
+// preservesResultRoot reports a completed or finished operation whose pending
+// scratch cleanup must never prune delivered destination directories.
+func (meta taskMeta) preservesResultRoot() bool {
+	return meta.Lifecycle == journalLifecycleRetirePending
 }
 
 type partialEntry struct {
@@ -235,6 +255,9 @@ func (s *journalState) applyMeta(rec journalRecord) error {
 		s.hasMeta = true
 	}
 	if rec.Lifecycle != "" {
+		if !validJournalLifecycle(rec.Lifecycle) {
+			return fmt.Errorf("%w: invalid lifecycle %q", errJournalCorrupt, rec.Lifecycle)
+		}
 		s.meta.Lifecycle = rec.Lifecycle
 	}
 	s.meta.Attention = AttentionReason(rec.Attention)

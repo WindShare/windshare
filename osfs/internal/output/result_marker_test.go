@@ -196,19 +196,41 @@ func TestMarkerRetirementToleratesOnlyTimePermissionErrors(t *testing.T) {
 }
 
 func TestOwnedMarkerRetirementPreservesRootTime(t *testing.T) {
-	_, op, marker := openMarkerReservation(t)
-	path := op.resultDir.Path()
-	when := time.Date(2022, time.April, 8, 10, 0, 0, 0, time.UTC)
-	if err := containerfs.SetDirModifiedTime(op.resultDir, when); err != nil {
-		t.Fatal(err)
-	}
-	if err := op.Discard(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("retired marker still present: %v", err)
-	}
-	if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(when) {
-		t.Fatalf("retirement changed result directory time: %v %v", info, err)
-	}
+	t.Run("retire empty root", func(t *testing.T) {
+		_, op, marker := openMarkerReservation(t)
+		path := op.resultDir.Path()
+		when := time.Date(2022, time.April, 8, 10, 0, 0, 0, time.UTC)
+		if err := containerfs.SetDirModifiedTime(op.resultDir, when); err != nil {
+			t.Fatal(err)
+		}
+		if err := op.Retire(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("retired marker still present: %v", err)
+		}
+		if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(when) {
+			t.Fatalf("retirement changed result directory time: %v %v", info, err)
+		}
+	})
+	t.Run("discard root with kept file", func(t *testing.T) {
+		_, op, marker := openMarkerReservation(t)
+		path := op.resultDir.Path()
+		if err := os.WriteFile(filepath.Join(path, "kept.txt"), []byte("kept"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Date(2022, time.April, 8, 10, 0, 0, 0, time.UTC)
+		if err := containerfs.SetDirModifiedTime(op.resultDir, when); err != nil {
+			t.Fatal(err)
+		}
+		if err := op.Discard(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("discarded marker still present: %v", err)
+		}
+		if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(when) {
+			t.Fatalf("discard changed kept result directory time: %v %v", info, err)
+		}
+	})
 }
