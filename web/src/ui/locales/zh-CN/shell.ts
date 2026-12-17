@@ -27,7 +27,6 @@ export const shell: typeof English = {
   donateLoadFailed: '无法加载赞助页面，请刷新页面重试。',
   backToShare: '返回分享',
   closeDownloads: '关闭下载记录',
-  reportShare: '举报分享',
   appearanceSystem: '外观：跟随系统',
   appearanceLight: '外观：浅色',
   appearanceDark: '外观：深色',

@@ -3,7 +3,7 @@ import { networkCopy } from './locales'
 import { request, RequestError, type FaultMessage } from '../ui/request'
 import { decode, encode } from './identity'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
-import type { AccountDetails, AccountPage, AccountSummary, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, FleetAction, PolicyChange, PolicySnapshot, Report, ReportPage, Restrictions, SettingsChanges, Snapshot, Target } from './model'
+import type { AccountDetails, AccountPage, AccountSummary, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, FleetAction, PolicyChange, PolicySnapshot, Restrictions, SettingsChanges, Snapshot, Target } from './model'
 
 function nodeHttpStatus(fault: Readonly<Record<string, unknown>>): Message {
   const status = typeof fault.status === 'number' && Number.isInteger(fault.status) ? fault.status : null
@@ -107,17 +107,6 @@ export class AuthorityClient {
       return await this.read<AccountDetails>('accounts/' + encode(id), signal)
     } catch (error) {
       if (error instanceof RequestError && error.code === 'account_not_found') return null
-      throw error
-    }
-  }
-
-  reports = (signal: AbortSignal, after?: string) =>
-    this.read<ReportPage>(after === undefined ? 'reports' : 'reports?after=' + encodeURIComponent(after), signal)
-  report = async (id: string, signal: AbortSignal) => {
-    try {
-      return await this.read<Report>('reports/' + encodeURIComponent(id), signal)
-    } catch (error) {
-      if (error instanceof RequestError && error.code === 'report_not_found') return null
       throw error
     }
   }

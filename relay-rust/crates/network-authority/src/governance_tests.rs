@@ -148,54 +148,6 @@ fn share_and_account_blocks_advance_version_only_when_membership_changes() {
 }
 
 #[test]
-fn reports_remain_reachable_beyond_the_old_console_limit() {
-    let mut authority = fixture();
-    let admin = authority
-        .initialize("once", "once", "admin", "correct horse battery")
-        .unwrap();
-    let now = authority.environment.now;
-    for i in 0..1000u128 {
-        let id = i.to_be_bytes();
-        let report = Report {
-            id,
-            share: [1; 12],
-            reason: "older report".into(),
-            created_at: now - 1 - u64::from(i == 0),
-        };
-        save(&mut authority.store, &key("report", &id), &report).unwrap();
-    }
-    let latest = authority
-        .report("source", [2; 12], "new report".into())
-        .unwrap();
-    let oldest = [0; 16];
-    let mut page = authority.reports(&admin, None).unwrap();
-    assert_eq!(page.reports.len(), 50);
-    assert_eq!(page.reports[0].id, latest);
-    let mut seen = std::collections::BTreeSet::new();
-    loop {
-        for report in page.reports {
-            assert!(seen.insert(report.id));
-        }
-        let Some(next) = page.next else { break };
-        page = authority.reports(&admin, Some(next)).unwrap();
-    }
-    assert_eq!(seen.len(), 1001);
-    assert!(seen.contains(&oldest));
-    assert_eq!(authority.report_by_id(&admin, oldest).unwrap().id, oldest);
-    assert!(matches!(
-        authority
-            .report_by_id(&admin, [255; 16])
-            .err()
-            .unwrap()
-            .downcast_ref(),
-        Some(Fault::ReportNotFound)
-    ));
-    assert!(authority.report_by_id("", oldest).is_err());
-    assert!(authority.reports("", None).is_err());
-    assert!(authority.console(&admin).unwrap().get("reports").is_none());
-}
-
-#[test]
 fn node_details_and_load_remain_reachable_beyond_the_console_page() {
     let mut authority = fixture();
     let admin = authority

@@ -146,7 +146,7 @@ fn creation_refill_is_independent_of_unrelated_cleanup() {
 
         authority.environment.now += 60;
         if prune {
-            authority.report("other", [7; 12], "spam".into()).unwrap();
+            authority.throttle("other", "probe", 10, 60).unwrap();
         }
         authority.environment.now += 59;
         authority.register("shared", registration(2)).unwrap();
@@ -204,15 +204,13 @@ fn partial_refill_preserves_progress_toward_the_next_credit() {
 #[test]
 fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
     let mut authority = fixture();
-    // Seed a legacy un-expiring throttle row (missing `expires_at`) plus live creation & report buckets.
+    // Seed a legacy un-expiring throttle row (missing `expires_at`) plus live creation & source buckets.
     authority
         .store
         .put("throttle/legacy/stale", r#"{"credit":0,"updated":1}"#)
         .unwrap();
     authority.register("203.0.113.1", registration(1)).unwrap();
-    authority
-        .report("203.0.113.2", [7; 12], "spam".into())
-        .unwrap();
+    authority.throttle("203.0.113.2", "probe", 10, 60).unwrap();
     assert!(
         authority
             .store
@@ -229,19 +227,13 @@ fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
         1
     );
     assert_eq!(
-        authority
-            .store
-            .scan("throttle/reports/", None)
-            .unwrap()
-            .len(),
+        authority.store.scan("throttle/probe/", None).unwrap().len(),
         1
     );
 
     // Advance past full refill of both buckets; the next admitted write reclaims the expired rows.
     authority.environment.now += 20 * 600 + 1;
-    authority
-        .report("203.0.113.3", [8; 12], "later".into())
-        .unwrap();
+    authority.throttle("203.0.113.3", "probe", 10, 60).unwrap();
     assert_eq!(
         authority
             .store
@@ -251,11 +243,7 @@ fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
         0
     );
     assert_eq!(
-        authority
-            .store
-            .scan("throttle/reports/", None)
-            .unwrap()
-            .len(),
+        authority.store.scan("throttle/probe/", None).unwrap().len(),
         1
     );
 }

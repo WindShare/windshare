@@ -17,7 +17,7 @@ import { LookupNode, NodeDetail, Nodes } from './nodes'
 import { Community } from './community'
 import { useCommunity } from './community/use-community'
 import { Accounts } from './accounts'
-import { LookupShare, Reports } from './restrictions'
+import { RestrictionsView } from './restrictions'
 import { usePolicyEditor } from './policy-editor'
 import { PolicySettings } from './settings'
 
@@ -52,9 +52,8 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
   const community = page === 'community'
   const policy = page === 'policy'
   const accounts = page === 'accounts' || page === 'account'
-  const reports = ['reports', 'report', 'share-access'].includes(page)
+  const restrictions = page === 'restrictions'
   const [accountRevision, setAccountRevision] = useState({ list: 0, detail: 0 })
-  const [reportRevision, setReportRevision] = useState({ list: 0, detail: 0 })
   const [nodeRevision, setNodeRevision] = useState(0)
   const communityResource = useCommunity(api, community)
 
@@ -82,8 +81,6 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     if (page === 'accounts') setAccountRevision(current => ({ ...current, list: current.list + 1 }))
     if (page === 'account') setAccountRevision(current => ({ ...current, detail: current.detail + 1 }))
     if (page === 'node') setNodeRevision(current => current + 1)
-    if (page === 'reports') setReportRevision(current => ({ ...current, list: current.list + 1 }))
-    if (page === 'report') setReportRevision(current => ({ ...current, detail: current.detail + 1 }))
     return refresh()
   }
 
@@ -102,10 +99,8 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     view = <Community resource={communityResource} />
   } else if (accounts) {
     view = <Accounts {...access} snapshot={snapshot} revision={accountRevision} refresh={refresh} selectedId={page === 'account' ? id ?? '' : undefined} />
-  } else if (page === 'share-access') {
-    view = <LookupShare {...access} />
-  } else if (reports) {
-    view = <Reports {...access} revision={reportRevision} selectedId={page === 'report' ? id : undefined} />
+  } else if (restrictions) {
+    view = <RestrictionsView {...access} />
   } else {
     view = <Nodes page={snapshot.node_page} directory={directory} loading={refreshing} loadMore={loadMoreNodes} />
   }
@@ -114,9 +109,9 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     : <WorkspaceRefreshAction busy={refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
-      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !reports && !policy && !accounts },
+      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !restrictions && !policy && !accounts },
       { href: '#accounts', label: t.accounts, icon: 'user', current: accounts },
-      { href: '#reports', label: t.reports, icon: 'report', current: reports },
+      { href: '#restrictions', label: t.restrictions, icon: 'shield', current: restrictions },
       { href: '#policy', label: t.policy, icon: 'policy', current: policy },
       { href: '#community', label: t.community, icon: 'globe', current: community },
     ]} action={refreshAction} />

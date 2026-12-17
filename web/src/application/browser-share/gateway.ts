@@ -1,5 +1,4 @@
 import { BuiltinNetwork } from '../network/builtin'
-import type { ShareReport } from '../network/report'
 import {
   CatalogClient,
   type CatalogScanProgressListener,
@@ -93,7 +92,6 @@ export class BrowseNavigationError extends Error {
 export class JoinedBrowserShare {
   readonly descriptor: ShareDescriptor
   readonly recoveryIdentity: string
-  readonly report: ShareReport | undefined
   #selection = new SelectionPolicy(true)
 
   get selection(): SelectionPolicy { return this.#selection }
@@ -117,11 +115,9 @@ export class JoinedBrowserShare {
     readonly supervisor: ReceiverReconnectSupervisor
     readonly catalog: CatalogClient
     readonly recoveryIdentity: string
-    readonly report?: ShareReport
   }) {
     this.descriptor = options.descriptor
     this.recoveryIdentity = options.recoveryIdentity
-    this.report = options.report
     this.#supervisor = options.supervisor
     this.#catalog = options.catalog
   }
@@ -282,11 +278,6 @@ export class JoinedBrowserShare {
   async #close(): Promise<void> {
     const failures: unknown[] = []
     try {
-      this.report?.close()
-    } catch (error) {
-      failures.push(error)
-    }
-    try {
       this.#catalog.close()
     } catch (error) {
       failures.push(error)
@@ -297,16 +288,6 @@ export class JoinedBrowserShare {
     }
     if (failures.length > 0) throw new AggregateError(failures, 'Closing the joined share failed')
   }
-}
-
-export interface BrowserJoinOptions extends InitialJoinOptions {
-  /**
-   * Called once relay resolution produces a per-share report tracker.
-   * Returning true transfers failure-path cleanup ownership to the caller
-   * unless the join signal is aborted; successful joins transfer ownership
-   * to the returned JoinedBrowserShare.
-   */
-  readonly onReport?: (report: ShareReport) => boolean
 }
 
 export interface BrowserReceiverGatewayOptions {
@@ -360,11 +341,9 @@ export class BrowserReceiverGateway {
     this.#onContentLaneDetached = options.onContentLaneDetached
   }
 
-  async join(input: string, pageUrl: string, signal?: AbortSignal, recovery: BrowserJoinOptions = {}): Promise<JoinedBrowserShare> {
+  async join(input: string, pageUrl: string, signal?: AbortSignal, recovery: InitialJoinOptions = {}): Promise<JoinedBrowserShare> {
     signal?.throwIfAborted()
     let capability: Suite02CapabilityLink | undefined
-    let report: ShareReport | undefined
-    let reportAdopted = false
     let relay: RelayReceiverConnection | undefined
     let session: ReceiverSessionRuntime | undefined
     let catalog: CatalogClient | undefined
@@ -374,13 +353,10 @@ export class BrowserReceiverGateway {
     try {
       capability = await capabilityFromInput(input, pageUrl)
       signal?.throwIfAborted()
-      const { onReport, ...initialJoinOptions } = recovery
-      const resolved = this.#resolveRelays(capability, onReport)
-      report = resolved.report
-      reportAdopted = resolved.reportAdopted
+      const relayBases = this.#resolveRelays(capability)
       const initial = await joinBrowserRelays({
-        ...initialJoinOptions,
-        relayBases: resolved.relayBases,
+        ...recovery,
+        relayBases,
         capability,
         signal: signal ?? new AbortController().signal,
         decodeRootPreload: decodePreloadedRootPage,
@@ -439,11 +415,9 @@ export class BrowserReceiverGateway {
         supervisor,
         catalog,
         recoveryIdentity,
-        ...(report === undefined ? {} : { report }),
       })
     } catch (error) {
       await cleanupFailedJoin({
-        report: !reportAdopted || signal?.aborted ? report : undefined,
         catalog,
         store,
         supervisor,
@@ -457,20 +431,8 @@ export class BrowserReceiverGateway {
     }
   }
 
-  #resolveRelays(
-    capability: Suite02CapabilityLink,
-    onReport?: BrowserJoinOptions['onReport'],
-  ): {
-    readonly relayBases: RelayCandidateSource
-    readonly report: ShareReport | undefined
-    readonly reportAdopted: boolean
-  } {
-    if (this.#relayBases !== undefined) {
-      return { relayBases: this.#relayBases, report: undefined, reportAdopted: false }
-    }
-    const resolved = this.#network.resolve(capability)
-    const reportAdopted = resolved.report !== undefined && onReport?.(resolved.report) === true
-    return { relayBases: resolved.candidates, report: resolved.report, reportAdopted }
+  #resolveRelays(capability: Suite02CapabilityLink): RelayCandidateSource {
+    return this.#relayBases ?? this.#network.resolve(capability)
   }
 }
 
@@ -485,7 +447,6 @@ function freezeBrowsePage(directory: BrowseDirectory, page: CatalogPage): Browse
 }
 
 async function cleanupFailedJoin(resources: {
-  readonly report: ShareReport | undefined
   readonly catalog: CatalogClient | undefined
   readonly store: CatalogPageStore | undefined
   readonly supervisor: ReceiverReconnectSupervisor | undefined
@@ -493,11 +454,6 @@ async function cleanupFailedJoin(resources: {
   readonly relay: RelayReceiverConnection | undefined
   readonly sessionFactory: BrowserSessionFactory | undefined
 }): Promise<void> {
-  try {
-    resources.report?.close()
-  } catch {
-    // The join failure remains the actionable cause; cleanup continues below.
-  }
   try {
     (resources.catalog ?? resources.store)?.close()
   } catch {

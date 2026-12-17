@@ -123,25 +123,6 @@ impl Store for Memory {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect())
     }
-    fn reports_after(&self, after: Option<ReportPosition>, limit: usize) -> Result<Vec<Report>> {
-        let after = after.map(|position| (position.created_at, key("report", &position.id)));
-        let mut reports = self
-            .scan("report/", None)?
-            .into_iter()
-            .map(|(key, value)| Ok((key, serde_json::from_str::<Report>(&value)?)))
-            .collect::<Result<Vec<_>>>()?;
-        reports.sort_by(|(key_a, a), (key_b, b)| (b.created_at, key_b).cmp(&(a.created_at, key_a)));
-        Ok(reports
-            .into_iter()
-            .filter(|(key, report)| {
-                after
-                    .as_ref()
-                    .is_none_or(|(time, id)| (report.created_at, key) < (*time, id))
-            })
-            .take(limit)
-            .map(|(_, report)| report)
-            .collect())
-    }
 }
 struct Clock {
     now: u64,

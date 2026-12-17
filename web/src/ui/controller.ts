@@ -30,7 +30,6 @@ import { ShareJoinCoordinator } from './controller/join-coordinator'
 import { BrowserNavigationCoordinator } from './controller/navigation'
 import { JoinedShareObservation } from './controller/joined-observation'
 import { ReceiverProjections } from './controller/projections'
-import { ShareReportScope } from './controller/share-report'
 import {
   initialReceiverSnapshot,
   receiverProgressSnapshot,
@@ -63,7 +62,6 @@ export class ReceiverController {
   readonly #previews: PreviewController
   readonly #browse: BrowserNavigationCoordinator
   readonly #joinedObservation: JoinedShareObservation
-  readonly #shareReport: ShareReportScope
   readonly #joins: ShareJoinCoordinator
   readonly #unsubscribeReceive: () => void
   readonly #unsubscribePreferences: (() => void) | undefined
@@ -109,9 +107,6 @@ export class ReceiverController {
       onCatalogScanProgress: (joined, progress) => this.#browse.catalogScanProgress(joined, progress),
       onProtocolGeneration: joined => this.#beginSelectionProjection(joined),
     })
-    this.#shareReport = new ShareReportScope(() => {
-      if (!this.#disposed) this.#publish(this.#snapshot)
-    })
     this.#snapshot = this.#applyReceiveSnapshot(initialReceiverSnapshot())
     this.presentation = new ReceiverProjections(
       this.#snapshot,
@@ -152,7 +147,6 @@ export class ReceiverController {
       browse: this.#browse,
       draftScope: this.#draftScope,
       joinedObservation: this.#joinedObservation,
-      shareReport: this.#shareReport,
       previews: this.#previews,
       cancelPendingReplacement: () => this.#operationTransitions.cancelPendingReplacement(),
       currentJoinedShare: () => this.#joined,
@@ -472,7 +466,6 @@ export class ReceiverController {
     this.#operationTransitions.cancelPendingReplacement()
     this.#browse.cancel(new DOMException('Receiver disposed', 'AbortError'))
     this.#joinedObservation.close()
-    this.#shareReport.close()
     this.#unsubscribeReceive()
     this.#unsubscribePreferences?.()
     await Promise.allSettled([
@@ -591,7 +584,6 @@ export class ReceiverController {
     )
     this.#snapshot = Object.freeze({
       ...snapshot,
-      reportUrl: this.#shareReport.url,
       activeReceiveOperationId: this.#receive.getSnapshot().activeTaskId,
       startAdmission,
     })

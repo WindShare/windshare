@@ -261,7 +261,6 @@ impl DiscoveryFailure {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Fault {
     Invalid,
-    ReportNotFound,
     NodeNotFound,
     AccountNotFound,
     InvalidNickname,

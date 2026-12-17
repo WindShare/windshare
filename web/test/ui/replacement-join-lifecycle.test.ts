@@ -680,7 +680,6 @@ describe('ReceiverController joining stage session identity and recovery', () =>
       connection: { kind: 'idle' },
       share: null,
       error: null,
-      reportUrl: null,
     })
     expect(controller.presentation.surface.getSnapshot()).toBe('enter-another')
 

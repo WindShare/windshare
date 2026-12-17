@@ -2,7 +2,6 @@ const paths = {
   access: 'M4 4h16v12H4zM8 20h8m-4-4v4',
   network: 'M9 3h6v5H9zM3 16h6v5H3zm12 0h6v5h-6zM12 8v4m-6 4v-4h12v4',
   server: 'M4 4h16v6H4zM4 14h16v6H4zM7 7h.1M7 17h.1',
-  report: 'M5 21V4c5-3 9 3 15 0v10c-6 3-10-3-15 0',
   policy: 'M4 6h8m4 0h4M4 12h2m4 0h10M4 18h10m4 0h2M12 3v6m-6 0v6m8 0v6',
   key: 'M14 3a6 6 0 0 0-5.7 8L2.5 17v4h4v-3h3v-2l2.4-2.4A6 6 0 1 0 14 3Zm2 4h.01',
   shield: 'm12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Zm-4 9 3 3 5-6',

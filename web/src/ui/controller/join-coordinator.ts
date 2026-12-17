@@ -25,7 +25,6 @@ import type { ReceiverControllerOptions } from './contracts'
 import { joinFailure } from './failures'
 import type { JoinedShareObservation } from './joined-observation'
 import type { BrowserNavigationCoordinator } from './navigation'
-import type { ShareReportScope } from './share-report'
 
 export interface ShareJoinCoordinatorOptions {
   readonly gateway: BrowserReceiverGateway
@@ -34,7 +33,6 @@ export interface ShareJoinCoordinatorOptions {
   readonly browse: BrowserNavigationCoordinator
   readonly draftScope: SelectionDraftScope
   readonly joinedObservation: JoinedShareObservation
-  readonly shareReport: ShareReportScope
   readonly previews: PreviewController
   readonly cancelPendingReplacement: () => void
   readonly currentJoinedShare: () => JoinedBrowserShare | undefined
@@ -117,17 +115,13 @@ export class ShareJoinCoordinator {
     this.#options.browse.cancel(reason)
     const previous = this.#options.currentJoinedShare()
     if (previous !== undefined && this.#suspendedBrowse?.joined === previous) {
-      this.#options.shareReport.clearPending()
       if (this.#restoreSuspendedShare(previous, null)) return
     }
     this.#suspendedBrowse = undefined
     if (this.#options.snapshot().share === null && previous !== undefined) {
       this.#options.setJoinedShare(undefined)
       this.#options.joinedObservation.close()
-      this.#options.shareReport.clear()
       previous.close().catch(() => undefined)
-    } else {
-      this.#options.shareReport.clearPending()
     }
     this.#options.browse.clearCatalog()
     this.#options.draftScope.reset()
@@ -151,7 +145,6 @@ export class ShareJoinCoordinator {
       this.#options.joinedObservation.close()
       previous.close().catch(() => undefined)
     }
-    this.#options.shareReport.clear()
     this.#options.browse.clearCatalog()
     this.#options.draftScope.reset()
     this.#options.receive.observeConnection(null)
@@ -180,7 +173,6 @@ export class ShareJoinCoordinator {
       this.#joinNavigation?.abort(new DOMException('A newer join replaced this one', 'AbortError'))
       this.#options.browse.cancel(new DOMException('A newer join replaced this one', 'AbortError'))
       this.#options.cancelPendingReplacement()
-      this.#options.shareReport.clearPending()
       navigation = new AbortController()
       this.#joinNavigation = navigation
       previous = this.#options.currentJoinedShare()
@@ -212,7 +204,6 @@ export class ShareJoinCoordinator {
       const joined = await lease.handoff(ownedInput =>
         this.#options.gateway.join(ownedInput, pageUrl, activeNavigation.signal, {
           control: recovery,
-          onReport: report => this.#joinReplacementIsCurrent(activeNavigation) && this.#options.shareReport.adoptPending(report),
           onState: join => {
             if (!this.#joinReplacementIsCurrent(activeNavigation)) return
             this.#options.publish({ ...this.#options.snapshot(), connection: { kind: 'idle', join } })
@@ -225,7 +216,6 @@ export class ShareJoinCoordinator {
       }
       this.#options.setJoinedShare(joined)
       this.#suspendedBrowse = undefined
-      this.#options.shareReport.commit(joined.report)
       this.#options.draftScope.reset()
       this.#joinRecovery = undefined
       joinedReplacementInstalled = true

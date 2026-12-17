@@ -142,7 +142,6 @@ export interface ReceiverSnapshot {
   readonly connection: ReceiverConnection
   readonly joinSessionId: number
   readonly share: ShareIdentity | null
-  readonly reportUrl: string | null
   readonly browse: BrowseState
   readonly draft: SelectionDraft
   readonly startAdmission: StartAdmission

@@ -21,7 +21,7 @@ export const CONSOLE_APPLICATIONS = {
   },
   network: {
     crate: 'crates/network-authority',
-    pages: { '/': 'index.html', '/console': 'index.html', '/report': 'report.html', '/device': 'device.html' },
+    pages: { '/': 'index.html', '/console': 'index.html', '/device': 'device.html' },
     port: NETWORK_DEV_PORT,
     proxy: () => ({ '/v1/': { target: process.env.AUTHORITY_BACKEND || 'http://127.0.0.1:8787', changeOrigin: false } }),
   },

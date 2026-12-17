@@ -10,7 +10,6 @@ import { useCopy } from './preferences/use-preferences'
 import { ReceiverBrowsing } from './receiver-presentation/ReceiverBrowsing'
 import { ReceiverHeading } from './receiver-presentation/ReceiverHeading'
 import { ReceiverActivity, ReceiverDownloads, ReceiverPrimarySaving } from './receiver-presentation/ReceiverTasks'
-import { ReportLink } from './receiver-presentation/ReportLink'
 import { AppShell } from './shell/AppShell'
 
 const EMPTY_DISMISSED_TASKS: ReadonlySet<string> = new Set()
@@ -120,7 +119,6 @@ export function ReceiverApp({
   return <AppShell
     className={`receiver-shell receiver-content-${kind}`}
     bodyClassName="share-workspace"
-    leadingActions={<ReportLink source={controller.presentation.report} />}
     trailingActions={<ReceiverDownloads controller={controller} open={downloadsOpen} onOpenChange={onDownloadsOpenChange} />}
   >
     {viewStage === 'joining' && <ReceiverJoiningStage controller={controller} onOpenDetails={openDetails} />}

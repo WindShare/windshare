@@ -217,7 +217,6 @@ export function initialReceiverSnapshot(): ReceiverSnapshot {
     ...EMPTY_BROWSE_SNAPSHOT,
     connection: { kind: 'idle' as const },
     joinSessionId: 0,
-    reportUrl: null,
     startAdmission: { allowed: false, reason: 'connectFirst' as const, canReleaseCurrent: false, localChoice: null },
     activeReceiveOperationId: null,
     taskDisplay: null,

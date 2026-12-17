@@ -153,7 +153,7 @@ describe('v2 browser gateway connectivity injection', () => {
     const onContentLaneDetached = vi.fn()
     const gateway = new BrowserReceiverGateway({
       network: {
-        resolve: capability => ({ candidates: resolveLinkRelays(capability), report: undefined }),
+        resolve: capability => resolveLinkRelays(capability),
         icePool: defaultICEEndpointPool,
       },
       offersFactory,
@@ -194,7 +194,7 @@ describe('v2 browser gateway connectivity injection', () => {
     const createCatalogStore = vi.fn(() => customStore)
     const gateway = new BrowserReceiverGateway({
       network: {
-        resolve: capability => ({ candidates: resolveLinkRelays(capability), report: undefined }),
+        resolve: capability => resolveLinkRelays(capability),
         icePool: defaultICEEndpointPool,
       },
       createCatalogStore,
