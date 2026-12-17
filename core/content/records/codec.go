@@ -2,6 +2,7 @@ package records
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -121,6 +122,13 @@ func encodeBlock(record BlockRecord) ([]byte, error) {
 }
 
 func decodeBlock(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
+	if data, ok := expectedBlockData(plaintext, expected, index); ok {
+		return NewBlockRecord(expected, index, data)
+	}
+	return decodeBlockFields(plaintext, expected, index)
+}
+
+func decodeBlockFields(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
 	fields, err := decodeMap(plaintext, 6)
 	if err != nil {
 		return BlockRecord{}, err
@@ -153,6 +161,63 @@ func decodeBlock(plaintext []byte, expected content.FileRevisionDescriptor, inde
 		return BlockRecord{}, ErrInvalidRecord
 	}
 	return NewBlockRecord(expected, index, data)
+}
+
+// expectedBlockData accepts only the exact bytes encodeBlock produces for the
+// expected identity, index and length, so it never widens what decodeBlock
+// admits. The deterministic encoding is the identity fields followed by the
+// payload as the last map value. Matching that prefix avoids decoding the
+// payload twice and re-encoding it to prove canonical form. Anything else,
+// including every rejection, takes the general path and keeps its error.
+func expectedBlockData(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) ([]byte, bool) {
+	length, err := expected.Geometry().BlockPlainLength(index)
+	if err != nil || length == 0 || uint64(len(plaintext)) <= uint64(length) {
+		return nil, false
+	}
+	prefix, err := blockPrefix(expected, index, uint64(length))
+	if err != nil || uint64(len(plaintext)) != uint64(len(prefix))+uint64(length) ||
+		!bytes.Equal(plaintext[:len(prefix)], prefix) {
+		return nil, false
+	}
+	return plaintext[len(prefix):], true
+}
+
+// blockPrefix is the deterministic encoding of a block record up to its
+// payload bytes: the six-pair map head, keys 0 through 4 with their values,
+// key 5 and the payload's byte-string head. Deterministic CBOR orders the
+// single-byte integer keys numerically, so the payload is always last.
+func blockPrefix(descriptor content.FileRevisionDescriptor, index, length uint64) ([]byte, error) {
+	identity, err := recordEncMode.Marshal(map[uint64]any{
+		0: uint64(SchemaVersion),
+		1: descriptor.ShareInstance().Bytes(),
+		2: descriptor.FileID().Bytes(),
+		3: descriptor.FileRevision().Bytes(),
+		4: index,
+	})
+	const fivePairMap, sixPairMap, payloadKey = 0xa5, 0xa6, 0x05
+	if err != nil || len(identity) == 0 || identity[0] != fivePairMap {
+		return nil, ErrInvalidRecord
+	}
+	identity[0] = sixPairMap
+	return appendByteStringHead(append(identity, payloadKey), length), nil
+}
+
+// appendByteStringHead appends the shortest CBOR major type 2 head, which
+// deterministic encoding requires.
+func appendByteStringHead(out []byte, length uint64) []byte {
+	const byteString = 0x40
+	switch {
+	case length < 24:
+		return append(out, byteString|byte(length))
+	case length <= math.MaxUint8:
+		return append(out, byteString|24, byte(length))
+	case length <= math.MaxUint16:
+		return binary.BigEndian.AppendUint16(append(out, byteString|25), uint16(length))
+	case length <= math.MaxUint32:
+		return binary.BigEndian.AppendUint32(append(out, byteString|26), uint32(length))
+	default:
+		return binary.BigEndian.AppendUint64(append(out, byteString|27), length)
+	}
 }
 
 func decodeMap(plaintext []byte, expectedFields int) (map[uint64]cbor.RawMessage, error) {
