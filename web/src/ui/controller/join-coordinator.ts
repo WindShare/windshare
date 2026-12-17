@@ -182,6 +182,7 @@ export class ShareJoinCoordinator {
         // join sees share === null and inherits this suspended state instead of overwriting it.
         this.#suspendedBrowse = Object.freeze({
           joined: previous,
+          publicShareId: currentSnapshot.publicShareId,
           share: currentSnapshot.share,
           draftMode: currentSnapshot.draft.mode,
         })
@@ -204,9 +205,9 @@ export class ShareJoinCoordinator {
       const joined = await lease.handoff(ownedInput =>
         this.#options.gateway.join(ownedInput, pageUrl, activeNavigation.signal, {
           control: recovery,
-          onState: join => {
+          onState: (join, publicShareId) => {
             if (!this.#joinReplacementIsCurrent(activeNavigation)) return
-            this.#options.publish({ ...this.#options.snapshot(), connection: { kind: 'idle', join } })
+            this.#options.publish({ ...this.#options.snapshot(), publicShareId, connection: { kind: 'idle', join } })
           },
         }))
       candidate = joined
@@ -301,6 +302,7 @@ export class ShareJoinCoordinator {
     const draft = projectDraft(suspended.draftMode, directory, previous.selection, suspended.share)
     this.#options.setSnapshot(Object.freeze({
       ...this.#options.snapshot(),
+      publicShareId: suspended.publicShareId,
       share: suspended.share,
       draft,
       idleReason: null,

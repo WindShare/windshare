@@ -98,6 +98,7 @@ describe('root-authorized network directory', () => {
       },
     })
     directories.push(directory)
+    directory.startUpdates()
     await entered
     const target = directory.refresh(['jp1'])
     release(new Response(envelope('removed')))
@@ -220,9 +221,11 @@ describe('root-authorized network directory', () => {
     })).toThrow('Too many network mirrors')
 
     const requests: string[] = []
+    const cache = new MemoryDirectoryCache()
+    const load = vi.spyOn(cache, 'load')
     const network = new BuiltinNetwork(undefined, {
       directory: {
-        cache: new MemoryDirectoryCache(),
+        cache,
         origin: 'https://self-hosted.example',
         fetch: async input => {
           requests.push(String(input))
@@ -234,6 +237,7 @@ describe('root-authorized network directory', () => {
       const key = await encodeSuite02CapabilityKey(new Uint8Array(16), new Uint8Array(16))
       const selfHosted = network.resolve({ ...key, relays: ['https://self-hosted.example'], nodeAliases: [] })
       expect(await selfHosted.all()).toEqual(['https://self-hosted.example'])
+      expect(load).not.toHaveBeenCalled()
       expect(requests).toEqual([])
       const candidates = network.resolve({ ...key, relays: [], nodeAliases: ['missing-node'] })
       await expect(candidates.all()).rejects.toThrow()

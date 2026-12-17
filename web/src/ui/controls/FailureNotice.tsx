@@ -1,9 +1,11 @@
+import type { ReactNode } from 'react'
 import { receiverCopy } from '../locales/receiver'
 import { usePreferences } from '../preferences/use-preferences'
 import type { ReceiverFailure } from '../model'
 import { presentSaveUnavailable } from '../saving'
 
-export function FailureNotice({ failure, context }: {
+export function FailureNotice({ failure, context, children }: {
+  readonly children?: ReactNode
   readonly failure: ReceiverFailure
   readonly context: 'open' | 'action' | 'directory' | 'preview' | 'frame'
 }) {
@@ -25,5 +27,5 @@ export function FailureNotice({ failure, context }: {
   }
   const message = t[typeof failure === 'string' ? context : failure.kind]
   const detail = typeof failure === 'string' ? failure : failure.detail
-  return <div><p>{message}</p><details><summary>{t.technical}</summary>{detail}</details></div>
+  return <div><p>{message}</p><details><summary>{t.technical}</summary>{detail}{children}</details></div>
 }

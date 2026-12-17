@@ -182,7 +182,7 @@ export const zhCN = {
   shareId: '分享 ID',
   accountId: '账号 ID',
   lookupAccount: '查询账号',
-  lookupShare: '查询分享',
+  checkRestriction: '查询限制',
   networkPolicy: '网络策略',
   registeredAccounts: '已注册账号',
   milestone: (count: number) => `已达到 ${number.format(count)} 个注册账号里程碑，请检查节点容量。`,

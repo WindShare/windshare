@@ -181,7 +181,7 @@ export const en = {
   shareId: 'Share ID',
   accountId: 'Account ID',
   lookupAccount: 'Look up account',
-  lookupShare: 'Look up share',
+  checkRestriction: 'Check restriction',
   networkPolicy: 'Network policy',
   registeredAccounts: 'Registered accounts',
   milestone: (count: number) => `Reached ${number.format(count)} registered accounts. Review node capacity.`,

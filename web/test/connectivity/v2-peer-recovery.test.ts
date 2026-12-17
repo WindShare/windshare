@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { PeerSlotPool } from '../../src/session/peer-slots/slots'
 import { PeerAttemptBudget } from '../../src/connectivity/peer-set/budget'
 import { PeerSet } from '../../src/connectivity/peer-set/peer-set'
+import { defaultICEEndpointPool } from '../../src/connectivity/ice-policy/defaults'
+import { ICE_PREPARATION_BUDGET_MS } from '../../src/connectivity/peer-set/profile-planner'
 
 import type { PeerRecoveryTraceEvent } from '../../src/connectivity/diagnostics'
 import { LANE_REJECT } from '../../src/session/lane-codec'
@@ -87,6 +89,53 @@ describe('demand-driven peer set', () => {
     expect(attempts.contexts).toHaveLength(1)
     expect(supervisor.state.kind).toBe('quiescent')
     content.close()
+    await supervisor.close()
+  })
+
+  it('shares pending ICE preparation with content and charges only the resulting attempt', async () => {
+    let finish!: () => void
+    const ready = new Promise<void>(resolve => { finish = resolve })
+    const { supervisor, attempts, events } = fixture([admitted()], {
+      endpoints: { prepare: () => ready, current: defaultICEEndpointPool },
+    })
+    const browse = supervisor.browse()
+    const content = supervisor.activate()
+    browse.close()
+    expect(supervisor.pending).toBe(true)
+    expect(supervisor.sessionAttemptCount).toBe(0)
+    finish()
+    await supervisor.join()
+    expect(attempts.contexts).toHaveLength(1)
+    expect(events.filter(event => event.stage === 'wave-started')).toHaveLength(1)
+    expect(supervisor.state.kind).toBe('admitted')
+    content.close()
+    await supervisor.close()
+  })
+
+  it.each(['timeout', 'failed'] as const)('keeps the first browse attempt usable after ICE preparation %s', async outcome => {
+    const { supervisor, attempts, clock, events } = fixture([admitted()], {
+      endpoints: {
+        prepare: () => outcome === 'timeout' ? new Promise<void>(() => {}) : Promise.reject(new Error('cache unavailable')),
+        current: defaultICEEndpointPool,
+      },
+    })
+    const browse = supervisor.browse()
+    if (outcome === 'timeout') await clock.advance(ICE_PREPARATION_BUDGET_MS)
+    await supervisor.join()
+    expect(events).toContainEqual(expect.objectContaining({ stage: 'ice-preparation', outcome }))
+    expect(attempts.contexts[0]?.iceProfile?.urls.length).toBeGreaterThan(0)
+    browse.close()
+    await supervisor.close()
+  })
+
+  it('cancels a pending ICE wait without spending an attempt or waiting for the cache', async () => {
+    const { supervisor, attempts } = fixture([], {
+      endpoints: { prepare: () => new Promise<void>(() => {}), current: defaultICEEndpointPool },
+    })
+    supervisor.browse().close()
+    await supervisor.join()
+    expect(attempts.contexts).toHaveLength(0)
+    expect(supervisor.state.kind).toBe('idle')
     await supervisor.close()
   })
 

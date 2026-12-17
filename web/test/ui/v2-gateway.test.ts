@@ -111,6 +111,12 @@ vi.mock('../../src/receiver/supervisor', () => ({
 }))
 
 import { encodeBase64Url } from '../../src/crypto/bytes'
+import release from '../../../deploy/network/release.json'
+import { BuiltinNetwork } from '../../src/application/network/builtin'
+import { MemoryDirectoryCache } from '../../src/network/directory-cache'
+import { verifyDirectory } from '../../src/network/contracts/node-directory'
+import { ICE_PREPARATION_BUDGET_MS, PeerProfilePlanner } from '../../src/connectivity/peer-set/profile-planner'
+import type { PeerRecoveryDependencies } from '../../src/connectivity/peer-set/contract'
 import { defaultICEEndpointPool } from '../../src/connectivity/ice-policy/defaults'
 import { resolveLinkRelays } from '../../src/application/network/resolve'
 import { MemoryCatalogPageStore, type CommittedDirectory } from '../../src/catalog/page-store'
@@ -154,7 +160,7 @@ describe('v2 browser gateway connectivity injection', () => {
     const gateway = new BrowserReceiverGateway({
       network: {
         resolve: capability => resolveLinkRelays(capability),
-        icePool: defaultICEEndpointPool,
+        iceEndpoints: defaultICEEndpointPool,
       },
       offersFactory,
       nativePeerUsable,
@@ -166,12 +172,16 @@ describe('v2 browser gateway connectivity injection', () => {
       onContentLaneDetached,
     })
 
+    const onState = vi.fn()
     const joined = await gateway.join(
       'https://receiver.test/s/share#key',
       'https://receiver.test/s/share',
+      undefined,
+      { onState },
     )
     const options = captured.supervisorOptions.at(-1)
 
+    expect(onState).toHaveBeenCalledWith({ kind: 'connecting', mode: 'initial' }, 'share')
     expect(options?.offersFactory).toBe(offersFactory)
     expect(options?.nativePeerUsable).toBe(nativePeerUsable)
     expect(options?.connectivityTrace).toBe(connectivityTrace)
@@ -189,13 +199,52 @@ describe('v2 browser gateway connectivity injection', () => {
     await joined.close()
   })
 
+  it('overlaps local ICE verification with a URL-only relay join and selects signed STUN without waiting for mirrors', async () => {
+    const seed = await verifyDirectory(JSON.stringify(release.snapshot), release.network, release.roots)
+    const cache = new MemoryDirectoryCache()
+    let releaseCache!: () => void
+    const pending = new Promise<void>(resolve => { releaseCache = resolve })
+    const load = vi.spyOn(cache, 'load').mockImplementation(async () => { await pending; return undefined })
+    const fetch = vi.fn<typeof globalThis.fetch>((_, init) => new Promise((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+    }))
+    const network = new BuiltinNetwork(undefined, { directory: { cache, fetch, now: () => seed.notBefore } })
+    const gateway = new BrowserReceiverGateway({ network })
+    try {
+      const joined = await gateway.join('https://receiver.test/s/share#key', 'https://receiver.test/s/share')
+      expect(load).toHaveBeenCalledOnce()
+      expect(fetch).not.toHaveBeenCalled()
+      const peer = captured.supervisorOptions.at(-1)?.peerRecovery as PeerRecoveryDependencies
+      const planner = new PeerProfilePlanner(peer.endpoints)
+      releaseCache()
+      // Use a deterministic clock so slow CI cannot turn the local verification into a timeout.
+      const clock = { now: () => 0, sleep: () => new Promise<void>(() => {}) }
+      const prepared = await planner.prepare(clock, new AbortController().signal, ICE_PREPARATION_BUDGET_MS)
+      expect(prepared).toBe('ready')
+      const signed = seed.nodes.flatMap(node => node.stun)
+      expect(signed).toContain(planner.select(1, 1, 0).urls[0])
+      expect(fetch).toHaveBeenCalledOnce()
+      await joined.close()
+    } finally { network.close() }
+  })
+
+  it('skips built-in ICE preparation for relay-only and caller-supplied endpoints', async () => {
+    const network = { resolve: resolveLinkRelays, iceEndpoints: vi.fn(defaultICEEndpointPool) }
+    for (const options of [{ policy: 'relay-only' as const }, { peerRecovery: { endpoints: defaultICEEndpointPool() } }]) {
+      const gateway = new BrowserReceiverGateway({ network, ...options })
+      const joined = await gateway.join('https://receiver.test/s/share#key', 'https://receiver.test/s/share')
+      await joined.close()
+    }
+    expect(network.iceEndpoints).not.toHaveBeenCalled()
+  })
+
   it('uses an injected catalog store factory for initial root preload and CatalogClient ownership', async () => {
     const customStore = new MemoryCatalogPageStore()
     const createCatalogStore = vi.fn(() => customStore)
     const gateway = new BrowserReceiverGateway({
       network: {
         resolve: capability => resolveLinkRelays(capability),
-        icePool: defaultICEEndpointPool,
+        iceEndpoints: defaultICEEndpointPool,
       },
       createCatalogStore,
     })

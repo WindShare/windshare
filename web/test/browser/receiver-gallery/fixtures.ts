@@ -210,6 +210,7 @@ export async function gallerySnapshot(scenario: Scenario): Promise<GallerySnapsh
       ? { kind: 'reconnecting', activity: { kind: 'connecting' } }
       : { kind: 'connected' },
     joinSessionId: 0,
+    publicShareId: encodeBase64Url(new Uint8Array(12).fill(1)),
     phase: 'browsing',
     idleReason: null,
     replacementStatus: null,

@@ -44,8 +44,8 @@ function browse(snapshot: ReceiverSnapshot) {
   })
 }
 function connection(snapshot: ReceiverSnapshot) {
-  const { phase, replacementStatus, error, connection, joinSessionId, pathActivity } = snapshot
-  return Object.freeze({ phase, replacementStatus, error, connection, joinSessionId, pathActivity })
+  const { phase, replacementStatus, error, connection, joinSessionId, publicShareId, pathActivity } = snapshot
+  return Object.freeze({ phase, replacementStatus, error, connection, joinSessionId, publicShareId, pathActivity })
 }
 function task(snapshot: ReceiverSnapshot) {
   const { output, progress, taskDisplay, connection, share, retained, activeReceiveOperationId, startAdmission, draft } = snapshot

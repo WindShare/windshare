@@ -1,7 +1,7 @@
 import release from '../../../../deploy/network/release.json'
 import { NetworkDirectory, type DirectoryObservation, type NetworkDirectoryOptions } from '../../network/directory'
-import { directoryICEEndpointPool } from '../../connectivity/ice-policy/defaults'
-import type { ICEEndpointPool } from '../../connectivity/ice-policy/endpoints'
+import { defaultICEEndpointPool, directoryICEEndpointPool } from '../../connectivity/ice-policy/defaults'
+import type { ICEEndpointSource } from '../../connectivity/ice-policy/endpoints'
 import type { NetworkRoot } from '../../network/contracts/node-directory'
 import type { Suite02CapabilityLink } from '../../crypto/suite02-link'
 import { resolveLinkRelays } from './resolve'
@@ -49,7 +49,18 @@ export class BuiltinNetwork {
     })
     return this.#directory
   }
-  icePool = (): ICEEndpointPool => directoryICEEndpointPool(this.#release.roots.length === 0 ? undefined : this.#source().snapshot)
+  iceEndpoints(): ICEEndpointSource {
+    if (this.#release.roots.length === 0) return defaultICEEndpointPool()
+    const source = this.#source()
+    return {
+      prepare: () => {
+        // Wait only for local verification. Mirrors update later attempts independently.
+        source.startUpdates()
+        return source.ready
+      },
+      current: () => directoryICEEndpointPool(source.snapshot),
+    }
+  }
   resolve(capability: Suite02CapabilityLink): RelayCandidates {
     const source = capability.nodeAliases.length > 0 ? this.#source() : undefined
     return resolveLinkRelays(capability, source)

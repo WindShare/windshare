@@ -39,10 +39,11 @@ function ReceiverJoinFailureStage({
   readonly isShareRoute: boolean
 }) {
   const source = controller.presentation.connection
-  const { error } = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
+  const { error, publicShareId } = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
   if (error === null) return null
   return <InitialJoinFailureCard
     failure={error}
+    publicShareId={publicShareId}
     onEnterAnotherLink={() => controller.dismissJoinFailure()}
     isShareRoute={isShareRoute}
   />
@@ -62,7 +63,7 @@ function ReceiverConnectionDetailsSheet({
   const snapshot = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
   const label = shareConnectionLabel(snapshot.connection, snapshot.phase, t)
   return <DetailSheet title={t.encryptionAndConnection} onClose={onClose} returnFocus={returnFocus}>
-    <ConnectionDetails status={label} path={snapshot.pathActivity} />
+    <ConnectionDetails status={label} path={snapshot.pathActivity} publicShareId={snapshot.publicShareId} />
   </DetailSheet>
 }
 

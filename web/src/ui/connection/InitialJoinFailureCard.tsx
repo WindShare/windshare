@@ -6,15 +6,18 @@ import { shellCopy } from '../locales/shell'
 import type { ReceiverFailure } from '../model'
 import { useCopy } from '../preferences/use-preferences'
 import { FocusedStatusCard } from '../shell/FocusedStage'
+import { PublicShareId } from './PublicShareId'
 import { presentInitialJoinFailure } from './initial-join-presentation'
 import './initial-join.css'
 
 export function InitialJoinFailureCard({
   failure,
+  publicShareId,
   onEnterAnotherLink,
   isShareRoute = true,
 }: {
   readonly failure: ReceiverFailure
+  readonly publicShareId: string | null
   readonly onEnterAnotherLink: () => void
   readonly isShareRoute?: boolean
 }) {
@@ -30,7 +33,11 @@ export function InitialJoinFailureCard({
     icon="alert"
     title={model.title}
     body={<div className="initial-join-failure-body">
-      <FailureNotice failure={failure} context="open" />
+      <FailureNotice failure={failure} context="open">
+        {publicShareId && <div className="failure-share-id">
+          {t.publicShareId}<PublicShareId key={publicShareId} id={publicShareId} />
+        </div>}
+      </FailureNotice>
     </div>}
     actions={model.canTryAnotherLink ? (
       <button type="button" className="primary-action" onClick={onEnterAnotherLink}>

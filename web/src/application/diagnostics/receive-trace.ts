@@ -260,6 +260,8 @@ function projectPeerRecoveryPayload(
           },
         }),
       }
+    case 'ice-preparation':
+      return { stage: 'ice_preparation', wave_ordinal: String(event.waveOrdinal), outcome: event.outcome }
     case 'wave-started':
     case 'wave-rearmed':
       return { stage: snake(event.stage), wave_ordinal: String(event.waveOrdinal), trigger: snake(event.trigger) }

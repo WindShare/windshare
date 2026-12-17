@@ -42,7 +42,7 @@ export function RestrictionsView(access: AccessProps) {
       void lookup.run(async () => setTarget({ kind: 'share', id: requireIdentity(text, 'share') }))
     }}><div className="field"><label htmlFor="target-id">{t.shareId}</label>
         <div className="account-search"><input id="target-id" name="id" required autoCapitalize="none" spellCheck={false}
-          onChange={() => setTarget(null)} /><button><Icon name="search" size={16} />{t.lookupShare}</button></div></div>
+          onChange={() => setTarget(null)} /><button><Icon name="search" size={16} />{t.checkRestriction}</button></div></div>
       <Notice feedback={lookup.feedback} />
     </ValidatedForm>
     {target && <section className="panel padded"><code>{encode(target.id)}</code>

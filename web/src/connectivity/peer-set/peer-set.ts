@@ -15,13 +15,11 @@ export class PeerSet {
   get size(): number { return this.#paths.size + this.#retiring.size }
 
   get hasPendingPath(): boolean {
-    return [...this.#paths.values()].some(path =>
-      path.state.kind === 'attempting' || path.state.kind === 'waiting-retry')
+    return [...this.#paths.values()].some(path => path.pending)
   }
 
   get hasEligiblePath(): boolean {
-    return [...this.#paths.values()].some(path =>
-      path.state.kind === 'admitted' || path.state.kind === 'attempting' || path.state.kind === 'waiting-retry')
+    return [...this.#paths.values()].some(path => path.state.kind === 'admitted' || path.pending)
   }
 
   path(identity: PeerPathIdentity): PeerRecoverySupervisor | undefined {

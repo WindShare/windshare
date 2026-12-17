@@ -11,6 +11,7 @@ export function resolveLinkRelays(capability: Suite02CapabilityLink, directory?:
     throw new Error('Network directory is unavailable')
   }
   const source = directory
+  source.startUpdates()
   const resolve = () => {
     const nodes = source.snapshot?.nodes ?? []
     return capability.nodeAliases.flatMap(alias => { const node = nodes.find(node => node.alias === alias); return node ? [node.relay] : [] })

@@ -31,13 +31,26 @@ export class PeerRecoveryWave {
     // Keep the last fresh start available for late mapping while preserving a full
     // attempt window. Tiny injected wave budgets have no delay capacity.
     const delay = Math.min(PEER_DELAYED_OPPORTUNITY_MILLISECONDS, Math.max(0,
-      this.policy.waveElapsedBudgetMilliseconds - this.opportunityMilliseconds))
+      this.policy.waveElapsedBudgetMilliseconds - PeerRecoveryWave.opportunityMilliseconds(this.policy)))
     return Math.max(0, this.startedAt + delay - now)
   }
 
-  get opportunityMilliseconds(): number {
-    return Math.min(this.policy.waveElapsedBudgetMilliseconds,
-      this.policy.negotiationBudgetMilliseconds + this.policy.admissionBudgetMilliseconds)
+  static opportunityMilliseconds(policy: PeerRecoveryPolicy): number {
+    return Math.min(policy.waveElapsedBudgetMilliseconds,
+      policy.negotiationBudgetMilliseconds + policy.admissionBudgetMilliseconds)
+  }
+
+  static sessionExhaustion(budget: PeerAttemptBudget, policy: PeerRecoveryPolicy, now: number): PeerRecoveryExhaustion | undefined {
+    const available = budget.available(now)
+    if (available.attempts === 0) return 'session-attempt-budget'
+    if (available.elapsedMilliseconds < PeerRecoveryWave.opportunityMilliseconds(policy)) return 'session-elapsed-budget'
+    return undefined
+  }
+
+  /** Optional preparation and tab admission share the slack before a full negotiation. */
+  waitBudget(now: number): number {
+    const remaining = this.remaining(now)
+    return Math.max(0, Math.min(remaining.wave, remaining.session) - PeerRecoveryWave.opportunityMilliseconds(this.policy))
   }
 
   remaining(now: number): { readonly wave: number; readonly session: number } {
@@ -53,7 +66,7 @@ export class PeerRecoveryWave {
     if (reserve) {
       if (this.budget.available(now).attempts === 0) return 'session-attempt-budget'
       if (this.attempts >= this.policy.waveMaxAttempts) return 'wave-attempt-budget'
-      if (this.remaining(now).wave < this.opportunityMilliseconds) return 'wave-elapsed-budget'
+      if (this.remaining(now).wave < PeerRecoveryWave.opportunityMilliseconds(this.policy)) return 'wave-elapsed-budget'
     }
     const remaining = this.remaining(now)
     if (remaining.session <= 0) return 'session-elapsed-budget'

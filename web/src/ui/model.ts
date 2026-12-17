@@ -141,6 +141,7 @@ export type ReceiverConnection =
 export interface ReceiverSnapshot {
   readonly connection: ReceiverConnection
   readonly joinSessionId: number
+  readonly publicShareId: string | null
   readonly share: ShareIdentity | null
   readonly browse: BrowseState
   readonly draft: SelectionDraft

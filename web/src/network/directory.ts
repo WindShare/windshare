@@ -23,8 +23,8 @@ export type DirectoryObservation = {
   readonly failure?: unknown
 } | {
   readonly operationId: string
-  readonly transition: 'storage_fallback'
-  readonly failure: DOMException
+  readonly transition: 'storage_fallback' | 'initialization_failed'
+  readonly failure: unknown
 }
 export interface DirectoryRefreshOptions {
   readonly explicit?: boolean
@@ -74,6 +74,7 @@ export class NetworkDirectory {
   #failures = 0
   #networkGeneration = 0
   #refreshSequence = 0
+  #updatesStarted = false
 
   constructor(options: NetworkDirectoryOptions) {
     if (options.mirrors.length + (options.fallbackMirrors?.length ?? 0) > MAXIMUM_MIRRORS) {
@@ -84,8 +85,16 @@ export class NetworkDirectory {
     this.#monotonicNow = options.monotonicNow ?? (() => performance.now())
     this.#initialized = this.#initialize()
     this.ready = this.#initialized.then(() => undefined)
-    globalThis.addEventListener?.('online', this.#networkAvailable)
-    this.ready.then(() => this.refresh()).catch(() => undefined)
+    // Local verification is speculative for ICE. Alias resolution still needs the original failure.
+    void this.ready.catch((failure: unknown) => {
+      this.#observe({ operationId: 'directory-initialize', transition: 'initialization_failed', failure })
+    })
+  }
+
+  /** A local snapshot can be prepared before a link needs live directory traffic. */
+  startUpdates(): void {
+    if (this.#updatesStarted || this.#lifetime.signal.aborted) return
+    void this.refresh().catch(() => undefined)
   }
 
   get snapshot(): NetworkSnapshot | undefined { return usableDirectory(this.#snapshot, this.#now()) ? this.#snapshot : undefined }
@@ -117,14 +126,18 @@ export class NetworkDirectory {
         }
       }
     } finally {
-      // Consumers keep confirmed membership for an entire connection. Publish
-      // once the release seed has been checked against the durable snapshot.
+      // Publish only after checking the release seed against durable rollback history.
       if (snapshot) this.#publishSnapshot(snapshot)
     }
     return cache
   }
 
   async refresh(aliases: readonly string[] = [], options: DirectoryRefreshOptions = {}): Promise<void> {
+    this.#lifetime.signal.throwIfAborted()
+    if (!this.#updatesStarted) {
+      this.#updatesStarted = true
+      globalThis.addEventListener?.('online', this.#networkAvailable)
+    }
     const cache = await this.#initialized
     this.#lifetime.signal.throwIfAborted()
     if (!this.#pending && !options.explicit && this.#failures > 0 && this.#monotonicNow() < this.#retryAt) {

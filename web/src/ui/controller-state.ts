@@ -12,11 +12,13 @@ import type { BrowseRow, ReceiverIdleReason, ReceiverSnapshot, SelectionDraft, S
 
 export interface SuspendedShareBrowse {
   readonly joined: JoinedBrowserShare
+  readonly publicShareId: string | null
   readonly share: ShareIdentity
   readonly draftMode: SelectionDraft['mode']
 }
 
 const EMPTY_BROWSE_SNAPSHOT = Object.freeze({
+  publicShareId: null,
   share: null,
   browse: Object.freeze({ kind: 'idle' as const, error: null }),
   draft: EMPTY_SELECTION_DRAFT,

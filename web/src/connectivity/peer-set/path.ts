@@ -118,6 +118,10 @@ export class PeerRecoverySupervisor {
     return this.#state
   }
 
+  get pending(): boolean {
+    return this.#state.kind === 'preparing-ice' || this.#state.kind === 'attempting' || this.#state.kind === 'waiting-retry'
+  }
+
   #setState(state: PeerRecoveryState): void {
     this.#state = Object.freeze(state)
     try { this.#observeState?.(this.#state) } catch { /* Presentation cannot own recovery. */ }
@@ -142,7 +146,7 @@ export class PeerRecoverySupervisor {
       this.#scheduleWave('activation', shouldRearm)
     } else if (
       wasInactive && this.#task !== undefined &&
-      (this.#state.kind === 'attempting' || this.#state.kind === 'waiting-retry') &&
+      this.pending &&
       this.#waveController?.signal.aborted
     ) {
       // A new click arriving while the last-click cancellation joins owns the next wave.
@@ -272,7 +276,7 @@ export class PeerRecoverySupervisor {
       return
     }
     if (this.#browseCount > 0) return
-    if (this.#state.kind === 'attempting' || this.#state.kind === 'waiting-retry') {
+    if (this.pending) {
       this.#cancelWave('last-activation')
       return
     }
@@ -289,7 +293,7 @@ export class PeerRecoverySupervisor {
       this.#pendingWave ??= Object.freeze({ trigger, rearmed })
       return
     }
-    const sessionExhaustion = this.#sessionExhaustion()
+    const sessionExhaustion = WaveBudget.sessionExhaustion(this.#budget, this.#policy, this.#activity.now())
     if (sessionExhaustion !== undefined) {
       this.#exhaust(sessionExhaustion)
       return
@@ -324,8 +328,15 @@ export class PeerRecoverySupervisor {
       this.#trace.emit(() => Object.freeze({ stage: 'wave-rearmed', waveOrdinal: wave.ordinal, trigger }))
     }
 
+    const { signal } = controller
     try {
-      await this.#attemptWave(wave, controller.signal)
+      if (this.#sessionAttempts === 0 && this.#profiles.needsPreparation && !signal.aborted) {
+        this.#setState({ kind: 'preparing-ice' })
+        const outcome = await this.#profiles.prepare(this.#clock, signal, wave.waitBudget(this.#activity.now()))
+        if (signal.aborted) return this.#settleOwnerCancellation()
+        this.#trace.emit(() => ({ stage: 'ice-preparation', waveOrdinal: wave.ordinal, outcome }))
+      }
+      await this.#attemptWave(wave, signal)
     } catch {
       this.#stopPath('local-contract')
     } finally {
@@ -406,10 +417,7 @@ export class PeerRecoverySupervisor {
     const context: PeerAttemptContext = Object.freeze({
       ...this.#slot.next(),
       purpose: this.#purpose === 'initial' && sessionAttemptOrdinal > 1 ? 'recovery' : this.#purpose,
-      admissionWaitBudgetMilliseconds: Math.max(0, Math.min(
-        wave.remaining(this.#activity.now()).wave, wave.remaining(this.#activity.now()).session) - Math.min(
-        this.#policy.waveElapsedBudgetMilliseconds,
-        this.#policy.negotiationBudgetMilliseconds + this.#policy.admissionBudgetMilliseconds)),
+      admissionWaitBudgetMilliseconds: wave.waitBudget(this.#activity.now()),
       iceProfile,
       observeICEFact: (fact: PeerProviderFact) => this.#profiles.observe(iceProfile, fact, this.#activity.now()),
       protocolSessionId: this.#protocolSessionId,
@@ -655,17 +663,6 @@ export class PeerRecoverySupervisor {
     }
   }
 
-  #sessionExhaustion(): RecoveryExhaustion | undefined {
-    if (this.#budget.available(this.#activity.now()).attempts === 0) {
-      return 'session-attempt-budget'
-    }
-    return this.#budget.available(this.#activity.now()).elapsedMilliseconds < Math.min(
-      this.#policy.waveElapsedBudgetMilliseconds,
-      this.#policy.negotiationBudgetMilliseconds + this.#policy.admissionBudgetMilliseconds)
-      ? 'session-elapsed-budget'
-      : undefined
-  }
-
   #exhaust(exhaustion: RecoveryExhaustion, waveOrdinal?: number): void {
     if (exhaustion === 'session-attempt-budget' || exhaustion === 'session-elapsed-budget') {
       const reason = exhaustion
@@ -693,7 +690,7 @@ export class PeerRecoverySupervisor {
     this.#rearmTimer = timer
     // A new wave is intentionally infrequent; a network change remains an immediate hint.
     const delay = Math.max(30_000, this.#budget.nextAttemptDelay(this.#activity.now(),
-      this.#policy.negotiationBudgetMilliseconds + this.#policy.admissionBudgetMilliseconds))
+      WaveBudget.opportunityMilliseconds(this.#policy)))
     this.#clock.sleep(delay, timer.signal).then(() => {
       if (!timer.signal.aborted && this.#activationCount > 0 &&
         (this.#state.kind === 'quiescent' || this.#state.kind === 'session-exhausted')) {

@@ -27,7 +27,7 @@ import { capabilityFromInput } from './capability-input'
 import { encodeBase64Url } from '../../crypto/bytes'
 import { BrowserSessionFactory } from '../../receiver/session-factory'
 import { joinBrowserRelays } from '../../receiver/browser-join'
-import type { InitialJoinOptions } from '../../receiver/initial-join'
+import type { InitialJoinOptions, InitialJoinState } from '../../receiver/initial-join'
 import { receiverRelayBases, type RelayCandidateSource } from '../../receiver/relay-selection/candidates'
 import type { ReceiverPathActivitySnapshot } from '../../receiver/path-activity'
 import type { ConnectivityPolicy } from '../../connectivity/receiver-policy'
@@ -290,8 +290,12 @@ export class JoinedBrowserShare {
   }
 }
 
+interface BrowserJoinOptions extends Omit<InitialJoinOptions, 'onState'> {
+  readonly onState?: (state: InitialJoinState, publicShareId: string) => void
+}
+
 export interface BrowserReceiverGatewayOptions {
-  readonly network?: Pick<BuiltinNetwork, 'resolve' | 'icePool'>
+  readonly network?: Pick<BuiltinNetwork, 'resolve' | 'iceEndpoints'>
   readonly relayBases?: readonly string[]
   readonly policy?: ConnectivityPolicy
   readonly createCatalogStore?: () => CatalogPageStore
@@ -307,7 +311,7 @@ export interface BrowserReceiverGatewayOptions {
 }
 
 export class BrowserReceiverGateway {
-  readonly #network: Pick<BuiltinNetwork, 'resolve' | 'icePool'>
+  readonly #network: Pick<BuiltinNetwork, 'resolve' | 'iceEndpoints'>
   readonly #relayBases: readonly string[] | undefined
   readonly #policy: ConnectivityPolicy
   readonly #createCatalogStore: () => CatalogPageStore
@@ -334,14 +338,14 @@ export class BrowserReceiverGateway {
     this.#nativePeerUsable = options.nativePeerUsable
     this.#protocolTrace = options.protocolTrace
     this.#connectivityTrace = options.connectivityTrace
-    this.#peerRecovery = { ...options.peerRecovery, endpoints: options.peerRecovery?.endpoints ?? this.#network.icePool }
+    this.#peerRecovery = options.peerRecovery
     this.#onBlockDispatched = options.onBlockDispatched
     this.#onBlockFetched = options.onBlockFetched
     this.#onContentLaneAdmitted = options.onContentLaneAdmitted
     this.#onContentLaneDetached = options.onContentLaneDetached
   }
 
-  async join(input: string, pageUrl: string, signal?: AbortSignal, recovery: InitialJoinOptions = {}): Promise<JoinedBrowserShare> {
+  async join(input: string, pageUrl: string, signal?: AbortSignal, recovery: BrowserJoinOptions = {}): Promise<JoinedBrowserShare> {
     signal?.throwIfAborted()
     let capability: Suite02CapabilityLink | undefined
     let relay: RelayReceiverConnection | undefined
@@ -353,9 +357,15 @@ export class BrowserReceiverGateway {
     try {
       capability = await capabilityFromInput(input, pageUrl)
       signal?.throwIfAborted()
+      const publicShareId = capability.shareId
       const relayBases = this.#resolveRelays(capability)
+      const peerRecovery = this.#policy === 'relay-only' || this.#peerRecovery?.endpoints !== undefined
+        ? this.#peerRecovery
+        : { ...this.#peerRecovery, endpoints: this.#network.iceEndpoints() }
       const initial = await joinBrowserRelays({
         ...recovery,
+        // Only the verified public ID belongs in connection details, even for separate-key opens.
+        onState: state => recovery.onState?.(state, publicShareId),
         relayBases,
         capability,
         signal: signal ?? new AbortController().signal,
@@ -397,7 +407,7 @@ export class BrowserReceiverGateway {
           this.#offersFactory,
           this.#nativePeerUsable,
           this.#connectivityTrace,
-          this.#peerRecovery,
+          peerRecovery,
           this.#onBlockDispatched,
           this.#onBlockFetched,
           this.#onContentLaneAdmitted,

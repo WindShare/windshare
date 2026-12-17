@@ -16,6 +16,12 @@ export interface ICEEndpoint {
  readonly enabled: boolean
 }
 
+/** A live source may warm local trust data while the relay handshake runs. */
+export type ICEEndpointSource = ICEEndpointPool | {
+ readonly prepare: () => Promise<void>
+ readonly current: () => ICEEndpointPool
+}
+
 // The caller is the trusted build/deployment/local configuration boundary.
 // Never construct this directory from signaling or capability link data.
 export class ICEEndpointPool {
