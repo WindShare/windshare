@@ -29,7 +29,7 @@ fn fixture_share() -> ShareId {
 }
 
 #[test]
-fn full_business_capacity_preserves_bounded_stop_ingress() {
+fn full_sender_capacity_preserves_bounded_stop_ingress() {
     let fixture = Fixture::new();
     let share = fixture.identity().share;
     let capacity = capacity();

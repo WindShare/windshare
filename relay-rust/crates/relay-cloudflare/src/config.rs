@@ -157,7 +157,7 @@ pub const fn delivery_window(direction: Direction, regular_capacity: Counts) -> 
     match direction {
         Direction::ToReceiver => TO_RECEIVER_DELIVERY_WINDOW,
         Direction::ToSender => {
-            // Preserve equal access across all MAX_RECEIVERS business slots even
+            // Preserve equal access across all MAX_RECEIVERS receiver slots even
             // when a sender declares a smaller receive bound than the host cap,
             // while retaining at least one max-sized frame of byte headroom.
             let fair_frames = regular_capacity.frames / MAX_RECEIVERS_U64;

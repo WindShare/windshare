@@ -3,7 +3,7 @@ use crate::test_support::{Fixture, connection};
 use std::time::Duration;
 
 #[test]
-fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_capacity() {
+fn anonymous_pressure_preserves_authenticated_then_owner_control_and_role_capacity() {
     let fixture = Fixture::new();
     let share = fixture.identity().share;
     for frame in [None, Some("registerInitB64"), Some("joinB64")] {

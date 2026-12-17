@@ -138,11 +138,14 @@ test('formatLimit rounds fractional values with optional units and preserves non
   assert.equal(formatLimit(1024, 1, undefined, 'en'), '1,024')
 })
 
-test('publicConnectionSplit reserves a quarter for receivers and rejects ceilings below two', () => {
+test('publicConnectionSplit reserves a quarter for receivers, respects ceiling, and rejects ceilings below two', () => {
   assert.equal(publicConnectionSplit(0), null)
   assert.equal(publicConnectionSplit(1), null)
   assert.equal(publicConnectionSplit(2.5), null)
+  assert.equal(publicConnectionSplit(64.5, 32), null)
   assert.deepEqual(publicConnectionSplit(2), { maxSenders: 1, reservedReceivers: 1 })
   assert.deepEqual(publicConnectionSplit(4), { maxSenders: 3, reservedReceivers: 1 })
   assert.deepEqual(publicConnectionSplit(64), { maxSenders: 48, reservedReceivers: 16 })
+  assert.deepEqual(publicConnectionSplit(64, 32), { maxSenders: 24, reservedReceivers: 8 })
+  assert.deepEqual(publicConnectionSplit(16, 32), { maxSenders: 12, reservedReceivers: 4 })
 })

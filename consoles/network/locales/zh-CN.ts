@@ -126,7 +126,9 @@ export const zhCN = {
   stunOnly: '仅 STUN',
   appliedPolicy: '已应用 / 请求的策略', residentShares: '驻留分享数',
   senderConnections: '发送端连接', receiverConnections: '接收端连接', controlConnections: '控制连接',
-  accountLimit: (limit: number) => `认证接入阈值 ${number.format(limit)}`,
+  anonymousLimit: (limit: number) => `匿名接入阈值 ${number.format(limit)}`,
+  authenticatedLimit: (limit: number) => `认证接入阈值 ${number.format(limit)}`,
+  totalRefusals: (count: number) => `总拒绝接入 ${number.format(count)} 次`,
   attemptRateRefusals: (count: number) => `限速拒绝 ${number.format(count)}`,
   publicConnectionCeiling: '公共连接上限',
   publicPoolBreakdown: (senders: number, senderLimit: number, receivers: number) =>

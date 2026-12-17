@@ -29,9 +29,11 @@ by changing configuration. JSON readiness goes to stdout; traces go to stderr.
 - `connections`: independent `senders` (512), `receivers` (256), `controls` (32).
   Per-IP limits are `senders_per_source` (128), `receivers_per_source` (128) and
   `controls_per_source` (8). Replace the former `business` settings before restart.
-  Each pool reserves owner and authenticated capacity. Matching resumes (including
-  across source IPs when destination per-IP capacity allows) may temporarily retain
-  a control slot during sender replacement.
+  Each pool reserves owner and authenticated capacity. Matching live sender
+  resumes (including across source IPs when destination per-IP capacity allows)
+  get a bounded temporary sender overlap while the replaced socket closes,
+  releasing their control slot immediately without eroding reserved receiver
+  headroom.
 - `stun`: `udp_addresses`, optional `admin_address`, and `limits`;
   see [STUN](../../../docs/stun.md).
 - `node` sets services, locality hints, STUN endpoints, optional monthly billing

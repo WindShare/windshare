@@ -1,7 +1,7 @@
 //! Global and source capacity stay with every task that can retain socket resources.
 use super::{
     ConnectionLimits,
-    handover::{self, Senders},
+    handover::Senders,
     pools::{Pool, Slot, Usage, public_sender_limit},
 };
 use crate::node::access::Bearer;
@@ -146,6 +146,7 @@ impl Capacity {
                 limit: limit as u64,
                 authenticated_limit: admission_limit(limit, AdmissionPriority::Authenticated)
                     as u64,
+                anonymous_limit: admission_limit(limit, AdmissionPriority::Anonymous) as u64,
                 refusals: state.refusals[pool] as u64,
             }
         };
@@ -262,7 +263,10 @@ impl State {
         let (global_limit, source_limit) = pool.limits(limits);
         let source_cap = admission_limit(source_limit, priority);
         let check = if priority != AdmissionPriority::Owner
-            && self.public[pool] >= self.public.threshold(pool, public_limit)
+            && self.public[pool]
+                >= self
+                    .public
+                    .threshold(pool, public_limit, self.senders.public_overlaps())
         {
             Err(Refusal::PublicCeiling)
         } else if self.total[pool] >= admission_limit(global_limit, priority) {
@@ -272,23 +276,27 @@ impl State {
         } else {
             Ok(())
         };
-        if let Err(reason) = check {
-            if let Initiation::Register(init) = intent
-                && self
-                    .senders
-                    .try_handover(admission, init, limits, local.senders, source_cap)
-            {
-                tracing::debug!(
-                    event = "sender_handover_admitted",
-                    connection = ?admission.connection,
-                    share = ?admission.share,
-                    %source
-                );
-                return Ok(slot);
+        let handed_over = match check {
+            Ok(()) => false,
+            Err(reason) => {
+                if let Initiation::Register(init) = intent
+                    && self
+                        .senders
+                        .try_handover(admission, init, limits, local.senders, source_cap)
+                {
+                    tracing::debug!(
+                        event = "sender_handover_admitted",
+                        connection = ?admission.connection,
+                        share = ?admission.share,
+                        %source
+                    );
+                    true
+                } else {
+                    return Err(reason);
+                }
             }
-            return Err(reason);
-        }
-        if let Initiation::Register(init) = intent {
+        };
+        if !handed_over && let Initiation::Register(init) = intent {
             self.senders.insert(admission, init);
         }
         let local = self.sources.get_mut(&source).expect("admitted source");
@@ -303,24 +311,10 @@ impl State {
     }
 
     fn release(&mut self, admission: &Admission, slot: Slot) {
-        match slot {
-            Slot::Sender(share) => match self.senders.release(share, admission.connection) {
-                handover::Release::Pool { source, pool } => {
-                    self.release_pool(source, admission.priority, pool);
-                }
-                handover::Release::Transfer {
-                    old_source,
-                    new_source,
-                } => {
-                    self.release_pool(new_source, admission.priority, Pool::Control);
-                    if old_source != new_source {
-                        self.decrement_source(old_source, Pool::Sender);
-                        self.sources.entry(new_source).or_default().senders += 1;
-                    }
-                }
-            },
-            _ => self.release_pool(admission.source, admission.priority, slot.pool()),
+        if let Slot::Sender(share) = slot {
+            self.senders.release(share, admission.connection);
         }
+        self.release_pool(admission.source, admission.priority, slot.pool());
     }
 
     fn release_pool(&mut self, source: IpAddr, priority: AdmissionPriority, pool: Pool) {
@@ -359,13 +353,19 @@ impl Admission {
     }
 
     pub fn inspect(&self, frame: &[u8]) -> Result<(), Refusal> {
-        // The kernel owns authentication and ordering. Once promoted, even a
-        // conflicting second initiation cannot reclassify a live transport.
-        let Ok(intent @ (Initiation::Register(_) | Initiation::Join(_))) =
-            Initiation::decode(frame)
-        else {
+        // The kernel owns authentication and ordering. Once a connection leaves
+        // initial control state (including STOP), later frames cannot reclassify it.
+        let Ok(intent) = Initiation::decode(frame) else {
             return Ok(());
         };
+        if matches!(intent, Initiation::Stop(_)) {
+            let mut slot = self.slot.lock().expect("admission lock");
+            if matches!(*slot, Slot::Control) {
+                *slot = Slot::Stop;
+            }
+            drop(slot);
+            return Ok(());
+        }
         // Never reserve sender/receiver capacity or pollute handover tracking for
         // a frame addressed to another share; let the bound share actor reject it.
         let target_share = match &intent {

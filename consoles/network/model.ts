@@ -29,6 +29,7 @@ export interface PoolLoad {
   in_use: number
   limit: number
   authenticated_limit: number
+  anonymous_limit: number
   refusals: number
 }
 

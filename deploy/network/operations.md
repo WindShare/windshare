@@ -156,6 +156,7 @@ Monitor TLS expiry and public UDP STUN reachability externally. On mainland fron
 
 Replace explicit `connections.business` and `business_per_source` settings with
 [role limits](../../relay-rust/crates/relay-native/README.md#configuration) before upgrading.
+On Nginx hosts, also merge [worker limits](nginx-workers.conf.template) into the main Nginx config before upgrading so Nginx does not hit its default 768-connection limit ahead of `wsrelay`'s separate sender and receiver pools (800 default WebSockets = 1600 Nginx connections).
 
 Keep the identity and SQLite database in `/var/lib/windshare-network`. When a node release adds new signed heartbeat fields (such as running build identity), deploy the updated authority Worker before upgrading nodes and do not roll the authority back behind them. Install the helper as root on each node and stream a trusted binary with its expected SHA-256.
 

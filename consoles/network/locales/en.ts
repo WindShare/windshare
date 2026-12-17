@@ -125,7 +125,9 @@ export const en = {
   stunOnly: 'STUN only',
   appliedPolicy: 'Applied / requested policy', residentShares: 'Resident shares',
   senderConnections: 'Sender connections', receiverConnections: 'Receiver connections', controlConnections: 'Control connections',
-  accountLimit: (limit: number) => `Authenticated threshold ${number.format(limit)}`,
+  anonymousLimit: (limit: number) => `Anonymous threshold ${number.format(limit)}`,
+  authenticatedLimit: (limit: number) => `Authenticated threshold ${number.format(limit)}`,
+  totalRefusals: (count: number) => `${number.format(count)} total ${count === 1 ? 'refusal' : 'refusals'}`,
   attemptRateRefusals: (count: number) => `${number.format(count)} rate-limited`,
   publicConnectionCeiling: 'Public connection ceiling',
   publicPoolBreakdown: (senders: number, senderLimit: number, receivers: number) =>

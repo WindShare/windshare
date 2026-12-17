@@ -40,6 +40,7 @@ pub use writer::Writer;
 pub enum Closure {
     Open,
     Drain,
+    Refuse,
     Abort,
 }
 
@@ -267,6 +268,10 @@ impl Outbox {
 
     pub fn finish(self) {
         self.closure.send_replace(Closure::Drain);
+    }
+
+    pub fn finish_refusal(self) {
+        self.closure.send_replace(Closure::Refuse);
     }
 }
 

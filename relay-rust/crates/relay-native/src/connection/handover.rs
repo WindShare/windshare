@@ -1,4 +1,4 @@
-use super::{Admission, AdmissionPriority, ConnectionLimits, pools::Pool};
+use super::{Admission, AdmissionPriority, ConnectionLimits};
 use std::{collections::BTreeMap, net::IpAddr};
 use windshare_relay_core::{
     identifiers::ShareId,
@@ -6,9 +6,11 @@ use windshare_relay_core::{
     registration::{RegisterInit, Registration, RegistrationMode},
 };
 
-// Bound global handover overlaps to 1/4 of the control pool (at least 1 when
-// controls >= 2) and per-source overlaps to half of controls_per_source so
-// concurrent multi-share reconnects succeed while leaving dedicated STOP headroom.
+// Bound transient sender handover overlaps (while a displaced live socket is
+// still closing) to 1/4 of the control limit (at least 1 when controls >= 2)
+// globally and half of controls_per_source per IP. Overlaps are charged
+// directly to the sender pool on the replacement's own source IP so they never
+// borrow control/STOP slots or require deferred charge migration.
 const GLOBAL_HANDOVER_DIVISOR: usize = 4;
 const SOURCE_HANDOVER_DIVISOR: usize = 2;
 
@@ -25,21 +27,11 @@ const fn source_handover_limit(controls_per_source: usize) -> usize {
     controls_per_source / SOURCE_HANDOVER_DIVISOR
 }
 
-pub(super) enum Release {
-    Pool {
-        source: IpAddr,
-        pool: Pool,
-    },
-    Transfer {
-        old_source: IpAddr,
-        new_source: IpAddr,
-    },
-}
-
 #[derive(Default)]
 pub(super) struct Senders {
     by_share: BTreeMap<ShareId, Vec<Sender>>,
     overlaps: usize,
+    public_overlaps: usize,
     source_overlaps: BTreeMap<IpAddr, usize>,
 }
 
@@ -69,6 +61,10 @@ impl Sender {
 }
 
 impl Senders {
+    pub(super) const fn public_overlaps(&self) -> usize {
+        self.public_overlaps
+    }
+
     pub(super) fn insert(&mut self, admission: &Admission, init: &RegisterInit) {
         let share = init.registration().route().share_id();
         self.by_share
@@ -77,6 +73,10 @@ impl Senders {
             .push(Sender::new(admission, init));
     }
 
+    /// Admit a bounded temporary sender overlap for a matching live `RESUME`
+    /// when the sender pool or public ceiling is full. Same-IP resumes may
+    /// temporarily overlap their own source limit; cross-IP roaming still
+    /// requires headroom in the destination source's sender limit.
     pub(super) fn try_handover(
         &mut self,
         admission: &Admission,
@@ -101,8 +101,7 @@ impl Senders {
         let registration = *init.registration();
         // Match by exact registration (which commits the sender-only 256-bit
         // resume_token_hash) rather than requiring a single entry in by_share,
-        // so unrelated handshakes cannot block a live sender's recovery and
-        // cross-IP roaming can hand over once destination per-source capacity allows.
+        // so unrelated handshakes cannot block a live sender's recovery.
         let mut matches = senders
             .iter_mut()
             .filter(|sender| sender.priority == priority && sender.registration == registration);
@@ -112,9 +111,7 @@ impl Senders {
         if matches.next().is_some() || old.replacement.is_some() {
             return false;
         }
-        if old.source != source
-            && new_source_senders.saturating_add(source_overlaps) >= new_source_sender_limit
-        {
+        if old.source != source && new_source_senders >= new_source_sender_limit {
             return false;
         }
         old.replacement = Some(Replacement {
@@ -122,15 +119,14 @@ impl Senders {
             source,
         });
         self.overlaps += 1;
+        if priority != AdmissionPriority::Owner {
+            self.public_overlaps += 1;
+        }
         *self.source_overlaps.entry(source).or_default() += 1;
         true
     }
 
-    /// Both transports remain charged. Until either one is destroyed, the pair
-    /// owns one sender slot on the original source and one control slot on the
-    /// replacement source. If the original closes first, ownership transfers to
-    /// the replacement source and the temporary control slot is freed.
-    pub(super) fn release(&mut self, share: ShareId, connection: ConnectionRef) -> Release {
+    pub(super) fn release(&mut self, share: ShareId, connection: ConnectionRef) {
         let senders = self.by_share.get_mut(&share).expect("sender share");
         let index = senders
             .iter()
@@ -145,6 +141,9 @@ impl Senders {
         let sender = &mut senders[index];
         if let Some(replacement) = sender.replacement.take() {
             self.overlaps -= 1;
+            if sender.priority != AdmissionPriority::Owner {
+                self.public_overlaps -= 1;
+            }
             let count = self
                 .source_overlaps
                 .get_mut(&replacement.source)
@@ -154,27 +153,14 @@ impl Senders {
                 self.source_overlaps.remove(&replacement.source);
             }
             if sender.connection == connection {
-                let old_source = sender.source;
                 sender.connection = replacement.connection;
                 sender.source = replacement.source;
-                return Release::Transfer {
-                    old_source,
-                    new_source: replacement.source,
-                };
             }
-            return Release::Pool {
-                source: replacement.source,
-                pool: Pool::Control,
-            };
+            return;
         }
-        let source = sender.source;
         senders.swap_remove(index);
         if senders.is_empty() {
             self.by_share.remove(&share);
-        }
-        Release::Pool {
-            source,
-            pool: Pool::Sender,
         }
     }
 }

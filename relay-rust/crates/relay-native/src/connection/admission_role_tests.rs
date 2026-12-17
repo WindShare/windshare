@@ -207,7 +207,10 @@ fn matching_resume_replaces_full_sender_on_same_ip_and_across_roaming_ips() {
         drop(lower_priority);
         let replacement = open(&cap, replacement_source, share, 3, &resume).unwrap();
         assert!(open(&cap, replacement_source, share, 4, &resume).is_err());
-        assert_eq!(cap.snapshot().controls.in_use, 1);
+        // Handover charges the sender pool directly and releases the control slot
+        // immediately so STOP and handshakes are never starved by live overlaps.
+        assert_eq!(cap.snapshot().controls.in_use, 0);
+        assert_eq!(cap.snapshot().senders.in_use, 2);
         let receiver = open(&cap, LOCAL, share, 5, &fixture.bytes("joinB64")).unwrap();
         let (first, last) = if original_closes_first {
             (original, replacement)
@@ -240,21 +243,109 @@ fn matching_resume_replaces_full_sender_on_same_ip_and_across_roaming_ips() {
 }
 
 #[test]
-fn cross_ip_handover_respects_destination_per_source_sender_limit() {
+fn cross_ip_handover_enforces_destination_per_source_limit_without_toctou() {
     let fixture = Fixture::new();
-    let (share_a, reg_a, resume_a) = register_variant(&fixture.bytes("registerInitB64"), 1);
-    let (share_b, reg_b, _) = register_variant(&fixture.bytes("registerInitB64"), 2);
-    let cap = capacity(2);
+    let base = fixture.bytes("registerInitB64");
+    let (share_a, reg_a, resume_a) = register_variant(&base, 1);
+    let (share_b, reg_b, _) = register_variant(&base, 2);
+    let (share_c, reg_c, _) = register_variant(&base, 3);
+    let (share_d, reg_d, _) = register_variant(&base, 4);
+    let (share_e, reg_e, _) = register_variant(&base, 5);
+    let cap = Capacity::new(
+        ConnectionLimits {
+            senders: 4,
+            receivers: 4,
+            senders_per_source: 2,
+            receivers_per_source: 2,
+            ..ConnectionLimits::default()
+        },
+        CONNECTION_ATTEMPTS,
+        UnixMillis(0),
+    )
+    .unwrap();
     let sender_a = open(&cap, LOCAL, share_a, 1, &reg_a).unwrap();
     let sender_b = open(&cap, OTHER, share_b, 2, &reg_b).unwrap();
-    // OTHER already holds its 1 allowed sender slot, so share_a cannot roam into OTHER.
+    let sender_c = open(&cap, THIRD, share_c, 3, &reg_c).unwrap();
+    let sender_e = open(&cap, THIRD, share_e, 4, &reg_e).unwrap();
+    // OTHER has 1 / 2 senders, so share_a can roam into OTHER; doing so must charge
+    // OTHER immediately (2 / 2) so a fresh sender on OTHER cannot race in before
+    // sender_a closes and push OTHER past senders_per_source.
+    let roamed = open(&cap, OTHER, share_a, 5, &resume_a).unwrap();
+    assert_eq!(cap.state.lock().unwrap().sources[&OTHER].senders, 2);
+    // Free two global slots so total.senders (3) < global limit (4) while OTHER
+    // remains at its 2 / 2 per-source ceiling.
+    drop((sender_c, sender_e));
     assert!(matches!(
-        open(&cap, OTHER, share_a, 3, &resume_a),
-        Err(Refusal::Global(Pool::Sender))
+        open(&cap, OTHER, share_d, 6, &reg_d),
+        Err(Refusal::Source(Pool::Sender))
     ));
-    // THIRD has 0 senders, so roaming share_a to THIRD succeeds.
-    let roamed = open(&cap, THIRD, share_a, 4, &resume_a).unwrap();
-    drop((roamed, sender_a, sender_b));
+    drop(sender_a);
+    assert_eq!(cap.state.lock().unwrap().sources[&OTHER].senders, 2);
+    drop((roamed, sender_b));
+    assert!(cap.state.lock().unwrap().sources.is_empty());
+}
+
+#[test]
+fn public_ceiling_handover_preserves_reserved_receiver_slots() {
+    let cap = Capacity::new(
+        ConnectionLimits::default(),
+        CONNECTION_ATTEMPTS,
+        UnixMillis(0),
+    )
+    .unwrap();
+    let service = Service::default();
+    service
+        .configure(Policy {
+            public_connections: 64,
+            ..Policy::default()
+        })
+        .unwrap();
+    assert!(cap.access.set(service).is_ok());
+    let fixture = Fixture::new();
+    let share_a = fixture.identity().share;
+    let fresh_a = fixture.bytes("registerInitB64");
+    let resume_a = fixture.bytes("resumeInitB64");
+    let (share_b, fresh_b, _) = register_variant(&fresh_a, 2);
+    let join = fixture.bytes("joinB64");
+    let first = open(&cap, LOCAL, share_a, 1, &fresh_a).unwrap();
+    let senders: Vec<_> = (2..=48)
+        .map(|id| open(&cap, LOCAL, share_b, id, &fresh_b).unwrap())
+        .collect();
+    // Overlapping RESUME for share_a temporarily raises public.senders to 49,
+    // yet all 16 reserved receiver slots must remain available while fresh
+    // senders stay blocked.
+    let replacement = open(&cap, OTHER, share_a, 49, &resume_a).unwrap();
+    assert!(matches!(
+        open(&cap, LOCAL, share_b, 50, &fresh_b),
+        Err(Refusal::PublicCeiling)
+    ));
+    let receivers: Vec<_> = (51..=66)
+        .map(|id| open(&cap, LOCAL, share_a, id, &join).unwrap())
+        .collect();
+    assert!(matches!(
+        open(&cap, LOCAL, share_a, 67, &join),
+        Err(Refusal::PublicCeiling)
+    ));
+    assert_eq!((senders.len(), receivers.len()), (47, 16));
+    drop((first, replacement, receivers, senders));
+    assert_eq!(cap.state.lock().unwrap().public, Usage::default());
+}
+
+#[test]
+fn stop_connection_cannot_be_reclassified_by_a_later_join_frame() {
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let cap = capacity(1);
+    let existing_receiver = open(&cap, LOCAL, share, 1, &fixture.bytes("joinB64")).unwrap();
+    let stop = open(&cap, OTHER, share, 2, &fixture.bytes("stopInitB64")).unwrap();
+    // A malformed second JOIN frame on a STOP connection must stay in control
+    // rather than trying to promote or incrementing receiver refusals.
+    stop.inspect(&fixture.bytes("joinB64")).unwrap();
+    let snapshot = cap.snapshot();
+    assert_eq!(snapshot.controls.in_use, 1);
+    assert_eq!(snapshot.receivers.in_use, 1);
+    assert_eq!(snapshot.receivers.refusals, 0);
+    drop((stop, existing_receiver));
     assert!(cap.state.lock().unwrap().sources.is_empty());
 }
 
@@ -300,7 +391,8 @@ fn multi_share_concurrent_resumes_and_small_control_limits_allow_handover() {
     for (lease, (_, _, resume)) in pending.iter().zip(&shares) {
         lease.inspect(resume).unwrap();
     }
-    assert_eq!(cap.snapshot().controls.in_use, 4);
+    assert_eq!(cap.snapshot().controls.in_use, 0);
+    assert_eq!(cap.snapshot().senders.in_use, 8);
     drop(originals);
     assert_eq!(cap.snapshot().controls.in_use, 0);
     assert_eq!(cap.snapshot().senders.in_use, 4);
@@ -431,6 +523,14 @@ fn metrics_observe_listener_lifetime_and_priority_reserves() {
             snapshot.controls.authenticated_limit
         ),
         (448, 224, 28)
+    );
+    assert_eq!(
+        (
+            snapshot.senders.anonymous_limit,
+            snapshot.receivers.anonymous_limit,
+            snapshot.controls.anonymous_limit
+        ),
+        (384, 192, 24)
     );
     assert_eq!(snapshot.attempt_rate_refusals, 0);
     assert!(snapshot.public.is_none());

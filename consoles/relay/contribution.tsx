@@ -167,7 +167,9 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
           <div className="contribution-grid">
             {limits.map(({ key, label, unit, unitLabel, min, max, required, placeholder }) => {
               const ceiling = settings.ceiling[key]
-              const split = key === 'connections' ? publicConnectionSplit(Number(draft.connections.trim())) : null
+              const split = key === 'connections'
+                ? publicConnectionSplit(Number(draft.connections.trim()), ceiling)
+                : null
               return <label className="field" key={key}>{label}
                 <input type="number" required={required} min={min} max={max} step={unit === 1 ? 1 : 'any'}
                   placeholder={placeholder} value={draft[key]}

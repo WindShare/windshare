@@ -90,6 +90,9 @@ const SHARE_CONNECTION_ATTEMPTS: share::AttemptRate = share::AttemptRate {
     refill: Duration::from_millis(100),
 };
 pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+// Capacity refusals still flush WS2E cleanly, but use a short drain bound so
+// stalled refused clients cannot saturate the 32-slot control/STOP pool.
+pub const REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 pub const STORAGE_RETRY: Duration = Duration::from_millis(250);
 pub const MAX_CONTROL_BYTES: usize = windshare_relay_core::descriptor_upload::MAX_DESCRIPTOR_BYTES
     + windshare_relay_core::sessions::DESCRIPTOR_HEADER_BYTES;

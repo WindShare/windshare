@@ -15,13 +15,12 @@ impl<O: Observer> ShareRelay<O> {
         self.lifecycle.registration_attribution()
     }
 
-    pub(super) fn lifecycle_event(
+    pub(super) fn handle_lifecycle<'f>(
         &mut self,
-        event: Event<'_>,
-        requester: Option<ConnectionRef>,
+        event: Event<'f>,
         now: UnixMillis,
         step: &mut RelayStep,
-    ) {
+    ) -> crate::lifecycle::Effects<'f> {
         let effects = self.lifecycle.handle(event, now);
         self.flush_lifecycle();
         if let Some(revocation) = effects.revocation {
@@ -46,6 +45,17 @@ impl<O: Observer> ShareRelay<O> {
                 ),
             }
         }
+        effects
+    }
+
+    pub(super) fn lifecycle_event(
+        &mut self,
+        event: Event<'_>,
+        requester: Option<ConnectionRef>,
+        now: UnixMillis,
+        step: &mut RelayStep,
+    ) {
+        let effects = self.handle_lifecycle(event, now, step);
         self.action(effects.action, requester, now, step);
     }
 

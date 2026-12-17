@@ -38,6 +38,7 @@ impl Pool {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Slot {
     Control,
+    Stop,
     Sender(ShareId),
     Receiver,
 }
@@ -45,7 +46,7 @@ pub(super) enum Slot {
 impl Slot {
     pub(super) const fn pool(self) -> Pool {
         match self {
-            Self::Control => Pool::Control,
+            Self::Control | Self::Stop => Pool::Control,
             Self::Sender(_) => Pool::Sender,
             Self::Receiver => Pool::Receiver,
         }
@@ -60,14 +61,23 @@ pub(super) struct Usage {
 }
 
 impl Usage {
-    pub(super) fn threshold(self, pool: Pool, ceiling: usize) -> usize {
+    pub(super) fn threshold(
+        self,
+        pool: Pool,
+        ceiling: usize,
+        public_sender_overlaps: usize,
+    ) -> usize {
         if ceiling == usize::MAX {
             return usize::MAX;
         }
         match pool {
             Pool::Control => usize::MAX,
             Pool::Sender => ceiling.saturating_sub(self.receivers.max(receiver_reserve(ceiling))),
-            Pool::Receiver => ceiling.saturating_sub(self.senders),
+            // A brief overlapping sender replacement must not erode the reserved
+            // receiver headroom while the displaced sender socket finishes closing.
+            Pool::Receiver => {
+                ceiling.saturating_sub(self.senders.saturating_sub(public_sender_overlaps))
+            }
         }
     }
 }

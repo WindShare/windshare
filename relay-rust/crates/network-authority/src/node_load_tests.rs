@@ -12,6 +12,7 @@ fn pool_snapshot() -> ConnectionLoad {
         in_use,
         limit,
         authenticated_limit: limit - limit / 8,
+        anonymous_limit: limit - 2 * (limit / 8),
         refusals: 1,
     };
     ConnectionLoad {

@@ -14,10 +14,17 @@ const RECEIVER_RESERVE_DIVISOR = 4
 const DISPLAY_FRACTION_DIGITS = 2
 const MIN_DISPLAYED_LIMIT = 10 ** -DISPLAY_FRACTION_DIGITS
 
-export function publicConnectionSplit(limit: number): { maxSenders: number; reservedReceivers: number } | null {
+export function publicConnectionSplit(
+  limit: number,
+  ceiling?: number | null,
+): { maxSenders: number; reservedReceivers: number } | null {
   if (!Number.isSafeInteger(limit) || limit < MIN_CONNECTIONS) return null
-  const reservedReceivers = Math.ceil(limit / RECEIVER_RESERVE_DIVISOR)
-  return { maxSenders: limit - reservedReceivers, reservedReceivers }
+  const effective =
+    ceiling != null && Number.isSafeInteger(ceiling) && ceiling >= MIN_CONNECTIONS
+      ? Math.min(limit, ceiling)
+      : limit
+  const reservedReceivers = Math.ceil(effective / RECEIVER_RESERVE_DIVISOR)
+  return { maxSenders: effective - reservedReceivers, reservedReceivers }
 }
 
 export function formatLimit(

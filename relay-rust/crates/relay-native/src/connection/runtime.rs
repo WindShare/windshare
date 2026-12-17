@@ -1,5 +1,9 @@
 use super::{Admission, Closure, channel, transport::AdmittedSocket};
-use crate::{actor::Event, config::SOCKET_TIMEOUT, generation::Generation};
+use crate::{
+    actor::Event,
+    config::{REFUSAL_DRAIN_TIMEOUT, SOCKET_TIMEOUT},
+    generation::Generation,
+};
 use anyhow::{Result, anyhow, bail};
 use futures_util::{Stream, StreamExt};
 use std::{future::Future, sync::Arc};
@@ -83,12 +87,24 @@ where
         completed = tasks.join_next() => outcome(completed),
     };
     tracing::debug!(event = "connection_closing", ?connection, ?mode);
-    if mode != Closure::Drain {
+    if !matches!(mode, Closure::Drain | Closure::Refuse) {
         reader.abort();
         writer.abort();
     }
     let _ = events.send(Event::Disconnected(connection)).await;
-    let cleanup = drain(&mut tasks, &mut shutdown, &generation, connection).await;
+    let drain_budget = if mode == Closure::Refuse {
+        REFUSAL_DRAIN_TIMEOUT
+    } else {
+        SOCKET_TIMEOUT
+    };
+    let cleanup = drain(
+        &mut tasks,
+        &mut shutdown,
+        &generation,
+        connection,
+        drain_budget,
+    )
+    .await;
     // Joining, rather than dropping JoinHandles, proves the split transport,
     // in-flight frame and writer mailboxes have actually been destroyed.
     tracing::debug!(event = "connection_transport_released", ?connection);
@@ -111,11 +127,12 @@ async fn drain(
     shutdown: &mut watch::Receiver<bool>,
     generation: &Generation,
     connection: ConnectionRef,
+    budget: std::time::Duration,
 ) -> Result<()> {
     // One total deadline prevents terminal draining from being prolonged by
     // trickling progress; a server shutdown interrupts it immediately.
     tokio::select! {
-        result = tokio::time::timeout(SOCKET_TIMEOUT, join(tasks)) => {
+        result = tokio::time::timeout(budget, join(tasks)) => {
             if let Ok(result) = result {
                 result
             } else {

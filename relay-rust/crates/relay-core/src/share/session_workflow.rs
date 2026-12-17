@@ -23,10 +23,35 @@ const ADMISSION_RETRY: RetryAfter = match RetryAfter::from_millis(250) {
 };
 
 impl<O: Observer> ShareRelay<O> {
-    pub(super) fn join(&mut self, request: JoinRequest, now: UnixMillis, step: &mut RelayStep) {
+    pub(super) fn join(
+        &mut self,
+        request: JoinRequest,
+        now: UnixMillis,
+        step: &mut RelayStep,
+    ) -> Result<(), Error> {
         let connection = request.connection();
+        if request.share() != self.identity.share {
+            self.lifecycle_event(
+                Event::CheckJoin(request.share()),
+                Some(connection),
+                now,
+                step,
+            );
+            return Ok(());
+        }
+        if let Err(error) =
+            self.admit_role(connection, crate::handshake::ConnectionRole::Receiver, now)
+        {
+            Self::send(
+                step,
+                connection,
+                Control::Error(ErrorFrame::Admission(RetryAfter::IMMEDIATE)),
+            );
+            self.disconnect(connection, now, step);
+            return Err(error);
+        }
         if !self.declare_capacity(connection, request.receive_capacity(), now, step) {
-            return;
+            return Ok(());
         }
         let Ok(session) = self.sessions.allocate(self.limits.sessions) else {
             Self::send(
@@ -35,7 +60,7 @@ impl<O: Observer> ShareRelay<O> {
                 Control::Error(ErrorFrame::Admission(ADMISSION_RETRY)),
             );
             self.disconnect(connection, now, step);
-            return;
+            return Ok(());
         };
         self.lifecycle_event(
             Event::Join { request, session },
@@ -43,6 +68,7 @@ impl<O: Observer> ShareRelay<O> {
             now,
             step,
         );
+        Ok(())
     }
 
     pub(super) fn install_session(

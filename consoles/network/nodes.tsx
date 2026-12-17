@@ -32,13 +32,18 @@ function distinctLiveVersionCount(nodes: NodeDetails[]): number {
   return versions.size
 }
 
-function ConnectionPool({ label, pool, extra }: { label: string; pool: PoolLoad; extra?: string }) {
+function ConnectionPool({ label, pool, anonymous, extra }: {
+  label: string; pool: PoolLoad; anonymous?: boolean; extra?: string
+}) {
   const t = useCopy(networkCopy)
   const usage = `${pool.in_use} / ${pool.limit}`
-  const pressured = pool.in_use > 0 && pool.in_use >= pool.authenticated_limit
+  const showAnonymous = Boolean(anonymous) && pool.anonymous_limit < pool.authenticated_limit
+  const threshold = showAnonymous ? pool.anonymous_limit : pool.authenticated_limit
+  const pressured = pool.in_use > 0 && pool.in_use >= threshold
   return <><dt>{label}</dt><dd>
     {pressured ? <Badge tone="warning">{usage}</Badge> : usage}
-    {' · '}{t.accountLimit(pool.authenticated_limit)} · {t.refusals(pool.refusals)}
+    {showAnonymous ? ` · ${t.anonymousLimit(pool.anonymous_limit)}` : ''}
+    {' · '}{t.authenticatedLimit(pool.authenticated_limit)} · {t.refusals(pool.refusals)}
     {extra ? ` · ${extra}` : ''}
   </dd></>
 }
@@ -233,17 +238,18 @@ export function NodeDetail({ node, directory, api, saved, refresh }: NodeDetailA
           <dt>{t.appliedPolicy}</dt><dd>v{report.load.applied_policy_version} / v{node.version}</dd>
           <dt>{t.residentShares}</dt><dd>{report.load.resident_shares}</dd>
           {hasRelay && report.load.connections && <>
-            <ConnectionPool label={t.senderConnections} pool={report.load.connections.senders} />
-            <ConnectionPool label={t.receiverConnections} pool={report.load.connections.receivers} />
+            <ConnectionPool label={t.senderConnections} pool={report.load.connections.senders} anonymous={node.anonymous} />
+            <ConnectionPool label={t.receiverConnections} pool={report.load.connections.receivers} anonymous={node.anonymous} />
             <ConnectionPool
               label={t.controlConnections}
               pool={report.load.connections.controls}
+              anonymous={node.anonymous}
               extra={report.load.connections.attempt_rate_refusals ? t.attemptRateRefusals(report.load.connections.attempt_rate_refusals) : undefined}
             />
             {report.load.connections.public && <PublicConnectionCeiling pool={report.load.connections.public} />}
           </>}
           <dt>{t.loadSnapshot} · <DateStamp millis={report.created_at * 1000} /></dt><dd>
-          {t.sessions(report.load.active_sessions)} · {t.relayed} <Bytes value={report.load.forwarded_bytes} /> · {t.refusals(report.load.admission_refusals)}</dd></>}
+          {t.sessions(report.load.active_sessions)} · {t.relayed} <Bytes value={report.load.forwarded_bytes} /> · {report.load.connections ? t.totalRefusals(report.load.admission_refusals) : t.refusals(report.load.admission_refusals)}</dd></>}
       </dl></section>
     <section className="panel padded"><div className="section-title"><h2>{t.savedNodePolicy}</h2><Badge>v{node.version}</Badge></div>
       <div className="setting-row"><div><h3>{t.publicRelay}</h3><p>{relayPolicy.label}</p></div></div>
