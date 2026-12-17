@@ -488,6 +488,19 @@
   flex-direction: column;
   gap: 16px;
 }
+.detail-sheet .connection-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+  flex-wrap: wrap;
+}
+.detail-sheet .connection-actions .diagnostics-support-link {
+  padding-block: 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: .8125rem;
+}
 .detail-sheet .connection-privacy-note {
   display: flex;
   align-items: flex-start;

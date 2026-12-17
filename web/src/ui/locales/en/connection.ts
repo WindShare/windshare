@@ -43,6 +43,7 @@ export const connection = {
   privacy: 'End-to-end encrypted — files and filenames stay private between you and the sender.',
   shareConnection: 'Share connection',
   publicShareId: 'Public share ID',
+  contactSupport: 'WindShare support',
   copyShareId: 'Copy share ID',
   shareIdCopied: 'Share ID copied',
   copyShareIdFailed: 'Select the ID to copy it manually.',

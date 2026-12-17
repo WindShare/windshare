@@ -45,6 +45,7 @@ export const connection: typeof English = {
   privacy: '文件内容和文件名均经过端到端加密，仅你和发送方可见。',
   shareConnection: '分享连接',
   publicShareId: '公开分享 ID',
+  contactSupport: '联系 WindShare 支持',
   copyShareId: '复制分享 ID',
   shareIdCopied: '已复制分享 ID',
   copyShareIdFailed: '请选择 ID 手动复制。',
