@@ -40,7 +40,7 @@ function fixture(artifact: StartBackendTaskInput['artifact'], wrapIO?: (io: Nati
     try { await fn({}) } finally { held = false; events.push('lock.release') }
   } } as unknown as LockManager
   const env = { ...native, locks, openNativeObject: async (target: NativeObjectTarget) => {
-    const io = await native.openNativeObject!(target)
+    const io = await native.openNativeObject(target)
     const traced = { ...io, close: async () => { await io.close(); events.push('native.close') } }
     return wrapIO?.(traced) ?? traced
   } }

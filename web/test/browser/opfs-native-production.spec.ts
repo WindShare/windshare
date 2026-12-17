@@ -13,7 +13,7 @@ const CLIENT_BUNDLE = 'native-client.js'
 const PAGE_NAME = 'native-support.html'
 const CONTENT_SECURITY_POLICY = "default-src 'self'; img-src 'self' data:; worker-src 'self' blob:"
 
-test('production native capability probe and path-opened OPFS worker run under a same-origin Worker policy', async ({ page }, testInfo) => {
+test('production native capability probe is read-only and path-opened OPFS worker runs under a same-origin Worker policy', async ({ page }, testInfo) => {
   const outDir = testInfo.outputPath('native-support-build')
   // Development serving transpiles raw .ts URLs, hiding Worker entry detection failures.
   // Build only these boundaries so ordinary contracts cover deployment without another full app build.
@@ -59,17 +59,17 @@ test('production native capability probe and path-opened OPFS worker run under a
     const result = await page.evaluate(async ({ supportPath, clientPath }) => {
       const probe = await import(supportPath) as typeof import('../../src/output/native-object/support')
       const client = await import(clientPath) as typeof import('../../src/output/native-object/client')
-      const supported = await probe.probeNativeObjectSupport(window)
+      const probeResult = await probe.probeNativeObjectSupport(window)
 
+      // Read-only capability probing must not create any directory or temporary file in OPFS.
       const root = await navigator.storage.getDirectory()
-      const tasksDir = await root.getDirectoryHandle('windshare-tasks', { create: true })
-      const leftoverProbes: string[] = []
-      const entries = (tasksDir as FileSystemDirectoryHandle & {
+      const rootEntriesAfterProbe: string[] = []
+      const entries = (root as FileSystemDirectoryHandle & {
         keys?: () => AsyncIterable<string>
       }).keys?.()
       if (entries !== undefined) {
         for await (const name of entries) {
-          if (name.startsWith('.windshare-probe-')) leftoverProbes.push(name)
+          rootEntriesAfterProbe.push(name)
         }
       }
 
@@ -81,15 +81,16 @@ test('production native capability probe and path-opened OPFS worker run under a
       } finally {
         await io.close()
       }
+      const tasksDir = await root.getDirectoryHandle('windshare-tasks')
       const handle = await tasksDir.getFileHandle(objectName)
       const persisted = await (await handle.getFile()).text()
       await tasksDir.removeEntry(objectName)
-      return { supported, leftoverProbes, persisted }
+      return { probeResult, rootEntriesAfterProbe, persisted }
     }, { supportPath: `/${SUPPORT_BUNDLE}`, clientPath: `/${CLIENT_BUNDLE}` })
     // Chromium is required here: a failed capability probe must fail, never skip this regression.
     expect(result).toEqual({
-      supported: true,
-      leftoverProbes: [],
+      probeResult: { kind: 'supported' },
+      rootEntriesAfterProbe: [],
       persisted: 'windshare-opfs',
     })
     expect(workers).toHaveLength(2)

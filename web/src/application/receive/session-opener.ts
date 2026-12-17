@@ -1,11 +1,22 @@
-import type { SaveBackendKind } from '../../output/model'
-import type { BrowserOutputWindow, OutputSessionHandle, StartBackendTaskInput } from '../../output/backends/contract'
+import type { FrozenSelectionPolicy } from '../../catalog/selection'
+import type { ArtifactChoice, ReceiveOperationDisplay, SaveBackendKind } from '../../output/model'
+import {
+  PORTABLE_MAX_BYTES,
+  type BrowserOutputCapabilities,
+  type BrowserOutputWindow,
+  type OutputSessionHandle,
+  type StartBackendTaskInput,
+} from '../../output/backends/contract'
 import { openNewFSASession } from '../../output/backends/fsa'
 import { browserOPFSEnvironment, openNewOPFSSession, type OPFSEnvironment } from '../../output/backends/opfs'
 import { openPortableSession } from '../../output/backends/portable'
 import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
-import { classifyNativeError } from '../../transfer/fault'
+import { isPermanentNativeOutputInitializationError } from '../../output/native-object/errors'
+import { classifyNativeError, isQuotaExceededError, type NativeErrorClass } from '../../transfer/fault'
+import { createTaskId, selectionForResume, type SelectionSpec } from '../../transfer/selection'
+import { initialReceiveState, type ReceiveLifecycleState } from '../../transfer/state'
 import type { ReceiveStoreAccess } from './receive-storage'
+import { SaveUnavailableError } from './single-file'
 
 export interface OpenNewOutputSessionInput extends ReceiveStoreAccess {
   readonly signal: AbortSignal
@@ -15,6 +26,45 @@ export interface OpenNewOutputSessionInput extends ReceiveStoreAccess {
   readonly windowPort: BrowserOutputWindow
   readonly opfsEnv?: OPFSEnvironment
   readonly outputTrace?: OutputTraceSource
+}
+
+export interface CapabilityFallbackPort {
+  readonly value: BrowserOutputCapabilities | undefined
+  markOpfsUnavailable(errorClass: NativeErrorClass): void
+  refreshStorageEstimate(): Promise<void>
+}
+
+export interface OpenNewOutputSessionWithFallbackInput extends OpenNewOutputSessionInput {
+  readonly openSession?: (input: OpenNewOutputSessionInput) => Promise<OutputSessionHandle>
+  readonly portableSelection: SelectionSpec
+  readonly estimatedBytes?: bigint
+  readonly capabilities: CapabilityFallbackPort
+  readonly canStartFallback: () => boolean
+}
+
+export interface OpenedOutputSessionAttempt {
+  readonly session: OutputSessionHandle
+  readonly initialLifecycle: ReceiveLifecycleState
+}
+
+export function createStartBackendTaskInput(input: Readonly<{
+  choice: ArtifactChoice
+  spec: SelectionSpec
+  selection: FrozenSelectionPolicy
+  key: string
+  display: ReceiveOperationDisplay | undefined
+}>): StartBackendTaskInput {
+  const taskId = createTaskId()
+  return Object.freeze({
+    taskId,
+    selectionKey: input.key,
+    artifact: input.choice.artifact,
+    lifecycle: initialReceiveState(taskId),
+    selection: input.choice.resumeSupport === 'none'
+      ? input.spec
+      : selectionForResume(input.spec, input.selection),
+    ...(input.display === undefined ? {} : { display: input.display }),
+  })
 }
 
 export async function openNewOutputSession(input: OpenNewOutputSessionInput): Promise<OutputSessionHandle> {
@@ -57,6 +107,96 @@ export async function openNewOutputSession(input: OpenNewOutputSessionInput): Pr
     windowPort: input.windowPort,
     ...(diagnostics === undefined ? {} : { diagnostics }),
   })
+}
+
+/**
+ * Opens a new output session and transparently falls back from OPFS to portable when
+ * zero-write OPFS initialization reveals an unsupported sync-handle runtime (e.g. legacy
+ * async Safari handles or broken WebKit backends) for selections within the portable cap.
+ */
+export async function openNewOutputSessionWithFallback(
+  input: OpenNewOutputSessionWithFallbackInput,
+): Promise<OpenedOutputSessionAttempt | undefined> {
+  const openSession = input.openSession ?? openNewOutputSession
+  try {
+    const session = await openSession(input)
+    return Object.freeze({ session, initialLifecycle: input.task.lifecycle })
+  } catch (error) {
+    return recoverFromOPFSOpenFailure(input, openSession, error)
+  }
+}
+
+async function recoverFromOPFSOpenFailure(
+  input: OpenNewOutputSessionWithFallbackInput,
+  openSession: (input: OpenNewOutputSessionInput) => Promise<OutputSessionHandle>,
+  error: unknown,
+): Promise<OpenedOutputSessionAttempt | undefined> {
+  if (input.backend !== 'opfs') throw error
+  if (isQuotaExceededError(error)) {
+    void input.capabilities.refreshStorageEstimate()
+    throw error
+  }
+  if (!isPermanentNativeOutputInitializationError(error)) throw error
+
+  const errorClass = classifyNativeError(error)
+  input.capabilities.markOpfsUnavailable(errorClass)
+  const caps = input.capabilities.value
+  if (!canFallbackToPortable(caps, input.estimatedBytes)) {
+    throw unavailableFallbackError(caps, input.estimatedBytes, error)
+  }
+  return openPortableFallbackSession(input, openSession, errorClass)
+}
+
+function canFallbackToPortable(
+  caps: BrowserOutputCapabilities | undefined,
+  estimatedBytes: bigint | undefined,
+): boolean {
+  return caps?.portable === true && estimatedBytes !== undefined && estimatedBytes <= PORTABLE_MAX_BYTES
+}
+
+function unavailableFallbackError(
+  caps: BrowserOutputCapabilities | undefined,
+  estimatedBytes: bigint | undefined,
+  originalError: unknown,
+): unknown {
+  if (caps === undefined || caps.fsa) return originalError
+  const reason = caps.portable && (estimatedBytes ?? 0n) > PORTABLE_MAX_BYTES
+    ? 'portable-limit-exceeded'
+    : 'no-safe-destination'
+  return new SaveUnavailableError(reason)
+}
+
+async function openPortableFallbackSession(
+  input: OpenNewOutputSessionWithFallbackInput,
+  openSession: (input: OpenNewOutputSessionInput) => Promise<OutputSessionHandle>,
+  errorClass: NativeErrorClass,
+): Promise<OpenedOutputSessionAttempt | undefined> {
+  input.signal.throwIfAborted()
+  if (!input.canStartFallback()) return undefined
+  const fallbackTaskId = createTaskId()
+  const fallbackLifecycle = initialReceiveState(fallbackTaskId)
+  emitOutputTrace(input.outputTrace, 'output_reservation', {
+    backend: 'origin_private',
+    task_id: input.task.taskId,
+    fallback_task_id: fallbackTaskId,
+    transition: 'fallback_portable',
+    error_class: errorClass,
+  })
+  const fallbackTask: StartBackendTaskInput = Object.freeze({
+    taskId: fallbackTaskId,
+    selectionKey: input.task.selectionKey,
+    selection: input.portableSelection,
+    artifact: input.task.artifact,
+    lifecycle: fallbackLifecycle,
+    ...(input.task.display === undefined ? {} : { display: input.task.display }),
+  })
+  const session = await openSession({
+    ...input,
+    backend: 'portable',
+    parentHandle: undefined,
+    task: fallbackTask,
+  })
+  return Object.freeze({ session, initialLifecycle: fallbackLifecycle })
 }
 
 export async function closeOutputSession(session: OutputSessionHandle, trace: OutputTraceSource | undefined): Promise<void> {

@@ -1,5 +1,5 @@
 import type { NativeObjectTarget, NativeReply, NativeRequest, NativeSyncHandle } from './contracts'
-import { truncateNativeObject, writeNativeBytes } from './sync-operations'
+import { isSynchronousSizeResult, truncateNativeObject, writeNativeBytes } from './sync-operations'
 
 export interface WorkerSyncFileHandle {
   createSyncAccessHandle?: () => Promise<NativeSyncHandle>
@@ -41,7 +41,14 @@ export function createNativeObjectWorkerHandler(
     if (typeof file.createSyncAccessHandle !== 'function') {
       throw new DOMException('Origin Private File System sync access is unavailable', 'NotSupportedError')
     }
-    return file.createSyncAccessHandle()
+    const syncHandle = await file.createSyncAccessHandle()
+    // Pre-Safari-16.4 SyncAccessHandle methods returned Promises instead of numbers;
+    // reject asynchronous handles before any writes occur so callers can fall back cleanly.
+    if (!isSynchronousSizeResult(syncHandle.getSize())) {
+      try { await (syncHandle.close as () => unknown)() } catch { /* Best-effort release of legacy async handle. */ }
+      throw new DOMException('Origin Private File System sync access is asynchronous', 'NotSupportedError')
+    }
+    return syncHandle
   }
 
   const execute = async (request: NativeRequest): Promise<bigint | undefined> => {

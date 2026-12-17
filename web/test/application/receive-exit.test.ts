@@ -324,7 +324,7 @@ describe('receive session shutdown', () => {
   it.each(['fsa', 'opfs'] as const)('drains an in-flight %s checkpoint and resumes only the missing bytes', async backend => {
     const f = fixture(), { env, root } = createMemoryOPFSEnv()
     const opfsEnv = { ...env, locks: f.locks, openNativeObject: async (target: NativeObjectTarget) => {
-      const io = await env.openNativeObject!(target)
+      const io = await env.openNativeObject(target)
       return { ...io, close: async () => { await io.close(); f.memory.events.push('io.close') } }
     } }
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue({

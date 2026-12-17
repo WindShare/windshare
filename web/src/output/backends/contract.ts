@@ -1,6 +1,8 @@
 import type { ArtifactChoice, ArtifactOffers, OfferResumeSupport, SaveBackendKind } from '../model/offers'
 import type { ReceiveOperationDisplay } from '../model/operation-display'
-import { NATIVE_SUPPORT_PROBE_TIMEOUT_MS, probeNativeObjectSupport, type NativeSupportRuntime } from '../native-object/support'
+import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
+import type { NativeSupportProbeResult } from '../native-object/contracts'
+import { probeNativeObjectSupport, type NativeSupportRuntime } from '../native-object/support'
 import type { SelectionShape } from '../../transfer/discovery'
 import type { TransferOutputSession } from '../../transfer/output-port'
 import type { ResolvedArtifactSpec, SelectionSpec } from '../../transfer/selection'
@@ -71,126 +73,107 @@ export function safeIndexedDB(windowPort: BrowserOutputWindow): IDBFactory | und
   }
 }
 
+export type OpfsCapabilityProbeResult =
+  | Readonly<{ kind: 'available'; availableStorageBytes: bigint | null }>
+  | Readonly<{ kind: 'quota-exceeded' }>
+  | Readonly<{ kind: 'unavailable' }>
+  | Readonly<{ kind: 'transient' }>
+
+export interface BrowserCapabilityProbeDiagnostics {
+  readonly trace?: OutputTraceSource
+  readonly onOpfsOutcome?: (outcome: NativeSupportProbeResult) => void
+}
+
+export async function probeOpfsCapability(
+  windowPort: BrowserOutputWindow,
+  signal?: AbortSignal,
+  diagnostics?: BrowserCapabilityProbeDiagnostics,
+): Promise<OpfsCapabilityProbeResult> {
+  signal?.throwIfAborted()
+  const storage = windowPort.navigator?.storage
+  if (typeof storage?.getDirectory !== 'function') {
+    reportOpfsProbeOutcome(Object.freeze({ kind: 'unsupported', stage: 'storage' }), diagnostics)
+    return Object.freeze({ kind: 'unavailable' })
+  }
+  const outcome = await probeNativeObjectSupport(windowPort, signal)
+  signal?.throwIfAborted()
+  reportOpfsProbeOutcome(outcome, diagnostics)
+  if (outcome.kind === 'supported') {
+    const availableStorageBytes = await estimateAvailableBytes(storage)
+    signal?.throwIfAborted()
+    return Object.freeze({ kind: 'available', availableStorageBytes })
+  }
+  if (outcome.kind === 'quota-exceeded') {
+    return Object.freeze({ kind: 'quota-exceeded' })
+  }
+  if (outcome.kind === 'transient') {
+    return Object.freeze({ kind: 'transient' })
+  }
+  return Object.freeze({ kind: 'unavailable' })
+}
+
 export async function probeBrowserOutputCapabilities(
   windowPort: BrowserOutputWindow,
   signal?: AbortSignal,
+  diagnostics?: BrowserCapabilityProbeDiagnostics,
 ): Promise<BrowserOutputCapabilities> {
   signal?.throwIfAborted()
   const indexedDb = typeof safeIndexedDB(windowPort)?.open === 'function'
   const portable = supportsBrowserDownload(windowPort)
   const fsa = indexedDb && typeof windowPort.showDirectoryPicker === 'function'
-  const storage = windowPort.navigator?.storage
-  const hasOpfsDir = typeof storage?.getDirectory === 'function'
-  const opfs = hasOpfsDir && indexedDb && portable
-    ? await probeOpfsSupport(windowPort, storage, signal)
-    : false
+  if (!indexedDb || !portable) {
+    return Object.freeze({ indexedDb, fsa, opfs: false, portable, availableStorageBytes: null })
+  }
+  const opfsProbe = await probeOpfsCapability(windowPort, signal, diagnostics)
   signal?.throwIfAborted()
-  const availableStorageBytes = opfs ? await estimateAvailableBytes(storage) : null
-  signal?.throwIfAborted()
-  return Object.freeze({ indexedDb, fsa, opfs, portable, availableStorageBytes })
+  if (opfsProbe.kind === 'available') {
+    return Object.freeze({
+      indexedDb,
+      fsa,
+      opfs: true,
+      portable,
+      availableStorageBytes: opfsProbe.availableStorageBytes,
+    })
+  }
+  if (opfsProbe.kind === 'quota-exceeded') {
+    // Clamp available bytes to 0n when probing hit origin quota so >64 MiB offers
+    // surface `storage-full` while <=64 MiB offers still fall back to `portable`.
+    return Object.freeze({
+      indexedDb,
+      fsa,
+      opfs: true,
+      portable,
+      availableStorageBytes: 0n,
+    })
+  }
+  return Object.freeze({ indexedDb, fsa, opfs: false, portable, availableStorageBytes: null })
 }
 
-async function probeOpfsSupport(
-  windowPort: BrowserOutputWindow,
-  storage: StorageManager,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  signal?.throwIfAborted()
-  if (windowPort.Worker === undefined) return false
-  // WebKit ephemeral contexts and Safari Private Browsing expose both
-  // `navigator.storage.getDirectory` and worker `createSyncAccessHandle`, yet
-  // reject `getDirectory()` at runtime (`UnknownError` / `SecurityError`).
-  // Probe both in parallel so worker creation stays synchronous, latency stays
-  // single-round-trip, and either failure cancels the peer probe immediately.
-  const workerAbort = new AbortController()
-  const rootAbort = new AbortController()
-  const onParentAbort = () => {
-    const reason = opfsProbeAbortReason(signal)
-    workerAbort.abort(reason)
-    rootAbort.abort(reason)
-  }
-  signal?.addEventListener('abort', onParentAbort, { once: true })
-  try {
-    const workerProbe = probeNativeObjectSupport(windowPort, workerAbort.signal).then(
-      supported => {
-        if (!supported && !signal?.aborted) rootAbort.abort()
-        return supported
-      },
-      () => {
-        if (signal?.aborted) throw opfsProbeAbortReason(signal)
-        rootAbort.abort()
-        return false
-      },
-    )
-    const rootProbe = probeOriginPrivateDirectory(storage, rootAbort.signal).then(
-      accessible => {
-        if (!accessible && !signal?.aborted) workerAbort.abort()
-        return accessible
-      },
-      () => {
-        if (signal?.aborted) throw opfsProbeAbortReason(signal)
-        workerAbort.abort()
-        return false
-      },
-    )
-    const [nativeWorker, rootAccessible] = await Promise.all([workerProbe, rootProbe])
-    signal?.throwIfAborted()
-    return nativeWorker && rootAccessible
-  } finally {
-    signal?.removeEventListener('abort', onParentAbort)
-  }
-}
-
-function probeOriginPrivateDirectory(
-  storage: StorageManager,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  if (signal?.aborted) return Promise.reject(opfsProbeAbortReason(signal))
-  let request: Promise<FileSystemDirectoryHandle>
-  try {
-    request = Promise.resolve(storage.getDirectory())
-  } catch {
-    return Promise.resolve(false)
-  }
-  return new Promise((resolve, reject) => {
-    let settled = false
-    const cleanup = () => {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', onAbort)
-    }
-    const onAbort = () => {
-      if (settled) return
-      settled = true
-      cleanup()
-      reject(opfsProbeAbortReason(signal))
-    }
-    const finish = (accessible: boolean) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      resolve(accessible)
-    }
-    const timer = setTimeout(() => finish(false), NATIVE_SUPPORT_PROBE_TIMEOUT_MS)
-    signal?.addEventListener('abort', onAbort, { once: true })
-    void request.then(
-      handle => finish(isOriginPrivateDirectoryHandle(handle)),
-      () => finish(false),
-    )
+function reportOpfsProbeOutcome(
+  outcome: NativeSupportProbeResult,
+  diagnostics: BrowserCapabilityProbeDiagnostics | undefined,
+): void {
+  diagnostics?.onOpfsOutcome?.(outcome)
+  if (outcome.kind === 'supported') return
+  const errorClass = opfsProbeErrorClass(outcome)
+  emitOutputTrace(diagnostics?.trace, 'output_reservation', {
+    backend: 'origin_private',
+    transition: opfsProbeTransition(outcome.kind),
+    stage: outcome.stage,
+    ...(errorClass === undefined ? {} : { error_class: errorClass }),
   })
 }
 
-function isOriginPrivateDirectoryHandle(handle: unknown): handle is FileSystemDirectoryHandle {
-  try {
-    return typeof handle === 'object' &&
-      handle !== null &&
-      typeof (handle as Partial<FileSystemDirectoryHandle>).getDirectoryHandle === 'function'
-  } catch {
-    return false
-  }
+function opfsProbeTransition(kind: Exclude<NativeSupportProbeResult['kind'], 'supported'>): string {
+  if (kind === 'quota-exceeded') return 'opfs_probe_quota_exceeded'
+  return kind === 'transient' ? 'opfs_probe_transient' : 'opfs_probe_unsupported'
 }
 
-function opfsProbeAbortReason(signal: AbortSignal | undefined): unknown {
-  return signal?.reason ?? new DOMException('OPFS capability probe aborted', 'AbortError')
+function opfsProbeErrorClass(
+  outcome: Exclude<NativeSupportProbeResult, { readonly kind: 'supported' }>,
+): string | undefined {
+  if (outcome.kind === 'quota-exceeded') return 'quota_exceeded'
+  return outcome.errorClass
 }
 
 export function estimateAvailableStorageBytes(windowPort: BrowserOutputWindow): Promise<bigint | null> {

@@ -11,8 +11,9 @@ import type {
 import { transitionReceiveState } from '../../transfer/state'
 import { emitOutputTrace, type OutputDiagnosticsPorts } from '../diagnostics'
 import { openNativeObject } from '../native-object/client'
-import { OPFS_TASKS_DIRECTORY, type NativeObjectFactory } from '../native-object/contracts'
+import type { NativeObjectFactory } from '../native-object/contracts'
 import { ObjectCheckpointCoordinator } from '../native-object/coordinator'
+import { NativeOutputInitializationError, isPermanentNativeOutputErrorClass } from '../native-object/errors'
 import type { ReceiveStore } from '../store/database'
 import { acquireTaskLock, type TaskLock } from '../store/tab-lock'
 import {
@@ -50,6 +51,7 @@ import {
   type IncompleteOPFSJobStatus,
 } from './opfs-settlement'
 
+export const OPFS_TASKS_DIRECTORY = 'windshare-tasks'
 const OPFS_MAX_CONCURRENT_FILES = 4
 const OPFS_CHECKPOINT_INTERVAL_BYTES = 16n * 1024n * 1024n
 const OPFS_CHECKPOINT_INTERVAL_MS = 10_000
@@ -61,11 +63,12 @@ type OPFSReservationStage =
   | 'file_handle'
   | 'native_open'
   | 'zip_open'
+  | 'transition'
   | 'store'
 
 export interface OPFSEnvironment {
   readonly getRootDirectory: () => Promise<FileSystemDirectoryHandle>
-  readonly openNativeObject?: NativeObjectFactory
+  readonly openNativeObject: NativeObjectFactory
   readonly locks?: LockManager
 }
 
@@ -78,6 +81,8 @@ export function browserOPFSEnvironment(
   }
   return Object.freeze({
     getRootDirectory: () => storage.getDirectory(),
+    // Dedicated Workers always resolve OPFS paths from the origin's `navigator.storage`;
+    // tests substituting a custom storage double must construct an explicit `OPFSEnvironment`.
     openNativeObject,
     ...(locks === undefined ? {} : { locks }),
   })
@@ -148,9 +153,8 @@ async function openOPFSSession(
     fileHandle = await directory.getFileHandle(target.objectName, { create: true })
     signal?.throwIfAborted()
     stage = 'native_open'
-    const nativeFactory = ports.env.openNativeObject ?? openNativeObject
     io = new ObjectCheckpointCoordinator({
-      io: await nativeFactory({ directoryName: OPFS_TASKS_DIRECTORY, objectName: target.objectName }),
+      io: await ports.env.openNativeObject({ directoryName: OPFS_TASKS_DIRECTORY, objectName: target.objectName }),
       operationId: task.taskId,
       objectId: target.objectName,
     })
@@ -161,6 +165,7 @@ async function openOPFSSession(
       zip = await ProgressiveZipWriter.open(task.taskId, ports.store, io, ports.diagnostics?.trace)
       signal?.throwIfAborted()
     }
+    stage = 'transition'
     const record = beginDownloadAttempt(task)
     const session = new OPFSSessionHandle({
       ...ports, record, fileHandle, directory, io, zip, reopened, lock,
@@ -179,13 +184,17 @@ async function openOPFSSession(
       await cleanupUncommittedOPFSObject(ports.store, directory, initialTask)
     }
     await lock?.release()
+    const errorClass = classifyNativeError(error)
     emitOutputTrace(ports.diagnostics?.trace, reopened ? 'reopen' : 'output_reservation', {
       backend: 'origin_private',
       task_id: initialTask.taskId,
       transition: 'failed',
       stage,
-      error_class: classifyNativeError(error),
+      error_class: errorClass,
     })
+    if (!reopened && (stage === 'directory' || stage === 'file_handle') && isPermanentNativeOutputErrorClass(errorClass)) {
+      throw new NativeOutputInitializationError(error)
+    }
     throw error
   }
 }

@@ -1,4 +1,4 @@
-export const OPFS_TASKS_DIRECTORY = 'windshare-tasks'
+import type { NativeErrorClass } from '../../transfer/fault'
 
 /**
  * Plain serializable OPFS file location passed to the Dedicated Worker so the worker
@@ -9,6 +9,18 @@ export interface NativeObjectTarget {
   readonly directoryName: string
   readonly objectName: string
 }
+
+export type NativeSupportProbeStage =
+  | 'worker'
+  | 'prototype'
+  | 'storage'
+  | 'root'
+
+export type NativeSupportProbeResult =
+  | Readonly<{ kind: 'supported' }>
+  | Readonly<{ kind: 'quota-exceeded'; stage: NativeSupportProbeStage }>
+  | Readonly<{ kind: 'unsupported'; stage: NativeSupportProbeStage; errorClass?: NativeErrorClass }>
+  | Readonly<{ kind: 'transient'; stage: NativeSupportProbeStage; errorClass: NativeErrorClass }>
 
 /** The worker resolves a write only after every byte has reached the native handle. */
 export interface NativeObjectIO {

@@ -204,7 +204,9 @@ export function isQuotaExceededError(error: unknown): boolean {
   if (error instanceof DOMException) {
     return error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED'
   }
-  return error instanceof Error && error.name === 'QuotaExceededError'
+  return error instanceof Error && (
+    error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+  )
 }
 
 /**
@@ -354,8 +356,8 @@ export type NativeErrorClass =
   | 'type_mismatch'
   | 'operation'
   | 'invalid_access'
-  | 'unknown_error'
-  | 'unknown'
+  | 'dom_unknown'
+  | 'unclassified'
 
 const DOM_ERROR_CLASSES: Readonly<Record<string, NativeErrorClass>> = Object.freeze({
   AbortError: 'abort',
@@ -373,7 +375,7 @@ const DOM_ERROR_CLASSES: Readonly<Record<string, NativeErrorClass>> = Object.fre
   TypeMismatchError: 'type_mismatch',
   OperationError: 'operation',
   InvalidAccessError: 'invalid_access',
-  UnknownError: 'unknown_error',
+  UnknownError: 'dom_unknown',
 })
 
 const MAX_NATIVE_CAUSE_DEPTH = 8
@@ -381,12 +383,12 @@ const MAX_NATIVE_CAUSE_DEPTH = 8
 export function classifyNativeError(error: unknown): NativeErrorClass {
   let current: unknown = error
   for (let depth = 0; depth < MAX_NATIVE_CAUSE_DEPTH; depth++) {
-    if (!(current instanceof DOMException || current instanceof Error)) return 'unknown'
+    if (!(current instanceof DOMException || current instanceof Error)) return 'unclassified'
     const direct = DOM_ERROR_CLASSES[current.name]
     if (direct !== undefined) return direct
     // Unwrap wrapped domain faults so trace logs retain the underlying native exception class.
-    if (!(current instanceof TransferFaultError) || current.cause === undefined) return 'unknown'
+    if (!(current instanceof TransferFaultError) || current.cause === undefined) return 'unclassified'
     current = current.cause
   }
-  return 'unknown'
+  return 'unclassified'
 }

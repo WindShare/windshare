@@ -1,19 +1,23 @@
-import { describe, expect, it, vi } from 'vitest'
-import { openNewOPFSSession } from '../../src/output/backends/opfs'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { OPFS_TASKS_DIRECTORY, openNewOPFSSession } from '../../src/output/backends/opfs'
 import type { OutputTraceEvent } from '../../src/output/diagnostics'
 import { NativeObjectWorkerClient, type NativeWorkerPort } from '../../src/output/native-object/client'
-import {
-  OPFS_TASKS_DIRECTORY,
-  type NativeReply,
-  type NativeRequest,
-  type NativeSyncHandle,
+import type {
+  NativeReply,
+  NativeRequest,
+  NativeSupportProbeResult,
+  NativeSyncHandle,
 } from '../../src/output/native-object/contracts'
-import { NativeOutputInitializationError } from '../../src/output/native-object/errors'
 import {
-  runNativeSupportProbe,
-  type ProbeDirectoryHandle,
-  type ProbeSyncAccessHandle,
-} from '../../src/output/native-object/support-probe'
+  NativeOutputInitializationError,
+  isPermanentNativeOutputInitializationError,
+} from '../../src/output/native-object/errors'
+import {
+  NATIVE_SUPPORT_PROBE_TIMEOUT_MS,
+  probeNativeObjectSupport,
+  type NativeSupportWorker,
+} from '../../src/output/native-object/support'
+import { runNativeSupportProbe } from '../../src/output/native-object/support-probe'
 import {
   createNativeObjectWorkerHandler,
   type WorkerOPFSDirectoryHandle,
@@ -22,6 +26,25 @@ import type { ReceiveStore } from '../../src/output/store/database'
 import { classifyNativeError } from '../../src/transfer/fault'
 import { initialReceiveState } from '../../src/transfer/state'
 import { createMemoryOPFSEnv, createMockDownloadWindow, MemoryReceiveStore } from './opfs-fixture'
+
+function assertPlainSerializableMessage(value: unknown): void {
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean' ||
+    typeof value === 'bigint' ||
+    value instanceof Uint8Array
+  ) {
+    return
+  }
+  if (typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype) {
+    throw new DOMException('The object can not be cloned.', 'DataCloneError')
+  }
+  for (const child of Object.values(value)) {
+    assertPlainSerializableMessage(child)
+  }
+}
 
 function createInMemorySyncHandle(): {
   readonly handle: NativeSyncHandle
@@ -70,8 +93,8 @@ function createConnectedWorkerPort(
     onerror: null,
     onmessageerror: null,
     postMessage(message) {
-      // Simulate Safari/WebKit rejecting non-JSON/FileSystemHandle values during structured clone.
-      JSON.stringify(message, (_key, value) => (typeof value === 'bigint' ? value.toString() : value))
+      // Simulate Safari/WebKit rejecting non-plain objects such as FileSystemFileHandle.
+      assertPlainSerializableMessage(message)
       sentMessages.push(message)
       void handler(message)
     },
@@ -88,50 +111,28 @@ function createConnectedWorkerPort(
   return { port, sentMessages, isTerminated: () => terminated }
 }
 
-function createProbeStorage(options: Readonly<{
-  syncHandle?: () => Promise<ProbeSyncAccessHandle>
-  getDirectoryError?: unknown
-  getDirectoryHandleError?: unknown
-  getFileHandleError?: unknown
-  removeEntryError?: unknown
-}> = {}) {
-  const createdFiles: string[] = []
-  const removedFiles: string[] = []
-  const tasksDir: ProbeDirectoryHandle = {
+function createSingleHandleStorage(
+  createSyncAccessHandle: () => Promise<NativeSyncHandle>,
+): { getDirectory: () => Promise<WorkerOPFSDirectoryHandle> } {
+  const fileHandle = { createSyncAccessHandle }
+  const tasksDir: WorkerOPFSDirectoryHandle = {
+    getDirectoryHandle: vi.fn(),
+    getFileHandle: async () => fileHandle,
+  }
+  const rootDir: WorkerOPFSDirectoryHandle = {
     getDirectoryHandle: async () => tasksDir,
-    getFileHandle: async name => {
-      if (options.getFileHandleError !== undefined) throw options.getFileHandleError
-      createdFiles.push(name)
-      return {
-        createSyncAccessHandle: options.syncHandle ?? (async () => ({
-          getSize: () => 0,
-          close: () => undefined,
-        })),
-      }
-    },
-    removeEntry: async name => {
-      if (options.removeEntryError !== undefined) throw options.removeEntryError
-      removedFiles.push(name)
-    },
+    getFileHandle: vi.fn(),
   }
-  const root: ProbeDirectoryHandle = {
-    getDirectoryHandle: async name => {
-      expect(name).toBe(OPFS_TASKS_DIRECTORY)
-      if (options.getDirectoryHandleError !== undefined) throw options.getDirectoryHandleError
-      return tasksDir
-    },
-    getFileHandle: async () => { throw new Error('unexpected root file creation') },
-    removeEntry: async () => undefined,
-  }
+  return { getDirectory: async () => rootDir }
+}
+
+function createLegacyAsyncSyncHandle(close: () => Promise<void>): NativeSyncHandle {
   return {
-    storage: {
-      getDirectory: async () => {
-        if (options.getDirectoryError !== undefined) throw options.getDirectoryError
-        return root
-      },
-    },
-    createdFiles,
-    removedFiles,
+    write: () => 0,
+    truncate: () => undefined,
+    getSize: (() => Promise.reject(new DOMException('async failure', 'UnknownError'))) as unknown as () => number,
+    flush: () => undefined,
+    close: close as unknown as () => void,
   }
 }
 
@@ -179,19 +180,9 @@ describe('native OPFS worker path-based opening', () => {
   })
 
   it('preserves DOMException names from worker open failures across the worker boundary', async () => {
-    const { port } = createConnectedWorkerPort({
-      getDirectory: async () => ({
-        getDirectoryHandle: async () => ({
-          getDirectoryHandle: vi.fn(),
-          getFileHandle: async () => ({
-            createSyncAccessHandle: async () => {
-              throw new DOMException('invalid platform file handle', 'UnknownError')
-            },
-          }),
-        }),
-        getFileHandle: vi.fn(),
-      }),
-    })
+    const { port } = createConnectedWorkerPort(createSingleHandleStorage(async () => {
+      throw new DOMException('invalid platform file handle', 'UnknownError')
+    }))
 
     const client = new NativeObjectWorkerClient(port)
     const caught = await client
@@ -200,109 +191,169 @@ describe('native OPFS worker path-based opening', () => {
 
     expect(caught).toBeInstanceOf(DOMException)
     expect((caught as DOMException).name).toBe('UnknownError')
-    expect(classifyNativeError(new NativeOutputInitializationError(caught))).toBe('unknown_error')
+    const initError = new NativeOutputInitializationError(caught)
+    expect(classifyNativeError(initError)).toBe('dom_unknown')
+    expect(isPermanentNativeOutputInitializationError(initError)).toBe(true)
+  })
+
+  it('rejects legacy asynchronous SyncAccessHandle instances at open time and closes them cleanly', async () => {
+    const close = vi.fn(async () => undefined)
+    const { port } = createConnectedWorkerPort(
+      createSingleHandleStorage(async () => createLegacyAsyncSyncHandle(close)),
+    )
+
+    const client = new NativeObjectWorkerClient(port)
+    const caught = await client
+      .open({ directoryName: OPFS_TASKS_DIRECTORY, objectName: 'task-async.part' })
+      .catch((error: unknown) => error)
+
+    expect(caught).toBeInstanceOf(DOMException)
+    expect((caught as DOMException).name).toBe('NotSupportedError')
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(isPermanentNativeOutputInitializationError(new NativeOutputInitializationError(caught))).toBe(true)
   })
 })
 
 describe('runNativeSupportProbe', () => {
   const validPrototype = { createSyncAccessHandle: () => undefined }
 
-  it('opens a uniquely named probe SyncAccessHandle, verifies synchronous getSize(), and cleans up', async () => {
-    const closed = vi.fn()
-    const { storage, createdFiles, removedFiles } = createProbeStorage({
-      syncHandle: async () => ({
-        getSize: () => 0,
-        close: closed,
-      }),
-    })
+  it('verifies Dedicated Worker OPFS root access without creating any directory or file', async () => {
+    const getDirectoryHandle = vi.fn()
+    const getDirectory = vi.fn(async () => ({ getDirectoryHandle }))
 
-    const supported = await runNativeSupportProbe({
+    const result = await runNativeSupportProbe({
       fileHandlePrototype: validPrototype,
-      storage,
-      createProbeId: () => 'probe-id-1',
+      storage: { getDirectory },
     })
 
-    expect(supported).toBe(true)
-    expect(createdFiles).toEqual(['.windshare-probe-probe-id-1'])
-    expect(closed).toHaveBeenCalledTimes(1)
-    expect(removedFiles).toEqual(['.windshare-probe-probe-id-1'])
+    expect(result).toEqual({ kind: 'supported' })
+    expect(getDirectory).toHaveBeenCalledTimes(1)
+    expect(getDirectoryHandle).not.toHaveBeenCalled()
   })
 
-  it('rejects runtimes where createSyncAccessHandle throws NotSupportedError or UnknownError and still removes the probe file', async () => {
-    for (const error of [
-      new DOMException('Backend does not support this operation', 'NotSupportedError'),
-      new DOMException('invalid platform file handle', 'UnknownError'),
-    ]) {
-      const { storage, createdFiles, removedFiles } = createProbeStorage({
-        syncHandle: async () => { throw error },
-      })
-
-      const supported = await runNativeSupportProbe({
-        fileHandlePrototype: validPrototype,
-        storage,
-        createProbeId: () => 'probe-fail',
-      })
-
-      expect(supported).toBe(false)
-      expect(createdFiles).toEqual(['.windshare-probe-probe-fail'])
-      expect(removedFiles).toEqual(['.windshare-probe-probe-fail'])
-    }
+  it('reports unsupported without touching storage when prototype or storage API is absent', async () => {
+    const getDirectory = vi.fn()
+    expect(await runNativeSupportProbe({ storage: { getDirectory } })).toEqual({
+      kind: 'unsupported',
+      stage: 'prototype',
+    })
+    expect(await runNativeSupportProbe({ fileHandlePrototype: validPrototype, storage: {} })).toEqual({
+      kind: 'unsupported',
+      stage: 'storage',
+    })
+    expect(getDirectory).not.toHaveBeenCalled()
   })
 
-  it('rejects legacy asynchronous SyncAccessHandle implementations whose getSize() returns a Promise', async () => {
-    const close = vi.fn(async () => undefined)
-    const { storage, removedFiles } = createProbeStorage({
-      syncHandle: async () => ({
-        getSize: () => Promise.reject(new DOMException('async failure', 'UnknownError')),
-        close,
-      }),
-    })
-
-    const supported = await runNativeSupportProbe({
+  it.each([
+    ['null', null],
+    ['undefined', undefined],
+    ['an object missing getDirectoryHandle', {}],
+  ])('reports unsupported at root stage when getDirectory() resolves to %s', async (_label, handle) => {
+    const result = await runNativeSupportProbe({
       fileHandlePrototype: validPrototype,
-      storage,
-      createProbeId: () => 'legacy-async',
+      storage: { getDirectory: async () => handle as never },
     })
 
-    expect(supported).toBe(false)
-    expect(close).toHaveBeenCalledTimes(1)
-    expect(removedFiles).toEqual(['.windshare-probe-legacy-async'])
+    expect(result).toEqual({ kind: 'unsupported', stage: 'root' })
+  })
+
+  it.each([
+    ['UnknownError', 'dom_unknown'],
+    ['SecurityError', 'security'],
+    ['NotSupportedError', 'not_supported'],
+  ] as const)('classifies getDirectory() %s rejections as unsupported with errorClass %s', async (name, errorClass) => {
+    const result = await runNativeSupportProbe({
+      fileHandlePrototype: validPrototype,
+      storage: {
+        getDirectory: async () => { throw new DOMException('blocked', name) },
+      },
+    })
+
+    expect(result).toEqual({ kind: 'unsupported', stage: 'storage', errorClass })
   })
 
   it.each([
     new DOMException('Storage quota exceeded', 'QuotaExceededError'),
     new DOMException('Storage quota exceeded', 'NS_ERROR_DOM_QUOTA_REACHED'),
-  ])('keeps OPFS enabled when probe creation hits %s so storage-full diagnostics stay accurate', async quotaError => {
-    const { storage, removedFiles } = createProbeStorage({
-      getFileHandleError: quotaError,
-    })
-
-    const supported = await runNativeSupportProbe({
+  ])('distinguishes %s as quota-exceeded rather than unsupported', async quotaError => {
+    const result = await runNativeSupportProbe({
       fileHandlePrototype: validPrototype,
-      storage,
-      createProbeId: () => 'quota-full',
+      storage: {
+        getDirectory: async () => { throw quotaError },
+      },
     })
 
-    expect(supported).toBe(true)
-    expect(removedFiles).toEqual([])
+    expect(result).toEqual({ kind: 'quota-exceeded', stage: 'storage' })
   })
 
-  it('returns false without touching storage when prototype or storage API is absent', async () => {
-    const getDirectory = vi.fn()
-    expect(await runNativeSupportProbe({ storage: { getDirectory } })).toBe(false)
-    expect(await runNativeSupportProbe({ fileHandlePrototype: validPrototype, storage: {} })).toBe(false)
-    expect(getDirectory).not.toHaveBeenCalled()
+  it.each([
+    ['TimeoutError', 'timeout'],
+    ['NoModificationAllowedError', 'no_modification_allowed'],
+  ] as const)('classifies %s during storage probe as transient', async (name, errorClass) => {
+    const result = await runNativeSupportProbe({
+      fileHandlePrototype: validPrototype,
+      storage: {
+        getDirectory: async () => { throw new DOMException('busy', name) },
+      },
+    })
+
+    expect(result).toEqual({ kind: 'transient', stage: 'storage', errorClass })
+  })
+})
+
+describe('probeNativeObjectSupport', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function createDeferredWorker() {
+    const workers: Array<NativeSupportWorker & { terminated: boolean }> = []
+    const Worker = class implements NativeSupportWorker {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null
+      onerror: ((event: ErrorEvent) => void) | null = null
+      onmessageerror: ((event: MessageEvent<unknown>) => void) | null = null
+      terminated = false
+      constructor() { workers.push(this) }
+      terminate(): void { this.terminated = true }
+    } as unknown as NonNullable<Parameters<typeof probeNativeObjectSupport>[0]['Worker']>
+    return { Worker, workers }
+  }
+
+  it('reports worker timeouts as transient and terminates the worker', async () => {
+    vi.useFakeTimers()
+    const { Worker, workers } = createDeferredWorker()
+    const pending = probeNativeObjectSupport({ Worker })
+
+    await vi.advanceTimersByTimeAsync(NATIVE_SUPPORT_PROBE_TIMEOUT_MS)
+    const result = await pending
+
+    expect(result).toEqual({ kind: 'transient', stage: 'worker', errorClass: 'timeout' })
+    expect(workers[0]!.terminated).toBe(true)
+  })
+
+  it('normalizes structured worker replies and rejects malformed payloads safely', async () => {
+    const { Worker, workers } = createDeferredWorker()
+    const expected: NativeSupportProbeResult = { kind: 'quota-exceeded', stage: 'storage' }
+    const p1 = probeNativeObjectSupport({ Worker })
+    workers[0]!.onmessage?.({ data: expected } as MessageEvent<unknown>)
+    expect(await p1).toEqual(expected)
+
+    const p2 = probeNativeObjectSupport({ Worker })
+    workers[1]!.onmessage?.({ data: 'corrupted' } as MessageEvent<unknown>)
+    expect(await p2).toEqual({ kind: 'unsupported', stage: 'worker', errorClass: 'unclassified' })
   })
 })
 
 describe('classifyNativeError and OPFS reservation diagnostics', () => {
-  it('classifies WebKit and storage DOMExceptions beyond the initial subset', () => {
+  it('classifies WebKit and storage DOMExceptions unambiguously', () => {
     expect(classifyNativeError(new DOMException('cannot clone', 'DataCloneError'))).toBe('data_clone')
-    expect(classifyNativeError(new DOMException('transient', 'UnknownError'))).toBe('unknown_error')
+    expect(classifyNativeError(new DOMException('transient', 'UnknownError'))).toBe('dom_unknown')
     expect(classifyNativeError(new DOMException('write failed', 'OperationError'))).toBe('operation')
     expect(classifyNativeError(new DOMException('bad access', 'InvalidAccessError'))).toBe('invalid_access')
     expect(classifyNativeError(new DOMException('full', 'NS_ERROR_DOM_QUOTA_REACHED'))).toBe('quota_exceeded')
+    expect(classifyNativeError(new Error('generic failure'))).toBe('unclassified')
     expect(classifyNativeError(new NativeOutputInitializationError(new DOMException('cannot clone', 'DataCloneError')))).toBe('data_clone')
+    expect(isPermanentNativeOutputInitializationError(new NativeOutputInitializationError(new DOMException('full', 'QuotaExceededError')))).toBe(false)
   })
 
   it('records the failing reservation stage and native error class on OPFS output_reservation failures', async () => {
@@ -342,8 +393,42 @@ describe('classifyNativeError and OPFS reservation diagnostics', () => {
         task_id: taskId,
         transition: 'failed',
         stage: 'native_open',
-        error_class: 'unknown_error',
+        error_class: 'dom_unknown',
       },
     })
+  })
+
+  it('wraps permanent new-session directory/file_handle failures as NativeOutputInitializationError while preserving QuotaExceededError', async () => {
+    const { env } = createMemoryOPFSEnv()
+    const { windowPort } = createMockDownloadWindow()
+    const store = new MemoryReceiveStore() as unknown as ReceiveStore
+    const baseTask = {
+      selection: { shareInstance: 's', syntheticRoot: 'root', defaultSelected: true, rules: [] },
+      selectionKey: 'sel',
+      artifact: { kind: 'original-file' as const, name: 'photo.jpg', singleFileId: 'f1' },
+    }
+
+    const dirSecurityError = await openNewOPFSSession({
+      task: { ...baseTask, taskId: 'dir-sec', lifecycle: initialReceiveState('dir-sec') },
+      store,
+      windowPort,
+      env: {
+        ...env,
+        getRootDirectory: async () => { throw new DOMException('private browsing', 'SecurityError') },
+      },
+    }).catch((error: unknown) => error)
+    expect(dirSecurityError).toBeInstanceOf(NativeOutputInitializationError)
+    expect(isPermanentNativeOutputInitializationError(dirSecurityError)).toBe(true)
+
+    const quotaError = new DOMException('disk full', 'QuotaExceededError')
+    await expect(openNewOPFSSession({
+      task: { ...baseTask, taskId: 'dir-quota', lifecycle: initialReceiveState('dir-quota') },
+      store,
+      windowPort,
+      env: {
+        ...env,
+        getRootDirectory: async () => { throw quotaError },
+      },
+    })).rejects.toBe(quotaError)
   })
 })
