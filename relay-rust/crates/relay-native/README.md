@@ -71,7 +71,7 @@ Official accounts spend priority time only when competing with another principal
 saturated bandwidth. The authority unions usage intervals across nodes by UTC day.
 Spending the daily priority time moves an account to Standard. Spending its relay data,
 or waiting for a fresh allowance, moves it to Lowest. Completed socket writes count
-toward daily relay data. Restrictions and revocations independently control access.
+toward daily relay data. Admin blocks and credential revocations independently control access.
 
 REGISTER acknowledgements follow committed SQLite receipts. STOP retains its permanent
 intent through cleanup; process restart recovers committed ownership and grace.

@@ -7,10 +7,10 @@ import { sharedCopy } from '../ui/locales'
 import { useCopy, useLocale } from '../ui/use-locale'
 import { ValidatedForm } from '../ui/ValidatedForm'
 import type { AuthorityClient } from './api'
-import { accountFromFragment, decode, directlyRestricted, encode } from './identity'
+import { accountFromFragment, decode, directlyBlocked, encode } from './identity'
 import { networkCopy } from './locales'
 import { identityErrors } from './locales/identity'
-import type { AccountDetails, AccountPage, Restrictions, Snapshot } from './model'
+import type { AccountDetails, AccountPage, Blocks, Snapshot } from './model'
 import { useListNavigation } from './list-navigation'
 import { DirectRestriction, type AccessProps } from './restrictions'
 
@@ -42,7 +42,7 @@ function AccountOverview({ snapshot }: { snapshot: Snapshot }) {
   const metrics = [
     { icon: 'user', label: t.registeredAccounts, value: snapshot.account_count.toLocaleString(locale) },
     { icon: 'clock', label: t.dailyAllowance, value: <Bytes value={snapshot.settings.daily_bytes} /> },
-    { icon: 'shield', label: t.restrictedAccounts, value: snapshot.restrictions.accounts.length.toLocaleString(locale) },
+    { icon: 'shield', label: t.restrictedAccounts, value: snapshot.blocks.accounts.length.toLocaleString(locale) },
   ] as const
   return <dl className="panel node-overview">{metrics.map(metric => <div key={metric.icon}>
     <dt><span className="metric-icon"><Icon name={metric.icon} /></span>{metric.label}</dt><dd>{metric.value}</dd>
@@ -80,9 +80,9 @@ function AccountLookup({ api, leaving, visible }: { api: AuthorityClient; leavin
   </ValidatedForm>
 }
 
-function AccountsTable({ page, settings, restrictions, leaving }: { page: AccountPage; settings: Snapshot['settings']; restrictions: Restrictions; leaving: () => void }) {
+function AccountsTable({ page, settings, blocks, leaving }: { page: AccountPage; settings: Snapshot['settings']; blocks: Blocks; leaving: () => void }) {
   const t = useCopy(networkCopy)
-  const restricted = new Set(restrictions.accounts.map(encode))
+  const blockedAccounts = new Set(blocks.accounts.map(encode))
   const usage = t.relayed + ' · ' + utcDate(page.today_day) + ' UTC'
   return <div className="table-wrap panel" role="region" aria-label={t.registeredAccounts} tabIndex={0}>
     <table><caption className="sr-only">{t.registeredAccounts}</caption>
@@ -90,7 +90,7 @@ function AccountsTable({ page, settings, restrictions, leaving }: { page: Accoun
       <tbody>{page.entries.map(entry => {
         const id = encode(entry.id)
         const name = entry.username || entry.nickname
-        const blocked = restricted.has(id)
+        const blocked = blockedAccounts.has(id)
         return <tr key={id}><th scope="row"><a href={'#account/' + id} className="node-link" title={id} onClick={leaving}>
           {name ? <span>{name}<small><code>{id.slice(0, 10)}…</code></small></span> : <code>{id}</code>}</a></th>
           <td data-label={t.registeredAt}><DateStamp millis={entry.created_at * 1000} /></td>
@@ -129,7 +129,7 @@ function AccountList({ api, snapshot, leaving, visible }: { api: AuthorityClient
   return <div className="view"><h1>{t.accounts}</h1><AccountOverview snapshot={snapshot} /><AccountLookup api={api} visible={visible} leaving={leaving} />
     <ReadError error={list.error} retry={list.retry} />
     {!page && list.busy && <p className="resource-loading" role="status"><Icon name="loader" />{t.loadingAccounts}</p>}
-    {page && (page.entries.length ? <AccountsTable page={page} settings={snapshot.settings} restrictions={snapshot.restrictions} leaving={leaving} />
+    {page && (page.entries.length ? <AccountsTable page={page} settings={snapshot.settings} blocks={snapshot.blocks} leaving={leaving} />
       : <div className="panel"><EmptyState icon="user" title={t.noAccounts} /></div>)}
     {page?.next_cursor && <div className="actions"><button className="secondary" disabled={list.busy}
       onClick={loadMore}>{list.busy ? shared.loadingMore : shared.loadMore}</button></div>}
@@ -159,10 +159,10 @@ function AccountDetail({ id, refresh, ...access }: AccessProps & { id: string; r
   const read = useCallback((signal: AbortSignal) => bytes ? api.account(bytes, signal) : Promise.resolve(null), [api, bytes])
   const resource = useResource(read)
   const account = resource.value
-  const stale = !!account && account.block_version > access.restrictions.version
+  const stale = !!account && account.block_version > access.blocks.version
   useEffect(() => { if (stale) refresh() }, [stale, refresh])
-  const blocked = account && account.block_version >= access.restrictions.version ? account.restricted
-    : !!bytes && directlyRestricted(access.restrictions, { kind: 'account', id: bytes })
+  const blocked = account && account.block_version >= access.blocks.version ? account.blocked
+    : !!bytes && directlyBlocked(access.blocks, { kind: 'account', id: bytes })
   return <div className="view"><BackLink href="#accounts">{t.backToAccounts}</BackLink>
     <h1>{account?.username || account?.nickname || t.accountDetails}</h1>
     <ReadError error={resource.error} retry={resource.retry} />

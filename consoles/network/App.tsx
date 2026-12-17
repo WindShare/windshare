@@ -12,7 +12,7 @@ import { usePage } from '../ui/location'
 import { AuthorityClient } from './api'
 import { EnrollNode } from './onboarding'
 import { encode } from './identity'
-import type { NodeDetails, Restrictions, Snapshot } from './model'
+import type { Blocks, NodeDetails, Snapshot } from './model'
 import { LookupNode, NodeDetail, Nodes } from './nodes'
 import { Community } from './community'
 import { useCommunity } from './community/use-community'
@@ -41,7 +41,7 @@ function WorkspaceRefreshAction({ busy, idleLabel, busyLabel, onRefresh }: {
   </button>
 }
 
-function newerRestrictions(current: Restrictions, incoming: Restrictions): Restrictions {
+function newerBlocks(current: Blocks, incoming: Blocks): Blocks {
   return incoming.version > current.version ? incoming : current
 }
 
@@ -53,9 +53,9 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
   const [page, id] = usePage().split('/')
   // A lookup, a write receipt and a full refresh can arrive in any order. Only the
   // block version orders them, and none of them should cancel an unrelated read.
-  const [restrictions, acceptRestrictions] = useReducer(newerRestrictions, incoming.restrictions)
-  if (incoming.restrictions.version > restrictions.version) acceptRestrictions(incoming.restrictions)
-  const snapshot = { ...incoming, restrictions }
+  const [blocks, acceptBlocks] = useReducer(newerBlocks, incoming.blocks)
+  if (incoming.blocks.version > blocks.version) acceptBlocks(incoming.blocks)
+  const snapshot = { ...incoming, blocks }
   const directory = snapshot.directory
   const editor = usePolicyEditor(snapshot.settings)
   const community = page === 'community'
@@ -80,7 +80,7 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
     } }))
   }
 
-  const access = { api, restrictions, acceptRestrictions }
+  const access = { api, blocks, acceptBlocks }
 
   function refreshCurrent(): Promise<void> {
     if (page === 'accounts') setAccountRevision(current => ({ ...current, list: current.list + 1 }))

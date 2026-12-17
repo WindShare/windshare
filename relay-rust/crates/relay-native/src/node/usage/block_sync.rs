@@ -17,6 +17,12 @@ struct Snapshot {
     after: Option<BlockEntry>,
 }
 
+enum PageOutcome {
+    Page,
+    Installed,
+    Superseded(u64),
+}
+
 impl Snapshot {
     fn begin(&mut self, version: u64) {
         if self.blocks.version != version {
@@ -55,7 +61,7 @@ impl Reporter {
             while let Some(version) = session.pending(self.node.access.block_version(issuer)) {
                 draft.begin(version);
                 match self.fetch_block_page(issuer, &mut draft).await {
-                    Ok(Some(current)) => {
+                    Ok(PageOutcome::Superseded(current)) => {
                         session.progress(current);
                         if let Some(backoff) = &mut contention {
                             let delay = backoff.record_failure(FailureClass::Transient, None);
@@ -71,7 +77,11 @@ impl Reporter {
                             contention = Some(Backoff::new(policy));
                         }
                     }
-                    Ok(None) => session.progress(version),
+                    Ok(PageOutcome::Installed) => {
+                        contention = None;
+                        session.progress(version);
+                    }
+                    Ok(PageOutcome::Page) => session.progress(version),
                     Err(error) => session.retry(SyncStream::Blocks, issuer, error).await,
                 }
             }
@@ -82,7 +92,7 @@ impl Reporter {
         &self,
         issuer: Issuer,
         draft: &mut Snapshot,
-    ) -> Result<Option<u64>, AuthorityError> {
+    ) -> Result<PageOutcome, AuthorityError> {
         let version = draft.blocks.version;
         let (generation, page) = self.block_page(issuer, version, draft.after).await?;
         match page {
@@ -92,7 +102,7 @@ impl Reporter {
                         "authority block version rollback"
                     )));
                 }
-                Ok(Some(current))
+                Ok(PageOutcome::Superseded(current))
             }
             PageResult::Page { entries, more } => {
                 if let Err(error) = draft.append(entries, more) {
@@ -102,8 +112,9 @@ impl Reporter {
                 if !more {
                     self.install_blocks(issuer, generation, std::mem::take(draft).blocks)
                         .await?;
+                    return Ok(PageOutcome::Installed);
                 }
-                Ok(None)
+                Ok(PageOutcome::Page)
             }
         }
     }

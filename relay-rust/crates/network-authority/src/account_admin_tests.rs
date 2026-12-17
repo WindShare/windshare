@@ -197,7 +197,7 @@ fn blocked_account_diagnostics_are_read_only_numeric_and_bounded() {
     authority.set_block(BlockEntry::Account(id), true).unwrap();
     let writes = authority.store.put_count;
     let details = authority.account_by_id(ADMIN, &text).unwrap();
-    assert!(details.restricted && details.has_older_usage);
+    assert!(details.blocked && details.has_older_usage);
     assert_eq!(
         (
             details.today_day,

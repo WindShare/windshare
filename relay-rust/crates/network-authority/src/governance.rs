@@ -149,7 +149,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             serde_json::json!({"username":username,"settings":settings,"account_count":account_count,
             "registration_mode":registration_mode,"email_configured":email_configured,
             "reviews":reviews,"node_page":self.node_page(None)?,
-            "restrictions":self.blocks()?}),
+            "blocks":self.blocks()?}),
         )
     }
 }

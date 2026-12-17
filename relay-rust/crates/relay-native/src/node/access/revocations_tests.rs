@@ -141,3 +141,43 @@ fn pruning_rechecks_renewals_and_durable_or_live_references_before_deleting() {
     assert!(service.allowed(share(1), ticket.attribution()));
     assert_eq!(service.revocation_seq(issuer), 2);
 }
+
+#[test]
+fn restore_access_merges_revocations_monotonically() {
+    let (service, ticket, ..) = identity();
+    let issuer = ticket.issuer;
+    let id = ticket.credential;
+    service
+        .apply_revocations(
+            issuer,
+            RevocationState {
+                seq: 5,
+                credentials: [(id, NOW + 100)].into(),
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+    service
+        .restore_access(
+            AccessSnapshot {
+                authorities: vec![],
+                blocks: vec![],
+                revocations: [(
+                    issuer,
+                    RevocationState {
+                        seq: 3,
+                        credentials: [(id, NOW + 10), ([9; 16], NOW + 20)].into(),
+                    },
+                )]
+                .into(),
+                quotas: vec![],
+                quota_day_floor: 0,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(service.revocation_seq(issuer), 5);
+    assert!(!service.has_expired_revocations(NOW + 15));
+    assert!(service.has_expired_revocations(NOW + 20));
+    assert!(!service.allowed(share(1), ticket.attribution()));
+}

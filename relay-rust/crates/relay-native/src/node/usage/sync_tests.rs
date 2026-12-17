@@ -2,6 +2,8 @@ use super::*;
 use std::collections::VecDeque;
 use windshare_relay_access::{
     revocations::{self, RevocationBody, RevocationRequest, RevocationResult, RevokedCredential},
+    ticket::TICKET_LIFETIME,
+    trust::CLOCK_SKEW,
     usage::{STATUS_BATCH_ENTRIES, SyncWatermarks},
 };
 
@@ -105,6 +107,89 @@ async fn consecutive_superseded_rounds_back_off_across_page_success_and_new_targ
     assert!(state.block_times[4] - state.block_times[3] >= BASE);
     assert!(state.block_times[6] - state.block_times[5] >= 2 * BASE);
     drop(state);
+}
+
+#[tokio::test]
+async fn installed_block_snapshot_resets_superseded_contention_within_session() {
+    let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
+    mock.block_version = 2;
+    mock.block_pages = vec![vec![BlockEntry::Share([42; 12])]];
+    let signals = Arc::new(SyncSignals::default());
+    let hook_signals = Arc::clone(&signals);
+    mock.on_block_page_served = Some(Box::new(move |version, more, block_version| {
+        if version == 2 && !more {
+            publish(&hook_signals, 3, 0, 0);
+            *block_version = 4;
+        }
+    }));
+    let harness = TestHarness::start(mock, false).await;
+    let updates = signals.blocks.subscribe();
+    let access = harness.reporter.node.access.clone();
+    let task = tokio::spawn(async move {
+        harness
+            .reporter
+            .sync_blocks(updates, fast_sync_policy(LONG, LONG))
+            .await;
+    });
+    publish(&signals, 1, 0, 0);
+    // Without resetting contention on install, v3 -> Superseded(4) would sleep LONG (5s).
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        wait_until(|| access.block_version(harness.issuer) == 4),
+    )
+    .await
+    .expect("completed snapshot must clear prior supersede backoff");
+    harness.state.lock().unwrap().on_block_page_served = None;
+    drop(signals);
+    task.await.unwrap();
+    assert_eq!(
+        harness
+            .state
+            .lock()
+            .unwrap()
+            .block_requests
+            .iter()
+            .map(|r| r.0)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+}
+
+#[tokio::test]
+async fn revocation_rejection_and_rate_limits_hold_across_watermark_and_recovery_changes() {
+    for status in [StatusCode::BAD_REQUEST, StatusCode::TOO_MANY_REQUESTS] {
+        let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
+        mock.revocations.responses = [Err(status), Ok(page(2))].into();
+        let harness = TestHarness::start(mock, false).await;
+        let access = harness.reporter.node.access.clone();
+        let signals = SyncSignals::default();
+        let updates = signals.revocations.subscribe();
+        let task = tokio::spawn(async move {
+            harness
+                .reporter
+                .sync_revocations(updates, fast_sync_policy(BASE, BASE))
+                .await;
+        });
+        publish(&signals, 0, 1, 0);
+        wait_until(|| {
+            !harness
+                .state
+                .lock()
+                .unwrap()
+                .revocations
+                .requests
+                .is_empty()
+        })
+        .await;
+        publish(&signals, 0, 2, 1);
+        wait_until(|| access.revocation_seq(harness.issuer) == 2).await;
+        drop(signals);
+        task.await.unwrap();
+        let state = harness.state.lock().unwrap();
+        assert_eq!(state.revocations.requests.len(), 2);
+        assert!(state.revocations.times[1] - state.revocations.times[0] >= BASE);
+        drop(state);
+    }
 }
 
 #[tokio::test]
@@ -312,6 +397,18 @@ async fn gap_checks_every_resident_batch_before_the_floor_can_advance() {
     assert!(!allowed(0));
     assert!(allowed(1));
     assert!(!allowed(1024));
+    // Checked revocations survive past grace_expiry across the full ticket validity window
+    // even after the resident share drops and before any follow-up Pull finishes.
+    drop(residents);
+    let after_gap = harness.store.initialize_control(harness.wall_now).unwrap();
+    let checked_log = &after_gap.revocations[&harness.issuer];
+    for id in [1u128, 1025] {
+        assert!(
+            checked_log.credentials[&id.to_be_bytes()]
+                >= harness.wall_now + TICKET_LIFETIME + CLOCK_SKEW
+        );
+    }
+    assert!(!access.has_expired_revocations(harness.wall_now + 3600));
     let state = harness.state.lock().unwrap();
     assert_eq!(state.revocations.requests.len(), 6);
     assert!(

@@ -13,6 +13,16 @@ pub struct RevocationState {
     pub credentials: BTreeMap<CredentialId, u64>,
 }
 
+impl RevocationState {
+    pub(crate) fn merge(&mut self, next: Self) {
+        self.seq = self.seq.max(next.seq);
+        for (id, expiry) in next.credentials {
+            let previous = self.credentials.entry(id).or_default();
+            *previous = (*previous).max(expiry);
+        }
+    }
+}
+
 impl State {
     fn ticket_key(&self, attribution: Attribution) -> Option<Key> {
         match attribution {
@@ -74,12 +84,7 @@ impl Service {
                     actual == issuer && page.credentials.contains_key(&id)
                 })
             });
-        let current = state.revocations.entry(issuer).or_default();
-        current.seq = page.seq;
-        for (id, expiry) in page.credentials {
-            let previous = current.credentials.entry(id).or_default();
-            *previous = (*previous).max(expiry);
-        }
+        state.revocations.entry(issuer).or_default().merge(page);
         drop(state);
         if affected {
             self.changes.send_modify(|version| *version += 1);

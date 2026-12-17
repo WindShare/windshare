@@ -48,7 +48,7 @@ pub struct AccountDetails {
     pub daily_limit_bytes: u64,
     pub daily_priority_seconds: u64,
     pub remaining_bytes: u64,
-    pub restricted: bool,
+    pub blocked: bool,
     pub block_version: u64,
     pub entitlement_version: u64,
     pub recent_usage: Vec<DailyUsage>,
@@ -160,7 +160,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let today_usage = self.daily_usage(&id, policy.day)?;
         let entitlement = policy.evaluate(&today_usage)?;
         let summary = account_summary_with_usage(account, &today_usage);
-        let restricted = self.blocked(BlockEntry::Account(id))?;
+        let blocked = self.blocked(BlockEntry::Account(id))?;
         let (recent_usage, has_older_usage) = self.recent_usage(&id)?;
         Ok(AccountDetails {
             summary,
@@ -168,7 +168,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             daily_limit_bytes: policy.daily_bytes,
             daily_priority_seconds: policy.daily_priority_seconds,
             remaining_bytes: entitlement.remaining_bytes,
-            restricted,
+            blocked,
             block_version: self.block_version()?,
             entitlement_version: entitlement.version,
             recent_usage,

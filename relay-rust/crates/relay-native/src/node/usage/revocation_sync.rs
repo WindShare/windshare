@@ -13,6 +13,8 @@ use windshare_relay_access::{
         PAGE_ENTRIES, REVOCATIONS_REQUEST_DOMAIN, REVOCATIONS_RESPONSE_DOMAIN, RevocationBody,
         RevocationRequest, RevocationResult, RevokedCredential,
     },
+    ticket::TICKET_LIFETIME,
+    trust::CLOCK_SKEW,
     usage::STATUS_BATCH_ENTRIES,
 };
 use windshare_relay_core::lifecycle::SENDER_GRACE;
@@ -22,6 +24,21 @@ const LOCAL_REVOCATION_GRACE_MARGIN: u64 = 5 * 60;
 const fn grace_expiry(now: u64) -> u64 {
     now.saturating_add(SENDER_GRACE.as_secs())
         .saturating_add(LOCAL_REVOCATION_GRACE_MARGIN)
+}
+
+// Check queries permanent credential state, which can hit credentials revoked after
+// floor_seq whose tickets are still usable if the follow-up Pull stalls. Retain them
+// across the full ticket validity window so housekeeping cannot prune them early.
+const fn check_expiry(now: u64) -> u64 {
+    let ticket_window = now
+        .saturating_add(TICKET_LIFETIME)
+        .saturating_add(CLOCK_SKEW);
+    let grace = grace_expiry(now);
+    if ticket_window > grace {
+        ticket_window
+    } else {
+        grace
+    }
 }
 
 fn page_delta(
@@ -217,7 +234,7 @@ impl Reporter {
             resident_credentials = residents.len(),
             revoked_found = revoked.len()
         );
-        let expiry = grace_expiry(super::super::now().unsigned_abs());
+        let expiry = check_expiry(super::super::now().unsigned_abs());
         Ok(RevocationState {
             seq: floor_seq,
             credentials: revoked.into_iter().map(|id| (id, expiry)).collect(),

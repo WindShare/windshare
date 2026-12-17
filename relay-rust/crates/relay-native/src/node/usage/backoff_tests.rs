@@ -191,6 +191,8 @@ enum MockResponse {
     Error(StatusCode, Option<&'static str>),
 }
 
+type BlockPageHook = Box<dyn FnMut(u64, bool, &mut u64) + Send>;
+
 struct MockAuthority {
     root: ed25519_dalek::SigningKey,
     signing: ed25519_dalek::SigningKey,
@@ -207,6 +209,7 @@ struct MockAuthority {
     fail_second_page_remaining: usize,
     supersede_remaining: usize,
     block_times: Vec<Instant>,
+    on_block_page_served: Option<BlockPageHook>,
     revocations: sync_tests::Revocations,
 }
 
@@ -238,6 +241,7 @@ impl MockAuthority {
             fail_second_page_remaining: 0,
             supersede_remaining: 0,
             block_times: Vec::new(),
+            on_block_page_served: None,
             revocations: sync_tests::Revocations::default(),
         }
     }
@@ -409,6 +413,10 @@ impl MockAuthority {
             .cloned()
             .unwrap_or_default();
         let more = page_index + 1 < self.block_pages.len();
+        if let Some(mut hook) = self.on_block_page_served.take() {
+            hook(request.version, more, &mut self.block_version);
+            self.on_block_page_served = Some(hook);
+        }
         let payload = self.sign_reply(
             blocks::BLOCKS_RESPONSE_DOMAIN,
             request.id,

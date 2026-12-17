@@ -90,6 +90,8 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(missingCookie.value.reason, 'administrator_session');
   const consoleState = (await call('/v1/admin/console', undefined, { admin: true, method: 'GET' })).value;
   assert.equal(consoleState.username, administrator.username);
+  assert.deepEqual(consoleState.blocks, { version: 0, shares: [], accounts: [] });
+  assert.equal(consoleState.restrictions, undefined);
   await call('/v1/admin/settings', { registration: 'automatic' }, { admin: true, method: 'PATCH' });
   const secret = randomBytes(32).toString('base64url');
   const first = (await call('/v1/accounts', { client_secret: secret })).value;
@@ -270,7 +272,7 @@ test('the local Worker preserves account and node policy across signed reports a
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret, status: 403 });
   const blocked = await status();
   const { value: account } = await call(accountDetail, undefined, adminGet);
-  assert(account.restricted && account.has_password);
+  assert(account.blocked && account.has_password);
   assert.equal(account.block_version, blocked.sync.block_version);
   assert.deepEqual(account.recent_usage.find(entry => entry.day === day), { day, bytes: 12345, priority_seconds: 2 });
   const requestPage = version => nodeRequest('/v1/node/blocks',

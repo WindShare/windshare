@@ -100,7 +100,13 @@ impl Service {
         for (issuer, blocks) in snapshot.blocks {
             state.blocks.entry(issuer).or_default().advance(blocks);
         }
-        state.revocations = snapshot.revocations;
+        for (issuer, revocations) in snapshot.revocations {
+            state
+                .revocations
+                .entry(issuer)
+                .or_default()
+                .merge(revocations);
+        }
         let mut quotas_changed = state.quotas.retire_before(snapshot.quota_day_floor, now) != 0;
         for (key, quota) in snapshot.quotas {
             quotas_changed |= state.quotas.advance(key, quota, now);

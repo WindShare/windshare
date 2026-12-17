@@ -3,7 +3,7 @@ import { networkCopy } from './locales'
 import { request, RequestError, type FaultMessage } from '../ui/request'
 import { decode, encode } from './identity'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
-import type { AccountDetails, AccountPage, AccountSummary, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, FleetAction, PolicyChange, PolicySnapshot, Restrictions, SettingsChanges, Snapshot, Target } from './model'
+import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
 
 function nodeHttpStatus(fault: Readonly<Record<string, unknown>>): Message {
   const status = typeof fault.status === 'number' && Number.isInteger(fault.status) ? fault.status : null
@@ -92,8 +92,8 @@ export class AuthorityClient {
     }
   }
 
-  restrictionsSince = (version: number, signal: AbortSignal) =>
-    this.read<Restrictions | null>('blocks?version=' + version, signal)
+  blocksSince = (version: number, signal: AbortSignal) =>
+    this.read<Blocks | null>('blocks?version=' + version, signal)
   accounts = (signal: AbortSignal, after?: string) =>
     this.read<AccountPage>(after === undefined ? 'accounts' : 'accounts?after=' + encodeURIComponent(after), signal)
   lookupAccount = async (query: string, signal: AbortSignal) => {
@@ -148,5 +148,5 @@ export class AuthorityClient {
   policy = (key: number[], change: PolicyChange) => this.write<NodeDetails>('nodes/policy', { key, change }, 'PUT')
   updateSettings = (changes: SettingsChanges) => this.write<PolicySnapshot>('settings', changes, 'PATCH')
   dismissReview = (count: number) => this.write<MilestoneReview[]>('reviews/dismiss', { count })
-  restrict = (target: Target, blocked: boolean) => this.write<Restrictions>('blocks', { ...target, blocked })
+  setBlock = (target: Target, blocked: boolean) => this.write<Blocks>('blocks', { ...target, blocked })
 }

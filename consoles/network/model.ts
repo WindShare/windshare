@@ -122,7 +122,7 @@ export interface AccountDetails extends AccountSummary {
   daily_limit_bytes: number
   daily_priority_seconds: number
   remaining_bytes: number
-  restricted: boolean
+  blocked: boolean
   block_version: number
   entitlement_version: number
   recent_usage: DailyUsage[]
@@ -153,14 +153,14 @@ export interface PolicySnapshot {
   registration_mode: RegistrationMode
 }
 export type Target = { kind: 'share' | 'account'; id: number[] }
-export interface Restrictions { version: number; shares: number[][]; accounts: number[][] }
+export interface Blocks { version: number; shares: number[][]; accounts: number[][] }
 export interface MilestoneReview { count: number; reached_at: number }
 export interface Snapshot extends PolicySnapshot {
   username: string | null
   csrf: string
   node_page: NodePage
   directory: Publication
-  restrictions: Restrictions
+  blocks: Blocks
   email_configured: boolean
   account_count: number
   reviews: MilestoneReview[]

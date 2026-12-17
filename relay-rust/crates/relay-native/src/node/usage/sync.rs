@@ -117,15 +117,30 @@ impl<'a> SyncSession<'a> {
         issuer: Issuer,
         error: AuthorityError,
     ) {
+        // Retired nodes receive 403 on sync endpoints while Status marks the channel Retired.
+        if error.class == FailureClass::Unauthorized
+            && self.signals.borrow().target == SyncTarget::Retired
+        {
+            tracing::info!(
+                event = "access_sync_suspended",
+                ?stream,
+                ?issuer,
+                target = self.target,
+                reason = "authority_retired_node",
+            );
+            self.failures.reset();
+            return;
+        }
         let delay = self.failures.record_failure(error.class, error.retry_after);
         tracing::warn!(event="access_sync_failed", ?stream, ?issuer, target=self.target,
             failure_class=error.class.as_str(), status=error.status, attempt=self.failures.attempts(),
             retry_in_secs=delay.as_secs(), %error);
-        let recoverable = match error.class {
-            FailureClass::Rejected => false,
-            FailureClass::RateLimited => stream == SyncStream::Revocations,
-            FailureClass::Unauthorized | FailureClass::Transient => true,
-        };
+        // Rejected (4xx) and RateLimited (429 / Retry-After) honor their own backoff window
+        // rather than letting a Status recovery bypass Retry-After or storm a rejecting endpoint.
+        let recoverable = matches!(
+            error.class,
+            FailureClass::Unauthorized | FailureClass::Transient
+        );
         if self.wait(delay, recoverable).await {
             self.failures.reset();
         }
