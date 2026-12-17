@@ -215,7 +215,7 @@ func TestStoppedShareRecoveryRetiresRetainedOutputAuthority(t *testing.T) {
 				})
 			})
 			recovery := completed.Value.Recovery
-			if attempts != 1 || prompts != 0 || authority.discards != test.discards ||
+			if attempts != 1 || prompts != 0 || authority.discards != test.discards || authority.retires != 0 ||
 				recovery.ShareStop != ShareStopRelays || recovery.Reason != test.reason ||
 				recovery.NeedsInspection() != test.inspection ||
 				recovery.Retryable() || recovery.Retention != test.retention {

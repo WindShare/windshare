@@ -543,6 +543,9 @@ func DiscardOperation(
 		// lease release is not misclassified as an unclosed destination handle.
 		return summary, freezeFailure(DiagnoseFailure(FailureDurability, removeErr), closeErr)
 	}
+	if readErr == nil && state.hasMeta {
+		_, _ = pruneEmptyResultRoot(root, state.meta)
+	}
 	if closeErr != nil {
 		return summary, DiagnoseFailure(FailureClose, closeErr)
 	}

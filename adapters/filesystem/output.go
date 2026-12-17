@@ -146,6 +146,10 @@ func (control outputOperationControl) Discard(ctx context.Context) error {
 	return sealOutputError(control.operation.Discard(ctx))
 }
 
+func (control outputOperationControl) Retire(ctx context.Context) error {
+	return sealOutputError(control.operation.Retire(ctx))
+}
+
 func (control outputOperationControl) NameAdjustments() output.NameAdjustmentSummary {
 	summary := control.operation.NameAdjustments()
 	if summary.Count == 0 {
