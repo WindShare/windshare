@@ -54,9 +54,12 @@ fn full_role_budgets_allow_authenticated_stop_without_refunding_delivery() {
     submit_frames(&mut relay, session, flows[0], 1, fixture.at);
     assert_eq!(relay.connection_usage().senders, 1);
     assert_eq!(relay.connection_usage().receivers, 1);
-    for (index, frames) in [
-        &["joinB64"][..],
-        &["resumeInitB64", "resumeCredentialB64"][..],
+    for (index, (expected_role, frames)) in [
+        (crate::handshake::ConnectionRole::Receiver, &["joinB64"][..]),
+        (
+            crate::handshake::ConnectionRole::Sender,
+            &["resumeInitB64", "resumeCredentialB64"][..],
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -79,6 +82,29 @@ fn full_role_budgets_allow_authenticated_stop_without_refunding_delivery() {
             );
         }
         assert_eq!(last.refusal, Some(Error::Capacity));
+        assert!(relay.observer().0.iter().any(|obs| matches!(
+            obs,
+            Observation::Relay {
+                connection: Some(target),
+                decision: RelayDecision::RoleCapacity {
+                    role,
+                    usage: ConnectionUsage {
+                        senders: 1,
+                        receivers: 1,
+                        controls: 1,
+                    },
+                },
+                ..
+            } if *target == candidate && *role == expected_role
+        )));
+        assert!(!relay.observer().0.iter().any(|obs| matches!(
+            obs,
+            Observation::Relay {
+                connection: Some(target),
+                decision: RelayDecision::HostRoleCapacity { .. },
+                ..
+            } if *target == candidate
+        )));
         let _ = relay.handle(Input::Closed(candidate), fixture.at);
     }
     // A duplicate fresh registration on a published share is refused by lifecycle
@@ -498,12 +524,18 @@ fn attempt_reserve_protects_burst_headroom_and_refills() {
     assert!(!rate.attempt_with_reserve(UnixMillis(50), 0));
 }
 
+const DENY_RETRY: crate::error_frame::RetryAfter =
+    match crate::error_frame::RetryAfter::from_millis(250) {
+        Some(value) => value,
+        None => unreachable!(),
+    };
+
 struct DenyGate(usize);
 
 impl RoleGate for DenyGate {
     fn admit(&mut self, _connection: ConnectionRef, _request: RoleRequest<'_>) -> RoleDecision {
         self.0 += 1;
-        RoleDecision::Refuse(crate::error_frame::RetryAfter::from_millis(250).unwrap())
+        RoleDecision::Refuse(DENY_RETRY)
     }
 }
 
@@ -621,8 +653,26 @@ fn vacant_join_bypasses_role_gate_and_host_refusal_cancels_fresh_reservation() {
         Output::Send {
             connection: target,
             control: Control::Error(crate::error_frame::ErrorFrame::Admission(retry)),
+        } if *target == fresh && *retry == DENY_RETRY
+    )));
+    assert!(relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: decision @ RelayDecision::HostRoleCapacity {
+                role: crate::handshake::ConnectionRole::Sender,
+                retry_after: DENY_RETRY,
+            },
+            ..
+        } if *target == fresh && decision.is_admission_refusal()
+    )));
+    assert!(!relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::RoleCapacity { .. },
+            ..
         } if *target == fresh
-            && *retry == crate::error_frame::RetryAfter::from_millis(250).unwrap()
     )));
     assert_eq!(relay.lifecycle.phase(), Phase::Vacant);
     assert_eq!(relay.connection_usage().senders, 0);
@@ -686,7 +736,7 @@ fn full_sessions_and_saturated_owner_flows_refuse_join_before_role_gate() {
         obs,
         Observation::Relay {
             connection: Some(target),
-            decision: RelayDecision::RoleCapacity { .. },
+            decision: RelayDecision::RoleCapacity { .. } | RelayDecision::HostRoleCapacity { .. },
             ..
         } if *target == candidate
     )));
@@ -761,4 +811,61 @@ fn full_sessions_and_saturated_owner_flows_refuse_join_before_role_gate() {
             ..
         } if *target == newcomer && *owner == connection(1)
     )));
+}
+
+#[test]
+fn host_role_gate_refusal_on_join_emits_host_role_capacity_not_per_share_role_capacity() {
+    let fixture = Fixture::new();
+    let mut relay = bounded(&fixture, 2, 2, 2);
+    fixture.register(&mut relay);
+
+    let mut gate = DenyGate(0);
+    let joiner = connection(2);
+    assert_eq!(
+        relay.handle(Input::Connected(joiner), fixture.at).refusal,
+        None
+    );
+    let join = fixture.frame("joinB64");
+    let refused = relay.handle_with(
+        Input::Control {
+            connection: joiner,
+            frame: &join,
+        },
+        fixture.at,
+        &mut gate,
+    );
+    assert_eq!(gate.0, 1);
+    assert_eq!(refused.refusal, Some(Error::Capacity));
+    assert_eq!(relay.connection_usage().receivers, 0);
+    assert!(refused.outputs.iter().any(|output| matches!(
+        output,
+        Output::Send {
+            connection: target,
+            control: Control::Error(crate::error_frame::ErrorFrame::Admission(retry)),
+        } if *target == joiner && *retry == DENY_RETRY
+    )));
+    assert!(relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: decision @ RelayDecision::HostRoleCapacity {
+                role: crate::handshake::ConnectionRole::Receiver,
+                retry_after: DENY_RETRY,
+            },
+            ..
+        } if *target == joiner && decision.is_admission_refusal()
+    )));
+    assert!(!relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::RoleCapacity { .. },
+            ..
+        } if *target == joiner
+    )));
+    assert!(!RelayDecision::Connected.is_admission_refusal());
+    assert!(
+        !RelayDecision::RoleAdmitted(crate::handshake::ConnectionRole::Receiver)
+            .is_admission_refusal()
+    );
 }

@@ -156,10 +156,7 @@ impl<O: Observer> ShareRelay<O> {
         if let RoleDecision::Refuse(retry_after) = gate.admit(connection, request) {
             self.trace(
                 Some(connection),
-                RelayDecision::RoleCapacity {
-                    role,
-                    usage: self.connection_usage(),
-                },
+                RelayDecision::HostRoleCapacity { role, retry_after },
                 now,
             );
             return Err((Error::Capacity, retry_after));

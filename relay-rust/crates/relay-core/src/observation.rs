@@ -64,6 +64,10 @@ pub enum RelayDecision {
         role: crate::handshake::ConnectionRole,
         usage: crate::share::ConnectionUsage,
     },
+    HostRoleCapacity {
+        role: crate::handshake::ConnectionRole,
+        retry_after: crate::error_frame::RetryAfter,
+    },
     SessionCapacity {
         active: usize,
         limit: usize,
@@ -92,6 +96,43 @@ pub enum RelayDecision {
     #[cfg(feature = "hibernation")]
     InvalidSnapshot,
     Rejected(crate::share::Error),
+}
+
+impl RelayDecision {
+    /// Exhaustive classification so new capacity or authorization refusals
+    /// cannot silently drop out of host admission-refusal metrics.
+    pub const fn is_admission_refusal(self) -> bool {
+        match self {
+            Self::ControlCapacity { .. }
+            | Self::HandshakeRateLimited
+            | Self::RegistrationRefused(_)
+            | Self::RoleCapacity { .. }
+            | Self::HostRoleCapacity { .. }
+            | Self::SessionCapacity { .. }
+            | Self::OwnerFlowCapacity { .. } => true,
+            Self::Connected
+            | Self::Closing
+            | Self::Disconnected
+            | Self::Closed
+            | Self::ProbeAccepted { .. }
+            | Self::ProbeRejected { .. }
+            | Self::ConnectionSilent { .. }
+            | Self::ResponsibilityReleased
+            | Self::StopAcknowledged { .. }
+            | Self::RegistrationAuthorized(_)
+            | Self::RoleAdmitted(_)
+            | Self::CollectedSessionInput { .. }
+            | Self::StaleCompletion(_)
+            | Self::StorageUncertain(_)
+            | Self::WorkIssued(_)
+            | Self::WorkCompleted { .. }
+            | Self::HandshakeClosed(_)
+            | Self::Restored { .. }
+            | Self::Rejected(_) => false,
+            #[cfg(feature = "hibernation")]
+            Self::ResponsibilityRestored { .. } | Self::InvalidSnapshot => false,
+        }
+    }
 }
 
 /// Synchronous sinks must not re-enter the relay. Payload bytes never enter this API.
