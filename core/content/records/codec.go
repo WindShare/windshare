@@ -109,16 +109,25 @@ func decodeRevision(plaintext []byte, expectedShare catalog.ShareInstance, expec
 	return content.BindRevisionMetadata(descriptor, metadata), nil
 }
 
-func encodeBlock(record BlockRecord) ([]byte, error) {
-	descriptor := record.descriptor
-	return recordEncMode.Marshal(map[uint64]any{
+// blockIdentityFields holds keys 0 through 4 of a block record, which bind the
+// payload to one block of one revision. encodeBlock adds the payload under
+// key 5, and blockPrefix recognizes the same layout.
+func blockIdentityFields(descriptor content.FileRevisionDescriptor, index uint64) map[uint64]any {
+	return map[uint64]any{
 		0: uint64(SchemaVersion),
 		1: descriptor.ShareInstance().Bytes(),
 		2: descriptor.FileID().Bytes(),
 		3: descriptor.FileRevision().Bytes(),
-		4: record.index,
-		5: record.data,
-	})
+		4: index,
+	}
+}
+
+const blockPayloadKey = uint64(5)
+
+func encodeBlock(record BlockRecord) ([]byte, error) {
+	fields := blockIdentityFields(record.descriptor, record.index)
+	fields[blockPayloadKey] = record.data
+	return recordEncMode.Marshal(fields)
 }
 
 func decodeBlock(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
@@ -187,19 +196,13 @@ func expectedBlockData(plaintext []byte, expected content.FileRevisionDescriptor
 // key 5 and the payload's byte-string head. Deterministic CBOR orders the
 // single-byte integer keys numerically, so the payload is always last.
 func blockPrefix(descriptor content.FileRevisionDescriptor, index, length uint64) ([]byte, error) {
-	identity, err := recordEncMode.Marshal(map[uint64]any{
-		0: uint64(SchemaVersion),
-		1: descriptor.ShareInstance().Bytes(),
-		2: descriptor.FileID().Bytes(),
-		3: descriptor.FileRevision().Bytes(),
-		4: index,
-	})
-	const fivePairMap, sixPairMap, payloadKey = 0xa5, 0xa6, 0x05
+	identity, err := recordEncMode.Marshal(blockIdentityFields(descriptor, index))
+	const fivePairMap, sixPairMap = 0xa5, 0xa6
 	if err != nil || len(identity) == 0 || identity[0] != fivePairMap {
 		return nil, ErrInvalidRecord
 	}
 	identity[0] = sixPairMap
-	return appendByteStringHead(append(identity, payloadKey), length), nil
+	return appendByteStringHead(append(identity, byte(blockPayloadKey)), length), nil
 }
 
 // appendByteStringHead appends the shortest CBOR major type 2 head, which
