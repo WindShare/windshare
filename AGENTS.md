@@ -16,7 +16,6 @@
 ### docs
 
 - Doc Maintenance: Keep concise, avoid redundancy, clean up outdated content promptly to reduce AI context usage. Keep only what is needed to understand the system's shape and vocabulary; added detail is a regression, not an improvement.
-- Use English as much as possible to make it easier for international developers.
 
 ### Go Specifics
 - **Accept Interfaces, Return Structs**: Define interfaces where they are used (consumer side), not where they are implemented. The bigger the interface, the weaker the abstraction.
