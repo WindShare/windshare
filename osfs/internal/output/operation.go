@@ -535,12 +535,19 @@ func (op *Operation) Discard(ctx context.Context) error {
 	root := a.root
 	a.stage = stageStopped
 	opDirName := op.opDirName
+	var meta taskMeta
+	if op.journal != nil {
+		meta = op.journal.meta()
+	}
 	a.mu.Unlock()
 
 	// Acquire the directory lock before closing op so task.lock is never
 	// released ahead of directory removal.
 	retired, retireErr := retireControlDir(root, opDirName, op.retirementHooks())
 	op.recordRetirement(retired)
+	if retired {
+		pruneEmptyResultRoot(root, meta)
+	}
 	if retireErr != nil {
 		nativeClass, _ := ClassifyNativeError(retireErr)
 		emitTrace(a.diagnostics, traceEvent{
