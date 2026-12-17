@@ -41,6 +41,7 @@ func OpenChildFileRetry(*Dir, string, int, fs.FileMode, OpenRetryProfile) (*os.F
 func LstatChild(*Dir, string) (EntryKind, uint64, error)   { return 0, 0, ErrUnsupportedOutput }
 func MkdirChild(*Dir, string, fs.FileMode) error           { return ErrUnsupportedOutput }
 func removeEmptyDir(string) error                          { return ErrUnsupportedOutput }
+func RemoveEmptyChildDir(*Dir, string) error               { return ErrUnsupportedOutput }
 func RemoveChild(*Dir, string, bool) error                 { return ErrUnsupportedOutput }
 func ReadDirNames(*Dir) ([]string, error)                  { return nil, ErrUnsupportedOutput }
 func validateNativeName(string) error                      { return ErrUnsupportedOutput }

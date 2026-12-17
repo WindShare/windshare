@@ -10,6 +10,7 @@ import (
 	"sort"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/containerfs"
@@ -278,7 +279,7 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 		return RecoverySummary{}, false
 	}
 
-	if meta.Lifecycle == journalLifecycleCleanupPending {
+	if meta.cleanupPending() {
 		// Once retirement has started, partial files may already have been
 		// removed; omit stale per-item projections and surface cleanup-pending.
 		attention := meta.Attention
@@ -447,11 +448,22 @@ func projectItemBlockReason(reason transfer.ItemBlockReason) RecoveryItemBlockRe
 }
 
 // DiscardOperation deletes WindShare's private scratch directory for opID while
-// preserving every published and foreign file in the user's destination.
+// preserving every published and foreign file in the user's destination. For an
+// unfinished directory task that delivered no files, it also best-effort prunes
+// a verified result root holding only empty directories.
 func DiscardOperation(
 	ctx context.Context,
 	rootPath string,
 	opID receivecontract.OperationID,
+) (RecoverySummary, error) {
+	return DiscardOperationWithDiagnostics(ctx, rootPath, opID, diagnostics.Sink{})
+}
+
+func DiscardOperationWithDiagnostics(
+	ctx context.Context,
+	rootPath string,
+	opID receivecontract.OperationID,
+	sink diagnostics.Sink,
 ) (summary RecoverySummary, resultErr error) {
 	if ctx == nil || opID.IsZero() {
 		return RecoverySummary{}, ErrInvalidContract
@@ -473,9 +485,10 @@ func DiscardOperation(
 	}()
 
 	// Hold the directory lock across control-dir lookup, task-lock
-	// verification, handle release, and directory removal so no concurrent
-	// get or resume retry can reopen opID or observe a half-removed
-	// .windshare-tmp directory.
+	// verification, handle release, directory removal, and optional empty
+	// result-root pruning so no concurrent get or resume retry can reopen opID,
+	// observe a half-removed .windshare-tmp directory, or collide with an
+	// unpruned empty root.
 	dirLock, lockErr := containerfs.AcquireDirLock(root)
 	if lockErr != nil {
 		return RecoverySummary{}, DiagnoseFailure(FailureOpen, lockErr)
@@ -513,19 +526,29 @@ func DiscardOperation(
 		closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
 		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, ErrOperationChanged), closeErr)
 	}
-	if readErr == nil && state.hasMeta && state.meta.ResultRoot.Method == rootByMarker {
-		if err := discardResultMarker(root, state.meta); err != nil {
+
+	plan := planOfflineDiscard(state, readErr)
+
+	var marker verifiedMarkerRoot
+	defer marker.close()
+	if plan.hasResultRoot && state.meta.ResultRoot.Method == rootByMarker {
+		res, _ := state.meta.Intent.MaterializationPlan().DestinationReservation()
+		var markerErr error
+		marker, _, markerErr = prepareMarkerForRetirement(root, nil, res, containerfs.SetDirModifiedTime, plan.shouldPrune)
+		if markerErr != nil {
+			marker.close()
 			closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
-			return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureDurability, err), closeErr)
+			return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureDurability, markerErr), closeErr)
 		}
 	}
 	releaseErr := errors.Join(taskLock.Close(), opDir.Close())
 	if releaseErr != nil {
+		marker.close()
 		releaseErr = errors.Join(releaseErr, ctrlDir.Close(), dirLock.Close())
 		return RecoverySummary{}, DiagnoseFailure(FailureClose, releaseErr)
 	}
 
-	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName)
+	removeErr, ctrlCloseErr := removeOperationLocked(root, ctrlDir, opDirName, plan.mode)
 	summary = RecoverySummary{
 		valid:           true,
 		operationID:     opID,
@@ -537,47 +560,42 @@ func DiscardOperation(
 		summary.intentDigest = state.meta.Intent.Digest()
 	}
 	if removeErr != nil {
+		marker.close()
+		closeErr := errors.Join(ctrlCloseErr, dirLock.Close())
 		summary.state = RecoveryOperationCleanupPending
 		summary.attention = AttentionCleanup
 		// Keep scratch removal failure separate from FailureClose so clean
 		// lease release is not misclassified as an unclosed destination handle.
 		return summary, freezeFailure(DiagnoseFailure(FailureDurability, removeErr), closeErr)
 	}
-	if readErr == nil && state.hasMeta {
-		_, _ = pruneEmptyResultRoot(root, state.meta)
-	}
+	plan.executePostRemoval(ctx, root, state.meta, &marker, sink)
+	closeErr := errors.Join(ctrlCloseErr, dirLock.Close())
 	if closeErr != nil {
 		return summary, DiagnoseFailure(FailureClose, closeErr)
 	}
 	return summary, nil
 }
 
-func discardResultMarker(root *containerfs.Dir, meta taskMeta) error {
-	res, _ := meta.Intent.MaterializationPlan().DestinationReservation()
-	dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	_, err = removeResultMarker(dir, res, containerfs.SetDirModifiedTime)
-	return errors.Join(err, dir.Close())
-}
-
 // operationRetirementHooks coordinates releasing an active operation's open
 // handles during retireControlDir while ensuring failed retirement attempts
 // durably mark cleanup_pending before task.lock is released.
 type operationRetirementHooks struct {
-	// markCleanupPending records journalLifecycleCleanupPending on the open
-	// task journal only when retirement aborts before ctrlDir is usable, so
-	// normal completion and discard pay zero extra journal writes or fsyncs.
+	// mode distinguishes finished-operation scratch retirement from unfinished
+	// discard so failed retirement records the right pending lifecycle.
+	mode retirementMode
+	// markCleanupPending records cleanup_pending on the open task journal only
+	// when retirement aborts before ctrlDir is usable, so normal completion and
+	// discard pay zero extra journal writes or fsyncs.
 	markCleanupPending func()
 	// Keep ownership evidence intact when we cannot acquire the container lock.
 	removeMarker func() error
 	// release closes the operation's open handles (including journal and
 	// task.lock).
 	release func() error
+	// afterRemoved runs while dirLock is still held once opDir is absent on
+	// disk, serializing optional empty result-root pruning against concurrent
+	// destination admissions.
+	afterRemoved func()
 }
 
 func (h operationRetirementHooks) releaseForRemoval() error {
@@ -615,8 +633,8 @@ func (h operationRetirementHooks) abortBeforeRemove() error {
 // task.lock acquisition in this package is non-blocking.
 //
 // If retirement aborts before ctrlDir is usable (for example because Windows
-// temporarily locks .windshare-tmp), hooks.markCleanupPending writes
-// cleanup_pending through the still-open journal handle before releasing
+// temporarily locks .windshare-tmp), hooks.markCleanupPending writes the
+// pending lifecycle through the still-open journal handle before releasing
 // task.lock so recovery never misclassifies the stopped operation as resumable.
 func retireControlDir(root *containerfs.Dir, opDirName string, hooks operationRetirementHooks) (bool, error) {
 	return retireControlDirWith(root, opDirName, hooks, containerfs.AcquireDirLock, containerfs.OpenChildDir)
@@ -635,37 +653,45 @@ func retireControlDirWith(
 	}
 	ctrlDir, err := openCtrl(root, ControlDirName)
 	if errors.Is(err, fs.ErrNotExist) {
-		return true, errors.Join(hooks.releaseForRemoval(), dirLock.Close())
+		releaseErr := hooks.releaseForRemoval()
+		if releaseErr == nil && hooks.afterRemoved != nil {
+			hooks.afterRemoved()
+		}
+		return true, errors.Join(releaseErr, dirLock.Close())
 	}
 	if err != nil {
 		return false, errors.Join(err, hooks.abortBeforeRemove(), dirLock.Close())
 	}
 	if releaseErr := hooks.releaseForRemoval(); releaseErr != nil {
-		markOperationCleanupPending(ctrlDir, opDirName)
+		markOperationCleanupPending(ctrlDir, opDirName, hooks.mode)
 		return false, errors.Join(releaseErr, ctrlDir.Close(), dirLock.Close())
 	}
-	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName)
+	removeErr, ctrlCloseErr := removeOperationLocked(root, ctrlDir, opDirName, hooks.mode)
 	if removeErr != nil {
-		return false, errors.Join(removeErr, closeErr)
+		return false, errors.Join(removeErr, ctrlCloseErr, dirLock.Close())
 	}
-	return true, closeErr
+	if hooks.afterRemoved != nil {
+		hooks.afterRemoved()
+	}
+	return true, errors.Join(ctrlCloseErr, dirLock.Close())
 }
 
 // removeOperationLocked deletes opDirName while holding ctrlDir and dirLock,
-// removes .windshare-tmp while still holding dirLock when no other operations
-// remain, and always closes ctrlDir before releasing dirLock.
+// removes .windshare-tmp when no other operations remain, and always closes
+// ctrlDir before returning while leaving dirLock owned by the caller so any
+// post-removal result-root pruning stays serialized under dirLock.
 func removeOperationLocked(
 	root, ctrlDir *containerfs.Dir,
-	dirLock *containerfs.DirLock,
 	opDirName string,
-) (removeErr, closeErr error) {
+	mode retirementMode,
+) (removeErr, ctrlCloseErr error) {
 	removeErr = removeOperationDirectory(ctrlDir, opDirName)
 	if removeErr != nil {
 		// Record cleanup-pending only on the failure path so normal completion
 		// and discard pay zero extra journal writes or fsyncs, while subsequent
 		// list/reopen calls see that retirement already started.
-		markOperationCleanupPending(ctrlDir, opDirName)
-		return removeErr, errors.Join(ctrlDir.Close(), dirLock.Close())
+		markOperationCleanupPending(ctrlDir, opDirName, mode)
+		return removeErr, ctrlDir.Close()
 	}
 	names, listErr := containerfs.ReadDirNames(ctrlDir)
 	empty := listErr == nil
@@ -680,14 +706,14 @@ func removeOperationLocked(
 		// while keeping dirLock held across removal so concurrent receivers
 		// never observe a half-removed control directory.
 		_ = containerfs.RemoveChild(ctrlDir, authorityIDFile, false)
-		ctrlCloseErr := ctrlDir.Close()
+		ctrlCloseErr = ctrlDir.Close()
 		_ = containerfs.RemoveChild(root, ControlDirName, true)
-		return nil, errors.Join(ctrlCloseErr, dirLock.Close())
+		return nil, ctrlCloseErr
 	}
-	return nil, errors.Join(ctrlDir.Close(), dirLock.Close())
+	return nil, ctrlDir.Close()
 }
 
-func markOperationCleanupPending(ctrlDir *containerfs.Dir, opDirName string) {
+func markOperationCleanupPending(ctrlDir *containerfs.Dir, opDirName string, mode retirementMode) {
 	opID, ok := isValidOpDirName(opDirName)
 	if !ok {
 		return
@@ -701,8 +727,8 @@ func markOperationCleanupPending(ctrlDir *containerfs.Dir, opDirName string) {
 	if err != nil {
 		return
 	}
-	if journal.meta().Lifecycle != journalLifecycleCleanupPending {
-		_ = journal.recordLifecycle(journalLifecycleCleanupPending, AttentionCleanup)
+	if !journal.meta().cleanupPending() {
+		_ = journal.recordLifecycle(mode.pendingLifecycle(), AttentionCleanup)
 	}
 	_ = journal.close()
 }

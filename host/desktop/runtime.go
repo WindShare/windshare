@@ -144,7 +144,7 @@ func Start(network *networkconfig.Config, redemption RedemptionService) (*Host, 
 			return filesystem.Recovery(root).List(ctx)
 		},
 		discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-			return filesystem.Recovery(root).Discard(ctx, id)
+			return filesystem.RecoveryWithDiagnostics(root, trace.captureSink()).Discard(ctx, id)
 		},
 		close: application.Close, load: relayconfig.Load, log: log.Record, addDropped: log.AddDropped,
 		setup:       setup.run,

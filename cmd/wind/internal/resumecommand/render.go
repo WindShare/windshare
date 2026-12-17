@@ -30,7 +30,7 @@ func (textRenderer) Usage() string {
 		"      List unfinished operations owned by that output directory.\n\n" +
 		"  " + DiscardSynopsis() + "\n" +
 		"      Re-list one operation and require the exact confirmation \"discard N\".\n" +
-		"      Removes the operation's .windshare-tmp/<op>/ scratch directory; published and unrelated destination files stay.\n\n" +
+		"      Removes the operation's .windshare-tmp/<op>/ scratch directory (and an empty result folder if no files were delivered); published and unrelated destination files stay.\n\n" +
 		"States:\n" +
 		"  incomplete                 Unfinished, with no currently usable owned partial.\n" +
 		"  resumable                  At least one verified owned partial can continue.\n" +
@@ -144,7 +144,7 @@ func (textRenderer) DiscardPrompt(
 		return "", err
 	}
 	return fmt.Sprintf(
-		"Selected resume operation:\n%sRemoves this operation's .windshare-tmp/<op>/ scratch directory. Published and unrelated destination files are preserved.\nType %q exactly to continue: ",
+		"Selected resume operation:\n%sRemoves this operation's .windshare-tmp/<op>/ scratch directory (and an empty result folder if no files were delivered). Published and unrelated destination files are preserved.\nType %q exactly to continue: ",
 		preview,
 		expected,
 	), nil

@@ -3,6 +3,7 @@ package osfs
 import (
 	"context"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/output"
 )
@@ -56,11 +57,16 @@ const (
 // RecoveryAuthority inspects and discards retained native receive state.
 // It binds no handles until List or Discard is called, and releases them on return.
 type RecoveryAuthority struct {
-	rootPath string
+	rootPath    string
+	diagnostics diagnostics.Sink
 }
 
 func NewRecoveryAuthority(rootPath string) *RecoveryAuthority {
 	return &RecoveryAuthority{rootPath: rootPath}
+}
+
+func NewRecoveryAuthorityWithDiagnostics(rootPath string, sink diagnostics.Sink) *RecoveryAuthority {
+	return &RecoveryAuthority{rootPath: rootPath, diagnostics: sink}
 }
 
 func (authority *RecoveryAuthority) List(ctx context.Context) (RecoveryInventory, error) {
@@ -77,5 +83,5 @@ func (authority *RecoveryAuthority) Discard(
 	if authority == nil {
 		return RecoverySummary{}, ErrRecoveryContract
 	}
-	return output.DiscardOperation(ctx, authority.rootPath, id)
+	return output.DiscardOperationWithDiagnostics(ctx, authority.rootPath, id, authority.diagnostics)
 }

@@ -549,7 +549,7 @@ func (a *Authority) reopenClaimedLocked(
 		}
 		return ActiveLookup{}, transfer.ErrInvalidOutputBinding
 	}
-	if meta.Lifecycle == journalLifecycleCleanupPending {
+	if meta.cleanupPending() {
 		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())
 		a.stage = stageStopped
 		emitTrace(a.diagnostics, traceEvent{

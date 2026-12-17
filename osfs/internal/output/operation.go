@@ -515,14 +515,18 @@ func (op *Operation) Retirement() OperationRetirement {
 }
 
 // Discard retires the operation and drops its unfinished output, including a
-// reserved result folder that holds only empty directories.
-func (op *Operation) Discard(ctx context.Context) error { return op.retire(ctx, true) }
+// verified result root that delivered no files and holds only empty directories.
+func (op *Operation) Discard(ctx context.Context) error {
+	return op.retire(ctx, retireDiscardOutput)
+}
 
 // Retire removes only a finished operation's private scratch directory; every
 // destination entry, including published empty directories, stays.
-func (op *Operation) Retire(ctx context.Context) error { return op.retire(ctx, false) }
+func (op *Operation) Retire(ctx context.Context) error {
+	return op.retire(ctx, retireScratchOnly)
+}
 
-func (op *Operation) retire(ctx context.Context, pruneResult bool) error {
+func (op *Operation) retire(ctx context.Context, mode retirementMode) error {
 	if op == nil || op.authority == nil || ctx == nil {
 		return transfer.ErrInvalidOutputBinding
 	}
@@ -543,24 +547,29 @@ func (op *Operation) retire(ctx context.Context, pruneResult bool) error {
 	root := a.root
 	a.stage = stageStopped
 	opDirName := op.opDirName
-	var meta taskMeta
+	var (
+		meta         taskMeta
+		hasDelivered bool
+	)
 	if op.journal != nil {
-		meta = op.journal.meta()
+		meta, hasDelivered = op.journal.retirementSnapshot()
 	}
 	a.mu.Unlock()
 
+	var marker verifiedMarkerRoot
+	defer marker.close()
 	// Acquire the directory lock before closing op so task.lock is never
-	// released ahead of directory removal.
-	retired, retireErr := retireControlDir(root, opDirName, op.retirementHooks())
+	// released ahead of directory removal; empty result-root pruning also runs
+	// under dirLock after opDir is gone so concurrent admissions cannot collide
+	// with a still-unpruned folder.
+	hooks := op.retirementHooksFor(ctx, mode, root, meta, hasDelivered, &marker, containerfs.SetDirModifiedTime)
+	retired, retireErr := retireControlDir(root, opDirName, hooks)
 	op.recordRetirement(retired)
-	if retired && pruneResult {
-		op.traceResultRootPrune(pruneEmptyResultRoot(root, meta))
-	}
 	if retireErr != nil {
 		nativeClass, _ := ClassifyNativeError(retireErr)
 		emitTrace(a.diagnostics, traceEvent{
 			component:    "session",
-			operation:    "discard_operation",
+			operation:    mode.traceOperation(),
 			decision:     retirementFailureDecision(retired),
 			failed:       true,
 			failureStage: FailureClose,
@@ -622,39 +631,21 @@ func (op *Operation) retirementHooks() operationRetirementHooks {
 }
 
 func (op *Operation) retirementHooksWith(restoreTime func(*containerfs.Dir, time.Time) error) operationRetirementHooks {
-	hooks := operationRetirementHooks{
-		markCleanupPending: op.markCleanupPendingBestEffort,
-		release:            op.closeResources,
+	var meta taskMeta
+	if op.journal != nil {
+		meta = op.journal.meta()
 	}
-	if op.ownsRes && op.journal != nil && op.journal.meta().ResultRoot.Method == rootByMarker {
-		res, _ := op.intent.MaterializationPlan().DestinationReservation()
-		hooks.removeMarker = func() error {
-			mtimeDenied, err := removeResultMarker(op.resultDir, res, restoreTime)
-			if mtimeDenied {
-				emitTrace(op.authority.diagnostics, traceEvent{
-					component:    "session",
-					operation:    "remove_result_marker",
-					decision:     "mtime_restore_denied",
-					nativeClass:  NativeErrorAccessDenied,
-					bindingID:    op.authority.bindingID,
-					operationID:  op.intent.OperationID(),
-					intentDigest: op.intent.Digest(),
-				})
-			}
-			return err
-		}
-	}
-	return hooks
+	return op.retirementHooksFor(context.Background(), retireScratchOnly, nil, meta, false, nil, restoreTime)
 }
 
-func (op *Operation) markCleanupPendingBestEffort() {
+func (op *Operation) markCleanupPendingBestEffort(mode retirementMode) {
 	if op == nil || op.closed || op.journal == nil {
 		return
 	}
-	if op.journal.meta().Lifecycle == journalLifecycleCleanupPending {
+	if op.journal.meta().cleanupPending() {
 		return
 	}
-	if err := op.journal.recordLifecycle(journalLifecycleCleanupPending, AttentionCleanup); err != nil && op.authority != nil {
+	if err := op.journal.recordLifecycle(mode.pendingLifecycle(), AttentionCleanup); err != nil && op.authority != nil {
 		nativeClass, _ := ClassifyNativeError(err)
 		emitTrace(op.authority.diagnostics, traceEvent{
 			component:    "session",

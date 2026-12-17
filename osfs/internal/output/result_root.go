@@ -2,7 +2,7 @@ package output
 
 import (
 	"bytes"
-	"cmp"
+	"context"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
@@ -123,125 +125,388 @@ func openResultMarker(dir *containerfs.Dir, res receivecontract.DestinationReser
 
 // A marker may have been moved or replaced by the user. Only the exact
 // reservation can authorize cleanup outside the operation's private directory.
+// removed reports that the verified reservation marker existed in dir and was
+// unlinked by this call, proving dir belongs to res.
 func removeResultMarker(
 	dir *containerfs.Dir,
 	res receivecontract.DestinationReservation,
 	restoreTime func(*containerfs.Dir, time.Time) error,
-) (mtimeDenied bool, err error) {
+) (removed bool, mtimeDenied bool, err error) {
 	f, err := openResultMarker(dir, res)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
-		return false, nil
+		return false, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	// The root may already have its final source timestamp.
 	modTime, err := dir.ModTime()
 	if err != nil {
-		return false, errors.Join(err, f.Close())
+		return false, false, errors.Join(err, f.Close())
 	}
 	unlinkErr := containerfs.UnlinkVerifiedFile(dir, resultMarkerName(res), f)
 	closeErr := f.Close()
 	if unlinkErr != nil {
 		if errors.Is(unlinkErr, errStageDisplaced) || errors.Is(unlinkErr, fs.ErrNotExist) {
-			return false, closeErr
+			return false, false, closeErr
 		}
-		return false, errors.Join(unlinkErr, closeErr)
+		return false, false, errors.Join(unlinkErr, closeErr)
 	}
 
 	// FAT can allow unlink but deny explicit timestamps. Once the marker is
 	// gone, retrying cleanup cannot recover the previous directory time.
 	restoreErr := restoreTime(dir, modTime)
 	if errors.Is(restoreErr, fs.ErrPermission) {
-		return true, closeErr
+		return true, true, closeErr
 	}
-	return false, errors.Join(restoreErr, closeErr)
+	return true, false, errors.Join(restoreErr, closeErr)
 }
 
-// pruneEmptyResultRoot removes a discarded operation's reserved result root
-// when the whole tree holds only empty directories. Discarding an operation
-// that kept no files then leaves the destination as it was, and the next
-// receive of the same item claims the requested name instead of a
-// collision-adjusted one. Cleanup is best effort and never deletes a file: any
-// file, link or special entry, or an identity mismatch, keeps the whole tree,
-// and a failed removal leaves the remaining empty directories. Volatile marker
-// roots are skipped because retirement already removed their marker. The
-// returned decision is empty when the operation has no result root.
-func pruneEmptyResultRoot(root *containerfs.Dir, meta taskMeta) (string, error) {
+func hasResultRootReservation(meta taskMeta) bool {
+	res, ok := meta.Intent.MaterializationPlan().DestinationReservation()
+	return ok && !res.IsZero() && res.EntryKind() == receivecontract.ContainerEntryResultRoot
+}
+
+type retirementMode uint8
+
+const (
+	// retireScratchOnly retires a completed or finished operation's private
+	// scratch directory while preserving every destination entry, including
+	// delivered empty directories.
+	retireScratchOnly retirementMode = iota
+	// retireDiscardOutput drops an unfinished operation's scratch directory
+	// and prunes its verified result root when no files were delivered and
+	// the tree holds only empty directories.
+	retireDiscardOutput
+)
+
+func (mode retirementMode) pendingLifecycle() string {
+	if mode == retireDiscardOutput {
+		return journalLifecycleDiscardPending
+	}
+	return journalLifecycleRetirePending
+}
+
+func (mode retirementMode) traceOperation() string {
+	if mode == retireDiscardOutput {
+		return "discard_operation"
+	}
+	return "retire_operation"
+}
+
+type discardPrunePlan struct {
+	mode          retirementMode
+	hasResultRoot bool
+	hasDelivered  bool
+	shouldPrune   bool
+}
+
+// planOfflineDiscard derives retirement mode and result-root pruning eligibility
+// from a persisted journal state. Completed or finished operations marked
+// retire_pending keep their delivered empty directories, and operations that
+// delivered any file short-circuit without scanning the destination.
+func planOfflineDiscard(state journalState, readErr error) discardPrunePlan {
+	if readErr != nil || !state.hasMeta {
+		return discardPrunePlan{mode: retireDiscardOutput}
+	}
+	mode := retireDiscardOutput
+	if state.meta.preservesResultRoot() {
+		mode = retireScratchOnly
+	}
+	hasResultRoot := hasResultRootReservation(state.meta)
+	hasDelivered := len(state.delivered) > 0
+	return discardPrunePlan{
+		mode:          mode,
+		hasResultRoot: hasResultRoot,
+		hasDelivered:  hasDelivered,
+		shouldPrune:   hasResultRoot && mode == retireDiscardOutput && !hasDelivered,
+	}
+}
+
+func (plan discardPrunePlan) executePostRemoval(
+	ctx context.Context,
+	root *containerfs.Dir,
+	meta taskMeta,
+	marker *verifiedMarkerRoot,
+	sink diagnostics.Sink,
+) {
+	if plan.shouldPrune {
+		decision, pruneErr := pruneEmptyResultRoot(ctx, root, meta, marker)
+		emitResultRootPruneTrace(sink, [32]byte{}, meta.Intent, decision, pruneErr)
+		return
+	}
+	if plan.hasResultRoot && plan.mode == retireDiscardOutput && plan.hasDelivered {
+		emitResultRootPruneTrace(sink, [32]byte{}, meta.Intent, "kept_delivered", nil)
+	}
+}
+
+func (op *Operation) retirementHooksFor(
+	ctx context.Context,
+	mode retirementMode,
+	root *containerfs.Dir,
+	meta taskMeta,
+	hasDelivered bool,
+	marker *verifiedMarkerRoot,
+	restoreTime func(*containerfs.Dir, time.Time) error,
+) operationRetirementHooks {
+	shouldPrune := mode == retireDiscardOutput && !hasDelivered && hasResultRootReservation(meta)
+	hooks := operationRetirementHooks{
+		mode:               mode,
+		markCleanupPending: func() { op.markCleanupPendingBestEffort(mode) },
+		release:            op.closeResources,
+	}
+	if op.ownsRes && meta.ResultRoot.Method == rootByMarker {
+		res, _ := op.intent.MaterializationPlan().DestinationReservation()
+		hooks.removeMarker = func() error {
+			verified, mtimeDenied, err := prepareMarkerForRetirement(
+				root, op.resultDir, res, restoreTime, shouldPrune && root != nil && marker != nil,
+			)
+			if marker != nil {
+				*marker = verified
+			} else {
+				verified.close()
+			}
+			if mtimeDenied {
+				emitTrace(op.authority.diagnostics, traceEvent{
+					component:    "session",
+					operation:    "remove_result_marker",
+					decision:     "mtime_restore_denied",
+					nativeClass:  NativeErrorAccessDenied,
+					bindingID:    op.authority.bindingID,
+					operationID:  op.intent.OperationID(),
+					intentDigest: op.intent.Digest(),
+				})
+			}
+			return err
+		}
+	}
+	if mode == retireDiscardOutput && hasResultRootReservation(meta) {
+		hooks.afterRemoved = func() {
+			if hasDelivered {
+				emitResultRootPruneTrace(op.authority.diagnostics, op.authority.bindingID, op.intent, "kept_delivered", nil)
+				return
+			}
+			decision, err := pruneEmptyResultRoot(ctx, root, meta, marker)
+			emitResultRootPruneTrace(op.authority.diagnostics, op.authority.bindingID, op.intent, decision, err)
+		}
+	}
+	return hooks
+}
+
+// verifiedMarkerRoot carries a result-root handle whose reservation marker was
+// verified and removed at root/<physicalName> while holding dirLock, allowing
+// rootByMarker destinations (such as FAT/exFAT/ReFS) to prune safely after
+// scratch retirement without ever following a renamed-and-replaced directory.
+type verifiedMarkerRoot struct {
+	dir         *containerfs.Dir
+	unavailable bool
+	err         error
+}
+
+func (m *verifiedMarkerRoot) close() {
+	if m != nil && m.dir != nil {
+		_ = m.dir.Close()
+		m.dir = nil
+	}
+}
+
+// prepareMarkerForRetirement removes a rootByMarker reservation file while
+// holding dirLock. When keepForPrune is true, it verifies the marker directly
+// on root/<physicalName> and keeps that directory handle open for post-scratch
+// pruning; if the reserved directory was moved away and replaced, fallbackDir
+// still cleans the marker from the moved directory without authorizing pruning
+// of the replacement entry.
+func prepareMarkerForRetirement(
+	root *containerfs.Dir,
+	fallbackDir *containerfs.Dir,
+	res receivecontract.DestinationReservation,
+	restoreTime func(*containerfs.Dir, time.Time) error,
+	keepForPrune bool,
+) (verifiedMarkerRoot, bool, error) {
+	if !keepForPrune {
+		if fallbackDir != nil {
+			_, mtimeDenied, err := removeResultMarker(fallbackDir, res, restoreTime)
+			return verifiedMarkerRoot{}, mtimeDenied, err
+		}
+		dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+			return verifiedMarkerRoot{}, false, nil
+		}
+		if err != nil {
+			return verifiedMarkerRoot{}, false, err
+		}
+		_, mtimeDenied, err := removeResultMarker(dir, res, restoreTime)
+		return verifiedMarkerRoot{}, mtimeDenied, errors.Join(err, dir.Close())
+	}
+
+	dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+		var mtimeDenied bool
+		var fbErr error
+		if fallbackDir != nil {
+			_, mtimeDenied, fbErr = removeResultMarker(fallbackDir, res, restoreTime)
+		}
+		return verifiedMarkerRoot{unavailable: true}, mtimeDenied, fbErr
+	}
+	if err != nil {
+		return verifiedMarkerRoot{unavailable: true, err: err}, false, err
+	}
+	removed, mtimeDenied, err := removeResultMarker(dir, res, restoreTime)
+	if err != nil {
+		return verifiedMarkerRoot{}, mtimeDenied, errors.Join(err, dir.Close())
+	}
+	if removed {
+		return verifiedMarkerRoot{dir: dir}, mtimeDenied, nil
+	}
+	closeErr := dir.Close()
+	if fallbackDir != nil {
+		_, fbDenied, fbErr := removeResultMarker(fallbackDir, res, restoreTime)
+		return verifiedMarkerRoot{}, mtimeDenied || fbDenied, errors.Join(closeErr, fbErr)
+	}
+	return verifiedMarkerRoot{}, mtimeDenied, closeErr
+}
+
+// pruneEmptyResultRoot removes a discarded operation's verified result root
+// while dirLock is still held and the whole tree holds only empty directories.
+// Only cryptographically/natively verified roots (rootByNativeID and verified
+// rootByMarker) are eligible; rootByReservation relies on a mere name match and
+// is never pruned. Cleanup is best effort and never deletes files or links.
+func pruneEmptyResultRoot(
+	ctx context.Context,
+	root *containerfs.Dir,
+	meta taskMeta,
+	marker *verifiedMarkerRoot,
+) (string, error) {
+	defer marker.close()
 	res, ok := meta.Intent.MaterializationPlan().DestinationReservation()
 	if root == nil || !ok || res.IsZero() || res.EntryKind() != receivecontract.ContainerEntryResultRoot {
 		return "", nil
 	}
-	if meta.ResultRoot.Method != rootByNativeID && meta.ResultRoot.Method != rootByReservation {
-		return "skipped_volatile_identity", nil
+	if err := ctx.Err(); err != nil {
+		return "kept_canceled", err
 	}
-	dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
-		return "kept_unavailable", nil
-	} else if err != nil {
-		return "kept_unavailable", err
+	var dir *containerfs.Dir
+	switch meta.ResultRoot.Method {
+	case rootByNativeID:
+		opened, err := containerfs.OpenChildDir(root, res.PhysicalName())
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+			return "kept_unavailable", nil
+		}
+		if err != nil {
+			return "kept_unavailable", err
+		}
+		if meta.ResultRoot.verify(opened, res) != nil {
+			_ = opened.Close()
+			return "kept_identity_mismatch", nil
+		}
+		dir = opened
+	case rootByMarker:
+		if marker == nil || marker.dir == nil {
+			if marker != nil && marker.unavailable {
+				return "kept_unavailable", marker.err
+			}
+			return "kept_identity_mismatch", nil
+		}
+		dir = marker.dir
+		marker.dir = nil
+	default:
+		// Align with store.go:canRecheckDestination: never mutate a destination
+		// directory on a mere name match without persistent or marker identity.
+		return "skipped_unverified_identity", nil
 	}
-	decision := ""
-	switch {
-	case meta.ResultRoot.verify(dir, res) != nil:
-		decision = "kept_identity_mismatch"
-	case !walkEmptyDirectories(dir, 0, false):
-		decision = "kept_entries"
-	case !walkEmptyDirectories(dir, 0, true):
-		decision = "kept_partial"
+
+	empty, walkErr := walkEmptyDirectories(ctx, dir, 0, false)
+	if walkErr != nil {
+		closeErr := dir.Close()
+		if ctx.Err() != nil {
+			return "kept_canceled", errors.Join(walkErr, closeErr)
+		}
+		return "kept_unavailable", errors.Join(walkErr, closeErr)
 	}
-	if closeErr := dir.Close(); decision != "" || closeErr != nil {
-		return cmp.Or(decision, "kept_partial"), closeErr
+	if !empty {
+		return "kept_entries", dir.Close()
 	}
-	if err := containerfs.RemoveChild(root, res.PhysicalName(), true); err != nil {
+	removedSubdirs, removeErr := walkEmptyDirectories(ctx, dir, 0, true)
+	closeErr := dir.Close()
+	if removeErr != nil || !removedSubdirs || closeErr != nil {
+		return "kept_partial", errors.Join(removeErr, closeErr)
+	}
+	if err := containerfs.RemoveEmptyChildDir(root, res.PhysicalName()); err != nil {
 		return "kept_partial", err
 	}
 	return "removed", nil
 }
 
-func (op *Operation) traceResultRootPrune(decision string, err error) {
+func emitResultRootPruneTrace(
+	sink diagnostics.Sink,
+	bindingID [32]byte,
+	intent transfer.ReceiveIntent,
+	decision string,
+	err error,
+) {
 	if decision == "" {
 		return
 	}
 	ev := traceEvent{
 		component: "session", operation: "prune_result_root", decision: decision,
-		bindingID: op.authority.bindingID, operationID: op.intent.OperationID(), intentDigest: op.intent.Digest(),
+		bindingID: bindingID, operationID: intent.OperationID(), intentDigest: intent.Digest(),
 	}
 	if err != nil {
 		ev.failed, ev.failureStage = true, FailureClose
 		ev.nativeClass, _ = ClassifyNativeError(err)
 	}
-	emitTrace(op.authority.diagnostics, ev)
+	emitTrace(sink, ev)
 }
 
 // walkEmptyDirectories reports whether dir contains only directories, each of
-// which recursively does too. With remove set, it also removes every such
-// subdirectory deepest-first; the platform removal refuses non-empty entries,
-// so a file created concurrently stops cleanup instead of being deleted.
-func walkEmptyDirectories(dir *containerfs.Dir, depth int, remove bool) bool {
+// which recursively does too, up to catalog.MaxPathDepth. With remove set, it
+// removes every such subdirectory deepest-first via RemoveEmptyChildDir, which
+// refuses non-empty entries, regular files, and symlinks/reparse points.
+func walkEmptyDirectories(ctx context.Context, dir *containerfs.Dir, depth int, remove bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if depth > catalog.MaxPathDepth {
-		return false
+		return false, nil
 	}
 	names, err := containerfs.ReadDirNames(dir)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		kind, _, err := containerfs.LstatChild(dir, name)
-		if err != nil || kind != containerfs.EntryDirectory {
-			return false
+		if err != nil {
+			return false, err
+		}
+		if kind != containerfs.EntryDirectory {
+			return false, nil
 		}
 		child, err := containerfs.OpenChildDir(dir, name)
 		if err != nil {
-			return false
+			if errors.Is(err, ErrUnsafeNamespace) {
+				return false, nil
+			}
+			return false, err
 		}
-		empty := walkEmptyDirectories(child, depth+1, remove)
-		if child.Close() != nil || !empty {
-			return false
+		empty, walkErr := walkEmptyDirectories(ctx, child, depth+1, remove)
+		closeErr := child.Close()
+		if walkErr != nil {
+			return false, errors.Join(walkErr, closeErr)
 		}
-		if remove && containerfs.RemoveChild(dir, name, true) != nil {
-			return false
+		if closeErr != nil {
+			return false, closeErr
+		}
+		if !empty {
+			return false, nil
+		}
+		if remove {
+			if err := containerfs.RemoveEmptyChildDir(dir, name); err != nil {
+				return false, err
+			}
 		}
 	}
-	return true
+	return true, nil
 }

@@ -101,8 +101,8 @@ type OperationControl interface {
 	// scratch control directory.
 	Retirement() OperationRetirement
 	// Discard drops unfinished output: it retires the scratch control
-	// directory and removes a reserved result folder holding only empty
-	// directories.
+	// directory and, when no files were delivered, best-effort removes a
+	// verified result folder holding only empty directories.
 	Discard(context.Context) error
 	// Retire retires a finished operation's scratch control directory and
 	// keeps every destination entry, including published empty directories.

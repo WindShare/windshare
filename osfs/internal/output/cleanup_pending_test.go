@@ -37,9 +37,9 @@ func TestCleanupPendingLifecycleListedWithoutRegistryUnknownAndBlocksReopen(t *t
 		_ = rootDir.Close()
 		t.Fatal(err)
 	}
-	markOperationCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()))
+	markOperationCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()), retireDiscardOutput)
 	// Repeated marking must be idempotent without churning state generations.
-	markOperationCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()))
+	markOperationCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()), retireDiscardOutput)
 	if err := errors.Join(ctrlDir.Close(), rootDir.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +457,7 @@ func TestCreateOperationRecheckSurfacesAttentionErrorForCleanupPending(t *testin
 		_ = rootDir.Close()
 		t.Fatal(err)
 	}
-	markOperationCleanupPending(ctrlDir, hex.EncodeToString(intent.OperationID().Bytes()))
+	markOperationCleanupPending(ctrlDir, hex.EncodeToString(intent.OperationID().Bytes()), retireDiscardOutput)
 	if err := errors.Join(ctrlDir.Close(), rootDir.Close()); err != nil {
 		t.Fatal(err)
 	}

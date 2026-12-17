@@ -630,3 +630,43 @@ func TestWindowsFallbackDirIdentityRejectsAmbiguousLegacyIndex(t *testing.T) {
 		t.Fatalf("lost NTFS legacy identity: %+v", id)
 	}
 }
+
+func TestWindowsRemoveEmptyChildDirRefusesJunctionAndReadOnly(t *testing.T) {
+	base := t.TempDir()
+	root, err := OpenExistingContainer(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	target := t.TempDir()
+	junction := filepath.Join(base, "dir-junction")
+	createWindowsJunction(t, junction, target)
+	if err := RemoveEmptyChildDir(root, "dir-junction"); !errors.Is(err, ErrUnsafeNamespace) {
+		t.Fatalf("RemoveEmptyChildDir(junction) = %v, want ErrUnsafeNamespace", err)
+	}
+	if _, err := os.Lstat(junction); err != nil {
+		t.Fatalf("junction lost: %v", err)
+	}
+
+	readonlyDir := filepath.Join(base, "readonly")
+	if err := os.Mkdir(readonlyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	utf16Path, err := windows.UTF16PtrFromString(readonlyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetFileAttributes(utf16Path, windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_READONLY); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = windows.SetFileAttributes(utf16Path, windows.FILE_ATTRIBUTE_DIRECTORY)
+	})
+	if err := RemoveEmptyChildDir(root, "readonly"); err == nil {
+		t.Fatal("RemoveEmptyChildDir deleted a read-only directory")
+	}
+	if _, err := os.Lstat(readonlyDir); err != nil {
+		t.Fatalf("read-only directory lost: %v", err)
+	}
+}

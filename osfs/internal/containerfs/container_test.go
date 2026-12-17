@@ -363,3 +363,64 @@ func TestContainerChildOpsStagedFileProbeAndLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRemoveEmptyChildDirOnlyRemovesEmptyRealDirectories(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	root, err := OpenExistingContainer(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	emptyPath := filepath.Join(base, "empty")
+	if err := os.Mkdir(emptyPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveEmptyChildDir(root, "empty"); err != nil {
+		t.Fatalf("RemoveEmptyChildDir(empty) = %v", err)
+	}
+	if _, err := os.Lstat(emptyPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("empty dir survived RemoveEmptyChildDir: %v", err)
+	}
+
+	nonEmpty := filepath.Join(base, "non-empty")
+	if err := os.Mkdir(nonEmpty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fileInDir := filepath.Join(nonEmpty, "keep.txt")
+	if err := os.WriteFile(fileInDir, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveEmptyChildDir(root, "non-empty"); err == nil {
+		t.Fatal("RemoveEmptyChildDir removed non-empty directory")
+	}
+	if _, err := os.Lstat(fileInDir); err != nil {
+		t.Fatalf("file inside non-empty dir lost: %v", err)
+	}
+
+	plain := filepath.Join(base, "plain.txt")
+	if err := os.WriteFile(plain, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveEmptyChildDir(root, "plain.txt"); err == nil {
+		t.Fatal("RemoveEmptyChildDir removed regular file")
+	}
+	if _, err := os.Lstat(plain); err != nil {
+		t.Fatalf("regular file lost: %v", err)
+	}
+
+	outside := t.TempDir()
+	link := filepath.Join(base, "dir-link")
+	if err := os.Symlink(outside, link); err == nil {
+		if err := RemoveEmptyChildDir(root, "dir-link"); err == nil {
+			t.Fatal("RemoveEmptyChildDir removed symlink")
+		}
+		if _, err := os.Lstat(link); err != nil {
+			t.Fatalf("symlink lost: %v", err)
+		}
+		if _, err := os.Stat(outside); err != nil {
+			t.Fatalf("symlink target lost: %v", err)
+		}
+	}
+}

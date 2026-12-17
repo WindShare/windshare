@@ -127,6 +127,12 @@ func (j *taskJournal) meta() taskMeta {
 	return j.state.meta
 }
 
+func (j *taskJournal) retirementSnapshot() (meta taskMeta, hasDelivered bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.state.meta, len(j.state.delivered) > 0
+}
+
 func (j *taskJournal) nameMappings() []NameMapping {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -370,7 +376,7 @@ func (j *taskJournal) rollbackAppendLocked(cause error) error {
 func (j *taskJournal) shouldCompactLocked() bool {
 	// Skip compaction once cleanup is pending so a retiring operation never
 	// rewrites or replaces state.log on a cleanup-failure path.
-	if j.state.meta.Lifecycle == journalLifecycleCleanupPending {
+	if j.state.meta.cleanupPending() {
 		return false
 	}
 	live := 1 + len(j.state.names) + len(j.state.partials) + len(j.state.publishing) + len(j.state.delivered)

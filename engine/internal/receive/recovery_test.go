@@ -36,8 +36,7 @@ func (authority *retainedAttemptAuthority) Idle() bool {
 func (authority *retainedAttemptAuthority) Retirement() output.OperationRetirement {
 	return authority.retirement
 }
-func (authority *retainedAttemptAuthority) Discard(context.Context) error {
-	authority.discards++
+func (authority *retainedAttemptAuthority) applyRetirement() error {
 	switch {
 	case authority.discardRetirement != nil:
 		authority.retirement = *authority.discardRetirement
@@ -48,9 +47,13 @@ func (authority *retainedAttemptAuthority) Discard(context.Context) error {
 	}
 	return authority.discardErr
 }
-func (authority *retainedAttemptAuthority) Retire(ctx context.Context) error {
+func (authority *retainedAttemptAuthority) Discard(context.Context) error {
+	authority.discards++
+	return authority.applyRetirement()
+}
+func (authority *retainedAttemptAuthority) Retire(context.Context) error {
 	authority.retires++
-	return authority.Discard(ctx)
+	return authority.applyRetirement()
 }
 func (authority *retainedAttemptAuthority) NameAdjustments() output.NameAdjustmentSummary {
 	return output.NameAdjustmentSummary{}
