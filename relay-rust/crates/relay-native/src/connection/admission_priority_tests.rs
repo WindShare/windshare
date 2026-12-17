@@ -1,16 +1,25 @@
 use super::*;
 use crate::test_support::{Fixture, connection};
 use std::time::Duration;
+use windshare_relay_core::registration::RegisterInit;
 
 #[test]
-fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_capacity() {
+fn anonymous_pressure_preserves_authenticated_then_owner_control_and_role_capacity() {
     let fixture = Fixture::new();
-    for business in [false, true] {
+    let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
+    let share = fixture.identity().share;
+    let fresh = RoleRequest::Sender {
+        mode: RegistrationMode::Fresh,
+        registration: init.registration(),
+    };
+    for request in [None, Some(fresh), Some(RoleRequest::Receiver)] {
         let capacity = Capacity::new(
             ConnectionLimits {
-                business: 32,
+                senders: 32,
+                receivers: 32,
                 controls: 32,
-                business_per_source: 32,
+                senders_per_source: 32,
+                receivers_per_source: 32,
                 controls_per_source: 32,
             },
             AttemptRate {
@@ -23,12 +32,13 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_ca
         let connect = |priority, id| -> Result<Arc<Admission>, Refusal> {
             let slot = capacity.accept(
                 "192.0.2.1".parse().unwrap(),
+                share,
                 connection(id),
                 UnixMillis(0),
                 priority,
             )?;
-            if business {
-                slot.inspect(&fixture.bytes("registerInitB64"))?;
+            if let Some(request) = request {
+                slot.promote_role(request)?;
             }
             Ok(slot)
         };
@@ -43,7 +53,7 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_ca
             }
             assert!(
                 connect(priority, 100).is_err(),
-                "priority={priority:?} business={business}"
+                "priority={priority:?} request={request:?}"
             );
         }
         drop(held);
@@ -53,11 +63,14 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_ca
 
 #[test]
 fn anonymous_attempt_churn_preserves_authenticated_then_owner_upgrade_rate() {
+    let share = Fixture::new().identity().share;
     let capacity = Capacity::new(
         ConnectionLimits {
-            business: 32,
+            senders: 32,
+            receivers: 32,
             controls: 32,
-            business_per_source: 32,
+            senders_per_source: 32,
+            receivers_per_source: 32,
             controls_per_source: 32,
         },
         AttemptRate {
@@ -71,7 +84,13 @@ fn anonymous_attempt_churn_preserves_authenticated_then_owner_upgrade_rate() {
     let mut churn = |priority, now| -> Result<(), Refusal> {
         let id = next_id;
         next_id += 1;
-        let slot = capacity.accept("192.0.2.1".parse().unwrap(), connection(id), now, priority)?;
+        let slot = capacity.accept(
+            "192.0.2.1".parse().unwrap(),
+            share,
+            connection(id),
+            now,
+            priority,
+        )?;
         drop(slot);
         Ok(())
     };
@@ -115,8 +134,9 @@ fn anonymous_attempt_churn_preserves_authenticated_then_owner_upgrade_rate() {
     // After full headroom recovers, Anonymous is admitted again.
     assert!(churn(AdmissionPriority::Anonymous, UnixMillis(1_100)).is_ok());
 }
+
 #[test]
-fn lowering_public_business_limit_preserves_existing_and_owner_connections() {
+fn lowering_public_ceiling_preserves_existing_and_owner_connections() {
     use crate::node::access::{Policy, Service};
     let service = Service::default();
     let limit = |n| {
@@ -127,7 +147,7 @@ fn lowering_public_business_limit_preserves_existing_and_owner_connections() {
             })
             .unwrap();
     };
-    limit(2);
+    limit(3);
     let capacity = Capacity::new(
         ConnectionLimits::default(),
         AttemptRate {
@@ -138,25 +158,37 @@ fn lowering_public_business_limit_preserves_existing_and_owner_connections() {
     )
     .unwrap();
     assert!(capacity.access.set(service.clone()).is_ok());
-    let init = Fixture::new().bytes("registerInitB64");
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
+    let fresh = RoleRequest::Sender {
+        mode: RegistrationMode::Fresh,
+        registration: init.registration(),
+    };
     let open = |id, priority| -> Result<_, Refusal> {
-        let a = capacity.accept([1, 1, 1, 1].into(), connection(id), UnixMillis(0), priority)?;
-        a.inspect(&init)?;
+        let a = capacity.accept(
+            [1, 1, 1, 1].into(),
+            share,
+            connection(id),
+            UnixMillis(0),
+            priority,
+        )?;
+        a.promote_role(fresh)?;
         Ok(a)
     };
     let first = open(1, AdmissionPriority::Anonymous).unwrap();
     let second = open(2, AdmissionPriority::Authenticated).unwrap();
-    limit(1);
-    first.inspect(&init).unwrap();
+    limit(2);
+    first.promote_role(fresh).unwrap();
     assert!(matches!(
         open(3, AdmissionPriority::Anonymous),
-        Err(Refusal::PublicBusiness)
+        Err(Refusal::PublicCeiling)
     ));
     let owner = open(4, AdmissionPriority::Owner).unwrap();
     drop(first);
     assert!(matches!(
         open(5, AdmissionPriority::Anonymous),
-        Err(Refusal::PublicBusiness)
+        Err(Refusal::PublicCeiling)
     ));
     drop(second);
     assert!(open(6, AdmissionPriority::Anonymous).is_ok());

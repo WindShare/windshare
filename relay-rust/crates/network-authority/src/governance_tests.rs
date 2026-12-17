@@ -180,6 +180,7 @@ fn node_details_and_load_remain_reachable_beyond_the_console_page() {
         wire_bytes: 20,
         forwarded_bytes: 17,
         admission_refusals: 1,
+        connections: None,
     };
     save(
         &mut authority.store,

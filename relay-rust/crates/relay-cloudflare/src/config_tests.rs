@@ -66,18 +66,18 @@ fn delivery_window_clamps_to_sender_fair_share_across_boundaries() {
         TO_RECEIVER_DELIVERY_WINDOW
     );
 
-    let cap_threshold = TO_SENDER_DELIVERY_WINDOW.frames * MAX_RECEIVERS;
+    let cap_threshold = TO_SENDER_DELIVERY_WINDOW.frames * MAX_RECEIVERS_U64;
     for (regular_frames, expected_frames) in [
         (0, 1),
         (1, 1),
-        (MAX_RECEIVERS - 1, 1),
-        (MAX_RECEIVERS, 1),
-        (2 * MAX_RECEIVERS - 1, 1),
-        (2 * MAX_RECEIVERS, 2),
+        (MAX_RECEIVERS_U64 - 1, 1),
+        (MAX_RECEIVERS_U64, 1),
+        (2 * MAX_RECEIVERS_U64 - 1, 1),
+        (2 * MAX_RECEIVERS_U64, 2),
         (cap_threshold - 1, TO_SENDER_DELIVERY_WINDOW.frames - 1),
         (cap_threshold, TO_SENDER_DELIVERY_WINDOW.frames),
         (
-            cap_threshold + MAX_RECEIVERS,
+            cap_threshold + MAX_RECEIVERS_U64,
             TO_SENDER_DELIVERY_WINDOW.frames,
         ),
     ] {

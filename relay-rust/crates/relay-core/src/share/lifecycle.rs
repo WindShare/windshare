@@ -1,5 +1,5 @@
 use super::{
-    Admission, ConnectionRef, Control, Observer, RelayDecision, RelayStep, ShareRelay,
+    ConnectionRef, Control, Observer, RelayDecision, RelayStep, ShareRelay,
     storage::{AfterWrite, TaskKind},
 };
 use crate::{
@@ -15,13 +15,12 @@ impl<O: Observer> ShareRelay<O> {
         self.lifecycle.registration_attribution()
     }
 
-    pub(super) fn lifecycle_event(
+    pub(super) fn handle_lifecycle<'f>(
         &mut self,
-        event: Event<'_>,
-        requester: Option<ConnectionRef>,
+        event: Event<'f>,
         now: UnixMillis,
         step: &mut RelayStep,
-    ) {
+    ) -> crate::lifecycle::Effects<'f> {
         let effects = self.lifecycle.handle(event, now);
         self.flush_lifecycle();
         if let Some(revocation) = effects.revocation {
@@ -46,6 +45,27 @@ impl<O: Observer> ShareRelay<O> {
                 ),
             }
         }
+        effects
+    }
+
+    /// Dispatches a lifecycle event that cannot promote a role or install a
+    /// session. Gated admission paths (`admit_registration` and `join`) must
+    /// call `handle_lifecycle` and consume their admission action directly.
+    pub(super) fn lifecycle_event(
+        &mut self,
+        event: Event<'_>,
+        requester: Option<ConnectionRef>,
+        now: UnixMillis,
+        step: &mut RelayStep,
+    ) {
+        assert!(
+            !matches!(
+                event,
+                Event::Reserve { .. } | Event::BeginResume { .. } | Event::Join { .. }
+            ),
+            "admission lifecycle events must go through their gated callers"
+        );
+        let effects = self.handle_lifecycle(event, now, step);
         self.action(effects.action, requester, now, step);
     }
 
@@ -57,12 +77,11 @@ impl<O: Observer> ShareRelay<O> {
         step: &mut RelayStep,
     ) {
         match action {
-            Action::Reserved(reservation) => {
-                let connection = reservation.id().connection();
-                self.offer_admission(connection, Admission::Fresh(reservation), step);
-            }
-            Action::ResumeAdmitted(attempt) => {
-                self.offer_admission(attempt.id().connection(), Admission::Resume(attempt), step);
+            Action::Reserved(_) | Action::ResumeAdmitted(_) | Action::Joined(_) => {
+                // Admission actions require RoleGate enforcement and error
+                // propagation at their callers (`admit_registration` / `join`)
+                // and must never bypass those guards through `action`.
+                unreachable!("admission lifecycle action must be consumed by its gated caller")
             }
             Action::Register(request) => {
                 self.enqueue(
@@ -126,7 +145,6 @@ impl<O: Observer> ShareRelay<O> {
                     self.close(ack.connection(), step);
                 }
             }
-            Action::Joined(joined) => self.install_session(joined, now, step),
             Action::Released(id) => self.close(id.connection(), step),
             Action::Refused(reason) => {
                 if let Some(connection) = requester {

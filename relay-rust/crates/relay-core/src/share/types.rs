@@ -15,8 +15,10 @@ use alloc::vec::Vec;
 /// Platform capacity is supplied explicitly; the shared engine has no platform defaults.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Business slots, including generations still waiting for safe retirement.
-    pub business_connections: usize,
+    /// Sender slots (active owner plus bounded replacement/retiring overlap).
+    pub senders: usize,
+    /// Receiver slots, including generations still waiting for safe retirement.
+    pub receivers: usize,
     /// Independent bounded ingress for first frames and authenticated STOP.
     pub handshakes: super::HandshakeLimits,
     /// Live/provisional sessions. Retired sessions cannot consume new admission.

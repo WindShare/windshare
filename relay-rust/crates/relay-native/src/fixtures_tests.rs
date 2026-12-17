@@ -191,6 +191,12 @@ pub fn connection(id: u64) -> ConnectionRef {
 }
 
 pub fn socket_admission() -> std::sync::Arc<crate::connection::Admission> {
+    socket_admission_for(Fixture::new().identity().share)
+}
+
+pub fn socket_admission_for(
+    share: windshare_relay_core::identifiers::ShareId,
+) -> std::sync::Arc<crate::connection::Admission> {
     crate::connection::Capacity::new(
         crate::connection::ConnectionLimits::default(),
         crate::config::CONNECTION_ATTEMPTS,
@@ -199,6 +205,7 @@ pub fn socket_admission() -> std::sync::Arc<crate::connection::Admission> {
     .unwrap()
     .accept(
         "127.0.0.1".parse().unwrap(),
+        share,
         connection(1),
         windshare_relay_core::clock::UnixMillis(0),
         crate::connection::AdmissionPriority::Authenticated,

@@ -9,7 +9,9 @@ use super::*;
 use crate::{
     challenge::ChallengeSeed,
     descriptor_upload::DescriptorUpload,
-    handshake::{Admission, AdmissionRequest, CloseReason, ControlHandshake, Outcome, Step},
+    handshake::{
+        Admission, AdmissionRequest, ChallengeStep, CloseReason, ControlHandshake, Outcome, Step,
+    },
     registration::RegisterInit,
     stop::StopInit,
     test_vectors::{Decimal, bytes, challenge_seed, relay_identity, session_case, unix_seconds},
@@ -203,7 +205,7 @@ impl Fixture {
         let mut handshake = self.handshake(reservation.id().connection(), self.at);
         assert!(matches!(
             handshake.admit(Admission::Fresh(reservation), self.seed(), self.at),
-            Step::SendChallenge(_)
+            ChallengeStep::SendChallenge(_)
         ));
         handshake
     }
@@ -305,7 +307,7 @@ impl Fixture {
         );
         assert!(matches!(
             handshake.admit(Admission::Resume(attempt), seed, at),
-            Step::SendChallenge(_)
+            ChallengeStep::SendChallenge(_)
         ));
         match handshake.receive(&bytes(&self.vector.resume_proof_b64), at) {
             Step::Complete(Outcome::Resume(resumption)) => resumption,

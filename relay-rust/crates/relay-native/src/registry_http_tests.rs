@@ -19,9 +19,11 @@ async fn http_slots_end_at_upgrade_and_non_upgrades_never_create_share_actors() 
     let registry = Arc::new(registry);
     let capacity = Capacity::new(
         ConnectionLimits {
-            business: 1,
+            senders: 1,
+            receivers: 1,
             controls: 1,
-            business_per_source: 1,
+            senders_per_source: 1,
+            receivers_per_source: 1,
             controls_per_source: 1,
         },
         CONNECTION_ATTEMPTS,

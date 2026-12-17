@@ -13,6 +13,7 @@ export const zhCN = {
   dailyBudget: '每日公共流量（GiB）',
   publicRate: '公共带宽上限（Mbps）',
   publicConnections: '最大公共连接数',
+  publicConnectionSplit: (senders: number, receivers: number) => `最多 ${senders.toLocaleString('zh-CN')} 个发送端 · 预留 ${receivers.toLocaleString('zh-CN')} 个接收端`,
   hostUplink: '主机上行带宽（Mbps，可选）',
   saveChanges: '保存更改',
   saving: '正在保存…',

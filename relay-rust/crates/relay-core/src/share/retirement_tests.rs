@@ -1,8 +1,9 @@
 use super::*;
 
-fn with_policy(fixture: &Fixture, retirement: RetirementPolicy, business: usize) -> Relay {
+fn with_policy(fixture: &Fixture, retirement: RetirementPolicy, receivers: usize) -> Relay {
     let limits = Limits {
-        business_connections: business,
+        senders: 2,
+        receivers,
         retirement,
         ..Fixture::limits()
     };
@@ -20,7 +21,7 @@ fn with_policy(fixture: &Fixture, retirement: RetirementPolicy, business: usize)
 #[test]
 fn physical_release_retains_detached_slot_until_closed_after_discard() {
     let fixture = Fixture::new();
-    let mut relay = with_policy(&fixture, RetirementPolicy::PhysicalRelease, 2);
+    let mut relay = with_policy(&fixture, RetirementPolicy::PhysicalRelease, 1);
     fixture.register(&mut relay);
     let (key, flows) = fixture.join(&mut relay, 2);
     let receipt = receive(&mut relay, key, fixture.at);
@@ -32,8 +33,9 @@ fn physical_release_retains_detached_slot_until_closed_after_discard() {
     );
     let _ = relay.handle(Input::Disconnected(key.receiver()), fixture.at);
     assert!(relay.generations.is_detached(&key.receiver()));
-    assert_eq!(relay.connection_usage().business, 2);
-    assert_business_capacity_refused(&fixture, &mut relay, connection(3), fixture.at);
+    assert_eq!(relay.connection_usage().senders, 1);
+    assert_eq!(relay.connection_usage().receivers, 1);
+    assert_receiver_capacity_refused(&fixture, &mut relay, connection(3), fixture.at);
 
     for flow in flows {
         assert_eq!(
@@ -44,8 +46,8 @@ fn physical_release_retains_detached_slot_until_closed_after_discard() {
     // Physical release still holds the detached slot until Input::Closed confirms
     // transport buffers have drained.
     assert!(relay.generations.is_detached(&key.receiver()));
-    assert_eq!(relay.connection_usage().business, 2);
-    assert_business_capacity_refused(&fixture, &mut relay, connection(4), fixture.at);
+    assert_eq!(relay.connection_usage().receivers, 1);
+    assert_receiver_capacity_refused(&fixture, &mut relay, connection(4), fixture.at);
 
     assert_eq!(
         relay
@@ -54,7 +56,8 @@ fn physical_release_retains_detached_slot_until_closed_after_discard() {
         None
     );
     assert!(!relay.generations.contains(&key.receiver()));
-    assert_eq!(relay.connection_usage().business, 1);
+    assert_eq!(relay.connection_usage().senders, 1);
+    assert_eq!(relay.connection_usage().receivers, 0);
     let (replacement, _) = fixture.join(&mut relay, 5);
     assert_ne!(replacement.wire_id(), key.wire_id());
 }
@@ -62,7 +65,7 @@ fn physical_release_retains_detached_slot_until_closed_after_discard() {
 #[test]
 fn after_discard_releases_detached_slot_immediately_while_sender_retains_debt() {
     let fixture = Fixture::new();
-    let mut relay = with_policy(&fixture, RetirementPolicy::AfterDiscard, 2);
+    let mut relay = with_policy(&fixture, RetirementPolicy::AfterDiscard, 1);
     fixture.register(&mut relay);
     let (key, flows) = fixture.join(&mut relay, 2);
     let receipt = receive(&mut relay, key, fixture.at);
@@ -75,7 +78,7 @@ fn after_discard_releases_detached_slot_immediately_while_sender_retains_debt() 
     let _ = relay.handle(Input::Disconnected(key.receiver()), fixture.at);
     // Unsubmitted queues still hold the slot until Input::Discarded arrives.
     assert!(relay.generations.is_detached(&key.receiver()));
-    assert_business_capacity_refused(&fixture, &mut relay, connection(3), fixture.at);
+    assert_receiver_capacity_refused(&fixture, &mut relay, connection(3), fixture.at);
 
     for flow in flows {
         assert_eq!(
@@ -84,7 +87,8 @@ fn after_discard_releases_detached_slot_immediately_while_sender_retains_debt() 
         );
     }
     assert!(!relay.generations.contains(&key.receiver()));
-    assert_eq!(relay.connection_usage().business, 1);
+    assert_eq!(relay.connection_usage().senders, 1);
+    assert_eq!(relay.connection_usage().receivers, 0);
     // The healthy sender still retains submitted occupancy on its own ledger.
     assert_eq!(
         ledger_of(&relay, key.sender()).usage().submitted,

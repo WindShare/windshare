@@ -21,6 +21,7 @@ func TestRegistrationDeliveryPreservesRecoveryMode(t *testing.T) {
 	missingRoute := &relayv2.RegistrationNotSentError{Cause: &relayv2.WebSocketRouteError{}}
 	uncertain := errors.New("register acknowledgement lost")
 	absent := &relayv2.RelayError{Code: v2.ErrorNotFound}
+	admission := &relayv2.RelayError{Code: v2.ErrorAdmission, RetryAfter: 250 * time.Millisecond}
 	for _, test := range []struct {
 		name     string
 		failures []error
@@ -28,6 +29,8 @@ func TestRegistrationDeliveryPreservesRecoveryMode(t *testing.T) {
 	}{
 		{"route missing after uncertain delivery", []error{uncertain, missingRoute}, []v2.RegistrationMode{v2.RegistrationFresh, v2.RegistrationResume, v2.RegistrationResume}},
 		{"initial outage", []error{notSent}, []v2.RegistrationMode{v2.RegistrationFresh, v2.RegistrationFresh}},
+		{"fresh capacity refusal stays fresh", []error{admission}, []v2.RegistrationMode{v2.RegistrationFresh, v2.RegistrationFresh}},
+		{"resume capacity refusal stays resume", []error{uncertain, admission}, []v2.RegistrationMode{v2.RegistrationFresh, v2.RegistrationResume, v2.RegistrationResume}},
 		{"uncertain registration then outage", []error{uncertain, notSent}, []v2.RegistrationMode{v2.RegistrationFresh, v2.RegistrationResume, v2.RegistrationResume}},
 		{"absent registration then outage", []error{uncertain, absent, notSent}, []v2.RegistrationMode{v2.RegistrationFresh, v2.RegistrationResume, v2.RegistrationFresh, v2.RegistrationFresh}},
 	} {
@@ -410,5 +413,84 @@ func TestFreshAnonymousAccessDeniedReauthorizationDoesNotTriggerZoneSubstitute(t
 	}
 	if substituteDialed.Load() {
 		t.Fatal("stale anonymous reauthorization triggered zone_substitute")
+	}
+}
+
+func TestFreshAdmissionRefusalPreservesBearerPriorityAndSkipsCleanupStop(t *testing.T) {
+	const retryAfter = 250 * time.Millisecond
+	const bearer = "owner-or-account-token"
+	var deliveries []serviceauthority.RegistrationDelivery
+	attempts := 0
+	var dialModes []v2.RegistrationMode
+	var dialHeaders []string
+	dialer := &senderRelayTestDialer{dial: func(_ context.Context, cfg relayv2.SenderConfig) (SenderConnection, error) {
+		attempts++
+		dialModes = append(dialModes, cfg.Init.Mode)
+		dialHeaders = append(dialHeaders, cfg.Dial.Header.Get("Authorization"))
+		if attempts == 1 {
+			return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorAdmission, RetryAfter: retryAfter}
+		}
+		return NewSenderConnection(blockingAcceptEndpoint()), nil
+	}}
+	clock := newSenderRelayTestClock()
+	clock.wait = func(_ context.Context, delay time.Duration, _ <-chan struct{}) error {
+		clock.mu.Lock()
+		clock.now = clock.now.Add(delay)
+		clock.mu.Unlock()
+		return nil
+	}
+	cfg := newSenderRelayTestConfig(t, nil, dialer, clock)
+	cfg.Candidate.Authorization = authorizationFunc(func() Authorization {
+		return Authorization{
+			State:  AuthorizationReady,
+			Bearer: bearer,
+			Reservation: func(delivery serviceauthority.RegistrationDelivery) serviceauthority.ShareAttribution {
+				deliveries = append(deliveries, delivery)
+				return serviceauthority.ShareAttributionAccount
+			},
+		}
+	})
+	lifecycle, err := NewSenderLifecycle(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lifecycle.StopRecovery()
+	if err := lifecycle.WaitReady(t.Context()); err != nil {
+		t.Fatalf("WaitReady() = %v", err)
+	}
+	if !slices.Equal(dialModes, []v2.RegistrationMode{v2.RegistrationFresh, v2.RegistrationFresh}) {
+		t.Fatalf("dial modes = %v, want [Fresh Fresh]", dialModes)
+	}
+	if !slices.Equal(dialHeaders, []string{"Bearer " + bearer, "Bearer " + bearer}) {
+		t.Fatalf("dial headers = %v, want bearer on both attempts", dialHeaders)
+	}
+	if !slices.Equal(deliveries, []serviceauthority.RegistrationDelivery{
+		serviceauthority.RegistrationNotSent,
+		serviceauthority.RegistrationMayHaveBeenSent,
+	}) {
+		t.Fatalf("deliveries = %v, want [RegistrationNotSent RegistrationMayHaveBeenSent]", deliveries)
+	}
+	if waits := clock.Waits(); len(waits) != 1 || waits[0] != retryAfter {
+		t.Fatalf("waits = %v, want [%v]", waits, retryAfter)
+	}
+
+	// Canceling after only fresh ErrorAdmission must not attempt a superfluous STOP.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	canceledDialer := &senderRelayTestDialer{dial: func(context.Context, relayv2.SenderConfig) (SenderConnection, error) {
+		cancel()
+		return SenderConnection{}, &relayv2.RelayError{Code: v2.ErrorAdmission, RetryAfter: retryAfter}
+	}}
+	canceledCfg := newSenderRelayTestConfig(t, nil, canceledDialer, newSenderRelayTestClock())
+	canceledLifecycle, err := NewSenderLifecycle(canceledCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer canceledLifecycle.StopRecovery()
+	if err := canceledLifecycle.WaitReady(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitReady() = %v, want context.Canceled", err)
+	}
+	if err := canceledLifecycle.Cleanup(ctx); err != nil {
+		t.Fatalf("Cleanup() = %v, want nil without STOP dial", err)
 	}
 }

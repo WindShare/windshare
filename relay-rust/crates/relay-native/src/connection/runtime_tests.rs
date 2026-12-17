@@ -244,6 +244,27 @@ async fn terminal_drain_has_one_deadline_and_releases_pending_messages() {
     assert_eq!(slots.available_permits(), CONTROL_QUEUE_FRAMES);
 }
 
+#[tokio::test(start_paused = true)]
+async fn capacity_refusal_drain_uses_shorter_deadline_than_normal_drain() {
+    let (mut host, port) = Harness::new().await;
+    let bytes =
+        windshare_relay_core::error_frame::ErrorFrame::Admission(crate::config::ADMISSION_RETRY)
+            .encode()
+            .to_vec();
+    port.control(bytes.clone()).unwrap();
+    let started = tokio::time::Instant::now();
+    port.finish_refusal();
+    // Stalled peer never reads or completes the WS close handshake; the
+    // supervisor must reclaim the control slot after REFUSAL_DRAIN_TIMEOUT.
+    host.released().await.unwrap();
+    assert_eq!(started.elapsed(), REFUSAL_DRAIN_TIMEOUT);
+    assert!(REFUSAL_DRAIN_TIMEOUT < SOCKET_TIMEOUT);
+    assert_eq!(
+        host.client.next().await.unwrap().unwrap(),
+        Message::Binary(bytes.into())
+    );
+}
+
 #[tokio::test]
 async fn websocket_ping_flushes_without_an_outbound_application_message() {
     let (mut host, port) = Harness::new().await;

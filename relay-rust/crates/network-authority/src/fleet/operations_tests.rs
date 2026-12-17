@@ -58,6 +58,7 @@ fn report_status(
                 wire_bytes: 0,
                 forwarded_bytes: 0,
                 admission_refusals: 0,
+                connections: None,
             },
         },
     };
