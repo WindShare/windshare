@@ -2,6 +2,7 @@ package output
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -157,28 +158,60 @@ func removeResultMarker(
 	return false, errors.Join(restoreErr, closeErr)
 }
 
-// pruneEmptyResultRoot removes a retired operation's reserved result root when
-// the whole tree holds only empty directories. Discarding an operation that
-// kept no files then leaves the destination as it was, and the next receive of
-// the same item claims the requested name instead of a collision-adjusted one.
-// Cleanup is best effort: any file, link or special entry, an identity
-// mismatch, or a failed removal leaves the remaining tree in place. Volatile
-// marker roots are skipped because retirement already removed their marker.
-func pruneEmptyResultRoot(root *containerfs.Dir, meta taskMeta) {
+// pruneEmptyResultRoot removes a discarded operation's reserved result root
+// when the whole tree holds only empty directories. Discarding an operation
+// that kept no files then leaves the destination as it was, and the next
+// receive of the same item claims the requested name instead of a
+// collision-adjusted one. Cleanup is best effort and never deletes a file: any
+// file, link or special entry, or an identity mismatch, keeps the whole tree,
+// and a failed removal leaves the remaining empty directories. Volatile marker
+// roots are skipped because retirement already removed their marker. The
+// returned decision is empty when the operation has no result root.
+func pruneEmptyResultRoot(root *containerfs.Dir, meta taskMeta) (string, error) {
 	res, ok := meta.Intent.MaterializationPlan().DestinationReservation()
-	if root == nil || !ok || res.IsZero() || res.EntryKind() != receivecontract.ContainerEntryResultRoot ||
-		(meta.ResultRoot.Method != rootByNativeID && meta.ResultRoot.Method != rootByReservation) {
-		return
+	if root == nil || !ok || res.IsZero() || res.EntryKind() != receivecontract.ContainerEntryResultRoot {
+		return "", nil
+	}
+	if meta.ResultRoot.Method != rootByNativeID && meta.ResultRoot.Method != rootByReservation {
+		return "skipped_volatile_identity", nil
 	}
 	dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+		return "kept_unavailable", nil
+	} else if err != nil {
+		return "kept_unavailable", err
+	}
+	decision := ""
+	switch {
+	case meta.ResultRoot.verify(dir, res) != nil:
+		decision = "kept_identity_mismatch"
+	case !walkEmptyDirectories(dir, 0, false):
+		decision = "kept_entries"
+	case !walkEmptyDirectories(dir, 0, true):
+		decision = "kept_partial"
+	}
+	if closeErr := dir.Close(); decision != "" || closeErr != nil {
+		return cmp.Or(decision, "kept_partial"), closeErr
+	}
+	if err := containerfs.RemoveChild(root, res.PhysicalName(), true); err != nil {
+		return "kept_partial", err
+	}
+	return "removed", nil
+}
+
+func (op *Operation) traceResultRootPrune(decision string, err error) {
+	if decision == "" {
 		return
 	}
-	empty := meta.ResultRoot.verify(dir, res) == nil &&
-		walkEmptyDirectories(dir, 0, false) && walkEmptyDirectories(dir, 0, true)
-	if dir.Close() == nil && empty {
-		_ = containerfs.RemoveChild(root, res.PhysicalName(), true)
+	ev := traceEvent{
+		component: "session", operation: "prune_result_root", decision: decision,
+		bindingID: op.authority.bindingID, operationID: op.intent.OperationID(), intentDigest: op.intent.Digest(),
 	}
+	if err != nil {
+		ev.failed, ev.failureStage = true, FailureClose
+		ev.nativeClass, _ = ClassifyNativeError(err)
+	}
+	emitTrace(op.authority.diagnostics, ev)
 }
 
 // walkEmptyDirectories reports whether dir contains only directories, each of

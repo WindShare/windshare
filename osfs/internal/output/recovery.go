@@ -544,7 +544,7 @@ func DiscardOperation(
 		return summary, freezeFailure(DiagnoseFailure(FailureDurability, removeErr), closeErr)
 	}
 	if readErr == nil && state.hasMeta {
-		pruneEmptyResultRoot(root, state.meta)
+		_, _ = pruneEmptyResultRoot(root, state.meta)
 	}
 	if closeErr != nil {
 		return summary, DiagnoseFailure(FailureClose, closeErr)
