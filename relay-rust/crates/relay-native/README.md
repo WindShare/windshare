@@ -75,8 +75,9 @@ toward daily relay data. Admin blocks and credential revocations independently c
 
 REGISTER acknowledgements follow committed SQLite receipts. STOP retains its permanent
 intent through cleanup; process restart recovers committed ownership and grace.
-Schema v8 requires a fresh node database. Deploy matching authority and node builds
-for signed status v4, block snapshots and incremental credential revocations.
+Schema v8 requires a fresh node database (which resets local contribution policy and
+relay budgets while keeping the identity file and `.console.sqlite`). Deploy matching
+authority and node builds for signed status v4, block snapshots and incremental credential revocations.
 Unsubmitted frames are discarded on closure;
 already submitted bytes may still arrive. Slow socket writes cannot block share actors.
 

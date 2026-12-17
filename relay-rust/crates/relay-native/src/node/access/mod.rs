@@ -282,13 +282,13 @@ impl Service {
         changed
     }
 
-    pub fn share_restricted(&self, share: ShareId) -> bool {
-        self.read().share_restricted(share)
+    pub fn share_blocked(&self, share: ShareId) -> bool {
+        self.read().share_blocked(share)
     }
 }
 
 impl State {
-    fn share_restricted(&self, share: ShareId) -> bool {
+    fn share_blocked(&self, share: ShareId) -> bool {
         self.blocks
             .values()
             .any(|blocks| blocks.shares.contains(share.as_bytes()))
@@ -375,8 +375,8 @@ impl State {
         {
             return Some(RefusalReason::IssuerInactive);
         }
-        if self.share_restricted(share) {
-            return Some(RefusalReason::ShareRestricted);
+        if self.share_blocked(share) {
+            return Some(RefusalReason::ShareBlocked);
         }
         if let Attribution::Account {
             issuer,
@@ -389,7 +389,7 @@ impl State {
                 .get(&issuer)
                 .is_some_and(|blocks| blocks.accounts.contains(&account))
             {
-                return Some(RefusalReason::AccountRestricted);
+                return Some(RefusalReason::AccountBlocked);
             }
             // Bound local credentials have their own lifecycle, independent of ticket IDs.
             if local_key.is_none()
@@ -398,7 +398,7 @@ impl State {
                     .get(&issuer)
                     .is_some_and(|log| log.credentials.contains_key(&credential))
             {
-                return Some(RefusalReason::CredentialRestricted);
+                return Some(RefusalReason::CredentialRevoked);
             }
         }
         None

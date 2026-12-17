@@ -226,14 +226,27 @@ impl Reporter {
                 .await?;
             revoked.extend(checked_subset(batch, result)?);
         }
-        tracing::warn!(
-            event = "revocation_gap_detected",
-            ?issuer,
-            local_seq,
-            floor_seq,
-            resident_credentials = residents.len(),
-            revoked_found = revoked.len()
-        );
+        // Fresh or idle nodes skipping expired history need no Check calls; only warn
+        // when live or recoverable residents had to be reconciled across an outage gap.
+        if residents.is_empty() {
+            tracing::info!(
+                event = "revocation_gap_detected",
+                ?issuer,
+                local_seq,
+                floor_seq,
+                resident_credentials = 0usize,
+                revoked_found = 0usize
+            );
+        } else {
+            tracing::warn!(
+                event = "revocation_gap_detected",
+                ?issuer,
+                local_seq,
+                floor_seq,
+                resident_credentials = residents.len(),
+                revoked_found = revoked.len()
+            );
+        }
         let expiry = check_expiry(super::super::now().unsigned_abs());
         Ok(RevocationState {
             seq: floor_seq,

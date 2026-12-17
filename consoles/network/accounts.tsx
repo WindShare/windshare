@@ -12,7 +12,7 @@ import { networkCopy } from './locales'
 import { identityErrors } from './locales/identity'
 import type { AccountDetails, AccountPage, Blocks, Snapshot } from './model'
 import { useListNavigation } from './list-navigation'
-import { DirectRestriction, type AccessProps } from './restrictions'
+import { DirectBlock, type AccessProps } from './blocks'
 
 const DAY_MS = 86_400_000
 const SECONDS_PER_MINUTE = 60
@@ -168,14 +168,14 @@ function AccountDetail({ id, refresh, ...access }: AccessProps & { id: string; r
     <ReadError error={resource.error} retry={resource.retry} />
     {resource.busy && !account && <p className="resource-loading" role="status"><Icon name="loader" />{t.loadingAccount}</p>}
     {account === null && <section className="panel padded"><h2>{bytes ? t.accountNotFound : invalid.account}</h2>
-      {bytes && <><code>{encode(bytes)}</code><DirectRestriction {...access} blocked={blocked} target={{ kind: 'account', id: bytes }} /></>}</section>}
+      {bytes && <><code>{encode(bytes)}</code><DirectBlock {...access} blocked={blocked} target={{ kind: 'account', id: bytes }} /></>}</section>}
     {account && <div className="node-detail-grid"><section className="panel padded"><h2>{t.profile}</h2>
       <dl className="facts"><dt>{t.accountId}</dt><dd><code>{encode(account.id)}</code></dd>
         <dt>{shared.username}</dt><dd>{account.username ?? '—'}</dd><dt>{t.nickname}</dt><dd>{account.nickname ?? '—'}</dd>
         <dt>{t.verifiedEmail}</dt><dd>{account.email ?? '—'}</dd><dt>{t.passwordSet}</dt><dd>{account.has_password ? t.yes : t.no}</dd>
         <dt>{t.registeredAt}</dt><dd><DateStamp millis={account.created_at * 1000} /></dd>
         <dt>{t.entitlementVersion}</dt><dd>{account.entitlement_version}</dd></dl>
-      <DirectRestriction {...access} blocked={blocked} target={{ kind: 'account', id: account.id }} /></section>
+      <DirectBlock {...access} blocked={blocked} target={{ kind: 'account', id: account.id }} /></section>
       <Usage account={account} /></div>}
   </div>
 }

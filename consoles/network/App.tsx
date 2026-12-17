@@ -17,7 +17,7 @@ import { LookupNode, NodeDetail, Nodes } from './nodes'
 import { Community } from './community'
 import { useCommunity } from './community/use-community'
 import { Accounts } from './accounts'
-import { RestrictionsView } from './restrictions'
+import { BlocksView } from './blocks'
 import { usePolicyEditor } from './policy-editor'
 import { PolicySettings } from './settings'
 
@@ -61,7 +61,7 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
   const community = page === 'community'
   const policy = page === 'policy'
   const accounts = page === 'accounts' || page === 'account'
-  const showingRestrictions = page === 'restrictions'
+  const showingBlocks = page === 'restrictions'
   const [accountRevision, setAccountRevision] = useState({ list: 0, detail: 0 })
   const [nodeRevision, setNodeRevision] = useState(0)
   const communityResource = useCommunity(api, community)
@@ -104,8 +104,8 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
     view = <Community resource={communityResource} />
   } else if (accounts) {
     view = <Accounts {...access} snapshot={snapshot} revision={accountRevision} refresh={refresh} selectedId={page === 'account' ? id ?? '' : undefined} />
-  } else if (showingRestrictions) {
-    view = <RestrictionsView {...access} />
+  } else if (showingBlocks) {
+    view = <BlocksView {...access} />
   } else {
     view = <Nodes page={snapshot.node_page} directory={directory} loading={refreshing} loadMore={loadMoreNodes} />
   }
@@ -114,9 +114,9 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
     : <WorkspaceRefreshAction busy={refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
-      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !showingRestrictions && !policy && !accounts },
+      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !showingBlocks && !policy && !accounts },
       { href: '#accounts', label: t.accounts, icon: 'user', current: accounts },
-      { href: '#restrictions', label: t.restrictions, icon: 'shield', current: showingRestrictions },
+      { href: '#restrictions', label: t.restrictions, icon: 'shield', current: showingBlocks },
       { href: '#policy', label: t.policy, icon: 'policy', current: policy },
       { href: '#community', label: t.community, icon: 'globe', current: community },
     ]} action={refreshAction} />

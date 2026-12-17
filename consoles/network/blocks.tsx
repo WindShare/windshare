@@ -16,7 +16,7 @@ export interface AccessProps {
   acceptBlocks: (value: Blocks) => void
 }
 
-export function DirectRestriction({ target, api, acceptBlocks, blocked }: Pick<AccessProps, 'api' | 'acceptBlocks'> & { target: Target; blocked: boolean }) {
+export function DirectBlock({ target, api, acceptBlocks, blocked }: Pick<AccessProps, 'api' | 'acceptBlocks'> & { target: Target; blocked: boolean }) {
   const t = useCopy(networkCopy)
   const action = useAction()
   const actionLabel = blocked ? t.removeRestriction : t.restrictRelay
@@ -31,7 +31,7 @@ export function DirectRestriction({ target, api, acceptBlocks, blocked }: Pick<A
   </div><Notice feedback={action.feedback} /></div>
 }
 
-export function RestrictionsView(access: AccessProps) {
+export function BlocksView(access: AccessProps) {
   const [target, setTarget] = useState<Target | null>(null)
   const t = useCopy(networkCopy)
   const lookup = useAction()
@@ -58,13 +58,13 @@ export function RestrictionsView(access: AccessProps) {
       <Notice feedback={lookup.feedback} />
     </ValidatedForm>
     {target && <section className="panel padded"><code>{encode(target.id)}</code>
-      <DirectRestriction key={encode(target.id)} {...access} target={target} blocked={directlyBlocked(access.blocks, target)} /></section>}
-    <RestrictionList kind="account" {...access} />
-    <RestrictionList kind="share" {...access} />
+      <DirectBlock key={encode(target.id)} {...access} target={target} blocked={directlyBlocked(access.blocks, target)} /></section>}
+    <BlockList kind="account" {...access} />
+    <BlockList kind="share" {...access} />
   </div>
 }
 
-function RestrictionList({ kind, api, blocks, acceptBlocks }: AccessProps & { kind: Target['kind'] }) {
+function BlockList({ kind, api, blocks, acceptBlocks }: AccessProps & { kind: Target['kind'] }) {
   const t = useCopy(networkCopy)
   const action = useAction()
   const accounts = kind === 'account'

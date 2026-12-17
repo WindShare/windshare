@@ -80,9 +80,9 @@ pub enum RefusalReason {
     NodePublicDisabled,
     NodeDraining,
     IssuerInactive,
-    ShareRestricted,
-    AccountRestricted,
-    CredentialRestricted,
+    ShareBlocked,
+    AccountBlocked,
+    CredentialRevoked,
     PublicDailyBudgetExhausted,
     AttributionMismatch,
     PrincipalShareLimit,
@@ -104,9 +104,9 @@ impl RefusalReason {
             Self::NodeDraining => "node_draining",
             Self::NodePublicDisabled => "node_public_disabled",
             Self::IssuerInactive => "issuer_inactive",
-            Self::ShareRestricted => "share_restricted",
-            Self::AccountRestricted => "account_restricted",
-            Self::CredentialRestricted => "credential_restricted",
+            Self::ShareBlocked => "share_blocked",
+            Self::AccountBlocked => "account_blocked",
+            Self::CredentialRevoked => "credential_revoked",
             Self::PublicDailyBudgetExhausted => "public_daily_budget_exhausted",
             Self::AttributionMismatch => "attribution_mismatch",
             Self::PrincipalShareLimit => "principal_share_limit",
@@ -369,8 +369,8 @@ impl State {
         ) {
             return Refusal::denied(RefusalReason::NodePublicDisabled);
         }
-        if self.share_restricted(share) {
-            return Refusal::denied(RefusalReason::ShareRestricted);
+        if self.share_blocked(share) {
+            return Refusal::denied(RefusalReason::ShareBlocked);
         }
 
         let direction = if presented_generation > installed_generation {

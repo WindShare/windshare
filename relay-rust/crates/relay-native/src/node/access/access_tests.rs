@@ -192,7 +192,7 @@ fn old_tickets_do_not_revive_allowance_or_revoked_credentials() {
         service.authorize(share(1), Some(&token), NOW),
         Authorization::Refused(Refusal {
             decision: RegistrationDecision::Denied,
-            reason: RefusalReason::CredentialRestricted,
+            reason: RefusalReason::CredentialRevoked,
         })
     ));
     assert!(service.refresh(
@@ -266,7 +266,7 @@ fn registration_retries_generation_mismatches_and_revalidates_cached_proof() {
         service.authorize(share(2), Some(&next_bearer), NOW),
         Authorization::Refused(Refusal {
             decision: RegistrationDecision::Denied,
-            reason: RefusalReason::ShareRestricted,
+            reason: RefusalReason::ShareBlocked,
         })
     ));
 
@@ -499,7 +499,7 @@ fn with_forwarding_allows_concurrent_readers_and_fences_revocation() {
     );
     assert!(peer.join().unwrap());
 
-    // A restriction write must wait for any in-flight forwarding closure to finish.
+    // A block write must wait for any in-flight forwarding closure to finish.
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let (revoker_started_tx, revoker_started_rx) = mpsc::channel();
