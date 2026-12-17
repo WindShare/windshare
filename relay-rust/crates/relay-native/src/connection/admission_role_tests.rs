@@ -484,7 +484,7 @@ fn mismatched_route_share_and_unrelated_registrations_cannot_poison_handover() {
     .unwrap();
     let owner_a = open(&cap, LOCAL, share_a, 1, Some(fresh(&reg_a))).unwrap();
     // Connection upgraded for share_b promoting a registration for share_a must
-    // not consume sender slots or enter share_a's handover table.
+    // fail closed without consuming sender slots, polluting refusals, or entering handover.
     let misrouted = cap
         .accept(
             OTHER,
@@ -494,8 +494,12 @@ fn mismatched_route_share_and_unrelated_registrations_cannot_poison_handover() {
             AdmissionPriority::Owner,
         )
         .unwrap();
-    misrouted.promote_role(fresh(&reg_a)).unwrap();
+    assert_eq!(
+        misrouted.promote_role(fresh(&reg_a)),
+        Err(Refusal::ShareMismatch)
+    );
     assert_eq!(cap.snapshot().senders.in_use, 1);
+    assert_eq!(cap.snapshot().senders.refusals, 0);
     assert_eq!(cap.snapshot().controls.in_use, 1);
     drop(misrouted);
 

@@ -74,6 +74,7 @@ pub enum Refusal {
     Source(Pool),
     PublicCeiling,
     AttemptRate,
+    ShareMismatch,
 }
 
 impl fmt::Display for Refusal {
@@ -87,6 +88,7 @@ impl fmt::Display for Refusal {
             Self::Source(Pool::Receiver) => "source_receiver_capacity",
             Self::PublicCeiling => "public_connection_limit",
             Self::AttemptRate => "connection_attempt_rate",
+            Self::ShareMismatch => "share_mismatch",
         })
     }
 }
@@ -396,7 +398,17 @@ impl Admission {
         if let RoleRequest::Sender { registration, .. } = request
             && registration.route().share_id() != self.share
         {
-            return Ok(());
+            // Lifecycle validates share identity before RoleGate; fail closed so a
+            // wiring bug cannot promote in relay-core while leaving Slot::Control here.
+            tracing::warn!(
+                event = "connection_role_share_mismatch",
+                connection = ?self.connection,
+                share = ?self.share,
+                registration_share = ?registration.route().share_id(),
+                source = %self.source,
+                priority = ?self.priority,
+            );
+            return Err(Refusal::ShareMismatch);
         }
         let mut slot = self.slot.lock().expect("admission lock");
         if !matches!(*slot, Slot::Control) {

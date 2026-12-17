@@ -64,6 +64,14 @@ pub enum RelayDecision {
         role: crate::handshake::ConnectionRole,
         usage: crate::share::ConnectionUsage,
     },
+    SessionCapacity {
+        active: usize,
+        limit: usize,
+    },
+    OwnerFlowCapacity {
+        owner: lifecycle::ConnectionRef,
+        refusal: flow::Refusal,
+    },
     RoleAdmitted(crate::handshake::ConnectionRole),
     CollectedSessionInput {
         session: crate::identifiers::RelaySessionId,

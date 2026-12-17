@@ -512,7 +512,7 @@ async fn connect_share(
     secret: Option<&str>,
 ) -> (Arc<Handle>, connection::Writer) {
     let handle = registry.attach(share, Authenticated).unwrap();
-    let admission = crate::test_support::socket_admission();
+    let admission = crate::test_support::socket_admission_for(share);
     if let Some(secret) = secret {
         let mut bearer = crate::node::access::Bearer::new(secret);
         registry.node.access.admission_priority(

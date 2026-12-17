@@ -136,7 +136,9 @@ impl<O: Observer> ShareRelay<O> {
                     self.close(ack.connection(), step);
                 }
             }
-            Action::Joined(joined) => self.install_session(joined, now, step),
+            Action::Joined(joined) => {
+                let _ = self.install_session(joined, now, step);
+            }
             Action::Released(id) => self.close(id.connection(), step),
             Action::Refused(reason) => {
                 if let Some(connection) = requester {

@@ -210,6 +210,26 @@ fn connection_snapshot_persists_explicit_role_and_validates_role_bounds_without_
         .unwrap()
         .encode();
 
+    assert_eq!(sender_bytes[0], 2);
+    assert_eq!(first_receiver_bytes[0], 2);
+    // Reject legacy v1 snapshots (no explicit role byte) at the version byte
+    // instead of decoding Liveness's leading 0x00 nonce byte as ROLE_SENDER.
+    let mut legacy_v1 = Vec::with_capacity(sender_bytes.len() - 1);
+    legacy_v1.push(1);
+    legacy_v1.extend_from_slice(&sender_bytes[1..ROLE_OFFSET]);
+    legacy_v1.extend_from_slice(&sender_bytes[ROLE_OFFSET + 1..]);
+    assert_eq!(legacy_v1[ROLE_OFFSET], 0);
+    assert_eq!(
+        ConnectionSnapshot::decode(&legacy_v1, relay.limits).unwrap_err(),
+        Error::InvalidCheckpoint
+    );
+    let mut wrong_version = sender_bytes.clone();
+    wrong_version[0] = 1;
+    assert_eq!(
+        ConnectionSnapshot::decode(&wrong_version, relay.limits).unwrap_err(),
+        Error::InvalidCheckpoint
+    );
+
     let sender = ConnectionSnapshot::decode(&sender_bytes, relay.limits).unwrap();
     let first_receiver = ConnectionSnapshot::decode(&first_receiver_bytes, relay.limits).unwrap();
     let second_receiver = ConnectionSnapshot::decode(&second_receiver_bytes, relay.limits).unwrap();

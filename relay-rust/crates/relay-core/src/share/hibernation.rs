@@ -19,7 +19,7 @@ use crate::{
 };
 use alloc::{boxed::Box, vec::Vec};
 
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 const LENGTH_BYTES: usize = size_of::<u64>();
 const IDENTITY_BYTES: usize = 32 + 12 + 16;
 const ROLE_BYTES: usize = 1;

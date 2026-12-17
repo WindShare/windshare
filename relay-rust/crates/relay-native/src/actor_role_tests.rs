@@ -287,3 +287,48 @@ async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_ke
     )
     .await;
 }
+
+#[tokio::test]
+async fn join_session_install_refusal_uses_fast_refusal_close() {
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let at = fixture.now(false);
+    let capacity = unit_capacity(at);
+
+    with_role_actor(
+        Runtime::default(),
+        &fixture,
+        at,
+        vec![fixture.seed(false)],
+        async |harness| {
+            let (sender, mut sender_writer, _) = harness
+                .connect(&capacity, 1, share, AdmissionPriority::Authenticated, at)
+                .await;
+            harness.send(1, fixture.bytes("registerInitB64")).await;
+            let _challenge = read(&mut sender_writer).await;
+            harness.send(1, fixture.bytes("registerProofB64")).await;
+            harness.send(1, fixture.bytes("descriptorUploadB64")).await;
+            let _registered = read(&mut sender_writer).await;
+
+            // Wire-valid JOIN whose declared byte capacity is below startup_grant
+            // fails during install_session and must still use 500ms Closure::Refuse.
+            let mut undersized = fixture.bytes("joinB64");
+            let offset =
+                undersized.len() - windshare_relay_core::flow::ReceiveCapacity::ENCODED_BYTES;
+            undersized[offset..offset + 8].copy_from_slice(&1_u64.to_be_bytes());
+            undersized[offset + 8..].copy_from_slice(&1_u64.to_be_bytes());
+            let (receiver, mut receiver_writer, closure) = harness
+                .connect(&capacity, 2, share, AdmissionPriority::Authenticated, at)
+                .await;
+            harness.send(2, undersized).await;
+            assert_refused(
+                &mut receiver_writer,
+                ErrorFrame::Admission(crate::config::ADMISSION_RETRY),
+            )
+            .await;
+            assert_eq!(*closure.borrow(), Closure::Refuse);
+            drop((receiver, sender));
+        },
+    )
+    .await;
+}

@@ -39,6 +39,8 @@ impl Observer for NodeTrace {
                 decision:
                     RelayDecision::HandshakeRateLimited
                     | RelayDecision::RoleCapacity { .. }
+                    | RelayDecision::SessionCapacity { .. }
+                    | RelayDecision::OwnerFlowCapacity { .. }
                     | RelayDecision::ControlCapacity { .. }
                     | RelayDecision::RegistrationRefused(_),
                 ..

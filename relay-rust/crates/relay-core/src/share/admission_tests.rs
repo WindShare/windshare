@@ -627,3 +627,138 @@ fn vacant_join_bypasses_role_gate_and_host_refusal_cancels_fresh_reservation() {
     assert_eq!(relay.lifecycle.phase(), Phase::Vacant);
     assert_eq!(relay.connection_usage().senders, 0);
 }
+
+#[test]
+fn full_sessions_and_saturated_owner_flows_refuse_join_before_role_gate() {
+    let fixture = Fixture::new();
+
+    // 1) Exhausting per-share live sessions refuses before RoleGate with SessionCapacity.
+    let mut limits = Fixture::limits();
+    limits.receivers = 2;
+    limits.sessions = 1;
+    let (mut relay, _) = Relay::restore(
+        fixture.identity(1),
+        limits,
+        None,
+        Trace::default(),
+        fixture.at,
+    )
+    .unwrap();
+    fixture.register(&mut relay);
+    let _ = fixture.join(&mut relay, 2);
+
+    let mut gate = DenyGate(0);
+    let candidate = connection(3);
+    assert_eq!(
+        relay
+            .handle(Input::Connected(candidate), fixture.at)
+            .refusal,
+        None
+    );
+    let join = fixture.frame("joinB64");
+    let refused = relay.handle_with(
+        Input::Control {
+            connection: candidate,
+            frame: &join,
+        },
+        fixture.at,
+        &mut gate,
+    );
+    assert_eq!(gate.0, 0);
+    assert_eq!(refused.refusal, Some(Error::Capacity));
+    assert_eq!(relay.connection_usage().receivers, 1);
+    assert!(refused.outputs.iter().any(|output| matches!(
+        output,
+        Output::Send {
+            connection: target,
+            control: Control::Error(crate::error_frame::ErrorFrame::Admission(_)),
+        } if *target == candidate
+    )));
+    assert!(relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::SessionCapacity { active: 1, limit: 1 },
+            ..
+        } if *target == candidate
+    )));
+    assert!(!relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::RoleCapacity { .. },
+            ..
+        } if *target == candidate
+    )));
+    let _ = relay.handle(Input::Closed(candidate), fixture.at);
+
+    // 2) Settling flows filling the owner's retained_flows_per_connection refuse before
+    //    RoleGate with OwnerFlowCapacity even when receiver and session pools have room.
+    let mut flow_limits = Fixture::limits();
+    flow_limits.receivers = 2;
+    flow_limits.sessions = 4;
+    flow_limits.retained_flows_per_connection = 1;
+    let (mut churn_relay, _) = Relay::restore(
+        fixture.identity(2),
+        flow_limits,
+        None,
+        Trace::default(),
+        fixture.at,
+    )
+    .unwrap();
+    fixture.register(&mut churn_relay);
+    let (first_session, _) = fixture.join(&mut churn_relay, 2);
+    let receipt = receive(&mut churn_relay, first_session, fixture.at);
+    assert_eq!(
+        churn_relay
+            .submit(&receipt, fixture.at, |_| Submission::Complete)
+            .refusal,
+        None
+    );
+    let dropped = churn_relay.handle(Input::Disconnected(connection(2)), fixture.at);
+    for output in dropped.outputs {
+        if let Output::Discard(flow) = output {
+            let _ = churn_relay.handle(Input::Discarded(flow), fixture.at);
+        }
+    }
+    let _ = churn_relay.handle(Input::Closed(connection(2)), fixture.at);
+    assert_eq!(churn_relay.connection_usage().receivers, 0);
+
+    let mut churn_gate = DenyGate(0);
+    let newcomer = connection(4);
+    assert_eq!(
+        churn_relay
+            .handle(Input::Connected(newcomer), fixture.at)
+            .refusal,
+        None
+    );
+    let refused = churn_relay.handle_with(
+        Input::Control {
+            connection: newcomer,
+            frame: &join,
+        },
+        fixture.at,
+        &mut churn_gate,
+    );
+    assert_eq!(churn_gate.0, 0);
+    assert_eq!(refused.refusal, Some(Error::Capacity));
+    assert_eq!(churn_relay.connection_usage().receivers, 0);
+    assert!(refused.outputs.iter().any(|output| matches!(
+        output,
+        Output::Send {
+            connection: target,
+            control: Control::Error(crate::error_frame::ErrorFrame::Admission(_)),
+        } if *target == newcomer
+    )));
+    assert!(churn_relay.observer().0.iter().any(|obs| matches!(
+        obs,
+        Observation::Relay {
+            connection: Some(target),
+            decision: RelayDecision::OwnerFlowCapacity {
+                owner,
+                refusal: crate::flow::Refusal::FlowCapacity,
+            },
+            ..
+        } if *target == newcomer && *owner == connection(1)
+    )));
+}

@@ -42,6 +42,35 @@ impl<O: Observer> ShareRelay<O> {
             );
             return Ok(());
         }
+        // Check per-share session and owner flow capacity before invoking RoleGate
+        // so saturated shares fail closed in control without spending host receiver slots.
+        if !self.sessions.has_capacity(self.limits.sessions) {
+            self.trace(
+                Some(connection),
+                RelayDecision::SessionCapacity {
+                    active: self.sessions.active_count(),
+                    limit: self.limits.sessions,
+                },
+                now,
+            );
+            return Err(self.refuse_join_capacity(connection, now, step));
+        }
+        if let Some(owner) = self.lifecycle.session_owner()
+            && let Some(Err(refusal)) = self
+                .generations
+                .ledger(&owner.connection())
+                .map(crate::flow::ConnectionLedger::check_open_capacity)
+        {
+            self.trace(
+                Some(connection),
+                RelayDecision::OwnerFlowCapacity {
+                    owner: owner.connection(),
+                    refusal,
+                },
+                now,
+            );
+            return Err(self.refuse_join_capacity(connection, now, step));
+        }
         if let Err((error, retry_after)) =
             self.admit_role(connection, RoleRequest::Receiver, now, gate)
         {
@@ -56,22 +85,33 @@ impl<O: Observer> ShareRelay<O> {
         if !self.declare_capacity(connection, request.receive_capacity(), now, step) {
             return Ok(());
         }
-        let Ok(session) = self.sessions.allocate(self.limits.sessions) else {
-            Self::send(
-                step,
-                connection,
-                Control::Error(ErrorFrame::Admission(ADMISSION_RETRY)),
-            );
-            self.disconnect(connection, now, step);
-            return Ok(());
-        };
-        self.lifecycle_event(
-            Event::Join { request, session },
-            Some(connection),
-            now,
+        let session = self
+            .sessions
+            .allocate(self.limits.sessions)
+            .expect("validated session capacity");
+        let effects = self.handle_lifecycle(Event::Join { request, session }, now, step);
+        match effects.action {
+            crate::lifecycle::Action::Joined(joined) => self.install_session(joined, now, step),
+            other => {
+                self.action(other, Some(connection), now, step);
+                Ok(())
+            }
+        }
+    }
+
+    fn refuse_join_capacity(
+        &mut self,
+        connection: ConnectionRef,
+        now: UnixMillis,
+        step: &mut RelayStep,
+    ) -> Error {
+        Self::send(
             step,
+            connection,
+            Control::Error(ErrorFrame::Admission(ADMISSION_RETRY)),
         );
-        Ok(())
+        self.disconnect(connection, now, step);
+        Error::Capacity
     }
 
     pub(super) fn install_session(
@@ -79,7 +119,7 @@ impl<O: Observer> ShareRelay<O> {
         joined: Joined,
         now: UnixMillis,
         step: &mut RelayStep,
-    ) {
+    ) -> Result<(), Error> {
         let key = joined.session.key();
         match self.open_directions(&joined.session, now, step) {
             Ok(grants) => {
@@ -96,15 +136,11 @@ impl<O: Observer> ShareRelay<O> {
                 for grant in grants {
                     Self::send(step, grant.flow.permit().source(), Control::Grant(grant));
                 }
+                Ok(())
             }
             Err(error) => {
                 self.trace(Some(key.receiver()), RelayDecision::Rejected(error), now);
-                Self::send(
-                    step,
-                    key.receiver(),
-                    Control::Error(ErrorFrame::Admission(ADMISSION_RETRY)),
-                );
-                self.disconnect(key.receiver(), now, step);
+                Err(self.refuse_join_capacity(key.receiver(), now, step))
             }
         }
     }
