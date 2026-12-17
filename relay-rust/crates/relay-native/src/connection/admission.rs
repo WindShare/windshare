@@ -1,7 +1,7 @@
 //! Global and source capacity stay with every task that can retain socket resources.
 use super::{
     ConnectionLimits,
-    handover::{HandoverBudget, Senders},
+    handover::{HandoverBudget, HandoverScope, Senders},
     pools::{Pool, Slot, Usage, public_sender_limit},
 };
 use crate::node::access::Bearer;
@@ -24,14 +24,14 @@ use windshare_relay_core::{
 const OWNER_CAPACITY_DIVISOR: u32 = 8;
 const AUTHENTICATED_CAPACITY_DIVISOR: u32 = 8;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum AdmissionPriority {
     Anonymous,
     Authenticated,
     Owner,
 }
 
-const fn admission_limit(total: usize, priority: AdmissionPriority) -> usize {
+pub(super) const fn admission_limit(total: usize, priority: AdmissionPriority) -> usize {
     let owner = total / OWNER_CAPACITY_DIVISOR as usize;
     let authenticated = total / AUTHENTICATED_CAPACITY_DIVISOR as usize;
     match priority {
@@ -264,10 +264,7 @@ impl State {
         let (global_limit, source_limit) = pool.limits(limits);
         let source_cap = admission_limit(source_limit, priority);
         let check = if priority != AdmissionPriority::Owner
-            && self.public[pool]
-                >= self
-                    .public
-                    .threshold(pool, public_limit, self.senders.public_overlaps())
+            && self.public[pool] >= self.public.threshold(pool, public_limit)
         {
             Err(Refusal::PublicCeiling)
         } else if self.total[pool] >= admission_limit(global_limit, priority) {
@@ -277,14 +274,14 @@ impl State {
         } else {
             Ok(())
         };
-        let handed_over = match check {
-            Ok(()) => false,
+        let handover = match check {
+            Ok(()) => None,
             Err(reason) => {
                 if let RoleRequest::Sender {
                     mode: RegistrationMode::Resume,
                     registration,
                 } = request
-                    && self.senders.try_handover(
+                    && let Some(scope) = self.senders.try_handover(
                         admission,
                         *registration,
                         HandoverBudget {
@@ -299,33 +296,62 @@ impl State {
                         event = "sender_handover_admitted",
                         connection = ?admission.connection,
                         share = ?admission.share,
-                        %source
+                        %source,
+                        ?priority,
+                        ?scope,
+                        overlaps = self.senders.overlaps()
                     );
-                    true
+                    Some(scope)
                 } else {
                     return Err(reason);
                 }
             }
         };
-        if !handed_over && let RoleRequest::Sender { registration, .. } = request {
+        if handover.is_none()
+            && let RoleRequest::Sender { registration, .. } = request
+        {
             self.senders.insert(admission, *registration);
         }
         let local = self.sources.get_mut(&source).expect("admitted source");
-        if priority != AdmissionPriority::Owner {
-            self.public[pool] += 1;
+        match handover {
+            None => {
+                if priority != AdmissionPriority::Owner {
+                    self.public[pool] += 1;
+                }
+                self.total[pool] += 1;
+                local[pool] += 1;
+            }
+            Some(HandoverScope::SameSource) => {}
+            Some(HandoverScope::CrossSource) => {
+                // Only cross-IP roaming charges the destination source immediately
+                // so per-source limits remain exact regardless of close order.
+                local[pool] += 1;
+            }
         }
-        self.total[pool] += 1;
-        local[pool] += 1;
         self.total.controls -= 1;
         local.controls -= 1;
         Ok(slot)
     }
 
     fn release(&mut self, admission: &Admission, slot: Slot) {
-        if let Slot::Sender(share) = slot {
-            self.senders.release(share, admission.connection);
+        match slot {
+            Slot::Sender(share) => {
+                let charge = self.senders.release(share, admission.connection);
+                if charge.public {
+                    self.public.senders -= 1;
+                }
+                if charge.total {
+                    self.total.senders -= 1;
+                }
+                if let Some(source) = charge.source {
+                    debug_assert_eq!(source, admission.source);
+                    self.decrement_source(source, Pool::Sender);
+                }
+            }
+            Slot::Control | Slot::Receiver => {
+                self.release_pool(admission.source, admission.priority, slot.pool());
+            }
         }
-        self.release_pool(admission.source, admission.priority, slot.pool());
     }
 
     fn release_pool(&mut self, source: IpAddr, priority: AdmissionPriority, pool: Pool) {
@@ -417,6 +443,9 @@ impl Drop for Admission {
     }
 }
 
+#[cfg(test)]
+#[path = "admission_handover_tests.rs"]
+mod handover_tests;
 #[cfg(test)]
 #[path = "admission_priority_tests.rs"]
 mod priority_tests;

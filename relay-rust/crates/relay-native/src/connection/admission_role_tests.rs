@@ -222,10 +222,17 @@ fn matching_resume_replaces_full_sender_on_same_ip_and_across_roaming_ips() {
         drop(lower_priority);
         let replacement = open(&cap, replacement_source, share, 3, Some(resume(&reg))).unwrap();
         assert!(open(&cap, replacement_source, share, 4, Some(resume(&reg))).is_err());
-        // Handover charges the sender pool directly and releases the control slot
-        // immediately so STOP and handshakes are never starved by live overlaps.
+        // Handover tracks overlaps separately from formal sender occupancy and
+        // releases the control slot immediately so STOP and handshakes stay free.
         assert_eq!(cap.snapshot().controls.in_use, 0);
-        assert_eq!(cap.snapshot().senders.in_use, 2);
+        assert_eq!(cap.snapshot().senders.in_use, 1);
+        {
+            let state = cap.state.lock().unwrap();
+            assert_eq!(state.senders.overlaps(), 1);
+            assert_eq!(state.senders.source_overlaps(replacement_source), 1);
+            assert_eq!(state.sources[&LOCAL].senders, 1);
+            assert_eq!(state.sources[&replacement_source].senders, 1);
+        }
         let receiver = open(&cap, LOCAL, share, 5, Some(RoleRequest::Receiver)).unwrap();
         let (first, last) = if original_closes_first {
             (original, replacement)
@@ -242,6 +249,8 @@ fn matching_resume_replaces_full_sender_on_same_ip_and_across_roaming_ips() {
         };
         {
             let state = cap.state.lock().unwrap();
+            assert_eq!(state.senders.overlaps(), 0);
+            assert_eq!(state.senders.source_overlaps(replacement_source), 0);
             assert_eq!(state.sources[&survivor_source].senders, 1);
             if survivor_source != LOCAL {
                 assert_eq!(state.sources[&LOCAL].senders, 0);
@@ -252,6 +261,8 @@ fn matching_resume_replaces_full_sender_on_same_ip_and_across_roaming_ips() {
         let state = cap.state.lock().unwrap();
         assert_eq!(state.total, Usage::default());
         assert_eq!(state.public, Usage::default());
+        assert_eq!(state.senders.overlaps(), 0);
+        assert_eq!(state.senders.public_overlaps(), 0);
         assert!(state.sources.is_empty());
         drop(state);
     }
@@ -286,15 +297,19 @@ fn cross_ip_handover_enforces_destination_per_source_limit_without_toctou() {
     // OTHER immediately (2 / 2) so a fresh sender on OTHER cannot race in before
     // sender_a closes and push OTHER past senders_per_source.
     let roamed = open(&cap, OTHER, share_a, 5, Some(resume(&reg_a))).unwrap();
+    assert_eq!(cap.snapshot().senders.in_use, 4);
+    assert_eq!(cap.state.lock().unwrap().senders.overlaps(), 1);
     assert_eq!(cap.state.lock().unwrap().sources[&OTHER].senders, 2);
-    // Free two global slots so total.senders (3) < global limit (4) while OTHER
-    // remains at its 2 / 2 per-source ceiling.
+    // Free two global slots so formal global senders (2) < limit (4) while OTHER
+    // remains at its 2 / 2 per-source ceiling despite having 1 roamed overlap.
     drop((sender_c, sender_e));
+    assert_eq!(cap.snapshot().senders.in_use, 2);
     assert!(matches!(
         open(&cap, OTHER, share_d, 6, Some(fresh(&reg_d))),
         Err(Refusal::Source(Pool::Sender))
     ));
     drop(sender_a);
+    assert_eq!(cap.state.lock().unwrap().senders.overlaps(), 0);
     assert_eq!(cap.state.lock().unwrap().sources[&OTHER].senders, 2);
     drop((roamed, sender_b));
     assert!(cap.state.lock().unwrap().sources.is_empty());
@@ -321,7 +336,7 @@ fn public_ceiling_handover_preserves_reserved_receiver_slots_and_bounds_overlaps
     let variants: Vec<_> = (1..=48)
         .map(|seed| registration_variant(&base, seed))
         .collect();
-    let originals: Vec<_> = variants
+    let mut originals: Vec<_> = variants
         .iter()
         .enumerate()
         .map(|(i, (share, reg))| open(&cap, LOCAL, *share, i as u64 + 1, Some(fresh(reg))).unwrap())
@@ -336,6 +351,8 @@ fn public_ceiling_handover_preserves_reserved_receiver_slots_and_bounds_overlaps
             open(&cap, OTHER, *share, 100 + i as u64, Some(resume(reg))).unwrap()
         })
         .collect();
+    assert_eq!(cap.snapshot().public.unwrap().senders, 48);
+    assert_eq!(cap.state.lock().unwrap().senders.public_overlaps(), 6);
     let (seventh_share, seventh_reg) = variants[6];
     assert!(matches!(
         open(&cap, OTHER, seventh_share, 107, Some(resume(&seventh_reg))),
@@ -357,8 +374,13 @@ fn public_ceiling_handover_preserves_reserved_receiver_slots_and_bounds_overlaps
         (originals.len(), overlaps.len(), receivers.len()),
         (48, 6, 16)
     );
-    drop((overlaps, receivers, originals));
+    // Dropping a non-overlapping original frees a formal public sender slot
+    // immediately even while all 6 handover overlaps are still open.
+    originals.pop();
+    let replacement_public = open(&cap, LOCAL, extra_share, 109, Some(fresh(&extra_reg))).unwrap();
+    drop((replacement_public, overlaps, receivers, originals));
     assert_eq!(cap.state.lock().unwrap().public, Usage::default());
+    assert_eq!(cap.state.lock().unwrap().senders.public_overlaps(), 0);
 }
 
 #[test]
@@ -384,7 +406,8 @@ fn handover_limits_scale_with_sender_budgets_independently_of_controls() {
     let original = open(&minimal, LOCAL, share, 1, Some(fresh(&reg))).unwrap();
     let replacement = open(&minimal, LOCAL, share, 2, Some(resume(&reg))).unwrap();
     assert_eq!(minimal.snapshot().controls.in_use, 0);
-    assert_eq!(minimal.snapshot().senders.in_use, 2);
+    assert_eq!(minimal.snapshot().senders.in_use, 1);
+    assert_eq!(minimal.state.lock().unwrap().senders.overlaps(), 1);
     drop((original, replacement));
     assert!(minimal.state.lock().unwrap().sources.is_empty());
 
@@ -430,11 +453,13 @@ fn handover_limits_scale_with_sender_budgets_independently_of_controls() {
         lease.promote_role(resume(reg)).unwrap();
     }
     assert_eq!(cap.snapshot().controls.in_use, 0);
-    assert_eq!(cap.snapshot().senders.in_use, 32);
+    assert_eq!(cap.snapshot().senders.in_use, 28);
+    assert_eq!(cap.state.lock().unwrap().senders.overlaps(), 4);
     // 5th concurrent handover from the same IP exceeds 32.div_ceil(8) = 4.
     assert!(open(&cap, LOCAL, shares[4].0, 200, Some(resume(&shares[4].1))).is_err());
     drop(originals);
     assert_eq!(cap.snapshot().senders.in_use, 4);
+    assert_eq!(cap.state.lock().unwrap().senders.overlaps(), 0);
     drop(pending);
     assert!(cap.state.lock().unwrap().sources.is_empty());
 }

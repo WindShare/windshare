@@ -60,23 +60,16 @@ pub(super) struct Usage {
 }
 
 impl Usage {
-    pub(super) fn threshold(
-        self,
-        pool: Pool,
-        ceiling: usize,
-        public_sender_overlaps: usize,
-    ) -> usize {
+    pub(super) fn threshold(self, pool: Pool, ceiling: usize) -> usize {
         if ceiling == usize::MAX {
             return usize::MAX;
         }
         match pool {
             Pool::Control => usize::MAX,
             Pool::Sender => ceiling.saturating_sub(self.receivers.max(receiver_reserve(ceiling))),
-            // A brief overlapping sender replacement must not erode the reserved
-            // receiver headroom while the displaced sender socket finishes closing.
-            Pool::Receiver => {
-                ceiling.saturating_sub(self.senders.saturating_sub(public_sender_overlaps))
-            }
+            // `public.senders` tracks formal public senders only (transient handover
+            // overlaps are accounted separately), so reserved receiver headroom stays intact.
+            Pool::Receiver => ceiling.saturating_sub(self.senders),
         }
     }
 }
