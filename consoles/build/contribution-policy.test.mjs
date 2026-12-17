@@ -6,9 +6,11 @@ import {
   MAX_CONNECTIONS,
   MAX_DAILY_GIB,
   MAX_RATE_MBPS,
+  MIN_CONNECTIONS,
   draftFromPolicy,
   formatLimit,
   parseContributionChanges,
+  publicConnectionSplit,
 } from '../relay/contribution-policy.ts'
 
 test('contribution policy draft round-trips defaults, unlimited rate, zero daily budget, and decimals', () => {
@@ -57,13 +59,13 @@ test('contribution policy draft round-trips defaults, unlimited rate, zero daily
   const fractional = parseContributionChanges({
     daily_bytes: '0.5',
     bytes_per_second: '2.5',
-    connections: '1',
+    connections: String(MIN_CONNECTIONS),
     host_uplink: '100.5',
   })
   assert.deepEqual(fractional, {
     daily_bytes: GIB / 2,
     bytes_per_second: 312_500,
-    connections: 1,
+    connections: MIN_CONNECTIONS,
     host_uplink: 12_562_500,
   })
 
@@ -110,6 +112,7 @@ test('contribution policy parser enforces safe integer bounds and rejects invali
     { bytes_per_second: String(MAX_RATE_MBPS + 1) },
     { connections: '' },
     { connections: '0' },
+    { connections: '1' },
     { connections: '1.5' },
     { connections: String(MAX_CONNECTIONS + 2) },
     { host_uplink: '0' },
@@ -133,4 +136,16 @@ test('formatLimit rounds fractional values with optional units and preserves non
   assert.equal(formatLimit(100, BYTES_PER_MEGABIT, 'Mbps', 'en'), '< 0.01 Mbps')
   assert.equal(formatLimit(64, 1, undefined, 'en'), '64')
   assert.equal(formatLimit(1024, 1, undefined, 'en'), '1,024')
+})
+
+test('publicConnectionSplit reserves a quarter for receivers, respects ceiling, and rejects ceilings below two', () => {
+  assert.equal(publicConnectionSplit(0), null)
+  assert.equal(publicConnectionSplit(1), null)
+  assert.equal(publicConnectionSplit(2.5), null)
+  assert.equal(publicConnectionSplit(64.5, 32), null)
+  assert.deepEqual(publicConnectionSplit(2), { maxSenders: 1, reservedReceivers: 1 })
+  assert.deepEqual(publicConnectionSplit(4), { maxSenders: 3, reservedReceivers: 1 })
+  assert.deepEqual(publicConnectionSplit(64), { maxSenders: 48, reservedReceivers: 16 })
+  assert.deepEqual(publicConnectionSplit(64, 32), { maxSenders: 24, reservedReceivers: 8 })
+  assert.deepEqual(publicConnectionSplit(16, 32), { maxSenders: 12, reservedReceivers: 4 })
 })

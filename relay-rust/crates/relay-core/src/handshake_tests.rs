@@ -6,8 +6,8 @@ use std::{string::String, vec::Vec};
 use serde::Deserialize;
 
 use super::{
-    Admission, AdmissionRequest, CloseReason, ControlHandshake, FIRST_FRAME_TIMEOUT, Outcome,
-    Phase, REGISTRATION_TIMEOUT, STOP_TIMEOUT, Step,
+    Admission, AdmissionRequest, ChallengeStep, CloseReason, ControlHandshake, FIRST_FRAME_TIMEOUT,
+    Outcome, Phase, REGISTRATION_TIMEOUT, STOP_TIMEOUT, Step,
 };
 use crate::{
     FrameError,
@@ -168,7 +168,7 @@ fn fresh_registration_spends_one_challenge_and_publishes_its_descriptor() {
             vector.register_seed(),
             at
         ),
-        Step::SendChallenge(array(&vector.register_challenge_b64))
+        ChallengeStep::SendChallenge(array(&vector.register_challenge_b64))
     );
     assert_eq!(handshake.phase(), Phase::AwaitingRegistrationProof);
     assert_eq!(
@@ -211,7 +211,7 @@ fn resume_presents_its_token_before_spending_a_challenge() {
     let admission = admission(&handshake, vector.relay(), &init_bytes, at);
     assert_eq!(
         handshake.admit(admission, seed, at),
-        Step::SendChallenge(array(&vector.resume_challenge_b64))
+        ChallengeStep::SendChallenge(array(&vector.resume_challenge_b64))
     );
     match handshake.receive(&bytes(&vector.resume_proof_b64), at) {
         Step::Complete(Outcome::Resume(resumption)) => {
@@ -240,7 +240,7 @@ fn stop_spends_one_challenge_and_grants_its_authority() {
     );
     assert_eq!(
         handshake.admit(Admission::Stop, seed, at),
-        Step::SendChallenge(array(&vector.stop_challenge_b64))
+        ChallengeStep::SendChallenge(array(&vector.stop_challenge_b64))
     );
     assert_eq!(handshake.phase(), Phase::AwaitingStopProof);
     match handshake.receive(&bytes(&vector.stop_proof_b64), at) {
@@ -289,7 +289,7 @@ fn handshakes_publish_only_the_committed_descriptor() {
                 vector.register_seed(),
                 at
             ),
-            Step::SendChallenge(array(&uploads.register_challenge_b64)),
+            ChallengeStep::SendChallenge(array(&uploads.register_challenge_b64)),
             "{name}"
         );
         assert_eq!(
@@ -346,7 +346,7 @@ fn deadlines_bound_every_phase_including_admission() {
             vector.register_seed(),
             registration_deadline
         ),
-        Step::Close(CloseReason::Expired)
+        ChallengeStep::Close(CloseReason::Expired)
     );
 
     let mut slow_proof = vector.open();
@@ -357,7 +357,7 @@ fn deadlines_bound_every_phase_including_admission() {
     ));
     assert!(matches!(
         slow_proof.admit(Admission::Stop, vector.register_seed(), OPENED_AT),
-        Step::SendChallenge(_)
+        ChallengeStep::SendChallenge(_)
     ));
     assert_eq!(
         slow_proof.receive(&bytes(&vector.stop_proof_b64), stop_deadline),
@@ -388,7 +388,7 @@ fn a_rejected_proof_spends_the_only_challenge() {
             vector.register_seed(),
             OPENED_AT
         ),
-        Step::SendChallenge(_)
+        ChallengeStep::SendChallenge(_)
     ));
     assert_eq!(
         handshake.receive(&forged, OPENED_AT),
@@ -462,11 +462,11 @@ fn frames_and_admissions_out_of_turn_close_the_handshake() {
     let mut unasked = vector.open();
     assert_eq!(
         unasked.admit(Admission::Stop, vector.register_seed(), OPENED_AT),
-        Step::Close(CloseReason::NoPendingAdmission)
+        ChallengeStep::Close(CloseReason::NoPendingAdmission)
     );
     assert_eq!(
         unasked.admit(Admission::Stop, vector.register_seed(), OPENED_AT),
-        Step::Close(CloseReason::NoPendingAdmission)
+        ChallengeStep::Close(CloseReason::NoPendingAdmission)
     );
 
     let mut skipped_proof = vector.open();
@@ -480,7 +480,7 @@ fn frames_and_admissions_out_of_turn_close_the_handshake() {
             vector.register_seed(),
             OPENED_AT
         ),
-        Step::SendChallenge(_)
+        ChallengeStep::SendChallenge(_)
     ));
     assert_eq!(
         skipped_proof.receive(&bytes(&vector.descriptor_upload_b64), OPENED_AT),

@@ -4,7 +4,8 @@ use crate::share::{
     deadlines::{Deadlines, Key},
 };
 use crate::{
-    clock::UnixMillis, flow::ConnectionLedger, observation::Journal, sessions::SessionKey,
+    clock::UnixMillis, flow::ConnectionLedger, handshake::ConnectionRole, observation::Journal,
+    sessions::SessionKey,
 };
 use alloc::{boxed::Box, vec::Vec};
 
@@ -40,42 +41,57 @@ impl Generations {
         Ok(())
     }
 
-    pub(in crate::share) fn admit_business(
-        &mut self,
+    pub(in crate::share) fn prepare_role(
+        &self,
         connection: ConnectionRef,
-    ) -> Result<(), Error> {
+        role: ConnectionRole,
+    ) -> Result<Option<ConnectionLedger<Journal>>, Error> {
         match self.entries.get(&connection) {
-            Some(Generation::Business { .. }) => return Ok(()),
+            Some(Generation::Active { .. }) => return Ok(None),
             Some(Generation::Control { .. }) => {}
             _ => return Err(Error::UnknownConnection),
         }
-        if self.usage().business >= self.limits.business_connections {
+        let usage = self.usage();
+        let (in_use, limit) = match role {
+            ConnectionRole::Sender => (usage.senders, self.limits.senders),
+            ConnectionRole::Receiver => (usage.receivers, self.limits.receivers),
+        };
+        if in_use >= limit {
             return Err(Error::Capacity);
         }
-        let ledger = ConnectionLedger::new(
+        ConnectionLedger::new(
             self.identity.relay,
             connection,
             self.limits.delivery,
             self.limits.retained_flows_per_connection,
             Journal::default(),
         )
-        .map_err(|_| Error::Configuration)?;
-        let Some(Generation::Control { socket, .. }) = self.entries.remove(&connection) else {
+        .map(Some)
+        .map_err(|_| Error::Configuration)
+    }
+
+    pub(in crate::share) fn commit_role(
+        &mut self,
+        connection: ConnectionRef,
+        role: ConnectionRole,
+        ledger: ConnectionLedger<Journal>,
+    ) {
+        let Some(Generation::Control { socket }) = self.entries.remove(&connection) else {
             unreachable!("validated control generation")
         };
         self.entries.insert(
             connection,
-            Generation::Business {
+            Generation::Active {
+                role,
                 socket,
                 ledger: Box::new(ledger),
             },
         );
         self.deadlines.set(Key::Control(connection), None);
-        Ok(())
     }
 
     /// The share revokes authority before detaching. Only control admission can
-    /// disappear here: a business generation keeps its delivery ledger until cleanup.
+    /// disappear here: a sender or receiver generation keeps its delivery ledger until cleanup.
     pub(in crate::share) fn detach(&mut self, connection: ConnectionRef) {
         let Some(entry) = self.entries.remove(&connection) else {
             return;
@@ -83,10 +99,11 @@ impl Generations {
         clear_socket_deadlines(connection, &mut self.deadlines);
         match entry {
             Generation::Control { .. } => {}
-            Generation::Business { ledger, .. } => {
+            Generation::Active { role, ledger, .. } => {
                 self.entries.insert(
                     connection,
                     Generation::Detached {
+                        role,
                         ledger,
                         released: false,
                     },
@@ -106,7 +123,9 @@ impl Generations {
         now: UnixMillis,
         observer: &mut impl crate::observation::Observer,
     ) -> Vec<SessionKey> {
-        let Some(Generation::Detached { ledger, released }) = self.entries.get_mut(&connection)
+        let Some(Generation::Detached {
+            ledger, released, ..
+        }) = self.entries.get_mut(&connection)
         else {
             return Vec::new();
         };
@@ -125,6 +144,7 @@ impl Generations {
         let Some(Generation::Detached {
             ledger,
             released: true,
+            ..
         }) = self.entries.get(&connection)
         else {
             return false;

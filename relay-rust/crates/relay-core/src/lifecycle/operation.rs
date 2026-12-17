@@ -304,6 +304,11 @@ impl ResumeAttempt {
     pub const fn deadline(&self) -> UnixMillis {
         self.deadline
     }
+
+    /// Whether this resume targets an existing route rather than probing an absent share.
+    pub const fn targets_incumbent(&self) -> bool {
+        self.ownership.is_some()
+    }
 }
 
 /// An authenticated resume bound to the attempt its handshake consumed.

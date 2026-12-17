@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -23,6 +23,7 @@ pub struct Snapshot {
     pub forwarding_nanoseconds: u64,
     pub completed_sessions: u64,
     pub admission_refusals: u64,
+    pub connections: Option<windshare_relay_access::usage::ConnectionLoad>,
     pub queue_refusals: u64,
     pub throughput_bytes_per_second_bounds: [u64; 6],
     pub throughput_sessions: [u64; 6],
@@ -94,6 +95,7 @@ struct SessionsState {
 
 #[derive(Default)]
 struct Inner {
+    capacity: OnceLock<Weak<crate::connection::Capacity>>,
     sessions: RwLock<SessionsState>,
     forwarded_bytes: AtomicU64,
     wire_bytes: AtomicU64,
@@ -142,6 +144,10 @@ impl ForwardingRecorder {
 }
 
 impl Metrics {
+    pub(crate) fn observe_capacity(&self, capacity: &Arc<crate::connection::Capacity>) {
+        let _ = self.0.capacity.set(Arc::downgrade(capacity));
+    }
+
     pub fn recorder(&self) -> ForwardingRecorder {
         ForwardingRecorder {
             metrics: self.clone(),
@@ -234,8 +240,15 @@ impl Metrics {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let connections = self
+            .0
+            .capacity
+            .get()
+            .and_then(Weak::upgrade)
+            .map(|capacity| capacity.snapshot());
         let state = self.0.sessions.read().expect("node metrics");
         let snapshot = Snapshot {
+            connections,
             active_sessions: state.active_sessions,
             forwarded_bytes: self.0.forwarded_bytes.load(Ordering::Relaxed),
             wire_bytes: self.0.wire_bytes.load(Ordering::Relaxed),

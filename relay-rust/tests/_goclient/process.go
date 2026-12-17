@@ -22,10 +22,14 @@ func start(binary, database, address string) *child {
 }
 
 func startNode(binary, database, address string, node any) *child {
+	return startWithLimits(binary, database, address, node, map[string]int{})
+}
+
+func startWithLimits(binary, database, address string, node any, limits map[string]int) *child {
 	configuration, err := json.Marshal(map[string]any{
 		"listen": address, "database": database, "identity_file": database + ".identity.json",
 		"stun": map[string]any{"udp_addresses": []string{"127.0.0.1:0", "[::1]:0"}, "admin_address": "127.0.0.1:0"},
-		"node": node,
+		"node": node, "connections": limits,
 	})
 	check(err)
 	check(os.WriteFile(database+".config.json", configuration, 0o600))

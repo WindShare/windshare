@@ -17,6 +17,8 @@ use windshare_relay_core::{
 mod access;
 #[path = "actor_delivery_tests.rs"]
 mod delivery;
+#[path = "actor_role_tests.rs"]
+mod role;
 
 #[derive(Clone)]
 struct Frozen {
@@ -127,7 +129,7 @@ impl Harness {
         )));
         let task = generation.supervise(task);
         let (stop_tx, mut stopper, _stop_closure) =
-            crate::connection::channel(connection(2), crate::node::Runtime::default());
+            crate::connection::test_channel(connection(2), crate::node::Runtime::default());
         tx.send(Event::Connected(connection(2), Box::new(stop_tx)))
             .await
             .unwrap();
@@ -139,7 +141,7 @@ impl Harness {
             .now
             .store(fixture.now(false).0, Ordering::Release);
         let (sender_tx, mut sender, _sender_closure) =
-            crate::connection::channel(connection(1), crate::node::Runtime::default());
+            crate::connection::test_channel(connection(1), crate::node::Runtime::default());
         tx.send(Event::Connected(connection(1), Box::new(sender_tx)))
             .await
             .unwrap();
@@ -333,7 +335,7 @@ async fn failed_actor_closes_mailbox_but_storage_still_fences_recovery() {
     let mut host = Harness::new().await;
     let publication = host.attempt().await;
     let (port, mut incoming, _) =
-        crate::connection::channel(connection(3), crate::node::Runtime::default());
+        crate::connection::test_channel(connection(3), crate::node::Runtime::default());
     host.tx
         .send(Event::Connected(connection(3), Box::new(port)))
         .await
@@ -489,7 +491,7 @@ async fn graceful_mailbox_close_drains_in_flight_commit_before_returning() {
         Runtime::default(),
     )));
     let (sender_tx, mut sender, _closure) =
-        crate::connection::channel(connection(1), Runtime::default());
+        crate::connection::test_channel(connection(1), Runtime::default());
     tx.send(Event::Connected(connection(1), Box::new(sender_tx)))
         .await
         .unwrap();

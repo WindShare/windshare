@@ -2,6 +2,7 @@ package records
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -108,19 +109,35 @@ func decodeRevision(plaintext []byte, expectedShare catalog.ShareInstance, expec
 	return content.BindRevisionMetadata(descriptor, metadata), nil
 }
 
-func encodeBlock(record BlockRecord) ([]byte, error) {
-	descriptor := record.descriptor
-	return recordEncMode.Marshal(map[uint64]any{
+// blockIdentityFields holds keys 0 through 4 of a block record, which bind the
+// payload to one block of one revision. encodeBlock adds the payload under
+// key 5, and blockPrefix recognizes the same layout.
+func blockIdentityFields(descriptor content.FileRevisionDescriptor, index uint64) map[uint64]any {
+	return map[uint64]any{
 		0: uint64(SchemaVersion),
 		1: descriptor.ShareInstance().Bytes(),
 		2: descriptor.FileID().Bytes(),
 		3: descriptor.FileRevision().Bytes(),
-		4: record.index,
-		5: record.data,
-	})
+		4: index,
+	}
+}
+
+const blockPayloadKey = uint64(5)
+
+func encodeBlock(record BlockRecord) ([]byte, error) {
+	fields := blockIdentityFields(record.descriptor, record.index)
+	fields[blockPayloadKey] = record.data
+	return recordEncMode.Marshal(fields)
 }
 
 func decodeBlock(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
+	if data, ok := matchCanonicalBlockPayload(plaintext, expected, index); ok {
+		return NewBlockRecord(expected, index, data)
+	}
+	return decodeBlockGeneral(plaintext, expected, index)
+}
+
+func decodeBlockGeneral(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
 	fields, err := decodeMap(plaintext, 6)
 	if err != nil {
 		return BlockRecord{}, err
@@ -148,11 +165,59 @@ func decodeBlock(plaintext []byte, expected content.FileRevisionDescriptor, inde
 	if err != nil || decodedIndex != index {
 		return BlockRecord{}, ErrObjectIdentity
 	}
-	data, err := decodeBytes(fields[5])
+	data, err := decodeBytes(fields[blockPayloadKey])
 	if err != nil {
 		return BlockRecord{}, ErrInvalidRecord
 	}
 	return NewBlockRecord(expected, index, data)
+}
+
+// matchCanonicalBlockPayload borrows the payload only when the entire record
+// matches the expected deterministic encoding. The payload is the last map
+// value, so the prefix and exact length prove canonical form without copying
+// or re-encoding the contents. A miss leaves error classification to the
+// general decoder.
+func matchCanonicalBlockPayload(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) ([]byte, bool) {
+	length, err := expected.Geometry().BlockPlainLength(index)
+	if err != nil || length == 0 || uint64(len(plaintext)) <= uint64(length) {
+		return nil, false
+	}
+	prefix, err := blockPrefix(expected, index, length)
+	if err != nil || uint64(len(plaintext)) != uint64(len(prefix))+uint64(length) ||
+		!bytes.Equal(plaintext[:len(prefix)], prefix) {
+		return nil, false
+	}
+	return plaintext[len(prefix):], true
+}
+
+// blockPrefix is the deterministic encoding of a block record up to its
+// payload bytes: the six-pair map head, keys 0 through 4 with their values,
+// key 5 and the payload's byte-string head. Deterministic CBOR orders the
+// single-byte integer keys numerically, so the payload is always last.
+func blockPrefix(descriptor content.FileRevisionDescriptor, index uint64, length uint32) ([]byte, error) {
+	identity, err := recordEncMode.Marshal(blockIdentityFields(descriptor, index))
+	const fivePairMap, sixPairMap = 0xa5, 0xa6
+	if err != nil || len(identity) == 0 || identity[0] != fivePairMap {
+		return nil, ErrInvalidRecord
+	}
+	identity[0] = sixPairMap
+	return appendByteStringHead(append(identity, byte(blockPayloadKey)), length), nil
+}
+
+// appendByteStringHead appends the shortest CBOR major type 2 head, which
+// deterministic encoding requires.
+func appendByteStringHead(out []byte, length uint32) []byte {
+	const byteString = 0x40
+	switch {
+	case length < 24:
+		return append(out, byteString|byte(length))
+	case length <= math.MaxUint8:
+		return append(out, byteString|24, byte(length))
+	case length <= math.MaxUint16:
+		return binary.BigEndian.AppendUint16(append(out, byteString|25), uint16(length))
+	default:
+		return binary.BigEndian.AppendUint32(append(out, byteString|26), length)
+	}
 }
 
 func decodeMap(plaintext []byte, expectedFields int) (map[uint64]cbor.RawMessage, error) {

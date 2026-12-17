@@ -12,9 +12,11 @@ import {
   MAX_CONNECTIONS,
   MAX_DAILY_GIB,
   MAX_RATE_MBPS,
+  MIN_CONNECTIONS,
   draftFromPolicy,
   formatLimit,
   parseContributionChanges,
+  publicConnectionSplit,
   type ContributionLimitEdits,
   type ContributionLimitKey,
 } from './contribution-policy'
@@ -108,7 +110,7 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
   const limits = [
     { key: 'daily_bytes', label: t.dailyBudget, unit: GIB, unitLabel: 'GiB', min: 0, max: MAX_DAILY_GIB, required: false, placeholder: defaultDaily },
     { key: 'bytes_per_second', label: t.publicRate, unit: BYTES_PER_MEGABIT, unitLabel: 'Mbps', min: 1 / BYTES_PER_MEGABIT, max: MAX_RATE_MBPS, required: false, placeholder: t.unlimited },
-    { key: 'connections', label: t.publicConnections, unit: 1, unitLabel: undefined, min: 1, max: MAX_CONNECTIONS, required: true, placeholder: undefined },
+    { key: 'connections', label: t.publicConnections, unit: 1, unitLabel: undefined, min: MIN_CONNECTIONS, max: MAX_CONNECTIONS, required: true, placeholder: undefined },
   ] as const
 
   function handleToggle(nextEnabled: boolean) {
@@ -165,10 +167,16 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
           <div className="contribution-grid">
             {limits.map(({ key, label, unit, unitLabel, min, max, required, placeholder }) => {
               const ceiling = settings.ceiling[key]
+              const split = key === 'connections'
+                ? publicConnectionSplit(Number(draft.connections.trim()), ceiling)
+                : null
               return <label className="field" key={key}>{label}
                 <input type="number" required={required} min={min} max={max} step={unit === 1 ? 1 : 'any'}
                   placeholder={placeholder} value={draft[key]}
                   onChange={event => editLimit(key, event.target.value)} />
+                {split && (
+                  <small>{t.publicConnectionSplit(split.maxSenders, split.reservedReceivers)}</small>
+                )}
                 {ceiling != null && (
                   <small>{t.ceiling} {formatLimit(ceiling, unit, unitLabel, locale)}</small>
                 )}

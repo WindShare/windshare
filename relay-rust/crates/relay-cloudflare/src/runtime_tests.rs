@@ -485,25 +485,25 @@ fn deployment_permission_and_delivery_boundary_precede_admission() {
 }
 
 #[test]
-fn business_saturation_keeps_signed_stop_available_through_hibernation() {
+fn receiver_saturation_keeps_signed_stop_available_through_hibernation() {
     let f = Fixture::new();
     let mut host = Memory::new(&f);
     let mut runtime = host.restore(1).unwrap();
     host.registered(&mut runtime, &f);
-    let business_limit = config::limits().business_connections as u64;
-    for id in 2..=business_limit {
+    let receiver_limit = config::limits().receivers as u64;
+    for id in 2..=1 + receiver_limit {
         host.open(&mut runtime, id);
         host.frame(&mut runtime, &f, id, "joinB64");
         assert!(host.live.contains(&connection(id)));
     }
     drop(runtime);
     let mut runtime = host.restore(2).unwrap();
-    assert_eq!(host.live.len(), config::limits().business_connections);
-    let refused = business_limit + 1;
+    assert_eq!(host.live.len(), 1 + config::limits().receivers);
+    let refused = 2 + receiver_limit;
     host.open(&mut runtime, refused);
     host.frame(&mut runtime, &f, refused, "joinB64");
     assert!(!host.live.contains(&connection(refused)));
-    let stop = business_limit + 2;
+    let stop = 3 + receiver_limit;
     host.time = f.time("stop");
     host.seed = Some(f.seed("stop"));
     host.open(&mut runtime, stop);

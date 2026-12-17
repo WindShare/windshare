@@ -17,7 +17,7 @@ Share storage retains endpoint identity, connection allocation, session watermar
 authority. Attachments retain established connection state and delivery ledgers through
 hibernation; unestablished handshakes reconnect cleanly on cold wake, and opaque payloads
 never enter SQLite. Alarms enforce original deadlines and durable STOP barriers.
-Each share has eight business slots and a separate eight-socket control reserve.
+Each share has two sender slots (active owner plus replacement overlap), seven receiver slots, and a separate eight-socket control reserve.
 Do not delete storage to update code.
 
 ## Deployment and local validation

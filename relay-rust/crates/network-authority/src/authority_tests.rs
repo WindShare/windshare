@@ -352,6 +352,7 @@ fn status_batch(
                 wire_bytes: 0,
                 forwarded_bytes: 0,
                 admission_refusals: 0,
+                connections: None,
             },
         },
     };
@@ -840,6 +841,7 @@ fn usage_report_rejects_invalid_monthly_relay_budget() {
                     wire_bytes: 0,
                     forwarded_bytes: 0,
                     admission_refusals: 0,
+                    connections: None,
                 },
             },
         };

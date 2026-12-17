@@ -62,6 +62,7 @@ impl Reporter {
                     wire_bytes: load.wire_bytes,
                     forwarded_bytes: load.forwarded_bytes,
                     admission_refusals: load.admission_refusals,
+                    connections: load.connections.map(Box::new),
                 },
             },
         })
