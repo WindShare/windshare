@@ -131,13 +131,13 @@ func encodeBlock(record BlockRecord) ([]byte, error) {
 }
 
 func decodeBlock(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
-	if data, ok := expectedBlockData(plaintext, expected, index); ok {
+	if data, ok := matchCanonicalBlockPayload(plaintext, expected, index); ok {
 		return NewBlockRecord(expected, index, data)
 	}
-	return decodeBlockFields(plaintext, expected, index)
+	return decodeBlockGeneral(plaintext, expected, index)
 }
 
-func decodeBlockFields(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
+func decodeBlockGeneral(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
 	fields, err := decodeMap(plaintext, 6)
 	if err != nil {
 		return BlockRecord{}, err
@@ -165,25 +165,24 @@ func decodeBlockFields(plaintext []byte, expected content.FileRevisionDescriptor
 	if err != nil || decodedIndex != index {
 		return BlockRecord{}, ErrObjectIdentity
 	}
-	data, err := decodeBytes(fields[5])
+	data, err := decodeBytes(fields[blockPayloadKey])
 	if err != nil {
 		return BlockRecord{}, ErrInvalidRecord
 	}
 	return NewBlockRecord(expected, index, data)
 }
 
-// expectedBlockData accepts only the exact bytes encodeBlock produces for the
-// expected identity, index and length, so it never widens what decodeBlock
-// admits. The deterministic encoding is the identity fields followed by the
-// payload as the last map value. Matching that prefix avoids decoding the
-// payload twice and re-encoding it to prove canonical form. Anything else,
-// including every rejection, takes the general path and keeps its error.
-func expectedBlockData(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) ([]byte, bool) {
+// matchCanonicalBlockPayload borrows the payload only when the entire record
+// matches the expected deterministic encoding. The payload is the last map
+// value, so the prefix and exact length prove canonical form without copying
+// or re-encoding the contents. A miss leaves error classification to the
+// general decoder.
+func matchCanonicalBlockPayload(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) ([]byte, bool) {
 	length, err := expected.Geometry().BlockPlainLength(index)
 	if err != nil || length == 0 || uint64(len(plaintext)) <= uint64(length) {
 		return nil, false
 	}
-	prefix, err := blockPrefix(expected, index, uint64(length))
+	prefix, err := blockPrefix(expected, index, length)
 	if err != nil || uint64(len(plaintext)) != uint64(len(prefix))+uint64(length) ||
 		!bytes.Equal(plaintext[:len(prefix)], prefix) {
 		return nil, false
@@ -195,7 +194,7 @@ func expectedBlockData(plaintext []byte, expected content.FileRevisionDescriptor
 // payload bytes: the six-pair map head, keys 0 through 4 with their values,
 // key 5 and the payload's byte-string head. Deterministic CBOR orders the
 // single-byte integer keys numerically, so the payload is always last.
-func blockPrefix(descriptor content.FileRevisionDescriptor, index, length uint64) ([]byte, error) {
+func blockPrefix(descriptor content.FileRevisionDescriptor, index uint64, length uint32) ([]byte, error) {
 	identity, err := recordEncMode.Marshal(blockIdentityFields(descriptor, index))
 	const fivePairMap, sixPairMap = 0xa5, 0xa6
 	if err != nil || len(identity) == 0 || identity[0] != fivePairMap {
@@ -207,7 +206,7 @@ func blockPrefix(descriptor content.FileRevisionDescriptor, index, length uint64
 
 // appendByteStringHead appends the shortest CBOR major type 2 head, which
 // deterministic encoding requires.
-func appendByteStringHead(out []byte, length uint64) []byte {
+func appendByteStringHead(out []byte, length uint32) []byte {
 	const byteString = 0x40
 	switch {
 	case length < 24:
@@ -216,10 +215,8 @@ func appendByteStringHead(out []byte, length uint64) []byte {
 		return append(out, byteString|24, byte(length))
 	case length <= math.MaxUint16:
 		return binary.BigEndian.AppendUint16(append(out, byteString|25), uint16(length))
-	case length <= math.MaxUint32:
-		return binary.BigEndian.AppendUint32(append(out, byteString|26), uint32(length))
 	default:
-		return binary.BigEndian.AppendUint64(append(out, byteString|27), length)
+		return binary.BigEndian.AppendUint32(append(out, byteString|26), length)
 	}
 }
 
