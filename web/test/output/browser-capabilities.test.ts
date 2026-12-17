@@ -65,13 +65,13 @@ describe('probeBrowserOutputCapabilities', () => {
     const windowPort = createWindowPort({ getDirectory, estimate, Worker })
 
     const pending = probeBrowserOutputCapabilities(windowPort, undefined, {
-      trace: { current: event => { traces.push(event) } },
+      current: event => { traces.push(event) },
     })
     expect(workers).toHaveLength(1)
     expect(getDirectory).not.toHaveBeenCalled()
     expect(workers[0]!.terminated).toBe(false)
 
-    workers[0]!.onmessage?.({ data: { kind: 'supported' } satisfies NativeSupportProbeResult } as MessageEvent<unknown>)
+    workers[0]!.onmessage?.({ data: { supported: true } satisfies NativeSupportProbeResult } as MessageEvent<unknown>)
     const caps = await pending
 
     expect(caps).toEqual({
@@ -90,18 +90,17 @@ describe('probeBrowserOutputCapabilities', () => {
   it.each([
     ['dom_unknown'],
     ['security'],
+    ['quota_exceeded'],
   ] as const)('falls back to portable and traces unsupported worker OPFS probe (%s)', async errorClass => {
     const { Worker, workers } = createDeferredProbeWorker()
     const estimate = vi.fn().mockResolvedValue({ quota: 1_048_576_000, usage: 0 })
     const traces: OutputTraceEvent[] = []
-    const outcomes: NativeSupportProbeResult[] = []
     const windowPort = createWindowPort({ getDirectory: vi.fn(), estimate, Worker })
 
     const pending = probeBrowserOutputCapabilities(windowPort, undefined, {
-      trace: { current: event => { traces.push(event) } },
-      onOpfsOutcome: outcome => { outcomes.push(outcome) },
+      current: event => { traces.push(event) },
     })
-    const reply: NativeSupportProbeResult = { kind: 'unsupported', stage: 'storage', errorClass }
+    const reply: NativeSupportProbeResult = { supported: false, stage: 'storage', errorClass }
     workers[0]!.onmessage?.({ data: reply } as MessageEvent<unknown>)
     const caps = await pending
 
@@ -114,7 +113,6 @@ describe('probeBrowserOutputCapabilities', () => {
     })
     expect(workers[0]!.terminated).toBe(true)
     expect(estimate).not.toHaveBeenCalled()
-    expect(outcomes).toEqual([reply])
     expect(traces).toEqual([
       {
         eventName: 'output_reservation',
@@ -128,52 +126,15 @@ describe('probeBrowserOutputCapabilities', () => {
     ])
   })
 
-  it('keeps OPFS enabled with 0n available storage when probing hits origin quota', async () => {
-    const { Worker, workers } = createDeferredProbeWorker()
-    const estimate = vi.fn().mockResolvedValue({ quota: 1_000_000, usage: 0 })
-    const traces: OutputTraceEvent[] = []
-    const windowPort = createWindowPort({ getDirectory: vi.fn(), estimate, Worker })
-
-    const pending = probeBrowserOutputCapabilities(windowPort, undefined, {
-      trace: { current: event => { traces.push(event) } },
-    })
-    workers[0]!.onmessage?.({
-      data: { kind: 'quota-exceeded', stage: 'storage' } satisfies NativeSupportProbeResult,
-    } as MessageEvent<unknown>)
-    const caps = await pending
-
-    expect(caps).toEqual({
-      indexedDb: true,
-      fsa: false,
-      opfs: true,
-      portable: true,
-      availableStorageBytes: 0n,
-    })
-    expect(estimate).not.toHaveBeenCalled()
-    expect(traces).toEqual([
-      {
-        eventName: 'output_reservation',
-        payload: {
-          backend: 'origin_private',
-          transition: 'opfs_probe_quota_exceeded',
-          stage: 'storage',
-          error_class: 'quota_exceeded',
-        },
-      },
-    ])
-  })
-
-  it('disables OPFS and reports a transient outcome when the worker probe times out', async () => {
+  it('disables OPFS and traces timeout when the worker probe times out', async () => {
     vi.useFakeTimers()
     const { Worker, workers } = createDeferredProbeWorker()
     const estimate = vi.fn()
     const traces: OutputTraceEvent[] = []
-    const outcomes: NativeSupportProbeResult[] = []
     const windowPort = createWindowPort({ getDirectory: vi.fn(), estimate, Worker })
 
     const pending = probeBrowserOutputCapabilities(windowPort, undefined, {
-      trace: { current: event => { traces.push(event) } },
-      onOpfsOutcome: outcome => { outcomes.push(outcome) },
+      current: event => { traces.push(event) },
     })
     await vi.advanceTimersByTimeAsync(NATIVE_SUPPORT_PROBE_TIMEOUT_MS)
 
@@ -187,13 +148,12 @@ describe('probeBrowserOutputCapabilities', () => {
     })
     expect(workers[0]!.terminated).toBe(true)
     expect(estimate).not.toHaveBeenCalled()
-    expect(outcomes).toEqual([{ kind: 'transient', stage: 'worker', errorClass: 'timeout' }])
     expect(traces).toEqual([
       {
         eventName: 'output_reservation',
         payload: {
           backend: 'origin_private',
-          transition: 'opfs_probe_transient',
+          transition: 'opfs_probe_unsupported',
           stage: 'worker',
           error_class: 'timeout',
         },
@@ -234,7 +194,7 @@ describe('probeBrowserOutputCapabilities', () => {
     const windowPort = createWindowPort({ estimate, Worker })
 
     const caps = await probeBrowserOutputCapabilities(windowPort, undefined, {
-      trace: { current: event => { traces.push(event) } },
+      current: event => { traces.push(event) },
     })
 
     expect(caps).toEqual({

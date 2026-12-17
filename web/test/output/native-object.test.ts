@@ -8,10 +8,7 @@ import type {
   NativeSupportProbeResult,
   NativeSyncHandle,
 } from '../../src/output/native-object/contracts'
-import {
-  NativeOutputInitializationError,
-  isPermanentNativeOutputInitializationError,
-} from '../../src/output/native-object/errors'
+import { NativeOutputInitializationError } from '../../src/output/native-object/errors'
 import {
   NATIVE_SUPPORT_PROBE_TIMEOUT_MS,
   probeNativeObjectSupport,
@@ -23,7 +20,12 @@ import {
   type WorkerOPFSDirectoryHandle,
 } from '../../src/output/native-object/worker-runtime'
 import type { ReceiveStore } from '../../src/output/store/database'
-import { classifyNativeError } from '../../src/transfer/fault'
+import {
+  OutputFaultCode,
+  classifyNativeError,
+  isQuotaExceededError,
+  storagePauseReason,
+} from '../../src/transfer/fault'
 import { initialReceiveState } from '../../src/transfer/state'
 import { createMemoryOPFSEnv, createMockDownloadWindow, MemoryReceiveStore } from './opfs-fixture'
 
@@ -192,8 +194,8 @@ describe('native OPFS worker path-based opening', () => {
     expect(caught).toBeInstanceOf(DOMException)
     expect((caught as DOMException).name).toBe('UnknownError')
     const initError = new NativeOutputInitializationError(caught)
+    expect(initError.fault.code).toBe(OutputFaultCode.StorageUnavailable)
     expect(classifyNativeError(initError)).toBe('dom_unknown')
-    expect(isPermanentNativeOutputInitializationError(initError)).toBe(true)
   })
 
   it('rejects legacy asynchronous SyncAccessHandle instances at open time and closes them cleanly', async () => {
@@ -210,7 +212,27 @@ describe('native OPFS worker path-based opening', () => {
     expect(caught).toBeInstanceOf(DOMException)
     expect((caught as DOMException).name).toBe('NotSupportedError')
     expect(close).toHaveBeenCalledTimes(1)
-    expect(isPermanentNativeOutputInitializationError(new NativeOutputInitializationError(caught))).toBe(true)
+  })
+
+  it('closes the SyncAccessHandle when synchronous getSize() throws during open', async () => {
+    const close = vi.fn()
+    const brokenHandle: NativeSyncHandle = {
+      write: () => 0,
+      truncate: () => undefined,
+      getSize: () => { throw new DOMException('handle closed', 'InvalidStateError') },
+      flush: () => undefined,
+      close,
+    }
+    const { port } = createConnectedWorkerPort(createSingleHandleStorage(async () => brokenHandle))
+
+    const client = new NativeObjectWorkerClient(port)
+    const caught = await client
+      .open({ directoryName: OPFS_TASKS_DIRECTORY, objectName: 'task-broken-size.part' })
+      .catch((error: unknown) => error)
+
+    expect(caught).toBeInstanceOf(DOMException)
+    expect((caught as DOMException).name).toBe('InvalidStateError')
+    expect(close).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -226,7 +248,7 @@ describe('runNativeSupportProbe', () => {
       storage: { getDirectory },
     })
 
-    expect(result).toEqual({ kind: 'supported' })
+    expect(result).toEqual({ supported: true })
     expect(getDirectory).toHaveBeenCalledTimes(1)
     expect(getDirectoryHandle).not.toHaveBeenCalled()
   })
@@ -234,11 +256,11 @@ describe('runNativeSupportProbe', () => {
   it('reports unsupported without touching storage when prototype or storage API is absent', async () => {
     const getDirectory = vi.fn()
     expect(await runNativeSupportProbe({ storage: { getDirectory } })).toEqual({
-      kind: 'unsupported',
+      supported: false,
       stage: 'prototype',
     })
     expect(await runNativeSupportProbe({ fileHandlePrototype: validPrototype, storage: {} })).toEqual({
-      kind: 'unsupported',
+      supported: false,
       stage: 'storage',
     })
     expect(getDirectory).not.toHaveBeenCalled()
@@ -254,14 +276,16 @@ describe('runNativeSupportProbe', () => {
       storage: { getDirectory: async () => handle as never },
     })
 
-    expect(result).toEqual({ kind: 'unsupported', stage: 'root' })
+    expect(result).toEqual({ supported: false, stage: 'root' })
   })
 
   it.each([
     ['UnknownError', 'dom_unknown'],
     ['SecurityError', 'security'],
     ['NotSupportedError', 'not_supported'],
-  ] as const)('classifies getDirectory() %s rejections as unsupported with errorClass %s', async (name, errorClass) => {
+    ['QuotaExceededError', 'quota_exceeded'],
+    ['NS_ERROR_DOM_QUOTA_REACHED', 'quota_exceeded'],
+  ] as const)('classifies getDirectory() %s rejections with errorClass %s', async (name, errorClass) => {
     const result = await runNativeSupportProbe({
       fileHandlePrototype: validPrototype,
       storage: {
@@ -269,35 +293,7 @@ describe('runNativeSupportProbe', () => {
       },
     })
 
-    expect(result).toEqual({ kind: 'unsupported', stage: 'storage', errorClass })
-  })
-
-  it.each([
-    new DOMException('Storage quota exceeded', 'QuotaExceededError'),
-    new DOMException('Storage quota exceeded', 'NS_ERROR_DOM_QUOTA_REACHED'),
-  ])('distinguishes %s as quota-exceeded rather than unsupported', async quotaError => {
-    const result = await runNativeSupportProbe({
-      fileHandlePrototype: validPrototype,
-      storage: {
-        getDirectory: async () => { throw quotaError },
-      },
-    })
-
-    expect(result).toEqual({ kind: 'quota-exceeded', stage: 'storage' })
-  })
-
-  it.each([
-    ['TimeoutError', 'timeout'],
-    ['NoModificationAllowedError', 'no_modification_allowed'],
-  ] as const)('classifies %s during storage probe as transient', async (name, errorClass) => {
-    const result = await runNativeSupportProbe({
-      fileHandlePrototype: validPrototype,
-      storage: {
-        getDirectory: async () => { throw new DOMException('busy', name) },
-      },
-    })
-
-    expect(result).toEqual({ kind: 'transient', stage: 'storage', errorClass })
+    expect(result).toEqual({ supported: false, stage: 'storage', errorClass })
   })
 })
 
@@ -319,7 +315,7 @@ describe('probeNativeObjectSupport', () => {
     return { Worker, workers }
   }
 
-  it('reports worker timeouts as transient and terminates the worker', async () => {
+  it('reports worker timeouts with errorClass timeout and terminates the worker', async () => {
     vi.useFakeTimers()
     const { Worker, workers } = createDeferredWorker()
     const pending = probeNativeObjectSupport({ Worker })
@@ -327,24 +323,24 @@ describe('probeNativeObjectSupport', () => {
     await vi.advanceTimersByTimeAsync(NATIVE_SUPPORT_PROBE_TIMEOUT_MS)
     const result = await pending
 
-    expect(result).toEqual({ kind: 'transient', stage: 'worker', errorClass: 'timeout' })
+    expect(result).toEqual({ supported: false, stage: 'worker', errorClass: 'timeout' })
     expect(workers[0]!.terminated).toBe(true)
   })
 
   it('normalizes structured worker replies and rejects malformed payloads safely', async () => {
     const { Worker, workers } = createDeferredWorker()
-    const expected: NativeSupportProbeResult = { kind: 'quota-exceeded', stage: 'storage' }
+    const expected: NativeSupportProbeResult = { supported: false, stage: 'storage', errorClass: 'security' }
     const p1 = probeNativeObjectSupport({ Worker })
     workers[0]!.onmessage?.({ data: expected } as MessageEvent<unknown>)
     expect(await p1).toEqual(expected)
 
     const p2 = probeNativeObjectSupport({ Worker })
     workers[1]!.onmessage?.({ data: 'corrupted' } as MessageEvent<unknown>)
-    expect(await p2).toEqual({ kind: 'unsupported', stage: 'worker', errorClass: 'unclassified' })
+    expect(await p2).toEqual({ supported: false, stage: 'worker', errorClass: 'unclassified' })
   })
 })
 
-describe('classifyNativeError and OPFS reservation diagnostics', () => {
+describe('classifyNativeError, quota fault preservation, and OPFS reservation diagnostics', () => {
   it('classifies WebKit and storage DOMExceptions unambiguously', () => {
     expect(classifyNativeError(new DOMException('cannot clone', 'DataCloneError'))).toBe('data_clone')
     expect(classifyNativeError(new DOMException('transient', 'UnknownError'))).toBe('dom_unknown')
@@ -353,7 +349,17 @@ describe('classifyNativeError and OPFS reservation diagnostics', () => {
     expect(classifyNativeError(new DOMException('full', 'NS_ERROR_DOM_QUOTA_REACHED'))).toBe('quota_exceeded')
     expect(classifyNativeError(new Error('generic failure'))).toBe('unclassified')
     expect(classifyNativeError(new NativeOutputInitializationError(new DOMException('cannot clone', 'DataCloneError')))).toBe('data_clone')
-    expect(isPermanentNativeOutputInitializationError(new NativeOutputInitializationError(new DOMException('full', 'QuotaExceededError')))).toBe(false)
+  })
+
+  it.each([
+    'QuotaExceededError',
+    'NS_ERROR_DOM_QUOTA_REACHED',
+  ] as const)('preserves QuotaExceeded fault semantics when NativeOutputInitializationError wraps %s', name => {
+    const error = new NativeOutputInitializationError(new DOMException('origin full', name))
+    expect(error.fault.code).toBe(OutputFaultCode.QuotaExceeded)
+    expect(isQuotaExceededError(error)).toBe(true)
+    expect(storagePauseReason(error)).toBe('storage-full')
+    expect(classifyNativeError(error)).toBe('quota_exceeded')
   })
 
   it('records the failing reservation stage and native error class on OPFS output_reservation failures', async () => {
@@ -396,39 +402,5 @@ describe('classifyNativeError and OPFS reservation diagnostics', () => {
         error_class: 'dom_unknown',
       },
     })
-  })
-
-  it('wraps permanent new-session directory/file_handle failures as NativeOutputInitializationError while preserving QuotaExceededError', async () => {
-    const { env } = createMemoryOPFSEnv()
-    const { windowPort } = createMockDownloadWindow()
-    const store = new MemoryReceiveStore() as unknown as ReceiveStore
-    const baseTask = {
-      selection: { shareInstance: 's', syntheticRoot: 'root', defaultSelected: true, rules: [] },
-      selectionKey: 'sel',
-      artifact: { kind: 'original-file' as const, name: 'photo.jpg', singleFileId: 'f1' },
-    }
-
-    const dirSecurityError = await openNewOPFSSession({
-      task: { ...baseTask, taskId: 'dir-sec', lifecycle: initialReceiveState('dir-sec') },
-      store,
-      windowPort,
-      env: {
-        ...env,
-        getRootDirectory: async () => { throw new DOMException('private browsing', 'SecurityError') },
-      },
-    }).catch((error: unknown) => error)
-    expect(dirSecurityError).toBeInstanceOf(NativeOutputInitializationError)
-    expect(isPermanentNativeOutputInitializationError(dirSecurityError)).toBe(true)
-
-    const quotaError = new DOMException('disk full', 'QuotaExceededError')
-    await expect(openNewOPFSSession({
-      task: { ...baseTask, taskId: 'dir-quota', lifecycle: initialReceiveState('dir-quota') },
-      store,
-      windowPort,
-      env: {
-        ...env,
-        getRootDirectory: async () => { throw quotaError },
-      },
-    })).rejects.toBe(quotaError)
   })
 })

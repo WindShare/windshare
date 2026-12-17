@@ -42,11 +42,15 @@ export function createNativeObjectWorkerHandler(
       throw new DOMException('Origin Private File System sync access is unavailable', 'NotSupportedError')
     }
     const syncHandle = await file.createSyncAccessHandle()
-    // Pre-Safari-16.4 SyncAccessHandle methods returned Promises instead of numbers;
-    // reject asynchronous handles before any writes occur so callers can fall back cleanly.
-    if (!isSynchronousSizeResult(syncHandle.getSize())) {
-      try { await (syncHandle.close as () => unknown)() } catch { /* Best-effort release of legacy async handle. */ }
-      throw new DOMException('Origin Private File System sync access is asynchronous', 'NotSupportedError')
+    try {
+      // Pre-Safari-16.4 SyncAccessHandle methods returned Promises instead of numbers;
+      // reject asynchronous handles before any writes occur and always release the handle on failure.
+      if (!isSynchronousSizeResult(syncHandle.getSize())) {
+        throw new DOMException('Origin Private File System sync access is asynchronous', 'NotSupportedError')
+      }
+    } catch (error) {
+      try { await (syncHandle.close as () => unknown)() } catch { /* Best-effort release of failed handle. */ }
+      throw error
     }
     return syncHandle
   }

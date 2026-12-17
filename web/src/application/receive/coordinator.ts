@@ -13,6 +13,8 @@ import {
   planArtifactOffers,
   safeIndexedDB,
   type BrowserOutputWindow,
+  type OutputSessionHandle,
+  type StartBackendTaskInput,
 } from '../../output/backends/contract'
 import { startFSADirectoryPicker } from '../../output/backends/fsa'
 import type { OPFSEnvironment } from '../../output/backends/opfs'
@@ -25,12 +27,13 @@ import {
   type RestorePlatformNavigator,
 } from '../../output/names/restore-plan'
 import type { SelectionShape } from '../../transfer/discovery'
-import { classifyNativeError, isAbortError } from '../../transfer/fault'
+import { classifyNativeError, isAbortError, isQuotaExceededError } from '../../transfer/fault'
 import {
   artifactRootPath,
   createTaskId,
   discoveryPathHintsForArtifact,
   policyFromSelectionSpec,
+  selectionForResume,
   selectionKey,
   selectionSpecFromPolicy,
   type SelectionSpec,
@@ -59,11 +62,7 @@ import { ExecutionState, WorkspaceTask, type RetainedLocalCommand } from './exec
 import { ReceiveStorage, type ReceiveStoreAccess } from './receive-storage'
 import { RetainedTaskActions, type RetainedActionCallbacks } from './retained-actions'
 import { RetainedTaskInventory } from './retained-inventory'
-import {
-  createStartBackendTaskInput,
-  openNewOutputSession,
-  openNewOutputSessionWithFallback,
-} from './session-opener'
+import { openNewOutputSession } from './session-opener'
 import { ReceiveSessionRunner, type SessionRunCallbacks } from './session-runner'
 import {
   ReceiveBlockedError,
@@ -131,7 +130,7 @@ export class ReceiveCoordinator {
       isDisposed: () => this.#disposed,
       onStateChange: () => this.#publish(),
       onRecovered: () => this.#handleCapabilitiesRecovered(),
-      onCapabilitiesChanged: () => this.#replanOffersForUpdatedCapabilities(),
+      onStorageEstimateChanged: () => this.#replanOffersForUpdatedStorage(),
     })
     this.#inventory = new RetainedTaskInventory({
       storage: this.#storage,
@@ -220,7 +219,7 @@ export class ReceiveCoordinator {
     } else if (this.#capabilities.state === 'probing' && this.#capabilities.value === undefined) {
       void this.#capabilities.ensure().catch(() => undefined)
     } else if (this.#capabilities.state === 'ready') {
-      void this.#capabilities.refreshReadyCapabilities()
+      void this.#capabilities.refreshStorageEstimate()
     }
   }
 
@@ -570,7 +569,7 @@ export class ReceiveCoordinator {
     if (joined !== undefined) this.refreshOffers(joined)
   }
 
-  #replanOffersForUpdatedCapabilities(): void {
+  #replanOffersForUpdatedStorage(): void {
     if (this.#disposed || this.#lastShape === null || this.#offers === null) return
     const capabilities = this.#capabilities.value
     if (capabilities === undefined) return
@@ -618,52 +617,49 @@ export class ReceiveCoordinator {
       this.#releaseFailedOpen(token, new ReceiveBlockedError(terminal), callbacks?.onAsyncError)
       return
     }
-    const opened = await this.#reserveDownloadSession(access, request, token, parentHandle, callbacks)
-    if (opened === undefined) return
-    const { joined, choice, selection, key, display } = request
-    const { session, initialLifecycle } = opened
+    const { joined, choice, spec, selection, key, display } = request
+    const taskId = createTaskId()
+    const initial = initialReceiveState(taskId)
+    const taskInput: StartBackendTaskInput = Object.freeze({
+      taskId, selectionKey: key, artifact: choice.artifact, lifecycle: initial,
+      selection: choice.resumeSupport === 'none' ? spec : selectionForResume(spec, selection),
+      ...(display === undefined ? {} : { display }),
+    })
+
+    let session: OutputSessionHandle | undefined
+    try {
+      session = await openNewOutputSession({
+        backend: choice.backend,
+        task: taskInput,
+        parentHandle,
+        windowPort: this.#options.windowPort,
+        ...(this.#options.opfsEnv === undefined ? {} : { opfsEnv: this.#options.opfsEnv }),
+        ...(this.#options.outputTrace === undefined ? {} : { outputTrace: this.#options.outputTrace }),
+        ...access,
+        signal: this.#lifetimeAbort.signal,
+      })
+    } catch (error) {
+      if (choice.backend === 'opfs' && isQuotaExceededError(error)) {
+        void this.#capabilities.refreshStorageEstimate()
+      }
+      this.#releaseFailedOpen(token, error, callbacks?.onAsyncError)
+      return
+    }
     if (!this.#execution.ownsTransfer(token)) return this.#sessions.closeUnactivated(session)
     await this.#sessions.run({
-      transferToken: token, joined, session, selection, activeSelectionKey: key,
+      transferToken: token,
+      joined,
+      session,
+      selection,
+      activeSelectionKey: key,
       rootPath: artifactRootPath(choice.artifact),
       discoveryPathHints: discoveryPathHintsForArtifact(selection, choice.artifact),
       singleFileId: choice.artifact.singleFileId ?? null,
       isZipArchive: choice.artifact.kind === 'zip-archive',
       display: session.record?.display ?? display ?? null,
-      initialLifecycle,
+      initialLifecycle: initial,
       ...(callbacks === undefined ? {} : { callbacks }),
     })
-  }
-
-  async #reserveDownloadSession(
-    access: ReceiveStoreAccess,
-    request: SingleFileLaunchRequest,
-    token: symbol,
-    parentHandle: FileSystemDirectoryHandle | undefined,
-    callbacks: SessionRunCallbacks | undefined,
-  ) {
-    try {
-      const opened = await openNewOutputSessionWithFallback({
-        openSession: openNewOutputSession,
-        backend: request.choice.backend,
-        task: createStartBackendTaskInput(request),
-        portableSelection: request.spec,
-        ...(request.choice.estimatedBytes === undefined ? {} : { estimatedBytes: request.choice.estimatedBytes }),
-        parentHandle, windowPort: this.#options.windowPort,
-        ...(this.#options.opfsEnv === undefined ? {} : { opfsEnv: this.#options.opfsEnv }),
-        ...(this.#options.outputTrace === undefined ? {} : { outputTrace: this.#options.outputTrace }),
-        ...access, signal: this.#lifetimeAbort.signal, capabilities: this.#capabilities,
-        canStartFallback: () => this.#execution.ownsTransfer(token) && this.#connectionBlock === null,
-      })
-      if (opened === undefined) {
-        const terminal = this.#connectionBlock
-        this.#releaseFailedOpen(token, terminal === null ? undefined : new ReceiveBlockedError(terminal), callbacks?.onAsyncError)
-      }
-      return opened
-    } catch (error) {
-      this.#releaseFailedOpen(token, error, callbacks?.onAsyncError)
-      return undefined
-    }
   }
 
   #releaseFailedOpen(token: symbol, error: unknown, customErrorHandler?: (error: unknown) => void): void {

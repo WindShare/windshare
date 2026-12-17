@@ -73,49 +73,10 @@ export function safeIndexedDB(windowPort: BrowserOutputWindow): IDBFactory | und
   }
 }
 
-export type OpfsCapabilityProbeResult =
-  | Readonly<{ kind: 'available'; availableStorageBytes: bigint | null }>
-  | Readonly<{ kind: 'quota-exceeded' }>
-  | Readonly<{ kind: 'unavailable' }>
-  | Readonly<{ kind: 'transient' }>
-
-export interface BrowserCapabilityProbeDiagnostics {
-  readonly trace?: OutputTraceSource
-  readonly onOpfsOutcome?: (outcome: NativeSupportProbeResult) => void
-}
-
-export async function probeOpfsCapability(
-  windowPort: BrowserOutputWindow,
-  signal?: AbortSignal,
-  diagnostics?: BrowserCapabilityProbeDiagnostics,
-): Promise<OpfsCapabilityProbeResult> {
-  signal?.throwIfAborted()
-  const storage = windowPort.navigator?.storage
-  if (typeof storage?.getDirectory !== 'function') {
-    reportOpfsProbeOutcome(Object.freeze({ kind: 'unsupported', stage: 'storage' }), diagnostics)
-    return Object.freeze({ kind: 'unavailable' })
-  }
-  const outcome = await probeNativeObjectSupport(windowPort, signal)
-  signal?.throwIfAborted()
-  reportOpfsProbeOutcome(outcome, diagnostics)
-  if (outcome.kind === 'supported') {
-    const availableStorageBytes = await estimateAvailableBytes(storage)
-    signal?.throwIfAborted()
-    return Object.freeze({ kind: 'available', availableStorageBytes })
-  }
-  if (outcome.kind === 'quota-exceeded') {
-    return Object.freeze({ kind: 'quota-exceeded' })
-  }
-  if (outcome.kind === 'transient') {
-    return Object.freeze({ kind: 'transient' })
-  }
-  return Object.freeze({ kind: 'unavailable' })
-}
-
 export async function probeBrowserOutputCapabilities(
   windowPort: BrowserOutputWindow,
   signal?: AbortSignal,
-  diagnostics?: BrowserCapabilityProbeDiagnostics,
+  trace?: OutputTraceSource,
 ): Promise<BrowserOutputCapabilities> {
   signal?.throwIfAborted()
   const indexedDb = typeof safeIndexedDB(windowPort)?.open === 'function'
@@ -124,56 +85,32 @@ export async function probeBrowserOutputCapabilities(
   if (!indexedDb || !portable) {
     return Object.freeze({ indexedDb, fsa, opfs: false, portable, availableStorageBytes: null })
   }
-  const opfsProbe = await probeOpfsCapability(windowPort, signal, diagnostics)
+  const storage = windowPort.navigator?.storage
+  if (typeof storage?.getDirectory !== 'function') {
+    traceOpfsProbeUnsupported(trace, Object.freeze({ supported: false, stage: 'storage' }))
+    return Object.freeze({ indexedDb, fsa, opfs: false, portable, availableStorageBytes: null })
+  }
+  const outcome = await probeNativeObjectSupport(windowPort, signal)
   signal?.throwIfAborted()
-  if (opfsProbe.kind === 'available') {
-    return Object.freeze({
-      indexedDb,
-      fsa,
-      opfs: true,
-      portable,
-      availableStorageBytes: opfsProbe.availableStorageBytes,
-    })
+  if (!outcome.supported) {
+    traceOpfsProbeUnsupported(trace, outcome)
+    return Object.freeze({ indexedDb, fsa, opfs: false, portable, availableStorageBytes: null })
   }
-  if (opfsProbe.kind === 'quota-exceeded') {
-    // Clamp available bytes to 0n when probing hit origin quota so >64 MiB offers
-    // surface `storage-full` while <=64 MiB offers still fall back to `portable`.
-    return Object.freeze({
-      indexedDb,
-      fsa,
-      opfs: true,
-      portable,
-      availableStorageBytes: 0n,
-    })
-  }
-  return Object.freeze({ indexedDb, fsa, opfs: false, portable, availableStorageBytes: null })
+  const availableStorageBytes = await estimateAvailableBytes(storage)
+  signal?.throwIfAborted()
+  return Object.freeze({ indexedDb, fsa, opfs: true, portable, availableStorageBytes })
 }
 
-function reportOpfsProbeOutcome(
-  outcome: NativeSupportProbeResult,
-  diagnostics: BrowserCapabilityProbeDiagnostics | undefined,
+function traceOpfsProbeUnsupported(
+  trace: OutputTraceSource | undefined,
+  outcome: Extract<NativeSupportProbeResult, { readonly supported: false }>,
 ): void {
-  diagnostics?.onOpfsOutcome?.(outcome)
-  if (outcome.kind === 'supported') return
-  const errorClass = opfsProbeErrorClass(outcome)
-  emitOutputTrace(diagnostics?.trace, 'output_reservation', {
+  emitOutputTrace(trace, 'output_reservation', {
     backend: 'origin_private',
-    transition: opfsProbeTransition(outcome.kind),
+    transition: 'opfs_probe_unsupported',
     stage: outcome.stage,
-    ...(errorClass === undefined ? {} : { error_class: errorClass }),
+    ...(outcome.errorClass === undefined ? {} : { error_class: outcome.errorClass }),
   })
-}
-
-function opfsProbeTransition(kind: Exclude<NativeSupportProbeResult['kind'], 'supported'>): string {
-  if (kind === 'quota-exceeded') return 'opfs_probe_quota_exceeded'
-  return kind === 'transient' ? 'opfs_probe_transient' : 'opfs_probe_unsupported'
-}
-
-function opfsProbeErrorClass(
-  outcome: Exclude<NativeSupportProbeResult, { readonly kind: 'supported' }>,
-): string | undefined {
-  if (outcome.kind === 'quota-exceeded') return 'quota_exceeded'
-  return outcome.errorClass
 }
 
 export function estimateAvailableStorageBytes(windowPort: BrowserOutputWindow): Promise<bigint | null> {

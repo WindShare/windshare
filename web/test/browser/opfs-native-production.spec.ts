@@ -89,7 +89,7 @@ test('production native capability probe is read-only and path-opened OPFS worke
     }, { supportPath: `/${SUPPORT_BUNDLE}`, clientPath: `/${CLIENT_BUNDLE}` })
     // Chromium is required here: a failed capability probe must fail, never skip this regression.
     expect(result).toEqual({
-      probeResult: { kind: 'supported' },
+      probeResult: { supported: true },
       rootEntriesAfterProbe: [],
       persisted: 'windshare-opfs',
     })

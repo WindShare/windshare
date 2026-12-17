@@ -31,7 +31,14 @@ import {
   WebRTCRemoteClosedError,
   WebRTCTransportError,
 } from '../transport/webrtc/errors'
+import {
+  DOM_ERROR_CLASSES,
+  isQuotaExceededErrorName,
+  type NativeErrorClass,
+} from './native-error'
 import type { CatalogCapacityReason, ReceivePauseReason } from './state'
+
+export type { NativeErrorClass } from './native-error'
 
 export const FaultDomain = Object.freeze({
   Protocol: 'protocol',
@@ -201,12 +208,10 @@ export function isQuotaExceededError(error: unknown): boolean {
   ) {
     return true
   }
-  if (error instanceof DOMException) {
-    return error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+  if (error instanceof DOMException || error instanceof Error) {
+    return isQuotaExceededErrorName(error.name)
   }
-  return error instanceof Error && (
-    error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED'
-  )
+  return false
 }
 
 /**
@@ -340,43 +345,6 @@ function isTransientLaneOrTransportError(error: unknown): boolean {
     error instanceof WebRTCRemoteClosedError ||
     error instanceof WebRTCChannelClosedError
 }
-
-export type NativeErrorClass =
-  | 'abort'
-  | 'timeout'
-  | 'not_allowed'
-  | 'not_found'
-  | 'invalid_state'
-  | 'quota_exceeded'
-  | 'data'
-  | 'data_clone'
-  | 'security'
-  | 'not_supported'
-  | 'no_modification_allowed'
-  | 'type_mismatch'
-  | 'operation'
-  | 'invalid_access'
-  | 'dom_unknown'
-  | 'unclassified'
-
-const DOM_ERROR_CLASSES: Readonly<Record<string, NativeErrorClass>> = Object.freeze({
-  AbortError: 'abort',
-  TimeoutError: 'timeout',
-  NotAllowedError: 'not_allowed',
-  NotFoundError: 'not_found',
-  InvalidStateError: 'invalid_state',
-  QuotaExceededError: 'quota_exceeded',
-  NS_ERROR_DOM_QUOTA_REACHED: 'quota_exceeded',
-  DataError: 'data',
-  DataCloneError: 'data_clone',
-  SecurityError: 'security',
-  NotSupportedError: 'not_supported',
-  NoModificationAllowedError: 'no_modification_allowed',
-  TypeMismatchError: 'type_mismatch',
-  OperationError: 'operation',
-  InvalidAccessError: 'invalid_access',
-  UnknownError: 'dom_unknown',
-})
 
 const MAX_NATIVE_CAUSE_DEPTH = 8
 

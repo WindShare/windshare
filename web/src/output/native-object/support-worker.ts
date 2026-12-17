@@ -8,7 +8,7 @@ const scope = globalThis as unknown as {
 
 void runNativeSupportProbe().then(
   result => scope.postMessage(result),
-  () => scope.postMessage({ kind: 'unsupported', stage: 'worker', errorClass: 'unclassified' }),
+  () => scope.postMessage({ supported: false, stage: 'worker', errorClass: 'unclassified' }),
 )
 
 export {}

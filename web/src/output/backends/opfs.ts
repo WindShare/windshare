@@ -13,7 +13,6 @@ import { emitOutputTrace, type OutputDiagnosticsPorts } from '../diagnostics'
 import { openNativeObject } from '../native-object/client'
 import type { NativeObjectFactory } from '../native-object/contracts'
 import { ObjectCheckpointCoordinator } from '../native-object/coordinator'
-import { NativeOutputInitializationError, isPermanentNativeOutputErrorClass } from '../native-object/errors'
 import type { ReceiveStore } from '../store/database'
 import { acquireTaskLock, type TaskLock } from '../store/tab-lock'
 import {
@@ -184,17 +183,13 @@ async function openOPFSSession(
       await cleanupUncommittedOPFSObject(ports.store, directory, initialTask)
     }
     await lock?.release()
-    const errorClass = classifyNativeError(error)
     emitOutputTrace(ports.diagnostics?.trace, reopened ? 'reopen' : 'output_reservation', {
       backend: 'origin_private',
       task_id: initialTask.taskId,
       transition: 'failed',
       stage,
-      error_class: errorClass,
+      error_class: classifyNativeError(error),
     })
-    if (!reopened && (stage === 'directory' || stage === 'file_handle') && isPermanentNativeOutputErrorClass(errorClass)) {
-      throw new NativeOutputInitializationError(error)
-    }
     throw error
   }
 }

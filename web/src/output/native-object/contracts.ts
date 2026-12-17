@@ -1,4 +1,4 @@
-import type { NativeErrorClass } from '../../transfer/fault'
+import type { NativeErrorClass } from '../../transfer/native-error'
 
 /**
  * Plain serializable OPFS file location passed to the Dedicated Worker so the worker
@@ -17,10 +17,8 @@ export type NativeSupportProbeStage =
   | 'root'
 
 export type NativeSupportProbeResult =
-  | Readonly<{ kind: 'supported' }>
-  | Readonly<{ kind: 'quota-exceeded'; stage: NativeSupportProbeStage }>
-  | Readonly<{ kind: 'unsupported'; stage: NativeSupportProbeStage; errorClass?: NativeErrorClass }>
-  | Readonly<{ kind: 'transient'; stage: NativeSupportProbeStage; errorClass: NativeErrorClass }>
+  | Readonly<{ supported: true }>
+  | Readonly<{ supported: false; stage: NativeSupportProbeStage; errorClass?: NativeErrorClass }>
 
 /** The worker resolves a write only after every byte has reached the native handle. */
 export interface NativeObjectIO {
