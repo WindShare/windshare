@@ -28,6 +28,8 @@ records. Private keys and API credentials stay outside the checkout.
    `nginx-authority.conf.template` with `envsubst '${API_TLS_DIR}'`.
    Each TLS directory contains `fullchain.pem` and `privkey.pem`. Hosts without the
    frontend or API ingress role use `nginx-node.conf.template`, rendering only `${NODE_HOST}`.
+   Merge [worker limits](nginx-workers.conf.template) into the main Nginx config, outside `http`.
+   Check the service file descriptor hard limit, run `nginx -t`, then reload.
 3. Create a `windshare-network` system user, install each `wsrelay` under
    `/opt/windshare-network/releases/`, and point `current` to the selected release.
    Install `windshare-network.service` and the complete node configuration at
@@ -151,6 +153,9 @@ Enroll the node as Canary in the authority console. Wait for a heartbeat showing
 Monitor TLS expiry and public UDP STUN reachability externally. On mainland frontend hosts, alert on failures of `windshare-directory.service` and compare the mirror revision with the authority's public directory.
 
 ## Official node upgrades
+
+Replace explicit `connections.business` and `business_per_source` settings with
+[role limits](../../relay-rust/crates/relay-native/README.md#configuration) before upgrading.
 
 Keep the identity and SQLite database in `/var/lib/windshare-network`. When a node release adds new signed heartbeat fields (such as running build identity), deploy the updated authority Worker before upgrading nodes and do not roll the authority back behind them. Install the helper as root on each node and stream a trusted binary with its expected SHA-256.
 

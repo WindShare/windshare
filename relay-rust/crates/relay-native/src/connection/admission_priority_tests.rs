@@ -5,12 +5,14 @@ use std::time::Duration;
 #[test]
 fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_capacity() {
     let fixture = Fixture::new();
-    for business in [false, true] {
+    for frame in [None, Some("registerInitB64"), Some("joinB64")] {
         let capacity = Capacity::new(
             ConnectionLimits {
-                business: 32,
+                senders: 32,
+                receivers: 32,
                 controls: 32,
-                business_per_source: 32,
+                senders_per_source: 32,
+                receivers_per_source: 32,
                 controls_per_source: 32,
             },
             AttemptRate {
@@ -27,8 +29,8 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_ca
                 UnixMillis(0),
                 priority,
             )?;
-            if business {
-                slot.inspect(&fixture.bytes("registerInitB64"))?;
+            if let Some(key) = frame {
+                slot.inspect(&fixture.bytes(key))?;
             }
             Ok(slot)
         };
@@ -43,7 +45,7 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_ca
             }
             assert!(
                 connect(priority, 100).is_err(),
-                "priority={priority:?} business={business}"
+                "priority={priority:?} frame={frame:?}"
             );
         }
         drop(held);
@@ -55,9 +57,11 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_business_ca
 fn anonymous_attempt_churn_preserves_authenticated_then_owner_upgrade_rate() {
     let capacity = Capacity::new(
         ConnectionLimits {
-            business: 32,
+            senders: 32,
+            receivers: 32,
             controls: 32,
-            business_per_source: 32,
+            senders_per_source: 32,
+            receivers_per_source: 32,
             controls_per_source: 32,
         },
         AttemptRate {
@@ -127,7 +131,7 @@ fn lowering_public_business_limit_preserves_existing_and_owner_connections() {
             })
             .unwrap();
     };
-    limit(2);
+    limit(3);
     let capacity = Capacity::new(
         ConnectionLimits::default(),
         AttemptRate {
@@ -146,7 +150,7 @@ fn lowering_public_business_limit_preserves_existing_and_owner_connections() {
     };
     let first = open(1, AdmissionPriority::Anonymous).unwrap();
     let second = open(2, AdmissionPriority::Authenticated).unwrap();
-    limit(1);
+    limit(2);
     first.inspect(&init).unwrap();
     assert!(matches!(
         open(3, AdmissionPriority::Anonymous),

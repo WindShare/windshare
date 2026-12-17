@@ -859,7 +859,7 @@ async fn owner_control_backpressure_defers_newcomer_join_without_disconnecting_s
     let refusal = read(&mut deferred).await;
     assert_eq!(
         refusal,
-        ErrorFrame::Admission(crate::config::JOIN_BACKPRESSURE_RETRY).encode()
+        ErrorFrame::Admission(crate::config::ADMISSION_RETRY).encode()
     );
     assert!(deferred.recv().await.is_none());
 

@@ -125,6 +125,8 @@ export const zhCN = {
   admissions: { accepting: '接受新分享', draining: '排空中', disabled: '已停用' },
   stunOnly: '仅 STUN',
   appliedPolicy: '已应用 / 请求的策略', residentShares: '驻留分享数',
+  senderConnections: '发送端连接', receiverConnections: '接收端连接', controlConnections: '控制连接',
+  accountLimit: (limit: number) => `认证接入阈值 ${number.format(limit)}`,
   fleetOperations: '流量管理',
   drain: '排空中转', activate: '启用节点', disable: '停用节点', removeNode: '移除节点',
   confirmDisable: '停用此节点？',

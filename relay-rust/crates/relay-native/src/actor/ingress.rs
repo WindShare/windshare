@@ -44,6 +44,10 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 step
             }
             Event::Frame(connection, bytes) => return self.receive(connection, bytes),
+            Event::CapacityRefused(connection) => {
+                self.node.metrics.admission_refused();
+                return self.refuse_capacity(connection, now);
+            }
             Event::Unsupported(connection) => {
                 self.relay.handle(Input::Unsupported(connection), now)
             }
@@ -163,8 +167,17 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             available,
             required
         );
+        self.refuse_capacity(connection, now)?;
+        Ok(true)
+    }
+
+    fn refuse_capacity(
+        &mut self,
+        connection: ConnectionRef,
+        now: windshare_relay_core::clock::UnixMillis,
+    ) -> Result<()> {
         let error = windshare_relay_core::error_frame::ErrorFrame::Admission(
-            crate::config::JOIN_BACKPRESSURE_RETRY,
+            crate::config::ADMISSION_RETRY,
         );
         if let Some(port) = self.ports.remove(&connection)
             && port.control(error.encode().to_vec()).is_ok()
@@ -172,8 +185,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             port.finish();
         }
         let step = self.relay.handle(Input::Disconnected(connection), now);
-        self.outputs(step)?;
-        Ok(true)
+        self.outputs(step)
     }
 
     pub(super) fn pump(&mut self, connection: ConnectionRef) -> Result<()> {

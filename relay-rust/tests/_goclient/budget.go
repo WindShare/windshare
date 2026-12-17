@@ -25,12 +25,26 @@ func verifyBudgetRecovery(binary, database string, settings json.RawMessage) {
 
 	// Both RESUME and JOIN omit the owner bearer. Their allowance derives from
 	// the persisted sender attribution, including the first write after restart.
-	process = startNode(binary, database, address, settings)
+	process = startWithLimits(binary, database, address, settings, map[string]int{
+		"senders": 1, "senders_per_source": 1,
+		"receivers": 1, "receivers_per_source": 1,
+	})
+	original := registerRuntime(process.endpoint, f, true)
+	defer original.Close()
+	// A full sender pool must reject a fresh handshake explicitly while still
+	// allowing the published share to replace its live socket and accept JOIN.
+	duplicate, _ := dial(process.endpoint, f.init.Registration.ShareID)
+	send(duplicate, f.init)
+	rejected, err := v2.ParseError(read(duplicate))
+	check(err)
+	require(rejected.Code == v2.ErrorAdmission && rejected.RetryAfter > 0, "missing capacity retry hint")
+	_ = duplicate.CloseNow()
 	sender = registerRuntime(process.endpoint, f, true)
 	defer sender.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 	defer cancel()
 	pair := joinRuntime(ctx, process.endpoint, f, sender)
+	rejectJoin(process.endpoint, f, v2.ErrorAdmission)
 	pair.close()
 	stopRuntime(process.endpoint, f)
 	expectAnonymousBackoff(process.endpoint)

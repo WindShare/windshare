@@ -186,7 +186,16 @@ where
                         .await
                         .map_err(|_| anyhow!("share actor unavailable"))?;
                 } else if kind != FrameKind::Unsupported {
-                    admission.inspect(&bytes)?;
+                    if admission.inspect(&bytes).is_err() {
+                        // Keep the reader driving the closing handshake until the
+                        // actor has flushed the retry hint through the normal writer.
+                        events
+                            .send(Event::CapacityRefused(connection))
+                            .await
+                            .map_err(|_| anyhow!("share actor unavailable"))?;
+                        accepting = false;
+                        continue;
+                    }
                     events
                         .send(Event::Control(connection, bytes.to_vec()))
                         .await

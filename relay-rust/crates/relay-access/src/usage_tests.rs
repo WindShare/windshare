@@ -19,6 +19,7 @@ fn sample_status(relay_budget: Option<MonthlyBudget>) -> Batch {
                 wire_bytes: 0,
                 forwarded_bytes: 0,
                 admission_refusals: 0,
+                connections: None,
             },
         },
     }

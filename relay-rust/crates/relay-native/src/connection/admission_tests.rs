@@ -8,9 +8,11 @@ const SOURCE_B: IpAddr = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
 fn capacity() -> Arc<Capacity> {
     Capacity::new(
         ConnectionLimits {
-            business: 2,
+            senders: 2,
+            receivers: 2,
             controls: 2,
-            business_per_source: 1,
+            senders_per_source: 1,
+            receivers_per_source: 1,
             controls_per_source: 1,
         },
         AttemptRate {
@@ -47,7 +49,8 @@ fn full_business_capacity_preserves_bounded_stop_ingress() {
     assert_eq!(
         capacity.state.lock().unwrap().total,
         Usage {
-            business: 2,
+            senders: 2,
+            receivers: 0,
             controls: 0
         }
     );
@@ -70,7 +73,7 @@ fn full_business_capacity_preserves_bounded_stop_ingress() {
         .unwrap();
     assert_eq!(
         competing.inspect(&fixture.bytes("registerInitB64")),
-        Err(Refusal::GlobalBusiness),
+        Err(Refusal::Global(Pool::Sender)),
     );
     let other = "192.0.2.2".parse().unwrap();
     assert!(matches!(
@@ -80,7 +83,7 @@ fn full_business_capacity_preserves_bounded_stop_ingress() {
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated
         ),
-        Err(Refusal::GlobalControl)
+        Err(Refusal::Global(Pool::Control))
     ));
     assert!(!capacity.state.lock().unwrap().sources.contains_key(&other));
     drop(competing);
@@ -88,7 +91,8 @@ fn full_business_capacity_preserves_bounded_stop_ingress() {
     assert_eq!(
         capacity.state.lock().unwrap().total,
         Usage {
-            business: 2,
+            senders: 2,
+            receivers: 0,
             controls: 0
         }
     );
@@ -116,7 +120,7 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated
         ),
-        Err(Refusal::SourceControl)
+        Err(Refusal::Source(Pool::Control))
     ));
     let second = capacity
         .accept(
@@ -138,13 +142,14 @@ fn source_rejections_preserve_other_sources_and_do_not_partially_charge_budgets(
         .unwrap();
     assert_eq!(
         competing.inspect(&fixture.bytes("registerInitB64")),
-        Err(Refusal::SourceBusiness)
+        Err(Refusal::Source(Pool::Sender))
     );
     second.inspect(&fixture.bytes("registerInitB64")).unwrap();
     assert_eq!(
         capacity.state.lock().unwrap().total,
         Usage {
-            business: 2,
+            senders: 2,
+            receivers: 0,
             controls: 1
         }
     );
@@ -203,7 +208,8 @@ fn socket_descendants_keep_both_budgets_until_the_last_owner_is_destroyed() {
         drop(supervisor);
         drop(reader);
         let expected = Usage {
-            business: usize::from(business),
+            senders: usize::from(business),
+            receivers: 0,
             controls: usize::from(!business),
         };
         assert_eq!(capacity.state.lock().unwrap().total, expected);
@@ -290,7 +296,7 @@ fn mapped_ipv4_cannot_create_a_second_source_budget() {
             UnixMillis(0),
             crate::connection::AdmissionPriority::Authenticated
         ),
-        Err(Refusal::SourceControl)
+        Err(Refusal::Source(Pool::Control))
     ));
     assert_eq!(capacity.state.lock().unwrap().sources.len(), 1);
 }

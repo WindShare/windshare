@@ -9,7 +9,7 @@ import { BackLink, Badge, Bytes, DateStamp, EmptyState, Notice, ReadError } from
 import { Icon, type IconName } from '../ui/Icon'
 import type { AuthorityClient } from './api'
 import { encode } from './identity'
-import { servesRelay, type LoadReport, type NodeBuild, type NodeDetails, type NodePage, type NodeSpec, type NodeState, type PolicyChange, type Publication, type RelayNode } from './model'
+import { servesRelay, type LoadReport, type NodeBuild, type NodeDetails, type NodePage, type NodeSpec, type NodeState, type PoolLoad, type PolicyChange, type Publication, type RelayNode } from './model'
 
 type BadgeTone = 'neutral' | 'good' | 'warning' | 'info'
 
@@ -30,6 +30,15 @@ function distinctLiveVersionCount(nodes: NodeDetails[]): number {
     }
   }
   return versions.size
+}
+
+function ConnectionPool({ label, pool }: { label: string; pool: PoolLoad }) {
+  const t = useCopy(networkCopy)
+  const usage = `${pool.in_use} / ${pool.limit}`
+  return <><dt>{label}</dt><dd>
+    {pool.in_use >= pool.authenticated_limit ? <Badge tone="warning">{usage}</Badge> : usage}
+    {' · '}{t.accountLimit(pool.authenticated_limit)} · {t.refusals(pool.refusals)}
+  </dd></>
 }
 
 function NodeVersionCell({ report }: { report: LoadReport | null }) {
@@ -210,6 +219,11 @@ export function NodeDetail({ node, directory, api, saved, refresh }: NodeDetailA
           {report.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}
           <dt>{t.appliedPolicy}</dt><dd>v{report.load.applied_policy_version} / v{node.version}</dd>
           <dt>{t.residentShares}</dt><dd>{report.load.resident_shares}</dd>
+          {report.load.connections && <>
+            <ConnectionPool label={t.senderConnections} pool={report.load.connections.senders} />
+            <ConnectionPool label={t.receiverConnections} pool={report.load.connections.receivers} />
+            <ConnectionPool label={t.controlConnections} pool={report.load.connections.controls} />
+          </>}
           <dt>{t.loadSnapshot} · <DateStamp millis={report.created_at * 1000} /></dt><dd>
           {t.sessions(report.load.active_sessions)} · {t.relayed} <Bytes value={report.load.forwarded_bytes} /> · {t.refusals(report.load.admission_refusals)}</dd></>}
       </dl></section>

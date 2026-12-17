@@ -71,6 +71,7 @@ impl Ingress {
 
     pub(crate) fn with_node(mut self, node: crate::node::Runtime) -> Self {
         let _ = self.capacity.access.set(node.access.clone());
+        node.metrics.observe_capacity(&self.capacity);
         self.node = node;
         self
     }

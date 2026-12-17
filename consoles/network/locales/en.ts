@@ -124,6 +124,8 @@ export const en = {
   admissions: { accepting: 'Accepting shares', draining: 'Draining', disabled: 'Disabled' },
   stunOnly: 'STUN only',
   appliedPolicy: 'Applied / requested policy', residentShares: 'Resident shares',
+  senderConnections: 'Sender connections', receiverConnections: 'Receiver connections', controlConnections: 'Control connections',
+  accountLimit: (limit: number) => `Authenticated admission threshold ${number.format(limit)}`,
   fleetOperations: 'Traffic controls',
   drain: 'Drain relay', activate: 'Activate', disable: 'Disable node', removeNode: 'Remove node',
   confirmDisable: 'Disable this node?',

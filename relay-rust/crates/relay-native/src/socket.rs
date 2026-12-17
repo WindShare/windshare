@@ -12,6 +12,10 @@ use tokio_tungstenite::{
 };
 use windshare_relay_core::lifecycle::ConnectionRef;
 
+// Tungstenite eagerly fills this scratch space on idle sockets. Large frames
+// grow the input buffer on demand without changing the wire size limits.
+const SOCKET_READ_BYTES: usize = 16 * 1024;
+
 pub async fn serve(
     stream: TcpStream,
     ingress: Arc<Ingress>,
@@ -33,6 +37,7 @@ pub async fn serve(
     // drops its handles. Abortive close makes joined transport teardown a release fact.
     SockRef::from(&upgrade.stream).set_linger(Some(Duration::ZERO))?;
     let config = WebSocketConfig::default()
+        .read_buffer_size(SOCKET_READ_BYTES)
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES))
         .write_buffer_size(0)

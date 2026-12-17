@@ -35,7 +35,19 @@ fn invalid_ingress_configuration_is_rejected_before_startup() {
     let cases = [
         ("listen", json!("0.0.0.0:8484")),
         ("proxy", json!({"peers":[],"header":"CF-Connecting-IP"})),
-        ("connections", json!({"business":0})),
+        ("connections", json!({"business": 256})),
+        ("connections", json!({"senders": 0})),
+        ("connections", json!({"receivers": 0})),
+        ("connections", json!({"senders_per_source": 0})),
+        ("connections", json!({"receivers_per_source": 0})),
+        (
+            "connections",
+            json!({"senders": 1, "senders_per_source": 2}),
+        ),
+        (
+            "connections",
+            json!({"receivers": 1, "receivers_per_source": 2}),
+        ),
         (
             "origins",
             json!({"kind":"allowlist","origins":["https://front.example/path"]}),

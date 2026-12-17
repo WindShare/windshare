@@ -30,9 +30,11 @@ fn ingress(burst: u32) -> Ingress {
     ingress_with_limits(
         burst,
         ConnectionLimits {
-            business: 1,
+            senders: 1,
+            receivers: 1,
             controls: 1,
-            business_per_source: 1,
+            senders_per_source: 1,
+            receivers_per_source: 1,
             controls_per_source: 1,
         },
     )
@@ -386,9 +388,11 @@ async fn proxy_sources_are_isolated_and_invalid_identity_does_not_spend_admissio
     let mut ingress = ingress_with_limits(
         3,
         ConnectionLimits {
-            business: 2,
+            senders: 2,
+            receivers: 2,
             controls: 2,
-            business_per_source: 1,
+            senders_per_source: 1,
+            receivers_per_source: 1,
             controls_per_source: 1,
         },
     );
@@ -427,9 +431,11 @@ async fn direct_upgrade_uses_socket_ip_without_port_or_forwarded_header_bypass()
     let ingress = ingress_with_limits(
         8,
         ConnectionLimits {
-            business: 2,
+            senders: 2,
+            receivers: 2,
             controls: 2,
-            business_per_source: 1,
+            senders_per_source: 1,
+            receivers_per_source: 1,
             controls_per_source: 1,
         },
     );

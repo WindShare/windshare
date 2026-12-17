@@ -20,7 +20,7 @@ pub const CONTROL_QUEUE_FRAMES: usize =
 pub const GRANT_QUEUE_FRAMES: usize = 8;
 // Keep the existing advisory burst without using protocol control slots.
 pub const CAPACITY_NOTICE_QUEUE_FRAMES: usize = 8;
-pub const JOIN_BACKPRESSURE_RETRY: windshare_relay_core::error_frame::RetryAfter =
+pub const ADMISSION_RETRY: windshare_relay_core::error_frame::RetryAfter =
     match windshare_relay_core::error_frame::RetryAfter::from_millis(250) {
         Some(value) => value,
         None => unreachable!(),

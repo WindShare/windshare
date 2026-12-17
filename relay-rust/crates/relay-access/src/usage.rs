@@ -1,7 +1,7 @@
 //! Authority traffic records are transport-neutral and never contain content metadata.
 mod intervals;
 use crate::{AccountId, Issuer, build::NodeBuild, entitlement::Entitlement};
-use alloc::{string::String, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 use core::num::NonZeroU64;
 pub use intervals::{DayInterval, MAX_RECORD_INTERVALS, canonicalize, union};
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,23 @@ impl MonthlyBudget {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolLoad {
+    pub in_use: u64,
+    pub limit: u64,
+    pub authenticated_limit: u64,
+    pub refusals: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionLoad {
+    pub senders: PoolLoad,
+    pub receivers: PoolLoad,
+    pub controls: PoolLoad,
+}
+
 /// Lightweight node-health counters piggybacked on authority usage reports.
 ///
 /// Detailed node-local forwarding timing and throughput buckets remain in
@@ -104,6 +121,10 @@ pub struct Load {
     pub wire_bytes: u64,
     pub forwarded_bytes: u64,
     pub admission_refusals: u64,
+    // The first status can precede listener startup. An absent observation
+    // must not look like a live node with three empty pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections: Option<Box<ConnectionLoad>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

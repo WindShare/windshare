@@ -26,9 +26,11 @@ by changing configuration. JSON readiness goes to stdout; traces go to stderr.
   from sender authorization.
 - `proxy`: optional `{"peers":["127.0.0.1","::1"],"header":"CF-Connecting-IP"}`.
   Only these socket peers may supply one source IP; malformed trusted headers fail.
-- `connections`: `business` (256), `controls` (32), `business_per_source` (128),
-  `controls_per_source` (8). Public load leaves owner capacity; anonymous admission
-  is refused before authenticated admission. STOP has separate control capacity.
+- `connections`: independent `senders` (512), `receivers` (256), `controls` (32).
+  Per-IP limits are `senders_per_source` (128), `receivers_per_source` (128) and
+  `controls_per_source` (8). Replace the former `business` settings before restart.
+  Each pool reserves owner and authenticated capacity. Matching same-IP resumes
+  may temporarily retain a control slot during sender replacement.
 - `stun`: `udp_addresses`, optional `admin_address`, and `limits`;
   see [STUN](../../../docs/stun.md).
 - `node` sets services, locality hints, STUN endpoints, optional monthly billing
@@ -38,7 +40,8 @@ by changing configuration. JSON readiness goes to stdout; traces go to stderr.
 - Self-hosted contribution lives in SQLite. Edit it in the native console.
   The defaults allow `relay_budget / 60` per UTC day when a monthly `relay_budget`
   is configured (20 GiB per UTC day otherwise), unlimited public bandwidth (with
-  dynamic owner preemption), and 64 public business connections.
+  dynamic owner preemption), and 64 public connections. A quarter of the public
+  ceiling (rounded up) is protected from new senders for recipients.
   `node.ceiling` can bound `daily_bytes`, `bytes_per_second` and `connections`.
   Owner traffic bypasses public pacing and the public daily budget.
 - `node.access`: local credentials/owner principals, trusted issuer certificates,

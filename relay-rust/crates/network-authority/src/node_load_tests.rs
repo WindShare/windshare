@@ -3,7 +3,21 @@ use crate::fleet::{
     NodeState,
     topology::{Role, Spec},
 };
-use windshare_relay_access::usage::REPORT_INTERVAL_SECONDS;
+use windshare_relay_access::usage::{ConnectionLoad, PoolLoad, REPORT_INTERVAL_SECONDS};
+
+fn pool_snapshot() -> ConnectionLoad {
+    let pool = |limit, in_use| PoolLoad {
+        in_use,
+        limit,
+        authenticated_limit: limit - limit / 8,
+        refusals: 1,
+    };
+    ConnectionLoad {
+        senders: pool(512, 448),
+        receivers: pool(256, 17),
+        controls: pool(32, 1),
+    }
+}
 
 fn node_in_state(key: [u8; 32], state: NodeState) -> Node {
     let encoded_key = URL_SAFE_NO_PAD.encode(key);
@@ -74,6 +88,7 @@ fn sign_status_with_build(
                 wire_bytes: 0,
                 forwarded_bytes: 0,
                 admission_refusals: 0,
+                connections: Some(Box::new(pool_snapshot())),
             },
         },
     };
@@ -178,6 +193,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
                 wire_bytes: 0,
                 forwarded_bytes: 0,
                 admission_refusals: 0,
+                connections: None,
             },
         },
     )
@@ -350,6 +366,10 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
 
         let detail = authority.node_by_key(&admin, &node_key).unwrap();
         assert_eq!(detail.report.as_ref().unwrap().reported_at, now);
+        assert_eq!(
+            detail.report.as_ref().unwrap().load.connections.as_deref(),
+            Some(&pool_snapshot())
+        );
         assert!(!detail.report_stale);
         assert!(detail.cutoff_ready);
     }
