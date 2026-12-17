@@ -40,14 +40,6 @@ impl Store for SharedStore {
         self.0.borrow_mut().prune_rate_limits(now)
     }
 
-    fn reports_after(
-        &self,
-        after: Option<crate::ReportPosition>,
-        limit: usize,
-    ) -> Result<Vec<crate::Report>> {
-        self.0.borrow().reports_after(after, limit)
-    }
-
     fn scan_after(
         &self,
         prefix: &str,

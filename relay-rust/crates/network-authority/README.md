@@ -72,7 +72,7 @@ is configured (otherwise staying on proof of work); selecting a fixed mode keeps
 it unchanged. Both milestones prompt a capacity review.
 Use **Community** to sample community nodes currently observed by enrolled official Gossip seeds (read-only, on demand, without Durable Object writes).
 Use **Accounts** to find an account by ID or username and inspect its daily usage.
-**Reports** lists active account and share restrictions.
+**Restrictions** manages active account and share restrictions.
 
 Tickets last 12 hours. Entitlements last five minutes and apply to one UTC day.
 Accounts receive 10 minutes of priority time by default. Concurrent contention on

@@ -201,7 +201,6 @@ export async function gallerySnapshot(scenario: Scenario): Promise<GallerySnapsh
     share: single
       ? { kind: scenario === 'unsupported' ? 'file' : kind, shareInstance, name: file.name, file }
       : { kind: 'browser', shareInstance, name: 'Summer photos', homeDirectoryId: 'root', singleFolder: true },
-    reportUrl: null,
     browse: { kind: 'ready', error: null },
     draft: { mode: 'scope', scope: 'current-folder', label: 'Summer photos', excludedItems: 2, empty: false },
     activeReceiveOperationId: output.activeTaskId,
@@ -211,6 +210,7 @@ export async function gallerySnapshot(scenario: Scenario): Promise<GallerySnapsh
       ? { kind: 'reconnecting', activity: { kind: 'connecting' } }
       : { kind: 'connected' },
     joinSessionId: 0,
+    publicShareId: encodeBase64Url(new Uint8Array(12).fill(1)),
     phase: 'browsing',
     idleReason: null,
     replacementStatus: null,

@@ -119,8 +119,6 @@ export interface PolicySnapshot {
   settings: Settings
   registration_mode: RegistrationMode
 }
-export interface Report { id: number[]; share: number[]; reason: string; created_at: number }
-export interface ReportPage { reports: Report[]; next_cursor: string | null }
 export type Target = { kind: 'share' | 'account'; id: number[] }
 export interface Restrictions { version: number; shares: number[][]; accounts: number[][] }
 export interface MilestoneReview { count: number; reached_at: number }

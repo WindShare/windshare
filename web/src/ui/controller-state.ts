@@ -1,3 +1,4 @@
+import { EMPTY_RECEIVER_PATH_ACTIVITY } from '../receiver/path-activity'
 import type { TransferProgress } from '../transfer/progress'
 import { EMPTY_SELECTION_DRAFT } from './draft/model'
 import { EMPTY_OUTPUT_PRESENTATION } from './output'
@@ -12,11 +13,15 @@ import type { BrowseRow, ReceiverIdleReason, ReceiverSnapshot, SelectionDraft, S
 
 export interface SuspendedShareBrowse {
   readonly joined: JoinedBrowserShare
+  readonly joinSessionId: number
   readonly share: ShareIdentity
   readonly draftMode: SelectionDraft['mode']
 }
 
-const EMPTY_BROWSE_SNAPSHOT = Object.freeze({
+const EMPTY_SHARE_SNAPSHOT = Object.freeze({
+  publicShareId: null,
+  connection: Object.freeze({ kind: 'idle' as const }),
+  pathActivity: EMPTY_RECEIVER_PATH_ACTIVITY,
   share: null,
   browse: Object.freeze({ kind: 'idle' as const, error: null }),
   draft: EMPTY_SELECTION_DRAFT,
@@ -146,17 +151,15 @@ export function previewSnapshot(
       })
 }
 
-export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot, joinSessionId?: number): ReceiverSnapshot {
+export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot, joinSessionId: number): ReceiverSnapshot {
   return Object.freeze({
     ...snapshot,
-    ...EMPTY_BROWSE_SNAPSHOT,
+    ...EMPTY_SHARE_SNAPSHOT,
     phase: 'joining',
     idleReason: null,
     replacementStatus: null,
-    joinSessionId: joinSessionId ?? snapshot.joinSessionId,
-    pathActivity: { lanes: [] },
+    joinSessionId,
     error: null,
-    connection: { kind: 'idle' as const },
     taskDisplay: null,
     progress: EMPTY_PROGRESS,
   })
@@ -168,11 +171,9 @@ export function idleReceiverSnapshot(
 ): ReceiverSnapshot {
   return Object.freeze({
     ...snapshot,
-    ...EMPTY_BROWSE_SNAPSHOT,
+    ...EMPTY_SHARE_SNAPSHOT,
     phase: 'idle',
     idleReason,
-    connection: { kind: 'idle' as const },
-    pathActivity: { lanes: [] },
     replacementStatus: null,
     error: null,
     taskDisplay: null,
@@ -214,17 +215,14 @@ export function isAbortError(error: unknown): boolean {
 
 export function initialReceiverSnapshot(): ReceiverSnapshot {
   return Object.freeze({
-    ...EMPTY_BROWSE_SNAPSHOT,
-    connection: { kind: 'idle' as const },
+    ...EMPTY_SHARE_SNAPSHOT,
     joinSessionId: 0,
-    reportUrl: null,
     startAdmission: { allowed: false, reason: 'connectFirst' as const, canReleaseCurrent: false, localChoice: null },
     activeReceiveOperationId: null,
     taskDisplay: null,
     phase: 'idle',
     idleReason: 'initial',
     replacementStatus: null,
-    pathActivity: { lanes: [] },
     error: null,
     progress: EMPTY_PROGRESS,
     output: EMPTY_OUTPUT_PRESENTATION,

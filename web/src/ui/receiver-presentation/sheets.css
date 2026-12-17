@@ -446,11 +446,60 @@
   color: var(--receiver-ink);
 }
 
+/* The ID remains selectable when clipboard access is unavailable. */
+.public-share-id, .failure-share-id {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  max-width: 100%;
+}
+.failure-share-id { display: flex; margin-top: 8px; gap: 4px 12px; }
+.public-share-id code {
+  color: var(--receiver-ink);
+  font-size: .8125rem;
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+.public-share-id button.quiet-action {
+  min-height: 34px;
+  width: 34px;
+  padding: 0;
+  border-radius: var(--receiver-radius-chip);
+}
+.public-share-id[data-status="copied"] button { color: var(--receiver-success); }
+.public-share-id[data-status="copying"] button { cursor: progress; }
+.public-share-id .share-id-feedback {
+  flex-basis: 100%;
+  font-size: .8125rem;
+  color: var(--receiver-error);
+}
+.public-share-id:not([data-status="failed"]) .share-id-feedback {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
 /* Connection & encryption inspector */
 .detail-sheet .connection-details {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+.detail-sheet .connection-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+  flex-wrap: wrap;
+}
+.detail-sheet .connection-actions .diagnostics-support-link {
+  padding-block: 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: .8125rem;
 }
 .detail-sheet .connection-privacy-note {
   display: flex;

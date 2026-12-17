@@ -235,21 +235,17 @@ test('the local Worker preserves account and node policy across signed reports a
   await call('/v1/accounts/ticket', {}, { secret, status: 403 });
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret });
   const share = [...randomBytes(12)];
-  const reason = 'Local authority integration probe';
-  const { value: { id } } = await call('/v1/reports', { share, reason });
-  const reportEndpoint = '/v1/admin/reports';
-  const detail = `${reportEndpoint}/${Buffer.from(id).toString('base64url')}`;
   assert.equal(consoleState.reports, undefined);
-  await call(reportEndpoint, undefined, { method: 'GET', status: 403 });
-  const { value: reports } = await call(reportEndpoint, undefined, adminGet);
-  const filed = reports.reports.find(item => Buffer.from(item.id).equals(Buffer.from(id)));
-  assert.deepEqual(filed?.share, share);
-  assert.equal(filed.reason, reason);
-  assert.deepEqual((await call(detail, undefined, adminGet)).value, filed);
-  const continued = await call(`${reportEndpoint}?after=${filed.created_at}.${Buffer.from(id).toString('base64url')}`, undefined, adminGet);
-  assert(!continued.value.reports.some(item => Buffer.from(item.id).equals(Buffer.from(id))));
-  await call(reportEndpoint + '?after=invalid', undefined, { ...adminGet, status: 400 });
-  await call(`${reportEndpoint}/${Buffer.from(randomBytes(16)).toString('base64url')}`, undefined, { ...adminGet, status: 404 });
+  assert.equal((await request(new URL('/report', url))).status, 404);
+  assert.equal((await request(new URL('/v1/reports', url), {
+    method: 'POST',
+    headers: { Origin: url.origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ share, reason: 'removed endpoint probe' }),
+  })).status, 404);
+  assert.equal((await request(new URL('/v1/admin/reports', url), {
+    method: 'GET',
+    headers: { Origin: url.origin, Cookie: cookie },
+  })).status, 404);
   await call('/v1/admin/blocks', { kind: 'account', id: first.account, blocked: true }, { admin: true });
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret, status: 403 });
   const blocked = await status();
@@ -269,9 +265,15 @@ test('the local Worker preserves account and node policy across signed reports a
     { kind: 'superseded', version: blocked.restriction_version + 1 });
   await call('/v1/accounts/ticket', {}, { secret: second.credential_secret });
   await call('/v1/accounts/ticket', {}, { secret, status: 403 });
-  const shareBlock = blocked => call('/v1/admin/blocks', { kind: 'share', id: share, blocked }, { admin: true });
+  const blocksEndpoint = '/v1/admin/blocks';
+  await call(blocksEndpoint, undefined, { method: 'GET', status: 403 });
+  await call(blocksEndpoint + '?version=invalid', undefined, { ...adminGet, status: 400 });
+  const blocksSince = version => call(blocksEndpoint + '?version=' + version, undefined, adminGet);
+  const shareBlock = blocked => call(blocksEndpoint, { kind: 'share', id: share, blocked }, { admin: true });
   for (const restricted of [true, false]) {
     const { value } = await shareBlock(restricted);
+    assert.deepEqual((await blocksSince(value.version - 1)).value, value);
+    assert.equal((await blocksSince(value.version)).value, null);
     const { entries } = await requestPage(value.version);
     assert.equal(entries.some(entry => entry.kind === 'share' && Buffer.from(entry.id).equals(Buffer.from(share))), restricted);
   }
@@ -285,7 +287,7 @@ test('the local Worker preserves account and node policy across signed reports a
     node: Buffer.from(node).toString('base64url'), checks: [
       'one-time initialization', 'session cookies and CORS', 'idempotent registration', 'stable refresh identity',
       'password login', 'concurrent node policy updates', 'idempotent enrollment', 'signed node reports', 'idempotent UTC usage', 'independent revocation',
-      'operator account, node and report reads', 'account block and restoration', 'node share restrictions',
+      'operator account and node reads', 'account block and restoration', 'node share restrictions',
     ],
   }));
 });

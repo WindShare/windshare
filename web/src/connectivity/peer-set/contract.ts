@@ -1,7 +1,7 @@
 import { browserConnectivityClock } from '../clock'
 import type { PeerAttemptOrdinal, PeerSlotLease } from '../../session/peer-slots/slots'
 import type { PeerAttemptBudget } from './budget'
-import type { ICEEndpointPool, AttemptICEProfile } from '../ice-policy/endpoints'
+import type { ICEEndpointSource, AttemptICEProfile } from '../ice-policy/endpoints'
 import type { PeerProviderFact } from './provider-facts'
 import type { PeerNetworkGeneration } from './network-generation'
 import type { PeerTabAdmission } from './tab-admission'
@@ -201,6 +201,7 @@ export type PeerRetryReason = PeerLocalTransientReason |
 
 export type PeerRecoveryState =
   | { readonly kind: 'idle' }
+  | { readonly kind: 'preparing-ice' }
   | {
       readonly kind: 'attempting'
       readonly phase: PeerAttemptPhase
@@ -235,7 +236,7 @@ export interface PeerRecoveryDependencies {
   readonly tabAdmission?: PeerTabAdmission
   readonly turnTabAdmission?: PeerTabAdmission
   readonly network?: PeerNetworkGeneration
-  readonly endpoints?: ICEEndpointPool | (() => ICEEndpointPool)
+  readonly endpoints?: ICEEndpointSource
   readonly budget?: PeerAttemptBudget
   readonly policy?: PeerRecoveryPolicy
   readonly clock?: PeerRecoveryClock
@@ -249,7 +250,7 @@ export interface PeerRecoverySupervisorOptions {
   readonly onUnavailable?: () => void
   readonly observeState?: (state: PeerRecoveryState) => void
   readonly network?: PeerNetworkGeneration
-  readonly endpoints?: ICEEndpointPool | (() => ICEEndpointPool)
+  readonly endpoints?: ICEEndpointSource
   readonly budget?: PeerAttemptBudget
   readonly releaseLane?: (lane: PeerAdmittedLane) => void
   readonly protocolSessionId: ProtocolSessionIdentity

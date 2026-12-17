@@ -127,9 +127,12 @@ export type PreviewTraceEvent = Readonly<{
   error: unknown
 }>
 
+export type JoinTransition = 'started' | 'joined' | 'failed' | 'stale_replacement'
+  | 'restored_after_failure' | 'restored_after_cancel'
+
 export type ReceiverTraceEvent =
   | PreviewTraceEvent
-  | Readonly<{ name: 'join_transition'; transition: 'started' | 'joined' | 'failed' | 'stale_replacement' }>
+  | Readonly<{ name: 'join_transition'; transition: JoinTransition; joinSessionId: number }>
   | Readonly<{
       name: 'receiver_experience'
       transition: 'task'

@@ -9,7 +9,7 @@ export function networkObserver(trace: TraceSource<TraceEntry>): (event: Directo
   return event => {
     const observer = trace.current
     if (!observer) return
-    if (event.transition === 'storage_fallback') {
+    if (!('mirror' in event)) {
       observer({
         event: 'network_directory',
         payload: {

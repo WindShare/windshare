@@ -758,7 +758,8 @@ describe('v2 receiver capability lifecycle', () => {
       descriptor: fixture.descriptor,
       supervisor: { close: async () => undefined } as never,
       catalog,
-      recoveryIdentity: 'real-browse-session-handoff',
+      publicShareId: 'real-browse-session-handoff',
+      senderKeyHash: new Uint8Array(32),
     })
     const reported: FailureReportEvent[] = []
     let snapshot = directNavigationSnapshot()

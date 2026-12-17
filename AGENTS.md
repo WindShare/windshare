@@ -81,7 +81,7 @@ The root `go.mod` owns WindShare's production Go packages; the pinned Pion SCTP 
 │   ├── crates/relay-cloudflare/  Worker/DO host, access console, credential management, and managed TURN
 │   └── crates/network-authority/ Official account admission, tickets, usage accounting, and authority Worker/DO
 ├── consoles/                     React/TypeScript management consoles built into Rust console-dist
-│   ├── relay/, network/          Node device console, network authority console, and public report form
+│   ├── relay/, network/          Node device console and network authority console
 │   └── ui/, build/               Shared UI, themes, locales, and embedded asset build helpers
 ├── desktop/                      GPUI desktop app with native sharing, receiving, transfers, and SuperShare
 │   ├── crates/windshare-desktop/  Application lifecycle, live share projection, views and previews

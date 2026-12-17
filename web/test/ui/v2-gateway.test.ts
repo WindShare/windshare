@@ -111,6 +111,14 @@ vi.mock('../../src/receiver/supervisor', () => ({
 }))
 
 import { encodeBase64Url } from '../../src/crypto/bytes'
+import release from '../../../deploy/network/release.json'
+import expiredSeed from '../../../deploy/network/history/g0000000000000001-s0000000000000003.json'
+import freshDirectory from '../../../deploy/network/history/g0000000000000001-s0000000000000004.json'
+import { BuiltinNetwork } from '../../src/application/network/builtin'
+import { MemoryDirectoryCache } from '../../src/network/directory-cache'
+import { verifyDirectory } from '../../src/network/contracts/node-directory'
+import { ICE_PREPARATION_BUDGET_MS, PeerProfilePlanner } from '../../src/connectivity/peer-set/profile-planner'
+import type { PeerRecoveryDependencies } from '../../src/connectivity/peer-set/contract'
 import { defaultICEEndpointPool } from '../../src/connectivity/ice-policy/defaults'
 import { resolveLinkRelays } from '../../src/application/network/resolve'
 import { MemoryCatalogPageStore, type CommittedDirectory } from '../../src/catalog/page-store'
@@ -153,8 +161,8 @@ describe('v2 browser gateway connectivity injection', () => {
     const onContentLaneDetached = vi.fn()
     const gateway = new BrowserReceiverGateway({
       network: {
-        resolve: capability => ({ candidates: resolveLinkRelays(capability), report: undefined }),
-        icePool: defaultICEEndpointPool,
+        resolve: capability => resolveLinkRelays(capability),
+        iceEndpoints: defaultICEEndpointPool,
       },
       offersFactory,
       nativePeerUsable,
@@ -166,12 +174,18 @@ describe('v2 browser gateway connectivity injection', () => {
       onContentLaneDetached,
     })
 
+    const onState = vi.fn()
     const joined = await gateway.join(
       'https://receiver.test/s/share#key',
       'https://receiver.test/s/share',
+      undefined,
+      { onState },
     )
     const options = captured.supervisorOptions.at(-1)
 
+    expect(onState).toHaveBeenCalledWith({ publicShareId: 'share', join: { kind: 'connecting', mode: 'initial' } })
+    expect(joined.publicShareId).toBe('share')
+    expect(joined.recoveryIdentity).toBe(['share', encodeBase64Url(new Uint8Array(32)), 'share-instance'].join('.'))
     expect(options?.offersFactory).toBe(offersFactory)
     expect(options?.nativePeerUsable).toBe(nativePeerUsable)
     expect(options?.connectivityTrace).toBe(connectivityTrace)
@@ -189,13 +203,79 @@ describe('v2 browser gateway connectivity injection', () => {
     await joined.close()
   })
 
+  it('overlaps local ICE verification with a URL-only relay join and selects signed STUN without waiting for mirrors', async () => {
+    const seed = await verifyDirectory(JSON.stringify(release.snapshot), release.network, release.roots)
+    const cache = new MemoryDirectoryCache()
+    let releaseCache!: () => void
+    const pending = new Promise<void>(resolve => { releaseCache = resolve })
+    const load = vi.spyOn(cache, 'load').mockImplementation(async () => { await pending; return undefined })
+    const fetch = vi.fn<typeof globalThis.fetch>((_, init) => new Promise((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+    }))
+    const network = new BuiltinNetwork(undefined, { directory: { cache, fetch, now: () => seed.notBefore } })
+    const gateway = new BrowserReceiverGateway({ network })
+    try {
+      const joined = await gateway.join('https://receiver.test/s/share#key', 'https://receiver.test/s/share')
+      expect(load).toHaveBeenCalledOnce()
+      expect(fetch).not.toHaveBeenCalled()
+      const peer = captured.supervisorOptions.at(-1)?.peerRecovery as PeerRecoveryDependencies
+      const planner = new PeerProfilePlanner(peer.endpoints)
+      releaseCache()
+      // Use a deterministic clock so slow CI cannot turn the local verification into a timeout.
+      const clock = { now: () => 0, sleep: () => new Promise<void>(() => {}) }
+      const prepared = await planner.prepare(clock, new AbortController().signal, ICE_PREPARATION_BUDGET_MS)
+      expect(prepared).toBe('ready')
+      const signed = seed.nodes.flatMap(node => node.stun)
+      expect(signed).toContain(planner.select(1, 1, 0).urls[0])
+      expect(fetch).toHaveBeenCalledOnce()
+      await joined.close()
+    } finally { network.close() }
+  })
+
+  it('uses a mirror update received during a URL-only handshake when the local directory has expired', async () => {
+    const verify = (seed: unknown) => verifyDirectory(JSON.stringify(seed), release.network, release.roots)
+    const [old, fresh] = await Promise.all([verify(expiredSeed), verify(freshDirectory)])
+    const now = old.trustedUntil
+    expect(fresh.trustedUntil).toBeGreaterThan(now)
+    let accepted!: () => void
+    const updated = new Promise<void>(resolve => { accepted = resolve })
+    const fetch = vi.fn(async () => new Response(JSON.stringify(freshDirectory)))
+    const network = new BuiltinNetwork(event => {
+      if (event.transition === 'accepted') accepted()
+    }, {
+      release: { ...release, snapshot: expiredSeed },
+      directory: { cache: new MemoryDirectoryCache(), fetch, now: () => now },
+    })
+    // Hold the handshake until the mirror commits, without relying on real network or timer ordering.
+    captured.onConnect = () => updated
+    try {
+      const gateway = new BrowserReceiverGateway({ network })
+      const joined = await gateway.join('https://receiver.test/s/share#key', 'https://receiver.test/s/share')
+      const peer = captured.supervisorOptions.at(-1)?.peerRecovery as PeerRecoveryDependencies
+      const planner = new PeerProfilePlanner(peer.endpoints)
+      expect(fresh.nodes.flatMap(node => node.stun)).toContain(planner.select(1, 1, 0).urls[0])
+      expect(fetch).toHaveBeenCalledOnce()
+      await joined.close()
+    } finally { network.close() }
+  })
+
+  it('skips built-in ICE preparation for relay-only and caller-supplied endpoints', async () => {
+    const network = { resolve: resolveLinkRelays, iceEndpoints: vi.fn(defaultICEEndpointPool) }
+    for (const options of [{ policy: 'relay-only' as const }, { peerRecovery: { endpoints: defaultICEEndpointPool() } }]) {
+      const gateway = new BrowserReceiverGateway({ network, ...options })
+      const joined = await gateway.join('https://receiver.test/s/share#key', 'https://receiver.test/s/share')
+      await joined.close()
+    }
+    expect(network.iceEndpoints).not.toHaveBeenCalled()
+  })
+
   it('uses an injected catalog store factory for initial root preload and CatalogClient ownership', async () => {
     const customStore = new MemoryCatalogPageStore()
     const createCatalogStore = vi.fn(() => customStore)
     const gateway = new BrowserReceiverGateway({
       network: {
-        resolve: capability => ({ candidates: resolveLinkRelays(capability), report: undefined }),
-        icePool: defaultICEEndpointPool,
+        resolve: capability => resolveLinkRelays(capability),
+        iceEndpoints: defaultICEEndpointPool,
       },
       createCatalogStore,
     })
@@ -310,7 +390,8 @@ describe('v2 joined-share path admission', () => {
     } as never,
     supervisor: {} as never,
     catalog: {} as never,
-    recoveryIdentity: 'path-admission',
+    publicShareId: 'path-admission',
+    senderKeyHash: new Uint8Array(32),
   })
 
   it('rejects synthetic-root and ancestor identity cycles before constructing a child route', () => {
@@ -350,7 +431,8 @@ describe('v2 joined-share projection authority', () => {
       descriptor: {} as never,
       supervisor: { subscribeProtocolGeneration } as never,
       catalog: {} as never,
-      recoveryIdentity: 'generation-subscription',
+      publicShareId: 'generation-subscription',
+      senderKeyHash: new Uint8Array(32),
     })
     const listener = vi.fn()
 
@@ -375,7 +457,8 @@ describe('v2 joined-share projection authority', () => {
       } as never,
       supervisor: supervisor as never,
       catalog: fixture.catalog as never,
-      recoveryIdentity: 'share-wide-projection',
+      publicShareId: 'share-wide-projection',
+      senderKeyHash: new Uint8Array(32),
     })
     const shape = await joined.inspectSelection(joined.selection.snapshot(), new AbortController().signal)
     expect(shape).toEqual({

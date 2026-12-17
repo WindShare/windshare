@@ -9,7 +9,9 @@ import type {
   BrowserReceiverGateway,
   JoinedBrowserShare,
 } from '../../application/browser-share/gateway'
+import type { JoinedShareObservation } from '../../application/browser-share/joined-observation'
 import { terminalConnectionBlock } from '../../application/receive/admission'
+import type { JoinTransition } from '../../application/receive/contracts'
 import type { ReceiveCoordinator } from '../../application/receive/coordinator'
 import { InitialJoinControl } from '../../receiver/initial-join'
 import {
@@ -19,13 +21,11 @@ import {
 } from '../controller-state'
 import { projectDraft } from '../draft/model'
 import type { SelectionDraftScope } from '../draft/scope'
-import type { ReceiverFailure, ReceiverSnapshot, ShareIdentity } from '../model'
+import type { ReceiverSnapshot, ShareIdentity, ShareJoinFailure, ShareSwitchFailure } from '../model'
 import type { PreviewController } from '../preview-controller'
 import type { ReceiverControllerOptions } from './contracts'
 import { joinFailure } from './failures'
-import type { JoinedShareObservation } from './joined-observation'
 import type { BrowserNavigationCoordinator } from './navigation'
-import type { ShareReportScope } from './share-report'
 
 export interface ShareJoinCoordinatorOptions {
   readonly gateway: BrowserReceiverGateway
@@ -34,16 +34,14 @@ export interface ShareJoinCoordinatorOptions {
   readonly browse: BrowserNavigationCoordinator
   readonly draftScope: SelectionDraftScope
   readonly joinedObservation: JoinedShareObservation
-  readonly shareReport: ShareReportScope
   readonly previews: PreviewController
   readonly cancelPendingReplacement: () => void
   readonly currentJoinedShare: () => JoinedBrowserShare | undefined
   readonly setJoinedShare: (joined: JoinedBrowserShare | undefined) => void
   readonly isDisposed: () => boolean
   readonly snapshot: () => ReceiverSnapshot
-  readonly setSnapshot: (snapshot: ReceiverSnapshot) => void
+  readonly transition: <T>(change: () => T) => T
   readonly publish: (snapshot: ReceiverSnapshot) => void
-  readonly publicError: (error: unknown) => string
   readonly recordIntent: (action: string) => void
   readonly requestReconnect: () => void
   readonly beginSelectionProjection: (joined: JoinedBrowserShare) => void
@@ -115,19 +113,12 @@ export class ShareJoinCoordinator {
     this.#capabilityNavigation.clear()
     navigation.abort(reason)
     this.#options.browse.cancel(reason)
+    if (this.#restoreSuspendedShare(null)) return
     const previous = this.#options.currentJoinedShare()
-    if (previous !== undefined && this.#suspendedBrowse?.joined === previous) {
-      this.#options.shareReport.clearPending()
-      if (this.#restoreSuspendedShare(previous, null)) return
-    }
-    this.#suspendedBrowse = undefined
     if (this.#options.snapshot().share === null && previous !== undefined) {
       this.#options.setJoinedShare(undefined)
       this.#options.joinedObservation.close()
-      this.#options.shareReport.clear()
       previous.close().catch(() => undefined)
-    } else {
-      this.#options.shareReport.clearPending()
     }
     this.#options.browse.clearCatalog()
     this.#options.draftScope.reset()
@@ -144,14 +135,12 @@ export class ShareJoinCoordinator {
     const snapshot = this.#options.snapshot()
     if (snapshot.share !== null || snapshot.phase !== 'failed') return
     this.#capabilityNavigation.clear()
-    this.#suspendedBrowse = undefined
     const previous = this.#options.currentJoinedShare()
     if (previous !== undefined) {
       this.#options.setJoinedShare(undefined)
       this.#options.joinedObservation.close()
       previous.close().catch(() => undefined)
     }
-    this.#options.shareReport.clear()
     this.#options.browse.clearCatalog()
     this.#options.draftScope.reset()
     this.#options.receive.observeConnection(null)
@@ -159,85 +148,87 @@ export class ShareJoinCoordinator {
     this.#options.publish(idleReceiverSnapshot(snapshot, 'enter-another'))
   }
 
-  dispose(): void {
+  async dispose(): Promise<void> {
+    const suspended = this.#suspendedBrowse
     this.#suspendedBrowse = undefined
     this.#capabilityNavigation.clear()
     this.#joinNavigation?.abort(new DOMException('Receiver disposed', 'AbortError'))
     this.#joinNavigation = undefined
     this.#joinRecovery = undefined
+    await suspended?.joined.close()
+  }
+
+  #suspendCurrentShare(): void {
+    this.#options.joinedObservation.close()
+    const joined = this.#options.currentJoinedShare()
+    // A superseding join inherits the original suspended visit.
+    if (joined === undefined) return
+    this.#options.setJoinedShare(undefined)
+    const { share, joinSessionId, draft } = this.#options.snapshot()
+    if (share === null) {
+      // An unfinished root has no committed page to return to.
+      void joined.close().catch(() => undefined)
+      return
+    }
+    this.#suspendedBrowse = Object.freeze({ joined, joinSessionId, share, draftMode: draft.mode })
   }
 
   async #joinOwned(
     lease: CapabilityJoinLease,
     pageUrl: string,
   ): Promise<boolean> {
-    let navigation: AbortController | undefined
-    let previous: JoinedBrowserShare | undefined
+    const navigation = new AbortController()
+    const joinSessionId = ++this.#joinSessionId
     let candidate: JoinedBrowserShare | undefined
     let joinedReplacementInstalled = false
-    this.#traceJoin('started')
+    this.#traceJoin('started', joinSessionId)
     try {
-      this.#joinNavigation?.abort(new DOMException('A newer join replaced this one', 'AbortError'))
-      this.#options.browse.cancel(new DOMException('A newer join replaced this one', 'AbortError'))
-      this.#options.cancelPendingReplacement()
-      this.#options.shareReport.clearPending()
-      navigation = new AbortController()
-      this.#joinNavigation = navigation
-      previous = this.#options.currentJoinedShare()
-      const currentSnapshot = this.#options.snapshot()
-      if (previous !== undefined && currentSnapshot.share !== null) {
-        // Capture committed share identity and draft mode once; a superseding replacement
-        // join sees share === null and inherits this suspended state instead of overwriting it.
-        this.#suspendedBrowse = Object.freeze({
-          joined: previous,
-          share: currentSnapshot.share,
-          draftMode: currentSnapshot.draft.mode,
-        })
-      }
-      lease.activate()
-      if (previous === undefined) this.#options.receive.observeConnection(null)
-      this.#options.receive.suspendForNewShare()
-      const closingPreview = this.#options.previews.close()
-      // Publish joining synchronously before awaiting preview teardown so DocumentOwner
-      // hands off opening -> receiver without an idle intermediate snapshot and replacement
-      // joins immediately clear any synchronously revoked preview URL.
-      this.#options.joinedObservation.suspendForJoin()
-      const joinSessionId = ++this.#joinSessionId
-      this.#options.publish(joiningReceiverSnapshot(this.#options.snapshot(), joinSessionId))
+      const closingPreview = this.#options.transition(() => {
+        const reason = new DOMException('A newer join replaced this one', 'AbortError')
+        this.#joinNavigation?.abort(reason)
+        this.#joinNavigation = navigation
+        this.#joinRecovery = undefined
+        this.#options.browse.cancel(reason)
+        this.#options.cancelPendingReplacement()
+        this.#suspendCurrentShare()
+        lease.activate()
+        this.#options.receive.suspendForNewShare()
+        this.#options.publish(joiningReceiverSnapshot(this.#options.snapshot(), joinSessionId))
+        return this.#options.previews.close()
+      })
+      // DocumentOwner needs the joining revision before asynchronous preview cleanup settles.
       await closingPreview
       navigation.signal.throwIfAborted()
-      const activeNavigation = navigation
       const recovery = new InitialJoinControl()
       this.#joinRecovery = recovery
       const joined = await lease.handoff(ownedInput =>
-        this.#options.gateway.join(ownedInput, pageUrl, activeNavigation.signal, {
+        this.#options.gateway.join(ownedInput, pageUrl, navigation.signal, {
           control: recovery,
-          onReport: report => this.#joinReplacementIsCurrent(activeNavigation) && this.#options.shareReport.adoptPending(report),
-          onState: join => {
-            if (!this.#joinReplacementIsCurrent(activeNavigation)) return
-            this.#options.publish({ ...this.#options.snapshot(), connection: { kind: 'idle', join } })
+          onState: ({ join, publicShareId }) => {
+            if (this.#joinRecovery !== recovery || !this.#joinReplacementIsCurrent(navigation)) return
+            this.#options.publish({ ...this.#options.snapshot(), joinSessionId, publicShareId, connection: { kind: 'idle', join } })
           },
         }))
       candidate = joined
       if (!this.#joinReplacementIsCurrent(navigation)) {
-        this.#traceJoin('stale_replacement')
+        this.#traceJoin('stale_replacement', joinSessionId)
         return false
       }
-      this.#options.setJoinedShare(joined)
+      const previous = this.#suspendedBrowse?.joined
       this.#suspendedBrowse = undefined
-      this.#options.shareReport.commit(joined.report)
+      this.#options.setJoinedShare(joined)
       this.#options.draftScope.reset()
       this.#joinRecovery = undefined
       joinedReplacementInstalled = true
       await previous?.close().catch(() => undefined)
       if (!this.#joinReplacementIsCurrent(navigation)) return false
-      this.#traceJoin('joined')
-      this.#options.joinedObservation.observe(joined)
+      this.#traceJoin('joined', joinSessionId)
+      this.#options.joinedObservation.observe(joined, joinSessionId)
       this.#options.receive.warmCapabilities()
       await this.#openInitialBrowsePage(joined)
       return this.#joinReplacementIsCurrent(navigation)
     } catch (error) {
-      this.#handleJoinFailure(error, lease, navigation, previous, joinedReplacementInstalled)
+      this.#options.transition(() => this.#handleJoinFailure(error, lease, navigation, joinSessionId))
       return false
     } finally {
       this.#finishJoinAttempt(navigation, lease, candidate, joinedReplacementInstalled)
@@ -257,7 +248,7 @@ export class ShareJoinCoordinator {
   }
 
   #finishJoinAttempt(
-    navigation: AbortController | undefined,
+    navigation: AbortController,
     lease: CapabilityJoinLease,
     candidate: JoinedBrowserShare | undefined,
     installed: boolean,
@@ -277,57 +268,56 @@ export class ShareJoinCoordinator {
   #handleJoinFailure(
     error: unknown,
     lease: CapabilityJoinLease,
-    navigation: AbortController | undefined,
-    previous: JoinedBrowserShare | undefined,
-    joinedReplacementInstalled: boolean,
+    navigation: AbortController,
+    joinSessionId: number,
   ): void {
-    if (navigation === undefined || this.#joinNavigation !== navigation || navigation.signal.aborted) {
+    if (!this.#joinReplacementIsCurrent(navigation)) {
       return
     }
     this.#joinNavigation = undefined
     this.#joinRecovery = undefined
     this.#reportJoinFailure(lease.diagnosticError(error))
-    this.#traceJoin('failed')
-    if (!joinedReplacementInstalled && previous !== undefined && this.#options.currentJoinedShare() === previous) {
-      const failure = joinFailure(error, lease.publicError(error))
-      if (this.#restoreSuspendedShare(previous, failure)) return
-      this.#options.joinedObservation.observe(previous)
-    }
-    this.#fail(error, lease)
+    this.#traceJoin('failed', joinSessionId)
+    const cause = joinFailure(error, lease.publicError(error))
+    const attempted = this.#options.snapshot()
+    const attemptedShareId = attempted.joinSessionId === joinSessionId ? attempted.publicShareId : null
+    if (this.#restoreSuspendedShare({ kind: 'share-switch-failed', cause, attemptedShareId })) return
+    this.#fail(cause)
   }
 
-  #restoreSuspendedShare(previous: JoinedBrowserShare, error: ReceiverFailure | null): boolean {
+  #restoreSuspendedShare(error: ShareSwitchFailure | null): boolean {
     const suspended = this.#suspendedBrowse
+    if (!suspended) return false
     this.#suspendedBrowse = undefined
+    const previous = suspended.joined
     const page = this.#options.browse.page
     const directory = this.#options.draftScope.directory
-    if (suspended?.joined !== previous || page === undefined || directory === undefined) {
+    if (page === undefined || directory === undefined) {
+      void previous.close().catch(() => undefined)
       return false
     }
-    // Re-attach observation and offer planning before publishing the restored page so
-    // subscribers transition atomically from joining back to an actionable share view.
-    this.#options.joinedObservation.observe(previous)
+    this.#options.setJoinedShare(previous)
+    this.#options.joinedObservation.observe(previous, suspended.joinSessionId)
     this.#options.beginSelectionProjection(previous)
     const draft = projectDraft(suspended.draftMode, directory, previous.selection, suspended.share)
-    this.#options.setSnapshot(Object.freeze({
+    this.#options.publish({
       ...this.#options.snapshot(),
       share: suspended.share,
       draft,
       idleReason: null,
       replacementStatus: null,
       error,
-    }))
+    })
     this.#options.browse.publishPage(page)
     this.#options.openAutomaticPhotoPreview(previous, suspended.share, page)
+    this.#traceJoin(error ? 'restored_after_failure' : 'restored_after_cancel', suspended.joinSessionId)
     return true
   }
 
-  #fail(error: unknown, lease?: CapabilityJoinLease): void {
-    const detail = lease?.publicError(error) ?? this.#options.publicError(error)
-    const failure = joinFailure(error, detail)
+  #fail(failure: ShareJoinFailure): void {
     let connection = this.#options.snapshot().connection
     // A failed replacement must not block downloads on the previously joined share.
-    if (this.#options.currentJoinedShare() === undefined && typeof failure !== 'string' && failure.kind === 'relayAccessDenied') {
+    if (this.#options.currentJoinedShare() === undefined && failure.kind === 'relayAccessDenied') {
       connection = { kind: 'unavailable', reason: 'access-denied' }
       this.#options.receive.observeConnection(terminalConnectionBlock(connection))
     } else if (this.#options.currentJoinedShare() === undefined && connection.kind === 'idle' && connection.join !== undefined) {
@@ -351,9 +341,9 @@ export class ShareJoinCoordinator {
     }
   }
 
-  #traceJoin(transition: 'started' | 'joined' | 'failed' | 'stale_replacement'): void {
+  #traceJoin(transition: JoinTransition, joinSessionId: number): void {
     try {
-      this.#options.trace?.current?.(Object.freeze({ name: 'join_transition', transition }))
+      this.#options.trace?.current?.(Object.freeze({ name: 'join_transition', transition, joinSessionId }))
     } catch {
       // Diagnostic sinks cannot affect join control flow.
     }

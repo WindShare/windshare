@@ -480,9 +480,6 @@ fn ticket_issuance_and_governance_traces_expose_expiry_and_target_fields() {
                 },
             )
             .unwrap();
-        authority
-            .report("source", share, "abuse report".into())
-            .unwrap();
     });
 
     let refreshed_entitlement = refreshed_entitlement.unwrap();
@@ -507,11 +504,6 @@ fn ticket_issuance_and_governance_traces_expose_expiry_and_target_fields() {
     assert!(blocks[1]["fields"].get("account").is_some());
     assert!(blocks[1]["fields"].get("share").is_none());
     assert_eq!(blocks[1]["fields"]["blocked"], true);
-
-    let reported = events_named(&events, "share_reported");
-    assert_eq!(reported.len(), 1);
-    assert!(reported[0]["fields"].get("share").is_some());
-    assert!(reported[0]["fields"].get("report").is_some());
 }
 
 #[test]

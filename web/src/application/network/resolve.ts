@@ -22,7 +22,7 @@ export function resolveLinkRelays(capability: Suite02CapabilityLink, directory?:
     const publish = () => emit(uniqueEndpoints([...initial, ...resolve()]))
     const stop = source.observeSnapshot(publish)
     try {
-      await source.ready
+      await source.localVerification
       publish()
       const missing = missingAliases()
       if (missing.length === 0) return 'complete'

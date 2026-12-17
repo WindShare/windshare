@@ -599,7 +599,8 @@ describe('JoinedBrowserShare.findEntry and findReplacementFile integration', () 
       descriptor: fixture.descriptor,
       supervisor: { close: async () => undefined } as never,
       catalog: client,
-      recoveryIdentity: 'replacement-e2e',
+      publicShareId: 'replacement-e2e',
+      senderKeyHash: new Uint8Array(32),
     })
     const failure: SourceRevisionFailure = Object.freeze({
       entryId: 'entry-stale',

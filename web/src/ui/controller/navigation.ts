@@ -19,7 +19,7 @@ export interface BrowserNavigationCoordinatorOptions {
   readonly snapshot: () => ReceiverSnapshot
   readonly publish: (snapshot: ReceiverSnapshot) => void
   readonly publicError: (error: unknown) => string
-  readonly onPageCommitted?: (page: BrowsePage) => void
+  readonly commitPage?: (page: BrowsePage) => void
   readonly recordFailure?: FailureReporter
 }
 
@@ -157,9 +157,9 @@ export class BrowserNavigationCoordinator {
       // Route, page, rows, and breadcrumbs publish atomically so stale pages stay invisible.
       this.#directories = [...candidateRoute]
       this.#page = page
-      this.#options.onPageCommitted?.(page)
       this.#retryableBrowse = undefined
-      this.publishPage(page)
+      if (this.#options.commitPage) this.#options.commitPage(page)
+      else this.publishPage(page)
     } catch (error) {
       this.#settleNavigationFailure(navigation, directory, pageIndex, candidateRoute, error)
     } finally {

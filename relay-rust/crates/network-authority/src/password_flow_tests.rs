@@ -551,12 +551,10 @@ fn account_and_global_throttle_buckets_survive_day_rollover_and_pepper_rotation(
     ));
 
     for _ in 0..10 {
-        authority
-            .report("203.0.113.55", [7; 12], "spam".into())
-            .unwrap();
+        authority.throttle("203.0.113.55", "probe", 10, 60).unwrap();
     }
     assert!(matches!(
-        fault_of(authority.report("203.0.113.55", [7; 12], "spam".into())),
+        fault_of(authority.throttle("203.0.113.55", "probe", 10, 60)),
         Fault::RateLimited { retry_after: 60 }
     ));
 
@@ -578,14 +576,12 @@ fn account_and_global_throttle_buckets_survive_day_rollover_and_pepper_rotation(
         fault_of(authority.admin_login("post-midnight-admin", "admin", &verifier)),
         Fault::RateLimited { retry_after: 1 }
     ));
-    authority
-        .report("203.0.113.55", [7; 12], "spam".into())
-        .unwrap();
+    authority.throttle("203.0.113.55", "probe", 10, 60).unwrap();
     let unkeyed_source = URL_SAFE_NO_PAD.encode(crate::registration::digest("203.0.113.55"));
     assert!(
         authority
             .store
-            .scan("throttle/reports/", None)
+            .scan("throttle/probe/", None)
             .unwrap()
             .iter()
             .all(
@@ -595,9 +591,7 @@ fn account_and_global_throttle_buckets_survive_day_rollover_and_pepper_rotation(
 
     // Stable account and global rows stay under `throttle/*` so pruning still reclaims them.
     authority.environment.now += 600;
-    authority
-        .report("203.0.113.99", [8; 12], "prune".into())
-        .unwrap();
+    authority.throttle("203.0.113.99", "probe", 10, 60).unwrap();
     assert_eq!(
         authority
             .store

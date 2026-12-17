@@ -1,6 +1,7 @@
 import { blockedAdmission, terminalConnectionBlock } from '../application/receive/admission'
 import { SelectionPolicy } from '../catalog/selection'
 import { BrowserReceiverGateway, type BrowsePage, type JoinedBrowserShare } from '../application/browser-share/gateway'
+import { JoinedShareObservation } from '../application/browser-share/joined-observation'
 import { CapabilityInputLifecycle } from '../application/browser-share/capability-lifecycle'
 import type {
   ReceiveAction,
@@ -28,9 +29,7 @@ import {
 } from './controller/failures'
 import { ShareJoinCoordinator } from './controller/join-coordinator'
 import { BrowserNavigationCoordinator } from './controller/navigation'
-import { JoinedShareObservation } from './controller/joined-observation'
 import { ReceiverProjections } from './controller/projections'
-import { ShareReportScope } from './controller/share-report'
 import {
   initialReceiverSnapshot,
   receiverProgressSnapshot,
@@ -63,13 +62,13 @@ export class ReceiverController {
   readonly #previews: PreviewController
   readonly #browse: BrowserNavigationCoordinator
   readonly #joinedObservation: JoinedShareObservation
-  readonly #shareReport: ShareReportScope
   readonly #joins: ShareJoinCoordinator
   readonly #unsubscribeReceive: () => void
   readonly #unsubscribePreferences: (() => void) | undefined
   readonly #operationTransitions: ReceiveOperationTransitions
   readonly #draftScope = new SelectionDraftScope()
   #snapshot: ReceiverSnapshot
+  #transitionBase: ReceiverSnapshot | undefined
   #joined: JoinedBrowserShare | undefined
   #disposed = false
 
@@ -90,7 +89,10 @@ export class ReceiverController {
       onActionError: error => this.#publishActionError(error),
     })
     this.#browse = new BrowserNavigationCoordinator({
-      onPageCommitted: page => this.#pageCommitted(page),
+      commitPage: page => this.#commitShareTransition(() => {
+        this.#pageCommitted(page)
+        this.#browse.publishPage(page)
+      }),
       currentJoinedShare: () => this.#joined,
       isDisposed: () => this.#disposed,
       snapshot: () => this.#snapshot,
@@ -99,18 +101,17 @@ export class ReceiverController {
       ...(options.recordFailure === undefined ? {} : { recordFailure: options.recordFailure }),
     })
     this.#joinedObservation = new JoinedShareObservation({
-      ownsJoinedShare: joined => !this.#disposed && this.#joined === joined,
-      isJoining: () => this.#joins.isJoining,
-      onConnection: connection => {
-        this.#receive.observeConnection(terminalConnectionBlock(connection))
-        this.#publish({ ...this.#snapshot, connection })
+      onConnection: session => {
+        // Admission changes can notify synchronously, including on rollback to an ended share.
+        const next = Object.freeze({ ...this.#snapshot, ...session })
+        this.#snapshot = next
+        this.#receive.observeConnection(terminalConnectionBlock(session.connection))
+        if (this.#snapshot === next) this.#publish(next)
       },
-      onPathActivity: pathActivity => this.#publish({ ...this.#snapshot, pathActivity }),
       onCatalogScanProgress: (joined, progress) => this.#browse.catalogScanProgress(joined, progress),
-      onProtocolGeneration: joined => this.#beginSelectionProjection(joined),
-    })
-    this.#shareReport = new ShareReportScope(() => {
-      if (!this.#disposed) this.#publish(this.#snapshot)
+      onProtocolGeneration: joined => {
+        if (!this.#joins.isJoining) this.#beginSelectionProjection(joined)
+      },
     })
     this.#snapshot = this.#applyReceiveSnapshot(initialReceiverSnapshot())
     this.presentation = new ReceiverProjections(
@@ -152,16 +153,14 @@ export class ReceiverController {
       browse: this.#browse,
       draftScope: this.#draftScope,
       joinedObservation: this.#joinedObservation,
-      shareReport: this.#shareReport,
       previews: this.#previews,
       cancelPendingReplacement: () => this.#operationTransitions.cancelPendingReplacement(),
       currentJoinedShare: () => this.#joined,
       setJoinedShare: joined => { this.#joined = joined },
       isDisposed: () => this.#disposed,
       snapshot: () => this.#snapshot,
-      setSnapshot: snapshot => { this.#snapshot = snapshot },
+      transition: change => this.#commitShareTransition(change),
       publish: snapshot => this.#publish(snapshot),
-      publicError: error => this.#publicError(error),
       recordIntent: action => this.recordExperienceIntent(action),
       requestReconnect: () => this.requestReconnect(),
       beginSelectionProjection: joined => this.#beginSelectionProjection(joined),
@@ -176,7 +175,7 @@ export class ReceiverController {
     return () => this.#listeners.delete(listener)
   }
 
-  readonly getSnapshot = (): ReceiverSnapshot => this.#snapshot
+  readonly getSnapshot = (): ReceiverSnapshot => this.#transitionBase ?? this.#snapshot
 
   readonly getOwnershipSnapshot = () => Object.freeze({
     currentPageEntries: this.#browse.entryCount,
@@ -213,11 +212,11 @@ export class ReceiverController {
   }
 
   cancelJoin(): void {
-    this.#joins.cancel()
+    this.#commitShareTransition(() => this.#joins.cancel())
   }
 
   dismissJoinFailure(): void {
-    this.#joins.dismissFailure()
+    this.#commitShareTransition(() => this.#joins.dismissFailure())
   }
 
   recordExperienceIntent(action: string): void {
@@ -467,15 +466,15 @@ export class ReceiverController {
   async dispose(): Promise<void> {
     if (this.#disposed) return
     this.#disposed = true
-    this.#joins.dispose()
+    const closingJoins = this.#joins.dispose()
     this.#capabilityLifecycle.clear()
     this.#operationTransitions.cancelPendingReplacement()
     this.#browse.cancel(new DOMException('Receiver disposed', 'AbortError'))
     this.#joinedObservation.close()
-    this.#shareReport.close()
     this.#unsubscribeReceive()
     this.#unsubscribePreferences?.()
     await Promise.allSettled([
+      closingJoins,
       this.#receive.dispose(),
       this.#previews.close(),
       ...(this.#joined === undefined ? [] : [this.#joined.close()]),
@@ -580,18 +579,40 @@ export class ReceiverController {
     })
   }
 
+  // Connection replay, offer planning and preview teardown can all notify synchronously.
+  // Readers keep the previous revision until the entire share transition is staged.
+  #commitShareTransition<T>(change: () => T): T {
+    if (this.#transitionBase) return change()
+    const base = this.#snapshot
+    this.#transitionBase = base
+    let result: T
+    try {
+      result = change()
+    } catch (error) {
+      this.#snapshot = base
+      throw error
+    } finally {
+      this.#transitionBase = undefined
+    }
+    if (this.#snapshot !== base) this.#publish(this.#snapshot)
+    return result
+  }
+
   #publish(snapshot: ReceiverSnapshot): void {
+    if (this.#transitionBase) {
+      this.#snapshot = Object.freeze(snapshot)
+      return
+    }
     const localChoiceId = this.#singlePhotoLocalChoiceId(snapshot)
     const startAdmission = resolveStartAdmission(
       this.#snapshot.startAdmission,
-      this.#receive.startBlockedReason(),
+      this.#receive.startBlockedReason() ?? (snapshot.share === null ? 'connectFirst' : null),
       this.#receive.canReleaseCurrent,
       localChoiceId,
       localChoiceId === null ? null : this.#receive.localStartBlockedReason(),
     )
     this.#snapshot = Object.freeze({
       ...snapshot,
-      reportUrl: this.#shareReport.url,
       activeReceiveOperationId: this.#receive.getSnapshot().activeTaskId,
       startAdmission,
     })

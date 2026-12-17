@@ -179,8 +179,9 @@ test('reusable layers outside network permit network contracts while rejecting n
 
 test('presentation delegates network runtime ownership while allowing network contracts', () => {
   assert.deepEqual(findBoundaryViolations(new Map([
-    ['ui/controller/share-report.ts', ['application/network/report.ts', 'network/contracts/relay-endpoint.ts']],
-    ['application/network/report.ts', ['network/directory.ts']],
+    ['ui/controller/join-coordinator.ts', ['application/browser-share/gateway.ts', 'network/contracts/relay-endpoint.ts']],
+    ['application/browser-share/gateway.ts', ['application/network/builtin.ts']],
+    ['application/network/builtin.ts', ['network/directory.ts']],
     ['network/contracts/relay-endpoint.ts', ['security/url-sanitizer.ts']],
     ['network/directory.ts', ['network/directory-cache.ts']],
     ['network/directory-cache.ts', []],

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useReducer, useState } from 'react'
 import { useAction, useResource, type Feedback } from '../ui/activity'
 import { ChangePasswordDialog, Login } from '../ui/forms'
 import { Icon } from '../ui/Icon'
@@ -17,7 +17,7 @@ import { LookupNode, NodeDetail, Nodes } from './nodes'
 import { Community } from './community'
 import { useCommunity } from './community/use-community'
 import { Accounts } from './accounts'
-import { LookupShare, Reports } from './restrictions'
+import { RestrictionsView } from './restrictions'
 import { usePolicyEditor } from './policy-editor'
 import { PolicySettings } from './settings'
 
@@ -41,20 +41,28 @@ function WorkspaceRefreshAction({ busy, idleLabel, busyLabel, onRefresh }: {
   </button>
 }
 
-function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refreshing, error }: {
+function newerRestrictions(current: Restrictions, incoming: Restrictions): Restrictions {
+  return incoming.version > current.version ? incoming : current
+}
+
+function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, retry, refreshing, error }: {
   api: AuthorityClient; snapshot: Snapshot; update: (merge: (current: Snapshot) => Snapshot) => void
   refresh: () => Promise<void>; loadMoreNodes: () => void; retry: () => void; refreshing: boolean; error: Message | null
 }) {
   const t = useCopy(networkCopy)
   const [page, id] = usePage().split('/')
+  // A lookup, a write receipt and a full refresh can arrive in any order. Only the
+  // restriction version orders them, and none of them should cancel an unrelated read.
+  const [restrictions, acceptRestrictions] = useReducer(newerRestrictions, incoming.restrictions)
+  if (incoming.restrictions.version > restrictions.version) acceptRestrictions(incoming.restrictions)
+  const snapshot = { ...incoming, restrictions }
   const directory = snapshot.directory
   const editor = usePolicyEditor(snapshot.settings)
   const community = page === 'community'
   const policy = page === 'policy'
   const accounts = page === 'accounts' || page === 'account'
-  const reports = ['reports', 'report', 'share-access'].includes(page)
+  const showingRestrictions = page === 'restrictions'
   const [accountRevision, setAccountRevision] = useState({ list: 0, detail: 0 })
-  const [reportRevision, setReportRevision] = useState({ list: 0, detail: 0 })
   const [nodeRevision, setNodeRevision] = useState(0)
   const communityResource = useCommunity(api, community)
 
@@ -72,18 +80,12 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     } }))
   }
 
-  const access = {
-    api, restrictions: snapshot.restrictions,
-    saved: (restrictions: Restrictions) => update(current => restrictions.version < current.restrictions.version
-      ? current : { ...current, restrictions }),
-  }
+  const access = { api, restrictions, acceptRestrictions }
 
   function refreshCurrent(): Promise<void> {
     if (page === 'accounts') setAccountRevision(current => ({ ...current, list: current.list + 1 }))
     if (page === 'account') setAccountRevision(current => ({ ...current, detail: current.detail + 1 }))
     if (page === 'node') setNodeRevision(current => current + 1)
-    if (page === 'reports') setReportRevision(current => ({ ...current, list: current.list + 1 }))
-    if (page === 'report') setReportRevision(current => ({ ...current, detail: current.detail + 1 }))
     return refresh()
   }
 
@@ -102,10 +104,8 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     view = <Community resource={communityResource} />
   } else if (accounts) {
     view = <Accounts {...access} snapshot={snapshot} revision={accountRevision} refresh={refresh} selectedId={page === 'account' ? id ?? '' : undefined} />
-  } else if (page === 'share-access') {
-    view = <LookupShare {...access} />
-  } else if (reports) {
-    view = <Reports {...access} revision={reportRevision} selectedId={page === 'report' ? id : undefined} />
+  } else if (showingRestrictions) {
+    view = <RestrictionsView {...access} />
   } else {
     view = <Nodes page={snapshot.node_page} directory={directory} loading={refreshing} loadMore={loadMoreNodes} />
   }
@@ -114,9 +114,9 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     : <WorkspaceRefreshAction busy={refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
-      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !reports && !policy && !accounts },
+      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !showingRestrictions && !policy && !accounts },
       { href: '#accounts', label: t.accounts, icon: 'user', current: accounts },
-      { href: '#reports', label: t.reports, icon: 'report', current: reports },
+      { href: '#restrictions', label: t.restrictions, icon: 'shield', current: showingRestrictions },
       { href: '#policy', label: t.policy, icon: 'policy', current: policy },
       { href: '#community', label: t.community, icon: 'globe', current: community },
     ]} action={refreshAction} />

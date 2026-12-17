@@ -40,13 +40,6 @@ pub trait Store {
         after: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<(String, String)>>;
-    /// # Errors
-    /// Propagates storage read or report decoding failures.
-    fn reports_after(
-        &self,
-        after: Option<crate::ReportPosition>,
-        limit: usize,
-    ) -> Result<Vec<crate::Report>>;
 }
 pub trait Environment {
     fn now(&self) -> u64;

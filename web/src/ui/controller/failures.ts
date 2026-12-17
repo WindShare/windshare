@@ -11,7 +11,7 @@ import {
   isQuotaExceededError,
   sourceChangedScope,
 } from '../../transfer/fault'
-import type { ReceiverFailure } from '../model'
+import type { ReceiverFailure, ShareJoinFailure } from '../model'
 
 export type ChooseArtifactIntent = 'default' | 'redownload'
 
@@ -101,7 +101,7 @@ export function outcomeFailure(
   }
 }
 
-export function joinFailure(error: unknown, detail: string): ReceiverFailure {
+export function joinFailure(error: unknown, detail: string): ShareJoinFailure {
   if (isRelayAccessDenied(error)) return Object.freeze({ kind: 'relayAccessDenied', detail })
   if (error instanceof InitialDescriptorAuthenticationError) return Object.freeze({ kind: 'invalidLink', detail })
   if (catalogCapacityReason(error) === 'browser-catalog-limit') {
