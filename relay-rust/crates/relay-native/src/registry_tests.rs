@@ -203,7 +203,8 @@ async fn rebuild_waits_for_writer_destruction_and_fences_old_callbacks() {
 
     // Deliberately reuse the numeric reference: mailbox ownership must fence the
     // old callback independently of the production connection-ID allocator.
-    let (port, mut writer, _) = connection::channel(connection, crate::node::Runtime::default());
+    let (port, mut writer, _) =
+        connection::test_channel(connection, crate::node::Runtime::default());
     next.tx
         .send(Event::Connected(connection, Box::new(port)))
         .await
@@ -522,13 +523,11 @@ async fn connect_share(
         );
         admission.set_bearer(bearer);
     }
-    let (port, writer, _) = connection::channel(reference(conn_id), registry.node.clone());
+    let (port, writer, _) =
+        connection::channel(reference(conn_id), admission, registry.node.clone());
     handle
         .tx
-        .send(Event::Connected(
-            reference(conn_id),
-            Box::new(port.with_admission(&admission)),
-        ))
+        .send(Event::Connected(reference(conn_id), Box::new(port)))
         .await
         .unwrap();
     (handle, writer)

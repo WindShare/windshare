@@ -16,7 +16,7 @@ async fn published() -> Harness {
 
 async fn join(host: &Harness, id: u64) -> (Writer, RelaySessionId) {
     let (port, mut receiver, _) =
-        crate::connection::channel(connection(id), crate::node::Runtime::default());
+        crate::connection::test_channel(connection(id), crate::node::Runtime::default());
     host.tx
         .send(Event::Connected(connection(id), Box::new(port)))
         .await
@@ -116,7 +116,7 @@ async fn unrelated_ingress_is_isolated_and_wire_settlement_reclaims_shared_sende
     let (receiver, session) = joined(&mut host, 3).await;
     let frame = opaque(session);
     let (intruder, mut refused, _) =
-        crate::connection::channel(connection(4), crate::node::Runtime::default());
+        crate::connection::test_channel(connection(4), crate::node::Runtime::default());
     host.tx
         .send(Event::Connected(connection(4), Box::new(intruder)))
         .await
@@ -167,7 +167,7 @@ async fn receiver_loss_discards_late_data_and_admission_without_closing_shared_c
     let mut host = published().await;
     let (receiver, retired) = joined(&mut host, 3).await;
     let (port, mut healthy, _) =
-        crate::connection::channel(connection(4), crate::node::Runtime::default());
+        crate::connection::test_channel(connection(4), crate::node::Runtime::default());
     host.tx
         .send(Event::Connected(connection(4), Box::new(port)))
         .await
@@ -538,6 +538,7 @@ impl SignedShare {
 }
 
 struct DefaultCapacityShare {
+    share: windshare_relay_core::identifiers::ShareId,
     tx: mpsc::Sender<Event>,
     sender: Writer,
     now: Arc<AtomicU64>,
@@ -588,8 +589,11 @@ impl DefaultCapacityShare {
         )));
         let task = generation.supervise(task);
 
-        let (sender_port, mut sender, _) =
-            crate::connection::channel(connection(1), Runtime::default());
+        let (sender_port, mut sender, _) = crate::connection::test_channel_for(
+            connection(1),
+            signed.identity.share,
+            Runtime::default(),
+        );
         tx.send(Event::Connected(connection(1), Box::new(sender_port)))
             .await
             .unwrap();
@@ -619,6 +623,7 @@ impl DefaultCapacityShare {
         assert_eq!(&read(&mut sender).await[..4], b"WS2K");
 
         Self {
+            share: signed.identity.share,
             tx,
             sender,
             now,
@@ -631,7 +636,7 @@ impl DefaultCapacityShare {
 
     async fn join(&self, id: u64) -> (Writer, RelaySessionId) {
         let (port, mut receiver, _) =
-            crate::connection::channel(connection(id), Runtime::default());
+            crate::connection::test_channel_for(connection(id), self.share, Runtime::default());
         self.tx
             .send(Event::Connected(connection(id), Box::new(port)))
             .await
@@ -841,8 +846,11 @@ async fn owner_control_backpressure_defers_newcomer_join_without_disconnecting_s
     // The next newcomer must be deferred with retryable Admission backpressure
     // instead of overflowing the shared sender's mandatory control queue.
     let deferred_id = 1_000;
-    let (port, mut deferred, _) =
-        crate::connection::channel(connection(deferred_id), Runtime::default());
+    let (port, mut deferred, _) = crate::connection::test_channel_for(
+        connection(deferred_id),
+        share.share,
+        Runtime::default(),
+    );
     share
         .tx
         .send(Event::Connected(connection(deferred_id), Box::new(port)))

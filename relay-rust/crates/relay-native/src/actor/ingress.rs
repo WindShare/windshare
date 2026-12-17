@@ -1,27 +1,49 @@
 use super::{Actor, Environment, Event, Persistence};
-use crate::connection::Outbox;
+use crate::connection::{Outbox, Refusal};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use windshare_relay_core::{
+    identifiers::ShareId,
     ingress::{Control, FrameKind},
     lifecycle::ConnectionRef,
     sessions::OpaqueHeader,
     share::{Error, Input, Output, RelayStep, RoleDecision, RoleGate, RoleRequest},
 };
 
-struct HostRoleGate<'a> {
-    ports: &'a BTreeMap<ConnectionRef, Outbox>,
+pub(super) struct HostRoleGate<'a> {
+    pub(super) share: ShareId,
+    pub(super) ports: &'a BTreeMap<ConnectionRef, Outbox>,
 }
 
 impl RoleGate for HostRoleGate<'_> {
     fn admit(&mut self, connection: ConnectionRef, request: RoleRequest<'_>) -> RoleDecision {
-        let Some(admission) = self.ports.get(&connection).and_then(Outbox::admission) else {
-            return RoleDecision::Allow;
+        let Some(outbox) = self.ports.get(&connection) else {
+            // Event::Control checks port membership before entering the kernel;
+            // fail closed so a missing port can never silently bypass host limits.
+            tracing::error!(
+                event = "connection_role_port_missing",
+                share = ?self.share,
+                ?connection,
+                role = ?request.role(),
+            );
+            return RoleDecision::Refuse(crate::config::ADMISSION_RETRY);
         };
-        if admission.promote_role(request).is_ok() {
-            RoleDecision::Allow
-        } else {
-            RoleDecision::Refuse(crate::config::ADMISSION_RETRY)
+        match outbox.admission().promote_role(request) {
+            Ok(()) => RoleDecision::Allow,
+            Err(Refusal::ShareMismatch) => {
+                // Event::Connected binds admission.share to Actor.identity.share and
+                // relay-core validates registration.share_id before RoleGate; reaching
+                // this branch means a core invariant broke.
+                tracing::error!(
+                    event = "connection_role_invariant_failed",
+                    share = ?self.share,
+                    ?connection,
+                    role = ?request.role(),
+                    reason = %Refusal::ShareMismatch,
+                );
+                RoleDecision::Refuse(crate::config::ADMISSION_RETRY)
+            }
+            Err(_) => RoleDecision::Refuse(crate::config::ADMISSION_RETRY),
         }
     }
 }
@@ -32,6 +54,20 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         let now = self.environment.now();
         let step = match event {
             Event::Connected(connection, mut writer) => {
+                let admission_share = writer.admission().share();
+                if admission_share != self.identity.share {
+                    // Reject misbound sockets at the actor boundary across every role
+                    // (sender, receiver, STOP) without sending ErrorAdmission or inflating
+                    // admission_refusals; dropping `writer` aborts only this socket.
+                    tracing::error!(
+                        event = "connection_share_mismatch",
+                        share = ?self.identity.share,
+                        admission_share = ?admission_share,
+                        ?connection,
+                        source = %writer.source(),
+                    );
+                    return Ok(());
+                }
                 writer.set_wake(std::sync::Arc::clone(&self.scheduling));
                 self.ports.insert(connection, *writer);
                 let step = self.relay.handle(Input::Connected(connection), now);
@@ -60,9 +96,14 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                         input
                     }
                 };
-                let mut step =
-                    self.relay
-                        .handle_with(input, now, &mut HostRoleGate { ports: &self.ports });
+                let mut step = self.relay.handle_with(
+                    input,
+                    now,
+                    &mut HostRoleGate {
+                        share: self.identity.share,
+                        ports: &self.ports,
+                    },
+                );
                 let refusal_close = (step.refusal == Some(Error::Capacity)).then_some(connection);
                 self.disconnect_refused(connection, &mut step);
                 return self.outputs_with_close(step, refusal_close);

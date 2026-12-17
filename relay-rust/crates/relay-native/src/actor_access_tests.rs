@@ -70,13 +70,10 @@ async fn with_sender(
         );
         admission.set_bearer(bearer);
     }
-    let (port, writer, _) = connection::channel(reference(1), node.clone());
-    tx.send(Event::Connected(
-        reference(1),
-        Box::new(port.with_admission(&admission)),
-    ))
-    .await
-    .unwrap();
+    let (port, writer, _) = connection::channel(reference(1), admission, node.clone());
+    tx.send(Event::Connected(reference(1), Box::new(port)))
+        .await
+        .unwrap();
     let mut sender = Sender { tx, writer };
     sender.send(fixture.bytes("registerInitB64")).await;
     exercise(&mut sender).await;
@@ -366,12 +363,9 @@ impl AccessHarness {
             );
             admission.set_bearer(bearer);
         }
-        let (port, writer, _) = connection::channel(reference(id), self.node.clone());
+        let (port, writer, _) = connection::channel(reference(id), admission, self.node.clone());
         self.tx
-            .send(Event::Connected(
-                reference(id),
-                Box::new(port.with_admission(&admission)),
-            ))
+            .send(Event::Connected(reference(id), Box::new(port)))
             .await
             .unwrap();
         writer

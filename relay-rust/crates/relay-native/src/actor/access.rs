@@ -175,7 +175,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                     event = "registration_authorized",
                     share = ?self.identity.share,
                     attempt = ?connection,
-                    source = ?port.source(),
+                    source = %port.source(),
                     ?decision,
                     ?class,
                     ?allowance,
@@ -187,7 +187,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                     event = "registration_authorized",
                     share = ?self.identity.share,
                     attempt = ?connection,
-                    source = ?port.source(),
+                    source = %port.source(),
                     decision = ?refusal.decision,
                     reason = refusal.reason.as_str(),
                 );

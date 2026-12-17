@@ -413,6 +413,15 @@ impl Admission {
     pub(crate) fn share_attribution(&self) -> Arc<OnceLock<windshare_relay_access::Attribution>> {
         Arc::clone(&self.share_attribution)
     }
+    pub(crate) fn retain_share_attribution(
+        &self,
+        attribution: windshare_relay_access::Attribution,
+    ) {
+        let _ = self.share_attribution.set(attribution);
+    }
+    pub const fn share(&self) -> ShareId {
+        self.share
+    }
     pub const fn source(&self) -> IpAddr {
         self.source
     }

@@ -55,12 +55,10 @@ impl RoleHarness {
         let lease = capacity
             .accept(SOURCE, share, reference(id), now, priority)
             .unwrap();
-        let (port, writer, closure) = connection::channel(reference(id), self.node.clone());
+        let (port, writer, closure) =
+            connection::channel(reference(id), Arc::clone(&lease), self.node.clone());
         self.tx
-            .send(Event::Connected(
-                reference(id),
-                Box::new(port.with_admission(&lease)),
-            ))
+            .send(Event::Connected(reference(id), Box::new(port)))
             .await
             .unwrap();
         (lease, writer, closure)
@@ -331,4 +329,154 @@ async fn join_session_install_refusal_uses_fast_refusal_close() {
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn misbound_connection_share_aborts_at_ingress_without_admission_refusal() {
+    use crate::test_support::capture_events_async;
+
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let wrong_share = ShareId::new([0x7f; 12]).unwrap();
+    assert_ne!(wrong_share, share);
+    let at = fixture.now(false);
+    let capacity = Capacity::new(
+        ConnectionLimits {
+            senders: 2,
+            receivers: 2,
+            controls: 4,
+            senders_per_source: 2,
+            receivers_per_source: 2,
+            controls_per_source: 4,
+        },
+        crate::config::CONNECTION_ATTEMPTS,
+        at,
+    )
+    .unwrap();
+
+    let events = capture_events_async(async {
+        with_role_actor(
+            Runtime::default(),
+            &fixture,
+            at,
+            vec![fixture.seed(false)],
+            async |harness| {
+                let (sender, mut sender_writer, _) = harness
+                    .connect(&capacity, 1, share, AdmissionPriority::Authenticated, at)
+                    .await;
+                harness.send(1, fixture.bytes("registerInitB64")).await;
+                let _challenge = read(&mut sender_writer).await;
+                harness.send(1, fixture.bytes("registerProofB64")).await;
+                harness.send(1, fixture.bytes("descriptorUploadB64")).await;
+                let _registered = read(&mut sender_writer).await;
+
+                for (id, frame) in [
+                    (20, fixture.bytes("registerInitB64")),
+                    (21, fixture.bytes("joinB64")),
+                    (22, fixture.bytes("stopInitB64")),
+                ] {
+                    let (misbound, mut writer, closure) = harness
+                        .connect(
+                            &capacity,
+                            id,
+                            wrong_share,
+                            AdmissionPriority::Authenticated,
+                            at,
+                        )
+                        .await;
+                    harness.send(id, frame).await;
+                    assert_closed(&mut writer).await;
+                    assert_eq!(*closure.borrow(), Closure::Abort);
+                    drop(misbound);
+                }
+
+                assert_eq!(harness.node.snapshot().admission_refusals, 0);
+                let cap_snap = capacity.snapshot();
+                assert_eq!(cap_snap.controls.in_use, 0);
+                assert_eq!(
+                    (
+                        cap_snap.senders.refusals,
+                        cap_snap.receivers.refusals,
+                        cap_snap.controls.refusals
+                    ),
+                    (0, 0, 0)
+                );
+
+                // The existing share actor and healthy sender remain unaffected.
+                let (receiver, mut receiver_writer, _) = harness
+                    .connect(&capacity, 2, share, AdmissionPriority::Authenticated, at)
+                    .await;
+                harness.send(2, fixture.bytes("joinB64")).await;
+                assert_eq!(&read(&mut receiver_writer).await[..4], b"WS2D");
+                drop((receiver, sender));
+            },
+        )
+        .await;
+    })
+    .await;
+
+    let mismatch_events = events
+        .iter()
+        .filter(|entry| entry["fields"]["event"] == "connection_share_mismatch")
+        .count();
+    assert_eq!(mismatch_events, 3);
+}
+
+#[test]
+fn host_role_gate_fails_closed_on_missing_port_and_share_mismatch() {
+    use super::super::ingress::HostRoleGate;
+    use crate::test_support::capture_events;
+    use std::collections::BTreeMap;
+    use windshare_relay_core::share::{RoleDecision, RoleGate};
+
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let wrong_share = ShareId::new([0x7f; 12]).unwrap();
+    let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
+
+    let mut ports = BTreeMap::new();
+    let mut gate = HostRoleGate {
+        share,
+        ports: &ports,
+    };
+    let mut decision = RoleDecision::Allow;
+    let missing_events = capture_events(|| {
+        decision = gate.admit(reference(99), RoleRequest::Receiver);
+    });
+    assert_eq!(
+        decision,
+        RoleDecision::Refuse(crate::config::ADMISSION_RETRY)
+    );
+    assert!(
+        missing_events
+            .iter()
+            .any(|entry| entry["fields"]["event"] == "connection_role_port_missing")
+    );
+
+    let (misbound_port, _writer, _closure) =
+        connection::test_channel_for(reference(100), wrong_share, Runtime::default());
+    ports.insert(reference(100), misbound_port);
+    let mut gate = HostRoleGate {
+        share,
+        ports: &ports,
+    };
+    let mut mismatch_decision = RoleDecision::Allow;
+    let mismatch_events = capture_events(|| {
+        mismatch_decision = gate.admit(
+            reference(100),
+            RoleRequest::Sender {
+                mode: RegistrationMode::Fresh,
+                registration: init.registration(),
+            },
+        );
+    });
+    assert_eq!(
+        mismatch_decision,
+        RoleDecision::Refuse(crate::config::ADMISSION_RETRY)
+    );
+    assert!(
+        mismatch_events
+            .iter()
+            .any(|entry| entry["fields"]["event"] == "connection_role_invariant_failed")
+    );
 }
