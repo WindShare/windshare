@@ -59,13 +59,44 @@ pub struct Capacity {
 
 struct State {
     public: Usage,
-    refusals: Usage,
-    attempt_rate_refusals: u64,
-    public_refusals: u64,
+    refusals: RefusalCounts,
     senders: Senders,
     total: Usage,
     sources: BTreeMap<IpAddr, Usage>,
     attempts: AttemptLimiter,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RefusalCounts {
+    senders: u64,
+    receivers: u64,
+    controls: u64,
+    attempt_rate: u64,
+    public: u64,
+}
+
+impl RefusalCounts {
+    const fn record(&mut self, reason: Refusal) {
+        match reason {
+            Refusal::Global(Pool::Sender) | Refusal::Source(Pool::Sender) => self.senders += 1,
+            Refusal::Global(Pool::Receiver) | Refusal::Source(Pool::Receiver) => {
+                self.receivers += 1;
+            }
+            Refusal::Global(Pool::Control) | Refusal::Source(Pool::Control) => self.controls += 1,
+            Refusal::AttemptRate => self.attempt_rate += 1,
+            Refusal::PublicCeiling => self.public += 1,
+            // ShareMismatch is a defensive wiring invariant failure, not a capacity refusal.
+            Refusal::ShareMismatch => {}
+        }
+    }
+
+    const fn for_pool(self, pool: Pool) -> u64 {
+        match pool {
+            Pool::Control => self.controls,
+            Pool::Sender => self.senders,
+            Pool::Receiver => self.receivers,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,9 +150,7 @@ impl Capacity {
             access: OnceLock::new(),
             state: Mutex::new(State {
                 public: Usage::default(),
-                refusals: Usage::default(),
-                attempt_rate_refusals: 0,
-                public_refusals: 0,
+                refusals: RefusalCounts::default(),
                 senders: Senders::default(),
                 total: Usage::default(),
                 sources: BTreeMap::new(),
@@ -149,7 +178,7 @@ impl Capacity {
                 authenticated_limit: admission_limit(limit, AdmissionPriority::Authenticated)
                     as u64,
                 anonymous_limit: admission_limit(limit, AdmissionPriority::Anonymous) as u64,
-                refusals: state.refusals[pool] as u64,
+                refusals: state.refusals.for_pool(pool),
             }
         };
         let public = (public_limit < usize::MAX).then(|| PublicConnectionLoad {
@@ -157,13 +186,13 @@ impl Capacity {
             receivers: state.public.receivers as u64,
             limit: public_limit as u64,
             sender_limit: public_sender_limit(public_limit) as u64,
-            refusals: state.public_refusals,
+            refusals: state.refusals.public,
         });
         ConnectionLoad {
             senders: load(Pool::Sender),
             receivers: load(Pool::Receiver),
             controls: load(Pool::Control),
-            attempt_rate_refusals: state.attempt_rate_refusals,
+            attempt_rate_refusals: state.refusals.attempt_rate,
             public,
         }
     }
@@ -180,11 +209,8 @@ impl Capacity {
         let mut state = self.state.lock().expect("admission lock");
         state
             .accept(self.limits, source, now, priority)
-            .inspect_err(|reason| {
-                match reason {
-                    Refusal::AttemptRate => state.attempt_rate_refusals += 1,
-                    _ => state.refusals.controls += 1,
-                }
+            .inspect_err(|&reason| {
+                state.refusals.record(reason);
                 tracing::debug!(
                     event = "connection_admission_refused",
                     ?connection,
@@ -420,11 +446,8 @@ impl Admission {
         };
         let public_limit = self.capacity.public_limit();
         let mut state = self.capacity.state.lock().expect("admission lock");
-        *slot = state.promote(self, request, public_limit).inspect_err(|reason| {
-            match reason {
-                Refusal::PublicCeiling => state.public_refusals += 1,
-                _ => state.refusals[pool] += 1,
-            }
+        *slot = state.promote(self, request, public_limit).inspect_err(|&reason| {
+            state.refusals.record(reason);
             tracing::debug!(event = "connection_admission_refused", connection = ?self.connection,
                 share = ?self.share, source = %self.source, priority = ?self.priority, ?pool, %reason);
         })?;

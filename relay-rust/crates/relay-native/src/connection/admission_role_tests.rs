@@ -599,3 +599,34 @@ fn metrics_observe_listener_lifetime_and_priority_reserves() {
     drop(cap);
     assert!(metrics.snapshot().connections.is_none());
 }
+
+#[test]
+fn refusal_counts_classify_every_refusal_variant_independently() {
+    let mut counts = RefusalCounts::default();
+    for reason in [
+        Refusal::Global(Pool::Sender),
+        Refusal::Source(Pool::Sender),
+        Refusal::Global(Pool::Receiver),
+        Refusal::Source(Pool::Receiver),
+        Refusal::Global(Pool::Control),
+        Refusal::Source(Pool::Control),
+        Refusal::AttemptRate,
+        Refusal::PublicCeiling,
+        Refusal::ShareMismatch,
+    ] {
+        counts.record(reason);
+    }
+    assert_eq!(
+        counts,
+        RefusalCounts {
+            senders: 2,
+            receivers: 2,
+            controls: 2,
+            attempt_rate: 1,
+            public: 1,
+        }
+    );
+    assert_eq!(counts.for_pool(Pool::Sender), 2);
+    assert_eq!(counts.for_pool(Pool::Receiver), 2);
+    assert_eq!(counts.for_pool(Pool::Control), 2);
+}
