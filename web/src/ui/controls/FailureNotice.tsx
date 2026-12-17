@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { PublicShareId } from '../connection/PublicShareId'
 import { receiverCopy } from '../locales/receiver'
 import { usePreferences } from '../preferences/use-preferences'
 import type { ReceiverFailure } from '../model'
@@ -11,6 +12,16 @@ export function FailureNotice({ failure, context, children }: {
 }) {
   const { language } = usePreferences()
   const t = receiverCopy[language].failures
+  if (typeof failure !== 'string' && failure.kind === 'share-switch-failed') {
+    const { cause, attemptedShareId } = failure
+    return <div><p>{t.switchFailed}</p><details>
+      <summary>{t.technical}</summary>
+      <p>{t[cause.kind]}</p>{cause.detail}
+      {attemptedShareId && <div className="failure-share-id">
+        {t.attemptedShareId}<PublicShareId key={attemptedShareId} id={attemptedShareId} />
+      </div>}
+    </details></div>
+  }
   if (typeof failure !== 'string' && failure.kind === 'blocked') return <p>{receiverCopy[language].admission[failure.reason]}</p>
   if (typeof failure !== 'string' && failure.kind === 'save-unavailable') {
     const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, receiverCopy[language].saving)

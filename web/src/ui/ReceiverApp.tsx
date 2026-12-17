@@ -80,24 +80,22 @@ export function ReceiverApp({
 }) {
   const scopeSource = controller.presentation.shareScope
   const stageSource = controller.presentation.viewStage
-  const { kind, visitId } = useSyncExternalStore(scopeSource.subscribe, scopeSource.getSnapshot, scopeSource.getSnapshot)
+  const { kind, visitId, joinSessionId } = useSyncExternalStore(scopeSource.subscribe, scopeSource.getSnapshot, scopeSource.getSnapshot)
   const viewStage = useSyncExternalStore(stageSource.subscribe, stageSource.getSnapshot, stageSource.getSnapshot)
-  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [detailsSession, setDetailsSession] = useState<number | null>(null)
   const detailsInvoker = useRef<HTMLButtonElement>(null)
   const canShowDetails = viewStage === 'joining' || viewStage === 'workspace'
-  // Dismiss the connection details sheet immediately when leaving active connection stages
-  // (e.g. joining -> join-failed) so no stale sheet lingers or ghost-reopens on a later link.
-  if (detailsOpen && !canShowDetails) {
-    setDetailsOpen(false)
-  }
+  // A sheet opened for a pending link must never offer the restored share's ID for copying.
+  const detailsOpen = canShowDetails && detailsSession === joinSessionId
+  if (detailsSession !== null && !detailsOpen) setDetailsSession(null)
   const openDetails = (element: HTMLButtonElement) => {
     detailsInvoker.current = element
     controller.recordExperienceIntent('open-connection-details')
-    setDetailsOpen(true)
+    setDetailsSession(joinSessionId)
   }
   const closeDetails = () => {
     controller.recordExperienceIntent('close-details')
-    setDetailsOpen(false)
+    setDetailsSession(null)
   }
   // Scope dismissals to each monotonic share visit so A -> B -> A resets immediately with zero effect flash.
   const [dismissedState, setDismissedState] = useState<Readonly<{
@@ -138,7 +136,7 @@ export function ReceiverApp({
       />
       <ReceiverBrowsing controller={controller} />
     </>}
-    {canShowDetails && detailsOpen && <ReceiverConnectionDetailsSheet
+    {detailsOpen && <ReceiverConnectionDetailsSheet
       controller={controller}
       returnFocus={detailsInvoker}
       onClose={closeDetails}

@@ -228,15 +228,16 @@ describe('ReceiverController replacement join lifecycle', () => {
     let joinCStarted!: () => void
     const enteredC = new Promise<void>(resolve => { joinCStarted = resolve })
     const gateway = {
-      join: async (input: string) => {
+      join: vi.fn<BrowserReceiverGateway['join']>(async (input, _pageUrl, _signal, options) => {
         if (input === linkA) return shareA.share
+        options?.onState?.({ publicShareId: shareId(input), join: { kind: 'connecting', mode: 'initial' } })
         if (input === linkB) return await pendingB.promise
         if (input === linkC) {
           joinCStarted()
           return await pendingC.promise
         }
         throw new Error('unexpected link')
-      },
+      }),
     } as unknown as BrowserReceiverGateway
 
     const controller = new ReceiverController(gateway, { windowPort })
@@ -251,6 +252,8 @@ describe('ReceiverController replacement join lifecycle', () => {
     await waitForController(controller, s => s.draft.mode === 'selection' && s.output.offers?.kind === 'ready')
 
     const inspectCountBeforeReplace = shareA.inspectCalls
+    const revisions: ReturnType<typeof controller.getSnapshot>[] = []
+    const unsubscribe = controller.subscribe(() => revisions.push(controller.getSnapshot()))
 
     // Start replacement join B: browsing fields and paging must clear so InitialJoinLoading is visible.
     controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
@@ -291,7 +294,22 @@ describe('ReceiverController replacement join lifecycle', () => {
     expect(restored.omittedCount).toBe(2n)
     expect(restored.draft.mode).toBe('selection')
     expect(restored.selectedVisibleFiles).toBe(1)
-    expect(restored.error).toEqual({ kind: 'relayAccessDenied', detail: expect.any(String) })
+    unsubscribe()
+    expect(restored.publicShareId).toBe(shareA.share.publicShareId)
+    expect(restored.error).toEqual({
+      kind: 'share-switch-failed', attemptedShareId: shareId(linkC),
+      cause: { kind: 'relayAccessDenied', detail: expect.any(String) },
+    })
+    for (const revision of revisions) {
+      if (revision.joinSessionId === restored.joinSessionId) {
+        expect(revision.share).toBe(restored.share)
+        expect(revision.error).toBe(restored.error)
+        expect(revision.startAdmission.allowed).toBe(true)
+      } else {
+        expect(revision.share).toBeNull()
+        expect(revision.startAdmission.allowed).toBe(false)
+      }
+    }
     expect(restored.startAdmission.allowed).toBe(true)
     expect(controller.presentation.task.getSnapshot().hasContent).toBe(true)
     expect(controller.downloadFile(shareA.nestedFile.idText)).toEqual({ kind: 'started' })
@@ -324,7 +342,9 @@ describe('ReceiverController replacement join lifecycle', () => {
       s => s.phase === 'browsing' && s.error !== null && s.preview.state === 'image' && s.output.offers?.kind === 'ready',
     )
     expect(restored.share?.kind).toBe('photo')
-    expect(restored.error).toEqual({ kind: 'open', detail: 'sender offline' })
+    expect(restored.error).toEqual({
+      kind: 'share-switch-failed', attemptedShareId: null, cause: { kind: 'open', detail: 'sender offline' },
+    })
     expect(photoShare.previewSpy).toHaveBeenCalledTimes(2)
 
     await controller.dispose()

@@ -90,7 +90,7 @@ export function projectReceiverTraceEvent(event: ReceiverTraceEvent): TraceEntry
         },
       }
     case 'join_transition':
-      return { event: 'join_transition', payload: { transition: event.transition } }
+      return { event: 'join_transition', payload: { transition: event.transition, join_session_id: String(event.joinSessionId) } }
   }
 }
 

@@ -68,6 +68,7 @@ export class ReceiverController {
   readonly #operationTransitions: ReceiveOperationTransitions
   readonly #draftScope = new SelectionDraftScope()
   #snapshot: ReceiverSnapshot
+  #transitionBase: ReceiverSnapshot | undefined
   #joined: JoinedBrowserShare | undefined
   #disposed = false
 
@@ -88,7 +89,10 @@ export class ReceiverController {
       onActionError: error => this.#publishActionError(error),
     })
     this.#browse = new BrowserNavigationCoordinator({
-      onPageCommitted: page => this.#pageCommitted(page),
+      commitPage: page => this.#commitShareTransition(() => {
+        this.#pageCommitted(page)
+        this.#browse.publishPage(page)
+      }),
       currentJoinedShare: () => this.#joined,
       isDisposed: () => this.#disposed,
       snapshot: () => this.#snapshot,
@@ -155,9 +159,8 @@ export class ReceiverController {
       setJoinedShare: joined => { this.#joined = joined },
       isDisposed: () => this.#disposed,
       snapshot: () => this.#snapshot,
-      setSnapshot: snapshot => { this.#snapshot = snapshot },
+      transition: change => this.#commitShareTransition(change),
       publish: snapshot => this.#publish(snapshot),
-      publicError: error => this.#publicError(error),
       recordIntent: action => this.recordExperienceIntent(action),
       requestReconnect: () => this.requestReconnect(),
       beginSelectionProjection: joined => this.#beginSelectionProjection(joined),
@@ -172,7 +175,7 @@ export class ReceiverController {
     return () => this.#listeners.delete(listener)
   }
 
-  readonly getSnapshot = (): ReceiverSnapshot => this.#snapshot
+  readonly getSnapshot = (): ReceiverSnapshot => this.#transitionBase ?? this.#snapshot
 
   readonly getOwnershipSnapshot = () => Object.freeze({
     currentPageEntries: this.#browse.entryCount,
@@ -209,11 +212,11 @@ export class ReceiverController {
   }
 
   cancelJoin(): void {
-    this.#joins.cancel()
+    this.#commitShareTransition(() => this.#joins.cancel())
   }
 
   dismissJoinFailure(): void {
-    this.#joins.dismissFailure()
+    this.#commitShareTransition(() => this.#joins.dismissFailure())
   }
 
   recordExperienceIntent(action: string): void {
@@ -576,11 +579,34 @@ export class ReceiverController {
     })
   }
 
+  // Connection replay, offer planning and preview teardown can all notify synchronously.
+  // Readers keep the previous revision until the entire share transition is staged.
+  #commitShareTransition<T>(change: () => T): T {
+    if (this.#transitionBase) return change()
+    const base = this.#snapshot
+    this.#transitionBase = base
+    let result: T
+    try {
+      result = change()
+    } catch (error) {
+      this.#snapshot = base
+      throw error
+    } finally {
+      this.#transitionBase = undefined
+    }
+    if (this.#snapshot !== base) this.#publish(this.#snapshot)
+    return result
+  }
+
   #publish(snapshot: ReceiverSnapshot): void {
+    if (this.#transitionBase) {
+      this.#snapshot = Object.freeze(snapshot)
+      return
+    }
     const localChoiceId = this.#singlePhotoLocalChoiceId(snapshot)
     const startAdmission = resolveStartAdmission(
       this.#snapshot.startAdmission,
-      this.#receive.startBlockedReason(),
+      this.#receive.startBlockedReason() ?? (snapshot.share === null ? 'connectFirst' : null),
       this.#receive.canReleaseCurrent,
       localChoiceId,
       localChoiceId === null ? null : this.#receive.localStartBlockedReason(),

@@ -62,6 +62,7 @@ function shareScope(snapshot: ReceiverSnapshot, visitId: number) {
   return Object.freeze({
     kind: snapshot.share?.kind ?? ('pending' as const),
     shareInstance: snapshot.share?.shareInstance ?? null,
+    joinSessionId: snapshot.joinSessionId,
     visitId,
   })
 }
