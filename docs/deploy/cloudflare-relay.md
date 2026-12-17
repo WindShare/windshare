@@ -19,7 +19,7 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    and **Account / Cloudflare Calls / Edit** (omit Calls Edit only when disabling managed
    TURN with `CLOUDFLARE_TURN_ENABLED=false` or deploying `frontend` mode).
    Custom domains also need **Zone / Workers Routes / Edit** and **Zone / Zone / Read**.
-   See the [token setup guide (中文)](cloudflare-api-token.zh-CN.md).
+   See the [token setup guide](cloudflare-api-token.md).
 2. In the fork's **Settings → Secrets and variables → Actions**, set:
 
    | Kind | Name | Value |

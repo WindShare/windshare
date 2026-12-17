@@ -63,7 +63,7 @@ See [docs/cli.md](docs/cli.md) for relay configuration, `--split-key`, selective
 > [!IMPORTANT]
 > **Official server availability is not guaranteed.** WindShare is an open-source project maintained by the author out of passion — it is not realistic to subsidize the official servers forever. If maintenance becomes unsustainable or the author faces life changes such as unemployment, the official servers may go offline or become unreachable. Deploying your own free Cloudflare Workers instance is a safer, more reliable, and better long-term choice.
 
-- **Cloudflare Workers** — Fork the repo, configure your Cloudflare secrets in GitHub Actions, and deploy a private relay, web receiver, admin console, and optional managed TURN on Cloudflare's free tier — no server or local build required. See [Cloudflare deployment](docs/deploy/cloudflare-relay.md) and the [API token guide (中文)](docs/deploy/cloudflare-api-token.zh-CN.md).
+- **Cloudflare Workers** — Fork the repo, configure your Cloudflare secrets in GitHub Actions, and deploy a private relay, web receiver, admin console, and optional managed TURN on Cloudflare's free tier — no server or local build required. See [Cloudflare deployment](docs/deploy/cloudflare-relay.md) and the [API token guide](docs/deploy/cloudflare-api-token.md).
 - **Linux server** — Run the native `wsrelay` node via Docker Compose (with Caddy HTTPS and STUN) or as a standalone binary from [GitHub Releases](https://github.com/WindShare/windshare/releases). See [wsrelay deployment](scripts/deploy/wsrelay/README.md) and [native relay operation](relay-rust/crates/relay-native/README.md).
 
 ## Repository Layout

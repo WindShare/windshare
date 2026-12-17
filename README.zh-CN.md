@@ -68,7 +68,7 @@ wind get "<link>" -o ./downloads
 > [!IMPORTANT]
 > **官方服务器不保证长期可用。** WindShare 由作者利用业余时间维护。若运营成本或个人情况发生变化，官方服务可能中断或停止。长期使用建议自行部署。
 
-- **Cloudflare Workers**。Fork 本仓库，在 GitHub Actions 中配置部署凭据，即可部署私有中继、网页接收端和管理控制台，还可启用托管 TURN。无需自备服务器或在本地构建。详见 [Cloudflare 部署指南](docs/deploy/cloudflare-relay.md)和[中文 API 令牌配置指南](docs/deploy/cloudflare-api-token.zh-CN.md)。
+- **Cloudflare Workers**。Fork 本仓库，在 GitHub Actions 中配置部署凭据，即可部署私有中继、网页接收端和管理控制台，还可启用托管 TURN。无需自备服务器或在本地构建。详见 [Cloudflare 部署指南](docs/deploy/cloudflare-relay.md)和 [API 令牌配置指南](docs/deploy/cloudflare-api-token.md)。
 - **Linux 服务器**。通过 Docker Compose 部署 `wsrelay`、Caddy 和 STUN，或从 [GitHub Releases](https://github.com/WindShare/windshare/releases) 下载独立可执行文件。详见 [wsrelay 部署指南](scripts/deploy/wsrelay/README.md)和[原生中继运维指南](relay-rust/crates/relay-native/README.md)。
 
 ## 仓库结构
