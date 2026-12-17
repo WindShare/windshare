@@ -5,7 +5,11 @@ use crate::{
     test_support::{Fixture, connection},
 };
 use std::net::{IpAddr, Ipv4Addr};
-use windshare_relay_core::clock::UnixMillis;
+use windshare_relay_core::{
+    clock::UnixMillis,
+    registration::{RegisterInit, RegistrationMode},
+    share::RoleRequest,
+};
 
 const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -25,10 +29,14 @@ impl Drop for DestructionProbe {
             crate::connection::AdmissionPriority::Authenticated,
         );
         if self.business {
+            let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
             assert!(
                 attempt
                     .unwrap()
-                    .inspect(&fixture.bytes("registerInitB64"))
+                    .promote_role(RoleRequest::Sender {
+                        mode: RegistrationMode::Fresh,
+                        registration: init.registration(),
+                    })
                     .is_err()
             );
         } else {
@@ -54,6 +62,11 @@ fn unpolled_transport_retains_both_budgets_through_its_destructor() {
         )
         .unwrap();
         let fixture = Fixture::new();
+        let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
+        let fresh = RoleRequest::Sender {
+            mode: RegistrationMode::Fresh,
+            registration: init.registration(),
+        };
         let share = fixture.identity().share;
         let admission = capacity
             .accept(
@@ -65,9 +78,7 @@ fn unpolled_transport_retains_both_budgets_through_its_destructor() {
             )
             .unwrap();
         if business {
-            admission
-                .inspect(&fixture.bytes("registerInitB64"))
-                .unwrap();
+            admission.promote_role(fresh).unwrap();
         }
         let socket = AdmittedSocket::new(
             DestructionProbe {
@@ -86,8 +97,6 @@ fn unpolled_transport_retains_both_budgets_through_its_destructor() {
                 crate::connection::AdmissionPriority::Authenticated,
             )
             .unwrap();
-        replacement
-            .inspect(&fixture.bytes("registerInitB64"))
-            .unwrap();
+        replacement.promote_role(fresh).unwrap();
     }
 }

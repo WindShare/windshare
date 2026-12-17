@@ -3,13 +3,13 @@ use super::RuntimeStatus;
 use super::generations::Connection;
 use super::{
     Admission, ConnectionPhase, ConnectionRef, Control, Error, Observer, Output, RelayDecision,
-    RelayStep, ShareRelay,
+    RelayStep, RoleGate, RoleRequest, ShareRelay,
 };
 use crate::{
     clock::UnixMillis,
     handshake::{AdmissionRequest, Outcome, Step as HandshakeStep},
     lifecycle::{Cancellation, Event},
-    registration::RegistrationMode,
+    registration::{RegisterInit, RegistrationMode},
     sessions::{EndReason, Event as SessionEvent},
 };
 use alloc::vec::Vec;
@@ -45,6 +45,7 @@ impl<O: Observer> ShareRelay<O> {
         authorization: crate::access::RegistrationAuthorization,
         now: UnixMillis,
         step: &mut RelayStep,
+        gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
         let connection = authorization.connection();
         let (init, attribution) = match authorization.consume(now) {
@@ -67,7 +68,7 @@ impl<O: Observer> ShareRelay<O> {
             RelayDecision::RegistrationAuthorized(attribution),
             now,
         );
-        self.control(connection, &init.encode(), now, step)
+        self.control(connection, &init.encode(), now, step, gate)
     }
 
     pub(super) fn control(
@@ -76,6 +77,7 @@ impl<O: Observer> ShareRelay<O> {
         frame: &[u8],
         now: UnixMillis,
         step: &mut RelayStep,
+        gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
         if self.runtime == RuntimeStatus::ReloadRequired {
             return Err(Error::Unavailable);
@@ -99,7 +101,7 @@ impl<O: Observer> ShareRelay<O> {
                 return Err(error);
             }
         };
-        self.handshake_step(connection, handshake, now, step)
+        self.handshake_step(connection, handshake, now, step, gate)
     }
 
     pub(super) fn challenge(
@@ -108,9 +110,10 @@ impl<O: Observer> ShareRelay<O> {
         seed: crate::challenge::ChallengeSeed,
         now: UnixMillis,
         step: &mut RelayStep,
+        gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
         let handshake = self.generations.challenge(connection, seed, now)?;
-        self.handshake_step(connection, handshake, now, step)
+        self.handshake_step(connection, handshake, now, step, gate)
     }
 
     pub(super) fn offer_admission(
@@ -134,6 +137,7 @@ impl<O: Observer> ShareRelay<O> {
         handshake: HandshakeStep<'_>,
         now: UnixMillis,
         step: &mut RelayStep,
+        gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
         match handshake {
             HandshakeStep::AwaitFrame => {}
@@ -141,7 +145,7 @@ impl<O: Observer> ShareRelay<O> {
                 Self::send(step, connection, Control::Challenge(bytes.to_vec()));
             }
             HandshakeStep::RequestAdmission(request) => {
-                return self.request_admission(connection, request, now, step);
+                return self.request_admission(connection, request, now, step, gate);
             }
             HandshakeStep::Complete(outcome) => match outcome {
                 Outcome::Publish(publication) => {
@@ -159,7 +163,7 @@ impl<O: Observer> ShareRelay<O> {
                     now,
                     step,
                 ),
-                Outcome::Join(request) => return self.join(request, now, step),
+                Outcome::Join(request) => return self.join(request, now, step, gate),
             },
             HandshakeStep::Refuse(error) => {
                 Self::send(step, connection, Control::Error(error));
@@ -183,6 +187,7 @@ impl<O: Observer> ShareRelay<O> {
         request: AdmissionRequest,
         now: UnixMillis,
         step: &mut RelayStep,
+        gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
         let deadline = self
             .generations
@@ -222,7 +227,7 @@ impl<O: Observer> ShareRelay<O> {
                         deadline,
                     },
                 };
-                self.admit_registration(connection, event, now, step)
+                self.admit_registration(connection, event, now, step, gate)
             }
             AdmissionRequest::Stop(init) => {
                 if init.route().share_id() == self.identity.share {
@@ -236,21 +241,22 @@ impl<O: Observer> ShareRelay<O> {
     }
 
     /// Promote a sender out of the control pool only after lifecycle validation
-    /// confirms the share is vacant (fresh) or the 256-bit resume commitment
-    /// matches the incumbent, so unauthenticated frames cannot starve `senders = 2`.
+    /// confirms a vacant fresh reservation or an incumbent resume commitment,
+    /// keeping unauthenticated frames and absent-share probes in control.
     fn admit_registration(
         &mut self,
         connection: ConnectionRef,
         event: Event<'_>,
         now: UnixMillis,
         step: &mut RelayStep,
+        gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
         let effects = self.handle_lifecycle(event, now, step);
         match effects.action {
             crate::lifecycle::Action::Reserved(reservation) => {
                 let id = reservation.id();
-                let capacity = reservation.init().receive_capacity();
-                match self.admit_sender_role(connection, capacity, now, step) {
+                let init = *reservation.init();
+                match self.admit_sender_role(connection, &init, now, step, gate) {
                     Ok(true) => {
                         self.offer_admission(connection, Admission::Fresh(reservation), step);
                         Ok(())
@@ -266,8 +272,14 @@ impl<O: Observer> ShareRelay<O> {
                 }
             }
             crate::lifecycle::Action::ResumeAdmitted(attempt) => {
-                let capacity = attempt.init().receive_capacity();
-                if self.admit_sender_role(connection, capacity, now, step)? {
+                if !attempt.targets_incumbent() {
+                    // Absent-share probes can only authenticate and return NotFound;
+                    // keep them in control so random-share probes cannot spend sender slots.
+                    self.offer_admission(connection, Admission::Resume(attempt), step);
+                    return Ok(());
+                }
+                let init = *attempt.init();
+                if self.admit_sender_role(connection, &init, now, step, gate)? {
                     self.offer_admission(connection, Admission::Resume(attempt), step);
                 }
                 Ok(())
@@ -282,24 +294,25 @@ impl<O: Observer> ShareRelay<O> {
     fn admit_sender_role(
         &mut self,
         connection: ConnectionRef,
-        capacity: crate::flow::ReceiveCapacity,
+        init: &RegisterInit,
         now: UnixMillis,
         step: &mut RelayStep,
+        gate: &mut impl RoleGate,
     ) -> Result<bool, Error> {
-        if let Err(error) =
-            self.admit_role(connection, crate::handshake::ConnectionRole::Sender, now)
-        {
+        let request = RoleRequest::Sender {
+            mode: init.mode(),
+            registration: init.registration(),
+        };
+        if let Err((error, retry_after)) = self.admit_role(connection, request, now, gate) {
             Self::send(
                 step,
                 connection,
-                Control::Error(crate::error_frame::ErrorFrame::Admission(
-                    crate::error_frame::RetryAfter::IMMEDIATE,
-                )),
+                Control::Error(crate::error_frame::ErrorFrame::Admission(retry_after)),
             );
             self.disconnect(connection, now, step);
             return Err(error);
         }
-        Ok(self.declare_capacity(connection, capacity, now, step))
+        Ok(self.declare_capacity(connection, init.receive_capacity(), now, step))
     }
 
     fn cancel_reservation(

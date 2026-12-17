@@ -1,11 +1,30 @@
 use super::{Actor, Environment, Event, Persistence};
+use crate::connection::Outbox;
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use windshare_relay_core::{
     ingress::{Control, FrameKind},
     lifecycle::ConnectionRef,
     sessions::OpaqueHeader,
-    share::{Input, Output, RelayStep},
+    share::{Error, Input, Output, RelayStep, RoleDecision, RoleGate, RoleRequest},
 };
+
+struct HostRoleGate<'a> {
+    ports: &'a BTreeMap<ConnectionRef, Outbox>,
+}
+
+impl RoleGate for HostRoleGate<'_> {
+    fn admit(&mut self, connection: ConnectionRef, request: RoleRequest<'_>) -> RoleDecision {
+        let Some(admission) = self.ports.get(&connection).and_then(Outbox::admission) else {
+            return RoleDecision::Allow;
+        };
+        if admission.promote_role(request).is_ok() {
+            RoleDecision::Allow
+        } else {
+            RoleDecision::Refuse(crate::config::ADMISSION_RETRY)
+        }
+    }
+}
 
 impl<S: Persistence, E: Environment> Actor<S, E> {
     pub(super) fn event(&mut self, event: Event) -> Result<()> {
@@ -15,7 +34,9 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             Event::Connected(connection, mut writer) => {
                 writer.set_wake(std::sync::Arc::clone(&self.scheduling));
                 self.ports.insert(connection, *writer);
-                self.relay.handle(Input::Connected(connection), now)
+                let step = self.relay.handle(Input::Connected(connection), now);
+                let refusal_close = (step.refusal == Some(Error::Capacity)).then_some(connection);
+                return self.outputs_with_close(step, refusal_close);
             }
             Event::Control(connection, frame) => {
                 if !self.ports.contains_key(&connection) {
@@ -39,14 +60,14 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                         input
                     }
                 };
-                let mut step = self.relay.handle(input, now);
+                let mut step =
+                    self.relay
+                        .handle_with(input, now, &mut HostRoleGate { ports: &self.ports });
+                let refusal_close = (step.refusal == Some(Error::Capacity)).then_some(connection);
                 self.disconnect_refused(connection, &mut step);
-                step
+                return self.outputs_with_close(step, refusal_close);
             }
             Event::Frame(connection, bytes) => return self.receive(connection, bytes),
-            Event::CapacityRefused(connection) => {
-                return self.refuse_capacity(connection, now);
-            }
             Event::Unsupported(connection) => {
                 self.relay.handle(Input::Unsupported(connection), now)
             }
@@ -175,14 +196,14 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         connection: ConnectionRef,
         now: windshare_relay_core::clock::UnixMillis,
     ) -> Result<()> {
-        self.node.metrics.admission_refused();
         let error = windshare_relay_core::error_frame::ErrorFrame::Admission(
             crate::config::ADMISSION_RETRY,
         );
-        if let Some(port) = self.ports.remove(&connection)
-            && port.control(error.encode().to_vec()).is_ok()
-        {
-            port.finish_refusal();
+        if let Some(port) = self.ports.remove(&connection) {
+            self.node.metrics.admission_refused();
+            if port.control(error.encode().to_vec()).is_ok() {
+                port.finish_refusal();
+            }
         }
         let step = self.relay.handle(Input::Disconnected(connection), now);
         self.outputs(step)

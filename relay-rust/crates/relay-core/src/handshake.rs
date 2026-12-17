@@ -45,39 +45,27 @@ const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// first-frame budget for a sender shutting down on a congested uplink.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Long-lived share connection role reserved after the first control frame.
+/// Long-lived share connection role reserved once lifecycle admits a sender or receiver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectionRole {
     Sender,
     Receiver,
 }
 
-/// The validated first frame also lets hosts reserve process-wide capacity.
-/// Naming an intent grants no sender authority and never bypasses the handshake.
 #[derive(Debug)]
-pub enum Initiation {
+enum Initiation {
     Register(RegisterInit),
     Join(Join),
     Stop(StopInit),
 }
 
 impl Initiation {
-    /// # Errors
-    /// Rejects malformed or non-initial control frames.
-    pub fn decode(frame: &[u8]) -> Result<Self, FrameError> {
+    fn decode(frame: &[u8]) -> Result<Self, FrameError> {
         match FrameKind::classify(frame) {
             FrameKind::RegisterInit => RegisterInit::decode(frame).map(Self::Register),
             FrameKind::Join => Join::decode(frame).map(Self::Join),
             FrameKind::StopInit => StopInit::decode(frame).map(Self::Stop),
             _ => Err(FrameError::Header),
-        }
-    }
-
-    pub const fn role(&self) -> Option<ConnectionRole> {
-        match self {
-            Self::Register(_) => Some(ConnectionRole::Sender),
-            Self::Join(_) => Some(ConnectionRole::Receiver),
-            Self::Stop(_) => None,
         }
     }
 }

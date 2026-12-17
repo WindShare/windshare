@@ -31,14 +31,24 @@ func verifyBudgetRecovery(binary, database string, settings json.RawMessage) {
 	})
 	original := registerRuntime(process.endpoint, f, true)
 	defer original.Close()
-	// A full sender pool must reject a fresh handshake explicitly while still
-	// allowing the published share to replace its live socket and accept JOIN.
+	// A duplicate fresh handshake on an already-published share stays in control
+	// and receives AlreadyRegistered rather than a misleading capacity retry hint.
 	duplicate, _ := dial(process.endpoint, f.init.Registration.ShareID)
 	send(duplicate, f.init)
-	rejected, err := v2.ParseError(read(duplicate))
+	dupErr, err := v2.ParseError(read(duplicate))
+	check(err)
+	require(dupErr.Code == v2.ErrorAlreadyRegistered, fmt.Sprintf("expected AlreadyRegistered, got %+v", dupErr))
+	_ = duplicate.CloseNow()
+	// A full sender pool must reject a new vacant share's fresh handshake
+	// explicitly while still allowing the published share to replace its live
+	// socket via handover and accept JOIN.
+	other := newFixture()
+	competing, _ := dial(process.endpoint, other.init.Registration.ShareID)
+	send(competing, other.init)
+	rejected, err := v2.ParseError(read(competing))
 	check(err)
 	require(rejected.Code == v2.ErrorAdmission && rejected.RetryAfter > 0, "missing capacity retry hint")
-	_ = duplicate.CloseNow()
+	_ = competing.CloseNow()
 	sender = registerRuntime(process.endpoint, f, true)
 	defer sender.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)

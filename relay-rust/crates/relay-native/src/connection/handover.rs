@@ -1,30 +1,25 @@
-use super::{Admission, AdmissionPriority, ConnectionLimits};
+use super::{Admission, AdmissionPriority, ConnectionLimits, pools::public_sender_limit};
 use std::{collections::BTreeMap, net::IpAddr};
 use windshare_relay_core::{
-    identifiers::ShareId,
-    lifecycle::ConnectionRef,
-    registration::{RegisterInit, Registration, RegistrationMode},
+    identifiers::ShareId, lifecycle::ConnectionRef, registration::Registration,
 };
 
 // Bound transient sender handover overlaps (while a displaced live socket is
-// still closing) to 1/4 of the control limit (at least 1 when controls >= 2)
-// globally and half of controls_per_source per IP. Overlaps are charged
-// directly to the sender pool on the replacement's own source IP so they never
-// borrow control/STOP slots or require deferred charge migration.
-const GLOBAL_HANDOVER_DIVISOR: usize = 4;
-const SOURCE_HANDOVER_DIVISOR: usize = 2;
+// still closing) to 1/8 of the corresponding sender budget (global, per-source,
+// and public ceiling), rounded up so even a 1-sender pool or 1-sender-per-source
+// limit can replace its live socket without touching control/STOP capacity.
+const HANDOVER_OVERLAP_DIVISOR: usize = 8;
 
-const fn global_handover_limit(controls: usize) -> usize {
-    if controls < 2 {
-        0
-    } else {
-        let share = controls / GLOBAL_HANDOVER_DIVISOR;
-        if share == 0 { 1 } else { share }
-    }
+const fn handover_limit(senders: usize) -> usize {
+    senders.div_ceil(HANDOVER_OVERLAP_DIVISOR)
 }
 
-const fn source_handover_limit(controls_per_source: usize) -> usize {
-    controls_per_source / SOURCE_HANDOVER_DIVISOR
+#[derive(Clone, Copy)]
+pub(super) struct HandoverBudget {
+    pub(super) limits: ConnectionLimits,
+    pub(super) public_limit: usize,
+    pub(super) new_source_senders: usize,
+    pub(super) new_source_sender_limit: usize,
 }
 
 #[derive(Default)]
@@ -49,12 +44,12 @@ struct Sender {
 }
 
 impl Sender {
-    const fn new(admission: &Admission, init: &RegisterInit) -> Self {
+    const fn new(admission: &Admission, registration: Registration) -> Self {
         Self {
             connection: admission.connection,
             source: admission.source(),
             priority: admission.priority(),
-            registration: *init.registration(),
+            registration,
             replacement: None,
         }
     }
@@ -65,40 +60,40 @@ impl Senders {
         self.public_overlaps
     }
 
-    pub(super) fn insert(&mut self, admission: &Admission, init: &RegisterInit) {
-        let share = init.registration().route().share_id();
+    pub(super) fn insert(&mut self, admission: &Admission, registration: Registration) {
+        let share = registration.route().share_id();
         self.by_share
             .entry(share)
             .or_default()
-            .push(Sender::new(admission, init));
+            .push(Sender::new(admission, registration));
     }
 
-    /// Admit a bounded temporary sender overlap for a matching live `RESUME`
-    /// when the sender pool or public ceiling is full. Same-IP resumes may
-    /// temporarily overlap their own source limit; cross-IP roaming still
+    /// Admit a bounded temporary sender overlap for a lifecycle-validated live
+    /// `RESUME` when the sender pool or public ceiling is full. Same-IP resumes
+    /// may temporarily overlap their own source limit; cross-IP roaming still
     /// requires headroom in the destination source's sender limit.
     pub(super) fn try_handover(
         &mut self,
         admission: &Admission,
-        init: &RegisterInit,
-        limits: ConnectionLimits,
-        new_source_senders: usize,
-        new_source_sender_limit: usize,
+        registration: Registration,
+        budget: HandoverBudget,
     ) -> bool {
         let source = admission.source();
+        let priority = admission.priority();
         let source_overlaps = self.source_overlaps.get(&source).copied().unwrap_or(0);
-        if init.mode() != RegistrationMode::Resume
-            || self.overlaps >= global_handover_limit(limits.controls)
-            || source_overlaps >= source_handover_limit(limits.controls_per_source)
+        let public_capped = priority != AdmissionPriority::Owner
+            && budget.public_limit < usize::MAX
+            && self.public_overlaps >= handover_limit(public_sender_limit(budget.public_limit));
+        if self.overlaps >= handover_limit(budget.limits.senders)
+            || source_overlaps >= handover_limit(budget.limits.senders_per_source)
+            || public_capped
         {
             return false;
         }
-        let share = init.registration().route().share_id();
+        let share = registration.route().share_id();
         let Some(senders) = self.by_share.get_mut(&share) else {
             return false;
         };
-        let priority = admission.priority();
-        let registration = *init.registration();
         // Match by exact registration (which commits the sender-only 256-bit
         // resume_token_hash) rather than requiring a single entry in by_share,
         // so unrelated handshakes cannot block a live sender's recovery.
@@ -111,7 +106,7 @@ impl Senders {
         if matches.next().is_some() || old.replacement.is_some() {
             return false;
         }
-        if old.source != source && new_source_senders >= new_source_sender_limit {
+        if old.source != source && budget.new_source_senders >= budget.new_source_sender_limit {
             return false;
         }
         old.replacement = Some(Replacement {

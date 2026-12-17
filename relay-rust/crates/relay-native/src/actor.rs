@@ -39,7 +39,6 @@ pub enum Event {
     Control(ConnectionRef, Vec<u8>),
     Frame(ConnectionRef, Vec<u8>),
     Unsupported(ConnectionRef),
-    CapacityRefused(ConnectionRef),
     Writable(ConnectionRef),
     Disconnected(ConnectionRef),
     Closed(ConnectionRef, oneshot::Sender<()>),

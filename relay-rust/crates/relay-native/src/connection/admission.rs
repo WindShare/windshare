@@ -1,7 +1,7 @@
 //! Global and source capacity stay with every task that can retain socket resources.
 use super::{
     ConnectionLimits,
-    handover::Senders,
+    handover::{HandoverBudget, Senders},
     pools::{Pool, Slot, Usage, public_sender_limit},
 };
 use crate::node::access::Bearer;
@@ -15,10 +15,10 @@ use std::{
 use windshare_relay_access::usage::{ConnectionLoad, PoolLoad, PublicConnectionLoad};
 use windshare_relay_core::{
     clock::UnixMillis,
-    handshake::Initiation,
     identifiers::ShareId,
     lifecycle::ConnectionRef,
-    share::{AttemptLimiter, AttemptRate},
+    registration::RegistrationMode,
+    share::{AttemptLimiter, AttemptRate, RoleRequest},
 };
 
 const OWNER_CAPACITY_DIVISOR: u32 = 8;
@@ -247,16 +247,17 @@ impl State {
     fn promote(
         &mut self,
         admission: &Admission,
-        intent: &Initiation,
+        request: RoleRequest<'_>,
         public_limit: usize,
     ) -> Result<Slot, Refusal> {
         let source = admission.source;
         let priority = admission.priority;
         let limits = admission.capacity.limits;
-        let slot = match intent {
-            Initiation::Register(init) => Slot::Sender(init.registration().route().share_id()),
-            Initiation::Join(_) => Slot::Receiver,
-            Initiation::Stop(_) => return Ok(Slot::Control),
+        let slot = match request {
+            RoleRequest::Sender { registration, .. } => {
+                Slot::Sender(registration.route().share_id())
+            }
+            RoleRequest::Receiver => Slot::Receiver,
         };
         let pool = slot.pool();
         let local = *self.sources.get(&source).expect("admitted source");
@@ -279,10 +280,20 @@ impl State {
         let handed_over = match check {
             Ok(()) => false,
             Err(reason) => {
-                if let Initiation::Register(init) = intent
-                    && self
-                        .senders
-                        .try_handover(admission, init, limits, local.senders, source_cap)
+                if let RoleRequest::Sender {
+                    mode: RegistrationMode::Resume,
+                    registration,
+                } = request
+                    && self.senders.try_handover(
+                        admission,
+                        *registration,
+                        HandoverBudget {
+                            limits,
+                            public_limit,
+                            new_source_senders: local.senders,
+                            new_source_sender_limit: source_cap,
+                        },
+                    )
                 {
                     tracing::debug!(
                         event = "sender_handover_admitted",
@@ -296,8 +307,8 @@ impl State {
                 }
             }
         };
-        if !handed_over && let Initiation::Register(init) = intent {
-            self.senders.insert(admission, init);
+        if !handed_over && let RoleRequest::Sender { registration, .. } = request {
+            self.senders.insert(admission, *registration);
         }
         let local = self.sources.get_mut(&source).expect("admitted source");
         if priority != AdmissionPriority::Owner {
@@ -352,41 +363,26 @@ impl Admission {
         self.source
     }
 
-    pub fn inspect(&self, frame: &[u8]) -> Result<(), Refusal> {
-        // The kernel owns authentication and ordering. Once a connection leaves
-        // initial control state (including STOP), later frames cannot reclassify it.
-        let Ok(intent) = Initiation::decode(frame) else {
-            return Ok(());
-        };
-        if matches!(intent, Initiation::Stop(_)) {
-            let mut slot = self.slot.lock().expect("admission lock");
-            if matches!(*slot, Slot::Control) {
-                *slot = Slot::Stop;
-            }
-            drop(slot);
-            return Ok(());
-        }
-        // Never reserve sender/receiver capacity or pollute handover tracking for
-        // a frame addressed to another share; let the bound share actor reject it.
-        let target_share = match &intent {
-            Initiation::Register(init) => init.registration().route().share_id(),
-            Initiation::Join(join) => join.share_id(),
-            Initiation::Stop(_) => unreachable!(),
-        };
-        if target_share != self.share {
+    /// Promote a lifecycle-validated connection from the control pool into its
+    /// long-lived sender or receiver pool. Called exclusively through `RoleGate`
+    /// so unauthenticated frames, absent-share probes, and `STOP` stay in control.
+    pub fn promote_role(&self, request: RoleRequest<'_>) -> Result<(), Refusal> {
+        if let RoleRequest::Sender { registration, .. } = request
+            && registration.route().share_id() != self.share
+        {
             return Ok(());
         }
         let mut slot = self.slot.lock().expect("admission lock");
         if !matches!(*slot, Slot::Control) {
             return Ok(());
         }
-        let pool = match intent {
-            Initiation::Register(_) => Pool::Sender,
-            _ => Pool::Receiver,
+        let pool = match request {
+            RoleRequest::Sender { .. } => Pool::Sender,
+            RoleRequest::Receiver => Pool::Receiver,
         };
         let public_limit = self.capacity.public_limit();
         let mut state = self.capacity.state.lock().expect("admission lock");
-        *slot = state.promote(self, &intent, public_limit).inspect_err(|reason| {
+        *slot = state.promote(self, request, public_limit).inspect_err(|reason| {
             match reason {
                 Refusal::PublicCeiling => state.public_refusals += 1,
                 _ => state.refusals[pool] += 1,

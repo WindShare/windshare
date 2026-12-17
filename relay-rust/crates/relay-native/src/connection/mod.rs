@@ -47,6 +47,7 @@ pub enum Closure {
 /// A share actor's exclusive owner of one destination's unsubmitted payloads.
 /// Dropping it aborts the connection; orderly terminal replies use `finish`.
 pub struct Outbox {
+    admission: Option<Arc<Admission>>,
     bearer: Option<Bearer>,
     share_attribution: Arc<OnceLock<Attribution>>,
     source: Option<std::net::IpAddr>,
@@ -75,6 +76,7 @@ pub fn channel(
     let (probe, probes) = watch::channel(None);
     let (closure, closing) = watch::channel(Closure::Open);
     let outbox = Outbox {
+        admission: None,
         bearer: None,
         share_attribution: Arc::new(OnceLock::new()),
         source: None,
@@ -97,11 +99,15 @@ impl Outbox {
     pub fn set_wake(&mut self, wake: Arc<tokio::sync::Notify>) {
         self.pending.set_wake(wake);
     }
-    pub fn with_admission(mut self, admission: &Admission) -> Self {
+    pub fn with_admission(mut self, admission: &Arc<Admission>) -> Self {
+        self.admission = Some(Arc::clone(admission));
         self.bearer = admission.bearer().cloned();
         self.share_attribution = admission.share_attribution();
         self.source = Some(admission.source());
         self
+    }
+    pub(crate) const fn admission(&self) -> Option<&Arc<Admission>> {
+        self.admission.as_ref()
     }
     pub(crate) fn retain_share_attribution(&self, attribution: Attribution) {
         let _ = self.share_attribution.set(attribution);

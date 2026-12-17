@@ -39,7 +39,7 @@ const CONNECTION_DATA_BYTES: u64 = 16 * MAX_DATA_BYTES;
 pub const TO_RECEIVER_DELIVERY_WINDOW: Counts = Counts::new(14, 14 * MAX_DATA_BYTES);
 // Every receiver's ToSender flow shares the sender connection's ledger and
 // carries only small control/request envelopes. Sizing each flow to 8 frames
-// and 1 full frame of bytes lets all 7 business receivers hold their full
+// and 1 full frame of bytes lets all 7 receivers hold their full
 // window concurrently (7 * 8 = 56 <= 62 ordinary frames) while leaving half
 // the sender byte pool free for settling churn.
 pub const TO_SENDER_DELIVERY_WINDOW: Counts = Counts::new(8, MAX_DATA_BYTES);

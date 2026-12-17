@@ -26,6 +26,14 @@ enum ControlBudget {
 
 impl<S: Persistence, E: Environment> Actor<S, E> {
     pub(super) fn outputs(&mut self, step: RelayStep) -> Result<()> {
+        self.outputs_with_close(step, None)
+    }
+
+    pub(super) fn outputs_with_close(
+        &mut self,
+        step: RelayStep,
+        refusal_close: Option<ConnectionRef>,
+    ) -> Result<()> {
         let mut outputs: VecDeque<_> = step
             .outputs
             .into_iter()
@@ -34,7 +42,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         loop {
             while let Some(scheduled) = outputs.pop_front() {
                 let follow = match scheduled {
-                    ScheduledOutput::Protocol(output) => self.output(output)?,
+                    ScheduledOutput::Protocol(output) => self.output(output, refusal_close)?,
                     ScheduledOutput::ReplenishmentGrant { connection, grant } => self.send(
                         connection,
                         Control::Grant(grant),
@@ -89,7 +97,11 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         }
     }
 
-    fn output(&mut self, output: Output) -> Result<Option<RelayStep>> {
+    fn output(
+        &mut self,
+        output: Output,
+        refusal_close: Option<ConnectionRef>,
+    ) -> Result<Option<RelayStep>> {
         Ok(match output {
             Output::ChallengeNeeded(request) => Some(self.relay.handle(
                 Input::Challenge {
@@ -106,7 +118,11 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 // Only an explicit kernel close drains ordered replies. Failure,
                 // overflow and actor teardown abort instead of retaining writers.
                 if let Some(port) = self.ports.remove(&connection) {
-                    port.finish();
+                    if refusal_close == Some(connection) {
+                        port.finish_refusal();
+                    } else {
+                        port.finish();
+                    }
                 }
                 None
             }

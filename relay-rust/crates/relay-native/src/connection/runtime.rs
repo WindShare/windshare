@@ -64,9 +64,9 @@ where
     let mut tasks = JoinSet::new();
     let read_events = events.clone();
     let read_flush = Arc::clone(&flush);
-    let read_admission = Arc::clone(&admission);
+    let read_closure = closure.clone();
     let reader = tasks.spawn(generation.track(async move {
-        read(source, read_events, connection, read_flush, read_admission).await
+        read(source, read_events, connection, read_flush, read_closure).await
     }));
     let write_events = events.clone();
     let writer = tasks.spawn(generation.track(async move {
@@ -187,7 +187,7 @@ async fn read<S>(
     events: mpsc::Sender<Event>,
     connection: ConnectionRef,
     flush: Arc<Notify>,
-    admission: Arc<Admission>,
+    closure: watch::Receiver<Closure>,
 ) -> Result<Closure>
 where
     S: Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -195,7 +195,7 @@ where
     let mut accepting = true;
     while let Some(message) = source.next().await {
         match message? {
-            Message::Binary(bytes) if accepting => {
+            Message::Binary(bytes) if accepting && *closure.borrow() == Closure::Open => {
                 let kind = FrameKind::classify(&bytes);
                 if kind == FrameKind::Opaque {
                     events
@@ -203,16 +203,6 @@ where
                         .await
                         .map_err(|_| anyhow!("share actor unavailable"))?;
                 } else if kind != FrameKind::Unsupported {
-                    if admission.inspect(&bytes).is_err() {
-                        // Keep the reader driving the closing handshake until the
-                        // actor has flushed the retry hint through the normal writer.
-                        events
-                            .send(Event::CapacityRefused(connection))
-                            .await
-                            .map_err(|_| anyhow!("share actor unavailable"))?;
-                        accepting = false;
-                        continue;
-                    }
                     events
                         .send(Event::Control(connection, bytes.to_vec()))
                         .await

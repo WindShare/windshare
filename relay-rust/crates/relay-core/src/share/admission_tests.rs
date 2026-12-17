@@ -497,3 +497,133 @@ fn attempt_reserve_protects_burst_headroom_and_refills() {
     // Backwards time cannot replenish reserved tokens.
     assert!(!rate.attempt_with_reserve(UnixMillis(50), 0));
 }
+
+struct DenyGate(usize);
+
+impl RoleGate for DenyGate {
+    fn admit(&mut self, _connection: ConnectionRef, _request: RoleRequest<'_>) -> RoleDecision {
+        self.0 += 1;
+        RoleDecision::Refuse(crate::error_frame::RetryAfter::from_millis(250).unwrap())
+    }
+}
+
+#[test]
+fn absent_resume_probe_stays_in_control_and_bypasses_role_gate() {
+    let fixture = Fixture::new();
+    let mut relay = bounded(&fixture, 1, 1, 2);
+    let mut gate = DenyGate(0);
+    let probe = connection(10);
+    let at = UnixMillis(
+        unix_seconds(fixture.text("resumeExpiresAt")).start().0 - REGISTRATION_BUDGET - 1,
+    );
+    assert_eq!(relay.handle(Input::Connected(probe), at).refusal, None);
+    let init = fixture.frame("resumeInitB64");
+    let cred = fixture.frame("resumeCredentialB64");
+    assert_eq!(
+        relay
+            .handle_with(
+                Input::Control {
+                    connection: probe,
+                    frame: &init,
+                },
+                at,
+                &mut gate,
+            )
+            .refusal,
+        None
+    );
+    let step = relay.handle_with(
+        Input::Control {
+            connection: probe,
+            frame: &cred,
+        },
+        at,
+        &mut gate,
+    );
+    assert_eq!(step.refusal, None);
+    assert_eq!(gate.0, 0);
+    assert_eq!(relay.connection_usage().senders, 0);
+    assert_eq!(relay.connection_usage().controls, 1);
+    let request = challenge(&step);
+    let seed = challenge_seed(
+        fixture.text("resumeChallengeIdB64"),
+        fixture.text("resumeChallengeNonceB64"),
+    );
+    let _ = relay.handle(Input::Challenge { request, seed }, at);
+    let proof = fixture.frame("resumeProofB64");
+    let not_found = relay.handle_with(
+        Input::Control {
+            connection: probe,
+            frame: &proof,
+        },
+        at,
+        &mut gate,
+    );
+    assert!(not_found.outputs.iter().any(|output| matches!(
+        output,
+        Output::Send {
+            connection: target,
+            control: Control::Error(crate::error_frame::ErrorFrame::NotFound),
+        } if *target == probe
+    )));
+    assert_eq!(gate.0, 0);
+}
+
+#[test]
+fn vacant_join_bypasses_role_gate_and_host_refusal_cancels_fresh_reservation() {
+    let fixture = Fixture::new();
+    let mut relay = bounded(&fixture, 1, 1, 2);
+    let mut gate = DenyGate(0);
+
+    // JOIN on a vacant share returns NotFound without consulting RoleGate.
+    let joiner = connection(11);
+    assert_eq!(
+        relay.handle(Input::Connected(joiner), fixture.at).refusal,
+        None
+    );
+    let join = fixture.frame("joinB64");
+    let join_step = relay.handle_with(
+        Input::Control {
+            connection: joiner,
+            frame: &join,
+        },
+        fixture.at,
+        &mut gate,
+    );
+    assert!(join_step.outputs.iter().any(|output| matches!(
+        output,
+        Output::Send {
+            connection: target,
+            control: Control::Error(crate::error_frame::ErrorFrame::NotFound),
+        } if *target == joiner
+    )));
+    assert_eq!(gate.0, 0);
+    let _ = relay.handle(Input::Closed(joiner), fixture.at);
+
+    // Host RoleGate refusal on a valid fresh REGISTER cancels the lifecycle
+    // reservation, forwards the host retry hint, and leaves senders = 0.
+    let fresh = connection(12);
+    assert_eq!(
+        relay.handle(Input::Connected(fresh), fixture.at).refusal,
+        None
+    );
+    let reg_init = fixture.frame("registerInitB64");
+    let request = crate::access::RegistrationRequest::from_frame(fresh, &reg_init).unwrap();
+    let auth = request.resolve(
+        crate::access::RegistrationDecision::Granted(crate::access::Attribution::Anonymous),
+        fixture.at,
+    );
+    let refused = relay.handle_with(Input::Register(auth), fixture.at, &mut gate);
+    assert_eq!(gate.0, 1);
+    assert_eq!(refused.refusal, Some(Error::Capacity));
+    assert!(refused.outputs.iter().any(|output| matches!(
+        output,
+        Output::Send {
+            connection: target,
+            control: Control::Error(crate::error_frame::ErrorFrame::Admission(retry)),
+        } if *target == fresh
+            && *retry == crate::error_frame::RetryAfter::from_millis(250).unwrap()
+    )));
+    assert_eq!(relay.lifecycle.phase(), Phase::Vacant);
+    assert_eq!(relay.connection_usage().senders, 0);
+}

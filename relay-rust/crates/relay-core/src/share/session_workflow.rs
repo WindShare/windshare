@@ -1,6 +1,6 @@
 use crate::share::{
     ConnectionRef, Control, Error, Observer, Output, RelayDecision, RelaySessionId, RelayStep,
-    Session, ShareRelay,
+    RoleGate, RoleRequest, Session, ShareRelay,
 };
 use crate::{
     clock::UnixMillis,
@@ -28,9 +28,12 @@ impl<O: Observer> ShareRelay<O> {
         request: JoinRequest,
         now: UnixMillis,
         step: &mut RelayStep,
+        gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
         let connection = request.connection();
-        if request.share() != self.identity.share {
+        if request.share() != self.identity.share
+            || self.lifecycle.phase() != crate::lifecycle::Phase::Published
+        {
             self.lifecycle_event(
                 Event::CheckJoin(request.share()),
                 Some(connection),
@@ -39,13 +42,13 @@ impl<O: Observer> ShareRelay<O> {
             );
             return Ok(());
         }
-        if let Err(error) =
-            self.admit_role(connection, crate::handshake::ConnectionRole::Receiver, now)
+        if let Err((error, retry_after)) =
+            self.admit_role(connection, RoleRequest::Receiver, now, gate)
         {
             Self::send(
                 step,
                 connection,
-                Control::Error(ErrorFrame::Admission(RetryAfter::IMMEDIATE)),
+                Control::Error(ErrorFrame::Admission(retry_after)),
             );
             self.disconnect(connection, now, step);
             return Err(error);

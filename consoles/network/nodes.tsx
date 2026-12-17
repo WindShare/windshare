@@ -40,11 +40,14 @@ function ConnectionPool({ label, pool, anonymous, extra }: {
   const showAnonymous = Boolean(anonymous) && pool.anonymous_limit < pool.authenticated_limit
   const threshold = showAnonymous ? pool.anonymous_limit : pool.authenticated_limit
   const pressured = pool.in_use > 0 && pool.in_use >= threshold
-  return <><dt>{label}</dt><dd>
+  const thresholds = showAnonymous
+    ? `${t.anonymousLimit(pool.anonymous_limit)} · ${t.authenticatedLimit(pool.authenticated_limit)}`
+    : t.authenticatedLimit(pool.authenticated_limit)
+  return <><dt>{label}</dt><dd title={thresholds}>
     {pressured ? <Badge tone="warning">{usage}</Badge> : usage}
-    {showAnonymous ? ` · ${t.anonymousLimit(pool.anonymous_limit)}` : ''}
-    {' · '}{t.authenticatedLimit(pool.authenticated_limit)} · {t.refusals(pool.refusals)}
+    {pool.refusals > 0 ? ` · ${t.refusals(pool.refusals)}` : ''}
     {extra ? ` · ${extra}` : ''}
+    {(pressured || pool.refusals > 0) && <small>{thresholds}</small>}
   </dd></>
 }
 
@@ -55,7 +58,8 @@ function PublicConnectionCeiling({ pool }: { pool: PublicConnectionLoad }) {
   const pressured = total >= pool.limit || (pool.sender_limit > 0 && pool.senders >= pool.sender_limit)
   return <><dt>{t.publicConnectionCeiling}</dt><dd>
     {pressured ? <Badge tone="warning">{usage}</Badge> : usage}
-    {' · '}{t.publicPoolBreakdown(pool.senders, pool.sender_limit, pool.receivers)} · {t.refusals(pool.refusals)}
+    {pool.refusals > 0 ? ` · ${t.refusals(pool.refusals)}` : ''}
+    <small>{t.publicPoolBreakdown(pool.senders, pool.sender_limit, pool.receivers)}</small>
   </dd></>
 }
 

@@ -15,7 +15,7 @@ mod control;
 pub(in crate::share) use control::{Connection, Phase as ConnectionPhase};
 mod transitions;
 
-/// How a detached business generation frees its admission slot after queue cleanup.
+/// How a detached sender or receiver generation frees its admission slot after queue cleanup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetirementPolicy {
     /// Wait for explicit host `Input::Closed` confirming transport buffer release.
@@ -135,11 +135,17 @@ impl Generations {
     pub fn established_entry(
         &self,
         connection: ConnectionRef,
-    ) -> Option<(crate::heartbeat::Liveness, &ConnectionLedger<Journal>)> {
+    ) -> Option<(
+        ConnectionRole,
+        crate::heartbeat::Liveness,
+        &ConnectionLedger<Journal>,
+    )> {
         match self.entries.get(&connection)? {
-            Generation::Active { socket, ledger, .. } => {
-                Some((socket.liveness()?, ledger.as_ref()))
-            }
+            Generation::Active {
+                role,
+                socket,
+                ledger,
+            } => Some((*role, socket.liveness()?, ledger.as_ref())),
             _ => None,
         }
     }

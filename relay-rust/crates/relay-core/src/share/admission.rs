@@ -1,9 +1,57 @@
 //! Short control lifetimes never reserve payload capacity or role admission.
 use super::{ConnectionRef, Error, Observer, RelayDecision, ShareRelay};
-use crate::{clock::UnixMillis, handshake::ConnectionRole};
+use crate::{
+    clock::UnixMillis,
+    error_frame::RetryAfter,
+    handshake::ConnectionRole,
+    registration::{Registration, RegistrationMode},
+};
 use core::{num::NonZeroU64, time::Duration};
 
 pub const CONTROL_LIFETIME: Duration = Duration::from_secs(30);
+
+/// Validated long-lived role promotion requested after lifecycle admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoleRequest<'a> {
+    Sender {
+        mode: RegistrationMode,
+        registration: &'a Registration,
+    },
+    Receiver,
+}
+
+impl RoleRequest<'_> {
+    pub const fn role(&self) -> ConnectionRole {
+        match self {
+            Self::Sender { .. } => ConnectionRole::Sender,
+            Self::Receiver => ConnectionRole::Receiver,
+        }
+    }
+}
+
+/// Host-level decision returned synchronously at the moment a validated
+/// connection promotes out of the control pool.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoleDecision {
+    Allow,
+    Refuse(RetryAfter),
+}
+
+/// Synchronous process-wide capacity gate consulted only after per-share
+/// authorization and lifecycle validation succeed.
+pub trait RoleGate {
+    fn admit(&mut self, connection: ConnectionRef, request: RoleRequest<'_>) -> RoleDecision;
+}
+
+/// Default gate for hosts without a process-wide role pool (such as Cloudflare DO).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AllowAllRoles;
+
+impl RoleGate for AllowAllRoles {
+    fn admit(&mut self, _connection: ConnectionRef, _request: RoleRequest<'_>) -> RoleDecision {
+        RoleDecision::Allow
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct HandshakeLimits {
@@ -81,22 +129,42 @@ impl<O: Observer> ShareRelay<O> {
     pub(super) fn admit_role(
         &mut self,
         connection: ConnectionRef,
-        role: ConnectionRole,
+        request: RoleRequest<'_>,
         now: UnixMillis,
-    ) -> Result<(), Error> {
-        if let Err(error) = self.generations.admit_role(connection, role) {
-            if error == Error::Capacity {
-                self.trace(
-                    Some(connection),
-                    RelayDecision::RoleCapacity {
-                        role,
-                        usage: self.connection_usage(),
-                    },
-                    now,
-                );
-            }
-            return Err(error);
+        gate: &mut impl RoleGate,
+    ) -> Result<(), (Error, RetryAfter)> {
+        let role = request.role();
+        let Some(ledger) = self
+            .generations
+            .prepare_role(connection, role)
+            .map_err(|error| {
+                if error == Error::Capacity {
+                    self.trace(
+                        Some(connection),
+                        RelayDecision::RoleCapacity {
+                            role,
+                            usage: self.connection_usage(),
+                        },
+                        now,
+                    );
+                }
+                (error, RetryAfter::IMMEDIATE)
+            })?
+        else {
+            return Ok(());
+        };
+        if let RoleDecision::Refuse(retry_after) = gate.admit(connection, request) {
+            self.trace(
+                Some(connection),
+                RelayDecision::RoleCapacity {
+                    role,
+                    usage: self.connection_usage(),
+                },
+                now,
+            );
+            return Err((Error::Capacity, retry_after));
         }
+        self.generations.commit_role(connection, role, ledger);
         self.trace(Some(connection), RelayDecision::RoleAdmitted(role), now);
         Ok(())
     }

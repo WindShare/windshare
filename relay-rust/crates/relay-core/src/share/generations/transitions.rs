@@ -41,13 +41,13 @@ impl Generations {
         Ok(())
     }
 
-    pub(in crate::share) fn admit_role(
-        &mut self,
+    pub(in crate::share) fn prepare_role(
+        &self,
         connection: ConnectionRef,
         role: ConnectionRole,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<ConnectionLedger<Journal>>, Error> {
         match self.entries.get(&connection) {
-            Some(Generation::Active { .. }) => return Ok(()),
+            Some(Generation::Active { .. }) => return Ok(None),
             Some(Generation::Control { .. }) => {}
             _ => return Err(Error::UnknownConnection),
         }
@@ -59,15 +59,24 @@ impl Generations {
         if in_use >= limit {
             return Err(Error::Capacity);
         }
-        let ledger = ConnectionLedger::new(
+        ConnectionLedger::new(
             self.identity.relay,
             connection,
             self.limits.delivery,
             self.limits.retained_flows_per_connection,
             Journal::default(),
         )
-        .map_err(|_| Error::Configuration)?;
-        let Some(Generation::Control { socket, .. }) = self.entries.remove(&connection) else {
+        .map(Some)
+        .map_err(|_| Error::Configuration)
+    }
+
+    pub(in crate::share) fn commit_role(
+        &mut self,
+        connection: ConnectionRef,
+        role: ConnectionRole,
+        ledger: ConnectionLedger<Journal>,
+    ) {
+        let Some(Generation::Control { socket }) = self.entries.remove(&connection) else {
             unreachable!("validated control generation")
         };
         self.entries.insert(
@@ -79,7 +88,6 @@ impl Generations {
             },
         );
         self.deadlines.set(Key::Control(connection), None);
-        Ok(())
     }
 
     /// The share revokes authority before detaching. Only control admission can

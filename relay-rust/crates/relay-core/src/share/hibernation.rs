@@ -22,8 +22,30 @@ use alloc::{boxed::Box, vec::Vec};
 const FORMAT: u8 = 1;
 const LENGTH_BYTES: usize = size_of::<u64>();
 const IDENTITY_BYTES: usize = 32 + 12 + 16;
-const HEADER_BYTES: usize =
-    1 + IDENTITY_BYTES + ConnectionRef::ENCODED_BYTES + Liveness::ENCODED_BYTES + 2 * LENGTH_BYTES;
+const ROLE_BYTES: usize = 1;
+const ROLE_SENDER: u8 = 0;
+const ROLE_RECEIVER: u8 = 1;
+const HEADER_BYTES: usize = 1
+    + IDENTITY_BYTES
+    + ConnectionRef::ENCODED_BYTES
+    + ROLE_BYTES
+    + Liveness::ENCODED_BYTES
+    + 2 * LENGTH_BYTES;
+
+const fn encode_role(role: ConnectionRole) -> u8 {
+    match role {
+        ConnectionRole::Sender => ROLE_SENDER,
+        ConnectionRole::Receiver => ROLE_RECEIVER,
+    }
+}
+
+const fn decode_role(byte: u8) -> Result<ConnectionRole, Error> {
+    match byte {
+        ROLE_SENDER => Ok(ConnectionRole::Sender),
+        ROLE_RECEIVER => Ok(ConnectionRole::Receiver),
+        _ => Err(Error::InvalidCheckpoint),
+    }
+}
 
 /// Host attachment size allowance, independent of any platform's numeric limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +86,7 @@ impl AttachmentBudget {
 pub struct ConnectionSnapshot {
     identity: Identity,
     connection: ConnectionRef,
+    role: ConnectionRole,
     liveness: Liveness,
     ledger: Box<LedgerCheckpoint>,
     sessions: Vec<SessionSnapshot>,
@@ -83,6 +106,10 @@ impl ConnectionSnapshot {
         self.connection
     }
 
+    pub const fn role(&self) -> ConnectionRole {
+        self.role
+    }
+
     /// Maximum binary size for one established connection under this flow limit.
     pub fn maximum_bytes(retained_flow_limit: usize) -> Option<usize> {
         let ledger = LedgerCheckpoint::maximum_bytes(retained_flow_limit)?;
@@ -98,6 +125,7 @@ impl ConnectionSnapshot {
         out.extend_from_slice(self.identity.share.as_bytes());
         out.extend_from_slice(self.identity.incarnation.as_bytes());
         out.extend_from_slice(&self.connection.encode());
+        out.push(encode_role(self.role));
         out.extend_from_slice(&self.liveness.encode());
         put_block(&mut out, &self.ledger.encode());
         out.extend_from_slice(&(self.sessions.len() as u64).to_be_bytes());
@@ -129,6 +157,8 @@ impl ConnectionSnapshot {
         };
         let connection =
             ConnectionRef::decode(field(&mut body)?).ok_or(Error::InvalidCheckpoint)?;
+        let [role_byte] = field::<ROLE_BYTES>(&mut body)?;
+        let role = decode_role(role_byte)?;
         let liveness = Liveness::decode(&field::<{ Liveness::ENCODED_BYTES }>(&mut body)?)
             .map_err(|_| Error::InvalidCheckpoint)?;
         let ledger_max = LedgerCheckpoint::maximum_bytes(limits.retained_flows_per_connection)
@@ -153,6 +183,7 @@ impl ConnectionSnapshot {
         let snapshot = Self {
             identity,
             connection,
+            role,
             liveness,
             ledger: Box::new(ledger),
             sessions,
@@ -164,6 +195,7 @@ impl ConnectionSnapshot {
     fn validate(&self, limits: Limits) -> Result<(), Error> {
         if self.connection != self.ledger.destination()
             || self.sessions.len() > limits.sessions
+            || (self.role == ConnectionRole::Sender && !self.sessions.is_empty())
             || self
                 .sessions
                 .iter()
@@ -195,7 +227,7 @@ impl<O: Observer> ShareRelay<O> {
         self.sessions.last_issued()
     }
 
-    /// Iterate all established business connections eligible for hibernation snapshots.
+    /// Iterate all established connections eligible for hibernation snapshots.
     pub fn established_connections(&self) -> impl Iterator<Item = ConnectionRef> + '_ {
         self.generations.established_ids()
     }
@@ -215,7 +247,7 @@ impl<O: Observer> ShareRelay<O> {
         {
             return Err(Error::CheckpointBusy);
         }
-        let Some((liveness, ledger)) = self.generations.established_entry(connection) else {
+        let Some((role, liveness, ledger)) = self.generations.established_entry(connection) else {
             return Ok(None);
         };
         if ledger.usage().received != Counts::ZERO {
@@ -239,6 +271,7 @@ impl<O: Observer> ShareRelay<O> {
         Ok(Some(ConnectionSnapshot {
             identity: self.identity,
             connection,
+            role,
             liveness,
             ledger: Box::new(saved),
             sessions,
@@ -334,16 +367,7 @@ impl<O: Observer> ShareRelay<O> {
         connections: &[ConnectionSnapshot],
         now: UnixMillis,
     ) -> Result<(), Error> {
-        let owner = self
-            .lifecycle
-            .session_owner()
-            .map(crate::lifecycle::OwnershipId::connection);
         for snapshot in connections {
-            let role = if owner == Some(snapshot.connection) {
-                ConnectionRole::Sender
-            } else {
-                ConnectionRole::Receiver
-            };
             let ledger = ConnectionLedger::restore(
                 self.identity.relay,
                 snapshot.connection,
@@ -365,7 +389,7 @@ impl<O: Observer> ShareRelay<O> {
             let flows: Vec<_> = ledger.flows().map(|(flow, _)| flow).collect();
             self.generations.restore_established(
                 snapshot.connection,
-                role,
+                snapshot.role,
                 snapshot.liveness,
                 ledger,
             );
@@ -510,19 +534,19 @@ fn validate_hibernated(
         {
             return Err(Error::InvalidCheckpoint);
         }
-        if owner == Some(entry.connection) {
-            restored_senders += 1;
-        } else {
-            restored_receivers += 1;
+        if owner == Some(entry.connection) && entry.role != ConnectionRole::Sender {
+            return Err(Error::InvalidCheckpoint);
+        }
+        match entry.role {
+            ConnectionRole::Sender => restored_senders += 1,
+            ConnectionRole::Receiver => restored_receivers += 1,
         }
         entry.validate(limits)?;
         total_sessions = total_sessions
             .checked_add(entry.sessions.len())
             .ok_or(Error::InvalidCheckpoint)?;
     }
-    if owner.is_some()
-        && (restored_senders > limits.senders || restored_receivers > limits.receivers)
-    {
+    if restored_senders > limits.senders || restored_receivers > limits.receivers {
         return Err(Error::InvalidCheckpoint);
     }
     if total_sessions > limits.sessions {

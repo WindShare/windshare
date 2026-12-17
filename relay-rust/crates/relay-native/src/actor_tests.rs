@@ -17,6 +17,8 @@ use windshare_relay_core::{
 mod access;
 #[path = "actor_delivery_tests.rs"]
 mod delivery;
+#[path = "actor_role_tests.rs"]
+mod role;
 
 #[derive(Clone)]
 struct Frozen {

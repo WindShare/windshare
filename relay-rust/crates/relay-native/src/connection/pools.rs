@@ -38,7 +38,6 @@ impl Pool {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Slot {
     Control,
-    Stop,
     Sender(ShareId),
     Receiver,
 }
@@ -46,7 +45,7 @@ pub(super) enum Slot {
 impl Slot {
     pub(super) const fn pool(self) -> Pool {
         match self {
-            Self::Control | Self::Stop => Pool::Control,
+            Self::Control => Pool::Control,
             Self::Sender(_) => Pool::Sender,
             Self::Receiver => Pool::Receiver,
         }

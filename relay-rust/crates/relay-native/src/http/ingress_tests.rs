@@ -288,8 +288,15 @@ async fn health_and_rejections_do_not_consume_upgrade_attempts() {
 async fn health_survives_full_business_and_control_budgets_and_upgrade_owns_its_slot() {
     let ingress = ingress(16);
     let business = admission(&ingress).unwrap();
+    let init = windshare_relay_core::registration::RegisterInit::decode(
+        &crate::test_support::Fixture::new().bytes("registerInitB64"),
+    )
+    .unwrap();
     business
-        .inspect(&crate::test_support::Fixture::new().bytes("registerInitB64"))
+        .promote_role(windshare_relay_core::share::RoleRequest::Sender {
+            mode: windshare_relay_core::registration::RegistrationMode::Fresh,
+            registration: init.registration(),
+        })
         .unwrap();
     let (response, upgraded) = exchange(&ingress, &format!("{UPGRADE_REQUEST}\r\n")).await;
     assert!(response.starts_with("HTTP/1.1 101 "));

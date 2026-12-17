@@ -1,0 +1,289 @@
+use super::{Actor, Event, Frozen, Generation, Recovery, Runtime, read};
+use crate::{
+    connection::{self, Admission, AdmissionPriority, Capacity, Closure, ConnectionLimits, Writer},
+    node::access::Policy,
+    storage::Database,
+    test_support::{Fixture, connection as reference},
+};
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, Ipv4Addr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
+use windshare_relay_core::{
+    challenge::ChallengeSeed,
+    clock::UnixMillis,
+    error_frame::ErrorFrame,
+    identifiers::ShareId,
+    registration::{RegisterInit, RegistrationMode},
+    share::RoleRequest,
+};
+
+const TEST_BUDGET: Duration = Duration::from_secs(3);
+const RESUME_HANDSHAKE_BUDGET_MS: u64 = 5_000;
+const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+struct RoleHarness {
+    tx: mpsc::Sender<Event>,
+    node: Runtime,
+}
+
+impl RoleHarness {
+    async fn send(&self, id: u64, frame: Vec<u8>) {
+        self.tx
+            .send(Event::Control(reference(id), frame))
+            .await
+            .unwrap();
+    }
+
+    async fn connect(
+        &self,
+        capacity: &Arc<Capacity>,
+        id: u64,
+        share: ShareId,
+        priority: AdmissionPriority,
+        now: UnixMillis,
+    ) -> (Arc<Admission>, Writer, watch::Receiver<Closure>) {
+        let lease = capacity
+            .accept(SOURCE, share, reference(id), now, priority)
+            .unwrap();
+        let (port, writer, closure) = connection::channel(reference(id), self.node.clone());
+        self.tx
+            .send(Event::Connected(
+                reference(id),
+                Box::new(port.with_admission(&lease)),
+            ))
+            .await
+            .unwrap();
+        (lease, writer, closure)
+    }
+}
+
+fn resume_now(fixture: &Fixture) -> UnixMillis {
+    UnixMillis(
+        fixture.0["resumeExpiresAt"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            * 1000
+            - RESUME_HANDSHAKE_BUDGET_MS
+            - 1,
+    )
+}
+
+fn resume_seed(fixture: &Fixture) -> ChallengeSeed {
+    ChallengeSeed::new(
+        fixture.bytes("resumeChallengeIdB64").try_into().unwrap(),
+        fixture.bytes("resumeChallengeNonceB64").try_into().unwrap(),
+    )
+    .unwrap()
+}
+
+fn unit_capacity(now: UnixMillis) -> Arc<Capacity> {
+    Capacity::new(
+        ConnectionLimits {
+            senders: 1,
+            receivers: 1,
+            controls: 4,
+            senders_per_source: 1,
+            receivers_per_source: 1,
+            controls_per_source: 4,
+        },
+        crate::config::CONNECTION_ATTEMPTS,
+        now,
+    )
+    .unwrap()
+}
+
+async fn with_role_actor(
+    node: Runtime,
+    fixture: &Fixture,
+    at: UnixMillis,
+    seeds: Vec<ChallengeSeed>,
+    exercise: impl AsyncFnOnce(&RoleHarness),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Database::open(&dir.path().join("node.sqlite"), fixture.identity().relay).unwrap();
+    let generation = Generation::new(fixture.identity(), store.clone());
+    let environment = Frozen {
+        now: Arc::new(AtomicU64::new(at.0)),
+        seeds: Arc::new(Mutex::new(VecDeque::from(seeds))),
+    };
+    let (tx, inbox) = mpsc::channel(16);
+    let actor = tokio::spawn(generation.track(Actor::start(
+        store.clone(),
+        environment,
+        inbox,
+        Arc::new(AtomicBool::new(false)),
+        generation.clone(),
+        Recovery::vacant(&store),
+        node.clone(),
+    )));
+    let harness = RoleHarness { tx, node };
+    exercise(&harness).await;
+    drop(harness);
+    timeout(TEST_BUDGET, actor).await.unwrap().unwrap().unwrap();
+}
+
+async fn assert_closed(writer: &mut Writer) {
+    assert_eq!(timeout(TEST_BUDGET, writer.recv()).await.unwrap(), None);
+}
+
+async fn assert_refused(writer: &mut Writer, expected: ErrorFrame) {
+    assert_eq!(read(writer).await, expected.encode());
+    assert_closed(writer).await;
+}
+
+#[tokio::test]
+async fn unauthenticated_resume_and_vacant_join_never_occupy_host_role_pools() {
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
+    let at = resume_now(&fixture);
+    let node = Runtime::default();
+    node.access
+        .configure(Policy {
+            anonymous: false,
+            ..Policy::default()
+        })
+        .unwrap();
+    let capacity = unit_capacity(at);
+
+    with_role_actor(
+        node,
+        &fixture,
+        at,
+        vec![resume_seed(&fixture)],
+        async |harness| {
+            // 1) A 1-frame RESUME_INIT and 2-frame vacant RESUME probe stay in Control.
+            let (probe, mut writer, _) = harness
+                .connect(&capacity, 10, share, AdmissionPriority::Anonymous, at)
+                .await;
+            harness.send(10, fixture.bytes("resumeInitB64")).await;
+            harness.send(10, fixture.bytes("resumeCredentialB64")).await;
+            let _challenge = read(&mut writer).await;
+            let snap = capacity.snapshot();
+            assert_eq!((snap.senders.in_use, snap.controls.in_use), (0, 1));
+            harness.send(10, fixture.bytes("resumeProofB64")).await;
+            assert_refused(&mut writer, ErrorFrame::NotFound).await;
+            drop(probe);
+
+            // 2) With both host role pools full, denied anonymous REGISTER and vacant
+            //    JOIN still return AccessDenied / NotFound without inflating refusals.
+            let held_sender = capacity
+                .accept(
+                    SOURCE,
+                    share,
+                    reference(1),
+                    at,
+                    AdmissionPriority::Authenticated,
+                )
+                .unwrap();
+            held_sender
+                .promote_role(RoleRequest::Sender {
+                    mode: RegistrationMode::Fresh,
+                    registration: init.registration(),
+                })
+                .unwrap();
+            let held_receiver = capacity
+                .accept(
+                    SOURCE,
+                    share,
+                    reference(2),
+                    at,
+                    AdmissionPriority::Authenticated,
+                )
+                .unwrap();
+            held_receiver.promote_role(RoleRequest::Receiver).unwrap();
+
+            for (id, frame, expected) in [
+                (
+                    11,
+                    fixture.bytes("registerInitB64"),
+                    ErrorFrame::AccessDenied,
+                ),
+                (12, fixture.bytes("joinB64"), ErrorFrame::NotFound),
+            ] {
+                let (lease, mut writer, closure) = harness
+                    .connect(&capacity, id, share, AdmissionPriority::Anonymous, at)
+                    .await;
+                harness.send(id, frame).await;
+                assert_refused(&mut writer, expected).await;
+                assert_eq!(*closure.borrow(), Closure::Drain);
+                drop(lease);
+            }
+            let after = capacity.snapshot();
+            assert_eq!((after.senders.refusals, after.receivers.refusals), (0, 0));
+            drop((held_sender, held_receiver));
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn host_capacity_refusal_flushes_admission_error_with_refusal_close_and_keeps_stop_in_control()
+ {
+    let fixture = Fixture::new();
+    let share = fixture.identity().share;
+    let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
+    let at = fixture.now(false);
+    let capacity = unit_capacity(at);
+
+    with_role_actor(
+        Runtime::default(),
+        &fixture,
+        at,
+        vec![fixture.seed(false), resume_seed(&fixture)],
+        async |harness| {
+            let held_sender = capacity
+                .accept(
+                    SOURCE,
+                    share,
+                    reference(1),
+                    at,
+                    AdmissionPriority::Authenticated,
+                )
+                .unwrap();
+            held_sender
+                .promote_role(RoleRequest::Sender {
+                    mode: RegistrationMode::Fresh,
+                    registration: init.registration(),
+                })
+                .unwrap();
+
+            let (refused, mut writer, closure) = harness
+                .connect(&capacity, 20, share, AdmissionPriority::Authenticated, at)
+                .await;
+            harness.send(20, fixture.bytes("registerInitB64")).await;
+            assert_refused(
+                &mut writer,
+                ErrorFrame::Admission(crate::config::ADMISSION_RETRY),
+            )
+            .await;
+            assert_eq!(*closure.borrow(), Closure::Refuse);
+            assert_eq!(harness.node.snapshot().admission_refusals, 1);
+            assert_eq!(capacity.snapshot().senders.refusals, 1);
+            drop(refused);
+
+            let (stop, mut stop_writer, _) = harness
+                .connect(&capacity, 21, share, AdmissionPriority::Authenticated, at)
+                .await;
+            harness.send(21, fixture.bytes("stopInitB64")).await;
+            let _stop_challenge = read(&mut stop_writer).await;
+            harness.send(21, fixture.bytes("joinB64")).await;
+            assert_closed(&mut stop_writer).await;
+            assert_eq!(capacity.snapshot().receivers.refusals, 0);
+            drop((stop, held_sender));
+        },
+    )
+    .await;
+}

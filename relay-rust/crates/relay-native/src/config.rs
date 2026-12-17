@@ -42,7 +42,7 @@ pub const TO_RECEIVER_DELIVERY_WINDOW: flow::Counts =
 // Every receiver's ToSender flow shares the sender connection's ledger and
 // carries only small control/request envelopes. Sizing each flow to 8 frames
 // (matching the receiver block broker's default concurrency) and 1 full frame
-// of bytes lets all 31 business receivers hold their full window concurrently
+// of bytes lets all 31 receivers hold their full window concurrently
 // without join-order starvation. At full occupancy (31 * 8 = 248 frames) half
 // the sender byte pool stays free while the 256-frame connection bound leaves
 // 6 ordinary plus 2 startup frames for light settling churn; heavier churn

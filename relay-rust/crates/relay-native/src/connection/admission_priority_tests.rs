@@ -1,12 +1,18 @@
 use super::*;
 use crate::test_support::{Fixture, connection};
 use std::time::Duration;
+use windshare_relay_core::registration::RegisterInit;
 
 #[test]
 fn anonymous_pressure_preserves_authenticated_then_owner_control_and_role_capacity() {
     let fixture = Fixture::new();
+    let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
     let share = fixture.identity().share;
-    for frame in [None, Some("registerInitB64"), Some("joinB64")] {
+    let fresh = RoleRequest::Sender {
+        mode: RegistrationMode::Fresh,
+        registration: init.registration(),
+    };
+    for request in [None, Some(fresh), Some(RoleRequest::Receiver)] {
         let capacity = Capacity::new(
             ConnectionLimits {
                 senders: 32,
@@ -31,8 +37,8 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_role_capaci
                 UnixMillis(0),
                 priority,
             )?;
-            if let Some(key) = frame {
-                slot.inspect(&fixture.bytes(key))?;
+            if let Some(request) = request {
+                slot.promote_role(request)?;
             }
             Ok(slot)
         };
@@ -47,7 +53,7 @@ fn anonymous_pressure_preserves_authenticated_then_owner_control_and_role_capaci
             }
             assert!(
                 connect(priority, 100).is_err(),
-                "priority={priority:?} frame={frame:?}"
+                "priority={priority:?} request={request:?}"
             );
         }
         drop(held);
@@ -154,7 +160,11 @@ fn lowering_public_ceiling_preserves_existing_and_owner_connections() {
     assert!(capacity.access.set(service.clone()).is_ok());
     let fixture = Fixture::new();
     let share = fixture.identity().share;
-    let init = fixture.bytes("registerInitB64");
+    let init = RegisterInit::decode(&fixture.bytes("registerInitB64")).unwrap();
+    let fresh = RoleRequest::Sender {
+        mode: RegistrationMode::Fresh,
+        registration: init.registration(),
+    };
     let open = |id, priority| -> Result<_, Refusal> {
         let a = capacity.accept(
             [1, 1, 1, 1].into(),
@@ -163,13 +173,13 @@ fn lowering_public_ceiling_preserves_existing_and_owner_connections() {
             UnixMillis(0),
             priority,
         )?;
-        a.inspect(&init)?;
+        a.promote_role(fresh)?;
         Ok(a)
     };
     let first = open(1, AdmissionPriority::Anonymous).unwrap();
     let second = open(2, AdmissionPriority::Authenticated).unwrap();
     limit(2);
-    first.inspect(&init).unwrap();
+    first.promote_role(fresh).unwrap();
     assert!(matches!(
         open(3, AdmissionPriority::Anonymous),
         Err(Refusal::PublicCeiling)
