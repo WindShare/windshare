@@ -347,10 +347,14 @@ export type NativeErrorClass =
   | 'invalid_state'
   | 'quota_exceeded'
   | 'data'
+  | 'data_clone'
   | 'security'
   | 'not_supported'
   | 'no_modification_allowed'
   | 'type_mismatch'
+  | 'operation'
+  | 'invalid_access'
+  | 'unknown_error'
   | 'unknown'
 
 const DOM_ERROR_CLASSES: Readonly<Record<string, NativeErrorClass>> = Object.freeze({
@@ -360,11 +364,16 @@ const DOM_ERROR_CLASSES: Readonly<Record<string, NativeErrorClass>> = Object.fre
   NotFoundError: 'not_found',
   InvalidStateError: 'invalid_state',
   QuotaExceededError: 'quota_exceeded',
+  NS_ERROR_DOM_QUOTA_REACHED: 'quota_exceeded',
   DataError: 'data',
+  DataCloneError: 'data_clone',
   SecurityError: 'security',
   NotSupportedError: 'not_supported',
   NoModificationAllowedError: 'no_modification_allowed',
   TypeMismatchError: 'type_mismatch',
+  OperationError: 'operation',
+  InvalidAccessError: 'invalid_access',
+  UnknownError: 'unknown_error',
 })
 
 const MAX_NATIVE_CAUSE_DEPTH = 8

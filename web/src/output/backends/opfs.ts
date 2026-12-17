@@ -11,7 +11,7 @@ import type {
 import { transitionReceiveState } from '../../transfer/state'
 import { emitOutputTrace, type OutputDiagnosticsPorts } from '../diagnostics'
 import { openNativeObject } from '../native-object/client'
-import type { NativeObjectFactory } from '../native-object/contracts'
+import { OPFS_TASKS_DIRECTORY, type NativeObjectFactory } from '../native-object/contracts'
 import { ObjectCheckpointCoordinator } from '../native-object/coordinator'
 import type { ReceiveStore } from '../store/database'
 import { acquireTaskLock, type TaskLock } from '../store/tab-lock'
@@ -50,10 +50,18 @@ import {
   type IncompleteOPFSJobStatus,
 } from './opfs-settlement'
 
-const OPFS_ROOT_DIR = 'windshare-tasks'
 const OPFS_MAX_CONCURRENT_FILES = 4
 const OPFS_CHECKPOINT_INTERVAL_BYTES = 16n * 1024n * 1024n
 const OPFS_CHECKPOINT_INTERVAL_MS = 10_000
+
+type OPFSReservationStage =
+  | 'lock'
+  | 'load_task'
+  | 'directory'
+  | 'file_handle'
+  | 'native_open'
+  | 'zip_open'
+  | 'store'
 
 export interface OPFSEnvironment {
   readonly getRootDirectory: () => Promise<FileSystemDirectoryHandle>
@@ -77,7 +85,7 @@ export function browserOPFSEnvironment(
 
 async function openTasksDirectory(env: OPFSEnvironment, create = false): Promise<FileSystemDirectoryHandle> {
   const root = await env.getRootDirectory()
-  return root.getDirectoryHandle(OPFS_ROOT_DIR, { create })
+  return root.getDirectoryHandle(OPFS_TASKS_DIRECTORY, { create })
 }
 
 interface OPFSSessionPorts {
@@ -118,33 +126,47 @@ export function reopenOPFSSession(
 async function openOPFSSession(
   ports: OPFSSessionPorts, initialTask: ReceiveTaskRecord, reopened: boolean, signal?: AbortSignal,
 ): Promise<OutputSessionHandle> {
+  let stage: OPFSReservationStage = 'lock'
   let lock: TaskLock | undefined
   let io: ObjectCheckpointCoordinator | undefined
   let directory: FileSystemDirectoryHandle | undefined
   let fileHandle: FileSystemFileHandle | undefined
   try {
     lock = await acquireTaskLock(initialTask.taskId, ports.env.locks)
-    const task = reopened
-      ? await loadLockedReopenableTask(ports.store, initialTask.taskId, 'opfs', signal)
-      : initialTask
     signal?.throwIfAborted()
+    let task = initialTask
+    if (reopened) {
+      stage = 'load_task'
+      task = await loadLockedReopenableTask(ports.store, initialTask.taskId, 'opfs', signal)
+      signal?.throwIfAborted()
+    }
     const target = task.target as OPFSTargetRecord
+    stage = 'directory'
     directory = await openTasksDirectory(ports.env, true)
     signal?.throwIfAborted()
+    stage = 'file_handle'
     fileHandle = await directory.getFileHandle(target.objectName, { create: true })
     signal?.throwIfAborted()
+    stage = 'native_open'
     const nativeFactory = ports.env.openNativeObject ?? openNativeObject
     io = new ObjectCheckpointCoordinator({
-      io: await nativeFactory(fileHandle), operationId: task.taskId, objectId: target.objectName,
+      io: await nativeFactory({ directoryName: OPFS_TASKS_DIRECTORY, objectName: target.objectName }),
+      operationId: task.taskId,
+      objectId: target.objectName,
     })
     signal?.throwIfAborted()
-    const zip = target.isZip ? await ProgressiveZipWriter.open(task.taskId, ports.store, io, ports.diagnostics?.trace) : undefined
-    signal?.throwIfAborted()
+    let zip: ProgressiveZipWriter | undefined
+    if (target.isZip) {
+      stage = 'zip_open'
+      zip = await ProgressiveZipWriter.open(task.taskId, ports.store, io, ports.diagnostics?.trace)
+      signal?.throwIfAborted()
+    }
     const record = beginDownloadAttempt(task)
     const session = new OPFSSessionHandle({
       ...ports, record, fileHandle, directory, io, zip, reopened, lock,
       ...(reopened ? { reopenedFrom: task } : {}),
     })
+    stage = 'store'
     await ports.store.putTask(record)
     emitOutputTrace(ports.diagnostics?.trace, reopened ? 'reopen' : 'output_reservation', {
       backend: 'origin_private', task_id: task.taskId, transition: reopened ? 'authorized' : 'acquired',
@@ -158,7 +180,11 @@ async function openOPFSSession(
     }
     await lock?.release()
     emitOutputTrace(ports.diagnostics?.trace, reopened ? 'reopen' : 'output_reservation', {
-      backend: 'origin_private', task_id: initialTask.taskId, transition: 'failed', error_class: classifyNativeError(error),
+      backend: 'origin_private',
+      task_id: initialTask.taskId,
+      transition: 'failed',
+      stage,
+      error_class: classifyNativeError(error),
     })
     throw error
   }

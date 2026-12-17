@@ -966,9 +966,7 @@ describe('preview fresh download, modal task failure routing, and shareScope vis
     )
 
     // Pre-populate a sealed OPFS record for fileA on shareA; preview download must still start a fresh download.
-    const opfsDir = await (await env.getRootDirectory()).getDirectoryHandle('windshare-tasks', { create: true })
-    const fileHandle = await opfsDir.getFileHandle('task-a.part', { create: true })
-    const nativeIo = await env.openNativeObject!(fileHandle)
+    const nativeIo = await env.openNativeObject!({ directoryName: 'windshare-tasks', objectName: 'task-a.part' })
     await nativeIo.writeAt(0n, new Uint8Array(8))
     await nativeIo.close()
 

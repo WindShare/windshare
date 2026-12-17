@@ -4,6 +4,7 @@ import { ReceiveCoordinator, type ReceiveCoordinatorOptions } from '../../src/ap
 import { DISCONNECT_CHECKPOINT_DELAY_MS } from '../../src/application/receive/disconnect-checkpoint-guard'
 import { ReceiveStorage, type ReceiveStoreAccess } from '../../src/application/receive/receive-storage'
 import * as outputContract from '../../src/output/backends/contract'
+import type { NativeObjectTarget } from '../../src/output/native-object/contracts'
 import { createMemoryOPFSEnv } from '../output/opfs-fixture'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import type { BlockRangeReader } from '../../src/content/broker'
@@ -322,8 +323,8 @@ describe('receive session shutdown', () => {
 
   it.each(['fsa', 'opfs'] as const)('drains an in-flight %s checkpoint and resumes only the missing bytes', async backend => {
     const f = fixture(), { env, root } = createMemoryOPFSEnv()
-    const opfsEnv = { ...env, locks: f.locks, openNativeObject: async (handle: FileSystemFileHandle) => {
-      const io = await env.openNativeObject!(handle)
+    const opfsEnv = { ...env, locks: f.locks, openNativeObject: async (target: NativeObjectTarget) => {
+      const io = await env.openNativeObject!(target)
       return { ...io, close: async () => { await io.close(); f.memory.events.push('io.close') } }
     } }
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue({

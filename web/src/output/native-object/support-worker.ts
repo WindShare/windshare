@@ -1,8 +1,13 @@
-// Probe in the same worker execution context that owns production sync handles.
+import { runNativeSupportProbe } from './support-probe'
+
+// Probe in the same Dedicated Worker context that owns production sync handles.
 const scope = globalThis as unknown as {
-  FileSystemFileHandle?: { prototype: { createSyncAccessHandle?: unknown } }
   postMessage(supported: boolean): void
 }
-scope.postMessage(typeof scope.FileSystemFileHandle?.prototype.createSyncAccessHandle === 'function')
+
+void runNativeSupportProbe().then(
+  supported => scope.postMessage(supported),
+  () => scope.postMessage(false),
+)
 
 export {}
