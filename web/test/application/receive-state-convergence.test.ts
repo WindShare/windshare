@@ -8,6 +8,7 @@ import type { CatalogEntry } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import * as outputContract from '../../src/output/backends/contract'
 import type { BrowserOutputWindow } from '../../src/output/backends/contract'
+import { NativeOutputInitializationError } from '../../src/output/native-object/errors'
 import { ReceiveStore } from '../../src/output/store/database'
 import type { OutputTraceEvent } from '../../src/output/diagnostics'
 import { taskLockName } from '../../src/output/store/tab-lock'
@@ -1038,6 +1039,54 @@ describe('receive capability cache, pre-activation errors, and stale record clea
     expect((onActionError.mock.calls[0]?.[0] as ReceiveBlockedError).reason).toBe('shareEnded')
     expect([...pickedDir.children.keys()]).toEqual([])
     expect([...store.tasks.values()].filter(t => t.backend === 'fsa')).toEqual([])
+
+    await coordinator.dispose()
+  })
+
+  it('refreshes OPFS storage estimate when worker open fails with wrapped QuotaExceededError', async () => {
+    const mib = 1024n * 1024n
+    const largeFile = makeFileEntry(29, 'movie.mp4', 80n * mib)
+    vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
+      indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 200n * mib,
+    }))
+    let estimatedFreeBytes = 200n * mib
+    vi.spyOn(outputContract, 'estimateAvailableStorageBytes').mockImplementation(async () => estimatedFreeBytes)
+
+    const store = new MemoryReceiveStore()
+    vi.spyOn(ReceiveStore, 'open').mockResolvedValue(Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore)
+    const { env } = createMemoryOPFSEnv()
+    const quotaError = new NativeOutputInitializationError(new DOMException('Origin quota full', 'QuotaExceededError'))
+    const { windowPort: baseWin } = createMockDownloadWindow()
+    const windowPort: BrowserOutputWindow = {
+      ...baseWin,
+      indexedDB: { open: vi.fn() } as unknown as IDBFactory,
+      navigator: {
+        storage: {
+          estimate: vi.fn(async () => ({ quota: Number(estimatedFreeBytes), usage: 0 })),
+        } as unknown as StorageManager,
+      },
+    }
+    const actionError = deferred<unknown>()
+    const joined = makeJoinedShare('share-quota', largeFile)
+    const coordinator = new ReceiveCoordinator({
+      windowPort,
+      opfsEnv: {
+        ...env,
+        openNativeObject: async () => { throw quotaError },
+      },
+      currentJoinedShare: () => joined,
+      onActionError: error => actionError.resolve(error),
+    })
+
+    coordinator.refreshOffers(joined)
+    await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+    expect(coordinator.getSnapshot().offers).toMatchObject({ kind: 'ready', primary: { backend: 'opfs' } })
+
+    estimatedFreeBytes = 10n * mib
+    expect(coordinator.startDownload('opfs:file')).toBe(true)
+    expect(await actionError.promise).toBe(quotaError)
+    await waitForSnapshot(coordinator, s => s.offers?.kind === 'unavailable')
+    expect(coordinator.getSnapshot().offers).toMatchObject({ kind: 'unavailable', reason: 'storage-full' })
 
     await coordinator.dispose()
   })

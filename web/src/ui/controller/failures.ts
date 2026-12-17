@@ -5,7 +5,12 @@ import { CryptoError } from '../../crypto/errors'
 import { InitialDescriptorAuthenticationError, isRelayAccessDenied } from '../../receiver/recovery-failure'
 import { FSARestoreTargetMissingError } from '../../output/model'
 import { PreviewRevisionChangedError } from '../../preview/preview'
-import { catalogCapacityReason, isPermissionDeniedError, sourceChangedScope } from '../../transfer/fault'
+import {
+  catalogCapacityReason,
+  isPermissionDeniedError,
+  isQuotaExceededError,
+  sourceChangedScope,
+} from '../../transfer/fault'
 import type { ReceiverFailure } from '../model'
 
 export type ChooseArtifactIntent = 'default' | 'redownload'
@@ -66,6 +71,9 @@ export function mapReceiverFailure(
   }
   if (isPermissionDeniedError(error)) {
     return Object.freeze({ kind: 'permissionDenied', detail: publicError(error) })
+  }
+  if (isQuotaExceededError(error)) {
+    return Object.freeze({ kind: 'save-unavailable', reason: 'storage-full' })
   }
   const catalogLimit = catalogCapacityReason(error)
   if (catalogLimit === 'browser-catalog-limit') {

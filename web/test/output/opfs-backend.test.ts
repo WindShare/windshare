@@ -713,8 +713,8 @@ describe('OPFS abandoned and failed output', () => {
         taskId: 'zip-outage', selection: { shareInstance: 'share', syntheticRoot: 'root', defaultSelected: true, rules: [] },
         selectionKey: 'key', artifact: { kind: 'zip-archive', name: 'Folder.zip' }, lifecycle: initialReceiveState('zip-outage'),
       },
-      store, windowPort, env: { ...env, openNativeObject: async handle => {
-        const io = await env.openNativeObject!(handle)
+      store, windowPort, env: { ...env, openNativeObject: async target => {
+        const io = await env.openNativeObject(target)
         return { ...io, flush: async () => {
           beforeFlush?.()
           await io.flush()

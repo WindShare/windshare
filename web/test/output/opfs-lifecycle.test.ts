@@ -12,7 +12,7 @@ import {
   deleteOPFSTask, exportPartialOPFSZip, openNewOPFSSession, reopenOPFSSession, saveRetainedOPFSTask,
 } from '../../src/output/backends/opfs'
 import type { OutputTraceEvent } from '../../src/output/diagnostics'
-import type { NativeObjectIO } from '../../src/output/native-object/contracts'
+import type { NativeObjectIO, NativeObjectTarget } from '../../src/output/native-object/contracts'
 import type { ReceiveStore } from '../../src/output/store/database'
 import { buildPartialZipBlob } from '../../src/output/zip/progressive-zip'
 import type { SettledTransferJobResult } from '../../src/transfer/job'
@@ -39,8 +39,8 @@ function fixture(artifact: StartBackendTaskInput['artifact'], wrapIO?: (io: Nati
     held = true
     try { await fn({}) } finally { held = false; events.push('lock.release') }
   } } as unknown as LockManager
-  const env = { ...native, locks, openNativeObject: async (handle: FileSystemFileHandle) => {
-    const io = await native.openNativeObject!(handle)
+  const env = { ...native, locks, openNativeObject: async (target: NativeObjectTarget) => {
+    const io = await native.openNativeObject(target)
     const traced = { ...io, close: async () => { await io.close(); events.push('native.close') } }
     return wrapIO?.(traced) ?? traced
   } }

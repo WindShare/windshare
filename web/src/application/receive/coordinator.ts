@@ -62,7 +62,7 @@ import { ExecutionState, WorkspaceTask, type RetainedLocalCommand } from './exec
 import { ReceiveStorage, type ReceiveStoreAccess } from './receive-storage'
 import { RetainedTaskActions, type RetainedActionCallbacks } from './retained-actions'
 import { RetainedTaskInventory } from './retained-inventory'
-import { openNewOutputSession } from './session-opener'
+import { openNewOutputSession, reconcileOpfsOpenFailure } from './session-opener'
 import { ReceiveSessionRunner, type SessionRunCallbacks } from './session-runner'
 import {
   ReceiveBlockedError,
@@ -130,7 +130,7 @@ export class ReceiveCoordinator {
       isDisposed: () => this.#disposed,
       onStateChange: () => this.#publish(),
       onRecovered: () => this.#handleCapabilitiesRecovered(),
-      onStorageEstimateChanged: () => this.#replanOffersForUpdatedStorage(),
+      onCapabilitiesChanged: () => this.#replanOffersForUpdatedCapabilities(),
     })
     this.#inventory = new RetainedTaskInventory({
       storage: this.#storage,
@@ -569,7 +569,7 @@ export class ReceiveCoordinator {
     if (joined !== undefined) this.refreshOffers(joined)
   }
 
-  #replanOffersForUpdatedStorage(): void {
+  #replanOffersForUpdatedCapabilities(): void {
     if (this.#disposed || this.#lastShape === null || this.#offers === null) return
     const capabilities = this.#capabilities.value
     if (capabilities === undefined) return
@@ -593,9 +593,7 @@ export class ReceiveCoordinator {
       try {
         parentHandle = await pickedFolder
       } catch (error) {
-        if (!this.#execution.releaseTransferIfOwned(token)) return
-        this.#publish()
-        if (!isAbortError(error)) this.#dispatchAsyncError(error, callbacks?.onAsyncError)
+        this.#releaseFailedOpen(token, isAbortError(error) ? undefined : error, callbacks?.onAsyncError)
         return
       }
       if (!this.#execution.transitionToOpening(token)) return
@@ -616,9 +614,7 @@ export class ReceiveCoordinator {
     // reserve empty disk placeholders or failed IDB records for a dead session.
     const terminal = this.#connectionBlock
     if (terminal !== null) {
-      if (!this.#execution.releaseTransferIfOwned(token)) return
-      this.#publish()
-      this.#dispatchAsyncError(new ReceiveBlockedError(terminal), callbacks?.onAsyncError)
+      this.#releaseFailedOpen(token, new ReceiveBlockedError(terminal), callbacks?.onAsyncError)
       return
     }
     const { joined, choice, spec, selection, key, display } = request
@@ -643,12 +639,12 @@ export class ReceiveCoordinator {
         signal: this.#lifetimeAbort.signal,
       })
     } catch (error) {
-      if (!this.#execution.releaseTransferIfOwned(token)) return
-      this.#publish()
-      this.#dispatchAsyncError(error, callbacks?.onAsyncError)
+      const reported = choice.backend === 'opfs'
+        ? reconcileOpfsOpenFailure(error, this.#capabilities, choice.estimatedBytes)
+        : error
+      this.#releaseFailedOpen(token, reported, callbacks?.onAsyncError)
       return
     }
-
     if (!this.#execution.ownsTransfer(token)) return this.#sessions.closeUnactivated(session)
     await this.#sessions.run({
       transferToken: token,
@@ -664,6 +660,12 @@ export class ReceiveCoordinator {
       initialLifecycle: initial,
       ...(callbacks === undefined ? {} : { callbacks }),
     })
+  }
+
+  #releaseFailedOpen(token: symbol, error: unknown, customErrorHandler?: (error: unknown) => void): void {
+    if (!this.#execution.releaseTransferIfOwned(token)) return
+    this.#publish()
+    if (error !== undefined) this.#dispatchAsyncError(error, customErrorHandler)
   }
 
   #dispatchAsyncError(error: unknown, custom?: (error: unknown) => void): void {

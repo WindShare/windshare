@@ -372,7 +372,7 @@ describe('receive admission and coordinator', () => {
     expect(workers).toHaveLength(1)
     expect(workers[0]!.terminated).toBe(false)
 
-    workers[0]!.onmessage?.({ data: true } as MessageEvent<unknown>)
+    workers[0]!.onmessage?.({ data: { supported: true } } as MessageEvent<unknown>)
     await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
 
     const offers = coordinator.getSnapshot().offers

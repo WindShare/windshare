@@ -1025,6 +1025,6 @@ describe('FSA directory root reopen boundaries', () => {
       'cycle',
     )
     ;(cyclic as { cause: unknown }).cause = cyclic
-    expect(classifyNativeError(cyclic)).toBe('unknown')
+    expect(classifyNativeError(cyclic)).toBe('unclassified')
   })
 })

@@ -31,7 +31,14 @@ import {
   WebRTCRemoteClosedError,
   WebRTCTransportError,
 } from '../transport/webrtc/errors'
+import {
+  DOM_ERROR_CLASSES,
+  isQuotaExceededErrorName,
+  type NativeErrorClass,
+} from './native-error'
 import type { CatalogCapacityReason, ReceivePauseReason } from './state'
+
+export type { NativeErrorClass } from './native-error'
 
 export const FaultDomain = Object.freeze({
   Protocol: 'protocol',
@@ -201,10 +208,10 @@ export function isQuotaExceededError(error: unknown): boolean {
   ) {
     return true
   }
-  if (error instanceof DOMException) {
-    return error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+  if (error instanceof DOMException || error instanceof Error) {
+    return isQuotaExceededErrorName(error.name)
   }
-  return error instanceof Error && error.name === 'QuotaExceededError'
+  return false
 }
 
 /**
@@ -339,45 +346,17 @@ function isTransientLaneOrTransportError(error: unknown): boolean {
     error instanceof WebRTCChannelClosedError
 }
 
-export type NativeErrorClass =
-  | 'abort'
-  | 'timeout'
-  | 'not_allowed'
-  | 'not_found'
-  | 'invalid_state'
-  | 'quota_exceeded'
-  | 'data'
-  | 'security'
-  | 'not_supported'
-  | 'no_modification_allowed'
-  | 'type_mismatch'
-  | 'unknown'
-
-const DOM_ERROR_CLASSES: Readonly<Record<string, NativeErrorClass>> = Object.freeze({
-  AbortError: 'abort',
-  TimeoutError: 'timeout',
-  NotAllowedError: 'not_allowed',
-  NotFoundError: 'not_found',
-  InvalidStateError: 'invalid_state',
-  QuotaExceededError: 'quota_exceeded',
-  DataError: 'data',
-  SecurityError: 'security',
-  NotSupportedError: 'not_supported',
-  NoModificationAllowedError: 'no_modification_allowed',
-  TypeMismatchError: 'type_mismatch',
-})
-
 const MAX_NATIVE_CAUSE_DEPTH = 8
 
 export function classifyNativeError(error: unknown): NativeErrorClass {
   let current: unknown = error
   for (let depth = 0; depth < MAX_NATIVE_CAUSE_DEPTH; depth++) {
-    if (!(current instanceof DOMException || current instanceof Error)) return 'unknown'
+    if (!(current instanceof DOMException || current instanceof Error)) return 'unclassified'
     const direct = DOM_ERROR_CLASSES[current.name]
     if (direct !== undefined) return direct
     // Unwrap wrapped domain faults so trace logs retain the underlying native exception class.
-    if (!(current instanceof TransferFaultError) || current.cause === undefined) return 'unknown'
+    if (!(current instanceof TransferFaultError) || current.cause === undefined) return 'unclassified'
     current = current.cause
   }
-  return 'unknown'
+  return 'unclassified'
 }
