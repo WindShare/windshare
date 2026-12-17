@@ -154,7 +154,7 @@ func recoverRemountedOperation(t *testing.T, root, action string) {
 		if err := authority.Close(); err != nil {
 			t.Fatal(err)
 		}
-		recoveryAuthority := NewRecoveryAuthority(root)
+		recoveryAuthority := NewRecoveryAuthority(RecoveryConfig{RootPath: root})
 		result, err := recoveryAuthority.Discard(ctx, intent.OperationID())
 		if err != nil || result.State() != RecoveryOperationDiscarded {
 			t.Fatalf("remount discard: %+v %v", result, err)

@@ -82,7 +82,7 @@ func TestPortableDiscardRemovesOnlyPrivateScratchAndPreservesPublicFiles(t *test
 	}
 	stage := onlyPortableStage(t, root)
 
-	recoveryAuthority := NewRecoveryAuthority(root)
+	recoveryAuthority := NewRecoveryAuthority(RecoveryConfig{RootPath: root})
 	result, err := recoveryAuthority.Discard(ctx, intent.OperationID())
 	if err != nil || result.State() != RecoveryOperationDiscarded {
 		t.Fatalf("discard = (%+v, %v), want discarded", result, err)

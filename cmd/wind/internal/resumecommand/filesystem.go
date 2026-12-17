@@ -49,5 +49,5 @@ func (opener filesystemResumeStateInventoryOpener) OpenResumeStateInventory(
 	if opener.recovery == nil {
 		return nil, engine.RecoveryDestinationFailure(engine.ErrRecoveryContract)
 	}
-	return opener.recovery.InspectRecovery(ctx, filesystem.Recovery(rootPath))
+	return opener.recovery.InspectRecovery(ctx, filesystem.Recovery(filesystem.RecoveryConfig{RootPath: rootPath}))
 }

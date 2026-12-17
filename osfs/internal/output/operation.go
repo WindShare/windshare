@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"sync"
-	"time"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
@@ -514,103 +513,12 @@ func (op *Operation) Retirement() OperationRetirement {
 	return op.retirement
 }
 
-// Discard retires the operation and drops its unfinished output, including a
-// verified result root that delivered no files and holds only empty directories.
-func (op *Operation) Discard(ctx context.Context) error {
-	return op.retire(ctx, retireDiscardOutput)
-}
-
-// Retire removes only a finished operation's private scratch directory; every
-// destination entry, including published empty directories, stays.
-func (op *Operation) Retire(ctx context.Context) error {
-	return op.retire(ctx, retireScratchOnly)
-}
-
-func (op *Operation) retire(ctx context.Context, mode retirementMode) error {
-	if op == nil || op.authority == nil || ctx == nil {
-		return transfer.ErrInvalidOutputBinding
-	}
-	a := op.authority
-	a.mu.Lock()
-	if a.closed || a.operation != op || op.closed || op.completed || op.opened || a.root == nil {
-		a.mu.Unlock()
-		return transfer.ErrInvalidOutputBinding
-	}
-	if err := ctx.Err(); err != nil {
-		a.mu.Unlock()
-		return err
-	}
-	// Detach the operation and stop this authority from starting new work while
-	// leaving a.root owned by Authority.Close, matching Session.FinalizeTree.
-	a.operation = nil
-	a.admission = nil
-	root := a.root
-	a.stage = stageStopped
-	opDirName := op.opDirName
-	var (
-		meta         taskMeta
-		hasDelivered bool
-	)
-	if op.journal != nil {
-		meta, hasDelivered = op.journal.retirementSnapshot()
-	}
-	a.mu.Unlock()
-
-	var marker verifiedMarkerRoot
-	defer marker.close()
-	// Acquire the directory lock before closing op so task.lock is never
-	// released ahead of directory removal; empty result-root pruning also runs
-	// under dirLock after opDir is gone so concurrent admissions cannot collide
-	// with a still-unpruned folder.
-	hooks := op.retirementHooksFor(ctx, mode, root, meta, hasDelivered, &marker, containerfs.SetDirModifiedTime)
-	retired, retireErr := retireControlDir(root, opDirName, hooks)
-	op.recordRetirement(retired)
-	if retireErr != nil {
-		nativeClass, _ := ClassifyNativeError(retireErr)
-		emitTrace(a.diagnostics, traceEvent{
-			component:    "session",
-			operation:    mode.traceOperation(),
-			decision:     retirementFailureDecision(retired),
-			failed:       true,
-			failureStage: FailureClose,
-			nativeClass:  nativeClass,
-			bindingID:    a.bindingID,
-			operationID:  op.intent.OperationID(),
-			intentDigest: op.intent.Digest(),
-		})
-		return wrapRetirementFailure(retireErr)
-	}
-	return nil
-}
-
-func (op *Operation) recordRetirement(retired bool) {
-	state := OperationCleanupPending
-	if retired {
-		state = OperationRetired
-	}
-	op.authority.mu.Lock()
-	op.retirement = state
-	op.authority.mu.Unlock()
-}
-
-func retirementFailureDecision(retired bool) string {
-	if retired {
-		return "close_failed"
-	}
-	return "cleanup_pending"
-}
-
-func (op *Operation) closeResources() error {
-	if op == nil || op.closed {
+func (op *Operation) closeScratchResources() error {
+	if op == nil {
 		return nil
 	}
 	op.refreshNameAdjustments()
-	op.closed = true
 	var err error
-	if op.ownsRes && op.resultDir != nil {
-		err = errors.Join(err, op.resultDir.Close())
-		op.resultDir = nil
-	}
 	if op.journal != nil {
 		err = errors.Join(err, op.journal.close())
 		op.journal = nil
@@ -626,39 +534,24 @@ func (op *Operation) closeResources() error {
 	return err
 }
 
-func (op *Operation) retirementHooks() operationRetirementHooks {
-	return op.retirementHooksWith(containerfs.SetDirModifiedTime)
+func (op *Operation) closeResultResource() error {
+	if op == nil {
+		return nil
+	}
+	op.closed = true
+	if op.ownsRes && op.resultDir != nil {
+		err := op.resultDir.Close()
+		op.resultDir = nil
+		return err
+	}
+	return nil
 }
 
-func (op *Operation) retirementHooksWith(restoreTime func(*containerfs.Dir, time.Time) error) operationRetirementHooks {
-	var meta taskMeta
-	if op.journal != nil {
-		meta = op.journal.meta()
+func (op *Operation) closeResources() error {
+	if op == nil || op.closed {
+		return nil
 	}
-	return op.retirementHooksFor(context.Background(), retireScratchOnly, nil, meta, false, nil, restoreTime)
-}
-
-func (op *Operation) markCleanupPendingBestEffort(mode retirementMode) {
-	if op == nil || op.closed || op.journal == nil {
-		return
-	}
-	if op.journal.meta().cleanupPending() {
-		return
-	}
-	if err := op.journal.recordLifecycle(mode.pendingLifecycle(), AttentionCleanup); err != nil && op.authority != nil {
-		nativeClass, _ := ClassifyNativeError(err)
-		emitTrace(op.authority.diagnostics, traceEvent{
-			component:    "session",
-			operation:    "mark_cleanup_pending",
-			decision:     "failed",
-			failed:       true,
-			failureStage: FailureDurability,
-			nativeClass:  nativeClass,
-			bindingID:    op.authority.bindingID,
-			operationID:  op.intent.OperationID(),
-			intentDigest: op.intent.Digest(),
-		})
-	}
+	return errors.Join(op.closeResultResource(), op.closeScratchResources())
 }
 
 func ensureControlDir(root *containerfs.Dir) (*containerfs.Dir, error) {

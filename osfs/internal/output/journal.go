@@ -500,7 +500,17 @@ func partFileName(fileID catalog.FileID, locatorDigest transfer.MaterializationL
 // identifiable for CLI retry, while inspectOperationDir recognizes an empty
 // leftover <opID> directory as cleanup-pending if the final rmdir fails.
 func removeOperationDirectory(ctrlDir *containerfs.Dir, opDirName string) error {
-	return removeChildTreeDeferred(ctrlDir, opDirName, journalFileName)
+	return removeOperationDirectoryWith(ctrlDir, opDirName, nil)
+}
+
+// removeOperationDirectoryWith deletes non-journal entries first, then runs
+// beforeJournal (when non-nil) while state.log is still intact, and finally
+// unlinks state.log and removes opDirName. Keeping beforeJournal between
+// staging teardown and journal removal guarantees that a locked .part file
+// preserves external ownership markers for retry while a marker-removal
+// storage error still preserves state.log for retry.
+func removeOperationDirectoryWith(ctrlDir *containerfs.Dir, opDirName string, beforeJournal func() error) error {
+	return removeChildTreeDeferred(ctrlDir, opDirName, journalFileName, beforeJournal)
 }
 
 func isEmptyDir(dir *containerfs.Dir) (bool, error) {
@@ -512,12 +522,15 @@ func isEmptyDir(dir *containerfs.Dir) (bool, error) {
 }
 
 func removeChildTree(parent *containerfs.Dir, name string) error {
-	return removeChildTreeDeferred(parent, name, "")
+	return removeChildTreeDeferred(parent, name, "", nil)
 }
 
-func removeChildTreeDeferred(parent *containerfs.Dir, name, deferChild string) error {
+func removeChildTreeDeferred(parent *containerfs.Dir, name, deferChild string, beforeDeferred func() error) error {
 	dir, err := containerfs.OpenChildDir(parent, name)
 	if errors.Is(err, fs.ErrNotExist) {
+		if beforeDeferred != nil {
+			return beforeDeferred()
+		}
 		return nil
 	}
 	if err != nil {
@@ -535,6 +548,9 @@ func removeChildTreeDeferred(parent *containerfs.Dir, name, deferChild string) e
 			continue
 		}
 		removeErr = errors.Join(removeErr, removeChildEntry(dir, child))
+	}
+	if removeErr == nil && beforeDeferred != nil {
+		removeErr = errors.Join(removeErr, beforeDeferred())
 	}
 	if removeErr == nil && deferredPresent {
 		removeErr = errors.Join(removeErr, removeChildEntry(dir, deferChild))

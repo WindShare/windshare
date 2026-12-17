@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -253,8 +254,7 @@ func TestDiscardOperationPrunesDiscardPendingEmptyResultRoot(t *testing.T) {
 	result := filepath.Join(root, "aborted")
 	mkdirAll(t, filepath.Join(result, "sub"))
 
-	meta, hasDelivered := op.journal.retirementSnapshot()
-	hooks := op.retirementHooksFor(t.Context(), retireDiscardOutput, auth.root, meta, hasDelivered, nil, containerfs.SetDirModifiedTime)
+	hooks := op.buildRetirementHooks(retireDiscardOutput, nil)
 	openErr := fs.ErrPermission
 	retired, err := retireControlDirWith(
 		auth.root,
@@ -325,9 +325,9 @@ func TestDiscardOperationKeepsResultRootAfterDeliveredFilesMoved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := DiscardOperationWithDiagnostics(t.Context(), root, intent.OperationID(), stream.Sink())
+	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), intent.OperationID())
 	if err != nil || summary.State() != RecoveryOperationDiscarded {
-		t.Fatalf("DiscardOperationWithDiagnostics = (%+v, %v)", summary, err)
+		t.Fatalf("Recovery.Discard = (%+v, %v)", summary, err)
 	}
 	requirePresent(t, userSubdir)
 	requirePruneTraceDecision(t, stream, "kept_delivered")
@@ -389,9 +389,9 @@ func TestDiscardOperationRemovesRetainedEmptyMarkerResultRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := DiscardOperationWithDiagnostics(t.Context(), root, id, stream.Sink())
+	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
 	if err != nil || summary.State() != RecoveryOperationDiscarded {
-		t.Fatalf("DiscardOperationWithDiagnostics(marker) = (%+v, %v)", summary, err)
+		t.Fatalf("Recovery.Discard(marker) = (%+v, %v)", summary, err)
 	}
 	requireDiscarded(t, marker)
 	requireDiscarded(t, result)
@@ -413,9 +413,9 @@ func TestDiscardOperationKeepsTamperedMarkerResultRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := DiscardOperationWithDiagnostics(t.Context(), root, id, stream.Sink())
+	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
 	if err != nil || summary.State() != RecoveryOperationDiscarded {
-		t.Fatalf("DiscardOperationWithDiagnostics(tampered) = (%+v, %v)", summary, err)
+		t.Fatalf("Recovery.Discard(tampered) = (%+v, %v)", summary, err)
 	}
 	requirePresent(t, result, marker)
 	requirePruneTraceDecision(t, stream, "kept_identity_mismatch")
@@ -505,4 +505,176 @@ func TestOperationRetireFailureEmitsRetireOperationTrace(t *testing.T) {
 	}
 	requirePresent(t, inner)
 	requireDiscarded(t, filepath.Join(root, ControlDirName))
+}
+
+// blockScratchStagingRemoval injects a transient removal failure for a
+// non-journal entry inside opDir while keeping opDir itself writable so
+// state.log can still record discard_pending.
+func blockScratchStagingRemoval(t *testing.T, opDir string) (release func()) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		partPath := filepath.Join(opDir, "staging.part")
+		if err := os.WriteFile(partPath, []byte("partial"), privateFileMode); err != nil {
+			t.Fatal(err)
+		}
+		// os.Open omits FILE_SHARE_DELETE on Windows, blocking unlink until closed.
+		held, err := os.Open(partPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		released := false
+		release = func() {
+			if !released {
+				released = true
+				_ = held.Close()
+			}
+		}
+		t.Cleanup(release)
+		return release
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not block deletion as root")
+	}
+	blockedDir := filepath.Join(opDir, "blocked")
+	mkdirAll(t, blockedDir)
+	if err := os.WriteFile(filepath.Join(blockedDir, "staging.part"), []byte("partial"), privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blockedDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	release = func() {
+		if !released {
+			released = true
+			_ = os.Chmod(blockedDir, 0o700)
+		}
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// A transient staging removal failure (such as a locked .part file) must leave
+// the reservation marker intact across both active Operation.Discard and offline
+// DiscardOperation so retrying still verifies and prunes the empty result root
+// rather than failing with kept_identity_mismatch.
+func TestMarkerDiscardPreservesMarkerAcrossStagingFailureAndPrunesOnRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		active bool
+	}{
+		{"active", true},
+		{"offline", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, op, marker := openMarkerReservation(t)
+			root, id, opDir, result := owner.root.Path(), op.intent.OperationID(), op.opDir.Path(), op.resultDir.Path()
+			mkdirAll(t, filepath.Join(result, "nested"))
+
+			releaseBlock := blockScratchStagingRemoval(t, opDir)
+			if tc.active {
+				if err := op.Discard(t.Context()); err == nil || op.Retirement() != OperationCleanupPending {
+					t.Fatalf("first Operation.Discard = (retirement=%v, err=%v), want cleanup-pending with error", op.Retirement(), err)
+				}
+				if err := owner.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := owner.Close(); err != nil {
+					t.Fatal(err)
+				}
+				firstSummary, firstErr := DiscardOperation(t.Context(), root, id)
+				if firstErr == nil || firstSummary.State() != RecoveryOperationCleanupPending {
+					t.Fatalf("first DiscardOperation = (%+v, %v), want cleanup-pending with error", firstSummary, firstErr)
+				}
+			}
+			requirePresent(t, marker, result)
+
+			releaseBlock()
+			stream, err := diagnostics.NewStream(16, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retrySummary, retryErr := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
+			if retryErr != nil || retrySummary.State() != RecoveryOperationDiscarded {
+				t.Fatalf("retry Recovery.Discard = (%+v, %v)", retrySummary, retryErr)
+			}
+			requireDiscarded(t, marker)
+			requireDiscarded(t, result)
+			requireDiscarded(t, filepath.Join(root, ControlDirName))
+			requirePruneTraceDecision(t, stream, "removed")
+		})
+	}
+}
+
+// When active Discard cannot open root/<name> by name on a rootByMarker volume,
+// fallbackDir must still remove its own marker so scratch retirement succeeds
+// while pruneEmptyResultRoot surfaces kept_unavailable with the open error.
+func TestPrepareMarkerForRetirementFallsBackToOpenHandleOnOpenError(t *testing.T) {
+	owner, op, marker := openMarkerReservation(t)
+	meta := op.journal.meta()
+	res, _ := meta.Intent.MaterializationPlan().DestinationReservation()
+	result := op.resultDir.Path()
+
+	closedRoot, err := containerfs.OpenExistingContainer(owner.root.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := closedRoot.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Offline mode (no fallback handle) must propagate the open error so
+	// state.log stays intact until the marker can be inspected and removed.
+	_, _, offlineErr := prepareMarkerForRetirement(closedRoot, nil, res, containerfs.SetDirModifiedTime, true)
+	if !errors.Is(offlineErr, fs.ErrClosed) {
+		t.Fatalf("prepareMarkerForRetirement(offline, closed root) err = %v, want fs.ErrClosed", offlineErr)
+	}
+	requirePresent(t, marker)
+
+	// Active mode (open fallbackDir) cleans the marker via fallbackDir without
+	// failing retirement, and carries the open error to pruneEmptyResultRoot.
+	verified, mtimeDenied, activeErr := prepareMarkerForRetirement(closedRoot, op.resultDir, res, containerfs.SetDirModifiedTime, true)
+	defer verified.close()
+	if activeErr != nil || mtimeDenied || verified.dir != nil || !verified.unavailable || !errors.Is(verified.err, fs.ErrClosed) {
+		t.Fatalf("prepareMarkerForRetirement(active, closed root) = (verified=%+v denied=%t err=%v)", verified, mtimeDenied, activeErr)
+	}
+	requireDiscarded(t, marker)
+
+	decision, pruneErr := pruneEmptyResultRoot(t.Context(), owner.root, meta, &verified)
+	if decision != "kept_unavailable" || !errors.Is(pruneErr, fs.ErrClosed) {
+		t.Fatalf("pruneEmptyResultRoot = (%q, %v), want (kept_unavailable, fs.ErrClosed)", decision, pruneErr)
+	}
+	requirePresent(t, result)
+}
+
+// Empty result-root pruning must run without acquiring or holding dirLock so
+// recursive directory walks never block unrelated concurrent operations.
+func TestPruneEmptyResultRootDoesNotContendOnDirLock(t *testing.T) {
+	root := t.TempDir()
+	auth, op, _ := openActiveResultRootOp(t, root, 0xae, "photos")
+	meta := op.journal.meta()
+	result := filepath.Join(root, "photos")
+	mkdirAll(t, filepath.Join(result, "a", "b"))
+	if err := auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rootDir, err := containerfs.OpenExistingContainer(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootDir.Close()
+
+	dirLock, err := containerfs.AcquireDirLock(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirLock.Close()
+
+	decision, pruneErr := pruneEmptyResultRoot(t.Context(), rootDir, meta, nil)
+	if decision != "removed" || pruneErr != nil {
+		t.Fatalf("pruneEmptyResultRoot while dirLock held = (%q, %v), want (removed, nil)", decision, pruneErr)
+	}
+	requireDiscarded(t, result)
 }

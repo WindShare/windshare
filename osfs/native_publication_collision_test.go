@@ -62,7 +62,7 @@ func TestPortablePublicationCollisionRetainsDiscardAuthority(t *testing.T) {
 	}
 
 	// Discard must delete only private staged data and preserve the user's colliding file.
-	recoveryAuthority := NewRecoveryAuthority(root)
+	recoveryAuthority := NewRecoveryAuthority(RecoveryConfig{RootPath: root})
 	result, err := recoveryAuthority.Discard(ctx, intent.OperationID())
 	if err != nil || result.State() != RecoveryOperationDiscarded {
 		t.Fatalf("discard after publication collision: %v %v", result.State(), err)
@@ -118,7 +118,7 @@ func TestPortableResumePreflightCollisionRetainsDiscardAuthority(t *testing.T) {
 	}
 
 	// Discard must delete only private staged data and preserve the user's colliding file.
-	recoveryAuthority := NewRecoveryAuthority(root)
+	recoveryAuthority := NewRecoveryAuthority(RecoveryConfig{RootPath: root})
 	result, err := recoveryAuthority.Discard(ctx, intent.OperationID())
 	if err != nil || result.State() != RecoveryOperationDiscarded {
 		t.Fatalf("discard after preflight collision: %v %v", result.State(), err)

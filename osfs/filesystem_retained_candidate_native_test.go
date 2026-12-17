@@ -103,7 +103,7 @@ func newRetainedCandidateFixture(t *testing.T, name string, seed byte) retainedC
 
 func listRetainedCandidate(t *testing.T, fixture retainedCandidateFixture) *RecoveryAuthority {
 	t.Helper()
-	resume := NewRecoveryAuthority(fixture.root)
+	resume := NewRecoveryAuthority(RecoveryConfig{RootPath: fixture.root})
 	inventory, err := resume.List(context.Background())
 	summaries := inventory.Summaries()
 	if err != nil || inventory.Status() != RecoveryListReady ||
