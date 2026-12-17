@@ -13,10 +13,10 @@ import type { Restrictions, Target } from './model'
 export interface AccessProps {
   api: AuthorityClient
   restrictions: Restrictions
-  saved: (value: Restrictions) => void
+  acceptRestrictions: (value: Restrictions) => void
 }
 
-export function DirectRestriction({ target, api, saved, blocked }: Pick<AccessProps, 'api' | 'saved'> & { target: Target; blocked: boolean }) {
+export function DirectRestriction({ target, api, acceptRestrictions, blocked }: Pick<AccessProps, 'api' | 'acceptRestrictions'> & { target: Target; blocked: boolean }) {
   const t = useCopy(networkCopy)
   const action = useAction()
   const actionLabel = blocked ? t.removeRestriction : t.restrictRelay
@@ -24,7 +24,7 @@ export function DirectRestriction({ target, api, saved, blocked }: Pick<AccessPr
     <div><h3>{target.kind === 'account' ? t.directAccount : t.directShare}</h3>
       <Badge tone={blocked ? 'warning' : 'neutral'}>{blocked ? t.restricted : t.noDirectRestriction}</Badge></div>
     <button className={'secondary' + (blocked ? '' : ' danger-text')} disabled={action.busy} onClick={() => void action.run(async () => {
-      saved(await api.restrict(target, !blocked))
+      acceptRestrictions(await api.restrict(target, !blocked))
       if (blocked) return message(networkCopy, target.kind === 'share' ? 'shareAllowed' : 'accountAllowed')
       return message(networkCopy, target.kind === 'share' ? 'shareRestricted' : 'accountRestricted')
     })}>{action.busy ? t.saving : actionLabel}</button>
@@ -48,7 +48,7 @@ export function RestrictionsView(access: AccessProps) {
         active.current = controller
         const next = await access.api.restrictionsSince(access.restrictions.version, controller.signal)
         if (controller.signal.aborted) return
-        if (next) access.saved(next)
+        if (next) access.acceptRestrictions(next)
         setTarget({ kind: 'share', id })
       })
     }}><div className="field"><label htmlFor="target-id">{t.shareId}</label>
@@ -64,14 +64,14 @@ export function RestrictionsView(access: AccessProps) {
   </div>
 }
 
-function RestrictionList({ kind, api, restrictions, saved }: AccessProps & { kind: Target['kind'] }) {
+function RestrictionList({ kind, api, restrictions, acceptRestrictions }: AccessProps & { kind: Target['kind'] }) {
   const t = useCopy(networkCopy)
   const action = useAction()
   const accounts = kind === 'account'
   const entries = accounts ? restrictions.accounts : restrictions.shares
   function remove(id: number[]) {
     void action.run(async () => {
-      saved(await api.restrict({ kind, id }, false))
+      acceptRestrictions(await api.restrict({ kind, id }, false))
       return message(networkCopy, accounts ? 'accountAllowed' : 'shareAllowed')
     })
   }

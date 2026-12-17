@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useReducer, useState } from 'react'
 import { useAction, useResource, type Feedback } from '../ui/activity'
 import { ChangePasswordDialog, Login } from '../ui/forms'
 import { Icon } from '../ui/Icon'
@@ -41,18 +41,27 @@ function WorkspaceRefreshAction({ busy, idleLabel, busyLabel, onRefresh }: {
   </button>
 }
 
-function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refreshing, error }: {
+function newerRestrictions(current: Restrictions, incoming: Restrictions): Restrictions {
+  return incoming.version > current.version ? incoming : current
+}
+
+function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, retry, refreshing, error }: {
   api: AuthorityClient; snapshot: Snapshot; update: (merge: (current: Snapshot) => Snapshot) => void
   refresh: () => Promise<void>; loadMoreNodes: () => void; retry: () => void; refreshing: boolean; error: Message | null
 }) {
   const t = useCopy(networkCopy)
   const [page, id] = usePage().split('/')
+  // A lookup, a write receipt and a full refresh can arrive in any order. Only the
+  // restriction version orders them, and none of them should cancel an unrelated read.
+  const [restrictions, acceptRestrictions] = useReducer(newerRestrictions, incoming.restrictions)
+  if (incoming.restrictions.version > restrictions.version) acceptRestrictions(incoming.restrictions)
+  const snapshot = { ...incoming, restrictions }
   const directory = snapshot.directory
   const editor = usePolicyEditor(snapshot.settings)
   const community = page === 'community'
   const policy = page === 'policy'
   const accounts = page === 'accounts' || page === 'account'
-  const restrictions = page === 'restrictions'
+  const showingRestrictions = page === 'restrictions'
   const [accountRevision, setAccountRevision] = useState({ list: 0, detail: 0 })
   const [nodeRevision, setNodeRevision] = useState(0)
   const communityResource = useCommunity(api, community)
@@ -71,11 +80,7 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     } }))
   }
 
-  const access = {
-    api, restrictions: snapshot.restrictions,
-    saved: (restrictions: Restrictions) => update(current => restrictions.version < current.restrictions.version
-      ? current : { ...current, restrictions }),
-  }
+  const access = { api, restrictions, acceptRestrictions }
 
   function refreshCurrent(): Promise<void> {
     if (page === 'accounts') setAccountRevision(current => ({ ...current, list: current.list + 1 }))
@@ -99,7 +104,7 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     view = <Community resource={communityResource} />
   } else if (accounts) {
     view = <Accounts {...access} snapshot={snapshot} revision={accountRevision} refresh={refresh} selectedId={page === 'account' ? id ?? '' : undefined} />
-  } else if (restrictions) {
+  } else if (showingRestrictions) {
     view = <RestrictionsView {...access} />
   } else {
     view = <Nodes page={snapshot.node_page} directory={directory} loading={refreshing} loadMore={loadMoreNodes} />
@@ -109,9 +114,9 @@ function Dashboard({ api, snapshot, update, refresh, loadMoreNodes, retry, refre
     : <WorkspaceRefreshAction busy={refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
-      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !restrictions && !policy && !accounts },
+      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !showingRestrictions && !policy && !accounts },
       { href: '#accounts', label: t.accounts, icon: 'user', current: accounts },
-      { href: '#restrictions', label: t.restrictions, icon: 'shield', current: restrictions },
+      { href: '#restrictions', label: t.restrictions, icon: 'shield', current: showingRestrictions },
       { href: '#policy', label: t.policy, icon: 'policy', current: policy },
       { href: '#community', label: t.community, icon: 'globe', current: community },
     ]} action={refreshAction} />
