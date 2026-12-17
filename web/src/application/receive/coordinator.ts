@@ -27,7 +27,7 @@ import {
   type RestorePlatformNavigator,
 } from '../../output/names/restore-plan'
 import type { SelectionShape } from '../../transfer/discovery'
-import { classifyNativeError, isAbortError, isQuotaExceededError } from '../../transfer/fault'
+import { classifyNativeError, isAbortError } from '../../transfer/fault'
 import {
   artifactRootPath,
   createTaskId,
@@ -62,7 +62,7 @@ import { ExecutionState, WorkspaceTask, type RetainedLocalCommand } from './exec
 import { ReceiveStorage, type ReceiveStoreAccess } from './receive-storage'
 import { RetainedTaskActions, type RetainedActionCallbacks } from './retained-actions'
 import { RetainedTaskInventory } from './retained-inventory'
-import { openNewOutputSession } from './session-opener'
+import { openNewOutputSession, reconcileOpfsOpenFailure } from './session-opener'
 import { ReceiveSessionRunner, type SessionRunCallbacks } from './session-runner'
 import {
   ReceiveBlockedError,
@@ -130,7 +130,7 @@ export class ReceiveCoordinator {
       isDisposed: () => this.#disposed,
       onStateChange: () => this.#publish(),
       onRecovered: () => this.#handleCapabilitiesRecovered(),
-      onStorageEstimateChanged: () => this.#replanOffersForUpdatedStorage(),
+      onCapabilitiesChanged: () => this.#replanOffersForUpdatedCapabilities(),
     })
     this.#inventory = new RetainedTaskInventory({
       storage: this.#storage,
@@ -569,7 +569,7 @@ export class ReceiveCoordinator {
     if (joined !== undefined) this.refreshOffers(joined)
   }
 
-  #replanOffersForUpdatedStorage(): void {
+  #replanOffersForUpdatedCapabilities(): void {
     if (this.#disposed || this.#lastShape === null || this.#offers === null) return
     const capabilities = this.#capabilities.value
     if (capabilities === undefined) return
@@ -639,10 +639,10 @@ export class ReceiveCoordinator {
         signal: this.#lifetimeAbort.signal,
       })
     } catch (error) {
-      if (choice.backend === 'opfs' && isQuotaExceededError(error)) {
-        void this.#capabilities.refreshStorageEstimate()
-      }
-      this.#releaseFailedOpen(token, error, callbacks?.onAsyncError)
+      const reported = choice.backend === 'opfs'
+        ? reconcileOpfsOpenFailure(error, this.#capabilities, choice.estimatedBytes)
+        : error
+      this.#releaseFailedOpen(token, reported, callbacks?.onAsyncError)
       return
     }
     if (!this.#execution.ownsTransfer(token)) return this.#sessions.closeUnactivated(session)

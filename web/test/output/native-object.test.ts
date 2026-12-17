@@ -337,6 +337,14 @@ describe('probeNativeObjectSupport', () => {
     const p2 = probeNativeObjectSupport({ Worker })
     workers[1]!.onmessage?.({ data: 'corrupted' } as MessageEvent<unknown>)
     expect(await p2).toEqual({ supported: false, stage: 'worker', errorClass: 'unclassified' })
+
+    const p3 = probeNativeObjectSupport({ Worker })
+    workers[2]!.onerror?.({ error: new DOMException('blocked by CSP', 'SecurityError') } as ErrorEvent)
+    expect(await p3).toEqual({ supported: false, stage: 'worker', errorClass: 'security' })
+
+    const p4 = probeNativeObjectSupport({ Worker })
+    workers[3]!.onerror?.({} as ErrorEvent)
+    expect(await p4).toEqual({ supported: false, stage: 'worker', errorClass: 'unclassified' })
   })
 })
 
@@ -357,6 +365,7 @@ describe('classifyNativeError, quota fault preservation, and OPFS reservation di
   ] as const)('preserves QuotaExceeded fault semantics when NativeOutputInitializationError wraps %s', name => {
     const error = new NativeOutputInitializationError(new DOMException('origin full', name))
     expect(error.fault.code).toBe(OutputFaultCode.QuotaExceeded)
+    expect(error.message).toBe('Browser storage is full')
     expect(isQuotaExceededError(error)).toBe(true)
     expect(storagePauseReason(error)).toBe('storage-full')
     expect(classifyNativeError(error)).toBe('quota_exceeded')

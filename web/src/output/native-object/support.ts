@@ -69,7 +69,11 @@ export function probeNativeObjectSupport(
     )
     signal?.addEventListener('abort', onAbort, { once: true })
     worker.onmessage = event => finish(parseProbeResult(event.data))
-    worker.onerror = () => finish(Object.freeze({ supported: false, stage: 'worker', errorClass: 'unclassified' }))
+    worker.onerror = event => finish(Object.freeze({
+      supported: false,
+      stage: 'worker',
+      errorClass: classifyNativeError(event?.error),
+    }))
     worker.onmessageerror = () => finish(Object.freeze({ supported: false, stage: 'worker', errorClass: 'unclassified' }))
   })
 }

@@ -87,7 +87,7 @@ export async function probeBrowserOutputCapabilities(
   }
   const storage = windowPort.navigator?.storage
   if (typeof storage?.getDirectory !== 'function') {
-    traceOpfsProbeUnsupported(trace, Object.freeze({ supported: false, stage: 'storage' }))
+    traceOpfsProbeUnsupported(trace, Object.freeze({ stage: 'window_storage' }))
     return Object.freeze({ indexedDb, fsa, opfs: false, portable, availableStorageBytes: null })
   }
   const outcome = await probeNativeObjectSupport(windowPort, signal)
@@ -103,7 +103,10 @@ export async function probeBrowserOutputCapabilities(
 
 function traceOpfsProbeUnsupported(
   trace: OutputTraceSource | undefined,
-  outcome: Extract<NativeSupportProbeResult, { readonly supported: false }>,
+  outcome: Readonly<{
+    stage: Extract<NativeSupportProbeResult, { readonly supported: false }>['stage'] | 'window_storage'
+    errorClass?: Extract<NativeSupportProbeResult, { readonly supported: false }>['errorClass']
+  }>,
 ): void {
   emitOutputTrace(trace, 'output_reservation', {
     backend: 'origin_private',

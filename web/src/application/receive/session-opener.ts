@@ -1,11 +1,19 @@
 import type { SaveBackendKind } from '../../output/model'
-import type { BrowserOutputWindow, OutputSessionHandle, StartBackendTaskInput } from '../../output/backends/contract'
+import {
+  PORTABLE_MAX_BYTES,
+  type BrowserOutputCapabilities,
+  type BrowserOutputWindow,
+  type OutputSessionHandle,
+  type StartBackendTaskInput,
+} from '../../output/backends/contract'
 import { openNewFSASession } from '../../output/backends/fsa'
 import { browserOPFSEnvironment, openNewOPFSSession, type OPFSEnvironment } from '../../output/backends/opfs'
 import { openPortableSession } from '../../output/backends/portable'
 import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
-import { classifyNativeError } from '../../transfer/fault'
+import { NativeOutputInitializationError } from '../../output/native-object/errors'
+import { classifyNativeError, isQuotaExceededError } from '../../transfer/fault'
 import type { ReceiveStoreAccess } from './receive-storage'
+import { SaveUnavailableError } from './single-file'
 
 export interface OpenNewOutputSessionInput extends ReceiveStoreAccess {
   readonly signal: AbortSignal
@@ -57,6 +65,47 @@ export async function openNewOutputSession(input: OpenNewOutputSessionInput): Pr
     windowPort: input.windowPort,
     ...(diagnostics === undefined ? {} : { diagnostics }),
   })
+}
+
+export interface OpfsOpenFailureCapabilities {
+  readonly value: BrowserOutputCapabilities | undefined
+  refreshStorageEstimate(): Promise<void>
+  markOpfsUnsupported(): void
+}
+
+/**
+ * Reconciles cached OPFS capabilities after a zero-write `openNewOutputSession` failure:
+ * - Quota failures refresh storage estimates so offers converge to `storage-full`.
+ * - Deterministic `NotSupportedError` clears cached OPFS support without silently switching
+ *   backends, surfacing `SaveUnavailableError` only when no browser destination remains.
+ * - Transient or ambiguous failures (`dom_unknown`, locks, aborts) leave capabilities intact.
+ */
+export function reconcileOpfsOpenFailure(
+  error: unknown,
+  capabilities: OpfsOpenFailureCapabilities,
+  estimatedBytes: bigint | undefined,
+): unknown {
+  if (isQuotaExceededError(error)) {
+    void capabilities.refreshStorageEstimate()
+    return error
+  }
+  if (error instanceof NativeOutputInitializationError && classifyNativeError(error) === 'not_supported') {
+    capabilities.markOpfsUnsupported()
+    return unavailableAfterOpfsDowngrade(capabilities.value, estimatedBytes) ?? error
+  }
+  return error
+}
+
+function unavailableAfterOpfsDowngrade(
+  caps: BrowserOutputCapabilities | undefined,
+  estimatedBytes: bigint | undefined,
+): SaveUnavailableError | undefined {
+  if (caps === undefined || caps.fsa) return undefined
+  if (!caps.portable) return new SaveUnavailableError('no-safe-destination')
+  if (estimatedBytes !== undefined && estimatedBytes > PORTABLE_MAX_BYTES) {
+    return new SaveUnavailableError('portable-limit-exceeded')
+  }
+  return undefined
 }
 
 export async function closeOutputSession(session: OutputSessionHandle, trace: OutputTraceSource | undefined): Promise<void> {

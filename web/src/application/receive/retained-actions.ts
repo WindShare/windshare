@@ -9,7 +9,7 @@ import type {
 } from '../../output/model'
 import { formatInlineRestoreCommand } from '../../output/names/restore-plan'
 import { TaskBusyError } from '../../output/store/tab-lock'
-import { isPermissionDeniedError } from '../../transfer/fault'
+import { isPermissionDeniedError, isQuotaExceededError } from '../../transfer/fault'
 import {
   artifactRootPath,
   discoveryPathHintsForArtifact,
@@ -265,6 +265,7 @@ export class RetainedTaskActions {
     if (this.#options.isDisposed()) return
     this.#options.execution.releaseTransferIfOwned(token)
     if (isNotFoundError(error)) this.#options.inventory.removeTask(taskId)
+    if (isQuotaExceededError(error)) this.#options.refreshStorageEstimate()
     this.#options.publish()
     await this.#options.inventory.refreshAll()
     const mapped = error instanceof TaskBusyError ? new ReceiveBlockedError('activeInAnotherTab') : error

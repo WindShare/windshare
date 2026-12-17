@@ -212,7 +212,7 @@ describe('probeBrowserOutputCapabilities', () => {
         payload: {
           backend: 'origin_private',
           transition: 'opfs_probe_unsupported',
-          stage: 'storage',
+          stage: 'window_storage',
         },
       },
     ])

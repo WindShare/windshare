@@ -15,7 +15,7 @@ export interface BrowserCapabilityCacheOptions {
   readonly isDisposed: () => boolean
   readonly onStateChange: () => void
   readonly onRecovered?: () => void
-  readonly onStorageEstimateChanged?: () => void
+  readonly onCapabilitiesChanged?: () => void
 }
 
 /**
@@ -30,7 +30,7 @@ export class BrowserCapabilityCache {
   readonly #isDisposed: () => boolean
   readonly #onStateChange: () => void
   readonly #onRecovered: (() => void) | undefined
-  readonly #onStorageEstimateChanged: (() => void) | undefined
+  readonly #onCapabilitiesChanged: (() => void) | undefined
   #value: BrowserOutputCapabilities | undefined
   #pending: Promise<BrowserOutputCapabilities> | undefined
   #state: BrowserCapabilitiesState = 'probing'
@@ -43,7 +43,7 @@ export class BrowserCapabilityCache {
     this.#isDisposed = options.isDisposed
     this.#onStateChange = options.onStateChange
     this.#onRecovered = options.onRecovered
-    this.#onStorageEstimateChanged = options.onStorageEstimateChanged
+    this.#onCapabilitiesChanged = options.onCapabilitiesChanged
   }
 
   get state(): BrowserCapabilitiesState {
@@ -77,6 +77,25 @@ export class BrowserCapabilityCache {
     })
   }
 
+  /**
+   * Clears cached OPFS support after a deterministic `NotSupportedError` during zero-write
+   * worker initialization (e.g. pre-Safari-16.4 async handles). Transient or ambiguous faults
+   * (`dom_unknown`, `quota_exceeded`, lock contention) must never call this method.
+   */
+  markOpfsUnsupported(): void {
+    if (this.#isDisposed()) return
+    this.#storageRefreshEpoch += 1
+    if (this.#value === undefined || !this.#value.opfs) return
+    this.#value = Object.freeze({ ...this.#value, opfs: false, availableStorageBytes: null })
+    emitOutputTrace(this.#outputTrace, 'output_reservation', {
+      backend: 'origin_private',
+      transition: 'capability_downgraded',
+      error_class: 'not_supported',
+    })
+    this.#onStateChange()
+    this.#onCapabilitiesChanged?.()
+  }
+
   async refreshStorageEstimate(): Promise<void> {
     if (this.#isDisposed() || this.#value === undefined || !this.#value.opfs) return
     if (typeof this.#windowPort.navigator?.storage?.estimate !== 'function') return
@@ -93,7 +112,7 @@ export class BrowserCapabilityCache {
     if (nextBytes === null || nextBytes === this.#value.availableStorageBytes) return
     this.#value = Object.freeze({ ...this.#value, availableStorageBytes: nextBytes })
     this.#onStateChange()
-    this.#onStorageEstimateChanged?.()
+    this.#onCapabilitiesChanged?.()
   }
 
   #handleProbeSuccess(
