@@ -31,12 +31,11 @@ by changing configuration. JSON readiness goes to stdout; traces go to stderr.
   `controls_per_source` (8). Replace the former `business` settings before restart.
   Each pool reserves owner and authenticated capacity. Matching live sender
   resumes (including across source IPs when destination per-IP capacity allows)
-  get a bounded temporary sender overlap (up to `ceil(senders / 8)` globally,
-  per IP, and against the public sender ceiling; reported `in_use` may briefly
-  exceed `limit` while displaced sockets close) without consuming control/STOP
-  slots or eroding reserved receiver headroom. If fronting `wsrelay` with Nginx,
-  raise `worker_connections` and `worker_rlimit_nofile` (800 default WebSockets
-  require 1600 proxied connections, exceeding Nginx's default 768 limit).
+  get a bounded temporary sender overlap (up to 1/8, rounded up, of each sender
+  limit: global, per IP, and public) without consuming control/STOP slots or
+  eroding reserved receiver headroom. If fronting `wsrelay` with Nginx, raise
+  `worker_connections` and `worker_rlimit_nofile` (800 default WebSockets
+  require 1600+ proxied connections, exceeding Nginx's default 768 limit).
 - `stun`: `udp_addresses`, optional `admin_address`, and `limits`;
   see [STUN](../../../docs/stun.md).
 - `node` sets services, locality hints, STUN endpoints, optional monthly billing
