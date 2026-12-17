@@ -638,7 +638,13 @@ func discardRetainedOperation(
 	ctx context.Context,
 	retiredRetention ProgressRetention,
 ) error {
-	err := control.Discard(ctx)
+	// Only discarded output may lose its empty result folder; a finished
+	// selection keeps the empty directories it delivered.
+	retire := control.Retire
+	if retiredRetention == RetentionDiscarded {
+		retire = control.Discard
+	}
+	err := retire(ctx)
 	retirement := control.Retirement()
 	switch retirement {
 	case output.OperationRetired:

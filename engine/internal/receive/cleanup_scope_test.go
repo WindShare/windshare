@@ -540,7 +540,8 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 			})
 		})
 		rec := completed.Value.Recovery
-		if authority.discards != 1 || authority.closes != 1 ||
+		// The interactive discard drops output, so it must not merely retire.
+		if authority.discards != 1 || authority.retires != 0 || authority.closes != 1 ||
 			completed.Outcome != task.OutcomePaused || completed.FailureClass != task.FailureNetwork ||
 			completed.Value.CleanupScope != CleanupScopeRuntime ||
 			rec.Retention != RetentionDiscarded || rec.NeedsInspection() || rec.CleanupPending() ||

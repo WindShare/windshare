@@ -3,6 +3,7 @@
 package output
 
 import (
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"os"
@@ -151,4 +152,27 @@ func TestDiscardOperationKeepsRetainedResultRootWithFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	requirePresent(t, kept)
+}
+
+// A finished selection whose only gap is a missing --only target retires its
+// scratch without discarding output: delivered empty directories must stay.
+func TestOperationRetireKeepsResultRootHoldingOnlyEmptyDirectories(t *testing.T) {
+	root := t.TempDir()
+	auth, op, intent := openActiveResultRootOp(t, root, 0xa1, "photos")
+	inner := filepath.Join(root, "photos", "emptydir", "inner")
+	mkdirAll(t, inner)
+
+	if err := op.Retire(t.Context()); err != nil {
+		_ = auth.Close()
+		t.Fatalf("Operation.Retire = %v", err)
+	}
+	if op.Retirement() != OperationRetired {
+		_ = auth.Close()
+		t.Fatalf("Operation.Retirement = %v, want OperationRetired", op.Retirement())
+	}
+	if err := auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requirePresent(t, inner)
+	requireDiscarded(t, filepath.Join(root, ControlDirName, hex.EncodeToString(intent.OperationID().Bytes())))
 }

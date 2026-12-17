@@ -514,7 +514,15 @@ func (op *Operation) Retirement() OperationRetirement {
 	return op.retirement
 }
 
-func (op *Operation) Discard(ctx context.Context) error {
+// Discard retires the operation and drops its unfinished output, including a
+// reserved result folder that holds only empty directories.
+func (op *Operation) Discard(ctx context.Context) error { return op.retire(ctx, true) }
+
+// Retire removes only a finished operation's private scratch directory; every
+// destination entry, including published empty directories, stays.
+func (op *Operation) Retire(ctx context.Context) error { return op.retire(ctx, false) }
+
+func (op *Operation) retire(ctx context.Context, pruneResult bool) error {
 	if op == nil || op.authority == nil || ctx == nil {
 		return transfer.ErrInvalidOutputBinding
 	}
@@ -545,8 +553,8 @@ func (op *Operation) Discard(ctx context.Context) error {
 	// released ahead of directory removal.
 	retired, retireErr := retireControlDir(root, opDirName, op.retirementHooks())
 	op.recordRetirement(retired)
-	if retired {
-		pruneEmptyResultRoot(root, meta)
+	if retired && pruneResult {
+		op.traceResultRootPrune(pruneEmptyResultRoot(root, meta))
 	}
 	if retireErr != nil {
 		nativeClass, _ := ClassifyNativeError(retireErr)

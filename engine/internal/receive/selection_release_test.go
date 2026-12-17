@@ -107,10 +107,12 @@ func TestFullyPublishedMissingSelectionRetiresItsOperation(t *testing.T) {
 				nil,
 				interactive,
 			)
-			if authority.discards != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
+			// A finished selection must retire without discarding output, so its
+			// delivered empty directories survive the missing target.
+			if authority.discards != 1 || authority.retires != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
 				completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
 				!slices.Equal(completed.Value.MissingSelections, []transfer.MissingSelection{{Path: "src/nope"}}) {
-				t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+				t.Fatalf("discards=%d retires=%d completion=%+v", authority.discards, authority.retires, completed)
 			}
 			retired, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
 			if !ok || retired.Payload().Get("reason").Text() != "selection_missing" ||
