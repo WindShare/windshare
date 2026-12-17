@@ -254,7 +254,7 @@ func TestDiscardOperationPrunesDiscardPendingEmptyResultRoot(t *testing.T) {
 	result := filepath.Join(root, "aborted")
 	mkdirAll(t, filepath.Join(result, "sub"))
 
-	hooks := op.buildRetirementHooks(retireDiscardOutput, nil)
+	hooks := op.buildRetirementHooks(newDiscardPrunePlan(retireDiscardOutput, op.journal.meta(), false), nil)
 	openErr := fs.ErrPermission
 	retired, err := retireControlDirWith(
 		auth.root,
@@ -636,7 +636,7 @@ func TestPrepareMarkerForRetirementFallsBackToOpenHandleOnOpenError(t *testing.T
 	// failing retirement, and carries the open error to pruneEmptyResultRoot.
 	verified, mtimeDenied, activeErr := prepareMarkerForRetirement(closedRoot, op.resultDir, res, containerfs.SetDirModifiedTime, true)
 	defer verified.close()
-	if activeErr != nil || mtimeDenied || verified.dir != nil || !verified.unavailable || !errors.Is(verified.err, fs.ErrClosed) {
+	if activeErr != nil || mtimeDenied || verified.dir != nil || verified.state != markerRootUnavailable || !errors.Is(verified.err, fs.ErrClosed) {
 		t.Fatalf("prepareMarkerForRetirement(active, closed root) = (verified=%+v denied=%t err=%v)", verified, mtimeDenied, activeErr)
 	}
 	requireDiscarded(t, marker)
@@ -677,4 +677,154 @@ func TestPruneEmptyResultRootDoesNotContendOnDirLock(t *testing.T) {
 		t.Fatalf("pruneEmptyResultRoot while dirLock held = (%q, %v), want (removed, nil)", decision, pruneErr)
 	}
 	requireDiscarded(t, result)
+}
+
+// Finished 0-file directory operations persist retire_pending before releasing
+// the open journal so even a deletion failure that also blocks post-hoc journal
+// reopening never leaves an active 0-file journal that DiscardOperation would
+// misclassify as a prunable unfinished result root.
+func TestFinishedEmptyDirectoryRetirePersistsIntentBeforeScratchRemoval(t *testing.T) {
+	root := t.TempDir()
+	auth, op, intent := openActiveResultRootOp(t, root, 0xaf, "scaffold")
+	opDir := op.opDir.Path()
+	inner := filepath.Join(root, "scaffold", "empty", "leaf")
+	mkdirAll(t, inner)
+
+	journalPath := filepath.Join(opDir, journalFileName)
+	releaseBlock := blockScratchStagingRemoval(t, opDir)
+	hooks := op.retirementHooks()
+	baseRelease := hooks.release
+	hooks.release = func() error {
+		err := baseRelease()
+		// Make state.log read-only immediately after the active journal closes so
+		// post-failure markOperationCleanupPending cannot append retire_pending.
+		_ = os.Chmod(journalPath, 0o400)
+		return err
+	}
+	t.Cleanup(func() { _ = os.Chmod(journalPath, privateFileMode) })
+
+	retired, retireErr := retireControlDir(auth.root, op.opDirName, hooks)
+	if retired || retireErr == nil {
+		_ = auth.Close()
+		t.Fatalf("retireControlDir(blocked empty-dir retire) = (retired=%t, err=%v), want failure", retired, retireErr)
+	}
+	if err := auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	releaseBlock()
+	if err := os.Chmod(journalPath, privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := DiscardOperation(t.Context(), root, intent.OperationID())
+	if err != nil || summary.State() != RecoveryOperationDiscarded {
+		t.Fatalf("DiscardOperation after failed empty-dir retire = (%+v, %v)", summary, err)
+	}
+	requirePresent(t, inner)
+	requireDiscarded(t, filepath.Join(root, ControlDirName))
+}
+
+func TestCompletedDirectoryWithDeliveredFileWritesZeroExtraMetaRecords(t *testing.T) {
+	root := t.TempDir()
+	auth, op, _ := openActiveResultRootOp(t, root, 0xb0, "photos")
+	if err := op.journal.recordDelivered(deliveredEntry{
+		FileID:    testID16[catalog.FileID](0xb1),
+		Path:      "photos/a.jpg",
+		Revision:  testID16[content.FileRevision](0xb2),
+		ExactSize: 12,
+	}, true); err != nil {
+		_ = auth.Close()
+		t.Fatal(err)
+	}
+
+	metaAppends := 0
+	op.journal.mu.Lock()
+	op.journal.appendHook = func(kind string) error {
+		if kind == "meta" {
+			metaAppends++
+		}
+		return nil
+	}
+	op.journal.mu.Unlock()
+
+	if err := op.Retire(t.Context()); err != nil {
+		_ = auth.Close()
+		t.Fatalf("Operation.Retire(with delivered file) = %v", err)
+	}
+	if err := auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if metaAppends != 0 {
+		t.Fatalf("retiring directory operation with delivered files appended %d extra meta records, want 0", metaAppends)
+	}
+}
+
+func TestPruneEmptyResultRootRespectsVisitedDirBudget(t *testing.T) {
+	root := t.TempDir()
+	auth, op, _ := openActiveResultRootOp(t, root, 0xb3, "deep")
+	meta := op.journal.meta()
+	leaf := filepath.Join(root, "deep", "a", "b")
+	mkdirAll(t, leaf)
+	if err := auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rootDir, err := containerfs.OpenExistingContainer(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootDir.Close()
+
+	// The tree contains 3 directories (deep, deep/a, deep/a/b); a budget of 2
+	// must stop during Pass 1 and keep the entire tree untouched.
+	decision, pruneErr := pruneEmptyResultRootWithLimit(t.Context(), rootDir, meta, nil, 2)
+	if decision != "kept_limit" || pruneErr != nil {
+		t.Fatalf("pruneEmptyResultRootWithLimit(budget=2) = (%q, %v), want (kept_limit, nil)", decision, pruneErr)
+	}
+	requirePresent(t, leaf)
+}
+
+func TestPruneEmptyResultRootReportsAlreadyAbsentWhenUserRemovedRoot(t *testing.T) {
+	t.Run("native-id", func(t *testing.T) {
+		root := t.TempDir()
+		auth, _, intent := openActiveResultRootOp(t, root, 0xb4, "gone")
+		result := filepath.Join(root, "gone")
+		if err := auth.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(result); err != nil {
+			t.Fatal(err)
+		}
+
+		stream, err := diagnostics.NewStream(16, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), intent.OperationID())
+		if err != nil || summary.State() != RecoveryOperationDiscarded {
+			t.Fatalf("Recovery.Discard(absent native-id root) = (%+v, %v)", summary, err)
+		}
+		requirePruneTraceDecision(t, stream, "already_absent")
+	})
+
+	t.Run("marker-offline", func(t *testing.T) {
+		owner, op, _ := openMarkerReservation(t)
+		root, id, result := owner.root.Path(), op.intent.OperationID(), op.resultDir.Path()
+		if err := owner.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(result); err != nil {
+			t.Fatal(err)
+		}
+
+		stream, err := diagnostics.NewStream(16, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
+		if err != nil || summary.State() != RecoveryOperationDiscarded {
+			t.Fatalf("Recovery.Discard(absent marker root) = (%+v, %v)", summary, err)
+		}
+		requirePruneTraceDecision(t, stream, "already_absent")
+	})
 }

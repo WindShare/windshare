@@ -158,14 +158,23 @@ func removeResultMarker(
 	return true, false, errors.Join(restoreErr, closeErr)
 }
 
+type markerRootState uint8
+
+const (
+	markerRootIdentityMismatch markerRootState = iota
+	markerRootVerified
+	markerRootAbsent
+	markerRootUnavailable
+)
+
 // verifiedMarkerRoot carries a result-root handle whose reservation marker was
 // verified and removed at root/<physicalName>, allowing rootByMarker
 // destinations (such as FAT/exFAT/ReFS) to prune safely after scratch
 // retirement and dirLock release without ever following a renamed replacement.
 type verifiedMarkerRoot struct {
-	dir         *containerfs.Dir
-	unavailable bool
-	err         error
+	state markerRootState
+	dir   *containerfs.Dir
+	err   error
 }
 
 func (m *verifiedMarkerRoot) close() {
@@ -207,28 +216,14 @@ func prepareMarkerForRetirement(
 
 	dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
-			var mtimeDenied bool
-			var fbErr error
-			if fallbackDir != nil {
-				_, mtimeDenied, fbErr = removeResultMarker(fallbackDir, res, restoreTime)
-			}
-			return verifiedMarkerRoot{unavailable: true}, mtimeDenied, fbErr
-		}
-		if fallbackDir != nil {
-			// Best-effort pruning must not block active scratch retirement when the
-			// already-open result directory handle can still remove its own marker.
-			_, mtimeDenied, fbErr := removeResultMarker(fallbackDir, res, restoreTime)
-			return verifiedMarkerRoot{unavailable: true, err: err}, mtimeDenied, fbErr
-		}
-		return verifiedMarkerRoot{unavailable: true, err: err}, false, err
+		return prepareMarkerOpenError(fallbackDir, res, restoreTime, err)
 	}
 	removed, mtimeDenied, err := removeResultMarker(dir, res, restoreTime)
 	if err != nil {
 		return verifiedMarkerRoot{}, mtimeDenied, errors.Join(err, dir.Close())
 	}
 	if removed {
-		return verifiedMarkerRoot{dir: dir}, mtimeDenied, nil
+		return verifiedMarkerRoot{state: markerRootVerified, dir: dir}, mtimeDenied, nil
 	}
 	closeErr := dir.Close()
 	if fallbackDir != nil {
@@ -236,6 +231,30 @@ func prepareMarkerForRetirement(
 		return verifiedMarkerRoot{}, mtimeDenied || fbDenied, errors.Join(closeErr, fbErr)
 	}
 	return verifiedMarkerRoot{}, mtimeDenied, closeErr
+}
+
+func prepareMarkerOpenError(
+	fallbackDir *containerfs.Dir,
+	res receivecontract.DestinationReservation,
+	restoreTime func(*containerfs.Dir, time.Time) error,
+	openErr error,
+) (verifiedMarkerRoot, bool, error) {
+	state := markerRootUnavailable
+	reportErr := openErr
+	switch {
+	case errors.Is(openErr, fs.ErrNotExist):
+		state = markerRootAbsent
+		reportErr = nil
+	case errors.Is(openErr, ErrUnsafeNamespace):
+		reportErr = nil
+	}
+	if fallbackDir != nil {
+		// Best-effort pruning must not block active scratch retirement when the
+		// already-open result directory handle can still remove its own marker.
+		_, mtimeDenied, fbErr := removeResultMarker(fallbackDir, res, restoreTime)
+		return verifiedMarkerRoot{state: state, err: reportErr}, mtimeDenied, fbErr
+	}
+	return verifiedMarkerRoot{state: state, err: reportErr}, false, reportErr
 }
 
 func (op *Operation) markerRemover(

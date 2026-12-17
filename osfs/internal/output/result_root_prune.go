@@ -12,32 +12,18 @@ import (
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
-type retirementMode uint8
+// maxPruneVisitedDirs bounds best-effort empty result-root traversal so
+// pathological empty directory trees cannot stall callers with long-lived
+// contexts (such as desktop discard or redownload) indefinitely.
+const maxPruneVisitedDirs = 4096
+
+type emptyWalkStatus uint8
 
 const (
-	// retireScratchOnly retires a completed or finished operation's private
-	// scratch directory while preserving every destination entry, including
-	// delivered empty directories.
-	retireScratchOnly retirementMode = iota
-	// retireDiscardOutput drops an unfinished operation's scratch directory
-	// and prunes its verified result root when no files were delivered and
-	// the tree holds only empty directories.
-	retireDiscardOutput
+	emptyWalkClean emptyWalkStatus = iota
+	emptyWalkNonEmpty
+	emptyWalkLimitExceeded
 )
-
-func (mode retirementMode) pendingLifecycle() string {
-	if mode == retireDiscardOutput {
-		return journalLifecycleDiscardPending
-	}
-	return journalLifecycleRetirePending
-}
-
-func (mode retirementMode) traceOperation() string {
-	if mode == retireDiscardOutput {
-		return "discard_operation"
-	}
-	return "retire_operation"
-}
 
 func hasResultRootReservation(meta taskMeta) bool {
 	res, ok := meta.Intent.MaterializationPlan().DestinationReservation()
@@ -48,7 +34,14 @@ type discardPrunePlan struct {
 	mode          retirementMode
 	hasResultRoot bool
 	hasDelivered  bool
-	shouldPrune   bool
+}
+
+func newDiscardPrunePlan(mode retirementMode, meta taskMeta, hasDelivered bool) discardPrunePlan {
+	return discardPrunePlan{
+		mode:          mode,
+		hasResultRoot: hasResultRootReservation(meta),
+		hasDelivered:  hasDelivered,
+	}
 }
 
 // planOfflineDiscard derives retirement mode and result-root pruning eligibility
@@ -63,14 +56,19 @@ func planOfflineDiscard(state journalState, readErr error) discardPrunePlan {
 	if state.meta.preservesResultRoot() {
 		mode = retireScratchOnly
 	}
-	hasResultRoot := hasResultRootReservation(state.meta)
-	hasDelivered := len(state.delivered) > 0
-	return discardPrunePlan{
-		mode:          mode,
-		hasResultRoot: hasResultRoot,
-		hasDelivered:  hasDelivered,
-		shouldPrune:   hasResultRoot && mode == retireDiscardOutput && !hasDelivered,
-	}
+	return newDiscardPrunePlan(mode, state.meta, len(state.delivered) > 0)
+}
+
+func (plan discardPrunePlan) shouldPrune() bool {
+	return plan.hasResultRoot && plan.mode == retireDiscardOutput && !plan.hasDelivered
+}
+
+// needsDurableRetireIntent reports a finished directory operation that
+// delivered zero files (empty directories only). Recording retire_pending
+// before releasing the journal prevents a subsequent offline discard retry from
+// mistaking a deletion failure for a prunable unfinished root.
+func (plan discardPrunePlan) needsDurableRetireIntent() bool {
+	return plan.hasResultRoot && plan.mode == retireScratchOnly && !plan.hasDelivered
 }
 
 func (plan discardPrunePlan) executePostRemoval(
@@ -81,7 +79,7 @@ func (plan discardPrunePlan) executePostRemoval(
 	sink diagnostics.Sink,
 	bindingID [32]byte,
 ) {
-	if plan.shouldPrune {
+	if plan.shouldPrune() {
 		decision, pruneErr := pruneEmptyResultRoot(ctx, root, meta, marker)
 		emitResultRootPruneTrace(sink, bindingID, meta.Intent, decision, pruneErr)
 		return
@@ -103,6 +101,16 @@ func pruneEmptyResultRoot(
 	meta taskMeta,
 	marker *verifiedMarkerRoot,
 ) (string, error) {
+	return pruneEmptyResultRootWithLimit(ctx, root, meta, marker, maxPruneVisitedDirs)
+}
+
+func pruneEmptyResultRootWithLimit(
+	ctx context.Context,
+	root *containerfs.Dir,
+	meta taskMeta,
+	marker *verifiedMarkerRoot,
+	maxDirs int,
+) (string, error) {
 	defer marker.close()
 	res, ok := meta.Intent.MaterializationPlan().DestinationReservation()
 	if root == nil || !ok || res.IsZero() || res.EntryKind() != receivecontract.ContainerEntryResultRoot {
@@ -115,7 +123,10 @@ func pruneEmptyResultRoot(
 	switch meta.ResultRoot.Method {
 	case rootByNativeID:
 		opened, err := containerfs.OpenChildDir(root, res.PhysicalName())
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "already_absent", nil
+		}
+		if errors.Is(err, ErrUnsafeNamespace) {
 			return "kept_unavailable", nil
 		}
 		if err != nil {
@@ -127,21 +138,31 @@ func pruneEmptyResultRoot(
 		}
 		dir = opened
 	case rootByMarker:
-		if marker == nil || marker.dir == nil {
-			if marker != nil && marker.unavailable {
-				return "kept_unavailable", marker.err
-			}
+		if marker == nil {
 			return "kept_identity_mismatch", nil
 		}
-		dir = marker.dir
-		marker.dir = nil
+		switch marker.state {
+		case markerRootVerified:
+			if marker.dir == nil {
+				return "kept_identity_mismatch", nil
+			}
+			dir = marker.dir
+			marker.dir = nil
+		case markerRootAbsent:
+			return "already_absent", nil
+		case markerRootUnavailable:
+			return "kept_unavailable", marker.err
+		default:
+			return "kept_identity_mismatch", nil
+		}
 	default:
 		// Align with store.go:canRecheckDestination: never mutate a destination
 		// directory on a mere name match without persistent or marker identity.
 		return "skipped_unverified_identity", nil
 	}
 
-	empty, walkErr := walkEmptyDirectories(ctx, dir, 0, false)
+	visited := 0
+	status, walkErr := walkEmptyDirectories(ctx, dir, 0, maxDirs, &visited, false)
 	if walkErr != nil {
 		closeErr := dir.Close()
 		if ctx.Err() != nil {
@@ -149,12 +170,16 @@ func pruneEmptyResultRoot(
 		}
 		return "kept_unavailable", errors.Join(walkErr, closeErr)
 	}
-	if !empty {
+	if status == emptyWalkLimitExceeded {
+		return "kept_limit", dir.Close()
+	}
+	if status != emptyWalkClean {
 		return "kept_entries", dir.Close()
 	}
-	removedSubdirs, removeErr := walkEmptyDirectories(ctx, dir, 0, true)
+	visited = 0
+	status, removeErr := walkEmptyDirectories(ctx, dir, 0, maxDirs, &visited, true)
 	closeErr := dir.Close()
-	if removeErr != nil || !removedSubdirs || closeErr != nil {
+	if removeErr != nil || status != emptyWalkClean || closeErr != nil {
 		return "kept_partial", errors.Join(removeErr, closeErr)
 	}
 	if err := containerfs.RemoveEmptyChildDir(root, res.PhysicalName()); err != nil {
@@ -185,54 +210,60 @@ func emitResultRootPruneTrace(
 }
 
 // walkEmptyDirectories reports whether dir contains only directories, each of
-// which recursively does too, up to catalog.MaxPathDepth. With remove set, it
-// removes every such subdirectory deepest-first via RemoveEmptyChildDir, which
-// refuses non-empty entries, regular files, and symlinks/reparse points.
-func walkEmptyDirectories(ctx context.Context, dir *containerfs.Dir, depth int, remove bool) (bool, error) {
+// which recursively does too, up to catalog.MaxPathDepth and maxDirs visited
+// directories. With remove set, it removes every such subdirectory
+// deepest-first via RemoveEmptyChildDir, which refuses non-empty entries,
+// regular files, and symlinks/reparse points.
+func walkEmptyDirectories(
+	ctx context.Context,
+	dir *containerfs.Dir,
+	depth int,
+	maxDirs int,
+	visited *int,
+	remove bool,
+) (emptyWalkStatus, error) {
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return 0, err
 	}
-	if depth > catalog.MaxPathDepth {
-		return false, nil
+	if depth > catalog.MaxPathDepth || *visited >= maxDirs {
+		return emptyWalkLimitExceeded, nil
 	}
+	*visited++
 	names, err := containerfs.ReadDirNames(dir)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return 0, err
 		}
-		kind, _, err := containerfs.LstatChild(dir, name)
-		if err != nil {
-			return false, err
-		}
-		if kind != containerfs.EntryDirectory {
-			return false, nil
-		}
+		// OpenChildDir uses O_DIRECTORY|O_NOFOLLOW on Unix and
+		// FILE_DIRECTORY_FILE + reparse verification on Windows, rejecting
+		// regular files, symlinks, junctions, and special entries directly
+		// without an extra LstatChild syscall per entry.
 		child, err := containerfs.OpenChildDir(dir, name)
 		if err != nil {
-			if errors.Is(err, ErrUnsafeNamespace) {
-				return false, nil
+			if errors.Is(err, ErrUnsafeNamespace) || errors.Is(err, ErrNameRejected) {
+				return emptyWalkNonEmpty, nil
 			}
-			return false, err
+			return 0, err
 		}
-		empty, walkErr := walkEmptyDirectories(ctx, child, depth+1, remove)
+		status, walkErr := walkEmptyDirectories(ctx, child, depth+1, maxDirs, visited, remove)
 		closeErr := child.Close()
 		if walkErr != nil {
-			return false, errors.Join(walkErr, closeErr)
+			return 0, errors.Join(walkErr, closeErr)
 		}
 		if closeErr != nil {
-			return false, closeErr
+			return 0, closeErr
 		}
-		if !empty {
-			return false, nil
+		if status != emptyWalkClean {
+			return status, nil
 		}
 		if remove {
 			if err := containerfs.RemoveEmptyChildDir(dir, name); err != nil {
-				return false, err
+				return 0, err
 			}
 		}
 	}
-	return true, nil
+	return emptyWalkClean, nil
 }

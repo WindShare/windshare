@@ -552,7 +552,7 @@ func (r Recovery) Discard(
 		res, _ := state.meta.Intent.MaterializationPlan().DestinationReservation()
 		removeMarker = func() error {
 			verified, mtimeDenied, markerErr := prepareMarkerForRetirement(
-				root, nil, res, containerfs.SetDirModifiedTime, plan.shouldPrune,
+				root, nil, res, containerfs.SetDirModifiedTime, plan.shouldPrune(),
 			)
 			marker = verified
 			if mtimeDenied {

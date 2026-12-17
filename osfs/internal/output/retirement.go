@@ -10,6 +10,33 @@ import (
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
+type retirementMode uint8
+
+const (
+	// retireScratchOnly retires a completed or finished operation's private
+	// scratch directory while preserving every destination entry, including
+	// delivered empty directories.
+	retireScratchOnly retirementMode = iota
+	// retireDiscardOutput drops an unfinished operation's scratch directory
+	// and prunes its verified result root when no files were delivered and
+	// the tree holds only empty directories.
+	retireDiscardOutput
+)
+
+func (mode retirementMode) pendingLifecycle() string {
+	if mode == retireDiscardOutput {
+		return journalLifecycleDiscardPending
+	}
+	return journalLifecycleRetirePending
+}
+
+func (mode retirementMode) traceOperation() string {
+	if mode == retireDiscardOutput {
+		return "discard_operation"
+	}
+	return "retire_operation"
+}
+
 // Discard retires the operation and drops its unfinished output, including a
 // verified result root that delivered no files and holds only empty directories.
 func (op *Operation) Discard(ctx context.Context) error {
@@ -52,19 +79,14 @@ func (op *Operation) retire(ctx context.Context, mode retirementMode) error {
 	}
 	a.mu.Unlock()
 
-	plan := discardPrunePlan{
-		mode:          mode,
-		hasResultRoot: hasResultRootReservation(meta),
-		hasDelivered:  hasDelivered,
-		shouldPrune:   mode == retireDiscardOutput && !hasDelivered && hasResultRootReservation(meta),
-	}
+	plan := newDiscardPrunePlan(mode, meta, hasDelivered)
 	var marker verifiedMarkerRoot
 	defer marker.close()
 	// Acquire the directory lock before closing op so task.lock is never
 	// released ahead of directory removal; release dirLock before any
 	// best-effort empty result-root traversal so per-task walks never block
 	// unrelated tasks sharing the destination container.
-	hooks := op.buildRetirementHooks(mode, op.markerRemover(root, meta, plan.shouldPrune, &marker, containerfs.SetDirModifiedTime))
+	hooks := op.buildRetirementHooks(plan, op.markerRemover(root, meta, plan.shouldPrune(), &marker, containerfs.SetDirModifiedTime))
 	retired, retireErr := retireControlDir(root, opDirName, hooks)
 	op.recordRetirement(retired)
 	if retired {
@@ -110,20 +132,25 @@ func (op *Operation) retirementHooks() operationRetirementHooks {
 }
 
 func (op *Operation) retirementHooksWith(restoreTime func(*containerfs.Dir, time.Time) error) operationRetirementHooks {
-	var meta taskMeta
+	var (
+		meta         taskMeta
+		hasDelivered bool
+	)
 	if op.journal != nil {
-		meta = op.journal.meta()
+		meta, hasDelivered = op.journal.retirementSnapshot()
 	}
-	return op.buildRetirementHooks(retireScratchOnly, op.markerRemover(nil, meta, false, nil, restoreTime))
+	plan := newDiscardPrunePlan(retireScratchOnly, meta, hasDelivered)
+	return op.buildRetirementHooks(plan, op.markerRemover(nil, meta, false, nil, restoreTime))
 }
 
-func (op *Operation) buildRetirementHooks(mode retirementMode, removeMarker func() error) operationRetirementHooks {
+func (op *Operation) buildRetirementHooks(plan discardPrunePlan, removeMarker func() error) operationRetirementHooks {
 	return operationRetirementHooks{
-		mode:               mode,
-		markCleanupPending: func() { op.markCleanupPendingBestEffort(mode) },
-		removeMarker:       removeMarker,
-		release:            op.closeScratchResources,
-		releaseResult:      op.closeResultResource,
+		mode:                 plan.mode,
+		persistBeforeRelease: plan.needsDurableRetireIntent(),
+		markCleanupPending:   func() { op.markCleanupPendingBestEffort(plan.mode) },
+		removeMarker:         removeMarker,
+		release:              op.closeScratchResources,
+		releaseResult:        op.closeResultResource,
 	}
 }
 
@@ -157,9 +184,15 @@ type operationRetirementHooks struct {
 	// mode distinguishes finished-operation scratch retirement from unfinished
 	// discard so failed retirement records the right pending lifecycle.
 	mode retirementMode
+	// persistBeforeRelease records retire_pending on the still-open journal
+	// before releasing scratch handles for finished 0-file directory tasks so a
+	// deletion failure (such as a locked state.log) never leaves an active
+	// journal that offline discard would mistake for a prunable empty root.
+	persistBeforeRelease bool
 	// markCleanupPending records the pending lifecycle on the open task journal
-	// only when retirement aborts before ctrlDir is usable, so normal completion
-	// and discard pay zero extra journal writes or fsyncs.
+	// when retirement aborts before ctrlDir is usable (or when persistBeforeRelease
+	// requires durable intent upfront), keeping normal file transfers at zero
+	// extra journal writes or fsyncs.
 	markCleanupPending func()
 	// removeMarker runs after staging files are gone and right before state.log
 	// is unlinked while the result directory handle (if any) is still open.
@@ -242,6 +275,9 @@ func retireControlDirWith(
 	}
 	if err != nil {
 		return false, errors.Join(err, hooks.abortBeforeRemove(), dirLock.Close())
+	}
+	if hooks.persistBeforeRelease && hooks.markCleanupPending != nil {
+		hooks.markCleanupPending()
 	}
 	if releaseErr := hooks.releaseScratch(); releaseErr != nil {
 		markOperationCleanupPending(ctrlDir, opDirName, hooks.mode)
