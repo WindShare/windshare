@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine"
@@ -274,16 +276,28 @@ func TestGetDoesNotCreateMissingOutputDirWhenConnectFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var dialed bool
+	var dialed atomic.Bool
 	var stderr bytes.Buffer
-	app := &App{Stderr: &stderr}
-	app.receiverDial = func(context.Context, engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
-		dialed = true
-		return nil, errors.New("relay unavailable")
+	app := &App{
+		Stderr: &stderr,
+		// Drive join expiry from a deterministic clock rather than a tiny wall-clock
+		// --wait-timeout, which can expire before the receiver worker starts dialing.
+		receiverRecoveryOptions: engine.ReceiveRecoverySettings{
+			Clock: &getRecoveryClock{},
+			TimeoutContext: func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+				return context.WithCancel(parent)
+			},
+			InitialWait: time.Second,
+			Jitter:      func(delay time.Duration) time.Duration { return delay },
+		},
+		receiverDial: func(context.Context, engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+			dialed.Store(true)
+			return nil, errors.New("relay unavailable")
+		},
 	}
-	code := app.Run(t.Context(), []string{"get", "--wait-timeout", "1ms", "-o", outDir, encoded})
-	if code == ExitOK || !dialed {
-		t.Fatalf("exit=%d dialed=%t stderr=%q; want failure after preflight and dial attempt", code, dialed, stderr.String())
+	code := app.Run(t.Context(), []string{"get", "-o", outDir, encoded})
+	if code != ExitNetwork || !dialed.Load() {
+		t.Fatalf("exit=%d dialed=%t stderr=%q; want network failure after preflight and dial attempt", code, dialed.Load(), stderr.String())
 	}
 	if _, err := os.Lstat(filepath.Join(base, "never-created")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("failed get left missing -o directory behind: err=%v", err)

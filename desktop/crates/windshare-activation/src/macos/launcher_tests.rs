@@ -3,8 +3,10 @@ use crate::{
     Activation, EntrySource, InstallChannel, IntentId, Phase, Reply, Request, Server,
     transport::Channel, unix::socket::Connection,
 };
-use objc2_app_kit::NSRunningApplication;
-use objc2_foundation::NSString;
+use block2::RcBlock;
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_foundation::{NSArray, NSError, NSMutableDictionary, NSString, NSURL};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -177,6 +179,99 @@ fn verify_startup_failure(app: &StagedApp, scope: &Scope, root: &Path) {
     }
 }
 
+fn secondary_launch_watch(
+    app: Option<&NSRunningApplication>,
+    error: Option<&NSError>,
+) -> Result<(libc::pid_t, ExitWatch), String> {
+    if let Some(error) = error {
+        return Err(format!(
+            "Launch Services open failed: {} ({} {})",
+            error.localizedDescription(),
+            error.domain(),
+            error.code()
+        ));
+    }
+    let app = app.ok_or_else(|| "Launch Services returned neither app nor error".to_owned())?;
+    let pid = app.processIdentifier();
+    let terminated = app.isTerminated();
+    eprintln!("macos.secondary_launched pid={pid} terminated={terminated}");
+    let watch = if terminated {
+        ExitWatch::Exited
+    } else {
+        ExitWatch::attach(pid)
+    };
+    Ok((pid, watch))
+}
+
+fn launch_secondary_bundle(bundle: &Path, paths: &[PathBuf]) {
+    // `/usr/bin/open -W` fails with ESRCH from kevent() when a short-lived
+    // forwarding instance exits before `open` starts watching its PID. Launch
+    // via NSWorkspace and observe exit with ExitWatch, which treats ESRCH as
+    // already exited while still waiting for live instances before asserting.
+    let rx = autoreleasepool(|_| {
+        let app_url = NSURL::from_directory_path(bundle).unwrap();
+        let config = NSWorkspaceOpenConfiguration::configuration();
+        config.setCreatesNewApplicationInstance(true);
+        config.setAllowsRunningApplicationSubstitution(false);
+        config.setPromptsUserIfNeeded(false);
+        let environment = NSMutableDictionary::<NSString, NSString>::new();
+        environment.insert(&*NSString::from_str("CI"), &NSString::from_str("1"));
+        config.setEnvironment(&environment);
+
+        let (tx, rx) = mpsc::channel();
+        let completion =
+            RcBlock::new(move |app: *mut NSRunningApplication, error: *mut NSError| {
+                // SAFETY: AppKit lends both nullable objects for this callback only.
+                let (app, error) = unsafe { (app.as_ref(), error.as_ref()) };
+                let _ = tx.send(secondary_launch_watch(app, error));
+            });
+        let workspace = NSWorkspace::sharedWorkspace();
+        if paths.is_empty() {
+            workspace.openApplicationAtURL_configuration_completionHandler(
+                &app_url,
+                &config,
+                Some(&completion),
+            );
+        } else {
+            let urls: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    if path.is_dir() {
+                        NSURL::from_directory_path(path)
+                    } else {
+                        NSURL::from_file_path(path)
+                    }
+                    .unwrap()
+                })
+                .collect();
+            let urls = NSArray::from_retained_slice(&urls);
+            workspace.openURLs_withApplicationAtURL_configuration_completionHandler(
+                &urls,
+                &app_url,
+                &config,
+                Some(&completion),
+            );
+        }
+        rx
+    });
+    let (pid, mut watch) = rx
+        .recv_timeout(EARLY_EXIT_LIMIT)
+        .expect("Launch Services completion timed out")
+        .unwrap();
+    assert!(
+        !matches!(watch, ExitWatch::Unavailable),
+        "could not observe exit of secondary bundle pid={pid}"
+    );
+    let deadline = Instant::now() + EARLY_EXIT_LIMIT;
+    while !watch.exited() {
+        assert!(
+            Instant::now() < deadline,
+            "secondary bundle pid={pid} did not exit"
+        );
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
 fn verify_secondary_bundle_launch(app: &StagedApp, scope: &Scope, root: &Path) {
     // An unbundled owner (such as cargo run) holds the channel lock but cannot
     // receive Apple events addressed to the installed bundle. No host is needed.
@@ -199,13 +294,7 @@ fn verify_secondary_bundle_launch(app: &StagedApp, scope: &Scope, root: &Path) {
     fs::create_dir(&folder).unwrap();
     let selection = [root.join(SELECTION), folder];
     for paths in [&selection[..], &[]] {
-        // -W waits for the forwarding process to exit, so an extra ShowWindow
-        // cannot slip past the assertion after the first request is accepted.
-        let mut open = Command::new("/usr/bin/open");
-        open.args(["-n", "-W", "--env", "CI=1", "-a"])
-            .arg(&app.0)
-            .args(paths);
-        invoke(open, 0, EARLY_EXIT_LIMIT);
+        launch_secondary_bundle(&app.0, paths);
         let requests: Vec<_> = received.try_iter().collect();
         match requests.as_slice() {
             [Activation::ShareSelection(intent)] if !paths.is_empty() => {
