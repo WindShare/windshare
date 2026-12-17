@@ -1,10 +1,10 @@
+use super::admission::ADMISSION_RETRY;
 use crate::share::{
     ConnectionRef, Control, Error, Observer, Output, RelayDecision, RelaySessionId, RelayStep,
     RoleGate, RoleRequest, Session, ShareRelay,
 };
 use crate::{
     clock::UnixMillis,
-    error_frame::{ErrorFrame, RetryAfter},
     flow::Grant,
     join::JoinRequest,
     lifecycle::{Event, Joined},
@@ -16,11 +16,6 @@ use crate::{
 };
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-
-const ADMISSION_RETRY: RetryAfter = match RetryAfter::from_millis(250) {
-    Some(value) => value,
-    None => unreachable!(),
-};
 
 impl<O: Observer> ShareRelay<O> {
     pub(super) fn join(
@@ -53,7 +48,7 @@ impl<O: Observer> ShareRelay<O> {
                 },
                 now,
             );
-            return Err(self.refuse_join_capacity(connection, now, step));
+            return Err(self.refuse_admission(connection, ADMISSION_RETRY, now, step));
         }
         if let Some(owner) = self.lifecycle.session_owner()
             && let Some(Err(refusal)) = self
@@ -69,19 +64,9 @@ impl<O: Observer> ShareRelay<O> {
                 },
                 now,
             );
-            return Err(self.refuse_join_capacity(connection, now, step));
+            return Err(self.refuse_admission(connection, ADMISSION_RETRY, now, step));
         }
-        if let Err((error, retry_after)) =
-            self.admit_role(connection, RoleRequest::Receiver, now, gate)
-        {
-            Self::send(
-                step,
-                connection,
-                Control::Error(ErrorFrame::Admission(retry_after)),
-            );
-            self.disconnect(connection, now, step);
-            return Err(error);
-        }
+        self.admit_role(connection, RoleRequest::Receiver, now, step, gate)?;
         if !self.declare_capacity(connection, request.receive_capacity(), now, step) {
             return Ok(());
         }
@@ -97,21 +82,6 @@ impl<O: Observer> ShareRelay<O> {
                 Ok(())
             }
         }
-    }
-
-    fn refuse_join_capacity(
-        &mut self,
-        connection: ConnectionRef,
-        now: UnixMillis,
-        step: &mut RelayStep,
-    ) -> Error {
-        Self::send(
-            step,
-            connection,
-            Control::Error(ErrorFrame::Admission(ADMISSION_RETRY)),
-        );
-        self.disconnect(connection, now, step);
-        Error::Capacity
     }
 
     pub(super) fn install_session(
@@ -140,7 +110,7 @@ impl<O: Observer> ShareRelay<O> {
             }
             Err(error) => {
                 self.trace(Some(key.receiver()), RelayDecision::Rejected(error), now);
-                Err(self.refuse_join_capacity(key.receiver(), now, step))
+                Err(self.refuse_admission(key.receiver(), ADMISSION_RETRY, now, step))
             }
         }
     }

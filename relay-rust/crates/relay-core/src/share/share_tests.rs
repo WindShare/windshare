@@ -659,8 +659,8 @@ fn assert_receiver_capacity_refused(
     let step = fixture.control(relay, candidate, "joinB64", now);
     assert_eq!(step.refusal, Some(Error::Capacity));
     assert!(step.outputs.iter().any(|output| matches!(output,
-        Output::Send { connection, control: Control::Error(crate::error_frame::ErrorFrame::Admission(_)) }
-            if *connection == candidate)));
+        Output::Send { connection, control: Control::Error(crate::error_frame::ErrorFrame::Admission(retry)) }
+            if *connection == candidate && *retry == admission::ADMISSION_RETRY)));
     let _ = relay.handle(Input::Closed(candidate), now);
 }
 

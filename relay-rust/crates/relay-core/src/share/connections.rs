@@ -303,15 +303,7 @@ impl<O: Observer> ShareRelay<O> {
             mode: init.mode(),
             registration: init.registration(),
         };
-        if let Err((error, retry_after)) = self.admit_role(connection, request, now, gate) {
-            Self::send(
-                step,
-                connection,
-                Control::Error(crate::error_frame::ErrorFrame::Admission(retry_after)),
-            );
-            self.disconnect(connection, now, step);
-            return Err(error);
-        }
+        self.admit_role(connection, request, now, step, gate)?;
         Ok(self.declare_capacity(connection, init.receive_capacity(), now, step))
     }
 

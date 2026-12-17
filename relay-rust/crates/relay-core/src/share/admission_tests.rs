@@ -1,5 +1,8 @@
 use super::*;
-use crate::share::{AttemptLimiter, AttemptRate, HandshakeLimits, admission::CONTROL_LIFETIME};
+use crate::share::{
+    AttemptLimiter, AttemptRate, HandshakeLimits,
+    admission::{ADMISSION_RETRY, CONTROL_LIFETIME},
+};
 use std::collections::VecDeque;
 
 fn bounded(fixture: &Fixture, senders: usize, receivers: usize, controls: usize) -> Relay {
@@ -82,6 +85,13 @@ fn full_role_budgets_allow_authenticated_stop_without_refunding_delivery() {
             );
         }
         assert_eq!(last.refusal, Some(Error::Capacity));
+        assert!(last.outputs.iter().any(|output| matches!(
+            output,
+            Output::Send {
+                connection: target,
+                control: Control::Error(crate::error_frame::ErrorFrame::Admission(retry)),
+            } if *target == candidate && *retry == ADMISSION_RETRY
+        )));
         assert!(relay.observer().0.iter().any(|obs| matches!(
             obs,
             Observation::Relay {
@@ -295,8 +305,8 @@ fn detached_sender_blocking_vacant_fresh_register_cancels_reservation() {
         output,
         Output::Send {
             connection: target,
-            control: Control::Error(crate::error_frame::ErrorFrame::Admission(_)),
-        } if *target == candidate
+            control: Control::Error(crate::error_frame::ErrorFrame::Admission(retry)),
+        } if *target == candidate && *retry == ADMISSION_RETRY
     )));
     assert_eq!(relay.lifecycle.phase(), Phase::Vacant);
     let _ = relay.handle(Input::Closed(candidate), lapsed_at);
@@ -524,8 +534,9 @@ fn attempt_reserve_protects_burst_headroom_and_refills() {
     assert!(!rate.attempt_with_reserve(UnixMillis(50), 0));
 }
 
+// Distinct from ADMISSION_RETRY (250ms) so tests prove HostRoleGate forwards host hints.
 const DENY_RETRY: crate::error_frame::RetryAfter =
-    match crate::error_frame::RetryAfter::from_millis(250) {
+    match crate::error_frame::RetryAfter::from_millis(500) {
         Some(value) => value,
         None => unreachable!(),
     };
@@ -721,8 +732,8 @@ fn full_sessions_and_saturated_owner_flows_refuse_join_before_role_gate() {
         output,
         Output::Send {
             connection: target,
-            control: Control::Error(crate::error_frame::ErrorFrame::Admission(_)),
-        } if *target == candidate
+            control: Control::Error(crate::error_frame::ErrorFrame::Admission(retry)),
+        } if *target == candidate && *retry == ADMISSION_RETRY
     )));
     assert!(relay.observer().0.iter().any(|obs| matches!(
         obs,
@@ -797,8 +808,8 @@ fn full_sessions_and_saturated_owner_flows_refuse_join_before_role_gate() {
         output,
         Output::Send {
             connection: target,
-            control: Control::Error(crate::error_frame::ErrorFrame::Admission(_)),
-        } if *target == newcomer
+            control: Control::Error(crate::error_frame::ErrorFrame::Admission(retry)),
+        } if *target == newcomer && *retry == ADMISSION_RETRY
     )));
     assert!(churn_relay.observer().0.iter().any(|obs| matches!(
         obs,
@@ -868,4 +879,22 @@ fn host_role_gate_refusal_on_join_emits_host_role_capacity_not_per_share_role_ca
         !RelayDecision::RoleAdmitted(crate::handshake::ConnectionRole::Receiver)
             .is_admission_refusal()
     );
+}
+
+#[test]
+fn non_capacity_role_preparation_error_does_not_emit_admission_frame() {
+    let fixture = Fixture::new();
+    let mut relay = bounded(&fixture, 1, 1, 2);
+    let mut step = RelayStep::default();
+    let mut gate = DenyGate(0);
+    let result = relay.admit_role(
+        connection(77),
+        RoleRequest::Receiver,
+        fixture.at,
+        &mut step,
+        &mut gate,
+    );
+    assert_eq!(result, Err(Error::UnknownConnection));
+    assert_eq!(gate.0, 0);
+    assert!(step.outputs.is_empty());
 }
