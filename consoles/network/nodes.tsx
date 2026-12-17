@@ -43,11 +43,13 @@ function ConnectionPool({ label, pool, anonymous, extra }: {
   const thresholds = showAnonymous
     ? `${t.anonymousLimit(pool.anonymous_limit)} · ${t.authenticatedLimit(pool.authenticated_limit)}`
     : t.authenticatedLimit(pool.authenticated_limit)
+  // Expand global thresholds only under live pool pressure: cumulative or
+  // per-source refusals can appear at low occupancy, while hover still exposes them.
   return <><dt>{label}</dt><dd title={thresholds}>
     {pressured ? <Badge tone="warning">{usage}</Badge> : usage}
     {pool.refusals > 0 ? ` · ${t.refusals(pool.refusals)}` : ''}
     {extra ? ` · ${extra}` : ''}
-    {(pressured || pool.refusals > 0) && <small>{thresholds}</small>}
+    {pressured && <small>{thresholds}</small>}
   </dd></>
 }
 

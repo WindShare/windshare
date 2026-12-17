@@ -129,7 +129,7 @@ export const zhCN = {
   anonymousLimit: (limit: number) => `匿名接入阈值 ${number.format(limit)}`,
   authenticatedLimit: (limit: number) => `认证接入阈值 ${number.format(limit)}`,
   totalRefusals: (count: number) => `总拒绝接入 ${number.format(count)} 次`,
-  attemptRateRefusals: (count: number) => `限速拒绝 ${number.format(count)}`,
+  attemptRateRefusals: (count: number) => `限速拒绝 ${number.format(count)} 次`,
   publicConnectionCeiling: '公共连接上限',
   publicPoolBreakdown: (senders: number, senderLimit: number, receivers: number) =>
     `发送端 ${number.format(senders)} / ${number.format(senderLimit)} · 接收端 ${number.format(receivers)}`,
