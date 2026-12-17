@@ -97,6 +97,16 @@ fn node_policy_versions_survive_same_second_changes_and_disabled_reports() {
         &disabled_node,
     )
     .unwrap();
+    assert!(matches!(
+        reply(&mut authority, &bytes),
+        ReportResult::Status {
+            sync: Some(windshare_relay_access::usage::SyncWatermarks {
+                block_version: 0,
+                revocation_seq: 0
+            }),
+            ..
+        }
+    ));
     let disabled = status(&mut authority, &bytes).1;
     assert_eq!(disabled.version, 3);
     assert_eq!(

@@ -159,9 +159,9 @@ function AccountDetail({ id, refresh, ...access }: AccessProps & { id: string; r
   const read = useCallback((signal: AbortSignal) => bytes ? api.account(bytes, signal) : Promise.resolve(null), [api, bytes])
   const resource = useResource(read)
   const account = resource.value
-  const stale = !!account && account.restriction_version > access.restrictions.version
+  const stale = !!account && account.block_version > access.restrictions.version
   useEffect(() => { if (stale) refresh() }, [stale, refresh])
-  const blocked = account && account.restriction_version >= access.restrictions.version ? account.restricted
+  const blocked = account && account.block_version >= access.restrictions.version ? account.restricted
     : !!bytes && directlyRestricted(access.restrictions, { kind: 'account', id: bytes })
   return <div className="view"><BackLink href="#accounts">{t.backToAccounts}</BackLink>
     <h1>{account?.username || account?.nickname || t.accountDetails}</h1>

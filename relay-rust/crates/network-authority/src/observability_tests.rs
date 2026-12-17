@@ -11,7 +11,7 @@ use std::{
 use tracing::{
     Event, Level, Metadata, Subscriber, level_filters::LevelFilter, span, subscriber::Interest,
 };
-use windshare_relay_access::restrictions::Restriction;
+use windshare_relay_access::blocks::BlockEntry;
 
 type RecordedEvent = (Level, Value);
 type CaptureBuffer = Arc<Mutex<Vec<RecordedEvent>>>;
@@ -415,7 +415,7 @@ fn ticket_auth_refusals_and_node_status_batches_emit_structured_traces() {
         assert!(authority.refresh(&sibling_secret).is_err());
         assert!(authority.refresh(&orphan_secret).is_err());
         authority
-            .set_restriction(Restriction::Account(session.account), true)
+            .set_block(BlockEntry::Account(session.account), true)
             .unwrap();
         assert!(authority.refresh(&secret).is_err());
         let _ = status(&mut authority, &status_batch);

@@ -16,7 +16,7 @@ pub const MAX_REPORT_BYTES: usize = 512 * 1024;
 // Matches the signed 64-bit SQLite integer range used by relay node outboxes.
 pub const MAX_USAGE_SEQ: u64 = i64::MAX.cast_unsigned();
 pub const USAGE_DOMAIN: &[u8] = b"windshare/node-usage/v2\0";
-pub const RESPONSE_DOMAIN: &[u8] = b"windshare/authority-response/v3\0";
+pub const RESPONSE_DOMAIN: &[u8] = b"windshare/authority-response/v4\0";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +189,13 @@ pub struct NodePolicy {
     pub anonymous: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncWatermarks {
+    pub block_version: u64,
+    pub revocation_seq: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply<T> {
@@ -214,7 +221,7 @@ pub enum ReportResult {
     },
     Status {
         entitlements: Vec<AccountEntitlement>,
-        restriction_version: u64,
+        sync: Option<SyncWatermarks>,
         policy: NodePolicy,
         acknowledged_seq: u64,
     },

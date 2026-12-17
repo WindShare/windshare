@@ -264,3 +264,29 @@ fn report_result_usage_conflict_round_trips_tagged_json() {
         conflict
     );
 }
+
+#[test]
+fn disabled_nodes_can_sync_even_before_the_first_change() {
+    for sync in [
+        None,
+        Some(SyncWatermarks {
+            block_version: 0,
+            revocation_seq: 0,
+        }),
+    ] {
+        let status = ReportResult::Status {
+            entitlements: alloc::vec![],
+            sync,
+            policy: NodePolicy {
+                version: 1,
+                admission: Admission::Disabled,
+                anonymous: false,
+            },
+            acknowledged_seq: 0,
+        };
+        assert_eq!(
+            serde_json::from_slice::<ReportResult>(&serde_json::to_vec(&status).unwrap()).unwrap(),
+            status
+        );
+    }
+}

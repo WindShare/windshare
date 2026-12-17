@@ -10,6 +10,8 @@ use devices::CredentialIndex;
 pub(crate) use devices::{BoundAccount, DeviceCredential, DeviceKeys};
 pub(super) use policy::PreparedPolicy;
 mod residency;
+mod revocations;
+pub(crate) use revocations::RevocationState;
 #[cfg(test)]
 #[path = "access_tests.rs"]
 mod tests;
@@ -29,8 +31,8 @@ use std::{
 use tokio::sync::watch;
 use windshare_relay_access::{
     AccountId, Attribution, Issuer,
+    blocks::Blocks,
     entitlement::{Allowance, Class, DAY_SECONDS, Entitlement},
-    restrictions::Restrictions,
 };
 use windshare_relay_core::identifiers::ShareId;
 
@@ -52,10 +54,12 @@ pub(super) enum NodeAdmission {
 #[derive(Clone)]
 pub(crate) struct Service {
     // Read-mostly access checks (including concurrent frame submission) share
-    // this lock while policy, restriction, quota, and residency mutations fence them.
+    // this lock while policy, block, revocation, quota, and residency mutations fence them.
     state: Arc<RwLock<State>>,
     // Serializes the writers of the effective credential index, including policy reloads.
     devices: Arc<Mutex<DeviceKeys>>,
+    // Couples each durable cursor commit to its in-memory update without blocking quota writers.
+    revocation_writer: Arc<Mutex<()>>,
     changes: watch::Sender<u64>,
     // Monotonic invalidation token for the governor's cached lane classes; kept
     // separate from `changes` so ticket admissions do not wake all share actors.
@@ -70,7 +74,8 @@ struct State {
     active_issuers: std::collections::BTreeSet<Issuer>,
     credentials: Arc<CredentialIndex>,
     quotas: Quotas,
-    restrictions: BTreeMap<Issuer, Restrictions>,
+    blocks: BTreeMap<Issuer, Blocks>,
+    revocations: BTreeMap<Issuer, RevocationState>,
     residents: BTreeMap<ShareId, (Attribution, usize)>,
 }
 
@@ -85,10 +90,12 @@ impl Default for Service {
                 active_issuers: std::collections::BTreeSet::new(),
                 credentials: Arc::default(),
                 quotas: Quotas::default(),
-                restrictions: BTreeMap::new(),
+                blocks: BTreeMap::new(),
+                revocations: BTreeMap::new(),
                 residents: BTreeMap::new(),
             })),
             devices: Arc::default(),
+            revocation_writer: Arc::default(),
             changes: watch::channel(0).0,
             class_revision: Arc::default(),
         }
@@ -256,21 +263,21 @@ impl Service {
         }
     }
 
-    pub fn restriction_version(&self, issuer: Issuer) -> u64 {
+    pub fn block_version(&self, issuer: Issuer) -> u64 {
         self.read()
-            .restrictions
+            .blocks
             .get(&issuer)
             .map_or(0, |value| value.version)
     }
 
-    pub fn restrict(&self, issuer: Issuer, next: Restrictions) -> bool {
+    pub fn apply_blocks(&self, issuer: Issuer, next: Blocks) -> bool {
         let mut state = self.write();
         let version = next.version;
-        let changed = state.restrictions.entry(issuer).or_default().advance(next);
+        let changed = state.blocks.entry(issuer).or_default().advance(next);
         drop(state);
         if changed {
             self.changes.send_modify(|value| *value += 1);
-            tracing::warn!(event = "access_restrictions_updated", ?issuer, version);
+            tracing::warn!(event = "access_blocks_updated", ?issuer, version);
         }
         changed
     }
@@ -282,9 +289,9 @@ impl Service {
 
 impl State {
     fn share_restricted(&self, share: ShareId) -> bool {
-        self.restrictions
+        self.blocks
             .values()
-            .any(|restrictions| restrictions.shares.contains(share.as_bytes()))
+            .any(|blocks| blocks.shares.contains(share.as_bytes()))
     }
 
     fn share_limit(&self, priority: crate::connection::AdmissionPriority) -> usize {
@@ -360,17 +367,7 @@ impl State {
             | NodeAdmission::Draining
             | NodeAdmission::ContributionDisabled => {}
         }
-        let local_key = match attribution {
-            Attribution::Credential { credential, .. } => Some(credential),
-            Attribution::Account {
-                issuer,
-                account,
-                credential,
-            } if self.credentials.account(credential) == Some(BoundAccount { issuer, account }) => {
-                Some(credential)
-            }
-            _ => None,
-        };
+        let local_key = self.local_credential(attribution);
         if local_key.is_some_and(|id| !self.credentials.active(id)) {
             return Some(RefusalReason::CredentialInactive);
         }
@@ -378,23 +375,30 @@ impl State {
         {
             return Some(RefusalReason::IssuerInactive);
         }
-        for (issuer, restrictions) in &self.restrictions {
-            if restrictions.shares.contains(share.as_bytes()) {
-                return Some(RefusalReason::ShareRestricted);
-            }
-            if let Attribution::Account {
-                issuer: actual,
-                account,
-                credential,
-            } = attribution
-                && actual == *issuer
+        if self.share_restricted(share) {
+            return Some(RefusalReason::ShareRestricted);
+        }
+        if let Attribution::Account {
+            issuer,
+            account,
+            credential,
+        } = attribution
+        {
+            if self
+                .blocks
+                .get(&issuer)
+                .is_some_and(|blocks| blocks.accounts.contains(&account))
             {
-                if restrictions.accounts.contains(&account) {
-                    return Some(RefusalReason::AccountRestricted);
-                }
-                if restrictions.credentials.contains(&credential) {
-                    return Some(RefusalReason::CredentialRestricted);
-                }
+                return Some(RefusalReason::AccountRestricted);
+            }
+            // Bound local credentials have their own lifecycle, independent of ticket IDs.
+            if local_key.is_none()
+                && self
+                    .revocations
+                    .get(&issuer)
+                    .is_some_and(|log| log.credentials.contains_key(&credential))
+            {
+                return Some(RefusalReason::CredentialRestricted);
             }
         }
         None

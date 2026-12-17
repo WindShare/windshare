@@ -2,13 +2,10 @@ use super::*;
 use crate::{Endpoint, node::access::Quota};
 use std::path::Path;
 use windshare_relay_access::{
+    blocks::BlockEntry,
     entitlement::{DAY_SECONDS, Entitlement},
-    restrictions::Restriction,
     usage::NodePolicy,
 };
-
-#[path = "quota_migration_tests.rs"]
-mod migration;
 
 const ISSUER: Issuer = [1; 32];
 const NOW: u64 = 20 * DAY_SECONDS + 120;
@@ -68,11 +65,11 @@ fn startup_restores_durable_access_state_and_rejects_unknown_schema() {
         generation: generation(2),
         policy: Some(policy()),
     };
-    let mut restrictions = Restrictions {
+    let mut blocks = Blocks {
         version: 255,
-        ..Restrictions::default()
+        ..Blocks::default()
     };
-    restrictions.insert(Restriction::Credential([3; 16]));
+    blocks.insert(BlockEntry::Account([3; 16]));
     let live = entitlement(4, 7, NOW + 50);
     let expired = entitlement(5, 8, NOW);
     let mut yesterday = entitlement(6, 9, NOW - 120);
@@ -84,13 +81,13 @@ fn startup_restores_durable_access_state_and_rejects_unknown_schema() {
         NOW,
     )
     .unwrap();
-    db.save_restrictions(ISSUER, &restrictions).unwrap();
+    db.save_blocks(ISSUER, &blocks).unwrap();
 
     drop(db);
     let db = open(&path);
     let restored = db.initialize_control(NOW).unwrap();
     assert_eq!(restored.authorities, [authority]);
-    assert_eq!(restored.restrictions, [(ISSUER, restrictions.clone())]);
+    assert_eq!(restored.blocks, [(ISSUER, blocks.clone())]);
     let live = (
         (ISSUER, live.account),
         Quota::from_snapshot(live.entitlement, NOW),
@@ -107,18 +104,18 @@ fn startup_restores_durable_access_state_and_rejects_unknown_schema() {
         2
     );
 
-    let mut latest = restrictions.clone();
+    let mut latest = blocks.clone();
     latest.version += 1;
-    latest.insert(Restriction::Share([4; 12]));
-    db.save_restrictions(ISSUER, &latest).unwrap();
-    db.save_restrictions(ISSUER, &restrictions).unwrap();
+    latest.insert(BlockEntry::Share([4; 12]));
+    db.save_blocks(ISSUER, &latest).unwrap();
+    db.save_blocks(ISSUER, &blocks).unwrap();
     drop(db);
 
     let db = open(&path);
     let restored = db.initialize_control(NOW + DAY_SECONDS).unwrap();
     assert_eq!(restored.authorities[0].generation, generation(2));
     assert_eq!(restored.authorities[0].policy, Some(policy()));
-    assert_eq!(restored.restrictions, [(ISSUER, latest)]);
+    assert_eq!(restored.blocks, [(ISSUER, latest)]);
     assert_eq!(restored.quotas, []);
 
     db.0.connection
@@ -298,5 +295,59 @@ fn status_report_tracks_durable_usage_cursor_transitions() {
             .unwrap()
             .usage_cursor,
         Some(UsageCursorUpdate::Advanced)
+    );
+}
+
+#[test]
+fn revocation_cursor_is_atomic_and_expiry_cannot_regress_or_be_pruned_after_renewal() {
+    use crate::node::access::RevocationState;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("revocations.db");
+    let db = open(&path);
+    db.initialize_control(NOW).unwrap();
+    let first = RevocationState {
+        seq: 255,
+        credentials: [([3; 16], NOW), ([4; 16], NOW), ([5; 16], NOW + 60)].into(),
+    };
+    db.save_revocations(ISSUER, &first).unwrap();
+    let next = RevocationState {
+        seq: 256,
+        credentials: [([3; 16], u64::MAX), ([5; 16], NOW), ([6; 16], NOW + 1)].into(),
+    };
+    db.0.connection
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER interrupt_page BEFORE INSERT ON access_revocations
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+    assert!(db.save_revocations(ISSUER, &next).is_err());
+    assert_eq!(
+        db.initialize_control(NOW).unwrap().revocations[&ISSUER],
+        first
+    );
+    db.0.connection
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER interrupt_page")
+        .unwrap();
+    db.save_revocations(ISSUER, &next).unwrap();
+    assert!(db.save_revocations(ISSUER, &first).is_err());
+    drop(db);
+    let db = open(&path);
+    let snapshot = db.initialize_control(NOW + 30).unwrap();
+    let restored = &snapshot.revocations[&ISSUER];
+    assert_eq!(restored.seq, 256);
+    assert_eq!(restored.credentials[&[4; 16]], NOW);
+    assert_eq!(restored.credentials[&[5; 16]], NOW + 60);
+    db.delete_revocations(&[(ISSUER, [3; 16]), (ISSUER, [4; 16])], NOW + 30)
+        .unwrap();
+    let snapshot = db.initialize_control(NOW + 30).unwrap();
+    let log = &snapshot.revocations[&ISSUER];
+    assert_eq!(log.seq, 256);
+    assert_eq!(
+        log.credentials,
+        [([3; 16], u64::MAX), ([5; 16], NOW + 60), ([6; 16], NOW + 1)].into()
     );
 }

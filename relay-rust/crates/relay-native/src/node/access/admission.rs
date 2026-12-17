@@ -1,9 +1,9 @@
-use super::{Service, State, devices::CredentialEntry};
+use super::{BoundAccount, Service, State, devices::CredentialEntry};
 use crate::connection::AdmissionPriority;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::sync::Arc;
 use windshare_relay_access::{
-    Attribution, Digest,
+    Attribution, CredentialId, Digest,
     entitlement::{Allowance, Class},
     ticket::{MAX_TICKET_BYTES, Ticket, VerificationError, VerifiedTicket},
     trust::Error,
@@ -387,6 +387,22 @@ impl State {
             direction,
         );
         Refusal::unavailable(RefusalReason::TicketGenerationMismatch)
+    }
+
+    // Device login binds a local key to account billing. It still follows
+    // local device revocation, even when the account issuer is also trusted.
+    pub(super) fn local_credential(&self, attribution: Attribution) -> Option<CredentialId> {
+        match attribution {
+            Attribution::Credential { credential, .. } => Some(credential),
+            Attribution::Account {
+                issuer,
+                account,
+                credential,
+            } if self.credentials.account(credential) == Some(BoundAccount { issuer, account }) => {
+                Some(credential)
+            }
+            _ => None,
+        }
     }
 
     fn local_attribution(&self, entry: &CredentialEntry) -> Option<Attribution> {

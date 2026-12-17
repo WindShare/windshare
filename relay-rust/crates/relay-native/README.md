@@ -67,8 +67,8 @@ toward daily relay data. Restrictions and revocations independently control acce
 
 REGISTER acknowledgements follow committed SQLite receipts. STOP retains its permanent
 intent through cleanup; process restart recovers committed ownership and grace.
-Schema v7 migrates v6 quota watermarks and refreshes both balances. Roll out the authority,
-official nodes (canary first) and clients together for the signed ticket change.
+Schema v8 requires a fresh node database. Deploy matching authority and node builds
+for signed status v4, block snapshots and incremental credential revocations.
 Unsubmitted frames are discarded on closure;
 already submitted bytes may still arrive. Slow socket writes cannot block share actors.
 

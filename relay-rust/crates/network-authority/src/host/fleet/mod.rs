@@ -3,6 +3,7 @@ mod public_directory;
 mod public_dns;
 mod reconcile;
 mod route;
+use super::maintenance::internal;
 use super::{
     NetworkAuthority, WorkerEnvironment, failure,
     routes::{self, Context},
@@ -21,10 +22,9 @@ pub(super) use public_directory::serve as public_directory;
 use reconcile::{DirectoryMirror, ReconcileMode, ReconcileOutcome};
 use route::PostCommitReconcile;
 pub(super) use route::Route;
-use serde::Serialize;
 use serde_json::{Value, json};
-use worker::{Env, Method, Request, RequestInit, Response, ScheduleContext, ScheduledEvent, event};
-const AUTHORITY_OBJECT: &str = "network-authority-v1";
+use worker::{Env, Method, Request, Response};
+
 // Cloudflare Workers KV enforces a 60 s minimum cache_ttl on reads.
 const KV_AUDIT_CACHE_SECONDS: u64 = 60;
 const EXPIRY_ALERT_SECONDS: u64 = 14 * 86400;
@@ -116,53 +116,6 @@ pub(super) fn console(authority: &mut Service, env: &Env) -> Result<Value> {
         value["setup"] = json!({"url":origin.to_string(),"issuer":env.var("AUTHORITY_ROOT")?.to_string(),"certificate":authority.signing.certificate});
     }
     Ok(value)
-}
-async fn internal(
-    env: &Env,
-    route: Route,
-    auth: (Option<&str>, Option<&str>),
-    body: &impl Serialize,
-) -> worker::Result<Response> {
-    let payload = serde_json::to_vec(body).map_err(failure)?;
-    let url = format!("https://internal{}", route.path());
-    let body = js_sys::Uint8Array::from(payload.as_slice());
-    let mut request = Request::new_with_init(
-        &url,
-        RequestInit::new()
-            .with_method(Method::Post)
-            .with_body(Some(body.into())),
-    )?;
-    let headers = request.headers_mut()?;
-    headers.set("Content-Type", "application/json")?;
-    headers.set("X-Authority-Source", "fleet")?;
-    if let Some(cookie) = auth.0 {
-        headers.set("Cookie", cookie)?;
-    }
-    if let Some(csrf) = auth.1 {
-        headers.set("X-CSRF-Token", csrf)?;
-    }
-    env.durable_object("AUTHORITY")?
-        .id_from_name(AUTHORITY_OBJECT)?
-        .get_stub()?
-        .fetch_with_request(request)
-        .await
-}
-
-#[event(scheduled)]
-pub async fn scheduled(_event: ScheduledEvent, env: Env, context: ScheduleContext) {
-    super::telemetry::install(&env);
-    context.wait_until(async move {
-        if let Err(error) = scheduled_tick(&env).await {
-            tracing::error!(event="directory_tick_failed",%error);
-        }
-    });
-}
-async fn scheduled_tick(env: &Env) -> worker::Result<()> {
-    let response = internal(env, Route::Tick, (None, None), &json!({})).await?;
-    if response.status_code() != 200 {
-        return Err(failure("directory tick unavailable"));
-    }
-    Ok(())
 }
 impl NetworkAuthority {
     pub(super) async fn fleet(

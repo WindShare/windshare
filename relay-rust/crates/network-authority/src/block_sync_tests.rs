@@ -1,6 +1,6 @@
 use super::*;
 use windshare_relay_access::{
-    restrictions::{self, PAGE_ENTRIES, PageRequest, PageResult, Restriction, Restrictions},
+    blocks::{self, BlockEntry, Blocks, PAGE_ENTRIES, PageRequest, PageResult},
     usage::MAX_REPORT_BYTES,
 };
 
@@ -8,7 +8,7 @@ fn requested_page(
     authority: &Authority<Memory, Clock>,
     node: &SigningKey,
     version: u64,
-    after: Option<Restriction>,
+    after: Option<BlockEntry>,
 ) -> PageResult {
     let request = PageRequest {
         id: [23; 16],
@@ -18,16 +18,16 @@ fn requested_page(
         after,
     };
     let signed = trust::sign(
-        restrictions::REQUEST_DOMAIN,
+        blocks::BLOCKS_REQUEST_DOMAIN,
         &serde_json::to_vec(&request).unwrap(),
         node,
     );
-    let response = authority.restriction_page(&signed).unwrap();
+    let response = authority.block_page(&signed).unwrap();
     assert!(serde_json::to_vec(&response).unwrap().len() <= MAX_REPORT_BYTES);
     let body = URL_SAFE_NO_PAD.decode(response.body).unwrap();
     let reply: Reply<PageResult> = serde_json::from_slice(
         trust::verify(
-            restrictions::RESPONSE_DOMAIN,
+            blocks::BLOCKS_RESPONSE_DOMAIN,
             &body,
             &authority.signing.generation.key,
         )
@@ -39,29 +39,27 @@ fn requested_page(
 }
 
 #[test]
-fn oversized_restrictions_paginate_without_blocking_usage_or_status() {
+fn oversized_blocks_paginate_without_blocking_usage_or_status() {
     let mut authority = fixture();
     let node = SigningKey::from_bytes(&[3; 32]);
     authority.seed_node(node.verifying_key().to_bytes(), Zone::Global, "test");
     let session = authority.register("source", registration(1)).unwrap();
-    let mut expected = Restrictions::default();
+    let mut expected = Blocks::default();
     for i in 0..8192u16 {
         let mut id = [255; 16];
         id[..2].copy_from_slice(&i.to_be_bytes());
-        authority
-            .set_restriction(Restriction::Credential(id), true)
-            .unwrap();
-        expected.credentials.insert(id);
+        authority.set_block(BlockEntry::Account(id), true).unwrap();
+        expected.accounts.insert(id);
     }
     authority
-        .set_restriction(Restriction::Share([91; 12]), true)
+        .set_block(BlockEntry::Share([91; 12]), true)
         .unwrap();
     expected.shares.insert([91; 12]);
     authority
-        .set_restriction(Restriction::Account([92; 16]), true)
+        .set_block(BlockEntry::Account([92; 16]), true)
         .unwrap();
     expected.accounts.insert([92; 16]);
-    let version = authority.restriction_version().unwrap();
+    let version = authority.block_version().unwrap();
     expected.version = version;
     assert!(
         URL_SAFE_NO_PAD
@@ -81,14 +79,14 @@ fn oversized_restrictions_paginate_without_blocking_usage_or_status() {
     assert!(matches!(
         reply(&mut authority, &refresh),
         ReportResult::Status {
-            restriction_version,
+            sync: Some(windshare_relay_access::usage::SyncWatermarks { block_version, revocation_seq: 0 }),
             ..
-        } if restriction_version == version
+        } if block_version == version
     ));
 
-    let mut restored = Restrictions {
+    let mut restored = Blocks {
         version,
-        ..Restrictions::default()
+        ..Blocks::default()
     };
     let mut after = None;
     loop {
@@ -108,7 +106,7 @@ fn oversized_restrictions_paginate_without_blocking_usage_or_status() {
     assert_eq!(restored, expected);
 
     authority
-        .set_restriction(Restriction::Share([91; 12]), false)
+        .set_block(BlockEntry::Share([91; 12]), false)
         .unwrap();
     assert!(matches!(
         requested_page(&authority, &node, version, after),

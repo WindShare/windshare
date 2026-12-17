@@ -8,6 +8,7 @@ mod edge;
 mod fetch;
 mod fleet;
 mod mail;
+mod maintenance;
 mod routes;
 mod storage;
 mod telemetry;

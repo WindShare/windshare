@@ -1,6 +1,8 @@
 use super::*;
 #[path = "account_admin_tests.rs"]
 mod account_admin;
+#[path = "block_sync_tests.rs"]
+mod block_sync;
 #[path = "contract_vectors_tests.rs"]
 mod contract_vectors;
 #[path = "device_login_tests.rs"]
@@ -21,8 +23,8 @@ mod password_flow;
 mod priority;
 #[path = "profile_tests.rs"]
 mod profile;
-#[path = "restriction_sync_tests.rs"]
-mod restriction_sync;
+#[path = "revocation_tests.rs"]
+mod revocations;
 #[path = "work_registration_tests.rs"]
 mod work_registration;
 use crate::{
@@ -58,6 +60,8 @@ fn manifest_dir() -> PathBuf {
 struct Memory {
     records: BTreeMap<String, String>,
     put_count: usize,
+    range_deletes: usize,
+    revocation_scans: Cell<usize>,
     read_counts: RefCell<BTreeMap<String, usize>>,
 }
 impl Memory {
@@ -81,6 +85,14 @@ impl Store for Memory {
     }
     fn delete(&mut self, key: &str) -> Result<()> {
         self.records.remove(key);
+        Ok(())
+    }
+    fn delete_range(&mut self, start: &str, end: &str) -> Result<()> {
+        if start <= end {
+            self.records
+                .retain(|key, _| key.as_str() < start || key.as_str() > end);
+            self.range_deletes += 1;
+        }
         Ok(())
     }
     fn prune_registration_proofs(&mut self, kind: ProofKind, now: u64) -> Result<()> {
@@ -113,6 +125,9 @@ impl Store for Memory {
         after: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<(String, String)>> {
+        if prefix == "revocation/" {
+            self.revocation_scans.set(self.revocation_scans.get() + 1);
+        }
         Ok(self
             .records
             .iter()
@@ -617,16 +632,12 @@ fn credential_revocation_preserves_siblings_and_is_not_reset_by_new_days() {
     )
     .unwrap();
     authority
-        .revoke_credential(&URL_SAFE_NO_PAD.encode([1; 32]), second.id)
+        .revoke_credential("source", &URL_SAFE_NO_PAD.encode([1; 32]), second.id)
         .unwrap();
     authority.environment.now += DAY_SECONDS;
     assert!(authority.refresh("second").is_err());
     assert!(authority.refresh(&URL_SAFE_NO_PAD.encode([1; 32])).is_ok());
-    assert!(
-        authority
-            .restricted(windshare_relay_access::restrictions::Restriction::Credential(second.id))
-            .unwrap()
-    );
+    assert_eq!(authority.revocation_seq().unwrap(), 1);
 }
 #[test]
 fn creation_bursts_do_not_limit_existing_accounts_and_a_fixed_mode_survives_a_milestone() {

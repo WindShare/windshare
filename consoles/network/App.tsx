@@ -52,7 +52,7 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
   const t = useCopy(networkCopy)
   const [page, id] = usePage().split('/')
   // A lookup, a write receipt and a full refresh can arrive in any order. Only the
-  // restriction version orders them, and none of them should cancel an unrelated read.
+  // block version orders them, and none of them should cancel an unrelated read.
   const [restrictions, acceptRestrictions] = useReducer(newerRestrictions, incoming.restrictions)
   if (incoming.restrictions.version > restrictions.version) acceptRestrictions(incoming.restrictions)
   const snapshot = { ...incoming, restrictions }

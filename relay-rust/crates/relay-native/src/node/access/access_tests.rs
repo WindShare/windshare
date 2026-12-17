@@ -43,6 +43,9 @@ fn newer_policy_revokes_forwarding_and_older_reports_cannot_restore_it() {
     assert!(service.allowed(share(1), ticket.attribution()));
 }
 
+#[path = "revocations_tests.rs"]
+mod revocations;
+
 const NOW: u64 = 20 * DAY_SECONDS + 120;
 
 fn identity() -> (Service, Ticket, SigningKey, Generation, Policy) {
@@ -174,12 +177,16 @@ fn old_tickets_do_not_revive_allowance_or_revoked_credentials() {
         service.class(attribution, spent.valid_until),
         (Class::Lowest, Some(Allowance::Stale))
     );
-    let mut restrictions = Restrictions {
-        version: 2,
-        ..Restrictions::default()
-    };
-    restrictions.credentials.insert(ticket.credential);
-    assert!(service.restrict(ticket.issuer, restrictions));
+    service
+        .apply_revocations(
+            ticket.issuer,
+            RevocationState {
+                seq: 2,
+                credentials: [(ticket.credential, NOW + 600)].into(),
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
     assert!(!service.allowed(share(1), attribution));
     assert!(matches!(
         service.authorize(share(1), Some(&token), NOW),
@@ -198,13 +205,7 @@ fn old_tickets_do_not_revive_allowance_or_revoked_credentials() {
         NOW,
     ));
     assert!(!service.allowed(share(1), attribution));
-    assert!(!service.restrict(
-        ticket.issuer,
-        Restrictions {
-            version: 1,
-            ..Restrictions::default()
-        }
-    ));
+    assert_eq!(service.revocation_seq(ticket.issuer), 2);
 }
 
 #[test]
@@ -255,12 +256,12 @@ fn registration_retries_generation_mismatches_and_revalidates_cached_proof() {
         })
     ));
 
-    let mut restrictions = Restrictions {
+    let mut blocks = Blocks {
         version: 1,
-        ..Restrictions::default()
+        ..Blocks::default()
     };
-    restrictions.shares.insert(*share(2).as_bytes());
-    assert!(service.restrict(ticket.issuer, restrictions));
+    blocks.shares.insert(*share(2).as_bytes());
+    assert!(service.apply_blocks(ticket.issuer, blocks));
     assert!(matches!(
         service.authorize(share(2), Some(&next_bearer), NOW),
         Authorization::Refused(Refusal {
@@ -517,13 +518,13 @@ fn with_forwarding_allows_concurrent_readers_and_fences_revocation() {
     let revoke_service = service.clone();
     let revoke_done = Arc::clone(&restricted_finished);
     let revoker = std::thread::spawn(move || {
-        let mut restrictions = Restrictions {
+        let mut blocks = Blocks {
             version: 1,
-            ..Restrictions::default()
+            ..Blocks::default()
         };
-        restrictions.shares.insert(*share(1).as_bytes());
+        blocks.shares.insert(*share(1).as_bytes());
         revoker_started_tx.send(()).unwrap();
-        assert!(revoke_service.restrict(ticket.issuer, restrictions));
+        assert!(revoke_service.apply_blocks(ticket.issuer, blocks));
         revoke_done.store(true, Ordering::Release);
     });
     revoker_started_rx.recv().unwrap();
@@ -714,13 +715,13 @@ fn class_revision_tracks_quota_and_owner_policy_mutations() {
     assert!(!changes.has_changed().unwrap());
     assert_eq!(service.class_revision(), rev);
 
-    // Restrictions and non-owner policy changes wake share actors without invalidating classes.
-    let mut restrictions = Restrictions {
+    // Blocks and non-owner policy changes wake share actors without invalidating classes.
+    let mut blocks = Blocks {
         version: 1,
-        ..Restrictions::default()
+        ..Blocks::default()
     };
-    restrictions.shares.insert(*share(9).as_bytes());
-    assert!(service.restrict(ticket.issuer, restrictions));
+    blocks.shares.insert(*share(9).as_bytes());
+    assert!(service.apply_blocks(ticket.issuer, blocks));
     assert!(changes.has_changed().unwrap());
     let _ = changes.borrow_and_update();
     assert_eq!(service.class_revision(), rev);

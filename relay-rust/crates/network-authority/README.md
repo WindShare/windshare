@@ -60,7 +60,7 @@ The authority serves the signed head at `/.well-known/windshare-network`. A tran
 
 Nodes report load and running build identity every minute. The console marks a previously reporting node offline after three minutes, and shows policy updates awaiting application. For binary updates, follow the [host upgrade procedure](../../../deploy/network/operations.md#official-node-upgrades).
 
-In-place Worker upgrades assume a compatible Durable Object storage schema. Deploy authority wire additions before upgrading nodes to send them, because older authorities reject unknown signed `Batch` fields. Pre-v1.0 schema breaks in persisted credentials or node records require a fresh authority Durable Object and administrator initialization; bundled `deploy/network/release.json` and `history/` restore the signed directory and alias ledger, and any node with a higher cached `policy.version` needs its local access cache cleared.
+Signed status v4 requires matching authority and relay builds. Nodes pull versioned blocks and a 48-hour revocation log independently. After longer outages they check resident credentials against permanent revocations. Pre-v1.0 schema breaks in persisted credentials or node records require a fresh authority Durable Object and administrator initialization; bundled `deploy/network/release.json` and `history/` restore the signed directory and alias ledger, and any node with a higher cached `policy.version` needs its local access cache cleared.
 
 ## Operations
 

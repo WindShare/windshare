@@ -17,6 +17,11 @@ pub trait Store {
     /// # Errors
     /// Propagates storage write failures.
     fn delete(&mut self, key: &str) -> Result<()>;
+    /// Deletes an inclusive primary-key interval.
+    ///
+    /// # Errors
+    /// Propagates storage write failures.
+    fn delete_range(&mut self, start: &str, end: &str) -> Result<()>;
     /// Reclaims a bounded batch from the pending registration proof records.
     ///
     /// # Errors

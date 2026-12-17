@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
-use windshare_relay_access::restrictions::Restriction;
+use windshare_relay_access::blocks::BlockEntry;
 
 const MAX_CONSOLE_REVIEWS: usize = 1000;
 const MIN_DAILY_PRIORITY_SECONDS: u64 = 60;
@@ -76,16 +76,16 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let (entry, blocked) = match block {
             Block::Share { id, blocked } => {
                 ensure!(id != [0; 12], Fault::Invalid);
-                (Restriction::Share(id), blocked)
+                (BlockEntry::Share(id), blocked)
             }
             Block::Account { id, blocked } => {
                 ensure!(id != [0; 16], Fault::Invalid);
-                (Restriction::Account(id), blocked)
+                (BlockEntry::Account(id), blocked)
             }
         };
-        if self.set_restriction(entry, blocked)? {
+        if self.set_block(entry, blocked)? {
             match entry {
-                Restriction::Share(share) => {
+                BlockEntry::Share(share) => {
                     tracing::warn!(
                         event = "access_block_changed",
                         kind = "share",
@@ -93,19 +93,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         blocked
                     );
                 }
-                Restriction::Account(account) => {
+                BlockEntry::Account(account) => {
                     tracing::warn!(
                         event = "access_block_changed",
                         kind = "account",
                         ?account,
-                        blocked
-                    );
-                }
-                Restriction::Credential(credential) => {
-                    tracing::warn!(
-                        event = "access_block_changed",
-                        kind = "credential",
-                        ?credential,
                         blocked
                     );
                 }

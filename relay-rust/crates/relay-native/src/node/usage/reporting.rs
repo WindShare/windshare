@@ -1,10 +1,9 @@
 use super::{
     super::Runtime,
-    backoff::{
-        AuthorityError, Backoff, BackoffPolicy, FailureClass, StatusSignal, parse_retry_after,
-    },
+    backoff::{AuthorityError, Backoff, BackoffPolicy, FailureClass, parse_retry_after},
     lookup::{LookupAction, LookupSchedule},
     outbox::{BatchDelivery, FlushMode},
+    sync::SyncSignals,
 };
 use crate::storage::{AccessReport, Database, node_control::UsageCursorUpdate};
 use anyhow::{Result, anyhow, ensure};
@@ -12,7 +11,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tokio::{sync::watch, time::Instant};
+use tokio::time::Instant;
 use windshare_relay_access::{
     Issuer,
     build::NodeBuild,
@@ -292,14 +291,18 @@ impl Reporter {
     }
 
     pub async fn run(&self) {
-        let (signals, updates) = watch::channel(StatusSignal::default());
+        let signals = SyncSignals::default();
         tokio::join!(
             self.run_reports(&signals),
-            self.sync_restrictions(updates, BackoffPolicy::FAST_RETRY)
+            self.sync_blocks(signals.blocks.subscribe(), BackoffPolicy::FAST_RETRY),
+            // Keep the long-lived joined future small as the independent sync loops grow.
+            Box::pin(
+                self.sync_revocations(signals.revocations.subscribe(), BackoffPolicy::FAST_RETRY)
+            )
         );
     }
 
-    pub(super) async fn run_reports(&self, signals: &watch::Sender<StatusSignal>) {
+    pub(super) async fn run_reports(&self, signals: &SyncSignals) {
         let mut schedule = ReportSchedule::new(Instant::now());
         loop {
             tokio::select! {
@@ -312,7 +315,7 @@ impl Reporter {
     }
 
     #[cfg(test)]
-    pub(super) async fn run_report_cycle(&self, signals: &watch::Sender<StatusSignal>, now: u64) {
+    pub(super) async fn run_report_cycle(&self, signals: &SyncSignals, now: u64) {
         let start = Instant::now();
         let mut schedule = ReportSchedule::new(start);
         self.step_reports(&mut schedule, signals, &FixedClock::new(start, now))
@@ -322,7 +325,7 @@ impl Reporter {
     pub(super) async fn step_reports(
         &self,
         schedule: &mut ReportSchedule,
-        signals: &watch::Sender<StatusSignal>,
+        signals: &SyncSignals,
         clock: &impl ReportClock,
     ) {
         self.step_reports_with_bootstrap(schedule, signals, clock, async || {
@@ -334,7 +337,7 @@ impl Reporter {
     pub(super) async fn step_reports_with_bootstrap(
         &self,
         schedule: &mut ReportSchedule,
-        signals: &watch::Sender<StatusSignal>,
+        signals: &SyncSignals,
         clock: &impl ReportClock,
         check_bootstrap: impl AsyncFnOnce() -> Result<bool>,
     ) {
@@ -366,7 +369,7 @@ impl Reporter {
 
         // Submit the pending usage batch before querying status so fresh
         // entitlements reflect just-flushed bytes, without letting a failed
-        // batch suppress policy, restriction, or allowance refreshes.
+        // batch suppress policy, access, or allowance refreshes.
         let usage_outcome = if schedule.usage.is_due_at(clock.instant()) {
             self.attempt_usage(schedule, clock).await
         } else {
@@ -465,7 +468,14 @@ impl Reporter {
     }
 
     async fn finish_housekeeping(&self, housekeeping_due: bool, clock: &impl ReportClock) {
-        if housekeeping_due && let Err(error) = self.prune_quotas(clock.wall_secs()).await {
+        if !housekeeping_due {
+            return;
+        }
+        let now = clock.wall_secs();
+        if let Err(error) = self.prune_revocations(now).await {
+            tracing::warn!(event = "local_revocation_prune_failed", %error);
+        }
+        if let Err(error) = self.prune_quotas(now).await {
             tracing::warn!(event = "access_quota_prune_failed", %error);
         }
     }
@@ -518,7 +528,7 @@ impl Reporter {
     async fn attempt_status(
         &self,
         schedule: &mut ReportSchedule,
-        signals: &watch::Sender<StatusSignal>,
+        signals: &SyncSignals,
         beat_start: Instant,
         housekeeping_due: bool,
         clock: &impl ReportClock,
@@ -542,23 +552,7 @@ impl Reporter {
                 if recovered {
                     schedule.authority_recoveries = schedule.authority_recoveries.saturating_add(1);
                 }
-                let next_recoveries = schedule.authority_recoveries;
-                signals.send_if_modified(|current| {
-                    let version_changed = refreshed.restriction_version
-                        > current.restriction_version
-                        || (refreshed.restriction_version == 0 && current.restriction_version != 0);
-                    let recovery_changed = next_recoveries > current.authority_recoveries;
-                    if !version_changed && !recovery_changed {
-                        return false;
-                    }
-                    if version_changed {
-                        current.restriction_version = refreshed.restriction_version;
-                    }
-                    if recovery_changed {
-                        current.authority_recoveries = next_recoveries;
-                    }
-                    true
-                });
+                signals.publish(refreshed.sync, schedule.authority_recoveries);
                 // Reset usage backoff only on a real outage recovery (not routine healthy
                 // heartbeats, which must not defeat backoff on usage-only failures) or when
                 // Status advanced the durable usage cursor (which can unblock stale sequence
@@ -665,6 +659,9 @@ impl Reporter {
     }
 
     pub(super) async fn persist_generation(&self, generation: Generation) -> Result<()> {
+        if self.node.access.generation_installed(generation) {
+            return Ok(());
+        }
         let store = self.store.clone();
         let node = self.node.clone();
         tokio::task::spawn_blocking(move || {
