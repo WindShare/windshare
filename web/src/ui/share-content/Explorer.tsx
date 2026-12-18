@@ -4,7 +4,6 @@ import { selectionSummary } from '../draft/presentation'
 import { receiverCopy } from '../locales/receiver'
 import { useCopy } from '../preferences/use-preferences'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { shortcutArchive } from '../../application/receive/single-file'
 import type { BrowseRow, Breadcrumb, ReceiverSnapshot } from '../model'
 import { canPreviewFile } from '../../preview/capability'
 import { formatBytes } from '../progress-presentation'
@@ -154,9 +153,12 @@ function BrowseExplorerRow({ row, previewable, downloadReadiness, actions, t }: 
   const isDirectory = row.kind === 'directory'
   const interactive = isDirectory || previewable
   const fileState = isDirectory ? null : singleFileDownloadState(row.id, downloadReadiness)
-  const policy = downloadReadiness.shortcutPolicy
-  const archive = useMemo(() => policy == null || row.expectedSize === undefined
-    ? null : shortcutArchive(policy, row.name, row.expectedSize), [policy, row.name, row.expectedSize])
+  const { shortcutArchive } = downloadReadiness
+  // An active task may have been started with a different format from the picker or history.
+  const showShortcut = fileState !== null && !fileState.downloading
+  const archive = useMemo(() => showShortcut && row.expectedSize !== undefined
+    ? shortcutArchive?.(row.name, row.expectedSize) ?? null
+    : null, [showShortcut, shortcutArchive, row.name, row.expectedSize])
   const itemLabel = archive?.kind === 'apk-zip' ? t.downloadApkZip(archive.name) : t.downloadItem(row.name)
   const buttonMeta = fileState === null ? null : fileDownloadButtonMeta(itemLabel, fileState, t)
 

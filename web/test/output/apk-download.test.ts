@@ -40,7 +40,7 @@ describe('Android package downloads', () => {
   it('prefers an archive only for Mi Browser APK handoff, keeping the original accessible', async () => {
     const caps = await browserCapabilities(MI_BROWSER)
     const offers = offersFor(caps)
-    expect(offers.primary).toBe(offers.zip)
+    expect(offers.primary.artifactKind).toBe('zip-archive')
     expect(offers.primary).toMatchObject({ choiceId: 'portable:zip', suggestedName: '示例.v2.zip', recommended: true })
     expect(offers.alternatives).toMatchObject([{ choiceId: 'portable:file', suggestedName: APK_NAME, recommended: false }])
     expect(offers.primary.artifact.singleFilePath).toEqual(['private', APK_NAME])
@@ -50,18 +50,18 @@ describe('Android package downloads', () => {
 
     const ordinary = offersFor(caps, 'report.apk.txt')
     expect(ordinary.primary.choiceId).toBe('portable:file')
-    expect(ordinary.zip).toBeNull()
+    expect(ordinary.alternatives).toEqual([])
 
     const chrome = offersFor(await browserCapabilities('Mozilla/5.0 (Linux; Android 16; Xiaomi) Chrome/140.0 Mobile'))
     expect(chrome.primary.choiceId).toBe('portable:file')
-    expect(chrome.zip).toMatchObject({ choiceId: 'portable:zip', recommended: false })
+    expect(chrome.alternatives).toMatchObject([{ choiceId: 'portable:zip', recommended: false }])
   })
 
   it('accounts for archive overhead separately from the original when choosing a destination', async () => {
     const caps = await browserCapabilities(MI_BROWSER)
     const exactFit = offersFor(caps, APK_NAME, PORTABLE_MAX_BYTES)
     expect(exactFit.primary.choiceId).toBe('portable:file')
-    expect(exactFit.zip).toBeNull()
+    expect(exactFit.alternatives).toEqual([])
 
     const opfs = { ...caps, indexedDb: true, opfs: true, availableStorageBytes: PORTABLE_MAX_BYTES * 2n }
     const large = offersFor(opfs, APK_NAME, PORTABLE_MAX_BYTES)
@@ -69,7 +69,24 @@ describe('Android package downloads', () => {
     expect(large.primary.estimatedBytes).toBeGreaterThan(PORTABLE_MAX_BYTES)
     const tight = offersFor({ ...opfs, availableStorageBytes: PORTABLE_MAX_BYTES }, APK_NAME, PORTABLE_MAX_BYTES)
     expect(tight.primary.choiceId).toBe('opfs:file')
-    expect(tight.zip).toBeNull()
+    expect(tight.alternatives.map(choice => choice.choiceId)).toEqual(['portable:file'])
+  })
+
+  it('ranks packaging independently of storage and never offers an oversized in-memory ZIP', async () => {
+    const caps = { indexedDb: true, opfs: true, availableStorageBytes: PORTABLE_MAX_BYTES * 2n }
+    const mi = { ...await browserCapabilities(MI_BROWSER), ...caps }
+    const chrome = { ...await browserCapabilities('Chrome/140.0'), ...caps }
+    const paths = (browser: BrowserOutputCapabilities, bytes: bigint) => {
+      const { primary, alternatives } = offersFor(browser, APK_NAME, bytes)
+      expect(primary.recommended).toBe(true)
+      expect(alternatives.every(choice => !choice.recommended)).toBe(true)
+      return [primary, ...alternatives].map(choice => choice.choiceId)
+    }
+    const medium = PORTABLE_MAX_BYTES / 2n
+    expect(paths(mi, medium)).toEqual(['opfs:zip', 'portable:zip', 'opfs:file', 'portable:file'])
+    expect(paths(chrome, medium)).toEqual(['opfs:file', 'portable:file', 'opfs:zip', 'portable:zip'])
+    expect(paths(mi, 1n)).toEqual(['portable:zip', 'opfs:zip', 'portable:file', 'opfs:file'])
+    expect(paths(mi, PORTABLE_MAX_BYTES)).toEqual(['opfs:zip', 'opfs:file', 'portable:file'])
   })
 
   for (const backend of ['portable', 'opfs'] as const) {

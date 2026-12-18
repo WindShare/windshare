@@ -1,5 +1,5 @@
 import type { FrozenSelectionPolicy } from '../../catalog/selection'
-import type { ArtifactChoice, ArtifactOffers, FileDownloadPolicy, ReceiveOperationDisplay, SaveBackendKind } from '../../output/model'
+import type { ArtifactChoice, ArtifactOffers, ReceiveOperationDisplay, SaveBackendKind, SingleFileArchive } from '../../output/model'
 import type { SelectionShape } from '../../transfer/discovery'
 import type { SelectionSpec } from '../../transfer/selection'
 import type { JoinedBrowserShare } from '../browser-share/gateway'
@@ -110,7 +110,7 @@ export interface ActiveActivationSnapshot {
 export interface ReceiveRuntimeSnapshot {
   readonly offers: ArtifactOffers | null
   readonly capabilitiesState: BrowserCapabilitiesState
-  readonly shortcutPolicy: FileDownloadPolicy | null
+  readonly shortcutArchive: ((name: string, fileBytes: bigint) => SingleFileArchive | null) | null
   readonly activation: ActiveActivationSnapshot | null
   readonly activeTaskId: string | null
   readonly activeSingleFileId: string | null

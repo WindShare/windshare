@@ -482,7 +482,6 @@ describe('v2 joined-share projection authority', () => {
       },
     })
     if (offered.kind !== 'ready') throw new Error('share-wide ZIP was not offered')
-    expect(offered.zip?.backend).toBe('opfs')
     expect(offered.primary).toMatchObject({
       suggestedName: 'shared.zip',
       backend: 'opfs',

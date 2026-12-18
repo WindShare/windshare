@@ -61,24 +61,27 @@ const single = { kind: 'original-file' as const, name: 'f', singleFileId: 'f' }
 
 describe('Single-file ZIP settlement', () => {
   it.each([
+    { status: 'detached' },
     { status: 'paused', pauseReason: 'user' },
     { status: 'stopped' },
     { status: 'partial', partialReason: 'stopped' },
-  ] as const)('seals the sole committed ZIP member after a late $status without automatic handoff', async exit => {
+  ] as const)('preserves the sealed ZIP across a late $status without automatic handoff', async exit => {
     const f = fixture({ ...zip, singleFileId: fileRequest.fileId })
     const session = await f.open()
     try {
       const file = await session.transferOutput.openFile(fileRequest, new AbortController().signal)
       await file.writeAt(0n, bytes)
       await file.commit([byteRange(0n, 4n)])
-      await session.settle({ ...completion, ...exit })
+      if (exit.status !== 'detached') await session.settle({ ...completion, ...exit })
     } finally {
       await session.close()
     }
 
     const env = { store: f.store, windowPort: f.windowPort, opfsEnv: f.env, locks: f.env.locks }
     const [retained] = await loadRetainedTasks(env)
-    expect(retained?.lifecycle.kind).toBe('ready-to-save')
+    expect(retained?.lifecycle).toMatchObject({
+      kind: 'ready-to-save', fileName: zip.name, size: BigInt(f.part()!.bytes.length),
+    })
     expect(retained?.actions).toEqual(['save', 'discard'])
     expect(f.downloads).toHaveLength(0)
     await executeRetainedTaskAction(env, taskId, 'save')
@@ -89,6 +92,38 @@ describe('Single-file ZIP settlement', () => {
       expect(await (entry as FileEntry).getData(new Uint8ArrayWriter())).toEqual(bytes)
     } finally {
       await reader.close()
+    }
+  })
+
+  it('keeps the prior checkpoint resumable if the atomic ZIP commit fails', async () => {
+    const f = fixture({ ...zip, singleFileId: fileRequest.fileId })
+    const signal = new AbortController().signal
+    const session = await f.open()
+    const file = await session.transferOutput.openFile(fileRequest, signal)
+    await file.writeAt(0n, bytes.slice(0, 2))
+    await file.checkpoint([byteRange(0n, 2n)], 'disconnect')
+    await file.writeAt(2n, bytes.slice(2))
+    vi.spyOn(f.memory, 'putTaskAndFile').mockRejectedValueOnce(new DOMException('full', 'QuotaExceededError'))
+    await expect(file.commit([byteRange(0n, 4n)])).rejects.toThrow()
+    await session.close()
+
+    const env = { store: f.store, windowPort: f.windowPort, opfsEnv: f.env, locks: f.env.locks }
+    const [retained] = await loadRetainedTasks(env)
+    expect(retained?.lifecycle).toMatchObject({ kind: 'paused', completedFiles: 0n, retainedBytes: 2n })
+    expect(retained?.actions).toEqual(['continue', 'discard'])
+    expect(f.downloads).toHaveLength(0)
+
+    const resumed = await reopenOPFSSession({ ...f, task: (await f.store.getTask(taskId))! })
+    try {
+      const reopened = await resumed.transferOutput.openFile(fileRequest, signal)
+      expect(reopened.completedRanges).toEqual([byteRange(0n, 2n)])
+      await reopened.writeAt(2n, bytes.slice(2))
+      await reopened.commit([byteRange(0n, 4n)])
+      expect((await f.store.getTask(taskId))?.lifecycle.kind).toBe('ready-to-save')
+      await resumed.settle(completion)
+      expect(f.downloads).toHaveLength(1)
+    } finally {
+      await resumed.close()
     }
   })
 })

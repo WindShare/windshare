@@ -37,22 +37,17 @@ export function presentSavingActions(input: SavingRequest, language: Language = 
   const offers = input.offers
   if (offers === null || offers.kind !== 'ready') return unavailable(input, language)
 
-  const choices = uniqueChoices([
-    offers.primary,
-    ...offers.alternatives,
-    ...(offers.zip === null ? [] : [offers.zip]),
-  ])
+  const choices = [offers.primary, ...offers.alternatives]
   const primaryBlockedBy = choiceBlockedReason(offers.primary, input)
   const disabledReason = presentReceiveReason(primaryBlockedBy, language)
   const primary = savingChoice(offers.primary, disabledReason, language, input)
-  const alternatives = groupOutcomes(choices, offers, input, language)
-  const totalChoiceCount = alternatives.reduce((count, group) => count + 1 + group.alternatives.length, 0)
+  const alternatives = groupOutcomes(choices, input, language)
   let reason = 'eligible-route'
   if (primary.outcome === 'original-file') reason = 'original-file-default'
   if (primary.outcome === 'folder') reason = 'hierarchy-preserving-default'
   if (offers.primary.singleFileArchive !== undefined) reason = 'browser-compatible-archive'
 
-  const hasAlternatives = totalChoiceCount > 1
+  const hasAlternatives = offers.alternatives.length > 0
 
   return Object.freeze({
     primary,
@@ -90,17 +85,14 @@ function directRecoveryNotice(
 
 function groupOutcomes(
   choices: readonly ArtifactChoice[],
-  offers: Extract<ArtifactOffers, { kind: 'ready' }>,
   input: SavingRequest,
   language: Language,
 ): readonly SavingOutcome[] {
   const result: SavingOutcome[] = []
   for (const kind of ['original-file', 'folder', 'zip'] as const) {
-    const candidates = choices.filter(choice => outcome(choice) === kind)
-    if (candidates.length === 0) continue
-    const primary = kind === 'zip' ? offers.zip ?? candidates[0]! : candidates[0]!
-    const alternatives = candidates
-      .filter(candidate => candidate.choiceId !== primary.choiceId)
+    const [primary, ...remaining] = choices.filter(choice => outcome(choice) === kind)
+    if (primary === undefined) continue
+    const alternatives = remaining
       .map(choice => savingChoice(choice, presentReceiveReason(choiceBlockedReason(choice, input), language), language))
     result.push(Object.freeze({
       kind,
@@ -138,7 +130,9 @@ function choiceLabel(
   action?: Pick<SavingRequest, 'intent' | 'actionLabel'>,
 ): string {
   const t = receiverCopy[language].saving
-  if (choice.singleFileArchive !== undefined) return action?.intent === 'redownload' ? t.downloadZipAgain : t.downloadZip
+  if (choice.singleFileArchive !== undefined && action !== undefined) {
+    return action.intent === 'redownload' ? t.downloadZipAgain : t.downloadZip
+  }
   if (action?.actionLabel !== undefined) return action.actionLabel
   switch (outcome(choice)) {
     case 'original-file':
@@ -224,15 +218,6 @@ function outcomeLabel(kind: SavingOutcomeKind, language: Language): string {
   const t = receiverCopy[language].saving
   if (kind === 'original-file') return t.original
   return kind === 'folder' ? t.folderResult : t.zipResult
-}
-
-function uniqueChoices(choices: readonly ArtifactChoice[]): readonly ArtifactChoice[] {
-  const seen = new Set<string>()
-  return choices.filter(choice => {
-    if (seen.has(choice.choiceId)) return false
-    seen.add(choice.choiceId)
-    return true
-  })
 }
 
 export function presentSaveUnavailable(

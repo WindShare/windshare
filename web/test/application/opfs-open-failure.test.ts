@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowseDirectory, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import { ReceiveCoordinator } from '../../src/application/receive/coordinator'
-import { SaveUnavailableError, shortcutArchive } from '../../src/application/receive/single-file'
+import { SaveUnavailableError } from '../../src/application/receive/single-file'
 import type { CatalogEntry } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import * as outputContract from '../../src/output/backends/contract'
@@ -215,12 +215,12 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
     try {
       coordinator.refreshOffers(joined)
       const before = await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
-      expect(shortcutArchive(before.shortcutPolicy, apk.name, apk.expectedSize)?.name).toBe('app.zip')
+      expect(before.shortcutArchive?.(apk.name, apk.expectedSize)?.name).toBe('app.zip')
       expect(coordinator.startSingleFileDownload(apk, rootDir).kind).toBe('started')
       expect(await nextError.promise).toBe(unsupported)
       const after = coordinator.getSnapshot()
       expect(after.offers).toMatchObject({ kind: 'unavailable', reason: 'portable-limit-exceeded' })
-      expect(shortcutArchive(after.shortcutPolicy, apk.name, apk.expectedSize)).toBeNull()
+      expect(after.shortcutArchive?.(apk.name, apk.expectedSize)).toBeNull()
       expect(createTransferJob).not.toHaveBeenCalled()
     } finally {
       await coordinator.dispose()
@@ -238,8 +238,7 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
       await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
       expect(coordinator.startSingleFileDownload(file, rootDir).kind).toBe('started')
       expect(await nextError.promise).toBe(unsupported)
-      const policy = coordinator.getSnapshot().shortcutPolicy
-      const archive = shortcutArchive(policy, file.name, file.expectedSize)
+      const archive = coordinator.getSnapshot().shortcutArchive?.(file.name, file.expectedSize)
       expect(archive).toEqual({ kind: 'apk-zip', name: 'demo.zip' })
       expect(coordinator.startSingleFileDownload(file, rootDir, {
         display: { objectLabel: file.name, createdAtMilliseconds: 1234 },
@@ -255,6 +254,36 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
       await coordinator.dispose()
     }
   })
+
+  it.each(['UnknownError', 'QuotaExceededError'])(
+    'allows an explicit portable ZIP retry after %s without disabling OPFS or changing format',
+    async name => {
+      const file = makeFileEntry(8, 'demo.apk', 24n * MIB)
+      const openError = new NativeOutputInitializationError(new DOMException('open failed', name))
+      const { coordinator, joined, createTransferJob, nextError, store } = makeCoordinatorFixture({
+        file, openError, preferredPackaging: 'apk-zip',
+      })
+      try {
+        coordinator.refreshOffers(joined)
+        await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+        expect(coordinator.startDownload('opfs:zip')).toBe(true)
+        expect(await nextError.promise).toBe(openError)
+        expect(createTransferJob).not.toHaveBeenCalled()
+        expect(coordinator.getSnapshot().offers).toMatchObject({
+          kind: 'ready', primary: { choiceId: 'opfs:zip' },
+          alternatives: expect.arrayContaining([expect.objectContaining({ choiceId: 'portable:zip' })]),
+        })
+        expect(coordinator.startDownload('portable:zip')).toBe(true)
+        const saved = await waitForSnapshot(coordinator, s => s.lifecycle?.kind === 'download-started')
+        expect(store.tasks.get(saved.lifecycle!.taskId)).toMatchObject({
+          backend: 'portable', artifact: { name: 'demo.zip', singleFileId: file.idText },
+          lifecycle: { kind: 'download-started', retained: false },
+        })
+      } finally {
+        await coordinator.dispose()
+      }
+    },
+  )
 
   it('keeps OPFS enabled when worker open fails with ambiguous UnknownError', async () => {
     const file = makeFileEntry(3, 'video.mp4', 24n * MIB)

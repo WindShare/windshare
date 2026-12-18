@@ -1,6 +1,7 @@
 import {
   estimateAvailableStorageBytes,
   probeBrowserOutputCapabilities,
+  shortcutArchiveResolver,
   type BrowserOutputCapabilities,
   type BrowserOutputWindow,
 } from '../../output/backends/contract'
@@ -32,6 +33,7 @@ export class BrowserCapabilityCache {
   readonly #onRecovered: (() => void) | undefined
   readonly #onCapabilitiesChanged: (() => void) | undefined
   #value: BrowserOutputCapabilities | undefined
+  #shortcutArchive: ReturnType<typeof shortcutArchiveResolver> = null
   #pending: Promise<BrowserOutputCapabilities> | undefined
   #state: BrowserCapabilitiesState = 'probing'
   #storageRefreshEpoch = 0
@@ -52,6 +54,16 @@ export class BrowserCapabilityCache {
 
   get value(): BrowserOutputCapabilities | undefined {
     return this.#value
+  }
+
+  get shortcutArchive() {
+    return this.#shortcutArchive
+  }
+
+  #setCapabilities(value: BrowserOutputCapabilities): void {
+    this.#value = value
+    // Keep the resolver tied to one immutable budget so progress updates do not invalidate file rows.
+    this.#shortcutArchive = shortcutArchiveResolver(value)
   }
 
   ensure(): Promise<BrowserOutputCapabilities> {
@@ -86,7 +98,7 @@ export class BrowserCapabilityCache {
     if (this.#isDisposed()) return
     this.#storageRefreshEpoch += 1
     if (this.#value === undefined || !this.#value.opfs) return
-    this.#value = Object.freeze({ ...this.#value, opfs: false, availableStorageBytes: null })
+    this.#setCapabilities(Object.freeze({ ...this.#value, opfs: false, availableStorageBytes: null }))
     emitOutputTrace(this.#outputTrace, 'output_reservation', {
       backend: 'origin_private',
       transition: 'capability_downgraded',
@@ -110,7 +122,7 @@ export class BrowserCapabilityCache {
     if (this.#isDisposed() || epoch !== this.#storageRefreshEpoch || this.#value === undefined) return
     // Preserve the last known quota when a background estimate fails or returns non-finite numbers.
     if (nextBytes === null || nextBytes === this.#value.availableStorageBytes) return
-    this.#value = Object.freeze({ ...this.#value, availableStorageBytes: nextBytes })
+    this.#setCapabilities(Object.freeze({ ...this.#value, availableStorageBytes: nextBytes }))
     this.#onStateChange()
     this.#onCapabilitiesChanged?.()
   }
@@ -122,7 +134,7 @@ export class BrowserCapabilityCache {
   ): BrowserOutputCapabilities {
     if (this.#pending === pending) this.#pending = undefined
     if (this.#isDisposed()) return caps
-    this.#value = caps
+    this.#setCapabilities(caps)
     this.#state = 'ready'
     this.#onStateChange()
     if (recovering) this.#onRecovered?.()

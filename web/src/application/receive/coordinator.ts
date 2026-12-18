@@ -413,7 +413,7 @@ export class ReceiveCoordinator {
     const spec = this.#selectionSpec
     const shape = this.#lastShape
     if (joined === undefined || offers?.kind !== 'ready' || spec === null || shape === null) return undefined
-    const allChoices = [offers.primary, ...offers.alternatives, ...(offers.zip === null ? [] : [offers.zip])]
+    const allChoices = [offers.primary, ...offers.alternatives]
     const choice = allChoices.find(candidate => candidate.choiceId === choiceId)
     if (choice === undefined) return undefined
     return { joined, choice, spec, shape, key: offers.selectionKey }
@@ -725,7 +725,7 @@ export class ReceiveCoordinator {
     return Object.freeze({
       offers: this.#offers,
       capabilitiesState: this.#capabilities.state,
-      shortcutPolicy: this.#capabilities.value?.preferredPackaging === undefined ? null : this.#capabilities.value,
+      shortcutArchive: this.#capabilities.shortcutArchive,
       activation: this.#execution.activation,
       activeTaskId: this.#execution.isRunning ? this.#workspace.activeTaskId() : null,
       activeSingleFileId: this.#execution.activeSingleFileId,

@@ -37,10 +37,10 @@ function browse(snapshot: ReceiverSnapshot) {
     share, rows, breadcrumbs, pageIndex, pageCount, omittedCount,
     browse, directoryRetryable, draft, preview, startAdmission,
   } = snapshot
-  const { capabilitiesState, shortcutPolicy, activeSingleFileId, language } = snapshot.output
+  const { capabilitiesState, shortcutArchive, activeSingleFileId, language } = snapshot.output
   return Object.freeze({
     share, rows, breadcrumbs, pageIndex, pageCount, omittedCount, browse, directoryRetryable, draft, preview,
-    startAdmission, capabilitiesState, shortcutPolicy, activeSingleFileId, language,
+    startAdmission, capabilitiesState, shortcutArchive, activeSingleFileId, language,
   })
 }
 function connection(snapshot: ReceiverSnapshot) {

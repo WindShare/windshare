@@ -43,10 +43,12 @@ import {
 } from './contract'
 import {
   canSealZip,
+  completedOPFSTaskRecord,
   completedZipTailOffset,
   hasCompletedZipFile,
   nextOPFSIncompleteLifecycle,
   publishCompletedOPFSTask,
+  readyToSaveLifecycle,
   survivingFileCoverage,
   type IncompleteOPFSJobStatus,
 } from './opfs-settlement'
@@ -378,7 +380,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
           intervalMilliseconds: OPFS_CHECKPOINT_INTERVAL_MS,
         }),
       }),
-      ...(input.zip === undefined ? {} : {
+      ...(input.zip === undefined || input.record.artifact.singleFileId !== undefined ? {} : {
         ensureDirectory: async (request: TransferDirectoryRequest) => {
           this.#outputTouched = true
           const zipPath = resolveZipEntryPath(input.record.artifact, request.path)
@@ -399,14 +401,19 @@ class OPFSSessionHandle implements OutputSessionHandle {
 
   async settle(result: SettledTransferJobResult): Promise<ReceiveTaskRecord> {
     this.#outputTouched = true
+    // A completed single-file commit is already durable, even if the transfer exits late.
+    // Publication still verifies the physical size and only auto-saves on normal completion.
+    if (this.#record.lifecycle.kind === 'ready-to-save') {
+      await this.#closeIO()
+      return this.#publishCompleted(this.#record.lifecycle.size, result)
+    }
     if (this.#zip !== undefined && canSealZip(this.#zip, this.#record.artifact.singleFileId, result)) {
       return this.#settleCompletedZip(this.#zip, result)
     }
 
     const { files, truncatedLength } = await this.#closeIncompleteSession(result.status)
     if (this.#zip === undefined) {
-      // Single-file commit already truncated, flushed, and sealed `ready-to-save`; a late pause or stop
-      // must not downgrade a complete local file back to an online-only paused state.
+      // A reopened task can reuse an existing completed row without another commit.
       const committed = files.find(file => file.status === 'completed')
       if (committed !== undefined) return this.#publishCompleted(committed.size, result)
     }
@@ -598,6 +605,10 @@ class OPFSSessionHandle implements OutputSessionHandle {
 
   async #openZipFile(request: TransferFileRequest): Promise<TransferOutputFile> {
     const zip = this.#zip!
+    const { singleFileId } = this.#record.artifact
+    if (singleFileId !== undefined && request.fileId !== singleFileId) {
+      throw new TypeError('ZIP member does not match the selected file')
+    }
     const zipPath = resolveZipEntryPath(this.#record.artifact, request.path)
     if (zipPath === undefined) {
       throw new TypeError('ZIP file entry requires a non-empty path')
@@ -621,9 +632,30 @@ class OPFSSessionHandle implements OutputSessionHandle {
       savedSize: opened.record.size,
       writeAt: (offset: bigint, data: Uint8Array) => zip.writeFileSlice(opened, offset, data),
       checkpoint: (ranges: readonly ByteRange[]) => zip.checkpointFile(opened, ranges).then(() => 'saved' as const),
-      commit: (ranges: readonly ByteRange[]) => zip.commitFile(opened, ranges),
+      commit: (ranges: readonly ByteRange[]) => singleFileId === undefined
+        ? zip.commitFile(opened, ranges)
+        : zip.commitSingleFile(opened, ranges, (member, size) => this.#persistSingleFile(member, size)),
       pause: (ranges: readonly ByteRange[]) => zip.checkpointFile(opened, ranges),
       abort: () => Promise.resolve(),
+    })
+  }
+
+  async #persistSingleFile(row: ReceiveFileRecord, sealedSize: bigint): Promise<void> {
+    // The checkpoint flushes the native object first. One IDB transaction makes both
+    // the completed source and the offline export visible before the transfer detaches.
+    const current = this.#record.target as OPFSTargetRecord
+    const target = Object.freeze({
+      ...current,
+      allocatedLength: this.#zip?.allocatedLength ?? sealedSize,
+      sealedSize,
+    })
+    const lifecycle = readyToSaveLifecycle(this.#record.lifecycle, sealedSize, target.fileName, undefined)
+    const ready = completedOPFSTaskRecord(this.#record, target, lifecycle, this.#record.sourceOmittedEntries)
+    await this.#store.putTaskAndFile(ready, row)
+    this.#record = ready
+    emitOutputTrace(this.#diagnostics?.trace, 'publication', {
+      backend: 'origin_private', task_id: this.taskId, artifact_kind: ready.artifact.kind,
+      transition: 'ready_to_save', sealed_bytes: String(sealedSize),
     })
   }
 
@@ -651,41 +683,6 @@ class OPFSSessionHandle implements OutputSessionHandle {
       return this.#io.checkpoint('opfs-file-receiving', () => this.#store.putFile(row))
     }
 
-    const commitCompleted = (ranges: readonly ByteRange[]) => {
-      const row = buildFileRow('completed', ranges)
-      // Coordinator flushes the truncated SyncAccessHandle BEFORE atomically sealing both the
-      // file row and task record in one IndexedDB transaction so a crash before settle() still
-      // leaves a locally exportable `ready-to-save` task instead of an online-only `paused` task.
-      return this.#io.checkpoint('opfs-file-completed', async () => {
-        const currentTarget = this.#record.target as OPFSTargetRecord
-        const target: OPFSTargetRecord = Object.freeze({
-          ...currentTarget,
-          allocatedLength: request.exactSize,
-          sealedSize: request.exactSize,
-        })
-        const now = Date.now()
-        const readyTask: ReceiveTaskRecord = Object.freeze({
-          ...this.#record,
-          target,
-          lifecycle: transitionReceiveState(this.#record.lifecycle, {
-            kind: 'ready-to-save',
-            size: request.exactSize,
-            fileName: target.fileName,
-            contentWarning: null,
-          }, now),
-          updatedAt: now,
-        })
-        await this.#store.putTaskAndFile(readyTask, row)
-        this.#record = readyTask
-        emitOutputTrace(this.#diagnostics?.trace, 'publication', {
-          backend: 'origin_private',
-          task_id: this.taskId,
-          transition: 'ready_to_save',
-          sealed_bytes: String(request.exactSize),
-        })
-      })
-    }
-
     return Object.freeze({
       completedRanges: validExisting === undefined ? Object.freeze([]) : fromRangeTuples(validExisting.completedRanges),
       ...(validExisting === undefined ? {} : {
@@ -697,7 +694,8 @@ class OPFSSessionHandle implements OutputSessionHandle {
       checkpoint: (ranges: readonly ByteRange[]) => persistReceiving(ranges).then(() => 'saved' as const),
       commit: async (ranges: readonly ByteRange[]) => {
         await this.#io.truncate(request.exactSize)
-        await commitCompleted(ranges)
+        const row = buildFileRow('completed', ranges)
+        await this.#io.checkpoint('opfs-file-completed', () => this.#persistSingleFile(row, request.exactSize))
       },
       pause: (ranges: readonly ByteRange[]) => persistReceiving(ranges),
       abort: () => Promise.resolve(),

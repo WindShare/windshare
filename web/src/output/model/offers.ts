@@ -70,5 +70,4 @@ export type ArtifactOffers =
       selectionKey: string
       primary: ArtifactChoice
       alternatives: readonly ArtifactChoice[]
-      zip: ArtifactChoice | null
     }>

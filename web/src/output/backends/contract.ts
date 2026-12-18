@@ -167,26 +167,20 @@ function planSingleFileOffers(
     })
   }
 
-  const zip = singleFileZipChoice(original, shape.exactBytes, caps)
-  const choices: ArtifactChoice[] = []
-  if (zip?.recommended) choices.push(zip)
-  for (const backend of backends) {
-    choices.push(makeChoice(`${backend}:file`, backend, original, choices.length === 0, shape.exactBytes))
-  }
+  const direct = backends.map(backend => makeChoice(`${backend}:file`, backend, original, shape.exactBytes))
   if (caps.fsa) {
     const folder = Object.freeze({ ...original, kind: 'directory-tree' as const })
-    choices.push(makeChoice('fsa:file', 'fsa', folder, choices.length === 0, shape.exactBytes))
+    direct.push(makeChoice('fsa:file', 'fsa', folder, shape.exactBytes))
   }
-  if (zip !== null && !zip.recommended) choices.push(zip)
 
-  return Object.freeze({
-    kind: 'ready',
-    epoch,
-    selectionKey,
-    primary: choices[0]!,
-    alternatives: Object.freeze(choices.slice(1)),
-    zip,
-  })
+  const plan = planSingleFileArchive(original.name, shape.exactBytes, caps)
+  if (plan === null) return readyOffers(epoch, selectionKey, direct)
+  const artifact = Object.freeze({ ...original, kind: 'zip-archive' as const, name: plan.archive.name })
+  const archives = plan.backends.map(backend => ({
+    ...makeChoice(`${backend}:zip`, backend, artifact, plan.bytes),
+    singleFileArchive: plan.archive,
+  }))
+  return readyOffers(epoch, selectionKey, plan.recommended ? [...archives, ...direct] : [...direct, ...archives])
 }
 
 function fileDownloadBackends(caps: FileDownloadPolicy, bytes: bigint): ('portable' | 'opfs')[] {
@@ -199,28 +193,25 @@ function fileDownloadBackends(caps: FileDownloadPolicy, bytes: bigint): ('portab
   return backends
 }
 
-export function planSingleFileArchive(name: string, fileBytes: bigint, policy: FileDownloadPolicy) {
+/** The shortcut skips the picker. Expose only the archive it would actually produce. */
+export function shortcutArchiveResolver(policy: FileDownloadPolicy) {
+  if (policy.preferredPackaging === undefined) return null
+  return (name: string, fileBytes: bigint) => {
+    const plan = planSingleFileArchive(name, fileBytes, policy)
+    return plan?.recommended ? plan.archive : null
+  }
+}
+
+function planSingleFileArchive(name: string, fileBytes: bigint, policy: FileDownloadPolicy) {
   const archive = singleFileArchive(name)
   if (archive === null) return null
   // A raw file may fit exactly while the ZIP headers push the archive over the limit.
   const bytes = singleFileZipBytes(name, fileBytes)
-  const backend = fileDownloadBackends(policy, bytes)[0]
-  if (backend === undefined) return null
-  return Object.freeze({ archive, backend, bytes, recommended: policy.preferredPackaging === archive.kind })
-}
-
-function singleFileZipChoice(
-  original: ResolvedArtifactSpec,
-  fileBytes: bigint,
-  caps: BrowserOutputCapabilities,
-): ArtifactChoice | null {
-  const plan = planSingleFileArchive(original.name, fileBytes, caps)
-  if (plan === null) return null
-  const { archive, backend, bytes, recommended } = plan
-  const artifact = Object.freeze({ ...original, kind: 'zip-archive' as const, name: archive.name })
+  const backends = fileDownloadBackends(policy, bytes)
+  if (backends.length === 0) return null
+  // A failed workspace open need not rule out a direct download of the same archive.
   return Object.freeze({
-    ...makeChoice(`${backend}:zip`, backend, artifact, recommended, bytes),
-    singleFileArchive: archive,
+    archive, backends: Object.freeze(backends), bytes, recommended: policy.preferredPackaging === archive.kind,
   })
 }
 
@@ -244,15 +235,15 @@ function planTreeOffers(
     rootPath: shape.rootPath,
   })
 
-  const choices: ArtifactChoice[] = []
+  const choices: ArtifactRoute[] = []
   if (caps.fsa) {
-    choices.push(makeChoice('fsa:tree', 'fsa', folderArtifact, true, shape.knownBytes))
+    choices.push(makeChoice('fsa:tree', 'fsa', folderArtifact, shape.knownBytes))
   }
 
-  const zip = selectTreeZipChoice(shape, caps, zipArtifact, choices.length === 0)
+  const zip = selectTreeZipChoice(shape, caps, zipArtifact)
   if (zip !== null) choices.push(zip)
   if (shouldOfferQuickPortableZip(shape, caps, zip)) {
-    choices.push(makeChoice('portable:zip', 'portable', zipArtifact, false, shape.knownBytes))
+    choices.push(makeChoice('portable:zip', 'portable', zipArtifact, shape.knownBytes))
   }
 
   if (choices.length === 0) {
@@ -264,13 +255,18 @@ function planTreeOffers(
     })
   }
 
+  return readyOffers(epoch, selectionKey, choices)
+}
+
+type ArtifactRoute = Omit<ArtifactChoice, 'recommended'>
+
+function readyOffers(epoch: bigint, selectionKey: string, routes: readonly ArtifactRoute[]): ArtifactOffers {
+  // The first route for each format leads its group in the picker. Only the first overall is recommended.
+  const choices = routes.map((route, index) => Object.freeze({ ...route, recommended: index === 0 }))
   return Object.freeze({
-    kind: 'ready',
-    epoch,
-    selectionKey,
+    kind: 'ready', epoch, selectionKey,
     primary: choices[0]!,
     alternatives: Object.freeze(choices.slice(1)),
-    zip,
   })
 }
 
@@ -278,14 +274,13 @@ function selectTreeZipChoice(
   shape: Extract<SelectionShape, { kind: 'tree' }>,
   caps: BrowserOutputCapabilities,
   zipArtifact: ResolvedArtifactSpec,
-  recommended: boolean,
-): ArtifactChoice | null {
+): ArtifactRoute | null {
   if (fitsOpfs(caps, shape.knownBytes)) {
-    return makeChoice('opfs:zip', 'opfs', zipArtifact, recommended, shape.knownBytes)
+    return makeChoice('opfs:zip', 'opfs', zipArtifact, shape.knownBytes)
   }
   // knownBytes is a monotonic lower bound, so reject portable ZIP as soon as it exceeds the cap.
   if (caps.portable && shape.knownBytes <= PORTABLE_MAX_BYTES) {
-    return makeChoice('portable:zip', 'portable', zipArtifact, recommended, shape.knownBytes)
+    return makeChoice('portable:zip', 'portable', zipArtifact, shape.knownBytes)
   }
   return null
 }
@@ -293,7 +288,7 @@ function selectTreeZipChoice(
 function shouldOfferQuickPortableZip(
   shape: Extract<SelectionShape, { kind: 'tree' }>,
   caps: BrowserOutputCapabilities,
-  zip: ArtifactChoice | null,
+  zip: ArtifactRoute | null,
 ): boolean {
   return caps.opfs && caps.portable && zip?.backend === 'opfs' &&
     shape.complete && shape.knownBytes <= SMALL_FILE_PORTABLE_THRESHOLD_BYTES
@@ -321,19 +316,17 @@ function makeChoice(
   choiceId: string,
   backend: SaveBackendKind,
   artifact: ResolvedArtifactSpec,
-  recommended: boolean,
   estimatedBytes: bigint,
-): ArtifactChoice {
-  return Object.freeze({
+): ArtifactRoute {
+  return {
     choiceId,
     backend,
     artifactKind: artifact.kind,
     artifact,
     resumeSupport: resumeSupportForBackend(backend),
-    recommended,
     suggestedName: artifact.name,
     estimatedBytes,
-  })
+  }
 }
 
 async function estimateAvailableBytes(storage: StorageManager | undefined): Promise<bigint | null> {

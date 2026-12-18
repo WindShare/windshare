@@ -1,10 +1,9 @@
 import type { CatalogEntry } from '../../catalog/records'
 import { snapshotCatalogPath } from '../../catalog/path-policy'
 import { SelectionPolicy, type FrozenSelectionPolicy } from '../../catalog/selection'
-import type { ArtifactOffers, FileDownloadPolicy, ReceiveOperationDisplay, SingleFileArchive } from '../../output/model'
+import type { ArtifactOffers, ReceiveOperationDisplay } from '../../output/model'
 import {
   planArtifactOffers,
-  planSingleFileArchive,
   type BrowserOutputCapabilities,
 } from '../../output/backends/contract'
 import type { SelectionShape } from '../../transfer/discovery'
@@ -40,17 +39,6 @@ export class ReceiveBlockedError extends Error {
     this.name = 'ReceiveBlockedError'
     this.reason = reason
   }
-}
-
-/** Shortcuts skip the method picker, so disclose only packaging that the current budget will actually select. */
-export function shortcutArchive(
-  policy: FileDownloadPolicy | null,
-  name: string,
-  bytes: bigint,
-): SingleFileArchive | null {
-  if (policy?.preferredPackaging === undefined) return null
-  const plan = planSingleFileArchive(name, bytes, policy)
-  return plan?.recommended ? plan.archive : null
 }
 
 export interface SingleFileDownloadPlan {
