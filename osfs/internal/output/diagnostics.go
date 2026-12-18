@@ -1,6 +1,8 @@
 package output
 
 import (
+	"errors"
+
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -22,6 +24,7 @@ type traceEvent struct {
 	failureStage             FailureStage
 	destinationBindingReason DestinationBindingReason
 	nativeClass              NativeErrorClass
+	rollbackClass            NativeErrorClass
 	bindingID                [32]byte
 	operationID              receivecontract.OperationID
 	intentDigest             transfer.ReceiveIntentDigest
@@ -52,6 +55,9 @@ func emitTrace(sink diagnostics.Sink, ev traceEvent) {
 		"failed":             diagnostics.Bool(ev.failed),
 		"failure_stage":      diagnostics.Text(ev.failureStage.String()),
 		"native_error_class": diagnostics.Text(ev.nativeClass.String()),
+	}
+	if ev.rollbackClass.Valid() {
+		fields["journal_rollback_error_class"] = diagnostics.Text(ev.rollbackClass.String())
 	}
 	if ev.destinationBindingReason.Valid() {
 		fields["destination_binding_reason"] = diagnostics.Text(ev.destinationBindingReason.String())
@@ -131,6 +137,17 @@ func (s *Session) traceStageCleanupFailure(fileID catalog.FileID, reason string,
 	emitTrace(s.authority.diagnostics, event)
 }
 
+func journalRollbackClass(err error) NativeErrorClass {
+	failed, ok := errors.AsType[*failedJournalAppend](err)
+	if !ok {
+		return 0
+	}
+	if class, ok := ClassifyNativeError(failed.rollback); ok {
+		return class
+	}
+	return NativeErrorUnknown
+}
+
 func (s *Session) traceCheckpointDecision(fileID catalog.FileID, decision, checkpointDecision string, err error) {
 	event := s.fileTrace(fileID, "recover_file")
 	event.decision = decision
@@ -139,6 +156,7 @@ func (s *Session) traceCheckpointDecision(fileID catalog.FileID, decision, check
 		event.failed = true
 		event.failureStage = FailureCheckpoint
 		event.nativeClass, _ = ClassifyNativeError(err)
+		event.rollbackClass = journalRollbackClass(err)
 	}
 	emitTrace(s.authority.diagnostics, event)
 }

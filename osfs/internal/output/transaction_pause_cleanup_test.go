@@ -263,7 +263,7 @@ func TestPauseUncheckpointedStageCleanup(t *testing.T) {
 		// Model a short write below the transaction boundary. The file grew,
 		// but the transaction cannot acknowledge an incomplete range.
 		stage := &tx.(*fileTransaction).stage
-		if err := stage.WriteAt(payload[:32], 128, publicFileMode); err != nil {
+		if err := stage.WriteAt(payload[:32], 128); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := session.PauseTree(ctx); err != nil {

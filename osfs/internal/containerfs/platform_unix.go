@@ -460,13 +460,22 @@ func (s *StagedFile) publishWithRename(parent *Dir, name string, rename func(int
 	return nil
 }
 
-func UnlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
+func (s *StagedFile) VerifyEntry() error {
+	return verifyStageEntry(s.dir, s.name, s.file)
+}
+
+func verifyStageEntry(dir *Dir, name string, expected *os.File) error {
 	var original unix.Stat_t
 	if err := unix.Fstat(int(expected.Fd()), &original); err != nil {
 		return err
 	}
 	defer runtime.KeepAlive(expected)
-	if err := requireStageEntry(dir, name, &original); err != nil {
+	return requireStageEntry(dir, name, &original)
+}
+
+func UnlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
+	defer runtime.KeepAlive(expected)
+	if err := verifyStageEntry(dir, name, expected); err != nil {
 		return err
 	}
 	return RemoveChild(dir, name, false)

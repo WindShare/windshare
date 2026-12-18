@@ -14,7 +14,9 @@ Durability is tiered by file size to avoid small-file I/O amplification while pr
 
 - **One-shot small files (`< 8 MiB`)**: staged in `.windshare-tmp/<op>/`, published via one atomic no-replace rename with zero per-file `fsync`, and logged to `state.log` (flushed in batches every 64 files / 2 seconds and on pause/exit).
 - **Large files (`>= 8 MiB`)**: range checkpoints flush `.part` data before updating `state.log` on `Accept` once 8 MiB accumulates or 2 seconds elapse since the previous checkpoint, and on explicit checkpoint/pause/commit (no background idle timer).
-- **Guarded retries** after a stage was displaced or a pending publication went missing require exclusive creation. The first write checkpoints the new stage immediately. Empty files use the publishing intent instead.
+- **Guarded retries** keep the displaced path protected and write to a separate, exclusively created stage. The first write checkpoints it immediately. Empty files use the publishing intent instead.
+
+Pausing removes newly created stages only when the writer can verify ownership and no journal record could restore them. A failed journal rollback stops new downloads and publications for that task until reopen.
 
 `get` automatically continues a matching task. `get --redownload` reserves a separate collision-safe destination and leaves the original continuation target intact; `resume retry --operation <id>` selects either task. Completion or `resume discard` removes `.windshare-tmp/<op>/` (and `.windshare-tmp/` when empty) while preserving all published and unrelated files in the destination; discarding an unfinished directory task that delivered no files also best-effort removes its verified result root when the tree holds only empty directories.
 

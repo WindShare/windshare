@@ -26,6 +26,7 @@ func classifyDeferredLeafOpenError(_ string, err error) error { return err }
 
 func NativePublicationIdentity(*os.File) (NativeObjectID, error) { return "", ErrUnsupportedOutput }
 func DirPersistentIdentity(*Dir) (DirIdentity, error)            { return DirIdentity{}, ErrUnsupportedOutput }
+func (*StagedFile) VerifyEntry() error                           { return ErrUnsupportedOutput }
 func UnlinkVerifiedFile(*Dir, string, *os.File) error            { return ErrUnsupportedOutput }
 
 func openDirHandle(string) (*Dir, error)                      { return nil, ErrUnsupportedOutput }

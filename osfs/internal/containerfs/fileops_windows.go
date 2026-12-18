@@ -268,20 +268,43 @@ func (s *StagedFile) publishWithBackoff(parent *Dir, name string, wait func(time
 	}, wait)
 }
 
+// A pause needs only identity evidence. A scanner denying DELETE access
+// should not prevent a valid checkpoint from being retained.
+func (s *StagedFile) VerifyEntry() error {
+	h, err := ntCreateAt(s.dir, s.name, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_OPEN, windowsSyncFileOpts)
+	if err != nil {
+		return stageEntryOpenError(s.dir, s.name, err)
+	}
+	defer windows.CloseHandle(h)
+	return verifyStageHandle(s.file, h)
+}
+
 // Rename and deletion must never follow the writer to a new name. Deny
 // concurrent moves from the identity check through the mutation, releasing
 // the handle before any retry so the next attempt verifies the entry anew.
 func withVerifiedWindowsEntry(dir *Dir, name string, expected *os.File, mutate func(windows.Handle) error) error {
-	defer runtime.KeepAlive(expected)
 	h, err := ntCreateAtShared(dir, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 		windows.FILE_OPEN, windowsSyncFileOpts, windowsShareAll&^windows.FILE_SHARE_DELETE)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
-			return errors.Join(ErrStageDisplaced, err)
-		}
-		return wrapAtError("openat", dir, name, err, false)
+		return stageEntryOpenError(dir, name, err)
 	}
 	defer windows.CloseHandle(h)
+	if err := verifyStageHandle(expected, h); err != nil {
+		return err
+	}
+	return mutate(h)
+}
+
+func stageEntryOpenError(dir *Dir, name string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+		return errors.Join(ErrStageDisplaced, err)
+	}
+	return wrapAtError("openat", dir, name, err, false)
+}
+
+func verifyStageHandle(expected *os.File, h windows.Handle) error {
+	defer runtime.KeepAlive(expected)
 	candidate, err := inspectOpenHandle(h, false)
 	if err != nil {
 		if errors.Is(err, ErrUnsafeNamespace) {
@@ -289,10 +312,7 @@ func withVerifiedWindowsEntry(dir *Dir, name string, expected *os.File, mutate f
 		}
 		return err
 	}
-	if err := requireSameWindowsFile(windows.Handle(expected.Fd()), h, candidate); err != nil {
-		return err
-	}
-	return mutate(h)
+	return requireSameWindowsFile(windows.Handle(expected.Fd()), h, candidate)
 }
 
 // FILE_ID_INFO includes the volume serial and all 128 bits of a ReFS ID.

@@ -38,7 +38,7 @@ func prepareRecoveryCheckpoint(t *testing.T, kind string) *displacedDownload {
 		}
 	}
 	d.reopen(t, recoveryFileSize)
-	if !tx.settled || len(tx.session.activeFiles) != 0 || tx.parentState.activeFiles != 0 {
+	if tx.state != transactionSettled || len(tx.session.activeFiles) != 0 || tx.parentState.activeFiles != 0 {
 		t.Fatal("PauseTree left the old transaction active")
 	}
 	return d

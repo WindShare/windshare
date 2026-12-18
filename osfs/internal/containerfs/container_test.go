@@ -267,15 +267,21 @@ func TestContainerChildOpsStagedFileProbeAndLocks(t *testing.T) {
 		t.Fatalf("RemoveChild(file): %v", err)
 	}
 
-	// StagedFile lifecycle: PendingRetry -> WriteAt -> Publish -> collision -> AbortCreation -> Retire.
+	// StagedFile lifecycle: Exclusive create -> WriteAt -> Publish -> collision -> AbortCreation -> Retire.
 	stage := NewStagedFile(sub, "dl.part", nil)
-	if !stage.PendingRetry() || stage.Closed() || stage.Dir() != sub || stage.Name() != "dl.part" || stage.File() != nil {
+	if stage.Closed() || stage.Dir() != sub || stage.Name() != "dl.part" || stage.File() != nil {
 		t.Fatal("unexpected initial StagedFile state")
 	}
-	if err := stage.WriteAt([]byte("payload"), 0, privateFileMode); err != nil {
+	if err := stage.WriteAt([]byte("payload"), 0); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("write without an admitted writer = %v", err)
+	}
+	if err := stage.EnsureWriter(privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.WriteAt([]byte("payload"), 0); err != nil {
 		t.Fatalf("WriteAt: %v", err)
 	}
-	if stage.PendingRetry() || stage.File() == nil {
+	if stage.Closed() || stage.File() == nil {
 		t.Fatal("StagedFile writer not open after WriteAt")
 	}
 	if err := stage.Publish(sub, "final.bin"); err != nil {
@@ -302,7 +308,7 @@ func TestContainerChildOpsStagedFileProbeAndLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pending retry Retire detects occupied slot without removing it.
+	// An unopened slot grants no permission to remove a file.
 	if err := os.WriteFile(filepath.Join(sub.Path(), "occupied.part"), []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +321,10 @@ func TestContainerChildOpsStagedFileProbeAndLocks(t *testing.T) {
 	}
 
 	abortStage := NewStagedFile(sub, "abort.part", nil)
-	if err := abortStage.WriteAt([]byte("x"), 0, privateFileMode); err != nil {
+	if err := abortStage.EnsureWriter(privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := abortStage.WriteAt([]byte("x"), 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := abortStage.AbortCreation(); err != nil {

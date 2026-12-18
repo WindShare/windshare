@@ -102,6 +102,7 @@ func (d *displacedDownload) begin(t *testing.T, wantBytes uint64) transfer.FileT
 	if got := rangeTotalBytes(verified.Ranges().Ranges()); got != wantBytes {
 		t.Fatalf("resumed %d bytes, want %d", got, wantBytes)
 	}
+	d.part = filepath.Join(d.session.op.opDir.Path(), tx.(*fileTransaction).stage.Name())
 	return tx
 }
 
@@ -145,6 +146,7 @@ func TestPublicationRetryBeforeFirstWrite(t *testing.T) {
 func TestPublicationRetryProtectsUnknownEntries(t *testing.T) {
 	ctx := t.Context()
 	d := displaceDownload(t)
+	guarded := d.part
 	tx := d.begin(t, 0)
 	if _, err := tx.Checkpoint(ctx); err != nil {
 		t.Fatal(err)
@@ -152,7 +154,7 @@ func TestPublicationRetryProtectsUnknownEntries(t *testing.T) {
 	if _, err := tx.Pause(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(d.part, nil, 0600); err != nil {
+	if err := os.WriteFile(guarded, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	d.reopen(t, 1)
@@ -164,7 +166,7 @@ func TestPublicationRetryProtectsUnknownEntries(t *testing.T) {
 	if _, reason, ok := settlement.ItemBlock(); !ok || reason != transfer.ItemBlockOwnedObjectUnknown {
 		t.Fatal("adopted a foreign empty file")
 	}
-	if err := os.Rename(d.part, filepath.Join(d.root, "foreign.bin")); err != nil {
+	if err := os.Rename(guarded, filepath.Join(d.root, "foreign.bin")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(d.final, []byte("keep"), 0600); err != nil {
@@ -190,12 +192,13 @@ func TestPublicationRetryFileIDChange(t *testing.T) {
 	t.Run("old slot occupied", func(t *testing.T) {
 		ctx := t.Context()
 		d := displaceDownload(t)
+		guarded := d.part
 		// An interruption before the first write leaves a pending guard with no block reason.
 		if _, err := d.begin(t, 0).Pause(ctx); err != nil {
 			t.Fatal(err)
 		}
 		d.reopen(t, 1)
-		if err := os.WriteFile(d.part, []byte("other"), 0600); err != nil {
+		if err := os.WriteFile(guarded, []byte("other"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		d.file = replacement(t, d)
@@ -218,7 +221,7 @@ func TestPublicationRetryFileIDChange(t *testing.T) {
 		if got, err := os.ReadFile(d.final); err != nil || !bytes.Equal(got, []byte{1, 2}) {
 			t.Fatalf("result = %v, %v", got, err)
 		}
-		if got, err := os.ReadFile(d.part); err != nil || string(got) != "other" {
+		if got, err := os.ReadFile(guarded); err != nil || string(got) != "other" {
 			t.Fatalf("old slot = %q, %v", got, err)
 		}
 	})
@@ -476,19 +479,23 @@ func attemptFirstRetryRecord(t *testing.T, tx transfer.FileTransaction) error {
 	return tx.WriteRange(t.Context(), 0, []byte{1})
 }
 
-func TestPublicationRetryRetainsStageAfterJournalSyncFailure(t *testing.T) {
+func TestPublicationRetryAfterJournalSyncFailure(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		size uint64
+		name       string
+		size       uint64
+		loseRecord bool
 	}{
-		{"first range", 1},
-		{"empty publish", 0},
+		{"first range retained", 1, false},
+		{"empty publish retained", 0, false},
+		{"first range lost", 1, true},
+		{"empty publish lost", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := displaceDownload(t)
 			d.reopen(t, tc.size)
 			tx := d.begin(t, 0)
 			j := d.session.op.journal
+			prefix := j.offset
 			injected := errors.New("sync failed after append")
 			wrapper := &faultyJournalFile{
 				base:     j.file,
@@ -496,16 +503,41 @@ func TestPublicationRetryRetainsStageAfterJournalSyncFailure(t *testing.T) {
 			}
 			j.file = wrapper
 			err := attemptFirstRetryRecord(t, tx)
-			wrapper.syncHook = nil
+			j.file = wrapper.base
 			if !errors.Is(err, injected) {
 				t.Fatalf("first record = %v, want sync failure", err)
 			}
-			if _, err := os.Stat(d.part); err != nil {
+			first := d.part
+			if _, err := os.Stat(first); err != nil {
 				t.Fatalf("lost stage after applied record: %v", err)
 			}
+			retained := tc.size
+			if tc.loseRecord {
+				// Model a restart that retained the synced file and only the
+				// previous, durable journal prefix ending in a retry guard.
+				if err := j.file.Truncate(prefix); err != nil {
+					t.Fatal(err)
+				}
+				retained = 0
+			}
 			d.reopen(t, tc.size)
-			if _, err := d.begin(t, tc.size).Commit(t.Context()); err != nil {
+			retry := d.begin(t, retained)
+			if (first == d.part) == tc.loseRecord {
+				t.Fatalf("reopened stage %q, first %q, lost=%t", d.part, first, tc.loseRecord)
+			}
+			if retained < tc.size {
+				if err := retry.WriteRange(t.Context(), 0, []byte{2}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := retry.Commit(t.Context()); err != nil {
 				t.Fatal(err)
+			}
+			if tc.loseRecord {
+				want := bytes.Repeat([]byte{1}, int(tc.size))
+				if got, err := os.ReadFile(first); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("unclaimed stage changed: %v, %v", got, err)
+				}
 			}
 		})
 	}

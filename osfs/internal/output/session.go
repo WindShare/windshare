@@ -467,16 +467,17 @@ func (s *Session) completeClose(done chan struct{}, settlement transfer.DirectTr
 func (s *Session) emitCloseFailureTrace(operation, decision string, stage FailureStage, cause error) {
 	nativeClass, _ := ClassifyNativeError(cause)
 	emitTrace(s.authority.diagnostics, traceEvent{
-		component:    "session",
-		operation:    operation,
-		decision:     decision,
-		failed:       true,
-		failureStage: stage,
-		nativeClass:  nativeClass,
-		bindingID:    s.authority.bindingID,
-		operationID:  s.intent.OperationID(),
-		intentDigest: s.intent.Digest(),
-		sessionID:    s.sessionID,
+		component:     "session",
+		operation:     operation,
+		decision:      decision,
+		failed:        true,
+		failureStage:  stage,
+		nativeClass:   nativeClass,
+		rollbackClass: journalRollbackClass(cause),
+		bindingID:     s.authority.bindingID,
+		operationID:   s.intent.OperationID(),
+		intentDigest:  s.intent.Digest(),
+		sessionID:     s.sessionID,
 	})
 }
 
@@ -596,9 +597,15 @@ func (s *Session) FinalizeTree(
 			return transfer.DirectTreeSettlement{}, transfer.ErrInvalidOutputBinding
 		}
 	}
-	if outcome == transfer.DirectTreeOutcomeSuccess && s.expectsRoot && !s.rootSettled {
-		s.mu.Unlock()
-		return transfer.DirectTreeSettlement{}, transfer.ErrInvalidOutputBinding
+	if outcome == transfer.DirectTreeOutcomeSuccess {
+		if s.expectsRoot && !s.rootSettled {
+			s.mu.Unlock()
+			return transfer.DirectTreeSettlement{}, transfer.ErrInvalidOutputBinding
+		}
+		if err := s.op.journal.writable(); err != nil {
+			s.mu.Unlock()
+			return transfer.DirectTreeSettlement{}, journalAdmissionFailure(err)
+		}
 	}
 
 	var kind transfer.DirectTreeSettlementKind

@@ -127,14 +127,17 @@ func newPartialEntry(binding transfer.MaterializedFileBinding, path, partName st
 	}
 }
 
-// A pending retry reserves a slot without claiming any data in it.
-func (p partialEntry) pendingRetry() bool {
-	return p.BlockedReason == 0 && p.CheckpointGen == 0 && len(p.Ranges) == 0
-}
-
-func (p partialEntry) requiresExclusiveCreate() bool {
-	return p.pendingRetry() || p.BlockedReason == transfer.ItemBlockOwnedObjectUnknown ||
-		p.BlockedReason == transfer.ItemBlockPublicationAmbiguous
+// A guard protects the previous name without claiming bytes. Clearing a block
+// leaves a generation-zero guard until a new attempt records its own name.
+func (p partialEntry) isRetryGuard() bool {
+	switch p.BlockedReason {
+	case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockPublicationAmbiguous:
+		return true
+	case 0:
+		return p.CheckpointGen == 0 && len(p.Ranges) == 0
+	default:
+		return false
+	}
 }
 
 // publishingEntry records a completed staged file just before its no-replace
@@ -318,7 +321,7 @@ func (s *journalState) applyPartial(rec journalRecord) error {
 	}
 	// Guarded slots hold no writer or stage data; non-guarded checkpoints must
 	// carry a positive generation.
-	if entry.requiresExclusiveCreate() {
+	if entry.isRetryGuard() {
 		if len(rec.Ranges) != 0 || rec.Fingerprint != "" {
 			return fmt.Errorf("%w: guarded slot with stage data", errJournalCorrupt)
 		}

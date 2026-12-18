@@ -37,29 +37,44 @@ type journalFile interface {
 	Close() error
 }
 
-// A failed rollback stops all further appends, but only the attempted record
-// can add a stage reference missing from the applied journal state.
+// A failed rollback seals the shared journal until reopen. Only the attempted
+// stage can have a new reference missing from the in-memory state.
 type failedJournalAppend struct {
-	path             string
+	partName         string
 	terminatorOffset int64
+	cause, rollback  error
 }
 
-func (a *failedJournalAppend) mayReplay(file io.ReaderAt) (bool, error) {
-	// The journal has one writer and each append ends with its only newline.
-	// WriteAt can lose its acknowledgement even after writing the entire line.
-	// EOF before the terminator proves replay will discard this tail.
+func (a *failedJournalAppend) Error() string { return errJournalTailDirty.Error() }
+
+func (a *failedJournalAppend) Unwrap() []error {
+	return []error{errJournalTailDirty, a.cause, a.rollback}
+}
+
+type stageCleanupDecision uint8
+
+const (
+	stageUncertain stageCleanupDecision = iota
+	stageUnreferenced
+	stageReferenced
+)
+
+func (a *failedJournalAppend) stageEvidence(file io.ReaderAt) (stageCleanupDecision, error) {
+	// There is one writer and each line ends with its only newline. EOF before
+	// the terminator proves replay will discard this tail. A complete line may
+	// have lost its write acknowledgement and must survive until replay.
 	var last [1]byte
 	n, err := file.ReadAt(last[:], a.terminatorOffset)
 	if n == 0 && errors.Is(err, io.EOF) {
-		return false, nil
+		return stageUnreferenced, nil
 	}
 	if err != nil {
-		return false, err
+		return stageUncertain, err
 	}
 	if n != 1 || last[0] != '\n' {
-		return false, errJournalTailDirty
+		return stageUncertain, errJournalTailDirty
 	}
-	return true, nil
+	return stageUncertain, nil
 }
 
 // taskJournal owns append-only persistence and compaction for one operation.
@@ -200,26 +215,43 @@ func (j *taskJournal) lookupDelivered(fileID catalog.FileID, path string) (deliv
 	return entry, true
 }
 
-// An applied record survives a failed Sync in memory. Only an unapplied
-// append whose rollback failed needs additional evidence from disk.
-func (j *taskJournal) referencesStage(path string) (bool, error) {
+// A guard protects an older slot without claiming the current attempt. An
+// applied checkpoint, even after a failed Sync, can still be replayed.
+func (j *taskJournal) stageCleanup(path, partName string) (stageCleanupDecision, error) {
 	if j == nil {
-		return false, fs.ErrClosed
+		return stageUncertain, fs.ErrClosed
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.file == nil {
-		return false, fs.ErrClosed
+		return stageUncertain, fs.ErrClosed
 	}
-	_, publishing := j.state.publishing[path]
-	partial, found := j.state.partials[path]
-	if publishing || (found && !partial.pendingRetry()) {
-		return true, nil
+	if pub, ok := j.state.publishing[path]; ok && pub.PartName == partName {
+		return stageReferenced, nil
 	}
-	if j.failedAppend != nil && j.failedAppend.path == path {
-		return j.failedAppend.mayReplay(j.file)
+	if partial, ok := j.state.partials[path]; ok && partial.PartName == partName {
+		return stageReferenced, nil
 	}
-	return false, nil
+	if j.failedAppend != nil && j.failedAppend.partName == partName {
+		return j.failedAppend.stageEvidence(j.file)
+	}
+	return stageUnreferenced, nil
+}
+
+func (j *taskJournal) writable() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.writableLocked()
+}
+
+func (j *taskJournal) writableLocked() error {
+	if j.file == nil {
+		return fs.ErrClosed
+	}
+	if j.failedAppend != nil {
+		return j.failedAppend
+	}
+	return nil
 }
 
 func (j *taskJournal) lookupPartial(path string) (partialEntry, bool) {
@@ -357,11 +389,8 @@ func (j *taskJournal) appendLocked(rec journalRecord, syncNow bool) error {
 }
 
 func (j *taskJournal) writeRecordLocked(rec journalRecord) error {
-	if j.file == nil {
-		return fs.ErrClosed
-	}
-	if j.failedAppend != nil {
-		return errJournalTailDirty
+	if err := j.writableLocked(); err != nil {
+		return err
 	}
 	if j.appendHook != nil {
 		if err := j.appendHook(rec.Kind); err != nil {
@@ -380,7 +409,7 @@ func (j *taskJournal) writeRecordLocked(rec journalRecord) error {
 		err = j.state.apply(rec)
 	}
 	if err != nil {
-		return j.rollbackAppendLocked(rec.Path, len(line), err)
+		return j.rollbackAppendLocked(rec.PartName, len(line), err)
 	}
 	j.offset += int64(n)
 	j.state.lineCount++
@@ -413,10 +442,13 @@ func (j *taskJournal) finishAppendLocked(syncNow bool) error {
 // j.offset so a later append cannot concatenate onto a torn record and trap
 // corruption in the middle of state.log. If truncation itself fails, further
 // appends are refused so the torn bytes stay strictly at EOF for reopen.
-func (j *taskJournal) rollbackAppendLocked(path string, lineBytes int, cause error) error {
+func (j *taskJournal) rollbackAppendLocked(partName string, lineBytes int, cause error) error {
 	if truncErr := j.file.Truncate(j.offset); truncErr != nil {
-		j.failedAppend = &failedJournalAppend{path: path, terminatorOffset: j.offset + int64(lineBytes) - 1}
-		return errors.Join(cause, truncErr, errJournalTailDirty)
+		j.failedAppend = &failedJournalAppend{
+			partName: partName, terminatorOffset: j.offset + int64(lineBytes) - 1,
+			cause: cause, rollback: truncErr,
+		}
+		return j.failedAppend
 	}
 	return cause
 }

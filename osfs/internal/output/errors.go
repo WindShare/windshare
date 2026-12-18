@@ -142,6 +142,13 @@ const (
 // ClassifyNativeError maps an underlying OS error into a closed diagnostic class
 // so higher layers can present bounded guidance without leaking host paths.
 func ClassifyNativeError(err error) (NativeErrorClass, bool) {
+	// Rollback errors remain inspectable, but cannot replace the original
+	// storage failure in user guidance (for example disk full + access denied).
+	if failed, ok := errors.AsType[*failedJournalAppend](err); ok {
+		if class, known := containerfs.ClassifyNativeError(failed.cause); known {
+			return class, true
+		}
+	}
 	return containerfs.ClassifyNativeError(err)
 }
 
@@ -460,6 +467,9 @@ func resolveOutputFault(
 	code transferfault.OutputCode,
 	cause error,
 ) (transferfault.Scope, transferfault.OutputCode) {
+	if errors.Is(cause, errJournalTailDirty) {
+		scope = transferfault.ScopeOutputPause
+	}
 	switch code {
 	case transferfault.OutputStateIO, transferfault.OutputOwnership, transferfault.OutputNamespaceUnsafe:
 		if class, ok := ClassifyNativeError(cause); ok && class == NativeErrorNoSpace {

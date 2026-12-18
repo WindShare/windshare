@@ -90,11 +90,6 @@ func (s *StagedFile) File() *os.File { return s.file }
 // writer.
 func (s *StagedFile) Closed() bool { return s.file == nil && s.dir == nil }
 
-// PendingRetry reports a guarded retry slot holding an exclusive-create intent
-// without an open writer. Its first successful create must replace the journal
-// guard before the writer is lost.
-func (s *StagedFile) PendingRetry() bool { return s.dir != nil && s.file == nil }
-
 func (s *StagedFile) EnsureWriter(mode fs.FileMode) error {
 	if s.file != nil {
 		return nil
@@ -111,9 +106,9 @@ func (s *StagedFile) EnsureWriter(mode fs.FileMode) error {
 	return nil
 }
 
-func (s *StagedFile) WriteAt(data []byte, offset int64, mode fs.FileMode) error {
-	if err := s.EnsureWriter(mode); err != nil {
-		return err
+func (s *StagedFile) WriteAt(data []byte, offset int64) error {
+	if s.file == nil {
+		return fs.ErrClosed
 	}
 	n, err := s.file.WriteAt(data, offset)
 	// A short write on a full volume can extend the file without adding any
@@ -155,8 +150,7 @@ func (s *StagedFile) AbortCreation() error {
 }
 
 // Retire removes the staged file only when it still identifies this writer.
-// A pending retry owns no directory entry; removing its guard while occupied
-// would allow a later fresh start to unlink the replacement.
+// An unopened slot owns nothing and can only be retired while vacant.
 func (s *StagedFile) Retire() error {
 	if s.file != nil {
 		return UnlinkVerifiedFile(s.dir, s.name, s.file)
