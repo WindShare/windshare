@@ -525,6 +525,7 @@ messages! {
     ReviewFiles => ("Review files", "处理冲突"),
     RevealCheckpoint => ("Show temporary file", "定位临时文件"),
     RevealDestinationFile => ("Show destination file", "定位目标文件"),
+    OpenDestinationFolder => ("Open destination folder", "打开目标目录"),
     RestartFile => ("Restart this file", "仅重下此文件"),
     RestartFileTitle => ("Restart this file from the beginning?", "仅重新下载此文件？"),
     RestartFileDetail => ("Only this file’s old checkpoint will be discarded. Other files keep their progress.", "将清除这个文件的旧断点，其他文件的进度会保留。"),

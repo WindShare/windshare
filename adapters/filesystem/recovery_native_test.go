@@ -728,6 +728,54 @@ func buildNativeMaterializationFile(
 	return file
 }
 
+func TestFilesystemCollisionProjectsDestinationWithCompleteStage(t *testing.T) {
+	ctx := t.Context()
+	root := newResumeCertifiedOutputTestRoot(t)
+	// The logical output key must survive automatic renaming of its root.
+	if err := os.WriteFile(filepath.Join(root, receivecontract.DefaultResultRootName), []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	authority, session, intent, req, dir := openNativeResultTree(t, ctx, root, 39)
+	t.Cleanup(func() { _ = authority.Close() })
+	const leaf = "collide.bin"
+	file := buildNativeMaterializationFile(t, intent, session.SessionID(), req, dir, catalog.FileID{42}, content.FileRevision{43}, leaf, 2)
+	start, err := session.BeginFile(ctx, file)
+	tx, _, ok := start.Transaction()
+	if err != nil || !ok {
+		t.Fatalf("begin: %v, %v", ok, err)
+	}
+	if err := tx.WriteRange(ctx, 0, []byte("ab")); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := intent.MaterializationPlan().DestinationReservation()
+	physical := res.PhysicalName() + "/" + leaf
+	if physical == file.ArtifactPath().String() {
+		t.Fatal("expected a collision-safe public name")
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(physical)), []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FileCollision {
+		t.Fatalf("commit: %v, %v", settled.Kind(), err)
+	}
+	if _, err := session.PauseTree(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.Close(); err != nil {
+		t.Fatal(err)
+	}
+	op, err := Recovery(RecoveryConfig{RootPath: root}).Lookup(ctx, intent.OperationID())
+	want := recovery.BlockedItem{
+		ArtifactPath: file.ArtifactPath().String(), PathKnown: true, Reason: recovery.BlockedDestinationCollision,
+		ReviewTarget: receivecontract.ReviewTarget{Kind: receivecontract.ReviewDestinationFile, Path: physical},
+	}
+	if err != nil || op == nil || op.State != recovery.OperationResumable || op.Retained == nil ||
+		op.Retained.StagedBytes != 2 || op.Retained.UnverifiedBytes != 0 ||
+		len(op.BlockedItems) != 1 || op.BlockedItems[0] != want {
+		t.Fatalf("collision and progress: %+v, %v", op, err)
+	}
+}
+
 func TestFilesystemResumeInventoryProjectsSafeRetainedMetadataAndProgress(t *testing.T) {
 	ctx := context.Background()
 	root := newResumeCertifiedOutputTestRoot(t)

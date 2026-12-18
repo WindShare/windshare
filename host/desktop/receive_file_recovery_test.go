@@ -120,6 +120,40 @@ func TestLiveFileBlocksUseInventoryReasons(t *testing.T) {
 	}
 }
 
+func TestInventoryMergesDestinationConflictsByLogicalPath(t *testing.T) {
+	const key = "folder/a.bin"
+	target := receivecontract.ReviewTarget{Kind: receivecontract.ReviewDestinationFile, Path: "folder (1)/repaired.bin"}
+	tr := receiveTransferRecord{retention: engine.ReceiveRetentionCheckpoints}
+	tr.itemFailures = projectReceiveItemFailures(engine.ReceiveItemFailures{Files: []engine.ReceiveFileFailure{
+		{Path: key, Kind: engine.ReceiveFileFailureCollision},
+		{Path: "folder/sub/a.bin", Kind: engine.ReceiveFileFailureCollision},
+		{Path: "unrelated", Kind: engine.ReceiveFileFailureSourceUnavailable},
+	}})
+	ret := &retainedReceiveRecord{receiveProgress: receiveProgress{checkpoint: checkpointPresent}, blockedItems: []recovery.BlockedItem{
+		{PathKnown: true, ArtifactPath: key, Reason: recovery.BlockedPublicationUnknown, ReviewTarget: target},
+	}}
+	for range 2 {
+		tr.applyInventoryProgress(ret)
+		v := projectReceiveView(&tr)
+		if len(v.ItemFailures) != 3 || v.OmittedItemFailures != 0 ||
+			v.ItemFailures[0].Kind != recovery.BlockedPublicationUnknown.String() || v.ItemFailures[0].ReviewTarget != target ||
+			v.ItemFailures[1].Path != "folder/sub/a.bin" || v.ItemFailures[2].Path != "unrelated" {
+			t.Fatalf("merged conflicts: %+v", v)
+		}
+	}
+	// An inventory item omitted from the summary is still the same file.
+	for range maxReceiveItemFailureViews {
+		ret.blockedItems = append([]recovery.BlockedItem{{Reason: recovery.BlockedCheckpointInvalid}}, ret.blockedItems...)
+	}
+	tr.itemFailures = projectReceiveItemFailures(engine.ReceiveItemFailures{
+		Files: []engine.ReceiveFileFailure{{Path: key, Kind: engine.ReceiveFileFailureCollision}},
+	})
+	tr.applyInventoryProgress(ret)
+	if v := projectReceiveView(&tr); len(v.ItemFailures) != maxReceiveItemFailureViews || v.OmittedItemFailures != 1 {
+		t.Fatalf("duplicate omission: %+v", v)
+	}
+}
+
 func TestInventoryRefreshReplacesOnlyCheckpointFailures(t *testing.T) {
 	tr := receiveTransferRecord{retention: engine.ReceiveRetentionCheckpoints}
 	tr.itemFailures = projectReceiveItemFailures(engine.ReceiveItemFailures{

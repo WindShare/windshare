@@ -48,6 +48,7 @@ const (
 	BlockedCheckpointInvalid
 	BlockedOwnedObjectUnknown
 	BlockedRevisionConflict
+	BlockedDestinationCollision
 )
 
 // BlockedReasonFor keeps a live file settlement in the same vocabulary as
@@ -68,7 +69,7 @@ func BlockedReasonFor(reason transfer.ItemBlockReason) (BlockedReason, bool) {
 }
 
 func (reason BlockedReason) Valid() bool {
-	return reason >= BlockedPublicationUnknown && reason <= BlockedRevisionConflict
+	return reason >= BlockedPublicationUnknown && reason <= BlockedDestinationCollision
 }
 
 func (reason BlockedReason) String() string {
@@ -81,6 +82,8 @@ func (reason BlockedReason) String() string {
 		return "owned-object-unknown"
 	case BlockedRevisionConflict:
 		return "revision-conflict"
+	case BlockedDestinationCollision:
+		return "collision"
 	default:
 		return ""
 	}
@@ -98,15 +101,28 @@ const (
 	AttentionUnclaimed   = output.AttentionUnclaimed
 )
 
+// A block identifies what needs attention for one logical output. It does
+// not imply that the checkpoint is unusable. A disputed private file can
+// coexist with a separate collision at its public destination.
 type BlockedItem struct {
-	ReviewTarget receivecontract.ReviewTarget
-	RestartID    string
-	ArtifactPath string
-	PathKnown    bool
-	Reason       BlockedReason
+	ConcurrentDestination receivecontract.ReviewTarget
+	ReviewTarget          receivecontract.ReviewTarget
+	RestartID             string
+	ArtifactPath          string
+	PathKnown             bool
+	Reason                BlockedReason
 }
 
 func (item BlockedItem) Valid() bool {
+	if item.Reason == BlockedDestinationCollision && !destinationReview(item.ReviewTarget) {
+		return false
+	}
+	if item.ConcurrentDestination != (receivecontract.ReviewTarget{}) &&
+		(!destinationReview(item.ConcurrentDestination) ||
+			(item.ReviewTarget.Kind != receivecontract.ReviewTemporaryFile && item.ReviewTarget.Kind != receivecontract.ReviewDirectory) ||
+			item.Reason == BlockedDestinationCollision || item.Reason == BlockedPublicationUnknown) {
+		return false
+	}
 	if item.ReviewTarget != (receivecontract.ReviewTarget{}) && (!item.PathKnown || !item.ReviewTarget.Valid()) {
 		return false
 	}
@@ -121,6 +137,10 @@ func (item BlockedItem) Valid() bool {
 	}
 	canonical, err := receivecontract.CanonicalResultPath(item.ArtifactPath)
 	return err == nil && canonical == item.ArtifactPath && item.ArtifactPath != ""
+}
+
+func destinationReview(target receivecontract.ReviewTarget) bool {
+	return target.Valid() && (target.Kind == receivecontract.ReviewDestinationFile || target.Kind == receivecontract.ReviewDirectory)
 }
 
 type OperationKind uint8

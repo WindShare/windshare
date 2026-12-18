@@ -56,7 +56,7 @@ type journalRecord struct {
 	Attempt           uint32 `json:"att,omitempty"`
 	Directory         bool   `json:"dir,omitempty"`
 
-	// File state records ("partial", "publishing", "guard", "delivered", "retired", "scratch", "unlinked", "writer")
+	// File state records ("partial", "publishing", "guard", "collision", "delivered", "retired", "scratch", "unlinked", "writer")
 	FileID              string          `json:"fid,omitempty"`
 	Path                string          `json:"path,omitempty"`
 	Revision            string          `json:"rev,omitempty"`
@@ -157,23 +157,6 @@ func newPartialEntry(binding transfer.MaterializedFileBinding, path, partName st
 	}
 }
 
-// A guard restricts use of a name, independently of the byte evidence saved
-// for it. A pending retry (no block reason) still protects the old slot.
-type stageGuard struct {
-	FileID         catalog.FileID
-	Path, PartName string
-	Reason         transfer.ItemBlockReason
-}
-
-func (g stageGuard) protects(id catalog.FileID, partName string) bool {
-	return g.FileID == id && g.PartName == partName
-}
-
-func (g stageGuard) record() journalRecord {
-	return journalRecord{Kind: "guard", FileID: hex.EncodeToString(g.FileID.Bytes()),
-		Path: g.Path, PartName: g.PartName, BlockedReason: uint16(g.Reason)}
-}
-
 // publishingEntry records a completed staged file just before its no-replace
 // rename so restart recovery can reconcile a lost delivery receipt without
 // re-downloading or overwriting a foreign destination file.
@@ -190,21 +173,6 @@ type publishingEntry struct {
 	PublicationIdentity nativeObjectID
 }
 
-// A pending retry protects the old private name without invalidating proof
-// of a public rename. The first replacement checkpoint supersedes both.
-type publicationRecovery struct {
-	intent *publishingEntry
-	guard  *stageGuard
-}
-
-func (r publicationRecovery) canReconcileDelivery(id catalog.FileID) bool {
-	p := r.intent
-	if p == nil || p.FileID != id || (p.BlockedReason != 0 && p.BlockedReason != transfer.ItemBlockPublicationAmbiguous) {
-		return false
-	}
-	return r.guard == nil || (r.guard.Reason == 0 && r.guard.protects(id, p.PartName))
-}
-
 type deliveredEntry struct {
 	FileID    catalog.FileID
 	Path      string
@@ -217,6 +185,7 @@ type journalState struct {
 	meta       taskMeta
 	names      map[string]NameMapping
 	guards     map[string]stageGuard
+	collisions map[string]catalog.FileID
 	scratch    map[string]scratchClaim
 	partials   map[string]partialEntry
 	publishing map[string]publishingEntry
@@ -241,6 +210,20 @@ func (s *journalState) apply(rec journalRecord) error {
 		return s.applyMeta(rec)
 	case "name":
 		return s.applyName(rec)
+	case "collision_resolved":
+		delete(s.collisions, rec.Path)
+		return nil
+	case "collision":
+		id, err := decodeID16[catalog.FileID](rec.FileID)
+		path, pathErr := receivecontract.CanonicalResultPath(rec.Path)
+		if err != nil || id.IsZero() || pathErr != nil || path == "" || path != rec.Path {
+			return fmt.Errorf("%w: invalid destination collision", errJournalCorrupt)
+		}
+		if s.collisions == nil {
+			s.collisions = make(map[string]catalog.FileID)
+		}
+		s.collisions[path] = id
+		return nil
 	case "guard":
 		id, err := decodeID16[catalog.FileID](rec.FileID)
 		reason := transfer.ItemBlockReason(rec.BlockedReason)
@@ -251,6 +234,7 @@ func (s *journalState) apply(rec journalRecord) error {
 			return fmt.Errorf("%w: invalid stage guard", errJournalCorrupt)
 		}
 		delete(s.scratch, rec.PartName)
+		delete(s.collisions, rec.Path)
 		s.guards[rec.Path] = stageGuard{FileID: id, Path: rec.Path, PartName: rec.PartName, Reason: reason}
 		return nil
 	case "scratch":
@@ -274,6 +258,7 @@ func (s *journalState) apply(rec journalRecord) error {
 		return s.applyDelivered(rec)
 	case "retired":
 		s.replaceStage(rec.Path, rec.PartName)
+		delete(s.collisions, rec.Path)
 		delete(s.guards, rec.Path)
 		delete(s.partials, rec.Path)
 		delete(s.publishing, rec.Path)
@@ -418,6 +403,7 @@ func (s *journalState) applyPartial(rec journalRecord) error {
 		return fmt.Errorf("%w: invalid partial evidence", errJournalCorrupt)
 	}
 	s.replaceStage(rec.Path, rec.PartName)
+	delete(s.collisions, rec.Path)
 	delete(s.guards, rec.Path)
 	delete(s.publishing, rec.Path)
 	s.partials[rec.Path] = entry
@@ -440,6 +426,7 @@ func (s *journalState) applyPublishing(rec journalRecord) error {
 		return fmt.Errorf("%w: invalid publishing record", errJournalCorrupt)
 	}
 	s.replaceStage(rec.Path, rec.PartName)
+	delete(s.collisions, rec.Path)
 	delete(s.guards, rec.Path)
 	delete(s.partials, rec.Path)
 	s.publishing[rec.Path] = publishingEntry{
@@ -476,6 +463,7 @@ func (s *journalState) applyDelivered(rec journalRecord) error {
 			s.retainScratch(p.PartName, p.claim())
 		}
 	}
+	delete(s.collisions, rec.Path)
 	delete(s.guards, rec.Path)
 	delete(s.partials, rec.Path)
 	delete(s.publishing, rec.Path)

@@ -380,7 +380,7 @@ func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecor
 	tr.continuation = ReceiveContinuationShareStopped
 	tr.restartReusableBytes = 0
 	if len(ret.blockedItems) > 0 {
-		tr.itemFailures.checkpoints = projectBlockedItemViews(ret.blockedItems)
+		tr.itemFailures.reconcile(ret.blockedItems)
 	}
 	a.receives[tr.id] = tr
 	return tr
@@ -729,7 +729,7 @@ func (a *Application) markReceiveAttentionLocked(
 		tr.clearCleanupError()
 	}
 	if len(blockedItems) > 0 {
-		tr.itemFailures.checkpoints = projectBlockedItemViews(blockedItems)
+		tr.itemFailures.reconcile(blockedItems)
 	}
 }
 

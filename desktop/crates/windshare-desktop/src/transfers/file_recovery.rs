@@ -85,21 +85,35 @@ impl Desktop {
             Language::safe_display_name(&item.path)
         };
         let reason = locale.item_failure_kind_label(&item.kind);
-        let mut line = row().flex_wrap().gap(px(6.)).items_center().child(
-            theme
-                .caption(format!("{name} · {reason}"))
-                .text_color(Tone::Rose.text(theme)),
-        );
+        let mut caption = format!("{name} · {reason}");
+        if item.concurrent_destination.is_some() {
+            caption.push_str(" · ");
+            caption.push_str(locale.item_failure_kind_label("collision"));
+        }
+        let mut line = row()
+            .flex_wrap()
+            .gap(px(6.))
+            .items_center()
+            .child(theme.caption(caption).text_color(Tone::Rose.text(theme)));
         if transfer.external_running || transfer.is_active() || !transfer.attention.is_empty() {
             return line;
         }
-        if let Some(target) = &item.review_target
-            && let Some((label, path)) =
+        for (id, target) in [
+            ("review-location", item.review_target.as_ref()),
+            ("review-destination", item.concurrent_destination.as_ref()),
+        ] {
+            let Some(target) = target else { continue };
+            let Some((mut label, path)) =
                 review_location(Path::new(&transfer.destination_root), target)
-        {
+            else {
+                continue;
+            };
             let directory = matches!(target, ReceiveReviewTarget::Directory(_));
+            if directory && item.concurrent_destination.as_ref() == Some(target) {
+                label = Text::OpenDestinationFolder;
+            }
             line = line.child(
-                Button::new(("review-location", index), locale.text(label))
+                Button::new((id, index), locale.text(label))
                     .icon(Icon::Folder)
                     .style(ButtonStyle::Ghost)
                     .compact()

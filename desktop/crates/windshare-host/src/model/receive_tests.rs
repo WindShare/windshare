@@ -245,6 +245,7 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
             path: "changed.bin".into(),
             kind: kind.into(),
             review_target: None,
+            concurrent_destination: None,
             restart_id: None,
         });
         assert_eq!(

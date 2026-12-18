@@ -16,7 +16,7 @@ Durability is tiered by file size to avoid small-file I/O amplification while pr
 - **Large files (`>= 8 MiB`)**: range checkpoints flush `.part` data before updating `state.log` on `Accept` once 8 MiB accumulates or 2 seconds elapse since the previous checkpoint, and on explicit checkpoint/pause/commit (no background idle timer).
 - **Guarded retries** keep the displaced path protected and write to a separate, exclusively created stage. The first write checkpoints it immediately. Empty files use the publishing intent instead.
 
-A failed rename checkpoints one-shot files for retry. Pause removes verified creations without replayable progress. Failed journal rollback stops writes and rename attempts until reopen.
+A failed rename checkpoints one-shot files for retry. A destination collision records where to look without changing checkpoint validity or cleanup rights. Pause removes verified creations without replayable progress. Failed journal rollback stops writes and rename attempts until reopen.
 
 The journal keeps cleanup evidence for superseded stages, blocked removals and the first large-file write. These records never count as progress. Discard checks the managed name, size, samples and available identity. An interrupted writer can leave a tail up to the source size. A clean pause records the closing extent.
 

@@ -39,11 +39,12 @@ const (
 	RecoveryItemFailed     = output.RecoveryItemFailed
 	RecoveryItemBlocked    = output.RecoveryItemBlocked
 
-	RecoveryItemBlockNone               = output.RecoveryItemBlockNone
-	RecoveryItemBlockPublicationUnknown = output.RecoveryItemBlockPublicationUnknown
-	RecoveryItemBlockCheckpointInvalid  = output.RecoveryItemBlockCheckpointInvalid
-	RecoveryItemBlockOwnedObjectUnknown = output.RecoveryItemBlockOwnedObjectUnknown
-	RecoveryItemBlockRevisionConflict   = output.RecoveryItemBlockRevisionConflict
+	RecoveryItemBlockNone                 = output.RecoveryItemBlockNone
+	RecoveryItemBlockPublicationUnknown   = output.RecoveryItemBlockPublicationUnknown
+	RecoveryItemBlockCheckpointInvalid    = output.RecoveryItemBlockCheckpointInvalid
+	RecoveryItemBlockOwnedObjectUnknown   = output.RecoveryItemBlockOwnedObjectUnknown
+	RecoveryItemBlockRevisionConflict     = output.RecoveryItemBlockRevisionConflict
+	RecoveryItemBlockDestinationCollision = output.RecoveryItemBlockDestinationCollision
 
 	RecoveryEntryKindUnknown    = output.RecoveryEntryKindUnknown
 	RecoveryEntryKindSingleFile = output.RecoveryEntryKindSingleFile

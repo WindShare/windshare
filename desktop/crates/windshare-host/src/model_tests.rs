@@ -1023,6 +1023,7 @@ fn receive_recovery_intent_and_reveal_eligibility() {
             review_target: Some(ReceiveReviewTarget::TemporaryFile(
                 ".windshare-tmp/op/file.part".into()
             )),
+            concurrent_destination: None,
             restart_id: Some("confirmation".into()),
         }]
     );

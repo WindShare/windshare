@@ -144,15 +144,9 @@ func projectRecoverySummary(summary osfs.RecoverySummary) (recovery.Operation, e
 		Running:   summary.Busy(),
 		Retained:  projectRetainedMetadata(summary),
 	}
-	for _, item := range summary.Items() {
-		if item.State() != osfs.RecoveryItemBlocked {
-			continue
-		}
-		blocked, err := projectBlockedItem(item)
-		if err != nil {
-			return recovery.Operation{}, err
-		}
-		operation.BlockedItems = append(operation.BlockedItems, blocked)
+	operation.BlockedItems, err = projectBlockedItems(summary.Items())
+	if err != nil {
+		return recovery.Operation{}, err
 	}
 	if !operation.Valid() {
 		return recovery.Operation{}, recovery.ErrContract
@@ -186,15 +180,9 @@ func projectDiscardSummary(summary osfs.RecoverySummary) (recovery.DiscardReport
 	default:
 		return recovery.DiscardReport{}, recovery.ErrContract
 	}
-	for _, item := range summary.Items() {
-		if item.State() != osfs.RecoveryItemBlocked {
-			continue
-		}
-		blocked, err := projectBlockedItem(item)
-		if err != nil {
-			return recovery.DiscardReport{}, err
-		}
-		report.BlockedItems = append(report.BlockedItems, blocked)
+	report.BlockedItems, err = projectBlockedItems(summary.Items())
+	if err != nil {
+		return recovery.DiscardReport{}, err
 	}
 	if !report.Valid() {
 		return recovery.DiscardReport{}, recovery.ErrContract
@@ -239,20 +227,34 @@ func projectAttentionReason(reason osfs.RecoveryClosedReason) (recovery.Attentio
 	}
 }
 
-func projectBlockedItem(item osfs.RecoveryItem) (recovery.BlockedItem, error) {
-	if item.State() != osfs.RecoveryItemBlocked {
-		return recovery.BlockedItem{}, recovery.ErrContract
+func projectBlockedItems(items []osfs.RecoveryItem) ([]recovery.BlockedItem, error) {
+	var blocked []recovery.BlockedItem
+	for _, item := range items {
+		// Even a fully reusable stage can have a contested destination.
+		if item.BlockReason() == osfs.RecoveryItemBlockNone {
+			continue
+		}
+		review, err := projectBlockedItem(item)
+		if err != nil {
+			return nil, err
+		}
+		blocked = append(blocked, review)
 	}
+	return blocked, nil
+}
+
+func projectBlockedItem(item osfs.RecoveryItem) (recovery.BlockedItem, error) {
 	reason, err := projectBlockedReason(item.BlockReason())
 	if err != nil {
 		return recovery.BlockedItem{}, err
 	}
 	projected := recovery.BlockedItem{
-		ArtifactPath: item.CanonicalPath(),
-		ReviewTarget: item.ReviewTarget(),
-		RestartID:    item.RestartID(),
-		PathKnown:    item.CanonicalPath() != "",
-		Reason:       reason,
+		ArtifactPath:          item.CanonicalPath(),
+		ReviewTarget:          item.ReviewTarget(),
+		ConcurrentDestination: item.ConcurrentDestination(),
+		RestartID:             item.RestartID(),
+		PathKnown:             item.CanonicalPath() != "",
+		Reason:                reason,
 	}
 	// A diagnostic reference identifies a corrupt control record. It is authority
 	// evidence, not a user artifact path, so it is intentionally never projected.
@@ -267,6 +269,8 @@ func projectBlockedItem(item osfs.RecoveryItem) (recovery.BlockedItem, error) {
 
 func projectBlockedReason(reason osfs.RecoveryItemBlockReason) (recovery.BlockedReason, error) {
 	switch reason {
+	case osfs.RecoveryItemBlockDestinationCollision:
+		return recovery.BlockedDestinationCollision, nil
 	case osfs.RecoveryItemBlockPublicationUnknown:
 		return recovery.BlockedPublicationUnknown, nil
 	case osfs.RecoveryItemBlockCheckpointInvalid:

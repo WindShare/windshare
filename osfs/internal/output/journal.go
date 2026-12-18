@@ -275,6 +275,39 @@ func (j *taskJournal) publicationRecovery(path string) publicationRecovery {
 	return recovery
 }
 
+// A collision is a hint about the public name, never evidence of a writer
+// or a checkpoint. Only collisions pay for a record, batched like receipts.
+func (j *taskJournal) recordCollision(path string, id catalog.FileID) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	// An interrupted rename already records the same diagnostic, unless a
+	// pending retry guard masks the publication in the recovery inventory.
+	if pub, ok := j.state.publishing[path]; ok && pub.FileID == id && pub.BlockedReason == transfer.ItemBlockPublicationAmbiguous {
+		if _, guarded := j.state.guards[path]; !guarded {
+			return nil
+		}
+	}
+	if j.state.collisions[path] == id {
+		return nil
+	}
+	return j.appendLocked(collisionRecord(path, id), false)
+}
+
+// A retry paused before its next checkpoint has no newer partial or receipt
+// to supersede the old collision. Never rewrite byte evidence just to clear it.
+func (j *taskJournal) resolveCollision(path string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if _, exists := j.state.collisions[path]; !exists {
+		return nil
+	}
+	return j.appendLocked(journalRecord{Kind: "collision_resolved", Path: path}, false)
+}
+
+func collisionRecord(path string, id catalog.FileID) journalRecord {
+	return journalRecord{Kind: "collision", Path: path, FileID: hex.EncodeToString(id.Bytes())}
+}
+
 func (j *taskJournal) recordGuard(g stageGuard) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -556,6 +589,7 @@ func (j *taskJournal) releaseSelectionForReview() error {
 	defer j.mu.Unlock()
 	j.state.delivered = nil
 	j.state.names = nil
+	j.state.collisions = nil
 	if err := j.compactLocked(); err != nil {
 		return err
 	}
@@ -569,7 +603,8 @@ func (j *taskJournal) shouldCompactLocked() bool {
 	if j.state.meta.cleanupPending() {
 		return false
 	}
-	live := 1 + len(j.state.scratch) + len(j.state.guards) + len(j.state.names) + len(j.state.partials) + len(j.state.publishing) + len(j.state.delivered)
+	live := 1 + len(j.state.scratch) + len(j.state.guards) + len(j.state.collisions) + len(j.state.names) +
+		len(j.state.partials) + len(j.state.publishing) + len(j.state.delivered)
 	return j.state.lineCount >= journalCompactMinLines && j.state.lineCount > 2*live
 }
 
@@ -627,6 +662,12 @@ func (j *taskJournal) compactLocked() error {
 		}
 	}
 
+	// A more recent admission or delivery supersedes a collision on replay.
+	for path, id := range j.state.collisions {
+		if err := writeRec(collisionRecord(path, id)); err != nil {
+			return err
+		}
+	}
 	return j.installCompactedLogLocked(buf.Bytes(), lines)
 }
 

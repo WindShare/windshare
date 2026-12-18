@@ -243,6 +243,33 @@ func TestReviewTargetDoesNotAuthorizeReplacement(t *testing.T) {
 	}
 }
 
+func TestDestinationCollisionCarriesOnlyInspectionAuthority(t *testing.T) {
+	public := receivecontract.ReviewTarget{Kind: receivecontract.ReviewDestinationFile, Path: "tree/repaired.bin"}
+	private := receivecontract.ReviewTarget{Kind: receivecontract.ReviewTemporaryFile, Path: "op/file.part"}
+	item := BlockedItem{ArtifactPath: "tree/file", PathKnown: true, Reason: BlockedDestinationCollision, ReviewTarget: public}
+	if !item.Valid() {
+		t.Fatal("destination review rejected")
+	}
+	item.RestartID = "token"
+	if item.Valid() {
+		t.Fatal("destination review authorized replacement")
+	}
+	item.RestartID = ""
+	item.ReviewTarget = private
+	if item.Valid() {
+		t.Fatal("destination collision pointed at a private file")
+	}
+	item.Reason = BlockedOwnedObjectUnknown
+	item.ConcurrentDestination = public
+	if !item.Valid() {
+		t.Fatal("simultaneous independent conflicts rejected")
+	}
+	item.ConcurrentDestination = private
+	if item.Valid() {
+		t.Fatal("private target accepted for the public conflict")
+	}
+}
+
 func TestSnapshotAndReportCopiesProtectBlockedEvidence(t *testing.T) {
 	operation := testResumeOperation("1", OperationIncomplete)
 	operation.BlockedItems = []BlockedItem{{ArtifactPath: "tree/file", PathKnown: true, Reason: BlockedRevisionConflict}}

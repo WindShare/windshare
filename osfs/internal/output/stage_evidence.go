@@ -157,6 +157,23 @@ func (e stageEvidence) verifyResume(file *os.File, identify func(*os.File) (nati
 	return e.verify(file, identify)
 }
 
+// A guard restricts use of a name, independently of the byte evidence saved
+// for it. A pending retry (no block reason) still protects the old slot.
+type stageGuard struct {
+	FileID         catalog.FileID
+	Path, PartName string
+	Reason         transfer.ItemBlockReason
+}
+
+func (g stageGuard) protects(id catalog.FileID, partName string) bool {
+	return g.FileID == id && g.PartName == partName
+}
+
+func (g stageGuard) record() journalRecord {
+	return journalRecord{Kind: "guard", FileID: hex.EncodeToString(g.FileID.Bytes()),
+		Path: g.Path, PartName: g.PartName, BlockedReason: uint16(g.Reason)}
+}
+
 // A known displacement (including a previously empty slot) requires the
 // original identity. Bad samples alone can be resolved on volatile volumes.
 func (g *stageGuard) accepts(v stageVerification) bool {
@@ -226,9 +243,6 @@ func (s *Session) restoreGuardedStageLocked(ctx context.Context, file transfer.M
 		return transfer.FileStart{}, false, nil
 	}
 	bytes := rangeTotalBytes(proof.ranges.Ranges())
-	if start, settled, err := s.preflightRecoveredStageCollisionLocked(ctx, file, parent.dir, leaf, part, proof.source.FileRevision, comparison.Reason, bytes); settled {
-		return start, true, err
-	}
 	// Rebind to the current source revision before dropping the guard. A
 	// recovered pre-rename intent is now a fully downloaded private file.
 	entry := newPartialEntry(binding, guard.Path, guard.PartName)
@@ -245,7 +259,7 @@ func (s *Session) restoreGuardedStageLocked(ctx context.Context, file transfer.M
 	}
 	s.traceCheckpointDecision(guard.FileID, "reconciled", "guard_verified", nil)
 	stage := containerfs.NewStagedFile(s.op.opDir, guard.PartName, part)
-	start, err := s.admitRecoveredTransactionLocked(file, binding, parent, leaf, stage, proof.ranges, entry.CheckpointGen, proof.source.FileRevision, comparison.Reason, bytes)
+	start, err := s.admitRecoveredTransactionLocked(ctx, file, binding, parent, leaf, stage, proof.ranges, entry.CheckpointGen, proof.source.FileRevision, comparison.Reason, bytes)
 	return start, true, err
 }
 
@@ -265,17 +279,71 @@ func revisionRestartID(op receivecontract.OperationID, rec journalRecord) string
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// Keep review data sparse. Inventory may also contain millions of receipts.
+type fileReview struct {
+	target, concurrentDestination receivecontract.ReviewTarget
+	restartID                     string
+	reason                        RecoveryItemBlockReason
+}
+
+func (i RecoveryItem) inspection() fileReview {
+	if i.review == nil {
+		return fileReview{}
+	}
+	return *i.review
+}
+
+func projectItemBlockReason(reason transfer.ItemBlockReason) RecoveryItemBlockReason {
+	switch reason {
+	case transfer.ItemBlockRevisionConflict:
+		return RecoveryItemBlockRevisionConflict
+	case transfer.ItemBlockPublicationAmbiguous:
+		return RecoveryItemBlockPublicationUnknown
+	case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockOwnershipUnknown:
+		return RecoveryItemBlockOwnedObjectUnknown
+	default:
+		return RecoveryItemBlockCheckpointInvalid
+	}
+}
+
 type reviewLocations struct {
 	root, opDir *containerfs.Dir
 	diagnostics diagnostics.Sink
 }
 
-func (locations reviewLocations) inspect(state *journalState, item *RecoveryItem, reason transfer.ItemBlockReason) {
-	if !state.hasMeta {
-		return
+func (locations reviewLocations) inspect(state *journalState, key string, reason transfer.ItemBlockReason) *fileReview {
+	id, collided := state.collisions[key]
+	if !collided && reason == 0 {
+		return nil
 	}
+	var review fileReview
+	if reason != 0 {
+		review.reason = projectItemBlockReason(reason)
+		if state.hasMeta {
+			locations.inspectCheckpoint(state, key, reason, &review)
+		}
+	}
+	if !collided || reason == transfer.ItemBlockPublicationAmbiguous {
+		return &review
+	}
+	target := state.destinationReviewTarget(locations.root, key)
+	if reason == 0 {
+		review.reason = RecoveryItemBlockDestinationCollision
+		review.target = target
+	} else {
+		// Private-file evidence cannot confer replacement rights over the
+		// public entry. Preserve both locations under one file identity.
+		review.concurrentDestination = target
+	}
+	emitTrace(locations.diagnostics, traceEvent{
+		component: "file", operation: "review_conflict", decision: string(target.Kind),
+		checkpointDecision: "destination_collision", operationID: state.meta.Intent.OperationID(), fileID: id,
+	})
+	return &review
+}
+
+func (locations reviewLocations) inspectCheckpoint(state *journalState, key string, reason transfer.ItemBlockReason, review *fileReview) {
 	op := state.meta.Intent.OperationID()
-	key := item.canonicalPath
 	var name string
 	var id catalog.FileID
 	var rec journalRecord
@@ -294,35 +362,38 @@ func (locations reviewLocations) inspect(state *journalState, item *RecoveryItem
 	// A publishing conflict is recorded only after observing a missing stage.
 	// A guard, in contrast, checks the private slot first on every retry.
 	if reason == transfer.ItemBlockPublicationAmbiguous && !guarded {
-		item.reviewTarget = state.publicationReviewTarget(locations.root, key)
+		review.target = state.destinationReviewTarget(locations.root, key)
 	} else {
 		dir := path.Join(ControlDirName, hex.EncodeToString(op.Bytes()))
 		kind, _, err := containerfs.LstatChild(locations.opDir, name)
 		switch {
 		case err == nil && kind == containerfs.EntryAbsent && reason == transfer.ItemBlockPublicationAmbiguous:
-			item.reviewTarget = state.publicationReviewTarget(locations.root, key)
+			review.target = state.destinationReviewTarget(locations.root, key)
 		case err == nil && kind == containerfs.EntryRegularFile:
-			item.reviewTarget = receivecontract.ReviewTarget{Kind: receivecontract.ReviewTemporaryFile, Path: path.Join(dir, name)}
-			item.restartID = revisionRestartID(op, rec)
+			review.target = receivecontract.ReviewTarget{Kind: receivecontract.ReviewTemporaryFile, Path: path.Join(dir, name)}
+			review.restartID = revisionRestartID(op, rec)
 		default:
-			item.reviewTarget = receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: dir}
+			review.target = receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: dir}
 		}
 	}
 	// A native spelling may contain a drive or stream separator in the
 	// portable control contract. Keep the operation visible for review.
-	if !item.reviewTarget.Valid() {
-		item.reviewTarget = receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: "."}
+	if !review.target.Valid() {
+		review.target = receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: "."}
 	}
 	emitTrace(locations.diagnostics, traceEvent{
-		component: "file", operation: "review_conflict", decision: string(item.reviewTarget.Kind),
+		component: "file", operation: "review_conflict", decision: string(review.target.Kind),
 		checkpointDecision: reason.DiagnosticName(), operationID: op, fileID: id,
 	})
 }
 
 // Review is advisory. If the entry disappeared or became unsafe, reveal a
 // verified parent without changing the checkpoint or granting write access.
-func (state *journalState) publicationReviewTarget(root *containerfs.Dir, logical string) receivecontract.ReviewTarget {
+func (state *journalState) destinationReviewTarget(root *containerfs.Dir, logical string) receivecontract.ReviewTarget {
 	fallback := receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: "."}
+	if root == nil {
+		return fallback
+	}
 	result, owned, err := openReservedResult(root, state.meta)
 	if err != nil {
 		return fallback
@@ -331,6 +402,9 @@ func (state *journalState) publicationReviewTarget(root *containerfs.Dir, logica
 	if owned {
 		defer result.Close()
 		fallback.Path = reservation.PhysicalName()
+		if !fallback.Valid() {
+			return receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: "."}
+		}
 	}
 	layout := nameLayout{reservation: reservation, mappings: state.names}
 	relative, err := layout.resolveRelative(logical)
@@ -344,12 +418,20 @@ func (state *journalState) publicationReviewTarget(root *containerfs.Dir, logica
 	}
 	if closeParent {
 		defer parent.Close()
-		fallback.Path = path.Join(fallback.Path, parentPath)
+		nested := receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: path.Join(fallback.Path, parentPath)}
+		if !nested.Valid() {
+			return fallback
+		}
+		fallback = nested
 	}
 	if kind, _, err := containerfs.LstatChild(parent, leaf); err != nil || kind != containerfs.EntryRegularFile {
 		return fallback
 	}
-	return receivecontract.ReviewTarget{Kind: receivecontract.ReviewDestinationFile, Path: path.Join(fallback.Path, leaf)}
+	target := receivecontract.ReviewTarget{Kind: receivecontract.ReviewDestinationFile, Path: path.Join(fallback.Path, leaf)}
+	if !target.Valid() {
+		return fallback
+	}
+	return target
 }
 
 func (s *Session) handleRevisionMismatchLocked(

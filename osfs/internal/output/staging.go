@@ -331,6 +331,11 @@ func (tx *fileTransaction) closeStageForPauseLocked() error {
 	case tx.persistedGen > 0:
 		persistErr = tx.sealCheckpointLocked()
 	}
+	if persistErr == nil {
+		if err := tx.session.op.journal.resolveCollision(tx.canonicalPath); err != nil {
+			tx.session.traceCheckpointDecision(tx.binding.FileID(), "failed", "resolve_destination_collision", err)
+		}
+	}
 	return tx.finishPrivateStageLocked(persistErr)
 }
 

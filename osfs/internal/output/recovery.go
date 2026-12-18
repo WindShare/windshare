@@ -55,23 +55,27 @@ const (
 	RecoveryItemBlockCheckpointInvalid
 	RecoveryItemBlockOwnedObjectUnknown
 	RecoveryItemBlockRevisionConflict
+	RecoveryItemBlockDestinationCollision
 )
 
+// State describes checkpoint or delivery evidence. A destination collision
+// can require review even for a resumable file or before its first write.
 type RecoveryItem struct {
 	canonicalPath string
 	reference     string
-	reviewTarget  receivecontract.ReviewTarget
-	restartID     string
 	state         RecoveryItemState
-	blockReason   RecoveryItemBlockReason
+	review        *fileReview
 }
 
 func (i RecoveryItem) CanonicalPath() string                      { return i.canonicalPath }
-func (i RecoveryItem) ReviewTarget() receivecontract.ReviewTarget { return i.reviewTarget }
-func (i RecoveryItem) RestartID() string                          { return i.restartID }
-func (i RecoveryItem) Reference() string                          { return i.reference }
-func (i RecoveryItem) State() RecoveryItemState                   { return i.state }
-func (i RecoveryItem) BlockReason() RecoveryItemBlockReason       { return i.blockReason }
+func (i RecoveryItem) ReviewTarget() receivecontract.ReviewTarget { return i.inspection().target }
+func (i RecoveryItem) ConcurrentDestination() receivecontract.ReviewTarget {
+	return i.inspection().concurrentDestination
+}
+func (i RecoveryItem) RestartID() string                    { return i.inspection().restartID }
+func (i RecoveryItem) Reference() string                    { return i.reference }
+func (i RecoveryItem) State() RecoveryItemState             { return i.state }
+func (i RecoveryItem) BlockReason() RecoveryItemBlockReason { return i.inspection().reason }
 
 type RecoveryEntryKind uint8
 
@@ -532,14 +536,13 @@ func (s *RecoverySummary) projectJournal(state journalState, locations reviewLoc
 		item := RecoveryItem{canonicalPath: path, state: RecoveryItemIncomplete}
 		if reason != 0 {
 			item.state = RecoveryItemBlocked
-			item.blockReason = projectItemBlockReason(reason)
-			locations.inspect(&state, &item, reason)
 			s.unverifiedBytes = saturatingAddUint64(s.unverifiedBytes, saved)
 		} else if resumable {
 			s.stagedBytes = saturatingAddUint64(s.stagedBytes, saved)
 			item.state = RecoveryItemResumable
 			hasResumable = true
 		}
+		item.review = locations.inspect(&state, path, reason)
 		s.partialFiles++
 		s.items = append(s.items, item)
 	}
@@ -563,6 +566,17 @@ func (s *RecoverySummary) projectJournal(state journalState, locations reviewLoc
 	for path, p := range state.publishing {
 		addStage(path, p.ExactSize, true)
 	}
+	// A collision before the first write has no private data to count.
+	for key := range state.collisions {
+		_, guarded := state.guards[key]
+		_, partial := state.partials[key]
+		_, publishing := state.publishing[key]
+		if !guarded && !partial && !publishing {
+			item := RecoveryItem{canonicalPath: key, state: RecoveryItemIncomplete}
+			item.review = locations.inspect(&state, key, 0)
+			s.items = append(s.items, item)
+		}
+	}
 	s.publishedFiles = uint64(len(state.delivered))
 	for _, d := range state.delivered {
 		s.publishedBytes = saturatingAddUint64(s.publishedBytes, d.ExactSize)
@@ -572,19 +586,6 @@ func (s *RecoverySummary) projectJournal(state journalState, locations reviewLoc
 		return s.items[i].canonicalPath < s.items[j].canonicalPath
 	})
 	return hasResumable
-}
-
-func projectItemBlockReason(reason transfer.ItemBlockReason) RecoveryItemBlockReason {
-	switch reason {
-	case transfer.ItemBlockRevisionConflict:
-		return RecoveryItemBlockRevisionConflict
-	case transfer.ItemBlockPublicationAmbiguous:
-		return RecoveryItemBlockPublicationUnknown
-	case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockOwnershipUnknown:
-		return RecoveryItemBlockOwnedObjectUnknown
-	default:
-		return RecoveryItemBlockCheckpointInvalid
-	}
 }
 
 func absentOperation(id receivecontract.OperationID) RecoverySummary {

@@ -255,7 +255,7 @@ func (tr *receiveTransferRecord) applyInventoryProgress(ret *retainedReceiveReco
 		return
 	}
 	tr.receiveProgress = ret.receiveProgress
-	tr.itemFailures.checkpoints = projectBlockedItemViews(ret.blockedItems)
+	tr.itemFailures.reconcile(ret.blockedItems)
 	// A directory inventory only accounts for files in the journal. It does
 	// not describe all the children that remain to be discovered.
 	if ret.entryKind == recovery.OperationKindFile && ret.knownTotalBytes > 0 {
@@ -543,11 +543,12 @@ func receiveDiscardAttention(report recovery.DiscardReport) string {
 	}
 }
 
-// An idle journal can replace checkpoint evidence without erasing independent
-// attempt errors or carrying forward stale omissions from an earlier scan.
+// Each operation has one canonical output per logical file path. The idle
+// inventory reconciles both publication collisions and checkpoint blocks
+// before the presentation limit, leaving unrelated attempt failures intact.
 type receiveItemFailures struct {
-	checkpoints receiveFailureList
-	other       receiveFailureList
+	conflicts receiveFailureList
+	other     receiveFailureList
 }
 
 type receiveFailureList struct {
@@ -564,10 +565,28 @@ func (list *receiveFailureList) add(item ReceiveItemFailureView) {
 }
 
 func (f receiveItemFailures) view() ([]ReceiveItemFailureView, uint64) {
-	items := slices.Clone(f.checkpoints.items)
+	items := slices.Clone(f.conflicts.items)
 	count := min(len(f.other.items), maxReceiveItemFailureViews-len(items))
-	omitted := f.checkpoints.omitted + f.other.omitted + uint64(len(f.other.items)-count)
+	omitted := f.conflicts.omitted + f.other.omitted + uint64(len(f.other.items)-count)
 	return append(items, f.other.items[:count]...), omitted
+}
+
+func (f *receiveItemFailures) reconcile(blocked []recovery.BlockedItem) {
+	next := projectBlockedItemViews(blocked)
+	// A failed advisory append can leave only the live collision. Match it
+	// against the full inventory, including locations outside the summary.
+	// Previously projected actions must never survive a fresh inspection.
+	for _, live := range f.conflicts.items {
+		if live.Kind != string(engine.ReceiveFileFailureCollision) || live.ReviewTarget.Kind != "" {
+			continue
+		}
+		if !slices.ContainsFunc(blocked, func(item recovery.BlockedItem) bool {
+			return item.PathKnown && item.ArtifactPath == live.Path
+		}) {
+			next.add(live)
+		}
+	}
+	f.conflicts = next
 }
 
 func projectBlockedItemViews(blockedItems []recovery.BlockedItem) receiveFailureList {
@@ -575,10 +594,11 @@ func projectBlockedItemViews(blockedItems []recovery.BlockedItem) receiveFailure
 	list := receiveFailureList{omitted: uint64(len(blockedItems) - limit)}
 	for _, blocked := range blockedItems[:limit] {
 		list.add(ReceiveItemFailureView{
-			Path:         blocked.ArtifactPath,
-			ReviewTarget: blocked.ReviewTarget,
-			RestartID:    blocked.RestartID,
-			Kind:         blocked.Reason.String(),
+			Path:                  blocked.ArtifactPath,
+			ReviewTarget:          blocked.ReviewTarget,
+			ConcurrentDestination: blocked.ConcurrentDestination,
+			RestartID:             blocked.RestartID,
+			Kind:                  blocked.Reason.String(),
 		})
 	}
 	return list
@@ -711,8 +731,12 @@ func projectReceiveItemFailures(failures engine.ReceiveItemFailures) receiveItem
 	var projected receiveItemFailures
 	projected.other.omitted = failures.Omitted
 	for _, f := range failures.Files {
+		if f.Kind == engine.ReceiveFileFailureCollision {
+			projected.conflicts.add(ReceiveItemFailureView{Path: f.Path, Kind: recovery.BlockedDestinationCollision.String()})
+			continue
+		}
 		if reason, ok := recovery.BlockedReasonFor(f.ItemBlock); ok && f.Kind == engine.ReceiveFileFailureItemBlocked {
-			projected.checkpoints.add(ReceiveItemFailureView{Path: f.Path, Kind: reason.String()})
+			projected.conflicts.add(ReceiveItemFailureView{Path: f.Path, Kind: reason.String()})
 			continue
 		}
 		projected.other.add(ReceiveItemFailureView{Path: f.Path, Kind: string(f.Kind)})

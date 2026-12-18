@@ -132,6 +132,31 @@ func destinationOccupied(ctx context.Context, parentDir *containerfs.Dir, physLe
 	return kind != containerfs.EntryAbsent, nil
 }
 
+func (s *Session) recordSettledOutcome(canonicalPath string, tx *fileTransaction, outcome settledFileOutcome) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.recordSettledOutcomeLocked(canonicalPath, tx, outcome)
+}
+
+func (s *Session) recordSettledOutcomeLocked(canonicalPath string, tx *fileTransaction, outcome settledFileOutcome) {
+	s.detachActiveFileLocked(canonicalPath, tx)
+	if s.settledOutcomes == nil {
+		s.settledOutcomes = make(map[string]settledFileOutcome)
+	}
+	s.settledOutcomes[canonicalPath] = outcome
+	if outcome.kind == transfer.FileCollision {
+		s.rememberCollision(canonicalPath, outcome.fileID)
+	}
+}
+
+// A failed advisory append must not turn a file collision into a lost
+// settlement. The journal still fences all writes if rollback failed.
+func (s *Session) rememberCollision(path string, id catalog.FileID) {
+	if err := s.op.journal.recordCollision(path, id); err != nil {
+		s.traceCheckpointDecision(id, "failed", "record_destination_collision", err)
+	}
+}
+
 func (s *Session) settleCollisionLocked(canonicalPath string, target transfer.FileMaterializationTarget) (transfer.FileStart, error) {
 	settlement, err := transfer.NewCollisionFileSettlement(target)
 	if err != nil {
@@ -168,6 +193,21 @@ func (s *Session) tryReconcilePublishingByPath(ctx context.Context, recovery pub
 	return result == publicationVerified && err == nil, err
 }
 
+// A pending retry protects the old private name without invalidating proof
+// of a public rename. The first replacement checkpoint supersedes both.
+type publicationRecovery struct {
+	intent *publishingEntry
+	guard  *stageGuard
+}
+
+func (r publicationRecovery) canReconcileDelivery(id catalog.FileID) bool {
+	p := r.intent
+	if p == nil || p.FileID != id || (p.BlockedReason != 0 && p.BlockedReason != transfer.ItemBlockPublicationAmbiguous) {
+		return false
+	}
+	return r.guard == nil || (r.guard.Reason == 0 && r.guard.protects(id, p.PartName))
+}
+
 type publicationResult uint8
 
 const (
@@ -187,6 +227,11 @@ func (s *Session) publicationConflict(ctx context.Context, recovery publicationR
 			s.traceCheckpointDecision(pub.FileID, "failed", decision, err)
 			return 0, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "record publication collision", err))
 		}
+	}
+	if recovery.guard != nil {
+		// LookupDelivery can be the last call before pause. Its pending guard
+		// protects the old name but has no publication block of its own.
+		s.rememberCollision(pub.Path, pub.FileID)
 	}
 	s.traceCheckpointDecision(pub.FileID, "collision", decision, nil)
 	return publicationCollision, nil
@@ -263,38 +308,10 @@ func (s *Session) reconcilePublication(ctx context.Context, recovery publication
 	return publicationVerified, nil
 }
 
-// preflightRecoveredStageCollision rejects an already-occupied destination
-// before resuming or publishing a verified stage so no extra network transfer
-// or redundant journal writes occur while the staged .part stays intact.
-func (s *Session) preflightRecoveredStageCollisionLocked(
-	ctx context.Context,
-	file transfer.MaterializationFile,
-	parentDir *containerfs.Dir,
-	physLeaf string,
-	partFile *os.File,
-	prevRev content.FileRevision,
-	reason content.RevisionComparisonReason,
-	retainedBytes uint64,
-) (transfer.FileStart, bool, error) {
-	occupied, statErr := destinationOccupied(ctx, parentDir, physLeaf)
-	if statErr != nil {
-		_ = partFile.Close()
-		return transfer.FileStart{}, true, statErr
-	}
-	if !occupied {
-		return transfer.FileStart{}, false, nil
-	}
-	_ = partFile.Close()
-	event := s.revisionTrace(file.Descriptor(), prevRev, reason)
-	event.decision = "collision"
-	event.checkpointDecision = "destination_collision"
-	event.retainedBytes = retainedBytes
-	emitTrace(s.authority.diagnostics, event)
-	start, err := s.settleCollisionLocked(file.MaterializationRelativePath().String(), file.Target())
-	return start, true, err
-}
-
+// Reconcile private evidence before checking the public name. A restored
+// checkpoint remains reusable even while the destination prevents admission.
 func (s *Session) admitRecoveredTransactionLocked(
+	ctx context.Context,
 	file transfer.MaterializationFile,
 	binding transfer.MaterializedFileBinding,
 	parent fileParent,
@@ -308,6 +325,18 @@ func (s *Session) admitRecoveredTransactionLocked(
 ) (transfer.FileStart, error) {
 	canonicalPath := file.MaterializationRelativePath().String()
 	event := s.revisionTrace(file.Descriptor(), prevRev, reason)
+	occupied, err := destinationOccupied(ctx, parent.dir, physLeaf)
+	if err != nil {
+		return transfer.FileStart{}, errors.Join(err, stage.Close())
+	}
+	if occupied {
+		_ = stage.Close()
+		event.decision = "collision"
+		event.checkpointDecision = "destination_collision"
+		event.retainedBytes = reusedBytes
+		emitTrace(s.authority.diagnostics, event)
+		return s.settleCollisionLocked(canonicalPath, file.Target())
+	}
 	event.decision = "reconciled"
 	event.checkpointDecision = "exact"
 	event.reusedBytes = reusedBytes
@@ -365,11 +394,6 @@ func (s *Session) resumePublishingStageLocked(
 	if stage.File() == nil {
 		return start, err
 	}
-	if start, settled, err := s.preflightRecoveredStageCollisionLocked(
-		ctx, file, parent.dir, physLeaf, stage.File(), prevEvidence.FileRevision, comparison.Reason, pub.ExactSize,
-	); settled {
-		return start, err
-	}
 
 	if pub.Revision != desc.FileRevision() || pub.BlockedReason != 0 {
 		pub.Revision = desc.FileRevision()
@@ -380,7 +404,7 @@ func (s *Session) resumePublishingStageLocked(
 		}
 	}
 	return s.admitRecoveredTransactionLocked(
-		file, binding, parent, physLeaf, stage, proof.ranges,
+		ctx, file, binding, parent, physLeaf, stage, proof.ranges,
 		pub.CheckpointGen, prevEvidence.FileRevision, comparison.Reason, pub.ExactSize,
 	)
 }
@@ -528,11 +552,6 @@ func (s *Session) resumePartialFileLocked(
 	}
 
 	reusedBytes := rangeTotalBytes(partial.Ranges)
-	if start, settled, err := s.preflightRecoveredStageCollisionLocked(
-		ctx, file, parent.dir, physLeaf, stage.File(), prevEvidence.FileRevision, comparison.Reason, reusedBytes,
-	); settled {
-		return start, err
-	}
 
 	// If metadata agreement bridged across a reopened revision, bind the new
 	// revision in the journal so subsequent checkpoints carry current lineage.
@@ -546,7 +565,7 @@ func (s *Session) resumePartialFileLocked(
 	}
 
 	return s.admitRecoveredTransactionLocked(
-		file, binding, parent, physLeaf, stage, proof.ranges,
+		ctx, file, binding, parent, physLeaf, stage, proof.ranges,
 		partial.CheckpointGen, prevEvidence.FileRevision, comparison.Reason, reusedBytes,
 	)
 }

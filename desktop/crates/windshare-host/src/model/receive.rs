@@ -300,6 +300,8 @@ pub struct ReceiveItemFailure {
     #[serde(default)]
     pub review_target: Option<ReceiveReviewTarget>,
     #[serde(default)]
+    pub concurrent_destination: Option<ReceiveReviewTarget>,
+    #[serde(default)]
     pub restart_id: Option<String>,
 }
 

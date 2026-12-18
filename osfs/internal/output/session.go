@@ -712,20 +712,6 @@ func (s *Session) releaseActiveFile(canonicalPath string, tx *fileTransaction) {
 	s.detachActiveFileLocked(canonicalPath, tx)
 }
 
-func (s *Session) recordSettledOutcome(canonicalPath string, tx *fileTransaction, outcome settledFileOutcome) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.recordSettledOutcomeLocked(canonicalPath, tx, outcome)
-}
-
-func (s *Session) recordSettledOutcomeLocked(canonicalPath string, tx *fileTransaction, outcome settledFileOutcome) {
-	s.detachActiveFileLocked(canonicalPath, tx)
-	if s.settledOutcomes == nil {
-		s.settledOutcomes = make(map[string]settledFileOutcome)
-	}
-	s.settledOutcomes[canonicalPath] = outcome
-}
-
 func (s *Session) replaySettledOutcome(
 	outcome settledFileOutcome,
 	target transfer.FileMaterializationTarget,

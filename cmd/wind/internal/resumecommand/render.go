@@ -145,6 +145,12 @@ func renderBlockedItems(output *strings.Builder, items []resumeBlockedItem) {
 		case receivecontract.ReviewDirectory:
 			fmt.Fprintf(output, " review_directory=%q", target.Path)
 		}
+		switch extra := item.ConcurrentDestination; extra.Kind {
+		case receivecontract.ReviewDestinationFile:
+			fmt.Fprintf(output, " destination_file=%q", extra.Path)
+		case receivecontract.ReviewDirectory:
+			fmt.Fprintf(output, " destination_directory=%q", extra.Path)
+		}
 		if item.RestartID != "" {
 			fmt.Fprintf(output, " restart_id=%q", item.RestartID)
 		}
