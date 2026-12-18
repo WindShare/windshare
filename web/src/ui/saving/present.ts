@@ -1,6 +1,7 @@
 import type { ReceiveBlockReason, SaveUnavailableReason } from '../../application/receive/contracts'
 import type { ChooseArtifactIntent } from '../controller/failures'
 import { presentReceiveReason } from '../experience/receive-reason'
+import type { SelectionDraft } from '../model'
 import type { Language } from '../preferences/model'
 import { formatBytes } from '../progress-presentation'
 import { receiverCopy } from '../locales/receiver'
@@ -22,10 +23,13 @@ export const LARGE_DIRECT_DOWNLOAD_GUIDANCE_BYTES = 2n * GIBIBYTE
 interface SavingRequest {
   readonly offers: ArtifactOffers | null
   readonly actionLabel?: string
+  readonly scope?: SelectionDraft['scope']
   readonly intent?: ChooseArtifactIntent
   readonly blockedBy?: ReceiveBlockReason | null
   readonly localChoice?: Readonly<{ choiceId: string; reason: ReceiveBlockReason | null }> | null
 }
+
+type PrimaryAction = Pick<SavingRequest, 'intent' | 'scope' | 'actionLabel'>
 
 function choiceBlockedReason(choice: ArtifactChoice, input: SavingRequest): ReceiveBlockReason | null {
   if (input.localChoice != null && choice.choiceId === input.localChoice.choiceId) {
@@ -109,7 +113,7 @@ function savingChoice(
   choice: ArtifactChoice,
   disabledReason: string | null,
   language: Language,
-  action?: Pick<SavingRequest, 'intent' | 'actionLabel'>,
+  action?: PrimaryAction,
 ): SavingChoice {
   const kind = outcome(choice)
   const copy = routeCopy(choice, kind, language)
@@ -128,11 +132,12 @@ function savingChoice(
 function choiceLabel(
   choice: ArtifactChoice,
   language: Language,
-  action?: Pick<SavingRequest, 'intent' | 'actionLabel'>,
+  action?: PrimaryAction,
 ): string {
   const t = receiverCopy[language].saving
   if (choice.singleFileArchive !== undefined && action !== undefined) {
-    return action.intent === 'redownload' ? t.downloadZipAgain : t.downloadZip
+    if (action.intent === 'redownload') return t.downloadZipAgain
+    return action.scope === 'selected' ? t.downloadSelectedZip : t.downloadZip
   }
   if (action?.actionLabel !== undefined) return action.actionLabel
   switch (outcome(choice)) {

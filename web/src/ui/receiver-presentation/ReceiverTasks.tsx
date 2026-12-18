@@ -36,6 +36,7 @@ function renderSavingControls(
   const saving = presentSavingActions({
     offers: output.offers,
     actionLabel,
+    scope: draft.scope,
     intent,
     blockedBy: draft.empty ? 'emptySelection' : startAdmission.reason,
     localChoice: intent === 'default' && !draft.empty ? startAdmission.localChoice : null,

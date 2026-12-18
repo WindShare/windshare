@@ -4,6 +4,7 @@ export const saving: typeof English = {
   downloadFile: '下载文件',
   downloadOriginal: '下载原文件',
   downloadSelected: '下载所选项目',
+  downloadSelectedZip: '下载所选项目 · ZIP',
   downloadFolder: '下载此文件夹',
   downloadAll: '全部下载',
   downloadAgain: '从发送方重新下载',

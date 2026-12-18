@@ -2,6 +2,7 @@ export const saving = {
   downloadFile: 'Download file',
   downloadOriginal: 'Download original',
   downloadSelected: 'Download selected',
+  downloadSelectedZip: 'Download selected · ZIP',
   downloadFolder: 'Download this folder',
   downloadAll: 'Download all',
   downloadAgain: 'Download from sender again',
