@@ -3,6 +3,7 @@ package receive
 import (
 	"context"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -59,6 +60,38 @@ func (m getOperationMaterializer) OpenDirectTree(ctx context.Context, intent tra
 	return m.operation.Materializer.OpenDirectTree(ctx, intent)
 }
 
+// StopEvidence belongs to one attempt. Relay observations from different links
+// or rounds must never be combined to authorize checkpoint deletion.
+type StopEvidence struct {
+	Source   ShareStopSource
+	Instance catalog.ShareInstance
+	Scope    receivecontract.RecoveryScope
+}
+
+func (r *Result) StopEvidence() StopEvidence {
+	return StopEvidence{Source: r.Recovery.ShareStop, Instance: r.ShareInstance, Scope: r.LinkScope}
+}
+
+// Covers requires a verified share identity even before descriptor admission.
+// Only an authenticated sender can retire a known instance without its original routes.
+func (stop StopEvidence) Covers(instance catalog.ShareInstance, original receivecontract.RecoveryScope) bool {
+	joined := !stop.Instance.IsZero() && !instance.IsZero()
+	if joined && stop.Instance != instance {
+		return false
+	}
+	switch stop.Source {
+	case ShareStopSender:
+		if stop.Scope.IsZero() || original.IsZero() {
+			return joined
+		}
+		return stop.Scope.SameShare(original)
+	case ShareStopRelays:
+		return stop.Scope.Covers(original)
+	default:
+		return false
+	}
+}
+
 // A confirmed stop can precede descriptor admission. Only reacquire the
 // task this request could have resumed. Normal joins never pay for this scan.
 func (p *getOutputPreparation) reopenStopped(input preparedRequest, result Result, control task.Control) error {
@@ -71,24 +104,12 @@ func (p *getOutputPreparation) reopenStopped(input preparedRequest, result Resul
 	if !input.operationID.IsZero() {
 		selector, _ = receivecontract.SelectOperationID(input.operationID)
 	}
+	stop := result.StopEvidence()
 	match := func(intent transfer.ReceiveIntent, saved receivecontract.RecoveryScope) bool {
 		if !input.operationID.IsZero() && intent.OperationID() != input.operationID {
 			return false
 		}
-		if !result.ShareInstance.IsZero() && !result.ShareInstance.Equal(intent.ShareInstance()) {
-			return false
-		}
-		if !intent.SelectionRules().Equal(input.selection) {
-			return false
-		}
-		switch recovery.ShareStop {
-		case ShareStopSender:
-			return p.scope.SameShare(saved)
-		case ShareStopRelays:
-			return p.scope.Covers(saved)
-		default:
-			return false
-		}
+		return intent.SelectionRules().Equal(input.selection) && stop.Covers(intent.ShareInstance(), saved)
 	}
 	ctx, cancel := control.CleanupContext()
 	defer cancel()

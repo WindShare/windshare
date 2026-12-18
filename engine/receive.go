@@ -17,6 +17,7 @@ import (
 type ReceiveRecoveryAction = receive.RecoveryAction
 type ReceiveRecoveryReason = receive.RecoveryReason
 type ReceiveShareStopSource = receive.ShareStopSource
+type ReceiveStopEvidence = receive.StopEvidence
 type ReceiveSourceDriftState = receive.SourceDriftState
 type ReceiveRecoveryOutcome = receive.RecoveryOutcome
 type ReceiveProgressRetention = receive.ProgressRetention

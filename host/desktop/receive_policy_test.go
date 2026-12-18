@@ -1000,8 +1000,9 @@ func TestShareStopConvergesPausedAndActiveTransfersByPublishedFiles(t *testing.T
 		Outcome:      engine.OutcomeFailed,
 		FailureClass: engine.FailureNetwork,
 		Value: engine.ReceiveResult{
-			Operation:   activeDirOpID,
-			Destination: filepath.Join(destRoot, "active-dir"),
+			Operation:     activeDirOpID,
+			ShareInstance: shareInstance,
+			Destination:   filepath.Join(destRoot, "active-dir"),
 			Transfer: transfer.JobResult{
 				Progress: transfer.ReceiveProgressSnapshot{
 					DiscoveredFiles: 8,
@@ -1025,8 +1026,9 @@ func TestShareStopConvergesPausedAndActiveTransfersByPublishedFiles(t *testing.T
 		Outcome:      engine.OutcomeFailed,
 		FailureClass: engine.FailureNetwork,
 		Value: engine.ReceiveResult{
-			Operation:   activeFileOpID,
-			Destination: filepath.Join(destRoot, "active-file"),
+			Operation:     activeFileOpID,
+			ShareInstance: shareInstance,
+			Destination:   filepath.Join(destRoot, "active-file"),
 			Transfer: transfer.JobResult{
 				Progress: transfer.ReceiveProgressSnapshot{
 					DiscoveredFiles: 1,

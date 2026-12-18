@@ -400,7 +400,7 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("session did not stop after sender stopped: %+v", session.Snapshot())
 	}
-	if finalSnap := session.Snapshot(); finalSnap.State != ReceiveSessionStopped || !finalSnap.ShareStopped {
+	if finalSnap := session.Snapshot(); finalSnap.State != ReceiveSessionStopped || finalSnap.Stop.Source == ReceiveShareStopUnconfirmed {
 		t.Fatalf("expected ReceiveSessionStopped, got %+v", finalSnap)
 	}
 }
@@ -681,7 +681,7 @@ func TestReceiveSessionConcurrentBrowseReceivesShareStoppedNotCanceled(t *testin
 	}
 
 	<-session.Done()
-	if snap := session.Snapshot(); snap.State != ReceiveSessionStopped || !snap.ShareStopped {
+	if snap := session.Snapshot(); snap.State != ReceiveSessionStopped || snap.Stop.Source != ReceiveShareStopRelays || snap.Stop.Scope.IsZero() || !snap.Stop.Instance.IsZero() {
 		t.Fatalf("final session snapshot = %+v, want ReceiveSessionStopped", snap)
 	}
 }

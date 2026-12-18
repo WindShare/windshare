@@ -354,18 +354,22 @@ type operationSettlement struct {
 	trailingOutputCleanup  error
 	operation              receivecontract.OperationID
 	shareInstance          catalog.ShareInstance
+	linkScope              receivecontract.RecoveryScope
+	originalScope          receivecontract.RecoveryScope
 	hasRetention           bool
 	retention              ProgressRetention
 	outputNonIdle          bool
 	pauseErr               error
 }
 
-func (s *operationSettlement) beginAttempt(outcome attemptOutcome) task.Completion[Result] {
+func (s *operationSettlement) beginAttempt(outcome attemptOutcome, scope receivecontract.RecoveryScope) task.Completion[Result] {
 	s.attempt = outcome
 	s.trailingRuntimeCleanup = nil
 	s.trailingOutputCleanup = nil
 	s.operation = receivecontract.OperationID{}
 	s.shareInstance = catalog.ShareInstance{}
+	s.linkScope = scope
+	s.originalScope = receivecontract.RecoveryScope{}
 	s.hasRetention = false
 	s.retention = RetentionNone
 	s.outputNonIdle = false
@@ -398,6 +402,10 @@ func (s *operationSettlement) settle() task.Completion[Result] {
 	})
 	if !s.operation.IsZero() {
 		completed.Value.Operation = s.operation
+		completed.Value.OriginalScope = s.originalScope
+	}
+	if completed.Value.Recovery.ShareStopped() {
+		completed.Value.LinkScope = s.linkScope
 	}
 	if completed.Value.ShareInstance.IsZero() && !s.shareInstance.IsZero() {
 		completed.Value.ShareInstance = s.shareInstance
@@ -458,7 +466,8 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		}
 	}()
 	for attemptNumber := uint64(1); ; attemptNumber++ {
-		completed = state.beginAttempt(attempt(ctx, input, deps, &retained))
+		outcome := attempt(ctx, input, deps, &retained)
+		completed = state.beginAttempt(outcome, retained.scope)
 		if cleanCompletedAttempt(completed) || !state.acquireOutputForSettlement(&completed, &retained, input, deps.Control) {
 			return
 		}
@@ -571,6 +580,7 @@ func settleRetainedOutput(
 ) output.OperationControl {
 	state.operation = retained.operation.Intent.OperationID()
 	state.shareInstance = retained.operation.Intent.ShareInstance()
+	state.originalScope = retained.operation.RecoveryScope
 	control := retained.operation.Control
 	if control == nil {
 		if !completedDirectTreeResult(completed.Value.Transfer) && completed.Value.Recovery.Retention == RetentionNone {
@@ -615,13 +625,15 @@ func settleRetainedOutput(
 	finishedMissingSelection := result.Recovery.Reason == RecoverySelectionMissing &&
 		result.Transfer.OnlyMissingSelectionTargets()
 	uncontinuable := result.Recovery.NeedsNewLink() || finishedMissingSelection
-	if result.Recovery.ShareStop == ShareStopRelays && !retained.scope.Covers(retained.operation.RecoveryScope) {
+	stop := result.StopEvidence()
+	if result.Recovery.ShareStopped() && !stop.Covers(state.shareInstance, state.originalScope) {
 		// An authenticated reopen over fewer routes permits transfer but
 		// says nothing about the omitted routes when that session ends.
 		taskControl.Diagnostics.Emit(diagnostics.New("receive.stopped_output_retained", diagnostics.Fields{
 			"operation":         diagnostics.Identity(state.operation.Bytes()),
 			"share_instance_id": diagnostics.Identity(state.shareInstance.Bytes()),
-			"reason":            diagnostics.Text("unverified_relay_coverage"),
+			"share_stop":        diagnostics.Text(stop.Source.String()),
+			"reason":            diagnostics.Text("unverified_stop_scope"),
 		}))
 		return nil
 	}

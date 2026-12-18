@@ -155,7 +155,7 @@ type ReceiveSessionSnapshot struct {
 	Connectivity  ConnectivityPolicy
 	ContentPath   ContentPath
 	ScanProgress  *ReceiveCatalogScanProgress
-	ShareStopped  bool
+	Stop          ReceiveStopEvidence
 	Failure       *Failure
 	Error         error
 	Result        *TaskResult[ReceiveSessionResult]
@@ -300,7 +300,7 @@ func projectReceiveSessionSnapshot(state receive.SessionSnapshot) ReceiveSession
 		Connectivity:  state.Connectivity,
 		ContentPath:   path,
 		ScanProgress:  state.ScanProgress,
-		ShareStopped:  state.ShareStopped,
+		Stop:          state.Stop,
 		Failure:       failure,
 		Error:         state.Err,
 	}

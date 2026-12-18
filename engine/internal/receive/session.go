@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/core/session/receivercontinuation"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/receive/browsecache"
 	"github.com/windshare/windshare/engine/internal/task"
 )
@@ -55,7 +56,7 @@ type SessionSnapshot struct {
 	Connectivity  ConnectivityPolicy
 	ContentPath   ContentPath
 	ScanProgress  *CatalogScanProgress
-	ShareStopped  bool
+	Stop          StopEvidence
 	Err           error
 }
 
@@ -80,7 +81,7 @@ type SessionRequest struct {
 }
 
 type SessionResult struct {
-	ShareStopped bool
+	Stop StopEvidence
 }
 
 // Session owns a joined share connection for progressive directory browsing and
@@ -105,7 +106,7 @@ type Session struct {
 	activeBrowses    map[catalog.DirectoryID]int
 	scanProgress     *CatalogScanProgress
 	lastScanNotify   time.Time
-	shareStopped     bool
+	stop             StopEvidence
 	err              error
 	notify           func()
 	closing          bool
@@ -182,13 +183,14 @@ func (s *Session) Run(ctx context.Context, control task.Control) task.Completion
 		return completion
 	}
 
-	terminalErr, stopped := s.monitorGenerations(s.lifetime)
+	terminalErr := s.monitorGenerations(s.lifetime)
+	stop := shareStopSource(terminalErr)
 	ctxErr := ctx.Err()
-	closeErr := s.teardownWithState(ctxErr, terminalErr, stopped)
+	closeErr := s.teardownWithState(ctxErr, terminalErr, stop)
 	if closeErr != nil && terminalErr == nil {
-		s.finishState(ctxErr, closeErr, stopped)
+		s.finishState(ctxErr, closeErr, stop)
 	}
-	outcome, class := s.classifySessionOutcome(ctxErr, terminalErr, stopped, closeErr)
+	outcome, class := s.classifySessionOutcome(ctxErr, terminalErr, stop, closeErr)
 	return s.sessionCompletion(ctxErr, outcome, class, terminalErr, closeErr)
 }
 
@@ -209,18 +211,18 @@ func (s *Session) initRuntime(control task.Control) (*runner, getObservation, *r
 func (s *Session) failPreparation(ctxErr error, step stepOutcome, observation getObservation) task.Completion[SessionResult] {
 	failure := observation.failureSnapshot()
 	pre := settlePreparationFailure(step, failure, ctxErr, cleanupErrors{})
-	shareStopped := pre.Value.Recovery.ShareStopped()
-	closeErr := s.teardownWithState(ctxErr, pre.Err, shareStopped)
+	stop := pre.Value.Recovery.ShareStop
+	closeErr := s.teardownWithState(ctxErr, pre.Err, stop)
 	primaryErr, class := pre.Err, pre.FailureClass
 	if closeErr != nil {
 		// Pure caller cancellation is not a primary business failure; when
 		// teardown also fails, surface it solely through CleanupError/CleanupClass.
-		if !shareStopped && shouldYieldPreparationPrimary(pre.FailureClass, failure, ctxErr) {
+		if stop == ShareStopUnconfirmed && shouldYieldPreparationPrimary(pre.FailureClass, failure, ctxErr) {
 			primaryErr = nil
 			class = task.FailureLocal
 		}
 		if primaryErr == nil {
-			s.finishState(ctxErr, closeErr, shareStopped)
+			s.finishState(ctxErr, closeErr, stop)
 		}
 	}
 	return s.sessionCompletion(ctxErr, pre.Outcome, class, primaryErr, closeErr)
@@ -245,7 +247,7 @@ func (s *Session) activateInitialSession(
 	if err != nil {
 		initial.Close()
 		ctxErr := ctx.Err()
-		closeErr := s.teardownWithState(ctxErr, err, false)
+		closeErr := s.teardownWithState(ctxErr, err, ShareStopUnconfirmed)
 		return s.sessionCompletion(ctxErr, task.OutcomeFailed, task.FailureLocal, err, closeErr), true
 	}
 	options := receiverPeerOptions{budget: peerset.NewBudget(startedAt), native: native}
@@ -266,7 +268,7 @@ func (s *Session) activateInitialSession(
 	if err != nil {
 		execution.Close()
 		ctxErr := ctx.Err()
-		closeErr := s.teardownWithState(ctxErr, err, false)
+		closeErr := s.teardownWithState(ctxErr, err, ShareStopUnconfirmed)
 		return s.sessionCompletion(ctxErr, task.OutcomeFailed, task.FailureLocal, err, closeErr), true
 	}
 	if rootPage, ok := initial.runtime.PreloadedRootPage(); ok {
@@ -289,46 +291,43 @@ func (s *Session) activateInitialSession(
 	return task.Completion[SessionResult]{}, false
 }
 
-func (s *Session) monitorGenerations(ctx context.Context) (error, bool) {
+func (s *Session) monitorGenerations(ctx context.Context) error {
 	for {
 		s.mu.Lock()
 		current := s.activeSession
 		cont := s.continuation
 		s.mu.Unlock()
 		if current == nil || current.runtime == nil {
-			return ErrSessionClosed, false
+			return ErrSessionClosed
 		}
 		select {
 		case <-ctx.Done():
-			return nil, false
+			return nil
 		case <-current.runtime.Done():
 		}
 		if ctx.Err() != nil {
-			return nil, false
+			return nil
 		}
 		peerStop, relayStop := s.shareStopErrorsFor(current)
 		if peerStop != nil || relayStop != nil {
-			return errors.Join(peerStop, relayStop), true
+			return errors.Join(peerStop, relayStop)
 		}
 		if !current.runtime.PathsExhausted() {
 			err := current.runtime.Err()
 			if err == nil {
 				err = session.ErrRuntimeClosed
 			}
-			return err, session.PeerStopped(err)
+			return err
 		}
 		s.setState(SessionReconnecting)
 		// WaitSessionChange drives continuation recovery when no browse or transfer
 		// RPC is currently in flight, so the UI reflects reconnecting -> online live.
 		if _, err := cont.WaitSessionChange(ctx, current.runtime.ProtocolSessionID()); err != nil {
 			if ctx.Err() != nil {
-				return nil, false
+				return nil
 			}
 			peerStop, relayStop = s.shareStopErrors()
-			if peerStop != nil || relayStop != nil || session.PeerStopped(err) || errors.Is(err, relayset.ErrReceiverShareStopped) {
-				return errors.Join(err, peerStop, relayStop), true
-			}
-			return err, false
+			return errors.Join(err, peerStop, relayStop)
 		}
 		s.setState(SessionConnected)
 	}
@@ -446,10 +445,10 @@ func (s *Session) closeReplacedSession(oldSession *getReceiverSession, native *n
 }
 
 func (s *Session) teardown() error {
-	return s.teardownWithState(nil, nil, false)
+	return s.teardownWithState(nil, nil, ShareStopUnconfirmed)
 }
 
-func (s *Session) teardownWithState(ctxErr, terminalErr error, stopped bool) error {
+func (s *Session) teardownWithState(ctxErr, terminalErr error, stop ShareStopSource) error {
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
@@ -459,7 +458,7 @@ func (s *Session) teardownWithState(ctxErr, terminalErr error, stopped bool) err
 	// Latch terminal state under s.mu before closing s.ready and canceling
 	// s.lifetime so concurrent beginOperation callers observe ShareStopped or
 	// the real failure instead of a transient ErrSessionClosed.
-	s.latchTerminalLocked(ctxErr, terminalErr, stopped)
+	s.latchTerminalLocked(ctxErr, terminalErr, stop)
 	s.signalReadyLocked()
 	cont := s.continuation
 	notify := s.notify
@@ -525,7 +524,7 @@ func (s *Session) Snapshot() SessionSnapshot {
 		Connectivity:  s.request.Connectivity,
 		ContentPath:   s.contentPath,
 		ScanProgress:  scan,
-		ShareStopped:  s.shareStopped,
+		Stop:          s.stop,
 		Err:           s.err,
 	}
 }
@@ -572,9 +571,9 @@ func (s *Session) setContentPath(path ContentPath) {
 	}
 }
 
-func (s *Session) finishState(ctxErr, err error, stopped bool) {
+func (s *Session) finishState(ctxErr, err error, stop ShareStopSource) {
 	s.mu.Lock()
-	s.latchTerminalLocked(ctxErr, err, stopped)
+	s.latchTerminalLocked(ctxErr, err, stop)
 	s.signalReadyLocked()
 	notify := s.notify
 	s.mu.Unlock()
@@ -583,13 +582,13 @@ func (s *Session) finishState(ctxErr, err error, stopped bool) {
 	}
 }
 
-func (s *Session) latchTerminalLocked(ctxErr, err error, stopped bool) {
+func (s *Session) latchTerminalLocked(ctxErr, err error, stop ShareStopSource) {
 	clear(s.activeBrowses)
 	s.scanProgress = nil
 	switch {
-	case stopped:
+	case stop != ShareStopUnconfirmed:
 		s.state = SessionStopped
-		s.shareStopped = true
+		s.stop = StopEvidence{Source: stop, Instance: s.shareInstance, Scope: receivecontract.NewRecoveryScope(s.request.Capability)}
 		s.err = err
 	case ctxErr != nil:
 		s.state = SessionClosed
@@ -634,11 +633,8 @@ func (s *Session) shareStopErrorsFor(active *getReceiverSession) (peerStop, rela
 	return peerStop, relayStop
 }
 
-func (s *Session) classifySessionOutcome(ctxErr, err error, stopped bool, closeErr error) (task.Outcome, task.FailureClass) {
-	if stopped {
-		return task.OutcomeFailed, task.FailureNetwork
-	}
-	if err != nil {
+func (s *Session) classifySessionOutcome(ctxErr, err error, stop ShareStopSource, closeErr error) (task.Outcome, task.FailureClass) {
+	if stop != ShareStopUnconfirmed || err != nil {
 		return task.OutcomeFailed, task.FailureNetwork
 	}
 	if closeErr != nil {
@@ -665,7 +661,7 @@ func (s *Session) sessionCompletion(
 		} else if class == task.FailureNone {
 			class = task.FailureLocal
 		}
-	case ctxErr != nil && !s.Snapshot().ShareStopped:
+	case ctxErr != nil && s.Snapshot().Stop.Source == ShareStopUnconfirmed:
 		outcome = task.OutcomeCancelled
 		class = task.FailureNone
 		err = ctxErr
@@ -679,7 +675,7 @@ func (s *Session) sessionCompletion(
 		CleanupError: cleanupErr,
 		CleanupClass: cleanupClass,
 		Value: SessionResult{
-			ShareStopped: s.Snapshot().ShareStopped,
+			Stop: s.Snapshot().Stop,
 		},
 	}
 }
