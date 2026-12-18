@@ -24,8 +24,8 @@ import {
   BrowserSessionFactory,
   type AttachedRelay,
   type ProtocolGenerationCore,
-  StaleShareInstanceError,
 } from '../../src/receiver/session-factory'
+import { StaleShareInstanceError } from '../../src/receiver/recovery-failure'
 import { ReceiverReconnectSupervisor } from '../../src/receiver/supervisor'
 import { systemReconnectClock } from '../../src/receiver/recovery-clock'
 import type { ReceiverSessionRuntime } from '../../src/session/runtime'

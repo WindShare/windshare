@@ -230,8 +230,8 @@ function presentPaused(
     // the in-memory share key needed by Reconnect and Continue waiting.
     preventPullRefresh: true,
     icon: 'alert',
-    title: join.reason === 'bandwidth' ? t.relayUnavailable : t.senderUnreachable,
-    subtitle: join.reason === 'bandwidth' ? t.bandwidthTimeout : t.unreachableStatus,
+    title: join.reason === 'bandwidth' ? t.relayUnavailable : t.connectionTimedOut,
+    subtitle: join.reason === 'bandwidth' ? t.bandwidthTimeout : t.connectionTimeoutHint,
     statusPill: coolingDown ? { kind: 'countdown', label: t.retryAvailableIn(cooldownSeconds) } : null,
     reconnect: {
       emphasis: 'primary',
@@ -410,6 +410,8 @@ function initialJoinFailureCopy(
   switch (failure.kind) {
     case 'invalidLink':
       return { title: t.invalidLinkTitle, canTryAnotherLink: true }
+    case 'shareEnded':
+      return { title: t.shareEnded, canTryAnotherLink: true }
     case 'relayAccessDenied':
       return { title: t.relayAccessDenied, canTryAnotherLink: true }
     case 'secureContext':

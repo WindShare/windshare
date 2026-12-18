@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { ReceiverConnectionState, type ReceiverConnectionSnapshot } from '../../src/receiver/connection-state'
 import { RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
-import { isRelayAccessDenied } from '../../src/receiver/recovery-failure'
-import { StaleShareInstanceError } from '../../src/receiver/session-factory'
+import { SenderStoppedError } from '../../src/session/runtime-types'
+import { StaleShareInstanceError, confirmedShareEnd, isTerminalRecoveryFailure, isRelayAccessDenied } from '../../src/receiver/recovery-failure'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
 import { RELAY_ERROR } from '../../src/transport/relay/protocol'
 
@@ -39,6 +39,19 @@ describe('receiver connection observations', () => {
       state.failed(error)
       expect(snapshots.at(-1)).toEqual({ kind: 'unavailable', reason: 'protocol-failed' })
     }
+  })
+
+  it('keeps a missing route retryable but accepts authenticated sender termination across routes', () => {
+    const route = (code: typeof RELAY_ERROR.stopped | typeof RELAY_ERROR.notFound) =>
+      new RelayEndpointFailure('relay', new RelayReceiverError('reply', { relayError: { code, retryAfterMilliseconds: 0 } }))
+    const stopped = route(RELAY_ERROR.stopped)
+    const missing = route(RELAY_ERROR.notFound)
+    const mixed = new AggregateError([stopped, missing])
+    expect(confirmedShareEnd(mixed)).toBeNull()
+    expect(isTerminalRecoveryFailure(mixed)).toBe(false)
+    expect(confirmedShareEnd(new AggregateError([]))).toBeNull()
+    expect(confirmedShareEnd(new AggregateError([stopped, new AggregateError([stopped])]))).toBe('share-stopped')
+    expect(confirmedShareEnd(new AggregateError([mixed, new SenderStoppedError()]))).toBe('share-stopped')
   })
 
   it('requires authenticated replacement or all stopped endpoints and isolates observers', () => {

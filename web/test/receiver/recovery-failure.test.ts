@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import { SenderObjectError } from '../../src/crypto/sender-object'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
 import { RELAY_ERROR, RelayProtocolError, type RelayErrorCode } from '../../src/transport/relay/protocol'
-import { StaleShareInstanceError } from '../../src/receiver/session-factory'
 import { CborError } from '../../src/protocol/cbor'
 import { CatalogProtocolError } from '../../src/catalog/root-preload'
 import { TranscriptError } from '../../src/session/transcript'
@@ -12,6 +11,7 @@ import { BlockLaneAttemptsError } from '../../src/content/broker'
 import { BlockInactivityTimeoutError } from '../../src/content/scheduling/block-response-wait'
 import { BandwidthWaitError } from '../../src/contracts/capacity'
 import {
+  StaleShareInstanceError,
   earliestRecoveryRetry,
   isDescriptorAuthenticationFailure,
   isLaneRecoveryFailure,

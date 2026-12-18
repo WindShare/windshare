@@ -2,14 +2,43 @@ import { BandwidthWaitError } from '../contracts/capacity'
 import { RelayEndpointFailure } from './relay-selection/race'
 import { BlockLaneAttemptsError } from '../content/broker'
 import { BlockInactivityTimeoutError } from '../content/scheduling/block-response-wait'
-import { OperationRetryError, type SessionLaneIdentity, SessionRuntimeError } from '../session/runtime-types'
+import { OperationRetryError, type SessionLaneIdentity, SenderStoppedError, SessionRuntimeError } from '../session/runtime-types'
 import { RelayReceiverError } from '../transport/relay/receiver'
 import { RELAY_ERROR, RelayProtocolError, type RelayErrorCode } from '../transport/relay/protocol'
 import { SenderObjectError } from '../crypto/sender-object'
 import { ProtocolViolationError } from '../protocol/error'
 import { TranscriptError } from '../session/transcript'
 import { EnvelopeError } from '../session/envelope'
-import { StaleShareInstanceError } from './session-factory'
+
+export class StaleShareInstanceError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'StaleShareInstanceError'
+  }
+}
+
+// An authenticated sender decision applies across routes. Relay decisions
+// require agreement, including every member of a nested discovery failure.
+type EndEvidence = 'sender-stopped' | 'relays-stopped' | 'share-replaced'
+
+function endEvidence(error: unknown): EndEvidence | null {
+  if (error instanceof RelayEndpointFailure) return endEvidence(error.cause)
+  if (error instanceof SenderStoppedError) return 'sender-stopped'
+  if (error instanceof StaleShareInstanceError) return 'share-replaced'
+  if (error instanceof RelayReceiverError && error.relayError?.code === RELAY_ERROR.stopped) return 'relays-stopped'
+  if (error instanceof AggregateError) {
+    const reasons = error.errors.map(endEvidence)
+    if (reasons.includes('share-replaced')) return 'share-replaced'
+    if (reasons.includes('sender-stopped')) return 'sender-stopped'
+    if (reasons.length > 0 && reasons.every(reason => reason === 'relays-stopped')) return 'relays-stopped'
+  }
+  return null
+}
+
+export function confirmedShareEnd(error: unknown): 'share-replaced' | 'share-stopped' | null {
+  const evidence = endEvidence(error)
+  return evidence === 'sender-stopped' || evidence === 'relays-stopped' ? 'share-stopped' : evidence
+}
 
 export function isRelayAccessDenied(error: unknown): boolean {
   if (error instanceof RelayEndpointFailure) return isRelayAccessDenied(error.cause)

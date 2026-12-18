@@ -1,8 +1,4 @@
-import { RelayReceiverError } from '../transport/relay/receiver'
-import { RELAY_ERROR } from '../transport/relay/protocol'
-import { RelayEndpointFailure } from './relay-selection/race'
-import { isRelayAccessDenied } from './recovery-failure'
-import { StaleShareInstanceError } from './session-factory'
+import { confirmedShareEnd, isRelayAccessDenied } from './recovery-failure'
 
 export type ReceiverReconnectActivity =
   | Readonly<{ kind: 'connecting' }>
@@ -49,16 +45,4 @@ export class ReceiverConnectionState {
       try { listener(snapshot) } catch { /* Observers cannot revoke session authority. */ }
     }
   }
-}
-
-function confirmedShareEnd(error: unknown): 'share-replaced' | 'share-stopped' | null {
-  if (error instanceof RelayEndpointFailure) return confirmedShareEnd(error.cause)
-  if (error instanceof StaleShareInstanceError) return 'share-replaced'
-  if (error instanceof RelayReceiverError && error.relayError?.code === RELAY_ERROR.stopped) return 'share-stopped'
-  if (error instanceof AggregateError) {
-    const reasons = error.errors.map(confirmedShareEnd)
-    if (reasons.includes('share-replaced')) return 'share-replaced'
-    if (reasons.length > 0 && reasons.every(reason => reason === 'share-stopped')) return 'share-stopped'
-  }
-  return null
 }

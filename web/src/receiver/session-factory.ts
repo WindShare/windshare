@@ -11,7 +11,7 @@ import {
 
 import type { RelayCandidateSource } from './relay-selection/candidates'
 import { RelayRecovery } from './relay-selection/recovery'
-import type { RecoveryRetry } from './recovery-failure'
+import { type RecoveryRetry, StaleShareInstanceError } from './recovery-failure'
 import { emitRelayDelivery, emitRelayHeartbeat } from './recovery-observation'
 
 export const RELAY_LANE_ADMISSION_TIMEOUT_MILLISECONDS = 30_000
@@ -53,13 +53,6 @@ export type BrowserSessionFactoryOptions = {
     options: ReceiverSessionOptions,
   ) => Promise<ReceiverSessionRuntime>
 } & ({ readonly relayBases: RelayCandidateSource } | { readonly relayRecovery: RelayRecovery })
-
-export class StaleShareInstanceError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'StaleShareInstanceError'
-  }
-}
 
 /**
  * Owns the capability copy needed to authenticate every relay redial. Relay IDs

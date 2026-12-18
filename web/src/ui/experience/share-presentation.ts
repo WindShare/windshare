@@ -26,7 +26,7 @@ export function shareConnectionLabel(connection: ReceiverSnapshot['connection'],
 function initialJoinLabel(join: InitialJoinState, t: typeof receiverCopy.en.connection): string {
   switch (join.kind) {
     case 'paused':
-      return join.reason === 'bandwidth' ? t.relayUnavailable : t.senderUnreachable
+      return join.reason === 'bandwidth' ? t.relayUnavailable : t.connectionTimedOut
     case 'waiting':
       if (join.reason === 'bandwidth') return t.waitingBandwidth
       return join.mode === 'continuous' ? t.waitingSender : t.connectingSender

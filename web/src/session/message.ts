@@ -316,7 +316,7 @@ export function validateSenderControlBody(kind: MessageKind, body: Uint8Array): 
       decodePeerPathControl(body)
       return
     case MESSAGE_KIND.sessionTerminal:
-      validateSessionTerminal(body)
+      decodeSessionTerminalCode(body)
       return
     case MESSAGE_KIND.laneAttach:
       validateLaneGrant(body)
@@ -528,7 +528,9 @@ function requireUint16(value: unknown, label: string): number {
   return Number(decoded)
 }
 
-function validateSessionTerminal(body: Uint8Array): void {
+export const SENDER_STOPPED_CODE = 0x1008n
+
+export function decodeSessionTerminalCode(body: Uint8Array): bigint {
   const fields = requireNumericMap(
     decodeCanonicalCbor(body, MAXIMUM_PLAINTEXT_BYTES, 'session terminal'),
     [0, 1, 2],
@@ -536,10 +538,11 @@ function validateSessionTerminal(body: Uint8Array): void {
   )
   requireSchema(fields.get(0), 'session terminal')
   const code = requireUnsigned(fields.get(1), 'session terminal code')
-  if (code < 0x1001n || code > 0x1008n) {
+  if (code < 0x1001n || code > SENDER_STOPPED_CODE) {
     throw new MessageError('Session terminal code is outside its registry')
   }
   requireBoundedMessage(fields.get(2), 'session terminal message')
+  return code
 }
 
 function requireBoundedMessage(value: unknown, label: string): string {
