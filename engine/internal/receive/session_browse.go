@@ -345,7 +345,7 @@ func (l *ContentLease) SettlementErrors() (admissionErr, runtimeErr, connectionE
 		if activeSession.runtime != nil && !activeSession.runtime.PathsExhausted() {
 			connectionErr = nil
 		}
-		peerStop, relayStop = s.shareStopErrorsFor(activeSession)
+		peerStop, relayStop = activeSession.shareStopErrors()
 	}
 	return
 }

@@ -276,7 +276,7 @@ func (recovery *ReceiverRecovery) waitForRetryWave(
 	last error,
 ) error {
 	eligible, err := recovery.endpoints(candidates.endpoints)
-	if err != nil && (candidates.pending == nil || errors.Is(err, ErrReceiverShareChanged)) {
+	if err != nil && (candidates.pending == nil || isShareWideJoinTerminal(err)) {
 		return err
 	}
 	if err != nil && !candidates.canRefresh() {
@@ -312,7 +312,8 @@ func (recovery *ReceiverRecovery) waitForRetryWave(
 }
 
 func isShareWideJoinTerminal(err error) bool {
-	return errors.Is(err, ErrReceiverShareStopped) || errors.Is(err, ErrReceiverDescriptorAuthentication)
+	return session.PeerStopped(err) || errors.Is(err, ErrReceiverShareChanged) ||
+		errors.Is(err, ErrReceiverShareStopped) || errors.Is(err, ErrReceiverDescriptorAuthentication)
 }
 
 func (recovery *ReceiverRecovery) joinWaitContext(ctx context.Context, window time.Duration) (context.Context, context.CancelFunc) {
@@ -335,6 +336,12 @@ func (recovery *ReceiverRecovery) joinOnce(ctx, waitCtx context.Context, config 
 	}
 	if _, _, err = set.WaitReady(waitCtx); err != nil {
 		set.Close()
+		// WaitReady can lose to the join deadline while a candidate is
+		// delivering an authenticated stop. Close joins every candidate.
+		if stop := set.SenderStop(); stop != nil {
+			set.traceSelection(true)
+			return nil, stop
+		}
 		stopped := set.AllRelaysStopped()
 		set.traceSelection(stopped)
 		if stopped {
@@ -425,7 +432,7 @@ func (recovery *ReceiverRecovery) recordFailure(endpoint string, err error) {
 }
 
 func (recovery *ReceiverRecovery) recordDialFailure(endpoint string, err error, waveID uint64) {
-	if err == nil {
+	if err == nil || session.PeerStopped(err) {
 		return
 	}
 	retryable := receiverEndpointRetryable(err)

@@ -11,7 +11,6 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/downloadmetrics"
-	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/receivercontinuation"
 
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
@@ -152,21 +151,14 @@ func (active *receiveOperation) finishAttempt(ctx context.Context, settlement *S
 	elapsed := max(active.runner.clock.Now().Sub(startedAt), 0)
 	connectivity := active.metrics.Snapshot(true)
 	var shareInstance catalog.ShareInstance
-	var admissionErr, peerStop, relayStop error
+	var admissionErr error
 	if active.execution != nil && active.execution.admission != nil {
 		admissionErr = active.execution.admission.Err()
 	}
-	if active.session != nil {
-		if active.session.runtime != nil {
-			shareInstance = active.session.runtime.Descriptor().ShareInstance()
-		}
-		if err := active.session.runtime.Err(); session.PeerStopped(err) {
-			peerStop = err
-		}
-		if active.session.relays.AllRelaysStopped() {
-			relayStop = relayset.ErrReceiverShareStopped
-		}
+	if active.session != nil && active.session.runtime != nil {
+		shareInstance = active.session.runtime.Descriptor().ShareInstance()
 	}
+	peerStop, relayStop := active.session.shareStopErrors()
 	return buildAttemptOutcome(
 		settlement,
 		step,

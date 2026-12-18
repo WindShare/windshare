@@ -1,6 +1,62 @@
 package relayset
 
-import "time"
+import (
+	"time"
+
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/receiversession"
+)
+
+// SenderStop retains the authenticated cause even when the session that
+// received it lost publication to a different handshake for the same share.
+func (receiver *Receiver) SenderStop() error {
+	recovery := receiver.config.recovery
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
+	if session.PeerStopped(recovery.terminal) {
+		return recovery.terminal
+	}
+	return nil
+}
+
+// A sender terminal belongs to the authenticated share, not to the route
+// or the transcript that delivered it. Serialize with publishInitial so a
+// racing winner either cannot publish or is retired with the evidence saved.
+func (receiver *Receiver) recordSenderStop(source *receiversession.Runtime) {
+	cause := source.Err()
+	if !session.PeerStopped(cause) {
+		return
+	}
+	recovery := receiver.config.recovery
+	recovery.mu.Lock()
+	if recovery.terminal != nil {
+		recovery.mu.Unlock()
+		return
+	}
+	recovery.terminal = cause
+	receiver.mu.Lock()
+	active := receiver.runtime
+	if active == nil {
+		receiver.failure = cause
+		close(receiver.ready)
+	}
+	receiver.mu.Unlock()
+	recovery.mu.Unlock()
+
+	receiver.cancel()
+	if active != nil && active != source {
+		active.BeginClose()
+	}
+	if sink := recovery.options.Diagnostics; sink.Enabled() {
+		sink.Emit(diagnostics.New("receive.sender_stopped", diagnostics.Fields{
+			"share_instance_id": diagnostics.Identity(source.Descriptor().ShareInstance().Bytes()),
+			"round":             diagnostics.Uint(receiver.waveID),
+			"published":         diagnostics.Bool(active == source),
+			"competing_session": diagnostics.Bool(active != nil && active != source),
+		}))
+	}
+}
 
 // Stops carry no remaining lifetime. Suppress routine probes during an outage
 // but let a long-running receiver rediscover a route without a new link.

@@ -57,6 +57,9 @@ var errInitialHandshakeSuperseded = errors.New("initial relay handshake supersed
 var errRelayLaneClosed = fmt.Errorf("relay lane closed: %w", relayv2.ErrClosed)
 
 func receiverEndpointRetryable(err error) bool {
+	if session.PeerStopped(err) {
+		return false
+	}
 	if boundary, ok := errors.AsType[*transferfault.BoundaryError](err); ok {
 		if code, ok := boundary.Fault().SessionCode(); ok && code == transferfault.SessionProtocol {
 			return false
@@ -167,7 +170,7 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	expand := candidates.canRefresh() && candidates.retryAt.IsZero()
 	eligible, waveID, err := config.recovery.startWave(candidates)
 	receiver := &Receiver{config: config, shareID: share, waveID: waveID, candidates: candidates}
-	if err != nil && (!expand || errors.Is(err, ErrReceiverShareChanged)) {
+	if err != nil && (!expand || isShareWideJoinTerminal(err)) {
 		receiver.traceSelection(false)
 		if candidates.pending != nil {
 			err = errors.Join(candidates.pending.Cause, err)
@@ -232,6 +235,7 @@ func (receiver *Receiver) Close() {
 		}
 		if runtime != nil {
 			runtime.BeginClose()
+			receiver.recordSenderStop(runtime)
 		}
 		receiver.workers.Wait()
 		if runtime != nil {
@@ -399,7 +403,7 @@ func (receiver *Receiver) admit(ctx context.Context, connection ReceiverConnecti
 	}
 	if err = receiver.config.recovery.validateDescriptor(config.DescriptorObject); err != nil {
 		prepared.Close()
-		if runtime := receiver.current(); runtime != nil {
+		if runtime := receiver.current(); runtime != nil && errors.Is(err, ErrReceiverShareChanged) {
 			runtime.RejectShareIdentity(err)
 		}
 		return err
@@ -521,8 +525,15 @@ func (receiver *Receiver) connectInitial(ctx context.Context, prepared *liveshar
 		return framechannel.ClassifyDeadline(channel, connectErr)
 	}
 	if err := receiver.publishInitial(ctx, candidate, prepared, connection, lane); err != nil {
-		candidate.Close()
+		// BeginClose freezes the winning protocol cause. A peer terminal can
+		// beat cancellation even when publication reported supersession.
+		candidate.BeginClose()
+		receiver.recordSenderStop(candidate)
+		candidate.WaitClosed()
 		prepared.Close()
+		if stop := receiver.SenderStop(); stop != nil {
+			return stop
+		}
 		return err
 	}
 	if receiver.config.Connected != nil {
@@ -570,7 +581,10 @@ func (receiver *Receiver) publishInitial(ctx context.Context, candidate *receive
 	}
 	// Relay waits and dials belong to this session's live authority. Done is a
 	// later cleanup boundary and cannot authorize retries during finalization.
-	receiver.stopRuntimeWatch = context.AfterFunc(candidate.Lifetime(), receiver.cancel)
+	receiver.stopRuntimeWatch = context.AfterFunc(candidate.Lifetime(), func() {
+		receiver.recordSenderStop(candidate)
+		receiver.cancel()
+	})
 	recovery.connectedLocked(receiver.waveID)
 	receiver.runtime = candidate
 	receiver.prepared = prepared
@@ -590,10 +604,13 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 	defer recovery.mu.Unlock()
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
-	receiver.remaining--
-	if receiver.runtime != nil {
+	select {
+	case <-receiver.ready:
+		// A winner or an authenticated sender stop already resolved the race.
 		return
+	default:
 	}
+	receiver.remaining--
 	var failure *ReceiverJoinFailure
 	if !errors.As(receiver.failure, &failure) {
 		failure = &ReceiverJoinFailure{}

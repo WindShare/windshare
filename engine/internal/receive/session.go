@@ -308,7 +308,7 @@ func (s *Session) monitorGenerations(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		peerStop, relayStop := s.shareStopErrorsFor(current)
+		peerStop, relayStop := current.shareStopErrors()
 		if peerStop != nil || relayStop != nil {
 			return errors.Join(peerStop, relayStop)
 		}
@@ -615,22 +615,27 @@ func (s *Session) shareStopErrors() (peerStop, relayStop error) {
 	s.mu.Lock()
 	active := s.activeSession
 	s.mu.Unlock()
-	return s.shareStopErrorsFor(active)
+	return active.shareStopErrors()
 }
 
-func (s *Session) shareStopErrorsFor(active *getReceiverSession) (peerStop, relayStop error) {
+func (active *getReceiverSession) shareStopErrors() (peerStop, relayStop error) {
 	if active == nil {
 		return nil, nil
 	}
-	if active.runtime != nil {
-		if err := active.runtime.Err(); session.PeerStopped(err) {
-			peerStop = err
+	if err := active.runtime.Err(); session.PeerStopped(err) {
+		return err, nil
+	}
+	if active.relays != nil {
+		// A sibling may have authenticated the stop on its own transcript
+		// while the published runtime only observed local cancellation.
+		if stop := active.relays.SenderStop(); stop != nil {
+			return stop, nil
+		}
+		if active.relays.AllRelaysStopped() {
+			return nil, relayset.ErrReceiverShareStopped
 		}
 	}
-	if active.relays != nil && active.relays.AllRelaysStopped() {
-		relayStop = relayset.ErrReceiverShareStopped
-	}
-	return peerStop, relayStop
+	return nil, nil
 }
 
 func (s *Session) classifySessionOutcome(ctxErr, err error, stop ShareStopSource, closeErr error) (task.Outcome, task.FailureClass) {
