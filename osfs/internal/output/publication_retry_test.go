@@ -12,37 +12,18 @@ import (
 
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
-	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
-const retrySeed = 0x51
-const retryLeaf = "retry.bin"
-
-type displacedDownload struct {
-	root, part, final string
-	auth              *Authority
-	session           *Session
-	file              transfer.MaterializationFile
-}
-
-func displaceDownload(t *testing.T) *displacedDownload {
+func displaceDownload(t *testing.T, retrySize uint64) *stagedDownload {
 	t.Helper()
 	ctx := t.Context()
-	root := t.TempDir()
-	auth, s, intent, dir := openTestResultRootSession(t, root, retrySeed)
-	file := testMaterializationFile(t, s, intent, retrySeed+2, retryLeaf, 1, dir)
-	d := &displacedDownload{
-		root: root, auth: auth, session: s, file: file,
-		part:  filepath.Join(s.op.opDir.Path(), partFileName(file.Descriptor().FileID(), file.Target().Locator().Digest())),
-		final: filepath.Join(s.op.resultDir.Path(), retryLeaf),
-	}
-	t.Cleanup(func() { d.session.PauseTree(ctx); d.auth.Close() })
+	d := newStagedDownload(t, 1)
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(d.part, filepath.Join(root, "displaced.bin")); err != nil {
+	if err := os.Rename(d.part, filepath.Join(d.root, "displaced.bin")); err != nil {
 		t.Fatal(err)
 	}
 	settled, err := tx.Commit(ctx)
@@ -52,63 +33,14 @@ func displaceDownload(t *testing.T) *displacedDownload {
 	if _, reason, ok := settled.ItemBlock(); !ok || reason != transfer.ItemBlockOwnedObjectUnknown {
 		t.Fatalf("displacement = %v, %v", settled.Kind(), reason)
 	}
-	d.reopen(t, 1)
+	d.reopen(t, retrySize)
 	return d
 }
 
-func (d *displacedDownload) reopen(t *testing.T, size uint64) {
-	t.Helper()
-	ctx := t.Context()
-	if _, err := d.session.PauseTree(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.auth.Close(); err != nil {
-		t.Fatal(err)
-	}
-	auth, err := New(Config{RootPath: d.root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	d.auth = auth
-	if err = auth.PrepareDestination(ctx); err != nil {
-		t.Fatal(err)
-	}
-	lookup, err := auth.SelectOperation(ctx, testSelectionSpec(t, retrySeed), receivecontract.AutomaticOperation())
-	if err != nil || lookup.Kind() != LookupReopened {
-		t.Fatalf("reopen = %v, %v", lookup.Kind(), err)
-	}
-	intent, _ := lookup.Operation().ReceiveIntent()
-	session, err := auth.OpenOperation(ctx, lookup.Operation())
-	if err != nil {
-		t.Fatal(err)
-	}
-	d.session = session.(*Session)
-	dir := testAdmitRoot(t, session, intent, retrySeed+1)
-	d.file = testMaterializationFile(t, session, intent, retrySeed+2, retryLeaf, size, dir)
-}
-
-func (d *displacedDownload) begin(t *testing.T, wantBytes uint64) transfer.FileTransaction {
-	t.Helper()
-	start, err := d.session.BeginFile(t.Context(), d.file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tx, verified, ok := start.Transaction()
-	if !ok {
-		settled, _ := start.ImmediateSettlement()
-		_, reason, _ := settled.ItemBlock()
-		t.Fatalf("expected transaction, got %v, %s", settled.Kind(), reason.DiagnosticName())
-	}
-	if got := rangeTotalBytes(verified.Ranges().Ranges()); got != wantBytes {
-		t.Fatalf("resumed %d bytes, want %d", got, wantBytes)
-	}
-	d.part = filepath.Join(d.session.op.opDir.Path(), tx.(*fileTransaction).stage.Name())
-	return tx
-}
-
 func TestPublicationRetryBeforeFirstWrite(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	d := displaceDownload(t)
+	d := displaceDownload(t, 1)
 	tx := d.begin(t, 0)
 	if _, err := tx.Pause(ctx); err != nil {
 		t.Fatal(err)
@@ -146,8 +78,9 @@ func TestPublicationRetryBeforeFirstWrite(t *testing.T) {
 }
 
 func TestPublicationRetryProtectsUnknownEntries(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	d := displaceDownload(t)
+	d := displaceDownload(t, 1)
 	guarded := d.part
 	tx := d.begin(t, 0)
 	if _, err := tx.Checkpoint(ctx); err != nil {
@@ -186,14 +119,15 @@ func TestPublicationRetryProtectsUnknownEntries(t *testing.T) {
 }
 
 func TestPublicationRetryFileIDChange(t *testing.T) {
-	replacement := func(t *testing.T, d *displacedDownload) transfer.MaterializationFile {
+	t.Parallel()
+	replacement := func(t *testing.T, d *stagedDownload) transfer.MaterializationFile {
 		t.Helper()
 		return testMaterializationFile(t, d.session, d.session.intent, retrySeed+3, retryLeaf, 2, d.file.ParentMaterialization().Admission())
 	}
 
 	t.Run("old slot occupied", func(t *testing.T) {
 		ctx := t.Context()
-		d := displaceDownload(t)
+		d := displaceDownload(t, 1)
 		guarded := d.part
 		// An interruption before the first write leaves a pending guard with no block reason.
 		if _, err := d.begin(t, 0).Pause(ctx); err != nil {
@@ -229,7 +163,7 @@ func TestPublicationRetryFileIDChange(t *testing.T) {
 	})
 
 	t.Run("new slot occupied", func(t *testing.T) {
-		d := displaceDownload(t)
+		d := displaceDownload(t, 1)
 		file := replacement(t, d)
 		target := file.Target()
 		name := partFileName(target.FileID(), target.Locator().Digest())
@@ -253,7 +187,7 @@ func TestPublicationRetryFileIDChange(t *testing.T) {
 	})
 
 	t.Run("occupied destination after ambiguous publication", func(t *testing.T) {
-		d := displaceDownload(t)
+		d := displaceDownload(t, 1)
 		guard, ok := d.session.op.journal.lookupGuard(d.file.MaterializationRelativePath().String())
 		if !ok {
 			t.Fatal("missing displaced stage guard")
@@ -284,8 +218,9 @@ func TestPublicationRetryFileIDChange(t *testing.T) {
 }
 
 func TestPublicationRetryExclusiveFirstWrite(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	d := displaceDownload(t)
+	d := displaceDownload(t, 1)
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, nil); err != nil {
 		t.Fatal(err)
@@ -314,7 +249,8 @@ func TestPublicationRetryExclusiveFirstWrite(t *testing.T) {
 }
 
 func TestPublicationRetryFailedFirstWrite(t *testing.T) {
-	d := displaceDownload(t)
+	t.Parallel()
+	d := displaceDownload(t, 1)
 	tx := d.begin(t, 0).(*fileTransaction)
 	// A negative offset fails deterministically after the exclusive create,
 	// without requiring a full disk or platform-specific error injection.
@@ -326,10 +262,11 @@ func TestPublicationRetryFailedFirstWrite(t *testing.T) {
 }
 
 func TestPublicationRetryDisplacedBeforeRetirement(t *testing.T) {
+	t.Parallel()
 	for _, entry := range []string{"missing", "file", "directory", "symlink"} {
 		t.Run(entry, func(t *testing.T) {
 			ctx := t.Context()
-			d := displaceDownload(t)
+			d := displaceDownload(t, 1)
 			tx := d.begin(t, 0)
 			if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
 				t.Fatal(err)
@@ -386,8 +323,8 @@ func TestPublicationRetryDisplacedBeforeRetirement(t *testing.T) {
 }
 
 func TestPublicationRetryEmptyFile(t *testing.T) {
-	d := displaceDownload(t)
-	d.reopen(t, 0)
+	t.Parallel()
+	d := displaceDownload(t, 0)
 	tx := d.begin(t, 0)
 	if settled, err := tx.Commit(t.Context()); err != nil || settled.Kind() != transfer.FilePublished {
 		t.Fatalf("empty commit = %v, %v", settled.Kind(), err)
@@ -398,6 +335,7 @@ func TestPublicationRetryEmptyFile(t *testing.T) {
 }
 
 func TestPublicationRetryCheckpointsOnlyFirstWrite(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		size uint64
@@ -407,8 +345,7 @@ func TestPublicationRetryCheckpointsOnlyFirstWrite(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			d := displaceDownload(t)
-			d.reopen(t, tc.size)
+			d := displaceDownload(t, tc.size)
 			tx := d.begin(t, 0).(*fileTransaction)
 			if err := tx.WriteRange(ctx, 1, []byte{2}); err != nil {
 				t.Fatal(err)
@@ -436,6 +373,7 @@ func TestPublicationRetryCheckpointsOnlyFirstWrite(t *testing.T) {
 }
 
 func TestPublicationRetryAfterPublishFailure(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		data string
@@ -446,8 +384,7 @@ func TestPublicationRetryAfterPublishFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			size := uint64(len(tc.data))
-			d := displaceDownload(t)
-			d.reopen(t, size)
+			d := displaceDownload(t, size)
 			tx := d.begin(t, 0).(*fileTransaction)
 			if size != 0 {
 				if err := tx.WriteRange(ctx, 0, []byte(tc.data)); err != nil {
@@ -482,6 +419,7 @@ func attemptFirstRetryRecord(t *testing.T, tx transfer.FileTransaction) error {
 }
 
 func TestPublicationRetryAfterJournalSyncFailure(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		size       uint64
@@ -493,8 +431,7 @@ func TestPublicationRetryAfterJournalSyncFailure(t *testing.T) {
 		{"empty publish lost", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d := displaceDownload(t)
-			d.reopen(t, tc.size)
+			d := displaceDownload(t, tc.size)
 			tx := d.begin(t, 0)
 			j := d.session.op.journal
 			prefix := j.offset
@@ -546,6 +483,7 @@ func TestPublicationRetryAfterJournalSyncFailure(t *testing.T) {
 }
 
 func TestPublicationRetryAfterFailedJournalRollback(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		size       uint64
@@ -561,8 +499,7 @@ func TestPublicationRetryAfterFailedJournalRollback(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			d := displaceDownload(t)
-			d.reopen(t, tc.size)
+			d := displaceDownload(t, tc.size)
 			tx := d.begin(t, 0)
 			j := d.session.op.journal
 			broken := failJournalRollback(t, j, tc.complete)
@@ -605,9 +542,9 @@ func TestPublicationRetryAfterFailedJournalRollback(t *testing.T) {
 }
 
 func TestPublicationRetryNoSpaceWithBlockedCleanup(t *testing.T) {
+	t.Parallel()
 	for _, size := range []uint64{0, 1} {
-		d := displaceDownload(t)
-		d.reopen(t, size)
+		d := displaceDownload(t, size)
 		tx := d.begin(t, 0)
 		j := d.session.op.journal
 		var release func()
@@ -634,6 +571,7 @@ func TestPublicationRetryNoSpaceWithBlockedCleanup(t *testing.T) {
 }
 
 func TestPublicationRetryFirstRecordFailure(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		size    uint64
@@ -646,8 +584,7 @@ func TestPublicationRetryFirstRecordFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			d := displaceDownload(t)
-			d.reopen(t, tc.size)
+			d := displaceDownload(t, tc.size)
 			tx := d.begin(t, 0)
 			injected := errors.New("retry journal unavailable")
 			d.session.op.journal.appendHook = func(string) error {
@@ -684,8 +621,8 @@ func TestPublicationRetryFirstRecordFailure(t *testing.T) {
 }
 
 func TestPublicationRetryEmptyPreparationFailure(t *testing.T) {
-	d := displaceDownload(t)
-	d.reopen(t, 0)
+	t.Parallel()
+	d := displaceDownload(t, 0)
 	tx := d.begin(t, 0)
 	injected := errors.New("cannot identify writer")
 	d.auth.identifyFile = func(*os.File) (containerfs.NativeObjectID, error) { return "", injected }
@@ -699,7 +636,8 @@ func TestPublicationRetryEmptyPreparationFailure(t *testing.T) {
 }
 
 func TestPublicationRetryJournalFailure(t *testing.T) {
-	d := displaceDownload(t)
+	t.Parallel()
+	d := displaceDownload(t, 1)
 	injected := errors.New("journal unavailable")
 	d.session.op.journal.appendHook = func(string) error { return injected }
 	_, err := d.session.BeginFile(t.Context(), d.file)

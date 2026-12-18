@@ -16,10 +16,10 @@ import (
 
 const recoveryFileSize = 2
 
-func prepareRecoveryCheckpoint(t *testing.T, kind string) *displacedDownload {
+func prepareRecoveryCheckpoint(t *testing.T, kind string) *stagedDownload {
 	t.Helper()
 	ctx := t.Context()
-	d := newPublicationIdentityDownload(t, recoveryFileSize, nil, diagnostics.Sink{})
+	d := newStagedDownload(t, recoveryFileSize)
 	tx := d.begin(t, 0).(*fileTransaction)
 	if err := tx.WriteRange(ctx, 0, []byte("a")); err != nil {
 		t.Fatal(err)
@@ -44,13 +44,13 @@ func prepareRecoveryCheckpoint(t *testing.T, kind string) *displacedDownload {
 	return d
 }
 
-func changedRecoverySource(t *testing.T, d *displacedDownload) transfer.MaterializationFile {
+func changedRecoverySource(t *testing.T, d *stagedDownload) transfer.MaterializationFile {
 	t.Helper()
 	return testMaterializationFileWithIDs(t, d.session, d.session.intent, d.file.Descriptor().FileID(),
 		testID16[content.FileRevision](retrySeed+4), retryLeaf, recoveryFileSize+1, d.file.ParentMaterialization().Admission())
 }
 
-func blockChangedSource(t *testing.T, d *displacedDownload) {
+func blockChangedSource(t *testing.T, d *stagedDownload) {
 	t.Helper()
 	start, err := d.session.BeginFile(t.Context(), changedRecoverySource(t, d))
 	settlement, _ := start.ImmediateSettlement()
@@ -59,14 +59,9 @@ func blockChangedSource(t *testing.T, d *displacedDownload) {
 	}
 }
 
-func assertSavedRecoveryItem(t *testing.T, d *displacedDownload, want RecoveryItemState, bytes uint64) RecoverySummary {
+func assertSavedRecoveryItem(t *testing.T, d *stagedDownload, want RecoveryItemState, bytes uint64) RecoverySummary {
 	t.Helper()
-	if _, err := d.session.PauseTree(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.auth.Close(); err != nil {
-		t.Fatal(err)
-	}
+	d.pauseAndClose(t)
 	inv, err := ListOperations(t.Context(), d.root)
 	if err != nil || len(inv.Summaries()) != 1 {
 		t.Fatalf("inventory = %+v, %v", inv, err)
@@ -97,6 +92,7 @@ func TestRecoverySeparatesUnverifiedProgressPerFile(t *testing.T) {
 }
 
 func TestMissingStageDoesNotOfferOldProgress(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"partial", "publishing"} {
 		t.Run(kind, func(t *testing.T) {
 			d := prepareRecoveryCheckpoint(t, kind)
@@ -117,6 +113,7 @@ func TestMissingStageDoesNotOfferOldProgress(t *testing.T) {
 }
 
 func TestMissingPublishingStageRecovery(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		lookup    bool
@@ -171,6 +168,7 @@ func TestMissingPublishingStageRecovery(t *testing.T) {
 	}
 }
 func TestRecoveryJournalRetriesRejectedRevisionUpdates(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		kind  string
 		bytes uint64
@@ -197,6 +195,7 @@ func TestRecoveryJournalRetriesRejectedRevisionUpdates(t *testing.T) {
 }
 
 func TestRecoveryJournalKeepsVerifiedProgressOnAnnotationFailure(t *testing.T) {
+	t.Parallel()
 	d := prepareRecoveryCheckpoint(t, "partial")
 	stream, err := diagnostics.NewStream(32, nil)
 	if err != nil {
@@ -239,6 +238,7 @@ func TestRecoveryJournalKeepsVerifiedProgressOnAnnotationFailure(t *testing.T) {
 }
 
 func TestRecoveryJournalFlushesAppliedUpdateWithoutAppendingTwice(t *testing.T) {
+	t.Parallel()
 	d := prepareRecoveryCheckpoint(t, "partial")
 	j := d.session.op.journal
 	writes, syncs := 0, 0
@@ -261,6 +261,7 @@ func TestRecoveryJournalFlushesAppliedUpdateWithoutAppendingTwice(t *testing.T) 
 }
 
 func TestRecoveryJournalUnavailableStopsAdmission(t *testing.T) {
+	t.Parallel()
 	d := prepareRecoveryCheckpoint(t, "publishing")
 	blockChangedSource(t, d)
 	d.reopen(t, recoveryFileSize)
@@ -277,6 +278,7 @@ func TestRecoveryJournalUnavailableStopsAdmission(t *testing.T) {
 }
 
 func TestRecoveryJournalFailedRollbackPausesImmediately(t *testing.T) {
+	t.Parallel()
 	d := prepareRecoveryCheckpoint(t, "partial")
 	j := d.session.op.journal
 	broken := &faultyJournalFile{
@@ -295,6 +297,7 @@ func TestRecoveryJournalFailedRollbackPausesImmediately(t *testing.T) {
 }
 
 func TestRecoveryJournalRequiresRetirementBeforeReplacingFileID(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"partial", "publishing"} {
 		t.Run(kind, func(t *testing.T) {
 			d := prepareRecoveryCheckpoint(t, kind)

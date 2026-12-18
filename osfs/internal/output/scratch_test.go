@@ -48,6 +48,7 @@ func requireRetiredSelection(t *testing.T, root string, intent transfer.ReceiveI
 }
 
 func TestScratchRetirementPreservesUnknownObjects(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"complete", "discard", "offline"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, root := t.Context(), t.TempDir()
@@ -185,7 +186,7 @@ func replacementBlockReason(p partialEntry) transfer.ItemBlockReason {
 	return transfer.ItemBlockCheckpointInvalid
 }
 
-func requireReplacementDiscard(t *testing.T, d *displacedDownload, p partialEntry, err error) {
+func requireReplacementDiscard(t *testing.T, d *stagedDownload, p partialEntry, err error) {
 	t.Helper()
 	journal := filepath.Join(filepath.Dir(d.part), journalFileName)
 	if p.StageIdentity.Valid() {
@@ -202,33 +203,20 @@ func requireReplacementDiscard(t *testing.T, d *displacedDownload, p partialEntr
 }
 
 func TestReplacedCheckpointSurvivesRestartAndCleanup(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"resume", "discard", "same bytes"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
-			d := newPublicationIdentityDownload(t, 2, nil, diagnostics.Sink{})
-			tx := d.begin(t, 0)
-			if err := tx.WriteRange(ctx, 0, []byte("x")); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.Pause(ctx); err != nil {
-				t.Fatal(err)
-			}
-			p, _ := d.session.op.journal.lookupPartial(d.file.MaterializationRelativePath().String())
-			if mode == "same bytes" && p.StageIdentity == "" {
-				t.Skip("volume has no persistent identity")
-			}
-			slot := d.part
-			if err := os.Rename(slot, filepath.Join(d.root, "moved")); err != nil {
-				t.Fatal(err)
-			}
+			d := newStagedDownload(t, 2)
 			foreign := "y"
 			if mode == "same bytes" {
 				foreign = "x"
 			}
-			if err := os.WriteFile(slot, []byte(foreign), privateFileMode); err != nil {
-				t.Fatal(err)
+			p := d.replacePausedStage(t, "x", foreign)
+			if mode == "same bytes" && p.StageIdentity == "" {
+				t.Skip("volume has no persistent identity")
 			}
-			d.reopen(t, 2)
+			slot := d.part
 			if mode != "discard" {
 				requireStageConflict(t, d, replacementBlockReason(p))
 				assertSavedRecoveryItem(t, d, RecoveryItemBlocked, 0)
@@ -259,6 +247,7 @@ func TestReplacedCheckpointSurvivesRestartAndCleanup(t *testing.T) {
 }
 
 func TestCompactionRejectsJournalReplacement(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"unknown", "copied journal"} {
 		t.Run(kind, func(t *testing.T) {
 			root := t.TempDir()
@@ -295,6 +284,7 @@ func TestCompactionRejectsJournalReplacement(t *testing.T) {
 }
 
 func TestDiscardRetainsUnknownControlFiles(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	auth, op, intent := openActiveSingleFileOp(t, root, 0x63)
 	dir := op.opDir.Path()

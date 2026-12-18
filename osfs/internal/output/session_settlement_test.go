@@ -15,7 +15,7 @@ import (
 )
 
 func openSettlementTestSession(
-	t *testing.T,
+	t testing.TB,
 	root string,
 	seed byte,
 	sink diagnostics.Sink,

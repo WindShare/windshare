@@ -329,6 +329,7 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 }
 
 func TestWindowsCleanupRetryAfterPublicationStillReportsUnclaimedWriter(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	d := interruptSmallWriter(t)
 	old := d.part

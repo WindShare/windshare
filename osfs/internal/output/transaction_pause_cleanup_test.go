@@ -77,6 +77,7 @@ func simulatedNoSpaceError() error {
 }
 
 func TestPausePreservesExternalStageGrowth(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name             string
 		tree, checkpoint bool
@@ -138,6 +139,7 @@ func TestPausePreservesExternalStageGrowth(t *testing.T) {
 }
 
 func TestPauseRetainsStageWhenFailedAppendIsUnreadable(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	root := t.TempDir()
 	const seed, name, size = 0x25, "file.bin", 1024
@@ -167,6 +169,7 @@ func TestPauseRetainsStageWhenFailedAppendIsUnreadable(t *testing.T) {
 }
 
 func TestPauseUncheckpointedStageCleanup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const fileName = "payload.bin"
 	const totalSize uint64 = 1 << 20 // 1 MiB

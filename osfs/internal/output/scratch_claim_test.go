@@ -8,21 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/windshare/windshare/core/diagnostics"
 )
 
-func closeScratchForDiscard(t *testing.T, d *displacedDownload) {
-	t.Helper()
-	if _, err := d.session.PauseTree(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.auth.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func discardScratchAndCheck(t *testing.T, d *displacedDownload, paths ...string) {
+func discardScratchAndCheck(t *testing.T, d *stagedDownload, paths ...string) {
 	t.Helper()
 	ctx := t.Context()
 	result, err := DiscardOperation(ctx, d.root, d.session.intent.OperationID())
@@ -40,15 +28,15 @@ func discardScratchAndCheck(t *testing.T, d *displacedDownload, paths ...string)
 }
 
 func TestDiscardPrivateWriterAcrossInterruptions(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"volatile pause", "volatile crash", "crash", "resumed crash", "failed next checkpoint", "before first checkpoint", "torn close", "pause after crash"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			const size = 2 * SmallFileThreshold
-			identify := volatileFileIdentity
-			if mode != "volatile pause" && mode != "volatile crash" {
-				identify = nil
+			d := newStagedDownload(t, size)
+			if mode == "volatile pause" || mode == "volatile crash" {
+				d.auth.identifyFile = volatileFileIdentity
 			}
-			d := newPublicationIdentityDownload(t, size, identify, diagnostics.Sink{})
 			tx := d.begin(t, 0)
 			if err := tx.WriteRange(ctx, 0, []byte("data")); err != nil {
 				t.Fatal(err)
@@ -90,7 +78,7 @@ func TestDiscardPrivateWriterAcrossInterruptions(t *testing.T) {
 				d.reopen(t, size)
 				d.begin(t, 4)
 			}
-			closeScratchForDiscard(t, d)
+			d.pauseAndClose(t)
 			if mode == "torn close" {
 				journal := filepath.Join(filepath.Dir(d.part), journalFileName)
 				info, err := os.Stat(journal)
@@ -118,6 +106,7 @@ func TestDiscardPrivateWriterAcrossInterruptions(t *testing.T) {
 }
 
 func TestDiscardSupersededStageAfterCompaction(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"partial", "publishing"} {
 		t.Run(kind, func(t *testing.T) {
 			d := prepareRecoveryCheckpoint(t, kind)
@@ -140,7 +129,7 @@ func TestDiscardSupersededStageAfterCompaction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			closeScratchForDiscard(t, d)
+			d.pauseAndClose(t)
 			requirePresent(t, old)
 			inv, err := ListOperations(t.Context(), d.root)
 			if err != nil || len(inv.Summaries()) != 1 || inv.Summaries()[0].StagedBytes() != 1 {
@@ -152,7 +141,8 @@ func TestDiscardSupersededStageAfterCompaction(t *testing.T) {
 }
 
 func TestReadmissionDoesNotAuthorizeExternalGrowth(t *testing.T) {
-	d := newPublicationIdentityDownload(t, 16, nil, diagnostics.Sink{})
+	t.Parallel()
+	d := newStagedDownload(t, 16)
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(t.Context(), 0, []byte("a")); err != nil {
 		t.Fatal(err)
@@ -165,12 +155,12 @@ func TestReadmissionDoesNotAuthorizeExternalGrowth(t *testing.T) {
 	}
 	d.reopen(t, 16)
 	d.begin(t, 1)
-	closeScratchForDiscard(t, d)
+	d.pauseAndClose(t)
 	requireUnresolvedDiscard(t, d)
 	requireScratchContents(t, d.part, "additional")
 }
 
-func requireUnresolvedDiscard(t *testing.T, d *displacedDownload) {
+func requireUnresolvedDiscard(t *testing.T, d *stagedDownload) {
 	t.Helper()
 	r, err := DiscardOperation(t.Context(), d.root, d.session.intent.OperationID())
 	if !errors.Is(err, errUnclaimedStage) || r.State() != RecoveryOperationCleanupPending || r.NeedsAttentionReason() != AttentionUnclaimed {
@@ -179,10 +169,10 @@ func requireUnresolvedDiscard(t *testing.T, d *displacedDownload) {
 	requirePresent(t, filepath.Join(filepath.Dir(d.part), journalFileName))
 }
 
-func interruptSmallWriter(t *testing.T) *displacedDownload {
+func interruptSmallWriter(t *testing.T) *stagedDownload {
 	t.Helper()
 	ctx := t.Context()
-	d := newPublicationIdentityDownload(t, 4, nil, diagnostics.Sink{})
+	d := newStagedDownload(t, 4)
 	tx := d.begin(t, 0)
 	j := d.session.op.journal
 	before := j.offset
@@ -199,9 +189,10 @@ func interruptSmallWriter(t *testing.T) *displacedDownload {
 }
 
 func TestUnclaimedSmallWriterLeavesDiscardRetryable(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	d := interruptSmallWriter(t)
-	closeScratchForDiscard(t, d)
+	d.pauseAndClose(t)
 	requireUnresolvedDiscard(t, d)
 	requireScratchContents(t, d.part, "abc")
 	inv, err := ListOperations(ctx, d.root)
@@ -215,9 +206,11 @@ func TestUnclaimedSmallWriterLeavesDiscardRetryable(t *testing.T) {
 }
 
 func TestInitialClaimUsesAbsoluteOffsetsAndProtectsChangedSamples(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"unchanged", "changed"} {
 		t.Run(mode, func(t *testing.T) {
-			d := newPublicationIdentityDownload(t, SmallFileThreshold, volatileFileIdentity, diagnostics.Sink{})
+			d := newStagedDownload(t, SmallFileThreshold)
+			d.auth.identifyFile = volatileFileIdentity
 			tx := d.begin(t, 0)
 			const offset = 8192
 			if err := tx.WriteRange(t.Context(), offset, []byte("data")); err != nil {
@@ -226,7 +219,7 @@ func TestInitialClaimUsesAbsoluteOffsetsAndProtectsChangedSamples(t *testing.T) 
 			if err := tx.(*fileTransaction).stage.Close(); err != nil {
 				t.Fatal(err)
 			}
-			closeScratchForDiscard(t, d)
+			d.pauseAndClose(t)
 			if mode == "unchanged" {
 				discardScratchAndCheck(t, d, d.part)
 				return
@@ -246,10 +239,12 @@ func TestInitialClaimUsesAbsoluteOffsetsAndProtectsChangedSamples(t *testing.T) 
 }
 
 func TestBlockedUncheckpointedRemovalSurvivesClose(t *testing.T) {
+	t.Parallel()
 	for _, payload := range []string{"", "abc"} {
 		t.Run("bytes-"+payload, func(t *testing.T) {
 			ctx := t.Context()
-			d := newPublicationIdentityDownload(t, 4, volatileFileIdentity, diagnostics.Sink{})
+			d := newStagedDownload(t, 4)
+			d.auth.identifyFile = volatileFileIdentity
 			tx := d.begin(t, 0)
 			if err := tx.WriteRange(ctx, 0, []byte(payload)); err != nil {
 				t.Fatal(err)
@@ -268,7 +263,7 @@ func TestBlockedUncheckpointedRemovalSurvivesClose(t *testing.T) {
 			}
 			j.appendHook = nil
 			release()
-			closeScratchForDiscard(t, d)
+			d.pauseAndClose(t)
 			requireScratchContents(t, d.part, payload)
 			discardScratchAndCheck(t, d, d.part)
 		})

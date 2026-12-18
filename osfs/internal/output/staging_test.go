@@ -17,6 +17,7 @@ import (
 )
 
 func TestPauseProtectsReplacedSlotAcrossReadmission(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name              string
 		write, checkpoint bool
@@ -27,7 +28,7 @@ func TestPauseProtectsReplacedSlotAcrossReadmission(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			d := newPublicationIdentityDownload(t, 1, nil, diagnostics.Sink{})
+			d := newStagedDownload(t, 1)
 			tx := d.begin(t, 0)
 			if tc.write {
 				if err := tx.WriteRange(ctx, 0, []byte("x")); err != nil {
@@ -83,8 +84,9 @@ func TestPauseProtectsReplacedSlotAcrossReadmission(t *testing.T) {
 }
 
 func TestRetryKeepsGuardUntilFirstWrite(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	d := displaceDownload(t)
+	d := displaceDownload(t, 1)
 	guarded := d.part
 	tx := d.begin(t, 0)
 	if err := os.WriteFile(guarded, []byte("foreign"), privateFileMode); err != nil {
@@ -111,7 +113,8 @@ func TestRetryKeepsGuardUntilFirstWrite(t *testing.T) {
 }
 
 func TestUnjournaledStageIsNeverAdoptedOrUnlinkedOnFreshStart(t *testing.T) {
-	d := newPublicationIdentityDownload(t, 1, nil, diagnostics.Sink{})
+	t.Parallel()
+	d := newStagedDownload(t, 1)
 	stale := d.part
 	if err := os.WriteFile(stale, []byte("stale"), privateFileMode); err != nil {
 		t.Fatal(err)
@@ -130,6 +133,7 @@ func TestUnjournaledStageIsNeverAdoptedOrUnlinkedOnFreshStart(t *testing.T) {
 }
 
 func TestFailedJournalRollbackStopsSiblingPublication(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		cause error
@@ -140,7 +144,7 @@ func TestFailedJournalRollbackStopsSiblingPublication(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			d := displaceDownload(t)
+			d := displaceDownload(t, 1)
 			retry := d.begin(t, 0)
 			s := d.session
 			const name = "sibling.bin"

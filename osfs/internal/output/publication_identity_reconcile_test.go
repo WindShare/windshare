@@ -10,98 +10,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
-	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
-
-func newPublicationIdentityDownload(
-	t *testing.T,
-	size uint64,
-	identify func(*os.File) (containerfs.NativeObjectID, error),
-	sink diagnostics.Sink,
-) *displacedDownload {
-	t.Helper()
-	ctx := t.Context()
-	root := t.TempDir()
-	auth, err := New(Config{RootPath: root, CreateRoot: true, Diagnostics: sink})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if identify != nil {
-		auth.identifyFile = identify
-	}
-	if err := auth.PrepareDestination(ctx); err != nil {
-		t.Fatal(err)
-	}
-	lookup, err := auth.SelectOperation(ctx, testSelectionSpec(t, retrySeed), receivecontract.AutomaticOperation())
-	if err != nil || lookup.Kind() != LookupCreateReady {
-		t.Fatalf("select = (%v, %v)", lookup.Kind(), err)
-	}
-	art, err := receivecontract.NewResultRootDirectoryTree(receivecontract.NewSyntheticSelectionResultRoot())
-	if err != nil {
-		t.Fatal(err)
-	}
-	op, err := auth.CreateOperation(ctx, lookup, art)
-	if err != nil {
-		t.Fatal(err)
-	}
-	intent, _ := op.ReceiveIntent()
-	s, err := auth.OpenOperation(ctx, op)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := testAdmitRoot(t, s, intent, retrySeed+1)
-	f := testMaterializationFile(t, s, intent, retrySeed+2, retryLeaf, size, dir)
-	d := &displacedDownload{
-		root: root, auth: auth, session: s.(*Session), file: f,
-		part:  filepath.Join(op.opDir.Path(), partFileName(f.Descriptor().FileID(), f.Target().Locator().Digest())),
-		final: filepath.Join(op.resultDir.Path(), retryLeaf),
-	}
-	t.Cleanup(func() { d.session.PauseTree(t.Context()); d.auth.Close() })
-	return d
-}
-
-func reopenWithIdentity(
-	t *testing.T,
-	d *displacedDownload,
-	size uint64,
-	identify func(*os.File) (containerfs.NativeObjectID, error),
-	sink diagnostics.Sink,
-) {
-	t.Helper()
-	ctx := t.Context()
-	if _, err := d.session.PauseTree(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.auth.Close(); err != nil {
-		t.Fatal(err)
-	}
-	auth, err := New(Config{RootPath: d.root, Diagnostics: sink})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if identify != nil {
-		auth.identifyFile = identify
-	}
-	d.auth = auth
-	if err := auth.PrepareDestination(ctx); err != nil {
-		t.Fatal(err)
-	}
-	lookup, err := auth.SelectOperation(ctx, testSelectionSpec(t, retrySeed), receivecontract.AutomaticOperation())
-	if err != nil || lookup.Kind() != LookupReopened {
-		t.Fatalf("reopen = (%v, %v)", lookup.Kind(), err)
-	}
-	intent, _ := lookup.Operation().ReceiveIntent()
-	s, err := auth.OpenOperation(ctx, lookup.Operation())
-	if err != nil {
-		t.Fatal(err)
-	}
-	d.session = s.(*Session)
-	dir := testAdmitRoot(t, s, intent, retrySeed+1)
-	d.file = testMaterializationFile(t, s, intent, retrySeed+2, retryLeaf, size, dir)
-}
 
 func volatileFileIdentity(*os.File) (containerfs.NativeObjectID, error) { return "", nil }
 
@@ -154,10 +68,10 @@ func TestRecoveryDoesNotInferDeliveryForAnotherFile(t *testing.T) {
 	}
 }
 
-func publishWithoutReceipt(t *testing.T, data []byte) *displacedDownload {
+func publishWithoutReceipt(t *testing.T, data []byte) *stagedDownload {
 	t.Helper()
 	ctx := t.Context()
-	d := newPublicationIdentityDownload(t, uint64(len(data)), nil, diagnostics.Sink{})
+	d := newStagedDownload(t, uint64(len(data)))
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, data); err != nil {
 		t.Fatal(err)
@@ -228,13 +142,15 @@ func TestInferredDeliveryRetriesTransientOpenOnce(t *testing.T) {
 }
 
 func TestCheckpointIdentityReadFailureIsRetryable(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	injected := errors.New("identity lookup failed")
 	unreadable := func(*os.File) (nativeObjectID, error) { return "", injected }
 	stable := func(*os.File) (nativeObjectID, error) {
 		return containerfs.FormatNativeObjectID("original"), nil
 	}
-	d := newPublicationIdentityDownload(t, 2, unreadable, diagnostics.Sink{})
+	d := newStagedDownload(t, 2)
+	d.auth.identifyFile = unreadable
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, []byte("a")); err != nil {
 		t.Fatal(err)
@@ -246,7 +162,7 @@ func TestCheckpointIdentityReadFailureIsRetryable(t *testing.T) {
 	if _, err := tx.Checkpoint(ctx); err != nil {
 		t.Fatal(err)
 	}
-	reopenWithIdentity(t, d, 2, unreadable, diagnostics.Sink{})
+	d.reopenWithIdentity(t, 2, unreadable, diagnostics.Sink{})
 	if _, err := d.session.BeginFile(ctx, d.file); !errors.Is(err, injected) {
 		t.Fatalf("resume error = %v", err)
 	}
@@ -256,18 +172,20 @@ func TestCheckpointIdentityReadFailureIsRetryable(t *testing.T) {
 }
 
 func TestVolatileRetirementAllowsNewAttempt(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	d := newPublicationIdentityDownload(t, 2, volatileFileIdentity, diagnostics.Sink{})
+	d := newStagedDownload(t, 2)
+	d.auth.identifyFile = volatileFileIdentity
 	if err := d.begin(t, 0).WriteRange(ctx, 0, []byte("a")); err != nil {
 		t.Fatal(err)
 	}
-	reopenWithIdentity(t, d, 2, volatileFileIdentity, diagnostics.Sink{})
+	d.reopenWithIdentity(t, 2, volatileFileIdentity, diagnostics.Sink{})
 	tx := d.begin(t, 1)
 	if settled, err := tx.Retire(ctx); err != nil || settled.Kind() != transfer.FileFailed {
 		t.Fatalf("source invalidation = %v, %v", settled.Kind(), err)
 	}
 	requireDiscarded(t, d.part)
-	reopenWithIdentity(t, d, 2, volatileFileIdentity, diagnostics.Sink{})
+	d.reopenWithIdentity(t, 2, volatileFileIdentity, diagnostics.Sink{})
 	d.begin(t, 0)
 }
 
@@ -276,7 +194,7 @@ func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
 	const size = 32 << 10
 	d := publishWithoutReceipt(t, makePatternPayload(size, retrySeed))
 	injected := errors.New("transient identity query failure")
-	reopenWithIdentity(t, d, size, func(*os.File) (containerfs.NativeObjectID, error) {
+	d.reopenWithIdentity(t, size, func(*os.File) (containerfs.NativeObjectID, error) {
 		return "", injected
 	}, diagnostics.Sink{})
 	if _, found, err := d.session.LookupDelivery(ctx, d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String()); found || !errors.Is(err, injected) {
@@ -288,9 +206,11 @@ func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
 }
 
 func TestVolatileVolumeRefusesInferredDeliveryWithoutRereading(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	const size = 32 << 10
-	d := newPublicationIdentityDownload(t, size, volatileFileIdentity, diagnostics.Sink{})
+	d := newStagedDownload(t, size)
+	d.auth.identifyFile = volatileFileIdentity
 	data := makePatternPayload(size, retrySeed)
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, data); err != nil {
@@ -320,7 +240,7 @@ func TestVolatileVolumeRefusesInferredDeliveryWithoutRereading(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reopenWithIdentity(t, d, size, volatileFileIdentity, stream.Sink())
+	d.reopenWithIdentity(t, size, volatileFileIdentity, stream.Sink())
 	if _, found, err := d.session.LookupDelivery(ctx, d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String()); err != nil || found {
 		t.Fatalf("LookupDelivery on volatile volume = (found=%t, err=%v), want false/nil", found, err)
 	}
@@ -352,11 +272,13 @@ checked:
 }
 
 func TestVolatilePartialResumeToleratesIdenticalRestoredContent(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	const size = 32 << 10
 	const half = size / 2
 	data := makePatternPayload(size, retrySeed)
-	d := newPublicationIdentityDownload(t, size, volatileFileIdentity, diagnostics.Sink{})
+	d := newStagedDownload(t, size)
+	d.auth.identifyFile = volatileFileIdentity
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, data[:half]); err != nil {
 		t.Fatal(err)
@@ -379,7 +301,7 @@ func TestVolatilePartialResumeToleratesIdenticalRestoredContent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopenWithIdentity(t, d, size, volatileFileIdentity, diagnostics.Sink{})
+	d.reopenWithIdentity(t, size, volatileFileIdentity, diagnostics.Sink{})
 	tx = d.begin(t, half)
 	if err := tx.WriteRange(ctx, half, data[half:]); err != nil {
 		t.Fatal(err)
@@ -393,6 +315,7 @@ func TestVolatilePartialResumeToleratesIdenticalRestoredContent(t *testing.T) {
 }
 
 func TestEmptyCheckpointRestartsUnlessIdentityConflicts(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"original", "volatile", "replacement"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
@@ -400,11 +323,12 @@ func TestEmptyCheckpointRestartsUnlessIdentityConflicts(t *testing.T) {
 			if mode != "volatile" {
 				identify = nil
 			}
-			d := newPublicationIdentityDownload(t, 2, identify, diagnostics.Sink{})
+			d := newStagedDownload(t, 2)
+			d.auth.identifyFile = identify
 			if err := d.begin(t, 0).WriteRange(ctx, 0, []byte("a")); err != nil {
 				t.Fatal(err)
 			}
-			reopenWithIdentity(t, d, 2, identify, diagnostics.Sink{})
+			d.reopenWithIdentity(t, 2, identify, diagnostics.Sink{})
 			p, _ := d.session.op.journal.lookupPartial(d.file.MaterializationRelativePath().String())
 			old := d.part
 			if mode == "replacement" {
@@ -420,7 +344,7 @@ func TestEmptyCheckpointRestartsUnlessIdentityConflicts(t *testing.T) {
 			}
 			if mode == "replacement" {
 				requireStageConflict(t, d, transfer.ItemBlockOwnedObjectUnknown)
-				closeScratchForDiscard(t, d)
+				d.pauseAndClose(t)
 				_, err := DiscardOperation(ctx, d.root, d.session.intent.OperationID())
 				requireReplacementDiscard(t, d, p, err)
 				requireScratchContents(t, old, "")
@@ -453,11 +377,13 @@ func TestEmptyCheckpointRestartsUnlessIdentityConflicts(t *testing.T) {
 }
 
 func TestVolatileVolumeRedownloadsAfterCorruptStageIsMoved(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	const size = 32 << 10
 	const half = size / 2
 	data := makePatternPayload(size, retrySeed)
-	d := newPublicationIdentityDownload(t, size, volatileFileIdentity, diagnostics.Sink{})
+	d := newStagedDownload(t, size)
+	d.auth.identifyFile = volatileFileIdentity
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, data[:half]); err != nil {
 		t.Fatal(err)
@@ -471,7 +397,7 @@ func TestVolatileVolumeRedownloadsAfterCorruptStageIsMoved(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopenWithIdentity(t, d, size, volatileFileIdentity, diagnostics.Sink{})
+	d.reopenWithIdentity(t, size, volatileFileIdentity, diagnostics.Sink{})
 	requireStageConflict(t, d, transfer.ItemBlockCheckpointInvalid)
 	saved := moveConflictingStage(t, d)
 	tx = d.begin(t, 0)
@@ -506,18 +432,18 @@ func TestJournalValidatesPublicationIdentity(t *testing.T) {
 		}
 	}
 
-	d := newPublicationIdentityDownload(t, 4, nil, diagnostics.Sink{})
-	ctx := t.Context()
-	tx := d.begin(t, 0)
-	if err := tx.WriteRange(ctx, 0, []byte("test")); err != nil {
+	p := partialEntry{
+		FileID: testID16[catalog.FileID](retrySeed), Revision: testID16[content.FileRevision](retrySeed + 1),
+		Path: retryLeaf, PartName: "retry.part", ExactSize: 4, CheckpointGen: 1,
+		Ranges: []content.Range{{End: 4}}, Fingerprint: [stageFingerprintBytes]byte{1},
+	}
+	// Start from a replayable record, so an unrelated validation error
+	// cannot make a malformed identity look correctly rejected.
+	valid := newJournalState()
+	if err := valid.apply(partialToRecord(p)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Checkpoint(ctx); err != nil {
-		t.Fatal(err)
-	}
-	path := d.file.MaterializationRelativePath().String()
-	p, ok := d.session.op.journal.lookupPartial(path)
-	if !ok {
+	if _, ok := valid.partials[p.Path]; !ok {
 		t.Fatal("missing partial")
 	}
 
@@ -533,13 +459,15 @@ func TestJournalValidatesPublicationIdentity(t *testing.T) {
 	// but must reject malformed non-empty values.
 	pubRec := partialToRecord(p)
 	pubRec.Kind = "publishing"
+	if err := state.apply(pubRec); !errors.Is(err, errJournalCorrupt) {
+		t.Fatalf("publishing with partial ranges = %v, want errJournalCorrupt", err)
+	}
+	pubRec.Ranges = nil
 	pubRec.StageIdentity = containerfs.FormatNativeObjectID("unexpected")
 	if err := state.apply(pubRec); !errors.Is(err, errJournalCorrupt) {
 		t.Fatalf("publishing with stage_id = %v, want errJournalCorrupt", err)
 	}
 	pubRec.StageIdentity = ""
-	pubRec.Ranges = nil
-	pubRec.PublicationIdentity = ""
 	state = newJournalState()
 	if err := state.apply(pubRec); err != nil {
 		t.Fatalf("publishing with empty pub_id failed: %v", err)
@@ -557,10 +485,12 @@ func TestJournalValidatesPublicationIdentity(t *testing.T) {
 }
 
 func TestVolatileVolumePendingPublishBeforeRenameResumes(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	const size = 32 << 10
 	data := makePatternPayload(size, retrySeed)
-	d := newPublicationIdentityDownload(t, size, volatileFileIdentity, diagnostics.Sink{})
+	d := newStagedDownload(t, size)
+	d.auth.identifyFile = volatileFileIdentity
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, data); err != nil {
 		t.Fatal(err)
@@ -590,7 +520,7 @@ func TestVolatileVolumePendingPublishBeforeRenameResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopenWithIdentity(t, d, size, volatileFileIdentity, diagnostics.Sink{})
+	d.reopenWithIdentity(t, size, volatileFileIdentity, diagnostics.Sink{})
 	tx = d.begin(t, size)
 	if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
 		t.Fatalf("commit resumed pending publish on volatile volume = (%v, %v)", settled.Kind(), err)

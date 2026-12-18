@@ -175,7 +175,7 @@ func TestStageRangeSampleWindowsNeverReadUnwrittenHoles(t *testing.T) {
 	}
 }
 
-func requireStageConflict(t *testing.T, d *displacedDownload, reason transfer.ItemBlockReason) {
+func requireStageConflict(t *testing.T, d *stagedDownload, reason transfer.ItemBlockReason) {
 	t.Helper()
 	start, err := d.session.BeginFile(t.Context(), d.file)
 	settled, _ := start.ImmediateSettlement()
@@ -187,17 +187,18 @@ func requireStageConflict(t *testing.T, d *displacedDownload, reason transfer.It
 
 // Moving the disputed entry models the user resolving the conflict without
 // authorizing WindShare to overwrite it or requiring a new download task.
-func moveConflictingStage(t *testing.T, d *displacedDownload) string {
+func moveConflictingStage(t *testing.T, d *stagedDownload) string {
 	t.Helper()
 	saved := filepath.Join(d.root, "disputed")
 	if err := os.Rename(d.part, saved); err != nil {
 		t.Fatal(err)
 	}
-	reopenWithIdentity(t, d, d.file.Descriptor().ExactSize(), d.auth.identifyFile, diagnostics.Sink{})
+	d.reopenWithIdentity(t, d.file.Descriptor().ExactSize(), d.auth.identifyFile, diagnostics.Sink{})
 	return saved
 }
 
 func TestResumeInvalidStageRequiresResolutionBeforeRedownload(t *testing.T) {
+	t.Parallel()
 	const (
 		totalSize  = 32 * 1024
 		prefixSize = 16 * 1024
@@ -216,7 +217,7 @@ func TestResumeInvalidStageRequiresResolutionBeforeRedownload(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			size := uint64(len(tc.expected))
-			d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
+			d := newStagedDownload(t, size)
 			tx := d.begin(t, 0)
 			if err := tx.WriteRange(ctx, 0, tc.prefix); err != nil {
 				t.Fatal(err)
@@ -234,7 +235,7 @@ func TestResumeInvalidStageRequiresResolutionBeforeRedownload(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			reopenWithIdentity(t, d, size, nil, stream.Sink())
+			d.reopenWithIdentity(t, size, nil, stream.Sink())
 			requireStageConflict(t, d, transfer.ItemBlockCheckpointInvalid)
 			stream.Close()
 			sawInvalidTrace := false

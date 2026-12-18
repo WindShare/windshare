@@ -8,11 +8,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 )
 
 func TestGuardPreservesEvidenceAcrossCompactionAndReopen(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name              string
 		publish, volatile bool
@@ -25,7 +25,7 @@ func TestGuardPreservesEvidenceAcrossCompactionAndReopen(t *testing.T) {
 			ctx := t.Context()
 			const size = 4
 			payload := []byte("test")
-			d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
+			d := newStagedDownload(t, size)
 			if tc.volatile {
 				d.auth.identifyFile = volatileFileIdentity
 			}
@@ -122,11 +122,12 @@ func TestGuardPreservesEvidenceAcrossCompactionAndReopen(t *testing.T) {
 }
 
 func TestOneShotPublishFailureReusesOneStage(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	for _, payload := range []string{"", "complete"} {
 		t.Run("file-"+payload, func(t *testing.T) {
 			size := uint64(len(payload))
-			d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
+			d := newStagedDownload(t, size)
 			tx := d.begin(t, 0)
 			original := d.part
 			if err := tx.WriteRange(ctx, 0, []byte(payload)); err != nil {
@@ -155,8 +156,9 @@ func TestOneShotPublishFailureReusesOneStage(t *testing.T) {
 }
 
 func TestFailedPublishCheckpointCleansOnlyUnreferencedWriter(t *testing.T) {
+	t.Parallel()
 	for _, replay := range []bool{false, true} {
-		d := newPublicationIdentityDownload(t, 1, nil, diagnostics.Sink{})
+		d := newStagedDownload(t, 1)
 		tx := d.begin(t, 0).(*fileTransaction)
 		if err := tx.WriteRange(t.Context(), 0, []byte("x")); err != nil {
 			t.Fatal(err)
@@ -179,27 +181,14 @@ func TestFailedPublishCheckpointCleansOnlyUnreferencedWriter(t *testing.T) {
 }
 
 func TestReplacementWhilePausedSurvivesRecoveryAndRetirement(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"complete", "discard", "offline"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
-			d := newPublicationIdentityDownload(t, 3, nil, diagnostics.Sink{})
-			tx := d.begin(t, 0)
-			if err := tx.WriteRange(ctx, 0, []byte("old")); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.Pause(ctx); err != nil {
-				t.Fatal(err)
-			}
-			p, _ := d.session.op.journal.lookupPartial(d.file.MaterializationRelativePath().String())
+			d := newStagedDownload(t, 3)
+			p := d.replacePausedStage(t, "old", "new")
 			original := d.part
 			saved := original
-			if err := os.Rename(original, filepath.Join(d.root, "saved")); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(original, []byte("new"), privateFileMode); err != nil {
-				t.Fatal(err)
-			}
-			d.reopen(t, 3)
 			switch mode {
 			case "complete":
 				requireStageConflict(t, d, replacementBlockReason(p))
@@ -227,18 +216,11 @@ func TestReplacementWhilePausedSurvivesRecoveryAndRetirement(t *testing.T) {
 				err := d.session.op.Discard(ctx)
 				requireReplacementDiscard(t, d, p, err)
 			case "offline":
-				if _, err := d.session.PauseTree(ctx); err != nil {
-					t.Fatal(err)
-				}
-				if err := d.auth.Close(); err != nil {
-					t.Fatal(err)
-				}
+				d.pauseAndClose(t)
 				_, err := DiscardOperation(ctx, d.root, d.session.intent.OperationID())
 				requireReplacementDiscard(t, d, p, err)
 			}
-			if b, err := os.ReadFile(saved); err != nil || string(b) != "new" {
-				t.Fatalf("replacement lost: %q, %v", b, err)
-			}
+			requireScratchContents(t, saved, "new")
 			if mode == "complete" {
 				requireDiscarded(t, filepath.Join(filepath.Dir(original), journalFileName))
 				requireScratchContents(t, d.final, "old")
@@ -248,8 +230,9 @@ func TestReplacementWhilePausedSurvivesRecoveryAndRetirement(t *testing.T) {
 }
 
 func TestRejectedPublishingIntentPreservesLastRange(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	d := newPublicationIdentityDownload(t, 2, nil, diagnostics.Sink{})
+	d := newStagedDownload(t, 2)
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, []byte("a")); err != nil {
 		t.Fatal(err)
@@ -279,8 +262,9 @@ func TestRejectedPublishingIntentPreservesLastRange(t *testing.T) {
 }
 
 func TestDiscardPreservesUnexplainedGrowth(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	d := newPublicationIdentityDownload(t, 100, nil, diagnostics.Sink{})
+	d := newStagedDownload(t, 100)
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, []byte("a")); err != nil {
 		t.Fatal(err)
