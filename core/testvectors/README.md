@@ -21,7 +21,8 @@ Web consumers run under `make web`; Rust consumers run under `make rust`.
 
 ## Contract families
 
-- `receiver-recovery.json`: stop evidence and unfinished progress after a failed join, independently of retry timing.
+- `receiver-recovery.json` covers stop evidence and unfinished progress after a failed join.
+  `refusalReason` pins shared feedback when routes agree. Mixed refusals allow platform-specific diagnostics.
 
 - `v2-*`: capability links, signed bootstrap descriptors, authenticated sessions,
   canonical content payloads and protocol semantics.

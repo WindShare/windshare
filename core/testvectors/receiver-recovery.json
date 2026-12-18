@@ -6,6 +6,8 @@
   { "reports": ["stopped", "unresolved"], "decision": "retry", "progress": "retain" },
   { "reports": ["stopped", "accessDenied"], "decision": "refused", "progress": "retain" },
   { "reports": ["stopped", "malformed"], "decision": "refused", "progress": "retain" },
-  { "reports": ["accessDenied", "accessDenied"], "decision": "refused", "progress": "retain" },
+  { "reports": ["malformed"], "decision": "refused", "refusalReason": "rejected", "progress": "retain" },
+  { "reports": ["accessDenied"], "decision": "refused", "refusalReason": "access-denied", "progress": "retain" },
+  { "reports": ["accessDenied", "accessDenied"], "decision": "refused", "refusalReason": "access-denied", "progress": "retain" },
   { "reports": ["senderStopped"], "decision": "ended", "progress": "discard" }
 ]

@@ -3,10 +3,7 @@ package receive
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +12,7 @@ import (
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/engine/internal/task"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -28,42 +26,18 @@ func (w *recoveryWindow) Wait(context.Context, time.Duration, <-chan struct{}) e
 	return nil
 }
 
-func TestReceiverRecoveryContract(t *testing.T) {
-	data, err := os.ReadFile("../../../core/testvectors/receiver-recovery.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cases []struct {
-		Reports  []string
-		Decision string
-		Progress string
-	}
-	if err := json.Unmarshal(data, &cases); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range cases {
-		t.Run(strings.Join(c.Reports, "+"), func(t *testing.T) {
-			cause := recoveryFailure(t, c.Reports)
-			prepared, authority := recoveryTestPreparation(t)
-			request := Request{Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly}
-			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
-				*retained = prepared
-				return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure, failure: Failure{Cause: cause}})
-			})
-			outcome := completed.Value.Recovery
-			decision := "refused"
-			if outcome.ShareStopped() {
-				decision = "ended"
-			} else if errors.Is(cause, relayset.ErrReceiverUnavailable) {
-				decision = "retry"
-			}
-			wantDiscard := c.Progress == "discard"
-			if decision != c.Decision || (authority.discards == 1) != wantDiscard ||
-				(outcome.Retention == RetentionCheckpoints) == wantDiscard {
-				t.Fatalf("decision=%s recovery=%+v discards=%d cause=%v", decision, outcome, authority.discards, cause)
-			}
-		})
-	}
+// The external test checks the engine's public failure code without making the
+// receive package depend on its caller or exposing test seams in production.
+func SettleRecoveryReports(t *testing.T, reports []string) (task.Completion[Result], int) {
+	t.Helper()
+	cause := recoveryFailure(t, reports)
+	prepared, authority := recoveryTestPreparation(t)
+	request := Request{Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly}
+	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+		*retained = prepared
+		return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure, failure: Failure{Cause: cause}})
+	})
+	return completed, authority.discards
 }
 
 func recoveryFailure(t *testing.T, reports []string) error {

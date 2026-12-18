@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { SenderStoppedError } from '../../src/session/runtime-types'
-import { recoveryDecision } from '../../src/receiver/recovery-failure'
+import { recoveryDecision, type RecoveryDecision } from '../../src/receiver/recovery-failure'
 import { describe, expect, it, vi } from 'vitest'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import { byteRange } from '../../src/content/geometry'
@@ -19,14 +19,15 @@ function rejection(code: RelayErrorCode): RelayReceiverError {
 describe('relay interruptions during resumable transfers', () => {
   const vectors = JSON.parse(readFileSync(new URL('../../../core/testvectors/receiver-recovery.json', import.meta.url), 'utf8')) as {
     reports: (keyof typeof RELAY_ERROR | 'timeout' | 'unresolved' | 'senderStopped')[]
-    decision: string
+    decision: 'ended' | 'retry' | 'refused'
+    refusalReason?: 'access-denied' | 'rejected'
     progress: 'retain' | 'discard'
   }[]
-  it.each(vectors)('settles written ranges after $reports', async ({ reports, decision, progress }) => {
+  it.each(vectors)('settles written ranges after $reports', async ({ reports, decision, refusalReason, progress }) => {
     const known = reports.filter(report => report !== 'unresolved')
     const recovery = new RelayRecovery(new RelayCandidates(known.map((_, i) => String(i)),
       reports.includes('unresolved') ? async () => 'incomplete' : undefined))
-    let observed: string | undefined
+    let observed: RecoveryDecision | undefined
     const pause = vi.fn<TransferOutputFile['pause']>(async () => undefined)
     const abort = vi.fn(async () => undefined)
     const result = await new TransferJob({
@@ -41,7 +42,7 @@ describe('relay interruptions during resumable transfers', () => {
             if (report === 'senderStopped') throw new SenderStoppedError()
             throw rejection(RELAY_ERROR[report])
           }, async () => undefined).catch((error: unknown) => {
-            observed = recoveryDecision(error).kind
+            observed = recoveryDecision(error)
             throw error
           })
         },
@@ -52,7 +53,8 @@ describe('relay interruptions during resumable transfers', () => {
         openFile: async () => outputFile({ pause, abort }),
       },
     }).run()
-    expect(observed).toBe(decision)
+    expect(observed?.kind).toBe(decision)
+    if (refusalReason !== undefined) expect(observed).toEqual({ kind: 'refused', reason: refusalReason })
     const expected = progress === 'retain' ? 'paused' : 'failed'
     expect(result.status).toBe(expected)
     if (expected === 'paused') {
