@@ -31,15 +31,9 @@ type DeliveryError struct {
 func (e *DeliveryError) Error() string { return e.err.Error() }
 func (e *DeliveryError) Unwrap() error { return e.err }
 
-// EnvelopeSealer seals encoded session messages into wire envelopes in
-// monotonic sequence order for a single lane. Implementations that also provide
-// SealMessage(protocolsession.Message) take the copy-free path, sealing the
-// message's owned plaintext directly instead of an EncodeMessage clone.
+// One writer owns the sequence of a lane. Accepting immutable messages here
+// keeps decorators and test doubles on the same sealing path as production.
 type EnvelopeSealer interface {
-	Seal(plaintext []byte) (protocolsession.SealedEnvelope, error)
-}
-
-type messageSealer interface {
 	SealMessage(message protocolsession.Message) (protocolsession.SealedEnvelope, error)
 }
 
@@ -367,21 +361,9 @@ func (w *Writer) popNext() *writeEntry {
 }
 
 func (w *Writer) deliver(ctx context.Context, entry *writeEntry) error {
-	var (
-		sealed protocolsession.SealedEnvelope
-		err    error
-	)
-	if direct, ok := w.sealer.(messageSealer); ok {
-		sealed, err = direct.SealMessage(entry.message)
-	} else {
-		var plaintext []byte
-		plaintext, err = protocolsession.EncodeMessage(entry.message)
-		if err == nil {
-			sealed, err = w.sealer.Seal(plaintext)
-		}
-	}
+	sealed, err := w.sealer.SealMessage(entry.message)
 	if err != nil {
-		wrapped := protocolsession.MarkNotSent(&DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.kind, err)})
+		wrapped := protocolsession.MarkNotSent(&DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.message.Kind(), err)})
 		w.finishEntry(entry, 0, wrapped)
 		return wrapped
 	}
@@ -401,7 +383,7 @@ func (w *Writer) deliver(ctx context.Context, entry *writeEntry) error {
 		w.finishEntry(entry, disposition, stoppedErr)
 		return ctx.Err()
 	}
-	var wrapped error = &DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.kind, sendErr)}
+	var wrapped error = &DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.message.Kind(), sendErr)}
 	if disposition != framechannel.SendAccepted {
 		wrapped = protocolsession.MarkNotSent(wrapped)
 	}

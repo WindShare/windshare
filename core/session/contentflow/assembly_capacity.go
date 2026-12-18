@@ -28,12 +28,25 @@ func (a *Assembler) TryReserve(bytes uint64) (*AssemblyCapacity, <-chan struct{}
 	return &AssemblyCapacity{assembler: a, reservation: reservation}, nil, nil
 }
 
-func (capacity *AssemblyCapacity) AcceptAuthenticated(plaintext []byte) (AssemblyResult, error) {
-	return capacity.assembler.acceptAuthenticated(plaintext, capacity)
+func (capacity *AssemblyCapacity) AcceptAuthenticated(message protocolsession.Message) (AssemblyResult, error) {
+	return capacity.assembler.acceptAuthenticated(message, capacity)
 }
 
-func (capacity *AssemblyCapacity) AcceptAuthenticatedMessage(message protocolsession.Message) (AssemblyResult, error) {
-	return capacity.assembler.acceptAuthenticatedMessage(message, capacity)
+// The assembler lock serializes binding and release. One reservation covers
+// exactly one response, even when its fragments arrive on different lanes.
+func (capacity *AssemblyCapacity) bindLocked(fragment Fragment) error {
+	if capacity.released {
+		return ErrAssemblerClosed
+	}
+	if uint64(fragment.TotalLength) > capacity.reservation.bytes {
+		return ErrReassemblyBudget
+	}
+	if capacity.operation.IsZero() {
+		capacity.operation, capacity.record = fragment.OperationID, fragment.RecordID
+	} else if capacity.operation != fragment.OperationID || capacity.record != fragment.RecordID {
+		return ErrFragmentConflict
+	}
+	return nil
 }
 
 func (capacity *AssemblyCapacity) Release() {

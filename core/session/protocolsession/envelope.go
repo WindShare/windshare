@@ -145,7 +145,7 @@ func (s *EnvelopeSealer) NextSequence() (uint64, error) {
 // SealMessage seals a validated Message directly from its immutable plaintext
 // buffer without an intermediate EncodeMessage clone.
 func (s *EnvelopeSealer) SealMessage(message Message) (SealedEnvelope, error) {
-	if !message.Valid() {
+	if !message.CanSeal() {
 		return SealedEnvelope{}, ErrInvalidMessage
 	}
 	return s.Seal(message.plaintext)
@@ -282,7 +282,7 @@ func (o *EnvelopeOpener) OpenMessage(frame []byte) (OpenedMessage, error) {
 	if err != nil {
 		return OpenedMessage{}, fmt.Errorf("%w: %w", ErrEnvelopeRejected, err)
 	}
-	message, err := decodeMessageOwned(opened.Plaintext)
+	message, err := decodeMessage(opened.Plaintext, ownedPlaintext)
 	if err != nil {
 		return OpenedMessage{}, fmt.Errorf("%w: %w", ErrInboundRejected, err)
 	}

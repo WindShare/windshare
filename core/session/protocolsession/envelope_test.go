@@ -315,8 +315,8 @@ func TestNewFragmentMessageMatchesDecodeMessageAndIsolatesCallerBuffers(t *testi
 		{name: "bytes", msg: gotBytes},
 		{name: "string", msg: gotString},
 	} {
-		if !tc.msg.Valid() || tc.msg.Kind() != want.Kind() || tc.msg.PlaintextLen() != len(combined) || tc.msg.BodyLen() != len(combined) {
-			t.Fatalf("%s: metadata mismatch: valid=%t kind=%d len=%d/%d", tc.name, tc.msg.Valid(), tc.msg.Kind(), tc.msg.PlaintextLen(), tc.msg.BodyLen())
+		if !tc.msg.CanSeal() || tc.msg.Kind() != want.Kind() || tc.msg.PlaintextLen() != len(combined) || tc.msg.BodyLen() != len(combined) {
+			t.Fatalf("%s: metadata mismatch: canSeal=%t kind=%d len=%d/%d", tc.name, tc.msg.CanSeal(), tc.msg.Kind(), tc.msg.PlaintextLen(), tc.msg.BodyLen())
 		}
 		gotOp, ok := tc.msg.OperationID()
 		wantOp, _ := want.OperationID()
@@ -360,7 +360,7 @@ func TestNewFragmentMessageMatchesDecodeMessageAndIsolatesCallerBuffers(t *testi
 
 func TestMessageBodyReadHelpersAndZeroValue(t *testing.T) {
 	var zero Message
-	if zero.Valid() || zero.BodyLen() != 0 || zero.PlaintextLen() != 0 {
+	if zero.CanSeal() || zero.BodyLen() != 0 || zero.PlaintextLen() != 0 {
 		t.Fatalf("zero message should be invalid and empty")
 	}
 	dst := make([]byte, 4)
@@ -488,7 +488,7 @@ func BenchmarkFragmentSealOpen(b *testing.B) {
 	header[0] = 1
 	header[1] = byte(MessageBlockFragment)
 	OperationID(9).PutBigEndian(header[4:12])
-	payload := bytes.Repeat([]byte{0xab}, 65448)
+	payload := bytes.Repeat([]byte{0xab}, MaxEnvelopePlaintextBytes-len(header))
 
 	b.Run("DirectSealOpenMessage", func(b *testing.B) {
 		sealer, err := NewEnvelopeSealer(key, binding, repeatingNonceReader{})

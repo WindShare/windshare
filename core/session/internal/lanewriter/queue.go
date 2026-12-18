@@ -50,7 +50,6 @@ const (
 
 type writeEntry struct {
 	class       writeClass
-	kind        protocolsession.MessageKind
 	message     protocolsession.Message
 	frameSize   int
 	onDone      func(deliveredOrUncertain bool)
@@ -89,7 +88,7 @@ func (q *writeQueue) admit(entry *writeEntry) error {
 		q.data = append(q.data, entry)
 		return nil
 	}
-	tier := classifyControlPriority(entry.kind)
+	tier := classifyControlPriority(entry.message.Kind())
 	if !q.canAdmitControl(tier, entry.frameSize) {
 		return protocolsession.MarkNotSent(protocolsession.ErrControlQueueFull)
 	}
@@ -131,7 +130,7 @@ func (q *writeQueue) withdraw(entry *writeEntry) {
 		}
 		return
 	}
-	tier := classifyControlPriority(entry.kind)
+	tier := classifyControlPriority(entry.message.Kind())
 	q.control[tier] = removeWriteEntry(q.control[tier], entry)
 	q.controlUsage[tier].frames--
 	q.controlUsage[tier].bytes -= entry.frameSize
@@ -270,7 +269,7 @@ func prepareWriteEntry(
 	message protocolsession.Message,
 	onDone func(deliveredOrUncertain bool),
 ) (*writeEntry, error) {
-	if !message.Valid() {
+	if !message.CanSeal() {
 		return nil, protocolsession.ErrInvalidMessage
 	}
 	frameSize, err := protocolsession.EnvelopeFrameSize(message.PlaintextLen())
@@ -279,7 +278,6 @@ func prepareWriteEntry(
 	}
 	return &writeEntry{
 		class:     class,
-		kind:      message.Kind(),
 		message:   message,
 		frameSize: frameSize,
 		onDone:    onDone,
@@ -290,7 +288,7 @@ func prepareWriteEntry(
 
 func hasPendingPeerHandshake(queue []*writeEntry) bool {
 	for _, entry := range queue {
-		if entry.kind == protocolsession.MessagePeerOffer || entry.kind == protocolsession.MessagePeerAnswer {
+		if kind := entry.message.Kind(); kind == protocolsession.MessagePeerOffer || kind == protocolsession.MessagePeerAnswer {
 			return true
 		}
 	}

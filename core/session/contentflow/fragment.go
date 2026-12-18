@@ -13,9 +13,8 @@ import (
 )
 
 const (
-	FragmentCodecVersion        = 1
 	FragmentHeaderBytes         = 44
-	MaxFragmentPayloadBytes     = 65_448
+	MaxFragmentPayloadBytes     = protocolsession.MaxEnvelopePlaintextBytes - FragmentHeaderBytes
 	MaxFragmentCount            = 128
 	MaxOperationReassemblyBytes = uint64(records.MaxBlockRecordObjectBytes)
 	FragmentInactivityTimeout   = 15 * time.Second
@@ -57,7 +56,7 @@ func fragmentRecord[T ~[]byte | ~string](operationID protocolsession.OperationID
 		start := index * MaxFragmentPayloadBytes
 		end := min(start+MaxFragmentPayloadBytes, len(object))
 		var header [FragmentHeaderBytes]byte
-		header[0] = FragmentCodecVersion
+		header[0] = protocolsession.FragmentCodecVersion
 		header[1] = byte(protocolsession.MessageBlockFragment)
 		if index == count-1 {
 			header[2] = 1
@@ -93,7 +92,7 @@ func decodeAuthenticatedFragmentHeader(header []byte, totalPlaintextLen int) (Fr
 	if len(header) < FragmentHeaderBytes || totalPlaintextLen < FragmentHeaderBytes || totalPlaintextLen > protocolsession.MaxEnvelopePlaintextBytes {
 		return Fragment{}, 0, ErrFragmentMalformed
 	}
-	if header[0] != FragmentCodecVersion || header[1] != byte(protocolsession.MessageBlockFragment) || header[2]&^byte(1) != 0 || header[3] != 0 {
+	if header[0] != protocolsession.FragmentCodecVersion || header[1] != byte(protocolsession.MessageBlockFragment) || header[2]&^byte(1) != 0 || header[3] != 0 {
 		return Fragment{}, 0, ErrFragmentMalformed
 	}
 	operationID, err := protocolsession.OperationIDFromBigEndian(header[4:12])

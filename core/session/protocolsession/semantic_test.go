@@ -1,6 +1,7 @@
 package protocolsession
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -177,5 +178,50 @@ func TestCancelReasonCodecFreezesTheReceiverIntentDomain(t *testing.T) {
 	}
 	if _, err := DecodeCancelReason([]byte{0x81, 0x18, 0x01}); !errors.Is(err, ErrNonCanonicalMessage) {
 		t.Fatalf("non-canonical cancel body err=%v, want %v", err, ErrNonCanonicalMessage)
+	}
+}
+
+func TestControlMessageOwnsWireBytesAcrossValidation(t *testing.T) {
+	id := OperationID(1 << 40)
+	body, err := EncodeBody(map[uint64]any{0: bytes.Repeat([]byte{0x42}, 4096)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Clone(body)
+	message, err := NewMessage(MessageCatalogResult, &id, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(body)
+	wire, err := EncodeMessage(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbound, err := DecodeMessage(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWire := bytes.Clone(wire)
+	clear(wire)
+
+	validator := SenderMessageValidator(SenderControlSemanticValidatorFunc(func(_ MessageKind, _ OperationID, semantic []byte) error {
+		if !bytes.Equal(semantic, want) {
+			t.Fatal("validator received different body bytes")
+		}
+		clear(semantic)
+		return nil
+	}))
+	for _, msg := range []Message{message, inbound} {
+		if _, err := validator.ValidateInbound(msg); err != nil {
+			t.Fatal(err)
+		}
+		clear(msg.Body())
+		if msg.BodyLen() != len(want) || !bytes.Equal(msg.Body(), want) || !msg.BodyEqualAt(0, want) {
+			t.Fatal("validation changed the control body")
+		}
+		got, err := EncodeMessage(msg)
+		if err != nil || !bytes.Equal(got, wantWire) {
+			t.Fatalf("control encoding changed: %v", err)
+		}
 	}
 }
