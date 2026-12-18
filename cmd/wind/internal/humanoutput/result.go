@@ -310,30 +310,31 @@ func formatCommandFailure(result CommandFailure, symbols Symbols) []terminalcanv
 	return lines
 }
 
-// FormatRetainedProgress formats a transfer job's persisted partial bytes
-// (RestartReusableBytes) and earlier-run deliveries (PreviouslyPublished*) with
-// the same byte units, digit grouping, noun agreement, and inexact-counter
-// prefix as the outcome summary.
-//
-// It returns ("", false) when progress has no recorded discovery state (for
-// example, a retry attempt that failed during connection or preparation before
-// a TransferJob started), so callers never misreport an uninitialized snapshot
-// as ">=0 B".
+const UncheckedProgress = "Previous progress has not been checked."
+
+func FormatPendingPartials(bytes uint64, exact bool) string {
+	return "Previous progress pending verification: " + counterPrefix(exact) + formatBytesFloor(bytes) + "."
+}
+
+// FormatRetainedProgress is shared by the pause prompt and the exit report.
+// A retry may have reached only part of the journal before the connection failed.
 func FormatRetainedProgress(progress transfer.ReceiveProgressSnapshot) (string, bool) {
 	if !progress.Discovery.Valid() {
 		return "", false
 	}
-	// Persisted partial ranges represent unfinished resume progress and truncate
-	// downward (matching desktop and web) so incomplete files never round up to
-	// their full size.
-	line := "Saved partials: " + counterPrefix(progress.CountersExact) + formatBytesFloor(progress.RestartReusableBytes) + "."
-	// PreviouslyPublished* counters are monotonically incremented only for
-	// earlier-run deliveries, so omitting the clause when both are zero avoids
-	// contradicting current-run downloads on a first pause or printing ">=0".
-	if progress.FileOutcomes.PreviouslyPublishedFiles != 0 || progress.PreviouslyPublishedBytes != 0 {
-		line += " Previously delivered: " +
-			countedNoun(progress.FileOutcomes.PreviouslyPublishedFiles, progress.CountersExact, "file", "files") +
-			" (" + formatCounterBytes(progress.PreviouslyPublishedBytes, progress.CountersExact) + ")."
+	if !progress.HasOutputEvidence() {
+		return UncheckedProgress, true
 	}
-	return line, true
+	var facts []string
+	if progress.RestartReusableBytes != 0 || progress.Resume.Pending == (transfer.SavedProgress{}) {
+		facts = append(facts, "Saved partials: "+counterPrefix(progress.CountersExact)+formatBytesFloor(progress.RestartReusableBytes)+".")
+	}
+	if pending := progress.Resume.Pending.StagedBytes; pending != 0 {
+		facts = append(facts, FormatPendingPartials(pending, progress.CountersExact))
+	}
+	if files, bytes, exact := progress.PriorDeliveries(); files != 0 || bytes != 0 {
+		facts = append(facts, "Previously delivered: "+countedNoun(files, exact, "file", "files")+
+			" ("+formatCounterBytes(bytes, exact)+").")
+	}
+	return strings.Join(facts, " "), true
 }

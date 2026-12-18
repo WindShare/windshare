@@ -658,7 +658,12 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 	if err := ctx.Err(); err != nil {
 		return engine.ReceiveRecoveryExit, err
 	}
-	if retained, ok := humanoutput.FormatRetainedProgress(pause.Transfer.Progress); ok {
+	retained, ok := humanoutput.FormatRetainedProgress(pause.Transfer.Progress)
+	if !ok && pause.Allows(engine.ReceiveRecoveryDiscard) {
+		// A pre-transfer failure can still leave the previous operation at risk.
+		retained = humanoutput.UncheckedProgress
+	}
+	if retained != "" {
 		a.writeCompleteLine("Download paused: %s. %s", receivePauseReason(pause), retained)
 	} else {
 		a.writeCompleteLine("Download paused: %s.", receivePauseReason(pause))

@@ -289,9 +289,7 @@ func (tr *receiveTransferRecord) disableContinuation(continuation ReceiveContinu
 
 func (tr *receiveTransferRecord) clearRetainedProgress() {
 	tr.retention = engine.ReceiveRetentionNone
-	tr.restartReusableBytes = 0
-	tr.unverifiedBytes = 0
-	tr.checkpoint = checkpointUnknown
+	tr.keepDeliveries()
 }
 
 func (a *Application) refreshLinkExhaustedContinuationLocked(tr *receiveTransferRecord) {
@@ -357,7 +355,6 @@ func (a *Application) settleRedownloadDiscardLocked(
 	}
 	a.refreshLinkExhaustedContinuationLocked(tr)
 	if tr.continuation.cannotContinueOnLink() {
-		tr.completedBytes = tr.publishedBytes
 		tr.state = ReceiveTransferFailed
 		if tr.continuation == ReceiveContinuationShareStopped {
 			tr.err = &Failure{
@@ -607,22 +604,21 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 	}
 	// Catalog discovery is independent of output admission. Only the selected
 	// journal or actual transfer evidence can replace the last saved progress.
-	if snap.Result != nil {
-		switch tr.retention {
-		case engine.ReceiveRetentionDiscarded:
-			// Retiring the private files leaves earlier deliveries intact,
-			// even when this attempt never reached them in the catalog.
-			snap.Progress.Resume.Pending.StagedBytes = 0
-		case engine.ReceiveRetentionNone, engine.ReceiveRetentionCleanupReview, engine.ReceiveRetentionCleanupPending:
+	if !resuming || tr.retention == engine.ReceiveRetentionNone || snap.Progress.HasOutputEvidence() {
+		if snap.Result != nil && tr.retention != engine.ReceiveRetentionCheckpoints && tr.retention != engine.ReceiveRetentionDiscarded {
 			snap.Progress.Resume.Pending = transfer.SavedProgress{}
 		}
-	}
-	if !resuming || !tr.retention.HasRetainedOutput() || hasOutputEvidence(snap.Progress) {
 		tr.applyAttemptProgress(snap.Progress)
 	}
-	if snap.Result != nil {
-		tr.checkpoint = checkpointUnknown
-		if tr.retention == engine.ReceiveRetentionCheckpoints && tr.hasProgressAtRisk() {
+	if snap.Result == nil {
+		return
+	}
+	tr.checkpoint = checkpointUnknown
+	switch tr.retention {
+	case engine.ReceiveRetentionDiscarded:
+		tr.keepDeliveries()
+	case engine.ReceiveRetentionCheckpoints:
+		if tr.hasProgressAtRisk() {
 			tr.checkpoint = checkpointPresent
 		}
 	}
@@ -642,11 +638,6 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	tr.retryableAfterInspection = rec.RetryableAfterInspection()
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
 	tr.itemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
-	if rec.Retention == engine.ReceiveRetentionDiscarded {
-		// Discarded scratch .part files no longer exist on disk; report only
-		// durable published bytes consistently with host-side auto-retire.
-		tr.completedBytes = tr.publishedBytes
-	}
 	if tr.continuation.cannotContinueOnLink() || rec.CleanupPending() {
 		tr.restartReusableBytes = 0
 	}

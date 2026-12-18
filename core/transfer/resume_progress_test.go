@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -29,6 +30,55 @@ func (o *resumeProgressOutput) SavedProgress() (total SavedProgress) {
 
 func (o *resumeProgressOutput) SavedFileProgress(path MaterializationRootRelativePath) SavedProgress {
 	return o.saved[path.String()]
+}
+
+func TestInterruptedResumeKeepsUnvisitedProgressSeparate(t *testing.T) {
+	const saved = 50 << 30
+	share, root := transferID[catalog.ShareInstance](1), transferID[catalog.DirectoryID](2)
+	file := transferID[catalog.FileID](3)
+	out := &resumeProgressOutput{
+		historicalJobOutput: &historicalJobOutput{jobOutput: newJobOutput(share)},
+		saved:               map[string]SavedProgress{"windshare/large.bin": {StagedBytes: saved}},
+	}
+	client, _ := newJobCatalogClient(t, share, jobSnapshot(t, share, root, 4, jobEntry(t, file, "large.bin", 2*saved)))
+	rules, _ := NewSelectionRules(true, nil)
+	job, err := newTestTransferJob(t, testTransferJobConfig{
+		ShareInstance: share, SyntheticRoot: root, Rules: rules, Catalog: client,
+		Revisions: &jobRevisionClient{failures: map[catalog.FileID]error{file: sessionTransportFailure(errors.New("disconnected"))}},
+		Blocks:    scriptedRangeReader{}, Materializer: out,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Progress().HasOutputEvidence() {
+		t.Fatal("unopened output reported an empty checkpoint")
+	}
+	result := job.Run(t.Context())
+	p := result.Progress
+	if result.Outcome != DirectTreeOutcomePaused || !p.HasOutputEvidence() || p.PendingResumeBytes() != saved ||
+		p.Resume.Pending.StagedBytes != saved || p.CompletedBytes() != 0 || p.RestartReusableBytes != 0 ||
+		p.NewlyVerifiedBytes != 0 || p.PublishedBytes != 0 {
+		t.Fatalf("lost or credited pending checkpoint on disconnect: %+v", p)
+	}
+}
+
+func TestPriorDeliveriesSurvivePartialReconciliation(t *testing.T) {
+	tracker := newReceiveProgressTracker()
+	tracker.addDiscovery(discoveredSelection{files: 3, bytes: 12, exact: true})
+	tracker.beginResume(SavedProgress{PublishedFiles: 2, PublishedBytes: 7, StagedBytes: 5})
+	check := func(pending uint64) {
+		t.Helper()
+		p := tracker.snapshotValue()
+		files, bytes, exact := p.PriorDeliveries()
+		if files != 2 || bytes != 7 || !exact || p.PendingResumeBytes() != pending {
+			t.Fatalf("lost or counted a receipt twice: %+v", p)
+		}
+	}
+	check(12)
+	tracker.acceptHistoricalDelivery(HistoricalDelivery{Size: 7}, 7, SavedProgress{PublishedFiles: 1, PublishedBytes: 7})
+	check(5)
+	tracker.acceptHistoricalDelivery(HistoricalDelivery{}, 0, SavedProgress{PublishedFiles: 1})
+	check(5)
 }
 
 func TestResumeReplacesEachSavedContributionAtAdmission(t *testing.T) {

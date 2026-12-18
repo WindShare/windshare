@@ -104,7 +104,7 @@ pub(super) fn matching_resumable_transfers<'a>(
         let right_pref = preferred_op_id == Some(right.operation_id.as_str());
         right_pref
             .cmp(&left_pref)
-            .then_with(|| right.completed_bytes.cmp(&left.completed_bytes))
+            .then_with(|| right.display_bytes().cmp(&left.display_bytes()))
             .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
     });
     matched

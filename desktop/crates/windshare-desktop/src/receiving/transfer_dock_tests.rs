@@ -61,6 +61,7 @@ fn transfer(
         published_files: 0,
         published_bytes: 0,
         completed_bytes: 0,
+        pending_resume_bytes: 0,
         restart_reusable_bytes: 0,
         unverified_bytes: 0,
         checkpoint_progress: windshare_host::ReceiveCheckpointProgress::Unknown,

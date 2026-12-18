@@ -430,7 +430,6 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 			if tr.hasOutputCleanupError() {
 				tr.clearCleanupError()
 			}
-			tr.completedBytes = tr.publishedBytes
 			a.removeRetainedByOpIDLocked(opID)
 			a.deps.log("host.receive_stopped_checkpoint_retired", map[string]any{
 				"operation_id":         tr.id,

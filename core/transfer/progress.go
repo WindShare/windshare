@@ -78,6 +78,29 @@ func (snapshot ReceiveProgressSnapshot) CompletedBytes() uint64 {
 	return completed
 }
 
+// HasOutputEvidence distinguishes an empty journal from a job that has only
+// discovered catalog entries. Some output adapters do not expose resume history.
+func (snapshot ReceiveProgressSnapshot) HasOutputEvidence() bool {
+	return snapshot.Resume.Known || snapshot.PublishedFiles != 0 || snapshot.CompletedBytes() != 0 || snapshot.RestartReusableBytes != 0
+}
+
+// PendingResumeBytes is the unvisited part of the previous operation. Its
+// receipts and staged ranges are disjoint from this attempt's CompletedBytes.
+func (snapshot ReceiveProgressSnapshot) PendingResumeBytes() uint64 {
+	pending := snapshot.Resume.Pending
+	total, _ := checkedAdd(pending.PublishedBytes, pending.StagedBytes)
+	return total
+}
+
+// PriorDeliveries includes receipts for files the current attempt has not
+// reached yet. Pausing or discarding partial data cannot undo those deliveries.
+func (snapshot ReceiveProgressSnapshot) PriorDeliveries() (files, bytes uint64, exact bool) {
+	pending := snapshot.Resume.Pending
+	files, exact = saturatingAdd(snapshot.FileOutcomes.PreviouslyPublishedFiles, pending.PublishedFiles, snapshot.CountersExact)
+	bytes, exact = saturatingAdd(snapshot.PreviouslyPublishedBytes, pending.PublishedBytes, exact)
+	return files, bytes, exact
+}
+
 func (snapshot ReceiveProgressSnapshot) ConnectionSizeClass() ConnectionSizeClass {
 	if !snapshot.CountersExact || snapshot.DiscoveredFiles >= SmallTransferFileLimit ||
 		snapshot.DiscoveredBytes >= SmallTransferByteLimit {

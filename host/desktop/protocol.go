@@ -226,6 +226,7 @@ type ReceiveView struct {
 	PublishedFiles       uint64                   `json:"published_files"`
 	PublishedBytes       uint64                   `json:"published_bytes"`
 	CompletedBytes       uint64                   `json:"completed_bytes"`
+	PendingResumeBytes   uint64                   `json:"pending_resume_bytes,omitempty"`
 	RestartReusableBytes uint64                   `json:"restart_reusable_bytes,omitempty"`
 	UnverifiedBytes      uint64                   `json:"unverified_bytes,omitempty"`
 	CheckpointProgress   CheckpointProgress       `json:"checkpoint_progress,omitempty"`

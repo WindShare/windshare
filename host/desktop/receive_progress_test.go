@@ -34,7 +34,7 @@ func TestResumeBeforeFileDiscoveryKeepsSavedProgress(t *testing.T) {
 			check := func() ReceiveView {
 				t.Helper()
 				view := app.projectReceivesLocked()[0]
-				if view.CompletedBytes != saved || view.RestartReusableBytes != saved ||
+				if view.CompletedBytes != 0 || view.PendingResumeBytes != saved || view.RestartReusableBytes != saved ||
 					view.DiscoveredBytes != total || !view.DiscoveryComplete || view.CheckpointProgress != checkpointPresent {
 					t.Fatalf("lost saved progress before discovery: %+v", view)
 				}
@@ -76,23 +76,23 @@ func TestResumeDiscoveryCannotInvalidateSavedProgress(t *testing.T) {
 	for _, stage := range []transfer.DiscoveryStatus{transfer.DiscoveryOpen, transfer.DiscoveryComplete} {
 		snap.Progress.Discovery = stage
 		tr.applyOutputSnapshot(snap)
-		if v := projectReceiveView(tr); v.CompletedBytes != saved || v.DiscoveredBytes != total || !v.DiscoveryComplete {
+		if v := projectReceiveView(tr); v.CompletedBytes != 0 || v.displayBytes() != saved || v.DiscoveredBytes != total || !v.DiscoveryComplete {
 			t.Fatalf("catalog alone erased saved progress: %+v", v)
 		}
 	}
 	snap.Progress.Resume = transfer.ResumeProgress{Known: true, Pending: transfer.SavedProgress{StagedBytes: saved}}
 	tr.applyOutputSnapshot(snap)
-	if v := projectReceiveView(tr); v.CompletedBytes != saved || v.RestartReusableBytes != 0 || !v.DiscoveryComplete {
+	if v := projectReceiveView(tr); v.CompletedBytes != 0 || v.PendingResumeBytes != saved || v.RestartReusableBytes != 0 || !v.DiscoveryComplete {
 		t.Fatalf("pending bytes cannot certify reuse: %+v", v)
 	}
 	snap.Progress.Resume.Pending = transfer.SavedProgress{}
 	tr.applyOutputSnapshot(snap)
-	if v := projectReceiveView(tr); v.CompletedBytes != 0 || v.CheckpointProgress == checkpointEmpty {
+	if v := projectReceiveView(tr); v.displayBytes() != 0 || v.CheckpointProgress == checkpointEmpty {
 		t.Fatalf("lost checkpoint must withdraw credit without authorizing discard: %+v", v)
 	}
 	snap.Progress.VerifiedBytes, snap.Progress.RestartReusableBytes = saved, saved
 	tr.applyOutputSnapshot(snap)
-	if v := projectReceiveView(tr); v.CompletedBytes != saved || v.RestartReusableBytes != saved {
+	if v := projectReceiveView(tr); v.CompletedBytes != saved || v.PendingResumeBytes != 0 || v.RestartReusableBytes != saved {
 		t.Fatalf("double-counted recovered ranges: %+v", v)
 	}
 }
@@ -109,32 +109,32 @@ func TestFolderResumeProjectsOnlyOutstandingHistory(t *testing.T) {
 	p.Discovery, p.CountersExact = transfer.DiscoveryOpen, true
 	p.Resume = transfer.ResumeProgress{Known: true, Pending: transfer.SavedProgress{
 		PublishedFiles: 1, PublishedBytes: 10 * gb, StagedBytes: 50 * gb}}
-	check := func(completed, published, reusable uint64) {
+	check := func(displayed, completed, published, reusable uint64) {
 		t.Helper()
 		// A host can re-project a snapshot or miss intermediate notifications.
 		for range 2 {
 			tr.applyOutputSnapshot(snap)
 			v := projectReceiveView(tr)
-			if v.CompletedBytes != completed*gb || v.PublishedBytes != published*gb ||
+			if v.displayBytes() != displayed*gb || v.CompletedBytes != completed*gb || v.PublishedBytes != published*gb ||
 				v.RestartReusableBytes != reusable*gb || v.PublishedFiles != 1 {
-				t.Fatalf("want %d completed, %d published, %d reusable, got %+v", completed, published, reusable, v)
+				t.Fatalf("want %d displayed, %d completed, %d published, %d reusable, got %+v", displayed, completed, published, reusable, v)
 			}
 		}
 	}
 	p.DiscoveredFiles, p.DiscoveredBytes = 1, 10*gb
-	check(60, 10, 0)
+	check(60, 0, 10, 0)
 	p.PublishedFiles, p.PublishedBytes, p.PreviouslyPublishedBytes = 1, 10*gb, 10*gb
 	p.Resume.Pending = transfer.SavedProgress{StagedBytes: 50 * gb}
-	check(60, 10, 0)
+	check(60, 10, 10, 0)
 	p.DiscoveredFiles, p.DiscoveredBytes, p.Discovery = 3, 110*gb, transfer.DiscoveryComplete
 	p.Resume.Pending.StagedBytes = 20 * gb
 	p.VerifiedBytes, p.RestartReusableBytes = 30*gb, 30*gb
-	check(60, 10, 30)
+	check(60, 40, 10, 30)
 	p.VerifiedBytes += 5 * gb
 	p.NewlyVerifiedBytes = 5 * gb
-	check(65, 10, 30)
+	check(65, 45, 10, 30)
 	p.Resume.Pending = transfer.SavedProgress{}
-	check(45, 10, 30)
+	check(45, 45, 10, 30)
 }
 
 func TestDiscardDuringResumePreservesUnvisitedReceipts(t *testing.T) {
@@ -145,8 +145,24 @@ func TestDiscardDuringResumePreservesUnvisitedReceipts(t *testing.T) {
 	snap.Progress.Resume = transfer.ResumeProgress{Known: true, Pending: transfer.SavedProgress{
 		PublishedFiles: 1, PublishedBytes: 7, StagedBytes: 50}}
 	tr.applyOutputSnapshot(snap)
-	if v := projectReceiveView(tr); v.CompletedBytes != 7 || v.PublishedFiles != 1 || v.PublishedBytes != 7 || v.RestartReusableBytes != 0 {
+	if v := projectReceiveView(tr); v.CompletedBytes != 7 || v.PendingResumeBytes != 0 || v.PublishedFiles != 1 || v.PublishedBytes != 7 || v.RestartReusableBytes != 0 {
 		t.Fatalf("discard must keep only delivery receipts: %+v", v)
+	}
+}
+
+func TestDiscardBeforeJournalAdmissionKeepsKnownDeliveries(t *testing.T) {
+	id := receivecontract.OperationID{1}
+	tr := newReceiveTransferFromRetained(retainedRecordFromOperation("downloads", recovery.Operation{
+		ID: id, State: recovery.OperationResumable,
+		Retained: &recovery.RetainedMetadata{PublishedFiles: 1, PublishedBytes: 7, StagedBytes: 50},
+	}))
+	tr.activeAdmission = engine.ReceiveResumeExisting
+	snap := engine.ReceiveSnapshot{Operation: id, Result: &engine.TaskResult[engine.ReceiveResult]{}}
+	snap.Result.Value.Recovery.Retention = engine.ReceiveRetentionDiscarded
+	tr.applyOutputSnapshot(snap)
+	v := projectReceiveView(tr)
+	if v.CompletedBytes != 7 || v.PendingResumeBytes != 0 || v.PublishedFiles != 1 || v.PublishedBytes != 7 || v.RestartReusableBytes != 0 {
+		t.Fatalf("early discard must preserve prior delivery without retaining partials: %+v", v)
 	}
 }
 
@@ -162,7 +178,7 @@ func TestInterruptedResumePreservesOnlyRetainedHints(t *testing.T) {
 			Resume: transfer.ResumeProgress{Known: true, Pending: transfer.SavedProgress{StagedBytes: saved}},
 		}}
 		tr.applyOutputSnapshot(snap)
-		if v := projectReceiveView(tr); v.CompletedBytes != saved || !v.DiscoveryComplete {
+		if v := projectReceiveView(tr); v.displayBytes() != saved || v.CompletedBytes != 0 || !v.DiscoveryComplete {
 			t.Fatalf("lost stable file total during resume: %+v", v)
 		}
 		snap.Result = &engine.TaskResult[engine.ReceiveResult]{Outcome: engine.OutcomeCancelled}
@@ -170,10 +186,10 @@ func TestInterruptedResumePreservesOnlyRetainedHints(t *testing.T) {
 		tr.applyOutputSnapshot(snap)
 		v := projectReceiveView(tr)
 		if retention == engine.ReceiveRetentionCheckpoints {
-			if v.CompletedBytes != saved || v.CheckpointProgress == checkpointEmpty {
+			if v.CompletedBytes != 0 || v.PendingResumeBytes != saved || v.CheckpointProgress != checkpointPresent {
 				t.Fatalf("interruption certified loss: %+v", v)
 			}
-		} else if v.CompletedBytes != 0 {
+		} else if v.displayBytes() != 0 {
 			t.Fatalf("retired output still advertised: %+v", v)
 		}
 	}
@@ -194,7 +210,7 @@ func TestIdleInventoryReplacesProgressOnlyWithMatchingEvidence(t *testing.T) {
 	check := func(saved, files uint64, progress CheckpointProgress) {
 		t.Helper()
 		v := projectReceiveView(tr)
-		if v.CompletedBytes != saved || v.RestartReusableBytes != saved-v.PublishedBytes || v.PublishedFiles != files || v.CheckpointProgress != progress {
+		if v.displayBytes() != saved || v.CompletedBytes != v.PublishedBytes || v.RestartReusableBytes != saved-v.PublishedBytes || v.PublishedFiles != files || v.CheckpointProgress != progress {
 			t.Fatalf("want %d saved, %d delivered, %s, got %+v", saved, files, progress, v)
 		}
 	}
@@ -419,7 +435,7 @@ func TestReceiveSettlementReconcilesUnrelatedCheckpointsAtomically(t *testing.T)
 					if v.OperationID == "done" {
 						continue
 					}
-					if !v.CanDiscard || v.CheckpointProgress != want || v.CompletedBytes != saved {
+					if !v.CanDiscard || v.CheckpointProgress != want || v.displayBytes() != saved {
 						t.Fatalf("want %q and %d saved bytes on unrelated row, got %+v", want, saved, v)
 					}
 				}

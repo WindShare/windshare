@@ -30,6 +30,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         published_files: 0,
         published_bytes: 0,
         completed_bytes: 500,
+        pending_resume_bytes: 0,
         restart_reusable_bytes: 500,
         unverified_bytes: 0,
         checkpoint_progress: ReceiveCheckpointProgress::Present,
@@ -56,6 +57,25 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         omitted_item_failures: 0,
         name_adjustments_count: 0,
     }
+}
+
+#[test]
+fn pending_history_is_display_only_until_reconciled() {
+    let mut transfer = sample_transfer(ReceiveTransferState::Downloading, None);
+    transfer.pending_resume_bytes = 300;
+    assert_eq!(transfer.display_bytes(), 800);
+    assert_eq!(transfer.remaining_transfer_bytes(), None);
+
+    // A valid prefix replaces its hint, while the rest may be withdrawn.
+    transfer.completed_bytes += 200;
+    transfer.pending_resume_bytes -= 200;
+    assert_eq!(transfer.display_bytes(), 800);
+    assert_eq!(transfer.remaining_transfer_bytes(), None);
+    transfer.pending_resume_bytes = 0;
+    assert_eq!(transfer.display_bytes(), 700);
+    assert_eq!(transfer.remaining_transfer_bytes(), Some(300));
+    transfer.counters_exact = false;
+    assert_eq!(transfer.remaining_transfer_bytes(), None);
 }
 
 #[test]

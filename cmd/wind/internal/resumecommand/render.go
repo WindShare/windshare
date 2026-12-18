@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
+	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 )
@@ -159,6 +160,15 @@ func (textRenderer) DiscardPrompt(
 	preview, err := renderResumeOperation(itemNumber, operation)
 	if err != nil {
 		return "", err
+	}
+	// Inventory reads the journal without admitting any files for resume.
+	if meta := operation.Retained; meta != nil && operation.State != engine.RecoveryCleanupPending {
+		if meta.StagedBytes != 0 {
+			preview += humanoutput.FormatPendingPartials(meta.StagedBytes, true) + "\n"
+		}
+		if meta.UnverifiedBytes != 0 {
+			preview += "Blocked checkpoints at risk: " + humanoutput.FormatBytesCompactFloor(meta.UnverifiedBytes) + ".\n"
+		}
 	}
 	return fmt.Sprintf(
 		"Selected resume operation:\n%sRemoves verified files from the .windshare-tmp/<op>/ scratch directory (and an empty unfinished result folder if no files were delivered). Published and unrelated destination files are preserved.\nType %q exactly to continue: ",

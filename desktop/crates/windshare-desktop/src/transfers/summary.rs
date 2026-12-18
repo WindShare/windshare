@@ -44,10 +44,11 @@ impl Desktop {
     }
 
     pub(crate) fn transfer_progress_facts(transfer: &ReceiveTransfer, locale: Language) -> String {
+        let displayed = transfer.display_bytes();
         if transfer.continuation.cannot_continue_on_link()
             && transfer.state != ReceiveTransferState::Completed
             && transfer.published_files == 0
-            && transfer.completed_bytes == 0
+            && displayed == 0
         {
             return String::new();
         }
@@ -59,12 +60,9 @@ impl Desktop {
                 );
             }
             if transfer.discovery_complete && transfer.discovered_bytes > 0 {
-                parts.push(format_byte_progress(
-                    transfer.completed_bytes,
-                    transfer.discovered_bytes,
-                ));
-            } else if transfer.completed_bytes > 0 {
-                parts.push(locale.saved_bytes_label(transfer.completed_bytes));
+                parts.push(format_byte_progress(displayed, transfer.discovered_bytes));
+            } else if displayed > 0 {
+                parts.push(locale.saved_bytes_label(displayed));
             }
             return parts.join(" · ");
         }
@@ -74,7 +72,7 @@ impl Desktop {
             if file_count > 1 {
                 parts.push(locale.files(usize::try_from(file_count).unwrap_or(usize::MAX)));
             }
-            let total = transfer.discovered_bytes.max(transfer.completed_bytes);
+            let total = transfer.discovered_bytes.max(displayed);
             if total > 0 {
                 parts.push(format_bytes(total));
             }
@@ -88,12 +86,9 @@ impl Desktop {
                 );
             }
             if transfer.discovered_bytes > 0 {
-                parts.push(format_byte_progress(
-                    transfer.completed_bytes,
-                    transfer.discovered_bytes,
-                ));
-            } else if transfer.completed_bytes > 0 {
-                parts.push(format_bytes_floor(transfer.completed_bytes));
+                parts.push(format_byte_progress(displayed, transfer.discovered_bytes));
+            } else if displayed > 0 {
+                parts.push(format_bytes_floor(displayed));
             }
         } else {
             // While directory discovery is still streaming, report only monotonically
@@ -103,8 +98,8 @@ impl Desktop {
                     locale.files(usize::try_from(transfer.published_files).unwrap_or(usize::MAX)),
                 );
             }
-            if transfer.completed_bytes > 0 {
-                parts.push(format_bytes_floor(transfer.completed_bytes));
+            if displayed > 0 {
+                parts.push(format_bytes_floor(displayed));
             }
         }
         parts.join(" · ")
@@ -122,13 +117,11 @@ impl Desktop {
             return None;
         }
         let mut parts = vec![format_rate(transfer.bytes_per_second)];
-        if show_eta && transfer.discovery_complete && transfer.discovered_bytes > 0 {
-            let remaining = transfer
-                .discovered_bytes
-                .saturating_sub(transfer.completed_bytes);
-            if let Some(eta) = locale.format_eta(remaining, transfer.bytes_per_second) {
-                parts.push(eta);
-            }
+        if show_eta
+            && let Some(remaining) = transfer.remaining_transfer_bytes()
+            && let Some(eta) = locale.format_eta(remaining, transfer.bytes_per_second)
+        {
+            parts.push(eta);
         }
         Some(parts.join(" · "))
     }

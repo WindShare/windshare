@@ -136,7 +136,7 @@ func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
 		result.Value.Recovery = result.Value.Recovery.WithInspectionRequired()
 		view, discards := settle(t, result)
 		if discards != 0 || view.State != ReceiveTransferFailed || view.Continuation != ReceiveContinuationShareStopped ||
-			view.CleanupError == nil || view.CompletedBytes != published+staged || view.RestartReusableBytes != 0 ||
+			view.CleanupError == nil || view.CompletedBytes != published || view.PendingResumeBytes != staged || view.RestartReusableBytes != 0 ||
 			view.CanResume || view.CanRedownload || !view.CanDiscard || view.CanDismiss {
 			t.Fatalf("discards=%d, want inspection without retirement: %+v", discards, view)
 		}
@@ -151,7 +151,7 @@ func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
 		result.Value.Recovery.Reason = engine.ReceiveRecoveryOutputAttention
 		view, discards := settle(t, result)
 		if discards != 0 || view.ReceiveOperationID != encodeIdentity(id[:]) || view.Destination != destination ||
-			view.PublishedFiles != 2 || view.CompletedBytes != published+staged || view.RestartReusableBytes != 0 ||
+			view.PublishedFiles != 2 || view.CompletedBytes != published || view.PendingResumeBytes != staged || view.RestartReusableBytes != 0 ||
 			view.CanResume || !view.CanRedownload || !view.CanDiscard || view.CanDismiss {
 			t.Fatalf("discards=%d, want owned checkpoint pending inspection: %+v", discards, view)
 		}

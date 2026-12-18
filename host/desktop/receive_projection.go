@@ -53,12 +53,16 @@ func (a *Application) projectReceivesLocked() []ReceiveView {
 		if c := cmp.Compare(right.CreatedAt, left.CreatedAt); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(right.CompletedBytes, left.CompletedBytes); c != 0 {
+		if c := cmp.Compare(right.displayBytes(), left.displayBytes()); c != 0 {
 			return c
 		}
 		return cmp.Compare(left.OperationID, right.OperationID)
 	})
 	return views
+}
+
+func (v *ReceiveView) displayBytes() uint64 {
+	return sumReceiveBytes(v.CompletedBytes, v.PendingResumeBytes)
 }
 
 // Order active transfers first, actionable/retained items second, and completed
@@ -107,6 +111,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		PublishedFiles:       tr.publishedFiles,
 		PublishedBytes:       tr.publishedBytes,
 		CompletedBytes:       tr.completedBytes,
+		PendingResumeBytes:   tr.pendingResumeBytes,
 		RestartReusableBytes: reusableBytes,
 		UnverifiedBytes:      tr.unverifiedBytes,
 		CheckpointProgress:   tr.checkpoint,
@@ -162,6 +167,7 @@ type receiveProgress struct {
 	publishedFiles       uint64
 	publishedBytes       uint64
 	completedBytes       uint64
+	pendingResumeBytes   uint64
 	restartReusableBytes uint64
 	unverifiedBytes      uint64
 	checkpoint           CheckpointProgress
@@ -171,11 +177,14 @@ func progressFromInventory(meta *recovery.RetainedMetadata) receiveProgress {
 	if meta == nil {
 		return receiveProgress{checkpoint: checkpointUnknown}
 	}
-	saved := sumReceiveBytes(meta.PublishedBytes, meta.StagedBytes)
+	// At rest StagedBytes describes the last durable checkpoint. The same
+	// ranges are pending for the next attempt until it admits them. Only
+	// receipts are already complete, even if the source is unavailable.
 	progress := receiveProgress{
 		publishedFiles:       meta.PublishedFiles,
 		publishedBytes:       meta.PublishedBytes,
-		completedBytes:       saved,
+		completedBytes:       meta.PublishedBytes,
+		pendingResumeBytes:   meta.StagedBytes,
 		restartReusableBytes: meta.StagedBytes,
 		unverifiedBytes:      meta.UnverifiedBytes,
 		checkpoint:           checkpointEmpty,
@@ -188,6 +197,17 @@ func progressFromInventory(meta *recovery.RetainedMetadata) receiveProgress {
 	return progress
 }
 
+// Retirement invalidates admitted and pending ranges alike, while receipts
+// for files not yet visited on this attempt still represent delivered work.
+func (p *receiveProgress) keepDeliveries() {
+	*p = receiveProgress{
+		publishedFiles: p.publishedFiles,
+		publishedBytes: p.publishedBytes,
+		completedBytes: p.publishedBytes,
+		checkpoint:     checkpointUnknown,
+	}
+}
+
 func (p *receiveProgress) invalidateEmptyCheckpoint() {
 	if p.checkpoint == checkpointEmpty {
 		p.checkpoint = checkpointUnknown
@@ -195,7 +215,8 @@ func (p *receiveProgress) invalidateEmptyCheckpoint() {
 }
 
 func (p receiveProgress) hasProgressAtRisk() bool {
-	return p.publishedFiles > 0 || p.publishedBytes > 0 || p.restartReusableBytes > 0 || p.unverifiedBytes > 0
+	return p.publishedFiles > 0 || p.publishedBytes > 0 || p.restartReusableBytes > 0 ||
+		p.pendingResumeBytes > 0 || p.unverifiedBytes > 0
 }
 
 func sumReceiveBytes(left, right uint64) uint64 {
@@ -205,27 +226,25 @@ func sumReceiveBytes(left, right uint64) uint64 {
 	return left + right
 }
 
-func hasOutputEvidence(p transfer.ReceiveProgressSnapshot) bool {
-	return p.Resume.Known || p.PublishedFiles != 0 || p.CompletedBytes() != 0 || p.RestartReusableBytes != 0
-}
-
 func (tr *receiveTransferRecord) applyAttemptProgress(p transfer.ReceiveProgressSnapshot) {
 	// A pending receipt is already delivered. Pending staged bytes are only a
 	// display hint and cannot certify reusable ranges or an empty checkpoint.
 	pending := p.Resume.Pending
 	tr.publishedFiles = sumReceiveBytes(p.PublishedFiles, pending.PublishedFiles)
 	tr.publishedBytes = sumReceiveBytes(p.PublishedBytes, pending.PublishedBytes)
-	tr.completedBytes = sumReceiveBytes(p.CompletedBytes(), sumReceiveBytes(pending.PublishedBytes, pending.StagedBytes))
+	tr.completedBytes = p.CompletedBytes()
+	tr.pendingResumeBytes = p.PendingResumeBytes()
+	displayed := sumReceiveBytes(tr.completedBytes, tr.pendingResumeBytes)
 	tr.restartReusableBytes = p.RestartReusableBytes
 	// A single file already has a stable denominator. A folder can still have
 	// more saved bytes than the portion of the catalog seen on this attempt.
 	tr.discoveredFiles = p.DiscoveredFiles
 	keepFileTotal := tr.displayKind == "file" && tr.discoveryComplete && p.Discovery != transfer.DiscoveryComplete &&
-		pending != (transfer.SavedProgress{}) && tr.completedBytes <= tr.discoveredBytes
+		pending != (transfer.SavedProgress{}) && displayed <= tr.discoveredBytes
 	if !keepFileTotal {
 		tr.discoveredBytes = p.DiscoveredBytes
 		tr.discoveryComplete = p.Discovery == transfer.DiscoveryComplete &&
-			tr.completedBytes <= p.DiscoveredBytes && tr.publishedFiles <= p.DiscoveredFiles
+			displayed <= p.DiscoveredBytes && tr.publishedFiles <= p.DiscoveredFiles
 	}
 	tr.countersExact = p.CountersExact
 	tr.sourceOmittedEntries = p.SourceOmittedEntries
@@ -392,6 +411,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		PublishedFiles:       ret.publishedFiles,
 		PublishedBytes:       ret.publishedBytes,
 		CompletedBytes:       ret.completedBytes,
+		PendingResumeBytes:   ret.pendingResumeBytes,
 		RestartReusableBytes: ret.restartReusableBytes,
 		UnverifiedBytes:      ret.unverifiedBytes,
 		CheckpointProgress:   ret.checkpoint,
@@ -454,7 +474,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		}
 	}
 	// Stopped shares cannot be resumed, so no retained bytes remain
-	// restart-reusable even if CompletedBytes > 0.
+	// restart-reusable even if historical progress remains visible.
 	if view.Continuation.cannotContinueOnLink() {
 		view.RestartReusableBytes = 0
 	}

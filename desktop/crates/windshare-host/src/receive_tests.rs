@@ -54,6 +54,7 @@ fn paused_transfer(operation_id: &str, share_instance: &str, target_path: &str) 
         published_files: 0,
         published_bytes: 0,
         completed_bytes: 0,
+        pending_resume_bytes: 0,
         restart_reusable_bytes: 0,
         unverified_bytes: 0,
         checkpoint_progress: crate::ReceiveCheckpointProgress::Unknown,

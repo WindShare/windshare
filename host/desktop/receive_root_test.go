@@ -166,7 +166,7 @@ func TestReceiveRecoveryLookupRejectsLateResults(t *testing.T) {
 			close(release)
 			app.work.Wait()
 			row := app.snapshot().Receives[0]
-			if row.CompletedBytes != saved || row.CheckpointProgress != checkpointPresent || tr.completedBytes != saved {
+			if row.displayBytes() != saved || row.CheckpointProgress != checkpointPresent || sumReceiveBytes(tr.completedBytes, tr.pendingResumeBytes) != saved {
 				t.Fatalf("late read changed saved progress: %+v", row)
 			}
 		})

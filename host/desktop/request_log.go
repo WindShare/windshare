@@ -128,6 +128,7 @@ func (a *Application) logReceiveState(view ReceiveView) {
 		"published_files":      view.PublishedFiles,
 		"checkpoint_progress":  view.CheckpointProgress,
 		"completed_bytes":      view.CompletedBytes,
+		"pending_resume_bytes": view.PendingResumeBytes,
 	}
 	if view.Attention != "" {
 		fields["attention"] = view.Attention

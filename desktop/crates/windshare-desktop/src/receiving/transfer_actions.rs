@@ -373,6 +373,7 @@ impl Desktop {
             restart_reusable_bytes = transfer.restart_reusable_bytes,
             unverified_bytes = transfer.unverified_bytes,
             completed_bytes = transfer.completed_bytes,
+            pending_resume_bytes = transfer.pending_resume_bytes,
             published_files = transfer.published_files,
             has_checkpoint_conflict = transfer.has_checkpoint_conflict(),
         );

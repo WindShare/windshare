@@ -94,8 +94,8 @@ impl Desktop {
         } else {
             Language::safe_display_name(&first.name)
         };
-        let saved = if first.completed_bytes > 0 {
-            Some(locale.saved_bytes_label(first.completed_bytes))
+        let saved = if first.display_bytes() > 0 {
+            Some(locale.saved_bytes_label(first.display_bytes()))
         } else {
             None
         };

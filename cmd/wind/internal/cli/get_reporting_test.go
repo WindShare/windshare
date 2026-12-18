@@ -670,6 +670,7 @@ func TestReceiveItemFailureLabels(t *testing.T) {
 func TestReceivePausePromptAlignsHeadlineAndItemLabels(t *testing.T) {
 	startedJob := transfer.JobResult{
 		Progress: transfer.ReceiveProgressSnapshot{
+			Resume:        transfer.ResumeProgress{Known: true},
 			Discovery:     transfer.DiscoveryComplete,
 			CountersExact: true,
 		},

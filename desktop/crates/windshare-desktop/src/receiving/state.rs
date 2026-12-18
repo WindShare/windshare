@@ -49,7 +49,7 @@ impl PendingResumeTarget {
         Self {
             operation_id: transfer.operation_id.clone(),
             name,
-            saved_bytes: transfer.completed_bytes,
+            saved_bytes: transfer.display_bytes(),
             share_instance: transfer.share_instance.clone(),
         }
     }
