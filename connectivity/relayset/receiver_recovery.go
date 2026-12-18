@@ -71,11 +71,12 @@ type ReceiverRecoveryObservation struct {
 }
 
 type ReceiverRecovery struct {
-	options    ReceiverRecoveryOptions
-	mu         sync.Mutex
-	routes     map[string]*endpointRecovery
-	descriptor []byte
-	terminal   error
+	options      ReceiverRecoveryOptions
+	mu           sync.Mutex
+	routes       map[string]*endpointRecovery
+	stopSequence uint64
+	descriptor   []byte
+	terminal     error
 }
 
 type endpointRecovery struct {
@@ -83,6 +84,7 @@ type endpointRecovery struct {
 	generation uint64
 	failed     bool
 	disabled   error
+	stop       *receiverStopReport
 	backoff    endpointBackoff
 }
 
@@ -312,13 +314,18 @@ func (recovery *ReceiverRecovery) routeLocked(endpoint string) *endpointRecovery
 func (recovery *ReceiverRecovery) endpoints(endpoints []string) ([]string, error) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
+	return recovery.endpointsLocked(endpoints)
+}
+
+func (recovery *ReceiverRecovery) endpointsLocked(endpoints []string) ([]string, error) {
 	if recovery.terminal != nil {
 		return nil, recovery.terminal
 	}
 	eligible := make([]string, 0, len(endpoints))
 	var rejected []error
+	now := recovery.options.Clock.Now()
 	for _, endpoint := range endpoints {
-		if err := recovery.routeLocked(endpoint).disabled; err != nil {
+		if err := recovery.routeLocked(endpoint).rejection(now); err != nil {
 			rejected = append(rejected, err)
 		} else {
 			eligible = append(eligible, endpoint)
@@ -328,18 +335,6 @@ func (recovery *ReceiverRecovery) endpoints(endpoints []string) ([]string, error
 		return nil, &ReceiverJoinFailure{causes: rejected}
 	}
 	return eligible, nil
-}
-
-func (recovery *ReceiverRecovery) allRelaysStopped(candidates []string) bool {
-	recovery.mu.Lock()
-	defer recovery.mu.Unlock()
-	for _, endpoint := range candidates {
-		rejection, ok := errors.AsType[*relayv2.RelayError](recovery.routeLocked(endpoint).disabled)
-		if !ok || rejection == nil || rejection.Code != v2.ErrorStopped {
-			return false
-		}
-	}
-	return len(candidates) != 0 && recovery.terminal == nil
 }
 
 func (recovery *ReceiverRecovery) allRelaysFailedDescriptorAuth(candidates []string) bool {
@@ -390,7 +385,15 @@ func (recovery *ReceiverRecovery) recordFailure(endpoint string, err error) {
 	route := recovery.routeLocked(endpoint)
 	route.failed = true
 	if !retryable {
-		route.disabled = err
+		if rejection, ok := errors.AsType[*relayv2.RelayError](err); ok && rejection != nil && rejection.Code == v2.ErrorStopped {
+			recovery.stopSequence++
+			route.stop = &receiverStopReport{
+				cause: err, sequence: recovery.stopSequence,
+				probeAt: recovery.options.Clock.Now().Add(receiverStopProbeInterval),
+			}
+		} else {
+			route.disabled = err
+		}
 		return
 	}
 	if !backoff.until.Before(route.backoff.until) {
@@ -415,8 +418,8 @@ func (recovery *ReceiverRecovery) begin(endpoint string) (uint32, error) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
 	route := recovery.routeLocked(endpoint)
-	if route.disabled != nil {
-		return route.attempts, route.disabled
+	if rejection := route.rejection(recovery.options.Clock.Now()); rejection != nil {
+		return route.attempts, rejection
 	}
 	if route.backoff.cause != nil {
 		if route.backoff.until.After(recovery.options.Clock.Now()) {
@@ -465,6 +468,7 @@ func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase
 	route := recovery.routeLocked(endpoint)
 	recovered := false
 	if phase == ReceiverRecoveryConnected {
+		recovery.connectedLocked()
 		route.generation++
 		// Only connections following a prior failure or earlier generation are
 		// recoveries; a clean first attach after initial supersession is not.

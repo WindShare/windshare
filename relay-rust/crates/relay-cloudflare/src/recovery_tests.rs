@@ -121,6 +121,7 @@ fn stop_expiry_on_wake_or_next_event_keeps_the_object_watermark() {
         };
         let writes = host.writes;
         assert_eq!(host.last_session, 1);
+        assert_eq!(runtime.live_deadline(), None);
         assert_eq!(runtime.deadline(), Some(receipt.expires_at()));
         assert!(!runtime.can_collect());
         host.time = receipt.expires_at();

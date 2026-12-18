@@ -133,11 +133,14 @@ impl<O: Observer> Runtime<O> {
         self.authority.is_none() && self.deadline().is_none() && self.attachments.is_empty()
     }
 
+    pub fn live_deadline(&self) -> Option<UnixMillis> {
+        self.relay.deadline()
+    }
+
     pub fn deadline(&self) -> Option<UnixMillis> {
         // Each object owns its SQLite database. An abandoned receipt cannot
         // rely on a later request to trigger physical reclamation.
-        self.relay
-            .deadline()
+        self.live_deadline()
             .into_iter()
             .chain(self.relay.receipt_expiry())
             .min()

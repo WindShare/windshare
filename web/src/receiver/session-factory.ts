@@ -133,7 +133,7 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
   ): Promise<AttachedRelay> {
     this.#requireOpen()
     if (!this.relayBases.includes(relayBase)) throw new TypeError('Relay endpoint is not configured')
-    return this.#relayRecovery.attempt(relayBase, signal, () => this.#attachRelay(session, signal, relayBase))
+    return this.#relayRecovery.attach(relayBase, signal, () => this.#attachRelay(session, signal, relayBase))
   }
 
   async #attachRelay(

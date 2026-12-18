@@ -125,6 +125,7 @@ type Receiver struct {
 	prepared         *liveshare.PreparedReceiver
 	first            ReceiverConnection
 	remaining        int
+	stopCursor       uint64
 	failure          error
 	ready            chan struct{}
 	workers          sync.WaitGroup
@@ -176,11 +177,8 @@ func NewReceiver(ctx context.Context, config ReceiverConfig) (*Receiver, error) 
 		config.recovery, _ = NewReceiverRecovery(ReceiverRecoveryOptions{Clock: config.Clock})
 	}
 	candidates := config.Receiver.Capability.Relays
-	eligible, err := config.recovery.endpoints(candidates)
+	eligible, cursor, err := config.recovery.startWave(config)
 	if err != nil && config.ResolveEndpoints == nil {
-		if !config.incompleteCandidates && config.recovery.allRelaysStopped(candidates) {
-			err = errors.Join(ErrReceiverShareStopped, err)
-		}
 		return nil, err
 	}
 	lifetime, cancel := context.WithCancel(ctx)
@@ -193,6 +191,7 @@ func NewReceiver(ctx context.Context, config ReceiverConfig) (*Receiver, error) 
 		config:        config,
 		shareID:       share,
 		remaining:     len(eligible),
+		stopCursor:    cursor,
 		ready:         make(chan struct{}),
 	}
 	receiver.candidates = append([]string(nil), candidates...)
@@ -225,7 +224,7 @@ func (receiver *Receiver) WaitReady(ctx context.Context) (*receiversession.Runti
 // leave open the possibility of joining the same share again.
 func (receiver *Receiver) AllRelaysStopped() bool {
 	candidates, incomplete := receiver.candidateSnapshot()
-	return !incomplete && receiver.config.recovery.allRelaysStopped(candidates)
+	return !incomplete && receiver.config.recovery.allRelaysStopped(candidates, receiver.stopCursor)
 }
 
 func (receiver *Receiver) allRelaysFailedDescriptorAuth() bool {
@@ -589,6 +588,11 @@ func (receiver *Receiver) publishInitial(ctx context.Context, candidate *receive
 	return nil
 }
 func (receiver *Receiver) finishInitial(url string, err error) {
+	// Match publication lock order while deciding whether a cached stop
+	// needs confirmation before the last worker releases WaitReady.
+	recovery := receiver.config.recovery
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
 	receiver.remaining--
@@ -605,6 +609,13 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 	}
 	if url != "" && receiverEndpointRetryable(err) {
 		failure.retryEndpoints = append(failure.retryEndpoints, url)
+	}
+	if receiver.remaining == 0 && !receiver.incomplete && receiver.ctx.Err() == nil {
+		for _, endpoint := range recovery.recheckStopsLocked(receiver.candidates, receiver.stopCursor) {
+			receiver.remaining++
+			receiver.workers.Add(1)
+			go receiver.run(endpoint)
+		}
 	}
 	if receiver.remaining == 0 {
 		close(receiver.ready)

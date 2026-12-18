@@ -152,7 +152,7 @@ impl ShareRelayObject {
                 *ready.identity.share.as_bytes(),
                 ready.image.epoch.to_string(),
                 retirement,
-                ready.runtime.deadline(),
+                ready.runtime.live_deadline(),
             )
         };
         let now = io::now().0;
@@ -164,7 +164,8 @@ impl ShareRelayObject {
         self.registrations
             .retry_at
             .set(now.saturating_add(RETIREMENT_RETRY_MS));
-        // Idle shares need no second wake after a successful retirement.
+        // Only live work needs protection while Access is in flight. Scheduling
+        // receipt cleanup here would also arm the speculative retry on success.
         if let Some(deadline) = kernel_deadline {
             self.schedule().await.inspect_err(|error| {
                 worker::console_log!(

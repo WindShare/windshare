@@ -818,6 +818,7 @@ describe('TransferJob resumable interruption handling', () => {
     new BlockLaneAttemptsError([
       new BlockInactivityTimeoutError('receiving_fragments', 15_000, 0, { lane: { laneId: 1, laneEpoch: 0 } }),
     ]),
+    new RelayReceiverError('denied', { relayError: { code: RELAY_ERROR.accessDenied, retryAfterMilliseconds: 0 } }),
     new AggregateError([
       new RelayEndpointFailure('a', new RelayReceiverError('stopped', {
         relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },

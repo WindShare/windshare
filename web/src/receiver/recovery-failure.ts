@@ -23,14 +23,21 @@ export class StaleShareInstanceError extends Error {
   }
 }
 
+export class RelayDiscoveryPendingError extends Error {
+  constructor(cause?: unknown) {
+    super('Some relay aliases are not yet resolved', { cause })
+    this.name = 'RelayDiscoveryPendingError'
+  }
+}
+
 type ShareFailure = 'sender-stopped' | 'share-replaced' | 'session-failed'
-export type RelayRejection = 'relay-stopped' | 'access-denied' | 'rejected'
+export type RelayRejection = 'relay-stopped' | 'access-denied' | 'rejected' | 'invalid-data'
 export type RecoveryDisposition = ShareFailure | RelayRejection | 'retry' | 'unclassified'
 
 const MAX_RECOVERY_DEPTH = 8
 
 export function isRelayRejection(reason: RecoveryDisposition): reason is RelayRejection {
-  return reason === 'relay-stopped' || reason === 'access-denied' || reason === 'rejected'
+  return reason === 'relay-stopped' || reason === 'access-denied' || reason === 'rejected' || reason === 'invalid-data'
 }
 
 export function isShareWide(reason: RecoveryDisposition): reason is ShareFailure {
@@ -45,6 +52,7 @@ function combineFailures(reasons: readonly RecoveryDisposition[]): RecoveryDispo
   if (reasons.includes('session-failed')) return 'session-failed'
   if (reasons.length === 0 || reasons.includes('unclassified')) return 'unclassified'
   if (reasons.includes('retry')) return 'retry'
+  if (reasons.includes('invalid-data')) return 'invalid-data'
   if (reasons.every(reason => reason === 'relay-stopped')) return 'relay-stopped'
   if (reasons.every(reason => reason === 'access-denied')) return 'access-denied'
   return 'rejected'
@@ -63,6 +71,7 @@ function isTransientInterruption(error: unknown): boolean {
     error instanceof SessionHandshakeTimeoutError ||
     error instanceof GenerationRecoveryExhaustedError ||
     error instanceof RelayCooldownError ||
+    error instanceof RelayDiscoveryPendingError ||
     error instanceof WebRTCTransportError ||
     error instanceof WebRTCRemoteClosedError ||
     error instanceof WebRTCChannelClosedError
@@ -80,12 +89,16 @@ export function recoveryDisposition(error: unknown): RecoveryDisposition {
   return inspectFailure(error, 0)
 }
 
+function endpointDisposition(cause: RecoveryDisposition): RecoveryDisposition {
+  // Malformed data can retire a route during admission. Outside an endpoint
+  // attempt it may invalidate the transfer itself.
+  if (cause === 'invalid-data') return 'rejected'
+  return cause === 'unclassified' ? 'retry' : cause
+}
+
 function inspectFailure(error: unknown, depth: number): RecoveryDisposition {
   if (depth >= MAX_RECOVERY_DEPTH) return 'unclassified'
-  if (error instanceof RelayEndpointFailure) {
-    const cause = inspectFailure(error.cause, depth + 1)
-    return cause === 'unclassified' ? 'retry' : cause
-  }
+  if (error instanceof RelayEndpointFailure) return endpointDisposition(inspectFailure(error.cause, depth + 1))
   if (error instanceof AggregateError) {
     const result = combineFailures(error.errors.map(cause => inspectFailure(cause, depth + 1)))
     // Exhausting block lanes is itself a transport interruption, even when
@@ -95,7 +108,7 @@ function inspectFailure(error: unknown, depth: number): RecoveryDisposition {
   if (error instanceof SenderStoppedError) return 'sender-stopped'
   if (error instanceof StaleShareInstanceError) return 'share-replaced'
   if (isSessionFailure(error)) return 'session-failed'
-  if (isRejectedRelayData(error)) return 'rejected'
+  if (isRejectedRelayData(error)) return 'invalid-data'
   if (error instanceof RelayReceiverError) return relayDisposition(error.relayError?.code)
   return isTransientInterruption(error) ? 'retry' : 'unclassified'
 }

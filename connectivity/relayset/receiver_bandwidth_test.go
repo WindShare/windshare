@@ -88,10 +88,16 @@ func TestReceiverBandwidthWaitHonorsEachDeadline(t *testing.T) {
 	}
 	const longerWait = 45 * time.Second
 	start := clock.Now()
+	var shortDials atomic.Int32
 	config := receiverUnavailableConfig("long", "short")
 	config.Dial = func(_ context.Context, request relayv2.ReceiverConfig) (ReceiverConnection, error) {
 		delay := receiverSlowRetryDelay
 		if request.RelayBaseURL == "long" {
+			delay = longerWait
+		}
+		// The short route reports its first stop at 30s. Only once the long
+		// route also stops at 45s may the receiver confirm that earlier report.
+		if request.RelayBaseURL == "short" && shortDials.Add(1) == 3 {
 			delay = longerWait
 		}
 		if elapsed := clock.Now().Sub(start); elapsed > 0 {
@@ -103,7 +109,7 @@ func TestReceiverBandwidthWaitHonorsEachDeadline(t *testing.T) {
 		return nil, &framechannel.BandwidthWaitError{Cause: context.DeadlineExceeded, RetryAfter: delay}
 	}
 	_, err = recovery.Replace(t.Context(), config)
-	if !errors.Is(err, ErrReceiverShareStopped) || !slices.Equal(clock.waits, []time.Duration{receiverSlowRetryDelay, longerWait - receiverSlowRetryDelay}) {
+	if !errors.Is(err, ErrReceiverShareStopped) || shortDials.Load() != 3 || !slices.Equal(clock.waits, []time.Duration{receiverSlowRetryDelay, longerWait - receiverSlowRetryDelay}) {
 		t.Fatalf("replacement=%v waits=%v", err, clock.waits)
 	}
 }

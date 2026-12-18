@@ -344,7 +344,7 @@ test('production Go protocol clients observe revocation, managed TURN contract a
   assert.equal(upstream, 1, 'only the active fallback escalation may mint upstream TURN credentials');
 });
 
-test('abandoned registration retries cleanup after restart and stale cleanup cannot erase a new grant', { timeout: 30_000 }, async t => {
+async function pendingRegistration(t) {
   const configuration = options(password, origin, 'https://127.0.0.1', true);
   const mf = new Miniflare(configuration);
   t.after(() => mf.dispose());
@@ -373,7 +373,34 @@ test('abandoned registration retries cleanup after restart and stale cleanup can
   ws.send(init);
   await challenge;
   assert.deepEqual(await get('registrations'), [{ credential, share, generation: 1 }]);
-  await authority.fetch('https://internal/__test/hold-retirement');
+  const restart = async () => {
+    await mf.setOptions(configuration);
+    authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
+  };
+  return { mf, restart, get, post, cookie, created, credential, share, shareBytes, init, ws,
+    get authority() { return authority; } };
+}
+
+test('successful registration retirement schedules only receipt expiry', { timeout: 30_000 }, async t => {
+  const { mf, share, credential, get, ws } = await pendingRegistration(t);
+  const target = (await mf.getBindings('relay')).SHARES.getByName(share);
+  const retention = 24 * 60 * 60 * 1000;
+  const started = Date.now();
+  const stopped = await target.fetch('https://internal/internal/terminate', {
+    method: 'POST', body: JSON.stringify({ credential_id: credential }),
+  });
+  assert.equal(stopped.status, 200);
+  ws.close();
+  for (let i = 0; i < 100 && (await get('registrations')).length; i++) await delay(20);
+  assert.deepEqual(await get('registrations'), []);
+  const { alarm } = await (await target.fetch('https://internal/__test/share-storage')).json();
+  assert.ok(alarm >= started + retention && alarm <= Date.now() + retention, 'unexpected retirement wake at ' + alarm);
+});
+
+test('abandoned registration retries cleanup after restart and stale cleanup cannot erase a new grant', { timeout: 30_000 }, async t => {
+  const fixture = await pendingRegistration(t);
+  const { mf, get, post, cookie, created, credential, share, shareBytes, init, ws } = fixture;
+  await fixture.authority.fetch('https://internal/__test/hold-retirement');
   ws.close();
   let held;
   for (let i = 0; i < 100 && !held; i++) {
@@ -383,10 +410,9 @@ test('abandoned registration retries cleanup after restart and stale cleanup can
   assert.ok(held, 'closing an unfinished handshake did not schedule retirement');
   assert.equal((await get('registrations')).length, 1, 'failed cleanup lost the index entry');
 
-  await mf.setOptions(configuration);
-  const bindings = await mf.getBindings('relay');
-  authority = bindings.ACCESS.getByName('authority');
-  const target = bindings.SHARES.getByName(share);
+  await fixture.restart();
+  const { authority } = fixture;
+  const target = (await mf.getBindings('relay')).SHARES.getByName(share);
   assert.equal((await target.fetch('https://internal/__test/alarm')).status, 200);
   assert.deepEqual(await get('registrations'), []);
   const storage = async () => (await target.fetch('https://internal/__test/share-storage')).json();

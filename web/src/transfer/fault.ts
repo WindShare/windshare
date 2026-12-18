@@ -287,10 +287,11 @@ export function isBrowserCatalogStoreExhausted(error: unknown): boolean {
     error.storeExhausted
 }
 
-/** Only positive recovery evidence permits suspending output. Unknown errors
- * may be local I/O failures and must follow normal file failure handling. */
-export function isRecoverableTransferInterruption(error: unknown): boolean {
-  return recoveryDisposition(error) === 'retry'
+/** Exhausted relay access ends automatic dialing, but does not invalidate saved
+ * bytes. An explicit denial before any write should still surface as a denial. */
+export function shouldPreserveTransferProgress(error: unknown, hasProgress: boolean): boolean {
+  const reason = recoveryDisposition(error)
+  return reason === 'retry' || reason === 'rejected' || (reason === 'access-denied' && hasProgress)
 }
 
 const MAX_NATIVE_CAUSE_DEPTH = 8

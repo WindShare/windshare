@@ -20,10 +20,10 @@ import {
   TransferFaultError,
   TransferPauseError,
   TransferStopError,
-  isRecoverableTransferInterruption,
   isRevisionUnavailableError,
   isSourceBusyError,
   isSourceRevisionChangedError,
+  shouldPreserveTransferProgress,
   sourceFault,
   storagePauseReason,
 } from './fault'
@@ -348,7 +348,8 @@ async function handleFileError(
       return abortFile(ctx, writer, cause, outputFailureOutcome(ctx, cause))
     }
   }
-  if (ctx.output.capabilities.resumable && !ctx.signal.aborted && isRecoverableTransferInterruption(error)) {
+  if (ctx.output.capabilities.resumable && !ctx.signal.aborted &&
+      shouldPreserveTransferProgress(error, active?.hasProgress ?? false)) {
     return pauseFile(ctx, writer, active, error, { kind: 'paused', reason: 'interrupted' })
   }
   return abortFile(ctx, writer, error, terminalFileOutcome(error))

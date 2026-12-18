@@ -12,7 +12,10 @@ import {
   type MissingSelectionTarget,
 } from './discovery'
 import type { ActiveFileWrite } from './active-file-write'
-import { FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason, isRecoverableTransferInterruption, isStaleDirectoryError, storagePauseReason, transferFailureReason } from './fault'
+import {
+  FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason,
+  isStaleDirectoryError, shouldPreserveTransferProgress, storagePauseReason, transferFailureReason,
+} from './fault'
 import {
   isMemberFailureOutcome,
   transferSingleFile,
@@ -369,9 +372,7 @@ export class TransferJob {
 
   #discoveryInterrupted(error: unknown): boolean {
     if (this.#handleOutputFailure(error) || this.#abort.signal.aborted) return true
-    if (!this.#options.output.capabilities.resumable || !isRecoverableTransferInterruption(error)) return false
-    this.pause('interrupted')
-    return true
+    return this.#pauseForInterruption(error)
   }
 
   #handleDiscoveryError(error: unknown): void {
@@ -499,6 +500,9 @@ export class TransferJob {
         this.#recordMissing({ path: file.relativePath, reason: 'source-busy' })
         break
       case 'failed':
+        // An admission denial may precede this file's writer while another
+        // worker still has bytes to checkpoint.
+        if (transferFailureReason(outcome.error) === 'relay-access-denied' && this.#pauseForInterruption(outcome.error)) return
         this.#recordFailure(outcome.error)
         this.#recordMissing(outcome.error instanceof FileDestinationConflictError
           ? { path: file.relativePath, reason: 'destination-conflict', destinationPath: outcome.error.destinationPath }
@@ -510,6 +514,13 @@ export class TransferJob {
     this.#failedFiles += 1n
     this.#tracker.observeFileFailed()
     if (isMemberFailureOutcome(outcome)) this.#abortAllOrNothing()
+  }
+
+  #pauseForInterruption(error: unknown): boolean {
+    if (!this.#options.output.capabilities.resumable || this.#abort.signal.aborted) return false
+    if (!shouldPreserveTransferProgress(error, [...this.#activeWrites].some(write => write.hasProgress))) return false
+    this.pause('interrupted')
+    return true
   }
 
   #recordFailure(error: unknown): void {

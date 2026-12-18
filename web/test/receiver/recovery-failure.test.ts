@@ -22,7 +22,7 @@ import {
   recoveryRetry,
   stalledBlockLanes,
 } from '../../src/receiver/recovery-failure'
-import { isRecoverableTransferInterruption } from '../../src/transfer/fault'
+import { shouldPreserveTransferProgress } from '../../src/transfer/fault'
 import { RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
 
 function relayFailure(code: RelayErrorCode, retryAfterMilliseconds = 0) {
@@ -51,7 +51,7 @@ describe('receiver failure scope', () => {
       new AggregateError([stopped, new DOMException('timeout', 'TimeoutError')]),
     ]) {
       expect(isTerminalRecoveryFailure(retry)).toBe(false)
-      expect(isRecoverableTransferInterruption(retry)).toBe(true)
+      expect(shouldPreserveTransferProgress(retry, true)).toBe(true)
     }
     for (const terminal of [
       new AggregateError([stopped, new AggregateError([stopped])]),
@@ -59,10 +59,26 @@ describe('receiver failure scope', () => {
       new BlockLaneAttemptsError([mixed, new StaleShareInstanceError('different instance')]),
     ]) {
       expect(isTerminalRecoveryFailure(terminal)).toBe(true)
-      expect(isRecoverableTransferInterruption(terminal)).toBe(false)
+      expect(shouldPreserveTransferProgress(terminal, true)).toBe(false)
     }
-    expect(isRecoverableTransferInterruption(new AggregateError([mixed, new Error('disk full')]))).toBe(false)
-    expect(isRecoverableTransferInterruption(new AggregateError([]))).toBe(false)
+    expect(shouldPreserveTransferProgress(new AggregateError([mixed, new Error('disk full')]), true)).toBe(false)
+    expect(shouldPreserveTransferProgress(new AggregateError([]), true)).toBe(false)
+  })
+
+  it('preserves bytes when all routes are rejected without confirming a share end', () => {
+    const stopped = new RelayEndpointFailure('a', relayFailure(RELAY_ERROR.stopped))
+    const denied = relayFailure(RELAY_ERROR.accessDenied)
+    const malformed = new RelayProtocolError('malformed', 'Invalid relay frame')
+    for (const failure of [
+      denied, new AggregateError([stopped, denied]),
+      new AggregateError([stopped, new RelayEndpointFailure('b', malformed)]),
+    ]) {
+      expect(isTerminalRecoveryFailure(failure)).toBe(true)
+      expect(shouldPreserveTransferProgress(failure, true)).toBe(true)
+    }
+    expect(shouldPreserveTransferProgress(denied, false)).toBe(false)
+    expect(shouldPreserveTransferProgress(malformed, true)).toBe(false)
+    expect(shouldPreserveTransferProgress(new SessionRuntimeError('session', 'failed'), true)).toBe(false)
   })
 
   it.each([
@@ -147,7 +163,7 @@ describe('receiver failure scope', () => {
     const retry = new OperationRetryError()
     expect(retry).not.toBeInstanceOf(SessionRuntimeError)
     expect(isLaneRecoveryFailure(retry)).toBe(true)
-    expect(isRecoverableTransferInterruption(retry)).toBe(true)
+    expect(shouldPreserveTransferProgress(retry, true)).toBe(true)
     expect(isTerminalRecoveryFailure(retry)).toBe(false)
     expect(isShareRecoveryFailure(retry)).toBe(false)
   })
