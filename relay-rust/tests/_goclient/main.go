@@ -9,6 +9,7 @@ import (
 	"time"
 
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func main() {
@@ -50,6 +51,7 @@ func main() {
 	// the receiver still declares an asymmetric two-envelope byte budget.
 	f.init.ReceiveCapacity = v2.ReceiveCapacity{Frames: 32, EncodedBytes: 32 * maximumEnvelopeBytes}
 	rejectInvalidProofs(endpoint, f)
+	require(stopResult(endpoint, f) == relayv2.StopAbsent, "vacant STOP must leave the route available")
 	rejectJoin(endpoint, f, v2.ErrorNotFound)
 	sender := registerRuntime(endpoint, f, false)
 	defer sender.Close()

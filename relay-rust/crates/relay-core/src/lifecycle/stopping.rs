@@ -1,18 +1,19 @@
 //! Irreversible STOP transactions, independent of submitted delivery settlement.
 
 use crate::{
+    clock::UnixMillis,
     identifiers::{ShareInstance, ShareRoute, StopId},
     registration::Registration,
     stop::{StopAuthority, StopInit, Stopped},
 };
 
 use super::{
-    Action, ConnectionRef, Observer, OperationId, Record, Refusal, ShareLifecycle, State,
-    StoppedShare,
+    Action, ConnectionRef, Observer, OperationId, Record, Refusal, STOP_RETENTION, ShareLifecycle,
+    State, StoppedShare,
 };
 
 /// Exact authority fenced by STOP. Cleanup must never resolve a newer
-/// connection by slot ID or remove the share's permanent stop evidence.
+/// connection by slot ID or remove the share's stop evidence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StopCleanup {
     /// No current registration authority, including a grace already detached.
@@ -33,17 +34,20 @@ impl StopCleanup {
     }
 }
 
-/// The irrevocable stop fact and unfinished revocation barrier stored together.
-/// Delivery ledgers survive separately even after this transaction is complete.
+/// Identity shared by an unfinished transaction and its final receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct StopFact {
+    pub(super) route: ShareRoute,
+    pub(super) share_instance: ShareInstance,
+    pub(super) stop_id: StopId,
+}
+
+/// The revocation barrier must survive restart until cleanup succeeds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PendingStop {
     pub(super) origin: StopOrigin,
     pub(super) id: OperationId,
-    // Relay identity comes from the operation; storing it twice would make
-    // every lifecycle state and observation copy needlessly large.
-    pub(super) route: ShareRoute,
-    pub(super) share_instance: ShareInstance,
-    pub(super) stop_id: StopId,
+    pub(super) fact: StopFact,
     pub(super) cleanup: StopCleanup,
 }
 
@@ -54,15 +58,12 @@ pub(super) enum StopOrigin {
 }
 
 impl PendingStop {
-    pub(super) fn new(id: OperationId, stopped: StoppedShare, cleanup: StopCleanup) -> Self {
-        debug_assert_eq!(id.relay(), stopped.relay);
-        debug_assert_eq!(id.share(), stopped.route.share_id());
+    pub(super) fn new(id: OperationId, fact: StopFact, cleanup: StopCleanup) -> Self {
+        debug_assert_eq!(id.share(), fact.route.share_id());
         Self {
             origin: StopOrigin::Sender,
             id,
-            route: stopped.route,
-            share_instance: stopped.share_instance,
-            stop_id: stopped.stop_id,
+            fact,
             cleanup,
         }
     }
@@ -70,16 +71,6 @@ impl PendingStop {
     /// Actor-issued transaction identity and the requesting connection lifetime.
     pub const fn id(self) -> OperationId {
         self.id
-    }
-
-    /// The permanent fact that survives after cleanup.
-    pub const fn stopped(self) -> StoppedShare {
-        StoppedShare {
-            relay: self.id.relay(),
-            route: self.route,
-            share_instance: self.share_instance,
-            stop_id: self.stop_id,
-        }
     }
 
     /// Authority whose retirement must be confirmed before STOPPED.
@@ -91,6 +82,31 @@ impl PendingStop {
     /// The record stored before participant cleanup, retained on any failure.
     pub const fn record(self) -> Record {
         Record::Stopping(self)
+    }
+}
+
+/// A single immutable write, including the original retention deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StopCommit {
+    pending: PendingStop,
+    expires_at: UnixMillis,
+}
+
+impl StopCommit {
+    pub(super) fn new(pending: PendingStop, now: UnixMillis) -> Self {
+        Self {
+            pending,
+            expires_at: now.saturating_add(STOP_RETENTION),
+        }
+    }
+
+    /// Retries must write these exact bytes even after the deadline.
+    pub const fn stopped(self) -> StoppedShare {
+        StoppedShare {
+            relay: self.pending.id.relay(),
+            fact: self.pending.fact,
+            expires_at: self.expires_at,
+        }
     }
 }
 
@@ -109,8 +125,7 @@ pub enum StopStep {
 ///
 /// Hosts serialize durable record changes per share.
 /// Registration is conditional on absence; replacement and expiry require
-/// the exact prior record. Neither may replace or
-/// delete a stopping/stopped record, even if a callback arrives late.
+/// the exact prior record. A late expiry cannot delete a newer publication.
 ///
 /// Every step is idempotent. Failure or an ambiguous result is retried with the
 /// same identity, with host backoff; it never returns the share to service.
@@ -126,17 +141,18 @@ pub enum StopWork {
     /// neither connection closure nor settlement is required to finish this step.
     /// Keep stop evidence throughout cleanup.
     Retire(PendingStop),
-    /// Replace only this pending record with `pending.stopped().record()`.
+    /// Replace only this pending record with `commit.stopped().record()`.
     /// An identical final record also confirms completion. Only confirmed
     /// completion of this step authorizes STOPPED.
-    Commit(PendingStop),
+    Commit(StopCommit),
 }
 
 impl StopWork {
     /// The durable transaction this step belongs to.
     pub const fn pending(self) -> PendingStop {
         match self {
-            Self::Persist(pending) | Self::Retire(pending) | Self::Commit(pending) => pending,
+            Self::Persist(pending) | Self::Retire(pending) => pending,
+            Self::Commit(commit) => commit.pending,
         }
     }
 
@@ -199,13 +215,13 @@ impl<O: Observer> ShareLifecycle<O> {
         match self.state {
             State::Stopping(work) => {
                 return Action::Refused(
-                    match_stop(work.pending().stopped(), init)
+                    match_stop(work.pending().fact, init)
                         .err()
                         .unwrap_or(Refusal::StopPending),
                 );
             }
             State::Stopped(stopped) => {
-                return match match_stop(stopped, init) {
+                return match match_stop(stopped.fact, init) {
                     Ok(()) => acknowledge(connection, stopped),
                     Err(reason) => Action::Refused(reason),
                 };
@@ -221,8 +237,7 @@ impl<O: Observer> ShareLifecycle<O> {
         };
         let pending = PendingStop::new(
             self.operation(connection, sequence),
-            StoppedShare {
-                relay: self.relay,
+            StopFact {
                 route: init.route(),
                 share_instance: init.share_instance(),
                 stop_id: init.stop_id(),
@@ -263,8 +278,7 @@ impl<O: Observer> ShareLifecycle<O> {
         };
         let mut pending = PendingStop::new(
             self.operation(connection, sequence),
-            StoppedShare {
-                relay: self.relay,
+            StopFact {
                 route: registration.route(),
                 share_instance: registration.share_instance(),
                 stop_id,
@@ -279,7 +293,7 @@ impl<O: Observer> ShareLifecycle<O> {
 
     fn stop_cleanup(&self, init: &StopInit) -> Result<StopCleanup, Refusal> {
         let (registration, cleanup) = match self.state {
-            State::Vacant => return Ok(StopCleanup::None),
+            State::Vacant => return Err(Refusal::NotFound),
             // A reservation is not authenticated ownership. An attacker naming
             // another instance must not prevent the sender's valid STOP.
             State::Reserved(pending) => return Ok(StopCleanup::Reservation(pending.id)),
@@ -298,7 +312,12 @@ impl<O: Observer> ShareLifecycle<O> {
         Ok(cleanup)
     }
 
-    pub(super) fn finish_stop(&mut self, work: StopWork, result: StopResult) -> Action<'static> {
+    pub(super) fn finish_stop(
+        &mut self,
+        work: StopWork,
+        result: StopResult,
+        now: UnixMillis,
+    ) -> Action<'static> {
         if !matches!(self.state, State::Stopping(current) if current == work) {
             return Action::Refused(Refusal::StaleOperation);
         }
@@ -307,11 +326,12 @@ impl<O: Observer> ShareLifecycle<O> {
         }
         let next = match work {
             StopWork::Persist(pending) => StopWork::Retire(pending),
-            StopWork::Retire(pending) => StopWork::Commit(pending),
-            StopWork::Commit(pending) => {
-                self.state = State::Stopped(pending.stopped());
-                return match pending.origin {
-                    StopOrigin::Sender => acknowledge(pending.id.connection, pending.stopped()),
+            StopWork::Retire(pending) => StopWork::Commit(StopCommit::new(pending, now)),
+            StopWork::Commit(commit) => {
+                let stopped = commit.stopped();
+                self.state = State::Stopped(stopped);
+                return match commit.pending.origin {
+                    StopOrigin::Sender => acknowledge(commit.pending.id.connection, stopped),
                     StopOrigin::Administrator => Action::None,
                 };
             }
@@ -337,7 +357,7 @@ fn match_instance(
     }
 }
 
-fn match_stop(stopped: StoppedShare, init: &StopInit) -> Result<(), Refusal> {
+fn match_stop(stopped: StopFact, init: &StopInit) -> Result<(), Refusal> {
     match_instance(stopped.route, stopped.share_instance, init)?;
     if stopped.stop_id == init.stop_id() {
         Ok(())
@@ -349,6 +369,6 @@ fn match_stop(stopped: StoppedShare, init: &StopInit) -> Result<(), Refusal> {
 const fn acknowledge(connection: ConnectionRef, stopped: StoppedShare) -> Action<'static> {
     Action::Stopped(StopAcknowledgement {
         connection,
-        stopped: Stopped::new(stopped.stop_id),
+        stopped: Stopped::new(stopped.stop_id()),
     })
 }

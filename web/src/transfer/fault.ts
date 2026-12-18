@@ -314,7 +314,7 @@ const MAX_INTERRUPTION_INSPECTION_DEPTH = 8
  * Classifies transient transport, lane, session-recovery, and exhausted remote
  * revision-budget interruptions (capacity backpressure or lease replacement)
  * that should pause resumable backends rather than aborting saved progress.
- * Permanent share stops, protocol violations, revision drift, and local I/O
+ * Confirmed share stops, protocol violations, revision drift, and local I/O
  * faults return false so they keep their terminal semantics.
  */
 export function isRecoverableTransferInterruption(error: unknown, depth = 0): boolean {

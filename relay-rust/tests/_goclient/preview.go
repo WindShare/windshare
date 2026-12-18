@@ -85,7 +85,7 @@ func cloudflare(endpoint string, idle time.Duration) {
 		_ = conn.CloseNow()
 	}
 	stop(endpoint, f)
-	fmt.Println("PASS permanent STOP: fresh REGISTER and RESUME refused after object reset; duplicate STOP acknowledged")
+	fmt.Println("PASS retained STOP: fresh REGISTER and RESUME refused after object reset; duplicate STOP acknowledged")
 }
 
 func hibernatingDelivery(endpoint string, f fixture, sender *websocket.Conn, idle time.Duration) *deliverySession {

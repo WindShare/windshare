@@ -46,7 +46,9 @@ enum Dispatch {
 
 impl<O: Observer> ShareRelay<O> {
     pub(super) fn enqueue(&mut self, kind: TaskKind, _turn: &mut RelayStep) {
-        if !self.tasks.iter().any(|task| task.kind == kind) {
+        // Equal deletes on opposite sides of a publication have different
+        // expected records. Only adjacent obligations can share a completion.
+        if self.tasks.back().is_none_or(|task| task.kind != kind) {
             self.tasks.push_back(Task {
                 kind,
                 dispatch: Dispatch::Queued,

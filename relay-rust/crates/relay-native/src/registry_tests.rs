@@ -133,6 +133,53 @@ fn registry() -> (tempfile::TempDir, Registry, Fixture) {
     (directory, registry, fixture)
 }
 
+#[tokio::test]
+async fn serving_without_node_configuration_reaps_expired_receipts_without_actors() {
+    use crate::storage::Persistence;
+    let (directory, registry, fixture) = registry();
+    let share = fixture.identity().share;
+    for operation in fixture.works() {
+        registry.store.execute(share, &operation).unwrap();
+    }
+    let endpoint = registry.endpoint.clone();
+    drop(registry);
+    assert_reaped_without_actor(
+        Server::open(
+            endpoint,
+            OriginPolicy::default(),
+            SourcePolicy::default(),
+            ConnectionLimits::default(),
+            &directory.path().join("authority.sqlite"),
+        )
+        .unwrap(),
+        share,
+    )
+    .await;
+}
+
+async fn assert_reaped_without_actor(server: Server, share: ShareId) {
+    use crate::storage::Persistence;
+    assert!(server.registry.actors.lock().unwrap().is_empty());
+    let store = server.registry.store.clone();
+    let windshare_relay_core::lifecycle::Record::Stopped(receipt) =
+        store.load(share).unwrap().unwrap().record()
+    else {
+        panic!("receipt")
+    };
+    assert!(receipt.expires_at() < server.registry.environment.now());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reaped = async move {
+        while store.load(share).unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(TEST_BUDGET, server.serve(listener, reaped))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_waits_for_writer_destruction_and_fences_old_callbacks() {
     let (_directory, registry, fixture) = registry();

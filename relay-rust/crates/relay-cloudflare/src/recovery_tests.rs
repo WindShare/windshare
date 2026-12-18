@@ -79,3 +79,58 @@ fn authority_row_corruption_is_not_interpreted_as_absence() {
             .is_err()
     );
 }
+
+#[test]
+fn vacant_stop_never_writes_authority_or_schedules_an_alarm() {
+    let f = Fixture::new();
+    let mut host = Memory::new(&f);
+    host.time = f.time("stop");
+    host.seed = Some(f.seed("stop"));
+    let mut runtime = host.restore(1).unwrap();
+    host.open(&mut runtime, 2);
+    host.frame(&mut runtime, &f, 2, "stopInitB64");
+    host.frame(&mut runtime, &f, 2, "stopProofB64");
+    assert_eq!(host.writes, 0);
+    assert_eq!(
+        host.sent.last().unwrap().1,
+        windshare_relay_core::error_frame::ErrorFrame::NotFound.encode()
+    );
+    assert_eq!(runtime.deadline(), None);
+    assert!(host.initialized);
+}
+
+#[test]
+fn stop_expiry_on_wake_or_next_event_keeps_the_object_watermark() {
+    let f = Fixture::new();
+    for cold in [true, false] {
+        let mut host = Memory::new(&f);
+        host.time = f.time("stop");
+        host.seed = Some(f.seed("stop"));
+        let mut runtime = host.restore(1).unwrap();
+        host.open(&mut runtime, 2);
+        host.frame(&mut runtime, &f, 2, "stopInitB64");
+        host.time = f.time("");
+        host.seed = Some(f.seed(""));
+        host.registered(&mut runtime, &f);
+        host.open(&mut runtime, 3);
+        host.frame(&mut runtime, &f, 3, "joinB64");
+        host.frame(&mut runtime, &f, 2, "stopProofB64");
+        let Record::Stopped(receipt) = host.stored.as_ref().unwrap().record() else {
+            panic!("receipt")
+        };
+        let writes = host.writes;
+        assert_eq!(host.last_session, 1);
+        assert_eq!(runtime.deadline(), None);
+        host.time = receipt.expires_at();
+        if cold {
+            runtime = host.restore(2).unwrap();
+        } else {
+            runtime.event(&mut host, Input::Tick).unwrap();
+        }
+        assert!(host.stored.is_none());
+        assert_eq!(host.writes, writes + 1);
+        assert_eq!(runtime.deadline(), None);
+        assert_eq!(host.last_session, 1);
+        assert!(host.initialized);
+    }
+}

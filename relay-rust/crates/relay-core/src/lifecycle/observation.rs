@@ -27,7 +27,7 @@ pub enum Phase {
     Grace,
     /// An irreversible STOP still needs durable recording or exact cleanup.
     Stopping,
-    /// The share instance was permanently stopped.
+    /// The relay retains a receipt for the revoked route.
     Stopped,
 }
 
@@ -52,7 +52,7 @@ pub enum ObservedEvent {
     Resume,
     /// The route's owner connection ended without STOP.
     OwnerDisconnected,
-    /// An authenticated sender requested permanent retirement.
+    /// An authenticated sender requested route revocation.
     Stop(StopId),
     /// Host evidence about one phase of irreversible retirement.
     StopFinished {
@@ -98,6 +98,8 @@ pub enum Decision {
     Stopped,
     /// Removed a grace route whose sender never resumed.
     Lapsed,
+    /// A receipt reached its absolute retention boundary.
+    StopExpired(StopId),
     /// Allowed receiver admission.
     JoinReady,
     /// Created an exact receiver admission and permit generation.
@@ -251,6 +253,7 @@ pub(super) const fn decision(action: &Action<'_>) -> Decision {
             cleanup: work.pending().cleanup(),
         },
         Action::Stopped(_) => Decision::Stopped,
+        Action::RemoveStopped(stopped) => Decision::StopExpired(stopped.stop_id()),
         Action::JoinReady(_) => Decision::JoinReady,
         Action::Joined(joined) => Decision::Joined(joined.session.key()),
         Action::Released(_) => Decision::Released,

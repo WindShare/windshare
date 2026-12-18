@@ -40,7 +40,7 @@ interface JoinFailure {
 
 const UNAVAILABLE_MESSAGES = {
   bandwidth: 'The connection timed out while waiting for relay bandwidth.',
-  unreachable: 'The sender is temporarily unreachable. Retry or continue waiting; the link may still be valid.',
+  unreachable: 'The connection timed out. The share may be temporarily unavailable or may have ended.',
 } satisfies Record<InitialJoinReason, string>
 
 export class InitialJoinUnavailableError extends Error {

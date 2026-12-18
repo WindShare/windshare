@@ -26,8 +26,8 @@ const receiverRetryDelay = 250 * time.Millisecond
 
 var ErrReceiverAuthentication = errors.New("receiver relay authentication failed")
 
-// ReceiverJoinFailure retains endpoint authority boundaries. One permanently
-// rejected endpoint cannot veto recovery through an independently failed relay.
+// ReceiverJoinFailure retains endpoint authority boundaries. A terminal
+// response from one endpoint cannot veto recovery through an independently failed relay.
 type ReceiverJoinFailure struct {
 	causes         []error
 	retryEndpoints []string

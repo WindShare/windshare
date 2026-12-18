@@ -35,14 +35,20 @@ pub(super) fn apply(
         return Ok(next);
     }
     if let Some(stored) = &next {
+        let expiry = match stored.record() {
+            super::Record::Stopped(stopped) => {
+                Some(super::retention::timestamp(stopped.expires_at()))
+            }
+            _ => None,
+        };
         connection.execute(
-            "INSERT INTO shares (share, record, descriptor) VALUES (?1, ?2, ?3)
+            "INSERT INTO shares (share, record, descriptor, stopped_expires_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(share) DO UPDATE SET record=excluded.record,
-                descriptor=excluded.descriptor",
+                descriptor=excluded.descriptor, stopped_expires_at=excluded.stopped_expires_at",
             params![
                 share.as_bytes(),
                 stored.record().encode().as_bytes(),
-                stored.descriptor()
+                stored.descriptor(), expiry
             ],
         )?;
     } else {

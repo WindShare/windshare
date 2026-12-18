@@ -44,7 +44,9 @@ pub use record::{
 #[cfg(feature = "hibernation")]
 pub use restoration::{Restoration, SessionRestore};
 pub use session::Joined;
-pub use stopping::{PendingStop, StopAcknowledgement, StopCleanup, StopResult, StopStep, StopWork};
+pub use stopping::{
+    PendingStop, StopAcknowledgement, StopCleanup, StopCommit, StopResult, StopStep, StopWork,
+};
 
 use core::{num::NonZeroU64, time::Duration};
 
@@ -58,6 +60,9 @@ use operation::Pending;
 
 /// Time reserved for a disconnected sender to detect loss and resume its share.
 pub const SENDER_GRACE: Duration = Duration::from_secs(60);
+
+/// How long the relay answers with a receipt after the revocation barrier.
+pub const STOP_RETENTION: Duration = Duration::from_hours(24);
 
 #[derive(Debug)]
 enum State {
@@ -214,8 +219,21 @@ impl<O: Observer> ShareLifecycle<O> {
         }
     }
 
-    /// Returns the next absolute deadline. Expiry never cancels an outstanding
-    /// durable write; ordered grace/STOP work follows its exact confirmation.
+    /// Fresh admission can race a sleeping host's grace or reservation timer.
+    pub(crate) fn resident_at(&self, now: UnixMillis) -> Option<crate::access::Attribution> {
+        match self.state {
+            State::Reserved(pending) if now >= pending.deadline => None,
+            State::Grace(grace) if now >= grace.deadline => None,
+            _ => self.registration_attribution(),
+        }
+    }
+
+    pub(crate) fn stop_expired(&self, now: UnixMillis) -> bool {
+        matches!(self.state, State::Stopped(stopped) if now >= stopped.expires_at())
+    }
+
+    /// Returns the next active deadline. Receipts expire lazily without a wakeup.
+    /// An outstanding write still precedes ordered grace and STOP work.
     pub const fn deadline(&self) -> Option<UnixMillis> {
         match self.state {
             State::Reserved(pending) => Some(pending.deadline),
@@ -228,11 +246,16 @@ impl<O: Observer> ShareLifecycle<O> {
     /// Applies one event. Authentication happens in `ControlHandshake`; host
     /// ownership completions cannot substitute for an authenticated upload.
     pub fn handle<'f>(&mut self, event: Event<'f>, now: UnixMillis) -> Effects<'f> {
-        // STOP must retain the exact cleanup obligation even at an expired
-        // reservation/grace boundary. A refused STOP still runs normal expiry.
         let owner_before = self.session_owner();
-        let is_stop = matches!(event, Event::Stop { .. } | Event::Terminate { .. });
-        let mut expiration = if is_stop { None } else { self.expire(now) };
+        // An authenticated publication can already have reached storage. STOP
+        // owns that exact writer even if confirmation missed its deadline.
+        let stop_activation = matches!(self.state, State::Activating(_))
+            && matches!(event, Event::Stop { .. } | Event::Terminate { .. });
+        let mut expiration = if stop_activation {
+            None
+        } else {
+            self.expire(now)
+        };
         let before = self.phase();
         let (observed, operation, connection) = event_context(&event);
         let action = match event {
@@ -260,7 +283,7 @@ impl<O: Observer> ShareLifecycle<O> {
                 credential,
                 stop_id,
             } => self.terminate(credential, stop_id),
-            Event::StopFinished { work, result } => self.finish_stop(work, result),
+            Event::StopFinished { work, result } => self.finish_stop(work, result, now),
             Event::CheckJoin(share) => self.join(share),
             Event::Join { request, session } => self.join_session(request, session, now),
             Event::Tick => Action::None,
@@ -281,7 +304,9 @@ impl<O: Observer> ShareLifecycle<O> {
             before,
             decision(&action),
         );
-        if is_stop && matches!(action, Action::Refused(_)) {
+        // A refused termination leaves activation subject to its normal
+        // deadline. A late final write may already be past retention.
+        if stop_activation || self.stop_expired(now) {
             expiration = self.expire(now);
         }
         let revocation = self.session_revocation(owner_before);
@@ -313,12 +338,11 @@ impl<O: Observer> ShareLifecycle<O> {
             State::Vacant => {}
             State::Stopping(_) => return Action::Refused(Refusal::StopPending),
             State::Stopped(stopped)
-                if stopped.share_instance == init.registration().share_instance() =>
+                if stopped.share_instance() == init.registration().share_instance() =>
             {
                 return Action::Refused(Refusal::Stopped);
             }
-            // A stopped share ID also stays occupied for every other instance:
-            // its single record is the permanent STOP evidence.
+            // Another instance must not overwrite a retained receipt.
             _ => return Action::Refused(Refusal::Occupied),
         }
         let Some(sequence) = self.next_sequence() else {
@@ -476,8 +500,8 @@ impl<O: Observer> ShareLifecycle<O> {
             ),
             State::Stopping(_) => return Err(Refusal::StopPending),
             State::Stopped(stopped) => {
-                let retired = stopped.route == registration.route()
-                    && stopped.share_instance == registration.share_instance();
+                let retired = stopped.route() == registration.route()
+                    && stopped.share_instance() == registration.share_instance();
                 return Err(if retired {
                     Refusal::Stopped
                 } else {
@@ -552,6 +576,14 @@ impl<O: Observer> ShareLifecycle<O> {
             State::Grace(route) if now >= route.deadline => {
                 self.state = State::Vacant;
                 (None, Expiration::Lapsed(route.route), Decision::Lapsed)
+            }
+            State::Stopped(stopped) if now >= stopped.expires_at() => {
+                self.state = State::Vacant;
+                (
+                    None,
+                    Expiration::Stopped(stopped),
+                    Decision::StopExpired(stopped.stop_id()),
+                )
             }
             _ => return None,
         };

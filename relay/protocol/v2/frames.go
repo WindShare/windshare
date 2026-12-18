@@ -275,7 +275,8 @@ func ParseStopProof(encoded []byte) (StopProof, error) {
 	return frame, nil
 }
 
-// Stopped confirms durable permanent revocation and unsubmitted-queue discard.
+// Stopped confirms durable route revocation and unsubmitted-queue discard.
+// The relay retains this receipt for 24 hours.
 // It does not acknowledge delivery settlement or recall already-submitted bytes.
 // StopID identifies the idempotent STOP transaction, not a delivery counter.
 type Stopped struct{ StopID StopID }

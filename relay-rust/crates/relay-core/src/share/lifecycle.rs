@@ -15,6 +15,17 @@ impl<O: Observer> ShareRelay<O> {
         self.lifecycle.registration_attribution()
     }
 
+    /// The principal whose slot is still occupied at admission time.
+    pub fn resident_at(&self, now: UnixMillis) -> Option<crate::access::Attribution> {
+        self.lifecycle.resident_at(now)
+    }
+
+    /// Authorization precedes the input that discovers a lazy expiration.
+    pub fn has_stop_fence(&self, now: UnixMillis) -> bool {
+        matches!(self.lifecycle.phase(), Phase::Stopping | Phase::Stopped)
+            && !self.lifecycle.stop_expired(now)
+    }
+
     pub(super) fn handle_lifecycle<'f>(
         &mut self,
         event: Event<'f>,
@@ -36,6 +47,9 @@ impl<O: Observer> ShareRelay<O> {
                     self.action(Action::Detached(route), None, now, step);
                 }
                 Expiration::Released(id) => self.close(id.connection(), step),
+                Expiration::Stopped(stopped) => {
+                    self.action(Action::RemoveStopped(stopped), None, now, step);
+                }
                 Expiration::Lapsed(_) => self.enqueue(
                     TaskKind::Write {
                         next: None,
@@ -123,6 +137,16 @@ impl<O: Observer> ShareRelay<O> {
                     step,
                 );
             }
+            Action::RemoveStopped(stopped) => {
+                debug_assert_eq!(self.stored, Some(stopped.record()));
+                self.enqueue(
+                    TaskKind::Write {
+                        next: None,
+                        after: AfterWrite::None,
+                    },
+                    step,
+                );
+            }
             Action::Stop(work) => self.stop_work(work, now, step),
             Action::Stopped(ack) => {
                 if self.generations.connection(&ack.connection()).is_some() {
@@ -167,9 +191,9 @@ impl<O: Observer> ShareRelay<O> {
                 },
                 step,
             ),
-            StopWork::Commit(pending) => self.enqueue(
+            StopWork::Commit(commit) => self.enqueue(
                 TaskKind::Write {
-                    next: Some(pending.stopped().record()),
+                    next: Some(commit.stopped().record()),
                     after: AfterWrite::Stop(Box::new(work)),
                 },
                 step,

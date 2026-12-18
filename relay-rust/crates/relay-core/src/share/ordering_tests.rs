@@ -322,3 +322,147 @@ fn stale_completion_and_generation_feedback_cannot_release_new_occupancy() {
         );
     }
 }
+
+fn retained_record(f: &Fixture) -> crate::lifecycle::StoppedShare {
+    let mut relay = f.relay();
+    f.prepare_stop(&mut relay);
+    f.register(&mut relay);
+    let persist = work(&f.stop(&mut relay));
+    let commit = work(&complete(&mut relay, &persist, f.at));
+    let Record::Stopped(stopped) = next_record(&commit) else {
+        panic!("receipt")
+    };
+    stopped
+}
+
+fn assert_delete(step: &RelayStep, expected: Record) -> Work {
+    let deletion = work(step);
+    assert!(matches!(&deletion.operation, Storage::CompareExchange {
+        expected: Some(record), next: None
+    } if **record == expected));
+    deletion
+}
+
+#[test]
+fn cold_or_resident_expiry_removes_only_the_retained_record_without_a_timer() {
+    let f = Fixture::new();
+    let receipt = retained_record(&f);
+    let end = receipt.expires_at();
+    for at in [f.at, end] {
+        let (mut relay, initial) = Relay::restore(
+            f.identity(2),
+            Fixture::limits(),
+            Some(receipt.record()),
+            Trace::default(),
+            at,
+        )
+        .unwrap();
+        assert_eq!(initial.deadline, None);
+        assert!(!relay.has_stop_fence(end));
+        let step = if at == end {
+            initial
+        } else {
+            assert!(relay.has_stop_fence(at));
+            assert!(initial.outputs.is_empty());
+            relay.handle(Input::Connected(connection(2)), end)
+        };
+        let delete = assert_delete(&step, receipt.record());
+        let _ = complete(&mut relay, &delete, end);
+        assert!(relay.stored.is_none());
+        assert!(relay.handle(Input::Tick, end).outputs.is_empty());
+    }
+}
+
+#[cfg(feature = "hibernation")]
+#[test]
+fn hibernated_expiry_preserves_session_watermark() {
+    let f = Fixture::new();
+    let receipt = retained_record(&f);
+    let (relay, initial) = Relay::restore_hibernated(
+        f.identity(2),
+        Fixture::limits(),
+        &Hibernated {
+            record: Some(receipt.record()),
+            last_session: 42,
+            surviving: &[],
+            connections: &[],
+        },
+        Trace::default(),
+        receipt.expires_at(),
+    )
+    .unwrap();
+    assert_delete(&initial, receipt.record());
+    assert_eq!(relay.last_session(), 42);
+    assert_eq!(initial.deadline, None);
+}
+
+#[test]
+fn replayed_proof_cannot_publish_after_a_receipt_expires() {
+    let f = Fixture::new();
+    let receipt = retained_record(&f);
+    let end = receipt.expires_at();
+    let (mut relay, initial) = Relay::restore(
+        f.identity(2),
+        Fixture::limits(),
+        Some(receipt.record()),
+        Trace::default(),
+        end,
+    )
+    .unwrap();
+    let first = assert_delete(&initial, receipt.record());
+    let _ = relay.handle(Input::Connected(connection(3)), end);
+    let challenge = f.control(&mut relay, connection(3), "registerInitB64", end);
+    assert!(matches!(
+        challenge.outputs.as_slice(),
+        [Output::ChallengeNeeded(_)]
+    ));
+    let _ = relay.handle(
+        Input::Challenge {
+            request: super::challenge(&challenge),
+            seed: challenge_seed(f.text("challengeIdB64"), f.text("challengeNonceB64")),
+        },
+        end,
+    );
+    let stale = f.control(&mut relay, connection(3), "registerProofB64", end);
+    assert!(stale.outputs.iter().any(|o| matches!(o, Output::Close(_))));
+    let _ = complete(&mut relay, &first, end);
+    assert!(relay.stored.is_none());
+    assert!(relay.registration_attribution().is_none());
+}
+
+#[test]
+fn a_second_expiration_survives_an_earlier_delete_still_in_flight() {
+    let f = Fixture::new();
+    // A grace delete and a later grace delete have the same queue payload
+    // but must compare against distinct ownership records.
+    let published = f.register(&mut f.relay());
+    let previous =
+        UnixMillis(f.at.0 - u64::try_from(crate::lifecycle::SENDER_GRACE.as_millis()).unwrap());
+    let (_, lost) = Relay::restore(
+        f.identity(2),
+        Fixture::limits(),
+        Some(published),
+        Trace::default(),
+        previous,
+    )
+    .unwrap();
+    let expired = next_record(&work(&lost));
+    let (mut relay, initial) = Relay::restore(
+        f.identity(3),
+        Fixture::limits(),
+        Some(expired),
+        Trace::default(),
+        f.at,
+    )
+    .unwrap();
+    let first = assert_delete(&initial, expired);
+    assert!(f.upload(&mut relay).outputs.is_empty());
+    let _ = relay.handle(Input::Disconnected(connection(1)), f.at);
+    let end = f.at.saturating_add(crate::lifecycle::SENDER_GRACE);
+    let _ = relay.handle(Input::Tick, end);
+    let publish = work(&complete(&mut relay, &first, end));
+    let detach = work(&complete(&mut relay, &publish, end));
+    let second = assert_delete(&complete(&mut relay, &detach, end), next_record(&detach));
+    let _ = complete(&mut relay, &second, end);
+    assert!(relay.stored.is_none());
+}

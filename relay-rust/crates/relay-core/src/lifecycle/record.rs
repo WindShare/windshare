@@ -10,7 +10,7 @@
 //!
 //! Losing the owner stores the lost ownership and an absolute grace deadline.
 //! Only a restore that finds the stored owner gone derives one, so later
-//! restores never extend it. STOP first persists its permanent fact together
+//! restores never extend it. STOP first persists its intent together
 //! with the exact cleanup obligation, then replaces it with Stopped only after
 //! cleanup. Restoring Stopping repeats cleanup; it never re-adopts survivors.
 
@@ -26,13 +26,14 @@ use crate::{
     wire::{Reader, Writer},
 };
 
+use super::stopping::StopFact;
 use super::{
     ConnectionRef, Incarnation, OperationId, OwnershipEpoch, OwnershipId, PendingStop, StopCleanup,
 };
 
 /// Persisted layout version. Decoders refuse every other value, so a future
 /// layout can never be misread as this one.
-const FORMAT: u8 = 7;
+const FORMAT: u8 = 8;
 
 const PUBLISHED: u8 = 2;
 const GRACE: u8 = 3;
@@ -173,16 +174,20 @@ impl GraceRoute {
     }
 }
 
-/// A share instance its sender permanently retired on this relay.
+/// Time-bounded evidence that this route was revoked on this relay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoppedShare {
     pub(super) relay: RelayIdentity,
-    pub(super) route: ShareRoute,
-    pub(super) share_instance: ShareInstance,
-    pub(super) stop_id: StopId,
+    pub(super) fact: StopFact,
+    pub(super) expires_at: UnixMillis,
 }
 
 impl StoppedShare {
+    /// Absolute boundary at which this receipt ceases to block registration.
+    pub const fn expires_at(&self) -> UnixMillis {
+        self.expires_at
+    }
+
     /// The final record, stored only after exact participant cleanup.
     pub const fn record(self) -> Record {
         Record::Stopped(self)
@@ -190,17 +195,17 @@ impl StoppedShare {
 
     /// Returns the retired route.
     pub const fn route(&self) -> ShareRoute {
-        self.route
+        self.fact.route
     }
 
-    /// Returns the content instance that can never publish or resume again.
+    /// Returns the content instance covered by the receipt.
     pub const fn share_instance(&self) -> ShareInstance {
-        self.share_instance
+        self.fact.share_instance
     }
 
     /// Returns the identifier of the STOP that retired the instance.
     pub const fn stop_id(&self) -> StopId {
-        self.stop_id
+        self.fact.stop_id
     }
 }
 
@@ -219,15 +224,17 @@ pub enum Record {
     /// Stored before STOP cleanup, retaining its exact participants across
     /// restart. It may become Stopped, never a live route or an absent record.
     Stopping(PendingStop),
-    /// Stored after the STOP revocation barrier and before STOPPED; never removed.
+    /// Stored after the STOP revocation barrier and before STOPPED until expiry.
     /// This record does not assert that delivery occupancy has been settled.
     Stopped(StoppedShare),
 }
 
 impl Record {
     /// Stable codec prefix and size used by durable indexes to skip completed STOPs.
-    pub const STOPPED_ENCODING: ([u8; 2], usize) =
-        ([FORMAT, STOPPED], HEADER_BYTES + STOP_FACT_BYTES);
+    pub const STOPPED_ENCODING: ([u8; 2], usize) = (
+        [FORMAT, STOPPED],
+        HEADER_BYTES + STOP_FACT_BYTES + size_of::<u64>(),
+    );
 
     /// Only live and recoverable routes carry a sender contribution identity.
     pub const fn live_attribution(&self) -> Option<crate::access::Attribution> {
@@ -254,7 +261,7 @@ impl Record {
             Self::Published(owned) => owned.route.registration.route().share_id(),
             Self::Grace(grace) => grace.route.registration.route().share_id(),
             Self::Stopping(pending) => pending.id().share(),
-            Self::Stopped(stopped) => stopped.route.share_id(),
+            Self::Stopped(stopped) => stopped.route().share_id(),
         }
     }
 
@@ -283,7 +290,7 @@ impl Record {
                 put_ownership(&mut out, grace.epoch, grace.owner);
             }
             Self::Stopping(pending) => {
-                put_stopped(&mut out, pending.stopped());
+                put_fact(&mut out, pending.fact);
                 put_operation(&mut out, pending.id);
                 out.put(&[match pending.origin {
                     super::stopping::StopOrigin::Sender => 0,
@@ -291,7 +298,10 @@ impl Record {
                 }]);
                 put_cleanup(&mut out, pending.cleanup);
             }
-            Self::Stopped(stopped) => put_stopped(&mut out, *stopped),
+            Self::Stopped(stopped) => {
+                put_fact(&mut out, stopped.fact);
+                out.put(&stopped.expires_at.0.to_be_bytes());
+            }
         }
         EncodedRecord(out)
     }
@@ -324,7 +334,7 @@ impl Record {
                 owner: read_connection(&mut body)?,
             }),
             STOPPING => {
-                let stopped = read_stopped(&mut body, relay, share_id)?;
+                let stopped = read_fact(&mut body, share_id)?;
                 let share = stopped.route.share_id();
                 let id = read_operation(&mut body, relay, share)?;
                 let origin = match take::<1>(&mut body)?[0] {
@@ -337,7 +347,11 @@ impl Record {
                 pending.origin = origin;
                 Self::Stopping(pending)
             }
-            STOPPED => Self::Stopped(read_stopped(&mut body, relay, share_id)?),
+            STOPPED => Self::Stopped(StoppedShare {
+                relay,
+                fact: read_fact(&mut body, share_id)?,
+                expires_at: UnixMillis(u64::from_be_bytes(take(&mut body)?)),
+            }),
             _ => return Err(RecordError::Kind),
         };
         body.finish().map_err(|_| RecordError::Length)?;
@@ -393,7 +407,7 @@ impl Error for RecordError {}
 
 /// Why a stored record cannot construct a share's lifecycle.
 ///
-/// The record may be the only evidence of a published route or a permanent
+/// The record may be the only evidence of a published route or a pending
 /// STOP, so hosts must never substitute a vacant share for it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RestoreError {
@@ -418,7 +432,7 @@ impl fmt::Display for RestoreError {
 
 impl Error for RestoreError {}
 
-fn put_stopped(out: &mut Writer<MAX_RECORD_BYTES>, stopped: StoppedShare) {
+fn put_fact(out: &mut Writer<MAX_RECORD_BYTES>, stopped: StopFact) {
     out.put(stopped.share_instance.as_bytes())
         .put(stopped.route.pk_hash().as_bytes())
         .put(stopped.stop_id.as_bytes());
@@ -440,14 +454,9 @@ fn put_cleanup(out: &mut Writer<MAX_RECORD_BYTES>, cleanup: StopCleanup) {
     }
 }
 
-fn read_stopped(
-    body: &mut Reader<'_>,
-    relay: RelayIdentity,
-    share_id: [u8; 12],
-) -> Result<StoppedShare, RecordError> {
+fn read_fact(body: &mut Reader<'_>, share_id: [u8; 12]) -> Result<StopFact, RecordError> {
     let share_instance = instance(body)?;
-    Ok(StoppedShare {
-        relay,
+    Ok(StopFact {
         route: route(share_id, take(body)?)?,
         share_instance,
         stop_id: StopId::new(take(body)?).ok_or(RecordError::Field)?,

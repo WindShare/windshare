@@ -176,3 +176,34 @@ fn resident_inventory_tracks_live_attributions_across_recovery_and_stop() {
     }
     assert!(database.resident_inventory().is_empty());
 }
+
+#[test]
+fn indexed_expiry_is_inclusive_and_stale_deletes_never_erase_republication() {
+    use windshare_relay_core::clock::UnixMillis;
+    let fixture = Fixture::new();
+    let identity = fixture.identity();
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::open(&directory.path().join("expiry.sqlite"), identity.relay).unwrap();
+    let works = fixture.works();
+    for operation in &works {
+        db.execute(identity.share, operation).unwrap();
+    }
+    let record = db.load(identity.share).unwrap().unwrap().record();
+    let Record::Stopped(receipt) = record else {
+        panic!("receipt")
+    };
+    let expiry = receipt.expires_at();
+    assert_eq!(db.recoverable_records(0).unwrap(), []);
+    assert_eq!(db.expire_stopped(UnixMillis(expiry.0 - 1)).unwrap(), 0);
+    assert_eq!(db.expire_stopped(expiry).unwrap(), 1);
+    let lazy = Storage::CompareExchange {
+        expected: Some(Box::new(record)),
+        next: None,
+    };
+    assert!(db.execute(identity.share, &lazy).unwrap().is_none());
+    let published = db.execute(identity.share, &works[0]).unwrap();
+    assert!(db.execute(identity.share, &lazy).is_err());
+    assert_eq!(retention::timestamp(UnixMillis(u64::MAX)), i64::MAX);
+    assert_eq!(db.expire_stopped(UnixMillis(u64::MAX)).unwrap(), 0);
+    assert_eq!(db.load(identity.share).unwrap(), published);
+}

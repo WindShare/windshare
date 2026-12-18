@@ -87,8 +87,24 @@ impl<O: Observer> ShareRelay<O> {
         gate: &mut impl RoleGate,
     ) -> RelayStep {
         let mut step = RelayStep::default();
-        self.expire(now, &mut step);
+        // Let the lifecycle fence an in-flight writer before activation
+        // timeout detaches it. The STOP handshake checks its own deadline.
+        let stop_activation = self.lifecycle.phase() == crate::lifecycle::Phase::Activating
+            && match &input {
+                Input::Terminate { .. } => true,
+                Input::Control { frame, .. } => {
+                    crate::ingress::FrameKind::classify(frame)
+                        == crate::ingress::FrameKind::StopProof
+                }
+                _ => false,
+            };
+        if !stop_activation {
+            self.expire(now, &mut step);
+        }
         let result = self.apply(input, now, &mut step, gate);
+        if stop_activation {
+            self.expire(now, &mut step);
+        }
         self.flush_lifecycle();
         self.progress_stop(now, &mut step);
         self.start_work(now, &mut step);
@@ -255,6 +271,9 @@ impl<O: Observer> ShareRelay<O> {
     }
 
     fn expire(&mut self, now: crate::clock::UnixMillis, step: &mut RelayStep) {
+        if self.lifecycle.stop_expired(now) {
+            self.lifecycle_event(crate::lifecycle::Event::Tick, None, now, step);
+        }
         while let Some((_, key)) = self.next_deadline().filter(|(at, _)| *at <= now) {
             match key {
                 Key::Lifecycle => {}

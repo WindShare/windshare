@@ -939,7 +939,7 @@ describe('TransferJob resumable interruption handling', () => {
     expect(portableResult.status).toBe('failed')
     expect(portableAborts).toBe(1)
 
-    // 3. Permanent share stop remains terminal even on resumable backends.
+    // 3. A confirmed share stop remains terminal even on resumable backends.
     let stoppedAborts = 0
     const stoppedResult = await new TransferJob({
       descriptor,

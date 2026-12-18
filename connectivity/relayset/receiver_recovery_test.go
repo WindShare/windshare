@@ -94,7 +94,7 @@ func TestReceiverRecoveryLongOutagePreservesEndpointDecisions(t *testing.T) {
 			previousAttempt = value.Attempt
 		}
 		if value.Phase == ReceiverRecoveryWaiting && value.Endpoint == "stopped" {
-			t.Fatal("permanently stopped relay entered retry waiting")
+			t.Fatal("stopped relay entered retry waiting")
 		}
 	}
 	if !waiting {
@@ -448,7 +448,7 @@ func TestReceiverHardDeadlineOnlyBindsItsEndpointAcrossJoins(t *testing.T) {
 		t.Fatalf("join=%v elapsed=%s dials=(%d,%d)", err, clock.Now().Sub(start), busy.Load(), healthy.Load())
 	}
 	// A replacement on the blocked route waits out the original deadline even
-	// with minimum jitter, then receives a permanent answer on the next dial.
+	// with minimum jitter, then receives a terminal answer on the next dial.
 	config.Receiver.Capability.Relays = []string{blocked}
 	config.Dial = func(context.Context, relayv2.ReceiverConfig) (ReceiverConnection, error) {
 		busy.Add(1)

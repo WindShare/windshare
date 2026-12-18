@@ -14,8 +14,8 @@ using a consistent SQLite backup. The console stores sessions, per-device instal
 receipts and revocations. Owner-approved devices share owner priority. Devices approved
 through a service account use that account's allowance and receive a key scoped to this node. The console can issue a service key for a separate principal. Revoking a key
 also stops its active shares on this node. One host
-owns each database; its endpoint identity and permanent STOP history cannot be reset
-by changing configuration. JSON readiness goes to stdout; traces go to stderr.
+owns each database. Configuration changes preserve its endpoint identity and retained STOP
+receipts. JSON readiness goes to stdout and traces go to stderr.
 `RUST_LOG=debug` includes kernel decisions.
 
 ## Configuration
@@ -73,9 +73,9 @@ Spending the daily priority time moves an account to Standard. Spending its rela
 or waiting for a fresh allowance, moves it to Lowest. Completed socket writes count
 toward daily relay data. Admin blocks and credential revocations independently control access.
 
-REGISTER acknowledgements follow committed SQLite receipts. STOP retains its permanent
-intent through cleanup; process restart recovers committed ownership and grace.
-Schema v8 requires a fresh node database (which resets local contribution policy and
+REGISTER acknowledgements follow committed SQLite receipts. STOP intent survives restart through cleanup.
+The relay retains the final receipt for 24 hours and reclaims expired rows in batches.
+Schema v9 requires a fresh node database (which resets local contribution policy and
 relay budgets while keeping the identity file and `.console.sqlite`). Deploy matching
 authority and node builds for signed status v4, block snapshots and incremental credential revocations.
 Unsubmitted frames are discarded on closure;

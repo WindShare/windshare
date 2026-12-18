@@ -80,7 +80,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 }
                 let input = match Control::inspect(connection, &frame) {
                     Control::Authorize(request) => {
-                        let decision = self.authorize(&request);
+                        let decision = self.authorize(&request, now);
                         Input::Register(request.resolve(decision, now))
                     }
                     Control::Ready(input) => {

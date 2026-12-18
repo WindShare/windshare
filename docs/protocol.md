@@ -39,7 +39,9 @@ Private source locators preserve native bytes; catalog names use a versioned Uni
 2. **Join**: the receiver sends `JOIN` with the `shareId`, receives the sealed descriptor on a new relay session, and verifies it against `pkHash`.
 3. **Handshake**: `ClientHello` (flags, HMAC proof of the read capability, ephemeral X25519) and the sender-signed `ServerHello` bind session wire version 4 and establish a `ProtocolSessionID` and per-direction traffic keys. When `ClientHello` requests root preload and the synthetic root fits in a single page within the preload cap, `ServerHello` also carries it encrypted under a handshake-derived single-use key so initial joins skip the root listing while reconnects omit it. Version mismatches fail before operation admission. The relay session becomes the first lane.
 4. **Operate**: the receiver lists directories, leases file revisions, and requests blocks. Peer signaling v5 binds initial, recovery, throughput, or TURN purpose. Each TURN offer carries its session-issued 16-byte grant ID. Direct offers carry CBOR null. A DataChannel joins the session after an authenticated `LANE_ATTACH` grant and a `LaneHello`/sender-signed `LaneAccept` exchange.
-5. **Stop**: a signed `STOP` permanently revokes the relay route of that `ShareInstance`.
+5. **Stop** by signing a fresh `STOP` challenge. The relay revokes the current route immediately and returns `STOPPED` once cleanup and durable commit succeed. For 24 hours from the first commit attempt, it rejects registration and resume for that instance and acknowledges retries with the same `StopID` without extending retention.
+
+Active shares have no time limit. A disconnected sender has 60 seconds to resume. An authenticated `STOP` on a vacant route returns `NotFound` without creating a receipt, including after grace or retention expires. Publishing again requires fresh authorization and a new signed registration challenge. Receivers treat `NotFound` as retryable and discard partial downloads only when all candidate relays confirm the share stopped.
 
 ## Capability link
 
