@@ -2,10 +2,12 @@ import {
   relayCandidates, type RelayCandidateSource, type RelayCandidates,
 } from './candidates'
 import { firstUsableRelay, RelayEndpointFailure } from './race'
+import type { RelaySelectionTrace } from '../../session/diagnostics'
+import type { RecoverySchedule } from '../recovery-wait'
 import { systemReconnectClock, type ReconnectClock } from '../recovery-clock'
 import {
-  AllRelaysStoppedError, earliestRecoveryRetry, isRelayRejection, isShareRecoveryFailure, isShareWide, isTerminalRecoveryFailure,
-  latestRecoveryRetry, recoveryDisposition, recoveryRetry, RelayCooldownError, RelayDiscoveryPendingError, type RecoveryRetry,
+  AllRelaysStoppedError, earliestRecoveryRetry, isShareRecoveryFailure, isTerminalRecoveryFailure,
+  latestRecoveryRetry, recoveryDecision, recoveryRetry, RelayCooldownError, RelayDiscoveryPendingError, type RecoveryRetry,
 } from '../recovery-failure'
 
 export type ReconnectIntent = 'automatic' | 'retry'
@@ -25,11 +27,27 @@ type EndpointRejection =
   | { readonly kind: 'parked'; readonly failure: RelayEndpointFailure; readonly probeAt: number }
   | { readonly kind: 'cooldown'; readonly failure: RelayEndpointFailure; readonly retry: RecoveryRetry }
 
+/** Manual rechecks can release a cached stop. Connection-wide deadlines
+ * still constrain every route, including a manually rechecked one. */
+export function relayRetrySchedule(
+  recovery: Pick<RelayRecovery, 'nextRetry'> | undefined, error: unknown, now: number,
+): RecoverySchedule {
+  const global = error instanceof RelayCooldownError && recovery !== undefined ? undefined : recoveryRetry(error, now)
+  return {
+    automatic: latestRecoveryRetry(global, recovery?.nextRetry('automatic')),
+    manual: latestRecoveryRetry(global, recovery?.nextRetry('retry')),
+  }
+}
+
 /** One share owns relay eligibility from the first dial through later generations. */
 export class RelayRecovery {
   readonly candidates: RelayCandidates
   readonly #clock: Pick<ReconnectClock, 'now'>
   readonly #rejections = new Map<string, EndpointRejection>()
+  #round = 0
+  #selection: RelaySelectionTrace | undefined
+
+  get selection(): RelaySelectionTrace | undefined { return this.#selection }
 
   constructor(source: RelayCandidateSource, clock: Pick<ReconnectClock, 'now'> = systemReconnectClock) {
     this.candidates = relayCandidates(source)
@@ -42,7 +60,11 @@ export class RelayRecovery {
     close: (value: T) => Promise<void>,
     intent: RelayAttemptIntent = 'automatic',
   ): Promise<T> {
+    const round = ++this.#round
+    this.#selection = undefined
+    let rechecked = 0
     for (const [base, rejection] of this.#rejections) {
+      if (intent === 'retry' && rejection.kind === 'stopped') rechecked++
       if (rejection.kind === 'parked' || (intent === 'retry' && rejection.kind === 'stopped')) {
         this.#rejections.delete(base)
       }
@@ -51,6 +73,16 @@ export class RelayRecovery {
     // can establish coverage, even if a secondary attach finishes mid-dial.
     const reports = new Map<string, EndpointRejection>()
     const skipped = new Set<string>()
+    const observe = (outcome: string) => {
+      if (this.#round !== round) return
+      const replies = [...reports.values()]
+      this.#selection = {
+        round, intent, candidates: this.candidates.bases.length, complete: this.candidates.complete,
+        stopped: replies.filter(r => r.kind === 'stopped').length,
+        cooling: replies.filter(r => r.kind === 'cooldown').length,
+        skipped: skipped.size, rechecked, outcome,
+      }
+    }
     const dial = async (base: string, candidateSignal: AbortSignal) => {
       try {
         return await connect(base, candidateSignal)
@@ -78,16 +110,21 @@ export class RelayRecovery {
       }).catch((failure: unknown) => {
         signal.throwIfAborted()
         if (isShareRecoveryFailure(failure) || !this.#needsConfirmation(skipped, reports)) throw failure
+        rechecked += skipped.size
         for (const base of skipped) {
           if (this.#rejections.get(base)?.kind === 'stopped') this.#rejections.delete(base)
         }
         return firstUsableRelay([...skipped], signal, dial, close, { fatal: isShareRecoveryFailure, eligible })
       })
+      observe('connected')
       this.#connected()
       return value
     } catch (failure) {
       signal.throwIfAborted()
-      throw this.#selectionFailure(failure, reports)
+      const result = this.#selectionFailure(failure, reports)
+      const decision = recoveryDecision(result)
+      observe(decision.kind === 'ended' ? decision.evidence : decision.kind)
+      throw result
     }
   }
 
@@ -131,16 +168,16 @@ export class RelayRecovery {
     const now = this.#clock.now()
     const previous = this.#blockingRejection(base, now)
     if (previous !== undefined && previous.kind !== 'cooldown') return undefined
-    const reason = recoveryDisposition(cause)
-    if (isRelayRejection(reason)) {
+    const decision = recoveryDecision(cause)
+    if (decision.kind === 'refused' || decision.kind === 'invalid-data') {
       const failure = new RelayEndpointFailure(base, cause)
-      const report: EndpointRejection = reason === 'relay-stopped'
+      const report: EndpointRejection = decision.kind === 'refused' && decision.reason === 'relay-stopped'
         ? { kind: 'stopped', failure, probeAt: now + STOP_PROBE_INTERVAL_MS }
         : { kind: 'terminal', failure }
       this.#rejections.set(base, report)
       return report
     }
-    if (isShareWide(reason)) return undefined
+    if (decision.kind === 'ended' || decision.kind === 'session-failed') return undefined
     const retry = recoveryRetry(cause, now)
     if (retry === undefined || latestRecoveryRetry(previous?.retry, retry) !== retry) return previous
     const report: EndpointRejection = { kind: 'cooldown', failure: new RelayEndpointFailure(base, cause), retry }
@@ -158,7 +195,7 @@ export class RelayRecovery {
     return {}
   }
 
-  nextRetry(): RecoveryRetry | undefined {
+  nextRetry(intent: ReconnectIntent = 'automatic'): RecoveryRetry | undefined {
     // Incomplete discovery can still supply a route that has never been attempted.
     if (this.candidates.expanding || !this.candidates.complete) return undefined
     const now = this.#clock.now()
@@ -166,6 +203,7 @@ export class RelayRecovery {
     for (const base of this.candidates.bases) {
       const rejection = this.#blockingRejection(base, now)
       if (rejection === undefined || rejection.kind === 'parked') return undefined
+      if (intent === 'retry' && rejection.kind === 'stopped') return undefined
       if (rejection.kind === 'cooldown') earliest = earliestRecoveryRetry(earliest, rejection.retry)
     }
     return earliest

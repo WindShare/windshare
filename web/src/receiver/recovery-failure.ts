@@ -39,19 +39,17 @@ export class AllRelaysStoppedError extends AggregateError {
   }
 }
 
-type ShareFailure = 'sender-stopped' | 'all-relays-stopped' | 'share-replaced' | 'session-failed'
-export type RelayRejection = 'relay-stopped' | 'access-denied' | 'rejected' | 'invalid-data'
-export type RecoveryDisposition = ShareFailure | RelayRejection | 'retry' | 'unclassified'
+type ShareEndEvidence = 'sender-stopped' | 'all-relays-stopped' | 'share-replaced'
+type RelayRejection = 'relay-stopped' | 'access-denied' | 'rejected'
+type RecoveryDisposition = ShareEndEvidence | RelayRejection | 'session-failed' | 'invalid-data' | 'retry' | 'unclassified'
 
 const MAX_RECOVERY_DEPTH = 8
 
-export function isRelayRejection(reason: RecoveryDisposition): reason is RelayRejection {
-  return reason === 'relay-stopped' || reason === 'access-denied' || reason === 'rejected' || reason === 'invalid-data'
-}
-
-export function isShareWide(reason: RecoveryDisposition): reason is ShareFailure {
-  return reason === 'sender-stopped' || reason === 'all-relays-stopped' || reason === 'share-replaced' || reason === 'session-failed'
-}
+/** A refused connection can exhaust the available routes without ending the share. */
+export type RecoveryDecision =
+  | { readonly kind: 'ended'; readonly evidence: ShareEndEvidence }
+  | { readonly kind: 'refused'; readonly reason: RelayRejection }
+  | { readonly kind: 'session-failed' | 'invalid-data' | 'retry' | 'unclassified' }
 
 function combineFailures(reasons: readonly RecoveryDisposition[]): RecoveryDisposition {
   // Authenticated decisions apply across routes. One endpoint rejection can
@@ -95,8 +93,20 @@ function relayDisposition(code: RelayErrorCode | undefined): RecoveryDisposition
 
 /** Unknown failures can be retried during connection setup. Outside a relay
  * attempt they may belong to local storage and must retain their own policy. */
-export function recoveryDisposition(error: unknown): RecoveryDisposition {
-  return inspectFailure(error, 0)
+export function recoveryDecision(error: unknown): RecoveryDecision {
+  const reason = inspectFailure(error, 0)
+  switch (reason) {
+    case 'sender-stopped':
+    case 'all-relays-stopped':
+    case 'share-replaced':
+      return { kind: 'ended', evidence: reason }
+    case 'relay-stopped':
+    case 'access-denied':
+    case 'rejected':
+      return { kind: 'refused', reason }
+    default:
+      return { kind: reason }
+  }
 }
 
 function endpointDisposition(cause: RecoveryDisposition): RecoveryDisposition {
@@ -125,13 +135,17 @@ function inspectFailure(error: unknown, depth: number): RecoveryDisposition {
 }
 
 export function confirmedShareEnd(error: unknown): 'share-replaced' | 'share-stopped' | null {
-  const reason = recoveryDisposition(error)
-  if (reason === 'share-replaced') return reason
-  return reason === 'sender-stopped' || reason === 'all-relays-stopped' ? 'share-stopped' : null
+  const decision = recoveryDecision(error)
+  return decision.kind === 'ended' ? shareEndReason(decision.evidence) : null
+}
+
+export function shareEndReason(evidence: ShareEndEvidence): 'share-replaced' | 'share-stopped' {
+  return evidence === 'share-replaced' ? 'share-replaced' : 'share-stopped'
 }
 
 export function isRelayAccessDenied(error: unknown): boolean {
-  return recoveryDisposition(error) === 'access-denied'
+  const decision = recoveryDecision(error)
+  return decision.kind === 'refused' && decision.reason === 'access-denied'
 }
 
 /**
@@ -155,12 +169,13 @@ export function isDescriptorAuthenticationFailure(error: unknown): boolean {
 }
 
 export function isTerminalRecoveryFailure(error: unknown): boolean {
-  const reason = recoveryDisposition(error)
-  return isShareWide(reason) || isRelayRejection(reason)
+  const { kind } = recoveryDecision(error)
+  return kind !== 'retry' && kind !== 'unclassified'
 }
 
 export function isShareRecoveryFailure(error: unknown): boolean {
-  return isShareWide(recoveryDisposition(error))
+  const { kind } = recoveryDecision(error)
+  return kind === 'ended' || kind === 'session-failed'
 }
 
 function isRejectedRelayData(error: unknown): boolean {
@@ -237,38 +252,6 @@ export function recoveryRetry(error: unknown, now: number, depth = 0): RecoveryR
       : undefined,
     recoveryRetry(error.cause, now, depth + 1),
   )
-}
-
-export interface RecoveryWaitPlan {
-  readonly retryAt: number
-  readonly mandatory?: Readonly<{
-    readonly milliseconds: number
-    readonly reason: 'capacity' | 'server' | 'bandwidth'
-  }>
-  readonly shareFloorAt?: number
-}
-
-export function planRecoveryWait(
-  now: number,
-  capacityDelay: number,
-  backoff: number,
-  retry: RecoveryRetry | undefined,
-): RecoveryWaitPlan {
-  const retryDelay = Math.max(0, (retry?.retryAt ?? now) - now)
-  // Share-not-ready polling hints still pace reconnects, but are not relay
-  // outages and must not flash the service-cooldown banner.
-  const serviceReason = retry?.reason === 'bandwidth' || retry?.reason === 'server' ? retry.reason : undefined
-  const serviceDelay = serviceReason === undefined ? 0 : retryDelay
-  const mandatoryMilliseconds = Math.max(capacityDelay, serviceDelay)
-  const retryAt = now + Math.max(capacityDelay, retryDelay, backoff)
-  const mandatoryReason = serviceDelay >= capacityDelay && serviceReason !== undefined ? serviceReason : 'capacity'
-  return Object.freeze({
-    retryAt,
-    ...(mandatoryMilliseconds > 0
-      ? { mandatory: Object.freeze({ milliseconds: mandatoryMilliseconds, reason: mandatoryReason }) }
-      : {}),
-    ...(retry?.reason === 'share_not_ready' && retryDelay > 0 ? { shareFloorAt: retry.retryAt } : {}),
-  })
 }
 
 export function isLaneRecoveryFailure(error: unknown): boolean {

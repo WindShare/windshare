@@ -91,13 +91,14 @@ func (r *Runtime) Resolve(capability link.Link) ([]string, relayset.CandidateDis
 		}
 		return nil, nil, failure
 	}
-	discovery := &aliasDiscovery{directory: r.directory, diagnostics: r.diagnostics, unknown: unknown}
+	discovery := &aliasDiscovery{directory: r.directory, diagnostics: r.diagnostics, shareID: capability.ShareID, unknown: unknown}
 	return known, discovery.snapshot, nil
 }
 
 // An alias can only be bound once under the directory's signed history. Keep
 // those bindings across generations, never a failed or canceled lookup.
 type aliasDiscovery struct {
+	shareID     string
 	mu          sync.Mutex
 	directory   *networkdirectory.Directory
 	diagnostics diagnostics.Sink
@@ -123,6 +124,7 @@ func (d *aliasDiscovery) snapshot() ([]string, *relayset.PendingDiscovery) {
 	if len(missing) < len(d.unknown) && d.diagnostics.Enabled() {
 		cursor := lookup.Snapshot.Cursor()
 		d.diagnostics.Emit(diagnostics.New("network_directory_alias_resolved", diagnostics.Fields{
+			"share_id":       diagnostics.Text(d.shareID),
 			"generation":     diagnostics.Uint(cursor.Generation),
 			"serial":         diagnostics.Uint(cursor.Serial),
 			"newly_resolved": diagnostics.Int(int64(len(d.unknown) - len(missing))),

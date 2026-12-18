@@ -1,6 +1,10 @@
 package relayset
 
-import "time"
+import (
+	"time"
+
+	"github.com/windshare/windshare/core/diagnostics"
+)
 
 // Stops carry no remaining lifetime. Suppress routine probes during an outage
 // but let a long-running receiver rediscover a route without a new link.
@@ -83,6 +87,49 @@ func (recovery *ReceiverRecovery) recheckStopsLocked(candidates []string, waveID
 	}
 	for _, endpoint := range skipped {
 		recovery.routes[endpoint].stop = nil
+		recovery.routes[endpoint].recheckedIn = waveID
 	}
 	return skipped
+}
+
+// Capture one decision per wave. A connected generation invalidates earlier
+// receipts, so neither a stale report nor a late lane failure proves a stop.
+func (receiver *Receiver) traceSelection(confirmed bool) {
+	recovery := receiver.config.recovery
+	sink := recovery.options.Diagnostics
+	if !sink.Enabled() {
+		return
+	}
+	candidates := receiver.candidateSnapshot()
+	var current, cached, cooling, rechecked, disabled uint64
+	recovery.mu.Lock()
+	now := recovery.options.Clock.Now()
+	for _, endpoint := range candidates.endpoints {
+		route := recovery.routes[endpoint]
+		if route == nil {
+			continue
+		}
+		if route.recheckedIn == receiver.waveID {
+			rechecked++
+		}
+		switch {
+		case route.disabled != nil:
+			disabled++
+		case route.stop != nil && route.stop.waveID == receiver.waveID:
+			current++
+		case route.stop != nil:
+			cached++
+		case route.backoff.until.After(now):
+			cooling++
+		}
+	}
+	recovery.mu.Unlock()
+	sink.Emit(diagnostics.New("receive.relay_selection", diagnostics.Fields{
+		"share_id": diagnostics.Text(receiver.config.Receiver.Capability.ShareID),
+		"round":    diagnostics.Uint(receiver.waveID), "candidates": diagnostics.Uint(uint64(len(candidates.endpoints))),
+		"complete": diagnostics.Bool(candidates.pending == nil), "connected": diagnostics.Bool(receiver.current() != nil),
+		"stopped": diagnostics.Uint(current), "cached_stops": diagnostics.Uint(cached),
+		"rechecked": diagnostics.Uint(rechecked), "cooling": diagnostics.Uint(cooling), "disabled": diagnostics.Uint(disabled),
+		"confirmed_stop": diagnostics.Bool(confirmed),
+	}))
 }

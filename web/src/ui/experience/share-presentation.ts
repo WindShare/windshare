@@ -1,3 +1,4 @@
+import { pausedJoinTitle } from '../connection/initial-join-presentation'
 import { receiverCopy } from '../locales/receiver'
 import type { InitialJoinState } from '../../receiver/initial-join'
 import type { ReceiverSnapshot, ReplacementStatus } from '../model'
@@ -26,8 +27,9 @@ export function shareConnectionLabel(connection: ReceiverSnapshot['connection'],
 function initialJoinLabel(join: InitialJoinState, t: typeof receiverCopy.en.connection): string {
   switch (join.kind) {
     case 'paused':
-      return join.reason === 'bandwidth' ? t.relayUnavailable : t.connectionTimedOut
+      return pausedJoinTitle(join.reason, t)
     case 'waiting':
+      if (join.reason === 'server') return t.relayUnavailable
       if (join.reason === 'bandwidth') return t.waitingBandwidth
       return join.mode === 'continuous' ? t.waitingSender : t.connectingSender
     case 'connecting':

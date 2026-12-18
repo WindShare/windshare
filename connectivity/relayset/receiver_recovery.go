@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/session"
@@ -50,6 +51,7 @@ const (
 // A joined share keeps endpoint decisions and retry pressure across protocol
 // generations. Neither a new session nor a lane attachment resets this owner.
 type ReceiverRecoveryOptions struct {
+	Diagnostics    diagnostics.Sink
 	Clock          Clock
 	TimeoutContext func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	InitialWait    time.Duration
@@ -80,12 +82,13 @@ type ReceiverRecovery struct {
 }
 
 type endpointRecovery struct {
-	attempts   uint32
-	generation uint64
-	failed     bool
-	disabled   error
-	stop       *receiverStopReport
-	backoff    endpointBackoff
+	recheckedIn uint64
+	attempts    uint32
+	generation  uint64
+	failed      bool
+	disabled    error
+	stop        *receiverStopReport
+	backoff     endpointBackoff
 }
 
 type endpointBackoff struct {
@@ -328,7 +331,9 @@ func (recovery *ReceiverRecovery) joinOnce(ctx, waitCtx context.Context, config 
 	}
 	if _, _, err = set.WaitReady(waitCtx); err != nil {
 		set.Close()
-		if set.AllRelaysStopped() {
+		stopped := set.AllRelaysStopped()
+		set.traceSelection(stopped)
+		if stopped {
 			return nil, errors.Join(ErrReceiverShareStopped, err)
 		}
 		if initial && set.allRelaysFailedDescriptorAuth() {
@@ -337,6 +342,7 @@ func (recovery *ReceiverRecovery) joinOnce(ctx, waitCtx context.Context, config 
 		*candidates = set.candidateSnapshot()
 		return nil, err
 	}
+	set.traceSelection(false)
 	return set, nil
 }
 

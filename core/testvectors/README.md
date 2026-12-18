@@ -21,6 +21,8 @@ Web consumers run under `make web`; Rust consumers run under `make rust`.
 
 ## Contract families
 
+- `receiver-recovery.json`: stop evidence and unfinished progress after a failed join, independently of retry timing.
+
 - `v2-*`: capability links, signed bootstrap descriptors, authenticated sessions,
   canonical content payloads and protocol semantics.
 - `ed25519-acceptance.json`: independent public-key and signature acceptance decisions

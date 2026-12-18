@@ -1,0 +1,11 @@
+[
+  { "reports": ["stopped"], "decision": "ended", "progress": "discard" },
+  { "reports": ["stopped", "stopped"], "decision": "ended", "progress": "discard" },
+  { "reports": ["stopped", "timeout"], "decision": "retry", "progress": "retain" },
+  { "reports": ["stopped", "notFound"], "decision": "retry", "progress": "retain" },
+  { "reports": ["stopped", "unresolved"], "decision": "retry", "progress": "retain" },
+  { "reports": ["stopped", "accessDenied"], "decision": "refused", "progress": "retain" },
+  { "reports": ["stopped", "malformed"], "decision": "refused", "progress": "retain" },
+  { "reports": ["accessDenied", "accessDenied"], "decision": "refused", "progress": "retain" },
+  { "reports": ["senderStopped"], "decision": "ended", "progress": "discard" }
+]

@@ -33,7 +33,7 @@ function fixture(budget = new GenerationRecoveryBudget()) {
 describe('reconnect control admission', () => {
   it.each([
     { code: RELAY_ERROR.accessDenied, report: {} },
-    { code: RELAY_ERROR.stopped, report: { relayReport: 'partial-stop' } },
+    { code: RELAY_ERROR.stopped, report: { relayReport: 'partial-stop', manualRetry: 'recheck-stop' } },
   ])('rebuilds from the independent relay after official relay rejection $code', async ({ code, report }) => {
     vi.useFakeTimers()
     vi.setSystemTime(0)
@@ -78,8 +78,12 @@ describe('reconnect control admission', () => {
       } })
       supervisor.requestReconnect()
       await vi.advanceTimersByTimeAsync(249)
-      expect(states.at(-1)).toEqual({ kind: 'reconnecting', activity: { kind: 'connecting', ...report } })
-      expect(dial.mock.calls.map(([base]) => base)).toEqual([official, independent])
+      const stopped = code === RELAY_ERROR.stopped
+      expect(states.at(-1)).toEqual({ kind: 'reconnecting', activity: stopped
+        ? { kind: 'waiting', reason: 'backoff', retryAt: 250, ...report }
+        : { kind: 'connecting' } })
+      expect(dial.mock.calls.map(([base]) => base)).toEqual(stopped
+        ? [official, independent, official] : [official, independent])
       await vi.advanceTimersByTimeAsync(751)
       expect(states.at(-1)).toEqual({ kind: 'connected' })
       expect(states.some(state => state.kind === 'reconnecting' && state.activity.kind === 'waiting' && state.activity.reason === 'server')).toBe(false)

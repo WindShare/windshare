@@ -1,5 +1,5 @@
-import type { ReceiverReconnectActivity } from '../../receiver/connection-state'
-import type { InitialJoinState } from '../../receiver/initial-join'
+import { canRetryConnection, type ReceiverReconnectActivity } from '../../receiver/connection-state'
+import type { InitialJoinReason, InitialJoinState } from '../../receiver/initial-join'
 import type { receiverCopy } from '../locales/receiver'
 import type { ReceiverConnection, ReceiverFailure } from '../model'
 import type { AppIconName } from '../controls/AppIcon'
@@ -217,6 +217,15 @@ function presentCalmConnecting(
   )
 }
 
+export function pausedJoinTitle(reason: InitialJoinReason, t: typeof receiverCopy.en.connection): string {
+  switch (reason) {
+    case 'server': return t.relayUnavailable
+    case 'bandwidth': return t.waitingBandwidth
+    case 'timeout': return t.connectionTimedOut
+    case 'unreachable': return t.unavailable
+  }
+}
+
 function presentPaused(
   join: Extract<InitialJoinState, { kind: 'paused' }>,
   cooldownSeconds: number,
@@ -230,8 +239,8 @@ function presentPaused(
     // the in-memory share key needed by Reconnect and Continue waiting.
     preventPullRefresh: true,
     icon: 'alert',
-    title: join.reason === 'bandwidth' ? t.relayUnavailable : t.connectionTimedOut,
-    subtitle: join.reason === 'bandwidth' ? t.bandwidthTimeout : t.connectionTimeoutHint,
+    title: pausedJoinTitle(join.reason, t),
+    subtitle: join.reason === 'server' || join.reason === 'bandwidth' ? null : t.connectionTimeoutHint,
     statusPill: coolingDown ? { kind: 'countdown', label: t.retryAvailableIn(cooldownSeconds) } : null,
     reconnect: {
       emphasis: 'primary',
@@ -259,7 +268,8 @@ function presentWaiting(
   let scenario: 'bandwidth' | 'continuous' | 'initial' = 'initial'
   if (join.reason === 'bandwidth') scenario = 'bandwidth'
   else if (join.mode === 'continuous') scenario = 'continuous'
-  return presentActiveConnecting(activeJoinSubject(scenario, t), {
+  const subject = join.reason === 'server' ? { title: t.relayUnavailable, subtitle: null } : activeJoinSubject(scenario, t)
+  return presentActiveConnecting(subject, {
     statusPill: { kind: 'countdown', label: formatRetryCountdown(retrySeconds, t) },
     reconnect: waitingReconnectAction(cooldownSeconds > 0, t),
     refreshReassurance: t.retryingNoNeedToRefresh,
@@ -329,7 +339,7 @@ function presentReconnecting(
   }
   return presentActiveConnecting(reconnectingWaitSubject(activity.reason, t), {
     statusPill: { kind: 'countdown', label: formatRetryCountdown(retrySeconds, t) },
-    reconnect: waitingReconnectAction(activity.reason !== 'backoff', t),
+    reconnect: waitingReconnectAction(!canRetryConnection(activity), t),
     refreshReassurance: t.retryingNoNeedToRefresh,
     showDiagnostics: true,
   })
@@ -385,7 +395,7 @@ function presentJoinLifecycle(input: InitialJoinCardInput): JoinLifecyclePresent
 export function showPartialStop(activity: InitialJoinState | ReceiverReconnectActivity | undefined): boolean {
   if (activity?.relayReport !== 'partial-stop') return false
   if (activity.kind === 'connecting') return !('congestion' in activity)
-  return activity.reason === 'unreachable' || activity.reason === 'backoff'
+  return activity.reason === 'unreachable' || activity.reason === 'timeout' || activity.reason === 'backoff'
 }
 
 /**

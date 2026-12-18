@@ -229,7 +229,20 @@ export type OperationRecoveryTraceEvent = Readonly<{
   | Readonly<{ transition: 'wait_for_availability'; delayMilliseconds: number }>
 )
 
+export interface RelaySelectionTrace {
+  readonly round: number
+  readonly intent: 'automatic' | 'retry' | 'continue'
+  readonly candidates: number
+  readonly complete: boolean
+  readonly stopped: number
+  readonly cooling: number
+  readonly skipped: number
+  readonly rechecked: number
+  readonly outcome: string
+}
+
 export type ConnectionRecoveryTraceEvent = Readonly<{
+  selection?: RelaySelectionTrace
   eventName: 'connection_recovery'
   correlation: ProtocolCorrelation
   generationId: number

@@ -1,7 +1,7 @@
 import { receiverCopy } from '../locales/receiver'
 import { useCopy } from '../preferences/use-preferences'
 import { useId } from 'react'
-import type { ReceiverReconnectActivity } from '../../receiver/connection-state'
+import { canRetryConnection, type ReceiverReconnectActivity } from '../../receiver/connection-state'
 import { useCountdownSeconds } from './countdown'
 import { showPartialStop } from './initial-join-presentation'
 
@@ -11,7 +11,7 @@ export function ConnectionRecovery({ activity, retry }: {
 }) {
   const t = useCopy(receiverCopy).connection
   const descriptionId = useId()
-  const canRetry = activity.kind === 'waiting' && activity.reason === 'backoff'
+  const canRetry = canRetryConnection(activity)
   let buttonLabel = t.pleaseWait
   if (activity.kind === 'connecting') buttonLabel = t.connecting
   else if (canRetry) buttonLabel = t.retryNow

@@ -621,14 +621,14 @@ it('preserves cooldownUntil consistently across paused and continued waiting wit
   })
 
   await vi.advanceTimersByTimeAsync(0)
-  expect(states.at(-1)).toEqual({ kind: 'paused', reason: 'unreachable', cooldownUntil: 40_000 })
+  expect(states.at(-1)).toEqual({ kind: 'paused', reason: 'server', cooldownUntil: 40_000 })
 
   control.request('continue')
   await vi.advanceTimersByTimeAsync(0)
   expect(states.at(-1)).toEqual({
     kind: 'waiting',
     mode: 'continuous',
-    reason: 'unreachable',
+    reason: 'server',
     nextAttemptAt: 40_000,
     delayMilliseconds: 40_000,
     cooldownUntil: 40_000,

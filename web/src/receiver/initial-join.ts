@@ -1,14 +1,14 @@
 import { runInitialJoinAttempt, type InitialJoinAttempt } from './connection-attempt/initial'
 import { defaultReconnectBackoff, systemReconnectClock, waitingReconnectBackoff, type ReconnectClock } from './recovery-clock'
-import { isTerminalRecoveryFailure, latestRecoveryRetry, recoveryRetry } from './recovery-failure'
-import type { RelayAttemptIntent, RelayRecovery, RelayWaitContext } from './relay-selection/recovery'
+import { isTerminalRecoveryFailure } from './recovery-failure'
+import { relayRetrySchedule, type RelayAttemptIntent, type RelayRecovery, type RelayWaitContext } from './relay-selection/recovery'
 import { RecoveryWake } from './recovery-wake'
 import type { RecoveryObservation } from './recovery-observation'
 
 const INITIAL_JOIN_WINDOW_MILLISECONDS = 30_000
 
 export type InitialJoinMode = 'initial' | 'continuous'
-export type InitialJoinReason = 'unreachable' | 'bandwidth'
+export type InitialJoinReason = 'unreachable' | 'timeout' | 'server' | 'bandwidth'
 export type InitialJoinState = RelayWaitContext & (
   | {
       readonly kind: 'connecting'
@@ -35,13 +35,16 @@ type JoinChoice = Exclude<RelayAttemptIntent, 'automatic'>
 interface JoinFailure {
   readonly error: unknown
   readonly reason: InitialJoinReason
-  readonly cooldownUntil?: number
+  readonly automaticAt: number
+  readonly manualAt: number
   readonly waitReason?: RecoveryObservation['waitReason']
 }
 
 const UNAVAILABLE_MESSAGES = {
-  bandwidth: 'The connection timed out while waiting for relay bandwidth.',
-  unreachable: 'The connection timed out. The share may be temporarily unavailable or may have ended.',
+  bandwidth: 'Relay bandwidth is busy.',
+  server: 'The relay asked us to retry later.',
+  timeout: 'The connection timed out.',
+  unreachable: 'The share is temporarily unavailable or may have ended.',
 } satisfies Record<InitialJoinReason, string>
 
 export class InitialJoinUnavailableError extends Error {
@@ -156,7 +159,7 @@ class InitialJoinRecovery<T> {
     try {
       while (true) {
         this.#options.signal.throwIfAborted()
-        await this.#ensureWindow()
+        if (!this.#continuous && this.#clock.now() >= this.#deadline) await this.#pause()
         this.#publish({ kind: 'connecting', mode: this.#mode() })
         try { return await this.#connect() } catch (error) { await this.#recover(error) }
       }
@@ -169,63 +172,34 @@ class InitialJoinRecovery<T> {
     return this.#continuous ? 'continuous' : 'initial'
   }
 
-  async #ensureWindow(): Promise<void> {
-    if (this.#continuous || this.#clock.now() < this.#deadline) return
+  async #pause(): Promise<void> {
     const failure = this.#failure
-    const reason = failure?.reason ?? 'unreachable'
-    const cooldownUntil = failure?.cooldownUntil
-    if (this.#options.control === undefined) throw new InitialJoinUnavailableError(failure?.error, reason)
-    const remaining = cooldownUntil === undefined ? 0 : Math.max(0, cooldownUntil - this.#clock.now())
-    let waitReason: RecoveryObservation['waitReason']
-    if (reason !== 'unreachable') waitReason = reason
-    else if (remaining > 0) waitReason = failure?.waitReason
+    const reason = failure?.reason ?? 'timeout'
+    const { control, signal } = this.#options
+    if (control === undefined) throw new InitialJoinUnavailableError(failure?.error, reason)
+    const remaining = (failure?.automaticAt ?? 0) - this.#clock.now()
     this.#observe({
       transition: 'waiting', failure: failure?.error,
-      ...(waitReason !== undefined && { waitReason }),
-      ...(remaining > 0 && { delayMilliseconds: remaining }),
+      ...(remaining > 0 && { delayMilliseconds: remaining, waitReason: failure?.waitReason ?? 'server' }),
     })
-    const choice = await this.#options.control.wait(
-      this.#options.signal,
-      () => {
-        const activeCooldown = cooldownUntil !== undefined && cooldownUntil > this.#clock.now()
-          ? cooldownUntil : undefined
-        this.#publish({
-          kind: 'paused',
-          reason,
-          ...(activeCooldown !== undefined && { cooldownUntil: activeCooldown }),
-        })
-      },
-      // A retry click cannot bypass the node's cooldown deadline;
-      // continuing to wait honors the remaining cooldown before dialing automatically.
-      selected => selected === 'continue' || cooldownUntil === undefined || this.#clock.now() >= cooldownUntil,
+    const choice = await control.wait(
+      signal,
+      () => this.#publish({ kind: 'paused', reason, ...this.#manualCooldown(failure) }),
+      selected => selected === 'continue' || this.#clock.now() >= (failure?.manualAt ?? 0),
     )
     this.#nextIntent = choice
     this.#continuous = choice === 'continue'
     this.#deadline = this.#clock.now() + this.#window
     this.#attempt = 0
     this.#observe({ transition: 'retry_requested' })
-    await this.#waitRemainingCooldown(failure)
+    if (choice === 'continue' && failure !== undefined && failure.automaticAt > this.#clock.now()) {
+      await this.#wait(failure, failure.automaticAt)
+    }
     this.#failure = undefined
   }
 
-  async #waitRemainingCooldown(failure: JoinFailure | undefined): Promise<void> {
-    if (failure === undefined || failure.cooldownUntil === undefined) return
-    const { cooldownUntil } = failure
-    const wait = Math.max(0, cooldownUntil - this.#clock.now())
-    if (wait <= 0) return
-    this.#publish({
-      kind: 'waiting',
-      mode: this.#mode(),
-      reason: failure.reason,
-      nextAttemptAt: cooldownUntil,
-      delayMilliseconds: wait,
-      cooldownUntil,
-    })
-    this.#observe({
-      transition: 'waiting', delayMilliseconds: wait, failure: failure.error,
-      waitReason: failure.waitReason ?? 'server',
-    })
-    await this.#clock.sleep(wait, this.#options.signal)
+  #manualCooldown(failure: JoinFailure | undefined): { cooldownUntil?: number } {
+    return failure !== undefined && failure.manualAt > this.#clock.now() ? { cooldownUntil: failure.manualAt } : {}
   }
 
   async #connect(): Promise<T> {
@@ -256,47 +230,55 @@ class InitialJoinRecovery<T> {
       throw error
     }
     const now = this.#clock.now()
-    const retry = latestRecoveryRetry(this.#options.relayRecovery?.nextRetry(), recoveryRetry(error, now))
-    const reason: InitialJoinReason = retry?.reason === 'bandwidth' ? 'bandwidth' : 'unreachable'
-    const required = Math.max(0, (retry?.retryAt ?? now) - now)
-    const cooldownUntil = required > 0 ? now + required : undefined
-    const waitReason = retry?.reason ?? 'backoff'
-    this.#failure = {
+    const { automatic, manual } = relayRetrySchedule(this.#options.relayRecovery, error, now)
+    const waitReason = automatic?.reason ?? 'backoff'
+    const unavailable = now >= this.#deadline ? 'timeout' : 'unreachable'
+    const reason = waitReason === 'bandwidth' || waitReason === 'server' ? waitReason : unavailable
+    const failure: JoinFailure = {
       error, reason, waitReason,
-      ...(cooldownUntil !== undefined && { cooldownUntil }),
+      automaticAt: automatic?.retryAt ?? now, manualAt: manual?.retryAt ?? now,
     }
+    this.#failure = failure
     const delay = this.#continuous ? waitingReconnectBackoff() : defaultReconnectBackoff(this.#attempt - 1)
-    const wait = Math.max(required, delay)
-    const nextAttemptAt = now + wait
-    // If the next scheduled retry (mandatory cooldown or backoff) outlives the initial
-    // window, pausing immediately avoids sleeping or advertising a retry countdown
-    // with no automatic attempt ahead.
-    if (!this.#continuous && nextAttemptAt >= this.#deadline) {
-      this.#deadline = now
-      return
-    }
-    this.#publish({
-      kind: 'waiting',
-      mode: this.#mode(),
-      reason,
-      nextAttemptAt,
-      delayMilliseconds: wait,
-      ...(cooldownUntil !== undefined && { cooldownUntil }),
-    })
-    this.#observe({ transition: 'waiting', delayMilliseconds: wait, failure: error, waitReason })
-    await this.#sleep(required, nextAttemptAt)
+    const nextAttemptAt = Math.max(failure.automaticAt, now + delay)
+    // No retry countdown if the next dial cannot fit inside this window.
+    if (!this.#continuous && nextAttemptAt >= this.#deadline) return this.#pause()
+    await this.#wait(failure, nextAttemptAt)
   }
 
-  async #sleep(required: number, nextAttemptAt: number): Promise<void> {
+  async #wait(failure: JoinFailure, nextAttemptAt: number): Promise<void> {
     const { control, signal } = this.#options
-    // A retry click or online transition cannot bypass the node's cooldown deadline.
-    if (required > 0) await this.#clock.sleep(required, signal)
-    const remaining = Math.max(0, nextAttemptAt - this.#clock.now())
-    if (remaining <= 0) return
-    if (control === undefined) await this.#wake.sleep(this.#clock, remaining, signal)
-    else if (await control.sleep(this.#clock, remaining, signal) === 'retry') {
-      this.#nextIntent = 'retry'
-      this.#observe({ transition: 'retry_requested' })
+    const delayMilliseconds = nextAttemptAt - this.#clock.now()
+    const cooldown = this.#manualCooldown(failure)
+    const wait = this.#sleep(failure, nextAttemptAt, control, signal)
+    this.#publish({
+      kind: 'waiting', mode: this.#mode(), reason: failure.reason, nextAttemptAt,
+      delayMilliseconds, ...cooldown,
+    })
+    this.#observe({ transition: 'waiting', delayMilliseconds, failure: failure.error, waitReason: failure.waitReason ?? 'backoff' })
+    await wait
+  }
+
+  async #sleep(failure: JoinFailure, nextAttemptAt: number, control: InitialJoinControl | undefined, signal: AbortSignal): Promise<void> {
+    const mandatory = failure.manualAt - this.#clock.now()
+    if (mandatory > 0) await this.#clock.sleep(mandatory, signal)
+    // An online event only wakes local backoff. A click can additionally
+    // recheck a stopped sibling while other relays are cooling down.
+    while (this.#clock.now() < nextAttemptAt) {
+      const remaining = nextAttemptAt - this.#clock.now()
+      if (control === undefined) {
+        const floor = failure.automaticAt - this.#clock.now()
+        if (floor > 0) await this.#clock.sleep(floor, signal)
+        else return this.#wake.sleep(this.#clock, remaining, signal)
+      } else {
+        const outcome = await control.sleep(this.#clock, remaining, signal)
+        if (outcome === 'retry') {
+          this.#nextIntent = 'retry'
+          this.#observe({ transition: 'retry_requested' })
+          return
+        }
+        if (outcome === 'elapsed' || this.#clock.now() >= failure.automaticAt) return
+      }
     }
   }
 

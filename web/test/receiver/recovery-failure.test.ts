@@ -18,11 +18,11 @@ import {
   isShareRecoveryFailure,
   isTerminalRecoveryFailure,
   latestRecoveryRetry,
-  planRecoveryWait,
   recoveryRetry,
   stalledBlockLanes,
 } from '../../src/receiver/recovery-failure'
-import { transferInterruption } from '../../src/transfer/fault'
+import { planRecoveryWait } from '../../src/receiver/recovery-wait'
+import { interruptedOutput } from '../../src/transfer/fault'
 import { RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
 
 function relayFailure(code: RelayErrorCode, retryAfterMilliseconds = 0) {
@@ -51,17 +51,17 @@ describe('receiver failure scope', () => {
       new AggregateError([stopped, new DOMException('timeout', 'TimeoutError')]),
     ]) {
       expect(isTerminalRecoveryFailure(retry)).toBe(false)
-      expect(transferInterruption(retry)).toBe('retry')
+      expect(interruptedOutput(retry, () => false)).toEqual({ action: 'retain', reason: 'transient' })
     }
     for (const terminal of [
       new AggregateError([mixed, new SenderStoppedError()]),
       new BlockLaneAttemptsError([mixed, new StaleShareInstanceError('different instance')]),
     ]) {
       expect(isTerminalRecoveryFailure(terminal)).toBe(true)
-      expect(transferInterruption(terminal)).toBeUndefined()
+      expect(interruptedOutput(terminal, () => true)?.action).toBe('retire')
     }
-    expect(transferInterruption(new AggregateError([mixed, new Error('disk full')]))).toBeUndefined()
-    expect(transferInterruption(new AggregateError([]))).toBeUndefined()
+    expect(interruptedOutput(new AggregateError([mixed, new Error('disk full')]), () => true)).toBeUndefined()
+    expect(interruptedOutput(new AggregateError([]), () => true)).toBeUndefined()
   })
 
   it('preserves bytes when all routes are rejected without confirming a share end', () => {
@@ -74,10 +74,11 @@ describe('receiver failure scope', () => {
       new AggregateError([stopped, new RelayEndpointFailure('b', malformed)]),
     ]) {
       expect(isTerminalRecoveryFailure(failure)).toBe(true)
-      expect(transferInterruption(failure)).toBe('refused')
+      expect(interruptedOutput(failure, () => true)).toEqual({ action: 'retain', reason: 'refused' })
+      expect(interruptedOutput(failure, () => false)).toEqual({ action: 'empty', reason: 'refused' })
     }
-    expect(transferInterruption(malformed)).toBeUndefined()
-    expect(transferInterruption(new SessionRuntimeError('session', 'failed'))).toBeUndefined()
+    expect(interruptedOutput(malformed, () => true)).toBeUndefined()
+    expect(interruptedOutput(new SessionRuntimeError('session', 'failed'), () => true)).toBeUndefined()
   })
 
   it.each([
@@ -134,13 +135,13 @@ describe('receiver failure scope', () => {
     expect(latestRecoveryRetry(serverRetry, bandwidthRetry)).toEqual(bandwidthRetry)
     expect(earliestRecoveryRetry(serverRetry, shareRetry)).toEqual(shareRetry)
     expect(earliestRecoveryRetry(shareRetry, serverRetry)).toEqual(shareRetry)
-    expect(planRecoveryWait(10, 0, 5_000, shareRetry)).toEqual({
+    expect(planRecoveryWait(10, 0, 5_000, { automatic: shareRetry, manual: shareRetry })).toEqual({
       retryAt: 5_010, shareFloorAt: 260,
     })
-    expect(planRecoveryWait(10, 100, 5_000, shareRetry)).toEqual({
+    expect(planRecoveryWait(10, 100, 5_000, { automatic: shareRetry, manual: shareRetry })).toEqual({
       retryAt: 5_010, mandatory: { milliseconds: 100, reason: 'capacity' }, shareFloorAt: 260,
     })
-    expect(planRecoveryWait(10, 0, 5_000, serverRetry)).toEqual({
+    expect(planRecoveryWait(10, 0, 5_000, { automatic: serverRetry, manual: serverRetry })).toEqual({
       retryAt: 5_010, mandatory: { milliseconds: 250, reason: 'server' },
     })
   })
@@ -162,7 +163,7 @@ describe('receiver failure scope', () => {
     const retry = new OperationRetryError()
     expect(retry).not.toBeInstanceOf(SessionRuntimeError)
     expect(isLaneRecoveryFailure(retry)).toBe(true)
-    expect(transferInterruption(retry)).toBe('retry')
+    expect(interruptedOutput(retry, () => false)).toEqual({ action: 'retain', reason: 'transient' })
     expect(isTerminalRecoveryFailure(retry)).toBe(false)
     expect(isShareRecoveryFailure(retry)).toBe(false)
   })

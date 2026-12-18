@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { SenderStoppedError } from '../../src/session/runtime-types'
+import { recoveryDecision } from '../../src/receiver/recovery-failure'
 import { describe, expect, it, vi } from 'vitest'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import { byteRange } from '../../src/content/geometry'
@@ -14,15 +17,16 @@ function rejection(code: RelayErrorCode): RelayReceiverError {
 }
 
 describe('relay interruptions during resumable transfers', () => {
-  it.each([
-    { other: 'unresolved', expected: 'paused' },
-    { other: 'accessDenied', expected: 'paused' },
-    { other: 'malformed', expected: 'paused' },
-    { other: 'stopped', expected: 'failed' },
-  ] as const)('settles written ranges after a stop and $other', async ({ other, expected }) => {
-    const recovery = new RelayRecovery(other === 'unresolved'
-      ? new RelayCandidates(['a'], async () => 'incomplete')
-      : ['a', 'b'])
+  const vectors = JSON.parse(readFileSync(new URL('../../../core/testvectors/receiver-recovery.json', import.meta.url), 'utf8')) as {
+    reports: (keyof typeof RELAY_ERROR | 'timeout' | 'unresolved' | 'senderStopped')[]
+    decision: string
+    progress: 'retain' | 'discard'
+  }[]
+  it.each(vectors)('settles written ranges after $reports', async ({ reports, decision, progress }) => {
+    const known = reports.filter(report => report !== 'unresolved')
+    const recovery = new RelayRecovery(new RelayCandidates(known.map((_, i) => String(i)),
+      reports.includes('unresolved') ? async () => 'incomplete' : undefined))
+    let observed: string | undefined
     const pause = vi.fn<TransferOutputFile['pause']>(async () => undefined)
     const abort = vi.fn(async () => undefined)
     const result = await new TransferJob({
@@ -32,8 +36,14 @@ describe('relay interruptions during resumable transfers', () => {
         readRange: async function* () {
           yield { offset: 0n, data: Uint8Array.of(1, 2, 3, 4) }
           await recovery.race(new AbortController().signal, async base => {
-            throw rejection(base === 'a' || other === 'unresolved' ? RELAY_ERROR.stopped : RELAY_ERROR[other])
-          }, async () => undefined)
+            const report = known[Number(base)]!
+            if (report === 'timeout') throw new DOMException('timeout', 'TimeoutError')
+            if (report === 'senderStopped') throw new SenderStoppedError()
+            throw rejection(RELAY_ERROR[report])
+          }, async () => undefined).catch((error: unknown) => {
+            observed = recoveryDecision(error).kind
+            throw error
+          })
         },
       },
       output: {
@@ -42,6 +52,8 @@ describe('relay interruptions during resumable transfers', () => {
         openFile: async () => outputFile({ pause, abort }),
       },
     }).run()
+    expect(observed).toBe(decision)
+    const expected = progress === 'retain' ? 'paused' : 'failed'
     expect(result.status).toBe(expected)
     if (expected === 'paused') {
       expect(pause).toHaveBeenCalledWith([byteRange(0n, 4n)])

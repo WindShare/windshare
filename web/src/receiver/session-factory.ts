@@ -32,7 +32,7 @@ export interface AttachedRelay {
 export interface ReceiverSessionFactory {
   readonly relayBases: readonly string[]
   observeRelayBases?(observer: (bases: readonly string[]) => void): () => void
-  readonly relayRecovery?: Pick<RelayRecovery, 'nextRetry' | 'waitContext'>
+  readonly relayRecovery?: Pick<RelayRecovery, 'nextRetry' | 'waitContext' | 'selection'>
   connectFresh(signal: AbortSignal, intent: ReconnectIntent): Promise<ProtocolGenerationCore>
   attachRelay(
     session: ReceiverSessionRuntime,
@@ -98,7 +98,7 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
 
   get relayBases(): readonly string[] { return this.#relayRecovery.candidates.bases }
   observeRelayBases(observer: (bases: readonly string[]) => void): () => void { return this.#relayRecovery.candidates.observe(observer) }
-  get relayRecovery(): Pick<RelayRecovery, 'nextRetry' | 'waitContext'> { return this.#relayRecovery }
+  get relayRecovery(): Pick<RelayRecovery, 'nextRetry' | 'waitContext' | 'selection'> { return this.#relayRecovery }
 
   async #connectFreshRelay(relayBase: string, signal: AbortSignal): Promise<ProtocolGenerationCore> {
     let session: ReceiverSessionRuntime | undefined

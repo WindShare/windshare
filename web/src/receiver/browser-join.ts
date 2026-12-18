@@ -56,7 +56,7 @@ export function joinBrowserRelays<T>(
   return runInitialJoin<BrowserRelayJoin<T>>({
     ...initialJoinOptions, signal, close, relayRecovery,
     observe: observation => {
-      observeRecovery(protocolTrace, { correlation: {}, generationId: 0, shareId: capability.shareId }, observation)
+      observeRecovery(protocolTrace, { correlation: {}, generationId: 0, shareId: capability.shareId }, observation, relayRecovery.selection)
       initialJoinOptions.observe?.(observation)
     },
     connect: attempt => relayRecovery.race(attempt.signal,

@@ -1,8 +1,8 @@
 import { linkAbortSignals } from '../contracts/cancellation'
 import {
   hasBlockInactivityTimeout, isTerminalRecoveryFailure, isShareRecoveryFailure,
-  isLaneRecoveryFailure, isSessionFailure, latestRecoveryRetry, planRecoveryWait,
-  recoveryBandwidthWait, recoveryRetry, RelayCooldownError, stalledBlockLanes,
+  isLaneRecoveryFailure, isSessionFailure,
+  recoveryBandwidthWait, RelayCooldownError, stalledBlockLanes,
 } from './recovery-failure'
 import {
   defaultReconnectBackoff, generationReconnectBackoff, reconnectPhase, requireBackoff,
@@ -12,7 +12,8 @@ import {
   RecoveryWake, SystemWakeMonitor, WAKE_PROBE_TIMEOUT_MILLISECONDS, type SystemWakeKind,
 } from './recovery-wake'
 import { observeRecovery, type RecoveryObservation } from './recovery-observation'
-import type { ReconnectIntent } from './relay-selection/recovery'
+import { planRecoveryWait, waitForRecovery } from './recovery-wait'
+import { relayRetrySchedule, type ReconnectIntent } from './relay-selection/recovery'
 import { ReceiverConnectionState, type ReceiverReconnectActivity } from './connection-state'
 import type { CatalogOperationClient } from '../catalog/client'
 import type { CatalogPageRequest, ShareDescriptor } from '../catalog/records'
@@ -118,6 +119,7 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
   readonly #clock: ReconnectClock
   readonly #generationRecovery: GenerationRecoveryBudget
   readonly #recoveryWake = new RecoveryWake()
+  readonly #manualWake = new RecoveryWake()
   readonly #wakeMonitor: SystemWakeMonitor
   #recoveryAttempt = 0
   #nextReconnect: ReconnectIntent = 'automatic'
@@ -219,7 +221,7 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
 
   requestReconnect(): void {
     if (this.#stopped || this.#failed) return
-    if (!this.#recoveryWake.request()) return
+    if (!this.#manualWake.request() && !this.#recoveryWake.request()) return
     if (this.#current.retired) this.#nextReconnect = 'retry'
     this.#traceConnection({ transition: 'retry_requested' })
   }
@@ -522,60 +524,27 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
     }
     this.#observeRecoveryError(error)
     const now = this.#clock.now()
-    const retry = latestRecoveryRetry(this.#factory.relayRecovery?.nextRetry(), recoveryRetry(error, now))
-    this.#recoveryPhase = error instanceof GenerationRecoveryExhaustedError || retry?.reason === 'bandwidth'
+    const schedule = relayRetrySchedule(this.#factory.relayRecovery, error, now)
+    this.#recoveryPhase = error instanceof GenerationRecoveryExhaustedError || schedule.automatic?.reason === 'bandwidth'
       ? 'waiting' : reconnectPhase(this.#recoveryAttempt, now - startedAt)
     const capacityDelay = this.#generationRecovery.nextCapacityMilliseconds(now)
     const backoff = this.#recoveryPhase === 'waiting' ? waitingReconnectBackoff()
       : requireBackoff(this.#generationBackoffMilliseconds(Math.max(0, this.#recoveryAttempt - 1)))
-    const plan = planRecoveryWait(now, capacityDelay, backoff, retry)
+    const plan = planRecoveryWait(now, capacityDelay, backoff, schedule)
     try {
-      // A manual request can skip backoff, but cannot manufacture capacity or
-      // override the service's retry deadline. Publish that same distinction to UI.
-      if (plan.mandatory !== undefined) await this.#waitForReconnect(plan.mandatory.milliseconds, {
-        kind: 'waiting', reason: plan.mandatory.reason, retryAt: plan.retryAt,
-      }, plan.mandatory.reason, error)
-      const remaining = Math.max(0, plan.retryAt - this.#clock.now())
-      if (remaining > 0) {
-        const waitReason = plan.shareFloorAt !== undefined && this.#clock.now() < plan.shareFloorAt
-          ? 'share_not_ready' : 'backoff'
-        await this.#waitForReconnect(remaining, {
-          kind: 'waiting', reason: 'backoff', retryAt: plan.retryAt,
-        }, waitReason, error)
-      }
-      await this.#awaitSharePollingFloor(plan.shareFloorAt, error)
+      await waitForRecovery(plan, {
+        clock: this.#clock, signal: this.#lifetime.signal,
+        manualWake: this.#manualWake, backoffWake: this.#recoveryWake,
+        retryRequested: () => this.#nextReconnect === 'retry',
+        observe: (activity, waitReason, delayMilliseconds) => {
+          this.#reconnecting(activity)
+          this.#traceConnection({ transition: 'waiting', waitReason, delayMilliseconds, failure: error })
+        },
+      })
       return true
     } catch {
       return false
     }
-  }
-
-  async #awaitSharePollingFloor(shareFloorAt: number | undefined, failure: unknown): Promise<void> {
-    if (shareFloorAt === undefined) return
-    const remaining = Math.max(0, shareFloorAt - this.#clock.now())
-    if (remaining <= 0) return
-    // Honor the relay's polling floor after a manual retry click without
-    // surfacing a misleading service-cooldown status.
-    this.#reconnecting({ kind: 'connecting' })
-    this.#traceConnection({ transition: 'waiting', delayMilliseconds: remaining,
-      waitReason: 'share_not_ready', failure })
-    await this.#clock.sleep(remaining, this.#lifetime.signal)
-  }
-
-  async #waitForReconnect(
-    milliseconds: number,
-    activity: Extract<ReceiverReconnectActivity, { kind: 'waiting' }>,
-    waitReason: NonNullable<RecoveryObservation['waitReason']>,
-    failure: unknown,
-  ): Promise<void> {
-    // Arm the wake before notifying observers, which may immediately request a retry.
-    const wait = activity.reason === 'backoff'
-      ? this.#recoveryWake.sleep(this.#clock, milliseconds, this.#lifetime.signal)
-      : this.#clock.sleep(milliseconds, this.#lifetime.signal)
-    this.#reconnecting(activity)
-    this.#traceConnection({ transition: 'waiting', delayMilliseconds: milliseconds,
-      waitReason, failure })
-    await wait
   }
 
   #reconnecting(activity: ReceiverReconnectActivity): void {
@@ -583,7 +552,7 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
   }
 
   async #replaceGeneration(previous: ReceiverGeneration): Promise<void> {
-    const retry = this.#factory.relayRecovery?.nextRetry()
+    const retry = this.#factory.relayRecovery?.nextRetry(this.#nextReconnect)
     if (retry !== undefined) throw new RelayCooldownError(retry)
     const reservation = this.#generationRecovery.reserve(this.#clock.now())
     this.#recoveryAttempt += 1
@@ -717,7 +686,7 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
     observeRecovery(this.#protocolTrace, { generationId: this.#current.id,
       shareInstanceId: this.descriptor.shareInstanceId,
       correlation: { protocolSessionId: this.#current.session.protocolSessionIdentity } },
-    { attempt: this.#recoveryAttempt, phase: this.#recoveryPhase, ...observation })
+    { attempt: this.#recoveryAttempt, phase: this.#recoveryPhase, ...observation }, this.#factory.relayRecovery?.selection)
   }
 
   #observeRecoveryError(error: unknown): void {

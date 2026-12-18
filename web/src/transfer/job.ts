@@ -14,7 +14,7 @@ import {
 import type { ActiveFileWrite } from './active-file-write'
 import {
   FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason,
-  isStaleDirectoryError, storagePauseReason, transferFailureReason, transferInterruption,
+  isStaleDirectoryError, storagePauseReason, transferFailureReason, interruptedOutput, type InterruptedOutput,
 } from './fault'
 import {
   isMemberFailureOutcome,
@@ -68,6 +68,7 @@ type NonPartialSettledVariant<S extends NonPartialSettledStatus = NonPartialSett
   S extends NonPartialSettledStatus ? Readonly<{ status: S }> : never
 
 export interface TransferJobFacts {
+  readonly interruptedOutput?: InterruptedOutput
   readonly pauseReason?: ReceivePauseReason
   readonly completedFiles: bigint
   readonly completedBytes: bigint
@@ -106,6 +107,7 @@ export class TransferJob {
   readonly #options: TransferJobOptions
   readonly #abort = new AbortController()
   readonly #tracker: TransferProgressTracker
+  #interruptedOutput: InterruptedOutput | undefined
   #exit: TransferExit | undefined
   readonly #activeWrites = new Set<ActiveFileWrite>()
   #finished = false
@@ -516,10 +518,10 @@ export class TransferJob {
 
   #pauseForInterruption(error: unknown): boolean {
     if (!this.#options.output.capabilities.resumable || this.#abort.signal.aborted) return false
-    const interruption = transferInterruption(error)
-    if (interruption === undefined) return false
-    // Discovery and lease replacement can lose admission while no writer owns the saved ranges.
-    if (interruption === 'refused' && !this.#hasUnfinishedProgress()) {
+    const decision = interruptedOutput(error, () => this.#hasUnfinishedProgress())
+    if (decision === undefined) return false
+    this.#interruptedOutput = decision
+    if (decision.action !== 'retain') {
       this.#failJob(error)
       return false
     }
@@ -580,6 +582,7 @@ export class TransferJob {
         })
 
     const base: TransferJobFacts = {
+      ...(this.#interruptedOutput === undefined ? {} : { interruptedOutput: this.#interruptedOutput }),
       ...(this.#exit?.kind === 'paused' ? { pauseReason: this.#exit.reason } : {}),
       completedFiles: this.#completedFiles,
       completedBytes: this.#completedBytes,

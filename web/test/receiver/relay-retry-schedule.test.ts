@@ -1,0 +1,72 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { InitialJoinControl, runInitialJoin, type InitialJoinState } from '../../src/receiver/initial-join'
+import { systemReconnectClock } from '../../src/receiver/recovery-clock'
+import { RelayRecovery } from '../../src/receiver/relay-selection/recovery'
+import { RELAY_ERROR } from '../../src/transport/relay/protocol'
+import { RelayReceiverError } from '../../src/transport/relay/receiver'
+
+afterEach(() => vi.useRealTimers())
+
+it.each(['paused', 'waiting', 'continue'])('rechecks only the eligible route during %s', async mode => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
+  const control = new InitialJoinControl()
+  const lifetime = new AbortController()
+  const relayRecovery = new RelayRecovery(['receipt', 'busy'], clock)
+  const states: InitialJoinState[] = []
+  const dial = vi.fn(async (base: string) => {
+    if (base === 'receipt' && Date.now() > 0) return 'connected'
+    throw new RelayReceiverError('unavailable', { relayError: base === 'receipt'
+      ? { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 }
+      : { code: RELAY_ERROR.admission, retryAfterMilliseconds: 30_000 } })
+  })
+  const close = async () => undefined
+  const task = runInitialJoin({
+    signal: lifetime.signal, clock, control, relayRecovery, close,
+    windowMilliseconds: mode === 'waiting' ? 60_000 : 30_000,
+    onState: state => states.push(state),
+    connect: attempt => relayRecovery.race(attempt.signal, dial, close, attempt.intent),
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    expect(states.at(-1)).toMatchObject({
+      kind: mode === 'waiting' ? 'waiting' : 'paused', reason: 'server', relayReport: 'partial-stop',
+    })
+    expect(states.at(-1)).not.toHaveProperty('cooldownUntil')
+    if (mode === 'continue') control.request('continue')
+    await vi.advanceTimersByTimeAsync(10)
+    control.wake()
+    await vi.advanceTimersByTimeAsync(10)
+    expect(dial).toHaveBeenCalledTimes(2)
+    control.request('retry')
+    control.request('retry')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(dial.mock.calls.map(([base]) => base)).toEqual(['receipt', 'busy', 'receipt'])
+    await expect(task).resolves.toBe('connected')
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    lifetime.abort()
+    await task.catch(() => undefined)
+  }
+})
+
+it('reports a timeout on an expired handshake window', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const lifetime = new AbortController()
+  const states: InitialJoinState[] = []
+  const task = runInitialJoin({
+    signal: lifetime.signal, control: new InitialJoinControl(), windowMilliseconds: 1_000,
+    clock: { now: () => Date.now(), sleep: systemReconnectClock.sleep },
+    onState: state => states.push(state),
+    connect: () => new Promise<never>(() => undefined), close: async () => undefined,
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(states.at(-1)).toEqual({ kind: 'paused', reason: 'timeout' })
+  } finally {
+    lifetime.abort()
+    await task.catch(() => undefined)
+  }
+})

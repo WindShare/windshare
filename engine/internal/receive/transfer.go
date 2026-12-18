@@ -100,6 +100,7 @@ func (a *runner) connectGetReceiverWithProgress(
 	options := a.receiverRecoveryOptions
 	options.WaitTimeout = request.waitTimeout
 	options.Observe = observation.receiverRecovery
+	options.Diagnostics = observation.control.Diagnostics
 	owner, err := relayset.NewReceiverRecovery(options)
 	if err != nil {
 		return nil, observation.fail(stepLocalFailure, err)

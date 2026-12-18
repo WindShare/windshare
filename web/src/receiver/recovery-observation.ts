@@ -18,9 +18,13 @@ export function observeRecovery(
   source: ProtocolTraceSource | undefined,
   context: Omit<ConnectionRecoveryTraceEvent, keyof RecoveryObservation | 'eventName'>,
   observation: RecoveryObservation,
+  selection?: ConnectionRecoveryTraceEvent['selection'],
 ): void {
   try {
-    source?.current?.({ eventName: 'connection_recovery', ...context, ...observation })
+    const settled = observation.transition === 'attempt_failed' || observation.transition === 'connected'
+    source?.current?.({ eventName: 'connection_recovery', ...context, ...observation,
+      ...(settled && selection !== undefined ? { selection } : {}),
+    })
   } catch {
     // Observability cannot change a connection's lifetime or its retry decision.
   }

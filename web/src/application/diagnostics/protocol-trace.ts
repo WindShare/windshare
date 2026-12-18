@@ -214,6 +214,7 @@ function projectLaneTransition(
 
 function projectConnectionRecovery(event: ConnectionRecoveryTraceEvent): Readonly<Record<string, unknown>> {
   return {
+    ...(event.selection === undefined ? {} : { relay_selection: event.selection }),
     generation_id: String(event.generationId),
     attempt: String(event.attempt),
     phase: event.phase,
