@@ -45,6 +45,7 @@ const (
 	RecoveryAttentionLease            = recovery.AttentionLease
 	RecoveryAttentionOperation        = recovery.AttentionOperation
 	RecoveryAttentionCleanup          = recovery.AttentionCleanup
+	RecoveryAttentionUnclaimed        = recovery.AttentionUnclaimed
 	RecoveryDiscarded                 = recovery.Discarded
 	RecoveryDiscardCleanupPending     = recovery.DiscardCleanupPending
 	RecoveryDiscardNeedsAttention     = recovery.DiscardNeedsAttention

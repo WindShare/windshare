@@ -52,6 +52,7 @@ const (
 	RecoveryReasonLeaseOwnership       = output.AttentionLease
 	RecoveryReasonOperationOwnership   = output.AttentionOperation
 	RecoveryReasonCleanupUncertain     = output.AttentionCleanup
+	RecoveryReasonUnclaimedStage       = output.AttentionUnclaimed
 )
 
 type RecoveryConfig struct {

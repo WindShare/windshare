@@ -65,6 +65,7 @@ const (
 	ReceiveRetentionNone                      = receive.RetentionNone
 	ReceiveRetentionCheckpoints               = receive.RetentionCheckpoints
 	ReceiveRetentionCleanupPending            = receive.RetentionCleanupPending
+	ReceiveRetentionCleanupReview             = receive.RetentionCleanupReview
 	ReceiveRetentionDiscarded                 = receive.RetentionDiscarded
 	ReceiveCleanupNone                        = receive.CleanupScopeNone
 	ReceiveCleanupOutput                      = receive.CleanupScopeOutput

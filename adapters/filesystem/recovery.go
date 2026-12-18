@@ -195,6 +195,8 @@ func projectAttentionReason(reason osfs.RecoveryClosedReason) (recovery.Attentio
 		return recovery.AttentionLease, nil
 	case osfs.RecoveryReasonOperationOwnership:
 		return recovery.AttentionOperation, nil
+	case osfs.RecoveryReasonUnclaimedStage:
+		return recovery.AttentionUnclaimed, nil
 	case osfs.RecoveryReasonCleanupUncertain:
 		return recovery.AttentionCleanup, nil
 	default:

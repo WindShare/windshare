@@ -517,9 +517,24 @@ func (j *taskJournal) rollbackAppendLocked(partName string, lineBytes int, cause
 	return cause
 }
 
+// Header-only admission must release a completed selection even while inventory
+// still offers cleanup. Keep the evidence needed for retry without rewriting
+// the history of a large delivered tree.
+func (j *taskJournal) releaseSelectionForReview() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.state.delivered = nil
+	j.state.names = nil
+	if err := j.compactLocked(); err != nil {
+		return err
+	}
+	j.state.meta.CleanupOnly = true
+	return nil
+}
+
 func (j *taskJournal) shouldCompactLocked() bool {
-	// Skip compaction once cleanup is pending so a retiring operation never
-	// rewrites or replaces state.log on a cleanup-failure path.
+	// Only releaseSelectionForReview may replace a pending journal. Ordinary
+	// cleanup failures must preserve the header and its reservation.
 	if j.state.meta.cleanupPending() {
 		return false
 	}

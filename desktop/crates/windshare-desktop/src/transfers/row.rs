@@ -180,6 +180,17 @@ impl Desktop {
             })));
         }
 
+        if let Some(directory) = transfer.cleanup_review_directory() {
+            actions = actions.child(
+                Button::new(("rx-review", index), locale.text(Text::OpenTemporaryFolder))
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.reveal_received_path(&directory.to_string_lossy(), cx);
+                    })),
+            );
+        }
+
         actions = Self::append_pause_action(actions, index, transfer, cx);
         actions = Self::append_recovery_actions(actions, index, transfer, cx);
 
@@ -495,7 +506,8 @@ impl Desktop {
 }
 
 fn should_stack_transfer_actions(transfer: &ReceiveTransfer) -> bool {
-    let mut labeled_buttons = 0usize;
+    let mut labeled_buttons =
+        usize::from(transfer.attention == ReceiveTransfer::ATTENTION_UNCLAIMED_STAGE);
     let mut icon_buttons = 0usize;
     if transfer.can_reveal_output() {
         if transfer.state == ReceiveTransferState::Completed {

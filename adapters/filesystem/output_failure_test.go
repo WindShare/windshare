@@ -139,6 +139,7 @@ func TestProjectOperationRetirementMapsAllNativeStates(t *testing.T) {
 	}{
 		{native: osfs.OutputOperationRetained, want: output.OperationRetained},
 		{native: osfs.OutputOperationCleanupPending, want: output.OperationCleanupPending},
+		{native: osfs.OutputOperationCleanupReview, want: output.OperationCleanupReview},
 		{native: osfs.OutputOperationRetired, want: output.OperationRetired},
 	} {
 		if got := projectOperationRetirement(tc.native); got != tc.want {

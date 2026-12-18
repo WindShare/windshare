@@ -127,13 +127,54 @@ func TestScratchRetirementPreservesUnknownObjects(t *testing.T) {
 					}
 				}
 			}
-			if mode != "offline" && op.Retirement() != OperationRetired {
+			if mode == "complete" {
+				// Without a claim, the file at the exact stage name is
+				// indistinguishable from an interrupted one-shot writer.
+				if op.Retirement() != OperationCleanupReview {
+					t.Fatalf("unverified stage retirement = %v", op.Retirement())
+				}
+				requireScratchContents(t, note, "foreign")
+				checkCleanupReview(t, root, intent)
+				saved := filepath.Join(root, "saved")
+				if err := os.Rename(note, saved); err != nil {
+					t.Fatal(err)
+				}
+				note = saved
+				if r, err := DiscardOperation(ctx, root, intent.OperationID()); err != nil || r.State() != RecoveryOperationDiscarded {
+					t.Fatal(r.State(), err)
+				}
+			} else if mode != "offline" && op.Retirement() != OperationRetired {
 				t.Fatalf("retirement = %v", op.Retirement())
 			}
 			requireScratchContents(t, note, "foreign")
 			requireScratchContents(t, result, "small-payload")
 			requireRetiredSelection(t, root, intent)
 		})
+	}
+}
+
+func checkCleanupReview(t *testing.T, root string, intent transfer.ReceiveIntent) {
+	t.Helper()
+	ctx := t.Context()
+	for range 2 {
+		inv, err := ListOperations(ctx, root)
+		if err != nil || inv.UnknownEntries() || len(inv.Summaries()) != 1 {
+			t.Fatalf("review inventory = %+v, %v", inv, err)
+		}
+		s := inv.Summaries()[0]
+		if s.OperationID() != intent.OperationID() || s.State() != RecoveryOperationCleanupPending ||
+			s.NeedsAttentionReason() != AttentionUnclaimed || s.StagedBytes() != 0 || s.selection != nil {
+			t.Fatalf("unexpected cleanup record: %+v", s)
+		}
+		auth := newBoundAuthority(t, root)
+		lookup, err := auth.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
+		if err = errors.Join(err, auth.Close()); err != nil || lookup.Kind() != LookupCreateReady {
+			t.Fatalf("completed task blocked a new download: %v, %v", lookup.Kind(), err)
+		}
+		r, err := DiscardOperation(ctx, root, intent.OperationID())
+		if !errors.Is(err, errUnclaimedStage) || r.State() != RecoveryOperationCleanupPending || r.NeedsAttentionReason() != AttentionUnclaimed {
+			t.Fatalf("retry lost unverified stage: %+v, %v", r, err)
+		}
 	}
 }
 

@@ -291,7 +291,7 @@ func TestDiscardPreservesUnexplainedGrowth(t *testing.T) {
 	if err := os.WriteFile(d.part, []byte("additional"), privateFileMode); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.session.op.Discard(ctx); !errors.Is(err, errUnclaimedStage) || d.session.op.Retirement() != OperationCleanupPending {
+	if err := d.session.op.Discard(ctx); !errors.Is(err, errUnclaimedStage) || d.session.op.Retirement() != OperationCleanupReview {
 		t.Fatalf("expected unresolved cleanup, got %v, %v", d.session.op.Retirement(), err)
 	}
 	if data, err := os.ReadFile(d.part); err != nil || string(data) != "additional" {

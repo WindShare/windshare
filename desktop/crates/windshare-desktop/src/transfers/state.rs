@@ -341,7 +341,7 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
 
     if status_badge.is_some() {
         return TransferStatusPresentation {
-            caption: None,
+            caption: (transfer.state == ReceiveTransferState::Completed).then_some(Text::Complete),
             route: None,
             status_badge,
             continuation_badge,

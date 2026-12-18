@@ -328,6 +328,42 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 	})
 }
 
+func TestWindowsCleanupRetryAfterPublicationStillReportsUnclaimedWriter(t *testing.T) {
+	ctx := t.Context()
+	d := interruptSmallWriter(t)
+	old := d.part
+	d.reopen(t, 4)
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, []byte("abcd")); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := tx.Commit(ctx); err != nil || r.Kind() != transfer.FilePublished {
+		t.Fatal(r.Kind(), err)
+	}
+	if _, err := d.session.FinalizeDirectory(ctx, d.file.ParentMaterialization().Admission()); err != nil {
+		t.Fatal(err)
+	}
+
+	// A real sharing violation must not be suppressed by the advisory review.
+	lock := openWithoutDeleteShare(t, filepath.Join(filepath.Dir(old), journalFileName))
+	_, err := d.session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	if closeErr := windows.CloseHandle(lock); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err == nil || d.session.op.Retirement() != OperationCleanupPending {
+		t.Fatalf("journal lock did not block retirement: %v", err)
+	}
+	assertRetirementBusyDiagnostic(t, err)
+	requireUnresolvedDiscard(t, d)
+	requireScratchContents(t, old, "abc")
+	checkCleanupReview(t, d.root, d.session.intent)
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	discardScratchAndCheck(t, d, old)
+	requireScratchContents(t, d.final, "abcd")
+}
+
 func TestWindowsDiscardWhenJournalLockedPreservesIdentityForRetry(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

@@ -173,13 +173,14 @@ func TestReadmissionDoesNotAuthorizeExternalGrowth(t *testing.T) {
 func requireUnresolvedDiscard(t *testing.T, d *displacedDownload) {
 	t.Helper()
 	r, err := DiscardOperation(t.Context(), d.root, d.session.intent.OperationID())
-	if !errors.Is(err, errUnclaimedStage) || r.State() != RecoveryOperationCleanupPending {
+	if !errors.Is(err, errUnclaimedStage) || r.State() != RecoveryOperationCleanupPending || r.NeedsAttentionReason() != AttentionUnclaimed {
 		t.Fatalf("discard = %v, %v", r.State(), err)
 	}
 	requirePresent(t, filepath.Join(filepath.Dir(d.part), journalFileName))
 }
 
-func TestUnclaimedSmallWriterLeavesDiscardRetryable(t *testing.T) {
+func interruptSmallWriter(t *testing.T) *displacedDownload {
+	t.Helper()
 	ctx := t.Context()
 	d := newPublicationIdentityDownload(t, 4, nil, diagnostics.Sink{})
 	tx := d.begin(t, 0)
@@ -194,11 +195,17 @@ func TestUnclaimedSmallWriterLeavesDiscardRetryable(t *testing.T) {
 	if err := tx.(*fileTransaction).stage.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return d
+}
+
+func TestUnclaimedSmallWriterLeavesDiscardRetryable(t *testing.T) {
+	ctx := t.Context()
+	d := interruptSmallWriter(t)
 	closeScratchForDiscard(t, d)
 	requireUnresolvedDiscard(t, d)
 	requireScratchContents(t, d.part, "abc")
 	inv, err := ListOperations(ctx, d.root)
-	if err != nil || inv.UnknownEntries() || len(inv.Summaries()) != 1 || inv.Summaries()[0].NeedsAttentionReason() != AttentionCleanup {
+	if err != nil || inv.UnknownEntries() || len(inv.Summaries()) != 1 || inv.Summaries()[0].NeedsAttentionReason() != AttentionUnclaimed {
 		t.Fatalf("inventory=%+v, %v", inv, err)
 	}
 	if err := os.Remove(d.part); err != nil {

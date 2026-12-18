@@ -322,7 +322,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	combinedCleanup := cleanup.combined()
 	hasOutputCleanup := cleanup.output != nil
 	cleanSuccess := completed && !hasOutputCleanup
-	// OperationRetired or OperationCleanupPending at Settle time can only come
+	// A retirement decision at Settle time can only come
 	// from FinalizeTree(Success), which requires complete durable publication.
 	contractViolation := (input.Retirement != output.OperationRetained && !completed) ||
 		(r.Outcome == transfer.DirectTreeOutcomeSuccess && !completed)
@@ -346,7 +346,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		},
 	}
 	if outcome == task.OutcomeSuccess {
-		result.Value.Recovery = RecoveryOutcome{Reason: RecoveryTransferCompleted}
+		result.Value.Recovery = postCompletionRetirementRecovery(r, input.Retirement, false)
 		return result, nil
 	}
 	// The typed reason keeps application precedence while the error tree retains
@@ -428,11 +428,9 @@ func settledRecoveryOutcome(
 	if contractViolation {
 		rec := RecoveryOutcome{
 			Reason:      RecoveryContractFailure,
+			Retention:   cleanupRetention(input.Retirement),
 			ShareStop:   stop,
 			SourceDrift: settledSourceDrift(r),
-		}
-		if input.Retirement == output.OperationCleanupPending {
-			rec.Retention = RetentionCleanupPending
 		}
 		if input.OutputCleanupError != nil {
 			rec = rec.WithInspectionRequired()
@@ -441,6 +439,7 @@ func settledRecoveryOutcome(
 	}
 	rec := RecoveryOutcome{
 		Reason:      recoveryReason(class, failure, r),
+		Retention:   cleanupRetention(input.Retirement),
 		ShareStop:   stop,
 		SourceDrift: settledSourceDrift(r),
 	}

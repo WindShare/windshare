@@ -27,6 +27,8 @@ const (
 	// OperationCleanupPending reports that retiring the scratch control
 	// directory failed and requires later cleanup.
 	OperationCleanupPending
+	// OperationCleanupReview preserves an unverifiable stage without invalidating delivery.
+	OperationCleanupReview
 	// OperationRetired means the task no longer owns any active controls.
 	// Unknown objects may still occupy the former scratch directory.
 	OperationRetired
@@ -321,7 +323,7 @@ func (a *Authority) initializeOperationDirLocked(
 		_, _ = removeMatchingFile(opDir, taskLockFileName, intent.OperationID().Bytes())
 		_ = opDir.Close()
 		if journal != nil {
-			_ = planScratchCleanup(opDir, journal.state, a.diagnostics).retire(ctrlDir, opDirName, retireScratchOnly, nil)
+			_ = planScratchCleanup(opDir, journal.state, a.diagnostics).retire(ctrlDir, opDirName, nil)
 		} else {
 			_ = containerfs.RemoveEmptyChildDir(ctrlDir, opDirName)
 		}

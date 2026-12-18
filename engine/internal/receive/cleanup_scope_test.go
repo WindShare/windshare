@@ -344,6 +344,26 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		}
 	})
 
+	t.Run("unverified private data leaves delivery successful and cleanup available", func(t *testing.T) {
+		prepared, authority := recoveryTestPreparation(t)
+		authority.retirement = output.OperationCleanupReview
+		completed := runOperation(t.Context(), Request{
+			Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+			*retained = prepared
+			return transferAttemptOutcome(SettlementInput{
+				Result: successfulJobResult(t), Retirement: output.OperationCleanupReview,
+			})
+		})
+		rec := completed.Value.Recovery
+		if completed.Outcome != task.OutcomeSuccess || completed.FailureClass != task.FailureNone ||
+			completed.Err != nil || completed.CleanupError != nil || !completed.Settlement.Valid() ||
+			rec.Reason != RecoveryTransferCompleted || rec.Retention != RetentionCleanupReview ||
+			!rec.CleanupPending() || rec.NeedsInspection() || rec.RetryableAfterInspection() {
+			t.Fatalf("review changed delivery: %+v", completed)
+		}
+	})
+
 	t.Run("trailing authority close after OperationCleanupPending stays output-scoped and inspection-gated", func(t *testing.T) {
 		prepared, authority := recoveryTestPreparation(t)
 		authority.closeErr = outputErr

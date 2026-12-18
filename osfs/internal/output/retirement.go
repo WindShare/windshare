@@ -88,7 +88,7 @@ func (op *Operation) retire(ctx context.Context, mode retirementMode) error {
 	// unrelated tasks sharing the destination container.
 	hooks := op.buildRetirementHooks(plan, op.markerRemover(root, meta, plan.shouldPrune(), &marker, containerfs.SetDirModifiedTime))
 	retired, retireErr := retireControlDir(root, opDirName, hooks)
-	op.recordRetirement(retired)
+	op.recordRetirement(retired, retireErr)
 	if retired {
 		plan.executePostRemoval(ctx, root, meta, &marker, a.diagnostics, a.bindingID)
 	}
@@ -110,14 +110,18 @@ func (op *Operation) retire(ctx context.Context, mode retirementMode) error {
 	return nil
 }
 
-func (op *Operation) recordRetirement(retired bool) {
+func (op *Operation) recordRetirement(retired bool, err error) OperationRetirement {
 	state := OperationCleanupPending
-	if retired {
+	switch {
+	case retired:
 		state = OperationRetired
+	case cleanupAttention(err) == AttentionUnclaimed:
+		state = OperationCleanupReview
 	}
 	op.authority.mu.Lock()
 	op.retirement = state
 	op.authority.mu.Unlock()
+	return state
 }
 
 func retirementFailureDecision(retired bool) string {
@@ -310,13 +314,15 @@ func removeOperationLocked(
 	scratch scratchCleanup,
 	beforeJournal func() error,
 ) (removeErr, closeErr error) {
-	removeErr = scratch.retire(ctrlDir, opDirName, mode, beforeJournal)
+	removeErr = scratch.retire(ctrlDir, opDirName, beforeJournal)
 	if removeErr != nil {
 		// Record cleanup-pending only on the failure path so normal completion
 		// and discard pay zero extra journal writes or fsyncs, while subsequent
 		// list/reopen calls see that retirement already started.
 		if !errors.Is(removeErr, ErrOperationChanged) {
-			markOperationCleanupPending(ctrlDir, opDirName, mode)
+			reason := cleanupAttention(removeErr)
+			persistErr := persistCleanupPending(ctrlDir, opDirName, mode, reason)
+			removeErr = errors.Join(removeErr, persistErr)
 		}
 		return removeErr, errors.Join(ctrlDir.Close(), dirLock.Close())
 	}
@@ -346,21 +352,36 @@ func removeOperationLocked(
 }
 
 func markOperationCleanupPending(ctrlDir *containerfs.Dir, opDirName string, mode retirementMode) {
+	_ = persistCleanupPending(ctrlDir, opDirName, mode, AttentionCleanup)
+}
+
+func persistCleanupPending(ctrlDir *containerfs.Dir, opDirName string, mode retirementMode, reason AttentionReason) (result error) {
 	opID, ok := isValidOpDirName(opDirName)
 	if !ok {
-		return
+		return ErrOperationChanged
 	}
 	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if err != nil {
-		return
+		return err
 	}
-	defer opDir.Close()
+	defer func() { result = errors.Join(result, opDir.Close()) }()
 	journal, err := openTaskJournal(opDir, opID, nil)
 	if err != nil {
-		return
+		// An empty directory after a failed rmdir is already retryable without a log.
+		if errors.Is(err, fs.ErrNotExist) && reason != AttentionUnclaimed {
+			return nil
+		}
+		return err
 	}
-	if !journal.meta().cleanupPending() {
-		_ = journal.recordLifecycle(mode.pendingLifecycle(), AttentionCleanup)
+	defer func() { result = errors.Join(result, journal.close()) }()
+	meta := journal.meta()
+	if !meta.cleanupPending() || meta.Attention != reason {
+		if err := journal.recordLifecycle(mode.pendingLifecycle(), reason); err != nil {
+			return err
+		}
 	}
-	_ = journal.close()
+	if mode == retireScratchOnly && reason == AttentionUnclaimed && !meta.CleanupOnly {
+		return journal.releaseSelectionForReview()
+	}
+	return nil
 }

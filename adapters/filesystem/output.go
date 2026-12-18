@@ -135,6 +135,8 @@ func projectOperationRetirement(retirement osfs.OutputOperationRetirement) outpu
 	switch retirement {
 	case osfs.OutputOperationCleanupPending:
 		return output.OperationCleanupPending
+	case osfs.OutputOperationCleanupReview:
+		return output.OperationCleanupReview
 	case osfs.OutputOperationRetired:
 		return output.OperationRetired
 	default:

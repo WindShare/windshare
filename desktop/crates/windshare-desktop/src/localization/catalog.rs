@@ -525,6 +525,7 @@ messages! {
     Redownload => ("Download again", "重新下载"),
     DiscardPartial => ("Discard partial data", "清除未完成数据"),
     RetryCleanup => ("Retry cleanup", "重试清理"),
+    OpenTemporaryFolder => ("Open temporary folder", "查看临时文件"),
     DiscardConfirmTitle => ("Discard unfinished download?", "要清除未完成的下载数据吗？"),
     DiscardConfirmDetail => ("Saved partial progress will be deleted to free disk space. Any already-completed files will be kept.", "已保存的断点临时数据将被删除以释放空间，已下载完成的文件不会受影响。"),
     DiscardConfirmAction => ("Discard data", "确认清除"),

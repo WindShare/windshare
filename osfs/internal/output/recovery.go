@@ -300,19 +300,19 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 	if meta.cleanupPending() {
 		// Once retirement has started, partial files may already have been
 		// removed; omit stale per-item projections and surface cleanup-pending.
-		attention := meta.Attention
-		if attention != AttentionNone && attention != AttentionCleanup {
-			attention = AttentionCleanup
-		}
 		summary := RecoverySummary{
 			valid:           true,
 			operationID:     opID,
 			intentDigest:    meta.Intent.Digest(),
 			stateGeneration: meta.StateGen,
 			state:           RecoveryOperationCleanupPending,
-			attention:       attention,
+			attention:       meta.cleanupAttention(),
 		}
 		populateSummaryIntent(&summary, meta.Intent)
+		if meta.CleanupOnly {
+			// Desktop deduplication must not attach a new request to a released selection.
+			summary.selection = nil
+		}
 		return summary, true
 	}
 
@@ -579,7 +579,7 @@ func (r Recovery) Discard(
 	if removeErr != nil {
 		marker.close()
 		summary.state = RecoveryOperationCleanupPending
-		summary.attention = AttentionCleanup
+		summary.attention = cleanupAttention(removeErr)
 		// Keep scratch removal failure separate from FailureClose so clean
 		// lease release is not misclassified as an unclosed destination handle.
 		return summary, freezeFailure(DiagnoseFailure(FailureDurability, removeErr), closeErr)

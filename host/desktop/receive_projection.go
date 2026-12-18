@@ -135,7 +135,8 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		view.CanPause = !tr.discarding()
 	case ReceiveTransferPausing:
 	case ReceiveTransferCompleted:
-		view.CanDismiss = true
+		view.CanDismiss = !tr.hasRetainedCheckpoint
+		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.discarding()
 	default:
 		// Paused (including non-retryable OutcomePaused), partial, failed, and
 		// cancelled transfers share the same retryability and retention rules.
@@ -259,7 +260,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 }
 
 func retainedAttentionCode(state recovery.OperationState, reason recovery.AttentionReason) string {
-	if state == recovery.OperationCleanupPending {
+	if state == recovery.OperationCleanupPending && reason != recovery.AttentionUnclaimed {
 		return receiveAttentionCleanupPending
 	}
 	if reason != "" {
@@ -271,7 +272,7 @@ func retainedAttentionCode(state recovery.OperationState, reason recovery.Attent
 func receiveDiscardAttention(report recovery.DiscardReport) string {
 	switch report.Status {
 	case recovery.DiscardCleanupPending:
-		return receiveAttentionCleanupPending
+		return retainedAttentionCode(recovery.OperationCleanupPending, report.Attention)
 	case recovery.DiscardNeedsAttention:
 		if report.Attention != "" {
 			return string(report.Attention)
@@ -302,6 +303,11 @@ func projectBlockedItemViews(blockedItems []recovery.BlockedItem) ([]ReceiveItem
 }
 
 func discardReportFailure(report recovery.DiscardReport) *Failure {
+	// The persistent attention reason already explains how to inspect the
+	// stage. A generic deletion error would hide it until the next launch.
+	if report.Attention == recovery.AttentionUnclaimed {
+		return nil
+	}
 	switch report.Status {
 	case recovery.DiscardCleanupPending:
 		return &Failure{

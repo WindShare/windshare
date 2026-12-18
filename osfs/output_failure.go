@@ -63,6 +63,7 @@ type OutputOperationRetirement = output.OperationRetirement
 const (
 	OutputOperationRetained       = output.OperationRetained
 	OutputOperationCleanupPending = output.OperationCleanupPending
+	OutputOperationCleanupReview  = output.OperationCleanupReview
 	OutputOperationRetired        = output.OperationRetired
 )
 
@@ -75,6 +76,7 @@ const (
 	OutputAttentionLease       = output.AttentionLease
 	OutputAttentionOperation   = output.AttentionOperation
 	OutputAttentionCleanup     = output.AttentionCleanup
+	OutputAttentionUnclaimed   = output.AttentionUnclaimed
 )
 
 type NativeErrorClass = output.NativeErrorClass

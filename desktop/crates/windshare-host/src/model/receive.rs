@@ -428,6 +428,7 @@ pub enum ReceiveRecoveryIntent {
 
 impl ReceiveTransfer {
     pub const ATTENTION_CLEANUP_PENDING: &'static str = "cleanup_pending";
+    pub const ATTENTION_UNCLAIMED_STAGE: &'static str = "stage-ownership-unknown";
     pub const ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN: &'static str =
         "destination-ownership-unknown";
     pub const ATTENTION_LEASE_OWNERSHIP_UNKNOWN: &'static str = "lease-ownership-unknown";
@@ -437,7 +438,21 @@ impl ReceiveTransfer {
     }
 
     pub fn is_cleanup_pending(&self) -> bool {
-        self.attention == Self::ATTENTION_CLEANUP_PENDING
+        matches!(
+            self.attention.as_str(),
+            Self::ATTENTION_CLEANUP_PENDING | Self::ATTENTION_UNCLAIMED_STAGE
+        )
+    }
+
+    pub fn cleanup_review_directory(&self) -> Option<std::path::PathBuf> {
+        const SCRATCH: &str = ".windshare-tmp";
+        let root = std::path::Path::new(&self.destination_root);
+        let id = &self.receive_operation_id;
+        (self.attention == Self::ATTENTION_UNCLAIMED_STAGE
+            && root.is_absolute()
+            && !id.is_empty()
+            && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| root.join(SCRATCH).join(id))
     }
 
     /// True when `attention` names a specific actionable wire reason rather
@@ -446,6 +461,7 @@ impl ReceiveTransfer {
         matches!(
             self.attention.as_str(),
             Self::ATTENTION_CLEANUP_PENDING
+                | Self::ATTENTION_UNCLAIMED_STAGE
                 | Self::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN
                 | Self::ATTENTION_LEASE_OWNERSHIP_UNKNOWN
         )

@@ -78,6 +78,7 @@ const (
 	AttentionLease       = output.AttentionLease
 	AttentionOperation   = output.AttentionOperation
 	AttentionCleanup     = output.AttentionCleanup
+	AttentionUnclaimed   = output.AttentionUnclaimed
 )
 
 type BlockedItem struct {
@@ -169,9 +170,9 @@ func (operation Operation) Valid() bool {
 func validAttention(state OperationState, reason AttentionReason) bool {
 	switch state {
 	case OperationNeedsAttention:
-		return reason.Valid() && reason != AttentionCleanup
+		return reason.Valid() && !reason.IsCleanup()
 	case OperationCleanupPending:
-		return reason == AttentionNone || reason == AttentionCleanup
+		return reason == AttentionNone || reason.IsCleanup()
 	default:
 		return reason == AttentionNone
 	}
@@ -254,9 +255,9 @@ func (report DiscardReport) Valid() bool {
 	case Discarded:
 		return report.Attention == AttentionNone
 	case DiscardCleanupPending:
-		return report.Attention == AttentionNone || report.Attention == AttentionCleanup
+		return report.Attention == AttentionNone || report.Attention.IsCleanup()
 	case DiscardNeedsAttention:
-		return report.Attention.Valid() && report.Attention != AttentionCleanup
+		return report.Attention.Valid() && !report.Attention.IsCleanup()
 	default:
 		return false
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
+	"github.com/windshare/windshare/cmd/wind/internal/resumecommand"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
 )
@@ -279,6 +280,8 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 				a.writeCompleteLine("%s", line)
 			}
 		}
+	case engine.ReceiveRetentionCleanupReview:
+		a.writeCompleteLine("%s", resumecommand.CleanupReviewMessage(result.Operation))
 	case engine.ReceiveRetentionDiscarded:
 		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
 	}
@@ -305,6 +308,10 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		a.writeCompleteLine(partialSourceChangeNote)
 	}
 	if recovery.CleanupPending() {
+		if recovery.Retention == engine.ReceiveRetentionCleanupReview {
+			a.reportRetainedOperationCleanup(result, outputDir)
+			return
+		}
 		if retainsOnlyScratchDirectory(result) {
 			a.writeCompleteLine("Scratch directory cleanup did not finish. Inspect the reported failure before removing it.")
 		} else {

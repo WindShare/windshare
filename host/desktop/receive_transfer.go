@@ -684,6 +684,15 @@ func (a *Application) applyReceiveOutcomeLocked(
 	rec := result.Value.Recovery
 	cleanPause := isCleanPauseOrCancelSettlement(tr, result)
 	switch {
+	case rec.Retention == engine.ReceiveRetentionCleanupReview:
+		if result.Outcome == engine.OutcomeSuccess && !tr.needsInspection {
+			tr.markCompleted(cleanupErr)
+			tr.attention = string(recovery.AttentionUnclaimed)
+		} else {
+			a.markReceiveAttentionLocked(tr, string(recovery.AttentionUnclaimed), nil)
+			tr.err = primaryErr
+		}
+		tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero()
 	case rec.CleanupPending():
 		// Pending scratch cleanup is authoritative even if pause was requested
 		// or FinalizeTree(Success) settled as Paused: project cleanup_pending

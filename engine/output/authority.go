@@ -83,6 +83,9 @@ const (
 	// OperationCleanupPending reports that retiring the scratch control
 	// directory failed and requires later cleanup.
 	OperationCleanupPending
+	// OperationCleanupReview means delivery is unaffected but an unverified
+	// temporary file requires user review before cleanup can finish.
+	OperationCleanupReview
 	// OperationRetired releases the task reservation. Unrelated entries can
 	// remain in the former scratch directory without requiring a retry.
 	OperationRetired

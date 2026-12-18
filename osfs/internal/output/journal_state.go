@@ -81,6 +81,9 @@ type taskHeader struct {
 	Intent          transfer.ReceiveIntent
 	SelectionDigest [transfer.SelectionSpecDigestBytes]byte
 	Redownload      bool
+	// CleanupOnly is set only by a terminal journal rewrite. A later
+	// attention change cannot restore its reservation.
+	CleanupOnly bool
 }
 
 type taskMeta struct {
@@ -101,6 +104,13 @@ func validJournalLifecycle(lifecycle string) bool {
 
 func (meta taskMeta) cleanupPending() bool {
 	return meta.Lifecycle == journalLifecycleRetirePending || meta.Lifecycle == journalLifecycleDiscardPending
+}
+
+func (meta taskMeta) cleanupAttention() AttentionReason {
+	if meta.Attention == AttentionUnclaimed {
+		return AttentionUnclaimed
+	}
+	return AttentionCleanup
 }
 
 // preservesResultRoot reports a completed or finished operation whose pending
@@ -287,6 +297,7 @@ func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
 		Intent:          intent,
 		SelectionDigest: intent.SelectionSpec().Digest(),
 		Redownload:      rec.Redownload,
+		CleanupOnly:     rec.Lifecycle == journalLifecycleRetirePending && rec.Attention == string(AttentionUnclaimed),
 	}, nil
 }
 

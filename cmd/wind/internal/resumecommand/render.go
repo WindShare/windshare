@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine"
 )
 
 const RetrySynopsis = command.Name + " resume retry [-o <directory>] [--operation <id>] [--only <path>]..." +
@@ -30,7 +32,7 @@ func (textRenderer) Usage() string {
 		"      List unfinished operations owned by that output directory.\n\n" +
 		"  " + DiscardSynopsis() + "\n" +
 		"      Re-list one operation and require the exact confirmation \"discard N\".\n" +
-		"      Removes the operation's .windshare-tmp/<op>/ scratch directory (and an empty unfinished result folder if no files were delivered); published and unrelated destination files stay.\n\n" +
+		"      Removes verified files from the .windshare-tmp/<op>/ scratch directory (and an empty unfinished result folder if no files were delivered); published and unrelated destination files stay.\n\n" +
 		"States:\n" +
 		"  incomplete                 Unfinished, with no currently usable owned partial.\n" +
 		"  resumable                  At least one verified owned partial can continue.\n" +
@@ -39,6 +41,10 @@ func (textRenderer) Usage() string {
 		"  item-blocked               A child cannot be resolved safely; its objects stay.\n" +
 		"  running=true               Another process holds the operation; details are not inspected.\n" +
 		"  registry_unknown=true      Registry ownership is incomplete, so discard is disabled.\n"
+}
+
+func CleanupReviewMessage(id receivecontract.OperationID) string {
+	return fmt.Sprintf("WindShare could not verify some temporary files. Inspect .windshare-tmp/%x/ in the output directory and move unverified .part files out before retrying cleanup.", id.Bytes())
 }
 
 func (textRenderer) Inventory(snapshot resumeInventorySnapshot) (string, bool, error) {
@@ -114,6 +120,9 @@ func renderResumeOperation(itemNumber int, operation resumeOperation) (string, e
 	if operation.Attention != "" {
 		fmt.Fprintf(&output, " reason=%q", operation.Attention)
 	}
+	if operation.Attention == engine.RecoveryAttentionUnclaimed {
+		fmt.Fprintf(&output, " review_directory=\".windshare-tmp/%x/\"", operation.ID.Bytes())
+	}
 	output.WriteByte('\n')
 	for _, item := range operation.BlockedItems {
 		if item.PathKnown {
@@ -144,7 +153,7 @@ func (textRenderer) DiscardPrompt(
 		return "", err
 	}
 	return fmt.Sprintf(
-		"Selected resume operation:\n%sRemoves this operation's .windshare-tmp/<op>/ scratch directory (and an empty unfinished result folder if no files were delivered). Published and unrelated destination files are preserved.\nType %q exactly to continue: ",
+		"Selected resume operation:\n%sRemoves verified files from the .windshare-tmp/<op>/ scratch directory (and an empty unfinished result folder if no files were delivered). Published and unrelated destination files are preserved.\nType %q exactly to continue: ",
 		preview,
 		expected,
 	), nil

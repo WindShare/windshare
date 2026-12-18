@@ -609,7 +609,11 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 				a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
 			}
 			a.removeRetainedByOpIDLocked(opID)
-			delete(a.receives, tr.id)
+			if tr.state == ReceiveTransferCompleted {
+				tr.markCompleted(nil)
+			} else {
+				delete(a.receives, tr.id)
+			}
 		}
 		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
@@ -636,7 +640,9 @@ func (a *Application) markReceiveAttentionLocked(
 	tr.needsInspection = true
 	tr.retryableAfterInspection = false
 	tr.attention = attention
-	tr.state = ReceiveTransferFailed
+	if tr.state != ReceiveTransferCompleted {
+		tr.state = ReceiveTransferFailed
+	}
 	tr.canRetry = false
 	tr.restartReusableBytes = 0
 	if isLinkExhaustionPrimaryFailure(tr.continuation, tr.err) {

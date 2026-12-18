@@ -382,7 +382,9 @@ func (a *Authority) scanOperationHeadersLocked(
 			}
 			continue
 		}
-		visit(opID, header)
+		if !header.CleanupOnly {
+			visit(opID, header)
+		}
 	}
 	return nil
 }
@@ -565,7 +567,7 @@ func (a *Authority) reopenClaimedLocked(
 			operationID:  meta.Intent.OperationID(),
 			intentDigest: meta.Intent.Digest(),
 		})
-		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionCleanup}, nil
+		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: meta.cleanupAttention()}, nil
 	}
 	if meta.Lifecycle == journalLifecycleAttn && !meta.canRecheckDestination() {
 		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())

@@ -119,6 +119,9 @@ const (
 	RetentionNone ProgressRetention = iota
 	RetentionCheckpoints
 	RetentionCleanupPending
+	// Unverified private data still needs review, but it does not invalidate
+	// published output or require a failed transfer exit status.
+	RetentionCleanupReview
 	// RetentionDiscarded indicates unfinished staged output or checkpoints were
 	// discarded while keeping any already-published files.
 	RetentionDiscarded
@@ -132,6 +135,8 @@ func (retention ProgressRetention) String() string {
 		return "checkpoints"
 	case RetentionCleanupPending:
 		return "cleanup_pending"
+	case RetentionCleanupReview:
+		return "cleanup_review"
 	case RetentionDiscarded:
 		return "discarded"
 	default:
@@ -142,7 +147,7 @@ func (retention ProgressRetention) String() string {
 // HasRetainedOutput reports whether this operation still owns an unretired
 // scratch directory on disk (either resumable checkpoints or pending cleanup).
 func (retention ProgressRetention) HasRetainedOutput() bool {
-	return retention == RetentionCheckpoints || retention == RetentionCleanupPending
+	return retention == RetentionCheckpoints || retention == RetentionCleanupPending || retention == RetentionCleanupReview
 }
 
 // CleanupScope identifies which teardown boundary failed when Completion.CleanupError
@@ -257,11 +262,11 @@ func (outcome RecoveryOutcome) SourceExhausted() bool {
 }
 
 func (outcome RecoveryOutcome) CleanupPending() bool {
-	return outcome.Retention == RetentionCleanupPending
+	return outcome.Retention == RetentionCleanupPending || outcome.Retention == RetentionCleanupReview
 }
 
 func (outcome RecoveryOutcome) intrinsicInspection() bool {
-	return outcome.CleanupPending() ||
+	return outcome.Retention == RetentionCleanupPending ||
 		outcome.Reason == RecoveryOutputAttention ||
 		outcome.Reason == RecoveryContractFailure
 }
@@ -565,13 +570,8 @@ func settleRetainedOutput(
 	// instead of defaulting to checkpoints and patching it back later. Settle()
 	// already owns post-completion outcome, failure-class, share-stop, and
 	// recovery-reason projection.
-	switch control.Retirement() {
-	case output.OperationCleanupPending:
-		state.setRetention(RetentionCleanupPending)
-		*completed = state.settle()
-		return nil
-	case output.OperationRetired:
-		state.setRetention(RetentionNone)
+	if retirement := control.Retirement(); retirement != output.OperationRetained {
+		state.setRetention(cleanupRetention(retirement))
 		*completed = state.settle()
 		return nil
 	}
@@ -659,15 +659,10 @@ func settleOperationRetirement(
 	retiredRetention ProgressRetention,
 ) error {
 	retirement := control.Retirement()
-	switch retirement {
-	case output.OperationRetired:
+	if pending := cleanupRetention(retirement); pending != RetentionNone {
+		state.setRetention(pending)
+	} else if retirement == output.OperationRetired || err == nil {
 		state.setRetention(retiredRetention)
-	case output.OperationCleanupPending:
-		state.setRetention(RetentionCleanupPending)
-	default:
-		if err == nil {
-			state.setRetention(retiredRetention)
-		}
 	}
 	if err != nil {
 		if retirement == output.OperationRetired {
@@ -725,16 +720,25 @@ func requiresOrthogonalInspection(outcome RecoveryOutcome, failure Failure, outp
 	return !outcome.intrinsicInspection() && (isOutputAttentionFailure(failure) || isContractFailure(failure))
 }
 
+func cleanupRetention(retirement output.OperationRetirement) ProgressRetention {
+	switch retirement {
+	case output.OperationCleanupPending:
+		return RetentionCleanupPending
+	case output.OperationCleanupReview:
+		return RetentionCleanupReview
+	default:
+		return RetentionNone
+	}
+}
+
 func postCompletionRetirementRecovery(
 	result transfer.JobResult,
 	retirement output.OperationRetirement,
 	hasOutputCleanupErr bool,
 ) RecoveryOutcome {
 	rec := RecoveryOutcome{
-		Reason: completedRecoveryReason(result),
-	}
-	if retirement == output.OperationCleanupPending {
-		rec.Retention = RetentionCleanupPending
+		Reason:    completedRecoveryReason(result),
+		Retention: cleanupRetention(retirement),
 	}
 	if hasOutputCleanupErr {
 		rec = rec.WithInspectionRequired()

@@ -175,11 +175,17 @@ impl Language {
 
     pub fn retained_attention_detail(self, attention: &str) -> &'static str {
         match (self, attention) {
+            (Self::English, ReceiveTransfer::ATTENTION_UNCLAIMED_STAGE) => {
+                "Check the temporary folder and move unverified .part files out before retrying cleanup."
+            }
+            (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_UNCLAIMED_STAGE) => {
+                "无法确认部分临时文件的归属。请检查并移出这些 .part 文件，再重试清理。"
+            }
             (Self::English, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
-                "Previous cleanup did not finish. Close any app using those files and retry."
+                "Cleanup is incomplete. If files are in use, close them and try again."
             }
             (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
-                "上次清理未完成，请关闭占用该目录的程序后重试清理。"
+                "上次清理未完成。若文件正被占用，请关闭相关程序后重试。"
             }
             (Self::English, ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN) => {
                 "The target folder or file changed outside WindShare."
@@ -226,11 +232,11 @@ impl Language {
             (Self::SimplifiedChinese, "share_stopped") => {
                 Some("分享者已停止分享，请向对方索取新链接。")
             }
-            (Self::English, "discard_cleanup_pending") => Some(
-                "Some temporary files are still in use. Close apps using them and try clearing again.",
-            ),
+            (Self::English, "discard_cleanup_pending") => {
+                Some("Some temporary files remain. If they are in use, close them and try again.")
+            }
             (Self::SimplifiedChinese, "discard_cleanup_pending") => {
-                Some("部分临时文件正被占用，请关闭相关程序后再次清除。")
+                Some("部分临时文件未能删除。若文件正被占用，请关闭相关程序后重试。")
             }
             (Self::English, "discard_needs_attention") => {
                 Some("Temporary download data could not be removed safely.")
