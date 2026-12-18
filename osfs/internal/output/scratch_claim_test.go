@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/windshare/windshare/core/transfer"
 )
 
 func discardScratchAndCheck(t *testing.T, d *stagedDownload, paths ...string) {
@@ -208,6 +210,68 @@ func TestReadmissionDoesNotAuthorizeExternalGrowth(t *testing.T) {
 	d.pauseAndClose(t)
 	requireUnresolvedDiscard(t, d)
 	requireScratchContents(t, d.part, "additional")
+}
+
+func TestGuardedRestorePreservesCleanupEvidence(t *testing.T) {
+	t.Parallel()
+	const prefix, tail = "data", "more"
+	const saved = uint64(len(prefix))
+	const size = 2 * uint64(len(prefix+tail))
+	for _, tc := range []struct {
+		name              string
+		interruptedWriter bool
+		interruptRestore  bool
+	}{
+		{name: "external growth then pause"},
+		{name: "external growth then interruption", interruptRestore: true},
+		{name: "uncheckpointed writer growth", interruptedWriter: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			d := newStagedDownload(t, size)
+			tx := d.begin(t, 0)
+			if err := tx.WriteRange(ctx, 0, []byte(prefix)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.interruptedWriter {
+				if _, err := tx.Checkpoint(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.WriteRange(ctx, saved, []byte(tail)); err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.(*fileTransaction).stage.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.pauseAndClose(t)
+
+			// Both histories restore the same bytes and the same verified prefix.
+			// Only the interrupted writer can account for the extra tail.
+			if err := os.WriteFile(d.part, []byte("oops"+tail), privateFileMode); err != nil {
+				t.Fatal(err)
+			}
+			d.reopen(t, size)
+			requireStageConflict(t, d, transfer.ItemBlockCheckpointInvalid)
+			if err := os.WriteFile(d.part, []byte(prefix+tail), privateFileMode); err != nil {
+				t.Fatal(err)
+			}
+			d.reopen(t, size)
+			restored := d.begin(t, saved)
+			if tc.interruptRestore {
+				if err := restored.(*fileTransaction).stage.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.pauseAndClose(t)
+			if tc.interruptedWriter {
+				discardScratchAndCheck(t, d, d.part)
+				return
+			}
+			requireUnresolvedDiscard(t, d)
+			requireScratchContents(t, d.part, prefix+tail)
+		})
+	}
 }
 
 func requireUnresolvedDiscard(t *testing.T, d *stagedDownload) {

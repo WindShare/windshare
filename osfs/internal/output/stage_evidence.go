@@ -23,6 +23,10 @@ type stageEvidence struct {
 	source     content.RevisionSourceEvidence
 	generation uint64
 	ranges     content.RangeSet
+
+	// Resolving a conflict cannot explain growth after a pause. A nil
+	// boundary still allows for writes interrupted before the next checkpoint.
+	closedExtent *uint64
 }
 
 func (p partialEntry) evidence() stageEvidence {
@@ -32,6 +36,7 @@ func (p partialEntry) evidence() stageEvidence {
 	}
 	return stageEvidence{
 		scratchClaim: p.claim(),
+		closedExtent: p.ClosedExtent,
 		source:       content.RevisionSourceEvidence{FileRevision: p.Revision, ExactSize: p.ExactSize, SourceMetadata: p.Metadata},
 		generation:   p.CheckpointGen, ranges: ranges,
 	}
@@ -196,6 +201,7 @@ func (s *Session) restoreGuardedStageLocked(ctx context.Context, file transfer.M
 	// recovered pre-rename intent is now a fully downloaded private file.
 	entry := newPartialEntry(binding, guard.Path, guard.PartName)
 	entry.StageIdentity = proof.identity
+	entry.ClosedExtent = proof.closedExtent
 	entry.CheckpointGen = proof.generation + 1
 	entry.Ranges = proof.ranges.Ranges()
 	entry.Fingerprint, err = sampleStageRangesFingerprint(part, entry.Ranges)
