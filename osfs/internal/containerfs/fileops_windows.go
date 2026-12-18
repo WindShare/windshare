@@ -213,18 +213,24 @@ var windowsRenameBackoff = [...]time.Duration{
 }
 
 func retryWindowsRename(attempt func() error, wait func(time.Duration)) error {
-	err := attempt()
-	if !isTransientWindowsRenameError(err) {
-		return err
-	}
-	for _, delay := range windowsRenameBackoff {
-		wait(delay)
-		err = attempt()
-		if !isTransientWindowsRenameError(err) {
+	return retryAdmittedRename(allowPublication, attempt, wait)
+}
+
+func retryAdmittedRename(gate PublicationGate, attempt func() error, wait func(time.Duration)) error {
+	for i := 0; ; i++ {
+		// A task rejection may itself wrap a sharing or access error. Only
+		// failures from an admitted native rename warrant another attempt.
+		var retry bool
+		err := gate(func() error {
+			err := attempt()
+			retry = isTransientWindowsRenameError(err)
+			return err
+		})
+		if !retry || i >= len(windowsRenameBackoff) {
 			return err
 		}
+		wait(windowsRenameBackoff[i])
 	}
-	return err
 }
 
 func isTransientWindowsRenameError(err error) bool {
@@ -256,12 +262,12 @@ func ReplaceChild(dir *Dir, srcName, dstName string) error {
 	}, time.Sleep)
 }
 
-func (s *StagedFile) publishNoReplace(parent *Dir, name string) error {
-	return s.publishWithBackoff(parent, name, time.Sleep)
+func (s *StagedFile) publishNoReplace(parent *Dir, name string, gate PublicationGate) error {
+	return s.publishWithBackoff(parent, name, gate, time.Sleep)
 }
 
-func (s *StagedFile) publishWithBackoff(parent *Dir, name string, wait func(time.Duration)) error {
-	return retryWindowsRename(func() error {
+func (s *StagedFile) publishWithBackoff(parent *Dir, name string, gate PublicationGate, wait func(time.Duration)) error {
+	return retryAdmittedRename(gate, func() error {
 		return withVerifiedWindowsEntry(s.dir, s.name, s.file, func(h windows.Handle) error {
 			return renameHandle(h, parent, name, false)
 		})

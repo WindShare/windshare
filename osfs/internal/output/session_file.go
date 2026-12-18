@@ -82,6 +82,16 @@ func (s *Session) BeginFile(
 		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputNamespaceUnsafe, "map file name", err)
 	}
 
+	// A displaced entry cannot be adopted from samples alone, even if the
+	// original publishing intent survives in the journal.
+	if guard, ok := s.op.journal.lookupGuard(canonicalPath); ok {
+		if guard.FileID != desc.FileID() {
+			guard.PartName = partFileName(target.FileID(), target.Locator().Digest())
+			guard.Reason = 0
+		}
+		return s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, guard.PartName, guard.Reason)
+	}
+
 	// 2. Reconcile an interrupted publish (renamed or pending rename before receipt).
 	if pub, hasPub := s.op.journal.lookupPublishing(canonicalPath); hasPub {
 		return s.reconcilePublishingFileLocked(ctx, file, binding, parent, physLeaf, pub)
@@ -270,7 +280,7 @@ func (s *Session) admitRecoveredTransactionLocked(
 		_ = stage.Close()
 		return transfer.FileStart{}, err
 	}
-	tx := newFileTransaction(s, binding, canonicalPath, parent, physLeaf, stage, persisted, checkpointGen)
+	tx := newFileTransaction(s, binding, canonicalPath, parent, physLeaf, transactionStage{StagedFile: stage, ownership: stageRecovered}, persisted, checkpointGen)
 	start, err := transfer.NewFileTransactionStart(tx, durable)
 	if err != nil {
 		_ = stage.Close()
@@ -324,7 +334,7 @@ func (s *Session) reconcilePublishingFileLocked(
 		return transfer.FileStart{}, err
 	}
 	stage, start, err := s.recoverStageLocked(
-		ctx, file, binding, parent, physLeaf, pub.PartName, pub.CheckpointGen, pub.matchesStage,
+		ctx, file, binding, parent, physLeaf, pub.PartName, pub.matchesStage,
 	)
 	if stage.File() == nil {
 		return start, err
@@ -363,14 +373,13 @@ func inspectStageFile(part *os.File, matches func(*os.File, uint64) (bool, error
 // recoverStageLocked validates an existing private .part checkpoint using O(1)
 // size and sample checks across all filesystems. I/O failures leave the stage
 // intact for retry, while invalid or missing stages preflight destination
-// collisions before retiring and starting fresh.
+// collisions before starting fresh.
 func (s *Session) recoverStageLocked(
 	ctx context.Context,
 	file transfer.MaterializationFile,
 	binding transfer.MaterializedFileBinding,
 	parent fileParent,
 	physLeaf, partName string,
-	prevCheckpointGen uint64,
 	matches func(*os.File, uint64) (bool, error),
 ) (containerfs.StagedFile, transfer.FileStart, error) {
 	target := file.Target()
@@ -393,8 +402,8 @@ func (s *Session) recoverStageLocked(
 		}
 		s.traceCheckpointDecision(target.FileID(), "rejected", "invalid", nil)
 	}
-	// Preflight destination collision before discarding or recreating .part so
-	// an already-occupied destination path never triggers a wasted download.
+	// Preflight the destination before creating a new writer so an occupied
+	// destination never triggers a wasted download.
 	occupied, err := destinationOccupied(ctx, parent.dir, physLeaf)
 	if err != nil || occupied {
 		_ = stage.Close()
@@ -407,44 +416,17 @@ func (s *Session) recoverStageLocked(
 		start, collisionErr := s.settleCollisionLocked(path, target)
 		return containerfs.StagedFile{}, start, collisionErr
 	}
-	if !missing {
-		if start, blocked, err := s.retireInvalidStageLocked(ctx, binding, path, &stage, prevCheckpointGen); blocked || err != nil {
-			return containerfs.StagedFile{}, start, err
-		}
+	if missing {
+		retryStart, retryErr := s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, partName, 0)
+		return containerfs.StagedFile{}, retryStart, retryErr
 	}
-	if err := s.op.journal.recordRetired(target.FileID(), path); err != nil {
-		return containerfs.StagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "retire invalid checkpoint", err)
+	// An invalid sample proves the bytes cannot be reused. It cannot prove
+	// ownership of the file we just opened. Keep it and create a separate writer.
+	if err := stage.Close(); err != nil {
+		return containerfs.StagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "close invalid stage", err)
 	}
 	start, err := s.createStageLocked(ctx, binding, path, parent, physLeaf, partName)
 	return containerfs.StagedFile{}, start, err
-}
-
-func (s *Session) retireInvalidStageLocked(
-	ctx context.Context,
-	binding transfer.MaterializedFileBinding,
-	path string,
-	stage *containerfs.StagedFile,
-	prevCheckpointGen uint64,
-) (transfer.FileStart, bool, error) {
-	removeErr := stage.Retire()
-	closeErr := stage.Close()
-	if errors.Is(removeErr, errStageDisplaced) {
-		guarded := newPartialEntry(binding, path, stage.Name())
-		guarded.CheckpointGen = prevCheckpointGen + 1
-		guarded.BlockedReason = transfer.ItemBlockOwnedObjectUnknown
-		recordErr := s.op.journal.recordPartial(guarded, true)
-		err := errors.Join(recordErr, closeErr)
-		s.traceCheckpointDecision(binding.FileID(), "blocked", "stage_displaced", err)
-		if err != nil {
-			return transfer.FileStart{}, false, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "record displaced stage", err))
-		}
-		start, blockErr := s.blockFileLocked(path, binding.Target(), transfer.ItemBlockOwnedObjectUnknown)
-		return start, true, blockErr
-	}
-	if err := errors.Join(removeErr, closeErr); err != nil {
-		return transfer.FileStart{}, false, wrapFileFault(ctx, transferfault.OutputStateIO, "remove invalid staged file", err)
-	}
-	return transfer.FileStart{}, false, nil
 }
 
 func (pub publishingEntry) matchesStage(part *os.File, size uint64) (bool, error) {
@@ -547,7 +529,7 @@ func (s *Session) reconcilePublishedWithoutStageLocked(
 	}
 	// A new entry can appear after the last absence check. Only an exclusive
 	// create can start a fresh download without unlinking it.
-	return s.beginGuardedRetryLocked(ctx, binding, parent, physLeaf, pub.PartName, 0)
+	return s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, pub.PartName, 0)
 }
 
 func validatePartialStage(part *os.File, size, exactSize uint64, ranges []content.Range, fingerprint [stageFingerprintBytes]byte) (bool, error) {
@@ -575,23 +557,12 @@ func (s *Session) resumePartialFileLocked(
 	desc := file.Descriptor()
 	canonicalPath := file.MaterializationRelativePath().String()
 
-	guarded := partial.isRetryGuard()
 	if partial.FileID != desc.FileID() {
 		s.traceCheckpointDecision(desc.FileID(), "rejected", "partial_file_id_mismatch", nil)
-		if guarded {
-			// Keep exclusive creation without inheriting the old file's block.
-			// Retiring the guard first would expose the new slot to cleanup after a crash.
-			target := binding.Target()
-			name := partFileName(target.FileID(), target.Locator().Digest())
-			return s.beginGuardedRetryLocked(ctx, binding, parent, physLeaf, name, 0)
-		}
 		if err := s.updateRecoveryRecord(desc.FileID(), retiredRecord(partial.FileID, canonicalPath)); err != nil {
 			return transfer.FileStart{}, err
 		}
 		return s.beginFreshFileLocked(ctx, file, binding, parent, physLeaf)
-	}
-	if guarded {
-		return s.beginGuardedRetryLocked(ctx, binding, parent, physLeaf, partial.PartName, partial.BlockedReason)
 	}
 
 	prevEvidence := content.RevisionSourceEvidence{
@@ -612,7 +583,7 @@ func (s *Session) resumePartialFileLocked(
 		return validatePartialStage(part, size, desc.ExactSize(), partial.Ranges, partial.Fingerprint)
 	}
 	stage, start, err := s.recoverStageLocked(
-		ctx, file, binding, parent, physLeaf, partial.PartName, partial.CheckpointGen, matches,
+		ctx, file, binding, parent, physLeaf, partial.PartName, matches,
 	)
 	if stage.File() == nil {
 		return start, err

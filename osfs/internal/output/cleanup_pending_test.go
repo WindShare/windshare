@@ -118,18 +118,11 @@ func TestRemoveOperationDirectoryDefersJournalOnUnixChildFailure(t *testing.T) {
 	opID := intent.OperationID()
 	opDir := filepath.Join(root, ControlDirName, hex.EncodeToString(opID.Bytes()))
 
-	// Block child deletion with a read-only nested directory so state.log must survive.
-	lockedDir := filepath.Join(opDir, "locked-sub")
-	if err := os.Mkdir(lockedDir, 0o700); err != nil {
+	// The task owns flat files only. Deny unlink in their parent.
+	if err := os.Chmod(opDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(lockedDir, "stuck.part"), []byte("data"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(lockedDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+	t.Cleanup(func() { _ = os.Chmod(opDir, 0o700) })
 
 	summary, err := DiscardOperation(ctx, root, opID)
 	if err == nil || summary.State() != RecoveryOperationCleanupPending || summary.NeedsAttentionReason() != AttentionCleanup {
@@ -145,7 +138,7 @@ func TestRemoveOperationDirectoryDefersJournalOnUnixChildFailure(t *testing.T) {
 		t.Fatalf("ListOperations after failed cleanup = (%+v, %v)", inv, err)
 	}
 
-	if err := os.Chmod(lockedDir, 0o700); err != nil {
+	if err := os.Chmod(opDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	summary, err = DiscardOperation(ctx, root, opID)

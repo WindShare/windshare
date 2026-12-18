@@ -421,7 +421,7 @@ func TestFinalizeTreeSuccessKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 	}
 }
 
-func TestDiscardOperationRemovesCorruptJournalUnderDirLock(t *testing.T) {
+func TestDiscardOperationPreservesUnidentifiableScratch(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	_, intent, _ := createPausedSingleFileOp(t, root, 0xc1)
@@ -436,8 +436,11 @@ func TestDiscardOperationRemovesCorruptJournalUnderDirLock(t *testing.T) {
 	if err != nil || summary.State() != RecoveryOperationDiscarded || summary.OperationID() != opID {
 		t.Fatalf("DiscardOperation on corrupt journal = (%+v, %v)", summary, err)
 	}
-	if _, err := os.Stat(filepath.Join(root, ControlDirName)); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("control dir survived corrupt-journal discard: %v", err)
+	// Without a header even the purported journal could be a replacement.
+	requirePresent(t, journalPath)
+	parts := partFilesInOpDirForTest(t, filepath.Dir(journalPath))
+	if len(parts) != 1 {
+		t.Fatalf("unverifiable stages = %v", parts)
 	}
 }
 
@@ -494,7 +497,7 @@ func TestDiscardOperationRejectsReplacedOperationIdentityUnderDirLock(t *testing
 	}
 }
 
-func TestOperationRetirementRemovesPrivateScratchAndPreservesExternalEntries(t *testing.T) {
+func TestOperationRetirementRemovesOnlyOwnedScratch(t *testing.T) {
 	ctx := context.Background()
 	for _, mode := range []string{"discard", "complete"} {
 		t.Run(mode, func(t *testing.T) {
@@ -515,6 +518,16 @@ func TestOperationRetirementRemovesPrivateScratchAndPreservesExternalEntries(t *
 				t.Fatal(err)
 			}
 			opDir := filepath.Join(root, ControlDirName, hex.EncodeToString(opID.Bytes()))
+			parts := partFilesInOpDirForTest(t, opDir)
+			if len(parts) != 1 {
+				t.Fatal(parts)
+			}
+			known := filepath.Join(opDir, parts[0])
+			nested := filepath.Join(opDir, "unknown.part", "nested")
+			mkdirAll(t, nested)
+			if err := os.WriteFile(filepath.Join(nested, "keep.txt"), []byte("keep"), privateFileMode); err != nil {
+				t.Fatal(err)
+			}
 			scratchExtra := filepath.Join(opDir, "state.log (conflicted copy)")
 			if err := os.WriteFile(scratchExtra, []byte("scratch-junk"), 0o600); err != nil {
 				t.Fatal(err)
@@ -529,8 +542,16 @@ func TestOperationRetirementRemovesPrivateScratchAndPreservesExternalEntries(t *
 				finishPausedSingleFileOp(t, root, sel, receivecontract.AutomaticOperation(), fileID, seed)
 			}
 
-			if _, err := os.Stat(opDir); !errors.Is(err, fs.ErrNotExist) {
-				t.Fatalf("operation scratch dir survived %s: %v", mode, err)
+			requireDiscarded(t, known)
+			requireDiscarded(t, filepath.Join(opDir, journalFileName))
+			requireDiscarded(t, filepath.Join(opDir, taskLockFileName))
+			requirePresent(t, filepath.Join(nested, "keep.txt"))
+			if got, err := os.ReadFile(scratchExtra); err != nil || string(got) != "scratch-junk" {
+				t.Fatalf("conflict copy after %s = (%q, %v)", mode, got, err)
+			}
+			inv, err := ListOperations(ctx, root)
+			if err != nil || len(inv.Summaries()) != 0 || !inv.UnknownEntries() {
+				t.Fatalf("retired scratch inventory: %+v, %v", inv, err)
 			}
 			if got, err := os.ReadFile(destForeign); err != nil || string(got) != "keep-dest" {
 				t.Fatalf("destination file after %s = (%q, %v)", mode, got, err)

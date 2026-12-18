@@ -27,8 +27,8 @@ const (
 	// OperationCleanupPending reports that retiring the scratch control
 	// directory failed and requires later cleanup.
 	OperationCleanupPending
-	// OperationRetired reports that the scratch control directory has been
-	// removed from disk, even if a trailing handle close failed.
+	// OperationRetired means the task no longer owns any active controls.
+	// Unknown objects may still occupy the former scratch directory.
 	OperationRetired
 )
 
@@ -292,13 +292,13 @@ func (a *Authority) initializeOperationDirLocked(
 	}
 	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if err != nil {
-		_ = removeOperationDirectory(ctrlDir, opDirName)
+		_ = (scratchCleanup{}).retire(ctrlDir, opDirName, nil)
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "open operation directory", err)
 	}
 	taskLock, _, err := containerfs.AcquireLockFile(opDir, taskLockFileName, false)
 	if err != nil {
 		_ = opDir.Close()
-		_ = removeOperationDirectory(ctrlDir, opDirName)
+		_ = (scratchCleanup{}).retire(ctrlDir, opDirName, nil)
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "lock new operation", err)
 	}
 	meta := taskMeta{
@@ -318,7 +318,7 @@ func (a *Authority) initializeOperationDirLocked(
 	}
 	if err != nil {
 		_ = errors.Join(taskLock.Close(), opDir.Close())
-		_ = removeOperationDirectory(ctrlDir, opDirName)
+		_ = (scratchCleanup{}).retire(ctrlDir, opDirName, nil)
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "initialize task reservation", err)
 	}
 	if ownsRes {

@@ -144,7 +144,14 @@ func (op *Operation) retirementHooksWith(restoreTime func(*containerfs.Dir, time
 }
 
 func (op *Operation) buildRetirementHooks(plan discardPrunePlan, removeMarker func() error) operationRetirementHooks {
+	var scratch scratchCleanup
+	if op.journal != nil {
+		op.journal.mu.Lock()
+		scratch = planScratchCleanup(op.journal.state, op.authority.diagnostics)
+		op.journal.mu.Unlock()
+	}
 	return operationRetirementHooks{
+		scratch:              scratch,
 		mode:                 plan.mode,
 		persistBeforeRelease: plan.needsDurableRetireIntent(),
 		markCleanupPending:   func() { op.markCleanupPendingBestEffort(plan.mode) },
@@ -181,6 +188,7 @@ func (op *Operation) markCleanupPendingBestEffort(mode retirementMode) {
 // handles during retireControlDir while ensuring failed retirement attempts
 // durably mark cleanup_pending before task.lock is released.
 type operationRetirementHooks struct {
+	scratch scratchCleanup
 	// mode distinguishes finished-operation scratch retirement from unfinished
 	// discard so failed retirement records the right pending lifecycle.
 	mode retirementMode
@@ -238,7 +246,7 @@ func (h operationRetirementHooks) abortBeforeRemove() error {
 
 // retireControlDir deletes one completed or discarded operation directory and
 // removes .windshare-tmp altogether when no other operations remain. It reports
-// retired == true once the scratch control directory is absent on disk, even if
+// retired == true once task controls are gone (foreign entries may remain), even if
 // closing the control directory or directory lock handles subsequently fails.
 //
 // When hooks.release is non-nil, it runs after acquiring the directory lock and
@@ -283,7 +291,7 @@ func retireControlDirWith(
 		markOperationCleanupPending(ctrlDir, opDirName, hooks.mode)
 		return false, errors.Join(releaseErr, hooks.releaseResultHandle(), ctrlDir.Close(), dirLock.Close())
 	}
-	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, hooks.mode, hooks.removeMarker)
+	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, hooks.mode, hooks.scratch, hooks.removeMarker)
 	resultCloseErr := hooks.releaseResultHandle()
 	if removeErr != nil {
 		return false, errors.Join(removeErr, resultCloseErr, closeErr)
@@ -291,7 +299,7 @@ func retireControlDirWith(
 	return true, errors.Join(resultCloseErr, closeErr)
 }
 
-// removeOperationLocked deletes opDirName while holding ctrlDir and dirLock,
+// removeOperationLocked retires task-owned entries under the directory lock,
 // removes .windshare-tmp while still holding dirLock when no other operations
 // remain, and always closes ctrlDir before releasing dirLock.
 func removeOperationLocked(
@@ -299,9 +307,10 @@ func removeOperationLocked(
 	dirLock *containerfs.DirLock,
 	opDirName string,
 	mode retirementMode,
+	scratch scratchCleanup,
 	beforeJournal func() error,
 ) (removeErr, closeErr error) {
-	removeErr = removeOperationDirectoryWith(ctrlDir, opDirName, beforeJournal)
+	removeErr = scratch.retire(ctrlDir, opDirName, beforeJournal)
 	if removeErr != nil {
 		// Record cleanup-pending only on the failure path so normal completion
 		// and discard pay zero extra journal writes or fsyncs, while subsequent

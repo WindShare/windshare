@@ -139,9 +139,6 @@ func (s *StagedFile) RemoveCreation() error {
 	if s.writerExtent == unknownWriterExtent {
 		return fs.ErrInvalid
 	}
-	if err := s.VerifySize(uint64(s.writerExtent)); err != nil {
-		return err
-	}
 	return s.Retire()
 }
 
@@ -153,6 +150,11 @@ func (s *StagedFile) AbortCreation() error {
 // An unopened slot owns nothing and can only be retired while vacant.
 func (s *StagedFile) Retire() error {
 	if s.file != nil {
+		if s.writerExtent != unknownWriterExtent {
+			if err := s.VerifySize(uint64(s.writerExtent)); err != nil {
+				return err
+			}
+		}
 		return UnlinkVerifiedFile(s.dir, s.name, s.file)
 	}
 	if s.dir == nil {
@@ -178,12 +180,22 @@ func (s *StagedFile) Close() error {
 	return err
 }
 
+// PublicationGate serializes one native rename attempt with loss of task
+// write authority. A backoff must never keep an attempt in flight.
+type PublicationGate func(attempt func() error) error
+
+func allowPublication(attempt func() error) error { return attempt() }
+
 func (s *StagedFile) Publish(parent *Dir, name string) error {
+	return s.PublishGuarded(parent, name, allowPublication)
+}
+
+func (s *StagedFile) PublishGuarded(parent *Dir, name string, gate PublicationGate) error {
 	if err := validName(s.name); err != nil {
 		return err
 	}
 	if err := validName(name); err != nil {
 		return err
 	}
-	return s.publishNoReplace(parent, name)
+	return s.publishNoReplace(parent, name, gate)
 }

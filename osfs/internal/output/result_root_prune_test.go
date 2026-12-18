@@ -513,12 +513,9 @@ func TestOperationRetireFailureEmitsRetireOperationTrace(t *testing.T) {
 func blockScratchStagingRemoval(t *testing.T, opDir string) (release func()) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		partPath := filepath.Join(opDir, "staging.part")
-		if err := os.WriteFile(partPath, []byte("partial"), privateFileMode); err != nil {
-			t.Fatal(err)
-		}
-		// os.Open omits FILE_SHARE_DELETE on Windows, blocking unlink until closed.
-		held, err := os.Open(partPath)
+		// The empty lease belongs to the operation. An untracked .part must
+		// survive cleanup regardless of whether another process holds it.
+		held, err := os.Open(filepath.Join(opDir, taskLockFileName))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -535,19 +532,14 @@ func blockScratchStagingRemoval(t *testing.T, opDir string) (release func()) {
 	if os.Geteuid() == 0 {
 		t.Skip("chmod 0500 does not block deletion as root")
 	}
-	blockedDir := filepath.Join(opDir, "blocked")
-	mkdirAll(t, blockedDir)
-	if err := os.WriteFile(filepath.Join(blockedDir, "staging.part"), []byte("partial"), privateFileMode); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(blockedDir, 0o500); err != nil {
+	if err := os.Chmod(opDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
 	released := false
 	release = func() {
 		if !released {
 			released = true
-			_ = os.Chmod(blockedDir, 0o700)
+			_ = os.Chmod(opDir, 0o700)
 		}
 	}
 	t.Cleanup(release)

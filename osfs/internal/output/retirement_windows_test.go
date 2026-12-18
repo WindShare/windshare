@@ -292,11 +292,8 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 		}
 
 		opDir := filepath.Join(root, ControlDirName, hex.EncodeToString(intent.OperationID().Bytes()))
-		extra := filepath.Join(opDir, "leftover.part")
-		if err := os.WriteFile(extra, []byte("scan-lock"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		lockHandle := openWithoutDeleteShare(t, extra)
+		// Only owned control files can cause a retryable retirement failure.
+		lockHandle := openWithoutDeleteShare(t, filepath.Join(opDir, journalFileName))
 		closed := false
 		closeLock := func() {
 			if !closed {

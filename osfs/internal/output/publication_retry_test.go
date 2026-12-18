@@ -241,8 +241,8 @@ func TestPublicationRetryFileIDChange(t *testing.T) {
 			t.Fatalf("new slot = %v, %v, %v", settled.Kind(), reason, err)
 		}
 		d.reopen(t, 2)
-		guard, ok := d.session.op.journal.lookupPartial(file.MaterializationRelativePath().String())
-		if !ok || guard.FileID != target.FileID() || guard.PartName != name || guard.BlockedReason != transfer.ItemBlockOwnedObjectUnknown {
+		guard, ok := d.session.op.journal.lookupGuard(file.MaterializationRelativePath().String())
+		if !ok || guard.FileID != target.FileID() || guard.PartName != name || guard.Reason != transfer.ItemBlockOwnedObjectUnknown {
 			t.Fatalf("reopened guard = %+v", guard)
 		}
 		if got, err := os.ReadFile(part); err != nil || string(got) != "other" {
@@ -252,12 +252,12 @@ func TestPublicationRetryFileIDChange(t *testing.T) {
 
 	t.Run("occupied destination after ambiguous publication", func(t *testing.T) {
 		d := displaceDownload(t)
-		guard, ok := d.session.op.journal.lookupPartial(d.file.MaterializationRelativePath().String())
+		guard, ok := d.session.op.journal.lookupGuard(d.file.MaterializationRelativePath().String())
 		if !ok {
 			t.Fatal("missing displaced stage guard")
 		}
-		guard.BlockedReason = transfer.ItemBlockPublicationAmbiguous
-		if err := d.session.op.journal.recordPartial(guard, true); err != nil {
+		guard.Reason = transfer.ItemBlockPublicationAmbiguous
+		if err := d.session.op.journal.recordGuard(guard); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(d.final, []byte("keep"), 0600); err != nil {

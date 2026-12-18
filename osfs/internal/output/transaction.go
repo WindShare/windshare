@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"io/fs"
 	"slices"
 	"sync"
 	"time"
@@ -177,7 +176,6 @@ type transactionState uint8
 
 const (
 	transactionActive transactionState = iota
-	transactionOwnershipLost
 	transactionSettled
 )
 
@@ -191,7 +189,7 @@ type fileTransaction struct {
 	exactSize     uint64
 
 	mu               sync.Mutex
-	stage            containerfs.StagedFile
+	stage            transactionStage
 	accepted         content.RangeSet
 	acceptedGen      uint64
 	persisted        content.RangeSet
@@ -200,7 +198,6 @@ type fileTransaction struct {
 	unpersistedBytes uint64
 	lastCheckpoint   time.Time
 	state            transactionState
-	pendingGuardName string
 }
 
 var _ transfer.FileTransaction = (*fileTransaction)(nil)
@@ -211,7 +208,7 @@ func newFileTransaction(
 	canonicalPath string,
 	parent fileParent,
 	physLeaf string,
-	stage containerfs.StagedFile,
+	stage transactionStage,
 	persisted content.RangeSet,
 	persistedGen uint64,
 ) *fileTransaction {
@@ -244,7 +241,7 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if tx.state != transactionActive || tx.stage.Closed() {
+	if tx.state != transactionActive || !tx.stage.writable() {
 		return transfer.ErrInvalidOutputBinding
 	}
 	if offset > tx.exactSize || uint64(len(data)) > tx.exactSize-offset {
@@ -262,6 +259,9 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 		return err
 	}
 	firstRetryWrite, err := tx.writeStageLocked(data, int64(offset))
+	if errors.Is(err, errJournalTailDirty) {
+		return journalAdmissionFailure(err)
+	}
 	if err != nil {
 		return wrapFileFault(ctx, transferfault.OutputStateIO, "write staged file range", err)
 	}
@@ -280,11 +280,14 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 }
 
 func (tx *fileTransaction) writeStageLocked(data []byte, offset int64) (firstRetryWrite bool, err error) {
-	firstRetryWrite, err = tx.ensureRetryWriterLocked()
-	if err != nil {
-		return false, err
-	}
-	err = tx.stage.WriteAt(data, offset)
+	err = tx.session.op.journal.mutateStage(func() error {
+		var createErr error
+		firstRetryWrite, createErr = tx.ensureRetryWriterLocked()
+		if createErr != nil {
+			return createErr
+		}
+		return tx.stage.WriteAt(data, offset)
+	})
 	if err != nil && firstRetryWrite {
 		// Only a successful exclusive create grants permission to undo a short write.
 		err = tx.abortRetryCreationLocked(err)
@@ -306,7 +309,7 @@ func (tx *fileTransaction) Accept(ctx context.Context) (transfer.FileProgress, e
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if tx.state != transactionActive || tx.stage.Closed() {
+	if tx.state != transactionActive || !tx.stage.writable() {
 		return transfer.FileProgress{}, transfer.ErrInvalidOutputBinding
 	}
 
@@ -345,7 +348,7 @@ func (tx *fileTransaction) Checkpoint(ctx context.Context) (transfer.VerifiedRan
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if tx.state != transactionActive || tx.stage.Closed() {
+	if tx.state != transactionActive || !tx.stage.writable() {
 		return transfer.VerifiedRanges{}, transfer.ErrInvalidOutputBinding
 	}
 	if tx.stage.File() != nil && (tx.unpersistedBytes > 0 || tx.persistedGen == 0) {
@@ -374,6 +377,7 @@ func (tx *fileTransaction) persistLocked() error {
 		return err
 	}
 	partial := newPartialEntry(tx.binding, tx.canonicalPath, tx.stage.Name())
+	partial.StageIdentity = tx.checkpointIdentityLocked()
 	partial.CheckpointGen = tx.persistedGen + 1
 	partial.Ranges = ranges
 	partial.Fingerprint = fp
@@ -398,7 +402,7 @@ func (tx *fileTransaction) Commit(ctx context.Context) (transfer.FileSettlement,
 	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if tx.state != transactionActive || tx.stage.Closed() {
+	if tx.state != transactionActive || !tx.stage.writable() {
 		return transfer.FileSettlement{}, transfer.ErrInvalidOutputBinding
 	}
 	if !transfer.RangesCoverFile(tx.exactSize, tx.accepted) {
@@ -407,8 +411,16 @@ func (tx *fileTransaction) Commit(ctx context.Context) (transfer.FileSettlement,
 
 	// Empty retries have no first range. The publishing intent itself can
 	// replace their guard without a redundant empty checkpoint.
-	emptyRetry, err := tx.ensureRetryWriterLocked()
+	var emptyRetry bool
+	err := tx.session.op.journal.mutateStage(func() error {
+		var createErr error
+		emptyRetry, createErr = tx.ensureRetryWriterLocked()
+		return createErr
+	})
 	if err != nil {
+		if errors.Is(err, errJournalTailDirty) {
+			return transfer.FileSettlement{}, journalAdmissionFailure(tx.closeUnpublishedStageLocked(err))
+		}
 		return transfer.FileSettlement{}, wrapFileFault(ctx, transferfault.OutputStateIO, "create empty retry stage", err)
 	}
 	isLarge := tx.exactSize >= SmallFileThreshold
@@ -429,29 +441,18 @@ func (tx *fileTransaction) Commit(ctx context.Context) (transfer.FileSettlement,
 			if emptyRetry {
 				err = tx.abortRetryCreationLocked(err)
 			} else {
-				err = errors.Join(err, tx.stage.Close())
+				err = tx.closeAfterIntentFailureLocked(pubEntry, err)
 			}
 			return transfer.FileSettlement{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record publishing intent", err))
 		}
 	}
 
-	// Small files have no publishing intent to catch a sealed journal. Check
-	// before crossing the no-replace boundary, without holding a lock over I/O.
-	if err := tx.session.op.journal.writable(); err != nil {
-		return transfer.FileSettlement{}, journalAdmissionFailure(tx.closeUnpublishedStageLocked(err))
+	publishErr := tx.stage.PublishGuarded(tx.parentDir, tx.physLeaf, tx.session.op.journal.mutateStage)
+	if publishErr != nil {
+		return tx.failedPublicationLocked(ctx, durablePublish, publishErr)
 	}
-	publishErr := tx.stage.Publish(tx.parentDir, tx.physLeaf)
-	if errors.Is(publishErr, ErrNamespaceCollision) || errors.Is(publishErr, fs.ErrExist) {
-		return tx.settleCommitCollisionLocked(durablePublish)
-	}
-	closeErr := tx.stage.Close()
-	switch {
-	case errors.Is(publishErr, errPublicationUnverified):
-		return tx.blockStageLocked("publish_file", transfer.ItemBlockPublicationAmbiguous, closeErr)
-	case errors.Is(publishErr, errStageDisplaced):
-		return tx.blockStageLocked("publish_file", transfer.ItemBlockOwnedObjectUnknown, closeErr)
-	case publishErr != nil || closeErr != nil:
-		return transfer.FileSettlement{}, wrapFileFault(ctx, transferfault.OutputStateIO, "publish file", errors.Join(publishErr, closeErr))
+	if closeErr := tx.stage.Close(); closeErr != nil {
+		return transfer.FileSettlement{}, wrapFileFault(ctx, transferfault.OutputStateIO, "close published file", closeErr)
 	}
 
 	desc := tx.binding.Descriptor()
@@ -531,8 +532,8 @@ func (tx *fileTransaction) blockStageLocked(operation string, reason transfer.It
 		sessionID:          tx.session.sessionID,
 		fileID:             desc.FileID(),
 	})
-	// Supersede even a durable publishing intent. A replacement with identical
-	// samples must not be adopted as a completed file or a reusable checkpoint.
+	// Keep existing evidence behind a guard. Identical samples alone cannot
+	// authorize publication or reuse after a displacement.
 	err := tx.recordStageBlockLocked(reason)
 	if err = errors.Join(err, closeErr); err != nil {
 		return transfer.FileSettlement{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record stage block", err))
@@ -561,30 +562,8 @@ func (tx *fileTransaction) settleBlockedLocked(reason transfer.ItemBlockReason) 
 }
 
 func (tx *fileTransaction) settleCommitCollisionLocked(durablePublish bool) (transfer.FileSettlement, error) {
-	// The durable intent already contains the complete fingerprint. For a
-	// one-shot file, checkpoint the writer itself while we still own it.
-	if !durablePublish {
-		if err := tx.persistLocked(); err != nil {
-			// The destination collision remains authoritative even if we cannot
-			// save a reusable checkpoint for the retry.
-			nativeClass, _ := ClassifyNativeError(err)
-			emitTrace(tx.session.authority.diagnostics, traceEvent{
-				component:          "file",
-				operation:          "publish_file",
-				decision:           "collision",
-				checkpointDecision: "checkpoint_failed",
-				failed:             true,
-				failureStage:       FailureCheckpoint,
-				nativeClass:        nativeClass,
-				operationID:        tx.session.intent.OperationID(),
-				intentDigest:       tx.session.intent.Digest(),
-				sessionID:          tx.session.sessionID,
-				fileID:             tx.binding.FileID(),
-			})
-		}
-	}
-	if err := tx.stage.Close(); err != nil {
-		return transfer.FileSettlement{}, wrapFileFaultError(transferfault.OutputStateIO, "close staged file", err)
+	if err := tx.closeForPublicationRetryLocked(durablePublish); err != nil {
+		return transfer.FileSettlement{}, wrapFileFaultError(transferfault.OutputStateIO, "retain colliding file", err)
 	}
 	settlement, err := transfer.NewTransactionCollisionFileSettlement(tx.binding)
 	if err != nil {
@@ -647,7 +626,7 @@ func (tx *fileTransaction) Pause(ctx context.Context) (transfer.FileSettlement, 
 		tx.session.releaseActiveFile(tx.canonicalPath, tx)
 		return transfer.FileSettlement{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "pause staged file", persistErr))
 	}
-	if tx.state == transactionOwnershipLost && tx.persistedGen > 0 {
+	if tx.stage.ownership == stageDisplaced && tx.persistedGen > 0 {
 		return tx.settleBlockedLocked(transfer.ItemBlockOwnedObjectUnknown)
 	}
 	verified, err := transfer.VerifyRestartRanges(tx.binding, transfer.CheckpointGeneration(tx.persistedGen), tx.persisted)
@@ -692,16 +671,9 @@ func (tx *fileTransaction) Retire(ctx context.Context) (transfer.FileSettlement,
 	if tx.state == transactionSettled {
 		return transfer.FileSettlement{}, transfer.ErrInvalidOutputBinding
 	}
-	if tx.state == transactionOwnershipLost {
-		return tx.blockStageLocked("retire_file", transfer.ItemBlockOwnedObjectUnknown, nil)
-	}
-	removeErr := tx.checkRetryGuardLocked()
-	if removeErr == nil {
-		tx.pendingGuardName = ""
-		removeErr = tx.stage.Retire()
-	}
+	removeErr := tx.retireStageLocked()
 	closeErr := tx.stage.Close()
-	if errors.Is(removeErr, errStageDisplaced) {
+	if errors.Is(removeErr, errStageDisplaced) || errors.Is(removeErr, errStageSizeMismatch) {
 		return tx.blockStageLocked("retire_file", transfer.ItemBlockOwnedObjectUnknown, closeErr)
 	}
 	if err := errors.Join(removeErr, closeErr); err != nil {

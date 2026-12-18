@@ -186,6 +186,10 @@ func TestFailedJournalRollbackStopsSiblingPublication(t *testing.T) {
 			}
 			d.auth.diagnostics = stream.Sink()
 			assertPaused(retry.WriteRange(ctx, 0, []byte("a")))
+			assertPaused(tx.WriteRange(ctx, 0, []byte("z")))
+			if data, err := os.ReadFile(filepath.Join(s.op.opDir.Path(), tx.(*fileTransaction).stage.Name())); err != nil || string(data) != "x" {
+				t.Fatalf("write after seal: %q, %v", data, err)
+			}
 			select {
 			case rec := <-stream.Records():
 				if rec.Payload().Get("journal_rollback_error_class").Text() != NativeErrorAccessDenied.String() {

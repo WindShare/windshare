@@ -145,9 +145,7 @@ func ClassifyNativeError(err error) (NativeErrorClass, bool) {
 	// Rollback errors remain inspectable, but cannot replace the original
 	// storage failure in user guidance (for example disk full + access denied).
 	if failed, ok := errors.AsType[*failedJournalAppend](err); ok {
-		if class, known := containerfs.ClassifyNativeError(failed.cause); known {
-			return class, true
-		}
+		return containerfs.ClassifyNativeError(failed.cause)
 	}
 	return containerfs.ClassifyNativeError(err)
 }

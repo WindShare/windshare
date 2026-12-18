@@ -15,19 +15,85 @@ import (
 
 const attemptIDBytes = 16
 
+type stageOwnership uint8
+
+const (
+	stagePending stageOwnership = iota
+	stageCreated
+	stageRecovered
+	stageDisplaced
+)
+
+// The writer's authority is independent of how many bytes survived a sync.
+// A retry protects the old name until it acquires a different exclusive writer.
+type transactionStage struct {
+	containerfs.StagedFile
+	ownership   stageOwnership
+	guardedName string
+	identity    *nativeObjectID
+}
+
+func (s *transactionStage) writable() bool {
+	return !s.Closed() && s.ownership != stageDisplaced
+}
+
+func (tx *fileTransaction) checkpointIdentityLocked() nativeObjectID {
+	// A volatile filesystem can still resume from bounded samples. Query
+	// identity only once per checkpointed writer, never on a one-shot success.
+	if tx.stage.identity == nil {
+		id, err := tx.session.identifyFile(tx.stage.File())
+		if err != nil {
+			tx.session.traceCheckpointDecision(tx.binding.FileID(), "retained", "stage_identity_unavailable", err)
+			id = ""
+		}
+		tx.stage.identity = &id
+	}
+	return *tx.stage.identity
+}
+
+func (tx *fileTransaction) retireStageLocked() error {
+	j := tx.session.op.journal
+	if tx.stage.Closed() && tx.stage.ownership != stageDisplaced {
+		return fs.ErrClosed
+	}
+	switch tx.stage.ownership {
+	case stagePending:
+		if err := tx.checkRetryGuardLocked(); err != nil {
+			return err
+		}
+	case stageRecovered:
+		// Permission to reuse sampled bytes does not grant permission to
+		// delete a backup-restored file with a different native identity.
+		proof := j.evidenceFor(tx.binding.FileID(), tx.canonicalPath, tx.stage.Name())
+		owned, err := proof.identifies(tx.stage.File(), tx.session.identifyFile)
+		if err != nil {
+			return err
+		}
+		if !owned {
+			return errStageDisplaced
+		}
+	case stageDisplaced:
+		return errStageDisplaced
+	}
+	err := j.mutateStage(tx.stage.Retire)
+	if errors.Is(err, errStageDisplaced) {
+		tx.stage.ownership = stageDisplaced
+	}
+	return err
+}
+
 func journalAdmissionFailure(err error) error {
 	return DiagnoseFailure(FailureDurability, wrapOutputFaultError(transferfault.OutputStateIO, "task journal unavailable", err))
 }
 
 func (tx *fileTransaction) recordStageBlockLocked(reason transfer.ItemBlockReason) error {
 	name := tx.stage.Name()
-	if tx.pendingGuardName != "" {
-		name = tx.pendingGuardName
+	if tx.stage.ownership == stagePending {
+		name = tx.stage.guardedName
 	}
-	partial := newPartialEntry(tx.binding, tx.canonicalPath, name)
-	partial.CheckpointGen = tx.persistedGen + 1
-	partial.BlockedReason = reason
-	return tx.session.op.journal.recordPartial(partial, true)
+	return tx.session.op.journal.recordGuard(stageGuard{
+		FileID: tx.binding.FileID(), Path: tx.canonicalPath, PartName: name, Reason: reason,
+	})
 }
 
 func (s *Session) beginFreshFileLocked(
@@ -57,20 +123,21 @@ func (s *Session) createStageLocked(
 	parent fileParent, physLeaf, partName string,
 ) (transfer.FileStart, error) {
 	stage := containerfs.NewStagedFile(s.op.opDir, partName, nil)
-	err := stage.EnsureWriter(publicFileMode)
+	create := func() error { return stage.EnsureWriter(publicFileMode) }
+	err := s.op.journal.mutateStage(create)
 	if errors.Is(err, fs.ErrExist) {
 		// An unjournaled entry could be a crash remnant or a replacement. Neither
 		// its name nor its size gives a new writer permission to unlink it.
 		stage, err = s.newAttemptLocked()
 		if err == nil {
 			s.traceCheckpointDecision(binding.FileID(), "retained", "occupied_stage", nil)
-			err = stage.EnsureWriter(publicFileMode)
+			err = s.op.journal.mutateStage(create)
 		}
 	}
 	if err != nil {
 		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "create staged file", err)
 	}
-	return s.startEmptyFileLocked(binding, canonicalPath, parent, physLeaf, stage, "")
+	return s.startEmptyFileLocked(binding, canonicalPath, parent, physLeaf, transactionStage{StagedFile: stage, ownership: stageCreated})
 }
 
 // A pending guard must survive loss of the attempt's first journal record.
@@ -85,6 +152,7 @@ func (s *Session) newAttemptLocked() (containerfs.StagedFile, error) {
 
 func (s *Session) beginGuardedRetryLocked(
 	ctx context.Context,
+	file transfer.MaterializationFile,
 	binding transfer.MaterializedFileBinding,
 	parent fileParent,
 	physLeaf, guardedName string,
@@ -92,16 +160,21 @@ func (s *Session) beginGuardedRetryLocked(
 ) (transfer.FileStart, error) {
 	target := binding.Target()
 	path := target.Locator().CanonicalPath()
-	pending := newPartialEntry(binding, path, guardedName)
+	pending := stageGuard{FileID: binding.FileID(), Path: path, PartName: guardedName}
 	kind, _, err := containerfs.LstatChild(s.op.opDir, guardedName)
 	if err != nil {
 		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect blocked stage", err)
 	}
+	if kind == containerfs.EntryRegularFile && reason != transfer.ItemBlockPublicationAmbiguous {
+		if start, handled, err := s.restoreGuardedStageLocked(ctx, file, binding, parent, physLeaf, pending); handled {
+			return start, err
+		}
+	}
 	if kind != containerfs.EntryAbsent {
 		if reason == 0 {
 			reason = transfer.ItemBlockOwnedObjectUnknown
-			pending.BlockedReason = reason
-			if err := s.op.journal.recordPartial(pending, true); err != nil {
+			pending.Reason = reason
+			if err := s.op.journal.recordGuard(pending); err != nil {
 				return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record displaced retry", err))
 			}
 		}
@@ -121,12 +194,12 @@ func (s *Session) beginGuardedRetryLocked(
 	if err != nil {
 		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "allocate retry stage", err)
 	}
-	if err := s.op.journal.recordPartial(pending, true); err != nil {
+	if err := s.op.journal.recordGuard(pending); err != nil {
 		s.traceCheckpointDecision(pending.FileID, "failed", "retry_pending", err)
 		return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record pending retry", err))
 	}
 	s.traceCheckpointDecision(pending.FileID, "reconciled", "retry_pending", nil)
-	return s.startEmptyFileLocked(binding, path, parent, physLeaf, stage, guardedName)
+	return s.startEmptyFileLocked(binding, path, parent, physLeaf, transactionStage{StagedFile: stage, ownership: stagePending, guardedName: guardedName})
 }
 
 func (s *Session) startEmptyFileLocked(
@@ -134,8 +207,7 @@ func (s *Session) startEmptyFileLocked(
 	canonicalPath string,
 	parent fileParent,
 	physLeaf string,
-	stage containerfs.StagedFile,
-	pendingGuardName string,
+	stage transactionStage,
 ) (transfer.FileStart, error) {
 	emptyRanges, _ := content.NewRangeSet(nil)
 	durable, err := transfer.VerifyRestartRanges(binding, 0, emptyRanges)
@@ -143,7 +215,6 @@ func (s *Session) startEmptyFileLocked(
 		return transfer.FileStart{}, errors.Join(err, stage.AbortCreation())
 	}
 	tx := newFileTransaction(s, binding, canonicalPath, parent, physLeaf, stage, emptyRanges, 0)
-	tx.pendingGuardName = pendingGuardName
 	start, err := transfer.NewFileTransactionStart(tx, durable)
 	if err != nil {
 		return transfer.FileStart{}, errors.Join(err, stage.AbortCreation())
@@ -155,10 +226,10 @@ func (s *Session) startEmptyFileLocked(
 // Admission can precede the first byte by an arbitrary interval. If the
 // protected entry reappears, keep its guard until the user resolves it.
 func (tx *fileTransaction) checkRetryGuardLocked() error {
-	if tx.pendingGuardName == "" {
+	if tx.stage.ownership != stagePending {
 		return nil
 	}
-	kind, _, err := containerfs.LstatChild(tx.session.op.opDir, tx.pendingGuardName)
+	kind, _, err := containerfs.LstatChild(tx.session.op.opDir, tx.stage.guardedName)
 	if err != nil {
 		return err
 	}
@@ -169,16 +240,20 @@ func (tx *fileTransaction) checkRetryGuardLocked() error {
 }
 
 func (tx *fileTransaction) ensureRetryWriterLocked() (bool, error) {
-	if tx.pendingGuardName == "" {
+	if tx.stage.ownership != stagePending {
 		return false, nil
 	}
 	if err := tx.checkRetryGuardLocked(); err != nil {
 		return false, err
 	}
 	if err := tx.stage.EnsureWriter(publicFileMode); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			tx.stage.ownership = stageDisplaced
+		}
 		return false, err
 	}
-	tx.pendingGuardName = ""
+	tx.stage.ownership = stageCreated
+	tx.stage.guardedName = ""
 	return true, nil
 }
 
@@ -197,17 +272,17 @@ func (tx *fileTransaction) removeUnreferencedCreationLocked() {
 		switch {
 		case errors.Is(err, errStageSizeMismatch):
 			reason = "stage_resized"
-			tx.state = transactionOwnershipLost
+			tx.stage.ownership = stageDisplaced
 		case errors.Is(err, errStageDisplaced):
 			reason = "stage_displaced"
-			tx.state = transactionOwnershipLost
+			tx.stage.ownership = stageDisplaced
 		}
 		tx.session.traceStageCleanupFailure(tx.binding.FileID(), reason, err)
 	}
 }
 
 func (tx *fileTransaction) closeUnpublishedStageLocked(cause error) error {
-	if tx.stage.File() != nil && tx.persistedGen == 0 && !errors.Is(cause, errStageSizeMismatch) {
+	if tx.stage.ownership == stageCreated && tx.stage.File() != nil && !errors.Is(cause, errStageSizeMismatch) {
 		tx.removeUnreferencedCreationLocked()
 	}
 	// A cleanup error must never downgrade a volume-wide failure to a file-local
@@ -227,29 +302,95 @@ func (tx *fileTransaction) closeStageForPauseLocked() error {
 	if tx.stage.File() != nil && (tx.unpersistedBytes > 0 || (tx.persistedGen == 0 && !tx.accepted.IsEmpty())) {
 		persistErr = tx.persistLocked()
 	}
-	// A handle can outlive its directory entry. Do not give recovery a
-	// checkpoint for a replacement, even if its sampled bytes are identical.
-	if persistErr == nil && tx.stage.File() != nil && tx.persistedGen > 0 {
-		if err := tx.stage.VerifyEntry(); errors.Is(err, errStageDisplaced) {
-			tx.state = transactionOwnershipLost
-		} else if err != nil {
-			persistErr = err
+	return tx.finishPrivateStageLocked(persistErr)
+}
+
+// A rejected publishing intent may be newer than the last range checkpoint.
+// A failed sync, on the other hand, can already have applied the full intent.
+func (tx *fileTransaction) closeAfterIntentFailureLocked(entry publishingEntry, cause error) error {
+	if tx.unpersistedBytes == 0 || journalUnavailable(cause) {
+		return tx.finishPrivateStageLocked(cause)
+	}
+	latest, ok := tx.session.op.journal.lookupPublishing(entry.Path)
+	if ok && latest.PartName == entry.PartName && latest.CheckpointGen == entry.CheckpointGen {
+		return tx.finishPrivateStageLocked(cause)
+	}
+	if err := tx.persistLocked(); err != nil {
+		tx.session.traceCheckpointDecision(entry.FileID, "failed", "publication_checkpoint", err)
+		if journalUnavailable(err) {
+			cause = errors.Join(err, cause)
 		}
 	}
-	if err := tx.closeUnpublishedStageLocked(persistErr); err != nil {
+	return tx.finishPrivateStageLocked(cause)
+}
+
+// A failed rename leaves the one-shot path without a publishing intent. Only
+// this failure path pays for a full checkpoint, while the writer is still open.
+func (tx *fileTransaction) closeForPublicationRetryLocked(durablePublish bool) error {
+	var checkpointErr error
+	if !durablePublish {
+		checkpointErr = tx.persistLocked()
+		if checkpointErr != nil {
+			tx.session.traceCheckpointDecision(tx.binding.FileID(), "failed", "publication_checkpoint", checkpointErr)
+		} else {
+			tx.session.traceCheckpointDecision(tx.binding.FileID(), "persisted", "publication_retry", nil)
+		}
+	}
+	if err := tx.finishPrivateStageLocked(checkpointErr); err != nil {
+		// Failure to save optional retry progress cannot change a collision.
+		if errors.Is(err, checkpointErr) && !journalUnavailable(err) {
+			return nil
+		}
 		return err
 	}
-	// A retry may already have lost its writer while reporting a failed first
-	// record. Settlement is the last chance to remember an observed replacement.
-	if tx.state == transactionOwnershipLost {
-		if err := tx.recordStageBlockLocked(transfer.ItemBlockOwnedObjectUnknown); err != nil {
-			tx.session.traceCheckpointDecision(tx.binding.FileID(), "failed", "guard_displaced_stage", err)
-			// A fresh start never removes an occupied slot. With no checkpoint
-			// to invalidate, losing this annotation need not fail a clean pause.
-			if tx.persistedGen > 0 || journalUnavailable(err) {
-				return err
-			}
+	return nil
+}
+
+// A handle can outlive its directory entry during pause, sync or rename
+// backoff. Keep the guard even if a previous checkpoint remains replayable.
+func (tx *fileTransaction) finishPrivateStageLocked(cause error) error {
+	if tx.stage.File() != nil {
+		if err := tx.stage.VerifyEntry(); errors.Is(err, errStageDisplaced) {
+			tx.stage.ownership = stageDisplaced
+		} else if err != nil && cause == nil {
+			cause = err
 		}
 	}
-	return nil
+	closeErr := tx.closeUnpublishedStageLocked(cause)
+	if tx.stage.ownership != stageDisplaced {
+		return closeErr
+	}
+	reference, _ := tx.session.op.journal.stageCleanup(tx.canonicalPath, tx.stage.Name())
+	if closeErr != nil && reference == stageUnreferenced {
+		return closeErr
+	}
+	if err := tx.recordStageBlockLocked(transfer.ItemBlockOwnedObjectUnknown); err != nil {
+		tx.session.traceCheckpointDecision(tx.binding.FileID(), "failed", "guard_displaced_stage", err)
+		// A fresh start never removes an occupied slot. Losing an annotation
+		// without any evidence to invalidate need not fail a clean pause.
+		if journalUnavailable(err) || (closeErr == nil && reference != stageUnreferenced) {
+			return err
+		}
+	}
+	return closeErr
+}
+
+func (tx *fileTransaction) failedPublicationLocked(ctx context.Context, durable bool, cause error) (transfer.FileSettlement, error) {
+	switch {
+	case errors.Is(cause, errJournalTailDirty):
+		return transfer.FileSettlement{}, journalAdmissionFailure(tx.closeUnpublishedStageLocked(cause))
+	case errors.Is(cause, errPublicationUnverified):
+		return tx.blockStageLocked("publish_file", transfer.ItemBlockPublicationAmbiguous, tx.stage.Close())
+	case errors.Is(cause, errStageDisplaced):
+		return tx.blockStageLocked("publish_file", transfer.ItemBlockOwnedObjectUnknown, tx.stage.Close())
+	case errors.Is(cause, ErrNamespaceCollision), errors.Is(cause, fs.ErrExist):
+		return tx.settleCommitCollisionLocked(durable)
+	}
+	if err := tx.closeForPublicationRetryLocked(durable); err != nil {
+		if journalUnavailable(err) {
+			return transfer.FileSettlement{}, journalAdmissionFailure(err)
+		}
+		tx.session.traceStageCleanupFailure(tx.binding.FileID(), "close_failed", err)
+	}
+	return transfer.FileSettlement{}, wrapFileFault(ctx, transferfault.OutputStateIO, "publish file", cause)
 }

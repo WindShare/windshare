@@ -191,6 +191,9 @@ func (s *Session) LookupDelivery(
 	}
 	entry, ok := s.op.journal.lookupDelivered(fileID, canonical)
 	if !ok {
+		if _, guarded := s.op.journal.lookupGuard(canonical); guarded {
+			return transfer.HistoricalDelivery{}, false, nil
+		}
 		pub, hasPub := s.op.journal.lookupPublishing(canonical)
 		if !hasPub || pub.FileID != fileID || pub.BlockedReason != 0 {
 			return transfer.HistoricalDelivery{}, false, nil

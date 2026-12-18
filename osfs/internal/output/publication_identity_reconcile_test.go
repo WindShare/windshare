@@ -426,6 +426,7 @@ func TestJournalValidatesPublicationIdentity(t *testing.T) {
 	// but must reject malformed non-empty values.
 	pubRec := partialToRecord(p)
 	pubRec.Kind = "publishing"
+	pubRec.StageIdentity = ""
 	pubRec.Ranges = nil
 	pubRec.PublicationIdentity = ""
 	state = newJournalState()

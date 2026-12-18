@@ -421,8 +421,8 @@ func ReplaceChild(dir *Dir, srcName, dstName string) error {
 	return err
 }
 
-func (s *StagedFile) publishNoReplace(parent *Dir, name string) error {
-	return s.publishWithRename(parent, name, renameNoReplace)
+func (s *StagedFile) publishNoReplace(parent *Dir, name string, gate PublicationGate) error {
+	return gate(func() error { return s.publishWithRename(parent, name, renameNoReplace) })
 }
 
 func (s *StagedFile) publishWithRename(parent *Dir, name string, rename func(int, string, int, string) error) error {

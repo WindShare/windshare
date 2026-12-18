@@ -373,6 +373,13 @@ func populateSummaryProgress(summary *RecoverySummary, state journalState) {
 		summary.publishedBytes = saturatingAddUint64(summary.publishedBytes, entry.ExactSize)
 	}
 	summary.partialFiles = uint64(len(state.partials) + len(state.publishing))
+	for path := range state.guards {
+		if _, partial := state.partials[path]; !partial {
+			if _, publishing := state.publishing[path]; !publishing {
+				summary.partialFiles++
+			}
+		}
+	}
 	for _, entry := range state.partials {
 		summary.partialTotalBytes = saturatingAddUint64(summary.partialTotalBytes, entry.ExactSize)
 		for _, r := range entry.Ranges {
@@ -397,7 +404,18 @@ func saturatingAddUint64(left, right uint64) uint64 {
 func projectJournalRecoveryItems(state journalState) ([]RecoveryItem, bool) {
 	items := make([]RecoveryItem, 0, len(state.partials)+len(state.publishing)+len(state.delivered))
 	hasResumable := len(state.delivered) > 0
+	for _, guard := range state.guards {
+		item := RecoveryItem{canonicalPath: guard.Path, state: RecoveryItemIncomplete}
+		if guard.Reason != 0 {
+			item.state = RecoveryItemBlocked
+			item.blockReason = projectItemBlockReason(guard.Reason)
+		}
+		items = append(items, item)
+	}
 	for _, p := range state.partials {
+		if _, guarded := state.guards[p.Path]; guarded {
+			continue
+		}
 		if p.BlockedReason != 0 {
 			items = append(items, RecoveryItem{
 				canonicalPath: p.Path,
@@ -420,6 +438,9 @@ func projectJournalRecoveryItems(state journalState) ([]RecoveryItem, bool) {
 		}
 	}
 	for _, p := range state.publishing {
+		if _, guarded := state.guards[p.Path]; guarded {
+			continue
+		}
 		if p.BlockedReason != 0 {
 			items = append(items, RecoveryItem{
 				canonicalPath: p.Path,
@@ -459,8 +480,8 @@ func projectItemBlockReason(reason transfer.ItemBlockReason) RecoveryItemBlockRe
 	}
 }
 
-// DiscardOperation deletes WindShare's private scratch directory for opID while
-// preserving every published and foreign file in the user's destination. For an
+// DiscardOperation retires verified task files for opID. Unknown scratch
+// entries and published files stay in place. For an
 // unfinished directory task that delivered no files, it also best-effort prunes
 // a verified result root holding only empty directories.
 func DiscardOperation(
@@ -529,9 +550,8 @@ func (r Recovery) Discard(
 	}
 
 	state, _, readErr := readJournalState(opDir)
-	// Confirm the locked directory still belongs to opID before deleting it;
-	// confirmation prompts run unlocked, while corrupt headers without a verified
-	// identity remain discardable inside WindShare's private scratch area.
+	// Confirmation runs unlocked. Reject an operation swap before removing
+	// anything. An unreadable header cannot authorize scratch deletion.
 	if state.hasMeta && state.meta.Intent.OperationID() != opID {
 		closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
 		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, ErrOperationChanged), closeErr)
@@ -569,7 +589,11 @@ func (r Recovery) Discard(
 		}
 	}
 
-	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, plan.mode, removeMarker)
+	scratch := scratchCleanup{sink: r.Diagnostics}
+	if readErr == nil {
+		scratch = planScratchCleanup(state, r.Diagnostics)
+	}
+	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, plan.mode, scratch, removeMarker)
 	summary = RecoverySummary{
 		valid:           true,
 		operationID:     opID,

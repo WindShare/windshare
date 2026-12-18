@@ -518,7 +518,7 @@ func TestJournalShortWriteRollbackAllowsRetryAndReopen(t *testing.T) {
 	})
 }
 
-func TestOpenTaskJournalToleratesCompactionFailureWhenFileStaysOpen(t *testing.T) {
+func TestOpenTaskJournalCompactsAlongsideForeignCopy(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	const (
@@ -565,10 +565,8 @@ func TestOpenTaskJournalToleratesCompactionFailureWhenFileStaysOpen(t *testing.T
 		t.Fatal(err)
 	}
 
-	// Occupy state.log.compact with a directory so compactLocked fails before
-	// closing j.file; openTaskJournal must fall back to the valid open journal.
-	blockerDir := filepath.Join(opPath, "state.log.compact")
-	if err := os.Mkdir(blockerDir, privateDirMode); err != nil {
+	foreign := filepath.Join(opPath, "state.log.compact")
+	if err := os.WriteFile(foreign, []byte("keep"), privateFileMode); err != nil {
 		t.Fatal(err)
 	}
 
@@ -583,7 +581,7 @@ func TestOpenTaskJournalToleratesCompactionFailureWhenFileStaysOpen(t *testing.T
 	lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
 	if err != nil || lookup.Kind() != LookupReopened || lookup.Operation() == nil {
 		_ = reopen.Close()
-		t.Fatalf("SelectOperation with failed compaction = (kind=%v, err=%v), want LookupReopened", lookup.Kind(), err)
+		t.Fatalf("SelectOperation with occupied compaction path = (kind=%v, err=%v), want LookupReopened", lookup.Kind(), err)
 	}
 	reIntent, _ := lookup.Operation().ReceiveIntent()
 	reSession, err := reopen.OpenOperation(ctx, lookup.Operation())
@@ -619,12 +617,15 @@ func TestOpenTaskJournalToleratesCompactionFailureWhenFileStaysOpen(t *testing.T
 		t.Fatal(err)
 	}
 
-	if err := os.Remove(blockerDir); err != nil {
-		t.Fatal(err)
+	if data, err := os.ReadFile(foreign); err != nil || string(data) != "keep" {
+		t.Fatalf("foreign file = %q, %v", data, err)
+	}
+	if info, err := os.Stat(journalPath); err != nil || info.Size() >= int64(len(redundantLine)*journalCompactMinLines) {
+		t.Fatalf("journal was not compacted: %v, %v", info, err)
 	}
 	reopened := reopenReusableRangesForTest(t, root, sel, seed, fileName, totalSize)
 	if got := rangeTotalBytes(reopened); got != 2*partSize {
-		t.Fatalf("reusable bytes after fallback append = %d, want %d", got, 2*partSize)
+		t.Fatalf("reusable bytes after compaction = %d, want %d", got, 2*partSize)
 	}
 }
 
@@ -654,8 +655,14 @@ func TestJournalCompactionUnlinksTempFileOnCloseFailure(t *testing.T) {
 	}
 
 	opPath := filepath.Join(root, ControlDirName, hex.EncodeToString(intent.OperationID().Bytes()))
-	if _, err := os.Stat(filepath.Join(opPath, "state.log.compact")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("state.log.compact survived close failure: %v", err)
+	entries, err := os.ReadDir(opPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), journalFileName+".compact") {
+			t.Fatalf("%s survived close failure", entry.Name())
+		}
 	}
 	if err := op.journal.recordLifecycle(journalLifecycleAttn, AttentionOperation); !errors.Is(err, fs.ErrClosed) {
 		t.Fatalf("append after failed close = %v, want fs.ErrClosed", err)

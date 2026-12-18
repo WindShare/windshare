@@ -2,6 +2,7 @@ package output
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -79,11 +80,15 @@ func (a *failedJournalAppend) stageEvidence(file io.ReaderAt) (stageCleanupDecis
 
 // taskJournal owns append-only persistence and compaction for one operation.
 type taskJournal struct {
-	mu             sync.Mutex
-	opDir          *containerfs.Dir
-	file           journalFile
-	offset         int64
-	failedAppend   *failedJournalAppend
+	mu     sync.Mutex
+	opDir  *containerfs.Dir
+	file   journalFile
+	offset int64
+	// Appends are serialized by mu. Stage I/O only takes the shared side of
+	// mutations so it can overlap journal sync and other files' writes.
+	// Updating stopped requires both locks, in this order.
+	mutations      sync.RWMutex
+	stopped        error
 	state          journalState
 	dirty          bool
 	unflushedCount int
@@ -151,13 +156,8 @@ func openTaskJournal(opDir *containerfs.Dir, expectedOpID receivecontract.Operat
 		lastSync: now(),
 		now:      now,
 	}
-	if j.shouldCompactLocked() {
-		// Compaction is a space optimization; keep the open uncompacted journal
-		// when a transient compaction failure leaves j.file valid, matching
-		// appendLocked.
-		if err := j.compactLocked(); err != nil && j.file == nil {
-			return nil, err
-		}
+	if err := j.compactIfNeededLocked(); err != nil {
+		return nil, err
 	}
 	return j, nil
 }
@@ -226,16 +226,28 @@ func (j *taskJournal) stageCleanup(path, partName string) (stageCleanupDecision,
 	if j.file == nil {
 		return stageUncertain, fs.ErrClosed
 	}
+	if guard, ok := j.state.guards[path]; ok && guard.PartName == partName {
+		return stageReferenced, nil
+	}
 	if pub, ok := j.state.publishing[path]; ok && pub.PartName == partName {
 		return stageReferenced, nil
 	}
 	if partial, ok := j.state.partials[path]; ok && partial.PartName == partName {
 		return stageReferenced, nil
 	}
-	if j.failedAppend != nil && j.failedAppend.partName == partName {
-		return j.failedAppend.stageEvidence(j.file)
+	if failed, ok := errors.AsType[*failedJournalAppend](j.stopped); ok && failed.partName == partName {
+		return failed.stageEvidence(j.file)
 	}
 	return stageUnreferenced, nil
+}
+
+func (j *taskJournal) mutateStage(attempt func() error) error {
+	j.mutations.RLock()
+	defer j.mutations.RUnlock()
+	if j.stopped != nil {
+		return j.stopped
+	}
+	return attempt()
 }
 
 func (j *taskJournal) writable() error {
@@ -248,10 +260,20 @@ func (j *taskJournal) writableLocked() error {
 	if j.file == nil {
 		return fs.ErrClosed
 	}
-	if j.failedAppend != nil {
-		return j.failedAppend
-	}
-	return nil
+	return j.stopped
+}
+
+func (j *taskJournal) lookupGuard(path string) (stageGuard, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	g, ok := j.state.guards[path]
+	return g, ok
+}
+
+func (j *taskJournal) recordGuard(g stageGuard) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.appendLocked(g.record(), true)
 }
 
 func (j *taskJournal) lookupPartial(path string) (partialEntry, bool) {
@@ -315,7 +337,7 @@ func (j *taskJournal) recordRetired(fileID catalog.FileID, path string) error {
 	defer j.mu.Unlock()
 	_, hasPartial := j.state.partials[path]
 	_, hasPublishing := j.state.publishing[path]
-	if !hasPartial && !hasPublishing {
+	if _, guarded := j.state.guards[path]; !guarded && !hasPartial && !hasPublishing {
 		return nil
 	}
 	return j.appendLocked(retiredRecord(fileID, path), false)
@@ -364,6 +386,14 @@ func (j *taskJournal) flush() error {
 	return nil
 }
 
+func (j *taskJournal) stopMutationsLocked() {
+	j.mutations.Lock()
+	defer j.mutations.Unlock()
+	if j.stopped == nil {
+		j.stopped = fs.ErrClosed
+	}
+}
+
 func (j *taskJournal) close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -376,6 +406,7 @@ func (j *taskJournal) close() error {
 		j.dirty = false
 		j.unflushedCount = 0
 	}
+	j.stopMutationsLocked()
 	err = errors.Join(err, j.file.Close())
 	j.file = nil
 	return err
@@ -427,13 +458,17 @@ func (j *taskJournal) finishAppendLocked(syncNow bool) error {
 		j.unflushedCount = 0
 		j.lastSync = j.now()
 	}
-	if j.shouldCompactLocked() {
-		// Compaction is a space optimization; the newly appended record is
-		// already written (and synced when requested), so a transient
-		// compaction failure must not fail the append as long as j.file stays open.
-		if err := j.compactLocked(); err != nil && j.file == nil {
-			return errors.Join(err, fs.ErrClosed)
-		}
+	return j.compactIfNeededLocked()
+}
+
+// Both reopen and append can continue with the original journal when
+// compaction fails before exchanging its handle.
+func (j *taskJournal) compactIfNeededLocked() error {
+	if !j.shouldCompactLocked() {
+		return nil
+	}
+	if err := j.compactLocked(); err != nil && j.file == nil {
+		return errors.Join(err, fs.ErrClosed)
 	}
 	return nil
 }
@@ -443,12 +478,16 @@ func (j *taskJournal) finishAppendLocked(syncNow bool) error {
 // corruption in the middle of state.log. If truncation itself fails, further
 // appends are refused so the torn bytes stay strictly at EOF for reopen.
 func (j *taskJournal) rollbackAppendLocked(partName string, lineBytes int, cause error) error {
+	// Once rollback starts no new write or rename may pass until the
+	// previous journal boundary is restored or the task is sealed.
+	j.mutations.Lock()
+	defer j.mutations.Unlock()
 	if truncErr := j.file.Truncate(j.offset); truncErr != nil {
-		j.failedAppend = &failedJournalAppend{
+		j.stopped = &failedJournalAppend{
 			partName: partName, terminatorOffset: j.offset + int64(lineBytes) - 1,
 			cause: cause, rollback: truncErr,
 		}
-		return j.failedAppend
+		return j.stopped
 	}
 	return cause
 }
@@ -459,11 +498,14 @@ func (j *taskJournal) shouldCompactLocked() bool {
 	if j.state.meta.cleanupPending() {
 		return false
 	}
-	live := 1 + len(j.state.names) + len(j.state.partials) + len(j.state.publishing) + len(j.state.delivered)
+	live := 1 + len(j.state.guards) + len(j.state.names) + len(j.state.partials) + len(j.state.publishing) + len(j.state.delivered)
 	return j.state.lineCount >= journalCompactMinLines && j.state.lineCount > 2*live
 }
 
 func (j *taskJournal) compactLocked() error {
+	if err := j.writableLocked(); err != nil {
+		return err
+	}
 	var buf bytes.Buffer
 	lines := 0
 	writeRec := func(rec journalRecord) error {
@@ -497,49 +539,54 @@ func (j *taskJournal) compactLocked() error {
 			return err
 		}
 	}
+	// Guards must follow their evidence because a newer checkpoint releases a guard.
+	for _, g := range j.state.guards {
+		if err := writeRec(g.record()); err != nil {
+			return err
+		}
+	}
 	for _, d := range j.state.delivered {
 		if err := writeRec(deliveredToRecord(d)); err != nil {
 			return err
 		}
 	}
 
-	const tmpName = "state.log.compact"
-	_ = containerfs.RemoveChild(j.opDir, tmpName, false)
-	tmp, err := containerfs.OpenChildFile(j.opDir, tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
-	if err != nil {
+	// A crash remnant or a foreign copy must neither be unlinked nor
+	// prevent future compactions from bounding the journal.
+	tmp := containerfs.NewStagedFile(j.opDir, journalFileName+".compact-"+rand.Text(), nil)
+	if err := tmp.EnsureWriter(privateFileMode); err != nil {
 		return err
 	}
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
-		_ = tmp.Close()
-		_ = containerfs.RemoveChild(j.opDir, tmpName, false)
-		return err
+	if err := tmp.WriteAt(buf.Bytes(), 0); err != nil {
+		return errors.Join(err, tmp.AbortCreation())
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = containerfs.RemoveChild(j.opDir, tmpName, false)
-		return err
+	if err := tmp.File().Sync(); err != nil {
+		return errors.Join(err, tmp.AbortCreation())
 	}
-	if err := tmp.Close(); err != nil {
-		_ = containerfs.RemoveChild(j.opDir, tmpName, false)
-		return err
+	if err := tmp.VerifyEntry(); err != nil {
+		return errors.Join(err, tmp.Close())
 	}
-	// Close old file handle before replacing so Windows permits overwrite rename.
+	if _, err := readVerifiedJournalHeader(j.opDir, j.state.meta.Intent.OperationID()); err != nil {
+		return errors.Join(err, tmp.AbortCreation())
+	}
 	if err := j.file.Close(); err != nil {
+		j.stopMutationsLocked()
 		j.file = nil
-		_ = containerfs.RemoveChild(j.opDir, tmpName, false)
-		return err
+		return errors.Join(err, tmp.AbortCreation())
 	}
 	j.file = nil
-	renameErr := containerfs.ReplaceChild(j.opDir, tmpName, journalFileName)
+	renameErr := containerfs.ReplaceChild(j.opDir, tmp.Name(), journalFileName)
 	if renameErr != nil {
-		_ = containerfs.RemoveChild(j.opDir, tmpName, false)
+		renameErr = errors.Join(renameErr, tmp.AbortCreation())
 	} else {
+		_ = tmp.Close()
 		_ = j.opDir.Sync()
 	}
 	reopened, reopenErr := containerfs.OpenChildFileRetry(
 		j.opDir, journalFileName, os.O_RDWR, privateFileMode, containerfs.OpenRetryStandard,
 	)
 	if reopenErr != nil {
+		j.stopMutationsLocked()
 		return errors.Join(renameErr, reopenErr)
 	}
 	j.file = reopened
@@ -547,7 +594,6 @@ func (j *taskJournal) compactLocked() error {
 		return renameErr
 	}
 	j.offset = int64(buf.Len())
-	j.failedAppend = nil
 	j.state.lineCount = lines
 	j.dirty = false
 	j.unflushedCount = 0
@@ -574,97 +620,7 @@ func partFileName(fileID catalog.FileID, locatorDigest transfer.MaterializationL
 	return hex.EncodeToString(fileID.Bytes()) + "-" + hex.EncodeToString(locatorDigest[:8]) + ".part"
 }
 
-// removeOperationDirectory deletes an operation's scratch directory while
-// keeping state.log until every other entry is removed. Deleting the journal
-// last ensures a transient lock on a .part file leaves the operation
-// identifiable for CLI retry, while inspectOperationDir recognizes an empty
-// leftover <opID> directory as cleanup-pending if the final rmdir fails.
-func removeOperationDirectory(ctrlDir *containerfs.Dir, opDirName string) error {
-	return removeOperationDirectoryWith(ctrlDir, opDirName, nil)
-}
-
-// removeOperationDirectoryWith deletes non-journal entries first, then runs
-// beforeJournal (when non-nil) while state.log is still intact, and finally
-// unlinks state.log and removes opDirName. Keeping beforeJournal between
-// staging teardown and journal removal guarantees that a locked .part file
-// preserves external ownership markers for retry while a marker-removal
-// storage error still preserves state.log for retry.
-func removeOperationDirectoryWith(ctrlDir *containerfs.Dir, opDirName string, beforeJournal func() error) error {
-	return removeChildTreeDeferred(ctrlDir, opDirName, journalFileName, beforeJournal)
-}
-
 func isEmptyDir(dir *containerfs.Dir) (bool, error) {
 	names, err := containerfs.ReadDirNames(dir)
-	if err != nil {
-		return false, err
-	}
-	return len(names) == 0, nil
-}
-
-func removeChildTree(parent *containerfs.Dir, name string) error {
-	return removeChildTreeDeferred(parent, name, "", nil)
-}
-
-func removeChildTreeDeferred(parent *containerfs.Dir, name, deferChild string, beforeDeferred func() error) error {
-	dir, err := containerfs.OpenChildDir(parent, name)
-	if errors.Is(err, fs.ErrNotExist) {
-		if beforeDeferred != nil {
-			return beforeDeferred()
-		}
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	names, err := containerfs.ReadDirNames(dir)
-	if err != nil {
-		return errors.Join(err, dir.Close())
-	}
-	var removeErr error
-	deferredPresent := false
-	for _, child := range names {
-		if deferChild != "" && child == deferChild {
-			deferredPresent = true
-			continue
-		}
-		removeErr = errors.Join(removeErr, removeChildEntry(dir, child))
-	}
-	if removeErr == nil && beforeDeferred != nil {
-		removeErr = errors.Join(removeErr, beforeDeferred())
-	}
-	if removeErr == nil && deferredPresent {
-		removeErr = errors.Join(removeErr, removeChildEntry(dir, deferChild))
-	}
-	if closeErr := dir.Close(); closeErr != nil {
-		removeErr = errors.Join(removeErr, closeErr)
-	}
-	if removeErr != nil {
-		return removeErr
-	}
-	return containerfs.RemoveChild(parent, name, true)
-}
-
-func removeChildEntry(dir *containerfs.Dir, child string) error {
-	kind, _, statErr := containerfs.LstatChild(dir, child)
-	if statErr != nil {
-		return statErr
-	}
-	switch kind {
-	case containerfs.EntryAbsent:
-		return nil
-	case containerfs.EntryDirectory:
-		return removeChildTree(dir, child)
-	case containerfs.EntryOther:
-		// On Windows a directory junction reports EntryOther but requires
-		// FILE_DIRECTORY_FILE deletion; try non-directory first, then directory.
-		if err := containerfs.RemoveChild(dir, child, false); err != nil {
-			if errors.Is(err, ErrUnsafeNamespace) {
-				return containerfs.RemoveChild(dir, child, true)
-			}
-			return err
-		}
-		return nil
-	default:
-		return containerfs.RemoveChild(dir, child, false)
-	}
+	return len(names) == 0, err
 }
