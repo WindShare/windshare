@@ -338,11 +338,24 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		a.reportRetainedOperationCleanup(result, outputDir)
 	default:
 		if recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.Retryable() {
-			a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", outputDir, result.Operation.Bytes())
+			a.reportRetryInstructions(result, outputDir)
 		} else {
 			a.reportRetainedOperationCleanup(result, outputDir)
 		}
 	}
+}
+
+func (a *App) reportRetryInstructions(result engine.ReceiveResult, outputDir shellArgument) {
+	if f := result.Transfer.Progress.FileOutcomes; f.RevisionConflictFiles != 0 || f.CheckpointInvalidFiles != 0 || f.OwnedObjectUnknownFiles != 0 {
+		a.writeCompleteLine("Other files keep their saved progress. Run wind resume list -o %s to locate the disputed temporary file.", outputDir)
+		if f.RevisionConflictFiles != 0 {
+			a.writeCompleteLine("To replace only the older file version, add --restart-file <restart_id> to the retry command.")
+		}
+		if f.CheckpointInvalidFiles != 0 || f.OwnedObjectUnknownFiles != 0 {
+			a.writeCompleteLine("Restore the original temporary file or move the disputed file aside before retrying.")
+		}
+	}
+	a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", outputDir, result.Operation.Bytes())
 }
 
 func (a *App) reportInspectionReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {

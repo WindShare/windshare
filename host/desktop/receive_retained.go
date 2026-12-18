@@ -342,7 +342,7 @@ func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecor
 	tr.continuation = ReceiveContinuationShareStopped
 	tr.restartReusableBytes = 0
 	if len(ret.blockedItems) > 0 {
-		tr.itemFailures, tr.omittedItemFailures = projectBlockedItemViews(ret.blockedItems)
+		tr.itemFailures.checkpoints = projectBlockedItemViews(ret.blockedItems)
 	}
 	a.receives[tr.id] = tr
 	return tr
@@ -410,6 +410,7 @@ func (a *Application) promoteRetainedTransferLocked(
 	ret *retainedReceiveRecord,
 	overrideConn engine.ConnectivityPolicy,
 	hasOverride bool,
+	restartCheckpoint string,
 ) error {
 	if ret.running || a.isRetainedDiscardingLocked(ret.opID) {
 		return errors.New("receive transfer is busy")
@@ -462,7 +463,7 @@ func (a *Application) promoteRetainedTransferLocked(
 	tr.createdAt = time.Now()
 	tr.state = ReceiveTransferPreparing
 	a.receives[tr.id] = tr
-	a.launchReceiveTransferLocked(tr, engine.ReceiveResumeExisting, attachCandidate)
+	a.launchReceiveTransferLocked(tr, tr.resumeRequest(restartCheckpoint), attachCandidate)
 	return nil
 }
 
@@ -690,8 +691,8 @@ func (a *Application) markReceiveAttentionLocked(
 	if tr.cleanupScope == engine.ReceiveCleanupRuntime {
 		tr.clearCleanupError()
 	}
-	if len(blockedItems) > 0 && len(tr.itemFailures) == 0 {
-		tr.itemFailures, tr.omittedItemFailures = projectBlockedItemViews(blockedItems)
+	if len(blockedItems) > 0 {
+		tr.itemFailures.checkpoints = projectBlockedItemViews(blockedItems)
 	}
 }
 

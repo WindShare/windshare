@@ -355,7 +355,20 @@ func TestFilesystemResumeInventoryListsSiblingWhenRunningOperationHasRevisionCon
 		t.Fatalf("idle snapshot = (%+v, %v), want 1 operation", afterSnapshot, err)
 	}
 	idleOp := afterSnapshot.Operations[0]
+	if len(idleOp.BlockedItems) != 1 {
+		t.Fatalf("expected one blocked item: %+v", idleOp)
+	}
+	blocked := idleOp.BlockedItems[0]
+	stage := filepath.Join(root, filepath.FromSlash(blocked.ReviewPath))
+	if filepath.Dir(stage) != filepath.Join(root, nativeResumeControlDirectoryName, hex.EncodeToString(idleOp.ID.Bytes())) || !ValidRestartID(blocked.RestartID) {
+		t.Fatalf("invalid checkpoint reference: %+v", blocked)
+	}
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatal(err)
+	}
 	wantBlocked := recovery.BlockedItem{
+		ReviewPath:   blocked.ReviewPath,
+		RestartID:    blocked.RestartID,
 		ArtifactPath: conflictPath,
 		PathKnown:    true,
 		Reason:       recovery.BlockedRevisionConflict,
@@ -722,7 +735,8 @@ func TestFilesystemResumeInventoryProjectsSafeRetainedMetadataAndProgress(t *tes
 		op.Retained.PhysicalName != res.PhysicalName() ||
 		op.Retained.EntryKind != recovery.OperationKindDirectory ||
 		op.Retained.Selection == nil || !op.Retained.Selection.HasSelection() ||
-		op.Retained.PartialFiles != 1 || op.Retained.StagedBytes != 4 || op.Retained.PartialTotalBytes != 8 {
+		op.Retained.PartialFiles != 1 || op.Retained.PartialTotalBytes != 8 ||
+		op.Retained.StagedBytes != 0 || op.Retained.UnverifiedBytes != 4 {
 		t.Fatalf("unexpected retained metadata: %+v", op.Retained)
 	}
 	disk := Recovery(RecoveryConfig{RootPath: root})

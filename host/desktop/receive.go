@@ -210,6 +210,9 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 	case "receive_pause":
 		return true, a.receivePauseLocked(request)
 	case "receive_resume":
+		if request.RestartCheckpoint != "" {
+			return true, a.receiveDiscardCommandLocked(request)
+		}
 		return true, a.receiveResumeLocked(request)
 	case "receive_redownload", "receive_discard":
 		return true, a.receiveDiscardCommandLocked(request)
@@ -299,9 +302,12 @@ func (a *Application) receiveDiscardCommandLocked(request Request) error {
 	// A single confirmation cannot authorize discarding a later checkpoint.
 	// Freeze the admission decision (even a rejection) under the application
 	// lock. execute still projects the latest snapshot for an accepted replay.
-	if request.Command == "receive_redownload" {
+	switch request.Command {
+	case "receive_resume":
+		err = a.restartFileCheckpointLocked(request)
+	case "receive_redownload":
 		err = a.admitReceiveRedownloadLocked(request)
-	} else {
+	default:
 		err = a.receiveDiscardLocked(request)
 	}
 	a.discardReceipts.record(request.ID, discardReceipt{digest: digest, rejection: err})
@@ -310,11 +316,12 @@ func (a *Application) receiveDiscardCommandLocked(request Request) error {
 
 func receiveDownloadDigest(request Request) (downloadDigest, error) {
 	encoded, err := json.Marshal(struct {
-		Command     string
-		OperationID string
-		Receive     *ReceiveInput
-		Discard     *DiscardIntent
-	}{request.Command, request.OperationID, request.Receive, request.Discard})
+		Command           string
+		OperationID       string
+		Receive           *ReceiveInput
+		Discard           *DiscardIntent
+		RestartCheckpoint string
+	}{request.Command, request.OperationID, request.Receive, request.Discard, request.RestartCheckpoint})
 	if err != nil {
 		return downloadDigest{}, err
 	}

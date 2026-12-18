@@ -637,6 +637,9 @@ impl Desktop {
                         })),
                 );
             }
+            ReceiveRecoveryIntent::ReviewFiles => {
+                actions = actions.child(Self::review_files_button(&transfer.operation_id, cx));
+            }
             ReceiveRecoveryIntent::RetryOrRedownload => {
                 let redl_id = op_id.clone();
                 actions = actions
@@ -657,29 +660,6 @@ impl Desktop {
                             .tooltip(locale.text(Text::Redownload))
                             .on_press(cx.listener(move |this, (), window, cx| {
                                 this.confirm_redownload_native_receive(&redl_id, window, cx);
-                            })),
-                    );
-            }
-            ReceiveRecoveryIntent::RedownloadOrRetry => {
-                let retry_id = op_id.clone();
-                actions = actions
-                    .child(
-                        Button::new("dock-redownload", locale.text(Text::Redownload))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Primary)
-                            .compact()
-                            .on_press(cx.listener(move |this, (), window, cx| {
-                                this.confirm_redownload_native_receive(&op_id, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("dock-resume", "")
-                            .icon(Icon::Play)
-                            .style(ButtonStyle::Ghost)
-                            .compact()
-                            .tooltip(locale.text(Text::Retry))
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.resume_native_receive(&retry_id, cx);
                             })),
                     );
             }

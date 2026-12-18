@@ -561,6 +561,9 @@ impl Desktop {
                         })),
                 );
             }
+            ReceiveRecoveryIntent::ReviewFiles => {
+                actions = actions.child(Self::review_files_button(&transfer.operation_id, cx));
+            }
             ReceiveRecoveryIntent::RetryOrRedownload => {
                 let resume_id = op_id.clone();
                 let redl_id = op_id.clone();
@@ -579,27 +582,6 @@ impl Desktop {
                             .style(ButtonStyle::Secondary)
                             .on_press(cx.listener(move |this, (), window, cx| {
                                 this.confirm_redownload_native_receive(&redl_id, window, cx);
-                            })),
-                    );
-            }
-            ReceiveRecoveryIntent::RedownloadOrRetry => {
-                let redl_id = op_id.clone();
-                let retry_id = op_id.clone();
-                actions = actions
-                    .child(
-                        Button::new("inline-redownload", locale.text(Text::Redownload))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Primary)
-                            .on_press(cx.listener(move |this, (), window, cx| {
-                                this.confirm_redownload_native_receive(&redl_id, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("inline-resume", locale.text(Text::Retry))
-                            .icon(Icon::Play)
-                            .style(ButtonStyle::Secondary)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.resume_native_receive(&retry_id, cx);
                             })),
                     );
             }

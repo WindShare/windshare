@@ -180,7 +180,7 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
 
     // Mixed checkpoint conflict: one conflicted file alongside sibling files with
     // reusable staged .part data must confirm before discarding the entire task,
-    // while keeping RedownloadOrRetry recovery ordering intact.
+    // while presenting the non-destructive retry first.
     for code in [
         "checkpoint_revision_conflict",
         "checkpoint_invalid",
@@ -197,7 +197,11 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
         mixed_staged.completed_bytes = 40_000_000_000;
         assert_eq!(
             mixed_staged.recovery_intent(),
-            ReceiveRecoveryIntent::RedownloadOrRetry
+            if code == "checkpoint_failed" {
+                ReceiveRecoveryIntent::Retry
+            } else {
+                ReceiveRecoveryIntent::RetryOrRedownload
+            }
         );
         assert!(
             mixed_staged.should_confirm_discard(),
@@ -220,10 +224,12 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
         mixed_manifest.item_failures.push(ReceiveItemFailure {
             path: "changed.bin".into(),
             kind: kind.into(),
+            review_path: None,
+            restart_id: None,
         });
         assert_eq!(
             mixed_manifest.recovery_intent(),
-            ReceiveRecoveryIntent::RedownloadOrRetry
+            ReceiveRecoveryIntent::RetryOrRedownload
         );
         assert!(
             mixed_manifest.should_confirm_discard(),

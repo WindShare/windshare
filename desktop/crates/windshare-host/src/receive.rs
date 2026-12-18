@@ -269,8 +269,18 @@ impl Controller {
         operation_id: &str,
         connectivity: Option<crate::ReceiveConnectivity>,
     ) -> bool {
+        self.resume_with_checkpoint(operation_id, None, connectivity)
+    }
+
+    pub fn resume_with_checkpoint(
+        &self,
+        operation_id: &str,
+        restart_checkpoint: Option<String>,
+        connectivity: Option<crate::ReceiveConnectivity>,
+    ) -> bool {
         self.enqueue_receive_restart(operation_id, connectivity, |op, receive, pending_id| {
             Command::ReceiveResume {
+                restart_checkpoint,
                 operation_id: op,
                 receive,
                 pending_id,

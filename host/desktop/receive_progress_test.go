@@ -150,7 +150,7 @@ func TestPausedReceiveAdoptsExternalDeliveryOnRefresh(t *testing.T) {
 				receiveProgress: receiveProgress{completedBytes: 20, restartReusableBytes: 20, checkpoint: checkpointPresent},
 				discoveredBytes: 50, countersExact: !tc.delivery.CountersExact,
 				discardPrompt: &DiscardPrompt{RequestID: "old"}, err: &Failure{Code: "interrupted"},
-				hasSourceDrift: true, itemFailures: []ReceiveItemFailureView{{}}, omittedItemFailures: 1,
+				hasSourceDrift: true, itemFailures: receiveItemFailures{other: receiveFailureList{items: []ReceiveItemFailureView{{}}, omitted: 1}},
 			}
 			app := &Application{receives: map[string]*receiveTransferRecord{tr.id: tr}, deps: dependencies{log: func(string, any) {}}}
 			op := recovery.Operation{

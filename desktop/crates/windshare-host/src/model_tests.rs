@@ -943,7 +943,10 @@ fn receive_recovery_intent_and_reveal_eligibility() {
                 "published_files": 3,
                 "can_resume": true,
                 "can_redownload": true,
-                "item_failures": [{ "path": "a.txt", "kind": "revision-conflict" }]
+                "item_failures": [{
+                    "path": "a.txt", "kind": "revision-conflict",
+                    "review_path": ".windshare-tmp/op/file.part", "restart_id": "confirmation"
+                }]
             },
             {
                 "operation_id": "rx-drift-partial",
@@ -1004,18 +1007,20 @@ fn receive_recovery_intent_and_reveal_eligibility() {
     let mut model = Model::default();
     model.reconcile(snap);
     let r = &model.receives;
-    assert_eq!(r[0].recovery_intent(), ReceiveRecoveryIntent::Redownload);
+    assert_eq!(
+        r[0].recovery_intent(),
+        ReceiveRecoveryIntent::RetryOrRedownload
+    );
     assert!(!r[0].can_reveal_output());
 
-    assert_eq!(
-        r[1].recovery_intent(),
-        ReceiveRecoveryIntent::RedownloadOrRetry
-    );
+    assert_eq!(r[1].recovery_intent(), ReceiveRecoveryIntent::ReviewFiles);
     assert_eq!(
         r[1].item_failures,
         vec![ReceiveItemFailure {
             path: "a.txt".into(),
             kind: "revision-conflict".into(),
+            review_path: Some(".windshare-tmp/op/file.part".into()),
+            restart_id: Some("confirmation".into()),
         }]
     );
     assert!(r[1].can_reveal_output());

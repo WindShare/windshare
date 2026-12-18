@@ -355,7 +355,7 @@ func (s *Session) resumePublishingStageLocked(
 	}
 	comparison := content.CompareRevisionMetadata(prevEvidence, desc.SourceEvidence())
 	if !comparison.AllowsReuse() {
-		return s.handleRevisionMismatchLocked(file, prevEvidence, comparison, pub.ExactSize, publishingToRecord(pub))
+		return s.handleRevisionMismatchLocked(ctx, file, binding, parent, physLeaf, comparison, pub.evidence(), publishingToRecord(pub))
 	}
 
 	proof := pub.evidence()
@@ -441,32 +441,6 @@ func (s *Session) recoverStageLocked(
 	return containerfs.StagedFile{}, start, err
 }
 
-func (s *Session) handleRevisionMismatchLocked(
-	file transfer.MaterializationFile,
-	prevEvidence content.RevisionSourceEvidence,
-	comparison content.RevisionComparisonEvidence,
-	retainedBytes uint64,
-	checkpoint journalRecord,
-) (transfer.FileStart, error) {
-	desc := file.Descriptor()
-	event := s.revisionTrace(desc, prevEvidence.FileRevision, comparison.Reason)
-	event.retainedBytes = retainedBytes
-	if comparison.Comparison == content.RevisionComparisonUnavailable {
-		event.decision = "isolated_failure"
-		emitTrace(s.authority.diagnostics, event)
-		srcFault, _ := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceUnavailable)
-		return transfer.FileStart{}, transferfault.Wrap(srcFault, errors.New("revision comparison evidence unavailable"))
-	}
-	event.decision = "rejected"
-	event.checkpointDecision = "revision_conflict"
-	emitTrace(s.authority.diagnostics, event)
-	checkpoint.BlockedReason = uint16(transfer.ItemBlockRevisionConflict)
-	if err := s.updateRecoveryRecord(desc.FileID(), checkpoint); err != nil {
-		return transfer.FileStart{}, err
-	}
-	return s.blockFileLocked(checkpoint.Path, file.Target(), transfer.ItemBlockRevisionConflict)
-}
-
 // Revision annotations leave the existing byte evidence intact. A later
 // checkpoint can refresh them. Replacing a file ID, however, requires retiring
 // the old record before a fresh writer may take over the same logical path.
@@ -548,7 +522,7 @@ func (s *Session) resumePartialFileLocked(
 	}
 	comparison := content.CompareRevisionMetadata(prevEvidence, desc.SourceEvidence())
 	if !comparison.AllowsReuse() {
-		return s.handleRevisionMismatchLocked(file, prevEvidence, comparison, rangeTotalBytes(partial.Ranges), partialToRecord(partial))
+		return s.handleRevisionMismatchLocked(ctx, file, binding, parent, physLeaf, comparison, partial.evidence(), partialToRecord(partial))
 	}
 
 	proof := partial.evidence()

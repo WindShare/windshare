@@ -10,7 +10,7 @@ import (
 	"github.com/windshare/windshare/engine"
 )
 
-const RetrySynopsis = command.Name + " resume retry [-o <directory>] [--operation <id>] [--only <path>]..." +
+const RetrySynopsis = command.Name + " resume retry [-o <directory>] [--operation <id> [--restart-file <checkpoint-id>]] [--only <path>]..." +
 	" [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>]" +
 	" [-v|--verbose] [--trace <file>|--trace-dir <directory>] <link>"
 
@@ -128,10 +128,17 @@ func renderResumeOperation(itemNumber int, operation resumeOperation) (string, e
 		if item.PathKnown {
 			fmt.Fprintf(
 				&output,
-				"  item-blocked path=%q reason=%q\n",
+				"  item-blocked path=%q reason=%q",
 				item.ArtifactPath,
 				item.Reason.String(),
 			)
+			if item.ReviewPath != "" {
+				fmt.Fprintf(&output, " temporary_file=%q", item.ReviewPath)
+			}
+			if item.RestartID != "" {
+				fmt.Fprintf(&output, " restart_id=%q", item.RestartID)
+			}
+			output.WriteByte('\n')
 			continue
 		}
 		fmt.Fprintf(

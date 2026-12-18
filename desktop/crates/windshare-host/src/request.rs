@@ -89,6 +89,8 @@ pub enum Command {
     ReceiveResume {
         operation_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
+        restart_checkpoint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         receive: Option<crate::model::ReceiveWireInput>,
         #[serde(skip_serializing)]
         pending_id: u64,

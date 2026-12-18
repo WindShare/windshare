@@ -73,8 +73,7 @@ type receiveTransferRecord struct {
 	err                  *Failure
 	cleanupErr           *Failure
 	cleanupScope         engine.ReceiveCleanupScope
-	itemFailures         []ReceiveItemFailureView
-	omittedItemFailures  uint64
+	itemFailures         receiveItemFailures
 	nameAdjustmentsCount uint64
 
 	admitting       bool
@@ -167,7 +166,7 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
 		if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
-			return a.promoteRetainedTransferLocked(ret, overrideConn, hasOverride)
+			return a.promoteRetainedTransferLocked(ret, overrideConn, hasOverride, request.RestartCheckpoint)
 		}
 		return errors.New("receive transfer not found")
 	}
@@ -191,16 +190,12 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if hasOverride {
 		tr.connectivity = overrideConn
 	}
-	admission := engine.ReceiveCreateOrResume
-	if tr.retention.HasRetainedOutput() && !tr.receiveOpID.IsZero() {
-		admission = engine.ReceiveResumeExisting
-	}
 	candidate := a.findAttachableSessionLocked(tr.sessionID, tr.shareInstance, tr.connectivity)
 	if candidate != nil {
 		tr.sessionID = candidate.id
 	}
 	a.resetReceiveForRestartLocked(tr)
-	a.launchReceiveTransferLocked(tr, admission, candidate)
+	a.launchReceiveTransferLocked(tr, tr.resumeRequest(request.RestartCheckpoint), candidate)
 	return nil
 }
 
@@ -401,15 +396,14 @@ func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 	if candidate != nil {
 		tr.sessionID = candidate.id
 	}
-	a.launchReceiveTransferLocked(tr, engine.ReceiveRedownload, candidate)
+	a.launchReceiveTransferLocked(tr, engine.ReceiveRequest{Admission: engine.ReceiveRedownload}, candidate)
 }
 
 func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 	tr.pauseRequested = false
 	tr.discardPrompt = nil
 	tr.clearErrors()
-	tr.itemFailures = nil
-	tr.omittedItemFailures = 0
+	tr.itemFailures = receiveItemFailures{}
 	tr.bytesPerSecond = 0
 	tr.hasSourceDrift = false
 	tr.retryableAfterInspection = false
@@ -422,7 +416,7 @@ func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 
 func (a *Application) launchReceiveTransferLocked(
 	tr *receiveTransferRecord,
-	admission engine.ReceiveOutputAdmission,
+	req engine.ReceiveRequest,
 	candidateSession *receiveSessionRecord,
 ) {
 	var attached *receiveSessionRecord
@@ -436,21 +430,15 @@ func (a *Application) launchReceiveTransferLocked(
 	}
 	admitCtx, admitCancel := context.WithCancel(a.lifetime)
 	tr.admitting = true
-	tr.activeAdmission = admission
+	tr.activeAdmission = req.Admission
 	tr.admitCancel = admitCancel
 	tr.attachedSession = attached
 
-	req := engine.ReceiveRequest{
-		Admission:    admission,
-		Capability:   tr.capability,
-		Only:         append([]string(nil), tr.only...),
-		Connectivity: tr.connectivity,
-		Destination:  tr.destinationRoot,
-		Diagnostics:  a.receiveDiagnosticsSink(),
-	}
-	if admission == engine.ReceiveResumeExisting {
-		req.OperationID = tr.receiveOpID
-	}
+	req.Capability = tr.capability
+	req.Only = append([]string(nil), tr.only...)
+	req.Connectivity = tr.connectivity
+	req.Destination = tr.destinationRoot
+	req.Diagnostics = a.receiveDiagnosticsSink()
 	if tr.selection != nil {
 		copied := *tr.selection
 		req.Selection = &copied
@@ -639,7 +627,7 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		(result.CleanupError != nil && result.Value.CleanupScope != engine.ReceiveCleanupRuntime)
 	tr.retryableAfterInspection = rec.RetryableAfterInspection()
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
-	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
+	tr.itemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
 	if rec.Retention == engine.ReceiveRetentionDiscarded {
 		// Discarded scratch .part files no longer exist on disk; report only
 		// durable published bytes consistently with host-side auto-retire.
@@ -725,8 +713,7 @@ func (a *Application) applyReceiveOutcomeLocked(
 		}
 		tr.err = nil
 		tr.setCleanupError(cleanupErr, result.Value.CleanupScope)
-		tr.itemFailures = nil
-		tr.omittedItemFailures = 0
+		tr.itemFailures = receiveItemFailures{}
 		tr.canRetry = !tr.continuation.cannotContinueOnLink()
 		tr.retryableAfterInspection = false
 	case result.Outcome == engine.OutcomePaused, result.Outcome == engine.OutcomePartial:

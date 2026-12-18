@@ -2,6 +2,8 @@ package filesystem
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 
 	"github.com/windshare/windshare/core/diagnostics"
@@ -9,6 +11,14 @@ import (
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/osfs"
 )
+
+func ValidRestartID(id string) bool {
+	if len(id) != sha256.Size*2 {
+		return false
+	}
+	raw, err := hex.DecodeString(id)
+	return err == nil && hex.EncodeToString(raw) == id
+}
 
 type RecoveryConfig struct {
 	RootPath    string
@@ -219,8 +229,9 @@ func projectBlockedItem(item osfs.RecoveryItem) (recovery.BlockedItem, error) {
 	}
 	projected := recovery.BlockedItem{
 		ArtifactPath: item.CanonicalPath(),
-		PathKnown:    item.CanonicalPath() != "",
-		Reason:       reason,
+		ReviewPath:   item.ReviewPath(), RestartID: item.RestartID(),
+		PathKnown: item.CanonicalPath() != "",
+		Reason:    reason,
 	}
 	// A diagnostic reference identifies a corrupt control record. It is authority
 	// evidence, not a user artifact path, so it is intentionally never projected.

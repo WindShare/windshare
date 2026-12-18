@@ -11,7 +11,9 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use std::fmt::Write as _;
-use windshare_host::{ReceiveCleanupScope, ReceiveTransfer, ReceiveTransferState};
+use windshare_host::{
+    ReceiveCleanupScope, ReceiveRecoveryIntent, ReceiveTransfer, ReceiveTransferState,
+};
 use windshare_ui::{Theme, Tone, column, row};
 
 const MAX_ITEM_FAILURE_HINTS: usize = 2;
@@ -243,6 +245,7 @@ impl Desktop {
         theme: Theme,
         transfer: &ReceiveTransfer,
         locale: Language,
+        cx: &Context<Self>,
     ) -> Div {
         let mut panel = column()
             .gap(px(6.))
@@ -265,18 +268,15 @@ impl Desktop {
             panel = panel
                 .child(theme.caption(locale.omitted_entries_note(transfer.source_omitted_entries)));
         }
-        for item in &transfer.item_failures {
-            let path = if item.path.is_empty() {
-                locale.text(Text::UnfinishedDownloadFallback).to_owned()
-            } else {
-                Language::safe_display_name(&item.path)
-            };
-            let reason = locale.item_failure_kind_label(&item.kind);
-            panel = panel.child(
-                theme
-                    .caption(format!("{path} · {reason}"))
-                    .text_color(Tone::Rose.text(theme)),
-            );
+        for (index, item) in transfer.item_failures.iter().enumerate() {
+            panel = panel.child(Self::file_failure_row(
+                theme, locale, transfer, item, index, cx,
+            ));
+        }
+        if transfer.can_redownload
+            && transfer.recovery_intent() == ReceiveRecoveryIntent::ReviewFiles
+        {
+            panel = panel.child(Self::restart_task_button(transfer, cx));
         }
         if transfer.omitted_item_failures > 0 {
             panel = panel.child(

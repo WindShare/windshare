@@ -25,6 +25,7 @@ type DiscardPrompt struct {
 }
 
 type Request struct {
+	RestartCheckpoint  string           `json:"restart_checkpoint,omitempty"`
 	Discard            *DiscardIntent   `json:"discard,omitempty"`
 	SuperShare         *SuperShareInput `json:"supershare,omitempty"`
 	ID                 string           `json:"id"`
@@ -156,8 +157,10 @@ func (s ReceiveTransferState) active() bool {
 }
 
 type ReceiveItemFailureView struct {
-	Path string `json:"path"`
-	Kind string `json:"kind"`
+	ReviewPath string `json:"review_path,omitempty"`
+	RestartID  string `json:"restart_id,omitempty"`
+	Path       string `json:"path"`
+	Kind       string `json:"kind"`
 }
 
 // ReceiveContinuation models whether this specific transfer can continue or

@@ -797,7 +797,12 @@ func runReopenedTransferJob(
 	source *resumeCollisionSpySource,
 ) transfer.JobResult {
 	t.Helper()
-	auth, err := New(Config{RootPath: root})
+	return runRetainedJob(t, ctx, Config{RootPath: root}, sel, wantOpID, source)
+}
+
+func runRetainedJob(t *testing.T, ctx context.Context, cfg Config, sel transfer.SelectionSpec, wantOpID receivecontract.OperationID, source *resumeCollisionSpySource) transfer.JobResult {
+	t.Helper()
+	auth, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

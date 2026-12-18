@@ -2,7 +2,9 @@ package recovery
 
 import (
 	"errors"
+	"io/fs"
 	"slices"
+	"strings"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
@@ -50,6 +52,23 @@ const (
 	BlockedRevisionConflict
 )
 
+// BlockedReasonFor keeps a live file settlement in the same vocabulary as
+// a reopened inventory. Not every generic file block identifies a checkpoint.
+func BlockedReasonFor(reason transfer.ItemBlockReason) (BlockedReason, bool) {
+	switch reason {
+	case transfer.ItemBlockRevisionConflict:
+		return BlockedRevisionConflict, true
+	case transfer.ItemBlockPublicationAmbiguous:
+		return BlockedPublicationUnknown, true
+	case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockOwnershipUnknown:
+		return BlockedOwnedObjectUnknown, true
+	case transfer.ItemBlockCheckpointInvalid:
+		return BlockedCheckpointInvalid, true
+	default:
+		return 0, false
+	}
+}
+
 func (reason BlockedReason) Valid() bool {
 	return reason >= BlockedPublicationUnknown && reason <= BlockedRevisionConflict
 }
@@ -82,12 +101,22 @@ const (
 )
 
 type BlockedItem struct {
+	// ReviewPath is relative to the destination. Only an opaque RestartID
+	// may select a checkpoint for replacement on a subsequent retry.
+	ReviewPath   string
+	RestartID    string
 	ArtifactPath string
 	PathKnown    bool
 	Reason       BlockedReason
 }
 
 func (item BlockedItem) Valid() bool {
+	if item.ReviewPath != "" && (!item.PathKnown || !fs.ValidPath(item.ReviewPath) || item.ReviewPath == "." || strings.ContainsAny(item.ReviewPath, "\\:")) {
+		return false
+	}
+	if item.RestartID != "" && (item.Reason != BlockedRevisionConflict || item.ReviewPath == "") {
+		return false
+	}
 	if !item.Reason.Valid() {
 		return false
 	}

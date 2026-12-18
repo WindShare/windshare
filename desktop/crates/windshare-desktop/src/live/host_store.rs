@@ -268,6 +268,22 @@ impl HostStore {
         queued
     }
 
+    pub fn restart_checkpoint(
+        &mut self,
+        operation_id: &str,
+        checkpoint: String,
+        connectivity: windshare_host::ReceiveConnectivity,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let queued = self.controller.resume_with_checkpoint(
+            operation_id,
+            Some(checkpoint),
+            Some(connectivity),
+        );
+        self.refresh(cx);
+        queued
+    }
+
     pub fn receive_redownload(
         &mut self,
         operation_id: &str,

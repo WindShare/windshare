@@ -60,11 +60,15 @@ const (
 type RecoveryItem struct {
 	canonicalPath string
 	reference     string
+	reviewPath    string
+	restartID     string
 	state         RecoveryItemState
 	blockReason   RecoveryItemBlockReason
 }
 
 func (i RecoveryItem) CanonicalPath() string                { return i.canonicalPath }
+func (i RecoveryItem) ReviewPath() string                   { return i.reviewPath }
+func (i RecoveryItem) RestartID() string                    { return i.restartID }
 func (i RecoveryItem) Reference() string                    { return i.reference }
 func (i RecoveryItem) State() RecoveryItemState             { return i.state }
 func (i RecoveryItem) BlockReason() RecoveryItemBlockReason { return i.blockReason }
@@ -420,17 +424,20 @@ func (s journalState) hasProgressAtRisk() bool {
 	return false
 }
 
-// Project each logical file once. A guard keeps evidence for restoration
-// but cannot promise any reusable bytes until the writer is verified again.
+// Count a checkpoint once. It remains at risk on discard, but retry cannot
+// promise reuse until both the local file and the source revision match.
 func (s *RecoverySummary) projectJournal(state journalState) bool {
 	s.items = make([]RecoveryItem, 0, len(state.partials)+len(state.publishing)+len(state.delivered))
 	hasResumable := len(state.delivered) > 0
-	add := func(path string, reason transfer.ItemBlockReason, resumable bool) {
+	add := func(path string, reason transfer.ItemBlockReason, saved uint64, resumable bool) {
 		item := RecoveryItem{canonicalPath: path, state: RecoveryItemIncomplete}
 		if reason != 0 {
 			item.state = RecoveryItemBlocked
 			item.blockReason = projectItemBlockReason(reason)
+			item.attachCheckpoint(state)
+			s.unverifiedBytes = saturatingAddUint64(s.unverifiedBytes, saved)
 		} else if resumable {
+			s.stagedBytes = saturatingAddUint64(s.stagedBytes, saved)
 			item.state = RecoveryItemResumable
 			hasResumable = true
 		}
@@ -438,7 +445,7 @@ func (s *RecoverySummary) projectJournal(state journalState) bool {
 		s.items = append(s.items, item)
 	}
 	for _, guard := range state.guards {
-		add(guard.Path, guard.Reason, false)
+		add(guard.Path, guard.Reason, 0, false)
 	}
 	// Discard can erase an original that reappears before retry. Keep its
 	// checkpoint separate from bytes advertised as available for resume.
@@ -455,20 +462,14 @@ func (s *RecoverySummary) projectJournal(state journalState) bool {
 		if guarded(path, p.FileID, p.PartName, saved) {
 			continue
 		}
-		s.stagedBytes = saturatingAddUint64(s.stagedBytes, saved)
-		add(path, p.BlockedReason, saved > 0)
+		add(path, p.BlockedReason, saved, saved > 0)
 	}
 	for path, p := range state.publishing {
 		s.partialTotalBytes = saturatingAddUint64(s.partialTotalBytes, p.ExactSize)
 		if guarded(path, p.FileID, p.PartName, p.ExactSize) {
 			continue
 		}
-		if p.BlockedReason == transfer.ItemBlockPublicationAmbiguous {
-			s.unverifiedBytes = saturatingAddUint64(s.unverifiedBytes, p.ExactSize)
-		} else {
-			s.stagedBytes = saturatingAddUint64(s.stagedBytes, p.ExactSize)
-		}
-		add(path, p.BlockedReason, true)
+		add(path, p.BlockedReason, p.ExactSize, true)
 	}
 	s.publishedFiles = uint64(len(state.delivered))
 	for _, d := range state.delivered {

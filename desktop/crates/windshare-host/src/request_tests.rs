@@ -286,6 +286,7 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert_eq!(clear_wire["command"], "receive_clear_completed");
 
     let resume = Command::ReceiveResume {
+        restart_checkpoint: Some("one-checkpoint".into()),
         operation_id: "receive:7".into(),
         receive: Some(crate::model::ReceiveWireInput {
             connectivity: Some(crate::ReceiveConnectivity::RelayOnly),
@@ -298,6 +299,7 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert_eq!(resume_fields.action, Some("relay-only"));
     let resume_wire = serde_json::to_value(&resume).unwrap();
     assert_eq!(resume_wire["receive"]["connectivity"], "relay-only");
+    assert_eq!(resume_wire["restart_checkpoint"], "one-checkpoint");
     assert!(resume_wire.get("pending_id").is_none());
 
     let redownload = Command::ReceiveRedownload {

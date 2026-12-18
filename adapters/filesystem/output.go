@@ -16,15 +16,17 @@ import (
 // read-only before any remote session is established, deferring directory
 // creation until an operation starts writing.
 type FilesystemOutput struct {
-	RootPath   string
-	CreateRoot bool
+	RootPath          string
+	CreateRoot        bool
+	RestartCheckpoint string
 }
 
 func (f FilesystemOutput) NewOutputAuthority(c output.Config) (output.Authority, error) {
 	native, err := osfs.NewOutputAuthority(osfs.OutputConfig{
-		RootPath:    f.RootPath,
-		CreateRoot:  f.CreateRoot,
-		Diagnostics: c.Diagnostics,
+		RootPath:          f.RootPath,
+		CreateRoot:        f.CreateRoot,
+		RestartCheckpoint: f.RestartCheckpoint,
+		Diagnostics:       c.Diagnostics,
 	})
 	if err != nil {
 		return nil, sealOutputError(err)

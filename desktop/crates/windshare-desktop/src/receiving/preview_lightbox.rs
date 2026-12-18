@@ -360,6 +360,9 @@ impl Desktop {
                     }
                 }));
         }
+        if let Some(EntryTransferBadge::ReviewFiles { operation_id }) = badge {
+            return Self::review_files_button(&operation_id, cx);
+        }
         if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = badge {
             let can_redownload = session.is_some_and(ReceiveSession::can_download);
             let inline_origin = preview.is_inline();

@@ -184,7 +184,9 @@ func TestRecoveryJournalRetriesRejectedRevisionUpdates(t *testing.T) {
 			}
 			d.session.op.journal.appendHook = failOnce
 			blockChangedSource(t, d)
-			assertSavedRecoveryItem(t, d, RecoveryItemBlocked, tc.bytes)
+			if got := assertSavedRecoveryItem(t, d, RecoveryItemBlocked, 0).UnverifiedBytes(); got != tc.bytes {
+				t.Fatalf("unverified revision bytes = %d, want %d", got, tc.bytes)
+			}
 
 			d.reopen(t, recoveryFileSize)
 			d.session.op.journal.appendHook = failOnce
@@ -254,7 +256,9 @@ func TestRecoveryJournalFlushesAppliedUpdateWithoutAppendingTwice(t *testing.T) 
 		},
 	}
 	blockChangedSource(t, d)
-	assertSavedRecoveryItem(t, d, RecoveryItemBlocked, 1)
+	if got := assertSavedRecoveryItem(t, d, RecoveryItemBlocked, 0).UnverifiedBytes(); got != 1 {
+		t.Fatalf("unverified revision bytes = %d, want %d", got, 1)
+	}
 	if writes != 1 || syncs != 2 {
 		t.Fatalf("writes = %d, syncs = %d", writes, syncs)
 	}

@@ -35,9 +35,10 @@ const (
 )
 
 type Config struct {
-	RootPath    string
-	CreateRoot  bool
-	Diagnostics diagnostics.Sink
+	RootPath          string
+	CreateRoot        bool
+	RestartCheckpoint string
+	Diagnostics       diagnostics.Sink
 }
 
 type authorityStage uint8
@@ -56,15 +57,16 @@ const (
 // Authority owns one caller-selected destination container across destination
 // binding, operation lookup/creation, and active receive session lifecycle.
 type Authority struct {
-	rootPath     string
-	createRoot   bool
-	diagnostics  diagnostics.Sink
-	random       io.Reader
-	now          func() time.Time
-	openJournal  func(*containerfs.Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)
-	openReadOnly func(*containerfs.Dir, string) (*os.File, error)
-	identifyFile func(*os.File) (nativeObjectID, error)
-	probeDest    func(*containerfs.Dir) (containerfs.Capabilities, error)
+	rootPath          string
+	createRoot        bool
+	restartCheckpoint string
+	diagnostics       diagnostics.Sink
+	random            io.Reader
+	now               func() time.Time
+	openJournal       func(*containerfs.Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)
+	openReadOnly      func(*containerfs.Dir, string) (*os.File, error)
+	identifyFile      func(*os.File) (nativeObjectID, error)
+	probeDest         func(*containerfs.Dir) (containerfs.Capabilities, error)
 
 	mu     sync.Mutex
 	stage  authorityStage
@@ -133,16 +135,17 @@ func (l ActiveLookup) BlockingOperation() receivecontract.OperationID {
 
 func New(cfg Config) (*Authority, error) {
 	return &Authority{
-		rootPath:     cfg.RootPath,
-		createRoot:   cfg.CreateRoot,
-		diagnostics:  cfg.Diagnostics,
-		random:       rand.Reader,
-		now:          time.Now,
-		openJournal:  openTaskJournal,
-		openReadOnly: openReadOnlyChild,
-		identifyFile: containerfs.NativePublicationIdentity,
-		probeDest:    containerfs.ProbeDestination,
-		stage:        stageConstructed,
+		rootPath:          cfg.RootPath,
+		createRoot:        cfg.CreateRoot,
+		diagnostics:       cfg.Diagnostics,
+		restartCheckpoint: cfg.RestartCheckpoint,
+		random:            rand.Reader,
+		now:               time.Now,
+		openJournal:       openTaskJournal,
+		openReadOnly:      openReadOnlyChild,
+		identifyFile:      containerfs.NativePublicationIdentity,
+		probeDest:         containerfs.ProbeDestination,
+		stage:             stageConstructed,
 	}, nil
 }
 

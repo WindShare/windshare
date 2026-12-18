@@ -117,10 +117,9 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		Error:                primaryErr,
 		CleanupError:         cloneFailure(tr.cleanupErr),
 		CleanupScope:         projectCleanupScope(tr.cleanupErr, tr.cleanupScope),
-		ItemFailures:         append([]ReceiveItemFailureView(nil), tr.itemFailures...),
-		OmittedItemFailures:  tr.omittedItemFailures,
 		NameAdjustmentsCount: tr.nameAdjustmentsCount,
 	}
+	view.ItemFailures, view.OmittedItemFailures = tr.itemFailures.view()
 	if !tr.receiveOpID.IsZero() {
 		view.ReceiveOperationID = encodeIdentity(tr.receiveOpID[:])
 	}
@@ -226,6 +225,7 @@ func (tr *receiveTransferRecord) applyInventoryProgress(ret *retainedReceiveReco
 		return
 	}
 	tr.receiveProgress = ret.receiveProgress
+	tr.itemFailures.checkpoints = projectBlockedItemViews(ret.blockedItems)
 	// A directory inventory only accounts for files in the journal. It does
 	// not describe all the children that remain to be discovered.
 	if ret.entryKind == recovery.OperationKindFile && ret.knownTotalBytes > 0 {
@@ -278,7 +278,7 @@ func (tr *receiveTransferRecord) applyInventoryDelivery(ret *retainedReceiveReco
 	tr.sourceOmittedEntries = ret.delivery.SourceOmittedEntries
 	tr.discardPrompt = nil
 	tr.hasSourceDrift = false
-	tr.itemFailures, tr.omittedItemFailures = nil, 0
+	tr.itemFailures = receiveItemFailures{}
 	tr.markDeliveryReview(retainedAttentionCode(ret.state, ret.attention), nil)
 	tr.setCleanupError(ret.cleanupErr, engine.ReceiveCleanupOutput)
 }
@@ -352,7 +352,8 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		}
 	}
 	if len(ret.blockedItems) > 0 {
-		view.ItemFailures, view.OmittedItemFailures = projectBlockedItemViews(ret.blockedItems)
+		blocks := projectBlockedItemViews(ret.blockedItems)
+		view.ItemFailures, view.OmittedItemFailures = blocks.items, blocks.omitted
 	}
 
 	discarding := a.isRetainedDiscardingLocked(ret.opID)
@@ -465,23 +466,45 @@ func receiveDiscardAttention(report recovery.DiscardReport) string {
 	}
 }
 
-func projectBlockedItemViews(blockedItems []recovery.BlockedItem) ([]ReceiveItemFailureView, uint64) {
-	if len(blockedItems) == 0 {
-		return nil, 0
+// An idle journal can replace checkpoint evidence without erasing independent
+// attempt errors or carrying forward stale omissions from an earlier scan.
+type receiveItemFailures struct {
+	checkpoints receiveFailureList
+	other       receiveFailureList
+}
+
+type receiveFailureList struct {
+	items   []ReceiveItemFailureView
+	omitted uint64
+}
+
+func (list *receiveFailureList) add(item ReceiveItemFailureView) {
+	if len(list.items) < maxReceiveItemFailureViews {
+		list.items = append(list.items, item)
+	} else {
+		list.omitted++
 	}
+}
+
+func (f receiveItemFailures) view() ([]ReceiveItemFailureView, uint64) {
+	items := slices.Clone(f.checkpoints.items)
+	count := min(len(f.other.items), maxReceiveItemFailureViews-len(items))
+	omitted := f.checkpoints.omitted + f.other.omitted + uint64(len(f.other.items)-count)
+	return append(items, f.other.items[:count]...), omitted
+}
+
+func projectBlockedItemViews(blockedItems []recovery.BlockedItem) receiveFailureList {
 	limit := min(len(blockedItems), maxReceiveItemFailureViews)
-	items := make([]ReceiveItemFailureView, 0, limit)
+	list := receiveFailureList{omitted: uint64(len(blockedItems) - limit)}
 	for _, blocked := range blockedItems[:limit] {
-		items = append(items, ReceiveItemFailureView{
-			Path: blocked.ArtifactPath,
-			Kind: blocked.Reason.String(),
+		list.add(ReceiveItemFailureView{
+			Path:       blocked.ArtifactPath,
+			ReviewPath: blocked.ReviewPath,
+			RestartID:  blocked.RestartID,
+			Kind:       blocked.Reason.String(),
 		})
 	}
-	var omitted uint64
-	if len(blockedItems) > limit {
-		omitted = uint64(len(blockedItems) - limit)
-	}
-	return items, omitted
+	return list
 }
 
 func discardReportFailure(report recovery.DiscardReport) *Failure {
@@ -607,29 +630,20 @@ func isShareStoppedError(err error) bool {
 	return ok && described.Code == engine.FailureShareStopped
 }
 
-func projectReceiveItemFailures(failures engine.ReceiveItemFailures) ([]ReceiveItemFailureView, uint64) {
-	total := len(failures.Files) + len(failures.Directories)
-	if total == 0 {
-		return nil, failures.Omitted
-	}
-	limit := min(total, maxReceiveItemFailureViews)
-	projected := make([]ReceiveItemFailureView, 0, limit)
-	omitted := failures.Omitted
+func projectReceiveItemFailures(failures engine.ReceiveItemFailures) receiveItemFailures {
+	var projected receiveItemFailures
+	projected.other.omitted = failures.Omitted
 	for _, f := range failures.Files {
-		if len(projected) < limit {
-			projected = append(projected, ReceiveItemFailureView{Path: f.Path, Kind: string(f.Kind)})
-		} else {
-			omitted++
+		if reason, ok := recovery.BlockedReasonFor(f.ItemBlock); ok && f.Kind == engine.ReceiveFileFailureItemBlocked {
+			projected.checkpoints.add(ReceiveItemFailureView{Path: f.Path, Kind: reason.String()})
+			continue
 		}
+		projected.other.add(ReceiveItemFailureView{Path: f.Path, Kind: string(f.Kind)})
 	}
 	for _, d := range failures.Directories {
-		if len(projected) < limit {
-			projected = append(projected, ReceiveItemFailureView{Path: d.Path, Kind: string(d.Kind)})
-		} else {
-			omitted++
-		}
+		projected.other.add(ReceiveItemFailureView{Path: d.Path, Kind: string(d.Kind)})
 	}
-	return projected, omitted
+	return projected
 }
 
 func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {

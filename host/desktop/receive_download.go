@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
@@ -109,7 +110,7 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	}
 	a.receives[tr.id] = tr
 	a.receiveDownloadReceipts.record(tr.id, digest)
-	a.launchReceiveTransferLocked(tr, engine.ReceiveCreateOrResume, sessionRec)
+	a.launchReceiveTransferLocked(tr, engine.ReceiveRequest{Admission: engine.ReceiveCreateOrResume}, sessionRec)
 	return nil
 }
 
@@ -405,7 +406,7 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 		a.deps.log("host.receive_download_deduplicated", map[string]any{
 			"reason": "promoted_retained", "existing_operation_id": resumable.viewID(), "requested_operation_id": requestOpID,
 		})
-		return true, a.promoteRetainedTransferLocked(resumable, connectivity, true)
+		return true, a.promoteRetainedTransferLocked(resumable, connectivity, true, "")
 	}
 	if attention != nil {
 		a.deps.log("host.receive_download_deduplicated", map[string]any{
@@ -455,6 +456,38 @@ func (a *Application) findMatchingReceiveLocked(
 	return idleMatch
 }
 
+func (a *Application) restartFileCheckpointLocked(request Request) error {
+	var view ReceiveView
+	if tr := a.receives[request.OperationID]; tr != nil {
+		view = projectReceiveView(tr)
+	} else if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
+		view = a.projectRetainedViewLocked(ret)
+	}
+	id := request.RestartCheckpoint
+	if view.CanResume && view.CanDiscard && view.ReceiveOperationID != "" && id != "" {
+		for _, item := range view.ItemFailures {
+			if item.Kind == recovery.BlockedRevisionConflict.String() && item.RestartID == id {
+				a.deps.log("host.receive_restart_checkpoint", map[string]any{"operation_id": view.OperationID, "receive_operation_id": view.ReceiveOperationID})
+				return a.receiveResumeLocked(request)
+			}
+		}
+	}
+	return requestError{code: "receive_discard_target_changed", err: errors.New("file checkpoint is no longer available")}
+}
+
+// The approval belongs to one attempt. A subsequent click or unrelated
+// download must never inherit permission to replace the old checkpoint.
+func (tr *receiveTransferRecord) resumeRequest(checkpoint string) engine.ReceiveRequest {
+	if !tr.retention.HasRetainedOutput() || tr.receiveOpID.IsZero() {
+		return engine.ReceiveRequest{Admission: engine.ReceiveCreateOrResume}
+	}
+	req := engine.ReceiveRequest{Admission: engine.ReceiveResumeExisting, OperationID: tr.receiveOpID}
+	if checkpoint != "" {
+		req.Output = filesystem.FilesystemOutput{RootPath: tr.destinationRoot, RestartCheckpoint: checkpoint}
+	}
+	return req
+}
+
 func (a *Application) restartReceiveTransferLocked(
 	tr *receiveTransferRecord,
 	sessionID string,
@@ -467,16 +500,12 @@ func (a *Application) restartReceiveTransferLocked(
 	if sessionID != "" {
 		tr.sessionID = sessionID
 	}
-	admission := engine.ReceiveCreateOrResume
-	if tr.retention.HasRetainedOutput() && !tr.receiveOpID.IsZero() {
-		admission = engine.ReceiveResumeExisting
-	}
 	candidate := a.findAttachableSessionLocked(tr.sessionID, tr.shareInstance, tr.connectivity)
 	if candidate != nil {
 		tr.sessionID = candidate.id
 	}
 	a.resetReceiveForRestartLocked(tr)
-	a.launchReceiveTransferLocked(tr, admission, candidate)
+	a.launchReceiveTransferLocked(tr, tr.resumeRequest(""), candidate)
 }
 
 func (a *Application) evictSupersededReceiveOpLocked(owner *receiveTransferRecord) {

@@ -287,6 +287,10 @@ pub enum ReceiveTransferKind {
 pub struct ReceiveItemFailure {
     pub path: String,
     pub kind: String,
+    #[serde(default)]
+    pub review_path: Option<String>,
+    #[serde(default)]
+    pub restart_id: Option<String>,
 }
 
 /// Models whether this specific transfer can continue or restart using its share link.
@@ -470,12 +474,10 @@ pub enum ReceiveRecoveryIntent {
     Resume,
     Retry,
     Redownload,
-    /// Mixed source-drift outcome where retrying can finish remaining unchanged files
-    /// and redownloading restarts from scratch.
+    /// An idle inventory identified specific files the user can inspect.
+    ReviewFiles,
+    /// Preserve the original operation before offering a full restart.
     RetryOrRedownload,
-    /// Partial transfer with checkpoint revision conflict where redownloading is the
-    /// primary remediation while retrying remains available for unchanged files.
-    RedownloadOrRetry,
     OpenLink,
 }
 
@@ -600,6 +602,8 @@ impl ReceiveTransfer {
                 ReceiveTransferState::Failed | ReceiveTransferState::Partial
             ) && !self.is_quietly_share_stopped())
             || self.is_fault_paused()
+            || (matches!(self.state, ReceiveTransferState::Paused)
+                && !self.item_failures.is_empty())
     }
 
     /// True when a Transfers list row should display a live or paused progress bar.
@@ -624,25 +628,26 @@ impl ReceiveTransfer {
             || !self.attention.is_empty()
     }
 
+    pub fn has_file_recovery(&self) -> bool {
+        self.item_failures
+            .iter()
+            .any(|item| item.review_path.is_some())
+    }
+
     pub fn has_checkpoint_conflict(&self) -> bool {
-        let error_conflict = self
+        self.item_failures.iter().any(|item| {
+            matches!(
+                item.kind.as_str(),
+                "revision-conflict" | "checkpoint-invalid" | "owned-object-unknown"
+            )
+        }) || self
             .error
             .as_ref()
-            .and_then(|err| err.engine_code.as_deref())
+            .and_then(|error| error.engine_code.as_deref())
             .is_some_and(|code| {
                 matches!(
                     code,
-                    "checkpoint_revision_conflict"
-                        | "checkpoint_invalid"
-                        | "checkpoint_failed"
-                        | "retained_output_missing"
-                )
-            });
-        error_conflict
-            || self.item_failures.iter().any(|item| {
-                matches!(
-                    item.kind.as_str(),
-                    "revision-conflict" | "checkpoint-invalid"
+                    "checkpoint_revision_conflict" | "checkpoint_invalid" | "owned_object_unknown"
                 )
             })
     }
@@ -656,17 +661,18 @@ impl ReceiveTransfer {
         {
             return ReceiveRecoveryIntent::None;
         }
-        if self.has_checkpoint_conflict() && self.can_redownload {
-            if self.can_resume && self.state == ReceiveTransferState::Partial {
-                return ReceiveRecoveryIntent::RedownloadOrRetry;
-            }
-            return ReceiveRecoveryIntent::Redownload;
+        if self.can_resume && self.has_file_recovery() {
+            return ReceiveRecoveryIntent::ReviewFiles;
         }
-        if self.has_source_drift && self.can_resume && self.can_redownload {
+        if self.can_resume
+            && self.can_redownload
+            && (self.has_source_drift || self.has_checkpoint_conflict())
+        {
             return ReceiveRecoveryIntent::RetryOrRedownload;
         }
         if self.can_resume {
-            return if self.state == ReceiveTransferState::Paused {
+            return if self.state == ReceiveTransferState::Paused && !self.has_checkpoint_conflict()
+            {
                 ReceiveRecoveryIntent::Resume
             } else {
                 ReceiveRecoveryIntent::Retry

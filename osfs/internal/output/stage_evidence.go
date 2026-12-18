@@ -2,13 +2,17 @@ package output
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
+	"path"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
@@ -205,4 +209,121 @@ func (s *Session) restoreGuardedStageLocked(ctx context.Context, file transfer.M
 	stage := containerfs.NewStagedFile(s.op.opDir, guard.PartName, part)
 	start, err := s.admitRecoveredTransactionLocked(file, binding, parent, leaf, stage, proof.ranges, entry.CheckpointGen, proof.source.FileRevision, comparison.Reason, bytes)
 	return start, true, err
+}
+
+// The displayed filename is for inspection only. A restart confirms one
+// revision of a checkpoint, never a pathname or the next writer at that name.
+func revisionRestartID(op receivecontract.OperationID, rec journalRecord) string {
+	if op.IsZero() || rec.BlockedReason != uint16(transfer.ItemBlockRevisionConflict) {
+		return ""
+	}
+	encoded, err := encodeJournalLine(rec)
+	if err != nil {
+		return ""
+	}
+	h := sha256.New()
+	h.Write(op.Bytes())
+	h.Write(encoded)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (item *RecoveryItem) attachCheckpoint(state journalState) {
+	if !state.hasMeta {
+		return
+	}
+	op := state.meta.Intent.OperationID()
+	key := item.canonicalPath
+	var name string
+	var id catalog.FileID
+	var rec journalRecord
+	if g, ok := state.guards[key]; ok {
+		id, name = g.FileID, g.PartName
+	} else if p, ok := state.partials[key]; ok {
+		id, name, rec = p.FileID, p.PartName, partialToRecord(p)
+	} else if p, ok := state.publishing[key]; ok {
+		id, name, rec = p.FileID, p.PartName, publishingToRecord(p)
+	}
+	if !op.IsZero() && managedStageName(name, id) {
+		item.reviewPath = path.Join(ControlDirName, hex.EncodeToString(op.Bytes()), name)
+		item.restartID = revisionRestartID(op, rec)
+	}
+}
+
+func (s *Session) handleRevisionMismatchLocked(
+	ctx context.Context, file transfer.MaterializationFile, binding transfer.MaterializedFileBinding,
+	parent fileParent, leaf string, comparison content.RevisionComparisonEvidence,
+	proof stageEvidence, checkpoint journalRecord,
+) (transfer.FileStart, error) {
+	desc := file.Descriptor()
+	event := s.revisionTrace(desc, proof.source.FileRevision, comparison.Reason)
+	event.retainedBytes = rangeTotalBytes(proof.ranges.Ranges())
+	if comparison.Comparison == content.RevisionComparisonUnavailable {
+		event.decision = "isolated_failure"
+		emitTrace(s.authority.diagnostics, event)
+		srcFault, _ := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceUnavailable)
+		return transfer.FileStart{}, transferfault.Wrap(srcFault, errors.New("revision comparison evidence unavailable"))
+	}
+	// Recheck inside the original operation's lease, after discovering the
+	// current source. A restored source takes the normal reuse path instead.
+	if checkpoint.BlockedReason == uint16(transfer.ItemBlockRevisionConflict) && managedStageName(checkpoint.PartName, desc.FileID()) {
+		kind, _, err := containerfs.LstatChild(s.op.opDir, checkpoint.PartName)
+		if err != nil {
+			return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect revision checkpoint", err)
+		}
+		if kind == containerfs.EntryAbsent {
+			return s.beginGuardedRetryLocked(ctx, file, binding, parent, leaf, checkpoint.PartName, 0)
+		}
+		if token := s.authority.restartCheckpoint; token != "" && token == revisionRestartID(s.intent.OperationID(), checkpoint) {
+			return s.restartRevisionLocked(ctx, file, binding, parent, leaf, proof.scratchClaim, checkpoint.PartName)
+		}
+		return s.blockFileLocked(checkpoint.Path, file.Target(), transfer.ItemBlockRevisionConflict)
+	}
+	event.decision = "rejected"
+	event.checkpointDecision = "revision_conflict"
+	emitTrace(s.authority.diagnostics, event)
+	checkpoint.BlockedReason = uint16(transfer.ItemBlockRevisionConflict)
+	if err := s.updateRecoveryRecord(desc.FileID(), checkpoint); err != nil {
+		return transfer.FileStart{}, err
+	}
+	return s.blockFileLocked(checkpoint.Path, file.Target(), transfer.ItemBlockRevisionConflict)
+}
+
+func (s *Session) restartRevisionLocked(ctx context.Context, file transfer.MaterializationFile,
+	binding transfer.MaterializedFileBinding, parent fileParent, leaf string, claim scratchClaim, name string,
+) (transfer.FileStart, error) {
+	key := file.MaterializationRelativePath().String()
+	occupied, err := destinationOccupied(ctx, parent.dir, leaf)
+	if err != nil {
+		return transfer.FileStart{}, err
+	}
+	if occupied {
+		return s.settleCollisionLocked(key, file.Target())
+	}
+	if err := ctx.Err(); err != nil {
+		return transfer.FileStart{}, err
+	}
+	// Unlink through the verified handle. A replacement or unexplained
+	// growth requires manual resolution even with explicit restart consent.
+	verdict := stageIdentityConflict
+	removed, err := removeScratchFile(s.op.opDir, name, func(f *os.File) (bool, error) {
+		v, err := claim.verify(f, s.identifyFile)
+		verdict = v
+		return v.matches() || v == stageTruncated, err
+	})
+	if err != nil {
+		s.traceCheckpointDecision(claim.fileID, "failed", "restart_revision", err)
+		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "retire revision checkpoint", err)
+	}
+	if !removed {
+		if verdict.matches() || verdict == stageTruncated {
+			verdict = stageIdentityConflict
+		}
+		guard := stageGuard{FileID: claim.fileID, Path: key, PartName: name}
+		if err := s.recordStageConflict(ctx, &guard, verdict); err != nil {
+			return transfer.FileStart{}, err
+		}
+		return s.blockFileLocked(key, file.Target(), guard.Reason)
+	}
+	s.traceCheckpointDecision(claim.fileID, "reconciled", "restart_revision", nil)
+	return s.beginGuardedRetryLocked(ctx, file, binding, parent, leaf, name, 0)
 }
