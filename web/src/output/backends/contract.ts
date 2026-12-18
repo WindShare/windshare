@@ -10,7 +10,14 @@ import { transitionReceiveState, type ReceiveLifecycleState, type SafeRenamedSum
 import type { SettledTransferJobResult } from '../../transfer/job'
 import type { ReceiveStore } from '../store/database'
 import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type TaskTargetRecord } from '../store/types'
-import { supportsBrowserDownload, type BrowserDownloadWindow } from './browser-handoff'
+import { singleFileZipBytes } from '../zip/policy'
+import {
+  browserHandoffProfile,
+  singleFilePackaging,
+  supportsBrowserDownload,
+  type BrowserDownloadWindow,
+  type BrowserHandoffProfile,
+} from './browser-handoff'
 
 const MEBIBYTE = 1024n * 1024n
 
@@ -24,13 +31,14 @@ export const MISSING_COMMITTED_FILE_MESSAGE = 'Missing committed browser file'
 export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSupportRuntime {
   readonly indexedDB?: IDBFactory
   readonly navigator?: {
+    readonly userAgent?: string
     readonly locks?: LockManager
     readonly storage?: StorageManager
   }
   readonly showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>
 }
 
-export interface BrowserOutputCapabilities {
+export interface BrowserOutputCapabilities extends BrowserHandoffProfile {
   readonly indexedDb: boolean
   readonly fsa: boolean
   readonly opfs: boolean
@@ -82,23 +90,26 @@ export async function probeBrowserOutputCapabilities(
   const indexedDb = typeof safeIndexedDB(windowPort)?.open === 'function'
   const portable = supportsBrowserDownload(windowPort)
   const fsa = indexedDb && typeof windowPort.showDirectoryPicker === 'function'
-  if (!indexedDb || !portable) {
-    return Object.freeze({ indexedDb, fsa, opfs: false, portable, availableStorageBytes: null })
-  }
-  const storage = windowPort.navigator?.storage
+  const navigator = portable ? windowPort.navigator : undefined
+  const base = Object.freeze({
+    indexedDb, fsa, portable, opfs: false, availableStorageBytes: null,
+    ...browserHandoffProfile(navigator?.userAgent),
+  })
+  if (!indexedDb || !portable) return base
+  const storage = navigator?.storage
   if (typeof storage?.getDirectory !== 'function') {
     traceOpfsProbeUnsupported(trace, Object.freeze({ stage: 'window_storage' }))
-    return Object.freeze({ indexedDb, fsa, opfs: false, portable, availableStorageBytes: null })
+    return base
   }
   const outcome = await probeNativeObjectSupport(windowPort, signal)
   signal?.throwIfAborted()
   if (!outcome.supported) {
     traceOpfsProbeUnsupported(trace, outcome)
-    return Object.freeze({ indexedDb, fsa, opfs: false, portable, availableStorageBytes: null })
+    return base
   }
   const availableStorageBytes = await estimateAvailableBytes(storage)
   signal?.throwIfAborted()
-  return Object.freeze({ indexedDb, fsa, opfs: true, portable, availableStorageBytes })
+  return Object.freeze({ ...base, opfs: true, availableStorageBytes })
 }
 
 function traceOpfsProbeUnsupported(
@@ -142,51 +153,35 @@ function planSingleFileOffers(
   shape: Extract<SelectionShape, { kind: 'single-file' }>,
   caps: BrowserOutputCapabilities,
 ): ArtifactOffers {
-  const rootPath = Object.freeze(shape.sourcePath.slice(0, -1))
-  const artifact: ResolvedArtifactSpec = Object.freeze({
+  const original: ResolvedArtifactSpec = Object.freeze({
     kind: 'original-file',
     name: shape.file.name,
-    rootPath,
+    rootPath: Object.freeze(shape.sourcePath.slice(0, -1)),
     singleFileId: shape.file.idText,
     singleFilePath: shape.sourcePath,
     singleFileSize: shape.exactBytes,
   })
-  const fsaArtifact: ResolvedArtifactSpec = Object.freeze({
-    kind: 'directory-tree',
-    name: shape.file.name,
-    rootPath,
-    singleFileId: shape.file.idText,
-    singleFilePath: shape.sourcePath,
-    singleFileSize: shape.exactBytes,
-  })
-
-  const choices: ArtifactChoice[] = []
-  const fitsPortable = caps.portable && shape.exactBytes <= PORTABLE_MAX_BYTES
-  const fitsOpfs = caps.opfs && (caps.availableStorageBytes === null || shape.exactBytes <= caps.availableStorageBytes)
-  const preferPortable = fitsPortable && shape.exactBytes <= SMALL_FILE_PORTABLE_THRESHOLD_BYTES
-
-  const primaryCandidates: readonly ('portable' | 'opfs')[] = preferPortable
-    ? ['portable', 'opfs']
-    : ['opfs', 'portable']
-  for (const backend of primaryCandidates) {
-    if (backend === 'portable' && fitsPortable) {
-      choices.push(makeChoice('portable:file', 'portable', artifact, choices.length === 0, shape.exactBytes))
-    } else if (backend === 'opfs' && fitsOpfs) {
-      choices.push(makeChoice('opfs:file', 'opfs', artifact, choices.length === 0, shape.exactBytes))
-    }
-  }
-  if (caps.fsa) {
-    choices.push(makeChoice('fsa:file', 'fsa', fsaArtifact, choices.length === 0, shape.exactBytes))
-  }
-
-  if (choices.length === 0) {
+  const backends = fileDownloadBackends(caps, shape.exactBytes)
+  if (backends.length === 0 && !caps.fsa) {
     return Object.freeze({
       kind: 'unavailable',
       epoch,
       selectionKey,
-      reason: unavailableOfferReason(caps, fitsOpfs, shape.exactBytes),
+      reason: unavailableOfferReason(caps, shape.exactBytes),
     })
   }
+
+  const zip = singleFileZipChoice(original, shape.exactBytes, caps)
+  const choices: ArtifactChoice[] = []
+  if (zip?.recommended) choices.push(zip)
+  for (const backend of backends) {
+    choices.push(makeChoice(`${backend}:file`, backend, original, choices.length === 0, shape.exactBytes))
+  }
+  if (caps.fsa) {
+    const folder = Object.freeze({ ...original, kind: 'directory-tree' as const })
+    choices.push(makeChoice('fsa:file', 'fsa', folder, choices.length === 0, shape.exactBytes))
+  }
+  if (zip !== null && !zip.recommended) choices.push(zip)
 
   return Object.freeze({
     kind: 'ready',
@@ -194,8 +189,34 @@ function planSingleFileOffers(
     selectionKey,
     primary: choices[0]!,
     alternatives: Object.freeze(choices.slice(1)),
-    zip: null,
+    zip,
   })
+}
+
+function fileDownloadBackends(caps: BrowserOutputCapabilities, bytes: bigint): ('portable' | 'opfs')[] {
+  const backends: ('portable' | 'opfs')[] = []
+  if (caps.portable && bytes <= PORTABLE_MAX_BYTES) backends.push('portable')
+  if (fitsOpfs(caps, bytes)) {
+    if (bytes <= SMALL_FILE_PORTABLE_THRESHOLD_BYTES) backends.push('opfs')
+    else backends.unshift('opfs')
+  }
+  return backends
+}
+
+function singleFileZipChoice(
+  original: ResolvedArtifactSpec,
+  fileBytes: bigint,
+  caps: BrowserOutputCapabilities,
+): ArtifactChoice | null {
+  const packaging = singleFilePackaging(original.name, caps)
+  if (packaging === 'original') return null
+  // A raw file may fit exactly while the ZIP headers push the archive over the limit.
+  const bytes = singleFileZipBytes(original.name, fileBytes)
+  const backend = fileDownloadBackends(caps, bytes)[0]
+  if (backend === undefined) return null
+  const stem = original.name.slice(0, original.name.lastIndexOf('.')) || original.name
+  const archive = Object.freeze({ ...original, kind: 'zip-archive' as const, name: `${stem}.zip` })
+  return makeChoice(`${backend}:zip`, backend, archive, packaging === 'prefer-zip', bytes)
 }
 
 function planTreeOffers(
@@ -223,8 +244,7 @@ function planTreeOffers(
     choices.push(makeChoice('fsa:tree', 'fsa', folderArtifact, true, shape.knownBytes))
   }
 
-  const fitsOpfs = caps.opfs && (caps.availableStorageBytes === null || shape.knownBytes <= caps.availableStorageBytes)
-  const zip = selectTreeZipChoice(shape, caps, fitsOpfs, zipArtifact, choices.length === 0)
+  const zip = selectTreeZipChoice(shape, caps, zipArtifact, choices.length === 0)
   if (zip !== null) choices.push(zip)
   if (shouldOfferQuickPortableZip(shape, caps, zip)) {
     choices.push(makeChoice('portable:zip', 'portable', zipArtifact, false, shape.knownBytes))
@@ -235,7 +255,7 @@ function planTreeOffers(
       kind: 'unavailable',
       epoch,
       selectionKey,
-      reason: unavailableOfferReason(caps, fitsOpfs, shape.knownBytes),
+      reason: unavailableOfferReason(caps, shape.knownBytes),
     })
   }
 
@@ -252,11 +272,10 @@ function planTreeOffers(
 function selectTreeZipChoice(
   shape: Extract<SelectionShape, { kind: 'tree' }>,
   caps: BrowserOutputCapabilities,
-  fitsOpfs: boolean,
   zipArtifact: ResolvedArtifactSpec,
   recommended: boolean,
 ): ArtifactChoice | null {
-  if (fitsOpfs) {
+  if (fitsOpfs(caps, shape.knownBytes)) {
     return makeChoice('opfs:zip', 'opfs', zipArtifact, recommended, shape.knownBytes)
   }
   // knownBytes is a monotonic lower bound, so reject portable ZIP as soon as it exceeds the cap.
@@ -275,12 +294,15 @@ function shouldOfferQuickPortableZip(
     shape.complete && shape.knownBytes <= SMALL_FILE_PORTABLE_THRESHOLD_BYTES
 }
 
+function fitsOpfs(caps: BrowserOutputCapabilities, bytes: bigint): boolean {
+  return caps.opfs && (caps.availableStorageBytes === null || bytes <= caps.availableStorageBytes)
+}
+
 function unavailableOfferReason(
   caps: BrowserOutputCapabilities,
-  fitsOpfs: boolean,
   bytes: bigint,
 ): 'storage-full' | 'portable-limit-exceeded' | 'no-safe-destination' {
-  if (caps.opfs && !fitsOpfs) return 'storage-full'
+  if (caps.opfs && !fitsOpfs(caps, bytes)) return 'storage-full'
   if (caps.portable && bytes > PORTABLE_MAX_BYTES) return 'portable-limit-exceeded'
   return 'no-safe-destination'
 }
@@ -340,7 +362,8 @@ export function resolveZipEntryPath(
   artifact: ResolvedArtifactSpec,
   relativePath: readonly string[],
 ): readonly string[] | undefined {
-  const archiveRoot = artifact.rootPath?.at(-1)
+  // A single file's root is its parent for discovery only. Never include that parent in the archive.
+  const archiveRoot = artifact.singleFileId === undefined ? artifact.rootPath?.at(-1) : undefined
   if (archiveRoot === undefined) {
     return relativePath.length > 0 ? relativePath : undefined
   }

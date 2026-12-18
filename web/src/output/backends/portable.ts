@@ -108,7 +108,6 @@ export async function persistPortableHistory(
  */
 export function openPortableSession(input: OpenPortableSessionInput): OutputSessionHandle {
   const maxBytes = input.maxBytes ?? PORTABLE_MAX_BYTES
-  const isZip = input.task.artifact.kind === 'zip-archive'
   const downloading = transitionReceiveState(input.task.lifecycle, { kind: 'downloading' })
   const display = portableDisplay(input.task.display)
 
@@ -125,7 +124,21 @@ export function openPortableSession(input: OpenPortableSessionInput): OutputSess
     updatedAt: Date.now(),
   })
 
-  return new PortableSessionHandle(baseRecord, isZip, maxBytes, input.windowPort, input.store, input.diagnostics)
+  return new PortableSessionHandle(baseRecord, maxBytes, input.windowPort, input.store, input.diagnostics)
+}
+
+type PortableArtifact =
+  | { readonly kind: 'original-file'; committed: Uint8Array<ArrayBuffer> | undefined }
+  | { readonly kind: 'zip-archive'; readonly writer: StreamingZipWriter; pendingFileId: string | undefined }
+
+function finishPortableArtifact(artifact: PortableArtifact, mediaType: string): Blob | undefined {
+  if (artifact.kind === 'zip-archive') {
+    // Empty trees are valid archives, but packaging a single file must never hide a missing source.
+    return artifact.pendingFileId === undefined ? artifact.writer.finalize() : undefined
+  }
+  const bytes = artifact.committed
+  artifact.committed = undefined
+  return bytes === undefined ? undefined : new Blob([bytes], { type: mediaType })
 }
 
 class PortableSessionHandle implements OutputSessionHandle {
@@ -133,20 +146,15 @@ class PortableSessionHandle implements OutputSessionHandle {
   readonly backend = 'portable' as const
   readonly transferOutput: TransferOutputSession
   readonly #baseRecord: ReceiveTaskRecord
-  readonly #isZip: boolean
   readonly #maxBytes: bigint
   readonly #windowPort: BrowserDownloadWindow
   readonly #store: ReceiveStore | undefined
   readonly #diagnostics: OutputDiagnosticsPorts | undefined
-  readonly #zip: StreamingZipWriter | undefined
-  #singleFileBuffer: Uint8Array<ArrayBuffer> | undefined
-  #singleFileSize = 0n
-  #singleFileCommitted = false
+  readonly #artifact: PortableArtifact
   #settled = false
 
   constructor(
     baseRecord: ReceiveTaskRecord,
-    isZip: boolean,
     maxBytes: bigint,
     windowPort: BrowserDownloadWindow,
     store?: ReceiveStore,
@@ -154,14 +162,13 @@ class PortableSessionHandle implements OutputSessionHandle {
   ) {
     this.taskId = baseRecord.taskId
     this.#baseRecord = baseRecord
-    this.#isZip = isZip
     this.#maxBytes = maxBytes
     this.#windowPort = windowPort
     this.#store = store
     this.#diagnostics = diagnostics
-    if (isZip) {
-      this.#zip = new StreamingZipWriter({ maxBytes })
-    }
+    this.#artifact = baseRecord.artifact.kind === 'zip-archive'
+      ? { kind: 'zip-archive', writer: new StreamingZipWriter({ maxBytes }), pendingFileId: baseRecord.artifact.singleFileId }
+      : { kind: 'original-file', committed: undefined }
     this.transferOutput = Object.freeze({
       sessionId: baseRecord.taskId,
       capabilities: Object.freeze({
@@ -170,7 +177,9 @@ class PortableSessionHandle implements OutputSessionHandle {
         resumable: false,
         partialOutput: false,
       }),
-      ...(isZip ? { ensureDirectory: (req: TransferDirectoryRequest, signal: AbortSignal) => this.#ensureDir(req, signal) } : {}),
+      ...(this.#artifact.kind === 'zip-archive' ? {
+        ensureDirectory: (req: TransferDirectoryRequest, signal: AbortSignal) => this.#ensureDir(req, signal),
+      } : {}),
       openFile: (request: TransferFileRequest, signal: AbortSignal) => this.#openFile(request, signal),
     })
   }
@@ -189,9 +198,9 @@ class PortableSessionHandle implements OutputSessionHandle {
     if (result.status !== 'completed') {
       return this.#settleFailed(result, sourceOmittedEntries, false)
     }
-    if (!this.#isZip && (!this.#singleFileCommitted || this.#singleFileBuffer === undefined)) {
-      // Never synthesize a 0-byte browser download when a single-file task settled
-      // without committing its sole file (e.g. empty root on default-selected share).
+    const mediaType = artifactDownloadMediaType(this.#baseRecord.artifact.kind)
+    const blob = finishPortableArtifact(this.#artifact, mediaType)
+    if (blob === undefined) {
       return this.#settleFailed(
         { ...result, status: 'failed', error: result.error ?? new Error(MISSING_COMMITTED_FILE_MESSAGE) },
         sourceOmittedEntries,
@@ -199,16 +208,11 @@ class PortableSessionHandle implements OutputSessionHandle {
       )
     }
 
-    const mediaType = artifactDownloadMediaType(this.#baseRecord.artifact.kind)
-    const blob = this.#zip !== undefined
-      ? this.#zip.finalize()
-      : new Blob([this.#singleFileBuffer!], { type: mediaType })
-    this.#singleFileBuffer = undefined
-    this.#singleFileCommitted = false
-
     triggerBrowserDownload(this.#windowPort, blob, this.#baseRecord.artifact.name, mediaType)
     emitOutputTrace(this.#diagnostics?.trace, 'publication', {
       backend: 'portable',
+      task_id: this.taskId,
+      artifact_kind: this.#baseRecord.artifact.kind,
       transition: 'committed',
       ...(sourceOmittedEntries === undefined ? {} : { source_omitted_entries: String(sourceOmittedEntries) }),
     })
@@ -234,9 +238,7 @@ class PortableSessionHandle implements OutputSessionHandle {
     sourceOmittedEntries: bigint | undefined,
     missingCommittedFile: boolean,
   ): Promise<ReceiveTaskRecord> {
-    this.#zip?.abort()
-    this.#singleFileBuffer = undefined
-    this.#singleFileCommitted = false
+    this.#discardArtifact()
     const reason = failedReasonFor(result)
     const isStopped = result.status === 'stopped' || (result.status === 'partial' && result.partialReason === 'stopped')
     const warning = isStopped ? null : (result.contentWarning ?? null)
@@ -271,18 +273,19 @@ class PortableSessionHandle implements OutputSessionHandle {
   }
 
   async close(): Promise<void> {
-    if (!this.#settled) {
-      this.#zip?.abort()
-      this.#singleFileBuffer = undefined
-      this.#singleFileCommitted = false
-    }
+    if (!this.#settled) this.#discardArtifact()
+  }
+
+  #discardArtifact(): void {
+    if (this.#artifact.kind === 'zip-archive') this.#artifact.writer.abort()
+    else this.#artifact.committed = undefined
   }
 
   async #ensureDir(request: TransferDirectoryRequest, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted()
     const zipPath = resolveZipEntryPath(this.#baseRecord.artifact, request.path)
-    if (zipPath === undefined) return
-    this.#zip?.addDirectory(zipPath, request.modifiedTimeMilliseconds)
+    if (zipPath === undefined || this.#artifact.kind !== 'zip-archive') return
+    this.#artifact.writer.addDirectory(zipPath, request.modifiedTimeMilliseconds)
   }
 
   async #openFile(request: TransferFileRequest, signal: AbortSignal): Promise<TransferOutputFile> {
@@ -291,12 +294,13 @@ class PortableSessionHandle implements OutputSessionHandle {
       throw portableLimitExceededError(this.#maxBytes)
     }
 
-    if (this.#isZip && this.#zip !== undefined) {
+    const artifact = this.#artifact
+    if (artifact.kind === 'zip-archive') {
       const zipPath = resolveZipEntryPath(this.#baseRecord.artifact, request.path)
       if (zipPath === undefined) {
         throw new TypeError('ZIP file entry requires a non-empty path')
       }
-      const zipFile = this.#zip.beginFile(zipPath, request.exactSize, request.modifiedTimeMilliseconds)
+      const zipFile = artifact.writer.beginFile(zipPath, request.exactSize, request.modifiedTimeMilliseconds)
       let expectedOffset = 0n
       const outOfOrder = new Map<bigint, Uint8Array>()
       const discard = async () => {
@@ -322,6 +326,7 @@ class PortableSessionHandle implements OutputSessionHandle {
         checkpoint: () => Promise.resolve('skipped' as const),
         commit: async () => {
           zipFile.close()
+          if (request.fileId === artifact.pendingFileId) artifact.pendingFileId = undefined
         },
         pause: discard,
         abort: discard,
@@ -330,25 +335,20 @@ class PortableSessionHandle implements OutputSessionHandle {
 
     const sizeNumber = bigintToSafeNumber(request.exactSize, 'portable file size')
     const buffer = new Uint8Array(sizeNumber)
-    this.#singleFileBuffer = buffer
-    this.#singleFileSize = request.exactSize
-    this.#singleFileCommitted = false
+    artifact.committed = undefined
     return Object.freeze({
       completedRanges: Object.freeze([]),
       writeAt: async (offset: bigint, data: Uint8Array) => {
         const start = bigintToSafeNumber(offset, 'portable write offset')
-        if (offset + BigInt(data.byteLength) > this.#singleFileSize) {
+        if (offset + BigInt(data.byteLength) > request.exactSize) {
           throw new RangeError('Portable write exceeds declared file size')
         }
         buffer.set(data, start)
       },
       checkpoint: () => Promise.resolve('skipped' as const),
-      commit: async () => { this.#singleFileCommitted = true },
+      commit: async () => { artifact.committed = buffer },
       pause: () => Promise.resolve(),
-      abort: async () => {
-        this.#singleFileBuffer = undefined
-        this.#singleFileCommitted = false
-      },
+      abort: async () => { artifact.committed = undefined },
     })
   }
 

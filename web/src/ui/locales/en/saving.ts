@@ -12,6 +12,7 @@ export const saving = {
   resumableDownload: 'Resumable download',
   saveFolder: 'Save to folder',
   downloadZip: 'Download as ZIP',
+  apkZip: 'Some browsers send APKs to an app store. Extract the ZIP to get the original APK.',
   quickZip: 'Quick ZIP download',
   keepsFolders: 'Keeps folders',
   directWrite: 'Direct write',

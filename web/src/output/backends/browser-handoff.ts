@@ -4,6 +4,26 @@ export const ORIGINAL_FILE_MEDIA_TYPE = 'application/octet-stream'
 export const ZIP_ARCHIVE_MEDIA_TYPE = 'application/zip'
 export const OBJECT_URL_LEASE_MILLISECONDS = 60_000
 
+const ANDROID_PACKAGE_EXTENSION = '.apk'
+const MI_BROWSER = /\bMi(?:ui)?Browser\//i
+
+export interface BrowserHandoffProfile {
+  /** Only a ranking hint. A browser can suppress its identity or change its download handler. */
+  readonly preferredArchiveExtensions?: readonly string[]
+}
+
+export function browserHandoffProfile(userAgent = ''): BrowserHandoffProfile {
+  // Mi Browser can delegate APKs to a separate app that cannot fetch a page's blob URL.
+  return MI_BROWSER.test(userAgent)
+    ? { preferredArchiveExtensions: Object.freeze([ANDROID_PACKAGE_EXTENSION]) }
+    : {}
+}
+
+export function singleFilePackaging(name: string, profile: BrowserHandoffProfile): 'original' | 'offer-zip' | 'prefer-zip' {
+  if (!name.toLowerCase().endsWith(ANDROID_PACKAGE_EXTENSION)) return 'original'
+  return profile.preferredArchiveExtensions?.includes(ANDROID_PACKAGE_EXTENSION) ? 'prefer-zip' : 'offer-zip'
+}
+
 export interface BrowserDownloadWindow {
   readonly URL?: Pick<typeof URL, 'createObjectURL' | 'revokeObjectURL'>
   readonly document?: Pick<Document, 'createElement' | 'body'>

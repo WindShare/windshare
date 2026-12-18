@@ -48,6 +48,7 @@ export function presentSavingActions(input: SavingRequest, language: Language = 
   let reason = 'eligible-route'
   if (primary.outcome === 'original-file') reason = 'original-file-default'
   if (primary.outcome === 'folder') reason = 'hierarchy-preserving-default'
+  if (isSingleFileZip(offers.primary)) reason = 'browser-compatible-archive'
 
   const hasAlternatives = totalChoiceCount > 1
 
@@ -117,16 +118,22 @@ function savingChoice(
 ): SavingChoice {
   const kind = outcome(choice)
   const copy = routeCopy(choice, kind, language)
+  // The generic selection label would hide the extra extraction step on a single-file download.
+  const archive = isSingleFileZip(choice) ? receiverCopy[language].saving : undefined
   return Object.freeze({
     choice,
-    label: actionLabel ?? choiceLabel(choice, language),
+    label: archive?.downloadZip ?? actionLabel ?? choiceLabel(choice, language),
     outcome: kind,
-    summary: copy.summary,
-    detail: copy.detail,
+    summary: archive?.apkZip ?? copy.summary,
+    detail: archive?.apkZip ?? copy.detail,
     badges: Object.freeze(copy.badges),
     notes: Object.freeze(copy.notes),
     disabledReason,
   })
+}
+
+function isSingleFileZip(choice: ArtifactChoice): boolean {
+  return choice.artifactKind === 'zip-archive' && choice.artifact.singleFileId !== undefined
 }
 
 function choiceLabel(choice: ArtifactChoice, language: Language): string {

@@ -418,6 +418,10 @@ class OPFSSessionHandle implements OutputSessionHandle {
   async #settleCompletedZip(result: SettledTransferJobResult): Promise<ReceiveTaskRecord> {
     let size: bigint
     try {
+      const fileId = this.#record.artifact.singleFileId
+      if (fileId !== undefined && this.#zip!.completedFile(fileId) === undefined) {
+        throw new Error(MISSING_COMMITTED_FILE_MESSAGE)
+      }
       size = await this.#zip!.finalize()
     } catch (error) {
       await this.#closeIO()

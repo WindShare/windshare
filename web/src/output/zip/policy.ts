@@ -391,6 +391,24 @@ export function requiresZip64End(layout: Omit<ZipEndLayout, 'zip64EndRequired'>)
     layout.centralDirectoryOffset >= ZIP_UINT32_SENTINEL
 }
 
+export function zipArchiveBytes(layout: Omit<ZipEndLayout, 'zip64EndRequired'>): bigint {
+  return checkedZipAdd(
+    layout.centralDirectoryOffset,
+    layout.centralDirectoryBytes,
+    ZIP_CLASSIC_END_BYTES,
+    requiresZip64End(layout) ? ZIP64_END_BYTES : 0n,
+  )
+}
+
+export function singleFileZipBytes(name: string, exactSize: bigint): bigint {
+  const entry = planZipEntry(normalizeZipEntry({ kind: 'file', path: [name], exactSize }), 0n)
+  return zipArchiveBytes({
+    entryCount: 1n,
+    centralDirectoryOffset: entry.entryStreamBytes,
+    centralDirectoryBytes: entry.centralRecordBytes,
+  })
+}
+
 export function checkedZipAdd(...values: readonly bigint[]): bigint {
   let total = 0n
   for (const value of values) {

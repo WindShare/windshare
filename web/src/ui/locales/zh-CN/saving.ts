@@ -14,6 +14,7 @@ export const saving: typeof English = {
   resumableDownload: '可续传下载',
   saveFolder: '保存到文件夹',
   downloadZip: '下载为 ZIP',
+  apkZip: '部分浏览器会将 APK 交给应用商店。下载 ZIP 后解压即可获得原 APK。',
   quickZip: '快速下载 ZIP',
   keepsFolders: '保留目录结构',
   directWrite: '直接写入',

@@ -200,6 +200,7 @@ function handoffCompletedFile(
     emitOutputTrace(input.trace, 'publication', {
       backend: 'origin_private',
       task_id: input.record.taskId,
+      artifact_kind: input.record.artifact.kind,
       transition: 'committed',
       ...(sourceOmittedEntries === undefined ? {} : { source_omitted_entries: String(sourceOmittedEntries) }),
     })
