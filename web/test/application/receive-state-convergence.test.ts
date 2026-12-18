@@ -999,7 +999,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
     await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready' && s.retained.tasks.length === 1)
 
     // Reconnecting is transient and must stay admitted for new downloads.
-    await coordinator.observeConnection({ kind: 'reconnecting', activity: { kind: 'connecting' } })
+    coordinator.setForegroundConnection({ kind: 'reconnecting', activity: { kind: 'connecting' } })
     expect(coordinator.startBlockedReason()).toBeNull()
 
     for (const [connection, expectedReason] of [
@@ -1007,7 +1007,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
       [{ kind: 'unavailable', reason: 'protocol-failed' }, 'connectionUnavailable'],
       [{ kind: 'unavailable', reason: 'access-denied' }, 'relayAccessDenied'],
     ] as const) {
-      await coordinator.observeConnection(connection)
+      coordinator.setForegroundConnection(connection)
       expect(coordinator.startBlockedReason()).toBe(expectedReason)
       expect(coordinator.localStartBlockedReason()).toBeNull()
       expect(coordinator.startDownload('fsa:file')).toBe(false)
@@ -1025,10 +1025,10 @@ describe('receive capability cache, pre-activation errors, and stale record clea
 
     // If the share ends while the FSA directory picker is open, settling the picker fails cleanly
     // without reserving entries on disk or writing a failed IndexedDB task.
-    await coordinator.observeConnection(null)
+    coordinator.setForegroundConnection(null)
     expect(coordinator.startDownload('fsa:file')).toBe(true)
     expect(picker).toHaveBeenCalledTimes(1)
-    await coordinator.observeConnection({ kind: 'ended', reason: 'sender-stopped' })
+    coordinator.setForegroundConnection({ kind: 'ended', reason: 'sender-stopped' })
 
     const pickedDir = new FakeDirectoryHandle('Downloads', [])
     pickerGate.resolve(pickedDir as unknown as FileSystemDirectoryHandle)

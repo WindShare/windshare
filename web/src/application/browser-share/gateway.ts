@@ -91,6 +91,13 @@ export class BrowseNavigationError extends Error {
   }
 }
 
+export type StoppedShare = { readonly evidence: ShareStopEvidence } & (
+  | { readonly descriptor: Pick<ShareDescriptor, 'shareInstanceId' | 'syntheticRootId'>; readonly scope: RecoveryScope | undefined }
+  | { readonly descriptor?: never; readonly scope: RecoveryScope }
+)
+
+type ShareStopListener = (stop: StoppedShare) => void
+
 export class JoinedBrowserShare {
   readonly descriptor: ShareDescriptor
   readonly publicShareId: string
@@ -121,6 +128,7 @@ export class JoinedBrowserShare {
     readonly publicShareId: string
     readonly senderKeyHash: Uint8Array
     readonly recoveryScope?: RecoveryScope
+    readonly onStopped?: ShareStopListener
   }) {
     this.descriptor = options.descriptor
     this.publicShareId = options.publicShareId
@@ -132,6 +140,15 @@ export class JoinedBrowserShare {
     ].join('.')
     this.#supervisor = options.supervisor
     this.#catalog = options.catalog
+
+    // The supervisor replays stops that raced setup and drops this listener on close.
+    // A parked share still owns its checkpoints even while another link is opening.
+    const { onStopped, descriptor, recoveryScope: scope } = options
+    if (onStopped) this.subscribeConnection(connection => {
+      if (connection.kind === 'ended' && connection.reason !== 'share-replaced') {
+        onStopped({ descriptor, scope, evidence: connection.reason })
+      }
+    })
   }
 
   subscribeConnection(listener: (snapshot: import('../../receiver/connection-state').ReceiverConnectionSnapshot) => void): () => void {
@@ -309,7 +326,7 @@ export interface BrowserJoinProgress {
 
 interface BrowserJoinOptions extends Omit<InitialJoinOptions, 'onState'> {
   readonly onState?: (progress: BrowserJoinProgress) => void
-  readonly onStopped?: (evidence: ShareStopEvidence, scope: RecoveryScope) => void
+  readonly onStopped?: ShareStopListener
 }
 
 export interface BrowserReceiverGatewayOptions {
@@ -441,6 +458,7 @@ export class BrowserReceiverGateway {
       return new JoinedBrowserShare({
         descriptor,
         ...(recoveryScope === undefined ? {} : { recoveryScope }),
+        ...(onStopped === undefined ? {} : { onStopped }),
         supervisor,
         catalog,
         publicShareId,
@@ -476,13 +494,13 @@ export class BrowserReceiverGateway {
 
 async function reportInitialStop(
   error: unknown, pendingScope: Promise<RecoveryScope | undefined>,
-  onStopped: BrowserJoinOptions['onStopped'], signal?: AbortSignal,
+  onStopped: ShareStopListener | undefined, signal?: AbortSignal,
 ): Promise<void> {
   const evidence = confirmedShareEnd(error)
   if (!onStopped || evidence === null || evidence === 'share-replaced') return
   const scope = await pendingScope
   if (!scope || signal?.aborted) return
-  try { onStopped(evidence, scope) } catch { /* Local cleanup cannot replace the join failure. */ }
+  try { onStopped({ evidence, scope }) } catch { /* Local cleanup cannot replace the join failure. */ }
 }
 
 function freezeBrowsePage(directory: BrowseDirectory, page: CatalogPage): BrowsePage {

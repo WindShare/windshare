@@ -15,7 +15,7 @@ import {
   discoveryPathHintsForArtifact,
   policyFromSelectionSpec,
 } from '../../transfer/selection'
-import type { JoinedBrowserShare } from '../browser-share/gateway'
+import type { JoinedBrowserShare, StoppedShare } from '../browser-share/gateway'
 import type { TerminalConnectionBlock } from './contracts'
 import type { ExecutionState, RetainedLocalCommand, WorkspaceTask } from './execution-state'
 import type { ReceiveStorage, ReceiveStoreAccess } from './receive-storage'
@@ -23,7 +23,7 @@ import { executeRetainedTaskAction, reopenRetainedTask, retainedSnapshot, retain
 import type { RetainedTaskInventory } from './retained-inventory'
 import type { SessionRunInput } from './session-runner'
 import { ReceiveBlockedError } from './single-file'
-import { retireStoppedShare, type StoppedShare } from './stopped-share'
+import { retireStoppedShare } from './stopped-share'
 
 export interface RetainedActionCallbacks {
   readonly onActivated?: () => void

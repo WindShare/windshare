@@ -105,7 +105,7 @@ export class ReceiverController {
         // Admission changes can notify synchronously, including on rollback to an ended share.
         const next = Object.freeze({ ...this.#snapshot, ...session })
         this.#snapshot = next
-        void this.#receive.observeConnection(session.connection)
+        this.#receive.setForegroundConnection(session.connection)
         if (this.#snapshot === next) this.#publish(next)
       },
       onCatalogScanProgress: (joined, progress) => this.#browse.catalogScanProgress(joined, progress),

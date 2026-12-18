@@ -48,9 +48,10 @@ describe('capability-bound checkpoint recovery', () => {
     const failure = await gateway.join(page + '#' + key.encoded, page, undefined, { onStopped }).catch((error: unknown) => error)
     expect(confirmedShareEnd(failure)).toBe('all-relays-stopped')
     expect(dial).toHaveBeenCalledTimes(2)
-    expect(onStopped).toHaveBeenCalledExactlyOnceWith('all-relays-stopped', await deriveRecoveryScope({
-      ...key, relays: ['https://b.example', 'https://a.example'], nodeAliases: [],
-    }))
+    expect(onStopped).toHaveBeenCalledExactlyOnceWith({
+      evidence: 'all-relays-stopped',
+      scope: await deriveRecoveryScope({ ...key, relays: ['https://b.example', 'https://a.example'], nodeAliases: [] }),
+    })
     dial.mockRejectedValueOnce(new relay.RelayReceiverError('denied', {
       relayError: { code: RELAY_ERROR.accessDenied, retryAfterMilliseconds: 0 },
     }))

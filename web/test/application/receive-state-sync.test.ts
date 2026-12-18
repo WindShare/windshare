@@ -286,7 +286,10 @@ describe('receive state sync invariants', () => {
 
     coordinator.performRetainedAction(retained, 'continue')
     await promptStarted.promise
-    const settlement = coordinator.observeConnection({ kind: 'ended', reason })
+    coordinator.setForegroundConnection({ kind: 'ended', reason })
+    const settlement = reason === 'sender-stopped'
+      ? coordinator.observeStoppedShare({ evidence: reason, descriptor: joined.descriptor, scope: joined.recoveryScope })
+      : undefined
     promptGate.resolve('granted')
     await settlement
 

@@ -5,16 +5,9 @@ import { diagnosticBackendName, emitOutputTrace, interruptionFields } from '../.
 import { taskLockName } from '../../output/store/tab-lock'
 import type { ReceiveTaskRecord } from '../../output/store/types'
 import { classifyNativeError } from '../../transfer/fault'
-import { checkpointDecision, type RecoveryScope, type ShareStopEvidence } from '../../transfer/recovery-scope'
-import type { JoinedBrowserShare } from '../browser-share/gateway'
+import { checkpointDecision } from '../../transfer/recovery-scope'
+import type { StoppedShare } from '../browser-share/gateway'
 import type { RetainedTaskEnvironment } from './retained'
-
-type ShareIdentity = Pick<JoinedBrowserShare['descriptor'], 'shareInstanceId' | 'syntheticRootId'>
-
-export type StoppedShare = { readonly evidence: ShareStopEvidence } & (
-  | { readonly descriptor: ShareIdentity; readonly scope: RecoveryScope | undefined }
-  | { readonly descriptor?: never; readonly scope: RecoveryScope }
-)
 
 function belongsToShare(task: ReceiveTaskRecord, stop: StoppedShare): boolean {
   if (task.shareInstance !== task.selection.shareInstance) return false

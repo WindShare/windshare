@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { JoinedBrowserShare } from '../../src/application/browser-share/gateway'
+import { JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import { ReceiveCoordinator } from '../../src/application/receive/coordinator'
 import { reopenRetainedTask } from '../../src/application/receive/retained'
+import type { CatalogClient } from '../../src/catalog/client'
 import { byteRange } from '../../src/content/geometry'
 import type { OutputSessionHandle } from '../../src/output/backends/contract'
 import { exportPartialOPFSZip, openNewOPFSSession, OPFS_TASKS_DIRECTORY } from '../../src/output/backends/opfs'
@@ -9,7 +10,9 @@ import type { OutputTraceEvent } from '../../src/output/diagnostics'
 import { ReceiveStore } from '../../src/output/store/database'
 import * as progressiveZip from '../../src/output/zip/progressive-zip'
 import { ReceiverConnectionState } from '../../src/receiver/connection-state'
+import { AllRelaysStoppedError, StaleShareInstanceError } from '../../src/receiver/recovery-failure'
 import { RelayRecovery } from '../../src/receiver/relay-selection/recovery'
+import type { ReceiverReconnectSupervisor } from '../../src/receiver/supervisor'
 import { SenderStoppedError } from '../../src/session/runtime-types'
 import type { RecoveryScope } from '../../src/transfer/recovery-scope'
 import { initialReceiveState } from '../../src/transfer/state'
@@ -19,8 +22,8 @@ import { MemoryReceiveStore, openFolderFixture } from '../output/fsa-fixture'
 import { createMemoryOPFSEnv, createMockDownloadWindow } from '../output/opfs-fixture'
 import { makeJobResult, waitForSnapshot } from './receive-coordinator-fixture'
 
-const stopped = { kind: 'ended', reason: 'sender-stopped' } as const
-const relaysStopped = { kind: 'ended', reason: 'all-relays-stopped' } as const
+const stopped = new SenderStoppedError()
+const relaysStopped = new AllRelaysStoppedError([])
 const a: RecoveryScope = { share: 'local', candidates: ['a'] }
 const ab: RecoveryScope = { share: 'local', candidates: ['a', 'b'] }
 const bytes = Uint8Array.of(1, 2, 3, 4)
@@ -31,13 +34,37 @@ function fixture(memory = new MemoryReceiveStore(), current = ab) {
   vi.spyOn(ReceiveStore, 'open').mockResolvedValue(store)
   const { root, env } = createMemoryOPFSEnv()
   const { windowPort } = createMockDownloadWindow()
-  const joined = { descriptor: { shareInstanceId: 'share', syntheticRootId: 'root' }, recoveryScope: current } as JoinedBrowserShare
+  const currentJoinedShare = vi.fn<() => JoinedBrowserShare | undefined>()
   const events: OutputTraceEvent[] = []
   const coordinator = new ReceiveCoordinator({
     outputTrace: { current: event => { events.push(event) } },
     windowPort: { ...windowPort, indexedDB: { open: vi.fn() } as unknown as IDBFactory },
-    opfsEnv: env, currentJoinedShare: () => joined,
+    opfsEnv: env, currentJoinedShare,
   })
+  const connection = new ReceiverConnectionState()
+  let settlement: Promise<void> | undefined
+  const joined = new JoinedBrowserShare({
+    descriptor: { shareInstanceId: 'share', syntheticRootId: 'root' } as JoinedBrowserShare['descriptor'],
+    recoveryScope: current, publicShareId: 'public', senderKeyHash: new Uint8Array(16),
+    supervisor: { connection, close: async () => connection.close() } as ReceiverReconnectSupervisor,
+    catalog: { close: vi.fn() } as unknown as CatalogClient,
+    onStopped: stop => { settlement = coordinator.observeStoppedShare(stop) },
+  })
+  const fail = (error: unknown): Promise<void> | undefined => {
+    settlement = undefined
+    connection.failed(error)
+    return settlement
+  }
+  const observe = () => {
+    currentJoinedShare.mockReturnValue(joined)
+    return joined.subscribeConnection(state => coordinator.setForegroundConnection(state))
+  }
+  const detach = observe()
+  const park = () => {
+    detach()
+    currentJoinedShare.mockReturnValue(undefined)
+    coordinator.suspendForNewShare()
+  }
   const open = (taskId: string, zip = false, shareInstance = 'share', original: RecoveryScope | null = ab) => openNewOPFSSession({
     task: {
       taskId, lifecycle: initialReceiveState(taskId), selectionKey: taskId,
@@ -50,7 +77,7 @@ function fixture(memory = new MemoryReceiveStore(), current = ab) {
   })
   const object = (id: string) => root.dirs.get(OPFS_TASKS_DIRECTORY)?.files.get(id + '.part')
   const cleanup = () => events.filter(event => event.eventName === 'cleanup').map(event => event.payload)
-  return { coordinator, store, env, windowPort, open, object, joined, cleanup }
+  return { coordinator, store, env, windowPort, open, object, joined, cleanup, fail, observe, park, currentJoinedShare }
 }
 
 async function write(session: OutputSessionHandle, name: string, complete = false) {
@@ -86,17 +113,14 @@ describe('confirmed share stop and retained output', () => {
   afterEach(() => vi.restoreAllMocks())
 
   it('scopes an authenticated stop to the joined share even before inventory loads', async () => {
-    const { coordinator, store, open, object } = fixture()
+    const { coordinator, store, open, object, fail } = fixture()
     await pause(await open('own'))
     await pause(await open('foreign', false, 'other'))
     const scans = vi.spyOn(store, 'listTasksByShare')
-    const connection = new ReceiverConnectionState()
-    let cleanup: Promise<void> | undefined
-    connection.subscribe(snapshot => { cleanup = coordinator.observeConnection(snapshot) })
-    connection.failed(new SenderStoppedError())
+    const cleanup = fail(stopped)
     expect(coordinator.startBlockedReason()).toBe('shareEnded')
     await cleanup
-    await coordinator.observeConnection(stopped)
+    await fail(stopped)
     expect(scans).toHaveBeenCalledExactlyOnceWith('share')
     expect(object('own')).toBeUndefined()
     expect(await store.listTaskFiles('own')).toEqual([])
@@ -108,35 +132,83 @@ describe('confirmed share stop and retained output', () => {
     await coordinator.dispose()
   })
 
+  it.each([
+    { evidence: 'sender', error: stopped, keepWider: false },
+    { evidence: 'relay', error: relaysStopped, keepWider: true },
+  ])('settles a parked session on $evidence confirmation even when its replacement succeeds', async ({ error, keepWider }) => {
+    const f = fixture(undefined, a)
+    await pause(await f.open('own', false, 'share', a))
+    await pause(await f.open('wider'))
+    await pause(await f.open('other', false, 'replacement'))
+    const scans = vi.spyOn(f.store, 'listTasksByShare')
+
+    f.park()
+    const settlement = f.fail(error)
+    f.currentJoinedShare.mockReturnValue({
+      descriptor: { shareInstanceId: 'replacement', syntheticRootId: 'root' },
+    } as JoinedBrowserShare)
+    await f.joined.close()
+    await settlement
+
+    expect(scans).toHaveBeenCalledExactlyOnceWith('share')
+    expect(f.object('own')).toBeUndefined()
+    expect(!!f.object('wider')).toBe(keepWider)
+    expect(f.object('other')?.bytes).toEqual(bytes)
+    expect(f.coordinator.startBlockedReason()).toBeNull()
+    await f.coordinator.dispose()
+  })
+
+  it('restores admission from a parked session without replaying checkpoint cleanup', async () => {
+    const f = fixture()
+    await pause(await f.open('own'))
+    const scans = vi.spyOn(f.store, 'listTasksByShare')
+    f.park()
+    await f.fail(stopped)
+    expect(f.object('own')).toBeUndefined()
+    expect(f.coordinator.startBlockedReason()).toBe('connectFirst')
+
+    f.observe()
+    expect(f.coordinator.startBlockedReason()).toBe('shareEnded')
+    await f.coordinator.loadRetained()
+    expect(scans).toHaveBeenCalledExactlyOnceWith('share')
+    await f.coordinator.dispose()
+  })
+
+  it('keeps progress when closing a parked session without a confirmed stop', async () => {
+    const f = fixture()
+    await pause(await f.open('own'))
+    f.park()
+    await f.joined.close()
+    await f.fail(stopped)
+    expect(f.object('own')?.bytes).toEqual(bytes)
+    expect(f.cleanup()).toEqual([])
+    await f.coordinator.dispose()
+  })
+
   it('keeps progress through denials, partial stops and identity conflicts until a complete stop round', async () => {
-    const { coordinator, store, open, object } = fixture()
+    const { coordinator, store, open, object, fail } = fixture()
     await pause(await open('waiting'))
     const scans = vi.spyOn(store, 'listTasksByShare')
-    const connection = new ReceiverConnectionState()
-    let cleanup: Promise<void> | undefined
-    connection.subscribe(snapshot => { cleanup = coordinator.observeConnection(snapshot) })
     const failure = new RelayReceiverError('stopped', { relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 } })
-    connection.failed(new AggregateError([failure, new Error('timeout')]))
-    await cleanup
-    await coordinator.observeConnection({ kind: 'unavailable', reason: 'access-denied' })
-    await coordinator.observeConnection({ kind: 'ended', reason: 'share-replaced' })
+    await fail(new AggregateError([failure, new Error('timeout')]))
+    await fail(new RelayReceiverError('denied', { relayError: { code: RELAY_ERROR.accessDenied, retryAfterMilliseconds: 0 } }))
+    await fail(new StaleShareInstanceError('authenticated share changed'))
     expect(scans).not.toHaveBeenCalled()
     expect(object('waiting')?.bytes).toEqual(bytes)
     const all = await new RelayRecovery(['a', 'b']).race(new AbortController().signal,
       async () => { throw failure }, async () => undefined).catch((error: unknown) => error)
-    connection.failed(all)
-    await cleanup
+    await fail(all)
     expect(object('waiting')).toBeUndefined()
     await coordinator.dispose()
   })
 
   it('retires only covered tasks and accepts stronger sender evidence on the same joined share', async () => {
-    const { coordinator, store, open, object, cleanup } = fixture(undefined, a)
+    const { coordinator, store, open, object, cleanup, fail } = fixture(undefined, a)
     await pause(await open('both', false, 'share', ab))
     await pause(await open('one', false, 'share', a))
     await pause(await open('legacy', false, 'share', null))
     await pause(await open('conflict', false, 'share', { ...a, share: 'other' }))
-    await coordinator.observeConnection(relaysStopped)
+    await fail(relaysStopped)
     expect(coordinator.startBlockedReason()).toBe('shareEnded')
     expect(object('one')).toBeUndefined()
     const decision = (taskId: string) => cleanup().findLast(event =>
@@ -154,7 +226,7 @@ describe('confirmed share stop and retained output', () => {
       expect(object(id)?.bytes).toEqual(bytes)
       expect((await store.getTask(id))?.lifecycle.kind).toBe('paused')
     }
-    await coordinator.observeConnection(stopped)
+    await fail(stopped)
     expect(object('both')).toBeUndefined()
     expect(decision('both')).toMatchObject({ evidence: 'sender-stopped', relay_coverage: 'not_applicable' })
     expect(object('legacy')).toBeUndefined()
@@ -163,11 +235,11 @@ describe('confirmed share stop and retained output', () => {
   })
 
   it('checks persisted scope under the task lock after a writer in another tab finishes pausing', async () => {
-    const { coordinator, open, object, store, env, windowPort, joined } = fixture(undefined, a)
+    const { coordinator, open, object, store, env, windowPort, joined, fail } = fixture(undefined, a)
     await pause(await open('wider', false, 'share', ab))
     const { session } = await reopenRetainedTask({ store, opfsEnv: env, windowPort }, 'wider', () => joined)
     expect(session.record?.recoveryScope).toEqual(ab)
-    const cleanup = coordinator.observeConnection(relaysStopped)
+    const cleanup = fail(relaysStopped)
     await session.settle(paused)
     await session.close()
     await cleanup
@@ -185,7 +257,7 @@ describe('confirmed share stop and retained output', () => {
     await pause(await open('current'))
     await coordinator.loadRetained()
     const scan = vi.spyOn(store, 'listTaskFiles')
-    await coordinator.observeStoppedLink('all-relays-stopped', earlier)
+    await coordinator.observeStoppedShare({ evidence: 'all-relays-stopped', scope: earlier })
     expect(scan).toHaveBeenCalledExactlyOnceWith('covered')
     expect(object('covered')).toBeUndefined()
     expect(coordinator.getSnapshot().retained.tasks.find(task => task.taskId === 'covered')?.lifecycle.kind).toBe('failed')
@@ -195,12 +267,12 @@ describe('confirmed share stop and retained output', () => {
   })
 
   it('waits for a pausing writer without blocking siblings and rechecks a completed file after acquiring its lock', async () => {
-    const { coordinator, store, open, object } = fixture()
+    const { coordinator, store, open, object, fail } = fixture()
     const pausing = await open('pausing')
     const saving = await open('saving')
     await pause(await open('idle'))
     await coordinator.loadRetained()
-    const cleanup = coordinator.observeConnection(stopped)
+    const cleanup = fail(stopped)
     await waitForSnapshot(coordinator, s => s.retained.tasks.some(t => t.taskId === 'idle' && t.lifecycle.kind === 'failed'))
     expect(object('idle')).toBeUndefined()
     expect((await store.getTask('pausing'))?.lifecycle.kind).toBe('downloading')
@@ -215,13 +287,13 @@ describe('confirmed share stop and retained output', () => {
   })
 
   it('retires abandoned ZIP checkpoints but leaves completed members exportable offline', async () => {
-    const { coordinator, store, open, object, env, windowPort } = fixture()
+    const { coordinator, store, open, object, env, windowPort, fail } = fixture()
     const session = await open('zip', true)
     await write(session, 'done', true)
     await write(session, 'unfinished')
     await session.close()
     const before = object('zip')!.bytes.length
-    await coordinator.observeConnection(stopped)
+    await fail(stopped)
     const record = (await store.getTask('zip'))!
     expect(record.lifecycle).toMatchObject({ kind: 'partial', savedFiles: 1n, reason: 'share-stopped' })
     expect(object('zip')!.bytes.length).toBeLessThan(before)
@@ -247,7 +319,7 @@ describe('confirmed share stop and retained output', () => {
     await session.close()
     expect(object(taskId)!.bytes.length).toBeGreaterThan(keep)
 
-    await coordinator.observeStoppedLink('all-relays-stopped', ab)
+    await coordinator.observeStoppedShare({ evidence: 'all-relays-stopped', scope: ab })
     expect(object(taskId)!.bytes).toHaveLength(keep)
     expect((await store.getTask(taskId))?.target).toMatchObject({ allocatedLength: BigInt(keep) })
     expect((await store.listTaskFiles(taskId)).map(file => file.fileId)).toEqual(['done'])
@@ -267,7 +339,7 @@ describe('confirmed share stop and retained output', () => {
     const { session } = await reopenRetainedTask({ ...f, opfsEnv: f.env }, 'zip', () => f.joined)
     await session.settle(paused)
     await session.close()
-    await f.coordinator.observeStoppedLink('all-relays-stopped', ab)
+    await f.coordinator.observeStoppedShare({ evidence: 'all-relays-stopped', scope: ab })
     expect(f.object('zip')!.bytes).toBe(before)
     expect((await f.store.listTaskFiles('zip')).map(file => file.fileId)).toEqual(['done'])
     expect(f.cleanup()).toContainEqual(expect.objectContaining({ task_id: 'zip', reason: 'preserve_zip_export' }))
@@ -295,16 +367,16 @@ describe('confirmed share stop and retained output', () => {
     expect(handoff).not.toHaveBeenCalled()
     handoff.mockImplementationOnce(() => { throw new Error('handoff failed') })
     await expect(exportPartialOPFSZip('zip', f)).rejects.toThrow('handoff failed')
-    await f.coordinator.observeConnection(stopped)
+    await f.fail(stopped)
     expect(f.object('zip')!.bytes.length).toBeLessThan(before)
     await f.coordinator.dispose()
   })
 
   it('leaves the bytes intact if the terminal decision cannot be persisted', async () => {
-    const { coordinator, store, open, object } = fixture()
+    const { coordinator, store, open, object, fail } = fixture()
     await pause(await open('unsettled'))
     vi.spyOn(store, 'putTaskAndDeleteFiles').mockRejectedValueOnce(new Error('transaction aborted'))
-    await coordinator.observeConnection(stopped)
+    await fail(stopped)
     expect((await store.getTask('unsettled'))?.lifecycle.kind).toBe('paused')
     expect(object('unsettled')?.bytes).toEqual(bytes)
     expect(await store.listTaskFiles('unsettled')).toHaveLength(1)
@@ -313,7 +385,7 @@ describe('confirmed share stop and retained output', () => {
 
   it('removes only verified unfinished folder entries and keeps completed and externally modified files', async () => {
     const { memory, session, root, open } = await openFolderFixture(ab)
-    const { coordinator, store } = fixture(memory, a)
+    const { coordinator, store, fail } = fixture(memory, a)
     for (const name of ['done', 'changed', 'unfinished']) {
       const file = await open(name)
       await file.writeAt(0n, bytes)
@@ -326,10 +398,10 @@ describe('confirmed share stop and retained output', () => {
     await session.close()
     const replacement = Uint8Array.of(4, 3, 2, 1)
     ;(await root.getFileHandle('changed')).overwriteExternally(replacement)
-    await coordinator.observeConnection(relaysStopped)
+    await fail(relaysStopped)
     expect((await store.getTask('task'))?.recoveryScope).toEqual(ab)
     expect((await root.getFileHandle('unfinished')).bytes).toEqual(bytes)
-    await coordinator.observeConnection(stopped)
+    await fail(stopped)
     expect(root.children.has('unfinished')).toBe(false)
     expect((await root.getFileHandle('done')).bytes).toHaveLength(8)
     expect((await root.getFileHandle('changed')).bytes).toEqual(replacement)
@@ -339,7 +411,7 @@ describe('confirmed share stop and retained output', () => {
 
   it('leaves explicit cleanup available when directory permission would require a prompt', async () => {
     const { memory, parent, session, open, root } = await openFolderFixture()
-    const { coordinator, store, cleanup } = fixture(memory)
+    const { coordinator, store, cleanup, fail } = fixture(memory)
     const file = await open('file')
     await file.writeAt(0n, bytes)
     await file.pause([byteRange(0n, 4n)])
@@ -347,7 +419,7 @@ describe('confirmed share stop and retained output', () => {
     await session.close()
     vi.spyOn(parent, 'queryPermission').mockResolvedValue('prompt')
     const prompt = vi.spyOn(parent, 'requestPermission')
-    await coordinator.observeConnection(stopped)
+    await fail(stopped)
     expect(prompt).not.toHaveBeenCalled()
     expect(cleanup()).toContainEqual(expect.objectContaining({ task_id: 'task', transition: 'permission_denied' }))
     expect((await root.getFileHandle('file')).bytes).toEqual(bytes)

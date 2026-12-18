@@ -28,7 +28,6 @@ import {
 } from '../../output/names/restore-plan'
 import type { ReceiverConnectionSnapshot } from '../../receiver/connection-state'
 import type { SelectionShape } from '../../transfer/discovery'
-import type { RecoveryScope, ShareStopEvidence } from '../../transfer/recovery-scope'
 import { classifyNativeError, isAbortError } from '../../transfer/fault'
 import {
   artifactRootPath,
@@ -41,7 +40,7 @@ import {
   type SelectionSpec,
 } from '../../transfer/selection'
 import { initialReceiveState } from '../../transfer/state'
-import type { BrowseDirectory, JoinedBrowserShare } from '../browser-share/gateway'
+import type { BrowseDirectory, JoinedBrowserShare, StoppedShare } from '../browser-share/gateway'
 import {
   ALLOWED_ADMISSION,
   admitReplacementDownload,
@@ -120,7 +119,6 @@ export class ReceiveCoordinator {
   #selectionSpec: SelectionSpec | null = null
   #selectionPolicy: FrozenSelectionPolicy | null = null
   #connectionBlock: TerminalConnectionBlock | null = null
-  #lastStop: { descriptor: JoinedBrowserShare['descriptor']; evidence: ShareStopEvidence } | undefined
   #snapshot: ReceiveRuntimeSnapshot
   #disposed = false
 
@@ -210,22 +208,15 @@ export class ReceiveCoordinator {
     return !this.#execution.isTransferActive && this.#workspace.canRetain
   }
 
-  observeConnection(connection: ReceiverConnectionSnapshot | null): Promise<void> | undefined {
+  setForegroundConnection(connection: ReceiverConnectionSnapshot | null): void {
     const block = connection === null ? null : terminalConnectionBlock(connection)
-    const evidence = connection?.kind === 'ended' && connection.reason !== 'share-replaced' ? connection.reason : undefined
-    const joined = this.#options.currentJoinedShare()
-    const stop = evidence && joined ? { evidence, descriptor: joined.descriptor, scope: joined.recoveryScope } : undefined
-    if (this.#disposed || (this.#connectionBlock === block && this.#lastStop?.descriptor === stop?.descriptor &&
-      this.#lastStop?.evidence === stop?.evidence)) return undefined
+    if (this.#disposed || this.#connectionBlock === block) return
     this.#connectionBlock = block
-    this.#lastStop = stop
     this.#publish()
-    return stop && this.#retainedActions.retireShare(stop)
   }
 
-  // A failed navigation may restore a different joined share. Never use its identity or block it.
-  observeStoppedLink(evidence: ShareStopEvidence, scope: RecoveryScope): Promise<void> | undefined {
-    if (!this.#disposed) return this.#retainedActions.retireShare({ evidence, scope })
+  observeStoppedShare(stop: StoppedShare): Promise<void> | undefined {
+    if (!this.#disposed) return this.#retainedActions.retireShare(stop)
   }
 
   warmCapabilities(): void {
@@ -475,7 +466,6 @@ export class ReceiveCoordinator {
 
   suspendForNewShare(): void {
     this.#connectionBlock = null
-    this.#lastStop = undefined
     this.#offerAbort?.abort()
     this.#offers = null
     this.#lastShape = null

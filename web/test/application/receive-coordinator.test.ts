@@ -834,7 +834,7 @@ describe('single-file fresh download, errors, and local blob handoff', () => {
 
     // Explicit retained continue still honors shareEnded admission checks.
     const pausedTask = coordinator.getSnapshot().retained.tasks.find(t => t.taskId === 'paused-task')!
-    await coordinator.observeConnection({ kind: 'ended', reason: 'sender-stopped' })
+    coordinator.setForegroundConnection({ kind: 'ended', reason: 'sender-stopped' })
     expect(coordinator.retainedActionAdmission(pausedTask, 'continue')).toEqual({
       allowed: false,
       reason: 'shareEnded',

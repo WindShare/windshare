@@ -121,7 +121,7 @@ export class ShareJoinCoordinator {
     }
     this.#options.browse.clearCatalog()
     this.#options.draftScope.reset()
-    void this.#options.receive.observeConnection(null)
+    this.#options.receive.setForegroundConnection(null)
     this.#options.publish(idleReceiverSnapshot(this.#options.snapshot(), 'cancelled'))
   }
 
@@ -142,7 +142,7 @@ export class ShareJoinCoordinator {
     }
     this.#options.browse.clearCatalog()
     this.#options.draftScope.reset()
-    void this.#options.receive.observeConnection(null)
+    this.#options.receive.setForegroundConnection(null)
     this.#options.recordIntent('dismiss-join-failure')
     this.#options.publish(idleReceiverSnapshot(snapshot, 'enter-another'))
   }
@@ -203,9 +203,7 @@ export class ShareJoinCoordinator {
       const joined = await lease.handoff(ownedInput =>
         this.#options.gateway.join(ownedInput, pageUrl, navigation.signal, {
           control: recovery,
-          onStopped: (evidence, scope) => {
-            if (this.#joinReplacementIsCurrent(navigation)) void this.#options.receive.observeStoppedLink(evidence, scope)
-          },
+          onStopped: stop => { void this.#options.receive.observeStoppedShare(stop) },
           onState: ({ join, publicShareId }) => {
             if (this.#joinRecovery !== recovery || !this.#joinReplacementIsCurrent(navigation)) return
             this.#options.publish({ ...this.#options.snapshot(), joinSessionId, publicShareId, connection: { kind: 'idle', join } })
@@ -321,7 +319,7 @@ export class ShareJoinCoordinator {
     // A failed replacement must not block downloads on the previously joined share.
     if (this.#options.currentJoinedShare() === undefined && failure.kind === 'relayAccessDenied') {
       connection = { kind: 'unavailable', reason: 'access-denied' }
-      void this.#options.receive.observeConnection(connection)
+      this.#options.receive.setForegroundConnection(connection)
     } else if (this.#options.currentJoinedShare() === undefined && connection.kind === 'idle' && connection.join !== undefined) {
       connection = { kind: 'idle' }
     }
