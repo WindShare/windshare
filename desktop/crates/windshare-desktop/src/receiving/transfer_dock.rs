@@ -385,7 +385,6 @@ impl Desktop {
         actions = Self::append_dock_pause_and_recovery(actions, transfer, cx);
         if transfer.can_discard {
             let discard_id = op_id.clone();
-            let confirm = transfer.has_reusable_progress();
             let button = if should_promote_retry_cleanup(transfer) {
                 Button::new("dock-discard", locale.text(Text::RetryCleanup))
                     .icon(Icon::Refresh)
@@ -400,7 +399,7 @@ impl Desktop {
                     .tooltip(locale.text(tip))
             };
             actions = actions.child(button.on_press(cx.listener(move |this, (), window, cx| {
-                this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
+                this.confirm_discard_native_receive(&discard_id, window, cx);
             })));
         }
         actions = Self::append_dock_transfers_link(actions, extra_count, true, compact, cx);

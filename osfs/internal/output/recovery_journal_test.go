@@ -59,7 +59,7 @@ func blockChangedSource(t *testing.T, d *displacedDownload) {
 	}
 }
 
-func assertSavedRecoveryItem(t *testing.T, d *displacedDownload, want RecoveryItemState, bytes uint64) {
+func assertSavedRecoveryItem(t *testing.T, d *displacedDownload, want RecoveryItemState, bytes uint64) RecoverySummary {
 	t.Helper()
 	if _, err := d.session.PauseTree(t.Context()); err != nil {
 		t.Fatal(err)
@@ -76,6 +76,24 @@ func assertSavedRecoveryItem(t *testing.T, d *displacedDownload, want RecoveryIt
 	if len(items) != 1 || items[0].State() != want || summary.StagedBytes() != bytes {
 		t.Fatalf("saved items = %+v, bytes = %d, want state %v and %d bytes", items, summary.StagedBytes(), want, bytes)
 	}
+	return summary
+}
+
+func TestRecoverySeparatesUnverifiedProgressPerFile(t *testing.T) {
+	state := newJournalState()
+	state.guards["pending"] = stageGuard{Path: "pending", PartName: "old"}
+	state.partials["pending"] = partialEntry{
+		PartName: "old", ExactSize: 10, Ranges: []content.Range{{Offset: 1, End: 4}},
+	}
+	state.publishing["collision"] = publishingEntry{ExactSize: 5, BlockedReason: transfer.ItemBlockPublicationAmbiguous}
+	state.publishing["ready"] = publishingEntry{ExactSize: 7}
+	state.delivered["done"] = deliveredEntry{Path: "done", ExactSize: 11}
+
+	var summary RecoverySummary
+	if !summary.projectJournal(state) || summary.StagedBytes() != 7 || summary.UnverifiedBytes() != 8 ||
+		summary.PartialFiles() != 3 || summary.PartialTotalBytes() != 22 || summary.PublishedBytes() != 11 {
+		t.Fatalf("mixed progress = %+v", summary)
+	}
 }
 
 func TestMissingStageDoesNotOfferOldProgress(t *testing.T) {
@@ -88,13 +106,70 @@ func TestMissingStageDoesNotOfferOldProgress(t *testing.T) {
 			if _, err := d.begin(t, 0).Pause(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			assertSavedRecoveryItem(t, d, RecoveryItemIncomplete, 0)
+			summary := assertSavedRecoveryItem(t, d, RecoveryItemIncomplete, 0)
+			if summary.UnverifiedBytes() == 0 || summary.PartialTotalBytes() != recoveryFileSize {
+				t.Fatalf("missing retry evidence: %+v", summary)
+			}
 			d.reopen(t, recoveryFileSize)
 			d.begin(t, 0)
 		})
 	}
 }
 
+func TestMissingPublishingStageRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lookup    bool
+		collision bool
+	}{
+		{name: "collision at admission", collision: true},
+		{name: "collision during lookup", lookup: true, collision: true},
+		{name: "both names absent during lookup", lookup: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			d := prepareRecoveryCheckpoint(t, "publishing")
+			if err := os.Remove(d.part); err != nil {
+				t.Fatal(err)
+			}
+			want := RecoveryItemIncomplete
+			if tc.collision {
+				want = RecoveryItemBlocked
+				if err := os.WriteFile(d.final, []byte("foreign"), privateFileMode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.lookup {
+				_, found, err := d.session.LookupDelivery(ctx, d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String())
+				if err != nil || found {
+					t.Fatalf("unexpected receipt: found=%t err=%v", found, err)
+				}
+			} else {
+				start, err := d.session.BeginFile(ctx, d.file)
+				settlement, ok := start.ImmediateSettlement()
+				if err != nil || !ok || settlement.Kind() != transfer.FileCollision {
+					t.Fatalf("expected collision, got %v, %v", settlement.Kind(), err)
+				}
+			}
+			summary := assertSavedRecoveryItem(t, d, want, 0)
+			if summary.State() != RecoveryOperationIncomplete || summary.UnverifiedBytes() != recoveryFileSize ||
+				summary.PartialTotalBytes() != recoveryFileSize || summary.PartialFiles() != 1 {
+				t.Fatalf("pending publication: %+v", summary)
+			}
+			if tc.collision {
+				if reason := summary.Items()[0].BlockReason(); reason != RecoveryItemBlockPublicationUnknown {
+					t.Fatalf("unexpected collision reason %v", reason)
+				}
+				requireScratchContents(t, d.final, "foreign")
+				if err := os.Remove(d.final); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.reopen(t, recoveryFileSize)
+			d.begin(t, 0)
+		})
+	}
+}
 func TestRecoveryJournalRetriesRejectedRevisionUpdates(t *testing.T) {
 	for _, tc := range []struct {
 		kind  string

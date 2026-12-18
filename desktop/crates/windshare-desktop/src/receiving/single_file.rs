@@ -618,7 +618,6 @@ impl Desktop {
             );
         }
         if transfer.can_discard {
-            let confirm = transfer.has_reusable_progress();
             let tip = discard_action_tooltip(transfer);
             let (icon_kind, style) = if should_promote_retry_cleanup(transfer) {
                 (Icon::Refresh, ButtonStyle::Secondary)
@@ -630,7 +629,7 @@ impl Desktop {
                     .icon(icon_kind)
                     .style(style)
                     .on_press(cx.listener(move |this, (), window, cx| {
-                        this.confirm_discard_native_receive(&op_id, confirm, window, cx);
+                        this.confirm_discard_native_receive(&op_id, window, cx);
                     })),
             );
         } else if transfer.can_dismiss {

@@ -30,6 +30,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         published_bytes: 0,
         completed_bytes: 500,
         restart_reusable_bytes: 500,
+        unverified_bytes: 0,
         bytes_per_second: 0,
         discovery_complete: true,
         counters_exact: true,
@@ -102,13 +103,13 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     paused_dir.completed_bytes = 50_000;
     paused_dir.restart_reusable_bytes = 0;
     paused_dir.can_discard = true;
-    assert!(paused_dir.has_reusable_progress());
+    assert!(paused_dir.should_confirm_discard());
 
     // Cross-restart retained transfer waiting to reopen the original link is still resumable.
     let mut reopen_needed = paused_dir.clone();
     reopen_needed.retained = true;
     reopen_needed.continuation = ReceiveContinuation::ReopenNeeded;
-    assert!(reopen_needed.has_reusable_progress());
+    assert!(reopen_needed.should_confirm_discard());
 
     // Non-cleanup needs_attention transfer keeps confirmation so users can inspect before discarding,
     // while still disabling resume/redownload recovery actions.
@@ -116,7 +117,7 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     attention.state = ReceiveTransferState::Failed;
     attention.attention = "destination-ownership-unknown".into();
     assert!(!attention.is_cleanup_pending());
-    assert!(attention.has_reusable_progress());
+    assert!(attention.should_confirm_discard());
     assert_eq!(attention.recovery_intent(), ReceiveRecoveryIntent::None);
 
     // Mid-cleanup transfers have already started retirement: allow one-click Retry cleanup without
@@ -125,7 +126,7 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     cleanup_pending.state = ReceiveTransferState::Failed;
     cleanup_pending.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
     assert!(cleanup_pending.is_cleanup_pending());
-    assert!(!cleanup_pending.has_reusable_progress());
+    assert!(!cleanup_pending.should_confirm_discard());
     assert_eq!(
         cleanup_pending.recovery_intent(),
         ReceiveRecoveryIntent::None
@@ -139,7 +140,7 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     source_changed.continuation = ReceiveContinuation::SourceChanged;
     source_changed.can_resume = false;
     source_changed.can_redownload = false;
-    assert!(!source_changed.has_reusable_progress());
+    assert!(!source_changed.should_confirm_discard());
 
     // ShareStopped holds no reusable progress even when historical bytes were recorded.
     let mut share_stopped = paused_dir;
@@ -147,7 +148,7 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     share_stopped.continuation = ReceiveContinuation::ShareStopped;
     share_stopped.can_resume = false;
     share_stopped.can_redownload = false;
-    assert!(!share_stopped.has_reusable_progress());
+    assert!(!share_stopped.should_confirm_discard());
 }
 
 #[test]
@@ -160,7 +161,7 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
     mem_inspected.can_discard = true;
     mem_inspected.restart_reusable_bytes = 0;
     mem_inspected.completed_bytes = 40_000_000_000;
-    assert!(mem_inspected.should_confirm_redownload());
+    assert!(mem_inspected.should_confirm_discard());
 
     // Mixed source drift with reusable progress confirms before wiping progress on secondary Redownload.
     let mut mixed_drift = sample_transfer(ReceiveTransferState::Partial, None);
@@ -172,7 +173,7 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
         mixed_drift.recovery_intent(),
         ReceiveRecoveryIntent::RetryOrRedownload
     );
-    assert!(mixed_drift.should_confirm_redownload());
+    assert!(mixed_drift.should_confirm_discard());
 
     // Mixed checkpoint conflict: one conflicted file alongside sibling files with
     // reusable staged .part data must confirm before discarding the entire task,
@@ -196,7 +197,7 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
             ReceiveRecoveryIntent::RedownloadOrRetry
         );
         assert!(
-            mixed_staged.should_confirm_redownload(),
+            mixed_staged.should_confirm_discard(),
             "mixed checkpoint conflict {code} with reusable staged data must confirm"
         );
     }
@@ -222,7 +223,7 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
             ReceiveRecoveryIntent::RedownloadOrRetry
         );
         assert!(
-            mixed_manifest.should_confirm_redownload(),
+            mixed_manifest.should_confirm_discard(),
             "mixed item conflict {kind} with delivery manifest must confirm"
         );
     }
@@ -245,7 +246,7 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
         conflicted.restart_reusable_bytes = 0;
         conflicted.published_files = 0;
         assert!(
-            !conflicted.should_confirm_redownload(),
+            !conflicted.should_confirm_discard(),
             "pure checkpoint conflict {code} with zero reusable data should remain one-click"
         );
     }
@@ -256,11 +257,18 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
     zero_progress.restart_reusable_bytes = 0;
     zero_progress.published_files = 0;
     zero_progress.can_discard = true;
-    assert!(!zero_progress.should_confirm_redownload());
+    assert!(!zero_progress.should_confirm_discard());
+
+    // Guarded checkpoints can become reusable again before the next retry.
+    let mut pending = zero_progress;
+    pending.unverified_bytes = 500;
+    assert!(pending.should_confirm_discard());
+    pending.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert!(!pending.should_confirm_discard());
 
     let mut no_checkpoint = sample_transfer(ReceiveTransferState::Failed, None);
     no_checkpoint.can_discard = false;
-    assert!(!no_checkpoint.should_confirm_redownload());
+    assert!(!no_checkpoint.should_confirm_discard());
 }
 
 #[test]

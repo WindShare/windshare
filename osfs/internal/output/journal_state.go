@@ -144,6 +144,10 @@ type stageGuard struct {
 	Reason         transfer.ItemBlockReason
 }
 
+func (g stageGuard) protects(id catalog.FileID, partName string) bool {
+	return g.FileID == id && g.PartName == partName
+}
+
 func (g stageGuard) record() journalRecord {
 	return journalRecord{Kind: "guard", FileID: hex.EncodeToString(g.FileID.Bytes()),
 		Path: g.Path, PartName: g.PartName, BlockedReason: uint16(g.Reason)}
@@ -163,6 +167,12 @@ type publishingEntry struct {
 	BlockedReason       transfer.ItemBlockReason
 	Fingerprint         [stageFingerprintBytes]byte
 	PublicationIdentity nativeObjectID
+}
+
+// Only a source conflict rules out inferring delivery. A mismatched destination
+// can be replaced by the original publication before the next retry.
+func (p publishingEntry) canReconcileDelivery() bool {
+	return p.BlockedReason == 0 || p.BlockedReason == transfer.ItemBlockPublicationAmbiguous
 }
 
 type deliveredEntry struct {
@@ -383,8 +393,9 @@ func (s *journalState) applyPublishing(rec journalRecord) error {
 	if err != nil {
 		return err
 	}
+	reason := transfer.ItemBlockReason(rec.BlockedReason)
 	if rec.Path == "" || rec.PartName == "" || rec.CheckpointGen == 0 || rec.StageIdentity != "" || len(rec.Ranges) != 0 ||
-		(rec.BlockedReason != 0 && transfer.ItemBlockReason(rec.BlockedReason) != transfer.ItemBlockRevisionConflict) ||
+		(reason != 0 && reason != transfer.ItemBlockRevisionConflict && reason != transfer.ItemBlockPublicationAmbiguous) ||
 		(rec.PublicationIdentity != "" && !rec.PublicationIdentity.Valid()) {
 		return fmt.Errorf("%w: invalid publishing record", errJournalCorrupt)
 	}
@@ -399,7 +410,7 @@ func (s *journalState) applyPublishing(rec journalRecord) error {
 		ExactSize:           rec.ExactSize,
 		PartName:            rec.PartName,
 		CheckpointGen:       rec.CheckpointGen,
-		BlockedReason:       transfer.ItemBlockReason(rec.BlockedReason),
+		BlockedReason:       reason,
 		Fingerprint:         fp,
 		PublicationIdentity: rec.PublicationIdentity,
 	}

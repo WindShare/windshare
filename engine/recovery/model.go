@@ -122,6 +122,8 @@ type RetainedMetadata struct {
 	PartialFiles      uint64
 	StagedBytes       uint64
 	PartialTotalBytes uint64
+	// Discard can destroy these checkpoints even though retry must verify them first.
+	UnverifiedBytes uint64
 }
 
 func (m *RetainedMetadata) Clone() *RetainedMetadata {

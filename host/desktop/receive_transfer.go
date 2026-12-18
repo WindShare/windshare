@@ -55,6 +55,7 @@ type receiveTransferRecord struct {
 	publishedBytes           uint64
 	completedBytes           uint64
 	restartReusableBytes     uint64
+	unverifiedBytes          uint64
 	bytesPerSecond           uint64
 	discoveryComplete        bool
 	countersExact            bool
@@ -288,6 +289,12 @@ func (tr *receiveTransferRecord) disableContinuation(continuation ReceiveContinu
 	tr.restartReusableBytes = 0
 }
 
+func (tr *receiveTransferRecord) clearRetainedProgress() {
+	tr.hasRetainedCheckpoint = false
+	tr.restartReusableBytes = 0
+	tr.unverifiedBytes = 0
+}
+
 func (tr *receiveTransferRecord) markCompleted(runtimeCleanupErr *Failure) {
 	tr.state = ReceiveTransferCompleted
 	tr.continuation = ReceiveContinuationReady
@@ -301,8 +308,7 @@ func (tr *receiveTransferRecord) markCompleted(runtimeCleanupErr *Failure) {
 	tr.retryableAfterInspection = false
 	tr.needsInspection = false
 	tr.attention = ""
-	tr.hasRetainedCheckpoint = false
-	tr.restartReusableBytes = 0
+	tr.clearRetainedProgress()
 }
 
 func (a *Application) refreshLinkExhaustedContinuationLocked(tr *receiveTransferRecord) {
@@ -348,8 +354,7 @@ func (a *Application) settleRedownloadDiscardLocked(
 			a.logDiscardSettledWithError(tr.id, oldOpID, report.Status, discardErr)
 		}
 		tr.receiveOpID = receivecontract.OperationID{}
-		tr.hasRetainedCheckpoint = false
-		tr.restartReusableBytes = 0
+		tr.clearRetainedProgress()
 		a.removeRetainedByOpIDLocked(oldOpID)
 		// Invalidate any pre-discard in-flight retained scan before releasing
 		// tr.receiveOpID ownership so oldOpID cannot resurrect as a ghost row.
@@ -390,8 +395,7 @@ func restoredRedownloadFailureState(tr *receiveTransferRecord, prevState Receive
 
 func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 	tr.receiveOpID = receivecontract.OperationID{}
-	tr.hasRetainedCheckpoint = false
-	tr.restartReusableBytes = 0
+	tr.clearRetainedProgress()
 	tr.completedBytes = 0
 	tr.publishedFiles = 0
 	tr.publishedBytes = 0
@@ -552,6 +556,9 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 		a.backfillTransferShareInstanceLocked(tr, shareInstance, "task_snapshot")
 	}
 	if !snap.Operation.IsZero() {
+		if tr.receiveOpID != snap.Operation {
+			tr.unverifiedBytes = 0
+		}
 		tr.receiveOpID = snap.Operation
 		a.evictSupersededReceiveOpLocked(tr)
 	}

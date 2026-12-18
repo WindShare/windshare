@@ -18,14 +18,6 @@ enum RedownloadAfterConfirm {
     InlinePreview,
 }
 
-#[derive(Clone, Copy)]
-struct RedownloadConfirmContext {
-    restart_reusable_bytes: u64,
-    completed_bytes: u64,
-    published_files: u64,
-    has_checkpoint_conflict: bool,
-}
-
 impl Desktop {
     pub(super) fn download_explorer_selection(
         &mut self,
@@ -252,26 +244,36 @@ impl Desktop {
         }
     }
 
-    fn redownload_confirm_context(
+    // A retained scan can finish between rendering a row and clicking it.
+    // Both destructive actions must consult the same current host snapshot.
+    fn should_confirm_discard(
         &self,
         operation_id: &str,
+        event: &'static str,
         cx: &Context<Self>,
-    ) -> Option<RedownloadConfirmContext> {
+    ) -> bool {
         let Runtime::Native(session) = &self.runtime else {
-            return None;
+            return false;
         };
-        session
-            .model(cx)
+        let model = session.model(cx);
+        let Some(transfer) = model
             .receives
             .iter()
             .find(|transfer| transfer.operation_id == operation_id)
-            .filter(|transfer| transfer.should_confirm_redownload())
-            .map(|transfer| RedownloadConfirmContext {
-                restart_reusable_bytes: transfer.restart_reusable_bytes,
-                completed_bytes: transfer.completed_bytes,
-                published_files: transfer.published_files,
-                has_checkpoint_conflict: transfer.has_checkpoint_conflict(),
-            })
+            .filter(|transfer| transfer.should_confirm_discard())
+        else {
+            return false;
+        };
+        tracing::info!(
+            event,
+            operation_id = %operation_id,
+            restart_reusable_bytes = transfer.restart_reusable_bytes,
+            unverified_bytes = transfer.unverified_bytes,
+            completed_bytes = transfer.completed_bytes,
+            published_files = transfer.published_files,
+            has_checkpoint_conflict = transfer.has_checkpoint_conflict(),
+        );
+        true
     }
 
     fn execute_redownload_native_receive(
@@ -303,18 +305,14 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(confirm) = self.redownload_confirm_context(operation_id, cx) else {
+        if !self.should_confirm_discard(
+            operation_id,
+            "desktop.receive_redownload_confirm_prompted",
+            cx,
+        ) {
             self.execute_redownload_native_receive(operation_id, after, window, cx);
             return;
-        };
-        tracing::info!(
-            event = "desktop.receive_redownload_confirm_prompted",
-            operation_id = %operation_id,
-            restart_reusable_bytes = confirm.restart_reusable_bytes,
-            completed_bytes = confirm.completed_bytes,
-            published_files = confirm.published_files,
-            has_checkpoint_conflict = confirm.has_checkpoint_conflict,
-        );
+        }
         let op_id = operation_id.to_owned();
         Self::confirm_receive_warning(
             Text::RedownloadConfirmTitle,
@@ -331,11 +329,14 @@ impl Desktop {
     pub fn confirm_discard_native_receive(
         &mut self,
         operation_id: &str,
-        has_reusable_progress: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !has_reusable_progress {
+        if !self.should_confirm_discard(
+            operation_id,
+            "desktop.receive_discard_confirm_prompted",
+            cx,
+        ) {
             self.discard_native_receive(operation_id, cx);
             return;
         }

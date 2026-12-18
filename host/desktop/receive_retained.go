@@ -33,6 +33,7 @@ type retainedReceiveRecord struct {
 	publishedBytes    uint64
 	partialFiles      uint64
 	stagedBytes       uint64
+	unverifiedBytes   uint64
 	partialTotalBytes uint64
 	cleanupErr        *Failure
 }
@@ -43,20 +44,6 @@ func retainedViewID(id receivecontract.OperationID) string {
 
 func (r *retainedReceiveRecord) viewID() string {
 	return retainedViewID(r.opID)
-}
-
-func (r *retainedReceiveRecord) savedBytes() uint64 {
-	if r.stagedBytes > ^uint64(0)-r.publishedBytes {
-		return ^uint64(0)
-	}
-	return r.publishedBytes + r.stagedBytes
-}
-
-func (r *retainedReceiveRecord) knownTotalBytes() uint64 {
-	if r.partialTotalBytes > ^uint64(0)-r.publishedBytes {
-		return ^uint64(0)
-	}
-	return r.publishedBytes + r.partialTotalBytes
 }
 
 func (r *retainedReceiveRecord) destinationPath() string {
@@ -154,7 +141,7 @@ func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Sna
 		next = append(next, rec)
 	}
 	a.retainedOps = next
-	a.syncOwnedReceiveAttentionLocked()
+	a.syncOwnedReceiveRecoveryLocked()
 	a.retireStoppedRetainedOpsLocked()
 }
 
@@ -180,6 +167,7 @@ func retainedRecordFromOperation(root string, op recovery.Operation) *retainedRe
 		rec.publishedBytes = op.Retained.PublishedBytes
 		rec.partialFiles = op.Retained.PartialFiles
 		rec.stagedBytes = op.Retained.StagedBytes
+		rec.unverifiedBytes = op.Retained.UnverifiedBytes
 		rec.partialTotalBytes = op.Retained.PartialTotalBytes
 	}
 	return rec
@@ -321,9 +309,8 @@ func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransfer
 		selectionCopy = &copied
 		selectionRules = copied
 	}
-	saved := ret.savedBytes()
 	knownTotal := ret.knownTotalBytes()
-	return &receiveTransferRecord{
+	tr := &receiveTransferRecord{
 		id:                    ret.viewID(),
 		shareInstance:         ret.shareInstance,
 		selection:             selectionCopy,
@@ -334,13 +321,11 @@ func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransfer
 		destination:           ret.destinationPath(),
 		receiveOpID:           ret.opID,
 		hasRetainedCheckpoint: true,
-		publishedFiles:        ret.publishedFiles,
-		publishedBytes:        ret.publishedBytes,
-		completedBytes:        saved,
-		restartReusableBytes:  saved,
 		discoveredBytes:       knownTotal,
 		discoveryComplete:     ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
 	}
+	tr.applyRetainedProgress(ret)
+	return tr
 }
 
 func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecord) *receiveTransferRecord {
@@ -401,7 +386,7 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 			if err != nil {
 				a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
 			}
-			tr.hasRetainedCheckpoint = false
+			tr.clearRetainedProgress()
 			tr.attention = ""
 			if tr.hasOutputCleanupError() {
 				tr.clearCleanupError()
@@ -667,10 +652,9 @@ func (a *Application) markReceiveAttentionLocked(
 	}
 }
 
-// syncOwnedReceiveAttentionLocked mirrors authoritative on-disk cleanup and
-// attention states onto idle in-memory transfers owning the same receiveOpID so
-// in-session and post-restart projections never diverge.
-func (a *Application) syncOwnedReceiveAttentionLocked() {
+// A settled attempt may have received no data while an older checkpoint
+// still needs protection. Only an idle inventory can see that evidence.
+func (a *Application) syncOwnedReceiveRecoveryLocked() {
 	if len(a.retainedOps) == 0 || len(a.receives) == 0 {
 		return
 	}
@@ -692,11 +676,19 @@ func (a *Application) syncOwnedReceiveAttentionLocked() {
 			a.markReceiveAttentionLocked(tr, retainedAttentionCode(ret.state, ret.attention), ret.blockedItems)
 			continue
 		}
+		if ret.running {
+			continue
+		}
+		// A retry in another process may have restored or invalidated a
+		// checkpoint. Replace the affected counters together, never mid-transfer.
+		if tr.hasRetainedCheckpoint && (tr.unverifiedBytes > 0 || ret.unverifiedBytes > 0) {
+			tr.applyRetainedProgress(ret)
+		}
 		// Pure in-memory inspection (e.g. Authority.Close failed while releasing
 		// handles) clears once an idle disk scan confirms task.lock is free and
 		// the on-disk checkpoint journal is healthy, preserving resumability.
 		if tr.needsInspection && tr.attention == "" && tr.retryableAfterInspection &&
-			!tr.continuation.cannotContinueOnLink() && !ret.running &&
+			!tr.continuation.cannotContinueOnLink() &&
 			(ret.state == recovery.OperationResumable || ret.state == recovery.OperationIncomplete) {
 			a.clearVerifiedReceiveInspectionLocked(tr, ret)
 		}

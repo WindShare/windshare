@@ -1039,7 +1039,7 @@ fn receive_recovery_intent_and_reveal_eligibility() {
 
     assert_eq!(r[6].recovery_intent(), ReceiveRecoveryIntent::None);
     assert_eq!(r[6].continuation, ReceiveContinuation::SourceChanged);
-    assert!(!r[6].has_reusable_progress());
+    assert!(!r[6].should_confirm_discard());
     assert!(r[6].has_details());
     assert!(r[6].can_reveal_output());
 

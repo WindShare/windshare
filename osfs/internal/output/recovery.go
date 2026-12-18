@@ -88,6 +88,7 @@ type RecoverySummary struct {
 	publishedBytes    uint64
 	partialFiles      uint64
 	stagedBytes       uint64
+	unverifiedBytes   uint64
 	partialTotalBytes uint64
 	stateGeneration   uint64
 	state             RecoveryOperationState
@@ -113,6 +114,7 @@ func (s RecoverySummary) PublishedFiles() uint64                { return s.publi
 func (s RecoverySummary) PublishedBytes() uint64                { return s.publishedBytes }
 func (s RecoverySummary) PartialFiles() uint64                  { return s.partialFiles }
 func (s RecoverySummary) StagedBytes() uint64                   { return s.stagedBytes }
+func (s RecoverySummary) UnverifiedBytes() uint64               { return s.unverifiedBytes }
 func (s RecoverySummary) PartialTotalBytes() uint64             { return s.partialTotalBytes }
 func (s RecoverySummary) StateGeneration() uint64               { return s.stateGeneration }
 func (s RecoverySummary) State() RecoveryOperationState         { return s.state }
@@ -392,24 +394,34 @@ func (s *RecoverySummary) projectJournal(state journalState) bool {
 	for _, guard := range state.guards {
 		add(guard.Path, guard.Reason, false)
 	}
+	// Discard can erase an original that reappears before retry. Keep its
+	// checkpoint separate from bytes advertised as available for resume.
+	guarded := func(path string, id catalog.FileID, name string, saved uint64) bool {
+		guard, ok := state.guards[path]
+		if ok && guard.protects(id, name) {
+			s.unverifiedBytes = saturatingAddUint64(s.unverifiedBytes, saved)
+		}
+		return ok
+	}
 	for path, p := range state.partials {
 		s.partialTotalBytes = saturatingAddUint64(s.partialTotalBytes, p.ExactSize)
-		if _, guarded := state.guards[path]; guarded {
+		saved := rangeTotalBytes(p.Ranges)
+		if guarded(path, p.FileID, p.PartName, saved) {
 			continue
 		}
-		for _, r := range p.Ranges {
-			if r.End > r.Offset {
-				s.stagedBytes = saturatingAddUint64(s.stagedBytes, r.Length())
-			}
-		}
-		add(path, p.BlockedReason, len(p.Ranges) > 0)
+		s.stagedBytes = saturatingAddUint64(s.stagedBytes, saved)
+		add(path, p.BlockedReason, saved > 0)
 	}
 	for path, p := range state.publishing {
 		s.partialTotalBytes = saturatingAddUint64(s.partialTotalBytes, p.ExactSize)
-		if _, guarded := state.guards[path]; guarded {
+		if guarded(path, p.FileID, p.PartName, p.ExactSize) {
 			continue
 		}
-		s.stagedBytes = saturatingAddUint64(s.stagedBytes, p.ExactSize)
+		if p.BlockedReason == transfer.ItemBlockPublicationAmbiguous {
+			s.unverifiedBytes = saturatingAddUint64(s.unverifiedBytes, p.ExactSize)
+		} else {
+			s.stagedBytes = saturatingAddUint64(s.stagedBytes, p.ExactSize)
+		}
 		add(path, p.BlockedReason, true)
 	}
 	s.publishedFiles = uint64(len(state.delivered))

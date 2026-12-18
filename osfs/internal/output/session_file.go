@@ -140,70 +140,85 @@ func (s *Session) tryReconcilePublishingByPath(ctx context.Context, pub publishi
 	if owned {
 		defer parentDir.Close()
 	}
-	reconciled, _, err := s.tryReconcilePublished(ctx, pub, parentDir, physLeaf)
-	return reconciled, err
+	kind, _, err := containerfs.LstatChild(s.op.opDir, pub.PartName)
+	if err != nil {
+		return false, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect staged file", err)
+	}
+	if kind != containerfs.EntryAbsent {
+		return false, nil
+	}
+	result, err := s.reconcileDestination(ctx, pub, parentDir, physLeaf)
+	if err == nil && result == publicationMissing {
+		// Lookup may be the last operation before a pause. Do not wait for
+		// BeginFile to invalidate a checkpoint whose two names are absent.
+		err = s.recordPendingRetry(ctx, stageGuard{FileID: pub.FileID, Path: pub.Path, PartName: pub.PartName})
+	}
+	return result == publicationVerified && err == nil, err
 }
 
-// tryReconcilePublished verifies whether a publishing entry whose staged .part
-// file already moved into the destination matches this task's pre-publish
-// fingerprint. Matching files receive a durable delivery receipt; non-matching
-// destination entries are reported as collisions and never overwritten.
-func (s *Session) tryReconcilePublished(
-	ctx context.Context,
-	pub publishingEntry,
-	parentDir *containerfs.Dir,
-	physLeaf string,
-) (reconciled bool, collided bool, err error) {
-	partKind, _, partErr := containerfs.LstatChild(s.op.opDir, pub.PartName)
-	if partErr != nil {
-		return false, false, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect staged file", partErr)
+type publicationResult uint8
+
+const (
+	publicationMissing publicationResult = iota + 1
+	publicationCollision
+	publicationVerified
+)
+
+// A collision withdraws progress but must keep the original ID and samples:
+// the user may restore the public file before the next delivery lookup.
+func (s *Session) publicationConflict(ctx context.Context, pub publishingEntry, decision string) (publicationResult, error) {
+	if pub.BlockedReason != transfer.ItemBlockPublicationAmbiguous {
+		pub.BlockedReason = transfer.ItemBlockPublicationAmbiguous
+		if err := s.op.journal.recordPublishing(pub, true); err != nil {
+			s.traceCheckpointDecision(pub.FileID, "failed", decision, err)
+			return 0, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "record publication collision", err))
+		}
 	}
-	if partKind != containerfs.EntryAbsent {
-		return false, false, nil
-	}
+	s.traceCheckpointDecision(pub.FileID, "collision", decision, nil)
+	return publicationCollision, nil
+}
+
+func (s *Session) reconcileDestination(ctx context.Context, pub publishingEntry, parentDir *containerfs.Dir, physLeaf string) (publicationResult, error) {
 	kind, size, statErr := containerfs.LstatChild(parentDir, physLeaf)
 	if statErr != nil {
-		return false, false, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect published file", statErr)
+		return 0, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect published file", statErr)
 	}
 	if kind == containerfs.EntryAbsent {
-		return false, false, nil
+		return publicationMissing, nil
 	}
 	if kind != containerfs.EntryRegularFile || size != pub.ExactSize {
-		return false, true, nil
+		return s.publicationConflict(ctx, pub, "publication_mismatch")
 	}
 	if pub.PublicationIdentity == "" {
 		// Volumes without persistent file identities cannot prove in O(1) that
 		// an existing public destination entry is this task's renamed stage.
 		// Report collision rather than adopting an unverified file or rereading.
-		s.traceCheckpointDecision(pub.FileID, "collision", "publication_identity_unavailable", nil)
-		return false, true, nil
+		return s.publicationConflict(ctx, pub, "publication_identity_unavailable")
 	}
 	destFile, openErr := s.openPublishedFile(ctx, pub.FileID, parentDir, physLeaf)
 	if errors.Is(openErr, fs.ErrNotExist) {
-		return false, false, nil
+		return publicationMissing, nil
 	}
 	if errors.Is(openErr, ErrUnsafeNamespace) {
-		return false, true, nil
+		return s.publicationConflict(ctx, pub, "publication_mismatch")
 	}
 	if openErr != nil {
-		return false, false, wrapFileFault(ctx, transferfault.OutputStateIO, "open published file", openErr)
+		return 0, wrapFileFault(ctx, transferfault.OutputStateIO, "open published file", openErr)
 	}
 	defer destFile.Close()
 	actualID, idErr := s.identifyFile(destFile)
 	if idErr != nil {
-		return false, false, wrapFileFault(ctx, transferfault.OutputStateIO, "identify published file", idErr)
+		return 0, wrapFileFault(ctx, transferfault.OutputStateIO, "identify published file", idErr)
 	}
 	if actualID == "" || actualID != pub.PublicationIdentity {
-		s.traceCheckpointDecision(pub.FileID, "collision", "publication_mismatch", nil)
-		return false, true, nil
+		return s.publicationConflict(ctx, pub, "publication_mismatch")
 	}
 	actualFP, fpErr := samplePublicationFingerprint(destFile, pub.ExactSize)
 	if fpErr != nil {
-		return false, false, wrapFileFault(ctx, transferfault.OutputStateIO, "verify published file", fpErr)
+		return 0, wrapFileFault(ctx, transferfault.OutputStateIO, "verify published file", fpErr)
 	}
 	if actualFP != pub.Fingerprint {
-		s.traceCheckpointDecision(pub.FileID, "collision", "publication_mismatch", nil)
-		return false, true, nil
+		return s.publicationConflict(ctx, pub, "publication_mismatch")
 	}
 	if err := s.op.journal.recordDelivered(deliveredEntry{
 		FileID:    pub.FileID,
@@ -211,7 +226,7 @@ func (s *Session) tryReconcilePublished(
 		Revision:  pub.Revision,
 		ExactSize: pub.ExactSize,
 	}, true); err != nil {
-		return false, false, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "reconcile delivery receipt", err))
+		return 0, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "reconcile delivery receipt", err))
 	}
 	emitTrace(s.authority.diagnostics, traceEvent{
 		component:          "file",
@@ -223,7 +238,7 @@ func (s *Session) tryReconcilePublished(
 		sessionID:          s.sessionID,
 		fileID:             pub.FileID,
 	})
-	return true, false, nil
+	return publicationVerified, nil
 }
 
 // preflightRecoveredStageCollision rejects an already-occupied destination
@@ -312,7 +327,7 @@ func (s *Session) reconcilePublishingFileLocked(
 	if partErr != nil {
 		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect staged file", partErr)
 	}
-	if partKind == containerfs.EntryAbsent && pub.BlockedReason == 0 {
+	if partKind == containerfs.EntryAbsent && pub.canReconcileDelivery() {
 		return s.reconcilePublishedWithoutStageLocked(ctx, file, binding, parent, physLeaf, pub)
 	}
 
@@ -488,18 +503,18 @@ func (s *Session) reconcilePublishedWithoutStageLocked(
 	pub publishingEntry,
 ) (transfer.FileStart, error) {
 	canonicalPath := file.MaterializationRelativePath().String()
-	reconciled, collided, err := s.tryReconcilePublished(ctx, pub, parent.dir, physLeaf)
+	result, err := s.reconcileDestination(ctx, pub, parent.dir, physLeaf)
 	if err != nil {
 		return transfer.FileStart{}, err
 	}
-	if reconciled {
+	if result == publicationVerified {
 		settlement, err := transfer.NewPreviouslyPublishedFileSettlement(binding)
 		if err != nil {
 			return transfer.FileStart{}, err
 		}
 		return transfer.NewFileSettlementStart(settlement)
 	}
-	if collided {
+	if result == publicationCollision {
 		return s.settleCollisionLocked(canonicalPath, file.Target())
 	}
 	// A new entry can appear after the last absence check. Only an exclusive
@@ -603,7 +618,7 @@ func rangeTotalBytes(ranges []content.Range) uint64 {
 	var total uint64
 	for _, r := range ranges {
 		if r.End > r.Offset {
-			total += r.End - r.Offset
+			total = saturatingAddUint64(total, r.Length())
 		}
 	}
 	return total

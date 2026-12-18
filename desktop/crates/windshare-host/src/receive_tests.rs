@@ -55,6 +55,7 @@ fn paused_transfer(operation_id: &str, share_instance: &str, target_path: &str) 
         published_bytes: 0,
         completed_bytes: 0,
         restart_reusable_bytes: 0,
+        unverified_bytes: 0,
         bytes_per_second: 0,
         discovery_complete: true,
         counters_exact: true,

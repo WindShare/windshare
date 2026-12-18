@@ -200,6 +200,7 @@ type ReceiveView struct {
 	PublishedBytes       uint64                   `json:"published_bytes"`
 	CompletedBytes       uint64                   `json:"completed_bytes"`
 	RestartReusableBytes uint64                   `json:"restart_reusable_bytes,omitempty"`
+	UnverifiedBytes      uint64                   `json:"unverified_bytes,omitempty"`
 	BytesPerSecond       uint64                   `json:"bytes_per_second"`
 	DiscoveryComplete    bool                     `json:"discovery_complete"`
 	CountersExact        bool                     `json:"counters_exact"`

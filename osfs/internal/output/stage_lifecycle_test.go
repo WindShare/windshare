@@ -80,7 +80,9 @@ func TestGuardPreservesEvidenceAcrossCompactionAndReopen(t *testing.T) {
 			var summary RecoverySummary
 			resumable := summary.projectJournal(d.session.op.journal.state)
 			items := summary.Items()
-			if resumable || len(items) != 1 || items[0].State() != RecoveryItemBlocked || summary.StagedBytes() != 0 || summary.PartialFiles() != 1 || summary.PartialTotalBytes() != size {
+			if resumable || len(items) != 1 || items[0].State() != RecoveryItemBlocked ||
+				summary.StagedBytes() != 0 || summary.UnverifiedBytes() != want ||
+				summary.PartialFiles() != 1 || summary.PartialTotalBytes() != size {
 				t.Fatalf("guarded progress: %+v, %+v", summary, items)
 			}
 			assertBlocked := func() {

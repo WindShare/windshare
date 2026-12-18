@@ -195,10 +195,8 @@ func (s *Session) beginGuardedRetryLocked(
 	}
 	// An occupied destination can prevent a new writer. The old checkpoint
 	// still lost its backing file and must no longer count as saved bytes.
-	guard.Reason = 0
-	if err := s.op.journal.recordGuard(guard); err != nil {
-		s.traceCheckpointDecision(guard.FileID, "failed", "retry_pending", err)
-		return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record pending retry", err))
+	if err := s.recordPendingRetry(ctx, guard); err != nil {
+		return transfer.FileStart{}, err
 	}
 	if occupied {
 		s.traceCheckpointDecision(guard.FileID, "collision", "missing_stage_collision", nil)
@@ -210,6 +208,15 @@ func (s *Session) beginGuardedRetryLocked(
 	}
 	s.traceCheckpointDecision(guard.FileID, "reconciled", "retry_pending", nil)
 	return s.startEmptyFileLocked(binding, path, parent, physLeaf, transactionStage{StagedFile: stage, ownership: stagePending, guardedName: guardedName})
+}
+
+func (s *Session) recordPendingRetry(ctx context.Context, guard stageGuard) error {
+	guard.Reason = 0
+	if err := s.op.journal.recordGuard(guard); err != nil {
+		s.traceCheckpointDecision(guard.FileID, "failed", "retry_pending", err)
+		return DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "record pending retry", err))
+	}
+	return nil
 }
 
 func (s *Session) startEmptyFileLocked(

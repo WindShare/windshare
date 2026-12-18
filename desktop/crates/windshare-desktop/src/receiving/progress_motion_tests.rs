@@ -30,6 +30,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         published_bytes: 0,
         completed_bytes: 0,
         restart_reusable_bytes: 0,
+        unverified_bytes: 0,
         bytes_per_second: 0,
         discovery_complete: false,
         counters_exact: true,

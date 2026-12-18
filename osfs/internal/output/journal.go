@@ -272,6 +272,10 @@ func (j *taskJournal) lookupGuard(path string) (stageGuard, bool) {
 func (j *taskJournal) recordGuard(g stageGuard) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	// Delivery lookup and file admission can observe the same missing stage.
+	if prev, ok := j.state.guards[g.Path]; ok && prev == g && !j.dirty {
+		return j.writableLocked()
+	}
 	return j.appendLocked(g.record(), true)
 }
 

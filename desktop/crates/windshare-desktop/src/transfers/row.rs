@@ -185,7 +185,6 @@ impl Desktop {
 
         if transfer.can_discard {
             let discard_id = op_id.clone();
-            let confirm = transfer.has_reusable_progress();
             let button = if should_promote_retry_cleanup(transfer) {
                 Button::new(("rx-discard", index), locale.text(Text::RetryCleanup))
                     .icon(Icon::Refresh)
@@ -200,7 +199,7 @@ impl Desktop {
                     .tooltip(locale.text(tip))
             };
             actions = actions.child(button.on_press(cx.listener(move |this, (), window, cx| {
-                this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
+                this.confirm_discard_native_receive(&discard_id, window, cx);
             })));
         }
         if transfer.can_dismiss {

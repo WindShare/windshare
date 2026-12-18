@@ -105,6 +105,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		PublishedBytes:       tr.publishedBytes,
 		CompletedBytes:       tr.completedBytes,
 		RestartReusableBytes: reusableBytes,
+		UnverifiedBytes:      tr.unverifiedBytes,
 		BytesPerSecond:       tr.bytesPerSecond,
 		DiscoveryComplete:    tr.discoveryComplete,
 		CountersExact:        tr.countersExact,
@@ -151,6 +152,31 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	return view
 }
 
+// A checkpoint awaiting verification matters for discard, but contributes
+// only its file size to the known total until the original is recognized.
+func (r *retainedReceiveRecord) savedBytes() uint64 {
+	return r.withPublishedBytes(r.stagedBytes)
+}
+
+func (r *retainedReceiveRecord) knownTotalBytes() uint64 {
+	return r.withPublishedBytes(r.partialTotalBytes)
+}
+
+func (r *retainedReceiveRecord) withPublishedBytes(bytes uint64) uint64 {
+	if bytes > ^uint64(0)-r.publishedBytes {
+		return ^uint64(0)
+	}
+	return r.publishedBytes + bytes
+}
+
+func (tr *receiveTransferRecord) applyRetainedProgress(ret *retainedReceiveRecord) {
+	tr.publishedFiles = ret.publishedFiles
+	tr.publishedBytes = ret.publishedBytes
+	tr.completedBytes = ret.savedBytes()
+	tr.restartReusableBytes = tr.completedBytes
+	tr.unverifiedBytes = ret.unverifiedBytes
+}
+
 func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) ReceiveView {
 	saved := ret.savedBytes()
 	knownTotal := ret.knownTotalBytes()
@@ -166,6 +192,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		PublishedBytes:       ret.publishedBytes,
 		CompletedBytes:       saved,
 		RestartReusableBytes: saved,
+		UnverifiedBytes:      ret.unverifiedBytes,
 		DiscoveredBytes:      knownTotal,
 		DiscoveryComplete:    ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
 		CleanupError:         cloneFailure(ret.cleanupErr),

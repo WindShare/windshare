@@ -123,7 +123,7 @@ func (s *journalState) cleanupClaims() map[string]cleanupClaim {
 	add := func(path, name string, c scratchClaim) {
 		claim := cleanupClaim{scratchClaim: c}
 		if g, guarded := s.guards[path]; guarded {
-			if g.PartName != name || g.FileID != c.fileID {
+			if !g.protects(c.fileID, name) {
 				return
 			}
 			claim.guard = &g

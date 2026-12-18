@@ -17,6 +17,45 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
+func TestUnverifiedCheckpointDoesNotInflateReceiveProgress(t *testing.T) {
+	const root = "downloads"
+	op := recovery.Operation{
+		ID: receivecontract.OperationID{1}, State: recovery.OperationIncomplete,
+		Retained: &recovery.RetainedMetadata{
+			EntryKind: recovery.OperationKindFile, PartialFiles: 1,
+			UnverifiedBytes: 5, PartialTotalBytes: 10,
+		},
+	}
+	app := &Application{}
+	refresh := func() {
+		app.applyRetainedSnapshotLocked(root, recovery.Snapshot{Operations: []recovery.Operation{op}})
+	}
+	check := func(saved, unverified uint64) {
+		t.Helper()
+		views := app.projectReceivesLocked()
+		if len(views) != 1 || !views[0].CanDiscard || views[0].UnverifiedBytes != unverified ||
+			views[0].CompletedBytes != saved || views[0].RestartReusableBytes != saved || views[0].DiscoveredBytes != 10 {
+			t.Fatalf("expected %d saved, %d unverified, got %+v", saved, unverified, views)
+		}
+	}
+	refresh()
+	check(0, 5)
+	tr := newReceiveTransferFromRetained(app.retainedOps[0])
+	tr.state = ReceiveTransferPaused
+	app.receives = map[string]*receiveTransferRecord{tr.id: tr}
+	check(0, 5)
+
+	// CLI retries may restore or invalidate a checkpoint while the desktop is idle.
+	op.State = recovery.OperationResumable
+	op.Retained.StagedBytes, op.Retained.UnverifiedBytes = 5, 0
+	refresh()
+	check(5, 0)
+	op.State = recovery.OperationIncomplete
+	op.Retained.StagedBytes, op.Retained.UnverifiedBytes = 0, 5
+	refresh()
+	check(0, 5)
+}
+
 func TestInMemoryReceiveDiscardCleanupPendingProjectsAttentionAndAllowsRetry(t *testing.T) {
 	fullURL, _, _ := testReceiveLinks(t)
 	destRoot := t.TempDir()

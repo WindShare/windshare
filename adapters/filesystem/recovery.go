@@ -249,7 +249,8 @@ func projectRetainedMetadata(summary osfs.RecoverySummary) *recovery.RetainedMet
 		hasSelection ||
 		summary.PublishedFiles() > 0 ||
 		summary.PartialFiles() > 0 ||
-		summary.StagedBytes() > 0
+		summary.StagedBytes() > 0 ||
+		summary.UnverifiedBytes() > 0
 	if !hasMetadata {
 		return nil
 	}
@@ -261,6 +262,7 @@ func projectRetainedMetadata(summary osfs.RecoverySummary) *recovery.RetainedMet
 		PublishedBytes:    summary.PublishedBytes(),
 		PartialFiles:      summary.PartialFiles(),
 		StagedBytes:       summary.StagedBytes(),
+		UnverifiedBytes:   summary.UnverifiedBytes(),
 		PartialTotalBytes: summary.PartialTotalBytes(),
 	}
 	switch summary.EntryKind() {

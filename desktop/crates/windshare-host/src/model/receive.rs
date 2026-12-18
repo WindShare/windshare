@@ -374,6 +374,9 @@ pub struct ReceiveTransfer {
     pub completed_bytes: u64,
     #[serde(default)]
     pub restart_reusable_bytes: u64,
+    /// Historical checkpoints that retry must verify before crediting progress.
+    #[serde(default)]
+    pub unverified_bytes: u64,
     #[serde(default)]
     pub bytes_per_second: u64,
     #[serde(default)]
@@ -457,33 +460,16 @@ impl ReceiveTransfer {
             || (!self.is_active() && !self.external_running && self.published_files > 0)
     }
 
-    /// True when discarding this transfer would delete progress that could still be resumed
-    /// or needs user inspection before removal.
-    ///
-    /// Covers both staged `.part` bytes and a resumable delivery manifest.
-    /// Transfers that can no longer continue on this link (`ShareStopped`,
-    /// `SourceChanged`) or are already mid-cleanup (`cleanup_pending`) hold no
-    /// reusable progress, and discard never removes already-published files.
-    pub fn has_reusable_progress(&self) -> bool {
+    /// Both Discard and Redownload retire the entire task. An original file
+    /// restored before retry can be deleted even while its progress is hidden.
+    pub fn should_confirm_discard(&self) -> bool {
         self.can_discard
             && !self.is_cleanup_pending()
             && !self.continuation.cannot_continue_on_link()
             && (self.restart_reusable_bytes > 0
                 || self.completed_bytes > 0
-                || self.published_files > 0)
-    }
-
-    /// True when redownloading would discard reusable on-disk progress
-    /// (non-conflicted staged `.part` bytes or a resumable delivery manifest).
-    ///
-    /// Mirrors `has_reusable_progress()` instead of exempting
-    /// `has_checkpoint_conflict()`: host redownload discards the entire
-    /// operation checkpoint, so one conflicted file must not suppress
-    /// confirmation for sibling files that still hold reusable progress. Purely
-    /// conflicted and zero-progress failures already report zero reusable bytes
-    /// and published files, keeping them one-click.
-    pub fn should_confirm_redownload(&self) -> bool {
-        self.has_reusable_progress()
+                || self.published_files > 0
+                || self.unverified_bytes > 0)
     }
 
     /// Pairs any cleanup failure with its effective scope, failing closed as
