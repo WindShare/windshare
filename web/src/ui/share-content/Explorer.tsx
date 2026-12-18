@@ -62,8 +62,9 @@ function entrySize(row: BrowseRow, t: BrowseCopy): string {
   return row.expectedSize === undefined ? t.sizeUnknown : formatBytes(row.expectedSize)
 }
 
-function EntryBody({ row, isDirectory, showPreviewCue, t }: {
+function EntryBody({ row, isDirectory, showPreviewCue, t, archiveSpace }: {
   readonly row: BrowseRow
+  readonly archiveSpace?: string | null
   readonly isDirectory: boolean
   readonly t: BrowseCopy
   readonly showPreviewCue: boolean
@@ -81,6 +82,7 @@ function EntryBody({ row, isDirectory, showPreviewCue, t }: {
       <span className="entry-label">
         <span className="entry-filename">{row.name}</span>
         <span className="entry-mobile-meta">{meta}</span>
+        {archiveSpace != null && <span className="entry-archive-space">{t.apkZipSpace(archiveSpace)}</span>}
       </span>
     </span>
     <span className="entry-metadata">{meta}</span>
@@ -159,7 +161,10 @@ function BrowseExplorerRow({ row, previewable, downloadReadiness, actions, t }: 
   const archive = useMemo(() => showShortcut && row.expectedSize !== undefined
     ? shortcutArchive?.(row.name, row.expectedSize) ?? null
     : null, [showShortcut, shortcutArchive, row.name, row.expectedSize])
-  const itemLabel = archive?.kind === 'apk-zip' ? t.downloadApkZip(archive.name) : t.downloadItem(row.name)
+  const archiveSpace = archive === null ? null : formatBytes(archive.peakDiskBytes)
+  const itemLabel = archive !== null && archiveSpace !== null
+    ? t.downloadApkZip(archive.label.name, archiveSpace)
+    : t.downloadItem(row.name)
   const buttonMeta = fileState === null ? null : fileDownloadButtonMeta(itemLabel, fileState, t)
 
   return <li className={`explorer-row${interactive ? ' explorer-row-interactive' : ''}`}
@@ -172,7 +177,7 @@ function BrowseExplorerRow({ row, previewable, downloadReadiness, actions, t }: 
       </button>
     ) : (
       <div className="entry-trigger entry-trigger-static" title={row.name}>
-        <EntryBody t={t} row={row} isDirectory={false} showPreviewCue={false} />
+        <EntryBody t={t} row={row} isDirectory={false} showPreviewCue={false} archiveSpace={archiveSpace} />
       </div>
     )}
     {fileState === null || buttonMeta === null ? (

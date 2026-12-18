@@ -2,6 +2,7 @@ import type { ReceiveBlockReason, SaveUnavailableReason } from '../../applicatio
 import type { ChooseArtifactIntent } from '../controller/failures'
 import { presentReceiveReason } from '../experience/receive-reason'
 import type { Language } from '../preferences/model'
+import { formatBytes } from '../progress-presentation'
 import { receiverCopy } from '../locales/receiver'
 import type { ArtifactChoice, ArtifactOffers } from '../../output/model/offers'
 import type {
@@ -192,18 +193,21 @@ function routeCopy(
 }
 
 function zipRouteCopy(choice: ArtifactChoice, t: typeof receiverCopy.en.saving, resume: string) {
-  const apk = choice.singleFileArchive?.kind === 'apk-zip'
+  const archive = choice.singleFileArchive
+  const space = archive?.label.kind === 'apk-zip' ? formatBytes(archive.peakDiskBytes) : null
   if (choice.backend === 'opfs') {
+    const apk = space === null ? null : t.workspaceApkZip(space)
     return {
-      summary: apk ? t.workspaceApkZip : t.workspaceZip,
-      detail: apk ? t.apkZipDetail(t.workspaceZipDetail) : t.workspaceZipDetail,
+      summary: apk ?? t.workspaceZip,
+      detail: apk ?? t.workspaceZipDetail,
       badges: [t.saferForLong, resume, t.singleZip],
       notes: [t.clearingData],
     }
   }
+  const summary = space === null ? t.portableZip : t.portableApkZip(space)
   return {
-    summary: apk ? t.portableApkZip : t.portableZip,
-    detail: apk ? t.apkZipDetail(t.portableZip) : t.portableZip,
+    summary,
+    detail: summary,
     badges: [t.quick, t.singleZip, resume],
     notes: [t.tabCancels],
   }

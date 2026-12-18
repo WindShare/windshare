@@ -4,7 +4,7 @@ import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
 import type { NativeSupportProbeResult } from '../native-object/contracts'
 import { probeNativeObjectSupport, type NativeSupportRuntime } from '../native-object/support'
 import type { SelectionShape } from '../../transfer/discovery'
-import type { TransferOutputSession } from '../../transfer/output-port'
+import type { TransferFileRequest, TransferOutputSession } from '../../transfer/output-port'
 import type { ResolvedArtifactSpec, SelectionSpec } from '../../transfer/selection'
 import { transitionReceiveState, type ReceiveLifecycleState, type SafeRenamedSummary } from '../../transfer/state'
 import type { SettledTransferJobResult } from '../../transfer/job'
@@ -175,10 +175,10 @@ function planSingleFileOffers(
 
   const plan = planSingleFileArchive(original.name, shape.exactBytes, caps)
   if (plan === null) return readyOffers(epoch, selectionKey, direct)
-  const artifact = Object.freeze({ ...original, kind: 'zip-archive' as const, name: plan.archive.name })
-  const archives = plan.backends.map(backend => ({
+  const artifact = Object.freeze({ ...original, kind: 'zip-archive' as const, name: plan.name })
+  const archives = plan.routes.map(({ backend, offer }) => ({
     ...makeChoice(`${backend}:zip`, backend, artifact, plan.bytes),
-    singleFileArchive: plan.archive,
+    singleFileArchive: offer,
   }))
   return readyOffers(epoch, selectionKey, plan.recommended ? [...archives, ...direct] : [...direct, ...archives])
 }
@@ -198,7 +198,7 @@ export function shortcutArchiveResolver(policy: FileDownloadPolicy) {
   if (policy.preferredPackaging === undefined) return null
   return (name: string, fileBytes: bigint) => {
     const plan = planSingleFileArchive(name, fileBytes, policy)
-    return plan?.recommended ? plan.archive : null
+    return plan?.recommended ? plan.routes[0]!.offer : null
   }
 }
 
@@ -209,10 +209,14 @@ function planSingleFileArchive(name: string, fileBytes: bigint, policy: FileDown
   const bytes = singleFileZipBytes(name, fileBytes)
   const backends = fileDownloadBackends(policy, bytes)
   if (backends.length === 0) return null
-  // A failed workspace open need not rule out a direct download of the same archive.
-  return Object.freeze({
-    archive, backends: Object.freeze(backends), bytes, recommended: policy.preferredPackaging === archive.kind,
+  // Browser quota only covers the workspace. Export and extraction can share
+  // its physical disk, but charging them against origin quota would hide valid routes.
+  const routes = backends.map(backend => {
+    const retainedBytes = backend === 'opfs' ? bytes : 0n
+    const offer = Object.freeze({ label: archive, peakDiskBytes: retainedBytes + bytes + fileBytes })
+    return { backend, offer }
   })
+  return { name: archive.name, routes, bytes, recommended: policy.preferredPackaging === archive.kind }
 }
 
 function planTreeOffers(
@@ -366,6 +370,24 @@ export function resolveZipEntryPath(
     return relativePath.length > 0 ? relativePath : undefined
   }
   return Object.freeze([archiveRoot, ...relativePath])
+}
+
+export function resolveZipFilePath(
+  artifact: ResolvedArtifactSpec,
+  request: TransferFileRequest,
+): readonly string[] {
+  // Discovery can finish after a single-file offer was accepted. Both writers
+  // must enforce that offer before allocating a slot or emitting a header.
+  if (artifact.singleFileId !== undefined) {
+    const name = artifact.singleFilePath?.at(-1)
+    if (request.fileId !== artifact.singleFileId || request.path.length !== 1 ||
+        (name !== undefined && request.path[0] !== name)) {
+      throw new TypeError('ZIP member does not match the selected file')
+    }
+  }
+  const path = resolveZipEntryPath(artifact, request.path)
+  if (path === undefined) throw new TypeError('ZIP file entry requires a non-empty path')
+  return path
 }
 
 /**

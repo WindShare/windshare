@@ -23,6 +23,7 @@ import {
   PORTABLE_MAX_BYTES,
   mergeSourceOmittedEntries,
   resolveZipEntryPath,
+  resolveZipFilePath,
   type OutputSessionHandle,
   type StartBackendTaskInput,
 } from './contract'
@@ -129,12 +130,12 @@ export function openPortableSession(input: OpenPortableSessionInput): OutputSess
 
 type PortableArtifact =
   | { readonly kind: 'original-file'; committed: Uint8Array<ArrayBuffer> | undefined }
-  | { readonly kind: 'zip-archive'; readonly writer: StreamingZipWriter; pendingFileId: string | undefined }
+  | { readonly kind: 'zip-archive'; readonly writer: StreamingZipWriter; members: 'tree' | 'single-pending' | 'single-committed' }
 
 function finishPortableArtifact(artifact: PortableArtifact, mediaType: string): Blob | undefined {
   if (artifact.kind === 'zip-archive') {
     // Empty trees are valid archives, but packaging a single file must never hide a missing source.
-    return artifact.pendingFileId === undefined ? artifact.writer.finalize() : undefined
+    return artifact.members === 'single-pending' ? undefined : artifact.writer.finalize()
   }
   const bytes = artifact.committed
   artifact.committed = undefined
@@ -167,7 +168,11 @@ class PortableSessionHandle implements OutputSessionHandle {
     this.#store = store
     this.#diagnostics = diagnostics
     this.#artifact = baseRecord.artifact.kind === 'zip-archive'
-      ? { kind: 'zip-archive', writer: new StreamingZipWriter({ maxBytes }), pendingFileId: baseRecord.artifact.singleFileId }
+      ? {
+          kind: 'zip-archive',
+          writer: new StreamingZipWriter({ maxBytes }),
+          members: baseRecord.artifact.singleFileId === undefined ? 'tree' : 'single-pending',
+        }
       : { kind: 'original-file', committed: undefined }
     this.transferOutput = Object.freeze({
       sessionId: baseRecord.taskId,
@@ -177,7 +182,7 @@ class PortableSessionHandle implements OutputSessionHandle {
         resumable: false,
         partialOutput: false,
       }),
-      ...(this.#artifact.kind === 'zip-archive' ? {
+      ...(this.#artifact.kind === 'zip-archive' && this.#artifact.members === 'tree' ? {
         ensureDirectory: (req: TransferDirectoryRequest, signal: AbortSignal) => this.#ensureDir(req, signal),
       } : {}),
       openFile: (request: TransferFileRequest, signal: AbortSignal) => this.#openFile(request, signal),
@@ -296,10 +301,8 @@ class PortableSessionHandle implements OutputSessionHandle {
 
     const artifact = this.#artifact
     if (artifact.kind === 'zip-archive') {
-      const zipPath = resolveZipEntryPath(this.#baseRecord.artifact, request.path)
-      if (zipPath === undefined) {
-        throw new TypeError('ZIP file entry requires a non-empty path')
-      }
+      const zipPath = resolveZipFilePath(this.#baseRecord.artifact, request)
+      if (artifact.members === 'single-committed') throw new TypeError('Single-file ZIP is already committed')
       const zipFile = artifact.writer.beginFile(zipPath, request.exactSize, request.modifiedTimeMilliseconds)
       let expectedOffset = 0n
       const outOfOrder = new Map<bigint, Uint8Array>()
@@ -326,7 +329,7 @@ class PortableSessionHandle implements OutputSessionHandle {
         checkpoint: () => Promise.resolve('skipped' as const),
         commit: async () => {
           zipFile.close()
-          if (request.fileId === artifact.pendingFileId) artifact.pendingFileId = undefined
+          if (artifact.members === 'single-pending') artifact.members = 'single-committed'
         },
         pause: discard,
         abort: discard,

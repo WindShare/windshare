@@ -22,6 +22,12 @@ export type OfferUnavailableReason =
 /** A single file may need different packaging for browser handoff without changing its source identity. */
 export type SingleFileArchive = Readonly<{ kind: 'apk-zip'; name: string }>
 
+export interface SingleFileArchiveOffer {
+  readonly label: SingleFileArchive
+  /** Combined disk space for the exported ZIP, extracted file and any retained workspace copy. */
+  readonly peakDiskBytes: bigint
+}
+
 export interface FileDownloadPolicy {
   readonly portable: boolean
   readonly opfs: boolean
@@ -31,7 +37,7 @@ export interface FileDownloadPolicy {
 }
 
 export interface ArtifactChoice {
-  readonly singleFileArchive?: SingleFileArchive
+  readonly singleFileArchive?: SingleFileArchiveOffer
   readonly choiceId: string
   readonly backend: SaveBackendKind
   readonly artifactKind: ArtifactKind

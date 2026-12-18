@@ -16,7 +16,6 @@ export interface BrowserCapabilityCacheOptions {
   readonly isDisposed: () => boolean
   readonly onStateChange: () => void
   readonly onRecovered?: () => void
-  readonly onCapabilitiesChanged?: () => void
 }
 
 /**
@@ -31,10 +30,9 @@ export class BrowserCapabilityCache {
   readonly #isDisposed: () => boolean
   readonly #onStateChange: () => void
   readonly #onRecovered: (() => void) | undefined
-  readonly #onCapabilitiesChanged: (() => void) | undefined
   #value: BrowserOutputCapabilities | undefined
   #shortcutArchive: ReturnType<typeof shortcutArchiveResolver> = null
-  #pending: Promise<BrowserOutputCapabilities> | undefined
+  #pending: Promise<void> | undefined
   #state: BrowserCapabilitiesState = 'probing'
   #storageRefreshEpoch = 0
 
@@ -45,7 +43,6 @@ export class BrowserCapabilityCache {
     this.#isDisposed = options.isDisposed
     this.#onStateChange = options.onStateChange
     this.#onRecovered = options.onRecovered
-    this.#onCapabilitiesChanged = options.onCapabilitiesChanged
   }
 
   get state(): BrowserCapabilitiesState {
@@ -66,20 +63,20 @@ export class BrowserCapabilityCache {
     this.#shortcutArchive = shortcutArchiveResolver(value)
   }
 
-  ensure(): Promise<BrowserOutputCapabilities> {
-    if (this.#value !== undefined) return Promise.resolve(this.#value)
+  /** Wait for readiness only. A concurrent quota refresh can supersede the initial probe. */
+  ensure(): Promise<void> {
+    if (this.#value !== undefined) return Promise.resolve()
     if (this.#pending !== undefined) return this.#pending
     const recovering = this.#state === 'failed'
-    if (this.#state !== 'probing') {
+    this.#pending = probeBrowserOutputCapabilities(this.#windowPort, this.#signal, this.#outputTrace).then(
+      caps => this.#handleProbeSuccess(caps, recovering),
+      (error: unknown) => this.#handleProbeFailure(error),
+    )
+    if (recovering) {
       this.#state = 'probing'
       this.#onStateChange()
     }
-    const pending = probeBrowserOutputCapabilities(this.#windowPort, this.#signal, this.#outputTrace)
-    this.#pending = pending
-    return pending.then(
-      caps => this.#handleProbeSuccess(pending, caps, recovering),
-      (error: unknown) => this.#handleProbeFailure(pending, error),
-    )
+    return this.#pending
   }
 
   retry(onError?: (error: unknown) => void): void {
@@ -105,7 +102,6 @@ export class BrowserCapabilityCache {
       error_class: 'not_supported',
     })
     this.#onStateChange()
-    this.#onCapabilitiesChanged?.()
   }
 
   async refreshStorageEstimate(): Promise<void> {
@@ -124,28 +120,19 @@ export class BrowserCapabilityCache {
     if (nextBytes === null || nextBytes === this.#value.availableStorageBytes) return
     this.#setCapabilities(Object.freeze({ ...this.#value, availableStorageBytes: nextBytes }))
     this.#onStateChange()
-    this.#onCapabilitiesChanged?.()
   }
 
-  #handleProbeSuccess(
-    pending: Promise<BrowserOutputCapabilities>,
-    caps: BrowserOutputCapabilities,
-    recovering: boolean,
-  ): BrowserOutputCapabilities {
-    if (this.#pending === pending) this.#pending = undefined
-    if (this.#isDisposed()) return caps
+  #handleProbeSuccess(caps: BrowserOutputCapabilities, recovering: boolean): void {
+    this.#pending = undefined
+    if (this.#isDisposed()) return
     this.#setCapabilities(caps)
     this.#state = 'ready'
     this.#onStateChange()
     if (recovering) this.#onRecovered?.()
-    return caps
   }
 
-  #handleProbeFailure(
-    pending: Promise<BrowserOutputCapabilities>,
-    error: unknown,
-  ): never {
-    if (this.#pending === pending) this.#pending = undefined
+  #handleProbeFailure(error: unknown): never {
+    this.#pending = undefined
     if (!this.#isDisposed()) {
       this.#state = 'failed'
       this.#traceFailure('capability_probe_failed', error)

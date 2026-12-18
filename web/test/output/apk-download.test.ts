@@ -72,6 +72,19 @@ describe('Android package downloads', () => {
     expect(tight.alternatives.map(choice => choice.choiceId)).toEqual(['portable:file'])
   })
 
+  it('counts extraction and retained copies separately from the quota needed for one ZIP', async () => {
+    const size = 24n * 1024n * 1024n
+    const caps = await browserCapabilities(MI_BROWSER)
+    const zipBytes = offersFor(caps, APK_NAME, size).primary.estimatedBytes!
+    const offers = offersFor({ ...caps, indexedDb: true, opfs: true, availableStorageBytes: zipBytes }, APK_NAME, size)
+    expect(offers.primary).toMatchObject({
+      choiceId: 'opfs:zip', singleFileArchive: { peakDiskBytes: zipBytes + zipBytes + size },
+    })
+    expect(offers.alternatives).toContainEqual(expect.objectContaining({
+      choiceId: 'portable:zip', singleFileArchive: expect.objectContaining({ peakDiskBytes: zipBytes + size }),
+    }))
+  })
+
   it('ranks packaging independently of storage and never offers an oversized in-memory ZIP', async () => {
     const caps = { indexedDb: true, opfs: true, availableStorageBytes: PORTABLE_MAX_BYTES * 2n }
     const mi = { ...await browserCapabilities(MI_BROWSER), ...caps }
@@ -90,8 +103,9 @@ describe('Android package downloads', () => {
   })
 
   for (const backend of ['portable', 'opfs'] as const) {
-    async function receive(missing: boolean) {
-      const source = makeShareFixture([{ seed: 10, name: APK_NAME, bytes: PAYLOAD }])
+    const selected = { seed: 10, name: APK_NAME, bytes: PAYLOAD }
+    async function receive(discovered = [selected]) {
+      const source = makeShareFixture([selected])
       const { descriptor, catalog } = source
       const selection = new SelectionPolicy(true).snapshot()
       const spec = selectionSpecFromPolicy(descriptor.shareInstanceId, descriptor.syntheticRootId, selection)
@@ -113,18 +127,18 @@ describe('Android package downloads', () => {
           })
       try {
         const result = await new TransferJob({
-          ...(missing ? makeShareFixture([]) : source),
+          ...makeShareFixture(discovered),
           selection, output: session.transferOutput, rootPath: artifactRootPath(artifact),
         }).run()
-        assert(result.status === 'completed')
-        return { record: await session.settle(result), downloads, estimatedBytes }
+        assert(result.status !== 'detached')
+        return { record: await session.settle(result), downloads, estimatedBytes, result }
       } finally {
         await session.close()
       }
     }
 
     it(`hands off a real ${backend} ZIP with the original name and bytes`, async () => {
-      const { downloads, estimatedBytes } = await receive(false)
+      const { downloads, estimatedBytes } = await receive()
       expect(downloads).toHaveLength(1)
       const { blob, fileName } = downloads[0]!
       expect(fileName).toBe('示例.v2.zip')
@@ -143,9 +157,17 @@ describe('Android package downloads', () => {
     })
 
     it(`does not publish an empty ${backend} ZIP when the only source disappears`, async () => {
-      const { downloads, record } = await receive(true)
+      const { downloads, record, result } = await receive([])
+      expect(result.status).toBe('completed')
       expect(downloads).toHaveLength(0)
       expect(record.lifecycle.kind).toBe('failed')
+    })
+
+    it(`rejects extra members before writing a single-file ${backend} ZIP`, async () => {
+      const extra = { seed: 11, name: 'extra.txt', bytes: PAYLOAD }
+      const { downloads, result } = await receive([selected, extra])
+      expect(result.failedFiles).toBe(1n)
+      expect(downloads).toHaveLength(0)
     })
   }
 })

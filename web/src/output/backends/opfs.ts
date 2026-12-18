@@ -37,6 +37,7 @@ import {
   loadLockedReopenableTask,
   mergeSourceOmittedEntries,
   resolveZipEntryPath,
+  resolveZipFilePath,
   restoreReopenedTaskRecord,
   type OutputSessionHandle,
   type StartBackendTaskInput,
@@ -606,12 +607,9 @@ class OPFSSessionHandle implements OutputSessionHandle {
   async #openZipFile(request: TransferFileRequest): Promise<TransferOutputFile> {
     const zip = this.#zip!
     const { singleFileId } = this.#record.artifact
-    if (singleFileId !== undefined && request.fileId !== singleFileId) {
-      throw new TypeError('ZIP member does not match the selected file')
-    }
-    const zipPath = resolveZipEntryPath(this.#record.artifact, request.path)
-    if (zipPath === undefined) {
-      throw new TypeError('ZIP file entry requires a non-empty path')
+    const zipPath = resolveZipFilePath(this.#record.artifact, request)
+    if (singleFileId !== undefined && zip.completedFile(singleFileId) !== undefined) {
+      throw new TypeError('Single-file ZIP is already committed')
     }
     const opened = await zip.openFile({
       fileId: request.fileId,

@@ -204,6 +204,46 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
     await coordinator.dispose()
   })
 
+  it('publishes shortcuts and draft offers from the same quota even when storage changes during inspection', async () => {
+    const file = makeFileEntry(10, 'demo.apk', 80n * MIB)
+    let free = file.expectedSize
+    const { coordinator, joined } = makeCoordinatorFixture({
+      file, openError: undefined, preferredPackaging: 'apk-zip',
+      availableStorageBytes: free, estimatedFreeBytes: () => free,
+    })
+    const inspection = deferred<void>()
+    const inspect = joined.inspectSelection.bind(joined)
+    vi.spyOn(joined, 'inspectSelection').mockImplementationOnce(async (...args) => {
+      await inspection.promise
+      return inspect(...args)
+    })
+    const mismatched: string[] = []
+    const unsubscribe = coordinator.subscribe(() => {
+      const { offers, shortcutArchive } = coordinator.getSnapshot()
+      if (offers?.kind !== 'ready') return
+      const shortcut = shortcutArchive?.(file.name, file.expectedSize)
+      if (offers.primary.suggestedName !== (shortcut?.label.name ?? file.name)) mismatched.push(offers.primary.choiceId)
+    })
+    try {
+      coordinator.warmCapabilities()
+      await waitForSnapshot(coordinator, s => s.capabilitiesState === 'ready')
+      free = 128n * MIB
+      coordinator.refreshOffers(joined)
+      await waitForSnapshot(coordinator, s => s.shortcutArchive?.(file.name, file.expectedSize) != null)
+      inspection.resolve()
+      const ready = await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+      expect(ready.offers).toMatchObject({ primary: { choiceId: 'opfs:zip' } })
+
+      free = file.expectedSize
+      coordinator.warmCapabilities()
+      await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready' && s.offers.primary.choiceId === 'opfs:file')
+      expect(mismatched).toEqual([])
+    } finally {
+      unsubscribe()
+      await coordinator.dispose()
+    }
+  })
+
   it('replans a shortcut from its source size even when the ZIP and current draft both exceed the portable limit', async () => {
     const apk = makeFileEntry(5, 'app.apk', outputContract.PORTABLE_MAX_BYTES)
     const unsupported = new NativeOutputInitializationError(new DOMException('unsupported', 'NotSupportedError'))
@@ -215,7 +255,7 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
     try {
       coordinator.refreshOffers(joined)
       const before = await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
-      expect(before.shortcutArchive?.(apk.name, apk.expectedSize)?.name).toBe('app.zip')
+      expect(before.shortcutArchive?.(apk.name, apk.expectedSize)?.label.name).toBe('app.zip')
       expect(coordinator.startSingleFileDownload(apk, rootDir).kind).toBe('started')
       expect(await nextError.promise).toBe(unsupported)
       const after = coordinator.getSnapshot()
@@ -238,7 +278,7 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
       await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
       expect(coordinator.startSingleFileDownload(file, rootDir).kind).toBe('started')
       expect(await nextError.promise).toBe(unsupported)
-      const archive = coordinator.getSnapshot().shortcutArchive?.(file.name, file.expectedSize)
+      const archive = coordinator.getSnapshot().shortcutArchive?.(file.name, file.expectedSize)?.label
       expect(archive).toEqual({ kind: 'apk-zip', name: 'demo.zip' })
       expect(coordinator.startSingleFileDownload(file, rootDir, {
         display: { objectLabel: file.name, createdAtMilliseconds: 1234 },

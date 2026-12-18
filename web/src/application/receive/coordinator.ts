@@ -126,9 +126,8 @@ export class ReceiveCoordinator {
       signal: this.#lifetimeAbort.signal,
       ...(options.outputTrace === undefined ? {} : { outputTrace: options.outputTrace }),
       isDisposed: () => this.#disposed,
-      onStateChange: () => this.#publish(),
+      onStateChange: () => this.#publishWithCurrentOffers(),
       onRecovered: () => this.#handleCapabilitiesRecovered(),
-      onCapabilitiesChanged: () => this.#replanOffersForUpdatedCapabilities(),
     })
     this.#inventory = new RetainedTaskInventory({
       storage: this.#storage,
@@ -546,14 +545,13 @@ export class ReceiveCoordinator {
     signal: AbortSignal,
   ): Promise<void> {
     try {
-      const [capabilities, shape] = await Promise.all([
+      const [, shape] = await Promise.all([
         this.#capabilities.ensure(),
         joined.inspectSelection(frozen, signal),
       ])
       if (signal.aborted || this.#disposed || epoch !== this.#offerEpoch) return
       this.#lastShape = shape
-      this.#offers = planArtifactOffers({ epoch, selectionKey: key, shape, capabilities })
-      this.#publish()
+      this.#publishWithCurrentOffers()
     } catch (error) {
       if (signal.aborted || this.#disposed || epoch !== this.#offerEpoch) return
       this.#lastShape = null
@@ -569,16 +567,15 @@ export class ReceiveCoordinator {
     if (joined !== undefined) this.refreshOffers(joined)
   }
 
-  #replanOffersForUpdatedCapabilities(): void {
-    if (this.#disposed || this.#lastShape === null || this.#offers === null) return
+  #publishWithCurrentOffers(): void {
+    if (this.#disposed) return
+    // Inspection and quota updates can finish in either order. Publish the picker
+    // and the row shortcut together, from the same current storage budget.
     const capabilities = this.#capabilities.value
-    if (capabilities === undefined) return
-    this.#offers = planArtifactOffers({
-      epoch: this.#offerEpoch,
-      selectionKey: this.#offers.selectionKey,
-      shape: this.#lastShape,
-      capabilities,
-    })
+    if (this.#lastShape !== null && this.#offers !== null && capabilities !== undefined) {
+      const { epoch, selectionKey } = this.#offers
+      this.#offers = planArtifactOffers({ epoch, selectionKey, shape: this.#lastShape, capabilities })
+    }
     this.#publish()
   }
 
