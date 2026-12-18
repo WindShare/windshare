@@ -3,13 +3,14 @@ package receive
 import (
 	"context"
 	"errors"
-	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"testing"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/output"
 )
@@ -24,6 +25,10 @@ type retainedAttemptAuthority struct {
 	closeErr          error
 	busy              bool
 	retirement        output.OperationRetirement
+}
+
+func (authority *retainedAttemptAuthority) DiscardMatching(context.Context, transfer.RecoveryMatch, func(transfer.CheckpointDiscard)) error {
+	return nil
 }
 
 func (authority *retainedAttemptAuthority) Close() error {

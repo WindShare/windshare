@@ -56,8 +56,14 @@ func (authority *outputAuthority) SelectOperation(
 	return authority.projectLookup(authority.native.SelectOperation(ctx, selection, selector))
 }
 
-func (authority *outputAuthority) ReopenMatching(ctx context.Context, selector receivecontract.OperationSelection, match transfer.RecoveryMatch) (output.Lookup, error) {
-	return authority.projectLookup(authority.native.ReopenMatching(ctx, selector, match))
+func (authority *outputAuthority) DiscardMatching(ctx context.Context, match transfer.RecoveryMatch, report func(transfer.CheckpointDiscard)) error {
+	if report == nil {
+		return output.ErrContract
+	}
+	return sealOutputError(authority.native.DiscardMatching(ctx, match, func(result transfer.CheckpointDiscard) {
+		result.Err = sealOutputError(result.Err)
+		report(result)
+	}))
 }
 
 func (authority *outputAuthority) projectLookup(native osfs.OutputLookup, err error) (output.Lookup, error) {

@@ -162,80 +162,84 @@ func (a StopAssessment) traceDecision(control task.Control, id receivecontract.O
 	}))
 }
 
-// A confirmed stop can precede descriptor admission. Only reacquire the
-// task this request could have resumed. Normal joins never pay for this scan.
-func (p *getOutputPreparation) reopenStopped(input preparedRequest, result Result, control task.Control) error {
-	recovery := result.Recovery
-	if !recovery.ShareStopped() || recovery.NeedsInspection() || input.admission == OutputRedownload ||
-		p.authority == nil || p.scope.IsZero() {
-		return nil
-	}
-	selector := receivecontract.AutomaticOperation()
-	if !input.operationID.IsZero() {
-		selector, _ = receivecontract.SelectOperationID(input.operationID)
-	}
-	stop := result.StopEvidence()
-	match := func(intent transfer.ReceiveIntent, saved receivecontract.RecoveryScope) bool {
-		if !input.operationID.IsZero() && intent.OperationID() != input.operationID {
+// A standalone receive owns stop handling for its destination. A session host
+// coordinates its own inventory across attached downloads and their writers.
+func (s *operationSettlement) discardStoppedCheckpoints(authority output.Authority, stop StopEvidence, control task.Control) {
+	ctx, cancel := control.CleanupContext()
+	defer cancel()
+	match := func(c transfer.Checkpoint) bool {
+		if c.Operation.IsZero() || c.Operation == s.operation {
 			return false
 		}
-		if !intent.SelectionRules().Equal(input.selection) {
-			return false
-		}
-		instance := intent.ShareInstance()
-		assessment := stop.Assess(instance, saved)
-		// Automatic lookup also visits unrelated tasks. A rejected match is
-		// otherwise indistinguishable from an empty destination.
-		if !assessment.Covered() && (!input.operationID.IsZero() || stop.Related(instance, saved)) {
-			assessment.traceDecision(control, intent.OperationID(), instance, "retain", assessment.Reason())
+		assessment := stop.Assess(c.Instance, c.Scope)
+		if !assessment.Covered() && stop.Related(c.Instance, c.Scope) {
+			assessment.traceDecision(control, c.Operation, c.Instance, "retain", assessment.Reason())
 		}
 		return assessment.Covered()
 	}
-	ctx, cancel := control.CleanupContext()
-	defer cancel()
-	lookup, err := p.authority.ReopenMatching(ctx, selector, match)
-	if err == nil && (!lookup.Valid() || lookup.Kind == output.OutputLookupCreateReady) {
-		err = output.ErrContract
-	}
-	if err == nil && lookup.Kind == output.OutputLookupReopened {
-		op := lookup.Operation
-		if op.Control == nil || !match(op.Intent, op.RecoveryScope) {
-			err = output.ErrContract
-		} else {
-			p.operation = &op
+	var busy, unverified, failures uint64
+	report := func(r transfer.CheckpointDiscard) {
+		assessment := stop.Assess(r.Instance, r.Scope)
+		if r.Err != nil {
+			failures++
 		}
+		if r.Operation.IsZero() || r.Operation == s.operation || !assessment.Covered() {
+			s.recordOutputCleanup(output.ErrContract)
+			return
+		}
+		var outcome string
+		switch r.Disposition {
+		case transfer.CheckpointRemoved:
+			outcome = "removed"
+			s.removedCheckpoints++
+			if r.Err != nil {
+				s.recordRuntimeCleanup(r.Err)
+			}
+		case transfer.CheckpointBusy, transfer.CheckpointUnverified:
+			reason := "unverified"
+			if r.Disposition == transfer.CheckpointBusy {
+				busy++
+				reason = "busy"
+			} else {
+				unverified++
+			}
+			assessment.traceDecision(control, r.Operation, r.Instance, "retain", reason)
+			if r.Err != nil {
+				s.recordOutputCleanup(r.Err)
+			}
+			return
+		case transfer.CheckpointCleanupPending, transfer.CheckpointFailed:
+			outcome = "failed"
+			if r.Disposition == transfer.CheckpointCleanupPending {
+				outcome = "pending"
+			}
+			if r.Err == nil {
+				r.Err = output.ErrContract
+			}
+			s.recordOutputCleanup(r.Err)
+		default:
+			s.recordOutputCleanup(output.ErrContract)
+			return
+		}
+		assessment.traceDecision(control, r.Operation, r.Instance, "retire", assessment.Reason())
+		control.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
+			"operation":         diagnostics.Identity(r.Operation.Bytes()),
+			"share_instance_id": diagnostics.Identity(r.Instance.Bytes()),
+			"share_stop":        diagnostics.Text(stop.Source.String()),
+			"cleanup_result":    diagnostics.Text(outcome),
+			"failed":            diagnostics.Bool(r.Err != nil),
+		}))
 	}
-	fields := diagnostics.Fields{
-		"share_stop": diagnostics.Text(recovery.ShareStop.String()),
-		"lookup":     diagnostics.Text(stoppedLookupStatus(lookup.Kind, err)),
-	}
-	if !input.operationID.IsZero() {
-		fields["requested_operation"] = diagnostics.Identity(input.operationID.Bytes())
-	}
-	if lookup.Kind == OutputLookupReopened && err == nil {
-		fields["operation"] = diagnostics.Identity(lookup.Operation.Intent.OperationID().Bytes())
-		fields["share_instance_id"] = diagnostics.Identity(lookup.Operation.Intent.ShareInstance().Bytes())
-	} else if !lookup.BlockingOperation.IsZero() {
-		fields["blocking_operation"] = diagnostics.Identity(lookup.BlockingOperation.Bytes())
-	}
-	control.Diagnostics.Emit(diagnostics.New("receive.stopped_output_lookup", fields))
-	return err
-}
-
-func stoppedLookupStatus(kind OutputLookupKind, err error) string {
+	err := authority.DiscardMatching(ctx, match, report)
 	if err != nil {
-		return "failed"
+		s.recordOutputCleanup(err)
 	}
-	switch kind {
-	case OutputLookupReopened:
-		return "reopened"
-	case OutputLookupAlreadyRunning:
-		return "busy"
-	case OutputLookupNeedsAttention:
-		return "needs_attention"
-	case OutputLookupAmbiguous:
-		return "ambiguous"
-	default:
-		return "no_match"
-	}
+	control.Diagnostics.Emit(diagnostics.New("receive.stopped_output_lookup", diagnostics.Fields{
+		"share_stop":  diagnostics.Text(stop.Source.String()),
+		"removed":     diagnostics.Uint(s.removedCheckpoints),
+		"busy":        diagnostics.Uint(busy),
+		"unverified":  diagnostics.Uint(unverified),
+		"task_errors": diagnostics.Uint(failures),
+		"scan_failed": diagnostics.Bool(err != nil),
+	}))
 }

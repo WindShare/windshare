@@ -60,15 +60,11 @@ func (authority *OutputAuthority) SelectOperation(
 	return OutputLookup{authority: authority, native: native}, nil
 }
 
-func (authority *OutputAuthority) ReopenMatching(ctx context.Context, selector receivecontract.OperationSelection, match transfer.RecoveryMatch) (OutputLookup, error) {
+func (authority *OutputAuthority) DiscardMatching(ctx context.Context, match transfer.RecoveryMatch, report func(transfer.CheckpointDiscard)) error {
 	if authority == nil || authority.runtime == nil {
-		return OutputLookup{}, output.DiagnoseFailure(output.FailureLookup, transfer.ErrInvalidOutputBinding)
+		return output.DiagnoseFailure(output.FailureLookup, transfer.ErrInvalidOutputBinding)
 	}
-	native, err := authority.runtime.ReopenMatching(ctx, selector, match)
-	if err != nil {
-		return OutputLookup{}, err
-	}
-	return OutputLookup{authority: authority, native: native}, nil
+	return authority.runtime.DiscardMatching(ctx, match, report)
 }
 
 func (authority *OutputAuthority) Close() error {

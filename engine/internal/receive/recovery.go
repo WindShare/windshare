@@ -352,6 +352,7 @@ type operationSettlement struct {
 	priorRuntimeCleanup    error
 	trailingRuntimeCleanup error
 	trailingOutputCleanup  error
+	removedCheckpoints     uint64
 	operation              receivecontract.OperationID
 	shareInstance          catalog.ShareInstance
 	linkScope              receivecontract.RecoveryScope
@@ -366,6 +367,7 @@ func (s *operationSettlement) beginAttempt(outcome attemptOutcome, scope receive
 	s.attempt = outcome
 	s.trailingRuntimeCleanup = nil
 	s.trailingOutputCleanup = nil
+	s.removedCheckpoints = 0
 	s.operation = receivecontract.OperationID{}
 	s.shareInstance = catalog.ShareInstance{}
 	s.linkScope = scope
@@ -406,6 +408,10 @@ func (s *operationSettlement) settle() task.Completion[Result] {
 	}
 	if completed.Value.Recovery.ShareStopped() {
 		completed.Value.LinkScope = s.linkScope
+		completed.Value.StoppedCheckpointsRemoved = s.removedCheckpoints
+		if s.retention == RetentionDiscarded {
+			completed.Value.StoppedCheckpointsRemoved++
+		}
 	}
 	if completed.Value.ShareInstance.IsZero() && !s.shareInstance.IsZero() {
 		completed.Value.ShareInstance = s.shareInstance
@@ -453,6 +459,11 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		if retained.authority == nil {
 			return
 		}
+		if input.session == nil && completed.Value.Recovery.ShareStopped() && !retained.scope.IsZero() &&
+			completed.Value.Recovery.Reason != RecoveryContractFailure {
+			state.discardStoppedCheckpoints(retained.authority, completed.Value.StopEvidence(), deps.Control)
+			completed = state.settle()
+		}
 		if err := retained.authority.Close(); err != nil {
 			if isRetiredWithoutInspection(completed, retained) {
 				// The scratch control directory is already retired from disk
@@ -468,7 +479,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 	for attemptNumber := uint64(1); ; attemptNumber++ {
 		outcome := attempt(ctx, input, deps, &retained)
 		completed = state.beginAttempt(outcome, retained.scope)
-		if cleanCompletedAttempt(completed) || !state.acquireOutputForSettlement(&completed, &retained, input, deps.Control) {
+		if cleanCompletedAttempt(completed) || retained.operation == nil || !retained.operation.Valid() {
 			return
 		}
 		control := settleRetainedOutput(&completed, &state, &retained, deps.Control)
@@ -553,23 +564,16 @@ func cleanCompletedAttempt(completed task.Completion[Result]) bool {
 // rather than retained on-disk output state.
 func isRetiredWithoutInspection(completed task.Completion[Result], retained getOutputPreparation) bool {
 	recovery := completed.Value.Recovery
-	return !recovery.NeedsInspection() &&
-		!recovery.Retention.HasRetainedOutput() &&
-		retained.operation != nil &&
-		retained.operation.Control != nil &&
-		retained.operation.Control.Retirement() == output.OperationRetired
-}
-
-func (s *operationSettlement) acquireOutputForSettlement(completed *task.Completion[Result], retained *getOutputPreparation, input preparedRequest, control task.Control) bool {
-	if retained.operation != nil && retained.operation.Valid() {
-		return true
-	}
-	if err := retained.reopenStopped(input, completed.Value, control); err != nil {
-		s.recordOutputCleanup(err)
-		*completed = s.settle()
+	if recovery.NeedsInspection() || recovery.Retention.HasRetainedOutput() {
 		return false
 	}
-	return retained.operation != nil && retained.operation.Valid()
+	if completed.Value.StoppedCheckpointsRemoved > 0 && completed.Value.Operation.IsZero() {
+		// Pre-join cleanup has already released every per-task lease.
+		return true
+	}
+	return retained.operation != nil &&
+		retained.operation.Control != nil &&
+		retained.operation.Control.Retirement() == output.OperationRetired
 }
 
 func settleRetainedOutput(

@@ -20,7 +20,7 @@ import (
 
 // Use a new CLI and engine for every invocation: an injected retained
 // operation would hide failures before the descriptor has even arrived.
-func TestConfirmedStopReopensOnlyMatchingSavedOutput(t *testing.T) {
+func TestConfirmedStopDiscardsEveryCoveredCheckpoint(t *testing.T) {
 	sender, factory := newInMemoryGetSender(t)
 	original := sender.Capability()
 	original.Relays = append(original.Relays, "wss://second.example")
@@ -45,10 +45,10 @@ func TestConfirmedStopReopensOnlyMatchingSavedOutput(t *testing.T) {
 			t.Fatalf("exit=%d stderr=%s", code, stderr.String())
 		}
 	}
-	interrupt := func(args ...string) {
+	interrupt := func(capability link.Link, args ...string) {
 		t.Helper()
 		var connected atomic.Bool
-		run(original, func(ctx context.Context, req engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+		run(capability, func(ctx context.Context, req engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
 			if !connected.CompareAndSwap(false, true) {
 				return nil, &relayv2.RelayError{Code: v2.ErrorNotFound}
 			}
@@ -74,7 +74,7 @@ func TestConfirmedStopReopensOnlyMatchingSavedOutput(t *testing.T) {
 		}
 		return inv.Summaries()
 	}
-	interrupt("get")
+	interrupt(original, "get")
 	originalID := tasks(1)[0].OperationID()
 	id := hex.EncodeToString(originalID.Bytes())
 	reduced := original
@@ -84,8 +84,6 @@ func TestConfirmedStopReopensOnlyMatchingSavedOutput(t *testing.T) {
 	wrongKey.ReadSecret[0] ^= 1
 	run(reduced, stopped, "resume", "retry", "--operation", id)
 	run(wrongKey, stopped, "resume", "retry", "--operation", id)
-	run(original, stopped, "resume", "retry", "--operation", id, "--only", "payload.bin")
-	run(original, stopped, "get", "--redownload")
 	run(original, func(_ context.Context, req engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
 		if strings.Contains(req.RelayBaseURL, "second.example") {
 			return nil, &relayv2.RelayError{Code: v2.ErrorNotFound}
@@ -96,17 +94,37 @@ func TestConfirmedStopReopensOnlyMatchingSavedOutput(t *testing.T) {
 		t.Fatal("lost original download")
 	}
 
-	interrupt("get", "--redownload")
+	// A's stop covers only the later A-only task, even though the request
+	// selection matches the A+B task.
+	interrupt(reduced, "get", "--only", "payload.bin")
+	tasks(2)
+	run(reduced, stopped, "get")
+	if tasks(1)[0].OperationID() != originalID {
+		t.Fatal("lost A+B progress or selected by file rules")
+	}
+	run(original, stopped, "resume", "retry", "--operation", id, "--only", "payload.bin")
+	tasks(0)
+
+	interrupt(original, "get")
+	interrupt(original, "get", "--redownload")
 	tasks(2)
 	run(original, stopped, "resume", "retry")
-	remaining := tasks(1)[0].OperationID()
-	if remaining == originalID {
-		t.Fatal("automatic retry selected the independent download")
-	}
-	run(original, stopped, "resume", "retry", "--operation", hex.EncodeToString(remaining.Bytes()))
 	tasks(0)
-	interrupt("get")
+
+	interrupt(original, "get", "--redownload")
 	tasks(1)
 	run(original, stopped, "get")
+	tasks(0)
+
+	interrupt(original, "get")
+	tasks(1)
+	run(original, stopped, "get", "--redownload")
+	tasks(0)
+
+	interrupt(original, "get")
+	id = hex.EncodeToString(tasks(1)[0].OperationID().Bytes())
+	interrupt(original, "get", "--redownload")
+	tasks(2)
+	run(original, stopped, "resume", "retry", "--operation", id)
 	tasks(0)
 }

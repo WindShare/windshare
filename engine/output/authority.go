@@ -184,8 +184,10 @@ func (lookup Lookup) Valid() bool {
 // connecting; providers that defer directory creation until writing may surface
 // FailureDestinationBinding from SelectOperation or Reservation.Create.
 type Authority interface {
-	// ReopenMatching cannot reserve a destination or create a task.
-	ReopenMatching(context.Context, receivecontract.OperationSelection, transfer.RecoveryMatch) (Lookup, error)
+	// DiscardMatching visits idle checkpoints in the bound destination only.
+	// Each candidate is revalidated under its own lock. Reports are synchronous
+	// and independent of the currently selected operation and of scan errors.
+	DiscardMatching(ctx context.Context, match transfer.RecoveryMatch, report func(transfer.CheckpointDiscard)) error
 	PrepareDestination(context.Context) error
 	SelectOperation(context.Context, transfer.SelectionSpec, receivecontract.OperationSelection) (Lookup, error)
 	Close() error

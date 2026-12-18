@@ -46,7 +46,7 @@ Correlate events across the session using:
 - `filesystem_output`: Output ownership, `runtime_component`, `runtime_operation` (including `preflight_destination` for deferred missing destinations and `admit_destination` for immediate or late binding), `runtime_decision` (`deferred`/`admitted`/`materialized`/`rejected`), `failure_stage`, `destination_binding_reason`, `native_error_class`, and probed destination `capabilities` (`safe_publish`, `operation_recovery`).
 - `receive.selection_unmatched`: Shape resolution proved every requested `--only` path absent before creating an output operation (`missing_selection_count`).
 - `receive.relay_selection`: Per-round candidate coverage and stop evidence. `receive.relay_eligibility` records stop cache changes and cooldowns by query-free relay digest. `latest_round` can differ from the original `report_round`.
-- `receive.stopped_output_lookup` reports pre-join recovery. Match `receive.stopped_output_decision` to `receive.uncontinuable_output_retired` by `operation` and `share_instance_id`. Use `cleanup_result` for physical removal. A later handle-close error can still set `failed`.
+- `receive.stopped_output_lookup` summarizes the destination scan after a confirmed stop. Its counts exclude the current transfer. Match `receive.stopped_output_decision` to `receive.uncontinuable_output_retired` by `operation` and `share_instance_id`. Use `cleanup_result` for physical removal. A later handle-close error can still set `failed`.
 - `receive.output_recovery_evaluated` and `receive.output_recovery_decision` record retention and the user's choice.
 
 `Trace is incomplete` reports diagnostic loss, independently of transfer results.

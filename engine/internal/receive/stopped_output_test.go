@@ -15,18 +15,19 @@ import (
 
 type savedOutputAuthority struct {
 	*retainedAttemptAuthority
-	saved OutputOperation
+	saved []transfer.CheckpointDiscard
 	err   error
+	scans int
 }
 
-func (a *savedOutputAuthority) ReopenMatching(_ context.Context, _ receivecontract.OperationSelection, match transfer.RecoveryMatch) (OutputLookup, error) {
-	if a.err != nil {
-		return OutputLookup{}, a.err
+func (a *savedOutputAuthority) DiscardMatching(_ context.Context, match transfer.RecoveryMatch, report func(transfer.CheckpointDiscard)) error {
+	a.scans++
+	for _, r := range a.saved {
+		if match(r.Checkpoint) {
+			report(r)
+		}
 	}
-	if !match(a.saved.Intent, a.saved.RecoveryScope) {
-		return OutputLookup{Kind: OutputLookupNotFound}, nil
-	}
-	return OutputLookup{Kind: OutputLookupReopened, Operation: a.saved}, nil
+	return a.err
 }
 
 func TestStopEvidenceGovernsSavedOperationSettlement(t *testing.T) {
@@ -37,6 +38,7 @@ func TestStopEvidenceGovernsSavedOperationSettlement(t *testing.T) {
 	senderStop := peerSessionTerminalError(t, session.SessionStoppedCode)
 	relayStop := relayset.ErrReceiverShareStopped
 	lookupErr := errors.New("cannot read destination")
+	closeErr := errors.New("destination close failed")
 	for _, test := range []struct {
 		name             string
 		stop             error
@@ -44,10 +46,13 @@ func TestStopEvidenceGovernsSavedOperationSettlement(t *testing.T) {
 		bound            bool
 		missingScope     bool
 		lookupErr        error
+		closeErr         error
 		want             ProgressRetention
+		removed          uint64
 		reason, coverage string
 	}{
-		{name: "sender stop covers all routes", stop: senderStop, want: RetentionDiscarded, reason: "authenticated_sender", coverage: "not_applicable"},
+		{name: "sender stop covers all routes", stop: senderStop, want: RetentionNone, removed: 1, reason: "authenticated_sender", coverage: "not_applicable"},
+		{name: "pre-join removal survives destination close failure", stop: senderStop, closeErr: closeErr, want: RetentionNone, removed: 1, reason: "authenticated_sender", coverage: "not_applicable"},
 		{name: "other instance", stop: senderStop, instance: catalog.ShareInstance{99}, want: RetentionNone},
 		{name: "unowned reduced relay set", stop: relayStop, want: RetentionNone, reason: "original_relays_not_covered", coverage: "incomplete"},
 		{name: "reopened through fewer routes", stop: relayStop, bound: true, want: RetentionCheckpoints, reason: "original_relays_not_covered", coverage: "incomplete"},
@@ -56,6 +61,7 @@ func TestStopEvidenceGovernsSavedOperationSettlement(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			prepared, owner := recoveryTestPreparation(t)
+			owner.closeErr = test.closeErr
 			prepared.operation.RecoveryScope = receivecontract.NewRecoveryScope(original)
 			prepared.scope = receivecontract.NewRecoveryScope(narrowed)
 			if test.missingScope {
@@ -64,7 +70,12 @@ func TestStopEvidenceGovernsSavedOperationSettlement(t *testing.T) {
 			}
 			intent := prepared.operation.Intent
 			if !test.bound {
-				prepared.authority = &savedOutputAuthority{owner, *prepared.operation, test.lookupErr}
+				saved := transfer.Checkpoint{Operation: intent.OperationID(), Instance: intent.ShareInstance(), Scope: prepared.operation.RecoveryScope}
+				inventory := &savedOutputAuthority{retainedAttemptAuthority: owner, err: test.lookupErr}
+				if test.lookupErr == nil {
+					inventory.saved = []transfer.CheckpointDiscard{{Checkpoint: saved, Disposition: transfer.CheckpointRemoved}}
+				}
+				prepared.authority = inventory
 				prepared.operation = nil
 			}
 			stream, err := diagnostics.NewStream(16, nil)
@@ -93,7 +104,7 @@ func TestStopEvidenceGovernsSavedOperationSettlement(t *testing.T) {
 				t.Fatalf("lost checkpoint identity or evidence: %+v", fields)
 			}
 			retirement, retired := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
-			if retired != (owner.discards > 0) || (retired && (retirement.Payload().Get("cleanup_result").Text() != "removed" ||
+			if retired != (test.removed > 0) || (retired && (retirement.Payload().Get("cleanup_result").Text() != "removed" ||
 				retirement.Payload().Get("operation").Text() != fields.Get("operation").Text())) {
 				t.Fatalf("cleanup does not match decision: %+v", retirement)
 			}
@@ -105,9 +116,87 @@ func TestStopEvidenceGovernsSavedOperationSettlement(t *testing.T) {
 				t.Fatal("resume replaced the original scope")
 			}
 			recovery := completed.Value.Recovery
-			if !recovery.ShareStopped() || recovery.Retention != test.want || recovery.NeedsInspection() != (test.lookupErr != nil) ||
-				!errors.Is(completed.CleanupError, test.lookupErr) || (owner.discards == 1) != (test.want == RetentionDiscarded) || owner.closes != 1 {
+			wantErr := test.lookupErr
+			if test.closeErr != nil {
+				wantErr = test.closeErr
+			}
+			if !test.bound && !completed.Value.Operation.IsZero() {
+				t.Fatal("inventory adopted a saved task as the current operation")
+			}
+			if completed.Value.StoppedCheckpointsRemoved != test.removed || !recovery.ShareStopped() || recovery.Retention != test.want || recovery.NeedsInspection() != (test.lookupErr != nil) ||
+				!errors.Is(completed.CleanupError, wantErr) || owner.discards != 0 || owner.closes != 1 {
 				t.Fatalf("recovery=%+v cleanup=%v discards=%d closes=%d", recovery, completed.CleanupError, owner.discards, owner.closes)
+			}
+		})
+	}
+}
+
+func TestStopSettlesCurrentAndSavedCheckpointsIndependently(t *testing.T) {
+	capability := validSessionCapability(t)
+	wide := capability
+	wide.Relays = append(wide.Relays, "https://second.example")
+	removeErr := errors.New("scratch removal failed")
+	closeErr := errors.New("handle release failed")
+	for _, tc := range []struct {
+		name                   string
+		cause                  error
+		attached               bool
+		siblingErr             error
+		wantScans, wantCurrent int
+		wantRemoved            uint64
+	}{
+		{name: "unconfirmed failure", cause: context.DeadlineExceeded},
+		{name: "attached session owns inventory", cause: relayset.ErrReceiverShareStopped, attached: true},
+		{name: "relay retains current but removes covered sibling", cause: relayset.ErrReceiverShareStopped, wantScans: 1, wantRemoved: 1},
+		{name: "sender covers both and late close is runtime only", cause: peerSessionTerminalError(t, session.SessionStoppedCode), siblingErr: closeErr, wantScans: 1, wantCurrent: 1, wantRemoved: 2},
+		{name: "one cleanup failure does not block another", cause: relayset.ErrReceiverShareStopped, siblingErr: removeErr, wantScans: 1, wantRemoved: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared, owner := recoveryTestPreparation(t)
+			prepared.scope = receivecontract.NewRecoveryScope(capability)
+			prepared.operation.RecoveryScope = receivecontract.NewRecoveryScope(wide)
+			intent := prepared.operation.Intent
+			saved := func(offset byte, status transfer.CheckpointDisposition, err error) transfer.CheckpointDiscard {
+				id := intent.OperationID()
+				id[len(id)-1] ^= offset
+				c := transfer.Checkpoint{Operation: id, Instance: intent.ShareInstance(), Scope: prepared.scope}
+				return transfer.CheckpointDiscard{Checkpoint: c, Disposition: status, Err: err}
+			}
+			inventory := &savedOutputAuthority{retainedAttemptAuthority: owner}
+			prepared.authority = inventory
+			// An inventory cannot authorize a second discard of the current ID.
+			inventory.saved = []transfer.CheckpointDiscard{
+				saved(0, transfer.CheckpointRemoved, nil),
+				saved(1, transfer.CheckpointBusy, nil),
+				saved(2, transfer.CheckpointUnverified, nil),
+			}
+			var lateErr error
+			if tc.siblingErr == removeErr {
+				inventory.saved = append(inventory.saved, saved(3, transfer.CheckpointCleanupPending, removeErr))
+			} else {
+				lateErr = tc.siblingErr
+			}
+			inventory.saved = append(inventory.saved, saved(4, transfer.CheckpointRemoved, lateErr))
+			request := Request{Capability: capability, Connectivity: ConnectivityRelayOnly}
+			if tc.attached {
+				request.Session = &Session{}
+			}
+			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+				*retained = prepared
+				return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure, failure: Failure{Cause: tc.cause}, shareInstance: intent.ShareInstance()})
+			})
+			result := completed.Value
+			if inventory.scans != tc.wantScans || owner.discards != tc.wantCurrent || owner.closes != 1 ||
+				result.Operation != intent.OperationID() || result.StoppedCheckpointsRemoved != tc.wantRemoved {
+				t.Fatalf("scans=%d current=%d closes=%d removed=%d", inventory.scans, owner.discards, owner.closes, result.StoppedCheckpointsRemoved)
+			}
+			wantRetention := RetentionCheckpoints
+			if tc.wantCurrent == 1 {
+				wantRetention = RetentionDiscarded
+			}
+			if result.Recovery.Retention != wantRetention || !errors.Is(completed.CleanupError, tc.siblingErr) ||
+				result.Recovery.NeedsInspection() != (tc.siblingErr == removeErr) || !completed.Settlement.Valid() {
+				t.Fatalf("recovery=%+v cleanup=%v", result.Recovery, completed.CleanupError)
 			}
 		})
 	}

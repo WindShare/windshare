@@ -325,7 +325,7 @@ func (a *Authority) claimAutomaticUnderDirLock(
 	}
 	defer ctrlDir.Close()
 
-	matches, err := a.findAutomaticMatchesLocked(ctrlDir, match, "select_operation", FailureLookup)
+	matches, err := a.findAutomaticMatchesLocked(ctx, ctrlDir, match, "select_operation", FailureLookup)
 	if err != nil {
 		return claimedTask{}, ActiveLookup{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "list control directory", err)
 	}
@@ -346,16 +346,20 @@ func (a *Authority) claimAutomaticUnderDirLock(
 // or bypasses task.lock isolation. Non-NotExist failures emit structured trace
 // diagnostics for observability.
 func (a *Authority) scanOperationHeadersLocked(
+	ctx context.Context,
 	ctrlDir *containerfs.Dir,
 	scanOp string,
 	stage FailureStage,
-	visit func(opID receivecontract.OperationID, header taskHeader),
+	visit func(taskHeader),
 ) error {
 	names, err := containerfs.ReadDirNames(ctrlDir)
 	if err != nil {
 		return err
 	}
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		opID, ok := isValidOpDirName(name)
 		if !ok {
 			continue
@@ -385,7 +389,7 @@ func (a *Authority) scanOperationHeadersLocked(
 			}
 			continue
 		}
-		visit(opID, header)
+		visit(header)
 	}
 	return nil
 }
@@ -417,15 +421,16 @@ func selectionMatch(selection transfer.SelectionSpec) func(taskHeader) bool {
 // Callers must hold dirLock on ctrlDir so automatic lookup and creation enforce
 // the same uniqueness rule.
 func (a *Authority) findAutomaticMatchesLocked(
+	ctx context.Context,
 	ctrlDir *containerfs.Dir,
 	match func(taskHeader) bool,
 	scanOp string,
 	stage FailureStage,
 ) ([]receivecontract.OperationID, error) {
 	var matches []receivecontract.OperationID
-	err := a.scanOperationHeadersLocked(ctrlDir, scanOp, stage, func(opID receivecontract.OperationID, header taskHeader) {
+	err := a.scanOperationHeadersLocked(ctx, ctrlDir, scanOp, stage, func(header taskHeader) {
 		if !header.Redownload && match(header) {
-			matches = append(matches, opID)
+			matches = append(matches, header.Intent.OperationID())
 		}
 	})
 	if err != nil {

@@ -140,7 +140,7 @@ func (a *Authority) createOrClaimUnderDirLock(
 	}
 
 	// Reserve top-level destination entry while holding the short control dir lock.
-	reservation, resDir, ownsRes, err := a.reserveTopLevelLocked(opID, resID, artifact, layout, authorityRef, ctrlDir)
+	reservation, resDir, ownsRes, err := a.reserveTopLevelLocked(ctx, opID, resID, artifact, layout, authorityRef, ctrlDir)
 	if err != nil {
 		return nil, claimedTask{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "reserve destination entry", err)
 	}
@@ -177,7 +177,7 @@ func (a *Authority) recheckAutomaticCreateUnderDirLock(
 	ctrlDir *containerfs.Dir,
 	selection transfer.SelectionSpec,
 ) (claimedTask, error) {
-	matches, err := a.findAutomaticMatchesLocked(ctrlDir, selectionMatch(selection), "create_operation", FailureCreate)
+	matches, err := a.findAutomaticMatchesLocked(ctx, ctrlDir, selectionMatch(selection), "create_operation", FailureCreate)
 	if err != nil {
 		return claimedTask{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "list control directory", err)
 	}
@@ -346,6 +346,7 @@ func (a *Authority) initializeOperationDirLocked(
 }
 
 func (a *Authority) reserveTopLevelLocked(
+	ctx context.Context,
 	opID receivecontract.OperationID,
 	resID receivecontract.DestinationReservationID,
 	artifact receivecontract.ArtifactSpec,
@@ -360,7 +361,7 @@ func (a *Authority) reserveTopLevelLocked(
 			return receivecontract.DestinationReservation{}, nil, false, transfer.ErrInvalidOutputBinding
 		}
 		return a.reserveNamedEntryLocked(
-			opID, resID, artifact, authorityRef, ctrlDir,
+			ctx, opID, resID, artifact, authorityRef, ctrlDir,
 			receivecontract.ContainerEntryResultRoot, rootLayout.Name(),
 		)
 	case receivecontract.DirectoryTreeSingleFile:
@@ -369,7 +370,7 @@ func (a *Authority) reserveTopLevelLocked(
 			return receivecontract.DestinationReservation{}, nil, false, transfer.ErrInvalidOutputBinding
 		}
 		return a.reserveNamedEntryLocked(
-			opID, resID, artifact, authorityRef, ctrlDir,
+			ctx, opID, resID, artifact, authorityRef, ctrlDir,
 			receivecontract.ContainerEntrySingleFile, single.SuggestedName,
 		)
 	default:
@@ -378,6 +379,7 @@ func (a *Authority) reserveTopLevelLocked(
 }
 
 func (a *Authority) reserveNamedEntryLocked(
+	ctx context.Context,
 	opID receivecontract.OperationID,
 	resID receivecontract.DestinationReservationID,
 	artifact receivecontract.ArtifactSpec,
@@ -386,7 +388,7 @@ func (a *Authority) reserveNamedEntryLocked(
 	entryKind receivecontract.ContainerEntryKind,
 	requestedName string,
 ) (receivecontract.DestinationReservation, *containerfs.Dir, bool, error) {
-	claimed, err := a.existingTopLevelClaimsLocked(ctrlDir)
+	claimed, err := a.existingTopLevelClaimsLocked(ctx, ctrlDir)
 	if err != nil {
 		return receivecontract.DestinationReservation{}, nil, false, err
 	}
@@ -476,9 +478,9 @@ func (a *Authority) claimPublicEntryLocked(
 // resume; checking every retained reservation prevents another file or folder
 // task from claiming the same top-level name (including case-folded aliases on
 // Windows/macOS).
-func (a *Authority) existingTopLevelClaimsLocked(ctrlDir *containerfs.Dir) (map[string]struct{}, error) {
+func (a *Authority) existingTopLevelClaimsLocked(ctx context.Context, ctrlDir *containerfs.Dir) (map[string]struct{}, error) {
 	claimed := make(map[string]struct{})
-	err := a.scanOperationHeadersLocked(ctrlDir, "create_operation", FailureCreate, func(_ receivecontract.OperationID, header taskHeader) {
+	err := a.scanOperationHeadersLocked(ctx, ctrlDir, "create_operation", FailureCreate, func(header taskHeader) {
 		if res, ok := header.Intent.MaterializationPlan().DestinationReservation(); ok && !res.IsZero() {
 			claimed[catalog.SiblingNameKey(res.PhysicalName())] = struct{}{}
 		}
