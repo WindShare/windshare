@@ -36,6 +36,14 @@ func TestPagesBelongToOneImmutableOperationInventory(t *testing.T) {
 		next[0].RestartID != "revision" || !inv.CanRestart("revision") || inv.CanRestart(hidden.RestartID) {
 		t.Fatalf("wrong checkpoint or location: %+v", next)
 	}
+	history := inv.ReviewOnly().ReviewOnly()
+	_, historicalPages := history.Summary()
+	historical := history.Page(PageRequest{Revision: historicalPages.Revision, Offset: SummaryLimit})
+	if history.Page(query) != nil || history.CanRestart("revision") || len(historical) != SummaryLimit ||
+		historical[0].RestartID != "" || historical[0].ReviewTarget != hidden.ReviewTarget ||
+		historical[0].ConcurrentDestination != target || !inv.CanRestart("revision") {
+		t.Fatalf("stale page authority or missing location: %+v", historical)
+	}
 	hidden.RestartID = "revision"
 	for _, other := range []Inventory{
 		New("other", op, items), New("root", receivecontract.OperationID{2}, items), New("root", op, items[:SummaryLimit]),

@@ -33,8 +33,9 @@ type PageRequest struct {
 
 // The history row and its live owner share one immutable inventory.
 type Inventory struct {
-	items recovery.BlockedItems
-	pages Pages
+	items      recovery.BlockedItems
+	pages      Pages
+	reviewOnly bool
 }
 
 var revisionSeed = maphash.MakeSeed()
@@ -56,6 +57,17 @@ func New(root string, op receivecontract.OperationID, items recovery.BlockedItem
 	return inv
 }
 
+// ReviewOnly keeps locations available while the operation cannot confirm
+// checkpoint revisions. Never mutate the history row's shared inventory or
+// let a cached page with active restart buttons represent this view.
+func (inv Inventory) ReviewOnly() Inventory {
+	if !inv.reviewOnly && inv.pages.Total > 0 {
+		inv.pages.Revision = ^inv.pages.Revision
+	}
+	inv.reviewOnly = true
+	return inv
+}
+
 func (inv Inventory) Includes(path string) bool {
 	return slices.ContainsFunc(inv.items, func(item recovery.BlockedItem) bool {
 		return item.PathKnown && item.ArtifactPath == path
@@ -63,7 +75,7 @@ func (inv Inventory) Includes(path string) bool {
 }
 
 func (inv Inventory) CanRestart(id string) bool {
-	return inv.items.CanRestart(id)
+	return !inv.reviewOnly && inv.items.CanRestart(id)
 }
 
 func (inv Inventory) Summary() ([]Item, Pages) {
@@ -85,6 +97,9 @@ func (inv Inventory) page(offset int) []Item {
 	}
 	items := make([]Item, count)
 	for i, blocked := range inv.items[offset : offset+count] {
+		if inv.reviewOnly {
+			blocked.RestartID = ""
+		}
 		items[i] = Item{
 			Path:                  blocked.ArtifactPath,
 			ReviewTarget:          blocked.ReviewTarget,

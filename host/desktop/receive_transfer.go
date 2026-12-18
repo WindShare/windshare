@@ -432,6 +432,7 @@ func (a *Application) launchReceiveTransferLocked(
 	// A failed admission can leave the same operation idle again. Reads
 	// issued before this attempt must not restore its previous actions.
 	tr.recoveryVersion++
+	tr.conflicts = tr.conflicts.ReviewOnly()
 	tr.admitting = true
 	tr.activeAdmission = req.Admission
 	tr.admitCancel = admitCancel
@@ -458,9 +459,6 @@ func (a *Application) launchReceiveTransferLocked(
 			a.mu.Unlock()
 			return
 		}
-		// A rejected start never took ownership of the journal. Keep its
-		// inventory until admission succeeds, then await the next idle read.
-		tr.conflicts = filereview.Inventory{}
 		tr.task = taskHandle
 		if a.closing || tr.pauseRequested {
 			taskHandle.Cancel()
@@ -473,7 +471,6 @@ func (a *Application) launchReceiveTransferLocked(
 }
 
 func (a *Application) settleReceiveStartFailureLocked(tr *receiveTransferRecord, startErr error) {
-	tr.activeAdmission = 0
 	a.detachTransferSessionLocked(tr)
 	tr.continuation = a.resolveTransferContinuationLocked(tr, isShareStoppedError(startErr), false)
 	if tr.continuation.cannotContinueOnLink() {
@@ -493,12 +490,7 @@ func (a *Application) settleReceiveStartFailureLocked(tr *receiveTransferRecord,
 	}
 	tr.canRetry = !tr.continuation.cannotContinueOnLink()
 	tr.retryableAfterInspection = false
-	if pending := tr.restartOnSettle; pending != nil {
-		tr.restartOnSettle = nil
-		if !a.closing && !tr.continuation.cannotContinueOnLink() {
-			a.restartReceiveTransferLocked(tr, pending.sessionID, pending.capability, pending.connectivity)
-		}
-	}
+	a.finishReceiveAttemptLocked(tr, nil)
 }
 
 func (a *Application) observeReceiveTask(tr *receiveTransferRecord, handle receiveTaskHandle) {
@@ -580,7 +572,7 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 		return
 	}
 
-	a.settleReceiveTaskLocked(tr, snap.Result)
+	a.settleReceiveTaskLocked(tr, &snap)
 }
 
 func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot) {
@@ -599,6 +591,9 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 		}
 	}
 	if snap.Result != nil {
+		// Only an output verdict can supersede the last idle inventory.
+		// Starting a task alone says nothing about the checkpoint.
+		tr.conflicts = filereview.Inventory{}
 		tr.retention = snap.Result.Value.Recovery.Retention
 		if tr.receiveOpID.IsZero() {
 			tr.retention = engine.ReceiveRetentionNone
@@ -630,7 +625,8 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 	}
 }
 
-func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult]) {
+func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, snap *engine.ReceiveSnapshot) {
+	result := snap.Result
 	// Share-stop propagation retires idle checkpoints. Keep this task active
 	// until its own inspection and cleanup verdicts are known.
 	rec := result.Value.Recovery
@@ -655,7 +651,6 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 
 	a.applyReceiveOutcomeLocked(tr, result, primaryErr, cleanupErr)
 	tr.task = nil
-	tr.activeAdmission = 0
 	tr.bytesPerSecond = 0
 	a.detachTransferSessionLocked(tr)
 
@@ -668,12 +663,24 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	if tr.continuation == ReceiveContinuationShareStopped {
 		a.retireStoppedTransferCheckpointLocked(tr)
 	}
-	a.reconcileRetainedOperationsLocked(tr.destinationRoot, tr.receiveOpID, result.Value.BlockingOperation)
-	if pending := tr.restartOnSettle; pending != nil {
-		tr.restartOnSettle = nil
-		if !a.closing && tr.state != ReceiveTransferCompleted && !tr.continuation.cannotContinueOnLink() && tr.canRetry {
-			a.restartReceiveTransferLocked(tr, pending.sessionID, pending.capability, pending.connectivity)
-		}
+	a.finishReceiveAttemptLocked(tr, snap)
+}
+
+// A rejected start has no task snapshot. A task that never opened its
+// operation has the same recovery needs, even if it reached the network.
+func (a *Application) finishReceiveAttemptLocked(tr *receiveTransferRecord, snap *engine.ReceiveSnapshot) {
+	interrupted := tr.activeAdmission == engine.ReceiveResumeExisting &&
+		(snap == nil || snap.Operation.IsZero() && snap.Result.Value.BlockingOperation.IsZero())
+	tr.activeAdmission = 0
+	if snap != nil && !interrupted {
+		a.reconcileRetainedOperationsLocked(tr.destinationRoot, tr.receiveOpID, snap.Result.Value.BlockingOperation)
+	}
+	pending := tr.restartOnSettle
+	tr.restartOnSettle = nil
+	if pending != nil && !a.closing && tr.state != ReceiveTransferCompleted && !tr.continuation.cannotContinueOnLink() && tr.canRetry {
+		a.restartReceiveTransferLocked(tr, pending.sessionID, pending.capability, pending.connectivity)
+	} else if interrupted {
+		a.recheckInterruptedResumeLocked(tr)
 	}
 }
 

@@ -41,6 +41,12 @@ func TestFileConflictRetryTargetsOriginalOperationAcrossRestart(t *testing.T) {
 					starts = append(starts, req)
 					return nil, errors.New("stop before network")
 				},
+				lookupRetainedReceive: func(_ context.Context, dir string, id receivecontract.OperationID) (*recovery.Operation, error) {
+					if dir != root || id != op {
+						t.Errorf("unexpected recovery target: %q/%x", dir, id)
+					}
+					return &inventory.Operations[0], nil
+				},
 				discardReceive: func(context.Context, string, receivecontract.OperationID, receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 					t.Error("file restart entered task discard")
 					return recovery.DiscardReport{}, errors.New("unexpected discard")

@@ -34,6 +34,7 @@ func TestReceiveConflictKeepsOriginalDestination(t *testing.T) {
 			other := recovery.Operation{ID: receivecontract.OperationID{3}, State: recovery.OperationIncomplete}
 			release := make(chan struct{})
 			var resumed engine.ReceiveRequest
+			lookups := 0
 			app := newApplication("switch", dependencies{
 				log: func(string, any) {}, close: func(context.Context) error { return nil },
 				startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
@@ -41,7 +42,8 @@ func TestReceiveConflictKeepsOriginalDestination(t *testing.T) {
 					return nil, errors.New("stop before network")
 				},
 				lookupRetainedReceive: func(_ context.Context, root string, target receivecontract.OperationID) (*recovery.Operation, error) {
-					if during || root != original || target != id {
+					lookups++
+					if root != original || target != id {
 						t.Errorf("unexpected lookup: %q %x", root, target)
 					}
 					return &op, nil
@@ -111,6 +113,14 @@ func TestReceiveConflictKeepsOriginalDestination(t *testing.T) {
 				t.Fatal(msg.Error)
 			}
 			app.work.Wait()
+			wantLookups := 2
+			if during {
+				// The initial directory scan already covered settlement.
+				wantLookups = 1
+			}
+			if lookups != wantLookups {
+				t.Fatalf("got %d original-directory lookups, want %d", lookups, wantLookups)
+			}
 			output, ok := resumed.Output.(filesystem.FilesystemOutput)
 			if !ok || resumed.OperationID != id || resumed.Admission != engine.ReceiveResumeExisting || resumed.Destination != original || output.RootPath != original || output.RestartCheckpoint != block.RestartID {
 				t.Fatalf("wrong file restart: %+v", resumed)
@@ -126,9 +136,17 @@ func TestReceiveRecoveryLookupRejectsLateResults(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			root := t.TempDir()
 			release := make(chan struct{})
+			started := make(chan struct{})
 			app := newApplication("late", dependencies{
 				log: func(string, any) {}, close: func(context.Context) error { return nil },
 				lookupRetainedReceive: func(ctx context.Context, _ string, _ receivecontract.OperationID) (*recovery.Operation, error) {
+					select {
+					case <-started:
+						// Only the post-rejection lookup sees the current checkpoint.
+						return &recovery.Operation{ID: id, State: recovery.OperationResumable, Retained: &recovery.RetainedMetadata{StagedBytes: saved}}, nil
+					default:
+						close(started)
+					}
 					select {
 					case <-release:
 					case <-ctx.Done():
@@ -154,6 +172,7 @@ func TestReceiveRecoveryLookupRejectsLateResults(t *testing.T) {
 					ID: id, State: recovery.OperationResumable, Retained: &recovery.RetainedMetadata{StagedBytes: saved},
 				}}})
 			case "new attempt":
+				<-started
 				app.launchReceiveTransferLocked(tr, tr.resumeRequest(""), nil)
 			case "replaced task":
 				replacement := *tr
@@ -163,7 +182,9 @@ func TestReceiveRecoveryLookupRejectsLateResults(t *testing.T) {
 			}
 			app.mu.Unlock()
 			if reason == "new attempt" {
-				waitSnapshotCondition(t, app, func(s Snapshot) bool { return s.Receives[0].State == ReceiveTransferFailed })
+				waitSnapshotCondition(t, app, func(s Snapshot) bool {
+					return s.Receives[0].State == ReceiveTransferFailed && s.Receives[0].PendingResumeBytes == saved
+				})
 			}
 			close(release)
 			app.work.Wait()

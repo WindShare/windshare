@@ -127,6 +127,26 @@ func (tr *receiveTransferRecord) canReadRecovery() bool {
 	return !tr.running() && !tr.discarding() && !tr.receiveOpID.IsZero() && tr.retention.HasRetainedOutput()
 }
 
+func (tr *receiveTransferRecord) nextRecoveryTarget() receiveRecoveryTarget {
+	tr.recoveryVersion++
+	return receiveRecoveryTarget{owner: tr, root: tr.destinationRoot, opID: tr.receiveOpID, version: tr.recoveryVersion}
+}
+
+// A resume interrupted before opening the journal invalidated the preceding
+// read but did not change directory membership. Only its own row needs a read.
+func (a *Application) recheckInterruptedResumeLocked(tr *receiveTransferRecord) {
+	if a.closing || !tr.canReadRecovery() {
+		return
+	}
+	tr.invalidateEmptyCheckpoint()
+	if a.deps.lookupRetainedReceive == nil {
+		return
+	}
+	target := tr.nextRecoveryTarget()
+	a.logInterruptedResumeLookup(target)
+	a.lookupReceiveRecoveryLocked(target)
+}
+
 func (a *Application) recoveryTargetsLocked(root string, ids []receivecontract.OperationID) []receiveRecoveryTarget {
 	var targets []receiveRecoveryTarget
 	for _, tr := range a.receives {
@@ -134,8 +154,7 @@ func (a *Application) recoveryTargetsLocked(root string, ids []receivecontract.O
 			(len(ids) > 0 && !slices.Contains(ids, tr.receiveOpID)) {
 			continue
 		}
-		tr.recoveryVersion++
-		targets = append(targets, receiveRecoveryTarget{owner: tr, root: tr.destinationRoot, opID: tr.receiveOpID, version: tr.recoveryVersion})
+		targets = append(targets, tr.nextRecoveryTarget())
 	}
 	for _, ret := range a.retainedOps {
 		if a.isRetainedDiscardingLocked(ret) || !sameDestinationRoot(ret.root, root) ||

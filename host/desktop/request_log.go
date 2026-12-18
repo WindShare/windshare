@@ -361,19 +361,30 @@ func endpointOrigin(raw string) string {
 	return origin
 }
 
-func (a *Application) logReceiveLookupFailed(target receiveRecoveryTarget, err error) {
+func (target receiveRecoveryTarget) logFields() map[string]any {
 	var rowID string
 	if target.restored != nil {
 		rowID = target.restored.id
 	} else {
 		rowID = target.owner.id
 	}
-	f := engineFailure("retained_lookup_failed", err)
-	a.deps.log("host.receive_retained_lookup_failed", map[string]any{
+	return map[string]any{
 		"operation_id":         rowID,
 		"receive_operation_id": encodeIdentity(target.opID[:]),
 		"recovery_version":     target.version,
-		"error_code":           f.Code,
-		"engine_error_code":    f.EngineCode,
-	})
+	}
+}
+
+func (a *Application) logInterruptedResumeLookup(target receiveRecoveryTarget) {
+	fields := target.logFields()
+	fields["state"] = target.owner.state
+	a.deps.log("host.receive_interrupted_resume_lookup", fields)
+}
+
+func (a *Application) logReceiveLookupFailed(target receiveRecoveryTarget, err error) {
+	f := engineFailure("retained_lookup_failed", err)
+	fields := target.logFields()
+	fields["error_code"] = f.Code
+	fields["engine_error_code"] = f.EngineCode
+	a.deps.log("host.receive_retained_lookup_failed", fields)
 }
