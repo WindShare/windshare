@@ -19,7 +19,19 @@ export type OfferUnavailableReason =
   | 'portable-limit-exceeded'
   | 'storage-full'
 
+/** A single file may need different packaging for browser handoff without changing its source identity. */
+export type SingleFileArchive = Readonly<{ kind: 'apk-zip'; name: string }>
+
+export interface FileDownloadPolicy {
+  readonly portable: boolean
+  readonly opfs: boolean
+  readonly availableStorageBytes: bigint | null
+  /** A ranking hint only. Browser identity cannot prove which app will take the download. */
+  readonly preferredPackaging?: SingleFileArchive['kind']
+}
+
 export interface ArtifactChoice {
+  readonly singleFileArchive?: SingleFileArchive
   readonly choiceId: string
   readonly backend: SaveBackendKind
   readonly artifactKind: ArtifactKind

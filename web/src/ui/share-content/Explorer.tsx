@@ -3,7 +3,8 @@ import { FailureNotice } from '../controls/FailureNotice'
 import { selectionSummary } from '../draft/presentation'
 import { receiverCopy } from '../locales/receiver'
 import { useCopy } from '../preferences/use-preferences'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { shortcutArchive } from '../../application/receive/single-file'
 import type { BrowseRow, Breadcrumb, ReceiverSnapshot } from '../model'
 import { canPreviewFile } from '../../preview/capability'
 import { formatBytes } from '../progress-presentation'
@@ -92,8 +93,7 @@ function EntryBody({ row, isDirectory, showPreviewCue, t }: {
   </>
 }
 
-function fileDownloadButtonMeta(name: string, state: SingleFileDownloadState, t: BrowseCopy) {
-  const itemLabel = t.downloadItem(name)
+function fileDownloadButtonMeta(itemLabel: string, state: SingleFileDownloadState, t: BrowseCopy) {
   if (state.downloading) {
     return { ariaLabel: `${itemLabel} — ${t.downloading}`, title: t.downloading }
   }
@@ -154,7 +154,11 @@ function BrowseExplorerRow({ row, previewable, downloadReadiness, actions, t }: 
   const isDirectory = row.kind === 'directory'
   const interactive = isDirectory || previewable
   const fileState = isDirectory ? null : singleFileDownloadState(row.id, downloadReadiness)
-  const buttonMeta = fileState === null ? null : fileDownloadButtonMeta(row.name, fileState, t)
+  const policy = downloadReadiness.shortcutPolicy
+  const archive = useMemo(() => policy == null || row.expectedSize === undefined
+    ? null : shortcutArchive(policy, row.name, row.expectedSize), [policy, row.name, row.expectedSize])
+  const itemLabel = archive?.kind === 'apk-zip' ? t.downloadApkZip(archive.name) : t.downloadItem(row.name)
+  const buttonMeta = fileState === null ? null : fileDownloadButtonMeta(itemLabel, fileState, t)
 
   return <li className={`explorer-row${interactive ? ' explorer-row-interactive' : ''}`}
     data-selection="unselected"
@@ -179,6 +183,7 @@ function BrowseExplorerRow({ row, previewable, downloadReadiness, actions, t }: 
         title={buttonMeta.title}
         onClick={() => actions.download(row.id)}>
         <AppIcon name={fileState.downloading ? 'clock' : 'download'} />
+        {archive !== null && <span className="entry-download-format" aria-hidden="true">ZIP</span>}
       </button>
     )}
   </li>

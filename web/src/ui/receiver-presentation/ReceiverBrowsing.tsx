@@ -150,6 +150,7 @@ export function ReceiverBrowsing({ controller }: { readonly controller: Receiver
   const downloadReadiness: SingleFileDownloadReadiness = {
     startAdmission: snapshot.startAdmission,
     capabilitiesState: snapshot.capabilitiesState,
+    shortcutPolicy: snapshot.shortcutPolicy,
     activeSingleFileId: snapshot.activeSingleFileId,
     language: snapshot.language,
   }

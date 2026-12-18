@@ -42,6 +42,7 @@ import {
   type StartBackendTaskInput,
 } from './contract'
 import {
+  canSealZip,
   completedZipTailOffset,
   hasCompletedZipFile,
   nextOPFSIncompleteLifecycle,
@@ -398,8 +399,8 @@ class OPFSSessionHandle implements OutputSessionHandle {
 
   async settle(result: SettledTransferJobResult): Promise<ReceiveTaskRecord> {
     this.#outputTouched = true
-    if (result.status === 'completed' && this.#zip !== undefined) {
-      return this.#settleCompletedZip(result)
+    if (this.#zip !== undefined && canSealZip(this.#zip, this.#record.artifact.singleFileId, result)) {
+      return this.#settleCompletedZip(this.#zip, result)
     }
 
     const { files, truncatedLength } = await this.#closeIncompleteSession(result.status)
@@ -415,14 +416,17 @@ class OPFSSessionHandle implements OutputSessionHandle {
     return this.#settleIncomplete(result.status, result, files, truncatedLength)
   }
 
-  async #settleCompletedZip(result: SettledTransferJobResult): Promise<ReceiveTaskRecord> {
+  async #settleCompletedZip(zip: ProgressiveZipWriter, result: SettledTransferJobResult): Promise<ReceiveTaskRecord> {
+    // Preserve the exit status so a late pause or stop never triggers a browser download.
+    if (result.status !== 'completed') {
+      emitOutputTrace(this.#diagnostics?.trace, 'settlement', {
+        backend: 'origin_private', task_id: this.taskId, job_status: result.status,
+        transition: 'sealing_committed_single_file_zip',
+      })
+    }
     let size: bigint
     try {
-      const fileId = this.#record.artifact.singleFileId
-      if (fileId !== undefined && this.#zip!.completedFile(fileId) === undefined) {
-        throw new Error(MISSING_COMMITTED_FILE_MESSAGE)
-      }
-      size = await this.#zip!.finalize()
+      size = await zip.finalize()
     } catch (error) {
       await this.#closeIO()
       const pauseReason = storagePauseReason(error)

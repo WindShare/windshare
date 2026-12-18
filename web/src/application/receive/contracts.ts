@@ -1,4 +1,8 @@
-import type { ArtifactOffers, ReceiveOperationDisplay, SaveBackendKind } from '../../output/model'
+import type { FrozenSelectionPolicy } from '../../catalog/selection'
+import type { ArtifactChoice, ArtifactOffers, FileDownloadPolicy, ReceiveOperationDisplay, SaveBackendKind } from '../../output/model'
+import type { SelectionShape } from '../../transfer/discovery'
+import type { SelectionSpec } from '../../transfer/selection'
+import type { JoinedBrowserShare } from '../browser-share/gateway'
 import type { TransferProgress } from '../../transfer/progress'
 import type {
   ReceiveLifecycleState,
@@ -86,6 +90,16 @@ export const EMPTY_RETAINED_INVENTORY: RetainedInventorySnapshot = Object.freeze
   pending: null,
 })
 
+export interface DownloadLaunchRequest {
+  readonly joined: JoinedBrowserShare
+  readonly choice: ArtifactChoice
+  readonly shape: SelectionShape
+  readonly spec: SelectionSpec
+  readonly selection: FrozenSelectionPolicy
+  readonly key: string
+  readonly display: ReceiveOperationDisplay | undefined
+}
+
 export interface ActiveActivationSnapshot {
   readonly kind: 'waiting-picker' | 'committing'
   readonly choiceId: string
@@ -96,6 +110,7 @@ export interface ActiveActivationSnapshot {
 export interface ReceiveRuntimeSnapshot {
   readonly offers: ArtifactOffers | null
   readonly capabilitiesState: BrowserCapabilitiesState
+  readonly shortcutPolicy: FileDownloadPolicy | null
   readonly activation: ActiveActivationSnapshot | null
   readonly activeTaskId: string | null
   readonly activeSingleFileId: string | null

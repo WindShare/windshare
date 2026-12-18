@@ -116,6 +116,7 @@ export function TaskCard({ task, actions, onDetails, onDismiss, detailsRef, busy
         {task.progress.status !== null && <span>{task.progress.status}</span>}
       </div>
     </div>}
+    {task.extractionHint !== null && <p className="task-notice task-notice-neutral">{task.extractionHint}</p>}
     {task.completeness === 'partial' && <p className="task-notice">{t.partial}</p>}
     {task.sourceOmittedEntries > 0n &&
       <p className="task-notice">{t.sourceOmittedCount(task.sourceOmittedEntries)}</p>}
@@ -156,6 +157,7 @@ function TaskDetailHero({ task, rate }: { readonly task: TaskPresentation; reado
       </div>
     </div>}
     <p className="task-detail-summary">{task.description}</p>
+    {task.extractionHint !== null && <p className="task-detail-summary">{task.extractionHint}</p>}
   </div>
 }
 

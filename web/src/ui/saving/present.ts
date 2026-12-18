@@ -1,4 +1,5 @@
 import type { ReceiveBlockReason, SaveUnavailableReason } from '../../application/receive/contracts'
+import type { ChooseArtifactIntent } from '../controller/failures'
 import { presentReceiveReason } from '../experience/receive-reason'
 import type { Language } from '../preferences/model'
 import { receiverCopy } from '../locales/receiver'
@@ -20,6 +21,7 @@ export const LARGE_DIRECT_DOWNLOAD_GUIDANCE_BYTES = 2n * GIBIBYTE
 interface SavingRequest {
   readonly offers: ArtifactOffers | null
   readonly actionLabel?: string
+  readonly intent?: ChooseArtifactIntent
   readonly blockedBy?: ReceiveBlockReason | null
   readonly localChoice?: Readonly<{ choiceId: string; reason: ReceiveBlockReason | null }> | null
 }
@@ -42,13 +44,13 @@ export function presentSavingActions(input: SavingRequest, language: Language = 
   ])
   const primaryBlockedBy = choiceBlockedReason(offers.primary, input)
   const disabledReason = presentReceiveReason(primaryBlockedBy, language)
-  const primary = savingChoice(offers.primary, disabledReason, language, input.actionLabel)
+  const primary = savingChoice(offers.primary, disabledReason, language, input)
   const alternatives = groupOutcomes(choices, offers, input, language)
   const totalChoiceCount = alternatives.reduce((count, group) => count + 1 + group.alternatives.length, 0)
   let reason = 'eligible-route'
   if (primary.outcome === 'original-file') reason = 'original-file-default'
   if (primary.outcome === 'folder') reason = 'hierarchy-preserving-default'
-  if (isSingleFileZip(offers.primary)) reason = 'browser-compatible-archive'
+  if (offers.primary.singleFileArchive !== undefined) reason = 'browser-compatible-archive'
 
   const hasAlternatives = totalChoiceCount > 1
 
@@ -114,30 +116,30 @@ function savingChoice(
   choice: ArtifactChoice,
   disabledReason: string | null,
   language: Language,
-  actionLabel?: string,
+  action?: Pick<SavingRequest, 'intent' | 'actionLabel'>,
 ): SavingChoice {
   const kind = outcome(choice)
   const copy = routeCopy(choice, kind, language)
-  // The generic selection label would hide the extra extraction step on a single-file download.
-  const archive = isSingleFileZip(choice) ? receiverCopy[language].saving : undefined
   return Object.freeze({
     choice,
-    label: archive?.downloadZip ?? actionLabel ?? choiceLabel(choice, language),
+    label: choiceLabel(choice, language, action),
     outcome: kind,
-    summary: archive?.apkZip ?? copy.summary,
-    detail: archive?.apkZip ?? copy.detail,
+    summary: copy.summary,
+    detail: copy.detail,
     badges: Object.freeze(copy.badges),
     notes: Object.freeze(copy.notes),
     disabledReason,
   })
 }
 
-function isSingleFileZip(choice: ArtifactChoice): boolean {
-  return choice.artifactKind === 'zip-archive' && choice.artifact.singleFileId !== undefined
-}
-
-function choiceLabel(choice: ArtifactChoice, language: Language): string {
+function choiceLabel(
+  choice: ArtifactChoice,
+  language: Language,
+  action?: Pick<SavingRequest, 'intent' | 'actionLabel'>,
+): string {
   const t = receiverCopy[language].saving
+  if (choice.singleFileArchive !== undefined) return action?.intent === 'redownload' ? t.downloadZipAgain : t.downloadZip
+  if (action?.actionLabel !== undefined) return action.actionLabel
   switch (outcome(choice)) {
     case 'original-file':
       return choice.backend === 'opfs' ? t.resumableDownload : t.downloadOriginal
@@ -169,6 +171,7 @@ function routeCopy(
 ): Readonly<{ summary: string; detail: string; badges: string[]; notes: string[] }> {
   const t = receiverCopy[language].saving
   const resume = resumeBadge(choice.resumeSupport, t)
+  if (kind === 'zip') return zipRouteCopy(choice, t, resume)
   if (choice.backend === 'fsa') {
     const singleFile = choice.artifact.singleFileId !== undefined
     return {
@@ -179,33 +182,37 @@ function routeCopy(
     }
   }
   if (choice.backend === 'opfs') {
-    return kind === 'zip'
-      ? {
-          summary: t.workspaceZip,
-          detail: t.workspaceZipDetail,
-          badges: [t.saferForLong, resume, t.singleZip],
-          notes: [t.clearingData],
-        }
-      : {
-          summary: t.workspaceFile,
-          detail: t.workspaceFileDetail,
-          badges: [t.saferForLong, resume],
-          notes: [t.clearingData],
-        }
+    return {
+      summary: t.workspaceFile,
+      detail: t.workspaceFileDetail,
+      badges: [t.saferForLong, resume],
+      notes: [t.clearingData],
+    }
   }
-  return kind === 'zip'
-    ? {
-        summary: t.portableZip,
-        detail: t.portableZip,
-        badges: [t.quick, t.singleZip, resume],
-        notes: [t.tabCancels],
-      }
-    : {
-        summary: t.portableFile,
-        detail: t.portableFile,
-        badges: [t.quick, resume],
-        notes: [t.tabCancels],
-      }
+  return {
+    summary: t.portableFile,
+    detail: t.portableFile,
+    badges: [t.quick, resume],
+    notes: [t.tabCancels],
+  }
+}
+
+function zipRouteCopy(choice: ArtifactChoice, t: typeof receiverCopy.en.saving, resume: string) {
+  const apk = choice.singleFileArchive?.kind === 'apk-zip'
+  if (choice.backend === 'opfs') {
+    return {
+      summary: apk ? t.workspaceApkZip : t.workspaceZip,
+      detail: apk ? t.apkZipDetail(t.workspaceZipDetail) : t.workspaceZipDetail,
+      badges: [t.saferForLong, resume, t.singleZip],
+      notes: [t.clearingData],
+    }
+  }
+  return {
+    summary: apk ? t.portableApkZip : t.portableZip,
+    detail: apk ? t.apkZipDetail(t.portableZip) : t.portableZip,
+    badges: [t.quick, t.singleZip, resume],
+    notes: [t.tabCancels],
+  }
 }
 
 function outcome(choice: ArtifactChoice): SavingOutcomeKind {

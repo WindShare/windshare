@@ -364,6 +364,16 @@
   transition: color 140ms var(--receiver-ease), background-color 140ms var(--receiver-ease), border-color 140ms var(--receiver-ease), opacity 140ms var(--receiver-ease);
 }
 .receiver-shell .entry-row-action .app-icon { width: 16px; height: 16px; }
+.receiver-shell .entry-row-action:has(.entry-download-format) {
+  align-content: center;
+  gap: 1px;
+}
+.receiver-shell .entry-download-format {
+  font-size: .625rem;
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: .03em;
+}
 .receiver-shell .explorer-row:hover .entry-row-action:not(:disabled) { color: var(--receiver-muted); }
 .receiver-shell .entry-row-action:hover:not(:disabled),
 .receiver-shell .entry-row-action:focus-visible {

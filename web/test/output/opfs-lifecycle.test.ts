@@ -59,6 +59,40 @@ function fixture(artifact: StartBackendTaskInput['artifact'], wrapIO?: (io: Nati
 const zip = { kind: 'zip-archive' as const, name: 'bundle.zip' }
 const single = { kind: 'original-file' as const, name: 'f', singleFileId: 'f' }
 
+describe('Single-file ZIP settlement', () => {
+  it.each([
+    { status: 'paused', pauseReason: 'user' },
+    { status: 'stopped' },
+    { status: 'partial', partialReason: 'stopped' },
+  ] as const)('seals the sole committed ZIP member after a late $status without automatic handoff', async exit => {
+    const f = fixture({ ...zip, singleFileId: fileRequest.fileId })
+    const session = await f.open()
+    try {
+      const file = await session.transferOutput.openFile(fileRequest, new AbortController().signal)
+      await file.writeAt(0n, bytes)
+      await file.commit([byteRange(0n, 4n)])
+      await session.settle({ ...completion, ...exit })
+    } finally {
+      await session.close()
+    }
+
+    const env = { store: f.store, windowPort: f.windowPort, opfsEnv: f.env, locks: f.env.locks }
+    const [retained] = await loadRetainedTasks(env)
+    expect(retained?.lifecycle.kind).toBe('ready-to-save')
+    expect(retained?.actions).toEqual(['save', 'discard'])
+    expect(f.downloads).toHaveLength(0)
+    await executeRetainedTaskAction(env, taskId, 'save')
+    expect(f.downloads[0]?.fileName).toBe(zip.name)
+    const reader = new ZipReader(new BlobReader(f.downloads[0]!.blob), { checkSignature: true, useWebWorkers: false })
+    try {
+      const [entry] = await reader.getEntries()
+      expect(await (entry as FileEntry).getData(new Uint8ArrayWriter())).toEqual(bytes)
+    } finally {
+      await reader.close()
+    }
+  })
+})
+
 describe('OPFS object ownership and recovery', () => {
   it('closes the worker before releasing a failed reservation and preserves the paused owner when reopen fails', async () => {
     const f = fixture(zip)

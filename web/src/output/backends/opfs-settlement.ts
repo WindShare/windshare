@@ -4,6 +4,7 @@ import { transitionReceiveState, type ReceiveContentWarning, type ReceivePartial
 import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
 import type { ReceiveStore } from '../store/database'
 import { maxRangeEnd, type OPFSTargetRecord, type ReceiveFileRecord, type ReceiveTaskRecord } from '../store/types'
+import type { ProgressiveZipWriter } from '../zip/progressive-zip'
 import { hasZipLayout } from '../zip/stored-members'
 import {
   artifactDownloadMediaType,
@@ -13,6 +14,18 @@ import {
 import { mergeSourceOmittedEntries } from './contract'
 
 export type IncompleteOPFSJobStatus = Exclude<SettledTransferJobResult['status'], 'completed'>
+
+export function canSealZip(
+  zip: Pick<ProgressiveZipWriter, 'completedFile'>,
+  singleFileId: string | undefined,
+  result: SettledTransferJobResult,
+): boolean {
+  // Trees need a successful discovery exit. For a single file the committed member proves completeness.
+  if (singleFileId === undefined) return result.status === 'completed'
+  if (zip.completedFile(singleFileId) === undefined) return false
+  return result.status === 'completed' || result.status === 'paused' || result.status === 'stopped' ||
+    (result.status === 'partial' && result.partialReason === 'stopped')
+}
 
 export function hasCompletedZipFile(files: readonly ReceiveFileRecord[]): boolean {
   return files.some(file => file.status === 'completed' && file.zipEntry?.kind !== 'directory')

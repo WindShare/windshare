@@ -1,4 +1,4 @@
-import type { ArtifactChoice, ArtifactOffers, OfferResumeSupport, SaveBackendKind } from '../model/offers'
+import type { ArtifactChoice, ArtifactOffers, FileDownloadPolicy, OfferResumeSupport, SaveBackendKind } from '../model/offers'
 import type { ReceiveOperationDisplay } from '../model/operation-display'
 import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
 import type { NativeSupportProbeResult } from '../native-object/contracts'
@@ -13,10 +13,9 @@ import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type TaskTargetRecord
 import { singleFileZipBytes } from '../zip/policy'
 import {
   browserHandoffProfile,
-  singleFilePackaging,
+  singleFileArchive,
   supportsBrowserDownload,
   type BrowserDownloadWindow,
-  type BrowserHandoffProfile,
 } from './browser-handoff'
 
 const MEBIBYTE = 1024n * 1024n
@@ -38,12 +37,9 @@ export interface BrowserOutputWindow extends BrowserDownloadWindow, NativeSuppor
   readonly showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>
 }
 
-export interface BrowserOutputCapabilities extends BrowserHandoffProfile {
+export interface BrowserOutputCapabilities extends FileDownloadPolicy {
   readonly indexedDb: boolean
   readonly fsa: boolean
-  readonly opfs: boolean
-  readonly portable: boolean
-  readonly availableStorageBytes: bigint | null
 }
 
 export interface OutputSessionHandle {
@@ -193,7 +189,7 @@ function planSingleFileOffers(
   })
 }
 
-function fileDownloadBackends(caps: BrowserOutputCapabilities, bytes: bigint): ('portable' | 'opfs')[] {
+function fileDownloadBackends(caps: FileDownloadPolicy, bytes: bigint): ('portable' | 'opfs')[] {
   const backends: ('portable' | 'opfs')[] = []
   if (caps.portable && bytes <= PORTABLE_MAX_BYTES) backends.push('portable')
   if (fitsOpfs(caps, bytes)) {
@@ -203,20 +199,29 @@ function fileDownloadBackends(caps: BrowserOutputCapabilities, bytes: bigint): (
   return backends
 }
 
+export function planSingleFileArchive(name: string, fileBytes: bigint, policy: FileDownloadPolicy) {
+  const archive = singleFileArchive(name)
+  if (archive === null) return null
+  // A raw file may fit exactly while the ZIP headers push the archive over the limit.
+  const bytes = singleFileZipBytes(name, fileBytes)
+  const backend = fileDownloadBackends(policy, bytes)[0]
+  if (backend === undefined) return null
+  return Object.freeze({ archive, backend, bytes, recommended: policy.preferredPackaging === archive.kind })
+}
+
 function singleFileZipChoice(
   original: ResolvedArtifactSpec,
   fileBytes: bigint,
   caps: BrowserOutputCapabilities,
 ): ArtifactChoice | null {
-  const packaging = singleFilePackaging(original.name, caps)
-  if (packaging === 'original') return null
-  // A raw file may fit exactly while the ZIP headers push the archive over the limit.
-  const bytes = singleFileZipBytes(original.name, fileBytes)
-  const backend = fileDownloadBackends(caps, bytes)[0]
-  if (backend === undefined) return null
-  const stem = original.name.slice(0, original.name.lastIndexOf('.')) || original.name
-  const archive = Object.freeze({ ...original, kind: 'zip-archive' as const, name: `${stem}.zip` })
-  return makeChoice(`${backend}:zip`, backend, archive, packaging === 'prefer-zip', bytes)
+  const plan = planSingleFileArchive(original.name, fileBytes, caps)
+  if (plan === null) return null
+  const { archive, backend, bytes, recommended } = plan
+  const artifact = Object.freeze({ ...original, kind: 'zip-archive' as const, name: archive.name })
+  return Object.freeze({
+    ...makeChoice(`${backend}:zip`, backend, artifact, recommended, bytes),
+    singleFileArchive: archive,
+  })
 }
 
 function planTreeOffers(
@@ -294,7 +299,7 @@ function shouldOfferQuickPortableZip(
     shape.complete && shape.knownBytes <= SMALL_FILE_PORTABLE_THRESHOLD_BYTES
 }
 
-function fitsOpfs(caps: BrowserOutputCapabilities, bytes: bigint): boolean {
+function fitsOpfs(caps: FileDownloadPolicy, bytes: bigint): boolean {
   return caps.opfs && (caps.availableStorageBytes === null || bytes <= caps.availableStorageBytes)
 }
 

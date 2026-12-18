@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowseDirectory, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import { ReceiveCoordinator } from '../../src/application/receive/coordinator'
-import { SaveUnavailableError } from '../../src/application/receive/single-file'
+import { SaveUnavailableError, shortcutArchive } from '../../src/application/receive/single-file'
 import type { CatalogEntry } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import * as outputContract from '../../src/output/backends/contract'
@@ -80,12 +80,14 @@ function makeCoordinatorFixture(input: Readonly<{
   openError: unknown
   availableStorageBytes?: bigint
   estimatedFreeBytes?: () => bigint
+  preferredPackaging?: outputContract.BrowserOutputCapabilities['preferredPackaging']
 }>) {
   vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
     indexedDb: true,
     fsa: false,
     opfs: true,
     portable: true,
+    ...(input.preferredPackaging === undefined ? {} : { preferredPackaging: input.preferredPackaging }),
     availableStorageBytes: input.availableStorageBytes ?? 200n * MIB,
   }))
   const freeBytes = input.estimatedFreeBytes ?? (() => input.availableStorageBytes ?? 200n * MIB)
@@ -200,6 +202,58 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
     })
 
     await coordinator.dispose()
+  })
+
+  it('replans a shortcut from its source size even when the ZIP and current draft both exceed the portable limit', async () => {
+    const apk = makeFileEntry(5, 'app.apk', outputContract.PORTABLE_MAX_BYTES)
+    const unsupported = new NativeOutputInitializationError(new DOMException('unsupported', 'NotSupportedError'))
+    const { coordinator, joined, rootDir, nextError, createTransferJob } = makeCoordinatorFixture({
+      file: makeFileEntry(6, 'movie.mp4', 80n * MIB),
+      openError: unsupported,
+      preferredPackaging: 'apk-zip',
+    })
+    try {
+      coordinator.refreshOffers(joined)
+      const before = await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+      expect(shortcutArchive(before.shortcutPolicy, apk.name, apk.expectedSize)?.name).toBe('app.zip')
+      expect(coordinator.startSingleFileDownload(apk, rootDir).kind).toBe('started')
+      expect(await nextError.promise).toBe(unsupported)
+      const after = coordinator.getSnapshot()
+      expect(after.offers).toMatchObject({ kind: 'unavailable', reason: 'portable-limit-exceeded' })
+      expect(shortcutArchive(after.shortcutPolicy, apk.name, apk.expectedSize)).toBeNull()
+      expect(createTransferJob).not.toHaveBeenCalled()
+    } finally {
+      await coordinator.dispose()
+    }
+  })
+
+  it('keeps shortcut packaging and persisted download identity consistent on portable retry', async () => {
+    const file = makeFileEntry(7, 'demo.apk', 24n * MIB)
+    const unsupported = new NativeOutputInitializationError(new DOMException('unsupported', 'NotSupportedError'))
+    const { coordinator, joined, rootDir, store, nextError } = makeCoordinatorFixture({
+      file, openError: unsupported, preferredPackaging: 'apk-zip',
+    })
+    try {
+      coordinator.refreshOffers(joined)
+      await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+      expect(coordinator.startSingleFileDownload(file, rootDir).kind).toBe('started')
+      expect(await nextError.promise).toBe(unsupported)
+      const policy = coordinator.getSnapshot().shortcutPolicy
+      const archive = shortcutArchive(policy, file.name, file.expectedSize)
+      expect(archive).toEqual({ kind: 'apk-zip', name: 'demo.zip' })
+      expect(coordinator.startSingleFileDownload(file, rootDir, {
+        display: { objectLabel: file.name, createdAtMilliseconds: 1234 },
+      }).kind).toBe('started')
+      const saved = await waitForSnapshot(coordinator, s => s.lifecycle?.kind === 'download-started')
+      expect(saved.display?.objectLabel).toEqual(archive)
+      expect(store.tasks.get(saved.lifecycle!.taskId)).toMatchObject({
+        display: { objectLabel: archive, createdAtMilliseconds: 1234 },
+        lifecycle: { fileName: archive!.name },
+        artifact: { singleFileId: file.idText, singleFilePath: [file.name] },
+      })
+    } finally {
+      await coordinator.dispose()
+    }
   })
 
   it('keeps OPFS enabled when worker open fails with ambiguous UnknownError', async () => {
