@@ -122,7 +122,7 @@ wind resume discard -o <directory> --item <N>
 - Items whose source changed after the link was created are listed as `changed at the source` and need a new link; when nothing else is unfinished, the download stops and automatically removes verified temporary files while keeping completed files.
 - When a share has stopped, ask for a new link; once confirmed while owning the operation, verified temporary data is automatically removed while keeping completed files.
 - `resume list -o <directory>` shows recovery state, blocked items and the `operation_id` for `resume retry --operation`.
-- `resume discard` confirms the selected operation before removing its verified scratch files. Published files and unrecognized entries remain in place.
+- `resume discard` confirms the selected operation before removing its verified scratch files. Published files and unrecognized entries remain in place. If cleanup stays pending, close apps using the files and inspect `.windshare-tmp/<operation-id>/` for unclaimed stages before retrying.
 - Discarding unfinished output that delivered no files (automatically when a new link is needed, by the interactive discard choice, or by `resume discard`) also removes its verified result folder if it holds nothing but empty directories, so the next download of that folder keeps its name. Cleanup is best effort and never deletes files or links; finished downloads (including missing-`--only` selections and pending scratch cleanup retries) keep delivered empty directories.
 
 Ctrl-C, SIGTERM, and SIGHUP request graceful shutdown and return the command's normal exit status. Repeated SIGTERM/SIGHUP keep cleanup running; a second Ctrl-C forces exit 130. `nohup` keeps ignoring SIGHUP.

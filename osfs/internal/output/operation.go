@@ -321,7 +321,7 @@ func (a *Authority) initializeOperationDirLocked(
 		_, _ = removeMatchingFile(opDir, taskLockFileName, intent.OperationID().Bytes())
 		_ = opDir.Close()
 		if journal != nil {
-			_ = planScratchCleanup(opDir, journal.state, a.diagnostics).retire(ctrlDir, opDirName, nil)
+			_ = planScratchCleanup(opDir, journal.state, a.diagnostics).retire(ctrlDir, opDirName, retireScratchOnly, nil)
 		} else {
 			_ = containerfs.RemoveEmptyChildDir(ctrlDir, opDirName)
 		}

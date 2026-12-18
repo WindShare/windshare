@@ -12,15 +12,13 @@ import (
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
-// Ordinary resume accepts bounded samples on volatile volumes. Reclaiming
-// a displaced slot or deleting a closed writer requires independent identity.
+// Only a checkpoint carries source lineage and reusable progress. A scratch
+// claim can outlive it, but cannot authorize either resume or publication.
 type stageEvidence struct {
-	fileID     catalog.FileID
-	identity   nativeObjectID
+	scratchClaim
 	source     content.RevisionSourceEvidence
 	generation uint64
 	ranges     content.RangeSet
-	matches    func(*os.File, uint64) (bool, error)
 }
 
 func (p partialEntry) evidence() stageEvidence {
@@ -29,12 +27,9 @@ func (p partialEntry) evidence() stageEvidence {
 		return stageEvidence{}
 	}
 	return stageEvidence{
-		fileID: p.FileID, identity: p.StageIdentity,
-		source:     content.RevisionSourceEvidence{FileRevision: p.Revision, ExactSize: p.ExactSize, SourceMetadata: p.Metadata},
-		generation: p.CheckpointGen, ranges: ranges,
-		matches: func(file *os.File, size uint64) (bool, error) {
-			return validatePartialStage(file, size, p.ExactSize, p.Ranges, p.Fingerprint)
-		},
+		scratchClaim: p.claim(),
+		source:       content.RevisionSourceEvidence{FileRevision: p.Revision, ExactSize: p.ExactSize, SourceMetadata: p.Metadata},
+		generation:   p.CheckpointGen, ranges: ranges,
 	}
 }
 
@@ -44,46 +39,44 @@ func (p publishingEntry) evidence() stageEvidence {
 		return stageEvidence{}
 	}
 	return stageEvidence{
-		fileID: p.FileID, identity: p.PublicationIdentity,
-		source:     content.RevisionSourceEvidence{FileRevision: p.Revision, ExactSize: p.ExactSize, SourceMetadata: p.Metadata},
-		generation: p.CheckpointGen, ranges: ranges, matches: p.matchesStage,
+		scratchClaim: p.claim(),
+		source:       content.RevisionSourceEvidence{FileRevision: p.Revision, ExactSize: p.ExactSize, SourceMetadata: p.Metadata},
+		generation:   p.CheckpointGen, ranges: ranges,
 	}
 }
 
-// Volatile volumes can resume from samples. A different persistent ID
-// proves a replacement even when all sampled bytes happen to match.
-func (e stageEvidence) canResume(file *os.File, identify func(*os.File) (nativeObjectID, error)) (bool, error) {
-	if e.matches == nil {
-		return false, nil
-	}
-	if e.identity.Valid() {
+type identityRequirement uint8
+
+const (
+	allowSampledIdentity identityRequirement = iota
+	requirePersistentIdentity
+)
+
+// A missing capability permits bounded samples. An I/O error must remain
+// retryable, and a conflicting identity always vetoes a sample match.
+func (c scratchClaim) verify(file *os.File, identify func(*os.File) (nativeObjectID, error), requirement identityRequirement) (bool, error) {
+	if c.identity.Valid() {
 		id, err := identify(file)
-		if err != nil || (id.Valid() && id != e.identity) {
+		if err != nil || (id.Valid() && id != c.identity) {
 			return false, err
 		}
-	}
-	return inspectStageFile(file, e.matches)
-}
-
-// A resumable file can extend beyond its last checkpoint after a crash.
-// Only an extent fully explained by that checkpoint is safe to discard offline.
-func (e stageEvidence) canDiscard(file *os.File) (bool, error) {
-	info, err := file.Stat()
-	if err != nil || info.Size() < 0 || uint64(info.Size()) != maxRangeEnd(e.ranges.Ranges()) {
-		return false, err
-	}
-	return e.identifies(file, containerfs.NativePublicationIdentity)
-}
-
-func (e stageEvidence) identifies(file *os.File, identify func(*os.File) (nativeObjectID, error)) (bool, error) {
-	if !e.identity.Valid() {
+		if !id.Valid() && requirement == requirePersistentIdentity {
+			return false, nil
+		}
+	} else if requirement == requirePersistentIdentity {
 		return false, nil
 	}
-	id, err := identify(file)
-	if err != nil || id != e.identity {
-		return false, err
+	return inspectStageFile(file, c.matches)
+}
+
+func (e stageEvidence) canResume(file *os.File, identify func(*os.File) (nativeObjectID, error)) (bool, error) {
+	if e.generation == 0 {
+		return false, nil
 	}
-	return inspectStageFile(file, e.matches)
+	// A paused writer can reuse verified ranges even if its tail changed.
+	// Only bytes explicitly covered by those ranges are trusted.
+	e.limit = e.source.ExactSize
+	return e.verify(file, identify, allowSampledIdentity)
 }
 
 func (j *taskJournal) evidenceFor(fileID catalog.FileID, path, name string) stageEvidence {
@@ -115,7 +108,7 @@ func (s *Session) restoreGuardedStageLocked(ctx context.Context, file transfer.M
 	if err != nil {
 		return transfer.FileStart{}, true, wrapFileFault(ctx, transferfault.OutputStateIO, "open guarded stage", err)
 	}
-	valid, err := proof.identifies(part, s.identifyFile)
+	valid, err := proof.verify(part, s.identifyFile, requirePersistentIdentity)
 	if !valid || err != nil {
 		err = errors.Join(err, part.Close())
 		s.traceCheckpointDecision(guard.FileID, "retained", "guard_unverified", err)

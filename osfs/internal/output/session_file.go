@@ -426,14 +426,6 @@ func (s *Session) recoverStageLocked(
 	return containerfs.StagedFile{}, start, err
 }
 
-func (pub publishingEntry) matchesStage(part *os.File, size uint64) (bool, error) {
-	if size != pub.ExactSize {
-		return false, nil
-	}
-	fp, err := samplePublicationFingerprint(part, size)
-	return err == nil && fp == pub.Fingerprint, err
-}
-
 func (s *Session) handleRevisionMismatchLocked(
 	file transfer.MaterializationFile,
 	prevEvidence content.RevisionSourceEvidence,

@@ -55,7 +55,7 @@ type journalRecord struct {
 	Attempt           uint32 `json:"att,omitempty"`
 	Directory         bool   `json:"dir,omitempty"`
 
-	// File state records ("partial", "publishing", "guard", "delivered", "retired")
+	// File state records ("partial", "publishing", "guard", "delivered", "retired", "scratch", "unlinked", "writer")
 	FileID              string          `json:"fid,omitempty"`
 	Path                string          `json:"path,omitempty"`
 	Revision            string          `json:"rev,omitempty"`
@@ -68,6 +68,8 @@ type journalRecord struct {
 	Fingerprint         string          `json:"fp,omitempty"`
 	PublicationIdentity nativeObjectID  `json:"pub_id,omitempty"`
 	StageIdentity       nativeObjectID  `json:"stage_id,omitempty"`
+	ClosedExtent        *uint64         `json:"closed_extent,omitempty"`
+	ExtentLimit         uint64          `json:"extent_limit,omitempty"`
 }
 
 // taskHeader holds the immutable creation fields persisted on the first record
@@ -108,6 +110,7 @@ func (meta taskMeta) preservesResultRoot() bool {
 }
 
 type partialEntry struct {
+	ClosedExtent  *uint64
 	StageIdentity nativeObjectID
 	FileID        catalog.FileID
 	Path          string
@@ -119,6 +122,10 @@ type partialEntry struct {
 	CheckpointGen uint64
 	BlockedReason transfer.ItemBlockReason
 	Fingerprint   [stageFingerprintBytes]byte
+}
+
+func (p partialEntry) validExtent(extent *uint64) bool {
+	return extent == nil || (*extent <= p.ExactSize && *extent >= maxRangeEnd(p.Ranges))
 }
 
 func newPartialEntry(binding transfer.MaterializedFileBinding, path, partName string) partialEntry {
@@ -170,6 +177,7 @@ type journalState struct {
 	meta       taskMeta
 	names      map[string]NameMapping
 	guards     map[string]stageGuard
+	scratch    map[string]scratchClaim
 	partials   map[string]partialEntry
 	publishing map[string]publishingEntry
 	delivered  map[string]deliveredEntry
@@ -201,7 +209,21 @@ func (s *journalState) apply(rec journalRecord) error {
 			(reason != 0 && reason != transfer.ItemBlockOwnedObjectUnknown && reason != transfer.ItemBlockPublicationAmbiguous) {
 			return fmt.Errorf("%w: invalid stage guard", errJournalCorrupt)
 		}
+		delete(s.scratch, rec.PartName)
 		s.guards[rec.Path] = stageGuard{FileID: id, Path: rec.Path, PartName: rec.PartName, Reason: reason}
+		return nil
+	case "scratch":
+		return s.applyScratch(rec)
+	case "writer":
+		p, ok := s.partials[rec.Path]
+		if !ok || rec.PartName != p.PartName || !p.validExtent(rec.ClosedExtent) {
+			return errJournalCorrupt
+		}
+		p.ClosedExtent = rec.ClosedExtent
+		s.partials[rec.Path] = p
+		return nil
+	case "unlinked":
+		delete(s.scratch, rec.PartName)
 		return nil
 	case "partial":
 		return s.applyPartial(rec)
@@ -210,6 +232,7 @@ func (s *journalState) apply(rec journalRecord) error {
 	case "delivered":
 		return s.applyDelivered(rec)
 	case "retired":
+		s.replaceStage(rec.Path, rec.PartName)
 		delete(s.guards, rec.Path)
 		delete(s.partials, rec.Path)
 		delete(s.publishing, rec.Path)
@@ -320,6 +343,7 @@ func (s *journalState) applyPartial(rec journalRecord) error {
 		return fmt.Errorf("%w: partial record missing stage fingerprint", errJournalCorrupt)
 	}
 	entry := partialEntry{
+		ClosedExtent:  rec.ClosedExtent,
 		StageIdentity: rec.StageIdentity,
 		FileID:        fid,
 		Path:          rec.Path,
@@ -335,10 +359,14 @@ func (s *journalState) applyPartial(rec journalRecord) error {
 	if rec.PublicationIdentity != "" {
 		return fmt.Errorf("%w: partial record with publication identity", errJournalCorrupt)
 	}
+	if !entry.validExtent(rec.ClosedExtent) {
+		return fmt.Errorf("%w: invalid closed extent", errJournalCorrupt)
+	}
 	if rec.CheckpointGen == 0 || (rec.StageIdentity != "" && !rec.StageIdentity.Valid()) ||
 		(entry.BlockedReason != 0 && entry.BlockedReason != transfer.ItemBlockRevisionConflict) {
 		return fmt.Errorf("%w: invalid partial evidence", errJournalCorrupt)
 	}
+	s.replaceStage(rec.Path, rec.PartName)
 	delete(s.guards, rec.Path)
 	delete(s.publishing, rec.Path)
 	s.partials[rec.Path] = entry
@@ -359,6 +387,7 @@ func (s *journalState) applyPublishing(rec journalRecord) error {
 		(rec.PublicationIdentity != "" && !rec.PublicationIdentity.Valid()) {
 		return fmt.Errorf("%w: invalid publishing record", errJournalCorrupt)
 	}
+	s.replaceStage(rec.Path, rec.PartName)
 	delete(s.guards, rec.Path)
 	delete(s.partials, rec.Path)
 	s.publishing[rec.Path] = publishingEntry{
@@ -387,6 +416,13 @@ func (s *journalState) applyDelivered(rec journalRecord) error {
 	}
 	if rec.Path == "" {
 		return fmt.Errorf("%w: invalid delivered record", errJournalCorrupt)
+	}
+	// A one-shot writer can publish at a logical path whose old partial
+	// failed verification. The receipt only consumes its own publication.
+	if p, ok := s.partials[rec.Path]; ok {
+		if _, guarded := s.guards[rec.Path]; !guarded {
+			s.retainScratch(p.PartName, p.claim())
+		}
 	}
 	delete(s.guards, rec.Path)
 	delete(s.partials, rec.Path)
@@ -487,6 +523,7 @@ func partialToRecord(entry partialEntry) journalRecord {
 	}
 	return journalRecord{
 		Kind:          "partial",
+		ClosedExtent:  entry.ClosedExtent,
 		StageIdentity: entry.StageIdentity,
 		FileID:        hex.EncodeToString(entry.FileID.Bytes()),
 		Path:          entry.Path,

@@ -131,8 +131,12 @@ func stageRangeSampleWindows(ranges []content.Range) []content.Range {
 // mtime preserves crash recovery after later in-place writes while catching
 // restored, sync-replaced, or zeroed staging files in bounded O(1) I/O.
 func sampleStageRangesFingerprint(reader io.ReaderAt, ranges []content.Range) ([stageFingerprintBytes]byte, error) {
+	return sampleRangesAt(reader, 0, ranges)
+}
+
+func sampleRangesAt(reader io.ReaderAt, base uint64, ranges []content.Range) ([stageFingerprintBytes]byte, error) {
 	for _, r := range ranges {
-		if r.Offset >= r.End {
+		if r.Offset < base || r.Offset >= r.End {
 			return [stageFingerprintBytes]byte{}, content.ErrNonCanonicalRange
 		}
 	}
@@ -154,7 +158,7 @@ func sampleStageRangesFingerprint(reader io.ReaderAt, ranges []content.Range) ([
 	buf := make([]byte, stageSampleBytes)
 	for _, w := range windows {
 		slice := buf[:w.End-w.Offset]
-		n, err := reader.ReadAt(slice, int64(w.Offset))
+		n, err := reader.ReadAt(slice, int64(w.Offset-base))
 		if n != len(slice) || (err != nil && !errors.Is(err, io.EOF)) {
 			if err == nil {
 				err = io.ErrUnexpectedEOF
@@ -258,6 +262,13 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 	if err != nil {
 		return err
 	}
+	// Admission alone cannot explain a new tail. Lift the pause boundary
+	// just before the resumed writer can first extend the file.
+	if tx.stage.ownership == stageRecovered && tx.unpersistedBytes == 0 {
+		if err := tx.session.op.journal.setClosedExtent(tx.canonicalPath, tx.stage.Name(), nil); err != nil {
+			return journalAdmissionFailure(err)
+		}
+	}
 	firstRetryWrite, err := tx.writeStageLocked(data, int64(offset))
 	if errors.Is(err, errJournalTailDirty) {
 		return journalAdmissionFailure(err)
@@ -265,8 +276,17 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 	if err != nil {
 		return wrapFileFault(ctx, transferfault.OutputStateIO, "write staged file range", err)
 	}
+	initialLargeWrite := tx.exactSize >= SmallFileThreshold && tx.persistedGen == 0 && tx.accepted.IsEmpty() && !firstRetryWrite
 	tx.accepted = merged
 	tx.unpersistedBytes += uint64(len(data))
+	if initialLargeWrite {
+		if err := tx.claimInitialWriteLocked(offset, data); err != nil {
+			tx.session.traceStageCleanupFailure(tx.binding.FileID(), "initial_claim_failed", err)
+			if journalUnavailable(err) {
+				return journalAdmissionFailure(err)
+			}
+		}
+	}
 	if firstRetryWrite {
 		// Waiting for Accept or Commit would leave our own file occupying a
 		// slot that recovery must still treat as unowned after a restart.
@@ -360,6 +380,10 @@ func (tx *fileTransaction) Checkpoint(ctx context.Context) (transfer.VerifiedRan
 }
 
 func (tx *fileTransaction) persistLocked() error {
+	return tx.persistCheckpointLocked(false)
+}
+
+func (tx *fileTransaction) persistCheckpointLocked(closing bool) error {
 	if err := tx.stage.File().Sync(); err != nil {
 		return err
 	}
@@ -377,6 +401,13 @@ func (tx *fileTransaction) persistLocked() error {
 		return err
 	}
 	partial := newPartialEntry(tx.binding, tx.canonicalPath, tx.stage.Name())
+	if closing {
+		extent := maxRangeEnd(ranges)
+		if tx.stage.ownership == stageRecovered {
+			extent = uint64(info.Size())
+		}
+		partial.ClosedExtent = &extent
+	}
 	partial.StageIdentity = tx.checkpointIdentityLocked()
 	partial.CheckpointGen = tx.persistedGen + 1
 	partial.Ranges = ranges
@@ -679,7 +710,7 @@ func (tx *fileTransaction) Retire(ctx context.Context) (transfer.FileSettlement,
 	if err := errors.Join(removeErr, closeErr); err != nil {
 		return transfer.FileSettlement{}, wrapFileFaultError(transferfault.OutputStateIO, "retire staged file", err)
 	}
-	if err := tx.session.op.journal.recordRetired(tx.binding.FileID(), tx.canonicalPath); err != nil {
+	if err := tx.session.op.journal.recordRetired(tx.binding.FileID(), tx.canonicalPath, tx.stage.Name()); err != nil {
 		return transfer.FileSettlement{}, wrapFileFaultError(transferfault.OutputStateIO, "retire staged file", err)
 	}
 	settlement, err := transfer.NewFailedFileSettlement(tx.binding)

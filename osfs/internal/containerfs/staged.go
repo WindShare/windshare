@@ -130,6 +130,16 @@ func (s *StagedFile) VerifySize(expected uint64) error {
 	return nil
 }
 
+// CreatedSize rejects changes made outside the exclusive writer, including
+// growth between a failed unlink and saving its retry evidence.
+func (s *StagedFile) CreatedSize() (uint64, error) {
+	if s.file == nil || s.writerExtent == unknownWriterExtent {
+		return 0, fs.ErrInvalid
+	}
+	size := uint64(s.writerExtent)
+	return size, s.VerifySize(size)
+}
+
 // RemoveCreation leaves Close to the caller so best-effort cleanup can never
 // mask a writer close failure. A matching handle alone cannot exclude a resize.
 func (s *StagedFile) RemoveCreation() error {

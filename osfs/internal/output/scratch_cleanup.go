@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/windshare/windshare/core/diagnostics"
@@ -14,35 +15,20 @@ import (
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
-// Task scratch is flat. Only live journal evidence can authorize removing a
-// closed writer. No directory, suffix or deterministic name grants ownership.
+var errUnclaimedStage = errors.New("osfs: staged file has no verified owner")
+
 type scratchCleanup struct {
 	dir    *containerfs.Dir
 	meta   taskMeta
-	stages map[string]stageEvidence
+	stages map[string]scratchClaim
 	sink   diagnostics.Sink
 }
 
 func planScratchCleanup(dir *containerfs.Dir, state journalState, sink diagnostics.Sink) scratchCleanup {
-	plan := scratchCleanup{dir: dir, meta: state.meta, sink: sink}
-	if len(state.partials)+len(state.publishing) == 0 {
-		return plan
-	}
-	plan.stages = make(map[string]stageEvidence, len(state.partials)+len(state.publishing))
-	for path, p := range state.partials {
-		if _, guarded := state.guards[path]; !guarded {
-			plan.stages[p.PartName] = p.evidence()
-		}
-	}
-	for path, p := range state.publishing {
-		if _, guarded := state.guards[path]; !guarded {
-			plan.stages[p.PartName] = p.evidence()
-		}
-	}
-	return plan
+	return scratchCleanup{dir: dir, meta: state.meta, stages: state.cleanupClaims(), sink: sink}
 }
 
-func (plan scratchCleanup) retire(ctrl *containerfs.Dir, name string, beforeJournal func() error) error {
+func (plan scratchCleanup) retire(ctrl *containerfs.Dir, name string, mode retirementMode, beforeJournal func() error) error {
 	dir, err := containerfs.OpenChildDir(ctrl, name)
 	if errors.Is(err, fs.ErrNotExist) {
 		if beforeJournal != nil {
@@ -57,7 +43,7 @@ func (plan scratchCleanup) retire(ctrl *containerfs.Dir, name string, beforeJour
 	if !ok || !dir.SameDirectory(plan.dir) {
 		return errors.Join(ErrOperationChanged, dir.Close())
 	}
-	retained, err := plan.removeOwned(dir, id, beforeJournal)
+	retained, err := plan.removeOwned(dir, id, mode, beforeJournal)
 	if err = errors.Join(err, dir.Close()); err != nil {
 		return err
 	}
@@ -70,7 +56,7 @@ func (plan scratchCleanup) retire(ctrl *containerfs.Dir, name string, beforeJour
 	return containerfs.RemoveEmptyChildDir(ctrl, name)
 }
 
-func (plan scratchCleanup) removeOwned(dir *containerfs.Dir, id receivecontract.OperationID, beforeJournal func() error) (bool, error) {
+func (plan scratchCleanup) removeOwned(dir *containerfs.Dir, id receivecontract.OperationID, mode retirementMode, beforeJournal func() error) (bool, error) {
 	names, err := containerfs.ReadDirNames(dir)
 	if err != nil || len(names) == 0 {
 		return false, err
@@ -87,27 +73,21 @@ func (plan scratchCleanup) removeOwned(dir *containerfs.Dir, id receivecontract.
 	// Keep the header and reservation until every verified stage was removed.
 	// A sharing violation must remain retryable with the same operation ID.
 	retained := false
+	var unresolved error
 	for _, name := range names {
 		if name == journalFileName {
 			continue
 		}
-		var removed bool
-		if name == taskLockFileName {
-			removed, err = removeMatchingFile(dir, name, id.Bytes())
-		} else if proof, ok := plan.stages[name]; ok && proof.identity.Valid() {
-			removed, err = removeScratchFile(dir, name, proof.canDiscard)
-			decision := "removed"
-			if !removed {
-				decision = "retained"
-			}
-			class, _ := ClassifyNativeError(err)
-			emitTrace(plan.sink, traceEvent{component: "file", operation: "cleanup_stage", decision: decision,
-				fileID: proof.fileID, operationID: id, intentDigest: header.Intent.Digest(), failed: err != nil, nativeClass: class})
-		}
-		if err != nil {
+		removed, err := plan.removeEntry(dir, id, name, mode)
+		if errors.Is(err, errUnclaimedStage) {
+			unresolved = err
+		} else if err != nil {
 			return retained, errors.Join(err, journal.Close())
 		}
 		retained = retained || !removed
+	}
+	if unresolved != nil {
+		return true, errors.Join(unresolved, journal.Close())
 	}
 	if retained && !hasRetirementReceipt(dir, id, names) {
 		if err := markPreserved(dir, id); err != nil {
@@ -120,6 +100,34 @@ func (plan scratchCleanup) removeOwned(dir *containerfs.Dir, id receivecontract.
 		}
 	}
 	return retained, errors.Join(containerfs.UnlinkVerifiedFile(dir, journalFileName, journal), journal.Close())
+}
+
+func (plan scratchCleanup) removeEntry(dir *containerfs.Dir, id receivecontract.OperationID, name string, mode retirementMode) (bool, error) {
+	if name == taskLockFileName {
+		return removeMatchingFile(dir, name, id.Bytes())
+	}
+	if proof, ok := plan.stages[name]; ok && managedStageName(name, proof.fileID) {
+		removed, err := removeScratchFile(dir, name, proof.canDiscard)
+		decision := "removed"
+		if !removed {
+			decision = "retained"
+		}
+		class, _ := ClassifyNativeError(err)
+		emitTrace(plan.sink, traceEvent{component: "file", operation: "cleanup_stage", decision: decision,
+			fileID: proof.fileID, operationID: id, intentDigest: plan.meta.Intent.Digest(), failed: err != nil, nativeClass: class})
+		return removed, err
+	}
+	// A small writer can die before its first journal append. Surface
+	// its location on explicit discard while still removing other claims.
+	if _, possible := parseStageName(name); !possible || mode != retireDiscardOutput {
+		return false, nil
+	}
+	kind, _, err := containerfs.LstatChild(dir, name)
+	if err != nil || kind != containerfs.EntryRegularFile {
+		return kind == containerfs.EntryAbsent, err
+	}
+	emitTrace(plan.sink, traceEvent{component: "file", operation: "cleanup_stage", decision: "unclaimed", operationID: id, failed: true})
+	return false, &os.PathError{Op: "verify staged file", Path: filepath.Join(dir.Path(), name), Err: errUnclaimedStage}
 }
 
 func removeScratchFile(dir *containerfs.Dir, name string, verify func(*os.File) (bool, error)) (bool, error) {

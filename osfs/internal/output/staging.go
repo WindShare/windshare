@@ -13,7 +13,10 @@ import (
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
-const attemptIDBytes = 16
+const (
+	attemptPrefix  = "attempt"
+	attemptIDBytes = 16
+)
 
 type stageOwnership uint8
 
@@ -62,10 +65,13 @@ func (tx *fileTransaction) retireStageLocked() error {
 			return err
 		}
 	case stageRecovered:
-		// Permission to reuse sampled bytes does not grant permission to
-		// delete a backup-restored file with a different native identity.
+		// This handle was admitted from an ordinary checkpoint. A known
+		// replacement still vetoes retirement even on a sample match.
 		proof := j.evidenceFor(tx.binding.FileID(), tx.canonicalPath, tx.stage.Name())
-		owned, err := proof.identifies(tx.stage.File(), tx.session.identifyFile)
+		if proof.generation == 0 {
+			return errStageDisplaced
+		}
+		owned, err := proof.verify(tx.stage.File(), tx.session.identifyFile, allowSampledIdentity)
 		if err != nil {
 			return err
 		}
@@ -147,7 +153,7 @@ func (s *Session) newAttemptLocked() (containerfs.StagedFile, error) {
 	if _, err := io.ReadFull(s.authority.random, id[:]); err != nil {
 		return containerfs.StagedFile{}, err
 	}
-	return containerfs.NewStagedFile(s.op.opDir, "attempt-"+hex.EncodeToString(id[:])+".part", nil), nil
+	return containerfs.NewStagedFile(s.op.opDir, attemptPrefix+"-"+hex.EncodeToString(id[:])+".part", nil), nil
 }
 
 func (s *Session) beginGuardedRetryLocked(
@@ -267,17 +273,27 @@ func (tx *fileTransaction) removeUnreferencedCreationLocked() {
 		}
 		return
 	}
-	if err := tx.stage.RemoveCreation(); err != nil {
-		reason := "remove_failed"
-		switch {
-		case errors.Is(err, errStageSizeMismatch):
-			reason = "stage_resized"
-			tx.stage.ownership = stageDisplaced
-		case errors.Is(err, errStageDisplaced):
-			reason = "stage_displaced"
-			tx.stage.ownership = stageDisplaced
+	err = tx.stage.RemoveCreation()
+	if err == nil {
+		if err := tx.session.op.journal.forgetScratch(tx.stage.Name()); err != nil {
+			tx.session.traceStageCleanupFailure(tx.binding.FileID(), "forget_cleanup_claim", err)
 		}
-		tx.session.traceStageCleanupFailure(tx.binding.FileID(), reason, err)
+		return
+	}
+	reason := "remove_failed"
+	switch {
+	case errors.Is(err, errStageSizeMismatch):
+		reason = "stage_resized"
+		tx.stage.ownership = stageDisplaced
+	case errors.Is(err, errStageDisplaced):
+		reason = "stage_displaced"
+		tx.stage.ownership = stageDisplaced
+	}
+	tx.session.traceStageCleanupFailure(tx.binding.FileID(), reason, err)
+	if tx.stage.ownership != stageDisplaced {
+		if saveErr := tx.claimBlockedRemovalLocked(); saveErr != nil {
+			tx.session.traceStageCleanupFailure(tx.binding.FileID(), "save_cleanup_claim", saveErr)
+		}
 	}
 }
 
@@ -299,10 +315,30 @@ func (tx *fileTransaction) closeUnpublishedStageLocked(cause error) error {
 
 func (tx *fileTransaction) closeStageForPauseLocked() error {
 	var persistErr error
-	if tx.stage.File() != nil && (tx.unpersistedBytes > 0 || (tx.persistedGen == 0 && !tx.accepted.IsEmpty())) {
-		persistErr = tx.persistLocked()
+	switch {
+	case tx.stage.File() == nil:
+	case tx.unpersistedBytes > 0 || (tx.persistedGen == 0 && !tx.accepted.IsEmpty()):
+		persistErr = tx.persistCheckpointLocked(true)
+	case tx.persistedGen > 0:
+		persistErr = tx.sealCheckpointLocked()
 	}
 	return tx.finishPrivateStageLocked(persistErr)
+}
+
+func (tx *fileTransaction) sealCheckpointLocked() error {
+	extent := maxRangeEnd(tx.persisted.Ranges())
+	if tx.stage.ownership == stageRecovered {
+		// A recovered writer may still have a crash tail even when the
+		// new session paused before accepting another range.
+		info, err := tx.stage.File().Stat()
+		if err != nil {
+			return err
+		}
+		if info.Size() >= 0 && uint64(info.Size()) <= tx.exactSize {
+			extent = max(extent, uint64(info.Size()))
+		}
+	}
+	return tx.session.op.journal.setClosedExtent(tx.canonicalPath, tx.stage.Name(), &extent)
 }
 
 // A rejected publishing intent may be newer than the last range checkpoint.

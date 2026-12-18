@@ -319,6 +319,25 @@ func (j *taskJournal) recordPartial(entry partialEntry, syncNow bool) error {
 	return j.appendLocked(partialToRecord(entry), syncNow)
 }
 
+// Only a pause without new ranges or the first resume of a paused writer
+// needs a separate transition. Batch it with the next journal flush.
+func (j *taskJournal) setClosedExtent(path, name string, extent *uint64) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	p, ok := j.state.partials[path]
+	// Reopening and pausing without writing must not legitimize bytes
+	// added externally while the writer was closed.
+	if !ok || p.PartName != name || (p.ClosedExtent == nil) == (extent == nil) {
+		return nil
+	}
+	if _, guarded := j.state.guards[path]; guarded {
+		return nil
+	}
+	// Repeating every saved range here would amplify the cost of opening
+	// a fragmented download, especially when space is already scarce.
+	return j.appendLocked(journalRecord{Kind: "writer", Path: path, PartName: name, ClosedExtent: extent}, false)
+}
+
 func (j *taskJournal) recordPublishing(entry publishingEntry, syncNow bool) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -331,15 +350,18 @@ func (j *taskJournal) recordDelivered(entry deliveredEntry, syncNow bool) error 
 	return j.appendLocked(deliveredToRecord(entry), syncNow)
 }
 
-func (j *taskJournal) recordRetired(fileID catalog.FileID, path string) error {
+func (j *taskJournal) recordRetired(fileID catalog.FileID, path, partName string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	_, hasPartial := j.state.partials[path]
 	_, hasPublishing := j.state.publishing[path]
-	if _, guarded := j.state.guards[path]; !guarded && !hasPartial && !hasPublishing {
+	_, hasClaim := j.state.scratch[partName]
+	if _, guarded := j.state.guards[path]; !guarded && !hasPartial && !hasPublishing && !hasClaim {
 		return nil
 	}
-	return j.appendLocked(retiredRecord(fileID, path), false)
+	rec := retiredRecord(fileID, path)
+	rec.PartName = partName
+	return j.appendLocked(rec, false)
 }
 
 func retiredRecord(fileID catalog.FileID, path string) journalRecord {
@@ -497,7 +519,7 @@ func (j *taskJournal) shouldCompactLocked() bool {
 	if j.state.meta.cleanupPending() {
 		return false
 	}
-	live := 1 + len(j.state.guards) + len(j.state.names) + len(j.state.partials) + len(j.state.publishing) + len(j.state.delivered)
+	live := 1 + len(j.state.scratch) + len(j.state.guards) + len(j.state.names) + len(j.state.partials) + len(j.state.publishing) + len(j.state.delivered)
 	return j.state.lineCount >= journalCompactMinLines && j.state.lineCount > 2*live
 }
 
@@ -525,6 +547,11 @@ func (j *taskJournal) compactLocked() error {
 	}
 	for _, m := range j.state.names {
 		if err := writeRec(nameToRecord(m)); err != nil {
+			return err
+		}
+	}
+	for name, claim := range j.state.scratch {
+		if err := writeRec(claim.record(name)); err != nil {
 			return err
 		}
 	}
@@ -628,8 +655,10 @@ func isValidOpDirName(name string) (receivecontract.OperationID, bool) {
 	return id, true
 }
 
+const locatorPrefixBytes = 8
+
 func partFileName(fileID catalog.FileID, locatorDigest transfer.MaterializationLocatorDigest) string {
-	return hex.EncodeToString(fileID.Bytes()) + "-" + hex.EncodeToString(locatorDigest[:8]) + ".part"
+	return hex.EncodeToString(fileID.Bytes()) + "-" + hex.EncodeToString(locatorDigest[:locatorPrefixBytes]) + ".part"
 }
 
 func isEmptyDir(dir *containerfs.Dir) (bool, error) {

@@ -310,7 +310,7 @@ func removeOperationLocked(
 	scratch scratchCleanup,
 	beforeJournal func() error,
 ) (removeErr, closeErr error) {
-	removeErr = scratch.retire(ctrlDir, opDirName, beforeJournal)
+	removeErr = scratch.retire(ctrlDir, opDirName, mode, beforeJournal)
 	if removeErr != nil {
 		// Record cleanup-pending only on the failure path so normal completion
 		// and discard pay zero extra journal writes or fsyncs, while subsequent

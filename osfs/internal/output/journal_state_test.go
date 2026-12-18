@@ -44,9 +44,8 @@ func TestReopenTruncatesValidTrailingRecordMissingNewline(t *testing.T) {
 	if err := tx.WriteRange(ctx, partSize, chunk); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Checkpoint(ctx); err != nil {
-		t.Fatal(err)
-	}
+	// Pause writes the second checkpoint. Tear that checkpoint itself,
+	// without appending any later writer transitions.
 	if _, err := tx.Pause(ctx); err != nil {
 		t.Fatal(err)
 	}
