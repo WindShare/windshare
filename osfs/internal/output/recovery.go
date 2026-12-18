@@ -150,7 +150,7 @@ func (inv RecoveryInventory) Summaries() []RecoverySummary { return slices.Clone
 func (inv RecoveryInventory) UnknownEntries() bool         { return inv.unknownEntries }
 
 // Recovery inspects and discards retained native receive state under RootPath.
-// It binds no handles until List or Discard is called, and releases them on return.
+// Each call reacquires the destination and releases its handles before returning.
 type Recovery struct {
 	RootPath    string
 	Diagnostics diagnostics.Sink
@@ -162,41 +162,72 @@ func ListOperations(ctx context.Context, rootPath string) (RecoveryInventory, er
 	return Recovery{RootPath: rootPath}.List(ctx)
 }
 
-func (r Recovery) List(ctx context.Context) (RecoveryInventory, error) {
-	rootPath := r.RootPath
+// Discovery and lookup must read under the same directory lock as admission
+// and retirement. A missing control directory is an empty registry for both.
+func readRegistry[T any](ctx context.Context, rootPath string, empty T, read func(root, ctrlDir *containerfs.Dir) (T, error)) (T, error) {
+	var zero T
 	if ctx == nil {
-		return RecoveryInventory{}, ErrInvalidContract
+		return zero, ErrInvalidContract
 	}
 	if err := ctx.Err(); err != nil {
-		return RecoveryInventory{}, err
+		return zero, err
 	}
 	if rootPath == "" || !filepath.IsAbs(rootPath) {
-		return RecoveryInventory{}, transfer.ErrInvalidOutputBinding
+		return zero, transfer.ErrInvalidOutputBinding
 	}
 	root, err := containerfs.OpenExistingContainer(filepath.Clean(rootPath))
 	if err != nil {
-		return RecoveryInventory{}, diagnoseDestinationBindingFailure(bindingStepOpenContainer, err)
+		return zero, diagnoseDestinationBindingFailure(bindingStepOpenContainer, err)
 	}
 	defer root.Close()
 
 	dirLock, err := containerfs.AcquireDirLock(root)
 	if err != nil {
-		return RecoveryInventory{}, DiagnoseFailure(FailureInventory, err)
+		return zero, DiagnoseFailure(FailureInventory, err)
 	}
 	defer dirLock.Close()
 
 	ctrlDir, err := containerfs.OpenChildDir(root, ControlDirName)
 	if errors.Is(err, fs.ErrNotExist) {
-		return RecoveryInventory{status: RecoveryListReady}, nil
+		return empty, nil
 	}
 	if err != nil {
 		if errors.Is(err, ErrUnsafeNamespace) {
-			return RecoveryInventory{}, DiagnoseFailure(FailureDestinationBinding, err)
+			return zero, DiagnoseFailure(FailureDestinationBinding, err)
 		}
-		return RecoveryInventory{}, DiagnoseFailure(FailureInventory, err)
+		return zero, DiagnoseFailure(FailureInventory, err)
 	}
 	defer ctrlDir.Close()
 
+	return read(root, ctrlDir)
+}
+
+// Lookup opens only the requested journal, even if an unrelated entry in the
+// registry cannot be read.
+func (r Recovery) Lookup(ctx context.Context, id receivecontract.OperationID) (RecoverySummary, error) {
+	if id.IsZero() {
+		return RecoverySummary{}, ErrInvalidContract
+	}
+	absent := absentOperation(id)
+	return readRegistry(ctx, r.RootPath, absent, func(root, ctrlDir *containerfs.Dir) (RecoverySummary, error) {
+		opDir, err := containerfs.OpenChildDir(ctrlDir, hex.EncodeToString(id.Bytes()))
+		if errors.Is(err, fs.ErrNotExist) {
+			return absent, nil
+		}
+		if err != nil {
+			return RecoverySummary{}, DiagnoseFailure(FailureLookup, err)
+		}
+		defer opDir.Close()
+		summary, err := inspectOperationDir(root, id, opDir)
+		return summary, DiagnoseFailure(FailureInventory, err)
+	})
+}
+
+func (r Recovery) List(ctx context.Context) (RecoveryInventory, error) {
+	return readRegistry(ctx, r.RootPath, RecoveryInventory{status: RecoveryListReady}, listRegistry)
+}
+
+func listRegistry(root, ctrlDir *containerfs.Dir) (RecoveryInventory, error) {
 	names, err := containerfs.ReadDirNames(ctrlDir)
 	if err != nil {
 		return RecoveryInventory{}, DiagnoseFailure(FailureInventory, err)
@@ -219,12 +250,12 @@ func (r Recovery) List(ctx context.Context) (RecoveryInventory, error) {
 			unknownEntries = true
 			continue
 		}
-		summary, ok := inspectOperationDir(root, opID, opDir)
+		summary, err := inspectOperationDir(root, opID, opDir)
 		_ = opDir.Close()
 		if summary.state == RecoveryOperationAlreadyAbsent {
 			continue
 		}
-		if !ok {
+		if err != nil {
 			unknownEntries = true
 			continue
 		}
@@ -251,19 +282,19 @@ func (r Recovery) List(ctx context.Context) (RecoveryInventory, error) {
 
 // A writer may still be mutating state.log. Only the immutable header
 // identifies a busy task, and no checkpoint counters are safe to advertise.
-func inspectUnavailableLease(dir *containerfs.Dir, id receivecontract.OperationID, lockErr error) (RecoverySummary, bool) {
+func inspectUnavailableLease(dir *containerfs.Dir, id receivecontract.OperationID, lockErr error) (RecoverySummary, error) {
 	busy := errors.Is(lockErr, ErrNamespaceLockBusy)
 	header, err := readVerifiedJournalHeader(dir, id)
 	if errors.Is(err, fs.ErrNotExist) {
 		if retiredScratch(dir, id) {
-			return absentOperation(id), true
+			return absentOperation(id), nil
 		}
 		pending := cleanupWithoutJournal(id, AttentionUnclaimed)
 		pending.busy = busy
-		return pending, true
+		return pending, nil
 	}
 	if err != nil {
-		return RecoverySummary{}, false
+		return RecoverySummary{}, err
 	}
 	summary := RecoverySummary{
 		valid: true, operationID: id, intentDigest: header.Intent.Digest(),
@@ -274,10 +305,10 @@ func inspectUnavailableLease(dir *containerfs.Dir, id receivecontract.OperationI
 		summary.attention = AttentionLease
 	}
 	populateSummaryIntent(&summary, header.Intent)
-	return summary, true
+	return summary, nil
 }
 
-func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID, opDir *containerfs.Dir) (RecoverySummary, bool) {
+func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID, opDir *containerfs.Dir) (RecoverySummary, error) {
 	lock, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if lockErr != nil && !errors.Is(lockErr, fs.ErrNotExist) {
 		return inspectUnavailableLease(opDir, opID, lockErr)
@@ -288,15 +319,14 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 
 	state, _, err := readJournalState(opDir)
 	if errors.Is(err, fs.ErrNotExist) {
-		summary, inspectErr := inspectMissingJournal(opDir, opID)
-		return summary, inspectErr == nil
+		return inspectMissingJournal(opDir, opID)
 	}
-	if err != nil || !state.hasMeta {
-		return RecoverySummary{}, false
+	if err != nil {
+		return RecoverySummary{}, err
 	}
 	meta := state.meta
-	if meta.Intent.OperationID() != opID {
-		return RecoverySummary{}, false
+	if !state.hasMeta || meta.Intent.OperationID() != opID {
+		return RecoverySummary{}, ErrOperationChanged
 	}
 
 	if meta.cleanupPending() {
@@ -320,7 +350,7 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 				summary.publishedBytes = delivery.Bytes
 			}
 		}
-		return summary, true
+		return summary, nil
 	}
 
 	summary := RecoverySummary{
@@ -350,7 +380,7 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 	} else if hasResumable {
 		summary.state = RecoveryOperationResumable
 	}
-	return summary, true
+	return summary, nil
 }
 
 func populateSummaryIntent(summary *RecoverySummary, intent transfer.ReceiveIntent) {

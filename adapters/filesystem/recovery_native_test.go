@@ -33,6 +33,13 @@ func TestFilesystemResumeInventoryBindsExplicitRootWithoutCreatingGlobalState(t 
 	if err != nil || len(snapshot.Operations) != 0 || snapshot.RegistryUnknown {
 		t.Fatalf("empty native inventory=(%+v, %v)", snapshot, err)
 	}
+	reader := Recovery(RecoveryConfig{RootPath: root})
+	if op, err := reader.Lookup(t.Context(), receivecontract.OperationID{1}); op != nil || err != nil {
+		t.Fatalf("absent lookup: %+v, %v", op, err)
+	}
+	if _, err := reader.Lookup(t.Context(), receivecontract.OperationID{}); !errors.Is(err, recovery.ErrContract) {
+		t.Fatalf("zero ID: %v", err)
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("read-only inventory created State: entries=%v err=%v", entries, err)
@@ -275,6 +282,10 @@ func TestFilesystemRecoveryDiscardRejectsReplacedOperationIdentityAndPreservesDa
 		t.Fatal(err)
 	}
 
+	reader := Recovery(RecoveryConfig{RootPath: root})
+	if op, err := reader.Lookup(ctx, originalIntent.OperationID()); op != nil || !errors.Is(err, output.ErrOperationChanged) {
+		t.Fatalf("replaced identity lookup returned %+v, %v", op, err)
+	}
 	result := inventory.Discard(ctx, originalIntent.OperationID())
 	if result.Successful() || result.Failure == nil ||
 		result.Failure.Kind != recovery.FailureChanged ||
@@ -331,6 +342,10 @@ func TestFilesystemResumeInventoryListsSiblingWhenRunningOperationHasRevisionCon
 		t.Fatalf("sibling op = (%+v, found=%t), want idle incomplete", siblingOp, ok)
 	}
 
+	reader := Recovery(RecoveryConfig{RootPath: root})
+	if op, err := reader.Lookup(ctx, runningOp.ID); err != nil || op == nil || !op.Running || len(op.BlockedItems) != 0 {
+		t.Fatalf("busy lookup: %+v, %v", op, err)
+	}
 	if busyResult := inventory.Discard(ctx, runningOp.ID); busyResult.Failure == nil || busyResult.Failure.Kind != recovery.FailureBusy {
 		t.Fatalf("discard running conflicted op = %+v, want FailureBusy", busyResult)
 	}
@@ -357,6 +372,13 @@ func TestFilesystemResumeInventoryListsSiblingWhenRunningOperationHasRevisionCon
 	idleOp := afterSnapshot.Operations[0]
 	if len(idleOp.BlockedItems) != 1 {
 		t.Fatalf("expected one blocked item: %+v", idleOp)
+	}
+	if op, err := reader.Lookup(ctx, siblingOp.ID); op != nil || err != nil {
+		t.Fatalf("retired sibling: %+v, %v", op, err)
+	}
+	exact, err := reader.Lookup(ctx, idleOp.ID)
+	if err != nil || exact == nil || exact.ID != idleOp.ID || exact.Running || len(exact.BlockedItems) != 1 || exact.BlockedItems[0] != idleOp.BlockedItems[0] {
+		t.Fatalf("lookup disagrees with inventory: %+v, %v", exact, err)
 	}
 	blocked := idleOp.BlockedItems[0]
 	stage := filepath.Join(root, filepath.FromSlash(blocked.ReviewPath))

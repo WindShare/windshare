@@ -360,3 +360,86 @@ func detectSingleFileShare(
 	}
 	return cloneReceiveEntry(&entries[0])
 }
+
+func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
+	rec := a.receiveStage
+	if rec == nil || !rec.stageActive {
+		return nil
+	}
+	view := &ReceiveSessionView{
+		SessionID:               rec.id,
+		State:                   rec.state,
+		Connectivity:            rec.connectivity.String(),
+		PageIndex:               rec.pageIndex,
+		PageCount:               rec.pageCount,
+		RootLoaded:              rec.rootLoaded,
+		OmittedCount:            rec.omittedCount,
+		PageError:               clonePageError(rec.pageError),
+		Error:                   cloneFailure(rec.err),
+		Breadcrumbs:             append([]ReceiveBreadcrumb(nil), rec.breadcrumbs...),
+		Entries:                 cloneReceiveEntries(rec.entries),
+		SingleFile:              cloneReceiveEntry(rec.singleFile),
+		SingleFileSourceChanged: a.isSessionSingleFileSourceChangedLocked(rec),
+	}
+	if rec.activeBrowse != nil {
+		loading := &BrowseLoadingView{
+			DirectoryName: rec.activeBrowse.target.loadingDisplayName(),
+		}
+		if rec.activeBrowse.discoveredEntries != nil {
+			count := *rec.activeBrowse.discoveredEntries
+			loading.DiscoveredEntries = &count
+		}
+		view.BrowseLoading = loading
+	}
+	if rec.hasCapability {
+		view.ShareID = rec.capability.ShareID
+	}
+	if !rec.shareInstance.IsZero() {
+		view.ShareInstance = encodeIdentity(rec.shareInstance[:])
+	}
+	if !rec.syntheticRoot.IsZero() {
+		view.SyntheticRoot = encodeIdentity(rec.syntheticRoot[:])
+	}
+	if !rec.currentDirectory.IsZero() {
+		view.CurrentDirectory = encodeIdentity(rec.currentDirectory[:])
+	}
+	if rec.contentPath != "" {
+		view.ContentPath = string(rec.contentPath)
+	}
+	return view
+}
+
+func clonePageError(value *ReceivePageError) *ReceivePageError {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+func cloneReceiveEntry(value *ReceiveEntryView) *ReceiveEntryView {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	if value.Size != nil {
+		size := *value.Size
+		copied.Size = &size
+	}
+	if value.ModifiedAtMs != nil {
+		ms := *value.ModifiedAtMs
+		copied.ModifiedAtMs = &ms
+	}
+	return &copied
+}
+
+func cloneReceiveEntries(entries []ReceiveEntryView) []ReceiveEntryView {
+	if len(entries) == 0 {
+		return nil
+	}
+	result := make([]ReceiveEntryView, len(entries))
+	for i := range entries {
+		result[i] = *cloneReceiveEntry(&entries[i])
+	}
+	return result
+}

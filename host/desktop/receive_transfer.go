@@ -47,6 +47,7 @@ type receiveTransferRecord struct {
 	destinationAdjusted bool
 	createdAt           time.Time
 	receiveOpID         receivecontract.OperationID
+	recoveryVersion     uint64
 	state               ReceiveTransferState
 	contentPath         engine.ContentPath
 	discoveredFiles     uint64
@@ -429,6 +430,9 @@ func (a *Application) launchReceiveTransferLocked(
 		attached.activeTransfers++
 	}
 	admitCtx, admitCancel := context.WithCancel(a.lifetime)
+	// A failed admission can leave the same operation idle again. Reads
+	// issued before this attempt must not restore its previous actions.
+	tr.recoveryVersion++
 	tr.admitting = true
 	tr.activeAdmission = req.Admission
 	tr.admitCancel = admitCancel

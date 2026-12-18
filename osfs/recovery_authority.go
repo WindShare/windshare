@@ -64,7 +64,7 @@ type RecoveryConfig struct {
 }
 
 // RecoveryAuthority inspects and discards retained native receive state.
-// It binds no handles until List or Discard is called, and releases them on return.
+// Each call reacquires the destination and releases its handles before returning.
 type RecoveryAuthority struct {
 	native output.Recovery
 }
@@ -83,6 +83,13 @@ func (authority *RecoveryAuthority) List(ctx context.Context) (RecoveryInventory
 		return RecoveryInventory{}, ErrRecoveryContract
 	}
 	return authority.native.List(ctx)
+}
+
+func (authority *RecoveryAuthority) Lookup(ctx context.Context, id receivecontract.OperationID) (RecoverySummary, error) {
+	if authority == nil {
+		return RecoverySummary{}, ErrRecoveryContract
+	}
+	return authority.native.Lookup(ctx, id)
 }
 
 func (authority *RecoveryAuthority) Discard(

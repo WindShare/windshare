@@ -2,7 +2,6 @@ package desktop
 
 import (
 	"errors"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -43,27 +42,6 @@ func (r *retainedReceiveRecord) viewID() string {
 	return retainedViewID(r.opID)
 }
 
-func (r *retainedReceiveRecord) destinationPath() string {
-	if r.physicalName == "" {
-		return ""
-	}
-	return filepath.Join(r.root, r.physicalName)
-}
-
-func (r *retainedReceiveRecord) displayKind() string {
-	switch r.entryKind {
-	case recovery.OperationKindFile:
-		return "file"
-	case recovery.OperationKindDirectory:
-		if r.selection != nil && r.selection.Mode() == transfer.SelectionByCatalogPath {
-			return "selection"
-		}
-		return "directory"
-	default:
-		return "directory"
-	}
-}
-
 func (a *Application) receiveRefreshRetainedLocked(request Request) error {
 	if a.closing {
 		return engine.ErrClosed
@@ -96,29 +74,98 @@ func (a *Application) scheduleRetainedRefreshLocked() {
 	a.reconcileRetainedOperationsLocked(a.retainedRoot)
 }
 
-// A local settlement only invalidates the operations it touched. Publishing
-// a temporary unknown for unrelated rows would change their discard policy
-// and advance the snapshot revision even when nothing on disk changed.
-func (a *Application) reconcileRetainedOperationsLocked(changedRoot string, ids ...receivecontract.OperationID) {
-	if a.closing || changedRoot == "" {
+// The selected directory owns history discovery. When it also covers the
+// changed tasks, one inventory serves both purposes without reading journals twice.
+func (a *Application) reconcileRetainedOperationsLocked(root string, ids ...receivecontract.OperationID) {
+	if a.closing || root == "" {
 		return
 	}
-	a.invalidateEmptyCheckpointsLocked(changedRoot, ids)
-	root := a.retainedRoot
-	if a.deps.listRetainedReceives == nil || root == "" || !sameDestinationRoot(root, changedRoot) {
+	a.invalidateEmptyCheckpointsLocked(root, ids)
+	if a.deps.listRetainedReceives != nil && a.retainedRoot != "" && sameDestinationRoot(a.retainedRoot, root) {
+		a.scanRetainedDirectoryLocked(a.retainedRoot)
 		return
 	}
+	if len(ids) == 0 || a.deps.lookupRetainedReceive == nil {
+		return
+	}
+	for _, target := range a.recoveryTargetsLocked(root, ids) {
+		a.lookupReceiveRecoveryLocked(target)
+	}
+}
+
+// A read belongs to one idle interval of a specific task. The directory
+// selection can change independently while disk I/O is in flight.
+type receiveRecoveryTarget struct {
+	owner   *receiveTransferRecord
+	root    string
+	opID    receivecontract.OperationID
+	version uint64
+}
+
+func (tr *receiveTransferRecord) canReadRecovery() bool {
+	return !tr.running() && !tr.discarding() && !tr.receiveOpID.IsZero() && tr.retention.HasRetainedOutput()
+}
+
+func (a *Application) recoveryTargetsLocked(root string, ids []receivecontract.OperationID) []receiveRecoveryTarget {
+	var targets []receiveRecoveryTarget
+	for _, tr := range a.receives {
+		if !tr.canReadRecovery() || !sameDestinationRoot(tr.destinationRoot, root) ||
+			(len(ids) > 0 && !slices.Contains(ids, tr.receiveOpID)) {
+			continue
+		}
+		tr.recoveryVersion++
+		targets = append(targets, receiveRecoveryTarget{tr, tr.destinationRoot, tr.receiveOpID, tr.recoveryVersion})
+	}
+	return targets
+}
+
+func (a *Application) currentRecoveryTargetLocked(target receiveRecoveryTarget) bool {
+	tr := target.owner
+	return a.receives[tr.id] == tr && tr.recoveryVersion == target.version && tr.receiveOpID == target.opID &&
+		tr.destinationRoot == target.root && tr.canReadRecovery()
+}
+
+func (a *Application) lookupReceiveRecoveryLocked(target receiveRecoveryTarget) {
+	a.work.Go(func() {
+		op, err := a.deps.lookupRetainedReceive(a.lifetime, target.root, target.opID)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.closing || !a.currentRecoveryTargetLocked(target) {
+			return
+		}
+		switch {
+		case err != nil:
+			a.logReceiveLookupFailed(target, err)
+		case op == nil:
+			return
+		case op.ID != target.opID:
+			a.logReceiveLookupFailed(target, recovery.ErrContract)
+		default:
+			a.applyOwnedRecoveryLocked(target.owner, retainedRecordFromOperation(target.root, *op))
+			a.snapshotLocked()
+		}
+	})
+}
+
+func (a *Application) scanRetainedDirectoryLocked(root string) {
 	a.retainedScanSeq++
 	seq := a.retainedScanSeq
+	targets := a.recoveryTargetsLocked(root, nil)
 	a.work.Go(func() {
 		snap, err := a.deps.listRetainedReceives(a.lifetime, root)
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.closing || seq != a.retainedScanSeq || root != a.retainedRoot {
+		if a.closing {
+			return
+		}
+		// An older directory result may still be the latest read for a task
+		// left behind when the user selected another destination.
+		selected := seq == a.retainedScanSeq && root == a.retainedRoot
+		if !selected && (err != nil || !slices.ContainsFunc(targets, a.currentRecoveryTargetLocked)) {
 			return
 		}
 		if err == nil {
-			a.applyRetainedSnapshotLocked(root, snap)
+			a.applyRetainedScanLocked(root, selected, targets, snap)
 		} else {
 			a.invalidateEmptyCheckpointsLocked(root, nil)
 			if isMissingRetainedRootError(err) {
@@ -154,50 +201,41 @@ func (a *Application) invalidateEmptyCheckpointsLocked(root string, ids []receiv
 	}
 }
 
-func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Snapshot) {
+func (a *Application) applyRetainedScanLocked(root string, selected bool, targets []receiveRecoveryTarget, snap recovery.Snapshot) {
+	records := make([]*retainedReceiveRecord, 0, len(snap.Operations))
+	byID := make(map[receivecontract.OperationID]*retainedReceiveRecord, len(snap.Operations))
+	for _, op := range snap.Operations {
+		rec := retainedRecordFromOperation(root, op)
+		records = append(records, rec)
+		byID[op.ID] = rec
+	}
+	if selected {
+		a.replaceRetainedHistoryLocked(records)
+	}
+	for _, target := range targets {
+		if a.currentRecoveryTargetLocked(target) {
+			a.applyOwnedRecoveryLocked(target.owner, byID[target.opID])
+		}
+	}
+	if selected {
+		a.retireStoppedRetainedOpsLocked()
+	}
+}
+
+func (a *Application) replaceRetainedHistoryLocked(records []*retainedReceiveRecord) {
 	prevByID := make(map[receivecontract.OperationID]*retainedReceiveRecord, len(a.retainedOps))
 	for _, existing := range a.retainedOps {
 		prevByID[existing.opID] = existing
 	}
-	next := make([]*retainedReceiveRecord, 0, len(snap.Operations))
-	for _, op := range snap.Operations {
-		rec := retainedRecordFromOperation(root, op)
-		if prev, ok := prevByID[op.ID]; ok {
+	for _, rec := range records {
+		if prev, ok := prevByID[rec.opID]; ok {
 			rec.cleanupErr = cloneFailure(prev.cleanupErr)
 			if !rec.running && rec.delivery == nil {
 				rec.discardPrompt = prev.discardPrompt
 			}
 		}
-		next = append(next, rec)
 	}
-	a.retainedOps = next
-	a.syncOwnedReceiveRecoveryLocked(root)
-	a.retireStoppedRetainedOpsLocked()
-}
-
-func retainedRecordFromOperation(root string, op recovery.Operation) *retainedReceiveRecord {
-	rec := &retainedReceiveRecord{
-		root:            root,
-		opID:            op.ID,
-		state:           op.State,
-		attention:       op.Attention,
-		running:         op.Running,
-		blockedItems:    slices.Clone(op.BlockedItems),
-		receiveProgress: progressFromInventory(op.Retained),
-	}
-	if op.Running || op.State == recovery.OperationNeedsAttention || op.State == recovery.OperationCleanupPending {
-		rec.checkpoint = checkpointUnknown
-	}
-	if meta := op.Retained.Clone(); meta != nil {
-		rec.shareInstance = meta.ShareInstance
-		rec.destinationName = meta.DestinationName
-		rec.physicalName = meta.PhysicalName
-		rec.entryKind = meta.EntryKind
-		rec.selection = meta.Selection
-		rec.delivery = meta.Delivery
-		rec.knownTotalBytes = sumReceiveBytes(meta.PublishedBytes, meta.PartialTotalBytes)
-	}
-	return rec
+	a.retainedOps = records
 }
 
 func (a *Application) isRetainedDiscardingLocked(opID receivecontract.OperationID) bool {
@@ -693,61 +731,6 @@ func (a *Application) markReceiveAttentionLocked(
 	}
 	if len(blockedItems) > 0 {
 		tr.itemFailures.checkpoints = projectBlockedItemViews(blockedItems)
-	}
-}
-
-// A settled attempt may have received no data while an older checkpoint
-// still needs protection. Only an idle inventory can see that evidence.
-func (a *Application) syncOwnedReceiveRecoveryLocked(root string) {
-	if len(a.receives) == 0 {
-		return
-	}
-	retainedByOp := make(map[receivecontract.OperationID]*retainedReceiveRecord, len(a.retainedOps))
-	for _, ret := range a.retainedOps {
-		if !ret.opID.IsZero() {
-			retainedByOp[ret.opID] = ret
-		}
-	}
-	for _, tr := range a.receives {
-		if tr.running() || tr.discarding() || tr.receiveOpID.IsZero() || !sameDestinationRoot(root, tr.destinationRoot) {
-			continue
-		}
-		// Missing, busy or unreadable entries cannot certify an empty checkpoint.
-		tr.invalidateEmptyCheckpoint()
-		ret := retainedByOp[tr.receiveOpID]
-		switch {
-		case ret == nil:
-			continue
-		case tr.hasFinalizedDelivery():
-			// Cleanup retries can change the remedy, never the sealed delivery
-			// or a local cleanup error. Retired history stays dismissible.
-			if tr.retention == engine.ReceiveRetentionCleanupReview && ret.delivery != nil {
-				tr.attention = retainedAttentionCode(ret.state, ret.attention)
-			}
-			continue
-		case ret.delivery != nil:
-			// Cleanup alone could also follow a discard of unfinished output.
-			previous := tr.state
-			tr.applyInventoryDelivery(ret)
-			a.logReceiveDeliveryReconciledLocked(tr, previous)
-			continue
-		case ret.state == recovery.OperationCleanupPending || ret.state == recovery.OperationNeedsAttention:
-			a.markReceiveAttentionLocked(tr, retainedAttentionCode(ret.state, ret.attention), ret.blockedItems)
-			continue
-		case ret.running:
-			continue
-		}
-		// A retry in another process may have restored or invalidated a
-		// checkpoint. Replace the affected counters together, never mid-transfer.
-		tr.applyInventoryProgress(ret)
-		// Pure in-memory inspection (e.g. Authority.Close failed while releasing
-		// handles) clears once an idle disk scan confirms task.lock is free and
-		// the on-disk checkpoint journal is healthy, preserving resumability.
-		if tr.needsInspection && tr.attention == "" && tr.retryableAfterInspection &&
-			!tr.continuation.cannotContinueOnLink() &&
-			(ret.state == recovery.OperationResumable || ret.state == recovery.OperationIncomplete) {
-			a.clearVerifiedReceiveInspectionLocked(tr, ret)
-		}
 	}
 }
 

@@ -431,3 +431,10 @@ func TestStaleEmptyDiscardRequiresConfirmationForSameOperation(t *testing.T) {
 		})
 	}
 }
+
+// Synchronous inventory injection exercises the same task binding as a background scan.
+func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Snapshot) {
+	a.retainedRoot = root
+	a.retainedScanSeq++
+	a.applyRetainedScanLocked(root, true, a.recoveryTargetsLocked(root, nil), snap)
+}

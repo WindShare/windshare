@@ -359,3 +359,14 @@ func endpointOrigin(raw string) string {
 	}
 	return origin
 }
+
+func (a *Application) logReceiveLookupFailed(target receiveRecoveryTarget, err error) {
+	f := engineFailure("retained_lookup_failed", err)
+	a.deps.log("host.receive_retained_lookup_failed", map[string]any{
+		"operation_id":         target.owner.id,
+		"receive_operation_id": encodeIdentity(target.opID[:]),
+		"recovery_version":     target.version,
+		"error_code":           f.Code,
+		"engine_error_code":    f.EngineCode,
+	})
+}

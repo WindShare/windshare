@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"cmp"
+	"path/filepath"
 	"slices"
 
 	"github.com/windshare/windshare/core/transfer"
@@ -281,6 +282,52 @@ func (tr *receiveTransferRecord) applyInventoryDelivery(ret *retainedReceiveReco
 	tr.itemFailures = receiveItemFailures{}
 	tr.markDeliveryReview(retainedAttentionCode(ret.state, ret.attention), nil)
 	tr.setCleanupError(ret.cleanupErr, engine.ReceiveCleanupOutput)
+}
+
+func (r *retainedReceiveRecord) destinationPath() string {
+	if r.physicalName == "" {
+		return ""
+	}
+	return filepath.Join(r.root, r.physicalName)
+}
+
+func (r *retainedReceiveRecord) displayKind() string {
+	switch r.entryKind {
+	case recovery.OperationKindFile:
+		return "file"
+	case recovery.OperationKindDirectory:
+		if r.selection != nil && r.selection.Mode() == transfer.SelectionByCatalogPath {
+			return "selection"
+		}
+		return "directory"
+	default:
+		return "directory"
+	}
+}
+
+func retainedRecordFromOperation(root string, op recovery.Operation) *retainedReceiveRecord {
+	rec := &retainedReceiveRecord{
+		root:            root,
+		opID:            op.ID,
+		state:           op.State,
+		attention:       op.Attention,
+		running:         op.Running,
+		blockedItems:    slices.Clone(op.BlockedItems),
+		receiveProgress: progressFromInventory(op.Retained),
+	}
+	if op.Running || op.State == recovery.OperationNeedsAttention || op.State == recovery.OperationCleanupPending {
+		rec.checkpoint = checkpointUnknown
+	}
+	if meta := op.Retained.Clone(); meta != nil {
+		rec.shareInstance = meta.ShareInstance
+		rec.destinationName = meta.DestinationName
+		rec.physicalName = meta.PhysicalName
+		rec.entryKind = meta.EntryKind
+		rec.selection = meta.Selection
+		rec.delivery = meta.Delivery
+		rec.knownTotalBytes = sumReceiveBytes(meta.PublishedBytes, meta.PartialTotalBytes)
+	}
+	return rec
 }
 
 func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransferRecord {
@@ -646,54 +693,6 @@ func projectReceiveItemFailures(failures engine.ReceiveItemFailures) receiveItem
 	return projected
 }
 
-func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
-	rec := a.receiveStage
-	if rec == nil || !rec.stageActive {
-		return nil
-	}
-	view := &ReceiveSessionView{
-		SessionID:               rec.id,
-		State:                   rec.state,
-		Connectivity:            rec.connectivity.String(),
-		PageIndex:               rec.pageIndex,
-		PageCount:               rec.pageCount,
-		RootLoaded:              rec.rootLoaded,
-		OmittedCount:            rec.omittedCount,
-		PageError:               clonePageError(rec.pageError),
-		Error:                   cloneFailure(rec.err),
-		Breadcrumbs:             append([]ReceiveBreadcrumb(nil), rec.breadcrumbs...),
-		Entries:                 cloneReceiveEntries(rec.entries),
-		SingleFile:              cloneReceiveEntry(rec.singleFile),
-		SingleFileSourceChanged: a.isSessionSingleFileSourceChangedLocked(rec),
-	}
-	if rec.activeBrowse != nil {
-		loading := &BrowseLoadingView{
-			DirectoryName: rec.activeBrowse.target.loadingDisplayName(),
-		}
-		if rec.activeBrowse.discoveredEntries != nil {
-			count := *rec.activeBrowse.discoveredEntries
-			loading.DiscoveredEntries = &count
-		}
-		view.BrowseLoading = loading
-	}
-	if rec.hasCapability {
-		view.ShareID = rec.capability.ShareID
-	}
-	if !rec.shareInstance.IsZero() {
-		view.ShareInstance = encodeIdentity(rec.shareInstance[:])
-	}
-	if !rec.syntheticRoot.IsZero() {
-		view.SyntheticRoot = encodeIdentity(rec.syntheticRoot[:])
-	}
-	if !rec.currentDirectory.IsZero() {
-		view.CurrentDirectory = encodeIdentity(rec.currentDirectory[:])
-	}
-	if rec.contentPath != "" {
-		view.ContentPath = string(rec.contentPath)
-	}
-	return view
-}
-
 func cloneFailure(value *Failure) *Failure {
 	if value == nil {
 		return nil
@@ -702,37 +701,41 @@ func cloneFailure(value *Failure) *Failure {
 	return &copied
 }
 
-func clonePageError(value *ReceivePageError) *ReceivePageError {
-	if value == nil {
-		return nil
+// An attempt with zero new bytes can still have an older checkpoint at risk.
+func (a *Application) applyOwnedRecoveryLocked(tr *receiveTransferRecord, ret *retainedReceiveRecord) {
+	// Missing, busy or unreadable entries cannot certify an empty checkpoint.
+	tr.invalidateEmptyCheckpoint()
+	switch {
+	case ret == nil:
+		return
+	case tr.hasFinalizedDelivery():
+		// Cleanup retries can change the remedy, never the sealed delivery
+		// or a local cleanup error. Retired history stays dismissible.
+		if tr.retention == engine.ReceiveRetentionCleanupReview && ret.delivery != nil {
+			tr.attention = retainedAttentionCode(ret.state, ret.attention)
+		}
+		return
+	case ret.delivery != nil:
+		// Cleanup alone could also follow a discard of unfinished output.
+		previous := tr.state
+		tr.applyInventoryDelivery(ret)
+		a.logReceiveDeliveryReconciledLocked(tr, previous)
+		return
+	case ret.state == recovery.OperationCleanupPending || ret.state == recovery.OperationNeedsAttention:
+		a.markReceiveAttentionLocked(tr, retainedAttentionCode(ret.state, ret.attention), ret.blockedItems)
+		return
+	case ret.running:
+		return
 	}
-	copied := *value
-	return &copied
-}
-
-func cloneReceiveEntry(value *ReceiveEntryView) *ReceiveEntryView {
-	if value == nil {
-		return nil
+	// A retry in another process may have restored or invalidated a
+	// checkpoint. Replace the affected counters together, never mid-transfer.
+	tr.applyInventoryProgress(ret)
+	// Pure in-memory inspection (e.g. Authority.Close failed while releasing
+	// handles) clears once an idle disk scan confirms task.lock is free and
+	// the on-disk checkpoint journal is healthy, preserving resumability.
+	if tr.needsInspection && tr.attention == "" && tr.retryableAfterInspection &&
+		!tr.continuation.cannotContinueOnLink() &&
+		(ret.state == recovery.OperationResumable || ret.state == recovery.OperationIncomplete) {
+		a.clearVerifiedReceiveInspectionLocked(tr, ret)
 	}
-	copied := *value
-	if value.Size != nil {
-		size := *value.Size
-		copied.Size = &size
-	}
-	if value.ModifiedAtMs != nil {
-		ms := *value.ModifiedAtMs
-		copied.ModifiedAtMs = &ms
-	}
-	return &copied
-}
-
-func cloneReceiveEntries(entries []ReceiveEntryView) []ReceiveEntryView {
-	if len(entries) == 0 {
-		return nil
-	}
-	result := make([]ReceiveEntryView, len(entries))
-	for i := range entries {
-		result[i] = *cloneReceiveEntry(&entries[i])
-	}
-	return result
 }

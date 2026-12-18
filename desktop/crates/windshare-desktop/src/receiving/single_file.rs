@@ -526,7 +526,8 @@ impl Desktop {
                     .disabled(true),
             );
         }
-        match transfer.recovery_intent() {
+        let intent = transfer.recovery_intent();
+        match intent {
             ReceiveRecoveryIntent::None | ReceiveRecoveryIntent::OpenLink => {}
             ReceiveRecoveryIntent::Resume => {
                 let resume_id = op_id.clone();
@@ -539,7 +540,9 @@ impl Desktop {
                         })),
                 );
             }
-            ReceiveRecoveryIntent::Retry => {
+            ReceiveRecoveryIntent::Retry
+            | ReceiveRecoveryIntent::RetryOrRedownload
+            | ReceiveRecoveryIntent::ReviewFiles => {
                 let resume_id = op_id.clone();
                 actions = actions.child(
                     Button::new("inline-resume", locale.text(Text::Retry))
@@ -549,6 +552,20 @@ impl Desktop {
                             this.resume_native_receive(&resume_id, cx);
                         })),
                 );
+
+                if intent == ReceiveRecoveryIntent::ReviewFiles {
+                    actions = actions.child(Self::review_files_button(&transfer.operation_id, cx));
+                } else if intent == ReceiveRecoveryIntent::RetryOrRedownload {
+                    let redownload_id = transfer.operation_id.clone();
+                    actions = actions.child(
+                        Button::new("inline-redownload", locale.text(Text::Redownload))
+                            .icon(Icon::Refresh)
+                            .style(ButtonStyle::Secondary)
+                            .on_press(cx.listener(move |this, (), window, cx| {
+                                this.confirm_redownload_native_receive(&redownload_id, window, cx);
+                            })),
+                    );
+                }
             }
             ReceiveRecoveryIntent::Redownload => {
                 let redl_id = op_id.clone();
@@ -560,30 +577,6 @@ impl Desktop {
                             this.confirm_redownload_native_receive(&redl_id, window, cx);
                         })),
                 );
-            }
-            ReceiveRecoveryIntent::ReviewFiles => {
-                actions = actions.child(Self::review_files_button(&transfer.operation_id, cx));
-            }
-            ReceiveRecoveryIntent::RetryOrRedownload => {
-                let resume_id = op_id.clone();
-                let redl_id = op_id.clone();
-                actions = actions
-                    .child(
-                        Button::new("inline-resume", locale.text(Text::Retry))
-                            .icon(Icon::Play)
-                            .style(ButtonStyle::Primary)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.resume_native_receive(&resume_id, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("inline-redownload", locale.text(Text::Redownload))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Secondary)
-                            .on_press(cx.listener(move |this, (), window, cx| {
-                                this.confirm_redownload_native_receive(&redl_id, window, cx);
-                            })),
-                    );
             }
         }
         // In single-file mode the sole file is the entire share, so once this

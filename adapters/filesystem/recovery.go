@@ -25,10 +25,9 @@ type RecoveryConfig struct {
 	Diagnostics diagnostics.Sink
 }
 
-// Recovery binds no handles until an operation is invoked. Native list and
-// discard each reacquire the selected destination and release it before return.
-func Recovery(cfg RecoveryConfig) recovery.Authority {
-	return &recoveryAuthority{
+// Recovery binds no handles until an operation is invoked.
+func Recovery(cfg RecoveryConfig) *RecoveryAuthority {
+	return &RecoveryAuthority{
 		native: osfs.NewRecoveryAuthority(osfs.RecoveryConfig{
 			RootPath:    cfg.RootPath,
 			Diagnostics: cfg.Diagnostics,
@@ -36,13 +35,14 @@ func Recovery(cfg RecoveryConfig) recovery.Authority {
 	}
 }
 
-type recoveryAuthority struct {
+// RecoveryAuthority projects native recovery evidence for one destination.
+type RecoveryAuthority struct {
 	native *osfs.RecoveryAuthority
 }
 
-var _ recovery.Authority = (*recoveryAuthority)(nil)
+var _ recovery.Authority = (*RecoveryAuthority)(nil)
 
-func (authority *recoveryAuthority) List(ctx context.Context) (recovery.Snapshot, error) {
+func (authority *RecoveryAuthority) List(ctx context.Context) (recovery.Snapshot, error) {
 	inventory, err := authority.native.List(ctx)
 	if err != nil {
 		return recovery.Snapshot{}, sealRecoveryError(err)
@@ -50,7 +50,27 @@ func (authority *recoveryAuthority) List(ctx context.Context) (recovery.Snapshot
 	return projectRecoveryInventory(inventory)
 }
 
-func (authority *recoveryAuthority) Discard(
+// Lookup returns nil only for a missing or retired operation. Unreadable
+// evidence must never certify an empty checkpoint.
+func (authority *RecoveryAuthority) Lookup(ctx context.Context, id receivecontract.OperationID) (*recovery.Operation, error) {
+	summary, err := authority.native.Lookup(ctx, id)
+	if err != nil {
+		return nil, sealRecoveryError(err)
+	}
+	if !summary.Valid() || summary.OperationID() != id {
+		return nil, recovery.ErrContract
+	}
+	if summary.State() == osfs.RecoveryOperationAlreadyAbsent {
+		return nil, nil
+	}
+	op, err := projectRecoverySummary(summary)
+	if err != nil {
+		return nil, err
+	}
+	return &op, nil
+}
+
+func (authority *RecoveryAuthority) Discard(
 	ctx context.Context,
 	id receivecontract.OperationID,
 	policy receivecontract.DiscardPolicy,

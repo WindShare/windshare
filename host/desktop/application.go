@@ -58,6 +58,7 @@ type dependencies struct {
 	openReceiveSession    func(context.Context, engine.ReceiveSessionRequest) (receiveSessionHandle, error)
 	startReceive          func(context.Context, engine.ReceiveRequest, receiveSessionHandle) (receiveTaskHandle, error)
 	listRetainedReceives  func(context.Context, string) (recovery.Snapshot, error)
+	lookupRetainedReceive func(context.Context, string, receivecontract.OperationID) (*recovery.Operation, error)
 	discardReceive        func(context.Context, string, receivecontract.OperationID, receivecontract.DiscardPolicy) (recovery.DiscardReport, error)
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
