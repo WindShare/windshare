@@ -153,6 +153,16 @@ func TestAliasResolutionReturnsKnownPathsBeforeRefresh(t *testing.T) {
 	}
 }
 
+func TestVerifiedAliasesRequireMatchingEndpointInUsableSnapshot(t *testing.T) {
+	r := fixtureRuntime(t)
+	if got := r.VerifiedAliases([]string{"https://other.example", "https://jp1.example/other"}); len(got) != 0 {
+		t.Fatalf("unrelated endpoint matched: %v", got)
+	}
+	if got := r.VerifiedAliases([]string{"https://JP1.example:443/?access=private"}); !slices.Equal(got, []string{"jp1"}) {
+		t.Fatalf("aliases for normalized endpoint: %v", got)
+	}
+}
+
 func TestLibraryRuntimeHasNoImplicitInfrastructure(t *testing.T) {
 	r, err := New(nil, time.Now, "", diagnostics.Sink{}, nil)
 	if err != nil {

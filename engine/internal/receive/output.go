@@ -2,9 +2,11 @@ package receive
 
 import (
 	"context"
+	"slices"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
@@ -58,6 +60,39 @@ func (m getOperationMaterializer) OpenDirectTree(ctx context.Context, intent tra
 		return nil, transfer.ErrInvalidOutputBinding
 	}
 	return m.operation.Materializer.OpenDirectTree(ctx, intent)
+}
+
+func (r *preparedRequest) relayStopScope(deps *Dependencies, scope receivecontract.RecoveryScope) receivecontract.RecoveryScope {
+	if r.session == nil {
+		return deps.relayStopScope(r.link, scope)
+	}
+	// An attached writer can see the terminal error just before the session
+	// publishes it. Either way, the session owns the resolution for this race.
+	if stop := r.session.Snapshot().Stop; stop.Source == ShareStopRelays {
+		return stop.Scope
+	}
+	return r.session.deps.relayStopScope(r.session.request.Capability, scope)
+}
+
+// Discovery is cumulative and local. Once every route has reported a stop,
+// all late bindings are frozen, even if the directory has since changed.
+func (d *Dependencies) relayStopScope(capability link.Link, scope receivecontract.RecoveryScope) receivecontract.RecoveryScope {
+	endpoints := d.ResolvedRelays
+	if d.Discovery != nil {
+		additional, pending := d.Discovery()
+		if pending != nil {
+			return receivecontract.RecoveryScope{}
+		}
+		endpoints = slices.Concat(endpoints, additional)
+	}
+	var aliases []string
+	if d.RelayAliases != nil {
+		aliases = d.RelayAliases(endpoints)
+	}
+	if len(capability.NodeAliases) == 0 && len(aliases) == 0 {
+		return scope
+	}
+	return scope.WithConfirmedRelays(capability, endpoints, aliases)
 }
 
 // StopEvidence belongs to one attempt. Relay observations from different links

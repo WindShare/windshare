@@ -202,6 +202,68 @@ func TestStopSettlesCurrentAndSavedCheckpointsIndependently(t *testing.T) {
 	}
 }
 
+func TestRelayStopUsesResolvedEndpointsForStandaloneAndAttachedDownloads(t *testing.T) {
+	direct := validSessionCapability(t)
+	alias := direct
+	alias.Relays, alias.NodeAliases = nil, []string{"west"}
+	original := receivecontract.NewRecoveryScope(direct)
+	deps := Dependencies{Discovery: func() ([]string, *relayset.PendingDiscovery) {
+		return direct.Relays, nil
+	}}
+	session, err := NewSession(SessionRequest{Capability: alias, Connectivity: ConnectivityRelayOnly}, deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.cancel()
+	session.finishState(nil, relayset.ErrReceiverShareStopped, ShareStopRelays)
+	if !session.Snapshot().Stop.Scope.Covers(original) {
+		t.Fatal("session lost endpoint from late directory expansion")
+	}
+	for _, attached := range []bool{false, true} {
+		prepared, owner := recoveryTestPreparation(t)
+		prepared.scope = receivecontract.NewRecoveryScope(alias)
+		prepared.operation.RecoveryScope = original
+		request := Request{Capability: alias, Connectivity: ConnectivityRelayOnly}
+		d := deps
+		if attached {
+			request.Session, d = session, Dependencies{}
+		}
+		completed := runOperation(t.Context(), request, d, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+			*retained = prepared
+			return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure, failure: Failure{Cause: relayset.ErrReceiverShareStopped}})
+		})
+		if owner.discards != 1 || completed.Value.Recovery.Retention != RetentionDiscarded || !completed.Value.LinkScope.Covers(original) {
+			t.Fatalf("attached=%t discarded=%d recovery=%+v", attached, owner.discards, completed.Value.Recovery)
+		}
+	}
+}
+
+func TestRelayStopResolvesOnlyVerifiedAliasesOfStoppedEndpoints(t *testing.T) {
+	direct := validSessionCapability(t)
+	alias := direct
+	alias.Relays, alias.NodeAliases = nil, []string{"west"}
+	original := receivecontract.NewRecoveryScope(alias)
+	scope := receivecontract.NewRecoveryScope(direct)
+	deps := Dependencies{ResolvedRelays: direct.Relays}
+	if deps.relayStopScope(direct, scope).Covers(original) {
+		t.Fatal("a URL alone cannot prove a saved alias")
+	}
+	deps.RelayAliases = func(endpoints []string) []string {
+		if len(endpoints) != 1 || endpoints[0] != direct.Relays[0] {
+			t.Fatal("unexpected endpoints for reverse lookup")
+		}
+		return alias.NodeAliases
+	}
+	expanded := deps.relayStopScope(direct, scope)
+	if !expanded.Covers(original) {
+		t.Fatal("verified reverse alias did not cover saved checkpoint")
+	}
+	deps.Discovery = func() ([]string, *relayset.PendingDiscovery) { return nil, &relayset.PendingDiscovery{} }
+	if !deps.relayStopScope(direct, scope).IsZero() {
+		t.Fatal("pending discovery must not authorize cleanup")
+	}
+}
+
 func TestStopEvidenceRequiresIndependentIdentityAndCoverage(t *testing.T) {
 	a := validSessionCapability(t)
 	ab := a

@@ -135,7 +135,8 @@ export class ReceiveSessionRunner {
     try {
       connectivity = joined.beginDownloadConnectivity()
       const job = joined.createTransferJob(session.transferOutput, connectivity, {
-        checkpointScopes: { current: joined.recoveryScope, original: session.record?.recoveryScope },
+        // Directory expansion can complete after this writer starts.
+        checkpointScopes: { get current() { return joined.stopScope }, original: session.record?.recoveryScope },
         selection,
         rootPath,
         ...(discoveryPathHints === undefined ? {} : { discoveryPathHints }),

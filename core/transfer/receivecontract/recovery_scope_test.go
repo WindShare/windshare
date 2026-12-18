@@ -9,6 +9,42 @@ import (
 	"github.com/windshare/windshare/core/link"
 )
 
+func TestConfirmedRelayEquivalentsNeverChangeOriginalHints(t *testing.T) {
+	url, err := link.NewSenderAuthenticated(bytes.Repeat([]byte{'s'}, link.ReadSecretBytes), make(ed25519.PublicKey, ed25519.PublicKeySize), []string{"https://one.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := url
+	alias.Relays, alias.NodeAliases = nil, []string{"west"}
+	both := url
+	both.NodeAliases = alias.NodeAliases
+	wider := both
+	wider.Relays = []string{"https://one.example", "https://two.example"}
+	other := url
+	other.ReadSecret = make([]byte, link.ReadSecretBytes)
+	for _, current := range []link.Link{alias, url} {
+		original := NewRecoveryScope(current)
+		confirmed := original.WithConfirmedRelays(current, url.Relays, alias.NodeAliases)
+		if original.Covers(NewRecoveryScope(both)) || !confirmed.Covers(NewRecoveryScope(both)) {
+			t.Fatal("equivalence must apply only to the confirmed round")
+		}
+		if confirmed.Covers(NewRecoveryScope(wider)) || confirmed.Covers(NewRecoveryScope(other)) {
+			t.Fatal("a different relay or capability was covered")
+		}
+		if confirmed.WithConfirmedRelays(other, url.Relays, alias.NodeAliases).Covers(NewRecoveryScope(both)) {
+			t.Fatal("another round inherited previous evidence")
+		}
+		before, err := original.MarshalText()
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := confirmed.MarshalText()
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatal("transient equivalence changed the stored task")
+		}
+	}
+}
+
 func TestRecoveryScopeRequiresOriginalCandidatesAndCapability(t *testing.T) {
 	original, err := link.NewSenderAuthenticated(bytes.Repeat([]byte{'s'}, link.ReadSecretBytes), make(ed25519.PublicKey, ed25519.PublicKeySize), []string{"https://one.example", "https://two.example"})
 	if err != nil {

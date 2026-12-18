@@ -87,6 +87,7 @@ type Dependencies struct {
 	PeerFactory    func() (PeerStarter, error)
 	ResolvedRelays []string
 	Discovery      relayset.CandidateDiscovery
+	RelayAliases   func([]string) []string
 }
 
 func (d Dependencies) normalized() Dependencies {

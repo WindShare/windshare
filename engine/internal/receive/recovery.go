@@ -363,7 +363,7 @@ type operationSettlement struct {
 	pauseErr               error
 }
 
-func (s *operationSettlement) beginAttempt(outcome attemptOutcome, scope receivecontract.RecoveryScope) task.Completion[Result] {
+func (s *operationSettlement) beginAttempt(outcome attemptOutcome, scope receivecontract.RecoveryScope, input *preparedRequest, deps *Dependencies) task.Completion[Result] {
 	s.attempt = outcome
 	s.trailingRuntimeCleanup = nil
 	s.trailingOutputCleanup = nil
@@ -376,7 +376,14 @@ func (s *operationSettlement) beginAttempt(outcome attemptOutcome, scope receive
 	s.retention = RetentionNone
 	s.outputNonIdle = false
 	s.pauseErr = nil
-	return s.settle()
+	completed := s.settle()
+	if completed.Value.Recovery.ShareStop == ShareStopRelays && !scope.IsZero() {
+		// Later close failures re-run settlement. Use the same proof even if
+		// the directory changes while the destination is being released.
+		s.linkScope = input.relayStopScope(deps, scope)
+		completed.Value.LinkScope = s.linkScope
+	}
+	return completed
 }
 
 func (s *operationSettlement) recordRetry() {
@@ -478,7 +485,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 	}()
 	for attemptNumber := uint64(1); ; attemptNumber++ {
 		outcome := attempt(ctx, input, deps, &retained)
-		completed = state.beginAttempt(outcome, retained.scope)
+		completed = state.beginAttempt(outcome, retained.scope, &input, &deps)
 		if cleanCompletedAttempt(completed) || retained.operation == nil || !retained.operation.Valid() {
 			return
 		}

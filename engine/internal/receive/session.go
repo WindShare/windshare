@@ -449,6 +449,7 @@ func (s *Session) teardown() error {
 }
 
 func (s *Session) teardownWithState(ctxErr, terminalErr error, stop ShareStopSource) error {
+	evidence := s.stopEvidence(stop)
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
@@ -458,7 +459,7 @@ func (s *Session) teardownWithState(ctxErr, terminalErr error, stop ShareStopSou
 	// Latch terminal state under s.mu before closing s.ready and canceling
 	// s.lifetime so concurrent beginOperation callers observe ShareStopped or
 	// the real failure instead of a transient ErrSessionClosed.
-	s.latchTerminalLocked(ctxErr, terminalErr, stop)
+	s.latchTerminalLocked(ctxErr, terminalErr, evidence)
 	s.signalReadyLocked()
 	cont := s.continuation
 	notify := s.notify
@@ -572,8 +573,9 @@ func (s *Session) setContentPath(path ContentPath) {
 }
 
 func (s *Session) finishState(ctxErr, err error, stop ShareStopSource) {
+	evidence := s.stopEvidence(stop)
 	s.mu.Lock()
-	s.latchTerminalLocked(ctxErr, err, stop)
+	s.latchTerminalLocked(ctxErr, err, evidence)
 	s.signalReadyLocked()
 	notify := s.notify
 	s.mu.Unlock()
@@ -582,13 +584,26 @@ func (s *Session) finishState(ctxErr, err error, stop ShareStopSource) {
 	}
 }
 
-func (s *Session) latchTerminalLocked(ctxErr, err error, stop ShareStopSource) {
+// Directory and discovery callbacks must run outside the session lock.
+func (s *Session) stopEvidence(source ShareStopSource) StopEvidence {
+	if source == ShareStopUnconfirmed {
+		return StopEvidence{}
+	}
+	scope := receivecontract.NewRecoveryScope(s.request.Capability)
+	if source == ShareStopRelays {
+		scope = s.deps.relayStopScope(s.request.Capability, scope)
+	}
+	return StopEvidence{Source: source, Scope: scope}
+}
+
+func (s *Session) latchTerminalLocked(ctxErr, err error, stop StopEvidence) {
 	clear(s.activeBrowses)
 	s.scanProgress = nil
 	switch {
-	case stop != ShareStopUnconfirmed:
+	case stop.Source != ShareStopUnconfirmed:
 		s.state = SessionStopped
-		s.stop = StopEvidence{Source: stop, Instance: s.shareInstance, Scope: receivecontract.NewRecoveryScope(s.request.Capability)}
+		stop.Instance = s.shareInstance
+		s.stop = stop
 		s.err = err
 	case ctxErr != nil:
 		s.state = SessionClosed

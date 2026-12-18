@@ -95,6 +95,31 @@ func (r *Runtime) Resolve(capability link.Link) ([]string, relayset.CandidateDis
 	return known, discovery.snapshot, nil
 }
 
+// VerifiedAliases is a reverse lookup for an already completed relay race.
+// Cleanup must never start directory traffic or count a node that did not reply.
+func (r *Runtime) VerifiedAliases(endpoints []string) []string {
+	if r.directory == nil {
+		return nil
+	}
+	snapshot, usable := r.directory.Snapshot()
+	if !usable {
+		return nil
+	}
+	seen := make(map[string]bool, len(endpoints))
+	for _, raw := range endpoints {
+		if endpoint, err := networkendpoint.NormalizeRelay(raw); err == nil {
+			seen[endpoint.IdentityURL] = true
+		}
+	}
+	var aliases []string
+	for _, node := range snapshot.Payload().Nodes {
+		if endpoint, err := networkendpoint.NormalizeRelay(node.Relay); err == nil && seen[endpoint.IdentityURL] {
+			aliases = append(aliases, node.Alias)
+		}
+	}
+	return aliases
+}
+
 // An alias can only be bound once under the directory's signed history. Keep
 // those bindings across generations, never a failed or canceled lookup.
 type aliasDiscovery struct {

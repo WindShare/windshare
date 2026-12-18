@@ -188,6 +188,7 @@ func (engine *Engine) OpenReceiveSession(ctx context.Context, request ReceiveSes
 		Capacity:       engine.receiveCapacity,
 		ResolvedRelays: known,
 		Discovery:      discovery,
+		RelayAliases:   engine.network.VerifiedAliases,
 		ICEPool:        engine.network.ICEPool,
 		SleepInhibitor: engine.config.SleepInhibitor,
 	}

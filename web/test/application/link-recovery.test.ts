@@ -1,5 +1,13 @@
+import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { BrowserReceiverGateway } from '../../src/application/browser-share/gateway'
+import { BrowserReceiverGateway, type StoppedShare } from '../../src/application/browser-share/gateway'
+import { LinkRecovery } from '../../src/application/browser-share/link-recovery'
+import { BuiltinNetwork } from '../../src/application/network/builtin'
+import type { NetworkRoot } from '../../src/network/contracts/node-directory'
+import { MemoryDirectoryCache } from '../../src/network/directory-cache'
+import { RelayCandidates } from '../../src/receiver/relay-selection/candidates'
+import { BrowserSessionFactory } from '../../src/receiver/session-factory'
+import { descriptor } from '../receiver/v2-supervisor-fixture'
 import { resolveLinkRelays } from '../../src/application/network/resolve'
 import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import { confirmedShareEnd } from '../../src/receiver/recovery-failure'
@@ -35,6 +43,80 @@ describe('capability-bound checkpoint recovery', () => {
     const candidates = resolveLinkRelays(link)
     await candidates.settled
     expect(candidates.complete).toBe(false)
+  })
+
+  it('matches either spelling only for the stopped endpoint in an already verified directory', async () => {
+    const vectors = JSON.parse(readFileSync(new URL('../../../testdata/network/directory.json', import.meta.url), 'utf8')) as {
+      network: string; now: string; roots: NetworkRoot[]; entries: { name: string; envelope: unknown }[]
+    }
+    const cache = new MemoryDirectoryCache()
+    const load = vi.spyOn(cache, 'load')
+    const fetch = vi.fn()
+    const network = new BuiltinNetwork(undefined, {
+      release: { network: vectors.network, roots: vectors.roots, mirrors: [], snapshot: vectors.entries.find(e => e.name === 'valid')!.envelope },
+      directory: { cache, fetch, now: () => Date.parse(vectors.now) },
+    })
+    const key = await capability()
+    const direct = await deriveRecoveryScope({ ...key, relays: ['https://jp1.example'], nodeAliases: [] })
+    const alias = await deriveRecoveryScope({ ...key, relays: [], nodeAliases: ['jp1'] })
+    const wider = await deriveRecoveryScope({ ...key, relays: ['https://other.example'], nodeAliases: ['jp1'] })
+    const gateway = new BrowserReceiverGateway({ network, policy: 'relay-only' })
+    const dial = vi.spyOn(relay, 'dialRelayReceiver').mockRejectedValue(new relay.RelayReceiverError('stopped', {
+      relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
+    }))
+    async function stop(hints: string) {
+      const page = 'https://web.example/' + key.shareId + '?' + hints
+      const onStopped = vi.fn<(stop: StoppedShare) => void>()
+      await expect(gateway.join(page + '#' + key.encoded, page, undefined, { onStopped })).rejects.toThrow()
+      expect(onStopped).toHaveBeenCalledOnce()
+      const current = onStopped.mock.calls[0]![0].scope
+      return (original: typeof direct) => checkpointDecision('all-relays-stopped', { current, original }).action
+    }
+    try {
+      expect((await stop('r=jp1.example'))(alias)).toBe('retain')
+      expect(load).not.toHaveBeenCalled()
+      const viaAlias = await stop('n=jp1')
+      expect(viaAlias(direct)).toBe('retire')
+      expect(viaAlias(wider)).toBe('retain')
+      expect((await stop('r=JP1.example:443/'))(alias)).toBe('retire')
+      expect((await stop('r=jp1.example/other'))(alias)).toBe('retain')
+      expect(dial).toHaveBeenCalledTimes(4)
+      expect(fetch).not.toHaveBeenCalled()
+    } finally { network.close() }
+  })
+
+  it('freezes late bindings on reconnect before publishing the stop, without changing the checkpoint', async () => {
+    const key = await capability()
+    const hints = { ...key, relays: ['https://known.example'], nodeAliases: ['jp1'] }
+    const original = await deriveRecoveryScope(hints)
+    const direct = await deriveRecoveryScope({ ...key, relays: ['https://jp1.example'], nodeAliases: [] })
+    const network = new BuiltinNetwork()
+    let publish!: () => void
+    const candidates = new RelayCandidates(hints.relays, emit => new Promise(resolve => {
+      publish = () => {
+        emit(['https://jp1.example'])
+        resolve('complete')
+      }
+    }))
+    const recovery = new LinkRecovery(hints, candidates, network)
+    const factory = new BrowserSessionFactory({
+      capability: key, relayBases: candidates, descriptor: descriptor(), descriptorObject: new Uint8Array(),
+      onRelaysStopped: recovery.confirmRelays,
+      dialRelay: async () => { throw new relay.RelayReceiverError('stopped', {
+        relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
+      }) },
+    })
+    try {
+      expect(await recovery.original).toEqual(original)
+      expect(candidates.complete).toBe(false)
+      expect(recovery.confirmed).toBeUndefined()
+      key.readSecret.fill(0)
+      publish()
+      const failure = await factory.connectFresh(new AbortController().signal).catch((error: unknown) => error)
+      expect(confirmedShareEnd(failure)).toBe('all-relays-stopped')
+      expect(await recovery.original).toEqual(original)
+      expect(checkpointDecision('all-relays-stopped', { current: recovery.confirmed, original: direct }).action).toBe('retire')
+    } finally { factory.close(); network.close() }
   })
 
   it('binds an initial stop to the attempted link before a descriptor exists', async () => {

@@ -220,6 +220,7 @@ func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) 
 		Capacity:       engine.receiveCapacity,
 		ResolvedRelays: resolvedRelays,
 		Discovery:      discovery,
+		RelayAliases:   engine.network.VerifiedAliases,
 		ICEPool:        engine.network.ICEPool,
 		SleepInhibitor: engine.config.SleepInhibitor,
 		Tracker:        tracker,
