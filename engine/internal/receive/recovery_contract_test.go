@@ -2,8 +2,10 @@ package receive
 
 import (
 	"context"
-	"encoding/base64"
+	"crypto/sha256"
 	"errors"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
@@ -26,13 +29,59 @@ func (w *recoveryWindow) Wait(context.Context, time.Duration, <-chan struct{}) e
 	return nil
 }
 
+type CheckpointFixture struct {
+	Share      string
+	Candidates []string
+}
+
+type AttemptFixture struct {
+	Share    string
+	Outcomes map[string]string
+}
+
+func recoveryRelay(name string) string { return "https://" + name + ".example" }
+
+func recoveryShare(t *testing.T, share string) link.Link {
+	t.Helper()
+	if share == "" {
+		t.Fatal("missing share in recovery fixture")
+	}
+	capability := validSessionCapability(t)
+	// Keep the public ID identical so a different read secret alone must protect the checkpoint.
+	secret := sha256.Sum256([]byte(share))
+	capability.ReadSecret = secret[:link.ReadSecretBytes]
+	capability.Relays = nil
+	return capability
+}
+
+func (f *CheckpointFixture) scope(t *testing.T) receivecontract.RecoveryScope {
+	t.Helper()
+	if f == nil {
+		return receivecontract.RecoveryScope{}
+	}
+	saved := recoveryShare(t, f.Share)
+	for _, name := range f.Candidates {
+		saved.Relays = append(saved.Relays, recoveryRelay(name))
+	}
+	scope := receivecontract.NewRecoveryScope(saved)
+	if scope.IsZero() {
+		t.Fatal("invalid checkpoint fixture")
+	}
+	return scope
+}
+
 // The external test checks the engine's public failure code without making the
 // receive package depend on its caller or exposing test seams in production.
-func SettleRecoveryReports(t *testing.T, reports []string) (task.Completion[Result], int) {
+func SettleRecoveryReports(t *testing.T, original *CheckpointFixture, current AttemptFixture) (task.Completion[Result], int) {
 	t.Helper()
-	cause := recoveryFailure(t, reports)
+	capability, cause := current.attempt(t)
 	prepared, authority := recoveryTestPreparation(t)
-	request := Request{Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly}
+	prepared.scope = receivecontract.NewRecoveryScope(capability)
+	if prepared.scope.IsZero() {
+		t.Fatal("invalid current link fixture")
+	}
+	prepared.operation.RecoveryScope = original.scope(t)
+	request := Request{Capability: capability, Connectivity: ConnectivityRelayOnly}
 	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 		*retained = prepared
 		return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure, failure: Failure{Cause: cause}})
@@ -40,20 +89,21 @@ func SettleRecoveryReports(t *testing.T, reports []string) (task.Completion[Resu
 	return completed, authority.discards
 }
 
-func recoveryFailure(t *testing.T, reports []string) error {
+func (f AttemptFixture) attempt(t *testing.T) (link.Link, error) {
 	t.Helper()
-	config := relayset.ReceiverConfig{Receiver: liveshare.ReceiverConfig{Capability: link.Link{
-		ShareID: base64.RawURLEncoding.EncodeToString(make([]byte, v2.ShareIDBytes)),
-	}}}
+	capability := recoveryShare(t, f.Share)
+	var config relayset.ReceiverConfig
+	var senderStop error
 	failures := make(map[string]error)
 	codes := map[string]v2.ErrorCode{"stopped": v2.ErrorStopped, "notFound": v2.ErrorNotFound,
 		"accessDenied": v2.ErrorAccessDenied, "malformed": v2.ErrorMalformed}
-	for i, report := range reports {
-		base := "https://" + string(rune('a'+i)) + ".example"
+	for _, name := range slices.Sorted(maps.Keys(f.Outcomes)) {
+		base, report := recoveryRelay(name), f.Outcomes[name]
 		switch report {
 		case "senderStopped":
-			return peerSessionTerminalError(t, session.SessionStoppedCode)
+			senderStop = peerSessionTerminalError(t, session.SessionStoppedCode)
 		case "unresolved":
+			capability.NodeAliases = append(capability.NodeAliases, name)
 			config.Discovery = func() ([]string, *relayset.PendingDiscovery) {
 				return nil, &relayset.PendingDiscovery{
 					Refresh: func(context.Context) error { return errors.New("offline") },
@@ -69,11 +119,20 @@ func recoveryFailure(t *testing.T, reports []string) error {
 			}
 			failures[base] = &relayv2.RelayError{Code: code}
 		}
-		config.Receiver.Capability.Relays = append(config.Receiver.Capability.Relays, base)
+		capability.Relays = append(capability.Relays, base)
 	}
+	if senderStop != nil {
+		return capability, senderStop
+	}
+	config.Receiver = liveshare.ReceiverConfig{Capability: capability}
 	config.Dial = func(_ context.Context, dial relayv2.ReceiverConfig) (relayset.ReceiverConnection, error) {
 		return nil, failures[dial.RelayBaseURL]
 	}
+	return capability, recoveryFailure(t, config)
+}
+
+func recoveryFailure(t *testing.T, config relayset.ReceiverConfig) error {
+	t.Helper()
 	evidence, err := diagnostics.NewStream(8, nil)
 	if err != nil {
 		t.Fatal(err)

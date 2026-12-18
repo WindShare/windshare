@@ -10,6 +10,7 @@ import { RELAY_ERROR, type RelayErrorCode } from '../../src/transport/relay/prot
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
 import { TransferJob } from '../../src/transfer/job'
 import type { TransferOutputFile } from '../../src/transfer/output-port'
+import type { RecoveryScope } from '../../src/transfer/recovery-scope'
 import { makeShareFixture, outputFile } from './share-fixture'
 
 function rejection(code: RelayErrorCode): RelayReceiverError {
@@ -18,28 +19,34 @@ function rejection(code: RelayErrorCode): RelayReceiverError {
 
 describe('relay interruptions during resumable transfers', () => {
   const vectors = JSON.parse(readFileSync(new URL('../../../core/testvectors/receiver-recovery.json', import.meta.url), 'utf8')) as {
-    reports: (keyof typeof RELAY_ERROR | 'timeout' | 'unresolved' | 'senderStopped')[]
+    name: string
+    original: RecoveryScope | null
+    current: {
+      share: string
+      outcomes: Record<string, keyof typeof RELAY_ERROR | 'timeout' | 'unresolved' | 'senderStopped'>
+    }
     decision: 'ended' | 'retry' | 'refused'
     refusalReason?: 'access-denied' | 'rejected'
     progress: 'retain' | 'discard'
   }[]
-  it.each(vectors)('settles written ranges after $reports', async ({ reports, decision, refusalReason, progress }) => {
-    const known = reports.filter(report => report !== 'unresolved')
-    const scope = { share: 'local', candidates: reports.map((_, i) => String(i)) }
-    const recovery = new RelayRecovery(new RelayCandidates(known.map((_, i) => String(i)),
-      reports.includes('unresolved') ? async () => 'incomplete' : undefined))
+  it.each(vectors)('$name', async ({ original, current, decision, refusalReason, progress }) => {
+    const candidates = Object.keys(current.outcomes)
+    const known = candidates.filter(name => current.outcomes[name] !== 'unresolved')
+    const recovery = new RelayRecovery(new RelayCandidates(known,
+      known.length < candidates.length ? async () => 'incomplete' : undefined))
     let observed: RecoveryDecision | undefined
     const pause = vi.fn<TransferOutputFile['pause']>(async () => undefined)
     const abort = vi.fn(async () => undefined)
     const result = await new TransferJob({
       ...makeShareFixture([{ seed: 10, name: 'file', bytes: new Uint8Array(8) }]),
       selection: new SelectionPolicy(true).snapshot(),
-      checkpointScopes: { original: scope, current: scope },
+      checkpointScopes: { original: original ?? undefined, current: { share: current.share, candidates } },
       broker: {
         readRange: async function* () {
           yield { offset: 0n, data: Uint8Array.of(1, 2, 3, 4) }
           await recovery.race(new AbortController().signal, async base => {
-            const report = known[Number(base)]!
+            const report = current.outcomes[base]
+            if (report === undefined || report === 'unresolved') throw new Error(`Unexpected dial to ${base}`)
             if (report === 'timeout') throw new DOMException('timeout', 'TimeoutError')
             if (report === 'senderStopped') throw new SenderStoppedError()
             throw rejection(RELAY_ERROR[report])
@@ -60,9 +67,16 @@ describe('relay interruptions during resumable transfers', () => {
     const expected = progress === 'retain' ? 'paused' : 'failed'
     expect(result.status).toBe(expected)
     if (expected === 'paused') {
+      if (decision === 'ended') {
+        expect(result.interruptedOutput).toEqual({
+          action: 'retain',
+          reason: original && original.share !== current.share ? 'share-mismatch' : 'unverified-relay-coverage',
+        })
+      }
       expect(pause).toHaveBeenCalledWith([byteRange(0n, 4n)])
       expect(abort).not.toHaveBeenCalled()
     } else {
+      expect(result.interruptedOutput?.action).toBe('retire')
       expect(abort).toHaveBeenCalledOnce()
       expect(pause).not.toHaveBeenCalled()
     }
@@ -81,36 +95,6 @@ describe('relay interruptions during resumable transfers', () => {
       },
     }).run()
     expect(result).toMatchObject({ status: 'failed', error })
-  })
-
-  it('pauses a resumed writer when the stopped link omits an original relay', async () => {
-    const pause = vi.fn<TransferOutputFile['pause']>(async () => undefined)
-    const abort = vi.fn(async () => undefined)
-    const result = await new TransferJob({
-      ...makeShareFixture([{ seed: 10, name: 'file', bytes: new Uint8Array(8) }]),
-      selection: new SelectionPolicy(true).snapshot(),
-      checkpointScopes: {
-        original: { share: 'local', candidates: ['a', 'b'] },
-        current: { share: 'local', candidates: ['a'] },
-      },
-      broker: {
-        readRange: async function* () {
-          yield { offset: 0n, data: Uint8Array.of(1, 2, 3, 4) }
-          await new RelayRecovery(['a']).race(new AbortController().signal,
-            async () => { throw rejection(RELAY_ERROR.stopped) }, async () => undefined)
-        },
-      },
-      output: {
-        sessionId: 'narrowed',
-        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
-        openFile: async () => outputFile({ pause, abort }),
-      },
-    }).run()
-    expect(result).toMatchObject({
-      status: 'paused', interruptedOutput: { action: 'retain', reason: 'unverified-relay-coverage' },
-    })
-    expect(pause).toHaveBeenCalledWith([byteRange(0n, 4n)])
-    expect(abort).not.toHaveBeenCalled()
   })
 
   it('preserves the original checkpoint when a new descriptor conflicts with the active session', async () => {

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/connectivity/relayset"
@@ -18,7 +17,9 @@ func TestReceiverRecoveryContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cases []struct {
-		Reports       []string
+		Name          string
+		Original      *receive.CheckpointFixture
+		Current       receive.AttemptFixture
 		Decision      string
 		RefusalReason string
 		Progress      string
@@ -26,9 +27,12 @@ func TestReceiverRecoveryContract(t *testing.T) {
 	if err := json.Unmarshal(data, &cases); err != nil {
 		t.Fatal(err)
 	}
+	if len(cases) == 0 {
+		t.Fatal("empty receiver recovery contract")
+	}
 	for _, c := range cases {
-		t.Run(strings.Join(c.Reports, "+"), func(t *testing.T) {
-			completed, discards := receive.SettleRecoveryReports(t, c.Reports)
+		t.Run(c.Name, func(t *testing.T) {
+			completed, discards := receive.SettleRecoveryReports(t, c.Original, c.Current)
 			outcome := completed.Value.Recovery
 			decision := "refused"
 			if outcome.ShareStopped() {
