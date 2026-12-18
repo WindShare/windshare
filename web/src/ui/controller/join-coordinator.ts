@@ -203,6 +203,9 @@ export class ShareJoinCoordinator {
       const joined = await lease.handoff(ownedInput =>
         this.#options.gateway.join(ownedInput, pageUrl, navigation.signal, {
           control: recovery,
+          onStopped: (evidence, scope) => {
+            if (this.#joinReplacementIsCurrent(navigation)) void this.#options.receive.observeStoppedLink(evidence, scope)
+          },
           onState: ({ join, publicShareId }) => {
             if (this.#joinRecovery !== recovery || !this.#joinReplacementIsCurrent(navigation)) return
             this.#options.publish({ ...this.#options.snapshot(), joinSessionId, publicShareId, connection: { kind: 'idle', join } })

@@ -109,6 +109,7 @@ export function openNewOPFSSession(
   }
   const record: ReceiveTaskRecord = {
     taskId: task.taskId, shareInstance: task.selection.shareInstance, selectionKey: task.selectionKey,
+    ...(task.recoveryScope === undefined ? {} : { recoveryScope: task.recoveryScope }),
     selection: task.selection, artifact: task.artifact, backend: 'opfs', lifecycle: task.lifecycle, target,
     ...(task.display === undefined ? {} : {
       display: { ...task.display, destinationLabel: { kind: 'browser-downloads' } },

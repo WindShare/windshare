@@ -28,6 +28,7 @@ import {
 } from '../../output/names/restore-plan'
 import type { ReceiverConnectionSnapshot } from '../../receiver/connection-state'
 import type { SelectionShape } from '../../transfer/discovery'
+import type { RecoveryScope, ShareStopEvidence } from '../../transfer/recovery-scope'
 import { classifyNativeError, isAbortError } from '../../transfer/fault'
 import {
   artifactRootPath,
@@ -119,7 +120,7 @@ export class ReceiveCoordinator {
   #selectionSpec: SelectionSpec | null = null
   #selectionPolicy: FrozenSelectionPolicy | null = null
   #connectionBlock: TerminalConnectionBlock | null = null
-  #stoppedInstance: string | undefined
+  #lastStop: { descriptor: JoinedBrowserShare['descriptor']; evidence: ShareStopEvidence } | undefined
   #snapshot: ReceiveRuntimeSnapshot
   #disposed = false
 
@@ -211,16 +212,20 @@ export class ReceiveCoordinator {
 
   observeConnection(connection: ReceiverConnectionSnapshot | null): Promise<void> | undefined {
     const block = connection === null ? null : terminalConnectionBlock(connection)
-    // Admission also blocks identity conflicts. Only a confirmed stop on a joined share owns cleanup.
-    const share = connection?.kind === 'ended' && connection.reason === 'share-stopped'
-      ? this.#options.currentJoinedShare()?.descriptor : undefined
-    if (this.#disposed || (this.#connectionBlock === block && this.#stoppedInstance === share?.shareInstanceId)) {
-      return undefined
-    }
+    const evidence = connection?.kind === 'ended' && connection.reason !== 'share-replaced' ? connection.reason : undefined
+    const joined = this.#options.currentJoinedShare()
+    const stop = evidence && joined ? { evidence, descriptor: joined.descriptor, scope: joined.recoveryScope } : undefined
+    if (this.#disposed || (this.#connectionBlock === block && this.#lastStop?.descriptor === stop?.descriptor &&
+      this.#lastStop?.evidence === stop?.evidence)) return undefined
     this.#connectionBlock = block
-    this.#stoppedInstance = share?.shareInstanceId
+    this.#lastStop = stop
     this.#publish()
-    return share === undefined ? undefined : this.#retainedActions.retireShare(share)
+    return stop && this.#retainedActions.retireShare(stop)
+  }
+
+  // A failed navigation may restore a different joined share. Never use its identity or block it.
+  observeStoppedLink(evidence: ShareStopEvidence, scope: RecoveryScope): Promise<void> | undefined {
+    if (!this.#disposed) return this.#retainedActions.retireShare({ evidence, scope })
   }
 
   warmCapabilities(): void {
@@ -470,7 +475,7 @@ export class ReceiveCoordinator {
 
   suspendForNewShare(): void {
     this.#connectionBlock = null
-    this.#stoppedInstance = undefined
+    this.#lastStop = undefined
     this.#offerAbort?.abort()
     this.#offers = null
     this.#lastShape = null
@@ -635,6 +640,7 @@ export class ReceiveCoordinator {
     const initial = initialReceiveState(taskId)
     const taskInput: StartBackendTaskInput = Object.freeze({
       taskId, selectionKey: key, artifact: choice.artifact, lifecycle: initial,
+      ...(joined.recoveryScope === undefined ? {} : { recoveryScope: joined.recoveryScope }),
       selection: choice.resumeSupport === 'none' ? spec : selectionForResume(spec, selection),
       ...(display === undefined ? {} : { display }),
     })

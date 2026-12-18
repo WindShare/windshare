@@ -220,7 +220,7 @@ describe('receive state sync invariants', () => {
     await coordinator.dispose()
   })
 
-  it.each(['share-stopped', 'share-replaced'] as const)('blocks continue if %s arrives during a directory permission prompt', async reason => {
+  it.each(['sender-stopped', 'share-replaced'] as const)('blocks continue if %s arrives during a directory permission prompt', async reason => {
     const store = new FSAMemoryReceiveStore()
     const parent = new FakeDirectoryHandle('Downloads', store.events)
     const locks = navigator.locks
@@ -295,7 +295,7 @@ describe('receive state sync invariants', () => {
     expect((error as ReceiveBlockedError).reason).toBe('shareEnded')
     expect(beginConnectivity).not.toHaveBeenCalled()
     expect(await isTaskLockedElsewhere('paused-fsa-prompt', locks)).toBe(false)
-    expect((await store.getTask('paused-fsa-prompt'))?.lifecycle).toMatchObject(reason === 'share-stopped'
+    expect((await store.getTask('paused-fsa-prompt'))?.lifecycle).toMatchObject(reason === 'sender-stopped'
       ? { kind: 'failed', reason: 'share-stopped' }
       : { kind: 'paused', reason: 'user', retainedBytes: 4n })
     expect(parent.children.has(file.name)).toBe(reason === 'share-replaced')

@@ -1,3 +1,4 @@
+import type { RecoveryScope } from '../../transfer/recovery-scope'
 import type { ByteRange } from '../../content/geometry'
 import type { ReceiveOperationDisplay } from '../model/operation-display'
 import type { SaveBackendKind } from '../model/offers'
@@ -66,6 +67,7 @@ export interface SafeRenamedDirectoryRecord {
 export interface ReceiveTaskRecord {
   readonly taskId: string
   readonly shareInstance: string
+  readonly recoveryScope?: RecoveryScope
   readonly selectionKey: string
   readonly selection: SelectionSpec
   readonly artifact: ResolvedArtifactSpec

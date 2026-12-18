@@ -23,7 +23,7 @@ import { executeRetainedTaskAction, reopenRetainedTask, retainedSnapshot, retain
 import type { RetainedTaskInventory } from './retained-inventory'
 import type { SessionRunInput } from './session-runner'
 import { ReceiveBlockedError } from './single-file'
-import { retireStoppedShare } from './stopped-share'
+import { retireStoppedShare, type StoppedShare } from './stopped-share'
 
 export interface RetainedActionCallbacks {
   readonly onActivated?: () => void
@@ -63,7 +63,7 @@ export class RetainedTaskActions {
     this.#options = options
   }
 
-  retireShare(share: JoinedBrowserShare['descriptor']): Promise<void> {
+  retireShare(share: StoppedShare): Promise<void> {
     return this.#options.storage.run(async access => {
       const store = await access.openStoreOptional()
       if (store === undefined || this.#options.isDisposed()) return
@@ -76,7 +76,8 @@ export class RetainedTaskActions {
       })
     }).catch((error: unknown) => {
       emitOutputTrace(this.#options.outputTrace, 'cleanup', {
-        share_instance_id: share.shareInstanceId, transition: 'scan_failed', error_class: classifyNativeError(error),
+        share_instance_id: share.descriptor?.shareInstanceId, evidence: share.evidence,
+        transition: 'scan_failed', error_class: classifyNativeError(error),
       })
     })
   }

@@ -353,7 +353,7 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
 
   it('halts connecting motion and releases pull-to-refresh on terminal ended or unavailable connections', () => {
     const ended = presentInitialJoinCard(baseInput({
-      connection: { kind: 'ended', reason: 'share-stopped' },
+      connection: { kind: 'ended', reason: 'sender-stopped' },
     }))
     expect(ended.tone).toBe('paused')
     expect(ended.activeMotion).toBe(false)

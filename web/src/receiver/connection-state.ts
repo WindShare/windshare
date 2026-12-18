@@ -1,5 +1,5 @@
 import type { RelayWaitContext } from './relay-selection/recovery'
-import { recoveryDecision, shareEndReason } from './recovery-failure'
+import { recoveryDecision, type ShareEndEvidence } from './recovery-failure'
 
 export type ReceiverReconnectActivity = RelayWaitContext & (
   | Readonly<{ kind: 'connecting' }>
@@ -19,7 +19,7 @@ export function canRetryConnection(activity: ReceiverReconnectActivity): boolean
 export type ReceiverConnectionSnapshot =
   | Readonly<{ kind: 'connected' }>
   | Readonly<{ kind: 'reconnecting'; activity: ReceiverReconnectActivity }>
-  | Readonly<{ kind: 'ended'; reason: 'share-replaced' | 'share-stopped' }>
+  | Readonly<{ kind: 'ended'; reason: ShareEndEvidence }>
   | Readonly<{ kind: 'unavailable'; reason: 'recovery-exhausted' | 'protocol-failed' | 'access-denied' }>
 
 export class ReceiverConnectionState {
@@ -40,8 +40,7 @@ export class ReceiverConnectionState {
   failed(error: unknown): void {
     const decision = recoveryDecision(error)
     if (decision.kind === 'ended') {
-      const reason = shareEndReason(decision.evidence)
-      this.#publish(Object.freeze({ kind: 'ended', reason }))
+      this.#publish(Object.freeze({ kind: 'ended', reason: decision.evidence }))
       return
     }
     const denied = decision.kind === 'refused' && decision.reason === 'access-denied'

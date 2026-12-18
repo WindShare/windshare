@@ -99,6 +99,7 @@ export async function openNewFSASession(input: Readonly<{
         const record = beginDownloadAttempt({
           taskId: input.task.taskId,
           shareInstance: input.task.selection.shareInstance,
+          ...(input.task.recoveryScope === undefined ? {} : { recoveryScope: input.task.recoveryScope }),
           selectionKey: input.task.selectionKey,
           selection: input.task.selection,
           artifact: input.task.artifact,

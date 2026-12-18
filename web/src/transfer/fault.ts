@@ -10,6 +10,7 @@ import {
   isStaleDirectoryError,
 } from '../content/remote-errors'
 import { isRelayAccessDenied, recoveryDecision } from '../receiver/recovery-failure'
+import { checkpointDecision, type CheckpointDecision, type CheckpointScopes } from './recovery-scope'
 import {
   DOM_ERROR_CLASSES,
   isQuotaExceededErrorName,
@@ -288,20 +289,22 @@ export function isBrowserCatalogStoreExhausted(error: unknown): boolean {
 }
 
 export type InterruptedOutput =
+  | CheckpointDecision
   | { readonly action: 'retain'; readonly reason: 'transient' | 'refused' | 'share-replaced' }
   | { readonly action: 'empty'; readonly reason: 'refused' }
-  | { readonly action: 'retire'; readonly reason: 'sender-stopped' | 'all-relays-stopped' }
 
 /** Only a refusal requires checking active writers and durable ranges. A
  * transient loss can resume discovery even before the first byte arrives. */
-export function interruptedOutput(error: unknown, hasProgress: () => boolean): InterruptedOutput | undefined {
+export function interruptedOutput(
+  error: unknown, hasProgress: () => boolean, scopes?: CheckpointScopes,
+): InterruptedOutput | undefined {
   const decision = recoveryDecision(error)
   switch (decision.kind) {
     case 'ended':
       // A conflicting descriptor ends this session but cannot authorize deletion of the original share's bytes.
       return decision.evidence === 'share-replaced'
         ? { action: 'retain', reason: decision.evidence }
-        : { action: 'retire', reason: decision.evidence }
+        : checkpointDecision(decision.evidence, scopes)
     case 'refused': return { action: hasProgress() ? 'retain' : 'empty', reason: 'refused' }
     case 'retry': return { action: 'retain', reason: 'transient' }
     default: return undefined

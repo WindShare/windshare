@@ -53,7 +53,7 @@ describe('receiver connection observations', () => {
     expect(confirmedShareEnd(new AggregateError([]))).toBeNull()
     expect(confirmedShareEnd(stopped)).toBeNull()
     expect(confirmedShareEnd(new AggregateError([stopped, new AggregateError([stopped])]))).toBeNull()
-    expect(confirmedShareEnd(new AggregateError([mixed, new SenderStoppedError()]))).toBe('share-stopped')
+    expect(confirmedShareEnd(new AggregateError([mixed, new SenderStoppedError()]))).toBe('sender-stopped')
   })
 
   it('requires authenticated replacement or all stopped endpoints and isolates observers', async () => {
@@ -69,7 +69,7 @@ describe('receiver connection observations', () => {
     const failure = await new RelayRecovery(['first', 'second']).race(new AbortController().signal,
       async () => { throw stopped }, async () => undefined).catch((error: unknown) => error)
     state.failed(failure)
-    expect(latest).toEqual({ kind: 'ended', reason: 'share-stopped' })
+    expect(latest).toEqual({ kind: 'ended', reason: 'all-relays-stopped' })
     state.failed(new StaleShareInstanceError('authenticated share changed'))
     expect(latest).toEqual({ kind: 'ended', reason: 'share-replaced' })
   })

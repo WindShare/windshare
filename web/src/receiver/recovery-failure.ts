@@ -39,7 +39,7 @@ export class AllRelaysStoppedError extends AggregateError {
   }
 }
 
-type ShareEndEvidence = 'sender-stopped' | 'all-relays-stopped' | 'share-replaced'
+export type ShareEndEvidence = 'sender-stopped' | 'all-relays-stopped' | 'share-replaced'
 type RelayRejection = 'relay-stopped' | 'access-denied' | 'rejected'
 type RecoveryDisposition = ShareEndEvidence | RelayRejection | 'session-failed' | 'invalid-data' | 'retry' | 'unclassified'
 
@@ -134,13 +134,9 @@ function inspectFailure(error: unknown, depth: number): RecoveryDisposition {
   return isTransientInterruption(error) ? 'retry' : 'unclassified'
 }
 
-export function confirmedShareEnd(error: unknown): 'share-replaced' | 'share-stopped' | null {
+export function confirmedShareEnd(error: unknown): ShareEndEvidence | null {
   const decision = recoveryDecision(error)
-  return decision.kind === 'ended' ? shareEndReason(decision.evidence) : null
-}
-
-export function shareEndReason(evidence: ShareEndEvidence): 'share-replaced' | 'share-stopped' {
-  return evidence === 'share-replaced' ? 'share-replaced' : 'share-stopped'
+  return decision.kind === 'ended' ? decision.evidence : null
 }
 
 export function isRelayAccessDenied(error: unknown): boolean {

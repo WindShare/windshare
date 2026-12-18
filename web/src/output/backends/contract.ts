@@ -7,6 +7,7 @@ import type { SelectionShape } from '../../transfer/discovery'
 import type { TransferOutputSession } from '../../transfer/output-port'
 import type { ResolvedArtifactSpec, SelectionSpec } from '../../transfer/selection'
 import { transitionReceiveState, type ReceiveLifecycleState, type SafeRenamedSummary } from '../../transfer/state'
+import type { RecoveryScope } from '../../transfer/recovery-scope'
 import type { SettledTransferJobResult } from '../../transfer/job'
 import type { ReceiveStore } from '../store/database'
 import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type StoredTaskFileSummary, type TaskTargetRecord } from '../store/types'
@@ -343,6 +344,7 @@ async function estimateAvailableBytes(storage: StorageManager | undefined): Prom
 }
 
 export interface StartBackendTaskInput {
+  readonly recoveryScope?: RecoveryScope
   readonly taskId: string
   readonly selection: SelectionSpec
   readonly selectionKey: string

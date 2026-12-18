@@ -1003,7 +1003,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
     expect(coordinator.startBlockedReason()).toBeNull()
 
     for (const [connection, expectedReason] of [
-      [{ kind: 'ended', reason: 'share-stopped' }, 'shareEnded'],
+      [{ kind: 'ended', reason: 'sender-stopped' }, 'shareEnded'],
       [{ kind: 'unavailable', reason: 'protocol-failed' }, 'connectionUnavailable'],
       [{ kind: 'unavailable', reason: 'access-denied' }, 'relayAccessDenied'],
     ] as const) {
@@ -1028,7 +1028,7 @@ describe('receive capability cache, pre-activation errors, and stale record clea
     await coordinator.observeConnection(null)
     expect(coordinator.startDownload('fsa:file')).toBe(true)
     expect(picker).toHaveBeenCalledTimes(1)
-    await coordinator.observeConnection({ kind: 'ended', reason: 'share-stopped' })
+    await coordinator.observeConnection({ kind: 'ended', reason: 'sender-stopped' })
 
     const pickedDir = new FakeDirectoryHandle('Downloads', [])
     pickerGate.resolve(pickedDir as unknown as FileSystemDirectoryHandle)

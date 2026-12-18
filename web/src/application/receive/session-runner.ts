@@ -134,6 +134,7 @@ export class ReceiveSessionRunner {
     try {
       connectivity = joined.beginDownloadConnectivity()
       const job = joined.createTransferJob(session.transferOutput, connectivity, {
+        checkpointScopes: { current: joined.recoveryScope, original: session.record?.recoveryScope },
         selection,
         rootPath,
         ...(discoveryPathHints === undefined ? {} : { discoveryPathHints }),

@@ -12,6 +12,7 @@ import {
   type MissingSelectionTarget,
 } from './discovery'
 import type { ActiveFileWrite } from './active-file-write'
+import type { CheckpointScopes } from './recovery-scope'
 import {
   FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason,
   isStaleDirectoryError, storagePauseReason, transferFailureReason, interruptedOutput, type InterruptedOutput,
@@ -42,6 +43,7 @@ const MAX_SOURCE_FAILURES = 20
 const EMPTY_ROOT_PATH: readonly string[] = Object.freeze([])
 
 export interface TransferJobOptions {
+  readonly checkpointScopes?: CheckpointScopes
   readonly transferJobId?: string
   readonly descriptor: ShareDescriptor
   readonly catalog: CatalogClient
@@ -518,7 +520,7 @@ export class TransferJob {
 
   #pauseForInterruption(error: unknown): boolean {
     if (!this.#options.output.capabilities.resumable || this.#abort.signal.aborted) return false
-    const decision = interruptedOutput(error, () => this.#hasUnfinishedProgress())
+    const decision = interruptedOutput(error, () => this.#hasUnfinishedProgress(), this.#options.checkpointScopes)
     if (decision === undefined) return false
     this.#interruptedOutput = decision
     if (decision.action !== 'retain') {

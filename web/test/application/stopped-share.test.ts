@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import { ReceiveCoordinator } from '../../src/application/receive/coordinator'
+import { reopenRetainedTask } from '../../src/application/receive/retained'
 import { byteRange } from '../../src/content/geometry'
 import type { OutputSessionHandle } from '../../src/output/backends/contract'
 import { exportPartialOPFSZip, openNewOPFSSession, OPFS_TASKS_DIRECTORY } from '../../src/output/backends/opfs'
@@ -8,6 +9,7 @@ import { ReceiveStore } from '../../src/output/store/database'
 import { ReceiverConnectionState } from '../../src/receiver/connection-state'
 import { RelayRecovery } from '../../src/receiver/relay-selection/recovery'
 import { SenderStoppedError } from '../../src/session/runtime-types'
+import type { RecoveryScope } from '../../src/transfer/recovery-scope'
 import { initialReceiveState } from '../../src/transfer/state'
 import { RELAY_ERROR } from '../../src/transport/relay/protocol'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
@@ -15,23 +17,27 @@ import { MemoryReceiveStore, openFolderFixture } from '../output/fsa-fixture'
 import { createMemoryOPFSEnv, createMockDownloadWindow } from '../output/opfs-fixture'
 import { makeJobResult, waitForSnapshot } from './receive-coordinator-fixture'
 
-const stopped = { kind: 'ended', reason: 'share-stopped' } as const
+const stopped = { kind: 'ended', reason: 'sender-stopped' } as const
+const relaysStopped = { kind: 'ended', reason: 'all-relays-stopped' } as const
+const a: RecoveryScope = { share: 'local', candidates: ['a'] }
+const ab: RecoveryScope = { share: 'local', candidates: ['a', 'b'] }
 const bytes = Uint8Array.of(1, 2, 3, 4)
 const paused = makeJobResult('paused', 8n)
 
-function fixture(memory = new MemoryReceiveStore()) {
+function fixture(memory = new MemoryReceiveStore(), current = ab) {
   const store = Object.assign(memory, { close: vi.fn() }) as unknown as ReceiveStore
   vi.spyOn(ReceiveStore, 'open').mockResolvedValue(store)
   const { root, env } = createMemoryOPFSEnv()
   const { windowPort } = createMockDownloadWindow()
-  const joined = { descriptor: { shareInstanceId: 'share', syntheticRootId: 'root' } } as JoinedBrowserShare
+  const joined = { descriptor: { shareInstanceId: 'share', syntheticRootId: 'root' }, recoveryScope: current } as JoinedBrowserShare
   const coordinator = new ReceiveCoordinator({
     windowPort: { ...windowPort, indexedDB: { open: vi.fn() } as unknown as IDBFactory },
     opfsEnv: env, currentJoinedShare: () => joined,
   })
-  const open = (taskId: string, zip = false, shareInstance = 'share') => openNewOPFSSession({
+  const open = (taskId: string, zip = false, shareInstance = 'share', original: RecoveryScope | null = ab) => openNewOPFSSession({
     task: {
       taskId, lifecycle: initialReceiveState(taskId), selectionKey: taskId,
+      ...(original === null ? {} : { recoveryScope: original }),
       selection: { shareInstance, syntheticRoot: 'root', defaultSelected: true, rules: [] },
       artifact: zip ? { kind: 'zip-archive', name: 'archive.zip' }
         : { kind: 'original-file', name: 'file', singleFileId: 'file', singleFileSize: 8n },
@@ -39,7 +45,7 @@ function fixture(memory = new MemoryReceiveStore()) {
     store, env, windowPort,
   })
   const object = (id: string) => root.dirs.get(OPFS_TASKS_DIRECTORY)?.files.get(id + '.part')
-  return { coordinator, store, env, windowPort, open, object }
+  return { coordinator, store, env, windowPort, open, object, joined }
 }
 
 async function write(session: OutputSessionHandle, name: string, complete = false) {
@@ -105,6 +111,58 @@ describe('confirmed share stop and retained output', () => {
     await coordinator.dispose()
   })
 
+  it('retires only covered tasks and accepts stronger sender evidence on the same joined share', async () => {
+    const { coordinator, store, open, object } = fixture(undefined, a)
+    await pause(await open('both', false, 'share', ab))
+    await pause(await open('one', false, 'share', a))
+    await pause(await open('legacy', false, 'share', null))
+    await pause(await open('conflict', false, 'share', { ...a, share: 'other' }))
+    await coordinator.observeConnection(relaysStopped)
+    expect(coordinator.startBlockedReason()).toBe('shareEnded')
+    expect(object('one')).toBeUndefined()
+    for (const id of ['both', 'legacy', 'conflict']) {
+      expect(object(id)?.bytes).toEqual(bytes)
+      expect((await store.getTask(id))?.lifecycle.kind).toBe('paused')
+    }
+    await coordinator.observeConnection(stopped)
+    expect(object('both')).toBeUndefined()
+    expect(object('legacy')).toBeUndefined()
+    expect(object('conflict')?.bytes).toEqual(bytes)
+    await coordinator.dispose()
+  })
+
+  it('checks persisted scope under the task lock after a writer in another tab finishes pausing', async () => {
+    const { coordinator, open, object, store, env, windowPort, joined } = fixture(undefined, a)
+    await pause(await open('wider', false, 'share', ab))
+    const { session } = await reopenRetainedTask({ store, opfsEnv: env, windowPort }, 'wider', () => joined)
+    expect(session.record?.recoveryScope).toEqual(ab)
+    const cleanup = coordinator.observeConnection(relaysStopped)
+    await session.settle(paused)
+    await session.close()
+    await cleanup
+    expect(object('wider')?.bytes).toEqual(bytes)
+    expect((await store.getTask('wider'))?.recoveryScope).toEqual(ab)
+    await coordinator.dispose()
+  })
+
+  it('retires history before joining without borrowing the current share or blocking its transfers', async () => {
+    const { coordinator, open, object, store } = fixture()
+    const earlier = { ...ab, share: 'earlier' }
+    await pause(await open('covered', false, 'old', { ...a, share: 'earlier' }))
+    await pause(await open('other', false, 'old', { ...earlier, candidates: ['c'] }))
+    await pause(await open('legacy', false, 'old', null))
+    await pause(await open('current'))
+    await coordinator.loadRetained()
+    const scan = vi.spyOn(store, 'listTaskFiles')
+    await coordinator.observeStoppedLink('all-relays-stopped', earlier)
+    expect(scan).toHaveBeenCalledExactlyOnceWith('covered')
+    expect(object('covered')).toBeUndefined()
+    expect(coordinator.getSnapshot().retained.tasks.find(task => task.taskId === 'covered')?.lifecycle.kind).toBe('failed')
+    expect(coordinator.startBlockedReason()).toBeNull()
+    for (const id of ['other', 'legacy', 'current']) expect(object(id)?.bytes).toEqual(bytes)
+    await coordinator.dispose()
+  })
+
   it('waits for a pausing writer without blocking siblings and rechecks a completed file after acquiring its lock', async () => {
     const { coordinator, store, open, object } = fixture()
     const pausing = await open('pausing')
@@ -154,8 +212,8 @@ describe('confirmed share stop and retained output', () => {
   })
 
   it('removes only verified unfinished folder entries and keeps completed and externally modified files', async () => {
-    const { memory, session, root, open } = await openFolderFixture()
-    const { coordinator, store } = fixture(memory)
+    const { memory, session, root, open } = await openFolderFixture(ab)
+    const { coordinator, store } = fixture(memory, a)
     for (const name of ['done', 'changed', 'unfinished']) {
       const file = await open(name)
       await file.writeAt(0n, bytes)
@@ -168,6 +226,9 @@ describe('confirmed share stop and retained output', () => {
     await session.close()
     const replacement = Uint8Array.of(4, 3, 2, 1)
     ;(await root.getFileHandle('changed')).overwriteExternally(replacement)
+    await coordinator.observeConnection(relaysStopped)
+    expect((await store.getTask('task'))?.recoveryScope).toEqual(ab)
+    expect((await root.getFileHandle('unfinished')).bytes).toEqual(bytes)
     await coordinator.observeConnection(stopped)
     expect(root.children.has('unfinished')).toBe(false)
     expect((await root.getFileHandle('done')).bytes).toHaveLength(8)

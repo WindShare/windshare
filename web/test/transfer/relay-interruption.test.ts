@@ -25,6 +25,7 @@ describe('relay interruptions during resumable transfers', () => {
   }[]
   it.each(vectors)('settles written ranges after $reports', async ({ reports, decision, refusalReason, progress }) => {
     const known = reports.filter(report => report !== 'unresolved')
+    const scope = { share: 'local', candidates: reports.map((_, i) => String(i)) }
     const recovery = new RelayRecovery(new RelayCandidates(known.map((_, i) => String(i)),
       reports.includes('unresolved') ? async () => 'incomplete' : undefined))
     let observed: RecoveryDecision | undefined
@@ -33,6 +34,7 @@ describe('relay interruptions during resumable transfers', () => {
     const result = await new TransferJob({
       ...makeShareFixture([{ seed: 10, name: 'file', bytes: new Uint8Array(8) }]),
       selection: new SelectionPolicy(true).snapshot(),
+      checkpointScopes: { original: scope, current: scope },
       broker: {
         readRange: async function* () {
           yield { offset: 0n, data: Uint8Array.of(1, 2, 3, 4) }
@@ -79,6 +81,36 @@ describe('relay interruptions during resumable transfers', () => {
       },
     }).run()
     expect(result).toMatchObject({ status: 'failed', error })
+  })
+
+  it('pauses a resumed writer when the stopped link omits an original relay', async () => {
+    const pause = vi.fn<TransferOutputFile['pause']>(async () => undefined)
+    const abort = vi.fn(async () => undefined)
+    const result = await new TransferJob({
+      ...makeShareFixture([{ seed: 10, name: 'file', bytes: new Uint8Array(8) }]),
+      selection: new SelectionPolicy(true).snapshot(),
+      checkpointScopes: {
+        original: { share: 'local', candidates: ['a', 'b'] },
+        current: { share: 'local', candidates: ['a'] },
+      },
+      broker: {
+        readRange: async function* () {
+          yield { offset: 0n, data: Uint8Array.of(1, 2, 3, 4) }
+          await new RelayRecovery(['a']).race(new AbortController().signal,
+            async () => { throw rejection(RELAY_ERROR.stopped) }, async () => undefined)
+        },
+      },
+      output: {
+        sessionId: 'narrowed',
+        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+        openFile: async () => outputFile({ pause, abort }),
+      },
+    }).run()
+    expect(result).toMatchObject({
+      status: 'paused', interruptedOutput: { action: 'retain', reason: 'unverified-relay-coverage' },
+    })
+    expect(pause).toHaveBeenCalledWith([byteRange(0n, 4n)])
+    expect(abort).not.toHaveBeenCalled()
   })
 
   it('preserves the original checkpoint when a new descriptor conflicts with the active session', async () => {
