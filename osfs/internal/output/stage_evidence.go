@@ -10,6 +10,7 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -233,7 +234,12 @@ func revisionRestartID(op receivecontract.OperationID, rec journalRecord) string
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (item *RecoveryItem) attachCheckpoint(state journalState) {
+type reviewLocations struct {
+	root, opDir *containerfs.Dir
+	diagnostics diagnostics.Sink
+}
+
+func (locations reviewLocations) inspect(state *journalState, item *RecoveryItem, reason transfer.ItemBlockReason) {
 	if !state.hasMeta {
 		return
 	}
@@ -242,17 +248,77 @@ func (item *RecoveryItem) attachCheckpoint(state journalState) {
 	var name string
 	var id catalog.FileID
 	var rec journalRecord
-	if g, ok := state.guards[key]; ok {
+	g, guarded := state.guards[key]
+	if guarded {
 		id, name = g.FileID, g.PartName
 	} else if p, ok := state.partials[key]; ok {
 		id, name, rec = p.FileID, p.PartName, partialToRecord(p)
 	} else if p, ok := state.publishing[key]; ok {
 		id, name, rec = p.FileID, p.PartName, publishingToRecord(p)
 	}
-	if !op.IsZero() && managedStageName(name, id) {
-		item.reviewPath = path.Join(ControlDirName, hex.EncodeToString(op.Bytes()), name)
-		item.restartID = revisionRestartID(op, rec)
+	if op.IsZero() || !managedStageName(name, id) {
+		return
 	}
+
+	// A publishing conflict is recorded only after observing a missing stage.
+	// A guard, in contrast, checks the private slot first on every retry.
+	if reason == transfer.ItemBlockPublicationAmbiguous && !guarded {
+		item.reviewTarget = state.publicationReviewTarget(locations.root, key)
+	} else {
+		dir := path.Join(ControlDirName, hex.EncodeToString(op.Bytes()))
+		kind, _, err := containerfs.LstatChild(locations.opDir, name)
+		switch {
+		case err == nil && kind == containerfs.EntryAbsent && reason == transfer.ItemBlockPublicationAmbiguous:
+			item.reviewTarget = state.publicationReviewTarget(locations.root, key)
+		case err == nil && kind == containerfs.EntryRegularFile:
+			item.reviewTarget = receivecontract.ReviewTarget{Kind: receivecontract.ReviewTemporaryFile, Path: path.Join(dir, name)}
+			item.restartID = revisionRestartID(op, rec)
+		default:
+			item.reviewTarget = receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: dir}
+		}
+	}
+	// A native spelling may contain a drive or stream separator in the
+	// portable control contract. Keep the operation visible for review.
+	if !item.reviewTarget.Valid() {
+		item.reviewTarget = receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: "."}
+	}
+	emitTrace(locations.diagnostics, traceEvent{
+		component: "file", operation: "review_conflict", decision: string(item.reviewTarget.Kind),
+		checkpointDecision: reason.DiagnosticName(), operationID: op, fileID: id,
+	})
+}
+
+// Review is advisory. If the entry disappeared or became unsafe, reveal a
+// verified parent without changing the checkpoint or granting write access.
+func (state *journalState) publicationReviewTarget(root *containerfs.Dir, logical string) receivecontract.ReviewTarget {
+	fallback := receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: "."}
+	result, owned, err := openReservedResult(root, state.meta)
+	if err != nil {
+		return fallback
+	}
+	reservation, _ := state.meta.Intent.MaterializationPlan().DestinationReservation()
+	if owned {
+		defer result.Close()
+		fallback.Path = reservation.PhysicalName()
+	}
+	layout := nameLayout{reservation: reservation, mappings: state.names}
+	relative, err := layout.resolveRelative(logical)
+	if err != nil || relative == "" {
+		return fallback
+	}
+	parentPath, leaf := splitLogicalPath(relative)
+	parent, closeParent, err := openRelativeDir(result, parentPath)
+	if err != nil {
+		return fallback
+	}
+	if closeParent {
+		defer parent.Close()
+		fallback.Path = path.Join(fallback.Path, parentPath)
+	}
+	if kind, _, err := containerfs.LstatChild(parent, leaf); err != nil || kind != containerfs.EntryRegularFile {
+		return fallback
+	}
+	return receivecontract.ReviewTarget{Kind: receivecontract.ReviewDestinationFile, Path: path.Join(fallback.Path, leaf)}
 }
 
 func (s *Session) handleRevisionMismatchLocked(

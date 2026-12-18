@@ -7,9 +7,29 @@ use crate::{
     transfers::TransferFilter,
 };
 use gpui::{Context, Div, PromptButton, PromptLevel, Window, prelude::*, px};
-use std::path::{Component, Path};
-use windshare_host::{ReceiveItemFailure, ReceiveTransfer};
+use std::path::{Component, Path, PathBuf};
+use windshare_host::{ReceiveItemFailure, ReceiveReviewTarget, ReceiveTransfer};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, row};
+
+fn review_location(root: &Path, target: &ReceiveReviewTarget) -> Option<(Text, PathBuf)> {
+    if !root.is_absolute() {
+        return None;
+    }
+    let (label, relative) = match target {
+        ReceiveReviewTarget::TemporaryFile(path) => (Text::RevealCheckpoint, path),
+        ReceiveReviewTarget::DestinationFile(path) => (Text::RevealDestinationFile, path),
+        ReceiveReviewTarget::Directory(path) if path == "." => {
+            return Some((Text::OpenFolder, root.to_owned()));
+        }
+        ReceiveReviewTarget::Directory(path) => (Text::OpenFolder, path),
+    };
+    let relative = Path::new(relative);
+    (relative.file_name().is_some()
+        && relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_))))
+    .then(|| (label, root.join(relative)))
+}
 
 impl Desktop {
     pub(crate) fn review_files_button(operation_id: &str, cx: &Context<Self>) -> Button {
@@ -73,27 +93,28 @@ impl Desktop {
         if transfer.external_running || transfer.is_active() || !transfer.attention.is_empty() {
             return line;
         }
-        let root = Path::new(&transfer.destination_root);
-        if let Some(relative) = item.review_path.as_deref().map(Path::new)
-            && root.is_absolute()
-            && relative
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-            && relative.file_name().is_some()
+        if let Some(target) = &item.review_target
+            && let Some((label, path)) =
+                review_location(Path::new(&transfer.destination_root), target)
         {
-            let file = root.join(relative);
+            let directory = matches!(target, ReceiveReviewTarget::Directory(_));
             line = line.child(
-                Button::new(
-                    ("reveal-checkpoint", index),
-                    locale.text(Text::RevealCheckpoint),
-                )
-                .icon(Icon::Folder)
-                .style(ButtonStyle::Ghost)
-                .compact()
-                .on_press(cx.listener(move |_, (), _, cx| {
-                    // The entry can be foreign. Select it in the file manager without opening its contents.
-                    cx.reveal_path(&file);
-                })),
+                Button::new(("review-location", index), locale.text(label))
+                    .icon(Icon::Folder)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        // The entry may have changed since inspection. Never launch a disputed file.
+                        if directory
+                            || path
+                                .symlink_metadata()
+                                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        {
+                            this.reveal_received_path(&path.to_string_lossy(), cx);
+                        } else {
+                            cx.reveal_path(&path);
+                        }
+                    })),
             );
         }
         if transfer.can_resume

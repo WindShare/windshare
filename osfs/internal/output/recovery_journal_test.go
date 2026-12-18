@@ -12,6 +12,7 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
 const recoveryFileSize = 2
@@ -85,7 +86,7 @@ func TestRecoverySeparatesUnverifiedProgressPerFile(t *testing.T) {
 	state.delivered["done"] = deliveredEntry{Path: "done", ExactSize: 11}
 
 	var summary RecoverySummary
-	if !summary.projectJournal(state) || summary.StagedBytes() != 7 || summary.UnverifiedBytes() != 8 ||
+	if !summary.projectJournal(state, reviewLocations{}) || summary.StagedBytes() != 7 || summary.UnverifiedBytes() != 8 ||
 		summary.PartialFiles() != 3 || summary.PartialTotalBytes() != 22 || summary.PublishedBytes() != 11 {
 		t.Fatalf("mixed progress = %+v", summary)
 	}
@@ -104,7 +105,7 @@ func TestResumeHistoryMatchesJournalInventory(t *testing.T) {
 	state.publishing["ambiguous"] = publishingEntry{ExactSize: 19, BlockedReason: transfer.ItemBlockPublicationAmbiguous}
 	session := &Session{op: &Operation{journal: &taskJournal{state: state}}}
 	var summary RecoverySummary
-	summary.projectJournal(state)
+	summary.projectJournal(state, reviewLocations{})
 	want := transfer.SavedProgress{PublishedFiles: 2, PublishedBytes: 11, StagedBytes: 12}
 	if got := session.SavedProgress(); got != want || got.PublishedFiles != summary.PublishedFiles() ||
 		got.PublishedBytes != summary.PublishedBytes() || got.StagedBytes != summary.StagedBytes() {
@@ -188,12 +189,23 @@ func TestMissingPublishingStageRecovery(t *testing.T) {
 				t.Fatalf("pending publication: %+v", summary)
 			}
 			if tc.collision {
-				if reason := summary.Items()[0].BlockReason(); reason != RecoveryItemBlockPublicationUnknown {
-					t.Fatalf("unexpected collision reason %v", reason)
+				item := summary.Items()[0]
+				target := item.ReviewTarget()
+				if item.BlockReason() != RecoveryItemBlockPublicationUnknown || item.RestartID() != "" ||
+					target.Kind != receivecontract.ReviewDestinationFile || filepath.Join(d.root, filepath.FromSlash(target.Path)) != d.final {
+					t.Fatalf("unexpected publication conflict: %+v", item)
 				}
 				requireScratchContents(t, d.final, "foreign")
 				if err := os.Remove(d.final); err != nil {
 					t.Fatal(err)
+				}
+				current, err := (Recovery{RootPath: d.root}).Lookup(ctx, summary.OperationID())
+				if err != nil || len(current.Items()) != 1 {
+					t.Fatalf("lookup after move: %+v, %v", current, err)
+				}
+				target = current.Items()[0].ReviewTarget()
+				if target.Kind != receivecontract.ReviewDirectory || filepath.Join(d.root, filepath.FromSlash(target.Path)) != filepath.Dir(d.final) {
+					t.Fatalf("missing destination should reveal its parent: %+v", target)
 				}
 			}
 			d.reopen(t, recoveryFileSize)

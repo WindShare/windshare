@@ -5,8 +5,9 @@ pub use receive::{
     BrowseLoading, DiscardIntent, DiscardPrompt, ReceiveBreadcrumb, ReceiveBrowseInput,
     ReceiveCheckpointProgress, ReceiveCleanupScope, ReceiveConnectivity, ReceiveContentPath,
     ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
-    ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent, ReceiveSelection, ReceiveSession,
-    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent, ReceiveReviewTarget,
+    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 pub use share::{
     BlockingReason, CollisionMembers, Completion, CreationBlock, Failure, Outcome, RecoveryAction,

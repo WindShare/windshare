@@ -78,7 +78,7 @@ func TestGuardPreservesEvidenceAcrossCompactionAndReopen(t *testing.T) {
 			}
 			d.reopen(t, size)
 			var summary RecoverySummary
-			resumable := summary.projectJournal(d.session.op.journal.state)
+			resumable := summary.projectJournal(d.session.op.journal.state, reviewLocations{root: d.auth.root, opDir: d.session.op.opDir})
 			items := summary.Items()
 			if resumable || len(items) != 1 || items[0].State() != RecoveryItemBlocked ||
 				summary.StagedBytes() != 0 || summary.UnverifiedBytes() != want ||

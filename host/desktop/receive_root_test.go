@@ -25,7 +25,7 @@ func TestReceiveConflictKeepsOriginalDestination(t *testing.T) {
 			id := receivecontract.OperationID{1}
 			share := catalog.ShareInstance{2}
 			block := recovery.BlockedItem{PathKnown: true, ArtifactPath: "photos/file.bin", Reason: recovery.BlockedRevisionConflict,
-				ReviewPath: ".windshare-tmp/" + encodeIdentity(id[:]) + "/file.part", RestartID: strings.Repeat("ac", 32)}
+				ReviewTarget: receivecontract.ReviewTarget{Kind: receivecontract.ReviewTemporaryFile, Path: ".windshare-tmp/" + encodeIdentity(id[:]) + "/file.part"}, RestartID: strings.Repeat("ac", 32)}
 			const saved = 87 << 30
 			op := recovery.Operation{ID: id, State: recovery.OperationResumable, BlockedItems: []recovery.BlockedItem{block},
 				Retained: &recovery.RetainedMetadata{EntryKind: recovery.OperationKindDirectory, StagedBytes: saved, ShareInstance: share}}
@@ -100,7 +100,7 @@ func TestReceiveConflictKeepsOriginalDestination(t *testing.T) {
 			if row.OperationID != tr.id {
 				row, history = history, row
 			}
-			want := ReceiveItemFailureView{Path: block.ArtifactPath, Kind: block.Reason.String(), ReviewPath: block.ReviewPath, RestartID: block.RestartID}
+			want := ReceiveItemFailureView{Path: block.ArtifactPath, Kind: block.Reason.String(), ReviewTarget: block.ReviewTarget, RestartID: block.RestartID}
 			if row.OperationID != tr.id || history.OperationID != retainedViewID(other.ID) || row.DestinationRoot != original || !row.CanResume || row.RestartReusableBytes != saved ||
 				len(row.ItemFailures) != 2 || row.ItemFailures[0] != want || row.ItemFailures[1].Path != "offline" {
 				t.Fatalf("lost original recovery or current history: %+v", rows)

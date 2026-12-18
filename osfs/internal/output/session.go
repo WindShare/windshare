@@ -315,18 +315,18 @@ func (s *Session) reopenLogicalDirLocked(logicalPath string) (*containerfs.Dir, 
 	if err != nil {
 		return nil, err
 	}
-	dir, _, err := s.openRelativeDir(phys)
+	dir, _, err := openRelativeDir(s.op.resultDir, phys)
 	return dir, err
 }
 
-func (s *Session) openRelativeDir(physRel string) (*containerfs.Dir, bool, error) {
+func openRelativeDir(root *containerfs.Dir, physRel string) (*containerfs.Dir, bool, error) {
 	if physRel == "" {
-		return s.op.resultDir, false, nil
+		return root, false, nil
 	}
-	cur := s.op.resultDir
+	cur := root
 	for seg := range strings.SplitSeq(physRel, "/") {
 		next, err := containerfs.OpenChildDir(cur, seg)
-		if cur != s.op.resultDir {
+		if cur != root {
 			_ = cur.Close()
 		}
 		if err != nil {
@@ -343,7 +343,7 @@ func (s *Session) openAdmittedDirLocked(
 	parentAdmission transfer.DirectoryAdmission,
 ) (*containerfs.Dir, bool, error) {
 	if parentAdmission.IsZero() {
-		if s.names.entryKind != receivecontract.ContainerEntryResultRoot || logicalPath != s.names.requestedRoot {
+		if s.names.reservation.EntryKind() != receivecontract.ContainerEntryResultRoot || logicalPath != s.names.reservation.RequestedName() {
 			return nil, false, transfer.ErrInvalidOutputBinding
 		}
 		// Root of the reserved tree is already bound in op.resultDir.

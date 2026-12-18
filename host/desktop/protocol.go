@@ -157,10 +157,10 @@ func (s ReceiveTransferState) active() bool {
 }
 
 type ReceiveItemFailureView struct {
-	ReviewPath string `json:"review_path,omitempty"`
-	RestartID  string `json:"restart_id,omitempty"`
-	Path       string `json:"path"`
-	Kind       string `json:"kind"`
+	ReviewTarget receivecontract.ReviewTarget `json:"review_target,omitzero"`
+	RestartID    string                       `json:"restart_id,omitempty"`
+	Path         string                       `json:"path"`
+	Kind         string                       `json:"kind"`
 }
 
 // ReceiveContinuation models whether this specific transfer can continue or

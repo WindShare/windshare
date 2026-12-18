@@ -347,7 +347,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 
 func (a *App) reportRetryInstructions(result engine.ReceiveResult, outputDir shellArgument) {
 	if f := result.Transfer.Progress.FileOutcomes; f.RevisionConflictFiles != 0 || f.CheckpointInvalidFiles != 0 || f.OwnedObjectUnknownFiles != 0 {
-		a.writeCompleteLine("Other files keep their saved progress. Run wind resume list -o %s to locate the disputed temporary file.", outputDir)
+		a.writeCompleteLine("Other files keep their saved progress. Run wind resume list -o %s to locate blocked files.", outputDir)
 		if f.RevisionConflictFiles != 0 {
 			a.writeCompleteLine("To replace only the older file version, add --restart-file <restart_id> to the retry command.")
 		}
@@ -689,7 +689,7 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 func receivePauseReason(pause engine.ReceivePause) string {
 	switch pause.Recovery.Reason {
 	case engine.ReceiveRecoveryCollision:
-		return "a destination collision; move the conflicting entry before retrying"
+		return "a destination collision. Check the existing file before retrying"
 	case engine.ReceiveRecoveryOwnershipUnknown:
 		return "blocked output ownership; unknown objects will remain untouched"
 	case engine.ReceiveRecoveryCheckpointRevisionConflict:

@@ -27,7 +27,7 @@ func TestFileConflictRetryTargetsOriginalOperationAcrossRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			block := recovery.BlockedItem{PathKnown: true, ArtifactPath: "folder/file.bin", Reason: recovery.BlockedRevisionConflict,
-				ReviewPath: ".windshare-tmp/" + encodeIdentity(op[:]) + "/disputed.part", RestartID: strings.Repeat("ab", 32)}
+				ReviewTarget: receivecontract.ReviewTarget{Kind: receivecontract.ReviewTemporaryFile, Path: ".windshare-tmp/" + encodeIdentity(op[:]) + "/disputed.part"}, RestartID: strings.Repeat("ab", 32)}
 			inventory := recovery.Snapshot{Operations: []recovery.Operation{{
 				ID: op, State: recovery.OperationResumable, BlockedItems: []recovery.BlockedItem{block},
 				Retained: &recovery.RetainedMetadata{StagedBytes: saved, EntryKind: recovery.OperationKindDirectory, Selection: &rules, ShareInstance: share},
@@ -64,7 +64,7 @@ func TestFileConflictRetryTargetsOriginalOperationAcrossRestart(t *testing.T) {
 			app.applyRetainedSnapshotLocked(root, inventory)
 			app.mu.Unlock()
 			row := app.snapshot().Receives[0]
-			want := ReceiveItemFailureView{Path: block.ArtifactPath, Kind: block.Reason.String(), ReviewPath: block.ReviewPath, RestartID: block.RestartID}
+			want := ReceiveItemFailureView{Path: block.ArtifactPath, Kind: block.Reason.String(), ReviewTarget: block.ReviewTarget, RestartID: block.RestartID}
 			if !row.CanResume || row.RestartReusableBytes != saved || len(row.ItemFailures) == 0 || row.ItemFailures[0] != want {
 				t.Fatalf("missing file recovery: %+v", row)
 			}

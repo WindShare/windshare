@@ -60,18 +60,18 @@ const (
 type RecoveryItem struct {
 	canonicalPath string
 	reference     string
-	reviewPath    string
+	reviewTarget  receivecontract.ReviewTarget
 	restartID     string
 	state         RecoveryItemState
 	blockReason   RecoveryItemBlockReason
 }
 
-func (i RecoveryItem) CanonicalPath() string                { return i.canonicalPath }
-func (i RecoveryItem) ReviewPath() string                   { return i.reviewPath }
-func (i RecoveryItem) RestartID() string                    { return i.restartID }
-func (i RecoveryItem) Reference() string                    { return i.reference }
-func (i RecoveryItem) State() RecoveryItemState             { return i.state }
-func (i RecoveryItem) BlockReason() RecoveryItemBlockReason { return i.blockReason }
+func (i RecoveryItem) CanonicalPath() string                      { return i.canonicalPath }
+func (i RecoveryItem) ReviewTarget() receivecontract.ReviewTarget { return i.reviewTarget }
+func (i RecoveryItem) RestartID() string                          { return i.restartID }
+func (i RecoveryItem) Reference() string                          { return i.reference }
+func (i RecoveryItem) State() RecoveryItemState                   { return i.state }
+func (i RecoveryItem) BlockReason() RecoveryItemBlockReason       { return i.blockReason }
 
 type RecoveryEntryKind uint8
 
@@ -218,16 +218,16 @@ func (r Recovery) Lookup(ctx context.Context, id receivecontract.OperationID) (R
 			return RecoverySummary{}, DiagnoseFailure(FailureLookup, err)
 		}
 		defer opDir.Close()
-		summary, err := inspectOperationDir(root, id, opDir)
+		summary, err := r.inspectOperationDir(root, id, opDir)
 		return summary, DiagnoseFailure(FailureInventory, err)
 	})
 }
 
 func (r Recovery) List(ctx context.Context) (RecoveryInventory, error) {
-	return readRegistry(ctx, r.RootPath, RecoveryInventory{status: RecoveryListReady}, listRegistry)
+	return readRegistry(ctx, r.RootPath, RecoveryInventory{status: RecoveryListReady}, r.listRegistry)
 }
 
-func listRegistry(root, ctrlDir *containerfs.Dir) (RecoveryInventory, error) {
+func (r Recovery) listRegistry(root, ctrlDir *containerfs.Dir) (RecoveryInventory, error) {
 	names, err := containerfs.ReadDirNames(ctrlDir)
 	if err != nil {
 		return RecoveryInventory{}, DiagnoseFailure(FailureInventory, err)
@@ -250,7 +250,7 @@ func listRegistry(root, ctrlDir *containerfs.Dir) (RecoveryInventory, error) {
 			unknownEntries = true
 			continue
 		}
-		summary, err := inspectOperationDir(root, opID, opDir)
+		summary, err := r.inspectOperationDir(root, opID, opDir)
 		_ = opDir.Close()
 		if summary.state == RecoveryOperationAlreadyAbsent {
 			continue
@@ -308,7 +308,7 @@ func inspectUnavailableLease(dir *containerfs.Dir, id receivecontract.OperationI
 	return summary, nil
 }
 
-func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID, opDir *containerfs.Dir) (RecoverySummary, error) {
+func (r Recovery) inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID, opDir *containerfs.Dir) (RecoverySummary, error) {
 	lock, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if lockErr != nil && !errors.Is(lockErr, fs.ErrNotExist) {
 		return inspectUnavailableLease(opDir, opID, lockErr)
@@ -361,7 +361,7 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 		state:           RecoveryOperationIncomplete,
 	}
 	populateSummaryIntent(&summary, meta.Intent)
-	hasResumable := summary.projectJournal(state)
+	hasResumable := summary.projectJournal(state, reviewLocations{root: root, opDir: opDir, diagnostics: r.Diagnostics})
 
 	// Inventory is read-only. Recheck only previously blocked destinations so
 	// the desktop can offer Resume again. The opener verifies under task.lock.
@@ -525,7 +525,7 @@ func (p stageProgress) savedBytes() uint64 {
 
 // Count a checkpoint once. It remains at risk on discard, but retry cannot
 // promise reuse until both the local file and the source revision match.
-func (s *RecoverySummary) projectJournal(state journalState) bool {
+func (s *RecoverySummary) projectJournal(state journalState, locations reviewLocations) bool {
 	s.items = make([]RecoveryItem, 0, len(state.partials)+len(state.publishing)+len(state.delivered))
 	hasResumable := len(state.delivered) > 0
 	add := func(path string, reason transfer.ItemBlockReason, saved uint64, resumable bool) {
@@ -533,7 +533,7 @@ func (s *RecoverySummary) projectJournal(state journalState) bool {
 		if reason != 0 {
 			item.state = RecoveryItemBlocked
 			item.blockReason = projectItemBlockReason(reason)
-			item.attachCheckpoint(state)
+			locations.inspect(&state, &item, reason)
 			s.unverifiedBytes = saturatingAddUint64(s.unverifiedBytes, saved)
 		} else if resumable {
 			s.stagedBytes = saturatingAddUint64(s.stagedBytes, saved)

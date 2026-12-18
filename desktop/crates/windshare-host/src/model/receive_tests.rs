@@ -224,7 +224,7 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
         mixed_manifest.item_failures.push(ReceiveItemFailure {
             path: "changed.bin".into(),
             kind: kind.into(),
-            review_path: None,
+            review_target: None,
             restart_id: None,
         });
         assert_eq!(

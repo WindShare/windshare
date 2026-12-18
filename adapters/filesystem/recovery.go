@@ -249,9 +249,10 @@ func projectBlockedItem(item osfs.RecoveryItem) (recovery.BlockedItem, error) {
 	}
 	projected := recovery.BlockedItem{
 		ArtifactPath: item.CanonicalPath(),
-		ReviewPath:   item.ReviewPath(), RestartID: item.RestartID(),
-		PathKnown: item.CanonicalPath() != "",
-		Reason:    reason,
+		ReviewTarget: item.ReviewTarget(),
+		RestartID:    item.RestartID(),
+		PathKnown:    item.CanonicalPath() != "",
+		Reason:       reason,
 	}
 	// A diagnostic reference identifies a corrupt control record. It is authority
 	// evidence, not a user artifact path, so it is intentionally never projected.

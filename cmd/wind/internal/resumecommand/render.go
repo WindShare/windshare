@@ -124,30 +124,31 @@ func renderResumeOperation(itemNumber int, operation resumeOperation) (string, e
 		fmt.Fprintf(&output, " review_directory=\".windshare-tmp/%x/\"", operation.ID.Bytes())
 	}
 	output.WriteByte('\n')
-	for _, item := range operation.BlockedItems {
-		if item.PathKnown {
-			fmt.Fprintf(
-				&output,
-				"  item-blocked path=%q reason=%q",
-				item.ArtifactPath,
-				item.Reason.String(),
-			)
-			if item.ReviewPath != "" {
-				fmt.Fprintf(&output, " temporary_file=%q", item.ReviewPath)
-			}
-			if item.RestartID != "" {
-				fmt.Fprintf(&output, " restart_id=%q", item.RestartID)
-			}
-			output.WriteByte('\n')
+	renderBlockedItems(&output, operation.BlockedItems)
+	return output.String(), nil
+}
+
+func renderBlockedItems(output *strings.Builder, items []resumeBlockedItem) {
+	for _, item := range items {
+		if !item.PathKnown {
+			fmt.Fprintf(output, "  item-blocked path_known=false reason=%q\n", item.Reason.String())
 			continue
 		}
-		fmt.Fprintf(
-			&output,
-			"  item-blocked path_known=false reason=%q\n",
-			item.Reason.String(),
-		)
+		fmt.Fprintf(output, "  item-blocked path=%q reason=%q", item.ArtifactPath, item.Reason.String())
+		target := item.ReviewTarget
+		switch target.Kind {
+		case receivecontract.ReviewTemporaryFile:
+			fmt.Fprintf(output, " temporary_file=%q", target.Path)
+		case receivecontract.ReviewDestinationFile:
+			fmt.Fprintf(output, " destination_file=%q", target.Path)
+		case receivecontract.ReviewDirectory:
+			fmt.Fprintf(output, " review_directory=%q", target.Path)
+		}
+		if item.RestartID != "" {
+			fmt.Fprintf(output, " restart_id=%q", item.RestartID)
+		}
+		output.WriteByte('\n')
 	}
-	return output.String(), nil
 }
 
 func (textRenderer) DiscardPrompt(
@@ -208,21 +209,6 @@ func (textRenderer) DiscardReport(itemNumber int, report resumeDiscardReport) (s
 		fmt.Fprintf(&output, " reason=%q", report.Attention)
 	}
 	output.WriteByte('\n')
-	for _, item := range report.BlockedItems {
-		if item.PathKnown {
-			fmt.Fprintf(
-				&output,
-				"  item-blocked path=%q reason=%q\n",
-				item.ArtifactPath,
-				item.Reason.String(),
-			)
-			continue
-		}
-		fmt.Fprintf(
-			&output,
-			"  item-blocked path_known=false reason=%q\n",
-			item.Reason.String(),
-		)
-	}
+	renderBlockedItems(&output, report.BlockedItems)
 	return output.String(), nil
 }

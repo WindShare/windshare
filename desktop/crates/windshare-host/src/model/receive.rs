@@ -284,11 +284,19 @@ pub enum ReceiveTransferKind {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "path", rename_all = "snake_case")]
+pub enum ReceiveReviewTarget {
+    TemporaryFile(String),
+    DestinationFile(String),
+    Directory(String),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveItemFailure {
     pub path: String,
     pub kind: String,
     #[serde(default)]
-    pub review_path: Option<String>,
+    pub review_target: Option<ReceiveReviewTarget>,
     #[serde(default)]
     pub restart_id: Option<String>,
 }
@@ -631,7 +639,7 @@ impl ReceiveTransfer {
     pub fn has_file_recovery(&self) -> bool {
         self.item_failures
             .iter()
-            .any(|item| item.review_path.is_some())
+            .any(|item| item.review_target.is_some())
     }
 
     pub fn has_checkpoint_conflict(&self) -> bool {

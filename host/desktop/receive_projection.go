@@ -555,10 +555,10 @@ func projectBlockedItemViews(blockedItems []recovery.BlockedItem) receiveFailure
 	list := receiveFailureList{omitted: uint64(len(blockedItems) - limit)}
 	for _, blocked := range blockedItems[:limit] {
 		list.add(ReceiveItemFailureView{
-			Path:       blocked.ArtifactPath,
-			ReviewPath: blocked.ReviewPath,
-			RestartID:  blocked.RestartID,
-			Kind:       blocked.Reason.String(),
+			Path:         blocked.ArtifactPath,
+			ReviewTarget: blocked.ReviewTarget,
+			RestartID:    blocked.RestartID,
+			Kind:         blocked.Reason.String(),
 		})
 	}
 	return list

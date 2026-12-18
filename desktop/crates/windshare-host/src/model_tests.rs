@@ -945,7 +945,8 @@ fn receive_recovery_intent_and_reveal_eligibility() {
                 "can_redownload": true,
                 "item_failures": [{
                     "path": "a.txt", "kind": "revision-conflict",
-                    "review_path": ".windshare-tmp/op/file.part", "restart_id": "confirmation"
+                    "review_target": {"kind": "temporary_file", "path": ".windshare-tmp/op/file.part"},
+                    "restart_id": "confirmation"
                 }]
             },
             {
@@ -1019,7 +1020,9 @@ fn receive_recovery_intent_and_reveal_eligibility() {
         vec![ReceiveItemFailure {
             path: "a.txt".into(),
             kind: "revision-conflict".into(),
-            review_path: Some(".windshare-tmp/op/file.part".into()),
+            review_target: Some(ReceiveReviewTarget::TemporaryFile(
+                ".windshare-tmp/op/file.part".into()
+            )),
             restart_id: Some("confirmation".into()),
         }]
     );

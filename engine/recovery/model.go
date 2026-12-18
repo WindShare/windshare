@@ -2,9 +2,7 @@ package recovery
 
 import (
 	"errors"
-	"io/fs"
 	"slices"
-	"strings"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
@@ -101,9 +99,7 @@ const (
 )
 
 type BlockedItem struct {
-	// ReviewPath is relative to the destination. Only an opaque RestartID
-	// may select a checkpoint for replacement on a subsequent retry.
-	ReviewPath   string
+	ReviewTarget receivecontract.ReviewTarget
 	RestartID    string
 	ArtifactPath string
 	PathKnown    bool
@@ -111,10 +107,10 @@ type BlockedItem struct {
 }
 
 func (item BlockedItem) Valid() bool {
-	if item.ReviewPath != "" && (!item.PathKnown || !fs.ValidPath(item.ReviewPath) || item.ReviewPath == "." || strings.ContainsAny(item.ReviewPath, "\\:")) {
+	if item.ReviewTarget != (receivecontract.ReviewTarget{}) && (!item.PathKnown || !item.ReviewTarget.Valid()) {
 		return false
 	}
-	if item.RestartID != "" && (item.Reason != BlockedRevisionConflict || item.ReviewPath == "") {
+	if item.RestartID != "" && (item.Reason != BlockedRevisionConflict || item.ReviewTarget.Kind != receivecontract.ReviewTemporaryFile) {
 		return false
 	}
 	if !item.Reason.Valid() {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
 func TestRetryPreservesSiblingThroughCheckpointConflict(t *testing.T) {
@@ -70,7 +71,8 @@ func TestRetryPreservesSiblingThroughCheckpointConflict(t *testing.T) {
 					t.Fatalf("lost sibling: %+v", summary)
 				}
 				for _, item := range summary.Items() {
-					if item.State() == RecoveryItemBlocked && filepath.Join(d.root, filepath.FromSlash(item.ReviewPath())) == d.part {
+					if item.State() == RecoveryItemBlocked && item.ReviewTarget().Kind == receivecontract.ReviewTemporaryFile &&
+						filepath.Join(d.root, filepath.FromSlash(item.ReviewTarget().Path)) == d.part {
 						return item
 					}
 				}

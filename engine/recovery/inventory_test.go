@@ -216,6 +216,33 @@ func TestInspectAndDiscardRejectInvalidOrCancelledBoundaries(t *testing.T) {
 	}
 }
 
+func TestReviewTargetDoesNotAuthorizeReplacement(t *testing.T) {
+	item := BlockedItem{ArtifactPath: "tree/file", PathKnown: true, Reason: BlockedRevisionConflict, RestartID: "token"}
+	for _, target := range []receivecontract.ReviewTarget{
+		{Kind: receivecontract.ReviewDirectory, Path: "."},
+		{Kind: receivecontract.ReviewDestinationFile, Path: "tree/file"},
+		{Kind: receivecontract.ReviewTemporaryFile, Path: "../outside.part"},
+		{Kind: receivecontract.ReviewTemporaryFile, Path: "."},
+		{Kind: receivecontract.ReviewTemporaryFile, Path: "/outside.part"},
+		{Kind: receivecontract.ReviewTemporaryFile, Path: "C:/outside.part"},
+		{Kind: receivecontract.ReviewTemporaryFile, Path: "dir\\outside.part"},
+		{Kind: "unknown", Path: "tree/file"},
+	} {
+		item.ReviewTarget = target
+		if item.Valid() {
+			t.Fatalf("accepted checkpoint replacement for %+v", target)
+		}
+	}
+	item.ReviewTarget = receivecontract.ReviewTarget{Kind: receivecontract.ReviewTemporaryFile, Path: "op/file.part"}
+	if !item.Valid() {
+		t.Fatal("revision restart lost its checkpoint")
+	}
+	item.Reason = BlockedPublicationUnknown
+	if item.Valid() {
+		t.Fatal("publication ambiguity authorized a restart")
+	}
+}
+
 func TestSnapshotAndReportCopiesProtectBlockedEvidence(t *testing.T) {
 	operation := testResumeOperation("1", OperationIncomplete)
 	operation.BlockedItems = []BlockedItem{{ArtifactPath: "tree/file", PathKnown: true, Reason: BlockedRevisionConflict}}

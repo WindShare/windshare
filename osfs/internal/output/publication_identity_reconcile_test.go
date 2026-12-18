@@ -14,6 +14,7 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
@@ -410,6 +411,12 @@ func TestVolatileVolumeRefusesInferredDeliveryWithoutRereading(t *testing.T) {
 checked:
 	if !sawUnavailable {
 		t.Fatal("expected publication_identity_unavailable trace event")
+	}
+	item := assertSavedRecoveryItem(t, d, RecoveryItemBlocked, 0).Items()[0]
+	target := item.ReviewTarget()
+	if item.BlockReason() != RecoveryItemBlockPublicationUnknown || item.RestartID() != "" ||
+		target.Kind != receivecontract.ReviewDestinationFile || filepath.Join(d.root, filepath.FromSlash(target.Path)) != d.final {
+		t.Fatalf("lost receipt must point at the published file: %+v", item)
 	}
 }
 

@@ -381,15 +381,15 @@ func TestFilesystemResumeInventoryListsSiblingWhenRunningOperationHasRevisionCon
 		t.Fatalf("lookup disagrees with inventory: %+v, %v", exact, err)
 	}
 	blocked := idleOp.BlockedItems[0]
-	stage := filepath.Join(root, filepath.FromSlash(blocked.ReviewPath))
-	if filepath.Dir(stage) != filepath.Join(root, nativeResumeControlDirectoryName, hex.EncodeToString(idleOp.ID.Bytes())) || !ValidRestartID(blocked.RestartID) {
+	stage := filepath.Join(root, filepath.FromSlash(blocked.ReviewTarget.Path))
+	if blocked.ReviewTarget.Kind != receivecontract.ReviewTemporaryFile || filepath.Dir(stage) != filepath.Join(root, nativeResumeControlDirectoryName, hex.EncodeToString(idleOp.ID.Bytes())) || !ValidRestartID(blocked.RestartID) {
 		t.Fatalf("invalid checkpoint reference: %+v", blocked)
 	}
 	if _, err := os.Stat(stage); err != nil {
 		t.Fatal(err)
 	}
 	wantBlocked := recovery.BlockedItem{
-		ReviewPath:   blocked.ReviewPath,
+		ReviewTarget: blocked.ReviewTarget,
 		RestartID:    blocked.RestartID,
 		ArtifactPath: conflictPath,
 		PathKnown:    true,

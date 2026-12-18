@@ -152,7 +152,7 @@ func (s *Session) tryReconcilePublishingByPath(ctx context.Context, recovery pub
 		return false, nil
 	}
 	parentRel, physLeaf := splitLogicalPath(phys)
-	parentDir, owned, err := s.openRelativeDir(parentRel)
+	parentDir, owned, err := openRelativeDir(s.op.resultDir, parentRel)
 	if err != nil {
 		return false, nil
 	}
