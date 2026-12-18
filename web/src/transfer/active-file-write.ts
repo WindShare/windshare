@@ -32,6 +32,8 @@ export class ActiveFileWrite {
   get signal(): AbortSignal { return this.#linked.signal }
   get ranges(): ByteRangeSet { return this.#ranges }
   get coverage(): bigint { return this.#coverage }
+  // A sibling may lose access while the first write is still in flight.
+  get hasProgress(): boolean { return this.#writing || this.#coverage > 0n }
   get durable(): boolean { return this.#dirtyBytes === 0n && !this.#writing && !this.#finishing && !this.#failed.signal.aborted }
   get failure(): unknown { return this.#failed.signal.reason }
 

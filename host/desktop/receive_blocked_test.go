@@ -110,6 +110,7 @@ func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
 	stopped.Outcome = engine.OutcomeFailed
 	stopped.FailureClass = engine.FailureNetwork
 	stopped.Err = engine.ReceiveFailure{Code: engine.ReceiveFailureShareStopped}
+	stopped.Value.ShareInstance = catalog.ShareInstance{1}
 	stopped.Value.Recovery = engine.ReceiveRecoveryOutcome{
 		Reason: engine.ReceiveRecoveryTransferFailure, ShareStop: engine.ReceiveShareStopSender,
 	}

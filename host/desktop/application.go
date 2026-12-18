@@ -142,7 +142,8 @@ type Application struct {
 	receives                 map[string]*receiveTransferRecord
 	receiveDownloadReceipts  receiveReceipts[downloadDigest]
 	redownloadReceipts       receiveReceipts[redownloadReceipt]
-	stoppedShareInstances    map[catalog.ShareInstance]struct{}
+	senderStops              map[catalog.ShareInstance]engine.ReceiveStopEvidence
+	pendingRetainedStops     []engine.ReceiveStopEvidence
 	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
 	retainedRoot             string
 	retainedScanSeq          uint64
@@ -163,7 +164,7 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		receives:                 make(map[string]*receiveTransferRecord),
 		receiveDownloadReceipts:  newReceiveReceipts[downloadDigest](maximumOperations),
 		redownloadReceipts:       newReceiveReceipts[redownloadReceipt](maximumOperations),
-		stoppedShareInstances:    make(map[catalog.ShareInstance]struct{}),
+		senderStops:              make(map[catalog.ShareInstance]engine.ReceiveStopEvidence),
 		sourceChangedSingleFiles: make(map[catalog.ShareInstance]struct{}),
 		retainedDiscards:         make(map[receivecontract.OperationID]struct{}),
 	}

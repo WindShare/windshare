@@ -329,9 +329,12 @@ impl Fixture {
         let stop = StopInit::decode(&bytes(&self.vector.stop_init_b64)).unwrap();
         Record::Stopped(StoppedShare {
             relay: stop.relay(),
-            route: stop.route(),
-            share_instance: stop.share_instance(),
-            stop_id: stop.stop_id(),
+            fact: crate::lifecycle::stopping::StopFact {
+                route: stop.route(),
+                share_instance: stop.share_instance(),
+                stop_id: stop.stop_id(),
+            },
+            expires_at: self.at.saturating_add(STOP_RETENTION),
         })
     }
 }

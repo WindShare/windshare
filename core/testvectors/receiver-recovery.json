@@ -1,0 +1,122 @@
+[
+  {
+    "name": "single relay stopped",
+    "original": { "share": "local", "candidates": ["a"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped" } },
+    "decision": "ended", "progress": "discard"
+  },
+  {
+    "name": "all original relays stopped",
+    "original": { "share": "local", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped", "b": "stopped" } },
+    "decision": "ended", "progress": "discard"
+  },
+  {
+    "name": "narrower link omits an original relay",
+    "original": { "share": "local", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped" } },
+    "decision": "ended", "progress": "retain"
+  },
+  {
+    "name": "wider link covers the original relay",
+    "original": { "share": "local", "candidates": ["a"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped", "b": "stopped" } },
+    "decision": "ended", "progress": "discard"
+  },
+  {
+    "name": "overlapping links of equal size",
+    "original": { "share": "local", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "b": "stopped", "c": "stopped" } },
+    "decision": "ended", "progress": "retain"
+  },
+  {
+    "name": "different share on the same relays",
+    "original": { "share": "other", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped", "b": "stopped" } },
+    "decision": "ended", "progress": "retain"
+  },
+  {
+    "name": "missing checkpoint scope",
+    "original": null,
+    "current": { "share": "local", "outcomes": { "a": "stopped", "b": "stopped" } },
+    "decision": "ended", "progress": "retain"
+  },
+  {
+    "name": "original relay stopped but extra relay timed out",
+    "original": { "share": "local", "candidates": ["a"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped", "b": "timeout" } },
+    "decision": "retry", "progress": "retain"
+  },
+  {
+    "name": "original relay timed out",
+    "original": { "share": "local", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped", "b": "timeout" } },
+    "decision": "retry", "progress": "retain"
+  },
+  {
+    "name": "one route missing",
+    "original": { "share": "local", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped", "b": "notFound" } },
+    "decision": "retry", "progress": "retain"
+  },
+  {
+    "name": "no stop receipts remain",
+    "original": { "share": "local", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "a": "notFound", "b": "notFound" } },
+    "decision": "retry", "progress": "retain"
+  },
+  {
+    "name": "original relay stopped but extra alias is unresolved",
+    "original": { "share": "local", "candidates": ["a"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped", "west": "unresolved" } },
+    "decision": "retry", "progress": "retain"
+  },
+  {
+    "name": "stop and access denial",
+    "original": { "share": "local", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped", "b": "accessDenied" } },
+    "decision": "refused", "progress": "retain"
+  },
+  {
+    "name": "stop and malformed request",
+    "original": { "share": "local", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "a": "stopped", "b": "malformed" } },
+    "decision": "refused", "progress": "retain"
+  },
+  {
+    "name": "malformed request",
+    "original": { "share": "local", "candidates": ["a"] },
+    "current": { "share": "local", "outcomes": { "a": "malformed" } },
+    "decision": "refused", "refusalReason": "rejected", "progress": "retain"
+  },
+  {
+    "name": "access denied",
+    "original": { "share": "local", "candidates": ["a"] },
+    "current": { "share": "local", "outcomes": { "a": "accessDenied" } },
+    "decision": "refused", "refusalReason": "access-denied", "progress": "retain"
+  },
+  {
+    "name": "all relays denied access",
+    "original": { "share": "local", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "a": "accessDenied", "b": "accessDenied" } },
+    "decision": "refused", "refusalReason": "access-denied", "progress": "retain"
+  },
+  {
+    "name": "authenticated sender stopped",
+    "original": { "share": "local", "candidates": ["a"] },
+    "current": { "share": "local", "outcomes": { "a": "senderStopped" } },
+    "decision": "ended", "progress": "discard"
+  },
+  {
+    "name": "authenticated sender stopped through a narrower link",
+    "original": { "share": "local", "candidates": ["a", "b"] },
+    "current": { "share": "local", "outcomes": { "a": "senderStopped" } },
+    "decision": "ended", "progress": "discard"
+  },
+  {
+    "name": "authenticated stop for a different share",
+    "original": { "share": "other", "candidates": ["a"] },
+    "current": { "share": "local", "outcomes": { "a": "senderStopped" } },
+    "decision": "ended", "progress": "retain"
+  }
+]

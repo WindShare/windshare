@@ -276,7 +276,7 @@ func (clock *relaysetClock) Now() time.Time {
 	return clock.now
 }
 
-func (clock *relaysetClock) Wait(ctx context.Context, delay time.Duration) error {
+func (clock *relaysetClock) Wait(ctx context.Context, delay time.Duration, _ <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

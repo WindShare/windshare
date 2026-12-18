@@ -22,11 +22,12 @@ pub mod budget;
 mod contribution;
 mod discovery;
 pub mod node_control;
+mod retention;
 mod transactions;
 pub mod usage_batch;
 use transactions::read;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub trait Persistence: Clone + Send + Sync + 'static {
@@ -122,7 +123,7 @@ impl Database {
         ))?;
         let mut rows = statement.query([])?;
         let mut records = Vec::new();
-        // Permanent STOP history is not an in-memory actor inventory.
+        // Only live routes and unfinished revocations need actors at startup.
         while let Some(row) = rows.next()? {
             let share = ShareId::new(
                 row.get::<_, Vec<u8>>(0)?
@@ -190,7 +191,7 @@ impl Persistence for Database {
 }
 
 // Idle senders have a bounded reconnect window. A restart must scale with live
-// routes and pending STOP cleanup, independently of the permanent STOP history.
+// routes and pending STOP cleanup, independently of retained receipts.
 // Unknown formats stay in the recovery set and still pass through full decoding.
 pub fn recovery_filter() -> String {
     let ([format, kind], length) = Record::STOPPED_ENCODING;
@@ -213,7 +214,8 @@ fn initialize(connection: &mut Connection, relay: RelayIdentity) -> Result<NonZe
          CREATE TABLE IF NOT EXISTS shares (
             share BLOB PRIMARY KEY CHECK(length(share) = 12),
             record BLOB NOT NULL,
-            descriptor BLOB
+            descriptor BLOB,
+            stopped_expires_at INTEGER CHECK(stopped_expires_at IS NULL OR descriptor IS NULL)
          ) STRICT;",
     )?;
     transaction.execute_batch(&format!(
@@ -230,7 +232,7 @@ fn initialize(connection: &mut Connection, relay: RelayIdentity) -> Result<NonZe
     let generation = if let Some((format, stored_relay, previous)) = existing {
         ensure!(
             format == SCHEMA_VERSION,
-            "unsupported native authority schema"
+            "unsupported native authority schema; rebuild the pre-release database"
         );
         ensure!(
             stored_relay == relay.as_bytes(),
@@ -245,6 +247,10 @@ fn initialize(connection: &mut Connection, relay: RelayIdentity) -> Result<NonZe
         ensure!(count == 0, "missing host identity for existing shares");
         1
     };
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS shares_stop_expiry ON shares(stopped_expires_at)
+         WHERE stopped_expires_at IS NOT NULL",
+    )?;
     transaction.execute(
         "INSERT INTO host VALUES (1, ?1, ?2, ?3)
          ON CONFLICT(singleton) DO UPDATE SET format=excluded.format,generation=excluded.generation",

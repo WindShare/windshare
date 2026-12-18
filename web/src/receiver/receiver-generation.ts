@@ -166,7 +166,7 @@ export class ReceiverGenerationFactory {
             }
           },
           admit: (laneId) => connectivity!.addRelayLane(laneId),
-          sleep: (attempt, signal, elapsed, error, relayBase) => {
+          sleep: async (attempt, signal, elapsed, error, relayBase) => {
             const now = options.clock.now()
             const retry = recoveryRetry(error, now)
             const required = Math.max(0, (retry?.retryAt ?? now) - now)
@@ -177,8 +177,8 @@ export class ReceiverGenerationFactory {
               correlation: { protocolSessionId: core.session.protocolSessionIdentity } },
             { attempt, phase, transition: 'waiting', delayMilliseconds: delay, failure: error,
                waitReason: retry?.reason ?? 'backoff' })
-            return required > 0
-              ? options.clock.sleep(delay, signal) : options.recoveryWake.sleep(options.clock, delay, signal)
+            if (required > 0) await options.clock.sleep(delay, signal)
+            else await options.recoveryWake.sleep(options.clock, delay, signal)
           },
           now: () => options.clock.now(),
           observe: (relayBase, observation) => observeRecovery(options.protocolTrace,

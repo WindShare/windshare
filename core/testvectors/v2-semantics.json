@@ -107,20 +107,20 @@
     {
       "crashGraceSeconds": "60",
       "explicitStop": [
+        "authenticated-vacant-not-found-without-write",
         "per-route-storage-transaction",
         "durable-tombstone-before-ack",
         "exact-participant-cleanup-before-ack",
         "unknown-durability-fail-closed",
         "same-stop-id-resolution",
         "no-crash-grace",
-        "permanent-reject-same-instance"
+        "reject-same-instance-during-retention"
       ],
       "name": "relay-route-lifecycle",
       "routeBudgetCounts": [
         "starting",
         "live",
-        "crash-grace",
-        "stopped-tombstone"
+        "crash-grace"
       ],
       "sessionAdmissionPhases": [
         "awaiting_receiver",
@@ -165,7 +165,7 @@
         "definitely-not-committed",
         "unknown"
       ],
-      "stoppedTombstoneRetention": "until-future-authenticated-refresh",
+      "stoppedTombstoneRetention": "24h",
       "unexpectedDisconnect": [
         "drop-sessions",
         "enter-bounded-crash-grace",

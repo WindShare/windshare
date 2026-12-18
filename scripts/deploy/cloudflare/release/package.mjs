@@ -156,15 +156,11 @@ export async function smokeExtractedBundle(bundleDir) {
     workerName: 'windshare-bundle-smoke',
     route: { kind: 'workers-dev' },
   };
-  const syntheticState = {
-    format: 'windshare-cloudflare-deployment-v2',
-    deploymentId: '00000000-0000-0000-0000-000000000000',
-    accountId: syntheticInputs.accountId,
-    workerName: syntheticInputs.workerName,
-    route: syntheticInputs.route,
-    endpoint: 'https://windshare-bundle-smoke.example.workers.dev',
-    consoleEndpoint: 'https://windshare-bundle-smoke-console.example.workers.dev',
-  };
+  const syntheticState = bundleDeployment.createDeploymentState(
+    syntheticInputs, '00000000-0000-0000-0000-000000000000',
+    'https://windshare-bundle-smoke.example.workers.dev',
+    'https://windshare-bundle-smoke-console.example.workers.dev',
+  );
 
   // Clear PATH so neither validation nor Wrangler can shell out to worker-build, cargo, or pnpm.
   const isolatedEnv = isolatedChildEnv({

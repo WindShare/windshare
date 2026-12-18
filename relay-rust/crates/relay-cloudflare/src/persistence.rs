@@ -10,7 +10,7 @@ use windshare_relay_core::{
 };
 
 // Image stores endpoint identity, monotonic connection allocator, and session watermark.
-const LIFECYCLE_SCHEMA: u32 = 4;
+const LIFECYCLE_SCHEMA: u32 = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Image {
@@ -18,6 +18,9 @@ pub struct Image {
     endpoint: String,
     share: [u8; 12],
     relay: [u8; 32],
+    // A collected object may later be recreated under the same ShareID.
+    // Scope socket callbacks and reverse-index retirement to this storage lifetime.
+    pub epoch: NonZeroU64,
     last_connection: u64,
     #[serde(default)]
     pub revocation: crate::revocation::Index,
@@ -25,12 +28,13 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn new(route: &Route) -> Self {
+    pub fn new(route: &Route, epoch: NonZeroU64) -> Self {
         Self {
             format: LIFECYCLE_SCHEMA,
             endpoint: route.endpoint.clone(),
             share: *route.share.as_bytes(),
             relay: *route.relay.as_bytes(),
+            epoch,
             last_connection: 0,
             revocation: crate::revocation::Index::Empty(0),
             last_session: 0,
@@ -78,7 +82,7 @@ impl Image {
         })
     }
 
-    /// The caller commits the updated image before accepting the socket.
+    /// Only a durable share needs its allocator restored across hibernation.
     ///
     /// # Errors
     /// Connection lifetimes are never recycled, even after a restart.
@@ -89,7 +93,7 @@ impl Image {
             .ok_or_else(|| anyhow!("connection identity exhausted"))?;
         Ok(ConnectionRef {
             id: NonZeroU64::new(self.last_connection).expect("checked positive sequence"),
-            generation: NonZeroU64::MIN,
+            generation: self.epoch,
         })
     }
 }

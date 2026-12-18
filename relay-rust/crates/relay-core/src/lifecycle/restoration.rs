@@ -91,6 +91,9 @@ impl<O: Observer> ShareLifecycle<O> {
                     Some(pending.id().connection()),
                 )
             }
+            Some(Record::Stopped(stopped)) if now >= stopped.expires_at() => {
+                (Action::RemoveStopped(stopped), None, None)
+            }
             Some(Record::Stopped(stopped)) => {
                 self.state = State::Stopped(stopped);
                 (Action::None, None, None)

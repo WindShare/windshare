@@ -19,13 +19,14 @@ import {
 import { startFSADirectoryPicker } from '../../output/backends/fsa'
 import type { OPFSEnvironment } from '../../output/backends/opfs'
 import { handoffLocalPortableBlob, persistPortableHistory } from '../../output/backends/portable'
-import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
+import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
 import {
   RESTORE_MANIFEST_FILENAME,
   detectRestorePlatform,
   serializeRestoreManifestJson,
   type RestorePlatformNavigator,
 } from '../../output/names/restore-plan'
+import type { ReceiverConnectionSnapshot } from '../../receiver/connection-state'
 import type { SelectionShape } from '../../transfer/discovery'
 import { classifyNativeError, isAbortError } from '../../transfer/fault'
 import {
@@ -39,13 +40,14 @@ import {
   type SelectionSpec,
 } from '../../transfer/selection'
 import { initialReceiveState } from '../../transfer/state'
-import type { BrowseDirectory, JoinedBrowserShare } from '../browser-share/gateway'
+import type { BrowseDirectory, JoinedBrowserShare, StoppedShare } from '../browser-share/gateway'
 import {
   ALLOWED_ADMISSION,
   admitReplacementDownload,
   admitRetainedAction,
   blockedAdmission,
   canForgetState,
+  terminalConnectionBlock,
   type RetainedAdmissionContext,
 } from './admission'
 import { BrowserCapabilityCache } from './capability-cache'
@@ -142,7 +144,7 @@ export class ReceiveCoordinator {
       isLocalTask: taskId => this.#execution.ownsTask(taskId),
       onChange: () => this.#publish(),
       onAuthoritativeSync: changed => {
-        const reconciled = this.#reconcileWorkspaceFromInventory()
+        const reconciled = this.#inventory.reconcileWorkspace(this.#workspace)
         if (changed || reconciled) this.#publish()
       },
     })
@@ -206,10 +208,15 @@ export class ReceiveCoordinator {
     return !this.#execution.isTransferActive && this.#workspace.canRetain
   }
 
-  observeConnection(block: TerminalConnectionBlock | null): void {
-    if (this.#connectionBlock === block) return
+  setForegroundConnection(connection: ReceiverConnectionSnapshot | null): void {
+    const block = connection === null ? null : terminalConnectionBlock(connection)
+    if (this.#disposed || this.#connectionBlock === block) return
     this.#connectionBlock = block
     this.#publish()
+  }
+
+  observeStoppedShare(stop: StoppedShare): Promise<void> | undefined {
+    if (!this.#disposed) return this.#retainedActions.retireShare(stop)
   }
 
   warmCapabilities(): void {
@@ -623,6 +630,7 @@ export class ReceiveCoordinator {
     const initial = initialReceiveState(taskId)
     const taskInput: StartBackendTaskInput = Object.freeze({
       taskId, selectionKey: key, artifact: choice.artifact, lifecycle: initial,
+      ...(joined.recoveryScope === undefined ? {} : { recoveryScope: joined.recoveryScope }),
       selection: choice.resumeSupport === 'none' ? spec : selectionForResume(spec, selection),
       ...(display === undefined ? {} : { display }),
     })
@@ -647,6 +655,13 @@ export class ReceiveCoordinator {
       return
     }
     if (!this.#execution.ownsTransfer(token)) return this.#sessions.closeUnactivated(session)
+    // A stop can precede persistence of a new reservation, before a share scan can see it.
+    const blockedAfterOpen = this.#connectionBlock
+    if (blockedAfterOpen !== null) {
+      await this.#sessions.closeUnactivated(session)
+      this.#releaseFailedOpen(token, new ReceiveBlockedError(blockedAfterOpen), callbacks?.onAsyncError)
+      return
+    }
     await this.#sessions.run({
       transferToken: token,
       joined,
@@ -685,43 +700,6 @@ export class ReceiveCoordinator {
       transition: 'local_blob_failed',
       error_class: classifyNativeError(error),
     })
-  }
-
-  #reconcileWorkspaceFromInventory(): boolean {
-    const taskId = this.#workspace.taskId
-    if (taskId === null || this.#execution.ownsTask(taskId)) return false
-    const stored = this.#inventory.tasks.find(task => task.taskId === taskId)
-    if (stored === undefined) return this.#clearMissingWorkspaceTask(taskId)
-    if (!this.#workspace.reconcileFromRetained(stored)) return false
-    emitOutputTrace(this.#options.outputTrace, 'settlement', {
-      backend: diagnosticBackendName(stored.backend),
-      task_id: stored.taskId,
-      transition: 'reconciled_from_inventory',
-      lifecycle: stored.lifecycle.kind,
-      generation: String(stored.lifecycle.generation),
-    })
-    return true
-  }
-
-  #clearMissingWorkspaceTask(taskId: string): boolean {
-    const backend = this.#workspace.backend
-    // Portable tasks may exist solely in memory (e.g. without IndexedDB or after a
-    // pre-persistence failure); only store-backed tasks can be cleared on DB absence.
-    if (backend === null || backend === 'portable' || !this.#inventory.isConfirmedAbsent(taskId)) {
-      return false
-    }
-    const lifecycle = this.#workspace.lifecycle
-    this.#workspace.clear()
-    emitOutputTrace(this.#options.outputTrace, 'settlement', {
-      backend: diagnosticBackendName(backend),
-      task_id: taskId,
-      transition: 'cleared_missing_from_inventory',
-      ...(lifecycle === null ? {} : {
-        lifecycle: lifecycle.kind,
-        generation: String(lifecycle.generation),
-      }),
-    })
-    return true
   }
 
   #activeActions(): readonly ReceiveAction[] {

@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
@@ -97,6 +100,83 @@ func TestStopDoesNotUseDeploymentRegistrationAuthority(t *testing.T) {
 	}
 	if len(requests) != 1 || <-requests != "" {
 		t.Fatal("STOP used deployment registration authority")
+	}
+}
+
+func TestCleanupAcceptsOnlyAuthenticatedAbsence(t *testing.T) {
+	challenge := v2.Challenge{Purpose: v2.ChallengeStop, ExpiresAtUnixSeconds: uint64(time.Now().Add(time.Minute).Unix())}
+	challenge.ID[0], challenge.Nonce[0] = 1, 2
+	encoded, err := challenge.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name          string
+		sendChallenge bool
+		code          v2.ErrorCode
+	}{
+		{"absent", true, v2.ErrorNotFound},
+		{"early absence", false, v2.ErrorNotFound},
+		{"invalid proof", true, v2.ErrorInvalidProof},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refusal, err := (v2.ErrorFrame{Code: tc.code}).MarshalBinary()
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				socket, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer socket.CloseNow()
+				ctx := r.Context()
+				if _, _, err := socket.Read(ctx); err != nil {
+					t.Error(err)
+					return
+				}
+				if tc.sendChallenge {
+					if err := socket.Write(ctx, websocket.MessageBinary, encoded); err != nil {
+						t.Error(err)
+						return
+					}
+					if _, _, err := socket.Read(ctx); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				if err := socket.Write(ctx, websocket.MessageBinary, refusal); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			initial := &senderRelayTestEndpoint{}
+			config := newSenderRelayTestConfig(t, initial, nil, nil)
+			config.Candidate = Candidate{PublicURL: server.URL}
+			lifecycle, err := NewSenderLifecycle(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = lifecycle.Cleanup(t.Context())
+			switch {
+			case !tc.sendChallenge:
+				if !errors.Is(err, relayv2.ErrProtocol) {
+					t.Fatalf("early refusal = %v", err)
+				}
+			case tc.code == v2.ErrorNotFound:
+				if err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if e, ok := errors.AsType[*relayv2.RelayError](err); !ok || e.Code != tc.code {
+					t.Fatalf("cleanup lost refusal: %v", err)
+				}
+			}
+			if initial.closeCalls.Load() != 1 {
+				t.Fatal("cleanup did not retire the local connection exactly once")
+			}
+		})
 	}
 }
 

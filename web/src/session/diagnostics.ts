@@ -229,7 +229,33 @@ export type OperationRecoveryTraceEvent = Readonly<{
   | Readonly<{ transition: 'wait_for_availability'; delayMilliseconds: number }>
 )
 
+export interface RelayEligibilityTraceEvent {
+  readonly eventName: 'relay_eligibility'
+  readonly correlation: ProtocolCorrelation
+  readonly shareId: string
+  readonly latestRound: number
+  readonly relayIdentity: string
+  readonly transition: 'stop_cached' | 'stop_probe_due' | 'stop_cleared_on_connect'
+    | 'stop_recheck' | 'stop_manual_retry' | 'stop_restored' | 'cooldown' | 'cooldown_elapsed'
+  readonly delayMilliseconds?: number
+  readonly waitReason?: 'bandwidth' | 'server' | 'share_not_ready'
+}
+
+export interface RelaySelectionTrace {
+  readonly round: number
+  readonly intent: 'automatic' | 'retry' | 'continue'
+  readonly candidates: number
+  readonly complete: boolean
+  readonly discovery?: 'pending' | 'failed' | 'incomplete'
+  readonly stopped: number
+  readonly cooling: number
+  readonly skipped: number
+  readonly rechecked: number
+  readonly outcome: string
+}
+
 export type ConnectionRecoveryTraceEvent = Readonly<{
+  selection?: RelaySelectionTrace
   eventName: 'connection_recovery'
   correlation: ProtocolCorrelation
   generationId: number
@@ -238,7 +264,8 @@ export type ConnectionRecoveryTraceEvent = Readonly<{
   relayIdentity?: string
   attempt: number
   phase: 'initial' | 'fast' | 'waiting'
-  transition: 'attempt_started' | 'attempt_failed' | 'waiting' | 'connected' | 'terminal' | 'retry_requested'
+  transition: 'attempt_started' | 'attempt_failed' | 'waiting' | 'paused' | 'connected' | 'terminal' | 'retry_requested'
+  pauseReason?: 'unreachable' | 'timeout' | 'share_not_ready' | 'server' | 'bandwidth'
   delayMilliseconds?: number
   waitReason?: 'backoff' | 'capacity' | 'server' | 'bandwidth' | 'share_not_ready'
   failure?: unknown
@@ -360,6 +387,7 @@ export type ProtocolTraceEvent =
   | LaneTransitionTraceEvent
   | OperationRecoveryTraceEvent
   | ConnectionRecoveryTraceEvent
+  | RelayEligibilityTraceEvent
   | RelayHeartbeatTraceEvent
   | RelayDeliveryTraceEvent
 

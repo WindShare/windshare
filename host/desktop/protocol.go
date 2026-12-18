@@ -148,8 +148,8 @@ type ReceiveItemFailureView struct {
 }
 
 // ReceiveContinuation models whether this specific transfer can continue or
-// restart using its share link. ShareStopped is share-wide, ReopenNeeded is
-// process-session attachment, and SourceChanged disables transfer-row recovery
+// restart using its share link. ShareStopped ends this task, ReopenNeeded
+// preserves a checkpoint for another session, and SourceChanged disables transfer-row recovery
 // when every remaining unfinished item changed on the sender (whole-share
 // single-file exhaustion is additionally projected via
 // ReceiveSessionView.SingleFileSourceChanged while multi-file sibling items

@@ -5,6 +5,7 @@ import type { ICEEndpointSource } from '../../connectivity/ice-policy/endpoints'
 import type { NetworkRoot } from '../../network/contracts/node-directory'
 import type { Suite02CapabilityLink } from '../../crypto/suite02-link'
 import { resolveLinkRelays } from './resolve'
+import { canonicalRelayIdentity } from '../../network/contracts/relay-endpoint'
 import type { RelayCandidates } from '../../receiver/relay-selection/candidates'
 
 export interface BuiltinNetworkRelease {
@@ -62,6 +63,13 @@ export class BuiltinNetwork {
   resolve(capability: Suite02CapabilityLink): RelayCandidates {
     const source = capability.nodeAliases.length > 0 ? this.#liveDirectory() : undefined
     return resolveLinkRelays(capability, source)
+  }
+  verifiedAliases(endpoints: readonly string[]): readonly string[] {
+    // Reading existing trust must not start a directory update for a URL-only link.
+    const snapshot = this.#directory?.snapshot
+    if (!snapshot) return []
+    const identities = new Set(endpoints.map(canonicalRelayIdentity))
+    return snapshot.nodes.filter(node => identities.has(node.identity)).map(node => node.alias)
   }
   close(): void {
     this.#directory?.close()

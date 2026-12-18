@@ -155,7 +155,7 @@ type ReceiveSessionSnapshot struct {
 	Connectivity  ConnectivityPolicy
 	ContentPath   ContentPath
 	ScanProgress  *ReceiveCatalogScanProgress
-	ShareStopped  bool
+	Stop          ReceiveStopEvidence
 	Failure       *Failure
 	Error         error
 	Result        *TaskResult[ReceiveSessionResult]
@@ -170,26 +170,27 @@ type ReceiveSession struct {
 
 func (engine *Engine) OpenReceiveSession(ctx context.Context, request ReceiveSessionRequest) (*ReceiveSession, error) {
 	capability := cloneLink(request.Capability)
-	known, expand, resolveErr := engine.network.Resolve(capability)
+	known, discovery, resolveErr := engine.network.Resolve(capability)
 	if resolveErr != nil {
 		return nil, resolveErr
 	}
-	capability.Relays = known
 	connectivity := request.Connectivity
 	if connectivity == 0 {
 		connectivity = ConnectivityAuto
 	}
 	injected := engine.config.Receive
 	dependencies := receive.Dependencies{
-		Clock:            injected.Clock,
-		ReceiverDial:     receiveDial(injected.ReceiverDial),
-		Recovery:         injected.Recovery.native(),
-		PeerFactory:      injected.PeerFactory,
-		Connectivity:     engine.connectivity,
-		Capacity:         engine.receiveCapacity,
-		ResolveEndpoints: expand,
-		ICEPool:          engine.network.ICEPool,
-		SleepInhibitor:   engine.config.SleepInhibitor,
+		Clock:          injected.Clock,
+		ReceiverDial:   receiveDial(injected.ReceiverDial),
+		Recovery:       injected.Recovery.native(),
+		PeerFactory:    injected.PeerFactory,
+		Connectivity:   engine.connectivity,
+		Capacity:       engine.receiveCapacity,
+		ResolvedRelays: known,
+		Discovery:      discovery,
+		RelayAliases:   engine.network.VerifiedAliases,
+		ICEPool:        engine.network.ICEPool,
+		SleepInhibitor: engine.config.SleepInhibitor,
 	}
 	session, err := receive.NewSession(receive.SessionRequest{
 		Capability:   capability,
@@ -300,7 +301,7 @@ func projectReceiveSessionSnapshot(state receive.SessionSnapshot) ReceiveSession
 		Connectivity:  state.Connectivity,
 		ContentPath:   path,
 		ScanProgress:  state.ScanProgress,
-		ShareStopped:  state.ShareStopped,
+		Stop:          state.Stop,
 		Failure:       failure,
 		Error:         state.Err,
 	}

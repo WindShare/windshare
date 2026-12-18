@@ -458,6 +458,33 @@ func (a *Application) findMatchingReceiveLocked(
 	return idleMatch
 }
 
+func (a *Application) requireReopenedLinkLocked(tr *receiveTransferRecord) {
+	tr.continuation = ReceiveContinuationReopenNeeded
+	tr.canRetry = false
+	if isLinkExhaustionPrimaryFailure(ReceiveContinuationShareStopped, tr.err) {
+		tr.err = nil
+	}
+	if !tr.hasLocalFault() {
+		tr.state = ReceiveTransferPaused
+	}
+	// A replacement link may have finished joining before the old writer settled.
+	if next := a.receiveStage; next != nil && next.id != tr.sessionID && next.state == ReceiveSessionConnected {
+		a.rebindRetainedTransferLocked(tr, next)
+	}
+}
+
+func (a *Application) rebindRetainedTransferLocked(tr *receiveTransferRecord, rec *receiveSessionRecord) {
+	if tr.continuation != ReceiveContinuationReopenNeeded || tr.running() || tr.discarding() ||
+		tr.needsInspection || tr.attention != "" || rec.shareInstance.IsZero() ||
+		tr.shareInstance != rec.shareInstance || a.isShareInstanceStoppedLocked(rec.shareInstance) {
+		return
+	}
+	tr.capability = rec.capability
+	tr.sessionID = rec.id
+	tr.continuation = ReceiveContinuationReady
+	tr.canRetry = true
+}
+
 func (a *Application) restartReceiveTransferLocked(
 	tr *receiveTransferRecord,
 	sessionID string,

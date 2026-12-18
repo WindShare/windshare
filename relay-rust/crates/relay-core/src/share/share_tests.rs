@@ -108,6 +108,9 @@ impl Fixture {
         relay.handle(input, at)
     }
     fn begin_registration(&self, relay: &mut Relay) -> Work {
+        work(&self.upload(relay))
+    }
+    fn upload(&self, relay: &mut Relay) -> RelayStep {
         let sender = connection(1);
         assert_eq!(
             relay.handle(Input::Connected(sender), self.at).refusal,
@@ -135,7 +138,7 @@ impl Fixture {
                 .outputs
                 .is_empty()
         );
-        work(&self.control(relay, sender, "descriptorUploadB64", self.at))
+        self.control(relay, sender, "descriptorUploadB64", self.at)
     }
     fn register(&self, relay: &mut Relay) -> Record {
         let durable = self.begin_registration(relay);

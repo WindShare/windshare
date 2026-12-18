@@ -1,9 +1,10 @@
 import type { BrowserOutputWindow } from '../../output/backends/contract'
 import type { OPFSEnvironment } from '../../output/backends/opfs'
-import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
+import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
 import type { ReceiveTaskRecord } from '../../output/store/types'
 import { classifyNativeError } from '../../transfer/fault'
 import type { PendingRetainedAction, RetainedInventorySnapshot, RetainedTaskSnapshot } from './contracts'
+import type { WorkspaceTask } from './execution-state'
 import type { ReceiveStorage, ReceiveStoreAccess } from './receive-storage'
 import {
   resolveRetainedCandidates,
@@ -76,6 +77,43 @@ export class RetainedTaskInventory {
 
   get tasks(): readonly RetainedTaskSnapshot[] {
     return this.#fullTasksCache
+  }
+
+  reconcileWorkspace(workspace: WorkspaceTask): boolean {
+    const taskId = workspace.taskId
+    if (taskId === null || this.#isLocalTask(taskId)) return false
+    const stored = this.tasks.find(task => task.taskId === taskId)
+    if (stored === undefined) return this.#clearMissingWorkspaceTask(workspace, taskId)
+    if (!workspace.reconcileFromRetained(stored)) return false
+    emitOutputTrace(this.#outputTrace, 'settlement', {
+      backend: diagnosticBackendName(stored.backend),
+      task_id: stored.taskId,
+      transition: 'reconciled_from_inventory',
+      lifecycle: stored.lifecycle.kind,
+      generation: String(stored.lifecycle.generation),
+    })
+    return true
+  }
+
+  #clearMissingWorkspaceTask(workspace: WorkspaceTask, taskId: string): boolean {
+    const backend = workspace.backend
+    // Portable tasks may exist solely in memory (e.g. without IndexedDB or after a
+    // pre-persistence failure); only store-backed tasks can be cleared on DB absence.
+    if (backend === null || backend === 'portable' || !this.isConfirmedAbsent(taskId)) {
+      return false
+    }
+    const lifecycle = workspace.lifecycle
+    workspace.clear()
+    emitOutputTrace(this.#outputTrace, 'settlement', {
+      backend: diagnosticBackendName(backend),
+      task_id: taskId,
+      transition: 'cleared_missing_from_inventory',
+      ...(lifecycle === null ? {} : {
+        lifecycle: lifecycle.kind,
+        generation: String(lifecycle.generation),
+      }),
+    })
+    return true
   }
 
   isConfirmedAbsent(taskId: string): boolean {

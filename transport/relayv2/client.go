@@ -401,14 +401,24 @@ type StopConfig struct {
 	Dial             DialOptions
 }
 
-// Stop confirms permanent relay revocation, including durable stop evidence,
-// discarded unsubmitted queues and fenced publication/resume work. Success does
-// not imply delivery settlement: bytes previously submitted to the network may
-// still arrive on old connections. A lost response can be retried with the same ID.
-func Stop(ctx context.Context, config StopConfig) error {
+// StopResult describes a completed, signed STOP exchange.
+type StopResult uint8
+
+const (
+	// StopRevoked confirms durable revocation of the current route. The relay
+	// retains the receipt for 24 hours. Previously submitted bytes may arrive.
+	StopRevoked StopResult = iota + 1
+	// StopAbsent means the relay reported no route after proof submission.
+	// No receipt was created and no revocation is confirmed.
+	StopAbsent
+)
+
+// Stop signs a fresh challenge. After a lost reply, retry with the same StopID
+// to recover the receipt within its retention period.
+func Stop(ctx context.Context, config StopConfig) (StopResult, error) {
 	endpoint, err := v2.RelayEndpointForShare(config.RelayBaseURL, config.ShareID)
 	if err != nil {
-		return errors.Join(ErrProtocol, err)
+		return 0, errors.Join(ErrProtocol, err)
 	}
 	init := v2.StopInit{
 		ShareID: config.ShareID, ShareInstance: config.ShareInstance, PKHash: config.PKHash,
@@ -416,47 +426,53 @@ func Stop(ctx context.Context, config StopConfig) error {
 	}
 	initBytes, err := init.MarshalBinary()
 	if err != nil || len(config.SenderPrivateKey) != ed25519.PrivateKeySize {
-		return ErrProtocol
+		return 0, ErrProtocol
 	}
 	socket, err := config.Dial.dial(ctx, endpoint.DialURL, config.RelayBaseURL)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = socket.Close(websocket.StatusNormalClosure, "") }()
 	if err := writeBinary(ctx, socket, initBytes); err != nil {
-		return err
+		return 0, err
 	}
 	challengeBytes, err := readBinary(ctx, socket)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if relayErr := parseRelayError(challengeBytes); relayErr != nil {
-		return relayErr
+		if refusal, ok := errors.AsType[*RelayError](relayErr); ok && refusal.Code == v2.ErrorNotFound {
+			return 0, ErrProtocol
+		}
+		return 0, relayErr
 	}
 	challenge, err := v2.ParseChallenge(challengeBytes)
 	if err != nil || challenge.Purpose != v2.ChallengeStop {
-		return ErrProtocol
+		return 0, ErrProtocol
 	}
 	proof, err := v2.NewStopProof(init, challenge, config.SenderPrivateKey)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	proofBytes, _ := proof.MarshalBinary()
 	if err := writeBinary(ctx, socket, proofBytes); err != nil {
-		return err
+		return 0, err
 	}
 	stoppedBytes, err := readBinary(ctx, socket)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if relayErr := parseRelayError(stoppedBytes); relayErr != nil {
-		return relayErr
+		if refusal, ok := errors.AsType[*RelayError](relayErr); ok && refusal.Code == v2.ErrorNotFound {
+			return StopAbsent, nil
+		}
+		return 0, relayErr
 	}
 	stopped, err := v2.ParseStopped(stoppedBytes)
 	if err != nil || stopped.StopID != config.StopID {
-		return ErrProtocol
+		return 0, ErrProtocol
 	}
-	return nil
+	return StopRevoked, nil
 }
 
 type RelayError struct {

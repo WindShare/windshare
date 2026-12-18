@@ -150,3 +150,34 @@ fn administrator_termination_uses_the_durable_stop_barrier_and_exact_credential(
             .any(|output| matches!(output, Output::ChallengeNeeded(_)))
     );
 }
+
+#[test]
+fn termination_at_grace_expiry_only_deletes_the_exact_detached_route() {
+    let f = Fixture::new();
+    let mut relay = f.relay();
+    attributed(&f, &mut relay);
+    let detach = work(&relay.handle(Input::Disconnected(connection(1)), f.at));
+    let Record::Grace(route) = next_record(&detach) else {
+        panic!("grace")
+    };
+    let _ = complete(&mut relay, &detach, f.at);
+    assert_eq!(relay.access_at(f.at).attribution(), Some(OWNER));
+    assert_eq!(
+        relay.access_at(route.deadline()),
+        crate::lifecycle::RouteAccess::Vacant
+    );
+    let step = relay.handle(
+        Input::Terminate {
+            credential: [5; 16],
+            stop_id: StopId::new([7; 16]).unwrap(),
+        },
+        route.deadline(),
+    );
+    let deletion = work(&step);
+    assert!(matches!(&deletion.operation, Storage::CompareExchange {
+        expected: Some(record), next: None
+    } if **record == route.record()));
+    let done = complete(&mut relay, &deletion, route.deadline());
+    assert!(done.outputs.is_empty());
+    assert!(relay.stored.is_none());
+}

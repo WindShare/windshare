@@ -129,6 +129,14 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 
 func TestDescribeFailurePrecedenceAndFallthrough(t *testing.T) {
 	hint, _ := networkendpoint.WebSocketBaseHint("wss://relay.example/ws")
+	body, err := protocolsession.EncodeSessionTerminal(protocolsession.SessionTerminal{Code: session.SessionStoppedCode, Message: "Sender stopped"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := protocolsession.NewMessage(protocolsession.MessageSessionTerminal, nil, body)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	cases := []struct {
 		name           string
@@ -156,6 +164,16 @@ func TestDescribeFailurePrecedenceAndFallthrough(t *testing.T) {
 			name:     "unknown authorization state falls through to socket error",
 			err:      errors.Join(&relayset.AuthorizationError{State: relayset.AuthorizationState(255)}, &relayv2.SocketError{}),
 			wantCode: FailureRelayUnavailable,
+		},
+		{
+			name:     "authenticated sender stop supersedes route loss",
+			err:      errors.Join(session.ErrRuntimeClosed, protocolsession.NewPeerSessionTerminalError(message)),
+			wantCode: FailureShareStopped,
+		},
+		{
+			name:     "close without authenticated stop preserves route failure",
+			err:      errors.Join(session.ErrRuntimeClosed, protocolsession.ErrPeerSessionTerminal, &relayv2.RelayError{Code: v2.ErrorNotFound}),
+			wantCode: FailureRelayNotFound,
 		},
 		{
 			name:     "aggregate share stopped supersedes single relay stopped",

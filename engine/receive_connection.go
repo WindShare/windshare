@@ -31,12 +31,8 @@ type ReceiveDialRequest struct {
 	ShareID      []byte
 	Diagnostics  bool
 }
-type RecoveryClock interface {
-	Now() time.Time
-	Wait(context.Context, time.Duration) error
-}
 type ReceiveRecoverySettings struct {
-	Clock          RecoveryClock
+	Clock          Clock
 	TimeoutContext func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	InitialWait    time.Duration
 	FastWindow     time.Duration

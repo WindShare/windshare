@@ -3,6 +3,8 @@ package desktop
 import (
 	"net/url"
 
+	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/core/urlhost"
 	"github.com/windshare/windshare/engine"
@@ -203,6 +205,102 @@ func (a *Application) logReceiveCommandIdempotent(
 		fields["state"] = state
 	}
 	a.deps.log("host.receive_command_idempotent", fields)
+}
+
+func (a *Application) logReceiveStop(stop engine.ReceiveStopEvidence) {
+	fields := map[string]any{"share_stop": stop.Source.String()}
+	if !stop.Instance.IsZero() {
+		fields["share_instance_id"] = diagnostics.EncodeIdentity(stop.Instance[:])
+	}
+	a.deps.log("host.receive_stop_confirmed", fields)
+}
+
+// The host view uses hex IDs. Include the engine's encoding so traces can
+// be joined even when a historical task has no active desktop session.
+type checkpointRef struct {
+	viewID string
+	id     receivecontract.OperationID
+	share  catalog.ShareInstance
+}
+
+func (tr *receiveTransferRecord) checkpointRef() checkpointRef {
+	return checkpointRef{tr.id, tr.receiveOpID, tr.shareInstance}
+}
+
+func (ret *retainedReceiveRecord) checkpointRef() checkpointRef {
+	return checkpointRef{ret.viewID(), ret.opID, ret.shareInstance}
+}
+
+func (ref checkpointRef) fields() map[string]any {
+	fields := map[string]any{
+		"operation_id":         ref.viewID,
+		"receive_operation_id": encodeIdentity(ref.id[:]),
+		"operation":            diagnostics.EncodeIdentity(ref.id[:]),
+	}
+	if !ref.share.IsZero() {
+		fields["share_instance_id"] = diagnostics.EncodeIdentity(ref.share[:])
+	}
+	return fields
+}
+
+func (a *Application) logCheckpointDecision(ref checkpointRef, assessment engine.ReceiveStopAssessment, action, reason string) {
+	fields := ref.fields()
+	fields["share_stop"] = assessment.Source.String()
+	fields["relay_coverage"] = assessment.RelayCoverage()
+	fields["action"] = action
+	fields["reason"] = reason
+	a.deps.log("host.receive_stopped_checkpoint_decision", fields)
+}
+
+func (a *Application) logProtectedCheckpoint(ret *retainedReceiveRecord, assessment engine.ReceiveStopAssessment) {
+	reason := "inspection_required"
+	switch {
+	case ret.running:
+		reason = "output_busy"
+	case ret.state == recovery.OperationCleanupPending:
+		reason = "cleanup_pending"
+	case ret.cleanupErr != nil:
+		reason = "previous_cleanup_error"
+	}
+	a.logCheckpointDecision(ret.checkpointRef(), assessment, "retain", reason)
+}
+
+func (a *Application) logEngineCheckpoint(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult], assessment engine.ReceiveStopAssessment) {
+	rec := result.Value.Recovery
+	fields := tr.checkpointRef().fields()
+	fields["share_stop"] = assessment.Source.String()
+	fields["relay_coverage"] = assessment.RelayCoverage()
+	fields["evidence_reason"] = assessment.Reason()
+	fields["retention"] = rec.Retention.String()
+	fields["inspection_required"] = rec.NeedsInspection()
+	fields["cleanup_scope"] = result.Value.CleanupScope.String()
+	a.deps.log("host.receive_stopped_checkpoint_settled", fields)
+}
+
+func (a *Application) logCheckpointDiscard(ref checkpointRef, report recovery.DiscardReport, outcome receiveDiscardOutcome, err error, rootChanged bool) {
+	fields := ref.fields()
+	fields["status"] = string(report.Status)
+	if rootChanged {
+		fields["root_changed"] = true
+	}
+	switch outcome {
+	case receiveDiscardRetired:
+		if report.Status == recovery.Discarded {
+			fields["cleanup_result"] = "removed"
+		} else {
+			fields["cleanup_result"] = "already_absent"
+		}
+	case receiveDiscardIncomplete:
+		fields["cleanup_result"] = "pending"
+	case receiveDiscardFailed:
+		fields["cleanup_result"] = "failed"
+	}
+	if err != nil {
+		f := engineFailure(receiveDiscardFailedCode, err)
+		fields["error_code"] = f.Code
+		fields["engine_error_code"] = f.EngineCode
+	}
+	a.deps.log("host.receive_retained_discard_settled", fields)
 }
 
 func (a *Application) logDiscardSettledWithError(

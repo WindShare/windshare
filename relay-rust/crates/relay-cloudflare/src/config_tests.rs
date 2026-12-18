@@ -8,11 +8,13 @@ fn routing_and_durable_identity_are_bound_without_credentials() {
     let route = Route::parse(&format!("https://relay.example/v2/ws?share_id={hint}")).unwrap();
     assert_eq!(route.endpoint, "wss://relay.example/v2/ws");
     assert_eq!(route.object_name(), hint);
-    let mut image = Image::new(&route);
+    let mut image = Image::new(&route, std::num::NonZeroU64::MIN);
     let first = image.allocate().unwrap();
     let mut restored: Image = serde_json::from_slice(&serde_json::to_vec(&image).unwrap()).unwrap();
     let second = restored.allocate().unwrap();
     assert_ne!(first, second);
+    let mut recreated = Image::new(&route, std::num::NonZeroU64::new(2).unwrap());
+    assert_ne!(first, recreated.allocate().unwrap());
     assert_eq!(parse_tag(&tag(second)), Some(second));
     assert_eq!(
         restored

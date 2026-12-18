@@ -834,7 +834,7 @@ describe('single-file fresh download, errors, and local blob handoff', () => {
 
     // Explicit retained continue still honors shareEnded admission checks.
     const pausedTask = coordinator.getSnapshot().retained.tasks.find(t => t.taskId === 'paused-task')!
-    coordinator.observeConnection('shareEnded')
+    coordinator.setForegroundConnection({ kind: 'ended', reason: 'sender-stopped' })
     expect(coordinator.retainedActionAdmission(pausedTask, 'continue')).toEqual({
       allowed: false,
       reason: 'shareEnded',
@@ -1143,7 +1143,7 @@ describe('FSA discard permission fallback', () => {
       artifact: { kind: 'zip-archive', name: 'Album.zip', rootPath: ['Album'] },
       backend: 'opfs',
       lifecycle: pausedOpfsLifecycle,
-      target: { kind: 'opfs', objectName: 'opfs-paused.part', fileName: 'Album.zip', isZip: true, allocatedLength: 8n },
+      target: { kind: 'opfs', objectName: 'opfs-paused.part', fileName: 'Album.zip', isZip: true, zipPayloadAccess: 'private', allocatedLength: 8n },
       updatedAt: 1_000,
     }
     await store.putTask(fsaRecord)

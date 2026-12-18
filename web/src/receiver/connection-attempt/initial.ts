@@ -1,6 +1,7 @@
 import { linkAbortSignals } from '../../contracts/cancellation'
 import { BandwidthWaitError } from '../../contracts/capacity'
 import type { FrameChannel } from '../../contracts/channel'
+import type { RelayAttemptIntent } from '../relay-selection/recovery'
 import { RelayEndpointFailure } from '../relay-selection/race'
 import { runAbortableConnection } from './lifetime'
 
@@ -9,7 +10,7 @@ const MAXIMUM_ATTEMPT_MILLISECONDS = 30_000
 
 export interface InitialJoinAttempt {
   readonly signal: AbortSignal
-  readonly explicitRetry: boolean
+  readonly intent: RelayAttemptIntent
   trackHandshake(relayBase: string, channel: FrameChannel, signal: AbortSignal): () => void
 }
 
@@ -17,7 +18,7 @@ interface AttemptOptions<T> {
   readonly parent: AbortSignal
   readonly deadline: number
   readonly now: () => number
-  readonly explicitRetry?: boolean
+  readonly intent?: RelayAttemptIntent
   readonly connect: (attempt: InitialJoinAttempt) => Promise<T>
   readonly close: (value: T) => Promise<void>
   readonly onBandwidthWait: (milliseconds: number) => void
@@ -33,7 +34,7 @@ export async function runInitialJoinAttempt<T>(options: AttemptOptions<T>): Prom
   const handshakes = new Map<FrameChannel, { relayBase: string; signal: AbortSignal }>()
   const attempt: InitialJoinAttempt = {
     signal,
-    explicitRetry: options.explicitRetry ?? false,
+    intent: options.intent ?? 'automatic',
     trackHandshake(relayBase, channel, candidateSignal) {
       handshakes.set(channel, { relayBase, signal: candidateSignal })
       return () => { handshakes.delete(channel) }

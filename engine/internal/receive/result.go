@@ -94,6 +94,12 @@ type Result struct {
 	Transfer      transfer.JobResult
 	ShareInstance catalog.ShareInstance
 	Operation     receivecontract.OperationID
+	// A resumed operation can predate the link whose relays just stopped.
+	OriginalScope receivecontract.RecoveryScope
+	LinkScope     receivecontract.RecoveryScope
+	// StoppedCheckpointsRemoved counts all removals in this destination. The
+	// operation and its retention still describe the current transfer alone.
+	StoppedCheckpointsRemoved uint64
 	// BlockingOperation identifies an existing unowned persisted operation at the
 	// destination that rejected preparation (already running or needing
 	// attention). Unlike Operation, this attempt never claimed or modified it.

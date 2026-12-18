@@ -71,7 +71,7 @@ func TestReceiverAndStopSuggestBaseForDirect404(t *testing.T) {
 	if receiver != nil || !routeHintIs(err, wantBase) || strings.Contains(fmt.Sprint(err), "secret-canary") {
 		t.Fatalf("JOIN 404 = (%v, %v)", receiver, err)
 	}
-	if err := Stop(t.Context(), StopConfig{
+	if _, err := Stop(t.Context(), StopConfig{
 		RelayBaseURL: address, ShareID: fixture.fresh.ShareID, ShareInstance: fixture.fresh.ShareInstance,
 		PKHash: fixture.fresh.PKHash, StopID: v2.StopID{1}, SenderPrivateKey: fixture.privateKey,
 		Dial: DialOptions{HTTPClient: client},
@@ -92,7 +92,7 @@ func assertDialError(t *testing.T, fixture clientFixture, base string, registrat
 	check(t, err)
 	_, err = DialReceiver(t.Context(), ReceiverConfig{RelayBaseURL: base, ShareID: fixture.fresh.ShareID})
 	check(t, err)
-	err = Stop(t.Context(), StopConfig{
+	_, err = Stop(t.Context(), StopConfig{
 		RelayBaseURL: base, ShareID: fixture.fresh.ShareID, ShareInstance: fixture.fresh.ShareInstance,
 		PKHash: fixture.fresh.PKHash, StopID: v2.StopID{1}, SenderPrivateKey: fixture.privateKey,
 	})
