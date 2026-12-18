@@ -1,4 +1,4 @@
-import type { SaveBackendKind } from '../../output/model'
+import type { ArtifactChoice, SaveBackendKind } from '../../output/model'
 import {
   planArtifactOffers,
   type BrowserOutputCapabilities,
@@ -91,9 +91,21 @@ export interface OpfsOpenFailureCapabilities {
   markOpfsUnsupported(): void
 }
 
+export class OpfsQuotaAlternativeError extends Error {
+  readonly choice: ArtifactChoice
+  readonly retry: () => void
+
+  constructor(cause: unknown, choice: ArtifactChoice, retry: () => void) {
+    super('Insufficient browser storage for resumable download', { cause })
+    this.name = 'OpfsQuotaAlternativeError'
+    this.choice = choice
+    this.retry = retry
+  }
+}
+
 /**
  * Reconciles cached OPFS capabilities after a zero-write `openNewOutputSession` failure:
- * - Quota failures refresh storage estimates so offers converge to `storage-full`.
+ * - Quota failures refresh estimates without disabling OPFS for other downloads.
  * - Deterministic `NotSupportedError` clears cached OPFS support without silently switching
  *   backends, surfacing `SaveUnavailableError` only when no browser destination remains.
  * - Transient or ambiguous failures (`dom_unknown`, locks, aborts) leave capabilities intact.
@@ -101,11 +113,22 @@ export interface OpfsOpenFailureCapabilities {
 export function reconcileOpfsOpenFailure(
   error: unknown,
   capabilities: OpfsOpenFailureCapabilities,
-  request: Pick<DownloadLaunchRequest, 'shape' | 'key'>,
+  request: Pick<DownloadLaunchRequest, 'shape' | 'key' | 'choice'>,
+  retry: (choice: ArtifactChoice) => void,
 ): unknown {
   if (isQuotaExceededError(error)) {
     void capabilities.refreshStorageEstimate()
-    return error
+    const caps = capabilities.value
+    if (caps === undefined) return error
+    // An estimate can stay stale. Exclude OPFS only for this retry and prefer the user's chosen format.
+    const offers = planArtifactOffers({
+      epoch: 0n, selectionKey: request.key, shape: request.shape, capabilities: { ...caps, opfs: false },
+    })
+    if (offers.kind !== 'ready') return error
+    const choice = [offers.primary, ...offers.alternatives].find(
+      candidate => candidate.artifactKind === request.choice.artifactKind,
+    ) ?? offers.primary
+    return new OpfsQuotaAlternativeError(error, choice, () => retry(choice))
   }
   if (error instanceof NativeOutputInitializationError && classifyNativeError(error) === 'not_supported') {
     capabilities.markOpfsUnsupported()

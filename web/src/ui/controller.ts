@@ -571,6 +571,8 @@ export class ReceiverController {
     const runtime = this.#receive.getSnapshot()
     return Object.freeze({
       ...snapshot,
+      error: runtime.activation && typeof snapshot.error === 'object' && snapshot.error?.kind === 'save-alternative'
+        ? null : snapshot.error,
       output: presentReceiveOutput(runtime, this.#language()),
       progress: receiverProgressSnapshot(runtime.progress),
       retained: runtime.retained,

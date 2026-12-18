@@ -129,7 +129,7 @@ function savingChoice(
   })
 }
 
-function choiceLabel(
+export function choiceLabel(
   choice: ArtifactChoice,
   language: Language,
   action?: PrimaryAction,

@@ -51,6 +51,8 @@ export const saving = {
   completePrompt: 'Complete the browser dialog to start saving.',
   preparingSelection: 'Preparing download…',
   preparingLocation: 'Setting up your save location before the download begins.',
+  resumableStorageFull: 'Not enough browser storage for a resumable download.',
+  quickRetryNotice: 'If you close this tab during a quick download, you’ll need to start over.',
   storageFull: 'Not enough browser storage for this selection. Free space or select fewer items.',
   tooLarge: 'This selection is too large for direct browser download.',
   cannotSave: 'This browser cannot save the selected items.',

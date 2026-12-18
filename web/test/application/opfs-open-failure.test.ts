@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, assert, describe, expect, it, vi } from 'vitest'
 import type { BrowseDirectory, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import { ReceiveCoordinator } from '../../src/application/receive/coordinator'
 import { SaveUnavailableError } from '../../src/application/receive/single-file'
@@ -307,13 +307,21 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
         coordinator.refreshOffers(joined)
         await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
         expect(coordinator.startDownload('opfs:zip')).toBe(true)
-        expect(await nextError.promise).toBe(openError)
+        const reported = await nextError.promise
         expect(createTransferJob).not.toHaveBeenCalled()
         expect(coordinator.getSnapshot().offers).toMatchObject({
           kind: 'ready', primary: { choiceId: 'opfs:zip' },
           alternatives: expect.arrayContaining([expect.objectContaining({ choiceId: 'portable:zip' })]),
         })
-        expect(coordinator.startDownload('portable:zip')).toBe(true)
+        if (name === 'QuotaExceededError') {
+          const failure = mapReceiverFailure(reported, String)
+          assert(typeof failure !== 'string' && failure.kind === 'save-alternative')
+          expect(failure.choice.choiceId).toBe('portable:zip')
+          failure.retry()
+        } else {
+          expect(reported).toBe(openError)
+          expect(coordinator.startDownload('portable:zip')).toBe(true)
+        }
         const saved = await waitForSnapshot(coordinator, s => s.lifecycle?.kind === 'download-started')
         expect(store.tasks.get(saved.lifecycle!.taskId)).toMatchObject({
           backend: 'portable', artifact: { name: 'demo.zip', singleFileId: file.idText },

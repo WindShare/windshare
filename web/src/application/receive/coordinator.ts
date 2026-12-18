@@ -631,7 +631,11 @@ export class ReceiveCoordinator {
       })
     } catch (error) {
       const reported = choice.backend === 'opfs'
-        ? reconcileOpfsOpenFailure(error, this.#capabilities, request)
+        ? reconcileOpfsOpenFailure(error, this.#capabilities, request, alternative => {
+          // A shortcut can target a different file than the selection currently in the picker.
+          if (this.#disposed || this.#options.currentJoinedShare() !== joined || this.startBlockedReason() !== null) return
+          this.#launchChoice({ ...request, choice: alternative }, callbacks, true)
+        })
         : error
       this.#releaseFailedOpen(token, reported, callbacks?.onAsyncError)
       return
