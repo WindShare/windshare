@@ -10,6 +10,7 @@ export type WebhookRejectionReason =
   | 'invalid_signature'
   | 'afdian_verify_failed'
   | 'invalid_payload'
+  | 'payload_too_deep'
   | 'body_too_large'
 
 export type AfdianOrderSkippedEvent =

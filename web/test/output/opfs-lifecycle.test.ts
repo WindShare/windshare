@@ -14,7 +14,7 @@ import {
 import type { OutputTraceEvent } from '../../src/output/diagnostics'
 import type { NativeObjectIO, NativeObjectTarget } from '../../src/output/native-object/contracts'
 import type { ReceiveStore } from '../../src/output/store/database'
-import { buildPartialZipBlob } from '../../src/output/zip/progressive-zip'
+import { preparePartialZipExport } from '../../src/output/zip/progressive-zip'
 import type { SettledTransferJobResult } from '../../src/transfer/job'
 import { initialReceiveState } from '../../src/transfer/state'
 import { createMemoryOPFSEnv, createMockDownloadWindow, MemoryReceiveStore } from './opfs-fixture'
@@ -59,6 +59,75 @@ function fixture(artifact: StartBackendTaskInput['artifact'], wrapIO?: (io: Nati
 const zip = { kind: 'zip-archive' as const, name: 'bundle.zip' }
 const single = { kind: 'original-file' as const, name: 'f', singleFileId: 'f' }
 
+describe('Single-file ZIP settlement', () => {
+  it.each([
+    { status: 'detached' },
+    { status: 'paused', pauseReason: 'user' },
+    { status: 'stopped' },
+    { status: 'partial', partialReason: 'stopped' },
+  ] as const)('preserves the sealed ZIP across a late $status without automatic handoff', async exit => {
+    const f = fixture({ ...zip, singleFileId: fileRequest.fileId })
+    const session = await f.open()
+    try {
+      const file = await session.transferOutput.openFile(fileRequest, new AbortController().signal)
+      await file.writeAt(0n, bytes)
+      await file.commit([byteRange(0n, 4n)])
+      if (exit.status !== 'detached') await session.settle({ ...completion, ...exit })
+    } finally {
+      await session.close()
+    }
+
+    const env = { store: f.store, windowPort: f.windowPort, opfsEnv: f.env, locks: f.env.locks }
+    const [retained] = await loadRetainedTasks(env)
+    expect(retained?.lifecycle).toMatchObject({
+      kind: 'ready-to-save', fileName: zip.name, size: BigInt(f.part()!.bytes.length),
+    })
+    expect(retained?.actions).toEqual(['save', 'discard'])
+    expect(f.downloads).toHaveLength(0)
+    await executeRetainedTaskAction(env, taskId, 'save')
+    expect(f.downloads[0]?.fileName).toBe(zip.name)
+    const reader = new ZipReader(new BlobReader(f.downloads[0]!.blob), { checkSignature: true, useWebWorkers: false })
+    try {
+      const [entry] = await reader.getEntries()
+      expect(await (entry as FileEntry).getData(new Uint8ArrayWriter())).toEqual(bytes)
+    } finally {
+      await reader.close()
+    }
+  })
+
+  it('keeps the prior checkpoint resumable if the atomic ZIP commit fails', async () => {
+    const f = fixture({ ...zip, singleFileId: fileRequest.fileId })
+    const signal = new AbortController().signal
+    const session = await f.open()
+    const file = await session.transferOutput.openFile(fileRequest, signal)
+    await file.writeAt(0n, bytes.slice(0, 2))
+    await file.checkpoint([byteRange(0n, 2n)], 'disconnect')
+    await file.writeAt(2n, bytes.slice(2))
+    vi.spyOn(f.memory, 'putTaskAndFile').mockRejectedValueOnce(new DOMException('full', 'QuotaExceededError'))
+    await expect(file.commit([byteRange(0n, 4n)])).rejects.toThrow()
+    await session.close()
+
+    const env = { store: f.store, windowPort: f.windowPort, opfsEnv: f.env, locks: f.env.locks }
+    const [retained] = await loadRetainedTasks(env)
+    expect(retained?.lifecycle).toMatchObject({ kind: 'paused', completedFiles: 0n, retainedBytes: 2n })
+    expect(retained?.actions).toEqual(['continue', 'discard'])
+    expect(f.downloads).toHaveLength(0)
+
+    const resumed = await reopenOPFSSession({ ...f, task: (await f.store.getTask(taskId))! })
+    try {
+      const reopened = await resumed.transferOutput.openFile(fileRequest, signal)
+      expect(reopened.completedRanges).toEqual([byteRange(0n, 2n)])
+      await reopened.writeAt(2n, bytes.slice(2))
+      await reopened.commit([byteRange(0n, 4n)])
+      expect((await f.store.getTask(taskId))?.lifecycle.kind).toBe('ready-to-save')
+      await resumed.settle(completion)
+      expect(f.downloads).toHaveLength(1)
+    } finally {
+      await resumed.close()
+    }
+  })
+})
+
 describe('OPFS object ownership and recovery', () => {
   it('closes the worker before releasing a failed reservation and preserves the paused owner when reopen fails', async () => {
     const f = fixture(zip)
@@ -84,6 +153,26 @@ describe('OPFS object ownership and recovery', () => {
     const reopened = await reopenOPFSSession({ ...f, task: paused })
     expect(await reopened.transferOutput.checkCompleted!('f', new AbortController().signal)).toEqual({ size: 4n })
     await reopened.close()
+  })
+
+  it('retires earlier checkpoints when the share stops before a resumed job opens its first writer', async () => {
+    const f = fixture(single)
+    const session = await f.open()
+    const file = await session.transferOutput.openFile(fileRequest, new AbortController().signal)
+    await file.writeAt(0n, bytes.slice(0, 2))
+    await file.pause([byteRange(0n, 2n)])
+    const incomplete = { ...completion, completedFiles: 0n, completedBytes: 0n, discoveryComplete: false }
+    const paused = await session.settle({ ...incomplete, status: 'paused', pauseReason: 'user' })
+    await session.close()
+    expect(await f.store.listTaskFiles(taskId)).toHaveLength(1)
+    const resumed = await reopenOPFSSession({ ...f, task: paused })
+    const terminal = await resumed.settle({
+      ...incomplete, status: 'failed', interruptedOutput: { action: 'retire', reason: 'sender-stopped' },
+    })
+    await resumed.close()
+    expect(terminal.lifecycle).toMatchObject({ kind: 'failed', reason: 'share-stopped' })
+    expect(await f.store.listTaskFiles(taskId)).toEqual([])
+    expect(f.part()).toBeUndefined()
   })
 
   it('exports a committed single file even if later native flush and size calls would fail', async () => {
@@ -157,6 +246,8 @@ describe('OPFS object ownership and recovery', () => {
     const record = await session.settle({ ...completion, status, completedFiles: 0n, completedBytes: 0n })
     await session.close()
     expect(f.part()).toBeUndefined()
+    expect(f.traces.find(event => event.eventName === 'cleanup')?.payload)
+      .toMatchObject({ task_id: taskId, transition: 'completed', removed_files: 1 })
     vi.mocked(f.directory().removeEntry).mockRestore()
     await deleteOPFSTask(record, f.store, f.env)
     expect(await f.store.getTask(taskId)).toBeUndefined()
@@ -180,7 +271,7 @@ describe('OPFS object ownership and recovery', () => {
       controller.abort()
       return [...f.memory.files.values()]
     })
-    await expect(exportPartialOPFSZip(paused, f.store, f.env, f.windowPort, controller.signal))
+    await expect(exportPartialOPFSZip(paused.taskId, f, controller.signal))
       .rejects.toMatchObject({ name: 'AbortError' })
     expect(f.downloads).toHaveLength(0)
     await expect(deleteOPFSTask(paused, f.store, f.env, controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
@@ -222,7 +313,9 @@ describe('OPFS object ownership and recovery', () => {
     vi.spyOn(part, 'getFile').mockResolvedValueOnce(spyFile(snapshot))
     f.events.length = 0
 
-    const exported = await exportPartialOPFSZip(paused, f.store, f.env, f.windowPort)
+    const persist = vi.spyOn(f.memory, 'putTask')
+    const exported = await exportPartialOPFSZip(paused.taskId, f)
+    expect(persist).not.toHaveBeenCalled()
     expect(sliceArrayBufferCalls).toBe(1)
     expect(f.events).toEqual(['slice.arrayBuffer', 'lock.release'])
 
@@ -249,13 +342,14 @@ describe('OPFS object ownership and recovery', () => {
     await session2.close()
     const largeSource = spyFile(await f.part()!.getFile())
     const largeFiles = await f.store.listTaskFiles(taskId)
-    const zeroCopy = await buildPartialZipBlob(largeSource, largeFiles, { detachMaxBytes: 2n })
+    const zeroCopy = await preparePartialZipExport(largeSource, largeFiles, { detachMaxBytes: 2n })
     expect(sliceArrayBufferCalls).toBe(0)
-    expect(zeroCopy.size).toBe(exported.size)
+    expect(zeroCopy.backing).toBe('source-file')
+    expect(zeroCopy.blob.size).toBe(exported.size)
 
     const aborted = new AbortController()
     aborted.abort()
-    await expect(buildPartialZipBlob(largeSource, largeFiles, { signal: aborted.signal }))
+    await expect(preparePartialZipExport(largeSource, largeFiles, { signal: aborted.signal }))
       .rejects.toMatchObject({ name: 'AbortError' })
   })
 
@@ -715,7 +809,7 @@ describe('OPFS cross-tab reopen and export authority', () => {
       return record
     })
     f.events.length = 0
-    await expect(exportPartialOPFSZip(paused, f.store, f.env, f.windowPort, abortAfterLoad.signal))
+    await expect(exportPartialOPFSZip(paused.taskId, f, abortAfterLoad.signal))
       .rejects.toMatchObject({ name: 'AbortError' })
     expect(listSpy).not.toHaveBeenCalled()
     expect(f.downloads).toHaveLength(0)
@@ -729,7 +823,7 @@ describe('OPFS cross-tab reopen and export authority', () => {
       lifecycle: Object.freeze({ kind: 'downloading' as const, taskId: paused.taskId, generation: paused.lifecycle.generation + 1n }),
     })
     await f.store.putTask(crashedDownloading)
-    await exportPartialOPFSZip(paused, f.store, f.env, f.windowPort)
+    await exportPartialOPFSZip(paused.taskId, f)
     expect(f.downloads).toHaveLength(1)
     expect(f.downloads[0]?.fileName).toBe('renamed-partial.zip')
 
@@ -737,7 +831,7 @@ describe('OPFS cross-tab reopen and export authority', () => {
     f.memory.tasks.delete(taskId)
     expect(f.part()).toBeDefined()
     f.events.length = 0
-    await expect(exportPartialOPFSZip(paused, f.store, f.env, f.windowPort))
+    await expect(exportPartialOPFSZip(paused.taskId, f))
       .rejects.toMatchObject({ name: 'NotFoundError', message: 'This download record no longer exists' })
     expect(f.downloads).toHaveLength(1)
     expect(f.events).toEqual(['lock.release'])

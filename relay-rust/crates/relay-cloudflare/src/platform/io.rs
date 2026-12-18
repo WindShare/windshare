@@ -114,6 +114,10 @@ pub fn is_open(ws: &WebSocket) -> bool {
     ws.as_ref().ready_state() == SOCKET_OPEN
 }
 
+pub fn close_socket(ws: &WebSocket) -> worker::Result<()> {
+    ws.close(Some(CLOSE_NORMAL), Some("relay control ended"))
+}
+
 pub fn attachment(ws: &WebSocket) -> Result<Vec<u8>> {
     let value = ws
         .as_ref()
@@ -183,7 +187,7 @@ impl Host for CloudflareHost<'_> {
 
     fn close(&mut self, connection: ConnectionRef) -> Result<()> {
         if let Some(ws) = socket(self.state, connection) {
-            api(ws.close(Some(CLOSE_NORMAL), Some("relay control ended")))?;
+            api(close_socket(&ws))?;
         }
         Ok(())
     }

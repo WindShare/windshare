@@ -625,7 +625,7 @@ func (operation *receiverBlockOperation) acceptBlockFragment(
 	current records.BlockRecord,
 	received func(uint64),
 ) (records.BlockRecord, bool, error) {
-	result, err := operation.capacity.AcceptAuthenticated(message.Body())
+	result, err := operation.capacity.AcceptAuthenticated(message)
 	if err != nil {
 		return records.BlockRecord{}, false, err
 	}

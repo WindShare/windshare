@@ -322,7 +322,7 @@ func (lifecycle *SenderLifecycle) recordDialDelivery(
 	err error,
 ) serviceauthority.ShareAttribution {
 	// Delivery uncertainty survives later failures: a lost acknowledgement can
-	// leave a registration that must be resumed and permanently revoked on stop.
+	// leave a registration that must be resumed and revoked on stop.
 	// Explicit pre-registration refusals (AccessDenied, AccessUnavailable,
 	// Admission) prove the relay rejected the request before reserving share state.
 	_, notSent := errors.AsType[*relayv2.RegistrationNotSentError](err)

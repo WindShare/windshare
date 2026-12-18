@@ -105,7 +105,7 @@ pub enum AdmissionRequest {
 /// The share authority's decision for the exact admission request.
 ///
 /// Fresh registration and RESUME consume lifecycle admission. STOP authenticates
-/// independently so a sender can stop an absent route or unfinished publication.
+/// independently so only a verified sender learns that a route is absent.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Admission {
     /// Consume the share's reservation for this connection and deadline.

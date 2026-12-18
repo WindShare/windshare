@@ -39,7 +39,7 @@ fn join_error(fixture: &Fixture, relay: &mut Relay, slot: u64, at: UnixMillis) -
 }
 
 #[test]
-fn join_preserves_absent_and_permanently_stopped_outcomes() {
+fn join_preserves_absent_and_recently_stopped_outcomes() {
     let fixture = Fixture::new();
     let mut relay = fixture.relay();
     assert_eq!(
@@ -47,6 +47,23 @@ fn join_preserves_absent_and_permanently_stopped_outcomes() {
         ErrorFrame::NotFound
     );
     fixture.prepare_stop(&mut relay);
+    let absent = fixture.stop(&mut relay);
+    assert!(absent.outputs.iter().any(|output| matches!(
+        output,
+        Output::Send {
+            control: Control::Error(ErrorFrame::NotFound),
+            ..
+        }
+    )));
+    assert!(
+        !absent
+            .outputs
+            .iter()
+            .any(|output| matches!(output, Output::Work(_)))
+    );
+    let mut relay = fixture.relay();
+    fixture.prepare_stop(&mut relay);
+    fixture.register(&mut relay);
     let intent = work(&fixture.stop(&mut relay));
     assert_eq!(
         join_error(&fixture, &mut relay, 4, fixture.at),

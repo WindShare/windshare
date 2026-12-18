@@ -90,6 +90,7 @@ type RecoverySummary struct {
 	operationID       receivecontract.OperationID
 	intentDigest      transfer.ReceiveIntentDigest
 	shareInstance     catalog.ShareInstance
+	recoveryScope     receivecontract.RecoveryScope
 	destinationName   string
 	physicalName      string
 	entryKind         RecoveryEntryKind
@@ -111,6 +112,7 @@ type RecoverySummary struct {
 func (s RecoverySummary) Valid() bool                                       { return s.valid }
 func (s RecoverySummary) OperationID() receivecontract.OperationID          { return s.operationID }
 func (s RecoverySummary) ReceiveIntentDigest() transfer.ReceiveIntentDigest { return s.intentDigest }
+func (s RecoverySummary) RecoveryScope() receivecontract.RecoveryScope      { return s.recoveryScope }
 func (s RecoverySummary) ShareInstance() catalog.ShareInstance              { return s.shareInstance }
 func (s RecoverySummary) DestinationName() string                           { return s.destinationName }
 func (s RecoverySummary) PhysicalName() string                              { return s.physicalName }
@@ -308,7 +310,7 @@ func inspectUnavailableLease(dir *containerfs.Dir, id receivecontract.OperationI
 		summary.state = RecoveryOperationNeedsAttention
 		summary.attention = AttentionLease
 	}
-	populateSummaryIntent(&summary, header.Intent)
+	populateSummaryIntent(&summary, header)
 	return summary, nil
 }
 
@@ -344,7 +346,7 @@ func (r Recovery) inspectOperationDir(root *containerfs.Dir, opID receivecontrac
 			state:           RecoveryOperationCleanupPending,
 			attention:       meta.cleanupAttention(),
 		}
-		populateSummaryIntent(&summary, meta.Intent)
+		populateSummaryIntent(&summary, meta.taskHeader)
 		if meta.CleanupOnly {
 			// Desktop deduplication must not attach a new request to a released selection.
 			summary.selection = nil
@@ -364,7 +366,7 @@ func (r Recovery) inspectOperationDir(root *containerfs.Dir, opID receivecontrac
 		stateGeneration: meta.StateGen,
 		state:           RecoveryOperationIncomplete,
 	}
-	populateSummaryIntent(&summary, meta.Intent)
+	populateSummaryIntent(&summary, meta.taskHeader)
 	hasResumable := summary.projectJournal(state, reviewLocations{root: root, opDir: opDir, diagnostics: r.Diagnostics})
 
 	// Inventory is read-only. Recheck only previously blocked destinations so
@@ -387,7 +389,9 @@ func (r Recovery) inspectOperationDir(root *containerfs.Dir, opID receivecontrac
 	return summary, nil
 }
 
-func populateSummaryIntent(summary *RecoverySummary, intent transfer.ReceiveIntent) {
+func populateSummaryIntent(summary *RecoverySummary, header taskHeader) {
+	intent := header.Intent
+	summary.recoveryScope = header.RecoveryScope
 	if intent.IsZero() {
 		return
 	}

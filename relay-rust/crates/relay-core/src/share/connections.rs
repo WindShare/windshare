@@ -15,6 +15,17 @@ use crate::{
 use alloc::vec::Vec;
 
 impl<O: Observer> ShareRelay<O> {
+    pub(super) fn is_termination_request(&self, input: &super::Input<'_>) -> bool {
+        match input {
+            super::Input::Terminate { .. } => true,
+            super::Input::Control { connection, .. } => self
+                .generations
+                .connection(connection)
+                .is_some_and(Connection::awaiting_stop_proof),
+            _ => false,
+        }
+    }
+
     pub(super) fn connect(
         &mut self,
         connection: ConnectionRef,

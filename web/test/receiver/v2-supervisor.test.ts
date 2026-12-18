@@ -24,8 +24,9 @@ import {
   BrowserSessionFactory,
   type AttachedRelay,
   type ProtocolGenerationCore,
-  StaleShareInstanceError,
 } from '../../src/receiver/session-factory'
+import { RelayRecovery } from '../../src/receiver/relay-selection/recovery'
+import { StaleShareInstanceError } from '../../src/receiver/recovery-failure'
 import { ReceiverReconnectSupervisor } from '../../src/receiver/supervisor'
 import { systemReconnectClock } from '../../src/receiver/recovery-clock'
 import type { ReceiverSessionRuntime } from '../../src/session/runtime'
@@ -836,10 +837,12 @@ it.each(['all-stopped', 'descriptor-conflict'])('ends fresh recovery for %s auth
   const stopped = new RelayReceiverError('stopped', { relayError: {
     code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0,
   } })
-  factory.connectFreshImpl = async () => { throw new AggregateError([
-    reason === 'all-stopped' ? stopped : new StaleShareInstanceError('descriptor conflict'),
-    reason === 'all-stopped' ? stopped : new Error('outage'),
-  ]) }
+  const recovery = new RelayRecovery(['first', 'second'])
+  factory.connectFreshImpl = signal => recovery.race(signal, async base => {
+    if (reason === 'all-stopped') throw stopped
+    if (base === 'first') throw new StaleShareInstanceError('descriptor conflict')
+    throw new Error('outage')
+  }, async () => undefined)
   const supervisor = new ReceiverReconnectSupervisor({
     descriptor: descriptor(), initial: core(session, new TrackedRelay(1)), sessionFactory: factory,
     policy: 'relay-only', clock: { now: () => 0, sleep: async () => undefined },

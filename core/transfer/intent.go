@@ -67,6 +67,35 @@ func TransferJobIDFromBytes(raw []byte) (TransferJobID, error) {
 func (id TransferJobID) Bytes() []byte { return append([]byte(nil), id[:]...) }
 func (id TransferJobID) IsZero() bool  { return id == TransferJobID{} }
 
+// Checkpoint identifies saved progress independently of the file selection
+// or admission policy of a subsequent download.
+type Checkpoint struct {
+	Operation receivecontract.OperationID
+	Instance  catalog.ShareInstance
+	Scope     receivecontract.RecoveryScope
+}
+
+// RecoveryMatch is evaluated on the immutable header and again under task ownership.
+type RecoveryMatch func(Checkpoint) bool
+
+type CheckpointDisposition uint8
+
+const (
+	CheckpointRemoved CheckpointDisposition = iota + 1
+	CheckpointBusy
+	CheckpointUnverified
+	CheckpointCleanupPending
+	CheckpointFailed
+)
+
+// A handle can fail to close after removal. Keep physical outcome independent
+// of that failure so callers never advise retrying an already removed task.
+type CheckpointDiscard struct {
+	Checkpoint
+	Disposition CheckpointDisposition
+	Err         error
+}
+
 // ReceiveIntent binds selection, artifact semantics, and one validated
 // materialization plan. Private fields prevent callers from assembling an
 // artifact/binding combination that bypasses the receivecontract constructors.

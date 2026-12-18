@@ -13,9 +13,8 @@ import (
 )
 
 const (
-	FragmentCodecVersion        = 1
 	FragmentHeaderBytes         = 44
-	MaxFragmentPayloadBytes     = 65_448
+	MaxFragmentPayloadBytes     = protocolsession.MaxEnvelopePlaintextBytes - FragmentHeaderBytes
 	MaxFragmentCount            = 128
 	MaxOperationReassemblyBytes = uint64(records.MaxBlockRecordObjectBytes)
 	FragmentInactivityTimeout   = 15 * time.Second
@@ -56,20 +55,19 @@ func fragmentRecord[T ~[]byte | ~string](operationID protocolsession.OperationID
 	for index := range count {
 		start := index * MaxFragmentPayloadBytes
 		end := min(start+MaxFragmentPayloadBytes, len(object))
-		plaintext := make([]byte, FragmentHeaderBytes+end-start)
-		plaintext[0] = FragmentCodecVersion
-		plaintext[1] = byte(protocolsession.MessageBlockFragment)
+		var header [FragmentHeaderBytes]byte
+		header[0] = protocolsession.FragmentCodecVersion
+		header[1] = byte(protocolsession.MessageBlockFragment)
 		if index == count-1 {
-			plaintext[2] = 1
+			header[2] = 1
 		}
-		operationID.PutBigEndian(plaintext[4:12])
-		copy(plaintext[12:28], recordID.Bytes())
-		binary.BigEndian.PutUint32(plaintext[28:32], uint32(index))
-		binary.BigEndian.PutUint32(plaintext[32:36], uint32(count))
-		binary.BigEndian.PutUint32(plaintext[36:40], uint32(len(object)))
-		binary.BigEndian.PutUint32(plaintext[40:44], uint32(end-start))
-		copy(plaintext[FragmentHeaderBytes:], object[start:end])
-		message, err := protocolsession.DecodeMessage(plaintext)
+		operationID.PutBigEndian(header[4:12])
+		copy(header[12:28], recordID.Bytes())
+		binary.BigEndian.PutUint32(header[28:32], uint32(index))
+		binary.BigEndian.PutUint32(header[32:36], uint32(count))
+		binary.BigEndian.PutUint32(header[36:40], uint32(len(object)))
+		binary.BigEndian.PutUint32(header[40:44], uint32(end-start))
+		message, err := protocolsession.NewFragmentMessage(header[:], object[start:end])
 		if err != nil {
 			return nil, fmt.Errorf("build block fragment %d: %w", index, err)
 		}
@@ -82,46 +80,55 @@ func fragmentRecord[T ~[]byte | ~string](operationID protocolsession.OperationID
 // OperationEnvelope opener. Its strict validation completes before any caller
 // can use TotalLength to reserve or allocate reassembly storage.
 func DecodeAuthenticatedFragment(plaintext []byte) (Fragment, error) {
-	if len(plaintext) < FragmentHeaderBytes || len(plaintext) > protocolsession.MaxEnvelopePlaintextBytes {
-		return Fragment{}, ErrFragmentMalformed
+	fragment, _, err := decodeAuthenticatedFragmentHeader(plaintext, len(plaintext))
+	if err != nil {
+		return Fragment{}, err
 	}
-	if plaintext[0] != FragmentCodecVersion || plaintext[1] != byte(protocolsession.MessageBlockFragment) || plaintext[2]&^byte(1) != 0 || plaintext[3] != 0 {
-		return Fragment{}, ErrFragmentMalformed
+	fragment.Payload = slices.Clone(plaintext[FragmentHeaderBytes:])
+	return fragment, nil
+}
+
+func decodeAuthenticatedFragmentHeader(header []byte, totalPlaintextLen int) (Fragment, uint32, error) {
+	if len(header) < FragmentHeaderBytes || totalPlaintextLen < FragmentHeaderBytes || totalPlaintextLen > protocolsession.MaxEnvelopePlaintextBytes {
+		return Fragment{}, 0, ErrFragmentMalformed
 	}
-	operationID, err := protocolsession.OperationIDFromBigEndian(plaintext[4:12])
+	if header[0] != protocolsession.FragmentCodecVersion || header[1] != byte(protocolsession.MessageBlockFragment) || header[2]&^byte(1) != 0 || header[3] != 0 {
+		return Fragment{}, 0, ErrFragmentMalformed
+	}
+	operationID, err := protocolsession.OperationIDFromBigEndian(header[4:12])
 	if err != nil || operationID.IsZero() {
-		return Fragment{}, ErrFragmentMalformed
+		return Fragment{}, 0, ErrFragmentMalformed
 	}
-	recordID, err := records.RecordIDFromBytes(plaintext[12:28])
+	recordID, err := records.RecordIDFromBytes(header[12:28])
 	if err != nil || recordID.IsZero() {
-		return Fragment{}, ErrFragmentMalformed
+		return Fragment{}, 0, ErrFragmentMalformed
 	}
-	index := binary.BigEndian.Uint32(plaintext[28:32])
-	count := binary.BigEndian.Uint32(plaintext[32:36])
-	total := binary.BigEndian.Uint32(plaintext[36:40])
-	payloadLength := binary.BigEndian.Uint32(plaintext[40:44])
+	index := binary.BigEndian.Uint32(header[28:32])
+	count := binary.BigEndian.Uint32(header[32:36])
+	total := binary.BigEndian.Uint32(header[36:40])
+	payloadLength := binary.BigEndian.Uint32(header[40:44])
 	if count == 0 || count > MaxFragmentCount || index >= count || total == 0 || total > records.MaxBlockRecordObjectBytes {
-		return Fragment{}, ErrFragmentMalformed
+		return Fragment{}, 0, ErrFragmentMalformed
 	}
 	expectedCount := (uint64(total) + MaxFragmentPayloadBytes - 1) / MaxFragmentPayloadBytes
-	if uint64(count) != expectedCount || uint64(payloadLength) != uint64(len(plaintext)-FragmentHeaderBytes) {
-		return Fragment{}, ErrFragmentMalformed
+	if uint64(count) != expectedCount || uint64(payloadLength) != uint64(totalPlaintextLen-FragmentHeaderBytes) {
+		return Fragment{}, 0, ErrFragmentMalformed
 	}
-	last := plaintext[2]&1 != 0
+	last := header[2]&1 != 0
 	if last != (index == count-1) {
-		return Fragment{}, ErrFragmentMalformed
+		return Fragment{}, 0, ErrFragmentMalformed
 	}
 	expectedPayload := uint32(MaxFragmentPayloadBytes)
 	if last {
 		expectedPayload = total - uint32(uint64(count-1)*MaxFragmentPayloadBytes)
 	}
 	if payloadLength != expectedPayload {
-		return Fragment{}, ErrFragmentMalformed
+		return Fragment{}, 0, ErrFragmentMalformed
 	}
 	return Fragment{
 		OperationID: operationID, RecordID: recordID, Index: index, Count: count,
-		TotalLength: total, Last: last, Payload: slices.Clone(plaintext[FragmentHeaderBytes:]),
-	}, nil
+		TotalLength: total, Last: last,
+	}, payloadLength, nil
 }
 
 func recordDigestMatches(id records.RecordID, object []byte) bool {

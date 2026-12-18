@@ -148,7 +148,7 @@ func TestRawURLDownloadBackfillsShareInstanceForDedupStopAndReattach(t *testing.
 
 	session.mu.Lock()
 	session.state.State = engine.ReceiveSessionStopped
-	session.state.ShareStopped = true
+	session.state.Stop = engine.ReceiveStopEvidence{Source: engine.ReceiveShareStopSender, Instance: shareInst}
 	session.signalLocked()
 	session.mu.Unlock()
 

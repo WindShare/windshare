@@ -70,6 +70,27 @@ func receiveViewOrderTier(view ReceiveView) int {
 	return 1
 }
 
+func (a *Application) resolveTransferContinuationLocked(tr *receiveTransferRecord, shareStopped, sourceChanged bool) ReceiveContinuation {
+	if shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
+		return ReceiveContinuationShareStopped
+	}
+	if sourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
+		return ReceiveContinuationSourceChanged
+	}
+	return ReceiveContinuationReady
+}
+
+// stoppedPausedTransferState converts a paused transfer whose share link can
+// no longer continue into its terminal presentation state so dead records never
+// claim to be resumable. Clean pauses with already-published files surface as
+// Partial; zero-delivery or fault/inspection-bearing records surface as Failed.
+func stoppedPausedTransferState(publishedFiles uint64, hasLocalFault bool) ReceiveTransferState {
+	if publishedFiles > 0 && !hasLocalFault {
+		return ReceiveTransferPartial
+	}
+	return ReceiveTransferFailed
+}
+
 func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	continuation := tr.continuation.normalized()
 	attention := tr.attention
@@ -149,7 +170,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		hasAttention := attention != ""
 		unownedInspection := tr.needsInspection && !tr.retention.HasRetainedOutput()
 		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !tr.needsInspection && !hasAttention && !tr.discarding()
-		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !unownedInspection && !tr.discarding()
+		view.CanRedownload = continuation == ReceiveContinuationReady && !hasAttention && !unownedInspection && !tr.discarding()
 		view.CanDiscard = tr.retention.HasRetainedOutput() && !tr.receiveOpID.IsZero() && !tr.discarding()
 		view.CanDismiss = !tr.discarding() && !tr.retention.HasRetainedOutput()
 	}
@@ -345,6 +366,7 @@ func retainedRecordFromOperation(root string, op recovery.Operation) *retainedRe
 	}
 	if meta := op.Retained.Clone(); meta != nil {
 		rec.shareInstance = meta.ShareInstance
+		rec.originalScope = meta.RecoveryScope
 		rec.destinationName = meta.DestinationName
 		rec.physicalName = meta.PhysicalName
 		rec.entryKind = meta.EntryKind
@@ -366,6 +388,7 @@ func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransfer
 	tr := &receiveTransferRecord{
 		id:              ret.id,
 		shareInstance:   ret.shareInstance,
+		originalScope:   ret.originalScope,
 		selection:       selectionCopy,
 		selectionRules:  selectionRules,
 		displayName:     ret.destinationName,

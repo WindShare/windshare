@@ -57,7 +57,7 @@ export function decodeRelayErrorIfPresent(encoded: Uint8Array): RelayErrorFrame 
 }
 
 export function relayErrorMessage(error: RelayErrorFrame): string {
-  if (error.code === RELAY_ERROR.stopped) return 'This share was stopped permanently.'
+  if (error.code === RELAY_ERROR.stopped) return 'This relay reported that the share stopped.'
   // Code 9 covers both initial publication and a detached sender in grace.
   if (error.code === RELAY_ERROR.starting) return 'This share is not ready yet.'
   if (error.code === RELAY_ERROR.notFound) return 'This share is not currently available.'

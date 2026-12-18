@@ -98,7 +98,7 @@ export interface SelectionDraft {
 }
 
 export type ShareJoinFailure = Readonly<{
-  kind: 'open' | 'invalidLink' | 'secureContext' | 'relayAccessDenied' | 'browserCatalogLimit'
+  kind: 'open' | 'shareEnded' | 'invalidLink' | 'secureContext' | 'relayAccessDenied' | 'browserCatalogLimit'
   detail: string
 }>
 
@@ -114,6 +114,7 @@ export type ReceiverFailure =
   | ShareSwitchFailure
   | Readonly<{ kind: 'blocked'; reason: ReceiveBlockReason }>
   | Readonly<{ kind: 'save-unavailable'; reason: SaveUnavailableReason }>
+  | Readonly<{ kind: 'save-alternative'; choice: import('../output/model').ArtifactChoice; retry: () => void }>
   | Readonly<{ kind: 'source-changed'; scope: SourceChangeScope }>
   | Readonly<{ kind: 'replacement-not-found'; path: string }>
   | Readonly<{ kind: 'restore-target-missing'; directoryLabel: string }>
@@ -125,7 +126,7 @@ export type ReceiverFailure =
  */
 export function suppressesPreviewOriginalDownload(failure: ReceiverFailure): boolean {
   return typeof failure !== 'string' &&
-    (failure.kind === 'relayAccessDenied' || failure.kind === 'source-changed')
+    (failure.kind === 'shareEnded' || failure.kind === 'relayAccessDenied' || failure.kind === 'source-changed')
 }
 
 export interface LocalChoiceAdmission {

@@ -34,6 +34,7 @@ var (
 )
 
 type getOutputPreparation struct {
+	scope        receivecontract.RecoveryScope
 	admission    OutputAdmission
 	operationID  receivecontract.OperationID
 	operation    *getOutputOperation
@@ -57,9 +58,14 @@ func (a *runner) prepareGetOutput(
 	if factory == nil {
 		return getOutputPreparation{}, observation.fail(stepInvalidRequest, ErrMissingOutputFactory)
 	}
+	capability := request.link
+	if request.session != nil {
+		capability = request.session.request.Capability
+	}
+	scope := receivecontract.NewRecoveryScope(capability)
 	authority, err := factory.NewOutputAuthority(getOutputAuthorityConfig{
-
-		Diagnostics: observation.control.Diagnostics,
+		RecoveryScope: scope,
+		Diagnostics:   observation.control.Diagnostics,
 	})
 	if err != nil {
 		if authority != nil {
@@ -75,7 +81,8 @@ func (a *runner) prepareGetOutput(
 		return getOutputPreparation{}, observation.failDestination(stepLocalFailure, outputRoot, err)
 	}
 	return getOutputPreparation{
-		authority: authority, displayRoot: outputRoot, operation: new(getOutputOperation), admission: request.admission, operationID: request.operationID,
+		scope: scope, authority: authority, displayRoot: outputRoot,
+		operation: new(getOutputOperation), admission: request.admission, operationID: request.operationID,
 		contentReady: make(chan struct{}), paths: newReceiverContentPaths(observation),
 	}, stepReady
 }
@@ -86,33 +93,34 @@ type getReceiverRecovery struct {
 	observation getObservation
 }
 
-func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest, hasRetainedOperation bool, observation getObservation) (*getReceiverSession, stepOutcome) {
-	return a.connectGetReceiverWithProgress(ctx, request, hasRetainedOperation, observation, nil)
-}
-
-func (a *runner) connectGetReceiverWithProgress(
-	ctx context.Context,
+func (a *runner) prepareReceiverRecovery(
 	request preparedRequest,
-	hasRetainedOperation bool,
 	observation getObservation,
 	catalogProgress receiversession.CatalogScanProgressObserver,
-) (*getReceiverSession, stepOutcome) {
+) (*getReceiverRecovery, stepOutcome) {
 	options := a.receiverRecoveryOptions
 	options.WaitTimeout = request.waitTimeout
 	options.Observe = observation.receiverRecovery
+	options.Diagnostics = observation.control.Diagnostics
 	owner, err := relayset.NewReceiverRecovery(options)
 	if err != nil {
 		return nil, observation.fail(stepLocalFailure, err)
 	}
-	recovery := &getReceiverRecovery{
+	// Keep the capability's original candidate scope independent of the
+	// directory snapshot available when this join was admitted.
+	capability := request.link
+	if a.resolvedRelays != nil {
+		capability.Relays = a.resolvedRelays
+	}
+	return &getReceiverRecovery{
 		owner:       owner,
 		observation: observation,
 		config: relayset.ReceiverConfig{
-			ResolveEndpoints: a.resolveEndpoints,
-			Dial:             a.receiverDial,
+			Discovery: a.discovery,
+			Dial:      a.receiverDial,
 			Receiver: liveshare.ReceiverConfig{
 				Capacity:                          a.receiveCapacity,
-				Capability:                        request.link,
+				Capability:                        capability,
 				ContentRoutePolicy:                receiverRoutePolicy(request.connectivity),
 				CatalogProgress:                   catalogProgress,
 				CatalogDiagnostics:                observation.control.Diagnostics,
@@ -128,10 +136,13 @@ func (a *runner) connectGetReceiverWithProgress(
 				observation.relayConnected(connection.Endpoint())
 			},
 		},
-	}
-	connect := owner.Join
+	}, stepReady
+}
+
+func (recovery *getReceiverRecovery) join(ctx context.Context, hasRetainedOperation bool) (*getReceiverSession, stepOutcome) {
+	connect := recovery.owner.Join
 	if hasRetainedOperation {
-		connect = owner.Rejoin
+		connect = recovery.owner.Rejoin
 	}
 	session, err := recovery.open(ctx, connect)
 	if err != nil {
@@ -140,9 +151,9 @@ func (a *runner) connectGetReceiverWithProgress(
 			// AEAD authentication. Settle both class and code here so usage exit
 			// code and failure vocabulary always stay aligned, while Rejoin keeps
 			// retries of already-opened operations on the retryable network path.
-			return nil, observation.failCode(stepInvalidRequest, FailureCapabilityInvalid, err)
+			return nil, recovery.observation.failCode(stepInvalidRequest, FailureCapabilityInvalid, err)
 		}
-		return nil, observation.fail(stepNetworkFailure, err)
+		return nil, recovery.observation.fail(stepNetworkFailure, err)
 	}
 	return session, stepReady
 }

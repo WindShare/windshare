@@ -292,6 +292,15 @@ func failureRecoveryAdvice(code engine.FailureCode) string {
 	}
 }
 
+// RelayCooldownMessage uses the remaining wait across all candidates. A raw
+// relay error may carry the original delay from just one of several routes.
+func RelayCooldownMessage(remaining time.Duration) string {
+	if advice := formatHumanRetryAfter(remaining); advice != "" {
+		return "All relays are cooling down. " + advice
+	}
+	return ""
+}
+
 func formatHumanRetryAfter(retryAfter time.Duration) string {
 	if retryAfter < minHumanRetryAfter {
 		return ""

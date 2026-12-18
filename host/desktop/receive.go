@@ -457,41 +457,6 @@ func (a *Application) releaseReceiveSessionIfUnusedLocked(rec *receiveSessionRec
 	delete(a.receiveSessions, rec.id)
 }
 
-func (a *Application) observeReceiveSession(rec *receiveSessionRecord, handle receiveSessionHandle) {
-	defer a.readers.Done()
-	events := handle.Observations()
-	changed := handle.Changes()
-	snap := handle.Snapshot()
-	a.mu.Lock()
-	a.applyReceiveSessionSnapshotLocked(rec, snap)
-	a.snapshotLocked()
-	a.mu.Unlock()
-
-	for snap.Result == nil || events != nil {
-		if snap.Result != nil {
-			changed = nil
-		}
-		select {
-		case <-changed:
-			changed = handle.Changes()
-			snap = handle.Snapshot()
-			a.mu.Lock()
-			a.applyReceiveSessionSnapshotLocked(rec, snap)
-			a.snapshotLocked()
-			a.mu.Unlock()
-		case record, ok := <-events:
-			if !ok {
-				events = nil
-			} else {
-				a.logObservation(rec.id, record)
-			}
-		}
-	}
-	if a.deps.addDropped != nil && snap.Result != nil {
-		a.deps.addDropped(snap.Result.Observations.CapacityDropped)
-	}
-}
-
 func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecord, snap engine.ReceiveSessionSnapshot) {
 	if rec.closed {
 		return
@@ -526,25 +491,11 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 	case engine.ReceiveSessionConnecting:
 		rec.state = ReceiveSessionConnecting
 	case engine.ReceiveSessionConnected:
-		rec.state = ReceiveSessionConnected
-		rec.err = nil
-		if rec.stageActive && !rec.rootBrowseStarted && !rec.syntheticRoot.IsZero() {
-			rec.rootBrowseStarted = true
-			rootTarget := browseTarget{
-				directoryID: rec.syntheticRoot,
-				pageIndex:   0,
-				breadcrumbs: []ReceiveBreadcrumb{{
-					DirectoryID: encodeIdentity(rec.syntheticRoot[:]),
-					Name:        "",
-				}},
-			}
-			a.startBrowseLocked(rec, rootTarget, false)
-			a.scheduleRetainedRefreshLocked()
-		}
+		a.markReceiveSessionConnectedLocked(rec)
 	case engine.ReceiveSessionReconnecting:
 		rec.state = ReceiveSessionReconnecting
 	case engine.ReceiveSessionStopped:
-		a.markReceiveSessionStoppedLocked(rec, snap.Error)
+		a.markReceiveSessionStoppedLocked(rec, snap.Stop, snap.Error)
 	case engine.ReceiveSessionFailed:
 		rec.state = ReceiveSessionFailed
 		rec.activeBrowse = nil
@@ -562,8 +513,8 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 		}
 	case engine.ReceiveSessionClosed:
 		rec.activeBrowse = nil
-		if snap.ShareStopped {
-			a.markReceiveSessionStoppedLocked(rec, nil)
+		if snap.Stop.Source != engine.ReceiveShareStopUnconfirmed {
+			a.markReceiveSessionStoppedLocked(rec, snap.Stop, nil)
 		} else if snap.Error != nil && !isCancellationError(snap.Error) {
 			rec.state = ReceiveSessionFailed
 			rec.err = engineFailure("receive_session_failed", snap.Error)
@@ -571,19 +522,77 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 	}
 }
 
-func (a *Application) markReceiveSessionStoppedLocked(rec *receiveSessionRecord, stopErr error) {
-	rec.state = ReceiveSessionStopped
-	rec.activeBrowse = nil
-	rec.pageError = nil
-	rec.failedBrowse = nil
-	if rec.browseCancel != nil {
-		rec.browseCancel()
-		rec.browseCancel = nil
+func (a *Application) isShareInstanceStoppedLocked(instance catalog.ShareInstance) bool {
+	if instance.IsZero() {
+		return false
 	}
-	if stopErr != nil {
-		rec.err = engineFailure("share_stopped", stopErr)
+	_, stopped := a.senderStops[instance]
+	return stopped
+}
+
+// A relay verdict ends only the observed link. Keep it just long enough to
+// evaluate writers settling now and the next inventory of this destination.
+// Separate attempts never contribute candidates to one another.
+func (a *Application) applyReceiveStopLocked(stop engine.ReceiveStopEvidence, origin *receiveTransferRecord) {
+	if stop.Source == engine.ReceiveShareStopUnconfirmed || (stop.Instance.IsZero() && stop.Scope.IsZero()) {
+		return
 	}
-	a.markShareInstanceStoppedLocked(rec.shareInstance)
+	if stop.Source == engine.ReceiveShareStopSender && !stop.Instance.IsZero() {
+		a.senderStops[stop.Instance] = stop
+	} else if a.discoveryRoot != "" && a.deps.listRetainedReceives != nil {
+		a.pendingRetainedStops = append(a.pendingRetainedStops, stop)
+	}
+	a.logReceiveStop(stop)
+	for _, tr := range a.receives {
+		if tr == origin || tr.hasFinalizedDelivery() {
+			continue
+		}
+		if tr.running() {
+			same := !stop.Instance.IsZero() && stop.Instance == tr.shareInstance
+			if stop.Instance.IsZero() || tr.shareInstance.IsZero() {
+				same = stop.Scope.SameShare(tr.originalScope) || stop.Scope.SameShare(receivecontract.NewRecoveryScope(tr.capability))
+			}
+			if same {
+				tr.pendingStops = append(tr.pendingStops, stop)
+			}
+			continue
+		}
+		a.applyCheckpointStopLocked(tr, stop)
+	}
+	for _, ret := range a.retainedOps {
+		a.retireStoppedRetainedLocked(ret, stop)
+	}
+}
+
+func (a *Application) applyCheckpointStopLocked(tr *receiveTransferRecord, stop engine.ReceiveStopEvidence) {
+	if tr.hasFinalizedDelivery() {
+		return
+	}
+	assessment := stop.Assess(tr.shareInstance, tr.originalScope)
+	if !assessment.Covered() {
+		if tr.retention == engine.ReceiveRetentionCheckpoints && stop.Related(tr.shareInstance, tr.originalScope) {
+			a.logCheckpointDecision(tr.checkpointRef(), assessment, "retain", assessment.Reason())
+		}
+		// A pause can retain the original A+B checkpoint while its current A-only link ends.
+		if tr.retention == engine.ReceiveRetentionCheckpoints && tr.canRetry && !tr.needsInspection && stop.Source == engine.ReceiveShareStopRelays &&
+			stop.Covers(tr.shareInstance, receivecontract.NewRecoveryScope(tr.capability)) {
+			a.requireReopenedLinkLocked(tr)
+		}
+		return
+	}
+	tr.restartOnSettle = nil
+	tr.disableContinuation(ReceiveContinuationShareStopped)
+	if tr.state == ReceiveTransferPaused {
+		tr.state = stoppedPausedTransferState(tr.publishedFiles, tr.hasLocalFault())
+	}
+	a.retireStoppedTransferCheckpointLocked(tr, assessment)
+}
+
+func (a *Application) settlePendingStopsLocked(tr *receiveTransferRecord) {
+	for _, stop := range tr.pendingStops {
+		a.applyCheckpointStopLocked(tr, stop)
+	}
+	tr.pendingStops = nil
 }
 
 func (a *Application) receiveDiagnosticsSink() diagnostics.Sink {

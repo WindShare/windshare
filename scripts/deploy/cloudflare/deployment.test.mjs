@@ -51,6 +51,21 @@ test('password rotation preserves deployment identity and both storage namespace
   assert.equal(after.namespaceId, before.namespaceId);
   assert.equal(after.accessNamespaceId, before.accessNamespaceId);
 });
+for (const [name, change] of [
+  ['pre-epoch deployment', state => { state.format = 'windshare-cloudflare-deployment-v2'; delete state.storageFormat; }],
+  ['missing storage format', state => { delete state.storageFormat; }],
+  ['incompatible storage format', state => { state.storageFormat = 'unknown'; }],
+]) {
+  test(name + ' refuses an in-place upgrade before either Worker is uploaded', async () => {
+    const h = harness();
+    const { state } = await deployRelay(h.options);
+    change(state);
+    h.remote = settingsFor(state);
+    h.consoleRemote = settingsFor(state, true);
+    h.options.deploy = h.options.deployConsole = async () => assert.fail('incompatible storage must remain untouched');
+    await assert.rejects(deployRelay(h.options), { reason: 'incompatible_relay_storage' });
+  });
+}
 for (const stage of ['deploy', 'deployConsole']) {
   test('lost response after ' + stage + ' recovers the same authority on rerun', async () => {
     const h = harness(), publish = h.options[stage];

@@ -266,6 +266,11 @@ func waitSnapshotCondition(t *testing.T, app *Application, pred func(Snapshot) b
 	return Snapshot{}
 }
 
+// These fixtures simulate an authenticated sender terminating an admitted share.
+func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInstance) {
+	a.applyReceiveStopLocked(engine.ReceiveStopEvidence{Source: engine.ReceiveShareStopSender, Instance: instance}, nil)
+}
+
 func testReceiveLinks(t *testing.T) (fullURL, baseURL, separateKey string) {
 	t.Helper()
 	pub := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public().(ed25519.PublicKey)

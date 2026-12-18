@@ -36,16 +36,16 @@ func flowDescriptor(t *testing.T, size uint64) content.FileRevisionDescriptor {
 	return descriptor
 }
 
-func flowMessagePlaintext(t *testing.T, message protocolsession.Message) []byte {
+func decodeFlowMessage(t *testing.T, plaintext []byte) protocolsession.Message {
 	t.Helper()
-	plaintext, err := protocolsession.EncodeMessage(message)
+	message, err := protocolsession.DecodeMessage(plaintext)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return plaintext
+	return message
 }
 
-func reassemblyHierarchy(t *testing.T, limits ReassemblyLimits) (ReassemblyHierarchy, []*ReassemblyAccount) {
+func reassemblyHierarchy(t testing.TB, limits ReassemblyLimits) (ReassemblyHierarchy, []*ReassemblyAccount) {
 	t.Helper()
 	accounts := make([]*ReassemblyAccount, 3)
 	for index, name := range []string{"process", "share", "session"} {
@@ -75,11 +75,11 @@ func TestAssemblerEnforcesFrozenOperationBudgetIndependentlyOfSessionBudget(t *t
 		t.Fatal(err)
 	}
 	defer assembler.Close()
-	result, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, first[0]))
+	result, err := assembler.AcceptAuthenticated(first[0])
 	if err != nil || result.Status != FragmentAccepted {
 		t.Fatalf("first record admission status=%d err=%v", result.Status, err)
 	}
-	if _, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, second[0])); !errors.Is(err, ErrReassemblyBudget) {
+	if _, err := assembler.AcceptAuthenticated(second[0]); !errors.Is(err, ErrReassemblyBudget) {
 		t.Fatalf("operation budget error=%v", err)
 	}
 	if assembler.ActiveRecords() != 0 {
@@ -95,7 +95,7 @@ func TestAssemblerEnforcesFrozenOperationBudgetIndependentlyOfSessionBudget(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err = assembler.AcceptAuthenticated(flowMessagePlaintext(t, third[0]))
+	result, err = assembler.AcceptAuthenticated(third[0])
 	if err != nil || result.Status != FragmentAccepted {
 		t.Fatalf("independent operation lost session budget: status=%d err=%v", result.Status, err)
 	}
@@ -122,7 +122,7 @@ func TestFragmentRoundTripOutOfOrderDuplicateAndLate(t *testing.T) {
 	statuses := []AssemblyStatus{FragmentAccepted, FragmentAccepted, FragmentDuplicate, RecordComplete}
 	receipts := []uint64{17, MaxFragmentPayloadBytes, 0, MaxFragmentPayloadBytes}
 	for index, fragmentIndex := range order {
-		result, acceptErr := assembler.AcceptAuthenticated(flowMessagePlaintext(t, messages[fragmentIndex]))
+		result, acceptErr := assembler.AcceptAuthenticated(messages[fragmentIndex])
 		if result.ReceivedBytes != receipts[index] {
 			t.Fatalf("unique receipt %d: got %d want %d", index, result.ReceivedBytes, receipts[index])
 		}
@@ -133,7 +133,7 @@ func TestFragmentRoundTripOutOfOrderDuplicateAndLate(t *testing.T) {
 			t.Fatal("reassembled object changed")
 		}
 	}
-	replay, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, messages[1]))
+	replay, err := assembler.AcceptAuthenticated(messages[1])
 	if err != nil || replay.Status != FragmentDuplicate || replay.ReceivedBytes != 0 {
 		t.Fatalf("in-operation completed replay status=%d err=%v", replay.Status, err)
 	}
@@ -147,7 +147,7 @@ func TestFragmentRoundTripOutOfOrderDuplicateAndLate(t *testing.T) {
 	}
 	assembler.Close()
 	assembler.Close()
-	if _, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, messages[0])); !errors.Is(err, ErrAssemblerClosed) {
+	if _, err := assembler.AcceptAuthenticated(messages[0]); !errors.Is(err, ErrAssemblerClosed) {
 		t.Fatalf("closed assembler error=%v", err)
 	}
 }
@@ -160,12 +160,12 @@ func TestFragmentConflictTerminatesOnlyItsOperation(t *testing.T) {
 	second, _ := FragmentRecord(secondOperation, []byte("independent"))
 	hierarchy, accounts := reassemblyHierarchy(t, ReassemblyLimits{Bytes: uint64(len(object)) * 2, Records: 4})
 	assembler, _ := NewAssembler(flowID[protocolsession.ProtocolSessionID](8), hierarchy, nil)
-	if _, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, first[0])); err != nil {
+	if _, err := assembler.AcceptAuthenticated(first[0]); err != nil {
 		t.Fatal(err)
 	}
-	conflict := flowMessagePlaintext(t, first[0])
+	conflict := first[0].Body()
 	conflict[len(conflict)-1] ^= 1
-	if _, err := assembler.AcceptAuthenticated(conflict); !errors.Is(err, ErrFragmentConflict) {
+	if _, err := assembler.AcceptAuthenticated(decodeFlowMessage(t, conflict)); !errors.Is(err, ErrFragmentConflict) {
 		t.Fatalf("conflict error=%v", err)
 	}
 	if assembler.ActiveRecords() != 0 {
@@ -176,16 +176,16 @@ func TestFragmentConflictTerminatesOnlyItsOperation(t *testing.T) {
 			t.Fatalf("conflicted operation leaked budget=%+v", usage)
 		}
 	}
-	completed, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, second[0]))
+	completed, err := assembler.AcceptAuthenticated(second[0])
 	if err != nil || completed.Status != RecordComplete {
 		t.Fatalf("sibling operation failed: %+v %v", completed, err)
 	}
 
-	digestMismatch := flowMessagePlaintext(t, second[0])
+	digestMismatch := second[0].Body()
 	digestMismatch[12] ^= 1
 	otherHierarchy, _ := reassemblyHierarchy(t, ReassemblyLimits{Bytes: 1 << 20, Records: 4})
 	other, _ := NewAssembler(flowID[protocolsession.ProtocolSessionID](9), otherHierarchy, nil)
-	if _, err := other.AcceptAuthenticated(digestMismatch); !errors.Is(err, ErrRecordDigest) {
+	if _, err := other.AcceptAuthenticated(decodeFlowMessage(t, digestMismatch)); !errors.Is(err, ErrRecordDigest) {
 		t.Fatalf("record digest error=%v", err)
 	}
 }
@@ -197,7 +197,7 @@ func TestAssemblerTimeoutCancelAndThreeTierBudget(t *testing.T) {
 	now := time.Unix(200, 0)
 	hierarchy, accounts := reassemblyHierarchy(t, ReassemblyLimits{Bytes: uint64(len(object)), Records: 1})
 	assembler, _ := NewAssembler(flowID[protocolsession.ProtocolSessionID](11), hierarchy, func() time.Time { return now })
-	if _, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, messages[0])); err != nil {
+	if _, err := assembler.AcceptAuthenticated(messages[0]); err != nil {
 		t.Fatal(err)
 	}
 	for _, account := range accounts {
@@ -206,7 +206,7 @@ func TestAssemblerTimeoutCancelAndThreeTierBudget(t *testing.T) {
 		}
 	}
 	now = now.Add(FragmentInactivityTimeout)
-	if _, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, messages[1])); !errors.Is(err, ErrFragmentInactivity) {
+	if _, err := assembler.AcceptAuthenticated(messages[1]); !errors.Is(err, ErrFragmentInactivity) {
 		t.Fatalf("timed-out accept error=%v", err)
 	}
 	if assembler.ActiveRecords() != 0 {
@@ -217,7 +217,7 @@ func TestAssemblerTimeoutCancelAndThreeTierBudget(t *testing.T) {
 			t.Fatalf("timed-out operation retained budget=%+v", usage)
 		}
 	}
-	if _, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, messages[0])); err != nil {
+	if _, err := assembler.AcceptAuthenticated(messages[0]); err != nil {
 		t.Fatal(err)
 	}
 	if err := assembler.RetireOperation(operation); err != nil {
@@ -239,7 +239,7 @@ func TestAssemblerTimeoutCancelAndThreeTierBudget(t *testing.T) {
 	limited, _ := NewAssembler(flowID[protocolsession.ProtocolSessionID](14), ReassemblyHierarchy{
 		Process: rollbackShare, Share: tooSmall, Session: rollbackSession,
 	}, nil)
-	if _, err := limited.AcceptAuthenticated(flowMessagePlaintext(t, messages[0])); !errors.Is(err, ErrReassemblyBudget) {
+	if _, err := limited.AcceptAuthenticated(messages[0]); !errors.Is(err, ErrReassemblyBudget) {
 		t.Fatalf("budget error=%v", err)
 	}
 	if usage := rollbackShare.Usage(); usage != (ReassemblyUsage{}) {
@@ -255,15 +255,15 @@ func TestUnrelatedFragmentCannotConsumeAnotherOperationsTimeoutSignal(t *testing
 	active, _ := FragmentRecord(activeOperation, []byte("active"))
 	hierarchy, accounts := reassemblyHierarchy(t, ReassemblyLimits{Bytes: 1 << 20, Records: 4})
 	assembler, _ := NewAssembler(flowID[protocolsession.ProtocolSessionID](226), hierarchy, func() time.Time { return now })
-	if _, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, partial[0])); err != nil {
+	if _, err := assembler.AcceptAuthenticated(partial[0]); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(FragmentInactivityTimeout)
-	result, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, active[0]))
+	result, err := assembler.AcceptAuthenticated(active[0])
 	if err != nil || result.Status != RecordComplete {
 		t.Fatalf("unrelated operation status=%d err=%v", result.Status, err)
 	}
-	if _, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, partial[1])); !errors.Is(err, ErrFragmentInactivity) {
+	if _, err := assembler.AcceptAuthenticated(partial[1]); !errors.Is(err, ErrFragmentInactivity) {
 		t.Fatalf("timeout signal was consumed by unrelated traffic: %v", err)
 	}
 	if assembler.ActiveRecords() != 0 {
@@ -284,15 +284,15 @@ func TestAssemblerExtendsLifetimeOnlyForAuthenticatedProgress(t *testing.T) {
 	hierarchy, _ := reassemblyHierarchy(t, ReassemblyLimits{Bytes: uint64(len(object)), Records: 1})
 	assembler, _ := NewAssembler(flowID[protocolsession.ProtocolSessionID](229), hierarchy, func() time.Time { return now })
 
-	if result, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, fragments[0])); err != nil || result.Status != FragmentAccepted {
+	if result, err := assembler.AcceptAuthenticated(fragments[0]); err != nil || result.Status != FragmentAccepted {
 		t.Fatalf("first fragment result=%+v err=%v", result, err)
 	}
 	now = now.Add(FragmentInactivityTimeout - time.Second)
-	if result, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, fragments[1])); err != nil || result.Status != FragmentAccepted {
+	if result, err := assembler.AcceptAuthenticated(fragments[1]); err != nil || result.Status != FragmentAccepted {
 		t.Fatalf("progress fragment result=%+v err=%v", result, err)
 	}
 	now = now.Add(FragmentInactivityTimeout - time.Second)
-	if result, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, fragments[2])); err != nil ||
+	if result, err := assembler.AcceptAuthenticated(fragments[2]); err != nil ||
 		result.Status != RecordComplete || !bytes.Equal(result.Object, object) {
 		t.Fatalf("long progressive assembly result=%+v err=%v", result, err)
 	}
@@ -301,15 +301,15 @@ func TestAssemblerExtendsLifetimeOnlyForAuthenticatedProgress(t *testing.T) {
 	duplicateFragments, _ := FragmentRecord(duplicateOperation, bytes.Repeat([]byte{4}, MaxFragmentPayloadBytes+1))
 	duplicateHierarchy, _ := reassemblyHierarchy(t, ReassemblyLimits{Bytes: MaxFragmentPayloadBytes + 1, Records: 1})
 	duplicateAssembler, _ := NewAssembler(flowID[protocolsession.ProtocolSessionID](231), duplicateHierarchy, func() time.Time { return now })
-	if _, err := duplicateAssembler.AcceptAuthenticated(flowMessagePlaintext(t, duplicateFragments[0])); err != nil {
+	if _, err := duplicateAssembler.AcceptAuthenticated(duplicateFragments[0]); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(FragmentInactivityTimeout - time.Second)
-	if result, err := duplicateAssembler.AcceptAuthenticated(flowMessagePlaintext(t, duplicateFragments[0])); err != nil || result.Status != FragmentDuplicate {
+	if result, err := duplicateAssembler.AcceptAuthenticated(duplicateFragments[0]); err != nil || result.Status != FragmentDuplicate {
 		t.Fatalf("duplicate result=%+v err=%v", result, err)
 	}
 	now = now.Add(time.Second)
-	if _, err := duplicateAssembler.AcceptAuthenticated(flowMessagePlaintext(t, duplicateFragments[1])); !errors.Is(err, ErrFragmentInactivity) {
+	if _, err := duplicateAssembler.AcceptAuthenticated(duplicateFragments[1]); !errors.Is(err, ErrFragmentInactivity) {
 		t.Fatalf("duplicate extended inactivity deadline: %v", err)
 	}
 }
@@ -317,7 +317,7 @@ func TestAssemblerExtendsLifetimeOnlyForAuthenticatedProgress(t *testing.T) {
 func TestFragmentHostileHeadersAllocateNothing(t *testing.T) {
 	operation := protocolsession.OperationID(15)
 	message, _ := FragmentRecord(operation, []byte("payload"))
-	valid := flowMessagePlaintext(t, message[0])
+	valid := message[0].Body()
 	hierarchy, accounts := reassemblyHierarchy(t, ReassemblyLimits{Bytes: 1 << 20, Records: 4})
 	assembler, _ := NewAssembler(flowID[protocolsession.ProtocolSessionID](16), hierarchy, nil)
 	cases := [][]byte{
@@ -334,7 +334,15 @@ func TestFragmentHostileHeadersAllocateNothing(t *testing.T) {
 		func() []byte { value := bytes.Clone(valid); value[43]++; return value }(),
 	}
 	for index, candidate := range cases {
-		if _, err := assembler.AcceptAuthenticated(candidate); !errors.Is(err, ErrFragmentMalformed) {
+		if _, err := DecodeAuthenticatedFragment(candidate); !errors.Is(err, ErrFragmentMalformed) {
+			t.Fatalf("raw fragment %d error=%v", index, err)
+		}
+		msg, err := protocolsession.DecodeMessage(candidate)
+		if err != nil {
+			// Invalid routing prefixes never reach a live assembler.
+			continue
+		}
+		if _, err := assembler.AcceptAuthenticated(msg); !errors.Is(err, ErrFragmentMalformed) {
 			t.Fatalf("case %d error=%v", index, err)
 		}
 	}
@@ -473,5 +481,111 @@ func TestRevisionFailureAndLeaseResultFrozenBounds(t *testing.T) {
 		if _, err := EncodeLeaseResult(lease); err == nil {
 			t.Fatalf("encoded non-frozen lease timing TTL=%s renew=%s", timing.ttl, timing.renewAfter)
 		}
+	}
+}
+
+func TestReservedAssemblyRejectsInvalidMessagesAndCountsUniqueBytes(t *testing.T) {
+	operation := protocolsession.OperationID(8)
+	object := make([]byte, MaxFragmentPayloadBytes*2+31)
+	for i := range object {
+		object[i] = byte(i*7 + 3)
+	}
+	messages, err := FragmentRecord(operation, object)
+	if err != nil || len(messages) != 3 {
+		t.Fatalf("fragments=%d err=%v", len(messages), err)
+	}
+	hierarchy, _ := reassemblyHierarchy(t, ReassemblyLimits{Bytes: uint64(len(object)) * 2, Records: 4})
+	now := time.Unix(200, 0)
+	assembler, err := NewAssembler(flowID[protocolsession.ProtocolSessionID](9), hierarchy, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	capacity, _, err := assembler.TryReserve(uint64(len(object)))
+	if err != nil || capacity == nil {
+		t.Fatalf("reserve assembly: %v", err)
+	}
+	defer capacity.Release()
+	if _, err := capacity.AcceptAuthenticated(protocolsession.Message{}); !errors.Is(err, ErrFragmentMalformed) {
+		t.Fatalf("zero message err=%v want ErrFragmentMalformed", err)
+	}
+
+	// A non-fragment message must be rejected by kind before its body is
+	// interpreted as a fragment record.
+	otherOp := protocolsession.OperationID(7)
+	requestBody, err := protocolsession.EncodeBody(map[uint64]any{0: uint64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookalike, err := protocolsession.NewMessage(protocolsession.MessageRequestBlocks, &otherOp, requestBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := capacity.AcceptAuthenticated(lookalike); !errors.Is(err, ErrFragmentMalformed) {
+		t.Fatalf("non-fragment kind err=%v want ErrFragmentMalformed", err)
+	}
+
+	// A routable fragment with inconsistent geometry cannot bind the
+	// reservation to another operation before the real response arrives.
+	invalid := messages[0].Body()
+	otherOp.PutBigEndian(invalid[4:12])
+	invalid[FragmentHeaderBytes-1] ^= 1
+	malformed := decodeFlowMessage(t, invalid)
+	if !malformed.CanSeal() {
+		t.Fatal("expected a routable fragment")
+	}
+	if _, err := capacity.AcceptAuthenticated(malformed); !errors.Is(err, ErrFragmentMalformed) {
+		t.Fatalf("invalid geometry err=%v", err)
+	}
+	order := []int{2, 0, 0, 1}
+	statuses := []AssemblyStatus{FragmentAccepted, FragmentAccepted, FragmentDuplicate, RecordComplete}
+	receipts := []uint64{31, MaxFragmentPayloadBytes, 0, MaxFragmentPayloadBytes}
+	for step, idx := range order {
+		res, err := capacity.AcceptAuthenticated(messages[idx])
+		if err != nil || res.Status != statuses[step] || res.ReceivedBytes != receipts[step] {
+			t.Fatalf("step %d (frag %d): status=%d bytes=%d err=%v", step, idx, res.Status, res.ReceivedBytes, err)
+		}
+		if res.Status == RecordComplete && !bytes.Equal(res.Object, object) {
+			t.Fatalf("reassembled object mismatch")
+		}
+	}
+}
+
+func BenchmarkFragmentAndReassemble1MiB(b *testing.B) {
+	object := make([]byte, 1<<20)
+	for i := range object {
+		object[i] = byte(i)
+	}
+	block := cachedBlock{recordID: records.RecordIDFromObject(object), payload: string(object)}
+	hierarchy, _ := reassemblyHierarchy(b, ReassemblyLimits{Bytes: uint64(len(object)), Records: 1})
+	assembler, err := NewAssembler(flowID[protocolsession.ProtocolSessionID](12), hierarchy, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(assembler.Close)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(object)))
+	var op protocolsession.OperationID
+	for b.Loop() {
+		op++
+		capacity, _, err := assembler.TryReserve(uint64(len(object)))
+		if err != nil || capacity == nil {
+			b.Fatalf("reserve assembly: %v", err)
+		}
+		messages, err := fragmentRecord(op, block.recordID, block.payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var result AssemblyResult
+		for _, msg := range messages {
+			result, err = capacity.AcceptAuthenticated(msg)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		if result.Status != RecordComplete || len(result.Object) != len(object) {
+			b.Fatal("incomplete record")
+		}
+		capacity.Release()
 	}
 }

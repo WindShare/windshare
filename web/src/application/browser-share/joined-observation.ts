@@ -16,7 +16,7 @@ interface JoinedShareObservationOptions {
   readonly onProtocolGeneration: (joined: JoinedBrowserShare) => void
 }
 
-/** A parked share may keep its transport, but only the foreground visit owns observations. */
+/** Foreground observations drive presentation and admission. Stop delivery follows the session. */
 export class JoinedShareObservation {
   readonly #options: JoinedShareObservationOptions
   #subscriptions: Array<() => void> | undefined

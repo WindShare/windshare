@@ -269,7 +269,7 @@ func TestSenderServicePreservesPerItemOpenLeaseAndBlockSemantics(t *testing.T) {
 	assembler, _ := NewAssembler(flowID[protocolsession.ProtocolSessionID](52), hierarchy, nil)
 	var object []byte
 	for _, message := range emitted {
-		assembled, acceptErr := assembler.AcceptAuthenticated(flowMessagePlaintext(t, message))
+		assembled, acceptErr := assembler.AcceptAuthenticated(message)
 		if acceptErr != nil {
 			t.Fatal(acceptErr)
 		}

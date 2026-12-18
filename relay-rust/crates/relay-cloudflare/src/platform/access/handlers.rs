@@ -191,6 +191,12 @@ impl AccessObject {
         if windshare_relay_console::parse_id::<12>(share).is_none() {
             return reply_error(ConsoleError::bad_request("invalid_request"));
         }
+        let Some(epoch) = body["epoch"]
+            .as_str()
+            .filter(|value| value.parse::<std::num::NonZeroU64>().is_ok())
+        else {
+            return reply_error(ConsoleError::bad_request("invalid_request"));
+        };
         let Some(generation) = body["generation"].as_i64().filter(|n| *n >= 0) else {
             return reply_error(ConsoleError::bad_request("invalid_request"));
         };
@@ -222,7 +228,7 @@ impl AccessObject {
             }
         };
         db.save_credential(&credential)?;
-        db.track_share(&text_id(&credential.id), share, generation)?;
+        db.track_share(&text_id(&credential.id), share, epoch, generation)?;
         trace(
             "registration_authorized",
             &json!({

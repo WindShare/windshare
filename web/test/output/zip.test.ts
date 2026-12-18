@@ -17,7 +17,7 @@ import type { NativeObjectIO } from '../../src/output/native-object/contracts'
 import { ObjectCheckpointCoordinator } from '../../src/output/native-object/coordinator'
 import type { ReceiveStore } from '../../src/output/store/database'
 import type { ReceiveFileRecord, ReceiveTaskRecord } from '../../src/output/store/types'
-import { buildPartialZipBlob, ProgressiveZipWriter } from '../../src/output/zip/progressive-zip'
+import { preparePartialZipExport, ProgressiveZipWriter } from '../../src/output/zip/progressive-zip'
 import { StreamingZipWriter } from '../../src/output/zip/streaming-zip'
 import { inspectSelectionShape } from '../../src/transfer/discovery'
 import { FaultScope, TransferFaultError, isPortableLimitExceededError } from '../../src/transfer/fault'
@@ -227,7 +227,7 @@ describe('ZIP writers (portable streaming & OPFS progressive)', () => {
     await writer1.checkpointFile(fileB, [byteRange(0n, 8n)])
 
     // Partial ZIP export must include completed file A and exclude incomplete file B.
-    const partialBlob = await buildPartialZipBlob(new File([io.bytes], 'pzip-1.part'), await store.listTaskFiles('pzip-1'))
+    const { blob: partialBlob } = await preparePartialZipExport(new File([io.bytes], 'pzip-1.part'), await store.listTaskFiles('pzip-1'))
     const partialFiles = await readZipEntries(partialBlob)
     expect([...partialFiles.keys()]).toEqual(['docs/a.txt'])
     expect(partialFiles.get('docs/a.txt')).toEqual(payloadA)
@@ -277,8 +277,10 @@ describe('ZIP writers (portable streaming & OPFS progressive)', () => {
 
     // IndexedDB's file-id order need not match physical ZIP layout.
     vi.spyOn(store, 'listTaskFiles').mockImplementation(async () => [...store.files.values()].reverse())
-    const partialArchive = async () => readZipArchive(await buildPartialZipBlob(
-      new File([io.bytes], 'cut.part'), await store.listTaskFiles(taskId)))
+    const partialArchive = async () => {
+      const { blob } = await preparePartialZipExport(new File([io.bytes], 'cut.part'), await store.listTaskFiles(taskId))
+      return readZipArchive(blob)
+    }
     expect((await partialArchive()).files).toEqual(new Map([['z-whole', data], ['empty', new Uint8Array()]]))
 
     // Crash while rebuilding the directory beyond the lost payload. Its slot is already non-exportable.
@@ -332,7 +334,7 @@ describe('ZIP writers (portable streaming & OPFS progressive)', () => {
     await writer.writeFileSlice(file, 0n, data)
     await writer.commitFile(file, [byteRange(0n, 3n)])
     const committed = await store.listTaskFiles(taskId)
-    await expect(buildPartialZipBlob(new File([], 'evicted'), committed)).rejects.toThrow(/No completed files/u)
+    await expect(preparePartialZipExport(new File([], 'evicted'), committed)).rejects.toThrow(/No completed files/u)
     const { descriptorOffset, endOffset } = file.record.zipEntry
     const descriptor = io.bytes.slice(Number(descriptorOffset), Number(endOffset))
     await io.truncate(descriptorOffset + 1n)
@@ -713,9 +715,9 @@ describe('ZIP result-root layout integration', () => {
       shape: tripShape,
       capabilities: { indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null },
     })
-    if (tripOffers.kind !== 'ready' || tripOffers.zip === null) throw new Error('expected portable zip offer')
-    expect(tripOffers.zip.suggestedName).toBe('Trip.zip')
-    expect(tripOffers.zip.artifact.rootPath).toEqual(['Photos', 'Trip'])
+    if (tripOffers.kind !== 'ready' || tripOffers.primary.artifactKind !== 'zip-archive') throw new Error('expected portable zip offer')
+    expect(tripOffers.primary.suggestedName).toBe('Trip.zip')
+    expect(tripOffers.primary.artifact.rootPath).toEqual(['Photos', 'Trip'])
 
     const portableWindow = createMockDownloadWindow()
     const portableSession = openPortableSession({
@@ -723,7 +725,7 @@ describe('ZIP result-root layout integration', () => {
         taskId: 'portable-trip',
         selection: tripSpec,
         selectionKey: tripKey,
-        artifact: tripOffers.zip.artifact,
+        artifact: tripOffers.primary.artifact,
         lifecycle: initialReceiveState('portable-trip'),
       },
       windowPort: portableWindow.windowPort,
@@ -735,7 +737,7 @@ describe('ZIP result-root layout integration', () => {
       revisions,
       broker,
       output: portableSession.transferOutput,
-      rootPath: artifactRootPath(tripOffers.zip.artifact),
+      rootPath: artifactRootPath(tripOffers.primary.artifact),
     }).run()
     assert(portableResult.status === 'completed')
     await portableSession.settle(portableResult)
@@ -755,8 +757,8 @@ describe('ZIP result-root layout integration', () => {
       shape: wholeShape,
       capabilities: { indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 1_000_000n },
     })
-    if (wholeOffers.kind !== 'ready' || wholeOffers.zip === null) throw new Error('expected opfs zip offer')
-    expect(wholeOffers.zip.suggestedName).toBe('Photos.zip')
+    if (wholeOffers.kind !== 'ready' || wholeOffers.primary.artifactKind !== 'zip-archive') throw new Error('expected opfs zip offer')
+    expect(wholeOffers.primary.suggestedName).toBe('Photos.zip')
 
     const io = new MemoryNativeObjectIO()
     const tasks = new Map<string, ReceiveTaskRecord>()
@@ -787,7 +789,7 @@ describe('ZIP result-root layout integration', () => {
         taskId: 'opfs-photos',
         selection: wholeSpec,
         selectionKey: wholeKey,
-        artifact: wholeOffers.zip.artifact,
+        artifact: wholeOffers.primary.artifact,
         lifecycle: initialReceiveState('opfs-photos'),
       },
       store,

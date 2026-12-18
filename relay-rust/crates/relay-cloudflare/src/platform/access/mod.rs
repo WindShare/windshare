@@ -22,6 +22,7 @@ use worker::{DurableObject, Env, Method, Request, Response, Result, State, durab
 #[derive(serde::Deserialize, serde::Serialize)]
 pub(super) struct RetireRegistrations {
     pub share_id: [u8; 12],
+    pub epoch: String,
     pub retirement: crate::revocation::Retirement,
 }
 
@@ -172,10 +173,11 @@ impl AccessObject {
         if path == "/internal/retire" && req.method() == Method::Post {
             let RetireRegistrations {
                 share_id,
+                epoch,
                 retirement,
             } = req.json().await?;
             let share = text_id(&share_id);
-            self.database()?.retire(&share, retirement)?;
+            self.database()?.retire(&share, &epoch, retirement)?;
             trace(
                 "registration_index_retired",
                 &json!({"share_id": share,

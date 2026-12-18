@@ -41,14 +41,15 @@ type journalRecord struct {
 	Kind string `json:"k"`
 
 	// Meta record ("meta")
-	Intent          json.RawMessage    `json:"intent,omitempty"`
-	SelectionDigest string             `json:"sel,omitempty"`
-	Redownload      bool               `json:"redl,omitempty"`
-	ResultRoot      resultRootIdentity `json:"result_root,omitzero"`
-	Lifecycle       string             `json:"life,omitempty"`
-	Attention       string             `json:"attn,omitempty"`
-	StateGen        uint64             `json:"sgen,omitempty"`
-	Delivery        *DeliverySummary   `json:"delivery,omitempty"`
+	RecoveryScope   receivecontract.RecoveryScope `json:"scope,omitzero"`
+	Intent          json.RawMessage               `json:"intent,omitempty"`
+	SelectionDigest string                        `json:"sel,omitempty"`
+	Redownload      bool                          `json:"redl,omitempty"`
+	ResultRoot      resultRootIdentity            `json:"result_root,omitzero"`
+	Lifecycle       string                        `json:"life,omitempty"`
+	Attention       string                        `json:"attn,omitempty"`
+	StateGen        uint64                        `json:"sgen,omitempty"`
+	Delivery        *DeliverySummary              `json:"delivery,omitempty"`
 
 	// Name mapping record ("name")
 	LogicalPath       string `json:"lpath,omitempty"`
@@ -78,6 +79,7 @@ type journalRecord struct {
 // fields (Lifecycle, Attention, StateGen) can be updated by later records and
 // are excluded here so header-only readers cannot observe stale state.
 type taskHeader struct {
+	RecoveryScope   receivecontract.RecoveryScope
 	ResultRoot      resultRootIdentity
 	Intent          transfer.ReceiveIntent
 	SelectionDigest [transfer.SelectionSpecDigestBytes]byte
@@ -299,6 +301,7 @@ func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
 		return taskHeader{}, fmt.Errorf("%w: invalid result root identity", errJournalCorrupt)
 	}
 	return taskHeader{
+		RecoveryScope:   rec.RecoveryScope,
 		ResultRoot:      rec.ResultRoot,
 		Intent:          intent,
 		SelectionDigest: intent.SelectionSpec().Digest(),
@@ -538,6 +541,7 @@ func metaToRecord(meta taskMeta, includeIntent bool) (journalRecord, error) {
 		}
 		rec.Intent = encoded
 		rec.SelectionDigest = hex.EncodeToString(meta.SelectionDigest[:])
+		rec.RecoveryScope = meta.RecoveryScope
 		rec.Redownload = meta.Redownload
 		rec.ResultRoot = meta.ResultRoot
 	}

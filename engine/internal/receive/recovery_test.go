@@ -3,13 +3,14 @@ package receive
 import (
 	"context"
 	"errors"
-	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"testing"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/output"
 )
@@ -24,6 +25,10 @@ type retainedAttemptAuthority struct {
 	closeErr          error
 	busy              bool
 	retirement        output.OperationRetirement
+}
+
+func (authority *retainedAttemptAuthority) DiscardMatching(context.Context, transfer.RecoveryMatch, func(transfer.CheckpointDiscard)) error {
+	return nil
 }
 
 func (authority *retainedAttemptAuthority) Close() error {
@@ -227,6 +232,7 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 		})
 		evaluated, ok := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
 		if !ok ||
+			evaluated.Payload().Get("share_instance_id").Text() == "" ||
 			evaluated.Payload().Get("outcome").Text() != "failed" ||
 			evaluated.Payload().Get("failure_class").Text() != "network" ||
 			evaluated.Payload().Get("reason").Text() != "transfer_failure" ||
@@ -235,6 +241,7 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 		}
 		decision, ok := findDiagnosticRecord(records, "receive.output_recovery_decision")
 		if !ok ||
+			decision.Payload().Get("share_instance_id").Text() != evaluated.Payload().Get("share_instance_id").Text() ||
 			decision.Payload().Get("action").Text() != "exit" ||
 			decision.Payload().Get("reason").Text() != "transfer_failure" ||
 			decision.Payload().Get("retention").Text() != "checkpoints" {

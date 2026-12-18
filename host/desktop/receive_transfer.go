@@ -49,6 +49,8 @@ type receiveTransferRecord struct {
 	createdAt           time.Time
 	receiveOpID         receivecontract.OperationID
 	recoveryVersion     uint64
+	originalScope       receivecontract.RecoveryScope
+	pendingStops        []engine.ReceiveStopEvidence
 	state               ReceiveTransferState
 	contentPath         engine.ContentPath
 	discoveredFiles     uint64
@@ -276,6 +278,9 @@ func (a *Application) checkReceiveRestartableLocked(tr *receiveTransferRecord, s
 	if tr.continuation == ReceiveContinuationSourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
 		return receiveNeedsNewLinkError()
 	}
+	if tr.continuation == ReceiveContinuationReopenNeeded {
+		return errors.New("reopen the matching share to continue this download")
+	}
 	if tr.attention != "" {
 		return receiveNeedsAttentionError()
 	}
@@ -389,6 +394,7 @@ func restoredRedownloadFailureState(tr *receiveTransferRecord, prevState Receive
 
 func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 	tr.receiveOpID = receivecontract.OperationID{}
+	tr.originalScope = receivecontract.RecoveryScope{}
 	tr.clearRetainedProgress()
 	tr.receiveProgress = receiveProgress{}
 	a.resetReceiveForRestartLocked(tr)
@@ -493,41 +499,6 @@ func (a *Application) settleReceiveStartFailureLocked(tr *receiveTransferRecord,
 	a.finishReceiveAttemptLocked(tr, nil)
 }
 
-func (a *Application) observeReceiveTask(tr *receiveTransferRecord, handle receiveTaskHandle) {
-	defer a.readers.Done()
-	events := handle.Observations()
-	changed := handle.Changes()
-	snap := handle.Snapshot()
-	a.mu.Lock()
-	a.applyReceiveTaskSnapshotLocked(tr, handle, snap)
-	a.snapshotLocked()
-	a.mu.Unlock()
-
-	for snap.Result == nil || events != nil {
-		if snap.Result != nil {
-			changed = nil
-		}
-		select {
-		case <-changed:
-			changed = handle.Changes()
-			snap = handle.Snapshot()
-			a.mu.Lock()
-			a.applyReceiveTaskSnapshotLocked(tr, handle, snap)
-			a.snapshotLocked()
-			a.mu.Unlock()
-		case record, ok := <-events:
-			if !ok {
-				events = nil
-			} else {
-				a.logObservation(tr.id, record)
-			}
-		}
-	}
-	if a.deps.addDropped != nil && snap.Result != nil {
-		a.deps.addDropped(snap.Result.Observations.CapacityDropped)
-	}
-}
-
 func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, handle receiveTaskHandle, snap engine.ReceiveSnapshot) {
 	if tr.task != handle {
 		return
@@ -598,6 +569,9 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 		if tr.receiveOpID.IsZero() {
 			tr.retention = engine.ReceiveRetentionNone
 		}
+		if !snap.Operation.IsZero() {
+			tr.originalScope = snap.Result.Value.OriginalScope
+		}
 	}
 	if snap.Destination != "" {
 		tr.destination = snap.Destination
@@ -630,13 +604,26 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, snap *e
 	// Share-stop propagation retires idle checkpoints. Keep this task active
 	// until its own inspection and cleanup verdicts are known.
 	rec := result.Value.Recovery
-	tr.continuation = a.resolveTransferContinuationLocked(tr, rec.ShareStopped(), rec.SourceExhausted())
+	stop := result.Value.StopEvidence()
+	var assessment engine.ReceiveStopAssessment
+	if rec.ShareStopped() {
+		assessment = stop.Assess(tr.shareInstance, tr.originalScope)
+		if !result.Value.Operation.IsZero() {
+			a.logEngineCheckpoint(tr, result, assessment)
+		}
+		a.applyReceiveStopLocked(stop, tr)
+	}
 	tr.hasSourceDrift = rec.HasSourceDrift()
 	// Only output-scoped cleanup failures (or unclassified cleanup errors,
 	// failing closed) taint on-disk checkpoints; non-output runtime teardown
 	// failures keep healthy checkpoints resumable.
 	tr.needsInspection = rec.NeedsInspection() ||
 		(result.CleanupError != nil && result.Value.CleanupScope != engine.ReceiveCleanupRuntime)
+	tr.continuation = a.resolveTransferContinuationLocked(tr, rec.ShareStopped(), rec.SourceExhausted())
+	if stop.Source == engine.ReceiveShareStopRelays && tr.retention == engine.ReceiveRetentionCheckpoints && !tr.needsInspection &&
+		!rec.SourceExhausted() && !a.isShareInstanceStoppedLocked(tr.shareInstance) && !assessment.Covered() {
+		tr.continuation = ReceiveContinuationReopenNeeded
+	}
 	tr.retryableAfterInspection = rec.RetryableAfterInspection()
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
 	tr.itemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
@@ -660,8 +647,13 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, snap *e
 		a.isSingleFileTransferLocked(tr) {
 		a.markSingleFileSourceChangedLocked(tr.shareInstance, tr.sessionID, "transfer")
 	}
-	if tr.continuation == ReceiveContinuationShareStopped {
-		a.retireStoppedTransferCheckpointLocked(tr)
+	// An owned output has already been settled by the engine. A previous
+	// checkpoint may still belong to this row when admission never ran.
+	if rec.ShareStopped() && result.Value.Operation.IsZero() && tr.retention == engine.ReceiveRetentionCheckpoints {
+		a.applyCheckpointStopLocked(tr, stop)
+	}
+	if tr.continuation == ReceiveContinuationReopenNeeded {
+		a.requireReopenedLinkLocked(tr)
 	}
 	a.finishReceiveAttemptLocked(tr, snap)
 }
@@ -669,11 +661,15 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, snap *e
 // A rejected start has no task snapshot. A task that never opened its
 // operation has the same recovery needs, even if it reached the network.
 func (a *Application) finishReceiveAttemptLocked(tr *receiveTransferRecord, snap *engine.ReceiveSnapshot) {
+	a.settlePendingStopsLocked(tr)
 	interrupted := tr.activeAdmission == engine.ReceiveResumeExisting &&
 		(snap == nil || snap.Operation.IsZero() && snap.Result.Value.BlockingOperation.IsZero())
 	tr.activeAdmission = 0
 	if snap != nil && !interrupted {
 		a.reconcileRetainedOperationsLocked(tr.destinationRoot, tr.receiveOpID, snap.Result.Value.BlockingOperation)
+	}
+	if len(a.pendingRetainedStops) > 0 && (interrupted || !sameDestinationRoot(tr.destinationRoot, a.discoveryRoot)) {
+		a.scheduleRetainedRefreshLocked()
 	}
 	pending := tr.restartOnSettle
 	tr.restartOnSettle = nil
@@ -762,17 +758,4 @@ func (a *Application) applyReceiveOutcomeLocked(
 	if tr.pauseRequested && tr.state != ReceiveTransferCompleted && !cleanPause {
 		a.logReceivePauseOverriddenLocked(tr, result)
 	}
-}
-
-func (a *Application) resolveTransferContinuationLocked(tr *receiveTransferRecord, shareStopped, sourceChanged bool) ReceiveContinuation {
-	if shareStopped {
-		a.markShareInstanceStoppedLocked(tr.shareInstance)
-	}
-	if shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
-		return ReceiveContinuationShareStopped
-	}
-	if sourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
-		return ReceiveContinuationSourceChanged
-	}
-	return ReceiveContinuationReady
 }

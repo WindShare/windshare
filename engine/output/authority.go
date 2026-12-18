@@ -116,9 +116,10 @@ type OperationControl interface {
 }
 
 type Operation struct {
-	Intent       transfer.ReceiveIntent
-	Materializer transfer.DirectTreeMaterializer
-	Control      OperationControl
+	RecoveryScope receivecontract.RecoveryScope
+	Intent        transfer.ReceiveIntent
+	Materializer  transfer.DirectTreeMaterializer
+	Control       OperationControl
 	// Destination is an optional provider-owned display label, never output authority.
 	Destination         string
 	DestinationAdjusted bool
@@ -186,12 +187,17 @@ func (lookup Lookup) Valid() bool {
 // connecting; providers that defer directory creation until writing may surface
 // FailureDestinationBinding from SelectOperation or Reservation.Create.
 type Authority interface {
+	// DiscardMatching visits idle checkpoints in the bound destination only.
+	// Each candidate is revalidated under its own lock. Reports are synchronous
+	// and independent of the currently selected operation and of scan errors.
+	DiscardMatching(ctx context.Context, match transfer.RecoveryMatch, report func(transfer.CheckpointDiscard)) error
 	PrepareDestination(context.Context) error
 	SelectOperation(context.Context, transfer.SelectionSpec, receivecontract.OperationSelection) (Lookup, error)
 	Close() error
 }
 type Config struct {
-	Diagnostics diagnostics.Sink
+	RecoveryScope receivecontract.RecoveryScope
+	Diagnostics   diagnostics.Sink
 }
 type Factory interface {
 	NewOutputAuthority(Config) (Authority, error)

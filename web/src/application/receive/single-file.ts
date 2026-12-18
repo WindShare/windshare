@@ -1,7 +1,7 @@
 import type { CatalogEntry } from '../../catalog/records'
 import { snapshotCatalogPath } from '../../catalog/path-policy'
 import { SelectionPolicy, type FrozenSelectionPolicy } from '../../catalog/selection'
-import type { ArtifactChoice, ArtifactOffers, ReceiveOperationDisplay } from '../../output/model'
+import type { ArtifactOffers, ReceiveOperationDisplay } from '../../output/model'
 import {
   planArtifactOffers,
   type BrowserOutputCapabilities,
@@ -15,6 +15,7 @@ import {
 import type { BrowseDirectory, JoinedBrowserShare } from '../browser-share/gateway'
 import type { BrowserCapabilityCache } from './capability-cache'
 import type {
+  DownloadLaunchRequest,
   ReceiveBlockReason,
   SaveUnavailableReason,
   SingleFileDownloadOutcome,
@@ -41,6 +42,7 @@ export class ReceiveBlockedError extends Error {
 }
 
 export interface SingleFileDownloadPlan {
+  readonly shape: SelectionShape
   readonly selection: FrozenSelectionPolicy
   readonly spec: SelectionSpec
   readonly selectionKey: string
@@ -53,15 +55,6 @@ export interface SingleFileDownloadOptions {
   readonly onAsyncError?: (error: unknown) => void
 }
 
-export interface SingleFileLaunchRequest {
-  readonly joined: JoinedBrowserShare
-  readonly choice: ArtifactChoice
-  readonly spec: SelectionSpec
-  readonly selection: FrozenSelectionPolicy
-  readonly key: string
-  readonly display: ReceiveOperationDisplay | undefined
-}
-
 /** Narrow internal collaboration surface owned by `ReceiveCoordinator`. */
 export interface SingleFileLaunchContext {
   readonly capabilities: BrowserCapabilityCache
@@ -69,7 +62,7 @@ export interface SingleFileLaunchContext {
   currentJoinedShare(): JoinedBrowserShare | undefined
   startBlockedReason(): ReceiveBlockReason | null
   launchChoice(
-    request: SingleFileLaunchRequest,
+    request: DownloadLaunchRequest,
     options: SingleFileDownloadOptions | undefined,
   ): Extract<SingleFileDownloadOutcome, { kind: 'started' | 'waiting-picker' | 'failed' }>
   dispatchAsyncError(error: unknown, custom?: (error: unknown) => void): void
@@ -102,7 +95,7 @@ export function planSingleFileDownload(
     exactBytes: entry.expectedSize,
   })
   const offers = planArtifactOffers({ epoch: 0n, selectionKey: key, shape, capabilities })
-  return Object.freeze({ selection, spec, selectionKey: key, offers })
+  return Object.freeze({ selection, spec, selectionKey: key, shape, offers })
 }
 
 /**
@@ -167,6 +160,7 @@ function launchFreshSingleFile(
   return ctx.launchChoice({
     joined,
     choice: planned.offers.primary,
+    shape: planned.shape,
     spec: planned.spec,
     selection: planned.selection,
     key: planned.selectionKey,

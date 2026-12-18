@@ -10,7 +10,7 @@ import {
   SESSION_CONTROL_BACKLOG,
   OperationRouter,
 } from '../../src/session/operation-router'
-import { OperationRetryError } from '../../src/session/runtime-types'
+import { OperationRetryError, SenderStoppedError } from '../../src/session/runtime-types'
 
 const EMPTY_REQUEST_BODY = encodeBody([])
 const EXACT_CANDIDATE_REPLAY_STRESS_COUNT = 300
@@ -557,6 +557,18 @@ describe('v2 operation tombstone and admission ownership', () => {
 
     await expect(operation.next()).resolves.toEqual(progress)
     await expect(router.route(progress)).resolves.toBeUndefined()
+  })
+
+  it('retains only the authenticated sender stop code as share-wide evidence', async () => {
+    for (const code of [0x1001, 0x1008]) {
+      const router = new OperationRouter(() => undefined)
+      await router.route(encodeMessage(
+        MESSAGE_KIND.sessionTerminal,
+        undefined,
+        encodeBody(new Map<number, unknown>([[0, 1], [1, code], [2, 'same message']])),
+      ))
+      expect(router.senderStop instanceof SenderStoppedError).toBe(code === 0x1008)
+    }
   })
 
   it('drops authenticated frames after the first session terminal', async () => {

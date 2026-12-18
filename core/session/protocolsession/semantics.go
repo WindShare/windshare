@@ -189,7 +189,9 @@ func validateSenderControlSemantic(
 		if external == nil {
 			return ErrControlSemantic
 		}
-		err = external.ValidateSenderControl(kind, operationID, semantic)
+		// An injected decoder may keep or modify its input. The body shares
+		// storage with the immutable wire representation.
+		err = external.ValidateSenderControl(kind, operationID, bytes.Clone(semantic))
 	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrControlSemantic, err)

@@ -313,6 +313,7 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 	retired, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
 	if !ok || retired.Payload().Get("reason").Text() != "selection_missing" ||
 		retired.Payload().Get("retention").Text() != "cleanup_pending" ||
+		retired.Payload().Get("cleanup_result").Text() != "pending" ||
 		retired.Payload().Get("cleanup_scope").Text() != "output" ||
 		!retired.Payload().Get("inspection_required").Bool() ||
 		!retired.Payload().Get("cleanup_pending").Bool() || !retired.Payload().Get("failed").Bool() {
@@ -346,6 +347,7 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		}
 		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
 		if !ok || diag.Payload().Get("retention").Text() != "none" ||
+			diag.Payload().Get("cleanup_result").Text() != "removed" ||
 			diag.Payload().Get("cleanup_scope").Text() != "runtime" ||
 			diag.Payload().Get("inspection_required").Bool() ||
 			diag.Payload().Get("cleanup_pending").Bool() || !diag.Payload().Get("failed").Bool() {
@@ -378,6 +380,7 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		}
 		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
 		if !ok || diag.Payload().Get("retention").Text() != "checkpoints" ||
+			diag.Payload().Get("cleanup_result").Text() != "failed" ||
 			diag.Payload().Get("cleanup_scope").Text() != "output" ||
 			!diag.Payload().Get("inspection_required").Bool() ||
 			diag.Payload().Get("cleanup_pending").Bool() || !diag.Payload().Get("failed").Bool() {

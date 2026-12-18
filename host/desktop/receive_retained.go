@@ -48,6 +48,7 @@ type retainedReceiveRecord struct {
 	running         bool
 	conflicts       filereview.Inventory
 	shareInstance   catalog.ShareInstance
+	originalScope   receivecontract.RecoveryScope
 	destinationName string
 	physicalName    string
 	entryKind       recovery.OperationKind
@@ -80,6 +81,7 @@ func (a *Application) updateDiscoveryRootLocked(input *ReceiveInput) error {
 	}
 	if !sameDestinationRoot(clean, a.discoveryRoot) {
 		a.discoveryRoot = clean
+		a.pendingRetainedStops = nil
 		a.deps.log("host.receive_discovery_root_changed", map[string]any{
 			"scan_seq":       a.retainedScanSeq + 1,
 			"retained_count": len(a.retainedOps),
@@ -230,6 +232,9 @@ func (a *Application) scanRetainedDirectoryLocked(root string) {
 				})
 			}
 		}
+		if selected {
+			a.pendingRetainedStops = nil
+		}
 		a.snapshotLocked()
 	})
 }
@@ -311,9 +316,11 @@ func (a *Application) applyRecoveryLocked(target receiveRecoveryTarget, rec *ret
 
 func (a *Application) registerRetainedLocked(rec *retainedReceiveRecord) {
 	a.retainedOps[rec.id] = rec
-	if a.isShareInstanceStoppedLocked(rec.shareInstance) {
-		a.retireStoppedRetainedLocked(rec)
+	var stops []engine.ReceiveStopEvidence
+	if sameDestinationRoot(rec.root, a.discoveryRoot) {
+		stops = a.pendingRetainedStops
 	}
+	a.retireStoppedRetainedLocked(rec, stops...)
 }
 
 func (a *Application) isRetainedDiscardingLocked(ret *retainedReceiveRecord) bool {
@@ -328,77 +335,47 @@ func (a *Application) claimRetainedLocked(ret *retainedReceiveRecord) *receiveTr
 	return newReceiveTransferFromRetained(ret)
 }
 
-func (a *Application) isShareInstanceStoppedLocked(instance catalog.ShareInstance) bool {
-	if instance.IsZero() {
-		return false
+// Each observation must justify retirement on its own. When none does,
+// report only a rejection that belongs to this share.
+func (ret *retainedReceiveRecord) assessStops(sender engine.ReceiveStopEvidence, stops []engine.ReceiveStopEvidence) engine.ReceiveStopAssessment {
+	if assessment := sender.Assess(ret.shareInstance, ret.originalScope); assessment.Covered() {
+		return assessment
 	}
-	_, stopped := a.stoppedShareInstances[instance]
-	return stopped
-}
-
-// stoppedPausedTransferState converts a paused transfer whose share link can
-// no longer continue into its terminal presentation state so dead records never
-// claim to be resumable. Clean pauses with already-published files surface as
-// Partial; zero-delivery or fault/inspection-bearing records surface as Failed.
-func stoppedPausedTransferState(publishedFiles uint64, hasLocalFault bool) ReceiveTransferState {
-	if publishedFiles > 0 && !hasLocalFault {
-		return ReceiveTransferPartial
-	}
-	return ReceiveTransferFailed
-}
-
-// markShareInstanceStoppedLocked promotes share termination to a ShareInstance-wide
-// authority so paused, failed, settling, and cross-restart retained transfers for
-// the same share never offer doomed resume or re-open actions, and automatically
-// retires idle scratch checkpoints so destination names and .part storage are freed
-// for a replacement link.
-func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInstance) {
-	if instance.IsZero() {
-		return
-	}
-	if _, already := a.stoppedShareInstances[instance]; !already {
-		a.stoppedShareInstances[instance] = struct{}{}
-		a.deps.log("host.receive_share_instance_stopped", map[string]any{
-			"share_instance": encodeIdentity(instance[:]),
-		})
-	}
-	for _, tr := range a.receives {
-		if tr.shareInstance != instance || tr.state == ReceiveTransferCompleted {
-			continue
+	var rejected engine.ReceiveStopAssessment
+	for _, stop := range stops {
+		assessment := stop.Assess(ret.shareInstance, ret.originalScope)
+		if assessment.Covered() {
+			return assessment
 		}
-		tr.restartOnSettle = nil
-		if tr.running() {
-			continue
-		}
-		tr.continuation = ReceiveContinuationShareStopped
-		tr.canRetry = false
-		tr.retryableAfterInspection = false
-		tr.restartReusableBytes = 0
-		if tr.state == ReceiveTransferPaused {
-			tr.state = stoppedPausedTransferState(tr.publishedFiles, tr.hasLocalFault())
-		}
-		a.retireStoppedTransferCheckpointLocked(tr)
-	}
-	for _, ret := range a.retainedOps {
-		if ret.shareInstance == instance {
-			a.retireStoppedRetainedLocked(ret)
+		if stop.Related(ret.shareInstance, ret.originalScope) {
+			rejected = assessment
 		}
 	}
+	return rejected
 }
 
 // Only new evidence for this task or termination of its own share can
 // trigger cleanup. Discovering another directory must not touch this volume.
-func (a *Application) retireStoppedRetainedLocked(ret *retainedReceiveRecord) {
-	if a.deps.discardReceive == nil || ret.running || a.isRetainedDiscardingLocked(ret) || ret.cleanupErr != nil {
+func (a *Application) retireStoppedRetainedLocked(ret *retainedReceiveRecord, stops ...engine.ReceiveStopEvidence) {
+	if a.deps.discardReceive == nil || a.isRetainedDiscardingLocked(ret) {
 		return
 	}
-	if ret.state != recovery.OperationIncomplete && ret.state != recovery.OperationResumable {
+	assessment := ret.assessStops(a.senderStops[ret.shareInstance], stops)
+	if !assessment.Covered() {
+		if assessment.Source != engine.ReceiveShareStopUnconfirmed {
+			a.logCheckpointDecision(ret.checkpointRef(), assessment, "retain", assessment.Reason())
+		}
+		return
+	}
+	if ret.running || ret.cleanupErr != nil || ret.delivery != nil || (ret.state != recovery.OperationIncomplete && ret.state != recovery.OperationResumable) {
+		a.logProtectedCheckpoint(ret, assessment)
 		return
 	}
 	if tr := a.materializeStoppedRetainedLocked(ret); tr != nil {
-		a.retireStoppedTransferCheckpointLocked(tr)
+		a.retireStoppedTransferCheckpointLocked(tr, assessment)
 		return
 	}
+	a.logCheckpointDecision(ret.checkpointRef(), assessment, "retire", assessment.Reason())
 	_ = a.discardRetainedLocked(ret, receivecontract.DiscardAllowProgressLoss, "")
 }
 
@@ -422,21 +399,17 @@ func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecor
 // retireStoppedTransferCheckpointLocked deletes a paused/failed transfer's
 // dead .windshare-tmp/<op>/ scratch container once its share has ended while
 // keeping the in-memory transfer row visible and one-click dismissible.
-func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferRecord) {
+func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferRecord, assessment engine.ReceiveStopAssessment) {
 	if a.deps.discardReceive == nil || tr.running() || tr.discarding() ||
 		!tr.retention.HasRetainedOutput() || tr.receiveOpID.IsZero() {
 		return
 	}
+	ref := tr.checkpointRef()
 	if tr.needsInspection || tr.attention != "" || tr.hasOutputCleanupError() {
-		a.deps.log("host.receive_stopped_checkpoint_preserved", map[string]any{
-			"operation_id":         tr.id,
-			"receive_operation_id": encodeIdentity(tr.receiveOpID[:]),
-			"needs_inspection":     tr.needsInspection,
-			"attention":            tr.attention,
-			"output_cleanup_error": tr.hasOutputCleanupError(),
-		})
+		a.logCheckpointDecision(ref, assessment, "retain", "inspection_required")
 		return
 	}
+	a.logCheckpointDecision(ref, assessment, "retire", assessment.Reason())
 	tr.discardKind = receiveDiscardAutoRetire
 	tr.discardPrompt = nil
 	root := tr.destinationRoot
@@ -446,10 +419,12 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		tr.discardKind = receiveDiscardNone
+		outcome := classifyReceiveDiscard(report, err)
+		a.logCheckpointDiscard(ref, report, outcome, err, false)
 		if a.closing || a.receives[tr.id] != tr {
 			return
 		}
-		switch classifyReceiveDiscard(report, err) {
+		switch outcome {
 		case receiveDiscardIncomplete:
 			a.applyReceiveDiscardIncompleteLocked(tr, report)
 		case receiveDiscardFailed:
@@ -578,6 +553,7 @@ func (a *Application) settleRetainedDiscardLocked(
 	sameRoot := sameDestinationRoot(a.discoveryRoot, root)
 	live := a.retainedOps[original.id]
 	outcome := classifyReceiveDiscard(report, discardErr)
+	a.logCheckpointDiscard(original.checkpointRef(), report, outcome, discardErr, !sameRoot)
 	switch outcome {
 	case receiveDiscardConfirmationRequired:
 		if live != nil && !live.running && live.delivery == nil {
@@ -616,17 +592,6 @@ func (a *Application) settleRetainedDiscardLocked(
 			tr.markDelivered(nil)
 			a.receives[tr.id] = tr
 		}
-	}
-	if !sameRoot || (live == nil && outcome != receiveDiscardRetired) {
-		fields := map[string]any{
-			"receive_operation_id": encodeIdentity(opID[:]),
-			"status":               string(report.Status),
-			"root_changed":         !sameRoot,
-		}
-		if discardErr != nil {
-			fields["error"] = discardErr.Error()
-		}
-		a.deps.log("host.receive_retained_discard_settled", fields)
 	}
 	a.reconcileRetainedOperationsLocked(root, opID)
 	a.snapshotLocked()

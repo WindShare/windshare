@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -330,12 +331,13 @@ func (outcome RecoveryOutcome) Retryable() bool {
 // Cause stays internal to package engine, which projects it into a closed
 // engine.Failure before invoking caller callbacks.
 type Pause struct {
-	Operation    receivecontract.OperationID
-	Recovery     RecoveryOutcome
-	Actions      []RecoveryAction
-	ItemFailures ItemFailures
-	Transfer     transfer.JobResult
-	Cause        error
+	RelayRetryAfter time.Duration
+	Operation       receivecontract.OperationID
+	Recovery        RecoveryOutcome
+	Actions         []RecoveryAction
+	ItemFailures    ItemFailures
+	Transfer        transfer.JobResult
+	Cause           error
 }
 
 func (pause Pause) Allows(action RecoveryAction) bool {
@@ -355,25 +357,38 @@ type operationSettlement struct {
 	priorRuntimeCleanup    error
 	trailingRuntimeCleanup error
 	trailingOutputCleanup  error
+	removedCheckpoints     uint64
 	operation              receivecontract.OperationID
 	shareInstance          catalog.ShareInstance
+	linkScope              receivecontract.RecoveryScope
+	originalScope          receivecontract.RecoveryScope
 	hasRetention           bool
 	retention              ProgressRetention
 	outputNonIdle          bool
 	pauseErr               error
 }
 
-func (s *operationSettlement) beginAttempt(outcome attemptOutcome) task.Completion[Result] {
+func (s *operationSettlement) beginAttempt(outcome attemptOutcome, scope receivecontract.RecoveryScope, input *preparedRequest, deps *Dependencies) task.Completion[Result] {
 	s.attempt = outcome
 	s.trailingRuntimeCleanup = nil
 	s.trailingOutputCleanup = nil
+	s.removedCheckpoints = 0
 	s.operation = receivecontract.OperationID{}
 	s.shareInstance = catalog.ShareInstance{}
+	s.linkScope = scope
+	s.originalScope = receivecontract.RecoveryScope{}
 	s.hasRetention = false
 	s.retention = RetentionNone
 	s.outputNonIdle = false
 	s.pauseErr = nil
-	return s.settle()
+	completed := s.settle()
+	if completed.Value.Recovery.ShareStop == ShareStopRelays && !scope.IsZero() {
+		// Later close failures re-run settlement. Use the same proof even if
+		// the directory changes while the destination is being released.
+		s.linkScope = input.relayStopScope(deps, scope)
+		completed.Value.LinkScope = s.linkScope
+	}
+	return completed
 }
 
 func (s *operationSettlement) recordRetry() {
@@ -401,6 +416,14 @@ func (s *operationSettlement) settle() task.Completion[Result] {
 	})
 	if !s.operation.IsZero() {
 		completed.Value.Operation = s.operation
+		completed.Value.OriginalScope = s.originalScope
+	}
+	if completed.Value.Recovery.ShareStopped() {
+		completed.Value.LinkScope = s.linkScope
+		completed.Value.StoppedCheckpointsRemoved = s.removedCheckpoints
+		if s.retention == RetentionDiscarded {
+			completed.Value.StoppedCheckpointsRemoved++
+		}
 	}
 	if completed.Value.ShareInstance.IsZero() && !s.shareInstance.IsZero() {
 		completed.Value.ShareInstance = s.shareInstance
@@ -448,6 +471,11 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		if retained.authority == nil {
 			return
 		}
+		if input.session == nil && completed.Value.Recovery.ShareStopped() && !retained.scope.IsZero() &&
+			completed.Value.Recovery.Reason != RecoveryContractFailure {
+			state.discardStoppedCheckpoints(retained.authority, completed.Value.StopEvidence(), deps.Control)
+			completed = state.settle()
+		}
 		if err := retained.authority.Close(); err != nil {
 			if isRetiredWithoutInspection(completed, retained) {
 				// The scratch control directory is already retired from disk
@@ -461,9 +489,9 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		}
 	}()
 	for attemptNumber := uint64(1); ; attemptNumber++ {
-		completed = state.beginAttempt(attempt(ctx, input, deps, &retained))
-		if cleanCompletedAttempt(completed) ||
-			retained.operation == nil || !retained.operation.Valid() {
+		outcome := attempt(ctx, input, deps, &retained)
+		completed = state.beginAttempt(outcome, retained.scope, &input, &deps)
+		if cleanCompletedAttempt(completed) || retained.operation == nil || !retained.operation.Valid() {
 			return
 		}
 		control := settleRetainedOutput(&completed, &state, &retained, deps.Control)
@@ -471,6 +499,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		actions := pauseActions(recovery, control != nil)
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_evaluated", diagnostics.Fields{
 			"operation":           diagnostics.Identity(completed.Value.Operation.Bytes()),
+			"share_instance_id":   diagnostics.Identity(state.shareInstance.Bytes()),
 			"attempt":             diagnostics.Uint(attemptNumber),
 			"outcome":             diagnostics.Text(completed.Outcome.String()),
 			"failure_class":       diagnostics.Text(completed.FailureClass.String()),
@@ -489,12 +518,13 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 			return
 		}
 		paused := Pause{
-			Operation:    completed.Value.Operation,
-			Recovery:     recovery,
-			Actions:      actions,
-			ItemFailures: completed.Value.ItemFailures,
-			Transfer:     completed.Value.Transfer,
-			Cause:        completed.Err,
+			RelayRetryAfter: state.attempt.cooldowns.RetryAfter(),
+			Operation:       completed.Value.Operation,
+			Recovery:        recovery,
+			Actions:         actions,
+			ItemFailures:    completed.Value.ItemFailures,
+			Transfer:        completed.Value.Transfer,
+			Cause:           completed.Err,
 		}
 		action, err := request.OnPause(ctx, paused)
 		if ctx.Err() != nil {
@@ -507,7 +537,9 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		}
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_decision", diagnostics.Fields{
 			"operation": diagnostics.Identity(paused.Operation.Bytes()), "action": diagnostics.Text(action.String()),
-			"reason": diagnostics.Text(recovery.Reason.String()), "retention": diagnostics.Text(recovery.Retention.String()),
+			"relay_retry_after_ms": diagnostics.Millis(state.attempt.cooldowns.RetryAfter()),
+			"share_instance_id":    diagnostics.Identity(state.shareInstance.Bytes()),
+			"reason":               diagnostics.Text(recovery.Reason.String()), "retention": diagnostics.Text(recovery.Retention.String()),
 			"verified_bytes": diagnostics.Uint(paused.Transfer.Progress.VerifiedBytes),
 		}))
 		switch action {
@@ -515,6 +547,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 			return
 		case RecoveryRetry:
 			state.recordRetry()
+			deps.Recovery.Cooldowns = state.attempt.cooldowns
 			continue
 		case RecoveryDiscard:
 			_ = discardRetainedOperation(&completed, &state, control, ctx)
@@ -543,9 +576,14 @@ func cleanCompletedAttempt(completed task.Completion[Result]) bool {
 // rather than retained on-disk output state.
 func isRetiredWithoutInspection(completed task.Completion[Result], retained getOutputPreparation) bool {
 	recovery := completed.Value.Recovery
-	return !recovery.NeedsInspection() &&
-		!recovery.Retention.HasRetainedOutput() &&
-		retained.operation != nil &&
+	if recovery.NeedsInspection() || recovery.Retention.HasRetainedOutput() {
+		return false
+	}
+	if completed.Value.StoppedCheckpointsRemoved > 0 && completed.Value.Operation.IsZero() {
+		// Pre-join cleanup has already released every per-task lease.
+		return true
+	}
+	return retained.operation != nil &&
 		retained.operation.Control != nil &&
 		retained.operation.Control.Retirement() == output.OperationRetired
 }
@@ -558,12 +596,22 @@ func settleRetainedOutput(
 ) output.OperationControl {
 	state.operation = retained.operation.Intent.OperationID()
 	state.shareInstance = retained.operation.Intent.ShareInstance()
+	state.originalScope = retained.operation.RecoveryScope
+	traceSkipped := func(reason string) {
+		if completed.Value.Recovery.ShareStopped() {
+			assessment := completed.Value.StopEvidence().Assess(state.shareInstance, state.originalScope)
+			assessment.traceDecision(taskControl, state.operation, state.shareInstance, "retain", reason)
+		}
+	}
 	control := retained.operation.Control
 	if control == nil {
 		if !completedDirectTreeResult(completed.Value.Transfer) && completed.Value.Recovery.Retention == RetentionNone {
 			state.setRetention(RetentionCheckpoints)
 		}
 		*completed = state.settle()
+		if completed.Value.Recovery.Retention.HasRetainedOutput() {
+			traceSkipped("control_unavailable")
+		}
 		return nil
 	}
 	// Derive on-disk retention directly from the operation's retirement state
@@ -573,6 +621,9 @@ func settleRetainedOutput(
 	if retirement := control.Retirement(); retirement != output.OperationRetained {
 		state.setRetention(cleanupRetention(retirement))
 		*completed = state.settle()
+		if completed.Value.Recovery.CleanupPending() {
+			traceSkipped("cleanup_pending")
+		}
 		return nil
 	}
 	if completedDirectTreeResult(completed.Value.Transfer) {
@@ -590,6 +641,7 @@ func settleRetainedOutput(
 		// erasing Reason, ShareStop, or SourceDrift.
 		state.outputNonIdle = true
 		*completed = state.settle()
+		traceSkipped("output_busy")
 		return nil
 	}
 	*completed = state.settle()
@@ -597,7 +649,19 @@ func settleRetainedOutput(
 	finishedMissingSelection := result.Recovery.Reason == RecoverySelectionMissing &&
 		result.Transfer.OnlyMissingSelectionTargets()
 	uncontinuable := result.Recovery.NeedsNewLink() || finishedMissingSelection
-	if !uncontinuable || result.Recovery.NeedsInspection() {
+	if result.Recovery.ShareStopped() {
+		assessment := result.StopEvidence().Assess(state.shareInstance, state.originalScope)
+		if !assessment.Covered() {
+			// A valid resume through fewer routes cannot authorize deletion.
+			assessment.traceDecision(taskControl, state.operation, state.shareInstance, "retain", assessment.Reason())
+			return nil
+		}
+		if result.Recovery.NeedsInspection() {
+			assessment.traceDecision(taskControl, state.operation, state.shareInstance, "retain", "inspection_required")
+			return control
+		}
+		assessment.traceDecision(taskControl, state.operation, state.shareInstance, "retire", assessment.Reason())
+	} else if !uncontinuable || result.Recovery.NeedsInspection() {
 		return control
 	}
 	// Terminal uncontinuable outcomes (confirmed share stop, pure
@@ -621,6 +685,7 @@ func settleRetainedOutput(
 	result = &completed.Value
 	taskControl.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
 		"operation":           diagnostics.Identity(result.Operation.Bytes()),
+		"share_instance_id":   diagnostics.Identity(state.shareInstance.Bytes()),
 		"reason":              diagnostics.Text(result.Recovery.Reason.String()),
 		"retention":           diagnostics.Text(result.Recovery.Retention.String()),
 		"cleanup_scope":       diagnostics.Text(result.CleanupScope.String()),
@@ -628,9 +693,22 @@ func settleRetainedOutput(
 		"source_drift":        diagnostics.Text(result.Recovery.SourceDrift.String()),
 		"inspection_required": diagnostics.Bool(result.Recovery.NeedsInspection()),
 		"cleanup_pending":     diagnostics.Bool(result.Recovery.CleanupPending()),
+		"cleanup_result":      diagnostics.Text(retirementResult(result.Recovery.Retention)),
 		"failed":              diagnostics.Bool(err != nil),
 	}))
 	return nil
+}
+
+// Retention reflects the on-disk outcome even when releasing a handle failed.
+func retirementResult(retention ProgressRetention) string {
+	switch retention {
+	case RetentionNone, RetentionDiscarded:
+		return "removed"
+	case RetentionCleanupPending, RetentionCleanupReview:
+		return "pending"
+	default:
+		return "failed"
+	}
 }
 
 func discardRetainedOperation(

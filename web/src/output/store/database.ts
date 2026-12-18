@@ -97,6 +97,15 @@ export class ReceiveStore {
     })
   }
 
+  /** A terminal task and removal of its resumable ranges must survive a page close together. */
+  async putTaskAndDeleteFiles(task: ReceiveTaskRecord, ids: readonly string[]): Promise<void> {
+    await this.#run([TASKS_STORE, FILES_STORE], 'readwrite', tx => {
+      tx.objectStore(TASKS_STORE).put(task)
+      const files = tx.objectStore(FILES_STORE)
+      for (const id of ids) files.delete(id)
+    })
+  }
+
   async deleteFiles(ids: readonly string[]): Promise<void> {
     if (ids.length === 0) return
     await this.#run(FILES_STORE, 'readwrite', tx => {

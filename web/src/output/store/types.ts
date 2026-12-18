@@ -1,3 +1,4 @@
+import type { RecoveryScope } from '../../transfer/recovery-scope'
 import type { ByteRange } from '../../content/geometry'
 import type { ReceiveOperationDisplay } from '../model/operation-display'
 import type { SaveBackendKind } from '../model/offers'
@@ -41,14 +42,17 @@ export type FSATargetRecord =
       reservedFile: FSAReservedFile
     }>
 
-export interface OPFSTargetRecord {
-  readonly kind: 'opfs'
-  readonly objectName: string
-  readonly fileName: string
-  readonly isZip: boolean
-  readonly allocatedLength: bigint
-  readonly sealedSize?: bigint
-}
+export type OPFSTargetRecord = Readonly<{
+  kind: 'opfs'
+  objectName: string
+  fileName: string
+  allocatedLength: bigint
+  sealedSize?: bigint
+}> & (
+  | Readonly<{ isZip: false }>
+  // Browser downloads can outlive the task lock and there is no completion acknowledgement.
+  | Readonly<{ isZip: true; zipPayloadAccess: 'private' | 'browser-shared' }>
+)
 
 export interface PortableTargetRecord {
   readonly kind: 'portable'
@@ -66,6 +70,7 @@ export interface SafeRenamedDirectoryRecord {
 export interface ReceiveTaskRecord {
   readonly taskId: string
   readonly shareInstance: string
+  readonly recoveryScope?: RecoveryScope
   readonly selectionKey: string
   readonly selection: SelectionSpec
   readonly artifact: ResolvedArtifactSpec
@@ -125,6 +130,17 @@ export function toRangeTuples(ranges: readonly ByteRange[]): readonly CompletedR
 
 export function fromRangeTuples(tuples: readonly CompletedRangeTuple[]): readonly ByteRange[] {
   return Object.freeze(tuples.map(([start, end]) => Object.freeze({ start, end })))
+}
+
+/** A pending FSA publication can still recover its prior on-disk checkpoint.
+ * Completed files survive terminal settlement and empty slots have no payload. */
+export function hasUnfinishedCheckpoints(files: Iterable<ReceiveFileRecord>): boolean {
+  for (const file of files) {
+    if (file.status === 'completed' || file.zipEntry?.kind === 'directory') continue
+    const ranges = file.fsaPendingPublish?.ranges ?? file.completedRanges
+    if (ranges.some(([start, end]) => end > start)) return true
+  }
+  return false
 }
 
 export interface StoredTaskFileSummary {

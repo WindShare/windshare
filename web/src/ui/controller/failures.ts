@@ -1,8 +1,9 @@
 import type { SingleFileDownloadOutcome } from '../../application/receive/contracts'
 import { ReplacementFileNotFoundError } from '../../application/browser-share/source-replacement'
+import { OpfsQuotaAlternativeError } from '../../application/receive/session-opener'
 import { ReceiveBlockedError, SaveUnavailableError } from '../../application/receive/single-file'
 import { CryptoError } from '../../crypto/errors'
-import { InitialDescriptorAuthenticationError, isRelayAccessDenied } from '../../receiver/recovery-failure'
+import { confirmedShareEnd, InitialDescriptorAuthenticationError, isRelayAccessDenied } from '../../receiver/recovery-failure'
 import { FSARestoreTargetMissingError } from '../../output/model'
 import { PreviewRevisionChangedError } from '../../preview/preview'
 import {
@@ -49,6 +50,9 @@ export function mapReceiverFailure(
   error: unknown,
   publicError: (error: unknown) => string,
 ): ReceiverFailure {
+  if (error instanceof OpfsQuotaAlternativeError) {
+    return Object.freeze({ kind: 'save-alternative', choice: error.choice, retry: error.retry })
+  }
   if (error instanceof SaveUnavailableError) {
     return Object.freeze({ kind: 'save-unavailable', reason: error.reason })
   }
@@ -102,6 +106,7 @@ export function outcomeFailure(
 }
 
 export function joinFailure(error: unknown, detail: string): ShareJoinFailure {
+  if (confirmedShareEnd(error) !== null) return Object.freeze({ kind: 'shareEnded', detail })
   if (isRelayAccessDenied(error)) return Object.freeze({ kind: 'relayAccessDenied', detail })
   if (error instanceof InitialDescriptorAuthenticationError) return Object.freeze({ kind: 'invalidLink', detail })
   if (catalogCapacityReason(error) === 'browser-catalog-limit') {

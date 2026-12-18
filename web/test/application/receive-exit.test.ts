@@ -3,6 +3,7 @@ import type { JoinedBrowserShare } from '../../src/application/browser-share/gat
 import { ReceiveCoordinator, type ReceiveCoordinatorOptions } from '../../src/application/receive/coordinator'
 import { DISCONNECT_CHECKPOINT_DELAY_MS } from '../../src/application/receive/disconnect-checkpoint-guard'
 import { ReceiveStorage, type ReceiveStoreAccess } from '../../src/application/receive/receive-storage'
+import * as sessionOpener from '../../src/application/receive/session-opener'
 import * as outputContract from '../../src/output/backends/contract'
 import type { NativeObjectTarget } from '../../src/output/native-object/contracts'
 import { createMemoryOPFSEnv } from '../output/opfs-fixture'
@@ -153,7 +154,7 @@ describe('receive session shutdown', () => {
     const f = fixture(), { env, root } = createMemoryOPFSEnv()
     const receive = f.coordinator({ opfsEnv: env }), base = pausedTask(f)
     const stale = { ...base, taskId: 'stale', backend: 'opfs' as const,
-      target: { kind: 'opfs' as const, objectName: 'stale.part', fileName: 'data.bin', isZip: false, allocatedLength: 8n },
+      target: { kind: 'opfs', objectName: 'stale.part', fileName: 'data.bin', isZip: false, allocatedLength: 8n } as const,
       lifecycle: transitionReceiveState(initialReceiveState('stale'), { kind: 'downloading' }) }
     const dir = await root.getDirectoryHandle('windshare-tasks', { create: true })
     await dir.getFileHandle(stale.target.objectName, { create: true })
@@ -555,17 +556,16 @@ describe('unsettled settlement failure reconciliation', () => {
     })
     const onActionError = vi.fn()
     const receive = f.coordinator({ opfsEnv, onActionError })
-    const listTaskFiles = f.memory.listTaskFiles.bind(f.memory)
-    let intercepted = false
-    vi.spyOn(f.memory, 'listTaskFiles').mockImplementation(async id => {
-      if (!intercepted && f.memory.tasks.get(id)?.lifecycle.kind === 'ready-to-save') {
-        intercepted = true
-        // Cache the already-committed ready-to-save row while the task is still locally owned so
-        // the post-close silent refresh sees no inventory diff and relies on post-refresh reconcile.
+    const open = sessionOpener.openNewOutputSession
+    vi.spyOn(sessionOpener, 'openNewOutputSession').mockImplementationOnce(async input => {
+      const session = await open(input)
+      vi.spyOn(session, 'settle').mockImplementationOnce(async () => {
+        // Cache the committed row under the task lock. After release the inventory won't
+        // change, so reconciliation must still restore the durable ready-to-save state.
         await receive.loadRetained()
-        throw new DOMException('transient read failure', 'DataError')
-      }
-      return listTaskFiles(id)
+        throw new DOMException('transient settlement failure', 'DataError')
+      })
+      return session
     })
 
     f.reconnect()

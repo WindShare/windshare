@@ -77,8 +77,14 @@ maintain fork customizations—run **Deploy private relay (main source)** manual
 the Actions variable `CLOUDFLARE_AUTO_DEPLOY_MAIN` to `true` to deploy relay or frontend
 source changes automatically on push/sync to `main`.
 
-Keep the account, Worker name and both hostnames stable. Updates preserve the `SHARES` and
-`ACCESS` SQLite namespaces and permanent STOP state. Failed uploads can be retried with the
+Deployments predating share record v8 and Access registration epochs cannot be
+updated in place. The deployer checks the storage format before upload. Use a
+new Worker name and unused routes for fresh `SHARES` and `ACCESS` namespaces.
+To reuse names, retire the old deployment first, including the `-console` Worker
+on workers.dev. Enroll devices again. Existing shares and keys do not carry over.
+
+For subsequent updates, keep the account, Worker name and both hostnames stable. Updates preserve the `SHARES` and
+`ACCESS` SQLite namespaces and unexpired STOP receipts. Failed uploads can be retried with the
 same settings. Unmanaged names or changed storage bindings fail explicitly instead of replacing
 another deployment.
 

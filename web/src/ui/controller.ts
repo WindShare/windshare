@@ -1,4 +1,4 @@
-import { blockedAdmission, terminalConnectionBlock } from '../application/receive/admission'
+import { blockedAdmission } from '../application/receive/admission'
 import { SelectionPolicy } from '../catalog/selection'
 import { BrowserReceiverGateway, type BrowsePage, type JoinedBrowserShare } from '../application/browser-share/gateway'
 import { JoinedShareObservation } from '../application/browser-share/joined-observation'
@@ -105,7 +105,7 @@ export class ReceiverController {
         // Admission changes can notify synchronously, including on rollback to an ended share.
         const next = Object.freeze({ ...this.#snapshot, ...session })
         this.#snapshot = next
-        this.#receive.observeConnection(terminalConnectionBlock(session.connection))
+        this.#receive.setForegroundConnection(session.connection)
         if (this.#snapshot === next) this.#publish(next)
       },
       onCatalogScanProgress: (joined, progress) => this.#browse.catalogScanProgress(joined, progress),
@@ -538,7 +538,7 @@ export class ReceiverController {
     if (target?.imageBlob === undefined || target.entry.idText !== share.file.id) return null
     const offers = snapshot.output.offers
     if (offers?.kind !== 'ready') return null
-    const choices = [offers.primary, ...offers.alternatives, ...(offers.zip === null ? [] : [offers.zip])]
+    const choices = [offers.primary, ...offers.alternatives]
     return choices.find(choice => choice.backend === 'portable' && choice.artifactKind === 'original-file')?.choiceId ?? null
   }
 
@@ -571,6 +571,8 @@ export class ReceiverController {
     const runtime = this.#receive.getSnapshot()
     return Object.freeze({
       ...snapshot,
+      error: runtime.activation && typeof snapshot.error === 'object' && snapshot.error?.kind === 'save-alternative'
+        ? null : snapshot.error,
       output: presentReceiveOutput(runtime, this.#language()),
       progress: receiverProgressSnapshot(runtime.progress),
       retained: runtime.retained,

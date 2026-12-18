@@ -87,8 +87,21 @@ impl<O: Observer> ShareRelay<O> {
         gate: &mut impl RoleGate,
     ) -> RelayStep {
         let mut step = RelayStep::default();
-        self.expire(now, &mut step);
-        let result = self.apply(input, now, &mut step, gate);
+        // A termination must reach the lifecycle before a synthetic timer event.
+        // Only an admitted handshake can produce that event and it checks its own expiry.
+        let result = if self
+            .lifecycle
+            .deadline()
+            .is_some_and(|deadline| now >= deadline)
+            && self.is_termination_request(&input)
+        {
+            let result = self.apply(input, now, &mut step, gate);
+            self.expire(now, &mut step);
+            result
+        } else {
+            self.expire(now, &mut step);
+            self.apply(input, now, &mut step, gate)
+        };
         self.flush_lifecycle();
         self.progress_stop(now, &mut step);
         self.start_work(now, &mut step);
@@ -255,6 +268,9 @@ impl<O: Observer> ShareRelay<O> {
     }
 
     fn expire(&mut self, now: crate::clock::UnixMillis, step: &mut RelayStep) {
+        if self.lifecycle.stop_expired(now) {
+            self.lifecycle_event(crate::lifecycle::Event::Tick, None, now, step);
+        }
         while let Some((_, key)) = self.next_deadline().filter(|(at, _)| *at <= now) {
             match key {
                 Key::Lifecycle => {}

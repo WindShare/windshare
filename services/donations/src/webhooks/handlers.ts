@@ -40,11 +40,11 @@ import {
   parseAfdianWebhookPayload,
   parseKofiFormDataObject,
   parseKofiWebhookPayload,
-  parseNowPaymentsIpnPayload,
   verifyKofiWebhookToken,
-  verifyNowPaymentsSignature,
+  verifyNowPaymentsIpn,
   type AfdianOrderRecord,
   type KofiWebhookPayload,
+  type NowPaymentsIpnPayload,
 } from '../verify'
 
 const AFDIAN_PAID_STATUS = 2
@@ -365,7 +365,7 @@ async function verifyAndParseNowPaymentsRequest(
   request: Request,
   ipnSecret: string,
 ): Promise<
-  | { readonly ok: true; readonly ipn: ReturnType<typeof parseNowPaymentsIpnPayload> & { readonly ok: true } }
+  | { readonly ok: true; readonly ipn: NowPaymentsIpnPayload }
   | { readonly ok: false; readonly response: Response }
 > {
   if (!hasMediaType(request, 'application/json')) {
@@ -391,18 +391,14 @@ async function verifyAndParseNowPaymentsRequest(
     return { ok: false, response: jsonResponse({ error: 'invalid_payload' }, 400, NO_STORE_HEADERS) }
   }
 
-  if (!verifyNowPaymentsSignature(rawObject, signature, ipnSecret)) {
-    logWebhookRejected({ provider: 'nowpayments', reason: 'invalid_signature' })
+  const verified = verifyNowPaymentsIpn(rawObject, signature, ipnSecret)
+  if (verified.ok) return verified
+
+  logWebhookRejected({ provider: 'nowpayments', reason: verified.reason })
+  if (verified.reason === 'invalid_signature') {
     return { ok: false, response: jsonResponse({ error: 'forbidden' }, 403, NO_STORE_HEADERS) }
   }
-
-  const parsed = parseNowPaymentsIpnPayload(rawObject)
-  if (!parsed.ok) {
-    logWebhookRejected({ provider: 'nowpayments', reason: 'invalid_payload' })
-    return { ok: false, response: jsonResponse({ error: 'invalid_payload' }, 400, NO_STORE_HEADERS) }
-  }
-
-  return { ok: true, ipn: parsed }
+  return { ok: false, response: jsonResponse({ error: 'invalid_payload' }, 400, NO_STORE_HEADERS) }
 }
 
 export async function handleNowPaymentsWebhook(
@@ -417,7 +413,7 @@ export async function handleNowPaymentsWebhook(
   const verified = await verifyAndParseNowPaymentsRequest(request, env.NOWPAYMENTS_IPN_SECRET)
   if (!verified.ok) return verified.response
 
-  const { ipn } = verified.ipn
+  const { ipn } = verified
   logWebhookReceived({
     provider: 'nowpayments',
     externalId: ipn.paymentId,

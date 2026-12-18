@@ -9,6 +9,7 @@ import type { ReceiveStore } from '../store/database'
 import {
   fileRecordId,
   fromRangeTuples,
+  hasUnfinishedCheckpoints,
   toRangeTuples,
   type ReceiveFileRecord,
   type ZipEntryLayoutRecord,
@@ -33,9 +34,14 @@ const DIR_ENTRY_PREFIX = '__dir__:'
 // Match the worker client's chunk ceiling so each finalization batch maps to one worker write.
 const FINALIZE_WRITE_BATCH_BYTES = NATIVE_WRITE_CHUNK_BYTES
 /** Small partial ZIP exports copy payload bytes into RAM so resume/delete cannot cancel the handoff. */
-export const PARTIAL_ZIP_DETACH_MAX_BYTES = 16n * 1024n * 1024n
+const PARTIAL_ZIP_DETACH_MAX_BYTES = 16n * 1024n * 1024n
 
-export interface PartialZipBlobOptions {
+export interface PreparedPartialZip {
+  readonly blob: Blob
+  readonly backing: 'detached' | 'source-file'
+}
+
+interface PartialZipOptions {
   readonly detachMaxBytes?: bigint
   readonly signal?: AbortSignal
 }
@@ -114,6 +120,10 @@ export class ProgressiveZipWriter {
 
   get allocatedLength(): bigint {
     return this.#allocatedLength
+  }
+
+  hasUnfinishedCheckpoints(): boolean {
+    return hasUnfinishedCheckpoints(this.#entries.values())
   }
 
   completedFile(fileId: string): CompletedOutputFile | undefined {
@@ -316,21 +326,47 @@ export class ProgressiveZipWriter {
     opened: OpenedProgressiveZipFile,
     ranges: readonly ByteRange[],
   ): Promise<void> {
+    const updated = await this.#finishMember(opened, ranges)
+    await this.#io.checkpoint('zip-file-commit', () => this.#store.putFile(updated))
+    this.#entries.set(updated.fileId, updated)
+  }
+
+  async commitSingleFile(
+    opened: OpenedProgressiveZipFile,
+    ranges: readonly ByteRange[],
+    persist: (member: StoredZipMember, sealedSize: bigint) => Promise<void>,
+  ): Promise<void> {
+    // The only member and its central directory must survive a tab close together.
+    if (this.#entries.size !== 1 || !this.#entries.has(opened.record.fileId)) {
+      throw new Error('Single-file ZIP requires exactly one member')
+    }
+    const member = await this.#finishMember(opened, ranges)
+    const sealedSize = await this.#writeTail([member])
+    await this.#io.checkpoint('zip-single-file-commit', () => persist(member, sealedSize))
+    this.#entries.set(member.fileId, member)
+  }
+
+  async #finishMember(
+    opened: OpenedProgressiveZipFile,
+    ranges: readonly ByteRange[],
+  ): Promise<StoredZipMember> {
     const crc32 = completeZipEntryCrc(opened.crcRanges, opened.plan.exactSize)
     if (crc32 === undefined) {
       throw new Error('ZIP file payload CRC ranges are incomplete at commit')
     }
     const descriptor = encodeZipDataDescriptor(opened.plan, crc32)
     await this.#io.writeAt(opened.record.zipEntry.descriptorOffset, descriptor)
-    const updated = buildUpdatedZipFileRecord(opened, ranges, 'completed', crc32)
-    await this.#io.checkpoint('zip-file-commit', () => this.#store.putFile(updated))
-    this.#entries.set(updated.fileId, updated)
+    return buildUpdatedZipFileRecord(opened, ranges, 'completed', crc32)
   }
 
   /** Appends Central Directory + EOCD records to the OPFS file and returns its exact sealed length. */
   async finalize(): Promise<bigint> {
-    const ordered = completedZipMembers(this.#entries.values())
+    const size = await this.#writeTail(completedZipMembers(this.#entries.values()))
+    await this.#io.flush()
+    return size
+  }
 
+  async #writeTail(ordered: readonly StoredZipMember[]): Promise<bigint> {
     const tail = new BatchedTailWriter(this.#io, this.#allocatedLength, FINALIZE_WRITE_BATCH_BYTES)
     const centralStart = tail.offset
     let centralBytes = 0n
@@ -354,7 +390,6 @@ export class ProgressiveZipWriter {
     }
     await tail.flush()
     await this.#io.truncate(tail.offset)
-    await this.#io.flush()
     return tail.offset
   }
 }
@@ -452,11 +487,11 @@ function buildUpdatedZipFileRecord(
  * resume writes or cleanup cannot invalidate an in-flight browser download; larger exports retain
  * zero-copy `File.slice()` references to stay within tab memory budgets.
  */
-export async function buildPartialZipBlob(
+export async function preparePartialZipExport(
   sourceFile: File,
   files: readonly ReceiveFileRecord[],
-  options?: PartialZipBlobOptions,
-): Promise<Blob> {
+  options?: PartialZipOptions,
+): Promise<PreparedPartialZip> {
   const detachMaxBytes = options?.detachMaxBytes ?? PARTIAL_ZIP_DETACH_MAX_BYTES
   if (detachMaxBytes < 0n) {
     throw new RangeError('Partial ZIP detach byte limit must be non-negative')
@@ -502,7 +537,10 @@ export async function buildPartialZipBlob(
   for (const tail of [ends.zip64End, ends.zip64Locator, ends.classicEnd]) {
     if (tail !== undefined) parts.push(tail)
   }
-  return new Blob(parts, { type: 'application/zip' })
+  return {
+    blob: new Blob(parts, { type: 'application/zip' }),
+    backing: detachPayloads ? 'detached' : 'source-file',
+  }
 }
 
 function completedPayloadBytes(entries: readonly StoredZipMember[]): bigint {

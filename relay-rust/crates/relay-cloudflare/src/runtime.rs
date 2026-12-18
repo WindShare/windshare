@@ -120,8 +120,8 @@ impl<O: Observer> Runtime<O> {
         self.flush(host)
     }
 
-    pub const fn registration_credential(&self) -> Option<[u8; 16]> {
-        match self.relay.registration_attribution() {
+    pub fn registration_credential(&self, now: UnixMillis) -> Option<[u8; 16]> {
+        match self.relay.access_at(now).attribution() {
             Some(windshare_relay_core::access::Attribution::Credential { credential, .. }) => {
                 Some(credential)
             }
@@ -129,8 +129,21 @@ impl<O: Observer> Runtime<O> {
         }
     }
 
-    pub fn deadline(&self) -> Option<UnixMillis> {
+    pub fn can_collect(&self) -> bool {
+        self.authority.is_none() && self.deadline().is_none() && self.attachments.is_empty()
+    }
+
+    pub fn live_deadline(&self) -> Option<UnixMillis> {
         self.relay.deadline()
+    }
+
+    pub fn deadline(&self) -> Option<UnixMillis> {
+        // Each object owns its SQLite database. An abandoned receipt cannot
+        // rely on a later request to trigger physical reclamation.
+        self.live_deadline()
+            .into_iter()
+            .chain(self.relay.receipt_expiry())
+            .min()
     }
 
     fn disconnect(&mut self, host: &mut impl Host, connection: ConnectionRef) -> Result<()> {

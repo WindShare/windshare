@@ -129,6 +129,9 @@ function failedStage(
   if (reason === 'cancelled') {
     return stage('cancelled', t.cancelled, t.discardedHint, reason)
   }
+  if (reason === 'share-stopped') {
+    return stage('failed', t.shareEnded, t.shareEndedHint, reason)
+  }
   if (reason === 'session-ended') {
     return stage('failed', t.newAttempt, t.sessionEnded, reason)
   }

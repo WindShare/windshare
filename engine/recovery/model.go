@@ -178,6 +178,7 @@ type FinalizedDelivery struct {
 // RetainedMetadata projects privacy-safe intent and progress facts already
 // stored in the receiver's local journal (never read keys or share links).
 type RetainedMetadata struct {
+	RecoveryScope     receivecontract.RecoveryScope `json:"-"`
 	ShareInstance     catalog.ShareInstance
 	DestinationName   string
 	PhysicalName      string

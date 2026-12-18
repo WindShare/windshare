@@ -35,6 +35,7 @@ const (
 )
 
 type Config struct {
+	RecoveryScope     receivecontract.RecoveryScope
 	RootPath          string
 	CreateRoot        bool
 	RestartCheckpoint string
@@ -57,6 +58,7 @@ const (
 // Authority owns one caller-selected destination container across destination
 // binding, operation lookup/creation, and active receive session lifecycle.
 type Authority struct {
+	recoveryScope     receivecontract.RecoveryScope
 	rootPath          string
 	createRoot        bool
 	restartCheckpoint string
@@ -135,6 +137,7 @@ func (l ActiveLookup) BlockingOperation() receivecontract.OperationID {
 
 func New(cfg Config) (*Authority, error) {
 	return &Authority{
+		recoveryScope:     cfg.RecoveryScope,
 		rootPath:          cfg.RootPath,
 		createRoot:        cfg.CreateRoot,
 		diagnostics:       cfg.Diagnostics,
@@ -263,7 +266,7 @@ func (a *Authority) selectByIDLocked(
 	if err != nil || early.kind != 0 {
 		return early, err
 	}
-	return a.reopenClaimedLocked(ctx, selection, claimed, true)
+	return a.reopenClaimedLocked(ctx, claimed, selectionMatch(selection), true)
 }
 
 func (a *Authority) claimByIDUnderDirLock(
@@ -293,16 +296,22 @@ func (a *Authority) selectAutomaticLocked(
 	ctx context.Context,
 	selection transfer.SelectionSpec,
 ) (ActiveLookup, error) {
-	claimed, early, err := a.claimAutomaticUnderDirLock(ctx, selection)
+	claimed, early, err := a.claimAutomaticUnderDirLock(ctx, selectionMatch(selection))
+	if err == nil && early.kind == LookupNotFound {
+		adm := &pendingAdmission{selection: selection}
+		a.admission = adm
+		a.stage = stageLookupHeld
+		return ActiveLookup{authority: a, kind: LookupCreateReady, admission: adm}, nil
+	}
 	if err != nil || early.kind != 0 {
 		return early, err
 	}
-	return a.reopenClaimedLocked(ctx, selection, claimed, false)
+	return a.reopenClaimedLocked(ctx, claimed, selectionMatch(selection), false)
 }
 
 func (a *Authority) claimAutomaticUnderDirLock(
 	ctx context.Context,
-	selection transfer.SelectionSpec,
+	match func(taskHeader) bool,
 ) (claimedTask, ActiveLookup, error) {
 	dirLock, err := containerfs.AcquireDirLock(a.root)
 	if err != nil {
@@ -312,26 +321,20 @@ func (a *Authority) claimAutomaticUnderDirLock(
 
 	ctrlDir, err := containerfs.OpenChildDir(a.root, ControlDirName)
 	if errors.Is(err, fs.ErrNotExist) {
-		adm := &pendingAdmission{selection: selection}
-		a.admission = adm
-		a.stage = stageLookupHeld
-		return claimedTask{}, ActiveLookup{authority: a, kind: LookupCreateReady, admission: adm}, nil
+		return claimedTask{}, ActiveLookup{authority: a, kind: LookupNotFound}, nil
 	}
 	if err != nil {
 		return claimedTask{}, ActiveLookup{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "open control directory", err)
 	}
 	defer ctrlDir.Close()
 
-	matches, err := a.findAutomaticMatchesLocked(ctrlDir, selection.Digest(), "select_operation", FailureLookup)
+	matches, err := a.findAutomaticMatchesLocked(ctx, ctrlDir, match, "select_operation", FailureLookup)
 	if err != nil {
 		return claimedTask{}, ActiveLookup{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "list control directory", err)
 	}
 	switch len(matches) {
 	case 0:
-		adm := &pendingAdmission{selection: selection}
-		a.admission = adm
-		a.stage = stageLookupHeld
-		return claimedTask{}, ActiveLookup{authority: a, kind: LookupCreateReady, admission: adm}, nil
+		return claimedTask{}, ActiveLookup{authority: a, kind: LookupNotFound}, nil
 	case 1:
 		return a.claimOpUnderDirLock(ctx, ctrlDir, matches[0], false)
 	default:
@@ -346,16 +349,20 @@ func (a *Authority) claimAutomaticUnderDirLock(
 // or bypasses task.lock isolation. Non-NotExist failures emit structured trace
 // diagnostics for observability.
 func (a *Authority) scanOperationHeadersLocked(
+	ctx context.Context,
 	ctrlDir *containerfs.Dir,
 	scanOp string,
 	stage FailureStage,
-	visit func(opID receivecontract.OperationID, header taskHeader),
+	visit func(taskHeader),
 ) error {
 	names, err := containerfs.ReadDirNames(ctrlDir)
 	if err != nil {
 		return err
 	}
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		opID, ok := isValidOpDirName(name)
 		if !ok {
 			continue
@@ -386,7 +393,7 @@ func (a *Authority) scanOperationHeadersLocked(
 			continue
 		}
 		if !header.CleanupOnly {
-			visit(opID, header)
+			visit(header)
 		}
 	}
 	return nil
@@ -411,19 +418,24 @@ func (a *Authority) emitSkippedHeaderTrace(
 	})
 }
 
-// findAutomaticMatchesLocked scans non-redownload operations matching wantDigest.
+func selectionMatch(selection transfer.SelectionSpec) func(taskHeader) bool {
+	return func(header taskHeader) bool { return header.SelectionDigest == selection.Digest() }
+}
+
+// findAutomaticMatchesLocked excludes independent redownloads.
 // Callers must hold dirLock on ctrlDir so automatic lookup and creation enforce
 // the same uniqueness rule.
 func (a *Authority) findAutomaticMatchesLocked(
+	ctx context.Context,
 	ctrlDir *containerfs.Dir,
-	wantDigest [transfer.SelectionSpecDigestBytes]byte,
+	match func(taskHeader) bool,
 	scanOp string,
 	stage FailureStage,
 ) ([]receivecontract.OperationID, error) {
 	var matches []receivecontract.OperationID
-	err := a.scanOperationHeadersLocked(ctrlDir, scanOp, stage, func(opID receivecontract.OperationID, header taskHeader) {
-		if !header.Redownload && header.SelectionDigest == wantDigest {
-			matches = append(matches, opID)
+	err := a.scanOperationHeadersLocked(ctx, ctrlDir, scanOp, stage, func(header taskHeader) {
+		if !header.Redownload && match(header) {
+			matches = append(matches, header.Intent.OperationID())
 		}
 	})
 	if err != nil {
@@ -501,9 +513,9 @@ func (a *Authority) claimOpUnderDirLock(
 // and compaction stay scoped to the task's own lock.
 func (a *Authority) reopenClaimedLocked(
 	ctx context.Context,
-	selection transfer.SelectionSpec,
 	claimed claimedTask,
-	explicitByID bool,
+	matches func(taskHeader) bool,
+	mismatchIsNotFound bool,
 ) (ActiveLookup, error) {
 	opID, opDirName, opDir, taskLock := claimed.opID, claimed.opDirName, claimed.opDir, claimed.taskLock
 	openJournal := a.openJournal
@@ -544,9 +556,9 @@ func (a *Authority) reopenClaimedLocked(
 		})
 		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionOperation}, nil
 	}
-	if meta.Intent.SelectionSpec().Digest() != selection.Digest() {
+	if !matches(meta.taskHeader) {
 		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())
-		if explicitByID {
+		if mismatchIsNotFound {
 			a.stage = stageStopped
 			emitTrace(a.diagnostics, traceEvent{
 				component:    "session",

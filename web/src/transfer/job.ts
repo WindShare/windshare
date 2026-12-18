@@ -12,7 +12,11 @@ import {
   type MissingSelectionTarget,
 } from './discovery'
 import type { ActiveFileWrite } from './active-file-write'
-import { FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason, isRecoverableTransferInterruption, isStaleDirectoryError, storagePauseReason, transferFailureReason } from './fault'
+import type { CheckpointScopes } from './recovery-scope'
+import {
+  FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason,
+  isStaleDirectoryError, storagePauseReason, transferFailureReason, interruptedOutput, type InterruptedOutput,
+} from './fault'
 import {
   isMemberFailureOutcome,
   transferSingleFile,
@@ -39,6 +43,7 @@ const MAX_SOURCE_FAILURES = 20
 const EMPTY_ROOT_PATH: readonly string[] = Object.freeze([])
 
 export interface TransferJobOptions {
+  readonly checkpointScopes?: CheckpointScopes
   readonly transferJobId?: string
   readonly descriptor: ShareDescriptor
   readonly catalog: CatalogClient
@@ -65,6 +70,7 @@ type NonPartialSettledVariant<S extends NonPartialSettledStatus = NonPartialSett
   S extends NonPartialSettledStatus ? Readonly<{ status: S }> : never
 
 export interface TransferJobFacts {
+  readonly interruptedOutput?: InterruptedOutput
   readonly pauseReason?: ReceivePauseReason
   readonly completedFiles: bigint
   readonly completedBytes: bigint
@@ -103,6 +109,7 @@ export class TransferJob {
   readonly #options: TransferJobOptions
   readonly #abort = new AbortController()
   readonly #tracker: TransferProgressTracker
+  #interruptedOutput: InterruptedOutput | undefined
   #exit: TransferExit | undefined
   readonly #activeWrites = new Set<ActiveFileWrite>()
   #finished = false
@@ -369,9 +376,7 @@ export class TransferJob {
 
   #discoveryInterrupted(error: unknown): boolean {
     if (this.#handleOutputFailure(error) || this.#abort.signal.aborted) return true
-    if (!this.#options.output.capabilities.resumable || !isRecoverableTransferInterruption(error)) return false
-    this.pause('interrupted')
-    return true
+    return this.#pauseForInterruption(error)
   }
 
   #handleDiscoveryError(error: unknown): void {
@@ -446,6 +451,7 @@ export class TransferJob {
       output: this.#options.output,
       signal: this.#abort.signal,
       getExit: () => this.#exit,
+      pauseForInterruption: error => this.#pauseForInterruption(error),
       onOutputFailure: error => this.#handleOutputFailure(error),
       onMemberFailure: () => this.#abortAllOrNothing(),
       ...(this.#options.onUncheckpointedWrite === undefined ? {} : { onUncheckpointedWrite: this.#options.onUncheckpointedWrite }),
@@ -512,6 +518,26 @@ export class TransferJob {
     if (isMemberFailureOutcome(outcome)) this.#abortAllOrNothing()
   }
 
+  #pauseForInterruption(error: unknown): boolean {
+    if (!this.#options.output.capabilities.resumable || this.#abort.signal.aborted) return false
+    const decision = interruptedOutput(error, () => this.#hasUnfinishedProgress(), this.#options.checkpointScopes)
+    if (decision === undefined) return false
+    this.#interruptedOutput = decision
+    if (decision.action !== 'retain') {
+      this.#failJob(error)
+      return false
+    }
+    this.pause('interrupted')
+    return true
+  }
+
+  #hasUnfinishedProgress(): boolean {
+    for (const write of this.#activeWrites) {
+      if (write.hasProgress) return true
+    }
+    return this.#options.output.hasUnfinishedCheckpoints?.() ?? false
+  }
+
   #recordFailure(error: unknown): void {
     const reason = transferFailureReason(error)
     if (this.#exit !== undefined || reason === 'error') {
@@ -558,6 +584,7 @@ export class TransferJob {
         })
 
     const base: TransferJobFacts = {
+      ...(this.#interruptedOutput === undefined ? {} : { interruptedOutput: this.#interruptedOutput }),
       ...(this.#exit?.kind === 'paused' ? { pauseReason: this.#exit.reason } : {}),
       completedFiles: this.#completedFiles,
       completedBytes: this.#completedBytes,

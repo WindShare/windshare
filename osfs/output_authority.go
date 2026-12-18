@@ -10,6 +10,7 @@ import (
 )
 
 type OutputConfig struct {
+	RecoveryScope     receivecontract.RecoveryScope
 	RootPath          string
 	CreateRoot        bool
 	RestartCheckpoint string
@@ -27,6 +28,7 @@ type OutputAuthority struct {
 
 func NewOutputAuthority(cfg OutputConfig) (*OutputAuthority, error) {
 	runtimeAuthority, err := output.New(output.Config{
+		RecoveryScope:     cfg.RecoveryScope,
 		RootPath:          cfg.RootPath,
 		CreateRoot:        cfg.CreateRoot,
 		RestartCheckpoint: cfg.RestartCheckpoint,
@@ -58,6 +60,13 @@ func (authority *OutputAuthority) SelectOperation(
 		return OutputLookup{}, err
 	}
 	return OutputLookup{authority: authority, native: native}, nil
+}
+
+func (authority *OutputAuthority) DiscardMatching(ctx context.Context, match transfer.RecoveryMatch, report func(transfer.CheckpointDiscard)) error {
+	if authority == nil || authority.runtime == nil {
+		return output.DiagnoseFailure(output.FailureLookup, transfer.ErrInvalidOutputBinding)
+	}
+	return authority.runtime.DiscardMatching(ctx, match, report)
 }
 
 func (authority *OutputAuthority) Close() error {
@@ -108,6 +117,13 @@ type OutputOperation struct {
 }
 
 var _ transfer.DirectTreeMaterializer = (*OutputOperation)(nil)
+
+func (operation *OutputOperation) RecoveryScope() receivecontract.RecoveryScope {
+	if operation == nil || operation.native == nil {
+		return receivecontract.RecoveryScope{}
+	}
+	return operation.native.RecoveryScope()
+}
 
 func (operation *OutputOperation) ReceiveIntent() (transfer.ReceiveIntent, bool) {
 	if operation == nil || operation.native == nil {
