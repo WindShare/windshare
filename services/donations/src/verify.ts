@@ -1,6 +1,8 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 
-// The byte limit alone cannot bound stack use while normalizing unverified IPNs.
+// Donation fields are top-level scalars. This local limit leaves room for nested
+// provider extensions while bounding recursion even for small IPNs. Objects and
+// arrays each count as one level, including the root object.
 export const MAX_NOWPAYMENTS_JSON_DEPTH = 16
 const HEX_SHA512_PATTERN = /^[0-9a-f]{128}$/i
 const INTEGER_TIMESTAMP_PATTERN = /^\d+$/
@@ -274,6 +276,7 @@ export function isSupportedKofiType(type: string): boolean {
 
 class NowPaymentsPayloadTooDeep extends Error {}
 
+/** @throws {NowPaymentsPayloadTooDeep} If nesting exceeds {@link MAX_NOWPAYMENTS_JSON_DEPTH}. */
 export function sortNowPaymentsPayload(payload: Record<string, unknown>): Record<string, unknown> {
   function sortObject(record: Record<string, unknown>, depth: number): Record<string, unknown> {
     // NOWPayments uses default JS UTF-16 code-unit sort. Object.fromEntries keeps
@@ -293,6 +296,10 @@ export function sortNowPaymentsPayload(payload: Record<string, unknown>): Record
   return sortObject(payload, 1)
 }
 
+/**
+ * For incoming callbacks, use {@link verifyNowPaymentsIpn} to get a rejection reason.
+ * @throws {NowPaymentsPayloadTooDeep} If nesting exceeds {@link MAX_NOWPAYMENTS_JSON_DEPTH}.
+ */
 export function computeNowPaymentsSignature(
   payloadObject: Record<string, unknown>,
   ipnSecret: string,
