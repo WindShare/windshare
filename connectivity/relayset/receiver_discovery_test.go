@@ -100,15 +100,16 @@ func TestReceiverDiscoverySharesRetryWindow(t *testing.T) {
 				return nil, p
 			}
 			cfg.Dial = func(_ context.Context, dial relayv2.ReceiverConfig) (ReceiverConnection, error) {
-				if dial.RelayBaseURL == known {
+				switch dial.RelayBaseURL {
+				case known:
 					knownDials.Add(1)
 					if clock.Now().Before(start.Add(cooldown)) {
 						return nil, &relayv2.RelayError{Code: tc.knownFailure}
 					}
 					confirmed.Store(true)
-				} else if dial.RelayBaseURL == extra {
+				case extra:
 					extraDials.Add(1)
-				} else {
+				default:
 					t.Errorf("unexpected dial %s", dial.RelayBaseURL)
 				}
 				return nil, &relayv2.RelayError{Code: v2.ErrorStopped}
