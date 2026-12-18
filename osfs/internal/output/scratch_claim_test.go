@@ -166,10 +166,17 @@ func TestReadmissionDoesNotAuthorizeExternalGrowth(t *testing.T) {
 	d.reopen(t, 16)
 	d.begin(t, 1)
 	closeScratchForDiscard(t, d)
-	if _, err := DiscardOperation(t.Context(), d.root, d.session.intent.OperationID()); err != nil {
-		t.Fatal(err)
-	}
+	requireUnresolvedDiscard(t, d)
 	requireScratchContents(t, d.part, "additional")
+}
+
+func requireUnresolvedDiscard(t *testing.T, d *displacedDownload) {
+	t.Helper()
+	r, err := DiscardOperation(t.Context(), d.root, d.session.intent.OperationID())
+	if !errors.Is(err, errUnclaimedStage) || r.State() != RecoveryOperationCleanupPending {
+		t.Fatalf("discard = %v, %v", r.State(), err)
+	}
+	requirePresent(t, filepath.Join(filepath.Dir(d.part), journalFileName))
 }
 
 func TestUnclaimedSmallWriterLeavesDiscardRetryable(t *testing.T) {
@@ -188,11 +195,7 @@ func TestUnclaimedSmallWriterLeavesDiscardRetryable(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeScratchForDiscard(t, d)
-	id := d.session.intent.OperationID()
-	r, err := DiscardOperation(ctx, d.root, id)
-	if !errors.Is(err, errUnclaimedStage) || r.State() != RecoveryOperationCleanupPending {
-		t.Fatalf("discard = %v, %v", r.State(), err)
-	}
+	requireUnresolvedDiscard(t, d)
 	requireScratchContents(t, d.part, "abc")
 	inv, err := ListOperations(ctx, d.root)
 	if err != nil || inv.UnknownEntries() || len(inv.Summaries()) != 1 || inv.Summaries()[0].NeedsAttentionReason() != AttentionCleanup {
@@ -229,9 +232,7 @@ func TestInitialClaimUsesAbsoluteOffsetsAndProtectsChangedSamples(t *testing.T) 
 			if err = errors.Join(err, f.Close()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := DiscardOperation(t.Context(), d.root, d.session.intent.OperationID()); err != nil {
-				t.Fatal(err)
-			}
+			requireUnresolvedDiscard(t, d)
 			requirePresent(t, d.part)
 		})
 	}

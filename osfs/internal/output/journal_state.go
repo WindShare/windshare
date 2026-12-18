@@ -206,7 +206,8 @@ func (s *journalState) apply(rec journalRecord) error {
 		reason := transfer.ItemBlockReason(rec.BlockedReason)
 		if err != nil || rec.Path == "" || rec.PartName == "" || rec.Fingerprint != "" || len(rec.Ranges) != 0 ||
 			rec.CheckpointGen != 0 || rec.StageIdentity != "" || rec.PublicationIdentity != "" ||
-			(reason != 0 && reason != transfer.ItemBlockOwnedObjectUnknown && reason != transfer.ItemBlockPublicationAmbiguous) {
+			(reason != 0 && reason != transfer.ItemBlockOwnedObjectUnknown && reason != transfer.ItemBlockPublicationAmbiguous &&
+				reason != transfer.ItemBlockCheckpointInvalid) {
 			return fmt.Errorf("%w: invalid stage guard", errJournalCorrupt)
 		}
 		delete(s.scratch, rec.PartName)

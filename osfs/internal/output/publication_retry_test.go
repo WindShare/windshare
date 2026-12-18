@@ -114,7 +114,9 @@ func TestPublicationRetryBeforeFirstWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.reopen(t, 1)
-	items, resumable := projectJournalRecoveryItems(d.session.op.journal.state)
+	var summary RecoverySummary
+	resumable := summary.projectJournal(d.session.op.journal.state)
+	items := summary.Items()
 	if resumable || len(items) != 1 || items[0].State() != RecoveryItemIncomplete {
 		t.Fatalf("recovery after empty pause = %+v, resumable=%t", items, resumable)
 	}

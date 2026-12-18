@@ -78,6 +78,23 @@ func assertSavedRecoveryItem(t *testing.T, d *displacedDownload, want RecoveryIt
 	}
 }
 
+func TestMissingStageDoesNotOfferOldProgress(t *testing.T) {
+	for _, kind := range []string{"partial", "publishing"} {
+		t.Run(kind, func(t *testing.T) {
+			d := prepareRecoveryCheckpoint(t, kind)
+			if err := os.Remove(d.part); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.begin(t, 0).Pause(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			assertSavedRecoveryItem(t, d, RecoveryItemIncomplete, 0)
+			d.reopen(t, recoveryFileSize)
+			d.begin(t, 0)
+		})
+	}
+}
+
 func TestRecoveryJournalRetriesRejectedRevisionUpdates(t *testing.T) {
 	for _, tc := range []struct {
 		kind  string

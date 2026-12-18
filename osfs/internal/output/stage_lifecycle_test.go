@@ -78,9 +78,9 @@ func TestGuardPreservesEvidenceAcrossCompactionAndReopen(t *testing.T) {
 			}
 			d.reopen(t, size)
 			var summary RecoverySummary
-			populateSummaryProgress(&summary, d.session.op.journal.state)
-			items, resumable := projectJournalRecoveryItems(d.session.op.journal.state)
-			if resumable || len(items) != 1 || items[0].State() != RecoveryItemBlocked || summary.StagedBytes() != want || summary.PartialFiles() != 1 {
+			resumable := summary.projectJournal(d.session.op.journal.state)
+			items := summary.Items()
+			if resumable || len(items) != 1 || items[0].State() != RecoveryItemBlocked || summary.StagedBytes() != 0 || summary.PartialFiles() != 1 || summary.PartialTotalBytes() != size {
 				t.Fatalf("guarded progress: %+v, %+v", summary, items)
 			}
 			assertBlocked := func() {
@@ -188,7 +188,9 @@ func TestReplacementWhilePausedSurvivesRecoveryAndRetirement(t *testing.T) {
 			if _, err := tx.Pause(ctx); err != nil {
 				t.Fatal(err)
 			}
+			p, _ := d.session.op.journal.lookupPartial(d.file.MaterializationRelativePath().String())
 			original := d.part
+			saved := original
 			if err := os.Rename(original, filepath.Join(d.root, "saved")); err != nil {
 				t.Fatal(err)
 			}
@@ -198,6 +200,8 @@ func TestReplacementWhilePausedSurvivesRecoveryAndRetirement(t *testing.T) {
 			d.reopen(t, 3)
 			switch mode {
 			case "complete":
+				requireStageConflict(t, d, replacementBlockReason(p))
+				saved = moveConflictingStage(t, d)
 				retry := d.begin(t, 0)
 				if d.part == original {
 					t.Fatal("reused replaced entry")
@@ -218,9 +222,8 @@ func TestReplacementWhilePausedSurvivesRecoveryAndRetirement(t *testing.T) {
 				if _, err := d.session.PauseTree(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if err := d.session.op.Discard(ctx); err != nil {
-					t.Fatal(err)
-				}
+				err := d.session.op.Discard(ctx)
+				requireReplacementDiscard(t, d, p, err)
 			case "offline":
 				if _, err := d.session.PauseTree(ctx); err != nil {
 					t.Fatal(err)
@@ -228,14 +231,16 @@ func TestReplacementWhilePausedSurvivesRecoveryAndRetirement(t *testing.T) {
 				if err := d.auth.Close(); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := DiscardOperation(ctx, d.root, d.session.intent.OperationID()); err != nil {
-					t.Fatal(err)
-				}
+				_, err := DiscardOperation(ctx, d.root, d.session.intent.OperationID())
+				requireReplacementDiscard(t, d, p, err)
 			}
-			if b, err := os.ReadFile(original); err != nil || string(b) != "new" {
+			if b, err := os.ReadFile(saved); err != nil || string(b) != "new" {
 				t.Fatalf("replacement lost: %q, %v", b, err)
 			}
-			requireDiscarded(t, filepath.Join(filepath.Dir(original), journalFileName))
+			if mode == "complete" {
+				requireDiscarded(t, filepath.Join(filepath.Dir(original), journalFileName))
+				requireScratchContents(t, d.final, "old")
+			}
 		})
 	}
 }
@@ -284,8 +289,8 @@ func TestDiscardPreservesUnexplainedGrowth(t *testing.T) {
 	if err := os.WriteFile(d.part, []byte("additional"), privateFileMode); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.session.op.Discard(ctx); err != nil {
-		t.Fatal(err)
+	if err := d.session.op.Discard(ctx); !errors.Is(err, errUnclaimedStage) || d.session.op.Retirement() != OperationCleanupPending {
+		t.Fatalf("expected unresolved cleanup, got %v, %v", d.session.op.Retirement(), err)
 	}
 	if data, err := os.ReadFile(d.part); err != nil || string(data) != "additional" {
 		t.Fatalf("unowned tail = %q, %v", data, err)

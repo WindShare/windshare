@@ -227,6 +227,50 @@ func TestInferredDeliveryRetriesTransientOpenOnce(t *testing.T) {
 	}
 }
 
+func TestCheckpointIdentityReadFailureIsRetryable(t *testing.T) {
+	ctx := t.Context()
+	injected := errors.New("identity lookup failed")
+	unreadable := func(*os.File) (nativeObjectID, error) { return "", injected }
+	stable := func(*os.File) (nativeObjectID, error) {
+		return containerfs.FormatNativeObjectID("original"), nil
+	}
+	d := newPublicationIdentityDownload(t, 2, unreadable, diagnostics.Sink{})
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Checkpoint(ctx); !errors.Is(err, injected) {
+		t.Fatalf("checkpoint error = %v", err)
+	}
+	d.auth.identifyFile = stable
+	if _, err := tx.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	reopenWithIdentity(t, d, 2, unreadable, diagnostics.Sink{})
+	if _, err := d.session.BeginFile(ctx, d.file); !errors.Is(err, injected) {
+		t.Fatalf("resume error = %v", err)
+	}
+	requireScratchContents(t, d.part, "a")
+	d.auth.identifyFile = stable
+	d.begin(t, 1)
+}
+
+func TestVolatileRetirementAllowsNewAttempt(t *testing.T) {
+	ctx := t.Context()
+	d := newPublicationIdentityDownload(t, 2, volatileFileIdentity, diagnostics.Sink{})
+	if err := d.begin(t, 0).WriteRange(ctx, 0, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	reopenWithIdentity(t, d, 2, volatileFileIdentity, diagnostics.Sink{})
+	tx := d.begin(t, 1)
+	if settled, err := tx.Retire(ctx); err != nil || settled.Kind() != transfer.FileFailed {
+		t.Fatalf("source invalidation = %v, %v", settled.Kind(), err)
+	}
+	requireDiscarded(t, d.part)
+	reopenWithIdentity(t, d, 2, volatileFileIdentity, diagnostics.Sink{})
+	d.begin(t, 0)
+}
+
 func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
 	ctx := t.Context()
 	const size = 32 << 10
@@ -348,7 +392,67 @@ func TestVolatilePartialResumeToleratesIdenticalRestoredContent(t *testing.T) {
 	}
 }
 
-func TestVolatileVolumeRecoversCorruptedStageByRedownloading(t *testing.T) {
+func TestEmptyCheckpointRestartsUnlessIdentityConflicts(t *testing.T) {
+	for _, mode := range []string{"original", "volatile", "replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			identify := volatileFileIdentity
+			if mode != "volatile" {
+				identify = nil
+			}
+			d := newPublicationIdentityDownload(t, 2, identify, diagnostics.Sink{})
+			if err := d.begin(t, 0).WriteRange(ctx, 0, []byte("a")); err != nil {
+				t.Fatal(err)
+			}
+			reopenWithIdentity(t, d, 2, identify, diagnostics.Sink{})
+			p, _ := d.session.op.journal.lookupPartial(d.file.MaterializationRelativePath().String())
+			old := d.part
+			if mode == "replacement" {
+				if !p.StageIdentity.Valid() {
+					t.Skip("volume has no persistent identity")
+				}
+				if err := os.Rename(old, filepath.Join(d.root, "saved")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(old, nil, privateFileMode); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "replacement" {
+				requireStageConflict(t, d, transfer.ItemBlockOwnedObjectUnknown)
+				closeScratchForDiscard(t, d)
+				_, err := DiscardOperation(ctx, d.root, d.session.intent.OperationID())
+				requireReplacementDiscard(t, d, p, err)
+				requireScratchContents(t, old, "")
+				return
+			}
+			tx := d.begin(t, 0)
+			if d.part == old {
+				t.Fatal("reused truncated stage")
+			}
+			if err := tx.WriteRange(ctx, 0, []byte("ab")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.session.FinalizeDirectory(ctx, d.file.ParentMaterialization().Admission()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+				t.Fatal(err)
+			}
+			requireScratchContents(t, d.final, "ab")
+			if p.StageIdentity.Valid() {
+				requireDiscarded(t, old)
+			} else {
+				requireScratchContents(t, old, "")
+			}
+		})
+	}
+}
+
+func TestVolatileVolumeRedownloadsAfterCorruptStageIsMoved(t *testing.T) {
 	ctx := t.Context()
 	const size = 32 << 10
 	const half = size / 2
@@ -368,6 +472,8 @@ func TestVolatileVolumeRecoversCorruptedStageByRedownloading(t *testing.T) {
 	}
 
 	reopenWithIdentity(t, d, size, volatileFileIdentity, diagnostics.Sink{})
+	requireStageConflict(t, d, transfer.ItemBlockCheckpointInvalid)
+	saved := moveConflictingStage(t, d)
 	tx = d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, data); err != nil {
 		t.Fatal(err)
@@ -375,6 +481,7 @@ func TestVolatileVolumeRecoversCorruptedStageByRedownloading(t *testing.T) {
 	if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
 		t.Fatalf("commit after volatile stage corruption = (%v, %v)", settled.Kind(), err)
 	}
+	requireScratchContents(t, saved, string(make([]byte, half/2)))
 	if got, err := os.ReadFile(d.final); err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("final content mismatch: %v", err)
 	}

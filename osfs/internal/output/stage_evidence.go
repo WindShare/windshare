@@ -45,38 +45,96 @@ func (p publishingEntry) evidence() stageEvidence {
 	}
 }
 
-type identityRequirement uint8
+// Verification reports what the handle proves. A read error stays retryable
+// and must never masquerade as a volume without persistent file IDs.
+type stageVerification uint8
 
 const (
-	allowSampledIdentity identityRequirement = iota
-	requirePersistentIdentity
+	stageContentMismatch stageVerification = iota
+	stageIdentityConflict
+	stageTruncated
+	stageEmptyUnidentified
+	stageSamplesMatch
+	stageIdentityAndSamplesMatch
 )
 
-// A missing capability permits bounded samples. An I/O error must remain
-// retryable, and a conflicting identity always vetoes a sample match.
-func (c scratchClaim) verify(file *os.File, identify func(*os.File) (nativeObjectID, error), requirement identityRequirement) (bool, error) {
-	if c.identity.Valid() {
-		id, err := identify(file)
-		if err != nil || (id.Valid() && id != c.identity) {
-			return false, err
-		}
-		if !id.Valid() && requirement == requirePersistentIdentity {
-			return false, nil
-		}
-	} else if requirement == requirePersistentIdentity {
-		return false, nil
-	}
-	return inspectStageFile(file, c.matches)
+func (v stageVerification) matches() bool {
+	return v == stageSamplesMatch || v == stageIdentityAndSamplesMatch
 }
 
-func (e stageEvidence) canResume(file *os.File, identify func(*os.File) (nativeObjectID, error)) (bool, error) {
+func (c scratchClaim) verify(file *os.File, identify func(*os.File) (nativeObjectID, error)) (stageVerification, error) {
+	match := stageSamplesMatch
+	if c.identity.Valid() {
+		id, err := identify(file)
+		if err != nil {
+			return 0, err
+		}
+		if id.Valid() {
+			if id != c.identity {
+				return stageIdentityConflict, nil
+			}
+			match = stageIdentityAndSamplesMatch
+		}
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 0 {
+		return stageContentMismatch, nil
+	}
+	ok, err := c.matches(file, uint64(info.Size()))
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		return match, nil
+	}
+	// A truncated checkpoint has no payload to duplicate on restart. Only
+	// a matching physical ID can still authorize removing its empty shell.
+	if info.Size() == 0 {
+		if match == stageIdentityAndSamplesMatch {
+			return stageTruncated, nil
+		}
+		return stageEmptyUnidentified, nil
+	}
+	return stageContentMismatch, nil
+}
+
+func (e stageEvidence) verifyResume(file *os.File, identify func(*os.File) (nativeObjectID, error)) (stageVerification, error) {
 	if e.generation == 0 {
-		return false, nil
+		return stageContentMismatch, nil
 	}
 	// A paused writer can reuse verified ranges even if its tail changed.
 	// Only bytes explicitly covered by those ranges are trusted.
 	e.limit = e.source.ExactSize
-	return e.verify(file, identify, allowSampledIdentity)
+	return e.verify(file, identify)
+}
+
+// A known displacement (including a previously empty slot) requires the
+// original identity. Bad samples alone can be resolved on volatile volumes.
+func (g *stageGuard) accepts(v stageVerification) bool {
+	switch {
+	case g == nil, g.Reason == transfer.ItemBlockCheckpointInvalid:
+		return v.matches()
+	case g.Reason == transfer.ItemBlockPublicationAmbiguous:
+		return false
+	default:
+		return v == stageIdentityAndSamplesMatch
+	}
+}
+
+func (s *Session) recordStageConflict(ctx context.Context, guard *stageGuard, verdict stageVerification) error {
+	decision := "invalid"
+	guard.Reason = transfer.ItemBlockCheckpointInvalid
+	if verdict == stageIdentityConflict {
+		guard.Reason, decision = transfer.ItemBlockOwnedObjectUnknown, "identity_conflict"
+	}
+	s.traceCheckpointDecision(guard.FileID, "rejected", decision, nil)
+	if err := s.op.journal.recordGuard(*guard); err != nil {
+		return DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "record stage conflict", err))
+	}
+	return nil
 }
 
 func (j *taskJournal) evidenceFor(fileID catalog.FileID, path, name string) stageEvidence {
@@ -97,7 +155,7 @@ func (s *Session) restoreGuardedStageLocked(ctx context.Context, file transfer.M
 	binding transfer.MaterializedFileBinding, parent fileParent, leaf string, guard stageGuard,
 ) (transfer.FileStart, bool, error) {
 	proof := s.op.journal.evidenceFor(guard.FileID, guard.Path, guard.PartName)
-	if !proof.identity.Valid() {
+	if proof.generation == 0 {
 		return transfer.FileStart{}, false, nil
 	}
 	comparison := content.CompareRevisionMetadata(proof.source, file.Descriptor().SourceEvidence())
@@ -108,12 +166,21 @@ func (s *Session) restoreGuardedStageLocked(ctx context.Context, file transfer.M
 	if err != nil {
 		return transfer.FileStart{}, true, wrapFileFault(ctx, transferfault.OutputStateIO, "open guarded stage", err)
 	}
-	valid, err := proof.verify(part, s.identifyFile, requirePersistentIdentity)
-	if !valid || err != nil {
+	verdict, err := proof.verifyResume(part, s.identifyFile)
+	if err != nil || !guard.accepts(verdict) {
 		err = errors.Join(err, part.Close())
 		s.traceCheckpointDecision(guard.FileID, "retained", "guard_unverified", err)
 		if err != nil {
 			return transfer.FileStart{}, true, wrapFileFault(ctx, transferfault.OutputStateIO, "verify guarded stage", err)
+		}
+		// A later ID conflict supersedes the original sample failure. Persist
+		// it before a remount can make identity comparison unavailable.
+		if verdict == stageIdentityConflict && guard.Reason == transfer.ItemBlockCheckpointInvalid {
+			if err := s.recordStageConflict(ctx, &guard, verdict); err != nil {
+				return transfer.FileStart{}, true, err
+			}
+			start, err := s.blockFileLocked(guard.Path, binding.Target(), guard.Reason)
+			return start, true, err
 		}
 		return transfer.FileStart{}, false, nil
 	}

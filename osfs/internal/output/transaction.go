@@ -408,7 +408,10 @@ func (tx *fileTransaction) persistCheckpointLocked(closing bool) error {
 		}
 		partial.ClosedExtent = &extent
 	}
-	partial.StageIdentity = tx.checkpointIdentityLocked()
+	partial.StageIdentity, err = tx.checkpointIdentityLocked()
+	if err != nil {
+		return err
+	}
 	partial.CheckpointGen = tx.persistedGen + 1
 	partial.Ranges = ranges
 	partial.Fingerprint = fp

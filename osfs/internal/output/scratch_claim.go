@@ -3,13 +3,11 @@ package output
 import (
 	"bytes"
 	"encoding/hex"
-	"maps"
 	"os"
 	"strings"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
-	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 // A claim is keyed by physical name. It has no revision or generation and
@@ -48,10 +46,6 @@ func (c scratchClaim) matches(file *os.File, size uint64) (bool, error) {
 	}
 	fp, err := samplePublicationFingerprint(file, size)
 	return fp == c.fingerprint && err == nil, err
-}
-
-func (c scratchClaim) canDiscard(file *os.File) (bool, error) {
-	return c.verify(file, containerfs.NativePublicationIdentity, allowSampledIdentity)
 }
 
 func (c scratchClaim) record(name string) journalRecord {
@@ -112,22 +106,35 @@ func (s *journalState) replaceStage(path, next string) {
 	}
 }
 
-func (s *journalState) cleanupClaims() map[string]scratchClaim {
+type cleanupClaim struct {
+	scratchClaim
+	guard *stageGuard
+}
+
+func (s *journalState) cleanupClaims() map[string]cleanupClaim {
 	n := len(s.scratch) + len(s.partials) + len(s.publishing)
 	if n == 0 {
 		return nil
 	}
-	claims := make(map[string]scratchClaim, n)
-	maps.Copy(claims, s.scratch)
-	for path, p := range s.partials {
-		if _, guarded := s.guards[path]; !guarded {
-			claims[p.PartName] = p.claim()
+	claims := make(map[string]cleanupClaim, n)
+	for name, c := range s.scratch {
+		claims[name] = cleanupClaim{scratchClaim: c}
+	}
+	add := func(path, name string, c scratchClaim) {
+		claim := cleanupClaim{scratchClaim: c}
+		if g, guarded := s.guards[path]; guarded {
+			if g.PartName != name || g.FileID != c.fileID {
+				return
+			}
+			claim.guard = &g
 		}
+		claims[name] = claim
+	}
+	for path, p := range s.partials {
+		add(path, p.PartName, p.claim())
 	}
 	for path, p := range s.publishing {
-		if _, guarded := s.guards[path]; !guarded {
-			claims[p.PartName] = p.claim()
-		}
+		add(path, p.PartName, p.claim())
 	}
 	return claims
 }
@@ -174,6 +181,11 @@ func (j *taskJournal) forgetScratch(name string) error {
 }
 
 func (tx *fileTransaction) recordScratchLocked(claim scratchClaim) error {
+	id, err := tx.checkpointIdentityLocked()
+	if err != nil {
+		return err
+	}
+	claim.identity = id
 	j := tx.session.op.journal
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -190,7 +202,7 @@ func (tx *fileTransaction) claimInitialWriteLocked(offset uint64, data []byte) e
 	if err != nil {
 		return err
 	}
-	return tx.recordScratchLocked(scratchClaim{fileID: tx.binding.FileID(), identity: tx.checkpointIdentityLocked(),
+	return tx.recordScratchLocked(scratchClaim{fileID: tx.binding.FileID(),
 		limit: tx.exactSize, samples: ranges, fingerprint: fp})
 }
 
@@ -209,5 +221,5 @@ func (tx *fileTransaction) claimBlockedRemovalLocked() error {
 	if err = tx.stage.VerifyEntry(); err != nil {
 		return err
 	}
-	return tx.recordScratchLocked(scratchClaim{fileID: tx.binding.FileID(), identity: tx.checkpointIdentityLocked(), limit: size, fingerprint: fp})
+	return tx.recordScratchLocked(scratchClaim{fileID: tx.binding.FileID(), limit: size, fingerprint: fp})
 }

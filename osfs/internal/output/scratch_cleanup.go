@@ -20,7 +20,7 @@ var errUnclaimedStage = errors.New("osfs: staged file has no verified owner")
 type scratchCleanup struct {
 	dir    *containerfs.Dir
 	meta   taskMeta
-	stages map[string]scratchClaim
+	stages map[string]cleanupClaim
 	sink   diagnostics.Sink
 }
 
@@ -128,6 +128,22 @@ func (plan scratchCleanup) removeEntry(dir *containerfs.Dir, id receivecontract.
 	}
 	emitTrace(plan.sink, traceEvent{component: "file", operation: "cleanup_stage", decision: "unclaimed", operationID: id, failed: true})
 	return false, &os.PathError{Op: "verify staged file", Path: filepath.Join(dir.Path(), name), Err: errUnclaimedStage}
+}
+
+// A different persistent ID proves the entry belongs to someone else.
+// Inconclusive evidence leaves the task visible for manual resolution.
+func (c cleanupClaim) canDiscard(file *os.File) (bool, error) {
+	verdict, err := c.verify(file, containerfs.NativePublicationIdentity)
+	if err != nil || verdict == stageIdentityConflict || verdict == stageEmptyUnidentified {
+		return false, err
+	}
+	if verdict == stageTruncated && c.guard == nil {
+		return true, nil
+	}
+	if !c.guard.accepts(verdict) {
+		return false, &os.PathError{Op: "verify staged file", Path: file.Name(), Err: errUnclaimedStage}
+	}
+	return true, nil
 }
 
 func removeScratchFile(dir *containerfs.Dir, name string, verify func(*os.File) (bool, error)) (bool, error) {

@@ -314,10 +314,16 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 		return summary, true
 	}
 
-	items, hasResumable := projectJournalRecoveryItems(state)
+	summary := RecoverySummary{
+		valid:           true,
+		operationID:     opID,
+		intentDigest:    meta.Intent.Digest(),
+		stateGeneration: meta.StateGen,
+		state:           RecoveryOperationIncomplete,
+	}
+	populateSummaryIntent(&summary, meta.Intent)
+	hasResumable := summary.projectJournal(state)
 
-	opState := RecoveryOperationIncomplete
-	attention := AttentionNone
 	// Inventory is read-only. Recheck only previously blocked destinations so
 	// the desktop can offer Resume again. The opener verifies under task.lock.
 	if meta.canRecheckDestination() {
@@ -327,26 +333,14 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 		}
 	}
 	if meta.Lifecycle == journalLifecycleAttn {
-		opState = RecoveryOperationNeedsAttention
-		attention = meta.Attention
-		if !attention.Valid() {
-			attention = AttentionOperation
+		summary.state = RecoveryOperationNeedsAttention
+		summary.attention = meta.Attention
+		if !summary.attention.Valid() {
+			summary.attention = AttentionOperation
 		}
 	} else if hasResumable {
-		opState = RecoveryOperationResumable
+		summary.state = RecoveryOperationResumable
 	}
-
-	summary := RecoverySummary{
-		valid:           true,
-		operationID:     opID,
-		intentDigest:    meta.Intent.Digest(),
-		stateGeneration: meta.StateGen,
-		state:           opState,
-		attention:       attention,
-		items:           items,
-	}
-	populateSummaryIntent(&summary, meta.Intent)
-	populateSummaryProgress(&summary, state)
 	return summary, true
 }
 
@@ -371,33 +365,6 @@ func populateSummaryIntent(summary *RecoverySummary, intent transfer.ReceiveInte
 	}
 }
 
-func populateSummaryProgress(summary *RecoverySummary, state journalState) {
-	summary.publishedFiles = uint64(len(state.delivered))
-	for _, entry := range state.delivered {
-		summary.publishedBytes = saturatingAddUint64(summary.publishedBytes, entry.ExactSize)
-	}
-	summary.partialFiles = uint64(len(state.partials) + len(state.publishing))
-	for path := range state.guards {
-		if _, partial := state.partials[path]; !partial {
-			if _, publishing := state.publishing[path]; !publishing {
-				summary.partialFiles++
-			}
-		}
-	}
-	for _, entry := range state.partials {
-		summary.partialTotalBytes = saturatingAddUint64(summary.partialTotalBytes, entry.ExactSize)
-		for _, r := range entry.Ranges {
-			if r.End > r.Offset {
-				summary.stagedBytes = saturatingAddUint64(summary.stagedBytes, r.Length())
-			}
-		}
-	}
-	for _, entry := range state.publishing {
-		summary.partialTotalBytes = saturatingAddUint64(summary.partialTotalBytes, entry.ExactSize)
-		summary.stagedBytes = saturatingAddUint64(summary.stagedBytes, entry.ExactSize)
-	}
-}
-
 func saturatingAddUint64(left, right uint64) uint64 {
 	if right > ^uint64(0)-left {
 		return ^uint64(0)
@@ -405,70 +372,55 @@ func saturatingAddUint64(left, right uint64) uint64 {
 	return left + right
 }
 
-func projectJournalRecoveryItems(state journalState) ([]RecoveryItem, bool) {
-	items := make([]RecoveryItem, 0, len(state.partials)+len(state.publishing)+len(state.delivered))
+// Project each logical file once. A guard keeps evidence for restoration
+// but cannot promise any reusable bytes until the writer is verified again.
+func (s *RecoverySummary) projectJournal(state journalState) bool {
+	s.items = make([]RecoveryItem, 0, len(state.partials)+len(state.publishing)+len(state.delivered))
 	hasResumable := len(state.delivered) > 0
-	for _, guard := range state.guards {
-		item := RecoveryItem{canonicalPath: guard.Path, state: RecoveryItemIncomplete}
-		if guard.Reason != 0 {
+	add := func(path string, reason transfer.ItemBlockReason, resumable bool) {
+		item := RecoveryItem{canonicalPath: path, state: RecoveryItemIncomplete}
+		if reason != 0 {
 			item.state = RecoveryItemBlocked
-			item.blockReason = projectItemBlockReason(guard.Reason)
-		}
-		items = append(items, item)
-	}
-	for _, p := range state.partials {
-		if _, guarded := state.guards[p.Path]; guarded {
-			continue
-		}
-		if p.BlockedReason != 0 {
-			items = append(items, RecoveryItem{
-				canonicalPath: p.Path,
-				state:         RecoveryItemBlocked,
-				blockReason:   projectItemBlockReason(p.BlockedReason),
-			})
-			continue
-		}
-		if len(p.Ranges) > 0 {
+			item.blockReason = projectItemBlockReason(reason)
+		} else if resumable {
+			item.state = RecoveryItemResumable
 			hasResumable = true
-			items = append(items, RecoveryItem{
-				canonicalPath: p.Path,
-				state:         RecoveryItemResumable,
-			})
-		} else {
-			items = append(items, RecoveryItem{
-				canonicalPath: p.Path,
-				state:         RecoveryItemIncomplete,
-			})
 		}
+		s.partialFiles++
+		s.items = append(s.items, item)
 	}
-	for _, p := range state.publishing {
-		if _, guarded := state.guards[p.Path]; guarded {
+	for _, guard := range state.guards {
+		add(guard.Path, guard.Reason, false)
+	}
+	for path, p := range state.partials {
+		s.partialTotalBytes = saturatingAddUint64(s.partialTotalBytes, p.ExactSize)
+		if _, guarded := state.guards[path]; guarded {
 			continue
 		}
-		if p.BlockedReason != 0 {
-			items = append(items, RecoveryItem{
-				canonicalPath: p.Path,
-				state:         RecoveryItemBlocked,
-				blockReason:   projectItemBlockReason(p.BlockedReason),
-			})
+		for _, r := range p.Ranges {
+			if r.End > r.Offset {
+				s.stagedBytes = saturatingAddUint64(s.stagedBytes, r.Length())
+			}
+		}
+		add(path, p.BlockedReason, len(p.Ranges) > 0)
+	}
+	for path, p := range state.publishing {
+		s.partialTotalBytes = saturatingAddUint64(s.partialTotalBytes, p.ExactSize)
+		if _, guarded := state.guards[path]; guarded {
 			continue
 		}
-		hasResumable = true
-		items = append(items, RecoveryItem{
-			canonicalPath: p.Path,
-			state:         RecoveryItemResumable,
-		})
+		s.stagedBytes = saturatingAddUint64(s.stagedBytes, p.ExactSize)
+		add(path, p.BlockedReason, true)
 	}
+	s.publishedFiles = uint64(len(state.delivered))
 	for _, d := range state.delivered {
-		items = append(items, RecoveryItem{
-			canonicalPath: d.Path,
-			state:         RecoveryItemPublished,
-		})
+		s.publishedBytes = saturatingAddUint64(s.publishedBytes, d.ExactSize)
+		s.items = append(s.items, RecoveryItem{canonicalPath: d.Path, state: RecoveryItemPublished})
 	}
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].canonicalPath < items[j].canonicalPath
+	sort.Slice(s.items, func(i, j int) bool {
+		return s.items[i].canonicalPath < s.items[j].canonicalPath
 	})
-	return items, hasResumable
+	return hasResumable
 }
 
 func projectItemBlockReason(reason transfer.ItemBlockReason) RecoveryItemBlockReason {

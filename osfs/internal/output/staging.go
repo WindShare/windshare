@@ -40,18 +40,18 @@ func (s *transactionStage) writable() bool {
 	return !s.Closed() && s.ownership != stageDisplaced
 }
 
-func (tx *fileTransaction) checkpointIdentityLocked() nativeObjectID {
-	// A volatile filesystem can still resume from bounded samples. Query
-	// identity only once per checkpointed writer, never on a one-shot success.
+func (tx *fileTransaction) checkpointIdentityLocked() (nativeObjectID, error) {
+	// A successful empty ID is a volume capability. Never cache a failed
+	// lookup, so a subsequent checkpoint can retry on the same writer.
 	if tx.stage.identity == nil {
 		id, err := tx.session.identifyFile(tx.stage.File())
 		if err != nil {
-			tx.session.traceCheckpointDecision(tx.binding.FileID(), "retained", "stage_identity_unavailable", err)
-			id = ""
+			tx.session.traceCheckpointDecision(tx.binding.FileID(), "retained", "stage_identity_failed", err)
+			return "", err
 		}
 		tx.stage.identity = &id
 	}
-	return *tx.stage.identity
+	return *tx.stage.identity, nil
 }
 
 func (tx *fileTransaction) retireStageLocked() error {
@@ -71,11 +71,11 @@ func (tx *fileTransaction) retireStageLocked() error {
 		if proof.generation == 0 {
 			return errStageDisplaced
 		}
-		owned, err := proof.verify(tx.stage.File(), tx.session.identifyFile, allowSampledIdentity)
+		verdict, err := proof.verify(tx.stage.File(), tx.session.identifyFile)
 		if err != nil {
 			return err
 		}
-		if !owned {
+		if !verdict.matches() {
 			return errStageDisplaced
 		}
 	case stageDisplaced:
@@ -166,21 +166,21 @@ func (s *Session) beginGuardedRetryLocked(
 ) (transfer.FileStart, error) {
 	target := binding.Target()
 	path := target.Locator().CanonicalPath()
-	pending := stageGuard{FileID: binding.FileID(), Path: path, PartName: guardedName}
+	guard := stageGuard{FileID: binding.FileID(), Path: path, PartName: guardedName, Reason: reason}
 	kind, _, err := containerfs.LstatChild(s.op.opDir, guardedName)
 	if err != nil {
 		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect blocked stage", err)
 	}
 	if kind == containerfs.EntryRegularFile && reason != transfer.ItemBlockPublicationAmbiguous {
-		if start, handled, err := s.restoreGuardedStageLocked(ctx, file, binding, parent, physLeaf, pending); handled {
+		if start, handled, err := s.restoreGuardedStageLocked(ctx, file, binding, parent, physLeaf, guard); handled {
 			return start, err
 		}
 	}
 	if kind != containerfs.EntryAbsent {
 		if reason == 0 {
 			reason = transfer.ItemBlockOwnedObjectUnknown
-			pending.Reason = reason
-			if err := s.op.journal.recordGuard(pending); err != nil {
+			guard.Reason = reason
+			if err := s.op.journal.recordGuard(guard); err != nil {
 				return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record displaced retry", err))
 			}
 		}
@@ -190,21 +190,25 @@ func (s *Session) beginGuardedRetryLocked(
 	if err != nil {
 		return transfer.FileStart{}, err
 	}
+	if occupied && reason == transfer.ItemBlockPublicationAmbiguous {
+		return s.blockFileLocked(path, target, reason)
+	}
+	// An occupied destination can prevent a new writer. The old checkpoint
+	// still lost its backing file and must no longer count as saved bytes.
+	guard.Reason = 0
+	if err := s.op.journal.recordGuard(guard); err != nil {
+		s.traceCheckpointDecision(guard.FileID, "failed", "retry_pending", err)
+		return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record pending retry", err))
+	}
 	if occupied {
-		if reason == transfer.ItemBlockPublicationAmbiguous {
-			return s.blockFileLocked(path, target, reason)
-		}
+		s.traceCheckpointDecision(guard.FileID, "collision", "missing_stage_collision", nil)
 		return s.settleCollisionLocked(path, target)
 	}
 	stage, err := s.newAttemptLocked()
 	if err != nil {
 		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "allocate retry stage", err)
 	}
-	if err := s.op.journal.recordGuard(pending); err != nil {
-		s.traceCheckpointDecision(pending.FileID, "failed", "retry_pending", err)
-		return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record pending retry", err))
-	}
-	s.traceCheckpointDecision(pending.FileID, "reconciled", "retry_pending", nil)
+	s.traceCheckpointDecision(guard.FileID, "reconciled", "retry_pending", nil)
 	return s.startEmptyFileLocked(binding, path, parent, physLeaf, transactionStage{StagedFile: stage, ownership: stagePending, guardedName: guardedName})
 }
 

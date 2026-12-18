@@ -356,21 +356,9 @@ func (s *Session) reconcilePublishingFileLocked(
 	)
 }
 
-func inspectStageFile(part *os.File, matches func(*os.File, uint64) (bool, error)) (bool, error) {
-	info, err := part.Stat()
-	if err != nil {
-		return false, err
-	}
-	if !info.Mode().IsRegular() || info.Size() < 0 {
-		return false, nil
-	}
-	return matches(part, uint64(info.Size()))
-}
-
 // recoverStageLocked validates an existing private .part checkpoint using O(1)
-// size and sample checks across all filesystems. I/O failures leave the stage
-// intact for retry, while invalid or missing stages preflight destination
-// collisions before starting fresh.
+// size and sample checks. An absent or truncated stage has no payload
+// to duplicate. An unverifiable non-empty slot blocks only its own file.
 func (s *Session) recoverStageLocked(
 	ctx context.Context,
 	file transfer.MaterializationFile,
@@ -382,47 +370,45 @@ func (s *Session) recoverStageLocked(
 	target := file.Target()
 	path := file.MaterializationRelativePath().String()
 	part, err := containerfs.OpenChildFile(s.op.opDir, partName, os.O_RDWR, publicFileMode)
-	missing := errors.Is(err, fs.ErrNotExist)
-	if err != nil && !missing {
+	if errors.Is(err, fs.ErrNotExist) {
+		start, err := s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, partName, 0)
+		return containerfs.StagedFile{}, start, err
+	}
+	if err != nil {
 		return containerfs.StagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "open staged file", err)
 	}
-	stage := containerfs.NewStagedFile(s.op.opDir, partName, part)
-	if !missing {
-		valid, verifyErr := proof.canResume(part, s.identifyFile)
-		if verifyErr != nil {
-			_ = stage.Close()
-			s.traceCheckpointDecision(target.FileID(), "retained", "unverified", verifyErr)
-			return containerfs.StagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "verify staged file", verifyErr)
-		}
-		if valid {
-			return stage, transfer.FileStart{}, nil
-		}
-		s.traceCheckpointDecision(target.FileID(), "rejected", "invalid", nil)
+	verdict, err := proof.verifyResume(part, s.identifyFile)
+	if err == nil && verdict.matches() {
+		return containerfs.NewStagedFile(s.op.opDir, partName, part), transfer.FileStart{}, nil
 	}
-	// Preflight the destination before creating a new writer so an occupied
-	// destination never triggers a wasted download.
-	occupied, err := destinationOccupied(ctx, parent.dir, physLeaf)
-	if err != nil || occupied {
-		_ = stage.Close()
-		if err != nil {
+	if err = errors.Join(err, part.Close()); err != nil {
+		s.traceCheckpointDecision(target.FileID(), "retained", "unverified", err)
+		return containerfs.StagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "verify staged file", err)
+	}
+
+	if verdict == stageTruncated || verdict == stageEmptyUnidentified {
+		// Keep a separate cleanup claim until the empty entry can be verified
+		// again. A fresh exclusive writer must never inherit the old ranges.
+		s.traceCheckpointDecision(target.FileID(), "rejected", "truncated", nil)
+		if err := s.updateRecoveryRecord(target.FileID(), retiredRecord(target.FileID(), path)); err != nil {
 			return containerfs.StagedFile{}, transfer.FileStart{}, err
 		}
-		if missing {
-			s.traceCheckpointDecision(target.FileID(), "collision", "missing_stage_collision", nil)
-		}
-		start, collisionErr := s.settleCollisionLocked(path, target)
-		return containerfs.StagedFile{}, start, collisionErr
+		start, err := s.beginFreshFileLocked(ctx, file, binding, parent, physLeaf)
+		return containerfs.StagedFile{}, start, err
 	}
-	if missing {
-		retryStart, retryErr := s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, partName, 0)
-		return containerfs.StagedFile{}, retryStart, retryErr
+	guard := stageGuard{FileID: target.FileID(), Path: path, PartName: partName}
+	if err := s.recordStageConflict(ctx, &guard, verdict); err != nil {
+		return containerfs.StagedFile{}, transfer.FileStart{}, err
 	}
-	// An invalid sample proves the bytes cannot be reused. It cannot prove
-	// ownership of the file we just opened. Keep it and create a separate writer.
-	if err := stage.Close(); err != nil {
-		return containerfs.StagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "close invalid stage", err)
+	occupied, err := destinationOccupied(ctx, parent.dir, physLeaf)
+	if err != nil {
+		return containerfs.StagedFile{}, transfer.FileStart{}, err
 	}
-	start, err := s.createStageLocked(ctx, binding, path, parent, physLeaf, partName)
+	if occupied {
+		start, err := s.settleCollisionLocked(path, target)
+		return containerfs.StagedFile{}, start, err
+	}
+	start, err := s.blockFileLocked(path, target, guard.Reason)
 	return containerfs.StagedFile{}, start, err
 }
 

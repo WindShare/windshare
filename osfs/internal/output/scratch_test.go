@@ -137,6 +137,29 @@ func TestScratchRetirementPreservesUnknownObjects(t *testing.T) {
 	}
 }
 
+func replacementBlockReason(p partialEntry) transfer.ItemBlockReason {
+	if p.StageIdentity.Valid() {
+		return transfer.ItemBlockOwnedObjectUnknown
+	}
+	return transfer.ItemBlockCheckpointInvalid
+}
+
+func requireReplacementDiscard(t *testing.T, d *displacedDownload, p partialEntry, err error) {
+	t.Helper()
+	journal := filepath.Join(filepath.Dir(d.part), journalFileName)
+	if p.StageIdentity.Valid() {
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireDiscarded(t, journal)
+	} else {
+		if !errors.Is(err, errUnclaimedStage) {
+			t.Fatalf("unconfirmed replacement discard = %v", err)
+		}
+		requirePresent(t, journal)
+	}
+}
+
 func TestReplacedCheckpointSurvivesRestartAndCleanup(t *testing.T) {
 	for _, mode := range []string{"resume", "discard", "same bytes"} {
 		t.Run(mode, func(t *testing.T) {
@@ -166,6 +189,11 @@ func TestReplacedCheckpointSurvivesRestartAndCleanup(t *testing.T) {
 			}
 			d.reopen(t, 2)
 			if mode != "discard" {
+				requireStageConflict(t, d, replacementBlockReason(p))
+				assertSavedRecoveryItem(t, d, RecoveryItemBlocked, 0)
+				d.reopen(t, 2)
+				requireStageConflict(t, d, replacementBlockReason(p))
+				slot = moveConflictingStage(t, d)
 				fresh := d.begin(t, 0)
 				if err := fresh.WriteRange(ctx, 0, []byte("ab")); err != nil {
 					t.Fatal(err)
@@ -178,7 +206,10 @@ func TestReplacedCheckpointSurvivesRestartAndCleanup(t *testing.T) {
 			if _, err := d.session.PauseTree(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if err := d.session.op.Discard(ctx); err != nil {
+			err := d.session.op.Discard(ctx)
+			if mode == "discard" {
+				requireReplacementDiscard(t, d, p, err)
+			} else if err != nil {
 				t.Fatal(err)
 			}
 			requireScratchContents(t, slot, foreign)
