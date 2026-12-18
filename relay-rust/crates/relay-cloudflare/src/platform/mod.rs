@@ -31,6 +31,7 @@ use worker::{
 };
 
 const RECOVERY_RETRY_MS: u64 = 1_000;
+const ABNORMAL_CLOSURE: usize = 1006;
 
 enum Loaded {
     Cold,
@@ -180,15 +181,25 @@ impl ShareRelayObject {
         })
     }
 
+    async fn finish_disconnect(&self, ws: &WebSocket, code: usize) -> Result<()> {
+        // Hibernatable sockets need an explicit reply even with auto-reply enabled.
+        // A peer close has already removed the socket from the open send targets.
+        let result = self.disconnected(ws);
+        let close = if code != ABNORMAL_CLOSURE || io::is_open(ws) {
+            io::close_socket(ws)
+        } else {
+            Ok(())
+        };
+        self.finish(result).await?;
+        close
+    }
+
     fn disconnected(&self, ws: &WebSocket) -> HostResult<()> {
         if !self.initialize(None)? {
             return Ok(());
         }
         let connection = io::connection(&self.state, ws)?;
-        self.with_runtime(|runtime, host| {
-            host.close(connection)?;
-            runtime.event(host, Input::Disconnected(connection))
-        })
+        self.with_runtime(|runtime, host| runtime.event(host, Input::Disconnected(connection)))
     }
 }
 
@@ -313,11 +324,11 @@ impl DurableObject for ShareRelayObject {
     async fn websocket_close(
         &self,
         ws: WebSocket,
-        _code: usize,
+        code: usize,
         _reason: String,
         _clean: bool,
     ) -> Result<()> {
-        self.finish(self.disconnected(&ws)).await
+        self.finish_disconnect(&ws, code).await
     }
 
     async fn websocket_error(&self, ws: WebSocket, error: worker::Error) -> Result<()> {
@@ -328,7 +339,7 @@ impl DurableObject for ShareRelayObject {
                 "object": self.state.id().to_string(), "reason": error.to_string(),
             })
         );
-        self.finish(self.disconnected(&ws)).await
+        self.finish_disconnect(&ws, ABNORMAL_CLOSURE).await
     }
 
     async fn alarm(&self) -> Result<Response> {

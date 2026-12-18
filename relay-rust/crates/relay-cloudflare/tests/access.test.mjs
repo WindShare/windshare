@@ -381,6 +381,21 @@ async function pendingRegistration(t) {
     get authority() { return authority; } };
 }
 
+test('relay acknowledges a peer close before share registration', { timeout: 10_000 }, async t => {
+  const mf = new Miniflare(options());
+  t.after(() => mf.dispose());
+  const share = encode(randomBytes(12));
+  const response = await mf.dispatchFetch('https://127.0.0.1/v2/ws?share_id=' + share, {
+    headers: { Upgrade: 'websocket' },
+  });
+  assert.equal(response.status, 101);
+  const ws = response.webSocket;
+  ws.accept();
+  const closed = new Promise(resolve => ws.addEventListener('close', resolve, { once: true }));
+  ws.close(1000, 'done');
+  assert.equal((await closed).code, 1000);
+});
+
 test('successful registration retirement schedules only receipt expiry', { timeout: 30_000 }, async t => {
   const { mf, share, credential, get, ws } = await pendingRegistration(t);
   const target = (await mf.getBindings('relay')).SHARES.getByName(share);
