@@ -42,14 +42,17 @@ export type FSATargetRecord =
       reservedFile: FSAReservedFile
     }>
 
-export interface OPFSTargetRecord {
-  readonly kind: 'opfs'
-  readonly objectName: string
-  readonly fileName: string
-  readonly isZip: boolean
-  readonly allocatedLength: bigint
-  readonly sealedSize?: bigint
-}
+export type OPFSTargetRecord = Readonly<{
+  kind: 'opfs'
+  objectName: string
+  fileName: string
+  allocatedLength: bigint
+  sealedSize?: bigint
+}> & (
+  | Readonly<{ isZip: false }>
+  // Browser downloads can outlive the task lock and there is no completion acknowledgement.
+  | Readonly<{ isZip: true; zipPayloadAccess: 'private' | 'browser-shared' }>
+)
 
 export interface PortableTargetRecord {
   readonly kind: 'portable'

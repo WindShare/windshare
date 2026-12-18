@@ -3,7 +3,7 @@ import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
 import type { NativeObjectIO } from '../native-object/contracts'
 import type { ReceiveStore } from '../store/database'
 import type { ReceiveFileRecord, ReceiveTaskRecord } from '../store/types'
-import { completedZipTailOffset, hasCompletedZipFile } from './opfs-settlement'
+import { hasZipLayout } from '../zip/stored-members'
 
 export const OPFS_TASKS_DIRECTORY = 'windshare-tasks'
 
@@ -46,14 +46,39 @@ export async function reclaimPrivateObject(
   }
 }
 
+interface ZipTailCleanup {
+  readonly taskId: string
+  readonly retainedEnd: bigint
+}
+
+/** Truncation can invalidate every File slice, including those entirely before the cut. */
+export function planZipTailCleanup(
+  { target, taskId }: ReceiveTaskRecord,
+  files: readonly ReceiveFileRecord[],
+  trace?: OutputTraceSource,
+): ZipTailCleanup | undefined {
+  if (target.kind !== 'opfs' || !target.isZip) return undefined
+  if (target.zipPayloadAccess !== 'private') {
+    emitOutputTrace(trace, 'cleanup', {
+      backend: 'origin_private', task_id: taskId, transition: 'skipped', reason: 'preserve_zip_export',
+    })
+    return undefined
+  }
+  let retainedEnd: bigint | undefined
+  for (const file of files) {
+    if (file.status !== 'completed' || !hasZipLayout(file) || file.zipEntry.kind !== 'file') continue
+    // Empty members regenerate their headers without reading the OPFS object.
+    const end = file.size === 0n ? 0n : file.zipEntry.endOffset
+    if (retainedEnd === undefined || end > retainedEnd) retainedEnd = end
+  }
+  return retainedEnd === undefined ? undefined : { taskId, retainedEnd }
+}
+
 export async function truncateUnusedZipTail(
   io: Pick<NativeObjectIO, 'size' | 'truncate' | 'flush'>,
-  files: readonly ReceiveFileRecord[],
-  taskId: string,
+  { taskId, retainedEnd }: ZipTailCleanup,
   trace?: OutputTraceSource,
 ): Promise<bigint | undefined> {
-  if (!hasCompletedZipFile(files)) return undefined
-  const retainedEnd = completedZipTailOffset(files)
   try {
     const physicalSize = await io.size()
     if (retainedEnd >= physicalSize) {

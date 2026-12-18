@@ -1143,7 +1143,7 @@ describe('FSA discard permission fallback', () => {
       artifact: { kind: 'zip-archive', name: 'Album.zip', rootPath: ['Album'] },
       backend: 'opfs',
       lifecycle: pausedOpfsLifecycle,
-      target: { kind: 'opfs', objectName: 'opfs-paused.part', fileName: 'Album.zip', isZip: true, allocatedLength: 8n },
+      target: { kind: 'opfs', objectName: 'opfs-paused.part', fileName: 'Album.zip', isZip: true, zipPayloadAccess: 'private', allocatedLength: 8n },
       updatedAt: 1_000,
     }
     await store.putTask(fsaRecord)

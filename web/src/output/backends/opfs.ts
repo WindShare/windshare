@@ -10,7 +10,9 @@ import type {
 } from '../../transfer/output-port'
 import { transitionReceiveState } from '../../transfer/state'
 import { emitOutputTrace, type OutputDiagnosticsPorts } from '../diagnostics'
-import { OPFS_TASKS_DIRECTORY, persistStoppedOPFS, reclaimPrivateObject, removePrivateObject, truncateUnusedZipTail } from './opfs-cleanup'
+import {
+  OPFS_TASKS_DIRECTORY, persistStoppedOPFS, planZipTailCleanup, reclaimPrivateObject, removePrivateObject, truncateUnusedZipTail,
+} from './opfs-cleanup'
 import { openNativeObject } from '../native-object/client'
 import type { NativeObjectFactory } from '../native-object/contracts'
 import { ObjectCheckpointCoordinator } from '../native-object/coordinator'
@@ -27,7 +29,7 @@ import {
   type ReceiveTaskRecord,
 } from '../store/types'
 import { hasZipLayout, survivingZipCoverage } from '../zip/stored-members'
-import { buildPartialZipBlob, ProgressiveZipWriter } from '../zip/progressive-zip'
+import { preparePartialZipExport, ProgressiveZipWriter } from '../zip/progressive-zip'
 import {
   artifactDownloadMediaType,
   triggerBrowserDownload,
@@ -36,6 +38,7 @@ import {
 import {
   MISSING_COMMITTED_FILE_MESSAGE,
   beginDownloadAttempt,
+  canReopenPersistedState,
   loadLockedReopenableTask,
   mergeSourceOmittedEntries,
   resolveZipEntryPath,
@@ -105,7 +108,10 @@ export function openNewOPFSSession(
   const { task } = input
   const target: OPFSTargetRecord = {
     kind: 'opfs', objectName: `${task.taskId}.part`, fileName: task.artifact.name,
-    isZip: task.artifact.kind === 'zip-archive', allocatedLength: 0n,
+    allocatedLength: 0n,
+    ...(task.artifact.kind === 'zip-archive'
+      ? { isZip: true, zipPayloadAccess: 'private' }
+      : { isZip: false }),
   }
   const record: ReceiveTaskRecord = {
     taskId: task.taskId, shareInstance: task.selection.shareInstance, selectionKey: task.selectionKey,
@@ -258,21 +264,17 @@ export async function saveRetainedOPFSTask(
   }
 }
 
-/** Exports all completed files from a retained OPFS progressive ZIP without modifying its stored state. */
+/** The task lock serializes the handoff with both resume and automatic cleanup in other tabs. */
 export async function exportPartialOPFSZip(
-  task: ReceiveTaskRecord,
-  store: ReceiveStore,
-  env: OPFSEnvironment,
-  windowPort: BrowserDownloadWindow,
+  taskId: string,
+  ports: OPFSSessionPorts,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  if (task.target.kind !== 'opfs' || !task.target.isZip) {
-    throw new TypeError('Partial ZIP export requires a retained OPFS ZIP task')
-  }
-  const lock = await acquireTaskLock(task.taskId, env.locks)
+  const { store, env, windowPort, diagnostics } = ports
+  const lock = await acquireTaskLock(taskId, env.locks)
   try {
     signal?.throwIfAborted()
-    const current = await store.getTask(task.taskId)
+    const current = await store.getTask(taskId)
     signal?.throwIfAborted()
     if (current === undefined) throw new DOMException('This download record no longer exists', 'NotFoundError')
     if (current.target.kind !== 'opfs' || !current.target.isZip) {
@@ -285,10 +287,29 @@ export async function exportPartialOPFSZip(
     const file = await handle.getFile()
     signal?.throwIfAborted()
     const files = await store.listTaskFiles(current.taskId)
-    const blob = await buildPartialZipBlob(file, files, signal === undefined ? undefined : { signal })
+    const { blob, backing } = await preparePartialZipExport(file, files, signal === undefined ? undefined : { signal })
     const partialName = current.target.fileName.replace(/\.zip$/iu, '') + '-partial.zip'
+    const context = { backend: 'origin_private', task_id: taskId, operation: 'partial_zip', backing }
     signal?.throwIfAborted()
-    triggerBrowserDownload(windowPort, blob, partialName, 'application/zip')
+    // Publish the protection before click: the page may close as soon as the browser takes over.
+    // Terminal results can only be deleted explicitly and remain exportable even with a full store.
+    const protect = backing === 'source-file' && current.target.zipPayloadAccess === 'private' &&
+      canReopenPersistedState(current.lifecycle)
+    if (protect) {
+      await store.putTask({ ...current, target: { ...current.target, zipPayloadAccess: 'browser-shared' } })
+    }
+    try {
+      signal?.throwIfAborted()
+      triggerBrowserDownload(windowPort, blob, partialName, 'application/zip')
+    } catch (error) {
+      if (protect) await store.putTask(current).catch((rollbackError: unknown) => {
+        emitOutputTrace(diagnostics?.trace, 'publication', {
+          ...context, transition: 'rollback_failed', error_class: classifyNativeError(rollbackError),
+        })
+      })
+      throw error
+    }
+    emitOutputTrace(diagnostics?.trace, 'publication', { ...context, transition: 'download_started' })
     return blob
   } finally {
     await lock.release()
@@ -441,8 +462,9 @@ class OPFSSessionHandle implements OutputSessionHandle {
     }
     try {
       const files = await this.#store.listTaskFiles(this.taskId)
-      const truncatedLength = this.#io.failed ? undefined
-        : await truncateUnusedZipTail(this.#io, files, this.taskId, this.#diagnostics?.trace)
+      const trace = this.#diagnostics?.trace
+      const tail = this.#io.failed ? undefined : planZipTailCleanup(this.#record, files, trace)
+      const truncatedLength = tail && await truncateUnusedZipTail(this.#io, tail, trace)
       return truncatedLength === undefined ? { files } : { files, truncatedLength }
     } finally {
       await this.#closeIO()
@@ -522,13 +544,11 @@ class OPFSSessionHandle implements OutputSessionHandle {
 
     const currentTarget = this.#record.target as OPFSTargetRecord
     // Strip any prior `sealedSize` when settling incomplete (e.g. truncated output recovery).
-    const target: OPFSTargetRecord = Object.freeze({
-      kind: 'opfs',
-      objectName: currentTarget.objectName,
-      fileName: currentTarget.fileName,
-      isZip: currentTarget.isZip,
+    const target = {
+      ...currentTarget,
       allocatedLength: truncatedLength ?? this.#zip?.allocatedLength ?? currentTarget.allocatedLength,
-    })
+    }
+    delete target.sealedSize
     const { sourceOmittedEntries: previousOmitted, ...baseRecord } = this.#record
     const sourceOmittedEntries = mergeSourceOmittedEntries(
       result.sourceOmittedEntries,
@@ -537,7 +557,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
     )
     const updated: ReceiveTaskRecord = Object.freeze({
       ...baseRecord,
-      target,
+      target: Object.freeze(target),
       lifecycle: nextLifecycle,
       ...(sourceOmittedEntries === undefined ? {} : { sourceOmittedEntries }),
       ...(result.sourceRevisionFailures === undefined

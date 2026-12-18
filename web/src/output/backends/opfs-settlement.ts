@@ -4,7 +4,6 @@ import { transitionReceiveState, type ReceiveContentWarning, type ReceivePartial
 import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
 import type { ReceiveStore } from '../store/database'
 import { maxRangeEnd, type OPFSTargetRecord, type ReceiveFileRecord, type ReceiveTaskRecord, type StoredTaskFileSummary } from '../store/types'
-import { hasZipLayout } from '../zip/stored-members'
 import {
   artifactDownloadMediaType,
   triggerBrowserDownload,
@@ -13,21 +12,6 @@ import {
 import { mergeSourceOmittedEntries, stoppedShareLifecycle } from './contract'
 
 export type IncompleteOPFSJobStatus = Exclude<SettledTransferJobResult['status'], 'completed'>
-
-export function hasCompletedZipFile(files: readonly ReceiveFileRecord[]): boolean {
-  return files.some(file => file.status === 'completed' && file.zipEntry?.kind !== 'directory')
-}
-
-export function completedZipTailOffset(files: readonly ReceiveFileRecord[]): bigint {
-  let tail = 0n
-  for (const file of files) {
-    if (file.status !== 'completed' || !hasZipLayout(file)) continue
-    // Empty files and directories regenerate headers without reading bytes from the OPFS object.
-    if (file.zipEntry.kind !== 'file' || file.size === 0n) continue
-    if (file.zipEntry.endOffset > tail) tail = file.zipEntry.endOffset
-  }
-  return tail
-}
 
 export function readyToSaveLifecycle(
   current: ReceiveTaskRecord['lifecycle'],
@@ -264,8 +248,7 @@ export function nextOPFSIncompleteLifecycle(
   const failedCount = result.failedFiles + result.failedDirectories
   const savedFiles = input.stored.completedFiles
   if (input.isZip && savedFiles > 0n) {
-    // Keep completed OPFS ZIP members exportable via zero-copy `buildPartialZipBlob`
-    // instead of sealing in place, which would turn pre-allocated failed slots into dead padding.
+    // Sealing in place would turn pre-allocated failed slots into dead padding in the exported ZIP.
     return transitionReceiveState(current, {
       kind: 'partial',
       reason: resolveOPFSPartialReason(status, result),

@@ -34,9 +34,14 @@ const DIR_ENTRY_PREFIX = '__dir__:'
 // Match the worker client's chunk ceiling so each finalization batch maps to one worker write.
 const FINALIZE_WRITE_BATCH_BYTES = NATIVE_WRITE_CHUNK_BYTES
 /** Small partial ZIP exports copy payload bytes into RAM so resume/delete cannot cancel the handoff. */
-export const PARTIAL_ZIP_DETACH_MAX_BYTES = 16n * 1024n * 1024n
+const PARTIAL_ZIP_DETACH_MAX_BYTES = 16n * 1024n * 1024n
 
-export interface PartialZipBlobOptions {
+export interface PreparedPartialZip {
+  readonly blob: Blob
+  readonly backing: 'detached' | 'source-file'
+}
+
+interface PartialZipOptions {
   readonly detachMaxBytes?: bigint
   readonly signal?: AbortSignal
 }
@@ -457,11 +462,11 @@ function buildUpdatedZipFileRecord(
  * resume writes or cleanup cannot invalidate an in-flight browser download; larger exports retain
  * zero-copy `File.slice()` references to stay within tab memory budgets.
  */
-export async function buildPartialZipBlob(
+export async function preparePartialZipExport(
   sourceFile: File,
   files: readonly ReceiveFileRecord[],
-  options?: PartialZipBlobOptions,
-): Promise<Blob> {
+  options?: PartialZipOptions,
+): Promise<PreparedPartialZip> {
   const detachMaxBytes = options?.detachMaxBytes ?? PARTIAL_ZIP_DETACH_MAX_BYTES
   if (detachMaxBytes < 0n) {
     throw new RangeError('Partial ZIP detach byte limit must be non-negative')
@@ -507,7 +512,10 @@ export async function buildPartialZipBlob(
   for (const tail of [ends.zip64End, ends.zip64Locator, ends.classicEnd]) {
     if (tail !== undefined) parts.push(tail)
   }
-  return new Blob(parts, { type: 'application/zip' })
+  return {
+    blob: new Blob(parts, { type: 'application/zip' }),
+    backing: detachPayloads ? 'detached' : 'source-file',
+  }
 }
 
 function completedPayloadBytes(entries: readonly StoredZipMember[]): bigint {

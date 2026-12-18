@@ -3,12 +3,11 @@ import { transitionReceiveState } from '../../transfer/state'
 import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../diagnostics'
 import type { ReceiveStore } from '../store/database'
 import { summarizeStoredTaskFiles, type ReceiveFileRecord, type ReceiveTaskRecord, type StoredTaskFileSummary } from '../store/types'
-import { PARTIAL_ZIP_DETACH_MAX_BYTES } from '../zip/progressive-zip'
 import { stoppedShareLifecycle } from './contract'
 import { settleFSATerminalCleanup } from './fsa-cleanup'
 import { ensureFSAPermission } from './fsa-reservation'
 import type { OPFSEnvironment } from './opfs'
-import { OPFS_TASKS_DIRECTORY, persistStoppedOPFS, reclaimPrivateObject, truncateUnusedZipTail } from './opfs-cleanup'
+import { OPFS_TASKS_DIRECTORY, persistStoppedOPFS, planZipTailCleanup, reclaimPrivateObject, truncateUnusedZipTail } from './opfs-cleanup'
 import { applySafeRenamedFields, collectSafeRenamedFromRecords } from './safe-name'
 
 interface RetirementPorts {
@@ -92,24 +91,24 @@ async function reclaimStoppedOPFS(
   const { target, taskId, lifecycle } = record
   if (target.kind !== 'opfs') return record
   const { store, trace } = ports
-  // Large partial exports retain live File slices even after the download handoff releases the lock.
-  if (lifecycle.kind === 'partial' && (stored.completedBytes > PARTIAL_ZIP_DETACH_MAX_BYTES || !stored.hasUnfinished)) {
+  if (lifecycle.kind === 'partial' && !stored.hasUnfinished) {
     emitOutputTrace(trace, 'cleanup', {
-      backend: 'origin_private', task_id: taskId, transition: 'skipped',
-      reason: stored.hasUnfinished ? 'preserve_zip_export' : 'no_unfinished_entries',
+      backend: 'origin_private', task_id: taskId, transition: 'skipped', reason: 'no_unfinished_entries',
     })
     return record
   }
+  const cleanup = lifecycle.kind === 'failed' ? 'remove' : planZipTailCleanup(record, files, trace)
+  if (cleanup === undefined) return record
   const env = ports.opfs()
   const directory = await (await env.getRootDirectory()).getDirectoryHandle(OPFS_TASKS_DIRECTORY)
-  if (lifecycle.kind === 'failed') {
+  if (cleanup === 'remove') {
     await reclaimPrivateObject(directory, target.objectName, taskId, trace)
     return record
   }
   await directory.getFileHandle(target.objectName)
   const io = await env.openNativeObject({ directoryName: OPFS_TASKS_DIRECTORY, objectName: target.objectName })
   try {
-    const allocatedLength = await truncateUnusedZipTail(io, files, taskId, trace)
+    const allocatedLength = await truncateUnusedZipTail(io, cleanup, trace)
     if (allocatedLength === undefined) return record
     const truncated = { ...record, target: { ...target, allocatedLength } }
     await store.putTask(truncated)

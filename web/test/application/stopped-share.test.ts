@@ -7,6 +7,7 @@ import type { OutputSessionHandle } from '../../src/output/backends/contract'
 import { exportPartialOPFSZip, openNewOPFSSession, OPFS_TASKS_DIRECTORY } from '../../src/output/backends/opfs'
 import type { OutputTraceEvent } from '../../src/output/diagnostics'
 import { ReceiveStore } from '../../src/output/store/database'
+import * as progressiveZip from '../../src/output/zip/progressive-zip'
 import { ReceiverConnectionState } from '../../src/receiver/connection-state'
 import { RelayRecovery } from '../../src/receiver/relay-selection/recovery'
 import { SenderStoppedError } from '../../src/session/runtime-types'
@@ -65,6 +66,20 @@ async function pause(session: OutputSessionHandle) {
   await write(session, 'file')
   await session.settle(paused)
   await session.close()
+}
+
+async function pausedFileBackedZip() {
+  const f = fixture()
+  const session = await f.open('zip', true)
+  await write(session, 'done', true)
+  await write(session, 'unfinished')
+  await session.settle(paused)
+  await session.close()
+  // Exercise the real zero-copy path without allocating a large archive for each handoff race.
+  const prepare = progressiveZip.preparePartialZipExport
+  vi.spyOn(progressiveZip, 'preparePartialZipExport').mockImplementation((source, files, options) =>
+    prepare(source, files, { ...options, detachMaxBytes: 0n }))
+  return f
 }
 
 describe('confirmed share stop and retained output', () => {
@@ -211,9 +226,78 @@ describe('confirmed share stop and retained output', () => {
     expect(record.lifecycle).toMatchObject({ kind: 'partial', savedFiles: 1n, reason: 'share-stopped' })
     expect(object('zip')!.bytes.length).toBeLessThan(before)
     expect((await store.listTaskFiles('zip')).map(file => file.fileId)).toEqual(['done'])
-    const blob = await exportPartialOPFSZip(record, store, env, windowPort)
+    const blob = await exportPartialOPFSZip(record.taskId, { store, env, windowPort })
     expect(await blob.text()).toContain('done')
     await coordinator.dispose()
+  })
+
+  it('reclaims the tail of a paused large ZIP that never handed its file to the browser', async () => {
+    const { coordinator, store, open, object, cleanup } = fixture()
+    const taskId = 'unexported'
+    const session = await open(taskId, true)
+    const size = 17n * 1024n * 1024n
+    const writer = await session.transferOutput.openFile({
+      fileId: 'done', path: ['done'], sourcePath: ['done'], revision: 'revision', exactSize: size,
+    }, new AbortController().signal)
+    await writer.writeAt(0n, new Uint8Array(Number(size)))
+    await writer.commit([byteRange(0n, size)])
+    const keep = object(taskId)!.bytes.length
+    await write(session, 'unfinished')
+    await session.settle(paused)
+    await session.close()
+    expect(object(taskId)!.bytes.length).toBeGreaterThan(keep)
+
+    await coordinator.observeStoppedLink('all-relays-stopped', ab)
+    expect(object(taskId)!.bytes).toHaveLength(keep)
+    expect((await store.getTask(taskId))?.target).toMatchObject({ allocatedLength: BigInt(keep) })
+    expect((await store.listTaskFiles(taskId)).map(file => file.fileId)).toEqual(['done'])
+    expect(cleanup()).toContainEqual(expect.objectContaining({ task_id: taskId, transition: 'tail_truncated' }))
+    await coordinator.dispose()
+  })
+
+  it('preserves a file-backed export across a resume and a subsequent confirmed stop', async () => {
+    const f = await pausedFileBackedZip()
+    const before = f.object('zip')!.bytes
+    const persist = vi.spyOn(f.store, 'putTask')
+    const handoff = vi.spyOn(f.windowPort.URL!, 'createObjectURL')
+    await exportPartialOPFSZip('zip', f)
+    await exportPartialOPFSZip('zip', f)
+    expect(persist).toHaveBeenCalledTimes(1)
+    expect(persist).toHaveBeenCalledBefore(handoff)
+    const { session } = await reopenRetainedTask({ ...f, opfsEnv: f.env }, 'zip', () => f.joined)
+    await session.settle(paused)
+    await session.close()
+    await f.coordinator.observeStoppedLink('all-relays-stopped', ab)
+    expect(f.object('zip')!.bytes).toBe(before)
+    expect((await f.store.listTaskFiles('zip')).map(file => file.fileId)).toEqual(['done'])
+    expect(f.cleanup()).toContainEqual(expect.objectContaining({ task_id: 'zip', reason: 'preserve_zip_export' }))
+    await f.coordinator.dispose()
+  })
+
+  it('cannot truncate a previously shared ZIP when a resumed writer receives the stop', async () => {
+    const f = await pausedFileBackedZip()
+    await exportPartialOPFSZip('zip', f)
+    const before = f.object('zip')!.bytes
+    const { session } = await reopenRetainedTask({ ...f, opfsEnv: f.env }, 'zip', () => f.joined)
+    await session.settle({ ...paused, status: 'failed', interruptedOutput: { action: 'retire', reason: 'sender-stopped' } })
+    await session.close()
+    expect(f.object('zip')!.bytes).toBe(before)
+    expect((await f.store.getTask('zip'))?.lifecycle.kind).toBe('partial')
+    await f.coordinator.dispose()
+  })
+
+  it('keeps the tail reclaimable if a file-backed handoff fails before reaching the browser', async () => {
+    const f = await pausedFileBackedZip()
+    const before = f.object('zip')!.bytes.length
+    const handoff = vi.spyOn(f.windowPort.URL!, 'createObjectURL')
+    vi.spyOn(f.store, 'putTask').mockRejectedValueOnce(new Error('transaction aborted'))
+    await expect(exportPartialOPFSZip('zip', f)).rejects.toThrow('transaction aborted')
+    expect(handoff).not.toHaveBeenCalled()
+    handoff.mockImplementationOnce(() => { throw new Error('handoff failed') })
+    await expect(exportPartialOPFSZip('zip', f)).rejects.toThrow('handoff failed')
+    await f.coordinator.observeConnection(stopped)
+    expect(f.object('zip')!.bytes.length).toBeLessThan(before)
+    await f.coordinator.dispose()
   })
 
   it('leaves the bytes intact if the terminal decision cannot be persisted', async () => {

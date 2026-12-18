@@ -139,9 +139,7 @@ export async function exportPausedOPFSZip(databaseName: string, taskId: string):
   const store = await ReceiveStore.open(databaseName)
   const env = browserOPFSEnvironment()
   try {
-    const task = await store.getTask(taskId)
-    if (task === undefined) throw new Error('missing paused OPFS task')
-    await exportPartialOPFSZip(task, store, env, window)
+    await exportPartialOPFSZip(taskId, { store, env, windowPort: window })
   } finally {
     store.close()
   }
