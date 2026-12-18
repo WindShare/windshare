@@ -177,7 +177,7 @@ func (a *Authority) recheckAutomaticCreateUnderDirLock(
 	ctrlDir *containerfs.Dir,
 	selection transfer.SelectionSpec,
 ) (claimedTask, error) {
-	matches, err := a.findAutomaticMatchesLocked(ctrlDir, selection.Digest(), "create_operation", FailureCreate)
+	matches, err := a.findAutomaticMatchesLocked(ctrlDir, selectionMatch(selection), "create_operation", FailureCreate)
 	if err != nil {
 		return claimedTask{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "list control directory", err)
 	}
@@ -205,7 +205,7 @@ func (a *Authority) finishRecheckedReopenLocked(
 	claimed claimedTask,
 ) (*Operation, error) {
 	selection := a.admission.selection
-	reopened, err := a.reopenClaimedLocked(ctx, selection, claimed, false)
+	reopened, err := a.reopenClaimedLocked(ctx, claimed, selectionMatch(selection), false)
 	if err != nil {
 		a.admission = nil
 		a.stage = stageStopped
@@ -303,6 +303,7 @@ func (a *Authority) initializeOperationDirLocked(
 	}
 	meta := taskMeta{
 		Intent:          intent,
+		RecoveryScope:   a.recoveryScope,
 		SelectionDigest: a.admission.selection.Digest(),
 		Redownload:      a.admission.redownload,
 		ResultRoot:      identity,
@@ -486,6 +487,13 @@ func (a *Authority) existingTopLevelClaimsLocked(ctrlDir *containerfs.Dir) (map[
 		return nil, err
 	}
 	return claimed, nil
+}
+
+func (op *Operation) RecoveryScope() receivecontract.RecoveryScope {
+	if op == nil || op.journal == nil {
+		return receivecontract.RecoveryScope{}
+	}
+	return op.journal.meta().RecoveryScope
 }
 
 func (op *Operation) ReceiveIntent() (transfer.ReceiveIntent, bool) {

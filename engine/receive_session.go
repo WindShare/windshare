@@ -174,7 +174,6 @@ func (engine *Engine) OpenReceiveSession(ctx context.Context, request ReceiveSes
 	if resolveErr != nil {
 		return nil, resolveErr
 	}
-	capability.Relays = known
 	connectivity := request.Connectivity
 	if connectivity == 0 {
 		connectivity = ConnectivityAuto
@@ -187,6 +186,7 @@ func (engine *Engine) OpenReceiveSession(ctx context.Context, request ReceiveSes
 		PeerFactory:    injected.PeerFactory,
 		Connectivity:   engine.connectivity,
 		Capacity:       engine.receiveCapacity,
+		ResolvedRelays: known,
 		Discovery:      discovery,
 		ICEPool:        engine.network.ICEPool,
 		SleepInhibitor: engine.config.SleepInhibitor,

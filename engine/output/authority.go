@@ -113,9 +113,10 @@ type OperationControl interface {
 }
 
 type Operation struct {
-	Intent       transfer.ReceiveIntent
-	Materializer transfer.DirectTreeMaterializer
-	Control      OperationControl
+	RecoveryScope receivecontract.RecoveryScope
+	Intent        transfer.ReceiveIntent
+	Materializer  transfer.DirectTreeMaterializer
+	Control       OperationControl
 	// Destination is an optional provider-owned display label, never output authority.
 	Destination         string
 	DestinationAdjusted bool
@@ -183,12 +184,15 @@ func (lookup Lookup) Valid() bool {
 // connecting; providers that defer directory creation until writing may surface
 // FailureDestinationBinding from SelectOperation or Reservation.Create.
 type Authority interface {
+	// ReopenMatching cannot reserve a destination or create a task.
+	ReopenMatching(context.Context, receivecontract.OperationSelection, transfer.RecoveryMatch) (Lookup, error)
 	PrepareDestination(context.Context) error
 	SelectOperation(context.Context, transfer.SelectionSpec, receivecontract.OperationSelection) (Lookup, error)
 	Close() error
 }
 type Config struct {
-	Diagnostics diagnostics.Sink
+	RecoveryScope receivecontract.RecoveryScope
+	Diagnostics   diagnostics.Sink
 }
 type Factory interface {
 	NewOutputAuthority(Config) (Authority, error)

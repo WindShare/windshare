@@ -22,9 +22,10 @@ type FilesystemOutput struct {
 
 func (f FilesystemOutput) NewOutputAuthority(c output.Config) (output.Authority, error) {
 	native, err := osfs.NewOutputAuthority(osfs.OutputConfig{
-		RootPath:    f.RootPath,
-		CreateRoot:  f.CreateRoot,
-		Diagnostics: c.Diagnostics,
+		RecoveryScope: c.RecoveryScope,
+		RootPath:      f.RootPath,
+		CreateRoot:    f.CreateRoot,
+		Diagnostics:   c.Diagnostics,
 	})
 	if err != nil {
 		return nil, sealOutputError(err)
@@ -52,7 +53,14 @@ func (authority *outputAuthority) SelectOperation(
 	selection transfer.SelectionSpec,
 	selector receivecontract.OperationSelection,
 ) (output.Lookup, error) {
-	native, err := authority.native.SelectOperation(ctx, selection, selector)
+	return authority.projectLookup(authority.native.SelectOperation(ctx, selection, selector))
+}
+
+func (authority *outputAuthority) ReopenMatching(ctx context.Context, selector receivecontract.OperationSelection, match transfer.RecoveryMatch) (output.Lookup, error) {
+	return authority.projectLookup(authority.native.ReopenMatching(ctx, selector, match))
+}
+
+func (authority *outputAuthority) projectLookup(native osfs.OutputLookup, err error) (output.Lookup, error) {
 	if err != nil {
 		return output.Lookup{}, sealOutputError(err)
 	}
@@ -181,6 +189,7 @@ func projectOperation(native *osfs.OutputOperation, absRoot string) (output.Oper
 	}
 	destination := filepath.Join(absRoot, reservation.PhysicalName())
 	return output.Operation{
+		RecoveryScope:       native.RecoveryScope(),
 		Intent:              intent,
 		Control:             outputOperationControl{operation: native},
 		Materializer:        outputMaterializer{operation: native},

@@ -457,8 +457,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 	}()
 	for attemptNumber := uint64(1); ; attemptNumber++ {
 		completed = state.beginAttempt(attempt(ctx, input, deps, &retained))
-		if cleanCompletedAttempt(completed) ||
-			retained.operation == nil || !retained.operation.Valid() {
+		if cleanCompletedAttempt(completed) || !state.acquireOutputForSettlement(&completed, &retained, input, deps.Control) {
 			return
 		}
 		control := settleRetainedOutput(&completed, &state, &retained, deps.Control)
@@ -547,6 +546,18 @@ func isRetiredWithoutInspection(completed task.Completion[Result], retained getO
 		retained.operation.Control.Retirement() == output.OperationRetired
 }
 
+func (s *operationSettlement) acquireOutputForSettlement(completed *task.Completion[Result], retained *getOutputPreparation, input preparedRequest, control task.Control) bool {
+	if retained.operation != nil && retained.operation.Valid() {
+		return true
+	}
+	if err := retained.reopenStopped(input, completed.Value, control); err != nil {
+		s.recordOutputCleanup(err)
+		*completed = s.settle()
+		return false
+	}
+	return retained.operation != nil && retained.operation.Valid()
+}
+
 func settleRetainedOutput(
 	completed *task.Completion[Result],
 	state *operationSettlement,
@@ -599,6 +610,16 @@ func settleRetainedOutput(
 	finishedMissingSelection := result.Recovery.Reason == RecoverySelectionMissing &&
 		result.Transfer.OnlyMissingSelectionTargets()
 	uncontinuable := result.Recovery.NeedsNewLink() || finishedMissingSelection
+	if result.Recovery.ShareStop == ShareStopRelays && !retained.scope.Covers(retained.operation.RecoveryScope) {
+		// An authenticated reopen over fewer routes permits transfer but
+		// says nothing about the omitted routes when that session ends.
+		taskControl.Diagnostics.Emit(diagnostics.New("receive.stopped_output_retained", diagnostics.Fields{
+			"operation":         diagnostics.Identity(state.operation.Bytes()),
+			"share_instance_id": diagnostics.Identity(state.shareInstance.Bytes()),
+			"reason":            diagnostics.Text("unverified_relay_coverage"),
+		}))
+		return nil
+	}
 	if !uncontinuable || result.Recovery.NeedsInspection() {
 		return control
 	}

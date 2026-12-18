@@ -34,6 +34,7 @@ var (
 )
 
 type getOutputPreparation struct {
+	scope        receivecontract.RecoveryScope
 	admission    OutputAdmission
 	operationID  receivecontract.OperationID
 	operation    *getOutputOperation
@@ -57,9 +58,14 @@ func (a *runner) prepareGetOutput(
 	if factory == nil {
 		return getOutputPreparation{}, observation.fail(stepInvalidRequest, ErrMissingOutputFactory)
 	}
+	capability := request.link
+	if request.session != nil {
+		capability = request.session.request.Capability
+	}
+	scope := receivecontract.NewRecoveryScope(capability)
 	authority, err := factory.NewOutputAuthority(getOutputAuthorityConfig{
-
-		Diagnostics: observation.control.Diagnostics,
+		RecoveryScope: scope,
+		Diagnostics:   observation.control.Diagnostics,
 	})
 	if err != nil {
 		if authority != nil {
@@ -75,7 +81,8 @@ func (a *runner) prepareGetOutput(
 		return getOutputPreparation{}, observation.failDestination(stepLocalFailure, outputRoot, err)
 	}
 	return getOutputPreparation{
-		authority: authority, displayRoot: outputRoot, operation: new(getOutputOperation), admission: request.admission, operationID: request.operationID,
+		scope: scope, authority: authority, displayRoot: outputRoot,
+		operation: new(getOutputOperation), admission: request.admission, operationID: request.operationID,
 		contentReady: make(chan struct{}), paths: newReceiverContentPaths(observation),
 	}, stepReady
 }
@@ -105,6 +112,12 @@ func (a *runner) connectGetReceiverWithProgress(
 	if err != nil {
 		return nil, observation.fail(stepLocalFailure, err)
 	}
+	// Keep the capability's original candidate scope independent of the
+	// directory snapshot available when this join was admitted.
+	capability := request.link
+	if a.resolvedRelays != nil {
+		capability.Relays = a.resolvedRelays
+	}
 	recovery := &getReceiverRecovery{
 		owner:       owner,
 		observation: observation,
@@ -113,7 +126,7 @@ func (a *runner) connectGetReceiverWithProgress(
 			Dial:      a.receiverDial,
 			Receiver: liveshare.ReceiverConfig{
 				Capacity:                          a.receiveCapacity,
-				Capability:                        request.link,
+				Capability:                        capability,
 				ContentRoutePolicy:                receiverRoutePolicy(request.connectivity),
 				CatalogProgress:                   catalogProgress,
 				CatalogDiagnostics:                observation.control.Diagnostics,

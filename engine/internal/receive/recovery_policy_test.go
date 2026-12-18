@@ -169,7 +169,8 @@ func recoveryTestPreparation(t *testing.T) (getOutputPreparation, *retainedAttem
 	authority := &retainedAttemptAuthority{}
 	operation := admission.operation
 	operation.Control = authority
-	return getOutputPreparation{authority: authority, operation: &operation}, authority
+	operation.RecoveryScope = receivecontract.NewRecoveryScope(validSessionCapability(t))
+	return getOutputPreparation{scope: operation.RecoveryScope, authority: authority, operation: &operation}, authority
 }
 
 func TestStoppedShareRecoveryRetiresRetainedOutputAuthority(t *testing.T) {

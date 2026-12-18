@@ -10,9 +10,10 @@ import (
 )
 
 type OutputConfig struct {
-	RootPath    string
-	CreateRoot  bool
-	Diagnostics diagnostics.Sink
+	RecoveryScope receivecontract.RecoveryScope
+	RootPath      string
+	CreateRoot    bool
+	Diagnostics   diagnostics.Sink
 }
 
 type NameAdjustment = output.NameAdjustment
@@ -26,9 +27,10 @@ type OutputAuthority struct {
 
 func NewOutputAuthority(cfg OutputConfig) (*OutputAuthority, error) {
 	runtimeAuthority, err := output.New(output.Config{
-		RootPath:    cfg.RootPath,
-		CreateRoot:  cfg.CreateRoot,
-		Diagnostics: cfg.Diagnostics,
+		RecoveryScope: cfg.RecoveryScope,
+		RootPath:      cfg.RootPath,
+		CreateRoot:    cfg.CreateRoot,
+		Diagnostics:   cfg.Diagnostics,
 	})
 	if err != nil {
 		return nil, err
@@ -52,6 +54,17 @@ func (authority *OutputAuthority) SelectOperation(
 		return OutputLookup{}, output.DiagnoseFailure(output.FailureLookup, transfer.ErrInvalidOutputBinding)
 	}
 	native, err := authority.runtime.SelectOperation(ctx, selection, selector)
+	if err != nil {
+		return OutputLookup{}, err
+	}
+	return OutputLookup{authority: authority, native: native}, nil
+}
+
+func (authority *OutputAuthority) ReopenMatching(ctx context.Context, selector receivecontract.OperationSelection, match transfer.RecoveryMatch) (OutputLookup, error) {
+	if authority == nil || authority.runtime == nil {
+		return OutputLookup{}, output.DiagnoseFailure(output.FailureLookup, transfer.ErrInvalidOutputBinding)
+	}
+	native, err := authority.runtime.ReopenMatching(ctx, selector, match)
 	if err != nil {
 		return OutputLookup{}, err
 	}
@@ -106,6 +119,13 @@ type OutputOperation struct {
 }
 
 var _ transfer.DirectTreeMaterializer = (*OutputOperation)(nil)
+
+func (operation *OutputOperation) RecoveryScope() receivecontract.RecoveryScope {
+	if operation == nil || operation.native == nil {
+		return receivecontract.RecoveryScope{}
+	}
+	return operation.native.RecoveryScope()
+}
 
 func (operation *OutputOperation) ReceiveIntent() (transfer.ReceiveIntent, bool) {
 	if operation == nil || operation.native == nil {

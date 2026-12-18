@@ -33,6 +33,7 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	a := &runner{receiverRecoveryOptions: deps.Recovery, receiverPeerFactory: deps.PeerFactory, receiverDial: deps.ReceiverDial, getOutputFactory: input.output, control: deps.Control, clock: deps.Clock}
 	a.receiveCapacity = deps.Capacity
 	a.connectivityCapacity = deps.Connectivity
+	a.resolvedRelays = deps.ResolvedRelays
 	a.discovery = deps.Discovery
 	startedAt := a.clock.Now()
 	metrics := downloadmetrics.Prepare(a.clock.Now)

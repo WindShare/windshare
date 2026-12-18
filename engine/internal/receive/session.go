@@ -203,6 +203,7 @@ func (s *Session) initRuntime(control task.Control) (*runner, getObservation, *r
 		clock:                   s.deps.Clock,
 		receiveCapacity:         s.deps.Capacity,
 		connectivityCapacity:    s.deps.Connectivity,
+		resolvedRelays:          s.deps.ResolvedRelays,
 		discovery:               s.deps.Discovery,
 	}
 	s.runner = a

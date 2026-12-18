@@ -32,6 +32,10 @@ func (admissionOutput) SelectOperation(context.Context, transfer.SelectionSpec, 
 	return OutputLookup{}, errors.New("admission output cannot reopen")
 }
 
+func (admissionOutput) ReopenMatching(context.Context, receivecontract.OperationSelection, transfer.RecoveryMatch) (OutputLookup, error) {
+	return OutputLookup{Kind: OutputLookupNotFound}, nil
+}
+
 func (admissionOutput) Close() error { return nil }
 
 func TestReceiveOwnsCapabilityAtAdmission(t *testing.T) {

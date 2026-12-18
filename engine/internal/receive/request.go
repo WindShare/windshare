@@ -85,6 +85,7 @@ type Dependencies struct {
 	ReceiverDial   func(context.Context, relayv2.ReceiverConfig) (relayset.ReceiverConnection, error)
 	Recovery       relayset.ReceiverRecoveryOptions
 	PeerFactory    func() (PeerStarter, error)
+	ResolvedRelays []string
 	Discovery      relayset.CandidateDiscovery
 }
 
@@ -164,6 +165,7 @@ type runner struct {
 	receiverRecoveryOptions relayset.ReceiverRecoveryOptions
 	receiverPeerFactory     func() (receiverPeerStarter, error)
 	receiverDial            func(context.Context, relayv2.ReceiverConfig) (relayset.ReceiverConnection, error)
+	resolvedRelays          []string
 	discovery               relayset.CandidateDiscovery
 	getOutputFactory        getOutputAuthorityFactory
 	control                 task.Control

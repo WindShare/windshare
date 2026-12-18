@@ -170,12 +170,13 @@ func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) 
 	// Admission transfers value ownership before asynchronous work can outlive its caller.
 	capability := cloneLink(request.Capability)
 	var discovery relayset.CandidateDiscovery
+	var resolvedRelays []string
 	if request.Session == nil {
 		known, discover, resolveErr := engine.network.Resolve(capability)
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
-		capability.Relays = known
+		resolvedRelays = known
 		discovery = discover
 	}
 	var selection *transfer.SelectionRules
@@ -213,6 +214,7 @@ func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) 
 		Recovery: injected.Recovery.native(), PeerFactory: injected.PeerFactory,
 		Connectivity:   engine.connectivity,
 		Capacity:       engine.receiveCapacity,
+		ResolvedRelays: resolvedRelays,
 		Discovery:      discovery,
 		ICEPool:        engine.network.ICEPool,
 		SleepInhibitor: engine.config.SleepInhibitor,

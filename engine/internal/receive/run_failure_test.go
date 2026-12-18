@@ -36,6 +36,9 @@ func (a *failedOutputAuthority) PrepareDestination(context.Context) error {
 func (a *failedOutputAuthority) SelectOperation(context.Context, transfer.SelectionSpec, receivecontract.OperationSelection) (OutputLookup, error) {
 	panic("failed preparation performed selection")
 }
+func (a *failedOutputAuthority) ReopenMatching(context.Context, receivecontract.OperationSelection, transfer.RecoveryMatch) (OutputLookup, error) {
+	panic("failed preparation performed recovery")
+}
 func (a *failedOutputAuthority) Close() error { a.closed++; return a.closeErr }
 
 func TestReceivePreparationRetainsCleanupFailureAndJoinsBeforeReturn(t *testing.T) {

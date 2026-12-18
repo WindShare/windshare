@@ -67,6 +67,10 @@ func TransferJobIDFromBytes(raw []byte) (TransferJobID, error) {
 func (id TransferJobID) Bytes() []byte { return append([]byte(nil), id[:]...) }
 func (id TransferJobID) IsZero() bool  { return id == TransferJobID{} }
 
+// RecoveryMatch must be pure. Providers evaluate it on immutable headers
+// during lookup and again while holding exclusive task ownership.
+type RecoveryMatch func(ReceiveIntent, receivecontract.RecoveryScope) bool
+
 // ReceiveIntent binds selection, artifact semantics, and one validated
 // materialization plan. Private fields prevent callers from assembling an
 // artifact/binding combination that bypasses the receivecontract constructors.
