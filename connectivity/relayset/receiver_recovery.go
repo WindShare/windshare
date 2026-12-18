@@ -239,7 +239,7 @@ func (recovery *ReceiverRecovery) prepareOpenConfig(
 		// A caller opening a new join window can retry an expired receipt.
 		// Automatic waves within the window keep their per-route suppression.
 		recovery.mu.Lock()
-		recovery.clearStopReportsLocked()
+		recovery.clearStopReportsLocked("stop_cleared_on_join")
 		recovery.mu.Unlock()
 	}
 	config.recovery = recovery
@@ -369,7 +369,7 @@ func (recovery *ReceiverRecovery) endpointsLocked(endpoints []string) ([]string,
 	var rejected []error
 	now := recovery.options.Clock.Now()
 	for _, endpoint := range endpoints {
-		if err := recovery.routeLocked(endpoint).rejection(now); err != nil {
+		if err := recovery.rejectionLocked(endpoint, now); err != nil {
 			rejected = append(rejected, err)
 		} else {
 			eligible = append(eligible, endpoint)
@@ -426,8 +426,9 @@ func (recovery *ReceiverRecovery) recordDialFailure(endpoint string, err error, 
 	}
 	retryable := receiverEndpointRetryable(err)
 	var backoff endpointBackoff
+	var delay time.Duration
 	if retryable {
-		backoff = recovery.failureBackoff(err)
+		backoff, delay = recovery.failureBackoff(err)
 	}
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
@@ -439,12 +440,16 @@ func (recovery *ReceiverRecovery) recordDialFailure(endpoint string, err error, 
 				cause: err, waveID: waveID,
 				probeAt: recovery.options.Clock.Now().Add(receiverStopProbeInterval),
 			}
+			recovery.traceStopLocked(endpoint, stopCached)
 		} else {
 			route.disabled = err
 		}
 		return
 	}
 	if !backoff.until.Before(route.backoff.until) {
+		if delay > 0 && backoff.until.After(route.backoff.until) {
+			recovery.traceCooldownLocked(endpoint, delay, backoff.cause)
+		}
 		route.backoff = backoff
 	}
 }
@@ -452,14 +457,14 @@ func (recovery *ReceiverRecovery) recordDialFailure(endpoint string, err error, 
 // Sample congestion backoff once per real failure. A sibling waking the race
 // must neither redial this route early nor renew its wait. Server deadlines
 // remain a floor independent of local jitter.
-func (recovery *ReceiverRecovery) failureBackoff(err error) endpointBackoff {
+func (recovery *ReceiverRecovery) failureBackoff(err error) (endpointBackoff, time.Duration) {
 	delay := min(relayv2.RetryAfter(err), receiverMaximumRetryDelay)
 	if pressure, ok := errors.AsType[*framechannel.BandwidthWaitError](err); ok {
 		delay = max(delay, recovery.jitteredDelay(max(receiverSlowRetryDelay, pressure.RetryAfter)))
 		// The recovery owner outlives the retired channel held by Pressure.
 		err = &framechannel.BandwidthWaitError{Cause: pressure.Cause, RetryAfter: pressure.RetryAfter}
 	}
-	return endpointBackoff{until: recovery.options.Clock.Now().Add(delay), cause: err}
+	return endpointBackoff{until: recovery.options.Clock.Now().Add(delay), cause: err}, delay
 }
 
 func (recovery *ReceiverRecovery) begin(endpoint string) (uint32, error) {
@@ -468,8 +473,9 @@ func (recovery *ReceiverRecovery) begin(endpoint string) (uint32, error) {
 	if recovery.terminal != nil {
 		return 0, recovery.terminal
 	}
-	route := recovery.routeLocked(endpoint)
-	if rejection := route.rejection(recovery.options.Clock.Now()); rejection != nil {
+	rejection := recovery.rejectionLocked(endpoint, recovery.options.Clock.Now())
+	route := recovery.routes[endpoint]
+	if rejection != nil {
 		return route.attempts, rejection
 	}
 	if route.backoff.cause != nil {
@@ -519,7 +525,7 @@ func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase
 	route := recovery.routeLocked(endpoint)
 	recovered := false
 	if phase == ReceiverRecoveryConnected {
-		recovery.clearStopReportsLocked()
+		recovery.clearStopReportsLocked("stop_cleared_on_connect")
 		route.generation++
 		// Only connections following a prior failure or earlier generation are
 		// recoveries; a clean first attach after initial supersession is not.

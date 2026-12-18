@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { firstUsableRelay, RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
 import { StaleShareInstanceError, recoveryDecision, isRelayAccessDenied, isShareRecoveryFailure, isTerminalRecoveryFailure } from '../../src/receiver/recovery-failure'
 import { BandwidthWaitError } from '../../src/contracts/capacity'
+import type { RelayEligibilityTraceEvent } from '../../src/session/diagnostics'
 import { receiverRelayBases, RelayCandidates } from '../../src/receiver/relay-selection/candidates'
 import { RelayRecovery } from '../../src/receiver/relay-selection/recovery'
 import { RELAY_ERROR, RelayProtocolError, type RelayErrorCode } from '../../src/transport/relay/protocol'
@@ -173,16 +174,19 @@ describe('first usable relay', () => {
 
     const firstFailure = await recovery.race(signal, connect, close).catch((error: unknown) => error)
     expect(source.complete).toBe(false)
+    expect(recovery.selection?.discovery).toBe('failed')
     expect(recoveryDecision(firstFailure).kind).toBe('retry')
 
     const secondFailure = await recovery.race(signal, connect, close).catch((error: unknown) => error)
     expect(isTerminalRecoveryFailure(secondFailure)).toBe(false)
+    expect(recovery.selection?.discovery).toBe('incomplete')
     expect(secondFailure).toBeInstanceOf(Error)
     expect((secondFailure as Error).message).toContain('not yet resolved')
     expect(connect).toHaveBeenCalledTimes(1)
 
     const finalFailure = await recovery.race(signal, connect, close, 'retry').catch((error: unknown) => error)
     expect(source.complete).toBe(true)
+    expect(recovery.selection?.discovery).toBeUndefined()
     expect(isTerminalRecoveryFailure(finalFailure)).toBe(true)
     expect(recoveryDecision(finalFailure)).toEqual({ kind: 'ended', evidence: 'all-relays-stopped' })
     expect(connect.mock.calls.map(([base]) => base)).toEqual(['known', 'known', 'resolved'])
@@ -203,13 +207,19 @@ describe('first usable relay', () => {
   })
 
   it.each([
-    { scenario: 'last-route-stopped', expected: ['b', 'c', 'a'] },
-    { scenario: 'last-route-denied', expected: ['b', 'c', 'a'] },
-    { scenario: 'probe-due', expected: ['a', 'b', 'c'] },
-    { scenario: 'connected', expected: ['a', 'b'] },
-  ])('rechecks a partial stop after $scenario', async ({ scenario, expected }) => {
+    { scenario: 'last-route-stopped', expected: ['b', 'c', 'a'], release: 'stop_recheck' },
+    { scenario: 'last-route-denied', expected: ['b', 'c', 'a'], release: 'stop_recheck' },
+    { scenario: 'probe-due', expected: ['a', 'b', 'c'], release: 'stop_probe_due' },
+    { scenario: 'connected', expected: ['a', 'b'], release: 'stop_cleared_on_connect' },
+  ])('rechecks a partial stop after $scenario', async ({ scenario, expected, release }) => {
     let now = 0
-    const recovery = new RelayRecovery(['a', 'b', 'c'], { now: () => now })
+    const events: RelayEligibilityTraceEvent[] = []
+    const recovery = new RelayRecovery(['a', 'b', 'c'], { now: () => now }, {
+      shareId: 'share',
+      source: { current: event => {
+        if (event.eventName === 'relay_eligibility' && event.relayIdentity === 'a') events.push(event)
+      } },
+    })
     const signal = new AbortController().signal
     const close = async () => undefined
     const refused = (code: RelayErrorCode) =>
@@ -234,6 +244,7 @@ describe('first usable relay', () => {
     })
     await expect(recovery.race(signal, connect, close)).resolves.toBe('recovered')
     expect(connect.mock.calls.map(([base]) => base)).toEqual(expected)
+    expect(events.map(event => event.transition)).toEqual(['stop_cached', release])
     expect(recovery.waitContext).toEqual({})
   })
 
@@ -256,7 +267,9 @@ describe('first usable relay', () => {
   })
 
   it('refreshes stops on manual retry while respecting cooldowns and admission denials', async () => {
-    const recovery = new RelayRecovery(['stopped', 'cooling', 'denied', 'missing'], { now: () => 0 })
+    const recovery = new RelayRecovery(['stopped', 'cooling', 'denied', 'missing'], { now: () => 0 }, {
+      shareId: 'share', source: { current: () => { throw new Error('trace unavailable') } },
+    })
     const signal = new AbortController().signal
     const close = async () => undefined
     const reply = (code: RelayErrorCode, retryAfterMilliseconds = 0) =>

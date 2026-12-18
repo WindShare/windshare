@@ -72,6 +72,15 @@ export function projectProtocolTraceEvent(event: ProtocolTraceEvent): TraceEntry
       return { event: event.eventName, ...envelope, payload: projectHandshakeRootPreload(event) }
     case 'connection_recovery':
       return { event: event.eventName, ...envelope, payload: projectConnectionRecovery(event) }
+    case 'relay_eligibility':
+      return { event: event.eventName, ...envelope, payload: {
+        share_id: event.shareId.slice(0, TEXT_MAX_CHARS),
+        latest_round: event.latestRound,
+        relay_identity: projectRelayIdentity(event.relayIdentity),
+        transition: event.transition,
+        ...(event.delayMilliseconds === undefined ? {} : { delay_ms: Math.max(0, Math.round(event.delayMilliseconds)) }),
+        ...(event.waitReason === undefined ? {} : { wait_reason: event.waitReason }),
+      } }
     case 'relay_heartbeat':
       return { event: event.eventName, ...envelope, payload: projectRelayHeartbeat(event) }
     case 'relay_delivery':

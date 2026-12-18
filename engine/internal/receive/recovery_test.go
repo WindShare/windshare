@@ -227,6 +227,7 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 		})
 		evaluated, ok := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
 		if !ok ||
+			evaluated.Payload().Get("share_instance_id").Text() == "" ||
 			evaluated.Payload().Get("outcome").Text() != "failed" ||
 			evaluated.Payload().Get("failure_class").Text() != "network" ||
 			evaluated.Payload().Get("reason").Text() != "transfer_failure" ||
@@ -235,6 +236,7 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 		}
 		decision, ok := findDiagnosticRecord(records, "receive.output_recovery_decision")
 		if !ok ||
+			decision.Payload().Get("share_instance_id").Text() != evaluated.Payload().Get("share_instance_id").Text() ||
 			decision.Payload().Get("action").Text() != "exit" ||
 			decision.Payload().Get("reason").Text() != "transfer_failure" ||
 			decision.Payload().Get("retention").Text() != "checkpoints" {

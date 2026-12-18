@@ -166,26 +166,18 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	}
 	expand := candidates.canRefresh() && candidates.retryAt.IsZero()
 	eligible, waveID, err := config.recovery.startWave(candidates)
+	receiver := &Receiver{config: config, shareID: share, waveID: waveID, candidates: candidates}
 	if err != nil && (!expand || errors.Is(err, ErrReceiverShareChanged)) {
+		receiver.traceSelection(false)
 		if candidates.pending != nil {
 			err = errors.Join(candidates.pending.Cause, err)
 		}
 		return nil, err
 	}
-	lifetime, cancel := context.WithCancel(ctx)
-	initialCtx, cancelInitial := context.WithCancelCause(lifetime)
-	receiver := &Receiver{
-		ctx:           lifetime,
-		cancel:        cancel,
-		initialCtx:    initialCtx,
-		cancelInitial: cancelInitial,
-		config:        config,
-		shareID:       share,
-		remaining:     len(eligible),
-		waveID:        waveID,
-		ready:         make(chan struct{}),
-	}
-	receiver.candidates = candidates
+	receiver.ctx, receiver.cancel = context.WithCancel(ctx)
+	receiver.initialCtx, receiver.cancelInitial = context.WithCancelCause(receiver.ctx)
+	receiver.remaining = len(eligible)
+	receiver.ready = make(chan struct{})
 	if expand {
 		receiver.remaining++
 		receiver.workers.Add(1)

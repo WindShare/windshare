@@ -9,10 +9,43 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/liveshare"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
+
+func TestReceiverTraceExplainsWaveWithoutEligibleRoutes(t *testing.T) {
+	clock := &receiverFakeClock{now: time.Unix(1, 0)}
+	stream, err := diagnostics.NewStream(8, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{Clock: clock, Diagnostics: stream.Sink()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const cooldown = time.Minute
+	config := receiverUnavailableConfig()
+	config.Discovery = func() ([]string, *PendingDiscovery) {
+		return nil, &PendingDiscovery{RetryAfter: cooldown, Refresh: func(context.Context) error {
+			t.Error("discovery ran before the cooldown elapsed")
+			return nil
+		}}
+	}
+	if _, err := recovery.Join(t.Context(), config); !errors.Is(err, ErrReceiverUnavailable) {
+		t.Fatal(err)
+	}
+	stream.Close()
+	record := <-stream.Records()
+	fields := record.Payload()
+	if record.Name() != "receive.relay_selection" || fields.Get("discovery").Text() != "backoff" ||
+		fields.Get("discovery_retry_ms").Uint() != uint64(cooldown.Milliseconds()) ||
+		fields.Get("complete").Bool() || fields.Get("confirmed_stop").Bool() ||
+		fields.Get("share_id").Text() != config.Receiver.Capability.ShareID || fields.Get("share_instance_id").Present() {
+		t.Fatalf("unexpected discovery trace: %+v", record)
+	}
+}
 
 func TestReceiverDiscoverySharesRetryWindow(t *testing.T) {
 	const known = "https://known.example"

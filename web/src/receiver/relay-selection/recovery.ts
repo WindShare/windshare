@@ -2,7 +2,7 @@ import {
   relayCandidates, type RelayCandidateSource, type RelayCandidates,
 } from './candidates'
 import { firstUsableRelay, RelayEndpointFailure } from './race'
-import type { RelaySelectionTrace } from '../../session/diagnostics'
+import type { ProtocolTraceSource, RelayEligibilityTraceEvent, RelaySelectionTrace } from '../../session/diagnostics'
 import type { RecoverySchedule } from '../recovery-wait'
 import { systemReconnectClock, type ReconnectClock } from '../recovery-clock'
 import {
@@ -39,19 +39,42 @@ export function relayRetrySchedule(
   }
 }
 
+interface RelayRecoveryTrace {
+  readonly source: ProtocolTraceSource | undefined
+  readonly shareId: string
+}
+
 /** One share owns relay eligibility from the first dial through later generations. */
 export class RelayRecovery {
   readonly candidates: RelayCandidates
   readonly #clock: Pick<ReconnectClock, 'now'>
   readonly #rejections = new Map<string, EndpointRejection>()
+  readonly #trace: RelayRecoveryTrace | undefined
   #round = 0
   #selection: RelaySelectionTrace | undefined
 
   get selection(): RelaySelectionTrace | undefined { return this.#selection }
 
-  constructor(source: RelayCandidateSource, clock: Pick<ReconnectClock, 'now'> = systemReconnectClock) {
+  constructor(source: RelayCandidateSource, clock: Pick<ReconnectClock, 'now'> = systemReconnectClock, trace?: RelayRecoveryTrace) {
     this.candidates = relayCandidates(source)
     this.#clock = clock
+    this.#trace = trace
+  }
+
+  #traceEligibility(
+    failure: RelayEndpointFailure, transition: RelayEligibilityTraceEvent['transition'],
+    delayMilliseconds?: number, waitReason?: RelayEligibilityTraceEvent['waitReason'],
+  ): void {
+    try {
+      this.#trace?.source?.current?.({
+        eventName: 'relay_eligibility', correlation: {}, shareId: this.#trace.shareId,
+        relayIdentity: failure.relayIdentity, latestRound: this.#round, transition,
+        ...(delayMilliseconds === undefined ? {} : { delayMilliseconds }),
+        ...(waitReason === undefined ? {} : { waitReason }),
+      })
+    } catch {
+      // A diagnostic observer must never prevent a retry or release a cooldown.
+    }
   }
 
   async race<T>(
@@ -71,8 +94,10 @@ export class RelayRecovery {
     const observe = (outcome: string) => {
       if (this.#round !== round) return
       const replies = [...reports.values()]
+      const expansion = this.candidates.expansionFailure === undefined ? 'incomplete' : 'failed'
       this.#selection = {
         round, intent, candidates: this.candidates.bases.length, complete: this.candidates.complete,
+        ...(!this.candidates.complete && { discovery: this.candidates.expanding ? 'pending' : expansion }),
         stopped: replies.filter(r => r.kind === 'stopped').length,
         cooling: replies.filter(r => r.kind === 'cooldown').length,
         skipped: skipped.size, rechecked, outcome,
@@ -108,7 +133,11 @@ export class RelayRecovery {
         if (isShareRecoveryFailure(failure) || !this.#needsConfirmation(skipped, reports)) throw failure
         rechecked += skipped.size
         for (const base of skipped) {
-          if (this.#rejections.get(base)?.kind === 'stopped') this.#rejections.delete(base)
+          const hint = this.#rejections.get(base)
+          if (hint?.kind === 'stopped') {
+            this.#rejections.delete(base)
+            this.#traceEligibility(hint.failure, 'stop_recheck')
+          }
         }
         return firstUsableRelay([...skipped], signal, dial, close, { fatal: isShareRecoveryFailure, eligible })
       })
@@ -133,6 +162,7 @@ export class RelayRecovery {
         rechecks.set(base, hint)
       } else if (hint.kind !== 'parked') continue
       this.#rejections.delete(base)
+      if (hint.kind === 'stopped') this.#traceEligibility(hint.failure, 'stop_manual_retry')
     }
     return rechecks
   }
@@ -142,7 +172,10 @@ export class RelayRecovery {
     // without overwriting a newer report or counting it as a fresh reply.
     if (round !== this.#round) return
     for (const [base, hint] of rechecks) {
-      if (!this.#rejections.has(base)) this.#rejections.set(base, hint)
+      if (!this.#rejections.has(base)) {
+        this.#rejections.set(base, hint)
+        this.#traceEligibility(hint.failure, 'stop_restored')
+      }
     }
   }
 
@@ -174,7 +207,9 @@ export class RelayRecovery {
     // A usable session invalidates historical stop evidence. Keep the failed
     // routes parked for secondary attaches until the next fresh session race.
     for (const [base, hint] of this.#rejections) {
-      if (hint.kind === 'stopped') this.#rejections.set(base, { ...hint, kind: 'parked' })
+      if (hint.kind !== 'stopped') continue
+      this.#rejections.set(base, { ...hint, kind: 'parked' })
+      this.#traceEligibility(hint.failure, 'stop_cleared_on_connect')
     }
   }
 
@@ -193,6 +228,7 @@ export class RelayRecovery {
         ? { kind: 'stopped', failure, probeAt: now + STOP_PROBE_INTERVAL_MS }
         : { kind: 'terminal', failure }
       this.#rejections.set(base, report)
+      if (report.kind === 'stopped') this.#traceEligibility(failure, 'stop_cached', STOP_PROBE_INTERVAL_MS)
       return report
     }
     if (decision.kind === 'ended' || decision.kind === 'session-failed') return undefined
@@ -200,6 +236,7 @@ export class RelayRecovery {
     if (retry === undefined || latestRecoveryRetry(previous?.retry, retry) !== retry) return previous
     const report: EndpointRejection = { kind: 'cooldown', failure: new RelayEndpointFailure(base, cause), retry }
     this.#rejections.set(base, report)
+    this.#traceEligibility(report.failure, 'cooldown', retry.retryAt - now, retry.reason)
     return report
   }
 
@@ -266,6 +303,8 @@ export class RelayRecovery {
     if ((rejection?.kind === 'stopped' || rejection?.kind === 'parked') && rejection.probeAt <= now ||
         rejection?.kind === 'cooldown' && rejection.retry.retryAt <= now) {
       this.#rejections.delete(base)
+      if (rejection.kind === 'stopped') this.#traceEligibility(rejection.failure, 'stop_probe_due')
+      if (rejection.kind === 'cooldown') this.#traceEligibility(rejection.failure, 'cooldown_elapsed')
       return undefined
     }
     return rejection

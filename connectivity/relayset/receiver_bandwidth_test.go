@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/framechannel"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
@@ -18,8 +19,12 @@ func TestReceiverBandwidthWaitOnlyBindsItsEndpoint(t *testing.T) {
 	start := clock.Now()
 	var busy, restarting atomic.Int32
 	var retries []ReceiverRecoveryObservation
+	stream, err := diagnostics.NewStream(16, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{
-		Clock: clock, InitialWait: time.Second,
+		Clock: clock, InitialWait: time.Second, Diagnostics: stream.Sink(),
 		Jitter: func(delay time.Duration) time.Duration { return delay },
 		Observe: func(o ReceiverRecoveryObservation) {
 			if o.Phase == ReceiverRecoveryWaiting || o.Phase == ReceiverRecoveryRetrying {
@@ -75,6 +80,17 @@ func TestReceiverBandwidthWaitOnlyBindsItsEndpoint(t *testing.T) {
 	_, err = recovery.Replace(t.Context(), config)
 	if !errors.Is(err, ErrReceiverShareStopped) || busy.Load() != 2 || clock.Now().Sub(start) != receiverSlowRetryDelay {
 		t.Fatalf("replacement=%v busy=%d elapsed=%s", err, busy.Load(), clock.Now().Sub(start))
+	}
+	stream.Close()
+	var cooldowns []diagnostics.Value
+	for record := range stream.Records() {
+		if record.Name() == relayEligibilityEvent && record.Payload().Get("transition").Text() == "cooldown" {
+			cooldowns = append(cooldowns, record.Payload())
+		}
+	}
+	if len(cooldowns) != 1 || cooldowns[0].Get("wait_reason").Text() != "bandwidth" ||
+		cooldowns[0].Get("delay_ms").Uint() != uint64(receiverSlowRetryDelay.Milliseconds()) {
+		t.Fatalf("expected a single cooldown across retries: %+v", cooldowns)
 	}
 }
 

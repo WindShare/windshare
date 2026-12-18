@@ -72,7 +72,9 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
   #closed = false
 
   constructor(options: BrowserSessionFactoryOptions) {
-    this.#relayRecovery = 'relayRecovery' in options ? options.relayRecovery : new RelayRecovery(options.relayBases)
+    this.#relayRecovery = 'relayRecovery' in options ? options.relayRecovery : new RelayRecovery(options.relayBases, undefined, {
+      source: options.protocolTrace, shareId: options.capability.shareId,
+    })
     this.#capability = Object.freeze({
       suite: options.capability.suite,
       readSecret: options.capability.readSecret.slice(),

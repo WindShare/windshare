@@ -466,6 +466,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		actions := pauseActions(recovery, control != nil)
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_evaluated", diagnostics.Fields{
 			"operation":           diagnostics.Identity(completed.Value.Operation.Bytes()),
+			"share_instance_id":   diagnostics.Identity(state.shareInstance.Bytes()),
 			"attempt":             diagnostics.Uint(attemptNumber),
 			"outcome":             diagnostics.Text(completed.Outcome.String()),
 			"failure_class":       diagnostics.Text(completed.FailureClass.String()),
@@ -502,7 +503,8 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		}
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_decision", diagnostics.Fields{
 			"operation": diagnostics.Identity(paused.Operation.Bytes()), "action": diagnostics.Text(action.String()),
-			"reason": diagnostics.Text(recovery.Reason.String()), "retention": diagnostics.Text(recovery.Retention.String()),
+			"share_instance_id": diagnostics.Identity(state.shareInstance.Bytes()),
+			"reason":            diagnostics.Text(recovery.Reason.String()), "retention": diagnostics.Text(recovery.Retention.String()),
 			"verified_bytes": diagnostics.Uint(paused.Transfer.Progress.VerifiedBytes),
 		}))
 		switch action {
@@ -621,6 +623,7 @@ func settleRetainedOutput(
 	result = &completed.Value
 	taskControl.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
 		"operation":           diagnostics.Identity(result.Operation.Bytes()),
+		"share_instance_id":   diagnostics.Identity(state.shareInstance.Bytes()),
 		"reason":              diagnostics.Text(result.Recovery.Reason.String()),
 		"retention":           diagnostics.Text(result.Recovery.Retention.String()),
 		"cleanup_scope":       diagnostics.Text(result.CleanupScope.String()),

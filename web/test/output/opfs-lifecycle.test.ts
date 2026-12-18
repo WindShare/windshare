@@ -157,6 +157,8 @@ describe('OPFS object ownership and recovery', () => {
     const record = await session.settle({ ...completion, status, completedFiles: 0n, completedBytes: 0n })
     await session.close()
     expect(f.part()).toBeUndefined()
+    expect(f.traces.find(event => event.eventName === 'cleanup')?.payload)
+      .toMatchObject({ task_id: taskId, transition: 'completed', removed_files: 1 })
     vi.mocked(f.directory().removeEntry).mockRestore()
     await deleteOPFSTask(record, f.store, f.env)
     expect(await f.store.getTask(taskId)).toBeUndefined()

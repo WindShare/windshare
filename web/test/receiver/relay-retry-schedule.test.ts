@@ -57,7 +57,12 @@ it.each(['stopped', 'stalled'])('keeps the scheduled dial when an early recheck 
   const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
   const control = new InitialJoinControl()
   const lifetime = new AbortController()
-  const relayRecovery = new RelayRecovery(['receipt', 'busy'], clock)
+  const transitions: string[] = []
+  const relayRecovery = new RelayRecovery(['receipt', 'busy'], clock, {
+    shareId: 'share', source: { current: event => {
+      if (event.eventName === 'relay_eligibility') transitions.push(event.transition)
+    } },
+  })
   const states: InitialJoinState[] = []
   const dials: [string, number][] = []
   const dial = async (base: string) => {
@@ -83,6 +88,9 @@ it.each(['stopped', 'stalled'])('keeps the scheduled dial when an early recheck 
     await vi.advanceTimersByTimeAsync(1_000)
     expect(dials).toEqual([['receipt', 0], ['busy', 0], ['receipt', 29_000], ['busy', 30_000]])
     await expect(task).resolves.toBe('connected')
+    expect(transitions.filter(t => t.startsWith('cooldown'))).toEqual(['cooldown', 'cooldown_elapsed'])
+    expect(transitions).toContain('stop_manual_retry')
+    expect(transitions.includes('stop_restored')).toBe(result === 'stalled')
     expect(vi.getTimerCount()).toBe(0)
   } finally {
     lifetime.abort()

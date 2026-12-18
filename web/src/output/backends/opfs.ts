@@ -561,7 +561,10 @@ class OPFSSessionHandle implements OutputSessionHandle {
     if (nextLifecycle.kind === 'failed' && stored.completedFiles === 0n) {
       // Persist the terminal decision before reclaiming bytes; Discard retries any interrupted removal.
       try {
-        await removePrivateObject(this.#directory, target.objectName)
+        const removed = await removePrivateObject(this.#directory, target.objectName)
+        emitOutputTrace(this.#diagnostics?.trace, 'cleanup', {
+          backend: 'origin_private', task_id: this.taskId, transition: 'completed', removed_files: Number(removed),
+        })
       } catch (error) {
         emitOutputTrace(this.#diagnostics?.trace, 'cleanup', {
           backend: 'origin_private', task_id: this.taskId, transition: 'failed',

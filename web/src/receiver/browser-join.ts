@@ -51,7 +51,9 @@ export function joinBrowserRelays<T>(
     protocolTrace,
     ...initialJoinOptions
   } = options
-  const relayRecovery = new RelayRecovery(relayBases, initialJoinOptions.clock)
+  const relayRecovery = new RelayRecovery(relayBases, initialJoinOptions.clock, {
+    source: protocolTrace, shareId: capability.shareId,
+  })
   let descriptorAuthenticated = false
   return runInitialJoin<BrowserRelayJoin<T>>({
     ...initialJoinOptions, signal, close, relayRecovery,

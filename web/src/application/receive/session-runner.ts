@@ -173,7 +173,7 @@ export class ReceiveSessionRunner {
       if (result.interruptedOutput !== undefined) {
         emitOutputTrace(this.#outputTrace, 'checkpoint', {
           task_id: session.taskId, share_instance_id: joined.descriptor.shareInstanceId,
-          transition: 'interrupted', ...result.interruptedOutput,
+          transition: 'interruption_decision', ...result.interruptedOutput,
         })
       }
       unsubscribeSafeRenamed?.()

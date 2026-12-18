@@ -45,7 +45,8 @@ Correlate events across the session using:
 - `relay_lifecycle`: Connection and channel transitions, including heartbeat probe, acknowledgement, and failure with round, timeout, and elapsed wait (round trip for an acknowledgement, inbound silence for a failure).
 - `filesystem_output`: Output ownership, `runtime_component`, `runtime_operation` (including `preflight_destination` for deferred missing destinations and `admit_destination` for immediate or late binding), `runtime_decision` (`deferred`/`admitted`/`materialized`/`rejected`), `failure_stage`, `destination_binding_reason`, `native_error_class`, and probed destination `capabilities` (`safe_publish`, `operation_recovery`).
 - `receive.selection_unmatched`: Shape resolution proved every requested `--only` path absent before creating an output operation (`missing_selection_count`).
-- `receive.output_recovery_decision`: Operation identity, retry/discard/exit choice, recovery reason, retention, and verified bytes across attempts.
+- `receive.relay_selection`: Per-round candidate coverage and stop evidence. `receive.relay_eligibility` records stop cache changes and cooldowns by query-free relay digest. `latest_round` can differ from the original `report_round`.
+- `receive.output_recovery_evaluated`, `receive.output_recovery_decision`, `receive.uncontinuable_output_retired`: Correlate retention, user choice and automatic cleanup results by operation and share instance.
 
 `Trace is incomplete` reports diagnostic loss, independently of transfer results.
 `trace_summary` records `events_written`, total `dropped` records, and `writer_failed`.
@@ -117,7 +118,8 @@ The same controls are available through `window.windshareDiagnostics`:
 
 - `content_scheduling`: Dispatched block requests, lane selection, standby probes, and throughput metrics (see [performance](performance.md#content-paths)).
 - `operation_recovery`: Operation retry decisions, protocol generation, and available lanes.
-- `connection_recovery`: Initial, fast, and slow waiting phases; attempt, generation, retry delay, wait reason (backoff, recovery capacity, or service cooldown), outcome, and failure context.
+- `connection_recovery`: Attempt, generation, wait reason, delay and per-round relay selection. `relay_eligibility` explains stop rechecks, invalidation and cooldowns between attempts.
+- `checkpoint` with `interruption_decision` records the intended action. Check `settlement` and `cleanup` for the same task before concluding that data was saved or removed.
 - `relay_heartbeat`: Per-relay probe round, acknowledgement or failure, buffered bytes, elapsed time (round trip, or inbound silence on failure), and timeout. Initial events can precede protocol-session identity.
 - `protocol_operation`: Frame lifecycle states (`queued`, `sending`, `completed`, `withdrawn`, `failed`); failures include compact redacted failure details.
 - `lease_retirement`: Block lease cleanup and timeouts.

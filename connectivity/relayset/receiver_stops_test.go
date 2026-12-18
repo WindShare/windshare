@@ -2,12 +2,15 @@ package relayset
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -106,23 +109,47 @@ func TestReceiverExplicitJoinRefreshesOnlyStopReports(t *testing.T) {
 func TestReceiverStopHintsEndOnConnectionOrProbeDeadline(t *testing.T) {
 	for _, connected := range []bool{false, true} {
 		clock := &receiverFakeClock{now: time.Unix(1, 0)}
-		recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{Clock: clock})
+		stream, err := diagnostics.NewStream(8, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		recovery.recordFailure("a", &relayv2.RelayError{Code: v2.ErrorStopped})
+		recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{Clock: clock, Diagnostics: stream.Sink()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		const stopped = "https://a.example/private-path?token=secret"
+		recovery.recordDialFailure(stopped, &relayv2.RelayError{Code: v2.ErrorStopped}, 1)
 		recovery.recordFailure("c", &relayv2.RelayError{Code: v2.ErrorAccessDenied})
-		candidates := []string{"a", "b", "c"}
+		candidates := []string{stopped, "b", "c"}
 		if eligible, err := recovery.endpoints(candidates); err != nil || !slices.Equal(eligible, []string{"b"}) {
 			t.Fatal(eligible, err)
 		}
+		reason := "stop_probe_due"
 		if connected {
+			reason = "stop_cleared_on_connect"
 			recovery.observe("b", 1, ReceiverRecoveryConnected, 0, nil, nil)
 		} else if err := clock.Wait(t.Context(), receiverStopProbeInterval, nil); err != nil {
 			t.Fatal(err)
 		}
-		if eligible, err := recovery.endpoints(candidates); err != nil || !slices.Equal(eligible, []string{"a", "b"}) {
+		if eligible, err := recovery.endpoints(candidates); err != nil || !slices.Equal(eligible, []string{stopped, "b"}) {
 			t.Fatalf("connected=%t eligible=%v err=%v", connected, eligible, err)
+		}
+		stream.Close()
+		var transitions []string
+		for record := range stream.Records() {
+			if record.Name() != "receive.relay_eligibility" {
+				continue
+			}
+			fields := record.Payload()
+			raw, err := json.Marshal(fields)
+			if err != nil || strings.Contains(string(raw), "private-path") || strings.Contains(string(raw), "secret") ||
+				fields.Get("relay_id").Text() == "" || fields.Get("report_round").Uint() != 1 {
+				t.Fatalf("unexpected relay evidence: %s (%v)", raw, err)
+			}
+			transitions = append(transitions, fields.Get("transition").Text())
+		}
+		if !slices.Equal(transitions, []string{"stop_cached", reason}) {
+			t.Fatalf("connected=%t transitions=%v", connected, transitions)
 		}
 	}
 }
