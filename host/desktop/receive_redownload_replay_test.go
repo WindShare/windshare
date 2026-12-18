@@ -24,7 +24,7 @@ func TestReceiveRedownloadReplayPreservesNewCheckpoint(t *testing.T) {
 		app := newApplication("session", dependencies{
 			close: func(context.Context) error { return nil },
 			log:   func(string, any) {},
-			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				discarded = append(discarded, id)
 				return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
 			},

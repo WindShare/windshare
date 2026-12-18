@@ -7,12 +7,13 @@ use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
     model::{Action, Page},
+    preferences::DownloadDirectorySettings,
     transfers::{
         discard_action_tooltip, should_promote_retry_cleanup, transfer_status_presentation,
     },
 };
 use gpui::{Div, FontWeight, div, prelude::*, px};
-use std::time::Instant;
+use std::{path::Path, time::Instant};
 use windshare_host::{
     Model, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
@@ -80,6 +81,16 @@ const fn dock_priority(transfer: &ReceiveTransfer) -> u8 {
     }
 }
 
+// A clean pause in another folder can use the resume banner, leaving the
+// current folder's download controls available. Keep recovery actions in place.
+pub(super) fn separate_resume(transfer: &ReceiveTransfer, cx: &Context<Desktop>) -> bool {
+    transfer.state == ReceiveTransferState::Paused
+        && transfer.can_resume
+        && !transfer.needs_attention()
+        && Path::new(&transfer.destination_root)
+            != cx.global::<DownloadDirectorySettings>().effective_path()
+}
+
 pub(super) fn matching_resumable_transfers<'a>(
     model: &'a Model,
     session: &ReceiveSession,
@@ -104,7 +115,7 @@ pub(super) fn matching_resumable_transfers<'a>(
         let right_pref = preferred_op_id == Some(right.operation_id.as_str());
         right_pref
             .cmp(&left_pref)
-            .then_with(|| right.completed_bytes.cmp(&left.completed_bytes))
+            .then_with(|| right.display_bytes().cmp(&left.display_bytes()))
             .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
     });
     matched
@@ -385,7 +396,6 @@ impl Desktop {
         actions = Self::append_dock_pause_and_recovery(actions, transfer, cx);
         if transfer.can_discard {
             let discard_id = op_id.clone();
-            let confirm = transfer.has_reusable_progress();
             let button = if should_promote_retry_cleanup(transfer) {
                 Button::new("dock-discard", locale.text(Text::RetryCleanup))
                     .icon(Icon::Refresh)
@@ -400,7 +410,7 @@ impl Desktop {
                     .tooltip(locale.text(tip))
             };
             actions = actions.child(button.on_press(cx.listener(move |this, (), window, cx| {
-                this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
+                this.confirm_discard_native_receive(&discard_id, window, cx);
             })));
         }
         actions = Self::append_dock_transfers_link(actions, extra_count, true, compact, cx);
@@ -603,7 +613,8 @@ impl Desktop {
                     .tooltip(locale.text(Text::Pausing)),
             );
         }
-        match transfer.recovery_intent() {
+        let intent = transfer.recovery_intent();
+        match intent {
             ReceiveRecoveryIntent::None | ReceiveRecoveryIntent::OpenLink => {}
             ReceiveRecoveryIntent::Resume => {
                 actions = actions.child(
@@ -616,7 +627,9 @@ impl Desktop {
                         })),
                 );
             }
-            ReceiveRecoveryIntent::Retry => {
+            ReceiveRecoveryIntent::Retry
+            | ReceiveRecoveryIntent::RetryOrRedownload
+            | ReceiveRecoveryIntent::ReviewFiles => {
                 actions = actions.child(
                     Button::new("dock-resume", locale.text(Text::Retry))
                         .icon(Icon::Play)
@@ -626,6 +639,22 @@ impl Desktop {
                             this.resume_native_receive(&op_id, cx);
                         })),
                 );
+
+                if intent == ReceiveRecoveryIntent::ReviewFiles {
+                    actions = actions.child(Self::review_files_button(&transfer.operation_id, cx));
+                } else if intent == ReceiveRecoveryIntent::RetryOrRedownload {
+                    let redownload_id = transfer.operation_id.clone();
+                    actions = actions.child(
+                        Button::new("dock-redownload", "")
+                            .icon(Icon::Refresh)
+                            .style(ButtonStyle::Ghost)
+                            .compact()
+                            .tooltip(locale.text(Text::Redownload))
+                            .on_press(cx.listener(move |this, (), window, cx| {
+                                this.confirm_redownload_native_receive(&redownload_id, window, cx);
+                            })),
+                    );
+                }
             }
             ReceiveRecoveryIntent::Redownload => {
                 actions = actions.child(
@@ -637,52 +666,6 @@ impl Desktop {
                             this.confirm_redownload_native_receive(&op_id, window, cx);
                         })),
                 );
-            }
-            ReceiveRecoveryIntent::RetryOrRedownload => {
-                let redl_id = op_id.clone();
-                actions = actions
-                    .child(
-                        Button::new("dock-resume", locale.text(Text::Retry))
-                            .icon(Icon::Play)
-                            .style(ButtonStyle::Primary)
-                            .compact()
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.resume_native_receive(&op_id, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("dock-redownload", "")
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Ghost)
-                            .compact()
-                            .tooltip(locale.text(Text::Redownload))
-                            .on_press(cx.listener(move |this, (), window, cx| {
-                                this.confirm_redownload_native_receive(&redl_id, window, cx);
-                            })),
-                    );
-            }
-            ReceiveRecoveryIntent::RedownloadOrRetry => {
-                let retry_id = op_id.clone();
-                actions = actions
-                    .child(
-                        Button::new("dock-redownload", locale.text(Text::Redownload))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Primary)
-                            .compact()
-                            .on_press(cx.listener(move |this, (), window, cx| {
-                                this.confirm_redownload_native_receive(&op_id, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("dock-resume", "")
-                            .icon(Icon::Play)
-                            .style(ButtonStyle::Ghost)
-                            .compact()
-                            .tooltip(locale.text(Text::Retry))
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.resume_native_receive(&retry_id, cx);
-                            })),
-                    );
             }
         }
         actions

@@ -213,18 +213,24 @@ var windowsRenameBackoff = [...]time.Duration{
 }
 
 func retryWindowsRename(attempt func() error, wait func(time.Duration)) error {
-	err := attempt()
-	if !isTransientWindowsRenameError(err) {
-		return err
-	}
-	for _, delay := range windowsRenameBackoff {
-		wait(delay)
-		err = attempt()
-		if !isTransientWindowsRenameError(err) {
+	return retryAdmittedRename(allowPublication, attempt, wait)
+}
+
+func retryAdmittedRename(gate PublicationGate, attempt func() error, wait func(time.Duration)) error {
+	for i := 0; ; i++ {
+		// A task rejection may itself wrap a sharing or access error. Only
+		// failures from an admitted native rename warrant another attempt.
+		var retry bool
+		err := gate(func() error {
+			err := attempt()
+			retry = isTransientWindowsRenameError(err)
+			return err
+		})
+		if !retry || i >= len(windowsRenameBackoff) {
 			return err
 		}
+		wait(windowsRenameBackoff[i])
 	}
-	return err
 }
 
 func isTransientWindowsRenameError(err error) bool {
@@ -235,53 +241,66 @@ func isTransientWindowsRenameError(err error) bool {
 		errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
-func ReplaceChild(dir *Dir, srcName, dstName string) error {
-	if err := validName(srcName); err != nil {
-		return err
-	}
-	if err := validName(dstName); err != nil {
-		return err
-	}
+func (s *StagedFile) Replace(name string, expected fs.FileInfo) error {
 	return retryWindowsRename(func() error {
-		h, err := ntCreateAt(dir, srcName, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-			windows.FILE_OPEN, windowsSyncFileOpts)
-		if err != nil {
-			return wrapAtError("openat", dir, srcName, err, false)
-		}
-		if _, err := verifyOpenHandle(h, false); err != nil {
-			return err
-		}
-		defer windows.CloseHandle(h)
-		return renameHandle(h, dir, dstName, true)
+		return withVerifiedWindowsEntry(s.dir, s.name, s.file, func(h windows.Handle) error {
+			if err := s.verifyReplacement(name, expected); err != nil {
+				return err
+			}
+			return renameHandle(h, s.dir, name, true)
+		})
 	}, time.Sleep)
 }
 
-func (s *StagedFile) publishNoReplace(parent *Dir, name string) error {
-	return s.publishWithBackoff(parent, name, time.Sleep)
+func (s *StagedFile) publishNoReplace(parent *Dir, name string, gate PublicationGate) error {
+	return s.publishWithBackoff(parent, name, gate, time.Sleep)
 }
 
-func (s *StagedFile) publishWithBackoff(parent *Dir, name string, wait func(time.Duration)) error {
-	return retryWindowsRename(func() error {
+func (s *StagedFile) publishWithBackoff(parent *Dir, name string, gate PublicationGate, wait func(time.Duration)) error {
+	return retryAdmittedRename(gate, func() error {
 		return withVerifiedWindowsEntry(s.dir, s.name, s.file, func(h windows.Handle) error {
 			return renameHandle(h, parent, name, false)
 		})
 	}, wait)
 }
 
+// A pause needs only identity evidence. A scanner denying DELETE access
+// should not prevent a valid checkpoint from being retained.
+func (s *StagedFile) VerifyEntry() error {
+	h, err := ntCreateAt(s.dir, s.name, windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_OPEN, windowsSyncFileOpts)
+	if err != nil {
+		return stageEntryOpenError(s.dir, s.name, err)
+	}
+	defer windows.CloseHandle(h)
+	return verifyStageHandle(s.file, h)
+}
+
 // Rename and deletion must never follow the writer to a new name. Deny
 // concurrent moves from the identity check through the mutation, releasing
 // the handle before any retry so the next attempt verifies the entry anew.
 func withVerifiedWindowsEntry(dir *Dir, name string, expected *os.File, mutate func(windows.Handle) error) error {
-	defer runtime.KeepAlive(expected)
 	h, err := ntCreateAtShared(dir, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 		windows.FILE_OPEN, windowsSyncFileOpts, windowsShareAll&^windows.FILE_SHARE_DELETE)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
-			return errors.Join(ErrStageDisplaced, err)
-		}
-		return wrapAtError("openat", dir, name, err, false)
+		return stageEntryOpenError(dir, name, err)
 	}
 	defer windows.CloseHandle(h)
+	if err := verifyStageHandle(expected, h); err != nil {
+		return err
+	}
+	return mutate(h)
+}
+
+func stageEntryOpenError(dir *Dir, name string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+		return errors.Join(ErrStageDisplaced, err)
+	}
+	return wrapAtError("openat", dir, name, err, false)
+}
+
+func verifyStageHandle(expected *os.File, h windows.Handle) error {
+	defer runtime.KeepAlive(expected)
 	candidate, err := inspectOpenHandle(h, false)
 	if err != nil {
 		if errors.Is(err, ErrUnsafeNamespace) {
@@ -289,10 +308,7 @@ func withVerifiedWindowsEntry(dir *Dir, name string, expected *os.File, mutate f
 		}
 		return err
 	}
-	if err := requireSameWindowsFile(windows.Handle(expected.Fd()), h, candidate); err != nil {
-		return err
-	}
-	return mutate(h)
+	return requireSameWindowsFile(windows.Handle(expected.Fd()), h, candidate)
 }
 
 // FILE_ID_INFO includes the volume serial and all 128 bits of a ReFS ID.

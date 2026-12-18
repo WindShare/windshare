@@ -279,8 +279,8 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 			req.Output = filesystem.FilesystemOutput{RootPath: req.Destination, CreateRoot: true}
 			return eng.StartReceive(ctx, req)
 		},
-		discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id)
+		discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID, policy receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id, policy)
 		},
 	})
 	srv, err := listen(app, "e2e-token")
@@ -568,8 +568,8 @@ func TestHostDesktopReceiveCrossRestartPartialResume(t *testing.T) {
 			listRetainedReceives: func(ctx context.Context, root string) (recovery.Snapshot, error) {
 				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).List(ctx)
 			},
-			discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id)
+			discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID, policy receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id, policy)
 			},
 		})
 	}
@@ -639,6 +639,15 @@ func TestHostDesktopReceiveCrossRestartPartialResume(t *testing.T) {
 		t.Fatalf("unexpected retained state before link open: %+v", ret)
 	}
 
+	newDefault := t.TempDir()
+	if res := app2.execute(Request{
+		ID: "change-default", Command: "receive_refresh_retained",
+		Receive: &ReceiveInput{Destination: newDefault},
+	}); res.Error != nil {
+		t.Fatalf("app2 change download directory: %+v", res.Error)
+	}
+	app2.work.Wait()
+
 	if res := app2.execute(Request{
 		ID:      "2",
 		Command: "receive_open",
@@ -657,6 +666,13 @@ func TestHostDesktopReceiveCrossRestartPartialResume(t *testing.T) {
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferCompleted
 	})
 	completed := doneSnap.Receives[0]
+	rel, err := filepath.Rel(destRoot, completed.Destination)
+	if err != nil || completed.DestinationRoot != destRoot || !filepath.IsLocal(rel) {
+		t.Fatalf("resume left the original destination: %+v", completed)
+	}
+	if entries, err := os.ReadDir(newDefault); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected writes to the new default: %v, %v", entries, err)
+	}
 	gotBytes, err := os.ReadFile(completed.Destination)
 	if err != nil {
 		t.Fatalf("read resumed destination %q: %v", completed.Destination, err)

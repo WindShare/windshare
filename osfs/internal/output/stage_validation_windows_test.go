@@ -16,6 +16,49 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestResumeKeepsCheckpointAfterStageOpenFailure(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"read only", windows.ERROR_ACCESS_DENIED},
+		{"in use", windows.ERROR_SHARING_VIOLATION},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := prepareRecoveryCheckpoint(t, "partial")
+			var release func() error
+			if tc.want == windows.ERROR_ACCESS_DENIED {
+				if err := os.Chmod(d.part, 0o400); err != nil {
+					t.Fatal(err)
+				}
+				release = func() error { return os.Chmod(d.part, privateFileMode) }
+			} else {
+				path, err := windows.UTF16PtrFromString(d.part)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h, err := windows.CreateFile(path, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				release = func() error { return windows.CloseHandle(h) }
+			}
+
+			_, err := d.session.BeginFile(t.Context(), d.file)
+			if releaseErr := release(); releaseErr != nil {
+				t.Fatal(releaseErr)
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("stage open = %v, want %v", err, tc.want)
+			}
+			assertSavedRecoveryItem(t, d, RecoveryItemResumable, 1)
+			d.reopen(t, recoveryFileSize)
+			d.begin(t, 1)
+		})
+	}
+}
+
 func TestResumeAfterStageReadLock(t *testing.T) {
 	const seed byte = 0x41
 	for _, phase := range []string{"partial", "publishing"} {
@@ -87,7 +130,7 @@ func runWithStageReadLock(t *testing.T, path string, run func() transfer.JobResu
 		t.Fatal(err)
 	}
 	defer dir.Close()
-	lock, _, err := containerfs.AcquireLockFile(dir, filepath.Base(path), true)
+	lock, err := containerfs.AcquireLockFile(dir, filepath.Base(path))
 	if err != nil {
 		t.Fatal(err)
 	}

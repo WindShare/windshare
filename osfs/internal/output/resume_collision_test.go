@@ -106,7 +106,7 @@ func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared
 		if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomePartial); err != nil {
+		if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomePartial}); err != nil {
 			t.Fatal(err)
 		}
 		if err := reopen.Close(); err != nil {
@@ -168,7 +168,7 @@ func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared
 		if _, err := retrySession.FinalizeDirectory(ctx, retryRoot); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := retrySession.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+		if _, err := retrySession.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -267,7 +267,7 @@ func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared
 		if !immediate || settled.Kind() != transfer.FileCollision {
 			t.Fatalf("single-file occupied resume = (immediate=%v, kind=%v), want FileCollision", immediate, settled.Kind())
 		}
-		if _, err := reSession.FinalizeTree(ctx, transfer.DirectTreeOutcomePartial); err != nil {
+		if _, err := reSession.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomePartial}); err != nil {
 			t.Fatal(err)
 		}
 		if err := reopen.Close(); err != nil {
@@ -315,7 +315,7 @@ func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared
 		if committed, err := retryTx.Commit(ctx); err != nil || committed.Kind() != transfer.FilePublished {
 			t.Fatalf("single-file retry commit = (%v, %v)", committed.Kind(), err)
 		}
-		if _, err := retrySession.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+		if _, err := retrySession.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 			t.Fatal(err)
 		}
 		if got, err := os.ReadFile(finalPath); err != nil || !bytes.Equal(got, expected) {
@@ -447,7 +447,7 @@ func TestResumePendingPublishPreflightsDestinationCollisionAndPublishesOnceClear
 	if _, err := reSession.FinalizeDirectory(ctx, reRoot); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reSession.FinalizeTree(ctx, transfer.DirectTreeOutcomePartial); err != nil {
+	if _, err := reSession.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomePartial}); err != nil {
 		t.Fatal(err)
 	}
 	if err := reopen.Close(); err != nil {
@@ -797,7 +797,12 @@ func runReopenedTransferJob(
 	source *resumeCollisionSpySource,
 ) transfer.JobResult {
 	t.Helper()
-	auth, err := New(Config{RootPath: root})
+	return runRetainedJob(t, ctx, Config{RootPath: root}, sel, wantOpID, source)
+}
+
+func runRetainedJob(t *testing.T, ctx context.Context, cfg Config, sel transfer.SelectionSpec, wantOpID receivecontract.OperationID, source *resumeCollisionSpySource) transfer.JobResult {
+	t.Helper()
+	auth, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

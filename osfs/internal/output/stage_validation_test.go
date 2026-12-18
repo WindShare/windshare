@@ -175,229 +175,98 @@ func TestStageRangeSampleWindowsNeverReadUnwrittenHoles(t *testing.T) {
 	}
 }
 
-func TestResumeRejectsReplacedOrZeroedStageAndRedownloadsCleanly(t *testing.T) {
+func requireStageConflict(t *testing.T, d *stagedDownload, reason transfer.ItemBlockReason) {
+	t.Helper()
+	start, err := d.session.BeginFile(t.Context(), d.file)
+	settled, _ := start.ImmediateSettlement()
+	if _, got, ok := settled.ItemBlock(); err != nil || !ok || got != reason {
+		t.Fatalf("stage conflict = %v, %v, %v, want %v", settled.Kind(), got, err, reason)
+	}
+	requireDiscarded(t, d.final)
+}
+
+// Moving the disputed entry models the user resolving the conflict without
+// authorizing WindShare to overwrite it or requiring a new download task.
+func moveConflictingStage(t *testing.T, d *stagedDownload) string {
+	t.Helper()
+	saved := filepath.Join(d.root, "disputed")
+	if err := os.Rename(d.part, saved); err != nil {
+		t.Fatal(err)
+	}
+	d.reopenWithIdentity(t, d.file.Descriptor().ExactSize(), d.auth.identifyFile, diagnostics.Sink{})
+	return saved
+}
+
+func TestResumeInvalidStageRequiresResolutionBeforeRedownload(t *testing.T) {
+	t.Parallel()
 	const (
 		totalSize  = 32 * 1024
 		prefixSize = 16 * 1024
 	)
-	expected := makePatternPayload(totalSize, 0x31)
-
+	payload := makePatternPayload(totalSize, 0x31)
 	for _, tc := range []struct {
-		name        string
-		seed        byte
-		replacement []byte
+		name                          string
+		expected, prefix, replacement []byte
 	}{
-		{
-			name:        "different content same length",
-			seed:        0x41,
-			replacement: makePatternPayload(prefixSize, 0x99),
-		},
-		{
-			name:        "different content larger within exact size",
-			seed:        0x45,
-			replacement: makePatternPayload(24*1024, 0xaa),
-		},
-		{
-			name:        "zero filled placeholder",
-			seed:        0x49,
-			replacement: make([]byte, prefixSize),
-		},
+		{"different content same length", payload, payload[:prefixSize], makePatternPayload(prefixSize, 0x99)},
+		{"different content larger within exact size", payload, payload[:prefixSize], makePatternPayload(24*1024, 0xaa)},
+		{"zero filled placeholder", payload, payload[:prefixSize], make([]byte, prefixSize)},
+		{"oversized partial with matching prefix", payload, payload[:prefixSize], append(slices.Clone(payload), []byte("UNEXPECTED-TAIL-BYTES")...)},
+		{"zero-byte file with non-empty staged part", nil, nil, []byte("unexpected-tail")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			root, sel, _, partPath, finalPath := setupPausedPartialFile(
-				t, tc.seed, "replaced.bin", totalSize,
-				[]struct {
-					offset uint64
-					data   []byte
-				}{{offset: 0, data: expected[:prefixSize]}},
-				false,
-			)
-			if err := os.WriteFile(partPath, tc.replacement, 0o600); err != nil {
+			ctx := t.Context()
+			size := uint64(len(tc.expected))
+			d := newStagedDownload(t, size)
+			tx := d.begin(t, 0)
+			if err := tx.WriteRange(ctx, 0, tc.prefix); err != nil {
 				t.Fatal(err)
 			}
-
+			if _, err := tx.Checkpoint(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Pause(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(d.part, tc.replacement, privateFileMode); err != nil {
+				t.Fatal(err)
+			}
 			stream, err := diagnostics.NewStream(64, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			reopen, err := New(Config{RootPath: root, Diagnostics: stream.Sink()})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer reopen.Close()
-			if err := reopen.PrepareDestination(ctx); err != nil {
-				t.Fatal(err)
-			}
-			lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
-			if err != nil || lookup.Kind() != LookupReopened {
-				t.Fatalf("reopen = (%v, %v)", lookup.Kind(), err)
-			}
-			reIntent, _ := lookup.Operation().ReceiveIntent()
-			session, err := reopen.OpenOperation(ctx, lookup.Operation())
-			if err != nil {
-				t.Fatal(err)
-			}
-			rootAdm := testAdmitRoot(t, session, reIntent, tc.seed+1)
-			file := testMaterializationFile(t, session, reIntent, tc.seed+2, "replaced.bin", totalSize, rootAdm)
-
-			start, err := session.BeginFile(ctx, file)
-			if err != nil {
-				t.Fatal(err)
-			}
-			tx, durable, ok := start.Transaction()
-			if !ok {
-				t.Fatalf("expected fresh transaction after rejecting replaced stage, got %+v", start)
-			}
-			if !durable.Ranges().IsEmpty() {
-				t.Fatalf("replaced stage unexpectedly reused ranges: %v", durable.Ranges().Ranges())
-			}
-
+			d.reopenWithIdentity(t, size, nil, stream.Sink())
+			requireStageConflict(t, d, transfer.ItemBlockCheckpointInvalid)
+			stream.Close()
 			sawInvalidTrace := false
-			for {
-				select {
-				case rec := <-stream.Records():
-					p := rec.Payload()
-					if p.Get("runtime_operation").Text() == "recover_file" &&
-						p.Get("checkpoint_decision").Text() == "invalid" {
-						sawInvalidTrace = true
-					}
-				default:
-					goto drained
+			for rec := range stream.Records() {
+				p := rec.Payload()
+				if p.Get("runtime_operation").Text() == "recover_file" && p.Get("checkpoint_decision").Text() == "invalid" {
+					sawInvalidTrace = true
 				}
 			}
-		drained:
 			if !sawInvalidTrace {
-				t.Fatal("expected filesystem_output trace with checkpoint_decision=invalid")
+				t.Fatal("missing invalid checkpoint trace")
 			}
-
-			if err := tx.WriteRange(ctx, 0, expected); err != nil {
+			assertSavedRecoveryItem(t, d, RecoveryItemBlocked, 0)
+			saved := moveConflictingStage(t, d)
+			tx = d.begin(t, 0)
+			if err := tx.WriteRange(ctx, 0, tc.expected); err != nil {
 				t.Fatal(err)
 			}
 			if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
 				t.Fatalf("commit after clean redownload = (%v, %v)", settled.Kind(), err)
 			}
-			if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
+			if _, err := d.session.FinalizeDirectory(ctx, d.file.ParentMaterialization().Admission()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+			if _, err := d.session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 				t.Fatal(err)
 			}
-			got, err := os.ReadFile(finalPath)
-			if err != nil || !bytes.Equal(got, expected) {
-				t.Fatalf("published file mismatch: err=%v len=%d want=%d", err, len(got), len(expected))
-			}
+			requireScratchContents(t, d.final, string(tc.expected))
+			requireScratchContents(t, saved, string(tc.replacement))
 		})
 	}
-}
-
-func TestResumeRejectsOversizedStageWithoutPublishingTail(t *testing.T) {
-	t.Run("oversized partial with matching prefix", func(t *testing.T) {
-		ctx := context.Background()
-		const (
-			seed       byte = 0x51
-			totalSize       = 32 * 1024
-			prefixSize      = 16 * 1024
-		)
-		expected := makePatternPayload(totalSize, seed)
-		root, sel, _, partPath, finalPath := setupPausedPartialFile(
-			t, seed, "oversized.bin", totalSize,
-			[]struct {
-				offset uint64
-				data   []byte
-			}{{offset: 0, data: expected[:prefixSize]}},
-			false,
-		)
-		// Keep the exact checkpointed prefix intact but append bytes past exactSize.
-		oversized := append(slices.Clone(expected), []byte("UNEXPECTED-TAIL-BYTES")...)
-		if err := os.WriteFile(partPath, oversized, 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		reopen, err := New(Config{RootPath: root})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer reopen.Close()
-		if err := reopen.PrepareDestination(ctx); err != nil {
-			t.Fatal(err)
-		}
-		lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
-		if err != nil || lookup.Kind() != LookupReopened {
-			t.Fatalf("reopen = (%v, %v)", lookup.Kind(), err)
-		}
-		reIntent, _ := lookup.Operation().ReceiveIntent()
-		session, err := reopen.OpenOperation(ctx, lookup.Operation())
-		if err != nil {
-			t.Fatal(err)
-		}
-		rootAdm := testAdmitRoot(t, session, reIntent, seed+1)
-		file := testMaterializationFile(t, session, reIntent, seed+2, "oversized.bin", totalSize, rootAdm)
-
-		start, err := session.BeginFile(ctx, file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tx, durable, ok := start.Transaction()
-		if !ok || !durable.Ranges().IsEmpty() {
-			t.Fatalf("oversized stage must discard ranges and recreate clean stage: ok=%v ranges=%v", ok, durable.Ranges().Ranges())
-		}
-		if err := tx.WriteRange(ctx, 0, expected); err != nil {
-			t.Fatal(err)
-		}
-		if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
-			t.Fatalf("commit = (%v, %v)", settled.Kind(), err)
-		}
-		got, err := os.ReadFile(finalPath)
-		if err != nil || len(got) != totalSize || !bytes.Equal(got, expected) {
-			t.Fatalf("published oversized file: err=%v len=%d want=%d", err, len(got), totalSize)
-		}
-	})
-
-	t.Run("zero-byte file with non-empty staged part", func(t *testing.T) {
-		ctx := context.Background()
-		const seed byte = 0x59
-		root, sel, _, partPath, finalPath := setupPausedPartialFile(t, seed, "empty.bin", 0, nil, true)
-		if err := os.WriteFile(partPath, []byte("unexpected-tail"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		reopen, err := New(Config{RootPath: root})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer reopen.Close()
-		if err := reopen.PrepareDestination(ctx); err != nil {
-			t.Fatal(err)
-		}
-		lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
-		if err != nil || lookup.Kind() != LookupReopened {
-			t.Fatalf("reopen = (%v, %v)", lookup.Kind(), err)
-		}
-		reIntent, _ := lookup.Operation().ReceiveIntent()
-		session, err := reopen.OpenOperation(ctx, lookup.Operation())
-		if err != nil {
-			t.Fatal(err)
-		}
-		rootAdm := testAdmitRoot(t, session, reIntent, seed+1)
-		file := testMaterializationFile(t, session, reIntent, seed+2, "empty.bin", 0, rootAdm)
-
-		start, err := session.BeginFile(ctx, file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tx, _, ok := start.Transaction()
-		if !ok {
-			t.Fatal("expected clean transaction for zero-byte file")
-		}
-		if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
-			t.Fatalf("commit zero-byte file = (%v, %v)", settled.Kind(), err)
-		}
-		got, err := os.ReadFile(finalPath)
-		if err != nil || len(got) != 0 {
-			t.Fatalf("zero-byte file published with len=%d err=%v", len(got), err)
-		}
-	})
 }
 
 func TestResumePreservesCheckpointAfterUncheckpointedWritesAndNonContiguousHoles(t *testing.T) {

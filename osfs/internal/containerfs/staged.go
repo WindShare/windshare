@@ -68,9 +68,11 @@ func NumberedDirIdentity(number uint64) DirIdentity {
 // verified unlinks, and atomic no-replace publications never follow a displaced
 // entry to an unrelated file.
 type StagedFile struct {
-	dir  *Dir
-	name string
-	file *os.File
+	dir        *Dir
+	name       string
+	file       *os.File
+	created    bool
+	writtenEnd uint64
 }
 
 func NewStagedFile(dir *Dir, name string, file *os.File) StagedFile {
@@ -86,11 +88,6 @@ func (s *StagedFile) File() *os.File { return s.file }
 // writer.
 func (s *StagedFile) Closed() bool { return s.file == nil && s.dir == nil }
 
-// PendingRetry reports a guarded retry slot holding an exclusive-create intent
-// without an open writer. Its first successful create must replace the journal
-// guard before the writer is lost.
-func (s *StagedFile) PendingRetry() bool { return s.dir != nil && s.file == nil }
-
 func (s *StagedFile) EnsureWriter(mode fs.FileMode) error {
 	if s.file != nil {
 		return nil
@@ -103,37 +100,72 @@ func (s *StagedFile) EnsureWriter(mode fs.FileMode) error {
 		return err
 	}
 	s.file = file
+	s.created = true
 	return nil
 }
 
-func (s *StagedFile) WriteAt(data []byte, offset int64, mode fs.FileMode) error {
-	if s.file != nil {
-		_, err := s.file.WriteAt(data, offset)
+func (s *StagedFile) WriteAt(data []byte, offset int64) error {
+	if s.file == nil {
+		return fs.ErrClosed
+	}
+	n, err := s.file.WriteAt(data, offset)
+	// A short write on a full volume can extend the file without adding any
+	// accepted ranges. Only bytes reported by this writer explain that growth.
+	if n > 0 {
+		s.writtenEnd = max(s.writtenEnd, uint64(offset)+uint64(n))
+	}
+	return err
+}
+
+func (s *StagedFile) VerifySize(expected uint64) error {
+	info, err := s.file.Stat()
+	if err != nil {
 		return err
 	}
-	if err := s.EnsureWriter(mode); err != nil {
-		return err
-	}
-	if _, err := s.file.WriteAt(data, offset); err != nil {
-		// A failed first write has no accepted ranges. Keep the guarded slot
-		// retryable, but never remove an entry that displaced our writer.
-		return errors.Join(err, s.AbortCreation())
+	if !info.Mode().IsRegular() || info.Size() < 0 || uint64(info.Size()) != expected {
+		return ErrStageSizeMismatch
 	}
 	return nil
+}
+
+// WrittenEnd excludes pre-existing bytes. A reopened handle can explain new
+// growth without gaining the right to undo someone else's creation.
+func (s *StagedFile) WrittenEnd() uint64 { return s.writtenEnd }
+
+// CreatedSize rejects changes made outside the exclusive writer, including
+// growth between a failed unlink and saving its retry evidence.
+func (s *StagedFile) CreatedSize() (uint64, error) {
+	if !s.created || s.file == nil {
+		return 0, fs.ErrInvalid
+	}
+	return s.writtenEnd, s.VerifySize(s.writtenEnd)
+}
+
+// RemoveCreation leaves Close to the caller so best-effort cleanup can never
+// mask a writer close failure. A matching handle alone cannot exclude a resize.
+func (s *StagedFile) RemoveCreation() error {
+	if s.file == nil {
+		return nil
+	}
+	if !s.created {
+		return fs.ErrInvalid
+	}
+	return s.Retire()
 }
 
 func (s *StagedFile) AbortCreation() error {
-	if s.file == nil {
-		return s.Close()
-	}
-	return errors.Join(UnlinkVerifiedFile(s.dir, s.name, s.file), s.Close())
+	return errors.Join(s.RemoveCreation(), s.Close())
 }
 
 // Retire removes the staged file only when it still identifies this writer.
-// A pending retry owns no directory entry; removing its guard while occupied
-// would allow a later fresh start to unlink the replacement.
+// An unopened slot owns nothing and can only be retired while vacant.
 func (s *StagedFile) Retire() error {
 	if s.file != nil {
+		if s.created {
+			if err := s.VerifySize(s.writtenEnd); err != nil {
+				return err
+			}
+		}
 		return UnlinkVerifiedFile(s.dir, s.name, s.file)
 	}
 	if s.dir == nil {
@@ -159,12 +191,39 @@ func (s *StagedFile) Close() error {
 	return err
 }
 
+// PublicationGate serializes one native rename attempt with loss of task
+// write authority. A backoff must never keep an attempt in flight.
+type PublicationGate func(attempt func() error) error
+
+func allowPublication(attempt func() error) error { return attempt() }
+
+// Replacing a journal is only safe while the target is still the journal
+// we read. Close the probe before rename for Windows volumes that require it.
+func (s *StagedFile) verifyReplacement(name string, expected fs.FileInfo) error {
+	f, err := OpenChildFile(s.dir, name, os.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	actual, err := f.Stat()
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if !os.SameFile(expected, actual) {
+		return ErrStageDisplaced
+	}
+	return nil
+}
+
 func (s *StagedFile) Publish(parent *Dir, name string) error {
+	return s.PublishGuarded(parent, name, allowPublication)
+}
+
+func (s *StagedFile) PublishGuarded(parent *Dir, name string, gate PublicationGate) error {
 	if err := validName(s.name); err != nil {
 		return err
 	}
 	if err := validName(name); err != nil {
 		return err
 	}
-	return s.publishNoReplace(parent, name)
+	return s.publishNoReplace(parent, name, gate)
 }

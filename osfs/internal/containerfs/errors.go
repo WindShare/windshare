@@ -21,6 +21,7 @@ var (
 	ErrUnsupportedOutput     = errors.New("osfs: recoverable native output is unsupported by the destination")
 	ErrNotDirectory          = errors.New("osfs: destination is not a directory")
 	ErrStageDisplaced        = errors.New("osfs: staged name no longer identifies the downloaded file")
+	ErrStageSizeMismatch     = errors.New("osfs: staged file size does not match expected length")
 	ErrPublicationUnverified = errors.New("osfs: cannot confirm published file identity")
 )
 

@@ -125,7 +125,7 @@ func TestNativeOutputProcessRestartKeepsRanges(t *testing.T) {
 	if _, err := session.FinalizeDirectory(ctx, admission); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 	final := filepath.Join(nativeDirectTreeResultRoot(t, root, intent), "resume.bin")

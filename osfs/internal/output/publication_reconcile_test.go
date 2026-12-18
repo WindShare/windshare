@@ -485,6 +485,16 @@ func TestMissingStageWithExistingDestinationPreflightsCollision(t *testing.T) {
 	if got, err := os.ReadFile(finalPath); err != nil || string(got) != "keep-foreign" {
 		t.Fatalf("foreign file altered: %q %v", got, err)
 	}
+	if _, err := reSession.PauseTree(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopen.Close(); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := ListOperations(ctx, root)
+	if err != nil || len(inv.Summaries()) != 1 || inv.Summaries()[0].StagedBytes() != 0 {
+		t.Fatalf("missing stage still counted after collision: %+v, %v", inv, err)
+	}
 }
 
 func TestSmallFileFastPathOmitsPublishingRecord(t *testing.T) {
@@ -515,6 +525,10 @@ func TestSmallFileFastPathOmitsPublishingRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	rootAdm := testAdmitRoot(t, session, intent, seed+1)
+	auth.identifyFile = func(*os.File) (nativeObjectID, error) {
+		t.Fatal("one-shot success should not need a persistent identity")
+		return "", nil
+	}
 	payload := []byte("small-fast-path")
 	f := testMaterializationFile(t, session, intent, seed+2, "small.txt", uint64(len(payload)), rootAdm)
 	start, err := session.BeginFile(ctx, f)
@@ -539,8 +553,10 @@ func TestSmallFileFastPathOmitsPublishingRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), `"k":"publishing"`) || strings.Contains(string(raw), `"k":"partial"`) {
-		t.Fatalf("small-file fast path unexpectedly wrote partial/publishing journal records:\n%s", raw)
+	for _, kind := range []string{"publishing", "partial", "scratch", "writer", "guard"} {
+		if strings.Contains(string(raw), `"k":"`+kind+`"`) {
+			t.Fatalf("small-file fast path unexpectedly wrote %s:\n%s", kind, raw)
+		}
 	}
 	if !strings.Contains(string(raw), `"k":"delivered"`) {
 		t.Fatalf("missing delivered record in journal:\n%s", raw)

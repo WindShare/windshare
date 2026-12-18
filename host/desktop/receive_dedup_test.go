@@ -414,7 +414,7 @@ func TestReceiveDownloadPromotesMatchingRetainedOperation(t *testing.T) {
 	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		return len(s.Receives) == 1 && !s.Receives[0].Retained && s.Receives[0].State == ReceiveTransferDownloading
 	})
-	if snap.Receives[0].OperationID != retainedViewID(retainedOpID) || snap.Receives[0].TargetPath != "album/photo.jpg" {
+	if snap.Receives[0].OperationID != retainedViewID(destRoot, retainedOpID) || snap.Receives[0].TargetPath != "album/photo.jpg" {
 		t.Fatalf("expected promoted retained transfer, got %+v", snap.Receives[0])
 	}
 	mu.Lock()
@@ -704,11 +704,11 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 	if dlA.State != ReceiveTransferFailed || dlA.Continuation != ReceiveContinuationShareStopped || dlA.CanResume || dlA.CanRedownload || !dlA.CanDiscard || dlA.RestartReusableBytes != 0 {
 		t.Fatalf("paused transfer should lock on share stop: %+v", dlA)
 	}
-	retSame := findView(stoppedSnap, retainedViewID(retainedOpID))
+	retSame := findView(stoppedSnap, retainedViewID(destRoot, retainedOpID))
 	if retSame.State != ReceiveTransferFailed || retSame.Continuation != ReceiveContinuationShareStopped || retSame.CanResume || !retSame.CanDiscard || retSame.RestartReusableBytes != 0 {
 		t.Fatalf("retained transfer for stopped share should stay share_stopped: %+v", retSame)
 	}
-	retOther := findView(stoppedSnap, retainedViewID(otherRetainedOpID))
+	retOther := findView(stoppedSnap, retainedViewID(destRoot, otherRetainedOpID))
 	if retOther.Continuation != ReceiveContinuationReopenNeeded {
 		t.Fatalf("unrelated retained transfer must stay untouched: %+v", retOther)
 	}
@@ -735,13 +735,13 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 	}
 	rescanSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(retainedOpID) {
+			if r.OperationID == retainedViewID(destRoot, retainedOpID) {
 				return r.Continuation == ReceiveContinuationShareStopped
 			}
 		}
 		return false
 	})
-	if rescanRet := findView(rescanSnap, retainedViewID(retainedOpID)); rescanRet.Continuation != ReceiveContinuationShareStopped {
+	if rescanRet := findView(rescanSnap, retainedViewID(destRoot, retainedOpID)); rescanRet.Continuation != ReceiveContinuationShareStopped {
 		t.Fatalf("disk rescan regressed stopped retained record: %+v", rescanRet)
 	}
 
@@ -749,7 +749,7 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 	for _, req := range []Request{
 		{ID: "8", Command: "receive_resume", OperationID: "dl-a"},
 		{ID: "9", Command: "receive_redownload", OperationID: "dl-a"},
-		{ID: "10", Command: "receive_resume", OperationID: retainedViewID(retainedOpID)},
+		{ID: "10", Command: "receive_resume", OperationID: retainedViewID(destRoot, retainedOpID)},
 		{ID: "11", Command: "receive_download", OperationID: "dl-c", Receive: &ReceiveInput{SessionID: sid, Destination: destRoot, SelectionMode: "paths", Paths: []string{"a.bin"}}},
 	} {
 		res := app.execute(req)
@@ -894,7 +894,7 @@ func TestTransferShareStoppedSettlementPropagatesToSiblingPausedAndRetained(t *t
 			if r.OperationID == "dl-a" && r.Continuation == ReceiveContinuationShareStopped && !r.CanResume && !r.CanRedownload {
 				aStopped = true
 			}
-			if r.OperationID == retainedViewID(retID) && r.Continuation == ReceiveContinuationShareStopped && !r.CanResume {
+			if r.OperationID == retainedViewID(destRoot, retID) && r.Continuation == ReceiveContinuationShareStopped && !r.CanResume {
 				retStopped = true
 			}
 		}
@@ -1088,15 +1088,15 @@ func TestReceiveDownloadProtectsSourceChangedWithPendingAttentionOrRetainedCheck
 
 	app.mu.Lock()
 	app.receives["dl-attn"] = &receiveTransferRecord{
-		id:                    "dl-attn",
-		shareInstance:         shareInstance,
-		capability:            capLink,
-		selectionRules:        rules,
-		destinationRoot:       destRoot,
-		state:                 ReceiveTransferFailed,
-		continuation:          ReceiveContinuationSourceChanged,
-		hasRetainedCheckpoint: true,
-		attention:             receiveAttentionCleanupPending,
+		id:              "dl-attn",
+		shareInstance:   shareInstance,
+		capability:      capLink,
+		selectionRules:  rules,
+		destinationRoot: destRoot,
+		state:           ReceiveTransferFailed,
+		continuation:    ReceiveContinuationSourceChanged,
+		retention:       engine.ReceiveRetentionCheckpoints,
+		attention:       receiveAttentionCleanupPending,
 	}
 	deduped, dedupErr := app.deduplicateReceiveDownloadLocked(
 		"dl-next", "", nil, shareInstance, capLink, engine.ConnectivityAuto, destRoot, rules,

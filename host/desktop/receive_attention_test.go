@@ -17,6 +17,46 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
+func TestUnverifiedCheckpointDoesNotInflateReceiveProgress(t *testing.T) {
+	const root = "downloads"
+	op := recovery.Operation{
+		ID: receivecontract.OperationID{1}, State: recovery.OperationIncomplete,
+		Retained: &recovery.RetainedMetadata{
+			EntryKind: recovery.OperationKindFile, PartialFiles: 1,
+			UnverifiedBytes: 5, PartialTotalBytes: 10,
+		},
+	}
+	app := &Application{}
+	refresh := func() {
+		app.applyRetainedSnapshotLocked(root, recovery.Snapshot{Operations: []recovery.Operation{op}})
+	}
+	check := func(saved, unverified uint64) {
+		t.Helper()
+		views := app.projectReceivesLocked()
+		if len(views) != 1 || !views[0].CanDiscard || views[0].CheckpointProgress != checkpointPresent ||
+			views[0].UnverifiedBytes != unverified ||
+			views[0].CompletedBytes != 0 || views[0].PendingResumeBytes != saved || views[0].RestartReusableBytes != saved || views[0].DiscoveredBytes != 10 {
+			t.Fatalf("expected %d saved, %d unverified, got %+v", saved, unverified, views)
+		}
+	}
+	refresh()
+	check(0, 5)
+	tr := app.claimRetainedLocked(app.retainedOps[retainedViewID(root, op.ID)])
+	tr.state = ReceiveTransferPaused
+	app.receives = map[string]*receiveTransferRecord{tr.id: tr}
+	check(0, 5)
+
+	// CLI retries may restore or invalidate a checkpoint while the desktop is idle.
+	op.State = recovery.OperationResumable
+	op.Retained.StagedBytes, op.Retained.UnverifiedBytes = 5, 0
+	refresh()
+	check(5, 0)
+	op.State = recovery.OperationIncomplete
+	op.Retained.StagedBytes, op.Retained.UnverifiedBytes = 0, 5
+	refresh()
+	check(0, 5)
+}
+
 func TestInMemoryReceiveDiscardCleanupPendingProjectsAttentionAndAllowsRetry(t *testing.T) {
 	fullURL, _, _ := testReceiveLinks(t)
 	destRoot := t.TempDir()
@@ -52,7 +92,7 @@ func TestInMemoryReceiveDiscardCleanupPendingProjectsAttentionAndAllowsRetry(t *
 		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			discardCalls++
 			call := discardCalls
@@ -172,7 +212,7 @@ func TestShareStopAutoRetireCleanupPendingSetsAttentionAndPreservesLocalError(t 
 		startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 			return tasks[req.Only[0]], nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			return recovery.DiscardReport{
 				ID:        id,
 				Status:    recovery.DiscardCleanupPending,
@@ -280,7 +320,7 @@ func TestShareStopAutoRetireDiscardErrorPreservesLocalErrorInCleanupSlot(t *test
 		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			return recovery.DiscardReport{}, errors.New("access denied")
 		},
 	})
@@ -351,7 +391,7 @@ func TestRedownloadPreDiscardCleanupPendingStopsInsteadOfLaunchingFreshDownload(
 			mu.Unlock()
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			return recovery.DiscardReport{
 				ID:        id,
 				Status:    recovery.DiscardCleanupPending,
@@ -430,7 +470,7 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 			copy(out, retainedOps)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			for i := range retainedOps {
 				if retainedOps[i].ID == id {
@@ -465,11 +505,11 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 		t.Fatalf("refresh retained: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(retainedOpID)
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(destRoot, retainedOpID)
 	})
 
 	// 1. Cross-restart retained discard returning BOTH DiscardCleanupPending and OS err must classify as cleanup_pending.
-	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(retainedOpID)}); res.Error != nil {
+	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(destRoot, retainedOpID)}); res.Error != nil {
 		t.Fatalf("discard retained: %+v", res.Error)
 	}
 	retSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
@@ -579,7 +619,7 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 			copy(out, retainedOps)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			discardCalls++
@@ -602,7 +642,7 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 		t.Fatalf("refresh retained: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(retainedOpID)
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(destRoot, retainedOpID)
 	})
 
 	app.mu.Lock()
@@ -613,7 +653,7 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 		return len(s.Receives) == 1 && s.Receives[0].Attention == receiveAttentionCleanupPending && s.Receives[0].CanDiscard
 	})
 	view := pendingSnap.Receives[0]
-	if view.OperationID != retainedViewID(retainedOpID) || !view.Retained ||
+	if view.OperationID != retainedViewID(destRoot, retainedOpID) || !view.Retained ||
 		view.State != ReceiveTransferFailed || view.Continuation != ReceiveContinuationShareStopped ||
 		view.CanDismiss || view.PublishedFiles != 7 || view.Destination != filepath.Join(destRoot, "archive") ||
 		view.Error != nil || view.CleanupError == nil || view.CleanupError.Code != "discard_cleanup_pending" ||
@@ -638,7 +678,7 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(sentinelOpID) {
+			if r.OperationID == retainedViewID(destRoot, sentinelOpID) {
 				return true
 			}
 		}
@@ -930,7 +970,7 @@ func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscar
 				startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 					return task, nil
 				},
-				discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+				discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 					mu.Lock()
 					discardCalls++
 					mu.Unlock()

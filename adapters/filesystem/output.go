@@ -16,16 +16,18 @@ import (
 // read-only before any remote session is established, deferring directory
 // creation until an operation starts writing.
 type FilesystemOutput struct {
-	RootPath   string
-	CreateRoot bool
+	RootPath          string
+	CreateRoot        bool
+	RestartCheckpoint string
 }
 
 func (f FilesystemOutput) NewOutputAuthority(c output.Config) (output.Authority, error) {
 	native, err := osfs.NewOutputAuthority(osfs.OutputConfig{
-		RecoveryScope: c.RecoveryScope,
-		RootPath:      f.RootPath,
-		CreateRoot:    f.CreateRoot,
-		Diagnostics:   c.Diagnostics,
+		RecoveryScope:     c.RecoveryScope,
+		RootPath:          f.RootPath,
+		CreateRoot:        f.CreateRoot,
+		RestartCheckpoint: f.RestartCheckpoint,
+		Diagnostics:       c.Diagnostics,
 	})
 	if err != nil {
 		return nil, sealOutputError(err)
@@ -149,6 +151,8 @@ func projectOperationRetirement(retirement osfs.OutputOperationRetirement) outpu
 	switch retirement {
 	case osfs.OutputOperationCleanupPending:
 		return output.OperationCleanupPending
+	case osfs.OutputOperationCleanupReview:
+		return output.OperationCleanupReview
 	case osfs.OutputOperationRetired:
 		return output.OperationRetired
 	default:

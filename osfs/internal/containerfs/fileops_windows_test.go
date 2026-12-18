@@ -515,6 +515,9 @@ func TestWindowsRetryFileOpenBoundedPolicy(t *testing.T) {
 }
 
 func TestWindowsHandleQueryFailureDoesNotProveUnsafeEntry(t *testing.T) {
+	if kind, err := windowsEntryKind(0, windows.FILE_ATTRIBUTE_NORMAL); !errors.Is(err, windows.ERROR_INVALID_HANDLE) || kind == EntryOther {
+		t.Fatalf("query invalid handle = %v, %v", kind, err)
+	}
 	if _, err := verifyOpenHandle(0, false); !errors.Is(err, windows.ERROR_INVALID_HANDLE) || errors.Is(err, ErrUnsafeNamespace) {
 		t.Fatalf("verify invalid handle = %v", err)
 	}
@@ -549,7 +552,7 @@ func TestWindowsPublicationRechecksIdentityAfterSharingViolation(t *testing.T) {
 		}
 	}()
 	retried := false
-	err = stage.publishWithBackoff(dir, "final", func(time.Duration) {
+	err = stage.publishWithBackoff(dir, "final", allowPublication, func(time.Duration) {
 		if retried {
 			t.Fatal("unexpected retry after stage replacement")
 		}
@@ -668,5 +671,31 @@ func TestWindowsRemoveEmptyChildDirRefusesJunctionAndReadOnly(t *testing.T) {
 	}
 	if _, err := os.Lstat(readonlyDir); err != nil {
 		t.Fatalf("read-only directory lost: %v", err)
+	}
+}
+
+func TestRenameRechecksTaskAfterBackoff(t *testing.T) {
+	sealed := errors.Join(errors.New("rollback failed"), windows.ERROR_ACCESS_DENIED)
+	var stopped, inside bool
+	var attempts, waits int
+	err := retryAdmittedRename(func(attempt func() error) error {
+		if stopped {
+			return sealed
+		}
+		inside = true
+		defer func() { inside = false }()
+		return attempt()
+	}, func() error {
+		attempts++
+		return windows.ERROR_SHARING_VIOLATION
+	}, func(time.Duration) {
+		if inside {
+			t.Fatal("attempt held open during backoff")
+		}
+		waits++
+		stopped = true
+	})
+	if !errors.Is(err, sealed) || attempts != 1 || waits != 1 {
+		t.Fatalf("attempts=%d waits=%d error=%v", attempts, waits, err)
 	}
 }

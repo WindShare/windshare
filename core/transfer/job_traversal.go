@@ -190,6 +190,7 @@ type opaqueSelectionEvidence struct {
 }
 
 type plannedFile struct {
+	saved                       SavedProgress
 	file                        catalog.FileID
 	sourcePath                  ordinaryoutput.SourceCatalogPath
 	artifactPath                ordinaryoutput.ArtifactPath
@@ -242,6 +243,7 @@ type jobRun struct {
 	// follows caller cancellation/deadlines rather than internal runContext stops.
 	callerCtx context.Context
 	output    DirectTreeSession
+	history   ResumeHistory
 	failureRetention
 	revisionReleases           revisionwait.Pipeline[RevisionCleanupFailure]
 	terminationCause           *fault.BoundaryError

@@ -64,7 +64,7 @@ type Session struct {
 	mu              sync.Mutex
 	closed          bool
 	closeKind       uint8
-	closeOutcome    transfer.DirectTreeOutcome
+	finalization    transfer.TreeFinalization
 	closeSettlement transfer.DirectTreeSettlement
 	closeErr        error
 	closeDone       chan struct{}
@@ -191,11 +191,16 @@ func (s *Session) LookupDelivery(
 	}
 	entry, ok := s.op.journal.lookupDelivered(fileID, canonical)
 	if !ok {
-		pub, hasPub := s.op.journal.lookupPublishing(canonical)
-		if !hasPub || pub.FileID != fileID || pub.BlockedReason != 0 {
+		recovery := s.op.journal.publicationRecovery(canonical)
+		if !recovery.canReconcileDelivery(fileID) {
 			return transfer.HistoricalDelivery{}, false, nil
 		}
-		reconciled, err := s.tryReconcilePublishingByPath(ctx, pub)
+		// Only the writer may settle its path while a retry is in flight.
+		if _, active := s.activeFiles[canonical]; active {
+			return transfer.HistoricalDelivery{}, false, nil
+		}
+		pub := recovery.intent
+		reconciled, err := s.tryReconcilePublishingByPath(ctx, recovery)
 		if err != nil {
 			return transfer.HistoricalDelivery{}, false, err
 		}
@@ -310,18 +315,18 @@ func (s *Session) reopenLogicalDirLocked(logicalPath string) (*containerfs.Dir, 
 	if err != nil {
 		return nil, err
 	}
-	dir, _, err := s.openRelativeDir(phys)
+	dir, _, err := openRelativeDir(s.op.resultDir, phys)
 	return dir, err
 }
 
-func (s *Session) openRelativeDir(physRel string) (*containerfs.Dir, bool, error) {
+func openRelativeDir(root *containerfs.Dir, physRel string) (*containerfs.Dir, bool, error) {
 	if physRel == "" {
-		return s.op.resultDir, false, nil
+		return root, false, nil
 	}
-	cur := s.op.resultDir
+	cur := root
 	for seg := range strings.SplitSeq(physRel, "/") {
 		next, err := containerfs.OpenChildDir(cur, seg)
-		if cur != s.op.resultDir {
+		if cur != root {
 			_ = cur.Close()
 		}
 		if err != nil {
@@ -338,7 +343,7 @@ func (s *Session) openAdmittedDirLocked(
 	parentAdmission transfer.DirectoryAdmission,
 ) (*containerfs.Dir, bool, error) {
 	if parentAdmission.IsZero() {
-		if s.names.entryKind != receivecontract.ContainerEntryResultRoot || logicalPath != s.names.requestedRoot {
+		if s.names.reservation.EntryKind() != receivecontract.ContainerEntryResultRoot || logicalPath != s.names.reservation.RequestedName() {
 			return nil, false, transfer.ErrInvalidOutputBinding
 		}
 		// Root of the reserved tree is already bound in op.resultDir.
@@ -467,16 +472,17 @@ func (s *Session) completeClose(done chan struct{}, settlement transfer.DirectTr
 func (s *Session) emitCloseFailureTrace(operation, decision string, stage FailureStage, cause error) {
 	nativeClass, _ := ClassifyNativeError(cause)
 	emitTrace(s.authority.diagnostics, traceEvent{
-		component:    "session",
-		operation:    operation,
-		decision:     decision,
-		failed:       true,
-		failureStage: stage,
-		nativeClass:  nativeClass,
-		bindingID:    s.authority.bindingID,
-		operationID:  s.intent.OperationID(),
-		intentDigest: s.intent.Digest(),
-		sessionID:    s.sessionID,
+		component:     "session",
+		operation:     operation,
+		decision:      decision,
+		failed:        true,
+		failureStage:  stage,
+		nativeClass:   nativeClass,
+		rollbackClass: journalRollbackClass(cause),
+		bindingID:     s.authority.bindingID,
+		operationID:   s.intent.OperationID(),
+		intentDigest:  s.intent.Digest(),
+		sessionID:     s.sessionID,
 	})
 }
 
@@ -559,23 +565,26 @@ func (s *Session) retireCompletedOperation() (bool, error) {
 	}
 	s.authority.mu.Unlock()
 
+	hooks := op.retirementHooks()
+	hooks.intent.final = s.finalization
 	if root != nil {
-		return retireControlDir(root, opDirName, op.retirementHooks())
+		return retireControlDir(root, opDirName, hooks)
 	}
-	return false, errors.Join(transfer.ErrInvalidOutputBinding, op.retirementHooks().abortBeforeRemove())
+	return false, errors.Join(transfer.ErrInvalidOutputBinding, hooks.abortBeforeRemove())
 }
 
 func (s *Session) FinalizeTree(
 	ctx context.Context,
-	outcome transfer.DirectTreeOutcome,
+	final transfer.TreeFinalization,
 ) (transfer.DirectTreeSettlement, error) {
+	outcome := final.Outcome
 	if ctx == nil {
 		return transfer.DirectTreeSettlement{}, transfer.ErrInvalidOutputBinding
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.waitForCloseLocked()
-		if s.closeKind == sessionCloseFinalized && s.closeOutcome == outcome {
+		if s.closeKind == sessionCloseFinalized && s.finalization == final {
 			settled, closeErr := s.closeSettlement, s.closeErr
 			s.mu.Unlock()
 			if closeErr != nil {
@@ -596,9 +605,15 @@ func (s *Session) FinalizeTree(
 			return transfer.DirectTreeSettlement{}, transfer.ErrInvalidOutputBinding
 		}
 	}
-	if outcome == transfer.DirectTreeOutcomeSuccess && s.expectsRoot && !s.rootSettled {
-		s.mu.Unlock()
-		return transfer.DirectTreeSettlement{}, transfer.ErrInvalidOutputBinding
+	if outcome == transfer.DirectTreeOutcomeSuccess {
+		if s.expectsRoot && !s.rootSettled {
+			s.mu.Unlock()
+			return transfer.DirectTreeSettlement{}, transfer.ErrInvalidOutputBinding
+		}
+		if err := s.op.journal.writable(); err != nil {
+			s.mu.Unlock()
+			return transfer.DirectTreeSettlement{}, journalAdmissionFailure(err)
+		}
 	}
 
 	var kind transfer.DirectTreeSettlementKind
@@ -622,7 +637,7 @@ func (s *Session) FinalizeTree(
 	s.closeDirHandlesLocked()
 	s.closed = true
 	s.closeKind = sessionCloseFinalized
-	s.closeOutcome = outcome
+	s.finalization = final
 	s.closeDone = done
 	s.mu.Unlock()
 
@@ -630,8 +645,9 @@ func (s *Session) FinalizeTree(
 
 	if outcome == transfer.DirectTreeOutcomeSuccess {
 		retired, cleanupErr := s.retireCompletedOperation()
-		s.op.recordRetirement(retired)
-		if cleanupErr != nil {
+		// A private stage can need review even after every file was delivered.
+		state := s.op.recordRetirement(retired, cleanupErr)
+		if cleanupErr != nil && state != OperationCleanupReview {
 			finalErr := wrapRetirementFailure(cleanupErr)
 			s.completeClose(done, transfer.DirectTreeSettlement{}, finalErr)
 			s.emitCloseFailureTrace("finalize_tree", retirementFailureDecision(retired), FailureClose, cleanupErr)
@@ -694,20 +710,6 @@ func (s *Session) releaseActiveFile(canonicalPath string, tx *fileTransaction) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.detachActiveFileLocked(canonicalPath, tx)
-}
-
-func (s *Session) recordSettledOutcome(canonicalPath string, tx *fileTransaction, outcome settledFileOutcome) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.recordSettledOutcomeLocked(canonicalPath, tx, outcome)
-}
-
-func (s *Session) recordSettledOutcomeLocked(canonicalPath string, tx *fileTransaction, outcome settledFileOutcome) {
-	s.detachActiveFileLocked(canonicalPath, tx)
-	if s.settledOutcomes == nil {
-		s.settledOutcomes = make(map[string]settledFileOutcome)
-	}
-	s.settledOutcomes[canonicalPath] = outcome
 }
 
 func (s *Session) replaySettledOutcome(

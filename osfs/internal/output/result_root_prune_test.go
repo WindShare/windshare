@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
@@ -234,7 +235,9 @@ func TestDiscardOperationKeepsRetirePendingEmptyResultRoot(t *testing.T) {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
-	markOperationCleanupPending(ctrlDir, op.opDirName, retireDiscardOutput)
+	if err := persistCleanupPending(ctrlDir, op.opDirName, retirementIntent{mode: retireDiscardOutput}, AttentionCleanup); err != nil {
+		t.Fatal(err)
+	}
 	_ = ctrlDir.Close()
 	if err := auth.Close(); err != nil {
 		t.Fatal(err)
@@ -325,7 +328,7 @@ func TestDiscardOperationKeepsResultRootAfterDeliveredFilesMoved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), intent.OperationID())
+	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), intent.OperationID(), receivecontract.DiscardAllowProgressLoss)
 	if err != nil || summary.State() != RecoveryOperationDiscarded {
 		t.Fatalf("Recovery.Discard = (%+v, %v)", summary, err)
 	}
@@ -389,7 +392,7 @@ func TestDiscardOperationRemovesRetainedEmptyMarkerResultRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
+	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id, receivecontract.DiscardAllowProgressLoss)
 	if err != nil || summary.State() != RecoveryOperationDiscarded {
 		t.Fatalf("Recovery.Discard(marker) = (%+v, %v)", summary, err)
 	}
@@ -413,7 +416,7 @@ func TestDiscardOperationKeepsTamperedMarkerResultRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
+	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id, receivecontract.DiscardAllowProgressLoss)
 	if err != nil || summary.State() != RecoveryOperationDiscarded {
 		t.Fatalf("Recovery.Discard(tampered) = (%+v, %v)", summary, err)
 	}
@@ -513,12 +516,9 @@ func TestOperationRetireFailureEmitsRetireOperationTrace(t *testing.T) {
 func blockScratchStagingRemoval(t *testing.T, opDir string) (release func()) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		partPath := filepath.Join(opDir, "staging.part")
-		if err := os.WriteFile(partPath, []byte("partial"), privateFileMode); err != nil {
-			t.Fatal(err)
-		}
-		// os.Open omits FILE_SHARE_DELETE on Windows, blocking unlink until closed.
-		held, err := os.Open(partPath)
+		// The empty lease belongs to the operation. An untracked .part must
+		// survive cleanup regardless of whether another process holds it.
+		held, err := os.Open(filepath.Join(opDir, taskLockFileName))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -535,19 +535,14 @@ func blockScratchStagingRemoval(t *testing.T, opDir string) (release func()) {
 	if os.Geteuid() == 0 {
 		t.Skip("chmod 0500 does not block deletion as root")
 	}
-	blockedDir := filepath.Join(opDir, "blocked")
-	mkdirAll(t, blockedDir)
-	if err := os.WriteFile(filepath.Join(blockedDir, "staging.part"), []byte("partial"), privateFileMode); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(blockedDir, 0o500); err != nil {
+	if err := os.Chmod(opDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
 	released := false
 	release = func() {
 		if !released {
 			released = true
-			_ = os.Chmod(blockedDir, 0o700)
+			_ = os.Chmod(opDir, 0o700)
 		}
 	}
 	t.Cleanup(release)
@@ -595,7 +590,7 @@ func TestMarkerDiscardPreservesMarkerAcrossStagingFailureAndPrunesOnRetry(t *tes
 			if err != nil {
 				t.Fatal(err)
 			}
-			retrySummary, retryErr := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
+			retrySummary, retryErr := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id, receivecontract.DiscardAllowProgressLoss)
 			if retryErr != nil || retrySummary.State() != RecoveryOperationDiscarded {
 				t.Fatalf("retry Recovery.Discard = (%+v, %v)", retrySummary, retryErr)
 			}
@@ -697,7 +692,7 @@ func TestFinishedEmptyDirectoryRetirePersistsIntentBeforeScratchRemoval(t *testi
 	hooks.release = func() error {
 		err := baseRelease()
 		// Make state.log read-only immediately after the active journal closes so
-		// post-failure markOperationCleanupPending cannot append retire_pending.
+		// post-failure persistCleanupPending cannot append retire_pending.
 		_ = os.Chmod(journalPath, 0o400)
 		return err
 	}
@@ -800,7 +795,7 @@ func TestPruneEmptyResultRootReportsAlreadyAbsentWhenUserRemovedRoot(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), intent.OperationID())
+		summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), intent.OperationID(), receivecontract.DiscardAllowProgressLoss)
 		if err != nil || summary.State() != RecoveryOperationDiscarded {
 			t.Fatalf("Recovery.Discard(absent native-id root) = (%+v, %v)", summary, err)
 		}
@@ -821,7 +816,7 @@ func TestPruneEmptyResultRootReportsAlreadyAbsentWhenUserRemovedRoot(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
+		summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id, receivecontract.DiscardAllowProgressLoss)
 		if err != nil || summary.State() != RecoveryOperationDiscarded {
 			t.Fatalf("Recovery.Discard(absent marker root) = (%+v, %v)", summary, err)
 		}

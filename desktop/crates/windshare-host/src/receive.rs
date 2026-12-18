@@ -133,6 +133,24 @@ impl Controller {
         self.command(Command::ReceiveBrowse { receive: wire })
     }
 
+    /// A drawer read has no effect on the shared model or transfer command errors.
+    /// Closing the reply channel signals rejection or a disconnected controller.
+    pub async fn receive_conflict_page(
+        &self,
+        operation_id: &str,
+        conflict_page: crate::ConflictPageRequest,
+    ) -> Option<Vec<crate::ReceiveItemFailure>> {
+        let (reply, response) = async_channel::bounded(1);
+        self.enqueue_command(Command::ReceiveConflictPage {
+            operation_id: operation_id.into(),
+            conflict_page,
+            reply,
+        })
+        .ok()?;
+        let _ = self.shared.wake.notify();
+        response.recv().await.ok()
+    }
+
     pub fn receive_dismiss_page_error(&self, session_id: String) -> bool {
         let wire = ReceiveWireInput {
             session_id,
@@ -269,8 +287,18 @@ impl Controller {
         operation_id: &str,
         connectivity: Option<crate::ReceiveConnectivity>,
     ) -> bool {
+        self.resume_with_checkpoint(operation_id, None, connectivity)
+    }
+
+    pub fn resume_with_checkpoint(
+        &self,
+        operation_id: &str,
+        restart_checkpoint: Option<String>,
+        connectivity: Option<crate::ReceiveConnectivity>,
+    ) -> bool {
         self.enqueue_receive_restart(operation_id, connectivity, |op, receive, pending_id| {
             Command::ReceiveResume {
+                restart_checkpoint,
                 operation_id: op,
                 receive,
                 pending_id,
@@ -281,11 +309,13 @@ impl Controller {
     pub fn receive_redownload(
         &self,
         operation_id: &str,
+        discard: crate::DiscardIntent,
         connectivity: Option<crate::ReceiveConnectivity>,
     ) -> bool {
         self.enqueue_receive_restart(operation_id, connectivity, |op, receive, pending_id| {
             Command::ReceiveRedownload {
                 operation_id: op,
+                discard,
                 receive,
                 pending_id,
             }
@@ -337,8 +367,9 @@ impl Controller {
         queued
     }
 
-    pub fn receive_discard(&self, operation_id: &str) -> bool {
+    pub fn receive_discard(&self, operation_id: &str, discard: crate::DiscardIntent) -> bool {
         self.command(Command::ReceiveDiscard {
+            discard,
             operation_id: operation_id.into(),
         })
     }

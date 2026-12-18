@@ -23,6 +23,13 @@ const (
 	retireDiscardOutput
 )
 
+// Retiring private scratch can also mean a selection was abandoned with
+// missing targets. Only successful tree finalization proves delivery.
+type retirementIntent struct {
+	mode  retirementMode
+	final transfer.TreeFinalization
+}
+
 func (mode retirementMode) pendingLifecycle() string {
 	if mode == retireDiscardOutput {
 		return journalLifecycleDiscardPending
@@ -35,6 +42,127 @@ func (mode retirementMode) traceOperation() string {
 		return "discard_operation"
 	}
 	return "retire_operation"
+}
+
+func (h taskHeader) checkpoint() transfer.Checkpoint {
+	return transfer.Checkpoint{
+		Operation: h.Intent.OperationID(),
+		Instance:  h.Intent.ShareInstance(),
+		Scope:     h.RecoveryScope,
+	}
+}
+
+// DiscardMatching never materializes a missing destination or consumes an
+// admission reservation. A caller's live operation has its own settlement.
+func (a *Authority) DiscardMatching(ctx context.Context, match transfer.RecoveryMatch, report func(transfer.CheckpointDiscard)) error {
+	if a == nil || ctx == nil || match == nil || report == nil {
+		return transfer.ErrInvalidOutputBinding
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.stage == stageConstructed {
+		return transfer.ErrInvalidOutputBinding
+	}
+	if a.root == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	candidates, err := a.matchingCheckpointsLocked(ctx, match)
+	if err != nil {
+		return DiagnoseFailure(FailureLookup, err)
+	}
+	for _, checkpoint := range candidates {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		report(a.discardCheckpointLocked(ctx, checkpoint, match))
+	}
+	return nil
+}
+
+func (a *Authority) matchingCheckpointsLocked(ctx context.Context, match transfer.RecoveryMatch) (candidates []transfer.Checkpoint, err error) {
+	lock, err := containerfs.AcquireDirLock(a.root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	dir, err := containerfs.OpenChildDir(a.root, ControlDirName)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	err = a.scanOperationHeadersLocked(ctx, dir, "discard_matching", FailureLookup, func(header taskHeader) {
+		checkpoint := header.checkpoint()
+		if a.operation != nil && a.operation.intent.OperationID() == checkpoint.Operation {
+			return
+		}
+		if match(checkpoint) {
+			candidates = append(candidates, checkpoint)
+		}
+	})
+	return candidates, err
+}
+
+func (a *Authority) discardCheckpointLocked(ctx context.Context, checkpoint transfer.Checkpoint, match transfer.RecoveryMatch) (result transfer.CheckpointDiscard) {
+	result.Checkpoint = checkpoint
+	// Each lease borrows the bound root under a.mu. Reuse normal journal,
+	// reservation and retirement checks without changing the caller's stage,
+	// or resolving the user's path again after a directory replacement.
+	lease := &Authority{
+		root: a.root, bindingID: a.bindingID, diagnostics: a.diagnostics,
+		now: a.now, openJournal: a.openJournal, stage: stageReady,
+	}
+	claimed, early, err := lease.claimByIDUnderDirLock(ctx, checkpoint.Operation)
+	switch {
+	case err != nil:
+		result.Disposition, result.Err = transfer.CheckpointFailed, DiagnoseFailure(FailureLookup, err)
+		return result
+	case early.kind == LookupAlreadyRunning:
+		result.Disposition = transfer.CheckpointBusy
+		return result
+	case early.kind != 0:
+		result.Disposition = transfer.CheckpointUnverified
+		return result
+	}
+
+	// Verify the locked identity before replay can repair or compact a journal.
+	matches := func(header taskHeader) bool {
+		return header.Intent.OperationID() == checkpoint.Operation && header.Intent.ShareInstance() == checkpoint.Instance && match(header.checkpoint())
+	}
+	header, err := readVerifiedJournalHeader(claimed.opDir, claimed.opID)
+	if err != nil || !matches(header) || ctx.Err() != nil {
+		result.Disposition = transfer.CheckpointUnverified
+		result.Err = DiagnoseFailure(FailureLookup, errors.Join(err, ctx.Err(), claimed.taskLock.Close(), claimed.opDir.Close()))
+		return result
+	}
+	lookup, err := lease.reopenClaimedLocked(ctx, claimed, matches, true)
+	if err != nil {
+		result.Disposition, result.Err = transfer.CheckpointFailed, err
+		return result
+	}
+	op := lookup.Operation()
+	if op == nil {
+		result.Disposition = transfer.CheckpointUnverified
+		return result
+	}
+	result.Scope = op.RecoveryScope()
+	result.Err = op.Discard(ctx)
+	switch op.Retirement() {
+	case OperationRetired:
+		result.Disposition = transfer.CheckpointRemoved
+	case OperationCleanupPending, OperationCleanupReview:
+		result.Disposition = transfer.CheckpointCleanupPending
+	default:
+		// Cancellation before retirement leaves the lease intact.
+		result.Disposition = transfer.CheckpointFailed
+		result.Err = errors.Join(result.Err, DiagnoseFailure(FailureClose, op.closeResources()))
+	}
+	return result
 }
 
 // Discard retires the operation and drops its unfinished output, including a
@@ -88,7 +216,7 @@ func (op *Operation) retire(ctx context.Context, mode retirementMode) error {
 	// unrelated tasks sharing the destination container.
 	hooks := op.buildRetirementHooks(plan, op.markerRemover(root, meta, plan.shouldPrune(), &marker, containerfs.SetDirModifiedTime))
 	retired, retireErr := retireControlDir(root, opDirName, hooks)
-	op.recordRetirement(retired)
+	op.recordRetirement(retired, retireErr)
 	if retired {
 		plan.executePostRemoval(ctx, root, meta, &marker, a.diagnostics, a.bindingID)
 	}
@@ -110,14 +238,18 @@ func (op *Operation) retire(ctx context.Context, mode retirementMode) error {
 	return nil
 }
 
-func (op *Operation) recordRetirement(retired bool) {
+func (op *Operation) recordRetirement(retired bool, err error) OperationRetirement {
 	state := OperationCleanupPending
-	if retired {
+	switch {
+	case retired:
 		state = OperationRetired
+	case cleanupAttention(err) == AttentionUnclaimed:
+		state = OperationCleanupReview
 	}
 	op.authority.mu.Lock()
 	op.retirement = state
 	op.authority.mu.Unlock()
+	return state
 }
 
 func retirementFailureDecision(retired bool) string {
@@ -144,24 +276,31 @@ func (op *Operation) retirementHooksWith(restoreTime func(*containerfs.Dir, time
 }
 
 func (op *Operation) buildRetirementHooks(plan discardPrunePlan, removeMarker func() error) operationRetirementHooks {
+	var scratch scratchCleanup
+	if op.journal != nil {
+		op.journal.mu.Lock()
+		scratch = planScratchCleanup(op.opDir, op.journal.state, op.authority.diagnostics)
+		op.journal.mu.Unlock()
+	}
 	return operationRetirementHooks{
-		mode:                 plan.mode,
+		scratch:              scratch,
+		intent:               retirementIntent{mode: plan.mode},
 		persistBeforeRelease: plan.needsDurableRetireIntent(),
-		markCleanupPending:   func() { op.markCleanupPendingBestEffort(plan.mode) },
+		markCleanupPending:   op.markCleanupPendingBestEffort,
 		removeMarker:         removeMarker,
 		release:              op.closeScratchResources,
 		releaseResult:        op.closeResultResource,
 	}
 }
 
-func (op *Operation) markCleanupPendingBestEffort(mode retirementMode) {
+func (op *Operation) markCleanupPendingBestEffort(intent retirementIntent) {
 	if op == nil || op.closed || op.journal == nil {
 		return
 	}
 	if op.journal.meta().cleanupPending() {
 		return
 	}
-	if err := op.journal.recordLifecycle(mode.pendingLifecycle(), AttentionCleanup); err != nil && op.authority != nil {
+	if err := op.journal.recordCleanup(intent, AttentionCleanup); err != nil && op.authority != nil {
 		nativeClass, _ := ClassifyNativeError(err)
 		emitTrace(op.authority.diagnostics, traceEvent{
 			component:    "session",
@@ -181,9 +320,8 @@ func (op *Operation) markCleanupPendingBestEffort(mode retirementMode) {
 // handles during retireControlDir while ensuring failed retirement attempts
 // durably mark cleanup_pending before task.lock is released.
 type operationRetirementHooks struct {
-	// mode distinguishes finished-operation scratch retirement from unfinished
-	// discard so failed retirement records the right pending lifecycle.
-	mode retirementMode
+	scratch scratchCleanup
+	intent  retirementIntent
 	// persistBeforeRelease records retire_pending on the still-open journal
 	// before releasing scratch handles for finished 0-file directory tasks so a
 	// deletion failure (such as a locked state.log) never leaves an active
@@ -193,7 +331,7 @@ type operationRetirementHooks struct {
 	// when retirement aborts before ctrlDir is usable (or when persistBeforeRelease
 	// requires durable intent upfront), keeping normal file transfers at zero
 	// extra journal writes or fsyncs.
-	markCleanupPending func()
+	markCleanupPending func(retirementIntent)
 	// removeMarker runs after staging files are gone and right before state.log
 	// is unlinked while the result directory handle (if any) is still open.
 	removeMarker func() error
@@ -231,14 +369,14 @@ func (h operationRetirementHooks) releaseAll() error {
 
 func (h operationRetirementHooks) abortBeforeRemove() error {
 	if h.markCleanupPending != nil {
-		h.markCleanupPending()
+		h.markCleanupPending(h.intent)
 	}
 	return h.releaseAll()
 }
 
 // retireControlDir deletes one completed or discarded operation directory and
 // removes .windshare-tmp altogether when no other operations remain. It reports
-// retired == true once the scratch control directory is absent on disk, even if
+// retired == true once task controls are gone (foreign entries may remain), even if
 // closing the control directory or directory lock handles subsequently fails.
 //
 // When hooks.release is non-nil, it runs after acquiring the directory lock and
@@ -277,13 +415,13 @@ func retireControlDirWith(
 		return false, errors.Join(err, hooks.abortBeforeRemove(), dirLock.Close())
 	}
 	if hooks.persistBeforeRelease && hooks.markCleanupPending != nil {
-		hooks.markCleanupPending()
+		hooks.markCleanupPending(hooks.intent)
 	}
 	if releaseErr := hooks.releaseScratch(); releaseErr != nil {
-		markOperationCleanupPending(ctrlDir, opDirName, hooks.mode)
+		_ = persistCleanupPending(ctrlDir, opDirName, hooks.intent, AttentionCleanup)
 		return false, errors.Join(releaseErr, hooks.releaseResultHandle(), ctrlDir.Close(), dirLock.Close())
 	}
-	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, hooks.mode, hooks.removeMarker)
+	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, hooks.intent, hooks.scratch, hooks.removeMarker)
 	resultCloseErr := hooks.releaseResultHandle()
 	if removeErr != nil {
 		return false, errors.Join(removeErr, resultCloseErr, closeErr)
@@ -291,22 +429,27 @@ func retireControlDirWith(
 	return true, errors.Join(resultCloseErr, closeErr)
 }
 
-// removeOperationLocked deletes opDirName while holding ctrlDir and dirLock,
+// removeOperationLocked retires task-owned entries under the directory lock,
 // removes .windshare-tmp while still holding dirLock when no other operations
 // remain, and always closes ctrlDir before releasing dirLock.
 func removeOperationLocked(
 	root, ctrlDir *containerfs.Dir,
 	dirLock *containerfs.DirLock,
 	opDirName string,
-	mode retirementMode,
+	intent retirementIntent,
+	scratch scratchCleanup,
 	beforeJournal func() error,
 ) (removeErr, closeErr error) {
-	removeErr = removeOperationDirectoryWith(ctrlDir, opDirName, beforeJournal)
+	removeErr = scratch.retire(ctrlDir, opDirName, beforeJournal)
 	if removeErr != nil {
 		// Record cleanup-pending only on the failure path so normal completion
 		// and discard pay zero extra journal writes or fsyncs, while subsequent
 		// list/reopen calls see that retirement already started.
-		markOperationCleanupPending(ctrlDir, opDirName, mode)
+		if !errors.Is(removeErr, ErrOperationChanged) {
+			reason := cleanupAttention(removeErr)
+			persistErr := persistCleanupPending(ctrlDir, opDirName, intent, reason)
+			removeErr = errors.Join(removeErr, persistErr)
+		}
 		return removeErr, errors.Join(ctrlDir.Close(), dirLock.Close())
 	}
 	names, listErr := containerfs.ReadDirNames(ctrlDir)
@@ -321,30 +464,46 @@ func removeOperationLocked(
 		// Close ctrlDir before unlinking .windshare-tmp (required on Windows)
 		// while keeping dirLock held across removal so concurrent receivers
 		// never observe a half-removed control directory.
-		_ = containerfs.RemoveChild(ctrlDir, authorityIDFile, false)
+		if !scratch.meta.Intent.IsZero() {
+			res, _ := scratch.meta.Intent.MaterializationPlan().DestinationReservation()
+			_, _ = removeMatchingFile(ctrlDir, authorityIDFile, res.AuthorityRef().Bytes())
+		} else {
+			removeOrphanAuthorityRef(ctrlDir)
+		}
 		ctrlCloseErr := ctrlDir.Close()
-		_ = containerfs.RemoveChild(root, ControlDirName, true)
+		_ = containerfs.RemoveEmptyChildDir(root, ControlDirName)
 		return nil, errors.Join(ctrlCloseErr, dirLock.Close())
 	}
 	return nil, errors.Join(ctrlDir.Close(), dirLock.Close())
 }
 
-func markOperationCleanupPending(ctrlDir *containerfs.Dir, opDirName string, mode retirementMode) {
+func persistCleanupPending(ctrlDir *containerfs.Dir, opDirName string, intent retirementIntent, reason AttentionReason) (result error) {
 	opID, ok := isValidOpDirName(opDirName)
 	if !ok {
-		return
+		return ErrOperationChanged
 	}
 	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if err != nil {
-		return
+		return err
 	}
-	defer opDir.Close()
+	defer func() { result = errors.Join(result, opDir.Close()) }()
 	journal, err := openTaskJournal(opDir, opID, nil)
 	if err != nil {
-		return
+		// An empty directory after a failed rmdir is already retryable without a log.
+		if errors.Is(err, fs.ErrNotExist) && reason != AttentionUnclaimed {
+			return nil
+		}
+		return err
 	}
-	if !journal.meta().cleanupPending() {
-		_ = journal.recordLifecycle(mode.pendingLifecycle(), AttentionCleanup)
+	defer func() { result = errors.Join(result, journal.close()) }()
+	meta := journal.meta()
+	if !meta.cleanupPending() || meta.Attention != reason {
+		if err := journal.recordCleanup(intent, reason); err != nil {
+			return err
+		}
 	}
-	_ = journal.close()
+	if intent.mode == retireScratchOnly && reason == AttentionUnclaimed && !meta.CleanupOnly {
+		return journal.releaseSelectionForReview()
+	}
+	return nil
 }

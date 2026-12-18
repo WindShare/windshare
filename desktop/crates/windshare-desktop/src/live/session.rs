@@ -333,7 +333,7 @@ impl Desktop {
         {
             self.refresh_retained_receives(cx);
         }
-        self.notify_receive_transitions(previous_model, model, cx);
+        self.notify_receive_transitions(previous_model, model, window, cx);
         if self
             .account_ui
             .background_login_changed(previous_model, model)
@@ -393,14 +393,21 @@ impl Desktop {
         &mut self,
         previous: &Model,
         current: &Model,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         for transfer in &current.receives {
-            let was_active = previous
+            let prior = previous
                 .receives
                 .iter()
-                .find(|old| old.operation_id == transfer.operation_id)
-                .is_some_and(windshare_host::ReceiveTransfer::is_active);
+                .find(|old| old.operation_id == transfer.operation_id);
+            if let Some(prompt) = &transfer.discard_prompt
+                && prior.and_then(|old| old.discard_prompt.as_ref()) != Some(prompt)
+            {
+                self.prompt_refused_discard(transfer, prompt, window, cx);
+                continue;
+            }
+            let was_active = prior.is_some_and(windshare_host::ReceiveTransfer::is_active);
             if !was_active || transfer.is_active() {
                 continue;
             }

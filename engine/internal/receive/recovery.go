@@ -120,6 +120,9 @@ const (
 	RetentionNone ProgressRetention = iota
 	RetentionCheckpoints
 	RetentionCleanupPending
+	// Unverified private data still needs review, but it does not invalidate
+	// published output or require a failed transfer exit status.
+	RetentionCleanupReview
 	// RetentionDiscarded indicates unfinished staged output or checkpoints were
 	// discarded while keeping any already-published files.
 	RetentionDiscarded
@@ -133,6 +136,8 @@ func (retention ProgressRetention) String() string {
 		return "checkpoints"
 	case RetentionCleanupPending:
 		return "cleanup_pending"
+	case RetentionCleanupReview:
+		return "cleanup_review"
 	case RetentionDiscarded:
 		return "discarded"
 	default:
@@ -143,7 +148,7 @@ func (retention ProgressRetention) String() string {
 // HasRetainedOutput reports whether this operation still owns an unretired
 // scratch directory on disk (either resumable checkpoints or pending cleanup).
 func (retention ProgressRetention) HasRetainedOutput() bool {
-	return retention == RetentionCheckpoints || retention == RetentionCleanupPending
+	return retention == RetentionCheckpoints || retention == RetentionCleanupPending || retention == RetentionCleanupReview
 }
 
 // CleanupScope identifies which teardown boundary failed when Completion.CleanupError
@@ -159,7 +164,7 @@ const (
 	CleanupScopeOutput
 	// CleanupScopeRuntime indicates only non-disk-residual teardown failed
 	// (for example plaintext buffer settlement, local socket close, or
-	// post-retirement handle close after the scratch directory was removed).
+	// handle close after retirement).
 	// On-disk output and checkpoints remain clean and unblocked.
 	CleanupScopeRuntime
 )
@@ -258,11 +263,11 @@ func (outcome RecoveryOutcome) SourceExhausted() bool {
 }
 
 func (outcome RecoveryOutcome) CleanupPending() bool {
-	return outcome.Retention == RetentionCleanupPending
+	return outcome.Retention == RetentionCleanupPending || outcome.Retention == RetentionCleanupReview
 }
 
 func (outcome RecoveryOutcome) intrinsicInspection() bool {
-	return outcome.CleanupPending() ||
+	return outcome.Retention == RetentionCleanupPending ||
 		outcome.Reason == RecoveryOutputAttention ||
 		outcome.Reason == RecoveryContractFailure
 }
@@ -565,8 +570,8 @@ func cleanCompletedAttempt(completed task.Completion[Result]) bool {
 		completed.Value.Recovery.Reason == RecoverySourceOmitted
 }
 
-// isRetiredWithoutInspection reports whether the operation's scratch control
-// directory is already removed from disk and no inspection requirement exists,
+// isRetiredWithoutInspection reports whether task ownership has ended
+// without any remaining inspection requirement,
 // so a trailing Authority.Close failure reflects only root-handle release
 // rather than retained on-disk output state.
 func isRetiredWithoutInspection(completed task.Completion[Result], retained getOutputPreparation) bool {
@@ -613,15 +618,12 @@ func settleRetainedOutput(
 	// instead of defaulting to checkpoints and patching it back later. Settle()
 	// already owns post-completion outcome, failure-class, share-stop, and
 	// recovery-reason projection.
-	switch control.Retirement() {
-	case output.OperationCleanupPending:
-		state.setRetention(RetentionCleanupPending)
+	if retirement := control.Retirement(); retirement != output.OperationRetained {
+		state.setRetention(cleanupRetention(retirement))
 		*completed = state.settle()
-		traceSkipped("cleanup_pending")
-		return nil
-	case output.OperationRetired:
-		state.setRetention(RetentionNone)
-		*completed = state.settle()
+		if completed.Value.Recovery.CleanupPending() {
+			traceSkipped("cleanup_pending")
+		}
 		return nil
 	}
 	if completedDirectTreeResult(completed.Value.Transfer) {
@@ -702,7 +704,7 @@ func retirementResult(retention ProgressRetention) string {
 	switch retention {
 	case RetentionNone, RetentionDiscarded:
 		return "removed"
-	case RetentionCleanupPending:
+	case RetentionCleanupPending, RetentionCleanupReview:
 		return "pending"
 	default:
 		return "failed"
@@ -735,19 +737,14 @@ func settleOperationRetirement(
 	retiredRetention ProgressRetention,
 ) error {
 	retirement := control.Retirement()
-	switch retirement {
-	case output.OperationRetired:
+	if pending := cleanupRetention(retirement); pending != RetentionNone {
+		state.setRetention(pending)
+	} else if retirement == output.OperationRetired || err == nil {
 		state.setRetention(retiredRetention)
-	case output.OperationCleanupPending:
-		state.setRetention(RetentionCleanupPending)
-	default:
-		if err == nil {
-			state.setRetention(retiredRetention)
-		}
 	}
 	if err != nil {
 		if retirement == output.OperationRetired {
-			// The scratch control directory is already gone from disk; only
+			// No owned scratch resources need another cleanup attempt. Only
 			// trailing handle release failed, matching FinalizeTree(Success).
 			state.recordRuntimeCleanup(err)
 		} else {
@@ -801,16 +798,25 @@ func requiresOrthogonalInspection(outcome RecoveryOutcome, failure Failure, outp
 	return !outcome.intrinsicInspection() && (isOutputAttentionFailure(failure) || isContractFailure(failure))
 }
 
+func cleanupRetention(retirement output.OperationRetirement) ProgressRetention {
+	switch retirement {
+	case output.OperationCleanupPending:
+		return RetentionCleanupPending
+	case output.OperationCleanupReview:
+		return RetentionCleanupReview
+	default:
+		return RetentionNone
+	}
+}
+
 func postCompletionRetirementRecovery(
 	result transfer.JobResult,
 	retirement output.OperationRetirement,
 	hasOutputCleanupErr bool,
 ) RecoveryOutcome {
 	rec := RecoveryOutcome{
-		Reason: completedRecoveryReason(result),
-	}
-	if retirement == output.OperationCleanupPending {
-		rec.Retention = RetentionCleanupPending
+		Reason:    completedRecoveryReason(result),
+		Retention: cleanupRetention(retirement),
 	}
 	if hasOutputCleanupErr {
 		rec = rec.WithInspectionRequired()

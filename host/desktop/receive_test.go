@@ -485,7 +485,7 @@ func TestReceiveDownloadPauseResumeDiscardAndMultiSessionLifecycle(t *testing.T)
 			}
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			discardCalls.Add(1)
 			return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
 		},
@@ -734,7 +734,7 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 			task.updateProgress(20_000, 12_345, 12_345, 1_000, engine.ContentPathDirect)
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			listMu.Lock()
 			discardedOps = append(discardedOps, id)
 			var remaining []recovery.Operation
@@ -764,21 +764,21 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 	for _, r := range snap.Receives {
 		byID[r.OperationID] = r
 	}
-	resumable := byID[retainedViewID(retainedOpID)]
+	resumable := byID[retainedViewID(destRoot, retainedOpID)]
 	if !resumable.Retained || resumable.Continuation != ReceiveContinuationReopenNeeded || resumable.CanResume || !resumable.CanDiscard || resumable.CanDismiss || resumable.RestartReusableBytes != 12_345 {
 		t.Fatalf("unexpected resumable retained view before link open: %+v", resumable)
 	}
-	cleanup := byID[retainedViewID(cleanupOpID)]
+	cleanup := byID[retainedViewID(destRoot, cleanupOpID)]
 	if !cleanup.Retained || cleanup.State != ReceiveTransferFailed || cleanup.Attention != "cleanup_pending" || cleanup.CanResume || !cleanup.CanDiscard || cleanup.CanDismiss {
 		t.Fatalf("unexpected cleanup-pending retained view: %+v", cleanup)
 	}
-	external := byID[retainedViewID(externalOpID)]
+	external := byID[retainedViewID(destRoot, externalOpID)]
 	if !external.Retained || !external.ExternalRunning || external.CanDiscard || external.CanPause || external.CanResume {
 		t.Fatalf("unexpected external running retained view: %+v", external)
 	}
 
 	// 2. Discard the cleanup-pending retained operation directly from desktop.
-	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(cleanupOpID)}); res.Error != nil {
+	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(destRoot, cleanupOpID)}); res.Error != nil {
 		t.Fatalf("discard retained cleanup op failed: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool { return len(s.Receives) == 2 })
@@ -789,7 +789,7 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 	}
 	matchedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(retainedOpID) && r.CanResume && r.Continuation == ReceiveContinuationReady {
+			if r.OperationID == retainedViewID(destRoot, retainedOpID) && r.CanResume && r.Continuation == ReceiveContinuationReady {
 				return true
 			}
 		}
@@ -798,12 +798,12 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 	_ = matchedSnap
 
 	// 4. Resume retained partial selection directly by its retained view ID.
-	if res := app.execute(Request{ID: "4", Command: "receive_resume", OperationID: retainedViewID(retainedOpID)}); res.Error != nil {
+	if res := app.execute(Request{ID: "4", Command: "receive_resume", OperationID: retainedViewID(destRoot, retainedOpID)}); res.Error != nil {
 		t.Fatalf("resume retained op failed: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(retainedOpID) && !r.Retained && r.State == ReceiveTransferDownloading {
+			if r.OperationID == retainedViewID(destRoot, retainedOpID) && !r.Retained && r.State == ReceiveTransferDownloading {
 				return true
 			}
 		}
@@ -867,7 +867,7 @@ func TestReceiveRedownloadDiscardsReplacedRetainedOperation(t *testing.T) {
 			}
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			if id == oldOpID {
 				events = append(events, "discard_old")
@@ -951,32 +951,22 @@ func TestReceiveClearCompletedAndPriorityOrdering(t *testing.T) {
 		state:       ReceiveTransferDownloading,
 	}
 	app.receives["paused-1"] = &receiveTransferRecord{
-		id:                    "paused-1",
-		displayName:           "photos",
-		displayKind:           "directory",
-		createdAt:             now.Add(-1 * time.Minute),
-		receiveOpID:           pausedOpID,
-		hasRetainedCheckpoint: true,
-		state:                 ReceiveTransferPaused,
+		id:          "paused-1",
+		displayName: "photos",
+		displayKind: "directory",
+		createdAt:   now.Add(-1 * time.Minute),
+		receiveOpID: pausedOpID,
+		retention:   engine.ReceiveRetentionCheckpoints,
+		state:       ReceiveTransferPaused,
 	}
-	app.retainedOps = []*retainedReceiveRecord{
-		{
-			root:            "/tmp",
-			opID:            retainedSmall,
-			state:           recovery.OperationResumable,
-			destinationName: "small.bin",
-			entryKind:       recovery.OperationKindFile,
-			stagedBytes:     1_000,
-		},
-		{
-			root:            "/tmp",
-			opID:            retainedLarge,
-			state:           recovery.OperationResumable,
-			destinationName: "large.bin",
-			entryKind:       recovery.OperationKindFile,
-			stagedBytes:     9_000,
-		},
-	}
+	app.applyRetainedSnapshotLocked("/tmp", recovery.Snapshot{Operations: []recovery.Operation{
+		{ID: retainedSmall, State: recovery.OperationResumable, Retained: &recovery.RetainedMetadata{
+			DestinationName: "small.bin", EntryKind: recovery.OperationKindFile, StagedBytes: 1_000,
+		}},
+		{ID: retainedLarge, State: recovery.OperationResumable, Retained: &recovery.RetainedMetadata{
+			DestinationName: "large.bin", EntryKind: recovery.OperationKindFile, StagedBytes: 9_000,
+		}},
+	}})
 	app.mu.Unlock()
 
 	snap := app.snapshot()
@@ -987,8 +977,8 @@ func TestReceiveClearCompletedAndPriorityOrdering(t *testing.T) {
 	wantOrder := []string{
 		"active-1",
 		"paused-1",
-		retainedViewID(retainedLarge),
-		retainedViewID(retainedSmall),
+		retainedViewID("/tmp", retainedLarge),
+		retainedViewID("/tmp", retainedSmall),
 		"done-new",
 		"done-old",
 	}
@@ -1007,8 +997,8 @@ func TestReceiveClearCompletedAndPriorityOrdering(t *testing.T) {
 	wantRemaining := []string{
 		"active-1",
 		"paused-1",
-		retainedViewID(retainedLarge),
-		retainedViewID(retainedSmall),
+		retainedViewID("/tmp", retainedLarge),
+		retainedViewID("/tmp", retainedSmall),
 	}
 	if strings.Join(remaining, ",") != strings.Join(wantRemaining, ",") {
 		t.Fatalf("unexpected remaining receives after clear:\n got: %v\nwant: %v", remaining, wantRemaining)
@@ -1060,8 +1050,8 @@ func TestReceiveDestinationPreservesWhitespaceAndRejectsBlank(t *testing.T) {
 			t.Fatalf("blank retained root %q: unexpected error %+v", blank, resRetained.Error)
 		}
 	}
-	if blankApp.retainedRoot != "" {
-		t.Fatalf("blank retained destinations must not bind retainedRoot, got %q", blankApp.retainedRoot)
+	if blankApp.discoveryRoot != "" {
+		t.Fatalf("blank retained destinations must not bind discoveryRoot, got %q", blankApp.discoveryRoot)
 	}
 
 	candidates := []struct {
@@ -1107,7 +1097,7 @@ func TestReceiveDestinationPreservesWhitespaceAndRejectsBlank(t *testing.T) {
 			}
 
 			downloadRootCh := make(chan string, 1)
-			retainedRootCh := make(chan string, 2)
+			discoveryRootCh := make(chan string, 2)
 			app := newApplication("session-dest-"+tc.name, dependencies{
 				defaultFrontend: "https://front.example",
 				load:            func() (relayconfig.Config, error) { return configured(), nil },
@@ -1123,7 +1113,7 @@ func TestReceiveDestinationPreservesWhitespaceAndRejectsBlank(t *testing.T) {
 					return task, nil
 				},
 				listRetainedReceives: func(_ context.Context, root string) (recovery.Snapshot, error) {
-					retainedRootCh <- root
+					discoveryRootCh <- root
 					return recovery.Snapshot{}, nil
 				},
 			})
@@ -1163,7 +1153,7 @@ func TestReceiveDestinationPreservesWhitespaceAndRejectsBlank(t *testing.T) {
 				t.Fatalf("receive_refresh_retained(%q) failed: %+v", chosen, resRet.Error)
 			}
 			select {
-			case gotRetainedRoot := <-retainedRootCh:
+			case gotRetainedRoot := <-discoveryRootCh:
 				if gotRetainedRoot != chosen {
 					t.Fatalf("retained scan root = %q, want %q", gotRetainedRoot, chosen)
 				}

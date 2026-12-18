@@ -58,7 +58,8 @@ type dependencies struct {
 	openReceiveSession    func(context.Context, engine.ReceiveSessionRequest) (receiveSessionHandle, error)
 	startReceive          func(context.Context, engine.ReceiveRequest, receiveSessionHandle) (receiveTaskHandle, error)
 	listRetainedReceives  func(context.Context, string) (recovery.Snapshot, error)
-	discardReceive        func(context.Context, string, receivecontract.OperationID) (recovery.DiscardReport, error)
+	lookupRetainedReceive func(context.Context, string, receivecontract.OperationID) (*recovery.Operation, error)
+	discardReceive        func(context.Context, string, receivecontract.OperationID, receivecontract.DiscardPolicy) (recovery.DiscardReport, error)
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
 	setup                 func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error)
@@ -141,14 +142,14 @@ type Application struct {
 	receiveSessionSeq        uint64
 	receives                 map[string]*receiveTransferRecord
 	receiveDownloadReceipts  receiveReceipts[downloadDigest]
-	redownloadReceipts       receiveReceipts[redownloadReceipt]
+	discardReceipts          receiveReceipts[discardReceipt]
 	senderStops              map[catalog.ShareInstance]engine.ReceiveStopEvidence
 	pendingRetainedStops     []engine.ReceiveStopEvidence
 	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
-	retainedRoot             string
+	discoveryRoot            string
 	retainedScanSeq          uint64
-	retainedOps              []*retainedReceiveRecord
-	retainedDiscards         map[receivecontract.OperationID]struct{}
+	retainedOps              map[string]*retainedReceiveRecord
+	retainedDiscards         map[string]struct{}
 }
 
 func newApplication(sessionID string, deps dependencies) *Application {
@@ -163,10 +164,10 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		receiveSessions:          make(map[string]*receiveSessionRecord),
 		receives:                 make(map[string]*receiveTransferRecord),
 		receiveDownloadReceipts:  newReceiveReceipts[downloadDigest](maximumOperations),
-		redownloadReceipts:       newReceiveReceipts[redownloadReceipt](maximumOperations),
+		discardReceipts:          newReceiveReceipts[discardReceipt](maximumOperations),
 		senderStops:              make(map[catalog.ShareInstance]engine.ReceiveStopEvidence),
 		sourceChangedSingleFiles: make(map[catalog.ShareInstance]struct{}),
-		retainedDiscards:         make(map[receivecontract.OperationID]struct{}),
+		retainedDiscards:         make(map[string]struct{}),
 	}
 	a.preferences = (relayconfig.Config{}).Preferences(deps.defaultFrontend)
 	a.lifetime, a.cancelLifetime = context.WithCancel(context.Background())
@@ -206,6 +207,9 @@ func (a *Application) execute(request Request) Message {
 	defer a.mu.Unlock()
 	var err error
 	switch request.Command {
+	case "receive_conflict_page":
+		// A drawer read is private to its requester and must not publish a snapshot.
+		return a.receiveConflictPageLocked(request)
 	case "set_sender_trace":
 		err = a.setSenderTrace(request)
 	case "reload_account_selection":

@@ -128,6 +128,9 @@ func (a *Application) logReceiveState(view ReceiveView) {
 		"content_path":         view.ContentPath,
 		"discovered_files":     view.DiscoveredFiles,
 		"published_files":      view.PublishedFiles,
+		"checkpoint_progress":  view.CheckpointProgress,
+		"completed_bytes":      view.CompletedBytes,
+		"pending_resume_bytes": view.PendingResumeBytes,
 	}
 	if view.Attention != "" {
 		fields["attention"] = view.Attention
@@ -228,7 +231,7 @@ func (tr *receiveTransferRecord) checkpointRef() checkpointRef {
 }
 
 func (ret *retainedReceiveRecord) checkpointRef() checkpointRef {
-	return checkpointRef{ret.viewID(), ret.opID, ret.shareInstance}
+	return checkpointRef{ret.id, ret.opID, ret.shareInstance}
 }
 
 func (ref checkpointRef) fields() map[string]any {
@@ -290,6 +293,8 @@ func (a *Application) logCheckpointDiscard(ref checkpointRef, report recovery.Di
 		} else {
 			fields["cleanup_result"] = "already_absent"
 		}
+	case receiveDiscardConfirmationRequired:
+		fields["cleanup_result"] = "confirmation_required"
 	case receiveDiscardIncomplete:
 		fields["cleanup_result"] = "pending"
 	case receiveDiscardFailed:
@@ -319,6 +324,21 @@ func (a *Application) logDiscardSettledWithError(
 		"report_status":        string(status),
 		"error_code":           f.Code,
 		"engine_error_code":    f.EngineCode,
+	})
+}
+
+func (a *Application) logReceiveDeliveryReconciledLocked(tr *receiveTransferRecord, previous ReceiveTransferState) {
+	if a.deps.log == nil {
+		return
+	}
+	a.deps.log("host.receive_delivery_reconciled", map[string]any{
+		"operation_id":           tr.id,
+		"receive_operation_id":   encodeIdentity(tr.receiveOpID[:]),
+		"previous_state":         previous,
+		"state":                  tr.state,
+		"attention":              tr.attention,
+		"published_bytes":        tr.publishedBytes,
+		"source_omitted_entries": tr.sourceOmittedEntries,
 	})
 }
 
@@ -439,4 +459,32 @@ func endpointOrigin(raw string) string {
 		return ""
 	}
 	return origin
+}
+
+func (target receiveRecoveryTarget) logFields() map[string]any {
+	var rowID string
+	if target.restored != nil {
+		rowID = target.restored.id
+	} else {
+		rowID = target.owner.id
+	}
+	return map[string]any{
+		"operation_id":         rowID,
+		"receive_operation_id": encodeIdentity(target.opID[:]),
+		"recovery_version":     target.version,
+	}
+}
+
+func (a *Application) logInterruptedResumeLookup(target receiveRecoveryTarget) {
+	fields := target.logFields()
+	fields["state"] = target.owner.state
+	a.deps.log("host.receive_interrupted_resume_lookup", fields)
+}
+
+func (a *Application) logReceiveLookupFailed(target receiveRecoveryTarget, err error) {
+	f := engineFailure("retained_lookup_failed", err)
+	fields := target.logFields()
+	fields["error_code"] = f.Code
+	fields["engine_error_code"] = f.EngineCode
+	a.deps.log("host.receive_retained_lookup_failed", fields)
 }

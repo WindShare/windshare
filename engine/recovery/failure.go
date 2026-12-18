@@ -3,7 +3,6 @@ package recovery
 import (
 	"context"
 	"errors"
-	"io/fs"
 
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/output"
@@ -97,7 +96,7 @@ func classifyFailure(err error, operation bool) *Failure {
 		if operation {
 			failure.Reason = reasonOperationRunning
 		}
-	case operation && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, output.ErrOperationChanged)):
+	case operation && errors.Is(err, output.ErrOperationChanged):
 		failure.Kind, failure.Reason = FailureChanged, reasonOperationChanged
 	default:
 		failure.Reason, failure.Detail = failureDiagnostic(err, failure.Reason)

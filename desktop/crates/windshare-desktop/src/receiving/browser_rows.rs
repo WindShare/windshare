@@ -276,6 +276,7 @@ impl Desktop {
                 let (label, tone) = match badge {
                     EntryTransferBadge::Downloading => (Text::DownloadingBadge, Tone::Lavender),
                     EntryTransferBadge::Paused { .. } => (Text::Paused, Tone::Neutral),
+                    EntryTransferBadge::ReviewFiles { .. } => (Text::ReviewFiles, Tone::Peach),
                     EntryTransferBadge::NeedsRedownload { .. } => {
                         (Text::RedownloadBadge, Tone::Peach)
                     }
@@ -403,6 +404,15 @@ impl Desktop {
                 .tooltip(locale.text(Text::Resume))
                 .on_press(cx.listener(move |this, (), _, cx| {
                     this.resume_entry_transfer(&resume_op, cx);
+                }));
+        }
+        if let Some(EntryTransferBadge::ReviewFiles { operation_id }) = transfer_badge {
+            let id = operation_id.clone();
+            return Button::new(("rx-review-entry", index), "")
+                .icon(Icon::Alert)
+                .tooltip(locale.text(Text::ReviewFiles))
+                .on_press(cx.listener(move |this, (), window, cx| {
+                    this.review_transfer_files(&id, window, cx);
                 }));
         }
         if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = transfer_badge {

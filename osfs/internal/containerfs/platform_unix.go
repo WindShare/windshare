@@ -405,24 +405,27 @@ func noReplaceError(err error) error {
 	return err
 }
 
-func ReplaceChild(dir *Dir, srcName, dstName string) error {
-	if err := validName(srcName); err != nil {
+func (s *StagedFile) Replace(name string, expected fs.FileInfo) error {
+	if err := validName(s.name); err != nil {
 		return err
 	}
-	if err := validName(dstName); err != nil {
+	if err := s.verifyReplacement(name, expected); err != nil {
 		return err
 	}
-	fd, err := dirFD(dir)
+	if err := s.VerifyEntry(); err != nil {
+		return err
+	}
+	fd, err := dirFD(s.dir)
 	if err != nil {
 		return err
 	}
-	err = unix.Renameat(fd, srcName, fd, dstName)
-	runtime.KeepAlive(dir.handle)
+	err = unix.Renameat(fd, s.name, fd, name)
+	runtime.KeepAlive(s.dir.handle)
 	return err
 }
 
-func (s *StagedFile) publishNoReplace(parent *Dir, name string) error {
-	return s.publishWithRename(parent, name, renameNoReplace)
+func (s *StagedFile) publishNoReplace(parent *Dir, name string, gate PublicationGate) error {
+	return gate(func() error { return s.publishWithRename(parent, name, renameNoReplace) })
 }
 
 func (s *StagedFile) publishWithRename(parent *Dir, name string, rename func(int, string, int, string) error) error {
@@ -460,13 +463,22 @@ func (s *StagedFile) publishWithRename(parent *Dir, name string, rename func(int
 	return nil
 }
 
-func UnlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
+func (s *StagedFile) VerifyEntry() error {
+	return verifyStageEntry(s.dir, s.name, s.file)
+}
+
+func verifyStageEntry(dir *Dir, name string, expected *os.File) error {
 	var original unix.Stat_t
 	if err := unix.Fstat(int(expected.Fd()), &original); err != nil {
 		return err
 	}
 	defer runtime.KeepAlive(expected)
-	if err := requireStageEntry(dir, name, &original); err != nil {
+	return requireStageEntry(dir, name, &original)
+}
+
+func UnlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
+	defer runtime.KeepAlive(expected)
+	if err := verifyStageEntry(dir, name, expected); err != nil {
 		return err
 	}
 	return RemoveChild(dir, name, false)

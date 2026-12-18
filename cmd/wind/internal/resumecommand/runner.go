@@ -406,6 +406,10 @@ func (runner Runner) reportDiscardSettlement(
 			"resume discard: owned state was discarded, but destination authority did not close cleanly",
 		)
 	case resumeDiscardStatusCleanupPending:
+		if result.Report.Attention == engine.RecoveryAttentionUnclaimed {
+			runner.dependencies.logger.Logf("resume discard: %s", CleanupReviewMessage(result.Report.ID))
+			break
+		}
 		runner.dependencies.logger.Logf(
 			"resume discard: owned cleanup is incomplete; final and foreign objects were preserved",
 		)

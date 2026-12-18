@@ -14,6 +14,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
+	"github.com/windshare/windshare/cmd/wind/internal/resumecommand"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
 )
@@ -289,6 +290,9 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	outputDir := recoveryOutputDirectoryArg(report.outputDirectory, hostShellIsWindows())
 	recovery := result.Recovery
 	a.reportReceiveRetention(result)
+	if recovery.Retention == engine.ReceiveRetentionCleanupReview {
+		a.writeCompleteLine("%s", resumecommand.CleanupReviewMessage(result.Operation))
+	}
 	selectionPossiblySkipped := a.reportMissingSelection(result.MissingSelections, report.selection)
 	if recovery.ShareStopped() {
 		a.reportStoppedReceiveRecovery(result, outputDir)
@@ -312,6 +316,10 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		a.writeCompleteLine(partialSourceChangeNote)
 	}
 	if recovery.CleanupPending() {
+		if recovery.Retention == engine.ReceiveRetentionCleanupReview {
+			a.reportRetainedOperationCleanup(result, outputDir)
+			return
+		}
 		if retainsOnlyScratchDirectory(result) {
 			a.writeCompleteLine("Scratch directory cleanup did not finish. Inspect the reported failure before removing it.")
 		} else {
@@ -338,11 +346,25 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		a.reportRetainedOperationCleanup(result, outputDir)
 	default:
 		if recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.Retryable() {
-			a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", outputDir, result.Operation.Bytes())
+			a.reportRetryInstructions(result, outputDir)
 		} else {
 			a.reportRetainedOperationCleanup(result, outputDir)
 		}
 	}
+}
+
+func (a *App) reportRetryInstructions(result engine.ReceiveResult, outputDir shellArgument) {
+	if f := result.Transfer.Progress.FileOutcomes; f.CollisionFiles != 0 || f.RevisionConflictFiles != 0 ||
+		f.CheckpointInvalidFiles != 0 || f.OwnedObjectUnknownFiles != 0 {
+		a.writeCompleteLine("Other files keep their saved progress. Run wind resume list -o %s to locate blocked files.", outputDir)
+		if f.RevisionConflictFiles != 0 {
+			a.writeCompleteLine("To replace only the older file version, add --restart-file <restart_id> to the retry command.")
+		}
+		if f.CheckpointInvalidFiles != 0 || f.OwnedObjectUnknownFiles != 0 {
+			a.writeCompleteLine("Restore the original temporary file or move the disputed file aside before retrying.")
+		}
+	}
+	a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", outputDir, result.Operation.Bytes())
 }
 
 func (a *App) reportInspectionReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
@@ -645,7 +667,12 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 	if err := ctx.Err(); err != nil {
 		return engine.ReceiveRecoveryExit, err
 	}
-	if retained, ok := humanoutput.FormatRetainedProgress(pause.Transfer.Progress); ok {
+	retained, ok := humanoutput.FormatRetainedProgress(pause.Transfer.Progress)
+	if !ok && pause.Allows(engine.ReceiveRecoveryDiscard) {
+		// A pre-transfer failure can still leave the previous operation at risk.
+		retained = humanoutput.UncheckedProgress
+	}
+	if retained != "" {
 		a.writeCompleteLine("Download paused: %s. %s", receivePauseReason(pause), retained)
 	} else {
 		a.writeCompleteLine("Download paused: %s.", receivePauseReason(pause))
@@ -679,7 +706,7 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 func receivePauseReason(pause engine.ReceivePause) string {
 	switch pause.Recovery.Reason {
 	case engine.ReceiveRecoveryCollision:
-		return "a destination collision; move the conflicting entry before retrying"
+		return "a destination collision. Check the existing file before retrying"
 	case engine.ReceiveRecoveryOwnershipUnknown:
 		return "blocked output ownership; unknown objects will remain untouched"
 	case engine.ReceiveRecoveryCheckpointRevisionConflict:

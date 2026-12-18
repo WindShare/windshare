@@ -48,7 +48,7 @@ func TestMultiRootJobKeepsFullSourceDepth(t *testing.T) {
 	}
 	result := job.Run(t.Context())
 	if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 1 ||
-		result.Progress.SourceOmittedEntries != 1 || len(output.finalized) != len(snapshots) {
+		result.Progress.SourceOmittedEntries != 1 || output.sourceOmittedEntries != 1 || len(output.finalized) != len(snapshots) {
 		t.Fatalf("outcome=%v published=%d omitted=%d finalized=%d cause=%v", result.Outcome, result.SucceededFiles,
 			result.Progress.SourceOmittedEntries, len(output.finalized), result.TerminationCause)
 	}

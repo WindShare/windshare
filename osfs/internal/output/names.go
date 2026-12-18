@@ -169,15 +169,19 @@ type nameTraceEvent struct {
 // nameMapper maps logical materialization paths to physical paths relative to
 // the operation's result root, persisting any repaired component in the journal.
 type nameMapper struct {
-	mu            sync.Mutex
-	opID          []byte
-	entryKind     receivecontract.ContainerEntryKind
-	requestedRoot string
-	physicalRoot  string
-	mappings      map[string]NameMapping
-	claims        map[string]string
-	persist       func(NameMapping) error
-	trace         func(nameTraceEvent)
+	mu   sync.Mutex
+	opID []byte
+	nameLayout
+	claims  map[string]string
+	persist func(NameMapping) error
+	trace   func(nameTraceEvent)
+}
+
+// Recovery reads the journal's mappings directly, without rebuilding write
+// claims or allocating a second map just to locate a blocked file.
+type nameLayout struct {
+	reservation receivecontract.DestinationReservation
+	mappings    map[string]NameMapping
 }
 
 func newNameMapper(
@@ -192,20 +196,17 @@ func newNameMapper(
 		return nil, ErrInvalidNameMapping
 	}
 	mapper := &nameMapper{
-		opID:          opID.Bytes(),
-		entryKind:     reservation.EntryKind(),
-		requestedRoot: reservation.RequestedName(),
-		physicalRoot:  reservation.PhysicalName(),
-		mappings:      make(map[string]NameMapping, len(existing)),
-		claims:        make(map[string]string, len(existing)),
-		persist:       persist,
-		trace:         trace,
+		opID:       opID.Bytes(),
+		nameLayout: nameLayout{reservation: reservation, mappings: make(map[string]NameMapping, len(existing))},
+		claims:     make(map[string]string, len(existing)),
+		persist:    persist,
+		trace:      trace,
 	}
 	for _, m := range existing {
 		mapper.mappings[m.LogicalPath] = m
 	}
 	for logical := range mapper.mappings {
-		phys, err := mapper.resolveLocked(logical)
+		phys, err := mapper.resolveRelative(logical)
 		if err != nil {
 			return nil, err
 		}
@@ -218,13 +219,13 @@ func newNameMapper(
 func (m *nameMapper) resolve(logical string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.resolveLocked(logical)
+	return m.resolveRelative(logical)
 }
 
-// resolveLocked turns a canonical logical materialization path into a physical
+// resolveRelative turns a canonical logical materialization path into a physical
 // path relative to the operation's root directory (resultDir for ResultRoot,
 // container root for SingleFile).
-func (m *nameMapper) resolveLocked(logical string) (string, error) {
+func (m *nameLayout) resolveRelative(logical string) (string, error) {
 	if logical == "" {
 		return "", ErrInvalidNameMapping
 	}
@@ -233,14 +234,14 @@ func (m *nameMapper) resolveLocked(logical string) (string, error) {
 		return "", ErrInvalidNameMapping
 	}
 	parts := strings.Split(logical, "/")
-	switch m.entryKind {
+	switch m.reservation.EntryKind() {
 	case receivecontract.ContainerEntrySingleFile:
-		if len(parts) != 1 || parts[0] != m.requestedRoot {
+		if len(parts) != 1 || parts[0] != m.reservation.RequestedName() {
 			return "", ErrInvalidNameMapping
 		}
-		return m.physicalRoot, nil
+		return m.reservation.PhysicalName(), nil
 	case receivecontract.ContainerEntryResultRoot:
-		if parts[0] != m.requestedRoot {
+		if parts[0] != m.reservation.RequestedName() {
 			return "", ErrInvalidNameMapping
 		}
 		if len(parts) == 1 {
@@ -250,6 +251,9 @@ func (m *nameMapper) resolveLocked(logical string) (string, error) {
 		for i := 1; i < len(parts); i++ {
 			comp := parts[i]
 			if rec, ok := m.mappings[strings.Join(parts[:i+1], "/")]; ok {
+				if !fs.ValidPath(rec.PhysicalComponent) || rec.PhysicalComponent == "." || strings.ContainsAny(rec.PhysicalComponent, "/\\\x00") {
+					return "", ErrInvalidNameMapping
+				}
 				comp = rec.PhysicalComponent
 			}
 			phys = append(phys, comp)
@@ -270,11 +274,11 @@ func (m *nameMapper) bindFileLeaf(logicalPath string, parentDir *containerfs.Dir
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	phys, err := m.resolveLocked(logicalPath)
+	phys, err := m.resolveRelative(logicalPath)
 	if err != nil {
 		return "", err
 	}
-	if m.entryKind == receivecontract.ContainerEntrySingleFile || phys == "" {
+	if m.reservation.EntryKind() == receivecontract.ContainerEntrySingleFile || phys == "" {
 		return phys, nil
 	}
 	parentRel, leaf := splitLogicalPath(phys)
@@ -312,11 +316,11 @@ func (m *nameMapper) bindDirectory(
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	phys, err := m.resolveLocked(logicalPath)
+	phys, err := m.resolveRelative(logicalPath)
 	if err != nil {
 		return nil, err
 	}
-	if m.entryKind == receivecontract.ContainerEntrySingleFile || phys == "" {
+	if m.reservation.EntryKind() == receivecontract.ContainerEntrySingleFile || phys == "" {
 		return nil, ErrInvalidNameMapping
 	}
 	parentRel, leaf := splitLogicalPath(phys)
@@ -596,7 +600,7 @@ func collectNestedNameAdjustments(
 				continue
 			}
 		}
-		phys, resolveErr := mapper.resolveLocked(mapping.LogicalPath)
+		phys, resolveErr := mapper.resolveRelative(mapping.LogicalPath)
 		if resolveErr != nil || phys == "" {
 			continue
 		}

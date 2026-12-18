@@ -239,7 +239,7 @@ func TestReceiveRetainedResumeHonorsOverriddenConnectivity(t *testing.T) {
 	if res := app.execute(Request{
 		ID:          "3",
 		Command:     "receive_resume",
-		OperationID: retainedViewID(retainedOpID),
+		OperationID: retainedViewID(destRoot, retainedOpID),
 		Receive:     &ReceiveInput{Connectivity: "relay-only"},
 	}); res.Error != nil {
 		t.Fatalf("resume retained relay-only: %+v", res.Error)
@@ -567,7 +567,7 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 			copy(out, retainedOp)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			discarded[id]++
 			var remaining []recovery.Operation
@@ -654,7 +654,7 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 		}
 		var foundPaused, foundRetained bool
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(retainedOpID) {
+			if r.OperationID == retainedViewID(destRoot, retainedOpID) {
 				foundRetained = true
 				if !r.CanDismiss || r.CanDiscard {
 					return false
@@ -680,7 +680,7 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 		pausedView.CanResume || pausedView.CanRedownload || pausedView.CanDiscard || !pausedView.CanDismiss {
 		t.Fatalf("paused view after share stop = %+v (present=%t)", pausedView, ok)
 	}
-	retainedView, ok := byID[retainedViewID(retainedOpID)]
+	retainedView, ok := byID[retainedViewID(destRoot, retainedOpID)]
 	if !ok || !retainedView.Retained || retainedView.State != ReceiveTransferPartial ||
 		retainedView.Continuation != ReceiveContinuationShareStopped ||
 		retainedView.CanResume || retainedView.CanRedownload || retainedView.CanDiscard || !retainedView.CanDismiss ||
@@ -714,7 +714,7 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 		inspectedView.CanResume || inspectedView.CanRedownload || !inspectedView.CanDiscard || inspectedView.CanDismiss {
 		t.Fatalf("inspected view after share stop = %+v (present=%t)", inspectedView, ok)
 	}
-	if _, ok := byID[retainedViewID(attentionOpID)]; !ok {
+	if _, ok := byID[retainedViewID(destRoot, attentionOpID)]; !ok {
 		t.Fatalf("needs-attention retained op must not be auto-discarded: %+v", snap.Receives)
 	}
 
@@ -790,7 +790,7 @@ func TestDeduplicateInterceptsRetainedAttentionRunningAndDiscarding(t *testing.T
 	waitSnapshotCondition(t, app, func(s Snapshot) bool { return len(s.Receives) == 3 })
 
 	app.mu.Lock()
-	app.retainedDiscards[opDiscarding] = struct{}{}
+	app.retainedDiscards[retainedViewID(destRoot, opDiscarding)] = struct{}{}
 	app.mu.Unlock()
 
 	if res := app.execute(Request{ID: "2", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
@@ -887,7 +887,7 @@ func TestShareStopConvergesPausedAndActiveTransfersByPublishedFiles(t *testing.T
 			copy(out, retainedOp)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			var remaining []recovery.Operation
 			for _, op := range retainedOp {
@@ -1069,7 +1069,7 @@ func TestShareStopConvergesPausedAndActiveTransfersByPublishedFiles(t *testing.T
 	if fdir := byID["dl-fdir"]; fdir.State != ReceiveTransferFailed || fdir.Error == nil || fdir.Error.Message != "disk full" {
 		t.Fatalf("fault-paused dir after share stop = %+v, want Failed preserving disk full", fdir)
 	}
-	if retFile := byID[retainedViewID(retainedFileOpID)]; retFile.State != ReceiveTransferFailed || retFile.CompletedBytes != 0 || !retFile.CanDismiss {
+	if retFile := byID[retainedViewID(destRoot, retainedFileOpID)]; retFile.State != ReceiveTransferFailed || retFile.CompletedBytes != 0 || !retFile.CanDismiss {
 		t.Fatalf("cross-restart single file after share stop = %+v, want Failed with 0 completedBytes", retFile)
 	}
 	if adir := byID["dl-adir"]; adir.State != ReceiveTransferPartial || adir.CompletedBytes != 25_000 || adir.CanDiscard || !adir.CanDismiss {

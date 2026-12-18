@@ -38,6 +38,9 @@ func TestReceiveCommandsKeepSeparateAdmissionContracts(t *testing.T) {
 		{"selected retry", receiveResumeRetry, []string{"--operation", operation}, requestParseReady, engine.ReceiveResumeExisting, true},
 		{"get cannot select operation", receiveGet, []string{"--operation", operation}, requestParseUsageFailure, 0, false},
 		{"retry cannot redownload", receiveResumeRetry, []string{"--redownload"}, requestParseUsageFailure, 0, false},
+		{"explicit file restart", receiveResumeRetry, []string{"--operation", operation, "--restart-file", strings.Repeat("ab", 32)}, requestParseReady, engine.ReceiveResumeExisting, true},
+		{"file restart without operation", receiveResumeRetry, []string{"--restart-file", strings.Repeat("ab", 32)}, requestParseUsageFailure, 0, false},
+		{"file restart rejects paths", receiveResumeRetry, []string{"--operation", operation, "--restart-file", "../sample.part"}, requestParseUsageFailure, 0, false},
 		{"invalid operation", receiveResumeRetry, []string{"--operation", "invalid"}, requestParseUsageFailure, 0, false},
 		{"empty destination", receiveResumeRetry, []string{"-o", ""}, requestParseUsageFailure, 0, false},
 	} {

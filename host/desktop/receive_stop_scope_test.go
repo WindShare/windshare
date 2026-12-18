@@ -37,7 +37,7 @@ func TestRelayStopKeepsEngineRetainedCheckpointForAnotherLink(t *testing.T) {
 	app := newApplication("scope", dependencies{
 		log:   func(string, any) {},
 		close: func(context.Context) error { return nil },
-		discardReceive: func(context.Context, string, receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(context.Context, string, receivecontract.OperationID, receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			discards.Add(1)
 			return recovery.DiscardReport{Status: recovery.Discarded}, nil
 		},
@@ -103,7 +103,7 @@ func TestInitialStopEvaluatesOriginalScopeOnRetainedRefresh(t *testing.T) {
 			}
 			return recovery.Snapshot{Operations: operations}, nil
 		},
-		discardReceive: func(_ context.Context, dir string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, dir string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			if dir != root || id != (receivecontract.OperationID{1}) {
 				t.Errorf("unexpected discard %s %x", dir, id)
 			}
@@ -112,7 +112,7 @@ func TestInitialStopEvaluatesOriginalScopeOnRetainedRefresh(t *testing.T) {
 		},
 	})
 	t.Cleanup(func() { _ = app.close() })
-	app.retainedRoot = root
+	app.discoveryRoot = root
 	rec := &receiveSessionRecord{capability: a, hasCapability: true}
 	app.mu.Lock()
 	app.applyReceiveSessionSnapshotLocked(rec, engine.ReceiveSessionSnapshot{State: engine.ReceiveSessionFailed})
@@ -150,18 +150,18 @@ func TestCheckpointLogsCorrelateStopWithPhysicalOutcome(t *testing.T) {
 				settled = data.(map[string]any)
 			}
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			return recovery.DiscardReport{ID: id, Status: recovery.DiscardCleanupPending}, errors.New("private-path")
 		},
 	})
 	t.Cleanup(func() { _ = app.close() })
 	app.receives["paused"] = &receiveTransferRecord{
 		id: "paused", shareInstance: instance, receiveOpID: paused, originalScope: wide,
-		state: ReceiveTransferPaused, hasRetainedCheckpoint: true,
+		state: ReceiveTransferPaused, retention: engine.ReceiveRetentionCheckpoints,
 	}
-	app.retainedOps = []*retainedReceiveRecord{
-		{opID: historical, shareInstance: instance, originalScope: narrow, state: recovery.OperationResumable},
-		{opID: receivecontract.OperationID{3}, shareInstance: catalog.ShareInstance{6}, state: recovery.OperationResumable},
+	app.retainedOps = map[string]*retainedReceiveRecord{
+		"historical": {id: "historical", opID: historical, shareInstance: instance, originalScope: narrow, state: recovery.OperationResumable},
+		"unrelated":  {id: "unrelated", opID: receivecontract.OperationID{3}, shareInstance: catalog.ShareInstance{6}, state: recovery.OperationResumable},
 	}
 	app.mu.Lock()
 	app.applyReceiveStopLocked(engine.ReceiveStopEvidence{Source: engine.ReceiveShareStopRelays, Scope: narrow}, nil)
@@ -192,14 +192,14 @@ func TestPendingRelayStopsCannotCombineAcrossLinks(t *testing.T) {
 	app := newApplication("scope", dependencies{
 		log:   func(string, any) {},
 		close: func(context.Context) error { return nil },
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			discards.Add(1)
 			return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
 		},
 	})
 	t.Cleanup(func() { _ = app.close() })
 	tr := &receiveTransferRecord{id: "paused", shareInstance: instance, admitting: true, receiveOpID: receivecontract.OperationID{1},
-		state: ReceiveTransferPaused, hasRetainedCheckpoint: true, canRetry: true}
+		state: ReceiveTransferPaused, retention: engine.ReceiveRetentionCheckpoints, canRetry: true}
 	app.receives[tr.id] = tr
 	observe := func(capability link.Link) {
 		app.applyReceiveStopLocked(engine.ReceiveStopEvidence{Source: engine.ReceiveShareStopRelays, Instance: instance, Scope: receivecontract.NewRecoveryScope(capability)}, nil)
@@ -212,14 +212,14 @@ func TestPendingRelayStopsCannotCombineAcrossLinks(t *testing.T) {
 	app.settlePendingStopsLocked(tr)
 	app.mu.Unlock()
 	app.work.Wait()
-	if discards.Load() != 0 || !tr.canRetry || !tr.hasRetainedCheckpoint {
+	if discards.Load() != 0 || !tr.canRetry || !tr.retention.HasRetainedOutput() {
 		t.Fatal("two unrelated attempts were combined")
 	}
 	app.mu.Lock()
 	observe(ab)
 	app.mu.Unlock()
 	app.work.Wait()
-	if discards.Load() != 1 || tr.hasRetainedCheckpoint || tr.canRetry || app.isShareInstanceStoppedLocked(instance) {
+	if discards.Load() != 1 || tr.retention.HasRetainedOutput() || tr.canRetry || app.isShareInstanceStoppedLocked(instance) {
 		t.Fatal("a full round must retire the covered checkpoint without blocking other links")
 	}
 }
@@ -233,7 +233,7 @@ func TestPausedCheckpointUsesCurrentLinkOnlyForReattachment(t *testing.T) {
 	t.Cleanup(func() { _ = app.close() })
 	paused := func(id string, current link.Link) *receiveTransferRecord {
 		tr := &receiveTransferRecord{id: id, sessionID: "narrow", capability: current, shareInstance: instance, originalScope: original,
-			state: ReceiveTransferPaused, hasRetainedCheckpoint: true, canRetry: true, restartReusableBytes: 512}
+			state: ReceiveTransferPaused, retention: engine.ReceiveRetentionCheckpoints, canRetry: true, receiveProgress: receiveProgress{restartReusableBytes: 512}}
 		app.receives[id] = tr
 		return tr
 	}

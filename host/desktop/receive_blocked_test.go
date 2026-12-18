@@ -36,8 +36,9 @@ func TestResumeAfterBusyPreparationKeepsSelectedOperation(t *testing.T) {
 	const saved = 16 << 10
 	tr := &receiveTransferRecord{
 		id: "redownload", receiveOpID: id, destinationRoot: root, destination: destination,
-		hasRetainedCheckpoint: true, completedBytes: saved, restartReusableBytes: saved,
-		state: ReceiveTransferPreparing, activeAdmission: engine.ReceiveResumeExisting, task: task,
+		retention:       engine.ReceiveRetentionCheckpoints,
+		receiveProgress: receiveProgress{checkpoint: checkpointPresent, completedBytes: saved, restartReusableBytes: saved},
+		state:           ReceiveTransferPreparing, activeAdmission: engine.ReceiveResumeExisting, task: task,
 	}
 	busy, err := fault.NewOutput(fault.ScopeOutputPause, fault.OutputFileAlreadyActive)
 	if err != nil {
@@ -82,7 +83,7 @@ func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
 			defaultFrontend: "https://front.example",
 			log:             func(string, any) {},
 			close:           func(context.Context) error { return nil },
-			discardReceive: func(_ context.Context, dir string, op receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, dir string, op receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				if dir != root || op != id {
 					t.Errorf("discard targeted %q / %x, want %q / %x", dir, op, root, id)
 				}
@@ -92,8 +93,11 @@ func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
 		})
 		t.Cleanup(func() { _ = app.close() })
 		tr := newReceiveTransferFromRetained(&retainedReceiveRecord{
-			root: root, opID: id, shareInstance: catalog.ShareInstance{1},
-			physicalName: "photos-2", publishedFiles: 2, publishedBytes: published, stagedBytes: staged,
+			id: retainedViewID(root, id), root: root, opID: id, shareInstance: catalog.ShareInstance{1},
+			physicalName: "photos-2",
+			receiveProgress: progressFromInventory(&recovery.RetainedMetadata{
+				PublishedFiles: 2, PublishedBytes: published, StagedBytes: staged,
+			}),
 		})
 		task := newFakeReceiveTask("resume", root)
 		tr.task, tr.activeAdmission, tr.state = task, engine.ReceiveResumeExisting, ReceiveTransferPreparing
@@ -133,7 +137,7 @@ func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
 		result.Value.Recovery = result.Value.Recovery.WithInspectionRequired()
 		view, discards := settle(t, result)
 		if discards != 0 || view.State != ReceiveTransferFailed || view.Continuation != ReceiveContinuationShareStopped ||
-			view.CleanupError == nil || view.CompletedBytes != published+staged || view.RestartReusableBytes != 0 ||
+			view.CleanupError == nil || view.CompletedBytes != published || view.PendingResumeBytes != staged || view.RestartReusableBytes != 0 ||
 			view.CanResume || view.CanRedownload || !view.CanDiscard || view.CanDismiss {
 			t.Fatalf("discards=%d, want inspection without retirement: %+v", discards, view)
 		}
@@ -148,7 +152,7 @@ func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
 		result.Value.Recovery.Reason = engine.ReceiveRecoveryOutputAttention
 		view, discards := settle(t, result)
 		if discards != 0 || view.ReceiveOperationID != encodeIdentity(id[:]) || view.Destination != destination ||
-			view.PublishedFiles != 2 || view.CompletedBytes != published+staged || view.RestartReusableBytes != 0 ||
+			view.PublishedFiles != 2 || view.CompletedBytes != published || view.PendingResumeBytes != staged || view.RestartReusableBytes != 0 ||
 			view.CanResume || !view.CanRedownload || !view.CanDiscard || view.CanDismiss {
 			t.Fatalf("discards=%d, want owned checkpoint pending inspection: %+v", discards, view)
 		}
@@ -226,7 +230,7 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 			copy(out, diskOperations)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			diskOperations = nil
 			mu.Unlock()
@@ -235,7 +239,7 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 	})
 	t.Cleanup(func() { _ = app.close() })
 
-	// Establish retainedRoot and open session with an initially empty disk scan
+	// Establish discoveryRoot and open session with an initially empty disk scan
 	// (simulating an external CLI leaving a cleanup-pending operation afterwards).
 	if res := app.execute(Request{ID: "1", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
 		t.Fatalf("initial refresh: %+v", res.Error)
@@ -323,7 +327,7 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 	for _, view := range loadedSnap.Receives {
 		byID[view.OperationID] = view
 	}
-	ret, ok := byID[retainedViewID(blockingOp)]
+	ret, ok := byID[retainedViewID(destRoot, blockingOp)]
 	if !ok || !ret.Retained || ret.State != ReceiveTransferFailed || ret.Attention != "cleanup_pending" || !ret.CanDiscard || ret.CanDismiss {
 		t.Fatalf("loaded retained view = %+v (present=%t)", ret, ok)
 	}
@@ -350,7 +354,7 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 
 	// After the user clears the blocking retained op, clicking download again cleanly
 	// reuses and restarts dl-race in place.
-	if res := app.execute(Request{ID: "7", Command: "receive_discard", OperationID: retainedViewID(blockingOp)}); res.Error != nil {
+	if res := app.execute(Request{ID: "7", Command: "receive_discard", OperationID: retainedViewID(destRoot, blockingOp)}); res.Error != nil {
 		t.Fatalf("discard retained: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
@@ -480,7 +484,7 @@ func TestUnownedFailedAttemptDefersToRunningAndResumableRetainedOps(t *testing.T
 			if r.OperationID == "dl-running" && r.State == ReceiveTransferFailed && r.CanResume && r.CanDismiss && !r.CanPause {
 				hasFailed = true
 			}
-			if r.OperationID == retainedViewID(runningOp) && r.ExternalRunning {
+			if r.OperationID == retainedViewID(destRoot, runningOp) && r.ExternalRunning {
 				hasRet = true
 			}
 		}
@@ -534,7 +538,7 @@ func TestUnownedFailedAttemptDefersToRunningAndResumableRetainedOps(t *testing.T
 			if r.OperationID == "dl-resumable" && r.State == ReceiveTransferFailed {
 				hasFailed = true
 			}
-			if r.OperationID == retainedViewID(resumableOp) && r.Retained && r.CanResume {
+			if r.OperationID == retainedViewID(destRoot, resumableOp) && r.Retained && r.CanResume {
 				hasRet = true
 			}
 		}
@@ -561,7 +565,7 @@ func TestUnownedFailedAttemptDefersToRunningAndResumableRetainedOps(t *testing.T
 			if r.OperationID == "dl-resumable" {
 				return false
 			}
-			if r.OperationID == retainedViewID(resumableOp) && !r.Retained && r.State == ReceiveTransferPreparing {
+			if r.OperationID == retainedViewID(destRoot, resumableOp) && !r.Retained && r.State == ReceiveTransferPreparing {
 				hasPromoted = true
 			}
 		}

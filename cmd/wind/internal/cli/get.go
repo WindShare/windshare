@@ -33,14 +33,15 @@ const (
 )
 
 type receiveRequest struct {
-	admission    engine.ReceiveOutputAdmission
-	operationID  receivecontract.OperationID
-	outDir       string
-	selection    receiveSelection
-	link         link.Link
-	connectivity engine.ConnectivityPolicy
-	observation  observationOptions
-	waitTimeout  time.Duration
+	admission         engine.ReceiveOutputAdmission
+	operationID       receivecontract.OperationID
+	restartCheckpoint string
+	outDir            string
+	selection         receiveSelection
+	link              link.Link
+	connectivity      engine.ConnectivityPolicy
+	observation       observationOptions
+	waitTimeout       time.Duration
 }
 
 func (a *App) runGet(ctx context.Context, args []string) int {
@@ -81,8 +82,9 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 		// resume retry only reopens an existing directory and must never create
 		// an empty orphan directory on a mistyped -o path.
 		factory = filesystem.FilesystemOutput{
-			RootPath:   destination,
-			CreateRoot: request.admission != engine.ReceiveResumeExisting,
+			RootPath:          destination,
+			CreateRoot:        request.admission != engine.ReceiveResumeExisting,
+			RestartCheckpoint: request.restartCheckpoint,
 		}
 	}
 	pause := a.interactiveReceivePause()
@@ -154,15 +156,16 @@ func receiveHelpSynopsis(cmd receiveCommand) string {
 }
 
 type receiveFlagValues struct {
-	admission        engine.ReceiveOutputAdmission
-	redownload       bool
-	operation        string
-	outDir           string
-	waitTimeout      time.Duration
-	keyString        string
-	connectivityName string
-	only             command.RepeatedFlag
-	observation      observationOptions
+	admission         engine.ReceiveOutputAdmission
+	redownload        bool
+	operation         string
+	restartCheckpoint string
+	outDir            string
+	waitTimeout       time.Duration
+	keyString         string
+	connectivityName  string
+	only              command.RepeatedFlag
+	observation       observationOptions
 }
 
 // newReceiveFlagSet builds the receive FlagSet shared by argument parsing and
@@ -179,6 +182,9 @@ func newReceiveFlagSet(cmd receiveCommand) (*command.FlagSet, *receiveFlagValues
 		flags.BoolVar(&values.redownload, false, command.Option{Name: "redownload", Usage: "start a separate download in a new reserved destination; retain the original task"})
 	case receiveResumeRetry:
 		values.admission = engine.ReceiveResumeExisting
+		flags.StringVar(&values.restartCheckpoint, "", command.Option{
+			Name: "restart-file", Placeholder: "checkpoint-id", Usage: "replace only the selected incompatible checkpoint on retry (requires --operation, use restart_id from wind resume list)",
+		})
 		flags.StringVar(&values.operation, "", command.Option{
 			Name: "operation", Placeholder: "id", Usage: "use operation_id from " + resumecommand.ListSynopsis(),
 		})
@@ -267,6 +273,12 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 			return receiveRequest{}, requestParseUsageFailure
 		}
 	}
+	if values.restartCheckpoint != "" {
+		if operationID.IsZero() || !filesystem.ValidRestartID(values.restartCheckpoint) {
+			a.writeCompleteLine("%s: --restart-file requires --operation and a restart_id from wind resume list", name)
+			return receiveRequest{}, requestParseUsageFailure
+		}
+	}
 	connectivity, err := engine.ParseConnectivityPolicy(values.connectivityName)
 	if err != nil {
 		a.writeCompleteLine("%s: invalid value %q for --connectivity: must be auto, relay-only, or p2p-only", name, command.RedactToken(values.connectivityName))
@@ -286,7 +298,7 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		admission = engine.ReceiveRedownload
 	}
 	return receiveRequest{
-		admission: admission, operationID: operationID,
+		admission: admission, operationID: operationID, restartCheckpoint: values.restartCheckpoint,
 		outDir: values.outDir, selection: selection, link: capability, connectivity: connectivity,
 		observation: values.observation, waitTimeout: values.waitTimeout,
 	}, requestParseReady

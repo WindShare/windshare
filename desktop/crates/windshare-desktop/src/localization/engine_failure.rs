@@ -163,9 +163,9 @@ impl Language {
             (Self::English, "publication-unknown") => "save state needs check",
             (Self::SimplifiedChinese, "publication-unknown") => "保存状态待确认",
             (Self::English, "checkpoint-invalid") => "saved progress invalid",
-            (Self::SimplifiedChinese, "checkpoint-invalid") => "断点记录无效",
-            (Self::English, "owned-object-unknown") => "destination item changed",
-            (Self::SimplifiedChinese, "owned-object-unknown") => "目标文件归属异常",
+            (Self::SimplifiedChinese, "checkpoint-invalid") => "临时文件与断点不符",
+            (Self::English, "owned-object-unknown") => "file ownership unknown",
+            (Self::SimplifiedChinese, "owned-object-unknown") => "无法确认文件归属",
             (Self::English, "item_blocked") => "blocked by local state",
             (Self::SimplifiedChinese, "item_blocked") => "本地状态受阻",
             (Self::English, _) => "transfer failed",
@@ -175,11 +175,17 @@ impl Language {
 
     pub fn retained_attention_detail(self, attention: &str) -> &'static str {
         match (self, attention) {
+            (Self::English, ReceiveTransfer::ATTENTION_UNCLAIMED_STAGE) => {
+                "Check the temporary folder. Move any unverified files, including .part files, elsewhere before retrying cleanup."
+            }
+            (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_UNCLAIMED_STAGE) => {
+                "请检查临时文件夹，移出无法确认归属的 .part 等文件后重试清理。"
+            }
             (Self::English, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
-                "Previous cleanup did not finish. Close any app using those files and retry."
+                "Cleanup is incomplete. If files are in use, close them and try again."
             }
             (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
-                "上次清理未完成，请关闭占用该目录的程序后重试清理。"
+                "上次清理未完成。若文件正被占用，请关闭相关程序后重试。"
             }
             (Self::English, ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN) => {
                 "The target folder or file changed outside WindShare."
@@ -226,11 +232,11 @@ impl Language {
             (Self::SimplifiedChinese, "share_stopped") => {
                 Some("分享者已停止分享，请向对方索取新链接。")
             }
-            (Self::English, "discard_cleanup_pending") => Some(
-                "Some temporary files are still in use. Close apps using them and try clearing again.",
-            ),
+            (Self::English, "discard_cleanup_pending") => {
+                Some("Some temporary files remain. If they are in use, close them and try again.")
+            }
             (Self::SimplifiedChinese, "discard_cleanup_pending") => {
-                Some("部分临时文件正被占用，请关闭相关程序后再次清除。")
+                Some("部分临时文件未能删除。若文件正被占用，请关闭相关程序后重试。")
             }
             (Self::English, "discard_needs_attention") => {
                 Some("Temporary download data could not be removed safely.")
@@ -377,22 +383,28 @@ impl Language {
                 Some("目标位置已有同名文件，为避免覆盖已停止写入。")
             }
             (Self::English, "checkpoint_revision_conflict") => {
-                Some("The sender's file changed since the saved checkpoint. Download again.")
+                Some("The sender's file changed. Review the affected file before retrying.")
             }
             (Self::SimplifiedChinese, "checkpoint_revision_conflict") => {
-                Some("发送端文件版本已更新，无法沿用旧断点，请重新下载。")
+                Some("发送端文件版本已更新，请检查受影响的文件。")
             }
-            (Self::English, "checkpoint_invalid" | "checkpoint_failed") => {
-                Some("Saved checkpoint data could not be verified. Clear it and download again.")
+            (Self::English, "checkpoint_failed") => {
+                Some("Progress could not be saved. Check disk space and permissions, then retry.")
             }
-            (Self::SimplifiedChinese, "checkpoint_invalid" | "checkpoint_failed") => {
-                Some("本地断点记录无效，请清除未完成数据后重新下载。")
+            (Self::SimplifiedChinese, "checkpoint_failed") => {
+                Some("无法保存进度，请检查磁盘空间和权限后重试。")
+            }
+            (Self::English, "checkpoint_invalid") => Some(
+                "Restore the original temporary file or move the conflicting file aside, then retry.",
+            ),
+            (Self::SimplifiedChinese, "checkpoint_invalid") => {
+                Some("临时文件与断点不符，请还原原文件或移走冲突文件后重试。")
             }
             (Self::English, "owned_object_unknown") => Some(
-                "Files in the save folder changed unexpectedly. Clear unfinished data or choose another folder.",
+                "File ownership could not be verified. Restore the original or move the conflicting file aside, then retry.",
             ),
             (Self::SimplifiedChinese, "owned_object_unknown") => {
-                Some("目标目录文件归属发生变化，请清理未完成数据或更换保存目录。")
+                Some("无法确认文件归属，请还原原文件或移走冲突文件后重试。")
             }
             (Self::English, "output_no_space") => {
                 Some("Not enough disk space in the save folder. Free space and retry.")

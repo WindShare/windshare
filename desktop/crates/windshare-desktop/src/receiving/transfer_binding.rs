@@ -12,6 +12,7 @@ mod tests;
 pub enum EntryTransferBadge {
     Downloading,
     Paused { operation_id: String },
+    ReviewFiles { operation_id: String },
     NeedsRedownload { operation_id: String },
     NeedsNewLink { reveal_target: Option<String> },
     Downloaded { reveal_target: String },
@@ -45,9 +46,10 @@ pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransf
                 operation_id: transfer.operation_id.clone(),
             })
         }
-        ReceiveRecoveryIntent::Redownload | ReceiveRecoveryIntent::RedownloadOrRetry
-            if transfer.state != ReceiveTransferState::Cancelled =>
-        {
+        ReceiveRecoveryIntent::ReviewFiles => Some(EntryTransferBadge::ReviewFiles {
+            operation_id: transfer.operation_id.clone(),
+        }),
+        ReceiveRecoveryIntent::Redownload if transfer.state != ReceiveTransferState::Cancelled => {
             Some(EntryTransferBadge::NeedsRedownload {
                 operation_id: transfer.operation_id.clone(),
             })
@@ -60,6 +62,7 @@ const fn badge_priority(badge: &EntryTransferBadge) -> u8 {
     match badge {
         EntryTransferBadge::Downloading => 0,
         EntryTransferBadge::Paused { .. }
+        | EntryTransferBadge::ReviewFiles { .. }
         | EntryTransferBadge::NeedsRedownload { .. }
         | EntryTransferBadge::NeedsNewLink { .. } => 1,
         EntryTransferBadge::Downloaded { .. } => 2,

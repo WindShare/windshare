@@ -11,6 +11,7 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -309,45 +310,13 @@ func TestSessionRejectsTraverseOnlyDirectoryAdmissionAndZeroEntryKindMapper(t *t
 }
 
 func openTestResultRootSession(
-	t *testing.T,
+	t testing.TB,
 	root string,
 	seed byte,
 ) (*Authority, *Session, transfer.ReceiveIntent, transfer.DirectoryAdmission) {
 	t.Helper()
-	ctx := context.Background()
-	auth, err := New(Config{RootPath: root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := auth.PrepareDestination(ctx); err != nil {
-		_ = auth.Close()
-		t.Fatal(err)
-	}
-	sel := testSelectionSpec(t, seed)
-	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
-	if err != nil || lookup.Kind() != LookupCreateReady {
-		_ = auth.Close()
-		t.Fatalf("select = (%v, %v)", lookup.Kind(), err)
-	}
-	art, err := receivecontract.NewResultRootDirectoryTree(receivecontract.NewSyntheticSelectionResultRoot())
-	if err != nil {
-		_ = auth.Close()
-		t.Fatal(err)
-	}
-	op, err := auth.CreateOperation(ctx, lookup, art)
-	if err != nil {
-		_ = auth.Close()
-		t.Fatal(err)
-	}
-	intent, _ := op.ReceiveIntent()
-	sessionIface, err := auth.OpenOperation(ctx, op)
-	if err != nil {
-		_ = auth.Close()
-		t.Fatal(err)
-	}
-	session := sessionIface.(*Session)
-	rootAdm := testAdmitRoot(t, session, intent, seed+1)
-	return auth, session, intent, rootAdm
+	auth, _, session, intent, dir := openSettlementTestSession(t, root, seed, diagnostics.Sink{})
+	return auth, session, intent, dir
 }
 
 func testMaterializationFileWithIDs(

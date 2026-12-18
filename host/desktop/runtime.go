@@ -143,8 +143,11 @@ func Start(network *networkconfig.Config, redemption RedemptionService) (*Host, 
 		listRetainedReceives: func(ctx context.Context, root string) (recovery.Snapshot, error) {
 			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root, Diagnostics: trace.captureSink()}).List(ctx)
 		},
-		discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root, Diagnostics: trace.captureSink()}).Discard(ctx, id)
+		lookupRetainedReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (*recovery.Operation, error) {
+			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root, Diagnostics: trace.captureSink()}).Lookup(ctx, id)
+		},
+		discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID, policy receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root, Diagnostics: trace.captureSink()}).Discard(ctx, id, policy)
 		},
 		close: application.Close, load: relayconfig.Load, log: log.Record, addDropped: log.AddDropped,
 		setup:       setup.run,

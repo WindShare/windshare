@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"bytes"
 	"errors"
 	"path"
 	"path/filepath"
@@ -8,11 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
+	"github.com/windshare/windshare/host/desktop/internal/filereview"
 )
 
 const (
@@ -27,6 +31,10 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	}
 	if !validOperation(request.OperationID) {
 		return errors.New("operation_id must contain 1–128 bytes")
+	}
+	// Client IDs must never occupy a host-generated row, even before discovery.
+	if strings.HasPrefix(request.OperationID, retainedViewIDPrefix) {
+		return errors.New("operation_id is reserved for recovered downloads")
 	}
 	if request.Receive == nil {
 		return errors.New("receive payload is required")
@@ -109,7 +117,7 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	}
 	a.receives[tr.id] = tr
 	a.receiveDownloadReceipts.record(tr.id, digest)
-	a.launchReceiveTransferLocked(tr, engine.ReceiveCreateOrResume, sessionRec)
+	a.launchReceiveTransferLocked(tr, engine.ReceiveRequest{Admission: engine.ReceiveCreateOrResume}, sessionRec)
 	return nil
 }
 
@@ -313,13 +321,13 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				"requested_operation_id": requestOpID, "attention": existing.attention,
 			})
 			return true, receiveNeedsAttentionError()
-		case existing.canRetry && !existing.continuation.cannotContinueOnLink() && existing.hasRetainedCheckpoint:
+		case existing.canRetry && !existing.continuation.cannotContinueOnLink() && existing.retention.HasRetainedOutput():
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "resumed_existing", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
 			return true, nil
-		case !existing.hasRetainedCheckpoint:
+		case !existing.retention.HasRetainedOutput():
 			// An idle attempt without an owned on-disk operation must defer to
 			// any authoritative retained operation discovered in the same root
 			// (blocking cleanup/running records reject synchronously; resumable
@@ -378,38 +386,40 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 			ret.selection == nil || !ret.selection.Equal(rules) {
 			continue
 		}
-		if a.isRetainedDiscardingLocked(ret.opID) {
+		if a.isRetainedDiscardingLocked(ret) {
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
-				"reason": "retained_discarding", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
+				"reason": "retained_discarding", "existing_operation_id": ret.id, "requested_operation_id": requestOpID,
 			})
 			return true, errors.New("receive transfer is busy")
 		}
 		if ret.running {
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
-				"reason": "retained_running", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
+				"reason": "retained_running", "existing_operation_id": ret.id, "requested_operation_id": requestOpID,
 			})
 			return true, receiveAlreadyRunningError()
 		}
 		switch ret.state {
 		case recovery.OperationIncomplete, recovery.OperationResumable:
-			if resumable == nil {
+			// Multiple attempts may have matching selections. Preserve the
+			// deterministic order of the recovery inventory across refreshes.
+			if resumable == nil || bytes.Compare(ret.opID[:], resumable.opID[:]) < 0 {
 				resumable = ret
 			}
 		case recovery.OperationCleanupPending, recovery.OperationNeedsAttention:
-			if attention == nil {
+			if attention == nil || bytes.Compare(ret.opID[:], attention.opID[:]) < 0 {
 				attention = ret
 			}
 		}
 	}
 	if resumable != nil && sessionRec != nil {
 		a.deps.log("host.receive_download_deduplicated", map[string]any{
-			"reason": "promoted_retained", "existing_operation_id": resumable.viewID(), "requested_operation_id": requestOpID,
+			"reason": "promoted_retained", "existing_operation_id": resumable.id, "requested_operation_id": requestOpID,
 		})
-		return true, a.promoteRetainedTransferLocked(resumable, connectivity, true)
+		return true, a.promoteRetainedTransferLocked(resumable, connectivity, true, "")
 	}
 	if attention != nil {
 		a.deps.log("host.receive_download_deduplicated", map[string]any{
-			"reason": "retained_needs_attention", "existing_operation_id": attention.viewID(),
+			"reason": "retained_needs_attention", "existing_operation_id": attention.id,
 			"requested_operation_id": requestOpID, "attention": string(attention.attention),
 		})
 		return true, receiveNeedsAttentionError()
@@ -419,19 +429,16 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 
 // ownsOutputLifecycle reports whether a transfer record still owns an active,
 // retryable, or disk-backed operation that download deduplication must protect.
-// Settled history with no retained checkpoint or cleanup attention (Completed,
-// or auto-retired multi-file SourceChanged) owns no live output state, so
-// dismissing it remains a pure UI history action and never alters fresh-download
-// eligibility (whole-share single-file drift is enforced separately via
-// sourceChangedSingleFiles so Dismiss never resurrects doomed downloads either).
+// A finalized selection stays released throughout scratch cleanup. Single-file
+// drift is enforced independently of dismissible transfer history.
 func (tr *receiveTransferRecord) ownsOutputLifecycle() bool {
+	if tr.hasFinalizedDelivery() {
+		return false
+	}
 	if tr.running() || tr.discarding() {
 		return true
 	}
-	if tr.state == ReceiveTransferCompleted {
-		return false
-	}
-	if tr.hasRetainedCheckpoint || tr.attention != "" {
+	if tr.retention.HasRetainedOutput() || tr.attention != "" {
 		return true
 	}
 	return tr.continuation != ReceiveContinuationSourceChanged
@@ -458,31 +465,51 @@ func (a *Application) findMatchingReceiveLocked(
 	return idleMatch
 }
 
-func (a *Application) requireReopenedLinkLocked(tr *receiveTransferRecord) {
-	tr.continuation = ReceiveContinuationReopenNeeded
-	tr.canRetry = false
-	if isLinkExhaustionPrimaryFailure(ReceiveContinuationShareStopped, tr.err) {
-		tr.err = nil
+// A promoted row owns its inventory even when the default directory changes.
+func (a *Application) receiveConflictsLocked(id string) (filereview.Inventory, receivecontract.OperationID) {
+	if tr := a.receives[id]; tr != nil {
+		if tr.canReadRecovery() && !tr.hasFinalizedDelivery() {
+			return tr.conflicts, tr.receiveOpID
+		}
+	} else if ret := a.retainedOps[id]; ret != nil && !ret.running && !a.isRetainedDiscardingLocked(ret) && ret.delivery == nil {
+		return ret.conflicts, ret.opID
 	}
-	if !tr.hasLocalFault() {
-		tr.state = ReceiveTransferPaused
-	}
-	// A replacement link may have finished joining before the old writer settled.
-	if next := a.receiveStage; next != nil && next.id != tr.sessionID && next.state == ReceiveSessionConnected {
-		a.rebindRetainedTransferLocked(tr, next)
-	}
+	return filereview.Inventory{}, receivecontract.OperationID{}
 }
 
-func (a *Application) rebindRetainedTransferLocked(tr *receiveTransferRecord, rec *receiveSessionRecord) {
-	if tr.continuation != ReceiveContinuationReopenNeeded || tr.running() || tr.discarding() ||
-		tr.needsInspection || tr.attention != "" || rec.shareInstance.IsZero() ||
-		tr.shareInstance != rec.shareInstance || a.isShareInstanceStoppedLocked(rec.shareInstance) {
-		return
+func (a *Application) receiveConflictPageLocked(request Request) Message {
+	reply := Message{Version: ProtocolVersion, ID: request.ID}
+	conflicts, _ := a.receiveConflictsLocked(request.OperationID)
+	if request.ConflictPage != nil {
+		reply.ConflictPage = conflicts.Page(*request.ConflictPage)
 	}
-	tr.capability = rec.capability
-	tr.sessionID = rec.id
-	tr.continuation = ReceiveContinuationReady
-	tr.canRetry = true
+	if len(reply.ConflictPage) == 0 {
+		reply.Error = failure("receive_conflicts_changed", errors.New("file conflicts no longer available"))
+	}
+	a.logRequestResult(request, reply.Error)
+	return reply
+}
+
+func (a *Application) restartFileCheckpointLocked(request Request) error {
+	conflicts, op := a.receiveConflictsLocked(request.OperationID)
+	if !conflicts.CanRestart(request.RestartCheckpoint) {
+		return requestError{code: "receive_discard_target_changed", err: errors.New("file checkpoint is no longer available")}
+	}
+	a.deps.log("host.receive_restart_checkpoint", map[string]any{"operation_id": request.OperationID, "receive_operation_id": encodeIdentity(op[:])})
+	return a.receiveResumeLocked(request)
+}
+
+// The approval belongs to one attempt. A subsequent click or unrelated
+// download must never inherit permission to replace the old checkpoint.
+func (tr *receiveTransferRecord) resumeRequest(checkpoint string) engine.ReceiveRequest {
+	if !tr.retention.HasRetainedOutput() || tr.receiveOpID.IsZero() {
+		return engine.ReceiveRequest{Admission: engine.ReceiveCreateOrResume}
+	}
+	req := engine.ReceiveRequest{Admission: engine.ReceiveResumeExisting, OperationID: tr.receiveOpID}
+	if checkpoint != "" {
+		req.Output = filesystem.FilesystemOutput{RootPath: tr.destinationRoot, RestartCheckpoint: checkpoint}
+	}
+	return req
 }
 
 func (a *Application) restartReceiveTransferLocked(
@@ -497,16 +524,12 @@ func (a *Application) restartReceiveTransferLocked(
 	if sessionID != "" {
 		tr.sessionID = sessionID
 	}
-	admission := engine.ReceiveCreateOrResume
-	if tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() {
-		admission = engine.ReceiveResumeExisting
-	}
 	candidate := a.findAttachableSessionLocked(tr.sessionID, tr.shareInstance, tr.connectivity)
 	if candidate != nil {
 		tr.sessionID = candidate.id
 	}
 	a.resetReceiveForRestartLocked(tr)
-	a.launchReceiveTransferLocked(tr, admission, candidate)
+	a.launchReceiveTransferLocked(tr, tr.resumeRequest(""), candidate)
 }
 
 func (a *Application) evictSupersededReceiveOpLocked(owner *receiveTransferRecord) {

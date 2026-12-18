@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -236,7 +235,7 @@ func TestWindowsSessionStaysAnchoredAcrossMovedResultDirAndJunctionReplacement(t
 	if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -254,7 +253,7 @@ func TestWindowsSessionStaysAnchoredAcrossMovedResultDirAndJunctionReplacement(t
 	}
 }
 
-func TestWindowsRemoveChildTreeExceedsMaxPath(t *testing.T) {
+func TestWindowsStagePublicationAndRemovalExceedMaxPath(t *testing.T) {
 	base := t.TempDir()
 	root, err := containerfs.OpenExistingContainer(base)
 	if err != nil {
@@ -292,15 +291,22 @@ func TestWindowsRemoveChildTreeExceedsMaxPath(t *testing.T) {
 	if kind, size, err := containerfs.LstatChild(cur, "final.txt"); err != nil || kind != containerfs.EntryRegularFile || size != 4 {
 		t.Fatalf("LstatChild past MAX_PATH = (%v, %d, %v)", kind, size, err)
 	}
-	for _, dir := range slices.Backward(opened) {
-		_ = dir.Close()
+	if err := containerfs.RemoveChild(cur, "final.txt", false); err != nil {
+		t.Fatal(err)
 	}
-	if err := removeChildTree(root, seg); err != nil {
-		t.Fatalf("removeChildTree past MAX_PATH: %v", err)
+	for i, dir := range slices.Backward(opened) {
+		_ = dir.Close()
+		parent := root
+		if i > 0 {
+			parent = opened[i-1]
+		}
+		if err := containerfs.RemoveChild(parent, seg, true); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
-func TestWindowsDiscardUnlinksScratchJunctionWithoutDeletingTarget(t *testing.T) {
+func TestWindowsDiscardPreservesScratchJunctionAndTarget(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	_, intent, _ := createPausedSingleFileOp(t, root, 0xc7)
@@ -319,9 +325,8 @@ func TestWindowsDiscardUnlinksScratchJunctionWithoutDeletingTarget(t *testing.T)
 	if err != nil || summary.State() != RecoveryOperationDiscarded {
 		t.Fatalf("DiscardOperation with scratch junction = (%+v, %v)", summary, err)
 	}
-	if _, err := os.Stat(opDir); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("operation scratch dir survived discard: %v", err)
-	}
+	requirePresent(t, filepath.Join(opDir, "linked-dir"))
+	requireDiscarded(t, filepath.Join(opDir, journalFileName))
 	if got, err := os.ReadFile(victimFile); err != nil || string(got) != "precious" {
 		t.Fatalf("junction target was modified by scratch cleanup: (%q, %v)", got, err)
 	}
@@ -460,7 +465,7 @@ func TestWindowsNestedReservedNamesReportRelativeAdjustmentsWithoutSidecar(t *te
 	if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 

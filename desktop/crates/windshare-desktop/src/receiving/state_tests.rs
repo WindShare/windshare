@@ -109,7 +109,11 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
                 published_files: 0,
                 published_bytes: 0,
                 completed_bytes: 0,
+                pending_resume_bytes: 0,
                 restart_reusable_bytes: 0,
+                unverified_bytes: 0,
+                checkpoint_progress: windshare_host::ReceiveCheckpointProgress::Unknown,
+                discard_prompt: None,
                 bytes_per_second: 0,
                 discovery_complete: true,
                 counters_exact: true,
@@ -125,6 +129,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
                 cleanup_scope: None,
                 item_failures: Vec::new(),
                 omitted_item_failures: 0,
+                conflict_pages: None,
                 name_adjustments_count: 0,
             }
         };
@@ -222,7 +227,11 @@ fn pending_resume_target_clears_when_uncontinuable_or_attention_or_terminal() {
         published_files: 12,
         published_bytes: 48_000,
         completed_bytes: 52_096,
+        pending_resume_bytes: 0,
         restart_reusable_bytes: 52_096,
+        unverified_bytes: 0,
+        checkpoint_progress: windshare_host::ReceiveCheckpointProgress::Present,
+        discard_prompt: None,
         bytes_per_second: 0,
         discovery_complete: false,
         counters_exact: false,
@@ -238,6 +247,7 @@ fn pending_resume_target_clears_when_uncontinuable_or_attention_or_terminal() {
         cleanup_scope: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
+        conflict_pages: None,
         name_adjustments_count: 0,
     };
     let target = PendingResumeTarget::from_transfer(&base, Language::English);

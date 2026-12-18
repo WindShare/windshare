@@ -189,7 +189,7 @@ func discardRetainedCandidate(t *testing.T, resume *RecoveryAuthority, operation
 		exactSummaries[0].OperationID() != operation || exactSummaries[0].State() != RecoveryOperationResumable {
 		t.Fatalf("exact pre-discard snapshot = (%+v, %v)", exact, err)
 	}
-	discarded, err := resume.Discard(context.Background(), operation)
+	discarded, err := resume.Discard(context.Background(), operation, receivecontract.DiscardAllowProgressLoss)
 	if err != nil || discarded.State() != RecoveryOperationDiscarded || discarded.OperationID() != operation {
 		t.Fatalf("exact discard = (%+v, %v)", discarded, err)
 	}

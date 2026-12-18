@@ -292,11 +292,8 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 		}
 
 		opDir := filepath.Join(root, ControlDirName, hex.EncodeToString(intent.OperationID().Bytes()))
-		extra := filepath.Join(opDir, "leftover.part")
-		if err := os.WriteFile(extra, []byte("scan-lock"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		lockHandle := openWithoutDeleteShare(t, extra)
+		// Only owned control files can cause a retryable retirement failure.
+		lockHandle := openWithoutDeleteShare(t, filepath.Join(opDir, journalFileName))
 		closed := false
 		closeLock := func() {
 			if !closed {
@@ -306,7 +303,7 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 		}
 		t.Cleanup(closeLock)
 
-		_, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+		_, finErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 		if finErr == nil {
 			t.Fatal("FinalizeTree(Success) succeeded while scratch file was locked")
 		}
@@ -329,6 +326,43 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 			t.Fatalf("published file after cleanup retry = (%q, %v)", got, err)
 		}
 	})
+}
+
+func TestWindowsCleanupRetryAfterPublicationStillReportsUnclaimedWriter(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d := interruptSmallWriter(t)
+	old := d.part
+	d.reopen(t, 4)
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, []byte("abcd")); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := tx.Commit(ctx); err != nil || r.Kind() != transfer.FilePublished {
+		t.Fatal(r.Kind(), err)
+	}
+	if _, err := d.session.FinalizeDirectory(ctx, d.file.ParentMaterialization().Admission()); err != nil {
+		t.Fatal(err)
+	}
+
+	// A real sharing violation must not be suppressed by the advisory review.
+	lock := openWithoutDeleteShare(t, filepath.Join(filepath.Dir(old), journalFileName))
+	_, err := d.session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
+	if closeErr := windows.CloseHandle(lock); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err == nil || d.session.op.Retirement() != OperationCleanupPending {
+		t.Fatalf("journal lock did not block retirement: %v", err)
+	}
+	assertRetirementBusyDiagnostic(t, err)
+	requireUnresolvedDiscard(t, d)
+	requireScratchContents(t, old, "abc")
+	checkCleanupReview(t, d.root, d.session.intent, 1, 4)
+	if err := os.Remove(old); err != nil {
+		t.Fatal(err)
+	}
+	discardScratchAndCheck(t, d, old)
+	requireScratchContents(t, d.final, "abcd")
 }
 
 func TestWindowsDiscardWhenJournalLockedPreservesIdentityForRetry(t *testing.T) {
@@ -502,7 +536,7 @@ func TestWindowsFinalizeTreeSuccessWhenOpDirLockedRemainsRetryable(t *testing.T)
 	}
 	t.Cleanup(closeLock)
 
-	_, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	_, finErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 	if finErr == nil {
 		t.Fatal("FinalizeTree(Success) succeeded while opDir was locked without delete share")
 	}
@@ -665,7 +699,7 @@ func TestWindowsExclusiveControlDirLockMarksCleanupPendingBeforeRelease(t *testi
 		}
 		t.Cleanup(closeLock)
 
-		_, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+		_, finErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 		if finErr == nil {
 			t.Fatal("FinalizeTree(Success) succeeded while .windshare-tmp was exclusively locked")
 		}

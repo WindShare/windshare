@@ -1,6 +1,8 @@
 package output
 
 import (
+	"errors"
+
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -22,6 +24,7 @@ type traceEvent struct {
 	failureStage             FailureStage
 	destinationBindingReason DestinationBindingReason
 	nativeClass              NativeErrorClass
+	rollbackClass            NativeErrorClass
 	bindingID                [32]byte
 	operationID              receivecontract.OperationID
 	intentDigest             transfer.ReceiveIntentDigest
@@ -52,6 +55,9 @@ func emitTrace(sink diagnostics.Sink, ev traceEvent) {
 		"failed":             diagnostics.Bool(ev.failed),
 		"failure_stage":      diagnostics.Text(ev.failureStage.String()),
 		"native_error_class": diagnostics.Text(ev.nativeClass.String()),
+	}
+	if ev.rollbackClass.Valid() {
+		fields["journal_rollback_error_class"] = diagnostics.Text(ev.rollbackClass.String())
 	}
 	if ev.destinationBindingReason.Valid() {
 		fields["destination_binding_reason"] = diagnostics.Text(ev.destinationBindingReason.String())
@@ -103,10 +109,10 @@ func emitTrace(sink diagnostics.Sink, ev traceEvent) {
 	sink.Emit(diagnostics.New("filesystem_output", fields).Correlate(correlation))
 }
 
-func (s *Session) recoveryTrace(fileID catalog.FileID) traceEvent {
+func (s *Session) fileTrace(fileID catalog.FileID, operation string) traceEvent {
 	return traceEvent{
 		component:    "file",
-		operation:    "recover_file",
+		operation:    operation,
 		operationID:  s.intent.OperationID(),
 		intentDigest: s.intent.Digest(),
 		sessionID:    s.sessionID,
@@ -115,21 +121,42 @@ func (s *Session) recoveryTrace(fileID catalog.FileID) traceEvent {
 }
 
 func (s *Session) revisionTrace(desc content.FileRevisionDescriptor, previous content.FileRevision, reason content.RevisionComparisonReason) traceEvent {
-	event := s.recoveryTrace(desc.FileID())
+	event := s.fileTrace(desc.FileID(), "recover_file")
 	event.previousRevision = previous
 	event.currentRevision = desc.FileRevision()
 	event.recoveryReason = reason
 	return event
 }
 
+func (s *Session) traceStageCleanupFailure(fileID catalog.FileID, reason string, err error) {
+	event := s.fileTrace(fileID, "cleanup_stage")
+	event.decision = reason
+	event.failed = true
+	event.failureStage = FailureClose
+	event.nativeClass, _ = ClassifyNativeError(err)
+	emitTrace(s.authority.diagnostics, event)
+}
+
+func journalRollbackClass(err error) NativeErrorClass {
+	failed, ok := errors.AsType[*failedJournalAppend](err)
+	if !ok {
+		return 0
+	}
+	if class, ok := ClassifyNativeError(failed.rollback); ok {
+		return class
+	}
+	return NativeErrorUnknown
+}
+
 func (s *Session) traceCheckpointDecision(fileID catalog.FileID, decision, checkpointDecision string, err error) {
-	event := s.recoveryTrace(fileID)
+	event := s.fileTrace(fileID, "recover_file")
 	event.decision = decision
 	event.checkpointDecision = checkpointDecision
 	if err != nil {
 		event.failed = true
 		event.failureStage = FailureCheckpoint
 		event.nativeClass, _ = ClassifyNativeError(err)
+		event.rollbackClass = journalRollbackClass(err)
 	}
 	emitTrace(s.authority.diagnostics, event)
 }

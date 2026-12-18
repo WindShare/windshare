@@ -44,9 +44,8 @@ func TestReopenTruncatesValidTrailingRecordMissingNewline(t *testing.T) {
 	if err := tx.WriteRange(ctx, partSize, chunk); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Checkpoint(ctx); err != nil {
-		t.Fatal(err)
-	}
+	// Pause writes the second checkpoint. Tear that checkpoint itself,
+	// without appending any later writer transitions.
 	if _, err := tx.Pause(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -206,11 +205,22 @@ func TestReadJournalStateRejectsUnterminatedSoleMetaHeader(t *testing.T) {
 
 type faultyJournalFile struct {
 	base         journalFile
+	readAtHook   func(base journalFile, b []byte, off int64) (int, error)
+	syncHook     func(base journalFile) error
 	writeAtHook  func(base journalFile, b []byte, off int64) (int, error)
 	truncateHook func(base journalFile, size int64) error
 	closeHook    func(base journalFile) error
 	writeCalls   int
 	truncateArgs []int64
+}
+
+func (f *faultyJournalFile) Stat() (fs.FileInfo, error) { return f.base.Stat() }
+
+func (f *faultyJournalFile) ReadAt(b []byte, off int64) (int, error) {
+	if f.readAtHook != nil {
+		return f.readAtHook(f.base, b, off)
+	}
+	return f.base.ReadAt(b, off)
 }
 
 func (f *faultyJournalFile) WriteAt(b []byte, off int64) (int, error) {
@@ -229,12 +239,38 @@ func (f *faultyJournalFile) Truncate(size int64) error {
 	return f.base.Truncate(size)
 }
 
-func (f *faultyJournalFile) Sync() error { return f.base.Sync() }
+func (f *faultyJournalFile) Sync() error {
+	if f.syncHook != nil {
+		return f.syncHook(f.base)
+	}
+	return f.base.Sync()
+}
+
 func (f *faultyJournalFile) Close() error {
 	if f.closeHook != nil {
 		return f.closeHook(f.base)
 	}
 	return f.base.Close()
+}
+
+func failJournalRollback(t *testing.T, j *taskJournal, complete bool) *faultyJournalFile {
+	t.Helper()
+	broken := &faultyJournalFile{
+		base: j.file,
+		writeAtHook: func(base journalFile, data []byte, off int64) (int, error) {
+			// A valid payload and checksum are still torn without the terminator.
+			if !complete {
+				data = data[:len(data)-1]
+			}
+			if _, err := base.WriteAt(data, off); err != nil {
+				t.Fatal(err)
+			}
+			return 0, errors.New("lost write acknowledgement")
+		},
+		truncateHook: func(journalFile, int64) error { return fs.ErrPermission },
+	}
+	j.file = broken
+	return broken
 }
 
 func TestJournalShortWriteRollbackAllowsRetryAndReopen(t *testing.T) {
@@ -483,7 +519,7 @@ func TestJournalShortWriteRollbackAllowsRetryAndReopen(t *testing.T) {
 	})
 }
 
-func TestOpenTaskJournalToleratesCompactionFailureWhenFileStaysOpen(t *testing.T) {
+func TestOpenTaskJournalCompactsAlongsideForeignCopy(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	const (
@@ -530,10 +566,8 @@ func TestOpenTaskJournalToleratesCompactionFailureWhenFileStaysOpen(t *testing.T
 		t.Fatal(err)
 	}
 
-	// Occupy state.log.compact with a directory so compactLocked fails before
-	// closing j.file; openTaskJournal must fall back to the valid open journal.
-	blockerDir := filepath.Join(opPath, "state.log.compact")
-	if err := os.Mkdir(blockerDir, privateDirMode); err != nil {
+	foreign := filepath.Join(opPath, "state.log.compact")
+	if err := os.WriteFile(foreign, []byte("keep"), privateFileMode); err != nil {
 		t.Fatal(err)
 	}
 
@@ -548,7 +582,7 @@ func TestOpenTaskJournalToleratesCompactionFailureWhenFileStaysOpen(t *testing.T
 	lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
 	if err != nil || lookup.Kind() != LookupReopened || lookup.Operation() == nil {
 		_ = reopen.Close()
-		t.Fatalf("SelectOperation with failed compaction = (kind=%v, err=%v), want LookupReopened", lookup.Kind(), err)
+		t.Fatalf("SelectOperation with occupied compaction path = (kind=%v, err=%v), want LookupReopened", lookup.Kind(), err)
 	}
 	reIntent, _ := lookup.Operation().ReceiveIntent()
 	reSession, err := reopen.OpenOperation(ctx, lookup.Operation())
@@ -584,12 +618,15 @@ func TestOpenTaskJournalToleratesCompactionFailureWhenFileStaysOpen(t *testing.T
 		t.Fatal(err)
 	}
 
-	if err := os.Remove(blockerDir); err != nil {
-		t.Fatal(err)
+	if data, err := os.ReadFile(foreign); err != nil || string(data) != "keep" {
+		t.Fatalf("foreign file = %q, %v", data, err)
+	}
+	if info, err := os.Stat(journalPath); err != nil || info.Size() >= int64(len(redundantLine)*journalCompactMinLines) {
+		t.Fatalf("journal was not compacted: %v, %v", info, err)
 	}
 	reopened := reopenReusableRangesForTest(t, root, sel, seed, fileName, totalSize)
 	if got := rangeTotalBytes(reopened); got != 2*partSize {
-		t.Fatalf("reusable bytes after fallback append = %d, want %d", got, 2*partSize)
+		t.Fatalf("reusable bytes after compaction = %d, want %d", got, 2*partSize)
 	}
 }
 
@@ -619,8 +656,14 @@ func TestJournalCompactionUnlinksTempFileOnCloseFailure(t *testing.T) {
 	}
 
 	opPath := filepath.Join(root, ControlDirName, hex.EncodeToString(intent.OperationID().Bytes()))
-	if _, err := os.Stat(filepath.Join(opPath, "state.log.compact")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("state.log.compact survived close failure: %v", err)
+	entries, err := os.ReadDir(opPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), journalFileName+".compact") {
+			t.Fatalf("%s survived close failure", entry.Name())
+		}
 	}
 	if err := op.journal.recordLifecycle(journalLifecycleAttn, AttentionOperation); !errors.Is(err, fs.ErrClosed) {
 		t.Fatalf("append after failed close = %v, want fs.ErrClosed", err)

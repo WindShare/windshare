@@ -25,7 +25,7 @@ func (authority *recoveryTestAuthority) List(context.Context) (Snapshot, error) 
 	return authority.snapshot, authority.listErr
 }
 
-func (authority *recoveryTestAuthority) Discard(_ context.Context, id receivecontract.OperationID) (DiscardReport, error) {
+func (authority *recoveryTestAuthority) Discard(_ context.Context, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (DiscardReport, error) {
 	authority.discardCalls++
 	authority.discardID = id
 	return authority.report, authority.discardErr
@@ -98,7 +98,7 @@ func TestDiscardRecheckClassifiesLeaseRaceDisappearanceAndCancellation(t *testin
 		kind FailureKind
 	}{
 		{"busy", output.ErrBusy, FailureBusy},
-		{"disappeared", fs.ErrNotExist, FailureChanged},
+		{"missing component", fs.ErrNotExist, FailureNeedsAttention},
 		{"changed-identity", output.ErrOperationChanged, FailureChanged},
 		{"cancelled", context.Canceled, FailureCancelled},
 		{"deadline", context.DeadlineExceeded, FailureCancelled},
@@ -216,6 +216,60 @@ func TestInspectAndDiscardRejectInvalidOrCancelledBoundaries(t *testing.T) {
 	}
 }
 
+func TestReviewTargetDoesNotAuthorizeReplacement(t *testing.T) {
+	item := BlockedItem{ArtifactPath: "tree/file", PathKnown: true, Reason: BlockedRevisionConflict, RestartID: "token"}
+	for _, target := range []receivecontract.ReviewTarget{
+		{Kind: receivecontract.ReviewDirectory, Path: "."},
+		{Kind: receivecontract.ReviewDestinationFile, Path: "tree/file"},
+		{Kind: receivecontract.ReviewTemporaryFile, Path: "../outside.part"},
+		{Kind: receivecontract.ReviewTemporaryFile, Path: "."},
+		{Kind: receivecontract.ReviewTemporaryFile, Path: "/outside.part"},
+		{Kind: receivecontract.ReviewTemporaryFile, Path: "C:/outside.part"},
+		{Kind: receivecontract.ReviewTemporaryFile, Path: "dir\\outside.part"},
+		{Kind: "unknown", Path: "tree/file"},
+	} {
+		item.ReviewTarget = target
+		if item.Valid() {
+			t.Fatalf("accepted checkpoint replacement for %+v", target)
+		}
+	}
+	item.ReviewTarget = receivecontract.ReviewTarget{Kind: receivecontract.ReviewTemporaryFile, Path: "op/file.part"}
+	if !item.Valid() {
+		t.Fatal("revision restart lost its checkpoint")
+	}
+	item.Reason = BlockedPublicationUnknown
+	if item.Valid() {
+		t.Fatal("publication ambiguity authorized a restart")
+	}
+}
+
+func TestDestinationCollisionCarriesOnlyInspectionAuthority(t *testing.T) {
+	public := receivecontract.ReviewTarget{Kind: receivecontract.ReviewDestinationFile, Path: "tree/repaired.bin"}
+	private := receivecontract.ReviewTarget{Kind: receivecontract.ReviewTemporaryFile, Path: "op/file.part"}
+	item := BlockedItem{ArtifactPath: "tree/file", PathKnown: true, Reason: BlockedDestinationCollision, ReviewTarget: public}
+	if !item.Valid() {
+		t.Fatal("destination review rejected")
+	}
+	item.RestartID = "token"
+	if item.Valid() {
+		t.Fatal("destination review authorized replacement")
+	}
+	item.RestartID = ""
+	item.ReviewTarget = private
+	if item.Valid() {
+		t.Fatal("destination collision pointed at a private file")
+	}
+	item.Reason = BlockedOwnedObjectUnknown
+	item.ConcurrentDestination = public
+	if !item.Valid() {
+		t.Fatal("simultaneous independent conflicts rejected")
+	}
+	item.ConcurrentDestination = private
+	if item.Valid() {
+		t.Fatal("private target accepted for the public conflict")
+	}
+}
+
 func TestSnapshotAndReportCopiesProtectBlockedEvidence(t *testing.T) {
 	operation := testResumeOperation("1", OperationIncomplete)
 	operation.BlockedItems = []BlockedItem{{ArtifactPath: "tree/file", PathKnown: true, Reason: BlockedRevisionConflict}}
@@ -237,6 +291,31 @@ func TestSnapshotAndReportCopiesProtectBlockedEvidence(t *testing.T) {
 	authority.report.BlockedItems[0].ArtifactPath = "changed"
 	if result.Report.BlockedItems[0].ArtifactPath != "tree/file" {
 		t.Fatal("report retained mutable provider evidence")
+	}
+}
+
+func TestFinalizedDeliveryCannotAdvertiseResumeProgress(t *testing.T) {
+	op := testResumeOperation("5", OperationCleanupPending)
+	op.Attention = AttentionUnclaimed
+	op.Retained = &RetainedMetadata{
+		PublishedFiles: 1, PublishedBytes: 12, Delivery: &FinalizedDelivery{CountersExact: true},
+	}
+	snapshot, err := NewSnapshot([]Operation{op}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.Retained.Delivery.SourceOmittedEntries = 1
+	if snapshot.Operations[0].Retained.Delivery.SourceOmittedEntries != 0 {
+		t.Fatal("delivery changed after inventory publication")
+	}
+	op.Retained.StagedBytes = 1
+	if op.Valid() {
+		t.Fatal("finalized delivery claimed a reusable checkpoint")
+	}
+	op.Retained.StagedBytes = 0
+	op.State, op.Attention = OperationResumable, AttentionNone
+	if op.Valid() {
+		t.Fatal("finalized delivery was resumable")
 	}
 }
 

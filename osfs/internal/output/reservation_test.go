@@ -87,7 +87,7 @@ func TestResultRootAvoidsActiveSingleFileReservation(t *testing.T) {
 	if err != nil || settlement.Kind() != transfer.FilePublished {
 		t.Fatalf("single-file commit = (%v, %v), want FilePublished", settlement.Kind(), err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(filepath.Join(root, "photos"))
@@ -426,7 +426,7 @@ func finishPausedNamedSingleFileOp(
 	if err != nil || settlement.Kind() != transfer.FilePublished {
 		t.Fatalf("commit = (%v, %v), want FilePublished", settlement.Kind(), err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(filepath.Join(root, name))

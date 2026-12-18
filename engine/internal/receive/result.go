@@ -120,9 +120,9 @@ type SettlementInput struct {
 	// OutputCleanupError records local destination/checkpoint teardown failures
 	// that leave on-disk state requiring inspection.
 	// RuntimeCleanupError records non-output teardown failures (plaintext
-	// settlement, local socket close, or post-retirement handle close after the
-	// scratch directory was removed) that attach orthogonally to CleanupError
-	// and Engine.Close without forcing OutcomeFailed or tainting on-disk state.
+	// settlement, local socket close, or post-retirement handle close) that
+	// surface through CleanupError and Engine.Close without forcing
+	// OutcomeFailed or tainting on-disk state.
 	OutputCleanupError  error
 	RuntimeCleanupError error
 	Elapsed             time.Duration
@@ -328,7 +328,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	combinedCleanup := cleanup.combined()
 	hasOutputCleanup := cleanup.output != nil
 	cleanSuccess := completed && !hasOutputCleanup
-	// OperationRetired or OperationCleanupPending at Settle time can only come
+	// A retirement decision at Settle time can only come
 	// from FinalizeTree(Success), which requires complete durable publication.
 	contractViolation := (input.Retirement != output.OperationRetained && !completed) ||
 		(r.Outcome == transfer.DirectTreeOutcomeSuccess && !completed)
@@ -352,7 +352,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		},
 	}
 	if outcome == task.OutcomeSuccess {
-		result.Value.Recovery = RecoveryOutcome{Reason: RecoveryTransferCompleted}
+		result.Value.Recovery = postCompletionRetirementRecovery(r, input.Retirement, false)
 		return result, nil
 	}
 	// The typed reason keeps application precedence while the error tree retains
@@ -434,11 +434,9 @@ func settledRecoveryOutcome(
 	if contractViolation {
 		rec := RecoveryOutcome{
 			Reason:      RecoveryContractFailure,
+			Retention:   cleanupRetention(input.Retirement),
 			ShareStop:   stop,
 			SourceDrift: settledSourceDrift(r),
-		}
-		if input.Retirement == output.OperationCleanupPending {
-			rec.Retention = RetentionCleanupPending
 		}
 		if input.OutputCleanupError != nil {
 			rec = rec.WithInspectionRequired()
@@ -447,6 +445,7 @@ func settledRecoveryOutcome(
 	}
 	rec := RecoveryOutcome{
 		Reason:      recoveryReason(class, failure, r),
+		Retention:   cleanupRetention(input.Retirement),
 		ShareStop:   stop,
 		SourceDrift: settledSourceDrift(r),
 	}
@@ -466,10 +465,9 @@ func settlePostCompletionRetirement(input SettlementInput) task.Completion[Resul
 			runtime: input.RuntimeCleanupError,
 		}
 	} else {
-		// OperationRetired proves every file is published and the scratch
-		// directory is already gone from disk; treat the trailing handle-close
-		// error as non-output teardown unless an explicit OutputCleanupError
-		// arrived alongside it.
+		// OperationRetired proves every file is published and no task cleanup
+		// remains. A trailing close failure belongs to runtime teardown unless
+		// an explicit OutputCleanupError arrived alongside it.
 		cleanup = cleanupErrors{
 			output:  input.OutputCleanupError,
 			runtime: joinOptionalError(retirementErr, input.RuntimeCleanupError),

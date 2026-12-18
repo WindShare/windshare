@@ -35,6 +35,13 @@ func TestFilesystemResumeInventoryBindsExplicitRootWithoutCreatingGlobalState(t 
 	if err != nil || len(snapshot.Operations) != 0 || snapshot.RegistryUnknown {
 		t.Fatalf("empty native inventory=(%+v, %v)", snapshot, err)
 	}
+	reader := Recovery(RecoveryConfig{RootPath: root})
+	if op, err := reader.Lookup(t.Context(), receivecontract.OperationID{1}); op != nil || err != nil {
+		t.Fatalf("absent lookup: %+v, %v", op, err)
+	}
+	if _, err := reader.Lookup(t.Context(), receivecontract.OperationID{}); !errors.Is(err, recovery.ErrContract) {
+		t.Fatalf("zero ID: %v", err)
+	}
 	entries, err := os.ReadDir(root)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("read-only inventory created State: entries=%v err=%v", entries, err)
@@ -219,7 +226,7 @@ func TestFilesystemRecoveryStaleSelectionCannotDiscardReplacementOperation(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report, err := Recovery(RecoveryConfig{RootPath: root}).Discard(ctx, intent.OperationID()); err != nil || report.Status != recovery.Discarded {
+	if report, err := Recovery(RecoveryConfig{RootPath: root}).Discard(ctx, intent.OperationID(), receivecontract.DiscardAllowProgressLoss); err != nil || report.Status != recovery.Discarded {
 		t.Fatalf("concurrent discard=(%+v, %v)", report, err)
 	}
 	replacement, replacementIntent := createNativeResumeOperation(t, ctx, root, 20)
@@ -277,6 +284,10 @@ func TestFilesystemRecoveryDiscardRejectsReplacedOperationIdentityAndPreservesDa
 		t.Fatal(err)
 	}
 
+	reader := Recovery(RecoveryConfig{RootPath: root})
+	if op, err := reader.Lookup(ctx, originalIntent.OperationID()); op != nil || !errors.Is(err, output.ErrOperationChanged) {
+		t.Fatalf("replaced identity lookup returned %+v, %v", op, err)
+	}
 	result := inventory.Discard(ctx, originalIntent.OperationID())
 	if result.Successful() || result.Failure == nil ||
 		result.Failure.Kind != recovery.FailureChanged ||
@@ -333,6 +344,10 @@ func TestFilesystemResumeInventoryListsSiblingWhenRunningOperationHasRevisionCon
 		t.Fatalf("sibling op = (%+v, found=%t), want idle incomplete", siblingOp, ok)
 	}
 
+	reader := Recovery(RecoveryConfig{RootPath: root})
+	if op, err := reader.Lookup(ctx, runningOp.ID); err != nil || op == nil || !op.Running || len(op.BlockedItems) != 0 {
+		t.Fatalf("busy lookup: %+v, %v", op, err)
+	}
 	if busyResult := inventory.Discard(ctx, runningOp.ID); busyResult.Failure == nil || busyResult.Failure.Kind != recovery.FailureBusy {
 		t.Fatalf("discard running conflicted op = %+v, want FailureBusy", busyResult)
 	}
@@ -357,7 +372,27 @@ func TestFilesystemResumeInventoryListsSiblingWhenRunningOperationHasRevisionCon
 		t.Fatalf("idle snapshot = (%+v, %v), want 1 operation", afterSnapshot, err)
 	}
 	idleOp := afterSnapshot.Operations[0]
+	if len(idleOp.BlockedItems) != 1 {
+		t.Fatalf("expected one blocked item: %+v", idleOp)
+	}
+	if op, err := reader.Lookup(ctx, siblingOp.ID); op != nil || err != nil {
+		t.Fatalf("retired sibling: %+v, %v", op, err)
+	}
+	exact, err := reader.Lookup(ctx, idleOp.ID)
+	if err != nil || exact == nil || exact.ID != idleOp.ID || exact.Running || len(exact.BlockedItems) != 1 || exact.BlockedItems[0] != idleOp.BlockedItems[0] {
+		t.Fatalf("lookup disagrees with inventory: %+v, %v", exact, err)
+	}
+	blocked := idleOp.BlockedItems[0]
+	stage := filepath.Join(root, filepath.FromSlash(blocked.ReviewTarget.Path))
+	if blocked.ReviewTarget.Kind != receivecontract.ReviewTemporaryFile || filepath.Dir(stage) != filepath.Join(root, nativeResumeControlDirectoryName, hex.EncodeToString(idleOp.ID.Bytes())) || !ValidRestartID(blocked.RestartID) {
+		t.Fatalf("invalid checkpoint reference: %+v", blocked)
+	}
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatal(err)
+	}
 	wantBlocked := recovery.BlockedItem{
+		ReviewTarget: blocked.ReviewTarget,
+		RestartID:    blocked.RestartID,
 		ArtifactPath: conflictPath,
 		PathKnown:    true,
 		Reason:       recovery.BlockedRevisionConflict,
@@ -491,12 +526,12 @@ func nativeRecoveryScope(t *testing.T) receivecontract.RecoveryScope {
 	return receivecontract.NewRecoveryScope(capability)
 }
 
-func openRunningConflictedNativeOperation(
+func openNativeResultTree(
 	t *testing.T,
 	ctx context.Context,
 	root string,
 	seed byte,
-) (output.Authority, transfer.DirectTreeSession, transfer.ReceiveIntent, string) {
+) (output.Authority, transfer.DirectTreeSession, transfer.ReceiveIntent, transfer.DirectoryMaterializationRequest, transfer.DirectoryAdmission) {
 	t.Helper()
 	authority, err := FilesystemOutput{RootPath: root, CreateRoot: true}.NewOutputAuthority(output.Config{RecoveryScope: nativeRecoveryScope(t)})
 	if err != nil {
@@ -563,12 +598,68 @@ func openRunningConflictedNativeOperation(
 		t.Fatal(err)
 	}
 
+	return authority, session, operation.Intent, rootReq, rootAdm
+}
+
+func TestRecoveryDistinguishesDeliveredEmptyTreeFromSourceOmissions(t *testing.T) {
+	for _, omitted := range []uint64{0, 2} {
+		ctx, root := t.Context(), newResumeCertifiedOutputTestRoot(t)
+		authority, session, intent, _, admission := openNativeResultTree(t, ctx, root, 17)
+		t.Cleanup(func() { _ = authority.Close() })
+		opDir := filepath.Join(root, nativeResumeControlDirectoryName, hex.EncodeToString(intent.OperationID().Bytes()))
+		// An interrupted writer can leave an attempt without a receipt.
+		stage := filepath.Join(opDir, "attempt-0123456789abcdef0123456789abcdef.part")
+		if err := os.WriteFile(stage, []byte("unverified"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.FinalizeDirectory(ctx, admission); err != nil {
+			t.Fatal(err)
+		}
+		final := transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess, SourceOmittedEntries: omitted}
+		if _, err := session.FinalizeTree(ctx, final); err != nil {
+			t.Fatal(err)
+		}
+		if err := authority.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reader := Recovery(RecoveryConfig{RootPath: root})
+		snapshot, err := reader.List(ctx)
+		if err != nil || len(snapshot.Operations) != 1 {
+			t.Fatalf("empty tree recovery = %+v, %v", snapshot, err)
+		}
+		op := snapshot.Operations[0]
+		m := op.Retained
+		if op.State != recovery.OperationCleanupPending || op.Attention != recovery.AttentionUnclaimed ||
+			m == nil || m.Delivery == nil || m.Delivery.SourceOmittedEntries != omitted || !m.Delivery.CountersExact ||
+			m.Selection != nil || m.PublishedFiles != 0 || m.PhysicalName == "" {
+			t.Fatalf("omitted=%d, recovery = %+v", omitted, m)
+		}
+		if err := os.Rename(stage, filepath.Join(root, "saved")); err != nil {
+			t.Fatal(err)
+		}
+		if report, err := reader.Discard(ctx, op.ID, receivecontract.DiscardAllowProgressLoss); err != nil || report.Status != recovery.Discarded {
+			t.Fatalf("cleanup = %+v, %v", report, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, m.PhysicalName)); err != nil {
+			t.Fatalf("lost delivered empty directory: %v", err)
+		}
+	}
+}
+
+func openRunningConflictedNativeOperation(
+	t *testing.T,
+	ctx context.Context,
+	root string,
+	seed byte,
+) (output.Authority, transfer.DirectTreeSession, transfer.ReceiveIntent, string) {
+	t.Helper()
+	authority, session, intent, rootReq, rootAdm := openNativeResultTree(t, ctx, root, seed)
 	var fileID catalog.FileID
 	fileID[0] = seed + 3
 	var rev1, rev2 content.FileRevision
 	rev1[0] = seed + 4
 	rev2[0] = seed + 5
-	initialFile := buildNativeMaterializationFile(t, operation.Intent, session.SessionID(), rootReq, rootAdm, fileID, rev1, "drift.bin", 8)
+	initialFile := buildNativeMaterializationFile(t, intent, session.SessionID(), rootReq, rootAdm, fileID, rev1, "drift.bin", 8)
 	start, err := session.BeginFile(ctx, initialFile)
 	if err != nil {
 		_ = authority.Close()
@@ -588,7 +679,7 @@ func openRunningConflictedNativeOperation(
 		t.Fatalf("Pause() = (%v, %v)", paused.Kind(), err)
 	}
 
-	changedFile := buildNativeMaterializationFile(t, operation.Intent, session.SessionID(), rootReq, rootAdm, fileID, rev2, "drift.bin", 12)
+	changedFile := buildNativeMaterializationFile(t, intent, session.SessionID(), rootReq, rootAdm, fileID, rev2, "drift.bin", 12)
 	blockedStart, err := session.BeginFile(ctx, changedFile)
 	if err != nil {
 		_ = authority.Close()
@@ -599,7 +690,7 @@ func openRunningConflictedNativeOperation(
 		_ = authority.Close()
 		t.Fatalf("changed revision start = (immediate=%t, kind=%v), want FileItemBlocked", immediate, settled.Kind())
 	}
-	return authority, session, operation.Intent, changedFile.MaterializationRelativePath().String()
+	return authority, session, intent, changedFile.MaterializationRelativePath().String()
 }
 
 func buildNativeMaterializationFile(
@@ -648,6 +739,54 @@ func buildNativeMaterializationFile(
 	return file
 }
 
+func TestFilesystemCollisionProjectsDestinationWithCompleteStage(t *testing.T) {
+	ctx := t.Context()
+	root := newResumeCertifiedOutputTestRoot(t)
+	// The logical output key must survive automatic renaming of its root.
+	if err := os.WriteFile(filepath.Join(root, receivecontract.DefaultResultRootName), []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	authority, session, intent, req, dir := openNativeResultTree(t, ctx, root, 39)
+	t.Cleanup(func() { _ = authority.Close() })
+	const leaf = "collide.bin"
+	file := buildNativeMaterializationFile(t, intent, session.SessionID(), req, dir, catalog.FileID{42}, content.FileRevision{43}, leaf, 2)
+	start, err := session.BeginFile(ctx, file)
+	tx, _, ok := start.Transaction()
+	if err != nil || !ok {
+		t.Fatalf("begin: %v, %v", ok, err)
+	}
+	if err := tx.WriteRange(ctx, 0, []byte("ab")); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := intent.MaterializationPlan().DestinationReservation()
+	physical := res.PhysicalName() + "/" + leaf
+	if physical == file.ArtifactPath().String() {
+		t.Fatal("expected a collision-safe public name")
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(physical)), []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FileCollision {
+		t.Fatalf("commit: %v, %v", settled.Kind(), err)
+	}
+	if _, err := session.PauseTree(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.Close(); err != nil {
+		t.Fatal(err)
+	}
+	op, err := Recovery(RecoveryConfig{RootPath: root}).Lookup(ctx, intent.OperationID())
+	want := recovery.BlockedItem{
+		ArtifactPath: file.ArtifactPath().String(), PathKnown: true, Reason: recovery.BlockedDestinationCollision,
+		ReviewTarget: receivecontract.ReviewTarget{Kind: receivecontract.ReviewDestinationFile, Path: physical},
+	}
+	if err != nil || op == nil || op.State != recovery.OperationResumable || op.Retained == nil ||
+		op.Retained.StagedBytes != 2 || op.Retained.UnverifiedBytes != 0 ||
+		len(op.BlockedItems) != 1 || op.BlockedItems[0] != want {
+		t.Fatalf("collision and progress: %+v, %v", op, err)
+	}
+}
+
 func TestFilesystemResumeInventoryProjectsSafeRetainedMetadataAndProgress(t *testing.T) {
 	ctx := context.Background()
 	root := newResumeCertifiedOutputTestRoot(t)
@@ -677,8 +816,14 @@ func TestFilesystemResumeInventoryProjectsSafeRetainedMetadataAndProgress(t *tes
 		op.Retained.PhysicalName != res.PhysicalName() ||
 		op.Retained.EntryKind != recovery.OperationKindDirectory ||
 		op.Retained.Selection == nil || !op.Retained.Selection.HasSelection() ||
-		op.Retained.PartialFiles != 1 || op.Retained.StagedBytes != 4 || op.Retained.PartialTotalBytes != 8 {
+		op.Retained.PartialFiles != 1 || op.Retained.PartialTotalBytes != 8 ||
+		op.Retained.StagedBytes != 0 || op.Retained.UnverifiedBytes != 4 {
 		t.Fatalf("unexpected retained metadata: %+v", op.Retained)
+	}
+	disk := Recovery(RecoveryConfig{RootPath: root})
+	report, err := disk.Discard(ctx, op.ID, receivecontract.DiscardIfNoProgress)
+	if err != nil || !report.Valid() || report.Status != recovery.DiscardProgressAtRisk || report.ID != op.ID {
+		t.Fatalf("protected checkpoint: %+v, %v", report, err)
 	}
 }
 
@@ -744,7 +889,7 @@ func TestFilesystemRecoveryConfigEmitsPruneDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := Recovery(RecoveryConfig{RootPath: root, Diagnostics: stream.Sink()}).Discard(ctx, intent.OperationID())
+	report, err := Recovery(RecoveryConfig{RootPath: root, Diagnostics: stream.Sink()}).Discard(ctx, intent.OperationID(), receivecontract.DiscardAllowProgressLoss)
 	if err != nil || report.Status != recovery.Discarded {
 		t.Fatalf("Recovery.Discard = (%+v, %v), want discarded", report, err)
 	}

@@ -37,9 +37,13 @@ func TestCleanupPendingLifecycleListedWithoutRegistryUnknownAndBlocksReopen(t *t
 		_ = rootDir.Close()
 		t.Fatal(err)
 	}
-	markOperationCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()), retireDiscardOutput)
+	if err := persistCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()), retirementIntent{mode: retireDiscardOutput}, AttentionCleanup); err != nil {
+		t.Fatal(err)
+	}
 	// Repeated marking must be idempotent without churning state generations.
-	markOperationCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()), retireDiscardOutput)
+	if err := persistCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()), retirementIntent{mode: retireDiscardOutput}, AttentionCleanup); err != nil {
+		t.Fatal(err)
+	}
 	if err := errors.Join(ctrlDir.Close(), rootDir.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -118,18 +122,11 @@ func TestRemoveOperationDirectoryDefersJournalOnUnixChildFailure(t *testing.T) {
 	opID := intent.OperationID()
 	opDir := filepath.Join(root, ControlDirName, hex.EncodeToString(opID.Bytes()))
 
-	// Block child deletion with a read-only nested directory so state.log must survive.
-	lockedDir := filepath.Join(opDir, "locked-sub")
-	if err := os.Mkdir(lockedDir, 0o700); err != nil {
+	// The task owns flat files only. Deny unlink in their parent.
+	if err := os.Chmod(opDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(lockedDir, "stuck.part"), []byte("data"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(lockedDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+	t.Cleanup(func() { _ = os.Chmod(opDir, 0o700) })
 
 	summary, err := DiscardOperation(ctx, root, opID)
 	if err == nil || summary.State() != RecoveryOperationCleanupPending || summary.NeedsAttentionReason() != AttentionCleanup {
@@ -145,7 +142,7 @@ func TestRemoveOperationDirectoryDefersJournalOnUnixChildFailure(t *testing.T) {
 		t.Fatalf("ListOperations after failed cleanup = (%+v, %v)", inv, err)
 	}
 
-	if err := os.Chmod(lockedDir, 0o700); err != nil {
+	if err := os.Chmod(opDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	summary, err = DiscardOperation(ctx, root, opID)
@@ -252,23 +249,91 @@ func TestEmptyOperationDirListedAsCleanupPendingAndStaysRetryable(t *testing.T) 
 	}
 }
 
-func TestNonEmptyOperationDirWithoutJournalRemainsUnknown(t *testing.T) {
-	ctx := context.Background()
-	root := t.TempDir()
+func TestMissingJournalPreservesStagingAndAllowsCleanupAfterReview(t *testing.T) {
+	ctx, root := t.Context(), t.TempDir()
 	_, intent, _ := createPausedSingleFileOp(t, root, 0x9f)
-	opDir := filepath.Join(root, ControlDirName, hex.EncodeToString(intent.OperationID().Bytes()))
-	if err := os.Remove(filepath.Join(opDir, journalFileName)); err != nil {
+	id := intent.OperationID()
+	dir := filepath.Join(root, ControlDirName, hex.EncodeToString(id.Bytes()))
+	parts := partFilesInOpDirForTest(t, dir)
+	if len(parts) != 1 {
+		t.Fatal(parts)
+	}
+	part := filepath.Join(dir, parts[0])
+	if err := os.Remove(filepath.Join(dir, journalFileName)); err != nil {
 		t.Fatal(err)
 	}
 
-	inv, err := ListOperations(ctx, root)
-	if err != nil {
-		t.Fatalf("ListOperations = %v", err)
+	checkInventory := func(reason AttentionReason) {
+		t.Helper()
+		inv, err := ListOperations(ctx, root)
+		if err != nil || inv.UnknownEntries() || len(inv.Summaries()) != 1 {
+			t.Fatalf("missing journal inventory = %+v, %v", inv, err)
+		}
+		s := inv.Summaries()[0]
+		if s.OperationID() != id || s.State() != RecoveryOperationCleanupPending || s.NeedsAttentionReason() != reason ||
+			!s.ReceiveIntentDigest().IsZero() || s.StagedBytes() != 0 {
+			t.Fatalf("expected cleanup only, reason %q, got %+v", reason, s)
+		}
 	}
-	if inv.Status() != RecoveryListNeedsAttention || !inv.UnknownEntries() || len(inv.Summaries()) != 0 {
-		t.Fatalf("inventory for non-empty dir missing state.log = (status=%v unknown=%t count=%d), want unknown",
-			inv.Status(), inv.UnknownEntries(), len(inv.Summaries()))
+	checkInventory(AttentionUnclaimed)
+	summary, err := DiscardOperation(ctx, root, id)
+	if !errors.Is(err, errUnclaimedStage) || summary.State() != RecoveryOperationCleanupPending ||
+		summary.NeedsAttentionReason() != AttentionUnclaimed {
+		t.Fatalf("unverified stage discard = %+v, %v", summary, err)
 	}
+	checkInventory(AttentionUnclaimed)
+	requireScratchContents(t, part, retirementFirstHalf)
+	moved := filepath.Join(root, "saved")
+	if err := os.Rename(part, moved); err != nil {
+		t.Fatal(err)
+	}
+	checkInventory(AttentionCleanup)
+	if summary, err := DiscardOperation(ctx, root, id); err != nil || summary.State() != RecoveryOperationDiscarded {
+		t.Fatalf("retry with just the verified lock = %+v, %v", summary, err)
+	}
+	requireDiscarded(t, dir)
+	requireScratchContents(t, moved, retirementFirstHalf)
+	if summary, err := DiscardOperation(ctx, root, id); err != nil || summary.State() != RecoveryOperationAlreadyAbsent ||
+		summary.OperationID() != id {
+		t.Fatalf("retry after removal = %+v, %v", summary, err)
+	}
+}
+
+func TestMissingJournalWithUnsafeLockKeepsReviewVisible(t *testing.T) {
+	root := t.TempDir()
+	id := receivecontract.OperationID{0x44}
+	dir := filepath.Join(root, ControlDirName, hex.EncodeToString(id.Bytes()))
+	mkdirAll(t, filepath.Join(dir, taskLockFileName))
+	part := filepath.Join(dir, "unverified.part")
+	if err := os.WriteFile(part, []byte("keep"), privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := DiscardOperation(t.Context(), root, id); s.Valid() || err == nil {
+		t.Fatalf("discard without lease = %+v, %v", s, err)
+	}
+	inv, err := ListOperations(t.Context(), root)
+	if err != nil || inv.UnknownEntries() || len(inv.Summaries()) != 1 || inv.Summaries()[0].OperationID() != id ||
+		inv.Summaries()[0].NeedsAttentionReason() != AttentionUnclaimed {
+		t.Fatalf("lost review after lock failure = %+v, %v", inv, err)
+	}
+	requireScratchContents(t, part, "keep")
+}
+
+func TestMissingJournalNeverAuthorizesRemovalOfReplacedLock(t *testing.T) {
+	root := t.TempDir()
+	id := receivecontract.OperationID{0x42}
+	dir := filepath.Join(root, ControlDirName, hex.EncodeToString(id.Bytes()))
+	mkdirAll(t, dir)
+	lock := filepath.Join(dir, taskLockFileName)
+	replacement := receivecontract.OperationID{0x43}
+	if err := os.WriteFile(lock, replacement.Bytes(), privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	s, err := DiscardOperation(t.Context(), root, id)
+	if err == nil || s.NeedsAttentionReason() != AttentionUnclaimed {
+		t.Fatalf("unverified lock discard = %+v, %v", s, err)
+	}
+	requireScratchContents(t, lock, string(replacement.Bytes()))
 }
 
 func TestSettleCreateRecheckLookupLockedTranslatesClaimAndReopenOutcomes(t *testing.T) {
@@ -457,7 +522,9 @@ func TestCreateOperationRecheckSurfacesAttentionErrorForCleanupPending(t *testin
 		_ = rootDir.Close()
 		t.Fatal(err)
 	}
-	markOperationCleanupPending(ctrlDir, hex.EncodeToString(intent.OperationID().Bytes()), retireDiscardOutput)
+	if err := persistCleanupPending(ctrlDir, hex.EncodeToString(intent.OperationID().Bytes()), retirementIntent{mode: retireDiscardOutput}, AttentionCleanup); err != nil {
+		t.Fatal(err)
+	}
 	if err := errors.Join(ctrlDir.Close(), rootDir.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -765,7 +832,7 @@ func TestRetireControlDirEarlyFailuresRecordCleanupPendingBeforeRelease(t *testi
 					if _, err := tx.Commit(ctx); err != nil {
 						t.Fatal(err)
 					}
-					if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+					if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 						t.Fatalf("FinalizeTree(Success) = %v", err)
 					}
 				}

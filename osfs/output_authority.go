@@ -10,10 +10,11 @@ import (
 )
 
 type OutputConfig struct {
-	RecoveryScope receivecontract.RecoveryScope
-	RootPath      string
-	CreateRoot    bool
-	Diagnostics   diagnostics.Sink
+	RecoveryScope     receivecontract.RecoveryScope
+	RootPath          string
+	CreateRoot        bool
+	RestartCheckpoint string
+	Diagnostics       diagnostics.Sink
 }
 
 type NameAdjustment = output.NameAdjustment
@@ -27,10 +28,11 @@ type OutputAuthority struct {
 
 func NewOutputAuthority(cfg OutputConfig) (*OutputAuthority, error) {
 	runtimeAuthority, err := output.New(output.Config{
-		RecoveryScope: cfg.RecoveryScope,
-		RootPath:      cfg.RootPath,
-		CreateRoot:    cfg.CreateRoot,
-		Diagnostics:   cfg.Diagnostics,
+		RecoveryScope:     cfg.RecoveryScope,
+		RootPath:          cfg.RootPath,
+		CreateRoot:        cfg.CreateRoot,
+		RestartCheckpoint: cfg.RestartCheckpoint,
+		Diagnostics:       cfg.Diagnostics,
 	})
 	if err != nil {
 		return nil, err

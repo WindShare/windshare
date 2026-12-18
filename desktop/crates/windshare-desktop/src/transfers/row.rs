@@ -123,7 +123,7 @@ impl Desktop {
                         )
                     })
                     .when(expanded, |col| {
-                        col.child(Self::transfer_details_panel(theme, transfer, locale))
+                        col.child(self.transfer_details_panel(theme, transfer, locale, cx))
                     }),
             )
     }
@@ -180,12 +180,22 @@ impl Desktop {
             })));
         }
 
+        if let Some(directory) = transfer.cleanup_review_directory() {
+            actions = actions.child(
+                Button::new(("rx-review", index), locale.text(Text::OpenTemporaryFolder))
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.reveal_received_path(&directory.to_string_lossy(), cx);
+                    })),
+            );
+        }
+
         actions = Self::append_pause_action(actions, index, transfer, cx);
         actions = Self::append_recovery_actions(actions, index, transfer, cx);
 
         if transfer.can_discard {
             let discard_id = op_id.clone();
-            let confirm = transfer.has_reusable_progress();
             let button = if should_promote_retry_cleanup(transfer) {
                 Button::new(("rx-discard", index), locale.text(Text::RetryCleanup))
                     .icon(Icon::Refresh)
@@ -200,7 +210,7 @@ impl Desktop {
                     .tooltip(locale.text(tip))
             };
             actions = actions.child(button.on_press(cx.listener(move |this, (), window, cx| {
-                this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
+                this.confirm_discard_native_receive(&discard_id, window, cx);
             })));
         }
         if transfer.can_dismiss {
@@ -224,18 +234,25 @@ impl Desktop {
                 (Icon::ChevronDown, Text::Details)
             };
             actions = actions.child(
-                Button::new(("rx-details", index), "")
-                    .icon(icon_kind)
-                    .style(ButtonStyle::Ghost)
-                    .compact()
-                    .tooltip(locale.text(tip))
-                    .on_press(cx.listener(move |this, (), _, cx| {
-                        if let crate::live::Runtime::Native(session) = &this.runtime {
-                            this.expanded_transfer
-                                .toggle(&toggle_id, &session.model(cx).receives);
-                            cx.notify();
-                        }
-                    })),
+                Button::new(
+                    ("rx-details", index),
+                    if !expanded && transfer.has_file_recovery() {
+                        locale.text(Text::ReviewFiles)
+                    } else {
+                        ""
+                    },
+                )
+                .icon(icon_kind)
+                .style(ButtonStyle::Ghost)
+                .compact()
+                .tooltip(locale.text(tip))
+                .on_press(cx.listener(move |this, (), _, cx| {
+                    if let crate::live::Runtime::Native(session) = &this.runtime {
+                        this.expanded_transfer
+                            .toggle(&toggle_id, &session.model(cx).receives);
+                        cx.notify();
+                    }
+                })),
             );
         }
         actions
@@ -295,7 +312,7 @@ impl Desktop {
                         })),
                 );
             }
-            ReceiveRecoveryIntent::Retry => {
+            ReceiveRecoveryIntent::Retry | ReceiveRecoveryIntent::ReviewFiles => {
                 actions = actions.child(
                     Button::new(("rx-resume", index), locale.text(Text::Retry))
                         .icon(Icon::Play)
@@ -330,34 +347,12 @@ impl Desktop {
                             })),
                     )
                     .child(
-                        Button::new(("rx-redownload", index), locale.text(Text::Redownload))
+                        Button::new(("rx-redownload", index), locale.text(Text::RestartTask))
                             .icon(Icon::Refresh)
                             .style(ButtonStyle::Ghost)
                             .compact()
                             .on_press(cx.listener(move |this, (), window, cx| {
                                 this.confirm_redownload_native_receive(&redl_id, window, cx);
-                            })),
-                    );
-            }
-            ReceiveRecoveryIntent::RedownloadOrRetry => {
-                let retry_id = op_id.clone();
-                actions = actions
-                    .child(
-                        Button::new(("rx-redownload", index), locale.text(Text::Redownload))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Secondary)
-                            .compact()
-                            .on_press(cx.listener(move |this, (), window, cx| {
-                                this.confirm_redownload_native_receive(&op_id, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(("rx-resume", index), locale.text(Text::Retry))
-                            .icon(Icon::Play)
-                            .style(ButtonStyle::Ghost)
-                            .compact()
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.resume_native_receive(&retry_id, cx);
                             })),
                     );
             }
@@ -496,7 +491,8 @@ impl Desktop {
 }
 
 fn should_stack_transfer_actions(transfer: &ReceiveTransfer) -> bool {
-    let mut labeled_buttons = 0usize;
+    let mut labeled_buttons =
+        usize::from(transfer.attention == ReceiveTransfer::ATTENTION_UNCLAIMED_STAGE);
     let mut icon_buttons = 0usize;
     if transfer.can_reveal_output() {
         if transfer.state == ReceiveTransferState::Completed {
@@ -510,7 +506,7 @@ fn should_stack_transfer_actions(transfer: &ReceiveTransfer) -> bool {
     }
     match transfer.recovery_intent() {
         ReceiveRecoveryIntent::None => {}
-        ReceiveRecoveryIntent::RetryOrRedownload | ReceiveRecoveryIntent::RedownloadOrRetry => {
+        ReceiveRecoveryIntent::RetryOrRedownload | ReceiveRecoveryIntent::ReviewFiles => {
             labeled_buttons += 2;
         }
         ReceiveRecoveryIntent::Resume

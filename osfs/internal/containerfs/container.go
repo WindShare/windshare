@@ -584,25 +584,34 @@ func (l *FileLock) Close() error {
 	return err
 }
 
+// CreateLockFile binds a new lock to its owner's token so a later cleanup
+// can distinguish the lock from a file that took its place.
+func CreateLockFile(dir *Dir, name string, token []byte) (*FileLock, error) {
+	f, err := OpenChildFile(dir, name, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = f.Write(token); err == nil {
+		var release func() error
+		release, err = lockFile(f)
+		if err == nil {
+			return &FileLock{file: f, release: release}, nil
+		}
+	}
+	return nil, errors.Join(err, UnlinkVerifiedFile(dir, name, f), f.Close())
+}
+
 // AcquireLockFile acquires a non-blocking exclusive file lock. Keeping all
 // file lock acquisitions non-blocking guarantees deadlock-free ordering with
 // blocking DirLock acquisitions.
-func AcquireLockFile(dir *Dir, name string, existingOnly bool) (*FileLock, bool, error) {
-	created := false
+func AcquireLockFile(dir *Dir, name string) (*FileLock, error) {
 	f, err := OpenChildFile(dir, name, os.O_RDWR, privateFileMode)
-	if errors.Is(err, fs.ErrNotExist) && !existingOnly {
-		f, err = OpenChildFile(dir, name, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
-		created = err == nil
-		if errors.Is(err, fs.ErrExist) {
-			f, err = OpenChildFile(dir, name, os.O_RDWR, privateFileMode)
-		}
-	}
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	release, err := lockFile(f)
 	if err != nil {
-		return nil, created, errors.Join(err, f.Close())
+		return nil, errors.Join(err, f.Close())
 	}
-	return &FileLock{file: f, release: release}, created, nil
+	return &FileLock{file: f, release: release}, nil
 }

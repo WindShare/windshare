@@ -106,20 +106,31 @@ func inspectOpenHandle(h windows.Handle, wantDir bool) (windows.ByHandleFileInfo
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
 		return info, err
 	}
-	isDir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || wantDir != isDir {
+	kind, err := windowsEntryKind(h, info.FileAttributes)
+	if err != nil {
+		return info, err
+	}
+	if (wantDir && kind != EntryDirectory) || (!wantDir && kind != EntryRegularFile) {
 		return info, ErrUnsafeNamespace
 	}
-	if !wantDir {
-		fileType, err := windows.GetFileType(h)
-		if err != nil {
-			return info, err
-		}
-		if fileType != windows.FILE_TYPE_DISK {
-			return info, ErrUnsafeNamespace
-		}
-	}
 	return info, nil
+}
+
+func windowsEntryKind(h windows.Handle, attributes uint32) (EntryKind, error) {
+	if attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return EntryOther, nil
+	}
+	if attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		return EntryDirectory, nil
+	}
+	fileType, err := windows.GetFileType(h)
+	if err != nil {
+		return 0, err
+	}
+	if fileType != windows.FILE_TYPE_DISK {
+		return EntryOther, nil
+	}
+	return EntryRegularFile, nil
 }
 
 func wrapAtError(op string, parent *Dir, name string, err error, mapNameRefusal bool) error {
@@ -220,16 +231,11 @@ func LstatChild(parent *Dir, name string) (EntryKind, uint64, error) {
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
 		return 0, 0, err
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return EntryOther, 0, nil
+	kind, err := windowsEntryKind(h, info.FileAttributes)
+	if err != nil || kind != EntryRegularFile {
+		return kind, 0, err
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
-		return EntryDirectory, 0, nil
-	}
-	if fileType, err := windows.GetFileType(h); err != nil || fileType != windows.FILE_TYPE_DISK {
-		return EntryOther, 0, nil
-	}
-	return EntryRegularFile, uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow), nil
+	return kind, uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow), nil
 }
 
 func MkdirChild(parent *Dir, name string, _ fs.FileMode) error {

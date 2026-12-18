@@ -28,6 +28,15 @@ func (delivery HistoricalDelivery) Valid() bool {
 		!delivery.OperationID.IsZero() && !delivery.FileID.IsZero() && !delivery.FileRevision.IsZero() && delivery.Size <= catalog.MaxFileSize
 }
 
+// ResumeHistory describes the selected operation's journal without opening
+// files. Read totals once and each path before delivery lookup, which may
+// turn a pending publication into a receipt. On admission failure the same
+// path can be rechecked to detect a retired stage.
+type ResumeHistory interface {
+	SavedProgress() SavedProgress
+	SavedFileProgress(MaterializationRootRelativePath) SavedProgress
+}
+
 // DeliveryHistory is queried before source revision acquisition. Revision drift
 // may block partial reuse, but cannot revoke a delivery the task already made.
 type DeliveryHistory interface {
