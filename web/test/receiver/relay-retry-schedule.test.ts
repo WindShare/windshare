@@ -51,6 +51,45 @@ it.each(['paused', 'waiting', 'continue'])('rechecks only the eligible route dur
   }
 })
 
+it.each(['stopped', 'stalled'])('keeps the scheduled dial when an early recheck is %s', async result => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
+  const control = new InitialJoinControl()
+  const lifetime = new AbortController()
+  const relayRecovery = new RelayRecovery(['receipt', 'busy'], clock)
+  const states: InitialJoinState[] = []
+  const dials: [string, number][] = []
+  const dial = async (base: string) => {
+    dials.push([base, clock.now()])
+    if (base === 'busy' && clock.now() >= 30_000) return 'connected'
+    if (base === 'receipt' && clock.now() > 0 && result === 'stalled') return new Promise<never>(() => undefined)
+    throw new RelayReceiverError('unavailable', { relayError: base === 'receipt'
+      ? { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 }
+      : { code: RELAY_ERROR.accessUnavailable, retryAfterMilliseconds: 30_000 } })
+  }
+  const close = async () => undefined
+  const task = runInitialJoin({
+    signal: lifetime.signal, clock, control, relayRecovery, close,
+    onState: state => states.push(state),
+    connect: attempt => relayRecovery.race(attempt.signal, dial, close, attempt.intent),
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    control.request('continue')
+    await vi.advanceTimersByTimeAsync(29_000)
+    expect(states.at(-1)).toMatchObject({ kind: 'waiting', nextAttemptAt: 30_000 })
+    control.request('retry')
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(dials).toEqual([['receipt', 0], ['busy', 0], ['receipt', 29_000], ['busy', 30_000]])
+    await expect(task).resolves.toBe('connected')
+    expect(vi.getTimerCount()).toBe(0)
+  } finally {
+    lifetime.abort()
+    await task.catch(() => undefined)
+  }
+})
+
 it('discards the previous cooldown when a suspended tab wakes after the join deadline', async () => {
   let now = 0
   const clock = { now: () => now, sleep: async () => { now = 31_000 } }

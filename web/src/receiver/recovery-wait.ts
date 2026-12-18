@@ -3,6 +3,17 @@ import type { ReconnectClock } from './recovery-clock'
 import type { RecoveryRetry } from './recovery-failure'
 import type { RecoveryObservation } from './recovery-observation'
 import type { RecoveryWake } from './recovery-wake'
+import type { ReconnectIntent, RelayAttemptIntent } from './relay-selection/recovery'
+
+/** A click before any ordinary route is eligible can only borrow the time
+ * until the scheduled retry. It cannot replace that retry or restart backoff. */
+export type RecoveryAttempt<Intent extends RelayAttemptIntent = ReconnectIntent> =
+  | { readonly intent: Intent; readonly resumeAt?: never }
+  | { readonly intent: 'retry'; readonly resumeAt: number }
+
+export function manualRetry(now: number, eligibleAt: number, retryAt: number): RecoveryAttempt {
+  return now < eligibleAt ? { intent: 'retry', resumeAt: retryAt } : { intent: 'retry' }
+}
 
 export interface RecoverySchedule {
   readonly automatic: RecoveryRetry | undefined
@@ -52,11 +63,10 @@ interface RecoveryWait {
   readonly clock: ReconnectClock
   readonly manualWake: RecoveryWake
   readonly backoffWake: RecoveryWake
-  readonly retryRequested: () => boolean
   readonly observe: (activity: ReceiverReconnectActivity, reason: WaitReason, milliseconds: number) => void
 }
 
-export async function waitForRecovery(plan: RecoveryWaitPlan, wait: RecoveryWait): Promise<void> {
+export async function waitForRecovery(plan: RecoveryWaitPlan, wait: RecoveryWait): Promise<RecoveryAttempt> {
   const { clock, signal, observe } = wait
   const { mandatory, recheck, retryAt, shareFloorAt } = plan
   if (mandatory !== undefined) {
@@ -70,15 +80,15 @@ export async function waitForRecovery(plan: RecoveryWaitPlan, wait: RecoveryWait
     const pending = wait.manualWake.sleep(clock, delay, signal)
     observe({ kind: 'waiting', reason: recheck.reason, retryAt, manualRetry: 'recheck-stop' },
       recheck.reason === 'backoff' ? 'share_not_ready' : recheck.reason, delay)
-    await pending
-    if (wait.retryRequested()) return
+    if (await pending === 'retry') return manualRetry(clock.now(), recheck.until, retryAt)
   }
+  let intent: ReconnectIntent = 'automatic'
   const remaining = retryAt - clock.now()
   if (remaining > 0) {
     const pending = wait.backoffWake.sleep(clock, remaining, signal)
     const reason = shareFloorAt !== undefined && clock.now() < shareFloorAt ? 'share_not_ready' : 'backoff'
     observe({ kind: 'waiting', reason: 'backoff', retryAt }, reason, remaining)
-    await pending
+    if (await pending === 'retry') intent = 'retry'
   }
   // An early wake can shorten local backoff but cannot bypass sender polling.
   if (shareFloorAt !== undefined && shareFloorAt > clock.now()) {
@@ -86,4 +96,5 @@ export async function waitForRecovery(plan: RecoveryWaitPlan, wait: RecoveryWait
     observe({ kind: 'connecting' }, 'share_not_ready', delay)
     await clock.sleep(delay, signal)
   }
+  return { intent }
 }

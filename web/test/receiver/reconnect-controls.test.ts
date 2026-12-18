@@ -93,6 +93,69 @@ describe('reconnect control admission', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  it.each([
+    { pressure: 'last attempt', clicks: [1_000], expectedProbes: 0 },
+    { pressure: 'last handshake allowance', clicks: [1_000], expectedProbes: 0 },
+    { pressure: 'repeated clicks', clicks: [1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000], expectedProbes: 6 },
+    { pressure: 'late rejection', clicks: [29_990], expectedProbes: 1 },
+    { pressure: 'stalled probe', clicks: [1_000], expectedProbes: 1 },
+  ])('protects the scheduled reconnect during a stop recheck under $pressure', async ({ pressure, clicks, expectedProbes }) => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
+    const budget = new GenerationRecoveryBudget()
+    if (pressure === 'last attempt') {
+      for (let i = 0; i < 6; i++) budget.reserve(0).finish(0)
+    }
+    if (pressure === 'last handshake allowance') {
+      const spent = Array.from({ length: 3 }, () => budget.reserve(0))
+      vi.setSystemTime(45_000)
+      for (const reservation of spent) reservation.finish(clock.now())
+    }
+    const start = clock.now()
+    const busy = 'https://relay.example'
+    const stopped = 'https://stopped.example'
+    const share = descriptor()
+    const session = new FakeSession([1])
+    const relay = new TrackedRelay(1)
+    const dials: [string, number][] = []
+    const factory = new BrowserSessionFactory({
+      relayRecovery: new RelayRecovery([busy, stopped], clock),
+      capability: { suite: 2, readSecret: identity(1), pkHash: identity(2),
+        shareIdRaw: new Uint8Array(12), shareId: 'share' },
+      descriptor: share, descriptorObject: relay.connection.descriptorObject,
+      dialRelay: async base => {
+        const elapsed = clock.now() - start
+        dials.push([base, elapsed])
+        if (base === busy && elapsed >= 30_000) return new TrackedRelay(1).connection
+        if (base === stopped && elapsed > 0 && pressure === 'stalled probe') return new Promise<never>(() => undefined)
+        throw new RelayReceiverError('unavailable', { relayError: base === stopped
+          ? { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 }
+          : { code: RELAY_ERROR.accessUnavailable, retryAfterMilliseconds: 30_000 } })
+      },
+      openDescriptor: async () => share,
+      connectSession: async () => new FakeSession([2]) as unknown as ReceiverSessionRuntime,
+    })
+    const supervisor = new ReceiverReconnectSupervisor({
+      descriptor: share, initial: core(session, relay), sessionFactory: factory, clock,
+      generationRecovery: budget, policy: 'relay-only',
+    })
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      session.detach(1)
+      await vi.advanceTimersByTimeAsync(0)
+      for (const at of clicks) {
+        await vi.advanceTimersByTimeAsync(start + at - clock.now())
+        supervisor.requestReconnect()
+      }
+      await vi.advanceTimersByTimeAsync(start + 30_000 - clock.now())
+      expect(dials.filter(([base]) => base === busy)).toEqual([[busy, 0], [busy, 30_000]])
+      expect(dials.filter(([base]) => base === stopped)).toHaveLength(1 + expectedProbes)
+      expect(supervisor.generationId).toBe(2)
+    } finally { await supervisor.close() }
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('preserves the denial for active downloads and later previews after reconnecting', async () => {
     const { session, factory, supervisor, states } = fixture()
     const denied = new RelayReceiverError('Access denied', { relayError: {

@@ -62,13 +62,8 @@ export class RelayRecovery {
   ): Promise<T> {
     const round = ++this.#round
     this.#selection = undefined
-    let rechecked = 0
-    for (const [base, rejection] of this.#rejections) {
-      if (intent === 'retry' && rejection.kind === 'stopped') rechecked++
-      if (rejection.kind === 'parked' || (intent === 'retry' && rejection.kind === 'stopped')) {
-        this.#rejections.delete(base)
-      }
-    }
+    const pendingRechecks = this.#prepareRoutes(intent)
+    let rechecked = pendingRechecks?.size ?? 0
     // The shared cache controls eligibility. Only this race's observations
     // can establish coverage, even if a secondary attach finishes mid-dial.
     const reports = new Map<string, EndpointRejection>()
@@ -88,6 +83,7 @@ export class RelayRecovery {
         return await connect(base, candidateSignal)
       } catch (cause) {
         if (!candidateSignal.aborted) {
+          pendingRechecks?.delete(base)
           const report = this.#recordFailure(base, cause)
           if (report !== undefined) reports.set(base, report)
         }
@@ -120,11 +116,33 @@ export class RelayRecovery {
       this.#connected()
       return value
     } catch (failure) {
+      if (signal.aborted && pendingRechecks) this.#restoreUnansweredStops(round, pendingRechecks)
       signal.throwIfAborted()
       const result = this.#selectionFailure(failure, reports)
       const decision = recoveryDecision(result)
       observe(decision.kind === 'ended' ? decision.evidence : decision.kind)
       throw result
+    }
+  }
+
+  #prepareRoutes(intent: RelayAttemptIntent): Map<string, EndpointRejection> | undefined {
+    let rechecks: Map<string, EndpointRejection> | undefined
+    for (const [base, hint] of this.#rejections) {
+      if (intent === 'retry' && hint.kind === 'stopped') {
+        rechecks ??= new Map()
+        rechecks.set(base, hint)
+      } else if (hint.kind !== 'parked') continue
+      this.#rejections.delete(base)
+    }
+    return rechecks
+  }
+
+  #restoreUnansweredStops(round: number, rechecks: ReadonlyMap<string, EndpointRejection>): void {
+    // A cancelled probe learned nothing. Keep its original suppression deadline
+    // without overwriting a newer report or counting it as a fresh reply.
+    if (round !== this.#round) return
+    for (const [base, hint] of rechecks) {
+      if (!this.#rejections.has(base)) this.#rejections.set(base, hint)
     }
   }
 
