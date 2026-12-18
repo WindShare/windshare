@@ -29,7 +29,9 @@ fn cancelling_an_authorization_releases_only_its_own_hold_on_retirement() {
 #[test]
 fn authorization_must_settle_before_retirement_and_survives_reconstruction() {
     let authorizations = Authorizations::default();
+    assert!(Index::Empty(0).is_idle(&authorizations));
     let pending = authorizations.begin();
+    assert!(!Index::Empty(0).is_idle(&authorizations));
     let index = Index::Empty(0).begin().unwrap();
     assert_eq!(index.retirement(&authorizations, None), None);
     drop(pending);
@@ -45,7 +47,9 @@ fn authorization_must_settle_before_retirement_and_survives_reconstruction() {
             retain: None
         }
     );
+    assert!(!restored.is_idle(&authorizations));
     assert_eq!(restored.acknowledged(release), Index::Empty(1));
+    assert!(restored.acknowledged(release).is_idle(&authorizations));
 }
 
 #[test]

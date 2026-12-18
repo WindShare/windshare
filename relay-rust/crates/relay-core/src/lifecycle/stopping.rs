@@ -249,8 +249,13 @@ impl<O: Observer> ShareLifecycle<O> {
         Action::Stop(work)
     }
 
-    pub(super) fn terminate(&mut self, credential: [u8; 16], stop_id: StopId) -> Action<'static> {
-        if !matches!(self.registration_attribution(), Some(crate::access::Attribution::Credential { credential: id, .. }) if id == credential)
+    pub(super) fn terminate(
+        &mut self,
+        credential: [u8; 16],
+        stop_id: StopId,
+        now: UnixMillis,
+    ) -> Action<'static> {
+        if !matches!(self.access_at(now).attribution(), Some(crate::access::Attribution::Credential { credential: id, .. }) if id == credential)
         {
             return Action::None;
         }

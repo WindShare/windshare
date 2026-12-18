@@ -77,6 +77,25 @@ fn stop_does_not_request_physical_cleanup_before_durable_intent_even_on_timeout(
 }
 
 #[test]
+fn admitted_stop_owns_the_activating_writer_at_its_deadline() {
+    let f = Fixture::new();
+    let mut relay = f.relay();
+    f.prepare_stop(&mut relay);
+    let publication = f.begin_registration(&mut relay);
+    let deadline = relay.lifecycle.deadline().unwrap();
+    let stopped = f.control(&mut relay, connection(99), "stopProofB64", deadline);
+    assert!(stopped.outputs.is_empty());
+    let persisted = work(&complete(&mut relay, &publication, deadline));
+    let Record::Stopping(pending) = next_record(&persisted) else {
+        panic!("activation timeout overtook STOP");
+    };
+    assert_eq!(
+        pending.cleanup(),
+        crate::lifecycle::StopCleanup::Owner(connection(1))
+    );
+}
+
+#[test]
 fn uncertain_registration_is_confirmed_before_a_queued_stop_selects_its_record() {
     let fixture = Fixture::new();
     let mut relay = fixture.relay();
@@ -358,11 +377,12 @@ fn cold_or_resident_expiry_removes_only_the_retained_record_without_a_timer() {
         )
         .unwrap();
         assert_eq!(initial.deadline, None);
-        assert!(!relay.has_stop_fence(end));
+        assert_eq!(relay.access_at(end), crate::lifecycle::RouteAccess::Vacant);
         let step = if at == end {
             initial
         } else {
-            assert!(relay.has_stop_fence(at));
+            assert_eq!(relay.access_at(at), crate::lifecycle::RouteAccess::Fenced);
+            assert_eq!(relay.receipt_expiry(), Some(end));
             assert!(initial.outputs.is_empty());
             relay.handle(Input::Connected(connection(2)), end)
         };
@@ -427,7 +447,7 @@ fn replayed_proof_cannot_publish_after_a_receipt_expires() {
     assert!(stale.outputs.iter().any(|o| matches!(o, Output::Close(_))));
     let _ = complete(&mut relay, &first, end);
     assert!(relay.stored.is_none());
-    assert!(relay.registration_attribution().is_none());
+    assert!(relay.access_at(end).attribution().is_none());
 }
 
 #[test]

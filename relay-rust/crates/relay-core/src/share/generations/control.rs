@@ -81,6 +81,11 @@ impl Connection {
         }
     }
 
+    pub fn awaiting_stop_proof(&self) -> bool {
+        matches!(&self.role, Role::Handshake { handshake, .. }
+            if handshake.phase() == crate::handshake::Phase::AwaitingStopProof)
+    }
+
     pub const fn reservation(&self) -> Option<OperationId> {
         self.reservation
     }

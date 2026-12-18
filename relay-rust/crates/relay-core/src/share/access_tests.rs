@@ -161,6 +161,11 @@ fn termination_at_grace_expiry_only_deletes_the_exact_detached_route() {
         panic!("grace")
     };
     let _ = complete(&mut relay, &detach, f.at);
+    assert_eq!(relay.access_at(f.at).attribution(), Some(OWNER));
+    assert_eq!(
+        relay.access_at(route.deadline()),
+        crate::lifecycle::RouteAccess::Vacant
+    );
     let step = relay.handle(
         Input::Terminate {
             credential: [5; 16],

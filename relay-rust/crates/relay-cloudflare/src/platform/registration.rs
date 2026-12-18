@@ -22,10 +22,14 @@ pub(super) struct Maintenance {
 }
 
 impl Maintenance {
-    const fn retirement(&self, ready: &Ready) -> Option<Retirement> {
+    pub(super) const fn idle(&self, ready: &Ready) -> bool {
+        ready.image.revocation.is_idle(&self.authorizations)
+    }
+
+    fn retirement(&self, ready: &Ready) -> Option<Retirement> {
         ready.image.revocation.retirement(
             &self.authorizations,
-            ready.runtime.registration_credential(),
+            ready.runtime.registration_credential(io::now()),
         )
     }
 
@@ -89,16 +93,17 @@ impl ShareRelayObject {
             return RegistrationDecision::Denied;
         };
         let resolve = async {
-            let generation = self
+            let (epoch, generation) = self
                 .with_runtime(|_, host| {
                     let next = host.image.revocation.begin()?;
                     host.save_index(next)?;
-                    Ok(next.generation())
+                    Ok((host.image.epoch.to_string(), next.generation()))
                 })
                 .map_err(failure)?;
             let body = json!({
                 "digest": digest,
                 "share_id": text_id(route.share_id().as_bytes()),
+                "epoch": epoch,
                 "generation": generation,
                 "operation_id": persistence::tag(connection),
             });
@@ -135,7 +140,7 @@ impl ShareRelayObject {
     }
 
     pub(super) async fn retire_registrations(&self) -> Result<()> {
-        let (share, retirement, kernel_deadline) = {
+        let (share, epoch, retirement, kernel_deadline) = {
             let loaded = self.loaded.borrow();
             let Loaded::Ready(ready) = &*loaded else {
                 return Ok(());
@@ -145,6 +150,7 @@ impl ShareRelayObject {
             };
             (
                 *ready.identity.share.as_bytes(),
+                ready.image.epoch.to_string(),
                 retirement,
                 ready.runtime.deadline(),
             )
@@ -175,6 +181,7 @@ impl ShareRelayObject {
         let result = async {
             let body = access::RetireRegistrations {
                 share_id: share,
+                epoch: epoch.clone(),
                 retirement,
             };
             let request = Request::new_with_init(
@@ -191,6 +198,9 @@ impl ShareRelayObject {
                 )));
             }
             self.with_runtime(|_, host| {
+                if host.image.epoch.to_string() != epoch {
+                    return Ok(());
+                }
                 let acknowledged = host.image.revocation.acknowledged(retirement);
                 if host.image.revocation != acknowledged {
                     host.save_index(acknowledged)?;

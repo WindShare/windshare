@@ -6,7 +6,7 @@ use windshare_relay_core::{
     clock::UnixMillis,
     error_frame::ErrorFrame,
     ingress::FrameKind,
-    lifecycle::ConnectionRef,
+    lifecycle::{ConnectionRef, RouteAccess},
     share::Input,
 };
 
@@ -48,7 +48,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
     }
 
     pub(super) fn restore_residency(&mut self) -> Result<()> {
-        if let Some(attribution) = self.relay.resident_at(self.environment.now()) {
+        if let Some(attribution) = self.relay.access_at(self.environment.now()).attribution() {
             self.residency = Some(
                 self.node
                     .access
@@ -61,13 +61,14 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
 
     // The confirmed descriptor can lag both expiry and the next reservation
     // while the ordered storage queue drains. Only the kernel owns admission.
-    pub(super) fn sync_residency(&mut self, now: UnixMillis) {
-        if self.residency.is_none() || self.relay.resident_at(now).is_some() {
-            return;
+    pub(super) fn sync_residency(&mut self, now: UnixMillis) -> RouteAccess {
+        let access = self.relay.access_at(now);
+        if matches!(access, RouteAccess::Resident(_)) {
+            return access;
         }
         if let Some(residency) = self.residency.take() {
             let attribution = residency.attribution();
-            let stopped = self.relay.has_stop_fence(now);
+            let stopped = access == RouteAccess::Fenced;
             if stopped {
                 // Already-admitted sockets (such as an uncredentialed STOP draining
                 // WS2Y/Close) keep this share's owner-egress attribution after the
@@ -83,6 +84,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 stopped,
             );
         }
+        access
     }
 
     pub(super) fn authorize(
@@ -90,8 +92,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         request: &RegistrationRequest,
         now: UnixMillis,
     ) -> RegistrationDecision {
-        self.sync_residency(now);
-        let fenced = self.relay.has_stop_fence(now);
+        let fenced = self.sync_residency(now) == RouteAccess::Fenced;
         let connection = request.connection();
         let Some(port) = self.ports.get(&connection) else {
             tracing::info!(
@@ -228,10 +229,16 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         )
     }
 
-    pub(super) fn control_access_refusal(&self, kind: FrameKind) -> Option<RevocationReason> {
-        if Self::requires_resident_access(kind)
-            && let Some(revocation) = self.resident_revocation()
-        {
+    pub(super) fn control_access_refusal(
+        &mut self,
+        kind: FrameKind,
+        now: UnixMillis,
+    ) -> Option<RevocationReason> {
+        if !Self::requires_resident_access(kind) {
+            return None;
+        }
+        self.sync_residency(now);
+        if let Some(revocation) = self.resident_revocation() {
             return Some(revocation.reason);
         }
         // A direct share block outlives residency.
@@ -255,6 +262,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
     }
 
     pub(super) fn enforce_access(&mut self) -> Result<()> {
+        self.sync_residency(self.environment.now());
         let Some(revocation) = self.resident_revocation() else {
             return Ok(());
         };

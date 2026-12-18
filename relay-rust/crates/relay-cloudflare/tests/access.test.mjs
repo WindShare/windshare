@@ -131,7 +131,7 @@ test('SQLite access authority survives restart, approval retry, cancellation and
     const authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
     const authorize = async (accessKey, expected) => {
       const response = await authority.fetch('https://internal/internal/authorize', {
-        method: 'POST', body: JSON.stringify({ digest: digest(accessKey), share_id: encode(randomBytes(12)), generation: 1, operation_id: 'test-operation' }),
+        method: 'POST', body: JSON.stringify({ digest: digest(accessKey), share_id: encode(randomBytes(12)), epoch: '1', generation: 1, operation_id: 'test-operation' }),
       });
       assert.equal(response.status, expected, await response.text());
     };
@@ -209,7 +209,7 @@ test('SQLite access authority survives restart, approval retry, cancellation and
     await request('credentials/revoked?after=invalid', undefined, 400, true);
     const newAuthority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
     const preserved = await newAuthority.fetch('https://internal/internal/authorize', {
-      method: 'POST', body: JSON.stringify({ digest: digest(manual.access_key), share_id: encode(randomBytes(12)), generation: 1, operation_id: 'after-rotation' }),
+      method: 'POST', body: JSON.stringify({ digest: digest(manual.access_key), share_id: encode(randomBytes(12)), epoch: '1', generation: 1, operation_id: 'after-rotation' }),
     });
     assert.equal(preserved.status, 200);
     await request('enrollments/installed', retainedClaim);
@@ -389,8 +389,29 @@ test('abandoned registration retries cleanup after restart and stale cleanup can
   const target = bindings.SHARES.getByName(share);
   assert.equal((await target.fetch('https://internal/__test/alarm')).status, 200);
   assert.deepEqual(await get('registrations'), []);
+  const storage = async () => (await target.fetch('https://internal/__test/share-storage')).json();
+  assert.deepEqual(await storage(), { initialized: false, alarm: null, fences: 0 });
+
+  // Recreating the same share restarts its counter. Replaying a delayed
+  // retirement from the previous object must leave the new grant intact.
+  const reopened = await mf.dispatchFetch('https://127.0.0.1/v2/ws?share_id=' + share, {
+    headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + created.access_key },
+  });
+  const next = reopened.webSocket;
+  next.accept();
+  assert.equal((await storage()).initialized, false);
+  const nextChallenge = new Promise(resolve => next.addEventListener('message', resolve, { once: true }));
+  next.send(init);
+  await nextChallenge;
+  assert.equal((await storage()).initialized, true);
+  assert.equal((await post('/internal/retire', held)).status, 200);
+  assert.deepEqual(await get('registrations'), [{ credential, share, generation: 1 }]);
+  next.close();
+  for (let i = 0; i < 100 && (await get('registrations')).length; i++) await delay(20);
+  assert.deepEqual(await get('registrations'), []);
+
   const grant = (share_id, generation) => post('/internal/authorize', {
-    digest: digest(created.access_key), share_id, generation, operation_id: 'retry',
+    digest: digest(created.access_key), share_id, epoch: held.epoch, generation, operation_id: 'retry',
   });
   assert.equal((await grant(share, 2)).status, 200);
   assert.equal((await grant(share, 1)).status, 200);
@@ -408,7 +429,7 @@ test('abandoned registration retries cleanup after restart and stale cleanup can
   assert.equal(revoked.status, 200);
   assert.deepEqual((await get('queue')).map(row => row.share), [share]);
   assert.equal((await post('/internal/retire', {
-    share_id: held.share_id, retirement: { through: 2, retain: null },
+    share_id: held.share_id, epoch: held.epoch, retirement: { through: 2, retain: null },
   })).status, 200);
   assert.deepEqual(await get('registrations'), []);
   assert.deepEqual((await get('queue')).map(row => row.share), [share], 'cleanup dropped an already queued stop');
@@ -442,7 +463,7 @@ test('failed termination batches preserve retry responsibility without starving 
     }
     for (const share of [...shares, healthy]) {
       const response = await post('/internal/authorize', {
-        digest: digest(credential.access_key), share_id: share, generation: 1, operation_id: 'queue-regression',
+        digest: digest(credential.access_key), share_id: share, epoch: '1', generation: 1, operation_id: 'queue-regression',
       });
       assert.equal(response.status, 200);
     }
@@ -466,6 +487,10 @@ test('failed termination batches preserve retry responsibility without starving 
       method: 'POST', body: JSON.stringify({ credential_id: credential.credential.credential_id }),
     });
     assert.equal(stopped.status, 200, 'terminating an empty target must be idempotent');
+    const fenced = (await mf.getBindings('relay')).SHARES.getByName(healthy);
+    assert.equal((await fenced.fetch('https://internal/__test/alarm')).status, 200);
+    assert.equal((await (await fenced.fetch('https://internal/__test/share-storage')).json()).fences, 1,
+      'collection must preserve an administrative revocation on an otherwise empty target');
   } finally { await mf.dispose(); }
 });
 
@@ -605,7 +630,7 @@ test('AccessObject provisions partial indexes once per instance and runs zero DD
     body: JSON.stringify({
       digest: digest(created.access_key),
       share_id: encode(randomBytes(12)),
-      generation: 1, operation_id: 'schema-audit',
+      epoch: '1', generation: 1, operation_id: 'schema-audit',
     }),
   });
   assert.equal(authorized.status, 200);

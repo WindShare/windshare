@@ -10,20 +10,13 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 
 impl<O: Observer> ShareRelay<O> {
-    /// Which registration can still be affected by administrative termination.
-    pub const fn registration_attribution(&self) -> Option<crate::access::Attribution> {
-        self.lifecycle.registration_attribution()
+    pub fn access_at(&self, now: UnixMillis) -> crate::lifecycle::RouteAccess {
+        self.lifecycle.access_at(now)
     }
 
-    /// The principal whose slot is still occupied at admission time.
-    pub fn resident_at(&self, now: UnixMillis) -> Option<crate::access::Attribution> {
-        self.lifecycle.resident_at(now)
-    }
-
-    /// Authorization precedes the input that discovers a lazy expiration.
-    pub fn has_stop_fence(&self, now: UnixMillis) -> bool {
-        matches!(self.lifecycle.phase(), Phase::Stopping | Phase::Stopped)
-            && !self.lifecycle.stop_expired(now)
+    /// Hosts with per-share storage can schedule collection without pinning a live actor.
+    pub const fn receipt_expiry(&self) -> Option<UnixMillis> {
+        self.lifecycle.receipt_expiry()
     }
 
     pub(super) fn handle_lifecycle<'f>(

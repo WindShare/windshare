@@ -96,6 +96,7 @@ fn vacant_stop_never_writes_authority_or_schedules_an_alarm() {
         windshare_relay_core::error_frame::ErrorFrame::NotFound.encode()
     );
     assert_eq!(runtime.deadline(), None);
+    assert!(runtime.can_collect());
     assert!(host.initialized);
 }
 
@@ -120,7 +121,8 @@ fn stop_expiry_on_wake_or_next_event_keeps_the_object_watermark() {
         };
         let writes = host.writes;
         assert_eq!(host.last_session, 1);
-        assert_eq!(runtime.deadline(), None);
+        assert_eq!(runtime.deadline(), Some(receipt.expires_at()));
+        assert!(!runtime.can_collect());
         host.time = receipt.expires_at();
         if cold {
             runtime = host.restore(2).unwrap();
@@ -131,6 +133,7 @@ fn stop_expiry_on_wake_or_next_event_keeps_the_object_watermark() {
         assert_eq!(host.writes, writes + 1);
         assert_eq!(runtime.deadline(), None);
         assert_eq!(host.last_session, 1);
+        assert!(runtime.can_collect());
         assert!(host.initialized);
     }
 }

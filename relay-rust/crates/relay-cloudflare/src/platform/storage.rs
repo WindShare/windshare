@@ -1,6 +1,7 @@
 use crate::persistence::{AuthorityRow, Image};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Serialize, de::DeserializeOwned};
+use std::{cell::Cell, num::NonZeroU64, rc::Rc};
 use windshare_relay_core::{
     authority::{self, StoredAuthority},
     share::{Identity, Storage},
@@ -15,20 +16,46 @@ pub fn api<T>(result: worker::Result<T>) -> Result<T> {
 }
 
 #[derive(Clone)]
-pub struct Database(SqlStorage);
+pub struct Database {
+    sql: SqlStorage,
+    has_schema: Rc<Cell<bool>>,
+}
 
 impl Database {
     pub fn open(state: &State) -> Result<Self> {
-        let database = Self(state.storage().sql());
-        api(database.0.exec(
-            "CREATE TABLE IF NOT EXISTS relay_lifecycle (key TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT",
+        let sql = state.storage().sql();
+        let cursor = api(sql.exec(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='relay_lifecycle'",
             None,
         ))?;
-        Ok(database)
+        let exists = api(cursor.raw().next().transpose())?.is_some();
+        Ok(Self {
+            sql,
+            has_schema: Rc::new(Cell::new(exists)),
+        })
+    }
+
+    pub fn has_schema(&self) -> bool {
+        self.has_schema.get()
+    }
+
+    /// Administrative fences and unknown rows must outlive an idle share.
+    pub fn can_collect(&self) -> Result<bool> {
+        if !self.has_schema() {
+            return Ok(true);
+        }
+        let cursor = api(self.sql.exec(
+            "SELECT 1 FROM relay_lifecycle WHERE key<>? LIMIT 1",
+            Some(vec![IMAGE.into()]),
+        ))?;
+        Ok(api(cursor.raw().next().transpose())?.is_none())
     }
 
     pub fn bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let cursor = api(self.0.exec(
+        if !self.has_schema() {
+            return Ok(None);
+        }
+        let cursor = api(self.sql.exec(
             "SELECT value FROM relay_lifecycle WHERE key=?",
             Some(vec![key.into()]),
         ))?;
@@ -53,24 +80,31 @@ impl Database {
     }
 
     pub fn put_bytes(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        api(self.0.exec(
+        if !self.has_schema() {
+            api(self.sql.exec(
+                "CREATE TABLE IF NOT EXISTS relay_lifecycle (key TEXT PRIMARY KEY, value BLOB NOT NULL) STRICT",
+                None,
+            ))?;
+            self.has_schema.set(true);
+        }
+        api(self.sql.exec(
             "INSERT INTO relay_lifecycle(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             Some(vec![key.into(), bytes.to_vec().into()]),
         ))?;
         Ok(())
     }
 
-    pub fn new_image(&self, fresh: Option<&crate::config::Route>) -> Result<Image> {
+    pub fn new_image(&self, route: &crate::config::Route) -> Result<Image> {
         ensure!(
             self.bytes(AUTHORITY)?.is_none(),
             "identity missing from nonempty storage"
         );
-        Ok(Image::new(
-            fresh.ok_or_else(|| anyhow!("uninitialized object"))?,
-        ))
+        let epoch = NonZeroU64::new(u64::from_be_bytes(super::io::random()?))
+            .ok_or_else(|| anyhow!("zero storage epoch"))?;
+        Ok(Image::new(route, epoch))
     }
 
-    pub fn uninitialized(&self) -> Result<bool> {
+    pub fn route_absent(&self) -> Result<bool> {
         Ok(self.bytes(IMAGE)?.is_none() && self.bytes(AUTHORITY)?.is_none())
     }
 
@@ -96,7 +130,7 @@ impl Database {
         if let Some(next) = &next {
             self.put(AUTHORITY, &AuthorityRow::new(next))?;
         } else {
-            api(self.0.exec(
+            api(self.sql.exec(
                 "DELETE FROM relay_lifecycle WHERE key=?",
                 Some(vec![AUTHORITY.into()]),
             ))?;

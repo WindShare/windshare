@@ -21,6 +21,7 @@
 //! earlier writes, retires exact participants, then commits before acknowledging.
 //! The aggregate retains those obligations and applies revocation to sessions.
 
+mod access;
 mod activation;
 mod effect;
 mod observation;
@@ -30,6 +31,7 @@ mod restoration;
 mod session;
 mod stopping;
 
+pub use access::RouteAccess;
 pub use activation::OwnershipCommit;
 pub use effect::{Action, Cancellation, Effects, Event, Expiration, Refusal};
 pub use observation::{Decision, Observation, ObservedEvent, Observer, Phase};
@@ -207,32 +209,20 @@ impl<O: Observer> ShareLifecycle<O> {
         }
     }
 
-    /// A reservation can already be stopped by an administrator, even though it
-    /// has no durable record yet. A detached owner keeps the same authority.
-    pub const fn registration_attribution(&self) -> Option<crate::access::Attribution> {
-        match &self.state {
-            State::Reserved(pending) => Some(pending.attribution),
-            State::Activating(commit) => Some(commit.route.route.attribution()),
-            State::Published(published) => Some(published.route.attribution()),
-            State::Grace(grace) => Some(grace.route.attribution()),
-            State::Vacant | State::Stopping(_) | State::Stopped(_) => None,
-        }
-    }
-
-    /// Fresh admission can race a sleeping host's grace or reservation timer.
-    pub(crate) fn resident_at(&self, now: UnixMillis) -> Option<crate::access::Attribution> {
+    /// Storage reclamation is scheduled independently of live participant deadlines.
+    pub const fn receipt_expiry(&self) -> Option<UnixMillis> {
         match self.state {
-            State::Reserved(pending) if now >= pending.deadline => None,
-            State::Grace(grace) if now >= grace.deadline => None,
-            _ => self.registration_attribution(),
+            State::Stopped(stopped) => Some(stopped.expires_at()),
+            _ => None,
         }
     }
 
     pub(crate) fn stop_expired(&self, now: UnixMillis) -> bool {
-        matches!(self.state, State::Stopped(stopped) if now >= stopped.expires_at())
+        self.receipt_expiry()
+            .is_some_and(|deadline| now >= deadline)
     }
 
-    /// Returns the next active deadline. Receipts expire lazily without a wakeup.
+    /// The next live deadline excludes storage-only reclamation.
     /// An outstanding write still precedes ordered grace and STOP work.
     pub const fn deadline(&self) -> Option<UnixMillis> {
         match self.state {
@@ -282,7 +272,7 @@ impl<O: Observer> ShareLifecycle<O> {
             Event::Terminate {
                 credential,
                 stop_id,
-            } => self.terminate(credential, stop_id),
+            } => self.terminate(credential, stop_id, now),
             Event::StopFinished { work, result } => self.finish_stop(work, result, now),
             Event::CheckJoin(share) => self.join(share),
             Event::Join { request, session } => self.join_session(request, session, now),

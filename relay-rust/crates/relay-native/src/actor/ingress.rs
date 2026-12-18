@@ -85,7 +85,7 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                     }
                     Control::Ready(input) => {
                         let kind = FrameKind::classify(&frame);
-                        if let Some(reason) = self.control_access_refusal(kind) {
+                        if let Some(reason) = self.control_access_refusal(kind, now) {
                             return self.refuse_connection_access(connection, kind, reason, now);
                         }
                         if kind == FrameKind::Join

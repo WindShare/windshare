@@ -46,6 +46,10 @@ pub struct Retirement {
 }
 
 impl Index {
+    pub const fn is_idle(self, authorizations: &Authorizations) -> bool {
+        matches!(self, Self::Empty(_)) && authorizations.in_flight.get() == 0
+    }
+
     pub const fn generation(self) -> i64 {
         match self {
             Self::Empty(n) | Self::Tracked(n) | Self::Overlapping(n) => n,

@@ -77,8 +77,9 @@ maintain fork customizations—run **Deploy private relay (main source)** manual
 the Actions variable `CLOUDFLARE_AUTO_DEPLOY_MAIN` to `true` to deploy relay or frontend
 source changes automatically on push/sync to `main`.
 
-For the pre-release switch to relay record format 8, recreate the test Worker and its
-Durable Object namespaces. Older records cannot be read in place.
+The pre-release change to relay record format 8 and registration epochs requires
+fresh `SHARES` and `ACCESS` namespaces. Recreate the test Worker and enroll devices
+again. Existing shares and access keys do not carry over.
 
 For subsequent updates, keep the account, Worker name and both hostnames stable. Updates preserve the `SHARES` and
 `ACCESS` SQLite namespaces and unexpired STOP receipts. Failed uploads can be retried with the
