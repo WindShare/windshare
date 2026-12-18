@@ -113,10 +113,10 @@ describe('artifact offer planning', () => {
       expect(withFsa.primary.resumeSupport).toBe('pause')
       expect(withFsa.primary.artifactKind).toBe('directory-tree')
       expect(withFsa.primary.artifact.rootPath).toEqual(['Album'])
-      expect(withFsa.zip?.backend).toBe('opfs')
-      expect(withFsa.zip?.resumeSupport).toBe('continuous')
-      expect(withFsa.zip?.suggestedName).toBe('Album.zip')
-      expect(withFsa.zip?.artifact.rootPath).toEqual(['Album'])
+      expect(withFsa.alternatives).toMatchObject([
+        { choiceId: 'opfs:zip', resumeSupport: 'continuous', suggestedName: 'Album.zip', artifact: { rootPath: ['Album'] } },
+        { choiceId: 'portable:zip', resumeSupport: 'none' },
+      ])
     }
   })
 
@@ -148,7 +148,7 @@ describe('artifact offer planning', () => {
     expect(stillWithinCap.kind).toBe('ready')
     if (stillWithinCap.kind === 'ready') {
       expect(stillWithinCap.primary.backend).toBe('portable')
-      expect(stillWithinCap.zip?.backend).toBe('portable')
+      expect(stillWithinCap.primary.artifactKind).toBe('zip-archive')
     }
 
     const opfsFullNoFsa = planArtifactOffers({
@@ -169,7 +169,6 @@ describe('artifact offer planning', () => {
     if (opfsFullWithFsa.kind === 'ready') {
       expect(opfsFullWithFsa.primary.backend).toBe('fsa')
       expect(opfsFullWithFsa.alternatives).toEqual([])
-      expect(opfsFullWithFsa.zip).toBeNull()
     }
   })
 })

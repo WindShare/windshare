@@ -364,6 +364,16 @@
   transition: color 140ms var(--receiver-ease), background-color 140ms var(--receiver-ease), border-color 140ms var(--receiver-ease), opacity 140ms var(--receiver-ease);
 }
 .receiver-shell .entry-row-action .app-icon { width: 16px; height: 16px; }
+.receiver-shell .entry-row-action:has(.entry-download-format) {
+  align-content: center;
+  gap: 1px;
+}
+.receiver-shell .entry-download-format {
+  font-size: .625rem;
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: .03em;
+}
 .receiver-shell .explorer-row:hover .entry-row-action:not(:disabled) { color: var(--receiver-muted); }
 .receiver-shell .entry-row-action:hover:not(:disabled),
 .receiver-shell .entry-row-action:focus-visible {
@@ -442,7 +452,15 @@
 .receiver-shell .entry-icon { width: 1.125rem; height: 1.125rem; }
 .receiver-shell .entry-label { display: block; min-width: 0; }
 .receiver-shell .entry-filename { display: block; font-size: .9375rem; font-weight: 500; line-height: 1.4; overflow-wrap: anywhere; }
-.receiver-shell .entry-mobile-meta { display: none; margin-top: 2px; color: var(--receiver-subtle); font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.receiver-shell .entry-mobile-meta,
+.receiver-shell .entry-archive-space {
+  display: block;
+  margin-top: 2px;
+  color: var(--receiver-subtle);
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+}
+.receiver-shell .entry-mobile-meta { display: none; }
 .receiver-shell .entry-metadata {
   justify-self: end;
   text-align: right;
@@ -1192,6 +1210,12 @@
   }
   .receiver-shell .explorer-surface:not([data-view="grid"]) .entry-metadata { display: none; }
   .receiver-shell .explorer-surface:not([data-view="grid"]) .entry-mobile-meta { display: block; }
+  .receiver-shell .explorer-surface:not([data-view="grid"]) .entry-label:has(.entry-archive-space) {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: .625rem;
+  }
+  .receiver-shell .entry-label:has(.entry-archive-space) .entry-filename { flex-basis: 100%; }
   .receiver-shell .explorer-surface:not([data-view="grid"]) .entry-main { gap: 10px; }
   .receiver-shell .explorer-surface:not([data-view="grid"]) .entry-action-preview { display: none; }
   .receiver-shell .explorer-surface:not([data-view="grid"]) .entry-action-indicator {

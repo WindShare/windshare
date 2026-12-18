@@ -1,6 +1,6 @@
-import type { SaveBackendKind } from '../../output/model'
+import type { ArtifactChoice, SaveBackendKind } from '../../output/model'
 import {
-  PORTABLE_MAX_BYTES,
+  planArtifactOffers,
   type BrowserOutputCapabilities,
   type BrowserOutputWindow,
   type OutputSessionHandle,
@@ -12,8 +12,27 @@ import { openPortableSession } from '../../output/backends/portable'
 import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
 import { NativeOutputInitializationError } from '../../output/native-object/errors'
 import { classifyNativeError, isQuotaExceededError } from '../../transfer/fault'
+import { createTaskId, selectionForResume } from '../../transfer/selection'
+import { initialReceiveState } from '../../transfer/state'
+import type { DownloadLaunchRequest } from './contracts'
 import type { ReceiveStoreAccess } from './receive-storage'
 import { SaveUnavailableError } from './single-file'
+
+export function newDownloadTask(request: DownloadLaunchRequest): StartBackendTaskInput {
+  const { joined, choice, spec, selection, key } = request
+  const taskId = createTaskId()
+  // History identifies the browser's output. Replay and source matching still use the original selection.
+  const display = choice.singleFileArchive === undefined ? request.display : Object.freeze({
+    objectLabel: choice.singleFileArchive.label,
+    createdAtMilliseconds: request.display?.createdAtMilliseconds ?? Date.now(),
+  })
+  return Object.freeze({
+    taskId, selectionKey: key, artifact: choice.artifact, lifecycle: initialReceiveState(taskId),
+    ...(joined.recoveryScope === undefined ? {} : { recoveryScope: joined.recoveryScope }),
+    selection: choice.resumeSupport === 'none' ? spec : selectionForResume(spec, selection),
+    ...(display === undefined ? {} : { display }),
+  })
+}
 
 export interface OpenNewOutputSessionInput extends ReceiveStoreAccess {
   readonly signal: AbortSignal
@@ -73,9 +92,21 @@ export interface OpfsOpenFailureCapabilities {
   markOpfsUnsupported(): void
 }
 
+export class OpfsQuotaAlternativeError extends Error {
+  readonly choice: ArtifactChoice
+  readonly retry: () => void
+
+  constructor(cause: unknown, choice: ArtifactChoice, retry: () => void) {
+    super('Insufficient browser storage for resumable download', { cause })
+    this.name = 'OpfsQuotaAlternativeError'
+    this.choice = choice
+    this.retry = retry
+  }
+}
+
 /**
  * Reconciles cached OPFS capabilities after a zero-write `openNewOutputSession` failure:
- * - Quota failures refresh storage estimates so offers converge to `storage-full`.
+ * - Quota failures refresh estimates without disabling OPFS for other downloads.
  * - Deterministic `NotSupportedError` clears cached OPFS support without silently switching
  *   backends, surfacing `SaveUnavailableError` only when no browser destination remains.
  * - Transient or ambiguous failures (`dom_unknown`, locks, aborts) leave capabilities intact.
@@ -83,29 +114,32 @@ export interface OpfsOpenFailureCapabilities {
 export function reconcileOpfsOpenFailure(
   error: unknown,
   capabilities: OpfsOpenFailureCapabilities,
-  estimatedBytes: bigint | undefined,
+  request: Pick<DownloadLaunchRequest, 'shape' | 'key' | 'choice'>,
+  retry: (choice: ArtifactChoice) => void,
 ): unknown {
   if (isQuotaExceededError(error)) {
     void capabilities.refreshStorageEstimate()
-    return error
+    const caps = capabilities.value
+    if (caps === undefined) return error
+    // An estimate can stay stale. Exclude OPFS only for this retry and prefer the user's chosen format.
+    const offers = planArtifactOffers({
+      epoch: 0n, selectionKey: request.key, shape: request.shape, capabilities: { ...caps, opfs: false },
+    })
+    if (offers.kind !== 'ready') return error
+    const choice = [offers.primary, ...offers.alternatives].find(
+      candidate => candidate.artifactKind === request.choice.artifactKind,
+    ) ?? offers.primary
+    return new OpfsQuotaAlternativeError(error, choice, () => retry(choice))
   }
   if (error instanceof NativeOutputInitializationError && classifyNativeError(error) === 'not_supported') {
     capabilities.markOpfsUnsupported()
-    return unavailableAfterOpfsDowngrade(capabilities.value, estimatedBytes) ?? error
+    const caps = capabilities.value
+    if (caps === undefined) return error
+    // The active shortcut can differ from the current draft. Replan its source, not the failed ZIP's byte count.
+    const offers = planArtifactOffers({ epoch: 0n, selectionKey: request.key, shape: request.shape, capabilities: caps })
+    if (offers.kind === 'unavailable') return new SaveUnavailableError(offers.reason)
   }
   return error
-}
-
-function unavailableAfterOpfsDowngrade(
-  caps: BrowserOutputCapabilities | undefined,
-  estimatedBytes: bigint | undefined,
-): SaveUnavailableError | undefined {
-  if (caps === undefined || caps.fsa) return undefined
-  if (!caps.portable) return new SaveUnavailableError('no-safe-destination')
-  if (estimatedBytes !== undefined && estimatedBytes > PORTABLE_MAX_BYTES) {
-    return new SaveUnavailableError('portable-limit-exceeded')
-  }
-  return undefined
 }
 
 export async function closeOutputSession(session: OutputSessionHandle, trace: OutputTraceSource | undefined): Promise<void> {

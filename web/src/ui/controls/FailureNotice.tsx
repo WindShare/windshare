@@ -3,7 +3,7 @@ import { PublicShareId } from '../connection/PublicShareId'
 import { receiverCopy } from '../locales/receiver'
 import { usePreferences } from '../preferences/use-preferences'
 import type { ReceiverFailure } from '../model'
-import { presentSaveUnavailable } from '../saving'
+import { choiceLabel, presentSaveUnavailable } from '../saving'
 
 export function FailureNotice({ failure, context, children }: {
   readonly children?: ReactNode
@@ -23,6 +23,13 @@ export function FailureNotice({ failure, context, children }: {
     </details></div>
   }
   if (typeof failure !== 'string' && failure.kind === 'blocked') return <p>{receiverCopy[language].admission[failure.reason]}</p>
+  if (typeof failure !== 'string' && failure.kind === 'save-alternative') {
+    const saving = receiverCopy[language].saving
+    return <div>
+      <p>{saving.resumableStorageFull} {failure.choice.resumeSupport === 'none' && saving.quickRetryNotice}</p>
+      <button type="button" className="quiet-action" onClick={failure.retry}>{choiceLabel(failure.choice, language)}</button>
+    </div>
+  }
   if (typeof failure !== 'string' && failure.kind === 'save-unavailable') {
     const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, receiverCopy[language].saving)
     return <div><p>{description}</p>{desktopGuidance !== null && <p>{desktopGuidance}</p>}</div>

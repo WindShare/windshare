@@ -715,9 +715,9 @@ describe('ZIP result-root layout integration', () => {
       shape: tripShape,
       capabilities: { indexedDb: false, fsa: false, opfs: false, portable: true, availableStorageBytes: null },
     })
-    if (tripOffers.kind !== 'ready' || tripOffers.zip === null) throw new Error('expected portable zip offer')
-    expect(tripOffers.zip.suggestedName).toBe('Trip.zip')
-    expect(tripOffers.zip.artifact.rootPath).toEqual(['Photos', 'Trip'])
+    if (tripOffers.kind !== 'ready' || tripOffers.primary.artifactKind !== 'zip-archive') throw new Error('expected portable zip offer')
+    expect(tripOffers.primary.suggestedName).toBe('Trip.zip')
+    expect(tripOffers.primary.artifact.rootPath).toEqual(['Photos', 'Trip'])
 
     const portableWindow = createMockDownloadWindow()
     const portableSession = openPortableSession({
@@ -725,7 +725,7 @@ describe('ZIP result-root layout integration', () => {
         taskId: 'portable-trip',
         selection: tripSpec,
         selectionKey: tripKey,
-        artifact: tripOffers.zip.artifact,
+        artifact: tripOffers.primary.artifact,
         lifecycle: initialReceiveState('portable-trip'),
       },
       windowPort: portableWindow.windowPort,
@@ -737,7 +737,7 @@ describe('ZIP result-root layout integration', () => {
       revisions,
       broker,
       output: portableSession.transferOutput,
-      rootPath: artifactRootPath(tripOffers.zip.artifact),
+      rootPath: artifactRootPath(tripOffers.primary.artifact),
     }).run()
     assert(portableResult.status === 'completed')
     await portableSession.settle(portableResult)
@@ -757,8 +757,8 @@ describe('ZIP result-root layout integration', () => {
       shape: wholeShape,
       capabilities: { indexedDb: true, fsa: false, opfs: true, portable: true, availableStorageBytes: 1_000_000n },
     })
-    if (wholeOffers.kind !== 'ready' || wholeOffers.zip === null) throw new Error('expected opfs zip offer')
-    expect(wholeOffers.zip.suggestedName).toBe('Photos.zip')
+    if (wholeOffers.kind !== 'ready' || wholeOffers.primary.artifactKind !== 'zip-archive') throw new Error('expected opfs zip offer')
+    expect(wholeOffers.primary.suggestedName).toBe('Photos.zip')
 
     const io = new MemoryNativeObjectIO()
     const tasks = new Map<string, ReceiveTaskRecord>()
@@ -789,7 +789,7 @@ describe('ZIP result-root layout integration', () => {
         taskId: 'opfs-photos',
         selection: wholeSpec,
         selectionKey: wholeKey,
-        artifact: wholeOffers.zip.artifact,
+        artifact: wholeOffers.primary.artifact,
         lifecycle: initialReceiveState('opfs-photos'),
       },
       store,

@@ -114,6 +114,7 @@ export type ReceiverFailure =
   | ShareSwitchFailure
   | Readonly<{ kind: 'blocked'; reason: ReceiveBlockReason }>
   | Readonly<{ kind: 'save-unavailable'; reason: SaveUnavailableReason }>
+  | Readonly<{ kind: 'save-alternative'; choice: import('../output/model').ArtifactChoice; retry: () => void }>
   | Readonly<{ kind: 'source-changed'; scope: SourceChangeScope }>
   | Readonly<{ kind: 'replacement-not-found'; path: string }>
   | Readonly<{ kind: 'restore-target-missing'; directoryLabel: string }>

@@ -326,21 +326,47 @@ export class ProgressiveZipWriter {
     opened: OpenedProgressiveZipFile,
     ranges: readonly ByteRange[],
   ): Promise<void> {
+    const updated = await this.#finishMember(opened, ranges)
+    await this.#io.checkpoint('zip-file-commit', () => this.#store.putFile(updated))
+    this.#entries.set(updated.fileId, updated)
+  }
+
+  async commitSingleFile(
+    opened: OpenedProgressiveZipFile,
+    ranges: readonly ByteRange[],
+    persist: (member: StoredZipMember, sealedSize: bigint) => Promise<void>,
+  ): Promise<void> {
+    // The only member and its central directory must survive a tab close together.
+    if (this.#entries.size !== 1 || !this.#entries.has(opened.record.fileId)) {
+      throw new Error('Single-file ZIP requires exactly one member')
+    }
+    const member = await this.#finishMember(opened, ranges)
+    const sealedSize = await this.#writeTail([member])
+    await this.#io.checkpoint('zip-single-file-commit', () => persist(member, sealedSize))
+    this.#entries.set(member.fileId, member)
+  }
+
+  async #finishMember(
+    opened: OpenedProgressiveZipFile,
+    ranges: readonly ByteRange[],
+  ): Promise<StoredZipMember> {
     const crc32 = completeZipEntryCrc(opened.crcRanges, opened.plan.exactSize)
     if (crc32 === undefined) {
       throw new Error('ZIP file payload CRC ranges are incomplete at commit')
     }
     const descriptor = encodeZipDataDescriptor(opened.plan, crc32)
     await this.#io.writeAt(opened.record.zipEntry.descriptorOffset, descriptor)
-    const updated = buildUpdatedZipFileRecord(opened, ranges, 'completed', crc32)
-    await this.#io.checkpoint('zip-file-commit', () => this.#store.putFile(updated))
-    this.#entries.set(updated.fileId, updated)
+    return buildUpdatedZipFileRecord(opened, ranges, 'completed', crc32)
   }
 
   /** Appends Central Directory + EOCD records to the OPFS file and returns its exact sealed length. */
   async finalize(): Promise<bigint> {
-    const ordered = completedZipMembers(this.#entries.values())
+    const size = await this.#writeTail(completedZipMembers(this.#entries.values()))
+    await this.#io.flush()
+    return size
+  }
 
+  async #writeTail(ordered: readonly StoredZipMember[]): Promise<bigint> {
     const tail = new BatchedTailWriter(this.#io, this.#allocatedLength, FINALIZE_WRITE_BATCH_BYTES)
     const centralStart = tail.offset
     let centralBytes = 0n
@@ -364,7 +390,6 @@ export class ProgressiveZipWriter {
     }
     await tail.flush()
     await this.#io.truncate(tail.offset)
-    await this.#io.flush()
     return tail.offset
   }
 }

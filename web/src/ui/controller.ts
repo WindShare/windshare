@@ -538,7 +538,7 @@ export class ReceiverController {
     if (target?.imageBlob === undefined || target.entry.idText !== share.file.id) return null
     const offers = snapshot.output.offers
     if (offers?.kind !== 'ready') return null
-    const choices = [offers.primary, ...offers.alternatives, ...(offers.zip === null ? [] : [offers.zip])]
+    const choices = [offers.primary, ...offers.alternatives]
     return choices.find(choice => choice.backend === 'portable' && choice.artifactKind === 'original-file')?.choiceId ?? null
   }
 
@@ -571,6 +571,8 @@ export class ReceiverController {
     const runtime = this.#receive.getSnapshot()
     return Object.freeze({
       ...snapshot,
+      error: runtime.activation && typeof snapshot.error === 'object' && snapshot.error?.kind === 'save-alternative'
+        ? null : snapshot.error,
       output: presentReceiveOutput(runtime, this.#language()),
       progress: receiverProgressSnapshot(runtime.progress),
       retained: runtime.retained,

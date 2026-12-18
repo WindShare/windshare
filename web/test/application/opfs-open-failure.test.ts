@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, assert, describe, expect, it, vi } from 'vitest'
 import type { BrowseDirectory, JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import { ReceiveCoordinator } from '../../src/application/receive/coordinator'
 import { SaveUnavailableError } from '../../src/application/receive/single-file'
@@ -80,12 +80,14 @@ function makeCoordinatorFixture(input: Readonly<{
   openError: unknown
   availableStorageBytes?: bigint
   estimatedFreeBytes?: () => bigint
+  preferredPackaging?: outputContract.BrowserOutputCapabilities['preferredPackaging']
 }>) {
   vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue(Object.freeze({
     indexedDb: true,
     fsa: false,
     opfs: true,
     portable: true,
+    ...(input.preferredPackaging === undefined ? {} : { preferredPackaging: input.preferredPackaging }),
     availableStorageBytes: input.availableStorageBytes ?? 200n * MIB,
   }))
   const freeBytes = input.estimatedFreeBytes ?? (() => input.availableStorageBytes ?? 200n * MIB)
@@ -201,6 +203,135 @@ describe('OPFS open failure reconciliation and quota failure presentation', () =
 
     await coordinator.dispose()
   })
+
+  it('publishes shortcuts and draft offers from the same quota even when storage changes during inspection', async () => {
+    const file = makeFileEntry(10, 'demo.apk', 80n * MIB)
+    let free = file.expectedSize
+    const { coordinator, joined } = makeCoordinatorFixture({
+      file, openError: undefined, preferredPackaging: 'apk-zip',
+      availableStorageBytes: free, estimatedFreeBytes: () => free,
+    })
+    const inspection = deferred<void>()
+    const inspect = joined.inspectSelection.bind(joined)
+    vi.spyOn(joined, 'inspectSelection').mockImplementationOnce(async (...args) => {
+      await inspection.promise
+      return inspect(...args)
+    })
+    const mismatched: string[] = []
+    const unsubscribe = coordinator.subscribe(() => {
+      const { offers, shortcutArchive } = coordinator.getSnapshot()
+      if (offers?.kind !== 'ready') return
+      const shortcut = shortcutArchive?.(file.name, file.expectedSize)
+      if (offers.primary.suggestedName !== (shortcut?.label.name ?? file.name)) mismatched.push(offers.primary.choiceId)
+    })
+    try {
+      coordinator.warmCapabilities()
+      await waitForSnapshot(coordinator, s => s.capabilitiesState === 'ready')
+      free = 128n * MIB
+      coordinator.refreshOffers(joined)
+      await waitForSnapshot(coordinator, s => s.shortcutArchive?.(file.name, file.expectedSize) != null)
+      inspection.resolve()
+      const ready = await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+      expect(ready.offers).toMatchObject({ primary: { choiceId: 'opfs:zip' } })
+
+      free = file.expectedSize
+      coordinator.warmCapabilities()
+      await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready' && s.offers.primary.choiceId === 'opfs:file')
+      expect(mismatched).toEqual([])
+    } finally {
+      unsubscribe()
+      await coordinator.dispose()
+    }
+  })
+
+  it('replans a shortcut from its source size even when the ZIP and current draft both exceed the portable limit', async () => {
+    const apk = makeFileEntry(5, 'app.apk', outputContract.PORTABLE_MAX_BYTES)
+    const unsupported = new NativeOutputInitializationError(new DOMException('unsupported', 'NotSupportedError'))
+    const { coordinator, joined, rootDir, nextError, createTransferJob } = makeCoordinatorFixture({
+      file: makeFileEntry(6, 'movie.mp4', 80n * MIB),
+      openError: unsupported,
+      preferredPackaging: 'apk-zip',
+    })
+    try {
+      coordinator.refreshOffers(joined)
+      const before = await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+      expect(before.shortcutArchive?.(apk.name, apk.expectedSize)?.label.name).toBe('app.zip')
+      expect(coordinator.startSingleFileDownload(apk, rootDir).kind).toBe('started')
+      expect(await nextError.promise).toBe(unsupported)
+      const after = coordinator.getSnapshot()
+      expect(after.offers).toMatchObject({ kind: 'unavailable', reason: 'portable-limit-exceeded' })
+      expect(after.shortcutArchive?.(apk.name, apk.expectedSize)).toBeNull()
+      expect(createTransferJob).not.toHaveBeenCalled()
+    } finally {
+      await coordinator.dispose()
+    }
+  })
+
+  it('keeps shortcut packaging and persisted download identity consistent on portable retry', async () => {
+    const file = makeFileEntry(7, 'demo.apk', 24n * MIB)
+    const unsupported = new NativeOutputInitializationError(new DOMException('unsupported', 'NotSupportedError'))
+    const { coordinator, joined, rootDir, store, nextError } = makeCoordinatorFixture({
+      file, openError: unsupported, preferredPackaging: 'apk-zip',
+    })
+    try {
+      coordinator.refreshOffers(joined)
+      await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+      expect(coordinator.startSingleFileDownload(file, rootDir).kind).toBe('started')
+      expect(await nextError.promise).toBe(unsupported)
+      const archive = coordinator.getSnapshot().shortcutArchive?.(file.name, file.expectedSize)?.label
+      expect(archive).toEqual({ kind: 'apk-zip', name: 'demo.zip' })
+      expect(coordinator.startSingleFileDownload(file, rootDir, {
+        display: { objectLabel: file.name, createdAtMilliseconds: 1234 },
+      }).kind).toBe('started')
+      const saved = await waitForSnapshot(coordinator, s => s.lifecycle?.kind === 'download-started')
+      expect(saved.display?.objectLabel).toEqual(archive)
+      expect(store.tasks.get(saved.lifecycle!.taskId)).toMatchObject({
+        display: { objectLabel: archive, createdAtMilliseconds: 1234 },
+        lifecycle: { fileName: archive!.name },
+        artifact: { singleFileId: file.idText, singleFilePath: [file.name] },
+      })
+    } finally {
+      await coordinator.dispose()
+    }
+  })
+
+  it.each(['UnknownError', 'QuotaExceededError'])(
+    'allows an explicit portable ZIP retry after %s without disabling OPFS or changing format',
+    async name => {
+      const file = makeFileEntry(8, 'demo.apk', 24n * MIB)
+      const openError = new NativeOutputInitializationError(new DOMException('open failed', name))
+      const { coordinator, joined, createTransferJob, nextError, store } = makeCoordinatorFixture({
+        file, openError, preferredPackaging: 'apk-zip',
+      })
+      try {
+        coordinator.refreshOffers(joined)
+        await waitForSnapshot(coordinator, s => s.offers?.kind === 'ready')
+        expect(coordinator.startDownload('opfs:zip')).toBe(true)
+        const reported = await nextError.promise
+        expect(createTransferJob).not.toHaveBeenCalled()
+        expect(coordinator.getSnapshot().offers).toMatchObject({
+          kind: 'ready', primary: { choiceId: 'opfs:zip' },
+          alternatives: expect.arrayContaining([expect.objectContaining({ choiceId: 'portable:zip' })]),
+        })
+        if (name === 'QuotaExceededError') {
+          const failure = mapReceiverFailure(reported, String)
+          assert(typeof failure !== 'string' && failure.kind === 'save-alternative')
+          expect(failure.choice.choiceId).toBe('portable:zip')
+          failure.retry()
+        } else {
+          expect(reported).toBe(openError)
+          expect(coordinator.startDownload('portable:zip')).toBe(true)
+        }
+        const saved = await waitForSnapshot(coordinator, s => s.lifecycle?.kind === 'download-started')
+        expect(store.tasks.get(saved.lifecycle!.taskId)).toMatchObject({
+          backend: 'portable', artifact: { name: 'demo.zip', singleFileId: file.idText },
+          lifecycle: { kind: 'download-started', retained: false },
+        })
+      } finally {
+        await coordinator.dispose()
+      }
+    },
+  )
 
   it('keeps OPFS enabled when worker open fails with ambiguous UnknownError', async () => {
     const file = makeFileEntry(3, 'video.mp4', 24n * MIB)
