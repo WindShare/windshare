@@ -66,7 +66,13 @@ export class RetainedTaskActions {
   retireShare(share: StoppedShare): Promise<void> {
     return this.#options.storage.run(async access => {
       const store = await access.openStoreOptional()
-      if (store === undefined || this.#options.isDisposed()) return
+      if (this.#options.isDisposed()) return
+      if (store === undefined) {
+        emitOutputTrace(this.#options.outputTrace, 'cleanup', {
+          share_instance_id: share.descriptor?.shareInstanceId, evidence: share.evidence, transition: 'store_unavailable',
+        })
+        return
+      }
       const env = retainedTaskEnvironment(store, this.#envPorts(), this.#options.signal)
       await retireStoppedShare(env, share, record => {
         this.#options.inventory.upsertRecord(record)

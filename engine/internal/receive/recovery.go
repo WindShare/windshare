@@ -581,12 +581,21 @@ func settleRetainedOutput(
 	state.operation = retained.operation.Intent.OperationID()
 	state.shareInstance = retained.operation.Intent.ShareInstance()
 	state.originalScope = retained.operation.RecoveryScope
+	traceSkipped := func(reason string) {
+		if completed.Value.Recovery.ShareStopped() {
+			assessment := completed.Value.StopEvidence().Assess(state.shareInstance, state.originalScope)
+			assessment.traceDecision(taskControl, state.operation, state.shareInstance, "retain", reason)
+		}
+	}
 	control := retained.operation.Control
 	if control == nil {
 		if !completedDirectTreeResult(completed.Value.Transfer) && completed.Value.Recovery.Retention == RetentionNone {
 			state.setRetention(RetentionCheckpoints)
 		}
 		*completed = state.settle()
+		if completed.Value.Recovery.Retention.HasRetainedOutput() {
+			traceSkipped("control_unavailable")
+		}
 		return nil
 	}
 	// Derive on-disk retention directly from the operation's retirement state
@@ -597,6 +606,7 @@ func settleRetainedOutput(
 	case output.OperationCleanupPending:
 		state.setRetention(RetentionCleanupPending)
 		*completed = state.settle()
+		traceSkipped("cleanup_pending")
 		return nil
 	case output.OperationRetired:
 		state.setRetention(RetentionNone)
@@ -618,6 +628,7 @@ func settleRetainedOutput(
 		// erasing Reason, ShareStop, or SourceDrift.
 		state.outputNonIdle = true
 		*completed = state.settle()
+		traceSkipped("output_busy")
 		return nil
 	}
 	*completed = state.settle()
@@ -625,19 +636,19 @@ func settleRetainedOutput(
 	finishedMissingSelection := result.Recovery.Reason == RecoverySelectionMissing &&
 		result.Transfer.OnlyMissingSelectionTargets()
 	uncontinuable := result.Recovery.NeedsNewLink() || finishedMissingSelection
-	stop := result.StopEvidence()
-	if result.Recovery.ShareStopped() && !stop.Covers(state.shareInstance, state.originalScope) {
-		// An authenticated reopen over fewer routes permits transfer but
-		// says nothing about the omitted routes when that session ends.
-		taskControl.Diagnostics.Emit(diagnostics.New("receive.stopped_output_retained", diagnostics.Fields{
-			"operation":         diagnostics.Identity(state.operation.Bytes()),
-			"share_instance_id": diagnostics.Identity(state.shareInstance.Bytes()),
-			"share_stop":        diagnostics.Text(stop.Source.String()),
-			"reason":            diagnostics.Text("unverified_stop_scope"),
-		}))
-		return nil
-	}
-	if !uncontinuable || result.Recovery.NeedsInspection() {
+	if result.Recovery.ShareStopped() {
+		assessment := result.StopEvidence().Assess(state.shareInstance, state.originalScope)
+		if !assessment.Covered() {
+			// A valid resume through fewer routes cannot authorize deletion.
+			assessment.traceDecision(taskControl, state.operation, state.shareInstance, "retain", assessment.Reason())
+			return nil
+		}
+		if result.Recovery.NeedsInspection() {
+			assessment.traceDecision(taskControl, state.operation, state.shareInstance, "retain", "inspection_required")
+			return control
+		}
+		assessment.traceDecision(taskControl, state.operation, state.shareInstance, "retire", assessment.Reason())
+	} else if !uncontinuable || result.Recovery.NeedsInspection() {
 		return control
 	}
 	// Terminal uncontinuable outcomes (confirmed share stop, pure
@@ -669,9 +680,22 @@ func settleRetainedOutput(
 		"source_drift":        diagnostics.Text(result.Recovery.SourceDrift.String()),
 		"inspection_required": diagnostics.Bool(result.Recovery.NeedsInspection()),
 		"cleanup_pending":     diagnostics.Bool(result.Recovery.CleanupPending()),
+		"cleanup_result":      diagnostics.Text(retirementResult(result.Recovery.Retention)),
 		"failed":              diagnostics.Bool(err != nil),
 	}))
 	return nil
+}
+
+// Retention reflects the on-disk outcome even when releasing a handle failed.
+func retirementResult(retention ProgressRetention) string {
+	switch retention {
+	case RetentionNone, RetentionDiscarded:
+		return "removed"
+	case RetentionCleanupPending:
+		return "pending"
+	default:
+		return "failed"
+	}
 }
 
 func discardRetainedOperation(

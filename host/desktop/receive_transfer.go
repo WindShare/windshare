@@ -627,7 +627,12 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult]) {
 	rec := result.Value.Recovery
 	stop := result.Value.StopEvidence()
+	var assessment engine.ReceiveStopAssessment
 	if rec.ShareStopped() {
+		assessment = stop.Assess(tr.shareInstance, tr.originalScope)
+		if !result.Value.Operation.IsZero() {
+			a.logEngineCheckpoint(tr, result, assessment)
+		}
 		a.applyReceiveStopLocked(stop, tr)
 	}
 	tr.hasSourceDrift = rec.HasSourceDrift()
@@ -638,7 +643,7 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		(result.CleanupError != nil && result.Value.CleanupScope != engine.ReceiveCleanupRuntime)
 	tr.continuation = a.resolveTransferContinuationLocked(tr, rec.ShareStopped(), rec.SourceExhausted())
 	if stop.Source == engine.ReceiveShareStopRelays && tr.hasRetainedCheckpoint && !tr.needsInspection &&
-		!rec.SourceExhausted() && !a.isShareInstanceStoppedLocked(tr.shareInstance) && !stop.Covers(tr.shareInstance, tr.originalScope) {
+		!rec.SourceExhausted() && !a.isShareInstanceStoppedLocked(tr.shareInstance) && !assessment.Covered() {
 		tr.continuation = ReceiveContinuationReopenNeeded
 	}
 	tr.retryableAfterInspection = rec.RetryableAfterInspection()

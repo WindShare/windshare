@@ -2,10 +2,14 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -125,6 +129,57 @@ func TestInitialStopEvaluatesOriginalScopeOnRetainedRefresh(t *testing.T) {
 	app.work.Wait()
 	if calls.Load() != 1 || len(app.retainedOps) != 2 || len(app.pendingRetainedStops) != 0 || app.isShareInstanceStoppedLocked(instance) {
 		t.Fatalf("discards=%d retained=%d pending=%d", calls.Load(), len(app.retainedOps), len(app.pendingRetainedStops))
+	}
+}
+
+func TestCheckpointLogsCorrelateStopWithPhysicalOutcome(t *testing.T) {
+	a, ab := stopScopeLinks(t)
+	narrow, wide := receivecontract.NewRecoveryScope(a), receivecontract.NewRecoveryScope(ab)
+	instance := catalog.ShareInstance{5}
+	paused, historical := receivecontract.OperationID{1}, receivecontract.OperationID{2}
+	decisions := make(map[string]map[string]any)
+	var settled map[string]any
+	app := newApplication("scope", dependencies{
+		close: func(context.Context) error { return nil },
+		log: func(event string, data any) {
+			switch event {
+			case "host.receive_stopped_checkpoint_decision":
+				fields := data.(map[string]any)
+				decisions[fields["operation"].(string)] = fields
+			case "host.receive_retained_discard_settled":
+				settled = data.(map[string]any)
+			}
+		},
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			return recovery.DiscardReport{ID: id, Status: recovery.DiscardCleanupPending}, errors.New("private-path")
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+	app.receives["paused"] = &receiveTransferRecord{
+		id: "paused", shareInstance: instance, receiveOpID: paused, originalScope: wide,
+		state: ReceiveTransferPaused, hasRetainedCheckpoint: true,
+	}
+	app.retainedOps = []*retainedReceiveRecord{
+		{opID: historical, shareInstance: instance, originalScope: narrow, state: recovery.OperationResumable},
+		{opID: receivecontract.OperationID{3}, shareInstance: catalog.ShareInstance{6}, state: recovery.OperationResumable},
+	}
+	app.mu.Lock()
+	app.applyReceiveStopLocked(engine.ReceiveStopEvidence{Source: engine.ReceiveShareStopRelays, Scope: narrow}, nil)
+	app.mu.Unlock()
+	app.work.Wait()
+	kept, removed := decisions[diagnostics.EncodeIdentity(paused[:])], decisions[diagnostics.EncodeIdentity(historical[:])]
+	if len(decisions) != 2 || kept["action"] != "retain" || kept["relay_coverage"] != "incomplete" ||
+		removed["action"] != "retire" || removed["relay_coverage"] != "complete" || removed["share_stop"] != "relay_set" {
+		t.Fatalf("stop decisions = %v", decisions)
+	}
+	if settled["operation"] != removed["operation"] || settled["share_instance_id"] != diagnostics.EncodeIdentity(instance[:]) ||
+		settled["cleanup_result"] != "pending" {
+		t.Fatalf("discard outcome = %v", settled)
+	}
+	raw, err := json.Marshal([]any{decisions, settled})
+	scope, _ := narrow.MarshalText()
+	if err != nil || strings.Contains(string(raw), "private-path") || strings.Contains(string(raw), strings.Split(string(scope), ".")[0]) {
+		t.Fatal("checkpoint log exposed a raw error or recovery fingerprint")
 	}
 }
 

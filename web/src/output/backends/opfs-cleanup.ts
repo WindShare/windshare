@@ -37,6 +37,7 @@ export async function reclaimPrivateObject(
     const removed = await removePrivateObject(directory, name)
     emitOutputTrace(trace, 'cleanup', {
       backend: 'origin_private', task_id: taskId, transition: 'completed', removed_files: Number(removed),
+      cleanup_result: removed ? 'removed' : 'already_absent',
     })
   } catch (error) {
     emitOutputTrace(trace, 'cleanup', {
@@ -55,7 +56,10 @@ export async function truncateUnusedZipTail(
   const retainedEnd = completedZipTailOffset(files)
   try {
     const physicalSize = await io.size()
-    if (retainedEnd >= physicalSize) return undefined
+    if (retainedEnd >= physicalSize) {
+      emitOutputTrace(trace, 'cleanup', { backend: 'origin_private', task_id: taskId, transition: 'no_unused_tail' })
+      return undefined
+    }
     await io.truncate(retainedEnd)
     await io.flush()
     emitOutputTrace(trace, 'cleanup', {

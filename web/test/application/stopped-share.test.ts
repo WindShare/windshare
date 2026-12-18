@@ -5,6 +5,7 @@ import { reopenRetainedTask } from '../../src/application/receive/retained'
 import { byteRange } from '../../src/content/geometry'
 import type { OutputSessionHandle } from '../../src/output/backends/contract'
 import { exportPartialOPFSZip, openNewOPFSSession, OPFS_TASKS_DIRECTORY } from '../../src/output/backends/opfs'
+import type { OutputTraceEvent } from '../../src/output/diagnostics'
 import { ReceiveStore } from '../../src/output/store/database'
 import { ReceiverConnectionState } from '../../src/receiver/connection-state'
 import { RelayRecovery } from '../../src/receiver/relay-selection/recovery'
@@ -30,7 +31,9 @@ function fixture(memory = new MemoryReceiveStore(), current = ab) {
   const { root, env } = createMemoryOPFSEnv()
   const { windowPort } = createMockDownloadWindow()
   const joined = { descriptor: { shareInstanceId: 'share', syntheticRootId: 'root' }, recoveryScope: current } as JoinedBrowserShare
+  const events: OutputTraceEvent[] = []
   const coordinator = new ReceiveCoordinator({
+    outputTrace: { current: event => { events.push(event) } },
     windowPort: { ...windowPort, indexedDB: { open: vi.fn() } as unknown as IDBFactory },
     opfsEnv: env, currentJoinedShare: () => joined,
   })
@@ -45,7 +48,8 @@ function fixture(memory = new MemoryReceiveStore(), current = ab) {
     store, env, windowPort,
   })
   const object = (id: string) => root.dirs.get(OPFS_TASKS_DIRECTORY)?.files.get(id + '.part')
-  return { coordinator, store, env, windowPort, open, object, joined }
+  const cleanup = () => events.filter(event => event.eventName === 'cleanup').map(event => event.payload)
+  return { coordinator, store, env, windowPort, open, object, joined, cleanup }
 }
 
 async function write(session: OutputSessionHandle, name: string, complete = false) {
@@ -112,7 +116,7 @@ describe('confirmed share stop and retained output', () => {
   })
 
   it('retires only covered tasks and accepts stronger sender evidence on the same joined share', async () => {
-    const { coordinator, store, open, object } = fixture(undefined, a)
+    const { coordinator, store, open, object, cleanup } = fixture(undefined, a)
     await pause(await open('both', false, 'share', ab))
     await pause(await open('one', false, 'share', a))
     await pause(await open('legacy', false, 'share', null))
@@ -120,12 +124,24 @@ describe('confirmed share stop and retained output', () => {
     await coordinator.observeConnection(relaysStopped)
     expect(coordinator.startBlockedReason()).toBe('shareEnded')
     expect(object('one')).toBeUndefined()
+    const decision = (taskId: string) => cleanup().findLast(event =>
+      event.task_id === taskId && event.transition === 'checkpoint_decision')
+    expect(decision('both')).toMatchObject({
+      share_instance_id: 'share', action: 'retain', evidence: 'all-relays-stopped',
+      relay_coverage: 'incomplete', reason: 'original-relays-not-covered',
+    })
+    expect(decision('legacy')).toMatchObject({ relay_coverage: 'unknown', reason: 'original-scope-missing' })
+    expect(decision('conflict')).toMatchObject({ relay_coverage: 'unknown', reason: 'share-mismatch' })
+    expect(decision('one')).toMatchObject({ action: 'retire', relay_coverage: 'complete' })
+    expect(cleanup()).toContainEqual(expect.objectContaining({ task_id: 'one', cleanup_result: 'removed' }))
+    expect(JSON.stringify(cleanup())).not.toContain('local')
     for (const id of ['both', 'legacy', 'conflict']) {
       expect(object(id)?.bytes).toEqual(bytes)
       expect((await store.getTask(id))?.lifecycle.kind).toBe('paused')
     }
     await coordinator.observeConnection(stopped)
     expect(object('both')).toBeUndefined()
+    expect(decision('both')).toMatchObject({ evidence: 'sender-stopped', relay_coverage: 'not_applicable' })
     expect(object('legacy')).toBeUndefined()
     expect(object('conflict')?.bytes).toEqual(bytes)
     await coordinator.dispose()
@@ -239,7 +255,7 @@ describe('confirmed share stop and retained output', () => {
 
   it('leaves explicit cleanup available when directory permission would require a prompt', async () => {
     const { memory, parent, session, open, root } = await openFolderFixture()
-    const { coordinator, store } = fixture(memory)
+    const { coordinator, store, cleanup } = fixture(memory)
     const file = await open('file')
     await file.writeAt(0n, bytes)
     await file.pause([byteRange(0n, 4n)])
@@ -249,6 +265,7 @@ describe('confirmed share stop and retained output', () => {
     const prompt = vi.spyOn(parent, 'requestPermission')
     await coordinator.observeConnection(stopped)
     expect(prompt).not.toHaveBeenCalled()
+    expect(cleanup()).toContainEqual(expect.objectContaining({ task_id: 'task', transition: 'permission_denied' }))
     expect((await root.getFileHandle('file')).bytes).toEqual(bytes)
     expect((await store.getTask('task'))?.lifecycle).toMatchObject({ kind: 'failed', cleanupPending: true })
     await coordinator.dispose()

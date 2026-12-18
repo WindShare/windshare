@@ -68,10 +68,11 @@ describe('relay interruptions during resumable transfers', () => {
     expect(result.status).toBe(expected)
     if (expected === 'paused') {
       if (decision === 'ended') {
-        expect(result.interruptedOutput).toEqual({
-          action: 'retain',
-          reason: original && original.share !== current.share ? 'share-mismatch' : 'unverified-relay-coverage',
-        })
+        let reason = 'original-relays-not-covered'
+        if (!original) reason = 'original-scope-missing'
+        else if (original.share !== current.share) reason = 'share-mismatch'
+        const evidence = Object.values(current.outcomes).includes('senderStopped') ? 'sender-stopped' : 'all-relays-stopped'
+        expect(result.interruptedOutput).toEqual({ action: 'retain', reason, evidence })
       }
       expect(pause).toHaveBeenCalledWith([byteRange(0n, 4n)])
       expect(abort).not.toHaveBeenCalled()

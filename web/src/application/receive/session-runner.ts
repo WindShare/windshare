@@ -1,9 +1,10 @@
 import type { FrozenSelectionPolicy } from '../../catalog/selection'
 import type { ReceiveOperationDisplay } from '../../output/model'
 import type { OutputSessionHandle } from '../../output/backends/contract'
-import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
+import { emitOutputTrace, interruptionFields, type OutputTraceSource } from '../../output/diagnostics'
 import type { ReceiveTaskRecord } from '../../output/store/types'
 import type { DiscoveryPathHint } from '../../transfer/discovery'
+import { classifyNativeError } from '../../transfer/fault'
 import type { TransferJobResult } from '../../transfer/job'
 import type { TransferProgress } from '../../transfer/progress'
 import type { ReceiveLifecycleState, SafeRenamedSummary } from '../../transfer/state'
@@ -174,7 +175,7 @@ export class ReceiveSessionRunner {
       if (result.interruptedOutput !== undefined) {
         emitOutputTrace(this.#outputTrace, 'checkpoint', {
           task_id: session.taskId, share_instance_id: joined.descriptor.shareInstanceId,
-          transition: 'interruption_decision', ...result.interruptedOutput,
+          transition: 'interruption_decision', ...interruptionFields(result.interruptedOutput),
         })
       }
       unsubscribeSafeRenamed?.()
@@ -217,7 +218,18 @@ export class ReceiveSessionRunner {
       this.#workspace.markFinalizing()
       this.#publish()
     }
-    const settled = await session.settle(result)
+    let settled: ReceiveTaskRecord
+    try {
+      settled = await session.settle(result)
+    } catch (error) {
+      if (result.interruptedOutput?.action === 'retire') {
+        emitOutputTrace(this.#outputTrace, 'settlement', {
+          task_id: session.taskId, share_instance_id: session.record?.shareInstance,
+          transition: 'failed', error_class: classifyNativeError(error), ...interruptionFields(result.interruptedOutput),
+        })
+      }
+      throw error
+    }
     this.#onSettledRecord(settled)
     this.#workspace.applySettled(settled)
   }

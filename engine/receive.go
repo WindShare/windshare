@@ -18,6 +18,7 @@ type ReceiveRecoveryAction = receive.RecoveryAction
 type ReceiveRecoveryReason = receive.RecoveryReason
 type ReceiveShareStopSource = receive.ShareStopSource
 type ReceiveStopEvidence = receive.StopEvidence
+type ReceiveStopAssessment = receive.StopAssessment
 type ReceiveSourceDriftState = receive.SourceDriftState
 type ReceiveRecoveryOutcome = receive.RecoveryOutcome
 type ReceiveProgressRetention = receive.ProgressRetention

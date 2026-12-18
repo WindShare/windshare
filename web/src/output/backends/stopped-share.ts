@@ -25,7 +25,10 @@ export async function settleStoppedShareTask(
 ): Promise<ReceiveTaskRecord> {
   const { store, trace } = ports
   const { taskId, backend, target } = task
-  if (backend === 'portable' || backend !== target.kind) return task
+  if (backend === 'portable' || backend !== target.kind) {
+    emitOutputTrace(trace, 'cleanup', { task_id: taskId, transition: 'skipped', reason: 'invalid_backend' })
+    return task
+  }
   const files = await store.listTaskFiles(taskId)
   const stored = summarizeStoredTaskFiles(files)
   const lifecycle = retiredLifecycle(task, stored)
@@ -54,6 +57,7 @@ export async function settleStoppedShareTask(
         record: { ...record, target }, rootHandle, files, initialSafe, store, diagnostics, directories: [],
       })
     }
+    emitOutputTrace(trace, 'cleanup', { task_id: taskId, backend: diagnostics.backend, transition: 'not_needed' })
   } catch (error) {
     emitOutputTrace(trace, 'cleanup', {
       backend: diagnostics.backend, task_id: taskId, transition: 'deferred', error_class: classifyNativeError(error),
@@ -89,7 +93,13 @@ async function reclaimStoppedOPFS(
   if (target.kind !== 'opfs') return record
   const { store, trace } = ports
   // Large partial exports retain live File slices even after the download handoff releases the lock.
-  if (lifecycle.kind === 'partial' && (stored.completedBytes > PARTIAL_ZIP_DETACH_MAX_BYTES || !stored.hasUnfinished)) return record
+  if (lifecycle.kind === 'partial' && (stored.completedBytes > PARTIAL_ZIP_DETACH_MAX_BYTES || !stored.hasUnfinished)) {
+    emitOutputTrace(trace, 'cleanup', {
+      backend: 'origin_private', task_id: taskId, transition: 'skipped',
+      reason: stored.hasUnfinished ? 'preserve_zip_export' : 'no_unfinished_entries',
+    })
+    return record
+  }
   const env = ports.opfs()
   const directory = await (await env.getRootDirectory()).getDirectoryHandle(OPFS_TASKS_DIRECTORY)
   if (lifecycle.kind === 'failed') {

@@ -18,7 +18,12 @@ export interface CheckpointScopes {
 
 export type CheckpointDecision =
   | { readonly action: 'retire'; readonly reason: ShareStopEvidence }
-  | { readonly action: 'retain'; readonly reason: 'share-mismatch' | 'unverified-relay-coverage' }
+  | { readonly action: 'retain'; readonly reason: 'share-mismatch'; readonly evidence: ShareStopEvidence }
+  | {
+    readonly action: 'retain'
+    readonly evidence: 'all-relays-stopped'
+    readonly reason: 'original-scope-missing' | 'link-scope-missing' | 'original-relays-not-covered'
+  }
 
 const text = new TextEncoder()
 const domain = text.encode('windshare/receive/recovery-scope\0\x01')
@@ -48,13 +53,16 @@ export function checkpointDecision(evidence: ShareStopEvidence, scopes?: Checkpo
   const current = scopes?.current
   const original = scopes?.original
   if (original !== undefined && current !== undefined && original?.share !== current.share) {
-    return { action: 'retain', reason: 'share-mismatch' }
+    return { action: 'retain', reason: 'share-mismatch', evidence }
   }
-  if (evidence === 'all-relays-stopped' && (
-    !current || !original || !Array.isArray(original.candidates) || original.candidates.length === 0 ||
-    !original.candidates.every(candidate => current.candidates.includes(candidate))
-  )) {
-    return { action: 'retain', reason: 'unverified-relay-coverage' }
+  if (evidence === 'all-relays-stopped') {
+    if (!original || !Array.isArray(original.candidates) || original.candidates.length === 0) {
+      return { action: 'retain', evidence, reason: 'original-scope-missing' }
+    }
+    if (!current) return { action: 'retain', evidence, reason: 'link-scope-missing' }
+    if (!original.candidates.every(candidate => current.candidates.includes(candidate))) {
+      return { action: 'retain', evidence, reason: 'original-relays-not-covered' }
+    }
   }
   return { action: 'retire', reason: evidence }
 }

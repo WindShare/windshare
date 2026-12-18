@@ -7,6 +7,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -37,19 +38,20 @@ func TestStopEvidenceGovernsSavedOperationSettlement(t *testing.T) {
 	relayStop := relayset.ErrReceiverShareStopped
 	lookupErr := errors.New("cannot read destination")
 	for _, test := range []struct {
-		name         string
-		stop         error
-		instance     catalog.ShareInstance
-		bound        bool
-		missingScope bool
-		lookupErr    error
-		want         ProgressRetention
+		name             string
+		stop             error
+		instance         catalog.ShareInstance
+		bound            bool
+		missingScope     bool
+		lookupErr        error
+		want             ProgressRetention
+		reason, coverage string
 	}{
-		{name: "sender stop covers all routes", stop: senderStop, want: RetentionDiscarded},
+		{name: "sender stop covers all routes", stop: senderStop, want: RetentionDiscarded, reason: "authenticated_sender", coverage: "not_applicable"},
 		{name: "other instance", stop: senderStop, instance: catalog.ShareInstance{99}, want: RetentionNone},
-		{name: "unowned reduced relay set", stop: relayStop, want: RetentionNone},
-		{name: "reopened through fewer routes", stop: relayStop, bound: true, want: RetentionCheckpoints},
-		{name: "missing saved scope", stop: relayStop, bound: true, missingScope: true, want: RetentionCheckpoints},
+		{name: "unowned reduced relay set", stop: relayStop, want: RetentionNone, reason: "original_relays_not_covered", coverage: "incomplete"},
+		{name: "reopened through fewer routes", stop: relayStop, bound: true, want: RetentionCheckpoints, reason: "original_relays_not_covered", coverage: "incomplete"},
+		{name: "missing saved scope", stop: relayStop, bound: true, missingScope: true, want: RetentionCheckpoints, reason: "original_scope_missing", coverage: "unknown"},
 		{name: "lookup failure preserves stop", stop: relayStop, lookupErr: lookupErr, want: RetentionNone},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -60,15 +62,41 @@ func TestStopEvidenceGovernsSavedOperationSettlement(t *testing.T) {
 				prepared.scope = prepared.operation.RecoveryScope
 				prepared.operation.RecoveryScope = receivecontract.RecoveryScope{}
 			}
+			intent := prepared.operation.Intent
 			if !test.bound {
 				prepared.authority = &savedOutputAuthority{owner, *prepared.operation, test.lookupErr}
 				prepared.operation = nil
 			}
-			request := Request{Capability: narrowed, Connectivity: ConnectivityRelayOnly}
+			stream, err := diagnostics.NewStream(16, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := Request{Capability: narrowed, Connectivity: ConnectivityRelayOnly, Diagnostics: stream.Sink()}
 			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 				*retained = prepared
 				return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure, failure: Failure{Cause: test.stop}, shareInstance: test.instance})
 			})
+			stream.Close()
+			var records []diagnostics.Record
+			for record := range stream.Records() {
+				records = append(records, record)
+			}
+			decision, found := findDiagnosticRecord(records, "receive.stopped_output_decision")
+			fields := decision.Payload()
+			if found != (test.reason != "") || fields.Get("reason").Text() != test.reason ||
+				fields.Get("relay_coverage").Text() != test.coverage {
+				t.Fatalf("unexpected decision: %+v", fields)
+			}
+			if found && (fields.Get("operation").Text() != diagnostics.EncodeIdentity(intent.OperationID().Bytes()) ||
+				fields.Get("share_instance_id").Text() != diagnostics.EncodeIdentity(intent.ShareInstance().Bytes()) ||
+				fields.Get("share_stop").Text() != completed.Value.Recovery.ShareStop.String()) {
+				t.Fatalf("lost checkpoint identity or evidence: %+v", fields)
+			}
+			retirement, retired := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
+			if retired != (owner.discards > 0) || (retired && (retirement.Payload().Get("cleanup_result").Text() != "removed" ||
+				retirement.Payload().Get("operation").Text() != fields.Get("operation").Text())) {
+				t.Fatalf("cleanup does not match decision: %+v", retirement)
+			}
 			stop := completed.Value.StopEvidence()
 			if !stop.Scope.Covers(prepared.scope) || !prepared.scope.Covers(stop.Scope) {
 				t.Fatal("settlement lost the current link scope")
