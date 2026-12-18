@@ -1,6 +1,5 @@
 import { CatalogPageStoreError } from '../catalog/page-store'
 import { DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT } from '../protocol/operation-codes'
-import { BlockLaneAttemptsError } from '../content/broker'
 import { RevisionEvidenceUnavailableError } from '../content/revision-comparison'
 import {
   isPermanentDirectoryError,
@@ -10,27 +9,7 @@ import {
   isSourceBusyError,
   isStaleDirectoryError,
 } from '../content/remote-errors'
-import {
-  RevisionCapacityBusyError,
-  requiresRevisionLeaseReplacement,
-} from '../content/session-services'
-import { BandwidthWaitError } from '../contracts/capacity'
-import { GenerationRecoveryExhaustedError } from '../receiver/generation-recovery'
-import {
-  isRelayAccessDenied,
-  RelayCooldownError,
-  isTerminalRecoveryFailure,
-} from '../receiver/recovery-failure'
-import { RelayEndpointFailure } from '../receiver/relay-selection/race'
-import { LaneAdmissionTransportError } from '../session/lane-admission'
-import { OperationRetryError, SessionHandshakeTimeoutError, SessionRuntimeError } from '../session/runtime-types'
-import { RelayHeartbeatError } from '../transport/relay/heartbeat'
-import { RelayReceiverError } from '../transport/relay/receiver'
-import {
-  WebRTCChannelClosedError,
-  WebRTCRemoteClosedError,
-  WebRTCTransportError,
-} from '../transport/webrtc/errors'
+import { isRelayAccessDenied, recoveryDisposition } from '../receiver/recovery-failure'
 import {
   DOM_ERROR_CLASSES,
   isQuotaExceededErrorName,
@@ -308,42 +287,10 @@ export function isBrowserCatalogStoreExhausted(error: unknown): boolean {
     error.storeExhausted
 }
 
-const MAX_INTERRUPTION_INSPECTION_DEPTH = 8
-
-/**
- * Classifies transient transport, lane, session-recovery, and exhausted remote
- * revision-budget interruptions (capacity backpressure or lease replacement)
- * that should pause resumable backends rather than aborting saved progress.
- * Confirmed share stops, protocol violations, revision drift, and local I/O
- * faults return false so they keep their terminal semantics.
- */
-export function isRecoverableTransferInterruption(error: unknown, depth = 0): boolean {
-  if (depth >= MAX_INTERRUPTION_INSPECTION_DEPTH) return false
-  if (error instanceof BlockLaneAttemptsError) return !isRelayAccessDenied(error)
-  if (error instanceof RevisionCapacityBusyError || requiresRevisionLeaseReplacement(error)) return true
-  if (error instanceof RelayEndpointFailure) {
-    return isRecoverableTransferInterruption(error.cause, depth + 1)
-  }
-  if (error instanceof AggregateError) {
-    return error.errors.length > 0 && error.errors.every(cause => isRecoverableTransferInterruption(cause, depth + 1))
-  }
-  if (error instanceof RelayReceiverError) return !isTerminalRecoveryFailure(error)
-  return isTransientLaneOrTransportError(error)
-}
-
-function isTransientLaneOrTransportError(error: unknown): boolean {
-  if (error instanceof SessionRuntimeError) return error.scope === 'lane'
-  if (error instanceof DOMException && error.name === 'TimeoutError') return true
-  return error instanceof BandwidthWaitError ||
-    error instanceof OperationRetryError ||
-    error instanceof RelayHeartbeatError ||
-    error instanceof SessionHandshakeTimeoutError ||
-    error instanceof LaneAdmissionTransportError ||
-    error instanceof GenerationRecoveryExhaustedError ||
-    error instanceof RelayCooldownError ||
-    error instanceof WebRTCTransportError ||
-    error instanceof WebRTCRemoteClosedError ||
-    error instanceof WebRTCChannelClosedError
+/** Only positive recovery evidence permits suspending output. Unknown errors
+ * may be local I/O failures and must follow normal file failure handling. */
+export function isRecoverableTransferInterruption(error: unknown): boolean {
+  return recoveryDisposition(error) === 'retry'
 }
 
 const MAX_NATIVE_CAUSE_DEPTH = 8

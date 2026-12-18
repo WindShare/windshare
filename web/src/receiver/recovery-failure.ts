@@ -2,7 +2,13 @@ import { BandwidthWaitError } from '../contracts/capacity'
 import { RelayEndpointFailure } from './relay-selection/race'
 import { BlockLaneAttemptsError } from '../content/broker'
 import { BlockInactivityTimeoutError } from '../content/scheduling/block-response-wait'
-import { OperationRetryError, type SessionLaneIdentity, SenderStoppedError, SessionRuntimeError } from '../session/runtime-types'
+import { RevisionCapacityBusyError, requiresRevisionLeaseReplacement } from '../content/session-services'
+import { GenerationRecoveryExhaustedError } from './generation-recovery'
+import {
+  OperationRetryError, type SessionLaneIdentity, SenderStoppedError, SessionHandshakeTimeoutError, SessionRuntimeError,
+} from '../session/runtime-types'
+import { RelayHeartbeatError } from '../transport/relay/heartbeat'
+import { WebRTCChannelClosedError, WebRTCRemoteClosedError, WebRTCTransportError } from '../transport/webrtc/errors'
 import { RelayReceiverError } from '../transport/relay/receiver'
 import { RELAY_ERROR, RelayProtocolError, type RelayErrorCode } from '../transport/relay/protocol'
 import { SenderObjectError } from '../crypto/sender-object'
@@ -17,33 +23,91 @@ export class StaleShareInstanceError extends Error {
   }
 }
 
-// An authenticated sender decision applies across routes. Relay decisions
-// require agreement, including every member of a nested discovery failure.
-type EndEvidence = 'sender-stopped' | 'relays-stopped' | 'share-replaced'
+type ShareFailure = 'sender-stopped' | 'share-replaced' | 'session-failed'
+export type RelayRejection = 'relay-stopped' | 'access-denied' | 'rejected'
+export type RecoveryDisposition = ShareFailure | RelayRejection | 'retry' | 'unclassified'
 
-function endEvidence(error: unknown): EndEvidence | null {
-  if (error instanceof RelayEndpointFailure) return endEvidence(error.cause)
+const MAX_RECOVERY_DEPTH = 8
+
+export function isRelayRejection(reason: RecoveryDisposition): reason is RelayRejection {
+  return reason === 'relay-stopped' || reason === 'access-denied' || reason === 'rejected'
+}
+
+export function isShareWide(reason: RecoveryDisposition): reason is ShareFailure {
+  return reason === 'sender-stopped' || reason === 'share-replaced' || reason === 'session-failed'
+}
+
+function combineFailures(reasons: readonly RecoveryDisposition[]): RecoveryDisposition {
+  // Authenticated decisions apply across routes. One endpoint rejection can
+  // only retire that endpoint, even when discovery nests several races.
+  if (reasons.includes('share-replaced')) return 'share-replaced'
+  if (reasons.includes('sender-stopped')) return 'sender-stopped'
+  if (reasons.includes('session-failed')) return 'session-failed'
+  if (reasons.length === 0 || reasons.includes('unclassified')) return 'unclassified'
+  if (reasons.includes('retry')) return 'retry'
+  if (reasons.every(reason => reason === 'relay-stopped')) return 'relay-stopped'
+  if (reasons.every(reason => reason === 'access-denied')) return 'access-denied'
+  return 'rejected'
+}
+
+const RETRYABLE_RELAY_CODES: ReadonlySet<RelayErrorCode> = new Set([
+  RELAY_ERROR.notFound, RELAY_ERROR.starting, RELAY_ERROR.admission,
+  RELAY_ERROR.accessUnavailable, RELAY_ERROR.challengeExpired,
+])
+
+function isTransientInterruption(error: unknown): boolean {
+  return isLaneRecoveryFailure(error) ||
+    error instanceof RevisionCapacityBusyError || requiresRevisionLeaseReplacement(error) ||
+    (error instanceof DOMException && error.name === 'TimeoutError') ||
+    error instanceof RelayHeartbeatError ||
+    error instanceof SessionHandshakeTimeoutError ||
+    error instanceof GenerationRecoveryExhaustedError ||
+    error instanceof RelayCooldownError ||
+    error instanceof WebRTCTransportError ||
+    error instanceof WebRTCRemoteClosedError ||
+    error instanceof WebRTCChannelClosedError
+}
+
+function relayDisposition(code: RelayErrorCode | undefined): RecoveryDisposition {
+  if (code === RELAY_ERROR.stopped) return 'relay-stopped'
+  if (code === RELAY_ERROR.accessDenied) return 'access-denied'
+  return code === undefined || RETRYABLE_RELAY_CODES.has(code) ? 'retry' : 'rejected'
+}
+
+/** Unknown failures can be retried during connection setup. Outside a relay
+ * attempt they may belong to local storage and must retain their own policy. */
+export function recoveryDisposition(error: unknown): RecoveryDisposition {
+  return inspectFailure(error, 0)
+}
+
+function inspectFailure(error: unknown, depth: number): RecoveryDisposition {
+  if (depth >= MAX_RECOVERY_DEPTH) return 'unclassified'
+  if (error instanceof RelayEndpointFailure) {
+    const cause = inspectFailure(error.cause, depth + 1)
+    return cause === 'unclassified' ? 'retry' : cause
+  }
+  if (error instanceof AggregateError) {
+    const result = combineFailures(error.errors.map(cause => inspectFailure(cause, depth + 1)))
+    // Exhausting block lanes is itself a transport interruption, even when
+    // the individual channels closed without a typed cause.
+    return result === 'unclassified' && error instanceof BlockLaneAttemptsError ? 'retry' : result
+  }
   if (error instanceof SenderStoppedError) return 'sender-stopped'
   if (error instanceof StaleShareInstanceError) return 'share-replaced'
-  if (error instanceof RelayReceiverError && error.relayError?.code === RELAY_ERROR.stopped) return 'relays-stopped'
-  if (error instanceof AggregateError) {
-    const reasons = error.errors.map(endEvidence)
-    if (reasons.includes('share-replaced')) return 'share-replaced'
-    if (reasons.includes('sender-stopped')) return 'sender-stopped'
-    if (reasons.length > 0 && reasons.every(reason => reason === 'relays-stopped')) return 'relays-stopped'
-  }
-  return null
+  if (isSessionFailure(error)) return 'session-failed'
+  if (isRejectedRelayData(error)) return 'rejected'
+  if (error instanceof RelayReceiverError) return relayDisposition(error.relayError?.code)
+  return isTransientInterruption(error) ? 'retry' : 'unclassified'
 }
 
 export function confirmedShareEnd(error: unknown): 'share-replaced' | 'share-stopped' | null {
-  const evidence = endEvidence(error)
-  return evidence === 'sender-stopped' || evidence === 'relays-stopped' ? 'share-stopped' : evidence
+  const reason = recoveryDisposition(error)
+  if (reason === 'share-replaced') return reason
+  return reason === 'sender-stopped' || reason === 'relay-stopped' ? 'share-stopped' : null
 }
 
 export function isRelayAccessDenied(error: unknown): boolean {
-  if (error instanceof RelayEndpointFailure) return isRelayAccessDenied(error.cause)
-  if (error instanceof AggregateError) return error.errors.length > 0 && error.errors.every(isRelayAccessDenied)
-  return error instanceof RelayReceiverError && error.relayError?.code === RELAY_ERROR.accessDenied
+  return recoveryDisposition(error) === 'access-denied'
 }
 
 /**
@@ -67,23 +131,12 @@ export function isDescriptorAuthenticationFailure(error: unknown): boolean {
 }
 
 export function isTerminalRecoveryFailure(error: unknown): boolean {
-  if (error instanceof RelayEndpointFailure) return isTerminalRecoveryFailure(error.cause)
-  if (error instanceof AggregateError) {
-    return error.errors.some(isShareRecoveryFailure) ||
-      (error.errors.length > 0 && error.errors.every(isTerminalRecoveryFailure))
-  }
-  return isShareRecoveryFailure(error) || isRejectedRelayData(error) ||
-    (error instanceof RelayReceiverError && error.relayError !== undefined &&
-      ![RELAY_ERROR.notFound, RELAY_ERROR.starting, RELAY_ERROR.admission, RELAY_ERROR.accessUnavailable,
-        RELAY_ERROR.challengeExpired].some(code => code === error.relayError?.code))
+  const reason = recoveryDisposition(error)
+  return isShareWide(reason) || isRelayRejection(reason)
 }
 
 export function isShareRecoveryFailure(error: unknown): boolean {
-  if (error instanceof RelayEndpointFailure) return isShareRecoveryFailure(error.cause)
-  if (error instanceof AggregateError) return error.errors.some(isShareRecoveryFailure)
-  // Unverified endpoint data cannot revoke a healthy authenticated session.
-  // Only descriptor continuity checks and the established session own that authority.
-  return error instanceof StaleShareInstanceError || isSessionFailure(error)
+  return isShareWide(recoveryDisposition(error))
 }
 
 function isRejectedRelayData(error: unknown): boolean {
@@ -93,7 +146,7 @@ function isRejectedRelayData(error: unknown): boolean {
 }
 
 export function recoveryBandwidthWait(error: unknown, depth = 0): number {
-  if (depth >= 8) return 0
+  if (depth >= MAX_RECOVERY_DEPTH) return 0
   if (error instanceof BandwidthWaitError) return error.retryAfterMilliseconds
   if (error instanceof AggregateError) return Math.max(0, ...error.errors.map(cause => recoveryBandwidthWait(cause, depth + 1)))
   return error instanceof Error ? recoveryBandwidthWait(error.cause, depth + 1) : 0
@@ -144,7 +197,7 @@ function relayRetryReason(code: RelayErrorCode): 'server' | 'share_not_ready' {
 
 export function recoveryRetry(error: unknown, now: number, depth = 0): RecoveryRetry | undefined {
   // A relay race delegates endpoint-scoped waits to the owner of its candidates.
-  if (depth >= 8 || error instanceof RelayEndpointFailure) return undefined
+  if (depth >= MAX_RECOVERY_DEPTH || error instanceof RelayEndpointFailure) return undefined
   if (error instanceof RelayCooldownError) return error.retry
   if (error instanceof BandwidthWaitError) return { retryAt: now + error.retryAfterMilliseconds, reason: 'bandwidth' }
   if (error instanceof AggregateError) {
@@ -201,7 +254,7 @@ export function isLaneRecoveryFailure(error: unknown): boolean {
 }
 
 export function hasBlockInactivityTimeout(error: unknown, depth = 0): boolean {
-  if (depth >= 8) return false
+  if (depth >= MAX_RECOVERY_DEPTH) return false
   if (error instanceof BlockInactivityTimeoutError) return true
   if (error instanceof BlockLaneAttemptsError || error instanceof AggregateError) {
     return error.errors.some(cause => hasBlockInactivityTimeout(cause, depth + 1))
@@ -216,7 +269,7 @@ export function stalledBlockLanes(error: unknown): readonly SessionLaneIdentity[
 }
 
 function collectStalledLanes(error: unknown, lanes: Map<string, SessionLaneIdentity>, depth: number): void {
-  if (depth >= 8) return
+  if (depth >= MAX_RECOVERY_DEPTH) return
   if (error instanceof BlockInactivityTimeoutError) {
     if (error.lane !== undefined) {
       const key = `${error.lane.laneId}:${error.lane.laneEpoch}`

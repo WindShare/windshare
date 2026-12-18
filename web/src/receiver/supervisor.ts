@@ -382,7 +382,7 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
     }
     generation.lanes.requests.remove(change.laneId, change.laneEpoch)
     if (change.type === 'unavailable') {
-      if (generation.session.availableLaneIds().length === 0) this.connection.reconnecting({ kind: 'connecting' })
+      if (generation.session.availableLaneIds().length === 0) this.#reconnecting({ kind: 'connecting' })
       this.#wakeWaiters()
       return
     }
@@ -519,7 +519,7 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
     }
     this.#observeRecoveryError(error)
     const now = this.#clock.now()
-    const retry = latestRecoveryRetry(this.#factory.nextRelayRetry?.(), recoveryRetry(error, now))
+    const retry = latestRecoveryRetry(this.#factory.relayRecovery?.nextRetry(), recoveryRetry(error, now))
     this.#recoveryPhase = error instanceof GenerationRecoveryExhaustedError || retry?.reason === 'bandwidth'
       ? 'waiting' : reconnectPhase(this.#recoveryAttempt, now - startedAt)
     const capacityDelay = this.#generationRecovery.nextCapacityMilliseconds(now)
@@ -553,7 +553,7 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
     if (remaining <= 0) return
     // Honor the relay's polling floor after a manual retry click without
     // surfacing a misleading service-cooldown status.
-    this.connection.reconnecting({ kind: 'connecting' })
+    this.#reconnecting({ kind: 'connecting' })
     this.#traceConnection({ transition: 'waiting', delayMilliseconds: remaining,
       waitReason: 'share_not_ready', failure })
     await this.#clock.sleep(remaining, this.#lifetime.signal)
@@ -569,18 +569,22 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
     const wait = activity.reason === 'backoff'
       ? this.#recoveryWake.sleep(this.#clock, milliseconds, this.#lifetime.signal)
       : this.#clock.sleep(milliseconds, this.#lifetime.signal)
-    this.connection.reconnecting(activity)
+    this.#reconnecting(activity)
     this.#traceConnection({ transition: 'waiting', delayMilliseconds: milliseconds,
       waitReason, failure })
     await wait
   }
 
+  #reconnecting(activity: ReceiverReconnectActivity): void {
+    this.connection.reconnecting({ ...activity, ...this.#factory.relayRecovery?.waitContext })
+  }
+
   async #replaceGeneration(previous: ReceiverGeneration): Promise<void> {
-    const retry = this.#factory.nextRelayRetry?.()
+    const retry = this.#factory.relayRecovery?.nextRetry()
     if (retry !== undefined) throw new RelayCooldownError(retry)
     const reservation = this.#generationRecovery.reserve(this.#clock.now())
     this.#recoveryAttempt += 1
-    this.connection.reconnecting({ kind: 'connecting' })
+    this.#reconnecting({ kind: 'connecting' })
     this.#traceConnection({ transition: 'attempt_started' })
     const core = await runGenerationRecovery({
       reservation,

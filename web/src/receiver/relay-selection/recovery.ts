@@ -4,12 +4,16 @@ import {
 import { firstUsableRelay, RelayEndpointFailure } from './race'
 import { systemReconnectClock, type ReconnectClock } from '../recovery-clock'
 import {
-  earliestRecoveryRetry, isShareRecoveryFailure, isTerminalRecoveryFailure, latestRecoveryRetry,
-  recoveryRetry, RelayCooldownError, type RecoveryRetry,
+  earliestRecoveryRetry, isRelayRejection, isShareRecoveryFailure, isShareWide, isTerminalRecoveryFailure,
+  latestRecoveryRetry, recoveryDisposition, recoveryRetry, RelayCooldownError, type RecoveryRetry, type RelayRejection,
 } from '../recovery-failure'
 
+export interface RelayWaitContext {
+  readonly relayReport?: 'partial-stop'
+}
+
 type EndpointRejection =
-  | { readonly kind: 'terminal'; readonly failure: RelayEndpointFailure }
+  | { readonly kind: 'terminal'; readonly reason: RelayRejection; readonly failure: RelayEndpointFailure }
   | { readonly kind: 'cooldown'; readonly failure: RelayEndpointFailure; readonly retry: RecoveryRetry }
 
 /** One share owns relay eligibility from the first dial through later generations. */
@@ -58,15 +62,28 @@ export class RelayRecovery {
 
   recordFailure(base: string, cause: unknown): void {
     const previous = this.#rejections.get(base)
-    if (previous?.kind === 'terminal' || isShareRecoveryFailure(cause)) return
-    if (isTerminalRecoveryFailure(cause)) {
-      this.#rejections.set(base, { kind: 'terminal', failure: new RelayEndpointFailure(base, cause) })
+    if (previous?.kind === 'terminal') return
+    const reason = recoveryDisposition(cause)
+    if (isRelayRejection(reason)) {
+      this.#rejections.set(base, { kind: 'terminal', reason, failure: new RelayEndpointFailure(base, cause) })
       return
     }
+    if (isShareWide(reason)) return
     const retry = recoveryRetry(cause, this.#clock.now())
     if (retry !== undefined && latestRecoveryRetry(previous?.retry, retry) === retry) {
       this.#rejections.set(base, { kind: 'cooldown', failure: new RelayEndpointFailure(base, cause), retry })
     }
+  }
+
+  get waitContext(): RelayWaitContext {
+    // Retired routes are skipped on subsequent dials. Their earlier reports
+    // still matter while we wait for an eligible route or unresolved alias.
+    for (const rejection of this.#rejections.values()) {
+      if (rejection.kind === 'terminal' && rejection.reason === 'relay-stopped') {
+        return { relayReport: 'partial-stop' }
+      }
+    }
+    return {}
   }
 
   nextRetry(): RecoveryRetry | undefined {

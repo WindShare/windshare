@@ -31,7 +31,10 @@ function fixture(budget = new GenerationRecoveryBudget()) {
 }
 
 describe('reconnect control admission', () => {
-  it('rebuilds from the independent relay after the official relay denies access', async () => {
+  it.each([
+    { code: RELAY_ERROR.accessDenied, report: {} },
+    { code: RELAY_ERROR.stopped, report: { relayReport: 'partial-stop' } },
+  ])('rebuilds from the independent relay after official relay rejection $code', async ({ code, report }) => {
     vi.useFakeTimers()
     vi.setSystemTime(0)
     const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
@@ -42,8 +45,8 @@ describe('reconnect control admission', () => {
     const relay = new TrackedRelay(1)
     const nextRelay = new TrackedRelay(1)
     const dial = vi.fn(async (base: string) => {
-      if (base === official) throw new RelayReceiverError('Access denied', { relayError: {
-        code: RELAY_ERROR.accessDenied, retryAfterMilliseconds: 0,
+      if (base === official) throw new RelayReceiverError('Relay rejected', { relayError: {
+        code, retryAfterMilliseconds: 0,
       } })
       if (Date.now() < 1_000) throw new RelayReceiverError('Share is starting', { relayError: {
         code: RELAY_ERROR.starting, retryAfterMilliseconds: 250,
@@ -71,11 +74,11 @@ describe('reconnect control admission', () => {
       session.detach(1)
       await vi.advanceTimersByTimeAsync(0)
       expect(states.at(-1)).toEqual({ kind: 'reconnecting', activity: {
-        kind: 'waiting', reason: 'backoff', retryAt: 250,
+        kind: 'waiting', reason: 'backoff', retryAt: 250, ...report,
       } })
       supervisor.requestReconnect()
       await vi.advanceTimersByTimeAsync(249)
-      expect(states.at(-1)).toEqual({ kind: 'reconnecting', activity: { kind: 'connecting' } })
+      expect(states.at(-1)).toEqual({ kind: 'reconnecting', activity: { kind: 'connecting', ...report } })
       expect(dial.mock.calls.map(([base]) => base)).toEqual([official, independent])
       await vi.advanceTimersByTimeAsync(751)
       expect(states.at(-1)).toEqual({ kind: 'connected' })

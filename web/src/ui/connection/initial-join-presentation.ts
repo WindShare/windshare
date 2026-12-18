@@ -382,14 +382,31 @@ function presentJoinLifecycle(input: InitialJoinCardInput): JoinLifecyclePresent
   }
 }
 
+export function showPartialStop(activity: InitialJoinState | ReceiverReconnectActivity | undefined): boolean {
+  if (activity?.relayReport !== 'partial-stop') return false
+  if (activity.kind === 'connecting') return !('congestion' in activity)
+  return activity.reason === 'unreachable' || activity.reason === 'backoff'
+}
+
 /**
  * Pure projection from connection timing and browser online hint to focused initial-join UI.
  * navigator.onLine is advisory only: it never masks paused/waiting states, disables recovery
  * controls, or promises automatic resumption past the finite initial join window.
  */
 export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoinCardModel {
+  const lifecycle = presentJoinLifecycle(input)
+  const { connection } = input
+  let partialStop = false
+  if (connection.kind === 'idle') {
+    // A fast alternative may still connect during the silent first backoffs.
+    const { join } = connection
+    const visible = input.retryEngaged || join?.kind === 'paused' || shouldEngageRetry(join)
+    partialStop = visible && showPartialStop(join)
+  }
+  if (connection.kind === 'reconnecting') partialStop = showPartialStop(connection.activity)
   return {
-    ...presentJoinLifecycle(input),
+    ...lifecycle,
+    subtitle: partialStop ? input.t.partialStopHint : lifecycle.subtitle,
     offlineNotice: input.online ? null : input.t.offlineNotice,
   }
 }

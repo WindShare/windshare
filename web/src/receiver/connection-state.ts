@@ -1,6 +1,7 @@
+import type { RelayWaitContext } from './relay-selection/recovery'
 import { confirmedShareEnd, isRelayAccessDenied } from './recovery-failure'
 
-export type ReceiverReconnectActivity =
+export type ReceiverReconnectActivity = RelayWaitContext & (
   | Readonly<{ kind: 'connecting' }>
   | Readonly<{
       kind: 'waiting'
@@ -8,6 +9,7 @@ export type ReceiverReconnectActivity =
       /** Deadline on the reconnect clock; rendering must not restart the wait. */
       retryAt: number
     }>
+)
 
 export type ReceiverConnectionSnapshot =
   | Readonly<{ kind: 'connected' }>

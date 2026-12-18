@@ -21,13 +21,14 @@ fn every_interrupted_stop_stage_restores_cleanup_without_re_adopting_survivors()
             let pending = work.pending();
             let owner = published.owner.connection();
             let surviving = if survives { &[owner][..] } else { &[] };
+            let recovered_at = fixture.at.saturating_add(STOP_RETENTION);
             let (mut engine, action) = fixture
-                .restore_at(Some(pending.record()), surviving, restarted(), fixture.at)
+                .restore_at(Some(pending.record()), surviving, restarted(), recovered_at)
                 .unwrap();
             let retire = StopWork::Retire(pending);
             assert_eq!(action, Action::Stop(retire));
             assert_eq!(pending.cleanup(), StopCleanup::Owner(owner));
-            assert_fenced(&fixture, &mut engine, fixture.at);
+            assert_fenced(&fixture, &mut engine, recovered_at);
             let observation = engine.observer.0[0];
             assert_eq!(observation.operation, Some(pending.id()));
             assert_eq!(observation.connection, Some(pending.id().connection()));
@@ -37,12 +38,16 @@ fn every_interrupted_stop_stage_restores_cleanup_without_re_adopting_survivors()
                 StopWork::Commit(StopCommit::new(pending, fixture.at)),
             ] {
                 assert_eq!(
-                    finish(&mut engine, old, StopResult::Complete, fixture.at),
+                    finish(&mut engine, old, StopResult::Complete, recovered_at),
                     Action::Refused(Refusal::StaleOperation)
                 );
             }
-            complete(&mut engine, retire, fixture.at);
+            complete(&mut engine, retire, recovered_at);
             assert_eq!(engine.phase(), Phase::Stopped);
+            assert_eq!(
+                engine.receipt_expiry(),
+                Some(recovered_at.saturating_add(STOP_RETENTION))
+            );
         }
     }
 }
@@ -276,7 +281,7 @@ fn stop_retry_cannot_rewrite_a_stopping_or_stopped_identity() {
 }
 
 #[test]
-fn retention_starts_at_commit_and_never_renews_on_retry_or_restore() {
+fn retries_and_restoring_a_committed_receipt_preserve_its_expiry() {
     let fixture = Fixture::new();
     let mut engine = fixture.engine();
     fixture.register(&mut engine);

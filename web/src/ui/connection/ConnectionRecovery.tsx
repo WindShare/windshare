@@ -3,6 +3,7 @@ import { useCopy } from '../preferences/use-preferences'
 import { useId } from 'react'
 import type { ReceiverReconnectActivity } from '../../receiver/connection-state'
 import { useCountdownSeconds } from './countdown'
+import { showPartialStop } from './initial-join-presentation'
 
 export function ConnectionRecovery({ activity, retry }: {
   readonly activity: ReceiverReconnectActivity
@@ -27,6 +28,7 @@ export function ConnectionRecovery({ activity, retry }: {
 }
 
 function recoveryMessage(activity: ReceiverReconnectActivity, t: typeof receiverCopy.en.connection): string {
+  if (showPartialStop(activity)) return t.partialStopHint
   if (activity.kind === 'connecting') return t.reconnecting
   switch (activity.reason) {
     case 'backoff': return t.backoff

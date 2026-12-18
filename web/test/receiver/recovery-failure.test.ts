@@ -6,7 +6,7 @@ import { CborError } from '../../src/protocol/cbor'
 import { CatalogProtocolError } from '../../src/catalog/root-preload'
 import { TranscriptError } from '../../src/session/transcript'
 import { EnvelopeError } from '../../src/session/envelope'
-import { OperationRetryError, SessionRuntimeError } from '../../src/session/runtime-types'
+import { OperationRetryError, SenderStoppedError, SessionRuntimeError } from '../../src/session/runtime-types'
 import { BlockLaneAttemptsError } from '../../src/content/broker'
 import { BlockInactivityTimeoutError } from '../../src/content/scheduling/block-response-wait'
 import { BandwidthWaitError } from '../../src/contracts/capacity'
@@ -39,6 +39,30 @@ describe('receiver failure scope', () => {
     expect(isShareRecoveryFailure(stopped)).toBe(false)
     expect(isTerminalRecoveryFailure(new AggregateError([stopped, transient]))).toBe(false)
     expect(isTerminalRecoveryFailure(new AggregateError([stopped, stopped]))).toBe(true)
+  })
+
+  it('uses the same stop authority for recovery and resumable output, including nested relay races', () => {
+    const stopped = new RelayEndpointFailure('a', relayFailure(RELAY_ERROR.stopped))
+    const missing = new RelayEndpointFailure('b', relayFailure(RELAY_ERROR.notFound))
+    const mixed = new AggregateError([stopped, new AggregateError([missing, stopped])])
+    for (const retry of [
+      mixed, new BlockLaneAttemptsError([mixed]),
+      new AggregateError([stopped, new RelayEndpointFailure('b', new Error('offline'))]),
+      new AggregateError([stopped, new DOMException('timeout', 'TimeoutError')]),
+    ]) {
+      expect(isTerminalRecoveryFailure(retry)).toBe(false)
+      expect(isRecoverableTransferInterruption(retry)).toBe(true)
+    }
+    for (const terminal of [
+      new AggregateError([stopped, new AggregateError([stopped])]),
+      new AggregateError([mixed, new SenderStoppedError()]),
+      new BlockLaneAttemptsError([mixed, new StaleShareInstanceError('different instance')]),
+    ]) {
+      expect(isTerminalRecoveryFailure(terminal)).toBe(true)
+      expect(isRecoverableTransferInterruption(terminal)).toBe(false)
+    }
+    expect(isRecoverableTransferInterruption(new AggregateError([mixed, new Error('disk full')]))).toBe(false)
+    expect(isRecoverableTransferInterruption(new AggregateError([]))).toBe(false)
   })
 
   it.each([

@@ -11,7 +11,7 @@ import {
 
 import type { RelayCandidateSource } from './relay-selection/candidates'
 import { RelayRecovery } from './relay-selection/recovery'
-import { type RecoveryRetry, StaleShareInstanceError } from './recovery-failure'
+import { StaleShareInstanceError } from './recovery-failure'
 import { emitRelayDelivery, emitRelayHeartbeat } from './recovery-observation'
 
 export const RELAY_LANE_ADMISSION_TIMEOUT_MILLISECONDS = 30_000
@@ -32,7 +32,7 @@ export interface AttachedRelay {
 export interface ReceiverSessionFactory {
   readonly relayBases: readonly string[]
   observeRelayBases?(observer: (bases: readonly string[]) => void): () => void
-  nextRelayRetry?(): RecoveryRetry | undefined
+  readonly relayRecovery?: Pick<RelayRecovery, 'nextRetry' | 'waitContext'>
   connectFresh(signal: AbortSignal): Promise<ProtocolGenerationCore>
   attachRelay(
     session: ReceiverSessionRuntime,
@@ -98,7 +98,7 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
 
   get relayBases(): readonly string[] { return this.#relayRecovery.candidates.bases }
   observeRelayBases(observer: (bases: readonly string[]) => void): () => void { return this.#relayRecovery.candidates.observe(observer) }
-  nextRelayRetry(): RecoveryRetry | undefined { return this.#relayRecovery.nextRetry() }
+  get relayRecovery(): Pick<RelayRecovery, 'nextRetry' | 'waitContext'> { return this.#relayRecovery }
 
   async #connectFreshRelay(relayBase: string, signal: AbortSignal): Promise<ProtocolGenerationCore> {
     let session: ReceiverSessionRuntime | undefined

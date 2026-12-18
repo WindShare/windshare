@@ -1,7 +1,7 @@
 import { runInitialJoinAttempt, type InitialJoinAttempt } from './connection-attempt/initial'
 import { defaultReconnectBackoff, systemReconnectClock, waitingReconnectBackoff, type ReconnectClock } from './recovery-clock'
 import { isTerminalRecoveryFailure, latestRecoveryRetry, recoveryRetry } from './recovery-failure'
-import type { RelayRecovery } from './relay-selection/recovery'
+import type { RelayRecovery, RelayWaitContext } from './relay-selection/recovery'
 import { RecoveryWake } from './recovery-wake'
 import type { RecoveryObservation } from './recovery-observation'
 
@@ -9,7 +9,7 @@ const INITIAL_JOIN_WINDOW_MILLISECONDS = 30_000
 
 export type InitialJoinMode = 'initial' | 'continuous'
 export type InitialJoinReason = 'unreachable' | 'bandwidth'
-export type InitialJoinState =
+export type InitialJoinState = RelayWaitContext & (
   | {
       readonly kind: 'connecting'
       readonly mode: InitialJoinMode
@@ -28,6 +28,7 @@ export type InitialJoinState =
       readonly reason: InitialJoinReason
       readonly cooldownUntil?: number
     }
+)
 export type InitialJoinSleepOutcome = 'retry' | 'wake' | 'elapsed'
 type JoinChoice = 'retry' | 'continue'
 
@@ -128,7 +129,7 @@ export interface InitialJoinOptions {
 
 interface InitialJoinAttemptOptions<T> extends InitialJoinOptions {
   readonly signal: AbortSignal
-  readonly relayRecovery?: Pick<RelayRecovery, 'nextRetry' | 'recordFailure'>
+  readonly relayRecovery?: Pick<RelayRecovery, 'nextRetry' | 'recordFailure' | 'waitContext'>
   readonly connect: (attempt: InitialJoinAttempt) => Promise<T>
   readonly close: (value: T) => Promise<void>
 }
@@ -306,7 +307,9 @@ class InitialJoinRecovery<T> {
   }
 
   #publish(state: InitialJoinState): void {
-    try { this.#options.onState?.(state) } catch { /* Presentation cannot own connection recovery. */ }
+    try {
+      this.#options.onState?.({ ...state, ...this.#options.relayRecovery?.waitContext })
+    } catch { /* Presentation cannot own connection recovery. */ }
   }
 
   #observe(value: Omit<RecoveryObservation, 'attempt' | 'phase'>): void {

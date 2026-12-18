@@ -4,6 +4,7 @@ import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catal
 import { SelectionPolicy } from '../../src/catalog/selection'
 import { BlockLaneAttemptsError, type BlockRangeReader } from '../../src/content/broker'
 import { BlockInactivityTimeoutError } from '../../src/content/scheduling/block-response-wait'
+import { RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
 import { SessionRuntimeError } from '../../src/session/runtime-types'
 import { RELAY_ERROR } from '../../src/transport/relay/protocol'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
@@ -813,7 +814,19 @@ describe('reopened revision readmission', () => {
 })
 
 describe('TransferJob resumable interruption handling', () => {
-  it('pauses resumable transfers with interrupted reason instead of aborting written bytes on transport failure', async () => {
+  it.each([
+    new BlockLaneAttemptsError([
+      new BlockInactivityTimeoutError('receiving_fragments', 15_000, 0, { lane: { laneId: 1, laneEpoch: 0 } }),
+    ]),
+    new AggregateError([
+      new RelayEndpointFailure('a', new RelayReceiverError('stopped', {
+        relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
+      })),
+      new RelayEndpointFailure('b', new RelayReceiverError('missing', {
+        relayError: { code: RELAY_ERROR.notFound, retryAfterMilliseconds: 0 },
+      })),
+    ]),
+  ])('pauses resumable transfers and preserves written bytes on $name', async interruption => {
     const fileId = id(54)
     const { shareInstance, descriptor, catalog } = makeSingleFileCatalog(fileId, 'movie.mkv', 12n)
     const rev = makeDescriptor({ shareInstance, fileId, revision: id(83), exactSize: 12n })
@@ -831,9 +844,7 @@ describe('TransferJob resumable interruption handling', () => {
       broker: {
         readRange: async function* () {
           yield Object.freeze({ offset: 0n, data: new Uint8Array([1, 2, 3, 4]) })
-          throw new BlockLaneAttemptsError([
-            new BlockInactivityTimeoutError('receiving_fragments', 15_000, 0, { lane: { laneId: 1, laneEpoch: 0 } }),
-          ])
+          throw interruption
         },
       },
       output: {

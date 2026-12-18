@@ -83,6 +83,39 @@ describe('initial receiver waiting', () => {
     expect(states).toContainEqual({ kind: 'connecting', mode: 'continuous' })
   })
 
+  it('keeps a partial stop visible through retries and continued waiting without retiring the missing route', async () => {
+    const clock = advancingClock()
+    const relayRecovery = new RelayRecovery(['stopped', 'missing'], clock)
+    const control = new InitialJoinControl()
+    const states: InitialJoinState[] = []
+    const close = async () => undefined
+    let continuing = false
+    const dial = vi.fn(async (base: string) => {
+      if (base === 'stopped') throw new RelayReceiverError('stopped', {
+        relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
+      })
+      if (!continuing) throw unavailable()
+      return 'connected'
+    })
+    const result = await runInitialJoin({
+      clock, control, relayRecovery, close, windowMilliseconds: 1_000, signal: new AbortController().signal,
+      connect: attempt => relayRecovery.race(attempt.signal, dial, close),
+      onState: state => {
+        states.push(state)
+        if (state.kind === 'paused') {
+          continuing = true
+          control.request('continue')
+        }
+      },
+    })
+    expect(result).toBe('connected')
+    expect(states[0]?.relayReport).toBeUndefined()
+    expect(states.slice(1).every(state => state.relayReport === 'partial-stop')).toBe(true)
+    expect(states.at(-1)).toMatchObject({ kind: 'connecting', mode: 'continuous' })
+    expect(dial.mock.calls.filter(([base]) => base === 'stopped')).toHaveLength(1)
+    expect(dial.mock.calls.filter(([base]) => base === 'missing').length).toBeGreaterThan(2)
+  })
+
   it.each([{ bases: ['one'] }, { bases: ['one', 'two'] }])('ends the initial join immediately when $bases deny access', async ({ bases }) => {
     const clock = advancingClock()
     const relayRecovery = new RelayRecovery(bases, clock)
