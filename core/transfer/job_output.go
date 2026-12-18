@@ -624,7 +624,7 @@ func (r *jobRun) skipDeliveredFile(ctx context.Context, plan plannedFile) (bool,
 	if !found {
 		return false, nil
 	}
-	r.job.progress.acceptHistoricalDelivery(delivery, plan.expectedSize)
+	r.job.progress.acceptHistoricalDelivery(delivery, plan.expectedSize, plan.saved)
 	r.traceFileLifecycle(TransferDeliverySkipped, plan, nil)
 	return true, nil
 }

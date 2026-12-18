@@ -176,7 +176,7 @@ func progressFromInventory(meta *recovery.RetainedMetadata) receiveProgress {
 		publishedFiles:       meta.PublishedFiles,
 		publishedBytes:       meta.PublishedBytes,
 		completedBytes:       saved,
-		restartReusableBytes: saved,
+		restartReusableBytes: meta.StagedBytes,
 		unverifiedBytes:      meta.UnverifiedBytes,
 		checkpoint:           checkpointEmpty,
 	}
@@ -205,18 +205,28 @@ func sumReceiveBytes(left, right uint64) uint64 {
 	return left + right
 }
 
-func hasFileEvidence(p transfer.ReceiveProgressSnapshot) bool {
-	return p.DiscoveredFiles != 0 || p.PublishedFiles != 0 || p.CompletedBytes() != 0 || p.RestartReusableBytes != 0
+func hasOutputEvidence(p transfer.ReceiveProgressSnapshot) bool {
+	return p.Resume.Known || p.PublishedFiles != 0 || p.CompletedBytes() != 0 || p.RestartReusableBytes != 0
 }
 
 func (tr *receiveTransferRecord) applyAttemptProgress(p transfer.ReceiveProgressSnapshot) {
-	tr.discoveredFiles = p.DiscoveredFiles
-	tr.discoveredBytes = p.DiscoveredBytes
-	tr.publishedFiles = p.PublishedFiles
-	tr.publishedBytes = p.PublishedBytes
-	tr.completedBytes = p.CompletedBytes()
+	// A pending receipt is already delivered. Pending staged bytes are only a
+	// display hint and cannot certify reusable ranges or an empty checkpoint.
+	pending := p.Resume.Pending
+	tr.publishedFiles = sumReceiveBytes(p.PublishedFiles, pending.PublishedFiles)
+	tr.publishedBytes = sumReceiveBytes(p.PublishedBytes, pending.PublishedBytes)
+	tr.completedBytes = sumReceiveBytes(p.CompletedBytes(), sumReceiveBytes(pending.PublishedBytes, pending.StagedBytes))
 	tr.restartReusableBytes = p.RestartReusableBytes
-	tr.discoveryComplete = p.Discovery == transfer.DiscoveryComplete
+	// A single file already has a stable denominator. A folder can still have
+	// more saved bytes than the portion of the catalog seen on this attempt.
+	tr.discoveredFiles = p.DiscoveredFiles
+	keepFileTotal := tr.displayKind == "file" && tr.discoveryComplete && p.Discovery != transfer.DiscoveryComplete &&
+		pending != (transfer.SavedProgress{}) && tr.completedBytes <= tr.discoveredBytes
+	if !keepFileTotal {
+		tr.discoveredBytes = p.DiscoveredBytes
+		tr.discoveryComplete = p.Discovery == transfer.DiscoveryComplete &&
+			tr.completedBytes <= p.DiscoveredBytes && tr.publishedFiles <= p.DiscoveredFiles
+	}
 	tr.countersExact = p.CountersExact
 	tr.sourceOmittedEntries = p.SourceOmittedEntries
 }

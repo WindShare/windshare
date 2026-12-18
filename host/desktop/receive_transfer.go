@@ -605,9 +605,19 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 		tr.destination = snap.Destination
 		tr.destinationAdjusted = snap.DestinationAdjusted
 	}
-	// Opening the tree precedes file discovery. Until the attempt reports
-	// file evidence, its zero counters say nothing about the selected task.
-	if !resuming || !tr.retention.HasRetainedOutput() || hasFileEvidence(snap.Progress) {
+	// Catalog discovery is independent of output admission. Only the selected
+	// journal or actual transfer evidence can replace the last saved progress.
+	if snap.Result != nil {
+		switch tr.retention {
+		case engine.ReceiveRetentionDiscarded:
+			// Retiring the private files leaves earlier deliveries intact,
+			// even when this attempt never reached them in the catalog.
+			snap.Progress.Resume.Pending.StagedBytes = 0
+		case engine.ReceiveRetentionNone, engine.ReceiveRetentionCleanupReview, engine.ReceiveRetentionCleanupPending:
+			snap.Progress.Resume.Pending = transfer.SavedProgress{}
+		}
+	}
+	if !resuming || !tr.retention.HasRetainedOutput() || hasOutputEvidence(snap.Progress) {
 		tr.applyAttemptProgress(snap.Progress)
 	}
 	if snap.Result != nil {

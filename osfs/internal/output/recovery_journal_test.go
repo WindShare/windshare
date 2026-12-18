@@ -91,6 +91,40 @@ func TestRecoverySeparatesUnverifiedProgressPerFile(t *testing.T) {
 	}
 }
 
+func TestResumeHistoryMatchesJournalInventory(t *testing.T) {
+	state := newJournalState()
+	state.partials["partial"] = partialEntry{Ranges: []content.Range{{Offset: 1, End: 4}, {Offset: 7, End: 9}}}
+	state.publishing["publishing"] = publishingEntry{ExactSize: 7}
+	state.delivered["done"] = deliveredEntry{ExactSize: 11}
+	state.delivered["empty"] = deliveredEntry{}
+	state.guards["guarded"] = stageGuard{PartName: "old"}
+	state.publishing["guarded"] = publishingEntry{PartName: "old", ExactSize: 13}
+	state.partials["conflict"] = partialEntry{BlockedReason: transfer.ItemBlockRevisionConflict,
+		Ranges: []content.Range{{End: 17}}}
+	state.publishing["ambiguous"] = publishingEntry{ExactSize: 19, BlockedReason: transfer.ItemBlockPublicationAmbiguous}
+	session := &Session{op: &Operation{journal: &taskJournal{state: state}}}
+	var summary RecoverySummary
+	summary.projectJournal(state)
+	want := transfer.SavedProgress{PublishedFiles: 2, PublishedBytes: 11, StagedBytes: 12}
+	if got := session.SavedProgress(); got != want || got.PublishedFiles != summary.PublishedFiles() ||
+		got.PublishedBytes != summary.PublishedBytes() || got.StagedBytes != summary.StagedBytes() {
+		t.Fatalf("resume = %+v, inventory = %+v", got, summary)
+	}
+	for path, expected := range map[string]transfer.SavedProgress{
+		"partial": {StagedBytes: 5}, "publishing": {StagedBytes: 7},
+		"done": {PublishedFiles: 1, PublishedBytes: 11}, "empty": {PublishedFiles: 1},
+		"guarded": {}, "conflict": {}, "ambiguous": {}, "fresh": {},
+	} {
+		relative, err := transfer.NewMaterializationRootRelativePath(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := session.SavedFileProgress(relative); got != expected {
+			t.Fatalf("%s: got %+v, want %+v", path, got, expected)
+		}
+	}
+}
+
 func TestMissingStageDoesNotOfferOldProgress(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"partial", "publishing"} {

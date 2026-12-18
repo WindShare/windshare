@@ -532,6 +532,13 @@ func (j *TransferJob) admitRunOutput(ctx context.Context, state *jobRun) *fault.
 		})
 		return failure
 	}
+	if history, ok := output.(ResumeHistory); ok {
+		saved := history.SavedProgress()
+		j.progress.beginResume(saved)
+		if saved != (SavedProgress{}) {
+			state.history = history
+		}
+	}
 	j.trace(TransferLifecycleTrace{
 		Stage: TransferAdmissionCompleted, TransferJobID: j.jobID,
 		ReceiveIntentDigest: j.intent.Digest(), OutputSessionID: output.SessionID(),

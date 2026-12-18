@@ -454,6 +454,75 @@ func (s journalState) hasProgressAtRisk() bool {
 	return false
 }
 
+var _ transfer.ResumeHistory = (*Session)(nil)
+
+// Only the already replayed journal is needed. Directory discovery and
+// verification of the private files remain on the normal transfer path.
+func (s *Session) SavedProgress() transfer.SavedProgress {
+	return s.readProgress((*journalState).savedProgress)
+}
+
+func (s *Session) SavedFileProgress(relative transfer.MaterializationRootRelativePath) transfer.SavedProgress {
+	path := relative.String()
+	return s.readProgress(func(state *journalState) transfer.SavedProgress {
+		if receipt, ok := state.delivered[path]; ok {
+			return transfer.SavedProgress{PublishedFiles: 1, PublishedBytes: receipt.ExactSize}
+		}
+		return transfer.SavedProgress{StagedBytes: state.stageProgress(path).savedBytes()}
+	})
+}
+
+func (s *Session) readProgress(project func(*journalState) transfer.SavedProgress) transfer.SavedProgress {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return transfer.SavedProgress{}
+	}
+	j := s.op.journal
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return project(&j.state)
+}
+
+func (state *journalState) savedProgress() transfer.SavedProgress {
+	total := transfer.SavedProgress{PublishedFiles: uint64(len(state.delivered))}
+	for _, receipt := range state.delivered {
+		total.PublishedBytes = saturatingAddUint64(total.PublishedBytes, receipt.ExactSize)
+	}
+	for path := range state.partials {
+		total.StagedBytes = saturatingAddUint64(total.StagedBytes, state.stageProgress(path).savedBytes())
+	}
+	for path := range state.publishing {
+		total.StagedBytes = saturatingAddUint64(total.StagedBytes, state.stageProgress(path).savedBytes())
+	}
+	return total
+}
+
+// Inventory and live resume must agree on which checkpoints can be
+// advertised, including guarded originals that are still at risk on discard.
+type stageProgress struct {
+	evidence checkpointEvidence
+	blocked  transfer.ItemBlockReason
+	bytes    uint64
+}
+
+func (s *journalState) stageProgress(path string) stageProgress {
+	if p, ok := s.partials[path]; ok {
+		return stageProgress{s.checkpointEvidence(path, p.FileID, p.PartName), p.BlockedReason, rangeTotalBytes(p.Ranges)}
+	}
+	if p, ok := s.publishing[path]; ok {
+		return stageProgress{s.checkpointEvidence(path, p.FileID, p.PartName), p.BlockedReason, p.ExactSize}
+	}
+	return stageProgress{}
+}
+
+func (p stageProgress) savedBytes() uint64 {
+	if p.evidence != checkpointCurrent || p.blocked != 0 {
+		return 0
+	}
+	return p.bytes
+}
+
 // Count a checkpoint once. It remains at risk on discard, but retry cannot
 // promise reuse until both the local file and the source revision match.
 func (s *RecoverySummary) projectJournal(state journalState) bool {
@@ -477,29 +546,22 @@ func (s *RecoverySummary) projectJournal(state journalState) bool {
 	for _, guard := range state.guards {
 		add(guard.Path, guard.Reason, 0, false)
 	}
-	// Discard can erase an original that reappears before retry. Keep its
-	// checkpoint separate from bytes advertised as available for resume.
-	guarded := func(path string, id catalog.FileID, name string, saved uint64) bool {
-		evidence := state.checkpointEvidence(path, id, name)
-		if evidence == checkpointGuarded {
-			s.unverifiedBytes = saturatingAddUint64(s.unverifiedBytes, saved)
+	addStage := func(path string, size uint64, publishing bool) {
+		s.partialTotalBytes = saturatingAddUint64(s.partialTotalBytes, size)
+		p := state.stageProgress(path)
+		switch p.evidence {
+		case checkpointGuarded:
+			s.unverifiedBytes = saturatingAddUint64(s.unverifiedBytes, p.bytes)
+		case checkpointCurrent:
+			// Publication can still be pending for a zero-byte file.
+			add(path, p.blocked, p.bytes, publishing || p.savedBytes() > 0)
 		}
-		return evidence != checkpointCurrent
 	}
 	for path, p := range state.partials {
-		s.partialTotalBytes = saturatingAddUint64(s.partialTotalBytes, p.ExactSize)
-		saved := rangeTotalBytes(p.Ranges)
-		if guarded(path, p.FileID, p.PartName, saved) {
-			continue
-		}
-		add(path, p.BlockedReason, saved, saved > 0)
+		addStage(path, p.ExactSize, false)
 	}
 	for path, p := range state.publishing {
-		s.partialTotalBytes = saturatingAddUint64(s.partialTotalBytes, p.ExactSize)
-		if guarded(path, p.FileID, p.PartName, p.ExactSize) {
-			continue
-		}
-		add(path, p.BlockedReason, p.ExactSize, true)
+		addStage(path, p.ExactSize, true)
 	}
 	s.publishedFiles = uint64(len(state.delivered))
 	for _, d := range state.delivered {

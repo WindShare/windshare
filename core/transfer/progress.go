@@ -29,6 +29,21 @@ func (value DiscoveryStatus) Valid() bool {
 	return value >= DiscoveryOpen && value <= DiscoveryFailed
 }
 
+// SavedProgress is a presentation hint. A receipt and partial ranges for
+// the same file are mutually exclusive, even during publication recovery.
+type SavedProgress struct {
+	PublishedFiles uint64
+	PublishedBytes uint64
+	StagedBytes    uint64
+}
+
+// ResumeProgress distinguishes a journal that has not opened from one
+// whose last checkpoint has been resolved, possibly to zero bytes.
+type ResumeProgress struct {
+	Known   bool
+	Pending SavedProgress
+}
+
 // ReceiveProgressSnapshot combines authenticated receive facts with bounded
 // receiver scheduling state. CapacityWait exposes timestamps but leaves the
 // caller's clock and presentation decision outside core, so polling still
@@ -48,10 +63,12 @@ type ReceiveProgressSnapshot struct {
 	// RestartReusableBytes counts persisted partial ranges backed by the last
 	// confirmed output state. A later non-resumable settlement can withdraw that evidence.
 	RestartReusableBytes uint64
-	FileOutcomes         FileOutcomeSummary
-	CapacityWait         revisionwait.Snapshot
-	Discovery            DiscoveryStatus
-	CountersExact        bool
+	// Resume never contributes to verification, rate, or completion.
+	Resume        ResumeProgress
+	FileOutcomes  FileOutcomeSummary
+	CapacityWait  revisionwait.Snapshot
+	Discovery     DiscoveryStatus
+	CountersExact bool
 }
 
 // CompletedBytes includes historical delivery without presenting it as verified
@@ -122,11 +139,31 @@ func (tracker *receiveProgressTracker) addDiscovery(selection discoveredSelectio
 	tracker.publishLocked()
 }
 
-func (tracker *receiveProgressTracker) addRecoveredVerified(bytes uint64) {
+func (tracker *receiveProgressTracker) beginResume(saved SavedProgress) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
+	tracker.snapshot.Resume = ResumeProgress{Known: true, Pending: saved}
+	tracker.publishLocked()
+}
+
+// Retire the old contribution and credit the admission in the same snapshot.
+// Observers can skip any number of updates, including the first one.
+func (tracker *receiveProgressTracker) resolveSavedLocked(saved SavedProgress) {
+	pending := &tracker.snapshot.Resume.Pending
+	pending.PublishedFiles -= min(pending.PublishedFiles, saved.PublishedFiles)
+	pending.PublishedBytes -= min(pending.PublishedBytes, saved.PublishedBytes)
+	pending.StagedBytes -= min(pending.StagedBytes, saved.StagedBytes)
+}
+
+func (tracker *receiveProgressTracker) admitCoverage(saved SavedProgress, verified, persisted uint64) {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	tracker.resolveSavedLocked(saved)
 	tracker.snapshot.VerifiedBytes, tracker.snapshot.CountersExact = saturatingAdd(
-		tracker.snapshot.VerifiedBytes, bytes, tracker.snapshot.CountersExact,
+		tracker.snapshot.VerifiedBytes, verified, tracker.snapshot.CountersExact,
+	)
+	tracker.snapshot.RestartReusableBytes, tracker.snapshot.CountersExact = saturatingAdd(
+		tracker.snapshot.RestartReusableBytes, persisted, tracker.snapshot.CountersExact,
 	)
 	tracker.validateExactLocked()
 	tracker.publishLocked()
@@ -174,6 +211,17 @@ func (tracker *receiveProgressTracker) replaceReadmittedCoverage(
 	snapshot.RestartReusableBytes, snapshot.CountersExact = saturatingAdd(snapshot.RestartReusableBytes-previousPersisted, persisted, snapshot.CountersExact)
 	tracker.validateExactLocked()
 	tracker.publishLocked()
+}
+
+func (tracker *receiveProgressTracker) acceptImmediateSettlement(saved SavedProgress, settlement FileSettlement, expectedSize uint64) {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	// Verified ranges already replaced their hint at admission. A collision
+	// alone says nothing about the hidden partial's validity.
+	if _, verified := settlement.VerifiedProgress(); !verified && settlement.Kind() != FileCollision {
+		tracker.resolveSavedLocked(saved)
+	}
+	tracker.acceptFileSettlementLocked(settlement, expectedSize)
 }
 
 func (tracker *receiveProgressTracker) acceptFileSettlement(
@@ -266,9 +314,10 @@ func (tracker *receiveProgressTracker) acceptUnadmittedFileFailure() {
 	tracker.publishLocked()
 }
 
-func (tracker *receiveProgressTracker) acceptHistoricalDelivery(delivery HistoricalDelivery, discoveredSize uint64) {
+func (tracker *receiveProgressTracker) acceptHistoricalDelivery(delivery HistoricalDelivery, discoveredSize uint64, saved SavedProgress) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
+	tracker.resolveSavedLocked(saved)
 	// Discovery may now advertise a different revision. Progress describes the
 	// historical work fulfilled by this task, without opening that new revision.
 	if tracker.snapshot.DiscoveredBytes >= discoveredSize {
