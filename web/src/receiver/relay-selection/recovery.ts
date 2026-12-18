@@ -1,12 +1,15 @@
 import {
-  relayCandidates, type RelayCandidateSource, type RelayCandidates, type RelayExpansionOptions,
+  relayCandidates, type RelayCandidateSource, type RelayCandidates,
 } from './candidates'
 import { firstUsableRelay, RelayEndpointFailure } from './race'
 import { systemReconnectClock, type ReconnectClock } from '../recovery-clock'
 import {
-  earliestRecoveryRetry, isRelayRejection, isShareRecoveryFailure, isShareWide, isTerminalRecoveryFailure,
+  AllRelaysStoppedError, earliestRecoveryRetry, isRelayRejection, isShareRecoveryFailure, isShareWide, isTerminalRecoveryFailure,
   latestRecoveryRetry, recoveryDisposition, recoveryRetry, RelayCooldownError, RelayDiscoveryPendingError, type RecoveryRetry,
 } from '../recovery-failure'
+
+export type ReconnectIntent = 'automatic' | 'retry'
+export type RelayAttemptIntent = ReconnectIntent | 'continue'
 
 export interface RelayWaitContext {
   readonly relayReport?: 'partial-stop'
@@ -37,48 +40,79 @@ export class RelayRecovery {
     signal: AbortSignal,
     connect: (base: string, signal: AbortSignal) => Promise<T>,
     close: (value: T) => Promise<void>,
-    expansion?: RelayExpansionOptions,
+    intent: RelayAttemptIntent = 'automatic',
   ): Promise<T> {
     for (const [base, rejection] of this.#rejections) {
-      if (rejection.kind === 'parked') this.#rejections.delete(base)
+      if (rejection.kind === 'parked' || (intent === 'retry' && rejection.kind === 'stopped')) {
+        this.#rejections.delete(base)
+      }
     }
+    // The shared cache controls eligibility. Only this race's observations
+    // can establish coverage, even if a secondary attach finishes mid-dial.
+    const reports = new Map<string, EndpointRejection>()
     const skipped = new Set<string>()
-    const dial = (base: string, candidateSignal: AbortSignal) =>
-      this.#attempt(base, candidateSignal, () => connect(base, candidateSignal))
+    const dial = async (base: string, candidateSignal: AbortSignal) => {
+      try {
+        return await connect(base, candidateSignal)
+      } catch (cause) {
+        if (!candidateSignal.aborted) {
+          const report = this.#recordFailure(base, cause)
+          if (report !== undefined) reports.set(base, report)
+        }
+        throw cause
+      }
+    }
     const eligible = (base: string) => {
       const rejection = this.#blockingRejection(base, this.#clock.now())
+      // Expansion may revisit a previously blocked candidate.
+      skipped.delete(base)
+      reports.delete(base)
       if (rejection?.kind === 'stopped') skipped.add(base)
-      else skipped.delete(base)
+      else if (rejection !== undefined) reports.set(base, rejection)
       return rejection === undefined
     }
     try {
       const value = await firstUsableRelay(this.candidates, signal, dial, close, {
         fatal: isShareRecoveryFailure, eligible,
-        ...(expansion === undefined ? {} : { expansion }),
+        expansion: { explicit: intent !== 'automatic' },
       }).catch((failure: unknown) => {
         signal.throwIfAborted()
-        if (isShareRecoveryFailure(failure) || !this.#needsConfirmation(skipped)) throw failure
-        for (const base of skipped) this.#rejections.delete(base)
-        return firstUsableRelay([...skipped], signal, dial, close, { fatal: isShareRecoveryFailure })
+        if (isShareRecoveryFailure(failure) || !this.#needsConfirmation(skipped, reports)) throw failure
+        for (const base of skipped) {
+          if (this.#rejections.get(base)?.kind === 'stopped') this.#rejections.delete(base)
+        }
+        return firstUsableRelay([...skipped], signal, dial, close, { fatal: isShareRecoveryFailure, eligible })
       })
       this.#connected()
       return value
     } catch (failure) {
       signal.throwIfAborted()
-      throw this.#selectionFailure(failure)
+      throw this.#selectionFailure(failure, reports)
     }
   }
 
-  #needsConfirmation(skipped: ReadonlySet<string>): boolean {
-    return skipped.size > 0 && this.candidates.complete && this.candidates.bases.every(base =>
-      skipped.has(base) || this.#rejections.get(base)?.kind === 'stopped')
+  #needsConfirmation(skipped: ReadonlySet<string>, reports: ReadonlyMap<string, EndpointRejection>): boolean {
+    // A cached receipt may have expired even when the remaining routes denied access.
+    return skipped.size > 0 && this.candidates.complete && this.candidates.bases.every(base => {
+      const kind = reports.get(base)?.kind
+      return skipped.has(base) || kind === 'stopped' || kind === 'terminal'
+    })
   }
 
   /** Attaching a secondary lane must respect the current session's parked routes. */
   async attach<T>(base: string, signal: AbortSignal, connect: () => Promise<T>): Promise<T> {
-    const value = await this.#attempt(base, signal, connect)
-    if (!signal.aborted) this.#connected()
-    return value
+    signal.throwIfAborted()
+    const rejection = this.#blockingRejection(base, this.#clock.now())
+    if (rejection?.kind === 'cooldown') throw new RelayCooldownError(rejection.retry, rejection.failure.cause)
+    if (rejection !== undefined) throw rejection.failure.cause
+    try {
+      const value = await connect()
+      if (!signal.aborted) this.#connected()
+      return value
+    } catch (failure) {
+      if (!signal.aborted) this.recordFailure(base, failure)
+      throw failure
+    }
   }
 
   #connected(): void {
@@ -89,36 +123,29 @@ export class RelayRecovery {
     }
   }
 
-  async #attempt<T>(base: string, signal: AbortSignal, connect: () => Promise<T>): Promise<T> {
-    signal.throwIfAborted()
-    const rejection = this.#blockingRejection(base, this.#clock.now())
-    if (rejection?.kind === 'cooldown') throw new RelayCooldownError(rejection.retry, rejection.failure.cause)
-    if (rejection !== undefined) throw rejection.failure.cause
-    try {
-      return await connect()
-    } catch (failure) {
-      if (!signal.aborted) this.recordFailure(base, failure)
-      throw failure
-    }
+  recordFailure(base: string, cause: unknown): void {
+    this.#recordFailure(base, cause)
   }
 
-  recordFailure(base: string, cause: unknown): void {
+  #recordFailure(base: string, cause: unknown): EndpointRejection | undefined {
     const now = this.#clock.now()
     const previous = this.#blockingRejection(base, now)
-    if (previous !== undefined && previous.kind !== 'cooldown') return
+    if (previous !== undefined && previous.kind !== 'cooldown') return undefined
     const reason = recoveryDisposition(cause)
     if (isRelayRejection(reason)) {
       const failure = new RelayEndpointFailure(base, cause)
-      this.#rejections.set(base, reason === 'relay-stopped'
+      const report: EndpointRejection = reason === 'relay-stopped'
         ? { kind: 'stopped', failure, probeAt: now + STOP_PROBE_INTERVAL_MS }
-        : { kind: 'terminal', failure })
-      return
+        : { kind: 'terminal', failure }
+      this.#rejections.set(base, report)
+      return report
     }
-    if (isShareWide(reason)) return
+    if (isShareWide(reason)) return undefined
     const retry = recoveryRetry(cause, now)
-    if (retry !== undefined && latestRecoveryRetry(previous?.retry, retry) === retry) {
-      this.#rejections.set(base, { kind: 'cooldown', failure: new RelayEndpointFailure(base, cause), retry })
-    }
+    if (retry === undefined || latestRecoveryRetry(previous?.retry, retry) !== retry) return previous
+    const report: EndpointRejection = { kind: 'cooldown', failure: new RelayEndpointFailure(base, cause), retry }
+    this.#rejections.set(base, report)
+    return report
   }
 
   get waitContext(): RelayWaitContext {
@@ -144,14 +171,16 @@ export class RelayRecovery {
     return earliest
   }
 
-  #selectionFailure(failure: unknown): unknown {
+  #selectionFailure(failure: unknown, observations: ReadonlyMap<string, EndpointRejection>): unknown {
     if (isShareRecoveryFailure(failure)) return failure
-    const rejections = this.candidates.bases.map(base => this.#rejections.get(base))
+    const rejections = this.candidates.bases.map(base => observations.get(base))
     if (this.candidates.complete && rejections.length > 0 && rejections.every(
       rejection => rejection?.kind === 'terminal' || rejection?.kind === 'stopped',
     )) {
-      if (rejections.length === 1) return rejections[0]!.failure
-      return new AggregateError(rejections.map(rejection => rejection.failure),
+      const reports = rejections.map(rejection => rejection.failure)
+      if (rejections.every(rejection => rejection.kind === 'stopped')) return new AllRelaysStoppedError(reports)
+      if (reports.length === 1) return reports[0]
+      return new AggregateError(reports,
         'All relay endpoints rejected this share', { cause: failure })
     }
     const cooldowns = rejections.filter(rejection => rejection?.kind === 'cooldown')

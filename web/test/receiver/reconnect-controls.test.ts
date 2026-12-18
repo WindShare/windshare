@@ -84,7 +84,7 @@ describe('reconnect control admission', () => {
       expect(states.at(-1)).toEqual({ kind: 'connected' })
       expect(states.some(state => state.kind === 'reconnecting' && state.activity.kind === 'waiting' && state.activity.reason === 'server')).toBe(false)
       expect(supervisor.generationId).toBe(2)
-      expect(dial.mock.calls.filter(([base]) => base === official)).toHaveLength(1)
+      expect(dial.mock.calls.filter(([base]) => base === official)).toHaveLength(code === RELAY_ERROR.stopped ? 2 : 1)
     } finally { await supervisor.close() }
     expect(vi.getTimerCount()).toBe(0)
   })

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { ReceiverConnectionState, type ReceiverConnectionSnapshot } from '../../src/receiver/connection-state'
+import { RelayRecovery } from '../../src/receiver/relay-selection/recovery'
 import { RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
 import { SenderStoppedError } from '../../src/session/runtime-types'
 import { StaleShareInstanceError, confirmedShareEnd, isTerminalRecoveryFailure, isRelayAccessDenied } from '../../src/receiver/recovery-failure'
@@ -50,11 +51,12 @@ describe('receiver connection observations', () => {
     expect(confirmedShareEnd(mixed)).toBeNull()
     expect(isTerminalRecoveryFailure(mixed)).toBe(false)
     expect(confirmedShareEnd(new AggregateError([]))).toBeNull()
-    expect(confirmedShareEnd(new AggregateError([stopped, new AggregateError([stopped])]))).toBe('share-stopped')
+    expect(confirmedShareEnd(stopped)).toBeNull()
+    expect(confirmedShareEnd(new AggregateError([stopped, new AggregateError([stopped])]))).toBeNull()
     expect(confirmedShareEnd(new AggregateError([mixed, new SenderStoppedError()]))).toBe('share-stopped')
   })
 
-  it('requires authenticated replacement or all stopped endpoints and isolates observers', () => {
+  it('requires authenticated replacement or all stopped endpoints and isolates observers', async () => {
     const state = new ReceiverConnectionState()
     expect(() => state.subscribe(() => { throw new Error('observer failed') })).not.toThrow()
     let latest: ReceiverConnectionSnapshot | undefined
@@ -64,7 +66,9 @@ describe('receiver connection observations', () => {
     } })
     state.failed(new AggregateError([stopped, new Error('timeout')]))
     expect(latest?.kind).toBe('unavailable')
-    state.failed(new AggregateError([stopped, stopped]))
+    const failure = await new RelayRecovery(['first', 'second']).race(new AbortController().signal,
+      async () => { throw stopped }, async () => undefined).catch((error: unknown) => error)
+    state.failed(failure)
     expect(latest).toEqual({ kind: 'ended', reason: 'share-stopped' })
     state.failed(new StaleShareInstanceError('authenticated share changed'))
     expect(latest).toEqual({ kind: 'ended', reason: 'share-replaced' })

@@ -9,6 +9,7 @@ import type { ReceiveStore } from '../store/database'
 import {
   fileRecordId,
   fromRangeTuples,
+  hasUnfinishedCheckpoints,
   toRangeTuples,
   type ReceiveFileRecord,
   type ZipEntryLayoutRecord,
@@ -114,6 +115,10 @@ export class ProgressiveZipWriter {
 
   get allocatedLength(): bigint {
     return this.#allocatedLength
+  }
+
+  hasUnfinishedCheckpoints(): boolean {
+    return hasUnfinishedCheckpoints(this.#entries.values())
   }
 
   completedFile(fileId: string): CompletedOutputFile | undefined {

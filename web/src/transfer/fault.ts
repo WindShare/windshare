@@ -287,11 +287,13 @@ export function isBrowserCatalogStoreExhausted(error: unknown): boolean {
     error.storeExhausted
 }
 
-/** Exhausted relay access ends automatic dialing, but does not invalidate saved
- * bytes. An explicit denial before any write should still surface as a denial. */
-export function shouldPreserveTransferProgress(error: unknown, hasProgress: boolean): boolean {
+/** A route refusal ends dialing without invalidating local bytes. Empty tasks
+ * should surface the refusal instead of offering to resume an empty download. */
+export function transferInterruption(error: unknown): 'retry' | 'refused' | undefined {
   const reason = recoveryDisposition(error)
-  return reason === 'retry' || reason === 'rejected' || (reason === 'access-denied' && hasProgress)
+  if (reason === 'retry') return 'retry'
+  if (reason === 'access-denied' || reason === 'rejected' || reason === 'relay-stopped') return 'refused'
+  return undefined
 }
 
 const MAX_NATIVE_CAUSE_DEPTH = 8

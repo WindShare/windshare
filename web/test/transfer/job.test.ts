@@ -5,7 +5,7 @@ import { SelectionPolicy } from '../../src/catalog/selection'
 import { BlockLaneAttemptsError, type BlockRangeReader } from '../../src/content/broker'
 import { BlockInactivityTimeoutError } from '../../src/content/scheduling/block-response-wait'
 import { RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
-import { SessionRuntimeError } from '../../src/session/runtime-types'
+import { SenderStoppedError, SessionRuntimeError } from '../../src/session/runtime-types'
 import { RELAY_ERROR } from '../../src/transport/relay/protocol'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
 import { FileGeometry, byteRange, type ByteRange } from '../../src/content/geometry'
@@ -961,9 +961,7 @@ describe('TransferJob resumable interruption handling', () => {
       broker: {
         readRange: async function* () {
           yield Object.freeze({ offset: 0n, data: new Uint8Array([1, 2]) })
-          throw new RelayReceiverError('stopped', {
-            relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
-          })
+          throw new SenderStoppedError()
         },
       },
       output: {

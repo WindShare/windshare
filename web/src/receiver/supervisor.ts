@@ -12,6 +12,7 @@ import {
   RecoveryWake, SystemWakeMonitor, WAKE_PROBE_TIMEOUT_MILLISECONDS, type SystemWakeKind,
 } from './recovery-wake'
 import { observeRecovery, type RecoveryObservation } from './recovery-observation'
+import type { ReconnectIntent } from './relay-selection/recovery'
 import { ReceiverConnectionState, type ReceiverReconnectActivity } from './connection-state'
 import type { CatalogOperationClient } from '../catalog/client'
 import type { CatalogPageRequest, ShareDescriptor } from '../catalog/records'
@@ -119,6 +120,7 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
   readonly #recoveryWake = new RecoveryWake()
   readonly #wakeMonitor: SystemWakeMonitor
   #recoveryAttempt = 0
+  #nextReconnect: ReconnectIntent = 'automatic'
   #recoveryPhase: 'fast' | 'waiting' = 'fast'
   readonly #generationBackoffMilliseconds: (attempt: number) => number
   readonly #protocolTrace: ProtocolTraceSource | undefined
@@ -217,8 +219,9 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
 
   requestReconnect(): void {
     if (this.#stopped || this.#failed) return
+    if (!this.#recoveryWake.request()) return
+    if (this.#current.retired) this.#nextReconnect = 'retry'
     this.#traceConnection({ transition: 'retry_requested' })
-    this.#recoveryWake.request()
   }
 
   beginConnectivity(intent: ContentIntent): ConnectivityActivation {
@@ -320,7 +323,7 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
 
   #handleSystemWake(kind: SystemWakeKind): void {
     if (this.#stopped || this.#failed) return
-    this.requestReconnect()
+    this.#recoveryWake.request()
     if (this.#current.retired) return
     // Confirmed network return or sleep drift justifies a short verification
     // window; ordinary tab switches only nudge an advisory probe.
@@ -586,11 +589,13 @@ export class ReceiverReconnectSupervisor implements ContentGenerationProvider {
     this.#recoveryAttempt += 1
     this.#reconnecting({ kind: 'connecting' })
     this.#traceConnection({ transition: 'attempt_started' })
+    const intent = this.#nextReconnect
+    this.#nextReconnect = 'automatic'
     const core = await runGenerationRecovery({
       reservation,
       parent: this.#lifetime.signal,
       now: () => this.#clock.now(),
-      connect: (signal) => this.#factory.connectFresh(signal),
+      connect: (signal) => this.#factory.connectFresh(signal, intent),
       close: closeCore,
     })
     if (this.#stopped || this.#current !== previous) {

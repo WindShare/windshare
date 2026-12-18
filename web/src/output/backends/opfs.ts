@@ -18,6 +18,7 @@ import { acquireTaskLock, type TaskLock } from '../store/tab-lock'
 import {
   fileRecordId,
   fromRangeTuples,
+  hasUnfinishedCheckpoints,
   summarizeStoredTaskFiles,
   toRangeTuples,
   type OPFSTargetRecord,
@@ -159,15 +160,22 @@ async function openOPFSSession(
     })
     signal?.throwIfAborted()
     let zip: ProgressiveZipWriter | undefined
+    let singleFile: ReceiveFileRecord | undefined
     if (target.isZip) {
       stage = 'zip_open'
       zip = await ProgressiveZipWriter.open(task.taskId, ports.store, io, ports.diagnostics?.trace)
       signal?.throwIfAborted()
+    } else if (reopened) {
+      // The task lock makes the sole file row authoritative even before discovery or lease admission.
+      stage = 'load_task'
+      const [existing] = await ports.store.listTaskFiles(task.taskId)
+      signal?.throwIfAborted()
+      singleFile = existing
     }
     stage = 'transition'
     const record = beginDownloadAttempt(task)
     const session = new OPFSSessionHandle({
-      ...ports, record, fileHandle, directory, io, zip, reopened, lock,
+      ...ports, record, fileHandle, directory, io, zip, singleFile, reopened, lock,
       ...(reopened ? { reopenedFrom: task } : {}),
     })
     stage = 'store'
@@ -334,6 +342,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
   readonly #fileHandle: FileSystemFileHandle
   readonly #io: ObjectCheckpointCoordinator
   readonly #zip: ProgressiveZipWriter | undefined
+  #singleFile: ReceiveFileRecord | undefined
   readonly #store: ReceiveStore
   readonly #lock: TaskLock
   readonly #windowPort: BrowserDownloadWindow
@@ -349,6 +358,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
     fileHandle: FileSystemFileHandle
     io: ObjectCheckpointCoordinator
     zip: ProgressiveZipWriter | undefined
+    singleFile: ReceiveFileRecord | undefined
     reopened: boolean
     store: ReceiveStore
     lock: TaskLock
@@ -362,12 +372,15 @@ class OPFSSessionHandle implements OutputSessionHandle {
     this.#fileHandle = input.fileHandle
     this.#io = input.io
     this.#zip = input.zip
+    this.#singleFile = input.singleFile
     this.#store = input.store
     this.#lock = input.lock
     this.#windowPort = input.windowPort
     this.#diagnostics = input.diagnostics
     this.transferOutput = Object.freeze({
       sessionId: input.record.taskId,
+      hasUnfinishedCheckpoints: () => this.#zip?.hasUnfinishedCheckpoints() ??
+        (this.#singleFile !== undefined && hasUnfinishedCheckpoints([this.#singleFile])),
       capabilities: Object.freeze({
         maxConcurrentFiles: OPFS_MAX_CONCURRENT_FILES,
         resumable: true,
@@ -561,6 +574,9 @@ class OPFSSessionHandle implements OutputSessionHandle {
       task_id: this.taskId,
       job_status: status,
       lifecycle: nextLifecycle.kind,
+      ...(nextLifecycle.kind === 'paused' && {
+        pause_reason: nextLifecycle.reason, retained_bytes: String(nextLifecycle.retainedBytes),
+      }),
       completed_files: String(stored.completedFiles),
       failed_files: String(result.failedFiles + result.failedDirectories),
       ...(sourceOmittedEntries === undefined ? {} : { source_omitted_entries: String(sourceOmittedEntries) }),
@@ -573,8 +589,8 @@ class OPFSSessionHandle implements OutputSessionHandle {
     if (this.#zip !== undefined) {
       return this.#zip.completedFile(fileId)
     }
-    const existing = await this.#store.getFile(this.taskId, fileId)
-    if (existing === undefined || existing.status !== 'completed') return undefined
+    const existing = this.#singleFile
+    if (existing?.fileId !== fileId || existing.status !== 'completed') return undefined
     const physicalSize = await this.#io.size()
     return physicalSize === existing.size ? Object.freeze({ size: existing.size }) : undefined
   }
@@ -619,10 +635,15 @@ class OPFSSessionHandle implements OutputSessionHandle {
     })
   }
 
+  async #storeSingleFile(row: ReceiveFileRecord): Promise<void> {
+    await this.#store.putFile(row)
+    this.#singleFile = row
+  }
+
   async #openSingleFile(request: TransferFileRequest): Promise<TransferOutputFile> {
-    const existing = await this.#store.getFile(this.taskId, request.fileId)
-    const validExisting = existing === undefined ? undefined : survivingFileCoverage(existing, await this.#io.size())
-    if (validExisting !== undefined && validExisting !== existing) await this.#store.putFile(validExisting)
+    const existing = this.#singleFile
+    const validExisting = existing?.fileId !== request.fileId ? undefined : survivingFileCoverage(existing, await this.#io.size())
+    if (validExisting !== undefined && validExisting !== existing) await this.#storeSingleFile(validExisting)
 
     const buildFileRow = (status: 'receiving' | 'completed', ranges: readonly ByteRange[]): ReceiveFileRecord =>
       Object.freeze({
@@ -640,7 +661,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
     const persistReceiving = (ranges: readonly ByteRange[]) => {
       const row = buildFileRow('receiving', ranges)
       // Coordinator flushes the SyncAccessHandle BEFORE writing `completedRanges` to IDB.
-      return this.#io.checkpoint('opfs-file-receiving', () => this.#store.putFile(row))
+      return this.#io.checkpoint('opfs-file-receiving', () => this.#storeSingleFile(row))
     }
 
     const commitCompleted = (ranges: readonly ByteRange[]) => {
@@ -668,6 +689,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
           updatedAt: now,
         })
         await this.#store.putTaskAndFile(readyTask, row)
+        this.#singleFile = row
         this.#record = readyTask
         emitOutputTrace(this.#diagnostics?.trace, 'publication', {
           backend: 'origin_private',

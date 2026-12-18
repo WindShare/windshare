@@ -125,7 +125,7 @@ type Receiver struct {
 	prepared         *liveshare.PreparedReceiver
 	first            ReceiverConnection
 	remaining        int
-	stopCursor       uint64
+	waveID           uint64
 	failure          error
 	ready            chan struct{}
 	workers          sync.WaitGroup
@@ -177,7 +177,7 @@ func NewReceiver(ctx context.Context, config ReceiverConfig) (*Receiver, error) 
 		config.recovery, _ = NewReceiverRecovery(ReceiverRecoveryOptions{Clock: config.Clock})
 	}
 	candidates := config.Receiver.Capability.Relays
-	eligible, cursor, err := config.recovery.startWave(config)
+	eligible, waveID, err := config.recovery.startWave(config)
 	if err != nil && config.ResolveEndpoints == nil {
 		return nil, err
 	}
@@ -191,7 +191,7 @@ func NewReceiver(ctx context.Context, config ReceiverConfig) (*Receiver, error) 
 		config:        config,
 		shareID:       share,
 		remaining:     len(eligible),
-		stopCursor:    cursor,
+		waveID:        waveID,
 		ready:         make(chan struct{}),
 	}
 	receiver.candidates = append([]string(nil), candidates...)
@@ -224,7 +224,7 @@ func (receiver *Receiver) WaitReady(ctx context.Context) (*receiversession.Runti
 // leave open the possibility of joining the same share again.
 func (receiver *Receiver) AllRelaysStopped() bool {
 	candidates, incomplete := receiver.candidateSnapshot()
-	return !incomplete && receiver.config.recovery.allRelaysStopped(candidates, receiver.stopCursor)
+	return !incomplete && receiver.config.recovery.allRelaysStopped(candidates, receiver.waveID)
 }
 
 func (receiver *Receiver) allRelaysFailedDescriptorAuth() bool {
@@ -366,7 +366,7 @@ func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, R
 	connection, err := receiver.connectAttempt(ctx, url, lane)
 	cancel()
 	if !errors.Is(err, errInitialHandshakeSuperseded) {
-		recovery.recordFailure(url, err)
+		recovery.recordDialFailure(url, err, receiver.waveID)
 	}
 	return attempt, connection, err
 }
@@ -610,8 +610,8 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 	if url != "" && receiverEndpointRetryable(err) {
 		failure.retryEndpoints = append(failure.retryEndpoints, url)
 	}
-	if receiver.remaining == 0 && !receiver.incomplete && receiver.ctx.Err() == nil {
-		for _, endpoint := range recovery.recheckStopsLocked(receiver.candidates, receiver.stopCursor) {
+	if receiver.remaining == 0 && !receiver.incomplete && len(failure.retryEndpoints) == 0 && receiver.ctx.Err() == nil {
+		for _, endpoint := range recovery.recheckStopsLocked(receiver.candidates, receiver.waveID) {
 			receiver.remaining++
 			receiver.workers.Add(1)
 			go receiver.run(endpoint)

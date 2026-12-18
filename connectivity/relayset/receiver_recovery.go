@@ -71,12 +71,12 @@ type ReceiverRecoveryObservation struct {
 }
 
 type ReceiverRecovery struct {
-	options      ReceiverRecoveryOptions
-	mu           sync.Mutex
-	routes       map[string]*endpointRecovery
-	stopSequence uint64
-	descriptor   []byte
-	terminal     error
+	options    ReceiverRecoveryOptions
+	mu         sync.Mutex
+	routes     map[string]*endpointRecovery
+	nextWaveID uint64
+	descriptor []byte
+	terminal   error
 }
 
 type endpointRecovery struct {
@@ -118,20 +118,27 @@ func NewReceiverRecovery(options ReceiverRecoveryOptions) (*ReceiverRecovery, er
 	return &ReceiverRecovery{options: options, routes: make(map[string]*endpointRecovery)}, nil
 }
 
+type receiverOpenMode uint8
+
+const (
+	initialJoin receiverOpenMode = iota
+	resumedJoin
+	replaceGeneration
+)
+
 type receiverOpenSpec struct {
-	window          time.Duration
-	expiry          error
-	initial         bool
-	omitRootPreload bool
+	window time.Duration
+	expiry error
+	mode   receiverOpenMode
 }
 
 // Join has a finite default window. An explicit caller wait limit also selects
 // how long the caller wants to wait before any usable share has been observed.
 func (recovery *ReceiverRecovery) Join(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
 	return recovery.open(ctx, config, receiverOpenSpec{
-		window:  recovery.joinWindow(),
-		expiry:  ErrReceiverUnavailable,
-		initial: true,
+		window: recovery.joinWindow(),
+		expiry: ErrReceiverUnavailable,
+		mode:   initialJoin,
 	})
 }
 
@@ -143,6 +150,7 @@ func (recovery *ReceiverRecovery) Rejoin(ctx context.Context, config ReceiverCon
 	return recovery.open(ctx, config, receiverOpenSpec{
 		window: recovery.joinWindow(),
 		expiry: ErrReceiverUnavailable,
+		mode:   resumedJoin,
 	})
 }
 
@@ -161,9 +169,9 @@ func (recovery *ReceiverRecovery) joinWindow() time.Duration {
 // keep reconnects minimal.
 func (recovery *ReceiverRecovery) Replace(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
 	return recovery.open(ctx, config, receiverOpenSpec{
-		window:          recovery.options.WaitTimeout,
-		expiry:          ErrReceiverWaitExpired,
-		omitRootPreload: true,
+		window: recovery.options.WaitTimeout,
+		expiry: ErrReceiverWaitExpired,
+		mode:   replaceGeneration,
 	})
 }
 
@@ -183,7 +191,7 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 		if waitCtx.Err() != nil || (spec.window > 0 && !recovery.options.Clock.Now().Before(started.Add(spec.window))) {
 			return nil, errors.Join(spec.expiry, last)
 		}
-		set, err := recovery.joinOnce(ctx, waitCtx, &config, spec.initial)
+		set, err := recovery.joinOnce(ctx, waitCtx, &config, spec.mode == initialJoin)
 		if err == nil {
 			return set, nil
 		}
@@ -214,8 +222,14 @@ func (recovery *ReceiverRecovery) prepareOpenConfig(
 	if !config.Receiver.RootPreloadPolicy.Valid() {
 		return ReceiverConfig{}, session.ErrRuntimeConfig
 	}
-	if spec.omitRootPreload {
+	if spec.mode == replaceGeneration {
 		config.Receiver.RootPreloadPolicy = receiversession.RootPreloadOmit
+	} else {
+		// A caller opening a new join window can retry an expired receipt.
+		// Automatic waves within the window keep their per-route suppression.
+		recovery.mu.Lock()
+		recovery.clearStopReportsLocked()
+		recovery.mu.Unlock()
 	}
 	config.recovery = recovery
 	config.Clock = recovery.options.Clock
@@ -372,6 +386,11 @@ func (recovery *ReceiverRecovery) validateDescriptor(object []byte) error {
 }
 
 func (recovery *ReceiverRecovery) recordFailure(endpoint string, err error) {
+	// A retired lane can influence routing but never confirm a fresh join.
+	recovery.recordDialFailure(endpoint, err, 0)
+}
+
+func (recovery *ReceiverRecovery) recordDialFailure(endpoint string, err error, waveID uint64) {
 	if err == nil {
 		return
 	}
@@ -386,9 +405,8 @@ func (recovery *ReceiverRecovery) recordFailure(endpoint string, err error) {
 	route.failed = true
 	if !retryable {
 		if rejection, ok := errors.AsType[*relayv2.RelayError](err); ok && rejection != nil && rejection.Code == v2.ErrorStopped {
-			recovery.stopSequence++
 			route.stop = &receiverStopReport{
-				cause: err, sequence: recovery.stopSequence,
+				cause: err, waveID: waveID,
 				probeAt: recovery.options.Clock.Now().Add(receiverStopProbeInterval),
 			}
 		} else {
@@ -468,7 +486,7 @@ func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase
 	route := recovery.routeLocked(endpoint)
 	recovered := false
 	if phase == ReceiverRecoveryConnected {
-		recovery.connectedLocked()
+		recovery.clearStopReportsLocked()
 		route.generation++
 		// Only connections following a prior failure or earlier generation are
 		// recoveries; a clean first attach after initial supersession is not.

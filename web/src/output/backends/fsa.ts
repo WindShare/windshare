@@ -279,6 +279,7 @@ class FSASessionHandle implements OutputSessionHandle {
     this.#files = new FSAFileRecords(store, priorFiles, reopenedAtMs !== undefined && !record.target.singleFile)
     this.transferOutput = Object.freeze({
       sessionId: record.taskId,
+      hasUnfinishedCheckpoints: () => this.#files.hasUnfinishedCheckpoints(),
       capabilities: Object.freeze({
         // FileSystemWritableFileStream has no in-place flush; reopening with
         // keepExistingData copies the full file prefix on non-CoW filesystems,
@@ -376,6 +377,9 @@ class FSASessionHandle implements OutputSessionHandle {
       task_id: this.taskId,
       job_status: result.status,
       lifecycle: nextRecord.lifecycle.kind,
+      ...(nextLifecycle.kind === 'paused' && {
+        pause_reason: nextLifecycle.reason, retained_bytes: String(nextLifecycle.retainedBytes),
+      }),
       completed_files: String(stored.completedFiles),
       failed_files: String(result.failedFiles + result.failedDirectories),
       ...(sourceOmittedEntries === undefined ? {} : { source_omitted_entries: String(sourceOmittedEntries) }),

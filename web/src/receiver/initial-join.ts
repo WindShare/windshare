@@ -1,7 +1,7 @@
 import { runInitialJoinAttempt, type InitialJoinAttempt } from './connection-attempt/initial'
 import { defaultReconnectBackoff, systemReconnectClock, waitingReconnectBackoff, type ReconnectClock } from './recovery-clock'
 import { isTerminalRecoveryFailure, latestRecoveryRetry, recoveryRetry } from './recovery-failure'
-import type { RelayRecovery, RelayWaitContext } from './relay-selection/recovery'
+import type { RelayAttemptIntent, RelayRecovery, RelayWaitContext } from './relay-selection/recovery'
 import { RecoveryWake } from './recovery-wake'
 import type { RecoveryObservation } from './recovery-observation'
 
@@ -30,7 +30,7 @@ export type InitialJoinState = RelayWaitContext & (
     }
 )
 export type InitialJoinSleepOutcome = 'retry' | 'wake' | 'elapsed'
-type JoinChoice = 'retry' | 'continue'
+type JoinChoice = Exclude<RelayAttemptIntent, 'automatic'>
 
 interface JoinFailure {
   readonly error: unknown
@@ -55,7 +55,6 @@ export class InitialJoinUnavailableError extends Error {
 export class InitialJoinControl {
   #choose: ((choice: JoinChoice) => void) | undefined
   readonly #wake = new RecoveryWake()
-  #explicit = false
   #sleepOutcome: Exclude<InitialJoinSleepOutcome, 'elapsed'> | undefined
 
   request(choice: JoinChoice): void {
@@ -66,7 +65,6 @@ export class InitialJoinControl {
     // Releasing client backoff never cancels an in-flight handshake,
     // overrides a server cooldown, or extends the initial join window.
     if (choice === 'retry' && this.#wake.request()) {
-      this.#explicit = true
       this.#sleepOutcome = 'retry'
     }
   }
@@ -77,14 +75,7 @@ export class InitialJoinControl {
     }
   }
 
-  consumeExplicit(): boolean {
-    const explicit = this.#explicit
-    this.#explicit = false
-    return explicit
-  }
-
   async sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<InitialJoinSleepOutcome> {
-    // Track this sleep's wake source separately from #explicit so a prior wait() choice cannot bleed into sleep().
     this.#sleepOutcome = undefined
     try {
       await this.#wake.sleep(clock, milliseconds, signal)
@@ -105,7 +96,6 @@ export class InitialJoinControl {
       return await new Promise<JoinChoice>((resolve, reject) => {
         this.#choose = choice => {
           if (!accept(choice)) return
-          this.#explicit = true
           resolve(choice)
         }
         abort = () => reject(signal.reason)
@@ -149,6 +139,7 @@ class InitialJoinRecovery<T> {
   }
   #deadline: number
   #continuous = false
+  #nextIntent: RelayAttemptIntent = 'automatic'
   #attempt = 0
   #failure: JoinFailure | undefined
 
@@ -208,6 +199,7 @@ class InitialJoinRecovery<T> {
       // continuing to wait honors the remaining cooldown before dialing automatically.
       selected => selected === 'continue' || cooldownUntil === undefined || this.#clock.now() >= cooldownUntil,
     )
+    this.#nextIntent = choice
     this.#continuous = choice === 'continue'
     this.#deadline = this.#clock.now() + this.#window
     this.#attempt = 0
@@ -238,12 +230,13 @@ class InitialJoinRecovery<T> {
 
   async #connect(): Promise<T> {
     this.#attempt += 1
-    const explicitRetry = this.#options.control?.consumeExplicit() ?? false
+    const intent = this.#nextIntent
+    this.#nextIntent = 'automatic'
     this.#observe({ transition: 'attempt_started' })
     const connected = await runInitialJoinAttempt({
       deadline: this.#continuous ? Infinity : this.#deadline,
       parent: this.#options.signal, now: () => this.#clock.now(),
-      explicitRetry,
+      intent,
       connect: this.#options.connect, close: this.#options.close,
       onRelayFailure: (base, failure) => this.#options.relayRecovery?.recordFailure(base, failure),
       onBandwidthWait: milliseconds => {
@@ -302,6 +295,7 @@ class InitialJoinRecovery<T> {
     if (remaining <= 0) return
     if (control === undefined) await this.#wake.sleep(this.#clock, remaining, signal)
     else if (await control.sleep(this.#clock, remaining, signal) === 'retry') {
+      this.#nextIntent = 'retry'
       this.#observe({ transition: 'retry_requested' })
     }
   }

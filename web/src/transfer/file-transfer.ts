@@ -23,7 +23,6 @@ import {
   isRevisionUnavailableError,
   isSourceBusyError,
   isSourceRevisionChangedError,
-  shouldPreserveTransferProgress,
   sourceFault,
   storagePauseReason,
 } from './fault'
@@ -45,6 +44,7 @@ export interface FileTransferContext {
   readonly getExit: () => TransferExit | undefined
   readonly trackWrite?: (file: ActiveFileWrite | undefined) => void
   readonly onUncheckpointedWrite?: () => void
+  readonly pauseForInterruption?: (error: unknown) => boolean
   readonly onOutputFailure?: (error: unknown) => void
   readonly onMemberFailure?: () => void
   readonly onInitialCoverage?: (bytes: bigint) => void
@@ -348,8 +348,7 @@ async function handleFileError(
       return abortFile(ctx, writer, cause, outputFailureOutcome(ctx, cause))
     }
   }
-  if (ctx.output.capabilities.resumable && !ctx.signal.aborted &&
-      shouldPreserveTransferProgress(error, active?.hasProgress ?? false)) {
+  if (ctx.pauseForInterruption?.(error)) {
     return pauseFile(ctx, writer, active, error, { kind: 'paused', reason: 'interrupted' })
   }
   return abortFile(ctx, writer, error, terminalFileOutcome(error))

@@ -181,10 +181,11 @@ describe('first usable relay', () => {
     expect((secondFailure as Error).message).toContain('not yet resolved')
     expect(connect).toHaveBeenCalledTimes(1)
 
-    const finalFailure = await recovery.race(signal, connect, close, { explicit: true }).catch((error: unknown) => error)
+    const finalFailure = await recovery.race(signal, connect, close, 'retry').catch((error: unknown) => error)
     expect(source.complete).toBe(true)
     expect(isTerminalRecoveryFailure(finalFailure)).toBe(true)
-    expect(connect.mock.calls.map(([base]) => base)).toEqual(['known', 'resolved', 'known'])
+    expect(recoveryDisposition(finalFailure)).toBe('all-relays-stopped')
+    expect(connect.mock.calls.map(([base]) => base)).toEqual(['known', 'known', 'resolved'])
 
     const rejectedOneShot = new RelayCandidates(['known'], Promise.reject(new Error('one-shot failed')))
     const oneShotRecovery = new RelayRecovery(rejectedOneShot, { now: () => 0 })
@@ -203,6 +204,7 @@ describe('first usable relay', () => {
 
   it.each([
     { scenario: 'last-route-stopped', expected: ['b', 'c', 'a'] },
+    { scenario: 'last-route-denied', expected: ['b', 'c', 'a'] },
     { scenario: 'probe-due', expected: ['a', 'b', 'c'] },
     { scenario: 'connected', expected: ['a', 'b'] },
   ])('rechecks a partial stop after $scenario', async ({ scenario, expected }) => {
@@ -224,14 +226,52 @@ describe('first usable relay', () => {
     } else if (scenario === 'probe-due') {
       now += 10 * 60 * 1_000
     }
-    if (scenario !== 'last-route-stopped') expect(recovery.waitContext).toEqual({})
+    if (scenario === 'connected' || scenario === 'probe-due') expect(recovery.waitContext).toEqual({})
     const connect = vi.fn(async (base: string) => {
       if (base === 'a') return 'recovered'
+      if (scenario === 'last-route-denied') throw refused(RELAY_ERROR.accessDenied)
       throw refused(scenario === 'probe-due' ? RELAY_ERROR.notFound : RELAY_ERROR.stopped)
     })
     await expect(recovery.race(signal, connect, close)).resolves.toBe('recovered')
     expect(connect.mock.calls.map(([base]) => base)).toEqual(expected)
     expect(recovery.waitContext).toEqual({})
+  })
+
+  it('does not combine a concurrent endpoint report with the current race to end a share', async () => {
+    const recovery = new RelayRecovery(['a', 'b'])
+    const stopped = new RelayReceiverError('stopped', {
+      relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
+    })
+    const failure = await recovery.race(new AbortController().signal, async base => {
+      if (base === 'a') {
+        recovery.recordFailure(base, stopped)
+        throw new RelayReceiverError('missing', {
+          relayError: { code: RELAY_ERROR.notFound, retryAfterMilliseconds: 0 },
+        })
+      }
+      throw stopped
+    }, async () => undefined).catch((error: unknown) => error)
+    expect(recoveryDisposition(failure)).toBe('retry')
+    expect(isShareRecoveryFailure(failure)).toBe(false)
+  })
+
+  it('refreshes stops on manual retry while respecting cooldowns and admission denials', async () => {
+    const recovery = new RelayRecovery(['stopped', 'cooling', 'denied', 'missing'], { now: () => 0 })
+    const signal = new AbortController().signal
+    const close = async () => undefined
+    const reply = (code: RelayErrorCode, retryAfterMilliseconds = 0) =>
+      new RelayReceiverError('reply', { relayError: { code, retryAfterMilliseconds } })
+    recovery.recordFailure('stopped', reply(RELAY_ERROR.stopped))
+    recovery.recordFailure('cooling', reply(RELAY_ERROR.admission, 5_000))
+    recovery.recordFailure('denied', reply(RELAY_ERROR.accessDenied))
+    const dial = vi.fn(async (base: string) => {
+      if (base === 'stopped') return base
+      throw reply(RELAY_ERROR.notFound)
+    })
+    await expect(recovery.race(signal, dial, close, 'continue')).rejects.toBeInstanceOf(RelayEndpointFailure)
+    expect(dial.mock.calls.map(([base]) => base)).toEqual(['missing'])
+    await expect(recovery.race(signal, dial, close, 'retry')).resolves.toBe('stopped')
+    expect(dial.mock.calls.map(([base]) => base)).toEqual(['missing', 'stopped', 'missing'])
   })
 
   it('does not claim all relays are restricted while candidate expansion is incomplete', async () => {

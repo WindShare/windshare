@@ -16,9 +16,11 @@ func TestReceiverStopConfirmationRefreshesOnlySkippedRoutes(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		cached []string
+		other  v2.ErrorCode
 	}{
-		{"last alternative just stopped", []string{"a"}},
-		{"previous join stopped everywhere", []string{"a", "b"}},
+		{"last alternative just stopped", []string{"a"}, v2.ErrorStopped},
+		{"last alternative denied access", []string{"a"}, v2.ErrorAccessDenied},
+		{"previous join stopped everywhere", []string{"a", "b"}, v2.ErrorStopped},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			clock := &receiverFakeClock{now: time.Unix(1, 0)}
@@ -40,13 +42,64 @@ func TestReceiverStopConfirmationRefreshesOnlySkippedRoutes(t *testing.T) {
 					return nil, &relayv2.RelayError{Code: v2.ErrorNotFound, RetryAfter: time.Second}
 				}
 				b.Add(1)
-				return nil, stopped
+				return nil, &relayv2.RelayError{Code: test.other}
 			}
 			_, err = recovery.Replace(t.Context(), config)
 			if !errors.Is(err, ErrReceiverWaitExpired) || errors.Is(err, ErrReceiverShareStopped) || a.Load() != 1 || b.Load() != 1 {
 				t.Fatalf("a=%d b=%d err=%v", a.Load(), b.Load(), err)
 			}
 		})
+	}
+}
+
+func TestReceiverConcurrentStopDoesNotConfirmCurrentWave(t *testing.T) {
+	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := receiverUnavailableConfig("a", "b")
+	config.Dial = func(_ context.Context, dial relayv2.ReceiverConfig) (ReceiverConnection, error) {
+		stopped := &relayv2.RelayError{Code: v2.ErrorStopped}
+		if dial.RelayBaseURL == "a" {
+			recovery.recordFailure("a", stopped)
+			return nil, &relayv2.RelayError{Code: v2.ErrorNotFound}
+		}
+		return nil, stopped
+	}
+	_, err = recovery.Join(t.Context(), config)
+	if err == nil || errors.Is(err, ErrReceiverShareStopped) {
+		t.Fatalf("concurrent report counted toward current wave: %v", err)
+	}
+}
+
+func TestReceiverExplicitJoinRefreshesOnlyStopReports(t *testing.T) {
+	clock := &receiverFakeClock{now: time.Unix(1, 0)}
+	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{Clock: clock, WaitTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery.recordFailure("stopped", &relayv2.RelayError{Code: v2.ErrorStopped})
+	recovery.recordFailure("denied", &relayv2.RelayError{Code: v2.ErrorAccessDenied})
+	recovery.recordFailure("cooling", &relayv2.RelayError{Code: v2.ErrorAdmission, RetryAfter: time.Minute})
+	config := receiverUnavailableConfig("stopped", "denied", "cooling", "missing")
+	var probes atomic.Int32
+	config.Dial = func(_ context.Context, dial relayv2.ReceiverConfig) (ReceiverConnection, error) {
+		switch dial.RelayBaseURL {
+		case "stopped":
+			probes.Add(1)
+			return nil, &relayv2.RelayError{Code: v2.ErrorStopped}
+		case "missing":
+			return nil, &relayv2.RelayError{Code: v2.ErrorNotFound}
+		default:
+			t.Errorf("unexpected dial to %s", dial.RelayBaseURL)
+			return nil, &relayv2.RelayError{Code: v2.ErrorAccessDenied}
+		}
+	}
+	if _, err = recovery.Join(t.Context(), config); !errors.Is(err, ErrReceiverUnavailable) || probes.Load() != 1 {
+		t.Fatalf("join probes=%d err=%v", probes.Load(), err)
+	}
+	if _, err = recovery.Rejoin(t.Context(), config); !errors.Is(err, ErrReceiverUnavailable) || probes.Load() != 2 {
+		t.Fatalf("rejoin probes=%d err=%v", probes.Load(), err)
 	}
 }
 

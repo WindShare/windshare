@@ -52,6 +52,21 @@ describe('relay interruptions during resumable transfers', () => {
     }
   })
 
+  it.each([RELAY_ERROR.accessDenied, RELAY_ERROR.malformed])('surfaces refusal %i when there is nothing to resume', async code => {
+    const error = rejection(code)
+    const result = await new TransferJob({
+      ...makeShareFixture([{ seed: 10, name: 'file', bytes: new Uint8Array(8) }]),
+      selection: new SelectionPolicy(true).snapshot(),
+      revisions: { open: async () => { throw error } },
+      output: {
+        sessionId: 'empty',
+        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+        openFile: async () => { throw new Error('unexpected writer') },
+      },
+    }).run()
+    expect(result).toMatchObject({ status: 'failed', error })
+  })
+
   it('checkpoints a sibling when another file loses relay access before opening', async () => {
     const fixture = makeShareFixture([10, 11].map(seed => ({ seed, name: String(seed), bytes: new Uint8Array(8) })))
     let written!: () => void

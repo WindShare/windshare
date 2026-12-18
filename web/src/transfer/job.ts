@@ -14,7 +14,7 @@ import {
 import type { ActiveFileWrite } from './active-file-write'
 import {
   FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason,
-  isStaleDirectoryError, shouldPreserveTransferProgress, storagePauseReason, transferFailureReason,
+  isStaleDirectoryError, storagePauseReason, transferFailureReason, transferInterruption,
 } from './fault'
 import {
   isMemberFailureOutcome,
@@ -447,6 +447,7 @@ export class TransferJob {
       output: this.#options.output,
       signal: this.#abort.signal,
       getExit: () => this.#exit,
+      pauseForInterruption: error => this.#pauseForInterruption(error),
       onOutputFailure: error => this.#handleOutputFailure(error),
       onMemberFailure: () => this.#abortAllOrNothing(),
       ...(this.#options.onUncheckpointedWrite === undefined ? {} : { onUncheckpointedWrite: this.#options.onUncheckpointedWrite }),
@@ -500,9 +501,6 @@ export class TransferJob {
         this.#recordMissing({ path: file.relativePath, reason: 'source-busy' })
         break
       case 'failed':
-        // An admission denial may precede this file's writer while another
-        // worker still has bytes to checkpoint.
-        if (transferFailureReason(outcome.error) === 'relay-access-denied' && this.#pauseForInterruption(outcome.error)) return
         this.#recordFailure(outcome.error)
         this.#recordMissing(outcome.error instanceof FileDestinationConflictError
           ? { path: file.relativePath, reason: 'destination-conflict', destinationPath: outcome.error.destinationPath }
@@ -518,9 +516,22 @@ export class TransferJob {
 
   #pauseForInterruption(error: unknown): boolean {
     if (!this.#options.output.capabilities.resumable || this.#abort.signal.aborted) return false
-    if (!shouldPreserveTransferProgress(error, [...this.#activeWrites].some(write => write.hasProgress))) return false
+    const interruption = transferInterruption(error)
+    if (interruption === undefined) return false
+    // Discovery and lease replacement can lose admission while no writer owns the saved ranges.
+    if (interruption === 'refused' && !this.#hasUnfinishedProgress()) {
+      this.#failJob(error)
+      return false
+    }
     this.pause('interrupted')
     return true
+  }
+
+  #hasUnfinishedProgress(): boolean {
+    for (const write of this.#activeWrites) {
+      if (write.hasProgress) return true
+    }
+    return this.#options.output.hasUnfinishedCheckpoints?.() ?? false
   }
 
   #recordFailure(error: unknown): void {

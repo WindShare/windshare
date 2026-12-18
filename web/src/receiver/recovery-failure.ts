@@ -30,7 +30,16 @@ export class RelayDiscoveryPendingError extends Error {
   }
 }
 
-type ShareFailure = 'sender-stopped' | 'share-replaced' | 'session-failed'
+/** Only the candidate owner can attest to complete coverage in one race.
+ * An arbitrary aggregate may repeat one endpoint or omit unresolved aliases. */
+export class AllRelaysStoppedError extends AggregateError {
+  constructor(reports: readonly RelayEndpointFailure[]) {
+    super(reports, 'All relay endpoints reported this share stopped')
+    this.name = 'AllRelaysStoppedError'
+  }
+}
+
+type ShareFailure = 'sender-stopped' | 'all-relays-stopped' | 'share-replaced' | 'session-failed'
 export type RelayRejection = 'relay-stopped' | 'access-denied' | 'rejected' | 'invalid-data'
 export type RecoveryDisposition = ShareFailure | RelayRejection | 'retry' | 'unclassified'
 
@@ -41,7 +50,7 @@ export function isRelayRejection(reason: RecoveryDisposition): reason is RelayRe
 }
 
 export function isShareWide(reason: RecoveryDisposition): reason is ShareFailure {
-  return reason === 'sender-stopped' || reason === 'share-replaced' || reason === 'session-failed'
+  return reason === 'sender-stopped' || reason === 'all-relays-stopped' || reason === 'share-replaced' || reason === 'session-failed'
 }
 
 function combineFailures(reasons: readonly RecoveryDisposition[]): RecoveryDisposition {
@@ -49,6 +58,7 @@ function combineFailures(reasons: readonly RecoveryDisposition[]): RecoveryDispo
   // only retire that endpoint, even when discovery nests several races.
   if (reasons.includes('share-replaced')) return 'share-replaced'
   if (reasons.includes('sender-stopped')) return 'sender-stopped'
+  if (reasons.includes('all-relays-stopped')) return 'all-relays-stopped'
   if (reasons.includes('session-failed')) return 'session-failed'
   if (reasons.length === 0 || reasons.includes('unclassified')) return 'unclassified'
   if (reasons.includes('retry')) return 'retry'
@@ -98,6 +108,7 @@ function endpointDisposition(cause: RecoveryDisposition): RecoveryDisposition {
 
 function inspectFailure(error: unknown, depth: number): RecoveryDisposition {
   if (depth >= MAX_RECOVERY_DEPTH) return 'unclassified'
+  if (error instanceof AllRelaysStoppedError) return 'all-relays-stopped'
   if (error instanceof RelayEndpointFailure) return endpointDisposition(inspectFailure(error.cause, depth + 1))
   if (error instanceof AggregateError) {
     const result = combineFailures(error.errors.map(cause => inspectFailure(cause, depth + 1)))
@@ -116,7 +127,7 @@ function inspectFailure(error: unknown, depth: number): RecoveryDisposition {
 export function confirmedShareEnd(error: unknown): 'share-replaced' | 'share-stopped' | null {
   const reason = recoveryDisposition(error)
   if (reason === 'share-replaced') return reason
-  return reason === 'sender-stopped' || reason === 'relay-stopped' ? 'share-stopped' : null
+  return reason === 'sender-stopped' || reason === 'all-relays-stopped' ? 'share-stopped' : null
 }
 
 export function isRelayAccessDenied(error: unknown): boolean {

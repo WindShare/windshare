@@ -127,6 +127,17 @@ export function fromRangeTuples(tuples: readonly CompletedRangeTuple[]): readonl
   return Object.freeze(tuples.map(([start, end]) => Object.freeze({ start, end })))
 }
 
+/** A pending FSA publication can still recover its prior on-disk checkpoint.
+ * Completed files survive terminal settlement and empty slots have no payload. */
+export function hasUnfinishedCheckpoints(files: Iterable<ReceiveFileRecord>): boolean {
+  for (const file of files) {
+    if (file.status === 'completed' || file.zipEntry?.kind === 'directory') continue
+    const ranges = file.fsaPendingPublish?.ranges ?? file.completedRanges
+    if (ranges.some(([start, end]) => end > start)) return true
+  }
+  return false
+}
+
 export interface StoredTaskFileSummary {
   readonly fileCount: bigint
   readonly completedFiles: bigint

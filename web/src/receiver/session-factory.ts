@@ -10,7 +10,7 @@ import {
 } from '../transport/relay/receiver'
 
 import type { RelayCandidateSource } from './relay-selection/candidates'
-import { RelayRecovery } from './relay-selection/recovery'
+import { RelayRecovery, type ReconnectIntent } from './relay-selection/recovery'
 import { StaleShareInstanceError } from './recovery-failure'
 import { emitRelayDelivery, emitRelayHeartbeat } from './recovery-observation'
 
@@ -33,7 +33,7 @@ export interface ReceiverSessionFactory {
   readonly relayBases: readonly string[]
   observeRelayBases?(observer: (bases: readonly string[]) => void): () => void
   readonly relayRecovery?: Pick<RelayRecovery, 'nextRetry' | 'waitContext'>
-  connectFresh(signal: AbortSignal): Promise<ProtocolGenerationCore>
+  connectFresh(signal: AbortSignal, intent: ReconnectIntent): Promise<ProtocolGenerationCore>
   attachRelay(
     session: ReceiverSessionRuntime,
     signal: AbortSignal,
@@ -89,11 +89,11 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
       (await ReceiverSessionRuntime.connect(sessionOptions)).session)
   }
 
-  async connectFresh(signal: AbortSignal): Promise<ProtocolGenerationCore> {
+  async connectFresh(signal: AbortSignal, intent: ReconnectIntent = 'automatic'): Promise<ProtocolGenerationCore> {
     this.#requireOpen()
     return this.#relayRecovery.race(signal,
       (relayBase, attemptSignal) => this.#connectFreshRelay(relayBase, attemptSignal),
-      async (core) => { await Promise.allSettled([core.session.close(), core.relay.close()]) })
+      async (core) => { await Promise.allSettled([core.session.close(), core.relay.close()]) }, intent)
   }
 
   get relayBases(): readonly string[] { return this.#relayRecovery.candidates.bases }

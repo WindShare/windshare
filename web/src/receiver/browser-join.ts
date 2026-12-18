@@ -61,7 +61,7 @@ export function joinBrowserRelays<T>(
     },
     connect: attempt => relayRecovery.race(attempt.signal,
       (relayBase, relaySignal) => connect(relayBase, relaySignal, attempt), close,
-      { explicit: attempt.explicitRetry }),
+      attempt.intent),
   }).catch((error: unknown) => {
     // Only promote all-relay descriptor AEAD failure while the capability is
     // still unproven; an earlier wave opening a descriptor proves the key.
