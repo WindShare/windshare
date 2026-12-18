@@ -78,14 +78,19 @@ func TestBlockEncodeMatchesGeneralEncoderAtEveryIndexWidth(t *testing.T) {
 		math.MaxUint8, math.MaxUint8 + 1,
 		math.MaxUint16, math.MaxUint16 + 1,
 		math.MaxUint32, uint64(math.MaxUint32) + 1,
-		math.MaxUint64,
+		(catalog.MaxFileSize - 1) / catalog.MinChunkSize,
 	}
-	descriptor := blockDescriptor(t, catalog.MinChunkSize, catalog.MinChunkSize)
 	payload := []byte("index-width-boundary")
 	for _, index := range indices {
 		t.Run(fmt.Sprintf("index=%d", index), func(t *testing.T) {
-			record := BlockRecord{descriptor: descriptor, index: index, data: payload}
-			got, err := encodeBlock(record)
+			// A short final block makes even multi-terabyte offsets valid at constant cost.
+			size := index*catalog.MinChunkSize + uint64(len(payload))
+			descriptor := blockDescriptor(t, size, catalog.MinChunkSize)
+			record, err := NewBlockRecord(descriptor, index, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := (Encoder{}).EncodeBlock(record)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -96,6 +101,9 @@ func TestBlockEncodeMatchesGeneralEncoderAtEveryIndexWidth(t *testing.T) {
 			if !bytes.Equal(got, want) {
 				t.Fatalf("index %d: got %x, want %x", index, got, want)
 			}
+			decoder := Decoder{ShareInstance: descriptor.ShareInstance()}
+			decoded, err := decoder.DecodeBlock(descriptor, index, got)
+			checkDecodedBlock(t, "DecodeBlock", decoded, err, index, payload)
 		})
 	}
 }
