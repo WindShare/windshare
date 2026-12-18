@@ -9,7 +9,7 @@ import type { ResolvedArtifactSpec, SelectionSpec } from '../../transfer/selecti
 import { transitionReceiveState, type ReceiveLifecycleState, type SafeRenamedSummary } from '../../transfer/state'
 import type { SettledTransferJobResult } from '../../transfer/job'
 import type { ReceiveStore } from '../store/database'
-import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type TaskTargetRecord } from '../store/types'
+import { summarizeStoredTaskFiles, type ReceiveTaskRecord, type StoredTaskFileSummary, type TaskTargetRecord } from '../store/types'
 import { supportsBrowserDownload, type BrowserDownloadWindow } from './browser-handoff'
 
 const MEBIBYTE = 1024n * 1024n
@@ -58,6 +58,27 @@ export interface OutputSessionHandle {
   rollbackUnactivated(): Promise<void>
   /** Closes live handles and releases the cross-tab Web Lock without deleting retained data. */
   close(): Promise<void>
+}
+
+/** Active and parked tasks must agree on which local results survive a confirmed stop.
+ * The caller handles a committed single file before settling incomplete output. */
+export function stoppedShareLifecycle(
+  current: ReceiveLifecycleState,
+  backend: 'fsa' | 'opfs',
+  stored: StoredTaskFileSummary,
+  result?: SettledTransferJobResult,
+): ReceiveLifecycleState {
+  const contentWarning = result?.contentWarning ?? current.contentWarning ?? null
+  const cleanup = backend === 'fsa' && (stored.hasUnfinished || stored.fileCount === 0n)
+    ? { cleanupPending: true as const } : {}
+  if (stored.completedFiles === 0n) {
+    return transitionReceiveState(current, { kind: 'failed', reason: 'share-stopped', contentWarning, ...cleanup })
+  }
+  return transitionReceiveState(current, {
+    kind: 'partial', reason: 'share-stopped',
+    savedFiles: stored.completedFiles, contentWarning, ...cleanup,
+    failedFiles: result === undefined ? stored.fileCount - stored.completedFiles : result.failedFiles + result.failedDirectories,
+  })
 }
 
 export interface PreparedFSAPicker {

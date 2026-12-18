@@ -13,6 +13,7 @@ import * as outputContract from '../../src/output/backends/contract'
 import { openNewFSASession } from '../../src/output/backends/fsa'
 import type { OutputTraceEvent } from '../../src/output/diagnostics'
 import { ReceiveStore } from '../../src/output/store/database'
+import { isTaskLockedElsewhere } from '../../src/output/store/tab-lock'
 import type { ReceiveTaskRecord } from '../../src/output/store/types'
 import { initialReceiveState, transitionReceiveState } from '../../src/transfer/state'
 import { ReceiverController } from '../../src/ui/controller'
@@ -219,10 +220,10 @@ describe('receive state sync invariants', () => {
     await coordinator.dispose()
   })
 
-  it('re-checks terminal connectionBlock before and after async FSA permission prompt on continue', async () => {
+  it.each(['share-stopped', 'share-replaced'] as const)('blocks continue if %s arrives during a directory permission prompt', async reason => {
     const store = new FSAMemoryReceiveStore()
     const parent = new FakeDirectoryHandle('Downloads', store.events)
-    const { locks, held } = makeTrackingLocks()
+    const locks = navigator.locks
     vi.spyOn(ReceiveStore, 'open').mockResolvedValue(
       Object.assign(store, { close: vi.fn() }) as unknown as ReceiveStore,
     )
@@ -264,7 +265,7 @@ describe('receive state sync invariants', () => {
 
     const promptStarted = deferred<void>()
     const promptGate = deferred<PermissionState>()
-    vi.spyOn(parent, 'queryPermission').mockResolvedValue('prompt')
+    vi.spyOn(parent, 'queryPermission').mockResolvedValueOnce('prompt').mockResolvedValue('granted')
     vi.spyOn(parent, 'requestPermission').mockImplementation(() => {
       promptStarted.resolve()
       return promptGate.promise
@@ -285,20 +286,19 @@ describe('receive state sync invariants', () => {
 
     coordinator.performRetainedAction(retained, 'continue')
     await promptStarted.promise
-    // Share ends while the browser folder-permission prompt is still awaiting user confirmation.
-    coordinator.observeConnection('shareEnded')
+    const settlement = coordinator.observeConnection({ kind: 'ended', reason })
     promptGate.resolve('granted')
+    await settlement
 
     const error = await actionError.promise
     expect(error).toBeInstanceOf(ReceiveBlockedError)
     expect((error as ReceiveBlockedError).reason).toBe('shareEnded')
     expect(beginConnectivity).not.toHaveBeenCalled()
-    expect(held.size).toBe(0)
-    expect((await store.getTask('paused-fsa-prompt'))?.lifecycle).toMatchObject({
-      kind: 'paused',
-      reason: 'user',
-      retainedBytes: 4n,
-    })
+    expect(await isTaskLockedElsewhere('paused-fsa-prompt', locks)).toBe(false)
+    expect((await store.getTask('paused-fsa-prompt'))?.lifecycle).toMatchObject(reason === 'share-stopped'
+      ? { kind: 'failed', reason: 'share-stopped' }
+      : { kind: 'paused', reason: 'user', retainedBytes: 4n })
+    expect(parent.children.has(file.name)).toBe(reason === 'share-replaced')
     await coordinator.dispose()
   })
 

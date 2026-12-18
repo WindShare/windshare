@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { SenderStoppedError } from '../../src/session/runtime-types'
-import { recoveryDecision, type RecoveryDecision } from '../../src/receiver/recovery-failure'
+import { recoveryDecision, StaleShareInstanceError, type RecoveryDecision } from '../../src/receiver/recovery-failure'
 import { describe, expect, it, vi } from 'vitest'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import { byteRange } from '../../src/content/geometry'
@@ -79,6 +79,29 @@ describe('relay interruptions during resumable transfers', () => {
       },
     }).run()
     expect(result).toMatchObject({ status: 'failed', error })
+  })
+
+  it('preserves the original checkpoint when a new descriptor conflicts with the active session', async () => {
+    const pause = vi.fn<TransferOutputFile['pause']>(async () => undefined)
+    const result = await new TransferJob({
+      ...makeShareFixture([{ seed: 10, name: 'file', bytes: new Uint8Array(8) }]),
+      selection: new SelectionPolicy(true).snapshot(),
+      broker: {
+        readRange: async function* () {
+          yield { offset: 0n, data: Uint8Array.of(1, 2, 3, 4) }
+          throw new StaleShareInstanceError('different descriptor')
+        },
+      },
+      output: {
+        sessionId: 'descriptor-conflict',
+        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+        openFile: async () => outputFile({ pause }),
+      },
+    }).run()
+    expect(result).toMatchObject({
+      status: 'paused', interruptedOutput: { action: 'retain', reason: 'share-replaced' },
+    })
+    expect(pause).toHaveBeenCalledWith([byteRange(0n, 4n)])
   })
 
   it('checkpoints a sibling when another file loses relay access before opening', async () => {

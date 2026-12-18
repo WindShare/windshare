@@ -1,4 +1,4 @@
-import { blockedAdmission, terminalConnectionBlock } from '../application/receive/admission'
+import { blockedAdmission } from '../application/receive/admission'
 import { SelectionPolicy } from '../catalog/selection'
 import { BrowserReceiverGateway, type BrowsePage, type JoinedBrowserShare } from '../application/browser-share/gateway'
 import { JoinedShareObservation } from '../application/browser-share/joined-observation'
@@ -105,7 +105,7 @@ export class ReceiverController {
         // Admission changes can notify synchronously, including on rollback to an ended share.
         const next = Object.freeze({ ...this.#snapshot, ...session })
         this.#snapshot = next
-        this.#receive.observeConnection(terminalConnectionBlock(session.connection))
+        void this.#receive.observeConnection(session.connection)
         if (this.#snapshot === next) this.#publish(next)
       },
       onCatalogScanProgress: (joined, progress) => this.#browse.catalogScanProgress(joined, progress),

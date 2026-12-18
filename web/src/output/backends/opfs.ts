@@ -10,6 +10,7 @@ import type {
 } from '../../transfer/output-port'
 import { transitionReceiveState } from '../../transfer/state'
 import { emitOutputTrace, type OutputDiagnosticsPorts } from '../diagnostics'
+import { OPFS_TASKS_DIRECTORY, persistStoppedOPFS, reclaimPrivateObject, removePrivateObject, truncateUnusedZipTail } from './opfs-cleanup'
 import { openNativeObject } from '../native-object/client'
 import type { NativeObjectFactory } from '../native-object/contracts'
 import { ObjectCheckpointCoordinator } from '../native-object/coordinator'
@@ -43,15 +44,13 @@ import {
   type StartBackendTaskInput,
 } from './contract'
 import {
-  completedZipTailOffset,
-  hasCompletedZipFile,
   nextOPFSIncompleteLifecycle,
   publishCompletedOPFSTask,
   survivingFileCoverage,
   type IncompleteOPFSJobStatus,
 } from './opfs-settlement'
 
-export const OPFS_TASKS_DIRECTORY = 'windshare-tasks'
+export { OPFS_TASKS_DIRECTORY } from './opfs-cleanup'
 const OPFS_MAX_CONCURRENT_FILES = 4
 const OPFS_CHECKPOINT_INTERVAL_BYTES = 16n * 1024n * 1024n
 const OPFS_CHECKPOINT_INTERVAL_MS = 10_000
@@ -299,16 +298,6 @@ function isNotFound(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'NotFoundError'
 }
 
-async function removePrivateObject(directory: FileSystemDirectoryHandle, name: string): Promise<boolean> {
-  try {
-    await directory.removeEntry(name)
-    return true
-  } catch (error) {
-    if (isNotFound(error)) return false
-    throw error
-  }
-}
-
 export async function deleteOPFSTask(
   task: ReceiveTaskRecord,
   store: ReceiveStore,
@@ -451,7 +440,8 @@ class OPFSSessionHandle implements OutputSessionHandle {
     }
     try {
       const files = await this.#store.listTaskFiles(this.taskId)
-      const truncatedLength = hasCompletedZipFile(files) ? await this.#truncateUnusedZipTail(files) : undefined
+      const truncatedLength = this.#io.failed ? undefined
+        : await truncateUnusedZipTail(this.#io, files, this.taskId, this.#diagnostics?.trace)
       return truncatedLength === undefined ? { files } : { files, truncatedLength }
     } finally {
       await this.#closeIO()
@@ -526,9 +516,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
 
     const nextLifecycle = nextOPFSIncompleteLifecycle(this.#record.lifecycle, status, result, {
       isZip: this.#zip !== undefined,
-      retainedBytes: stored.retainedBytes,
-      storedCompletedFiles: stored.completedFiles,
-      storedCompletedBytes: stored.completedBytes,
+      stored,
     })
 
     const currentTarget = this.#record.target as OPFSTargetRecord
@@ -556,21 +544,11 @@ class OPFSSessionHandle implements OutputSessionHandle {
         : { sourceRevisionFailures: result.sourceRevisionFailures }),
       updatedAt: Date.now(),
     })
-    await this.#store.putTask(updated)
+    if (result.interruptedOutput?.action === 'retire') await persistStoppedOPFS(this.#store, updated, files)
+    else await this.#store.putTask(updated)
     this.#record = updated
     if (nextLifecycle.kind === 'failed' && stored.completedFiles === 0n) {
-      // Persist the terminal decision before reclaiming bytes; Discard retries any interrupted removal.
-      try {
-        const removed = await removePrivateObject(this.#directory, target.objectName)
-        emitOutputTrace(this.#diagnostics?.trace, 'cleanup', {
-          backend: 'origin_private', task_id: this.taskId, transition: 'completed', removed_files: Number(removed),
-        })
-      } catch (error) {
-        emitOutputTrace(this.#diagnostics?.trace, 'cleanup', {
-          backend: 'origin_private', task_id: this.taskId, transition: 'failed',
-          error_class: classifyNativeError(error),
-        })
-      }
+      await reclaimPrivateObject(this.#directory, target.objectName, this.taskId, this.#diagnostics?.trace)
     }
     emitOutputTrace(this.#diagnostics?.trace, 'settlement', {
       backend: 'origin_private',
@@ -719,33 +697,6 @@ class OPFSSessionHandle implements OutputSessionHandle {
       pause: (ranges: readonly ByteRange[]) => persistReceiving(ranges),
       abort: () => Promise.resolve(),
     })
-  }
-
-  async #truncateUnusedZipTail(files: readonly ReceiveFileRecord[]): Promise<bigint | undefined> {
-    if (this.#zip === undefined || this.#io.failed) return undefined
-    const retainedEnd = completedZipTailOffset(files)
-    try {
-      const physicalSize = await this.#io.size()
-      if (retainedEnd >= physicalSize) return undefined
-      await this.#io.truncate(retainedEnd)
-      await this.#io.flush()
-      emitOutputTrace(this.#diagnostics?.trace, 'cleanup', {
-        backend: 'origin_private',
-        task_id: this.taskId,
-        transition: 'tail_truncated',
-        reclaimed_bytes: String(physicalSize - retainedEnd),
-        retained_bytes: String(retainedEnd),
-      })
-      return retainedEnd
-    } catch (error) {
-      emitOutputTrace(this.#diagnostics?.trace, 'cleanup', {
-        backend: 'origin_private',
-        task_id: this.taskId,
-        transition: 'tail_truncate_failed',
-        error_class: classifyNativeError(error),
-      })
-      return undefined
-    }
   }
 
   #closeIO(): Promise<void> {

@@ -86,6 +86,26 @@ describe('OPFS object ownership and recovery', () => {
     await reopened.close()
   })
 
+  it('retires earlier checkpoints when the share stops before a resumed job opens its first writer', async () => {
+    const f = fixture(single)
+    const session = await f.open()
+    const file = await session.transferOutput.openFile(fileRequest, new AbortController().signal)
+    await file.writeAt(0n, bytes.slice(0, 2))
+    await file.pause([byteRange(0n, 2n)])
+    const incomplete = { ...completion, completedFiles: 0n, completedBytes: 0n, discoveryComplete: false }
+    const paused = await session.settle({ ...incomplete, status: 'paused', pauseReason: 'user' })
+    await session.close()
+    expect(await f.store.listTaskFiles(taskId)).toHaveLength(1)
+    const resumed = await reopenOPFSSession({ ...f, task: paused })
+    const terminal = await resumed.settle({
+      ...incomplete, status: 'failed', interruptedOutput: { action: 'retire', reason: 'sender-stopped' },
+    })
+    await resumed.close()
+    expect(terminal.lifecycle).toMatchObject({ kind: 'failed', reason: 'share-stopped' })
+    expect(await f.store.listTaskFiles(taskId)).toEqual([])
+    expect(f.part()).toBeUndefined()
+  })
+
   it('exports a committed single file even if later native flush and size calls would fail', async () => {
     let committed = false
     const f = fixture(single, io => ({

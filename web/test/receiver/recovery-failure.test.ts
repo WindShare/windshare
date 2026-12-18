@@ -41,7 +41,7 @@ describe('receiver failure scope', () => {
     expect(isTerminalRecoveryFailure(new AggregateError([stopped, stopped]))).toBe(true)
   })
 
-  it('uses the same stop authority for recovery and resumable output, including nested relay races', () => {
+  it('distinguishes a confirmed stop from a session conflict in nested relay races', () => {
     const stopped = new RelayEndpointFailure('a', relayFailure(RELAY_ERROR.stopped))
     const missing = new RelayEndpointFailure('b', relayFailure(RELAY_ERROR.notFound))
     const mixed = new AggregateError([stopped, new AggregateError([missing, stopped])])
@@ -53,13 +53,12 @@ describe('receiver failure scope', () => {
       expect(isTerminalRecoveryFailure(retry)).toBe(false)
       expect(interruptedOutput(retry, () => false)).toEqual({ action: 'retain', reason: 'transient' })
     }
-    for (const terminal of [
-      new AggregateError([mixed, new SenderStoppedError()]),
-      new BlockLaneAttemptsError([mixed, new StaleShareInstanceError('different instance')]),
-    ]) {
-      expect(isTerminalRecoveryFailure(terminal)).toBe(true)
-      expect(interruptedOutput(terminal, () => true)?.action).toBe('retire')
-    }
+    const confirmed = new AggregateError([mixed, new SenderStoppedError()])
+    const conflict = new BlockLaneAttemptsError([mixed, new StaleShareInstanceError('different instance')])
+    expect(isTerminalRecoveryFailure(confirmed)).toBe(true)
+    expect(isTerminalRecoveryFailure(conflict)).toBe(true)
+    expect(interruptedOutput(confirmed, () => true)).toEqual({ action: 'retire', reason: 'sender-stopped' })
+    expect(interruptedOutput(conflict, () => true)).toEqual({ action: 'retain', reason: 'share-replaced' })
     expect(interruptedOutput(new AggregateError([mixed, new Error('disk full')]), () => true)).toBeUndefined()
     expect(interruptedOutput(new AggregateError([]), () => true)).toBeUndefined()
   })

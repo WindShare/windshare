@@ -50,6 +50,11 @@ export class MemoryReceiveStore {
     for (const id of ids) this.files.delete(id)
   }
 
+  async putTaskAndDeleteFiles(task: ReceiveTaskRecord, ids: readonly string[]): Promise<void> {
+    await this.putTask(task)
+    for (const id of ids) this.files.delete(id)
+  }
+
   async deleteTask(taskId: string): Promise<void> {
     this.tasks.delete(taskId)
     for (const [id, file] of this.files) {

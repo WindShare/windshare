@@ -3,14 +3,14 @@ import type { SettledTransferJobResult } from '../../transfer/job'
 import { transitionReceiveState, type ReceiveContentWarning, type ReceivePartialReason } from '../../transfer/state'
 import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
 import type { ReceiveStore } from '../store/database'
-import { maxRangeEnd, type OPFSTargetRecord, type ReceiveFileRecord, type ReceiveTaskRecord } from '../store/types'
+import { maxRangeEnd, type OPFSTargetRecord, type ReceiveFileRecord, type ReceiveTaskRecord, type StoredTaskFileSummary } from '../store/types'
 import { hasZipLayout } from '../zip/stored-members'
 import {
   artifactDownloadMediaType,
   triggerBrowserDownload,
   type BrowserDownloadWindow,
 } from './browser-handoff'
-import { mergeSourceOmittedEntries } from './contract'
+import { mergeSourceOmittedEntries, stoppedShareLifecycle } from './contract'
 
 export type IncompleteOPFSJobStatus = Exclude<SettledTransferJobResult['status'], 'completed'>
 
@@ -246,27 +246,23 @@ export function nextOPFSIncompleteLifecycle(
   current: ReceiveTaskRecord['lifecycle'],
   status: IncompleteOPFSJobStatus,
   result: SettledTransferJobResult,
-  input: Readonly<{
-    isZip: boolean
-    retainedBytes: bigint
-    storedCompletedFiles: bigint
-    storedCompletedBytes: bigint
-  }>,
+  input: Readonly<{ isZip: boolean; stored: StoredTaskFileSummary }>,
 ): ReceiveTaskRecord['lifecycle'] {
+  if (result.interruptedOutput?.action === 'retire') return stoppedShareLifecycle(current, 'opfs', input.stored, result)
   const warning = result.contentWarning ?? null
   if (status === 'paused') {
     return transitionReceiveState(current, {
       kind: 'paused',
       reason: result.pauseReason ?? 'user',
-      completedFiles: input.storedCompletedFiles,
-      completedBytes: input.storedCompletedBytes,
-      retainedBytes: input.retainedBytes,
+      completedFiles: input.stored.completedFiles,
+      completedBytes: input.stored.completedBytes,
+      retainedBytes: input.stored.retainedBytes,
       contentWarning: warning,
     })
   }
 
   const failedCount = result.failedFiles + result.failedDirectories
-  const savedFiles = input.storedCompletedFiles
+  const savedFiles = input.stored.completedFiles
   if (input.isZip && savedFiles > 0n) {
     // Keep completed OPFS ZIP members exportable via zero-copy `buildPartialZipBlob`
     // instead of sealing in place, which would turn pre-allocated failed slots into dead padding.

@@ -288,16 +288,20 @@ export function isBrowserCatalogStoreExhausted(error: unknown): boolean {
 }
 
 export type InterruptedOutput =
-  | { readonly action: 'retain'; readonly reason: 'transient' | 'refused' }
+  | { readonly action: 'retain'; readonly reason: 'transient' | 'refused' | 'share-replaced' }
   | { readonly action: 'empty'; readonly reason: 'refused' }
-  | { readonly action: 'retire'; readonly reason: 'sender-stopped' | 'all-relays-stopped' | 'share-replaced' }
+  | { readonly action: 'retire'; readonly reason: 'sender-stopped' | 'all-relays-stopped' }
 
 /** Only a refusal requires checking active writers and durable ranges. A
  * transient loss can resume discovery even before the first byte arrives. */
 export function interruptedOutput(error: unknown, hasProgress: () => boolean): InterruptedOutput | undefined {
   const decision = recoveryDecision(error)
   switch (decision.kind) {
-    case 'ended': return { action: 'retire', reason: decision.evidence }
+    case 'ended':
+      // A conflicting descriptor ends this session but cannot authorize deletion of the original share's bytes.
+      return decision.evidence === 'share-replaced'
+        ? { action: 'retain', reason: decision.evidence }
+        : { action: 'retire', reason: decision.evidence }
     case 'refused': return { action: hasProgress() ? 'retain' : 'empty', reason: 'refused' }
     case 'retry': return { action: 'retain', reason: 'transient' }
     default: return undefined
