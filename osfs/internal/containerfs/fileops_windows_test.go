@@ -515,6 +515,9 @@ func TestWindowsRetryFileOpenBoundedPolicy(t *testing.T) {
 }
 
 func TestWindowsHandleQueryFailureDoesNotProveUnsafeEntry(t *testing.T) {
+	if kind, err := windowsEntryKind(0, windows.FILE_ATTRIBUTE_NORMAL); !errors.Is(err, windows.ERROR_INVALID_HANDLE) || kind == EntryOther {
+		t.Fatalf("query invalid handle = %v, %v", kind, err)
+	}
 	if _, err := verifyOpenHandle(0, false); !errors.Is(err, windows.ERROR_INVALID_HANDLE) || errors.Is(err, ErrUnsafeNamespace) {
 		t.Fatalf("verify invalid handle = %v", err)
 	}

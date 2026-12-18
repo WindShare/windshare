@@ -398,23 +398,17 @@ func (s *Session) recoverStageLocked(
 ) (containerfs.StagedFile, transfer.FileStart, error) {
 	target := file.Target()
 	path := file.MaterializationRelativePath().String()
-	part, err := containerfs.OpenChildFile(s.op.opDir, partName, os.O_RDWR, publicFileMode)
-	if errors.Is(err, fs.ErrNotExist) {
+	part, verdict, err := s.openVerifiedStage(ctx, partName, proof, nil)
+	if err != nil {
+		return containerfs.StagedFile{}, transfer.FileStart{}, err
+	}
+	if part != nil {
+		return containerfs.NewStagedFile(s.op.opDir, partName, part), transfer.FileStart{}, nil
+	}
+	if verdict == stageAbsent {
 		start, err := s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, partName, 0)
 		return containerfs.StagedFile{}, start, err
 	}
-	if err != nil {
-		return containerfs.StagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "open staged file", err)
-	}
-	verdict, err := proof.verifyResume(part, s.identifyFile)
-	if err == nil && verdict.matches() {
-		return containerfs.NewStagedFile(s.op.opDir, partName, part), transfer.FileStart{}, nil
-	}
-	if err = errors.Join(err, part.Close()); err != nil {
-		s.traceCheckpointDecision(target.FileID(), "retained", "unverified", err)
-		return containerfs.StagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "verify staged file", err)
-	}
-
 	if verdict == stageTruncated || verdict == stageEmptyUnidentified {
 		// Keep a separate cleanup claim until the empty entry can be verified
 		// again. A fresh exclusive writer must never inherit the old ranges.

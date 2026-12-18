@@ -126,6 +126,96 @@ func TestResumeHistoryMatchesJournalInventory(t *testing.T) {
 	}
 }
 
+func TestNonRegularStageWithdrawsProgressAndProtectsReplacement(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"partial", "publishing"} {
+		t.Run(kind, func(t *testing.T) {
+			d := prepareRecoveryCheckpoint(t, kind)
+			saved := d.session.SavedProgress().StagedBytes
+			if err := os.Rename(d.part, filepath.Join(d.root, "original")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(d.part, privateDirMode); err != nil {
+				t.Fatal(err)
+			}
+			foreign := filepath.Join(d.part, "foreign")
+			if err := os.WriteFile(foreign, []byte("keep"), privateFileMode); err != nil {
+				t.Fatal(err)
+			}
+
+			requireStageConflict(t, d, transfer.ItemBlockOwnedObjectUnknown)
+			if saved == 0 || d.session.SavedProgress().StagedBytes != 0 {
+				t.Fatalf("saved %d bytes before replacement, now %+v", saved, d.session.SavedProgress())
+			}
+			summary := assertSavedRecoveryItem(t, d, RecoveryItemBlocked, 0)
+			item := summary.Items()[0]
+			target := item.ReviewTarget()
+			if summary.UnverifiedBytes() != saved || item.BlockReason() != RecoveryItemBlockOwnedObjectUnknown ||
+				item.RestartID() != "" || target.Kind != receivecontract.ReviewDirectory ||
+				filepath.Join(d.root, filepath.FromSlash(target.Path)) != filepath.Dir(d.part) {
+				t.Fatalf("unexpected conflict: %+v, unverified bytes: %d", item, summary.UnverifiedBytes())
+			}
+			if _, err := DiscardOperation(t.Context(), d.root, d.session.intent.OperationID()); err != nil {
+				t.Fatal(err)
+			}
+			requireScratchContents(t, foreign, "keep")
+		})
+	}
+}
+
+func TestResumeRejectsLinkEvenWhenItPointsToOriginalStage(t *testing.T) {
+	t.Parallel()
+	d := prepareRecoveryCheckpoint(t, "partial")
+	original := filepath.Join(d.root, "original")
+	if err := os.Rename(d.part, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(original, d.part); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	requireStageConflict(t, d, transfer.ItemBlockOwnedObjectUnknown)
+	if err := os.Remove(d.part); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(original, d.part); err != nil {
+		t.Fatal(err)
+	}
+	d.reopen(t, recoveryFileSize)
+	proof := d.session.op.journal.evidenceFor(d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String(), filepath.Base(d.part))
+	if proof.identity.Valid() {
+		d.begin(t, 1)
+	} else {
+		requireStageConflict(t, d, transfer.ItemBlockOwnedObjectUnknown)
+	}
+}
+
+func TestDisplacementSupersedesSampleMismatch(t *testing.T) {
+	t.Parallel()
+	d := prepareRecoveryCheckpoint(t, "partial")
+	if err := os.WriteFile(d.part, []byte("b"), privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	requireStageConflict(t, d, transfer.ItemBlockCheckpointInvalid)
+	saved := moveConflictingStage(t, d)
+	if err := os.Mkdir(d.part, privateDirMode); err != nil {
+		t.Fatal(err)
+	}
+	requireStageConflict(t, d, transfer.ItemBlockOwnedObjectUnknown)
+
+	// Once the slot was displaced, matching samples alone cannot restore ownership.
+	if err := os.Remove(d.part); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saved, []byte("a"), privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(saved, d.part); err != nil {
+		t.Fatal(err)
+	}
+	d.reopenWithIdentity(t, recoveryFileSize, volatileFileIdentity, diagnostics.Sink{})
+	requireStageConflict(t, d, transfer.ItemBlockOwnedObjectUnknown)
+}
+
 func TestMissingStageDoesNotOfferOldProgress(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"partial", "publishing"} {

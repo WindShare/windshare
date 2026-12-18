@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io/fs"
 	"os"
 	"path"
 
@@ -55,12 +56,13 @@ func (p publishingEntry) evidence() stageEvidence {
 	}
 }
 
-// Verification reports what the handle proves. A read error stays retryable
-// and must never masquerade as a volume without persistent file IDs.
+// Only confirmed observations can change checkpoint ownership. A failed
+// query must never masquerade as displacement or lack of persistent IDs.
 type stageVerification uint8
 
 const (
 	stageContentMismatch stageVerification = iota
+	stageAbsent
 	stageIdentityConflict
 	stageTruncated
 	stageEmptyUnidentified
@@ -109,6 +111,40 @@ func (c scratchClaim) verify(file *os.File, identify func(*os.File) (nativeObjec
 		return stageEmptyUnidentified, nil
 	}
 	return stageContentMismatch, nil
+}
+
+// A successful open already verifies the handle type. Only probe the name
+// after failure: access denial alone cannot distinguish a directory from a
+// temporarily locked file. A failed probe preserves the original I/O error.
+func (s *Session) openVerifiedStage(ctx context.Context, name string, proof stageEvidence, guard *stageGuard) (*os.File, stageVerification, error) {
+	part, err := containerfs.OpenChildFile(s.op.opDir, name, os.O_RDWR, publicFileMode)
+	if err != nil {
+		missing := errors.Is(err, fs.ErrNotExist)
+		switch {
+		case ctx.Err() != nil:
+			return nil, 0, ctx.Err()
+		case missing && guard == nil:
+			// Only an initial open can establish absence. A guarded retry
+			// just observed a regular file, so a missing name there is a race.
+			return nil, stageAbsent, nil
+		case !missing:
+			kind, _, statErr := containerfs.LstatChild(s.op.opDir, name)
+			if statErr == nil && (kind == containerfs.EntryDirectory || kind == containerfs.EntryOther) {
+				return nil, stageIdentityConflict, nil
+			}
+		}
+		s.traceCheckpointDecision(proof.fileID, "retained", "open_failed", err)
+		return nil, 0, wrapFileFault(ctx, transferfault.OutputStateIO, "open staged file", err)
+	}
+	verdict, err := proof.verifyResume(part, s.identifyFile)
+	if err == nil && guard.accepts(verdict) {
+		return part, verdict, nil
+	}
+	if err = errors.Join(err, part.Close()); err != nil {
+		s.traceCheckpointDecision(proof.fileID, "retained", "unverified", err)
+		return nil, 0, wrapFileFault(ctx, transferfault.OutputStateIO, "verify staged file", err)
+	}
+	return nil, verdict, nil
 }
 
 func (e stageEvidence) verifyResume(file *os.File, identify func(*os.File) (nativeObjectID, error)) (stageVerification, error) {
@@ -172,19 +208,14 @@ func (s *Session) restoreGuardedStageLocked(ctx context.Context, file transfer.M
 	if !comparison.AllowsReuse() {
 		return transfer.FileStart{}, false, nil
 	}
-	part, err := containerfs.OpenChildFile(s.op.opDir, guard.PartName, os.O_RDWR, publicFileMode)
+	part, verdict, err := s.openVerifiedStage(ctx, guard.PartName, proof, &guard)
 	if err != nil {
-		return transfer.FileStart{}, true, wrapFileFault(ctx, transferfault.OutputStateIO, "open guarded stage", err)
+		return transfer.FileStart{}, true, err
 	}
-	verdict, err := proof.verifyResume(part, s.identifyFile)
-	if err != nil || !guard.accepts(verdict) {
-		err = errors.Join(err, part.Close())
-		s.traceCheckpointDecision(guard.FileID, "retained", "guard_unverified", err)
-		if err != nil {
-			return transfer.FileStart{}, true, wrapFileFault(ctx, transferfault.OutputStateIO, "verify guarded stage", err)
-		}
-		// A later ID conflict supersedes the original sample failure. Persist
-		// it before a remount can make identity comparison unavailable.
+	if part == nil {
+		s.traceCheckpointDecision(guard.FileID, "retained", "guard_unverified", nil)
+		// Displacement supersedes the original sample failure. Persist it
+		// before a remount can make identity comparison unavailable.
 		if verdict == stageIdentityConflict && guard.Reason == transfer.ItemBlockCheckpointInvalid {
 			if err := s.recordStageConflict(ctx, &guard, verdict); err != nil {
 				return transfer.FileStart{}, true, err

@@ -177,14 +177,12 @@ func (s *Session) beginGuardedRetryLocked(
 		}
 	}
 	if kind != containerfs.EntryAbsent {
-		if reason == 0 {
-			reason = transfer.ItemBlockOwnedObjectUnknown
-			guard.Reason = reason
-			if err := s.op.journal.recordGuard(guard); err != nil {
-				return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record displaced retry", err))
+		if reason == 0 || (kind != containerfs.EntryRegularFile && reason == transfer.ItemBlockCheckpointInvalid) {
+			if err := s.recordStageConflict(ctx, &guard, stageIdentityConflict); err != nil {
+				return transfer.FileStart{}, err
 			}
 		}
-		return s.blockFileLocked(path, target, reason)
+		return s.blockFileLocked(path, target, guard.Reason)
 	}
 	occupied, err := destinationOccupied(ctx, parent.dir, physLeaf)
 	if err != nil {
