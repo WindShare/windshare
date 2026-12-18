@@ -132,28 +132,28 @@ func TestSessionValidationStateAndOutcomeClassification(t *testing.T) {
 	}
 
 	// Outcome classification branches.
-	if out, cls := s.classifySessionOutcome(nil, nil, false, errors.New("cleanup")); out != task.OutcomeFailed || cls != task.FailureLocal {
+	if out, cls := s.classifySessionOutcome(nil, nil, ShareStopUnconfirmed, errors.New("cleanup")); out != task.OutcomeFailed || cls != task.FailureLocal {
 		t.Fatalf("cleanup failure classification = (%v, %v)", out, cls)
 	}
-	if out, cls := s.classifySessionOutcome(nil, errors.New("boom"), false, errors.New("cleanup")); out != task.OutcomeFailed || cls != task.FailureNetwork {
+	if out, cls := s.classifySessionOutcome(nil, errors.New("boom"), ShareStopUnconfirmed, errors.New("cleanup")); out != task.OutcomeFailed || cls != task.FailureNetwork {
 		t.Fatalf("primary+cleanup failure classification = (%v, %v)", out, cls)
 	}
-	if out, cls := s.classifySessionOutcome(nil, relayset.ErrReceiverShareStopped, true, errors.New("cleanup")); out != task.OutcomeFailed || cls != task.FailureNetwork {
+	if out, cls := s.classifySessionOutcome(nil, relayset.ErrReceiverShareStopped, ShareStopRelays, errors.New("cleanup")); out != task.OutcomeFailed || cls != task.FailureNetwork {
 		t.Fatalf("stopped+cleanup failure classification = (%v, %v)", out, cls)
 	}
-	if out, cls := s.classifySessionOutcome(context.Canceled, nil, false, nil); out != task.OutcomeCancelled || cls != task.FailureNone {
+	if out, cls := s.classifySessionOutcome(context.Canceled, nil, ShareStopUnconfirmed, nil); out != task.OutcomeCancelled || cls != task.FailureNone {
 		t.Fatalf("canceled classification = (%v, %v)", out, cls)
 	}
-	if out, cls := s.classifySessionOutcome(nil, nil, true, nil); out != task.OutcomeFailed || cls != task.FailureNetwork {
+	if out, cls := s.classifySessionOutcome(nil, nil, ShareStopRelays, nil); out != task.OutcomeFailed || cls != task.FailureNetwork {
 		t.Fatalf("stopped classification = (%v, %v)", out, cls)
 	}
-	if out, cls := s.classifySessionOutcome(context.Canceled, relayset.ErrReceiverShareStopped, true, nil); out != task.OutcomeFailed || cls != task.FailureNetwork {
+	if out, cls := s.classifySessionOutcome(context.Canceled, relayset.ErrReceiverShareStopped, ShareStopRelays, nil); out != task.OutcomeFailed || cls != task.FailureNetwork {
 		t.Fatalf("stopped-with-late-cancel classification = (%v, %v)", out, cls)
 	}
-	if out, cls := s.classifySessionOutcome(nil, errors.New("boom"), false, nil); out != task.OutcomeFailed || cls != task.FailureNetwork {
+	if out, cls := s.classifySessionOutcome(nil, errors.New("boom"), ShareStopUnconfirmed, nil); out != task.OutcomeFailed || cls != task.FailureNetwork {
 		t.Fatalf("error classification = (%v, %v)", out, cls)
 	}
-	if out, cls := s.classifySessionOutcome(nil, nil, false, nil); out != task.OutcomeStopped || cls != task.FailureNone {
+	if out, cls := s.classifySessionOutcome(nil, nil, ShareStopUnconfirmed, nil); out != task.OutcomeStopped || cls != task.FailureNone {
 		t.Fatalf("clean stop classification = (%v, %v)", out, cls)
 	}
 
@@ -172,12 +172,12 @@ func TestSessionValidationStateAndOutcomeClassification(t *testing.T) {
 		t.Fatalf("dual-failure sessionCompletion = %+v", dualComp)
 	}
 
-	s.finishState(nil, relayset.ErrReceiverShareStopped, true)
+	s.finishState(nil, relayset.ErrReceiverShareStopped, ShareStopRelays)
 	if err := s.unavailableError(); !errors.Is(err, relayset.ErrReceiverShareStopped) {
 		t.Fatalf("expected share stopped error, got %v", err)
 	}
 	comp := s.sessionCompletion(nil, task.OutcomeFailed, task.FailureNetwork, nil, nil)
-	if !comp.Value.ShareStopped || !errors.Is(comp.Err, ErrSessionUnavailable) {
+	if comp.Value.Stop.Source != ShareStopRelays || !errors.Is(comp.Err, ErrSessionUnavailable) {
 		t.Fatalf("unexpected sessionCompletion: %+v", comp)
 	}
 }
@@ -833,7 +833,7 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 
 			teardownDone := make(chan error, 1)
 			go func() {
-				teardownDone <- s.teardownWithState(nil, relayset.ErrReceiverShareStopped, true)
+				teardownDone <- s.teardownWithState(nil, relayset.ErrReceiverShareStopped, ShareStopRelays)
 			}()
 			synctest.Wait()
 
@@ -845,7 +845,7 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 			if notifyCount.Load() != 1 {
 				t.Fatalf("notify count while draining teardown = %d, want 1", notifyCount.Load())
 			}
-			if snap := s.Snapshot(); snap.State != SessionStopped || !snap.ShareStopped || !errors.Is(snap.Err, relayset.ErrReceiverShareStopped) {
+			if snap := s.Snapshot(); snap.State != SessionStopped || snap.Stop.Source != ShareStopRelays || !errors.Is(snap.Err, relayset.ErrReceiverShareStopped) {
 				t.Fatalf("snapshot during teardown = %+v, want SessionStopped/ShareStopped", snap)
 			}
 

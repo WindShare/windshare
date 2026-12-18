@@ -1,22 +1,25 @@
-import { RelayReceiverError } from '../transport/relay/receiver'
-import { RELAY_ERROR } from '../transport/relay/protocol'
-import { RelayEndpointFailure } from './relay-selection/race'
-import { isRelayAccessDenied } from './recovery-failure'
-import { StaleShareInstanceError } from './session-factory'
+import type { RelayWaitContext } from './relay-selection/recovery'
+import { recoveryDecision, type ShareEndEvidence } from './recovery-failure'
 
-export type ReceiverReconnectActivity =
+export type ReceiverReconnectActivity = RelayWaitContext & (
   | Readonly<{ kind: 'connecting' }>
   | Readonly<{
       kind: 'waiting'
       reason: 'backoff' | 'capacity' | 'server' | 'bandwidth'
       /** Deadline on the reconnect clock; rendering must not restart the wait. */
       retryAt: number
+      manualRetry?: 'recheck-stop'
     }>
+)
+
+export function canRetryConnection(activity: ReceiverReconnectActivity): boolean {
+  return activity.kind === 'waiting' && (activity.reason === 'backoff' || activity.manualRetry === 'recheck-stop')
+}
 
 export type ReceiverConnectionSnapshot =
   | Readonly<{ kind: 'connected' }>
   | Readonly<{ kind: 'reconnecting'; activity: ReceiverReconnectActivity }>
-  | Readonly<{ kind: 'ended'; reason: 'share-replaced' | 'share-stopped' }>
+  | Readonly<{ kind: 'ended'; reason: ShareEndEvidence }>
   | Readonly<{ kind: 'unavailable'; reason: 'recovery-exhausted' | 'protocol-failed' | 'access-denied' }>
 
 export class ReceiverConnectionState {
@@ -35,9 +38,13 @@ export class ReceiverConnectionState {
   }
 
   failed(error: unknown): void {
-    const reason = confirmedShareEnd(error)
-    if (reason !== null) this.#publish(Object.freeze({ kind: 'ended', reason }))
-    else this.#publish(Object.freeze({ kind: 'unavailable', reason: isRelayAccessDenied(error) ? 'access-denied' : 'protocol-failed' }))
+    const decision = recoveryDecision(error)
+    if (decision.kind === 'ended') {
+      this.#publish(Object.freeze({ kind: 'ended', reason: decision.evidence }))
+      return
+    }
+    const denied = decision.kind === 'refused' && decision.reason === 'access-denied'
+    this.#publish(Object.freeze({ kind: 'unavailable', reason: denied ? 'access-denied' : 'protocol-failed' }))
   }
 
   close(): void { this.#listeners.clear() }
@@ -49,16 +56,4 @@ export class ReceiverConnectionState {
       try { listener(snapshot) } catch { /* Observers cannot revoke session authority. */ }
     }
   }
-}
-
-function confirmedShareEnd(error: unknown): 'share-replaced' | 'share-stopped' | null {
-  if (error instanceof RelayEndpointFailure) return confirmedShareEnd(error.cause)
-  if (error instanceof StaleShareInstanceError) return 'share-replaced'
-  if (error instanceof RelayReceiverError && error.relayError?.code === RELAY_ERROR.stopped) return 'share-stopped'
-  if (error instanceof AggregateError) {
-    const reasons = error.errors.map(confirmedShareEnd)
-    if (reasons.includes('share-replaced')) return 'share-replaced'
-    if (reasons.length > 0 && reasons.every(reason => reason === 'share-stopped')) return 'share-stopped'
-  }
-  return null
 }

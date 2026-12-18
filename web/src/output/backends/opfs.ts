@@ -10,6 +10,9 @@ import type {
 } from '../../transfer/output-port'
 import { transitionReceiveState } from '../../transfer/state'
 import { emitOutputTrace, type OutputDiagnosticsPorts } from '../diagnostics'
+import {
+  OPFS_TASKS_DIRECTORY, persistStoppedOPFS, planZipTailCleanup, reclaimPrivateObject, removePrivateObject, truncateUnusedZipTail,
+} from './opfs-cleanup'
 import { openNativeObject } from '../native-object/client'
 import type { NativeObjectFactory } from '../native-object/contracts'
 import { ObjectCheckpointCoordinator } from '../native-object/coordinator'
@@ -18,6 +21,7 @@ import { acquireTaskLock, type TaskLock } from '../store/tab-lock'
 import {
   fileRecordId,
   fromRangeTuples,
+  hasUnfinishedCheckpoints,
   summarizeStoredTaskFiles,
   toRangeTuples,
   type OPFSTargetRecord,
@@ -25,7 +29,7 @@ import {
   type ReceiveTaskRecord,
 } from '../store/types'
 import { hasZipLayout, survivingZipCoverage } from '../zip/stored-members'
-import { buildPartialZipBlob, ProgressiveZipWriter } from '../zip/progressive-zip'
+import { preparePartialZipExport, ProgressiveZipWriter } from '../zip/progressive-zip'
 import {
   artifactDownloadMediaType,
   triggerBrowserDownload,
@@ -34,6 +38,7 @@ import {
 import {
   MISSING_COMMITTED_FILE_MESSAGE,
   beginDownloadAttempt,
+  canReopenPersistedState,
   loadLockedReopenableTask,
   mergeSourceOmittedEntries,
   resolveZipEntryPath,
@@ -45,8 +50,6 @@ import {
 import {
   canSealZip,
   completedOPFSTaskRecord,
-  completedZipTailOffset,
-  hasCompletedZipFile,
   nextOPFSIncompleteLifecycle,
   publishCompletedOPFSTask,
   readyToSaveLifecycle,
@@ -54,7 +57,7 @@ import {
   type IncompleteOPFSJobStatus,
 } from './opfs-settlement'
 
-export const OPFS_TASKS_DIRECTORY = 'windshare-tasks'
+export { OPFS_TASKS_DIRECTORY } from './opfs-cleanup'
 const OPFS_MAX_CONCURRENT_FILES = 4
 const OPFS_CHECKPOINT_INTERVAL_BYTES = 16n * 1024n * 1024n
 const OPFS_CHECKPOINT_INTERVAL_MS = 10_000
@@ -109,10 +112,14 @@ export function openNewOPFSSession(
   const { task } = input
   const target: OPFSTargetRecord = {
     kind: 'opfs', objectName: `${task.taskId}.part`, fileName: task.artifact.name,
-    isZip: task.artifact.kind === 'zip-archive', allocatedLength: 0n,
+    allocatedLength: 0n,
+    ...(task.artifact.kind === 'zip-archive'
+      ? { isZip: true, zipPayloadAccess: 'private' }
+      : { isZip: false }),
   }
   const record: ReceiveTaskRecord = {
     taskId: task.taskId, shareInstance: task.selection.shareInstance, selectionKey: task.selectionKey,
+    ...(task.recoveryScope === undefined ? {} : { recoveryScope: task.recoveryScope }),
     selection: task.selection, artifact: task.artifact, backend: 'opfs', lifecycle: task.lifecycle, target,
     ...(task.display === undefined ? {} : {
       display: { ...task.display, destinationLabel: { kind: 'browser-downloads' } },
@@ -163,15 +170,22 @@ async function openOPFSSession(
     })
     signal?.throwIfAborted()
     let zip: ProgressiveZipWriter | undefined
+    let singleFile: ReceiveFileRecord | undefined
     if (target.isZip) {
       stage = 'zip_open'
       zip = await ProgressiveZipWriter.open(task.taskId, ports.store, io, ports.diagnostics?.trace)
       signal?.throwIfAborted()
+    } else if (reopened) {
+      // The task lock makes the sole file row authoritative even before discovery or lease admission.
+      stage = 'load_task'
+      const [existing] = await ports.store.listTaskFiles(task.taskId)
+      signal?.throwIfAborted()
+      singleFile = existing
     }
     stage = 'transition'
     const record = beginDownloadAttempt(task)
     const session = new OPFSSessionHandle({
-      ...ports, record, fileHandle, directory, io, zip, reopened, lock,
+      ...ports, record, fileHandle, directory, io, zip, singleFile, reopened, lock,
       ...(reopened ? { reopenedFrom: task } : {}),
     })
     stage = 'store'
@@ -254,21 +268,17 @@ export async function saveRetainedOPFSTask(
   }
 }
 
-/** Exports all completed files from a retained OPFS progressive ZIP without modifying its stored state. */
+/** The task lock serializes the handoff with both resume and automatic cleanup in other tabs. */
 export async function exportPartialOPFSZip(
-  task: ReceiveTaskRecord,
-  store: ReceiveStore,
-  env: OPFSEnvironment,
-  windowPort: BrowserDownloadWindow,
+  taskId: string,
+  ports: OPFSSessionPorts,
   signal?: AbortSignal,
 ): Promise<Blob> {
-  if (task.target.kind !== 'opfs' || !task.target.isZip) {
-    throw new TypeError('Partial ZIP export requires a retained OPFS ZIP task')
-  }
-  const lock = await acquireTaskLock(task.taskId, env.locks)
+  const { store, env, windowPort, diagnostics } = ports
+  const lock = await acquireTaskLock(taskId, env.locks)
   try {
     signal?.throwIfAborted()
-    const current = await store.getTask(task.taskId)
+    const current = await store.getTask(taskId)
     signal?.throwIfAborted()
     if (current === undefined) throw new DOMException('This download record no longer exists', 'NotFoundError')
     if (current.target.kind !== 'opfs' || !current.target.isZip) {
@@ -281,10 +291,29 @@ export async function exportPartialOPFSZip(
     const file = await handle.getFile()
     signal?.throwIfAborted()
     const files = await store.listTaskFiles(current.taskId)
-    const blob = await buildPartialZipBlob(file, files, signal === undefined ? undefined : { signal })
+    const { blob, backing } = await preparePartialZipExport(file, files, signal === undefined ? undefined : { signal })
     const partialName = current.target.fileName.replace(/\.zip$/iu, '') + '-partial.zip'
+    const context = { backend: 'origin_private', task_id: taskId, operation: 'partial_zip', backing }
     signal?.throwIfAborted()
-    triggerBrowserDownload(windowPort, blob, partialName, 'application/zip')
+    // Publish the protection before click: the page may close as soon as the browser takes over.
+    // Terminal results can only be deleted explicitly and remain exportable even with a full store.
+    const protect = backing === 'source-file' && current.target.zipPayloadAccess === 'private' &&
+      canReopenPersistedState(current.lifecycle)
+    if (protect) {
+      await store.putTask({ ...current, target: { ...current.target, zipPayloadAccess: 'browser-shared' } })
+    }
+    try {
+      signal?.throwIfAborted()
+      triggerBrowserDownload(windowPort, blob, partialName, 'application/zip')
+    } catch (error) {
+      if (protect) await store.putTask(current).catch((rollbackError: unknown) => {
+        emitOutputTrace(diagnostics?.trace, 'publication', {
+          ...context, transition: 'rollback_failed', error_class: classifyNativeError(rollbackError),
+        })
+      })
+      throw error
+    }
+    emitOutputTrace(diagnostics?.trace, 'publication', { ...context, transition: 'download_started' })
     return blob
   } finally {
     await lock.release()
@@ -293,16 +322,6 @@ export async function exportPartialOPFSZip(
 
 function isNotFound(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'NotFoundError'
-}
-
-async function removePrivateObject(directory: FileSystemDirectoryHandle, name: string): Promise<boolean> {
-  try {
-    await directory.removeEntry(name)
-    return true
-  } catch (error) {
-    if (isNotFound(error)) return false
-    throw error
-  }
 }
 
 export async function deleteOPFSTask(
@@ -338,6 +357,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
   readonly #fileHandle: FileSystemFileHandle
   readonly #io: ObjectCheckpointCoordinator
   readonly #zip: ProgressiveZipWriter | undefined
+  #singleFile: ReceiveFileRecord | undefined
   readonly #store: ReceiveStore
   readonly #lock: TaskLock
   readonly #windowPort: BrowserDownloadWindow
@@ -353,6 +373,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
     fileHandle: FileSystemFileHandle
     io: ObjectCheckpointCoordinator
     zip: ProgressiveZipWriter | undefined
+    singleFile: ReceiveFileRecord | undefined
     reopened: boolean
     store: ReceiveStore
     lock: TaskLock
@@ -366,12 +387,15 @@ class OPFSSessionHandle implements OutputSessionHandle {
     this.#fileHandle = input.fileHandle
     this.#io = input.io
     this.#zip = input.zip
+    this.#singleFile = input.singleFile
     this.#store = input.store
     this.#lock = input.lock
     this.#windowPort = input.windowPort
     this.#diagnostics = input.diagnostics
     this.transferOutput = Object.freeze({
       sessionId: input.record.taskId,
+      hasUnfinishedCheckpoints: () => this.#zip?.hasUnfinishedCheckpoints() ??
+        (this.#singleFile !== undefined && hasUnfinishedCheckpoints([this.#singleFile])),
       capabilities: Object.freeze({
         maxConcurrentFiles: OPFS_MAX_CONCURRENT_FILES,
         resumable: true,
@@ -454,7 +478,9 @@ class OPFSSessionHandle implements OutputSessionHandle {
     }
     try {
       const files = await this.#store.listTaskFiles(this.taskId)
-      const truncatedLength = hasCompletedZipFile(files) ? await this.#truncateUnusedZipTail(files) : undefined
+      const trace = this.#diagnostics?.trace
+      const tail = this.#io.failed ? undefined : planZipTailCleanup(this.#record, files, trace)
+      const truncatedLength = tail && await truncateUnusedZipTail(this.#io, tail, trace)
       return truncatedLength === undefined ? { files } : { files, truncatedLength }
     } finally {
       await this.#closeIO()
@@ -529,20 +555,16 @@ class OPFSSessionHandle implements OutputSessionHandle {
 
     const nextLifecycle = nextOPFSIncompleteLifecycle(this.#record.lifecycle, status, result, {
       isZip: this.#zip !== undefined,
-      retainedBytes: stored.retainedBytes,
-      storedCompletedFiles: stored.completedFiles,
-      storedCompletedBytes: stored.completedBytes,
+      stored,
     })
 
     const currentTarget = this.#record.target as OPFSTargetRecord
     // Strip any prior `sealedSize` when settling incomplete (e.g. truncated output recovery).
-    const target: OPFSTargetRecord = Object.freeze({
-      kind: 'opfs',
-      objectName: currentTarget.objectName,
-      fileName: currentTarget.fileName,
-      isZip: currentTarget.isZip,
+    const target = {
+      ...currentTarget,
       allocatedLength: truncatedLength ?? this.#zip?.allocatedLength ?? currentTarget.allocatedLength,
-    })
+    }
+    delete target.sealedSize
     const { sourceOmittedEntries: previousOmitted, ...baseRecord } = this.#record
     const sourceOmittedEntries = mergeSourceOmittedEntries(
       result.sourceOmittedEntries,
@@ -551,7 +573,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
     )
     const updated: ReceiveTaskRecord = Object.freeze({
       ...baseRecord,
-      target,
+      target: Object.freeze(target),
       lifecycle: nextLifecycle,
       ...(sourceOmittedEntries === undefined ? {} : { sourceOmittedEntries }),
       ...(result.sourceRevisionFailures === undefined
@@ -559,24 +581,20 @@ class OPFSSessionHandle implements OutputSessionHandle {
         : { sourceRevisionFailures: result.sourceRevisionFailures }),
       updatedAt: Date.now(),
     })
-    await this.#store.putTask(updated)
+    if (result.interruptedOutput?.action === 'retire') await persistStoppedOPFS(this.#store, updated, files)
+    else await this.#store.putTask(updated)
     this.#record = updated
     if (nextLifecycle.kind === 'failed' && stored.completedFiles === 0n) {
-      // Persist the terminal decision before reclaiming bytes; Discard retries any interrupted removal.
-      try {
-        await removePrivateObject(this.#directory, target.objectName)
-      } catch (error) {
-        emitOutputTrace(this.#diagnostics?.trace, 'cleanup', {
-          backend: 'origin_private', task_id: this.taskId, transition: 'failed',
-          error_class: classifyNativeError(error),
-        })
-      }
+      await reclaimPrivateObject(this.#directory, target.objectName, this.taskId, this.#diagnostics?.trace)
     }
     emitOutputTrace(this.#diagnostics?.trace, 'settlement', {
       backend: 'origin_private',
       task_id: this.taskId,
       job_status: status,
       lifecycle: nextLifecycle.kind,
+      ...(nextLifecycle.kind === 'paused' && {
+        pause_reason: nextLifecycle.reason, retained_bytes: String(nextLifecycle.retainedBytes),
+      }),
       completed_files: String(stored.completedFiles),
       failed_files: String(result.failedFiles + result.failedDirectories),
       ...(sourceOmittedEntries === undefined ? {} : { source_omitted_entries: String(sourceOmittedEntries) }),
@@ -589,8 +607,8 @@ class OPFSSessionHandle implements OutputSessionHandle {
     if (this.#zip !== undefined) {
       return this.#zip.completedFile(fileId)
     }
-    const existing = await this.#store.getFile(this.taskId, fileId)
-    if (existing === undefined || existing.status !== 'completed') return undefined
+    const existing = this.#singleFile
+    if (existing?.fileId !== fileId || existing.status !== 'completed') return undefined
     const physicalSize = await this.#io.size()
     return physicalSize === existing.size ? Object.freeze({ size: existing.size }) : undefined
   }
@@ -650,6 +668,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
     const lifecycle = readyToSaveLifecycle(this.#record.lifecycle, sealedSize, target.fileName, undefined)
     const ready = completedOPFSTaskRecord(this.#record, target, lifecycle, this.#record.sourceOmittedEntries)
     await this.#store.putTaskAndFile(ready, row)
+    if (this.#zip === undefined) this.#singleFile = row
     this.#record = ready
     emitOutputTrace(this.#diagnostics?.trace, 'publication', {
       backend: 'origin_private', task_id: this.taskId, artifact_kind: ready.artifact.kind,
@@ -657,10 +676,15 @@ class OPFSSessionHandle implements OutputSessionHandle {
     })
   }
 
+  async #storeSingleFile(row: ReceiveFileRecord): Promise<void> {
+    await this.#store.putFile(row)
+    this.#singleFile = row
+  }
+
   async #openSingleFile(request: TransferFileRequest): Promise<TransferOutputFile> {
-    const existing = await this.#store.getFile(this.taskId, request.fileId)
-    const validExisting = existing === undefined ? undefined : survivingFileCoverage(existing, await this.#io.size())
-    if (validExisting !== undefined && validExisting !== existing) await this.#store.putFile(validExisting)
+    const existing = this.#singleFile
+    const validExisting = existing?.fileId !== request.fileId ? undefined : survivingFileCoverage(existing, await this.#io.size())
+    if (validExisting !== undefined && validExisting !== existing) await this.#storeSingleFile(validExisting)
 
     const buildFileRow = (status: 'receiving' | 'completed', ranges: readonly ByteRange[]): ReceiveFileRecord =>
       Object.freeze({
@@ -678,7 +702,7 @@ class OPFSSessionHandle implements OutputSessionHandle {
     const persistReceiving = (ranges: readonly ByteRange[]) => {
       const row = buildFileRow('receiving', ranges)
       // Coordinator flushes the SyncAccessHandle BEFORE writing `completedRanges` to IDB.
-      return this.#io.checkpoint('opfs-file-receiving', () => this.#store.putFile(row))
+      return this.#io.checkpoint('opfs-file-receiving', () => this.#storeSingleFile(row))
     }
 
     return Object.freeze({
@@ -698,33 +722,6 @@ class OPFSSessionHandle implements OutputSessionHandle {
       pause: (ranges: readonly ByteRange[]) => persistReceiving(ranges),
       abort: () => Promise.resolve(),
     })
-  }
-
-  async #truncateUnusedZipTail(files: readonly ReceiveFileRecord[]): Promise<bigint | undefined> {
-    if (this.#zip === undefined || this.#io.failed) return undefined
-    const retainedEnd = completedZipTailOffset(files)
-    try {
-      const physicalSize = await this.#io.size()
-      if (retainedEnd >= physicalSize) return undefined
-      await this.#io.truncate(retainedEnd)
-      await this.#io.flush()
-      emitOutputTrace(this.#diagnostics?.trace, 'cleanup', {
-        backend: 'origin_private',
-        task_id: this.taskId,
-        transition: 'tail_truncated',
-        reclaimed_bytes: String(physicalSize - retainedEnd),
-        retained_bytes: String(retainedEnd),
-      })
-      return retainedEnd
-    } catch (error) {
-      emitOutputTrace(this.#diagnostics?.trace, 'cleanup', {
-        backend: 'origin_private',
-        task_id: this.taskId,
-        transition: 'tail_truncate_failed',
-        error_class: classifyNativeError(error),
-      })
-      return undefined
-    }
   }
 
   #closeIO(): Promise<void> {

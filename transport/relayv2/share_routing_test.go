@@ -42,11 +42,12 @@ func TestEveryRelayDialRoutesTheUpgradeByShare(t *testing.T) {
 			return err
 		}},
 		{"STOP", func(base string, options DialOptions) error {
-			return Stop(context.Background(), StopConfig{
+			_, err := Stop(context.Background(), StopConfig{
 				RelayBaseURL: base, ShareID: fixture.fresh.ShareID,
 				ShareInstance: fixture.fresh.ShareInstance, PKHash: fixture.fresh.PKHash,
 				StopID: v2.StopID{1}, SenderPrivateKey: fixture.privateKey, Dial: options,
 			})
+			return err
 		}},
 	}
 	const base = "https://relay.example/base?token=a%20b"

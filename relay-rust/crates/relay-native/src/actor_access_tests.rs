@@ -935,3 +935,58 @@ async fn stale_lookup_only_follows_successful_live_admission_to_the_reporting_no
         Vec::<[u8; 16]>::new()
     );
 }
+
+#[tokio::test]
+async fn expired_receipt_requires_quota_and_a_new_reservation_keeps_its_slot() {
+    use std::sync::atomic::Ordering;
+    use windshare_relay_core::{
+        access::Attribution, identifiers::ShareId, lifecycle::STOP_RETENTION,
+    };
+
+    let fixture = Fixture::new();
+    let identity = fixture.identity();
+    let directory = tempfile::tempdir().unwrap();
+    let store = Database::open(&directory.path().join("authority.sqlite"), identity.relay).unwrap();
+    for operation in fixture.works() {
+        store.execute(identity.share, &operation).unwrap();
+    }
+    let node = Runtime::default();
+    let (_, _, mut policy) = access_fixture(fixture.now(false).0 / 1000);
+    policy.shares_per_principal = 1;
+    node.access.configure(policy).unwrap();
+    let principal = Attribution::Credential {
+        principal: [6; 16],
+        credential: [6; 16],
+    };
+    let other = ShareId::new([1; 12]).unwrap();
+    let occupied = node.access.reserve(other, principal).unwrap();
+
+    with_access_actor(node.clone(), store, &fixture, async |harness| {
+        let mut retained = harness.connect(1, Some(SERVICE_KEY), &fixture).await;
+        harness.send(1, fixture.bytes("registerInitB64")).await;
+        assert_refused(&mut retained, ErrorFrame::Stopped).await;
+
+        let mut expired = harness.connect(2, Some(SERVICE_KEY), &fixture).await;
+        harness.now.store(
+            fixture.now(false).saturating_add(STOP_RETENTION).0,
+            Ordering::Release,
+        );
+        harness.send(2, fixture.bytes("registerInitB64")).await;
+        let windshare_relay_core::access::RegistrationDecision::Unavailable(retry) =
+            windshare_relay_core::access::RegistrationDecision::SERVICE_UNAVAILABLE
+        else {
+            unreachable!()
+        };
+        assert_refused(&mut expired, ErrorFrame::AccessUnavailable(retry)).await;
+        drop(occupied);
+
+        let mut admitted = harness.connect(3, Some(SERVICE_KEY), &fixture).await;
+        harness.send(3, fixture.bytes("registerInitB64")).await;
+        assert_eq!(&read(&mut admitted).await[..4], b"WS2Q");
+        let mut joined = harness.send_join(4, &fixture).await;
+        assert_eq!(&read(&mut joined).await[..4], b"WS2E");
+        assert!(node.access.reserve(other, principal).is_err());
+    })
+    .await;
+    assert!(node.access.reserve(other, principal).is_ok());
+}

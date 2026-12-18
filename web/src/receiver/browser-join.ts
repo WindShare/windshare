@@ -51,17 +51,19 @@ export function joinBrowserRelays<T>(
     protocolTrace,
     ...initialJoinOptions
   } = options
-  const relayRecovery = new RelayRecovery(relayBases, initialJoinOptions.clock)
+  const relayRecovery = new RelayRecovery(relayBases, initialJoinOptions.clock, {
+    source: protocolTrace, shareId: capability.shareId,
+  })
   let descriptorAuthenticated = false
   return runInitialJoin<BrowserRelayJoin<T>>({
     ...initialJoinOptions, signal, close, relayRecovery,
     observe: observation => {
-      observeRecovery(protocolTrace, { correlation: {}, generationId: 0, shareId: capability.shareId }, observation)
+      observeRecovery(protocolTrace, { correlation: {}, generationId: 0, shareId: capability.shareId }, observation, relayRecovery.selection)
       initialJoinOptions.observe?.(observation)
     },
     connect: attempt => relayRecovery.race(attempt.signal,
       (relayBase, relaySignal) => connect(relayBase, relaySignal, attempt), close,
-      { explicit: attempt.explicitRetry }),
+      attempt.intent),
   }).catch((error: unknown) => {
     // Only promote all-relay descriptor AEAD failure while the capability is
     // still unproven; an earlier wave opening a descriptor proves the key.

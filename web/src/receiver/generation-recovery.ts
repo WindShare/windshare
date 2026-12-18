@@ -1,4 +1,5 @@
 import { runAbortableConnection } from './connection-attempt/lifetime'
+import type { RecoveryAttempt } from './recovery-wait'
 
 const RECOVERY_ATTEMPT_CAPACITY = 8
 const RECOVERY_TIME_CAPACITY_MILLISECONDS = 180_000
@@ -23,14 +24,25 @@ export class GenerationRecoveryBudget {
   #milliseconds = RECOVERY_TIME_CAPACITY_MILLISECONDS
   #updatedAt: number | undefined
 
-  reserve(now: number): RecoveryReservation {
+  canRecheck(now: number): boolean {
+    // An optional probe must leave a full attempt for the scheduled reconnect,
+    // even if the probe never replies and spends its entire time allowance.
+    this.#refill(now)
+    return this.#attempts >= 2 && this.#milliseconds >= 2 * RECOVERY_ATTEMPT_MILLISECONDS
+  }
+
+  reserve(now: number, attempt: RecoveryAttempt = { intent: 'automatic' }): RecoveryReservation {
     // Admission and retry timing must agree: a new handshake needs its full
     // deadline, even when the previous connection failed almost immediately.
-    if (this.nextCapacityMilliseconds(now) > 0) throw new GenerationRecoveryExhaustedError()
+    if (this.nextCapacityMilliseconds(now) > 0 || (attempt.resumeAt !== undefined && !this.canRecheck(now))) {
+      throw new GenerationRecoveryExhaustedError()
+    }
+    const milliseconds = attempt.resumeAt === undefined ? RECOVERY_ATTEMPT_MILLISECONDS
+      : Math.min(RECOVERY_ATTEMPT_MILLISECONDS, Math.max(0, attempt.resumeAt - now))
     this.#attempts -= 1
     this.#milliseconds -= RECOVERY_ATTEMPT_MILLISECONDS
     let finished = false
-    return { milliseconds: RECOVERY_ATTEMPT_MILLISECONDS, finish: (completedAt) => {
+    return { milliseconds, finish: (completedAt) => {
       if (finished) return
       finished = true
       this.#refill(completedAt)

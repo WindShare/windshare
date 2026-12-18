@@ -582,7 +582,7 @@ describe('suite-02 relay runtime contract', () => {
       name: 'relay-route-lifecycle',
       crashGraceSeconds: '60',
       sessionTombstoneSeconds: '60',
-      routeBudgetCounts: ['starting', 'live', 'crash-grace', 'stopped-tombstone'],
+      routeBudgetCounts: ['starting', 'live', 'crash-grace'],
       sessionBudgets: {
         global: ['provisional', 'active', 'ended-id-tombstone'],
         'per-share': ['provisional', 'active'],
@@ -605,20 +605,21 @@ describe('suite-02 relay runtime contract', () => {
       },
       stopStoreOutcomes: ['committed', 'definitely-not-committed', 'unknown'],
       explicitStop: [
+        'authenticated-vacant-not-found-without-write',
         'per-route-storage-transaction',
         'durable-tombstone-before-ack',
         'exact-participant-cleanup-before-ack',
         'unknown-durability-fail-closed',
         'same-stop-id-resolution',
         'no-crash-grace',
-        'permanent-reject-same-instance',
+        'reject-same-instance-during-retention',
       ],
       unexpectedDisconnect: [
         'drop-sessions',
         'enter-bounded-crash-grace',
         'immediate-retirement-during-stop-commit',
       ],
-      stoppedTombstoneRetention: 'until-future-authenticated-refresh',
+      stoppedTombstoneRetention: '24h',
     })
   })
 

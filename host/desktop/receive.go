@@ -486,25 +486,11 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 	case engine.ReceiveSessionConnecting:
 		rec.state = ReceiveSessionConnecting
 	case engine.ReceiveSessionConnected:
-		rec.state = ReceiveSessionConnected
-		rec.err = nil
-		if rec.stageActive && !rec.rootBrowseStarted && !rec.syntheticRoot.IsZero() {
-			rec.rootBrowseStarted = true
-			rootTarget := browseTarget{
-				directoryID: rec.syntheticRoot,
-				pageIndex:   0,
-				breadcrumbs: []ReceiveBreadcrumb{{
-					DirectoryID: encodeIdentity(rec.syntheticRoot[:]),
-					Name:        "",
-				}},
-			}
-			a.startBrowseLocked(rec, rootTarget, false)
-			a.scheduleRetainedRefreshLocked()
-		}
+		a.markReceiveSessionConnectedLocked(rec)
 	case engine.ReceiveSessionReconnecting:
 		rec.state = ReceiveSessionReconnecting
 	case engine.ReceiveSessionStopped:
-		a.markReceiveSessionStoppedLocked(rec, snap.Error)
+		a.markReceiveSessionStoppedLocked(rec, snap.Stop, snap.Error)
 	case engine.ReceiveSessionFailed:
 		rec.state = ReceiveSessionFailed
 		rec.activeBrowse = nil
@@ -522,8 +508,8 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 		}
 	case engine.ReceiveSessionClosed:
 		rec.activeBrowse = nil
-		if snap.ShareStopped {
-			a.markReceiveSessionStoppedLocked(rec, nil)
+		if snap.Stop.Source != engine.ReceiveShareStopUnconfirmed {
+			a.markReceiveSessionStoppedLocked(rec, snap.Stop, nil)
 		} else if snap.Error != nil && !isCancellationError(snap.Error) {
 			rec.state = ReceiveSessionFailed
 			rec.err = engineFailure("receive_session_failed", snap.Error)
@@ -531,7 +517,31 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 	}
 }
 
-func (a *Application) markReceiveSessionStoppedLocked(rec *receiveSessionRecord, stopErr error) {
+func (a *Application) markReceiveSessionConnectedLocked(rec *receiveSessionRecord) {
+	if rec.state != ReceiveSessionConnected {
+		for _, tr := range a.receives {
+			a.rebindRetainedTransferLocked(tr, rec)
+		}
+	}
+	rec.state = ReceiveSessionConnected
+	rec.err = nil
+	if rec.stageActive && !rec.rootBrowseStarted && !rec.syntheticRoot.IsZero() {
+		rec.rootBrowseStarted = true
+		rootTarget := browseTarget{
+			directoryID: rec.syntheticRoot,
+			pageIndex:   0,
+			breadcrumbs: []ReceiveBreadcrumb{{
+				DirectoryID: encodeIdentity(rec.syntheticRoot[:]),
+				Name:        "",
+			}},
+		}
+		a.startBrowseLocked(rec, rootTarget, false)
+		a.scheduleRetainedRefreshLocked()
+	}
+}
+
+func (a *Application) markReceiveSessionStoppedLocked(rec *receiveSessionRecord, stop engine.ReceiveStopEvidence, stopErr error) {
+	first := rec.state != ReceiveSessionStopped
 	rec.state = ReceiveSessionStopped
 	rec.activeBrowse = nil
 	rec.pageError = nil
@@ -543,7 +553,10 @@ func (a *Application) markReceiveSessionStoppedLocked(rec *receiveSessionRecord,
 	if stopErr != nil {
 		rec.err = engineFailure("share_stopped", stopErr)
 	}
-	a.markShareInstanceStoppedLocked(rec.shareInstance)
+	if first && stop.Source != engine.ReceiveShareStopUnconfirmed {
+		a.applyReceiveStopLocked(stop, nil)
+		a.scheduleRetainedRefreshLocked()
+	}
 }
 
 func (a *Application) receiveDiagnosticsSink() diagnostics.Sink {

@@ -124,6 +124,13 @@ export class SessionRuntimeError extends Error {
   }
 }
 
+export class SenderStoppedError extends SessionRuntimeError {
+  constructor() {
+    super('session', 'The sender ended this share')
+    this.name = 'SenderStoppedError'
+  }
+}
+
 /**
  * Raised when the sender declines to admit a delayed request that fell behind
  * its replay window and instructs the receiver to reissue it with a fresh ID.

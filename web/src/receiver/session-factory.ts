@@ -10,8 +10,8 @@ import {
 } from '../transport/relay/receiver'
 
 import type { RelayCandidateSource } from './relay-selection/candidates'
-import { RelayRecovery } from './relay-selection/recovery'
-import type { RecoveryRetry } from './recovery-failure'
+import { RelayRecovery, type ReconnectIntent } from './relay-selection/recovery'
+import { AllRelaysStoppedError, StaleShareInstanceError } from './recovery-failure'
 import { emitRelayDelivery, emitRelayHeartbeat } from './recovery-observation'
 
 export const RELAY_LANE_ADMISSION_TIMEOUT_MILLISECONDS = 30_000
@@ -32,8 +32,8 @@ export interface AttachedRelay {
 export interface ReceiverSessionFactory {
   readonly relayBases: readonly string[]
   observeRelayBases?(observer: (bases: readonly string[]) => void): () => void
-  nextRelayRetry?(): RecoveryRetry | undefined
-  connectFresh(signal: AbortSignal): Promise<ProtocolGenerationCore>
+  readonly relayRecovery?: Pick<RelayRecovery, 'nextRetry' | 'waitContext' | 'selection'>
+  connectFresh(signal: AbortSignal, intent: ReconnectIntent): Promise<ProtocolGenerationCore>
   attachRelay(
     session: ReceiverSessionRuntime,
     signal: AbortSignal,
@@ -44,6 +44,7 @@ export interface ReceiverSessionFactory {
 
 export type BrowserSessionFactoryOptions = {
   readonly capability: Suite02CapabilityKey
+  readonly onRelaysStopped?: (capability: Suite02CapabilityKey) => Promise<void>
   readonly descriptor: ShareDescriptor
   readonly descriptorObject: Uint8Array
   readonly dialRelay?: typeof dialRelayReceiver
@@ -54,13 +55,6 @@ export type BrowserSessionFactoryOptions = {
   ) => Promise<ReceiverSessionRuntime>
 } & ({ readonly relayBases: RelayCandidateSource } | { readonly relayRecovery: RelayRecovery })
 
-export class StaleShareInstanceError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'StaleShareInstanceError'
-  }
-}
-
 /**
  * Owns the capability copy needed to authenticate every relay redial. Relay IDs
  * remain delivery-only; only an authenticated descriptor can enter a generation.
@@ -68,6 +62,7 @@ export class StaleShareInstanceError extends Error {
 export class BrowserSessionFactory implements ReceiverSessionFactory {
   readonly #relayRecovery: RelayRecovery
   readonly #capability: Suite02CapabilityKey
+  readonly #onRelaysStopped: BrowserSessionFactoryOptions['onRelaysStopped']
   readonly #descriptor: ShareDescriptor
   readonly #descriptorObject: Uint8Array<ArrayBuffer>
   readonly #dialRelay: typeof dialRelayReceiver
@@ -79,7 +74,10 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
   #closed = false
 
   constructor(options: BrowserSessionFactoryOptions) {
-    this.#relayRecovery = 'relayRecovery' in options ? options.relayRecovery : new RelayRecovery(options.relayBases)
+    this.#relayRecovery = 'relayRecovery' in options ? options.relayRecovery : new RelayRecovery(options.relayBases, undefined, {
+      source: options.protocolTrace, shareId: options.capability.shareId,
+    })
+    this.#onRelaysStopped = options.onRelaysStopped
     this.#capability = Object.freeze({
       suite: options.capability.suite,
       readSecret: options.capability.readSecret.slice(),
@@ -96,16 +94,24 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
       (await ReceiverSessionRuntime.connect(sessionOptions)).session)
   }
 
-  async connectFresh(signal: AbortSignal): Promise<ProtocolGenerationCore> {
+  async connectFresh(signal: AbortSignal, intent: ReconnectIntent = 'automatic'): Promise<ProtocolGenerationCore> {
     this.#requireOpen()
-    return this.#relayRecovery.race(signal,
-      (relayBase, attemptSignal) => this.#connectFreshRelay(relayBase, attemptSignal),
-      async (core) => { await Promise.allSettled([core.session.close(), core.relay.close()]) })
+    try {
+      return await this.#relayRecovery.race(signal,
+        (relayBase, attemptSignal) => this.#connectFreshRelay(relayBase, attemptSignal),
+        async (core) => { await Promise.allSettled([core.session.close(), core.relay.close()]) }, intent)
+    } catch (error) {
+      // Freeze evidence before writers see the terminal error and the session erases its key.
+      if (error instanceof AllRelaysStoppedError && !this.#closed && this.#onRelaysStopped) {
+        try { await this.#onRelaysStopped(this.#capability) } catch { /* Cleanup cannot replace the stop. */ }
+      }
+      throw error
+    }
   }
 
   get relayBases(): readonly string[] { return this.#relayRecovery.candidates.bases }
   observeRelayBases(observer: (bases: readonly string[]) => void): () => void { return this.#relayRecovery.candidates.observe(observer) }
-  nextRelayRetry(): RecoveryRetry | undefined { return this.#relayRecovery.nextRetry() }
+  get relayRecovery(): Pick<RelayRecovery, 'nextRetry' | 'waitContext' | 'selection'> { return this.#relayRecovery }
 
   async #connectFreshRelay(relayBase: string, signal: AbortSignal): Promise<ProtocolGenerationCore> {
     let session: ReceiverSessionRuntime | undefined
@@ -140,7 +146,7 @@ export class BrowserSessionFactory implements ReceiverSessionFactory {
   ): Promise<AttachedRelay> {
     this.#requireOpen()
     if (!this.relayBases.includes(relayBase)) throw new TypeError('Relay endpoint is not configured')
-    return this.#relayRecovery.attempt(relayBase, signal, () => this.#attachRelay(session, signal, relayBase))
+    return this.#relayRecovery.attach(relayBase, signal, () => this.#attachRelay(session, signal, relayBase))
   }
 
   async #attachRelay(

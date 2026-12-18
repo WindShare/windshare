@@ -94,7 +94,7 @@ describe('disconnect checkpoint rounds', () => {
     const job = { checkpointActive: vi.fn(async () => saved), allReceivedSaved: false }
     const guard = new DisconnectCheckpointGuard({ subscribeConnection: listener => {
       notify = snapshot => {
-        if (snapshot.kind === 'ended') listener({ kind: 'ended', reason: 'share-stopped' })
+        if (snapshot.kind === 'ended') listener({ kind: 'ended', reason: 'sender-stopped' })
         else if (snapshot.kind === 'reconnecting') listener({ kind: 'reconnecting', activity: { kind: 'connecting' } })
         else listener({ kind: 'connected' })
       }

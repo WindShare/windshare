@@ -2,6 +2,7 @@ diagnostic-correlation-v1.json
 ed25519-acceptance.json
 envelope-sample.json
 path-policy.json
+receiver-recovery.json
 turn-control.json
 v2-content-payloads.json
 v2-descriptor-object.json

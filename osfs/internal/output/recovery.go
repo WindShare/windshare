@@ -80,6 +80,7 @@ type RecoverySummary struct {
 	operationID       receivecontract.OperationID
 	intentDigest      transfer.ReceiveIntentDigest
 	shareInstance     catalog.ShareInstance
+	recoveryScope     receivecontract.RecoveryScope
 	destinationName   string
 	physicalName      string
 	entryKind         RecoveryEntryKind
@@ -99,6 +100,7 @@ type RecoverySummary struct {
 func (s RecoverySummary) Valid() bool                                       { return s.valid }
 func (s RecoverySummary) OperationID() receivecontract.OperationID          { return s.operationID }
 func (s RecoverySummary) ReceiveIntentDigest() transfer.ReceiveIntentDigest { return s.intentDigest }
+func (s RecoverySummary) RecoveryScope() receivecontract.RecoveryScope      { return s.recoveryScope }
 func (s RecoverySummary) ShareInstance() catalog.ShareInstance              { return s.shareInstance }
 func (s RecoverySummary) DestinationName() string                           { return s.destinationName }
 func (s RecoverySummary) PhysicalName() string                              { return s.physicalName }
@@ -248,7 +250,7 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 				attention:       AttentionNone,
 				busy:            true,
 			}
-			populateSummaryIntent(&summary, header.Intent)
+			populateSummaryIntent(&summary, header)
 			return summary, true
 		}
 		summary := RecoverySummary{
@@ -259,7 +261,7 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 			state:           RecoveryOperationNeedsAttention,
 			attention:       AttentionLease,
 		}
-		populateSummaryIntent(&summary, header.Intent)
+		populateSummaryIntent(&summary, header)
 		return summary, true
 	}
 	if lock != nil {
@@ -306,7 +308,7 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 			state:           RecoveryOperationCleanupPending,
 			attention:       attention,
 		}
-		populateSummaryIntent(&summary, meta.Intent)
+		populateSummaryIntent(&summary, meta.taskHeader)
 		return summary, true
 	}
 
@@ -341,12 +343,14 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 		attention:       attention,
 		items:           items,
 	}
-	populateSummaryIntent(&summary, meta.Intent)
+	populateSummaryIntent(&summary, meta.taskHeader)
 	populateSummaryProgress(&summary, state)
 	return summary, true
 }
 
-func populateSummaryIntent(summary *RecoverySummary, intent transfer.ReceiveIntent) {
+func populateSummaryIntent(summary *RecoverySummary, header taskHeader) {
+	intent := header.Intent
+	summary.recoveryScope = header.RecoveryScope
 	if intent.IsZero() {
 		return
 	}

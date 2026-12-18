@@ -4,6 +4,7 @@
 )]
 
 mod access;
+mod collection;
 mod edge;
 pub use access::AccessObject;
 mod io;
@@ -56,12 +57,15 @@ fn failure(error: impl std::fmt::Display) -> worker::Error {
 }
 
 impl ShareRelayObject {
-    fn initialize(&self, route: Option<&config::Route>) -> HostResult<()> {
+    fn initialize(&self, route: Option<&config::Route>) -> HostResult<bool> {
         let mut loaded = self.loaded.borrow_mut();
         if matches!(*loaded, Loaded::Cold) {
-            *loaded = Loaded::Ready(Box::new(recovery::restore(&self.state, route)?));
+            let Some(ready) = recovery::restore(&self.state, route)? else {
+                return Ok(false);
+            };
+            *loaded = Loaded::Ready(Box::new(ready));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn with_runtime<T>(
@@ -157,7 +161,11 @@ impl ShareRelayObject {
                 return api(Response::error("relay endpoint identity mismatch", 400));
             }
             let connection = host.image.allocate()?;
-            host.database.put(IMAGE, host.image)?;
+            // An unaffiliated socket needs only its in-memory handshake. The first
+            // credential lookup durably binds the allocator before crossing to Access.
+            if host.database.has_schema() {
+                host.database.put(IMAGE, host.image)?;
+            }
             let pair = api(WebSocketPair::new())?;
             let tag = persistence::tag(connection);
             let digest = api(req.headers().get(access::CREDENTIAL_HEADER))?;
@@ -173,7 +181,9 @@ impl ShareRelayObject {
     }
 
     fn disconnected(&self, ws: &WebSocket) -> HostResult<()> {
-        self.initialize(None)?;
+        if !self.initialize(None)? {
+            return Ok(());
+        }
         let connection = io::connection(&self.state, ws)?;
         self.with_runtime(|runtime, host| {
             host.close(connection)?;
@@ -203,7 +213,9 @@ impl DurableObject for ShareRelayObject {
             let database = storage::Database::open(&self.state).map_err(failure)?;
             // Empty targets need no runtime, but must retain the same fence as
             // live targets. Unknown or damaged authority must still fail closed.
-            if database.uninitialized().map_err(failure)? && self.state.get_websockets().is_empty()
+            if matches!(*self.loaded.borrow(), Loaded::Cold)
+                && database.route_absent().map_err(failure)?
+                && self.state.get_websockets().is_empty()
             {
                 database
                     .put(
@@ -222,6 +234,9 @@ impl DurableObject for ShareRelayObject {
             let result = (|| {
                 self.initialize(None)?;
                 self.with_runtime(|runtime, host| {
+                    if !host.database.has_schema() {
+                        host.database.put(IMAGE, host.image)?;
+                    }
                     // Fence an authorization response still in flight when revocation arrived.
                     host.database.put(
                         &format!(
@@ -264,7 +279,9 @@ impl DurableObject for ShareRelayObject {
         ws: WebSocket,
         message: WebSocketIncomingMessage,
     ) -> Result<()> {
-        self.initialize(None).map_err(failure)?;
+        if !self.initialize(None).map_err(failure)? {
+            return Ok(());
+        }
         let connection = io::connection(&self.state, &ws).map_err(failure)?;
         let result = match message {
             WebSocketIncomingMessage::Binary(bytes)
@@ -317,13 +334,17 @@ impl DurableObject for ShareRelayObject {
     async fn alarm(&self) -> Result<Response> {
         self.alarm.set(AlarmState::Known(None));
         let result = (|| {
-            self.initialize(None)?;
-            self.with_runtime(|runtime, host| runtime.event(host, Input::Tick))?;
+            if self.initialize(None)? {
+                self.with_runtime(|runtime, host| runtime.event(host, Input::Tick))?;
+            }
             api(Response::empty())
         })();
         if result.is_ok() {
             // Let the platform retry a failed alarm without sending healthy sockets into recovery.
             self.retire_registrations().await?;
+            if self.collect_idle().await? || matches!(*self.loaded.borrow(), Loaded::Cold) {
+                return result.map_err(failure);
+            }
         }
         self.finish(result).await
     }

@@ -1,15 +1,17 @@
 import { runInitialJoinAttempt, type InitialJoinAttempt } from './connection-attempt/initial'
 import { defaultReconnectBackoff, systemReconnectClock, waitingReconnectBackoff, type ReconnectClock } from './recovery-clock'
-import { isTerminalRecoveryFailure, latestRecoveryRetry, recoveryRetry } from './recovery-failure'
-import type { RelayRecovery } from './relay-selection/recovery'
-import { RecoveryWake } from './recovery-wake'
+import { isTerminalRecoveryFailure, type RecoveryRetryReason } from './recovery-failure'
+import { relayRetrySchedule, type RelayAttemptIntent, type RelayRecovery, type RelayWaitContext } from './relay-selection/recovery'
+import { manualRetry, type RecoveryAttempt } from './recovery-wait'
+import { RecoveryWake, type RecoveryWakeOutcome } from './recovery-wake'
 import type { RecoveryObservation } from './recovery-observation'
 
 const INITIAL_JOIN_WINDOW_MILLISECONDS = 30_000
 
 export type InitialJoinMode = 'initial' | 'continuous'
-export type InitialJoinReason = 'unreachable' | 'bandwidth'
-export type InitialJoinState =
+type InitialJoinWaitReason = RecoveryRetryReason | 'unreachable'
+type InitialJoinPauseReason = InitialJoinWaitReason | 'timeout'
+export type InitialJoinState = RelayWaitContext & (
   | {
       readonly kind: 'connecting'
       readonly mode: InitialJoinMode
@@ -18,33 +20,37 @@ export type InitialJoinState =
   | {
       readonly kind: 'waiting'
       readonly mode: InitialJoinMode
-      readonly reason: InitialJoinReason
+      readonly reason: InitialJoinWaitReason
       readonly nextAttemptAt: number
       readonly delayMilliseconds: number
       readonly cooldownUntil?: number
     }
   | {
       readonly kind: 'paused'
-      readonly reason: InitialJoinReason
+      readonly reason: InitialJoinPauseReason
       readonly cooldownUntil?: number
     }
-export type InitialJoinSleepOutcome = 'retry' | 'wake' | 'elapsed'
-type JoinChoice = 'retry' | 'continue'
+)
+type JoinAttempt = RecoveryAttempt<RelayAttemptIntent>
+type JoinChoice = Exclude<RelayAttemptIntent, 'automatic'>
 
 interface JoinFailure {
   readonly error: unknown
-  readonly reason: InitialJoinReason
-  readonly cooldownUntil?: number
-  readonly waitReason?: RecoveryObservation['waitReason']
+  readonly reason: InitialJoinWaitReason
+  readonly automaticAt: number
+  readonly manualAt: number
 }
 
 const UNAVAILABLE_MESSAGES = {
-  bandwidth: 'The connection timed out while waiting for relay bandwidth.',
-  unreachable: 'The sender is temporarily unreachable. Retry or continue waiting; the link may still be valid.',
-} satisfies Record<InitialJoinReason, string>
+  bandwidth: 'Relay bandwidth is busy.',
+  server: 'The relay asked us to retry later.',
+  timeout: 'The connection timed out.',
+  share_not_ready: 'The share is not ready yet.',
+  unreachable: 'The connection is temporarily unavailable.',
+} satisfies Record<InitialJoinPauseReason, string>
 
 export class InitialJoinUnavailableError extends Error {
-  constructor(cause: unknown, reason: InitialJoinReason) {
+  constructor(cause: unknown, reason: InitialJoinPauseReason) {
     super(UNAVAILABLE_MESSAGES[reason], { cause })
     this.name = 'InitialJoinUnavailableError'
   }
@@ -54,8 +60,6 @@ export class InitialJoinUnavailableError extends Error {
 export class InitialJoinControl {
   #choose: ((choice: JoinChoice) => void) | undefined
   readonly #wake = new RecoveryWake()
-  #explicit = false
-  #sleepOutcome: Exclude<InitialJoinSleepOutcome, 'elapsed'> | undefined
 
   request(choice: JoinChoice): void {
     if (this.#choose !== undefined) {
@@ -64,33 +68,15 @@ export class InitialJoinControl {
     }
     // Releasing client backoff never cancels an in-flight handshake,
     // overrides a server cooldown, or extends the initial join window.
-    if (choice === 'retry' && this.#wake.request()) {
-      this.#explicit = true
-      this.#sleepOutcome = 'retry'
-    }
+    if (choice === 'retry') this.#wake.request('retry')
   }
 
   wake(): void {
-    if (this.#wake.request()) {
-      this.#sleepOutcome = 'wake'
-    }
+    this.#wake.request()
   }
 
-  consumeExplicit(): boolean {
-    const explicit = this.#explicit
-    this.#explicit = false
-    return explicit
-  }
-
-  async sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<InitialJoinSleepOutcome> {
-    // Track this sleep's wake source separately from #explicit so a prior wait() choice cannot bleed into sleep().
-    this.#sleepOutcome = undefined
-    try {
-      await this.#wake.sleep(clock, milliseconds, signal)
-      return this.#sleepOutcome ?? 'elapsed'
-    } finally {
-      this.#sleepOutcome = undefined
-    }
+  sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<RecoveryWakeOutcome> {
+    return this.#wake.sleep(clock, milliseconds, signal)
   }
 
   async wait(
@@ -104,7 +90,6 @@ export class InitialJoinControl {
       return await new Promise<JoinChoice>((resolve, reject) => {
         this.#choose = choice => {
           if (!accept(choice)) return
-          this.#explicit = true
           resolve(choice)
         }
         abort = () => reject(signal.reason)
@@ -128,7 +113,7 @@ export interface InitialJoinOptions {
 
 interface InitialJoinAttemptOptions<T> extends InitialJoinOptions {
   readonly signal: AbortSignal
-  readonly relayRecovery?: Pick<RelayRecovery, 'nextRetry' | 'recordFailure'>
+  readonly relayRecovery?: Pick<RelayRecovery, 'nextRetry' | 'recordFailure' | 'waitContext'>
   readonly connect: (attempt: InitialJoinAttempt) => Promise<T>
   readonly close: (value: T) => Promise<void>
 }
@@ -148,6 +133,7 @@ class InitialJoinRecovery<T> {
   }
   #deadline: number
   #continuous = false
+  #nextAttempt: JoinAttempt = { intent: 'automatic' }
   #attempt = 0
   #failure: JoinFailure | undefined
 
@@ -164,9 +150,11 @@ class InitialJoinRecovery<T> {
     try {
       while (true) {
         this.#options.signal.throwIfAborted()
-        await this.#ensureWindow()
+        if (!this.#continuous && this.#clock.now() >= this.#deadline) await this.#pause()
+        const attempt = this.#nextAttempt
+        this.#nextAttempt = { intent: 'automatic' }
         this.#publish({ kind: 'connecting', mode: this.#mode() })
-        try { return await this.#connect() } catch (error) { await this.#recover(error) }
+        try { return await this.#connect(attempt) } catch (error) { await this.#recover(error, attempt) }
       }
     } finally {
       globalThis.removeEventListener?.('online', this.#networkAvailable)
@@ -177,72 +165,47 @@ class InitialJoinRecovery<T> {
     return this.#continuous ? 'continuous' : 'initial'
   }
 
-  async #ensureWindow(): Promise<void> {
-    if (this.#continuous || this.#clock.now() < this.#deadline) return
+  async #pause(): Promise<void> {
     const failure = this.#failure
-    const reason = failure?.reason ?? 'unreachable'
-    const cooldownUntil = failure?.cooldownUntil
-    if (this.#options.control === undefined) throw new InitialJoinUnavailableError(failure?.error, reason)
-    const remaining = cooldownUntil === undefined ? 0 : Math.max(0, cooldownUntil - this.#clock.now())
-    let waitReason: RecoveryObservation['waitReason']
-    if (reason !== 'unreachable') waitReason = reason
-    else if (remaining > 0) waitReason = failure?.waitReason
+    const now = this.#clock.now()
+    // A throttled tab can wake after both the relay cooldown and the join deadline.
+    // Only a still-active relay constraint takes precedence over an elapsed window.
+    const reason = failure !== undefined && (now < this.#deadline || failure.automaticAt > now)
+      ? failure.reason : 'timeout'
+    const { control, signal } = this.#options
+    const remaining = (failure?.manualAt ?? 0) - now
     this.#observe({
-      transition: 'waiting', failure: failure?.error,
-      ...(waitReason !== undefined && { waitReason }),
+      transition: 'paused', pauseReason: reason, failure: failure?.error,
       ...(remaining > 0 && { delayMilliseconds: remaining }),
     })
-    const choice = await this.#options.control.wait(
-      this.#options.signal,
-      () => {
-        const activeCooldown = cooldownUntil !== undefined && cooldownUntil > this.#clock.now()
-          ? cooldownUntil : undefined
-        this.#publish({
-          kind: 'paused',
-          reason,
-          ...(activeCooldown !== undefined && { cooldownUntil: activeCooldown }),
-        })
-      },
-      // A retry click cannot bypass the node's cooldown deadline;
-      // continuing to wait honors the remaining cooldown before dialing automatically.
-      selected => selected === 'continue' || cooldownUntil === undefined || this.#clock.now() >= cooldownUntil,
+    if (control === undefined) throw new InitialJoinUnavailableError(failure?.error, reason)
+    const choice = await control.wait(
+      signal,
+      () => this.#publish({ kind: 'paused', reason, ...this.#manualCooldown(failure) }),
+      selected => selected === 'continue' || this.#clock.now() >= (failure?.manualAt ?? 0),
     )
+    this.#nextAttempt = { intent: choice }
     this.#continuous = choice === 'continue'
     this.#deadline = this.#clock.now() + this.#window
     this.#attempt = 0
     this.#observe({ transition: 'retry_requested' })
-    await this.#waitRemainingCooldown(failure)
+    if (choice === 'continue' && failure !== undefined && failure.automaticAt > this.#clock.now()) {
+      await this.#wait(failure, failure.automaticAt)
+    }
     this.#failure = undefined
   }
 
-  async #waitRemainingCooldown(failure: JoinFailure | undefined): Promise<void> {
-    if (failure === undefined || failure.cooldownUntil === undefined) return
-    const { cooldownUntil } = failure
-    const wait = Math.max(0, cooldownUntil - this.#clock.now())
-    if (wait <= 0) return
-    this.#publish({
-      kind: 'waiting',
-      mode: this.#mode(),
-      reason: failure.reason,
-      nextAttemptAt: cooldownUntil,
-      delayMilliseconds: wait,
-      cooldownUntil,
-    })
-    this.#observe({
-      transition: 'waiting', delayMilliseconds: wait, failure: failure.error,
-      waitReason: failure.waitReason ?? 'server',
-    })
-    await this.#clock.sleep(wait, this.#options.signal)
+  #manualCooldown(failure: JoinFailure | undefined): { cooldownUntil?: number } {
+    return failure !== undefined && failure.manualAt > this.#clock.now() ? { cooldownUntil: failure.manualAt } : {}
   }
 
-  async #connect(): Promise<T> {
+  async #connect({ intent, resumeAt }: JoinAttempt): Promise<T> {
     this.#attempt += 1
-    const explicitRetry = this.#options.control?.consumeExplicit() ?? false
     this.#observe({ transition: 'attempt_started' })
     const connected = await runInitialJoinAttempt({
-      deadline: this.#continuous ? Infinity : this.#deadline,
+      deadline: resumeAt ?? (this.#continuous ? Infinity : this.#deadline),
       parent: this.#options.signal, now: () => this.#clock.now(),
-      explicitRetry,
+      intent,
       connect: this.#options.connect, close: this.#options.close,
       onRelayFailure: (base, failure) => this.#options.relayRecovery?.recordFailure(base, failure),
       onBandwidthWait: milliseconds => {
@@ -254,7 +217,7 @@ class InitialJoinRecovery<T> {
     return connected
   }
 
-  async #recover(error: unknown): Promise<void> {
+  async #recover(error: unknown, attempt: JoinAttempt): Promise<void> {
     this.#options.signal.throwIfAborted()
     this.#observe({ transition: 'attempt_failed', failure: error })
     if (isTerminalRecoveryFailure(error)) {
@@ -262,51 +225,66 @@ class InitialJoinRecovery<T> {
       throw error
     }
     const now = this.#clock.now()
-    const retry = latestRecoveryRetry(this.#options.relayRecovery?.nextRetry(), recoveryRetry(error, now))
-    const reason: InitialJoinReason = retry?.reason === 'bandwidth' ? 'bandwidth' : 'unreachable'
-    const required = Math.max(0, (retry?.retryAt ?? now) - now)
-    const cooldownUntil = required > 0 ? now + required : undefined
-    const waitReason = retry?.reason ?? 'backoff'
-    this.#failure = {
-      error, reason, waitReason,
-      ...(cooldownUntil !== undefined && { cooldownUntil }),
+    const { automatic, manual } = relayRetrySchedule(this.#options.relayRecovery, error, now)
+    const failure: JoinFailure = {
+      error, reason: automatic?.reason ?? 'unreachable',
+      automaticAt: automatic?.retryAt ?? now, manualAt: manual?.retryAt ?? now,
     }
-    const delay = this.#continuous ? waitingReconnectBackoff() : defaultReconnectBackoff(this.#attempt - 1)
-    const wait = Math.max(required, delay)
-    const nextAttemptAt = now + wait
-    // If the next scheduled retry (mandatory cooldown or backoff) outlives the initial
-    // window, pausing immediately avoids sleeping or advertising a retry countdown
-    // with no automatic attempt ahead.
-    if (!this.#continuous && nextAttemptAt >= this.#deadline) {
-      this.#deadline = now
-      return
-    }
-    this.#publish({
-      kind: 'waiting',
-      mode: this.#mode(),
-      reason,
-      nextAttemptAt,
-      delayMilliseconds: wait,
-      ...(cooldownUntil !== undefined && { cooldownUntil }),
-    })
-    this.#observe({ transition: 'waiting', delayMilliseconds: wait, failure: error, waitReason })
-    await this.#sleep(required, nextAttemptAt)
+    this.#failure = failure
+    const backoffUntil = attempt.resumeAt ??
+      now + (this.#continuous ? waitingReconnectBackoff() : defaultReconnectBackoff(this.#attempt - 1))
+    const nextAttemptAt = Math.max(failure.automaticAt, backoffUntil)
+    // No retry countdown if the next dial cannot fit inside this window.
+    if (!this.#continuous && nextAttemptAt >= this.#deadline) return this.#pause()
+    if (nextAttemptAt > now) await this.#wait(failure, nextAttemptAt)
   }
 
-  async #sleep(required: number, nextAttemptAt: number): Promise<void> {
+  async #wait(failure: JoinFailure, nextAttemptAt: number): Promise<void> {
     const { control, signal } = this.#options
-    // A retry click or online transition cannot bypass the node's cooldown deadline.
-    if (required > 0) await this.#clock.sleep(required, signal)
-    const remaining = Math.max(0, nextAttemptAt - this.#clock.now())
-    if (remaining <= 0) return
-    if (control === undefined) await this.#wake.sleep(this.#clock, remaining, signal)
-    else if (await control.sleep(this.#clock, remaining, signal) === 'retry') {
-      this.#observe({ transition: 'retry_requested' })
+    const delayMilliseconds = nextAttemptAt - this.#clock.now()
+    const cooldown = this.#manualCooldown(failure)
+    const wait = this.#sleep(failure, nextAttemptAt, control, signal)
+    this.#publish({
+      kind: 'waiting', mode: this.#mode(), reason: failure.reason, nextAttemptAt,
+      delayMilliseconds, ...cooldown,
+    })
+    this.#observe({
+      transition: 'waiting', delayMilliseconds, failure: failure.error,
+      waitReason: failure.reason === 'unreachable' ? 'backoff' : failure.reason,
+    })
+    await wait
+  }
+
+  async #sleep(failure: JoinFailure, nextAttemptAt: number, control: InitialJoinControl | undefined, signal: AbortSignal): Promise<void> {
+    const mandatory = failure.manualAt - this.#clock.now()
+    if (mandatory > 0) await this.#clock.sleep(mandatory, signal)
+    // An online event only wakes local backoff. A click can additionally
+    // recheck a stopped sibling while other relays are cooling down.
+    while (this.#clock.now() < nextAttemptAt) {
+      const remaining = nextAttemptAt - this.#clock.now()
+      if (control === undefined) {
+        const floor = failure.automaticAt - this.#clock.now()
+        if (floor > 0) await this.#clock.sleep(floor, signal)
+        else {
+          await this.#wake.sleep(this.#clock, remaining, signal)
+          return
+        }
+      } else {
+        const outcome = await control.sleep(this.#clock, remaining, signal)
+        if (outcome === 'retry') {
+          this.#nextAttempt = manualRetry(this.#clock.now(), failure.automaticAt, nextAttemptAt)
+          this.#observe({ transition: 'retry_requested' })
+          return
+        }
+        if (outcome === 'elapsed' || this.#clock.now() >= failure.automaticAt) return
+      }
     }
   }
 
   #publish(state: InitialJoinState): void {
-    try { this.#options.onState?.(state) } catch { /* Presentation cannot own connection recovery. */ }
+    try {
+      this.#options.onState?.({ ...state, ...this.#options.relayRecovery?.waitContext })
+    } catch { /* Presentation cannot own connection recovery. */ }
   }
 
   #observe(value: Omit<RecoveryObservation, 'attempt' | 'phase'>): void {

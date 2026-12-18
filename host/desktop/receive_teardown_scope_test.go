@@ -117,6 +117,12 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 			return len(s.Receives) == 1 && s.Receives[0].CanPause
 		})
 
+		// A separate session confirms the stop while this writer is settling.
+		app.mu.Lock()
+		instance := catalog.ShareInstance{opID[0]}
+		app.receives["dl-stop-runtime-cleanup"].shareInstance = instance
+		app.markShareInstanceStoppedLocked(instance)
+		app.mu.Unlock()
 		task.finish(engine.TaskResult[engine.ReceiveResult]{
 			Outcome:      engine.OutcomeFailed,
 			FailureClass: engine.FailureNetwork,
@@ -130,7 +136,6 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 				Recovery: engine.ReceiveRecoveryOutcome{
 					Retention: engine.ReceiveRetentionCheckpoints,
 					Reason:    engine.ReceiveRecoveryTransferFailure,
-					ShareStop: engine.ReceiveShareStopSender,
 				},
 			},
 		})
@@ -312,6 +317,12 @@ func TestHostProjectionStripsRedundantLinkErrorsOnAttentionAndGatesInspectionDed
 		}); res.Error != nil {
 			t.Fatalf("download: %+v", res.Error)
 		}
+		// A separate session confirms the stop while this writer is settling.
+		app.mu.Lock()
+		instance := catalog.ShareInstance{opID[0]}
+		app.receives["dl-stop-pending"].shareInstance = instance
+		app.markShareInstanceStoppedLocked(instance)
+		app.mu.Unlock()
 		task.finish(engine.TaskResult[engine.ReceiveResult]{
 			Outcome:      engine.OutcomeFailed,
 			FailureClass: engine.FailureNetwork,
@@ -322,7 +333,6 @@ func TestHostProjectionStripsRedundantLinkErrorsOnAttentionAndGatesInspectionDed
 				Recovery: engine.ReceiveRecoveryOutcome{
 					Retention: engine.ReceiveRetentionCheckpoints,
 					Reason:    engine.ReceiveRecoveryTransferFailure,
-					ShareStop: engine.ReceiveShareStopSender,
 				},
 			},
 		})

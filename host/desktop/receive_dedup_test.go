@@ -673,6 +673,7 @@ func TestShareStoppedPropagatesToPausedRetainedAndSettlingTransfers(t *testing.T
 
 	// Sender stops the share.
 	session.mu.Lock()
+	session.state.Stop = engine.ReceiveStopEvidence{Source: engine.ReceiveShareStopSender, Instance: shareInst}
 	session.state.State = engine.ReceiveSessionStopped
 	session.signalLocked()
 	session.mu.Unlock()
@@ -876,10 +877,11 @@ func TestTransferShareStoppedSettlementPropagatesToSiblingPausedAndRetained(t *t
 		Outcome: engine.OutcomeFailed,
 		Err:     errors.New("sender stopped"),
 		Value: engine.ReceiveResult{
-			Operation:   opB,
-			Destination: filepath.Join(destRoot, "b.bin"),
+			Operation:     opB,
+			ShareInstance: shareInst,
+			Destination:   filepath.Join(destRoot, "b.bin"),
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention: engine.ReceiveRetentionCheckpoints,
+				Retention: engine.ReceiveRetentionDiscarded,
 				Reason:    engine.ReceiveRecoveryTransferFailure,
 				ShareStop: engine.ReceiveShareStopSender,
 			},

@@ -98,6 +98,13 @@ export class ShareRelayObject extends DurableObject {
       await this.ctx.storage.deleteAlarm();
       return this.rust.alarm();
     }
+    if (path === '/__test/share-storage') {
+      const initialized = [...this.ctx.storage.sql.exec(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='relay_lifecycle'")].length !== 0;
+      const fences = initialized ? this.ctx.storage.sql.exec(
+        "SELECT count(*) AS count FROM relay_lifecycle WHERE key LIKE 'access-stop:%'").one().count : 0;
+      return Response.json({ initialized, alarm: await this.ctx.storage.getAlarm(), fences });
+    }
     if (path === '/__test/fail-termination') {
       await this.ctx.storage.put('fail_termination', true);
       return new Response('ok');

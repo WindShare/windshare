@@ -154,7 +154,7 @@ describe('receive session shutdown', () => {
     const f = fixture(), { env, root } = createMemoryOPFSEnv()
     const receive = f.coordinator({ opfsEnv: env }), base = pausedTask(f)
     const stale = { ...base, taskId: 'stale', backend: 'opfs' as const,
-      target: { kind: 'opfs' as const, objectName: 'stale.part', fileName: 'data.bin', isZip: false, allocatedLength: 8n },
+      target: { kind: 'opfs', objectName: 'stale.part', fileName: 'data.bin', isZip: false, allocatedLength: 8n } as const,
       lifecycle: transitionReceiveState(initialReceiveState('stale'), { kind: 'downloading' }) }
     const dir = await root.getDirectoryHandle('windshare-tasks', { create: true })
     await dir.getFileHandle(stale.target.objectName, { create: true })

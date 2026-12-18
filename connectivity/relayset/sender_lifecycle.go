@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	mathrand "math/rand/v2"
 	"net/http"
 	"slices"
@@ -375,7 +376,8 @@ func (lifecycle *SenderLifecycle) Cleanup(ctx context.Context) error {
 		defer lifecycle.recoveryMu.Unlock()
 		var stopErr error
 		if lifecycle.mayHaveRegistered {
-			stopErr = relayv2.Stop(ctx, relayv2.StopConfig{
+			var result relayv2.StopResult
+			result, stopErr = relayv2.Stop(ctx, relayv2.StopConfig{
 				RelayBaseURL:     lifecycle.config.Candidate.PublicURL,
 				ShareID:          lifecycle.config.Fresh.ShareID,
 				ShareInstance:    lifecycle.config.Fresh.ShareInstance,
@@ -384,6 +386,10 @@ func (lifecycle *SenderLifecycle) Cleanup(ctx context.Context) error {
 				Dial:             lifecycle.dialOptions(true, Authorization{}),
 				SenderPrivateKey: lifecycle.config.PrivateKey,
 			})
+			if result == relayv2.StopAbsent {
+				slog.DebugContext(ctx, "relay_cleanup_route_absent",
+					"share_instance_id", lifecycle.config.Fresh.ShareInstance, "stop_id", lifecycle.stopID)
+			}
 		}
 		lifecycle.mu.Lock()
 		connection := lifecycle.connection

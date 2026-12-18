@@ -134,7 +134,7 @@ dependencies (`npm ci` in `relay-rust/crates/relay-cloudflare`), set
 `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`, then run
 `node scripts/deploy/cloudflare/smoke.mjs`. It creates an isolated relay and companion console,
 imports a per-device credential, verifies separate origins, managed-TURN issuance and Chromium
-transfer when available, and registration/permanent STOP across `full` → `relay-only` → `full`
+transfer when available, registration and retained STOP receipts across `full` → `relay-only` → `full`
 updates, then deletes its Workers and temporary files. With the same local prerequisites (minus
 Cloudflare credentials), `npm run test:managed-turn:browser` in
 `relay-rust/crates/relay-cloudflare` runs the isolated local-Worker discovery, credential

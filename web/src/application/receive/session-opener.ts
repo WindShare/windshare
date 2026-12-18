@@ -19,7 +19,7 @@ import type { ReceiveStoreAccess } from './receive-storage'
 import { SaveUnavailableError } from './single-file'
 
 export function newDownloadTask(request: DownloadLaunchRequest): StartBackendTaskInput {
-  const { choice, spec, selection, key } = request
+  const { joined, choice, spec, selection, key } = request
   const taskId = createTaskId()
   // History identifies the browser's output. Replay and source matching still use the original selection.
   const display = choice.singleFileArchive === undefined ? request.display : Object.freeze({
@@ -28,6 +28,7 @@ export function newDownloadTask(request: DownloadLaunchRequest): StartBackendTas
   })
   return Object.freeze({
     taskId, selectionKey: key, artifact: choice.artifact, lifecycle: initialReceiveState(taskId),
+    ...(joined.recoveryScope === undefined ? {} : { recoveryScope: joined.recoveryScope }),
     selection: choice.resumeSupport === 'none' ? spec : selectionForResume(spec, selection),
     ...(display === undefined ? {} : { display }),
   })

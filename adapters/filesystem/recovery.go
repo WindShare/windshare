@@ -255,6 +255,7 @@ func projectRetainedMetadata(summary osfs.RecoverySummary) *recovery.RetainedMet
 	}
 	meta := &recovery.RetainedMetadata{
 		ShareInstance:     summary.ShareInstance(),
+		RecoveryScope:     summary.RecoveryScope(),
 		DestinationName:   summary.DestinationName(),
 		PhysicalName:      summary.PhysicalName(),
 		PublishedFiles:    summary.PublishedFiles(),

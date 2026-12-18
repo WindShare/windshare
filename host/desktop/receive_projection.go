@@ -2,8 +2,10 @@ package desktop
 
 import (
 	"cmp"
+	"path/filepath"
 	"slices"
 
+	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
@@ -69,6 +71,27 @@ func receiveViewOrderTier(view ReceiveView) int {
 		return 2
 	}
 	return 1
+}
+
+func (a *Application) resolveTransferContinuationLocked(tr *receiveTransferRecord, shareStopped, sourceChanged bool) ReceiveContinuation {
+	if shareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
+		return ReceiveContinuationShareStopped
+	}
+	if sourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
+		return ReceiveContinuationSourceChanged
+	}
+	return ReceiveContinuationReady
+}
+
+// stoppedPausedTransferState converts a paused transfer whose share link can
+// no longer continue into its terminal presentation state so dead records never
+// claim to be resumable. Clean pauses with already-published files surface as
+// Partial; zero-delivery or fault/inspection-bearing records surface as Failed.
+func stoppedPausedTransferState(publishedFiles uint64, hasLocalFault bool) ReceiveTransferState {
+	if publishedFiles > 0 && !hasLocalFault {
+		return ReceiveTransferPartial
+	}
+	return ReceiveTransferFailed
 }
 
 func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
@@ -144,11 +167,46 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		hasAttention := attention != ""
 		unownedInspection := tr.needsInspection && !tr.hasRetainedCheckpoint
 		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !tr.needsInspection && !hasAttention && !tr.discarding()
-		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !unownedInspection && !tr.discarding()
+		view.CanRedownload = continuation == ReceiveContinuationReady && !hasAttention && !unownedInspection && !tr.discarding()
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding()
 		view.CanDismiss = !tr.discarding() && !tr.hasRetainedCheckpoint
 	}
 	return view
+}
+
+func (r *retainedReceiveRecord) savedBytes() uint64 {
+	if r.stagedBytes > ^uint64(0)-r.publishedBytes {
+		return ^uint64(0)
+	}
+	return r.publishedBytes + r.stagedBytes
+}
+
+func (r *retainedReceiveRecord) knownTotalBytes() uint64 {
+	if r.partialTotalBytes > ^uint64(0)-r.publishedBytes {
+		return ^uint64(0)
+	}
+	return r.publishedBytes + r.partialTotalBytes
+}
+
+func (r *retainedReceiveRecord) destinationPath() string {
+	if r.physicalName == "" {
+		return ""
+	}
+	return filepath.Join(r.root, r.physicalName)
+}
+
+func (r *retainedReceiveRecord) displayKind() string {
+	switch r.entryKind {
+	case recovery.OperationKindFile:
+		return "file"
+	case recovery.OperationKindDirectory:
+		if r.selection != nil && r.selection.Mode() == transfer.SelectionByCatalogPath {
+			return "selection"
+		}
+		return "directory"
+	default:
+		return "directory"
+	}
 }
 
 func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) ReceiveView {

@@ -79,6 +79,8 @@ export interface TransferOutputCapabilities {
 export interface TransferOutputSession {
   readonly sessionId: string
   readonly capabilities: TransferOutputCapabilities
+  /** Durable bytes at risk of terminal cleanup, including files not yet rediscovered. */
+  hasUnfinishedCheckpoints?(): boolean
   ensureDirectory?(request: TransferDirectoryRequest, signal: AbortSignal): Promise<void>
   /**
    * Verifies whether `fileId` was already completed and committed locally in a prior run.

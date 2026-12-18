@@ -269,19 +269,26 @@ func (a *App) reportReceiveTask(result engine.TaskResult[engine.ReceiveResult], 
 	return a.reportEngineReceive(result.Completion, report, runtime, closeErr)
 }
 
+func (a *App) reportReceiveRetention(result engine.ReceiveResult) {
+	removed := result.StoppedCheckpointsRemoved
+	switch {
+	case removed == 1:
+		a.writeCompleteLine("Cleared local progress for one unfinished download. Completed files were kept.")
+	case removed > 1:
+		a.writeCompleteLine("Cleared local progress for %d unfinished downloads. Completed files were kept.", removed)
+	case result.Recovery.Retention == engine.ReceiveRetentionDiscarded:
+		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
+	case hasReusableCheckpoints(result.Recovery):
+		if line, ok := humanoutput.FormatRetainedProgress(result.Transfer.Progress); ok {
+			a.writeCompleteLine("%s", line)
+		}
+	}
+}
+
 func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveReportContext) {
 	outputDir := recoveryOutputDirectoryArg(report.outputDirectory, hostShellIsWindows())
 	recovery := result.Recovery
-	switch recovery.Retention {
-	case engine.ReceiveRetentionCheckpoints:
-		if hasReusableCheckpoints(recovery) {
-			if line, ok := humanoutput.FormatRetainedProgress(result.Transfer.Progress); ok {
-				a.writeCompleteLine("%s", line)
-			}
-		}
-	case engine.ReceiveRetentionDiscarded:
-		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
-	}
+	a.reportReceiveRetention(result)
 	selectionPossiblySkipped := a.reportMissingSelection(result.MissingSelections, report.selection)
 	if recovery.ShareStopped() {
 		a.reportStoppedReceiveRecovery(result, outputDir)
@@ -644,6 +651,9 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 		a.writeCompleteLine("Download paused: %s.", receivePauseReason(pause))
 	}
 	a.reportBlockedReceiveItems(pause.ItemFailures)
+	if message := humanoutput.RelayCooldownMessage(pause.RelayRetryAfter); message != "" {
+		a.writeCompleteLine("%s", message)
+	}
 	if pause.Allows(engine.ReceiveRecoveryRetry) && pause.Recovery.HasSourceDrift() {
 		a.writeCompleteLine("%s Retry can finish the rest.", partialSourceChangeNote)
 	}

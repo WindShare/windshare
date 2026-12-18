@@ -105,6 +105,10 @@ describe('diagnostic redaction boundaries', () => {
       relayIdentity: rawRelay,
       failure,
     })
+    const eligibility = projectProtocolTraceEvent({
+      eventName: 'relay_eligibility', correlation: {}, shareId: 'share', latestRound: 2,
+      transition: 'stop_probe_due', relayIdentity: rawRelay,
+    })
     const heartbeat = projectProtocolTraceEvent({
       eventName: 'relay_heartbeat',
       correlation: {},
@@ -134,7 +138,7 @@ describe('diagnostic redaction boundaries', () => {
       },
     })
 
-    for (const entry of [recovery, heartbeat, delivery]) {
+    for (const entry of [recovery, eligibility, heartbeat, delivery]) {
       const encoded = JSON.stringify(entry)
       expect(encoded).not.toContain(token)
       expect(encoded).not.toContain('relay_base')

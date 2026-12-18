@@ -5,6 +5,7 @@ package filesystem
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -480,6 +482,15 @@ func TestFilesystemResumeInventoryReportsUnsafeTaskLockAsLeaseAttentionAndPreser
 	}
 }
 
+func nativeRecoveryScope(t *testing.T) receivecontract.RecoveryScope {
+	t.Helper()
+	capability, err := link.NewSenderAuthenticated(bytes.Repeat([]byte{1}, link.ReadSecretBytes), make(ed25519.PublicKey, ed25519.PublicKeySize), []string{"https://relay.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return receivecontract.NewRecoveryScope(capability)
+}
+
 func openRunningConflictedNativeOperation(
 	t *testing.T,
 	ctx context.Context,
@@ -487,7 +498,7 @@ func openRunningConflictedNativeOperation(
 	seed byte,
 ) (output.Authority, transfer.DirectTreeSession, transfer.ReceiveIntent, string) {
 	t.Helper()
-	authority, err := FilesystemOutput{RootPath: root, CreateRoot: true}.NewOutputAuthority(output.Config{})
+	authority, err := FilesystemOutput{RootPath: root, CreateRoot: true}.NewOutputAuthority(output.Config{RecoveryScope: nativeRecoveryScope(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -661,7 +672,7 @@ func TestFilesystemResumeInventoryProjectsSafeRetainedMetadataAndProgress(t *tes
 	if !ok {
 		t.Fatal("missing destination reservation")
 	}
-	if op.Retained.ShareInstance != intent.ShareInstance() ||
+	if !op.Retained.RecoveryScope.Covers(nativeRecoveryScope(t)) || op.Retained.ShareInstance != intent.ShareInstance() ||
 		op.Retained.DestinationName != res.LogicalReservedName() ||
 		op.Retained.PhysicalName != res.PhysicalName() ||
 		op.Retained.EntryKind != recovery.OperationKindDirectory ||

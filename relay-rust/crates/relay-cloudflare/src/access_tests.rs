@@ -22,20 +22,24 @@ fn credential_follows_reservation_and_recovered_grace_until_lapse() {
     )
     .unwrap();
     assert!(host.stored.is_none());
-    assert_eq!(runtime.registration_credential(), Some(credential));
+    assert_eq!(runtime.registration_credential(host.time), Some(credential));
     for key in ["registerProofB64", "descriptorUploadB64"] {
         host.frame(&mut runtime, &f, 1, key);
     }
-    assert_eq!(runtime.registration_credential(), Some(credential));
+    assert_eq!(runtime.registration_credential(host.time), Some(credential));
     host.close(connection(1)).unwrap();
     runtime
         .event(&mut host, Input::Disconnected(connection(1)))
         .unwrap();
     let mut restored = host.restore(2).unwrap();
-    assert_eq!(restored.registration_credential(), Some(credential));
+    assert_eq!(
+        restored.registration_credential(host.time),
+        Some(credential)
+    );
     host.time = restored.deadline().unwrap();
+    assert_eq!(restored.registration_credential(host.time), None);
     restored.event(&mut host, Input::Tick).unwrap();
-    assert_eq!(restored.registration_credential(), None);
+    assert_eq!(restored.registration_credential(host.time), None);
     assert!(host.stored.is_none());
 }
 

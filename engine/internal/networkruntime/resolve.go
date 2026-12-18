@@ -6,6 +6,8 @@ import (
 	"sync"
 
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/nodedirectory"
@@ -52,7 +54,7 @@ func decisionCandidate(candidate relayplan.Candidate) networkconfig.Candidate {
 
 // Resolve returns immediately usable endpoints and optional bounded expansion.
 // The relay race owns expansion so known paths never wait for an unknown alias.
-func (r *Runtime) Resolve(capability link.Link) ([]string, func(context.Context) ([]string, error), error) {
+func (r *Runtime) Resolve(capability link.Link) ([]string, relayset.CandidateDiscovery, error) {
 	if len(capability.Relays)+len(capability.NodeAliases) > link.MaximumRelayHints {
 		return nil, nil, link.ErrMalformedLink
 	}
@@ -83,42 +85,96 @@ func (r *Runtime) Resolve(capability link.Link) ([]string, func(context.Context)
 	if r.directory == nil {
 		failure := r.noCandidates(AliasUnavailable)
 		if len(known) > 0 {
-			return known, func(context.Context) ([]string, error) { return nil, failure }, nil
+			return known, func() ([]string, *relayset.PendingDiscovery) {
+				return nil, &relayset.PendingDiscovery{Cause: failure}
+			}, nil
 		}
 		return nil, nil, failure
 	}
-	var once sync.Once
-	var expanded []string
-	var failure error
-	expand := func(ctx context.Context) ([]string, error) {
-		once.Do(func() { expanded, failure = r.refreshAliases(ctx, unknown) })
-		return slices.Clone(expanded), failure
-	}
-	return known, expand, nil
+	discovery := &aliasDiscovery{directory: r.directory, diagnostics: r.diagnostics, shareID: capability.ShareID, unknown: unknown}
+	return known, discovery.snapshot, nil
 }
 
-func (r *Runtime) refreshAliases(ctx context.Context, aliases []string) ([]string, error) {
-	if err := r.directory.RefreshAliases(ctx, aliases); err != nil {
-		return nil, unavailable(err, networkdirectory.SnapshotUnavailable)
+// VerifiedAliases is a reverse lookup for an already completed relay race.
+// Cleanup must never start directory traffic or count a node that did not reply.
+func (r *Runtime) VerifiedAliases(endpoints []string) []string {
+	if r.directory == nil {
+		return nil
 	}
 	snapshot, usable := r.directory.Snapshot()
 	if !usable {
-		return nil, r.noCandidates(AliasUnavailable)
+		return nil
 	}
-	var expanded []string
-	unresolved := false
-	for _, alias := range aliases {
-		if endpoint, found := snapshot.Resolve(alias); found {
-			expanded = append(expanded, endpoint)
-		} else {
-			unresolved = true
+	seen := make(map[string]bool, len(endpoints))
+	for _, raw := range endpoints {
+		if endpoint, err := networkendpoint.NormalizeRelay(raw); err == nil {
+			seen[endpoint.IdentityURL] = true
 		}
 	}
-	endpoints, err := uniqueEndpoints(expanded)
-	if err == nil && unresolved {
-		err = r.noCandidates(AliasUnavailable)
+	var aliases []string
+	for _, node := range snapshot.Payload().Nodes {
+		if endpoint, err := networkendpoint.NormalizeRelay(node.Relay); err == nil && seen[endpoint.IdentityURL] {
+			aliases = append(aliases, node.Alias)
+		}
 	}
-	return endpoints, err
+	return aliases
+}
+
+// An alias can only be bound once under the directory's signed history. Keep
+// those bindings across generations, never a failed or canceled lookup.
+type aliasDiscovery struct {
+	shareID     string
+	mu          sync.Mutex
+	directory   *networkdirectory.Directory
+	diagnostics diagnostics.Sink
+	unknown     []string
+	resolved    []string
+}
+
+func (d *aliasDiscovery) snapshot() ([]string, *relayset.PendingDiscovery) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.unknown) == 0 {
+		return slices.Clone(d.resolved), nil
+	}
+	lookup := d.directory.LookupAliases(d.unknown)
+	missing := d.unknown[:0]
+	for _, alias := range d.unknown {
+		if address, found := lookup.Snapshot.Resolve(alias); found {
+			d.resolved = append(d.resolved, address)
+		} else {
+			missing = append(missing, alias)
+		}
+	}
+	if len(missing) < len(d.unknown) && d.diagnostics.Enabled() {
+		cursor := lookup.Snapshot.Cursor()
+		d.diagnostics.Emit(diagnostics.New("network_directory_alias_resolved", diagnostics.Fields{
+			"share_id":       diagnostics.Text(d.shareID),
+			"generation":     diagnostics.Uint(cursor.Generation),
+			"serial":         diagnostics.Uint(cursor.Serial),
+			"newly_resolved": diagnostics.Int(int64(len(d.unknown) - len(missing))),
+			"remaining":      diagnostics.Int(int64(len(missing))),
+		}))
+	}
+	d.unknown = missing
+	resolved := slices.Clone(d.resolved)
+	if len(missing) == 0 {
+		return resolved, nil
+	}
+	pending := &relayset.PendingDiscovery{
+		RetryAfter: lookup.RetryAfter, Changed: lookup.Changed,
+		Cause: unavailable(nil, AliasUnavailable),
+	}
+	if lookup.Failure != nil {
+		pending.Cause = lookup.Failure
+	}
+	if lookup.Changed != nil {
+		aliases := slices.Clone(missing)
+		pending.Refresh = func(ctx context.Context) error {
+			return d.directory.RefreshAliases(ctx, aliases)
+		}
+	}
+	return resolved, pending
 }
 
 func uniqueEndpoints(endpoints []string) ([]string, error) {

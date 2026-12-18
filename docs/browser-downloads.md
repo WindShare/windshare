@@ -49,4 +49,5 @@ Keep the original page open during an active download outage. Reconnection conti
 ## Storage & Cleanup
 
 - **Browser workspace vs. Destination**: Exporting a browser-workspace file or ZIP temporarily requires both browser storage and destination disk space. Browser storage quotas do not reflect destination disk free space.
+- **Confirmed share stop** removes unfinished checkpoints, including paused downloads. You can resume the same share through different relays. A sender stop applies to all its downloads. Relay reports must cover each download's original relays in one attempt. Saved files, retained results, and completed ZIP members remain available.
 - **Retained browser results**: A browser download starting does not confirm that it was saved. **Save again** on the result or in Downloads exports the retained copy without the sender. **Download from sender again** starts a separate receive. Use **Delete retained result** when no longer needed.

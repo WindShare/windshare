@@ -61,7 +61,7 @@ func semanticCases(t *testing.T) []any {
 		map[string]any{
 			"name": "relay-route-lifecycle", "crashGraceSeconds": fmt.Sprint(senderCrashGraceSeconds),
 			"sessionTombstoneSeconds": fmt.Sprint(relaySessionTombstoneSeconds),
-			"routeBudgetCounts":       []string{"starting", "live", "crash-grace", "stopped-tombstone"},
+			"routeBudgetCounts":       []string{"starting", "live", "crash-grace"},
 			"sessionBudgets": map[string][]string{
 				"global":    {"provisional", "active", "ended-id-tombstone"},
 				"per-share": {"provisional", "active"},
@@ -71,11 +71,11 @@ func semanticCases(t *testing.T) []any {
 			"sessionCredit":           relaySessionCreditSemantics(),
 			"stopStoreOutcomes":       []string{"committed", "definitely-not-committed", "unknown"},
 			"explicitStop": []string{
-				"per-route-storage-transaction", "durable-tombstone-before-ack", "exact-participant-cleanup-before-ack",
-				"unknown-durability-fail-closed", "same-stop-id-resolution", "no-crash-grace", "permanent-reject-same-instance",
+				"authenticated-vacant-not-found-without-write", "per-route-storage-transaction", "durable-tombstone-before-ack", "exact-participant-cleanup-before-ack",
+				"unknown-durability-fail-closed", "same-stop-id-resolution", "no-crash-grace", "reject-same-instance-during-retention",
 			},
 			"unexpectedDisconnect":      []string{"drop-sessions", "enter-bounded-crash-grace", "immediate-retirement-during-stop-commit"},
-			"stoppedTombstoneRetention": "until-future-authenticated-refresh",
+			"stoppedTombstoneRetention": "24h",
 		},
 		map[string]any{"name": "operation-final-matrix", "operations": operationFinalMatrix()},
 		map[string]any{"name": "strict-sequence", "cases": []any{

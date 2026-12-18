@@ -32,6 +32,10 @@ func (admissionOutput) SelectOperation(context.Context, transfer.SelectionSpec, 
 	return OutputLookup{}, errors.New("admission output cannot reopen")
 }
 
+func (admissionOutput) DiscardMatching(context.Context, transfer.RecoveryMatch, func(transfer.CheckpointDiscard)) error {
+	return nil
+}
+
 func (admissionOutput) Close() error { return nil }
 
 func TestReceiveOwnsCapabilityAtAdmission(t *testing.T) {
@@ -244,7 +248,7 @@ func (c *fakeRecoveryClock) Now() time.Time {
 	return c.now
 }
 
-func (c *fakeRecoveryClock) Wait(ctx context.Context, delay time.Duration) error {
+func (c *fakeRecoveryClock) Wait(ctx context.Context, delay time.Duration, _ <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

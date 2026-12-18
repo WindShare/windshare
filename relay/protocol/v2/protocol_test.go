@@ -284,13 +284,13 @@ func TestChallengeLedgerIsTheOnlyAuthorityMint(t *testing.T) {
 
 // Decoder refusals live in the shared control vectors; these encoder-side
 // refusals are Go API behavior that no other runtime reproduces.
-func TestEncodersRefuseOversizedDescriptorsAndPermanentRetryHints(t *testing.T) {
+func TestEncodersRefuseOversizedDescriptorsAndStoppedRetryHints(t *testing.T) {
 	tooLarge := DescriptorUpload{Object: make([]byte, MaxDescriptorBytes+1)}
 	if _, err := tooLarge.MarshalBinary(); err == nil {
 		t.Fatal("oversized descriptor accepted")
 	}
 	if _, err := (ErrorFrame{Code: ErrorStopped, RetryAfter: time.Second}).MarshalBinary(); err == nil {
-		t.Fatal("permanent stopped error carried retry-after")
+		t.Fatal("stopped error carried retry-after")
 	}
 }
 

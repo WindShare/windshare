@@ -11,7 +11,10 @@ export const SHARE_CLASS = 'ShareRelayObject';
 export const ACCESS_BINDING = 'ACCESS';
 export const ACCESS_CLASS = 'AccessObject';
 export const RELAY_BINDING = 'RELAY';
-const STATE_FORMAT = 'windshare-cloudflare-deployment-v2';
+const STATE_FORMAT = 'windshare-cloudflare-deployment-v3';
+// Namespace identity survives a code update. Only a fresh deployment can attest
+// to incompatible changes in the share records or Access registration index.
+const STORAGE_FORMAT = 'share-record-v8/access-epoch-v1';
 const MAX_STATE_BYTES = 5 * 1024;
 const WORKER_NAME = /^[a-z0-9](?:[a-z0-9-]{0,53}[a-z0-9])?$/;
 const ACCOUNT_ID = /^[a-f0-9]{32}$/;
@@ -49,11 +52,22 @@ function binding(settings, name, type) {
   requireValue(matches.length === 1 && matches[0].type === type, `Existing Worker is missing its ${name} ${type} binding.`);
   return matches[0];
 }
+export function createDeploymentState({ accountId, workerName, route }, deploymentId, endpoint, consoleEndpoint) {
+  return { format: STATE_FORMAT, storageFormat: STORAGE_FORMAT, deploymentId, accountId,
+    workerName, route, endpoint, consoleEndpoint };
+}
 function stateFrom(settings) {
   const text = binding(settings, STATE_BINDING, 'plain_text').text;
   requireValue(typeof text === 'string' && Buffer.byteLength(text) <= MAX_STATE_BYTES, 'Invalid deployment record.');
   let state;
   try { state = JSON.parse(text); } catch { throw new Error('Invalid deployment record.'); }
+  if (state?.format === 'windshare-cloudflare-deployment-v2' ||
+      (state?.format === STATE_FORMAT && state.storageFormat !== STORAGE_FORMAT)) {
+    throw Object.assign(new Error(
+      'Incompatible relay storage. Deploy a new Worker with fresh SHARES and ACCESS namespaces and enroll devices again. ' +
+      'See docs/deploy/cloudflare-relay.md before reusing a Worker or companion console name.',
+    ), { reason: 'incompatible_relay_storage' });
+  }
   requireValue(state?.format === STATE_FORMAT && typeof state.deploymentId === 'string' && state.deploymentId.length > 0,
     'Unsupported deployment record; refusing to replace the existing Worker.');
   return state;
@@ -120,8 +134,7 @@ export async function deployRelay({
     : endpoint.replace(`https://${inputs.workerName}.`, `https://${inputs.workerName}-console.`);
   const existing = await cloudflare.settings();
   const retained = existing === null ? null : readDeployment(existing, inputs, endpoint);
-  const state = retained?.state ?? { format: STATE_FORMAT, deploymentId: newId(), accountId: inputs.accountId,
-    workerName: inputs.workerName, route: inputs.route, endpoint, consoleEndpoint };
+  const state = retained?.state ?? createDeploymentState(inputs, newId(), endpoint, consoleEndpoint);
   requireValue(state.consoleEndpoint === consoleEndpoint, 'Console address changed; restore its original route.');
   const plan = retained ? { kind: 'update', ...retained } : { kind: 'create', state };
   if (inputs.route.kind === 'workers-dev') {

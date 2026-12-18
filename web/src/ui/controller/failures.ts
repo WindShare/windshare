@@ -3,7 +3,7 @@ import { ReplacementFileNotFoundError } from '../../application/browser-share/so
 import { OpfsQuotaAlternativeError } from '../../application/receive/session-opener'
 import { ReceiveBlockedError, SaveUnavailableError } from '../../application/receive/single-file'
 import { CryptoError } from '../../crypto/errors'
-import { InitialDescriptorAuthenticationError, isRelayAccessDenied } from '../../receiver/recovery-failure'
+import { confirmedShareEnd, InitialDescriptorAuthenticationError, isRelayAccessDenied } from '../../receiver/recovery-failure'
 import { FSARestoreTargetMissingError } from '../../output/model'
 import { PreviewRevisionChangedError } from '../../preview/preview'
 import {
@@ -106,6 +106,7 @@ export function outcomeFailure(
 }
 
 export function joinFailure(error: unknown, detail: string): ShareJoinFailure {
+  if (confirmedShareEnd(error) !== null) return Object.freeze({ kind: 'shareEnded', detail })
   if (isRelayAccessDenied(error)) return Object.freeze({ kind: 'relayAccessDenied', detail })
   if (error instanceof InitialDescriptorAuthenticationError) return Object.freeze({ kind: 'invalidLink', detail })
   if (catalogCapacityReason(error) === 'browser-catalog-limit') {

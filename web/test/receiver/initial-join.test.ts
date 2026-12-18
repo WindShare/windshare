@@ -83,6 +83,39 @@ describe('initial receiver waiting', () => {
     expect(states).toContainEqual({ kind: 'connecting', mode: 'continuous' })
   })
 
+  it('keeps a partial stop visible through retries and continued waiting without retiring the missing route', async () => {
+    const clock = advancingClock()
+    const relayRecovery = new RelayRecovery(['stopped', 'missing'], clock)
+    const control = new InitialJoinControl()
+    const states: InitialJoinState[] = []
+    const close = async () => undefined
+    let continuing = false
+    const dial = vi.fn(async (base: string) => {
+      if (base === 'stopped') throw new RelayReceiverError('stopped', {
+        relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
+      })
+      if (!continuing) throw unavailable()
+      return 'connected'
+    })
+    const result = await runInitialJoin({
+      clock, control, relayRecovery, close, windowMilliseconds: 1_000, signal: new AbortController().signal,
+      connect: attempt => relayRecovery.race(attempt.signal, dial, close, attempt.intent),
+      onState: state => {
+        states.push(state)
+        if (state.kind === 'paused') {
+          continuing = true
+          control.request('continue')
+        }
+      },
+    })
+    expect(result).toBe('connected')
+    expect(states[0]?.relayReport).toBeUndefined()
+    expect(states.slice(1).every(state => state.relayReport === 'partial-stop')).toBe(true)
+    expect(states.at(-1)).toMatchObject({ kind: 'connecting', mode: 'continuous' })
+    expect(dial.mock.calls.filter(([base]) => base === 'stopped')).toHaveLength(1)
+    expect(dial.mock.calls.filter(([base]) => base === 'missing').length).toBeGreaterThan(2)
+  })
+
   it.each([{ bases: ['one'] }, { bases: ['one', 'two'] }])('ends the initial join immediately when $bases deny access', async ({ bases }) => {
     const clock = advancingClock()
     const relayRecovery = new RelayRecovery(bases, clock)
@@ -92,7 +125,7 @@ describe('initial receiver waiting', () => {
     const close = async () => undefined
     const error: unknown = await runInitialJoin({
       clock, signal: new AbortController().signal, relayRecovery, close,
-      connect: attempt => relayRecovery.race(attempt.signal, dial, close),
+      connect: attempt => relayRecovery.race(attempt.signal, dial, close, attempt.intent),
     }).catch((cause: unknown) => cause)
     expect(isRelayAccessDenied(error)).toBe(true)
     expect(clock.now()).toBe(0)
@@ -201,7 +234,7 @@ describe('initial receiver waiting', () => {
       try {
         task = runInitialJoin({
           clock, control, signal: lifetime.signal, relayRecovery, close,
-          connect: attempt => relayRecovery.race(attempt.signal, dial, close, { explicit: attempt.explicitRetry }),
+          connect: attempt => relayRecovery.race(attempt.signal, dial, close, attempt.intent),
           onState: state => states.push(state),
         })
 
@@ -264,7 +297,7 @@ describe('initial receiver waiting', () => {
       task = runInitialJoin({
         clock, control, signal: lifetime.signal, relayRecovery, close,
         observe: event => transitions.push(event.transition),
-        connect: attempt => relayRecovery.race(attempt.signal, dial, close, { explicit: attempt.explicitRetry }),
+        connect: attempt => relayRecovery.race(attempt.signal, dial, close, attempt.intent),
       })
 
       await vi.advanceTimersByTimeAsync(5_000)
@@ -340,7 +373,7 @@ it('does not terminate initial join when a known relay stops while another alias
     const close = async () => undefined
     task = runInitialJoin({
       clock, control, signal: lifetime.signal, relayRecovery, close,
-      connect: attempt => relayRecovery.race(attempt.signal, dial, close, { explicit: attempt.explicitRetry }),
+      connect: attempt => relayRecovery.race(attempt.signal, dial, close, attempt.intent),
       onState: state => states.push(state),
     })
 
@@ -352,7 +385,9 @@ it('does not terminate initial join when a known relay stops while another alias
     control.request('retry')
     await vi.advanceTimersByTimeAsync(0)
     await expect(task).resolves.toBe('connected:https://jp1.example')
-    expect(dial.mock.calls.map(([base]) => base)).toEqual(['https://stopped.example', 'https://jp1.example'])
+    expect(dial.mock.calls.map(([base]) => base)).toEqual([
+      'https://stopped.example', 'https://stopped.example', 'https://jp1.example',
+    ])
   } finally {
     lifetime.abort()
     await task?.catch(() => undefined)
@@ -428,7 +463,7 @@ it('does not interrupt an in-flight attempt, extend the initial window, or leak 
     onState: state => states.push(state),
     connect: attempt => {
       failingCalls += 1
-      explicitFlags.push(attempt.explicitRetry)
+      explicitFlags.push(attempt.intent === 'retry')
       if (failingCalls === 1) return new Promise<string>((_resolve, reject) => { rejectFirst = reject })
       return Promise.reject(unavailable())
     },
@@ -472,7 +507,7 @@ it('releases client backoff immediately on manual retry without extending the in
     observe: event => transitions.push(event.transition),
     connect: async attempt => {
       calls += 1
-      explicitFlags.push(attempt.explicitRetry)
+      explicitFlags.push(attempt.intent === 'retry')
       throw unavailable()
     },
   })
@@ -528,7 +563,8 @@ it('releases continuous sender-waiting backoff immediately on manual retry', asy
     },
   })
 
-  await vi.advanceTimersByTimeAsync(1_000)
+  // Cross a full jittered retry interval. The initial deadline no longer applies after Continue.
+  await vi.advanceTimersByTimeAsync(40_000)
   expect(states.at(-1)).toMatchObject({
     kind: 'waiting',
     mode: 'continuous',
@@ -564,42 +600,46 @@ it('publishes every backoff wait honestly without hiding sub-second delays in th
   expect(waits.every(wait => wait.mode === 'initial' && wait.reason === 'unreachable' && wait.cooldownUntil === undefined)).toBe(true)
 })
 
-it('preserves cooldownUntil consistently across paused and continued waiting without zero-attempt states', async () => {
+it.each([
+  { code: RELAY_ERROR.accessUnavailable, reason: 'server' },
+  { code: RELAY_ERROR.starting, reason: 'share_not_ready' },
+])('preserves $reason across an immediate pause and explicit continued waiting', async ({ code, reason }) => {
   vi.useFakeTimers()
   vi.setSystemTime(0)
   const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
   const control = new InitialJoinControl()
+  const relayRecovery = new RelayRecovery(['only'], clock)
   const states: InitialJoinState[] = []
-  const connect = vi.fn()
-    .mockRejectedValueOnce(new RelayReceiverError('capacity exhausted', { relayError: {
-      code: RELAY_ERROR.admission, retryAfterMilliseconds: 40_000,
-    } }))
+  const observations: RecoveryObservation[] = []
+  const dial = vi.fn()
+    .mockRejectedValueOnce(new RelayReceiverError('retry later', { relayError: { code, retryAfterMilliseconds: 30_000 } }))
     .mockResolvedValue('connected-after-continue')
+  const close = async () => undefined
   const task = runInitialJoin({
-    clock,
-    control,
-    windowMilliseconds: 30_000,
-    signal: new AbortController().signal,
-    connect,
-    close: async () => undefined,
+    clock, control, relayRecovery, close, signal: new AbortController().signal,
+    connect: attempt => relayRecovery.race(attempt.signal, dial, close, attempt.intent),
     onState: state => states.push(state),
+    observe: observation => observations.push(observation),
   })
 
   await vi.advanceTimersByTimeAsync(0)
-  expect(states.at(-1)).toEqual({ kind: 'paused', reason: 'unreachable', cooldownUntil: 40_000 })
+  expect(states.at(-1)).toEqual({ kind: 'paused', reason, cooldownUntil: 30_000 })
+  expect(observations.at(-1)).toMatchObject({ transition: 'paused', pauseReason: reason, delayMilliseconds: 30_000 })
+  control.request('retry')
+  await vi.advanceTimersByTimeAsync(1_000)
+  expect(dial).toHaveBeenCalledTimes(1)
+  expect(states.at(-1)?.kind).toBe('paused')
 
   control.request('continue')
   await vi.advanceTimersByTimeAsync(0)
   expect(states.at(-1)).toEqual({
-    kind: 'waiting',
-    mode: 'continuous',
-    reason: 'unreachable',
-    nextAttemptAt: 40_000,
-    delayMilliseconds: 40_000,
-    cooldownUntil: 40_000,
+    kind: 'waiting', mode: 'continuous', reason,
+    nextAttemptAt: 30_000, delayMilliseconds: 29_000, cooldownUntil: 30_000,
   })
-
-  await vi.advanceTimersByTimeAsync(40_000)
+  expect(observations.at(-1)).toMatchObject({ transition: 'waiting', waitReason: reason, delayMilliseconds: 29_000 })
+  await vi.advanceTimersByTimeAsync(28_999)
+  expect(dial).toHaveBeenCalledTimes(1)
+  await vi.advanceTimersByTimeAsync(1)
   await expect(task).resolves.toBe('connected-after-continue')
   expect(states.at(-1)).toEqual({ kind: 'connecting', mode: 'continuous' })
   expect(vi.getTimerCount()).toBe(0)
@@ -639,7 +679,7 @@ it('pauses immediately when the next backoff outlives the initial window instead
     expect(states[index + 1]).toEqual({ kind: 'connecting', mode: 'initial' })
   }
   expect(observations.at(-2)).toMatchObject({ transition: 'attempt_failed', attempt: 11, phase: 'initial' })
-  expect(observations.at(-1)).toMatchObject({ transition: 'waiting', attempt: 11, phase: 'initial' })
+  expect(observations.at(-1)).toMatchObject({ transition: 'paused', pauseReason: 'unreachable', attempt: 11, phase: 'initial' })
   expect(observations.at(-1)?.waitReason).toBeUndefined()
   expect(observations.at(-1)?.delayMilliseconds).toBeUndefined()
 })
@@ -695,28 +735,24 @@ it('reports distinct sleep outcomes for elapsed timers, passive wakes, and expli
   const elapsed = control.sleep(systemReconnectClock, 1_000, lifetime.signal)
   await vi.advanceTimersByTimeAsync(1_000)
   await expect(elapsed).resolves.toBe('elapsed')
-  expect(control.consumeExplicit()).toBe(false)
 
   const woken = control.sleep(systemReconnectClock, 10_000, lifetime.signal)
   control.wake()
   // A retry after the waiter has already been released must not reclassify the wake.
   control.request('retry')
   await expect(woken).resolves.toBe('wake')
-  expect(control.consumeExplicit()).toBe(false)
 
   const retried = control.sleep(systemReconnectClock, 10_000, lifetime.signal)
   control.request('retry')
   control.wake()
   await expect(retried).resolves.toBe('retry')
-  expect(control.consumeExplicit()).toBe(true)
 
-  // An unconsumed wait() choice must not bleed into a subsequent elapsed sleep().
+  // Extending the wait must not turn the next elapsed sleep into a retry.
   const choice = control.wait(lifetime.signal, () => { control.request('continue') })
   await expect(choice).resolves.toBe('continue')
   const afterWait = control.sleep(systemReconnectClock, 500, lifetime.signal)
   await vi.advanceTimersByTimeAsync(500)
   await expect(afterWait).resolves.toBe('elapsed')
-  expect(control.consumeExplicit()).toBe(true)
 
   const aborted = control.sleep(systemReconnectClock, 10_000, lifetime.signal)
   const expectedAbort = expect(aborted).rejects.toMatchObject({ name: 'AbortError' })
