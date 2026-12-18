@@ -10,6 +10,9 @@ import (
 	"github.com/windshare/windshare/core/content"
 )
 
+// maxFuzzEncodePayloadBytes bounds fuzz payloads at about 70,000 bytes.
+const maxFuzzEncodePayloadBytes = 70_000
+
 func blockIdentityFields(descriptor content.FileRevisionDescriptor, index uint64) map[uint64]any {
 	return map[uint64]any{
 		blockSchemaKey:   uint64(SchemaVersion),
@@ -102,7 +105,11 @@ func FuzzBlockEncodeMatchesGeneralEncoder(f *testing.F) {
 	f.Add([]byte{9, 8, 7, 6}, uint64(24), bytes.Repeat([]byte{0xab}, 256))
 	f.Add([]byte{5, 4, 3, 2}, uint64(math.MaxUint32)+7, bytes.Repeat([]byte{0xcd}, 70_000))
 	f.Fuzz(func(t *testing.T, idSeed []byte, index uint64, payload []byte) {
-		if len(payload) == 0 || len(payload) > catalog.MaxChunkSize {
+		// Cap payloads well below MaxChunkSize so fuzzing keeps its throughput.
+		// 70,000 bytes exceeds 65,535, so every reachable byte-string head width
+		// (1, 2, 3 and 5 bytes) is still exercised; 1 MiB and 4 MiB blocks are
+		// also covered by the deterministic head-width test above.
+		if len(payload) == 0 || len(payload) > maxFuzzEncodePayloadBytes {
 			return
 		}
 		var share catalog.ShareInstance
@@ -138,4 +145,55 @@ func FuzzBlockEncodeMatchesGeneralEncoder(f *testing.F) {
 			t.Fatalf("encodeBlock diverged from general CBOR encoder (index=%d, len=%d)", index, len(payload))
 		}
 	})
+}
+
+// The widest prefix (longest index and payload heads) must still fit the stack
+// buffer, so prefix formatting never allocates on the heap in practice.
+func TestBlockPrefixFitsStackBufferAtWorstCase(t *testing.T) {
+	descriptor := blockDescriptor(t, catalog.MinChunkSize, catalog.MinChunkSize)
+	prefix := appendBlockPrefix(nil, descriptor, math.MaxUint64, math.MaxUint32)
+	if len(prefix) > maxBlockPrefixBytes {
+		t.Fatalf("worst-case prefix has %d bytes, stack buffer holds %d", len(prefix), maxBlockPrefixBytes)
+	}
+	record := BlockRecord{descriptor: descriptor, index: math.MaxUint64, data: []byte("worst-case-index")}
+	got, err := encodeBlock(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := encodeBlockGeneral(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("worst-case index: got %x, want %x", got, want)
+	}
+}
+
+// Encoded objects are immutable payloads held by the sender cache, so neither
+// the record nor a later encoding may share bytes with a returned object.
+func TestEncodedBlockDoesNotAliasRecordOrLaterEncodings(t *testing.T) {
+	descriptor := blockDescriptor(t, 300, catalog.MinChunkSize)
+	_, data := encodedBlock(t, descriptor, 0)
+	record, err := NewBlockRecord(descriptor, 0, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := (Encoder{}).EncodeBlock(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := bytes.Clone(first)
+	for i := range first {
+		first[i] ^= 0xff
+	}
+	if !bytes.Equal(record.Data(), data) {
+		t.Fatal("mutating the encoded block changed record.Data()")
+	}
+	second, err := (Encoder{}).EncodeBlock(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(second, original) {
+		t.Fatal("a later EncodeBlock returned bytes changed by mutating an earlier result")
+	}
 }

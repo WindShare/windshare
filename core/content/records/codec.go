@@ -128,6 +128,9 @@ const (
 	// Maximum deterministic CBOR prefix size for a 6-pair block record map:
 	// 1B map head + (1B key + 9B uint64) schema + 3*(1B key + 1B bstr head + 16B id)
 	// + (1B key + 9B uint64) index + (1B key + 5B uint32 bstr head) payload head.
+	// The 1B byte-string heads assume each identity is at most 23 bytes
+	// (IdentityBytes is currently 16). Larger identities would need longer heads;
+	// append would then grow the stack buffer onto the heap, so output stays correct.
 	maxBlockPrefixBytes = 1 + 10 + 2*(2+catalog.IdentityBytes) + (2 + content.IdentityBytes) + 10 + 6
 )
 
@@ -152,18 +155,18 @@ func decodeBlockGeneral(plaintext []byte, expected content.FileRevisionDescripto
 	if err != nil {
 		return BlockRecord{}, err
 	}
-	if err := requireSchema(fields[0]); err != nil {
+	if err := requireSchema(fields[blockSchemaKey]); err != nil {
 		return BlockRecord{}, err
 	}
-	share, err := decodeShare(fields[1])
+	share, err := decodeShare(fields[blockShareKey])
 	if err != nil || share != expected.ShareInstance() {
 		return BlockRecord{}, ErrObjectIdentity
 	}
-	file, err := decodeFile(fields[2])
+	file, err := decodeFile(fields[blockFileKey])
 	if err != nil || file != expected.FileID() {
 		return BlockRecord{}, ErrObjectIdentity
 	}
-	revisionBytes, err := decodeBytes(fields[3])
+	revisionBytes, err := decodeBytes(fields[blockRevisionKey])
 	if err != nil {
 		return BlockRecord{}, ErrInvalidRecord
 	}
@@ -171,7 +174,7 @@ func decodeBlockGeneral(plaintext []byte, expected content.FileRevisionDescripto
 	if err != nil || revision != expected.FileRevision() {
 		return BlockRecord{}, ErrObjectIdentity
 	}
-	decodedIndex, err := decodeUint(fields[4])
+	decodedIndex, err := decodeUint(fields[blockIndexKey])
 	if err != nil || decodedIndex != index {
 		return BlockRecord{}, ErrObjectIdentity
 	}
@@ -205,6 +208,10 @@ func matchCanonicalBlockPayload(plaintext []byte, expected content.FileRevisionD
 // up to its payload bytes: the six-pair map head, keys 0 through 4 with their
 // values, key 5, and the payload's byte-string head. Deterministic CBOR orders
 // the single-byte integer keys numerically, so the payload is always last.
+// This prefix is shared by encoding and canonical matching, which relies on the
+// single-prefix invariant: blockPayloadKey (5) must stay the largest key and
+// therefore the last map entry in deterministic order. A schema change must
+// update this function and blockIdentityFields in block_encode_test.go together.
 func appendBlockPrefix(out []byte, descriptor content.FileRevisionDescriptor, index uint64, length uint32) []byte {
 	share := descriptor.ShareInstance()
 	file := descriptor.FileID()
