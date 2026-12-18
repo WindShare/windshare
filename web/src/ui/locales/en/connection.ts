@@ -37,6 +37,7 @@ export const connection = {
   waitingBandwidth: 'Waiting for relay bandwidth',
   waitingSender: 'Waiting for the sender…',
   temporarilyUnavailable: 'Connection temporarily unavailable',
+  unreachableHint: 'If you still can’t connect, ask the sender if the share is active.',
   shareNotReady: 'Share not ready yet',
   bandwidthBusy: 'Relay bandwidth is busy',
   bandwidthStatus: 'Relay bandwidth is busy. Waiting automatically.',

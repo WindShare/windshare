@@ -397,17 +397,21 @@ export function showPartialStop(activity: InitialJoinState | ReceiverReconnectAc
 export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoinCardModel {
   const lifecycle = presentJoinLifecycle(input)
   const { connection } = input
-  let partialStop = false
+  let subtitle = lifecycle.subtitle
   if (connection.kind === 'idle') {
     // A fast alternative may still connect during the silent first backoffs.
     const { join } = connection
     const visible = input.retryEngaged || join?.kind === 'paused' || shouldEngageRetry(join)
-    partialStop = visible && showPartialStop(join)
+    if (visible && showPartialStop(join)) subtitle = input.t.partialStopHint
+    if (join?.kind === 'paused' && join.reason === 'unreachable' && input.online) {
+      subtitle ??= input.t.unreachableHint
+    }
+  } else if (connection.kind === 'reconnecting' && showPartialStop(connection.activity)) {
+    subtitle = input.t.partialStopHint
   }
-  if (connection.kind === 'reconnecting') partialStop = showPartialStop(connection.activity)
   return {
     ...lifecycle,
-    subtitle: partialStop ? input.t.partialStopHint : lifecycle.subtitle,
+    subtitle,
     offlineNotice: input.online ? null : input.t.offlineNotice,
   }
 }

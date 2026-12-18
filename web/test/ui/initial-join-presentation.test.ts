@@ -446,8 +446,11 @@ describe('presentInitialJoinCard offline hint orthogonality', () => {
     const offlineModel = presentInitialJoinCard(baseInput({ ...input, online: false }))
 
     expect(onlineModel.offlineNotice).toBeNull()
-    expect(offlineModel.offlineNotice).toBe(t.offlineNotice)
-    expect({ ...offlineModel, offlineNotice: null }).toEqual(onlineModel)
+    expect(offlineModel).toEqual({
+      ...onlineModel,
+      offlineNotice: t.offlineNotice,
+      subtitle: onlineModel.subtitle === t.unreachableHint ? null : onlineModel.subtitle,
+    })
   })
 
   it('keeps retry, continue waiting, and diagnostics actionable when paused while offline', () => {

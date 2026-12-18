@@ -39,6 +39,7 @@ export const connection: typeof English = {
   waitingBandwidth: '正在等待中转带宽',
   waitingSender: '正在等待发送方…',
   temporarilyUnavailable: '暂时无法连接',
+  unreachableHint: '若一直无法连接，可向发送方确认是否仍在分享。',
   shareNotReady: '分享尚未就绪',
   bandwidthBusy: '中转带宽繁忙',
   bandwidthStatus: '中转带宽繁忙，正在等待可用带宽。',
