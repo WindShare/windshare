@@ -11,6 +11,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
+	"github.com/windshare/windshare/host/desktop/internal/filereview"
 )
 
 type receiveTaskHandle interface {
@@ -74,6 +75,7 @@ type receiveTransferRecord struct {
 	err                  *Failure
 	cleanupErr           *Failure
 	cleanupScope         engine.ReceiveCleanupScope
+	conflicts            filereview.Inventory
 	itemFailures         receiveItemFailures
 	nameAdjustmentsCount uint64
 
@@ -182,7 +184,7 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if err := a.checkReceiveRestartableLocked(tr, "receive transfer cannot be resumed because the share ended"); err != nil {
 		return err
 	}
-	if tr.needsInspection && !tr.retention.HasRetainedOutput() && tr.hasOutputNeedsAttentionError() {
+	if tr.needsInspection && (request.RestartCheckpoint != "" || !tr.retention.HasRetainedOutput() && tr.hasOutputNeedsAttentionError()) {
 		return receiveNeedsAttentionError()
 	}
 	if !tr.canRetry {
@@ -288,6 +290,7 @@ func (tr *receiveTransferRecord) disableContinuation(continuation ReceiveContinu
 }
 
 func (tr *receiveTransferRecord) clearRetainedProgress() {
+	tr.conflicts = filereview.Inventory{}
 	tr.retention = engine.ReceiveRetentionNone
 	tr.keepDeliveries()
 }
@@ -456,6 +459,9 @@ func (a *Application) launchReceiveTransferLocked(
 			a.mu.Unlock()
 			return
 		}
+		// A rejected start never took ownership of the journal. Keep its
+		// inventory until admission succeeds, then await the next idle read.
+		tr.conflicts = filereview.Inventory{}
 		tr.task = taskHandle
 		if a.closing || tr.pauseRequested {
 			taskHandle.Cancel()
@@ -685,14 +691,14 @@ func (a *Application) applyReceiveOutcomeLocked(
 			result.Outcome == engine.OutcomePartial && rec.Reason == engine.ReceiveRecoverySourceOmitted) {
 			tr.markDeliveryReview(string(recovery.AttentionUnclaimed), cleanupErr)
 		} else {
-			a.markReceiveAttentionLocked(tr, string(recovery.AttentionUnclaimed), nil)
+			a.markReceiveAttentionLocked(tr, string(recovery.AttentionUnclaimed), filereview.Inventory{})
 		}
 		tr.err = primaryErr
 	case rec.CleanupPending():
 		// Pending scratch cleanup is authoritative even if pause was requested
 		// or FinalizeTree(Success) settled as Paused: project cleanup_pending
 		// directly instead of waiting for an async retained scan.
-		a.markReceiveAttentionLocked(tr, receiveAttentionCleanupPending, nil)
+		a.markReceiveAttentionLocked(tr, receiveAttentionCleanupPending, filereview.Inventory{})
 		// Continuation already carries SourceChanged/ShareStopped; keep only
 		// non-link-exhaustion primary errors (e.g. disk full) in tr.err so
 		// cleanup_pending attention and CleanupError are never masked.

@@ -132,6 +132,7 @@ impl Desktop {
             );
         }
         if transfer.can_resume
+            && transfer.can_discard
             && let Some(token) = item.restart_id.clone()
         {
             let op = transfer.operation_id.clone();
@@ -176,14 +177,12 @@ impl Desktop {
                 let Runtime::Native(session) = &this.runtime else {
                     return;
                 };
-                let current = session.model(cx).receives.iter().any(|tr| {
-                    tr.operation_id == op
-                        && tr.can_resume
-                        && tr
-                            .item_failures
-                            .iter()
-                            .any(|item| item.restart_id.as_ref() == Some(&token))
-                });
+                // Only the host can validate this revision against all pages.
+                let current = session
+                    .model(cx)
+                    .receives
+                    .iter()
+                    .any(|tr| tr.operation_id == op && tr.can_resume && tr.can_discard);
                 if current {
                     let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
                     session.host.clone().update(cx, |store, cx| {

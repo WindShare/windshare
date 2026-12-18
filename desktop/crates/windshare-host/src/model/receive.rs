@@ -293,6 +293,12 @@ pub enum ReceiveReviewTarget {
     Directory(String),
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct ConflictPages {
+    pub revision: u64,
+    pub total: usize,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveItemFailure {
     pub path: String,
@@ -478,6 +484,8 @@ pub struct ReceiveTransfer {
     #[serde(default)]
     pub item_failures: Vec<ReceiveItemFailure>,
     #[serde(default)]
+    pub conflict_pages: Option<ConflictPages>,
+    #[serde(default)]
     pub omitted_item_failures: u64,
     #[serde(default)]
     pub name_adjustments_count: u64,
@@ -644,9 +652,11 @@ impl ReceiveTransfer {
     }
 
     pub fn has_file_recovery(&self) -> bool {
-        self.item_failures
-            .iter()
-            .any(|item| item.review_target.is_some())
+        self.conflict_pages.is_some()
+            || self
+                .item_failures
+                .iter()
+                .any(|item| item.review_target.is_some())
     }
 
     pub fn has_checkpoint_conflict(&self) -> bool {

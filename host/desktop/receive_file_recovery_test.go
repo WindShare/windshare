@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
+	"github.com/windshare/windshare/host/desktop/internal/filereview"
 )
 
 func TestFileConflictRetryTargetsOriginalOperationAcrossRestart(t *testing.T) {
@@ -71,6 +73,36 @@ func TestFileConflictRetryTargetsOriginalOperationAcrossRestart(t *testing.T) {
 			if origin == "settled" && (len(row.ItemFailures) != 2 || row.ItemFailures[1].Kind != "source_unavailable") {
 				t.Fatalf("lost independent failure: %+v", row)
 			}
+			// Only the final file can be restarted, without visiting the middle page.
+			var blocks recovery.BlockedItems
+			for i := range 2 * maxReceiveItemFailureViews {
+				blocks = append(blocks, recovery.BlockedItem{
+					PathKnown: true, ArtifactPath: fmt.Sprintf("folder/%02d.bin", i),
+					Reason:       recovery.BlockedOwnedObjectUnknown,
+					ReviewTarget: receivecontract.ReviewTarget{Kind: receivecontract.ReviewDirectory, Path: "."},
+				})
+			}
+			inventory.Operations[0].BlockedItems = append(blocks, block)
+			if !inventory.Valid() {
+				t.Fatal("invalid conflict inventory")
+			}
+			refresh := func() ReceiveView {
+				app.mu.Lock()
+				app.applyRetainedSnapshotLocked(root, inventory)
+				app.mu.Unlock()
+				return app.snapshot().Receives[0]
+			}
+			row = refresh()
+			pages := row.ConflictPages
+			if pages.Total != len(blocks)+1 || len(row.ItemFailures) != maxReceiveItemFailureViews ||
+				slices.Contains(row.ItemFailures, want) || refresh().ConflictPages != pages {
+				t.Fatalf("unstable or unbounded summary: %+v", row)
+			}
+			page := Request{ID: "page", Command: "receive_conflict_page", OperationID: row.OperationID,
+				ConflictPage: &filereview.PageRequest{Revision: pages.Revision, Offset: len(blocks)}}
+			if msg := app.execute(page); msg.Snapshot != nil || msg.Error != nil || !slices.Equal(msg.ConflictPage, []ReceiveItemFailureView{want}) {
+				t.Fatalf("last page: %+v", msg)
+			}
 			req := Request{ID: "stale", Command: "receive_resume", OperationID: row.OperationID, RestartCheckpoint: "other"}
 			if msg := app.execute(req); msg.Error == nil || msg.Error.Code != "receive_discard_target_changed" {
 				t.Fatalf("accepted stale restart: %+v", msg)
@@ -89,6 +121,21 @@ func TestFileConflictRetryTargetsOriginalOperationAcrossRestart(t *testing.T) {
 			factory, ok := starts[0].Output.(filesystem.FilesystemOutput)
 			if !ok || factory.RootPath != root || factory.RestartCheckpoint != block.RestartID {
 				t.Fatalf("wrong output: %+v", factory)
+			}
+			if after := app.snapshot().Receives[0]; after.ConflictPages != pages {
+				t.Fatalf("rejected admission lost the inventory: %+v", after)
+			}
+			inventory.Operations[0].BlockedItems[len(blocks)].RestartID = strings.Repeat("cd", 32)
+			if refresh().ConflictPages == pages {
+				t.Fatal("change outside first page kept old revision")
+			}
+			if msg := app.execute(page); msg.Error == nil || msg.Error.Code != "receive_conflicts_changed" {
+				t.Fatalf("accepted stale page after refresh: %+v", msg)
+			}
+			expired := req
+			expired.ID = "expired"
+			if msg := app.execute(expired); msg.Error == nil || msg.Error.Code != "receive_discard_target_changed" {
+				t.Fatalf("accepted expired file action: %+v", msg)
 			}
 			req.RestartCheckpoint = "changed"
 			if msg := app.execute(req); msg.Error == nil || msg.Error.Code != "request_id_conflict" {
@@ -113,8 +160,10 @@ func TestLiveFileBlocksUseInventoryReasons(t *testing.T) {
 		files = append(files, engine.ReceiveFileFailure{Path: "file", Kind: engine.ReceiveFileFailureItemBlocked, ItemBlock: pair.live})
 		blocks = append(blocks, recovery.BlockedItem{PathKnown: true, ArtifactPath: "file", Reason: pair.disk})
 	}
-	live, _ := projectReceiveItemFailures(engine.ReceiveItemFailures{Files: files}).view()
-	disk := projectBlockedItemViews(blocks).items
+	var view ReceiveView
+	view.projectFailures(filereview.Inventory{}, projectReceiveItemFailures(engine.ReceiveItemFailures{Files: files}))
+	live := view.ItemFailures
+	disk, _ := filereview.New("", receivecontract.OperationID{1}, blocks).Summary()
 	if !slices.Equal(live, disk) {
 		t.Fatalf("live %v vs disk %v", live, disk)
 	}
@@ -129,9 +178,10 @@ func TestInventoryMergesDestinationConflictsByLogicalPath(t *testing.T) {
 		{Path: "folder/sub/a.bin", Kind: engine.ReceiveFileFailureCollision},
 		{Path: "unrelated", Kind: engine.ReceiveFileFailureSourceUnavailable},
 	}})
-	ret := &retainedReceiveRecord{receiveProgress: receiveProgress{checkpoint: checkpointPresent}, blockedItems: []recovery.BlockedItem{
+	blocks := recovery.BlockedItems{
 		{PathKnown: true, ArtifactPath: key, Reason: recovery.BlockedPublicationUnknown, ReviewTarget: target},
-	}}
+	}
+	ret := &retainedReceiveRecord{receiveProgress: receiveProgress{checkpoint: checkpointPresent}, conflicts: filereview.New("", receivecontract.OperationID{1}, blocks)}
 	for range 2 {
 		tr.applyInventoryProgress(ret)
 		v := projectReceiveView(&tr)
@@ -143,8 +193,9 @@ func TestInventoryMergesDestinationConflictsByLogicalPath(t *testing.T) {
 	}
 	// An inventory item omitted from the summary is still the same file.
 	for range maxReceiveItemFailureViews {
-		ret.blockedItems = append([]recovery.BlockedItem{{Reason: recovery.BlockedCheckpointInvalid}}, ret.blockedItems...)
+		blocks = append(recovery.BlockedItems{{Reason: recovery.BlockedCheckpointInvalid}}, blocks...)
 	}
+	ret.conflicts = filereview.New("", receivecontract.OperationID{1}, blocks)
 	tr.itemFailures = projectReceiveItemFailures(engine.ReceiveItemFailures{
 		Files: []engine.ReceiveFileFailure{{Path: key, Kind: engine.ReceiveFileFailureCollision}},
 	})
@@ -160,17 +211,19 @@ func TestInventoryRefreshReplacesOnlyCheckpointFailures(t *testing.T) {
 		Files: []engine.ReceiveFileFailure{{Path: "unavailable", Kind: engine.ReceiveFileFailureSourceUnavailable}},
 	})
 	ret := &retainedReceiveRecord{receiveProgress: receiveProgress{checkpoint: checkpointPresent}}
+	var blocks recovery.BlockedItems
 	for range maxReceiveItemFailureViews + 1 {
-		ret.blockedItems = append(ret.blockedItems, recovery.BlockedItem{Reason: recovery.BlockedCheckpointInvalid})
+		blocks = append(blocks, recovery.BlockedItem{Reason: recovery.BlockedCheckpointInvalid})
 	}
+	ret.conflicts = filereview.New("", receivecontract.OperationID{1}, blocks)
 	tr.applyInventoryProgress(ret)
 	tr.applyInventoryProgress(ret)
-	if v := projectReceiveView(&tr); len(v.ItemFailures) != maxReceiveItemFailureViews || v.OmittedItemFailures != 2 {
+	if v := projectReceiveView(&tr); len(v.ItemFailures) != maxReceiveItemFailureViews || v.OmittedItemFailures != 2 || v.ConflictPages.Total != len(blocks) {
 		t.Fatalf("incorrect failure count: %+v", v)
 	}
-	ret.blockedItems = nil
+	ret.conflicts = filereview.Inventory{}
 	tr.applyInventoryProgress(ret)
-	if v := projectReceiveView(&tr); len(v.ItemFailures) != 1 || v.ItemFailures[0].Path != "unavailable" || v.OmittedItemFailures != 0 {
+	if v := projectReceiveView(&tr); len(v.ItemFailures) != 1 || v.ItemFailures[0].Path != "unavailable" || v.OmittedItemFailures != 0 || v.ConflictPages.Total != 0 {
 		t.Fatalf("stale failures after conflict resolution: %+v", v)
 	}
 }

@@ -12,8 +12,10 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
+	"github.com/windshare/windshare/host/desktop/internal/filereview"
 )
 
 const (
@@ -456,23 +458,44 @@ func (a *Application) findMatchingReceiveLocked(
 	return idleMatch
 }
 
-func (a *Application) restartFileCheckpointLocked(request Request) error {
-	var view ReceiveView
-	if tr := a.receives[request.OperationID]; tr != nil {
-		view = projectReceiveView(tr)
-	} else if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
-		view = a.projectRetainedViewLocked(ret)
-	}
-	id := request.RestartCheckpoint
-	if view.CanResume && view.CanDiscard && view.ReceiveOperationID != "" && id != "" {
-		for _, item := range view.ItemFailures {
-			if item.Kind == recovery.BlockedRevisionConflict.String() && item.RestartID == id {
-				a.deps.log("host.receive_restart_checkpoint", map[string]any{"operation_id": view.OperationID, "receive_operation_id": view.ReceiveOperationID})
-				return a.receiveResumeLocked(request)
+// A promoted row owns its inventory even when the default directory changes.
+// Never fall through to a shadow history row while its owner is busy.
+func (a *Application) receiveConflictsLocked(id string) (filereview.Inventory, receivecontract.OperationID) {
+	if tr := a.receives[id]; tr != nil {
+		if tr.canReadRecovery() && !tr.hasFinalizedDelivery() {
+			return tr.conflicts, tr.receiveOpID
+		}
+	} else if ret := a.findRetainedByViewIDLocked(id); ret != nil && !ret.running && !a.isRetainedDiscardingLocked(ret.opID) && ret.delivery == nil {
+		for _, owner := range a.receives {
+			if owner.receiveOpID == ret.opID {
+				return filereview.Inventory{}, receivecontract.OperationID{}
 			}
 		}
+		return ret.conflicts, ret.opID
 	}
-	return requestError{code: "receive_discard_target_changed", err: errors.New("file checkpoint is no longer available")}
+	return filereview.Inventory{}, receivecontract.OperationID{}
+}
+
+func (a *Application) receiveConflictPageLocked(request Request) Message {
+	reply := Message{Version: ProtocolVersion, ID: request.ID}
+	conflicts, _ := a.receiveConflictsLocked(request.OperationID)
+	if request.ConflictPage != nil {
+		reply.ConflictPage = conflicts.Page(*request.ConflictPage)
+	}
+	if len(reply.ConflictPage) == 0 {
+		reply.Error = failure("receive_conflicts_changed", errors.New("file conflicts no longer available"))
+	}
+	a.logRequestResult(request, reply.Error)
+	return reply
+}
+
+func (a *Application) restartFileCheckpointLocked(request Request) error {
+	conflicts, op := a.receiveConflictsLocked(request.OperationID)
+	if !conflicts.CanRestart(request.RestartCheckpoint) {
+		return requestError{code: "receive_discard_target_changed", err: errors.New("file checkpoint is no longer available")}
+	}
+	a.deps.log("host.receive_restart_checkpoint", map[string]any{"operation_id": request.OperationID, "receive_operation_id": encodeIdentity(op[:])})
+	return a.receiveResumeLocked(request)
 }
 
 // The approval belongs to one attempt. A subsequent click or unrelated

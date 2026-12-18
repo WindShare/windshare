@@ -123,7 +123,7 @@ impl Desktop {
                         )
                     })
                     .when(expanded, |col| {
-                        col.child(Self::transfer_details_panel(theme, transfer, locale, cx))
+                        col.child(self.transfer_details_panel(theme, transfer, locale, cx))
                     }),
             )
     }

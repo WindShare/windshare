@@ -206,6 +206,9 @@ func (a *Application) execute(request Request) Message {
 	defer a.mu.Unlock()
 	var err error
 	switch request.Command {
+	case "receive_conflict_page":
+		// A drawer read is private to its requester and must not publish a snapshot.
+		return a.receiveConflictPageLocked(request)
 	case "set_sender_trace":
 		err = a.setSenderTrace(request)
 	case "reload_account_selection":

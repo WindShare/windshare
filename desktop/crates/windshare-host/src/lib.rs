@@ -16,6 +16,7 @@ mod preview;
 mod receive;
 pub use receive::ReceiveOpenRequest;
 mod request;
+pub use request::ConflictPageRequest;
 mod setup;
 mod supershare;
 pub use config_failure::{
@@ -55,9 +56,9 @@ pub fn check_host() -> anyhow::Result<()> {
 }
 
 pub use model::{
-    BlockingReason, BrowseLoading, CollisionMembers, Completion, Connection, CreationBlock,
-    DiscardIntent, DiscardPrompt, Failure, Model, Operation, OperationState, Outcome,
-    PendingReceiveStart, PendingReceiveTarget, ReceiveBreadcrumb, ReceiveBrowseInput,
+    BlockingReason, BrowseLoading, CollisionMembers, Completion, ConflictPages, Connection,
+    CreationBlock, DiscardIntent, DiscardPrompt, Failure, Model, Operation, OperationState,
+    Outcome, PendingReceiveStart, PendingReceiveTarget, ReceiveBreadcrumb, ReceiveBrowseInput,
     ReceiveCheckpointProgress, ReceiveCleanupScope, ReceiveConnectivity, ReceiveContentPath,
     ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
     ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent, ReceiveReviewTarget,

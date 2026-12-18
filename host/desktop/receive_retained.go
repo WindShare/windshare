@@ -11,6 +11,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
+	"github.com/windshare/windshare/host/desktop/internal/filereview"
 )
 
 const retainedViewIDPrefix = "retained:"
@@ -21,7 +22,7 @@ type retainedReceiveRecord struct {
 	state           recovery.OperationState
 	attention       recovery.AttentionReason
 	running         bool
-	blockedItems    []recovery.BlockedItem
+	conflicts       filereview.Inventory
 	shareInstance   catalog.ShareInstance
 	destinationName string
 	physicalName    string
@@ -137,7 +138,8 @@ func (a *Application) lookupReceiveRecoveryLocked(target receiveRecoveryTarget) 
 		case err != nil:
 			a.logReceiveLookupFailed(target, err)
 		case op == nil:
-			return
+			a.applyOwnedRecoveryLocked(target.owner, nil)
+			a.snapshotLocked()
 		case op.ID != target.opID:
 			a.logReceiveLookupFailed(target, recovery.ErrContract)
 		default:
@@ -379,9 +381,6 @@ func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecor
 	tr.state = stoppedPausedTransferState(ret.publishedFiles, ret.cleanupErr != nil)
 	tr.continuation = ReceiveContinuationShareStopped
 	tr.restartReusableBytes = 0
-	if len(ret.blockedItems) > 0 {
-		tr.itemFailures.reconcile(ret.blockedItems)
-	}
 	a.receives[tr.id] = tr
 	return tr
 }
@@ -569,7 +568,7 @@ func (a *Application) settleRetainedDiscardLocked(
 				live.attention = report.Attention
 			}
 			if len(report.BlockedItems) > 0 {
-				live.blockedItems = slices.Clone(report.BlockedItems)
+				live.conflicts = filereview.New(live.root, live.opID, report.BlockedItems)
 			}
 		}
 	case receiveDiscardFailed:
@@ -690,7 +689,7 @@ func (a *Application) applyReceiveDiscardIncompleteLocked(
 	report recovery.DiscardReport,
 ) {
 	if attention := receiveDiscardAttention(report); attention != "" {
-		a.markReceiveAttentionLocked(tr, attention, report.BlockedItems)
+		a.markReceiveAttentionLocked(tr, attention, filereview.New(tr.destinationRoot, tr.receiveOpID, report.BlockedItems))
 	}
 	tr.setCleanupError(discardReportFailure(report), engine.ReceiveCleanupOutput)
 }
@@ -698,7 +697,7 @@ func (a *Application) applyReceiveDiscardIncompleteLocked(
 func (a *Application) markReceiveAttentionLocked(
 	tr *receiveTransferRecord,
 	attention string,
-	blockedItems []recovery.BlockedItem,
+	conflicts filereview.Inventory,
 ) {
 	tr.attention = attention
 	if tr.hasFinalizedDelivery() {
@@ -728,9 +727,7 @@ func (a *Application) markReceiveAttentionLocked(
 	if tr.cleanupScope == engine.ReceiveCleanupRuntime {
 		tr.clearCleanupError()
 	}
-	if len(blockedItems) > 0 {
-		tr.itemFailures.reconcile(blockedItems)
-	}
+	tr.reconcileConflicts(conflicts)
 }
 
 func (a *Application) clearVerifiedReceiveInspectionLocked(tr *receiveTransferRecord, ret *retainedReceiveRecord) {

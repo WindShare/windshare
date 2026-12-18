@@ -49,6 +49,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         cleanup_scope: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
+        conflict_pages: None,
         name_adjustments_count: 0,
     }
 }

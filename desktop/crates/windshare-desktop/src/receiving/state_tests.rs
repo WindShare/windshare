@@ -129,6 +129,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
                 cleanup_scope: None,
                 item_failures: Vec::new(),
                 omitted_item_failures: 0,
+                conflict_pages: None,
                 name_adjustments_count: 0,
             }
         };
@@ -246,6 +247,7 @@ fn pending_resume_target_clears_when_uncontinuable_or_attention_or_terminal() {
         cleanup_scope: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
+        conflict_pages: None,
         name_adjustments_count: 0,
     };
     let target = PendingResumeTarget::from_transfer(&base, Language::English);

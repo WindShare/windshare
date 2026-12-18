@@ -113,6 +113,19 @@ type BlockedItem struct {
 	Reason                BlockedReason
 }
 
+// BlockedItems belongs to one operation. A confirmation identifies a specific
+// checkpoint revision, independent of how clients order or page the inventory.
+type BlockedItems []BlockedItem
+
+func (items BlockedItems) CanRestart(id string) bool {
+	if id == "" {
+		return false
+	}
+	return slices.ContainsFunc(items, func(item BlockedItem) bool {
+		return item.RestartID == id && item.Valid()
+	})
+}
+
 func (item BlockedItem) Valid() bool {
 	if item.Reason == BlockedDestinationCollision && !destinationReview(item.ReviewTarget) {
 		return false
@@ -201,7 +214,7 @@ type Operation struct {
 	State        OperationState
 	Attention    AttentionReason
 	Running      bool
-	BlockedItems []BlockedItem
+	BlockedItems BlockedItems
 	Retained     *RetainedMetadata
 }
 
@@ -305,7 +318,7 @@ type DiscardReport struct {
 	Status       DiscardStatus
 	ID           receivecontract.OperationID
 	Attention    AttentionReason
-	BlockedItems []BlockedItem
+	BlockedItems BlockedItems
 }
 
 func (report DiscardReport) Valid() bool {

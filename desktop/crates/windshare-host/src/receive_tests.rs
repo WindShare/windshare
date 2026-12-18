@@ -74,6 +74,7 @@ fn paused_transfer(operation_id: &str, share_instance: &str, target_path: &str) 
         cleanup_scope: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
+        conflict_pages: None,
         name_adjustments_count: 0,
     }
 }

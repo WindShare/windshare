@@ -235,6 +235,7 @@ impl Desktop {
     }
 
     pub(super) fn transfer_details_panel(
+        &self,
         theme: Theme,
         transfer: &ReceiveTransfer,
         locale: Language,
@@ -261,22 +262,11 @@ impl Desktop {
             panel = panel
                 .child(theme.caption(locale.omitted_entries_note(transfer.source_omitted_entries)));
         }
-        for (index, item) in transfer.item_failures.iter().enumerate() {
-            panel = panel.child(Self::file_failure_row(
-                theme, locale, transfer, item, index, cx,
-            ));
-        }
+        panel = self.append_file_failures(panel, theme, transfer, locale, cx);
         if transfer.can_redownload
             && transfer.recovery_intent() == ReceiveRecoveryIntent::ReviewFiles
         {
             panel = panel.child(Self::restart_task_button(transfer, cx));
-        }
-        if transfer.omitted_item_failures > 0 {
-            panel = panel.child(
-                theme
-                    .caption(format!("+{}", transfer.omitted_item_failures))
-                    .text_color(Tone::Rose.text(theme)),
-            );
         }
         let target = transfer.reveal_target();
         if !target.is_empty() {

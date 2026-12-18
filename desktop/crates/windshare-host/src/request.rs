@@ -4,6 +4,12 @@ use serde::Serialize;
 #[path = "request_tests.rs"]
 mod tests;
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub struct ConflictPageRequest {
+    pub revision: u64,
+    pub offset: usize,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
@@ -82,6 +88,12 @@ pub enum Command {
         /// exact command settles without altering the wire contract.
         #[serde(skip_serializing)]
         pending_id: u64,
+    },
+    ReceiveConflictPage {
+        operation_id: String,
+        conflict_page: ConflictPageRequest,
+        #[serde(skip_serializing)]
+        reply: async_channel::Sender<Vec<crate::ReceiveItemFailure>>,
     },
     ReceivePause {
         operation_id: String,
@@ -286,6 +298,10 @@ impl Command {
                 };
                 fields.path_count = (count > 0).then_some(count);
                 "receive_download"
+            }
+            Self::ReceiveConflictPage { operation_id, .. } => {
+                fields.operation_id = Some(operation_id);
+                "receive_conflict_page"
             }
             Self::ReceivePause { operation_id } => {
                 fields.operation_id = Some(operation_id);

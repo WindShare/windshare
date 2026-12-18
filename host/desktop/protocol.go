@@ -8,6 +8,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/host/desktop/internal/filereview"
 	"github.com/windshare/windshare/host/desktop/internal/omissions"
 )
 
@@ -25,23 +26,24 @@ type DiscardPrompt struct {
 }
 
 type Request struct {
-	RestartCheckpoint  string           `json:"restart_checkpoint,omitempty"`
-	Discard            *DiscardIntent   `json:"discard,omitempty"`
-	SuperShare         *SuperShareInput `json:"supershare,omitempty"`
-	ID                 string           `json:"id"`
-	Command            string           `json:"command"`
-	SourceOperationID  string           `json:"source_operation_id,omitempty"`
-	OperationID        string           `json:"operation_id,omitempty"`
-	TaskID             string           `json:"task_id,omitempty"`
-	Relays             []string         `json:"relays,omitempty"`
-	RelayURL           string           `json:"relay_url,omitempty"`
-	Paths              []string         `json:"paths,omitempty"`
-	Setup              *SetupInput      `json:"setup,omitempty"`
-	SetupID            string           `json:"setup_id,omitempty"`
-	Account            *AccountInput    `json:"account,omitempty"`
-	AccountViewVisible *bool            `json:"account_view_visible,omitempty"`
-	SenderTrace        *bool            `json:"sender_trace,omitempty"`
-	Receive            *ReceiveInput    `json:"receive,omitempty"`
+	ConflictPage       *filereview.PageRequest `json:"conflict_page,omitempty"`
+	RestartCheckpoint  string                  `json:"restart_checkpoint,omitempty"`
+	Discard            *DiscardIntent          `json:"discard,omitempty"`
+	SuperShare         *SuperShareInput        `json:"supershare,omitempty"`
+	ID                 string                  `json:"id"`
+	Command            string                  `json:"command"`
+	SourceOperationID  string                  `json:"source_operation_id,omitempty"`
+	OperationID        string                  `json:"operation_id,omitempty"`
+	TaskID             string                  `json:"task_id,omitempty"`
+	Relays             []string                `json:"relays,omitempty"`
+	RelayURL           string                  `json:"relay_url,omitempty"`
+	Paths              []string                `json:"paths,omitempty"`
+	Setup              *SetupInput             `json:"setup,omitempty"`
+	SetupID            string                  `json:"setup_id,omitempty"`
+	Account            *AccountInput           `json:"account,omitempty"`
+	AccountViewVisible *bool                   `json:"account_view_visible,omitempty"`
+	SenderTrace        *bool                   `json:"sender_trace,omitempty"`
+	Receive            *ReceiveInput           `json:"receive,omitempty"`
 }
 
 type ReceiveInput struct {
@@ -156,13 +158,7 @@ func (s ReceiveTransferState) active() bool {
 	}
 }
 
-type ReceiveItemFailureView struct {
-	ConcurrentDestination receivecontract.ReviewTarget `json:"concurrent_destination,omitzero"`
-	ReviewTarget          receivecontract.ReviewTarget `json:"review_target,omitzero"`
-	RestartID             string                       `json:"restart_id,omitempty"`
-	Path                  string                       `json:"path"`
-	Kind                  string                       `json:"kind"`
-}
+type ReceiveItemFailureView = filereview.Item
 
 // ReceiveContinuation models whether this specific transfer can continue or
 // restart using its share link. ShareStopped is share-wide, ReopenNeeded is
@@ -244,6 +240,7 @@ type ReceiveView struct {
 	Error                *Failure                 `json:"error,omitempty"`
 	CleanupError         *Failure                 `json:"cleanup_error,omitempty"`
 	CleanupScope         string                   `json:"cleanup_scope,omitempty"`
+	ConflictPages        filereview.Pages         `json:"conflict_pages,omitzero"`
 	ItemFailures         []ReceiveItemFailureView `json:"item_failures,omitempty"`
 	OmittedItemFailures  uint64                   `json:"omitted_item_failures,omitempty"`
 	NameAdjustmentsCount uint64                   `json:"name_adjustments_count,omitempty"`
@@ -412,10 +409,11 @@ func (e requestError) Error() string { return e.err.Error() }
 func (e requestError) Unwrap() error { return e.err }
 
 type Message struct {
-	Version  int       `json:"version"`
-	ID       string    `json:"id,omitempty"`
-	Snapshot *Snapshot `json:"snapshot,omitempty"`
-	Error    *Failure  `json:"error,omitempty"`
+	ConflictPage []ReceiveItemFailureView `json:"conflict_page,omitempty"`
+	Version      int                      `json:"version"`
+	ID           string                   `json:"id,omitempty"`
+	Snapshot     *Snapshot                `json:"snapshot,omitempty"`
+	Error        *Failure                 `json:"error,omitempty"`
 }
 
 // failure builds a host/control-layer error without engine domain classification

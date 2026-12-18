@@ -9,10 +9,11 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
+	"github.com/windshare/windshare/host/desktop/internal/filereview"
 )
 
 const (
-	maxReceiveItemFailureViews       = 8
+	maxReceiveItemFailureViews       = filereview.SummaryLimit
 	receiveAttentionCleanupPending   = "cleanup_pending"
 	receiveAttentionNeedsAttention   = "needs_attention"
 	receiveCleanupFailedCode         = "receive_cleanup_failed"
@@ -125,7 +126,9 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		CleanupScope:         projectCleanupScope(tr.cleanupErr, tr.cleanupScope),
 		NameAdjustmentsCount: tr.nameAdjustmentsCount,
 	}
-	view.ItemFailures, view.OmittedItemFailures = tr.itemFailures.view()
+	if !tr.running() {
+		view.projectFailures(tr.conflicts, tr.itemFailures)
+	}
 	if !tr.receiveOpID.IsZero() {
 		view.ReceiveOperationID = encodeIdentity(tr.receiveOpID[:])
 	}
@@ -255,7 +258,7 @@ func (tr *receiveTransferRecord) applyInventoryProgress(ret *retainedReceiveReco
 		return
 	}
 	tr.receiveProgress = ret.receiveProgress
-	tr.itemFailures.reconcile(ret.blockedItems)
+	tr.reconcileConflicts(ret.conflicts)
 	// A directory inventory only accounts for files in the journal. It does
 	// not describe all the children that remain to be discovered.
 	if ret.entryKind == recovery.OperationKindFile && ret.knownTotalBytes > 0 {
@@ -341,7 +344,7 @@ func retainedRecordFromOperation(root string, op recovery.Operation) *retainedRe
 		state:           op.State,
 		attention:       op.Attention,
 		running:         op.Running,
-		blockedItems:    slices.Clone(op.BlockedItems),
+		conflicts:       filereview.New(root, op.ID, op.BlockedItems),
 		receiveProgress: progressFromInventory(op.Retained),
 	}
 	if op.Running || op.State == recovery.OperationNeedsAttention || op.State == recovery.OperationCleanupPending {
@@ -381,6 +384,7 @@ func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransfer
 		tr.retainedOrigin = true
 		tr.applyInventoryDelivery(ret)
 	} else {
+		tr.conflicts = ret.conflicts
 		tr.destination = ret.destinationPath()
 		tr.retention = engine.ReceiveRetentionCheckpoints
 		tr.receiveProgress = ret.receiveProgress
@@ -428,10 +432,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 			view.TargetPath = target
 		}
 	}
-	if len(ret.blockedItems) > 0 {
-		blocks := projectBlockedItemViews(ret.blockedItems)
-		view.ItemFailures, view.OmittedItemFailures = blocks.items, blocks.omitted
-	}
+	view.projectFailures(ret.conflicts, receiveItemFailures{})
 
 	discarding := a.isRetainedDiscardingLocked(ret.opID)
 	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
@@ -547,8 +548,8 @@ func receiveDiscardAttention(report recovery.DiscardReport) string {
 // inventory reconciles both publication collisions and checkpoint blocks
 // before the presentation limit, leaving unrelated attempt failures intact.
 type receiveItemFailures struct {
-	conflicts receiveFailureList
-	other     receiveFailureList
+	provisional receiveFailureList
+	other       receiveFailureList
 }
 
 type receiveFailureList struct {
@@ -564,44 +565,27 @@ func (list *receiveFailureList) add(item ReceiveItemFailureView) {
 	}
 }
 
-func (f receiveItemFailures) view() ([]ReceiveItemFailureView, uint64) {
-	items := slices.Clone(f.conflicts.items)
-	count := min(len(f.other.items), maxReceiveItemFailureViews-len(items))
-	omitted := f.conflicts.omitted + f.other.omitted + uint64(len(f.other.items)-count)
-	return append(items, f.other.items[:count]...), omitted
-}
-
-func (f *receiveItemFailures) reconcile(blocked []recovery.BlockedItem) {
-	next := projectBlockedItemViews(blocked)
-	// A failed advisory append can leave only the live collision. Match it
-	// against the full inventory, including locations outside the summary.
-	// Previously projected actions must never survive a fresh inspection.
-	for _, live := range f.conflicts.items {
-		if live.Kind != string(engine.ReceiveFileFailureCollision) || live.ReviewTarget.Kind != "" {
-			continue
-		}
-		if !slices.ContainsFunc(blocked, func(item recovery.BlockedItem) bool {
-			return item.PathKnown && item.ArtifactPath == live.Path
-		}) {
-			next.add(live)
+func (tr *receiveTransferRecord) reconcileConflicts(conflicts filereview.Inventory) {
+	tr.conflicts = conflicts
+	// An advisory append can fail. Keep a live collision only if no entry
+	// anywhere in the journal accounts for that path.
+	var remaining receiveFailureList
+	for _, live := range tr.itemFailures.provisional.items {
+		if live.Kind == string(engine.ReceiveFileFailureCollision) && !conflicts.Includes(live.Path) {
+			remaining.add(live)
 		}
 	}
-	f.conflicts = next
+	tr.itemFailures.provisional = remaining
 }
 
-func projectBlockedItemViews(blockedItems []recovery.BlockedItem) receiveFailureList {
-	limit := min(len(blockedItems), maxReceiveItemFailureViews)
-	list := receiveFailureList{omitted: uint64(len(blockedItems) - limit)}
-	for _, blocked := range blockedItems[:limit] {
-		list.add(ReceiveItemFailureView{
-			Path:                  blocked.ArtifactPath,
-			ReviewTarget:          blocked.ReviewTarget,
-			ConcurrentDestination: blocked.ConcurrentDestination,
-			RestartID:             blocked.RestartID,
-			Kind:                  blocked.Reason.String(),
-		})
+func (v *ReceiveView) projectFailures(conflicts filereview.Inventory, failures receiveItemFailures) {
+	v.ItemFailures, v.ConflictPages = conflicts.Summary()
+	v.OmittedItemFailures = uint64(max(0, v.ConflictPages.Total-len(v.ItemFailures)))
+	for _, list := range [...]receiveFailureList{failures.provisional, failures.other} {
+		count := min(len(list.items), maxReceiveItemFailureViews-len(v.ItemFailures))
+		v.ItemFailures = append(v.ItemFailures, list.items[:count]...)
+		v.OmittedItemFailures += list.omitted + uint64(len(list.items)-count)
 	}
-	return list
 }
 
 func discardReportFailure(report recovery.DiscardReport) *Failure {
@@ -732,11 +716,11 @@ func projectReceiveItemFailures(failures engine.ReceiveItemFailures) receiveItem
 	projected.other.omitted = failures.Omitted
 	for _, f := range failures.Files {
 		if f.Kind == engine.ReceiveFileFailureCollision {
-			projected.conflicts.add(ReceiveItemFailureView{Path: f.Path, Kind: recovery.BlockedDestinationCollision.String()})
+			projected.provisional.add(ReceiveItemFailureView{Path: f.Path, Kind: recovery.BlockedDestinationCollision.String()})
 			continue
 		}
 		if reason, ok := recovery.BlockedReasonFor(f.ItemBlock); ok && f.Kind == engine.ReceiveFileFailureItemBlocked {
-			projected.conflicts.add(ReceiveItemFailureView{Path: f.Path, Kind: reason.String()})
+			projected.provisional.add(ReceiveItemFailureView{Path: f.Path, Kind: reason.String()})
 			continue
 		}
 		projected.other.add(ReceiveItemFailureView{Path: f.Path, Kind: string(f.Kind)})
@@ -760,7 +744,8 @@ func (a *Application) applyOwnedRecoveryLocked(tr *receiveTransferRecord, ret *r
 	// Missing, busy or unreadable entries cannot certify an empty checkpoint.
 	tr.invalidateEmptyCheckpoint()
 	switch {
-	case ret == nil:
+	case ret == nil || ret.running:
+		tr.conflicts = filereview.Inventory{}
 		return
 	case tr.hasFinalizedDelivery():
 		// Cleanup retries can change the remedy, never the sealed delivery
@@ -776,9 +761,7 @@ func (a *Application) applyOwnedRecoveryLocked(tr *receiveTransferRecord, ret *r
 		a.logReceiveDeliveryReconciledLocked(tr, previous)
 		return
 	case ret.state == recovery.OperationCleanupPending || ret.state == recovery.OperationNeedsAttention:
-		a.markReceiveAttentionLocked(tr, retainedAttentionCode(ret.state, ret.attention), ret.blockedItems)
-		return
-	case ret.running:
+		a.markReceiveAttentionLocked(tr, retainedAttentionCode(ret.state, ret.attention), ret.conflicts)
 		return
 	}
 	// A retry in another process may have restored or invalidated a

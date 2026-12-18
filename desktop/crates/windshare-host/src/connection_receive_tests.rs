@@ -31,6 +31,47 @@ fn seed_receive_session(
     receive(&controller.shared, pending, &payload.to_string()).unwrap();
 }
 
+#[test]
+fn conflict_pages_reply_only_to_the_requesting_drawer() {
+    use std::task::{Context, Poll, Waker};
+
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+    let original = controller.model();
+    let mut cx = Context::from_waker(Waker::noop());
+    let request = crate::ConflictPageRequest {
+        revision: u64::MAX,
+        offset: 8,
+    };
+    let mut read = std::pin::pin!(controller.receive_conflict_page("task", request));
+    let mut stale = std::pin::pin!(controller.receive_conflict_page("old", request));
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    assert!(stale.as_mut().poll(&mut cx).is_pending());
+    for id in 1..=2 {
+        let req = Request {
+            id: id.to_string(),
+            command: receiver.try_recv().unwrap(),
+        };
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["command"], "receive_conflict_page");
+        assert_eq!(wire["conflict_page"]["revision"], request.revision);
+        assert_eq!(wire["conflict_page"]["offset"], request.offset);
+        pending.insert(id, req);
+    }
+    receive(&controller.shared, &mut pending,
+        r#"{"version":1,"id":"2","error":{"code":"receive_conflicts_changed","message":"expired"}}"#).unwrap();
+    assert_eq!(stale.as_mut().poll(&mut cx), Poll::Ready(None));
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    receive(&controller.shared, &mut pending,
+        r#"{"version":1,"id":"1","conflict_page":[{"path":"ninth","kind":"revision-conflict","restart_id":"one"}]}"#).unwrap();
+    let Poll::Ready(Some(items)) = read.as_mut().poll(&mut cx) else {
+        panic!("page not received")
+    };
+    assert_eq!(items[0].restart_id.as_deref(), Some("one"));
+    assert!(pending.is_empty());
+    assert!(Arc::ptr_eq(&original, &controller.model()));
+}
+
 fn single_path_download(path: &str) -> ReceiveDownloadInput {
     ReceiveDownloadInput {
         session_id: "rs:1".into(),

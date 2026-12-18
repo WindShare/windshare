@@ -133,6 +133,24 @@ impl Controller {
         self.command(Command::ReceiveBrowse { receive: wire })
     }
 
+    /// A drawer read has no effect on the shared model or transfer command errors.
+    /// Closing the reply channel signals rejection or a disconnected controller.
+    pub async fn receive_conflict_page(
+        &self,
+        operation_id: &str,
+        conflict_page: crate::ConflictPageRequest,
+    ) -> Option<Vec<crate::ReceiveItemFailure>> {
+        let (reply, response) = async_channel::bounded(1);
+        self.enqueue_command(Command::ReceiveConflictPage {
+            operation_id: operation_id.into(),
+            conflict_page,
+            reply,
+        })
+        .ok()?;
+        let _ = self.shared.wake.notify();
+        response.recv().await.ok()
+    }
+
     pub fn receive_dismiss_page_error(&self, session_id: String) -> bool {
         let wire = ReceiveWireInput {
             session_id,

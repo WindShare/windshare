@@ -55,6 +55,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         cleanup_scope: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
+        conflict_pages: None,
         name_adjustments_count: 0,
     }
 }

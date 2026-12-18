@@ -39,6 +39,7 @@ struct Envelope {
     #[serde(default)]
     id: String,
     snapshot: Option<Snapshot>,
+    conflict_page: Option<Vec<crate::ReceiveItemFailure>>,
     error: Option<crate::Failure>,
 }
 
@@ -246,6 +247,19 @@ fn receive(shared: &Shared, pending: &mut BTreeMap<u64, Request>, text: &str) ->
         .parse::<u64>()
         .ok()
         .and_then(|id| pending.remove(&id));
+    if let Some(Request {
+        command: Command::ReceiveConflictPage { reply, .. },
+        ..
+    }) = &acknowledged
+    {
+        if message.error.is_none()
+            && let Some(items) = message.conflict_page
+            && !items.is_empty()
+        {
+            let _ = reply.try_send(items);
+        }
+        return Ok(());
+    }
     if acknowledged.is_none() && message.error.is_none() && message.snapshot.is_none() {
         return Ok(());
     }
