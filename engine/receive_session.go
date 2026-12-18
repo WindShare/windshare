@@ -170,7 +170,7 @@ type ReceiveSession struct {
 
 func (engine *Engine) OpenReceiveSession(ctx context.Context, request ReceiveSessionRequest) (*ReceiveSession, error) {
 	capability := cloneLink(request.Capability)
-	known, expand, resolveErr := engine.network.Resolve(capability)
+	known, discovery, resolveErr := engine.network.Resolve(capability)
 	if resolveErr != nil {
 		return nil, resolveErr
 	}
@@ -181,15 +181,15 @@ func (engine *Engine) OpenReceiveSession(ctx context.Context, request ReceiveSes
 	}
 	injected := engine.config.Receive
 	dependencies := receive.Dependencies{
-		Clock:            injected.Clock,
-		ReceiverDial:     receiveDial(injected.ReceiverDial),
-		Recovery:         injected.Recovery.native(),
-		PeerFactory:      injected.PeerFactory,
-		Connectivity:     engine.connectivity,
-		Capacity:         engine.receiveCapacity,
-		ResolveEndpoints: expand,
-		ICEPool:          engine.network.ICEPool,
-		SleepInhibitor:   engine.config.SleepInhibitor,
+		Clock:          injected.Clock,
+		ReceiverDial:   receiveDial(injected.ReceiverDial),
+		Recovery:       injected.Recovery.native(),
+		PeerFactory:    injected.PeerFactory,
+		Connectivity:   engine.connectivity,
+		Capacity:       engine.receiveCapacity,
+		Discovery:      discovery,
+		ICEPool:        engine.network.ICEPool,
+		SleepInhibitor: engine.config.SleepInhibitor,
 	}
 	session, err := receive.NewSession(receive.SessionRequest{
 		Capability:   capability,

@@ -118,7 +118,7 @@ func TestReceiverStopHintsEndOnConnectionOrProbeDeadline(t *testing.T) {
 		}
 		if connected {
 			recovery.observe("b", 1, ReceiverRecoveryConnected, 0, nil, nil)
-		} else if err := clock.Wait(t.Context(), receiverStopProbeInterval); err != nil {
+		} else if err := clock.Wait(t.Context(), receiverStopProbeInterval, nil); err != nil {
 			t.Fatal(err)
 		}
 		if eligible, err := recovery.endpoints(candidates); err != nil || !slices.Equal(eligible, []string{"a", "b"}) {

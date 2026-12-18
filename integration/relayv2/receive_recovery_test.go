@@ -34,7 +34,7 @@ const recoveryIntegrationTimeout = 30 * time.Second
 type recoveryClock struct{ elapsed atomic.Int64 }
 
 func (c *recoveryClock) Now() time.Time { return time.Unix(1, c.elapsed.Load()) }
-func (c *recoveryClock) Wait(ctx context.Context, d time.Duration) error {
+func (c *recoveryClock) Wait(ctx context.Context, d time.Duration, _ <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

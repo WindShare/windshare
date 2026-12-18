@@ -50,7 +50,7 @@ const (
 // A joined share keeps endpoint decisions and retry pressure across protocol
 // generations. Neither a new session nor a lane attachment resets this owner.
 type ReceiverRecoveryOptions struct {
-	Clock          ReceiverClock
+	Clock          Clock
 	TimeoutContext func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	InitialWait    time.Duration
 	FastWindow     time.Duration
@@ -98,7 +98,7 @@ func NewReceiverRecovery(options ReceiverRecoveryOptions) (*ReceiverRecovery, er
 		return nil, errors.New("receiver recovery durations must not be negative")
 	}
 	if options.Clock == nil {
-		options.Clock = receiverClock{}
+		options.Clock = SystemClock{}
 	}
 	if options.TimeoutContext == nil {
 		options.TimeoutContext = context.WithTimeout
@@ -183,6 +183,10 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 	started := recovery.options.Clock.Now()
 	waitCtx, cancel := recovery.joinWaitContext(ctx, spec.window)
 	defer cancel()
+	candidates, err := config.candidates()
+	if err != nil {
+		return nil, err
+	}
 	var last error
 	for attempt := uint32(0); ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -191,7 +195,7 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 		if waitCtx.Err() != nil || (spec.window > 0 && !recovery.options.Clock.Now().Before(started.Add(spec.window))) {
 			return nil, errors.Join(spec.expiry, last)
 		}
-		set, err := recovery.joinOnce(ctx, waitCtx, &config, spec.mode == initialJoin)
+		set, err := recovery.joinOnce(ctx, waitCtx, config, &candidates, spec.mode == initialJoin)
 		if err == nil {
 			return set, nil
 		}
@@ -199,7 +203,11 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 		if terminalErr := terminalAttemptError(ctx, waitCtx, spec.expiry, err); terminalErr != nil {
 			return nil, terminalErr
 		}
-		if err := recovery.waitForRetryWave(ctx, waitCtx, started, attempt, config.Receiver.Capability.Relays, spec, last); err != nil {
+		if err := recovery.waitForRetryWave(ctx, waitCtx, started, attempt, candidates, spec, last); err != nil {
+			return nil, err
+		}
+		candidates, err = candidates.nextWave(config)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -256,19 +264,38 @@ func (recovery *ReceiverRecovery) waitForRetryWave(
 	ctx, waitCtx context.Context,
 	started time.Time,
 	attempt uint32,
-	endpoints []string,
+	candidates receiverCandidates,
 	spec receiverOpenSpec,
 	last error,
 ) error {
-	eligible, err := recovery.endpoints(endpoints)
-	if err != nil {
+	eligible, err := recovery.endpoints(candidates.endpoints)
+	if err != nil && (candidates.pending == nil || errors.Is(err, ErrReceiverShareChanged)) {
 		return err
 	}
-	delay := recovery.scheduleWave(eligible, recovery.retryPace(started, attempt))
+	if err != nil && !candidates.canRefresh() {
+		return last
+	}
+
+	pace := recovery.retryPace(started, attempt)
+	delay := recovery.scheduleWave(eligible, pace)
+	var wake <-chan struct{}
+	if candidates.canRefresh() {
+		wake = candidates.pending.Changed
+		remaining := candidates.retryAt.Sub(recovery.options.Clock.Now())
+		if candidates.retryAt.IsZero() {
+			// A resolver without a cooldown still shares the wave's retry budget.
+			remaining = pace.delay
+		}
+		if len(eligible) == 0 {
+			delay = remaining
+		} else {
+			delay = min(delay, remaining)
+		}
+	}
 	if spec.window > 0 {
 		delay = min(delay, max(0, started.Add(spec.window).Sub(recovery.options.Clock.Now())))
 	}
-	if err = recovery.options.Clock.Wait(waitCtx, delay); err != nil {
+	if err = recovery.options.Clock.Wait(waitCtx, max(0, delay), wake); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -288,13 +315,13 @@ func (recovery *ReceiverRecovery) joinWaitContext(ctx context.Context, window ti
 	return context.WithCancel(ctx)
 }
 
-func (recovery *ReceiverRecovery) joinOnce(ctx, waitCtx context.Context, config *ReceiverConfig, initial bool) (*Receiver, error) {
+func (recovery *ReceiverRecovery) joinOnce(ctx, waitCtx context.Context, config ReceiverConfig, candidates *receiverCandidates, initial bool) (*Receiver, error) {
 	// A successful session borrows the caller lifetime, never the waiting
 	// deadline. Failed candidates are joined before another one is created.
-	set, err := NewReceiver(ctx, *config)
+	set, err := newReceiver(ctx, config, *candidates)
 	if err != nil {
-		if initial && config.ResolveEndpoints == nil && !config.incompleteCandidates &&
-			recovery.allRelaysFailedDescriptorAuth(config.Receiver.Capability.Relays) {
+		if initial && candidates.pending == nil &&
+			recovery.allRelaysFailedDescriptorAuth(candidates.endpoints) {
 			return nil, errors.Join(ErrReceiverDescriptorAuthentication, err)
 		}
 		return nil, err
@@ -307,10 +334,7 @@ func (recovery *ReceiverRecovery) joinOnce(ctx, waitCtx context.Context, config 
 		if initial && set.allRelaysFailedDescriptorAuth() {
 			return nil, errors.Join(ErrReceiverDescriptorAuthentication, err)
 		}
-		// Keep the first bounded expansion across recovery waves. Its omissions
-		// still matter when deciding whether every route rejected the share.
-		config.Receiver.Capability.Relays, config.incompleteCandidates = set.candidateSnapshot()
-		config.ResolveEndpoints = nil
+		*candidates = set.candidateSnapshot()
 		return nil, err
 	}
 	return set, nil
@@ -435,6 +459,9 @@ func (recovery *ReceiverRecovery) failureBackoff(err error) endpointBackoff {
 func (recovery *ReceiverRecovery) begin(endpoint string) (uint32, error) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
+	if recovery.terminal != nil {
+		return 0, recovery.terminal
+	}
 	route := recovery.routeLocked(endpoint)
 	if rejection := route.rejection(recovery.options.Clock.Now()); rejection != nil {
 		return route.attempts, rejection

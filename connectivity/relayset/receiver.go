@@ -81,33 +81,14 @@ func receiverEndpointRetryable(err error) bool {
 	}
 }
 
-type ReceiverClock interface {
-	Now() time.Time
-	Wait(context.Context, time.Duration) error
-}
-type receiverClock struct{}
-
-func (receiverClock) Now() time.Time { return time.Now() }
-func (receiverClock) Wait(ctx context.Context, delay time.Duration) error {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
 type ReceiverConfig struct {
-	recovery             *ReceiverRecovery
-	incompleteCandidates bool
-	Clock                ReceiverClock
-	Receiver             liveshare.ReceiverConfig
-	Dial                 func(context.Context, relayv2.ReceiverConfig) (ReceiverConnection, error)
-	DialOptions          relayv2.DialOptions
-	Connected            func(ReceiverConnection)
-	ResolveEndpoints     func(context.Context) ([]string, error)
+	recovery    *ReceiverRecovery
+	Clock       Clock
+	Receiver    liveshare.ReceiverConfig
+	Dial        func(context.Context, relayv2.ReceiverConfig) (ReceiverConnection, error)
+	DialOptions relayv2.DialOptions
+	Connected   func(ReceiverConnection)
+	Discovery   CandidateDiscovery
 }
 
 // Receiver owns relay connections for one cryptographic session. Competing
@@ -131,8 +112,7 @@ type Receiver struct {
 	workers          sync.WaitGroup
 	closeOnce        sync.Once
 	stopRuntimeWatch func() bool
-	candidates       []string
-	incomplete       bool
+	candidates       receiverCandidates
 }
 
 func validateReceiverEndpoints(endpoints []string) error {
@@ -156,6 +136,17 @@ func NewReceiver(ctx context.Context, config ReceiverConfig) (*Receiver, error) 
 	if err := validateReceiverCandidates(config); err != nil {
 		return nil, err
 	}
+	if config.Clock == nil {
+		config.Clock = SystemClock{}
+	}
+	candidates, err := config.candidates()
+	if err != nil {
+		return nil, err
+	}
+	return newReceiver(ctx, config, candidates)
+}
+
+func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiverCandidates) (*Receiver, error) {
 	if !config.Receiver.RootPreloadPolicy.Valid() {
 		return nil, session.ErrRuntimeConfig
 	}
@@ -167,18 +158,18 @@ func NewReceiver(ctx context.Context, config ReceiverConfig) (*Receiver, error) 
 	if err != nil {
 		return nil, err
 	}
-	if config.Clock == nil {
-		config.Clock = receiverClock{}
-	}
 	if config.Dial == nil {
 		config.Dial = DialReceiver
 	}
 	if config.recovery == nil {
 		config.recovery, _ = NewReceiverRecovery(ReceiverRecoveryOptions{Clock: config.Clock})
 	}
-	candidates := config.Receiver.Capability.Relays
-	eligible, waveID, err := config.recovery.startWave(config)
-	if err != nil && config.ResolveEndpoints == nil {
+	expand := candidates.canRefresh() && candidates.retryAt.IsZero()
+	eligible, waveID, err := config.recovery.startWave(candidates)
+	if err != nil && (!expand || errors.Is(err, ErrReceiverShareChanged)) {
+		if candidates.pending != nil {
+			err = errors.Join(candidates.pending.Cause, err)
+		}
 		return nil, err
 	}
 	lifetime, cancel := context.WithCancel(ctx)
@@ -194,12 +185,11 @@ func NewReceiver(ctx context.Context, config ReceiverConfig) (*Receiver, error) 
 		waveID:        waveID,
 		ready:         make(chan struct{}),
 	}
-	receiver.candidates = append([]string(nil), candidates...)
-	receiver.incomplete = config.ResolveEndpoints != nil || config.incompleteCandidates
-	if config.ResolveEndpoints != nil {
+	receiver.candidates = candidates
+	if expand {
 		receiver.remaining++
 		receiver.workers.Add(1)
-		go receiver.expandCandidates()
+		go receiver.expandCandidates(candidates)
 	}
 	for _, url := range eligible {
 		receiver.workers.Add(1)
@@ -223,13 +213,13 @@ func (receiver *Receiver) WaitReady(ctx context.Context) (*receiversession.Runti
 // resolved candidate set. Missing directory results and temporary failures
 // leave open the possibility of joining the same share again.
 func (receiver *Receiver) AllRelaysStopped() bool {
-	candidates, incomplete := receiver.candidateSnapshot()
-	return !incomplete && receiver.config.recovery.allRelaysStopped(candidates, receiver.waveID)
+	candidates := receiver.candidateSnapshot()
+	return candidates.pending == nil && receiver.config.recovery.allRelaysStopped(candidates.endpoints, receiver.waveID)
 }
 
 func (receiver *Receiver) allRelaysFailedDescriptorAuth() bool {
-	candidates, incomplete := receiver.candidateSnapshot()
-	return !incomplete && receiver.config.recovery.allRelaysFailedDescriptorAuth(candidates)
+	candidates := receiver.candidateSnapshot()
+	return candidates.pending == nil && receiver.config.recovery.allRelaysFailedDescriptorAuth(candidates.endpoints)
 }
 
 func (receiver *Receiver) Close() {
@@ -318,7 +308,7 @@ func (receiver *Receiver) run(url string) {
 		}
 		delay := recovery.scheduleEndpointRetry(url, recovery.retryPace(started, failures), runtime)
 		failures++
-		if err := receiver.config.Clock.Wait(receiver.ctx, delay); err != nil {
+		if err := receiver.config.Clock.Wait(receiver.ctx, delay, nil); err != nil {
 			return
 		}
 	}
@@ -610,8 +600,8 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 	if url != "" && receiverEndpointRetryable(err) {
 		failure.retryEndpoints = append(failure.retryEndpoints, url)
 	}
-	if receiver.remaining == 0 && !receiver.incomplete && len(failure.retryEndpoints) == 0 && receiver.ctx.Err() == nil {
-		for _, endpoint := range recovery.recheckStopsLocked(receiver.candidates, receiver.waveID) {
+	if receiver.remaining == 0 && receiver.candidates.pending == nil && len(failure.retryEndpoints) == 0 && receiver.ctx.Err() == nil {
+		for _, endpoint := range recovery.recheckStopsLocked(receiver.candidates.endpoints, receiver.waveID) {
 			receiver.remaining++
 			receiver.workers.Add(1)
 			go receiver.run(endpoint)

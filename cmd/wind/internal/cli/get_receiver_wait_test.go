@@ -32,7 +32,7 @@ import (
 type getRecoveryClock struct{ elapsed atomic.Int64 }
 
 func (clock *getRecoveryClock) Now() time.Time { return time.Unix(1, clock.elapsed.Load()) }
-func (clock *getRecoveryClock) Wait(ctx context.Context, delay time.Duration) error {
+func (clock *getRecoveryClock) Wait(ctx context.Context, delay time.Duration, _ <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

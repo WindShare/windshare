@@ -75,17 +75,17 @@ type SleepInhibitor interface {
 }
 
 type Dependencies struct {
-	Capacity         *liveshare.ReceiveCapacity
-	Connectivity     *nativeconnectivity.Capacity
-	ICEPool          func() icepolicy.ICEEndpointPool
-	SleepInhibitor   SleepInhibitor
-	Control          task.Control
-	Clock            Clock
-	Tracker          *Tracker
-	ReceiverDial     func(context.Context, relayv2.ReceiverConfig) (relayset.ReceiverConnection, error)
-	Recovery         relayset.ReceiverRecoveryOptions
-	PeerFactory      func() (PeerStarter, error)
-	ResolveEndpoints func(context.Context) ([]string, error)
+	Capacity       *liveshare.ReceiveCapacity
+	Connectivity   *nativeconnectivity.Capacity
+	ICEPool        func() icepolicy.ICEEndpointPool
+	SleepInhibitor SleepInhibitor
+	Control        task.Control
+	Clock          Clock
+	Tracker        *Tracker
+	ReceiverDial   func(context.Context, relayv2.ReceiverConfig) (relayset.ReceiverConnection, error)
+	Recovery       relayset.ReceiverRecoveryOptions
+	PeerFactory    func() (PeerStarter, error)
+	Discovery      relayset.CandidateDiscovery
 }
 
 func (d Dependencies) normalized() Dependencies {
@@ -164,7 +164,7 @@ type runner struct {
 	receiverRecoveryOptions relayset.ReceiverRecoveryOptions
 	receiverPeerFactory     func() (receiverPeerStarter, error)
 	receiverDial            func(context.Context, relayv2.ReceiverConfig) (relayset.ReceiverConnection, error)
-	resolveEndpoints        func(context.Context) ([]string, error)
+	discovery               relayset.CandidateDiscovery
 	getOutputFactory        getOutputAuthorityFactory
 	control                 task.Control
 	clock                   Clock

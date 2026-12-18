@@ -25,14 +25,14 @@ func (route *endpointRecovery) rejection(now time.Time) error {
 	return nil
 }
 
-func (recovery *ReceiverRecovery) startWave(config ReceiverConfig) ([]string, uint64, error) {
+func (recovery *ReceiverRecovery) startWave(snapshot receiverCandidates) ([]string, uint64, error) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
 	recovery.nextWaveID++
 	waveID := recovery.nextWaveID
-	candidates := config.Receiver.Capability.Relays
+	candidates := snapshot.endpoints
 	eligible, err := recovery.endpointsLocked(candidates)
-	if err != nil && config.ResolveEndpoints == nil && !config.incompleteCandidates {
+	if err != nil && snapshot.pending == nil {
 		if skipped := recovery.recheckStopsLocked(candidates, waveID); len(skipped) != 0 {
 			return skipped, waveID, nil
 		}

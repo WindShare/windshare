@@ -108,8 +108,8 @@ func (a *runner) connectGetReceiverWithProgress(
 		owner:       owner,
 		observation: observation,
 		config: relayset.ReceiverConfig{
-			ResolveEndpoints: a.resolveEndpoints,
-			Dial:             a.receiverDial,
+			Discovery: a.discovery,
+			Dial:      a.receiverDial,
 			Receiver: liveshare.ReceiverConfig{
 				Capacity:                          a.receiveCapacity,
 				Capability:                        request.link,

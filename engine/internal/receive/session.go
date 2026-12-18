@@ -203,7 +203,7 @@ func (s *Session) initRuntime(control task.Control) (*runner, getObservation, *r
 		clock:                   s.deps.Clock,
 		receiveCapacity:         s.deps.Capacity,
 		connectivityCapacity:    s.deps.Connectivity,
-		resolveEndpoints:        s.deps.ResolveEndpoints,
+		discovery:               s.deps.Discovery,
 	}
 	s.runner = a
 	// A Session multiplexes browsing, previews, and multiple attached downloads,

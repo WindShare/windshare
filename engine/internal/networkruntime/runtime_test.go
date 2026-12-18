@@ -135,8 +135,8 @@ func TestAliasResolutionReturnsKnownPathsBeforeRefresh(t *testing.T) {
 	if err != nil || len(known) != 2 || expand == nil {
 		t.Fatal(known, err)
 	}
-	if _, err := expand(context.Background()); !errors.Is(err, ErrUnavailable) {
-		t.Fatal(err)
+	if _, pending := expand(); pending == nil || !errors.Is(pending.Cause, ErrUnavailable) || pending.Refresh != nil {
+		t.Fatalf("unconfigured mirrors must not poll: %+v", pending)
 	}
 	known, expand, err = r.Resolve(link.Link{Relays: []string{"https://jp1.example"}, NodeAliases: []string{"jp1"}})
 	if err != nil || len(known) != 1 || expand != nil {
@@ -172,8 +172,8 @@ func TestLibraryRuntimeHasNoImplicitInfrastructure(t *testing.T) {
 	if err != nil || len(known) != 1 || expand == nil {
 		t.Fatal(known, err)
 	}
-	if _, err := expand(t.Context()); !errors.Is(err, ErrUnavailable) {
-		t.Fatal(err)
+	if _, pending := expand(); pending == nil || !errors.Is(pending.Cause, ErrUnavailable) || pending.Refresh != nil {
+		t.Fatalf("unprovisioned discovery = %+v", pending)
 	}
 }
 
@@ -423,8 +423,16 @@ func TestNetworkChangeResetsDirectoryBackoffForExplicitAliasResolve(t *testing.T
 		t.Fatalf("Resolve = (expand=%t, err=%v)", expand != nil, err)
 	}
 	var unavailable *networkdirectory.UnavailableError
-	if _, err := expand(t.Context()); !errors.As(err, &unavailable) || unavailable.RetryAt.IsZero() {
+	_, pending := expand()
+	if pending == nil || pending.Refresh == nil {
+		t.Fatalf("expected refreshable alias, got %+v", pending)
+	}
+	if err := pending.Refresh(t.Context()); !errors.As(err, &unavailable) || unavailable.RetryAt.IsZero() {
 		t.Fatalf("expected offline cooldown error, got %v", err)
+	}
+	_, pending = expand()
+	if pending == nil || pending.RetryAfter <= 0 {
+		t.Fatalf("missing cooldown for existing lookup: %+v", pending)
 	}
 
 	// Initial baseline observation must not reset directory backoff.
@@ -449,15 +457,20 @@ func TestNetworkChangeResetsDirectoryBackoffForExplicitAliasResolve(t *testing.T
 		t.Fatal("network change did not clear directory backoff")
 	}
 
-	known, expand, err := r.Resolve(link.Link{NodeAliases: []string{"jp1"}})
-	if err != nil {
-		t.Fatalf("Resolve after network change failed: %v", err)
+	select {
+	case <-pending.Changed:
+	default:
+		t.Fatal("network change did not wake pending discovery")
 	}
-	if len(known) == 0 && expand != nil {
-		known, err = expand(t.Context())
-		if err != nil {
+	known, pending := expand()
+	if pending != nil {
+		if err := pending.Refresh(t.Context()); err != nil {
 			t.Fatalf("alias expand after network change failed: %v", err)
 		}
+		known, pending = expand()
+	}
+	if pending != nil {
+		t.Fatalf("alias still pending after recovery: %+v", pending)
 	}
 	if !slices.Equal(known, []string{"https://jp1.example"}) {
 		t.Fatalf("resolved endpoints = %v, want [https://jp1.example]", known)

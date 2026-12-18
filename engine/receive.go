@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
@@ -168,14 +169,14 @@ type ReceiveTask struct {
 func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) (*ReceiveTask, error) {
 	// Admission transfers value ownership before asynchronous work can outlive its caller.
 	capability := cloneLink(request.Capability)
-	var expand func(context.Context) ([]string, error)
+	var discovery relayset.CandidateDiscovery
 	if request.Session == nil {
-		known, resolveExpand, resolveErr := engine.network.Resolve(capability)
+		known, discover, resolveErr := engine.network.Resolve(capability)
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
 		capability.Relays = known
-		expand = resolveExpand
+		discovery = discover
 	}
 	var selection *transfer.SelectionRules
 	if request.Selection != nil {
@@ -210,12 +211,12 @@ func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) 
 	dependencies := receive.Dependencies{
 		Clock: injected.Clock, ReceiverDial: receiveDial(injected.ReceiverDial),
 		Recovery: injected.Recovery.native(), PeerFactory: injected.PeerFactory,
-		Connectivity:     engine.connectivity,
-		Capacity:         engine.receiveCapacity,
-		ResolveEndpoints: expand,
-		ICEPool:          engine.network.ICEPool,
-		SleepInhibitor:   engine.config.SleepInhibitor,
-		Tracker:          tracker,
+		Connectivity:   engine.connectivity,
+		Capacity:       engine.receiveCapacity,
+		Discovery:      discovery,
+		ICEPool:        engine.network.ICEPool,
+		SleepInhibitor: engine.config.SleepInhibitor,
+		Tracker:        tracker,
 	}
 	current, err := startWorkflow(engine, ctx, "receive", internalRequest.Diagnostics, func(ctx context.Context, control task.Control) task.Completion[receive.Result] {
 		dependencies.Control = control

@@ -22,7 +22,12 @@ type receiverFakeClock struct {
 }
 
 func (c *receiverFakeClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
-func (c *receiverFakeClock) Wait(ctx context.Context, d time.Duration) error {
+func (c *receiverFakeClock) Wait(ctx context.Context, d time.Duration, wake <-chan struct{}) error {
+	select {
+	case <-wake:
+		return nil
+	default:
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

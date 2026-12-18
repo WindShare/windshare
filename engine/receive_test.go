@@ -244,7 +244,7 @@ func (c *fakeRecoveryClock) Now() time.Time {
 	return c.now
 }
 
-func (c *fakeRecoveryClock) Wait(ctx context.Context, delay time.Duration) error {
+func (c *fakeRecoveryClock) Wait(ctx context.Context, delay time.Duration, _ <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

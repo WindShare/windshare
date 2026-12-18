@@ -237,7 +237,7 @@ func TestReceiverParksFailedRelayUntilDemandWithoutReplacingHealthyGeneration(t 
 	if secondaryDials.Load() != 1 {
 		t.Fatalf("idle receiver retried unavailable relay: attempts=%d", secondaryDials.Load())
 	}
-	if err := clock.Wait(ctx, outage); err != nil {
+	if err := clock.Wait(ctx, outage, nil); err != nil {
 		t.Fatal(err)
 	}
 	stopDemand := holdRelaysetNetworkDemand(t, ctx, runtime)
