@@ -1,5 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 
+// The byte limit alone cannot bound stack use while normalizing unverified IPNs.
+export const MAX_NOWPAYMENTS_JSON_DEPTH = 16
 const HEX_SHA512_PATTERN = /^[0-9a-f]{128}$/i
 const INTEGER_TIMESTAMP_PATTERN = /^\d+$/
 
@@ -270,43 +272,54 @@ export function isSupportedKofiType(type: string): boolean {
   return type === 'Donation' || type === 'Tip' || type === 'Subscription'
 }
 
-export function sortJsonKeysRecursively(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(sortJsonKeysRecursively)
+class NowPaymentsPayloadTooDeep extends Error {}
+
+export function sortNowPaymentsPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  function sortObject(record: Record<string, unknown>, depth: number): Record<string, unknown> {
+    // NOWPayments uses default JS UTF-16 code-unit sort. Object.fromEntries keeps
+    // "__proto__" as a signed data property without invoking the prototype setter.
+    return Object.fromEntries(
+      Object.keys(record).sort().map(key => [key, sortValue(record[key], depth + 1)]),
+    )
   }
-  if (!isPlainRecord(value)) {
-    return value
+
+  function sortValue(value: unknown, depth: number): unknown {
+    if (!isPlainRecord(value) && !Array.isArray(value)) return value
+    if (depth > MAX_NOWPAYMENTS_JSON_DEPTH) throw new NowPaymentsPayloadTooDeep()
+    if (Array.isArray(value)) return value.map(child => sortValue(child, depth + 1))
+    return sortObject(value, depth)
   }
-  // NOWPayments uses default JS UTF-16 code-unit sort (`Object.keys(obj).sort()`).
-  const codeUnitKeys = Object.keys(value).sort((left, right) => {
-    if (left < right) return -1
-    if (left > right) return 1
-    return 0
-  })
-  // Object.fromEntries defines own data properties so "__proto__" keys do not
-  // invoke Object.prototype.__proto__'s setter or get dropped from JSON.stringify.
-  return Object.fromEntries(
-    codeUnitKeys.map((key): [string, unknown] => [key, sortJsonKeysRecursively(value[key])]),
-  )
+
+  return sortObject(payload, 1)
 }
 
 export function computeNowPaymentsSignature(
   payloadObject: Record<string, unknown>,
   ipnSecret: string,
 ): string {
-  const canonical = JSON.stringify(sortJsonKeysRecursively(payloadObject))
+  const canonical = JSON.stringify(sortNowPaymentsPayload(payloadObject))
   return hmacSha512Hex(ipnSecret, canonical)
 }
 
-export function verifyNowPaymentsSignature(
+export function verifyNowPaymentsIpn(
   payloadObject: Record<string, unknown>,
   signatureHeader: string,
   ipnSecret: string,
-): boolean {
+): { readonly ok: true; readonly ipn: NowPaymentsIpnPayload }
+  | { readonly ok: false; readonly reason: 'invalid_signature' | 'payload_too_deep' | 'invalid_payload' } {
   const trimmed = signatureHeader.trim()
-  if (!HEX_SHA512_PATTERN.test(trimmed)) return false
-  const expected = computeNowPaymentsSignature(payloadObject, ipnSecret)
-  return constantTimeEqual(expected, trimmed.toLowerCase())
+  if (!HEX_SHA512_PATTERN.test(trimmed)) return { ok: false, reason: 'invalid_signature' }
+
+  let expected: string
+  try {
+    expected = computeNowPaymentsSignature(payloadObject, ipnSecret)
+  } catch (error) {
+    if (error instanceof NowPaymentsPayloadTooDeep) return { ok: false, reason: 'payload_too_deep' }
+    throw error
+  }
+  if (!constantTimeEqual(expected, trimmed.toLowerCase())) return { ok: false, reason: 'invalid_signature' }
+
+  return parseNowPaymentsIpnPayload(payloadObject)
 }
 
 function readPaymentId(value: unknown): string | null {
@@ -316,7 +329,7 @@ function readPaymentId(value: unknown): string | null {
   return readNonEmptyString(value)
 }
 
-export function parseNowPaymentsIpnPayload(
+function parseNowPaymentsIpnPayload(
   rawObject: Record<string, unknown>,
 ): { readonly ok: true; readonly ipn: NowPaymentsIpnPayload } | { readonly ok: false; readonly reason: 'invalid_payload' } {
   const paymentId = readPaymentId(rawObject.payment_id)
