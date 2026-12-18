@@ -345,14 +345,11 @@ func (lanes *runtimeLanes) runPump(ctx context.Context, lane *RuntimeLane, recei
 }
 
 func (lanes *runtimeLanes) acceptFrame(lane *RuntimeLane, frame framechannel.Frame) error {
-	opened, err := lane.opener.Open(frame)
+	opened, err := lane.opener.OpenMessage(frame)
 	if err != nil {
-		return lanes.rejectInboundLocally(fmt.Errorf("%w: %w", protocolsession.ErrEnvelopeRejected, err))
+		return lanes.rejectInboundLocally(err)
 	}
-	message, err := protocolsession.DecodeMessage(opened.Plaintext)
-	if err != nil {
-		return lanes.rejectInboundLocally(fmt.Errorf("%w: %w", protocolsession.ErrInboundRejected, err))
-	}
+	message := opened.Message
 	validation, err := lane.validator.ValidateInbound(message)
 	if err != nil {
 		return lanes.rejectInboundLocally(fmt.Errorf("%w: %w", protocolsession.ErrInboundSemantic, err))

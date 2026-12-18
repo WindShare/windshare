@@ -17,16 +17,20 @@ type passThroughSealer struct {
 	seq atomic.Uint64
 }
 
-func (s *passThroughSealer) Seal(plaintext []byte) (protocolsession.SealedEnvelope, error) {
+func (s *passThroughSealer) SealMessage(message protocolsession.Message) (protocolsession.SealedEnvelope, error) {
+	plaintext, err := protocolsession.EncodeMessage(message)
+	if err != nil {
+		return protocolsession.SealedEnvelope{}, err
+	}
 	n := s.seq.Add(1)
-	return protocolsession.SealedEnvelope{Sequence: n, Frame: append([]byte(nil), plaintext...)}, nil
+	return protocolsession.SealedEnvelope{Sequence: n, Frame: plaintext}, nil
 }
 
 type failingSealer struct {
 	err error
 }
 
-func (s failingSealer) Seal([]byte) (protocolsession.SealedEnvelope, error) {
+func (s failingSealer) SealMessage(protocolsession.Message) (protocolsession.SealedEnvelope, error) {
 	return protocolsession.SealedEnvelope{}, s.err
 }
 

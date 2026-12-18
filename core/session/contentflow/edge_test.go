@@ -32,11 +32,11 @@ func TestAssemblerAdmissionInactivityAndRecordCapEdges(t *testing.T) {
 	assembler, _ := NewAssembler(session, hierarchy, func() time.Time { return now })
 	operation := protocolsession.OperationID(102)
 	fragments, _ := FragmentRecord(operation, bytes.Repeat([]byte{1}, MaxFragmentPayloadBytes+1))
-	if _, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, fragments[0])); err != nil || assembler.ActiveRecords() != 1 {
+	if _, err := assembler.AcceptAuthenticated(fragments[0]); err != nil || assembler.ActiveRecords() != 1 {
 		t.Fatalf("active records=%d err=%v", assembler.ActiveRecords(), err)
 	}
 	now = now.Add(FragmentInactivityTimeout)
-	if _, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, fragments[1])); !errors.Is(err, ErrFragmentInactivity) || assembler.ActiveRecords() != 0 {
+	if _, err := assembler.AcceptAuthenticated(fragments[1]); !errors.Is(err, ErrFragmentInactivity) || assembler.ActiveRecords() != 0 {
 		t.Fatalf("implicit timeout active=%d err=%v", assembler.ActiveRecords(), err)
 	}
 	assembler.Close()
@@ -49,13 +49,13 @@ func TestAssemblerAdmissionInactivityAndRecordCapEdges(t *testing.T) {
 	batchOp := protocolsession.OperationID(110)
 	for index := range content.MaxRequestedBlockIndices {
 		recordFragments, _ := FragmentRecord(batchOp, fmt.Appendf(nil, "record-%d", index))
-		result, err := capped.AcceptAuthenticated(flowMessagePlaintext(t, recordFragments[0]))
+		result, err := capped.AcceptAuthenticated(recordFragments[0])
 		if err != nil || result.Status != RecordComplete {
 			t.Fatalf("record %d status=%v err=%v", index, result.Status, err)
 		}
 	}
 	overflow, _ := FragmentRecord(batchOp, []byte("record-overflow"))
-	if _, err := capped.AcceptAuthenticated(flowMessagePlaintext(t, overflow[0])); !errors.Is(err, ErrFragmentConflict) {
+	if _, err := capped.AcceptAuthenticated(overflow[0]); !errors.Is(err, ErrFragmentConflict) {
 		t.Fatalf("per-operation record cap error=%v", err)
 	}
 	if len(capped.completedRecords) != 0 {

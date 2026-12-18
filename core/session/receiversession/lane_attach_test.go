@@ -338,7 +338,7 @@ func TestSenderMigratesSameBlockOperationAfterSendDetachRace(t *testing.T) {
 		switch message.Kind() {
 		case protocolsession.MessageBlockFragment:
 			fragments++
-			assembly, assemblyErr := receiver.assembler.AcceptAuthenticated(message.Body())
+			assembly, assemblyErr := receiver.assembler.AcceptAuthenticated(message)
 			if assemblyErr != nil {
 				receiver.rpc.End(call)
 				t.Fatal(assemblyErr)

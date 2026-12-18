@@ -2,7 +2,6 @@ package contentflow
 
 import (
 	"errors"
-	"slices"
 	"sync"
 	"time"
 
@@ -83,31 +82,30 @@ func NewAssembler(sessionID protocolsession.ProtocolSessionID, hierarchy Reassem
 	}, nil
 }
 
-func (a *Assembler) AcceptAuthenticated(plaintext []byte) (AssemblyResult, error) {
-	return a.acceptAuthenticated(plaintext, nil)
+// AcceptAuthenticated requires a message from the authenticated lane. Its
+// routing prefix alone cannot authorize a reassembly allocation.
+func (a *Assembler) AcceptAuthenticated(message protocolsession.Message) (AssemblyResult, error) {
+	return a.acceptAuthenticated(message, nil)
 }
 
-func (a *Assembler) acceptAuthenticated(plaintext []byte, capacity *AssemblyCapacity) (AssemblyResult, error) {
-	fragment, err := DecodeAuthenticatedFragment(plaintext)
+func (a *Assembler) acceptAuthenticated(message protocolsession.Message, capacity *AssemblyCapacity) (AssemblyResult, error) {
+	var header [FragmentHeaderBytes]byte
+	if !message.IsData() || message.CopyBodyAt(header[:], 0) != len(header) {
+		return AssemblyResult{}, ErrFragmentMalformed
+	}
+	fragment, payloadLen, err := decodeAuthenticatedFragmentHeader(header[:], message.BodyLen())
 	if err != nil {
 		return AssemblyResult{}, err
 	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
 		return AssemblyResult{}, ErrAssemblerClosed
 	}
 	if capacity != nil {
-		if capacity.released {
-			return AssemblyResult{}, ErrAssemblerClosed
-		}
-		if uint64(fragment.TotalLength) > capacity.reservation.bytes {
-			return AssemblyResult{}, ErrReassemblyBudget
-		}
-		if capacity.operation.IsZero() {
-			capacity.operation, capacity.record = fragment.OperationID, fragment.RecordID
-		} else if capacity.operation != fragment.OperationID || capacity.record != fragment.RecordID {
-			return AssemblyResult{}, ErrFragmentConflict
+		if err := capacity.bindLocked(fragment); err != nil {
+			return AssemblyResult{}, err
 		}
 	}
 	now := a.now()
@@ -135,26 +133,26 @@ func (a *Assembler) acceptAuthenticated(plaintext []byte, capacity *AssemblyCapa
 		return AssemblyResult{}, err
 	}
 	offset := uint64(fragment.Index) * MaxFragmentPayloadBytes
-	end := offset + uint64(len(fragment.Payload))
+	end := offset + uint64(payloadLen)
 	if end > uint64(len(state.buffer)) {
 		a.retireOperationLocked(fragment.OperationID)
 		return AssemblyResult{}, ErrFragmentConflict
 	}
 	if state.received[fragment.Index] {
-		if !slices.Equal(state.buffer[offset:end], fragment.Payload) {
+		if !message.BodyEqualAt(FragmentHeaderBytes, state.buffer[offset:end]) {
 			a.retireOperationLocked(fragment.OperationID)
 			return AssemblyResult{}, ErrFragmentConflict
 		}
 		return AssemblyResult{Status: FragmentDuplicate, OperationID: fragment.OperationID, RecordID: fragment.RecordID}, nil
 	}
-	copy(state.buffer[offset:end], fragment.Payload)
+	message.CopyBodyAt(state.buffer[offset:end], FragmentHeaderBytes)
 	state.received[fragment.Index] = true
 	state.receivedCount++
 	// Only new authenticated bytes extend the operation lifetime. Retransmitted
 	// duplicates remain harmless, but cannot pin a reserved reassembly buffer.
 	state.progressDeadline = now.Add(FragmentInactivityTimeout)
 	if state.receivedCount != state.count {
-		return AssemblyResult{Status: FragmentAccepted, OperationID: fragment.OperationID, RecordID: fragment.RecordID, ReceivedBytes: uint64(len(fragment.Payload))}, nil
+		return AssemblyResult{Status: FragmentAccepted, OperationID: fragment.OperationID, RecordID: fragment.RecordID, ReceivedBytes: uint64(payloadLen)}, nil
 	}
 	if !recordDigestMatches(fragment.RecordID, state.buffer) {
 		a.retireOperationLocked(fragment.OperationID)
@@ -166,7 +164,7 @@ func (a *Assembler) acceptAuthenticated(plaintext []byte, capacity *AssemblyCapa
 	completed := completedRecord{count: state.count, total: state.total}
 	a.releaseRecordLocked(key)
 	a.markRecordCompletedLocked(fragment.OperationID, fragment.RecordID, completed)
-	return AssemblyResult{Status: RecordComplete, OperationID: fragment.OperationID, RecordID: fragment.RecordID, Object: object, ReceivedBytes: uint64(len(fragment.Payload))}, nil
+	return AssemblyResult{Status: RecordComplete, OperationID: fragment.OperationID, RecordID: fragment.RecordID, Object: object, ReceivedBytes: uint64(payloadLen)}, nil
 }
 
 func (a *Assembler) assemblyLocked(key assemblyKey, fragment Fragment, capacity *AssemblyCapacity, now time.Time) (*assemblyState, error) {
