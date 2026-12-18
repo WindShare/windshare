@@ -264,6 +264,25 @@ func (tr *receiveTransferRecord) markDeliveryReview(attention string, runtimeErr
 	}
 }
 
+// A different receiver can finish an idle operation. Its sealed totals replace
+// the previous attempt's checkpoint and failures, but the row and session stay bound.
+func (tr *receiveTransferRecord) applyInventoryDelivery(ret *retainedReceiveRecord) {
+	if path := ret.destinationPath(); path != "" {
+		tr.destination = path
+	}
+	tr.receiveProgress = ret.receiveProgress
+	tr.discoveredFiles = ret.publishedFiles
+	tr.discoveredBytes = ret.publishedBytes
+	tr.discoveryComplete = true
+	tr.countersExact = ret.delivery.CountersExact
+	tr.sourceOmittedEntries = ret.delivery.SourceOmittedEntries
+	tr.discardPrompt = nil
+	tr.hasSourceDrift = false
+	tr.itemFailures, tr.omittedItemFailures = nil, 0
+	tr.markDeliveryReview(retainedAttentionCode(ret.state, ret.attention), nil)
+	tr.setCleanupError(ret.cleanupErr, engine.ReceiveCleanupOutput)
+}
+
 func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransferRecord {
 	var selectionCopy *transfer.SelectionRules
 	var selectionRules transfer.SelectionRules
@@ -272,30 +291,25 @@ func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransfer
 		selectionCopy = &copied
 		selectionRules = copied
 	}
-	knownTotal := ret.knownTotalBytes
 	tr := &receiveTransferRecord{
-		id:                ret.viewID(),
-		shareInstance:     ret.shareInstance,
-		selection:         selectionCopy,
-		selectionRules:    selectionRules,
-		displayName:       ret.destinationName,
-		displayKind:       ret.displayKind(),
-		destinationRoot:   ret.root,
-		destination:       ret.destinationPath(),
-		receiveOpID:       ret.opID,
-		retention:         engine.ReceiveRetentionCheckpoints,
-		receiveProgress:   ret.receiveProgress,
-		discoveredBytes:   knownTotal,
-		discoveryComplete: ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
+		id:              ret.viewID(),
+		shareInstance:   ret.shareInstance,
+		selection:       selectionCopy,
+		selectionRules:  selectionRules,
+		displayName:     ret.destinationName,
+		displayKind:     ret.displayKind(),
+		destinationRoot: ret.root,
+		receiveOpID:     ret.opID,
 	}
-	if delivery := ret.delivery; delivery != nil {
+	if ret.delivery != nil {
 		tr.retainedOrigin = true
-		tr.discoveredFiles = ret.publishedFiles
-		tr.discoveryComplete = true
-		tr.countersExact = delivery.CountersExact
-		tr.sourceOmittedEntries = delivery.SourceOmittedEntries
-		tr.markDeliveryReview(retainedAttentionCode(ret.state, ret.attention), nil)
-		tr.setCleanupError(ret.cleanupErr, engine.ReceiveCleanupOutput)
+		tr.applyInventoryDelivery(ret)
+	} else {
+		tr.destination = ret.destinationPath()
+		tr.retention = engine.ReceiveRetentionCheckpoints
+		tr.receiveProgress = ret.receiveProgress
+		tr.discoveredBytes = ret.knownTotalBytes
+		tr.discoveryComplete = ret.entryKind == recovery.OperationKindFile && ret.knownTotalBytes > 0
 	}
 	return tr
 }

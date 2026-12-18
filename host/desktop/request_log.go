@@ -226,6 +226,21 @@ func (a *Application) logDiscardSettledWithError(
 	})
 }
 
+func (a *Application) logReceiveDeliveryReconciledLocked(tr *receiveTransferRecord, previous ReceiveTransferState) {
+	if a.deps.log == nil {
+		return
+	}
+	a.deps.log("host.receive_delivery_reconciled", map[string]any{
+		"operation_id":           tr.id,
+		"receive_operation_id":   encodeIdentity(tr.receiveOpID[:]),
+		"previous_state":         previous,
+		"state":                  tr.state,
+		"attention":              tr.attention,
+		"published_bytes":        tr.publishedBytes,
+		"source_omitted_entries": tr.sourceOmittedEntries,
+	})
+}
+
 func (a *Application) logReceiveInspectionClearedLocked(
 	tr *receiveTransferRecord,
 	retainedState recovery.OperationState,

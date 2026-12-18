@@ -3,8 +3,10 @@ package desktop
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
@@ -122,6 +124,78 @@ func TestIdleInventoryReplacesProgressOnlyWithMatchingEvidence(t *testing.T) {
 	check(0, 0, checkpointEmpty)
 	app.applyRetainedSnapshotLocked(root, recovery.Snapshot{})
 	check(0, 0, checkpointUnknown)
+}
+
+func TestPausedReceiveAdoptsExternalDeliveryOnRefresh(t *testing.T) {
+	root := t.TempDir()
+	id := receivecontract.OperationID{3}
+	share := catalog.ShareInstance{7}
+	rules, err := transfer.NewPathSelectionRules([]string{"archive"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		delivery recovery.FinalizedDelivery
+		want     ReceiveTransferState
+	}{
+		{"complete", recovery.FinalizedDelivery{CountersExact: true}, ReceiveTransferCompleted},
+		{"source omissions", recovery.FinalizedDelivery{SourceOmittedEntries: 2}, ReceiveTransferPartial},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &receiveTransferRecord{
+				id: "existing", sessionID: "live", shareInstance: share, selectionRules: rules,
+				receiveOpID: id, destinationRoot: root, state: ReceiveTransferPaused,
+				canRetry: true, retention: engine.ReceiveRetentionCheckpoints,
+				receiveProgress: receiveProgress{completedBytes: 20, restartReusableBytes: 20, checkpoint: checkpointPresent},
+				discoveredBytes: 50, countersExact: !tc.delivery.CountersExact,
+				discardPrompt: &DiscardPrompt{RequestID: "old"}, err: &Failure{Code: "interrupted"},
+				hasSourceDrift: true, itemFailures: []ReceiveItemFailureView{{}}, omittedItemFailures: 1,
+			}
+			app := &Application{receives: map[string]*receiveTransferRecord{tr.id: tr}, deps: dependencies{log: func(string, any) {}}}
+			op := recovery.Operation{
+				ID: id, State: recovery.OperationCleanupPending, Attention: recovery.AttentionUnclaimed,
+				Retained: &recovery.RetainedMetadata{
+					ShareInstance: share, EntryKind: recovery.OperationKindDirectory, PhysicalName: "archive (2)",
+					PublishedFiles: 2, PublishedBytes: 100, Delivery: &tc.delivery,
+				},
+			}
+			inventory, err := recovery.NewSnapshot([]recovery.Operation{op}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app.applyRetainedSnapshotLocked(root, inventory)
+			rows := app.projectReceivesLocked()
+			if len(rows) != 1 || rows[0].OperationID != "existing" || rows[0].SessionID != "live" || rows[0].Retained {
+				t.Fatalf("lost the original transfer: %+v", rows)
+			}
+			restarted := (&Application{}).projectRetainedViewLocked(retainedRecordFromOperation(root, op))
+			for _, v := range []ReceiveView{rows[0], restarted} {
+				if v.State != tc.want || v.Attention != string(recovery.AttentionUnclaimed) ||
+					v.Destination != filepath.Join(root, "archive (2)") || v.PublishedFiles != 2 || v.DiscoveredFiles != 2 ||
+					v.PublishedBytes != 100 || v.CompletedBytes != 100 || v.DiscoveredBytes != 100 ||
+					!v.DiscoveryComplete || v.CountersExact != tc.delivery.CountersExact ||
+					v.SourceOmittedEntries != tc.delivery.SourceOmittedEntries {
+					t.Fatalf("incorrect delivery: %+v", v)
+				}
+				if !v.CanDiscard || v.CanDismiss || v.CanResume || v.CanRedownload || v.DiscardPrompt != nil ||
+					v.CheckpointProgress != checkpointUnknown || v.RestartReusableBytes != 0 || v.UnverifiedBytes != 0 ||
+					v.Error != nil || v.HasSourceDrift || len(v.ItemFailures) != 0 || v.OmittedItemFailures != 0 {
+					t.Fatalf("stale attempt or cleanup actions: %+v", v)
+				}
+			}
+			// A later cleanup retry can change the remedy without reclaiming the selection.
+			inventory.Operations[0].Attention = recovery.AttentionCleanup
+			app.applyRetainedSnapshotLocked(root, inventory)
+			if v := projectReceiveView(tr); v.State != tc.want || v.Attention != receiveAttentionCleanupPending || !v.CanDiscard {
+				t.Fatalf("cleanup change lost or invalidated delivery: %+v", v)
+			}
+			handled, err := app.deduplicateReceiveDownloadLocked("new", tr.sessionID, nil, share, tr.capability, tr.connectivity, root, rules)
+			if handled || err != nil {
+				t.Fatalf("delivered selection still reserved: handled=%t, err=%v", handled, err)
+			}
+		})
+	}
 }
 
 func TestCheckpointEmptyRequiresCurrentIdleInventory(t *testing.T) {

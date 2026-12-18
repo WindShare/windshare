@@ -633,9 +633,7 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 		case receiveDiscardFailed:
 			tr.setCleanupError(engineFailure(receiveDiscardFailedCode, err), engine.ReceiveCleanupOutput)
 		case receiveDiscardRetired:
-			if err != nil {
-				a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
-			}
+			a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
 			a.removeRetainedByOpIDLocked(opID)
 			if tr.state == ReceiveTransferCompleted {
 				tr.markDelivered(nil)
@@ -710,21 +708,32 @@ func (a *Application) syncOwnedReceiveRecoveryLocked(root string) {
 		}
 	}
 	for _, tr := range a.receives {
-		if tr.running() || tr.discarding() || tr.hasFinalizedDelivery() || tr.receiveOpID.IsZero() ||
-			!sameDestinationRoot(root, tr.destinationRoot) {
+		if tr.running() || tr.discarding() || tr.receiveOpID.IsZero() || !sameDestinationRoot(root, tr.destinationRoot) {
 			continue
 		}
 		// Missing, busy or unreadable entries cannot certify an empty checkpoint.
 		tr.invalidateEmptyCheckpoint()
-		ret, ok := retainedByOp[tr.receiveOpID]
-		if !ok {
+		ret := retainedByOp[tr.receiveOpID]
+		switch {
+		case ret == nil:
 			continue
-		}
-		if ret.state == recovery.OperationCleanupPending || ret.state == recovery.OperationNeedsAttention {
+		case tr.hasFinalizedDelivery():
+			// Cleanup retries can change the remedy, never the sealed delivery
+			// or a local cleanup error. Retired history stays dismissible.
+			if tr.retention == engine.ReceiveRetentionCleanupReview && ret.delivery != nil {
+				tr.attention = retainedAttentionCode(ret.state, ret.attention)
+			}
+			continue
+		case ret.delivery != nil:
+			// Cleanup alone could also follow a discard of unfinished output.
+			previous := tr.state
+			tr.applyInventoryDelivery(ret)
+			a.logReceiveDeliveryReconciledLocked(tr, previous)
+			continue
+		case ret.state == recovery.OperationCleanupPending || ret.state == recovery.OperationNeedsAttention:
 			a.markReceiveAttentionLocked(tr, retainedAttentionCode(ret.state, ret.attention), ret.blockedItems)
 			continue
-		}
-		if ret.running {
+		case ret.running:
 			continue
 		}
 		// A retry in another process may have restored or invalidated a
