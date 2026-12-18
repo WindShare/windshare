@@ -92,6 +92,33 @@ func (m Message) OperationID() (OperationID, bool) {
 
 func (m Message) Body() []byte { return bytes.Clone(m.body) }
 
+// BodyLen returns the length of the authenticated message body without copying.
+func (m Message) BodyLen() int { return len(m.body) }
+
+// CopyBodyAt copies authenticated body bytes starting at offset into dst without
+// exposing the Message's internal backing slice.
+func (m Message) CopyBodyAt(dst []byte, offset int) int {
+	if offset < 0 || offset >= len(m.body) {
+		return 0
+	}
+	return copy(dst, m.body[offset:])
+}
+
+// BodyEqualAt reports whether the authenticated body bytes starting at offset
+// match target without exposing or copying the backing slice.
+func (m Message) BodyEqualAt(offset int, target []byte) bool {
+	if offset < 0 || offset > len(m.body) || len(target) > len(m.body)-offset {
+		return false
+	}
+	return bytes.Equal(m.body[offset:offset+len(target)], target)
+}
+
+// PlaintextLen returns the length of the validated wire plaintext without copying.
+func (m Message) PlaintextLen() int { return len(m.plaintext) }
+
+// Valid reports whether m holds a validated message ready to encode or seal.
+func (m Message) Valid() bool { return len(m.plaintext) != 0 && m.kind.Valid() }
+
 func (m Message) IsData() bool { return m.kind == MessageBlockFragment }
 
 // EncodeBody produces the deterministic CBOR representation expected by
@@ -164,7 +191,7 @@ func DecodeMessage(plaintext []byte) (Message, error) {
 		return Message{}, fmt.Errorf("%w: %d bytes", ErrMessageTooLarge, len(plaintext))
 	}
 	if len(plaintext) >= 2 && plaintext[0] == 1 && plaintext[1] == byte(MessageBlockFragment) {
-		return decodeFragmentMessage(plaintext)
+		return decodeFragmentMessage(plaintext, true)
 	}
 
 	var fields map[uint64]cbor.RawMessage
@@ -203,17 +230,66 @@ func EncodeMessage(message Message) ([]byte, error) {
 	return bytes.Clone(message.plaintext), nil
 }
 
-func decodeFragmentMessage(plaintext []byte) (Message, error) {
+// NewFragmentMessage validates a block-fragment routing header and copies
+// header and payload into a single owned Message buffer without an extra clone.
+func NewFragmentMessage[T ~[]byte | ~string](header []byte, payload T) (Message, error) {
+	if len(header) < fragmentRoutingHeaderBytes {
+		return Message{}, ErrFragmentHeader
+	}
+	if len(header) > MaxEnvelopePlaintextBytes || len(payload) > MaxEnvelopePlaintextBytes-len(header) {
+		return Message{}, fmt.Errorf("%w: %d bytes", ErrMessageTooLarge, len(header)+len(payload))
+	}
+	if header[0] != 1 || header[1] != byte(MessageBlockFragment) {
+		return Message{}, fmt.Errorf("%w: expected block fragment header", ErrInvalidMessage)
+	}
+	operationID, err := validateFragmentRoutingHeader(header)
+	if err != nil {
+		return Message{}, err
+	}
+	owned := make([]byte, len(header)+len(payload))
+	copy(owned, header)
+	copy(owned[len(header):], payload)
+	return Message{
+		kind:        MessageBlockFragment,
+		operationID: operationID,
+		hasID:       true,
+		body:        owned,
+		plaintext:   owned,
+	}, nil
+}
+
+func decodeMessageOwned(plaintext []byte) (Message, error) {
+	if len(plaintext) >= 2 && plaintext[0] == 1 && plaintext[1] == byte(MessageBlockFragment) {
+		if len(plaintext) > MaxEnvelopePlaintextBytes {
+			return Message{}, fmt.Errorf("%w: %d bytes", ErrMessageTooLarge, len(plaintext))
+		}
+		return decodeFragmentMessage(plaintext, false)
+	}
+	return DecodeMessage(plaintext)
+}
+
+func validateFragmentRoutingHeader(plaintext []byte) (OperationID, error) {
 	// Full fragment geometry and reassembly are deliberately outside this module;
 	// these fields are the minimum authenticated prefix required for safe routing.
 	if len(plaintext) < fragmentRoutingHeaderBytes || plaintext[2]&^byte(1) != 0 || plaintext[3] != 0 {
-		return Message{}, ErrFragmentHeader
+		return 0, ErrFragmentHeader
 	}
 	operationID, err := OperationIDFromBigEndian(plaintext[4:fragmentRoutingHeaderBytes])
 	if err != nil || operationID.IsZero() {
-		return Message{}, ErrInvalidOperationID
+		return 0, ErrInvalidOperationID
 	}
-	owned := bytes.Clone(plaintext)
+	return operationID, nil
+}
+
+func decodeFragmentMessage(plaintext []byte, clone bool) (Message, error) {
+	operationID, err := validateFragmentRoutingHeader(plaintext)
+	if err != nil {
+		return Message{}, err
+	}
+	owned := plaintext
+	if clone {
+		owned = bytes.Clone(plaintext)
+	}
 	return Message{
 		kind:        MessageBlockFragment,
 		operationID: operationID,

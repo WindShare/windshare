@@ -475,3 +475,125 @@ func TestRevisionFailureAndLeaseResultFrozenBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestAssemblerAcceptAuthenticatedMessageParityAndConflicts(t *testing.T) {
+	operation := protocolsession.OperationID(8)
+	object := make([]byte, MaxFragmentPayloadBytes*2+31)
+	for i := range object {
+		object[i] = byte(i*7 + 3)
+	}
+	messages, err := FragmentRecord(operation, object)
+	if err != nil || len(messages) != 3 {
+		t.Fatalf("fragments=%d err=%v", len(messages), err)
+	}
+	hierarchy, _ := reassemblyHierarchy(t, ReassemblyLimits{Bytes: uint64(len(object)) * 2, Records: 4})
+	now := time.Unix(200, 0)
+	assembler, err := NewAssembler(flowID[protocolsession.ProtocolSessionID](9), hierarchy, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero-value message must fail closed as malformed.
+	if _, err := assembler.AcceptAuthenticatedMessage(protocolsession.Message{}); !errors.Is(err, ErrFragmentMalformed) {
+		t.Fatalf("zero message err=%v want ErrFragmentMalformed", err)
+	}
+
+	// Out-of-order + matching duplicate + completion via AssemblyCapacity.
+	capacity, _, err := assembler.TryReserve(uint64(len(object)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer capacity.Release()
+	order := []int{2, 0, 0, 1}
+	statuses := []AssemblyStatus{FragmentAccepted, FragmentAccepted, FragmentDuplicate, RecordComplete}
+	receipts := []uint64{31, MaxFragmentPayloadBytes, 0, MaxFragmentPayloadBytes}
+	for step, idx := range order {
+		res, err := capacity.AcceptAuthenticatedMessage(messages[idx])
+		if err != nil || res.Status != statuses[step] || res.ReceivedBytes != receipts[step] {
+			t.Fatalf("step %d (frag %d): status=%d bytes=%d err=%v", step, idx, res.Status, res.ReceivedBytes, err)
+		}
+		if res.Status == RecordComplete && !bytes.Equal(res.Object, object) {
+			t.Fatalf("reassembled object mismatch")
+		}
+	}
+
+	// Conflicting duplicate on a fresh operation must fail with ErrFragmentConflict.
+	operation2 := protocolsession.OperationID(9)
+	messages2, err := FragmentRecord(operation2, object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assembler.AcceptAuthenticatedMessage(messages2[0]); err != nil {
+		t.Fatal(err)
+	}
+	corrupted := messages2[0].Body()
+	corrupted[FragmentHeaderBytes] ^= 0xff
+	conflictMsg, err := protocolsession.DecodeMessage(corrupted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assembler.AcceptAuthenticatedMessage(conflictMsg); !errors.Is(err, ErrFragmentConflict) {
+		t.Fatalf("conflicting duplicate err=%v want ErrFragmentConflict", err)
+	}
+}
+
+func BenchmarkFragmentAndReassemble1MiB(b *testing.B) {
+	object := make([]byte, 1<<20)
+	for i := range object {
+		object[i] = byte(i)
+	}
+	limits := ReassemblyLimits{Bytes: 16 << 20, Records: 16}
+	proc, err := NewReassemblyAccount("process", limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	share, err := NewReassemblyAccount("share", limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sess, err := NewReassemblyAccount("session", limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	hierarchy := ReassemblyHierarchy{Process: proc, Share: share, Session: sess}
+	assembler, err := NewAssembler(flowID[protocolsession.ProtocolSessionID](12), hierarchy, func() time.Time { return time.Unix(300, 0) })
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("AcceptAuthenticatedMessage", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(object)))
+		b.ResetTimer()
+		for i := range b.N {
+			op := protocolsession.OperationID(uint64(i) + 1)
+			msgs, err := FragmentRecord(op, object)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for _, msg := range msgs {
+				if _, err := assembler.AcceptAuthenticatedMessage(msg); err != nil {
+					b.Fatal(err)
+				}
+			}
+			assembler.RetireOperation(op)
+		}
+	})
+	b.Run("AcceptAuthenticatedLegacyBody", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(object)))
+		b.ResetTimer()
+		for i := range b.N {
+			op := protocolsession.OperationID(uint64(i) + 1_000_000)
+			msgs, err := FragmentRecord(op, object)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for _, msg := range msgs {
+				if _, err := assembler.AcceptAuthenticated(msg.Body()); err != nil {
+					b.Fatal(err)
+				}
+			}
+			assembler.RetireOperation(op)
+		}
+	})
+}

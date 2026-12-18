@@ -37,6 +37,10 @@ type EnvelopeSealer interface {
 	Seal(plaintext []byte) (protocolsession.SealedEnvelope, error)
 }
 
+type messageSealer interface {
+	SealMessage(message protocolsession.Message) (protocolsession.SealedEnvelope, error)
+}
+
 // TerminalSend tracks an admitted session terminal frame until delivery settles
 // or the caller's wait context expires.
 type TerminalSend struct {
@@ -361,7 +365,19 @@ func (w *Writer) popNext() *writeEntry {
 }
 
 func (w *Writer) deliver(ctx context.Context, entry *writeEntry) error {
-	sealed, err := w.sealer.Seal(entry.plaintext)
+	var (
+		sealed protocolsession.SealedEnvelope
+		err    error
+	)
+	if direct, ok := w.sealer.(messageSealer); ok {
+		sealed, err = direct.SealMessage(entry.message)
+	} else {
+		var plaintext []byte
+		plaintext, err = protocolsession.EncodeMessage(entry.message)
+		if err == nil {
+			sealed, err = w.sealer.Seal(plaintext)
+		}
+	}
 	if err != nil {
 		wrapped := protocolsession.MarkNotSent(&DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.kind, err)})
 		w.finishEntry(entry, 0, wrapped)

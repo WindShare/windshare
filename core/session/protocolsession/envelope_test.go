@@ -278,3 +278,289 @@ func mustOpener(t *testing.T, key TrafficKey, binding EnvelopeBinding) *Envelope
 	}
 	return opener
 }
+
+func TestNewFragmentMessageMatchesDecodeMessageAndIsolatesCallerBuffers(t *testing.T) {
+	header := make([]byte, 44)
+	header[0] = 1
+	header[1] = byte(MessageBlockFragment)
+	header[2] = 1
+	OperationID(77).PutBigEndian(header[4:12])
+	for i := 12; i < len(header); i++ {
+		header[i] = byte(i)
+	}
+	payload := []byte("fragment-payload-bytes")
+	combined := append(append([]byte(nil), header...), payload...)
+
+	want, err := DecodeMessage(combined)
+	if err != nil {
+		t.Fatalf("DecodeMessage: %v", err)
+	}
+	gotBytes, err := NewFragmentMessage(header, payload)
+	if err != nil {
+		t.Fatalf("NewFragmentMessage([]byte): %v", err)
+	}
+	gotString, err := NewFragmentMessage(header, string(payload))
+	if err != nil {
+		t.Fatalf("NewFragmentMessage(string): %v", err)
+	}
+
+	// Mutating caller slices after construction must not affect the Message.
+	header[0] ^= 0xff
+	payload[0] ^= 0xff
+
+	for _, tc := range []struct {
+		name string
+		msg  Message
+	}{
+		{name: "bytes", msg: gotBytes},
+		{name: "string", msg: gotString},
+	} {
+		if !tc.msg.Valid() || tc.msg.Kind() != want.Kind() || tc.msg.PlaintextLen() != len(combined) || tc.msg.BodyLen() != len(combined) {
+			t.Fatalf("%s: metadata mismatch: valid=%t kind=%d len=%d/%d", tc.name, tc.msg.Valid(), tc.msg.Kind(), tc.msg.PlaintextLen(), tc.msg.BodyLen())
+		}
+		gotOp, ok := tc.msg.OperationID()
+		wantOp, _ := want.OperationID()
+		if !ok || gotOp != wantOp {
+			t.Fatalf("%s: operationID=%v ok=%t want=%v", tc.name, gotOp, ok, wantOp)
+		}
+		if !bytes.Equal(tc.msg.Body(), combined) {
+			t.Fatalf("%s: Body mutated or mismatched", tc.name)
+		}
+		enc, err := EncodeMessage(tc.msg)
+		if err != nil || !bytes.Equal(enc, combined) {
+			t.Fatalf("%s: EncodeMessage err=%v match=%t", tc.name, err, bytes.Equal(enc, combined))
+		}
+	}
+
+	// Rejection parity.
+	if _, err := NewFragmentMessage(make([]byte, 4), payload); !errors.Is(err, ErrFragmentHeader) {
+		t.Fatalf("short header err=%v want ErrFragmentHeader", err)
+	}
+	badKind := make([]byte, 12)
+	badKind[0] = 1
+	badKind[1] = byte(MessageSessionTerminal)
+	if _, err := NewFragmentMessage(badKind, payload); !errors.Is(err, ErrInvalidMessage) {
+		t.Fatalf("bad kind err=%v want ErrInvalidMessage", err)
+	}
+	zeroOp := make([]byte, 12)
+	zeroOp[0] = 1
+	zeroOp[1] = byte(MessageBlockFragment)
+	if _, err := NewFragmentMessage(zeroOp, payload); !errors.Is(err, ErrInvalidOperationID) {
+		t.Fatalf("zero op err=%v want ErrInvalidOperationID", err)
+	}
+	validHeader := make([]byte, 12)
+	validHeader[0] = 1
+	validHeader[1] = byte(MessageBlockFragment)
+	OperationID(9).PutBigEndian(validHeader[4:12])
+	oversized := make([]byte, MaxEnvelopePlaintextBytes-len(validHeader)+1)
+	if _, err := NewFragmentMessage(validHeader, oversized); !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatalf("oversized err=%v want ErrMessageTooLarge", err)
+	}
+}
+
+func TestMessageBodyReadHelpersAndZeroValue(t *testing.T) {
+	var zero Message
+	if zero.Valid() || zero.BodyLen() != 0 || zero.PlaintextLen() != 0 {
+		t.Fatalf("zero message should be invalid and empty")
+	}
+	dst := make([]byte, 4)
+	if n := zero.CopyBodyAt(dst, 0); n != 0 {
+		t.Fatalf("zero CopyBodyAt = %d want 0", n)
+	}
+	if zero.BodyEqualAt(0, []byte{1}) {
+		t.Fatalf("zero BodyEqualAt matched non-empty target")
+	}
+
+	header := make([]byte, 12)
+	header[0] = 1
+	header[1] = byte(MessageBlockFragment)
+	OperationID(12).PutBigEndian(header[4:12])
+	msg, err := NewFragmentMessage(header, []byte("abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.CopyBodyAt(dst, -1) != 0 || msg.CopyBodyAt(dst, msg.BodyLen()) != 0 {
+		t.Fatalf("out-of-range CopyBodyAt returned non-zero")
+	}
+	buf := make([]byte, 10)
+	if n := msg.CopyBodyAt(buf, 12); n != 6 || string(buf[:n]) != "abcdef" {
+		t.Fatalf("CopyBodyAt(12) = %d %q", n, buf[:n])
+	}
+	if !msg.BodyEqualAt(12, []byte("abcdef")) || !msg.BodyEqualAt(14, []byte("cd")) {
+		t.Fatalf("BodyEqualAt failed on matching slice")
+	}
+	if msg.BodyEqualAt(-1, []byte("a")) || msg.BodyEqualAt(12, []byte("abcdeg")) || msg.BodyEqualAt(16, []byte("efg")) {
+		t.Fatalf("BodyEqualAt falsely matched")
+	}
+}
+
+func TestSealMessageAndOpenMessageParityAndErrorWrapping(t *testing.T) {
+	_, key, binding := loadEnvelopeVector(t, "sender-signed-operation-error")
+	nonces := bytes.Repeat([]byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc}, 4)
+
+	sealerDirect, err := NewEnvelopeSealer(key, binding, bytes.NewReader(nonces))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealerLegacy, err := NewEnvelopeSealer(key, binding, bytes.NewReader(nonces))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener := mustOpener(t, key, binding)
+
+	if _, err := sealerDirect.SealMessage(Message{}); !errors.Is(err, ErrInvalidMessage) {
+		t.Fatalf("SealMessage(zero) err=%v want ErrInvalidMessage", err)
+	}
+
+	header := make([]byte, 44)
+	header[0] = 1
+	header[1] = byte(MessageBlockFragment)
+	header[2] = 1
+	OperationID(42).PutBigEndian(header[4:12])
+	fragMsg, err := NewFragmentMessage(header, bytes.Repeat([]byte{0x5a}, 1024))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := EncodeBody(map[uint64]any{0: uint64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := OperationID(43)
+	ctrlMsg, err := NewMessage(MessageCancel, &op, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, msg := range []Message{fragMsg, ctrlMsg} {
+		sealedDirect, err := sealerDirect.SealMessage(msg)
+		if err != nil {
+			t.Fatalf("SealMessage kind=%d: %v", msg.Kind(), err)
+		}
+		encoded, err := EncodeMessage(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealedLegacy, err := sealerLegacy.Seal(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sealedDirect.Sequence != sealedLegacy.Sequence || !bytes.Equal(sealedDirect.Frame, sealedLegacy.Frame) {
+			t.Fatalf("wire mismatch for kind=%d", msg.Kind())
+		}
+		opened, err := opener.OpenMessage(sealedDirect.Frame)
+		if err != nil {
+			t.Fatalf("OpenMessage kind=%d: %v", msg.Kind(), err)
+		}
+		if opened.Sequence != sealedDirect.Sequence || opened.Message.Kind() != msg.Kind() || !bytes.Equal(opened.Message.Body(), msg.Body()) {
+			t.Fatalf("opened message mismatch for kind=%d", msg.Kind())
+		}
+	}
+
+	// Corrupted ciphertext wraps ErrEnvelopeRejected.
+	badFrame := make([]byte, EnvelopeOverheadBytes+16)
+	if _, err := opener.OpenMessage(badFrame); !errors.Is(err, ErrEnvelopeRejected) {
+		t.Fatalf("corrupted frame err=%v want ErrEnvelopeRejected", err)
+	}
+
+	// Valid envelope carrying malformed plaintext wraps ErrInboundRejected.
+	malformedSealed, err := sealerDirect.Seal([]byte{0xff, 0xff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := opener.OpenMessage(malformedSealed.Frame); !errors.Is(err, ErrInboundRejected) {
+		t.Fatalf("malformed plaintext err=%v want ErrInboundRejected", err)
+	}
+}
+
+func BenchmarkFragmentSealOpen(b *testing.B) {
+	keyBytes := bytes.Repeat([]byte{0x42}, 32)
+	key, err := TrafficKeyFromBytes(keyBytes, DirectionSenderToReceiver)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var share [16]byte
+	var sess [16]byte
+	share[0], sess[0] = 1, 2
+	binding := EnvelopeBinding{
+		ShareInstance: share, ProtocolSessionID: sess, LaneID: 1, LaneEpoch: 1, Direction: DirectionSenderToReceiver,
+	}
+	header := make([]byte, 44)
+	header[0] = 1
+	header[1] = byte(MessageBlockFragment)
+	OperationID(9).PutBigEndian(header[4:12])
+	payload := bytes.Repeat([]byte{0xab}, 65448)
+
+	b.Run("DirectSealOpenMessage", func(b *testing.B) {
+		sealer, err := NewEnvelopeSealer(key, binding, repeatingNonceReader{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		opener, err := NewEnvelopeOpener(key, binding)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.SetBytes(int64(len(payload)))
+		b.ResetTimer()
+		for range b.N {
+			msg, err := NewFragmentMessage(header, payload)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sealed, err := sealer.SealMessage(msg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := opener.OpenMessage(sealed.Frame); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("LegacyEncodeDecode", func(b *testing.B) {
+		sealer, err := NewEnvelopeSealer(key, binding, repeatingNonceReader{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		opener, err := NewEnvelopeOpener(key, binding)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.SetBytes(int64(len(payload)))
+		b.ResetTimer()
+		for range b.N {
+			raw := make([]byte, len(header)+len(payload))
+			copy(raw, header)
+			copy(raw[len(header):], payload)
+			msg, err := DecodeMessage(raw)
+			if err != nil {
+				b.Fatal(err)
+			}
+			enc, err := EncodeMessage(msg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			sealed, err := sealer.Seal(enc)
+			if err != nil {
+				b.Fatal(err)
+			}
+			opened, err := opener.Open(sealed.Frame)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := DecodeMessage(opened.Plaintext); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+type repeatingNonceReader struct{}
+
+func (repeatingNonceReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(i + 1)
+	}
+	return len(p), nil
+}

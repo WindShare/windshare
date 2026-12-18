@@ -51,7 +51,7 @@ const (
 type writeEntry struct {
 	class       writeClass
 	kind        protocolsession.MessageKind
-	plaintext   []byte
+	message     protocolsession.Message
 	frameSize   int
 	onDone      func(deliveredOrUncertain bool)
 	done        chan struct{}
@@ -270,18 +270,17 @@ func prepareWriteEntry(
 	message protocolsession.Message,
 	onDone func(deliveredOrUncertain bool),
 ) (*writeEntry, error) {
-	plaintext, err := protocolsession.EncodeMessage(message)
-	if err != nil {
-		return nil, err
+	if !message.Valid() {
+		return nil, protocolsession.ErrInvalidMessage
 	}
-	frameSize, err := protocolsession.EnvelopeFrameSize(len(plaintext))
+	frameSize, err := protocolsession.EnvelopeFrameSize(message.PlaintextLen())
 	if err != nil {
 		return nil, err
 	}
 	return &writeEntry{
 		class:     class,
 		kind:      message.Kind(),
-		plaintext: plaintext,
+		message:   message,
 		frameSize: frameSize,
 		onDone:    onDone,
 		done:      make(chan struct{}),

@@ -32,6 +32,10 @@ func (capacity *AssemblyCapacity) AcceptAuthenticated(plaintext []byte) (Assembl
 	return capacity.assembler.acceptAuthenticated(plaintext, capacity)
 }
 
+func (capacity *AssemblyCapacity) AcceptAuthenticatedMessage(message protocolsession.Message) (AssemblyResult, error) {
+	return capacity.assembler.acceptAuthenticatedMessage(message, capacity)
+}
+
 func (capacity *AssemblyCapacity) Release() {
 	a := capacity.assembler
 	a.mu.Lock()

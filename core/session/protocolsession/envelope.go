@@ -80,6 +80,11 @@ type OpenedEnvelope struct {
 	Plaintext []byte
 }
 
+type OpenedMessage struct {
+	Sequence uint64
+	Message  Message
+}
+
 // EnvelopeSealer is intentionally stateful: one lane writer owns one instance,
 // making sequence assignment and nonce generation impossible to bypass.
 type EnvelopeSealer struct {
@@ -135,6 +140,15 @@ func (s *EnvelopeSealer) NextSequence() (uint64, error) {
 		s.nonceReady = true
 	}
 	return s.next, nil
+}
+
+// SealMessage seals a validated Message directly from its immutable plaintext
+// buffer without an intermediate EncodeMessage clone.
+func (s *EnvelopeSealer) SealMessage(message Message) (SealedEnvelope, error) {
+	if !message.Valid() {
+		return SealedEnvelope{}, ErrInvalidMessage
+	}
+	return s.Seal(message.plaintext)
 }
 
 func (s *EnvelopeSealer) Seal(plaintext []byte) (SealedEnvelope, error) {
@@ -257,6 +271,22 @@ func (o *EnvelopeOpener) Open(frame []byte) (OpenedEnvelope, error) {
 	}
 	o.advance(header.sequence)
 	return OpenedEnvelope{Sequence: header.sequence, Plaintext: plaintext}, nil
+}
+
+// OpenMessage authenticates and decodes one inbound wire frame, transferring
+// ownership of the freshly decrypted plaintext for block fragments without an
+// intermediate clone. Envelope failures wrap ErrEnvelopeRejected and decode
+// failures wrap ErrInboundRejected.
+func (o *EnvelopeOpener) OpenMessage(frame []byte) (OpenedMessage, error) {
+	opened, err := o.Open(frame)
+	if err != nil {
+		return OpenedMessage{}, fmt.Errorf("%w: %w", ErrEnvelopeRejected, err)
+	}
+	message, err := decodeMessageOwned(opened.Plaintext)
+	if err != nil {
+		return OpenedMessage{}, fmt.Errorf("%w: %w", ErrInboundRejected, err)
+	}
+	return OpenedMessage{Sequence: opened.Sequence, Message: message}, nil
 }
 
 func (o *EnvelopeOpener) advance(sequence uint64) {
