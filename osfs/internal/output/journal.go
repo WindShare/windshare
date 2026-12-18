@@ -262,11 +262,17 @@ func (j *taskJournal) writableLocked() error {
 	return j.stopped
 }
 
-func (j *taskJournal) lookupGuard(path string) (stageGuard, bool) {
+func (j *taskJournal) publicationRecovery(path string) publicationRecovery {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	g, ok := j.state.guards[path]
-	return g, ok
+	var recovery publicationRecovery
+	if p, ok := j.state.publishing[path]; ok {
+		recovery.intent = new(p)
+	}
+	if g, ok := j.state.guards[path]; ok {
+		recovery.guard = new(g)
+	}
+	return recovery
 }
 
 func (j *taskJournal) recordGuard(g stageGuard) error {

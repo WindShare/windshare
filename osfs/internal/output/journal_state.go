@@ -190,10 +190,19 @@ type publishingEntry struct {
 	PublicationIdentity nativeObjectID
 }
 
-// Only a source conflict rules out inferring delivery. A mismatched destination
-// can be replaced by the original publication before the next retry.
-func (p publishingEntry) canReconcileDelivery() bool {
-	return p.BlockedReason == 0 || p.BlockedReason == transfer.ItemBlockPublicationAmbiguous
+// A pending retry protects the old private name without invalidating proof
+// of a public rename. The first replacement checkpoint supersedes both.
+type publicationRecovery struct {
+	intent *publishingEntry
+	guard  *stageGuard
+}
+
+func (r publicationRecovery) canReconcileDelivery(id catalog.FileID) bool {
+	p := r.intent
+	if p == nil || p.FileID != id || (p.BlockedReason != 0 && p.BlockedReason != transfer.ItemBlockPublicationAmbiguous) {
+		return false
+	}
+	return r.guard == nil || (r.guard.Reason == 0 && r.guard.protects(id, p.PartName))
 }
 
 type deliveredEntry struct {

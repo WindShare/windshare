@@ -68,6 +68,148 @@ func TestRecoveryDoesNotInferDeliveryForAnotherFile(t *testing.T) {
 	}
 }
 
+func TestPublicationRecoveryRequiresMatchingPendingGuard(t *testing.T) {
+	id, other := catalog.FileID{1}, catalog.FileID{2}
+	intent := publishingEntry{FileID: id, PartName: "original.part"}
+	for _, guard := range []stageGuard{
+		{FileID: other, PartName: intent.PartName},
+		{FileID: id, PartName: "other.part"},
+		{FileID: id, PartName: intent.PartName, Reason: transfer.ItemBlockOwnedObjectUnknown},
+		{FileID: id, PartName: intent.PartName, Reason: transfer.ItemBlockPublicationAmbiguous},
+	} {
+		recovery := publicationRecovery{intent: &intent, guard: &guard}
+		if recovery.canReconcileDelivery(id) {
+			t.Fatalf("guard allowed unrelated or blocked publication: %+v", guard)
+		}
+	}
+}
+
+func TestRestoredPublicationDuringRetry(t *testing.T) {
+	const size = 32 << 10
+	payload := makePatternPayload(size, retrySeed)
+	missing := func(t *testing.T) (*stagedDownload, string) {
+		t.Helper()
+		d := publishWithoutReceipt(t, payload)
+		moved := filepath.Join(d.root, "moved")
+		if err := os.Rename(d.final, moved); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, size)
+		return d, moved
+	}
+	lookup := func(t *testing.T, d *stagedDownload) bool {
+		t.Helper()
+		_, found, err := d.session.LookupDelivery(t.Context(), d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+
+	requireSettlement := func(t *testing.T, d *stagedDownload, want transfer.FileSettlementKind) {
+		t.Helper()
+		start, err := d.session.BeginFile(t.Context(), d.file)
+		if result, ok := start.ImmediateSettlement(); err != nil || !ok || result.Kind() != want {
+			t.Fatalf("BeginFile = (immediate=%t, kind=%v, err=%v), want %v", ok, result.Kind(), err, want)
+		}
+	}
+
+	t.Run("lookup before opening the source", func(t *testing.T) {
+		t.Parallel()
+		d, moved := missing(t)
+		if lookup(t, d) {
+			t.Fatal("missing destination counted as delivered")
+		}
+		if err := os.Rename(moved, d.final); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, size)
+		// A rename cannot be inferred while both names are occupied.
+		if err := os.WriteFile(d.part, payload, privateFileMode); err != nil {
+			t.Fatal(err)
+		}
+		if lookup(t, d) {
+			t.Fatal("inferred delivery with a reappeared private entry")
+		}
+		if err := os.Remove(d.part); err != nil {
+			t.Fatal(err)
+		}
+		if !lookup(t, d) {
+			t.Fatal("pending retry hid the restored publication")
+		}
+		if err := os.Remove(d.final); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, size)
+		if !lookup(t, d) {
+			t.Fatal("reconciled receipt did not survive restart")
+		}
+	})
+
+	t.Run("admission after an interrupted retry", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		d, moved := missing(t)
+		if _, err := d.begin(t, 0).Pause(ctx); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, size)
+		path := d.file.MaterializationRelativePath().String()
+		guard := d.session.op.journal.publicationRecovery(path).guard
+		if guard == nil || guard.Reason != 0 {
+			t.Fatal("expected a pending retry")
+		}
+		// A copy matches every sample but must not release the old slot.
+		if err := os.WriteFile(d.final, payload, privateFileMode); err != nil {
+			t.Fatal(err)
+		}
+		if lookup(t, d) {
+			t.Fatal("adopted a different object")
+		}
+		requireSettlement(t, d, transfer.FileCollision)
+		if err := os.Remove(d.final); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(moved, d.final); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, size)
+		if current := d.session.op.journal.publicationRecovery(path).guard; current == nil || *current != *guard {
+			t.Fatal("destination collision released the stage guard")
+		}
+		requireSettlement(t, d, transfer.FilePreviouslyPublished)
+	})
+
+	t.Run("new checkpoint supersedes the publication", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		d, moved := missing(t)
+		tx := d.begin(t, 0)
+		if err := os.Rename(moved, d.final); err != nil {
+			t.Fatal(err)
+		}
+		if lookup(t, d) {
+			t.Fatal("reconciled delivery during an active retry")
+		}
+		if err := tx.WriteRange(ctx, 0, payload[:stageSampleBytes]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Pause(ctx); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, size)
+		if lookup(t, d) {
+			t.Fatal("old publication superseded a new checkpoint")
+		}
+		requireSettlement(t, d, transfer.FileCollision)
+		if err := os.Remove(d.final); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, size)
+		d.begin(t, stageSampleBytes)
+	})
+}
+
 func publishWithoutReceipt(t *testing.T, data []byte) *stagedDownload {
 	t.Helper()
 	ctx := t.Context()

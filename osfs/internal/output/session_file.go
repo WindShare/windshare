@@ -69,11 +69,7 @@ func (s *Session) BeginFile(
 			sessionID:    s.sessionID,
 			fileID:       desc.FileID(),
 		})
-		settlement, err := transfer.NewPreviouslyPublishedFileSettlement(binding)
-		if err != nil {
-			return transfer.FileStart{}, err
-		}
-		return transfer.NewFileSettlementStart(settlement)
+		return previouslyPublishedStart(binding)
 	}
 
 	// Resolve physical filename inside parent.dir (reusing any persisted mapping).
@@ -82,19 +78,33 @@ func (s *Session) BeginFile(
 		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputNamespaceUnsafe, "map file name", err)
 	}
 
-	// A displaced entry cannot be adopted from samples alone, even if the
-	// original publishing intent survives in the journal.
-	if guard, ok := s.op.journal.lookupGuard(canonicalPath); ok {
+	// 2. A restored public file can settle delivery before we need a writer.
+	recovery := s.op.journal.publicationRecovery(canonicalPath)
+	if recovery.canReconcileDelivery(desc.FileID()) {
+		result, err := s.reconcilePublication(ctx, recovery, parent.dir, physLeaf)
+		if err != nil {
+			return transfer.FileStart{}, err
+		}
+		switch result {
+		case publicationVerified:
+			return previouslyPublishedStart(binding)
+		case publicationCollision:
+			return s.settleCollisionLocked(canonicalPath, target)
+		case publicationMissing:
+			return s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, recovery.intent.PartName, 0)
+		case publicationStagePresent:
+			// Only the guarded recovery path can authorize reuse of a protected slot.
+		}
+	}
+	if guard := recovery.guard; guard != nil {
 		if guard.FileID != desc.FileID() {
-			guard.PartName = partFileName(target.FileID(), target.Locator().Digest())
-			guard.Reason = 0
+			name := partFileName(target.FileID(), target.Locator().Digest())
+			return s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, name, 0)
 		}
 		return s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, guard.PartName, guard.Reason)
 	}
-
-	// 2. Reconcile an interrupted publish (renamed or pending rename before receipt).
-	if pub, hasPub := s.op.journal.lookupPublishing(canonicalPath); hasPub {
-		return s.reconcilePublishingFileLocked(ctx, file, binding, parent, physLeaf, pub)
+	if recovery.intent != nil {
+		return s.resumePublishingStageLocked(ctx, file, binding, parent, physLeaf, *recovery.intent)
 	}
 
 	// 3. Check existing partial progress in the journal.
@@ -104,6 +114,14 @@ func (s *Session) BeginFile(
 
 	// 4. Fresh file: preflight collision before allocating a .part file.
 	return s.beginFreshFileLocked(ctx, file, binding, parent, physLeaf)
+}
+
+func previouslyPublishedStart(binding transfer.MaterializedFileBinding) (transfer.FileStart, error) {
+	settlement, err := transfer.NewPreviouslyPublishedFileSettlement(binding)
+	if err != nil {
+		return transfer.FileStart{}, err
+	}
+	return transfer.NewFileSettlementStart(settlement)
 }
 
 func destinationOccupied(ctx context.Context, parentDir *containerfs.Dir, physLeaf string) (bool, error) {
@@ -127,7 +145,8 @@ func (s *Session) settleCollisionLocked(canonicalPath string, target transfer.Fi
 	return transfer.NewFileSettlementStart(settlement)
 }
 
-func (s *Session) tryReconcilePublishingByPath(ctx context.Context, pub publishingEntry) (bool, error) {
+func (s *Session) tryReconcilePublishingByPath(ctx context.Context, recovery publicationRecovery) (bool, error) {
+	pub := recovery.intent
 	phys, err := s.names.resolve(pub.Path)
 	if err != nil || phys == "" {
 		return false, nil
@@ -140,15 +159,8 @@ func (s *Session) tryReconcilePublishingByPath(ctx context.Context, pub publishi
 	if owned {
 		defer parentDir.Close()
 	}
-	kind, _, err := containerfs.LstatChild(s.op.opDir, pub.PartName)
-	if err != nil {
-		return false, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect staged file", err)
-	}
-	if kind != containerfs.EntryAbsent {
-		return false, nil
-	}
-	result, err := s.reconcileDestination(ctx, pub, parentDir, physLeaf)
-	if err == nil && result == publicationMissing {
+	result, err := s.reconcilePublication(ctx, recovery, parentDir, physLeaf)
+	if err == nil && result == publicationMissing && recovery.guard == nil {
 		// Lookup may be the last operation before a pause. Do not wait for
 		// BeginFile to invalidate a checkpoint whose two names are absent.
 		err = s.recordPendingRetry(ctx, stageGuard{FileID: pub.FileID, Path: pub.Path, PartName: pub.PartName})
@@ -159,15 +171,17 @@ func (s *Session) tryReconcilePublishingByPath(ctx context.Context, pub publishi
 type publicationResult uint8
 
 const (
-	publicationMissing publicationResult = iota + 1
+	publicationStagePresent publicationResult = iota + 1
+	publicationMissing
 	publicationCollision
 	publicationVerified
 )
 
-// A collision withdraws progress but must keep the original ID and samples:
-// the user may restore the public file before the next delivery lookup.
-func (s *Session) publicationConflict(ctx context.Context, pub publishingEntry, decision string) (publicationResult, error) {
-	if pub.BlockedReason != transfer.ItemBlockPublicationAmbiguous {
+func (s *Session) publicationConflict(ctx context.Context, recovery publicationRecovery, decision string) (publicationResult, error) {
+	pub := *recovery.intent
+	// A guard already withdraws progress. Replaying a new publishing intent
+	// would release that guard even though we only inspected the public file.
+	if recovery.guard == nil && pub.BlockedReason != transfer.ItemBlockPublicationAmbiguous {
 		pub.BlockedReason = transfer.ItemBlockPublicationAmbiguous
 		if err := s.op.journal.recordPublishing(pub, true); err != nil {
 			s.traceCheckpointDecision(pub.FileID, "failed", decision, err)
@@ -178,7 +192,15 @@ func (s *Session) publicationConflict(ctx context.Context, pub publishingEntry, 
 	return publicationCollision, nil
 }
 
-func (s *Session) reconcileDestination(ctx context.Context, pub publishingEntry, parentDir *containerfs.Dir, physLeaf string) (publicationResult, error) {
+func (s *Session) reconcilePublication(ctx context.Context, recovery publicationRecovery, parentDir *containerfs.Dir, physLeaf string) (publicationResult, error) {
+	pub := recovery.intent
+	partKind, _, err := containerfs.LstatChild(s.op.opDir, pub.PartName)
+	if err != nil {
+		return 0, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect staged file", err)
+	}
+	if partKind != containerfs.EntryAbsent {
+		return publicationStagePresent, nil
+	}
 	kind, size, statErr := containerfs.LstatChild(parentDir, physLeaf)
 	if statErr != nil {
 		return 0, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect published file", statErr)
@@ -187,20 +209,20 @@ func (s *Session) reconcileDestination(ctx context.Context, pub publishingEntry,
 		return publicationMissing, nil
 	}
 	if kind != containerfs.EntryRegularFile || size != pub.ExactSize {
-		return s.publicationConflict(ctx, pub, "publication_mismatch")
+		return s.publicationConflict(ctx, recovery, "publication_mismatch")
 	}
 	if pub.PublicationIdentity == "" {
 		// Volumes without persistent file identities cannot prove in O(1) that
 		// an existing public destination entry is this task's renamed stage.
 		// Report collision rather than adopting an unverified file or rereading.
-		return s.publicationConflict(ctx, pub, "publication_identity_unavailable")
+		return s.publicationConflict(ctx, recovery, "publication_identity_unavailable")
 	}
 	destFile, openErr := s.openPublishedFile(ctx, pub.FileID, parentDir, physLeaf)
 	if errors.Is(openErr, fs.ErrNotExist) {
 		return publicationMissing, nil
 	}
 	if errors.Is(openErr, ErrUnsafeNamespace) {
-		return s.publicationConflict(ctx, pub, "publication_mismatch")
+		return s.publicationConflict(ctx, recovery, "publication_mismatch")
 	}
 	if openErr != nil {
 		return 0, wrapFileFault(ctx, transferfault.OutputStateIO, "open published file", openErr)
@@ -211,14 +233,14 @@ func (s *Session) reconcileDestination(ctx context.Context, pub publishingEntry,
 		return 0, wrapFileFault(ctx, transferfault.OutputStateIO, "identify published file", idErr)
 	}
 	if actualID == "" || actualID != pub.PublicationIdentity {
-		return s.publicationConflict(ctx, pub, "publication_mismatch")
+		return s.publicationConflict(ctx, recovery, "publication_mismatch")
 	}
 	actualFP, fpErr := samplePublicationFingerprint(destFile, pub.ExactSize)
 	if fpErr != nil {
 		return 0, wrapFileFault(ctx, transferfault.OutputStateIO, "verify published file", fpErr)
 	}
 	if actualFP != pub.Fingerprint {
-		return s.publicationConflict(ctx, pub, "publication_mismatch")
+		return s.publicationConflict(ctx, recovery, "publication_mismatch")
 	}
 	if err := s.op.journal.recordDelivered(deliveredEntry{
 		FileID:    pub.FileID,
@@ -305,7 +327,7 @@ func (s *Session) admitRecoveredTransactionLocked(
 	return start, nil
 }
 
-func (s *Session) reconcilePublishingFileLocked(
+func (s *Session) resumePublishingStageLocked(
 	ctx context.Context,
 	file transfer.MaterializationFile,
 	binding transfer.MaterializedFileBinding,
@@ -321,14 +343,6 @@ func (s *Session) reconcilePublishingFileLocked(
 			return transfer.FileStart{}, err
 		}
 		return s.beginFreshFileLocked(ctx, file, binding, parent, physLeaf)
-	}
-
-	partKind, _, partErr := containerfs.LstatChild(s.op.opDir, pub.PartName)
-	if partErr != nil {
-		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect staged file", partErr)
-	}
-	if partKind == containerfs.EntryAbsent && pub.canReconcileDelivery() {
-		return s.reconcilePublishedWithoutStageLocked(ctx, file, binding, parent, physLeaf, pub)
 	}
 
 	// Stage still exists (interrupted before rename completed), or the publishing
@@ -492,34 +506,6 @@ func (s *Session) blockFileLocked(path string, target transfer.FileMaterializati
 		s.recordSettledOutcomeLocked(path, nil, outcome)
 	}
 	return start, err
-}
-
-func (s *Session) reconcilePublishedWithoutStageLocked(
-	ctx context.Context,
-	file transfer.MaterializationFile,
-	binding transfer.MaterializedFileBinding,
-	parent fileParent,
-	physLeaf string,
-	pub publishingEntry,
-) (transfer.FileStart, error) {
-	canonicalPath := file.MaterializationRelativePath().String()
-	result, err := s.reconcileDestination(ctx, pub, parent.dir, physLeaf)
-	if err != nil {
-		return transfer.FileStart{}, err
-	}
-	if result == publicationVerified {
-		settlement, err := transfer.NewPreviouslyPublishedFileSettlement(binding)
-		if err != nil {
-			return transfer.FileStart{}, err
-		}
-		return transfer.NewFileSettlementStart(settlement)
-	}
-	if result == publicationCollision {
-		return s.settleCollisionLocked(canonicalPath, file.Target())
-	}
-	// A new entry can appear after the last absence check. Only an exclusive
-	// create can start a fresh download without unlinking it.
-	return s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, pub.PartName, 0)
 }
 
 func validatePartialStage(part *os.File, size, exactSize uint64, ranges []content.Range, fingerprint [stageFingerprintBytes]byte) (bool, error) {

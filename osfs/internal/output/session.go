@@ -191,14 +191,16 @@ func (s *Session) LookupDelivery(
 	}
 	entry, ok := s.op.journal.lookupDelivered(fileID, canonical)
 	if !ok {
-		if _, guarded := s.op.journal.lookupGuard(canonical); guarded {
+		recovery := s.op.journal.publicationRecovery(canonical)
+		if !recovery.canReconcileDelivery(fileID) {
 			return transfer.HistoricalDelivery{}, false, nil
 		}
-		pub, hasPub := s.op.journal.lookupPublishing(canonical)
-		if !hasPub || pub.FileID != fileID || !pub.canReconcileDelivery() {
+		// Only the writer may settle its path while a retry is in flight.
+		if _, active := s.activeFiles[canonical]; active {
 			return transfer.HistoricalDelivery{}, false, nil
 		}
-		reconciled, err := s.tryReconcilePublishingByPath(ctx, pub)
+		pub := recovery.intent
+		reconciled, err := s.tryReconcilePublishingByPath(ctx, recovery)
 		if err != nil {
 			return transfer.HistoricalDelivery{}, false, err
 		}
