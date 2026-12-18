@@ -498,6 +498,21 @@ func TestAssemblerAcceptAuthenticatedMessageParityAndConflicts(t *testing.T) {
 		t.Fatalf("zero message err=%v want ErrFragmentMalformed", err)
 	}
 
+	// A non-fragment message must be rejected by kind before its body is
+	// interpreted as a fragment record.
+	otherOp := protocolsession.OperationID(7)
+	requestBody, err := protocolsession.EncodeBody(map[uint64]any{0: uint64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookalike, err := protocolsession.NewMessage(protocolsession.MessageRequestBlocks, &otherOp, requestBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := assembler.AcceptAuthenticatedMessage(lookalike); !errors.Is(err, ErrFragmentMalformed) {
+		t.Fatalf("non-fragment kind err=%v want ErrFragmentMalformed", err)
+	}
+
 	// Out-of-order + matching duplicate + completion via AssemblyCapacity.
 	capacity, _, err := assembler.TryReserve(uint64(len(object)))
 	if err != nil {

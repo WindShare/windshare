@@ -32,7 +32,9 @@ func (e *DeliveryError) Error() string { return e.err.Error() }
 func (e *DeliveryError) Unwrap() error { return e.err }
 
 // EnvelopeSealer seals encoded session messages into wire envelopes in
-// monotonic sequence order for a single lane.
+// monotonic sequence order for a single lane. Implementations that also provide
+// SealMessage(protocolsession.Message) take the copy-free path, sealing the
+// message's owned plaintext directly instead of an EncodeMessage clone.
 type EnvelopeSealer interface {
 	Seal(plaintext []byte) (protocolsession.SealedEnvelope, error)
 }

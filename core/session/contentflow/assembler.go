@@ -123,6 +123,9 @@ func (a *Assembler) acceptAuthenticated(plaintext []byte, capacity *AssemblyCapa
 }
 
 func (a *Assembler) acceptAuthenticatedMessage(message protocolsession.Message, capacity *AssemblyCapacity) (AssemblyResult, error) {
+	if message.Kind() != protocolsession.MessageBlockFragment {
+		return AssemblyResult{}, ErrFragmentMalformed
+	}
 	bodyLen := message.BodyLen()
 	if bodyLen < FragmentHeaderBytes || bodyLen > protocolsession.MaxEnvelopePlaintextBytes {
 		return AssemblyResult{}, ErrFragmentMalformed

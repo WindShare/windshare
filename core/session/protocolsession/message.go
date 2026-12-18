@@ -104,8 +104,10 @@ func (m Message) CopyBodyAt(dst []byte, offset int) int {
 	return copy(dst, m.body[offset:])
 }
 
-// BodyEqualAt reports whether the authenticated body bytes starting at offset
-// match target without exposing or copying the backing slice.
+// BodyEqualAt reports whether the len(target) authenticated body bytes starting
+// at offset equal target, without exposing or copying the backing slice. The
+// body may extend past offset+len(target); only those len(target) bytes are
+// compared.
 func (m Message) BodyEqualAt(offset int, target []byte) bool {
 	if offset < 0 || offset > len(m.body) || len(target) > len(m.body)-offset {
 		return false
@@ -136,8 +138,9 @@ func EncodeBody(value any) ([]byte, error) {
 }
 
 // NewMessage validates an ordinary CBOR message and owns copies of all input.
-// Binary block fragments use DecodeMessage because their operation identity is
-// part of the fixed fragment header rather than the CBOR wrapper.
+// Binary block fragments use DecodeMessage or NewFragmentMessage because their
+// operation identity is part of the fixed fragment header rather than the CBOR
+// wrapper.
 func NewMessage(kind MessageKind, operationID *OperationID, body []byte) (Message, error) {
 	if !kind.Valid() {
 		return Message{}, fmt.Errorf("%w: %d", ErrUnknownMessageKind, kind)
@@ -224,7 +227,7 @@ func DecodeMessage(plaintext []byte) (Message, error) {
 // EncodeMessage returns a copy so callers cannot mutate a queued message after
 // it has passed lifecycle validation.
 func EncodeMessage(message Message) ([]byte, error) {
-	if len(message.plaintext) == 0 || !message.kind.Valid() {
+	if !message.Valid() {
 		return nil, ErrInvalidMessage
 	}
 	return bytes.Clone(message.plaintext), nil
@@ -258,6 +261,9 @@ func NewFragmentMessage[T ~[]byte | ~string](header []byte, payload T) (Message,
 	}, nil
 }
 
+// decodeMessageOwned is like DecodeMessage but, for block fragments, retains
+// plaintext instead of cloning it. Precondition: the caller transfers exclusive
+// ownership of plaintext and must not retain or mutate it afterwards.
 func decodeMessageOwned(plaintext []byte) (Message, error) {
 	if len(plaintext) >= 2 && plaintext[0] == 1 && plaintext[1] == byte(MessageBlockFragment) {
 		if len(plaintext) > MaxEnvelopePlaintextBytes {
