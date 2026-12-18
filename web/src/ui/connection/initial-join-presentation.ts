@@ -1,5 +1,5 @@
 import { canRetryConnection, type ReceiverReconnectActivity } from '../../receiver/connection-state'
-import type { InitialJoinReason, InitialJoinState } from '../../receiver/initial-join'
+import type { InitialJoinState } from '../../receiver/initial-join'
 import type { receiverCopy } from '../locales/receiver'
 import type { ReceiverConnection, ReceiverFailure } from '../model'
 import type { AppIconName } from '../controls/AppIcon'
@@ -167,12 +167,28 @@ function probingReconnectAction(
   }
 }
 
-function activeJoinSubject(
-  scenario: 'bandwidth' | 'continuous' | 'initial',
+function pausedJoinTitle(
+  reason: Extract<InitialJoinState, { kind: 'paused' }>['reason'],
   t: typeof receiverCopy.en.connection,
-): JoinSubjectCopy {
-  if (scenario === 'bandwidth') return { title: t.waitingBandwidth, subtitle: t.bandwidthStatus }
-  if (scenario === 'continuous') return { title: t.waitingSender, subtitle: t.senderStatus }
+): string {
+  switch (reason) {
+    case 'server': return t.relayUnavailable
+    case 'bandwidth': return t.bandwidthBusy
+    case 'share_not_ready': return t.shareNotReady
+    case 'timeout': return t.connectionTimedOut
+    case 'unreachable': return t.temporarilyUnavailable
+  }
+}
+
+/** The card and connection details must agree even during silent first retries. */
+export function initialJoinSubject(join: InitialJoinState, t: typeof receiverCopy.en.connection): JoinSubjectCopy {
+  if (join.kind === 'paused') return { title: pausedJoinTitle(join.reason, t), subtitle: null }
+  const reason = join.kind === 'connecting' ? join.congestion : join.reason
+  if (reason === 'bandwidth') return { title: t.waitingBandwidth, subtitle: t.bandwidthStatus }
+  if (join.kind === 'waiting' && reason === 'server' && isVisibleRetryWait(join)) {
+    return { title: t.relayUnavailable, subtitle: null }
+  }
+  if (join.mode === 'continuous') return { title: t.waitingSender, subtitle: t.senderStatus }
   return { title: t.connectingSender, subtitle: null }
 }
 
@@ -217,15 +233,6 @@ function presentCalmConnecting(
   )
 }
 
-export function pausedJoinTitle(reason: InitialJoinReason, t: typeof receiverCopy.en.connection): string {
-  switch (reason) {
-    case 'server': return t.relayUnavailable
-    case 'bandwidth': return t.waitingBandwidth
-    case 'timeout': return t.connectionTimedOut
-    case 'unreachable': return t.unavailable
-  }
-}
-
 function presentPaused(
   join: Extract<InitialJoinState, { kind: 'paused' }>,
   cooldownSeconds: number,
@@ -239,8 +246,7 @@ function presentPaused(
     // the in-memory share key needed by Reconnect and Continue waiting.
     preventPullRefresh: true,
     icon: 'alert',
-    title: pausedJoinTitle(join.reason, t),
-    subtitle: join.reason === 'server' || join.reason === 'bandwidth' ? null : t.connectionTimeoutHint,
+    ...initialJoinSubject(join, t),
     statusPill: coolingDown ? { kind: 'countdown', label: t.retryAvailableIn(cooldownSeconds) } : null,
     reconnect: {
       emphasis: 'primary',
@@ -265,11 +271,7 @@ function presentWaiting(
   if (!isVisibleRetryWait(join) && !retryEngaged) {
     return presentCalmConnecting(slowElapsed, t)
   }
-  let scenario: 'bandwidth' | 'continuous' | 'initial' = 'initial'
-  if (join.reason === 'bandwidth') scenario = 'bandwidth'
-  else if (join.mode === 'continuous') scenario = 'continuous'
-  const subject = join.reason === 'server' ? { title: t.relayUnavailable, subtitle: null } : activeJoinSubject(scenario, t)
-  return presentActiveConnecting(subject, {
+  return presentActiveConnecting(initialJoinSubject(join, t), {
     statusPill: { kind: 'countdown', label: formatRetryCountdown(retrySeconds, t) },
     reconnect: waitingReconnectAction(cooldownSeconds > 0, t),
     refreshReassurance: t.retryingNoNeedToRefresh,
@@ -284,24 +286,12 @@ function presentConnecting(
   t: typeof receiverCopy.en.connection,
 ): JoinLifecyclePresentation {
   const keepRetrySlots = retryEngaged || join.mode === 'continuous'
-  if (join.congestion === 'bandwidth') {
-    return presentActiveConnecting(activeJoinSubject('bandwidth', t), {
-      statusPill: keepRetrySlots ? { kind: 'probing', label: t.retryingNow } : null,
-      reconnect: keepRetrySlots ? probingReconnectAction(t) : null,
-      refreshReassurance: keepRetrySlots ? t.retryingNoNeedToRefresh : t.noNeedToRefresh,
-      showDiagnostics: join.mode === 'continuous',
-    })
-  }
-  if (!keepRetrySlots) {
-    return presentCalmConnecting(slowElapsed, t)
-  }
-  // Keep the status pill and action slots mounted during in-flight probes so
-  // the card never shifts layout or implies canceling the active handshake.
-  const scenario = join.mode === 'continuous' ? 'continuous' : 'initial'
-  return presentActiveConnecting(activeJoinSubject(scenario, t), {
-    statusPill: { kind: 'probing', label: t.retryingNow },
-    reconnect: probingReconnectAction(t),
-    refreshReassurance: t.retryingNoNeedToRefresh,
+  if (!keepRetrySlots && join.congestion === undefined) return presentCalmConnecting(slowElapsed, t)
+  // Keep the action slots stable during probes without offering to interrupt a live handshake.
+  return presentActiveConnecting(initialJoinSubject(join, t), {
+    statusPill: keepRetrySlots ? { kind: 'probing', label: t.retryingNow } : null,
+    reconnect: keepRetrySlots ? probingReconnectAction(t) : null,
+    refreshReassurance: keepRetrySlots ? t.retryingNoNeedToRefresh : t.noNeedToRefresh,
     showDiagnostics: join.mode === 'continuous',
   })
 }
@@ -395,7 +385,8 @@ function presentJoinLifecycle(input: InitialJoinCardInput): JoinLifecyclePresent
 export function showPartialStop(activity: InitialJoinState | ReceiverReconnectActivity | undefined): boolean {
   if (activity?.relayReport !== 'partial-stop') return false
   if (activity.kind === 'connecting') return !('congestion' in activity)
-  return activity.reason === 'unreachable' || activity.reason === 'timeout' || activity.reason === 'backoff'
+  if (activity.kind === 'paused') return true
+  return activity.reason === 'unreachable' || activity.reason === 'share_not_ready' || activity.reason === 'backoff'
 }
 
 /**

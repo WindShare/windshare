@@ -251,7 +251,8 @@ export type ConnectionRecoveryTraceEvent = Readonly<{
   relayIdentity?: string
   attempt: number
   phase: 'initial' | 'fast' | 'waiting'
-  transition: 'attempt_started' | 'attempt_failed' | 'waiting' | 'connected' | 'terminal' | 'retry_requested'
+  transition: 'attempt_started' | 'attempt_failed' | 'waiting' | 'paused' | 'connected' | 'terminal' | 'retry_requested'
+  pauseReason?: 'unreachable' | 'timeout' | 'share_not_ready' | 'server' | 'bandwidth'
   delayMilliseconds?: number
   waitReason?: 'backoff' | 'capacity' | 'server' | 'bandwidth' | 'share_not_ready'
   failure?: unknown

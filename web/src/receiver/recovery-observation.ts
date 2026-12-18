@@ -5,7 +5,7 @@ import type { ProtocolCorrelation, ProtocolSessionIdentity } from '../session/id
 import type { RelayHeartbeatTrace } from '../transport/relay/heartbeat'
 
 export type RecoveryObservation = Pick<ConnectionRecoveryTraceEvent,
-  'attempt' | 'phase' | 'transition' | 'delayMilliseconds' | 'waitReason' | 'failure'>
+  'attempt' | 'phase' | 'transition' | 'delayMilliseconds' | 'waitReason' | 'pauseReason' | 'failure'>
 
 interface RelayTraceContext {
   readonly correlation: ProtocolCorrelation

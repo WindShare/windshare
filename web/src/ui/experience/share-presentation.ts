@@ -1,6 +1,5 @@
-import { pausedJoinTitle } from '../connection/initial-join-presentation'
+import { initialJoinSubject } from '../connection/initial-join-presentation'
 import { receiverCopy } from '../locales/receiver'
-import type { InitialJoinState } from '../../receiver/initial-join'
 import type { ReceiverSnapshot, ReplacementStatus } from '../model'
 import type { TaskBlocking } from '../tasks'
 
@@ -18,23 +17,9 @@ export function shareConnectionLabel(connection: ReceiverSnapshot['connection'],
     case 'unavailable': return connection.reason === 'access-denied' ? t.relayAccessDenied : t.unavailable
     case 'idle': {
       const join = connection.join
-      if (join !== undefined) return initialJoinLabel(join, t)
+      if (join !== undefined) return initialJoinSubject(join, t).title
       return phase === 'joining' ? t.connectingSender : ''
     }
-  }
-}
-
-function initialJoinLabel(join: InitialJoinState, t: typeof receiverCopy.en.connection): string {
-  switch (join.kind) {
-    case 'paused':
-      return pausedJoinTitle(join.reason, t)
-    case 'waiting':
-      if (join.reason === 'server') return t.relayUnavailable
-      if (join.reason === 'bandwidth') return t.waitingBandwidth
-      return join.mode === 'continuous' ? t.waitingSender : t.connectingSender
-    case 'connecting':
-      if (join.congestion === 'bandwidth') return t.waitingBandwidth
-      return join.mode === 'continuous' ? t.waitingSender : t.connectingSender
   }
 }
 

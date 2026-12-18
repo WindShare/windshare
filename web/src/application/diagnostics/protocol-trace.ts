@@ -224,6 +224,7 @@ function projectConnectionRecovery(event: ConnectionRecoveryTraceEvent): Readonl
     ...(event.relayIdentity === undefined ? {} : { relay_identity: projectRelayIdentity(event.relayIdentity) }),
     ...(event.delayMilliseconds === undefined ? {} : { delay_ms: Math.max(0, Math.round(event.delayMilliseconds)) }),
     ...(event.waitReason === undefined ? {} : { wait_reason: event.waitReason }),
+    ...(event.pauseReason === undefined ? {} : { pause_reason: event.pauseReason }),
     ...(event.failure === undefined ? {} : { failure_detail: formatFailure(event.failure) }),
   }
 }

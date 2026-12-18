@@ -563,7 +563,8 @@ it('releases continuous sender-waiting backoff immediately on manual retry', asy
     },
   })
 
-  await vi.advanceTimersByTimeAsync(1_000)
+  // Cross a full jittered retry interval. The initial deadline no longer applies after Continue.
+  await vi.advanceTimersByTimeAsync(40_000)
   expect(states.at(-1)).toMatchObject({
     kind: 'waiting',
     mode: 'continuous',
@@ -599,42 +600,46 @@ it('publishes every backoff wait honestly without hiding sub-second delays in th
   expect(waits.every(wait => wait.mode === 'initial' && wait.reason === 'unreachable' && wait.cooldownUntil === undefined)).toBe(true)
 })
 
-it('preserves cooldownUntil consistently across paused and continued waiting without zero-attempt states', async () => {
+it.each([
+  { code: RELAY_ERROR.accessUnavailable, reason: 'server' },
+  { code: RELAY_ERROR.starting, reason: 'share_not_ready' },
+])('preserves $reason across an immediate pause and explicit continued waiting', async ({ code, reason }) => {
   vi.useFakeTimers()
   vi.setSystemTime(0)
   const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
   const control = new InitialJoinControl()
+  const relayRecovery = new RelayRecovery(['only'], clock)
   const states: InitialJoinState[] = []
-  const connect = vi.fn()
-    .mockRejectedValueOnce(new RelayReceiverError('capacity exhausted', { relayError: {
-      code: RELAY_ERROR.admission, retryAfterMilliseconds: 40_000,
-    } }))
+  const observations: RecoveryObservation[] = []
+  const dial = vi.fn()
+    .mockRejectedValueOnce(new RelayReceiverError('retry later', { relayError: { code, retryAfterMilliseconds: 30_000 } }))
     .mockResolvedValue('connected-after-continue')
+  const close = async () => undefined
   const task = runInitialJoin({
-    clock,
-    control,
-    windowMilliseconds: 30_000,
-    signal: new AbortController().signal,
-    connect,
-    close: async () => undefined,
+    clock, control, relayRecovery, close, signal: new AbortController().signal,
+    connect: attempt => relayRecovery.race(attempt.signal, dial, close, attempt.intent),
     onState: state => states.push(state),
+    observe: observation => observations.push(observation),
   })
 
   await vi.advanceTimersByTimeAsync(0)
-  expect(states.at(-1)).toEqual({ kind: 'paused', reason: 'server', cooldownUntil: 40_000 })
+  expect(states.at(-1)).toEqual({ kind: 'paused', reason, cooldownUntil: 30_000 })
+  expect(observations.at(-1)).toMatchObject({ transition: 'paused', pauseReason: reason, delayMilliseconds: 30_000 })
+  control.request('retry')
+  await vi.advanceTimersByTimeAsync(1_000)
+  expect(dial).toHaveBeenCalledTimes(1)
+  expect(states.at(-1)?.kind).toBe('paused')
 
   control.request('continue')
   await vi.advanceTimersByTimeAsync(0)
   expect(states.at(-1)).toEqual({
-    kind: 'waiting',
-    mode: 'continuous',
-    reason: 'server',
-    nextAttemptAt: 40_000,
-    delayMilliseconds: 40_000,
-    cooldownUntil: 40_000,
+    kind: 'waiting', mode: 'continuous', reason,
+    nextAttemptAt: 30_000, delayMilliseconds: 29_000, cooldownUntil: 30_000,
   })
-
-  await vi.advanceTimersByTimeAsync(40_000)
+  expect(observations.at(-1)).toMatchObject({ transition: 'waiting', waitReason: reason, delayMilliseconds: 29_000 })
+  await vi.advanceTimersByTimeAsync(28_999)
+  expect(dial).toHaveBeenCalledTimes(1)
+  await vi.advanceTimersByTimeAsync(1)
   await expect(task).resolves.toBe('connected-after-continue')
   expect(states.at(-1)).toEqual({ kind: 'connecting', mode: 'continuous' })
   expect(vi.getTimerCount()).toBe(0)
@@ -674,7 +679,7 @@ it('pauses immediately when the next backoff outlives the initial window instead
     expect(states[index + 1]).toEqual({ kind: 'connecting', mode: 'initial' })
   }
   expect(observations.at(-2)).toMatchObject({ transition: 'attempt_failed', attempt: 11, phase: 'initial' })
-  expect(observations.at(-1)).toMatchObject({ transition: 'waiting', attempt: 11, phase: 'initial' })
+  expect(observations.at(-1)).toMatchObject({ transition: 'paused', pauseReason: 'unreachable', attempt: 11, phase: 'initial' })
   expect(observations.at(-1)?.waitReason).toBeUndefined()
   expect(observations.at(-1)?.delayMilliseconds).toBeUndefined()
 })

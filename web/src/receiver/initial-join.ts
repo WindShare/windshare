@@ -1,6 +1,6 @@
 import { runInitialJoinAttempt, type InitialJoinAttempt } from './connection-attempt/initial'
 import { defaultReconnectBackoff, systemReconnectClock, waitingReconnectBackoff, type ReconnectClock } from './recovery-clock'
-import { isTerminalRecoveryFailure } from './recovery-failure'
+import { isTerminalRecoveryFailure, type RecoveryRetryReason } from './recovery-failure'
 import { relayRetrySchedule, type RelayAttemptIntent, type RelayRecovery, type RelayWaitContext } from './relay-selection/recovery'
 import { RecoveryWake } from './recovery-wake'
 import type { RecoveryObservation } from './recovery-observation'
@@ -8,7 +8,8 @@ import type { RecoveryObservation } from './recovery-observation'
 const INITIAL_JOIN_WINDOW_MILLISECONDS = 30_000
 
 export type InitialJoinMode = 'initial' | 'continuous'
-export type InitialJoinReason = 'unreachable' | 'timeout' | 'server' | 'bandwidth'
+type InitialJoinWaitReason = RecoveryRetryReason | 'unreachable'
+type InitialJoinPauseReason = InitialJoinWaitReason | 'timeout'
 export type InitialJoinState = RelayWaitContext & (
   | {
       readonly kind: 'connecting'
@@ -18,14 +19,14 @@ export type InitialJoinState = RelayWaitContext & (
   | {
       readonly kind: 'waiting'
       readonly mode: InitialJoinMode
-      readonly reason: InitialJoinReason
+      readonly reason: InitialJoinWaitReason
       readonly nextAttemptAt: number
       readonly delayMilliseconds: number
       readonly cooldownUntil?: number
     }
   | {
       readonly kind: 'paused'
-      readonly reason: InitialJoinReason
+      readonly reason: InitialJoinPauseReason
       readonly cooldownUntil?: number
     }
 )
@@ -34,21 +35,21 @@ type JoinChoice = Exclude<RelayAttemptIntent, 'automatic'>
 
 interface JoinFailure {
   readonly error: unknown
-  readonly reason: InitialJoinReason
+  readonly reason: InitialJoinWaitReason
   readonly automaticAt: number
   readonly manualAt: number
-  readonly waitReason?: RecoveryObservation['waitReason']
 }
 
 const UNAVAILABLE_MESSAGES = {
   bandwidth: 'Relay bandwidth is busy.',
   server: 'The relay asked us to retry later.',
   timeout: 'The connection timed out.',
-  unreachable: 'The share is temporarily unavailable or may have ended.',
-} satisfies Record<InitialJoinReason, string>
+  share_not_ready: 'The share is not ready yet.',
+  unreachable: 'The connection is temporarily unavailable.',
+} satisfies Record<InitialJoinPauseReason, string>
 
 export class InitialJoinUnavailableError extends Error {
-  constructor(cause: unknown, reason: InitialJoinReason) {
+  constructor(cause: unknown, reason: InitialJoinPauseReason) {
     super(UNAVAILABLE_MESSAGES[reason], { cause })
     this.name = 'InitialJoinUnavailableError'
   }
@@ -174,14 +175,18 @@ class InitialJoinRecovery<T> {
 
   async #pause(): Promise<void> {
     const failure = this.#failure
-    const reason = failure?.reason ?? 'timeout'
+    const now = this.#clock.now()
+    // A throttled tab can wake after both the relay cooldown and the join deadline.
+    // Only a still-active relay constraint takes precedence over an elapsed window.
+    const reason = failure !== undefined && (now < this.#deadline || failure.automaticAt > now)
+      ? failure.reason : 'timeout'
     const { control, signal } = this.#options
-    if (control === undefined) throw new InitialJoinUnavailableError(failure?.error, reason)
-    const remaining = (failure?.automaticAt ?? 0) - this.#clock.now()
+    const remaining = (failure?.manualAt ?? 0) - now
     this.#observe({
-      transition: 'waiting', failure: failure?.error,
-      ...(remaining > 0 && { delayMilliseconds: remaining, waitReason: failure?.waitReason ?? 'server' }),
+      transition: 'paused', pauseReason: reason, failure: failure?.error,
+      ...(remaining > 0 && { delayMilliseconds: remaining }),
     })
+    if (control === undefined) throw new InitialJoinUnavailableError(failure?.error, reason)
     const choice = await control.wait(
       signal,
       () => this.#publish({ kind: 'paused', reason, ...this.#manualCooldown(failure) }),
@@ -231,11 +236,8 @@ class InitialJoinRecovery<T> {
     }
     const now = this.#clock.now()
     const { automatic, manual } = relayRetrySchedule(this.#options.relayRecovery, error, now)
-    const waitReason = automatic?.reason ?? 'backoff'
-    const unavailable = now >= this.#deadline ? 'timeout' : 'unreachable'
-    const reason = waitReason === 'bandwidth' || waitReason === 'server' ? waitReason : unavailable
     const failure: JoinFailure = {
-      error, reason, waitReason,
+      error, reason: automatic?.reason ?? 'unreachable',
       automaticAt: automatic?.retryAt ?? now, manualAt: manual?.retryAt ?? now,
     }
     this.#failure = failure
@@ -255,7 +257,10 @@ class InitialJoinRecovery<T> {
       kind: 'waiting', mode: this.#mode(), reason: failure.reason, nextAttemptAt,
       delayMilliseconds, ...cooldown,
     })
-    this.#observe({ transition: 'waiting', delayMilliseconds, failure: failure.error, waitReason: failure.waitReason ?? 'backoff' })
+    this.#observe({
+      transition: 'waiting', delayMilliseconds, failure: failure.error,
+      waitReason: failure.reason === 'unreachable' ? 'backoff' : failure.reason,
+    })
     await wait
   }
 

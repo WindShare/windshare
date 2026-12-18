@@ -51,6 +51,27 @@ it.each(['paused', 'waiting', 'continue'])('rechecks only the eligible route dur
   }
 })
 
+it('discards the previous cooldown when a suspended tab wakes after the join deadline', async () => {
+  let now = 0
+  const clock = { now: () => now, sleep: async () => { now = 31_000 } }
+  const states: InitialJoinState[] = []
+  const lifetime = new AbortController()
+  const task = runInitialJoin({
+    signal: lifetime.signal, control: new InitialJoinControl(), clock,
+    onState: state => {
+      states.push(state)
+      if (state.kind === 'paused') lifetime.abort()
+    },
+    connect: async () => {
+      throw new RelayReceiverError('retry later', { relayError: { code: RELAY_ERROR.admission, retryAfterMilliseconds: 1_000 } })
+    },
+    close: async () => undefined,
+  })
+  await expect(task).rejects.toMatchObject({ name: 'AbortError' })
+  expect(states.at(-2)).toMatchObject({ kind: 'waiting', reason: 'server' })
+  expect(states.at(-1)).toEqual({ kind: 'paused', reason: 'timeout' })
+})
+
 it('reports a timeout on an expired handshake window', async () => {
   vi.useFakeTimers()
   vi.setSystemTime(0)
