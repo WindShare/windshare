@@ -131,9 +131,9 @@ func TestBlockDecodeRecognizesEncoderOutputAtEveryHeadWidth(t *testing.T) {
 func TestBlockDecodeFallbackKeepsGeneralDecision(t *testing.T) {
 	descriptor := blockDescriptor(t, 2*catalog.MinChunkSize+300, catalog.MinChunkSize)
 	valid, data := encodedBlock(t, descriptor, 2)
-	prefix, err := blockPrefix(descriptor, 2, uint32(len(data)))
-	if err != nil || !bytes.HasPrefix(valid, prefix) {
-		t.Fatalf("prefix = %x, err = %v", prefix, err)
+	prefix := appendBlockPrefix(nil, descriptor, 2, uint32(len(data)))
+	if !bytes.HasPrefix(valid, prefix) {
+		t.Fatalf("prefix = %x not a prefix of encoded block", prefix)
 	}
 	type candidate struct {
 		name  string
