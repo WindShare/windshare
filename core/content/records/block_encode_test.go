@@ -100,10 +100,34 @@ func TestBlockEncodeMatchesGeneralEncoderAtEveryIndexWidth(t *testing.T) {
 	}
 }
 
+func fuzzBlockIdentity[T ~[catalog.IdentityBytes]byte](start byte, seed []byte) T {
+	var id T
+	for i := range id {
+		id[i] = start + byte(i)
+		if len(seed) > 0 {
+			id[i] ^= seed[i%len(seed)]
+		}
+	}
+	// A seed matching the mask must still reach the encoder with a valid descriptor.
+	if id == (T{}) {
+		id[0] = start
+	}
+	return id
+}
+
 func FuzzBlockEncodeMatchesGeneralEncoder(f *testing.F) {
+	const (
+		shareStart    = 1
+		fileStart     = shareStart + catalog.IdentityBytes
+		revisionStart = fileStart + catalog.IdentityBytes
+	)
 	f.Add([]byte{1, 2, 3, 4}, uint64(0), []byte("hello"))
 	f.Add([]byte{9, 8, 7, 6}, uint64(24), bytes.Repeat([]byte{0xab}, 256))
-	f.Add([]byte{5, 4, 3, 2}, uint64(math.MaxUint32)+7, bytes.Repeat([]byte{0xcd}, 70_000))
+	f.Add([]byte{5, 4, 3, 2}, uint64(math.MaxUint32)+7, bytes.Repeat([]byte{0xcd}, maxFuzzEncodePayloadBytes))
+	for _, start := range []byte{shareStart, fileStart, revisionStart} {
+		mask := fuzzBlockIdentity[[catalog.IdentityBytes]byte](start, nil)
+		f.Add(mask[:], uint64(0), []byte{42})
+	}
 	f.Fuzz(func(t *testing.T, idSeed []byte, index uint64, payload []byte) {
 		// Cap payloads well below MaxChunkSize so fuzzing keeps its throughput.
 		// 70,000 bytes exceeds 65,535, so every reachable byte-string head width
@@ -112,18 +136,9 @@ func FuzzBlockEncodeMatchesGeneralEncoder(f *testing.F) {
 		if len(payload) == 0 || len(payload) > maxFuzzEncodePayloadBytes {
 			return
 		}
-		var share catalog.ShareInstance
-		var file catalog.FileID
-		var revision content.FileRevision
-		for i := range share {
-			var b byte
-			if len(idSeed) > 0 {
-				b = idSeed[i%len(idSeed)]
-			}
-			share[i] = b ^ byte(i+1)
-			file[i] = b ^ byte(i+17)
-			revision[i] = b ^ byte(i+33)
-		}
+		share := fuzzBlockIdentity[catalog.ShareInstance](shareStart, idSeed)
+		file := fuzzBlockIdentity[catalog.FileID](fileStart, idSeed)
+		revision := fuzzBlockIdentity[content.FileRevision](revisionStart, idSeed)
 		geometry, err := content.NewFileGeometry(uint64(len(payload)), catalog.MaxChunkSize)
 		if err != nil {
 			t.Fatal(err)
@@ -172,8 +187,8 @@ func TestBlockPrefixFitsStackBufferAtWorstCase(t *testing.T) {
 // Encoded objects are immutable payloads held by the sender cache, so neither
 // the record nor a later encoding may share bytes with a returned object.
 func TestEncodedBlockDoesNotAliasRecordOrLaterEncodings(t *testing.T) {
-	descriptor := blockDescriptor(t, 300, catalog.MinChunkSize)
-	_, data := encodedBlock(t, descriptor, 0)
+	data := []byte("cached block payload")
+	descriptor := blockDescriptor(t, uint64(len(data)), catalog.MinChunkSize)
 	record, err := NewBlockRecord(descriptor, 0, data)
 	if err != nil {
 		t.Fatal(err)
@@ -183,17 +198,17 @@ func TestEncodedBlockDoesNotAliasRecordOrLaterEncodings(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := bytes.Clone(first)
+	second, err := (Encoder{}).EncodeBlock(record)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := range first {
 		first[i] ^= 0xff
 	}
 	if !bytes.Equal(record.Data(), data) {
 		t.Fatal("mutating the encoded block changed record.Data()")
 	}
-	second, err := (Encoder{}).EncodeBlock(record)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if !bytes.Equal(second, original) {
-		t.Fatal("a later EncodeBlock returned bytes changed by mutating an earlier result")
+		t.Fatal("mutating the first encoding changed the second")
 	}
 }
