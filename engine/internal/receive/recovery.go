@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -325,12 +326,13 @@ func (outcome RecoveryOutcome) Retryable() bool {
 // Cause stays internal to package engine, which projects it into a closed
 // engine.Failure before invoking caller callbacks.
 type Pause struct {
-	Operation    receivecontract.OperationID
-	Recovery     RecoveryOutcome
-	Actions      []RecoveryAction
-	ItemFailures ItemFailures
-	Transfer     transfer.JobResult
-	Cause        error
+	RelayRetryAfter time.Duration
+	Operation       receivecontract.OperationID
+	Recovery        RecoveryOutcome
+	Actions         []RecoveryAction
+	ItemFailures    ItemFailures
+	Transfer        transfer.JobResult
+	Cause           error
 }
 
 func (pause Pause) Allows(action RecoveryAction) bool {
@@ -484,12 +486,13 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 			return
 		}
 		paused := Pause{
-			Operation:    completed.Value.Operation,
-			Recovery:     recovery,
-			Actions:      actions,
-			ItemFailures: completed.Value.ItemFailures,
-			Transfer:     completed.Value.Transfer,
-			Cause:        completed.Err,
+			RelayRetryAfter: state.attempt.cooldowns.RetryAfter(),
+			Operation:       completed.Value.Operation,
+			Recovery:        recovery,
+			Actions:         actions,
+			ItemFailures:    completed.Value.ItemFailures,
+			Transfer:        completed.Value.Transfer,
+			Cause:           completed.Err,
 		}
 		action, err := request.OnPause(ctx, paused)
 		if ctx.Err() != nil {
@@ -502,8 +505,9 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		}
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_decision", diagnostics.Fields{
 			"operation": diagnostics.Identity(paused.Operation.Bytes()), "action": diagnostics.Text(action.String()),
-			"share_instance_id": diagnostics.Identity(state.shareInstance.Bytes()),
-			"reason":            diagnostics.Text(recovery.Reason.String()), "retention": diagnostics.Text(recovery.Retention.String()),
+			"relay_retry_after_ms": diagnostics.Millis(state.attempt.cooldowns.RetryAfter()),
+			"share_instance_id":    diagnostics.Identity(state.shareInstance.Bytes()),
+			"reason":               diagnostics.Text(recovery.Reason.String()), "retention": diagnostics.Text(recovery.Retention.String()),
 			"verified_bytes": diagnostics.Uint(paused.Transfer.Progress.VerifiedBytes),
 		}))
 		switch action {
@@ -511,6 +515,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 			return
 		case RecoveryRetry:
 			state.recordRetry()
+			deps.Recovery.Cooldowns = state.attempt.cooldowns
 			continue
 		case RecoveryDiscard:
 			_ = discardRetainedOperation(&completed, &state, control, ctx)

@@ -30,11 +30,7 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	if input.session != nil {
 		return runAttachedAttempt(ctx, input, deps, retained)
 	}
-	a := &runner{receiverRecoveryOptions: deps.Recovery, receiverPeerFactory: deps.PeerFactory, receiverDial: deps.ReceiverDial, getOutputFactory: input.output, control: deps.Control, clock: deps.Clock}
-	a.receiveCapacity = deps.Capacity
-	a.connectivityCapacity = deps.Connectivity
-	a.resolvedRelays = deps.ResolvedRelays
-	a.discovery = deps.Discovery
+	a := deps.newRunner(input.output)
 	startedAt := a.clock.Now()
 	metrics := downloadmetrics.Prepare(a.clock.Now)
 	observation := newObservation(deps.Control, deps.Control.Diagnostics.Enabled(), metrics)
@@ -45,7 +41,13 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	}
 	var settlement *SettlementInput
 	step := stepReady
-	defer func() { outcome = active.finishAttempt(ctx, settlement, step, startedAt) }()
+	var recovery *getReceiverRecovery
+	defer func() {
+		outcome = active.finishAttempt(ctx, settlement, step, startedAt)
+		if recovery != nil && (settlement == nil || !completedDirectTreeResult(settlement.Result)) {
+			outcome.cooldowns = recovery.owner.Cooldowns(recovery.config)
+		}
+	}()
 	if retained.authority == nil {
 		*retained, step = a.prepareGetOutput(ctx, input, observation)
 		if step != stepReady {
@@ -58,7 +60,11 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	// A retained output operation proves this capability already authenticated in
 	// an earlier attempt of this receive run.
 	hasRetainedOperation := active.output.operation != nil && active.output.operation.Valid()
-	active.session, step = a.connectGetReceiver(ctx, input, hasRetainedOperation, observation)
+	recovery, step = a.prepareReceiverRecovery(input, observation, nil)
+	if step != stepReady {
+		return
+	}
+	active.session, step = recovery.join(ctx, hasRetainedOperation)
 	if step != stepReady {
 		return
 	}
@@ -509,6 +515,7 @@ type preparationOutcome struct {
 // attached attempt so runOperation owns a single authoritative settlement pass
 // across auto/manual Discard, Authority.Close, and interactive retries.
 type attemptOutcome struct {
+	cooldowns   relayset.ReceiverCooldowns
 	kind        attemptOutcomeKind
 	transfer    SettlementInput
 	preparation preparationOutcome

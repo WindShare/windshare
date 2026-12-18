@@ -644,6 +644,9 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 		a.writeCompleteLine("Download paused: %s.", receivePauseReason(pause))
 	}
 	a.reportBlockedReceiveItems(pause.ItemFailures)
+	if message := humanoutput.RelayCooldownMessage(pause.RelayRetryAfter); message != "" {
+		a.writeCompleteLine("%s", message)
+	}
 	if pause.Allows(engine.ReceiveRecoveryRetry) && pause.Recovery.HasSourceDrift() {
 		a.writeCompleteLine("%s Retry can finish the rest.", partialSourceChangeNote)
 	}

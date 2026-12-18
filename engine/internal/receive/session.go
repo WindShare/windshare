@@ -169,13 +169,11 @@ func (s *Session) Run(ctx context.Context, control task.Control) task.Completion
 
 	defer func() { _ = s.teardown() }()
 
-	initial, step := a.connectGetReceiverWithProgress(
-		s.lifetime,
-		prepared,
-		false,
-		observation,
-		receiversession.CatalogScanProgressObserverFunc(s.observeCatalogScanProgress),
-	)
+	recovery, step := a.prepareReceiverRecovery(prepared, observation, receiversession.CatalogScanProgressObserverFunc(s.observeCatalogScanProgress))
+	if step != stepReady {
+		return s.failPreparation(ctx.Err(), step, observation)
+	}
+	initial, step := recovery.join(s.lifetime, false)
 	if step != stepReady {
 		return s.failPreparation(ctx.Err(), step, observation)
 	}
@@ -195,17 +193,7 @@ func (s *Session) Run(ctx context.Context, control task.Control) task.Completion
 }
 
 func (s *Session) initRuntime(control task.Control) (*runner, getObservation, *receiverContentPaths) {
-	a := &runner{
-		receiverRecoveryOptions: s.deps.Recovery,
-		receiverPeerFactory:     s.deps.PeerFactory,
-		receiverDial:            s.deps.ReceiverDial,
-		control:                 control,
-		clock:                   s.deps.Clock,
-		receiveCapacity:         s.deps.Capacity,
-		connectivityCapacity:    s.deps.Connectivity,
-		resolvedRelays:          s.deps.ResolvedRelays,
-		discovery:               s.deps.Discovery,
-	}
+	a := s.deps.newRunner(nil)
 	s.runner = a
 	// A Session multiplexes browsing, previews, and multiple attached downloads,
 	// so it must not bind a single per-download downloadmetrics.Metrics ledger.

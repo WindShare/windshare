@@ -93,17 +93,11 @@ type getReceiverRecovery struct {
 	observation getObservation
 }
 
-func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest, hasRetainedOperation bool, observation getObservation) (*getReceiverSession, stepOutcome) {
-	return a.connectGetReceiverWithProgress(ctx, request, hasRetainedOperation, observation, nil)
-}
-
-func (a *runner) connectGetReceiverWithProgress(
-	ctx context.Context,
+func (a *runner) prepareReceiverRecovery(
 	request preparedRequest,
-	hasRetainedOperation bool,
 	observation getObservation,
 	catalogProgress receiversession.CatalogScanProgressObserver,
-) (*getReceiverSession, stepOutcome) {
+) (*getReceiverRecovery, stepOutcome) {
 	options := a.receiverRecoveryOptions
 	options.WaitTimeout = request.waitTimeout
 	options.Observe = observation.receiverRecovery
@@ -118,7 +112,7 @@ func (a *runner) connectGetReceiverWithProgress(
 	if a.resolvedRelays != nil {
 		capability.Relays = a.resolvedRelays
 	}
-	recovery := &getReceiverRecovery{
+	return &getReceiverRecovery{
 		owner:       owner,
 		observation: observation,
 		config: relayset.ReceiverConfig{
@@ -142,10 +136,13 @@ func (a *runner) connectGetReceiverWithProgress(
 				observation.relayConnected(connection.Endpoint())
 			},
 		},
-	}
-	connect := owner.Join
+	}, stepReady
+}
+
+func (recovery *getReceiverRecovery) join(ctx context.Context, hasRetainedOperation bool) (*getReceiverSession, stepOutcome) {
+	connect := recovery.owner.Join
 	if hasRetainedOperation {
-		connect = owner.Rejoin
+		connect = recovery.owner.Rejoin
 	}
 	session, err := recovery.open(ctx, connect)
 	if err != nil {
@@ -154,9 +151,9 @@ func (a *runner) connectGetReceiverWithProgress(
 			// AEAD authentication. Settle both class and code here so usage exit
 			// code and failure vocabulary always stay aligned, while Rejoin keeps
 			// retries of already-opened operations on the retryable network path.
-			return nil, observation.failCode(stepInvalidRequest, FailureCapabilityInvalid, err)
+			return nil, recovery.observation.failCode(stepInvalidRequest, FailureCapabilityInvalid, err)
 		}
-		return nil, observation.fail(stepNetworkFailure, err)
+		return nil, recovery.observation.fail(stepNetworkFailure, err)
 	}
 	return session, stepReady
 }

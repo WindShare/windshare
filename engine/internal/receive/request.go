@@ -172,6 +172,21 @@ type runner struct {
 	clock                   Clock
 }
 
+func (d Dependencies) newRunner(output getOutputAuthorityFactory) *runner {
+	return &runner{
+		receiverRecoveryOptions: d.Recovery,
+		receiverPeerFactory:     d.PeerFactory,
+		receiverDial:            d.ReceiverDial,
+		control:                 d.Control,
+		clock:                   d.Clock,
+		receiveCapacity:         d.Capacity,
+		connectivityCapacity:    d.Connectivity,
+		resolvedRelays:          d.ResolvedRelays,
+		discovery:               d.Discovery,
+		getOutputFactory:        output,
+	}
+}
+
 type stepOutcome uint8
 
 const (

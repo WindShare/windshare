@@ -31,12 +31,14 @@ type ReceiveItemFailures = receive.ItemFailures
 // owns its retained output and awaits a recovery decision. Both Failure and
 // ItemFailures are closed, privacy-safe domain projections computed by Engine.
 type ReceivePause struct {
-	Operation    receivecontract.OperationID
-	Recovery     ReceiveRecoveryOutcome
-	Failure      Failure
-	Actions      []ReceiveRecoveryAction
-	ItemFailures ReceiveItemFailures
-	Transfer     transfer.JobResult
+	// RelayRetryAfter is the remaining wait at pause time when every relay is cooling down.
+	RelayRetryAfter time.Duration
+	Operation       receivecontract.OperationID
+	Recovery        ReceiveRecoveryOutcome
+	Failure         Failure
+	Actions         []ReceiveRecoveryAction
+	ItemFailures    ReceiveItemFailures
+	Transfer        transfer.JobResult
 }
 
 func (pause ReceivePause) Allows(action ReceiveRecoveryAction) bool {
@@ -242,12 +244,13 @@ func cloneLink(value link.Link) link.Link {
 func projectReceivePause(paused receive.Pause) ReceivePause {
 	failure, _ := DescribeFailure(paused.Cause)
 	return ReceivePause{
-		Operation:    paused.Operation,
-		Recovery:     paused.Recovery,
-		Failure:      failure,
-		Actions:      paused.Actions,
-		ItemFailures: paused.ItemFailures,
-		Transfer:     paused.Transfer,
+		RelayRetryAfter: paused.RelayRetryAfter,
+		Operation:       paused.Operation,
+		Recovery:        paused.Recovery,
+		Failure:         failure,
+		Actions:         paused.Actions,
+		ItemFailures:    paused.ItemFailures,
+		Transfer:        paused.Transfer,
 	}
 }
 
