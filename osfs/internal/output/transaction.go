@@ -392,8 +392,9 @@ func (tx *fileTransaction) persistCheckpointLocked(closing bool) error {
 	if err != nil {
 		return err
 	}
+	verifiedEnd := maxRangeEnd(ranges)
 	if !info.Mode().IsRegular() || info.Size() < 0 ||
-		uint64(info.Size()) < maxRangeEnd(ranges) || uint64(info.Size()) > tx.exactSize {
+		uint64(info.Size()) < verifiedEnd || uint64(info.Size()) > tx.exactSize {
 		return errStageSizeMismatch
 	}
 	fp, err := sampleStageRangesFingerprint(tx.stage.File(), ranges)
@@ -402,9 +403,9 @@ func (tx *fileTransaction) persistCheckpointLocked(closing bool) error {
 	}
 	partial := newPartialEntry(tx.binding, tx.canonicalPath, tx.stage.Name())
 	if closing {
-		extent := maxRangeEnd(ranges)
-		if tx.stage.ownership == stageRecovered {
-			extent = uint64(info.Size())
+		extent, err := tx.closedExtentLocked(verifiedEnd, info)
+		if err != nil {
+			return err
 		}
 		partial.ClosedExtent = &extent
 	}

@@ -105,6 +105,56 @@ func TestDiscardPrivateWriterAcrossInterruptions(t *testing.T) {
 	}
 }
 
+func TestDiscardShortWriteAfterAcceptedRange(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		checkpoint bool
+		offset     int64
+		external   bool
+	}{
+		{name: "first checkpoint on pause", offset: 4},
+		{name: "seal existing checkpoint", checkpoint: true, offset: 64},
+		{name: "unexplained growth before pause", offset: 4, external: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			d := newStagedDownload(t, 2*SmallFileThreshold)
+			tx := d.begin(t, 0)
+			if err := tx.WriteRange(ctx, 0, []byte("data")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.checkpoint {
+				if _, err := tx.Checkpoint(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Only the writer sees the prefix that reached disk before an
+			// error. The transaction cannot accept the incomplete range.
+			stage := &tx.(*fileTransaction).stage
+			if err := stage.WriteAt([]byte("ab"), tc.offset); err != nil {
+				t.Fatal(err)
+			}
+			if tc.external {
+				if _, err := stage.File().WriteAt([]byte("extra"), tc.offset+2); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.pauseAndClose(t)
+			inv, err := ListOperations(ctx, d.root)
+			if err != nil || len(inv.Summaries()) != 1 || inv.Summaries()[0].StagedBytes() != 4 {
+				t.Fatalf("want only the accepted range after restart, got %+v, %v", inv, err)
+			}
+			if tc.external {
+				requireUnresolvedDiscard(t, d)
+				requireScratchContents(t, d.part, "dataabextra")
+				return
+			}
+			discardScratchAndCheck(t, d, d.part)
+		})
+	}
+}
+
 func TestDiscardSupersededStageAfterCompaction(t *testing.T) {
 	t.Parallel()
 	for _, kind := range []string{"partial", "publishing"} {

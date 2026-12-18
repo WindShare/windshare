@@ -336,18 +336,33 @@ func (tx *fileTransaction) closeStageForPauseLocked() error {
 	return tx.finishPrivateStageLocked(persistErr)
 }
 
-func (tx *fileTransaction) sealCheckpointLocked() error {
-	extent := maxRangeEnd(tx.persisted.Ranges())
-	if tx.stage.ownership == stageRecovered {
-		// A recovered writer may still have a crash tail even when the
-		// new session paused before accepting another range.
-		info, err := tx.stage.File().Stat()
-		if err != nil {
-			return err
+// A short write can extend the stage without advancing verified progress.
+// Only a recovered stage can also carry a tail from a previous writer.
+func (tx *fileTransaction) closedExtentLocked(verifiedEnd uint64, info fs.FileInfo) (uint64, error) {
+	switch tx.stage.ownership {
+	case stageCreated:
+		if end, ok := tx.stage.WriterExtent(); ok {
+			return end, nil
+		}
+	case stageRecovered:
+		if info == nil {
+			var err error
+			info, err = tx.stage.File().Stat()
+			if err != nil {
+				return 0, err
+			}
 		}
 		if info.Size() >= 0 && uint64(info.Size()) <= tx.exactSize {
-			extent = max(extent, uint64(info.Size()))
+			return max(verifiedEnd, uint64(info.Size())), nil
 		}
+	}
+	return verifiedEnd, nil
+}
+
+func (tx *fileTransaction) sealCheckpointLocked() error {
+	extent, err := tx.closedExtentLocked(maxRangeEnd(tx.persisted.Ranges()), nil)
+	if err != nil {
+		return err
 	}
 	return tx.session.op.journal.setClosedExtent(tx.canonicalPath, tx.stage.Name(), &extent)
 }

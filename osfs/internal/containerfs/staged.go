@@ -130,13 +130,22 @@ func (s *StagedFile) VerifySize(expected uint64) error {
 	return nil
 }
 
+// WriterExtent bounds the growth explained by this exclusive writer. A
+// reopened handle cannot account for bytes left by an earlier writer.
+func (s *StagedFile) WriterExtent() (uint64, bool) {
+	if s.file == nil || s.writerExtent == unknownWriterExtent {
+		return 0, false
+	}
+	return uint64(s.writerExtent), true
+}
+
 // CreatedSize rejects changes made outside the exclusive writer, including
 // growth between a failed unlink and saving its retry evidence.
 func (s *StagedFile) CreatedSize() (uint64, error) {
-	if s.file == nil || s.writerExtent == unknownWriterExtent {
+	size, ok := s.WriterExtent()
+	if !ok {
 		return 0, fs.ErrInvalid
 	}
-	size := uint64(s.writerExtent)
 	return size, s.VerifySize(size)
 }
 
@@ -160,8 +169,8 @@ func (s *StagedFile) AbortCreation() error {
 // An unopened slot owns nothing and can only be retired while vacant.
 func (s *StagedFile) Retire() error {
 	if s.file != nil {
-		if s.writerExtent != unknownWriterExtent {
-			if err := s.VerifySize(uint64(s.writerExtent)); err != nil {
+		if size, ok := s.WriterExtent(); ok {
+			if err := s.VerifySize(size); err != nil {
 				return err
 			}
 		}
