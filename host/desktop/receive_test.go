@@ -961,7 +961,7 @@ func TestReceiveClearCompletedAndPriorityOrdering(t *testing.T) {
 			state:           recovery.OperationResumable,
 			destinationName: "small.bin",
 			entryKind:       recovery.OperationKindFile,
-			stagedBytes:     1_000,
+			receiveProgress: progressFromInventory(&recovery.RetainedMetadata{StagedBytes: 1_000}),
 		},
 		{
 			root:            "/tmp",
@@ -969,7 +969,7 @@ func TestReceiveClearCompletedAndPriorityOrdering(t *testing.T) {
 			state:           recovery.OperationResumable,
 			destinationName: "large.bin",
 			entryKind:       recovery.OperationKindFile,
-			stagedBytes:     9_000,
+			receiveProgress: progressFromInventory(&recovery.RetainedMetadata{StagedBytes: 9_000}),
 		},
 	}
 	app.mu.Unlock()

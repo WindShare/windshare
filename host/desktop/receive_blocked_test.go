@@ -36,8 +36,9 @@ func TestResumeAfterBusyPreparationKeepsSelectedOperation(t *testing.T) {
 	const saved = 16 << 10
 	tr := &receiveTransferRecord{
 		id: "redownload", receiveOpID: id, destinationRoot: root, destination: destination,
-		retention: engine.ReceiveRetentionCheckpoints, completedBytes: saved, restartReusableBytes: saved,
-		state: ReceiveTransferPreparing, activeAdmission: engine.ReceiveResumeExisting, task: task,
+		retention:       engine.ReceiveRetentionCheckpoints,
+		receiveProgress: receiveProgress{checkpoint: checkpointPresent, completedBytes: saved, restartReusableBytes: saved},
+		state:           ReceiveTransferPreparing, activeAdmission: engine.ReceiveResumeExisting, task: task,
 	}
 	busy, err := fault.NewOutput(fault.ScopeOutputPause, fault.OutputFileAlreadyActive)
 	if err != nil {
@@ -93,7 +94,10 @@ func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
 		t.Cleanup(func() { _ = app.close() })
 		tr := newReceiveTransferFromRetained(&retainedReceiveRecord{
 			root: root, opID: id, shareInstance: catalog.ShareInstance{1},
-			physicalName: "photos-2", publishedFiles: 2, publishedBytes: published, stagedBytes: staged,
+			physicalName: "photos-2",
+			receiveProgress: progressFromInventory(&recovery.RetainedMetadata{
+				PublishedFiles: 2, PublishedBytes: published, StagedBytes: staged,
+			}),
 		})
 		task := newFakeReceiveTask("resume", root)
 		tr.task, tr.activeAdmission, tr.state = task, engine.ReceiveResumeExisting, ReceiveTransferPreparing

@@ -176,6 +176,16 @@ func (c ReceiveContinuation) cannotContinueOnLink() bool {
 	return c == ReceiveContinuationShareStopped || c == ReceiveContinuationSourceChanged
 }
 
+// A retained task can have no measured progress yet. Only an idle inventory
+// can prove it is empty, since a new attempt may not have opened its files.
+type CheckpointProgress string
+
+const (
+	checkpointUnknown CheckpointProgress = ""
+	checkpointEmpty   CheckpointProgress = "empty"
+	checkpointPresent CheckpointProgress = "present"
+)
+
 type ReceiveView struct {
 	OperationID          string                   `json:"operation_id"`
 	ReceiveOperationID   string                   `json:"receive_operation_id,omitempty"`
@@ -201,6 +211,7 @@ type ReceiveView struct {
 	CompletedBytes       uint64                   `json:"completed_bytes"`
 	RestartReusableBytes uint64                   `json:"restart_reusable_bytes,omitempty"`
 	UnverifiedBytes      uint64                   `json:"unverified_bytes,omitempty"`
+	CheckpointProgress   CheckpointProgress       `json:"checkpoint_progress,omitempty"`
 	BytesPerSecond       uint64                   `json:"bytes_per_second"`
 	DiscoveryComplete    bool                     `json:"discovery_complete"`
 	CountersExact        bool                     `json:"counters_exact"`

@@ -1,0 +1,158 @@
+package desktop
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
+)
+
+func TestResumeBeforeFileDiscoveryKeepsSavedProgress(t *testing.T) {
+	const saved = 50 << 30
+	const total = 2 * saved
+	op := recovery.Operation{
+		ID: receivecontract.OperationID{1}, State: recovery.OperationResumable,
+		Retained: &recovery.RetainedMetadata{
+			EntryKind: recovery.OperationKindFile, StagedBytes: saved, PartialTotalBytes: total,
+		},
+	}
+	for _, outcome := range []engine.Outcome{engine.OutcomeCancelled, engine.OutcomeFailed} {
+		t.Run(outcome.String(), func(t *testing.T) {
+			app := &Application{}
+			tr := newReceiveTransferFromRetained(retainedRecordFromOperation("downloads", op))
+			task := newFakeReceiveTask("resume", tr.destinationRoot)
+			tr.task, tr.activeAdmission = task, engine.ReceiveResumeExisting
+			app.receives = map[string]*receiveTransferRecord{tr.id: tr}
+			task.state.Operation = op.ID
+			task.state.Progress = transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryOpen, CountersExact: true}
+			check := func() ReceiveView {
+				t.Helper()
+				view := app.projectReceivesLocked()[0]
+				if view.CompletedBytes != saved || view.RestartReusableBytes != saved ||
+					view.DiscoveredBytes != total || !view.DiscoveryComplete || view.CheckpointProgress != checkpointPresent {
+					t.Fatalf("lost saved progress before discovery: %+v", view)
+				}
+				return view
+			}
+			if v := check(); v.CanDiscard || !v.CanPause {
+				t.Fatalf("unexpected live actions: %+v", v)
+			}
+			result := engine.TaskResult[engine.ReceiveResult]{Outcome: outcome}
+			result.Value.Operation = op.ID
+			result.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
+			result.Value.Recovery.Reason = engine.ReceiveRecoveryTransferFailure
+			if outcome == engine.OutcomeCancelled {
+				if err := app.receivePauseLocked(Request{OperationID: tr.id}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				result.FailureClass = engine.FailureNetwork
+				result.Err = errors.New("network unavailable")
+			}
+			task.finish(result)
+			if v := check(); !v.CanDiscard || !v.CanRedownload || (v.State == ReceiveTransferPaused) != (outcome == engine.OutcomeCancelled) {
+				t.Fatalf("wrong settlement: %+v", v)
+			}
+		})
+	}
+}
+
+func TestIdleInventoryReplacesProgressOnlyWithMatchingEvidence(t *testing.T) {
+	const root = "downloads"
+	id := receivecontract.OperationID{1}
+	tr := &receiveTransferRecord{id: "row", destinationRoot: root, receiveOpID: id, state: ReceiveTransferPaused,
+		retention: engine.ReceiveRetentionCheckpoints}
+	app := &Application{receives: map[string]*receiveTransferRecord{tr.id: tr}}
+	op := recovery.Operation{ID: id, State: recovery.OperationResumable, Retained: &recovery.RetainedMetadata{
+		StagedBytes: 500, PublishedFiles: 2, PublishedBytes: 100,
+	}}
+	refresh := func(dir string) {
+		app.applyRetainedSnapshotLocked(dir, recovery.Snapshot{Operations: []recovery.Operation{op}})
+	}
+	check := func(saved, files uint64, progress CheckpointProgress) {
+		t.Helper()
+		v := projectReceiveView(tr)
+		if v.CompletedBytes != saved || v.RestartReusableBytes != saved || v.PublishedFiles != files || v.CheckpointProgress != progress {
+			t.Fatalf("want %d saved, %d delivered, %s, got %+v", saved, files, progress, v)
+		}
+	}
+	check(0, 0, checkpointUnknown)
+	refresh(root)
+	check(600, 2, checkpointPresent)
+	op.Retained.StagedBytes = 20
+	refresh("another-root")
+	check(600, 2, checkpointPresent)
+	op.Running = true
+	refresh(root)
+	check(600, 2, checkpointPresent)
+	op.Running = false
+	tr.admitting = true
+	refresh(root)
+	check(600, 2, checkpointPresent)
+	tr.admitting = false
+	refresh(root)
+	check(120, 2, checkpointPresent)
+	op.Retained = nil
+	refresh(root)
+	check(120, 2, checkpointPresent)
+	op.Retained = &recovery.RetainedMetadata{PublishedFiles: 1}
+	refresh(root)
+	check(0, 1, checkpointPresent)
+	op.State = recovery.OperationIncomplete
+	op.Retained = &recovery.RetainedMetadata{}
+	refresh(root)
+	check(0, 0, checkpointEmpty)
+}
+
+func TestCheckpointEmptyRequiresCurrentIdleInventory(t *testing.T) {
+	const root = "downloads"
+	first := make(chan struct{})
+	release := make(chan struct{})
+	op := recovery.Operation{ID: receivecontract.OperationID{1}, State: recovery.OperationIncomplete,
+		Retained: &recovery.RetainedMetadata{}}
+	empty := recovery.Snapshot{Operations: []recovery.Operation{op}}
+	app := newApplication("scan", dependencies{
+		log:   func(string, any) {},
+		close: func(context.Context) error { return nil },
+		listRetainedReceives: func(ctx context.Context, _ string) (recovery.Snapshot, error) {
+			select {
+			case <-first:
+				return recovery.Snapshot{}, errors.New("read failed")
+			default:
+				close(first)
+				select {
+				case <-release:
+					return empty, nil
+				case <-ctx.Done():
+					return recovery.Snapshot{}, ctx.Err()
+				}
+			}
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+	app.mu.Lock()
+	app.retainedRoot = root
+	app.applyRetainedSnapshotLocked(root, empty)
+	tr := newReceiveTransferFromRetained(app.retainedOps[0])
+	tr.state = ReceiveTransferPaused
+	app.receives[tr.id] = tr
+	app.scheduleRetainedRefreshLocked()
+	app.mu.Unlock()
+	<-first
+	pending := app.snapshot().Receives[0]
+	app.mu.Lock()
+	app.scheduleRetainedRefreshLocked()
+	app.mu.Unlock()
+	close(release)
+	app.work.Wait()
+	failed := app.snapshot().Receives[0]
+	for _, v := range []ReceiveView{pending, failed} {
+		if !v.CanDiscard || v.CheckpointProgress != checkpointUnknown {
+			t.Fatalf("stale zero authorized discard: %+v", v)
+		}
+	}
+}

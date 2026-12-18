@@ -33,7 +33,8 @@ func TestUnverifiedCheckpointDoesNotInflateReceiveProgress(t *testing.T) {
 	check := func(saved, unverified uint64) {
 		t.Helper()
 		views := app.projectReceivesLocked()
-		if len(views) != 1 || !views[0].CanDiscard || views[0].UnverifiedBytes != unverified ||
+		if len(views) != 1 || !views[0].CanDiscard || views[0].CheckpointProgress != checkpointPresent ||
+			views[0].UnverifiedBytes != unverified ||
 			views[0].CompletedBytes != saved || views[0].RestartReusableBytes != saved || views[0].DiscoveredBytes != 10 {
 			t.Fatalf("expected %d saved, %d unverified, got %+v", saved, unverified, views)
 		}

@@ -29,33 +29,29 @@ type receiveRestartRequest struct {
 }
 
 type receiveTransferRecord struct {
-	id                       string
-	hasRequestDigest         bool
-	requestDigest            downloadDigest
-	sessionID                string
-	shareInstance            catalog.ShareInstance
-	singleFileShare          bool
-	capability               link.Link
-	connectivity             engine.ConnectivityPolicy
-	only                     []string
-	selection                *transfer.SelectionRules
-	selectionRules           transfer.SelectionRules
-	displayName              string
-	displayKind              string
-	destinationRoot          string
-	destination              string
-	destinationAdjusted      bool
-	createdAt                time.Time
-	receiveOpID              receivecontract.OperationID
-	state                    ReceiveTransferState
-	contentPath              engine.ContentPath
-	discoveredFiles          uint64
-	discoveredBytes          uint64
-	publishedFiles           uint64
-	publishedBytes           uint64
-	completedBytes           uint64
-	restartReusableBytes     uint64
-	unverifiedBytes          uint64
+	id                  string
+	hasRequestDigest    bool
+	requestDigest       downloadDigest
+	sessionID           string
+	shareInstance       catalog.ShareInstance
+	singleFileShare     bool
+	capability          link.Link
+	connectivity        engine.ConnectivityPolicy
+	only                []string
+	selection           *transfer.SelectionRules
+	selectionRules      transfer.SelectionRules
+	displayName         string
+	displayKind         string
+	destinationRoot     string
+	destination         string
+	destinationAdjusted bool
+	createdAt           time.Time
+	receiveOpID         receivecontract.OperationID
+	state               ReceiveTransferState
+	contentPath         engine.ContentPath
+	discoveredFiles     uint64
+	discoveredBytes     uint64
+	receiveProgress
 	bytesPerSecond           uint64
 	discoveryComplete        bool
 	countersExact            bool
@@ -293,6 +289,7 @@ func (tr *receiveTransferRecord) clearRetainedProgress() {
 	tr.retention = engine.ReceiveRetentionNone
 	tr.restartReusableBytes = 0
 	tr.unverifiedBytes = 0
+	tr.checkpoint = checkpointUnknown
 }
 
 func (a *Application) refreshLinkExhaustedContinuationLocked(tr *receiveTransferRecord) {
@@ -380,9 +377,7 @@ func restoredRedownloadFailureState(tr *receiveTransferRecord, prevState Receive
 func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 	tr.receiveOpID = receivecontract.OperationID{}
 	tr.clearRetainedProgress()
-	tr.completedBytes = 0
-	tr.publishedFiles = 0
-	tr.publishedBytes = 0
+	tr.receiveProgress = receiveProgress{}
 	a.resetReceiveForRestartLocked(tr)
 	candidate := a.findAttachableSessionLocked(tr.sessionID, tr.shareInstance, tr.connectivity)
 	if candidate != nil {
@@ -541,7 +536,7 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 	}
 	if !snap.Operation.IsZero() {
 		if tr.receiveOpID != snap.Operation {
-			tr.unverifiedBytes = 0
+			tr.clearRetainedProgress()
 		}
 		tr.receiveOpID = snap.Operation
 		a.evictSupersededReceiveOpLocked(tr)
@@ -578,7 +573,8 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 	// Until a resume opens the selected operation, zero counters describe only
 	// this attempt. Even when retry is impossible, the previous checkpoint
 	// still needs inspection or cleanup unless lookup found no match.
-	if tr.activeAdmission == engine.ReceiveResumeExisting && tr.retention.HasRetainedOutput() && snap.Operation.IsZero() {
+	resuming := tr.activeAdmission == engine.ReceiveResumeExisting && tr.retention.HasRetainedOutput()
+	if resuming && snap.Operation.IsZero() {
 		if snap.Result == nil {
 			return
 		}
@@ -598,16 +594,17 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 		tr.destination = snap.Destination
 		tr.destinationAdjusted = snap.DestinationAdjusted
 	}
-	p := snap.Progress
-	tr.discoveredFiles = p.DiscoveredFiles
-	tr.discoveredBytes = p.DiscoveredBytes
-	tr.publishedFiles = p.PublishedFiles
-	tr.publishedBytes = p.PublishedBytes
-	tr.completedBytes = p.CompletedBytes()
-	tr.restartReusableBytes = p.RestartReusableBytes
-	tr.discoveryComplete = p.Discovery == transfer.DiscoveryComplete
-	tr.countersExact = p.CountersExact
-	tr.sourceOmittedEntries = p.SourceOmittedEntries
+	// Opening the tree precedes file discovery. Until the attempt reports
+	// file evidence, its zero counters say nothing about the selected task.
+	if !resuming || !tr.retention.HasRetainedOutput() || hasFileEvidence(snap.Progress) {
+		tr.applyAttemptProgress(snap.Progress)
+	}
+	if snap.Result != nil {
+		tr.checkpoint = checkpointUnknown
+		if tr.retention == engine.ReceiveRetentionCheckpoints && tr.hasProgressAtRisk() {
+			tr.checkpoint = checkpointPresent
+		}
+	}
 }
 
 func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult]) {

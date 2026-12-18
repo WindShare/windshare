@@ -107,6 +107,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		CompletedBytes:       tr.completedBytes,
 		RestartReusableBytes: reusableBytes,
 		UnverifiedBytes:      tr.unverifiedBytes,
+		CheckpointProgress:   tr.checkpoint,
 		BytesPerSecond:       tr.bytesPerSecond,
 		DiscoveryComplete:    tr.discoveryComplete,
 		CountersExact:        tr.countersExact,
@@ -154,29 +155,76 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	return view
 }
 
-// A checkpoint awaiting verification matters for discard, but contributes
-// only its file size to the known total until the original is recognized.
-func (r *retainedReceiveRecord) savedBytes() uint64 {
-	return r.withPublishedBytes(r.stagedBytes)
+// Attempt counters can start at zero even when the selected operation holds
+// data. Checkpoint evidence describes what retiring the operation could lose.
+type receiveProgress struct {
+	publishedFiles       uint64
+	publishedBytes       uint64
+	completedBytes       uint64
+	restartReusableBytes uint64
+	unverifiedBytes      uint64
+	checkpoint           CheckpointProgress
 }
 
-func (r *retainedReceiveRecord) knownTotalBytes() uint64 {
-	return r.withPublishedBytes(r.partialTotalBytes)
+func progressFromInventory(meta *recovery.RetainedMetadata) receiveProgress {
+	if meta == nil {
+		return receiveProgress{checkpoint: checkpointUnknown}
+	}
+	saved := sumReceiveBytes(meta.PublishedBytes, meta.StagedBytes)
+	progress := receiveProgress{
+		publishedFiles:       meta.PublishedFiles,
+		publishedBytes:       meta.PublishedBytes,
+		completedBytes:       saved,
+		restartReusableBytes: saved,
+		unverifiedBytes:      meta.UnverifiedBytes,
+		checkpoint:           checkpointEmpty,
+	}
+	// A delivery receipt can skip a zero-byte file. A guarded checkpoint can
+	// become usable again, but must not inflate the displayed byte count.
+	if progress.hasProgressAtRisk() {
+		progress.checkpoint = checkpointPresent
+	}
+	return progress
 }
 
-func (r *retainedReceiveRecord) withPublishedBytes(bytes uint64) uint64 {
-	if bytes > ^uint64(0)-r.publishedBytes {
+func (p receiveProgress) hasProgressAtRisk() bool {
+	return p.publishedFiles > 0 || p.publishedBytes > 0 || p.restartReusableBytes > 0 || p.unverifiedBytes > 0
+}
+
+func sumReceiveBytes(left, right uint64) uint64 {
+	if right > ^uint64(0)-left {
 		return ^uint64(0)
 	}
-	return r.publishedBytes + bytes
+	return left + right
 }
 
-func (tr *receiveTransferRecord) applyRetainedProgress(ret *retainedReceiveRecord) {
-	tr.publishedFiles = ret.publishedFiles
-	tr.publishedBytes = ret.publishedBytes
-	tr.completedBytes = ret.savedBytes()
-	tr.restartReusableBytes = tr.completedBytes
-	tr.unverifiedBytes = ret.unverifiedBytes
+func hasFileEvidence(p transfer.ReceiveProgressSnapshot) bool {
+	return p.DiscoveredFiles != 0 || p.PublishedFiles != 0 || p.CompletedBytes() != 0 || p.RestartReusableBytes != 0
+}
+
+func (tr *receiveTransferRecord) applyAttemptProgress(p transfer.ReceiveProgressSnapshot) {
+	tr.discoveredFiles = p.DiscoveredFiles
+	tr.discoveredBytes = p.DiscoveredBytes
+	tr.publishedFiles = p.PublishedFiles
+	tr.publishedBytes = p.PublishedBytes
+	tr.completedBytes = p.CompletedBytes()
+	tr.restartReusableBytes = p.RestartReusableBytes
+	tr.discoveryComplete = p.Discovery == transfer.DiscoveryComplete
+	tr.countersExact = p.CountersExact
+	tr.sourceOmittedEntries = p.SourceOmittedEntries
+}
+
+func (tr *receiveTransferRecord) applyInventoryProgress(ret *retainedReceiveRecord) {
+	if !tr.retention.HasRetainedOutput() || ret.checkpoint == checkpointUnknown {
+		return
+	}
+	tr.receiveProgress = ret.receiveProgress
+	// A directory inventory only accounts for files in the journal. It does
+	// not describe all the children that remain to be discovered.
+	if ret.entryKind == recovery.OperationKindFile && ret.knownTotalBytes > 0 {
+		tr.discoveredBytes = ret.knownTotalBytes
+		tr.discoveryComplete = true
+	}
 }
 
 func (tr *receiveTransferRecord) markDelivered(runtimeCleanupErr *Failure) {
@@ -217,7 +265,7 @@ func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransfer
 		selectionCopy = &copied
 		selectionRules = copied
 	}
-	knownTotal := ret.knownTotalBytes()
+	knownTotal := ret.knownTotalBytes
 	tr := &receiveTransferRecord{
 		id:                ret.viewID(),
 		shareInstance:     ret.shareInstance,
@@ -229,10 +277,10 @@ func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransfer
 		destination:       ret.destinationPath(),
 		receiveOpID:       ret.opID,
 		retention:         engine.ReceiveRetentionCheckpoints,
+		receiveProgress:   ret.receiveProgress,
 		discoveredBytes:   knownTotal,
 		discoveryComplete: ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
 	}
-	tr.applyRetainedProgress(ret)
 	if delivery := ret.delivery; delivery != nil {
 		tr.retainedOrigin = true
 		tr.discoveredFiles = ret.publishedFiles
@@ -253,8 +301,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		}
 		return projectReceiveView(tr)
 	}
-	saved := ret.savedBytes()
-	knownTotal := ret.knownTotalBytes()
+	knownTotal := ret.knownTotalBytes
 	view := ReceiveView{
 		OperationID:          ret.viewID(),
 		ReceiveOperationID:   encodeIdentity(ret.opID[:]),
@@ -265,9 +312,10 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		DestinationRoot:      ret.root,
 		PublishedFiles:       ret.publishedFiles,
 		PublishedBytes:       ret.publishedBytes,
-		CompletedBytes:       saved,
-		RestartReusableBytes: saved,
+		CompletedBytes:       ret.completedBytes,
+		RestartReusableBytes: ret.restartReusableBytes,
 		UnverifiedBytes:      ret.unverifiedBytes,
+		CheckpointProgress:   ret.checkpoint,
 		DiscoveredBytes:      knownTotal,
 		DiscoveryComplete:    ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
 		CleanupError:         cloneFailure(ret.cleanupErr),

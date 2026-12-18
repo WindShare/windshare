@@ -329,6 +329,17 @@ pub enum ReceiveCleanupScope {
     Runtime,
 }
 
+/// A missing or unreadable inventory cannot authorize a silent discard.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveCheckpointProgress {
+    #[default]
+    Unknown,
+    Empty,
+    /// Includes guarded checkpoints that are not yet reusable.
+    Present,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveTransfer {
@@ -377,6 +388,8 @@ pub struct ReceiveTransfer {
     /// Historical checkpoints that retry must verify before crediting progress.
     #[serde(default)]
     pub unverified_bytes: u64,
+    #[serde(default)]
+    pub checkpoint_progress: ReceiveCheckpointProgress,
     #[serde(default)]
     pub bytes_per_second: u64,
     #[serde(default)]
@@ -476,16 +489,13 @@ impl ReceiveTransfer {
             || (!self.is_active() && !self.external_running && self.published_files > 0)
     }
 
-    /// Both Discard and Redownload retire the entire task. An original file
-    /// restored before retry can be deleted even while its progress is hidden.
+    /// Discard and Redownload retire the same operation. Retry cleanup has
+    /// already crossed that boundary, and exhausted links cannot reuse progress.
     pub fn should_confirm_discard(&self) -> bool {
         self.can_discard
             && !self.is_cleanup_pending()
             && !self.continuation.cannot_continue_on_link()
-            && (self.restart_reusable_bytes > 0
-                || self.completed_bytes > 0
-                || self.published_files > 0
-                || self.unverified_bytes > 0)
+            && !matches!(self.checkpoint_progress, ReceiveCheckpointProgress::Empty)
     }
 
     /// Pairs any cleanup failure with its effective scope, failing closed as

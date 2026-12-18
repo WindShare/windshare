@@ -18,25 +18,21 @@ import (
 const retainedViewIDPrefix = "retained:"
 
 type retainedReceiveRecord struct {
-	root              string
-	opID              receivecontract.OperationID
-	state             recovery.OperationState
-	attention         recovery.AttentionReason
-	running           bool
-	blockedItems      []recovery.BlockedItem
-	shareInstance     catalog.ShareInstance
-	destinationName   string
-	physicalName      string
-	entryKind         recovery.OperationKind
-	selection         *transfer.SelectionRules
-	delivery          *recovery.FinalizedDelivery
-	publishedFiles    uint64
-	publishedBytes    uint64
-	partialFiles      uint64
-	stagedBytes       uint64
-	unverifiedBytes   uint64
-	partialTotalBytes uint64
-	cleanupErr        *Failure
+	root            string
+	opID            receivecontract.OperationID
+	state           recovery.OperationState
+	attention       recovery.AttentionReason
+	running         bool
+	blockedItems    []recovery.BlockedItem
+	shareInstance   catalog.ShareInstance
+	destinationName string
+	physicalName    string
+	entryKind       recovery.OperationKind
+	selection       *transfer.SelectionRules
+	delivery        *recovery.FinalizedDelivery
+	receiveProgress
+	knownTotalBytes uint64
+	cleanupErr      *Failure
 }
 
 func retainedViewID(id receivecontract.OperationID) string {
@@ -101,6 +97,18 @@ func (a *Application) scheduleRetainedRefreshLocked() {
 		return
 	}
 	root := a.retainedRoot
+	// A CLI retry may have populated a previously empty operation. Revoke
+	// only the evidence for one-click discard until this scan succeeds.
+	for _, ret := range a.retainedOps {
+		if ret.checkpoint == checkpointEmpty {
+			ret.checkpoint = checkpointUnknown
+		}
+	}
+	for _, tr := range a.receives {
+		if tr.checkpoint == checkpointEmpty && sameDestinationRoot(tr.destinationRoot, root) {
+			tr.checkpoint = checkpointUnknown
+		}
+	}
 	a.retainedScanSeq++
 	seq := a.retainedScanSeq
 	a.work.Go(func() {
@@ -118,6 +126,7 @@ func (a *Application) scheduleRetainedRefreshLocked() {
 			}
 			f := engineFailure("retained_scan_failed", err)
 			a.deps.log("host.receive_retained_scan_failed", map[string]any{
+				"scan_seq":          seq,
 				"error_code":        f.Code,
 				"engine_error_code": f.EngineCode,
 			})
@@ -148,12 +157,16 @@ func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Sna
 
 func retainedRecordFromOperation(root string, op recovery.Operation) *retainedReceiveRecord {
 	rec := &retainedReceiveRecord{
-		root:         root,
-		opID:         op.ID,
-		state:        op.State,
-		attention:    op.Attention,
-		running:      op.Running,
-		blockedItems: slices.Clone(op.BlockedItems),
+		root:            root,
+		opID:            op.ID,
+		state:           op.State,
+		attention:       op.Attention,
+		running:         op.Running,
+		blockedItems:    slices.Clone(op.BlockedItems),
+		receiveProgress: progressFromInventory(op.Retained),
+	}
+	if op.Running || op.State == recovery.OperationNeedsAttention || op.State == recovery.OperationCleanupPending {
+		rec.checkpoint = checkpointUnknown
 	}
 	if meta := op.Retained.Clone(); meta != nil {
 		rec.shareInstance = meta.ShareInstance
@@ -162,12 +175,7 @@ func retainedRecordFromOperation(root string, op recovery.Operation) *retainedRe
 		rec.entryKind = meta.EntryKind
 		rec.selection = meta.Selection
 		rec.delivery = meta.Delivery
-		rec.publishedFiles = meta.PublishedFiles
-		rec.publishedBytes = meta.PublishedBytes
-		rec.partialFiles = meta.PartialFiles
-		rec.stagedBytes = meta.StagedBytes
-		rec.unverifiedBytes = meta.UnverifiedBytes
-		rec.partialTotalBytes = meta.PartialTotalBytes
+		rec.knownTotalBytes = sumReceiveBytes(meta.PublishedBytes, meta.PartialTotalBytes)
 	}
 	return rec
 }
@@ -621,6 +629,7 @@ func (a *Application) markReceiveAttentionLocked(
 		return
 	}
 	if !tr.receiveOpID.IsZero() {
+		tr.checkpoint = checkpointUnknown
 		switch attention {
 		case receiveAttentionCleanupPending:
 			tr.retention = engine.ReceiveRetentionCleanupPending
@@ -677,9 +686,7 @@ func (a *Application) syncOwnedReceiveRecoveryLocked() {
 		}
 		// A retry in another process may have restored or invalidated a
 		// checkpoint. Replace the affected counters together, never mid-transfer.
-		if tr.retention.HasRetainedOutput() && (tr.unverifiedBytes > 0 || ret.unverifiedBytes > 0) {
-			tr.applyRetainedProgress(ret)
-		}
+		tr.applyInventoryProgress(ret)
 		// Pure in-memory inspection (e.g. Authority.Close failed while releasing
 		// handles) clears once an idle disk scan confirms task.lock is free and
 		// the on-disk checkpoint journal is healthy, preserving resumability.

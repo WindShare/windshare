@@ -1,7 +1,8 @@
 use super::{
-    ReceiveBreadcrumb, ReceiveCleanupScope, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
-    ReceiveItemFailure, ReceivePageError, ReceiveRecoveryIntent, ReceiveSession,
-    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    ReceiveBreadcrumb, ReceiveCheckpointProgress, ReceiveCleanupScope, ReceiveContinuation,
+    ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure, ReceivePageError, ReceiveRecoveryIntent,
+    ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 use crate::Failure;
 
@@ -31,6 +32,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         completed_bytes: 500,
         restart_reusable_bytes: 500,
         unverified_bytes: 0,
+        checkpoint_progress: ReceiveCheckpointProgress::Present,
         bytes_per_second: 0,
         discovery_complete: true,
         counters_exact: true,
@@ -245,26 +247,41 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
         conflicted.completed_bytes = 0;
         conflicted.restart_reusable_bytes = 0;
         conflicted.published_files = 0;
+        conflicted.checkpoint_progress = ReceiveCheckpointProgress::Empty;
         assert!(
             !conflicted.should_confirm_discard(),
             "pure checkpoint conflict {code} with zero reusable data should remain one-click"
         );
     }
+}
 
-    // Zero-progress or checkpointless failures stay one-click.
-    let mut zero_progress = sample_transfer(ReceiveTransferState::Failed, None);
-    zero_progress.completed_bytes = 0;
-    zero_progress.restart_reusable_bytes = 0;
-    zero_progress.published_files = 0;
-    zero_progress.can_discard = true;
-    assert!(!zero_progress.should_confirm_discard());
-
-    // Guarded checkpoints can become reusable again before the next retry.
-    let mut pending = zero_progress;
-    pending.unverified_bytes = 500;
-    assert!(pending.should_confirm_discard());
-    pending.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
-    assert!(!pending.should_confirm_discard());
+#[test]
+fn discard_confirmation_requires_positive_evidence_of_empty_progress() {
+    let mut raw = serde_json::json!({
+        "operation_id": "row",
+        "receive_operation_id": "a1",
+        "name": "archive.tar",
+        "destination_root": "C:/Downloads",
+        "state": "paused",
+        "can_discard": true,
+        "can_redownload": true,
+        "completed_bytes": 0,
+    });
+    let confirm = |row: &serde_json::Value| {
+        serde_json::from_value::<ReceiveTransfer>(row.clone())
+            .expect("valid transfer")
+            .should_confirm_discard()
+    };
+    assert!(confirm(&raw));
+    raw["checkpoint_progress"] = "unknown".into();
+    assert!(confirm(&raw));
+    raw["checkpoint_progress"] = "empty".into();
+    assert!(!confirm(&raw));
+    raw["checkpoint_progress"] = "present".into();
+    raw["unverified_bytes"] = 500.into();
+    assert!(confirm(&raw));
+    raw["attention"] = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert!(!confirm(&raw));
 
     let mut no_checkpoint = sample_transfer(ReceiveTransferState::Failed, None);
     no_checkpoint.can_discard = false;
