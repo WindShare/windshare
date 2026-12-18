@@ -147,7 +147,7 @@ func (op *Operation) buildRetirementHooks(plan discardPrunePlan, removeMarker fu
 	var scratch scratchCleanup
 	if op.journal != nil {
 		op.journal.mu.Lock()
-		scratch = planScratchCleanup(op.journal.state, op.authority.diagnostics)
+		scratch = planScratchCleanup(op.opDir, op.journal.state, op.authority.diagnostics)
 		op.journal.mu.Unlock()
 	}
 	return operationRetirementHooks{
@@ -315,7 +315,9 @@ func removeOperationLocked(
 		// Record cleanup-pending only on the failure path so normal completion
 		// and discard pay zero extra journal writes or fsyncs, while subsequent
 		// list/reopen calls see that retirement already started.
-		markOperationCleanupPending(ctrlDir, opDirName, mode)
+		if !errors.Is(removeErr, ErrOperationChanged) {
+			markOperationCleanupPending(ctrlDir, opDirName, mode)
+		}
 		return removeErr, errors.Join(ctrlDir.Close(), dirLock.Close())
 	}
 	names, listErr := containerfs.ReadDirNames(ctrlDir)
@@ -330,9 +332,14 @@ func removeOperationLocked(
 		// Close ctrlDir before unlinking .windshare-tmp (required on Windows)
 		// while keeping dirLock held across removal so concurrent receivers
 		// never observe a half-removed control directory.
-		_ = containerfs.RemoveChild(ctrlDir, authorityIDFile, false)
+		if !scratch.meta.Intent.IsZero() {
+			res, _ := scratch.meta.Intent.MaterializationPlan().DestinationReservation()
+			_, _ = removeMatchingFile(ctrlDir, authorityIDFile, res.AuthorityRef().Bytes())
+		} else {
+			removeOrphanAuthorityRef(ctrlDir)
+		}
 		ctrlCloseErr := ctrlDir.Close()
-		_ = containerfs.RemoveChild(root, ControlDirName, true)
+		_ = containerfs.RemoveEmptyChildDir(root, ControlDirName)
 		return nil, errors.Join(ctrlCloseErr, dirLock.Close())
 	}
 	return nil, errors.Join(ctrlDir.Close(), dirLock.Close())

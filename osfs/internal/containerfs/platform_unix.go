@@ -405,19 +405,22 @@ func noReplaceError(err error) error {
 	return err
 }
 
-func ReplaceChild(dir *Dir, srcName, dstName string) error {
-	if err := validName(srcName); err != nil {
+func (s *StagedFile) Replace(name string, expected fs.FileInfo) error {
+	if err := validName(s.name); err != nil {
 		return err
 	}
-	if err := validName(dstName); err != nil {
+	if err := s.verifyReplacement(name, expected); err != nil {
 		return err
 	}
-	fd, err := dirFD(dir)
+	if err := s.VerifyEntry(); err != nil {
+		return err
+	}
+	fd, err := dirFD(s.dir)
 	if err != nil {
 		return err
 	}
-	err = unix.Renameat(fd, srcName, fd, dstName)
-	runtime.KeepAlive(dir.handle)
+	err = unix.Renameat(fd, s.name, fd, name)
+	runtime.KeepAlive(s.dir.handle)
 	return err
 }
 

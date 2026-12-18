@@ -83,8 +83,8 @@ const (
 	// OperationCleanupPending reports that retiring the scratch control
 	// directory failed and requires later cleanup.
 	OperationCleanupPending
-	// OperationRetired reports that the scratch control directory has been
-	// removed from disk, even if a trailing handle close failed.
+	// OperationRetired releases the task reservation. Unrelated entries can
+	// remain in the former scratch directory without requiring a retry.
 	OperationRetired
 )
 

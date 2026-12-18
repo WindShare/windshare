@@ -186,6 +186,23 @@ type PublicationGate func(attempt func() error) error
 
 func allowPublication(attempt func() error) error { return attempt() }
 
+// Replacing a journal is only safe while the target is still the journal
+// we read. Close the probe before rename for Windows volumes that require it.
+func (s *StagedFile) verifyReplacement(name string, expected fs.FileInfo) error {
+	f, err := OpenChildFile(s.dir, name, os.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	actual, err := f.Stat()
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if !os.SameFile(expected, actual) {
+		return ErrStageDisplaced
+	}
+	return nil
+}
+
 func (s *StagedFile) Publish(parent *Dir, name string) error {
 	return s.PublishGuarded(parent, name, allowPublication)
 }

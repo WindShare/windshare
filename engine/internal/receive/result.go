@@ -114,9 +114,9 @@ type SettlementInput struct {
 	// OutputCleanupError records local destination/checkpoint teardown failures
 	// that leave on-disk state requiring inspection.
 	// RuntimeCleanupError records non-output teardown failures (plaintext
-	// settlement, local socket close, or post-retirement handle close after the
-	// scratch directory was removed) that attach orthogonally to CleanupError
-	// and Engine.Close without forcing OutcomeFailed or tainting on-disk state.
+	// settlement, local socket close, or post-retirement handle close) that
+	// surface through CleanupError and Engine.Close without forcing
+	// OutcomeFailed or tainting on-disk state.
 	OutputCleanupError  error
 	RuntimeCleanupError error
 	Elapsed             time.Duration
@@ -460,10 +460,9 @@ func settlePostCompletionRetirement(input SettlementInput) task.Completion[Resul
 			runtime: input.RuntimeCleanupError,
 		}
 	} else {
-		// OperationRetired proves every file is published and the scratch
-		// directory is already gone from disk; treat the trailing handle-close
-		// error as non-output teardown unless an explicit OutputCleanupError
-		// arrived alongside it.
+		// OperationRetired proves every file is published and no task cleanup
+		// remains. A trailing close failure belongs to runtime teardown unless
+		// an explicit OutputCleanupError arrived alongside it.
 		cleanup = cleanupErrors{
 			output:  input.OutputCleanupError,
 			runtime: joinOptionalError(retirementErr, input.RuntimeCleanupError),

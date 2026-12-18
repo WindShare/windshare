@@ -329,12 +329,9 @@ func (s *Session) reconcilePublishingFileLocked(
 		return s.handleRevisionMismatchLocked(file, prevEvidence, comparison, pub.ExactSize, publishingToRecord(pub))
 	}
 
-	fullSet, err := fullRangeSet(pub.ExactSize)
-	if err != nil {
-		return transfer.FileStart{}, err
-	}
+	proof := pub.evidence()
 	stage, start, err := s.recoverStageLocked(
-		ctx, file, binding, parent, physLeaf, pub.PartName, pub.matchesStage,
+		ctx, file, binding, parent, physLeaf, pub.PartName, proof,
 	)
 	if stage.File() == nil {
 		return start, err
@@ -354,7 +351,7 @@ func (s *Session) reconcilePublishingFileLocked(
 		}
 	}
 	return s.admitRecoveredTransactionLocked(
-		file, binding, parent, physLeaf, stage, fullSet,
+		file, binding, parent, physLeaf, stage, proof.ranges,
 		pub.CheckpointGen, prevEvidence.FileRevision, comparison.Reason, pub.ExactSize,
 	)
 }
@@ -380,7 +377,7 @@ func (s *Session) recoverStageLocked(
 	binding transfer.MaterializedFileBinding,
 	parent fileParent,
 	physLeaf, partName string,
-	matches func(*os.File, uint64) (bool, error),
+	proof stageEvidence,
 ) (containerfs.StagedFile, transfer.FileStart, error) {
 	target := file.Target()
 	path := file.MaterializationRelativePath().String()
@@ -391,7 +388,7 @@ func (s *Session) recoverStageLocked(
 	}
 	stage := containerfs.NewStagedFile(s.op.opDir, partName, part)
 	if !missing {
-		valid, verifyErr := inspectStageFile(part, matches)
+		valid, verifyErr := proof.canResume(part, s.identifyFile)
 		if verifyErr != nil {
 			_ = stage.Close()
 			s.traceCheckpointDecision(target.FileID(), "retained", "unverified", verifyErr)
@@ -575,15 +572,9 @@ func (s *Session) resumePartialFileLocked(
 		return s.handleRevisionMismatchLocked(file, prevEvidence, comparison, rangeTotalBytes(partial.Ranges), partialToRecord(partial))
 	}
 
-	persistedSet, rangeErr := content.NewRangeSet(partial.Ranges)
-	matches := func(part *os.File, size uint64) (bool, error) {
-		if rangeErr != nil {
-			return false, nil
-		}
-		return validatePartialStage(part, size, desc.ExactSize(), partial.Ranges, partial.Fingerprint)
-	}
+	proof := partial.evidence()
 	stage, start, err := s.recoverStageLocked(
-		ctx, file, binding, parent, physLeaf, partial.PartName, matches,
+		ctx, file, binding, parent, physLeaf, partial.PartName, proof,
 	)
 	if stage.File() == nil {
 		return start, err
@@ -608,7 +599,7 @@ func (s *Session) resumePartialFileLocked(
 	}
 
 	return s.admitRecoveredTransactionLocked(
-		file, binding, parent, physLeaf, stage, persistedSet,
+		file, binding, parent, physLeaf, stage, proof.ranges,
 		partial.CheckpointGen, prevEvidence.FileRevision, comparison.Reason, reusedBytes,
 	)
 }

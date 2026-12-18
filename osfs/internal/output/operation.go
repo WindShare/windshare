@@ -292,13 +292,13 @@ func (a *Authority) initializeOperationDirLocked(
 	}
 	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if err != nil {
-		_ = (scratchCleanup{}).retire(ctrlDir, opDirName, nil)
+		_ = containerfs.RemoveEmptyChildDir(ctrlDir, opDirName)
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "open operation directory", err)
 	}
-	taskLock, _, err := containerfs.AcquireLockFile(opDir, taskLockFileName, false)
+	taskLock, err := containerfs.CreateLockFile(opDir, taskLockFileName, intent.OperationID().Bytes())
 	if err != nil {
 		_ = opDir.Close()
-		_ = (scratchCleanup{}).retire(ctrlDir, opDirName, nil)
+		_ = containerfs.RemoveEmptyChildDir(ctrlDir, opDirName)
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "lock new operation", err)
 	}
 	meta := taskMeta{
@@ -317,8 +317,14 @@ func (a *Authority) initializeOperationDirLocked(
 		}
 	}
 	if err != nil {
-		_ = errors.Join(taskLock.Close(), opDir.Close())
-		_ = (scratchCleanup{}).retire(ctrlDir, opDirName, nil)
+		_ = taskLock.Close()
+		_, _ = removeMatchingFile(opDir, taskLockFileName, intent.OperationID().Bytes())
+		_ = opDir.Close()
+		if journal != nil {
+			_ = planScratchCleanup(opDir, journal.state, a.diagnostics).retire(ctrlDir, opDirName, nil)
+		} else {
+			_ = containerfs.RemoveEmptyChildDir(ctrlDir, opDirName)
+		}
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "initialize task reservation", err)
 	}
 	if ownsRes {

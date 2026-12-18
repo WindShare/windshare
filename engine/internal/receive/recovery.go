@@ -158,7 +158,7 @@ const (
 	CleanupScopeOutput
 	// CleanupScopeRuntime indicates only non-disk-residual teardown failed
 	// (for example plaintext buffer settlement, local socket close, or
-	// post-retirement handle close after the scratch directory was removed).
+	// handle close after retirement).
 	// On-disk output and checkpoints remain clean and unblocked.
 	CleanupScopeRuntime
 )
@@ -532,8 +532,8 @@ func cleanCompletedAttempt(completed task.Completion[Result]) bool {
 		completed.Value.Recovery.Reason == RecoverySourceOmitted
 }
 
-// isRetiredWithoutInspection reports whether the operation's scratch control
-// directory is already removed from disk and no inspection requirement exists,
+// isRetiredWithoutInspection reports whether task ownership has ended
+// without any remaining inspection requirement,
 // so a trailing Authority.Close failure reflects only root-handle release
 // rather than retained on-disk output state.
 func isRetiredWithoutInspection(completed task.Completion[Result], retained getOutputPreparation) bool {
@@ -671,7 +671,7 @@ func settleOperationRetirement(
 	}
 	if err != nil {
 		if retirement == output.OperationRetired {
-			// The scratch control directory is already gone from disk; only
+			// No owned scratch resources need another cleanup attempt. Only
 			// trailing handle release failed, matching FinalizeTree(Success).
 			state.recordRuntimeCleanup(err)
 		} else {

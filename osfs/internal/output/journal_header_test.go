@@ -452,6 +452,10 @@ func TestReopenReleasesDirLockBeforeJournalReplay(t *testing.T) {
 		opID := intent.OperationID()
 
 		journalPath := filepath.Join(root, ControlDirName, hex.EncodeToString(opID.Bytes()), journalFileName)
+		original, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
 		f, err := os.OpenFile(journalPath, os.O_WRONLY|os.O_APPEND, privateFileMode)
 		if err != nil {
 			t.Fatal(err)
@@ -505,6 +509,12 @@ func TestReopenReleasesDirLockBeforeJournalReplay(t *testing.T) {
 			t.Fatal("timed out waiting for corrupt reopen result")
 		}
 
+		if _, err := DiscardOperation(ctx, root, opID); !errors.Is(err, ErrOperationChanged) {
+			t.Fatalf("corrupt journal after release: %v", err)
+		}
+		if err := os.WriteFile(journalPath, original, privateFileMode); err != nil {
+			t.Fatal(err)
+		}
 		summary, err := DiscardOperation(ctx, root, opID)
 		if err != nil || summary.State() != RecoveryOperationDiscarded {
 			t.Fatalf("DiscardOperation after rejected reopen = (%+v, %v), want discarded", summary, err)

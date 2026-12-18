@@ -241,24 +241,14 @@ func isTransientWindowsRenameError(err error) bool {
 		errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
-func ReplaceChild(dir *Dir, srcName, dstName string) error {
-	if err := validName(srcName); err != nil {
-		return err
-	}
-	if err := validName(dstName); err != nil {
-		return err
-	}
+func (s *StagedFile) Replace(name string, expected fs.FileInfo) error {
 	return retryWindowsRename(func() error {
-		h, err := ntCreateAt(dir, srcName, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-			windows.FILE_OPEN, windowsSyncFileOpts)
-		if err != nil {
-			return wrapAtError("openat", dir, srcName, err, false)
-		}
-		if _, err := verifyOpenHandle(h, false); err != nil {
-			return err
-		}
-		defer windows.CloseHandle(h)
-		return renameHandle(h, dir, dstName, true)
+		return withVerifiedWindowsEntry(s.dir, s.name, s.file, func(h windows.Handle) error {
+			if err := s.verifyReplacement(name, expected); err != nil {
+				return err
+			}
+			return renameHandle(h, s.dir, name, true)
+		})
 	}, time.Sleep)
 }
 

@@ -35,7 +35,7 @@ func TestTaskLockIsProcessExclusiveAndRecoversAfterExit(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer root.Close()
-		held, _, err := containerfs.AcquireLockFile(root, taskLockTestName, false)
+		held, err := containerfs.CreateLockFile(root, taskLockTestName, []byte("owner"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +91,7 @@ ready:
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if held, _, err := containerfs.AcquireLockFile(root, taskLockTestName, true); !errors.Is(err, ErrNamespaceLockBusy) {
+	if held, err := containerfs.AcquireLockFile(root, taskLockTestName); !errors.Is(err, ErrNamespaceLockBusy) {
 		if held != nil {
 			_ = held.Close()
 		}
@@ -105,14 +105,14 @@ ready:
 	if err == nil {
 		t.Fatal("lock holder exited normally")
 	}
-	recovered, created, err := containerfs.AcquireLockFile(root, taskLockTestName, true)
+	recovered, err := containerfs.AcquireLockFile(root, taskLockTestName)
 	if err != nil {
 		t.Fatalf("process exit left the task locked: %v", err)
 	}
-	defer recovered.Close()
-	if created {
-		t.Fatal("recovery replaced the existing lock file")
+	if err := recovered.Close(); err != nil {
+		t.Fatal(err)
 	}
+	requireScratchContents(t, filepath.Join(path, taskLockTestName), "owner")
 }
 
 func TestDirLockIsProcessExclusiveAndRecoversAfterCrash(t *testing.T) {

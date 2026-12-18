@@ -307,12 +307,12 @@ checked:
 	}
 }
 
-func TestPartialResumeToleratesIdenticalContentWithNewFileIdentity(t *testing.T) {
+func TestVolatilePartialResumeToleratesIdenticalRestoredContent(t *testing.T) {
 	ctx := t.Context()
 	const size = 32 << 10
 	const half = size / 2
 	data := makePatternPayload(size, retrySeed)
-	d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
+	d := newPublicationIdentityDownload(t, size, volatileFileIdentity, diagnostics.Sink{})
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, data[:half]); err != nil {
 		t.Fatal(err)
@@ -335,7 +335,7 @@ func TestPartialResumeToleratesIdenticalContentWithNewFileIdentity(t *testing.T)
 		t.Fatal(err)
 	}
 
-	d.reopen(t, size)
+	reopenWithIdentity(t, d, size, volatileFileIdentity, diagnostics.Sink{})
 	tx = d.begin(t, half)
 	if err := tx.WriteRange(ctx, half, data[half:]); err != nil {
 		t.Fatal(err)
@@ -426,6 +426,10 @@ func TestJournalValidatesPublicationIdentity(t *testing.T) {
 	// but must reject malformed non-empty values.
 	pubRec := partialToRecord(p)
 	pubRec.Kind = "publishing"
+	pubRec.StageIdentity = containerfs.FormatNativeObjectID("unexpected")
+	if err := state.apply(pubRec); !errors.Is(err, errJournalCorrupt) {
+		t.Fatalf("publishing with stage_id = %v, want errJournalCorrupt", err)
+	}
 	pubRec.StageIdentity = ""
 	pubRec.Ranges = nil
 	pubRec.PublicationIdentity = ""

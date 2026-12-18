@@ -450,7 +450,12 @@ func (a *Authority) claimOpUnderDirLock(
 		}
 		return claimedTask{}, ActiveLookup{}, wrapOutputFault(ctx, transferfault.OutputOwnership, opLabel, err)
 	}
-	taskLock, _, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName, true)
+	if allowNotFound && retiredScratch(opDir, opID) {
+		_ = opDir.Close()
+		a.stage = stageStopped
+		return claimedTask{}, ActiveLookup{authority: a, kind: LookupNotFound}, nil
+	}
+	taskLock, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if errors.Is(lockErr, fs.ErrNotExist) {
 		// Do not create task.lock inside an already-emptied operation directory
 		// whose final rmdir failed; creating a lock file there would turn a
@@ -467,7 +472,7 @@ func (a *Authority) claimOpUnderDirLock(
 			})
 			return claimedTask{}, ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionCleanup}, nil
 		}
-		taskLock, _, lockErr = containerfs.AcquireLockFile(opDir, taskLockFileName, false)
+		taskLock, lockErr = containerfs.CreateLockFile(opDir, taskLockFileName, opID.Bytes())
 	}
 	if errors.Is(lockErr, ErrNamespaceLockBusy) {
 		_ = opDir.Close()

@@ -8,7 +8,7 @@ Two-level locking coordinates concurrent receivers: a short-lived destination-co
 
 Each operation keeps an append-only, CRC32-checksummed `state.log` (automatically compacted as records churn) recording the frozen intent, compatible-name mappings, partial range progress, and delivery receipts. Continuation skips files already delivered by that task even if their public copies were moved, deleted, replaced, or the source changed. Reopening a source file reuses partial ranges when comparison metadata agrees and blocks only affected files on observed change or unavailable evidence.
 
-Resuming a private `.part` checks size bounds and bounded content samples. Invalid stages are kept separate from fresh downloads. When a writer detects displacement, a guard preserves the checkpoint. Restoring it requires matching identity, source and samples. After a rename without a delivery receipt, recovery requires matching samples and a persistent native ID (on Linux, filesystem ID, inode and reported birth time). Without that evidence, an occupied destination is a collision.
+Resuming a private `.part` checks size bounds, bounded content samples and any available persistent ID. Invalid stages are kept separate from fresh downloads. When a writer detects displacement, a guard preserves the checkpoint. Restoring it requires matching identity, source and samples. After a rename without a delivery receipt, recovery requires matching samples and a persistent native ID (on Linux, filesystem ID, inode and reported birth time). Without that evidence, an occupied destination is a collision.
 
 Durability is tiered by file size to avoid small-file I/O amplification while protecting large transfers across restarts:
 
@@ -18,7 +18,7 @@ Durability is tiered by file size to avoid small-file I/O amplification while pr
 
 A failed rename checkpoints one-shot files for retry. Pause removes only verified creations without replayable progress. Failed journal rollback stops writes and rename attempts for that task until reopen.
 
-`get` automatically continues a matching task. `get --redownload` reserves a separate collision-safe destination and leaves the original continuation target intact; `resume retry --operation <id>` selects either task. Completion and `resume discard` remove task controls and verified stages. Unknown entries can leave scratch directories behind. Discard also tries to remove a verified result root containing only empty directories if the task delivered no files.
+`get` automatically continues a matching task. `get --redownload` reserves a separate collision-safe destination and leaves the original continuation target intact; `resume retry --operation <id>` selects either task. Completion and `resume discard` remove task controls and verified stages. Unknown entries remain with a retirement marker and do not block other tasks. Failed removal of owned files remains retryable. Discard also tries to remove a verified result root containing only empty directories if the task delivered no files.
 
 Source names are preserved when the destination accepts them. Names rejected by the destination or colliding with `.windshare-tmp*` at the destination container root receive a stable compatible spelling retaining usable extensions; saved mappings are persisted in `state.log`, reused on resume, reported as a bounded summary of materialized items in receive results, and emitted via structured diagnostics when applied during a run without writing report files beside the destination.
 

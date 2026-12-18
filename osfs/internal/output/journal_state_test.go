@@ -215,6 +215,8 @@ type faultyJournalFile struct {
 	truncateArgs []int64
 }
 
+func (f *faultyJournalFile) Stat() (fs.FileInfo, error) { return f.base.Stat() }
+
 func (f *faultyJournalFile) ReadAt(b []byte, off int64) (int, error) {
 	if f.readAtHook != nil {
 		return f.readAtHook(f.base, b, off)

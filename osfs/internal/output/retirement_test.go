@@ -71,7 +71,7 @@ func TestDiscardOperationAcquiresDirLockBeforeProbingTaskLock(t *testing.T) {
 		_ = dirLock.Close()
 		t.Fatal(err)
 	}
-	taskLock, _, err := containerfs.AcquireLockFile(opDir, taskLockFileName, false)
+	taskLock, err := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if err != nil {
 		_ = opDir.Close()
 		_ = dirLock.Close()
@@ -213,7 +213,7 @@ func TestOperationDiscardKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 	// Discard detaches the operation and stops Authority before blocking on dirLock.
 	waitUntil(t, func() bool { return !op.Idle() })
 
-	probe, _, probeErr := containerfs.AcquireLockFile(opDir, taskLockFileName, true)
+	probe, probeErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if !errors.Is(probeErr, ErrNamespaceLockBusy) {
 		if probe != nil {
 			_ = probe.Close()
@@ -393,7 +393,7 @@ func TestFinalizeTreeSuccessKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 		return op.completed
 	})
 
-	probe, _, probeErr := containerfs.AcquireLockFile(opDir, taskLockFileName, true)
+	probe, probeErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if !errors.Is(probeErr, ErrNamespaceLockBusy) {
 		if probe != nil {
 			_ = probe.Close()
@@ -433,7 +433,7 @@ func TestDiscardOperationPreservesUnidentifiableScratch(t *testing.T) {
 	}
 
 	summary, err := DiscardOperation(ctx, root, opID)
-	if err != nil || summary.State() != RecoveryOperationDiscarded || summary.OperationID() != opID {
+	if !errors.Is(err, ErrOperationChanged) || summary.Valid() {
 		t.Fatalf("DiscardOperation on corrupt journal = (%+v, %v)", summary, err)
 	}
 	// Without a header even the purported journal could be a replacement.

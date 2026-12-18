@@ -84,19 +84,22 @@ func publishResultMarker(opDir, resultDir *containerfs.Dir, res receivecontract.
 	// Stage privately so a short write or a crash cannot leave a partial
 	// credential in the user's tree. Publication never replaces another entry.
 	name := resultMarkerName(res)
-	f, err := containerfs.OpenChildFile(opDir, name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, privateFileMode)
+	stage := containerfs.NewStagedFile(opDir, name, nil)
+	if err := stage.EnsureWriter(privateFileMode); err != nil {
+		return err
+	}
+	err := stage.WriteAt(res.Digest().Bytes(), 0)
+	if err == nil {
+		err = stage.File().Sync()
+	}
+	if err == nil {
+		err = stage.Publish(resultDir, name)
+	}
 	if err != nil {
-		return err
+		// Rollback has no journal entry for an unpublished marker.
+		return errors.Join(err, stage.AbortCreation())
 	}
-	defer f.Close()
-	if _, err := f.Write(res.Digest().Bytes()); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	stage := containerfs.NewStagedFile(opDir, name, f)
-	return stage.Publish(resultDir, name)
+	return stage.Close()
 }
 
 func openReadOnlyChild(dir *containerfs.Dir, name string) (*os.File, error) {

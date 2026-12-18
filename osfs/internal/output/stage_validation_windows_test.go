@@ -87,7 +87,7 @@ func runWithStageReadLock(t *testing.T, path string, run func() transfer.JobResu
 		t.Fatal(err)
 	}
 	defer dir.Close()
-	lock, _, err := containerfs.AcquireLockFile(dir, filepath.Base(path), true)
+	lock, err := containerfs.AcquireLockFile(dir, filepath.Base(path))
 	if err != nil {
 		t.Fatal(err)
 	}

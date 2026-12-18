@@ -201,6 +201,10 @@ func (r Recovery) List(ctx context.Context) (RecoveryInventory, error) {
 			continue
 		}
 		summary, ok := inspectOperationDir(root, opID, opDir)
+		if !ok && retiredScratch(opDir, opID) {
+			_ = opDir.Close()
+			continue
+		}
 		_ = opDir.Close()
 		if !ok {
 			unknownEntries = true
@@ -228,7 +232,7 @@ func (r Recovery) List(ctx context.Context) (RecoveryInventory, error) {
 }
 
 func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID, opDir *containerfs.Dir) (RecoverySummary, bool) {
-	lock, _, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName, true)
+	lock, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if lockErr != nil && !errors.Is(lockErr, fs.ErrNotExist) {
 		// Without proving task.lock is idle (or absent under dirLock), another
 		// writer may still be mutating or compacting state.log, or the lease
@@ -539,7 +543,7 @@ func (r Recovery) Discard(
 	// Probe an existing task lock without creating one under dirLock: every active
 	// receiver acquires task.lock while holding dirLock, so a missing lock file
 	// proves no active owner and avoids mutating a replaced directory on refusal.
-	taskLock, _, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName, true)
+	taskLock, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if errors.Is(lockErr, ErrNamespaceLockBusy) {
 		closeErr := errors.Join(opDir.Close(), ctrlDir.Close(), dirLock.Close())
 		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureOpen, ErrBusy), closeErr)
@@ -552,6 +556,13 @@ func (r Recovery) Discard(
 	state, _, readErr := readJournalState(opDir)
 	// Confirmation runs unlocked. Reject an operation swap before removing
 	// anything. An unreadable header cannot authorize scratch deletion.
+	if readErr != nil {
+		empty, emptyErr := isEmptyDir(opDir)
+		if !errors.Is(readErr, fs.ErrNotExist) || !empty || emptyErr != nil {
+			closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
+			return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, errors.Join(ErrOperationChanged, readErr, emptyErr)), closeErr)
+		}
+	}
 	if state.hasMeta && state.meta.Intent.OperationID() != opID {
 		closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
 		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, ErrOperationChanged), closeErr)
@@ -589,10 +600,7 @@ func (r Recovery) Discard(
 		}
 	}
 
-	scratch := scratchCleanup{sink: r.Diagnostics}
-	if readErr == nil {
-		scratch = planScratchCleanup(state, r.Diagnostics)
-	}
+	scratch := planScratchCleanup(opDir, state, r.Diagnostics)
 	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, plan.mode, scratch, removeMarker)
 	summary = RecoverySummary{
 		valid:           true,

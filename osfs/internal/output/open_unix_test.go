@@ -145,13 +145,11 @@ func TestFIFOInControlDirDoesNotDeadlockReceiveOrRecovery(t *testing.T) {
 		t.Fatalf("ListOperations = %+v, want needs-attention with unknownEntries and healthy op %v", inv, goodIntent.OperationID())
 	}
 
-	// Explicit discard must be able to remove the FIFO-poisoned scratch dir.
-	if _, err := DiscardOperation(ctx, root, badOpID); err != nil {
-		t.Fatalf("DiscardOperation on FIFO sibling = %v, want nil", err)
+	// No journal evidence exists to authorize removal of this directory.
+	if _, err := DiscardOperation(ctx, root, badOpID); !errors.Is(err, ErrOperationChanged) {
+		t.Fatalf("discard with FIFO journal = %v", err)
 	}
-	if _, err := os.Lstat(badOpDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("badOpDir still exists after discard: %v", err)
-	}
+	requirePresent(t, filepath.Join(badOpDir, journalFileName))
 }
 
 func TestFIFOAuthorityRefFailsFastAndReleasesDirLock(t *testing.T) {

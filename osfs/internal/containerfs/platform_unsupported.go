@@ -52,7 +52,7 @@ func SetFileModifiedTime(*os.File, time.Time) error                      { retur
 func SetDirModifiedTime(*Dir, time.Time) error                           { return ErrUnsupportedOutput }
 func AcquireDirLock(*Dir) (*DirLock, error)                              { return nil, ErrUnsupportedOutput }
 func lockFile(*os.File) (func() error, error)                            { return nil, ErrUnsupportedOutput }
-func ReplaceChild(*Dir, string, string) error                            { return ErrUnsupportedOutput }
+func (*StagedFile) Replace(string, fs.FileInfo) error                    { return ErrUnsupportedOutput }
 func (*StagedFile) publishNoReplace(*Dir, string, PublicationGate) error { return ErrUnsupportedOutput }
 func classifyPlatformError(error) (NativeErrorClass, bool)               { return 0, false }
 func isPlatformNotDirectoryError(error) bool                             { return false }

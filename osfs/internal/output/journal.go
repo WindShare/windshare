@@ -33,6 +33,7 @@ var errJournalTailDirty = errors.New("osfs: task journal tail rollback failed")
 type journalFile interface {
 	io.ReaderAt
 	io.WriterAt
+	Stat() (fs.FileInfo, error)
 	Truncate(size int64) error
 	Sync() error
 	Close() error
@@ -101,6 +102,10 @@ func createTaskJournal(opDir *containerfs.Dir, meta taskMeta, now func() time.Ti
 	if now == nil {
 		now = time.Now
 	}
+	rec, err := metaToRecord(meta, true)
+	if err != nil {
+		return nil, err
+	}
 	f, err := containerfs.OpenChildFile(opDir, journalFileName, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
 	if err != nil {
 		return nil, err
@@ -112,14 +117,8 @@ func createTaskJournal(opDir *containerfs.Dir, meta taskMeta, now func() time.Ti
 		lastSync: now(),
 		now:      now,
 	}
-	rec, err := metaToRecord(meta, true)
-	if err != nil {
-		_ = f.Close()
-		return nil, err
-	}
 	if err := j.appendLocked(rec, true); err != nil {
-		_ = f.Close()
-		return nil, err
+		return nil, errors.Join(err, containerfs.UnlinkVerifiedFile(opDir, journalFileName, f), f.Close())
 	}
 	return j, nil
 }
@@ -128,18 +127,18 @@ func openTaskJournal(opDir *containerfs.Dir, expectedOpID receivecontract.Operat
 	if now == nil {
 		now = time.Now
 	}
-	state, validBytes, err := readJournalState(opDir)
-	if err != nil {
-		return nil, err
-	}
-	// Verify directory-to-operation ownership before opening O_RDWR, truncating
-	// a torn tail, or compacting so a mismatched directory is rejected read-only.
-	if state.meta.Intent.OperationID() != expectedOpID {
-		return nil, errJournalOperationMismatch
-	}
+	// Replay and repair through one handle. Otherwise a replacement that
+	// appears between opens could be truncated using another journal's offset.
 	f, err := containerfs.OpenChildFile(opDir, journalFileName, os.O_RDWR, privateFileMode)
 	if err != nil {
 		return nil, err
+	}
+	state, validBytes, err := readJournalStateFromReader(f)
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	if state.meta.Intent.OperationID() != expectedOpID {
+		return nil, errors.Join(errJournalOperationMismatch, f.Close())
 	}
 	if state.tornTail {
 		if err := f.Truncate(validBytes); err != nil {
@@ -551,49 +550,62 @@ func (j *taskJournal) compactLocked() error {
 		}
 	}
 
-	// A crash remnant or a foreign copy must neither be unlinked nor
-	// prevent future compactions from bounding the journal.
-	tmp := containerfs.NewStagedFile(j.opDir, journalFileName+".compact-"+rand.Text(), nil)
-	if err := tmp.EnsureWriter(privateFileMode); err != nil {
+	return j.installCompactedLogLocked(buf.Bytes(), lines)
+}
+
+func (j *taskJournal) installCompactedLogLocked(data []byte, lines int) error {
+	// A previous compact name may belong to a different writer or a sync
+	// conflict. Never unlink by spelling, including on failed compaction.
+	original, err := j.file.Stat()
+	if err != nil {
 		return err
 	}
-	if err := tmp.WriteAt(buf.Bytes(), 0); err != nil {
-		return errors.Join(err, tmp.AbortCreation())
+	stage := containerfs.NewStagedFile(j.opDir, journalFileName+".compact-"+rand.Text(), nil)
+	if err := stage.EnsureWriter(privateFileMode); err != nil {
+		return err
 	}
-	if err := tmp.File().Sync(); err != nil {
-		return errors.Join(err, tmp.AbortCreation())
+	abort := func(cause error) error { return errors.Join(cause, stage.AbortCreation()) }
+	if err := stage.WriteAt(data, 0); err != nil {
+		return abort(err)
 	}
-	if err := tmp.VerifyEntry(); err != nil {
-		return errors.Join(err, tmp.Close())
+	if err := stage.File().Sync(); err != nil {
+		return abort(err)
+	}
+	if err := stage.VerifySize(uint64(len(data))); err != nil {
+		return abort(err)
 	}
 	if _, err := readVerifiedJournalHeader(j.opDir, j.state.meta.Intent.OperationID()); err != nil {
-		return errors.Join(err, tmp.AbortCreation())
+		// A displaced log cannot durably record new progress. Closing it also
+		// tells append and reopen that this was not an optional compaction miss.
+		j.stopMutationsLocked()
+		closeErr := j.file.Close()
+		j.file = nil
+		return abort(errors.Join(errStageDisplaced, err, closeErr))
 	}
 	if err := j.file.Close(); err != nil {
 		j.stopMutationsLocked()
 		j.file = nil
-		return errors.Join(err, tmp.AbortCreation())
+		return abort(err)
 	}
 	j.file = nil
-	renameErr := containerfs.ReplaceChild(j.opDir, tmp.Name(), journalFileName)
-	if renameErr != nil {
-		renameErr = errors.Join(renameErr, tmp.AbortCreation())
-	} else {
-		_ = tmp.Close()
-		_ = j.opDir.Sync()
+	if err := stage.Replace(journalFileName, original); err != nil {
+		failure := abort(err)
+		reopened, openErr := containerfs.OpenChildFileRetry(j.opDir, journalFileName, os.O_RDWR, privateFileMode, containerfs.OpenRetryStandard)
+		if openErr != nil {
+			j.stopMutationsLocked()
+			return errors.Join(failure, openErr)
+		}
+		actual, statErr := reopened.Stat()
+		if statErr != nil || !os.SameFile(original, actual) {
+			j.stopMutationsLocked()
+			return errors.Join(failure, statErr, errStageDisplaced, reopened.Close())
+		}
+		j.file = reopened
+		return failure
 	}
-	reopened, reopenErr := containerfs.OpenChildFileRetry(
-		j.opDir, journalFileName, os.O_RDWR, privateFileMode, containerfs.OpenRetryStandard,
-	)
-	if reopenErr != nil {
-		j.stopMutationsLocked()
-		return errors.Join(renameErr, reopenErr)
-	}
-	j.file = reopened
-	if renameErr != nil {
-		return renameErr
-	}
-	j.offset = int64(buf.Len())
+	_ = j.opDir.Sync()
+	j.file = stage.File()
+	j.offset = int64(len(data))
 	j.state.lineCount = lines
 	j.dirty = false
 	j.unflushedCount = 0

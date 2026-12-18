@@ -207,7 +207,7 @@ func TestContainerChildOpsStagedFileProbeAndLocks(t *testing.T) {
 		}
 	}
 
-	// Directory and file handle ops + ReadDirNames + ReplaceChild + SyncDir + timestamps.
+	// Directory and file handle ops + ReadDirNames + journal replacement + SyncDir + timestamps.
 	if err := MkdirChild(root, "sub", privateDirMode); err != nil {
 		t.Fatal(err)
 	}
@@ -249,8 +249,21 @@ func TestContainerChildOpsStagedFileProbeAndLocks(t *testing.T) {
 	if err := SetDirModifiedTime(sub, when); err != nil {
 		t.Fatalf("SetDirModifiedTime: %v", err)
 	}
-	if err := ReplaceChild(sub, "a.tmp", "b.txt"); err != nil {
-		t.Fatalf("ReplaceChild: %v", err)
+	from, err := OpenChildFile(sub, "a.tmp", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	to, err := OpenChildFile(sub, "b.txt", os.O_CREATE|os.O_EXCL|os.O_RDWR, privateFileMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := to.Stat()
+	if err = errors.Join(err, to.Close()); err != nil {
+		t.Fatal(err)
+	}
+	replacement := NewStagedFile(sub, "a.tmp", from)
+	if err := errors.Join(replacement.Replace("b.txt", expected), replacement.Close()); err != nil {
+		t.Fatal(err)
 	}
 	kind, size, err := LstatChild(sub, "b.txt")
 	if err != nil || kind != EntryRegularFile || size != 5 {
@@ -351,22 +364,22 @@ func TestContainerChildOpsStagedFileProbeAndLocks(t *testing.T) {
 		t.Fatalf("DirLock.Close: %v", err)
 	}
 
-	if _, _, err := AcquireLockFile(sub, "missing.lock", true); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := AcquireLockFile(sub, "missing.lock"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("AcquireLockFile(existingOnly on missing) = %v, want ErrNotExist", err)
 	}
-	fileLock, created, err := AcquireLockFile(sub, "task.lock", false)
-	if err != nil || !created {
-		t.Fatalf("AcquireLockFile = (%v, %t, %v)", fileLock, created, err)
+	fileLock, err := CreateLockFile(sub, "task.lock", []byte("owner"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, _, err := AcquireLockFile(sub, "task.lock", true); !errors.Is(err, ErrNamespaceLockBusy) {
+	if _, err := AcquireLockFile(sub, "task.lock"); !errors.Is(err, ErrNamespaceLockBusy) {
 		t.Fatalf("contending AcquireLockFile = %v, want ErrNamespaceLockBusy", err)
 	}
 	if err := fileLock.Close(); err != nil {
 		t.Fatalf("FileLock.Close: %v", err)
 	}
-	reLock, created, err := AcquireLockFile(sub, "task.lock", true)
-	if err != nil || created {
-		t.Fatalf("re-acquire AcquireLockFile = (%v, %t, %v)", reLock, created, err)
+	reLock, err := AcquireLockFile(sub, "task.lock")
+	if err != nil {
+		t.Fatal(err)
 	}
 	if err := reLock.Close(); err != nil {
 		t.Fatal(err)

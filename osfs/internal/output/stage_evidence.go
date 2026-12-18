@@ -50,6 +50,21 @@ func (p publishingEntry) evidence() stageEvidence {
 	}
 }
 
+// Volatile volumes can resume from samples. A different persistent ID
+// proves a replacement even when all sampled bytes happen to match.
+func (e stageEvidence) canResume(file *os.File, identify func(*os.File) (nativeObjectID, error)) (bool, error) {
+	if e.matches == nil {
+		return false, nil
+	}
+	if e.identity.Valid() {
+		id, err := identify(file)
+		if err != nil || (id.Valid() && id != e.identity) {
+			return false, err
+		}
+	}
+	return inspectStageFile(file, e.matches)
+}
+
 // A resumable file can extend beyond its last checkpoint after a crash.
 // Only an extent fully explained by that checkpoint is safe to discard offline.
 func (e stageEvidence) canDiscard(file *os.File) (bool, error) {
