@@ -30,6 +30,7 @@ const (
 	RecoveryOperationCleanupPending = output.RecoveryOperationCleanupPending
 	RecoveryOperationNeedsAttention = output.RecoveryOperationNeedsAttention
 	RecoveryOperationDiscarded      = output.RecoveryOperationDiscarded
+	RecoveryOperationAlreadyAbsent  = output.RecoveryOperationAlreadyAbsent
 
 	RecoveryItemIncomplete = output.RecoveryItemIncomplete
 	RecoveryItemResumable  = output.RecoveryItemResumable

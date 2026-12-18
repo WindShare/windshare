@@ -33,6 +33,7 @@ const (
 	RecoveryOperationCleanupPending
 	RecoveryOperationNeedsAttention
 	RecoveryOperationDiscarded
+	RecoveryOperationAlreadyAbsent
 )
 
 type RecoveryItemState uint8
@@ -214,11 +215,10 @@ func (r Recovery) List(ctx context.Context) (RecoveryInventory, error) {
 			continue
 		}
 		summary, ok := inspectOperationDir(root, opID, opDir)
-		if !ok && retiredScratch(opDir, opID) {
-			_ = opDir.Close()
+		_ = opDir.Close()
+		if summary.state == RecoveryOperationAlreadyAbsent {
 			continue
 		}
-		_ = opDir.Close()
 		if !ok {
 			unknownEntries = true
 			continue
@@ -244,40 +244,38 @@ func (r Recovery) List(ctx context.Context) (RecoveryInventory, error) {
 	}, nil
 }
 
+// A writer may still be mutating state.log. Only the immutable header
+// identifies a busy task, and no checkpoint counters are safe to advertise.
+func inspectUnavailableLease(dir *containerfs.Dir, id receivecontract.OperationID, lockErr error) (RecoverySummary, bool) {
+	busy := errors.Is(lockErr, ErrNamespaceLockBusy)
+	header, err := readVerifiedJournalHeader(dir, id)
+	if errors.Is(err, fs.ErrNotExist) {
+		if retiredScratch(dir, id) {
+			return absentOperation(id), true
+		}
+		pending := cleanupWithoutJournal(id, AttentionUnclaimed)
+		pending.busy = busy
+		return pending, true
+	}
+	if err != nil {
+		return RecoverySummary{}, false
+	}
+	summary := RecoverySummary{
+		valid: true, operationID: id, intentDigest: header.Intent.Digest(),
+		stateGeneration: initialStateGeneration, state: RecoveryOperationIncomplete, busy: busy,
+	}
+	if !busy {
+		summary.state = RecoveryOperationNeedsAttention
+		summary.attention = AttentionLease
+	}
+	populateSummaryIntent(&summary, header.Intent)
+	return summary, true
+}
+
 func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID, opDir *containerfs.Dir) (RecoverySummary, bool) {
 	lock, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if lockErr != nil && !errors.Is(lockErr, fs.ErrNotExist) {
-		// Without proving task.lock is idle (or absent under dirLock), another
-		// writer may still be mutating or compacting state.log, or the lease
-		// itself is unsafe/unreadable. Inspect only the immutable header and
-		// omit checkpoint details so recovery never misreports an unverified lease.
-		header, err := readVerifiedJournalHeader(opDir, opID)
-		if err != nil {
-			return RecoverySummary{}, false
-		}
-		if errors.Is(lockErr, ErrNamespaceLockBusy) {
-			summary := RecoverySummary{
-				valid:           true,
-				operationID:     opID,
-				intentDigest:    header.Intent.Digest(),
-				stateGeneration: initialStateGeneration,
-				state:           RecoveryOperationIncomplete,
-				attention:       AttentionNone,
-				busy:            true,
-			}
-			populateSummaryIntent(&summary, header.Intent)
-			return summary, true
-		}
-		summary := RecoverySummary{
-			valid:           true,
-			operationID:     opID,
-			intentDigest:    header.Intent.Digest(),
-			stateGeneration: initialStateGeneration,
-			state:           RecoveryOperationNeedsAttention,
-			attention:       AttentionLease,
-		}
-		populateSummaryIntent(&summary, header.Intent)
-		return summary, true
+		return inspectUnavailableLease(opDir, opID, lockErr)
 	}
 	if lock != nil {
 		_ = lock.Close()
@@ -285,20 +283,8 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 
 	state, _, err := readJournalState(opDir)
 	if errors.Is(err, fs.ErrNotExist) {
-		// Directory retirement is inherently two-step (unlink state.log, then
-		// rmdir <opID>). Under dirLock, an empty valid-opID directory with no
-		// journal represents a scratch directory whose final rmdir failed (e.g.,
-		// due to a transient Windows directory handle) or was interrupted, and
-		// stays retryable instead of poisoning sibling discards via unknownEntries.
-		if empty, emptyErr := isEmptyDir(opDir); emptyErr == nil && empty {
-			return RecoverySummary{
-				valid:           true,
-				operationID:     opID,
-				stateGeneration: initialStateGeneration,
-				state:           RecoveryOperationCleanupPending,
-				attention:       AttentionCleanup,
-			}, true
-		}
+		summary, inspectErr := inspectMissingJournal(opDir, opID)
+		return summary, inspectErr == nil
 	}
 	if err != nil || !state.hasMeta {
 		return RecoverySummary{}, false
@@ -464,6 +450,86 @@ func projectItemBlockReason(reason transfer.ItemBlockReason) RecoveryItemBlockRe
 	}
 }
 
+func absentOperation(id receivecontract.OperationID) RecoverySummary {
+	return RecoverySummary{valid: true, operationID: id, state: RecoveryOperationAlreadyAbsent}
+}
+
+// Absence is conclusive only at the control or operation directory boundary.
+// A missing descendant (especially state.log) can leave the entire payload behind.
+func discardDirectoryLookup(id receivecontract.OperationID, lookupErr, closeErr error) (RecoverySummary, error) {
+	if errors.Is(lookupErr, fs.ErrNotExist) {
+		return absentOperation(id), DiagnoseFailure(FailureClose, closeErr)
+	}
+	return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, lookupErr), closeErr)
+}
+
+func cleanupWithoutJournal(id receivecontract.OperationID, reason AttentionReason) RecoverySummary {
+	return RecoverySummary{
+		valid: true, operationID: id, stateGeneration: initialStateGeneration,
+		state: RecoveryOperationCleanupPending, attention: reason,
+	}
+}
+
+// List and Discard must agree about a directory without a journal. A receipt
+// proves earlier retirement. Otherwise only an empty directory or the exact
+// idle lock token can be removed without reconstructing file ownership.
+func inspectMissingJournal(dir *containerfs.Dir, id receivecontract.OperationID) (RecoverySummary, error) {
+	names, err := containerfs.ReadDirNames(dir)
+	if err != nil {
+		return RecoverySummary{}, err
+	}
+	if slices.Contains(names, journalFileName) {
+		return RecoverySummary{}, ErrOperationChanged
+	}
+	if hasRetirementReceipt(dir, id, names) {
+		return absentOperation(id), nil
+	}
+	if len(names) == 0 {
+		return cleanupWithoutJournal(id, AttentionCleanup), nil
+	}
+	if len(names) == 1 && names[0] == taskLockFileName && tokenMatchesAt(dir, taskLockFileName, id.Bytes()) {
+		return cleanupWithoutJournal(id, AttentionCleanup), nil
+	}
+	return cleanupWithoutJournal(id, AttentionUnclaimed), nil
+}
+
+// The caller holds dirLock across inspection and removal. A valid summary
+// settles the request immediately, before any mutation of the task directory.
+func (r Recovery) inspectDiscard(dir *containerfs.Dir, id receivecontract.OperationID) (journalState, RecoverySummary, error) {
+	lock, err := containerfs.AcquireLockFile(dir, taskLockFileName)
+	if errors.Is(err, ErrNamespaceLockBusy) {
+		return journalState{}, RecoverySummary{}, DiagnoseFailure(FailureOpen, ErrBusy)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return journalState{}, RecoverySummary{}, DiagnoseFailure(FailureOpen, err)
+	}
+	state, _, readErr := readJournalState(dir)
+	// The Windows byte-range lock must be released before reading its token
+	// through another handle. New receivers still need dirLock to enter.
+	if closeErr := lock.Close(); closeErr != nil {
+		return journalState{}, RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, readErr), closeErr)
+	}
+	if errors.Is(readErr, fs.ErrNotExist) {
+		summary, inspectErr := inspectMissingJournal(dir, id)
+		if inspectErr != nil {
+			return journalState{}, RecoverySummary{}, DiagnoseFailure(FailureLookup, errors.Join(ErrOperationChanged, inspectErr))
+		}
+		if summary.attention == AttentionCleanup {
+			return journalState{}, RecoverySummary{}, nil
+		}
+		if summary.state == RecoveryOperationAlreadyAbsent {
+			return journalState{}, summary, nil
+		}
+		emitTrace(r.Diagnostics, traceEvent{component: "session", operation: "discard",
+			decision: "missing_journal_unclaimed", operationID: id, failed: true, failureStage: FailureLookup})
+		return journalState{}, summary, DiagnoseFailure(FailureLookup, errUnclaimedStage)
+	}
+	if readErr != nil || !state.hasMeta || state.meta.Intent.OperationID() != id {
+		return journalState{}, RecoverySummary{}, DiagnoseFailure(FailureLookup, errors.Join(ErrOperationChanged, readErr))
+	}
+	return state, RecoverySummary{}, nil
+}
+
 // DiscardOperation retires verified task files for opID. Unknown scratch
 // entries and published files stay in place. For an
 // unfinished directory task that delivered no files, it also best-effort prunes
@@ -492,7 +558,11 @@ func (r Recovery) Discard(
 	}
 	root, err := containerfs.OpenExistingContainer(filepath.Clean(rootPath))
 	if err != nil {
-		return RecoverySummary{}, diagnoseDestinationBindingFailure(bindingStepOpenContainer, err)
+		failure := diagnoseDestinationBindingFailure(bindingStepOpenContainer, err)
+		if d, ok := DiagnosticFor(failure); ok && d.DestinationBinding == DestinationBindingNotFound {
+			return absentOperation(opID), nil
+		}
+		return RecoverySummary{}, failure
 	}
 	// Preserve root close errors under FailureClose without clearing a valid
 	// summary so callers can distinguish completed cleanup from release failure.
@@ -510,47 +580,22 @@ func (r Recovery) Discard(
 	}
 	ctrlDir, err := containerfs.OpenChildDir(root, ControlDirName)
 	if err != nil {
-		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, err), dirLock.Close())
+		return discardDirectoryLookup(opID, err, dirLock.Close())
 	}
 
 	opDirName := hex.EncodeToString(opID.Bytes())
 	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if err != nil {
 		closeErr := errors.Join(ctrlDir.Close(), dirLock.Close())
-		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, err), closeErr)
+		return discardDirectoryLookup(opID, err, closeErr)
 	}
 
-	// Probe an existing task lock without creating one under dirLock: every active
-	// receiver acquires task.lock while holding dirLock, so a missing lock file
-	// proves no active owner and avoids mutating a replaced directory on refusal.
-	taskLock, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
-	if errors.Is(lockErr, ErrNamespaceLockBusy) {
-		closeErr := errors.Join(opDir.Close(), ctrlDir.Close(), dirLock.Close())
-		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureOpen, ErrBusy), closeErr)
+	state, stop, err := r.inspectDiscard(opDir, opID)
+	if err != nil || stop.Valid() {
+		return stop, freezeFailure(err, errors.Join(opDir.Close(), ctrlDir.Close(), dirLock.Close()))
 	}
-	if lockErr != nil && !errors.Is(lockErr, fs.ErrNotExist) {
-		closeErr := errors.Join(opDir.Close(), ctrlDir.Close(), dirLock.Close())
-		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureOpen, lockErr), closeErr)
-	}
-
-	state, _, readErr := readJournalState(opDir)
-	// Confirmation runs unlocked. Reject an operation swap before removing
-	// anything. An unreadable header cannot authorize scratch deletion.
-	if readErr != nil {
-		empty, emptyErr := isEmptyDir(opDir)
-		if !errors.Is(readErr, fs.ErrNotExist) || !empty || emptyErr != nil {
-			closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
-			return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, errors.Join(ErrOperationChanged, readErr, emptyErr)), closeErr)
-		}
-	}
-	if state.hasMeta && state.meta.Intent.OperationID() != opID {
-		closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
-		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, ErrOperationChanged), closeErr)
-	}
-
-	plan := planOfflineDiscard(state, readErr)
-
-	releaseErr := errors.Join(taskLock.Close(), opDir.Close())
+	plan := planOfflineDiscard(state)
+	releaseErr := opDir.Close()
 	if releaseErr != nil {
 		releaseErr = errors.Join(releaseErr, ctrlDir.Close(), dirLock.Close())
 		return RecoverySummary{}, DiagnoseFailure(FailureClose, releaseErr)
@@ -589,7 +634,7 @@ func (r Recovery) Discard(
 		state:           RecoveryOperationDiscarded,
 		attention:       AttentionNone,
 	}
-	if readErr == nil && state.hasMeta {
+	if state.hasMeta {
 		summary.intentDigest = state.meta.Intent.Digest()
 	}
 	if removeErr != nil {

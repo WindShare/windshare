@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine/output"
 )
 
 // Authority reacquires the destination and exact operation ownership for each
@@ -90,6 +91,12 @@ func (inventory *Inventory) Discard(ctx context.Context, id receivecontract.Oper
 	report, err := inventory.authority.Discard(ctx, id)
 	if !report.Valid() || report.ID != id {
 		cause := errors.Join(ErrContract, err)
+		return DiscardResult{Failure: classifyFailure(cause, true), Err: cause, CleanupError: AuthorityCloseFailure(err)}
+	}
+	// A numbered inventory selection must still match the task that the user
+	// confirmed. An idempotent desktop discard can accept absence directly.
+	if report.Status == DiscardAlreadyAbsent {
+		cause := errors.Join(output.ErrOperationChanged, err)
 		return DiscardResult{Failure: classifyFailure(cause, true), Err: cause, CleanupError: AuthorityCloseFailure(err)}
 	}
 	// Report and error are independent: cleanup may have finished even when the

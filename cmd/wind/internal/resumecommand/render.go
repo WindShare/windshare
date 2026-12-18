@@ -44,7 +44,7 @@ func (textRenderer) Usage() string {
 }
 
 func CleanupReviewMessage(id receivecontract.OperationID) string {
-	return fmt.Sprintf("WindShare could not verify some temporary files. Inspect .windshare-tmp/%x/ in the output directory and move unverified .part files out before retrying cleanup.", id.Bytes())
+	return fmt.Sprintf("WindShare could not verify some temporary files. Inspect .windshare-tmp/%x/ in the output directory and move any unverified files, including .part files, elsewhere before retrying cleanup.", id.Bytes())
 }
 
 func (textRenderer) Inventory(snapshot resumeInventorySnapshot) (string, bool, error) {

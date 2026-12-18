@@ -250,6 +250,7 @@ type DiscardStatus string
 
 const (
 	Discarded             DiscardStatus = "discarded"
+	DiscardAlreadyAbsent  DiscardStatus = "already-absent"
 	DiscardCleanupPending DiscardStatus = "cleanup-pending"
 	DiscardNeedsAttention DiscardStatus = "operation-needs-attention"
 )
@@ -271,8 +272,8 @@ func (report DiscardReport) Valid() bool {
 		}
 	}
 	switch report.Status {
-	case Discarded:
-		return report.Attention == AttentionNone
+	case Discarded, DiscardAlreadyAbsent:
+		return report.Attention == AttentionNone && len(report.BlockedItems) == 0
 	case DiscardCleanupPending:
 		return report.Attention == AttentionNone || report.Attention.IsCleanup()
 	case DiscardNeedsAttention:

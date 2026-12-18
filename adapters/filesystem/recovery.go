@@ -144,6 +144,8 @@ func projectDiscardSummary(summary osfs.RecoverySummary) (recovery.DiscardReport
 	switch summary.State() {
 	case osfs.RecoveryOperationDiscarded:
 		report.Status = recovery.Discarded
+	case osfs.RecoveryOperationAlreadyAbsent:
+		report.Status = recovery.DiscardAlreadyAbsent
 	case osfs.RecoveryOperationCleanupPending:
 		report.Status = recovery.DiscardCleanupPending
 	case osfs.RecoveryOperationNeedsAttention:

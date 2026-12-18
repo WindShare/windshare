@@ -2,7 +2,6 @@ package desktop
 
 import (
 	"errors"
-	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -735,8 +734,7 @@ func (a *Application) clearVerifiedReceiveInspectionLocked(tr *receiveTransferRe
 type receiveDiscardOutcome uint8
 
 const (
-	// receiveDiscardRetired means the scratch directory is confirmed gone from
-	// disk (deleted by this discard or already absent before discard ran).
+	// The authority can retire a task while deliberately preserving foreign files.
 	receiveDiscardRetired receiveDiscardOutcome = iota
 	// receiveDiscardIncomplete means discard stopped with a structured
 	// cleanup_pending or needs_attention report that requires user attention.
@@ -753,12 +751,9 @@ func classifyReceiveDiscard(report recovery.DiscardReport, err error) receiveDis
 	switch report.Status {
 	case recovery.DiscardCleanupPending, recovery.DiscardNeedsAttention:
 		return receiveDiscardIncomplete
-	case recovery.Discarded:
+	case recovery.Discarded, recovery.DiscardAlreadyAbsent:
 		return receiveDiscardRetired
 	case "":
-		if isRetainedOperationAbsentError(err) {
-			return receiveDiscardRetired
-		}
 		if err != nil {
 			return receiveDiscardFailed
 		}
@@ -768,17 +763,7 @@ func classifyReceiveDiscard(report recovery.DiscardReport, err error) receiveDis
 	}
 }
 
-func isRetainedOperationAbsentError(err error) bool {
-	if err == nil || errors.Is(err, recovery.ErrBusy) {
-		return false
-	}
-	return isMissingRetainedRootError(err)
-}
-
 func isMissingRetainedRootError(err error) bool {
-	if errors.Is(err, fs.ErrNotExist) {
-		return true
-	}
 	described, ok := engine.DescribeFailure(err)
 	return ok && described.Code == engine.FailureDestinationBinding &&
 		described.DestinationBinding == engine.DestinationBindingNotFound

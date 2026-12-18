@@ -85,6 +85,18 @@ func (plan scratchCleanup) removeOwned(dir *containerfs.Dir, id receivecontract.
 	if err != nil || len(names) == 0 {
 		return false, err
 	}
+	if plan.meta.Intent.IsZero() {
+		// Journal-less cleanup was admitted under dirLock. Recheck the only
+		// permissible nonempty case on the reopened directory before unlinking.
+		if len(names) != 1 || names[0] != taskLockFileName {
+			return false, ErrOperationChanged
+		}
+		removed, err := removeMatchingFile(dir, taskLockFileName, id.Bytes())
+		if err == nil && !removed {
+			return false, ErrOperationChanged
+		}
+		return false, err
+	}
 	journal, err := openReadOnlyChild(dir, journalFileName)
 	if err != nil {
 		return false, err
@@ -228,17 +240,20 @@ func hasRetirementReceipt(dir *containerfs.Dir, id receivecontract.OperationID, 
 		if !strings.HasPrefix(name, receiptPrefix) {
 			continue
 		}
-		f, err := openReadOnlyChild(dir, name)
-		if err != nil {
-			continue
-		}
-		match, err := matchesToken(f, id.Bytes())
-		_ = f.Close()
-		if match && err == nil {
+		if tokenMatchesAt(dir, name, id.Bytes()) {
 			return true
 		}
 	}
 	return false
+}
+
+func tokenMatchesAt(dir *containerfs.Dir, name string, want []byte) bool {
+	f, err := openReadOnlyChild(dir, name)
+	if err != nil {
+		return false
+	}
+	match, err := matchesToken(f, want)
+	return errors.Join(err, f.Close()) == nil && match
 }
 
 func matchesToken(f *os.File, want []byte) (bool, error) {

@@ -47,6 +47,7 @@ const (
 	RecoveryAttentionCleanup          = recovery.AttentionCleanup
 	RecoveryAttentionUnclaimed        = recovery.AttentionUnclaimed
 	RecoveryDiscarded                 = recovery.Discarded
+	RecoveryDiscardAlreadyAbsent      = recovery.DiscardAlreadyAbsent
 	RecoveryDiscardCleanupPending     = recovery.DiscardCleanupPending
 	RecoveryDiscardNeedsAttention     = recovery.DiscardNeedsAttention
 	RecoveryFailureNeedsAttention     = recovery.FailureNeedsAttention

@@ -98,7 +98,7 @@ func TestDiscardRecheckClassifiesLeaseRaceDisappearanceAndCancellation(t *testin
 		kind FailureKind
 	}{
 		{"busy", output.ErrBusy, FailureBusy},
-		{"disappeared", fs.ErrNotExist, FailureChanged},
+		{"missing component", fs.ErrNotExist, FailureNeedsAttention},
 		{"changed-identity", output.ErrOperationChanged, FailureChanged},
 		{"cancelled", context.Canceled, FailureCancelled},
 		{"deadline", context.DeadlineExceeded, FailureCancelled},

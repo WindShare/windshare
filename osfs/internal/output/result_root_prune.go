@@ -48,8 +48,8 @@ func newDiscardPrunePlan(mode retirementMode, meta taskMeta, hasDelivered bool) 
 // from a persisted journal state. Completed or finished operations marked
 // retire_pending keep their delivered empty directories, and operations that
 // delivered any file short-circuit without scanning the destination.
-func planOfflineDiscard(state journalState, readErr error) discardPrunePlan {
-	if readErr != nil || !state.hasMeta {
+func planOfflineDiscard(state journalState) discardPrunePlan {
+	if !state.hasMeta {
 		return discardPrunePlan{mode: retireDiscardOutput}
 	}
 	mode := retireDiscardOutput

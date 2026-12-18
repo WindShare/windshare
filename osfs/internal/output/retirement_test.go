@@ -166,14 +166,11 @@ func TestDiscardOperationAndConcurrentReopenNeverCorruptActiveResume(t *testing.
 
 		switch lookup.Kind() {
 		case LookupReopened:
-			// completeReopenedSingleFile retires the operation via FinalizeTree(Success),
-			// so a concurrent DiscardOperation either observes the active task.lock
-			// (ErrBusy) or acquires dirLock after completion already removed opDir
-			// (FailureLookup with fs.ErrNotExist). It must never discard or corrupt it.
-			diag, hasDiag := DiagnosticFor(discardErr)
-			retiredBeforeDiscard := hasDiag && diag.Stage == FailureLookup && errors.Is(discardErr, fs.ErrNotExist)
-			if discardRes.Valid() || FailureForStage(discardErr, FailureClose) != nil ||
-				(!errors.Is(discardErr, ErrBusy) && !retiredBeforeDiscard) {
+			// A successful reopen owns the lease until retirement. Discard can
+			// only observe that lease or the absence of the retired operation.
+			busy := !discardRes.Valid() && errors.Is(discardErr, ErrBusy) && FailureForStage(discardErr, FailureClose) == nil
+			retired := discardErr == nil && discardRes.OperationID() == opID && discardRes.State() == RecoveryOperationAlreadyAbsent
+			if !busy && !retired {
 				t.Fatalf(
 					"iter %d: reopened op raced with discard = (%+v, %v), want ErrBusy or not-found after retirement",
 					i, discardRes, discardErr,

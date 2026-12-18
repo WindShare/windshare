@@ -332,6 +332,9 @@ func TestDiscardRetainsUnknownControlFiles(t *testing.T) {
 	if _, err := DiscardOperation(t.Context(), root, intent.OperationID()); err != nil {
 		t.Fatal(err)
 	}
+	if s, err := DiscardOperation(t.Context(), root, intent.OperationID()); err != nil || s.State() != RecoveryOperationAlreadyAbsent {
+		t.Fatalf("retirement receipt with preserved foreign entries = %+v, %v", s, err)
+	}
 	requireScratchContents(t, compact, "foreign")
 	requireRetiredSelection(t, root, intent)
 	requireScratchContents(t, lock, string(bytes.Repeat([]byte("x"), receivecontract.StableIdentityBytes)))

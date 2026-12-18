@@ -176,10 +176,10 @@ impl Language {
     pub fn retained_attention_detail(self, attention: &str) -> &'static str {
         match (self, attention) {
             (Self::English, ReceiveTransfer::ATTENTION_UNCLAIMED_STAGE) => {
-                "Check the temporary folder and move unverified .part files out before retrying cleanup."
+                "Check the temporary folder. Move any unverified files, including .part files, elsewhere before retrying cleanup."
             }
             (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_UNCLAIMED_STAGE) => {
-                "无法确认部分临时文件的归属。请检查并移出这些 .part 文件，再重试清理。"
+                "请检查临时文件夹，移出无法确认归属的 .part 等文件后重试清理。"
             }
             (Self::English, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
                 "Cleanup is incomplete. If files are in use, close them and try again."
