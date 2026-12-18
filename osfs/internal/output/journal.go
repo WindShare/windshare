@@ -387,15 +387,13 @@ func (j *taskJournal) recordPartial(entry partialEntry, syncNow bool) error {
 	return j.appendLocked(partialToRecord(entry), syncNow)
 }
 
-// Only a pause without new ranges or the first resume of a paused writer
-// needs a separate transition. Batch it with the next journal flush.
+// Short writes can extend a sealed writer without changing its verified ranges.
 func (j *taskJournal) setClosedExtent(path, name string, extent *uint64) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	p, ok := j.state.partials[path]
-	// Reopening and pausing without writing must not legitimize bytes
-	// added externally while the writer was closed.
-	if !ok || p.PartName != name || (p.ClosedExtent == nil) == (extent == nil) {
+	if !ok || p.PartName != name || p.ClosedExtent == extent ||
+		(p.ClosedExtent != nil && extent != nil && *p.ClosedExtent == *extent) {
 		return nil
 	}
 	if _, guarded := j.state.guards[path]; guarded {

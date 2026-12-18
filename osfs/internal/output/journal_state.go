@@ -146,7 +146,8 @@ type partialEntry struct {
 }
 
 func (p partialEntry) validExtent(extent *uint64) bool {
-	return extent == nil || (*extent <= p.ExactSize && *extent >= maxRangeEnd(p.Ranges))
+	// Sparse checkpoints can extend past a gap that the writer cannot claim.
+	return (extent == nil || *extent <= p.ExactSize) && maxRangeEnd(p.Ranges) <= p.ExactSize
 }
 
 func newPartialEntry(binding transfer.MaterializedFileBinding, path, partName string) partialEntry {

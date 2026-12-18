@@ -82,7 +82,10 @@ func (s *journalState) applyScratch(rec journalRecord) error {
 }
 
 func (s *journalState) retainScratch(name string, c scratchClaim) {
-	if !managedStageName(name, c.fileID) {
+	// After progress is retired no future writer can fill a gap preceding
+	// these samples. Leave the file unclaimed instead of persisting a claim
+	// that could never pass both the size and sample checks.
+	if !managedStageName(name, c.fileID) || maxRangeEnd(c.samples) > c.limit {
 		return
 	}
 	if s.scratch == nil {

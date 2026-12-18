@@ -316,7 +316,7 @@ func (s *Session) admitRecoveredTransactionLocked(
 	binding transfer.MaterializedFileBinding,
 	parent fileParent,
 	physLeaf string,
-	stage containerfs.StagedFile,
+	stage transactionStage,
 	persisted content.RangeSet,
 	checkpointGen uint64,
 	prevRev content.FileRevision,
@@ -346,7 +346,7 @@ func (s *Session) admitRecoveredTransactionLocked(
 		_ = stage.Close()
 		return transfer.FileStart{}, err
 	}
-	tx := newFileTransaction(s, binding, canonicalPath, parent, physLeaf, transactionStage{StagedFile: stage, ownership: stageRecovered}, persisted, checkpointGen)
+	tx := newFileTransaction(s, binding, canonicalPath, parent, physLeaf, stage, persisted, checkpointGen)
 	start, err := transfer.NewFileTransactionStart(tx, durable)
 	if err != nil {
 		_ = stage.Close()
@@ -419,44 +419,44 @@ func (s *Session) recoverStageLocked(
 	parent fileParent,
 	physLeaf, partName string,
 	proof stageEvidence,
-) (containerfs.StagedFile, transfer.FileStart, error) {
+) (transactionStage, transfer.FileStart, error) {
 	target := file.Target()
 	path := file.MaterializationRelativePath().String()
-	part, verdict, err := s.openVerifiedStage(ctx, partName, proof, nil)
+	stage, verdict, err := s.openVerifiedStage(ctx, partName, proof, nil)
 	if err != nil {
-		return containerfs.StagedFile{}, transfer.FileStart{}, err
+		return transactionStage{}, transfer.FileStart{}, err
 	}
-	if part != nil {
-		return containerfs.NewStagedFile(s.op.opDir, partName, part), transfer.FileStart{}, nil
+	if stage.File() != nil {
+		return stage, transfer.FileStart{}, nil
 	}
 	if verdict == stageAbsent {
 		start, err := s.beginGuardedRetryLocked(ctx, file, binding, parent, physLeaf, partName, 0)
-		return containerfs.StagedFile{}, start, err
+		return transactionStage{}, start, err
 	}
 	if verdict == stageTruncated || verdict == stageEmptyUnidentified {
 		// Keep a separate cleanup claim until the empty entry can be verified
 		// again. A fresh exclusive writer must never inherit the old ranges.
 		s.traceCheckpointDecision(target.FileID(), "rejected", "truncated", nil)
 		if err := s.updateRecoveryRecord(target.FileID(), retiredRecord(target.FileID(), path)); err != nil {
-			return containerfs.StagedFile{}, transfer.FileStart{}, err
+			return transactionStage{}, transfer.FileStart{}, err
 		}
 		start, err := s.beginFreshFileLocked(ctx, file, binding, parent, physLeaf)
-		return containerfs.StagedFile{}, start, err
+		return transactionStage{}, start, err
 	}
 	guard := stageGuard{FileID: target.FileID(), Path: path, PartName: partName}
 	if err := s.recordStageConflict(ctx, &guard, verdict); err != nil {
-		return containerfs.StagedFile{}, transfer.FileStart{}, err
+		return transactionStage{}, transfer.FileStart{}, err
 	}
 	occupied, err := destinationOccupied(ctx, parent.dir, physLeaf)
 	if err != nil {
-		return containerfs.StagedFile{}, transfer.FileStart{}, err
+		return transactionStage{}, transfer.FileStart{}, err
 	}
 	if occupied {
 		start, err := s.settleCollisionLocked(path, target)
-		return containerfs.StagedFile{}, start, err
+		return transactionStage{}, start, err
 	}
 	start, err := s.blockFileLocked(path, target, guard.Reason)
-	return containerfs.StagedFile{}, start, err
+	return transactionStage{}, start, err
 }
 
 // Revision annotations leave the existing byte evidence intact. A later

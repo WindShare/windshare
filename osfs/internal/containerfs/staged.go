@@ -64,21 +64,19 @@ func NumberedDirIdentity(number uint64) DirIdentity {
 	}
 }
 
-// Reopened stages have no exclusive-create history in this writer.
-const unknownWriterExtent int64 = -1
-
 // StagedFile binds a directory entry name to its open file handle so writes,
 // verified unlinks, and atomic no-replace publications never follow a displaced
 // entry to an unrelated file.
 type StagedFile struct {
-	dir          *Dir
-	name         string
-	file         *os.File
-	writerExtent int64
+	dir        *Dir
+	name       string
+	file       *os.File
+	created    bool
+	writtenEnd uint64
 }
 
 func NewStagedFile(dir *Dir, name string, file *os.File) StagedFile {
-	return StagedFile{dir: dir, name: name, file: file, writerExtent: unknownWriterExtent}
+	return StagedFile{dir: dir, name: name, file: file}
 }
 
 func (s *StagedFile) Dir() *Dir      { return s.dir }
@@ -102,7 +100,7 @@ func (s *StagedFile) EnsureWriter(mode fs.FileMode) error {
 		return err
 	}
 	s.file = file
-	s.writerExtent = 0
+	s.created = true
 	return nil
 }
 
@@ -113,8 +111,8 @@ func (s *StagedFile) WriteAt(data []byte, offset int64) error {
 	n, err := s.file.WriteAt(data, offset)
 	// A short write on a full volume can extend the file without adding any
 	// accepted ranges. Only bytes reported by this writer explain that growth.
-	if n > 0 && s.writerExtent != unknownWriterExtent {
-		s.writerExtent = max(s.writerExtent, offset+int64(n))
+	if n > 0 {
+		s.writtenEnd = max(s.writtenEnd, uint64(offset)+uint64(n))
 	}
 	return err
 }
@@ -130,23 +128,17 @@ func (s *StagedFile) VerifySize(expected uint64) error {
 	return nil
 }
 
-// WriterExtent bounds the growth explained by this exclusive writer. A
-// reopened handle cannot account for bytes left by an earlier writer.
-func (s *StagedFile) WriterExtent() (uint64, bool) {
-	if s.file == nil || s.writerExtent == unknownWriterExtent {
-		return 0, false
-	}
-	return uint64(s.writerExtent), true
-}
+// WrittenEnd excludes pre-existing bytes. A reopened handle can explain new
+// growth without gaining the right to undo someone else's creation.
+func (s *StagedFile) WrittenEnd() uint64 { return s.writtenEnd }
 
 // CreatedSize rejects changes made outside the exclusive writer, including
 // growth between a failed unlink and saving its retry evidence.
 func (s *StagedFile) CreatedSize() (uint64, error) {
-	size, ok := s.WriterExtent()
-	if !ok {
+	if !s.created || s.file == nil {
 		return 0, fs.ErrInvalid
 	}
-	return size, s.VerifySize(size)
+	return s.writtenEnd, s.VerifySize(s.writtenEnd)
 }
 
 // RemoveCreation leaves Close to the caller so best-effort cleanup can never
@@ -155,7 +147,7 @@ func (s *StagedFile) RemoveCreation() error {
 	if s.file == nil {
 		return nil
 	}
-	if s.writerExtent == unknownWriterExtent {
+	if !s.created {
 		return fs.ErrInvalid
 	}
 	return s.Retire()
@@ -169,8 +161,8 @@ func (s *StagedFile) AbortCreation() error {
 // An unopened slot owns nothing and can only be retired while vacant.
 func (s *StagedFile) Retire() error {
 	if s.file != nil {
-		if size, ok := s.WriterExtent(); ok {
-			if err := s.VerifySize(size); err != nil {
+		if s.created {
+			if err := s.VerifySize(s.writtenEnd); err != nil {
 				return err
 			}
 		}

@@ -262,16 +262,17 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 	if err != nil {
 		return err
 	}
-	// Admission alone cannot explain a new tail. Lift the pause boundary
-	// just before the resumed writer can first extend the file.
-	if tx.stage.ownership == stageRecovered && tx.unpersistedBytes == 0 {
-		if err := tx.session.op.journal.setClosedExtent(tx.canonicalPath, tx.stage.Name(), nil); err != nil {
-			return journalAdmissionFailure(err)
-		}
-	}
+	// Never lift a pause boundary on a failed zero-byte write. An unexplained
+	// tail stays protected until checkpointed ranges cover it, even across a crash.
+	resuming := tx.stage.ownership == stageRecovered && tx.stage.WrittenEnd() == 0
 	firstRetryWrite, err := tx.writeStageLocked(data, int64(offset))
 	if errors.Is(err, errJournalTailDirty) {
 		return journalAdmissionFailure(err)
+	}
+	if resuming && tx.stage.WrittenEnd() > 0 && tx.stage.origin.owned == tx.stage.origin.size {
+		if journalErr := tx.session.op.journal.setClosedExtent(tx.canonicalPath, tx.stage.Name(), nil); journalErr != nil {
+			return journalAdmissionFailure(errors.Join(journalErr, err))
+		}
 	}
 	if err != nil {
 		return wrapFileFault(ctx, transferfault.OutputStateIO, "write staged file range", err)
@@ -402,13 +403,7 @@ func (tx *fileTransaction) persistCheckpointLocked(closing bool) error {
 		return err
 	}
 	partial := newPartialEntry(tx.binding, tx.canonicalPath, tx.stage.Name())
-	if closing {
-		extent, err := tx.closedExtentLocked(verifiedEnd, info)
-		if err != nil {
-			return err
-		}
-		partial.ClosedExtent = &extent
-	}
+	partial.ClosedExtent = tx.stage.cleanupExtent(ranges, closing)
 	partial.StageIdentity, err = tx.checkpointIdentityLocked()
 	if err != nil {
 		return err

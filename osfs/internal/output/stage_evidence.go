@@ -75,86 +75,97 @@ func (v stageVerification) matches() bool {
 }
 
 func (c scratchClaim) verify(file *os.File, identify func(*os.File) (nativeObjectID, error)) (stageVerification, error) {
+	verdict, _, err := c.inspect(file, identify)
+	return verdict, err
+}
+
+// The size that passed verification is the only useful baseline for tracking
+// later writes. A second stat could already include unrelated changes.
+func (c scratchClaim) inspect(file *os.File, identify func(*os.File) (nativeObjectID, error)) (stageVerification, uint64, error) {
 	match := stageSamplesMatch
 	if c.identity.Valid() {
 		id, err := identify(file)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if id.Valid() {
 			if id != c.identity {
-				return stageIdentityConflict, nil
+				return stageIdentityConflict, 0, nil
 			}
 			match = stageIdentityAndSamplesMatch
 		}
 	}
 	info, err := file.Stat()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if !info.Mode().IsRegular() || info.Size() < 0 {
-		return stageContentMismatch, nil
+		return stageContentMismatch, 0, nil
 	}
 	ok, err := c.matches(file, uint64(info.Size()))
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if ok {
-		return match, nil
+		return match, uint64(info.Size()), nil
 	}
 	// A truncated checkpoint has no payload to duplicate on restart. Only
 	// a matching physical ID can still authorize removing its empty shell.
 	if info.Size() == 0 {
 		if match == stageIdentityAndSamplesMatch {
-			return stageTruncated, nil
+			return stageTruncated, 0, nil
 		}
-		return stageEmptyUnidentified, nil
+		return stageEmptyUnidentified, 0, nil
 	}
-	return stageContentMismatch, nil
+	return stageContentMismatch, 0, nil
 }
 
 // A successful open already verifies the handle type. Only probe the name
 // after failure: access denial alone cannot distinguish a directory from a
 // temporarily locked file. A failed probe preserves the original I/O error.
-func (s *Session) openVerifiedStage(ctx context.Context, name string, proof stageEvidence, guard *stageGuard) (*os.File, stageVerification, error) {
+func (s *Session) openVerifiedStage(ctx context.Context, name string, proof stageEvidence, guard *stageGuard) (transactionStage, stageVerification, error) {
 	part, err := containerfs.OpenChildFile(s.op.opDir, name, os.O_RDWR, publicFileMode)
 	if err != nil {
 		missing := errors.Is(err, fs.ErrNotExist)
 		switch {
 		case ctx.Err() != nil:
-			return nil, 0, ctx.Err()
+			return transactionStage{}, 0, ctx.Err()
 		case missing && guard == nil:
 			// Only an initial open can establish absence. A guarded retry
 			// just observed a regular file, so a missing name there is a race.
-			return nil, stageAbsent, nil
+			return transactionStage{}, stageAbsent, nil
 		case !missing:
 			kind, _, statErr := containerfs.LstatChild(s.op.opDir, name)
 			if statErr == nil && (kind == containerfs.EntryDirectory || kind == containerfs.EntryOther) {
-				return nil, stageIdentityConflict, nil
+				return transactionStage{}, stageIdentityConflict, nil
 			}
 		}
 		s.traceCheckpointDecision(proof.fileID, "retained", "open_failed", err)
-		return nil, 0, wrapFileFault(ctx, transferfault.OutputStateIO, "open staged file", err)
+		return transactionStage{}, 0, wrapFileFault(ctx, transferfault.OutputStateIO, "open staged file", err)
 	}
-	verdict, err := proof.verifyResume(part, s.identifyFile)
+	verdict, size, err := proof.verifyResume(part, s.identifyFile)
 	if err == nil && guard.accepts(verdict) {
-		return part, verdict, nil
+		return transactionStage{
+			StagedFile: containerfs.NewStagedFile(s.op.opDir, name, part),
+			ownership:  stageRecovered,
+			origin:     stageOrigin{size: size, owned: min(size, proof.limit)},
+		}, verdict, nil
 	}
 	if err = errors.Join(err, part.Close()); err != nil {
 		s.traceCheckpointDecision(proof.fileID, "retained", "unverified", err)
-		return nil, 0, wrapFileFault(ctx, transferfault.OutputStateIO, "verify staged file", err)
+		return transactionStage{}, 0, wrapFileFault(ctx, transferfault.OutputStateIO, "verify staged file", err)
 	}
-	return nil, verdict, nil
+	return transactionStage{}, verdict, nil
 }
 
-func (e stageEvidence) verifyResume(file *os.File, identify func(*os.File) (nativeObjectID, error)) (stageVerification, error) {
+func (e stageEvidence) verifyResume(file *os.File, identify func(*os.File) (nativeObjectID, error)) (stageVerification, uint64, error) {
 	if e.generation == 0 {
-		return stageContentMismatch, nil
+		return stageContentMismatch, 0, nil
 	}
 	// A paused writer can reuse verified ranges even if its tail changed.
 	// Only bytes explicitly covered by those ranges are trusted.
 	e.limit = e.source.ExactSize
-	return e.verify(file, identify)
+	return e.inspect(file, identify)
 }
 
 // A guard restricts use of a name, independently of the byte evidence saved
@@ -225,11 +236,11 @@ func (s *Session) restoreGuardedStageLocked(ctx context.Context, file transfer.M
 	if !comparison.AllowsReuse() {
 		return transfer.FileStart{}, false, nil
 	}
-	part, verdict, err := s.openVerifiedStage(ctx, guard.PartName, proof, &guard)
+	stage, verdict, err := s.openVerifiedStage(ctx, guard.PartName, proof, &guard)
 	if err != nil {
 		return transfer.FileStart{}, true, err
 	}
-	if part == nil {
+	if stage.File() == nil {
 		s.traceCheckpointDecision(guard.FileID, "retained", "guard_unverified", nil)
 		// Displacement supersedes the original sample failure. Persist it
 		// before a remount can make identity comparison unavailable.
@@ -250,15 +261,14 @@ func (s *Session) restoreGuardedStageLocked(ctx context.Context, file transfer.M
 	entry.ClosedExtent = proof.closedExtent
 	entry.CheckpointGen = proof.generation + 1
 	entry.Ranges = proof.ranges.Ranges()
-	entry.Fingerprint, err = sampleStageRangesFingerprint(part, entry.Ranges)
+	entry.Fingerprint, err = sampleStageRangesFingerprint(stage.File(), entry.Ranges)
 	if err == nil {
 		err = s.op.journal.recordPartial(entry, true)
 	}
 	if err != nil {
-		return transfer.FileStart{}, true, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "restore guarded stage", errors.Join(err, part.Close())))
+		return transfer.FileStart{}, true, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "restore guarded stage", errors.Join(err, stage.Close())))
 	}
 	s.traceCheckpointDecision(guard.FileID, "reconciled", "guard_verified", nil)
-	stage := containerfs.NewStagedFile(s.op.opDir, guard.PartName, part)
 	start, err := s.admitRecoveredTransactionLocked(ctx, file, binding, parent, leaf, stage, proof.ranges, entry.CheckpointGen, proof.source.FileRevision, comparison.Reason, bytes)
 	return start, true, err
 }

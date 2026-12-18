@@ -27,11 +27,18 @@ const (
 	stageDisplaced
 )
 
+// An interrupted writer can explain the entire file seen on reopen. After a
+// clean pause only the previously recorded portion belongs to the download.
+type stageOrigin struct {
+	size, owned uint64
+}
+
 // The writer's authority is independent of how many bytes survived a sync.
 // A retry protects the old name until it acquires a different exclusive writer.
 type transactionStage struct {
 	containerfs.StagedFile
 	ownership   stageOwnership
+	origin      stageOrigin
 	guardedName string
 	identity    *nativeObjectID
 }
@@ -339,35 +346,32 @@ func (tx *fileTransaction) closeStageForPauseLocked() error {
 	return tx.finishPrivateStageLocked(persistErr)
 }
 
-// A short write can extend the stage without advancing verified progress.
-// Only a recovered stage can also carry a tail from a previous writer.
-func (tx *fileTransaction) closedExtentLocked(verifiedEnd uint64, info fs.FileInfo) (uint64, error) {
-	switch tx.stage.ownership {
-	case stageCreated:
-		if end, ok := tx.stage.WriterExtent(); ok {
-			return end, nil
-		}
-	case stageRecovered:
-		if info == nil {
-			var err error
-			info, err = tx.stage.File().Stat()
-			if err != nil {
-				return 0, err
+// Recovery can reuse verified ranges even when a gap in the original file
+// prevents cleanup. A sparse write past that gap cannot account for its bytes.
+func (s *transactionStage) cleanupExtent(ranges []content.Range, closing bool) *uint64 {
+	owned := s.origin.owned
+	if owned < s.origin.size {
+		for _, r := range ranges {
+			if r.Offset > owned {
+				break
 			}
+			owned = max(owned, r.End)
 		}
-		if info.Size() >= 0 && uint64(info.Size()) <= tx.exactSize {
-			return max(verifiedEnd, uint64(info.Size())), nil
+		if owned < s.origin.size {
+			return &owned
 		}
 	}
-	return verifiedEnd, nil
+	if !closing {
+		// An interrupted writer can leave data beyond its last checkpoint.
+		return nil
+	}
+	extent := max(s.origin.size, s.WrittenEnd())
+	return &extent
 }
 
 func (tx *fileTransaction) sealCheckpointLocked() error {
-	extent, err := tx.closedExtentLocked(maxRangeEnd(tx.persisted.Ranges()), nil)
-	if err != nil {
-		return err
-	}
-	return tx.session.op.journal.setClosedExtent(tx.canonicalPath, tx.stage.Name(), &extent)
+	extent := tx.stage.cleanupExtent(tx.persisted.Ranges(), true)
+	return tx.session.op.journal.setClosedExtent(tx.canonicalPath, tx.stage.Name(), extent)
 }
 
 // A rejected publishing intent may be newer than the last range checkpoint.
