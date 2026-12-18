@@ -83,7 +83,7 @@ func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
 			defaultFrontend: "https://front.example",
 			log:             func(string, any) {},
 			close:           func(context.Context) error { return nil },
-			discardReceive: func(_ context.Context, dir string, op receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, dir string, op receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				if dir != root || op != id {
 					t.Errorf("discard targeted %q / %x, want %q / %x", dir, op, root, id)
 				}
@@ -229,7 +229,7 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 			copy(out, diskOperations)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			diskOperations = nil
 			mu.Unlock()

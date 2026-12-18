@@ -57,7 +57,7 @@ func TestDeliverySurvivesRetainedCleanup(t *testing.T) {
 	if tr.ownsOutputLifecycle() || projectReceiveView(tr).CanDiscard {
 		t.Fatal("cleanup in flight reserved the download or allowed a duplicate retry")
 	}
-	app.settleRetainedDiscardLocked(original, recovery.DiscardReport{
+	app.settleRetainedDiscardLocked(original, "retry", recovery.DiscardReport{
 		ID: id, Status: recovery.DiscardCleanupPending, Attention: recovery.AttentionCleanup,
 	}, errors.New("sharing violation"))
 	check(receiveAttentionCleanupPending)
@@ -67,7 +67,7 @@ func TestDeliverySurvivesRetainedCleanup(t *testing.T) {
 	check(receiveAttentionCleanupPending)
 	// A scan racing the retry can see an empty directory before its callback.
 	app.applyRetainedSnapshotLocked(root, recovery.Snapshot{})
-	app.settleRetainedDiscardLocked(original, recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil)
+	app.settleRetainedDiscardLocked(original, "retry", recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil)
 	check("")
 	if err := app.receiveClearCompletedLocked(); err != nil || len(app.projectReceivesLocked()) != 0 {
 		t.Fatalf("completed row did not become dismissible: %v", err)
@@ -188,7 +188,7 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 					copy(out, retainedOps)
 					return recovery.Snapshot{Operations: out}, nil
 				},
-				discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+				discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 					mu.Lock()
 					discardCalls++
 					call := discardCalls
@@ -371,7 +371,7 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 				},
 			}}}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			discardCalls++
 			mu.Unlock()
@@ -496,7 +496,7 @@ func TestRetainedDiscardCloseSkipsPostCloseSnapshot(t *testing.T) {
 				},
 			}}}, nil
 		},
-		discardReceive: func(ctx context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(ctx context.Context, _ string, id receivecontract.OperationID, policy receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			close(discardStarted)
 			<-ctx.Done()
 			return recovery.DiscardReport{

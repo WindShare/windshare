@@ -32,6 +32,7 @@ type retainedReceiveRecord struct {
 	receiveProgress
 	knownTotalBytes uint64
 	cleanupErr      *Failure
+	discardPrompt   *DiscardPrompt
 }
 
 func retainedViewID(id receivecontract.OperationID) string {
@@ -163,6 +164,9 @@ func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Sna
 		rec := retainedRecordFromOperation(root, op)
 		if prev, ok := prevByID[op.ID]; ok {
 			rec.cleanupErr = cloneFailure(prev.cleanupErr)
+			if !rec.running && rec.delivery == nil {
+				rec.discardPrompt = prev.discardPrompt
+			}
 		}
 		next = append(next, rec)
 	}
@@ -320,7 +324,7 @@ func (a *Application) retireStoppedRetainedOpsLocked() {
 			a.retireStoppedTransferCheckpointLocked(tr)
 			continue
 		}
-		_ = a.discardRetainedLocked(ret)
+		_ = a.discardRetainedLocked(ret, receivecontract.DiscardAllowProgressLoss, "")
 	}
 }
 
@@ -363,10 +367,11 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 		return
 	}
 	tr.discardKind = receiveDiscardAutoRetire
+	tr.discardPrompt = nil
 	root := tr.destinationRoot
 	opID := tr.receiveOpID
 	a.work.Go(func() {
-		report, err := a.deps.discardReceive(a.lifetime, root, opID)
+		report, err := a.deps.discardReceive(a.lifetime, root, opID, receivecontract.DiscardAllowProgressLoss)
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		tr.discardKind = receiveDiscardNone
@@ -461,7 +466,7 @@ func (a *Application) promoteRetainedTransferLocked(
 	return nil
 }
 
-func (a *Application) discardRetainedLocked(ret *retainedReceiveRecord) error {
+func (a *Application) discardRetainedLocked(ret *retainedReceiveRecord, policy receivecontract.DiscardPolicy, requestID string) error {
 	if ret.opID.IsZero() {
 		return errors.New("receive transfer has no retained partial data to discard")
 	}
@@ -479,20 +484,21 @@ func (a *Application) discardRetainedLocked(ret *retainedReceiveRecord) error {
 	// than on the retainedReceiveRecord snapshot so concurrent directory rescans
 	// and download-root switches cannot orphan the completion writeback.
 	a.retainedDiscards[ret.opID] = struct{}{}
-	ret.cleanupErr = nil
+	ret.discardPrompt = nil
 	root := ret.root
 	opID := ret.opID
 	a.work.Go(func() {
-		report, err := a.deps.discardReceive(a.lifetime, root, opID)
+		report, err := a.deps.discardReceive(a.lifetime, root, opID, policy)
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		a.settleRetainedDiscardLocked(ret, report, err)
+		a.settleRetainedDiscardLocked(ret, requestID, report, err)
 	})
 	return nil
 }
 
 func (a *Application) settleRetainedDiscardLocked(
 	original *retainedReceiveRecord,
+	requestID string,
 	report recovery.DiscardReport,
 	discardErr error,
 ) {
@@ -508,6 +514,11 @@ func (a *Application) settleRetainedDiscardLocked(
 	}
 	outcome := classifyReceiveDiscard(report, discardErr)
 	switch outcome {
+	case receiveDiscardConfirmationRequired:
+		if live != nil && !live.running && live.delivery == nil {
+			live.checkpoint = checkpointPresent
+			live.discardPrompt = a.discardPrompt(requestID, "receive_discard", live.viewID(), opID)
+		}
 	case receiveDiscardIncomplete:
 		if live != nil {
 			live.cleanupErr = discardReportFailure(report)
@@ -568,7 +579,11 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
 		if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
-			return a.discardRetainedLocked(ret)
+			policy, err := request.discardPolicy(ret.opID)
+			if err != nil {
+				return err
+			}
+			return a.discardRetainedLocked(ret, policy, request.ID)
 		}
 		if a.deps.discardReceive == nil {
 			return errors.New("receive discard is unavailable in this host")
@@ -589,19 +604,30 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 	if a.deps.discardReceive == nil {
 		return errors.New("receive discard is unavailable in this host")
 	}
+	policy, err := request.discardPolicy(tr.receiveOpID)
+	if err != nil {
+		return err
+	}
 	tr.discardKind = receiveDiscardManual
-	tr.clearErrors()
+	tr.discardPrompt = nil
 	root := tr.destinationRoot
 	opID := tr.receiveOpID
 	a.work.Go(func() {
-		report, err := a.deps.discardReceive(a.lifetime, root, opID)
+		report, err := a.deps.discardReceive(a.lifetime, root, opID, policy)
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		tr.discardKind = receiveDiscardNone
 		if a.closing || a.receives[tr.id] != tr {
 			return
 		}
-		switch classifyReceiveDiscard(report, err) {
+		outcome := classifyReceiveDiscard(report, err)
+		if outcome != receiveDiscardConfirmationRequired {
+			tr.clearErrors()
+		}
+		switch outcome {
+		case receiveDiscardConfirmationRequired:
+			tr.checkpoint = checkpointPresent
+			tr.discardPrompt = a.discardPrompt(request.ID, request.Command, tr.id, opID)
 		case receiveDiscardIncomplete:
 			a.applyReceiveDiscardIncompleteLocked(tr, report)
 		case receiveDiscardFailed:
@@ -729,38 +755,6 @@ func (a *Application) clearVerifiedReceiveInspectionLocked(tr *receiveTransferRe
 		tr.state = ReceiveTransferPaused
 	}
 	a.logReceiveInspectionClearedLocked(tr, ret.state, clearedCleanupCode)
-}
-
-type receiveDiscardOutcome uint8
-
-const (
-	// The authority can retire a task while deliberately preserving foreign files.
-	receiveDiscardRetired receiveDiscardOutcome = iota
-	// receiveDiscardIncomplete means discard stopped with a structured
-	// cleanup_pending or needs_attention report that requires user attention.
-	receiveDiscardIncomplete
-	// receiveDiscardFailed means discard could not confirm removal (for example
-	// busy, access denied, or I/O error) and scratch files may remain on disk.
-	receiveDiscardFailed
-)
-
-func classifyReceiveDiscard(report recovery.DiscardReport, err error) receiveDiscardOutcome {
-	// Evaluate structured reports before generic errors: native discard returns
-	// DiscardCleanupPending alongside the OS removal error, and returns
-	// Discarded alongside a trailing FailureClose after removal already succeeded.
-	switch report.Status {
-	case recovery.DiscardCleanupPending, recovery.DiscardNeedsAttention:
-		return receiveDiscardIncomplete
-	case recovery.Discarded, recovery.DiscardAlreadyAbsent:
-		return receiveDiscardRetired
-	case "":
-		if err != nil {
-			return receiveDiscardFailed
-		}
-		return receiveDiscardIncomplete
-	default:
-		return receiveDiscardIncomplete
-	}
 }
 
 func isMissingRetainedRootError(err error) bool {

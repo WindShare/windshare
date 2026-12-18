@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 )
 
@@ -210,10 +211,8 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 		return true, a.receivePauseLocked(request)
 	case "receive_resume":
 		return true, a.receiveResumeLocked(request)
-	case "receive_redownload":
-		return true, a.receiveRedownloadLocked(request)
-	case "receive_discard":
-		return true, a.receiveDiscardLocked(request)
+	case "receive_redownload", "receive_discard":
+		return true, a.receiveDiscardCommandLocked(request)
 	case "receive_dismiss":
 		return true, a.receiveDismissLocked(request)
 	case "receive_clear_completed":
@@ -274,21 +273,22 @@ func (r *receiveReceipts[T]) record(id string, receipt T) {
 
 type downloadDigest [sha256.Size]byte
 
-type redownloadReceipt struct {
+type discardReceipt struct {
 	digest    downloadDigest
 	rejection error
 }
 
-func (a *Application) receiveRedownloadLocked(request Request) error {
+func (a *Application) receiveDiscardCommandLocked(request Request) error {
 	digest, err := receiveDownloadDigest(request)
 	if err != nil {
 		return errors.New("invalid receive payload")
 	}
-	if previous, seen := a.redownloadReceipts.lookup(request.ID); seen {
+	if previous, seen := a.discardReceipts.lookup(request.ID); seen {
 		if previous.digest != digest {
-			return requestError{code: "request_id_conflict", err: errors.New("request ID already belongs to another redownload")}
+			return requestError{code: "request_id_conflict", err: errors.New("request ID already belongs to another discard command")}
 		}
-		a.deps.log("host.receive_redownload_replayed", map[string]any{
+		a.deps.log("host.receive_discard_replayed", map[string]any{
+			"command":      request.Command,
 			"request_id":   request.ID,
 			"operation_id": request.OperationID,
 			"accepted":     previous.rejection == nil,
@@ -299,22 +299,55 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	// A single confirmation cannot authorize discarding a later checkpoint.
 	// Freeze the admission decision (even a rejection) under the application
 	// lock. execute still projects the latest snapshot for an accepted replay.
-	err = a.admitReceiveRedownloadLocked(request)
-	a.redownloadReceipts.record(request.ID, redownloadReceipt{digest: digest, rejection: err})
+	if request.Command == "receive_redownload" {
+		err = a.admitReceiveRedownloadLocked(request)
+	} else {
+		err = a.receiveDiscardLocked(request)
+	}
+	a.discardReceipts.record(request.ID, discardReceipt{digest: digest, rejection: err})
 	return err
 }
 
 func receiveDownloadDigest(request Request) (downloadDigest, error) {
 	encoded, err := json.Marshal(struct {
+		Command     string
 		OperationID string
 		Receive     *ReceiveInput
-	}{request.OperationID, request.Receive})
+		Discard     *DiscardIntent
+	}{request.Command, request.OperationID, request.Receive, request.Discard})
 	if err != nil {
 		return downloadDigest{}, err
 	}
 	digest := sha256.Sum256(encoded)
 	clear(encoded)
 	return digest, nil
+}
+
+func (r Request) discardPolicy(id receivecontract.OperationID) (receivecontract.DiscardPolicy, error) {
+	if r.Discard == nil {
+		return receivecontract.DiscardIfNoProgress, nil
+	}
+	target := ""
+	if !id.IsZero() {
+		target = encodeIdentity(id[:])
+	}
+	if !r.Discard.Policy.Valid() || r.Discard.ReceiveOperationID != target ||
+		(id.IsZero() && r.Discard.Policy == receivecontract.DiscardAllowProgressLoss) {
+		return "", requestError{code: "receive_discard_target_changed", err: errors.New("discard requires the selected checkpoint")}
+	}
+	return r.Discard.Policy, nil
+}
+
+// A refusal leaves the transfer intact. The request ID lets the UI show one
+// prompt even if snapshots are coalesced or an acknowledgement is replayed.
+func (a *Application) discardPrompt(requestID, command, row string, id receivecontract.OperationID) *DiscardPrompt {
+	a.deps.log("host.receive_discard_progress_at_risk", map[string]any{
+		"request_id":           requestID,
+		"command":              command,
+		"operation_id":         row,
+		"receive_operation_id": encodeIdentity(id[:]),
+	})
+	return &DiscardPrompt{RequestID: requestID, Command: command}
 }
 
 func (a *Application) receiveCloseSessionLocked() error {

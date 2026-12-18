@@ -567,7 +567,7 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 			copy(out, retainedOp)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			discarded[id]++
 			var remaining []recovery.Operation
@@ -887,7 +887,7 @@ func TestShareStopConvergesPausedAndActiveTransfersByPublishedFiles(t *testing.T
 			copy(out, retainedOp)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			var remaining []recovery.Operation
 			for _, op := range retainedOp {

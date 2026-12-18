@@ -57,6 +57,7 @@ fn paused_transfer(operation_id: &str, share_instance: &str, target_path: &str) 
         restart_reusable_bytes: 0,
         unverified_bytes: 0,
         checkpoint_progress: crate::ReceiveCheckpointProgress::Unknown,
+        discard_prompt: None,
         bytes_per_second: 0,
         discovery_complete: true,
         counters_exact: true,
@@ -194,7 +195,11 @@ fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
             .has_pending_receive_start("inst-a", "photos/cat.png")
     );
 
-    assert!(controller.receive_redownload("op-whole", None));
+    assert!(controller.receive_redownload(
+        "op-whole",
+        crate::DiscardIntent::if_no_progress(String::new()),
+        None
+    ));
     let whole_redl_id = receiver
         .try_recv()
         .unwrap()
@@ -229,7 +234,11 @@ fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
             .is_some()
     );
 
-    assert!(controller.receive_redownload("op-file", None));
+    assert!(controller.receive_redownload(
+        "op-file",
+        crate::DiscardIntent::if_no_progress(String::new()),
+        None
+    ));
     let redl_id = receiver
         .try_recv()
         .unwrap()
@@ -261,7 +270,11 @@ fn enqueue_failures_and_closed_connection_never_strand_pending_receive_fences() 
             .is_none()
     );
     assert!(!controller.receive_resume("op-file", None));
-    assert!(!controller.receive_redownload("op-file", None));
+    assert!(!controller.receive_redownload(
+        "op-file",
+        crate::DiscardIntent::if_no_progress(String::new()),
+        None
+    ));
     assert!(controller.model().pending_receive_starts.is_empty());
     assert!(!controller.model().has_unfinished_work());
     assert!(controller.model().command_error.is_some());

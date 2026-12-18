@@ -154,7 +154,11 @@ fn rejected_receive_commands_clear_launch_fences_without_snapshot_revision_advan
         Some("share_stopped")
     );
 
-    assert!(controller.receive_redownload("dl-paused", None));
+    assert!(controller.receive_redownload(
+        "dl-paused",
+        crate::DiscardIntent::if_no_progress(String::new()),
+        None
+    ));
     pending.insert(
         4,
         Request {

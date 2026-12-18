@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
@@ -327,7 +328,7 @@ func TestDiscardOperationKeepsResultRootAfterDeliveredFilesMoved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), intent.OperationID())
+	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), intent.OperationID(), receivecontract.DiscardAllowProgressLoss)
 	if err != nil || summary.State() != RecoveryOperationDiscarded {
 		t.Fatalf("Recovery.Discard = (%+v, %v)", summary, err)
 	}
@@ -391,7 +392,7 @@ func TestDiscardOperationRemovesRetainedEmptyMarkerResultRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
+	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id, receivecontract.DiscardAllowProgressLoss)
 	if err != nil || summary.State() != RecoveryOperationDiscarded {
 		t.Fatalf("Recovery.Discard(marker) = (%+v, %v)", summary, err)
 	}
@@ -415,7 +416,7 @@ func TestDiscardOperationKeepsTamperedMarkerResultRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
+	summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id, receivecontract.DiscardAllowProgressLoss)
 	if err != nil || summary.State() != RecoveryOperationDiscarded {
 		t.Fatalf("Recovery.Discard(tampered) = (%+v, %v)", summary, err)
 	}
@@ -589,7 +590,7 @@ func TestMarkerDiscardPreservesMarkerAcrossStagingFailureAndPrunesOnRetry(t *tes
 			if err != nil {
 				t.Fatal(err)
 			}
-			retrySummary, retryErr := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
+			retrySummary, retryErr := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id, receivecontract.DiscardAllowProgressLoss)
 			if retryErr != nil || retrySummary.State() != RecoveryOperationDiscarded {
 				t.Fatalf("retry Recovery.Discard = (%+v, %v)", retrySummary, retryErr)
 			}
@@ -794,7 +795,7 @@ func TestPruneEmptyResultRootReportsAlreadyAbsentWhenUserRemovedRoot(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), intent.OperationID())
+		summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), intent.OperationID(), receivecontract.DiscardAllowProgressLoss)
 		if err != nil || summary.State() != RecoveryOperationDiscarded {
 			t.Fatalf("Recovery.Discard(absent native-id root) = (%+v, %v)", summary, err)
 		}
@@ -815,7 +816,7 @@ func TestPruneEmptyResultRootReportsAlreadyAbsentWhenUserRemovedRoot(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id)
+		summary, err := Recovery{RootPath: root, Diagnostics: stream.Sink()}.Discard(t.Context(), id, receivecontract.DiscardAllowProgressLoss)
 		if err != nil || summary.State() != RecoveryOperationDiscarded {
 			t.Fatalf("Recovery.Discard(absent marker root) = (%+v, %v)", summary, err)
 		}

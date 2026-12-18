@@ -32,6 +32,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         restart_reusable_bytes: 0,
         unverified_bytes: 0,
         checkpoint_progress: windshare_host::ReceiveCheckpointProgress::Unknown,
+        discard_prompt: None,
         bytes_per_second: 0,
         discovery_complete: false,
         counters_exact: true,

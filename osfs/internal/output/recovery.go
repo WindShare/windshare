@@ -34,6 +34,7 @@ const (
 	RecoveryOperationNeedsAttention
 	RecoveryOperationDiscarded
 	RecoveryOperationAlreadyAbsent
+	RecoveryOperationProgressAtRisk
 )
 
 type RecoveryItemState uint8
@@ -376,6 +377,49 @@ func saturatingAddUint64(left, right uint64) uint64 {
 	return left + right
 }
 
+type checkpointEvidence uint8
+
+const (
+	checkpointCurrent checkpointEvidence = iota
+	checkpointGuarded
+	checkpointSuperseded
+)
+
+// A guard can protect useful data even when it cannot be credited on resume.
+// Superseded names and private scratch claims alone carry no progress.
+func (s journalState) checkpointEvidence(path string, id catalog.FileID, name string) checkpointEvidence {
+	guard, ok := s.guards[path]
+	if !ok {
+		return checkpointCurrent
+	}
+	if guard.protects(id, name) {
+		return checkpointGuarded
+	}
+	return checkpointSuperseded
+}
+
+func (s journalState) hasProgressAtRisk() bool {
+	// Retirement has already committed to cleanup. Its journal can still
+	// contain old ranges while unlinking the last files is retried.
+	if s.meta.cleanupPending() || s.meta.CleanupOnly {
+		return false
+	}
+	if len(s.delivered) != 0 {
+		return true
+	}
+	for path, p := range s.partials {
+		if len(p.Ranges) > 0 && s.checkpointEvidence(path, p.FileID, p.PartName) != checkpointSuperseded {
+			return true
+		}
+	}
+	for path, p := range s.publishing {
+		if p.ExactSize > 0 && s.checkpointEvidence(path, p.FileID, p.PartName) != checkpointSuperseded {
+			return true
+		}
+	}
+	return false
+}
+
 // Project each logical file once. A guard keeps evidence for restoration
 // but cannot promise any reusable bytes until the writer is verified again.
 func (s *RecoverySummary) projectJournal(state journalState) bool {
@@ -399,11 +443,11 @@ func (s *RecoverySummary) projectJournal(state journalState) bool {
 	// Discard can erase an original that reappears before retry. Keep its
 	// checkpoint separate from bytes advertised as available for resume.
 	guarded := func(path string, id catalog.FileID, name string, saved uint64) bool {
-		guard, ok := state.guards[path]
-		if ok && guard.protects(id, name) {
+		evidence := state.checkpointEvidence(path, id, name)
+		if evidence == checkpointGuarded {
 			s.unverifiedBytes = saturatingAddUint64(s.unverifiedBytes, saved)
 		}
-		return ok
+		return evidence != checkpointCurrent
 	}
 	for path, p := range state.partials {
 		s.partialTotalBytes = saturatingAddUint64(s.partialTotalBytes, p.ExactSize)
@@ -495,7 +539,7 @@ func inspectMissingJournal(dir *containerfs.Dir, id receivecontract.OperationID)
 
 // The caller holds dirLock across inspection and removal. A valid summary
 // settles the request immediately, before any mutation of the task directory.
-func (r Recovery) inspectDiscard(dir *containerfs.Dir, id receivecontract.OperationID) (journalState, RecoverySummary, error) {
+func (r Recovery) inspectDiscard(dir *containerfs.Dir, id receivecontract.OperationID, policy receivecontract.DiscardPolicy) (journalState, RecoverySummary, error) {
 	lock, err := containerfs.AcquireLockFile(dir, taskLockFileName)
 	if errors.Is(err, ErrNamespaceLockBusy) {
 		return journalState{}, RecoverySummary{}, DiagnoseFailure(FailureOpen, ErrBusy)
@@ -527,6 +571,19 @@ func (r Recovery) inspectDiscard(dir *containerfs.Dir, id receivecontract.Operat
 	if readErr != nil || !state.hasMeta || state.meta.Intent.OperationID() != id {
 		return journalState{}, RecoverySummary{}, DiagnoseFailure(FailureLookup, errors.Join(ErrOperationChanged, readErr))
 	}
+	// Another receiver may have paused under the same ID since the last list.
+	// The journal was read under the task lock and dirLock still excludes new
+	// writers until removal. A refusal must precede every retirement mutation.
+	if policy == receivecontract.DiscardIfNoProgress && state.hasProgressAtRisk() {
+		emitTrace(r.Diagnostics, traceEvent{
+			component: "session", operation: "discard", decision: "progress_at_risk",
+			operationID: id, intentDigest: state.meta.Intent.Digest(),
+		})
+		return journalState{}, RecoverySummary{
+			valid: true, operationID: id, intentDigest: state.meta.Intent.Digest(),
+			stateGeneration: state.meta.StateGen, state: RecoveryOperationProgressAtRisk,
+		}, nil
+	}
 	return state, RecoverySummary{}, nil
 }
 
@@ -539,15 +596,16 @@ func DiscardOperation(
 	rootPath string,
 	opID receivecontract.OperationID,
 ) (RecoverySummary, error) {
-	return Recovery{RootPath: rootPath}.Discard(ctx, opID)
+	return Recovery{RootPath: rootPath}.Discard(ctx, opID, receivecontract.DiscardAllowProgressLoss)
 }
 
 func (r Recovery) Discard(
 	ctx context.Context,
 	opID receivecontract.OperationID,
+	policy receivecontract.DiscardPolicy,
 ) (summary RecoverySummary, resultErr error) {
 	rootPath := r.RootPath
-	if ctx == nil || opID.IsZero() {
+	if ctx == nil || opID.IsZero() || !policy.Valid() {
 		return RecoverySummary{}, ErrInvalidContract
 	}
 	if err := ctx.Err(); err != nil {
@@ -590,7 +648,7 @@ func (r Recovery) Discard(
 		return discardDirectoryLookup(opID, err, closeErr)
 	}
 
-	state, stop, err := r.inspectDiscard(opDir, opID)
+	state, stop, err := r.inspectDiscard(opDir, opID, policy)
 	if err != nil || stop.Valid() {
 		return stop, freezeFailure(err, errors.Join(opDir.Close(), ctrlDir.Close(), dirLock.Close()))
 	}

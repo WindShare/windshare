@@ -624,7 +624,7 @@ func TestReceiveInspectionClearPreservesExplicitDiscardFailedError(t *testing.T)
 		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			scanPhase = 1
 			mu.Unlock()

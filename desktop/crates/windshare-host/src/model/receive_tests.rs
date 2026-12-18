@@ -33,6 +33,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         restart_reusable_bytes: 500,
         unverified_bytes: 0,
         checkpoint_progress: ReceiveCheckpointProgress::Present,
+        discard_prompt: None,
         bytes_per_second: 0,
         discovery_complete: true,
         counters_exact: true,
@@ -733,4 +734,28 @@ fn breadcrumb_display_fallback_preserves_whitespace_canonical_path() {
         name: " ".into(),
     };
     assert_eq!(no_id.display_name(), None);
+}
+
+#[test]
+fn discard_prompt_preserves_the_refused_request_and_action() {
+    for (command, expected) in [
+        (
+            "receive_discard",
+            super::DiscardPrompt::Clear {
+                request_id: "12".into(),
+            },
+        ),
+        (
+            "receive_redownload",
+            super::DiscardPrompt::Redownload {
+                request_id: "12".into(),
+            },
+        ),
+    ] {
+        let prompt: super::DiscardPrompt = serde_json::from_value(serde_json::json!({
+            "command": command, "request_id": "12"
+        }))
+        .unwrap();
+        assert_eq!(prompt, expected);
+    }
 }

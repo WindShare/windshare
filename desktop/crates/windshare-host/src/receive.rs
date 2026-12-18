@@ -281,11 +281,13 @@ impl Controller {
     pub fn receive_redownload(
         &self,
         operation_id: &str,
+        discard: crate::DiscardIntent,
         connectivity: Option<crate::ReceiveConnectivity>,
     ) -> bool {
         self.enqueue_receive_restart(operation_id, connectivity, |op, receive, pending_id| {
             Command::ReceiveRedownload {
                 operation_id: op,
+                discard,
                 receive,
                 pending_id,
             }
@@ -337,8 +339,9 @@ impl Controller {
         queued
     }
 
-    pub fn receive_discard(&self, operation_id: &str) -> bool {
+    pub fn receive_discard(&self, operation_id: &str, discard: crate::DiscardIntent) -> bool {
         self.command(Command::ReceiveDiscard {
+            discard,
             operation_id: operation_id.into(),
         })
     }

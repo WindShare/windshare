@@ -92,7 +92,7 @@ func TestInMemoryReceiveDiscardCleanupPendingProjectsAttentionAndAllowsRetry(t *
 		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			discardCalls++
 			call := discardCalls
@@ -212,7 +212,7 @@ func TestShareStopAutoRetireCleanupPendingSetsAttentionAndPreservesLocalError(t 
 		startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 			return tasks[req.Only[0]], nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			return recovery.DiscardReport{
 				ID:        id,
 				Status:    recovery.DiscardCleanupPending,
@@ -320,7 +320,7 @@ func TestShareStopAutoRetireDiscardErrorPreservesLocalErrorInCleanupSlot(t *test
 		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			return recovery.DiscardReport{}, errors.New("access denied")
 		},
 	})
@@ -391,7 +391,7 @@ func TestRedownloadPreDiscardCleanupPendingStopsInsteadOfLaunchingFreshDownload(
 			mu.Unlock()
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			return recovery.DiscardReport{
 				ID:        id,
 				Status:    recovery.DiscardCleanupPending,
@@ -470,7 +470,7 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 			copy(out, retainedOps)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			for i := range retainedOps {
 				if retainedOps[i].ID == id {
@@ -619,7 +619,7 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 			copy(out, retainedOps)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			discardCalls++
@@ -970,7 +970,7 @@ func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscar
 				startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 					return task, nil
 				},
-				discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+				discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 					mu.Lock()
 					discardCalls++
 					mu.Unlock()

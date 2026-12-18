@@ -450,7 +450,7 @@ func TestReceivePauseDismissAndDiscardReplaySemantics(t *testing.T) {
 			task.updateProgress(16_384, 4_096, 4_096, 1_024, engine.ContentPathDirect)
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			discardCalls++
 			call := discardCalls
@@ -743,7 +743,7 @@ func TestReceiveResumeAndRedownloadReplaySemantics(t *testing.T) {
 			task.updateProgress(8_192, 2_048, 2_048, 512, engine.ContentPathDirect)
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			discardCalls++
 			call := discardCalls

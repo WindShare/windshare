@@ -31,6 +31,7 @@ const (
 	RecoveryOperationNeedsAttention = output.RecoveryOperationNeedsAttention
 	RecoveryOperationDiscarded      = output.RecoveryOperationDiscarded
 	RecoveryOperationAlreadyAbsent  = output.RecoveryOperationAlreadyAbsent
+	RecoveryOperationProgressAtRisk = output.RecoveryOperationProgressAtRisk
 
 	RecoveryItemIncomplete = output.RecoveryItemIncomplete
 	RecoveryItemResumable  = output.RecoveryItemResumable
@@ -87,9 +88,10 @@ func (authority *RecoveryAuthority) List(ctx context.Context) (RecoveryInventory
 func (authority *RecoveryAuthority) Discard(
 	ctx context.Context,
 	id receivecontract.OperationID,
+	policy receivecontract.DiscardPolicy,
 ) (RecoverySummary, error) {
 	if authority == nil {
 		return RecoverySummary{}, ErrRecoveryContract
 	}
-	return authority.native.Discard(ctx, id)
+	return authority.native.Discard(ctx, id, policy)
 }

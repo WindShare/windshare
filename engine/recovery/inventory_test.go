@@ -25,7 +25,7 @@ func (authority *recoveryTestAuthority) List(context.Context) (Snapshot, error) 
 	return authority.snapshot, authority.listErr
 }
 
-func (authority *recoveryTestAuthority) Discard(_ context.Context, id receivecontract.OperationID) (DiscardReport, error) {
+func (authority *recoveryTestAuthority) Discard(_ context.Context, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (DiscardReport, error) {
 	authority.discardCalls++
 	authority.discardID = id
 	return authority.report, authority.discardErr

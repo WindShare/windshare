@@ -279,8 +279,8 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 			req.Output = filesystem.FilesystemOutput{RootPath: req.Destination, CreateRoot: true}
 			return eng.StartReceive(ctx, req)
 		},
-		discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id)
+		discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID, policy receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id, policy)
 		},
 	})
 	srv, err := listen(app, "e2e-token")
@@ -568,8 +568,8 @@ func TestHostDesktopReceiveCrossRestartPartialResume(t *testing.T) {
 			listRetainedReceives: func(ctx context.Context, root string) (recovery.Snapshot, error) {
 				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).List(ctx)
 			},
-			discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id)
+			discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID, policy receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id, policy)
 			},
 		})
 	}

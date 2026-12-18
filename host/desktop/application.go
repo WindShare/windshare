@@ -58,7 +58,7 @@ type dependencies struct {
 	openReceiveSession    func(context.Context, engine.ReceiveSessionRequest) (receiveSessionHandle, error)
 	startReceive          func(context.Context, engine.ReceiveRequest, receiveSessionHandle) (receiveTaskHandle, error)
 	listRetainedReceives  func(context.Context, string) (recovery.Snapshot, error)
-	discardReceive        func(context.Context, string, receivecontract.OperationID) (recovery.DiscardReport, error)
+	discardReceive        func(context.Context, string, receivecontract.OperationID, receivecontract.DiscardPolicy) (recovery.DiscardReport, error)
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
 	setup                 func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error)
@@ -141,7 +141,7 @@ type Application struct {
 	receiveSessionSeq        uint64
 	receives                 map[string]*receiveTransferRecord
 	receiveDownloadReceipts  receiveReceipts[downloadDigest]
-	redownloadReceipts       receiveReceipts[redownloadReceipt]
+	discardReceipts          receiveReceipts[discardReceipt]
 	stoppedShareInstances    map[catalog.ShareInstance]struct{}
 	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
 	retainedRoot             string
@@ -162,7 +162,7 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		receiveSessions:          make(map[string]*receiveSessionRecord),
 		receives:                 make(map[string]*receiveTransferRecord),
 		receiveDownloadReceipts:  newReceiveReceipts[downloadDigest](maximumOperations),
-		redownloadReceipts:       newReceiveReceipts[redownloadReceipt](maximumOperations),
+		discardReceipts:          newReceiveReceipts[discardReceipt](maximumOperations),
 		stoppedShareInstances:    make(map[catalog.ShareInstance]struct{}),
 		sourceChangedSingleFiles: make(map[catalog.ShareInstance]struct{}),
 		retainedDiscards:         make(map[receivecontract.OperationID]struct{}),

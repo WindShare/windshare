@@ -1001,7 +1001,7 @@ func TestReceiveCleanupErrorOrthogonalProjectionAndReset(t *testing.T) {
 				}
 				return secondTask, nil
 			},
-			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				mu.Lock()
 				discardStep++
 				step := discardStep

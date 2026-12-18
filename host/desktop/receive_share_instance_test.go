@@ -76,7 +76,7 @@ func TestRawURLDownloadBackfillsShareInstanceForDedupStopAndReattach(t *testing.
 			mu.Unlock()
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			discardedOps = append(discardedOps, id)
 			mu.Unlock()
@@ -221,7 +221,7 @@ func TestRawURLTerminalShareStoppedBackfillsAndPropagatesToSibling(t *testing.T)
 			}
 			return rawTask, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
 		},
 	})

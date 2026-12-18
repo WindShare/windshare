@@ -329,6 +329,44 @@ pub enum ReceiveCleanupScope {
     Runtime,
 }
 
+#[derive(Serialize)]
+pub struct DiscardIntent {
+    receive_operation_id: String,
+    policy: DiscardPolicy,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DiscardPolicy {
+    IfNoProgress,
+    AllowProgressLoss,
+}
+
+impl DiscardIntent {
+    pub const fn if_no_progress(receive_operation_id: String) -> Self {
+        Self {
+            receive_operation_id,
+            policy: DiscardPolicy::IfNoProgress,
+        }
+    }
+
+    pub const fn allow_progress_loss(receive_operation_id: String) -> Self {
+        Self {
+            receive_operation_id,
+            policy: DiscardPolicy::AllowProgressLoss,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "command")]
+pub enum DiscardPrompt {
+    #[serde(rename = "receive_discard")]
+    Clear { request_id: String },
+    #[serde(rename = "receive_redownload")]
+    Redownload { request_id: String },
+}
+
 /// A missing or unreadable inventory cannot authorize a silent discard.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -390,6 +428,8 @@ pub struct ReceiveTransfer {
     pub unverified_bytes: u64,
     #[serde(default)]
     pub checkpoint_progress: ReceiveCheckpointProgress,
+    #[serde(default)]
+    pub discard_prompt: Option<DiscardPrompt>,
     #[serde(default)]
     pub bytes_per_second: u64,
     #[serde(default)]

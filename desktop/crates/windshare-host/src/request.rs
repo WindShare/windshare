@@ -95,6 +95,7 @@ pub enum Command {
     },
     ReceiveRedownload {
         operation_id: String,
+        discard: crate::DiscardIntent,
         #[serde(skip_serializing_if = "Option::is_none")]
         receive: Option<crate::model::ReceiveWireInput>,
         #[serde(skip_serializing)]
@@ -102,6 +103,7 @@ pub enum Command {
     },
     ReceiveDiscard {
         operation_id: String,
+        discard: crate::DiscardIntent,
     },
     ReceiveDismiss {
         operation_id: String,
@@ -311,7 +313,7 @@ impl Command {
                     .map(crate::ReceiveConnectivity::as_str);
                 "receive_redownload"
             }
-            Self::ReceiveDiscard { operation_id } => {
+            Self::ReceiveDiscard { operation_id, .. } => {
                 fields.operation_id = Some(operation_id);
                 "receive_discard"
             }

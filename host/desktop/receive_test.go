@@ -480,7 +480,7 @@ func TestReceiveDownloadPauseResumeDiscardAndMultiSessionLifecycle(t *testing.T)
 			}
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			discardCalls.Add(1)
 			return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
 		},
@@ -729,7 +729,7 @@ func TestReceiveRetainedCrossRestartMatchingResumeDiscardAndRedownload(t *testin
 			task.updateProgress(20_000, 12_345, 12_345, 1_000, engine.ContentPathDirect)
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			listMu.Lock()
 			discardedOps = append(discardedOps, id)
 			var remaining []recovery.Operation
@@ -862,7 +862,7 @@ func TestReceiveRedownloadDiscardsReplacedRetainedOperation(t *testing.T) {
 			}
 			return task, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			if id == oldOpID {
 				events = append(events, "discard_old")

@@ -301,6 +301,7 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert!(resume_wire.get("pending_id").is_none());
 
     let redownload = Command::ReceiveRedownload {
+        discard: crate::DiscardIntent::allow_progress_loss("checkpoint".into()),
         operation_id: "receive:7".into(),
         receive: Some(crate::model::ReceiveWireInput {
             connectivity: Some(crate::ReceiveConnectivity::P2pOnly),
@@ -313,6 +314,18 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert_eq!(redownload_fields.action, Some("p2p-only"));
     let redownload_wire = serde_json::to_value(&redownload).unwrap();
     assert_eq!(redownload_wire["receive"]["connectivity"], "p2p-only");
+    assert_eq!(
+        redownload_wire["discard"]["receive_operation_id"],
+        "checkpoint"
+    );
+    assert_eq!(redownload_wire["discard"]["policy"], "allow_progress_loss");
+    let clear = Command::ReceiveDiscard {
+        operation_id: "receive:7".into(),
+        discard: crate::DiscardIntent::if_no_progress("checkpoint".into()),
+    };
+    let wire = serde_json::to_value(clear).unwrap();
+    assert_eq!(wire["discard"]["policy"], "if_no_progress");
+    assert_eq!(wire["discard"]["receive_operation_id"], "checkpoint");
     assert!(redownload_wire.get("pending_id").is_none());
 
     let dismiss_error = Command::ReceiveDismissPageError {

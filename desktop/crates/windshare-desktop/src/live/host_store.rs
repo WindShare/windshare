@@ -271,18 +271,24 @@ impl HostStore {
     pub fn receive_redownload(
         &mut self,
         operation_id: &str,
+        discard: windshare_host::DiscardIntent,
         connectivity: Option<windshare_host::ReceiveConnectivity>,
         cx: &mut Context<Self>,
     ) -> bool {
         let queued = self
             .controller
-            .receive_redownload(operation_id, connectivity);
+            .receive_redownload(operation_id, discard, connectivity);
         self.refresh(cx);
         queued
     }
 
-    pub fn receive_discard(&mut self, operation_id: &str, cx: &mut Context<Self>) -> bool {
-        let queued = self.controller.receive_discard(operation_id);
+    pub fn receive_discard(
+        &mut self,
+        operation_id: &str,
+        discard: windshare_host::DiscardIntent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let queued = self.controller.receive_discard(operation_id, discard);
         self.refresh(cx);
         queued
     }

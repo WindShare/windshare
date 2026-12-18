@@ -242,3 +242,118 @@ func TestReceiveSettlementReconcilesUnrelatedCheckpointsAtomically(t *testing.T)
 		})
 	}
 }
+
+func TestStaleEmptyDiscardRequiresConfirmationForSameOperation(t *testing.T) {
+	for _, tc := range []struct {
+		name, command string
+		owned         bool
+	}{
+		{"retained", "receive_discard", false},
+		{"owned", "receive_discard", true},
+		{"redownload", "receive_redownload", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const root = "downloads"
+			const saved = 50 << 30
+			id := receivecontract.OperationID{1}
+			inventory := func(bytes uint64) recovery.Snapshot {
+				return recovery.Snapshot{Operations: []recovery.Operation{{
+					ID: id, State: recovery.OperationIncomplete,
+					Retained: &recovery.RetainedMetadata{StagedBytes: bytes},
+				}}}
+			}
+			var policies []receivecontract.DiscardPolicy
+			started := false
+			retired := false
+			app := newApplication("discard", dependencies{
+				log:   func(string, any) {},
+				close: func(context.Context) error { return nil },
+				listRetainedReceives: func(context.Context, string) (recovery.Snapshot, error) {
+					if retired {
+						return recovery.Snapshot{}, nil
+					}
+					return inventory(saved), nil
+				},
+				discardReceive: func(_ context.Context, dir string, target receivecontract.OperationID, policy receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+					if dir != root || target != id {
+						t.Errorf("wrong target %s/%x", dir, target)
+					}
+					policies = append(policies, policy)
+					if policy == receivecontract.DiscardAllowProgressLoss {
+						retired = true
+						return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
+					}
+					return recovery.DiscardReport{ID: id, Status: recovery.DiscardProgressAtRisk}, nil
+				},
+				startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+					started = true
+					if !retired || req.Admission != engine.ReceiveRedownload {
+						t.Error("fresh download before retirement")
+					}
+					return nil, errors.New("test stopped before network")
+				},
+			})
+			t.Cleanup(func() { _ = app.close() })
+			app.mu.Lock()
+			app.retainedRoot = root
+			app.applyRetainedSnapshotLocked(root, inventory(0))
+			if tc.owned {
+				tr := newReceiveTransferFromRetained(app.retainedOps[0])
+				tr.id = "download"
+				tr.state = ReceiveTransferPaused
+				tr.canRetry = true
+				tr.continuation = ReceiveContinuationReady
+				app.receives[tr.id] = tr
+			}
+			app.mu.Unlock()
+			before := app.snapshot().Receives[0]
+			request := Request{ID: "click", Command: tc.command, OperationID: before.OperationID,
+				Discard: &DiscardIntent{ReceiveOperationID: before.ReceiveOperationID, Policy: receivecontract.DiscardIfNoProgress}}
+			if before.CheckpointProgress != checkpointEmpty || !before.CanDiscard {
+				t.Fatalf("initial: %+v", before)
+			}
+			submit := func(r Request) {
+				t.Helper()
+				if msg := app.execute(r); msg.Error != nil {
+					t.Fatal(msg.Error)
+				}
+				app.work.Wait()
+			}
+			submit(request)
+			submit(request)
+			rows := app.snapshot().Receives
+			if len(rows) != 1 || started || retired || len(policies) != 1 || policies[0] != receivecontract.DiscardIfNoProgress {
+				t.Fatalf("before confirmation: %+v, policies=%v started=%t retired=%t", rows, policies, started, retired)
+			}
+			row := rows[0]
+			if row.DiscardPrompt == nil || row.DiscardPrompt.RequestID != request.ID || row.DiscardPrompt.Command != tc.command ||
+				row.State != before.State || row.ReceiveOperationID != before.ReceiveOperationID || !row.CanDiscard ||
+				row.CanResume != before.CanResume || row.CanRedownload != before.CanRedownload || row.CleanupError != nil ||
+				row.RestartReusableBytes != saved || row.CheckpointProgress != checkpointPresent {
+				t.Fatalf("did not preserve refreshed task while awaiting confirmation: %+v", row)
+			}
+			confirmed := request
+			confirmed.Discard = &DiscardIntent{ReceiveOperationID: row.ReceiveOperationID, Policy: receivecontract.DiscardAllowProgressLoss}
+			if msg := app.execute(confirmed); msg.Error == nil || msg.Error.Code != "request_id_conflict" {
+				t.Fatalf("replay changed discard policy: %+v", msg)
+			}
+			stale := confirmed
+			stale.ID = "stale"
+			stale.Discard = &DiscardIntent{ReceiveOperationID: "another-operation", Policy: receivecontract.DiscardAllowProgressLoss}
+			if msg := app.execute(stale); msg.Error == nil || msg.Error.Code != "receive_discard_target_changed" {
+				t.Fatalf("accepted wrong operation: %+v", msg)
+			}
+			confirmed.ID = "confirmed"
+			submit(confirmed)
+			submit(confirmed)
+			if !retired || len(policies) != 2 || policies[1] != receivecontract.DiscardAllowProgressLoss || started != (tc.command == "receive_redownload") {
+				t.Fatalf("after confirmation: policies=%v started=%t retired=%t", policies, started, retired)
+			}
+			for _, v := range app.snapshot().Receives {
+				if !started || v.DiscardPrompt != nil {
+					t.Fatalf("stale prompt or task: %+v", v)
+				}
+			}
+		})
+	}
+}

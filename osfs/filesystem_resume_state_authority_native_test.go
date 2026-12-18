@@ -133,7 +133,7 @@ func TestRecoveryAuthorityListsAndDiscardsActiveOperation(t *testing.T) {
 		t.Fatalf("owned inventory = (%+v, %v)", inventory, err)
 	}
 
-	discarded, err := recoveryAuthority.Discard(context.Background(), intent.OperationID())
+	discarded, err := recoveryAuthority.Discard(context.Background(), intent.OperationID(), receivecontract.DiscardAllowProgressLoss)
 	if err != nil || discarded.State() != RecoveryOperationDiscarded ||
 		discarded.OperationID() != intent.OperationID() {
 		t.Fatalf("zero-file discard = (%+v, %v)", discarded, err)
@@ -164,7 +164,7 @@ func TestRecoveryAuthorityExposesStableBusyStateAndError(t *testing.T) {
 		t.Fatalf("busy inventory = (%+v, %v)", inventory, err)
 	}
 	if _, err := recoveryAuthority.Discard(
-		context.Background(), intent.OperationID(),
+		context.Background(), intent.OperationID(), receivecontract.DiscardAllowProgressLoss,
 	); !errors.Is(err, ErrOutputBusy) {
 		t.Fatalf("busy discard error = %v", err)
 	}

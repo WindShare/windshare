@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/host/desktop/internal/omissions"
@@ -12,7 +13,19 @@ import (
 
 const ProtocolVersion = 1
 
+// The row survives a redownload, but permission to lose its old checkpoint does not.
+type DiscardIntent struct {
+	ReceiveOperationID string                        `json:"receive_operation_id"`
+	Policy             receivecontract.DiscardPolicy `json:"policy"`
+}
+
+type DiscardPrompt struct {
+	RequestID string `json:"request_id"`
+	Command   string `json:"command"`
+}
+
 type Request struct {
+	Discard            *DiscardIntent   `json:"discard,omitempty"`
 	SuperShare         *SuperShareInput `json:"supershare,omitempty"`
 	ID                 string           `json:"id"`
 	Command            string           `json:"command"`
@@ -187,6 +200,7 @@ const (
 )
 
 type ReceiveView struct {
+	DiscardPrompt        *DiscardPrompt           `json:"discard_prompt,omitempty"`
 	OperationID          string                   `json:"operation_id"`
 	ReceiveOperationID   string                   `json:"receive_operation_id,omitempty"`
 	SessionID            string                   `json:"session_id,omitempty"`

@@ -98,7 +98,7 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 			startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 				return task, nil
 			},
-			discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				discards.Add(1)
 				return recovery.DiscardReport{Status: recovery.Discarded}, nil
 			},
@@ -222,7 +222,7 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 				}
 				return secondTask, nil
 			},
-			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
 			},
 		})
@@ -294,7 +294,7 @@ func TestHostProjectionStripsRedundantLinkErrorsOnAttentionAndGatesInspectionDed
 			startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 				return task, nil
 			},
-			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				return recovery.DiscardReport{
 					ID:        id,
 					Status:    recovery.DiscardCleanupPending,
@@ -596,7 +596,7 @@ func TestReceiveRuntimeCleanupCompletedAndPausedProjection(t *testing.T) {
 			startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 				return task, nil
 			},
-			discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				discards.Add(1)
 				return recovery.DiscardReport{Status: recovery.Discarded}, nil
 			},

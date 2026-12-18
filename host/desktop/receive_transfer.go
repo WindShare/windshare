@@ -68,6 +68,7 @@ type receiveTransferRecord struct {
 	// they stay in Transfers without attaching to the live Receive stage.
 	retainedOrigin       bool
 	discardKind          receiveDiscardKind
+	discardPrompt        *DiscardPrompt
 	pauseRequested       bool
 	err                  *Failure
 	cleanupErr           *Failure
@@ -237,10 +238,15 @@ func (a *Application) admitReceiveRedownloadLocked(request Request) error {
 		}
 		return errors.New("receive transfer requires inspection before redownloading")
 	}
+	oldOpID := tr.receiveOpID
+	policy, err := request.discardPolicy(oldOpID)
+	if err != nil {
+		return err
+	}
+	previousConnectivity := tr.connectivity
 	if hasOverride {
 		tr.connectivity = overrideConn
 	}
-	oldOpID := tr.receiveOpID
 	oldRoot := tr.destinationRoot
 	needsDiscard := tr.retention.HasRetainedOutput() && !oldOpID.IsZero() && a.deps.discardReceive != nil
 	if needsDiscard {
@@ -248,13 +254,13 @@ func (a *Application) admitReceiveRedownloadLocked(request Request) error {
 		// fresh redownload so temporary files are never silently stranded.
 		prevState := tr.state
 		tr.discardKind = receiveDiscardForRedownload
-		tr.clearErrors()
+		tr.discardPrompt = nil
 		tr.state = ReceiveTransferPreparing
 		a.work.Go(func() {
-			report, discardErr := a.deps.discardReceive(a.lifetime, oldRoot, oldOpID)
+			report, discardErr := a.deps.discardReceive(a.lifetime, oldRoot, oldOpID, policy)
 			a.mu.Lock()
 			defer a.mu.Unlock()
-			a.settleRedownloadDiscardLocked(tr, oldOpID, prevState, report, discardErr)
+			a.settleRedownloadDiscardLocked(tr, oldOpID, request.ID, prevState, previousConnectivity, report, discardErr)
 		})
 		return nil
 	}
@@ -303,7 +309,9 @@ func (a *Application) refreshLinkExhaustedContinuationLocked(tr *receiveTransfer
 func (a *Application) settleRedownloadDiscardLocked(
 	tr *receiveTransferRecord,
 	oldOpID receivecontract.OperationID,
+	requestID string,
 	prevState ReceiveTransferState,
+	previousConnectivity engine.ConnectivityPolicy,
 	report recovery.DiscardReport,
 	discardErr error,
 ) {
@@ -314,7 +322,19 @@ func (a *Application) settleRedownloadDiscardLocked(
 	// Supersede pre-discard scans before releasing ownership of oldOpID.
 	// Otherwise a late result could resurrect the retired row.
 	a.reconcileRetainedOperationsLocked(tr.destinationRoot, oldOpID)
-	switch classifyReceiveDiscard(report, discardErr) {
+	outcome := classifyReceiveDiscard(report, discardErr)
+	if outcome != receiveDiscardConfirmationRequired {
+		tr.clearErrors()
+	}
+	switch outcome {
+	case receiveDiscardConfirmationRequired:
+		tr.connectivity = previousConnectivity
+		tr.discardPrompt = a.discardPrompt(requestID, "receive_redownload", tr.id, oldOpID)
+		tr.state = prevState
+		tr.checkpoint = checkpointPresent
+		a.refreshLinkExhaustedContinuationLocked(tr)
+		a.snapshotLocked()
+		return
 	case receiveDiscardIncomplete:
 		a.refreshLinkExhaustedContinuationLocked(tr)
 		a.applyReceiveDiscardIncompleteLocked(tr, report)
@@ -386,6 +406,7 @@ func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 
 func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 	tr.pauseRequested = false
+	tr.discardPrompt = nil
 	tr.clearErrors()
 	tr.itemFailures = nil
 	tr.omittedItemFailures = 0

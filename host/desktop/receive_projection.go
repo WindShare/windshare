@@ -89,6 +89,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	}
 	view := ReceiveView{
 		OperationID:          tr.id,
+		DiscardPrompt:        tr.discardPrompt,
 		SessionID:            tr.sessionID,
 		Retained:             tr.retainedOrigin,
 		Continuation:         continuation,
@@ -310,6 +311,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 	knownTotal := ret.knownTotalBytes
 	view := ReceiveView{
 		OperationID:          ret.viewID(),
+		DiscardPrompt:        ret.discardPrompt,
 		ReceiveOperationID:   encodeIdentity(ret.opID[:]),
 		Retained:             true,
 		Name:                 ret.destinationName,
@@ -395,6 +397,44 @@ func retainedAttentionCode(state recovery.OperationState, reason recovery.Attent
 		return string(reason)
 	}
 	return receiveAttentionNeedsAttention
+}
+
+type receiveDiscardOutcome uint8
+
+const (
+	// The authority can retire a task while deliberately preserving foreign files.
+	receiveDiscardRetired receiveDiscardOutcome = iota
+	// receiveDiscardIncomplete means discard stopped with a structured
+	// cleanup_pending or needs_attention report that requires user attention.
+	receiveDiscardIncomplete
+	// receiveDiscardFailed means discard could not confirm removal (for example
+	// busy, access denied, or I/O error) and scratch files may remain on disk.
+	receiveDiscardFailed
+	receiveDiscardConfirmationRequired
+)
+
+func classifyReceiveDiscard(report recovery.DiscardReport, err error) receiveDiscardOutcome {
+	// Evaluate structured reports before generic errors: native discard returns
+	// DiscardCleanupPending alongside the OS removal error, and returns
+	// Discarded alongside a trailing FailureClose after removal already succeeded.
+	switch report.Status {
+	case recovery.DiscardProgressAtRisk:
+		if err != nil {
+			return receiveDiscardFailed
+		}
+		return receiveDiscardConfirmationRequired
+	case recovery.DiscardCleanupPending, recovery.DiscardNeedsAttention:
+		return receiveDiscardIncomplete
+	case recovery.Discarded, recovery.DiscardAlreadyAbsent:
+		return receiveDiscardRetired
+	case "":
+		if err != nil {
+			return receiveDiscardFailed
+		}
+		return receiveDiscardIncomplete
+	default:
+		return receiveDiscardIncomplete
+	}
 }
 
 func receiveDiscardAttention(report recovery.DiscardReport) string {

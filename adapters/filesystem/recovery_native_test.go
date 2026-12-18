@@ -217,7 +217,7 @@ func TestFilesystemRecoveryStaleSelectionCannotDiscardReplacementOperation(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report, err := Recovery(RecoveryConfig{RootPath: root}).Discard(ctx, intent.OperationID()); err != nil || report.Status != recovery.Discarded {
+	if report, err := Recovery(RecoveryConfig{RootPath: root}).Discard(ctx, intent.OperationID(), receivecontract.DiscardAllowProgressLoss); err != nil || report.Status != recovery.Discarded {
 		t.Fatalf("concurrent discard=(%+v, %v)", report, err)
 	}
 	replacement, replacementIntent := createNativeResumeOperation(t, ctx, root, 20)
@@ -591,7 +591,7 @@ func TestRecoveryDistinguishesDeliveredEmptyTreeFromSourceOmissions(t *testing.T
 		if err := os.Rename(stage, filepath.Join(root, "saved")); err != nil {
 			t.Fatal(err)
 		}
-		if report, err := reader.Discard(ctx, op.ID); err != nil || report.Status != recovery.Discarded {
+		if report, err := reader.Discard(ctx, op.ID, receivecontract.DiscardAllowProgressLoss); err != nil || report.Status != recovery.Discarded {
 			t.Fatalf("cleanup = %+v, %v", report, err)
 		}
 		if _, err := os.Stat(filepath.Join(root, m.PhysicalName)); err != nil {
@@ -725,6 +725,11 @@ func TestFilesystemResumeInventoryProjectsSafeRetainedMetadataAndProgress(t *tes
 		op.Retained.PartialFiles != 1 || op.Retained.StagedBytes != 4 || op.Retained.PartialTotalBytes != 8 {
 		t.Fatalf("unexpected retained metadata: %+v", op.Retained)
 	}
+	disk := Recovery(RecoveryConfig{RootPath: root})
+	report, err := disk.Discard(ctx, op.ID, receivecontract.DiscardIfNoProgress)
+	if err != nil || !report.Valid() || report.Status != recovery.DiscardProgressAtRisk || report.ID != op.ID {
+		t.Fatalf("protected checkpoint: %+v, %v", report, err)
+	}
 }
 
 func TestFilesystemSelectOperationReportsBlockingOperationID(t *testing.T) {
@@ -789,7 +794,7 @@ func TestFilesystemRecoveryConfigEmitsPruneDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report, err := Recovery(RecoveryConfig{RootPath: root, Diagnostics: stream.Sink()}).Discard(ctx, intent.OperationID())
+	report, err := Recovery(RecoveryConfig{RootPath: root, Diagnostics: stream.Sink()}).Discard(ctx, intent.OperationID(), receivecontract.DiscardAllowProgressLoss)
 	if err != nil || report.Status != recovery.Discarded {
 		t.Fatalf("Recovery.Discard = (%+v, %v), want discarded", report, err)
 	}

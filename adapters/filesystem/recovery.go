@@ -43,8 +43,9 @@ func (authority *recoveryAuthority) List(ctx context.Context) (recovery.Snapshot
 func (authority *recoveryAuthority) Discard(
 	ctx context.Context,
 	id receivecontract.OperationID,
+	policy receivecontract.DiscardPolicy,
 ) (recovery.DiscardReport, error) {
-	summary, discardErr := authority.native.Discard(ctx, id)
+	summary, discardErr := authority.native.Discard(ctx, id, policy)
 	discardErr = sealRecoveryError(discardErr)
 	if !summary.Valid() {
 		return recovery.DiscardReport{}, discardErr
@@ -142,6 +143,8 @@ func projectDiscardSummary(summary osfs.RecoverySummary) (recovery.DiscardReport
 		Attention: attention,
 	}
 	switch summary.State() {
+	case osfs.RecoveryOperationProgressAtRisk:
+		report.Status = recovery.DiscardProgressAtRisk
 	case osfs.RecoveryOperationDiscarded:
 		report.Status = recovery.Discarded
 	case osfs.RecoveryOperationAlreadyAbsent:
