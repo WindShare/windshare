@@ -233,7 +233,7 @@ func TestPausedCheckpointUsesCurrentLinkOnlyForReattachment(t *testing.T) {
 	t.Cleanup(func() { _ = app.close() })
 	paused := func(id string, current link.Link) *receiveTransferRecord {
 		tr := &receiveTransferRecord{id: id, sessionID: "narrow", capability: current, shareInstance: instance, originalScope: original,
-			state: ReceiveTransferPaused, retention: engine.ReceiveRetentionCheckpoints, canRetry: true, receiveProgress: receiveProgress{restartReusableBytes: 512}}
+			state: ReceiveTransferPaused, retention: engine.ReceiveRetentionCheckpoints, canRetry: true, restartReusableBytes: 512}
 		app.receives[id] = tr
 		return tr
 	}

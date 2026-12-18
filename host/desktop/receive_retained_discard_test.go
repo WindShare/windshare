@@ -88,7 +88,7 @@ func TestDeliveryReviewRequiresFinalizationAndPreservesOmissions(t *testing.T) {
 	op.Retained.Delivery = &recovery.FinalizedDelivery{SourceOmittedEntries: 2, CountersExact: true}
 	restarted := app.projectRetainedViewLocked(retainedRecordFromOperation(root, op))
 	tr := &receiveTransferRecord{receiveOpID: id, sourceOmittedEntries: 2,
-		receiveProgress: receiveProgress{publishedFiles: 1, publishedBytes: 9, completedBytes: 9}}
+		publishedFiles: 1, publishedBytes: 9, completedBytes: 9}
 	app.applyReceiveOutcomeLocked(tr, &engine.TaskResult[engine.ReceiveResult]{
 		Outcome: engine.OutcomePartial,
 		Value: engine.ReceiveResult{Recovery: engine.ReceiveRecoveryOutcome{

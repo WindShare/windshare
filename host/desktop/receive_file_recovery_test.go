@@ -192,7 +192,7 @@ func TestInventoryMergesDestinationConflictsByLogicalPath(t *testing.T) {
 	blocks := recovery.BlockedItems{
 		{PathKnown: true, ArtifactPath: key, Reason: recovery.BlockedPublicationUnknown, ReviewTarget: target},
 	}
-	ret := &retainedReceiveRecord{receiveProgress: receiveProgress{checkpoint: checkpointPresent}, conflicts: filereview.New("", receivecontract.OperationID{1}, blocks)}
+	ret := &retainedReceiveRecord{checkpoint: checkpointPresent, conflicts: filereview.New("", receivecontract.OperationID{1}, blocks)}
 	for range 2 {
 		tr.applyInventoryProgress(ret)
 		v := projectReceiveView(&tr)
@@ -221,7 +221,7 @@ func TestInventoryRefreshReplacesOnlyCheckpointFailures(t *testing.T) {
 	tr.itemFailures = projectReceiveItemFailures(engine.ReceiveItemFailures{
 		Files: []engine.ReceiveFileFailure{{Path: "unavailable", Kind: engine.ReceiveFileFailureSourceUnavailable}},
 	})
-	ret := &retainedReceiveRecord{receiveProgress: receiveProgress{checkpoint: checkpointPresent}}
+	ret := &retainedReceiveRecord{checkpoint: checkpointPresent}
 	var blocks recovery.BlockedItems
 	for range maxReceiveItemFailureViews + 1 {
 		blocks = append(blocks, recovery.BlockedItem{Reason: recovery.BlockedCheckpointInvalid})

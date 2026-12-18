@@ -279,7 +279,7 @@ func TestPausedReceiveAdoptsExternalDeliveryOnRefresh(t *testing.T) {
 				id: "existing", sessionID: "live", shareInstance: share, selectionRules: rules,
 				receiveOpID: id, destinationRoot: root, state: ReceiveTransferPaused,
 				canRetry: true, retention: engine.ReceiveRetentionCheckpoints,
-				receiveProgress: receiveProgress{completedBytes: 20, restartReusableBytes: 20, checkpoint: checkpointPresent},
+				completedBytes: 20, restartReusableBytes: 20, checkpoint: checkpointPresent,
 				discoveredBytes: 50, countersExact: !tc.delivery.CountersExact,
 				discardPrompt: &DiscardPrompt{RequestID: "old"}, err: &Failure{Code: "interrupted"},
 				hasSourceDrift: true, itemFailures: receiveItemFailures{other: receiveFailureList{items: []ReceiveItemFailureView{{}}, omitted: 1}},
