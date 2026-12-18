@@ -145,10 +145,10 @@ type Application struct {
 	discardReceipts          receiveReceipts[discardReceipt]
 	stoppedShareInstances    map[catalog.ShareInstance]struct{}
 	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
-	retainedRoot             string
+	discoveryRoot            string
 	retainedScanSeq          uint64
-	retainedOps              []*retainedReceiveRecord
-	retainedDiscards         map[receivecontract.OperationID]struct{}
+	retainedOps              map[string]*retainedReceiveRecord
+	retainedDiscards         map[string]struct{}
 }
 
 func newApplication(sessionID string, deps dependencies) *Application {
@@ -166,7 +166,7 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		discardReceipts:          newReceiveReceipts[discardReceipt](maximumOperations),
 		stoppedShareInstances:    make(map[catalog.ShareInstance]struct{}),
 		sourceChangedSingleFiles: make(map[catalog.ShareInstance]struct{}),
-		retainedDiscards:         make(map[receivecontract.OperationID]struct{}),
+		retainedDiscards:         make(map[string]struct{}),
 	}
 	a.preferences = (relayconfig.Config{}).Preferences(deps.defaultFrontend)
 	a.lifetime, a.cancelLifetime = context.WithCancel(context.Background())

@@ -304,8 +304,8 @@ func TestReceiveDownloadReplayIsIdempotentAcrossLifecycleAndRejectsConflicts(t *
 	waitSnapshotCondition(t, app, func(s Snapshot) bool { return len(s.Receives) == 2 })
 	app.mu.Lock()
 	app.markShareInstanceStoppedLocked(catalog.ShareInstance{})
-	app.receives[retainedViewID(opRetained)] = &receiveTransferRecord{
-		id:              retainedViewID(opRetained),
+	app.receives[retainedViewID(destRoot, opRetained)] = &receiveTransferRecord{
+		id:              retainedViewID(destRoot, opRetained),
 		destinationRoot: destRoot,
 		state:           ReceiveTransferFailed,
 	}
@@ -313,7 +313,7 @@ func TestReceiveDownloadReplayIsIdempotentAcrossLifecycleAndRejectsConflicts(t *
 	if res := app.execute(Request{
 		ID:          "11",
 		Command:     "receive_download",
-		OperationID: retainedViewID(opRetained),
+		OperationID: retainedViewID(destRoot, opRetained),
 		Receive:     dlFail.Receive,
 	}); res.Error == nil {
 		t.Fatal("expected receive_download colliding with retained row to fail")
@@ -488,11 +488,11 @@ func TestReceivePauseDismissAndDiscardReplaySemantics(t *testing.T) {
 	if res := app.execute(Request{ID: "5", Command: "receive_discard", OperationID: ""}); res.Error == nil {
 		t.Fatal("discard with empty operation_id must fail")
 	}
-	if res := app.execute(Request{ID: "6", Command: "receive_dismiss", OperationID: retainedViewID(retainedIdleOp)}); res.Error == nil {
+	if res := app.execute(Request{ID: "6", Command: "receive_dismiss", OperationID: retainedViewID(destRoot, retainedIdleOp)}); res.Error == nil {
 		t.Fatal("dismiss of retained checkpoint row must fail")
 	}
 	// Discarding an externally running retained operation must still be rejected as busy.
-	if res := app.execute(Request{ID: "7", Command: "receive_discard", OperationID: retainedViewID(extRunningOp)}); res.Error == nil {
+	if res := app.execute(Request{ID: "7", Command: "receive_discard", OperationID: retainedViewID(destRoot, extRunningOp)}); res.Error == nil {
 		t.Fatal("discard of external-running retained row must fail")
 	}
 
@@ -927,13 +927,13 @@ func TestReceiveResumeAndRedownloadReplaySemantics(t *testing.T) {
 		t.Fatalf("refresh retained: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool { return len(s.Receives) == 2 })
-	retainedResume := Request{ID: "15", Command: "receive_resume", OperationID: retainedViewID(retainedOpID)}
+	retainedResume := Request{ID: "15", Command: "receive_resume", OperationID: retainedViewID(destRoot, retainedOpID)}
 	if res := app.execute(retainedResume); res.Error != nil {
 		t.Fatalf("first retained resume: %+v", res.Error)
 	}
 	promotedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(retainedOpID) && r.State == ReceiveTransferDownloading {
+			if r.OperationID == retainedViewID(destRoot, retainedOpID) && r.State == ReceiveTransferDownloading {
 				return true
 			}
 		}

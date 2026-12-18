@@ -3,6 +3,8 @@ package desktop
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -71,7 +73,7 @@ func TestReceiveConflictKeepsOriginalDestination(t *testing.T) {
 			task := newFakeReceiveTask("download", original)
 			tr := &receiveTransferRecord{id: "live", shareInstance: share, destinationRoot: original, state: ReceiveTransferDownloading, task: task}
 			app.mu.Lock()
-			app.retainedRoot = original
+			app.discoveryRoot = original
 			app.receives[tr.id] = tr
 			app.mu.Unlock()
 			if !during {
@@ -101,7 +103,7 @@ func TestReceiveConflictKeepsOriginalDestination(t *testing.T) {
 				row, history = history, row
 			}
 			want := ReceiveItemFailureView{Path: block.ArtifactPath, Kind: block.Reason.String(), ReviewTarget: block.ReviewTarget, RestartID: block.RestartID}
-			if row.OperationID != tr.id || history.OperationID != retainedViewID(other.ID) || row.DestinationRoot != original || !row.CanResume || row.RestartReusableBytes != saved ||
+			if row.OperationID != tr.id || history.OperationID != retainedViewID(current, other.ID) || row.DestinationRoot != original || !row.CanResume || row.RestartReusableBytes != saved ||
 				len(row.ItemFailures) != 2 || row.ItemFailures[0] != want || row.ItemFailures[1].Path != "offline" {
 				t.Fatalf("lost original recovery or current history: %+v", rows)
 			}
@@ -143,7 +145,7 @@ func TestReceiveRecoveryLookupRejectsLateResults(t *testing.T) {
 				canRetry: true, retention: engine.ReceiveRetentionCheckpoints,
 				receiveProgress: receiveProgress{completedBytes: saved, restartReusableBytes: saved, checkpoint: checkpointPresent}}
 			app.mu.Lock()
-			app.retainedRoot = t.TempDir()
+			app.discoveryRoot = t.TempDir()
 			app.receives[tr.id] = tr
 			app.reconcileRetainedOperationsLocked(root, id)
 			switch reason {
@@ -203,7 +205,7 @@ func TestReceiveRecoveryLookupIsScopedAndPreservesUncertainProgress(t *testing.T
 			t.Cleanup(func() { _ = app.close() })
 			app.mu.Lock()
 			for _, op := range []receivecontract.OperationID{id, {6}} {
-				tr := &receiveTransferRecord{id: retainedViewID(op), destinationRoot: root, receiveOpID: op, state: ReceiveTransferPaused,
+				tr := &receiveTransferRecord{id: retainedViewID(root, op), destinationRoot: root, receiveOpID: op, state: ReceiveTransferPaused,
 					retention: engine.ReceiveRetentionCheckpoints, receiveProgress: receiveProgress{completedBytes: saved, checkpoint: checkpointUnknown}}
 				app.receives[tr.id] = tr
 			}
@@ -220,5 +222,180 @@ func TestReceiveRecoveryLookupIsScopedAndPreservesUncertainProgress(t *testing.T
 				}
 			}
 		})
+	}
+}
+
+func TestRestoredReceiveSurvivesDefaultChange(t *testing.T) {
+	original, current := t.TempDir(), t.TempDir()
+	id := receivecontract.OperationID{5}
+	share := catalog.ShareInstance{7}
+	rules, err := transfer.NewPathSelectionRules([]string{"test.bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const saved = 50 << 30
+	op := recovery.Operation{ID: id, State: recovery.OperationResumable,
+		Retained: &recovery.RetainedMetadata{DestinationName: "test.bin", EntryKind: recovery.OperationKindFile,
+			ShareInstance: share, Selection: &rules, PartialFiles: 1, StagedBytes: saved, PartialTotalBytes: 100 << 30}}
+	var scans []string
+	var starts []engine.ReceiveRequest
+	app := newApplication("change-default", dependencies{
+		close: func(context.Context) error { return nil }, log: func(string, any) {},
+		listRetainedReceives: func(_ context.Context, root string) (recovery.Snapshot, error) {
+			scans = append(scans, root)
+			if root == original {
+				return recovery.Snapshot{Operations: []recovery.Operation{op}}, nil
+			}
+			return recovery.Snapshot{}, nil
+		},
+		startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			starts = append(starts, req)
+			return nil, errors.New("stop before network")
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+	submit := func(req Request) {
+		t.Helper()
+		if m := app.execute(req); m.Error != nil {
+			t.Fatal(m.Error)
+		}
+		app.work.Wait()
+	}
+	submit(Request{ID: "1", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: original}})
+	before := app.snapshot().Receives
+	if len(before) != 1 || before[0].Continuation != ReceiveContinuationReopenNeeded {
+		t.Fatalf("expected original checkpoint: %+v", before)
+	}
+	submit(Request{ID: "2", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: current}})
+	app.mu.Lock()
+	session := &receiveSessionRecord{
+		id: "connected", handle: newFakeReceiveSession(nil), hasCapability: true, stageActive: true,
+		shareInstance: share, state: ReceiveSessionConnected,
+	}
+	app.receiveStage = session
+	app.receiveSessions[session.id] = session
+	app.mu.Unlock()
+	rows := app.snapshot().Receives
+	if len(rows) != 1 || rows[0].OperationID != before[0].OperationID || rows[0].DestinationRoot != original ||
+		!rows[0].CanResume || rows[0].displayBytes() != saved {
+		t.Fatalf("lost restored task on default change: %+v", rows)
+	}
+	submit(Request{ID: "3", Command: "receive_download", OperationID: "fresh", Receive: &ReceiveInput{
+		SessionID: session.id, Destination: current, SelectionMode: "paths", Paths: []string{"test.bin"},
+	}})
+	submit(Request{ID: "4", Command: "receive_resume", OperationID: rows[0].OperationID})
+	if len(starts) != 2 || starts[0].Destination != current || starts[0].Admission != engine.ReceiveCreateOrResume ||
+		starts[1].Destination != original || starts[1].Admission != engine.ReceiveResumeExisting || starts[1].OperationID != id {
+		t.Fatalf("unexpected attempts: %+v", starts)
+	}
+	if len(scans) != 2 || scans[0] != original || scans[1] != current {
+		t.Fatalf("unexpected scan: %v", scans)
+	}
+}
+
+func TestRestoredRecoveryReadsAreScopedAndOrdered(t *testing.T) {
+	original, current := t.TempDir(), t.TempDir()
+	id := receivecontract.OperationID{9}
+	const saved = 50 << 30
+	history := func(progress uint64) recovery.Snapshot {
+		return recovery.Snapshot{Operations: []recovery.Operation{{
+			ID: id, State: recovery.OperationResumable, Retained: &recovery.RetainedMetadata{StagedBytes: progress},
+		}}}
+	}
+	release := make(chan struct{})
+	lookups := 0
+	app := newApplication("scoped", dependencies{
+		close: func(context.Context) error { return nil }, log: func(string, any) {},
+		lookupRetainedReceive: func(ctx context.Context, root string, target receivecontract.OperationID) (*recovery.Operation, error) {
+			if root != original || target != id {
+				t.Errorf("unrelated lookup: %q/%x", root, target)
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			lookups++
+			return &history(saved + 3).Operations[0], nil
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+	app.mu.Lock()
+	app.applyRetainedSnapshotLocked(original, history(saved))
+	app.applyRetainedSnapshotLocked(current, history(1))
+	app.reconcileRetainedOperationsLocked(original, id)
+	app.applyRetainedSnapshotLocked(original, history(saved+1))
+	app.mu.Unlock()
+	close(release)
+	app.work.Wait()
+	check := func(wantOriginal uint64) {
+		t.Helper()
+		rows := app.snapshot().Receives
+		if len(rows) != 2 || rows[0].DestinationRoot != original || rows[0].displayBytes() != wantOriginal ||
+			rows[1].DestinationRoot != current || rows[1].displayBytes() != 1 || rows[0].OperationID == rows[1].OperationID {
+			t.Fatalf("incorrect directory reconciliation: %+v", rows)
+		}
+	}
+	check(saved + 1)
+
+	// The last inventory for the old default may update a known operation,
+	// but it cannot discover another task after the user has switched away.
+	app.mu.Lock()
+	targets := app.recoveryTargetsLocked(original, nil)
+	app.applyRetainedSnapshotLocked(current, history(1))
+	late := history(saved + 2)
+	late.Operations = append(late.Operations, recovery.Operation{ID: receivecontract.OperationID{10}, State: recovery.OperationIncomplete})
+	app.applyRetainedScanLocked(original, false, targets, late)
+	app.mu.Unlock()
+	check(saved + 2)
+
+	app.mu.Lock()
+	app.reconcileRetainedOperationsLocked(original, id)
+	app.mu.Unlock()
+	app.work.Wait()
+	if lookups != 2 {
+		t.Fatalf("expected two targeted reads, got %d", lookups)
+	}
+	check(saved + 3)
+
+	app.mu.Lock()
+	app.applyRetainedSnapshotLocked(original, recovery.Snapshot{})
+	app.mu.Unlock()
+	if rows := app.snapshot().Receives; len(rows) != 1 || rows[0].DestinationRoot != current {
+		t.Fatalf("unrelated task removed: %+v", rows)
+	}
+}
+
+func TestRestoredReceiveSurvivesUnavailableVolume(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "unavailable")
+	id := receivecontract.OperationID{1}
+	const saved = 50 << 30
+	app := newApplication("offline", dependencies{
+		close: func(context.Context) error { return nil }, log: func(string, any) {},
+		listRetainedReceives: func(ctx context.Context, dir string) (recovery.Snapshot, error) {
+			return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: dir}).List(ctx)
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+	app.mu.Lock()
+	app.applyRetainedSnapshotLocked(root, recovery.Snapshot{Operations: []recovery.Operation{{
+		ID: id, State: recovery.OperationResumable, Retained: &recovery.RetainedMetadata{StagedBytes: saved},
+	}}})
+	app.scheduleRetainedRefreshLocked()
+	app.mu.Unlock()
+	app.work.Wait()
+	if rows := app.snapshot().Receives; len(rows) != 1 || rows[0].displayBytes() != saved || rows[0].DestinationRoot != root {
+		t.Fatalf("offline volume lost saved progress: %+v", rows)
+	}
+}
+
+func TestRetainedIdentityUsesNativeDirectoryEquality(t *testing.T) {
+	id := receivecontract.OperationID{1}
+	root := t.TempDir()
+	first := filepath.Join(root, "Downloads")
+	second := filepath.Join(root, "downloads")
+	if sameDestinationRoot(first, second) != (runtime.GOOS == "windows") ||
+		(retainedViewID(first, id) == retainedViewID(second, id)) != sameDestinationRoot(first, second) {
+		t.Fatal("directory comparison disagrees with task identity")
 	}
 }

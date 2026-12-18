@@ -357,9 +357,9 @@ func TestCheckpointEmptyRequiresCurrentIdleInventory(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = app.close() })
 	app.mu.Lock()
-	app.retainedRoot = root
+	app.discoveryRoot = root
 	app.applyRetainedSnapshotLocked(root, empty)
-	tr := newReceiveTransferFromRetained(app.retainedOps[0])
+	tr := app.claimRetainedLocked(app.retainedOps[retainedViewID(root, op.ID)])
 	tr.state = ReceiveTransferPaused
 	app.receives[tr.id] = tr
 	app.scheduleRetainedRefreshLocked()
@@ -410,9 +410,9 @@ func TestReceiveSettlementReconcilesUnrelatedCheckpointsAtomically(t *testing.T)
 			})
 			t.Cleanup(func() { _ = app.close() })
 			app.mu.Lock()
-			app.retainedRoot = root
+			app.discoveryRoot = root
 			app.applyRetainedSnapshotLocked(root, inventory(0))
-			owned := newReceiveTransferFromRetained(app.retainedOps[0])
+			owned := app.claimRetainedLocked(app.retainedOps[retainedViewID(root, receivecontract.OperationID{1})])
 			owned.state = ReceiveTransferPaused
 			app.receives[owned.id] = owned
 			task := newFakeReceiveTask("done", root)
@@ -501,10 +501,10 @@ func TestStaleEmptyDiscardRequiresConfirmationForSameOperation(t *testing.T) {
 			})
 			t.Cleanup(func() { _ = app.close() })
 			app.mu.Lock()
-			app.retainedRoot = root
+			app.discoveryRoot = root
 			app.applyRetainedSnapshotLocked(root, inventory(0))
 			if tc.owned {
-				tr := newReceiveTransferFromRetained(app.retainedOps[0])
+				tr := app.claimRetainedLocked(app.retainedOps[retainedViewID(root, id)])
 				tr.id = "download"
 				tr.state = ReceiveTransferPaused
 				tr.canRetry = true
@@ -566,7 +566,7 @@ func TestStaleEmptyDiscardRequiresConfirmationForSameOperation(t *testing.T) {
 
 // Synchronous inventory injection exercises the same task binding as a background scan.
 func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Snapshot) {
-	a.retainedRoot = root
+	a.discoveryRoot = root
 	a.retainedScanSeq++
 	a.applyRetainedScanLocked(root, true, a.recoveryTargetsLocked(root, nil), snap)
 }

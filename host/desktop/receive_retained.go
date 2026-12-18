@@ -1,10 +1,14 @@
 package desktop
 
 import (
+	"crypto/sha256"
 	"errors"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
@@ -16,7 +20,27 @@ import (
 
 const retainedViewIDPrefix = "retained:"
 
+// A copied download directory can contain the same native operation ID.
+// Keep the directory out of logs and control IDs, including very long paths.
+func retainedViewID(root string, id receivecontract.OperationID) string {
+	root = filepath.Clean(root)
+	if runtime.GOOS == "windows" {
+		// EqualFold compares SimpleFold orbits. Use the same equivalence for
+		// row identity without rewriting the path used for filesystem access.
+		root = strings.Map(func(r rune) rune {
+			for next := unicode.SimpleFold(r); next > r; next = unicode.SimpleFold(r) {
+				r = next
+			}
+			return r
+		}, root)
+	}
+	digest := sha256.Sum256(append([]byte(root), id[:]...))
+	return retainedViewIDPrefix + encodeIdentity(digest[:])
+}
+
 type retainedReceiveRecord struct {
+	id              string
+	recoveryVersion uint64
 	root            string
 	opID            receivecontract.OperationID
 	state           recovery.OperationState
@@ -35,26 +59,18 @@ type retainedReceiveRecord struct {
 	discardPrompt   *DiscardPrompt
 }
 
-func retainedViewID(id receivecontract.OperationID) string {
-	return retainedViewIDPrefix + encodeIdentity(id[:])
-}
-
-func (r *retainedReceiveRecord) viewID() string {
-	return retainedViewID(r.opID)
-}
-
 func (a *Application) receiveRefreshRetainedLocked(request Request) error {
 	if a.closing {
 		return engine.ErrClosed
 	}
-	if err := a.updateRetainedRootLocked(request.Receive); err != nil {
+	if err := a.updateDiscoveryRootLocked(request.Receive); err != nil {
 		return err
 	}
 	a.scheduleRetainedRefreshLocked()
 	return nil
 }
 
-func (a *Application) updateRetainedRootLocked(input *ReceiveInput) error {
+func (a *Application) updateDiscoveryRootLocked(input *ReceiveInput) error {
 	if input == nil {
 		return nil
 	}
@@ -62,9 +78,12 @@ func (a *Application) updateRetainedRootLocked(input *ReceiveInput) error {
 	if err != nil || !ok {
 		return err
 	}
-	if clean != a.retainedRoot {
-		a.retainedRoot = clean
-		a.retainedOps = nil
+	if !sameDestinationRoot(clean, a.discoveryRoot) {
+		a.discoveryRoot = clean
+		a.deps.log("host.receive_discovery_root_changed", map[string]any{
+			"scan_seq":       a.retainedScanSeq + 1,
+			"retained_count": len(a.retainedOps),
+		})
 	}
 	return nil
 }
@@ -72,7 +91,7 @@ func (a *Application) updateRetainedRootLocked(input *ReceiveInput) error {
 // A full refresh may follow a CLI retry. Until the inventory is readable,
 // a previously empty checkpoint is no longer enough for one-click discard.
 func (a *Application) scheduleRetainedRefreshLocked() {
-	a.reconcileRetainedOperationsLocked(a.retainedRoot)
+	a.reconcileRetainedOperationsLocked(a.discoveryRoot)
 }
 
 // The selected directory owns history discovery. When it also covers the
@@ -82,8 +101,8 @@ func (a *Application) reconcileRetainedOperationsLocked(root string, ids ...rece
 		return
 	}
 	a.invalidateEmptyCheckpointsLocked(root, ids)
-	if a.deps.listRetainedReceives != nil && a.retainedRoot != "" && sameDestinationRoot(a.retainedRoot, root) {
-		a.scanRetainedDirectoryLocked(a.retainedRoot)
+	if a.deps.listRetainedReceives != nil && a.discoveryRoot != "" && sameDestinationRoot(a.discoveryRoot, root) {
+		a.scanRetainedDirectoryLocked(a.discoveryRoot)
 		return
 	}
 	if len(ids) == 0 || a.deps.lookupRetainedReceive == nil {
@@ -97,10 +116,11 @@ func (a *Application) reconcileRetainedOperationsLocked(root string, ids ...rece
 // A read belongs to one idle interval of a specific task. The directory
 // selection can change independently while disk I/O is in flight.
 type receiveRecoveryTarget struct {
-	owner   *receiveTransferRecord
-	root    string
-	opID    receivecontract.OperationID
-	version uint64
+	owner    *receiveTransferRecord
+	restored *retainedReceiveRecord
+	root     string
+	opID     receivecontract.OperationID
+	version  uint64
 }
 
 func (tr *receiveTransferRecord) canReadRecovery() bool {
@@ -115,12 +135,23 @@ func (a *Application) recoveryTargetsLocked(root string, ids []receivecontract.O
 			continue
 		}
 		tr.recoveryVersion++
-		targets = append(targets, receiveRecoveryTarget{tr, tr.destinationRoot, tr.receiveOpID, tr.recoveryVersion})
+		targets = append(targets, receiveRecoveryTarget{owner: tr, root: tr.destinationRoot, opID: tr.receiveOpID, version: tr.recoveryVersion})
+	}
+	for _, ret := range a.retainedOps {
+		if a.isRetainedDiscardingLocked(ret) || !sameDestinationRoot(ret.root, root) ||
+			(len(ids) > 0 && !slices.Contains(ids, ret.opID)) {
+			continue
+		}
+		ret.recoveryVersion++
+		targets = append(targets, receiveRecoveryTarget{restored: ret, root: ret.root, opID: ret.opID, version: ret.recoveryVersion})
 	}
 	return targets
 }
 
 func (a *Application) currentRecoveryTargetLocked(target receiveRecoveryTarget) bool {
+	if ret := target.restored; ret != nil {
+		return a.retainedOps[ret.id] == ret && ret.recoveryVersion == target.version && !a.isRetainedDiscardingLocked(ret)
+	}
 	tr := target.owner
 	return a.receives[tr.id] == tr && tr.recoveryVersion == target.version && tr.receiveOpID == target.opID &&
 		tr.destinationRoot == target.root && tr.canReadRecovery()
@@ -138,12 +169,12 @@ func (a *Application) lookupReceiveRecoveryLocked(target receiveRecoveryTarget) 
 		case err != nil:
 			a.logReceiveLookupFailed(target, err)
 		case op == nil:
-			a.applyOwnedRecoveryLocked(target.owner, nil)
+			a.applyRecoveryLocked(target, nil)
 			a.snapshotLocked()
 		case op.ID != target.opID:
 			a.logReceiveLookupFailed(target, recovery.ErrContract)
 		default:
-			a.applyOwnedRecoveryLocked(target.owner, retainedRecordFromOperation(target.root, *op))
+			a.applyRecoveryLocked(target, retainedRecordFromOperation(target.root, *op))
 			a.snapshotLocked()
 		}
 	})
@@ -162,7 +193,7 @@ func (a *Application) scanRetainedDirectoryLocked(root string) {
 		}
 		// An older directory result may still be the latest read for a task
 		// left behind when the user selected another destination.
-		selected := seq == a.retainedScanSeq && root == a.retainedRoot
+		selected := seq == a.retainedScanSeq && root == a.discoveryRoot
 		if !selected && (err != nil || !slices.ContainsFunc(targets, a.currentRecoveryTargetLocked)) {
 			return
 		}
@@ -170,9 +201,8 @@ func (a *Application) scanRetainedDirectoryLocked(root string) {
 			a.applyRetainedScanLocked(root, selected, targets, snap)
 		} else {
 			a.invalidateEmptyCheckpointsLocked(root, nil)
-			if isMissingRetainedRootError(err) {
-				a.retainedOps = nil
-			} else {
+			// An unavailable volume says nothing about its checkpoints.
+			if !isMissingRetainedRootError(err) {
 				f := engineFailure("retained_scan_failed", err)
 				a.deps.log("host.receive_retained_scan_failed", map[string]any{
 					"scan_seq":          seq,
@@ -203,82 +233,80 @@ func (a *Application) invalidateEmptyCheckpointsLocked(root string, ids []receiv
 	}
 }
 
+// Discovery may add rows only for the selected directory. Evidence for a
+// previously discovered task remains useful even after the default changes.
 func (a *Application) applyRetainedScanLocked(root string, selected bool, targets []receiveRecoveryTarget, snap recovery.Snapshot) {
-	records := make([]*retainedReceiveRecord, 0, len(snap.Operations))
-	byID := make(map[receivecontract.OperationID]*retainedReceiveRecord, len(snap.Operations))
-	for _, op := range snap.Operations {
-		rec := retainedRecordFromOperation(root, op)
-		records = append(records, rec)
-		byID[op.ID] = rec
-	}
-	if selected {
-		a.replaceRetainedHistoryLocked(records)
+	entries := make(map[receivecontract.OperationID]*recovery.Operation, len(snap.Operations))
+	for i := range snap.Operations {
+		op := &snap.Operations[i]
+		entries[op.ID] = op
 	}
 	for _, target := range targets {
-		if a.currentRecoveryTargetLocked(target) {
-			a.applyOwnedRecoveryLocked(target.owner, byID[target.opID])
+		op, found := entries[target.opID]
+		delete(entries, target.opID)
+		if !a.currentRecoveryTargetLocked(target) {
+			continue
+		}
+		var rec *retainedReceiveRecord
+		if found {
+			rec = retainedRecordFromOperation(target.root, *op)
+		}
+		a.applyRecoveryLocked(target, rec)
+	}
+	if !selected {
+		return
+	}
+	// A transfer can acquire its operation while the directory read is in flight.
+	for _, tr := range a.receives {
+		if sameDestinationRoot(tr.destinationRoot, root) {
+			delete(entries, tr.receiveOpID)
 		}
 	}
-	if selected {
-		a.retireStoppedRetainedOpsLocked()
+	if a.retainedOps == nil {
+		a.retainedOps = make(map[string]*retainedReceiveRecord)
+	}
+	for _, op := range entries {
+		rec := retainedRecordFromOperation(root, *op)
+		if a.retainedOps[rec.id] == nil && !a.isRetainedDiscardingLocked(rec) {
+			a.registerRetainedLocked(rec)
+		}
 	}
 }
 
-func (a *Application) replaceRetainedHistoryLocked(records []*retainedReceiveRecord) {
-	prevByID := make(map[receivecontract.OperationID]*retainedReceiveRecord, len(a.retainedOps))
-	for _, existing := range a.retainedOps {
-		prevByID[existing.opID] = existing
+func (a *Application) applyRecoveryLocked(target receiveRecoveryTarget, rec *retainedReceiveRecord) {
+	if target.owner != nil {
+		a.applyOwnedRecoveryLocked(target.owner, rec)
+		return
 	}
-	for _, rec := range records {
-		if prev, ok := prevByID[rec.opID]; ok {
-			rec.cleanupErr = cloneFailure(prev.cleanupErr)
-			if !rec.running && rec.delivery == nil {
-				rec.discardPrompt = prev.discardPrompt
-			}
-		}
+	prev := target.restored
+	if rec == nil {
+		delete(a.retainedOps, prev.id)
+		return
 	}
-	a.retainedOps = records
+	rec.cleanupErr = cloneFailure(prev.cleanupErr)
+	if !rec.running && rec.delivery == nil {
+		rec.discardPrompt = prev.discardPrompt
+	}
+	a.registerRetainedLocked(rec)
 }
 
-func (a *Application) isRetainedDiscardingLocked(opID receivecontract.OperationID) bool {
-	if opID.IsZero() {
-		return false
+func (a *Application) registerRetainedLocked(rec *retainedReceiveRecord) {
+	a.retainedOps[rec.id] = rec
+	if a.isShareInstanceStoppedLocked(rec.shareInstance) {
+		a.retireStoppedRetainedLocked(rec)
 	}
-	_, active := a.retainedDiscards[opID]
+}
+
+func (a *Application) isRetainedDiscardingLocked(ret *retainedReceiveRecord) bool {
+	_, active := a.retainedDiscards[ret.id]
 	return active
 }
 
-func (a *Application) findRetainedByOpIDLocked(opID receivecontract.OperationID) *retainedReceiveRecord {
-	if opID.IsZero() {
-		return nil
-	}
-	for _, rec := range a.retainedOps {
-		if rec.opID == opID {
-			return rec
-		}
-	}
-	return nil
-}
-
-func (a *Application) findRetainedByViewIDLocked(viewID string) *retainedReceiveRecord {
-	if !strings.HasPrefix(viewID, retainedViewIDPrefix) {
-		return nil
-	}
-	for _, rec := range a.retainedOps {
-		if rec.viewID() == viewID {
-			return rec
-		}
-	}
-	return nil
-}
-
-func (a *Application) removeRetainedByOpIDLocked(opID receivecontract.OperationID) {
-	if opID.IsZero() {
-		return
-	}
-	a.retainedOps = slices.DeleteFunc(a.retainedOps, func(rec *retainedReceiveRecord) bool {
-		return rec.opID == opID
-	})
+// Promotion transfers ownership of the row. No shadow inventory can
+// resurrect a completed or discarded transfer on a later dismissal.
+func (a *Application) claimRetainedLocked(ret *retainedReceiveRecord) *receiveTransferRecord {
+	delete(a.retainedOps, ret.id)
+	return newReceiveTransferFromRetained(ret)
 }
 
 func (a *Application) isShareInstanceStoppedLocked(instance catalog.ShareInstance) bool {
@@ -332,51 +360,38 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 		}
 		a.retireStoppedTransferCheckpointLocked(tr)
 	}
-	a.retireStoppedRetainedOpsLocked()
+	for _, ret := range a.retainedOps {
+		if ret.shareInstance == instance {
+			a.retireStoppedRetainedLocked(ret)
+		}
+	}
 }
 
-// retireStoppedRetainedOpsLocked deletes dead .windshare-tmp/<op>/ checkpoints
-// for cross-restart operations whose ShareInstance stopped while keeping a
-// session-local ShareStopped row (with Open folder and one-click Dismiss)
-// consistent with in-session paused transfers.
-func (a *Application) retireStoppedRetainedOpsLocked() {
-	if a.deps.discardReceive == nil || len(a.stoppedShareInstances) == 0 {
+// Only new evidence for this task or termination of its own share can
+// trigger cleanup. Discovering another directory must not touch this volume.
+func (a *Application) retireStoppedRetainedLocked(ret *retainedReceiveRecord) {
+	if a.deps.discardReceive == nil || ret.running || a.isRetainedDiscardingLocked(ret) || ret.cleanupErr != nil {
 		return
 	}
-	ownedOps := make(map[receivecontract.OperationID]struct{}, len(a.receives))
-	for _, tr := range a.receives {
-		if !tr.receiveOpID.IsZero() {
-			ownedOps[tr.receiveOpID] = struct{}{}
-		}
+	if ret.state != recovery.OperationIncomplete && ret.state != recovery.OperationResumable {
+		return
 	}
-	for _, ret := range a.retainedOps {
-		if !a.isShareInstanceStoppedLocked(ret.shareInstance) || ret.running || a.isRetainedDiscardingLocked(ret.opID) || ret.cleanupErr != nil {
-			continue
-		}
-		if _, owned := ownedOps[ret.opID]; owned {
-			continue
-		}
-		if ret.state != recovery.OperationIncomplete && ret.state != recovery.OperationResumable {
-			continue
-		}
-		if tr := a.materializeStoppedRetainedLocked(ret); tr != nil {
-			ownedOps[ret.opID] = struct{}{}
-			a.retireStoppedTransferCheckpointLocked(tr)
-			continue
-		}
-		_ = a.discardRetainedLocked(ret, receivecontract.DiscardAllowProgressLoss, "")
+	if tr := a.materializeStoppedRetainedLocked(ret); tr != nil {
+		a.retireStoppedTransferCheckpointLocked(tr)
+		return
 	}
+	_ = a.discardRetainedLocked(ret, receivecontract.DiscardAllowProgressLoss, "")
 }
 
 func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecord) *receiveTransferRecord {
-	viewID := ret.viewID()
+	viewID := ret.id
 	if len(a.receives) >= maximumOperations {
 		return nil
 	}
 	if _, exists := a.receives[viewID]; exists {
 		return nil
 	}
-	tr := newReceiveTransferFromRetained(ret)
+	tr := a.claimRetainedLocked(ret)
 	tr.retainedOrigin = true
 	tr.state = stoppedPausedTransferState(ret.publishedFiles, ret.cleanupErr != nil)
 	tr.continuation = ReceiveContinuationShareStopped
@@ -429,7 +444,6 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 			if tr.hasOutputCleanupError() {
 				tr.clearCleanupError()
 			}
-			a.removeRetainedByOpIDLocked(opID)
 			a.deps.log("host.receive_stopped_checkpoint_retired", map[string]any{
 				"operation_id":         tr.id,
 				"receive_operation_id": encodeIdentity(opID[:]),
@@ -448,7 +462,7 @@ func (a *Application) promoteRetainedTransferLocked(
 	hasOverride bool,
 	restartCheckpoint string,
 ) error {
-	if ret.running || a.isRetainedDiscardingLocked(ret.opID) {
+	if ret.running || a.isRetainedDiscardingLocked(ret) {
 		return errors.New("receive transfer is busy")
 	}
 	if a.isShareInstanceStoppedLocked(ret.shareInstance) {
@@ -488,7 +502,7 @@ func (a *Application) promoteRetainedTransferLocked(
 	if attachCandidate != nil {
 		sessionID = attachCandidate.id
 	}
-	tr := newReceiveTransferFromRetained(ret)
+	tr := a.claimRetainedLocked(ret)
 	tr.sessionID = sessionID
 	tr.singleFileShare = sessionRec.singleFile != nil
 	tr.capability = sessionRec.capability
@@ -507,8 +521,8 @@ func (a *Application) discardRetainedLocked(ret *retainedReceiveRecord, policy r
 	if ret.opID.IsZero() {
 		return errors.New("receive transfer has no retained partial data to discard")
 	}
-	if a.isRetainedDiscardingLocked(ret.opID) {
-		a.logReceiveCommandIdempotent("receive_discard", ret.viewID(), "already_discarding", "")
+	if a.isRetainedDiscardingLocked(ret) {
+		a.logReceiveCommandIdempotent("receive_discard", ret.id, "already_discarding", "")
 		return nil
 	}
 	if ret.running {
@@ -517,10 +531,8 @@ func (a *Application) discardRetainedLocked(ret *retainedReceiveRecord, policy r
 	if a.deps.discardReceive == nil {
 		return errors.New("receive discard is unavailable in this host")
 	}
-	// Track in-flight retained discards on Application by OperationID rather
-	// than on the retainedReceiveRecord snapshot so concurrent directory rescans
-	// and download-root switches cannot orphan the completion writeback.
-	a.retainedDiscards[ret.opID] = struct{}{}
+	ret.recoveryVersion++
+	a.retainedDiscards[ret.id] = struct{}{}
 	ret.discardPrompt = nil
 	root := ret.root
 	opID := ret.opID
@@ -540,21 +552,18 @@ func (a *Application) settleRetainedDiscardLocked(
 	discardErr error,
 ) {
 	root, opID := original.root, original.opID
-	delete(a.retainedDiscards, opID)
+	delete(a.retainedDiscards, original.id)
 	if a.closing {
 		return
 	}
-	sameRoot := sameDestinationRoot(a.retainedRoot, root)
-	live := a.findRetainedByOpIDLocked(opID)
-	if live != nil && !sameDestinationRoot(live.root, root) {
-		live = nil
-	}
+	sameRoot := sameDestinationRoot(a.discoveryRoot, root)
+	live := a.retainedOps[original.id]
 	outcome := classifyReceiveDiscard(report, discardErr)
 	switch outcome {
 	case receiveDiscardConfirmationRequired:
 		if live != nil && !live.running && live.delivery == nil {
 			live.checkpoint = checkpointPresent
-			live.discardPrompt = a.discardPrompt(requestID, "receive_discard", live.viewID(), opID)
+			live.discardPrompt = a.discardPrompt(requestID, "receive_discard", live.id, opID)
 		}
 	case receiveDiscardIncomplete:
 		if live != nil {
@@ -577,15 +586,13 @@ func (a *Application) settleRetainedDiscardLocked(
 		}
 	case receiveDiscardRetired:
 		if discardErr != nil {
-			a.logDiscardSettledWithError(retainedViewID(opID), opID, report.Status, discardErr)
+			a.logDiscardSettledWithError(original.id, opID, report.Status, discardErr)
 		}
-		if live != nil {
-			a.removeRetainedByOpIDLocked(opID)
-		}
+		delete(a.retainedOps, original.id)
 		// A concurrent inventory can already be empty. Keep the original
 		// receipt as dismissible, session-local history only after retirement.
-		if sameRoot && original.delivery != nil && original.delivery.SourceOmittedEntries == 0 &&
-			len(a.receives) < maximumOperations && a.receives[original.viewID()] == nil {
+		if original.delivery != nil && original.delivery.SourceOmittedEntries == 0 &&
+			len(a.receives) < maximumOperations && a.receives[original.id] == nil {
 			tr := newReceiveTransferFromRetained(original)
 			tr.markDelivered(nil)
 			a.receives[tr.id] = tr
@@ -615,7 +622,7 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 	}
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
-		if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
+		if ret := a.retainedOps[request.OperationID]; ret != nil {
 			policy, err := request.discardPolicy(ret.opID)
 			if err != nil {
 				return err
@@ -671,7 +678,6 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 			tr.setCleanupError(engineFailure(receiveDiscardFailedCode, err), engine.ReceiveCleanupOutput)
 		case receiveDiscardRetired:
 			a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
-			a.removeRetainedByOpIDLocked(opID)
 			if tr.state == ReceiveTransferCompleted {
 				tr.markDelivered(nil)
 			} else {

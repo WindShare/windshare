@@ -168,7 +168,7 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	}
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
-		if ret := a.findRetainedByViewIDLocked(request.OperationID); ret != nil {
+		if ret := a.retainedOps[request.OperationID]; ret != nil {
 			return a.promoteRetainedTransferLocked(ret, overrideConn, hasOverride, request.RestartCheckpoint)
 		}
 		return errors.New("receive transfer not found")
@@ -354,7 +354,6 @@ func (a *Application) settleRedownloadDiscardLocked(
 		}
 		tr.receiveOpID = receivecontract.OperationID{}
 		tr.clearRetainedProgress()
-		a.removeRetainedByOpIDLocked(oldOpID)
 	}
 	a.refreshLinkExhaustedContinuationLocked(tr)
 	if tr.continuation.cannotContinueOnLink() {
@@ -550,6 +549,7 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 	}
 	if !snap.Operation.IsZero() {
 		if tr.receiveOpID != snap.Operation {
+			delete(a.retainedOps, retainedViewID(tr.destinationRoot, snap.Operation))
 			tr.clearRetainedProgress()
 		}
 		tr.receiveOpID = snap.Operation

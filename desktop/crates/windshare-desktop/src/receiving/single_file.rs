@@ -2,7 +2,7 @@ use super::{
     preview_controller::{ActiveReceivePreview, PreviewContent},
     preview_model::file_preview_capability,
     state::{PendingResumeTarget, file_icon_for_name},
-    transfer_dock::matching_resumable_transfers,
+    transfer_dock::{matching_resumable_transfers, separate_resume},
 };
 use crate::{
     desktop::Desktop,
@@ -10,6 +10,7 @@ use crate::{
     localization::{Language, Text, format_bytes, language},
     model::{Action, Page},
     motion::reveal,
+    preferences::DownloadDirectorySettings,
     transfers::{discard_action_tooltip, should_promote_retry_cleanup},
 };
 use gpui::{Div, FocusHandle, prelude::*, px};
@@ -107,12 +108,22 @@ impl Desktop {
         if extra > 0 {
             let _ = write!(subtitle, " (+{extra})");
         }
-        let heading = locale.unfinished_downloads_found(transfers.len());
+        let mut heading = locale.unfinished_downloads_found(transfers.len());
+        let folder = locale.save_to_folder(&first.destination_root);
+        if transfers
+            .iter()
+            .any(|t| t.destination_root != first.destination_root)
+            || std::path::Path::new(&first.destination_root)
+                != cx.global::<DownloadDirectorySettings>().effective_path()
+        {
+            let _ = write!(heading, " · {folder}");
+        }
         let mut resume_btn =
             Button::new("resume-retained-stage", locale.text(Text::ResumeDownload))
                 .icon(Icon::Play)
                 .style(ButtonStyle::Primary)
                 .compact()
+                .tooltip(folder)
                 .on_press(cx.listener(move |this, (), _, cx| {
                     this.resume_retained_from_stage(&op_id, inline, cx);
                 }));
@@ -145,6 +156,7 @@ impl Desktop {
                                 .child(
                                     theme
                                         .label(heading, 14.)
+                                        .truncate()
                                         .text_color(Tone::Lavender.text(theme)),
                                 )
                                 .child(theme.caption(subtitle).truncate()),
@@ -205,6 +217,9 @@ impl Desktop {
         let preview_source_changed =
             active_preview.is_some_and(ActiveReceivePreview::is_source_changed);
         let source_changed = preview_source_changed || session.single_file_source_changed;
+        let inline_transfer = inline_transfer.filter(|transfer| {
+            source_changed || !session.can_download() || !separate_resume(transfer, cx)
+        });
         let retained = if inline_transfer.is_none() && !source_changed {
             matching_resumable_transfers(model, session, preferred_op, |_| false)
         } else {

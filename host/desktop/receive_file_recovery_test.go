@@ -48,7 +48,7 @@ func TestFileConflictRetryTargetsOriginalOperationAcrossRestart(t *testing.T) {
 			})
 			t.Cleanup(func() { _ = app.close() })
 			app.mu.Lock()
-			app.retainedRoot = root
+			app.discoveryRoot = root
 			if origin == "settled" {
 				tr := &receiveTransferRecord{id: "live", state: ReceiveTransferPartial, destinationRoot: root, receiveOpID: op,
 					retention: engine.ReceiveRetentionCheckpoints, canRetry: true, selectionRules: rules, selection: &rules, shareInstance: share}
@@ -98,6 +98,11 @@ func TestFileConflictRetryTargetsOriginalOperationAcrossRestart(t *testing.T) {
 				slices.Contains(row.ItemFailures, want) || refresh().ConflictPages != pages {
 				t.Fatalf("unstable or unbounded summary: %+v", row)
 			}
+			// A new default cannot invalidate the pending file action in the original folder.
+			nextRoot := t.TempDir()
+			app.mu.Lock()
+			app.applyRetainedSnapshotLocked(nextRoot, recovery.Snapshot{})
+			app.mu.Unlock()
 			page := Request{ID: "page", Command: "receive_conflict_page", OperationID: row.OperationID,
 				ConflictPage: &filereview.PageRequest{Revision: pages.Revision, Offset: len(blocks)}}
 			if msg := app.execute(page); msg.Snapshot != nil || msg.Error != nil || !slices.Equal(msg.ConflictPage, []ReceiveItemFailureView{want}) {

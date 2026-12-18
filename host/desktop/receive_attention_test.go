@@ -41,7 +41,7 @@ func TestUnverifiedCheckpointDoesNotInflateReceiveProgress(t *testing.T) {
 	}
 	refresh()
 	check(0, 5)
-	tr := newReceiveTransferFromRetained(app.retainedOps[0])
+	tr := app.claimRetainedLocked(app.retainedOps[retainedViewID(root, op.ID)])
 	tr.state = ReceiveTransferPaused
 	app.receives = map[string]*receiveTransferRecord{tr.id: tr}
 	check(0, 5)
@@ -505,11 +505,11 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 		t.Fatalf("refresh retained: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(retainedOpID)
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(destRoot, retainedOpID)
 	})
 
 	// 1. Cross-restart retained discard returning BOTH DiscardCleanupPending and OS err must classify as cleanup_pending.
-	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(retainedOpID)}); res.Error != nil {
+	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(destRoot, retainedOpID)}); res.Error != nil {
 		t.Fatalf("discard retained: %+v", res.Error)
 	}
 	retSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
@@ -642,7 +642,7 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 		t.Fatalf("refresh retained: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(retainedOpID)
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(destRoot, retainedOpID)
 	})
 
 	app.mu.Lock()
@@ -653,7 +653,7 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 		return len(s.Receives) == 1 && s.Receives[0].Attention == receiveAttentionCleanupPending && s.Receives[0].CanDiscard
 	})
 	view := pendingSnap.Receives[0]
-	if view.OperationID != retainedViewID(retainedOpID) || !view.Retained ||
+	if view.OperationID != retainedViewID(destRoot, retainedOpID) || !view.Retained ||
 		view.State != ReceiveTransferFailed || view.Continuation != ReceiveContinuationShareStopped ||
 		view.CanDismiss || view.PublishedFiles != 7 || view.Destination != filepath.Join(destRoot, "archive") ||
 		view.Error != nil || view.CleanupError == nil || view.CleanupError.Code != "discard_cleanup_pending" ||
@@ -678,7 +678,7 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(sentinelOpID) {
+			if r.OperationID == retainedViewID(destRoot, sentinelOpID) {
 				return true
 			}
 		}

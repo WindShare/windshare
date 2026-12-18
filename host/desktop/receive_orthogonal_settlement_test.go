@@ -582,7 +582,7 @@ func TestReceiveAttentionSyncClearsStaleRuntimeCleanupError(t *testing.T) {
 			}
 			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				for _, r := range s.Receives {
-					if r.OperationID == retainedViewID(sentinelID) {
+					if r.OperationID == retainedViewID(destRoot, sentinelID) {
 						return true
 					}
 				}
@@ -709,7 +709,7 @@ func TestReceiveInspectionClearPreservesExplicitDiscardFailedError(t *testing.T)
 	}
 	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		for _, r := range s.Receives {
-			if r.OperationID == retainedViewID(sentinelID) {
+			if r.OperationID == retainedViewID(destRoot, sentinelID) {
 				return true
 			}
 		}

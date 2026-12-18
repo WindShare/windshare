@@ -7,12 +7,13 @@ use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
     model::{Action, Page},
+    preferences::DownloadDirectorySettings,
     transfers::{
         discard_action_tooltip, should_promote_retry_cleanup, transfer_status_presentation,
     },
 };
 use gpui::{Div, FontWeight, div, prelude::*, px};
-use std::time::Instant;
+use std::{path::Path, time::Instant};
 use windshare_host::{
     Model, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
@@ -78,6 +79,16 @@ const fn dock_priority(transfer: &ReceiveTransfer) -> u8 {
     } else {
         3
     }
+}
+
+// A clean pause in another folder can use the resume banner, leaving the
+// current folder's download controls available. Keep recovery actions in place.
+pub(super) fn separate_resume(transfer: &ReceiveTransfer, cx: &Context<Desktop>) -> bool {
+    transfer.state == ReceiveTransferState::Paused
+        && transfer.can_resume
+        && !transfer.needs_attention()
+        && Path::new(&transfer.destination_root)
+            != cx.global::<DownloadDirectorySettings>().effective_path()
 }
 
 pub(super) fn matching_resumable_transfers<'a>(

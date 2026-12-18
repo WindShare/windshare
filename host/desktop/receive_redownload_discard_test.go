@@ -309,12 +309,12 @@ func TestReceiveRedownloadInvalidatesInFlightRetainedScanOnSuccess(t *testing.T)
 	})
 	t.Cleanup(func() { _ = app.close() })
 
-	// Establish retainedRoot (scan #1) before starting the transfer.
+	// Establish discoveryRoot (scan #1) before starting the transfer.
 	if res := app.execute(Request{ID: "0", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
 		t.Fatalf("initial refresh retained: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(oldOpID)
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(destRoot, oldOpID)
 	})
 
 	if res := app.execute(Request{
@@ -989,7 +989,7 @@ func TestMissingJournalStopsReplacementAndKeepsCleanupVisible(t *testing.T) {
 				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: path}).Discard(ctx, op, policy)
 			},
 		})
-		app.retainedRoot = root
+		app.discoveryRoot = root
 		t.Cleanup(func() { _ = app.close() })
 		return app
 	}
@@ -1025,7 +1025,7 @@ func TestMissingJournalStopsReplacementAndKeepsCleanupVisible(t *testing.T) {
 	check(run(app, "receive_discard", "live"), "live")
 
 	restarted := newHost()
-	row := retainedViewID(id)
+	row := retainedViewID(root, id)
 	check(run(restarted, "receive_refresh_retained", ""), row)
 	check(run(restarted, "receive_discard", row), row)
 	if err := os.Rename(part, filepath.Join(root, "saved")); err != nil {

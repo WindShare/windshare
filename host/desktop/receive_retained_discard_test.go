@@ -29,7 +29,7 @@ func TestDeliverySurvivesRetainedCleanup(t *testing.T) {
 		close: func(context.Context) error { return nil }, log: func(string, any) {},
 	})
 	t.Cleanup(func() { _ = app.close() })
-	app.retainedRoot = root
+	app.discoveryRoot = root
 	inventory, err := recovery.NewSnapshot([]recovery.Operation{op}, false)
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func TestDeliverySurvivesRetainedCleanup(t *testing.T) {
 			t.Fatalf("rows = %+v", rows)
 		}
 		v := rows[0]
-		if v.State != ReceiveTransferCompleted || v.Attention != attention || v.OperationID != retainedViewID(id) ||
+		if v.State != ReceiveTransferCompleted || v.Attention != attention || v.OperationID != retainedViewID(root, id) ||
 			!v.Retained || v.Destination != filepath.Join(root, "archive (2)") || v.PublishedFiles != 2 ||
 			v.CompletedBytes != 81 || v.PublishedBytes != 81 || v.RestartReusableBytes != 0 ||
 			!v.DiscoveryComplete || !v.CountersExact || v.CanResume || v.CanRedownload ||
@@ -51,7 +51,7 @@ func TestDeliverySurvivesRetainedCleanup(t *testing.T) {
 		}
 	}
 	check(string(recovery.AttentionUnclaimed))
-	original := app.retainedOps[0]
+	original := app.retainedOps[retainedViewID(root, id)]
 	tr := newReceiveTransferFromRetained(original)
 	tr.discardKind = receiveDiscardManual
 	if tr.ownsOutputLifecycle() || projectReceiveView(tr).CanDiscard {
@@ -217,16 +217,15 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 				t.Fatalf("initial refresh: %+v", res.Error)
 			}
 			waitSnapshotCondition(t, app, func(s Snapshot) bool {
-				return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(opID) && s.Receives[0].CanDiscard
+				return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(destRoot, opID) && s.Receives[0].CanDiscard
 			})
 
-			if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(opID)}); res.Error != nil {
+			if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(destRoot, opID)}); res.Error != nil {
 				t.Fatalf("first discard: %+v", res.Error)
 			}
 			<-discardStarted
 
-			// Trigger a concurrent retained refresh while discardReceive is in flight
-			// so applyRetainedSnapshotLocked replaces the *retainedReceiveRecord pointer.
+			// Discovery of another row must leave the discard in flight.
 			mu.Lock()
 			retainedOps = append(retainedOps, recovery.Operation{
 				ID:    sentinelID,
@@ -242,13 +241,13 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 			}
 			midSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool { return len(s.Receives) == 2 })
 			for _, r := range midSnap.Receives {
-				if r.OperationID == retainedViewID(opID) && r.CanDiscard {
+				if r.OperationID == retainedViewID(destRoot, opID) && r.CanDiscard {
 					t.Fatalf("in-flight discard must remain busy across concurrent refresh: %+v", r)
 				}
 			}
 			// A duplicate/replayed discard while already in flight must be an
 			// idempotent no-op without launching a second discardReceive worker.
-			if res := app.execute(Request{ID: "4", Command: "receive_discard", OperationID: retainedViewID(opID)}); res.Error != nil ||
+			if res := app.execute(Request{ID: "4", Command: "receive_discard", OperationID: retainedViewID(destRoot, opID)}); res.Error != nil ||
 				res.Snapshot == nil || res.Snapshot.Revision != midSnap.Revision {
 				t.Fatalf("duplicate discard while in flight must be an unchanged-revision no-op, got %+v", res)
 			}
@@ -262,7 +261,7 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 			close(releaseDiscard)
 			settled := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				for _, r := range s.Receives {
-					if r.OperationID == retainedViewID(opID) {
+					if r.OperationID == retainedViewID(destRoot, opID) {
 						return r.CanDiscard && r.CleanupError != nil && r.CleanupError.Code == tc.wantErrorCode
 					}
 				}
@@ -270,7 +269,7 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 			})
 			var target ReceiveView
 			for _, r := range settled.Receives {
-				if r.OperationID == retainedViewID(opID) {
+				if r.OperationID == retainedViewID(destRoot, opID) {
 					target = r
 				}
 			}
@@ -296,7 +295,7 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 			afterRefresh := waitSnapshotCondition(t, app, func(s Snapshot) bool { return len(s.Receives) == 3 })
 			var refreshedTarget ReceiveView
 			for _, r := range afterRefresh.Receives {
-				if r.OperationID == retainedViewID(opID) {
+				if r.OperationID == retainedViewID(destRoot, opID) {
 					refreshedTarget = r
 				}
 			}
@@ -305,7 +304,7 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 				refreshedTarget.CleanupScope != receiveCleanupScopeOutput {
 				t.Fatalf("view after post-failure refresh = %+v", refreshedTarget)
 			}
-			if res := app.execute(Request{ID: "6", Command: "receive_discard", OperationID: retainedViewID(opID)}); res.Error != nil {
+			if res := app.execute(Request{ID: "6", Command: "receive_discard", OperationID: retainedViewID(destRoot, opID)}); res.Error != nil {
 				t.Fatalf("retry discard after failure: %+v", res.Error)
 			}
 			waitSnapshotCondition(t, app, func(s Snapshot) bool {
@@ -318,9 +317,9 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
-	var opA, opB receivecontract.OperationID
-	opA[0] = 0xb1
-	opB[0] = 0xb2
+	// A copied checkpoint remains independent in its new directory.
+	opA := receivecontract.OperationID{0xb1}
+	opB := opA
 
 	var (
 		mu             sync.Mutex
@@ -330,6 +329,7 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 		dirBScans      int
 		discardCalls   int
 		hasOpA         = true
+		secondBScan    = make(chan struct{})
 	)
 	app := newApplication("sess", dependencies{
 		defaultFrontend: "https://front.example",
@@ -362,6 +362,9 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 				}}}, nil
 			}
 			dirBScans++
+			if dirBScans == 2 {
+				close(secondBScan)
+			}
 			return recovery.Snapshot{Operations: []recovery.Operation{{
 				ID:    opB,
 				State: recovery.OperationIncomplete,
@@ -371,12 +374,19 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 				},
 			}}}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+		discardReceive: func(ctx context.Context, dir string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			discardCalls++
 			mu.Unlock()
 			close(discardStarted)
-			<-releaseDiscard
+			if dir != dirA || id != opA {
+				t.Errorf("discard routed to %q/%x", dir, id)
+			}
+			select {
+			case <-releaseDiscard:
+			case <-ctx.Done():
+				return recovery.DiscardReport{}, ctx.Err()
+			}
 			mu.Lock()
 			hasOpA = false
 			mu.Unlock()
@@ -389,10 +399,10 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 		t.Fatalf("refresh dirA: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(opA)
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(dirA, opA)
 	})
 
-	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(opA)}); res.Error != nil {
+	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(dirA, opA)}); res.Error != nil {
 		t.Fatalf("discard opA: %+v", res.Error)
 	}
 	<-discardStarted
@@ -402,19 +412,27 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 	if res := app.execute(Request{ID: "3", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: dirB}}); res.Error != nil {
 		t.Fatalf("switch to dirB: %+v", res.Error)
 	}
-	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(opB)
-	})
+	both := func(s Snapshot) bool {
+		if len(s.Receives) != 2 {
+			return false
+		}
+		foundA, foundB := false, false
+		for _, row := range s.Receives {
+			switch row.OperationID {
+			case retainedViewID(dirA, opA):
+				foundA = !row.CanDiscard && row.DestinationRoot == dirA
+			case retainedViewID(dirB, opB):
+				foundB = row.CanDiscard && row.DestinationRoot == dirB
+			}
+		}
+		return foundA && foundB
+	}
+	waitSnapshotCondition(t, app, both)
 	if res := app.execute(Request{ID: "4", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: dirA}}); res.Error != nil {
 		t.Fatalf("switch back to dirA: %+v", res.Error)
 	}
-	backSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(opA)
-	})
-	if backSnap.Receives[0].CanDiscard {
-		t.Fatalf("opA must remain non-discardable after dirA->dirB->dirA switch while discard is in flight: %+v", backSnap.Receives[0])
-	}
-	if res := app.execute(Request{ID: "5", Command: "receive_discard", OperationID: retainedViewID(opA)}); res.Error != nil ||
+	backSnap := waitSnapshotCondition(t, app, both)
+	if res := app.execute(Request{ID: "5", Command: "receive_discard", OperationID: retainedViewID(dirA, opA)}); res.Error != nil ||
 		res.Snapshot == nil || res.Snapshot.Revision != backSnap.Revision {
 		t.Fatalf("duplicate discard after root round-trip must be an unchanged-revision no-op, got %+v", res)
 	}
@@ -430,9 +448,12 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 	if res := app.execute(Request{ID: "6", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: dirB}}); res.Error != nil {
 		t.Fatalf("switch to dirB before settle: %+v", res.Error)
 	}
-	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(opB)
-	})
+	select {
+	case <-secondBScan:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second scan did not start")
+	}
+	waitSnapshotCondition(t, app, both)
 	mu.Lock()
 	scansBeforeSettle := dirBScans
 	mu.Unlock()
@@ -459,7 +480,7 @@ func TestRetainedDiscardTracksInFlightAcrossRootSwitch(t *testing.T) {
 	if scansAfterSettle != scansBeforeSettle {
 		t.Fatalf("dirB scans grew from %d to %d after unrelated dirA discard settled", scansBeforeSettle, scansAfterSettle)
 	}
-	if snap := app.snapshot(); len(snap.Receives) != 1 || snap.Receives[0].OperationID != retainedViewID(opB) {
+	if snap := app.snapshot(); len(snap.Receives) != 1 || snap.Receives[0].OperationID != retainedViewID(dirB, opB) {
 		t.Fatalf("dirB retained view mutated by dirA discard settlement: %+v", snap.Receives)
 	}
 }
@@ -511,9 +532,9 @@ func TestRetainedDiscardCloseSkipsPostCloseSnapshot(t *testing.T) {
 		t.Fatalf("refresh: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(opID)
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(destRoot, opID)
 	})
-	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(opID)}); res.Error != nil {
+	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(destRoot, opID)}); res.Error != nil {
 		t.Fatalf("discard: %+v", res.Error)
 	}
 	<-discardStarted

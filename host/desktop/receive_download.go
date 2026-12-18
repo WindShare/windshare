@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"bytes"
 	"errors"
 	"path"
 	"path/filepath"
@@ -30,6 +31,10 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	}
 	if !validOperation(request.OperationID) {
 		return errors.New("operation_id must contain 1–128 bytes")
+	}
+	// Client IDs must never occupy a host-generated row, even before discovery.
+	if strings.HasPrefix(request.OperationID, retainedViewIDPrefix) {
+		return errors.New("operation_id is reserved for recovered downloads")
 	}
 	if request.Receive == nil {
 		return errors.New("receive payload is required")
@@ -381,38 +386,40 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 			ret.selection == nil || !ret.selection.Equal(rules) {
 			continue
 		}
-		if a.isRetainedDiscardingLocked(ret.opID) {
+		if a.isRetainedDiscardingLocked(ret) {
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
-				"reason": "retained_discarding", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
+				"reason": "retained_discarding", "existing_operation_id": ret.id, "requested_operation_id": requestOpID,
 			})
 			return true, errors.New("receive transfer is busy")
 		}
 		if ret.running {
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
-				"reason": "retained_running", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
+				"reason": "retained_running", "existing_operation_id": ret.id, "requested_operation_id": requestOpID,
 			})
 			return true, receiveAlreadyRunningError()
 		}
 		switch ret.state {
 		case recovery.OperationIncomplete, recovery.OperationResumable:
-			if resumable == nil {
+			// Multiple attempts may have matching selections. Preserve the
+			// deterministic order of the recovery inventory across refreshes.
+			if resumable == nil || bytes.Compare(ret.opID[:], resumable.opID[:]) < 0 {
 				resumable = ret
 			}
 		case recovery.OperationCleanupPending, recovery.OperationNeedsAttention:
-			if attention == nil {
+			if attention == nil || bytes.Compare(ret.opID[:], attention.opID[:]) < 0 {
 				attention = ret
 			}
 		}
 	}
 	if resumable != nil && sessionRec != nil {
 		a.deps.log("host.receive_download_deduplicated", map[string]any{
-			"reason": "promoted_retained", "existing_operation_id": resumable.viewID(), "requested_operation_id": requestOpID,
+			"reason": "promoted_retained", "existing_operation_id": resumable.id, "requested_operation_id": requestOpID,
 		})
 		return true, a.promoteRetainedTransferLocked(resumable, connectivity, true, "")
 	}
 	if attention != nil {
 		a.deps.log("host.receive_download_deduplicated", map[string]any{
-			"reason": "retained_needs_attention", "existing_operation_id": attention.viewID(),
+			"reason": "retained_needs_attention", "existing_operation_id": attention.id,
 			"requested_operation_id": requestOpID, "attention": string(attention.attention),
 		})
 		return true, receiveNeedsAttentionError()
@@ -459,18 +466,12 @@ func (a *Application) findMatchingReceiveLocked(
 }
 
 // A promoted row owns its inventory even when the default directory changes.
-// Never fall through to a shadow history row while its owner is busy.
 func (a *Application) receiveConflictsLocked(id string) (filereview.Inventory, receivecontract.OperationID) {
 	if tr := a.receives[id]; tr != nil {
 		if tr.canReadRecovery() && !tr.hasFinalizedDelivery() {
 			return tr.conflicts, tr.receiveOpID
 		}
-	} else if ret := a.findRetainedByViewIDLocked(id); ret != nil && !ret.running && !a.isRetainedDiscardingLocked(ret.opID) && ret.delivery == nil {
-		for _, owner := range a.receives {
-			if owner.receiveOpID == ret.opID {
-				return filereview.Inventory{}, receivecontract.OperationID{}
-			}
-		}
+	} else if ret := a.retainedOps[id]; ret != nil && !ret.running && !a.isRetainedDiscardingLocked(ret) && ret.delivery == nil {
 		return ret.conflicts, ret.opID
 	}
 	return filereview.Inventory{}, receivecontract.OperationID{}

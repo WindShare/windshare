@@ -6,7 +6,6 @@ import (
 	"slices"
 
 	"github.com/windshare/windshare/core/transfer"
-	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/host/desktop/internal/filereview"
@@ -34,17 +33,10 @@ func (a *Application) projectReceivesLocked() []ReceiveView {
 		}
 	}
 	views := make([]ReceiveView, 0, len(a.receives)+len(a.retainedOps))
-	ownedOps := make(map[receivecontract.OperationID]struct{}, len(a.receives))
 	for _, tr := range a.receives {
-		if !tr.receiveOpID.IsZero() {
-			ownedOps[tr.receiveOpID] = struct{}{}
-		}
 		views = append(views, projectReceiveView(tr))
 	}
 	for _, ret := range a.retainedOps {
-		if _, owned := ownedOps[ret.opID]; owned {
-			continue
-		}
 		views = append(views, a.projectRetainedViewLocked(ret))
 	}
 	slices.SortFunc(views, func(left, right ReceiveView) int {
@@ -339,6 +331,7 @@ func (r *retainedReceiveRecord) displayKind() string {
 
 func retainedRecordFromOperation(root string, op recovery.Operation) *retainedReceiveRecord {
 	rec := &retainedReceiveRecord{
+		id:              retainedViewID(root, op.ID),
 		root:            root,
 		opID:            op.ID,
 		state:           op.State,
@@ -371,7 +364,7 @@ func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransfer
 		selectionRules = copied
 	}
 	tr := &receiveTransferRecord{
-		id:              ret.viewID(),
+		id:              ret.id,
 		shareInstance:   ret.shareInstance,
 		selection:       selectionCopy,
 		selectionRules:  selectionRules,
@@ -397,14 +390,14 @@ func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransfer
 func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) ReceiveView {
 	if ret.delivery != nil {
 		tr := newReceiveTransferFromRetained(ret)
-		if a.isRetainedDiscardingLocked(ret.opID) {
+		if a.isRetainedDiscardingLocked(ret) {
 			tr.discardKind = receiveDiscardManual
 		}
 		return projectReceiveView(tr)
 	}
 	knownTotal := ret.knownTotalBytes
 	view := ReceiveView{
-		OperationID:          ret.viewID(),
+		OperationID:          ret.id,
 		DiscardPrompt:        ret.discardPrompt,
 		ReceiveOperationID:   encodeIdentity(ret.opID[:]),
 		Retained:             true,
@@ -434,7 +427,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 	}
 	view.projectFailures(ret.conflicts, receiveItemFailures{})
 
-	discarding := a.isRetainedDiscardingLocked(ret.opID)
+	discarding := a.isRetainedDiscardingLocked(ret)
 	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
 	singleFileSourceChanged := !shareStopped && a.isSingleFileSourceChangedInstanceLocked(ret.shareInstance)
 	view.Continuation = ReceiveContinuationReady

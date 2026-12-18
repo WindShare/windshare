@@ -904,7 +904,7 @@ func TestSyncOwnedReceiveInspectionClearsOnlyWhenDiskHealthyAndIdle(t *testing.T
 			// Wait until the post-settlement retained scan has completed (sentinel row appears).
 			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				for _, r := range s.Receives {
-					if r.OperationID == retainedViewID(sentinelID) {
+					if r.OperationID == retainedViewID(destRoot, sentinelID) {
 						return true
 					}
 				}

@@ -371,7 +371,7 @@ func (a *Application) receiveDismissLocked(request Request) error {
 	}
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
-		if a.findRetainedByViewIDLocked(request.OperationID) != nil {
+		if a.retainedOps[request.OperationID] != nil {
 			return errors.New("transfer with retained partial data must be discarded instead of dismissed")
 		}
 		a.logReceiveCommandIdempotent("receive_dismiss", request.OperationID, "already_absent", "")
