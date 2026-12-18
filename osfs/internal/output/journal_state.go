@@ -48,6 +48,7 @@ type journalRecord struct {
 	Lifecycle       string             `json:"life,omitempty"`
 	Attention       string             `json:"attn,omitempty"`
 	StateGen        uint64             `json:"sgen,omitempty"`
+	Delivery        *DeliverySummary   `json:"delivery,omitempty"`
 
 	// Name mapping record ("name")
 	LogicalPath       string `json:"lpath,omitempty"`
@@ -86,8 +87,18 @@ type taskHeader struct {
 	CleanupOnly bool
 }
 
+// Presence records successful output finalization, including empty trees.
+// Source omissions can still make the user's selection incomplete.
+type DeliverySummary struct {
+	Files                uint64 `json:"files"`
+	Bytes                uint64 `json:"bytes"`
+	SourceOmittedEntries uint64 `json:"omitted,omitempty"`
+	CountersExact        bool   `json:"exact"`
+}
+
 type taskMeta struct {
 	taskHeader
+	Delivery  *DeliverySummary
 	Lifecycle string
 	Attention AttentionReason
 	StateGen  uint64
@@ -320,6 +331,15 @@ func (s *journalState) applyMeta(rec journalRecord) error {
 		}
 		s.meta.Lifecycle = rec.Lifecycle
 	}
+	if rec.Delivery != nil {
+		if s.meta.Delivery != nil && *rec.Delivery != *s.meta.Delivery {
+			return fmt.Errorf("%w: conflicting delivery summary", errJournalCorrupt)
+		}
+		s.meta.Delivery = rec.Delivery
+	}
+	if s.meta.Delivery != nil && !s.meta.preservesResultRoot() {
+		return fmt.Errorf("%w: delivery outside tree retirement", errJournalCorrupt)
+	}
 	s.meta.Attention = AttentionReason(rec.Attention)
 	if rec.StateGen > 0 {
 		s.meta.StateGen = rec.StateGen
@@ -511,6 +531,7 @@ func metaToRecord(meta taskMeta, includeIntent bool) (journalRecord, error) {
 		Lifecycle: meta.Lifecycle,
 		Attention: string(meta.Attention),
 		StateGen:  meta.StateGen,
+		Delivery:  meta.Delivery,
 	}
 	if includeIntent {
 		encoded, err := json.Marshal(meta.Intent)

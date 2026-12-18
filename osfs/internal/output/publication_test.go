@@ -107,7 +107,7 @@ func publishSmallFiles(t testing.TB, root string, fileCount int) {
 	if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 	if err := auth.Close(); err != nil {
@@ -240,7 +240,7 @@ func TestCompatibleNameRepairReusesMappingAcrossRestartWithoutJSONDump(t *testin
 	if _, err := reTx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reSession.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := reSession.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -613,7 +613,7 @@ func TestSmallFileAcceptClockAndSameSessionPauseReadmission(t *testing.T) {
 	if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 	res, _ := intent.MaterializationPlan().DestinationReservation()

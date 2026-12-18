@@ -946,13 +946,13 @@ func TestReceiveClearCompletedAndPriorityOrdering(t *testing.T) {
 		state:       ReceiveTransferDownloading,
 	}
 	app.receives["paused-1"] = &receiveTransferRecord{
-		id:                    "paused-1",
-		displayName:           "photos",
-		displayKind:           "directory",
-		createdAt:             now.Add(-1 * time.Minute),
-		receiveOpID:           pausedOpID,
-		hasRetainedCheckpoint: true,
-		state:                 ReceiveTransferPaused,
+		id:          "paused-1",
+		displayName: "photos",
+		displayKind: "directory",
+		createdAt:   now.Add(-1 * time.Minute),
+		receiveOpID: pausedOpID,
+		retention:   engine.ReceiveRetentionCheckpoints,
+		state:       ReceiveTransferPaused,
 	}
 	app.retainedOps = []*retainedReceiveRecord{
 		{

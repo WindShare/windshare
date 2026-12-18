@@ -199,6 +199,9 @@ func TestUnclaimedSmallWriterLeavesDiscardRetryable(t *testing.T) {
 	if err != nil || inv.UnknownEntries() || len(inv.Summaries()) != 1 || inv.Summaries()[0].NeedsAttentionReason() != AttentionUnclaimed {
 		t.Fatalf("inventory=%+v, %v", inv, err)
 	}
+	if _, finalized := inv.Summaries()[0].FinalizedDelivery(); finalized {
+		t.Fatal("discarding an interrupted writer claimed a finished download")
+	}
 	if err := os.Remove(d.part); err != nil {
 		t.Fatal(err)
 	}

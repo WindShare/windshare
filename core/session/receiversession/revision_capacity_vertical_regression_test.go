@@ -621,9 +621,9 @@ func (*syntheticCapacityOutput) PauseTree(
 
 func (*syntheticCapacityOutput) FinalizeTree(
 	_ context.Context,
-	outcome transfer.DirectTreeOutcome,
+	final transfer.TreeFinalization,
 ) (transfer.DirectTreeSettlement, error) {
-	if outcome != transfer.DirectTreeOutcomeSuccess {
+	if final.Outcome != transfer.DirectTreeOutcomeSuccess {
 		return transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementPartial)
 	}
 	return transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementSuccess)

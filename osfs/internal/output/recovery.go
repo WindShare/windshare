@@ -84,6 +84,7 @@ type RecoverySummary struct {
 	physicalName      string
 	entryKind         RecoveryEntryKind
 	selection         *transfer.SelectionRules
+	delivery          *DeliverySummary
 	publishedFiles    uint64
 	publishedBytes    uint64
 	partialFiles      uint64
@@ -110,6 +111,16 @@ func (s RecoverySummary) SelectionRules() (transfer.SelectionRules, bool) {
 	}
 	return *s.selection, true
 }
+
+// FinalizedDelivery distinguishes an empty delivered tree from a discarded
+// download. Published counts alone cannot make that distinction.
+func (s RecoverySummary) FinalizedDelivery() (DeliverySummary, bool) {
+	if s.delivery == nil {
+		return DeliverySummary{}, false
+	}
+	return *s.delivery, true
+}
+
 func (s RecoverySummary) PublishedFiles() uint64                { return s.publishedFiles }
 func (s RecoverySummary) PublishedBytes() uint64                { return s.publishedBytes }
 func (s RecoverySummary) PartialFiles() uint64                  { return s.partialFiles }
@@ -312,6 +323,11 @@ func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID
 		if meta.CleanupOnly {
 			// Desktop deduplication must not attach a new request to a released selection.
 			summary.selection = nil
+			if delivery := meta.Delivery; delivery != nil {
+				summary.delivery = delivery
+				summary.publishedFiles = delivery.Files
+				summary.publishedBytes = delivery.Bytes
+			}
 		}
 		return summary, true
 	}
@@ -565,7 +581,7 @@ func (r Recovery) Discard(
 	}
 
 	scratch := planScratchCleanup(opDir, state, r.Diagnostics)
-	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, plan.mode, scratch, removeMarker)
+	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, retirementIntent{mode: plan.mode}, scratch, removeMarker)
 	summary = RecoverySummary{
 		valid:           true,
 		operationID:     opID,

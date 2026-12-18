@@ -3,15 +3,104 @@ package desktop
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
+
+func TestDeliverySurvivesRetainedCleanup(t *testing.T) {
+	root := t.TempDir()
+	id := receivecontract.OperationID{0xb2}
+	op := recovery.Operation{
+		ID: id, State: recovery.OperationCleanupPending, Attention: recovery.AttentionUnclaimed,
+		Retained: &recovery.RetainedMetadata{
+			DestinationName: "archive", PhysicalName: "archive (2)", EntryKind: recovery.OperationKindDirectory,
+			PublishedFiles: 2, PublishedBytes: 81, Delivery: &recovery.FinalizedDelivery{CountersExact: true},
+		},
+	}
+	app := newApplication("restart", dependencies{
+		close: func(context.Context) error { return nil }, log: func(string, any) {},
+	})
+	t.Cleanup(func() { _ = app.close() })
+	app.retainedRoot = root
+	inventory, err := recovery.NewSnapshot([]recovery.Operation{op}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.applyRetainedSnapshotLocked(root, inventory)
+	check := func(attention string) {
+		t.Helper()
+		rows := app.projectReceivesLocked()
+		if len(rows) != 1 {
+			t.Fatalf("rows = %+v", rows)
+		}
+		v := rows[0]
+		if v.State != ReceiveTransferCompleted || v.Attention != attention || v.OperationID != retainedViewID(id) ||
+			!v.Retained || v.Destination != filepath.Join(root, "archive (2)") || v.PublishedFiles != 2 ||
+			v.CompletedBytes != 81 || v.PublishedBytes != 81 || v.RestartReusableBytes != 0 ||
+			!v.DiscoveryComplete || !v.CountersExact || v.CanResume || v.CanRedownload ||
+			v.CanDiscard != (attention != "") || v.CanDismiss != (attention == "") {
+			t.Fatalf("after restart/cleanup = %+v", v)
+		}
+	}
+	check(string(recovery.AttentionUnclaimed))
+	original := app.retainedOps[0]
+	tr := newReceiveTransferFromRetained(original)
+	tr.discardKind = receiveDiscardManual
+	if tr.ownsOutputLifecycle() || projectReceiveView(tr).CanDiscard {
+		t.Fatal("cleanup in flight reserved the download or allowed a duplicate retry")
+	}
+	app.settleRetainedDiscardLocked(original, recovery.DiscardReport{
+		ID: id, Status: recovery.DiscardCleanupPending, Attention: recovery.AttentionCleanup,
+	}, errors.New("sharing violation"))
+	check(receiveAttentionCleanupPending)
+	if err := app.receiveClearCompletedLocked(); err != nil {
+		t.Fatal(err)
+	}
+	check(receiveAttentionCleanupPending)
+	// A scan racing the retry can see an empty directory before its callback.
+	app.applyRetainedSnapshotLocked(root, recovery.Snapshot{})
+	app.settleRetainedDiscardLocked(original, recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil)
+	check("")
+	if err := app.receiveClearCompletedLocked(); err != nil || len(app.projectReceivesLocked()) != 0 {
+		t.Fatalf("completed row did not become dismissible: %v", err)
+	}
+}
+
+func TestDeliveryReviewRequiresFinalizationAndPreservesOmissions(t *testing.T) {
+	id := receivecontract.OperationID{0xc4}
+	app := &Application{}
+	op := recovery.Operation{
+		ID: id, State: recovery.OperationCleanupPending, Attention: recovery.AttentionUnclaimed,
+		Retained: &recovery.RetainedMetadata{PublishedFiles: 1, PublishedBytes: 9},
+	}
+	root := t.TempDir()
+	if view := app.projectRetainedViewLocked(retainedRecordFromOperation(root, op)); view.State != ReceiveTransferFailed {
+		t.Fatalf("discard of an unfinished download claimed delivery: %+v", view)
+	}
+	op.Retained.Delivery = &recovery.FinalizedDelivery{SourceOmittedEntries: 2, CountersExact: true}
+	restarted := app.projectRetainedViewLocked(retainedRecordFromOperation(root, op))
+	tr := &receiveTransferRecord{receiveOpID: id, sourceOmittedEntries: 2, publishedFiles: 1, publishedBytes: 9, completedBytes: 9}
+	app.applyReceiveOutcomeLocked(tr, &engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomePartial,
+		Value: engine.ReceiveResult{Recovery: engine.ReceiveRecoveryOutcome{
+			Retention: engine.ReceiveRetentionCleanupReview, Reason: engine.ReceiveRecoverySourceOmitted,
+		}},
+	}, nil, nil)
+	for _, v := range []ReceiveView{projectReceiveView(tr), restarted} {
+		if v.State != ReceiveTransferPartial || v.SourceOmittedEntries != 2 || v.PublishedBytes != 9 ||
+			v.Attention != string(recovery.AttentionUnclaimed) || !v.CanDiscard || v.CanResume || v.CanRedownload {
+			t.Fatalf("partial delivery review = %+v", v)
+		}
+	}
+}
 
 func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 	for _, tc := range []struct {

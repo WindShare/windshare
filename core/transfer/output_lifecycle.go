@@ -491,6 +491,13 @@ func (function DirectTreeMaterializerFunc) OpenDirectTree(
 	return function(ctx, intent)
 }
 
+// A successful output tree covers all admitted files. Only the catalog walk
+// knows whether the sender omitted additional entries from that selection.
+type TreeFinalization struct {
+	Outcome              DirectTreeOutcome
+	SourceOmittedEntries uint64
+}
+
 // DirectTreeSession exists after the confirmed intent/root namespace is admitted.
 // Descendant directories are admitted independently as generations commit.
 // Finalization seals the authenticated claim, including the synthetic root; an
@@ -507,7 +514,7 @@ type DirectTreeSession interface {
 	// selection may have no admitted nodes when discovery failed; that result
 	// retains known operation ownership, including any destination reservation.
 	// Success additionally requires the intent's output root to be settled.
-	FinalizeTree(context.Context, DirectTreeOutcome) (DirectTreeSettlement, error)
+	FinalizeTree(context.Context, TreeFinalization) (DirectTreeSettlement, error)
 }
 
 // DiagnosticName belongs to the source vocabulary; recorders accept new values.

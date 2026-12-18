@@ -224,11 +224,11 @@ func (output *revisionTransferOutput) PauseTree(
 
 func (output *revisionTransferOutput) FinalizeTree(
 	_ context.Context,
-	outcome transfer.DirectTreeOutcome,
+	final transfer.TreeFinalization,
 ) (transfer.DirectTreeSettlement, error) {
 	output.jobCompletes++
 	kind := transfer.DirectTreeSettlementSuccess
-	if outcome == transfer.DirectTreeOutcomePartial {
+	if final.Outcome == transfer.DirectTreeOutcomePartial {
 		kind = transfer.DirectTreeSettlementPartial
 	}
 	return transfer.NewDirectTreeSettlement(kind)

@@ -37,9 +37,13 @@ func TestCleanupPendingLifecycleListedWithoutRegistryUnknownAndBlocksReopen(t *t
 		_ = rootDir.Close()
 		t.Fatal(err)
 	}
-	markOperationCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()), retireDiscardOutput)
+	if err := persistCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()), retirementIntent{mode: retireDiscardOutput}, AttentionCleanup); err != nil {
+		t.Fatal(err)
+	}
 	// Repeated marking must be idempotent without churning state generations.
-	markOperationCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()), retireDiscardOutput)
+	if err := persistCleanupPending(ctrlDir, hex.EncodeToString(opIDA.Bytes()), retirementIntent{mode: retireDiscardOutput}, AttentionCleanup); err != nil {
+		t.Fatal(err)
+	}
 	if err := errors.Join(ctrlDir.Close(), rootDir.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -450,7 +454,9 @@ func TestCreateOperationRecheckSurfacesAttentionErrorForCleanupPending(t *testin
 		_ = rootDir.Close()
 		t.Fatal(err)
 	}
-	markOperationCleanupPending(ctrlDir, hex.EncodeToString(intent.OperationID().Bytes()), retireDiscardOutput)
+	if err := persistCleanupPending(ctrlDir, hex.EncodeToString(intent.OperationID().Bytes()), retirementIntent{mode: retireDiscardOutput}, AttentionCleanup); err != nil {
+		t.Fatal(err)
+	}
 	if err := errors.Join(ctrlDir.Close(), rootDir.Close()); err != nil {
 		t.Fatal(err)
 	}
@@ -758,7 +764,7 @@ func TestRetireControlDirEarlyFailuresRecordCleanupPendingBeforeRelease(t *testi
 					if _, err := tx.Commit(ctx); err != nil {
 						t.Fatal(err)
 					}
-					if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+					if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 						t.Fatalf("FinalizeTree(Success) = %v", err)
 					}
 				}

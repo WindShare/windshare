@@ -1086,15 +1086,15 @@ func TestReceiveDownloadProtectsSourceChangedWithPendingAttentionOrRetainedCheck
 
 	app.mu.Lock()
 	app.receives["dl-attn"] = &receiveTransferRecord{
-		id:                    "dl-attn",
-		shareInstance:         shareInstance,
-		capability:            capLink,
-		selectionRules:        rules,
-		destinationRoot:       destRoot,
-		state:                 ReceiveTransferFailed,
-		continuation:          ReceiveContinuationSourceChanged,
-		hasRetainedCheckpoint: true,
-		attention:             receiveAttentionCleanupPending,
+		id:              "dl-attn",
+		shareInstance:   shareInstance,
+		capability:      capLink,
+		selectionRules:  rules,
+		destinationRoot: destRoot,
+		state:           ReceiveTransferFailed,
+		continuation:    ReceiveContinuationSourceChanged,
+		retention:       engine.ReceiveRetentionCheckpoints,
+		attention:       receiveAttentionCleanupPending,
 	}
 	deduped, dedupErr := app.deduplicateReceiveDownloadLocked(
 		"dl-next", "", nil, shareInstance, capLink, engine.ConnectivityAuto, destRoot, rules,

@@ -234,7 +234,9 @@ func TestDiscardOperationKeepsRetirePendingEmptyResultRoot(t *testing.T) {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
-	markOperationCleanupPending(ctrlDir, op.opDirName, retireDiscardOutput)
+	if err := persistCleanupPending(ctrlDir, op.opDirName, retirementIntent{mode: retireDiscardOutput}, AttentionCleanup); err != nil {
+		t.Fatal(err)
+	}
 	_ = ctrlDir.Close()
 	if err := auth.Close(); err != nil {
 		t.Fatal(err)
@@ -689,7 +691,7 @@ func TestFinishedEmptyDirectoryRetirePersistsIntentBeforeScratchRemoval(t *testi
 	hooks.release = func() error {
 		err := baseRelease()
 		// Make state.log read-only immediately after the active journal closes so
-		// post-failure markOperationCleanupPending cannot append retire_pending.
+		// post-failure persistCleanupPending cannot append retire_pending.
 		_ = os.Chmod(journalPath, 0o400)
 		return err
 	}

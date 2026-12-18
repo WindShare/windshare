@@ -29,6 +29,7 @@ type retainedReceiveRecord struct {
 	physicalName      string
 	entryKind         recovery.OperationKind
 	selection         *transfer.SelectionRules
+	delivery          *recovery.FinalizedDelivery
 	publishedFiles    uint64
 	publishedBytes    uint64
 	partialFiles      uint64
@@ -154,21 +155,19 @@ func retainedRecordFromOperation(root string, op recovery.Operation) *retainedRe
 		running:      op.Running,
 		blockedItems: slices.Clone(op.BlockedItems),
 	}
-	if op.Retained != nil {
-		rec.shareInstance = op.Retained.ShareInstance
-		rec.destinationName = op.Retained.DestinationName
-		rec.physicalName = op.Retained.PhysicalName
-		rec.entryKind = op.Retained.EntryKind
-		if op.Retained.Selection != nil {
-			copied := *op.Retained.Selection
-			rec.selection = &copied
-		}
-		rec.publishedFiles = op.Retained.PublishedFiles
-		rec.publishedBytes = op.Retained.PublishedBytes
-		rec.partialFiles = op.Retained.PartialFiles
-		rec.stagedBytes = op.Retained.StagedBytes
-		rec.unverifiedBytes = op.Retained.UnverifiedBytes
-		rec.partialTotalBytes = op.Retained.PartialTotalBytes
+	if meta := op.Retained.Clone(); meta != nil {
+		rec.shareInstance = meta.ShareInstance
+		rec.destinationName = meta.DestinationName
+		rec.physicalName = meta.PhysicalName
+		rec.entryKind = meta.EntryKind
+		rec.selection = meta.Selection
+		rec.delivery = meta.Delivery
+		rec.publishedFiles = meta.PublishedFiles
+		rec.publishedBytes = meta.PublishedBytes
+		rec.partialFiles = meta.PartialFiles
+		rec.stagedBytes = meta.StagedBytes
+		rec.unverifiedBytes = meta.UnverifiedBytes
+		rec.partialTotalBytes = meta.PartialTotalBytes
 	}
 	return rec
 }
@@ -301,33 +300,6 @@ func (a *Application) retireStoppedRetainedOpsLocked() {
 	}
 }
 
-func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransferRecord {
-	var selectionCopy *transfer.SelectionRules
-	var selectionRules transfer.SelectionRules
-	if ret.selection != nil {
-		copied := *ret.selection
-		selectionCopy = &copied
-		selectionRules = copied
-	}
-	knownTotal := ret.knownTotalBytes()
-	tr := &receiveTransferRecord{
-		id:                    ret.viewID(),
-		shareInstance:         ret.shareInstance,
-		selection:             selectionCopy,
-		selectionRules:        selectionRules,
-		displayName:           ret.destinationName,
-		displayKind:           ret.displayKind(),
-		destinationRoot:       ret.root,
-		destination:           ret.destinationPath(),
-		receiveOpID:           ret.opID,
-		hasRetainedCheckpoint: true,
-		discoveredBytes:       knownTotal,
-		discoveryComplete:     ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
-	}
-	tr.applyRetainedProgress(ret)
-	return tr
-}
-
 func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecord) *receiveTransferRecord {
 	viewID := ret.viewID()
 	if len(a.receives) >= maximumOperations {
@@ -353,7 +325,7 @@ func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecor
 // keeping the in-memory transfer row visible and one-click dismissible.
 func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferRecord) {
 	if a.deps.discardReceive == nil || tr.running() || tr.discarding() ||
-		!tr.hasRetainedCheckpoint || tr.receiveOpID.IsZero() {
+		!tr.retention.HasRetainedOutput() || tr.receiveOpID.IsZero() {
 		return
 	}
 	if tr.needsInspection || tr.attention != "" || tr.hasOutputCleanupError() {
@@ -490,17 +462,17 @@ func (a *Application) discardRetainedLocked(ret *retainedReceiveRecord) error {
 		report, err := a.deps.discardReceive(a.lifetime, root, opID)
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		a.settleRetainedDiscardLocked(root, opID, report, err)
+		a.settleRetainedDiscardLocked(ret, report, err)
 	})
 	return nil
 }
 
 func (a *Application) settleRetainedDiscardLocked(
-	root string,
-	opID receivecontract.OperationID,
+	original *retainedReceiveRecord,
 	report recovery.DiscardReport,
 	discardErr error,
 ) {
+	root, opID := original.root, original.opID
 	delete(a.retainedDiscards, opID)
 	if a.closing {
 		return
@@ -537,6 +509,14 @@ func (a *Application) settleRetainedDiscardLocked(
 		}
 		if live != nil {
 			a.removeRetainedByOpIDLocked(opID)
+		}
+		// A concurrent inventory can already be empty. Keep the original
+		// receipt as dismissible, session-local history only after retirement.
+		if sameRoot && original.delivery != nil && original.delivery.SourceOmittedEntries == 0 &&
+			len(a.receives) < maximumOperations && a.receives[original.viewID()] == nil {
+			tr := newReceiveTransferFromRetained(original)
+			tr.markDelivered(nil)
+			a.receives[tr.id] = tr
 		}
 	}
 	if !sameRoot || (live == nil && outcome != receiveDiscardRetired) {
@@ -581,7 +561,7 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 	if tr.running() || tr.discarding() {
 		return errors.New("receive transfer is busy")
 	}
-	if !tr.hasRetainedCheckpoint || tr.receiveOpID.IsZero() {
+	if !tr.retention.HasRetainedOutput() || tr.receiveOpID.IsZero() {
 		return errors.New("receive transfer has no retained partial data to discard")
 	}
 	if a.deps.discardReceive == nil {
@@ -610,7 +590,7 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 			}
 			a.removeRetainedByOpIDLocked(opID)
 			if tr.state == ReceiveTransferCompleted {
-				tr.markCompleted(nil)
+				tr.markDelivered(nil)
 			} else {
 				delete(a.receives, tr.id)
 			}
@@ -636,13 +616,23 @@ func (a *Application) markReceiveAttentionLocked(
 	attention string,
 	blockedItems []recovery.BlockedItem,
 ) {
-	tr.hasRetainedCheckpoint = true
+	tr.attention = attention
+	if tr.hasFinalizedDelivery() {
+		return
+	}
+	if !tr.receiveOpID.IsZero() {
+		switch attention {
+		case receiveAttentionCleanupPending:
+			tr.retention = engine.ReceiveRetentionCleanupPending
+		case string(recovery.AttentionUnclaimed):
+			tr.retention = engine.ReceiveRetentionCleanupReview
+		default:
+			tr.retention = engine.ReceiveRetentionCheckpoints
+		}
+	}
 	tr.needsInspection = true
 	tr.retryableAfterInspection = false
-	tr.attention = attention
-	if tr.state != ReceiveTransferCompleted {
-		tr.state = ReceiveTransferFailed
-	}
+	tr.state = ReceiveTransferFailed
 	tr.canRetry = false
 	tr.restartReusableBytes = 0
 	if isLinkExhaustionPrimaryFailure(tr.continuation, tr.err) {
@@ -671,7 +661,7 @@ func (a *Application) syncOwnedReceiveRecoveryLocked() {
 		}
 	}
 	for _, tr := range a.receives {
-		if tr.running() || tr.discarding() || tr.state == ReceiveTransferCompleted || tr.receiveOpID.IsZero() {
+		if tr.running() || tr.discarding() || tr.hasFinalizedDelivery() || tr.receiveOpID.IsZero() {
 			continue
 		}
 		ret, ok := retainedByOp[tr.receiveOpID]
@@ -687,7 +677,7 @@ func (a *Application) syncOwnedReceiveRecoveryLocked() {
 		}
 		// A retry in another process may have restored or invalidated a
 		// checkpoint. Replace the affected counters together, never mid-transfer.
-		if tr.hasRetainedCheckpoint && (tr.unverifiedBytes > 0 || ret.unverifiedBytes > 0) {
+		if tr.retention.HasRetainedOutput() && (tr.unverifiedBytes > 0 || ret.unverifiedBytes > 0) {
 			tr.applyRetainedProgress(ret)
 		}
 		// Pure in-memory inspection (e.g. Authority.Close failed while releasing

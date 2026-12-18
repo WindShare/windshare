@@ -23,6 +23,13 @@ const (
 	retireDiscardOutput
 )
 
+// Retiring private scratch can also mean a selection was abandoned with
+// missing targets. Only successful tree finalization proves delivery.
+type retirementIntent struct {
+	mode  retirementMode
+	final transfer.TreeFinalization
+}
+
 func (mode retirementMode) pendingLifecycle() string {
 	if mode == retireDiscardOutput {
 		return journalLifecycleDiscardPending
@@ -156,23 +163,23 @@ func (op *Operation) buildRetirementHooks(plan discardPrunePlan, removeMarker fu
 	}
 	return operationRetirementHooks{
 		scratch:              scratch,
-		mode:                 plan.mode,
+		intent:               retirementIntent{mode: plan.mode},
 		persistBeforeRelease: plan.needsDurableRetireIntent(),
-		markCleanupPending:   func() { op.markCleanupPendingBestEffort(plan.mode) },
+		markCleanupPending:   op.markCleanupPendingBestEffort,
 		removeMarker:         removeMarker,
 		release:              op.closeScratchResources,
 		releaseResult:        op.closeResultResource,
 	}
 }
 
-func (op *Operation) markCleanupPendingBestEffort(mode retirementMode) {
+func (op *Operation) markCleanupPendingBestEffort(intent retirementIntent) {
 	if op == nil || op.closed || op.journal == nil {
 		return
 	}
 	if op.journal.meta().cleanupPending() {
 		return
 	}
-	if err := op.journal.recordLifecycle(mode.pendingLifecycle(), AttentionCleanup); err != nil && op.authority != nil {
+	if err := op.journal.recordCleanup(intent, AttentionCleanup); err != nil && op.authority != nil {
 		nativeClass, _ := ClassifyNativeError(err)
 		emitTrace(op.authority.diagnostics, traceEvent{
 			component:    "session",
@@ -193,9 +200,7 @@ func (op *Operation) markCleanupPendingBestEffort(mode retirementMode) {
 // durably mark cleanup_pending before task.lock is released.
 type operationRetirementHooks struct {
 	scratch scratchCleanup
-	// mode distinguishes finished-operation scratch retirement from unfinished
-	// discard so failed retirement records the right pending lifecycle.
-	mode retirementMode
+	intent  retirementIntent
 	// persistBeforeRelease records retire_pending on the still-open journal
 	// before releasing scratch handles for finished 0-file directory tasks so a
 	// deletion failure (such as a locked state.log) never leaves an active
@@ -205,7 +210,7 @@ type operationRetirementHooks struct {
 	// when retirement aborts before ctrlDir is usable (or when persistBeforeRelease
 	// requires durable intent upfront), keeping normal file transfers at zero
 	// extra journal writes or fsyncs.
-	markCleanupPending func()
+	markCleanupPending func(retirementIntent)
 	// removeMarker runs after staging files are gone and right before state.log
 	// is unlinked while the result directory handle (if any) is still open.
 	removeMarker func() error
@@ -243,7 +248,7 @@ func (h operationRetirementHooks) releaseAll() error {
 
 func (h operationRetirementHooks) abortBeforeRemove() error {
 	if h.markCleanupPending != nil {
-		h.markCleanupPending()
+		h.markCleanupPending(h.intent)
 	}
 	return h.releaseAll()
 }
@@ -289,13 +294,13 @@ func retireControlDirWith(
 		return false, errors.Join(err, hooks.abortBeforeRemove(), dirLock.Close())
 	}
 	if hooks.persistBeforeRelease && hooks.markCleanupPending != nil {
-		hooks.markCleanupPending()
+		hooks.markCleanupPending(hooks.intent)
 	}
 	if releaseErr := hooks.releaseScratch(); releaseErr != nil {
-		markOperationCleanupPending(ctrlDir, opDirName, hooks.mode)
+		_ = persistCleanupPending(ctrlDir, opDirName, hooks.intent, AttentionCleanup)
 		return false, errors.Join(releaseErr, hooks.releaseResultHandle(), ctrlDir.Close(), dirLock.Close())
 	}
-	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, hooks.mode, hooks.scratch, hooks.removeMarker)
+	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName, hooks.intent, hooks.scratch, hooks.removeMarker)
 	resultCloseErr := hooks.releaseResultHandle()
 	if removeErr != nil {
 		return false, errors.Join(removeErr, resultCloseErr, closeErr)
@@ -310,7 +315,7 @@ func removeOperationLocked(
 	root, ctrlDir *containerfs.Dir,
 	dirLock *containerfs.DirLock,
 	opDirName string,
-	mode retirementMode,
+	intent retirementIntent,
 	scratch scratchCleanup,
 	beforeJournal func() error,
 ) (removeErr, closeErr error) {
@@ -321,7 +326,7 @@ func removeOperationLocked(
 		// list/reopen calls see that retirement already started.
 		if !errors.Is(removeErr, ErrOperationChanged) {
 			reason := cleanupAttention(removeErr)
-			persistErr := persistCleanupPending(ctrlDir, opDirName, mode, reason)
+			persistErr := persistCleanupPending(ctrlDir, opDirName, intent, reason)
 			removeErr = errors.Join(removeErr, persistErr)
 		}
 		return removeErr, errors.Join(ctrlDir.Close(), dirLock.Close())
@@ -351,11 +356,7 @@ func removeOperationLocked(
 	return nil, errors.Join(ctrlDir.Close(), dirLock.Close())
 }
 
-func markOperationCleanupPending(ctrlDir *containerfs.Dir, opDirName string, mode retirementMode) {
-	_ = persistCleanupPending(ctrlDir, opDirName, mode, AttentionCleanup)
-}
-
-func persistCleanupPending(ctrlDir *containerfs.Dir, opDirName string, mode retirementMode, reason AttentionReason) (result error) {
+func persistCleanupPending(ctrlDir *containerfs.Dir, opDirName string, intent retirementIntent, reason AttentionReason) (result error) {
 	opID, ok := isValidOpDirName(opDirName)
 	if !ok {
 		return ErrOperationChanged
@@ -376,11 +377,11 @@ func persistCleanupPending(ctrlDir *containerfs.Dir, opDirName string, mode reti
 	defer func() { result = errors.Join(result, journal.close()) }()
 	meta := journal.meta()
 	if !meta.cleanupPending() || meta.Attention != reason {
-		if err := journal.recordLifecycle(mode.pendingLifecycle(), reason); err != nil {
+		if err := journal.recordCleanup(intent, reason); err != nil {
 			return err
 		}
 	}
-	if mode == retireScratchOnly && reason == AttentionUnclaimed && !meta.CleanupOnly {
+	if intent.mode == retireScratchOnly && reason == AttentionUnclaimed && !meta.CleanupOnly {
 		return journal.releaseSelectionForReview()
 	}
 	return nil

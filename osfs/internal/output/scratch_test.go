@@ -108,7 +108,7 @@ func TestScratchRetirementPreservesUnknownObjects(t *testing.T) {
 				if _, err := s.FinalizeDirectory(ctx, dir); err != nil {
 					t.Fatal(err)
 				}
-				if r, err := s.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil || r.Kind() != transfer.DirectTreeSettlementSuccess {
+				if r, err := s.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil || r.Kind() != transfer.DirectTreeSettlementSuccess {
 					t.Fatal(r.Kind(), err)
 				}
 			} else {
@@ -135,7 +135,7 @@ func TestScratchRetirementPreservesUnknownObjects(t *testing.T) {
 					t.Fatalf("unverified stage retirement = %v", op.Retirement())
 				}
 				requireScratchContents(t, note, "foreign")
-				checkCleanupReview(t, root, intent)
+				checkCleanupReview(t, root, intent, 2, 1+uint64(len("small-payload")))
 				saved := filepath.Join(root, "saved")
 				if err := os.Rename(note, saved); err != nil {
 					t.Fatal(err)
@@ -154,7 +154,7 @@ func TestScratchRetirementPreservesUnknownObjects(t *testing.T) {
 	}
 }
 
-func checkCleanupReview(t *testing.T, root string, intent transfer.ReceiveIntent) {
+func checkCleanupReview(t *testing.T, root string, intent transfer.ReceiveIntent, files, size uint64) {
 	t.Helper()
 	ctx := t.Context()
 	for range 2 {
@@ -163,7 +163,9 @@ func checkCleanupReview(t *testing.T, root string, intent transfer.ReceiveIntent
 			t.Fatalf("review inventory = %+v, %v", inv, err)
 		}
 		s := inv.Summaries()[0]
-		if s.OperationID() != intent.OperationID() || s.State() != RecoveryOperationCleanupPending ||
+		delivery, finalized := s.FinalizedDelivery()
+		if !finalized || !delivery.CountersExact || delivery.SourceOmittedEntries != 0 || s.PublishedFiles() != files || s.PublishedBytes() != size ||
+			len(s.Items()) != 0 || s.OperationID() != intent.OperationID() || s.State() != RecoveryOperationCleanupPending ||
 			s.NeedsAttentionReason() != AttentionUnclaimed || s.StagedBytes() != 0 || s.selection != nil {
 			t.Fatalf("unexpected cleanup record: %+v", s)
 		}
@@ -176,6 +178,28 @@ func checkCleanupReview(t *testing.T, root string, intent transfer.ReceiveIntent
 		if !errors.Is(err, errUnclaimedStage) || r.State() != RecoveryOperationCleanupPending || r.NeedsAttentionReason() != AttentionUnclaimed {
 			t.Fatalf("retry lost unverified stage: %+v, %v", r, err)
 		}
+	}
+}
+
+func TestRetiringMissingSelectionDoesNotProveDelivery(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d := interruptSmallWriter(t)
+	if _, err := d.session.PauseTree(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// A missing selection also retires private scratch while preserving
+	// public output, without a successful tree finalization.
+	if err := d.session.op.Retire(ctx); !errors.Is(err, errUnclaimedStage) {
+		t.Fatalf("retire = %v", err)
+	}
+	inv, err := ListOperations(ctx, d.root)
+	if err != nil || len(inv.Summaries()) != 1 {
+		t.Fatalf("review = %+v, %v", inv, err)
+	}
+	s := inv.Summaries()[0]
+	if _, done := s.FinalizedDelivery(); done || s.NeedsAttentionReason() != AttentionUnclaimed || s.selection != nil {
+		t.Fatalf("released selection reported as delivered: %+v", s)
 	}
 }
 

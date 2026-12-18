@@ -64,7 +64,7 @@ type Session struct {
 	mu              sync.Mutex
 	closed          bool
 	closeKind       uint8
-	closeOutcome    transfer.DirectTreeOutcome
+	finalization    transfer.TreeFinalization
 	closeSettlement transfer.DirectTreeSettlement
 	closeErr        error
 	closeDone       chan struct{}
@@ -563,23 +563,26 @@ func (s *Session) retireCompletedOperation() (bool, error) {
 	}
 	s.authority.mu.Unlock()
 
+	hooks := op.retirementHooks()
+	hooks.intent.final = s.finalization
 	if root != nil {
-		return retireControlDir(root, opDirName, op.retirementHooks())
+		return retireControlDir(root, opDirName, hooks)
 	}
-	return false, errors.Join(transfer.ErrInvalidOutputBinding, op.retirementHooks().abortBeforeRemove())
+	return false, errors.Join(transfer.ErrInvalidOutputBinding, hooks.abortBeforeRemove())
 }
 
 func (s *Session) FinalizeTree(
 	ctx context.Context,
-	outcome transfer.DirectTreeOutcome,
+	final transfer.TreeFinalization,
 ) (transfer.DirectTreeSettlement, error) {
+	outcome := final.Outcome
 	if ctx == nil {
 		return transfer.DirectTreeSettlement{}, transfer.ErrInvalidOutputBinding
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.waitForCloseLocked()
-		if s.closeKind == sessionCloseFinalized && s.closeOutcome == outcome {
+		if s.closeKind == sessionCloseFinalized && s.finalization == final {
 			settled, closeErr := s.closeSettlement, s.closeErr
 			s.mu.Unlock()
 			if closeErr != nil {
@@ -632,7 +635,7 @@ func (s *Session) FinalizeTree(
 	s.closeDirHandlesLocked()
 	s.closed = true
 	s.closeKind = sessionCloseFinalized
-	s.closeOutcome = outcome
+	s.finalization = final
 	s.closeDone = done
 	s.mu.Unlock()
 

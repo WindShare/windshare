@@ -300,7 +300,32 @@ func (j *taskJournal) lookupPublishing(path string) (publishingEntry, bool) {
 func (j *taskJournal) recordLifecycle(lifecycle string, attention AttentionReason) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	next := j.state.meta
+	return j.recordLifecycleLocked(j.state.meta, lifecycle, attention)
+}
+
+func (j *taskJournal) recordCleanup(intent retirementIntent, attention AttentionReason) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	meta := j.state.meta
+	// Aggregate only when retirement fails. Normal downloads never walk
+	// receipts again or append a completion record.
+	if intent.final.Outcome == transfer.DirectTreeOutcomeSuccess && meta.Delivery == nil {
+		delivery := &DeliverySummary{
+			Files: uint64(len(j.state.delivered)), CountersExact: true,
+			SourceOmittedEntries: intent.final.SourceOmittedEntries,
+		}
+		for _, file := range j.state.delivered {
+			if file.ExactSize > ^uint64(0)-delivery.Bytes {
+				delivery.CountersExact = false
+			}
+			delivery.Bytes = saturatingAddUint64(delivery.Bytes, file.ExactSize)
+		}
+		meta.Delivery = delivery
+	}
+	return j.recordLifecycleLocked(meta, intent.mode.pendingLifecycle(), attention)
+}
+
+func (j *taskJournal) recordLifecycleLocked(next taskMeta, lifecycle string, attention AttentionReason) error {
 	next.Lifecycle = lifecycle
 	next.Attention = attention
 	next.StateGen++

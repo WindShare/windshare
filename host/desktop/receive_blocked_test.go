@@ -36,7 +36,7 @@ func TestResumeAfterBusyPreparationKeepsSelectedOperation(t *testing.T) {
 	const saved = 16 << 10
 	tr := &receiveTransferRecord{
 		id: "redownload", receiveOpID: id, destinationRoot: root, destination: destination,
-		hasRetainedCheckpoint: true, completedBytes: saved, restartReusableBytes: saved,
+		retention: engine.ReceiveRetentionCheckpoints, completedBytes: saved, restartReusableBytes: saved,
 		state: ReceiveTransferPreparing, activeAdmission: engine.ReceiveResumeExisting, task: task,
 	}
 	busy, err := fault.NewOutput(fault.ScopeOutputPause, fault.OutputFileAlreadyActive)

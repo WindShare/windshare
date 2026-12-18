@@ -313,13 +313,13 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				"requested_operation_id": requestOpID, "attention": existing.attention,
 			})
 			return true, receiveNeedsAttentionError()
-		case existing.canRetry && !existing.continuation.cannotContinueOnLink() && existing.hasRetainedCheckpoint:
+		case existing.canRetry && !existing.continuation.cannotContinueOnLink() && existing.retention.HasRetainedOutput():
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "resumed_existing", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
 			return true, nil
-		case !existing.hasRetainedCheckpoint:
+		case !existing.retention.HasRetainedOutput():
 			// An idle attempt without an owned on-disk operation must defer to
 			// any authoritative retained operation discovered in the same root
 			// (blocking cleanup/running records reject synchronously; resumable
@@ -419,19 +419,16 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 
 // ownsOutputLifecycle reports whether a transfer record still owns an active,
 // retryable, or disk-backed operation that download deduplication must protect.
-// Settled history with no retained checkpoint or cleanup attention (Completed,
-// or auto-retired multi-file SourceChanged) owns no live output state, so
-// dismissing it remains a pure UI history action and never alters fresh-download
-// eligibility (whole-share single-file drift is enforced separately via
-// sourceChangedSingleFiles so Dismiss never resurrects doomed downloads either).
+// A finalized selection stays released throughout scratch cleanup. Single-file
+// drift is enforced independently of dismissible transfer history.
 func (tr *receiveTransferRecord) ownsOutputLifecycle() bool {
+	if tr.hasFinalizedDelivery() {
+		return false
+	}
 	if tr.running() || tr.discarding() {
 		return true
 	}
-	if tr.state == ReceiveTransferCompleted {
-		return false
-	}
-	if tr.hasRetainedCheckpoint || tr.attention != "" {
+	if tr.retention.HasRetainedOutput() || tr.attention != "" {
 		return true
 	}
 	return tr.continuation != ReceiveContinuationSourceChanged
@@ -471,7 +468,7 @@ func (a *Application) restartReceiveTransferLocked(
 		tr.sessionID = sessionID
 	}
 	admission := engine.ReceiveCreateOrResume
-	if tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() {
+	if tr.retention.HasRetainedOutput() && !tr.receiveOpID.IsZero() {
 		admission = engine.ReceiveResumeExisting
 	}
 	candidate := a.findAttachableSessionLocked(tr.sessionID, tr.shareInstance, tr.connectivity)

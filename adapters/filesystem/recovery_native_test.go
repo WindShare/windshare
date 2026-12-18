@@ -480,12 +480,12 @@ func TestFilesystemResumeInventoryReportsUnsafeTaskLockAsLeaseAttentionAndPreser
 	}
 }
 
-func openRunningConflictedNativeOperation(
+func openNativeResultTree(
 	t *testing.T,
 	ctx context.Context,
 	root string,
 	seed byte,
-) (output.Authority, transfer.DirectTreeSession, transfer.ReceiveIntent, string) {
+) (output.Authority, transfer.DirectTreeSession, transfer.ReceiveIntent, transfer.DirectoryMaterializationRequest, transfer.DirectoryAdmission) {
 	t.Helper()
 	authority, err := FilesystemOutput{RootPath: root, CreateRoot: true}.NewOutputAuthority(output.Config{})
 	if err != nil {
@@ -552,12 +552,68 @@ func openRunningConflictedNativeOperation(
 		t.Fatal(err)
 	}
 
+	return authority, session, operation.Intent, rootReq, rootAdm
+}
+
+func TestRecoveryDistinguishesDeliveredEmptyTreeFromSourceOmissions(t *testing.T) {
+	for _, omitted := range []uint64{0, 2} {
+		ctx, root := t.Context(), newResumeCertifiedOutputTestRoot(t)
+		authority, session, intent, _, admission := openNativeResultTree(t, ctx, root, 17)
+		t.Cleanup(func() { _ = authority.Close() })
+		opDir := filepath.Join(root, nativeResumeControlDirectoryName, hex.EncodeToString(intent.OperationID().Bytes()))
+		// An interrupted writer can leave an attempt without a receipt.
+		stage := filepath.Join(opDir, "attempt-0123456789abcdef0123456789abcdef.part")
+		if err := os.WriteFile(stage, []byte("unverified"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.FinalizeDirectory(ctx, admission); err != nil {
+			t.Fatal(err)
+		}
+		final := transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess, SourceOmittedEntries: omitted}
+		if _, err := session.FinalizeTree(ctx, final); err != nil {
+			t.Fatal(err)
+		}
+		if err := authority.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reader := Recovery(RecoveryConfig{RootPath: root})
+		snapshot, err := reader.List(ctx)
+		if err != nil || len(snapshot.Operations) != 1 {
+			t.Fatalf("empty tree recovery = %+v, %v", snapshot, err)
+		}
+		op := snapshot.Operations[0]
+		m := op.Retained
+		if op.State != recovery.OperationCleanupPending || op.Attention != recovery.AttentionUnclaimed ||
+			m == nil || m.Delivery == nil || m.Delivery.SourceOmittedEntries != omitted || !m.Delivery.CountersExact ||
+			m.Selection != nil || m.PublishedFiles != 0 || m.PhysicalName == "" {
+			t.Fatalf("omitted=%d, recovery = %+v", omitted, m)
+		}
+		if err := os.Rename(stage, filepath.Join(root, "saved")); err != nil {
+			t.Fatal(err)
+		}
+		if report, err := reader.Discard(ctx, op.ID); err != nil || report.Status != recovery.Discarded {
+			t.Fatalf("cleanup = %+v, %v", report, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, m.PhysicalName)); err != nil {
+			t.Fatalf("lost delivered empty directory: %v", err)
+		}
+	}
+}
+
+func openRunningConflictedNativeOperation(
+	t *testing.T,
+	ctx context.Context,
+	root string,
+	seed byte,
+) (output.Authority, transfer.DirectTreeSession, transfer.ReceiveIntent, string) {
+	t.Helper()
+	authority, session, intent, rootReq, rootAdm := openNativeResultTree(t, ctx, root, seed)
 	var fileID catalog.FileID
 	fileID[0] = seed + 3
 	var rev1, rev2 content.FileRevision
 	rev1[0] = seed + 4
 	rev2[0] = seed + 5
-	initialFile := buildNativeMaterializationFile(t, operation.Intent, session.SessionID(), rootReq, rootAdm, fileID, rev1, "drift.bin", 8)
+	initialFile := buildNativeMaterializationFile(t, intent, session.SessionID(), rootReq, rootAdm, fileID, rev1, "drift.bin", 8)
 	start, err := session.BeginFile(ctx, initialFile)
 	if err != nil {
 		_ = authority.Close()
@@ -577,7 +633,7 @@ func openRunningConflictedNativeOperation(
 		t.Fatalf("Pause() = (%v, %v)", paused.Kind(), err)
 	}
 
-	changedFile := buildNativeMaterializationFile(t, operation.Intent, session.SessionID(), rootReq, rootAdm, fileID, rev2, "drift.bin", 12)
+	changedFile := buildNativeMaterializationFile(t, intent, session.SessionID(), rootReq, rootAdm, fileID, rev2, "drift.bin", 12)
 	blockedStart, err := session.BeginFile(ctx, changedFile)
 	if err != nil {
 		_ = authority.Close()
@@ -588,7 +644,7 @@ func openRunningConflictedNativeOperation(
 		_ = authority.Close()
 		t.Fatalf("changed revision start = (immediate=%t, kind=%v), want FileItemBlocked", immediate, settled.Kind())
 	}
-	return authority, session, operation.Intent, changedFile.MaterializationRelativePath().String()
+	return authority, session, intent, changedFile.MaterializationRelativePath().String()
 }
 
 func buildNativeMaterializationFile(

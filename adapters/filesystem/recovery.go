@@ -245,7 +245,8 @@ func projectBlockedReason(reason osfs.RecoveryItemBlockReason) (recovery.Blocked
 
 func projectRetainedMetadata(summary osfs.RecoverySummary) *recovery.RetainedMetadata {
 	rules, hasSelection := summary.SelectionRules()
-	hasMetadata := !summary.ShareInstance().IsZero() ||
+	delivery, finalized := summary.FinalizedDelivery()
+	hasMetadata := finalized || !summary.ShareInstance().IsZero() ||
 		summary.DestinationName() != "" ||
 		summary.PhysicalName() != "" ||
 		hasSelection ||
@@ -266,6 +267,12 @@ func projectRetainedMetadata(summary osfs.RecoverySummary) *recovery.RetainedMet
 		StagedBytes:       summary.StagedBytes(),
 		UnverifiedBytes:   summary.UnverifiedBytes(),
 		PartialTotalBytes: summary.PartialTotalBytes(),
+	}
+	if finalized {
+		meta.Delivery = &recovery.FinalizedDelivery{
+			SourceOmittedEntries: delivery.SourceOmittedEntries,
+			CountersExact:        delivery.CountersExact,
+		}
 	}
 	switch summary.EntryKind() {
 	case osfs.RecoveryEntryKindSingleFile:

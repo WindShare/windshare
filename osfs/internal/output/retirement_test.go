@@ -332,7 +332,7 @@ func TestRetireControlDirDistinguishesAbsentDirCloseErrorFromUnremovedDir(t *tes
 	closeErr := errors.New("trailing release failed")
 	marked := false
 	retired, err := retireControlDir(rootDir, "00000000000000000000000000000000", operationRetirementHooks{
-		markCleanupPending: func() {
+		markCleanupPending: func(retirementIntent) {
 			marked = true
 		},
 		release: func() error {
@@ -380,7 +380,7 @@ func TestFinalizeTreeSuccessKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		settlement, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+		settlement, finErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 		if finErr == nil && settlement.Kind() != transfer.DirectTreeSettlementSuccess {
 			finErr = errors.New("unexpected tree settlement")
 		}
@@ -704,7 +704,7 @@ func completeReopenedSingleFile(
 	if _, err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	_, err = session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	_, err = session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 	return err
 }
 

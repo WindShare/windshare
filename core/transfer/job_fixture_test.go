@@ -375,6 +375,7 @@ type jobOutput struct {
 	finalized                []string
 	finalizedAdmissions      []DirectoryAdmission
 	finished                 DirectTreeOutcome
+	sourceOmittedEntries     uint64
 	aborted                  bool
 	ensureErr                error
 	admitErr                 error
@@ -533,8 +534,10 @@ func (o *jobOutput) BeginFile(_ context.Context, file MaterializationFile) (File
 	return NewFileTransactionStart(transaction, verified)
 }
 
-func (o *jobOutput) FinalizeTree(_ context.Context, outcome DirectTreeOutcome) (DirectTreeSettlement, error) {
+func (o *jobOutput) FinalizeTree(_ context.Context, final TreeFinalization) (DirectTreeSettlement, error) {
+	outcome := final.Outcome
 	o.mu.Lock()
+	o.sourceOmittedEntries = final.SourceOmittedEntries
 	o.finished = outcome
 	o.completeCalls++
 	o.events = append(o.events, "complete")

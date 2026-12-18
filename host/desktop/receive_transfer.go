@@ -66,7 +66,7 @@ type receiveTransferRecord struct {
 	canRetry                 bool
 	retryableAfterInspection bool
 	needsInspection          bool
-	hasRetainedCheckpoint    bool
+	retention                engine.ReceiveProgressRetention
 	// retainedOrigin marks rows materialized from cross-restart checkpoints that
 	// were never resumed in this session (e.g. auto-retired on ShareStopped) so
 	// they stay in Transfers without attaching to the live Receive stage.
@@ -185,7 +185,7 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if err := a.checkReceiveRestartableLocked(tr, "receive transfer cannot be resumed because the share ended"); err != nil {
 		return err
 	}
-	if tr.needsInspection && !tr.hasRetainedCheckpoint && tr.hasOutputNeedsAttentionError() {
+	if tr.needsInspection && !tr.retention.HasRetainedOutput() && tr.hasOutputNeedsAttentionError() {
 		return receiveNeedsAttentionError()
 	}
 	if !tr.canRetry {
@@ -195,7 +195,7 @@ func (a *Application) receiveResumeLocked(request Request) error {
 		tr.connectivity = overrideConn
 	}
 	admission := engine.ReceiveCreateOrResume
-	if tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() {
+	if tr.retention.HasRetainedOutput() && !tr.receiveOpID.IsZero() {
 		admission = engine.ReceiveResumeExisting
 	}
 	candidate := a.findAttachableSessionLocked(tr.sessionID, tr.shareInstance, tr.connectivity)
@@ -235,7 +235,7 @@ func (a *Application) admitReceiveRedownloadLocked(request Request) error {
 	if err := a.checkReceiveRestartableLocked(tr, "share has ended"); err != nil {
 		return err
 	}
-	if tr.needsInspection && !tr.hasRetainedCheckpoint {
+	if tr.needsInspection && !tr.retention.HasRetainedOutput() {
 		if tr.hasOutputNeedsAttentionError() {
 			return receiveNeedsAttentionError()
 		}
@@ -246,7 +246,7 @@ func (a *Application) admitReceiveRedownloadLocked(request Request) error {
 	}
 	oldOpID := tr.receiveOpID
 	oldRoot := tr.destinationRoot
-	needsDiscard := tr.hasRetainedCheckpoint && !oldOpID.IsZero() && a.deps.discardReceive != nil
+	needsDiscard := tr.retention.HasRetainedOutput() && !oldOpID.IsZero() && a.deps.discardReceive != nil
 	if needsDiscard {
 		// Retire the replaced unresumable scratch operation before starting a
 		// fresh redownload so temporary files are never silently stranded.
@@ -290,25 +290,9 @@ func (tr *receiveTransferRecord) disableContinuation(continuation ReceiveContinu
 }
 
 func (tr *receiveTransferRecord) clearRetainedProgress() {
-	tr.hasRetainedCheckpoint = false
+	tr.retention = engine.ReceiveRetentionNone
 	tr.restartReusableBytes = 0
 	tr.unverifiedBytes = 0
-}
-
-func (tr *receiveTransferRecord) markCompleted(runtimeCleanupErr *Failure) {
-	tr.state = ReceiveTransferCompleted
-	tr.continuation = ReceiveContinuationReady
-	tr.err = nil
-	if runtimeCleanupErr != nil {
-		tr.setCleanupError(runtimeCleanupErr, engine.ReceiveCleanupRuntime)
-	} else {
-		tr.clearCleanupError()
-	}
-	tr.canRetry = false
-	tr.retryableAfterInspection = false
-	tr.needsInspection = false
-	tr.attention = ""
-	tr.clearRetainedProgress()
 }
 
 func (a *Application) refreshLinkExhaustedContinuationLocked(tr *receiveTransferRecord) {
@@ -594,7 +578,7 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 	// Until a resume opens the selected operation, zero counters describe only
 	// this attempt. Even when retry is impossible, the previous checkpoint
 	// still needs inspection or cleanup unless lookup found no match.
-	if tr.activeAdmission == engine.ReceiveResumeExisting && tr.hasRetainedCheckpoint && snap.Operation.IsZero() {
+	if tr.activeAdmission == engine.ReceiveResumeExisting && tr.retention.HasRetainedOutput() && snap.Operation.IsZero() {
 		if snap.Result == nil {
 			return
 		}
@@ -605,7 +589,10 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 		}
 	}
 	if snap.Result != nil {
-		tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && snap.Result.Value.Recovery.Retention.HasRetainedOutput()
+		tr.retention = snap.Result.Value.Recovery.Retention
+		if tr.receiveOpID.IsZero() {
+			tr.retention = engine.ReceiveRetentionNone
+		}
 	}
 	if snap.Destination != "" {
 		tr.destination = snap.Destination
@@ -685,20 +672,18 @@ func (a *Application) applyReceiveOutcomeLocked(
 	cleanPause := isCleanPauseOrCancelSettlement(tr, result)
 	switch {
 	case rec.Retention == engine.ReceiveRetentionCleanupReview:
-		if result.Outcome == engine.OutcomeSuccess && !tr.needsInspection {
-			tr.markCompleted(cleanupErr)
-			tr.attention = string(recovery.AttentionUnclaimed)
+		if !tr.needsInspection && (result.Outcome == engine.OutcomeSuccess ||
+			result.Outcome == engine.OutcomePartial && rec.Reason == engine.ReceiveRecoverySourceOmitted) {
+			tr.markDeliveryReview(string(recovery.AttentionUnclaimed), cleanupErr)
 		} else {
 			a.markReceiveAttentionLocked(tr, string(recovery.AttentionUnclaimed), nil)
-			tr.err = primaryErr
 		}
-		tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero()
+		tr.err = primaryErr
 	case rec.CleanupPending():
 		// Pending scratch cleanup is authoritative even if pause was requested
 		// or FinalizeTree(Success) settled as Paused: project cleanup_pending
 		// directly instead of waiting for an async retained scan.
 		a.markReceiveAttentionLocked(tr, receiveAttentionCleanupPending, nil)
-		tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero()
 		// Continuation already carries SourceChanged/ShareStopped; keep only
 		// non-link-exhaustion primary errors (e.g. disk full) in tr.err so
 		// cleanup_pending attention and CleanupError are never masked.
@@ -716,7 +701,7 @@ func (a *Application) applyReceiveOutcomeLocked(
 		// All files published and scratch retired cleanly; keep Completed state
 		// with Open folder while surfacing any non-output runtime/post-retirement
 		// teardown failure as a secondary note.
-		tr.markCompleted(cleanupErr)
+		tr.markDelivered(cleanupErr)
 	case cleanPause:
 		tr.state = ReceiveTransferCancelled
 		if tr.pauseRequested {

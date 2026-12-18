@@ -240,6 +240,31 @@ func TestSnapshotAndReportCopiesProtectBlockedEvidence(t *testing.T) {
 	}
 }
 
+func TestFinalizedDeliveryCannotAdvertiseResumeProgress(t *testing.T) {
+	op := testResumeOperation("5", OperationCleanupPending)
+	op.Attention = AttentionUnclaimed
+	op.Retained = &RetainedMetadata{
+		PublishedFiles: 1, PublishedBytes: 12, Delivery: &FinalizedDelivery{CountersExact: true},
+	}
+	snapshot, err := NewSnapshot([]Operation{op}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.Retained.Delivery.SourceOmittedEntries = 1
+	if snapshot.Operations[0].Retained.Delivery.SourceOmittedEntries != 0 {
+		t.Fatal("delivery changed after inventory publication")
+	}
+	op.Retained.StagedBytes = 1
+	if op.Valid() {
+		t.Fatal("finalized delivery claimed a reusable checkpoint")
+	}
+	op.Retained.StagedBytes = 0
+	op.State, op.Attention = OperationResumable, AttentionNone
+	if op.Valid() {
+		t.Fatal("finalized delivery was resumable")
+	}
+}
+
 func TestSnapshotCloneIsolatesRetainedMetadata(t *testing.T) {
 	operation := testResumeOperation("5", OperationResumable)
 	operation.Retained = &RetainedMetadata{

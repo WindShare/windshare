@@ -183,7 +183,7 @@ func recoverRemountedOperation(t *testing.T, root, action string) {
 		if _, err := session.FinalizeDirectory(ctx, admission); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+		if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 			t.Fatal(err)
 		}
 		if err := authority.Close(); err != nil {

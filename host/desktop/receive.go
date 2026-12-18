@@ -340,7 +340,7 @@ func (a *Application) receiveDismissLocked(request Request) error {
 	if tr.running() || tr.discarding() {
 		return errors.New("active receive transfer cannot be dismissed")
 	}
-	if tr.hasRetainedCheckpoint {
+	if tr.retention.HasRetainedOutput() {
 		return errors.New("transfer with retained partial data must be discarded instead of dismissed")
 	}
 	delete(a.receives, tr.id)
@@ -349,7 +349,7 @@ func (a *Application) receiveDismissLocked(request Request) error {
 
 func (a *Application) receiveClearCompletedLocked() error {
 	for id, tr := range a.receives {
-		if tr.state == ReceiveTransferCompleted && !tr.running() && !tr.discarding() && !tr.hasRetainedCheckpoint {
+		if tr.state == ReceiveTransferCompleted && !tr.running() && !tr.discarding() && !tr.retention.HasRetainedOutput() {
 			delete(a.receives, id)
 		}
 	}

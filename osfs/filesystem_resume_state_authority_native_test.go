@@ -207,7 +207,7 @@ func TestRecoveryAuthorityDoesNotRetainCompletedEmptyDirectoryHistory(t *testing
 		t.Fatal(err)
 	}
 	settlement, err := session.FinalizeTree(
-		context.Background(), transfer.DirectTreeOutcomeSuccess,
+		context.Background(), transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess},
 	)
 	if err != nil || settlement.Kind() != transfer.DirectTreeSettlementSuccess {
 		t.Fatalf("empty tree settlement = (%d, %v)", settlement.Kind(), err)

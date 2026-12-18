@@ -11,6 +11,7 @@ import (
 type (
 	RecoveryInventory       = output.RecoveryInventory
 	RecoverySummary         = output.RecoverySummary
+	DeliverySummary         = output.DeliverySummary
 	RecoveryItem            = output.RecoveryItem
 	RecoveryListStatus      = output.RecoveryListStatus
 	RecoveryOperationState  = output.RecoveryOperationState

@@ -110,6 +110,13 @@ func (kind OperationKind) Valid() bool {
 	return kind <= OperationKindDirectory
 }
 
+// FinalizedDelivery qualifies the published counts once the output tree
+// is sealed. A sender may have omitted entries from that tree.
+type FinalizedDelivery struct {
+	SourceOmittedEntries uint64
+	CountersExact        bool
+}
+
 // RetainedMetadata projects privacy-safe intent and progress facts already
 // stored in the receiver's local journal (never read keys or share links).
 type RetainedMetadata struct {
@@ -118,6 +125,7 @@ type RetainedMetadata struct {
 	PhysicalName      string
 	EntryKind         OperationKind
 	Selection         *transfer.SelectionRules
+	Delivery          *FinalizedDelivery
 	PublishedFiles    uint64
 	PublishedBytes    uint64
 	PartialFiles      uint64
@@ -132,6 +140,10 @@ func (m *RetainedMetadata) Clone() *RetainedMetadata {
 		return nil
 	}
 	copied := *m
+	if m.Delivery != nil {
+		delivery := *m.Delivery
+		copied.Delivery = &delivery
+	}
 	if m.Selection != nil {
 		rules := *m.Selection
 		copied.Selection = &rules
@@ -156,8 +168,15 @@ func (operation Operation) Valid() bool {
 	if operation.Running && len(operation.BlockedItems) != 0 {
 		return false
 	}
-	if operation.Retained != nil && !operation.Retained.EntryKind.Valid() {
-		return false
+	if m := operation.Retained; m != nil {
+		if !m.EntryKind.Valid() {
+			return false
+		}
+		if m.Delivery != nil && (operation.State != OperationCleanupPending || operation.Running ||
+			m.Selection != nil || m.PartialFiles != 0 || m.StagedBytes != 0 || m.UnverifiedBytes != 0 ||
+			m.PartialTotalBytes != 0 || len(operation.BlockedItems) != 0) {
+			return false
+		}
 	}
 	for _, item := range operation.BlockedItems {
 		if !item.Valid() {

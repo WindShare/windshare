@@ -148,7 +148,7 @@ func TestPauseTreeFailureCachesErrorWrapsOutputStateIOAndEmitsFailedTrace(t *tes
 	assertOutputStateIODiagnostic(t, err2, FailureDurability, syncErr)
 
 	// Cross-kind settlement after a failed PauseTree must fail fatally.
-	if _, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomePartial); !errors.Is(finErr, transfer.ErrDirectTreeSessionFatal) {
+	if _, finErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomePartial}); !errors.Is(finErr, transfer.ErrDirectTreeSessionFatal) {
 		t.Fatalf("FinalizeTree after failed PauseTree = %v, want ErrDirectTreeSessionFatal", finErr)
 	}
 
@@ -202,7 +202,7 @@ func TestFinalizeTreePartialFailureCachesErrorAndWrapsOutputStateIO(t *testing.T
 		_ = auth.Close()
 	})
 
-	settlement1, err1 := session.FinalizeTree(ctx, transfer.DirectTreeOutcomePartial)
+	settlement1, err1 := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomePartial})
 	if settlement1.Kind() != 0 {
 		t.Fatalf("failed FinalizeTree(Partial) returned non-zero settlement: %+v", settlement1)
 	}
@@ -211,11 +211,11 @@ func TestFinalizeTreePartialFailureCachesErrorAndWrapsOutputStateIO(t *testing.T
 		t.Fatal("operation was not returned to idle after failed FinalizeTree(Partial)")
 	}
 
-	settlement2, err2 := session.FinalizeTree(ctx, transfer.DirectTreeOutcomePartial)
+	settlement2, err2 := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomePartial})
 	if settlement2.Kind() != 0 || err2 == nil || !errors.Is(err2, syncErr) {
 		t.Fatalf("retry FinalizeTree(Partial) = (%+v, %v), want cached error wrapping %v", settlement2, err2, syncErr)
 	}
-	if _, mismatchErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); !errors.Is(mismatchErr, transfer.ErrDirectTreeSessionFatal) {
+	if _, mismatchErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); !errors.Is(mismatchErr, transfer.ErrDirectTreeSessionFatal) {
 		t.Fatalf("FinalizeTree(Success) after failed Partial = %v, want ErrDirectTreeSessionFatal", mismatchErr)
 	}
 	if _, pauseErr := session.PauseTree(ctx); !errors.Is(pauseErr, transfer.ErrDirectTreeSessionFatal) {
@@ -248,7 +248,7 @@ func TestFinalizeTreeSuccessCleanupFailureCachesErrorWrapsOutputStateIOAndMarksN
 		_ = auth.Close()
 	})
 
-	settlement1, err1 := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	settlement1, err1 := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 	if settlement1.Kind() != 0 {
 		t.Fatalf("failed FinalizeTree(Success) returned non-zero settlement: %+v", settlement1)
 	}
@@ -260,11 +260,11 @@ func TestFinalizeTreeSuccessCleanupFailureCachesErrorWrapsOutputStateIOAndMarksN
 		t.Fatalf("operation retirement = %v after failed FinalizeTree(Success), want OperationCleanupPending", op.Retirement())
 	}
 
-	settlement2, err2 := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	settlement2, err2 := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 	if settlement2.Kind() != 0 || err2 == nil || !errors.Is(err2, closeErr) {
 		t.Fatalf("retry FinalizeTree(Success) = (%+v, %v), want cached error wrapping %v", settlement2, err2, closeErr)
 	}
-	if _, mismatchErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomePartial); !errors.Is(mismatchErr, transfer.ErrDirectTreeSessionFatal) {
+	if _, mismatchErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomePartial}); !errors.Is(mismatchErr, transfer.ErrDirectTreeSessionFatal) {
 		t.Fatalf("FinalizeTree(Partial) after failed Success = %v, want ErrDirectTreeSessionFatal", mismatchErr)
 	}
 }
@@ -279,15 +279,15 @@ func TestFinalizeTreeCleanSuccessReplaysExactOutcomeAndRejectsMismatch(t *testin
 		t.Fatal(err)
 	}
 
-	settled1, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	settled1, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 	if err != nil || settled1.Kind() != transfer.DirectTreeSettlementSuccess {
 		t.Fatalf("FinalizeTree(Success) = (%+v, %v)", settled1, err)
 	}
-	settled2, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	settled2, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 	if err != nil || settled2 != settled1 {
 		t.Fatalf("repeat FinalizeTree(Success) = (%+v, %v), want %+v", settled2, err, settled1)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomePartial); !errors.Is(err, transfer.ErrDirectTreeSessionFatal) {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomePartial}); !errors.Is(err, transfer.ErrDirectTreeSessionFatal) {
 		t.Fatalf("FinalizeTree(Partial) after clean Success = %v, want ErrDirectTreeSessionFatal", err)
 	}
 }

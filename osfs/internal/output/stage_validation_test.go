@@ -260,7 +260,7 @@ func TestResumeInvalidStageRequiresResolutionBeforeRedownload(t *testing.T) {
 			if _, err := d.session.FinalizeDirectory(ctx, d.file.ParentMaterialization().Admission()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := d.session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+			if _, err := d.session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 				t.Fatal(err)
 			}
 			requireScratchContents(t, d.final, string(tc.expected))

@@ -235,7 +235,7 @@ func TestWindowsSessionStaysAnchoredAcrossMovedResultDirAndJunctionReplacement(t
 	if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -465,7 +465,7 @@ func TestWindowsNestedReservedNamesReportRelativeAdjustmentsWithoutSidecar(t *te
 	if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 

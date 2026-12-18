@@ -341,7 +341,7 @@ func TestNameAdjustmentsSurviveRestartAndControlDirRetirement(t *testing.T) {
 	if _, err := reSession.FinalizeDirectory(ctx, reDirAdm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reSession.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := reSession.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 

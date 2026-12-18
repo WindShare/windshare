@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 
+	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
@@ -65,7 +66,7 @@ func receiveViewOrderTier(view ReceiveView) int {
 	if view.State.active() && !view.ExternalRunning {
 		return 0
 	}
-	if view.State == ReceiveTransferCompleted {
+	if view.State == ReceiveTransferCompleted && view.Attention == "" {
 		return 2
 	}
 	return 1
@@ -135,8 +136,8 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		view.CanPause = !tr.discarding()
 	case ReceiveTransferPausing:
 	case ReceiveTransferCompleted:
-		view.CanDismiss = !tr.hasRetainedCheckpoint
-		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.discarding()
+		view.CanDismiss = !tr.retention.HasRetainedOutput()
+		view.CanDiscard = tr.retention.HasRetainedOutput() && !tr.discarding()
 	default:
 		// Paused (including non-retryable OutcomePaused), partial, failed, and
 		// cancelled transfers share the same retryability and retention rules.
@@ -144,11 +145,11 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		// pure in-memory inspection disables Resume until disk health is verified
 		// while keeping discard-first Redownload available when this row owns its checkpoint.
 		hasAttention := attention != ""
-		unownedInspection := tr.needsInspection && !tr.hasRetainedCheckpoint
+		unownedInspection := tr.needsInspection && !tr.retention.HasRetainedOutput()
 		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !tr.needsInspection && !hasAttention && !tr.discarding()
 		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !unownedInspection && !tr.discarding()
-		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding()
-		view.CanDismiss = !tr.discarding() && !tr.hasRetainedCheckpoint
+		view.CanDiscard = tr.retention.HasRetainedOutput() && !tr.receiveOpID.IsZero() && !tr.discarding()
+		view.CanDismiss = !tr.discarding() && !tr.retention.HasRetainedOutput()
 	}
 	return view
 }
@@ -178,7 +179,80 @@ func (tr *receiveTransferRecord) applyRetainedProgress(ret *retainedReceiveRecor
 	tr.unverifiedBytes = ret.unverifiedBytes
 }
 
+func (tr *receiveTransferRecord) markDelivered(runtimeCleanupErr *Failure) {
+	tr.state = ReceiveTransferCompleted
+	tr.continuation = ReceiveContinuationReady
+	tr.err = nil
+	tr.setCleanupError(runtimeCleanupErr, engine.ReceiveCleanupRuntime)
+	tr.canRetry = false
+	tr.retryableAfterInspection = false
+	tr.needsInspection = false
+	tr.attention = ""
+	tr.clearRetainedProgress()
+}
+
+func (tr *receiveTransferRecord) hasFinalizedDelivery() bool {
+	return tr.state == ReceiveTransferCompleted ||
+		tr.state == ReceiveTransferPartial && tr.retention == engine.ReceiveRetentionCleanupReview
+}
+
+// Cleanup can outlive the download. It owns no reusable progress and
+// must never reserve the selection again, even if a retry changes the error.
+func (tr *receiveTransferRecord) markDeliveryReview(attention string, runtimeErr *Failure) {
+	tr.markDelivered(runtimeErr)
+	if tr.sourceOmittedEntries != 0 {
+		tr.state = ReceiveTransferPartial
+	}
+	tr.attention = attention
+	if !tr.receiveOpID.IsZero() {
+		tr.retention = engine.ReceiveRetentionCleanupReview
+	}
+}
+
+func newReceiveTransferFromRetained(ret *retainedReceiveRecord) *receiveTransferRecord {
+	var selectionCopy *transfer.SelectionRules
+	var selectionRules transfer.SelectionRules
+	if ret.selection != nil {
+		copied := *ret.selection
+		selectionCopy = &copied
+		selectionRules = copied
+	}
+	knownTotal := ret.knownTotalBytes()
+	tr := &receiveTransferRecord{
+		id:                ret.viewID(),
+		shareInstance:     ret.shareInstance,
+		selection:         selectionCopy,
+		selectionRules:    selectionRules,
+		displayName:       ret.destinationName,
+		displayKind:       ret.displayKind(),
+		destinationRoot:   ret.root,
+		destination:       ret.destinationPath(),
+		receiveOpID:       ret.opID,
+		retention:         engine.ReceiveRetentionCheckpoints,
+		discoveredBytes:   knownTotal,
+		discoveryComplete: ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
+	}
+	tr.applyRetainedProgress(ret)
+	if delivery := ret.delivery; delivery != nil {
+		tr.retainedOrigin = true
+		tr.discoveredFiles = ret.publishedFiles
+		tr.discoveryComplete = true
+		tr.countersExact = delivery.CountersExact
+		tr.sourceOmittedEntries = delivery.SourceOmittedEntries
+		tr.markDeliveryReview(retainedAttentionCode(ret.state, ret.attention), nil)
+		tr.setCleanupError(ret.cleanupErr, engine.ReceiveCleanupOutput)
+	}
+	return tr
+}
+
 func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) ReceiveView {
+	if ret.delivery != nil {
+		tr := newReceiveTransferFromRetained(ret)
+		if a.isRetainedDiscardingLocked(ret.opID) {
+			tr.discardKind = receiveDiscardManual
+		}
+		return projectReceiveView(tr)
+	}
 	saved := ret.savedBytes()
 	knownTotal := ret.knownTotalBytes()
 	view := ReceiveView{

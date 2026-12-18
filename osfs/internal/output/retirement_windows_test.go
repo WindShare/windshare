@@ -303,7 +303,7 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 		}
 		t.Cleanup(closeLock)
 
-		_, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+		_, finErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 		if finErr == nil {
 			t.Fatal("FinalizeTree(Success) succeeded while scratch file was locked")
 		}
@@ -347,7 +347,7 @@ func TestWindowsCleanupRetryAfterPublicationStillReportsUnclaimedWriter(t *testi
 
 	// A real sharing violation must not be suppressed by the advisory review.
 	lock := openWithoutDeleteShare(t, filepath.Join(filepath.Dir(old), journalFileName))
-	_, err := d.session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	_, err := d.session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 	if closeErr := windows.CloseHandle(lock); closeErr != nil {
 		t.Fatal(closeErr)
 	}
@@ -357,7 +357,7 @@ func TestWindowsCleanupRetryAfterPublicationStillReportsUnclaimedWriter(t *testi
 	assertRetirementBusyDiagnostic(t, err)
 	requireUnresolvedDiscard(t, d)
 	requireScratchContents(t, old, "abc")
-	checkCleanupReview(t, d.root, d.session.intent)
+	checkCleanupReview(t, d.root, d.session.intent, 1, 4)
 	if err := os.Remove(old); err != nil {
 		t.Fatal(err)
 	}
@@ -536,7 +536,7 @@ func TestWindowsFinalizeTreeSuccessWhenOpDirLockedRemainsRetryable(t *testing.T)
 	}
 	t.Cleanup(closeLock)
 
-	_, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	_, finErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 	if finErr == nil {
 		t.Fatal("FinalizeTree(Success) succeeded while opDir was locked without delete share")
 	}
@@ -699,7 +699,7 @@ func TestWindowsExclusiveControlDirLockMarksCleanupPendingBeforeRelease(t *testi
 		}
 		t.Cleanup(closeLock)
 
-		_, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+		_, finErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 		if finErr == nil {
 			t.Fatal("FinalizeTree(Success) succeeded while .windshare-tmp was exclusively locked")
 		}

@@ -448,7 +448,9 @@ func (r *jobRun) pauseJob(ctx context.Context) {
 
 func (r *jobRun) completeJob(ctx context.Context, outcome DirectTreeOutcome) {
 	settleContext, cancel := r.job.newSettlementContext(ctx)
-	settlement, rawSettlementErr := r.output.FinalizeTree(settleContext, outcome)
+	settlement, rawSettlementErr := r.output.FinalizeTree(settleContext, TreeFinalization{
+		Outcome: outcome, SourceOmittedEntries: r.job.Progress().SourceOmittedEntries,
+	})
 	err := normalizeOutputBoundary(settleContext, rawSettlementErr)
 	cancel()
 	if err == nil {
