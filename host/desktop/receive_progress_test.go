@@ -106,6 +106,22 @@ func TestIdleInventoryReplacesProgressOnlyWithMatchingEvidence(t *testing.T) {
 	op.Retained = &recovery.RetainedMetadata{}
 	refresh(root)
 	check(0, 0, checkpointEmpty)
+	app.reconcileRetainedOperationsLocked(root, receivecontract.OperationID{2})
+	check(0, 0, checkpointEmpty)
+	app.reconcileRetainedOperationsLocked(root, id)
+	check(0, 0, checkpointUnknown)
+	refresh(root)
+	check(0, 0, checkpointEmpty)
+	op.Running = true
+	refresh(root)
+	check(0, 0, checkpointUnknown)
+	op.Running = false
+	refresh(root)
+	check(0, 0, checkpointEmpty)
+	app.applyRetainedSnapshotLocked("another-root", recovery.Snapshot{})
+	check(0, 0, checkpointEmpty)
+	app.applyRetainedSnapshotLocked(root, recovery.Snapshot{})
+	check(0, 0, checkpointUnknown)
 }
 
 func TestCheckpointEmptyRequiresCurrentIdleInventory(t *testing.T) {
@@ -154,5 +170,75 @@ func TestCheckpointEmptyRequiresCurrentIdleInventory(t *testing.T) {
 		if !v.CanDiscard || v.CheckpointProgress != checkpointUnknown {
 			t.Fatalf("stale zero authorized discard: %+v", v)
 		}
+	}
+}
+
+func TestReceiveSettlementReconcilesUnrelatedCheckpointsAtomically(t *testing.T) {
+	const root = "downloads"
+	inventory := func(saved uint64) recovery.Snapshot {
+		var snap recovery.Snapshot
+		for _, id := range []receivecontract.OperationID{{1}, {2}} {
+			snap.Operations = append(snap.Operations, recovery.Operation{
+				ID: id, State: recovery.OperationIncomplete, Retained: &recovery.RetainedMetadata{StagedBytes: saved},
+			})
+		}
+		return snap
+	}
+	for _, tc := range []struct {
+		name    string
+		saved   uint64
+		scanErr error
+		want    CheckpointProgress
+	}{
+		{"unchanged", 0, nil, checkpointEmpty},
+		{"external progress", 512, nil, checkpointPresent},
+		{"unreadable", 0, errors.New("read failed"), checkpointUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := newApplication("settle", dependencies{
+				log:   func(string, any) {},
+				close: func(context.Context) error { return nil },
+				listRetainedReceives: func(context.Context, string) (recovery.Snapshot, error) {
+					return inventory(tc.saved), tc.scanErr
+				},
+			})
+			t.Cleanup(func() { _ = app.close() })
+			app.mu.Lock()
+			app.retainedRoot = root
+			app.applyRetainedSnapshotLocked(root, inventory(0))
+			owned := newReceiveTransferFromRetained(app.retainedOps[0])
+			owned.state = ReceiveTransferPaused
+			app.receives[owned.id] = owned
+			task := newFakeReceiveTask("done", root)
+			app.receives["done"] = &receiveTransferRecord{id: "done", destinationRoot: root, task: task}
+			task.finish(engine.TaskResult[engine.ReceiveResult]{Outcome: engine.OutcomeSuccess})
+			// Holding the host lock fixes the first snapshot between settlement
+			// and publication of the scan, regardless of goroutine scheduling.
+			pending := app.snapshotLocked()
+			app.mu.Unlock()
+			app.work.Wait()
+			app.mu.Lock()
+			settled := app.snapshotValue
+			app.mu.Unlock()
+			check := func(s Snapshot, want CheckpointProgress, saved uint64) {
+				t.Helper()
+				if len(s.Receives) != 3 {
+					t.Fatalf("expected one completed and two idle rows, got %+v", s.Receives)
+				}
+				for _, v := range s.Receives {
+					if v.OperationID == "done" {
+						continue
+					}
+					if !v.CanDiscard || v.CheckpointProgress != want || v.CompletedBytes != saved {
+						t.Fatalf("want %q and %d saved bytes on unrelated row, got %+v", want, saved, v)
+					}
+				}
+			}
+			check(pending, checkpointEmpty, 0)
+			check(settled, tc.want, tc.saved)
+			if tc.want == checkpointEmpty && settled.Revision != pending.Revision {
+				t.Fatalf("unchanged inventory advanced revision %d -> %d", pending.Revision, settled.Revision)
+			}
+		})
 	}
 }

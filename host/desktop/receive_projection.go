@@ -187,6 +187,12 @@ func progressFromInventory(meta *recovery.RetainedMetadata) receiveProgress {
 	return progress
 }
 
+func (p *receiveProgress) invalidateEmptyCheckpoint() {
+	if p.checkpoint == checkpointEmpty {
+		p.checkpoint = checkpointUnknown
+	}
+}
+
 func (p receiveProgress) hasProgressAtRisk() bool {
 	return p.publishedFiles > 0 || p.publishedBytes > 0 || p.restartReusableBytes > 0 || p.unverifiedBytes > 0
 }

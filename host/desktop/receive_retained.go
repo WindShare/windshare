@@ -90,24 +90,23 @@ func (a *Application) updateRetainedRootLocked(input *ReceiveInput) error {
 	return nil
 }
 
-// scheduleRetainedRefreshLocked scans the active download directory outside a.mu
-// so filesystem I/O never stalls snapshots or active transfers.
+// A full refresh may follow a CLI retry. Until the inventory is readable,
+// a previously empty checkpoint is no longer enough for one-click discard.
 func (a *Application) scheduleRetainedRefreshLocked() {
-	if a.closing || a.deps.listRetainedReceives == nil || a.retainedRoot == "" {
+	a.reconcileRetainedOperationsLocked(a.retainedRoot)
+}
+
+// A local settlement only invalidates the operations it touched. Publishing
+// a temporary unknown for unrelated rows would change their discard policy
+// and advance the snapshot revision even when nothing on disk changed.
+func (a *Application) reconcileRetainedOperationsLocked(changedRoot string, ids ...receivecontract.OperationID) {
+	if a.closing || changedRoot == "" {
 		return
 	}
+	a.invalidateEmptyCheckpointsLocked(changedRoot, ids)
 	root := a.retainedRoot
-	// A CLI retry may have populated a previously empty operation. Revoke
-	// only the evidence for one-click discard until this scan succeeds.
-	for _, ret := range a.retainedOps {
-		if ret.checkpoint == checkpointEmpty {
-			ret.checkpoint = checkpointUnknown
-		}
-	}
-	for _, tr := range a.receives {
-		if tr.checkpoint == checkpointEmpty && sameDestinationRoot(tr.destinationRoot, root) {
-			tr.checkpoint = checkpointUnknown
-		}
+	if a.deps.listRetainedReceives == nil || root == "" || !sameDestinationRoot(root, changedRoot) {
+		return
 	}
 	a.retainedScanSeq++
 	seq := a.retainedScanSeq
@@ -118,23 +117,41 @@ func (a *Application) scheduleRetainedRefreshLocked() {
 		if a.closing || seq != a.retainedScanSeq || root != a.retainedRoot {
 			return
 		}
-		if err != nil {
+		if err == nil {
+			a.applyRetainedSnapshotLocked(root, snap)
+		} else {
+			a.invalidateEmptyCheckpointsLocked(root, nil)
 			if isMissingRetainedRootError(err) {
 				a.retainedOps = nil
-				a.snapshotLocked()
-				return
+			} else {
+				f := engineFailure("retained_scan_failed", err)
+				a.deps.log("host.receive_retained_scan_failed", map[string]any{
+					"scan_seq":          seq,
+					"error_code":        f.Code,
+					"engine_error_code": f.EngineCode,
+				})
 			}
-			f := engineFailure("retained_scan_failed", err)
-			a.deps.log("host.receive_retained_scan_failed", map[string]any{
-				"scan_seq":          seq,
-				"error_code":        f.Code,
-				"engine_error_code": f.EngineCode,
-			})
-			return
 		}
-		a.applyRetainedSnapshotLocked(root, snap)
 		a.snapshotLocked()
 	})
+}
+
+// No IDs means a directory refresh. A settlement with an unbound operation
+// supplies a zero ID, which must never be interpreted as a wildcard.
+func (a *Application) invalidateEmptyCheckpointsLocked(root string, ids []receivecontract.OperationID) {
+	matches := func(id receivecontract.OperationID) bool {
+		return len(ids) == 0 || !id.IsZero() && slices.Contains(ids, id)
+	}
+	for _, ret := range a.retainedOps {
+		if matches(ret.opID) && sameDestinationRoot(ret.root, root) {
+			ret.invalidateEmptyCheckpoint()
+		}
+	}
+	for _, tr := range a.receives {
+		if matches(tr.receiveOpID) && sameDestinationRoot(tr.destinationRoot, root) {
+			tr.invalidateEmptyCheckpoint()
+		}
+	}
 }
 
 func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Snapshot) {
@@ -151,7 +168,7 @@ func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Sna
 		next = append(next, rec)
 	}
 	a.retainedOps = next
-	a.syncOwnedReceiveRecoveryLocked()
+	a.syncOwnedReceiveRecoveryLocked(root)
 	a.retireStoppedRetainedOpsLocked()
 }
 
@@ -380,7 +397,7 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 				"published_files":      tr.publishedFiles,
 			})
 		}
-		a.scheduleRetainedRefreshLocked()
+		a.reconcileRetainedOperationsLocked(root, opID)
 		a.snapshotLocked()
 	})
 }
@@ -538,9 +555,7 @@ func (a *Application) settleRetainedDiscardLocked(
 		}
 		a.deps.log("host.receive_retained_discard_settled", fields)
 	}
-	if sameRoot {
-		a.scheduleRetainedRefreshLocked()
-	}
+	a.reconcileRetainedOperationsLocked(root, opID)
 	a.snapshotLocked()
 }
 
@@ -603,7 +618,7 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 				delete(a.receives, tr.id)
 			}
 		}
-		a.scheduleRetainedRefreshLocked()
+		a.reconcileRetainedOperationsLocked(root, opID)
 		a.snapshotLocked()
 	})
 	return nil
@@ -659,8 +674,8 @@ func (a *Application) markReceiveAttentionLocked(
 
 // A settled attempt may have received no data while an older checkpoint
 // still needs protection. Only an idle inventory can see that evidence.
-func (a *Application) syncOwnedReceiveRecoveryLocked() {
-	if len(a.retainedOps) == 0 || len(a.receives) == 0 {
+func (a *Application) syncOwnedReceiveRecoveryLocked(root string) {
+	if len(a.receives) == 0 {
 		return
 	}
 	retainedByOp := make(map[receivecontract.OperationID]*retainedReceiveRecord, len(a.retainedOps))
@@ -670,11 +685,14 @@ func (a *Application) syncOwnedReceiveRecoveryLocked() {
 		}
 	}
 	for _, tr := range a.receives {
-		if tr.running() || tr.discarding() || tr.hasFinalizedDelivery() || tr.receiveOpID.IsZero() {
+		if tr.running() || tr.discarding() || tr.hasFinalizedDelivery() || tr.receiveOpID.IsZero() ||
+			!sameDestinationRoot(root, tr.destinationRoot) {
 			continue
 		}
+		// Missing, busy or unreadable entries cannot certify an empty checkpoint.
+		tr.invalidateEmptyCheckpoint()
 		ret, ok := retainedByOp[tr.receiveOpID]
-		if !ok || !sameDestinationRoot(ret.root, tr.destinationRoot) {
+		if !ok {
 			continue
 		}
 		if ret.state == recovery.OperationCleanupPending || ret.state == recovery.OperationNeedsAttention {

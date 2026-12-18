@@ -311,6 +311,9 @@ func (a *Application) settleRedownloadDiscardLocked(
 	if a.closing || a.receives[tr.id] != tr {
 		return
 	}
+	// Supersede pre-discard scans before releasing ownership of oldOpID.
+	// Otherwise a late result could resurrect the retired row.
+	a.reconcileRetainedOperationsLocked(tr.destinationRoot, oldOpID)
 	switch classifyReceiveDiscard(report, discardErr) {
 	case receiveDiscardIncomplete:
 		a.refreshLinkExhaustedContinuationLocked(tr)
@@ -318,7 +321,6 @@ func (a *Application) settleRedownloadDiscardLocked(
 		if tr.state == ReceiveTransferPreparing {
 			tr.state = ReceiveTransferFailed
 		}
-		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
 		return
 	case receiveDiscardFailed:
@@ -327,7 +329,6 @@ func (a *Application) settleRedownloadDiscardLocked(
 		tr.setCleanupError(f, engine.ReceiveCleanupOutput)
 		tr.state = restoredRedownloadFailureState(tr, prevState)
 		a.logReceiveRedownloadDiscardFailed(tr.id, oldOpID, f)
-		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
 		return
 	case receiveDiscardRetired:
@@ -337,9 +338,6 @@ func (a *Application) settleRedownloadDiscardLocked(
 		tr.receiveOpID = receivecontract.OperationID{}
 		tr.clearRetainedProgress()
 		a.removeRetainedByOpIDLocked(oldOpID)
-		// Invalidate any pre-discard in-flight retained scan before releasing
-		// tr.receiveOpID ownership so oldOpID cannot resurrect as a ghost row.
-		a.scheduleRetainedRefreshLocked()
 	}
 	a.refreshLinkExhaustedContinuationLocked(tr)
 	if tr.continuation.cannotContinueOnLink() {
@@ -650,7 +648,7 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	if tr.continuation == ReceiveContinuationShareStopped {
 		a.retireStoppedTransferCheckpointLocked(tr)
 	}
-	a.scheduleRetainedRefreshLocked()
+	a.reconcileRetainedOperationsLocked(tr.destinationRoot, tr.receiveOpID, result.Value.BlockingOperation)
 	if pending := tr.restartOnSettle; pending != nil {
 		tr.restartOnSettle = nil
 		if !a.closing && tr.state != ReceiveTransferCompleted && !tr.continuation.cannotContinueOnLink() && tr.canRetry {
