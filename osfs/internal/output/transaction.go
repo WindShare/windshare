@@ -623,10 +623,27 @@ func (tx *fileTransaction) settlePublishedLocked(warnings []transfer.FileMetadat
 	return settlement, nil
 }
 
+func (tx *fileTransaction) hasJournalPartialLocked() bool {
+	if tx.session == nil || tx.session.op == nil || tx.session.op.journal == nil {
+		return false
+	}
+	_, ok := tx.session.op.journal.lookupPartial(tx.canonicalPath)
+	return ok
+}
+
 func (tx *fileTransaction) persistAndCloseForPauseLocked() error {
 	var persistErr error
 	if tx.stage.File() != nil && (tx.unpersistedBytes > 0 || (tx.persistedGen == 0 && !tx.accepted.IsEmpty())) {
 		persistErr = tx.persistLocked()
+	}
+	if tx.persistedGen == 0 && tx.stage.File() != nil && tx.stage.Dir() != nil &&
+		!errors.Is(persistErr, errStageSizeMismatch) && !tx.hasJournalPartialLocked() {
+		// No journal partial record references this freshly created .part file
+		// (either zero ranges were accepted or the first checkpoint failed before
+		// applying a partial record, e.g. ENOSPC). Unlink best-effort so pausing
+		// on a full volume does not leak space without turning transient unlink
+		// failures into durability errors or masking the original persistErr.
+		_ = containerfs.UnlinkVerifiedFile(tx.stage.Dir(), tx.stage.Name(), tx.stage.File())
 	}
 	return errors.Join(persistErr, tx.stage.Close())
 }
