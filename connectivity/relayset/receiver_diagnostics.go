@@ -29,14 +29,14 @@ func (recovery *ReceiverRecovery) eligibilityFieldsLocked(endpoint, transition s
 	return fields
 }
 
-func (recovery *ReceiverRecovery) traceStopLocked(endpoint, transition string) {
+func (recovery *ReceiverRecovery) traceStopLocked(endpoint, transition string, reportWave uint64) {
 	sink := recovery.options.Diagnostics
 	if !sink.Enabled() {
 		return
 	}
 	fields := recovery.eligibilityFieldsLocked(endpoint, transition)
-	if report := recovery.routes[endpoint].stop; report != nil && report.waveID != 0 {
-		fields["report_round"] = diagnostics.Uint(report.waveID)
+	if reportWave != 0 {
+		fields["report_round"] = diagnostics.Uint(reportWave)
 	}
 	if transition == stopCached {
 		fields["probe_after_ms"] = diagnostics.Millis(receiverStopProbeInterval)

@@ -41,6 +41,36 @@ func (recovery *ReceiverRecovery) startWave(snapshot receiverCandidates) ([]stri
 	return eligible, waveID, err
 }
 
+// Publish the invalidation before WaitReady can expose the session. Losing
+// dials may still finish after the application has started using the winner.
+func (recovery *ReceiverRecovery) connectedLocked(waveID uint64) {
+	if waveID < recovery.nextWaveID {
+		return
+	}
+	recovery.connectedWave = waveID
+	recovery.clearStopReportsLocked("stop_cleared_on_connect")
+}
+
+func (recovery *ReceiverRecovery) cacheStopLocked(endpoint string, cause error, waveID uint64) {
+	route := recovery.routes[endpoint]
+	// A superseded initial dial cannot park the route for the next session.
+	// A retired lane (round zero) can guide routing, but must never demote a
+	// fresh reply to a skipped candidate and trigger a second probe.
+	if waveID != 0 && (waveID <= recovery.connectedWave || waveID < recovery.nextWaveID) {
+		recovery.traceStopLocked(endpoint, "stop_ignored_stale", waveID)
+		return
+	}
+	if route.stop != nil && route.stop.waveID > waveID {
+		recovery.traceStopLocked(endpoint, "stop_preserved_fresh_reply", route.stop.waveID)
+		return
+	}
+	route.stop = &receiverStopReport{
+		cause: cause, waveID: waveID,
+		probeAt: recovery.options.Clock.Now().Add(receiverStopProbeInterval),
+	}
+	recovery.traceStopLocked(endpoint, stopCached, waveID)
+}
+
 func (recovery *ReceiverRecovery) clearStopReportsLocked(reason string) {
 	for endpoint := range recovery.routes {
 		recovery.releaseStopLocked(endpoint, reason)
@@ -50,7 +80,7 @@ func (recovery *ReceiverRecovery) clearStopReportsLocked(reason string) {
 func (recovery *ReceiverRecovery) releaseStopLocked(endpoint, reason string) {
 	route := recovery.routes[endpoint]
 	if route.stop != nil {
-		recovery.traceStopLocked(endpoint, reason)
+		recovery.traceStopLocked(endpoint, reason, route.stop.waveID)
 		route.stop = nil
 	}
 }

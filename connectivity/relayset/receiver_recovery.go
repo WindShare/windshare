@@ -73,12 +73,13 @@ type ReceiverRecoveryObservation struct {
 }
 
 type ReceiverRecovery struct {
-	options    ReceiverRecoveryOptions
-	mu         sync.Mutex
-	routes     map[string]*endpointRecovery
-	nextWaveID uint64
-	descriptor []byte
-	terminal   error
+	options       ReceiverRecoveryOptions
+	mu            sync.Mutex
+	routes        map[string]*endpointRecovery
+	nextWaveID    uint64
+	connectedWave uint64
+	descriptor    []byte
+	terminal      error
 }
 
 type endpointRecovery struct {
@@ -436,11 +437,7 @@ func (recovery *ReceiverRecovery) recordDialFailure(endpoint string, err error, 
 	route.failed = true
 	if !retryable {
 		if rejection, ok := errors.AsType[*relayv2.RelayError](err); ok && rejection != nil && rejection.Code == v2.ErrorStopped {
-			route.stop = &receiverStopReport{
-				cause: err, waveID: waveID,
-				probeAt: recovery.options.Clock.Now().Add(receiverStopProbeInterval),
-			}
-			recovery.traceStopLocked(endpoint, stopCached)
+			recovery.cacheStopLocked(endpoint, err, waveID)
 		} else {
 			route.disabled = err
 		}
@@ -525,7 +522,6 @@ func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase
 	route := recovery.routeLocked(endpoint)
 	recovered := false
 	if phase == ReceiverRecoveryConnected {
-		recovery.clearStopReportsLocked("stop_cleared_on_connect")
 		route.generation++
 		// Only connections following a prior failure or earlier generation are
 		// recoveries; a clean first attach after initial supersession is not.

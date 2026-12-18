@@ -343,12 +343,24 @@ func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, R
 		// Completing this initial slot lets another endpoint retry while this one waits.
 		return attempt, nil, err
 	}
-	recovery.observe(url, attempt, ReceiverRecoveryConnecting, 0, receiver.current(), nil)
+	runtime := receiver.current()
+	recovery.observe(url, attempt, ReceiverRecoveryConnecting, 0, runtime, nil)
 	ctx, cancel := recovery.options.TimeoutContext(receiver.ctx, receiverAttemptTimeout)
 	connection, err := receiver.connectAttempt(ctx, url, lane)
 	cancel()
-	if !errors.Is(err, errInitialHandshakeSuperseded) {
-		recovery.recordDialFailure(url, err, receiver.waveID)
+	// Only a dial started before publication can supply a join reply.
+	// A secondary lane affects routing, never the proof that a share ended.
+	switch {
+	case runtime == nil:
+		if !errors.Is(err, errInitialHandshakeSuperseded) {
+			recovery.recordDialFailure(url, err, receiver.waveID)
+		}
+	case err != nil:
+		recovery.recordFailure(url, err)
+	default:
+		recovery.mu.Lock()
+		recovery.connectedLocked(receiver.waveID)
+		recovery.mu.Unlock()
 	}
 	return attempt, connection, err
 }
@@ -559,6 +571,7 @@ func (receiver *Receiver) publishInitial(ctx context.Context, candidate *receive
 	// Relay waits and dials belong to this session's live authority. Done is a
 	// later cleanup boundary and cannot authorize retries during finalization.
 	receiver.stopRuntimeWatch = context.AfterFunc(candidate.Lifetime(), receiver.cancel)
+	recovery.connectedLocked(receiver.waveID)
 	receiver.runtime = candidate
 	receiver.prepared = prepared
 	receiver.first = connection

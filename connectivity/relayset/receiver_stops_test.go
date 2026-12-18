@@ -75,6 +75,38 @@ func TestReceiverConcurrentStopDoesNotConfirmCurrentWave(t *testing.T) {
 	}
 }
 
+func TestReceiverLateLaneStopCannotReplaceCurrentReply(t *testing.T) {
+	var a, b atomic.Int32
+	stopped := &relayv2.RelayError{Code: v2.ErrorStopped}
+	var recovery *ReceiverRecovery
+	var err error
+	recovery, err = NewReceiverRecovery(ReceiverRecoveryOptions{
+		Observe: func(event ReceiverRecoveryObservation) {
+			if event.Endpoint == "a" && event.Phase == ReceiverRecoveryTerminal && event.Attempt == 1 {
+				// Inject the retired lane's hint after A's reply but before
+				// the join can decide which skipped routes need confirmation.
+				recovery.recordFailure("a", stopped)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := receiverUnavailableConfig("a", "b")
+	config.Dial = func(_ context.Context, dial relayv2.ReceiverConfig) (ReceiverConnection, error) {
+		if dial.RelayBaseURL == "a" {
+			a.Add(1)
+		} else {
+			b.Add(1)
+		}
+		return nil, stopped
+	}
+	_, err = recovery.Join(t.Context(), config)
+	if !errors.Is(err, ErrReceiverShareStopped) || a.Load() != 1 || b.Load() != 1 {
+		t.Fatalf("a=%d b=%d err=%v", a.Load(), b.Load(), err)
+	}
+}
+
 func TestReceiverExplicitJoinRefreshesOnlyStopReports(t *testing.T) {
 	clock := &receiverFakeClock{now: time.Unix(1, 0)}
 	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{Clock: clock, WaitTimeout: time.Second})
@@ -127,7 +159,10 @@ func TestReceiverStopHintsEndOnConnectionOrProbeDeadline(t *testing.T) {
 		reason := "stop_probe_due"
 		if connected {
 			reason = "stop_cleared_on_connect"
-			recovery.observe("b", 1, ReceiverRecoveryConnected, 0, nil, nil)
+			recovery.mu.Lock()
+			recovery.connectedLocked(1)
+			recovery.mu.Unlock()
+			recovery.recordDialFailure(stopped, &relayv2.RelayError{Code: v2.ErrorStopped}, 1)
 		} else if err := clock.Wait(t.Context(), receiverStopProbeInterval, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +183,11 @@ func TestReceiverStopHintsEndOnConnectionOrProbeDeadline(t *testing.T) {
 			}
 			transitions = append(transitions, fields.Get("transition").Text())
 		}
-		if !slices.Equal(transitions, []string{"stop_cached", reason}) {
+		want := []string{"stop_cached", reason}
+		if connected {
+			want = append(want, "stop_ignored_stale")
+		}
+		if !slices.Equal(transitions, want) {
 			t.Fatalf("connected=%t transitions=%v", connected, transitions)
 		}
 	}

@@ -257,11 +257,12 @@ func TestReceiverParksFailedRelayUntilDemandWithoutReplacingHealthyGeneration(t 
 }
 
 func TestReceiverInitialUnavailabilityRecoversWithinJoinWindow(t *testing.T) {
-	const initialOutage = time.Second
+	const outage = time.Second
 	ctx, trace, urls := startRelaysetScenario(t, 1)
 	share := prepareRelaysetShare(t, ctx, trace, urls)
 	started := time.Unix(1, 0)
 	clock := &relaysetClock{now: started}
+	unavailableUntil := started.Add(outage)
 	var attempts, stoppedCalls atomic.Int32
 	const stoppedEndpoint = "stopped"
 	capability := share.Capability()
@@ -280,7 +281,7 @@ func TestReceiverInitialUnavailabilityRecoversWithinJoinWindow(t *testing.T) {
 				return nil, &relayv2.RelayError{Code: v2.ErrorStopped}
 			}
 			attempts.Add(1)
-			if clock.Now().Before(started.Add(initialOutage)) {
+			if clock.Now().Before(unavailableUntil) {
 				return nil, &relayv2.RelayError{Code: v2.ErrorNotFound}
 			}
 			return relayset.DialReceiver(ctx, config)
@@ -296,8 +297,14 @@ func TestReceiverInitialUnavailabilityRecoversWithinJoinWindow(t *testing.T) {
 		t.Fatalf("initial join did not recover: attempts=%d err=%v", attempts.Load(), err)
 	}
 	set.Close()
-	// A successful generation must not erase a different relay's permanent
-	// rejection when the share owner creates its next protocol session.
+	initialStops := stoppedCalls.Load()
+	if initialStops != 1 {
+		t.Fatalf("initial join probed stopped relay %d times", initialStops)
+	}
+	// A successful session invalidates the previous stop. Keep the healthy
+	// route unavailable for several virtual retries in each generation.
+	unavailableUntil = clock.Now().Add(outage)
+	initialAttempts := attempts.Load()
 	next, err := recovery.Replace(ctx, config)
 	if err != nil {
 		t.Fatal(err)
@@ -307,8 +314,12 @@ func TestReceiverInitialUnavailabilityRecoversWithinJoinWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if replacement.ProtocolSessionID() == original.ProtocolSessionID() || stoppedCalls.Load() != 1 {
-		t.Fatalf("replacement reset endpoint decisions: stopped_calls=%d", stoppedCalls.Load())
+	next.Close()
+	replacementAttempts := attempts.Load() - initialAttempts
+	replacementStops := stoppedCalls.Load() - initialStops
+	if replacement.ProtocolSessionID() == original.ProtocolSessionID() || replacementAttempts < 2 || replacementStops != 1 {
+		t.Fatalf("replacement attempts=%d stopped_calls=%d same_session=%t",
+			replacementAttempts, replacementStops, replacement.ProtocolSessionID() == original.ProtocolSessionID())
 	}
 	trace.RequireRecord(t, "initial_outage_recovered", testrun.OutcomeSucceeded, struct {
 		Attempts     int32 `json:"attempts"`
