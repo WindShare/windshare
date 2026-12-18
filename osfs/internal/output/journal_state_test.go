@@ -206,11 +206,20 @@ func TestReadJournalStateRejectsUnterminatedSoleMetaHeader(t *testing.T) {
 
 type faultyJournalFile struct {
 	base         journalFile
+	readAtHook   func(base journalFile, b []byte, off int64) (int, error)
+	syncHook     func(base journalFile) error
 	writeAtHook  func(base journalFile, b []byte, off int64) (int, error)
 	truncateHook func(base journalFile, size int64) error
 	closeHook    func(base journalFile) error
 	writeCalls   int
 	truncateArgs []int64
+}
+
+func (f *faultyJournalFile) ReadAt(b []byte, off int64) (int, error) {
+	if f.readAtHook != nil {
+		return f.readAtHook(f.base, b, off)
+	}
+	return f.base.ReadAt(b, off)
 }
 
 func (f *faultyJournalFile) WriteAt(b []byte, off int64) (int, error) {
@@ -229,12 +238,38 @@ func (f *faultyJournalFile) Truncate(size int64) error {
 	return f.base.Truncate(size)
 }
 
-func (f *faultyJournalFile) Sync() error { return f.base.Sync() }
+func (f *faultyJournalFile) Sync() error {
+	if f.syncHook != nil {
+		return f.syncHook(f.base)
+	}
+	return f.base.Sync()
+}
+
 func (f *faultyJournalFile) Close() error {
 	if f.closeHook != nil {
 		return f.closeHook(f.base)
 	}
 	return f.base.Close()
+}
+
+func failJournalRollback(t *testing.T, j *taskJournal, complete bool) *faultyJournalFile {
+	t.Helper()
+	broken := &faultyJournalFile{
+		base: j.file,
+		writeAtHook: func(base journalFile, data []byte, off int64) (int, error) {
+			// A valid payload and checksum are still torn without the terminator.
+			if !complete {
+				data = data[:len(data)-1]
+			}
+			if _, err := base.WriteAt(data, off); err != nil {
+				t.Fatal(err)
+			}
+			return 0, errors.New("lost write acknowledgement")
+		},
+		truncateHook: func(journalFile, int64) error { return fs.ErrPermission },
+	}
+	j.file = broken
+	return broken
 }
 
 func TestJournalShortWriteRollbackAllowsRetryAndReopen(t *testing.T) {

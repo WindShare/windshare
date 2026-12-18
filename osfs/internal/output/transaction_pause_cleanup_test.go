@@ -137,7 +137,7 @@ func TestPausePreservesExternalStageGrowth(t *testing.T) {
 	}
 }
 
-func TestPauseRetainsStageWhenJournalRollbackFails(t *testing.T) {
+func TestPauseRetainsStageWhenFailedAppendIsUnreadable(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
 	const seed, name, size = 0x25, "file.bin", 1024
@@ -147,16 +147,9 @@ func TestPauseRetainsStageWhenJournalRollbackFails(t *testing.T) {
 	if err := tx.WriteRange(ctx, 0, payload); err != nil {
 		t.Fatal(err)
 	}
-	op.journal.file = &faultyJournalFile{
-		base: op.journal.file,
-		writeAtHook: func(base journalFile, data []byte, off int64) (int, error) {
-			if _, err := base.WriteAt(data, off); err != nil {
-				return 0, err
-			}
-			// A lost acknowledgement can leave a complete, replayable record on disk.
-			return 0, errors.New("lost write acknowledgement")
-		},
-		truncateHook: func(journalFile, int64) error { return errors.New("rollback failed") },
+	broken := failJournalRollback(t, op.journal, true)
+	broken.readAtHook = func(journalFile, []byte, int64) (int, error) {
+		return 0, os.ErrPermission
 	}
 	if _, err := tx.Pause(ctx); !errors.Is(err, errJournalTailDirty) {
 		t.Fatalf("pause = %v, want dirty journal tail", err)
@@ -344,7 +337,7 @@ func TestPauseUncheckpointedStageCleanup(t *testing.T) {
 		}
 		syncErr := errors.New("simulated journal sync failure after partial append")
 		op.journal.mu.Lock()
-		wrapper := &settlementFaultJournalFile{
+		wrapper := &faultyJournalFile{
 			base:     op.journal.file,
 			syncHook: func(journalFile) error { return syncErr },
 		}

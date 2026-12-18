@@ -65,7 +65,7 @@ func NumberedDirIdentity(number uint64) DirIdentity {
 }
 
 // Reopened stages have no exclusive-create history in this writer.
-const unknownCreationSize int64 = -1
+const unknownWriterExtent int64 = -1
 
 // StagedFile binds a directory entry name to its open file handle so writes,
 // verified unlinks, and atomic no-replace publications never follow a displaced
@@ -74,11 +74,11 @@ type StagedFile struct {
 	dir          *Dir
 	name         string
 	file         *os.File
-	creationSize int64
+	writerExtent int64
 }
 
 func NewStagedFile(dir *Dir, name string, file *os.File) StagedFile {
-	return StagedFile{dir: dir, name: name, file: file, creationSize: unknownCreationSize}
+	return StagedFile{dir: dir, name: name, file: file, writerExtent: unknownWriterExtent}
 }
 
 func (s *StagedFile) Dir() *Dir      { return s.dir }
@@ -107,25 +107,19 @@ func (s *StagedFile) EnsureWriter(mode fs.FileMode) error {
 		return err
 	}
 	s.file = file
-	s.creationSize = 0
+	s.writerExtent = 0
 	return nil
 }
 
 func (s *StagedFile) WriteAt(data []byte, offset int64, mode fs.FileMode) error {
-	firstRetryWrite := s.file == nil
-	if firstRetryWrite {
-		if err := s.EnsureWriter(mode); err != nil {
-			return err
-		}
+	if err := s.EnsureWriter(mode); err != nil {
+		return err
 	}
 	n, err := s.file.WriteAt(data, offset)
 	// A short write on a full volume can extend the file without adding any
 	// accepted ranges. Only bytes reported by this writer explain that growth.
-	if n > 0 && s.creationSize != unknownCreationSize {
-		s.creationSize = max(s.creationSize, offset+int64(n))
-	}
-	if err != nil && firstRetryWrite {
-		return errors.Join(err, s.AbortCreation())
+	if n > 0 && s.writerExtent != unknownWriterExtent {
+		s.writerExtent = max(s.writerExtent, offset+int64(n))
 	}
 	return err
 }
@@ -147,10 +141,10 @@ func (s *StagedFile) RemoveCreation() error {
 	if s.file == nil {
 		return nil
 	}
-	if s.creationSize == unknownCreationSize {
+	if s.writerExtent == unknownWriterExtent {
 		return fs.ErrInvalid
 	}
-	if err := s.VerifySize(uint64(s.creationSize)); err != nil {
+	if err := s.VerifySize(uint64(s.writerExtent)); err != nil {
 		return err
 	}
 	return s.Retire()

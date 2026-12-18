@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
@@ -312,7 +313,7 @@ func TestPublicationRetryFailedFirstWrite(t *testing.T) {
 	tx := d.begin(t, 0).(*fileTransaction)
 	// A negative offset fails deterministically after the exclusive create,
 	// without requiring a full disk or platform-specific error injection.
-	if err := tx.stage.WriteAt([]byte{1}, -1, privateFileMode); err == nil {
+	if _, err := tx.writeStageLocked([]byte{1}, -1); err == nil {
 		t.Fatal("invalid write succeeded")
 	}
 	d.reopen(t, 1)
@@ -465,6 +466,16 @@ func TestPublicationRetryAfterPublishFailure(t *testing.T) {
 	}
 }
 
+// An empty retry records its publishing intent instead of a first range.
+func attemptFirstRetryRecord(t *testing.T, tx transfer.FileTransaction) error {
+	t.Helper()
+	if tx.Binding().ExactSize() == 0 {
+		_, err := tx.Commit(t.Context())
+		return err
+	}
+	return tx.WriteRange(t.Context(), 0, []byte{1})
+}
+
 func TestPublicationRetryRetainsStageAfterJournalSyncFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -479,17 +490,12 @@ func TestPublicationRetryRetainsStageAfterJournalSyncFailure(t *testing.T) {
 			tx := d.begin(t, 0)
 			j := d.session.op.journal
 			injected := errors.New("sync failed after append")
-			wrapper := &settlementFaultJournalFile{
+			wrapper := &faultyJournalFile{
 				base:     j.file,
 				syncHook: func(journalFile) error { return injected },
 			}
 			j.file = wrapper
-			var err error
-			if tc.size == 0 {
-				_, err = tx.Commit(t.Context())
-			} else {
-				err = tx.WriteRange(t.Context(), 0, []byte{1})
-			}
+			err := attemptFirstRetryRecord(t, tx)
 			wrapper.syncHook = nil
 			if !errors.Is(err, injected) {
 				t.Fatalf("first record = %v, want sync failure", err)
@@ -502,6 +508,94 @@ func TestPublicationRetryRetainsStageAfterJournalSyncFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestPublicationRetryAfterFailedJournalRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		size       uint64
+		sibling    bool
+		complete   bool
+		reuseBytes uint64
+	}{
+		{"torn first checkpoint", 1, false, false, 0},
+		{"torn empty publish", 0, false, false, 0},
+		{"complete first checkpoint", 1, false, true, 1},
+		{"complete empty publish", 0, false, true, 0},
+		{"other file owns the failed append", 1, true, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			d := displaceDownload(t)
+			d.reopen(t, tc.size)
+			tx := d.begin(t, 0)
+			j := d.session.op.journal
+			broken := failJournalRollback(t, j, tc.complete)
+			if tc.sibling {
+				file := testMaterializationFile(t, d.session, d.session.intent, retrySeed+3, "sibling.bin", 1, d.file.ParentMaterialization().Admission())
+				start, err := d.session.BeginFile(ctx, file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				other, _, ok := start.Transaction()
+				if !ok {
+					t.Fatal("expected sibling transaction")
+				}
+				if err := other.WriteRange(ctx, 0, []byte{2}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := other.Pause(ctx); !errors.Is(err, errJournalTailDirty) {
+					t.Fatalf("sibling pause = %v", err)
+				}
+			}
+			err := attemptFirstRetryRecord(t, tx)
+			if !errors.Is(err, errJournalTailDirty) || broken.writeCalls != 1 {
+				t.Fatalf("retry = %v, writes = %d, want one failed append", err, broken.writeCalls)
+			}
+			if _, err := os.Stat(d.part); tc.complete && !tc.sibling && err != nil {
+				t.Fatalf("lost stage for replayable record: %v", err)
+			}
+			d.reopen(t, tc.size)
+			resumed := d.begin(t, tc.reuseBytes)
+			if tc.reuseBytes < tc.size {
+				if err := resumed.WriteRange(ctx, 0, []byte{1}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := resumed.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestPublicationRetryNoSpaceWithBlockedCleanup(t *testing.T) {
+	for _, size := range []uint64{0, 1} {
+		d := displaceDownload(t)
+		d.reopen(t, size)
+		tx := d.begin(t, 0)
+		j := d.session.op.journal
+		var release func()
+		j.appendHook = func(string) error {
+			release = blockPartUnlinkForTest(t, filepath.Dir(d.part), filepath.Base(d.part))
+			return simulatedNoSpaceError()
+		}
+		t.Cleanup(func() { j.appendHook = nil })
+		err := attemptFirstRetryRecord(t, tx)
+		if release == nil {
+			t.Fatal("first record was never attempted")
+		}
+		release()
+		if _, statErr := os.Stat(d.part); statErr != nil {
+			t.Fatalf("expected blocked cleanup, got %v", statErr)
+		}
+		diag, ok := DiagnosticFor(err)
+		code, output := diag.Fault.OutputCode()
+		if !ok || diag.NativeErrorClass != NativeErrorNoSpace || !output ||
+			code != transferfault.OutputNoSpace || diag.Fault.Scope() != transferfault.ScopeOutputPause {
+			t.Fatalf("size %d: retry = %v, diagnostic = %+v, want volume-wide no space", size, err, diag)
+		}
 	}
 }
 
@@ -533,12 +627,7 @@ func TestPublicationRetryFirstRecordFailure(t *testing.T) {
 				}
 				return injected
 			}
-			var err error
-			if tc.size == 0 {
-				_, err = tx.Commit(ctx)
-			} else {
-				err = tx.WriteRange(ctx, 0, []byte{1})
-			}
+			err := attemptFirstRetryRecord(t, tx)
 			d.session.op.journal.appendHook = nil
 			if !errors.Is(err, injected) {
 				t.Fatalf("retry error = %v, want journal failure", err)

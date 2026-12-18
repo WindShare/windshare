@@ -252,8 +252,8 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 	if err != nil {
 		return err
 	}
-	firstRetryWrite := tx.stage.PendingRetry()
-	if err := tx.stage.WriteAt(data, int64(offset), publicFileMode); err != nil {
+	firstRetryWrite, err := tx.writeStageLocked(data, int64(offset))
+	if err != nil {
 		return wrapFileFault(ctx, transferfault.OutputStateIO, "write staged file range", err)
 	}
 	tx.accepted = merged
@@ -270,10 +270,19 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 	return nil
 }
 
+func (tx *fileTransaction) writeStageLocked(data []byte, offset int64) (firstRetryWrite bool, err error) {
+	firstRetryWrite = tx.stage.PendingRetry()
+	err = tx.stage.WriteAt(data, offset, publicFileMode)
+	if err != nil && firstRetryWrite && tx.stage.File() != nil {
+		// Only a successful exclusive create grants permission to undo a short write.
+		err = tx.abortRetryCreationLocked(err)
+	}
+	return firstRetryWrite, err
+}
+
 func (tx *fileTransaction) abortRetryCreationLocked(cause error) error {
-	cause = errors.Join(cause, tx.removeUnreferencedCreationLocked(), tx.stage.Close())
 	tx.session.traceCheckpointDecision(tx.binding.FileID(), "failed", "retry_creation", cause)
-	return cause
+	return tx.closeUnpublishedStageLocked(cause)
 }
 
 func (tx *fileTransaction) Accept(ctx context.Context) (transfer.FileProgress, error) {
@@ -603,14 +612,14 @@ func (tx *fileTransaction) settlePublishedLocked(warnings []transfer.FileMetadat
 	return settlement, nil
 }
 
-func (tx *fileTransaction) removeUnreferencedCreationLocked() error {
+func (tx *fileTransaction) removeUnreferencedCreationLocked() {
 	referenced, err := tx.session.op.journal.referencesStage(tx.canonicalPath)
 	if err != nil {
 		tx.session.traceStageCleanupFailure(tx.binding.FileID(), "journal_unavailable", err)
-		return err
+		return
 	}
 	if referenced {
-		return nil
+		return
 	}
 	if err := tx.stage.RemoveCreation(); err != nil {
 		reason := "remove_failed"
@@ -621,24 +630,31 @@ func (tx *fileTransaction) removeUnreferencedCreationLocked() error {
 			reason = "stage_displaced"
 		}
 		tx.session.traceStageCleanupFailure(tx.binding.FileID(), reason, err)
-		return err
 	}
-	return nil
+}
+
+func (tx *fileTransaction) closeUnpublishedStageLocked(cause error) error {
+	if tx.stage.File() != nil && tx.persistedGen == 0 && !errors.Is(cause, errStageSizeMismatch) {
+		tx.removeUnreferencedCreationLocked()
+	}
+	// A cleanup error must never downgrade a volume-wide failure to a file-local
+	// fault. Close remains authoritative when there was no earlier failure.
+	closeErr := tx.stage.Close()
+	if cause == nil {
+		return closeErr
+	}
+	if closeErr != nil {
+		tx.session.traceStageCleanupFailure(tx.binding.FileID(), "close_failed", closeErr)
+	}
+	return cause
 }
 
 func (tx *fileTransaction) closeStageForPauseLocked() error {
-	if tx.stage.File() == nil {
-		return tx.stage.Close()
-	}
 	var persistErr error
-	if tx.unpersistedBytes > 0 || (tx.persistedGen == 0 && !tx.accepted.IsEmpty()) {
+	if tx.stage.File() != nil && (tx.unpersistedBytes > 0 || (tx.persistedGen == 0 && !tx.accepted.IsEmpty())) {
 		persistErr = tx.persistLocked()
 	}
-	if tx.persistedGen == 0 && !errors.Is(persistErr, errStageSizeMismatch) {
-		// Cleanup must not turn a pause into a durability failure or mask ENOSPC.
-		_ = tx.removeUnreferencedCreationLocked()
-	}
-	return errors.Join(persistErr, tx.stage.Close())
+	return tx.closeUnpublishedStageLocked(persistErr)
 }
 
 func (tx *fileTransaction) Pause(ctx context.Context) (transfer.FileSettlement, error) {

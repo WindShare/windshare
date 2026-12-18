@@ -30,10 +30,36 @@ var errJournalTailDirty = errors.New("osfs: task journal tail rollback failed")
 // *os.File satisfies it directly; tests can wrap it to inject short writes or
 // rollback failures without simulating a full filesystem.
 type journalFile interface {
-	WriteAt(b []byte, off int64) (int, error)
+	io.ReaderAt
+	io.WriterAt
 	Truncate(size int64) error
 	Sync() error
 	Close() error
+}
+
+// A failed rollback stops all further appends, but only the attempted record
+// can add a stage reference missing from the applied journal state.
+type failedJournalAppend struct {
+	path             string
+	terminatorOffset int64
+}
+
+func (a *failedJournalAppend) mayReplay(file io.ReaderAt) (bool, error) {
+	// The journal has one writer and each append ends with its only newline.
+	// WriteAt can lose its acknowledgement even after writing the entire line.
+	// EOF before the terminator proves replay will discard this tail.
+	var last [1]byte
+	n, err := file.ReadAt(last[:], a.terminatorOffset)
+	if n == 0 && errors.Is(err, io.EOF) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if n != 1 || last[0] != '\n' {
+		return false, errJournalTailDirty
+	}
+	return true, nil
 }
 
 // taskJournal owns append-only persistence and compaction for one operation.
@@ -42,7 +68,7 @@ type taskJournal struct {
 	opDir          *containerfs.Dir
 	file           journalFile
 	offset         int64
-	tailDirty      bool
+	failedAppend   *failedJournalAppend
 	state          journalState
 	dirty          bool
 	unflushedCount int
@@ -174,24 +200,26 @@ func (j *taskJournal) lookupDelivered(fileID catalog.FileID, path string) (deliv
 	return entry, true
 }
 
-// referencesStage checks both forms of restart evidence under one lock.
-// A failed sync can leave a live record in memory. A failed rollback can
-// leave a complete record only on disk, so absence is then inconclusive.
+// An applied record survives a failed Sync in memory. Only an unapplied
+// append whose rollback failed needs additional evidence from disk.
 func (j *taskJournal) referencesStage(path string) (bool, error) {
 	if j == nil {
 		return false, fs.ErrClosed
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.tailDirty {
-		return false, errJournalTailDirty
-	}
 	if j.file == nil {
 		return false, fs.ErrClosed
 	}
 	_, publishing := j.state.publishing[path]
 	partial, found := j.state.partials[path]
-	return publishing || (found && !partial.pendingRetry()), nil
+	if publishing || (found && !partial.pendingRetry()) {
+		return true, nil
+	}
+	if j.failedAppend != nil && j.failedAppend.path == path {
+		return j.failedAppend.mayReplay(j.file)
+	}
+	return false, nil
 }
 
 func (j *taskJournal) lookupPartial(path string) (partialEntry, bool) {
@@ -332,7 +360,7 @@ func (j *taskJournal) writeRecordLocked(rec journalRecord) error {
 	if j.file == nil {
 		return fs.ErrClosed
 	}
-	if j.tailDirty {
+	if j.failedAppend != nil {
 		return errJournalTailDirty
 	}
 	if j.appendHook != nil {
@@ -348,11 +376,11 @@ func (j *taskJournal) writeRecordLocked(rec journalRecord) error {
 	if err == nil && n != len(line) {
 		err = io.ErrShortWrite
 	}
-	if err != nil {
-		return j.rollbackAppendLocked(err)
+	if err == nil {
+		err = j.state.apply(rec)
 	}
-	if err := j.state.apply(rec); err != nil {
-		return j.rollbackAppendLocked(err)
+	if err != nil {
+		return j.rollbackAppendLocked(rec.Path, len(line), err)
 	}
 	j.offset += int64(n)
 	j.state.lineCount++
@@ -385,9 +413,9 @@ func (j *taskJournal) finishAppendLocked(syncNow bool) error {
 // j.offset so a later append cannot concatenate onto a torn record and trap
 // corruption in the middle of state.log. If truncation itself fails, further
 // appends are refused so the torn bytes stay strictly at EOF for reopen.
-func (j *taskJournal) rollbackAppendLocked(cause error) error {
+func (j *taskJournal) rollbackAppendLocked(path string, lineBytes int, cause error) error {
 	if truncErr := j.file.Truncate(j.offset); truncErr != nil {
-		j.tailDirty = true
+		j.failedAppend = &failedJournalAppend{path: path, terminatorOffset: j.offset + int64(lineBytes) - 1}
 		return errors.Join(cause, truncErr, errJournalTailDirty)
 	}
 	return cause
@@ -487,7 +515,7 @@ func (j *taskJournal) compactLocked() error {
 		return renameErr
 	}
 	j.offset = int64(buf.Len())
-	j.tailDirty = false
+	j.failedAppend = nil
 	j.state.lineCount = lines
 	j.dirty = false
 	j.unflushedCount = 0

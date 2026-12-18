@@ -14,38 +14,6 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
-type settlementFaultJournalFile struct {
-	base      journalFile
-	writeHook func(base journalFile, b []byte, off int64) (int, error)
-	syncHook  func(base journalFile) error
-	closeHook func(base journalFile) error
-}
-
-func (f *settlementFaultJournalFile) WriteAt(b []byte, off int64) (int, error) {
-	if f.writeHook != nil {
-		return f.writeHook(f.base, b, off)
-	}
-	return f.base.WriteAt(b, off)
-}
-
-func (f *settlementFaultJournalFile) Truncate(size int64) error {
-	return f.base.Truncate(size)
-}
-
-func (f *settlementFaultJournalFile) Sync() error {
-	if f.syncHook != nil {
-		return f.syncHook(f.base)
-	}
-	return f.base.Sync()
-}
-
-func (f *settlementFaultJournalFile) Close() error {
-	if f.closeHook != nil {
-		return f.closeHook(f.base)
-	}
-	return f.base.Close()
-}
-
 func openSettlementTestSession(
 	t *testing.T,
 	root string,
@@ -151,7 +119,7 @@ func TestPauseTreeFailureCachesErrorWrapsOutputStateIOAndEmitsFailedTrace(t *tes
 	commitSmallSettlementFile(t, session, intent, rootAdm, 0x53, "dirty.bin")
 
 	syncErr := &fs.PathError{Op: "sync", Path: "state.log", Err: fs.ErrPermission}
-	wrapper := &settlementFaultJournalFile{
+	wrapper := &faultyJournalFile{
 		base:     op.journal.file,
 		syncHook: func(journalFile) error { return syncErr },
 	}
@@ -222,7 +190,7 @@ func TestFinalizeTreePartialFailureCachesErrorAndWrapsOutputStateIO(t *testing.T
 	}
 
 	syncErr := &fs.PathError{Op: "sync", Path: "state.log", Err: fs.ErrPermission}
-	wrapper := &settlementFaultJournalFile{
+	wrapper := &faultyJournalFile{
 		base:     op.journal.file,
 		syncHook: func(journalFile) error { return syncErr },
 	}
@@ -265,7 +233,7 @@ func TestFinalizeTreeSuccessCleanupFailureCachesErrorWrapsOutputStateIOAndMarksN
 	}
 
 	closeErr := &fs.PathError{Op: "close", Path: "state.log", Err: fs.ErrPermission}
-	wrapper := &settlementFaultJournalFile{
+	wrapper := &faultyJournalFile{
 		base: op.journal.file,
 		closeHook: func(base journalFile) error {
 			_ = base.Close()

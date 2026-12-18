@@ -150,9 +150,9 @@ func TestRecoveryJournalFlushesAppliedUpdateWithoutAppendingTwice(t *testing.T) 
 	d := prepareRecoveryCheckpoint(t, "partial")
 	j := d.session.op.journal
 	writes, syncs := 0, 0
-	j.file = &settlementFaultJournalFile{
-		base:      j.file,
-		writeHook: func(base journalFile, b []byte, off int64) (int, error) { writes++; return base.WriteAt(b, off) },
+	j.file = &faultyJournalFile{
+		base:        j.file,
+		writeAtHook: func(base journalFile, b []byte, off int64) (int, error) { writes++; return base.WriteAt(b, off) },
 		syncHook: func(base journalFile) error {
 			syncs++
 			if syncs == 1 {
