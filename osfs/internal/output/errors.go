@@ -28,6 +28,7 @@ var (
 	ErrUnsupportedOutput     = containerfs.ErrUnsupportedOutput
 	ErrNotDirectory          = containerfs.ErrNotDirectory
 	errStageDisplaced        = containerfs.ErrStageDisplaced
+	errStageSizeMismatch     = containerfs.ErrStageSizeMismatch
 	errPublicationUnverified = containerfs.ErrPublicationUnverified
 )
 

@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 )
 
@@ -73,6 +74,103 @@ func simulatedNoSpaceError() error {
 		return &os.PathError{Op: "write", Path: journalFileName, Err: syscall.Errno(112)}
 	}
 	return &os.PathError{Op: "write", Path: journalFileName, Err: syscall.ENOSPC}
+}
+
+func TestPausePreservesExternalStageGrowth(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		tree, checkpoint bool
+	}{
+		{"before first write", false, false},
+		{"session close before first write", true, false},
+		{"during failed checkpoint", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			auth, op, session, _, tx := openLargeFileTransactionForTest(t, t.TempDir(), 0x32, "file.bin", 1024)
+			defer auth.Close()
+			part := filepath.Join(op.opDir.Path(), tx.(*fileTransaction).stage.Name())
+			grow := func() {
+				t.Helper()
+				f, err := os.OpenFile(part, os.O_WRONLY|os.O_APPEND, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = f.WriteString("external")
+				if err := errors.Join(err, f.Close()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := "external"
+			var wantErr error
+			if tc.checkpoint {
+				if err := tx.WriteRange(ctx, 0, []byte("data")); err != nil {
+					t.Fatal(err)
+				}
+				want = "data" + want
+				wantErr = simulatedNoSpaceError()
+				op.journal.appendHook = func(string) error {
+					// The earlier checkpoint stat cannot authorize a later unlink.
+					grow()
+					return wantErr
+				}
+			} else {
+				grow()
+			}
+			var err error
+			if tc.tree {
+				_, err = session.PauseTree(ctx)
+			} else {
+				_, err = tx.Pause(ctx)
+			}
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("pause = %v, want %v", err, wantErr)
+			}
+			if got, err := os.ReadFile(part); err != nil || string(got) != want {
+				t.Fatalf("externally grown stage = %q, %v, want %q", got, err, want)
+			}
+			op.journal.appendHook = nil
+			if _, err := session.PauseTree(ctx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestPauseRetainsStageWhenJournalRollbackFails(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	const seed, name, size = 0x25, "file.bin", 1024
+	auth, op, session, sel, tx := openLargeFileTransactionForTest(t, root, seed, name, size)
+	defer auth.Close()
+	payload := []byte("payload")
+	if err := tx.WriteRange(ctx, 0, payload); err != nil {
+		t.Fatal(err)
+	}
+	op.journal.file = &faultyJournalFile{
+		base: op.journal.file,
+		writeAtHook: func(base journalFile, data []byte, off int64) (int, error) {
+			if _, err := base.WriteAt(data, off); err != nil {
+				return 0, err
+			}
+			// A lost acknowledgement can leave a complete, replayable record on disk.
+			return 0, errors.New("lost write acknowledgement")
+		},
+		truncateHook: func(journalFile, int64) error { return errors.New("rollback failed") },
+	}
+	if _, err := tx.Pause(ctx); !errors.Is(err, errJournalTailDirty) {
+		t.Fatalf("pause = %v, want dirty journal tail", err)
+	}
+	if _, err := session.PauseTree(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ranges := reopenReusableRangesForTest(t, root, sel, seed, name, size)
+	if got := rangeTotalBytes(ranges); got != uint64(len(payload)) {
+		t.Fatalf("resumed %d bytes, want %d", got, len(payload))
+	}
 }
 
 func TestPauseUncheckpointedStageCleanup(t *testing.T) {
@@ -163,6 +261,37 @@ func TestPauseUncheckpointedStageCleanup(t *testing.T) {
 		}
 		if _, err := session.PauseTree(ctx); err != nil {
 			t.Fatalf("PauseTree: %v", err)
+		}
+	})
+
+	t.Run("Pause removes writer bytes even without an accepted range", func(t *testing.T) {
+		auth, op, session, _, tx := openLargeFileTransactionForTest(t, t.TempDir(), 0x42, fileName, totalSize)
+		defer auth.Close()
+		// Model a short write below the transaction boundary. The file grew,
+		// but the transaction cannot acknowledge an incomplete range.
+		stage := &tx.(*fileTransaction).stage
+		if err := stage.WriteAt(payload[:32], 128, publicFileMode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.PauseTree(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if parts := partFilesInOpDirForTest(t, op.opDir.Path()); len(parts) != 0 {
+			t.Fatalf("unaccepted write left %v", parts)
+		}
+	})
+
+	t.Run("Pause retains stage when the journal is closed", func(t *testing.T) {
+		auth, op, session, _, _ := openLargeFileTransactionForTest(t, t.TempDir(), 0x43, fileName, totalSize)
+		defer auth.Close()
+		if err := op.journal.close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.PauseTree(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if parts := partFilesInOpDirForTest(t, op.opDir.Path()); len(parts) != 1 {
+			t.Fatalf("lost stage without journal evidence: %v", parts)
 		}
 	})
 
@@ -295,8 +424,13 @@ func TestPauseUncheckpointedStageCleanup(t *testing.T) {
 			return nil
 		}
 		release := blockPartUnlinkForTest(t, op.opDir.Path(), parts[0])
+		stream, err := diagnostics.NewStream(8, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth.diagnostics = stream.Sink()
 
-		_, err := tx.Pause(ctx)
+		_, err = tx.Pause(ctx)
 		if err == nil {
 			t.Fatal("expected Pause to fail with ENOSPC")
 		}
@@ -310,6 +444,18 @@ func TestPauseUncheckpointedStageCleanup(t *testing.T) {
 		release()
 		if got := partFilesInOpDirForTest(t, op.opDir.Path()); len(got) != 1 {
 			t.Fatalf("parts after blocked unlink = %v, want 1 (confirming unlink actually failed)", got)
+		}
+		select {
+		case rec := <-stream.Records():
+			p := rec.Payload()
+			if p.Get("runtime_operation").Text() != "cleanup_stage" || !p.Get("failed").Bool() ||
+				p.Get("native_error_class").Text() == "" ||
+				rec.Correlation().Get("file_id").Text() != diagnostics.Identity(tx.Binding().FileID().Bytes()).Text() ||
+				rec.Correlation().Get("receive_operation_id").Text() != diagnostics.Identity(op.intent.OperationID().Bytes()).Text() {
+				t.Fatalf("missing cleanup failure context: %v", rec)
+			}
+		default:
+			t.Fatal("missing cleanup failure trace")
 		}
 		op.journal.appendHook = nil
 		if _, err := session.PauseTree(ctx); err != nil {

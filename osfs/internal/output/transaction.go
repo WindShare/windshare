@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"os"
 	"slices"
 	"sync"
 	"time"
@@ -32,8 +31,6 @@ const (
 	stageRangeFingerprintDomain         = "windshare/stage-range-samples/v1\x00"
 	stageSampleBytes             uint64 = 4096
 )
-
-var errStageSizeMismatch = errors.New("osfs: staged file size does not match expected length")
 
 // samplePublicationFingerprint hashes the file size together with up to three
 // 4 KiB slices (head, middle, tail). It provides bounded O(1) reconciliation
@@ -176,17 +173,6 @@ func sampleStageRangesFingerprint(reader io.ReaderAt, ranges []content.Range) ([
 	return sum, nil
 }
 
-func verifyStagedFileSize(f *os.File, expected uint64) error {
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() < 0 || uint64(info.Size()) != expected {
-		return errStageSizeMismatch
-	}
-	return nil
-}
-
 type fileTransaction struct {
 	session       *Session
 	binding       transfer.MaterializedFileBinding
@@ -285,13 +271,7 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 }
 
 func (tx *fileTransaction) abortRetryCreationLocked(cause error) error {
-	// Before the first durable record, only the original writer can roll
-	// back the create. Preserve a replacement or externally resized file.
-	if err := verifyStagedFileSize(tx.stage.File(), maxRangeEnd(tx.accepted.Ranges())); err != nil {
-		cause = errors.Join(cause, err, tx.stage.Close())
-	} else {
-		cause = errors.Join(cause, tx.stage.AbortCreation())
-	}
+	cause = errors.Join(cause, tx.removeUnreferencedCreationLocked(), tx.stage.Close())
 	tx.session.traceCheckpointDecision(tx.binding.FileID(), "failed", "retry_creation", cause)
 	return cause
 }
@@ -465,7 +445,7 @@ func (tx *fileTransaction) prepareStageForPublishLocked(
 	ctx context.Context,
 	durablePublish bool,
 ) (publishingEntry, []transfer.FileMetadataWarning, error) {
-	if err := verifyStagedFileSize(tx.stage.File(), tx.exactSize); err != nil {
+	if err := tx.stage.VerifySize(tx.exactSize); err != nil {
 		// Detach the corrupted stage so PauseTree does not checkpoint an
 		// externally resized .part after Commit refuses to publish it.
 		_ = tx.stage.Close()
@@ -623,27 +603,40 @@ func (tx *fileTransaction) settlePublishedLocked(warnings []transfer.FileMetadat
 	return settlement, nil
 }
 
-func (tx *fileTransaction) hasJournalPartialLocked() bool {
-	if tx.session == nil || tx.session.op == nil || tx.session.op.journal == nil {
-		return false
+func (tx *fileTransaction) removeUnreferencedCreationLocked() error {
+	referenced, err := tx.session.op.journal.referencesStage(tx.canonicalPath)
+	if err != nil {
+		tx.session.traceStageCleanupFailure(tx.binding.FileID(), "journal_unavailable", err)
+		return err
 	}
-	_, ok := tx.session.op.journal.lookupPartial(tx.canonicalPath)
-	return ok
+	if referenced {
+		return nil
+	}
+	if err := tx.stage.RemoveCreation(); err != nil {
+		reason := "remove_failed"
+		switch {
+		case errors.Is(err, errStageSizeMismatch):
+			reason = "stage_resized"
+		case errors.Is(err, errStageDisplaced):
+			reason = "stage_displaced"
+		}
+		tx.session.traceStageCleanupFailure(tx.binding.FileID(), reason, err)
+		return err
+	}
+	return nil
 }
 
-func (tx *fileTransaction) persistAndCloseForPauseLocked() error {
+func (tx *fileTransaction) closeStageForPauseLocked() error {
+	if tx.stage.File() == nil {
+		return tx.stage.Close()
+	}
 	var persistErr error
-	if tx.stage.File() != nil && (tx.unpersistedBytes > 0 || (tx.persistedGen == 0 && !tx.accepted.IsEmpty())) {
+	if tx.unpersistedBytes > 0 || (tx.persistedGen == 0 && !tx.accepted.IsEmpty()) {
 		persistErr = tx.persistLocked()
 	}
-	if tx.persistedGen == 0 && tx.stage.File() != nil && tx.stage.Dir() != nil &&
-		!errors.Is(persistErr, errStageSizeMismatch) && !tx.hasJournalPartialLocked() {
-		// No journal partial record references this freshly created .part file
-		// (either zero ranges were accepted or the first checkpoint failed before
-		// applying a partial record, e.g. ENOSPC). Unlink best-effort so pausing
-		// on a full volume does not leak space without turning transient unlink
-		// failures into durability errors or masking the original persistErr.
-		_ = containerfs.UnlinkVerifiedFile(tx.stage.Dir(), tx.stage.Name(), tx.stage.File())
+	if tx.persistedGen == 0 && !errors.Is(persistErr, errStageSizeMismatch) {
+		// Cleanup must not turn a pause into a durability failure or mask ENOSPC.
+		_ = tx.removeUnreferencedCreationLocked()
 	}
 	return errors.Join(persistErr, tx.stage.Close())
 }
@@ -657,7 +650,7 @@ func (tx *fileTransaction) Pause(ctx context.Context) (transfer.FileSettlement, 
 	if tx.settled {
 		return transfer.FileSettlement{}, transfer.ErrInvalidOutputBinding
 	}
-	if persistErr := tx.persistAndCloseForPauseLocked(); persistErr != nil {
+	if persistErr := tx.closeStageForPauseLocked(); persistErr != nil {
 		tx.settled = true
 		// Detach the closed transaction so a subsequent PauseTree does not
 		// re-enter Pause and turn a durability error into an invalid-binding fault.
@@ -689,7 +682,7 @@ func (tx *fileTransaction) pauseForSessionClose() error {
 	if tx.settled {
 		return nil
 	}
-	persistErr := tx.persistAndCloseForPauseLocked()
+	persistErr := tx.closeStageForPauseLocked()
 	tx.settled = true
 	tx.session.releaseActiveFile(tx.canonicalPath, tx)
 	if persistErr != nil {

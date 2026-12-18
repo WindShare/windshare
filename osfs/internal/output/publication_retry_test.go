@@ -465,6 +465,46 @@ func TestPublicationRetryAfterPublishFailure(t *testing.T) {
 	}
 }
 
+func TestPublicationRetryRetainsStageAfterJournalSyncFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size uint64
+	}{
+		{"first range", 1},
+		{"empty publish", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := displaceDownload(t)
+			d.reopen(t, tc.size)
+			tx := d.begin(t, 0)
+			j := d.session.op.journal
+			injected := errors.New("sync failed after append")
+			wrapper := &settlementFaultJournalFile{
+				base:     j.file,
+				syncHook: func(journalFile) error { return injected },
+			}
+			j.file = wrapper
+			var err error
+			if tc.size == 0 {
+				_, err = tx.Commit(t.Context())
+			} else {
+				err = tx.WriteRange(t.Context(), 0, []byte{1})
+			}
+			wrapper.syncHook = nil
+			if !errors.Is(err, injected) {
+				t.Fatalf("first record = %v, want sync failure", err)
+			}
+			if _, err := os.Stat(d.part); err != nil {
+				t.Fatalf("lost stage after applied record: %v", err)
+			}
+			d.reopen(t, tc.size)
+			if _, err := d.begin(t, tc.size).Commit(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestPublicationRetryFirstRecordFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

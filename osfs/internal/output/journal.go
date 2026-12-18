@@ -174,6 +174,26 @@ func (j *taskJournal) lookupDelivered(fileID catalog.FileID, path string) (deliv
 	return entry, true
 }
 
+// referencesStage checks both forms of restart evidence under one lock.
+// A failed sync can leave a live record in memory. A failed rollback can
+// leave a complete record only on disk, so absence is then inconclusive.
+func (j *taskJournal) referencesStage(path string) (bool, error) {
+	if j == nil {
+		return false, fs.ErrClosed
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.tailDirty {
+		return false, errJournalTailDirty
+	}
+	if j.file == nil {
+		return false, fs.ErrClosed
+	}
+	_, publishing := j.state.publishing[path]
+	partial, found := j.state.partials[path]
+	return publishing || (found && !partial.pendingRetry()), nil
+}
+
 func (j *taskJournal) lookupPartial(path string) (partialEntry, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()

@@ -127,17 +127,14 @@ func newPartialEntry(binding transfer.MaterializedFileBinding, path, partName st
 	}
 }
 
-// Generation zero has no checkpoint. Its part name is a guarded slot, not
-// evidence that any file found there belongs to this download.
+// A pending retry reserves a slot without claiming any data in it.
+func (p partialEntry) pendingRetry() bool {
+	return p.BlockedReason == 0 && p.CheckpointGen == 0 && len(p.Ranges) == 0
+}
+
 func (p partialEntry) requiresExclusiveCreate() bool {
-	switch p.BlockedReason {
-	case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockPublicationAmbiguous:
-		return true
-	case 0:
-		return p.CheckpointGen == 0 && len(p.Ranges) == 0
-	default:
-		return false
-	}
+	return p.pendingRetry() || p.BlockedReason == transfer.ItemBlockOwnedObjectUnknown ||
+		p.BlockedReason == transfer.ItemBlockPublicationAmbiguous
 }
 
 // publishingEntry records a completed staged file just before its no-replace

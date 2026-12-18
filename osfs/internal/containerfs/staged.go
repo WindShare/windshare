@@ -64,17 +64,21 @@ func NumberedDirIdentity(number uint64) DirIdentity {
 	}
 }
 
+// Reopened stages have no exclusive-create history in this writer.
+const unknownCreationSize int64 = -1
+
 // StagedFile binds a directory entry name to its open file handle so writes,
 // verified unlinks, and atomic no-replace publications never follow a displaced
 // entry to an unrelated file.
 type StagedFile struct {
-	dir  *Dir
-	name string
-	file *os.File
+	dir          *Dir
+	name         string
+	file         *os.File
+	creationSize int64
 }
 
 func NewStagedFile(dir *Dir, name string, file *os.File) StagedFile {
-	return StagedFile{dir: dir, name: name, file: file}
+	return StagedFile{dir: dir, name: name, file: file, creationSize: unknownCreationSize}
 }
 
 func (s *StagedFile) Dir() *Dir      { return s.dir }
@@ -103,30 +107,57 @@ func (s *StagedFile) EnsureWriter(mode fs.FileMode) error {
 		return err
 	}
 	s.file = file
+	s.creationSize = 0
 	return nil
 }
 
 func (s *StagedFile) WriteAt(data []byte, offset int64, mode fs.FileMode) error {
-	if s.file != nil {
-		_, err := s.file.WriteAt(data, offset)
-		return err
+	firstRetryWrite := s.file == nil
+	if firstRetryWrite {
+		if err := s.EnsureWriter(mode); err != nil {
+			return err
+		}
 	}
-	if err := s.EnsureWriter(mode); err != nil {
-		return err
+	n, err := s.file.WriteAt(data, offset)
+	// A short write on a full volume can extend the file without adding any
+	// accepted ranges. Only bytes reported by this writer explain that growth.
+	if n > 0 && s.creationSize != unknownCreationSize {
+		s.creationSize = max(s.creationSize, offset+int64(n))
 	}
-	if _, err := s.file.WriteAt(data, offset); err != nil {
-		// A failed first write has no accepted ranges. Keep the guarded slot
-		// retryable, but never remove an entry that displaced our writer.
+	if err != nil && firstRetryWrite {
 		return errors.Join(err, s.AbortCreation())
+	}
+	return err
+}
+
+func (s *StagedFile) VerifySize(expected uint64) error {
+	info, err := s.file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 0 || uint64(info.Size()) != expected {
+		return ErrStageSizeMismatch
 	}
 	return nil
 }
 
-func (s *StagedFile) AbortCreation() error {
+// RemoveCreation leaves Close to the caller so best-effort cleanup can never
+// mask a writer close failure. A matching handle alone cannot exclude a resize.
+func (s *StagedFile) RemoveCreation() error {
 	if s.file == nil {
-		return s.Close()
+		return nil
 	}
-	return errors.Join(UnlinkVerifiedFile(s.dir, s.name, s.file), s.Close())
+	if s.creationSize == unknownCreationSize {
+		return fs.ErrInvalid
+	}
+	if err := s.VerifySize(uint64(s.creationSize)); err != nil {
+		return err
+	}
+	return s.Retire()
+}
+
+func (s *StagedFile) AbortCreation() error {
+	return errors.Join(s.RemoveCreation(), s.Close())
 }
 
 // Retire removes the staged file only when it still identifies this writer.

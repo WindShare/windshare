@@ -103,10 +103,10 @@ func emitTrace(sink diagnostics.Sink, ev traceEvent) {
 	sink.Emit(diagnostics.New("filesystem_output", fields).Correlate(correlation))
 }
 
-func (s *Session) recoveryTrace(fileID catalog.FileID) traceEvent {
+func (s *Session) fileTrace(fileID catalog.FileID, operation string) traceEvent {
 	return traceEvent{
 		component:    "file",
-		operation:    "recover_file",
+		operation:    operation,
 		operationID:  s.intent.OperationID(),
 		intentDigest: s.intent.Digest(),
 		sessionID:    s.sessionID,
@@ -115,15 +115,24 @@ func (s *Session) recoveryTrace(fileID catalog.FileID) traceEvent {
 }
 
 func (s *Session) revisionTrace(desc content.FileRevisionDescriptor, previous content.FileRevision, reason content.RevisionComparisonReason) traceEvent {
-	event := s.recoveryTrace(desc.FileID())
+	event := s.fileTrace(desc.FileID(), "recover_file")
 	event.previousRevision = previous
 	event.currentRevision = desc.FileRevision()
 	event.recoveryReason = reason
 	return event
 }
 
+func (s *Session) traceStageCleanupFailure(fileID catalog.FileID, reason string, err error) {
+	event := s.fileTrace(fileID, "cleanup_stage")
+	event.decision = reason
+	event.failed = true
+	event.failureStage = FailureClose
+	event.nativeClass, _ = ClassifyNativeError(err)
+	emitTrace(s.authority.diagnostics, event)
+}
+
 func (s *Session) traceCheckpointDecision(fileID catalog.FileID, decision, checkpointDecision string, err error) {
-	event := s.recoveryTrace(fileID)
+	event := s.fileTrace(fileID, "recover_file")
 	event.decision = decision
 	event.checkpointDecision = checkpointDecision
 	if err != nil {
