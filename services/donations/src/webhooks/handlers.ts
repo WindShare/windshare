@@ -16,24 +16,19 @@ import {
   logWebhookReceived,
   logWebhookRejected,
 } from '../log'
-import {
-  MAX_DISPLAY_NAME_CODEPOINTS,
-  MAX_MESSAGE_CODEPOINTS,
-  type CommitDonationInput,
-  type CommitDonationResult,
-  type CryptoCheckoutIntent,
-  type DonationProvider,
+import type {
+  CommitDonationInput,
+  CommitDonationResult,
+  CryptoCheckoutIntent,
+  DonationProvider,
 } from '../model'
 import {
   lookupAfdianSponsorName,
   queryAfdianOrders,
   type FetchLike,
 } from '../providers'
-import {
-  parseFixedPointAmount,
-  sanitizeAndTruncatePlainText,
-  type ParsedMoney,
-} from '../sanitize'
+import { parseFixedPointAmount, type ParsedMoney } from '../sanitize'
+import { preparePublicSubmission } from '../wall/review'
 import {
   constantTimeEqual,
   isSupportedKofiType,
@@ -119,12 +114,10 @@ export function toAfdianCommitInput(
   return {
     provider: 'afdian',
     externalId: order.outTradeNo,
-    displayName: sanitizeAndTruncatePlainText(rawDisplayName, MAX_DISPLAY_NAME_CODEPOINTS),
+    submission: preparePublicSubmission(rawDisplayName, order.remark),
     amountMinor: money.amountMinor,
     currency: money.currency,
     minorDigits: money.minorDigits,
-    message: sanitizeAndTruncatePlainText(order.remark, MAX_MESSAGE_CODEPOINTS),
-    isPublic: true,
     donatedAt: order.donatedAt,
   }
 }
@@ -336,24 +329,17 @@ export async function handleKofiWebhook(
     return jsonResponse({ error: 'invalid_amount' }, 400, NO_STORE_HEADERS)
   }
 
-  const displayName = payload.isPublic
-    ? sanitizeAndTruncatePlainText(payload.fromName, MAX_DISPLAY_NAME_CODEPOINTS)
-    : null
-  const message = payload.isPublic
-    ? sanitizeAndTruncatePlainText(payload.message, MAX_MESSAGE_CODEPOINTS)
-    : null
-
   await commitDonationToWall(
     env,
     {
       provider: 'kofi',
       externalId: payload.kofiTransactionId,
-      displayName,
+      submission: payload.isPublic
+        ? preparePublicSubmission(payload.fromName, payload.message)
+        : { kind: 'private' },
       amountMinor: money.amountMinor,
       currency: money.currency,
       minorDigits: money.minorDigits,
-      message,
-      isPublic: payload.isPublic,
       donatedAt: payload.donatedAt,
     },
     deps.nowSec(),
@@ -445,12 +431,10 @@ export async function handleNowPaymentsWebhook(
     {
       provider: 'nowpayments',
       externalId: ipn.paymentId,
-      displayName: intent?.displayName ?? null,
+      submission: preparePublicSubmission(intent?.displayName ?? null, intent?.message ?? null),
       amountMinor: money.amountMinor,
       currency: money.currency,
       minorDigits: money.minorDigits,
-      message: intent?.message ?? null,
-      isPublic: true,
       donatedAt: ipn.donatedAt,
     },
     now,

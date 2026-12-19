@@ -27,7 +27,7 @@ import {
   hmacSha512Hex,
   md5Hex,
 } from '../src/verify'
-import { wallTextReviewReason } from '../src/wall/review'
+import { preparePublicSubmission } from '../src/wall/review'
 import { determineInitialVisibility } from '../src/wall/visibility'
 import { computePublicWallEtag } from '../src/wall-store'
 import { createUnreachableSuperShareNamespace } from './wall-harness'
@@ -122,27 +122,23 @@ describe('donations worker scaffold', () => {
     expect(bidiPhone).toBe('13812345678')
     expect(separatorPhone).toBe('138 1234 5678')
 
-    expect(wallTextReviewReason(null, bidiUrl)).toBe('url_detected')
-    expect(wallTextReviewReason(null, softHyphenUrl)).toBe('url_detected')
-    expect(wallTextReviewReason(null, bidiEmail)).toBe('pii_detected')
-    expect(wallTextReviewReason(null, bidiPhone)).toBe('pii_detected')
-    expect(wallTextReviewReason(null, separatorPhone)).toBe('pii_detected')
+    expect(preparePublicSubmission(null, bidiUrl).reviewReason).toBe('url_detected')
+    expect(preparePublicSubmission(null, softHyphenUrl).reviewReason).toBe('url_detected')
+    expect(preparePublicSubmission(null, bidiEmail).reviewReason).toBe('pii_detected')
+    expect(preparePublicSubmission(null, bidiPhone).reviewReason).toBe('pii_detected')
+    expect(preparePublicSubmission(null, separatorPhone).reviewReason).toBe('pii_detected')
 
     const config = defaultDonationConfig()
     expect(determineInitialVisibility({
       amountMinor: MIN_PUBLIC_USD_MINOR,
       currency: 'USD',
-      displayName: sanitizeAndTruncatePlainText('\u202EAlice', 32),
-      message: bidiUrl,
-      isPublic: true,
+      submission: preparePublicSubmission('\u202EAlice', bidiUrl),
       config,
     })).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     expect(determineInitialVisibility({
       amountMinor: MIN_PUBLIC_CNY_MINOR,
       currency: 'CNY',
-      displayName: 'Bob',
-      message: bidiPhone,
-      isPublic: true,
+      submission: preparePublicSubmission('Bob', bidiPhone),
       config,
     })).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
   })

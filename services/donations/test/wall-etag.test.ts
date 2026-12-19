@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { PublicWallResponse } from '../src/model'
+import { preparePublicSubmission } from '../src/wall/review'
 import { computePublicWallEtag, matchesIfNoneMatch } from '../src/wall-store'
 import { createInMemoryWallStoreWithDb, createWallStoreFromDb } from './wall-harness'
 
@@ -34,12 +35,10 @@ describe('public wall strong ETag representation binding', () => {
     const committed = store.commitDonation({
       provider: 'kofi',
       externalId: 'KOFI-ETAG-UNIT-1',
-      displayName: 'Alice',
+      submission: preparePublicSubmission('Alice', 'Keep shipping!'),
       amountMinor: 2500,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Keep shipping!',
-      isPublic: true,
       donatedAt: 1_760_000_100,
     }, 1_760_000_100)
     expect(committed.outcome).toBe('inserted')

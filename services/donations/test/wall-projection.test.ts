@@ -3,6 +3,7 @@ import {
   PUBLIC_WALL_LIMIT,
   type PublicWallResponse,
 } from '../src/model'
+import { preparePublicSubmission } from '../src/wall/review'
 import {
   PUBLIC_WALL_RANKABLE_SQL,
   PUBLIC_WALL_RECENT_SQL,
@@ -43,12 +44,10 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     const whale = store.commitDonation({
       provider: 'afdian',
       externalId: 'WHALE-1',
-      displayName: 'Founding Whale',
+      submission: preparePublicSubmission('Founding Whale', 'Keep building!'),
       amountMinor: 500_000,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'Keep building!',
-      isPublic: true,
       donatedAt: 1000,
     }, 1000)
 
@@ -56,12 +55,10 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
       store.commitDonation({
         provider: 'kofi',
         externalId: `small-${i}`,
-        displayName: `Donor ${i}`,
+        submission: preparePublicSubmission(`Donor ${i}`, `Note ${i}`),
         amountMinor: 500 + (i === 5 ? 10_000 : 0),
         currency: 'USD',
         minorDigits: 2,
-        message: `Note ${i}`,
-        isPublic: true,
         donatedAt: 2000 + i,
       }, 2000 + i)
     }
@@ -99,23 +96,19 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     coldStore.commitDonation({
       provider: 'kofi',
       externalId: 'inc-small',
-      displayName: 'Incremental Small',
+      submission: preparePublicSubmission('Incremental Small', null),
       amountMinor: 600,
       currency: 'USD',
       minorDigits: 2,
-      message: null,
-      isPublic: true,
       donatedAt: 3000,
     }, 3000)
     coldStore.commitDonation({
       provider: 'afdian',
       externalId: 'whale-upgrade',
-      displayName: '  Ｆｏｕｎｄｉｎｇ Ｗｈａｌｅ ',
+      submission: preparePublicSubmission('  Ｆｏｕｎｄｉｎｇ Ｗｈａｌｅ ', 'Doubling down!'),
       amountMinor: 800_000,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'Doubling down!',
-      isPublic: true,
       donatedAt: 3005,
     }, 3005)
     const manual = coldStore.createManualDonation({
@@ -134,12 +127,10 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
       {
         provider: 'afdian',
         externalId: 'batch-pub-1',
-        displayName: 'Batch Supporter',
+        submission: preparePublicSubmission('Batch Supporter', null),
         amountMinor: 2_000,
         currency: 'CNY',
         minorDigits: 2,
-        message: null,
-        isPublic: true,
         donatedAt: 3015,
       },
     ], 3015)
@@ -151,7 +142,7 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     expect(updatedWall.entries).toHaveLength(PUBLIC_WALL_LIMIT)
     expect(updatedWall.entries[0]?.displayName).toBe('Batch Supporter')
     expect(updatedWall.topSupporters.map(e => ({ name: e.displayName, amount: e.amountMinor }))).toEqual([
-      { name: '  Ｆｏｕｎｄｉｎｇ Ｗｈａｌｅ ', amount: 800_000 },
+      { name: 'Ｆｏｕｎｄｉｎｇ Ｗｈａｌｅ', amount: 800_000 },
       { name: 'OnChain Patron', amount: 90_000 },
       { name: 'Donor 5', amount: 10_500 },
     ])
@@ -165,12 +156,10 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
       store.commitDonation({
         provider: 'kofi',
         externalId: String(index),
-        displayName,
+        submission: preparePublicSubmission(displayName, null),
         amountMinor: 5000 - index * 500,
         currency: 'USD',
         minorDigits: 2,
-        message: null,
-        isPublic: true,
         donatedAt: 100 + index,
       }, 100 + index)
     }
@@ -189,12 +178,10 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     store.commitDonation({
       provider: 'kofi',
       externalId: 'pub-base',
-      displayName: 'Base Donor',
+      submission: preparePublicSubmission('Base Donor', 'Public'),
       amountMinor: 2_000,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Public',
-      isPublic: true,
       donatedAt: 1000,
     }, 1000)
 
@@ -212,12 +199,10 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     const priv = observedStore.commitDonation({
       provider: 'kofi',
       externalId: 'priv-1',
-      displayName: 'Private',
+      submission: { kind: 'private' },
       amountMinor: 100_000,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Secret',
-      isPublic: false,
       donatedAt: 1010,
     }, 1010)
     expect(priv.record.visibility.kind).toBe('private_donor')
@@ -225,12 +210,10 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     const below = observedStore.commitDonation({
       provider: 'kofi',
       externalId: 'below-1',
-      displayName: 'Tiny',
+      submission: preparePublicSubmission('Tiny', null),
       amountMinor: 100,
       currency: 'USD',
       minorDigits: 2,
-      message: null,
-      isPublic: true,
       donatedAt: 1020,
     }, 1020)
     expect(below.record.visibility.kind).toBe('below_threshold')
@@ -238,12 +221,10 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     const pending = observedStore.commitDonation({
       provider: 'afdian',
       externalId: 'pending-url',
-      displayName: 'Link Donor',
+      submission: preparePublicSubmission('Link Donor', 'https://example.org'),
       amountMinor: 50_000,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'https://example.org',
-      isPublic: true,
       donatedAt: 1030,
     }, 1030)
     expect(pending.record.visibility.kind).toBe('pending_review')
@@ -257,23 +238,19 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
       {
         provider: 'kofi',
         externalId: 'same-batch-priv',
-        displayName: 'Temp',
+        submission: preparePublicSubmission('Temp', 'Temp'),
         amountMinor: 5_000,
         currency: 'USD',
         minorDigits: 2,
-        message: 'Temp',
-        isPublic: true,
         donatedAt: 1060,
       },
       {
         provider: 'kofi',
         externalId: 'same-batch-priv',
-        displayName: null,
+        submission: { kind: 'private' },
         amountMinor: 5_000,
         currency: 'USD',
         minorDigits: 2,
-        message: null,
-        isPublic: false,
         donatedAt: 1060,
       },
     ], 1060)
@@ -312,12 +289,10 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     ].map(item => store.commitDonation({
       provider: 'kofi',
       externalId: item.ext,
-      displayName: item.name,
+      submission: preparePublicSubmission(item.name, null),
       amountMinor: item.minor,
       currency: 'USD',
       minorDigits: 2,
-      message: null,
-      isPublic: true,
       donatedAt: item.at,
     }, item.at).record)
 
@@ -372,12 +347,10 @@ describe('PublicWallProjectionStore self-healing and transaction safety', () => 
     store.commitDonation({
       provider: 'kofi',
       externalId: 'seed-1',
-      displayName: 'Alice',
+      submission: preparePublicSubmission('Alice', 'Hello'),
       amountMinor: 25_000,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Hello',
-      isPublic: true,
       donatedAt: 1000,
     }, 1000)
     const original = store.getPublicWallSnapshot()
@@ -460,12 +433,10 @@ describe('PublicWallProjectionStore self-healing and transaction safety', () => 
     writeRecoveryStore.commitDonation({
       provider: 'kofi',
       externalId: 'seed-2',
-      displayName: 'Bob',
+      submission: preparePublicSubmission('Bob', null),
       amountMinor: 30_000,
       currency: 'USD',
       minorDigits: 2,
-      message: null,
-      isPublic: true,
       donatedAt: 1010,
     }, 1010)
     expect(logs).toContainEqual({
@@ -518,12 +489,10 @@ describe('PublicWallProjectionStore self-healing and transaction safety', () => 
     expect(() => store.commitDonation({
       provider: 'kofi',
       externalId: 'tx-rollback-1',
-      displayName: 'Uncommitted',
+      submission: preparePublicSubmission('Uncommitted', null),
       amountMinor: 99_000,
       currency: 'USD',
       minorDigits: 2,
-      message: null,
-      isPublic: true,
       donatedAt: 1000,
     }, 1000)).toThrow('simulated commit failure')
 

@@ -12,10 +12,16 @@ import {
   convertV4MiniflareOptions,
 } from 'miniflare'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import type {
-  AdminDonationsPage, CodeBatch, CodePage, CodePreview, CreatedCodes,
-  DonationRecord,
-  PublicWallResponse,
+import {
+  MAX_DISPLAY_NAME_CODEPOINTS,
+  MAX_MESSAGE_CODEPOINTS,
+  type AdminDonationsPage,
+  type CodeBatch,
+  type CodePage,
+  type CodePreview,
+  type CreatedCodes,
+  type DonationRecord,
+  type PublicWallResponse,
 } from '../src/model'
 import { computeNowPaymentsSignature } from '../src/verify'
 
@@ -247,6 +253,22 @@ async function fetchAdminDonations(cookiePair: string, query?: Record<string, st
   return await response.json() as AdminDonationsPage
 }
 
+async function expectOverlongCheckoutTextRejected(): Promise<void> {
+  for (const fields of [
+    { displayName: '👍'.repeat(MAX_DISPLAY_NAME_CODEPOINTS + 1) },
+    { message: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 10) + '13812345678' },
+  ]) {
+    const rejected = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/donations/crypto-intents`, {
+      method: 'POST',
+      headers: { Origin: ALLOWED_ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.10' },
+      body: JSON.stringify({ amountUsd: '10', ...fields }),
+    })
+    expect(rejected.status).toBe(400)
+    expect(await rejected.json()).toEqual({ error: 'invalid_wall_text' })
+  }
+  expect(outbound.nowPaymentsInvoiceCalls).toBe(0)
+}
+
 describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
   it('handles crypto intent creation, NOWPayments IPN lifecycle, concurrent idempotency, and wall ETag caching', async () => {
     const initialWall = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/donations/wall`)
@@ -282,6 +304,8 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
       body: JSON.stringify({ amountUsd: '10', message: 'a'.repeat(9000) }),
     })
     expect(oversized.status).toBe(413)
+
+    await expectOverlongCheckoutTextRejected()
 
     // Valid crypto checkout intent calls NOWPayments /v1/invoice.
     const intentRes = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/donations/crypto-intents`, {

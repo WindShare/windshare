@@ -18,6 +18,7 @@ import {
   normalizeSupporterNameKey,
   selectTopSupporters,
 } from '../src/wall/ranking'
+import { preparePublicSubmission } from '../src/wall/review'
 import { computePublicWallProjectionFingerprint } from '../src/wall-projection'
 import { createInMemoryWallStore } from './wall-harness'
 
@@ -203,12 +204,10 @@ describe('WallStore long-term Top 3 persistence and manual donations', () => {
     const founding = store.commitDonation({
       provider: 'afdian',
       externalId: 'EARLY-BIG',
-      displayName: 'Founding Patron',
+      submission: preparePublicSubmission('Founding Patron', 'Keep shipping!'),
       amountMinor: 88_800,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'Keep shipping!',
-      isPublic: true,
       donatedAt: 1000,
     }, 1000)
 
@@ -246,12 +245,10 @@ describe('WallStore long-term Top 3 persistence and manual donations', () => {
       store.commitDonation({
         provider: 'kofi',
         externalId: `small-${i}`,
-        displayName: `Recent ${i}`,
+        submission: preparePublicSubmission(`Recent ${i}`, null),
         amountMinor: 500 + (i === 10 ? 5000 : 0), // Recent 10 gave $55 (#3)
         currency: 'USD',
         minorDigits: 2,
-        message: null,
-        isPublic: true,
         donatedAt: 2000 + i,
       }, 2000 + i)
     }

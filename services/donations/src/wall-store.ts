@@ -334,21 +334,17 @@ export class WallStore {
       const existingRecord = rowToDonationRecord(existing)
       // Authoritative provider privacy overrides any pre-existing non-private record
       // (e.g. a manual entry published before a delayed private Ko-fi webhook arrived).
-      if (!input.isPublic && existingRecord.visibility.kind !== 'private_donor') {
+      if (input.submission.kind === 'private' && existingRecord.visibility.kind !== 'private_donor') {
         return this.redactExistingDonationAsPrivateInTx(existingRecord, existingRecord.visibility.kind)
       }
       return { outcome: 'deduplicated', record: existingRecord }
     }
 
-    // Enforce privacy invariant at the persistence boundary even if a caller passes text.
-    const displayName = input.isPublic ? input.displayName : null
-    const message = input.isPublic ? input.message : null
+    const text = input.submission.kind === 'public' ? input.submission : null
     const visibility = determineInitialVisibility({
       amountMinor: input.amountMinor,
       currency: input.currency,
-      displayName,
-      message,
-      isPublic: input.isPublic,
+      submission: input.submission,
       config,
     })
     const donatedAt = clampDonatedAt(input.donatedAt, nowSec)
@@ -356,11 +352,11 @@ export class WallStore {
       id: generateUrlSafeId(12),
       provider: input.provider,
       externalId: input.externalId,
-      displayName,
+      displayName: text?.displayName ?? null,
       amountMinor: input.amountMinor,
       currency: input.currency,
       minorDigits: input.minorDigits,
-      message,
+      message: text?.message ?? null,
       visibility,
       donatedAt,
     }

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { DonationsEnv } from '../src/env'
 import { decodeAdminCursor, encodeAdminCursor, type DonationRecord } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
+import { preparePublicSubmission } from '../src/wall/review'
 import {
   createInMemoryWallStore,
   createUnreachableSuperShareNamespace,
@@ -38,12 +39,10 @@ describe('admin donations cursor validation and pagination', () => {
       store.commitDonation({
         provider: 'kofi',
         externalId: `cur-${i}`,
-        displayName: `Donor ${i}`,
+        submission: preparePublicSubmission(`Donor ${i}`, null),
         amountMinor: 500,
         currency: 'USD',
         minorDigits: 2,
-        message: null,
-        isPublic: true,
         donatedAt: now + i,
       }, now + i)
     }

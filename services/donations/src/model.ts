@@ -64,10 +64,11 @@ export function isKnownCurrency(currency: string): currency is KnownCurrency {
   return Object.hasOwn(KNOWN_CURRENCY_DECIMALS, currency)
 }
 
+export type TextReviewReason = 'url_detected' | 'pii_detected'
+
 export type PendingReviewReason =
   | 'moderation_mode'
-  | 'url_detected'
-  | 'pii_detected'
+  | TextReviewReason
   | 'unsupported_currency'
 
 export type RestorableVisibility =
@@ -162,15 +163,23 @@ export type VisibilityTransitionResult =
   | { readonly ok: true; readonly next: WallVisibility }
   | { readonly ok: false; readonly code: 'private_donor_immutable' | 'invalid_transition' }
 
+// Public consent allows evaluation under the wall policy. Private submissions carry no donor text.
+export interface PublicWallSubmission {
+  readonly kind: 'public'
+  readonly displayName: string | null
+  readonly message: string | null
+  readonly reviewReason: TextReviewReason | null
+}
+
+export type WallSubmission = PublicWallSubmission | { readonly kind: 'private' }
+
 export interface CommitDonationInput {
   readonly provider: DonationProvider
   readonly externalId: string
-  readonly displayName: string | null
+  readonly submission: WallSubmission
   readonly amountMinor: number
   readonly currency: string
   readonly minorDigits: number
-  readonly message: string | null
-  readonly isPublic: boolean
   readonly donatedAt: number | null
 }
 

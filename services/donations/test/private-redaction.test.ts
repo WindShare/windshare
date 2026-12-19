@@ -4,6 +4,7 @@ import { IDEMPOTENCY_KEY_HEADER } from '../src/idempotency'
 import type { DonationsEnv } from '../src/env'
 import type { DonationRecord, PublicWallResponse } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
+import { preparePublicSubmission } from '../src/wall/review'
 import {
   createInMemoryWallStore,
   createUnreachableSuperShareNamespace,
@@ -48,12 +49,10 @@ describe('WallStore private callback precedence over pre-existing records', () =
       store.commitDonation({
         provider: 'kofi',
         externalId: id,
-        displayName: name,
+        submission: preparePublicSubmission(name, 'Public thanks'),
         amountMinor,
         currency: 'USD',
         minorDigits: 2,
-        message: 'Public thanks',
-        isPublic: true,
         donatedAt: now + offset,
       }, now + offset)
     }
@@ -83,12 +82,10 @@ describe('WallStore private callback precedence over pre-existing records', () =
     const redacted = store.commitDonation({
       provider: 'kofi',
       externalId: 'KOFI-TX-PRIV',
-      displayName: null,
+      submission: { kind: 'private' },
       amountMinor: 50_000,
       currency: 'USD',
       minorDigits: 2,
-      message: null,
-      isPublic: false,
       donatedAt: now + 10,
     }, now + 20)
     expect(redacted).toEqual({
@@ -123,12 +120,10 @@ describe('WallStore private callback precedence over pre-existing records', () =
     const retryPrivate = store.commitDonation({
       provider: 'kofi',
       externalId: 'KOFI-TX-PRIV',
-      displayName: null,
+      submission: { kind: 'private' },
       amountMinor: 50_000,
       currency: 'USD',
       minorDigits: 2,
-      message: null,
-      isPublic: false,
       donatedAt: now + 10,
     }, now + 30)
     expect(retryPrivate).toEqual({ outcome: 'deduplicated', record: redacted.record })
@@ -172,12 +167,10 @@ describe('WallStore private callback precedence over pre-existing records', () =
     const redacted = store.commitDonation({
       provider: 'kofi',
       externalId: 'KOFI-HIDDEN-1',
-      displayName: null,
+      submission: { kind: 'private' },
       amountMinor: 1_500,
       currency: 'USD',
       minorDigits: 2,
-      message: null,
-      isPublic: false,
       donatedAt: now,
     }, now + 10)
     expect(redacted.outcome).toBe('redacted_private')
@@ -210,12 +203,10 @@ describe('WallStore private callback precedence over pre-existing records', () =
     const dupPublic = store.commitDonation({
       provider: 'kofi',
       externalId: 'KOFI-PUB-1',
-      displayName: 'Different Webhook Name',
+      submission: preparePublicSubmission('Different Webhook Name', 'Different webhook note'),
       amountMinor: 2_000,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Different webhook note',
-      isPublic: true,
       donatedAt: now + 20,
     }, now + 25)
     expect(dupPublic).toEqual({ outcome: 'deduplicated', record: publicManual.record })

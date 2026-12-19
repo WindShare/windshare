@@ -6,21 +6,21 @@ import {
   defaultDonationConfig,
 } from '../src/model'
 import { sanitizeAndTruncatePlainText } from '../src/sanitize'
+import { preparePublicSubmission } from '../src/wall/review'
 import { determineInitialVisibility } from '../src/wall/visibility'
+import { toAfdianCommitInput } from '../src/webhooks/handlers'
 import { createInMemoryWallStoreWithDb, createWallStoreFromDb } from './wall-harness'
 
 const publicDonation = {
   amountMinor: MIN_PUBLIC_USD_MINOR,
   currency: 'USD',
-  isPublic: true,
   config: defaultDonationConfig(),
 }
 
 function classify(displayName: string | null, message: string | null) {
   return determineInitialVisibility({
     ...publicDonation,
-    displayName: sanitizeAndTruncatePlainText(displayName, MAX_DISPLAY_NAME_CODEPOINTS),
-    message: sanitizeAndTruncatePlainText(message, MAX_MESSAGE_CODEPOINTS),
+    submission: preparePublicSubmission(displayName, message),
   })
 }
 
@@ -70,6 +70,9 @@ describe('public wall text', () => {
   it('requires more than an ambiguous suffix for names, technical terms and application bundles', () => {
     for (const text of [
       'WindShare.app 很好用！', '喜欢 ASP.NET Core', 'VB.NET', 'System.IO', '感谢 Socket.IO',
+      '喜欢 asp.net core', 'Vb.Net', 'ADO.NET', 'System.Net', 'Socket.IO/Node.js', 'socket.io/vue.js',
+      'Node.js/React', 'Vue.js/Vite', 'Socket.IO/Node.js.',
+      'WindShare.app/Contents/MacOS', '/Applications/WindShare.app/Contents/MacOS/WindShare',
       'Alice.Dev', 'Alice.Me', 'alice.dev', 'windshare.app', '如何打开 WindShare.app？谢谢', 'ASP.Net',
     ]) {
       expect(classify(text, '支持！'), text).toEqual({ kind: 'published' })
@@ -78,6 +81,8 @@ describe('public wall text', () => {
     for (const text of [
       'example.app/download', 'Alice.Dev?ref=test', 'example.io:8080', 'alice.me#info',
       'ASP.NET/docs', 'www.windshare.app', 'https://alice.dev', 'promo.example.dev',
+      'Example.NET', 'EXAMPLE.NET', 'example.net', 'example.io/script.js', 'socket.io/docs',
+      'https://WindShare.app/Contents/MacOS', 'asp.net core 和 example.com',
     ]) {
       expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     }
@@ -104,6 +109,40 @@ describe('public wall text', () => {
     expect(sanitizeAndTruncatePlainText('\u034FA', 1)).toBeNull()
   })
 
+  it('retains review evidence when a paid order cuts through a phone number or email', () => {
+    const { store } = createInMemoryWallStoreWithDb()
+    const before = store.getPublicWallSnapshot()
+    const now = 1_760_000_000
+    const samples = [
+      { prefix: '👩‍💻' + '谢'.repeat(127), contact: '13812345678', shown: '1381234567' },
+      { prefix: '👨‍👩‍👧‍👦' + '谢'.repeat(122), contact: 'bob@example.cn', shown: 'bob@example' },
+      { prefix: '…' + '谢'.repeat(129), contact: '１３８１２３４５６７８', shown: '１３８１２３４５６７' },
+    ]
+    for (const [index, { prefix, contact, shown }] of samples.entries()) {
+      const input = toAfdianCommitInput({
+        outTradeNo: String(index), userId: 'donor', status: 2, totalAmount: '10.00',
+        remark: prefix + contact, donatedAt: now,
+      }, { amountMinor: 1000, currency: 'CNY', minorDigits: 2, knownCurrency: true }, 'Alice')
+      expect(input.submission).toEqual({
+        kind: 'public', displayName: 'Alice', message: prefix + shown, reviewReason: 'pii_detected',
+      })
+      const { record } = store.commitDonation(input, now)
+      expect(record.visibility).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
+      expect(record.message).toBe(prefix + shown)
+    }
+    expect(store.getPublicWallSnapshot()).toEqual(before)
+  })
+
+  it('checks clipped names but does not hold messages for wholly discarded content', () => {
+    const name = '👩‍💻' + '赞'.repeat(19) + '13812345678'
+    expect(classify(name, '谢谢')).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
+    expect(classify(name, 'example.com')).toEqual({ kind: 'pending_review', reason: 'url_detected' })
+    const visible = '谢'.repeat(MAX_MESSAGE_CODEPOINTS)
+    for (const tail of ['13812345678', 'bob@example.cn', 'https://example.com', '谢谢']) {
+      expect(preparePublicSubmission(null, visible + tail)).toMatchObject({ message: visible, reviewReason: null })
+    }
+  })
+
   it('keeps automatic checks active with either manual review setting across storage restarts', () => {
     const { store, db } = createInMemoryWallStoreWithDb()
     expect(store.getConfig()).toEqual(defaultDonationConfig())
@@ -111,9 +150,9 @@ describe('public wall text', () => {
     const restarted = createWallStoreFromDb(db)
     const config = restarted.getConfig()
     expect(config.requireManualReview).toBe(true)
-    const input = { ...publicDonation, config, displayName: '李明', message: 'Thank you!' }
+    const input = { ...publicDonation, config, submission: preparePublicSubmission('李明', 'Thank you!') }
     expect(determineInitialVisibility(input)).toEqual({ kind: 'pending_review', reason: 'moderation_mode' })
-    expect(determineInitialVisibility({ ...input, message: 'example.com' }))
+    expect(determineInitialVisibility({ ...input, submission: preparePublicSubmission('李明', 'example.com') }))
       .toEqual({ kind: 'pending_review', reason: 'url_detected' })
   })
 })

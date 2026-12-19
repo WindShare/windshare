@@ -227,8 +227,9 @@ export function rowToRankableSupporterEntry(row: Record<string, unknown>): Ranka
   }
 }
 
-// Keep search in SQLite before pagination. Deriving the text here avoids
-// storing a second copy of messages that would also need private redaction.
+// Admins search literal substrings of the original text, including order IDs.
+// Ranking groups equivalent names more broadly. Ignore only join controls here
+// so pasted and typed queries agree without storing another copy to redact.
 const ADMIN_SEARCH_COLUMNS = ['display_name', 'message', 'external_id', 'id'] as const
 const ADMIN_SEARCH_CLAUSE = ADMIN_SEARCH_COLUMNS.map(column => {
   const searchable = JOIN_CONTROLS.reduce<string>(

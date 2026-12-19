@@ -49,7 +49,10 @@ export function sanitizeAndTruncatePlainText(
   raw: string | null | undefined,
   maxCodePoints: number,
 ): string | null {
-  const sanitized = sanitizePlainText(raw)
+  return truncatePlainText(sanitizePlainText(raw), maxCodePoints)
+}
+
+export function truncatePlainText(sanitized: string | null, maxCodePoints: number): string | null {
   if (sanitized === null) return null
   const codePoints = Array.from(sanitized)
   if (codePoints.length <= maxCodePoints) return sanitized

@@ -5,6 +5,7 @@ import { parseManualDonationInput } from '../src/admin/manual'
 import type { DonationsEnv } from '../src/env'
 import type { AdminDonationsPage } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
+import { preparePublicSubmission } from '../src/wall/review'
 import {
   createInMemoryWallStore,
   createUnreachableSuperShareNamespace,
@@ -19,60 +20,50 @@ describe('admin donations server-side filtering, counts, and fixed-point currenc
     store.commitDonation({
       provider: 'afdian',
       externalId: 'AF-100_1',
-      displayName: 'Alice',
+      submission: preparePublicSubmission('Alice', 'Keep shipping!'),
       amountMinor: 2000,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'Keep shipping!',
-      isPublic: true,
       donatedAt: now + 1,
     }, now + 1)
 
     const flagged = store.commitDonation({
       provider: 'kofi',
       externalId: 'KOFI-URL-1',
-      displayName: 'Bob',
+      submission: preparePublicSubmission('Bob', 'Check https://promo.example for 100% off'),
       amountMinor: 1000,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Check https://promo.example for 100% off',
-      isPublic: true,
       donatedAt: now + 2,
     }, now + 2)
 
     store.commitDonation({
       provider: 'nowpayments',
       externalId: 'NP-SMALL',
-      displayName: 'Carol',
+      submission: preparePublicSubmission('Carol', 'Coffee'),
       amountMinor: 100,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Coffee',
-      isPublic: true,
       donatedAt: now + 3,
     }, now + 3)
 
     store.commitDonation({
       provider: 'kofi',
       externalId: 'KOFI-PRIV',
-      displayName: 'Secret',
+      submission: { kind: 'private' },
       amountMinor: 2500,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Hidden',
-      isPublic: false,
       donatedAt: now + 4,
     }, now + 4)
 
     const toHide = store.commitDonation({
       provider: 'afdian',
       externalId: 'AF-HIDE',
-      displayName: 'Dave',
+      submission: preparePublicSubmission('Dave', 'Spam text'),
       amountMinor: 1500,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'Spam text',
-      isPublic: true,
       donatedAt: now + 5,
     }, now + 5)
     store.moderateDonationVisibility(toHide.record.id, { action: 'hide', reason: 'spam' }, now + 6)

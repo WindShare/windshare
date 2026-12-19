@@ -1,12 +1,9 @@
-import type { DonationConfig, WallVisibility } from '../model'
-import { wallTextReviewReason } from './review'
+import type { DonationConfig, WallSubmission, WallVisibility } from '../model'
 
 export interface VisibilityClassificationInput {
   readonly amountMinor: number
   readonly currency: string
-  readonly displayName: string | null
-  readonly message: string | null
-  readonly isPublic: boolean
+  readonly submission: WallSubmission
   readonly config: DonationConfig
 }
 
@@ -21,7 +18,7 @@ function isBelowAutomaticThreshold(
 }
 
 export function determineInitialVisibility(input: VisibilityClassificationInput): WallVisibility {
-  if (!input.isPublic) {
+  if (input.submission.kind === 'private') {
     return { kind: 'private_donor' }
   }
   if (input.currency !== 'CNY' && input.currency !== 'USD') {
@@ -30,7 +27,7 @@ export function determineInitialVisibility(input: VisibilityClassificationInput)
   if (isBelowAutomaticThreshold(input.currency, input.amountMinor, input.config)) {
     return { kind: 'below_threshold' }
   }
-  const reason = wallTextReviewReason(input.displayName, input.message)
+  const reason = input.submission.reviewReason
   if (reason !== null) return { kind: 'pending_review', reason }
   if (input.config.requireManualReview) {
     return { kind: 'pending_review', reason: 'moderation_mode' }
