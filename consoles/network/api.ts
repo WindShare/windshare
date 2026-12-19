@@ -50,7 +50,7 @@ export class AuthorityClient {
         this.csrf = snapshot.csrf
         this.username = snapshot.username
       }
-      return snapshot
+      return { ...snapshot, receivedAt: Date.now() }
     } catch (error) {
       if (error instanceof RequestError && error.code === 'administrator_session') return null
       throw error

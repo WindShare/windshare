@@ -11,9 +11,8 @@ import { networkCopy } from './locales'
 import { usePage } from '../ui/location'
 import { AuthorityClient } from './api'
 import { EnrollNode } from './onboarding'
-import { encode } from './identity'
-import type { Blocks, NodeDetails, Snapshot } from './model'
-import { LookupNode, NodeDetail, Nodes } from './nodes'
+import type { Blocks, NodeDetails, ReceivedSnapshot } from './model'
+import { Nodes } from './nodes'
 import { Community } from './community'
 import { useCommunity } from './community/use-community'
 import { Accounts } from './accounts'
@@ -22,11 +21,12 @@ import { usePolicyEditor } from './policy-editor'
 import { PolicySettings } from './settings'
 
 function mergeNodeEntries(current: NodeDetails[], received: NodeDetails[]) {
-  const byKey = new Map(current.map(entry => [encode(entry.key), entry]))
+  const byKey = new Map(current.map(entry => [entry.spec.node_key, entry]))
   for (const entry of received) {
-    const key = encode(entry.key)
+    const key = entry.spec.node_key
     const cached = byKey.get(key)
-    byKey.set(key, cached && cached.version > entry.version ? { ...cached, report: entry.report } : entry)
+    // A report and its authority-computed freshness belong to the same receipt.
+    if (!cached || entry.version >= cached.version) byKey.set(key, entry)
   }
   return [...byKey.values()]
 }
@@ -46,7 +46,7 @@ function newerBlocks(current: Blocks, incoming: Blocks): Blocks {
 }
 
 function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, retry, refreshing, error }: {
-  api: AuthorityClient; snapshot: Snapshot; update: (merge: (current: Snapshot) => Snapshot) => void
+  api: AuthorityClient; snapshot: ReceivedSnapshot; update: (merge: (current: ReceivedSnapshot) => ReceivedSnapshot) => void
   refresh: () => Promise<void>; loadMoreNodes: () => void; retry: () => void; refreshing: boolean; error: Message | null
 }) {
   const t = useCopy(networkCopy)
@@ -67,10 +67,10 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
   const communityResource = useCommunity(api, community)
 
   function saveNode(next: NodeDetails) {
-    const key = encode(next.key)
+    const key = next.spec.node_key
     update(current => ({ ...current, node_page: { ...current.node_page,
-      entries: current.node_page.entries.map(entry => encode(entry.key) === key && next.version >= entry.version
-        ? { ...entry, ...next } : entry),
+      entries: current.node_page.entries.map(entry => entry.spec.node_key === key && next.version >= entry.version
+        ? next : entry),
     } }))
   }
 
@@ -96,10 +96,6 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
       reviewsSaved={reviews => update(current => ({ ...current, reviews }))} />
   } else if (page === 'enroll') {
     view = <EnrollNode api={api} saved={enrollNode} refresh={refresh} setup={directory.setup} />
-  } else if (page === 'node') {
-    const cached = snapshot.node_page.entries.find(entry => encode(entry.key) === id)
-    view = cached ? <NodeDetail key={id} node={cached} api={api} saved={saveNode} directory={directory} refresh={refreshCurrent} />
-      : <LookupNode key={id + ':' + nodeRevision} id={id ?? ''} api={api} saved={saveNode} directory={directory} refresh={refreshCurrent} />
   } else if (community) {
     view = <Community resource={communityResource} />
   } else if (accounts) {
@@ -107,7 +103,8 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
   } else if (showingBlocks) {
     view = <BlocksView {...access} />
   } else {
-    view = <Nodes page={snapshot.node_page} directory={directory} loading={refreshing} loadMore={loadMoreNodes} />
+    view = <Nodes snapshot={snapshot} loading={refreshing} loadMore={loadMoreNodes}
+      detail={page === 'node' ? { id: id ?? '', revision: nodeRevision, api, saved: saveNode, refresh: refreshCurrent } : undefined} />
   }
   const refreshAction = community
     ? <WorkspaceRefreshAction busy={communityResource.busy} idleLabel={t.resample} busyLabel={t.sampling} onRefresh={communityResource.reload} />
@@ -127,7 +124,7 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
 
 function ConsoleBody({ api, state, token, expired, clearToken, resetSession }: {
   api: AuthorityClient
-  state: ReturnType<typeof useResource<Snapshot | null>>
+  state: ReturnType<typeof useResource<ReceivedSnapshot | null>>
   token: string | null
   expired: boolean
   clearToken: () => void

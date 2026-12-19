@@ -1,0 +1,84 @@
+import type { ConnectionLoad, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode } from '../model'
+
+export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
+  return node.spec.roles.includes('relay')
+}
+
+// Reserved capacity can block new admissions before the physical pool fills.
+// Refusals are cumulative and can also be caused by per-source limits.
+function poolUnderPressure(pool: PoolLoad, anonymous: boolean): boolean {
+  const threshold = anonymous ? Math.min(pool.anonymous_limit, pool.authenticated_limit) : pool.authenticated_limit
+  return pool.in_use > 0 && pool.in_use >= threshold
+}
+
+function publicPoolUnderPressure(pool: PublicConnectionLoad): boolean {
+  return pool.senders + pool.receivers >= pool.limit || (pool.sender_limit > 0 && pool.senders >= pool.sender_limit)
+}
+
+const pools = ['senders', 'receivers', 'controls'] as const
+type Pool = typeof pools[number] | 'public'
+
+function findLimitedPools(connections: ConnectionLoad, anonymous: boolean): Pool[] {
+  const limitedPools: Pool[] = pools.filter(pool => poolUnderPressure(connections[pool], anonymous))
+  if (connections.public && publicPoolUnderPressure(connections.public)) limitedPools.push('public')
+  return limitedPools
+}
+
+export type NodeIssue = 'heartbeatOverdue' | 'connectionPressure' | 'awaitingReport' | 'policySyncPending'
+type Health = { currentReport: LoadReport | null; issues: NodeIssue[]; limitedPools: Pool[] }
+
+export function nodeHealth(node: NodeDetails): Health {
+  // Only the authority can judge heartbeat freshness on its receipt clock.
+  if (node.state === 'disabled') return { currentReport: null, issues: [], limitedPools: [] }
+  if (!node.report) return { currentReport: null, issues: ['awaitingReport'], limitedPools: [] }
+  if (node.report_stale) return { currentReport: null, issues: ['heartbeatOverdue'], limitedPools: [] }
+
+  const { load } = node.report
+  const limitedPools = servesRelay(node) && load.connections ? findLimitedPools(load.connections, node.anonymous) : []
+  const issues: NodeIssue[] = []
+  if (limitedPools.length) issues.push('connectionPressure')
+  if (load.applied_policy_version < node.version) issues.push('policySyncPending')
+  return { currentReport: node.report, issues, limitedPools }
+}
+
+function runningVersionKey(build: NodeBuild): string {
+  // Release tags are optional even for identical clean source revisions.
+  return `${build.commit}:${build.dirty ? 'dirty' : 'clean'}`
+}
+
+export function summarizeNodes(nodes: NodeDetails[], directoryKeys: string[]) {
+  const published = new Set(directoryKeys)
+  const versions = new Set<string>()
+  const counts: Record<NodeIssue, number> = { heartbeatOverdue: 0, connectionPressure: 0, awaitingReport: 0, policySyncPending: 0 }
+  let enabled = 0
+  let fresh = 0
+  let relays = 0
+  let reportingRelays = 0
+  let totals: { sessions: number; residentShares: number } | null = null
+  const rows = nodes.map(node => ({ node, listed: published.has(node.spec.node_key), ...nodeHealth(node) }))
+  const listedCount = rows.filter(row => row.listed).length
+  for (const { node, currentReport, issues } of rows) {
+    if (node.state === 'disabled') continue
+    enabled++
+    const relay = servesRelay(node)
+    if (relay) relays++
+    for (const issue of issues) counts[issue]++
+    if (!currentReport) continue
+    fresh++
+    const { build, load } = currentReport
+    if (build) versions.add(runningVersionKey(build))
+    // Draining relays still serve existing sessions. Shares are node-local records.
+    if (relay) {
+      reportingRelays++
+      totals ??= { sessions: 0, residentShares: 0 }
+      totals.sessions += load.active_sessions
+      totals.residentShares += load.resident_shares
+    }
+  }
+  return {
+    rows, counts, listedCount, enabled, fresh, relays, reportingRelays, versionCount: versions.size,
+    load: totals,
+  }
+}
+
+export type FleetSummary = ReturnType<typeof summarizeNodes>
