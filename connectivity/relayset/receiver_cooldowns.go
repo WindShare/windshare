@@ -6,13 +6,36 @@ import "time"
 // of the same receive operation. An explicit retry can recheck a denial or an
 // old stop, but cannot shorten or renew an endpoint's admission deadline.
 type ReceiverCooldowns struct {
-	routes   map[string]endpointBackoff
+	routes map[string]endpointBackoff
+	receiverRetryDeadline
+}
+
+// A retry rechecks old stops and refusals. Only a complete set of cooling
+// routes justifies asking the user to wait, and only until the first expires.
+type receiverRetryDeadline struct {
 	earliest time.Time
 	clock    Clock
 }
 
+func (c receiverCandidates) retryDeadline(clock Clock, until func(string) time.Time) receiverRetryDeadline {
+	if c.pending != nil {
+		return receiverRetryDeadline{}
+	}
+	var earliest time.Time
+	for _, endpoint := range c.endpoints {
+		deadline := until(endpoint)
+		if deadline.IsZero() {
+			return receiverRetryDeadline{}
+		}
+		if earliest.IsZero() || deadline.Before(earliest) {
+			earliest = deadline
+		}
+	}
+	return receiverRetryDeadline{earliest: earliest, clock: clock}
+}
+
 // RetryAfter is zero whenever a manual retry could still find another route.
-func (c ReceiverCooldowns) RetryAfter() time.Duration {
+func (c receiverRetryDeadline) RetryAfter() time.Duration {
 	if c.earliest.IsZero() {
 		return 0
 	}
@@ -37,8 +60,9 @@ func (c ReceiverCooldowns) initialRoutes(clock Clock) map[string]*endpointRecove
 // settled. An attempt can end without a session, even while waiting for a
 // deadline inherited from a previous attempt.
 func (recovery *ReceiverRecovery) Cooldowns(config ReceiverConfig) ReceiverCooldowns {
-	snapshot := ReceiverCooldowns{clock: recovery.options.Clock}
-	now := snapshot.clock.Now()
+	var snapshot ReceiverCooldowns
+	clock := recovery.options.Clock
+	now := clock.Now()
 	recovery.mu.Lock()
 	for endpoint, route := range recovery.routes {
 		if route.backoff.until.After(now) {
@@ -55,21 +79,11 @@ func (recovery *ReceiverRecovery) Cooldowns(config ReceiverConfig) ReceiverCoold
 
 	// Discovery may have resolved another alias since the last wave. A
 	// partial view cannot justify telling the user that every relay is busy.
-	config.Clock = snapshot.clock
-	candidates, err := config.candidates()
-	if err != nil || candidates.pending != nil {
-		return snapshot
+	config.Clock = clock
+	if candidates, err := config.candidates(); err == nil {
+		snapshot.receiverRetryDeadline = candidates.retryDeadline(clock, func(endpoint string) time.Time {
+			return snapshot.routes[endpoint].until
+		})
 	}
-	var earliest time.Time
-	for _, endpoint := range candidates.endpoints {
-		backoff, ok := snapshot.routes[endpoint]
-		if !ok {
-			return snapshot
-		}
-		if earliest.IsZero() || backoff.until.Before(earliest) {
-			earliest = backoff.until
-		}
-	}
-	snapshot.earliest = earliest
 	return snapshot
 }

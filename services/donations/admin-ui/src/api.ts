@@ -92,6 +92,8 @@ interface RequestOptions {
   readonly handleUnauthorized?: boolean
 }
 
+const LOGOUT_TIMEOUT_MS = 15_000
+
 const VISIBILITY_COUNT_KEYS = [
   'total',
   'published',
@@ -373,7 +375,10 @@ export class AdminApiClient {
   }
 
   async logout(): Promise<ApiResult<{ readonly ok: true }>> {
-    const res = await this.request('/v1/admin/logout', isLogoutResponse, { method: 'POST' })
+    const res = await this.request('/v1/admin/logout', isLogoutResponse, {
+      method: 'POST',
+      signal: AbortSignal.timeout(LOGOUT_TIMEOUT_MS),
+    })
     return res ?? { ok: false, status: 0, error: 'network_error', retryAfterSeconds: null }
   }
 

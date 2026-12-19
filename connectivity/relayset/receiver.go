@@ -26,24 +26,6 @@ const receiverRetryDelay = 250 * time.Millisecond
 
 var ErrReceiverAuthentication = errors.New("receiver relay authentication failed")
 
-// ReceiverJoinFailure retains endpoint authority boundaries. A terminal
-// response from one endpoint cannot veto recovery through an independently failed relay.
-type ReceiverJoinFailure struct {
-	causes         []error
-	retryEndpoints []string
-}
-
-func (failure *ReceiverJoinFailure) Error() string {
-	if cause := errors.Join(failure.causes...); cause != nil {
-		return cause.Error()
-	}
-	return "receiver could not join any relay endpoint"
-}
-func (failure *ReceiverJoinFailure) Unwrap() []error { return append([]error(nil), failure.causes...) }
-func (failure *ReceiverJoinFailure) RetryEndpoints() []string {
-	return append([]string(nil), failure.retryEndpoints...)
-}
-
 // errInitialHandshakeSuperseded reports that another relay published the
 // session while this endpoint was racing its initial handshake. The endpoint
 // itself is healthy and transitions to demand-driven lane attachment.
@@ -108,8 +90,9 @@ type Receiver struct {
 	runtime          *receiversession.Runtime
 	prepared         *liveshare.PreparedReceiver
 	first            ReceiverConnection
-	remaining        int
-	waveID           uint64
+	joining          receiverJoin
+	window           *joinWindow
+	waveID           uint64 // protected by recovery.mu
 	failure          error
 	ready            chan struct{}
 	workers          sync.WaitGroup
@@ -146,10 +129,10 @@ func NewReceiver(ctx context.Context, config ReceiverConfig) (*Receiver, error) 
 	if err != nil {
 		return nil, err
 	}
-	return newReceiver(ctx, config, candidates)
+	return newReceiver(ctx, config, candidates, nil)
 }
 
-func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiverCandidates) (*Receiver, error) {
+func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiverCandidates, window *joinWindow) (*Receiver, error) {
 	if !config.Receiver.RootPreloadPolicy.Valid() {
 		return nil, session.ErrRuntimeConfig
 	}
@@ -167,10 +150,13 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	if config.recovery == nil {
 		config.recovery, _ = NewReceiverRecovery(ReceiverRecoveryOptions{Clock: config.Clock})
 	}
-	expand := candidates.canRefresh() && candidates.retryAt.IsZero()
+	discovering := candidates.discoveryPending() && (window != nil || candidates.refreshDue())
 	eligible, waveID, err := config.recovery.startWave(candidates)
-	receiver := &Receiver{config: config, shareID: share, waveID: waveID, candidates: candidates}
-	if err != nil && (!expand || isShareWideJoinTerminal(err)) {
+	receiver := &Receiver{
+		config: config, shareID: share, waveID: waveID, candidates: candidates, window: window,
+		joining: receiverJoin{discovering: discovering, routes: make(map[string]error, len(eligible))},
+	}
+	if err != nil && (!discovering || isShareWideJoinTerminal(err)) {
 		receiver.traceSelection(false)
 		if candidates.pending != nil {
 			err = errors.Join(candidates.pending.Cause, err)
@@ -179,16 +165,17 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	}
 	receiver.ctx, receiver.cancel = context.WithCancel(ctx)
 	receiver.initialCtx, receiver.cancelInitial = context.WithCancelCause(receiver.ctx)
-	receiver.remaining = len(eligible)
 	receiver.ready = make(chan struct{})
-	if expand {
-		receiver.remaining++
-		receiver.workers.Add(1)
-		go receiver.expandCandidates(candidates)
+	receiver.mu.Lock()
+	for _, endpoint := range eligible {
+		receiver.startRoute(endpoint)
 	}
-	for _, url := range eligible {
-		receiver.workers.Add(1)
-		go receiver.run(url)
+	receiver.mu.Unlock()
+	if candidates.discoveryPending() {
+		if len(eligible) == 0 && !candidates.refreshDue() {
+			receiver.traceSelection(false)
+		}
+		receiver.workers.Go(func() { receiver.expandCandidates(candidates) })
 	}
 	return receiver, nil
 }
@@ -209,7 +196,7 @@ func (receiver *Receiver) WaitReady(ctx context.Context) (*receiversession.Runti
 // leave open the possibility of joining the same share again.
 func (receiver *Receiver) AllRelaysStopped() bool {
 	candidates := receiver.candidateSnapshot()
-	return candidates.pending == nil && receiver.config.recovery.allRelaysStopped(candidates.endpoints, receiver.waveID)
+	return candidates.pending == nil && receiver.config.recovery.allRelaysStopped(candidates.endpoints, receiver.round())
 }
 
 func (receiver *Receiver) allRelaysFailedDescriptorAuth() bool {
@@ -256,58 +243,94 @@ type admittedLane struct {
 }
 
 func (receiver *Receiver) run(url string) {
-	defer receiver.workers.Done()
-	initial := true
-	var lane admittedLane
+	clock := receiver.config.Clock
 	recovery := receiver.config.recovery
-	started := receiver.config.Clock.Now()
-	for failures := uint32(0); receiver.attemptError(receiver.ctx) == nil; {
-		if !initial {
+	started := clock.Now()
+	if receiver.window != nil {
+		started = receiver.window.started
+	}
+	var last error
+	defer func() { receiver.finishInitial(url, last) }()
+	var failures uint32
+	first := true
+	for {
+		if err := receiver.attemptError(receiver.ctx); err != nil {
+			if last == nil {
+				last = err
+			}
+			return
+		}
+		// First attempts may add a lane even after publication. Redials on
+		// an established session require actual transfer demand.
+		if !first && receiver.current() != nil {
 			if err := receiver.waitForDemand(receiver.ctx); err != nil {
 				return
 			}
 		}
+		first = false
+		var lane admittedLane
 		attempt, connection, err := receiver.tryEndpoint(url, &lane)
-		superseded := errors.Is(err, errInitialHandshakeSuperseded)
-		if !superseded && !receiverEndpointRetryable(err) {
-			// Publish the terminal reason before ready releases the join owner,
-			// whose cleanup may cancel this worker immediately.
-			recovery.observe(url, attempt, ReceiverRecoveryTerminal, 0, receiver.current(), err)
-		}
-		if initial {
-			receiver.finishInitial(url, err)
-			initial = false
-		}
 		if err == nil {
 			err = receiver.serveConnectedLane(url, attempt, connection, lane)
-			started = receiver.config.Clock.Now()
+			started = clock.Now()
 			failures = 0
 		}
 		if connection != nil {
 			_ = connection.Close()
 		}
-		runtime := receiver.waitForReadyRuntime()
-		if runtime == nil {
-			return
-		}
-		if superseded {
-			// Losing the initial race is not a failure of this route: close the
-			// attempt as superseded, leave failure backoff unpoisoned, and wait
-			// for transfer demand before attaching a secondary lane.
-			recovery.observe(url, attempt, ReceiverRecoverySuperseded, 0, runtime, nil)
-			started = receiver.config.Clock.Now()
+		if errors.Is(err, errInitialHandshakeSuperseded) {
+			// Supersession is neither a failed dial nor a cooldown.
+			recovery.observe(url, attempt, ReceiverRecoverySuperseded, 0, receiver.current(), nil)
+			started = clock.Now()
 			failures = 0
 			continue
 		}
 		if !receiverEndpointRetryable(err) {
+			last = err
+			recovery.observe(url, attempt, ReceiverRecoveryTerminal, 0, receiver.current(), err)
 			return
 		}
-		delay := recovery.scheduleEndpointRetry(url, recovery.retryPace(started, failures), runtime)
-		failures++
-		if err := receiver.config.Clock.Wait(receiver.ctx, delay, nil); err != nil {
+		if receiver.ctx.Err() != nil && last != nil {
 			return
+		}
+		last = err
+		if !receiver.waitRouteRetry(url, err, started, failures) {
+			return
+		}
+		failures++
+	}
+}
+
+func (receiver *Receiver) waitRouteRetry(url string, cause error, started time.Time, failures uint32) bool {
+	if receiver.attemptError(receiver.ctx) != nil {
+		return false
+	}
+	recovery := receiver.config.recovery
+	runtime := receiver.current()
+	if runtime == nil && receiver.window == nil {
+		receiver.finishInitial(url, cause)
+		runtime = receiver.waitForReadyRuntime()
+		if runtime == nil {
+			return false
 		}
 	}
+	if runtime == nil && !recovery.canRetry(url) {
+		return false
+	}
+	delay := recovery.scheduleEndpointRetry(url, recovery.retryPace(started, failures), runtime)
+	clock := receiver.config.Clock
+	if runtime == nil {
+		resumeAt := clock.Now().Add(delay)
+		if receiver.waitInitial(delay, nil) == nil && receiver.resumeJoin() {
+			return true
+		}
+		if receiver.current() == nil {
+			return false
+		}
+		// A sibling winning during backoff must not shorten this deadline.
+		delay = resumeAt.Sub(clock.Now())
+	}
+	return delay <= 0 || clock.Wait(receiver.ctx, delay, nil) == nil
 }
 
 func (receiver *Receiver) serveConnectedLane(url string, attempt uint32, connection ReceiverConnection, lane admittedLane) error {
@@ -316,14 +339,11 @@ func (receiver *Receiver) serveConnectedLane(url string, attempt uint32, connect
 	receiver.waitLane(lane)
 	err := retiredLaneError(connection)
 	recovery.recordFailure(url, err)
-	if !receiverEndpointRetryable(err) {
-		recovery.observe(url, attempt, ReceiverRecoveryTerminal, 0, receiver.current(), err)
-	}
 	return err
 }
 
-// Initial failure is coordinated by the share's first-join owner. Once another
-// relay publishes a usable runtime, siblings can attach without replacing it.
+// A standalone receiver makes one initial attempt per route, but siblings
+// can still attach once another relay publishes a usable runtime.
 func (receiver *Receiver) waitForReadyRuntime() *receiversession.Runtime {
 	select {
 	case <-receiver.ctx.Done():
@@ -344,10 +364,12 @@ func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, R
 	recovery := receiver.config.recovery
 	attempt, err := recovery.begin(url)
 	if err != nil {
-		// Completing this initial slot lets another endpoint retry while this one waits.
 		return attempt, nil, err
 	}
 	runtime := receiver.current()
+	// A slow stop response belongs to the dial that requested it. Another
+	// endpoint can start a new round before this one receives a reply.
+	waveID := receiver.round()
 	recovery.observe(url, attempt, ReceiverRecoveryConnecting, 0, runtime, nil)
 	ctx, cancel := recovery.options.TimeoutContext(receiver.ctx, receiverAttemptTimeout)
 	connection, err := receiver.connectAttempt(ctx, url, lane)
@@ -357,7 +379,7 @@ func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, R
 	switch {
 	case runtime == nil:
 		if !errors.Is(err, errInitialHandshakeSuperseded) {
-			recovery.recordDialFailure(url, err, receiver.waveID)
+			recovery.recordDialFailure(url, err, waveID)
 		}
 	case err != nil:
 		recovery.recordFailure(url, err)
@@ -592,46 +614,10 @@ func (receiver *Receiver) publishInitial(ctx context.Context, candidate *receive
 	lane.identity = identity
 	lane.done = done
 	receiver.failure = nil
+	receiver.joining = receiverJoin{}
 	close(receiver.ready)
 	published = true
 	return nil
-}
-func (receiver *Receiver) finishInitial(url string, err error) {
-	// Match publication lock order while deciding whether a cached stop
-	// needs confirmation before the last worker releases WaitReady.
-	recovery := receiver.config.recovery
-	recovery.mu.Lock()
-	defer recovery.mu.Unlock()
-	receiver.mu.Lock()
-	defer receiver.mu.Unlock()
-	select {
-	case <-receiver.ready:
-		// A winner or an authenticated sender stop already resolved the race.
-		return
-	default:
-	}
-	receiver.remaining--
-	var failure *ReceiverJoinFailure
-	if !errors.As(receiver.failure, &failure) {
-		failure = &ReceiverJoinFailure{}
-		receiver.failure = failure
-	}
-	if err != nil {
-		failure.causes = append(failure.causes, err)
-	}
-	if url != "" && receiverEndpointRetryable(err) {
-		failure.retryEndpoints = append(failure.retryEndpoints, url)
-	}
-	if receiver.remaining == 0 && receiver.candidates.pending == nil && len(failure.retryEndpoints) == 0 && receiver.ctx.Err() == nil {
-		for _, endpoint := range recovery.recheckStopsLocked(receiver.candidates.endpoints, receiver.waveID) {
-			receiver.remaining++
-			receiver.workers.Add(1)
-			go receiver.run(endpoint)
-		}
-	}
-	if receiver.remaining == 0 {
-		close(receiver.ready)
-	}
 }
 
 // Wait for sessioncore to retire this lane rather than racing connection.Done.

@@ -161,7 +161,6 @@ pub enum BlockingReason {
     DirectoryUnavailable,
     NoRelayCandidates,
     SelectedRelaysUnavailable,
-    AliasUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

@@ -7,8 +7,10 @@ mod api;
 mod community;
 mod device_login;
 mod edge;
+mod endpoint;
 mod fetch;
 mod fleet;
+mod limits;
 mod mail;
 mod maintenance;
 mod routes;
@@ -16,7 +18,8 @@ mod storage;
 mod telemetry;
 use crate::{Authority, Environment, Fault, MailDisabled, PepperRing, Signing, WorkIssuance};
 use activity::{Activity, Outcome};
-use api::{Reply, Route};
+use api::Reply;
+use endpoint::Endpoint;
 use futures_util::StreamExt;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
@@ -172,7 +175,7 @@ impl NetworkAuthority {
         })
     }
 
-    async fn handle(&self, mut request: Request, route: Route) -> Result<Reply> {
+    async fn handle(&self, mut request: Request, endpoint: Endpoint) -> Result<Reply> {
         let bytes = if request.method() == Method::Get {
             Vec::new()
         } else if let Some(bytes) = read_body(&mut request).await? {
@@ -180,30 +183,29 @@ impl NetworkAuthority {
         } else {
             return Response::error("request too large", 413).map(Reply::Standard);
         };
-        let action = match route {
-            Route::Email(route) => {
-                let context = routes::Context::new(&request, &self.env)?;
+        match endpoint {
+            Endpoint::Mail(route) => {
+                let context = routes::Context::new(&request, &self.env, endpoint)?;
                 return self
                     .email(route, context, &bytes)
                     .await
                     .map(Reply::Standard);
             }
-            Route::Fleet(route) => {
+            Endpoint::Fleet(route) => {
                 return self
                     .fleet(route, &request, &bytes)
                     .await
                     .map(Reply::Standard);
             }
-            Route::PostRequired => {
-                return Response::error("POST required", 405).map(Reply::Standard);
+            Endpoint::Discovery(_) | Endpoint::Community => {
+                return Response::error("not found", 404).map(Reply::Standard);
             }
-            Route::NotFound => return Response::error("not found", 404).map(Reply::Standard),
-            Route::Transaction(action) => action,
-        };
-        let context = routes::Context::new(&request, &self.env)?;
+            Endpoint::Admin(_) | Endpoint::Api(_) => {}
+        }
+        let context = routes::Context::new(&request, &self.env, endpoint)?;
         let instance = Rc::clone(&self.instance);
         match self.transact(move |authority, _| {
-            match routes::dispatch(authority, context, &bytes, action, &instance) {
+            match routes::dispatch(endpoint, authority, context, &bytes, &instance) {
                 Ok(response) => Ok(response),
                 Err(error) => {
                     if let Some(fault) = error.downcast_ref::<Fault>() {
@@ -215,7 +217,7 @@ impl NetworkAuthority {
         }) {
             Ok(response) => Ok(response),
             Err(error) => {
-                tracing::error!(event = "authority_request_failed", ?action, %error,
+                tracing::error!(event = "authority_request_failed", operation = endpoint.operation(), %error,
                     ray_id = ?request.headers().get("CF-Ray").ok().flatten());
                 Response::error("authority temporarily unavailable", 503).map(Reply::Standard)
             }
@@ -242,11 +244,13 @@ impl DurableObject for NetworkAuthority {
         }
     }
     async fn fetch(&self, request: Request) -> Result<Response> {
-        let route = Route::parse(&request.method(), &request.path());
-        let result = self.handle(request, route).await;
+        let Some(endpoint) = Endpoint::parse(&request) else {
+            return Response::error("not found", 404);
+        };
+        let result = self.handle(request, endpoint).await;
         // Only observe committed results. A successful transaction callback
         // can still roll back, and email delivery may suspend between requests.
-        if let Some(service) = route.service() {
+        if let Some(service) = endpoint.service() {
             let outcome = match &result {
                 Ok(Reply::AccountCreated(_)) => Outcome::AccountCreated,
                 Ok(Reply::Standard(response)) => Outcome::Response(response.status_code()),

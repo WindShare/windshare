@@ -1,9 +1,11 @@
 use std::{
-    env, fs,
+    env,
+    fmt::Write,
+    fs,
     path::{Path, PathBuf},
 };
 
-fn registration_window(output: &Path) {
+fn edge_limits(output: &Path) {
     // Wrangler owns the window. The binding only reports whether a request was
     // admitted, so the Worker needs the same period for its retry advice.
     println!("cargo:rerun-if-changed=wrangler.toml");
@@ -11,22 +13,29 @@ fn registration_window(output: &Path) {
         &fs::read_to_string("wrangler.toml").expect("authority Worker configuration"),
     )
     .expect("valid wrangler.toml");
-    let period = config["ratelimits"]
-        .as_array()
-        .expect("Worker rate limits")
-        .iter()
-        .find(|limit| limit["name"].as_str() == Some("REGISTRATION_REQUESTS"))
-        .and_then(|limit| limit["simple"]["period"].as_integer())
-        .filter(|seconds| *seconds > 0)
-        .expect("REGISTRATION_REQUESTS requires a positive period");
-    fs::write(output.join("registration_window.rs"), period.to_string()).unwrap();
+    let limits = config["ratelimits"].as_array().expect("Worker rate limits");
+    let mut bindings = String::new();
+    for name in ["REGISTRATION_REQUESTS", "AUTHORITY_BURSTS"] {
+        let period = limits
+            .iter()
+            .find(|limit| limit["name"].as_str() == Some(name))
+            .and_then(|limit| limit["simple"]["period"].as_integer())
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or_else(|| panic!("{name} requires a positive period"));
+        writeln!(
+            bindings,
+            "const {name}: Binding = Binding {{ name: \"{name}\", period: {period} }};"
+        )
+        .unwrap();
+    }
+    fs::write(output.join("edge_limits.rs"), bindings).unwrap();
 }
 
 fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     // Build scripts run on the host even when targeting the Worker.
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
-        registration_window(&output);
+        edge_limits(&output);
     }
     // Include removed aliases as well as the release head. The publisher verifies
     // each signature before treating these bytes as permanent bindings.

@@ -17,21 +17,28 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/account"
+	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/networkdirectory"
+	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
-func fixtureRuntime(t *testing.T) *Runtime {
+func fixtureDirectory(t *testing.T) networkdirectory.Config {
 	t.Helper()
 	data, err := os.ReadFile("../../../testdata/network/directory.json")
 	if err != nil {
@@ -46,18 +53,165 @@ func fixtureRuntime(t *testing.T) *Runtime {
 		t.Fatal(err)
 	}
 	key, _ := base64.RawURLEncoding.DecodeString(fixture.Roots[0].Key)
-	r, err := New(nil, func() time.Time { return fixture.Now }, "", diagnostics.Sink{}, nil)
+	return networkdirectory.Config{
+		Network:  "test",
+		Roots:    []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(key)}},
+		Embedded: fixture.Entries[0].Envelope,
+		Now:      func() time.Time { return fixture.Now },
+	}
+}
+
+func fixtureRuntime(t *testing.T) *Runtime {
+	t.Helper()
+	config := fixtureDirectory(t)
+	r, err := New(nil, config.Now, "", diagnostics.Sink{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.directory, err = networkdirectory.New(networkdirectory.Config{Network: "test", Roots: []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(key)}},
-		Embedded: fixture.Entries[0].Envelope, Now: r.now})
+	r.directory, err = networkdirectory.New(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.config.LinkHost, r.config.BackupEntry = "https://front.example", "https://backup.example"
 	t.Cleanup(r.Close)
 	return r
+}
+
+func TestShareAndReceiveUseFirstSnapshotWhileOtherAliasesArePending(t *testing.T) {
+	config := fixtureDirectory(t)
+	snapshot := config.Embedded
+	config.Embedded = nil
+	config.Mirrors = []string{"https://one.example/network", "https://two.example/network"}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		calls := 0
+		config.Fetch = func(req *http.Request) ([]byte, error) {
+			calls++
+			if calls == 1 {
+				<-release
+				return snapshot, nil
+			}
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		directory, err := networkdirectory.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer directory.Close()
+		synctest.Wait()
+		r := &Runtime{directory: directory}
+		done := make(chan error, 1)
+		go func() {
+			plan, err := r.bootstrap(t.Context(), community.Scope{}, relayconfig.Config{}, false, func() (relayplan.Plan, error) {
+				var plan relayplan.Plan
+				if _, usable := directory.Snapshot(); usable {
+					plan.Network = []relayplan.Candidate{{URL: "https://jp1.example"}}
+				}
+				return plan, nil
+			})
+			if err == nil && len(plan.Network) == 0 {
+				err = errors.New("no usable nodes")
+			}
+			done <- err
+		}()
+		var receivers []<-chan string
+		for _, aliases := range [][]string{{"jp1"}, {"jp1", "unknown"}} {
+			capability := link.Link{ShareID: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, v2.ShareIDBytes)), NodeAliases: aliases}
+			known, discovery, err := r.Resolve(capability)
+			if err != nil || len(known) != 0 || discovery == nil {
+				t.Fatalf("cold resolve returned %v, %v", known, err)
+			}
+			dialed := make(chan string, 2)
+			receiver, err := relayset.NewReceiver(t.Context(), relayset.ReceiverConfig{
+				Receiver: liveshare.ReceiverConfig{Capability: capability}, Discovery: discovery,
+				Dial: func(ctx context.Context, cfg relayv2.ReceiverConfig) (relayset.ReceiverConnection, error) {
+					dialed <- cfg.RelayBaseURL
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer receiver.Close()
+			receivers = append(receivers, dialed)
+		}
+		synctest.Wait()
+		if calls != 1 {
+			t.Fatalf("concurrent consumers started %d reads", calls)
+		}
+		start := time.Now()
+		close(release)
+		synctest.Wait()
+		if calls != 2 || !start.Equal(time.Now()) {
+			t.Fatalf("expected second mirror still pending, reads=%d elapsed=%s", calls, time.Since(start))
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("sharing waited for an unrelated alias")
+		}
+		for i, dialed := range receivers {
+			if len(dialed) != 1 || <-dialed != "https://jp1.example" {
+				t.Fatalf("receiver %d did not dial the first available endpoint exactly once", i)
+			}
+		}
+	})
+}
+
+func TestPartialDirectoryOutagePacesAliasReadsAcrossReceiverRetries(t *testing.T) {
+	config := fixtureDirectory(t)
+	synctest.Test(t, func(t *testing.T) {
+		started, now := time.Now(), config.Now()
+		config.Now = func() time.Time { return now.Add(time.Since(started)) }
+		config.Mirrors = []string{"https://one.example/network", "https://two.example/network"}
+		config.Order = func(int) []int { return []int{0, 1} }
+		var reads []time.Duration
+		config.Fetch = func(req *http.Request) ([]byte, error) {
+			reads = append(reads, time.Since(started))
+			if req.URL.Host == "two.example" {
+				return nil, errors.New("offline")
+			}
+			return config.Embedded, nil
+		}
+		directory, err := networkdirectory.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer directory.Close()
+		synctest.Wait()
+		reads = nil // Exclude the independent startup read.
+		runtime := &Runtime{directory: directory}
+		capability := link.Link{
+			ShareID:     base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, v2.ShareIDBytes)),
+			NodeAliases: []string{"unknown"},
+		}
+		_, discovery, err := runtime.Resolve(capability)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recovery, err := relayset.NewReceiverRecovery(relayset.ReceiverRecoveryOptions{
+			Jitter: func(delay time.Duration) time.Duration { return delay },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = recovery.Join(t.Context(), relayset.ReceiverConfig{
+			Receiver: liveshare.ReceiverConfig{Capability: capability}, Discovery: discovery,
+		})
+		if !errors.Is(err, relayset.ErrReceiverUnavailable) || time.Since(started) != relayset.ReceiverInitialWait {
+			t.Fatalf("join ended after %v: %v", time.Since(started), err)
+		}
+		// A newly published node should get another chance after one second,
+		// without every fast relay retry starting a new round of mirror reads.
+		if len(reads) < 4 || len(reads) > 6 || reads[2] != time.Second {
+			t.Fatalf("mirror reads during one join window: %v", reads)
+		}
+	})
 }
 
 func TestPlanningPreservesExplicitIntentAndFrontendAuthority(t *testing.T) {
@@ -414,7 +568,7 @@ func TestNetworkChangeResetsDirectoryBackoffForExplicitAliasResolve(t *testing.T
 			Network: "test",
 			Roots:   []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(key)}},
 			Mirrors: []string{"https://mirror.example/directory"},
-			Fetch: func(context.Context, string) ([]byte, error) {
+			Fetch: func(*http.Request) ([]byte, error) {
 				if !online.Load() {
 					return nil, errors.New("offline")
 				}
@@ -437,11 +591,11 @@ func TestNetworkChangeResetsDirectoryBackoffForExplicitAliasResolve(t *testing.T
 	if pending == nil || pending.Refresh == nil {
 		t.Fatalf("expected refreshable alias, got %+v", pending)
 	}
-	if err := pending.Refresh(t.Context()); !errors.As(err, &unavailable) || unavailable.RetryAt.IsZero() {
+	if err := pending.Refresh(t.Context(), nil); !errors.As(err, &unavailable) || unavailable.RetryAt.IsZero() {
 		t.Fatalf("expected offline cooldown error, got %v", err)
 	}
 	_, pending = expand()
-	if pending == nil || pending.RetryAfter <= 0 {
+	if pending == nil || pending.Refresh != nil || pending.Schedule != relayset.ScheduleDiscovery(networkdirectory.ExplicitRetryCooldown) {
 		t.Fatalf("missing cooldown for existing lookup: %+v", pending)
 	}
 
@@ -474,7 +628,7 @@ func TestNetworkChangeResetsDirectoryBackoffForExplicitAliasResolve(t *testing.T
 	}
 	known, pending := expand()
 	if pending != nil {
-		if err := pending.Refresh(t.Context()); err != nil {
+		if err := pending.Refresh(t.Context(), nil); err != nil {
 			t.Fatalf("alias expand after network change failed: %v", err)
 		}
 		known, pending = expand()

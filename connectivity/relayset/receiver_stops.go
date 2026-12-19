@@ -51,7 +51,7 @@ func (receiver *Receiver) recordSenderStop(source *receiversession.Runtime) {
 	if sink := recovery.options.Diagnostics; sink.Enabled() {
 		sink.Emit(diagnostics.New("receive.sender_stopped", diagnostics.Fields{
 			"share_instance_id": diagnostics.Identity(source.Descriptor().ShareInstance().Bytes()),
-			"round":             diagnostics.Uint(receiver.waveID),
+			"round":             diagnostics.Uint(receiver.round()),
 			"published":         diagnostics.Bool(active == source),
 			"competing_session": diagnostics.Bool(active != nil && active != source),
 		}))
@@ -112,7 +112,9 @@ func (recovery *ReceiverRecovery) cacheStopLocked(endpoint string, cause error, 
 	// A superseded initial dial cannot park the route for the next session.
 	// A retired lane (round zero) can guide routing, but must never demote a
 	// fresh reply to a skipped candidate and trigger a second probe.
-	if waveID != 0 && (waveID <= recovery.connectedWave || waveID < recovery.nextWaveID) {
+	// Earlier rounds in a still-open join remain routing hints. They need
+	// confirmation before this join can report that the share ended.
+	if waveID != 0 && waveID <= recovery.connectedWave {
 		recovery.traceStopLocked(endpoint, "stop_ignored_stale", waveID)
 		return
 	}

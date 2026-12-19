@@ -154,7 +154,7 @@ struct RegistrationEmail {
     client_secret: String,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Registration,
     Profile,

@@ -89,8 +89,9 @@ Revocations and blocks persist until an explicit newer decision.
 
 New registrations and account recovery by email share the console's per-source
 and network-wide quotas. Retries for an issued device use no additional slot.
-The edge separately limits all `POST /v1/accounts` requests per source and
-location. The `REGISTRATION_REQUESTS` period sets its `Retry-After` header.
+At the edge, `POST /v1/accounts` uses only `REGISTRATION_REQUESTS` per source
+and location, including retries. Other operations use separate buckets in
+`AUTHORITY_BURSTS`. Each binding's period sets its edge `Retry-After` header.
 
 PoW difficulty changes apply to new challenges. Each challenge keeps its issued
 difficulty for 15 minutes, including across network changes and restarts, while

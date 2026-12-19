@@ -184,7 +184,7 @@ func TestShareFailsFastWhenOfficialAccountActionIsRequired(t *testing.T) {
 							Network:  "test",
 							Roots:    []nodedirectory.Root{{ID: directoryFixture.Roots[0].ID, Key: dirKey}},
 							Embedded: directoryFixture.Entries[0].Envelope,
-							Fetch: func(context.Context, string) ([]byte, error) {
+							Fetch: func(*http.Request) ([]byte, error) {
 								return directoryFixture.Entries[0].Envelope, nil
 							},
 						},
@@ -325,7 +325,7 @@ func TestShareFailsFastWhenLocalAccountStoreIsInvalid(t *testing.T) {
 							Network:  "test",
 							Roots:    []nodedirectory.Root{{ID: directoryFixture.Roots[0].ID, Key: dirKey}},
 							Embedded: directoryFixture.Entries[0].Envelope,
-							Fetch: func(context.Context, string) ([]byte, error) {
+							Fetch: func(*http.Request) ([]byte, error) {
 								return directoryFixture.Entries[0].Envelope, nil
 							},
 						},
