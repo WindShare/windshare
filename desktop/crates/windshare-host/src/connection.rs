@@ -22,6 +22,10 @@ mod registered_socket;
 mod tests;
 
 #[cfg(test)]
+#[path = "connection_feedback_tests.rs"]
+mod feedback_tests;
+
+#[cfg(test)]
 #[path = "connection_receive_tests.rs"]
 mod receive_tests;
 
@@ -31,7 +35,7 @@ mod socket_tests;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_millis(500);
-const MAX_PENDING: usize = 32;
+pub const MAX_PENDING: usize = 32;
 
 #[derive(Deserialize)]
 struct Envelope {
@@ -39,6 +43,8 @@ struct Envelope {
     #[serde(default)]
     id: String,
     snapshot: Option<Snapshot>,
+    download_transfer_id: Option<String>,
+    receive_blocker: Option<crate::ReceiveBlocker>,
     conflict_page: Option<Vec<crate::ReceiveItemFailure>>,
     error: Option<crate::Failure>,
 }
@@ -276,6 +282,24 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
     let stop_acknowledged = message.error.is_none()
         && matches!(command, Some(Command::Stop { .. } | Command::Cancel { .. }));
     let pending_receive_id = command.as_ref().and_then(Command::pending_receive_id);
+    // A reply can settle feedback even when no snapshot revision changed.
+    if message.error.is_none()
+        && let Some(request) = &command
+    {
+        let ack = match (request, message.download_transfer_id) {
+            (Command::ReceiveDownload { pending_id, .. }, Some(transfer_id)) => {
+                crate::ActionAck::Download {
+                    pending_id: *pending_id,
+                    transfer_id,
+                }
+            }
+            (Command::ReceiveRedownload { .. }, _) => crate::ActionAck::Redownload {
+                request_id: message.id,
+            },
+            _ => crate::ActionAck::Accepted,
+        };
+        draft.settle_feedback(request.feedback_route(), Ok(ack));
+    }
     if matches!(command, Some(Command::SetSenderTrace { .. })) {
         let next = if message.error.is_some() {
             SenderTraceChange::Failed
@@ -286,7 +310,7 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
             draft.write().sender_trace_change = next;
         }
     } else if let Some(error) = message.error {
-        apply_command_error(draft, command, error);
+        apply_command_error(draft, command, error, message.receive_blocker);
     } else if let Some(Command::ReceiveOpen { pending_id, .. }) = &command {
         settle_receive_open_reply(draft, *pending_id);
     } else if let Some(Command::CancelSetup { setup_id }) = &command
@@ -387,35 +411,26 @@ fn apply_command_error(
     draft: &mut crate::ModelDraft<'_>,
     command: Option<Command>,
     error: crate::Failure,
+    blocker: Option<crate::ReceiveBlocker>,
 ) {
+    let Some(command) = command else {
+        // Replayed or unsolicited frames have no user action to attribute a new event to.
+        tracing::warn!(event = "desktop.unmatched_command_error", session_id = ?draft.read().session_id, code = %error.code);
+        return;
+    };
     // Only the matching pending request may release its form, even when
     // unrelated refreshes fail or snapshots coalesce.
     match command {
-        Some(Command::Create { operation_id, .. } | Command::Repeat { operation_id, .. }) => {
+        Command::Create { operation_id, .. } | Command::Repeat { operation_id, .. } => {
             if draft.read().can_reject(&operation_id, &error) {
                 draft.write().reject(&operation_id, error);
             }
         }
-        Some(Command::RedeemSupershareCode {
+        Command::RedeemSupershareCode {
             operation_id,
             supershare,
-        }) => {
-            let model = draft.read();
-            let pending = model.supershare_request.pending_id() == Some(operation_id.as_str());
-            let reason = sanitize_redemption_rejection(&error.message, &supershare);
-            tracing::warn!(
-                event = "desktop.supershare_redeem_rejected",
-                session_id = ?model.session_id,
-                operation_id = %operation_id,
-                error_code = %error.code,
-                reason,
-                pending,
-            );
-            if pending {
-                draft.write().supershare_request.fail(&operation_id);
-            }
-        }
-        Some(Command::Account { operation_id, .. }) => {
+        } => reject_supershare_redemption(draft, &operation_id, &supershare, &error),
+        Command::Account { operation_id, .. } => {
             if let crate::AccountRequest::Pending { id, action } = &draft.read().account_request
                 && id == &operation_id
             {
@@ -426,100 +441,114 @@ fn apply_command_error(
                 };
             }
         }
-        Some(Command::Configure { setup, .. }) => {
-            if matches!(
-                &draft.read().setup_request,
-                crate::SetupRequest::Pending { id, .. } if id == &setup.id
-            ) {
-                draft.write().setup_request = crate::SetupRequest::Rejected {
-                    id: setup.id,
-                    error,
-                };
-            }
+        Command::Configure { setup, .. } => {
+            reject_setup_request(draft, setup.id, error, |_| true);
         }
-        Some(Command::GuestSetup { setup_id }) => {
-            if matches!(
-                &draft.read().setup_request,
-                crate::SetupRequest::Pending {
-                    id,
-                    kind: crate::SetupRequestKind::Guest,
-                    ..
-                } if id == &setup_id
-            ) {
-                draft.write().setup_request = crate::SetupRequest::Rejected {
-                    id: setup_id,
-                    error,
-                };
-            }
+        Command::GuestSetup { setup_id } => {
+            reject_setup_request(draft, setup_id, error, |kind| {
+                matches!(kind, crate::SetupRequestKind::Guest)
+            });
         }
-        Some(Command::CancelSetup { setup_id }) => {
-            if matches!(
-                &draft.read().setup_request,
-                crate::SetupRequest::Pending { id, .. } if id == &setup_id
-            ) {
-                draft.write().setup_request = crate::SetupRequest::Rejected {
-                    id: setup_id,
-                    error,
-                };
-            }
+        Command::CancelSetup { setup_id } => {
+            reject_setup_request(draft, setup_id, error, |_| true);
         }
-        Some(Command::Cancel { operation_id }) => {
-            clear_rejected_stop_fence(draft, &operation_id, None, &error);
-            draft.set_command_error(Some(error));
-        }
-        Some(Command::Stop {
-            operation_id,
-            task_id,
-        }) => {
-            clear_rejected_stop_fence(draft, &operation_id, Some(&task_id), &error);
-            draft.set_command_error(Some(error));
-        }
-        Some(Command::ReceiveOpen { pending_id, .. }) => {
+        Command::ReceiveOpen { pending_id, .. } => {
             settle_receive_open_error(draft, pending_id, error);
         }
-        Some(Command::ReceiveDownload {
-            operation_id,
-            pending_id,
-            ..
-        }) => {
-            clear_rejected_receive_fence(
-                draft,
-                "receive_download",
-                &operation_id,
-                pending_id,
-                &error,
+        _ => {
+            release_rejected_fences(draft, &command, &error);
+            draft.settle_feedback(
+                command.feedback_route(),
+                Err(crate::ActionRejection::new(error, blocker)),
             );
-            draft.set_command_error(Some(error));
         }
-        Some(Command::ReceiveResume {
+    }
+}
+
+fn reject_supershare_redemption(
+    draft: &mut crate::ModelDraft<'_>,
+    operation_id: &str,
+    supershare: &crate::supershare::SuperShareInput,
+    error: &crate::Failure,
+) {
+    let model = draft.read();
+    let pending = model.supershare_request.pending_id() == Some(operation_id);
+    let reason = sanitize_redemption_rejection(&error.message, supershare);
+    tracing::warn!(
+        event = "desktop.supershare_redeem_rejected",
+        session_id = ?model.session_id,
+        operation_id = %operation_id,
+        error_code = %error.code,
+        reason,
+        pending,
+    );
+    if pending {
+        draft.write().supershare_request.fail(operation_id);
+    }
+}
+
+fn reject_setup_request(
+    draft: &mut crate::ModelDraft<'_>,
+    setup_id: String,
+    error: crate::Failure,
+    kind_matches: impl FnOnce(&crate::SetupRequestKind) -> bool,
+) {
+    if matches!(
+        &draft.read().setup_request,
+        crate::SetupRequest::Pending { id, kind, .. } if id == &setup_id && kind_matches(kind)
+    ) {
+        draft.write().setup_request = crate::SetupRequest::Rejected {
+            id: setup_id,
+            error,
+        };
+    }
+}
+
+fn release_rejected_fences(
+    draft: &mut crate::ModelDraft<'_>,
+    command: &Command,
+    error: &crate::Failure,
+) {
+    match command {
+        Command::Cancel { operation_id } => {
+            clear_rejected_stop_fence(draft, operation_id, None, error);
+        }
+        Command::Stop {
+            operation_id,
+            task_id,
+        } => clear_rejected_stop_fence(draft, operation_id, Some(task_id), error),
+        Command::ReceiveDownload {
             operation_id,
             pending_id,
             ..
-        }) => {
+        } => clear_rejected_receive_fence(
+            draft,
+            "receive_download",
+            operation_id,
+            *pending_id,
+            error,
+        ),
+        Command::ReceiveResume {
+            launch, pending_id, ..
+        } => {
             clear_rejected_receive_fence(
                 draft,
                 "receive_resume",
-                &operation_id,
-                pending_id,
-                &error,
+                &launch.transfer_id,
+                *pending_id,
+                error,
             );
-            draft.set_command_error(Some(error));
         }
-        Some(Command::ReceiveRedownload {
-            operation_id,
-            pending_id,
-            ..
-        }) => {
-            clear_rejected_receive_fence(
-                draft,
-                "receive_redownload",
-                &operation_id,
-                pending_id,
-                &error,
-            );
-            draft.set_command_error(Some(error));
-        }
-        _ => draft.set_command_error(Some(error)),
+        Command::ReceiveRedownload {
+            launch, pending_id, ..
+        } => clear_rejected_receive_fence(
+            draft,
+            "receive_redownload",
+            &launch.transfer_id,
+            *pending_id,
+            error,
+        ),
+        _ => {}
     }
 }
 

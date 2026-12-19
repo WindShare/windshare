@@ -430,11 +430,10 @@ func TestReceiverPublishInitialRejectsRetiredCandidateAndPreservesCompetingRelay
 		lifetime, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		receiver := &Receiver{
-			ctx:       lifetime,
-			cancel:    cancel,
-			config:    ReceiverConfig{recovery: recovery},
-			remaining: 2,
-			ready:     make(chan struct{}),
+			ctx:    lifetime,
+			cancel: cancel,
+			config: ReceiverConfig{recovery: recovery},
+			ready:  make(chan struct{}),
 		}
 		var senderDone sync.WaitGroup
 		defer func() {

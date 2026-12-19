@@ -20,7 +20,7 @@ func TestRegistrationRetriesKeepTheOriginalVerificationTrace(t *testing.T) {
 	cfg.Diagnostics = stream.Sink()
 	const code, address = "private-code", "private@example.test"
 	delivery := Challenge{ID: "private-delivery", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(cfg.Now().Unix()) + 120}
-	setup := Record{Issuer: base64.RawURLEncoding.EncodeToString(cfg.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: delivery}}
+	setup := Record{Issuer: base64.RawURLEncoding.EncodeToString(cfg.Root[:]), SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: delivery}}
 	store := &toggleWriteStore{Store: &MemoryStore{record: setup}, full: true}
 	cfg.Store = store
 	var paths []string
@@ -132,8 +132,8 @@ func TestRegistrationTraceEndsWithItsStep(t *testing.T) {
 					if mode == "different setup" {
 						r.SetupSecret = base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 					} else {
-						r.Proof.Challenge.ID = "replacement"
-						r.Proof.Challenge.DeliveryRevision++
+						r.Registration.Challenge.ID = "replacement"
+						r.Registration.Challenge.DeliveryRevision++
 					}
 					return r, nil
 				}); err != nil {

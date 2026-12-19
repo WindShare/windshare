@@ -12,9 +12,9 @@ import (
 // The verification state belongs to a single setup or signed-in account.
 // Retiring a delivery removes its usable ID but preserves its ordering.
 type verification struct {
-	proof   *Proof
-	pending PendingEmail
-	retired uint64
+	registration *RegistrationStep
+	pending      PendingEmail
+	retired      uint64
 }
 
 // The authority binds profile email to the account across device logins.
@@ -24,12 +24,12 @@ func (record Record) sameVerificationOwner(other Record) bool {
 }
 
 func verificationOf(record Record) verification {
-	return verification{proof: record.Proof, pending: record.PendingEmail, retired: record.RetiredDeliveryRevision}
+	return verification{registration: record.Registration, pending: record.PendingEmail, retired: record.RetiredDeliveryRevision}
 }
 
 func (v verification) challenge() Challenge {
-	if v.proof != nil {
-		return v.proof.Challenge
+	if v.registration != nil {
+		return v.registration.Challenge
 	}
 	return v.pending.Challenge
 }
@@ -77,11 +77,11 @@ func (v verification) matches(record Record) bool {
 	if v.deliveryKey() != verificationOf(record).deliveryKey() || v.pending != record.PendingEmail {
 		return false
 	}
-	return v.proof == record.Proof || v.proof != nil && record.Proof != nil && *v.proof == *record.Proof
+	return v.registration == record.Registration || v.registration != nil && record.Registration != nil && *v.registration == *record.Registration
 }
 
 func (v verification) apply(record Record) Record {
-	record.Proof, record.PendingEmail = v.proof, v.pending
+	record.Registration, record.PendingEmail = v.registration, v.pending
 	if record.Credential == nil {
 		record.RetiredDeliveryRevision = max(record.RetiredDeliveryRevision, v.retired)
 	} else {
@@ -293,7 +293,7 @@ func (selected verification) mergeReason(other verification) string {
 		return "retired"
 	case selected.revision() > other.revision():
 		return "newer_revision"
-	case selected.proof != nil || other.proof != nil:
+	case selected.registration != nil || other.registration != nil:
 		return "registration_step"
 	default:
 		return "delivery_changed"
@@ -383,9 +383,9 @@ func (service *Service) saveDelivery(ctx context.Context, previous Record, next 
 	return nil
 }
 
-func (service *Service) saveProof(ctx context.Context, previous Record, proof *Proof) error {
-	next := verification{proof: proof}
-	if !proof.Challenge.IsDelivery() {
+func (service *Service) saveRegistrationStep(ctx context.Context, previous Record, step *RegistrationStep) error {
+	next := verification{registration: step}
+	if !step.Challenge.IsDelivery() {
 		next.retired = verificationOf(previous).revision()
 	}
 	return service.saveVerification(ctx, previous, next)
@@ -403,6 +403,11 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 			return Record{}, ErrSuperseded
 		}
 		current = service.withVerification(current)
+		// An inspection can learn the same delivery as the original sender.
+		// Whichever process saves it second has already reached its target.
+		if next.registration != nil && next.registration.Challenge.IsDelivery() && next.matches(current) {
+			return current, nil
+		}
 		if !next.canReplace(base, current) {
 			return Record{}, errSetupChanged
 		}
@@ -436,9 +441,9 @@ func (service *Service) retainVerification(ctx context.Context, previous Record,
 		return
 	}
 	// A locally solved proof of work still requires a durable checkpoint.
-	if next.proof != nil {
-		replacesEmail := previous.Proof != nil && previous.Proof.Challenge.Mode == emailChallenge
-		if next.proof.Solution != "" || next.proof.Challenge.Mode != emailChallenge && !replacesEmail {
+	if next.registration != nil {
+		replacesEmail := previous.Registration != nil && previous.Registration.Challenge.Mode == emailChallenge
+		if next.registration.WorkSolution != "" || next.registration.Challenge.Mode != emailChallenge && !replacesEmail {
 			return
 		}
 	}
@@ -467,10 +472,7 @@ func (service *Service) retainVerificationLocked(ctx context.Context, previous R
 		service.emitVerificationLocked("retained")
 	}
 	if service.record.Credential == nil && service.record.Denial == "" && service.state != StorageError {
-		state := RegistrationRequired
-		if next.proof != nil {
-			state = requiredState(next.proof.Challenge)
-		}
+		state := next.registration.requiredState()
 		service.state, service.issue, service.retryAt = state, Failure{}, time.Time{}
 	}
 	service.notifyLocked()

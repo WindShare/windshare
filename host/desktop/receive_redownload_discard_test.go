@@ -164,12 +164,17 @@ func TestReceiveRedownloadHaltsOnGenericDiscardFailureWithoutStrandingCheckpoint
 					},
 				},
 			})
-			waitSnapshotCondition(t, app, func(s Snapshot) bool {
+			initial := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				return len(s.Receives) == 1 && s.Receives[0].OperationID == "dl-rd-err" && s.Receives[0].CanRedownload
 			})
 
-			if res := app.execute(Request{ID: "2", Command: "receive_redownload", OperationID: "dl-rd-err"}); res.Error != nil {
+			res := app.execute(Request{ID: "2", Command: "receive_redownload", OperationID: "dl-rd-err"})
+			if res.Error != nil {
 				t.Fatalf("redownload: %+v", res.Error)
+			}
+			previous := initial.Receives[0].Attempt
+			if preparing := res.Snapshot.Receives[0]; preparing.Attempt != previous+1 || preparing.StartedAttempt != previous {
+				t.Fatalf("pending cleanup reported a new engine attempt: %+v", preparing)
 			}
 			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				return len(s.Receives) == 1 &&
@@ -178,6 +183,9 @@ func TestReceiveRedownloadHaltsOnGenericDiscardFailureWithoutStrandingCheckpoint
 					s.Receives[0].CleanupError.Code == receiveDiscardFailedCode
 			})
 			rx := snap.Receives[0]
+			if rx.Attempt != previous+1 || rx.StartedAttempt != previous {
+				t.Fatalf("discard failure: attempt=%d started=%d", rx.Attempt, rx.StartedAttempt)
+			}
 			if rx.State != tc.wantState {
 				t.Fatalf("state after discard error = %q, want %q (view=%+v)", rx.State, tc.wantState, rx)
 			}
@@ -213,12 +221,15 @@ func TestReceiveRedownloadHaltsOnGenericDiscardFailureWithoutStrandingCheckpoint
 			if res := app.execute(Request{ID: "3", Command: "receive_redownload", OperationID: "dl-rd-err"}); res.Error != nil {
 				t.Fatalf("retry redownload: %+v", res.Error)
 			}
-			waitSnapshotCondition(t, app, func(s Snapshot) bool {
+			retry := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				mu.Lock()
 				calls := startCalls
 				mu.Unlock()
 				return calls == 2 && len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferDownloading
 			})
+			if got := retry.Receives[0]; got.Attempt != rx.Attempt+1 || got.StartedAttempt != got.Attempt {
+				t.Fatalf("discard and launch must share one attempt: %+v after %d", got, rx.Attempt)
+			}
 			secondTask.finish(engine.TaskResult[engine.ReceiveResult]{
 				Outcome: engine.OutcomeSuccess,
 				Value: engine.ReceiveResult{

@@ -23,10 +23,11 @@ impl AccountEntry {
             AccountState::Registering { .. } => Self::RegistrationProgress,
             AccountState::PendingSetup
             | AccountState::RegistrationRequired
+            | AccountState::RegistrationPaused
             | AccountState::TemporarilyUnavailable
                 if view.status.signed_out() =>
             {
-                Self::Registration(RegistrationIntent::Create)
+                Self::Registration(intent)
             }
             _ => Self::Overview,
         }

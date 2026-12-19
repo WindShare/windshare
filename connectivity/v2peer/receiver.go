@@ -153,7 +153,7 @@ func NewReceiverFactory(config ReceiverFactoryConfig) (*ReceiverFactory, error) 
 		config.TURNCapacity = turnsession.NewCapacity()
 	}
 	factory := &ReceiverFactory{
-		turnPeers: openTURNPeer, turnCapacity: config.TURNCapacity,
+		turnPeers: newTURNPeerFactory(config.Native), turnCapacity: config.TURNCapacity,
 		native:        config.Native,
 		configuration: config.Configuration, peerConnections: config.PeerConnections,
 		dataChannels:      config.DataChannels,

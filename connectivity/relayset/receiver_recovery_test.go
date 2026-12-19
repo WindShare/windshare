@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/core/framechannel"
@@ -424,7 +425,11 @@ func TestReceiverRecoveryRejectsInvalidCallerLifetimes(t *testing.T) {
 }
 
 func TestReceiverHardDeadlineOnlyBindsItsEndpointAcrossJoins(t *testing.T) {
-	clock := &receiverFakeClock{now: time.Unix(1, 0)}
+	synctest.Test(t, runReceiverHardDeadlineOnlyBindsItsEndpointAcrossJoins)
+}
+
+func runReceiverHardDeadlineOnlyBindsItsEndpointAcrossJoins(t *testing.T) {
+	clock := SystemClock{}
 	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{
 		Clock: clock, Jitter: func(time.Duration) time.Duration { return 0 },
 	})

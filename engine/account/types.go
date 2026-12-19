@@ -71,6 +71,7 @@ type State string
 const (
 	Pending              State = "pending_setup"
 	RegistrationRequired State = "registration_required"
+	RegistrationPaused   State = "registration_paused"
 	Registering          State = "registering"
 	EmailRequired        State = "email_required"
 	Ready                State = "ready"
@@ -82,9 +83,13 @@ const (
 )
 
 type Challenge = challenge.Descriptor
-type Proof struct {
-	Challenge Challenge `json:"challenge"`
-	Solution  string    `json:"solution"`
+
+// Stage describes the next action when there is no authority challenge.
+// Only solved work may persist a solution. Email codes stay in the command.
+type RegistrationStep struct {
+	Stage        registrationStage `json:"stage,omitempty"`
+	Challenge    Challenge         `json:"challenge,omitzero"`
+	WorkSolution string            `json:"work_solution,omitempty"`
 }
 type Snapshot struct {
 	Selection                SelectionState             `json:"selection"`
@@ -167,7 +172,7 @@ type Record struct {
 	Ticket       string                       `json:"ticket,omitempty"`
 	Entitlement  serviceauthority.Entitlement `json:"entitlement"`
 	Denial       string                       `json:"denial,omitempty"`
-	Proof        *Proof                       `json:"proof,omitempty"`
+	Registration *RegistrationStep            `json:"registration,omitempty"`
 	// A delayed reply can arrive after the newer delivery has been consumed.
 	RetiredDeliveryRevision uint64 `json:"retired_delivery_revision,omitempty"`
 }

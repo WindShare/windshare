@@ -22,8 +22,9 @@ func (a *Application) snapshotLocked() Snapshot {
 		SessionID:            a.sessionID, Revision: a.snapshotValue.Revision,
 		Shares: make([]Share, 0, len(a.operations)), Setup: a.setup,
 		Preferences: a.preferences, Account: a.accountView, SenderTrace: a.deps.senderTrace.state(),
-		ReceiveSession: a.projectReceiveStageLocked(),
-		Receives:       a.projectReceivesLocked(),
+		ReceiveSession:    a.projectReceiveStageLocked(),
+		Receives:          a.projectReceivesLocked(),
+		RetainedScanError: a.retainedScanError,
 	}
 	next.Preferences.CommunityNotice = a.communityNotice
 	for _, op := range a.operations {
@@ -35,7 +36,8 @@ func (a *Application) snapshotLocked() Snapshot {
 	if next.Revision != 0 && next.SuperShareRedemption == a.snapshotValue.SuperShareRedemption && next.SenderTrace == a.snapshotValue.SenderTrace &&
 		reflect.DeepEqual(next.Shares, a.snapshotValue.Shares) && reflect.DeepEqual(next.Setup, a.snapshotValue.Setup) &&
 		reflect.DeepEqual(next.Preferences, a.snapshotValue.Preferences) && accountViewEqual(next.Account, a.snapshotValue.Account) &&
-		reflect.DeepEqual(next.ReceiveSession, a.snapshotValue.ReceiveSession) && reflect.DeepEqual(next.Receives, a.snapshotValue.Receives) {
+		reflect.DeepEqual(next.ReceiveSession, a.snapshotValue.ReceiveSession) && reflect.DeepEqual(next.Receives, a.snapshotValue.Receives) &&
+		reflect.DeepEqual(next.RetainedScanError, a.snapshotValue.RetainedScanError) {
 		return a.snapshotValue
 	}
 	next.Revision++
@@ -58,7 +60,8 @@ func (a *Application) snapshotLocked() Snapshot {
 		prevReceives[a.snapshotValue.Receives[i].OperationID] = &a.snapshotValue.Receives[i]
 	}
 	for _, view := range next.Receives {
-		if before, ok := prevReceives[view.OperationID]; !ok || before.State != view.State || before.Continuation != view.Continuation || before.CheckpointProgress != view.CheckpointProgress || before.Attention != view.Attention || before.ContentPath != view.ContentPath || before.CleanupScope != view.CleanupScope || !reflect.DeepEqual(before.Error, view.Error) || !reflect.DeepEqual(before.CleanupError, view.CleanupError) {
+		if before, ok := prevReceives[view.OperationID]; !ok || before.Attempt != view.Attempt || before.StartedAttempt != view.StartedAttempt ||
+			before.State != view.State || before.Continuation != view.Continuation || before.CheckpointProgress != view.CheckpointProgress || before.Attention != view.Attention || before.ContentPath != view.ContentPath || before.CleanupScope != view.CleanupScope || !reflect.DeepEqual(before.Error, view.Error) || !reflect.DeepEqual(before.CleanupError, view.CleanupError) {
 			a.logReceiveState(view)
 		}
 	}

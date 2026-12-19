@@ -111,7 +111,7 @@ func TestUnsavedLoginFromSignedOutStaysSignedOutAndAllowsSetup(t *testing.T) {
 		}
 		after, _ := s.Snapshot()
 		saved, err := store.Load(ctx)
-		if err != nil || saved.SetupSecret != "" || saved.Proof != nil || saved.Credential == nil || saved.Credential.ID != issued.Credential || after.State != Ready {
+		if err != nil || saved.SetupSecret != "" || saved.Registration != nil || saved.Credential == nil || saved.Credential.ID != issued.Credential || after.State != Ready {
 			t.Fatalf("re-sign-in after concurrent setup failed: state=%s err=%v", after.State, err)
 		}
 	})

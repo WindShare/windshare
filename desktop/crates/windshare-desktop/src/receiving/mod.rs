@@ -2,6 +2,7 @@ mod actions;
 mod browser;
 mod browser_rows;
 mod browser_table;
+mod presentation;
 mod preview;
 mod preview_controller;
 mod preview_lightbox;

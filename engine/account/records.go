@@ -364,17 +364,28 @@ const (
 	sessionPassword
 )
 
-func (purpose sessionPurpose) accepts(previous, current Record) bool {
+func (purpose sessionPurpose) checkSelection(previous, current Record) error {
 	switch purpose {
 	case sessionLogin:
-		return previous.sameLoginSelection(current)
+		if previous.sameLoginSelection(current) {
+			return nil
+		}
 	case sessionRegistration:
-		return previous.sameSetup(current)
+		if !previous.sameSetup(current) {
+			return ErrSuperseded
+		}
+		// A successful response belongs to this setup, but cannot silently
+		// replace a mailbox another process started verifying in the meantime.
+		if current.registrationChallenge().IsDelivery() && !previous.sameRegistrationStep(current) {
+			return errSetupChanged
+		}
+		return nil
 	case sessionRefresh, sessionPassword:
-		return previous.sameDevice(current)
-	default:
-		return false
+		if previous.sameDevice(current) {
+			return nil
+		}
 	}
+	return ErrSuperseded
 }
 
 func (service *Service) install(ctx context.Context, previous Record, response session, purpose sessionPurpose) error {
@@ -400,8 +411,9 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 		change = loginChange
 	}
 	record, err := service.updateRecord(ctx, change, func(current Record) (Record, error) {
-		if !purpose.accepts(previous, current) {
-			return Record{}, ErrSuperseded
+		current = service.withVerification(current)
+		if err := purpose.checkSelection(previous, current); err != nil {
+			return Record{}, err
 		}
 		if !login {
 			if reason, blocked := deniedIssuance(previous.Denial, current.Denial, memoryReason); blocked {
@@ -414,7 +426,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 			return Record{}, generationErr
 		}
 		next := cloneRecord(issued)
-		next.mergeIssuance(service.withVerification(current))
+		next.mergeIssuance(current)
 		return next, nil
 	})
 	if generationErr != nil {

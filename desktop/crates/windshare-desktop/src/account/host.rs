@@ -172,7 +172,7 @@ impl Desktop {
                 self.apply_preview_account_edit(edit.clone(), window, cx);
             }
             AccountDialogEvent::Close => self.close_overlay(window, cx),
-            AccountDialogEvent::ReloadSelection => self.reload_account_selection(cx),
+            AccountDialogEvent::ReloadSelection => self.retry_account_selection(cx),
             AccountDialogEvent::PageChanged | AccountDialogEvent::FocusChanged => {
                 let focus = dialog.read(cx).focus_target(cx);
                 window.focus(&focus, cx);
@@ -194,9 +194,9 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn reload_account_selection(&self, cx: &App) {
+    pub(crate) fn retry_account_selection(&self, cx: &App) {
         if let Runtime::Native(session) = &self.runtime {
-            session.controller(cx).reload_account_selection();
+            session.controller(cx).retry_account_selection();
         }
     }
 

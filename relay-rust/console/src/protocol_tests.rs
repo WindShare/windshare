@@ -20,6 +20,20 @@ fn claimant_receives_the_approval_location_and_a_recoverable_domain_separated_ke
 }
 
 #[test]
+fn access_key_format_accepts_only_canonical_issued_keys() {
+    let key = new_access_key([0; 32]);
+    assert!(valid_access_key_format(&key));
+    assert!(valid_access_key_format(&claimed_key(&[7; 32])));
+    assert!(!valid_access_key_format(&text_id(&[0; 32])));
+    assert!(!valid_access_key_format(&format!(
+        "wsak_{}",
+        text_id(&[0; 31])
+    )));
+    assert!(!valid_access_key_format(&format!("{key}=")));
+    assert!(!valid_access_key_format(&format!("{key}A")));
+}
+
+#[test]
 fn manual_export_is_scoped_to_one_relay_and_public_inventory_excludes_its_secret() {
     let key = claimed_key(&[2; 32]);
     let credential = Credential {

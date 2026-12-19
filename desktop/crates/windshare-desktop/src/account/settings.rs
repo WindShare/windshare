@@ -30,6 +30,7 @@ const fn status_badge(view: &AccountView) -> (Text, Tone) {
             Allowance::Stale => (Text::AccountStatusUpdating, Tone::Neutral),
         },
         AccountState::EmailRequired => (Text::AccountStatusEmailRequired, Tone::Peach),
+        AccountState::RegistrationPaused => (Text::EmailRegistrationUnavailable, Tone::Peach),
         AccountState::RefreshRequired
         | AccountState::Refreshing
         | AccountState::Registering { .. } => (Text::AccountStatusUpdating, Tone::Neutral),

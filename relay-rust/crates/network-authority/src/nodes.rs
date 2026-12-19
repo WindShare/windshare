@@ -1,3 +1,8 @@
+mod heartbeat;
+
+use heartbeat::REPORT_STALE_SECONDS;
+pub use heartbeat::{LoadInterval, NodeHeartbeat, NodeLoadReport};
+
 use crate::{
     Authority, Environment, Fault, Store,
     fleet::{
@@ -10,16 +15,8 @@ use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use windshare_relay_access::{
-    build::NodeBuild,
-    usage::{Admission, Load, NodePolicy, REPORT_INTERVAL_SECONDS},
-};
+use windshare_relay_access::usage::{Admission, NodePolicy};
 
-const REPORT_STALE_SECONDS: u64 = 3 * REPORT_INTERVAL_SECONDS;
-// Early retries are poor samples with second-resolution clocks.
-const MIN_SAMPLE_SECONDS: u64 = REPORT_INTERVAL_SECONDS / 2;
-// Allow one native report timeout (8 s) plus rounding of the two timestamps.
-const MAX_SAMPLE_DRIFT_SECONDS: u64 = 10;
 const NODE_PAGE_SIZE: usize = 1000;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -172,89 +169,26 @@ struct LoadReceipt {
     reported_at: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct NodeLoadReport {
-    pub created_at: u64,
-    pub reported_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build: Option<NodeBuild>,
-    pub load: Load,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interval: Option<LoadInterval>,
-}
-
-// A missing interval means there is no trustworthy baseline for either metric.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct LoadInterval {
-    pub seconds: u64,
-    pub average_egress_bps: u64,
-    pub admission_refusals: u64,
-}
-
 impl NodeDetails {
-    fn new(node: Node, report: Option<NodeLoadReport>, now: u64) -> Self {
+    fn from_stored(node: Node, raw: Option<&str>, now: u64) -> Result<Self> {
+        let report = raw
+            .map(|value| NodeLoadReport::decode(&node, value))
+            .transpose()?;
         let admission = node.admission();
-        let cutoff_ready = admission != Admission::Accepting
-            && report
-                .as_ref()
-                .is_some_and(|r| r.confirms(node.version, now) && r.load.resident_shares == 0);
+        let cutoff_ready = report
+            .as_ref()
+            .is_some_and(|r| r.heartbeat.permits_cutoff(&node, now));
         let report_stale = node.state != NodeState::Disabled
-            && report
-                .as_ref()
-                .is_some_and(|r| now.saturating_sub(r.reported_at) > REPORT_STALE_SECONDS);
-        Self {
+            && report.as_ref().is_some_and(|r| {
+                now.saturating_sub(r.heartbeat.reported_at) > REPORT_STALE_SECONDS
+            });
+        Ok(Self {
             node,
             admission,
             report,
             cutoff_ready,
             report_stale,
-        }
-    }
-}
-
-impl NodeLoadReport {
-    pub(crate) fn interval_until(
-        &self,
-        created_at: u64,
-        received_at: u64,
-        build: Option<&NodeBuild>,
-        load: &Load,
-    ) -> Option<LoadInterval> {
-        // Counters are sampled on the node. Check elapsed time on both clocks
-        // without requiring their absolute timestamps to agree.
-        let elapsed = created_at.checked_sub(self.created_at)?;
-        let receipts = received_at.checked_sub(self.reported_at)?;
-        let window = MIN_SAMPLE_SECONDS..=REPORT_STALE_SECONDS;
-        if !window.contains(&elapsed)
-            || !window.contains(&receipts)
-            || elapsed.abs_diff(receipts) > MAX_SAMPLE_DRIFT_SECONDS
-        {
-            return None;
-        }
-
-        // All three counters share the process lifetime. A reset in any of
-        // them can reveal a restart even if wire traffic already caught up.
-        if build != self.build.as_ref() || load.forwarded_bytes < self.load.forwarded_bytes {
-            return None;
-        }
-        let bytes = load.wire_bytes.checked_sub(self.load.wire_bytes)?;
-        // Keep zero exclusive to idle intervals, even below one bit per second.
-        let bits = u128::from(bytes) * u128::from(u8::BITS);
-        Some(LoadInterval {
-            seconds: elapsed,
-            average_egress_bps: u64::try_from(bits.div_ceil(u128::from(elapsed))).ok()?,
-            admission_refusals: load
-                .admission_refusals
-                .checked_sub(self.load.admission_refusals)?,
         })
-    }
-
-    pub(crate) const fn confirms(&self, policy_version: u64, now: u64) -> bool {
-        // Measure confirmation freshness on the authority receipt clock rather than
-        // comparing the node's local wall clock against `now`.
-        policy_version > 0
-            && self.load.applied_policy_version == policy_version
-            && now.saturating_sub(self.reported_at) <= 2 * REPORT_INTERVAL_SECONDS
     }
 }
 
@@ -340,15 +274,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
             .scan_after("node-load/", after_load.as_deref(), Some(rows.len()))?
             .into_iter()
             .collect();
+        let now = self.environment.now();
         let entries = rows
             .into_iter()
             .map(|(_, value)| {
                 let node: Node = serde_json::from_str(&value)?;
-                let report = loads
-                    .get(&key("node-load", &node.key))
-                    .map(|value| serde_json::from_str::<NodeLoadReport>(value))
-                    .transpose()?;
-                Ok(NodeDetails::new(node, report, self.environment.now()))
+                let raw = loads.get(&key("node-load", &node.key));
+                NodeDetails::from_stored(node, raw.map(String::as_str), now)
             })
             .collect::<Result<Vec<_>>>()?;
         let next_cursor = entries
@@ -378,8 +310,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     pub(crate) fn node_details(&self, node: Node) -> Result<NodeDetails> {
-        let report = load::<NodeLoadReport>(&self.store, &key("node-load", &node.key))?;
-        Ok(NodeDetails::new(node, report, self.environment.now()))
+        let raw = self.store.get(&key("node-load", &node.key))?;
+        NodeDetails::from_stored(node, raw.as_deref(), self.environment.now())
     }
 
     /// # Errors

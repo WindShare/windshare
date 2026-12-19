@@ -1,6 +1,7 @@
 package account
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -9,48 +10,158 @@ import (
 	"testing"
 )
 
+func checkSubmittedChallenge(t *testing.T, req *http.Request, want Challenge) {
+	t.Helper()
+	var input struct{ Challenge string }
+	if err := json.NewDecoder(req.Body).Decode(&input); err != nil || input.Challenge != want.ID {
+		t.Fatal("verification must stay bound to the last locally confirmed delivery")
+	}
+}
+
 func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
-	for _, mode := range []string{"registration", "profile"} {
-		t.Run(mode, func(t *testing.T) {
-			config, issued := accountFixture(t)
-			challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
-			const address = "target@example.test"
-			initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
-			if mode == "profile" {
-				initial = cachedRecord(issued)
-				initial.PendingEmail = PendingEmail{Address: address, Challenge: challenge}
-			}
-			config.Store = &MemoryStore{record: initial}
-			calls := 0
-			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
-				calls++
-				switch request.URL.Path {
-				case "/v1/accounts/email", "/v1/accounts/profile/email":
-					return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "email_delivery_unavailable"}), nil
-				}
-				var input struct{ Challenge string }
-				if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.Challenge != challenge.ID {
-					t.Fatal("failed resend lost the delivered code")
-				}
+	for _, failure := range []struct {
+		kind   string
+		status int
+		code   FailureCode
+	}{
+		{"email_delivery_refused", http.StatusBadRequest, FailureEmailDeliveryRefused},
+		{"email_delivery_unavailable", http.StatusServiceUnavailable, FailureEmailDeliveryUnavailable},
+		{"email_delivery_timeout", http.StatusGatewayTimeout, FailureEmailDeliveryTimeout},
+	} {
+		for _, mode := range []string{"registration", "profile"} {
+			t.Run(failure.kind+"/"+mode, func(t *testing.T) {
+				config, issued := accountFixture(t)
+				challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
+				const address = "target@example.test"
+				initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: challenge}}
 				if mode == "profile" {
-					return accountReply(t, http.StatusOK, Profile{Revision: 2, Email: address}), nil
+					initial = cachedRecord(issued)
+					initial.PendingEmail = PendingEmail{Address: address, Challenge: challenge}
 				}
-				return accountReply(t, http.StatusOK, issued), nil
+				config.Store = &MemoryStore{record: initial}
+				calls := 0
+				config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+					calls++
+					switch request.URL.Path {
+					case "/v1/accounts/email", "/v1/accounts/profile/email":
+						return accountReply(t, failure.status, fault{Kind: failure.kind}), nil
+					}
+					checkSubmittedChallenge(t, request, challenge)
+					if mode == "profile" {
+						return accountReply(t, http.StatusOK, Profile{Revision: 2, Email: address}), nil
+					}
+					return accountReply(t, http.StatusOK, issued), nil
+				})
+				service := testService(t, config)
+				start, _ := service.Snapshot()
+				var sendErr, verifyErr error
+				if mode == "profile" {
+					sendErr = service.RequestProfileEmail(t.Context(), start.Account, address)
+					checkRefusedDeliveryAdvice(t, service, sendErr)
+					verifyErr = service.ConfirmProfileEmail(t.Context(), start.Account, challenge.ID, "code")
+				} else {
+					_, sendErr = service.RequestEmail(t.Context(), address)
+					checkRefusedDeliveryAdvice(t, service, sendErr)
+					verifyErr = service.VerifyEmailCodeForDelivery(t.Context(), start.RegistrationCodeRevision, "code")
+				}
+				if DescribeFailure(sendErr).Code != failure.code || verifyErr != nil || calls != 2 {
+					t.Fatalf("resend=%v verify=%v requests=%d", sendErr, verifyErr, calls)
+				}
 			})
-			service := testService(t, config)
-			start, _ := service.Snapshot()
-			var sendErr, verifyErr error
-			if mode == "profile" {
-				sendErr = service.RequestProfileEmail(t.Context(), start.Account, address)
-				verifyErr = service.ConfirmProfileEmail(t.Context(), start.Account, challenge.ID, "code")
-			} else {
-				_, sendErr = service.RequestEmail(t.Context(), address)
-				verifyErr = service.VerifyEmailCodeForDelivery(t.Context(), start.RegistrationCodeRevision, "code")
+		}
+	}
+}
+
+func checkRefusedDeliveryAdvice(t *testing.T, service *Service, err error) {
+	t.Helper()
+	current, _ := service.Snapshot()
+	receipt := ResolveCommandFailure(err, current)
+	if receipt.Attempt.Outcome != Rejected || receipt.Recovery != EnterEmailCode {
+		t.Fatalf("refused send lost previous delivery: %+v", receipt)
+	}
+}
+
+func TestResendRefusalAfterLostReplyCannotRestoreReplacedCode(t *testing.T) {
+	for _, tc := range []struct {
+		send, verify Operation
+		status       int
+		kind         string
+		code         FailureCode
+	}{
+		{CommandEmail, CommandVerify, http.StatusGatewayTimeout, "email_delivery_timeout", FailureEmailDeliveryTimeout},
+		{CommandRequestProfileEmail, CommandConfirmProfileEmail, http.StatusServiceUnavailable, "email_delivery_unavailable", FailureEmailDeliveryUnavailable},
+	} {
+		t.Run(string(tc.send), func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			original := profileDelivery(cfg, "original", 1)
+			owner := deliveryOwner(cfg, issued, tc.send)
+			cfg.Store = &MemoryStore{record: deliveredMail(tc.send, original).apply(owner)}
+			requests := 0
+			cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+				requests++
+				switch requests {
+				case 1:
+					// The authority committed the replacement, but its ID never reached this device.
+					return nil, context.DeadlineExceeded
+				case 2:
+					return accountReply(t, tc.status, fault{Kind: tc.kind}), nil
+				default:
+					checkSubmittedChallenge(t, req, original.Challenge)
+					if tc.verify == CommandVerify {
+						prompt := Challenge{Mode: emailChallenge, ExpiresAt: original.Challenge.ExpiresAt}
+						return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: prompt}), nil
+					}
+					return accountReply(t, http.StatusBadRequest, fault{Kind: "email_code_rejected"}), nil
+				}
+			})
+			service := testService(t, cfg)
+			check := func(op Operation, outcome RemoteOutcome, code FailureCode, advice RecoveryAction, count int) {
+				t.Helper()
+				err := retryDelivery(t.Context(), service, op, original)
+				current, _ := service.Snapshot()
+				got := ResolveCommandFailure(err, current)
+				if got.Attempt != (Attempt{op, outcome}) || got.Code != code || got.Recovery != advice || requests != count {
+					t.Fatalf("step %d: %+v, requests=%d", count, got, requests)
+				}
 			}
-			if DescribeFailure(sendErr).Code != FailureEmailDeliveryUnavailable || verifyErr != nil || calls != 2 {
-				t.Fatalf("resend=%v verify=%v requests=%d", sendErr, verifyErr, calls)
+			check(tc.send, Unconfirmed, FailureUnreachable, CheckDelivery, 1)
+			if tc.send == CommandEmail {
+				// One-shot commands share only the saved challenge.
+				service = testService(t, cfg)
 			}
+			check(tc.send, Rejected, tc.code, EnterEmailCode, 2)
+			check(tc.verify, Rejected, FailureEmailCodeRejected, RequestEmailCode, 3)
 		})
+	}
+}
+
+func TestRegistrationUnavailableDoesNotPromptForUndeliverableMail(t *testing.T) {
+	for _, submitted := range []bool{false, true} {
+		cfg, issued := accountFixture(t)
+		initial := Record{SetupSecret: issued.Secret}
+		if submitted {
+			initial = registrationWithCode(cfg, issued)
+		}
+		cfg.Store = &MemoryStore{record: initial}
+		cfg.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path != "/v1/accounts" {
+				t.Fatalf("unexpected request %v", request.URL.Path)
+			}
+			return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "registration_unavailable"}), nil
+		})
+		s := testService(t, cfg)
+		var err error
+		if submitted {
+			err = s.VerifyLatestEmailCode(t.Context(), "expired")
+		} else {
+			err = s.Register(t.Context())
+		}
+		current, _ := s.Snapshot()
+		receipt := ResolveCommandFailure(err, current)
+		if current.EmailCodePending || current.State != RegistrationPaused || receipt.Code != FailureRegistrationUnavailable ||
+			receipt.Recovery != RetryLater || receipt.Attempt.Outcome != Rejected {
+			t.Fatalf("submitted=%t state=%s pending=%v receipt=%+v", submitted, current.State, current.EmailCodePending, receipt)
+		}
 	}
 }
 
@@ -59,7 +170,7 @@ func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			config, issued := accountFixture(t)
 			challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
-			initial := Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
+			initial := Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: challenge}}
 			store := &toggleWriteStore{Store: &MemoryStore{record: initial}, full: true}
 			config.Store = store
 			calls := 0
@@ -115,7 +226,7 @@ func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
 				t.Fatalf("recovery: %v, calls=%d", err, calls)
 			}
 			saved, err := store.Load(t.Context())
-			if err != nil || saved.Proof != nil || saved.SetupSecret != "" || saved.Credential == nil ||
+			if err != nil || saved.Registration != nil || saved.SetupSecret != "" || saved.Credential == nil ||
 				saved.Credential.Secret != initial.SetupSecret || saved.Credential.ID != issued.Credential {
 				t.Fatal("issued credential was not durably installed")
 			}
@@ -125,8 +236,8 @@ func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
 
 func TestResumeBeforeIssuancePreservesDeliveredCode(t *testing.T) {
 	config, issued := accountFixture(t)
-	proof := &Proof{Challenge: Challenge{ID: "live", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}}
-	config.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: proof}}
+	proof := &RegistrationStep{Challenge: Challenge{ID: "live", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}}
+	config.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: proof}}
 	config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 		if request.URL.Path != ticketPath {
 			t.Fatal("resume started a new registration")
@@ -140,7 +251,7 @@ func TestResumeBeforeIssuancePreservesDeliveredCode(t *testing.T) {
 		t.Fatalf("unissued setup: %+v", got)
 	}
 	current, err := config.Store.Load(t.Context())
-	if err != nil || current.Denial != "" || current.Proof == nil || *current.Proof != *proof {
+	if err != nil || current.Denial != "" || current.Registration == nil || *current.Registration != *proof {
 		t.Fatal("resume disrupted a live verification")
 	}
 }

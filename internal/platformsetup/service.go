@@ -74,16 +74,31 @@ func New() *Service {
 	return &Service{Platform: nativePlatform(), Preferences: FilePreferences{}, Executable: installationExecutable}
 }
 
+// InspectRules is the optional executable-specific part of network diagnostics.
+// Hosts without executable rules have no installation preference to interpret.
+func (service *Service) InspectRules(ctx context.Context) *Report {
+	executable, err := service.Executable()
+	if errors.Is(err, ErrUnsupported) {
+		return nil
+	}
+	report := service.inspect(ctx, executable, err)
+	return &report
+}
+
 func (service *Service) Check(ctx context.Context) Report {
+	executable, err := service.Executable()
+	return service.inspect(ctx, executable, err)
+}
+
+func (service *Service) inspect(ctx context.Context, executable string, err error) Report {
 	ctx, cancel := context.WithTimeout(ctx, CheckTimeout)
 	defer cancel()
 	report := Report{}
-	preference, err := service.Preferences.Load()
+	preference, prefErr := service.Preferences.Load()
 	report.Preference = preference
-	if err != nil {
-		report.PreferenceError = err.Error()
+	if prefErr != nil {
+		report.PreferenceError = prefErr.Error()
 	}
-	executable, err := service.Executable()
 	report.Executable = executable
 	if err == nil {
 		var snapshot Snapshot

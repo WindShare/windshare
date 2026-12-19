@@ -8,23 +8,35 @@ use windshare_host::{
 #[path = "transfer_binding_tests.rs"]
 mod tests;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EntryTransferBadge {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryTransferBadge<'a> {
     Downloading,
-    Paused { operation_id: String },
-    ReviewFiles { operation_id: String },
-    NeedsRedownload { operation_id: String },
-    NeedsNewLink { reveal_target: Option<String> },
-    Downloaded { reveal_target: String },
+    Paused {
+        operation_id: &'a str,
+    },
+    ReviewFiles {
+        operation_id: &'a str,
+    },
+    NeedsRedownload {
+        operation_id: &'a str,
+    },
+    NeedsNewLink {
+        reveal_target: Option<&'a str>,
+    },
+    Downloaded {
+        operation_id: &'a str,
+        reveal_target: &'a str,
+    },
 }
 
-pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransferBadge> {
+pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransferBadge<'_>> {
     if transfer.is_active() {
         return Some(EntryTransferBadge::Downloading);
     }
     if transfer.state == ReceiveTransferState::Completed {
         return Some(EntryTransferBadge::Downloaded {
-            reveal_target: transfer.reveal_target().to_owned(),
+            operation_id: &transfer.operation_id,
+            reveal_target: transfer.reveal_target(),
         });
     }
     if transfer.continuation == ReceiveContinuation::SourceChanged
@@ -36,29 +48,28 @@ pub fn transfer_to_entry_badge(transfer: &ReceiveTransfer) -> Option<EntryTransf
         let reveal_target = transfer
             .can_reveal_output()
             .then(|| transfer.reveal_target())
-            .filter(|target| !target.is_empty())
-            .map(str::to_owned);
+            .filter(|target| !target.is_empty());
         return Some(EntryTransferBadge::NeedsNewLink { reveal_target });
     }
     match transfer.recovery_intent() {
         ReceiveRecoveryIntent::Resume if transfer.state == ReceiveTransferState::Paused => {
             Some(EntryTransferBadge::Paused {
-                operation_id: transfer.operation_id.clone(),
+                operation_id: &transfer.operation_id,
             })
         }
         ReceiveRecoveryIntent::ReviewFiles => Some(EntryTransferBadge::ReviewFiles {
-            operation_id: transfer.operation_id.clone(),
+            operation_id: &transfer.operation_id,
         }),
         ReceiveRecoveryIntent::Redownload if transfer.state != ReceiveTransferState::Cancelled => {
             Some(EntryTransferBadge::NeedsRedownload {
-                operation_id: transfer.operation_id.clone(),
+                operation_id: &transfer.operation_id,
             })
         }
         _ => None,
     }
 }
 
-const fn badge_priority(badge: &EntryTransferBadge) -> u8 {
+const fn badge_priority(badge: EntryTransferBadge<'_>) -> u8 {
     match badge {
         EntryTransferBadge::Downloading => 0,
         EntryTransferBadge::Paused { .. }
@@ -69,40 +80,34 @@ const fn badge_priority(badge: &EntryTransferBadge) -> u8 {
     }
 }
 
-fn merge_entry_badge(current: &mut Option<EntryTransferBadge>, candidate: EntryTransferBadge) {
-    if current
-        .as_ref()
-        .is_none_or(|existing| badge_priority(&candidate) < badge_priority(existing))
-    {
-        *current = Some(candidate);
-    }
-}
-
 /// Derives an entry's transfer badge directly from host-authoritative transfers and
 /// in-flight launch fences so state survives link reopens, dedup, and command rejections.
-pub fn host_entry_transfer_badge(
-    model: &Model,
+pub fn host_entry_transfer_badge<'a>(
+    model: &'a Model,
     session: &ReceiveSession,
     canonical_path: &str,
-) -> Option<EntryTransferBadge> {
+) -> Option<EntryTransferBadge<'a>> {
     if session.share_instance.is_empty() || canonical_path.is_empty() {
         return None;
     }
     if model.has_pending_receive_start(&session.share_instance, canonical_path) {
         return Some(EntryTransferBadge::Downloading);
     }
-    let mut best: Option<EntryTransferBadge> = None;
-    for transfer in &model.receives {
-        if transfer.share_instance != session.share_instance
-            || transfer.target_path != canonical_path
-        {
-            continue;
+    let mut best = None;
+    for candidate in model
+        .receives
+        .iter()
+        .filter(|transfer| {
+            transfer.share_instance == session.share_instance
+                && transfer.target_path == canonical_path
+        })
+        .filter_map(transfer_to_entry_badge)
+    {
+        if matches!(candidate, EntryTransferBadge::Downloading) {
+            return Some(candidate);
         }
-        if let Some(badge) = transfer_to_entry_badge(transfer) {
-            if matches!(badge, EntryTransferBadge::Downloading) {
-                return Some(badge);
-            }
-            merge_entry_badge(&mut best, badge);
+        if best.is_none_or(|current| badge_priority(candidate) < badge_priority(current)) {
+            best = Some(candidate);
         }
     }
     best
@@ -113,13 +118,13 @@ pub fn host_entry_transfer_badge(
 pub fn host_entry_transfer_badges<'a>(
     model: &'a Model,
     session: &ReceiveSession,
-) -> HashMap<&'a str, EntryTransferBadge> {
+) -> HashMap<&'a str, EntryTransferBadge<'a>> {
     if session.share_instance.is_empty()
         || (model.receives.is_empty() && model.pending_receive_starts.is_empty())
     {
         return HashMap::new();
     }
-    let mut badges: HashMap<&'a str, EntryTransferBadge> = HashMap::new();
+    let mut badges: HashMap<&'a str, EntryTransferBadge<'a>> = HashMap::new();
     for target in model
         .pending_receive_starts
         .values()
@@ -138,7 +143,7 @@ pub fn host_entry_transfer_badges<'a>(
         };
         let path = transfer.target_path.as_str();
         match badges.get_mut(path) {
-            Some(existing) if badge_priority(&candidate) < badge_priority(existing) => {
+            Some(existing) if badge_priority(candidate) < badge_priority(*existing) => {
                 *existing = candidate;
             }
             Some(_) => {}

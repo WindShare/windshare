@@ -21,9 +21,18 @@ type nodeState struct {
 	available   bool
 }
 
+type initialProbe uint8
+
+const (
+	probePending initialProbe = iota
+	probeAwaited
+	probeComplete
+)
+
 type nodePoller struct {
-	refs   int
-	cancel context.CancelFunc
+	initial initialProbe
+	refs    int
+	cancel  context.CancelFunc
 }
 
 // nodePolicyCache owns relay node descriptor discovery and anonymous-admission
@@ -81,7 +90,7 @@ func (cache *nodePolicyCache) retain(address string) {
 		return
 	}
 	nodeCtx, cancel := context.WithCancel(cache.ctx)
-	poller := &nodePoller{refs: 1, cancel: cancel}
+	poller := &nodePoller{initial: probePending, refs: 1, cancel: cancel}
 	cache.pollers[address] = poller
 	cache.workers.Go(func() {
 		cache.pollNode(nodeCtx, address, poller)
@@ -110,6 +119,7 @@ type nodeAnonymousPolicy uint8
 
 const (
 	nodeAnonymousUnknown nodeAnonymousPolicy = iota
+	nodeAnonymousDiscovering
 	nodeAnonymousPermitted
 	nodeAnonymousDisallowed
 )
@@ -130,6 +140,23 @@ func (state nodeState) cacheable(now time.Time) bool {
 func (cache *nodePolicyCache) policy(address string, node Node) nodeAnonymousPolicy {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
+	return cache.policyLocked(address, node)
+}
+
+// Recheck the cache and subscribe under the same lock. An anonymous answer
+// can arrive between starting discovery and deciding to end CLI startup.
+func (cache *nodePolicyCache) initialPolicy(address string, node Node) nodeAnonymousPolicy {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	policy := cache.policyLocked(address, node)
+	if poller := cache.pollers[address]; policy == nodeAnonymousUnknown && poller != nil && poller.initial != probeComplete {
+		poller.initial = probeAwaited
+		return nodeAnonymousDiscovering
+	}
+	return policy
+}
+
+func (cache *nodePolicyCache) policyLocked(address string, node Node) nodeAnonymousPolicy {
 	state, ok := cache.policies[address]
 	if !ok {
 		return nodeAnonymousUnknown
@@ -145,10 +172,6 @@ func (cache *nodePolicyCache) policy(address string, node Node) nodeAnonymousPol
 	// callers rediscover against the node's current directory key and state.
 	delete(cache.policies, address)
 	return nodeAnonymousUnknown
-}
-
-func (cache *nodePolicyCache) permitsAnonymous(address string, node Node) bool {
-	return cache.policy(address, node) == nodeAnonymousPermitted
 }
 
 // invalidateAnonymous evicts a stale positive anonymous policy after a live
@@ -200,19 +223,23 @@ func (cache *nodePolicyCache) pollNode(ctx context.Context, address string, poll
 	// concurrent shares do not immediately re-probe /.well-known/windshare while
 	// another anonymous-capable relay is finishing its handshake, while still
 	// refreshing periodically if the share remains waiting.
-	if wait := cache.initialPollWait(address); wait > 0 {
-		if !waitForNodePoll(ctx, wait) {
-			return
-		}
-	}
-	for {
+	wait := cache.initialPollWait(address)
+	if wait == 0 {
 		cache.refreshNode(ctx, address, poller)
-		if ctx.Err() != nil {
-			return
-		}
-		if !waitForNodePoll(ctx, RefreshInterval) {
-			return
-		}
+		wait = RefreshInterval
+	}
+	// Even a failed first probe settles startup. Later probes are for live
+	// policy changes and must not extend the foreground command's wait.
+	cache.mu.Lock()
+	wake := poller.initial == probeAwaited && cache.pollers[address] == poller
+	poller.initial = probeComplete
+	cache.mu.Unlock()
+	if wake && cache.onChange != nil {
+		cache.onChange()
+	}
+	for waitForNodePoll(ctx, wait) {
+		cache.refreshNode(ctx, address, poller)
+		wait = RefreshInterval
 	}
 }
 

@@ -40,6 +40,16 @@ impl TransferFilter {
         }
     }
 
+    pub fn shows_results(self, receives: &[ReceiveTransfer], results: &[&ReceiveTransfer]) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        let filter = TransferCounts::from_receives(receives).effective_filter(self);
+        results
+            .iter()
+            .all(|task| filter.matches_section(classify_receive(task)))
+    }
+
     pub const fn matches_section(self, section: TransferSection) -> bool {
         match self {
             Self::All => true,

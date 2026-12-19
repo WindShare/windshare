@@ -369,7 +369,8 @@ func TestBootstrapDirectoryWinDoesNotPoisonCommunityRefreshOrVerify(t *testing.T
 		Roots:   []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(rootKey)}},
 		Mirrors: []string{"https://mirror.example/network"},
 		Now:     r.now,
-		Fetch: func(ctx context.Context, _ string) ([]byte, error) {
+		Fetch: func(req *http.Request) ([]byte, error) {
+			ctx := req.Context()
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -855,7 +856,8 @@ func TestBootstrapCommunityWinDoesNotWaitOnSlowDirectoryAndAllFailReturnsUnavail
 		Roots:   []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(rootKey)}},
 		Mirrors: []string{"https://slow-mirror.example/network"},
 		Now:     r.now,
-		Fetch: func(ctx context.Context, _ string) ([]byte, error) {
+		Fetch: func(req *http.Request) ([]byte, error) {
+			ctx := req.Context()
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -892,7 +894,7 @@ func TestBootstrapCommunityWinDoesNotWaitOnSlowDirectoryAndAllFailReturnsUnavail
 		Roots:   []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(rootKey)}},
 		Mirrors: []string{"https://broken-mirror.example/network"},
 		Now:     rFail.now,
-		Fetch:   func(context.Context, string) ([]byte, error) { return nil, errors.New("mirror unreachable") },
+		Fetch:   func(*http.Request) ([]byte, error) { return nil, errors.New("mirror unreachable") },
 	})
 	if err != nil {
 		t.Fatal(err)

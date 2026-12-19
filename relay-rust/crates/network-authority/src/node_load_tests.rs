@@ -7,6 +7,9 @@ use windshare_relay_access::usage::{
     ConnectionLoad, PoolLoad, PublicConnectionLoad, REPORT_INTERVAL_SECONDS,
 };
 
+#[path = "nodes/interval_tests.rs"]
+mod interval;
+
 fn pool_snapshot() -> ConnectionLoad {
     let pool = |limit, in_use| PoolLoad {
         in_use,
@@ -151,8 +154,9 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     let _ = status(&mut authority, &signed);
     let detail = authority.node_by_key(&admin, &node_key).unwrap();
     assert!(detail.cutoff_ready);
-    assert_eq!(detail.report.as_ref().unwrap().created_at, slow_created);
-    assert_eq!(detail.report.as_ref().unwrap().reported_at, slow_receipt);
+    let heartbeat = detail.report.unwrap().heartbeat;
+    assert_eq!(heartbeat.created_at, slow_created);
+    assert_eq!(heartbeat.reported_at, slow_receipt);
     authority.environment.now += 2 * REPORT_INTERVAL_SECONDS;
     assert!(
         authority
@@ -194,8 +198,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     save(
         &mut authority.store,
         &key("node-load", &disabled_key),
-        &NodeLoadReport {
-            interval: None,
+        &NodeHeartbeat {
             created_at: slow_created,
             reported_at: slow_receipt,
             build: None,
@@ -260,10 +263,10 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
     let _ = status(&mut authority, &signed);
     let detail = authority.node_by_key(&admin, &node_key).unwrap();
     let report = detail.report.unwrap();
-    assert_eq!(report.created_at, stepped_created);
-    assert_eq!(report.reported_at, authority.environment.now);
-    assert_eq!(report.load.applied_policy_version, 3);
-    assert_eq!(report.load.resident_shares, 0);
+    assert_eq!(report.heartbeat.created_at, stepped_created);
+    assert_eq!(report.heartbeat.reported_at, authority.environment.now);
+    assert_eq!(report.heartbeat.load.applied_policy_version, 3);
+    assert_eq!(report.heartbeat.load.resident_shares, 0);
     assert!(detail.cutoff_ready);
 }
 
@@ -325,7 +328,10 @@ fn status_heartbeats_enforce_symmetric_clock_skew_while_queued_usage_retries_rem
     assert_eq!(skew_events[0]["fields"]["usage"], false);
     assert_eq!(skew_events[1]["fields"]["usage"], false);
     let detail = authority.node_by_key(&admin, &node_key).unwrap();
-    assert_eq!(detail.report.unwrap().reported_at, initial_receipt);
+    assert_eq!(
+        detail.report.unwrap().heartbeat.reported_at,
+        initial_receipt
+    );
     assert!(!detail.cutoff_ready);
 
     // Delayed accounting batches from an outage older than CLOCK_SKEW are still accepted.
@@ -379,9 +385,10 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
         authority = Authority::new(store, authority.environment, authority.signing).unwrap();
 
         let detail = authority.node_by_key(&admin, &node_key).unwrap();
-        assert_eq!(detail.report.as_ref().unwrap().reported_at, now);
+        let report = detail.report.unwrap();
+        assert_eq!(report.heartbeat.reported_at, now);
         assert_eq!(
-            detail.report.as_ref().unwrap().interval,
+            report.interval,
             (step > 1).then_some(LoadInterval {
                 seconds: REPORT_INTERVAL_SECONDS,
                 average_egress_bps: 0,
@@ -389,7 +396,7 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
             })
         );
         assert_eq!(
-            detail.report.as_ref().unwrap().load.connections.as_deref(),
+            report.heartbeat.load.connections.as_deref(),
             Some(&pool_snapshot())
         );
         assert!(!detail.report_stale);
@@ -399,7 +406,12 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
     let page = authority.nodes(&admin, None).unwrap();
     assert_eq!(page.entries.len(), 1);
     assert_eq!(
-        page.entries[0].report.as_ref().unwrap().reported_at,
+        page.entries[0]
+            .report
+            .as_ref()
+            .unwrap()
+            .heartbeat
+            .reported_at,
         authority.environment.now
     );
     assert!(!page.entries[0].report_stale);
@@ -456,40 +468,45 @@ fn status_interval_uses_adjacent_counters_and_node_sample_times() {
             }),
             "heartbeat {id}"
         );
-        assert_eq!(report.load.wire_bytes, wire_bytes);
+        assert_eq!(report.heartbeat.load.wire_bytes, wire_bytes);
     }
 }
 
 #[test]
 fn interval_handles_wide_deltas_and_restarts_that_already_recovered_wire_bytes() {
-    let previous = NodeLoadReport {
+    let previous = NodeHeartbeat {
         created_at: 0,
         reported_at: 0,
         build: None,
-        interval: None,
         load: Load {
             forwarded_bytes: 1,
             admission_refusals: 1,
             ..status_load(2, 0)
         },
     };
-    let mut load = previous.load.clone();
-    load.wire_bytes = u64::MAX;
-    load.admission_refusals = u64::MAX;
-    let sample = |load: &Load| previous.interval_until(64, 64, None, load);
+    let mut next = NodeHeartbeat {
+        created_at: 64,
+        reported_at: 64,
+        build: None,
+        load: Load {
+            wire_bytes: u64::MAX,
+            admission_refusals: u64::MAX,
+            ..previous.load.clone()
+        },
+    };
     assert_eq!(
-        sample(&load),
+        previous.interval_until(&next),
         Some(LoadInterval {
             seconds: 64,
             average_egress_bps: 1 << 61,
             admission_refusals: u64::MAX - 1,
         })
     );
-    load.forwarded_bytes = 0;
-    assert_eq!(sample(&load), None);
-    load.forwarded_bytes = 1;
-    load.admission_refusals = 0;
-    assert_eq!(sample(&load), None);
+    next.load.forwarded_bytes = 0;
+    assert_eq!(previous.interval_until(&next), None);
+    next.load.forwarded_bytes = 1;
+    next.load.admission_refusals = 0;
+    assert_eq!(previous.interval_until(&next), None);
 }
 
 #[test]
@@ -534,13 +551,9 @@ fn status_heartbeats_persist_node_build_and_trace_transitions() {
     let changed = observability::events_named(&events, "node_build_changed");
     assert_eq!(changed.len(), 1);
     assert_eq!(changed[0]["fields"]["current"], first_build.to_string());
+    let detail = authority.node_by_key(&admin, &node_key).unwrap();
     assert_eq!(
-        authority
-            .node_by_key(&admin, &node_key)
-            .unwrap()
-            .report
-            .unwrap()
-            .build,
+        detail.report.unwrap().heartbeat.build,
         Some(first_build.clone())
     );
 
@@ -564,13 +577,9 @@ fn status_heartbeats_persist_node_build_and_trace_transitions() {
             acknowledged_seq: 1,
         }
     );
+    let detail = authority.node_by_key(&admin, &node_key).unwrap();
     assert_eq!(
-        authority
-            .node_by_key(&admin, &node_key)
-            .unwrap()
-            .report
-            .unwrap()
-            .build,
+        detail.report.unwrap().heartbeat.build,
         Some(first_build.clone())
     );
 
@@ -625,6 +634,7 @@ fn status_heartbeats_persist_node_build_and_trace_transitions() {
             .report
             .as_ref()
             .unwrap()
+            .heartbeat
             .build,
         Some(next_build)
     );
@@ -664,15 +674,8 @@ fn status_heartbeats_read_legacy_rows_and_reject_invalid_builds() {
         .store
         .put(&key("node-load", &node_key), &legacy_row.to_string())
         .unwrap();
-    assert_eq!(
-        authority
-            .node_by_key(&admin, &node_key)
-            .unwrap()
-            .report
-            .unwrap()
-            .build,
-        None
-    );
+    let detail = authority.node_by_key(&admin, &node_key).unwrap();
+    assert_eq!(detail.report.unwrap().heartbeat.build, None);
 
     // Canonical vX.Y.Z release builds persist cleanly.
     let release = NodeBuild::from_parts(
@@ -690,13 +693,9 @@ fn status_heartbeats_read_legacy_rows_and_reject_invalid_builds() {
         Some(release.clone()),
     );
     let _ = status(&mut authority, &release_signed);
+    let detail = authority.node_by_key(&admin, &node_key).unwrap();
     assert_eq!(
-        authority
-            .node_by_key(&admin, &node_key)
-            .unwrap()
-            .report
-            .unwrap()
-            .build,
+        detail.report.unwrap().heartbeat.build,
         Some(release.clone())
     );
 

@@ -101,6 +101,8 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
                 destination: "/tmp/file.bin".into(),
                 destination_root: "/tmp".into(),
                 destination_adjusted: false,
+                attempt: 1,
+                started_attempt: 1,
                 created_at_ms: 0,
                 state,
                 content_path: None,
@@ -185,7 +187,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
     assert_eq!(
         host_entry_transfer_badge(&model, &session, "docs/a.txt"),
         Some(EntryTransferBadge::Paused {
-            operation_id: "paused-a".into()
+            operation_id: "paused-a"
         })
     );
     assert_eq!(
@@ -219,6 +221,8 @@ fn pending_resume_target_clears_when_uncontinuable_or_attention_or_terminal() {
         destination: "/tmp/photos".into(),
         destination_root: "/tmp".into(),
         destination_adjusted: false,
+        attempt: 1,
+        started_attempt: 1,
         created_at_ms: 0,
         state: ReceiveTransferState::Paused,
         content_path: None,

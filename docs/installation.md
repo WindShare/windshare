@@ -95,10 +95,44 @@ If macOS Gatekeeper blocks a manually downloaded browser archive before notarize
 
 The standalone Linux relay server is published separately as `wsrelay-vX.Y.Z-linux-amd64.tar.gz` and `wsrelay-vX.Y.Z-linux-arm64.tar.gz` (Windows relay builds are source-only). For server operation see [wsrelay deployment](../scripts/deploy/wsrelay/README.md). The source bundle contains its deployment scripts and templates.
 
+## Network diagnostics
+
+```sh
+wind doctor network          # Local interface, route and firewall evidence
+wind doctor network --probe  # Also check sockets, STUN and relay WebSocket upgrades
+```
+
+On Windows, Linux and macOS the default check stays local and never elevates.
+Linux reports UFW and firewalld state when readable. Missing tools or permission
+do not establish whether incoming traffic is allowed.
+
+`--probe` opens temporary UDP/TCP sockets. The OS may prompt about listening.
+The probe can contact public STUN services in either relay mode. Selected mode
+uses the local signed directory and built-in STUN fallbacks, and checks only
+enabled saved relays. Automatic mode may refresh the directory in memory and
+also checks the first group of official relays. Neither mode probes community
+or standby nodes. The diagnostic has a 12-second budget.
+
+The WebSocket handshake sends the configured relay path and query, without
+adding account credentials. The probe creates no share or gateway mapping.
+A successful handshake leaves sharing authorization and peer reachability
+untested. Use `-v` during a transfer to check the actual path to a peer.
+Automatic mode allows direct and relay traffic in parallel.
+
+Use `--redact` before sharing text or JSON. It hides IPs, interface names,
+probe targets, executable paths, rule details and raw Windows errors.
+`--json` reports `network.relay_scope` and per-check results on stdout.
+Relay paths and queries are always omitted. `profile_number` counts from 1
+in `wind relay list` order, including disabled entries.
+
+Exit 0 means inspection completed. Probes may still fail or be skipped.
+Output errors, `network.checks[].status` of `error` and top-level Windows
+`inspection_error` or `preference_error` fail the command.
+
 ## Windows CLI network setup
 
 ```powershell
-wind doctor network            # Inspect this executable's inbound rules; never elevates
+wind doctor network            # Includes this executable's inbound rules
 wind setup network             # Configure this executable's UDP/TCP rules
 wind setup network --skip      # Stop reminders; leave firewall rules unchanged
 ```

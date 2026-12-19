@@ -146,11 +146,12 @@ test('published mirror serves newer KV revisions with a 60s TTL and falls back c
   const warnings = [];
   t.mock.method(console, 'warn', (event, fields) => warnings.push({ event, ...fields }));
   const baseline = signed('valid'), newer = signed('new_generation');
-  let current = signed('older_serial'), kvError = null, reads = 0;
+  let current = signed('older_serial'), kvError = null, reads = 0, kvReads = 0;
   const env = {
     BUNDLED_DIRECTORY_REVISION: JSON.stringify(await directoryRevision(baseline)),
     DIRECTORY: {
       async get(key, options) {
+        kvReads++;
         assert.equal(key, 'windshare-network');
         assert.deepEqual(options, { cacheTtl: 60 });
         if (kvError) throw kvError;
@@ -169,6 +170,7 @@ test('published mirror serves newer KV revisions with a 60s TTL and falls back c
   assert.equal(live.headers.get('cache-control'), 'public, max-age=60');
   assert.equal(await (await serve(new Request(request, { method: 'HEAD' }))).text(), '');
   assert.equal(reads, 1);
+  assert.equal(kvReads, 3, 'HEAD reads the current revision from KV');
 
   // Clearing KV or encountering a KV outage falls back to the valid bundled snapshot without sticky state.
   current = null;
@@ -187,7 +189,40 @@ test('published mirror serves newer KV revisions with a 60s TTL and falls back c
   assert.equal(unavailable.headers.get('retry-after'), '30');
 });
 
-test('mirror self-heals immediately after a bad high-revision KV write without locking out valid snapshots', async t => {
+test('sampled directory reads report KV outcome separately from the final response', async t => {
+  t.mock.method(Date, 'now', () => Date.parse(vectors.now));
+  t.mock.method(Math, 'random', () => 0);
+  const events = [];
+  t.mock.method(console, 'info', (event, fields) => events.push({ event, ...fields }));
+  t.mock.method(console, 'warn', () => {});
+  const baseline = signed('valid');
+  const bundledRevision = JSON.stringify(await directoryRevision(baseline));
+  const request = new Request('https://windshare.cc/.well-known/windshare-network');
+  const serve = (get, asset = baseline, method = 'GET') => serveDirectory(new Request(request, { method }), {
+    BUNDLED_DIRECTORY_REVISION: bundledRevision,
+    DIRECTORY: get && { get },
+    ASSETS: { fetch: async () => new Response(asset) },
+  });
+
+  await serve(async () => signed('new_generation'));
+  await serve(async () => signed('older_serial'));
+  await serve(async () => { throw new Error('KV unavailable'); });
+  await serve(undefined);
+  await serve(async () => null, baseline, 'HEAD');
+  // The deployed revision can be known before the actual GET reveals a mismatched asset.
+  const unavailable = await serve(async () => null, signed('older_serial'));
+  assert.equal(unavailable.status, 503);
+  assert.deepEqual(events, [
+    { kv_get: 'found', selected_from: 'kv', status: 200 },
+    { kv_get: 'found', selected_from: 'bundled', status: 200 },
+    { kv_get: 'error', selected_from: 'bundled', status: 200 },
+    { kv_get: 'skipped', selected_from: 'bundled', status: 200 },
+    { kv_get: 'missing', selected_from: 'bundled', status: 200 },
+    { kv_get: 'missing', status: 503 },
+  ].map(fields => ({ event: 'directory_read', sample_rate: 0.01, ...fields })));
+});
+
+test('mirror recovers from a bad high-revision KV write at the next read', async t => {
   let now = Date.parse(vectors.now);
   t.mock.method(Date, 'now', () => now);
   const baseline = signed('valid'), newer = signed('new_generation'), expiredHigh = signed('expired_generation');
@@ -220,7 +255,7 @@ test('mirror self-heals immediately after a bad high-revision KV write without l
   assert.equal(await poisoned.text(), forgedHigh);
   assert.equal(poisoned.headers.get('cache-control'), 'public, max-age=60');
 
-  // Restoring KV to the real lower generation or clearing KV immediately recovers.
+  // A repaired lower generation becomes eligible at the next KV read.
   current = newer;
   assert.equal(await (await serveDirectory(request, env)).text(), newer);
   current = null;
@@ -278,6 +313,54 @@ test('directoryRevision enforces structural bounds and rejects mismatched KV net
   const request = new Request('https://windshare.cc/.well-known/windshare-network');
   assert.equal(await (await serveDirectory(request, env)).text(), baseline);
   assert.deepEqual(warnings, []);
+});
+
+test('ordinary requests see changes at the next KV read and reuse identical evaluations', async t => {
+  t.mock.method(Date, 'now', () => Date.parse(vectors.now));
+  const baseline = signed('valid'), newer = signed('new_generation');
+  let current = baseline;
+  const env = {
+    BUNDLED_DIRECTORY_REVISION: JSON.stringify(await directoryRevision(baseline)),
+    DIRECTORY: { get: async () => current },
+  };
+  const request = new Request('https://windshare.cc/.well-known/windshare-network');
+  const read = async () => (await serveDirectory(request, env)).text();
+  const digest = t.mock.method(crypto.subtle, 'digest');
+  assert.equal(await read(), baseline);
+  current = newer;
+  assert.equal(await read(), newer);
+  const count = digest.mock.callCount();
+  assert.equal(count, 2);
+  assert.equal(await read(), newer);
+  assert.equal(digest.mock.callCount(), count);
+});
+
+test('concurrent directory reads never pin an older revision in either completion order', async t => {
+  t.mock.method(Date, 'now', () => Date.parse(vectors.now));
+  const baseline = signed('valid'), newer = signed('new_generation');
+  const request = new Request('https://windshare.cc/.well-known/windshare-network');
+  for (const oldFirst of [true, false]) {
+    const oldRead = Promise.withResolvers(), newRead = Promise.withResolvers();
+    let reads = 0;
+    const env = {
+      BUNDLED_DIRECTORY_REVISION: JSON.stringify(await directoryRevision(baseline)),
+      DIRECTORY: { get: async () => [oldRead.promise, newRead.promise, newer][reads++] },
+    };
+    const oldResponse = serveDirectory(request, env);
+    const newResponse = serveDirectory(request, env);
+    if (oldFirst) {
+      oldRead.resolve(baseline);
+      assert.equal(await (await oldResponse).text(), baseline);
+    }
+    newRead.resolve(newer);
+    assert.equal(await (await newResponse).text(), newer);
+    if (!oldFirst) {
+      oldRead.resolve(baseline);
+      assert.equal(await (await oldResponse).text(), baseline);
+    }
+    assert.equal(await (await serveDirectory(request, env)).text(), newer);
+    assert.equal(reads, 3);
+  }
 });
 
 test('mirror isolates stalled ASSETS fetches across requests', async t => {

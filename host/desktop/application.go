@@ -142,13 +142,14 @@ type Application struct {
 	receiveSessions          map[string]*receiveSessionRecord
 	receiveSessionSeq        uint64
 	receives                 map[string]*receiveTransferRecord
-	receiveDownloadReceipts  receiveReceipts[downloadDigest]
+	receiveDownloadReceipts  receiveReceipts[receiveDownloadReceipt]
 	discardReceipts          receiveReceipts[discardReceipt]
 	senderStops              map[catalog.ShareInstance]engine.ReceiveStopEvidence
 	pendingRetainedStops     []engine.ReceiveStopEvidence
 	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
 	discoveryRoot            string
 	retainedScanSeq          uint64
+	retainedScanError        *Failure
 	retainedOps              map[string]*retainedReceiveRecord
 	retainedDiscards         map[string]struct{}
 }
@@ -164,7 +165,7 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		setupRequests:            make(map[string]setupCommand),
 		receiveSessions:          make(map[string]*receiveSessionRecord),
 		receives:                 make(map[string]*receiveTransferRecord),
-		receiveDownloadReceipts:  newReceiveReceipts[downloadDigest](maximumOperations),
+		receiveDownloadReceipts:  newReceiveReceipts[receiveDownloadReceipt](maximumOperations),
 		discardReceipts:          newReceiveReceipts[discardReceipt](maximumOperations),
 		senderStops:              make(map[catalog.ShareInstance]engine.ReceiveStopEvidence),
 		sourceChangedSingleFiles: make(map[catalog.ShareInstance]struct{}),
@@ -176,20 +177,49 @@ func newApplication(sessionID string, deps dependencies) *Application {
 	return a
 }
 
+func (a *Application) executePreferences(request Request) Message {
+	settings, err := a.deps.load()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	reply := Message{Version: ProtocolVersion, ID: request.ID}
+	if err != nil {
+		reply.Error = failure("settings_unavailable", err)
+		return reply
+	}
+	a.preferences = settings.Preferences(a.deps.defaultFrontend)
+	snapshot := a.snapshotLocked()
+	reply.Snapshot = &snapshot
+	return reply
+}
+
+// Recovery may be requested through a different command or browser session.
+// Capture the last *started* attempt here, before a discard receipt can be replayed.
+func (a *Application) blockedReceiveLocked(id string, err error) error {
+	if err == nil {
+		return nil
+	}
+	blocker := &ReceiveBlocker{TransferID: id, Revision: a.snapshotValue.Revision}
+	if tr := a.receives[id]; tr != nil {
+		blocker.StartedAttempt = tr.startedAttempt
+		if !tr.receiveOpID.IsZero() {
+			blocker.ReceiveOperationID = encodeIdentity(tr.receiveOpID[:])
+		}
+	} else if ret := a.retainedOps[id]; ret != nil {
+		blocker.ReceiveOperationID = encodeIdentity(ret.opID[:])
+	} else {
+		return err
+	}
+	rejection, ok := errors.AsType[requestError](err)
+	if !ok {
+		rejection = requestError{code: "request_rejected", err: err}
+	}
+	rejection.blocker = blocker
+	return rejection
+}
+
 func (a *Application) execute(request Request) Message {
 	if request.Command == "preferences" {
-		settings, err := a.deps.load()
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		reply := Message{Version: ProtocolVersion, ID: request.ID}
-		if err != nil {
-			reply.Error = failure("settings_unavailable", err)
-			return reply
-		}
-		a.preferences = settings.Preferences(a.deps.defaultFrontend)
-		snapshot := a.snapshotLocked()
-		reply.Snapshot = &snapshot
-		return reply
+		return a.executePreferences(request)
 	}
 	var loadedPreferences *relayconfig.Preferences
 	var loadErr error
@@ -206,8 +236,11 @@ func (a *Application) execute(request Request) Message {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	reply := Message{Version: ProtocolVersion, ID: request.ID}
 	var err error
 	switch request.Command {
+	case "receive_download":
+		reply.DownloadTransferID, err = a.receiveDownloadLocked(request)
 	case "receive_conflict_page":
 		// A drawer read is private to its requester and must not publish a snapshot.
 		return a.receiveConflictPageLocked(request)
@@ -251,9 +284,9 @@ func (a *Application) execute(request Request) Message {
 			err = errors.New("unknown host command")
 		}
 	}
-	reply := Message{Version: ProtocolVersion, ID: request.ID}
 	if err != nil {
 		if reqErr, ok := errors.AsType[requestError](err); ok {
+			reply.ReceiveBlocker = reqErr.blocker
 			f := failure(reqErr.code, reqErr.err)
 			if reqErr.engineCode != "" {
 				f.EngineCode = string(reqErr.engineCode)

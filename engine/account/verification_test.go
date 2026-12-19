@@ -27,7 +27,7 @@ func TestVerificationReplacementSurvivesFailedWrite(t *testing.T) {
 	config, issued := accountFixture(t)
 	now := uint64(config.Now().Unix())
 	original := Challenge{ID: "old", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: now + 120}
-	store := &toggleWriteStore{Store: &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: original}}}, full: true}
+	store := &toggleWriteStore{Store: &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: original}}}, full: true}
 	config.Store = store
 	calls := 0
 	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
@@ -85,23 +85,23 @@ func TestRegistrationRetirementSurvivesRestoredSteps(t *testing.T) {
 	}
 
 	// The prompt from before delivery has no retirement history.
-	step := Record{SetupSecret: original.SetupSecret, Proof: &Proof{Challenge: prompt}}
+	step := Record{SetupSecret: original.SetupSecret, Registration: &RegistrationStep{Challenge: prompt}}
 	restore(step, EmailRequired, RequestEmailCode)
 	restore(original, EmailRequired, RequestEmailCode)
 	if err := s.VerifyEmailCodeForDelivery(ctx, code.DeliveryRevision, "obsolete"); !errors.Is(err, errEmailRequired) || requests != 1 {
 		t.Fatalf("retired delivery submitted: %v, requests=%d", err, requests)
 	}
 
-	step.Proof = nil
+	step.Registration = nil
 	restore(step, Pending, "")
 	restore(original, Pending, "")
-	step.Proof = &Proof{Challenge: work}
+	step.Registration = &RegistrationStep{Challenge: work}
 	restore(step, RegistrationRequired, "")
 	restore(original, RegistrationRequired, "")
 
 	newer := code
 	newer.ID, newer.DeliveryRevision = "newer", code.DeliveryRevision+1
-	restore(Record{SetupSecret: original.SetupSecret, Proof: &Proof{Challenge: newer}}, EmailRequired, EnterEmailCode)
+	restore(Record{SetupSecret: original.SetupSecret, Registration: &RegistrationStep{Challenge: newer}}, EmailRequired, EnterEmailCode)
 	restore(step, RegistrationRequired, "")
 	restore(original, RegistrationRequired, "")
 	original.SetupSecret = "another-setup"
@@ -165,7 +165,7 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 			old.ID = "old"
 			delivered.DeliveryRevision++
 			const target = "new@example.test"
-			original := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: old}}
+			original := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: old}}
 			if profile {
 				original = cachedRecord(issued)
 				original.PendingEmail = PendingEmail{Address: "old@example.test", Challenge: old}
@@ -183,7 +183,7 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 				}
 				// The checkpoint must precede the request and must never contain the answer.
 				saved, err := store.Load(request.Context())
-				if err != nil || verificationOf(saved).challenge() != delivered || saved.Proof != nil && saved.Proof.Solution != "" {
+				if err != nil || verificationOf(saved).challenge() != delivered || saved.Registration != nil && saved.Registration.WorkSolution != "" {
 					t.Fatalf("wrong checkpoint before verification: %v", err)
 				}
 				var input struct{ Challenge string }
@@ -281,7 +281,10 @@ func TestDeliveryAdviceExpiresWithTheOriginalChallenge(t *testing.T) {
 	challenge.ID = "replaced"
 	challenge.DeliveryRevision++
 	challenge.ExpiresAt += 120
-	_, updateErr := store.Update(t.Context(), func(record Record) (Record, error) { record.Proof = &Proof{Challenge: challenge}; return record, nil })
+	_, updateErr := store.Update(t.Context(), func(record Record) (Record, error) {
+		record.Registration = &RegistrationStep{Challenge: challenge}
+		return record, nil
+	})
 	if updateErr != nil {
 		t.Fatal(updateErr)
 	}

@@ -227,6 +227,27 @@ describe('AdminApiClient response validation and transport semantics', () => {
     expect(await errAbortClient.listDonations({})).toBeNull()
   })
 
+  it('leaves a timed-out logout unconfirmed and allows a fresh attempt', async () => {
+    const expired = vi.fn()
+    const deadline = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal)
+    const client = new AdminApiClient(expired, async (_path, { signal }) => makeMockResponse({
+      ok: true,
+      status: 200,
+      json: async () => {
+        signal?.throwIfAborted()
+        return { ok: true }
+      },
+    }))
+
+    const pending = client.logout()
+    deadline.abort(new DOMException('Timed out', 'TimeoutError'))
+    expect(await pending).toEqual({ ok: false, status: 0, error: 'network_error', retryAfterSeconds: null })
+    expect(timeout).toHaveBeenCalledWith(15_000)
+    expect(expired).not.toHaveBeenCalled()
+    expect((await client.logout()).ok).toBe(true)
+  })
+
   it('preserves graceful degradation for non-JSON error pages and 401 session expiry', async () => {
     const expired = vi.fn()
 

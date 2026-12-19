@@ -1,25 +1,34 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import test from 'node:test';
-import { fixture, registrationLimits } from './local-worker.mjs';
+import { edgeLimits, fixture } from './local-worker.mjs';
 
-test('registration ingress isolates normalized sources and preserves retry advice', async t => {
-  const { worker } = await fixture(t, {}, { registrationLimit: 1 });
+test('registration spends only its own source budget and preserves retry advice', async t => {
+  const messages = [];
+  const { worker } = await fixture(t, {}, {
+    limits: { AUTHORITY_BURSTS: 1, REGISTRATION_REQUESTS: 2 },
+    handleStructuredLogs: ({ message }) => messages.push(message),
+  });
   const secret = randomBytes(32).toString('base64url');
-  const body = JSON.stringify({ client_secret: secret });
+  const body = JSON.stringify({ intent: 'apply', client_secret: secret });
   const register = source => worker.fetch('https://localhost/v1/accounts', {
     method: 'POST', body,
     headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': source },
   });
   const first = await register('2001:db8:1::1');
   assert.equal(first.status, 200);
+  const account = (await first.json()).account;
+  // An idempotent retry still spends one edge request. A second check against
+  // either binding would reject this retry before the registration window fills.
+  const repeated = await register('2001:db8:1::1');
+  assert.equal(repeated.status, 200);
+  assert.deepEqual((await repeated.json()).account, account);
   const limited = await register('2001:db8:1::2');
   assert.equal(limited.status, 429);
   const fault = await limited.json();
   assert.equal(fault.kind, 'rate_limited');
-  assert.equal(fault.retry_after, registrationLimits().REGISTRATION_REQUESTS.simple.period);
+  assert.equal(fault.retry_after, edgeLimits().REGISTRATION_REQUESTS.simple.period);
   assert.equal(limited.headers.get('Retry-After'), String(fault.retry_after));
-  const account = (await first.json()).account;
   const refresh = await worker.fetch('https://localhost/v1/accounts/ticket', {
     method: 'POST', body: '{}',
     headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '2001:db8:1::1', Authorization: 'Bearer ' + secret },
@@ -29,11 +38,19 @@ test('registration ingress isolates normalized sources and preserves retry advic
   const retry = await register('2001:db8:2::1');
   assert.equal(retry.status, 200);
   assert.deepEqual((await retry.json()).account, account);
+  t.after(() => {
+    const rejections = messages.filter(line => line.includes('"authority_edge_throttled"')).map(line => JSON.parse(line).fields);
+    assert.deepEqual(rejections.map(({ operation, bucket, rejected }) => [operation, bucket, rejected]), [
+      ['account_register', 'register', 1],
+    ]);
+  });
 });
 
 test('an unavailable edge limiter still permits idempotent registration at the authority', async t => {
-  const { worker } = await fixture(t, {}, { registrationLimit: null });
-  const body = JSON.stringify({ client_secret: randomBytes(32).toString('base64url') });
+  const { worker } = await fixture(t, {}, {
+    limits: { AUTHORITY_BURSTS: 1, REGISTRATION_REQUESTS: null },
+  });
+  const body = JSON.stringify({ intent: 'apply', client_secret: randomBytes(32).toString('base64url') });
   const register = async () => {
     const response = await worker.fetch('https://localhost/v1/accounts', {
       method: 'POST', body, headers: { 'Content-Type': 'application/json' },

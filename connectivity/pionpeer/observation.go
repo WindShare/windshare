@@ -2,6 +2,7 @@ package pionpeer
 
 import (
 	"net/netip"
+	"time"
 
 	"github.com/pion/ice/v4"
 	pion "github.com/pion/webrtc/v4"
@@ -123,9 +124,16 @@ func (c *Connection) observeSelectedPair(pair *pion.ICECandidatePair) {
 	if c.request.Observe == nil || pair == nil {
 		return
 	}
+	facts := candidatePairFacts(pair)
+	if stats, ok := c.SCTP().Transport().ICETransport().GetSelectedCandidatePairStats(); ok && stats.CurrentRoundTripTime > 0 {
+		// Pion delivers changes asynchronously. A newer selection may already
+		// own the stats, so match Pion's pair ID before attributing its RTT.
+		if _, matches := (pion.StatsReport{stats.ID: stats}).GetICECandidatePairStats(pair); matches {
+			facts.RoundTripTime = time.Duration(stats.CurrentRoundTripTime * float64(time.Second))
+		}
+	}
 	event := c.event("selected_pair", "")
-	event.Pair = &PairFacts{LocalType: pair.Local.Typ.String(), RemoteType: pair.Remote.Typ.String(), Protocol: pair.Local.Protocol.String(),
-		LocalAddress: pair.Local.Address, RemoteAddress: pair.Remote.Address, LocalPort: pair.Local.Port, RemotePort: pair.Remote.Port}
+	event.Pair = &facts
 	c.request.Observe(event)
 }
 

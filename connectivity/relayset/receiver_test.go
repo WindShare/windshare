@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/core/link"
@@ -38,10 +39,15 @@ func (c *receiverFakeClock) Wait(ctx context.Context, d time.Duration, wake <-ch
 	return nil
 }
 func TestReceiverInitialStartingUsesBoundedClockAndAllFailuresSettle(t *testing.T) {
+	synctest.Test(t, runReceiverInitialStartingUsesBoundedClockAndAllFailuresSettle)
+}
+
+func runReceiverInitialStartingUsesBoundedClockAndAllFailuresSettle(t *testing.T) {
 	raw := make([]byte, v2.ShareIDBytes)
 	raw[0] = 1
 	capability := link.Link{ShareID: base64.RawURLEncoding.EncodeToString(raw), Relays: []string{"one", "two"}}
-	clock := &receiverFakeClock{now: time.Unix(1, 0)}
+	clock := SystemClock{}
+	start := clock.Now()
 	var calls atomic.Int32
 	rejection := errors.New("endpoint offline")
 	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{
@@ -59,8 +65,8 @@ func TestReceiverInitialStartingUsesBoundedClockAndAllFailuresSettle(t *testing.
 	if set != nil || !errors.Is(err, rejection) || !errors.Is(err, ErrReceiverUnavailable) {
 		t.Fatal(set, err)
 	}
-	if len(clock.waits) != 3 || clock.waits[0] != receiverRetryDelay || clock.Now() != time.Unix(2, 0) {
-		t.Fatal(clock.waits)
+	if calls.Load() != 6 || clock.Now().Sub(start) != time.Second {
+		t.Fatal(calls.Load(), clock.Now().Sub(start))
 	}
 	var missingContext context.Context // Constructors reject missing lifetime ownership.
 	if _, err = NewReceiver(missingContext, ReceiverConfig{Receiver: liveshare.ReceiverConfig{Capacity: testReceiveCapacity(t), Capability: capability}}); err == nil {

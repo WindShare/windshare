@@ -214,6 +214,12 @@ impl Language {
             (Self::SimplifiedChinese, "receive_session_required") => {
                 Some("请先重新打开分享链接，再继续此下载。")
             }
+            (Self::English, Failure::CODE_OUTPUT_OPERATION_ALREADY_RUNNING) => {
+                Some("Another program was handling the same download at the time.")
+            }
+            (Self::SimplifiedChinese, Failure::CODE_OUTPUT_OPERATION_ALREADY_RUNNING) => {
+                Some("当时有其他程序正在处理同一项下载。")
+            }
             (Self::English, "receive_requires_attention") => Some(
                 "This unfinished download cannot be resumed. Choose Download again or discard its partial data.",
             ),
@@ -244,17 +250,33 @@ impl Language {
             (Self::SimplifiedChinese, "discard_needs_attention") => {
                 Some("暂时无法安全清除未完成的下载数据。")
             }
+            (Self::English, "retained_scan_failed") => {
+                Some("Could not check for unfinished downloads.")
+            }
+            (Self::SimplifiedChinese, "retained_scan_failed") => Some("无法检查未完成的下载。"),
+            (Self::English, Failure::CODE_QUEUE_FULL) => {
+                Some("WindShare is busy. Try again shortly.")
+            }
+            (Self::SimplifiedChinese, Failure::CODE_QUEUE_FULL) => {
+                Some("WindShare 正忙，请稍后重试。")
+            }
+            (Self::English, Failure::CODE_HOST_UNAVAILABLE) => {
+                Some("The WindShare engine is unavailable.")
+            }
+            (Self::SimplifiedChinese, Failure::CODE_HOST_UNAVAILABLE) => {
+                Some("WindShare 引擎不可用。")
+            }
             (Self::English, "invalid_destination") => Some("Choose a valid download folder."),
             (Self::SimplifiedChinese, "invalid_destination") => Some("请选择有效的保存目录。"),
-            (Self::English, "invalid_selection") => Some("The selected items are no longer valid."),
-            (Self::SimplifiedChinese, "invalid_selection") => Some("当前选择的文件项无效。"),
+            (Self::English, "invalid_selection") => Some("The requested items are invalid."),
+            (Self::SimplifiedChinese, "invalid_selection") => Some("提交的下载项目无效。"),
             (Self::English, "invalid_connectivity") => Some("Invalid connection preference."),
             (Self::SimplifiedChinese, "invalid_connectivity") => Some("无效的连接策略设置。"),
             (Self::English, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE) => {
-                Some("Too many selected items; download their containing folder instead.")
+                Some("Select fewer items or download their parent folder.")
             }
             (Self::SimplifiedChinese, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE) => {
-                Some("选择的项目过多，请改为下载它们的父文件夹。")
+                Some("所选项目过多，请减少选择或下载父文件夹。")
             }
             (Self::English, Failure::CODE_REQUEST_TOO_LARGE) => Some("The request is too large."),
             (Self::SimplifiedChinese, Failure::CODE_REQUEST_TOO_LARGE) => Some("请求内容过大。"),
@@ -264,6 +286,20 @@ impl Language {
 
     fn engine_code_text(self, failure: &Failure) -> Option<&'static str> {
         let code = failure.engine_code.as_deref()?;
+        if code == "relay_alias_unresolved"
+            || (failure.code == "receive_session_failed"
+                && matches!(code, "relay_unavailable" | "relay_not_found"))
+        {
+            let timed = failure
+                .retry_after_ms
+                .is_some_and(|ms| ms >= MIN_HUMAN_RETRY_AFTER_MS);
+            return Some(match (self, timed) {
+                (Self::English, true) => "Could not connect to the share.",
+                (Self::English, false) => "Could not connect to the share. Try again later.",
+                (Self::SimplifiedChinese, true) => "暂时无法连接到分享。",
+                (Self::SimplifiedChinese, false) => "暂时无法连接到分享，请稍后重试。",
+            });
+        }
         if code == "destination_binding_failed" {
             return Some(self.destination_binding_text(failure.destination_binding.as_deref()));
         }

@@ -32,7 +32,7 @@ export const en = {
   minValue: (value: string) => `Enter a value of ${value} or greater.`,
   maxValue: (value: string) => `Enter a value of ${value} or less.`,
   stepValue: (step: string) => `Use increments of ${step}.`,
-  exactBytes: (bytes: number) => `${integer.format(bytes)} ${bytes === 1 ? 'byte' : 'bytes'}`,
+  exactBytes: (bytes: number | bigint) => `${integer.format(bytes)} ${bytes === 1 ? 'byte' : 'bytes'}`,
   signingIn: 'Signing in…',
   usePassword: 'Use existing password',
   cancel: 'Cancel',

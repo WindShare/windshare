@@ -97,6 +97,30 @@ impl EvaluatedKv {
     }
 }
 
+// This is a per-read decision. The verified floor can survive a KV outage
+// regardless of whether it originally came from the bundle or a previous read.
+pub enum Selection {
+    Kv(Rc<VerifiedDirectory>),
+    Bundled(Rc<VerifiedDirectory>),
+    Retained(Rc<VerifiedDirectory>),
+}
+
+impl Selection {
+    pub const fn copy(&self) -> &Rc<VerifiedDirectory> {
+        match self {
+            Self::Kv(copy) | Self::Bundled(copy) | Self::Retained(copy) => copy,
+        }
+    }
+
+    const fn source(&self) -> &'static str {
+        match self {
+            Self::Kv(_) => "kv",
+            Self::Bundled(_) => "bundled",
+            Self::Retained(_) => "retained",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct DirectoryCache {
     latest: Option<Rc<VerifiedDirectory>>,
@@ -116,7 +140,7 @@ impl DirectoryCache {
         release: &Release,
         body: Option<String>,
         now: i64,
-    ) -> Result<Option<Rc<VerifiedDirectory>>> {
+    ) -> Result<Option<Selection>> {
         self.select_with(release, body, now, &mut VerifiedMetadata::verify)
     }
 
@@ -126,39 +150,41 @@ impl DirectoryCache {
         body: Option<String>,
         now: i64,
         verify: &mut impl FnMut(&str, &Release) -> Result<VerifiedMetadata>,
-    ) -> Result<Option<Rc<VerifiedDirectory>>> {
-        let latest = self.ensure_bundled(release, verify)?;
+    ) -> Result<Option<Selection>> {
+        let floor = self.verified_floor(release, verify)?;
+        let latest = floor.copy();
         let Some(body) = body else {
             self.last_kv = None;
-            return Ok(latest.usable(now).then(|| Rc::clone(&latest)));
+            return Ok(latest.usable(now).then_some(floor));
         };
         if latest.body == body {
+            // Reused verification still represents the bytes returned by this KV read.
             self.last_kv = None;
-            return Ok(latest.usable(now).then(|| Rc::clone(&latest)));
+            return Ok(latest.usable(now).then(|| Selection::Kv(Rc::clone(latest))));
         }
-        if let Some(candidate) = self.evaluate_kv(release, &latest, body, verify)
+        if let Some(candidate) = self.evaluate_kv(release, latest, body, verify)
             && candidate.version > latest.version
             && candidate.usable(now)
         {
             self.latest = Some(Rc::clone(&candidate));
             self.last_kv = None;
-            return Ok(Some(candidate));
+            return Ok(Some(Selection::Kv(candidate)));
         }
-        Ok(latest.usable(now).then(|| Rc::clone(&latest)))
+        Ok(latest.usable(now).then_some(floor))
     }
 
-    fn ensure_bundled(
+    fn verified_floor(
         &mut self,
         release: &Release,
         verify: &mut impl FnMut(&str, &Release) -> Result<VerifiedMetadata>,
-    ) -> Result<Rc<VerifiedDirectory>> {
+    ) -> Result<Selection> {
         if let Some(latest) = &self.latest {
-            return Ok(Rc::clone(latest));
+            return Ok(Selection::Retained(Rc::clone(latest)));
         }
         let body = serde_json::to_string(&release.snapshot)?;
         let copy = Rc::new(verify(&body, release)?.with_body(body));
         self.latest = Some(Rc::clone(&copy));
-        Ok(copy)
+        Ok(Selection::Bundled(copy))
     }
 
     fn evaluate_kv(
@@ -213,9 +239,48 @@ thread_local! {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn select(env: &Env, body: Option<String>, now: i64) -> Result<Option<Rc<VerifiedDirectory>>> {
-    let release = bundled_release(env)?;
-    CACHE.with_borrow_mut(|cache| cache.select(release, body, now))
+fn now_seconds() -> worker::Result<i64> {
+    i64::try_from(worker::Date::now().as_millis() / 1000).map_err(super::failure)
+}
+
+pub fn record_read(kv_get: &str, selected: Option<&Selection>, status: u16, sample_rate: f64) {
+    tracing::info!(
+        event = "directory_read",
+        kv_get,
+        selected_from = selected.map(Selection::source),
+        status,
+        sample_rate
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn read_kv(env: &Env) -> (&'static str, Option<String>) {
+    let store = match env.kv("DIRECTORY") {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::warn!(event = "directory_kv_read_failed", %error);
+            return ("skipped", None);
+        }
+    };
+    let lookup = store
+        .get(KV_KEY)
+        .cache_ttl(u64::from(CACHE_SECONDS))
+        .text()
+        .await;
+    kv_result(lookup)
+}
+
+pub fn kv_result(
+    lookup: Result<Option<String>, impl std::fmt::Display>,
+) -> (&'static str, Option<String>) {
+    match lookup {
+        Ok(Some(body)) => ("found", Some(body)),
+        Ok(None) => ("missing", None),
+        Err(error) => {
+            tracing::warn!(event = "directory_kv_read_failed", %error);
+            ("error", None)
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -226,30 +291,32 @@ async fn response(method: Method, env: &Env) -> worker::Result<Response> {
     if !matches!(method, Method::Get | Method::Head) {
         return Ok(Response::empty()?.with_status(405));
     }
-    let now = i64::try_from(worker::Date::now().as_millis() / 1000).map_err(super::failure)?;
-    let lookup = async {
-        env.kv("DIRECTORY")?
-            .get(KV_KEY)
-            .cache_ttl(u64::from(CACHE_SECONDS))
-            .text()
-            .await
-            .map_err(worker::Error::from)
+    let (kv_get, body) = read_kv(env).await;
+    let now = now_seconds()?;
+    let selected = bundled_release(env)
+        .and_then(|release| CACHE.with_borrow_mut(|cache| cache.select(release, body, now)))
+        .unwrap_or_else(|error| {
+            tracing::error!(event = "directory_bundled_invalid", %error);
+            None
+        });
+    let selected = selected.as_ref();
+    let response = directory_response(&method, selected)?;
+    let sample_rate = crate::host::edge::EDGE_SAMPLE_RATE;
+    if js_sys::Math::random() < sample_rate {
+        record_read(kv_get, selected, response.status_code(), sample_rate);
     }
-    .await;
-    let body = lookup.unwrap_or_else(|error| {
-        tracing::warn!(event = "directory_kv_read_failed", %error);
-        None
-    });
-    let selected = select(env, body, now).unwrap_or_else(|error| {
-        tracing::error!(event = "directory_bundled_invalid", %error);
-        None
-    });
-    let Some(copy) = selected else {
+    Ok(response)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn directory_response(method: &Method, selected: Option<&Selection>) -> worker::Result<Response> {
+    let Some(selection) = selected else {
         let mut response = Response::empty()?.with_status(503);
         response.headers_mut().set("Retry-After", "30")?;
         return Ok(response);
     };
-    let mut response = if method == Method::Head {
+    let copy = selection.copy();
+    let mut response = if *method == Method::Head {
         Response::empty()?
     } else {
         Response::ok(&copy.body)?
@@ -257,7 +324,10 @@ async fn response(method: Method, env: &Env) -> worker::Result<Response> {
     response
         .headers_mut()
         .set("Content-Type", "application/json")?;
-    let ttl = copy.until.saturating_sub(now).min(i64::from(CACHE_SECONDS));
+    let ttl = copy
+        .until
+        .saturating_sub(now_seconds()?)
+        .clamp(0, i64::from(CACHE_SECONDS));
     response
         .headers_mut()
         .set("Cache-Control", &format!("public, max-age={ttl}"))?;

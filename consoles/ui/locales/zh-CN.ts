@@ -34,7 +34,7 @@ export const zhCN = {
   minValue: (value: string) => `请输入大于或等于 ${value} 的数值。`,
   maxValue: (value: string) => `请输入小于或等于 ${value} 的数值。`,
   stepValue: (step: string) => `请以 ${step} 为步长输入数值。`,
-  exactBytes: (bytes: number) => `${integer.format(bytes)} 字节`,
+  exactBytes: (bytes: number | bigint) => `${integer.format(bytes)} 字节`,
   signingIn: '正在登录…',
   usePassword: '使用已有密码登录',
   cancel: '取消',

@@ -185,6 +185,7 @@ pub struct Nickname {
 pub enum AccountState {
     PendingSetup,
     RegistrationRequired,
+    RegistrationPaused,
     Registering {
         #[serde(default)]
         registration_permille: u16,
@@ -507,7 +508,10 @@ pub enum AccountFailureCode {
     NicknameCooldown,
     InvalidEmail,
     UnsupportedEmail,
+    RegistrationUnavailable,
+    EmailDeliveryRefused,
     EmailDeliveryUnavailable,
+    EmailDeliveryTimeout,
     AccountTimeout,
     #[serde(other)]
     Other,

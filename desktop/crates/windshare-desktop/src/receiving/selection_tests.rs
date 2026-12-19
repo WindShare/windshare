@@ -48,6 +48,28 @@ fn assert_descendant_counts_match_oracle(selection: &SelectionState) {
 }
 
 #[test]
+fn checked_selection_revisions_track_changes_even_when_the_same_file_is_reselected() {
+    let mut selection = SelectionState::default();
+    let root = ["root"];
+    let page = [file_entry("one", "a.jpg", "a.jpg")];
+    selection.select_page(&page, &root).unwrap();
+    let initial = selection.build_selection().unwrap();
+    let revision = selection.revision();
+
+    selection.select_page(&page, &root).unwrap();
+    assert_eq!(selection.revision(), revision);
+    selection.clear();
+    let cleared = selection.revision();
+    assert_ne!(cleared, revision);
+    selection.clear();
+    assert_eq!(selection.revision(), cleared);
+    selection.toggle(&page[0], &root).unwrap();
+    assert_eq!(initial, selection.build_selection().unwrap());
+    assert_ne!(selection.revision(), cleared);
+    assert_ne!(selection.revision(), revision);
+}
+
+#[test]
 fn selection_state_uses_paths_for_pure_positive_selection_and_prunes_descendants() {
     let mut selection = SelectionState::default();
     let root = ["root"];
@@ -297,6 +319,7 @@ fn rule_limit_rejection_preserves_counters_and_parent_pruning_frees_slots() {
         EntrySelectionState::Mixed
     );
 
+    let revision = selection.revision();
     let overflow = file_entry("f-overflow", "extra.bin", "other/extra.bin");
     assert_eq!(
         selection.toggle(&overflow, &["root", "dir-other"]),
@@ -311,6 +334,7 @@ fn rule_limit_rejection_preserves_counters_and_parent_pruning_frees_slots() {
     );
     assert_descendant_counts_match_oracle(&selection);
 
+    assert_eq!(selection.revision(), revision);
     // Promoting the parent folder prunes all 4,096 child overrides first, freeing space for itself.
     selection.toggle(&parent, &root).unwrap();
     assert_eq!(selection.explicit_rule_count(), 1);

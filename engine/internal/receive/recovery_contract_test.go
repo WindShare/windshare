@@ -7,7 +7,7 @@ import (
 	"maps"
 	"slices"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -19,15 +19,6 @@ import (
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
-
-// A virtual window ends at the first scheduled retry. A refusal never waits.
-type recoveryWindow struct{ now time.Time }
-
-func (w *recoveryWindow) Now() time.Time { return w.now }
-func (w *recoveryWindow) Wait(context.Context, time.Duration, <-chan struct{}) error {
-	w.now = w.now.Add(time.Minute)
-	return nil
-}
 
 type CheckpointFixture struct {
 	Share      string
@@ -106,7 +97,7 @@ func (f AttemptFixture) attempt(t *testing.T) (link.Link, error) {
 			capability.NodeAliases = append(capability.NodeAliases, name)
 			config.Discovery = func() ([]string, *relayset.PendingDiscovery) {
 				return nil, &relayset.PendingDiscovery{
-					Refresh: func(context.Context) error { return errors.New("offline") },
+					Refresh: func(context.Context, <-chan struct{}) error { return errors.New("offline") },
 				}
 			}
 			continue
@@ -128,7 +119,10 @@ func (f AttemptFixture) attempt(t *testing.T) (link.Link, error) {
 	config.Dial = func(_ context.Context, dial relayv2.ReceiverConfig) (relayset.ReceiverConnection, error) {
 		return nil, failures[dial.RelayBaseURL]
 	}
-	return capability, recoveryFailure(t, config)
+	var failure error
+	// Independent retry timers must advance concurrently.
+	synctest.Test(t, func(t *testing.T) { failure = recoveryFailure(t, config) })
+	return capability, failure
 }
 
 func recoveryFailure(t *testing.T, config relayset.ReceiverConfig) error {
@@ -138,7 +132,7 @@ func recoveryFailure(t *testing.T, config relayset.ReceiverConfig) error {
 		t.Fatal(err)
 	}
 	owner, err := relayset.NewReceiverRecovery(relayset.ReceiverRecoveryOptions{
-		Clock: &recoveryWindow{now: time.Unix(1, 0)}, Diagnostics: evidence.Sink(),
+		Diagnostics: evidence.Sink(),
 	})
 	if err != nil {
 		t.Fatal(err)

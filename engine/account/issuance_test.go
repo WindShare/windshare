@@ -15,7 +15,7 @@ func TestExplicitRegistrationChecksUncertainIssuanceOnce(t *testing.T) {
 			cfg, issued := accountFixture(t)
 			start := Record{SetupSecret: issued.Secret}
 			if mode == "work" {
-				start.Proof = &Proof{Challenge: Challenge{Mode: workChallenge, ID: "work", Bits: 4, ExpiresAt: uint64(cfg.Now().Unix()) + 120}}
+				start.Registration = &RegistrationStep{Challenge: Challenge{Mode: workChallenge, ID: "work", Bits: 4, ExpiresAt: uint64(cfg.Now().Unix()) + 120}}
 			}
 			store := &toggleWriteStore{Store: &MemoryStore{record: start}}
 			cfg.Store = store

@@ -73,6 +73,12 @@ func (c Config) enabledIndex(address string) int {
 	return c.enabledIndexByDialURL(endpoint.DialURL)
 }
 
+// ProfileNumber identifies a saved mount in relay list order without exposing
+// its path or query. Zero means the address is not saved.
+func (c Config) ProfileNumber(address string) int {
+	return c.profileIndex(address) + 1
+}
+
 func (c Config) profileIndex(address string) int {
 	endpoint, err := v2.NormalizeRelayEndpoint(address)
 	if err != nil {
