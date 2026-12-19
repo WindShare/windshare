@@ -34,7 +34,7 @@ func connectionEvidence(record diagnostics.Record, symbols Symbols) (terminalcan
 	case "native_connectivity":
 		pair := fields.Get("selected_pair")
 		if pair.Present() {
-			message = formatSelectedPair(pair)
+			message = formatSelectedPair(pair, record.Correlation().Get("peer_attempt_id").Text())
 		}
 	}
 	if message == "" {
@@ -43,11 +43,14 @@ func connectionEvidence(record diagnostics.Record, symbols Symbols) (terminalcan
 	return statusLine(symbols.Path, escapedDisplay(message), terminalcanvas.StyleMuted), true
 }
 
-func formatSelectedPair(pair diagnostics.Value) string {
+func formatSelectedPair(pair diagnostics.Value, attemptID string) string {
 	local, remote := pair.Get("local_type").Text(), pair.Get("remote_type").Text()
 	label := "ICE selected"
 	if local == "relay" || remote == "relay" {
 		label += " TURN relay"
+	}
+	if attemptID != "" {
+		label += " [" + attemptID + "]"
 	}
 	protocol := strings.ToUpper(pair.Get("protocol").Text())
 	if ip, err := netip.ParseAddr(pair.Get("local_address").Text()); err == nil {

@@ -21,8 +21,7 @@ import (
 func (p probePlan) run(ctx context.Context, addresses []Address, snapshotErr error) []Check {
 	ctx, cancel := context.WithTimeout(ctx, hoststun.Timeout+time.Second)
 	defer cancel()
-	// Keep output stable regardless of which service replies first. Both lists
-	// are bounded by the same admission limits as the initial transfer wave.
+	// Keep output stable regardless of which service replies first.
 	relays := make([]Check, len(p.relays))
 	var wg sync.WaitGroup
 	for i, candidate := range p.relays {
@@ -135,6 +134,9 @@ func probeSTUNServer(ctx context.Context, mux hoststun.Binding, local netip.Addr
 	started := time.Now()
 	_, err := hoststun.Discover(ctx, mux, local, server, false)
 	check := result(STUN, err)
+	if errors.Is(err, hoststun.ErrNoUsableAddress) {
+		check = skipped(STUN, NoSTUN)
+	}
 	check.DurationMS = time.Since(started).Milliseconds()
 	check.Local = local.Addr().String()
 	check.Target = net.JoinHostPort(server.Host, strconv.Itoa(int(server.Port)))

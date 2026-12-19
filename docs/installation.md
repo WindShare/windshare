@@ -110,7 +110,8 @@ do not establish whether incoming traffic is allowed.
 The probe can contact public STUN services in either relay mode. Selected mode
 uses the local signed directory and built-in STUN fallbacks, and checks only
 enabled saved relays. Automatic mode may refresh the directory in memory and
-check official relays.
+also checks the first group of official relays. Neither mode probes community
+or standby nodes. The diagnostic has a 12-second budget.
 
 The WebSocket handshake sends the configured relay path and query, without
 adding account credentials. The probe creates no share or gateway mapping.
@@ -118,11 +119,15 @@ A successful handshake leaves sharing authorization and peer reachability
 untested. Use `-v` during a transfer to check the actual path to a peer.
 Automatic mode allows direct and relay traffic in parallel.
 
-`--json` includes local IPs and per-check results on stdout. Relay paths and
-queries are omitted. `profile_number` counts from 1 in `wind relay list` order,
-including disabled entries. A rejected upgrade can include `http_status`.
-Failed or skipped probes allow exit code 0. Inspection errors
-(`network.checks[].status` of `error`) and output errors fail the command.
+Use `--redact` before sharing text or JSON. It hides IPs, interface names,
+probe targets, executable paths, rule details and raw Windows errors.
+`--json` reports `network.relay_scope` and per-check results on stdout.
+Relay paths and queries are always omitted. `profile_number` counts from 1
+in `wind relay list` order, including disabled entries.
+
+Exit 0 means inspection completed. Probes may still fail or be skipped.
+Output errors, `network.checks[].status` of `error` and top-level Windows
+`inspection_error` or `preference_error` fail the command.
 
 ## Windows CLI network setup
 

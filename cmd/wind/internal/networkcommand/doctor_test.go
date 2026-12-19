@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
@@ -25,6 +27,8 @@ func TestDoctorProbeIsExplicitAndNeverConfiguresTheHost(t *testing.T) {
 		{"doctor", []string{"network", "--probe", "--help"}, command.ExitOK, 0},
 		{"doctor", []string{"network", "--probe", "--remove"}, command.ExitUsage, 0},
 		{"setup", []string{"network", "--probe"}, command.ExitUsage, 0},
+		{"setup", []string{"network", "--redact"}, command.ExitUsage, 0},
+		{"doctor", []string{"network", "--redact", "--json"}, command.ExitOK, 0},
 		{"doctor", []string{"network", "--probe", "--json"}, command.ExitOK, 1},
 	} {
 		var output bytes.Buffer
@@ -59,6 +63,58 @@ func TestDoctorProbeIsExplicitAndNeverConfiguresTheHost(t *testing.T) {
 		if report.Network.Active != (tc.reads > 0) || (len(report.Network.Checks) > 0) != report.Network.Active {
 			t.Fatal(report)
 		}
+	}
+}
+
+func TestDoctorRedactionPreservesEvidenceWithoutHostIdentifiers(t *testing.T) {
+	ip := netip.MustParseAddr("2001:db8::37")
+	const private = "identifying-detail"
+	network := networkdoctor.Report{Active: true, RelayScope: networkdoctor.SavedAndInitialOfficial,
+		Addresses: []networkdoctor.Address{{Index: 4444, IP: ip, Interface: private, DefaultRoute: true}},
+		Checks: []networkdoctor.Check{{Kind: networkdoctor.STUN, Local: ip.String(), Target: private, Status: networkdoctor.Passed, DurationMS: 14},
+			{Kind: networkdoctor.Relay, Source: networkdoctor.SavedRelay, ProfileNumber: 2, Target: private, Status: networkdoctor.Failed, Reason: networkdoctor.TimedOut}}}
+	rules := &platformsetup.Report{Executable: private, Preference: platformsetup.Preference{Executable: private},
+		InspectionError: private, PreferenceError: private, Findings: []platformsetup.Finding{{
+			Network: platformsetup.Network{Interface: private}, Rules: []platformsetup.Rule{{Name: private, Restrictions: private}},
+		}}}
+	for _, asJSON := range []bool{false, true} {
+		var output bytes.Buffer
+		var human recordedLines
+		runner := Runner{Output: &human, JSONOutput: &output,
+			Diagnose:     func(context.Context, bool) networkdoctor.Report { return network },
+			InspectRules: func(context.Context) *platformsetup.Report { return rules }}
+		args := []string{"network", "--probe", "--redact"}
+		if asJSON {
+			args = append(args, "--json")
+		}
+		if code := runner.Run(t.Context(), "doctor", args); code != command.ExitFailure {
+			t.Fatalf("lost Windows inspection failure: %v", code)
+		}
+		all := output.String() + strings.Join(human, "\n")
+		if all == "" || strings.Contains(all, private) || strings.Contains(all, ip.String()) || strings.Contains(all, "4444") {
+			t.Fatalf("empty report or exposed host identifiers (json=%v)", asJSON)
+		}
+		if asJSON {
+			var result struct {
+				Redacted        bool        `json:"redacted"`
+				Network         networkView `json:"network"`
+				InspectionError string      `json:"inspection_error"`
+				PreferenceError string      `json:"preference_error"`
+			}
+			if err := json.Unmarshal(output.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			n := result.Network
+			if !result.Redacted || result.InspectionError == "" || result.PreferenceError == "" ||
+				n.RelayScope != network.RelayScope || len(n.Addresses) != 1 || !n.Addresses[0].DefaultRoute ||
+				len(n.Checks) != 2 || n.Checks[0].Family != "IPv6" || n.Checks[0].DurationMS != 14 ||
+				n.Checks[1].ProfileNumber != 2 || n.Checks[1].Reason != networkdoctor.TimedOut {
+				t.Fatalf("lost diagnostic evidence: %+v", result)
+			}
+		}
+	}
+	if network.Checks[0].Target != private || rules.Findings[0].Rules[0].Name != private || rules.Findings[0].Network.Interface != private {
+		t.Fatal("redaction mutated the inspection results")
 	}
 }
 

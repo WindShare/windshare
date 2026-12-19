@@ -49,7 +49,7 @@ func (pool ICEEndpointPool) WithCommunity(entries []Endpoint) ICEEndpointPool {
 	seenURL := make(map[string]bool, len(pool.endpoints))
 	seenID := make(map[string]bool, len(pool.endpoints))
 	for _, e := range pool.endpoints {
-		if canonical, ok := validateEndpoint(e); ok {
+		if canonical, ok := e.normalize(); ok {
 			seenURL[canonical] = true
 		} else {
 			seenURL[e.URL] = true
@@ -65,7 +65,7 @@ func (pool ICEEndpointPool) WithCommunity(entries []Endpoint) ICEEndpointPool {
 		if e.Trust != "community" || seenID[e.ID] {
 			continue
 		}
-		canonical, ok := validateEndpoint(e)
+		canonical, ok := e.normalize()
 		if !ok || seenURL[canonical] {
 			continue
 		}

@@ -109,7 +109,10 @@ func ProbeSnapshot(ctx context.Context, config Config, policy ProbePolicy) (node
 	if err != nil {
 		return nodedirectory.Snapshot{}, err
 	}
-	defer directory.cancel()
+	// There is no maintenance loop. Close still has to join a refresh if
+	// the caller cancels while a mirror request is in flight.
+	close(directory.done)
+	defer directory.Close()
 	snapshot, usable := directory.Snapshot()
 	if usable {
 		return snapshot, nil
@@ -123,7 +126,13 @@ func ProbeSnapshot(ctx context.Context, config Config, policy ProbePolicy) (node
 	}
 	// Mirror exhaustion includes ErrExpired even when all requests failed.
 	// Preserve the refresh phase separately from local trust and freshness.
-	if err := directory.tryMirrors(ctx, &refreshCycle{done: make(chan struct{})}); err != nil {
+	if err := directory.Refresh(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nodedirectory.Snapshot{}, ctx.Err()
+		}
+		if problem, ok := errors.AsType[*UnavailableError](err); ok && problem.Reason == SnapshotUnavailable {
+			err = problem.Cause
+		}
 		return nodedirectory.Snapshot{}, blocked(RefreshFailed, err)
 	}
 	snapshot, usable = directory.Snapshot()

@@ -14,11 +14,12 @@ import (
 	"github.com/windshare/windshare/internal/platformsetup"
 )
 
-const DoctorHelp = "Local by default. --probe opens temporary UDP/TCP sockets and contacts relays and STUN services, including public STUN in selected mode. Automatic mode may refresh the node directory."
+const DoctorHelp = "Local by default. --probe opens temporary UDP/TCP sockets and contacts relays and public STUN services in either mode. Automatic mode may refresh the node directory. --redact hides addresses and host details. Exit 0 means inspection completed. Probes may fail or be skipped."
 
 type doctorReport struct {
-	Network  networkdoctor.Report `json:"network"`
-	Managers []firewall.Manager   `json:"firewall,omitempty"`
+	Redacted bool               `json:"redacted,omitempty"`
+	Network  networkView        `json:"network"`
+	Managers []firewall.Manager `json:"firewall,omitempty"`
 	*jsonReport
 }
 
@@ -26,7 +27,7 @@ func (runner Runner) runDoctor(ctx context.Context, options networkOptions) comm
 	ctx, cancel := context.WithTimeout(ctx, networkdoctor.Timeout)
 	defer cancel()
 	if options.probe && !options.jsonOutput {
-		runner.writeLine("Checking temporary sockets, STUN and relay connections. Public STUN may be used in selected mode. No share will be created.")
+		runner.writeLine("Checking temporary sockets, STUN and relay connections. Public STUN may be used in either relay mode. No share will be created.")
 	}
 	// Windows rule enumeration can be slow even when disconnected. Let network
 	// checks use their own budget and join both before writing a single report.
@@ -39,14 +40,18 @@ func (runner Runner) runDoctor(ctx context.Context, options networkOptions) comm
 	if runner.InspectRules != nil {
 		rules = runner.InspectRules(ctx)
 	}
-	var report doctorReport
+	report := doctorReport{Redacted: options.redact}
 	if rules != nil {
+		if options.redact {
+			rules = redactedRules(*rules)
+		}
 		windows := newJSONReport(*rules, nil)
 		report.jsonReport = &windows
 	} else if runner.InspectManagers != nil {
 		report.Managers = runner.InspectManagers(ctx)
 	}
-	report.Network = <-done
+	network := <-done
+	report.Network = presentNetwork(network, options.redact)
 	if options.jsonOutput {
 		if err := command.WriteJSON(runner.JSONOutput, report); err != nil {
 			runner.writeLine("doctor network: %v", err)
@@ -56,7 +61,7 @@ func (runner Runner) runDoctor(ctx context.Context, options networkOptions) comm
 		runner.displayReport(report, rules)
 	}
 	// An unreachable service is evidence, not a failure to run the command.
-	if report.Network.HasErrors() || ctx.Err() != nil || rules != nil && (rules.InspectionError != "" || rules.PreferenceError != "") {
+	if network.HasErrors() || ctx.Err() != nil || rules != nil && (rules.InspectionError != "" || rules.PreferenceError != "") {
 		return command.ExitFailure
 	}
 	return command.ExitOK
@@ -76,34 +81,41 @@ func (runner Runner) displayReport(report doctorReport, rules *platformsetup.Rep
 		runner.writeLine("  %-18s %s", manager.Name, state)
 	}
 	if !report.Network.Active {
-		runner.writeLine("\nRun %s doctor network --probe to test sockets, STUN and relay connections.", command.Name)
+		probe := "--probe"
+		if report.Redacted {
+			probe += " --redact"
+		}
+		runner.writeLine("\nRun %s doctor network %s to test sockets, STUN and relay connections.", command.Name, probe)
 	}
 	runner.writeLine("A direct connection requires a peer. Use -v on a transfer to see its actual path.")
 }
 
-func (runner Runner) displayNetwork(report networkdoctor.Report) {
+func (runner Runner) displayNetwork(report networkView) {
 	runner.writeLine("Network")
-	if len(report.Addresses) == 0 && !slices.ContainsFunc(report.Checks, func(c networkdoctor.Check) bool {
+	if len(report.Addresses) == 0 && !slices.ContainsFunc(report.Checks, func(c checkView) bool {
 		return c.Kind == networkdoctor.Interfaces || c.Kind == networkdoctor.Inspection
 	}) {
 		runner.writeLine("  No eligible direct connection addresses.")
 	}
-	seen := map[bool]bool{}
+	seen := map[string]bool{}
 	for _, a := range report.Addresses {
-		ipv6 := a.IP.Is6()
-		if seen[ipv6] {
+		if seen[a.Family] {
 			continue
 		}
-		seen[ipv6] = true
-		name := safeLabel(a.Interface)
-		if name == "" {
-			name = fmt.Sprintf("interface %d", a.Index)
-		}
+		seen[a.Family] = true
 		state := ""
 		if a.DefaultRoute {
 			state = ", default route"
 		}
-		runner.writeLine("  %-18s %s (%s%s)", family(a.IP), a.IP, name, state)
+		if !a.IP.IsValid() {
+			runner.writeLine("  %-18s address hidden%s", a.Family, state)
+			continue
+		}
+		name := safeLabel(a.Interface)
+		if name == "" {
+			name = fmt.Sprintf("interface %d", a.Index)
+		}
+		runner.writeLine("  %-18s %s (%s%s)", a.Family, a.IP, name, state)
 	}
 	if extra := len(report.Addresses) - len(seen); extra > 0 {
 		runner.writeLine("  %d additional candidate address(es) in --json.", extra)
@@ -114,9 +126,15 @@ func (runner Runner) displayNetwork(report networkdoctor.Report) {
 	if report.Active {
 		runner.writeLine("\nConnectivity")
 	}
+	switch report.RelayScope {
+	case networkdoctor.EnabledSavedOnly:
+		runner.writeLine("  Relays: enabled saved entries only.")
+	case networkdoctor.SavedAndInitialOfficial:
+		runner.writeLine("  Relays: enabled saved entries and the first group of official nodes. Community and standby nodes excluded.")
+	}
 	var probedRelay bool
 	for _, check := range report.Checks {
-		probedRelay = probedRelay || check.Kind == networkdoctor.Relay && check.Target != ""
+		probedRelay = probedRelay || check.Kind == networkdoctor.Relay && check.Source != ""
 		label, info := formatCheck(check)
 		runner.writeLine("  %-18s %s", label, info)
 	}
@@ -125,7 +143,7 @@ func (runner Runner) displayNetwork(report networkdoctor.Report) {
 	}
 }
 
-func formatCheck(check networkdoctor.Check) (string, string) {
+func formatCheck(check checkView) (string, string) {
 	var label, success string
 	switch check.Kind {
 	case networkdoctor.Inspection:
@@ -142,8 +160,8 @@ func formatCheck(check networkdoctor.Check) (string, string) {
 		label, success = "Relay WebSocket", "reachable"
 	case networkdoctor.STUN:
 		label, success = "STUN", "reachable"
-		if ip, err := netip.ParseAddr(check.Local); err == nil {
-			label += " " + family(ip)
+		if check.Family != "" {
+			label += " " + check.Family
 		}
 	case networkdoctor.Directory:
 		label, success = "Node directory", "verified"
@@ -155,7 +173,7 @@ func formatCheck(check networkdoctor.Check) (string, string) {
 			reason = fmt.Sprintf("HTTP %d, %s", check.HTTPStatus, reason)
 		}
 		info = string(check.Status) + " (" + reason + ")"
-	} else if check.Target != "" {
+	} else if check.Kind == networkdoctor.STUN || check.Kind == networkdoctor.Relay {
 		info += fmt.Sprintf(" (%d ms)", check.DurationMS)
 	}
 	if check.Target != "" {
@@ -196,8 +214,8 @@ func readable(reason networkdoctor.Reason) string {
 		return "no eligible address"
 	case networkdoctor.NoSTUN:
 		return "no suitable STUN endpoint"
-	case networkdoctor.NoRelay:
-		return "no eligible relay"
+	case networkdoctor.NoRelayProbeTarget:
+		return "no enabled saved or initial official relay to check"
 	case networkdoctor.NoEnabledRelay:
 		return "no saved relay enabled, check " + command.Name + " relay list"
 	case networkdoctor.UDPUnavailable:

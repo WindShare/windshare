@@ -18,6 +18,9 @@ const (
 	maxHostSTUNAddresses = 3
 )
 
+// ErrNoUsableAddress means no binding was attempted on this socket family.
+var ErrNoUsableAddress = errors.New("no usable STUN server address for host socket")
+
 type Binding interface {
 	DiscoverXORMappedAddr(context.Context, netip.AddrPort, *net.UDPAddr, time.Duration) (netip.AddrPort, error)
 }
@@ -46,7 +49,7 @@ func discoverWithLookup(ctx context.Context, mux Binding, local netip.AddrPort, 
 	}
 	targets := hostSTUNAddresses(answers, local.Addr())
 	if len(targets) == 0 {
-		return netip.AddrPort{}, errors.New("no usable STUN server address for host socket")
+		return netip.AddrPort{}, ErrNoUsableAddress
 	}
 	deadline, _ := ctx.Deadline()
 	var lastErr error

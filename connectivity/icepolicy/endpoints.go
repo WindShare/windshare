@@ -71,13 +71,15 @@ func NewICEEndpointPool(entries []Endpoint) (ICEEndpointPool, error) {
 		return ICEEndpointPool{}, ErrConfiguration
 	}
 	seen := make(map[string]bool, len(entries))
-	for _, endpoint := range entries {
-		if _, ok := validateEndpoint(endpoint); !ok || seen[endpoint.ID] {
+	normalized := slices.Clone(entries)
+	for i := range normalized {
+		endpoint := &normalized[i]
+		if _, ok := endpoint.normalize(); !ok || seen[endpoint.ID] {
 			return ICEEndpointPool{}, ErrConfiguration
 		}
 		seen[endpoint.ID] = true
 	}
-	return ICEEndpointPool{endpoints: append([]Endpoint(nil), entries...)}, nil
+	return ICEEndpointPool{endpoints: normalized}, nil
 }
 
 // ParseLocalConfiguration never resolves or contacts an endpoint.
@@ -89,7 +91,7 @@ func ParseLocalConfiguration(data []byte) (ICEEndpointPool, error) {
 	return NewICEEndpointPool(entries)
 }
 
-func validateEndpoint(endpoint Endpoint) (string, bool) {
+func (endpoint *Endpoint) normalize() (string, bool) {
 	if endpoint.ID == "" || endpoint.Priority < 0 {
 		return "", false
 	}
@@ -99,6 +101,19 @@ func validateEndpoint(endpoint Endpoint) (string, bool) {
 	}
 	if !endpoint.SupportsFamilies(true, true) {
 		return "", false
+	}
+	// A catalog can leave DNS names unconstrained. A literal only works on
+	// its own family, even when signed metadata carries no family hint.
+	if target, err := netip.ParseAddrPort(strings.TrimPrefix(canonical, "stun:")); err == nil {
+		ip := target.Addr().Unmap()
+		if !endpoint.SupportsFamilies(ip.Is4(), ip.Is6()) {
+			return "", false
+		}
+		if ip.Is4() {
+			endpoint.Family = "ipv4"
+		} else {
+			endpoint.Family = "ipv6"
+		}
 	}
 	switch endpoint.Trust {
 	case "reviewed", "local", "community":

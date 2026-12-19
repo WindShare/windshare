@@ -8,12 +8,16 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/connectivity/hostaddress"
+	"github.com/windshare/windshare/connectivity/hoststun"
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
-const Timeout = 10 * time.Second
+// Directory discovery precedes the concurrent connectivity checks. Reserve
+// time for local inspection so a cold directory cannot starve the probes.
+const Timeout = networkdirectory.RefreshTimeout + hoststun.Timeout + time.Second
 
 type Doctor struct {
 	source   networkstate.Source
@@ -40,6 +44,7 @@ func (d Doctor) Run(ctx context.Context, active bool) Report {
 	}
 	if active && ctx.Err() == nil {
 		plan := d.plan(ctx)
+		report.RelayScope = plan.scope
 		report.Checks = append(report.Checks, plan.run(ctx, report.Addresses, err)...)
 	}
 	if err := ctx.Err(); err != nil {

@@ -39,6 +39,7 @@ type Runner struct {
 
 var (
 	probeOption          = command.Option{Name: "probe"}
+	redactOption         = command.Option{Name: "redact"}
 	jsonOption           = command.Option{Name: "json"}
 	skipOption           = command.Option{Name: "skip"}
 	removeOption         = command.Option{Name: "remove"}
@@ -46,7 +47,7 @@ var (
 )
 
 func DoctorSynopsis() string {
-	return command.Name + " doctor network [" + probeOption.Syntax() + "] [" + jsonOption.Syntax() + "]"
+	return command.Name + " doctor network [" + probeOption.Syntax() + "] [" + redactOption.Syntax() + "] [" + jsonOption.Syntax() + "]"
 }
 
 func SetupSynopsis() string {
@@ -175,7 +176,7 @@ func (runner Runner) runSetup(ctx context.Context, cmd string, options networkOp
 	return command.ExitOK
 }
 
-type networkOptions struct{ probe, skip, remove, noninteractive, jsonOutput bool }
+type networkOptions struct{ probe, redact, skip, remove, noninteractive, jsonOutput bool }
 
 type networkParseError struct {
 	label string
@@ -224,6 +225,7 @@ func parseNetworkTargetArgs(cmd string, args []string) (networkOptions, error) {
 	flags.BoolVar(&options.jsonOutput, false, jsonOption)
 	if cmd == "doctor" {
 		flags.BoolVar(&options.probe, false, probeOption)
+		flags.BoolVar(&options.redact, false, redactOption)
 	}
 	if cmd == "setup" {
 		flags.BoolVar(&options.skip, false, skipOption)

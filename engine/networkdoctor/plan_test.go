@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/icepolicy"
@@ -72,7 +73,7 @@ func TestSelectedModeKeepsLocalSTUNWhenNoRelayEnabled(t *testing.T) {
 		return relayconfig.Config{ConfiguredOnly: true, Profiles: []relayprofile.Candidate{{PublicURL: "https://disabled.example"}}}, nil
 	}}
 	plan := d.plan(t.Context())
-	if len(plan.relays) != 0 || !slices.Contains(plan.checks, skipped(Relay, NoEnabledRelay)) {
+	if plan.scope != EnabledSavedOnly || len(plan.relays) != 0 || !slices.Contains(plan.checks, skipped(Relay, NoEnabledRelay)) {
 		t.Fatal(plan)
 	}
 	local := netip.MustParseAddrPort("192.0.2.3:1234")
@@ -90,6 +91,69 @@ func TestSelectedModeKeepsLocalSTUNWhenNoRelayEnabled(t *testing.T) {
 	if report.HasErrors() || checkFor(t, report, Directory).Reason != DirectoryExpired || checkFor(t, report, Relay).Reason != NoEnabledRelay {
 		t.Fatal(report)
 	}
+}
+
+func TestAutomaticRelayProbeDistinguishesEmptyScopeFromDiscoveryFailure(t *testing.T) {
+	d := Doctor{Settings: func() (relayconfig.Config, error) {
+		return relayconfig.Config{Profiles: []relayprofile.Candidate{}}, nil
+	}}
+	p := d.plan(t.Context())
+	if p.scope != SavedAndInitialOfficial || !slices.Contains(p.checks, skipped(Relay, NoRelayProbeTarget)) {
+		t.Fatal(p)
+	}
+	d.Network = func() (*networkconfig.Config, error) { return nil, errors.New("invalid directory configuration") }
+	p = d.plan(t.Context())
+	if !slices.Contains(p.checks, skipped(Relay, NetworkInvalid)) || !slices.Contains(p.checks, inspectionError(Directory, NetworkInvalid)) {
+		t.Fatal(p)
+	}
+}
+
+func TestDirectorySTUNSkipsUnrepresentedFamily(t *testing.T) {
+	n := signedNetwork(t)
+	d := Doctor{Network: func() (*networkconfig.Config, error) { return n, nil }}
+	directory, _, check := d.directory(t.Context(), networkdirectory.LocalOnly)
+	if check.Status != Passed {
+		t.Fatal(check)
+	}
+	v4 := netip.MustParseAddrPort("192.0.2.3:1234")
+	v6 := netip.MustParseAddrPort("[2001:db8::3]:1234")
+	checks := probeSTUN(t.Context(), testBinding{}, []netip.AddrPort{v4, v6}, icepolicy.DirectoryPool(directory))
+	want := skipped(STUN, NoSTUN)
+	want.Local = v6.Addr().String()
+	if len(checks) != icepolicy.EndpointsPerProfile+1 || checks[len(checks)-1] != want {
+		t.Fatal(checks)
+	}
+}
+
+func TestProbeDirectoryRefreshBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := signedNetwork(t)
+		fallback := n.Directory.Embedded
+		n.Directory.Embedded = nil
+		n.Directory.Mirrors = []string{"https://a.example", "https://b.example"}
+		const backup = "https://backup.example"
+		n.Directory.FallbackMirrors = []string{backup}
+		n.Directory.Fetch = func(ctx context.Context, url string) ([]byte, error) {
+			if url == backup {
+				return fallback, nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		d := Doctor{source: state{}, Network: func() (*networkconfig.Config, error) { return n, nil }, Settings: func() (relayconfig.Config, error) {
+			return relayconfig.Config{Profiles: []relayprofile.Candidate{}}, nil
+		}}
+		plan := d.plan(t.Context())
+		if plan.scope != SavedAndInitialOfficial || len(plan.relays) != 1 || plan.relays[0].source != OfficialRelay || plan.checks[0].Status != Passed {
+			t.Fatal(plan)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		report := d.Run(ctx, true)
+		if checkFor(t, report, Directory) != skipped(Directory, TimedOut) || checkFor(t, report, Relay) != skipped(Relay, TimedOut) || checkFor(t, report, Inspection) != inspectionError(Inspection, TimedOut) {
+			t.Fatal(report)
+		}
+	})
 }
 
 type unreadableCache struct{ networkdirectory.MemoryCache }

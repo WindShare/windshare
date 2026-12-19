@@ -2,10 +2,20 @@ package networkdoctor
 
 import "slices"
 
+// RelayScope bounds the evidence even when discovery produces no targets.
+// Diagnostics never bootstrap community peers or start standby waves.
+type RelayScope string
+
+const (
+	EnabledSavedOnly        RelayScope = "enabled_saved"
+	SavedAndInitialOfficial RelayScope = "enabled_saved_and_initial_official"
+)
+
 type Report struct {
-	Addresses []Address `json:"addresses"`
-	Active    bool      `json:"active"`
-	Checks    []Check   `json:"checks,omitempty"`
+	RelayScope RelayScope `json:"relay_scope,omitempty"`
+	Addresses  []Address  `json:"addresses"`
+	Active     bool       `json:"active"`
+	Checks     []Check    `json:"checks,omitempty"`
 }
 
 // A failed probe is a completed observation. Only an inspection error means
@@ -51,7 +61,7 @@ const (
 	DirectoryRejected      Reason = "directory_rejected"
 	NoCandidate            Reason = "no_candidate"
 	NoSTUN                 Reason = "no_stun"
-	NoRelay                Reason = "no_relay"
+	NoRelayProbeTarget     Reason = "no_relay_probe_target"
 	NoEnabledRelay         Reason = "no_enabled_relay"
 	UDPUnavailable         Reason = "udp_unavailable"
 	Canceled               Reason = "canceled"

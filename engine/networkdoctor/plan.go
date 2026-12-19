@@ -13,9 +13,8 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
-const directoryTimeout = 3 * time.Second
-
 type probePlan struct {
+	scope       RelayScope
 	pool        icepolicy.ICEEndpointPool
 	stunBlocked Reason
 	relays      []relayTarget
@@ -52,7 +51,10 @@ func (d Doctor) plan(ctx context.Context) probePlan {
 		policy = networkdirectory.LocalOnly
 	}
 	directory, globalPair, check := d.directory(ctx, policy)
-	var p probePlan
+	p := probePlan{scope: SavedAndInitialOfficial}
+	if settings.ConfiguredOnly {
+		p.scope = EnabledSavedOnly
+	}
 	if check.Kind != "" {
 		p.checks = append(p.checks, check)
 	}
@@ -81,9 +83,12 @@ func (d Doctor) plan(ctx context.Context) probePlan {
 		p.relays = append(p.relays, relayTarget{address: c.URL, source: OfficialRelay})
 	}
 	if len(p.relays) == 0 {
-		reason := NoRelay
-		if settings.ConfiguredOnly {
+		reason := NoRelayProbeTarget
+		switch {
+		case settings.ConfiguredOnly:
 			reason = NoEnabledRelay
+		case check.Reason != "":
+			reason = check.Reason
 		}
 		p.checks = append(p.checks, skipped(Relay, reason))
 	}
@@ -105,9 +110,10 @@ func (d Doctor) directory(ctx context.Context, policy networkdirectory.ProbePoli
 	if network == nil || len(network.Directory.Roots) == 0 {
 		return nodedirectory.Payload{}, false, Check{}
 	}
-	ctx, cancel := context.WithTimeout(ctx, directoryTimeout)
-	defer cancel()
 	snapshot, err := networkdirectory.ProbeSnapshot(ctx, network.Directory, policy)
+	if ctx.Err() != nil {
+		return nodedirectory.Payload{}, false, skipped(Directory, failure(ctx.Err()))
+	}
 	if err != nil {
 		return nodedirectory.Payload{}, false, directoryFailure(err)
 	}
