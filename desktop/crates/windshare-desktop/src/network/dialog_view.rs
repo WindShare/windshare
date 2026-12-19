@@ -90,17 +90,9 @@ impl SetupDialog {
         setup_progress_panel(
             theme,
             setup,
-            |cx| {
-                Button::new("approve-owner", language(cx).text(Text::ApproveAsOwner))
-                    .icon(Icon::Shield)
-                    .style(ButtonStyle::Quiet)
-                    .on_press(cx.listener(|this, (), _, cx| this.approve_relay(cx)))
-            },
-            |cx| {
-                Button::new("approve-device", language(cx).text(Text::ApproveDevice))
-                    .icon(Icon::External)
-                    .style(ButtonStyle::Primary)
-                    .on_press(cx.listener(|this, (), _, cx| this.approve_relay(cx)))
+            match &self.source {
+                super::SetupSource::Native { host, .. } => Some(host),
+                super::SetupSource::Preview { .. } => None,
             },
             |cx| {
                 Button::new("connect-as-guest", language(cx).text(Text::ConnectAsGuest))

@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
-	"net/http"
 	"net/url"
 
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -31,7 +30,13 @@ func claimant(pending *PendingSetup) map[string]string {
 	return map[string]string{"enrollment_id": pending.enrollment().ID, "claim_secret": pending.ClaimSecret}
 }
 
-func (run *workflow) enroll(ctx context.Context, saved Snapshot, progress func(Progress)) (result Result, resultErr error) {
+const (
+	approvalRequired = "approval_required"
+	approvalResumed  = "approval_resumed"
+	approvalManual   = "approval_manual"
+)
+
+func (run *workflow) enroll(ctx context.Context, saved Snapshot, approvalStage string, progress func(Progress)) (result Result, resultErr error) {
 	pending := saved.Pending
 	defer func() {
 		if errors.Is(resultErr, ErrExpired) {
@@ -54,13 +59,21 @@ func (run *workflow) enroll(ctx context.Context, saved Snapshot, progress func(P
 	if run.dependencies.Now().UnixMilli() >= pending.enrollment().ExpiresAt {
 		return Result{}, ErrExpired
 	}
-	event := Progress{GuestAvailable: pending.GuestAvailable, Stage: "approval_required", OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID,
+	event := Progress{GuestAvailable: pending.GuestAvailable, Stage: approvalStage, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID,
 		VerificationURL: pending.enrollment().VerificationURL, UserCode: pending.enrollment().UserCode}
 	login, err := pending.serviceLogin(pending.enrollment().AccountInvitation)
 	if err != nil {
 		return Result{}, err
 	}
-	event.ServiceLogin = login
+	if login != nil && !run.loginAvailable(ctx, pending) {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+		run.dependencies.Log.Warn("relay_account_login_unavailable", "operation_id", pending.OperationID, "login_host", login.Host)
+		event.Stage = approvalManual
+	} else {
+		event.ServiceLogin = login
+	}
 	run.emit(progress, event)
 	claimed, err := run.awaitCredential(ctx, pending, progress)
 	if err != nil {
@@ -82,7 +95,7 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 				"enrollment_id", pending.enrollment().ID, "reason", err)
 			return Result{}, err
 		}
-		err = run.call(ctx, http.MethodPost, endpoint(pending.ConsoleURL, "enrollments/installed"), claimant(pending), &response)
+		err = run.post(ctx, pending.claimAuthority, "/installed", claimant(pending), &response)
 		if err == nil {
 			break
 		}
@@ -121,7 +134,7 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Sna
 	}
 	digest := sha256.Sum256(secret)
 	var response enrollmentResponse
-	if err := run.call(ctx, http.MethodPost, endpoint(pending.ConsoleURL, "enrollments"),
+	if err := run.post(ctx, pending.claimAuthority, "",
 		map[string]string{"device_name": pending.DeviceName, "claim_digest": encode(digest[:])}, &response); err != nil {
 		return Snapshot{}, err
 	}

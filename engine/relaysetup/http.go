@@ -15,11 +15,13 @@ import (
 	"net/url"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -307,6 +309,7 @@ func sanitizeRemoteCode(raw string) string {
 }
 
 type discovery struct {
+	publicConnection bool
 	Platform         string                       `json:"platform"`
 	Node             relayprofile.NodeIdentity    `json:"-"`
 	PublicRelay      serviceauthority.PublicRelay `json:"-"`
@@ -319,7 +322,7 @@ type discovery struct {
 	AccountLoginPage string                       `json:"account_login_page"`
 }
 
-func (run *workflow) call(ctx context.Context, method, address string, body, out any) error {
+func call(ctx context.Context, client HTTPClient, method, address string, body, out any) error {
 	var reader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -335,10 +338,13 @@ func (run *workflow) call(ctx context.Context, method, address string, body, out
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	response, err := run.dependencies.HTTP.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, publicdial.ErrAddress) {
+			return errInvalidDestination
 		}
 		return &transportError{cause: err}
 	}
@@ -386,7 +392,8 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	// RFC 8615: WindShare discovery lives at origin root even for subpath mounts.
 	parsed.Path = "/.well-known/windshare"
 	var raw json.RawMessage
-	if err = run.call(ctx, http.MethodGet, parsed.String(), nil, &raw); err != nil {
+	var public atomic.Bool
+	if err = call(traceDiscovery(ctx, &public), run.dependencies.HTTP, http.MethodGet, parsed.String(), nil, &raw); err != nil {
 		return result, err
 	}
 	if err = json.Unmarshal(raw, &result); err != nil {
@@ -401,6 +408,7 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	} else if result.Version != 1 || (result.Access != "open" && result.Access != "restricted") {
 		return result, errors.New("relay discovery returned an unsupported version or access policy")
 	}
+	result.publicConnection = public.Load()
 	if result.Version == 1 {
 		result.Node.Platform = result.Platform
 	}
@@ -409,13 +417,12 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 		websocketEndpoint := ok && sameRelay(hint.URL(), result.RelayURL)
 		return result, newRelayIdentityError(result.RelayURL, websocketEndpoint)
 	}
-	if (result.Access == "restricted" || result.ConsoleURL != "") && !secureEndpoint(result.ConsoleURL) {
-		return result, errors.New("restricted relay requires HTTPS access endpoints")
+	if result.Access == "restricted" || result.ConsoleURL != "" {
+		if _, err = resolveDestination(address, result.ConsoleURL); err != nil {
+			return result, err
+		}
 	}
-	if result.ConsoleURL != "" && !secureEndpoint(parsed.Scheme+"://"+parsed.Host) {
-		return result, errors.New("restricted relay discovery requires HTTPS")
-	}
-	if result.AccountLoginPage != "" && (result.ConsoleURL == "" || !secureEndpoint(result.AccountLoginPage)) {
+	if result.AccountLoginPage != "" && (result.ConsoleURL == "" || !validLoginPage(address, result.AccountLoginPage)) {
 		return result, errors.New("invalid service account login page")
 	}
 	if result.OfferedFrontend != "" && !secureEndpoint(result.OfferedFrontend) {
@@ -494,4 +501,3 @@ func secureEndpoint(address string) bool {
 	}
 	return parsed.Scheme == "https" || (parsed.Scheme == "http" && (parsed.Hostname() == "localhost" || net.ParseIP(parsed.Hostname()).IsLoopback()))
 }
-func endpoint(base, path string) string { return strings.TrimRight(base, "/") + "/api/" + path }

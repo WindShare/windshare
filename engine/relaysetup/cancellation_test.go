@@ -85,7 +85,7 @@ func TestRevocationSurvivesRestartAndCoexistsWithAnotherApproval(t *testing.T) {
 		if req.URL.Host == "other.example" && req.URL.Path == "/.well-known/windshare" {
 			return nil, errors.New("offline")
 		}
-		if req.URL.Path != "/api/enrollments/cancel" || req.URL.Host != "console.example" {
+		if req.URL.Path != "/api/enrollments/cancel" || req.URL.Host != "private.example" {
 			t.Fatal(req.URL)
 		}
 		var body map[string]string
@@ -111,6 +111,7 @@ func TestRevocationSurvivesRestartAndCoexistsWithAnotherApproval(t *testing.T) {
 	}
 	other := expiredPending(now)
 	other.OperationID, other.RelayURL = "second", "https://third.example"
+	other.ApprovedConsoleOrigin = other.ConsoleURL
 	setExpiry(other, now.Add(time.Minute).UnixMilli())
 	if _, err := store.Update(t.Context(), func(s *Snapshot) error {
 		if s.Pending != nil || len(s.revocations) != 1 {

@@ -1,14 +1,20 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
+
+	"golang.org/x/term"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
+	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -18,8 +24,8 @@ import (
 // Relay synopses are the single source of truth shared between `wind relay`
 // help and top-level `wind` usage so subcommands cannot drift out of sync.
 const (
-	relayAddSynopsis        = command.Name + " relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser]"
-	relayOnboardSynopsis    = command.Name + " relay onboard <url> [--name <device>] [--no-browser]"
+	relayAddSynopsis        = command.Name + " relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser] [--trust-console <origin>]"
+	relayOnboardSynopsis    = command.Name + " relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]"
 	relayPreferenceSynopsis = command.Name + " relay list | mode <automatic|selected> | enable|disable|remove <url> | community <on|off> | frontend <url|default>"
 	relayCancelSynopsis     = command.Name + " relay cancel <url>"
 )
@@ -115,8 +121,9 @@ func (app *App) runRelayCancel(ctx context.Context, args []string) (code int) {
 }
 
 type relaySetupCommand struct {
-	request   engine.RelaySetupRequest
-	noBrowser bool
+	request        engine.RelaySetupRequest
+	trustedConsole string
+	noBrowser      bool
 }
 
 func newRelaySetupFlagSet(operation string) (*command.FlagSet, *relaySetupCommand) {
@@ -131,6 +138,9 @@ func newRelaySetupFlagSet(operation string) (*command.FlagSet, *relaySetupComman
 			Name: "access-key", Placeholder: "key", Usage: "save this relay access key",
 		})
 	}
+	flags.StringVar(&cmd.trustedConsole, "", command.Option{
+		Name: "trust-console", Placeholder: "origin", Usage: "approve a separate console for this relay without a terminal prompt",
+	})
 	hostname, _ := os.Hostname()
 	flags.BoolVar(&cmd.noBrowser, false, command.Option{Name: "no-browser", Usage: "display the approval URL without opening a browser"})
 	flags.StringVar(&cmd.request.DeviceName, relaysetup.DefaultDeviceName(hostname), command.Option{
@@ -158,6 +168,14 @@ func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySe
 		app.writeCompleteLine("Choose one of --access-key and --anonymous.")
 		return relaySetupCommand{}, requestParseUsageFailure
 	}
+	if cmd.trustedConsole != "" {
+		origin, err := relaysetup.ParseConsoleOrigin(cmd.trustedConsole)
+		if err != nil {
+			app.writeCompleteLine("--trust-console requires a public HTTPS origin.")
+			return relaySetupCommand{}, requestParseUsageFailure
+		}
+		cmd.trustedConsole = origin
+	}
 	cmd.request.URL = address
 	return *cmd, requestParseReady
 }
@@ -180,13 +198,14 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 		return ExitFailure
 	}
 	defer app.closeCommandApplication(closeApp, &code)
+	setup.request.ConfirmConsole = app.confirmRelayConsole(setup.trustedConsole)
 	current, err := app.application.StartRelaySetup(ctx, setup.request)
 	if err != nil {
 		return app.writeRelaySetupFailure(err)
 	}
 	for observation := range current.Observations() {
-		if event, ok := observation.Event.(engine.RelaySetupProgress); ok && event.Stage == "approval_required" {
-			app.presentRelayApproval(ctx, event, setup.noBrowser)
+		if event, ok := observation.Event.(engine.RelaySetupProgress); ok && event.VerificationURL != "" {
+			app.presentRelayApproval(ctx, event, setup.noBrowser || event.Stage != "approval_required")
 		}
 	}
 	result, err := current.Wait(context.Background())
@@ -227,6 +246,39 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 		}
 	}
 	return ExitOK
+}
+
+func (app *App) confirmRelayConsole(trusted string) relaysetup.ConfirmConsole {
+	return func(ctx context.Context, prompt relaysetup.ConsoleConfirmation) error {
+		if trusted != "" {
+			if trusted != prompt.ConsoleOrigin {
+				return fmt.Errorf("separate console %s does not match --trust-console", prompt.ConsoleOrigin)
+			}
+			return ctx.Err()
+		}
+		app.writeCompleteLine("Relay: %s", prompt.RelayOrigin)
+		app.writeCompleteLine("Authorization website: %s", prompt.ConsoleOrigin)
+		app.writeCompleteLine("Device name: %q", prompt.DeviceName)
+		input, inOK := app.Stdin.(*os.File)
+		output, outOK := app.Stderr.(*os.File)
+		if !inOK || !outOK || !term.IsTerminal(int(input.Fd())) || !term.IsTerminal(int(output.Fd())) {
+			return fmt.Errorf("%w; verify the website, then retry with --trust-console %s", relaysetup.ErrConsoleConfirmation, prompt.ConsoleOrigin)
+		}
+		if err := app.stderrLines().WritePrompt(ctx, "Send this device name to the authorization website? [y/N] "); err != nil {
+			return err
+		}
+		const answerLimit = 32
+		answer, err := commandinput.ReadLine(ctx, bufio.NewReader(io.LimitReader(input, answerLimit)))
+		if err != nil {
+			return err
+		}
+		switch strings.ToLower(strings.TrimSpace(answer)) {
+		case "y", "yes":
+			return ctx.Err()
+		default:
+			return errors.New("console authorization cancelled")
+		}
+	}
 }
 
 func (app *App) presentRelayApproval(ctx context.Context, event engine.RelaySetupProgress, noBrowser bool) {

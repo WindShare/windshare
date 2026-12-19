@@ -14,6 +14,7 @@ import (
 )
 
 type SetupInput struct {
+	confirmConsole relaysetup.ConfirmConsole
 	Anonymous      bool                        `json:"anonymous,omitempty"`
 	ID             string                      `json:"id"`
 	RelayURL       string                      `json:"relay_url"`
@@ -51,28 +52,30 @@ func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
 }
 
 type SetupView struct {
-	GuestAvailable  bool `json:"guest_available,omitempty"`
-	guestRequested  bool
-	receiptID       string
-	State           string                    `json:"state"`
-	ID              string                    `json:"id,omitempty"`
-	OperationID     string                    `json:"operation_id,omitempty"`
-	RelayURL        string                    `json:"relay_url,omitempty"`
-	RelayOperation  relaysetup.Operation      `json:"relay_operation,omitempty"`
-	Stage           string                    `json:"stage,omitempty"`
-	VerificationURL string                    `json:"verification_url,omitempty"`
-	ServiceLogin    *relaysetup.ServiceLogin  `json:"service_login,omitempty"`
-	UserCode        string                    `json:"user_code,omitempty"`
-	FrontendSaved   bool                      `json:"frontend_saved"`
-	RelaySaved      bool                      `json:"relay_saved"`
-	RelayRemoved    bool                      `json:"relay_removed"`
-	Recovery        relaysetup.RecoveryAction `json:"recovery,omitempty"`
-	Error           *Failure                  `json:"error,omitempty"`
+	ConsoleConfirmation *relaysetup.ConsoleConfirmation `json:"console_confirmation,omitempty"`
+	GuestAvailable      bool                            `json:"guest_available,omitempty"`
+	guestRequested      bool
+	receiptID           string
+	State               string                    `json:"state"`
+	ID                  string                    `json:"id,omitempty"`
+	OperationID         string                    `json:"operation_id,omitempty"`
+	RelayURL            string                    `json:"relay_url,omitempty"`
+	RelayOperation      relaysetup.Operation      `json:"relay_operation,omitempty"`
+	Stage               string                    `json:"stage,omitempty"`
+	VerificationURL     string                    `json:"verification_url,omitempty"`
+	ServiceLogin        *relaysetup.ServiceLogin  `json:"service_login,omitempty"`
+	UserCode            string                    `json:"user_code,omitempty"`
+	FrontendSaved       bool                      `json:"frontend_saved"`
+	RelaySaved          bool                      `json:"relay_saved"`
+	RelayRemoved        bool                      `json:"relay_removed"`
+	Recovery            relaysetup.RecoveryAction `json:"recovery,omitempty"`
+	Error               *Failure                  `json:"error,omitempty"`
 }
 
 func (view SetupView) busy() bool { return view.State == "running" || view.State == "cancelling" }
 
 func (view *SetupView) clearApproval() {
+	view.ConsoleConfirmation = nil
 	view.GuestAvailable = false
 	view.VerificationURL = ""
 	view.UserCode = ""
@@ -169,23 +172,29 @@ func setupRecovery(result SetupResult, err error) relaysetup.RecoveryAction {
 	return ""
 }
 
+func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if progress.Stage == "frontend_saved" {
+		a.setup.FrontendSaved = true
+	}
+	if a.setup.State == "running" && !a.setup.guestRequested {
+		// Poll retries must not replace a pending user action in a coalesced snapshot.
+		if a.setup.VerificationURL == "" {
+			a.setup.Stage = progress.Stage
+		}
+		if progress.VerificationURL != "" {
+			a.setup.GuestAvailable = progress.GuestAvailable
+			a.setup.VerificationURL, a.setup.UserCode, a.setup.ServiceLogin = progress.VerificationURL, progress.UserCode, progress.ServiceLogin
+		}
+	}
+	a.snapshotLocked()
+}
+
 func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	defer a.work.Done()
-	result, err := a.deps.setup(ctx, input, func(progress relaysetup.Progress) {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if progress.Stage == "frontend_saved" {
-			a.setup.FrontendSaved = true
-		}
-		if a.setup.State == "running" && !a.setup.guestRequested {
-			a.setup.Stage = progress.Stage
-			if progress.VerificationURL != "" {
-				a.setup.GuestAvailable = progress.GuestAvailable
-				a.setup.VerificationURL, a.setup.UserCode, a.setup.ServiceLogin = progress.VerificationURL, progress.UserCode, progress.ServiceLogin
-			}
-		}
-		a.snapshotLocked()
-	})
+	input.confirmConsole = a.requestConsoleConfirmation
+	result, err := a.deps.setup(ctx, input, a.reportSetupProgress)
 	preferences, preferencesErr := a.deps.load()
 	a.mu.Lock()
 	guestRequested := a.setup.guestRequested
@@ -358,4 +367,52 @@ func (a *Application) finishSetupCancellation(operationID string) {
 	}
 	a.logSetupResult("host.setup_cancelled")
 	a.snapshotLocked()
+}
+
+// A setup owns at most one console decision. Keep the waiter out of snapshots:
+// reconnects can render the same question, but never answer it.
+func (a *Application) requestConsoleConfirmation(ctx context.Context, prompt relaysetup.ConsoleConfirmation) error {
+	a.mu.Lock()
+	if a.closing || a.setup.State != "running" || ctx.Err() != nil {
+		a.mu.Unlock()
+		return context.Canceled
+	}
+	approved := make(chan struct{})
+	a.consoleApproval = approved
+	a.setup.ConsoleConfirmation = &prompt
+	a.setup.Stage = "confirm_console"
+	a.snapshotLocked()
+	a.mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		a.mu.Lock()
+		if a.consoleApproval == approved {
+			a.consoleApproval = nil
+			a.setup.ConsoleConfirmation = nil
+		}
+		a.mu.Unlock()
+		return ctx.Err()
+	case <-approved:
+		return ctx.Err()
+	}
+}
+
+// The command may be replayed across a control connection loss. An old
+// setup ID must never authorize the currently displayed destination.
+func (a *Application) confirmConsole(id string) error {
+	if id == "" {
+		return errors.New("setup_id is required")
+	}
+	if a.setup.ID != id || a.setup.State != "running" || a.setup.ConsoleConfirmation == nil || a.consoleApproval == nil {
+		if _, known := a.setupRequests[id]; known {
+			return nil
+		}
+		return errors.New("no console confirmation is pending")
+	}
+	a.setup.ConsoleConfirmation = nil
+	a.setup.Stage = "requesting"
+	close(a.consoleApproval)
+	a.consoleApproval = nil
+	return nil
 }

@@ -117,6 +117,9 @@ func (c Config) RefreshMetadata(p relayprofile.Candidate) (Config, error) {
 			return Config{}, ErrRelayIdentityChanged
 		}
 		p.AccessKey, p.Role = previous.AccessKey, previous.Role
+		if p.ConsoleURL == previous.ConsoleURL {
+			p.ApprovedConsoleOrigin = previous.ApprovedConsoleOrigin
+		}
 	}
 	return c.ReplaceIdentity(p)
 }

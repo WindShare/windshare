@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -390,6 +391,9 @@ func TestRelayApprovalShowsServiceLoginWithoutAutoOpeningBrowser(t *testing.T) {
 					}
 				}))
 				app, stdout, stderr := newRelayTestApp(t, server.Client())
+				app.engineConfig.RelaySetup.LookupIP = func(context.Context, string, string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+				}
 				app.openBrowser = func(_ context.Context, target string) error {
 					t.Errorf("service-login enrollment auto-opened browser for %q", target)
 					return nil

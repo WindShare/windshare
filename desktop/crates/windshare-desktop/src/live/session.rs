@@ -4,7 +4,7 @@ use crate::{
     feedback::ToastAction,
     flow_state::ShareRun,
     localization::{Text, language},
-    model::{Overlay, Page, ShareSource},
+    model::{Overlay, Page, SettingsSection, ShareSource},
 };
 use gpui::{App, AppContext, Context, Entity, Subscription, Window};
 use std::{
@@ -268,6 +268,50 @@ impl Desktop {
         })
     }
 
+    fn open_requested_approval(
+        &self,
+        setup: &windshare_host::Setup,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (
+            Runtime::Native(session),
+            windshare_host::Setup::Running {
+                context,
+                stage,
+                verification_url,
+                service_login,
+                ..
+            },
+        ) = (&self.runtime, setup)
+        else {
+            return;
+        };
+        if verification_url.is_empty()
+            || !session
+                .host
+                .update(cx, |host, _| host.take_browser_request(&context.id))
+        {
+            return;
+        }
+        // Consume the gesture even if the user has since left the setup page.
+        let visible = match self.overlays.last().map(|frame| &frame.content) {
+            Some(Overlay::SharingSetup(..)) => true,
+            None => {
+                self.page == Page::Settings && self.settings_section == SettingsSection::Network
+            }
+            _ => false,
+        };
+        if stage == "approval_required"
+            && service_login.is_none()
+            && visible
+            && window.is_visible()
+            && window.is_window_active()
+        {
+            cx.open_url(verification_url);
+        }
+    }
+
     fn on_host_changed(
         &mut self,
         change: &HostChange,
@@ -286,18 +330,8 @@ impl Desktop {
         if let Runtime::Native(session) = &mut self.runtime {
             session.retry_wakeup = Self::schedule_retry_wakeups(model, cx);
         }
-        if let windshare_host::Setup::Running {
-            verification_url,
-            service_login: None,
-            ..
-        } = &model.setup
-            && !verification_url.is_empty()
-            && !matches!(
-                &previous_model.setup,
-                windshare_host::Setup::Running { verification_url: previous, .. } if previous == verification_url
-            )
-        {
-            cx.open_url(verification_url);
+        if previous_model.setup != model.setup {
+            self.open_requested_approval(&model.setup, window, cx);
         }
         self.network_ui.prune_expanded(&model.preferences);
         self.project_native_shares(model);

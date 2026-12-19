@@ -581,6 +581,12 @@ impl Controller {
         id
     }
 
+    pub fn confirm_console(&self, setup_id: &str) -> bool {
+        self.command(Command::ConfirmConsole {
+            setup_id: setup_id.into(),
+        })
+    }
+
     pub fn guest_setup(&self, setup_id: &str) -> bool {
         let id = setup_id.to_owned();
         let mut accepted = false;

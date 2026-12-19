@@ -12,6 +12,7 @@ pub enum Setup {
         stage: String,
         #[serde(default)]
         verification_url: String,
+        console_confirmation: Option<Box<ConsoleConfirmation>>,
         #[serde(default)]
         user_code: String,
         service_login: Option<ServiceLogin>,
@@ -41,6 +42,13 @@ pub enum Setup {
         context: SetupContext,
         error: crate::Failure,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ConsoleConfirmation {
+    pub relay_origin: String,
+    pub console_origin: String,
+    pub device_name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

@@ -47,6 +47,7 @@ pub struct HostStore {
     controller: Controller,
     model: Arc<Model>,
     exiting: bool,
+    browser_setup: Option<String>,
 }
 
 impl HostStore {
@@ -68,6 +69,7 @@ impl HostStore {
             controller,
             model,
             exiting: false,
+            browser_setup: None,
         }
     }
 
@@ -102,6 +104,9 @@ impl HostStore {
         let next = self.controller.model();
         if Arc::ptr_eq(&next, &self.model) {
             return;
+        }
+        if next.connection != Connection::Connected {
+            self.browser_setup = None;
         }
         self.model = next;
         cx.notify();
@@ -162,6 +167,7 @@ impl HostStore {
         let id = self
             .controller
             .setup_relay(operation_id, relay_operation, relay_url, access_key);
+        self.browser_setup = Some(id.clone());
         self.refresh(cx);
         id
     }
@@ -177,13 +183,39 @@ impl HostStore {
         id
     }
 
+    pub fn confirm_console(&mut self, setup_id: &str, cx: &mut Context<Self>) {
+        if self.selection_disabled()
+            || !matches!(&self.model.setup, windshare_host::Setup::Running {
+                context, console_confirmation: Some(_), ..
+            } if context.id == setup_id)
+        {
+            return;
+        }
+        if self.controller.confirm_console(setup_id) {
+            self.browser_setup = Some(setup_id.to_owned());
+        }
+        self.refresh(cx);
+    }
+
+    // The intent lives only in the window that initiated this setup. A host
+    // snapshot can supply the destination but cannot grant permission to open it.
+    pub fn take_browser_request(&mut self, setup_id: &str) -> bool {
+        if self.browser_setup.as_deref() != Some(setup_id) {
+            return false;
+        }
+        self.browser_setup = None;
+        !self.exiting && self.model.connection == Connection::Connected
+    }
+
     pub fn cancel_setup(&mut self, setup_id: &str, cx: &mut Context<Self>) -> bool {
+        self.browser_setup = None;
         let accepted = self.controller.cancel_setup(setup_id);
         self.refresh(cx);
         accepted
     }
 
     pub fn guest_setup(&mut self, setup_id: &str, cx: &mut Context<Self>) -> bool {
+        self.browser_setup = None;
         let accepted = self.controller.guest_setup(setup_id);
         self.refresh(cx);
         accepted

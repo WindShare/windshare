@@ -59,6 +59,9 @@ pub enum Command {
         operation_id: String,
         setup: SetupInput,
     },
+    ConfirmConsole {
+        setup_id: String,
+    },
     GuestSetup {
         setup_id: String,
     },
@@ -258,6 +261,10 @@ impl Command {
                 fields.setup_id = Some(&setup.id);
                 fields.action = setup.preference.as_ref().map(crate::PreferenceEdit::action);
                 "configure"
+            }
+            Self::ConfirmConsole { setup_id } => {
+                fields.setup_id = Some(setup_id);
+                "confirm_console"
             }
             Self::GuestSetup { setup_id } => {
                 fields.setup_id = Some(setup_id);

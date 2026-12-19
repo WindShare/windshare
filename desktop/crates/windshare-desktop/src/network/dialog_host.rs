@@ -185,16 +185,6 @@ impl SetupDialog {
         cx.notify();
     }
 
-    pub(super) fn approve_relay(&self, cx: &App) {
-        if let Setup::Running {
-            verification_url, ..
-        } = self.setup(cx)
-            && !verification_url.is_empty()
-        {
-            cx.open_url(verification_url);
-        }
-    }
-
     pub(super) fn confirm_reauthorize_relay(
         &self,
         relay_url: String,

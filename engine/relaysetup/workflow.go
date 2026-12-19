@@ -66,7 +66,7 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 	}
 	if pending := saved.Pending; pending != nil {
 		if !request.Anonymous && pending.matches(request) {
-			return run.enroll(ctx, saved, progress)
+			return run.enroll(ctx, saved, approvalResumed, progress)
 		}
 		saved, err = run.releaseForReplacement(ctx, pending, request)
 		if err != nil {
@@ -132,6 +132,9 @@ func (run *workflow) installManualKey(ctx context.Context, saved Snapshot, reque
 	if err == nil {
 		profile.Node = capability.Node
 		profile.ManagedTurn = capability.ManagedTurn
+		if profile.ConsoleURL != capability.ConsoleURL {
+			profile.ApprovedConsoleOrigin = ""
+		}
 		profile.ConsoleURL = capability.ConsoleURL
 		profile.OfferedFrontend = capability.OfferedFrontend
 	}
@@ -156,13 +159,21 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 	if _, err := io.ReadFull(run.dependencies.Random, operation); err != nil {
 		return Result{}, err
 	}
-	saved.Pending = &PendingSetup{
+	pending := &PendingSetup{
 		SettingsRevision: saved.SettingsRevision(), OperationID: encode(operation), Node: discovery.Node, GuestAvailable: discovery.Access == "open" && request.Operation == AddProfile, PublicRelay: discovery.PublicRelay,
-		RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
+		PublicDiscovery: discovery.publicConnection, RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
 		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName, ClaimSecret: encode(secret), Operation: request.Operation, phase: requesting{}}
 
-	// Persist the claimant before the first request; a lost response can recover by digest.
-	pending := saved.Pending
+	// Check capacity before asking the user to approve a new destination.
+	if _, err := saved.ReplaceIdentity(pending.profile("")); err != nil {
+		return Result{}, err
+	}
+	// Wait outside the store transaction. The revision check below fences a
+	// concurrent config edit while the user reviews the destination.
+	if err := run.authorizeConsole(ctx, saved, pending, request.ConfirmConsole); err != nil {
+		return Result{}, err
+	}
+	// Persist the claimant before the first POST so a lost response can recover by digest.
 	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		if current.Pending != nil {
 			return ErrPendingSetup
@@ -176,15 +187,11 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 		if current.SettingsRevision() != pending.SettingsRevision {
 			return errSettingsChangedBeforePending
 		}
-		// Detect capacity and selection failures before asking anyone to approve.
-		if _, err := current.ReplaceIdentity(pending.profile("")); err != nil {
-			return err
-		}
 		current.Pending = pending
 		return nil
 	})
 	if err != nil {
 		return Result{}, err
 	}
-	return run.enroll(ctx, saved, progress)
+	return run.enroll(ctx, saved, approvalRequired, progress)
 }

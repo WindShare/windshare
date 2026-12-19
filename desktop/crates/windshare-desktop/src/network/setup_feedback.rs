@@ -1,9 +1,9 @@
 use crate::{
     desktop::Desktop,
-    live::Runtime,
+    live::{HostStore, Runtime},
     localization::{Language, Text, language},
 };
-use gpui::{App, Context, Div, prelude::*, px};
+use gpui::{App, Context, Div, Entity, prelude::*, px};
 use windshare_host::Setup;
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
 
@@ -16,6 +16,10 @@ pub(super) fn setup_return_panel(
 ) -> Div {
     let locale = language(cx);
     let progress = match setup {
+        Setup::Running {
+            console_confirmation: Some(_),
+            ..
+        } => Text::AuthorizationRequired,
         Setup::Running {
             verification_url, ..
         } if !verification_url.is_empty() => Text::AuthorizationRequired,
@@ -35,8 +39,7 @@ pub(super) fn setup_return_panel(
 pub(super) fn setup_progress_panel<V: 'static>(
     theme: Theme,
     setup: &Setup,
-    approve_owner: impl FnOnce(&Context<V>) -> Button,
-    approve_device: impl FnOnce(&Context<V>) -> Button,
+    host: Option<&Entity<HostStore>>,
     guest: impl FnOnce(&Context<V>) -> Button,
     cancel_button: impl FnOnce(Text, &Context<V>) -> Button,
     cx: &Context<V>,
@@ -62,12 +65,48 @@ pub(super) fn setup_progress_panel<V: 'static>(
             panel = panel.child(theme.caption(locale.text(Text::CancellingSetup)));
         }
         Setup::Running {
+            context,
+            console_confirmation: Some(prompt),
+            ..
+        } => {
+            let host = host.cloned();
+            let id = context.id.clone();
+            panel = panel.child(theme.heading(locale.text(Text::ConsoleConfirmation), 17.));
+            for (label, value) in [
+                (Text::RelayAddress, &prompt.relay_origin),
+                (Text::ConsoleWebsite, &prompt.console_origin),
+                (Text::ConsoleDeviceName, &prompt.device_name),
+            ] {
+                panel = panel.child(
+                    column()
+                        .gap(px(3.))
+                        .child(theme.caption(locale.text(label)))
+                        .child(theme.label(value.clone(), 15.)),
+                );
+            }
+            panel = panel.child(
+                Button::new("confirm-console", locale.text(Text::ContinuePairing))
+                    .icon(Icon::External)
+                    .style(ButtonStyle::Primary)
+                    .disabled(
+                        host.as_ref()
+                            .is_none_or(|host| host.read(cx).selection_disabled()),
+                    )
+                    .on_press(move |(), _, cx| {
+                        if let Some(host) = &host {
+                            host.update(cx, |store, cx| store.confirm_console(&id, cx));
+                        }
+                    }),
+            );
+        }
+        Setup::Running {
             verification_url,
             user_code,
             service_login,
             guest_available,
             ..
         } if !verification_url.is_empty() => {
+            let approval = verification_url.clone();
             if let Some(login) = service_login {
                 let url = login.url.clone();
                 panel = panel
@@ -84,7 +123,12 @@ pub(super) fn setup_progress_panel<V: 'static>(
                                     .style(ButtonStyle::Primary)
                                     .on_press(move |(), _, cx| cx.open_url(&url)),
                             )
-                            .child(approve_owner(cx)),
+                            .child(
+                                Button::new("approve-owner", locale.text(Text::ApproveAsOwner))
+                                    .icon(Icon::Shield)
+                                    .style(ButtonStyle::Quiet)
+                                    .on_press(move |(), _, cx| cx.open_url(&approval)),
+                            ),
                     );
             } else {
                 panel = panel
@@ -93,7 +137,12 @@ pub(super) fn setup_progress_panel<V: 'static>(
                         row()
                             .gap(px(12.))
                             .child(theme.heading(user_code.clone(), 18.))
-                            .child(approve_device(cx)),
+                            .child(
+                                Button::new("approve-device", locale.text(Text::ApproveDevice))
+                                    .icon(Icon::External)
+                                    .style(ButtonStyle::Primary)
+                                    .on_press(move |(), _, cx| cx.open_url(&approval)),
+                            ),
                     );
             }
 
@@ -275,17 +324,9 @@ impl Desktop {
         setup_progress_panel(
             theme,
             setup,
-            |cx| {
-                Button::new("approve-owner", language(cx).text(Text::ApproveAsOwner))
-                    .icon(Icon::Shield)
-                    .style(ButtonStyle::Quiet)
-                    .on_press(cx.listener(|this, (), _, cx| this.approve_relay(cx)))
-            },
-            |cx| {
-                Button::new("approve-device", language(cx).text(Text::ApproveDevice))
-                    .icon(Icon::External)
-                    .style(ButtonStyle::Primary)
-                    .on_press(cx.listener(|this, (), _, cx| this.approve_relay(cx)))
+            match &self.runtime {
+                Runtime::Native(session) => Some(&session.host),
+                Runtime::Preview(_) => None,
             },
             |cx| {
                 Button::new("connect-as-guest", language(cx).text(Text::ConnectAsGuest))

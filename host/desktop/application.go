@@ -132,6 +132,7 @@ type Application struct {
 	setup                    SetupView
 	setupRequests            map[string]setupCommand
 	interruptSetup           context.CancelFunc
+	consoleApproval          chan struct{}
 	lifetime                 context.Context
 	cancelLifetime           context.CancelFunc
 	redemption               redemptionReceipt
@@ -258,6 +259,8 @@ func (a *Application) execute(request Request) Message {
 		err = a.repeat(request)
 	case "configure":
 		err = a.configure(request)
+	case "confirm_console":
+		err = a.confirmConsole(request.SetupID)
 	case "guest_setup":
 		err = a.guestSetup(request.SetupID)
 	case "cancel_setup":

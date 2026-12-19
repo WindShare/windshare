@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/core/urlhost"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
@@ -25,10 +26,12 @@ const (
 )
 
 type claimAuthority struct {
-	OperationID string `json:"operation_id"`
-	RelayURL    string `json:"relay_url"`
-	ConsoleURL  string `json:"console_url"`
-	ClaimSecret string `json:"claim_secret"`
+	ApprovedConsoleOrigin string `json:"approved_console_origin,omitempty"`
+	PublicDiscovery       bool   `json:"public_discovery,omitempty"`
+	OperationID           string `json:"operation_id"`
+	RelayURL              string `json:"relay_url"`
+	ConsoleURL            string `json:"console_url"`
+	ClaimSecret           string `json:"claim_secret"`
 }
 
 type setupIntent struct {
@@ -108,7 +111,8 @@ func (pending *PendingSetup) withPhase(phase setupPhase) *PendingSetup {
 
 func (authority claimAuthority) validAuthority() bool {
 	secret, err := base64.RawURLEncoding.DecodeString(authority.ClaimSecret)
-	return err == nil && len(secret) == claimSecretBytes && secureEndpoint(authority.ConsoleURL) &&
+	_, destinationErr := authority.consoleDestination()
+	return err == nil && len(secret) == claimSecretBytes && destinationErr == nil &&
 		authority.OperationID != "" && len(authority.OperationID) <= maximumOperationIDBytes &&
 		!strings.ContainsFunc(authority.OperationID, func(c rune) bool {
 			return (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_'
@@ -120,7 +124,7 @@ func (pending *PendingSetup) validate() error {
 	if !pending.validAuthority() || pending.SettingsRevision == "" ||
 		(pending.Operation != AddProfile && pending.Operation != AuthorizeDevice) ||
 		ValidateDeviceName(pending.DeviceName) != nil ||
-		(pending.AccountLoginPage != "" && !secureEndpoint(pending.AccountLoginPage)) {
+		!validLoginPage(pending.RelayURL, pending.AccountLoginPage) {
 		return invalid
 	}
 	console, _ := url.Parse(pending.ConsoleURL)
@@ -161,12 +165,16 @@ func validUserCode(code string) bool {
 // validEnrollment checks the console origin binding, user code safety, and
 // polling bounds shared by live enrollment responses and persisted checkpoints.
 func validEnrollment(approval enrollment, console *url.URL) bool {
-	if console == nil {
+	if console == nil || strings.Contains(approval.VerificationURL, "\\") || strings.ContainsFunc(approval.VerificationURL, isUnsafeAdvertisedURLRune) {
 		return false
 	}
 	verification, err := url.Parse(approval.VerificationURL)
-	return err == nil && verification.User == nil &&
-		verification.Scheme == console.Scheme && verification.Host == console.Host &&
+	if err != nil || verification.User != nil || verification.Scheme != console.Scheme {
+		return false
+	}
+	expected, err := urlhost.Origin(console)
+	actual, verifyErr := urlhost.Origin(verification)
+	return err == nil && verifyErr == nil && expected == actual &&
 		approval.ID != "" && validUserCode(approval.UserCode) &&
 		approval.IntervalMS >= minimumPollIntervalMS && approval.IntervalMS <= maximumPollIntervalMS
 }

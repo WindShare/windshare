@@ -271,7 +271,8 @@ func TestEnrollmentAndCheckpointRejectUnsafeUserCodes(t *testing.T) {
 				}
 			}),
 		})
-		if _, err := service.Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile, DeviceName: "CLI"}, nil); err == nil || !strings.Contains(err.Error(), "invalid enrollment response") {
+		service.dependencies.PublicHTTP = service.dependencies.HTTP
+		if _, err := service.Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile, DeviceName: "CLI", ConfirmConsole: acceptConsole}, nil); err == nil || !strings.Contains(err.Error(), "invalid enrollment response") {
 			t.Fatalf("enrollment accepted invalid user_code %q: err=%v", bad, err)
 		}
 	}

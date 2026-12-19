@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 
 	"github.com/windshare/windshare/engine/internal/statefile"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -78,7 +77,7 @@ func stageRevocations(tx *statefile.Transaction, before, after map[string]revoca
 
 func (run *workflow) notifyCancellation(ctx context.Context, work revocation) error {
 	var response map[string]any
-	err := run.call(ctx, http.MethodPost, endpoint(work.ConsoleURL, "enrollments/cancel"),
+	err := run.post(ctx, work.claimAuthority, "/cancel",
 		map[string]string{"enrollment_id": work.EnrollmentID, "claim_secret": work.ClaimSecret}, &response)
 	if err != nil {
 		logFailure(run.dependencies.Log, "relay_cancel_failed", err,

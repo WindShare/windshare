@@ -96,6 +96,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
             user_code: String::new(),
             guest_available: false,
             service_login: None,
+            console_confirmation: None,
         },
         ..Model::default()
     };
@@ -146,6 +147,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
             user_code: String::new(),
             guest_available: false,
             service_login: None,
+            console_confirmation: None,
         },
         ..Model::default()
     };
@@ -325,6 +327,7 @@ fn blocked_share_dialog_does_not_adopt_another_shares_running_setup() {
             user_code: String::new(),
             guest_available: false,
             service_login: None,
+            console_confirmation: None,
         },
         setup_request: SetupRequest::Pending {
             id: "setup:7".into(),
@@ -656,6 +659,7 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
         user_code: String::new(),
         guest_available: false,
         service_login: None,
+        console_confirmation: None,
     };
     assert_eq!(
         settings_setup_banner(&global_running),
@@ -695,6 +699,7 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
         user_code: "ABCD-1234".into(),
         guest_available: false,
         service_login: None,
+        console_confirmation: None,
     };
     assert!(settings_visible_setup(&share_running).is_none());
     assert_eq!(

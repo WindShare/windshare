@@ -34,14 +34,15 @@ wind s <path...> [options]
 ### Sharing defaults
 
 ```text
-wind relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser]
-wind relay onboard <url> [--name <device>] [--no-browser]
+wind relay add <url> [--access-key <key> | --anonymous] [--name <device>] [--no-browser] [--trust-console <origin>]
+wind relay onboard <url> [--name <device>] [--no-browser] [--trust-console <origin>]
 wind relay list | mode <automatic|selected> | enable <url> | disable <url> | remove <url>
 wind relay community <on|off> | frontend <url|default>
 wind relay cancel <url>
 wind config import <file|-> [--front-url <url>] [-v|--verbose]
 ```
 
+- When pairing uses a separate console, verify its origin before sending the device name. For non-interactive setup, pass `--trust-console https://console.example.com`. A successful pairing remembers the origin for that relay. `--no-browser` only controls opening the browser.
 - `relay add` opens owner pairing for a native relay with a console. Use `--anonymous` for guest access to an open relay, or `--access-key` for a manual credential. `relay onboard` explicitly pairs this device through the owner or service account.
 - New relays are enabled while a slot is free. `relay community off` keeps the official network available in automatic mode. `relay list` shows the shared CLI and desktop settings.
 - `relay cancel` abandons an unfinished pairing locally. If revoking a credential is still pending, retry `relay cancel <url>` when that relay is reachable. Other relays remain available.

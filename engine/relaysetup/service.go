@@ -8,9 +8,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/windshare/windshare/connectivity/publicdial"
 )
 
 type Operation string
@@ -49,14 +53,17 @@ type HTTPClient interface {
 	Do(*http.Request) (*http.Response, error)
 }
 type Dependencies struct {
-	Store  Store
-	HTTP   HTTPClient
-	Now    func() time.Time
-	Random io.Reader
-	Wait   func(context.Context, time.Duration) error
-	Log    *slog.Logger
+	Store      Store
+	HTTP       HTTPClient
+	PublicHTTP HTTPClient
+	LookupIP   func(context.Context, string, string) ([]netip.Addr, error)
+	Now        func() time.Time
+	Random     io.Reader
+	Wait       func(context.Context, time.Duration) error
+	Log        *slog.Logger
 }
 type Request struct {
+	ConfirmConsole  ConfirmConsole
 	Anonymous       bool
 	URL, DeviceName string
 	AccessKey       string
@@ -84,9 +91,19 @@ type Service struct {
 	cancelling bool
 }
 
+const requestTimeout = 20 * time.Second
+
 func New(dependencies Dependencies) *Service {
 	if dependencies.HTTP == nil {
-		dependencies.HTTP = &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		dependencies.HTTP = &http.Client{Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	if dependencies.LookupIP == nil {
+		dependencies.LookupIP = net.DefaultResolver.LookupNetIP
+	}
+	if dependencies.PublicHTTP == nil {
+		client := (publicdial.Policy{Lookup: dependencies.LookupIP}).Client()
+		client.Timeout = requestTimeout
+		dependencies.PublicHTTP = client
 	}
 	if dependencies.Now == nil {
 		dependencies.Now = time.Now

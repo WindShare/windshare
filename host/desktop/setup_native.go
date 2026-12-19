@@ -65,7 +65,7 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 	}
 	current, err := setup.engine.StartRelaySetup(ctx, engine.RelaySetupRequest{
 		URL: input.RelayURL, Anonymous: input.Anonymous, Operation: input.RelayOperation, AccessKey: input.AccessKey,
-		DeviceName: setup.defaultDeviceName(),
+		DeviceName: setup.defaultDeviceName(), ConfirmConsole: input.confirmConsole,
 	})
 	if err != nil {
 		return result, err
