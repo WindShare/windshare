@@ -160,3 +160,8 @@ func (current *ShareTask) CancelBeforeReady() bool {
 }
 
 func (current *ShareTask) StopShare() { current.current.Stop(task.ShareStopped) }
+
+// StopForShutdown withdraws a share while the application still needs the engine
+// for other cleanup (for example, revoking an unfinished relay enrollment).
+// Engine.Close retains responsibility for joining the task.
+func (current *ShareTask) StopForShutdown() { current.current.Stop(task.ApplicationClosed) }

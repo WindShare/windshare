@@ -213,6 +213,7 @@ func (h *Host) closeEngine() error {
 // Close returns only after the control workers, engine, and log writer join.
 func (h *Host) Close() error {
 	h.closeOnce.Do(func() {
+		h.app.beginShutdown()
 		h.server.close()
 		h.closeErr = h.closeEngine()
 	})

@@ -182,7 +182,9 @@ func (a *Application) completeAdmission(ctx context.Context, op *operation, phas
 	defer a.mu.Unlock()
 	op.phase = phase
 	if current, ok := phase.(running); ok {
-		if a.closing || ctx.Err() != nil {
+		if a.closing {
+			current.task.StopForShutdown()
+		} else if ctx.Err() != nil {
 			current.task.Cancel()
 		}
 		a.deps.log("host.share_created", map[string]string{"operation_id": op.id, "task_id": string(current.task.ID())})

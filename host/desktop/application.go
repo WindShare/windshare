@@ -29,6 +29,7 @@ type shareTask interface {
 	Cancel()
 	CancelBeforeReady() bool
 	StopShare()
+	StopForShutdown()
 }
 
 type accountService interface {
@@ -334,17 +335,39 @@ func (a *Application) cancel(id string) error {
 	return nil
 }
 
-func (a *Application) close() error {
+// Seal admission and withdraw links before waiting on control connections or
+// enrollment cleanup. The latter can still need a live engine to revoke a grant.
+func (a *Application) beginShutdown() {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closing {
+		return
+	}
 	a.closing = true
-	a.cancelLifetime()
-	a.cancelSetupLocked()
-	a.closeReceiveLocked()
+	var runningShares, admissions int
 	for _, op := range a.operations {
-		if _, admitting := op.phase.(admission); admitting && op.cancel != nil {
-			op.cancel()
+		switch current := op.phase.(type) {
+		case running:
+			current.task.StopForShutdown()
+			runningShares++
+		case admission:
+			if op.cancel != nil {
+				op.cancel()
+				admissions++
+			}
 		}
 	}
+	a.cancelLifetime()
+	a.cancelSetupLocked()
+	a.deps.log("host.shutdown_started", map[string]any{
+		"session_id": a.sessionID, "share_tasks": runningShares, "pending_admissions": admissions,
+	})
+}
+
+func (a *Application) close() error {
+	a.beginShutdown()
+	a.mu.Lock()
+	a.closeReceiveLocked()
 	a.mu.Unlock()
 	// Admission may be returning an engine handle. Join it before closing the
 	// engine so no late worker can escape the application's ownership barrier.

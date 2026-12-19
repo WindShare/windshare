@@ -123,6 +123,41 @@ func TestCancellationDuringAdmissionRemainsQueryableAndCancelsLateTask(t *testin
 	}
 }
 
+func TestShutdownWithdrawsLiveSharesBeforeRevokingEnrollment(t *testing.T) {
+	a, task, _ := fixture(t)
+	entered := make(chan struct{})
+	a.deps.setup = func(ctx context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
+		close(entered)
+		<-ctx.Done()
+		return SetupResult{RelayURL: input.RelayURL, receiptID: "pending"}, ctx.Err()
+	}
+	var revoked bool
+	a.deps.cancelSetup = func(context.Context, string) error {
+		revoked = true
+		// An unreachable relay can consume the whole cleanup budget here.
+		if task.Snapshot().State != engine.TaskStopping {
+			t.Error("active share was still serving during enrollment cleanup")
+		}
+		return nil
+	}
+	a.execute(createRequest())
+	admitted(t, a)
+	task.ready()
+	awaitShare(t, a, "operation", func(s Share) bool { return s.State == Sharing })
+	setup := setupRequest()
+	setup.OperationID = ""
+	if reply := a.execute(setup); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	<-entered
+	if err := a.close(); err != nil {
+		t.Fatal(err)
+	}
+	if !revoked || task.Snapshot().Result.StopReason != engine.ApplicationClosed {
+		t.Fatal("shutdown lost the enrollment cleanup or the application close reason")
+	}
+}
+
 func TestShutdownCancelsAndJoinsSetupWithoutLateAdmission(t *testing.T) {
 	a, _, starts := fixture(t)
 	a.deps.load = func() (relayconfig.Config, error) { return relayconfig.Config{}, nil }
