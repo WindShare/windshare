@@ -377,8 +377,14 @@ fn guest_setup_errors_route_through_setup_request_without_global_feedback() {
                 "state": "running",
                 "id": "setup:1",
                 "relay_url": "https://relay.example",
-                "verification_url": "https://console.example/approve",
-                "guest_available": true
+                "step": {
+                    "kind": "awaiting_approval",
+                    "approval": {
+                        "source": "new", "user_code": "PAIR",
+                        "verification_url": "https://console.example/approve",
+                        "guest_available": true
+                    }
+                }
             }
         }
     });
@@ -470,8 +476,14 @@ fn guest_setup_pending_clears_when_approval_clears_or_setup_is_superseded() {
                 "state": "running",
                 "id": "setup:1",
                 "relay_url": "https://relay.example",
-                "verification_url": "https://console.example/approve",
-                "guest_available": true
+                "step": {
+                    "kind": "awaiting_approval",
+                    "approval": {
+                        "source": "new", "user_code": "PAIR",
+                        "verification_url": "https://console.example/approve",
+                        "guest_available": true
+                    }
+                }
             }
         }
     });
@@ -494,10 +506,15 @@ fn guest_setup_pending_clears_when_approval_clears_or_setup_is_superseded() {
             "setup": {
                 "state": "running",
                 "id": "setup:1",
-                "stage": "slow_down",
                 "relay_url": "https://relay.example",
-                "verification_url": "https://console.example/approve",
-                "guest_available": true
+                "step": {
+                    "kind": "awaiting_approval",
+                    "approval": {
+                        "source": "new", "user_code": "PAIR",
+                        "verification_url": "https://console.example/approve",
+                        "guest_available": true
+                    }
+                }
             }
         }
     });
@@ -514,9 +531,8 @@ fn guest_setup_pending_clears_when_approval_clears_or_setup_is_superseded() {
             "setup": {
                 "state": "running",
                 "id": "setup:1",
-                "stage": "guest",
-                "relay_url": "https://relay.example",
-                "guest_available": false
+                "step": {"kind": "guest"},
+                "relay_url": "https://relay.example"
             }
         }
     });

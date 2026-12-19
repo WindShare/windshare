@@ -97,6 +97,15 @@ func (c Config) Preferences(defaultFrontend string) Preferences {
 	return view
 }
 
+// ApprovedConsoleOrigin scopes remembered consent to the relay mount and
+// console origin. A new console path does not change who receives the name.
+func (c Config) ApprovedConsoleOrigin(address, consoleURL string) string {
+	if i := c.profileIndex(address); i >= 0 {
+		return matchingConsoleOrigin(c.Profiles[i].ApprovedConsoleOrigin, consoleURL)
+	}
+	return ""
+}
+
 // CredentialProfile updates only the secret for an existing endpoint. A manual
 // credential carries no discovery metadata and cannot withdraw a published capability.
 func (c Config) CredentialProfile(address, key string) relayprofile.Candidate {
@@ -117,9 +126,7 @@ func (c Config) RefreshMetadata(p relayprofile.Candidate) (Config, error) {
 			return Config{}, ErrRelayIdentityChanged
 		}
 		p.AccessKey, p.Role = previous.AccessKey, previous.Role
-		if p.ConsoleURL == previous.ConsoleURL {
-			p.ApprovedConsoleOrigin = previous.ApprovedConsoleOrigin
-		}
+		p.ApprovedConsoleOrigin = matchingConsoleOrigin(previous.ApprovedConsoleOrigin, p.ConsoleURL)
 	}
 	return c.ReplaceIdentity(p)
 }

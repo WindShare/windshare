@@ -188,3 +188,26 @@ func TestRelayPreferenceEditsReportUnparsableAddressesAsInvalidURLs(t *testing.T
 		}
 	}
 }
+
+func TestConsoleApprovalTracksMountAndOriginAcrossRediscovery(t *testing.T) {
+	const relay = "https://relay.example/a"
+	const console = "https://console.example"
+	c := Config{Profiles: []relayprofile.Candidate{{
+		PublicURL: relay, AccessKey: "key", Role: relayprofile.Owner,
+		ConsoleURL: console + "/admin", ApprovedConsoleOrigin: console,
+	}}}
+	if c.ApprovedConsoleOrigin("https://relay.example/b", console) != "" {
+		t.Fatal("another mount inherited approval")
+	}
+	for target, want := range map[string]string{
+		"https://CONSOLE.example:443/new": console,
+		console + ":8443/admin":           "",
+		"https://other.example":           "",
+		"":                                "",
+	} {
+		next, err := c.RefreshMetadata(relayprofile.Candidate{PublicURL: relay, ConsoleURL: target})
+		if err != nil || next.Profiles[0].ApprovedConsoleOrigin != want || c.ApprovedConsoleOrigin(relay, target) != want {
+			t.Fatalf("console %q: want %q, err=%v", target, want, err)
+		}
+	}
+}

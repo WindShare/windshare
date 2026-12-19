@@ -4,7 +4,7 @@ use crate::{
     localization::{Language, Text, language},
 };
 use gpui::{App, Context, Div, Entity, prelude::*, px};
-use windshare_host::Setup;
+use windshare_host::{ServiceLogin, Setup, SetupStep};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, row};
 
 pub(super) fn setup_return_panel(
@@ -17,12 +17,13 @@ pub(super) fn setup_return_panel(
     let locale = language(cx);
     let progress = match setup {
         Setup::Running {
-            console_confirmation: Some(_),
+            step: SetupStep::ConfirmConsole { .. } | SetupStep::AwaitingApproval { .. },
             ..
         } => Text::AuthorizationRequired,
         Setup::Running {
-            verification_url, ..
-        } if !verification_url.is_empty() => Text::AuthorizationRequired,
+            step: SetupStep::Installing,
+            ..
+        } => Text::InstallingRelay,
         Setup::Cancelling { .. } => Text::CancellingSetup,
         Setup::Failed { .. } | Setup::CancelFailed { .. } => Text::SetupNeedsAttention,
         _ => Text::ConnectingRelay,
@@ -66,8 +67,7 @@ pub(super) fn setup_progress_panel<V: 'static>(
         }
         Setup::Running {
             context,
-            console_confirmation: Some(prompt),
-            ..
+            step: SetupStep::ConfirmConsole { prompt },
         } => {
             let host = host.cloned();
             let id = context.id.clone();
@@ -84,35 +84,34 @@ pub(super) fn setup_progress_panel<V: 'static>(
                         .child(theme.label(value.clone(), 15.)),
                 );
             }
-            panel = panel.child(
-                Button::new("confirm-console", locale.text(Text::ContinuePairing))
-                    .icon(Icon::External)
-                    .style(ButtonStyle::Primary)
-                    .disabled(
-                        host.as_ref()
-                            .is_none_or(|host| host.read(cx).selection_disabled()),
-                    )
-                    .on_press(move |(), _, cx| {
-                        if let Some(host) = &host {
-                            host.update(cx, |store, cx| store.confirm_console(&id, cx));
-                        }
-                    }),
-            );
+            panel = panel
+                .child(theme.caption(locale.text(Text::RememberConsole)))
+                .child(
+                    Button::new("confirm-console", locale.text(Text::ContinuePairing))
+                        .icon(Icon::External)
+                        .style(ButtonStyle::Primary)
+                        .disabled(
+                            host.as_ref()
+                                .is_none_or(|host| host.read(cx).selection_disabled()),
+                        )
+                        .on_press(move |(), _, cx| {
+                            if let Some(host) = &host {
+                                host.update(cx, |store, cx| store.confirm_console(&id, cx));
+                            }
+                        }),
+                );
         }
         Setup::Running {
-            verification_url,
-            user_code,
-            service_login,
-            guest_available,
+            step: SetupStep::AwaitingApproval { approval },
             ..
-        } if !verification_url.is_empty() => {
-            let approval = verification_url.clone();
-            if let Some(login) = service_login {
-                let url = login.url.clone();
+        } => {
+            let url = approval.verification_url.clone();
+            if let Some(ServiceLogin::Available { url: login, host }) = &approval.service_login {
+                let login = login.clone();
                 panel = panel
-                    .child(theme.label(login.host.clone(), 15.))
+                    .child(theme.label(host.clone(), 15.))
                     .child(theme.caption(locale.text(Text::ServiceCodeDetail)))
-                    .child(theme.heading(user_code.clone(), 18.))
+                    .child(theme.heading(approval.user_code.clone(), 18.))
                     .child(
                         row()
                             .gap(px(8.))
@@ -121,34 +120,43 @@ pub(super) fn setup_progress_panel<V: 'static>(
                                 Button::new("service-login", locale.text(Text::ServiceLogin))
                                     .icon(Icon::External)
                                     .style(ButtonStyle::Primary)
-                                    .on_press(move |(), _, cx| cx.open_url(&url)),
+                                    .on_press(move |(), _, cx| cx.open_url(&login)),
                             )
                             .child(
                                 Button::new("approve-owner", locale.text(Text::ApproveAsOwner))
                                     .icon(Icon::Shield)
                                     .style(ButtonStyle::Quiet)
-                                    .on_press(move |(), _, cx| cx.open_url(&approval)),
+                                    .on_press(move |(), _, cx| cx.open_url(&url)),
                             ),
                     );
             } else {
-                panel = panel
-                    .child(theme.caption(locale.text(Text::RelayApprovalDetail)))
-                    .child(
-                        row()
-                            .gap(px(12.))
-                            .child(theme.heading(user_code.clone(), 18.))
-                            .child(
-                                Button::new("approve-device", locale.text(Text::ApproveDevice))
-                                    .icon(Icon::External)
-                                    .style(ButtonStyle::Primary)
-                                    .on_press(move |(), _, cx| cx.open_url(&approval)),
-                            ),
-                    );
+                let detail = match approval.service_login {
+                    Some(ServiceLogin::Checking) => Text::ServiceLoginChecking,
+                    Some(ServiceLogin::Unavailable) => Text::ServiceLoginUnavailable,
+                    _ => Text::RelayApprovalDetail,
+                };
+                panel = panel.child(theme.caption(locale.text(detail))).child(
+                    row()
+                        .gap(px(12.))
+                        .child(theme.heading(approval.user_code.clone(), 18.))
+                        .child(
+                            Button::new("approve-device", locale.text(Text::ApproveDevice))
+                                .icon(Icon::External)
+                                .style(ButtonStyle::Primary)
+                                .on_press(move |(), _, cx| cx.open_url(&url)),
+                        ),
+                );
             }
 
-            if *guest_available {
+            if approval.guest_available {
                 panel = panel.child(guest(cx));
             }
+        }
+        Setup::Running {
+            step: SetupStep::Installing,
+            ..
+        } => {
+            panel = panel.child(theme.caption(locale.text(Text::InstallingRelay)));
         }
         Setup::Running { .. } => {
             panel = panel.child(theme.caption(locale.text(Text::ConnectingRelay)));

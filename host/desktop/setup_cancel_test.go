@@ -18,12 +18,11 @@ func TestShareCancellationJoinsSetupAndRetainsRetryableCleanup(t *testing.T) {
 	}
 	entered, joined := make(chan struct{}), make(chan struct{})
 	a.deps.setup = func(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
-		progress(relaysetup.Progress{
-			Stage:           "approval_required",
+		progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew,
 			VerificationURL: "https://console.example/approve",
 			UserCode:        "ABCD-EFGH",
-			ServiceLogin:    &relaysetup.ServiceLogin{URL: "https://account.example/device#invite=token", Host: "account.example"},
-		})
+			ServiceLogin:    &relaysetup.ServiceLogin{Status: relaysetup.LoginAvailable, URL: "https://account.example/device#invite=token", Host: "account.example"},
+		}})
 		close(entered)
 		<-ctx.Done()
 		close(joined)
@@ -50,18 +49,17 @@ func TestShareCancellationJoinsSetupAndRetainsRetryableCleanup(t *testing.T) {
 		t.Fatal(reply.Error)
 	}
 	<-entered
-	if running := a.snapshot().Setup; running.ServiceLogin == nil || running.VerificationURL == "" || running.UserCode == "" {
+	if running := a.snapshot().Setup; running.Step.Approval == nil || running.Step.Approval.ServiceLogin == nil || running.Step.Approval.VerificationURL == "" || running.Step.Approval.UserCode == "" {
 		t.Fatalf("approval state was not populated before cancellation: %+v", running)
 	}
 	reply := a.execute(Request{Command: "cancel", OperationID: "operation"})
-	if reply.Snapshot.Shares[0].State != Finished || reply.Snapshot.Setup.VerificationURL != "" ||
-		reply.Snapshot.Setup.UserCode != "" || reply.Snapshot.Setup.ServiceLogin != nil {
+	if reply.Snapshot.Shares[0].State != Finished || reply.Snapshot.Setup.Step.Approval != nil {
 		t.Fatalf("cancellation did not fence admission and approval: %+v", reply.Snapshot.Setup)
 	}
 	a.work.Wait()
 	view := a.snapshot().Setup
 	if view.State != "cancel_failed" || !view.FrontendSaved || view.Error == nil || view.Recovery != relaysetup.RecoveryRetryCancel ||
-		view.VerificationURL != "" || view.UserCode != "" || view.ServiceLogin != nil {
+		view.Step.Approval != nil {
 		t.Fatalf("lost cancellation receipt: %+v", view)
 	}
 	retryReply := a.execute(Request{Command: "cancel_setup", SetupID: view.ID})
@@ -73,7 +71,7 @@ func TestShareCancellationJoinsSetupAndRetainsRetryableCleanup(t *testing.T) {
 	}
 	a.work.Wait()
 	settled := a.snapshot().Setup
-	if settled.State != "cancelled" || settled.VerificationURL != "" || settled.UserCode != "" || settled.ServiceLogin != nil ||
+	if settled.State != "cancelled" || settled.Step.Approval != nil ||
 		cancellations.Load() != 2 || starts.Load() != 0 {
 		t.Fatalf("retry did not clean up the original setup without admitting a share: %+v", settled)
 	}
@@ -128,9 +126,10 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _, _ := fixture(t)
 			receipt := tc.receipt
-			receipt.VerificationURL = "https://console.example/approve"
-			receipt.UserCode = "ABCD-EFGH"
-			receipt.ServiceLogin = &relaysetup.ServiceLogin{URL: "https://account.example/device#invite=token", Host: "account.example"}
+			receipt.Step = SetupStep{Kind: stepApproval, Approval: &relaysetup.DeviceApproval{
+				Source: relaysetup.ApprovalNew, VerificationURL: "https://console.example/approve", UserCode: "ABCD-EFGH",
+				ServiceLogin: &relaysetup.ServiceLogin{Status: relaysetup.LoginAvailable, URL: "https://account.example/device#invite=token", Host: "account.example"},
+			}}
 			a.setup = receipt
 			a.deps.cancelSetup = func(context.Context, string) error {
 				t.Error("cleanup attempted to revoke another workflow's approval")
@@ -138,7 +137,7 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 			}
 			a.finishSetupCancellation(receipt.cleanupID(receipt.Recovery))
 			settled := a.snapshot().Setup
-			if settled.State != "cancelled" || settled.Recovery != "" || settled.VerificationURL != "" || settled.UserCode != "" || settled.ServiceLogin != nil {
+			if settled.State != "cancelled" || settled.Recovery != "" || settled.Step.Approval != nil {
 				t.Fatalf("finished setup did not settle cleanly: %+v", settled)
 			}
 		})
@@ -345,12 +344,11 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 			if input.Anonymous {
 				t.Error("guest retry overwrote committed owner credential")
 			}
-			progress(relaysetup.Progress{
-				Stage:           "approval_required",
+			progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew,
 				GuestAvailable:  true,
 				VerificationURL: "https://console.example/approve",
 				UserCode:        "ABCD-EFGH",
-			})
+			}})
 			saved.Store(true)
 			racePending.Store(true)
 			return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
@@ -398,12 +396,11 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 		var anonymousSeen atomic.Bool
 		a.deps.setup = func(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
 			if !input.Anonymous {
-				progress(relaysetup.Progress{
-					Stage:           "approval_required",
+				progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew,
 					GuestAvailable:  true,
 					VerificationURL: "https://console.example/approve",
 					UserCode:        "ABCD-EFGH",
-				})
+				}})
 				close(approvalReady)
 				<-ctx.Done()
 				return SetupResult{RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
@@ -441,12 +438,11 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 		}
 		var racePending atomic.Bool
 		a.deps.setup = func(_ context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
-			progress(relaysetup.Progress{
-				Stage:           "approval_required",
+			progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew,
 				GuestAvailable:  true,
 				VerificationURL: "https://console.example/approve",
 				UserCode:        "ABCD-EFGH",
-			})
+			}})
 			racePending.Store(true)
 			return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
 		}
@@ -490,12 +486,11 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 		a.deps.setup = func(ctx context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
 			if !input.Anonymous {
 				emitStaleProgress = progress
-				progress(relaysetup.Progress{
-					Stage:           "approval_required",
+				progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew,
 					GuestAvailable:  true,
 					VerificationURL: "https://console.example/approve",
 					UserCode:        "ABCD-EFGH",
-				})
+				}})
 				close(approvalReady)
 				<-ctx.Done()
 				<-releaseOwner
@@ -518,13 +513,12 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 			t.Fatalf("first guest_setup failed: %+v", reply.Error)
 		}
 		// Stale progress emitted while unwinding owner approval must not re-expose approval state.
-		emitStaleProgress(relaysetup.Progress{
-			Stage:           "approval_required",
+		emitStaleProgress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew,
 			GuestAvailable:  true,
 			VerificationURL: "https://console.example/approve",
 			UserCode:        "ABCD-EFGH",
-		})
-		if view := a.snapshot().Setup; view.GuestAvailable || view.VerificationURL != "" {
+		}})
+		if view := a.snapshot().Setup; view.Step.Approval != nil {
 			t.Fatalf("stale progress restored approval after guest_setup: %+v", view)
 		}
 		// Replay/double-click while guestRequested is set must succeed idempotently.
@@ -577,12 +571,11 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 
 		entered, release := make(chan struct{}), make(chan struct{})
 		a.deps.setup = func(_ context.Context, input SetupInput, progress func(relaysetup.Progress)) (SetupResult, error) {
-			progress(relaysetup.Progress{
-				Stage:           "approval_required",
+			progress(relaysetup.Progress{Stage: "approval_required", Approval: &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew,
 				GuestAvailable:  false,
 				VerificationURL: "https://console.example/approve",
 				UserCode:        "PRIV-CODE",
-			})
+			}})
 			close(entered)
 			<-release
 			return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil

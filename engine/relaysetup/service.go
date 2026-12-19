@@ -63,11 +63,12 @@ type Dependencies struct {
 	Log        *slog.Logger
 }
 type Request struct {
-	ConfirmConsole  ConfirmConsole
-	Anonymous       bool
-	URL, DeviceName string
-	AccessKey       string
-	Operation       Operation
+	TrustedConsoleOrigin string
+	ConfirmConsole       ConfirmConsole
+	Anonymous            bool
+	URL, DeviceName      string
+	AccessKey            string
+	Operation            Operation
 }
 type Result struct {
 	RelayURL, CredentialID, FrontURL string
@@ -76,10 +77,27 @@ type Result struct {
 	ConsoleURL, OfferedFrontend      string
 }
 type Progress struct {
-	GuestAvailable                                              bool
-	Stage, OperationID, EnrollmentID, VerificationURL, UserCode string
-	ServiceLogin                                                *ServiceLogin
-	RetryAfter                                                  time.Duration
+	Stage, OperationID, EnrollmentID string
+	Approval                         *DeviceApproval
+	RetryAfter                       time.Duration
+}
+
+type ApprovalSource string
+
+const (
+	ApprovalNew     ApprovalSource = "new"
+	ApprovalResumed ApprovalSource = "resumed"
+	StageInstalling                = "installing"
+)
+
+// DeviceApproval is a user decision, independent of polling and transport
+// progress. Each client owns the gesture that may launch a browser.
+type DeviceApproval struct {
+	Source          ApprovalSource `json:"source"`
+	VerificationURL string         `json:"verification_url"`
+	UserCode        string         `json:"user_code"`
+	GuestAvailable  bool           `json:"guest_available"`
+	ServiceLogin    *ServiceLogin  `json:"service_login,omitempty"`
 }
 
 func (Progress) EngineEvent() {}
@@ -130,6 +148,13 @@ func wait(ctx context.Context, duration time.Duration) error {
 	}
 }
 func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (result Result, resultErr error) {
+	if request.TrustedConsoleOrigin != "" {
+		origin, err := ParseConsoleOrigin(request.TrustedConsoleOrigin)
+		if err != nil || request.Anonymous || request.AccessKey != "" {
+			return Result{}, errInvalidConsoleGrant
+		}
+		request.TrustedConsoleOrigin = origin
+	}
 	if err := validateSetupRequest(request); err != nil {
 		return Result{}, err
 	}

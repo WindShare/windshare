@@ -408,11 +408,11 @@ func TestRelayApprovalShowsServiceLoginWithoutAutoOpeningBrowser(t *testing.T) {
 				out := stderr.String()
 				for _, want := range []string{
 					"Sign in with accounts.example: " + loginPage + "#invite=" + invitation,
-					"Or pair as node owner: " + approveURL,
+					approveURL,
 					"Device code: ABCD-EFGH",
 				} {
-					if !strings.Contains(out, want) {
-						t.Fatalf("stderr missing %q:\n%s", want, out)
+					if strings.Count(out, want) != 1 {
+						t.Fatalf("expected %q exactly once:\n%s", want, out)
 					}
 				}
 				if stdout.Len() != 0 || strings.Contains(out, "service-member-key") {

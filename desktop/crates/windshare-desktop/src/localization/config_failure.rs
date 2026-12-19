@@ -14,6 +14,22 @@ impl Language {
         if let Some(config) = failure.config_failure.as_deref() {
             return self.config_failure_error(config);
         }
+        if self == Self::SimplifiedChinese {
+            match failure.code.as_str() {
+                "setup_console_origin" => {
+                    return "配对需要 HTTPS。使用本地控制台时，请确保协议、主机名和端口与中转一致。"
+                        .into();
+                }
+                "setup_console_address" => {
+                    return "控制台未解析到公网地址。使用本地控制台时，请确保它与中转同源。".into();
+                }
+                "setup_console_direct" => {
+                    return "无法直接连接公网控制台。配对需要直连 HTTPS，不使用环境变量指定的代理。"
+                        .into();
+                }
+                _ => {}
+            }
+        }
         self.engine_failure_message(failure)
             .unwrap_or_else(|| failure.message.clone())
     }

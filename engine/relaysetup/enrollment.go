@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"net/http/httptrace"
 	"net/url"
+	"sync/atomic"
 
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -30,13 +32,7 @@ func claimant(pending *PendingSetup) map[string]string {
 	return map[string]string{"enrollment_id": pending.enrollment().ID, "claim_secret": pending.ClaimSecret}
 }
 
-const (
-	approvalRequired = "approval_required"
-	approvalResumed  = "approval_resumed"
-	approvalManual   = "approval_manual"
-)
-
-func (run *workflow) enroll(ctx context.Context, saved Snapshot, approvalStage string, progress func(Progress)) (result Result, resultErr error) {
+func (run *workflow) enroll(ctx context.Context, saved Snapshot, source ApprovalSource, progress func(Progress)) (result Result, resultErr error) {
 	pending := saved.Pending
 	defer func() {
 		if errors.Is(resultErr, ErrExpired) {
@@ -47,7 +43,7 @@ func (run *workflow) enroll(ctx context.Context, saved Snapshot, approvalStage s
 	}()
 	if pending.enrollment().ID == "" {
 		var err error
-		saved, err = run.requestEnrollment(ctx, saved)
+		saved, err = run.requestEnrollment(ctx, saved, source)
 		if err != nil {
 			return Result{}, err
 		}
@@ -59,22 +55,9 @@ func (run *workflow) enroll(ctx context.Context, saved Snapshot, approvalStage s
 	if run.dependencies.Now().UnixMilli() >= pending.enrollment().ExpiresAt {
 		return Result{}, ErrExpired
 	}
-	event := Progress{GuestAvailable: pending.GuestAvailable, Stage: approvalStage, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID,
-		VerificationURL: pending.enrollment().VerificationURL, UserCode: pending.enrollment().UserCode}
-	login, err := pending.serviceLogin(pending.enrollment().AccountInvitation)
-	if err != nil {
+	if err := run.presentApproval(ctx, pending, source, progress); err != nil {
 		return Result{}, err
 	}
-	if login != nil && !run.loginAvailable(ctx, pending) {
-		if err := ctx.Err(); err != nil {
-			return Result{}, err
-		}
-		run.dependencies.Log.Warn("relay_account_login_unavailable", "operation_id", pending.OperationID, "login_host", login.Host)
-		event.Stage = approvalManual
-	} else {
-		event.ServiceLogin = login
-	}
-	run.emit(progress, event)
 	claimed, err := run.awaitCredential(ctx, pending, progress)
 	if err != nil {
 		return Result{}, err
@@ -84,6 +67,7 @@ func (run *workflow) enroll(ctx context.Context, saved Snapshot, approvalStage s
 }
 func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(Progress)) (Result, error) {
 	pending := saved.Pending
+	run.emit(progress, Progress{Stage: StageInstalling, OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID})
 	var response struct{}
 	for {
 		current, err := run.dependencies.Store.Load()
@@ -126,7 +110,7 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 	return installationResult(committed.Config, pending.RelayURL, pending.credential().ID), nil
 }
 
-func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Snapshot, error) {
+func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot, source ApprovalSource) (Snapshot, error) {
 	pending := saved.Pending
 	secret, err := base64.RawURLEncoding.DecodeString(pending.ClaimSecret)
 	if err != nil || len(secret) != claimSecretBytes {
@@ -134,11 +118,30 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Sna
 	}
 	digest := sha256.Sum256(secret)
 	var response enrollmentResponse
-	if err := run.post(ctx, pending.claimAuthority, "",
+	var dial enrollmentDial
+	if err := run.post(dial.observe(ctx), pending.claimAuthority, "",
 		map[string]string{"device_name": pending.DeviceName, "claim_digest": encode(digest[:])}, &response); err != nil {
+		// A retry may follow a lost response. Even a certain pre-send failure
+		// on this attempt says nothing about earlier delivery.
+		if source == ApprovalNew && dial.unsent(err) {
+			_, clearErr := run.clearPending(ctx, pending)
+			run.dependencies.Log.Info("relay_enrollment_unsent", "operation_id", pending.OperationID, "reason", err, "released", clearErr == nil)
+			return Snapshot{}, errors.Join(err, clearErr)
+		}
 		return Snapshot{}, err
 	}
-	approval := enrollment(response)
+	approval := enrollment{
+		ID: response.ID, UserCode: response.UserCode, VerificationURL: response.VerificationURL,
+		ExpiresAt: response.ExpiresAt, IntervalMS: response.IntervalMS,
+	}
+	if response.AccountInvitation != "" || pending.AccountLoginPage != "" {
+		approval.Account = &accountOffer{}
+		if _, err := pending.serviceLogin(response.AccountInvitation); err != nil {
+			run.dependencies.Log.Warn("relay_account_invitation_ignored", "operation_id", pending.OperationID, "reason", err)
+		} else {
+			approval.Account.Invitation = response.AccountInvitation
+		}
+	}
 	console, _ := url.Parse(pending.ConsoleURL)
 	if !validEnrollment(approval, console) || approval.ExpiresAt <= run.dependencies.Now().UnixMilli() {
 		return Snapshot{}, errors.New("invalid enrollment response")
@@ -150,4 +153,25 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Sna
 
 func credentialValue(value credentialResponse) credential {
 	return credential(value)
+}
+
+// Only the transport can establish that it never acquired a connection.
+// Missing trace hooks on an injected client are not evidence of non-delivery.
+type enrollmentDial struct {
+	started, connected atomic.Bool
+}
+
+func (dial *enrollmentDial) observe(ctx context.Context) context.Context {
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) { dial.started.Store(true) },
+		GotConn: func(httptrace.GotConnInfo) { dial.connected.Store(true) },
+	})
+}
+
+func (dial *enrollmentDial) unsent(err error) bool {
+	if dial.connected.Load() {
+		return false
+	}
+	transport, failed := errors.AsType[*transportError](err)
+	return errors.Is(err, ErrPublicAddress) || (dial.started.Load() && failed && !transport.readingBody)
 }

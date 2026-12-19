@@ -502,15 +502,7 @@ impl Model {
         if setup_id.is_empty() || self.setup_pending() {
             return false;
         }
-        matches!(
-            &self.setup,
-            Setup::Running {
-                context,
-                verification_url,
-                guest_available: true,
-                ..
-            } if context.id == setup_id && !verification_url.is_empty()
-        )
+        self.setup.offers_guest() && self.setup.context().is_some_and(|ctx| ctx.id == setup_id)
     }
 
     pub fn can_guest_current_setup(&self) -> bool {
@@ -668,16 +660,6 @@ impl Model {
                         crate::SetupRequestKind::Configure,
                     )
                     | (
-                        Setup::Running {
-                            guest_available: false,
-                            ..
-                        }
-                        | Setup::Cancelling { .. }
-                        | Setup::Failed { .. }
-                        | Setup::CancelFailed { .. },
-                        crate::SetupRequestKind::Guest,
-                    )
-                    | (
                         Setup::CancelFailed { .. }
                         | Setup::Failed {
                             recovery: Some(crate::SetupRecovery::Revoke),
@@ -685,6 +667,7 @@ impl Model {
                         },
                         crate::SetupRequestKind::Cancel { acknowledged: true },
                     ) => true,
+                    (setup, crate::SetupRequestKind::Guest) => !setup.offers_guest(),
                     _ => false,
                 };
                 if clear {

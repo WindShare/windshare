@@ -91,12 +91,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     let running_global = Model {
         setup: Setup::Running {
             context: global_context("setup:4"),
-            stage: "discover".into(),
-            verification_url: String::new(),
-            user_code: String::new(),
-            guest_available: false,
-            service_login: None,
-            console_confirmation: None,
+            step: windshare_host::SetupStep::Discovering,
         },
         ..Model::default()
     };
@@ -142,12 +137,7 @@ fn observe_active_setup_tracks_only_settings_visible_unfinished_setups() {
     let running_share = Model {
         setup: Setup::Running {
             context: share_context.clone(),
-            stage: "discover".into(),
-            verification_url: String::new(),
-            user_code: String::new(),
-            guest_available: false,
-            service_login: None,
-            console_confirmation: None,
+            step: windshare_host::SetupStep::Discovering,
         },
         ..Model::default()
     };
@@ -322,12 +312,7 @@ fn blocked_share_dialog_does_not_adopt_another_shares_running_setup() {
     let model = Model {
         setup: Setup::Running {
             context,
-            stage: "discover".into(),
-            verification_url: String::new(),
-            user_code: String::new(),
-            guest_available: false,
-            service_login: None,
-            console_confirmation: None,
+            step: windshare_host::SetupStep::Discovering,
         },
         setup_request: SetupRequest::Pending {
             id: "setup:7".into(),
@@ -654,12 +639,7 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
     // Global setups and cancellation-blocking share setups stay inline.
     let global_running = Setup::Running {
         context: global_context("setup:21"),
-        stage: "discover".into(),
-        verification_url: String::new(),
-        user_code: String::new(),
-        guest_available: false,
-        service_login: None,
-        console_confirmation: None,
+        step: windshare_host::SetupStep::Discovering,
     };
     assert_eq!(
         settings_setup_banner(&global_running),
@@ -694,12 +674,15 @@ fn settings_setup_banner_routes_share_scoped_unfinished_setups_to_return_card() 
     // return card without adopting the setup into Settings' inline feedback.
     let share_running = Setup::Running {
         context: share_ctx.clone(),
-        stage: "approval".into(),
-        verification_url: "https://relay.example/approve".into(),
-        user_code: "ABCD-1234".into(),
-        guest_available: false,
-        service_login: None,
-        console_confirmation: None,
+        step: windshare_host::SetupStep::AwaitingApproval {
+            approval: Box::new(windshare_host::DeviceApproval {
+                source: windshare_host::ApprovalSource::New,
+                verification_url: "https://relay.example/approve".into(),
+                user_code: "ABCD-1234".into(),
+                guest_available: false,
+                service_login: None,
+            }),
+        },
     };
     assert!(settings_visible_setup(&share_running).is_none());
     assert_eq!(

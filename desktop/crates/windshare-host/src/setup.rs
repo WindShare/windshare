@@ -9,15 +9,7 @@ pub enum Setup {
         #[serde(flatten)]
         context: SetupContext,
         #[serde(default)]
-        stage: String,
-        #[serde(default)]
-        verification_url: String,
-        console_confirmation: Option<Box<ConsoleConfirmation>>,
-        #[serde(default)]
-        user_code: String,
-        service_login: Option<ServiceLogin>,
-        #[serde(default)]
-        guest_available: bool,
+        step: SetupStep,
     },
     Finished {
         #[serde(flatten)]
@@ -44,6 +36,38 @@ pub enum Setup {
     },
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SetupStep {
+    #[default]
+    Discovering,
+    ConfirmConsole {
+        prompt: Box<ConsoleConfirmation>,
+    },
+    Requesting,
+    AwaitingApproval {
+        approval: Box<DeviceApproval>,
+    },
+    Installing,
+    Guest,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalSource {
+    New,
+    Resumed,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct DeviceApproval {
+    pub source: ApprovalSource,
+    pub verification_url: String,
+    pub user_code: String,
+    pub service_login: Option<ServiceLogin>,
+    pub guest_available: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ConsoleConfirmation {
     pub relay_origin: String,
@@ -52,9 +76,11 @@ pub struct ConsoleConfirmation {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct ServiceLogin {
-    pub url: String,
-    pub host: String,
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ServiceLogin {
+    Checking,
+    Available { url: String, host: String },
+    Unavailable,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -94,6 +120,12 @@ pub enum SetupRecovery {
 }
 
 impl Setup {
+    pub(crate) fn offers_guest(&self) -> bool {
+        matches!(self, Self::Running {
+            step: SetupStep::AwaitingApproval { approval }, ..
+        } if approval.guest_available && !approval.verification_url.is_empty())
+    }
+
     pub(crate) const fn state_name(&self) -> &'static str {
         match self {
             Self::Idle => "idle",

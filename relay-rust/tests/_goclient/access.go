@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,9 +22,27 @@ import (
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
+// Only the local Worker fixture owns this route. The engine still checks
+// the discovered origin, persists consent and verifies the approval URL.
+type miniflareConsole struct {
+	origin    string
+	listener  string
+	transport http.Transport
+}
+
+func (console *miniflareConsole) Do(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme+"://"+req.URL.Host != console.origin {
+		return nil, fmt.Errorf("unexpected Miniflare console origin")
+	}
+	local := req.Clone(req.Context())
+	local.Host = req.URL.Host
+	local.URL.Scheme, local.URL.Host = "http", console.listener
+	return console.transport.RoundTrip(local)
+}
+
 type accessAdmin struct {
-	origin string
-	cookie string
+	console *miniflareConsole
+	cookie  string
 }
 type managedCredential struct {
 	AccessKey  string `json:"access_key"`
@@ -37,12 +56,12 @@ func (admin *accessAdmin) call(path string, body any, out any) {
 	check(err)
 	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, admin.origin+"/api/"+path, bytes.NewReader(encoded))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, admin.console.origin+"/api/"+path, bytes.NewReader(encoded))
 	check(err)
-	req.Header.Set("Origin", admin.origin)
+	req.Header.Set("Origin", admin.console.origin)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Cookie", admin.cookie)
-	response, err := http.DefaultClient.Do(req)
+	response, err := admin.console.Do(req)
 	check(err)
 	defer response.Body.Close()
 	require(response.StatusCode == 200 || response.StatusCode == 201, fmt.Sprintf("access %s: HTTP %d", path, response.StatusCode))
@@ -63,7 +82,12 @@ func (admin *accessAdmin) revoke(id string, terminate bool) {
 }
 
 func accessScenario(endpoint, console string) {
-	admin := accessAdmin{origin: console}
+	listener, err := url.Parse(endpoint)
+	check(err)
+	require(listener.Scheme == "http" && listener.Hostname() == "127.0.0.1", "Miniflare requires a loopback listener")
+	route := &miniflareConsole{origin: console, listener: listener.Host}
+	defer route.transport.CloseIdleConnections()
+	admin := accessAdmin{console: route}
 	admin.call("login", map[string]string{"password": os.Getenv("WINDSHARE_OWNER_PASSWORD")}, nil)
 	directory, err := os.MkdirTemp("", "windshare-access-client-")
 	check(err)
@@ -77,20 +101,22 @@ func accessScenario(endpoint, console string) {
 	}()
 	baseURL := strings.TrimSuffix(endpoint, v2.WebSocketPath)
 	store := relaysetup.FileStore{Settings: relayconfig.FileStore{Path: path}}
-	service := relaysetup.New(relaysetup.Dependencies{Store: store})
+	service := relaysetup.New(relaysetup.Dependencies{Store: store, PublicHTTP: route})
 	installed, err := service.Run(context.Background(), relaysetup.Request{
-		URL:        baseURL,
-		DeviceName: "Enrolled device",
-		Operation:  relaysetup.AuthorizeDevice,
+		URL:                  baseURL,
+		DeviceName:           "Enrolled device",
+		TrustedConsoleOrigin: console,
+		Operation:            relaysetup.AuthorizeDevice,
 	}, func(progress relaysetup.Progress) {
-		if progress.Stage == "approval_required" {
-			admin.call("enrollments/approve", map[string]string{"enrollment_id": progress.EnrollmentID, "user_code": progress.UserCode}, nil)
+		if progress.Approval != nil {
+			admin.call("enrollments/approve", map[string]string{"enrollment_id": progress.EnrollmentID, "user_code": progress.Approval.UserCode}, nil)
 		}
 	})
 	check(err)
 	saved, err := store.Load()
 	check(err)
 	require(saved.Pending == nil && len(saved.Profiles) == 1 && len(saved.ActiveRelays) == 1, "automatic setup did not commit private selection")
+	require(saved.Profiles[0].ApprovedConsoleOrigin == console, "separate console was not remembered")
 	require(saved.Profiles[0].ManagedTurn, "automatic setup did not record advertised managed TURN capability")
 	first := managedCredential{AccessKey: saved.Profiles[0].AccessKey}
 	first.Credential.ID = installed.CredentialID

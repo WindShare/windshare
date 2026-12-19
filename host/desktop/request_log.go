@@ -439,7 +439,7 @@ func (a *Application) logSetupResult(event string) {
 	setup := a.setup
 	fields := map[string]any{
 		"setup_id": setup.ID, "operation_id": setup.OperationID,
-		"relay_origin": endpointOrigin(setup.RelayURL), "state": setup.State, "stage": setup.Stage,
+		"relay_origin": endpointOrigin(setup.RelayURL), "state": setup.State, "stage": setup.Step.Kind,
 		"frontend_saved": setup.FrontendSaved, "relay_saved": setup.RelaySaved,
 		"relay_removed": setup.RelayRemoved, "recovery": setup.Recovery,
 		"relay_operation": setup.RelayOperation,

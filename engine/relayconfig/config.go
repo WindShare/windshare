@@ -217,6 +217,16 @@ func (config Config) validateFields() error {
 	return nil
 }
 
+func matchingConsoleOrigin(approved, consoleURL string) string {
+	if approved != "" {
+		origin, err := (publicdial.Policy{}).RelayOrigin(consoleURL)
+		if err == nil && origin.String() == approved {
+			return approved
+		}
+	}
+	return ""
+}
+
 func validateRelayMetadata(index int, profile relayprofile.Candidate) error {
 	for _, page := range []string{profile.ConsoleURL, profile.OfferedFrontend} {
 		if page != "" && ValidateFrontURL(page) != nil {
@@ -228,8 +238,7 @@ func validateRelayMetadata(index int, profile relayprofile.Candidate) error {
 		}
 	}
 	if profile.ApprovedConsoleOrigin != "" {
-		origin, err := (publicdial.Policy{}).RelayOrigin(profile.ConsoleURL)
-		if err != nil || origin.String() != profile.ApprovedConsoleOrigin || profile.AccessKey == "" {
+		if matchingConsoleOrigin(profile.ApprovedConsoleOrigin, profile.ConsoleURL) == "" || profile.AccessKey == "" {
 			return configDiagnosticError{
 				detail: "approved console origin must match the paired console",
 				field:  fmt.Sprintf("profiles[%d].approved_console_origin", index),

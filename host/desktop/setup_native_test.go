@@ -93,8 +93,8 @@ func TestNativeOpenRelayCanBeSavedBeforeAuthorizingTheDevice(t *testing.T) {
 	input.RelayOperation = relaysetup.AuthorizeDevice
 	var approvalURL string
 	result, err = setup.run(t.Context(), input, func(progress relaysetup.Progress) {
-		if progress.Stage == "approval_required" {
-			approvalURL = progress.VerificationURL
+		if progress.Approval != nil {
+			approvalURL = progress.Approval.VerificationURL
 		}
 	})
 	if err != nil || !result.RelaySaved || enrollments.Load() != 1 || approvalURL != server.URL+"/approve" {
@@ -142,7 +142,7 @@ func TestNativeCancellationRevokesPendingApprovalAndPreservesFrontend(t *testing
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	result, err := setup.run(ctx, SetupInput{RelayURL: server.URL, RelayOperation: relaysetup.AddProfile, FrontURL: "https://chosen.example"}, func(progress relaysetup.Progress) {
-		if progress.Stage == "approval_required" {
+		if progress.Approval != nil {
 			cancel()
 		}
 	})

@@ -6,7 +6,7 @@ func TestServiceLoginUsesOnlyTheDiscoveredDestination(t *testing.T) {
 	var pending PendingSetup
 	pending.RelayURL = "https://relay.example"
 	const invite = "aW52aXRl"
-	if login, err := pending.serviceLogin(invite); err != nil || login != nil {
+	if login, err := pending.serviceLogin(invite); err == nil || login != nil {
 		t.Fatal(login, err)
 	}
 	pending.AccountLoginPage = "https://accounts.example:8443/device"

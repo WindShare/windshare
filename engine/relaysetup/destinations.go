@@ -3,6 +3,7 @@ package relaysetup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -26,7 +27,11 @@ type ConfirmConsole func(context.Context, ConsoleConfirmation) error
 
 var (
 	ErrConsoleConfirmation = errors.New("confirm the relay's separate console before pairing")
-	errInvalidDestination  = errors.New("relay requires a secure same-origin or public HTTPS destination")
+	ErrInvalidDestination  = errors.New("use a public HTTPS console or the same scheme, host and port as the relay for a local console")
+	ErrPublicAddress       = errors.New("the console did not resolve to a public address. For a local console, use the same origin as the relay")
+	ErrDirectConsole       = errors.New("public console pairing needs a direct HTTPS connection without an environment proxy")
+	errInvalidConsoleGrant = errors.New("an explicit console requires browser pairing and a public HTTPS origin")
+	ErrConsoleMismatch     = errors.New("relay console differs from the explicitly approved origin")
 )
 
 // ParseConsoleOrigin normalizes an explicit grant with the same rules as
@@ -58,21 +63,21 @@ func (d destination) requiredGrant() string {
 func resolveDestination(relay, target string) (destination, error) {
 	base, err := discoveryBaseURL(relay)
 	if err != nil || !secureEndpoint(base.String()) || !secureEndpoint(target) {
-		return destination{}, errInvalidDestination
+		return destination{}, ErrInvalidDestination
 	}
 	relayOrigin, err := urlhost.Origin(base)
 	if err != nil {
-		return destination{}, errInvalidDestination
+		return destination{}, ErrInvalidDestination
 	}
 	u, _ := url.Parse(target)
 	origin, err := urlhost.Origin(u)
 	if err != nil {
-		return destination{}, errInvalidDestination
+		return destination{}, ErrInvalidDestination
 	}
 	d := destination{relayOrigin: relayOrigin, origin: origin}
 	if d.delegated() {
 		if _, err := (publicdial.Policy{}).RelayOrigin(target); err != nil {
-			return destination{}, errInvalidDestination
+			return destination{}, ErrInvalidDestination
 		}
 	}
 	return d, nil
@@ -86,30 +91,54 @@ func validLoginPage(relay, page string) bool {
 	return err == nil
 }
 
-func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pending *PendingSetup, confirm ConfirmConsole) error {
+// An explicit choice constrains this invocation, including work adopted from
+// another process. Remembered consent only removes the need for a prompt.
+func (request Request) checkConsole(d destination) error {
+	if request.TrustedConsoleOrigin != "" && request.TrustedConsoleOrigin != d.origin {
+		return fmt.Errorf("%w (expected %s, got %s)", ErrConsoleMismatch, request.TrustedConsoleOrigin, d.origin)
+	}
+	return nil
+}
+
+func (request Request) checkSavedConsole(authority claimAuthority) error {
+	d, err := authority.consoleDestination()
+	if err != nil {
+		return err
+	}
+	return request.checkConsole(d)
+}
+
+func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pending *PendingSetup, request Request) error {
 	d, err := resolveDestination(pending.RelayURL, pending.ConsoleURL)
-	if err != nil || !d.delegated() {
+	if err != nil {
 		return err
 	}
-	for _, profile := range saved.Profiles {
-		if sameRelay(profile.PublicURL, pending.RelayURL) && profile.ApprovedConsoleOrigin == d.origin {
-			pending.ApprovedConsoleOrigin = d.origin
-			return nil
+	if err := request.checkConsole(d); err != nil || !d.delegated() {
+		return err
+	}
+	var source string
+	switch {
+	case request.TrustedConsoleOrigin != "":
+		source = "explicit"
+	case saved.ApprovedConsoleOrigin(pending.RelayURL, pending.ConsoleURL) == d.origin:
+		source = "remembered"
+	default:
+		source = "interactive"
+		run.dependencies.Log.Info("relay_console_confirmation_requested", "operation_id", pending.OperationID,
+			"relay_origin", d.relayOrigin, "console_origin", d.origin)
+		if request.ConfirmConsole == nil {
+			return ErrConsoleConfirmation
 		}
-	}
-	run.dependencies.Log.Info("relay_console_confirmation_requested", "operation_id", pending.OperationID,
-		"relay_origin", d.relayOrigin, "console_origin", d.origin)
-	if confirm == nil {
-		return ErrConsoleConfirmation
-	}
-	if err := confirm(ctx, ConsoleConfirmation{RelayOrigin: d.relayOrigin, ConsoleOrigin: d.origin, DeviceName: pending.DeviceName}); err != nil {
-		return err
+		prompt := ConsoleConfirmation{RelayOrigin: d.relayOrigin, ConsoleOrigin: d.origin, DeviceName: pending.DeviceName}
+		if err := request.ConfirmConsole(ctx, prompt); err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	pending.ApprovedConsoleOrigin = d.origin
-	run.dependencies.Log.Info("relay_console_confirmed", "operation_id", pending.OperationID, "console_origin", d.origin)
+	run.dependencies.Log.Info("relay_console_confirmed", "operation_id", pending.OperationID, "console_origin", d.origin, "source", source)
 	return nil
 }
 
@@ -142,9 +171,15 @@ func (run *workflow) post(ctx context.Context, authority claimAuthority, action 
 		return err
 	}
 	client := run.dependencies.HTTP
-	if d.delegated() || authority.PublicDiscovery {
+	public := d.delegated() || authority.PublicDiscovery
+	if public {
 		client = run.dependencies.PublicHTTP
 	}
 	address := strings.TrimRight(authority.ConsoleURL, "/") + "/api/enrollments" + action
-	return call(ctx, client, http.MethodPost, address, body, out)
+	err = call(ctx, client, http.MethodPost, address, body, out)
+	if transport, ok := errors.AsType[*transportError](err); public && ok && !transport.readingBody &&
+		!isTLSCertificateError(transport.cause) && !isTLSHandshakeError(transport.cause) {
+		return fmt.Errorf("%w (%w)", transport, ErrDirectConsole)
+	}
+	return err
 }

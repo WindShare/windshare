@@ -13,9 +13,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 use windshare_host::{
-    AccountProfile, AccountState, AccountStatus, AccountView, Allowance, Connection, Controller,
-    Model, Nickname, ReceiveTransitions, RelayMode, RelayPreferences, SavedRelay,
-    ShareState as HostShareState, StopOutcome,
+    AccountProfile, AccountState, AccountStatus, AccountView, Allowance, ApprovalSource,
+    Connection, Controller, Model, Nickname, ReceiveTransitions, RelayMode, RelayPreferences,
+    SavedRelay, SetupStep, ShareState as HostShareState, StopOutcome,
 };
 use windshare_ui::Icon;
 
@@ -278,16 +278,13 @@ impl Desktop {
             Runtime::Native(session),
             windshare_host::Setup::Running {
                 context,
-                stage,
-                verification_url,
-                service_login,
-                ..
+                step: SetupStep::AwaitingApproval { approval },
             },
         ) = (&self.runtime, setup)
         else {
             return;
         };
-        if verification_url.is_empty()
+        if approval.verification_url.is_empty()
             || !session
                 .host
                 .update(cx, |host, _| host.take_browser_request(&context.id))
@@ -296,19 +293,21 @@ impl Desktop {
         }
         // Consume the gesture even if the user has since left the setup page.
         let visible = match self.overlays.last().map(|frame| &frame.content) {
-            Some(Overlay::SharingSetup(..)) => true,
+            Some(Overlay::SharingSetup(_, dialog)) => dialog.read(cx).shows_active_setup(cx),
             None => {
-                self.page == Page::Settings && self.settings_section == SettingsSection::Network
+                context.operation_id.is_empty()
+                    && self.page == Page::Settings
+                    && self.settings_section == SettingsSection::Network
             }
             _ => false,
         };
-        if stage == "approval_required"
-            && service_login.is_none()
+        if approval.source == ApprovalSource::New
+            && approval.service_login.is_none()
             && visible
             && window.is_visible()
             && window.is_window_active()
         {
-            cx.open_url(verification_url);
+            cx.open_url(&approval.verification_url);
         }
     }
 

@@ -191,8 +191,8 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 	request := Request{URL: "https://private.example", DeviceName: "Laptop", ConfirmConsole: acceptConsole, Operation: AuthorizeDevice}
 	var login *ServiceLogin
 	if _, err := New(dependencies).Run(t.Context(), request, func(event Progress) {
-		if event.Stage == "approval_required" {
-			login = event.ServiceLogin
+		if event.Approval != nil {
+			login = event.Approval.ServiceLogin
 		}
 	}); err == nil {
 		t.Fatal("disk failure was not surfaced")

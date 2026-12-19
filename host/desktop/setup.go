@@ -51,36 +51,39 @@ func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
 	})
 }
 
+// A snapshot carries the user's current step, never a poll status. The
+// Rust client decodes this as a tagged enum and cannot mix the two prompts.
+type SetupStep struct {
+	Kind     string                          `json:"kind"`
+	Prompt   *relaysetup.ConsoleConfirmation `json:"prompt,omitempty"`
+	Approval *relaysetup.DeviceApproval      `json:"approval,omitempty"`
+}
+
+const (
+	stepDiscovering    = "discovering"
+	stepConfirmConsole = "confirm_console"
+	stepRequesting     = "requesting"
+	stepApproval       = "awaiting_approval"
+	stepGuest          = "guest"
+)
+
 type SetupView struct {
-	ConsoleConfirmation *relaysetup.ConsoleConfirmation `json:"console_confirmation,omitempty"`
-	GuestAvailable      bool                            `json:"guest_available,omitempty"`
-	guestRequested      bool
-	receiptID           string
-	State               string                    `json:"state"`
-	ID                  string                    `json:"id,omitempty"`
-	OperationID         string                    `json:"operation_id,omitempty"`
-	RelayURL            string                    `json:"relay_url,omitempty"`
-	RelayOperation      relaysetup.Operation      `json:"relay_operation,omitempty"`
-	Stage               string                    `json:"stage,omitempty"`
-	VerificationURL     string                    `json:"verification_url,omitempty"`
-	ServiceLogin        *relaysetup.ServiceLogin  `json:"service_login,omitempty"`
-	UserCode            string                    `json:"user_code,omitempty"`
-	FrontendSaved       bool                      `json:"frontend_saved"`
-	RelaySaved          bool                      `json:"relay_saved"`
-	RelayRemoved        bool                      `json:"relay_removed"`
-	Recovery            relaysetup.RecoveryAction `json:"recovery,omitempty"`
-	Error               *Failure                  `json:"error,omitempty"`
+	Step           SetupStep `json:"step,omitzero"`
+	guestRequested bool
+	receiptID      string
+	State          string                    `json:"state"`
+	ID             string                    `json:"id,omitempty"`
+	OperationID    string                    `json:"operation_id,omitempty"`
+	RelayURL       string                    `json:"relay_url,omitempty"`
+	RelayOperation relaysetup.Operation      `json:"relay_operation,omitempty"`
+	FrontendSaved  bool                      `json:"frontend_saved"`
+	RelaySaved     bool                      `json:"relay_saved"`
+	RelayRemoved   bool                      `json:"relay_removed"`
+	Recovery       relaysetup.RecoveryAction `json:"recovery,omitempty"`
+	Error          *Failure                  `json:"error,omitempty"`
 }
 
 func (view SetupView) busy() bool { return view.State == "running" || view.State == "cancelling" }
-
-func (view *SetupView) clearApproval() {
-	view.ConsoleConfirmation = nil
-	view.GuestAvailable = false
-	view.VerificationURL = ""
-	view.UserCode = ""
-	view.ServiceLogin = nil
-}
 
 type setupCommand struct {
 	input       SetupInput
@@ -128,7 +131,7 @@ func (a *Application) configure(request Request) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.interruptSetup = cancel
 	a.setup = SetupView{
-		State: "running", ID: input.ID, OperationID: request.OperationID,
+		State: "running", ID: input.ID, OperationID: request.OperationID, Step: SetupStep{Kind: stepDiscovering},
 		RelayURL: input.RelayURL, RelayOperation: input.RelayOperation,
 	}
 	a.setupRequests[input.ID] = setupCommand{input: *input, operationID: request.OperationID}
@@ -178,15 +181,16 @@ func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 	if progress.Stage == "frontend_saved" {
 		a.setup.FrontendSaved = true
 	}
-	if a.setup.State == "running" && !a.setup.guestRequested {
-		// Poll retries must not replace a pending user action in a coalesced snapshot.
-		if a.setup.VerificationURL == "" {
-			a.setup.Stage = progress.Stage
-		}
-		if progress.VerificationURL != "" {
-			a.setup.GuestAvailable = progress.GuestAvailable
-			a.setup.VerificationURL, a.setup.UserCode, a.setup.ServiceLogin = progress.VerificationURL, progress.UserCode, progress.ServiceLogin
-		}
+	if a.setup.State != "running" || a.setup.guestRequested {
+		return
+	}
+	switch {
+	case progress.Approval != nil:
+		a.setup.Step = SetupStep{Kind: stepApproval, Approval: progress.Approval}
+	case progress.Stage == relaysetup.StageInstalling:
+		a.setup.Step = SetupStep{Kind: relaysetup.StageInstalling}
+	case progress.Stage != "frontend_saved":
+		return
 	}
 	a.snapshotLocked()
 }
@@ -201,7 +205,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	a.setup.guestRequested = false
 	ownerCommitted := err == nil && result.RelaySaved
 	if guestRequested && !ownerCommitted && !a.closing {
-		a.setup.State, a.setup.Stage = "running", "guest"
+		a.setup.State, a.setup.Step = "running", SetupStep{Kind: stepGuest}
 		next, cancel := context.WithCancel(context.Background())
 		a.interruptSetup = cancel
 		a.work.Add(1)
@@ -224,7 +228,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	cancelled := (ctx.Err() != nil && !guestSuperseded) || a.closing
 	a.interruptSetup()
 	a.interruptSetup = nil
-	a.setup.clearApproval()
+	a.setup.Step = SetupStep{}
 	if cancelled && !errors.Is(err, relaysetup.ErrRevocationPending) {
 		cleanup := a.setup.cleanupID(setupRecovery(result, err))
 		a.setup.State, a.setup.Recovery = "cancelling", ""
@@ -244,7 +248,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	if err != nil {
 		a.setup.State = "failed"
 		a.setup.Recovery = setupRecovery(result, err)
-		a.setup.Error = failure("setup_failed", err)
+		a.setup.Error = setupFailure(err)
 	} else {
 		a.setup.State, a.setup.Recovery = "finished", ""
 	}
@@ -257,6 +261,19 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 		}
 	}
 	a.snapshotLocked()
+}
+
+func setupFailure(err error) *Failure {
+	switch {
+	case errors.Is(err, relaysetup.ErrInvalidDestination):
+		return failure("setup_console_origin", err)
+	case errors.Is(err, relaysetup.ErrPublicAddress):
+		return failure("setup_console_address", err)
+	case errors.Is(err, relaysetup.ErrDirectConsole):
+		return failure("setup_console_direct", err)
+	default:
+		return failure("setup_failed", err)
+	}
 }
 
 const setupCancellationTimeout = 20 * time.Second
@@ -273,14 +290,14 @@ func (a *Application) guestSetup(id string) error {
 	}
 	// Late, duplicate, or replayed guest opt-ins for a setup that already switched
 	// to guest access or left the running approval phase are idempotent no-ops.
-	if a.setup.State != "running" || a.setup.guestRequested || a.setup.Stage == "guest" {
+	if a.setup.State != "running" || a.setup.guestRequested || a.setup.Step.Kind == stepGuest {
 		return nil
 	}
-	if !a.setup.GuestAvailable {
+	if a.setup.Step.Approval == nil || !a.setup.Step.Approval.GuestAvailable {
 		return errors.New("no guest approval is pending")
 	}
 	a.setup.guestRequested = true
-	a.setup.clearApproval()
+	a.setup.Step = SetupStep{Kind: stepGuest}
 	a.interruptSetup()
 	return nil
 }
@@ -325,7 +342,7 @@ func (a *Application) cancelSetupLocked() {
 	switch a.setup.State {
 	case "running":
 		a.setup.State = "cancelling"
-		a.setup.clearApproval()
+		a.setup.Step = SetupStep{}
 		a.interruptSetup()
 	case "failed", "cancel_failed":
 		// Once local cancellation has settled, neither closing the app nor
@@ -351,7 +368,7 @@ func (a *Application) finishSetupCancellation(operationID string) {
 	cancel()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.setup.clearApproval()
+	a.setup.Step = SetupStep{}
 	a.setup.Recovery, a.setup.Error = "", nil
 	switch {
 	case err == nil:
@@ -379,8 +396,7 @@ func (a *Application) requestConsoleConfirmation(ctx context.Context, prompt rel
 	}
 	approved := make(chan struct{})
 	a.consoleApproval = approved
-	a.setup.ConsoleConfirmation = &prompt
-	a.setup.Stage = "confirm_console"
+	a.setup.Step = SetupStep{Kind: stepConfirmConsole, Prompt: &prompt}
 	a.snapshotLocked()
 	a.mu.Unlock()
 
@@ -389,7 +405,7 @@ func (a *Application) requestConsoleConfirmation(ctx context.Context, prompt rel
 		a.mu.Lock()
 		if a.consoleApproval == approved {
 			a.consoleApproval = nil
-			a.setup.ConsoleConfirmation = nil
+			a.setup.Step = SetupStep{}
 		}
 		a.mu.Unlock()
 		return ctx.Err()
@@ -404,14 +420,13 @@ func (a *Application) confirmConsole(id string) error {
 	if id == "" {
 		return errors.New("setup_id is required")
 	}
-	if a.setup.ID != id || a.setup.State != "running" || a.setup.ConsoleConfirmation == nil || a.consoleApproval == nil {
+	if a.setup.ID != id || a.setup.State != "running" || a.setup.Step.Prompt == nil || a.consoleApproval == nil {
 		if _, known := a.setupRequests[id]; known {
 			return nil
 		}
 		return errors.New("no console confirmation is pending")
 	}
-	a.setup.ConsoleConfirmation = nil
-	a.setup.Stage = "requesting"
+	a.setup.Step = SetupStep{Kind: stepRequesting}
 	close(a.consoleApproval)
 	a.consoleApproval = nil
 	return nil

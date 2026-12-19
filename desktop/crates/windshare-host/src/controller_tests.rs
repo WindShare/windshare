@@ -563,8 +563,14 @@ fn guest_setup_marks_pending_blocks_duplicates_and_keeps_cancel_available() {
             "id": "setup:1",
             "operation_id": "share:1",
             "relay_url": "https://relay.example",
-            "verification_url": "https://console.example/approve",
-            "guest_available": false
+            "step": {
+                "kind": "awaiting_approval",
+                "approval": {
+                    "source": "new", "user_code": "PAIR",
+                    "verification_url": "https://console.example/approve",
+                    "guest_available": false
+                }
+            }
         }
     }))
     .unwrap();
@@ -583,8 +589,14 @@ fn guest_setup_marks_pending_blocks_duplicates_and_keeps_cancel_available() {
             "id": "setup:1",
             "operation_id": "share:1",
             "relay_url": "https://relay.example",
-            "verification_url": "https://console.example/approve",
-            "guest_available": true
+            "step": {
+                "kind": "awaiting_approval",
+                "approval": {
+                    "source": "new", "user_code": "PAIR",
+                    "verification_url": "https://console.example/approve",
+                    "guest_available": true
+                }
+            }
         }
     }))
     .unwrap();
@@ -633,8 +645,14 @@ fn guest_setup_local_rejection_routes_to_setup_request_without_global_feedback()
             "state": "running",
             "id": "setup:1",
             "relay_url": "https://relay.example",
-            "verification_url": "https://console.example/approve",
-            "guest_available": true
+            "step": {
+                "kind": "awaiting_approval",
+                "approval": {
+                    "source": "new", "user_code": "PAIR",
+                    "verification_url": "https://console.example/approve",
+                    "guest_available": true
+                }
+            }
         }
     }))
     .unwrap();

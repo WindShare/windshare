@@ -48,12 +48,12 @@ type setupIntent struct {
 }
 
 type enrollment struct {
-	ID                string `json:"id"`
-	UserCode          string `json:"user_code"`
-	VerificationURL   string `json:"verification_url"`
-	ExpiresAt         int64  `json:"expires_at"`
-	IntervalMS        int64  `json:"interval_ms"`
-	AccountInvitation string `json:"account_invitation,omitempty"`
+	ID              string        `json:"id"`
+	UserCode        string        `json:"user_code"`
+	VerificationURL string        `json:"verification_url"`
+	ExpiresAt       int64         `json:"expires_at"`
+	IntervalMS      int64         `json:"interval_ms"`
+	Account         *accountOffer `json:"account,omitempty"`
 }
 type credential struct {
 	Role      relayprofile.CredentialRole `json:"role,omitempty"`
@@ -144,7 +144,7 @@ func (pending *PendingSetup) validate() error {
 		return invalid
 	}
 	approval := pending.enrollment()
-	if _, err := pending.serviceLogin(approval.AccountInvitation); err != nil {
+	if _, err := pending.offeredLogin(approval.Account); err != nil {
 		return invalid
 	}
 	if !validEnrollment(approval, console) || approval.ExpiresAt <= 0 {

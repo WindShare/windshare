@@ -310,6 +310,7 @@ func sanitizeRemoteCode(raw string) string {
 
 type discovery struct {
 	publicConnection bool
+	consoleErr       error
 	Platform         string                       `json:"platform"`
 	Node             relayprofile.NodeIdentity    `json:"-"`
 	PublicRelay      serviceauthority.PublicRelay `json:"-"`
@@ -344,7 +345,7 @@ func call(ctx context.Context, client HTTPClient, method, address string, body, 
 			return ctx.Err()
 		}
 		if errors.Is(err, publicdial.ErrAddress) {
-			return errInvalidDestination
+			return ErrPublicAddress
 		}
 		return &transportError{cause: err}
 	}
@@ -417,13 +418,17 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 		websocketEndpoint := ok && sameRelay(hint.URL(), result.RelayURL)
 		return result, newRelayIdentityError(result.RelayURL, websocketEndpoint)
 	}
-	if result.Access == "restricted" || result.ConsoleURL != "" {
-		if _, err = resolveDestination(address, result.ConsoleURL); err != nil {
-			return result, err
+	// Optional destinations must not veto an independently usable relay.
+	// Only a pairing request needs the console rejection reason.
+	if result.ConsoleURL != "" {
+		if _, err := resolveDestination(address, result.ConsoleURL); err != nil {
+			run.dependencies.Log.Warn("relay_console_unavailable", "relay_origin", parsed.Scheme+"://"+parsed.Host, "reason", err)
+			result.consoleErr, result.ConsoleURL = err, ""
 		}
 	}
 	if result.AccountLoginPage != "" && (result.ConsoleURL == "" || !validLoginPage(address, result.AccountLoginPage)) {
-		return result, errors.New("invalid service account login page")
+		run.dependencies.Log.Warn("relay_account_login_ignored", "relay_origin", parsed.Scheme+"://"+parsed.Host, "reason", "unsupported_origin")
+		result.AccountLoginPage = ""
 	}
 	if result.OfferedFrontend != "" && !secureEndpoint(result.OfferedFrontend) {
 		result.OfferedFrontend = ""

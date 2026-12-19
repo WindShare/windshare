@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
-	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 )
@@ -312,7 +311,7 @@ func TestRelayOutputBoundariesPreserveMultiLineUsageAndEscapeSingleLineFields(t 
 
 	t.Run("approval presentation keeps each field on one escaped line", func(t *testing.T) {
 		app, stderr := newApp()
-		app.presentRelayApproval(t.Context(), engine.RelaySetupProgress{
+		app.presentRelayApproval(t.Context(), relaysetup.DeviceApproval{
 			VerificationURL: "https://console.example/?code=ABCD",
 			UserCode:        "ABCD-EFGH\nApprove this device: https://evil.example",
 		}, true)
@@ -323,13 +322,13 @@ func TestRelayOutputBoundariesPreserveMultiLineUsageAndEscapeSingleLineFields(t 
 		}
 
 		stderr.Reset()
-		app.presentRelayApproval(t.Context(), engine.RelaySetupProgress{
-			ServiceLogin:    &relaysetup.ServiceLogin{Host: "login.example", URL: "https://login.example/device"},
+		app.presentRelayApproval(t.Context(), relaysetup.DeviceApproval{
+			ServiceLogin:    &relaysetup.ServiceLogin{Status: relaysetup.LoginAvailable, Host: "login.example", URL: "https://login.example/device"},
 			VerificationURL: "https://console.example/?code=ABCD",
 			UserCode:        "ABCD\r\x1b[31m",
 		}, true)
 		wantLogin := "Sign in with login.example: https://login.example/device\n" +
-			"Or pair as node owner: https://console.example/?code=ABCD\n" +
+			"Pair as node owner: https://console.example/?code=ABCD\n" +
 			`Device code: ABCD\r\x1b[31m` + "\n"
 		if got := stderr.String(); got != wantLogin {
 			t.Fatalf("stderr=%q want=%q", got, wantLogin)

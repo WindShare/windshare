@@ -115,11 +115,11 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 func TestResumedApprovalNeverRequestsBrowserLaunch(t *testing.T) {
 	now := time.Unix(100, 0)
 	for _, tc := range []struct {
-		name, stage string
-		addresses   []netip.Addr
+		name      string
+		addresses []netip.Addr
 	}{
-		{"owner", approvalResumed, nil},
-		{"mixed account DNS", approvalManual, []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("::1")}},
+		{"owner", nil},
+		{"mixed account DNS", []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("::1")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			saved := prior()
@@ -128,7 +128,7 @@ func TestResumedApprovalNeverRequestsBrowserLaunch(t *testing.T) {
 			if tc.addresses != nil {
 				pending.AccountLoginPage = "https://account.example/device"
 				approval := pending.enrollment()
-				approval.AccountInvitation = "aW52aXRl"
+				approval.Account = &accountOffer{Invitation: "aW52aXRl"}
 				pending.phase = awaiting{Enrollment: approval}
 			}
 			saved.Pending = pending
@@ -145,10 +145,19 @@ func TestResumedApprovalNeverRequestsBrowserLaunch(t *testing.T) {
 			var event Progress
 			_, err := service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, func(progress Progress) {
 				event = progress
-				cancel()
+				if event.Approval.ServiceLogin == nil || event.Approval.ServiceLogin.Status != LoginChecking {
+					cancel()
+				}
 			})
-			if !errors.Is(err, context.Canceled) || event.Stage != tc.stage || event.ServiceLogin != nil || event.VerificationURL == "" {
+			if !errors.Is(err, context.Canceled) || event.Approval == nil || event.Approval.Source != ApprovalResumed || event.Approval.VerificationURL == "" {
 				t.Fatal(err, event)
+			}
+			login := event.Approval.ServiceLogin
+			if tc.addresses == nil && login != nil {
+				t.Fatal("unexpected sign-in destination")
+			}
+			if tc.addresses != nil && (login == nil || login.Status != LoginUnavailable || login.URL != "") {
+				t.Fatal("blocked sign-in was not distinguished from owner-only approval")
 			}
 		})
 	}
@@ -179,9 +188,16 @@ func TestPublicDiscoveryKeepsPublicDialPolicyOnResume(t *testing.T) {
 		httptrace.ContextClientTrace(r.Context()).GotConn(httptrace.GotConnInfo{Conn: discoveryConn{}})
 		return response(200, discovery{Version: 1, Access: "restricted", RelayURL: address, ConsoleURL: address})
 	})}
+	// A lost response leaves the original request eligible for replay.
+	original := deps.PublicHTTP
+	deps.PublicHTTP = fakeHTTP(func(*http.Request) (*http.Response, error) { return nil, errors.New("lost response") })
+	if _, err := New(deps).Run(t.Context(), Request{URL: address, Operation: AddProfile, DeviceName: "Test"}, nil); err == nil || store.saved.Pending == nil {
+		t.Fatal("missing recovery record", err)
+	}
+	deps.PublicHTTP = original
 	for pass := 1; pass <= 2; pass++ {
 		_, err := New(deps).Run(t.Context(), Request{URL: address, Operation: AddProfile, DeviceName: "Test"}, nil)
-		if !errors.Is(err, errInvalidDestination) || lookups != pass {
+		if !errors.Is(err, ErrPublicAddress) || lookups != pass {
 			t.Fatalf("pass %d: %v, lookups=%d", pass, err, lookups)
 		}
 		raw, err := json.Marshal(store.saved.Pending)

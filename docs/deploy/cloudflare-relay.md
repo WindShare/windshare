@@ -54,7 +54,8 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    wind share <path>
    ```
 
-   Confirm the console address before sending your device name. For unattended setup, pass `--trust-console https://<console-hostname>` after verifying it.
+   Confirm the console address before sending your device name. Without a terminal prompt,
+   pass `--trust-console https://<console-hostname>` after verifying the origin.
    Sign in to the console with the owner password, verify the device name and code,
    and approve. Automatic mode enables the relay if a slot is free. In selected mode,
    use `wind relay enable <relay-address>`. Pairing keeps the current receiving website.

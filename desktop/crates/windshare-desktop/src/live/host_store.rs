@@ -186,7 +186,7 @@ impl HostStore {
     pub fn confirm_console(&mut self, setup_id: &str, cx: &mut Context<Self>) {
         if self.selection_disabled()
             || !matches!(&self.model.setup, windshare_host::Setup::Running {
-                context, console_confirmation: Some(_), ..
+                context, step: windshare_host::SetupStep::ConfirmConsole { .. }
             } if context.id == setup_id)
         {
             return;

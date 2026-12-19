@@ -20,7 +20,7 @@ func TestHeadlessConsoleApprovalRequiresExactOrigin(t *testing.T) {
 	}{
 		{"absent", "", ExitFailure, 0},
 		{"changed port", console + ":8443", ExitFailure, 0},
-		{"approved", console, ExitOK, 3},
+		{"approved", "https://CONSOLE.example:443/", ExitOK, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32
@@ -56,6 +56,12 @@ func TestHeadlessConsoleApprovalRequiresExactOrigin(t *testing.T) {
 			}
 			if exit := app.Run(t.Context(), args); exit != tc.wantExit || int(posts.Load()) != tc.wantPosts {
 				t.Fatalf("exit=%d posts=%d stderr=%q", exit, posts.Load(), stderr.String())
+			}
+			if tc.wantExit == ExitOK {
+				args[len(args)-1] = console + ":8443"
+				if exit := app.Run(t.Context(), args); exit != ExitFailure || int(posts.Load()) != tc.wantPosts {
+					t.Fatalf("remembered approval overrode explicit port: exit=%d posts=%d stderr=%q", exit, posts.Load(), stderr.String())
+				}
 			}
 		})
 	}
