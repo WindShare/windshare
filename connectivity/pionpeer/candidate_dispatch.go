@@ -97,6 +97,9 @@ func (d *candidateDispatch) replace(next *candidateSubscription) {
 	}
 	old := d.current
 	pendingRefresh := d.refreshQueued
+	if next != nil && d.preserveQueuedSupplementalLocked(next.connection) {
+		pendingRefresh = true
+	}
 	d.current = next
 	d.queue = nil
 	d.refreshQueued = false
@@ -104,14 +107,14 @@ func (d *candidateDispatch) replace(next *candidateSubscription) {
 		// An accepted host may still be queued when its subscription is
 		// retired. Only a fresh discovery can then establish profile health.
 		next.profileUncertain = d.trickle != awaitingFirstCandidate
+		if pendingRefresh && !d.supplementalStopped && d.supplementalCallback != nil && len(d.hosts) > 0 {
+			d.refreshQueued = true
+			d.queue = append(d.queue, candidateEvent{kind: mappingsChanged})
+		}
 		if d.trickle == awaitingTrickleEnd {
 			// Preserve the signaling obligation without replaying candidates or
 			// making a gathering claim on behalf of the retired subscription.
 			d.queue = append(d.queue, candidateEvent{kind: transferredTrickleEnd})
-		}
-		if pendingRefresh && !d.supplementalStopped && d.supplementalCallback != nil && len(d.hosts) > 0 {
-			d.refreshQueued = true
-			d.queue = append(d.queue, candidateEvent{kind: mappingsChanged})
 		}
 	}
 	d.mu.Unlock()

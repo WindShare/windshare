@@ -57,18 +57,67 @@ func (c *Connection) RefreshMappings() {
 	d.enqueueLocked(candidateEvent{kind: mappingsChanged})
 }
 
-func (c *Connection) recordSupplementalHost(key hostEndpoint, host pion.ICECandidate) {
+func supplementalHostKey(host pion.ICECandidate) (hostEndpoint, bool) {
+	if host.Typ != pion.ICECandidateTypeHost {
+		return hostEndpoint{}, false
+	}
+	if host.Protocol != pion.ICEProtocolUDP && (host.Protocol != pion.ICEProtocolTCP || host.TCPType != "passive") {
+		return hostEndpoint{}, false
+	}
+	ip, err := netip.ParseAddr(host.Address)
+	if err != nil {
+		return hostEndpoint{}, false
+	}
+	return hostEndpoint{local: netip.AddrPortFrom(ip.Unmap(), host.Port), protocol: host.Protocol.String()}, true
+}
+
+func (d *candidateDispatch) recordSupplementalHostLocked(key hostEndpoint, host pion.ICECandidate) {
+	if d.supplementalStopped {
+		return
+	}
+	if d.hosts == nil {
+		d.hosts = make(map[hostEndpoint]pion.ICECandidate)
+	}
+	d.hosts[key] = host
+}
+
+// Supplemental host sockets and gathering completion belong to the connection,
+// not to an individual OnICECandidate subscription. Fold undrained queue facts
+// before replace clears the retired subscription's pending events so handoffs
+// neither drop host sockets nor miss the post-gathering reconciliation.
+func (d *candidateDispatch) preserveQueuedSupplementalLocked(conn *Connection) bool {
+	if conn == nil || conn.request.CurrentMappings == nil || d.supplementalStopped {
+		return false
+	}
+	needsRefresh := false
+	for _, event := range d.queue {
+		switch event.kind {
+		case gatheredCandidate:
+			if event.candidate != nil {
+				host := *event.candidate
+				if key, ok := supplementalHostKey(host); ok {
+					d.recordSupplementalHostLocked(key, host)
+				}
+			}
+		case pionGatheringEnded:
+			d.hostsComplete = true
+			needsRefresh = true
+		}
+	}
+	return needsRefresh
+}
+
+func (c *Connection) recordSupplementalHost(host pion.ICECandidate) {
 	if c.request.CurrentMappings == nil {
+		return
+	}
+	key, ok := supplementalHostKey(host)
+	if !ok {
 		return
 	}
 	d := &c.candidates
 	d.mu.Lock()
-	if !d.supplementalStopped {
-		if d.hosts == nil {
-			d.hosts = make(map[hostEndpoint]pion.ICECandidate)
-		}
-		d.hosts[key] = host
-	}
+	d.recordSupplementalHostLocked(key, host)
 	d.mu.Unlock()
 }
 

@@ -66,9 +66,7 @@ func (s *candidateSubscription) gather(candidate *pion.ICECandidate) {
 		return
 	}
 	local := netip.AddrPortFrom(ip.Unmap(), host.Port)
-	if host.Protocol == pion.ICEProtocolUDP || (host.Protocol == pion.ICEProtocolTCP && host.TCPType == "passive") {
-		s.connection.recordSupplementalHost(hostEndpoint{local, host.Protocol.String()}, host)
-	}
+	s.connection.recordSupplementalHost(host)
 	if host.Protocol == pion.ICEProtocolUDP && s.connection.mux != nil {
 		s.startProbes(local, &host)
 	}

@@ -1,6 +1,7 @@
 package pionpeer
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"slices"
@@ -423,5 +424,156 @@ func TestStopDuringSupplementalObservationSuppressesCallbackAndOrdersProviderClo
 		if peer.IsMappedCandidate(cand.ToJSON().Candidate) {
 			t.Fatal("unobserved mapping leaked into admittedMappings after stop")
 		}
+	})
+}
+
+func TestOnICECandidateHandoffPreservesSupplementalState(t *testing.T) {
+	udp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: netip.MustParseAddrPort("203.0.113.1:4000"), Protocol: "udp"}
+	tcp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2001"), External: netip.MustParseAddrPort("203.0.113.1:5000"), Protocol: "tcp"}
+	unmatched := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.9:2000"), External: netip.MustParseAddrPort("203.0.113.1:6000"), Protocol: "udp"}
+
+	t.Run("undrained gathering end", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := lifecyclePeer(t, nil)
+			peer.request.CurrentMappings = func() []MappedEndpoint { return []MappedEndpoint{udp, tcp, unmatched} }
+			var rejected []string
+			peer.request.Observe = func(e Event) {
+				if e.Milestone == SupplementalMappingRejected {
+					rejected = append(rejected, e.State)
+				}
+			}
+			entered, leave := make(chan struct{}), make(chan struct{})
+			peer.OnICECandidate(func(*pion.ICECandidate) {
+				close(entered)
+				<-leave
+			})
+			var got []uint16
+			peer.OnSupplementalCandidate(func(c *pion.ICECandidate) { got = append(got, c.Port) })
+
+			peer.candidates.receive(lifecycleHost(2000))
+			<-entered
+			listener := lifecycleHost(2001)
+			listener.Protocol, listener.TCPType = pion.ICEProtocolTCP, "passive"
+			peer.candidates.receive(listener)
+			peer.candidates.receive(nil)
+
+			var nextEnds int
+			var portsAtEnd []uint16
+			peer.OnICECandidate(func(c *pion.ICECandidate) {
+				if c == nil {
+					nextEnds++
+					portsAtEnd = slices.Clone(got)
+				}
+			})
+			close(leave)
+			synctest.Wait()
+
+			if !slices.Equal(got, []uint16{4000, 5000}) || !slices.Equal(portsAtEnd, []uint16{4000, 5000}) {
+				t.Fatalf("handoff missed queued host or post-gathering refresh: got=%v atEnd=%v", got, portsAtEnd)
+			}
+			if nextEnds != 1 || !peer.candidates.hostsComplete || !slices.Equal(rejected, []string{supplementalRejectUnmatchedHost}) {
+				t.Fatalf("post-handoff state mismatch: nextEnds=%d hostsComplete=%v rejected=%v",
+					nextEnds, peer.candidates.hostsComplete, rejected)
+			}
+		})
+	})
+
+	t.Run("after drained gathering end during STUN", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			peer := lifecyclePeer(t, lifecycleProbe(func(ctx context.Context, _ netip.AddrPort) (netip.AddrPort, error) {
+				close(started)
+				<-ctx.Done()
+				close(canceled)
+				<-release
+				return netip.AddrPort{}, ctx.Err()
+			}))
+			var mappingCalls int
+			peer.request.CurrentMappings = func() []MappedEndpoint {
+				mappingCalls++
+				return []MappedEndpoint{udp, unmatched}
+			}
+			var rejected []string
+			peer.request.Observe = func(e Event) {
+				if e.Milestone == SupplementalMappingRejected {
+					rejected = append(rejected, e.State)
+				}
+			}
+			peer.OnICECandidate(func(*pion.ICECandidate) {})
+			var got []uint16
+			peer.OnSupplementalCandidate(func(c *pion.ICECandidate) { got = append(got, c.Port) })
+
+			peer.candidates.receive(lifecycleHost(2000))
+			<-started
+			peer.candidates.receive(nil)
+			synctest.Wait()
+			if mappingCalls != 1 || !slices.Equal(got, []uint16{4000}) || !slices.Equal(rejected, []string{supplementalRejectUnmatchedHost}) {
+				t.Fatalf("initial post-gathering refresh mismatch: calls=%d got=%v rejected=%v", mappingCalls, got, rejected)
+			}
+
+			var nextEnds int
+			go peer.OnICECandidate(func(c *pion.ICECandidate) {
+				if c == nil {
+					nextEnds++
+				}
+			})
+			<-canceled
+			close(release)
+			synctest.Wait()
+
+			if nextEnds != 1 || mappingCalls != 1 || !slices.Equal(rejected, []string{supplementalRejectUnmatchedHost}) {
+				t.Fatalf("STUN handoff duplicated post-gathering refresh: nextEnds=%d calls=%d rejected=%v",
+					nextEnds, mappingCalls, rejected)
+			}
+		})
+	})
+
+	t.Run("mid-gathering undrained host", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := lifecyclePeer(t, nil)
+			peer.request.CurrentMappings = func() []MappedEndpoint { return []MappedEndpoint{udp, tcp, unmatched} }
+			var rejected []string
+			peer.request.Observe = func(e Event) {
+				if e.Milestone == SupplementalMappingRejected {
+					rejected = append(rejected, e.State)
+				}
+			}
+			entered, leave := make(chan struct{}), make(chan struct{})
+			peer.OnICECandidate(func(*pion.ICECandidate) {
+				close(entered)
+				<-leave
+			})
+			var got []uint16
+			peer.OnSupplementalCandidate(func(c *pion.ICECandidate) { got = append(got, c.Port) })
+
+			peer.candidates.receive(lifecycleHost(2000))
+			<-entered
+			listener := lifecycleHost(2001)
+			listener.Protocol, listener.TCPType = pion.ICEProtocolTCP, "passive"
+			peer.candidates.receive(listener)
+
+			var nextEnds int
+			peer.OnICECandidate(func(c *pion.ICECandidate) {
+				if c == nil {
+					nextEnds++
+				}
+			})
+			close(leave)
+			synctest.Wait()
+
+			peer.RefreshMappings()
+			synctest.Wait()
+			if !slices.Equal(got, []uint16{4000, 5000}) || len(rejected) != 0 || peer.candidates.hostsComplete {
+				t.Fatalf("mid-gathering handoff lost host or flipped hostsComplete early: got=%v rejected=%v hostsComplete=%v",
+					got, rejected, peer.candidates.hostsComplete)
+			}
+
+			peer.candidates.receive(nil)
+			synctest.Wait()
+			if nextEnds != 1 || !peer.candidates.hostsComplete || !slices.Equal(rejected, []string{supplementalRejectUnmatchedHost}) {
+				t.Fatalf("gathering completion after handoff failed: nextEnds=%d hostsComplete=%v rejected=%v",
+					nextEnds, peer.candidates.hostsComplete, rejected)
+			}
+		})
 	})
 }
