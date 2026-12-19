@@ -189,6 +189,39 @@ test('published mirror serves newer KV revisions with a 60s TTL and falls back c
   assert.equal(unavailable.headers.get('retry-after'), '30');
 });
 
+test('sampled directory reads report KV outcome separately from the final response', async t => {
+  t.mock.method(Date, 'now', () => Date.parse(vectors.now));
+  t.mock.method(Math, 'random', () => 0);
+  const events = [];
+  t.mock.method(console, 'info', (event, fields) => events.push({ event, ...fields }));
+  t.mock.method(console, 'warn', () => {});
+  const baseline = signed('valid');
+  const bundledRevision = JSON.stringify(await directoryRevision(baseline));
+  const request = new Request('https://windshare.cc/.well-known/windshare-network');
+  const serve = (get, asset = baseline, method = 'GET') => serveDirectory(new Request(request, { method }), {
+    BUNDLED_DIRECTORY_REVISION: bundledRevision,
+    DIRECTORY: get && { get },
+    ASSETS: { fetch: async () => new Response(asset) },
+  });
+
+  await serve(async () => signed('new_generation'));
+  await serve(async () => signed('older_serial'));
+  await serve(async () => { throw new Error('KV unavailable'); });
+  await serve(undefined);
+  await serve(async () => null, baseline, 'HEAD');
+  // The deployed revision can be known before the actual GET reveals a mismatched asset.
+  const unavailable = await serve(async () => null, signed('older_serial'));
+  assert.equal(unavailable.status, 503);
+  assert.deepEqual(events, [
+    { kv_get: 'found', selected_from: 'kv', status: 200 },
+    { kv_get: 'found', selected_from: 'bundled', status: 200 },
+    { kv_get: 'error', selected_from: 'bundled', status: 200 },
+    { kv_get: 'skipped', selected_from: 'bundled', status: 200 },
+    { kv_get: 'missing', selected_from: 'bundled', status: 200 },
+    { kv_get: 'missing', status: 503 },
+  ].map(fields => ({ event: 'directory_read', sample_rate: 0.01, ...fields })));
+});
+
 test('mirror recovers from a bad high-revision KV write at the next read', async t => {
   let now = Date.parse(vectors.now);
   t.mock.method(Date, 'now', () => now);

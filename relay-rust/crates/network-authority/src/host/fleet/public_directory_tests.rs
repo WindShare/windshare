@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     fleet::signature::MAX_BYTES,
-    public_directory::{DirectoryCache, VerifiedMetadata},
+    public_directory::{DirectoryCache, VerifiedMetadata, kv_result, record_read},
 };
 use chrono::{DateTime, Utc};
 use std::cell::Cell;
@@ -113,7 +113,7 @@ fn select_counted(
             VerifiedMetadata::verify(raw, trust)
         })
         .unwrap()
-        .map(|copy| copy.body.clone())
+        .map(|selected| selected.copy().body.clone())
 }
 
 #[test]
@@ -403,7 +403,7 @@ fn equivocating_kv_copy_warns_once_and_recovers_on_newer_revision() {
             .select(&fixture.release, Some(newer.clone()), 1_000)
             .unwrap()
             .unwrap();
-        assert_eq!(adopted.body, newer);
+        assert_eq!(adopted.copy().body, newer);
     });
 
     let rejected = super::super::observability::events_named(&events, "directory_copy_rejected");
@@ -423,12 +423,51 @@ fn successive_reads_promote_new_content_and_keep_the_verified_floor_until_expiry
     let newer = fixture.copy("new", 5, 0, 10 * 86_400);
     let mut read = |body, at| cache.select(&fixture.release, body, at).unwrap();
     let bundled = read(Some(fixture.bundled_body.clone()), now).unwrap();
-    assert_eq!(bundled.body, fixture.bundled_body);
+    assert_eq!(bundled.copy().body, fixture.bundled_body);
     let promoted = read(Some(newer.clone()), now).unwrap();
-    assert_eq!(promoted.body, newer);
+    assert_eq!(promoted.copy().body, newer);
     for body in [Some(newer), Some(fixture.bundled_body), None] {
         let selected = read(body, now).unwrap();
-        assert!(std::rc::Rc::ptr_eq(&selected, &promoted));
+        assert!(std::rc::Rc::ptr_eq(selected.copy(), promoted.copy()));
     }
     assert!(read(None, 17 * 86_400).is_none());
+}
+
+#[test]
+fn directory_read_distinguishes_current_kv_from_a_retained_verified_copy() {
+    let fixture = Fixture::new();
+    let newer = fixture.copy("new", 5, 0, 10 * 86_400);
+    let mut cache = DirectoryCache::new();
+    let events = super::super::observability::capture_events(|| {
+        let mut read = |lookup, at, status| {
+            let (kv_get, body) = kv_result(lookup);
+            let selected = cache.select(&fixture.release, body, at).unwrap();
+            record_read(kv_get, selected.as_ref(), status, 0.01);
+        };
+        read(Err("KV unavailable"), 1_000, 200);
+        read(Ok(Some(newer.clone())), 1_000, 200);
+        read(Ok(Some(newer)), 1_000, 200);
+        read(Ok(Some(fixture.bundled_body.clone())), 1_000, 200);
+        read(Ok(None), 1_000, 200);
+        read(Ok(None), 17 * 86_400, 503);
+    });
+
+    let reads = super::super::observability::events_named(&events, "directory_read");
+    assert_eq!(reads.len(), 6);
+    for (entry, (kv_get, source)) in reads.iter().zip([
+        ("error", "bundled"),
+        ("found", "kv"),
+        ("found", "kv"),
+        ("found", "retained"),
+        ("missing", "retained"),
+    ]) {
+        let fields = &entry["fields"];
+        assert_eq!(fields["kv_get"], kv_get);
+        assert_eq!(fields["selected_from"], source);
+        assert_eq!(fields["sample_rate"], 0.01);
+        assert_eq!(fields["status"], 200);
+    }
+    let unavailable = &reads[5]["fields"];
+    assert_eq!(unavailable["status"], 503);
+    assert!(unavailable.get("selected_from").is_none());
 }

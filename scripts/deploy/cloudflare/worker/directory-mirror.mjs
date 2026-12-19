@@ -21,6 +21,15 @@ function sameRevision(a, b) {
     && (!b.network || a.network === b.network);
 }
 
+function recordRead(response, kvGet, selectedFrom) {
+  if (Math.random() < SAMPLE_RATE) {
+    const fields = { kv_get: kvGet, status: response.status, sample_rate: SAMPLE_RATE };
+    if (selectedFrom) fields.selected_from = selectedFrom;
+    console.info('directory_read', fields);
+  }
+  return response;
+}
+
 function unavailable() {
   return new Response(null, { status: 503, headers: { ...PUBLIC, 'Cache-Control': 'no-store', 'Retry-After': '30' } });
 }
@@ -45,12 +54,13 @@ async function asset(request, env) {
 }
 
 async function readKv(env) {
-  if (!env.DIRECTORY) return null;
+  if (!env.DIRECTORY) return { kvGet: 'skipped', raw: null };
   try {
-    return await env.DIRECTORY.get(DIRECTORY_KEY, { cacheTtl: EDGE_TTL });
+    const raw = await env.DIRECTORY.get(DIRECTORY_KEY, { cacheTtl: EDGE_TTL });
+    return { kvGet: raw == null ? 'missing' : 'found', raw };
   } catch (error) {
     console.warn('directory_kv_read_failed', { error: String(error) });
-    return null;
+    return { kvGet: 'error', raw: null };
   }
 }
 
@@ -102,7 +112,7 @@ export async function serveDirectory(request, env) {
     state = { bundle: undefined, kv: null };
     mirrors.set(env, state);
   }
-  const [raw, bundle] = await Promise.all([
+  const [{ raw, kvGet }, bundle] = await Promise.all([
     readKv(env),
     bundledRevision(env, request, state).catch(() => null),
   ]);
@@ -114,21 +124,18 @@ export async function serveDirectory(request, env) {
   const now = Date.now();
   const floor = bundle && bundle.start <= now ? bundle : null;
   const useRemote = Boolean(remote && usable(remote.revision, now) && atLeast(remote.revision, floor));
-  const useBundle = !useRemote && usable(bundle, now);
-  const revision = useRemote ? remote.revision : useBundle ? bundle : null;
-  if (Math.random() < SAMPLE_RATE) {
-    console.info('directory_read', { source: useRemote ? 'kv' : useBundle ? 'asset' : 'unavailable', sampleRate: SAMPLE_RATE });
-  }
-  if (!revision) return unavailable();
+  const revision = useRemote ? remote.revision : usable(bundle, now) ? bundle : null;
+  if (!revision) return recordRead(unavailable(), kvGet);
   let body = null;
   if (request.method === 'GET') {
     if (useRemote) body = remote.body;
     else {
       const copy = await bundled(env, request, state).catch(() => null);
-      if (!copy || !sameRevision(copy.revision, revision)) return unavailable();
+      if (!copy || !sameRevision(copy.revision, revision)) return recordRead(unavailable(), kvGet);
       body = copy.body;
     }
   }
   const ttl = Math.max(0, Math.min(EDGE_TTL, Math.floor((revision.until - Date.now()) / 1000)));
-  return new Response(body, { headers: { ...PUBLIC, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=' + ttl } });
+  const response = new Response(body, { headers: { ...PUBLIC, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=' + ttl } });
+  return recordRead(response, kvGet, useRemote ? 'kv' : 'bundled');
 }
