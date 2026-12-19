@@ -137,6 +137,47 @@ describe('public wall text', () => {
     expect(sanitizeAndTruncatePlainText('\u034FA', 1)).toBeNull()
   })
 
+  it('keeps complete graphemes that exactly fill the code point budget, even with more text after them', () => {
+    const displayName = '😀'.repeat(MAX_DISPLAY_NAME_CODEPOINTS - 3) + '👩‍💻'
+    const message = '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 1) + '😀'
+    for (const tail of ['', '更多']) {
+      expect(preparePublicSubmission(displayName + tail, message + tail)).toMatchObject({ displayName, message })
+    }
+  })
+
+  it('discards the entire grapheme crossing a public field limit', () => {
+    const name = '😀'.repeat(MAX_DISPLAY_NAME_CODEPOINTS - 1)
+    for (const cluster of ['👩‍💻', '👍🏽', '🇨🇳', '❤️', 'e\u0301']) {
+      expect(preparePublicSubmission(name + cluster, null).displayName, cluster).toBe(name)
+    }
+    const note = '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 2)
+    expect(preparePublicSubmission(null, note + '👩‍💻').message).toBe(note)
+    const oversized = 'a' + '\u0301'.repeat(MAX_DISPLAY_NAME_CODEPOINTS)
+    expect(preparePublicSubmission(oversized, null).displayName).toBeNull()
+  })
+
+  it('keeps trimming at grapheme boundaries and drops invisible prefixes', () => {
+    const name = '赞'.repeat(MAX_DISPLAY_NAME_CODEPOINTS - 3)
+    expect(preparePublicSubmission(name + ' \u0600 x', null).displayName).toBe(name)
+    const invisible = '\u034F'.repeat(MAX_DISPLAY_NAME_CODEPOINTS)
+    expect(preparePublicSubmission(invisible + 'A', null).displayName).toBeNull()
+  })
+
+  it('reviews contacts only if part of them survives grapheme truncation', () => {
+    const prefix = '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 2)
+    for (const [contact, shown] of [['13\u200D812345678', '1'], ['ba\u200D@example.org', 'b']] as const) {
+      expect(preparePublicSubmission(null, prefix + contact)).toMatchObject({
+        message: prefix + shown, reviewReason: 'pii_detected',
+      })
+    }
+    const visible = prefix + '谢'
+    for (const contact of ['1\u200D3812345678', 'a\u200D@example.org']) {
+      expect(preparePublicSubmission(null, visible + contact)).toMatchObject({
+        message: visible, reviewReason: null,
+      })
+    }
+  })
+
   it('retains review evidence when a paid order cuts through a phone number or email', () => {
     const { store } = createInMemoryWallStoreWithDb()
     const before = store.getPublicWallSnapshot()

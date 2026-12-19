@@ -45,19 +45,52 @@ export function sanitizePlainText(raw: string | null | undefined): string | null
   return VISIBLE_CONTENT_PATTERN.test(sanitized) ? sanitized : null
 }
 
+// String slicing and Intl.Segmenter use UTF-16 offsets, but the field limits count code points.
+function codePointPrefixEnd(text: string, maxCodePoints: number): number {
+  if (text.length <= maxCodePoints) return text.length
+  let offset = 0
+  let count = 0
+  for (const point of text) {
+    if (count === maxCodePoints) break
+    offset += point.length
+    count += 1
+  }
+  return offset
+}
+
+function visiblePrefix(text: string, end: number): string | null {
+  const prefix = text.slice(0, end).trimEnd()
+  return VISIBLE_CONTENT_PATTERN.test(prefix) ? prefix : null
+}
+
 export function sanitizeAndTruncatePlainText(
   raw: string | null | undefined,
   maxCodePoints: number,
 ): string | null {
-  return truncatePlainText(sanitizePlainText(raw), maxCodePoints)
+  const text = sanitizePlainText(raw)
+  if (text === null) return null
+  const end = codePointPrefixEnd(text, maxCodePoints)
+  return end === text.length ? text : visiblePrefix(text, end)
 }
 
-export function truncatePlainText(sanitized: string | null, maxCodePoints: number): string | null {
+let graphemes: Intl.Segmenter | undefined
+
+export function truncateForDisplay(sanitized: string | null, maxCodePoints: number): string | null {
   if (sanitized === null) return null
-  const codePoints = Array.from(sanitized)
-  if (codePoints.length <= maxCodePoints) return sanitized
-  const truncated = codePoints.slice(0, maxCodePoints).join('').trimEnd()
-  return VISIBLE_CONTENT_PATTERN.test(truncated) ? truncated : null
+  const end = codePointPrefixEnd(sanitized, maxCodePoints)
+  if (end === sanitized.length) return sanitized
+
+  // The first excluded code point may belong to a cluster that started inside the budget.
+  graphemes ??= new Intl.Segmenter('und', { granularity: 'grapheme' })
+  const segments = graphemes.segment(sanitized)
+  let excluded = segments.containing(end)
+  while (excluded !== undefined) {
+    const prefix = visiblePrefix(sanitized, excluded.index)
+    if (prefix === null || prefix.length === excluded.index) return prefix
+    // Trimming a space can split it from a prepended mark. Recheck the shorter boundary.
+    excluded = segments.containing(prefix.length)
+  }
+  return null
 }
 
 export type BoundedTextParseResult =
@@ -81,7 +114,7 @@ export function parseOptionalBoundedText(
   if (sanitized === null) {
     return { ok: true, value: null }
   }
-  if (Array.from(sanitized).length > maxCodePoints) {
+  if (codePointPrefixEnd(sanitized, maxCodePoints) < sanitized.length) {
     return { ok: false }
   }
   return { ok: true, value: sanitized }

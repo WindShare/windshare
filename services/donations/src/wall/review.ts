@@ -4,7 +4,7 @@ import {
   type PublicWallSubmission,
   type TextReviewReason,
 } from '../model'
-import { sanitizePlainText, truncatePlainText } from '../sanitize'
+import { sanitizePlainText, truncateForDisplay } from '../sanitize'
 import { containsExplicitLink, containsLikelyHost } from './links'
 import { stripDefaultIgnorables, stripJoinControls } from './text'
 
@@ -66,8 +66,8 @@ export function preparePublicSubmission(
 ): PublicWallSubmission {
   const name = sanitizePlainText(rawDisplayName)
   const note = sanitizePlainText(rawMessage)
-  const displayName = truncatePlainText(name, MAX_DISPLAY_NAME_CODEPOINTS)
-  const message = truncatePlainText(note, MAX_MESSAGE_CODEPOINTS)
+  const displayName = truncateForDisplay(name, MAX_DISPLAY_NAME_CODEPOINTS)
+  const message = truncateForDisplay(note, MAX_MESSAGE_CODEPOINTS)
   const nameReason = reviewField(name, displayName)
   return {
     kind: 'public',
