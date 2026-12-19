@@ -64,7 +64,7 @@ func (reader *fileScriptedRangeReader) ReadRange(
 	if file == reader.failFile && reader.calls[file] == reader.failAt {
 		return reader.failure
 	}
-	return sink.WriteRange(ctx, requested.Offset, make([]byte, requested.Length()))
+	return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.Length())))
 }
 
 func (source *delayedDirectoryCatalog) OpenDirectoryPages(

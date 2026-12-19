@@ -758,7 +758,7 @@ func (s *resumeCollisionSpySource) ReadRange(
 	if !ok {
 		return errors.New("unknown file id")
 	}
-	return sink.WriteRange(ctx, requested.Offset, f.payload[requested.Offset:requested.End])
+	return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(f.payload[requested.Offset:requested.End]))
 }
 
 func (s *resumeCollisionSpySource) requestedRanges(fileID catalog.FileID) []content.Range {

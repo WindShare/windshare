@@ -9,6 +9,7 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
+	"github.com/windshare/windshare/core/content/records"
 )
 
 func TestSharedBlockCacheCloseCancelsAndJoinsLoader(t *testing.T) {
@@ -33,7 +34,7 @@ func TestSharedBlockCacheCloseCancelsAndJoinsLoader(t *testing.T) {
 		loaderExited := make(chan struct{})
 		getDone := make(chan error, 1)
 		go func() {
-			_, getErr := cache.get(context.Background(), key, func(loadContext context.Context) ([]byte, error) {
+			_, getErr := cache.loadBlock(context.Background(), key, func(loadContext context.Context) ([]byte, error) {
 				close(loadStarted)
 				<-loadContext.Done()
 				close(cancellationObserved)
@@ -72,7 +73,7 @@ func TestSharedBlockCacheCloseCancelsAndJoinsLoader(t *testing.T) {
 		}
 
 		unexpectedLoad := false
-		if _, err := cache.get(context.Background(), key, func(context.Context) ([]byte, error) {
+		if _, err := cache.loadBlock(context.Background(), key, func(context.Context) ([]byte, error) {
 			unexpectedLoad = true
 			return []byte{1}, nil
 		}); !errors.Is(err, ErrServiceClosed) {
@@ -115,7 +116,7 @@ func TestSharedBlockCacheLoaderCanStopWithoutSelfJoin(t *testing.T) {
 		stopReturned := make(chan struct{})
 		getDone := make(chan error, 1)
 		go func() {
-			_, getErr := cache.get(context.Background(), key, func(context.Context) ([]byte, error) {
+			_, getErr := cache.loadBlock(context.Background(), key, func(context.Context) ([]byte, error) {
 				cache.Stop()
 				close(stopReturned)
 				return nil, ErrServiceClosed
@@ -155,10 +156,11 @@ func TestBlockCacheIsolatesLoaderAndPublicGetPayloads(t *testing.T) {
 		loads++
 		return source, nil
 	}
-	first, err := cache.get(t.Context(), key, load)
+	first, err := cache.Get(t.Context(), key, load)
 	if err != nil {
 		t.Fatal(err)
 	}
+	first[0] ^= 1
 	source[0] ^= 1
 
 	exported, err := cache.Get(t.Context(), key, load)
@@ -167,8 +169,8 @@ func TestBlockCacheIsolatesLoaderAndPublicGetPayloads(t *testing.T) {
 	}
 	exported[0] ^= 1
 
-	second, err := cache.get(t.Context(), key, load)
-	if err != nil || loads != 1 || second.recordID != first.recordID || string(second.payload) != "committed" {
+	second, err := cache.loadBlock(t.Context(), key, load)
+	if err != nil || loads != 1 || second.recordID != records.RecordIDFromObject([]byte("committed")) || string(second.payload) != "committed" {
 		t.Fatalf("cached hit loads=%d payload=%q id=%x err=%v", loads, second.payload, second.recordID, err)
 	}
 }
@@ -197,12 +199,12 @@ func TestSharedBlockCacheRetireRevisionReleasesBudgetAndSuppressesInFlightCachin
 		keyFirst0, _ := NewBlockCacheKey(first, 0)
 		keyFirst1, _ := NewBlockCacheKey(first, 1)
 		keyOtherRev0, _ := NewBlockCacheKey(otherRev, 0)
-		if _, err := cache.get(context.Background(), keyFirst0, func(context.Context) ([]byte, error) {
+		if _, err := cache.loadBlock(context.Background(), keyFirst0, func(context.Context) ([]byte, error) {
 			return []byte("12345678"), nil
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := cache.get(context.Background(), keyOtherRev0, func(context.Context) ([]byte, error) {
+		if _, err := cache.loadBlock(context.Background(), keyOtherRev0, func(context.Context) ([]byte, error) {
 			return []byte("abcdefgh"), nil
 		}); err != nil {
 			t.Fatal(err)
@@ -223,7 +225,7 @@ func TestSharedBlockCacheRetireRevisionReleasesBudgetAndSuppressesInFlightCachin
 		inFlightDone := make(chan cachedBlock, 1)
 		inFlightErr := make(chan error, 1)
 		go func() {
-			block, getErr := cache.get(context.Background(), keyFirst1, func(loadCtx context.Context) ([]byte, error) {
+			block, getErr := cache.loadBlock(context.Background(), keyFirst1, func(loadCtx context.Context) ([]byte, error) {
 				close(loadStarted)
 				select {
 				case <-loadCtx.Done():
@@ -255,7 +257,7 @@ func TestSharedBlockCacheRetireRevisionReleasesBudgetAndSuppressesInFlightCachin
 		}
 		defer peerCache.Close()
 		peerKey := BlockCacheKey{ShareInstance: peerShare, FileID: otherFile.FileID(), FileRevision: otherFile.FileRevision()}
-		if _, err := peerCache.get(context.Background(), peerKey, func(context.Context) ([]byte, error) {
+		if _, err := peerCache.loadBlock(context.Background(), peerKey, func(context.Context) ([]byte, error) {
 			return []byte("peerdata"), nil
 		}); err != nil {
 			t.Fatal(err)
@@ -285,7 +287,7 @@ func TestSharedBlockCacheRetireRevisionReleasesBudgetAndSuppressesInFlightCachin
 	})
 }
 
-func TestSharedBlockCacheGetOwnedSharesBufferAndExportedGetClones(t *testing.T) {
+func TestSharedBlockCacheLoadBlockSharesBufferAndExportedGetClones(t *testing.T) {
 	descriptor := flowDescriptor(t, uint64(catalog.MinChunkSize))
 	process, err := NewProcessCacheBudget(64)
 	if err != nil {
@@ -302,19 +304,18 @@ func TestSharedBlockCacheGetOwnedSharesBufferAndExportedGetClones(t *testing.T) 
 		t.Fatal(err)
 	}
 	loaded := []byte("owned-block-bytes")
-	block, err := cache.getOwned(t.Context(), key, func(context.Context) ([]byte, error) {
+	block, err := cache.loadBlock(t.Context(), key, func(context.Context) ([]byte, error) {
 		return loaded, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if &block.payload[0] != &loaded[0] {
-		t.Fatal("getOwned unexpectedly copied the freshly loaded payload")
+		t.Fatal("loadBlock unexpectedly copied the freshly loaded payload")
 	}
 
 	exported, err := cache.Get(t.Context(), key, func(context.Context) ([]byte, error) {
-		t.Fatal("unexpected cache miss on exported Get")
-		return nil, nil
+		return nil, errors.New("unexpected cache miss on exported Get")
 	})
 	if err != nil || string(exported) != "owned-block-bytes" {
 		t.Fatalf("exported Get = %q, err=%v", exported, err)

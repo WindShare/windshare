@@ -485,10 +485,13 @@ func testSharedBlockCacheIsolatesConsumerCancellationAndInvalidation(t *testing.
 	}
 	firstContext, cancelFirst := context.WithCancel(context.Background())
 	firstResult := make(chan error, 1)
-	go func() { _, err := cache.get(firstContext, key, loader); firstResult <- err }()
+	go func() { _, err := cache.loadBlock(firstContext, key, loader); firstResult <- err }()
 	<-started
 	secondResult := make(chan string, 1)
-	go func() { object, _ := cache.get(context.Background(), key, loader); secondResult <- string(object.payload) }()
+	go func() {
+		object, _ := cache.loadBlock(context.Background(), key, loader)
+		secondResult <- string(object.payload)
+	}()
 	synctest.Wait()
 	cache.mu.Lock()
 	joined := cache.inflight[key] != nil && cache.inflight[key].waiters == 2
@@ -504,7 +507,7 @@ func testSharedBlockCacheIsolatesConsumerCancellationAndInvalidation(t *testing.
 	if object := <-secondResult; object != "payload" {
 		t.Fatalf("second consumer object=%q", object)
 	}
-	if object, err := cache.get(context.Background(), key, loader); err != nil || string(object.payload) != "payload" || loads.Load() != 1 {
+	if object, err := cache.loadBlock(context.Background(), key, loader); err != nil || string(object.payload) != "payload" || loads.Load() != 1 {
 		t.Fatalf("cache hit object=%q loads=%d err=%v", object, loads.Load(), err)
 	}
 
@@ -513,7 +516,7 @@ func testSharedBlockCacheIsolatesConsumerCancellationAndInvalidation(t *testing.
 	ignoredCancelRelease := make(chan struct{})
 	staleDone := make(chan error, 1)
 	go func() {
-		_, err := cache.get(context.Background(), keyOne, func(context.Context) ([]byte, error) {
+		_, err := cache.loadBlock(context.Background(), keyOne, func(context.Context) ([]byte, error) {
 			close(ignoredCancelStarted)
 			<-ignoredCancelRelease
 			return []byte("stale"), nil

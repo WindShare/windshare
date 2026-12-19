@@ -51,16 +51,16 @@ func TestInterruptedRangeRetainsOnlyAuthenticatedDeliveredIntervals(t *testing.T
 	covered := make([]bool, len(f.payload))
 	var mu sync.Mutex
 	var cut sync.Once
-	sink := transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data []byte) error {
+	sink := transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data content.Plaintext) error {
 		mu.Lock()
 		defer mu.Unlock()
-		for index := range data {
+		data.CopyTo(written[offset:])
+		for index := range data.Len() {
 			position := int(offset) + index
 			if covered[position] {
 				t.Errorf("duplicate useful byte at %d", position)
 			}
 			covered[position] = true
-			written[position] = data[index]
 		}
 		cut.Do(func() { _ = channel.Close() })
 		return nil
@@ -118,7 +118,10 @@ func TestReplacementRevisionDriftRejectsRetainedProgress(t *testing.T) {
 	}
 	first := content.Range{End: 1024}
 	var delivered uint64
-	sink := transfer.RangeSinkFunc(func(_ context.Context, _ uint64, data []byte) error { delivered += uint64(len(data)); return nil })
+	sink := transfer.RangeSinkFunc(func(_ context.Context, _ uint64, data content.Plaintext) error {
+		delivered += uint64(data.Len())
+		return nil
+	})
 	if err = s.ReadRange(context.Background(), opened.Handle, opened.Descriptor, first, sink); err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +186,7 @@ func TestRefreshRevisionDriftSurvivesImmediatePathRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := content.Range{End: 1024}
-	sink := transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })
+	sink := transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil })
 	if err = s.ReadRange(t.Context(), opened.Handle, opened.Descriptor, first, sink); err != nil {
 		t.Fatal(err)
 	}
@@ -526,17 +529,17 @@ func TestOpenDirectoryPagesLiveBypassesAndPreservesPrefetch(t *testing.T) {
 
 func TestRemainingIntervalsDoNotRetainPayloadOrConsumeFailedWrites(t *testing.T) {
 	failure := errors.New("output paused")
-	sink := &remainingSink{target: transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return failure }), missing: []content.Range{{Offset: 3, End: 20}}}
-	if err := sink.WriteRange(context.Background(), 5, []byte("abc")); !errors.Is(err, failure) {
+	sink := &remainingSink{target: transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return failure }), missing: []content.Range{{Offset: 3, End: 20}}}
+	if err := sink.WriteRange(context.Background(), 5, content.BorrowPlaintext([]byte("abc"))); !errors.Is(err, failure) {
 		t.Fatal(err)
 	}
 	if got := sink.ranges(); len(got) != 1 || got[0].Offset != 3 || got[0].End != 20 {
 		t.Fatal(got)
 	}
-	sink.target = transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })
-	_ = sink.WriteRange(context.Background(), 6, []byte("abc"))
-	_ = sink.WriteRange(context.Background(), 3, []byte("abc"))
-	_ = sink.WriteRange(context.Background(), 12, []byte("abcdefgh"))
+	sink.target = transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil })
+	_ = sink.WriteRange(context.Background(), 6, content.BorrowPlaintext([]byte("abc")))
+	_ = sink.WriteRange(context.Background(), 3, content.BorrowPlaintext([]byte("abc")))
+	_ = sink.WriteRange(context.Background(), 12, content.BorrowPlaintext([]byte("abcdefgh")))
 	got := sink.ranges()
 	if len(got) != 1 || got[0] != (content.Range{Offset: 9, End: 12}) {
 		t.Fatal(got)

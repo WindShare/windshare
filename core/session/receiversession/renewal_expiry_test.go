@@ -73,8 +73,8 @@ func TestLostRenewalReauthorizesAtConfirmedExpiryWithoutLosingProgress(t *testin
 				// revision handle must continue from that offset after reauthorization.
 				output := make([]byte, len(fixture.fileData))
 				split := uint64(len(output) / 2)
-				sink := transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data []byte) error {
-					copy(output[offset:], data)
+				sink := transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data content.Plaintext) error {
+					data.CopyTo(output[offset:])
 					return nil
 				})
 				dependencies := receiverTransferDependencies{runtime: receiver}

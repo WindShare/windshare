@@ -45,22 +45,31 @@ func (d Decoder) DecodeRevision(file catalog.FileID, chunkSize uint32, payload [
 }
 
 func (d Decoder) DecodeBlock(descriptor content.FileRevisionDescriptor, index uint64, payload []byte) (BlockRecord, error) {
-	return d.decodeBlock(descriptor, index, payload, false)
+	if err := d.validateBlockObject(descriptor, payload); err != nil {
+		return BlockRecord{}, err
+	}
+	return decodeBlock(payload, descriptor, index)
 }
 
 // DecodeBlockOwned decodes a block record while taking ownership of payload so
 // canonical records avoid copying the block plaintext. Callers must not retain
 // or mutate payload after calling DecodeBlockOwned.
 func (d Decoder) DecodeBlockOwned(descriptor content.FileRevisionDescriptor, index uint64, payload []byte) (BlockRecord, error) {
-	return d.decodeBlock(descriptor, index, payload, true)
+	if err := d.validateBlockObject(descriptor, payload); err != nil {
+		return BlockRecord{}, err
+	}
+	if data, ok := matchCanonicalBlockPayload(payload, descriptor, index); ok {
+		return newOwnedBlockRecord(descriptor, index, data)
+	}
+	return decodeBlockGeneral(payload, descriptor, index)
 }
 
-func (d Decoder) decodeBlock(descriptor content.FileRevisionDescriptor, index uint64, payload []byte, owned bool) (BlockRecord, error) {
+func (d Decoder) validateBlockObject(descriptor content.FileRevisionDescriptor, payload []byte) error {
 	if descriptor.ShareInstance() != d.ShareInstance {
-		return BlockRecord{}, ErrObjectIdentity
+		return ErrObjectIdentity
 	}
 	if len(payload) > MaxBlockRecordObjectBytes {
-		return BlockRecord{}, ErrObjectTooLarge
+		return ErrObjectTooLarge
 	}
-	return decodeBlockWithOwnership(payload, descriptor, index, owned)
+	return nil
 }

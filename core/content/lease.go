@@ -331,17 +331,20 @@ func releaseAllSessionHandlesLocked(revision *revisionState) {
 }
 
 func (s *RevisionStore) ReadBlock(ctx context.Context, leaseID LeaseID, ref BlockRef) ([]byte, error) {
-	return s.readBlock(ctx, leaseID, ref, nil, false)
+	return s.readBlock(ctx, leaseID, ref, nil)
 }
 
 // ReadBlockInto reads the exact plaintext of ref into dst, which must have
 // length equal to the block's plaintext length.
 func (s *RevisionStore) ReadBlockInto(ctx context.Context, leaseID LeaseID, ref BlockRef, dst []byte) error {
-	_, err := s.readBlock(ctx, leaseID, ref, dst, true)
+	if dst == nil {
+		return ErrInvalidBlockRef
+	}
+	_, err := s.readBlock(ctx, leaseID, ref, dst)
 	return err
 }
 
-func (s *RevisionStore) readBlock(ctx context.Context, leaseID LeaseID, ref BlockRef, dst []byte, useDst bool) ([]byte, error) {
+func (s *RevisionStore) readBlock(ctx context.Context, leaseID LeaseID, ref BlockRef, dst []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -373,7 +376,7 @@ func (s *RevisionStore) readBlock(ctx context.Context, leaseID LeaseID, ref Bloc
 	}
 	offset, _ := descriptor.Geometry().BlockOffset(ref.LocalBlockIndex())
 	plainLength, _ := descriptor.Geometry().BlockPlainLength(ref.LocalBlockIndex())
-	if useDst && uint64(len(dst)) != uint64(plainLength) {
+	if dst != nil && uint64(len(dst)) != uint64(plainLength) {
 		s.pool.mu.Unlock()
 		return nil, fmt.Errorf("%w: destination has %d bytes, expected %d", ErrInvalidBlockRef, len(dst), plainLength)
 	}
@@ -384,11 +387,10 @@ func (s *RevisionStore) readBlock(ctx context.Context, leaseID LeaseID, ref Bloc
 	s.pool.mu.Unlock()
 	defer s.readWG.Done()
 
-	destination := dst
-	if !useDst {
-		destination = make([]byte, plainLength)
+	if dst == nil {
+		dst = make([]byte, plainLength)
 	}
-	comparison, readErr := readStableBlock(ctx, revision.source, destination, offset)
+	comparison, readErr := readStableBlock(ctx, revision.source, dst, offset)
 	drifted, cleanups, retire, invalidate := s.finishRead(revision, comparison)
 	for _, cleanup := range cleanups {
 		_ = cleanup.run()
@@ -408,7 +410,7 @@ func (s *RevisionStore) readBlock(ctx context.Context, leaseID LeaseID, ref Bloc
 	if readErr != nil {
 		return nil, readErr
 	}
-	return destination, nil
+	return dst, nil
 }
 
 func readStableBlock(ctx context.Context, source StableFile, destination []byte, offset uint64) (comparison RevisionComparison, readErr error) {

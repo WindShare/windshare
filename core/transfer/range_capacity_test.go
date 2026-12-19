@@ -65,16 +65,16 @@ func TestReplacementLeaseCapacityUsesExistingJobBudgetAndRebuildsOnlyUncommitted
 		calls++
 		if calls == 1 {
 			session.set(transferID[protocolsession.ProtocolSessionID](91))
-			if err := sink.WriteRange(ctx, 0, []byte("abc")); err != nil {
+			if err := sink.WriteRange(ctx, 0, content.BorrowPlaintext([]byte("abc"))); err != nil {
 				t.Fatal(err)
 			}
 			return capacityJobSignal(t, 2*time.Second)
 		}
-		return sink.WriteRange(ctx, 0, []byte("abcdef"))
+		return sink.WriteRange(ctx, 0, content.BorrowPlaintext([]byte("abcdef")))
 	})
 	var written []byte
 	run := &jobRun{job: job}
-	buffered, err := run.readRequestedRange(context.Background(), plannedFile{file: file}, opened, content.Range{End: 6}, RangeSinkFunc(func(_ context.Context, _ uint64, value []byte) error { written = append(written, value...); return nil }))
+	buffered, err := run.readRequestedRange(context.Background(), plannedFile{file: file}, opened, content.Range{End: 6}, func(_ context.Context, _ uint64, value []byte) error { written = append(written, value...); return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,15 +122,15 @@ func TestReadRequestedRangeHandlesSequentialAndSupersededSessionReplacement(t *t
 			case 3:
 				return capacitySignalForSession(t, second, time.Second)
 			default:
-				return sink.WriteRange(ctx, 0, []byte("abcdef"))
+				return sink.WriteRange(ctx, 0, content.BorrowPlaintext([]byte("abcdef")))
 			}
 		})
 		var written []byte
 		run := &jobRun{job: job}
-		buffered, err := run.readRequestedRange(context.Background(), plannedFile{file: file}, opened, content.Range{End: 6}, RangeSinkFunc(func(_ context.Context, _ uint64, value []byte) error {
+		buffered, err := run.readRequestedRange(context.Background(), plannedFile{file: file}, opened, content.Range{End: 6}, func(_ context.Context, _ uint64, value []byte) error {
 			written = append(written, value...)
 			return nil
-		}))
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -156,9 +156,9 @@ func TestReadRequestedRangeHandlesSequentialAndSupersededSessionReplacement(t *t
 			return capacitySignalForSession(t, foreign, 2*time.Second)
 		})
 		run := &jobRun{job: job}
-		_, err := run.readRequestedRange(context.Background(), plannedFile{file: file}, opened, content.Range{End: 6}, RangeSinkFunc(func(context.Context, uint64, []byte) error {
+		_, err := run.readRequestedRange(context.Background(), plannedFile{file: file}, opened, content.Range{End: 6}, func(context.Context, uint64, []byte) error {
 			return nil
-		}))
+		})
 		if !isSessionCode(fault.FaultOf(err), fault.SessionDependencyContract) || !errors.Is(err, ErrRevisionIdentity) || calls != 1 || len(timers.waits) != 0 {
 			t.Fatalf("err=%v calls=%d waits=%v", err, calls, timers.waits)
 		}

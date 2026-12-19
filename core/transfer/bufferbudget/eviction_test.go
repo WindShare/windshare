@@ -38,7 +38,7 @@ func TestEvictionRecordsIdentifyInstancesAndExcludeOwnerDrops(t *testing.T) {
 	}
 }
 
-func TestCopyReportsEvictionsWithoutEvictingItsSource(t *testing.T) {
+func TestAcquireReportsEvictionsWithoutEvictingItsSource(t *testing.T) {
 	budget, _ := New(4)
 	account := NewAccount[string](budget, 4)
 	held, ok := account.Reserve(4)
@@ -50,20 +50,20 @@ func TestCopyReportsEvictionsWithoutEvictingItsSource(t *testing.T) {
 	if len(account.TakeEvicted()) != 0 {
 		t.Fatal("storing live cache reported an eviction")
 	}
-	copied, copyHeld, live := source.Copy()
-	if !live || !bytes.Equal(copied, []byte{1, 2}) || !source.Live() {
-		t.Fatal("copy lost its pinned source")
+	view, delivery, live := source.Acquire()
+	if !live || !bytes.Equal(view.Clone(), []byte{1, 2}) || !source.Live() {
+		t.Fatal("delivery lost its pinned source")
 	}
 	if evicted := account.TakeEvicted(); !slices.Equal(evicted, []*Cached[string]{other}) {
-		t.Fatal("copy did not report exactly the reclaimed peer entry")
+		t.Fatal("delivery did not report exactly the reclaimed peer entry")
 	}
 	source.Drop()
-	if !bytes.Equal(copied, []byte{1, 2}) || account.Used() != 2 {
+	if !bytes.Equal(view.Clone(), []byte{1, 2}) || account.Used() != 2 {
 		t.Fatal("dropping the cache changed its independent delivery")
 	}
-	copyHeld.Release()
+	delivery.Release()
 	if len(account.TakeEvicted()) != 0 || budget.Used() != 0 {
-		t.Fatal("copy settlement left eviction records or reservations")
+		t.Fatal("delivery settlement left eviction records or reservations")
 	}
 }
 

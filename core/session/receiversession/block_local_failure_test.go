@@ -24,7 +24,7 @@ type blockFailureOpener struct {
 	err error
 }
 
-func (opener blockFailureOpener) DecodeBlock(
+func (opener blockFailureOpener) DecodeBlockOwned(
 	content.FileRevisionDescriptor,
 	uint64,
 	[]byte,
@@ -37,17 +37,18 @@ type contextCapturingContentStore struct {
 	started chan context.Context
 }
 
-func (store *contextCapturingContentStore) ReadBlock(
+func (store *contextCapturingContentStore) ReadBlockInto(
 	ctx context.Context,
 	lease content.LeaseID,
 	reference content.BlockRef,
-) ([]byte, error) {
+	dst []byte,
+) error {
 	select {
 	case store.started <- ctx:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ctx.Err()
 	}
-	return store.verticalContentStore.ReadBlock(ctx, lease, reference)
+	return store.verticalContentStore.ReadBlockInto(ctx, lease, reference, dst)
 }
 
 type auditedVerticalPair struct {

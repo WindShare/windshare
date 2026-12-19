@@ -49,7 +49,7 @@ func (s *expiringFileSource) ReadLeaseRange(ctx context.Context, id content.Leas
 	if descriptor != s.after {
 		return transfer.ErrBlockIdentity
 	}
-	return sink.WriteRange(ctx, part.Offset, syntheticCapacityPayload[part.Offset:part.End])
+	return sink.WriteRange(ctx, part.Offset, content.BorrowPlaintext(syntheticCapacityPayload[part.Offset:part.End]))
 }
 
 func (s *expiringFileSource) ReleaseLease(ctx context.Context, id content.LeaseID) error {

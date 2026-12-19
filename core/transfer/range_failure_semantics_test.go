@@ -41,7 +41,7 @@ func TestBlockBrokerReadRangeRejectsForeignSelectionBeforeFetching(t *testing.T)
 		lease,
 		foreign,
 		content.Range{Offset: 0, End: 1},
-		RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }),
+		RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }),
 	)
 	if !errors.Is(err, ErrInvalidDemand) || fetched {
 		t.Fatalf("foreign selection read = %v, fetched = %v", err, fetched)
@@ -68,7 +68,7 @@ func TestBlockBrokerReadRangePreservesAsynchronousBlockFailure(t *testing.T) {
 		lease,
 		descriptor,
 		content.Range{Offset: 0, End: 1},
-		RangeSinkFunc(func(context.Context, uint64, []byte) error {
+		RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error {
 			sinkCalled = true
 			return nil
 		}),
@@ -99,7 +99,7 @@ func TestBlockBrokerReadRangeRejectsAlreadyCancelledWork(t *testing.T) {
 		lease,
 		descriptor,
 		content.Range{Offset: 0, End: 1},
-		RangeSinkFunc(func(context.Context, uint64, []byte) error {
+		RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error {
 			sinkCalled = true
 			return nil
 		}),
@@ -124,14 +124,14 @@ func TestBlockBrokerReadRangeBrokerStopDuringSinkWriteReturnsErrBrokerClosed(t *
 	defer lanes.Close()
 
 	requested := content.Range{Offset: 0, End: descriptor.ExactSize()}
-	atomicSink, err := newAtomicRequestedRangeSink(requested, RangeSinkFunc(func(context.Context, uint64, []byte) error {
+	atomicSink, err := newAtomicRequestedRangeSink(requested, func(context.Context, uint64, []byte) error {
 		return nil
-	}))
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	writes := 0
-	intercept := RangeSinkFunc(func(ctx context.Context, offset uint64, data []byte) error {
+	intercept := RangeSinkFunc(func(ctx context.Context, offset uint64, data content.Plaintext) error {
 		writes++
 		if writes == 2 {
 			broker.Stop()

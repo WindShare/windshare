@@ -93,7 +93,7 @@ func (reader *scriptedReopenBlocks) ReadRange(
 	if nextIndex, reopen := reader.reopenOnOffset(descriptor.FileRevision(), requested.Offset); reopen {
 		return content.NewRevisionReopenedError(descriptor, reader.revisions[nextIndex])
 	}
-	return sink.WriteRange(ctx, requested.Offset, make([]byte, requested.Length()))
+	return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.Length())))
 }
 
 func metadataRevisionDescriptors(

@@ -30,21 +30,24 @@ const (
 	maximumAtomicRequestedRangeSize = uint64(defaultFileReadWindowBlocks * catalog.MaxChunkSize)
 )
 
-// RangeSink receives verified plaintext slices in offset order. Implementations
-// must not mutate data or retain it after WriteRange returns.
+// RangeSink receives verified plaintext in offset order. Its reservation lasts
+// only for the call. Sinks that need longer-lived storage must copy the view.
 type RangeSink interface {
-	WriteRange(context.Context, uint64, []byte) error
+	WriteRange(context.Context, uint64, content.Plaintext) error
 }
 
-type RangeSinkFunc func(context.Context, uint64, []byte) error
+type RangeSinkFunc func(context.Context, uint64, content.Plaintext) error
 
-func (function RangeSinkFunc) WriteRange(ctx context.Context, offset uint64, data []byte) error {
+func (function RangeSinkFunc) WriteRange(ctx context.Context, offset uint64, data content.Plaintext) error {
 	return function(ctx, offset, data)
 }
 
+// Only complete, independently buffered ranges cross the output boundary.
+type rangeWriter func(context.Context, uint64, []byte) error
+
 type atomicRequestedRangeSink struct {
 	mu              sync.Mutex
-	target          RangeSink
+	target          rangeWriter
 	requested       content.Range
 	data            []byte
 	covered         []content.Range
@@ -55,7 +58,7 @@ type atomicRequestedRangeSink struct {
 
 func newAtomicRequestedRangeSink(
 	requested content.Range,
-	target RangeSink,
+	target rangeWriter,
 ) (*atomicRequestedRangeSink, error) {
 	if target == nil || requested.Offset >= requested.End {
 		return nil, rangeReaderContractError(errors.New("requested range is empty or has no output sink"))
@@ -74,7 +77,7 @@ func newAtomicRequestedRangeSink(
 func (sink *atomicRequestedRangeSink) WriteRange(
 	ctx context.Context,
 	offset uint64,
-	data []byte,
+	data content.Plaintext,
 ) error {
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
@@ -92,17 +95,17 @@ func (sink *atomicRequestedRangeSink) WriteRange(
 		// termination against the authoritative job context.
 		return err
 	}
-	if len(data) == 0 || offset < sink.requested.Offset || offset >= sink.requested.End ||
-		uint64(len(data)) > sink.requested.End-offset {
+	if data.Len() == 0 || offset < sink.requested.Offset || offset >= sink.requested.End ||
+		uint64(data.Len()) > sink.requested.End-offset {
 		return sink.failContractLocked(errors.New("range write escapes the requested interval"))
 	}
 	start := offset - sink.requested.Offset
-	end := start + uint64(len(data))
+	end := start + uint64(data.Len())
 	if !sink.admitCoverageLocked(content.Range{Offset: start, End: end}) {
 		return sink.failContractLocked(errors.New("range write overlaps bytes already supplied"))
 	}
-	copy(sink.data[int(start):int(end)], data)
-	sink.count += uint64(len(data))
+	data.CopyTo(sink.data[int(start):int(end)])
+	sink.count += uint64(data.Len())
 	return nil
 }
 
@@ -165,7 +168,7 @@ func (sink *atomicRequestedRangeSink) Flush(ctx context.Context) error {
 	sink.sealed = true
 	target, offset, data := sink.target, sink.requested.Offset, sink.data
 	sink.mu.Unlock()
-	return normalizeOutputBoundary(ctx, target.WriteRange(ctx, offset, data))
+	return normalizeOutputBoundary(ctx, target(ctx, offset, data))
 }
 
 func (sink *atomicRequestedRangeSink) ContractFailure() error {
@@ -243,7 +246,7 @@ func (b *BlockBroker) ReadRange(
 	launch := func(index uint64) {
 		go func() {
 			consumer := b.rangeConsumer(index, &admission)
-			block, err := b.getBlock(readContext, leaseID, descriptor, index, consumer, false)
+			block, err := b.getBlock(readContext, leaseID, descriptor, index, consumer)
 			results <- rangeBlockResult{index: index, block: block, err: err}
 		}()
 	}
@@ -353,12 +356,12 @@ func (b *BlockBroker) writeRangeBlock(ctx context.Context, descriptor content.Fi
 	requested content.Range, sink RangeSink, offset uint64, block deliveredBlock) error {
 	data := block.data
 	start := max(requested.Offset, offset) - offset
-	end := min(requested.End, offset+uint64(len(data))) - offset
-	if start >= end || end > uint64(len(data)) {
+	end := min(requested.End, offset+uint64(data.Len())) - offset
+	if start >= end || end > uint64(data.Len()) {
 		return ErrBlockIdentity
 	}
 	b.observeDownloadSlice(descriptor, offset+start, offset+end, block.route)
-	return sink.WriteRange(ctx, offset+start, data[start:end:end])
+	return sink.WriteRange(ctx, offset+start, data.Slice(int(start), int(end)))
 }
 
 func (r *jobRun) transferMissingRanges(
@@ -441,7 +444,7 @@ func (r *jobRun) transferRequestedRange(
 	progress *fileTransferProgress,
 	requested content.Range,
 ) (bool, error) {
-	buffered, err := r.readRequestedRange(ctx, plan, opened, requested, transaction)
+	buffered, err := r.readRequestedRange(ctx, plan, opened, requested, transaction.WriteRange)
 	if contractErr := buffered.ContractFailure(); contractErr != nil {
 		err = contractErr
 	}
@@ -559,7 +562,7 @@ func rangesContain(available, required content.RangeSet) bool {
 // A fresh lease can encounter the same authenticated capacity constraint as the
 // first open. Reuse the job's single capacity coordinator and trace namespace;
 // only this bounded uncommitted range buffer is rebuilt when it must wait.
-func (r *jobRun) readRequestedRange(ctx context.Context, plan plannedFile, opened OpenedRevision, requested content.Range, target RangeSink) (*atomicRequestedRangeSink, error) {
+func (r *jobRun) readRequestedRange(ctx context.Context, plan plannedFile, opened OpenedRevision, requested content.Range, target rangeWriter) (*atomicRequestedRangeSink, error) {
 	attempt := revisionOpenAttempt{run: r, plan: plan}
 	for {
 		buffered, err := newAtomicRequestedRangeSink(requested, target)

@@ -144,15 +144,9 @@ func encodeBlock(record BlockRecord) ([]byte, error) {
 }
 
 func prepareBlockBuffer(descriptor content.FileRevisionDescriptor, index uint64) ([]byte, []byte, error) {
-	if descriptor.ShareInstance().IsZero() || descriptor.FileID().IsZero() || descriptor.FileRevision().IsZero() {
-		return nil, nil, ErrInvalidRecord
-	}
-	plainLength, err := descriptor.Geometry().BlockPlainLength(index)
+	plainLength, err := blockPlainLength(descriptor, index)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidRecord, err)
-	}
-	if plainLength == 0 {
-		return nil, nil, ErrInvalidRecord
+		return nil, nil, err
 	}
 	var prefixBuf [maxBlockPrefixBytes]byte
 	prefix := appendBlockPrefix(prefixBuf[:0], descriptor, index, plainLength)
@@ -162,24 +156,13 @@ func prepareBlockBuffer(descriptor content.FileRevisionDescriptor, index uint64)
 }
 
 func decodeBlock(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
-	return decodeBlockWithOwnership(plaintext, expected, index, false)
-}
-
-func decodeBlockWithOwnership(plaintext []byte, expected content.FileRevisionDescriptor, index uint64, owned bool) (BlockRecord, error) {
 	if data, ok := matchCanonicalBlockPayload(plaintext, expected, index); ok {
-		if owned {
-			return newOwnedBlockRecord(expected, index, data)
-		}
 		return NewBlockRecord(expected, index, data)
 	}
-	return decodeBlockGeneralWithOwnership(plaintext, expected, index, owned)
+	return decodeBlockGeneral(plaintext, expected, index)
 }
 
 func decodeBlockGeneral(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
-	return decodeBlockGeneralWithOwnership(plaintext, expected, index, false)
-}
-
-func decodeBlockGeneralWithOwnership(plaintext []byte, expected content.FileRevisionDescriptor, index uint64, owned bool) (BlockRecord, error) {
 	fields, err := decodeMap(plaintext, 6)
 	if err != nil {
 		return BlockRecord{}, err
@@ -211,10 +194,8 @@ func decodeBlockGeneralWithOwnership(plaintext []byte, expected content.FileRevi
 	if err != nil {
 		return BlockRecord{}, ErrInvalidRecord
 	}
-	if owned {
-		return newOwnedBlockRecord(expected, index, data)
-	}
-	return NewBlockRecord(expected, index, data)
+	// The general CBOR decoder already allocated independent bytes.
+	return newOwnedBlockRecord(expected, index, data)
 }
 
 // matchCanonicalBlockPayload borrows the payload only when the entire record

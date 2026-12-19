@@ -280,17 +280,17 @@ func TestAtomicRequestedRangeSinkCancellationAndTerminalStateFailClosed(t *testi
 	}
 
 	targetWrites := 0
-	target := RangeSinkFunc(func(context.Context, uint64, []byte) error {
+	target := func(context.Context, uint64, []byte) error {
 		targetWrites++
 		return nil
-	})
+	}
 	recoverable, err := newAtomicRequestedRangeSink(content.Range{Offset: 10, End: 12}, target)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := recoverable.WriteRange(ctx, 10, []byte{1, 2}); !errors.Is(err, context.Canceled) {
+	if err := recoverable.WriteRange(ctx, 10, content.BorrowPlaintext([]byte{1, 2})); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled atomic write error = %v", err)
 	}
 	// A canceled call context rejects the write without poisoning the sink so a
@@ -298,7 +298,7 @@ func TestAtomicRequestedRangeSinkCancellationAndTerminalStateFailClosed(t *testi
 	if err := recoverable.ContractFailure(); err != nil || targetWrites != 0 {
 		t.Fatalf("cancelled sink contract failure = %v, target writes = %d", err, targetWrites)
 	}
-	if err := recoverable.WriteRange(context.Background(), 10, []byte{1, 2}); err != nil {
+	if err := recoverable.WriteRange(context.Background(), 10, content.BorrowPlaintext([]byte{1, 2})); err != nil {
 		t.Fatalf("retry after cancelled write failed = %v", err)
 	}
 	flushErr := recoverable.Flush(ctx)
@@ -313,7 +313,7 @@ func TestAtomicRequestedRangeSinkCancellationAndTerminalStateFailClosed(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sealed.WriteRange(context.Background(), 20, []byte{1, 2}); err != nil {
+	if err := sealed.WriteRange(context.Background(), 20, content.BorrowPlaintext([]byte{1, 2})); err != nil {
 		t.Fatal(err)
 	}
 	if err := sealed.Flush(context.Background()); err != nil || targetWrites != 2 {
@@ -323,19 +323,19 @@ func TestAtomicRequestedRangeSinkCancellationAndTerminalStateFailClosed(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := postFlush.WriteRange(context.Background(), 30, []byte{1, 2}); err != nil {
+	if err := postFlush.WriteRange(context.Background(), 30, content.BorrowPlaintext([]byte{1, 2})); err != nil {
 		t.Fatal(err)
 	}
 	if err := postFlush.Flush(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if err := postFlush.WriteRange(ctx, 30, []byte{1, 2}); normalizedFault(err) != fault.DependencyContractFault() || !isJobTerminalError(err) {
+	if err := postFlush.WriteRange(ctx, 30, content.BorrowPlaintext([]byte{1, 2})); normalizedFault(err) != fault.DependencyContractFault() || !isJobTerminalError(err) {
 		t.Fatalf("post-flush cancelled atomic write error = %v", err)
 	}
 	if err := sealed.Flush(context.Background()); normalizedFault(err) != fault.DependencyContractFault() || !isJobTerminalError(err) {
 		t.Fatalf("duplicate atomic flush error = %v", err)
 	}
-	if err := sealed.WriteRange(context.Background(), 20, []byte{1, 2}); normalizedFault(err) != fault.DependencyContractFault() {
+	if err := sealed.WriteRange(context.Background(), 20, content.BorrowPlaintext([]byte{1, 2})); normalizedFault(err) != fault.DependencyContractFault() {
 		t.Fatalf("post-flush atomic write error = %v", err)
 	}
 }

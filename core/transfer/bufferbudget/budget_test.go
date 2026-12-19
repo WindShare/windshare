@@ -3,9 +3,11 @@ package bufferbudget
 import (
 	"bytes"
 	"testing"
+
+	"github.com/windshare/windshare/core/content"
 )
 
-func TestProcessPressureReclaimsCacheWithoutRevokingIndependentCopies(t *testing.T) {
+func TestProcessPressureReclaimsCacheWithoutRevokingActiveViews(t *testing.T) {
 	budget, err := New(8)
 	if err != nil {
 		t.Fatal(err)
@@ -16,9 +18,9 @@ func TestProcessPressureReclaimsCacheWithoutRevokingIndependentCopies(t *testing
 		t.Fatal("initial reservation failed")
 	}
 	cached := storeTestBuffer(t, first, "first", []byte{1, 2}, firstHeld)
-	copyData, copyHeld, live := cached.Copy()
-	if !live || !bytes.Equal(copyData, []byte{1, 2}) || first.Used() != 4 {
-		t.Fatal("copy was not independently charged")
+	view, delivery, live := cached.Acquire()
+	if !live || !bytes.Equal(view.Clone(), []byte{1, 2}) || first.Used() != 4 {
+		t.Fatal("delivery was not independently charged")
 	}
 	changed := budget.Changes()
 	secondHeld, ok := second.Reserve(6)
@@ -34,8 +36,8 @@ func TestProcessPressureReclaimsCacheWithoutRevokingIndependentCopies(t *testing
 	if len(second.TakeEvicted()) != 0 {
 		t.Fatal("process eviction was reported to the requesting account")
 	}
-	if !bytes.Equal(copyData, []byte{1, 2}) {
-		t.Fatal("eviction mutated the output copy")
+	if !bytes.Equal(view.Clone(), []byte{1, 2}) {
+		t.Fatal("eviction mutated the output view")
 	}
 	select {
 	case <-changed:
@@ -49,7 +51,7 @@ func TestProcessPressureReclaimsCacheWithoutRevokingIndependentCopies(t *testing
 	if _, ok := second.Reserve(1); ok {
 		t.Fatal("pending buffers were reclaimed")
 	}
-	copyHeld.Release()
+	delivery.Release()
 	secondHeld.Release()
 	if budget.Used() != 0 {
 		t.Fatal("released buffers remained charged")
@@ -64,11 +66,11 @@ func TestAccountCeilingAndPinnedCacheSource(t *testing.T) {
 		t.Fatal("initial reservation failed")
 	}
 	cached := storeTestBuffer(t, account, "source", []byte{1, 2, 3}, held)
-	if data, _, live := cached.Copy(); data != nil || !live {
-		t.Fatal("copy bypassed the session ceiling or evicted its own source")
+	if data, _, live := cached.Acquire(); data.Len() != 0 || !live {
+		t.Fatal("delivery bypassed the session ceiling or evicted its own source")
 	}
 	if account.Used() != 3 || !cached.Live() {
-		t.Fatal("failed copy changed ownership")
+		t.Fatal("failed delivery changed ownership")
 	}
 	replacement, ok := account.Reserve(4)
 	if !ok || cached.Live() {
@@ -85,7 +87,7 @@ func TestAccountCeilingAndPinnedCacheSource(t *testing.T) {
 
 func storeTestBuffer[K comparable](t testing.TB, account *Account[K], key K, data []byte, reservation Reservation) *Cached[K] {
 	t.Helper()
-	cached, err := account.Store(key, data, reservation)
+	cached, err := account.Store(key, content.BorrowPlaintext(data), reservation)
 	if err != nil {
 		t.Fatal(err)
 	}

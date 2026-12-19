@@ -52,13 +52,21 @@ type BlockRecord struct {
 	data       []byte
 }
 
-func validateBlockRecord(descriptor content.FileRevisionDescriptor, index uint64, dataLen int) error {
+func blockPlainLength(descriptor content.FileRevisionDescriptor, index uint64) (uint32, error) {
 	if descriptor.ShareInstance().IsZero() || descriptor.FileID().IsZero() || descriptor.FileRevision().IsZero() {
-		return ErrInvalidRecord
+		return 0, ErrInvalidRecord
 	}
-	expected, err := descriptor.Geometry().BlockPlainLength(index)
+	length, err := descriptor.Geometry().BlockPlainLength(index)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidRecord, err)
+		return 0, fmt.Errorf("%w: %w", ErrInvalidRecord, err)
+	}
+	return length, nil
+}
+
+func validateBlockRecord(descriptor content.FileRevisionDescriptor, index uint64, dataLen int) error {
+	expected, err := blockPlainLength(descriptor, index)
+	if err != nil {
+		return err
 	}
 	if uint64(dataLen) != uint64(expected) {
 		return fmt.Errorf("%w: block %d has %d bytes, expected %d", ErrInvalidRecord, index, dataLen, expected)
@@ -83,18 +91,5 @@ func newOwnedBlockRecord(descriptor content.FileRevisionDescriptor, index uint64
 func (r BlockRecord) Descriptor() content.FileRevisionDescriptor { return r.descriptor }
 func (r BlockRecord) LocalBlockIndex() uint64                    { return r.index }
 func (r BlockRecord) DataLength() int                            { return len(r.data) }
-func (r BlockRecord) Data() []byte                               { return append([]byte(nil), r.data...) }
-
-// TakeData transfers ownership of the block's plaintext bytes to the caller and
-// empties the receiver's reference. A consumed receiver is no longer a valid
-// block record and must not be passed to EncodeBlock. Callers must not mutate
-// the returned slice if this BlockRecord value was copied and shared with
-// another owner.
-func (r *BlockRecord) TakeData() []byte {
-	if r == nil {
-		return nil
-	}
-	data := r.data
-	r.data = nil
-	return data
-}
+func (r BlockRecord) Plaintext() content.Plaintext               { return content.BorrowPlaintext(r.data) }
+func (r BlockRecord) Data() []byte                               { return r.Plaintext().Clone() }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/transfer/bufferbudget"
 )
@@ -52,7 +53,7 @@ func BenchmarkBlockBrokerCacheInsertion(b *testing.B) {
 				b.StartTimer()
 				for i, key := range keys {
 					broker.mu.Lock()
-					broker.storeReservedLocked(key, data[i], route, parts[i])
+					broker.storeReservedLocked(key, content.BorrowPlaintext(data[i]), route, parts[i])
 					broker.mu.Unlock()
 				}
 				b.StopTimer()

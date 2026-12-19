@@ -192,7 +192,7 @@ func flowBytes(value byte) []byte {
 	return result
 }
 
-func TestPrepareBlockBufferDecodeBlockOwnedAndTakeData(t *testing.T) {
+func TestPrepareBlockBufferAndDecodeBlockOwned(t *testing.T) {
 	fixture := newRecordFixture(t, uint64(catalog.MinChunkSize)+19)
 	encoder := Encoder{}
 	decoder := Decoder{ShareInstance: fixture.share}
@@ -236,30 +236,24 @@ func TestPrepareBlockBufferDecodeBlockOwnedAndTakeData(t *testing.T) {
 			t.Fatalf("DecodeBlock(%d) aliased caller input", index)
 		}
 
-		// DecodeBlockOwned must decode without copying and TakeData transfers the slice cleanly.
-		decodedOwned, err := decoder.DecodeBlockOwned(fixture.descriptor, index, gotEncoded)
+		// Use the original address to detect a full-block copy even when the
+		// returned plaintext is byte-for-byte correct.
+		payloadStart := &payloadSlot[0]
+		decoded, err := decoder.DecodeBlockOwned(fixture.descriptor, index, gotEncoded)
 		if err != nil {
 			t.Fatalf("DecodeBlockOwned(%d): %v", index, err)
 		}
-		if decodedOwned.DataLength() != len(plain) {
-			t.Fatalf("DecodeBlockOwned(%d) len = %d, want %d", index, decodedOwned.DataLength(), len(plain))
+		if len(decoded.data) != len(plain) || &decoded.data[0] != payloadStart {
+			t.Fatalf("DecodeBlockOwned(%d) did not reuse the assembly buffer", index)
 		}
-		taken := decodedOwned.TakeData()
-		if !bytes.Equal(taken, plain) {
-			t.Fatalf("TakeData(%d) payload mismatch", index)
-		}
-		if decodedOwned.DataLength() != 0 || decodedOwned.Data() != nil {
-			t.Fatalf("TakeData(%d) did not clear receiver", index)
-		}
-		if _, err := encoder.EncodeBlock(decodedOwned); !errors.Is(err, ErrInvalidRecord) {
-			t.Fatalf("EncodeBlock after TakeData(%d) error = %v, want %v", index, err, ErrInvalidRecord)
+		alias := decoded
+		writable := decoded.Data()
+		writable[0] ^= 0xff
+		if !bytes.Equal(alias.Data(), plain) {
+			t.Fatal("a writable copy changed a shared record")
 		}
 	}
 
-	var nilRecord *BlockRecord
-	if nilRecord.TakeData() != nil {
-		t.Fatal("nil TakeData returned non-nil slice")
-	}
 	if _, err := encoder.EncodeBlock(BlockRecord{}); !errors.Is(err, ErrInvalidRecord) {
 		t.Fatalf("zero-value EncodeBlock error = %v, want %v", err, ErrInvalidRecord)
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -40,11 +39,10 @@ func NewPlaintextBudget(limit uint64) (*PlaintextBudget, error) {
 	return bufferbudget.New(limit)
 }
 
-// deliveredBlock carries an admitted plaintext block alongside its budget
-// reservation. data is read-only when shared with an inflight blockCall;
-// exported GetBlock requests an owned clone before returning to callers.
+// Each delivery keeps its own reservation even when the cache or another
+// reader shares the same storage. Their lifetimes can end independently.
 type deliveredBlock struct {
-	data        []byte
+	data        content.Plaintext
 	route       downloadmetrics.Route
 	reservation bufferbudget.Reservation
 }
@@ -95,7 +93,7 @@ type blockCall struct {
 	deliveryReserved bufferbudget.Reservation
 	expected         uint64
 	activeAttempts   int
-	data             []byte
+	data             content.Plaintext
 	err              error
 }
 
@@ -147,22 +145,24 @@ func NewBlockBroker(config BlockBrokerConfig) (*BlockBroker, error) {
 	}, nil
 }
 
+// GetBlock returns an independent, writable block. Clone after releasing both
+// broker and budget locks so other readers can be admitted during the copy.
 func (b *BlockBroker) GetBlock(ctx context.Context, leaseID content.LeaseID, descriptor content.FileRevisionDescriptor, index uint64) ([]byte, error) {
 	if !b.beginRead() {
 		return nil, ErrBrokerClosed
 	}
 	defer b.readers.Done()
-	block, err := b.getBlock(ctx, leaseID, descriptor, index, nil, true)
+	block, err := b.getBlock(ctx, leaseID, descriptor, index, nil)
 	defer block.close()
-	return block.data, err
+	return block.data.Clone(), err
 }
+
 func (b *BlockBroker) getBlock(
 	ctx context.Context,
 	leaseID content.LeaseID,
 	descriptor content.FileRevisionDescriptor,
 	index uint64,
 	consumer *blockConsumer,
-	cloneDelivery bool,
 ) (deliveredBlock, error) {
 	if err := ctx.Err(); err != nil {
 		return deliveredBlock{}, err
@@ -185,8 +185,8 @@ func (b *BlockBroker) getBlock(
 			b.mu.Unlock()
 			return deliveredBlock{}, ErrBrokerClosed
 		}
-		block, waiting := b.copyCachedLocked(key, consumer)
-		if block.data != nil {
+		block, waiting := b.acquireCachedLocked(key, consumer)
+		if block.data.Len() != 0 {
 			b.mu.Unlock()
 			return block, nil
 		}
@@ -215,11 +215,11 @@ func (b *BlockBroker) getBlock(
 			call.consumers[consumer] = struct{}{}
 		}
 		b.mu.Unlock()
-		return b.await(ctx, key, call, consumer, cloneDelivery)
+		return b.await(ctx, key, call, consumer)
 	}
 }
 
-func (b *BlockBroker) copyCachedLocked(key blockKey, consumer *blockConsumer) (deliveredBlock, bool) {
+func (b *BlockBroker) acquireCachedLocked(key blockKey, consumer *blockConsumer) (deliveredBlock, bool) {
 	cached := b.entries[key]
 	if cached == nil {
 		return deliveredBlock{}, false
@@ -227,12 +227,12 @@ func (b *BlockBroker) copyCachedLocked(key blockKey, consumer *blockConsumer) (d
 	if !consumer.ready() {
 		return deliveredBlock{}, true
 	}
-	data, reservation, live := cached.buffer.Copy()
+	data, reservation, live := cached.buffer.Acquire()
 	if !live {
 		delete(b.entries, key)
 		return deliveredBlock{}, false
 	}
-	if data == nil {
+	if data.Len() == 0 {
 		return deliveredBlock{}, true
 	}
 	consumer.admitted()
@@ -269,17 +269,17 @@ func (b *BlockBroker) waitCapacity(ctx context.Context, changed <-chan struct{})
 	}
 }
 
-func (b *BlockBroker) await(ctx context.Context, key blockKey, call *blockCall, consumer *blockConsumer, cloneDelivery bool) (deliveredBlock, error) {
+func (b *BlockBroker) await(ctx context.Context, key blockKey, call *blockCall, consumer *blockConsumer) (deliveredBlock, error) {
 	defer b.leaveCall(key, call, consumer)
 	select {
 	case <-call.done:
-		return b.deliverCall(ctx, call, consumer, cloneDelivery)
+		return b.deliverCall(ctx, call, consumer)
 	case <-ctx.Done():
 		return deliveredBlock{}, ctx.Err()
 	}
 }
 
-func (b *BlockBroker) deliverCall(ctx context.Context, call *blockCall, consumer *blockConsumer, cloneDelivery bool) (deliveredBlock, error) {
+func (b *BlockBroker) deliverCall(ctx context.Context, call *blockCall, consumer *blockConsumer) (deliveredBlock, error) {
 	for {
 		changed := b.process.Changes()
 		b.mu.Lock()
@@ -298,7 +298,7 @@ func (b *BlockBroker) deliverCall(ctx context.Context, call *blockCall, consumer
 			}
 			continue
 		}
-		bytes := uint64(len(call.data))
+		bytes := uint64(call.data.Len())
 		reservation, reserved := call.deliveryReserved.Transfer()
 		if reserved {
 			call.deliveryReserved = bufferbudget.Reservation{}
@@ -307,11 +307,7 @@ func (b *BlockBroker) deliverCall(ctx context.Context, call *blockCall, consumer
 		}
 		if reserved {
 			consumer.admitted()
-			data := call.data
-			if cloneDelivery {
-				data = slices.Clone(data)
-			}
-			block := deliveredBlock{data: data, route: call.route, reservation: reservation}
+			block := deliveredBlock{data: call.data, route: call.route, reservation: reservation}
 			b.mu.Unlock()
 			return block, nil
 		}
@@ -381,7 +377,7 @@ func (b *BlockBroker) claimCall(call *blockCall) (func(), <-chan struct{}, error
 		if consumer == nil {
 			return nil, changed, nil
 		}
-		// Canonical content, the first independent delivery, and this attempt have
+		// Canonical content, the first delivery, and this attempt have
 		// separate lifetimes. A canceled hedge cannot lend its pending buffers.
 		bytes += 2 * call.expected
 	}
@@ -425,9 +421,9 @@ func (b *BlockBroker) runLoad(call *blockCall, demand transferlanes.Demand) {
 			}
 			return nil
 		}})
-	var data []byte
+	var data content.Plaintext
 	if err == nil {
-		data = record.TakeData()
+		data = record.Plaintext()
 	}
 	b.mu.Lock()
 	call.workerDone = true
@@ -459,14 +455,14 @@ func (b *BlockBroker) completeAbandonedCallLocked(call *blockCall, err error) {
 	call.completed = true
 	// Logical cancellation wakes consumers, but admitted workers and their
 	// buffers keep their reservations until physical settlement.
-	call.data, call.err = nil, err
+	call.data, call.err = content.Plaintext{}, err
 	call.cancel()
 	if call.workerDone {
 		b.releaseCallReservationLocked(call)
 	}
 }
 
-func (b *BlockBroker) storeReservedLocked(key blockKey, data []byte, route downloadmetrics.Route, reservation bufferbudget.Reservation) {
+func (b *BlockBroker) storeReservedLocked(key blockKey, data content.Plaintext, route downloadmetrics.Route, reservation bufferbudget.Reservation) {
 	b.pruneEvictedLocked()
 	cached, err := b.account.Store(key, data, reservation)
 	if err != nil {

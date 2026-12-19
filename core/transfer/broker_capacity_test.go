@@ -28,7 +28,7 @@ func TestRangeAdmissionKeepsOutputFrontierAheadOfLaterWork(t *testing.T) {
 		var offsets []uint64
 		go func() {
 			done <- broker.ReadRange(t.Context(), lease, descriptor, content.Range{Offset: 0, End: descriptor.ExactSize()},
-				RangeSinkFunc(func(_ context.Context, offset uint64, _ []byte) error {
+				RangeSinkFunc(func(_ context.Context, offset uint64, _ content.Plaintext) error {
 					offsets = append(offsets, offset)
 					if offset == 0 {
 						close(written)

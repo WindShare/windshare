@@ -32,11 +32,11 @@ func TestLongDownloadCrossesLeaseLifetimesWithoutReplacingSession(t *testing.T) 
 			t.Fatal(err)
 		}
 		var downloaded []byte
-		sink := transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data []byte) error {
+		sink := transfer.RangeSinkFunc(func(_ context.Context, offset uint64, data content.Plaintext) error {
 			if offset != uint64(len(downloaded)) {
 				t.Fatalf("download restarted at %d after %d bytes", offset, len(downloaded))
 			}
-			downloaded = append(downloaded, data...)
+			downloaded = append(downloaded, data.Clone()...)
 			return nil
 		})
 		// Advance the real renewal timers in virtual time. Each read takes a new block

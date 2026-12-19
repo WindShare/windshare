@@ -11,6 +11,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/content/records"
+	"github.com/windshare/windshare/core/transfer/lanes"
 )
 
 func TestBrokerCloseJoinsOutputBeforeAuditingDeliveredBytes(t *testing.T) {
@@ -25,7 +26,7 @@ func TestBrokerCloseJoinsOutputBeforeAuditingDeliveredBytes(t *testing.T) {
 		sinkCanceled := false
 		go func() {
 			readDone <- broker.ReadRange(context.Background(), lease, descriptor, content.Range{End: descriptor.ExactSize()},
-				RangeSinkFunc(func(ctx context.Context, _ uint64, _ []byte) error {
+				RangeSinkFunc(func(ctx context.Context, _ uint64, _ content.Plaintext) error {
 					close(writing)
 					<-resume
 					sinkCanceled = errors.Is(ctx.Err(), context.Canceled)
@@ -75,41 +76,39 @@ func TestBrokerCloseReportsAnUnreturnedReservation(t *testing.T) {
 	}
 }
 
-func TestBlockBrokerGetBlockOwnsSliceWhileReadRangeSharesImmutableCallData(t *testing.T) {
+func TestBlockBrokerGetBlockIsIndependentOnMissAndHit(t *testing.T) {
 	descriptor := transferDescriptor(t, 1)
 	expected := transferRecord(t, descriptor, 0)
 	want := expected.Data()
 	lane := &countingLane{records: map[uint64]records.BlockRecord{0: expected}}
 	limit := uint64(catalog.MinChunkSize) * 4
 	broker, lanes, _, lease, budget := newBrokerFixture(t, 1, lane, limit, limit)
-	defer lanes.Close()
+	t.Cleanup(func() { closeBrokerFixture(t, broker, lanes, budget) })
 
-	got, err := broker.GetBlock(t.Context(), lease, descriptor, 0)
-	if err != nil {
-		t.Fatalf("GetBlock: %v", err)
+	for range 2 {
+		got, err := broker.GetBlock(t.Context(), lease, descriptor, 0)
+		if err != nil {
+			t.Fatalf("GetBlock: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatal("GetBlock returned unexpected bytes")
+		}
+		got[0] ^= 0xff
 	}
-	if string(got) != string(want) {
-		t.Fatal("GetBlock returned unexpected bytes")
+	if len(lane.indices()) != 1 {
+		t.Fatal("second GetBlock did not use the cached block")
 	}
-	// Mutating the slice returned by GetBlock must not corrupt cached bytes.
-	got[0] ^= 0xff
 
 	var readOut []byte
 	if err := broker.ReadRange(t.Context(), lease, descriptor, content.Range{End: descriptor.ExactSize()},
-		RangeSinkFunc(func(_ context.Context, _ uint64, data []byte) error {
-			readOut = append(readOut, data...)
+		RangeSinkFunc(func(_ context.Context, _ uint64, data content.Plaintext) error {
+			readOut = data.Clone()
 			return nil
 		})); err != nil {
 		t.Fatalf("ReadRange: %v", err)
 	}
-	if string(readOut) != string(want) {
+	if !bytes.Equal(readOut, want) {
 		t.Fatal("mutating GetBlock result corrupted subsequent ReadRange")
-	}
-	if err := broker.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := budget.Close(); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -127,21 +126,19 @@ func TestBlockBrokerConcurrentInflightGetBlockAndPartialReadRangeOwnership(t *te
 		}
 		limit := uint64(catalog.MinChunkSize) * 4
 		broker, lanes, _, lease, budget := newBrokerFixture(t, 1, lane, limit, limit)
-		defer lanes.Close()
+		t.Cleanup(func() { closeBrokerFixture(t, broker, lanes, budget) })
 
 		partial := content.Range{Offset: 17, End: 129}
+		// Keep the view live until the competing caller changes its copy.
+		// Comparing a snapshot made before the change would hide aliasing.
+		mutated := make(chan struct{})
 		var partialOut []byte
-		var sinkCap int
-		var sinkLen int
 		readDone := make(chan error, 1)
 		go func() {
 			readDone <- broker.ReadRange(context.Background(), lease, descriptor, partial,
-				RangeSinkFunc(func(_ context.Context, _ uint64, data []byte) error {
-					sinkLen = len(data)
-					sinkCap = cap(data)
-					partialOut = append(partialOut, data...)
-					// Appending to the partial slice must not overwrite cached bytes past End.
-					_ = append(data, 0xaa, 0xbb)
+				RangeSinkFunc(func(_ context.Context, _ uint64, data content.Plaintext) error {
+					<-mutated
+					partialOut = data.Clone()
 					return nil
 				}))
 		}()
@@ -160,49 +157,50 @@ func TestBlockBrokerConcurrentInflightGetBlockAndPartialReadRangeOwnership(t *te
 		synctest.Wait()
 		close(release)
 
-		if err := <-readDone; err != nil {
-			t.Fatalf("cache-miss ReadRange: %v", err)
-		}
 		got := <-getDone
 		if got.err != nil {
-			t.Fatalf("concurrent GetBlock: %v", got.err)
+			t.Errorf("concurrent GetBlock: %v", got.err)
+		} else if !bytes.Equal(got.data, want) {
+			t.Error("concurrent GetBlock returned unexpected bytes")
+		} else {
+			got.data[0] ^= 0xff
+			got.data[partial.Offset] ^= 0xff
+		}
+		close(mutated)
+		if err := <-readDone; err != nil {
+			t.Fatalf("cache-miss ReadRange: %v", err)
 		}
 		if len(lane.indices()) != 1 {
 			t.Fatalf("expected single shared inflight fetch, got %v", lane.indices())
 		}
-		if sinkCap != sinkLen {
-			t.Fatalf("partial WriteRange cap=%d, want len=%d", sinkCap, sinkLen)
-		}
 		if !bytes.Equal(partialOut, want[partial.Offset:partial.End]) {
-			t.Fatal("cache-miss ReadRange returned unexpected bytes")
-		}
-		if !bytes.Equal(got.data, want) {
-			t.Fatal("concurrent GetBlock returned unexpected bytes")
-		}
-
-		// Mutating GetBlock's owned slice must not affect ReadRange or the cache.
-		got.data[0] ^= 0xff
-		got.data[partial.Offset] ^= 0xff
-		if !bytes.Equal(partialOut, want[partial.Offset:partial.End]) {
-			t.Fatal("GetBlock mutation aliased ReadRange output")
+			t.Fatal("GetBlock mutation changed a live range view")
 		}
 
 		var fullOut []byte
 		if err := broker.ReadRange(context.Background(), lease, descriptor, content.Range{End: descriptor.ExactSize()},
-			RangeSinkFunc(func(_ context.Context, _ uint64, data []byte) error {
-				fullOut = append(fullOut, data...)
+			RangeSinkFunc(func(_ context.Context, _ uint64, data content.Plaintext) error {
+				fullOut = data.Clone()
 				return nil
 			})); err != nil {
 			t.Fatalf("post-mutation ReadRange: %v", err)
 		}
 		if !bytes.Equal(fullOut, want) {
-			t.Fatal("GetBlock mutation or partial append corrupted cached block")
-		}
-		if err := broker.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := budget.Close(); err != nil {
-			t.Fatal(err)
+			t.Fatal("GetBlock mutation corrupted cached block")
 		}
 	})
+}
+
+// A fetch can succeed before the winning lane has released its reservation.
+// Match receiver shutdown so the budget audit observes physical settlement.
+func closeBrokerFixture(t *testing.T, broker *BlockBroker, set *lanes.Set, budget *PlaintextBudget) {
+	t.Helper()
+	broker.Stop()
+	set.Close()
+	if err := broker.Close(); err != nil {
+		t.Error(err)
+	}
+	if err := budget.Close(); err != nil {
+		t.Error(err)
+	}
 }
