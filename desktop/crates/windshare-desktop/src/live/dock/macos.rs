@@ -1,8 +1,14 @@
-use super::Queue;
-use crate::live::{SubmissionError, application::Application, handle_macos_open_urls_result};
-use gpui::{BackgroundExecutor, FutureExt};
+use super::{Failure, Queue, Report};
+use crate::{
+    live::{
+        SubmissionError, application::Application, handle_macos_open_urls_result, quit::HostCleanup,
+    },
+    localization::Language,
+};
+use gpui::{BackgroundExecutor, ForegroundExecutor, FutureExt};
 use std::{
-    sync::{Arc, Mutex},
+    cell::RefCell,
+    rc::Rc,
     time::{Duration, Instant},
 };
 use windshare_activation::{
@@ -10,8 +16,9 @@ use windshare_activation::{
     macos::{self, DockHandoff, DockRequest},
 };
 
-// This budget is shared by listener teardown, successor launch and every receipt.
+// Listener teardown, launch and every receipt share one absolute deadline.
 const HANDOFF_LIMIT: Duration = Duration::from_secs(5);
+const BADGE_DELAY: Duration = Duration::from_secs(1);
 
 struct Owner {
     server: Server,
@@ -20,15 +27,47 @@ struct Owner {
     compact: bool,
 }
 
+impl Owner {
+    fn release(self, deadline: Instant) -> Result<DockHandoff, Failure> {
+        // A late listener drop could unlink the successor's socket.
+        drop(self.server);
+        drop(self.lock);
+        DockHandoff::new(self.scope, self.compact, deadline).map_err(|error| {
+            tracing::error!(event = "activation.macos_handoff_unavailable", session = std::process::id(), %error);
+            Failure::NotSubmitted
+        })
+    }
+}
+
 struct Inbox {
     queue: Queue,
     owner: Option<Owner>,
-    failure_notice: Option<&'static str>,
+    report: Report,
+    notice: Option<Language>,
+    badge: Badge,
 }
 
-#[derive(Clone)]
-pub(in crate::live) struct Dock(Arc<Mutex<Inbox>>);
+#[derive(Default, PartialEq, Eq)]
+enum Badge {
+    #[default]
+    Idle,
+    Waiting,
+    Visible,
+}
 
+// Keep queue decisions and the final drain on the same foreground turn as
+// AppKit callbacks. Only blocking teardown and IPC leave the main thread.
+#[derive(Clone)]
+pub(in crate::live) struct Dock {
+    inbox: Rc<RefCell<Inbox>>,
+    foreground: ForegroundExecutor,
+    background: BackgroundExecutor,
+}
+
+#[expect(
+    clippy::future_not_send,
+    reason = "Only the AppKit foreground executor owns the queue and Dock tile"
+)]
 impl Dock {
     pub(in crate::live) fn register(
         app: &gpui::Application,
@@ -38,16 +77,22 @@ impl Dock {
         lock: InstanceOwner,
         compact: bool,
     ) -> Self {
-        let dock = Self(Arc::new(Mutex::new(Inbox {
-            queue: Queue::default(),
-            failure_notice: None,
-            owner: Some(Owner {
-                server,
-                lock,
-                scope,
-                compact,
-            }),
-        })));
+        let dock = Self {
+            foreground: app.foreground_executor(),
+            background: app.background_executor(),
+            inbox: Rc::new(RefCell::new(Inbox {
+                queue: Queue::default(),
+                notice: None,
+                report: Report::default(),
+                badge: Badge::default(),
+                owner: Some(Owner {
+                    server,
+                    lock,
+                    scope,
+                    compact,
+                }),
+            })),
+        };
         let open = application.clone();
         let drops = dock.clone();
         app.on_open_urls(move |urls| {
@@ -71,87 +116,137 @@ impl Dock {
         dock
     }
 
-    pub(in crate::live) fn begin_shutdown(&self, notice: &'static str) {
-        self.0.lock().expect("Dock inbox").failure_notice = Some(notice);
-    }
-
-    // Multiple failures in one burst need only one notice.
-    fn report_failure(&self) {
-        let message = self.0.lock().expect("Dock inbox").failure_notice.take();
-        if let Some(message) = message {
-            macos::report_handoff_failure(message);
-        }
+    pub(in crate::live) fn begin_shutdown(&self, language: Language) {
+        self.inbox.borrow_mut().notice = Some(language);
     }
 
     fn enqueue(&self, request: DockRequest) {
-        let result = self.0.lock().expect("Dock inbox").queue.submit(request);
-        if let Err(error) = result {
+        let mut inbox = self.inbox.borrow_mut();
+        if let Err(error) = inbox.queue.submit(request) {
             tracing::warn!(
                 event = "activation.macos_handoff_rejected",
                 session = std::process::id(),
                 reason = error.reason()
             );
-            self.report_failure();
+            inbox.report.fail(Failure::Submission(error));
+            if inbox.queue.closed {
+                drop(inbox);
+                self.report();
+            }
+            return;
         }
+        if inbox.badge != Badge::Idle {
+            return;
+        }
+        inbox.badge = Badge::Waiting;
+        drop(inbox);
+        let pending = Rc::downgrade(&self.inbox);
+        let delay = self.background.timer(BADGE_DELAY);
+        self.foreground
+            .spawn(async move {
+                delay.await;
+                if let Some(inbox) = pending.upgrade() {
+                    if inbox.borrow().queue.closed {
+                        return;
+                    }
+                    inbox.borrow_mut().badge = Badge::Visible;
+                    macos::set_handoff_badge(true);
+                }
+            })
+            .detach();
     }
 
-    fn next(&self) -> Option<DockRequest> {
-        self.0.lock().expect("Dock inbox").queue.next()
+    pub(in crate::live) async fn finish(&self, cleanup: HostCleanup) {
+        let first = self.inbox.borrow_mut().queue.next();
+        let Some(first) = first else { return };
+        if !cleanup.release_confirmed() {
+            tracing::warn!(
+                event = "activation.macos_handoff_host_unreleased",
+                session = std::process::id()
+            );
+            self.inbox.borrow_mut().report.fail(Failure::NotSubmitted);
+        } else if let Err(error) = self.deliver(first).await {
+            self.inbox.borrow_mut().report.fail(error);
+        }
+        let mut inbox = self.inbox.borrow_mut();
+        inbox.queue.closed = true;
+        inbox.report.failed += inbox.queue.pending.len();
+        let visible = inbox.badge == Badge::Visible;
+        drop(inbox);
+        if visible {
+            macos::set_handoff_badge(false);
+        }
+        self.report();
     }
 
-    pub(in crate::live) async fn finish(&self, joined: bool, background: &BackgroundExecutor) {
-        let Some(first) = self.next() else {
+    fn report(&self) {
+        let mut inbox = self.inbox.borrow_mut();
+        let session = std::process::id();
+        let Report {
+            accepted,
+            failed,
+            failure,
+        } = std::mem::take(&mut inbox.report);
+        tracing::info!(
+            event = "activation.macos_handoff_finished",
+            session,
+            accepted,
+            failed
+        );
+        let Some(failure) = failure else { return };
+        let Some(language) = inbox.notice.take() else {
             return;
         };
-        let session = std::process::id();
-        if !joined {
-            // Do not let a second host take ownership while the first may still write.
-            tracing::error!(event = "activation.macos_handoff_host_busy", session);
-            self.report_failure();
-            return;
-        }
-        let dock = self.clone();
-        let deadline = Instant::now() + HANDOFF_LIMIT;
-        let worker = background.spawn(async move { dock.deliver(first, deadline) });
-        match worker.with_timeout(HANDOFF_LIMIT, background).await {
-            Ok(true) => tracing::info!(event = "activation.macos_handoff_accepted", session),
-            Ok(false) => self.report_failure(),
-            Err(_) => {
-                tracing::warn!(event = "activation.macos_handoff_timeout", session);
-                self.report_failure();
-            }
-        }
+        drop(inbox);
+        let message = match failure {
+            Failure::Selection(reason) => language.selection_url_error(reason),
+            Failure::TooLarge => language.share_selection_too_large_text(),
+            Failure::Submission(reason) => language.submission_error(reason),
+            Failure::Rejected(ref message) => message,
+            Failure::NotSubmitted => language.dock_handoff_not_submitted(),
+            Failure::Unconfirmed => language.dock_handoff_unconfirmed(),
+        };
+        macos::report_handoff_failure(&language.dock_handoff_notice(accepted, failed, message));
     }
 
-    fn deliver(&self, first: DockRequest, deadline: Instant) -> bool {
+    async fn deliver(&self, first: DockRequest) -> Result<(), Failure> {
         let session = std::process::id();
         let owner = self
-            .0
-            .lock()
-            .expect("Dock inbox")
+            .inbox
+            .borrow_mut()
             .owner
             .take()
             .expect("single shutdown");
-        // A late listener drop can unlink the successor's socket. Keep the
-        // election lock until the old listener has actually joined.
-        drop(owner.server);
-        drop(owner.lock);
-        let mut delivery = match DockHandoff::new(owner.scope, owner.compact, deadline) {
-            Ok(delivery) => delivery,
-            Err(error) => {
-                tracing::error!(event = "activation.macos_handoff_unavailable", session, %error);
-                return false;
-            }
-        };
+        let deadline = Instant::now() + HANDOFF_LIMIT;
+        let mut delivery = self
+            .background
+            .spawn(async move { owner.release(deadline) })
+            .with_timeout(HANDOFF_LIMIT, &self.background)
+            .await
+            .map_err(|_| Failure::NotSubmitted)??;
         let mut pending = Some(first);
-        let mut accepted = true;
         while let Some(request) = pending {
-            if let Err(error) = delivery.deliver(request) {
-                accepted = false;
-                tracing::warn!(event = "activation.macos_handoff_failed", session, %error);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Failure::NotSubmitted);
             }
-            pending = self.next();
+            let (next, result) = self
+                .background
+                .spawn(async move {
+                    let result = delivery.deliver(request);
+                    (delivery, result)
+                })
+                .with_timeout(remaining, &self.background)
+                .await
+                .map_err(|_| {
+                    tracing::warn!(event = "activation.macos_handoff_timeout", session);
+                    Failure::Unconfirmed
+                })?;
+            delivery = next;
+            let mut inbox = self.inbox.borrow_mut();
+            inbox.report.record(result);
+            pending = inbox.queue.next();
         }
-        accepted
+        Ok(())
     }
 }

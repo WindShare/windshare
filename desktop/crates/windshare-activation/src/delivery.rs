@@ -46,13 +46,28 @@ fn deliver_with_options<T: Transport>(
     timeout: Duration,
     retry_interval: Duration,
 ) -> anyhow::Result<()> {
-    DeliverySession::new(Instant::now() + timeout, retry_interval).deliver(
-        transport,
-        activation,
-        activation_token,
-        launch,
-        config,
-    )
+    DeliverySession::new(Instant::now() + timeout, retry_interval)
+        .deliver(transport, activation, activation_token, launch, config)
+        .map_err(DeliveryError::into_cause)
+}
+
+/// Success transfers responsibility for presentation to the owner, even
+/// when it presents a selection error. Only unresolved submissions need to
+/// warn the caller against blindly repeating a share.
+#[derive(Debug)]
+pub enum DeliveryError {
+    NotSubmitted(anyhow::Error),
+    Rejected(String),
+    Unconfirmed(anyhow::Error),
+}
+
+impl DeliveryError {
+    fn into_cause(self) -> anyhow::Error {
+        match self {
+            Self::NotSubmitted(error) | Self::Unconfirmed(error) => error,
+            Self::Rejected(message) => anyhow::Error::msg(message),
+        }
+    }
 }
 
 // A burst of requests shares the same launch budget and absolute deadline.
@@ -81,7 +96,7 @@ impl<P: OwnerProcess> DeliverySession<P> {
         activation_token: Option<ActivationToken>,
         launch: OwnerLaunch<'_>,
         config: &ConfigRequirement,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), DeliveryError> {
         let started = Instant::now();
         let deadline = self.deadline;
         let mut pending = PendingActivation {
@@ -92,13 +107,7 @@ impl<P: OwnerProcess> DeliverySession<P> {
         let mut foreground = ForegroundPresentation::from_token(activation_token);
         loop {
             if Instant::now() >= deadline {
-                let failure = match pending.target {
-                    DeliveryTarget::Unconfirmed(_) => DeliveryFailure::AcceptanceUnconfirmed,
-                    DeliveryTarget::Discovering | DeliveryTarget::Ready(_) => {
-                        DeliveryFailure::TimedOut
-                    }
-                };
-                anyhow::bail!("{}", delivery_error(activation, failure));
+                return Err(pending.timeout());
             }
             let instance = pending.target.instance();
             let request = instance.map_or(Request::Probe, |instance| {
@@ -107,7 +116,11 @@ impl<P: OwnerProcess> DeliverySession<P> {
             let mut retry_after = self.retry_interval;
             match exchange(transport, &request, deadline) {
                 Ok(Reply::Accepted { instance: accepted }) => {
-                    anyhow::ensure!(instance == Some(accepted), "Unexpected application session");
+                    if instance != Some(accepted) {
+                        return Err(DeliveryError::Unconfirmed(anyhow::anyhow!(
+                            "Unexpected application session"
+                        )));
+                    }
                     tracing::info!(
                         event = "activation.application_accepted",
                         instance = %accepted,
@@ -124,7 +137,7 @@ impl<P: OwnerProcess> DeliverySession<P> {
                     if let DeliveryTarget::Unconfirmed(previous) = pending.target
                         && previous != current
                     {
-                        anyhow::bail!("{}", delivery_error(activation, DeliveryFailure::Restarted));
+                        return Err(pending.unconfirmed(DeliveryFailure::Restarted));
                     }
                     // Only a probe can select a new target. A status update cannot
                     // settle an earlier activation whose receipt was lost.
@@ -148,14 +161,11 @@ impl<P: OwnerProcess> DeliverySession<P> {
                             intent = %intent.id,
                             ?reply,
                         );
-                        anyhow::bail!(
-                            "{}",
-                            delivery_error(activation, DeliveryFailure::AcceptanceUnconfirmed)
-                        );
+                        return Err(pending.unconfirmed(DeliveryFailure::AcceptanceUnconfirmed));
                     }
                     pending.target = DeliveryTarget::Discovering;
                 }
-                Ok(Reply::Rejected { message }) => anyhow::bail!("{message}"),
+                Ok(Reply::Rejected { message }) => return Err(pending.rejected(message)),
                 Err(failure) => {
                     handle_exchange_failure(
                         transport,
@@ -164,8 +174,14 @@ impl<P: OwnerProcess> DeliverySession<P> {
                         launch,
                         failure,
                         self,
-                    )?;
+                    )
+                    .map_err(|error| pending.failure(error))?;
                 }
+            }
+            // Don't let the foreground watchdog turn a known pre-submission
+            // failure into an unknown receipt while we sleep past the deadline.
+            if retry_after >= deadline.saturating_duration_since(Instant::now()) {
+                return Err(pending.timeout());
             }
             std::thread::sleep(retry_after);
         }
@@ -179,6 +195,37 @@ struct PendingActivation<'a> {
 }
 
 impl PendingActivation<'_> {
+    fn timeout(&self) -> DeliveryError {
+        let reason = match self.target {
+            DeliveryTarget::Unconfirmed(_) => DeliveryFailure::AcceptanceUnconfirmed,
+            DeliveryTarget::Discovering | DeliveryTarget::Ready(_) => DeliveryFailure::TimedOut,
+        };
+        self.failure(anyhow::Error::msg(delivery_error(self.activation, reason)))
+    }
+
+    const fn failure(&self, error: anyhow::Error) -> DeliveryError {
+        match self.target {
+            DeliveryTarget::Unconfirmed(_) => DeliveryError::Unconfirmed(error),
+            DeliveryTarget::Discovering | DeliveryTarget::Ready(_) => {
+                DeliveryError::NotSubmitted(error)
+            }
+        }
+    }
+
+    fn unconfirmed(&self, reason: DeliveryFailure) -> DeliveryError {
+        DeliveryError::Unconfirmed(anyhow::Error::msg(delivery_error(self.activation, reason)))
+    }
+
+    fn rejected(&self, message: String) -> DeliveryError {
+        // A rejection can refer to a retry sent after losing the first receipt.
+        // It cannot prove that the original owner didn't accept that request.
+        if matches!(self.target, DeliveryTarget::Unconfirmed(_)) {
+            self.unconfirmed(DeliveryFailure::AcceptanceUnconfirmed)
+        } else {
+            DeliveryError::Rejected(message)
+        }
+    }
+
     fn request(&self, instance: IntentId, foreground: &ForegroundPresentation) -> Request {
         Request::Activate {
             instance,

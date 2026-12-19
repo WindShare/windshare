@@ -30,11 +30,11 @@ func TestABIValuesAndHostOwnership(t *testing.T) {
 	if startHost().Error == "" {
 		t.Fatal("created a second application engine")
 	}
-	if stopHost(started.Handle+1).Error == "" {
+	if result := stopHost(started.Handle + 1); result.Error == "" || result.Released {
 		t.Fatal("foreign handle accepted")
 	}
-	if result := stopHost(started.Handle); result.Error != "" {
-		t.Fatal(result.Error)
+	if result := stopHost(started.Handle); result.Error != "" || !result.Released {
+		t.Fatalf("host stop = %+v", result)
 	}
 	if stopHost(started.Handle).Error == "" {
 		t.Fatal("retired handle accepted")

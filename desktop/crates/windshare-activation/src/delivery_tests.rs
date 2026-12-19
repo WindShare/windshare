@@ -986,3 +986,52 @@ fn cold_start_forwards_owner_launch_executable_and_compact_flag() {
         );
     }
 }
+
+#[test]
+fn rejection_of_a_retry_cannot_disprove_earlier_acceptance() {
+    for lost_receipts in [0, 1] {
+        let transport = FakeTransport {
+            state: Arc::new(Mutex::new(FakeState {
+                lost_receipts,
+                owner_behavior: OwnerBehavior::ExitOnActivate(Reply::Rejected {
+                    message: "owner changed".into(),
+                }),
+                ..base_state(true)
+            })),
+        };
+        let mut session =
+            DeliverySession::new(Instant::now() + Duration::from_secs(1), Duration::ZERO);
+        let result = session.deliver(
+            &transport,
+            &sample_activation(),
+            None,
+            OwnerLaunch::new(Path::new("windshare")),
+            &ConfigRequirement::Unspecified,
+        );
+        if lost_receipts == 0 {
+            assert!(matches!(result, Err(DeliveryError::Rejected(_))));
+        } else {
+            assert!(matches!(result, Err(DeliveryError::Unconfirmed(_))));
+        }
+        let state = transport.state.lock().unwrap();
+        assert_eq!(state.accepted.len(), lost_receipts as usize);
+        assert_eq!(state.spawned_launches, vec![]);
+        drop(state);
+    }
+}
+
+#[test]
+fn timeout_before_delivery_is_safe_to_retry() {
+    let transport = FakeTransport {
+        state: Arc::new(Mutex::new(base_state(true))),
+    };
+    let result = DeliverySession::new(Instant::now(), Duration::ZERO).deliver(
+        &transport,
+        &sample_activation(),
+        None,
+        OwnerLaunch::new(Path::new("windshare")),
+        &ConfigRequirement::Unspecified,
+    );
+    assert!(matches!(result, Err(DeliveryError::NotSubmitted(_))));
+    assert_eq!(transport.state.lock().unwrap().activate_attempts, 0);
+}

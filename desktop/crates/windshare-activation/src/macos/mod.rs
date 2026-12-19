@@ -10,7 +10,7 @@ mod launch_services;
 #[cfg(target_os = "macos")]
 pub use handoff::DockHandoff;
 #[cfg(target_os = "macos")]
-pub use notify::report_handoff_failure;
+pub use notify::{report_handoff_failure, set_handoff_badge};
 #[cfg(target_os = "macos")]
 pub(crate) mod notify;
 #[cfg(target_os = "macos")]

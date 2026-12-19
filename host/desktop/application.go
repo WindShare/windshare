@@ -375,7 +375,12 @@ func (a *Application) close() error {
 	err := a.deps.close(context.Background())
 	a.mu.Lock()
 	if a.setup.State == "cancel_failed" {
-		err = errors.Join(err, errors.New(a.setup.Error.Message))
+		enrollmentErr := errors.New(a.setup.Error.Message)
+		if err == nil {
+			err = &enrollmentCleanupError{enrollmentErr}
+		} else {
+			err = errors.Join(err, enrollmentErr)
+		}
 	}
 	a.mu.Unlock()
 	a.readers.Wait()

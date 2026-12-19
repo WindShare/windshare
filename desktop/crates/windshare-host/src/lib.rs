@@ -1,4 +1,5 @@
 mod abi;
+pub use abi::HostFailure;
 mod account;
 pub use account::{
     AccountAction, AccountAttempt, AccountCommand, AccountConnectionIssue, AccountEffect,
@@ -284,8 +285,7 @@ impl Controller {
         let worker = thread::Builder::new()
             .name("windshare-host".into())
             .spawn(move || {
-                let result =
-                    connection::run(&state, &receiver).map_err(|error| format!("{error:#}"));
+                let result = connection::run(&state, &receiver);
                 state.update(|draft| draft.set_connection(Connection::Closed(result)));
             })?;
         Ok(Self {
@@ -694,19 +694,23 @@ impl Controller {
     /// Panics if a worker or application model mutex is poisoned.
     /// # Errors
     /// Returns the retained startup, shutdown, or worker failure after joining.
-    pub fn join(&self) -> Result<(), String> {
+    pub fn join(&self) -> Result<(), HostFailure> {
         self.begin_shutdown();
         let mut guard = self.worker.lock().expect("worker lock");
         let failed = guard.take().is_some_and(|worker| worker.join().is_err());
         drop(guard);
         if failed {
             self.shared.update(|draft| {
-                draft.set_connection(Connection::Closed(Err("host worker panicked".into())));
+                draft.set_connection(Connection::Closed(Err(HostFailure::ReleaseUnconfirmed(
+                    "host worker panicked".into(),
+                ))));
             });
         }
         match &self.model().connection {
             Connection::Closed(result) => result.clone(),
-            _ => Err("host worker ended without a shutdown result".into()),
+            _ => Err(HostFailure::ReleaseUnconfirmed(
+                "host worker ended without a shutdown result".into(),
+            )),
         }
     }
 }

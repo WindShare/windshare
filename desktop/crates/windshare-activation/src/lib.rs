@@ -1,6 +1,8 @@
 mod channel;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod delivery;
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+pub use delivery::DeliveryError;
 mod file_url;
 #[cfg(any(windows, target_os = "linux"))]
 mod handoff;

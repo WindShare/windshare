@@ -296,7 +296,9 @@ fn run_owner(
     // Windows and Linux return here. AppKit normally terminates the process
     // directly, so the macOS quit path already waited for the host.
     application.begin_shutdown();
-    controller.join().map_err(RunError::Shutdown)
+    controller
+        .join()
+        .map_err(|error| RunError::Shutdown(error.to_string()))
 }
 
 #[cfg(target_os = "macos")]

@@ -210,6 +210,17 @@ func (h *Host) closeEngine() error {
 	return err
 }
 
+// A remote enrollment can fail to revoke after all local owners have joined.
+// Keep that failure visible without treating local teardown faults as safe.
+type enrollmentCleanupError struct{ error }
+
+// ReleasedAfterClose reports whether a completed Host.Close established that a
+// successor can start. An unknown or combined error carries no release proof.
+func ReleasedAfterClose(err error) bool {
+	_, enrollmentOnly := err.(*enrollmentCleanupError)
+	return err == nil || enrollmentOnly
+}
+
 // Close returns only after the control workers, engine, and log writer join.
 func (h *Host) Close() error {
 	h.closeOnce.Do(func() {

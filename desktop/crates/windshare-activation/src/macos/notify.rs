@@ -4,6 +4,17 @@ use objc2_foundation::{MainThreadMarker, NSString};
 
 const TITLE: &str = "WindShare";
 
+/// A Dock badge stays on the retiring instance without activating a window
+/// or requesting notification permission.
+pub fn set_handoff_badge(waiting: bool) {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let tile = NSApplication::sharedApplication(main).dockTile();
+    let label = waiting.then(|| NSString::from_str("…"));
+    tile.setBadgeLabel(label.as_deref());
+}
+
 /// The retiring owner cannot wait for a modal alert or request notification
 /// permission. Core Foundation returns immediately and dismisses the notice.
 pub fn report_handoff_failure(message: &str) {

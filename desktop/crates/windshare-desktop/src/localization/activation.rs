@@ -16,6 +16,30 @@ pub fn activation_failure(error: &(dyn std::error::Error + 'static)) -> String {
 
 impl Language {
     #[cfg(target_os = "macos")]
+    pub fn dock_handoff_notice(self, accepted: usize, failed: usize, reason: &str) -> String {
+        let total = accepted + failed;
+        if total <= 1 {
+            return reason.to_owned();
+        }
+        match self {
+            Self::English => {
+                format!("WindShare confirmed {accepted} of {total} Dock requests. {reason}")
+            }
+            Self::SimplifiedChinese => {
+                format!("共 {total} 次程序坞请求，已确认接收 {accepted} 次。{reason}")
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub const fn dock_handoff_not_submitted(self) -> &'static str {
+        match self {
+            Self::English => "Couldn’t send the Dock request. Reopen WindShare and try again.",
+            Self::SimplifiedChinese => "未能发送程序坞请求。请重新打开 WindShare 后重试。",
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub const fn dock_handoff_unconfirmed(self) -> &'static str {
         match self {
             Self::English => {

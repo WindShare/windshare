@@ -1,16 +1,21 @@
 use super::*;
 
 #[test]
-fn cleanup_failure_and_timeout_have_different_worker_lifetimes() {
+fn handoff_requires_release_even_when_the_worker_has_joined() {
     let clean = HostCleanup::from(Ok(Ok(())));
-    let failed = HostCleanup::from(Ok(Err("cleanup failed".into())));
+    let warning = HostCleanup::from(Ok(Err(HostFailure::AfterRelease("enrollment".into()))));
+    let failed = HostCleanup::from(Ok(Err(HostFailure::ReleaseUnconfirmed("cleanup".into()))));
     let timed_out = HostCleanup::from(Err(gpui::Timeout));
     assert_eq!(clean, HostCleanup::Clean);
-    assert_eq!(failed, HostCleanup::Failed("cleanup failed".into()));
+    assert!(matches!(
+        failed,
+        HostCleanup::Failed(HostFailure::ReleaseUnconfirmed(_))
+    ));
     assert_eq!(timed_out, HostCleanup::TimedOut);
-    assert!(clean.worker_joined());
-    assert!(failed.worker_joined());
-    assert!(!timed_out.worker_joined());
+    assert!(clean.release_confirmed());
+    assert!(warning.release_confirmed());
+    assert!(!failed.release_confirmed());
+    assert!(!timed_out.release_confirmed());
 }
 
 #[test]

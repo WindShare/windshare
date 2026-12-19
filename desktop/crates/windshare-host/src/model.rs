@@ -65,7 +65,7 @@ pub enum Connection {
     Connected,
     Reconnecting(String),
     Closing,
-    Closed(Result<(), String>),
+    Closed(Result<(), crate::HostFailure>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

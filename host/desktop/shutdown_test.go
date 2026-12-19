@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -66,5 +67,22 @@ func TestShutdownDuringShareStartPreservesFirstStopReason(t *testing.T) {
 				t.Fatalf("stop reason = %v, want %v, err = %v", result.StopReason, tc.want, err)
 			}
 		})
+	}
+}
+func TestReleaseRequiresJoinedEngineEvenWithEnrollmentFailure(t *testing.T) {
+	for _, engineErr := range []error{nil, errors.New("local resource still held")} {
+		a := newApplication("session", dependencies{
+			close: func(context.Context) error { return engineErr },
+			log:   func(string, any) {},
+		})
+		a.beginShutdown()
+		a.setup = SetupView{State: "cancel_failed", Error: &Failure{Message: "enrollment failed"}}
+		err := a.close()
+		if err == nil || ReleasedAfterClose(err) != (engineErr == nil) {
+			t.Fatalf("engine = %v, close = %v, released = %v", engineErr, err, ReleasedAfterClose(err))
+		}
+		if engineErr != nil && !errors.Is(err, engineErr) {
+			t.Fatalf("lost engine error: %v", err)
+		}
 	}
 }

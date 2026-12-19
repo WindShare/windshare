@@ -55,6 +55,7 @@ type response struct {
 	ABIVersion int               `json:"abi_version"`
 	Handle     uint64            `json:"handle,omitempty"`
 	Endpoint   *desktop.Endpoint `json:"endpoint,omitempty"`
+	Released   bool              `json:"released,omitempty"`
 	Error      string            `json:"error,omitempty"`
 }
 
@@ -95,7 +96,9 @@ func stopHost(handle uint64) response {
 		result.Error = "unknown host handle"
 		return result
 	}
-	if err := registry.host.Close(); err != nil {
+	err := registry.host.Close()
+	result.Released = desktop.ReleasedAfterClose(err)
+	if err != nil {
 		result.Error = err.Error()
 	}
 	registry.host = nil

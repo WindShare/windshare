@@ -1,6 +1,8 @@
 //! One outstanding `AppKit` termination request can overlap a window-initiated quit.
 //! A window may disappear before the host joins, so the reply belongs to the app.
 
+use windshare_host::HostFailure;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Termination {
     #[default]
@@ -27,14 +29,14 @@ pub(super) enum Request {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum HostCleanup {
+pub(in crate::live) enum HostCleanup {
     Clean,
-    Failed(String),
+    Failed(HostFailure),
     TimedOut,
 }
 
-impl From<Result<Result<(), String>, gpui::Timeout>> for HostCleanup {
-    fn from(result: Result<Result<(), String>, gpui::Timeout>) -> Self {
+impl From<Result<Result<(), HostFailure>, gpui::Timeout>> for HostCleanup {
+    fn from(result: Result<Result<(), HostFailure>, gpui::Timeout>) -> Self {
         match result {
             Ok(Ok(())) => Self::Clean,
             Ok(Err(error)) => Self::Failed(error),
@@ -44,10 +46,13 @@ impl From<Result<Result<(), String>, gpui::Timeout>> for HostCleanup {
 }
 
 impl HostCleanup {
-    // Controller::join returns the worker's retained failure after joining.
-    // A deadline, in contrast, can expire while it is still running.
-    pub(super) const fn worker_joined(&self) -> bool {
-        matches!(self, Self::Clean | Self::Failed(_))
+    // A worker can finish without a valid Stop receipt. Only the host can
+    // attest that a cleanup failure left no local resources in use.
+    pub(in crate::live) const fn release_confirmed(&self) -> bool {
+        matches!(
+            self,
+            Self::Clean | Self::Failed(HostFailure::AfterRelease(_))
+        )
     }
 }
 

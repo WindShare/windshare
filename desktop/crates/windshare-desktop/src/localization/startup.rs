@@ -63,7 +63,7 @@ impl Language {
         }
     }
 
-    pub(super) const fn share_selection_too_large_text(self) -> &'static str {
+    pub(crate) const fn share_selection_too_large_text(self) -> &'static str {
         match self {
             Self::English => {
                 "This selection is too large. Select fewer files or folders and try again."

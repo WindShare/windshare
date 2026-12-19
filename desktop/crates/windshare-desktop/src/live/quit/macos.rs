@@ -155,7 +155,7 @@ pub(super) fn reveal_confirmation(window: &Window, cx: &Context<Desktop>) {
 }
 
 fn join_host(quit: Rc<QuitCoordinator>, controller: Controller, dock: Dock, cx: &App) {
-    dock.begin_shutdown(language(cx).dock_handoff_unconfirmed());
+    dock.begin_shutdown(language(cx));
     let background = cx.background_executor().clone();
     let join = background.spawn(async move { controller.join() });
     let app = cx.to_async();
@@ -165,6 +165,9 @@ fn join_host(quit: Rc<QuitCoordinator>, controller: Controller, dock: Dock, cx: 
             let cleanup = HostCleanup::from(join.with_timeout(HOST_JOIN_LIMIT, &background).await);
             match &cleanup {
                 HostCleanup::Clean => tracing::info!(event = "desktop.macos_host_joined", session),
+                HostCleanup::Failed(windshare_host::HostFailure::AfterRelease(error)) => {
+                    tracing::warn!(event = "desktop.macos_host_released_with_error", session, %error);
+                }
                 HostCleanup::Failed(error) => {
                     tracing::error!(event = "desktop.macos_host_join_failed", session, %error);
                 }
@@ -174,7 +177,7 @@ fn join_host(quit: Rc<QuitCoordinator>, controller: Controller, dock: Dock, cx: 
                     limit_s = HOST_JOIN_LIMIT.as_secs()
                 ),
             }
-            dock.finish(cleanup.worker_joined(), &background).await;
+            dock.finish(cleanup).await;
             let completion = quit.native.borrow_mut().finish_join();
             match completion {
                 Some(Completion::Reply) => termination::reply(true),

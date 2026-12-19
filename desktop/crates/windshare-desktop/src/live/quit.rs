@@ -3,6 +3,8 @@ mod decision;
 pub(super) mod macos;
 #[cfg(any(target_os = "macos", test))]
 mod termination;
+#[cfg(target_os = "macos")]
+pub(super) use termination::HostCleanup;
 
 use super::{Runtime, session::Session};
 use crate::{

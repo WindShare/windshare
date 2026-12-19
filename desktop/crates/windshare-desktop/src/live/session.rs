@@ -648,7 +648,7 @@ fn select_runtime_notices(
     // retained command failure can never mask a closed host engine.
     if let Connection::Closed(Err(error)) = connection {
         notices.push(RuntimeNotice {
-            message: error.clone(),
+            message: error.to_string(),
             dismissible: false,
         });
     }

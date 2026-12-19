@@ -208,13 +208,16 @@ fn dock_handoff_requires_an_owner_receipt_and_never_splits_a_drop() {
     let (file, folder, url, folder_url) = sample_finder_urls(dir.path());
     let mut handoff =
         DockHandoff::new(scope, false, Instant::now() + Duration::from_secs(2)).unwrap();
-    assert!(handoff.deliver(DockRequest::Reopen).is_err());
+    assert!(matches!(
+        handoff.deliver(DockRequest::Reopen),
+        Err(crate::DeliveryError::Rejected(reason)) if reason == "busy"
+    ));
     let invalid = DockRequest::OpenUrls(vec![url.clone(), "https://example.com/a".into()]);
+    let Err(crate::DeliveryError::NotSubmitted(error)) = handoff.deliver(invalid) else {
+        panic!("invalid selection reached the owner");
+    };
     assert_eq!(
-        handoff
-            .deliver(invalid)
-            .unwrap_err()
-            .downcast_ref::<SelectionUrlError>(),
+        error.downcast_ref::<SelectionUrlError>(),
         Some(&SelectionUrlError::NonLocal)
     );
     handoff

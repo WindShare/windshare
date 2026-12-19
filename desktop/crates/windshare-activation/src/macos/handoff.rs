@@ -1,7 +1,7 @@
 use super::{DockRequest, Scope, parse_open_urls, scope::OwnerHandle};
 use crate::{
     Activation, ConfigRequirement, EntrySource, OwnerLaunch, ShareIntent,
-    delivery::{DeliverySession, RETRY_INTERVAL},
+    delivery::{DeliveryError, DeliverySession, RETRY_INTERVAL},
 };
 use std::{path::PathBuf, time::Instant};
 
@@ -30,11 +30,12 @@ impl DockHandoff {
 
     /// # Errors
     /// Fails for an invalid selection or if acceptance cannot be confirmed.
-    pub fn deliver(&mut self, request: DockRequest) -> anyhow::Result<()> {
+    pub fn deliver(&mut self, request: DockRequest) -> Result<(), DeliveryError> {
         let activation = match request {
             DockRequest::Reopen => Activation::ShowWindow,
             DockRequest::OpenUrls(urls) => {
-                let paths = objc2::rc::autoreleasepool(|_| parse_open_urls(&urls))?;
+                let paths = objc2::rc::autoreleasepool(|_| parse_open_urls(&urls))
+                    .map_err(|cause| DeliveryError::NotSubmitted(cause.into()))?;
                 Activation::ShareSelection(ShareIntent::new(EntrySource::FileManager, paths))
             }
         };
