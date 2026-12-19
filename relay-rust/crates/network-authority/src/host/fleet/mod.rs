@@ -105,7 +105,8 @@ pub(super) fn console(authority: &mut Service, env: &Env) -> Result<Value> {
     let revision = publication.revision()?;
     let now = authority.environment.now();
     let mut value = serde_json::to_value(&revision)?;
-    value["kv_sync_pending"] = json!(reconcile::sync_pending(&authority.store, &revision.digest)?);
+    value["kv_delivery"] = json!(reconcile::delivery(&authority.store, &revision.digest)?);
+    value["validity"] = json!(revision.validity(i64::try_from(now)?));
     let ticket_expiry = authority.signing.generation.expires_at;
     let alert_time = now + EXPIRY_ALERT_SECONDS;
     value["expiring_certificates"] = json!({

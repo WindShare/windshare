@@ -1,6 +1,7 @@
 use crate::{
     Account, Authority, Credential, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier,
-    Profile, Rate, Registration, RegistrationPolicy, Session, Store, StoredPassword,
+    Profile, Rate, Registration, RegistrationOutcome, RegistrationPolicy, Session, Store,
+    StoredPassword,
     admission::{ThrottleTarget, WorkIssuance},
     challenges::Answer,
     password::invalid_credentials,
@@ -117,12 +118,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
         source: &str,
         request: Registration,
         issuance: &mut WorkIssuance,
-    ) -> Result<Session> {
+    ) -> Result<RegistrationOutcome> {
         let attempt = RegistrationAttempt::from_secret(&request.client_secret)?;
         // Persisted client entropy makes a lost setup response safe to retry without
         // creating another principal or spending another registration slot.
         if attempt.is_issued(&self.store)? {
-            return self.refresh(&request.client_secret);
+            return self
+                .refresh(&request.client_secret)
+                .map(RegistrationOutcome::Existing);
         }
         let settings = self.settings()?;
         let account_count = self.account_count()?;
@@ -154,7 +157,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 source_bucket = %source_bucket,
                 ?mode,
             );
-            return self.new_credential(account.id, request.client_secret);
+            return self
+                .new_credential(account.id, request.client_secret)
+                .map(RegistrationOutcome::Existing);
         }
         let source_bucket = admission.source_bucket().to_owned();
         let verified_email = admission.consume(&mut self.store)?;
@@ -201,6 +206,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             count,
         );
         self.new_credential(id, request.client_secret)
+            .map(RegistrationOutcome::Created)
     }
 
     /// Enforces login rate limits, verifies the client-derived password verifier,

@@ -187,6 +187,14 @@ pub struct Registration {
     pub challenge: Option<String>,
     pub solution: Option<String>,
 }
+/// Only the session crosses the wire. Retries and mailbox recovery can both
+/// succeed without increasing the number of registered accounts.
+#[derive(Debug)]
+pub enum RegistrationOutcome {
+    Created(Session),
+    Existing(Session),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub account: AccountId,

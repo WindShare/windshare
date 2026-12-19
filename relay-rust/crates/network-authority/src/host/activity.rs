@@ -1,0 +1,148 @@
+use serde::Serialize;
+
+const WINDOW_SECONDS: usize = 15 * 60;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Service {
+    Registration,
+    Login,
+    Tickets,
+    Accounts,
+    Devices,
+    Nodes,
+}
+
+const SERVICES: [Service; 6] = [
+    Service::Registration,
+    Service::Login,
+    Service::Tickets,
+    Service::Accounts,
+    Service::Devices,
+    Service::Nodes,
+];
+
+#[derive(Clone, Copy)]
+pub enum Outcome {
+    AccountCreated,
+    Response(u16),
+    HandlerError,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
+struct Counts {
+    requests: u32,
+    server_errors: u32,
+    rate_limited: u32,
+    challenges: u32,
+    other_4xx: u32,
+}
+
+impl Counts {
+    const fn add(&mut self, other: Self) {
+        self.requests = self.requests.saturating_add(other.requests);
+        self.server_errors = self.server_errors.saturating_add(other.server_errors);
+        self.rate_limited = self.rate_limited.saturating_add(other.rate_limited);
+        self.challenges = self.challenges.saturating_add(other.challenges);
+        self.other_4xx = self.other_4xx.saturating_add(other.other_4xx);
+    }
+}
+
+#[derive(Clone, Default)]
+struct Bucket {
+    second: u64,
+    services: [Counts; SERVICES.len()],
+    accounts_created: u32,
+}
+
+#[derive(Serialize)]
+struct ServiceReport {
+    service: Service,
+    #[serde(flatten)]
+    counts: Counts,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    sampled_at: u64,
+    window_seconds: usize,
+    covered_seconds: u64,
+    accounts_created: u32,
+    total: Counts,
+    services: [ServiceReport; SERVICES.len()],
+}
+
+/// One ring per authority instance. Timestamped slots expire without timers,
+/// writes to storage, or a sweep after a long idle period.
+pub struct Activity {
+    started_at: u64,
+    buckets: Box<[Bucket]>,
+}
+
+impl Activity {
+    pub fn new(now: u64) -> Self {
+        Self {
+            started_at: now,
+            buckets: vec![Bucket::default(); WINDOW_SECONDS].into_boxed_slice(),
+        }
+    }
+
+    pub fn record(&mut self, now: u64, service: Service, outcome: Outcome) {
+        let index = usize::try_from(now % WINDOW_SECONDS as u64).expect("bounded second index");
+        let bucket = &mut self.buckets[index];
+        if bucket.second != now {
+            *bucket = Bucket {
+                second: now,
+                ..Bucket::default()
+            };
+        }
+        let counts = &mut bucket.services[service as usize];
+        counts.requests = counts.requests.saturating_add(1);
+        let counter = match outcome {
+            Outcome::AccountCreated => &mut bucket.accounts_created,
+            Outcome::Response(429) => &mut counts.rate_limited,
+            Outcome::Response(428) => &mut counts.challenges,
+            Outcome::Response(400..=499) => &mut counts.other_4xx,
+            Outcome::Response(500..=599) | Outcome::HandlerError => &mut counts.server_errors,
+            Outcome::Response(_) => return,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    pub fn report(&self, now: u64) -> Report {
+        let mut report = Report {
+            sampled_at: now,
+            window_seconds: WINDOW_SECONDS,
+            covered_seconds: now
+                .saturating_sub(self.started_at)
+                .min(WINDOW_SECONDS as u64),
+            accounts_created: 0,
+            total: Counts::default(),
+            services: SERVICES.map(|service| ServiceReport {
+                service,
+                counts: Counts::default(),
+            }),
+        };
+        for bucket in &self.buckets {
+            if now
+                .checked_sub(bucket.second)
+                .is_some_and(|age| age < WINDOW_SECONDS as u64)
+            {
+                report.accounts_created = report
+                    .accounts_created
+                    .saturating_add(bucket.accounts_created);
+                for row in &mut report.services {
+                    row.counts.add(bucket.services[row.service as usize]);
+                }
+            }
+        }
+        for row in &report.services {
+            report.total.add(row.counts);
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+#[path = "activity_tests.rs"]
+mod tests;

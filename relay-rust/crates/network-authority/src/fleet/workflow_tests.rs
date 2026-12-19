@@ -1,8 +1,8 @@
 use super::*;
 use crate::fleet::{
     NodeState,
-    publication::{Publication, Publisher, Release},
-    signature::Envelope,
+    publication::{Publication, Publisher, Release, Validity},
+    signature::{Envelope, RENEW_BEFORE},
     topology::Spec,
 };
 use ed25519_dalek::Signer;
@@ -79,6 +79,11 @@ fn importing_seeds_listed_nodes_alias_bindings_and_renews_only_once() {
     let now = auth.environment.now();
     assert!(publication.renew(&signer, now).unwrap());
     assert!(!publication.renew(&signer, now).unwrap());
+    let revision = publication.revision().unwrap();
+    let renewal = revision.expires - RENEW_BEFORE.num_seconds();
+    assert_eq!(revision.validity(renewal - 1), Validity::Current);
+    assert_eq!(revision.validity(renewal), Validity::Expiring);
+    assert_eq!(revision.validity(revision.expires), Validity::Expired);
 }
 
 #[path = "../host/fleet/route_tests.rs"]

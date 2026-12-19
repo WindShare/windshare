@@ -70,9 +70,6 @@ impl NetworkAuthority {
         bytes: &[u8],
         bearer: Option<String>,
     ) -> Result<Response> {
-        if request.method() != Method::Post {
-            return Response::error("POST required", 405);
-        }
         let (email, verification) = match parse_request(bytes, bearer) {
             Ok(input) => input,
             Err(fault) => return super::routes::fault(&fault).map_err(failure),

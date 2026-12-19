@@ -95,6 +95,24 @@ pub struct Revision {
     pub digest: String,
     pub certificate_expires: i64,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Validity {
+    Current,
+    Expiring,
+    Expired,
+}
+
+impl Revision {
+    pub const fn validity(&self, now: i64) -> Validity {
+        match self.expires.saturating_sub(now) {
+            ..=0 => Validity::Expired,
+            remaining if remaining <= RENEW_BEFORE.num_seconds() => Validity::Expiring,
+            _ => Validity::Current,
+        }
+    }
+}
+
 /// # Errors
 /// Rejects payloads that are not base64url encoded.
 pub fn digest(envelope: &Envelope) -> Result<String> {

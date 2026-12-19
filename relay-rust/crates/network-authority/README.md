@@ -52,11 +52,13 @@ response confirms acceptance. Its timeout is 15 seconds.
 2. Inspect the signed descriptor, confirm the alias, location, roles and capacity, and enroll. The authority verifies the issuer and authority origin, binds the alias permanently and signs the directory with the new node listed as **Canary**. Submitting the same settings again preserves its state and directory revision.
 3. Wait for a heartbeat confirming the policy, [test the advertised services](../../../deploy/network/operations.md#test-a-new-node), then choose **Activate**. A Canary can fill a vacant registration slot or take over when all initial Active candidates fail before link publication.
 
-The authority serves the signed head at `/.well-known/windshare-network`. A transaction records directory changes before delivery to KV. The console shows the signed generation and serial, pending KV delivery and certificate expiry. Alarms retry pending writes, and an hourly pass reconciles KV and renews the 90-day directory near expiry. See the [directory export guide](../../../deploy/network/README.md) for Git history and embedded releases.
+The authority serves the signed head at `/.well-known/windshare-network`. A transaction records directory changes before delivery to KV. The console shows directory and certificate expiry, the current revision’s KV write time or pending delivery, and consecutive write failures. Once fast retries run out, the hourly reconciliation still repairs KV and renews the 90-day directory near expiry. See the [directory export guide](../../../deploy/network/README.md) for Git history and embedded releases.
 
 ## Fleet operations
 
 **Drain** stops fresh relay registrations while existing shares can resume and accept receivers. **Disable** withdraws all advertised services. **Remove** retires a disabled node and retains its policy version and permanent alias. Disable and removal require a fresh confirmation of the current policy and zero resident shares, or an explicit early cutoff. Activate can restore a Canary, draining or disabled node. STUN-only nodes always refuse new relay registrations.
+
+**Nodes → Service API** covers the last 15 minutes of account, device and node requests handled by this Durable Object. Counts reset on restart and exclude admin traffic and edge rejections. New accounts exclude retries and recovery.
 
 Visible node views refresh every minute. The console flags heartbeats older than three minutes and policies awaiting application. **Recent refusals** counts rejected admissions between the last two valid heartbeats. **Pool pressure** indicates current occupancy at a limit. For binary updates, follow the [host upgrade procedure](../../../deploy/network/operations.md#official-node-upgrades).
 

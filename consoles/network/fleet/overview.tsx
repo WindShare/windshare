@@ -6,6 +6,7 @@ import { networkCopy } from '../locales'
 import type { LoadInterval, ReceivedSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric } from './metrics'
+import { PublicationAlerts, ServiceActivity } from './service'
 
 const issueTones = {
   heartbeatOverdue: 'danger',
@@ -46,7 +47,7 @@ export function FleetOverview({ summary, snapshot }: {
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { directory, account_count, node_page } = snapshot
+  const { directory, activity, account_count, node_page } = snapshot
   const { enabled, fresh, load, bandwidth, versionCount, reportingRelays, relays } = summary
   const complete = node_page.next_cursor === null
   const expiry = directory.expiring_certificates
@@ -71,15 +72,18 @@ export function FleetOverview({ summary, snapshot }: {
       {reportingRelays < relays && <Badge>{t.relayCoverage(reportingRelays, relays)}</Badge>}
       {bandwidth && bandwidth.sampledRelays < reportingRelays && <Badge>{t.egressCoverage(bandwidth.sampledRelays, relays)}</Badge>}
       {versionCount > 1 && <Badge tone="info">{complete ? t.multipleVersions(versionCount) : t.multipleLoadedVersions(versionCount)}</Badge>}
-      {directory.kv_sync_pending && <Badge tone="warning">{t.kvSyncPending}</Badge>}
+      <PublicationAlerts directory={directory} />
       {expiry.directory !== null && <Badge tone="warning">{t.directoryCertExpiry} · <DateStamp millis={expiry.directory * 1000} /></Badge>}
       {expiry.ticket !== null && <Badge tone="warning">{t.ticketCertExpiry} · <DateStamp millis={expiry.ticket * 1000} /></Badge>}
     </div>
-    {node_page.entries.length > 0 && <dl className="panel node-overview fleet-overview" aria-label={t.networkOverview}>
-      {metrics.map(metric => <div key={metric.icon} title={metric.title}>
-        <dt><span className="metric-icon"><Icon name={metric.icon} /></span>{metric.label}</dt>
-        <dd>{metric.value}</dd>
-      </div>)}
-    </dl>}
+    <div className="panel">
+      {node_page.entries.length > 0 && <dl className="node-overview fleet-overview" aria-label={t.networkOverview}>
+        {metrics.map(metric => <div key={metric.icon} title={metric.title}>
+          <dt><span className="metric-icon"><Icon name={metric.icon} /></span>{metric.label}</dt>
+          <dd>{metric.value}</dd>
+        </div>)}
+      </dl>}
+      <ServiceActivity activity={activity} directory={directory} />
+    </div>
   </>
 }

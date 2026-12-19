@@ -202,7 +202,11 @@ impl Authority<Memory, Clock> {
         let mut issuance = std::mem::take(&mut self.environment.work_issuance);
         let outcome = self.register_account(source, request, &mut issuance);
         self.environment.work_issuance = issuance;
-        outcome
+        outcome.map(|result| match result {
+            RegistrationOutcome::Created(session) | RegistrationOutcome::Existing(session) => {
+                session
+            }
+        })
     }
 
     fn seed_node(&mut self, id: [u8; 32], zone: Zone, region: &str) -> Node {

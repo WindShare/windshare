@@ -149,6 +149,9 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.notDeepEqual(recovered.credential, completed.credential);
   const afterRecovery = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
   assert.equal(afterRecovery.account_count, 2);
+  assert.equal(afterRecovery.activity.accounts_created, 2);
+  assert.equal(afterRecovery.activity.total.rate_limited, 1);
+  assert.equal(afterRecovery.activity.total.server_errors, 0);
   // Recovery spends a registration slot, but the issued device can still retry.
   const limited = await register(undefined, undefined, {
     clientSecret: randomBytes(32).toString('base64url'), source: recoverySource, status: 429,
@@ -191,5 +194,11 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.deepEqual(restored.value.account, completed.account);
   assert.deepEqual(restored.value.credential, completed.credential);
   assert.equal(restored.value.profile.email, alice.email);
+  const restarted = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
+  assert.equal(restarted.account_count, 2);
+  assert.equal(restarted.activity.accounts_created, 0);
+  assert.deepEqual(restarted.activity.total, {
+    requests: 4, server_errors: 2, rate_limited: 0, challenges: 0, other_4xx: 1,
+  });
   assert.equal(delivered, beforeRetry);
 });

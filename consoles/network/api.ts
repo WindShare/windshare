@@ -3,7 +3,7 @@ import { networkCopy } from './locales'
 import { request, RequestError, type FaultMessage } from '../ui/request'
 import { decode, encode } from './identity'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
-import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
+import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
 
 function nodeHttpStatus(fault: Readonly<Record<string, unknown>>): Message {
   const status = typeof fault.status === 'number' && Number.isInteger(fault.status) ? fault.status : null
@@ -79,7 +79,7 @@ export class AuthorityClient {
     }
   }
   fleet = (signal: AbortSignal) =>
-    this.read<NodePage & Pick<Snapshot, 'directory' | 'account_count'>>('nodes', signal)
+    this.read<NodePage & Overview>('nodes', signal)
   nodes = (after: string, signal: AbortSignal) =>
     this.read<NodePage>('nodes?after=' + encodeURIComponent(after), signal)
   community = (signal: AbortSignal) =>

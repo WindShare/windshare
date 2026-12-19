@@ -95,7 +95,7 @@ test('a manual read replaces the pending timer and is shared with another caller
 test('refresh follows new page boundaries only as far as the operator loaded', async () => {
   const cursors = []
   const api = {
-    fleet: async () => ({ directory: {}, account_count: 21, entries: ['A'], next_cursor: 'A' }),
+    fleet: async () => ({ directory: {}, activity: { accounts_created: 2 }, account_count: 21, entries: ['A'], next_cursor: 'A' }),
     nodes: async after => {
       cursors.push(after)
       return { entries: ['B'], next_cursor: 'B' }
@@ -108,6 +108,7 @@ test('refresh follows new page boundaries only as far as the operator loaded', a
   assert.deepEqual(cursors, ['A'])
   assert.deepEqual(both.node_page, { entries: ['A', 'B'], next_cursor: 'B' })
   assert.equal(both.account_count, 21)
+  assert.equal(both.activity.accounts_created, 2)
   api.nodes = async () => { throw new Error('page unavailable') }
   await assert.rejects(readFleet(api, 2, signal), /page unavailable/)
   api.fleet = async () => ({ entries: ['A'], next_cursor: null })
