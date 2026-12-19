@@ -53,7 +53,8 @@ describe('public wall text', () => {
   it('sends common bare domains to review in either field without requiring a URL scheme', () => {
     for (const text of [
       'example.com/ad', '支持：Donate.Example.CN！', '（ＥＸＡＭＰＬＥ．ＯＲＧ）',
-      'example.net', 'example.NET', 'Node.js 和 example.com', 't.me/channel', 'bit.ly/a', 't.me', '…example.com/ad',
+      'example.com', 'example.CN', 'promo.example.net', 'Node.js 和 example.com',
+      't.me/channel', 'bit.ly/a', 't.me', '…example.com/ad',
     ]) {
       const pending = { kind: 'pending_review', reason: 'url_detected' }
       expect(classify(text, null)).toEqual(pending)
@@ -79,12 +80,31 @@ describe('public wall text', () => {
     }
   })
 
+  it('publishes software identifiers without requiring a dictionary of names', () => {
+    for (const text of ['Akka.NET', 'akka.net', 'Ａｋｋａ．ＮＥＴ', 'UnlistedFramework.NET', '支持 NewLibrary.Net！']) {
+      expect(classify(text, null), text).toEqual({ kind: 'published' })
+      expect(classify(null, text), text).toEqual({ kind: 'published' })
+    }
+  })
+
+  it('ignores spacing around list separators for every ambiguous suffix', () => {
+    for (const name of ['System.IO', 'Akka.NET', 'Writer.app', 'Alice.Dev', 'Artist.me']) {
+      for (const slash of ['/', ' / ', '/ ', ' /', '／']) {
+        const text = name + slash + 'React'
+        expect(classify(text, null), text).toEqual({ kind: 'published' })
+        expect(classify(null, text), text).toEqual({ kind: 'published' })
+      }
+    }
+  })
+
   it('still reviews independent links, URL details and contacts alongside technology names', () => {
     for (const text of [
-      'https://asp.net/C#', 'www.socket.io/React', 'ASP.NET/C# 和 example.net',
+      'https://asp.net/C#', 'www.socket.io/React', 'ASP.NET/C# 和 example.org',
       'Socket.IO/React t.me/channel', 'asp.net/React?ref=wall', 'socket.io/chat#invite',
       'example.com/C#', 'promo.asp.net', 'ASP.NET:8080', 'example.me#-deal',
       'asp.net/assets/index.html', 'socket.io/v4/client-api', 'paint.net/download',
+      'https://Akka.NET', 'System.IO/React?ref=wall', 'docs.akka.net', 'System.IO/React，访问 example.com',
+      'Akka.NET t.me/channel', 'System.IO/assets/main.js', 'Akka.NET/bundle.js',
     ]) {
       expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     }
@@ -93,6 +113,9 @@ describe('public wall text', () => {
     expect(classify(null, 'ASP.NET/C# 13812345678')).toEqual(contact)
     const prefix = 'ASP.NET/C#'.padEnd(MAX_MESSAGE_CODEPOINTS - 5, '谢')
     expect(classify(null, prefix + 'bob@example.org')).toEqual(contact)
+    expect(classify('Akka.NET', 'System.IO/React bob@example.net')).toEqual(contact)
+    const namePrefix = 'System.IO/React'.padEnd(MAX_DISPLAY_NAME_CODEPOINTS - 5, '谢')
+    expect(classify(namePrefix + '13812345678', 'Akka.NET')).toEqual(contact)
   })
 
   it('preserves phone boundaries before compatibility normalization and detects full-width contacts', () => {
@@ -127,6 +150,7 @@ describe('public wall text', () => {
       'Node.js/React', 'Vue.js/Vite', 'Socket.IO/Node.js.',
       'WindShare.app/Contents/MacOS', '/Applications/WindShare.app/Contents/MacOS/WindShare',
       'Alice.Dev', 'Alice.Me', 'alice.dev', 'windshare.app', '如何打开 WindShare.app？谢谢', 'ASP.Net',
+      'Example.NET', 'EXAMPLE.NET', 'example.net', 'example.NET', 'ASP.NET/C# 和 example.net',
     ]) {
       expect(classify(text, '支持！'), text).toEqual({ kind: 'published' })
       expect(classify(null, text), text).toEqual({ kind: 'published' })
@@ -134,7 +158,7 @@ describe('public wall text', () => {
     for (const text of [
       'example.app/download', 'Alice.Dev?ref=test', 'example.io:8080', 'alice.me#info',
       'ASP.NET/docs', 'www.windshare.app', 'https://alice.dev', 'promo.example.dev',
-      'Example.NET', 'EXAMPLE.NET', 'example.net', 'example.io/script.js', 'socket.io/docs',
+      'www.Example.NET', 'EXAMPLE.NET:8080', 'example.net?ref=wall', 'example.io/script.js', 'socket.io/docs',
       'https://WindShare.app/Contents/MacOS', 'asp.net core 和 example.com',
     ]) {
       expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
