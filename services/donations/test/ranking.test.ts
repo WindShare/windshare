@@ -139,9 +139,30 @@ describe('top supporters ranking semantics', () => {
     expect(key('Ａlice 👩‍💻  ' + england)).toBe(key('alice 👩‍💻 ' + england))
   })
 
+  it('preserves assigned Han variants, including supplementary bases and selectors', () => {
+    const key = normalizeSupporterNameKey
+    expect(key('葛\u{E0100}野')).not.toBe(key('葛\u{E0101}野'))
+    expect(key('葛\u{E0100}野')).not.toBe(key('葛野'))
+    expect(key('神\uFE00')).not.toBe(key('神'))
+    expect(key('者\uFE02')).not.toBe(key('者\uFE01'))
+    expect(key('\u{20000}\u{E0102}')).not.toBe(key('\u{20000}'))
+    expect(key('  Ａ葛\u{E0101}野  👩‍💻')).toBe(key('a葛\u{E0101}野 👩‍💻'))
+  })
+
+  it('does not give a name another slot for unassigned or misplaced selectors', () => {
+    const key = normalizeSupporterNameKey
+    expect(key('神\uFE01')).toBe(key('神'))
+    expect(key('阿明\u{E0104}')).toBe(key('阿明'))
+    expect(key('阿明\u{E01EF}')).toBe(key('阿明'))
+    expect(key('\u{20000}\u{E0103}')).toBe(key('\u{20000}'))
+    expect(key('葛\u2063\u{E0100}野')).toBe(key('葛野'))
+    expect(key('葛\u{E0100}\u{E0101}野')).toBe(key('葛\u{E0100}野'))
+    expect(key('葛\uFE0F野')).toBe(key('葛野'))
+  })
+
   it('ignores stray formatting without flattening meaningful text', () => {
     const key = normalizeSupporterNameKey
-    for (const mark of ['\u200C', '\u200D', '\uFE0E', '\uFE0F', '\u{E0067}', '\u{E007F}']) {
+    for (const mark of ['\u200C', '\u200D', '\uFE0E', '\uFE0F', '\uFE00', '\u{E0100}', '\u{E0067}', '\u{E007F}']) {
       expect(key('Al' + mark + 'ice 👩‍💻')).toBe(key('Alice 👩‍💻'))
       expect(key(mark)).toBeNull()
     }

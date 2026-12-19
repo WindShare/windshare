@@ -4,9 +4,10 @@ import {
   type KnownCurrency,
   type PublicWallEntry,
 } from '../model'
+import { HAN_VARIANTS, HAN_VARIANTS_REVISION } from './han-variants.generated'
 
 const MAX_RANKABLE_MINOR_DIGITS = 4
-const RANKING_RULE_VERSION = 4
+const RANKING_RULE_VERSION = 5
 
 // Fixed reference micro-USD per 1 major currency unit, used solely to establish a
 // stable cross-currency ordering for Top Supporters without rewriting original amounts.
@@ -35,6 +36,7 @@ function compareCodeUnitStrings(a: string, b: string): number {
 // changes to name matching, FX rates, or the limit trigger automatic rebuilds.
 export const RANKING_RULE_SIGNATURE = [
   `v${RANKING_RULE_VERSION}`,
+  `han=${HAN_VARIANTS_REVISION}`,
   `limit=${TOP_SUPPORTERS_LIMIT}`,
   `maxDigits=${MAX_RANKABLE_MINOR_DIGITS}`,
   ...Object.entries(REFERENCE_MICRO_USD_PER_MAJOR)
@@ -78,15 +80,31 @@ const ARABIC_LETTER = String.raw`[\p{Letter}&&\p{Script=Arabic}]`
 
 // Match whole display sequences first. A loose joiner, selector or tag must
 // never give an otherwise identical name a second slot on the wall.
-const SUPPORTER_NAME_PARTS = new RegExp([
+const NAME_FORMATTING = new RegExp([
   // RGI covers emoji-style variants, joined emoji and tagged flags. A request
   // for text style only changes the default on emoji-style pictographs.
   String.raw`[\p{Extended_Pictographic}&&\p{Emoji_Presentation}]\uFE0E`,
   String.raw`\p{RGI_Emoji}`,
   // Persian names can rely on an explicit break between cursive letters.
   String.raw`(?<=${ARABIC_LETTER}\p{Mark}*)\p{Join_Control}(?=${ARABIC_LETTER})`,
-  String.raw`\P{Default_Ignorable_Code_Point}`,
+  // Only the original adjacent pair may request a glyph. Removing stray
+  // characters first could manufacture a variant the donor never entered.
+  String.raw`(\p{Unified_Ideograph})(\p{Variation_Selector})`,
+  String.raw`(\p{Default_Ignorable_Code_Point})`,
 ].join('|'), 'gv')
+
+function foldNameFormatting(
+  sequence: string,
+  ideograph: string | undefined,
+  selector: string | undefined,
+  stray: string | undefined,
+): string {
+  if (stray !== undefined) return ''
+  if (ideograph === undefined || selector === undefined) return sequence
+  const assigned = HAN_VARIANTS.some(([selectors, bases]) =>
+    selectors.includes(selector) && bases.includes(ideograph))
+  return assigned ? sequence : ideograph
+}
 
 const WIDTH_FORMS = /[\uFF01-\uFFEE]/gu
 // Halfwidth jamo have gaps in code point order, but their width counterparts are contiguous.
@@ -105,7 +123,7 @@ function foldWidth(form: string): string {
 export function normalizeSupporterNameKey(displayName: string | null): string | null {
   if (displayName === null) return null
   const name = HAS_IGNORABLE.test(displayName)
-    ? displayName.match(SUPPORTER_NAME_PARTS)?.join('') ?? ''
+    ? displayName.replace(NAME_FORMATTING, foldNameFormatting)
     : displayName
   // Compose across width boundaries (e.g. a fullwidth letter and its accent)
   // without collapsing superscripts or enclosed symbols elsewhere in the name.
