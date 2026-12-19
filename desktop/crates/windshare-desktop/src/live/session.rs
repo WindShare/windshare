@@ -1,6 +1,7 @@
 use super::host_store::{HostChange, HostStore, host_share_state};
 use crate::{
     desktop::Desktop,
+    feedback::ToastAction,
     flow_state::ShareRun,
     localization::{Text, language},
     model::{Overlay, Page, ShareSource},
@@ -320,7 +321,7 @@ impl Desktop {
         {
             self.notify_with_action(
                 Text::AccountLoginAttention,
-                Some((
+                Some(ToastAction::Dispatch(
                     Text::ViewAccount,
                     Icon::User,
                     crate::model::Action::SettingsSection(crate::model::SettingsSection::Account),

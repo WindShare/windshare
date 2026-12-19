@@ -1,7 +1,7 @@
 use crate::localization::{LanguageSettings, Text};
 use crate::{
     desktop::Desktop,
-    feedback::ErrorScope,
+    feedback::{ErrorScope, ToastAction},
     flow_state::{
         COPY_FEEDBACK_MS, CopyFeedback, CopyTarget, LinkFeedback, RECEIVE_OPEN_MS, RECEIVE_SAVE_MS,
         ReceiveFlow, SampleBundle, ShareFlow,
@@ -187,13 +187,6 @@ impl Desktop {
             Action::SetReceiveConnectivity(choice) => {
                 crate::preferences::select_receive_connectivity(choice, cx);
             }
-            Action::RevealLastReceived => {
-                if let Some(target) = self.last_completed_receive_path.clone() {
-                    self.reveal_received_path(&target, cx);
-                } else {
-                    self.navigate(Page::Transfers, window, cx);
-                }
-            }
             Action::Toast(message) => self.notify(message, cx),
         }
         cx.notify();
@@ -288,7 +281,11 @@ impl Desktop {
         match kind {
             StopKind::Stop => self.notify_with_action(
                 Text::SharingStoppedToast,
-                Some((Text::ShareAgain, Icon::Refresh, Action::ShareAgain(id))),
+                Some(ToastAction::Dispatch(
+                    Text::ShareAgain,
+                    Icon::Refresh,
+                    Action::ShareAgain(id),
+                )),
                 cx,
             ),
             StopKind::Cancel => self.notify(Text::ShareCancelledToast, cx),

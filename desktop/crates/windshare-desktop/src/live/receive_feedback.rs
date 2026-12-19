@@ -1,6 +1,6 @@
 use crate::{
     desktop::Desktop,
-    feedback::{DownloadSummary, ToastMessage},
+    feedback::{DownloadSummary, ToastAction, ToastMessage},
     localization::Text,
     model::{Action, Page},
 };
@@ -72,10 +72,9 @@ impl Desktop {
         let message = match feedback {
             DownloadFeedback::None => return,
             DownloadFeedback::Single(DownloadNotice::Completed(target)) => {
-                self.last_completed_receive_path = Some(target.to_owned());
                 self.notify_with_action(
                     Text::DownloadCompletedToast,
-                    Some((Text::OpenFolder, Icon::Folder, Action::RevealLastReceived)),
+                    Some(ToastAction::RevealReceived(target.into())),
                     cx,
                 );
                 return;
@@ -97,7 +96,7 @@ impl Desktop {
         };
         self.notify_with_action(
             message,
-            Some((
+            Some(ToastAction::Dispatch(
                 Text::ViewTransfers,
                 Icon::Activity,
                 Action::Navigate(Page::Transfers),

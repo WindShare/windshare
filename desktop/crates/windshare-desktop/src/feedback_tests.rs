@@ -1,6 +1,6 @@
 use super::{
     ACTION_TOAST_DURATION_SECS, ErrorAlert, ErrorMessage, ErrorScope, ShellFeedback,
-    TOAST_DURATION_SECS,
+    TOAST_DURATION_SECS, ToastAction,
 };
 use crate::{
     live::{ActivationError, SubmissionError},
@@ -30,7 +30,11 @@ fn toast_respects_notifications_setting_and_ignores_stale_expiry() {
     let (second_id, second_duration) = feedback
         .show_toast(
             Text::SharingStoppedToast,
-            Some((Text::ShareAgain, Icon::Refresh, Action::ShareAgain(1))),
+            Some(ToastAction::Dispatch(
+                Text::ShareAgain,
+                Icon::Refresh,
+                Action::ShareAgain(1),
+            )),
             true,
         )
         .expect("action toast");
@@ -46,6 +50,38 @@ fn toast_respects_notifications_setting_and_ignores_stale_expiry() {
     assert!(feedback.expire_toast(second_id));
     assert!(feedback.toast().is_none());
     assert!(feedback.is_empty());
+}
+
+#[test]
+fn muted_completions_cannot_retarget_a_visible_download_or_revive_a_cleared_one() {
+    let mut feedback = ShellFeedback::default();
+    let complete = |feedback: &mut ShellFeedback, target: &str, enabled| {
+        feedback.show_toast(
+            Text::DownloadCompletedToast,
+            Some(ToastAction::RevealReceived(target.into())),
+            enabled,
+        )
+    };
+
+    let (first_id, _) = complete(&mut feedback, "first", true).unwrap();
+    assert!(complete(&mut feedback, "muted", false).is_none());
+    let first = feedback.toast().expect("first completion is still visible");
+    assert_eq!(first.id, first_id);
+
+    let (next_id, _) = complete(&mut feedback, "next", true).unwrap();
+    assert!(!feedback.expire_toast(first_id));
+    let next = feedback.toast().expect("new completion replaced the first");
+    assert_eq!(next.id, next_id);
+    for (toast, expected) in [(first, "first"), (next, "next")] {
+        let Some(ToastAction::RevealReceived(target)) = toast.action else {
+            panic!("missing download target");
+        };
+        assert_eq!(&*target, expected);
+    }
+
+    assert!(feedback.clear_toast());
+    assert!(complete(&mut feedback, "silent", false).is_none());
+    assert!(feedback.toast().is_none());
 }
 
 #[test]

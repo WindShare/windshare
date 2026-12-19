@@ -10,7 +10,7 @@ use gpui::{
     Animation, AnimationExt, Context, Div, MouseButton, Role, Window, ease_out_quint, prelude::*,
     px,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
 mod host;
@@ -80,11 +80,45 @@ impl ToastMessage {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Toast {
-    pub id: usize,
-    pub message: ToastMessage,
-    pub action: Option<(Text, Icon, Action)>,
+#[derive(Clone)]
+pub enum ToastAction {
+    Dispatch(Text, Icon, Action),
+    // The transfer may be dismissed or retried while its completion is still visible.
+    RevealReceived(Arc<str>),
+}
+
+impl ToastAction {
+    fn button(self, toast_id: usize, locale: Language, cx: &Context<Desktop>) -> Button {
+        let id = ("toast-action", toast_id);
+        match self {
+            Self::Dispatch(label, symbol, action) => Desktop::button(
+                id,
+                locale.text(label),
+                symbol,
+                ButtonStyle::Quiet,
+                action,
+                cx,
+            ),
+            Self::RevealReceived(target) => Button::new(id, locale.text(Text::OpenFolder))
+                .icon(Icon::Folder)
+                .style(ButtonStyle::Quiet)
+                .on_press(cx.listener(move |this, (), _, cx| {
+                    tracing::info!(
+                        operation = "desktop.reveal_received",
+                        session = std::process::id(),
+                        toast_id,
+                    );
+                    this.reveal_received_path(&target, cx);
+                })),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Toast {
+    id: usize,
+    message: ToastMessage,
+    action: Option<ToastAction>,
 }
 
 /// Actionable error payload rendered in the active desktop language on every frame.
@@ -224,8 +258,8 @@ impl ShellFeedback {
         self.toast.is_none() && self.local_error.is_none() && self.host_failures.is_empty()
     }
 
-    pub const fn toast(&self) -> Option<Toast> {
-        self.toast
+    fn toast(&self) -> Option<Toast> {
+        self.toast.clone()
     }
 
     const fn local_error(&self) -> Option<&ErrorAlert> {
@@ -235,7 +269,7 @@ impl ShellFeedback {
     pub fn show_toast(
         &mut self,
         message: impl Into<ToastMessage>,
-        action: Option<(Text, Icon, Action)>,
+        action: Option<ToastAction>,
         notifications_enabled: bool,
     ) -> Option<(usize, Duration)> {
         if !notifications_enabled {
@@ -257,7 +291,7 @@ impl ShellFeedback {
     }
 
     pub fn expire_toast(&mut self, id: usize) -> bool {
-        if self.toast.is_some_and(|current| current.id == id) {
+        if self.toast.as_ref().is_some_and(|current| current.id == id) {
             self.toast = None;
             true
         } else {
@@ -265,7 +299,7 @@ impl ShellFeedback {
         }
     }
 
-    pub const fn clear_toast(&mut self) -> bool {
+    pub fn clear_toast(&mut self) -> bool {
         self.toast.take().is_some()
     }
 
@@ -327,7 +361,7 @@ impl Desktop {
     pub fn notify_with_action(
         &mut self,
         message: impl Into<ToastMessage>,
-        action: Option<(Text, Icon, Action)>,
+        action: Option<ToastAction>,
         cx: &mut Context<Self>,
     ) {
         let enabled = cx
@@ -349,7 +383,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub const fn clear_toast(&mut self) {
+    pub fn clear_toast(&mut self) {
         self.feedback.clear_toast();
     }
 
@@ -449,7 +483,7 @@ impl Desktop {
         to: Page,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, _, Action::Navigate(target))) =
+        if let Some(ToastAction::Dispatch(_, _, Action::Navigate(target))) =
             self.feedback.toast().and_then(|toast| toast.action)
             && target == to
         {
@@ -595,7 +629,7 @@ impl Desktop {
                             .text_color(theme.accent_text()),
                     ),
             )
-            .when_some(toast.action, |el, (label, symbol, action)| {
+            .when_some(toast.action, |el, action| {
                 el.child(
                     gpui::div()
                         .ml(px(16.))
@@ -604,17 +638,7 @@ impl Desktop {
                         .h(px(16.))
                         .bg(theme.notification_border()),
                 )
-                .child(
-                    Self::button(
-                        ("toast-action", toast.id),
-                        locale.text(label),
-                        symbol,
-                        ButtonStyle::Quiet,
-                        action,
-                        cx,
-                    )
-                    .compact(),
-                )
+                .child(action.button(toast.id, locale, cx).compact())
             })
             .with_animation(
                 ("toast", toast.id),
