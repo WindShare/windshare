@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, expectTypeOf, it } from 'vitest'
 import {
   MAX_DISPLAY_NAME_CODEPOINTS,
   MAX_MESSAGE_CODEPOINTS,
   MIN_PUBLIC_USD_MINOR,
   defaultDonationConfig,
+  type WallSubmission,
 } from '../src/model'
 import { sanitizeAndTruncatePlainText } from '../src/sanitize'
 import { preparePublicSubmission } from '../src/wall/review'
@@ -25,6 +26,30 @@ function classify(displayName: string | null, message: string | null) {
 }
 
 describe('public wall text', () => {
+  it('keeps the reviewed text and decision together through submission', () => {
+    const email = 'alice@example.org'
+    const prepared = preparePublicSubmission('Alice', 'Thanks')
+    const unchecked = { kind: 'public', displayName: null, message: email, reviewReason: null } as const
+    expectTypeOf(unchecked).not.toExtend<WallSubmission>()
+    expectTypeOf({ ...prepared, message: email }).not.toExtend<WallSubmission>()
+    expectTypeOf({ ...prepared, reviewReason: null }).not.toExtend<WallSubmission>()
+    expectTypeOf({ kind: 'private', displayName: 'Alice' } as const).not.toExtend<WallSubmission>()
+    expectTypeOf({ kind: 'private', message: email } as const).not.toExtend<WallSubmission>()
+    expectTypeOf({ kind: 'private', reviewReason: null } as const).not.toExtend<WallSubmission>()
+
+    expect(Reflect.set(prepared, 'message', email)).toBe(false)
+    expect(preparePublicSubmission('Alice', email).reviewReason).toBe('pii_detected')
+  })
+
+  it('distinguishes identical visible text with different contact evidence before clipping', () => {
+    const prefix = '1381234567'.padStart(MAX_MESSAGE_CODEPOINTS, '谢')
+    const clipped = preparePublicSubmission(null, prefix + '8')
+    const exact = preparePublicSubmission(null, prefix)
+    expect(clipped.message).toBe(exact.message)
+    expect(clipped.reviewReason).toBe('pii_detected')
+    expect(exact.reviewReason).toBeNull()
+  })
+
   it('sends common bare domains to review in either field without requiring a URL scheme', () => {
     for (const text of [
       'example.com/ad', '支持：Donate.Example.CN！', '（ＥＸＡＭＰＬＥ．ＯＲＧ）',

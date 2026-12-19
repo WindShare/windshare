@@ -69,10 +69,12 @@ export function preparePublicSubmission(
   const displayName = truncateForDisplay(name, MAX_DISPLAY_NAME_CODEPOINTS)
   const message = truncateForDisplay(note, MAX_MESSAGE_CODEPOINTS)
   const nameReason = reviewField(name, displayName)
-  return {
+  // The visible prefix alone cannot reproduce a review that used the clipped suffix.
+  const submission: Readonly<PublicWallSubmission> = {
     kind: 'public',
     displayName,
     message,
     reviewReason: nameReason === 'url_detected' ? nameReason : reviewField(note, message) ?? nameReason,
   }
+  return Object.freeze(submission) as PublicWallSubmission
 }

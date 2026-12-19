@@ -163,15 +163,27 @@ export type VisibilityTransitionResult =
   | { readonly ok: true; readonly next: WallVisibility }
   | { readonly ok: false; readonly code: 'private_donor_immutable' | 'invalid_transition' }
 
-// Public consent allows evaluation under the wall policy. Private submissions carry no donor text.
-export interface PublicWallSubmission {
+// Object spread drops private members, so a copy with edited text needs a fresh
+// review. This type-only marker keeps the RPC payload a plain object.
+declare class PublicWallSubmission {
+  private readonly preparedByWallReview: never
   readonly kind: 'public'
   readonly displayName: string | null
   readonly message: string | null
   readonly reviewReason: TextReviewReason | null
 }
 
-export type WallSubmission = PublicWallSubmission | { readonly kind: 'private' }
+export type { PublicWallSubmission }
+
+interface PrivateWallSubmission {
+  readonly kind: 'private'
+  readonly displayName?: never
+  readonly message?: never
+  readonly reviewReason?: never
+}
+
+// Public consent still leaves publication subject to the wall policy.
+export type WallSubmission = PublicWallSubmission | PrivateWallSubmission
 
 export interface CommitDonationInput {
   readonly provider: DonationProvider

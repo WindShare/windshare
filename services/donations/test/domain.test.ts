@@ -310,12 +310,15 @@ describe('provider protocol signing, parsing, and outbound adapters', () => {
     expect(parseKofiFormDataObject('data=not-json')).toBeNull()
     expect(parseKofiFormDataObject('data=[]')).toBeNull()
 
-    const parsed = parseKofiWebhookPayload(rawObject)
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) throw new Error('expected valid Ko-fi payload')
-    expect('email' in parsed.payload).toBe(false)
-    expect('verificationToken' in parsed.payload).toBe(false)
-    expect(parsed.payload.isPublic).toBe(false)
+    for (const consent of [false, undefined, 'true']) {
+      const parsed = parseKofiWebhookPayload({ ...rawObject, is_public: consent })
+      if (!parsed.ok) throw new Error('expected valid Ko-fi payload')
+      expect(parsed.payload.isPublic).toBe(false)
+      expect(parsed.payload).not.toHaveProperty('email')
+      expect(parsed.payload).not.toHaveProperty('verificationToken')
+      expect(parsed.payload).not.toHaveProperty('fromName')
+      expect(parsed.payload).not.toHaveProperty('message')
+    }
     expect(isSupportedKofiType('Donation')).toBe(true)
     expect(isSupportedKofiType('Tip')).toBe(true)
     expect(isSupportedKofiType('Subscription')).toBe(true)
