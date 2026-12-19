@@ -392,20 +392,32 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 	if service.validTicket(record) && service.currentGenerationLocked(record) {
 		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Bearer: record.Ticket}
 	}
+	wait := share.accountWaitLocked(identity, record)
 	if identity == attributionPending && share.allowsAnonymousFallbackLocked(record) {
-		switch source.anonymousPolicyLocked(node) {
+		policy := source.anonymousPolicyLocked(node)
+		// The CLI can cancel the share on a user-action result. Only that
+		// decision needs a wakeup even when the first probe fails.
+		if wait.State == serviceauthority.AdmissionUserActionRequired && source.discover && policy == nodeAnonymousUnknown {
+			policy = service.nodes.initialPolicy(source.address, node)
+		}
+		switch policy {
 		case nodeAnonymousPermitted:
 			return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Anonymous: true}
 		case nodeAnonymousDiscovering:
 			return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: service.changed}
 		}
 	}
+	if wait.State == serviceauthority.AdmissionExpired && !record.sameDevice(service.record) {
+		service.refreshCredentialLocked(share.credential)
+	}
+	return wait
+}
+
+func (share *ShareAuthorization) accountWaitLocked(identity shareAttribution, record Record) serviceauthority.RegistrationAuthorization {
+	service := share.service
 	authorization := serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: service.changed}
 	switch {
 	case identity == attributionAccount || share.credential != nil && !record.sameDevice(service.record):
-		if !record.sameDevice(service.record) {
-			service.refreshCredentialLocked(share.credential)
-		}
 		authorization.State = serviceauthority.AdmissionExpired
 	case service.state == StorageError || service.state == RegistrationPaused:
 		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, &admissionFailure{Failure: service.issue}
@@ -473,9 +485,6 @@ func (source *Source) anonymousPolicyLocked(node Node) nodeAnonymousPolicy {
 	policy := service.nodes.policy(source.address, node)
 	if source.discover && policy != nodeAnonymousPermitted {
 		source.share.retainNodeLocked(source.address)
-		if service.state == RegistrationPaused && policy == nodeAnonymousUnknown {
-			return service.nodes.initialPolicy(source.address, node)
-		}
 	}
 	return policy
 }
