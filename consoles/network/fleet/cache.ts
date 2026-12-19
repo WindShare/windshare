@@ -24,6 +24,13 @@ function compareDirectory(a: DirectoryRevision, b: DirectoryRevision) {
   return a.generation - b.generation || a.serial - b.serial
 }
 
+// A second command can leave the signed head unchanged. Keep the first
+// receipt for a revision so delayed replies and no-ops cannot renew its checks.
+export function managedDirectory(current: DirectoryRevision | undefined, receipt: NodeReceipt) {
+  const { directory } = receipt.value
+  return current && compareDirectory(current, directory) >= 0 ? current : directory
+}
+
 // Delivery can fail again after a successful write (for example, during
 // drift repair). Only the authority's observation orders readings of one digest.
 function observeDirectory(cache: FleetCache, revision: DirectoryRevision, observation: number): FleetCache {

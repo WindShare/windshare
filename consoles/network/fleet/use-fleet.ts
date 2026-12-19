@@ -1,18 +1,41 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { useAction, type Feedback } from '../../ui/activity'
 import type { AuthorityClient } from '../api'
 import { networkCopy } from '../locales'
 import type { FleetAction, FleetSnapshot, NodeReading, NodeReceipt, NodeSnapshot } from '../model'
-import { committed, fleetObserved, fromFleet, nodeObserved, pageObserved } from './cache'
+import { committed, fleetObserved, fromFleet, managedDirectory, nodeObserved, pageObserved } from './cache'
+import { deliveryChecks } from './delivery-checks'
 import { readFleet } from './read'
+import { useNode } from './use-node'
 import { useMonitor } from './use-monitor'
 
 const LIST = 'fleet'
 const SUCCESS_MS = 5000
 type Operation = FleetAction['kind'] | 'enroll'
 
-export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching: boolean) {
+type FleetView = 'list' | { node: string } | undefined
+
+export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, view: FleetView) {
+  const [checks] = useState(() => deliveryChecks())
+  const fleet = useList(api, incoming, view === 'list')
+  const detail = useNode(api, fleet, typeof view === 'object' ? view.node : undefined)
+
+  // Enrollment navigates immediately. Start only once the receipt and the
+  // route have rendered together, so an old view cannot cancel the new head.
+  useLayoutEffect(() => {
+    if (fleet.lastManaged) checks.start(fleet.lastManaged)
+    return checks.stop
+  }, [checks, fleet.lastManaged])
+  useLayoutEffect(() => {
+    const read = view === 'list' ? async () => (await fleet.recheck())?.directory : detail?.recheck
+    checks.observe(fleet.cache.head, read)
+  })
+  return { fleet, detail }
+}
+
+function useList(api: AuthorityClient, incoming: FleetSnapshot, watching: boolean) {
   const [cache, setCache] = useState(() => fromFleet(incoming))
+  const [lastManaged, recordCommit] = useReducer(managedDirectory, undefined)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const paging = useAction()
   const pendingPage = useRef<AbortController | null>(null)
@@ -64,6 +87,7 @@ export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching
 
   function managed(receipt: NodeReceipt, operation: Operation, alias: string) {
     save(receipt)
+    recordCommit(receipt)
     setFeedback({ kind: 'success', message: {
       format: locale => networkCopy[locale].nodeCommitted[operation](alias),
     } })
@@ -75,9 +99,9 @@ export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching
   }
 
   return {
-    ...observation, cache, feedback, enrolled, managed, observed, policySaved: save,
+    ...observation, cache, lastManaged, feedback, enrolled, managed, observed, policySaved: save,
     loadMore, loading: paging.busy, pagingError: paging.feedback,
   }
 }
 
-export type Fleet = ReturnType<typeof useFleet>
+export type Fleet = ReturnType<typeof useList>

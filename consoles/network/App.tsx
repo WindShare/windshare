@@ -15,7 +15,6 @@ import { EnrollNode } from './onboarding'
 import type { Blocks, ReceivedSnapshot } from './model'
 import { Nodes } from './nodes'
 import { useFleet } from './fleet/use-fleet'
-import { useNode } from './fleet/use-node'
 import { Community } from './community'
 import { useCommunity } from './community/use-community'
 import { Accounts } from './accounts'
@@ -58,10 +57,9 @@ function Dashboard({ api, snapshot: incoming, resource }: {
 
   const communityResource = useCommunity(api, community)
   const nodes = !community && !policy && !accounts && !showingBlocks
-  const nodeList = nodes && page !== 'enroll' && page !== 'node'
-  const fleet = useFleet(api, incoming, nodeList)
+  const nodeView = page === 'node' ? { node: id ?? '' } : 'list'
+  const { fleet, detail } = useFleet(api, incoming, nodes && page !== 'enroll' ? nodeView : undefined)
   const snapshot = { ...incoming, blocks, account_count: fleet.cache.list.account_count }
-  const detail = useNode(api, fleet, page === 'node' ? id ?? '' : undefined)
   const access = { api, blocks, acceptBlocks }
 
   function refreshCurrent(): Promise<void> {

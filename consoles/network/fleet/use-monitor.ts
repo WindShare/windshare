@@ -12,7 +12,7 @@ interface MonitorOptions<T> {
 }
 
 export function useMonitor<T>({ scope, watching, receivedAt, read, accept }: MonitorOptions<T>) {
-  const current = useRef<{ scope: string; observer: ReturnType<typeof monitor> } | null>(null)
+  const current = useRef<{ scope: string; observer: ReturnType<typeof monitor<T>> } | null>(null)
   const [failure, setFailure] = useState<{ scope: string; error: Message } | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const initial = useEffectEvent(() => ({ receivedAt, watching }))
@@ -49,11 +49,14 @@ export function useMonitor<T>({ scope, watching, receivedAt, read, accept }: Mon
       setRefreshing(false)
     }
   }
+  function recheck() {
+    return current.current?.observer.recheck()
+  }
   function refreshAfterWrite(target: string) {
     if (current.current?.scope !== target) return
     setFailure(null)
     void current.current.observer.refreshAfterWrite()
   }
   const error = failure && failure.scope === scope ? failure.error : null
-  return { error, refreshing, refresh, refreshAfterWrite }
+  return { error, refreshing, refresh, refreshAfterWrite, recheck }
 }

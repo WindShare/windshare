@@ -31,6 +31,7 @@ export function useNode(api: AuthorityClient, fleet: Fleet, id?: string) {
   return {
     id, api, directory, node: key === undefined ? null : sample?.value && sample.value.node,
     error: observation.error, refresh: observation.refresh, refreshing: observation.refreshing,
+    recheck: async () => (await observation.recheck())?.value?.directory,
     policySaved: fleet.policySaved, managed,
   }
 }

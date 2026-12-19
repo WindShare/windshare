@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { managedDirectory } from '../network/fleet/cache.ts'
+import { deliveryChecks } from '../network/fleet/delivery-checks.ts'
 import { monitor } from '../network/fleet/monitor.ts'
 import { readFleet } from '../network/fleet/read.ts'
 
@@ -11,7 +13,7 @@ function observe(t, read, age = 0, watching = true) {
   const visibility = new EventTarget()
   const values = []
   const errors = []
-  const { stop, refresh, refreshAfterWrite, watch } = monitor({
+  const { stop, refresh, refreshAfterWrite, recheck, watch } = monitor({
     watching,
     receivedAt: age === null ? null : Date.now() - age, read,
     accept: value => values.push(value),
@@ -19,7 +21,7 @@ function observe(t, read, age = 0, watching = true) {
   }, visibility)
   t.after(stop)
   return {
-    values, errors, stop, refresh, refreshAfterWrite, watch,
+    values, errors, stop, refresh, refreshAfterWrite, recheck, watch, visibility,
     async tick(ms) {
       t.mock.timers.tick(ms)
       // Settle both the read and its scheduling callback before moving the clock.
@@ -112,6 +114,39 @@ test('an invalidated sample refreshes immediately and a committed write supersed
   assert.deepEqual(watch.errors, [])
 })
 
+test('extra reads retain the regular deadline and join a manual or scheduled read in either order', async t => {
+  const pending = Promise.withResolvers()
+  let reads = 0
+  const list = observe(t, async () => ++reads === 2 ? pending.promise : reads)
+  await list.tick(3000)
+  assert.equal(await list.recheck(), 1)
+  await list.tick(minute - 3001)
+  assert.equal(reads, 1)
+  const extra = list.recheck()
+  await list.tick(1)
+  assert.equal(reads, 2)
+  assert.equal(list.refresh(), extra)
+  pending.resolve(2)
+  await extra
+  await list.tick(minute - 1)
+  assert.equal(reads, 2)
+  const manual = list.refresh()
+  assert.equal(list.recheck(), manual)
+  await manual
+  await list.tick(minute)
+  assert.deepEqual(list.values, [1, 2, 3, 4])
+})
+
+test('a failed extra observation reports the outage without moving the next poll or doubling its backoff', async t => {
+  const list = observe(t, async () => { throw new Error('offline') })
+  await list.tick(3000)
+  assert.equal(await list.recheck(), undefined)
+  await list.tick(minute - 3000)
+  assert.equal(list.errors.length, 2)
+  await list.tick(2 * minute)
+  assert.equal(list.errors.length, 3)
+})
+
 test('refresh follows new page boundaries only as far as the operator loaded', async () => {
   const cursors = []
   const api = {
@@ -170,4 +205,131 @@ test('hidden tabs defer a committed change until visible, then list and detail s
   await list.tick(0)
   assert.equal(list.errors.length, 1)
   assert.equal(detail.values.at(-1), 'current')
+})
+
+const pendingHead = { generation: 1, serial: 1, digest: 'one', kv_delivery: { state: 'pending' } }
+const successor = { ...pendingHead, serial: 2, digest: 'two' }
+const receipt = (observation, directory = pendingHead) => ({ observation, value: { directory: { ...directory } } })
+
+function followDelivery(t, list) {
+  const checks = deliveryChecks(list.visibility)
+  t.after(checks.stop)
+  checks.observe(pendingHead, list.recheck)
+  let lastManaged
+  return {
+    ...checks,
+    committed(command) {
+      const next = managedDirectory(lastManaged, command)
+      if (next !== lastManaged) checks.start(next)
+      lastManaged = next
+    },
+  }
+}
+
+test('only a local commit starts two checks shared across detail and list, with no reset on another receipt for the same head', async t => {
+  const list = observe(t, async () => pendingHead)
+  const detail = observe(t, async () => pendingHead)
+  const checks = followDelivery(t, list)
+  await list.tick(15_000)
+  assert.equal(list.values.length, 0)
+  checks.committed(receipt(1))
+  await list.refreshAfterWrite()
+  await list.tick(2999)
+  checks.observe(pendingHead, detail.recheck)
+  assert.deepEqual(list.values, [pendingHead])
+  await list.tick(1)
+  assert.deepEqual(detail.values, [pendingHead])
+  checks.committed(receipt(2))
+  checks.observe(pendingHead, list.recheck)
+  await list.tick(9999)
+  assert.equal(list.values.length, 1)
+  await list.tick(1)
+  assert.equal(list.values.length, 2)
+  checks.committed(receipt(3))
+  await list.tick(15_000)
+  assert.equal(list.values.length, 2)
+  assert.equal(detail.values.length, 1)
+})
+
+test('the second delay begins when a slow first check confirms the target is still pending', async t => {
+  const first = Promise.withResolvers()
+  let reads = 0
+  const list = observe(t, () => ++reads === 1 ? first.promise : Promise.resolve(pendingHead))
+  const checks = followDelivery(t, list)
+  checks.committed(receipt(1))
+  await list.tick(3000)
+  await list.tick(12_000)
+  assert.equal(reads, 1)
+  first.resolve(pendingHead)
+  await list.tick(0)
+  await list.tick(9999)
+  assert.equal(reads, 1)
+  await list.tick(1)
+  assert.equal(reads, 2)
+})
+
+test('a different head or a non-pending observation ends checks, even before the first timer fires', async t => {
+  const list = observe(t, async () => pendingHead)
+  const outcomes = ['delivered', 'failed', 'unavailable'].map(state => ({ ...pendingHead, kv_delivery: { state } }))
+  for (const head of [...outcomes, successor]) {
+    const checks = followDelivery(t, list)
+    checks.committed(receipt(1))
+    checks.observe(head, list.recheck)
+    checks.observe(pendingHead, list.recheck)
+  }
+  for (const head of outcomes) followDelivery(t, list).committed(receipt(1, head))
+  await list.tick(15_000)
+  assert.deepEqual(list.values, [])
+})
+
+test('only a successful pending reading for the same digest earns the second check', async t => {
+  for (const result of [undefined, successor, { ...pendingHead, kv_delivery: { state: 'delivered' } }]) {
+    const list = observe(t, async () => result)
+    const checks = followDelivery(t, list)
+    checks.committed(receipt(1))
+    await list.tick(3000)
+    await list.tick(10_000)
+    assert.deepEqual(list.values, [result])
+    list.stop()
+  }
+})
+
+test('leaving the fleet or hiding the tab permanently cancels the window while normal resume still runs', async t => {
+  const list = observe(t, async () => successor)
+  const checks = followDelivery(t, list)
+  checks.committed(receipt(1))
+  checks.observe(pendingHead, undefined)
+  checks.observe(pendingHead, list.recheck)
+  await list.tick(3000)
+  assert.equal(list.values.length, 0)
+  checks.committed(receipt(2, successor))
+  checks.observe(successor, list.recheck)
+  await list.tick(3000)
+  assert.deepEqual(list.values, [successor])
+  list.hide(true)
+  list.hide(false)
+  await list.tick(0)
+  assert.deepEqual(list.values, [successor, successor])
+  await list.tick(10_000)
+  assert.equal(list.values.length, 2)
+})
+
+test('a superseded in-flight result and a late receipt cannot spend or renew the new budget', async t => {
+  const old = Promise.withResolvers()
+  const list = observe(t, () => old.promise)
+  const detail = observe(t, async () => successor)
+  const checks = followDelivery(t, list)
+  checks.committed(receipt(1))
+  await list.tick(3000)
+  checks.committed(receipt(3, successor))
+  checks.observe(successor, detail.recheck)
+  checks.committed(receipt(2))
+  old.resolve(pendingHead)
+  await list.tick(0)
+  await list.tick(3000)
+  assert.equal(detail.values.length, 1)
+  await list.tick(10_000)
+  assert.equal(detail.values.length, 2)
+  await list.tick(10_000)
+  assert.equal(detail.values.length, 2)
 })
