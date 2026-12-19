@@ -421,8 +421,13 @@ func TestDiscoveryRechecksAliasCooldownAfterSharedPass(t *testing.T) {
 				published = true
 				if tc.expire {
 					time.Sleep(cooldown)
-				} else if err := dir.RefreshAliases(ctx, []string{"a"}, nil); err != nil {
-					t.Fatal(err)
+				} else {
+					if err := dir.RefreshAliases(ctx, []string{"a"}, nil); err != nil {
+						t.Fatal(err)
+					}
+					// RefreshAliases returns once commit resolves A, before the
+					// background pass clears directory.refreshing via finishIfIdle.
+					synctest.Wait()
 				}
 				// A's search stops at the first mirror. Only another pass for B
 				// can reach the second one, with no further event to wake it.

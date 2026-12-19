@@ -429,22 +429,7 @@ fn apply_command_error(
         Command::RedeemSupershareCode {
             operation_id,
             supershare,
-        } => {
-            let model = draft.read();
-            let pending = model.supershare_request.pending_id() == Some(operation_id.as_str());
-            let reason = sanitize_redemption_rejection(&error.message, &supershare);
-            tracing::warn!(
-                event = "desktop.supershare_redeem_rejected",
-                session_id = ?model.session_id,
-                operation_id = %operation_id,
-                error_code = %error.code,
-                reason,
-                pending,
-            );
-            if pending {
-                draft.write().supershare_request.fail(&operation_id);
-            }
-        }
+        } => reject_supershare_redemption(draft, &operation_id, &supershare, &error),
         Command::Account { operation_id, .. } => {
             if let crate::AccountRequest::Pending { id, action } = &draft.read().account_request
                 && id == &operation_id
@@ -457,41 +442,15 @@ fn apply_command_error(
             }
         }
         Command::Configure { setup, .. } => {
-            if matches!(
-                &draft.read().setup_request,
-                crate::SetupRequest::Pending { id, .. } if id == &setup.id
-            ) {
-                draft.write().setup_request = crate::SetupRequest::Rejected {
-                    id: setup.id,
-                    error,
-                };
-            }
+            reject_setup_request(draft, setup.id, error, |_| true);
         }
         Command::GuestSetup { setup_id } => {
-            if matches!(
-                &draft.read().setup_request,
-                crate::SetupRequest::Pending {
-                    id,
-                    kind: crate::SetupRequestKind::Guest,
-                    ..
-                } if id == &setup_id
-            ) {
-                draft.write().setup_request = crate::SetupRequest::Rejected {
-                    id: setup_id,
-                    error,
-                };
-            }
+            reject_setup_request(draft, setup_id, error, |kind| {
+                matches!(kind, crate::SetupRequestKind::Guest)
+            });
         }
         Command::CancelSetup { setup_id } => {
-            if matches!(
-                &draft.read().setup_request,
-                crate::SetupRequest::Pending { id, .. } if id == &setup_id
-            ) {
-                draft.write().setup_request = crate::SetupRequest::Rejected {
-                    id: setup_id,
-                    error,
-                };
-            }
+            reject_setup_request(draft, setup_id, error, |_| true);
         }
         Command::ReceiveOpen { pending_id, .. } => {
             settle_receive_open_error(draft, pending_id, error);
@@ -503,6 +462,45 @@ fn apply_command_error(
                 Err(crate::ActionRejection::new(error, blocker)),
             );
         }
+    }
+}
+
+fn reject_supershare_redemption(
+    draft: &mut crate::ModelDraft<'_>,
+    operation_id: &str,
+    supershare: &crate::supershare::SuperShareInput,
+    error: &crate::Failure,
+) {
+    let model = draft.read();
+    let pending = model.supershare_request.pending_id() == Some(operation_id);
+    let reason = sanitize_redemption_rejection(&error.message, supershare);
+    tracing::warn!(
+        event = "desktop.supershare_redeem_rejected",
+        session_id = ?model.session_id,
+        operation_id = %operation_id,
+        error_code = %error.code,
+        reason,
+        pending,
+    );
+    if pending {
+        draft.write().supershare_request.fail(operation_id);
+    }
+}
+
+fn reject_setup_request(
+    draft: &mut crate::ModelDraft<'_>,
+    setup_id: String,
+    error: crate::Failure,
+    kind_matches: impl FnOnce(&crate::SetupRequestKind) -> bool,
+) {
+    if matches!(
+        &draft.read().setup_request,
+        crate::SetupRequest::Pending { id, kind, .. } if id == &setup_id && kind_matches(kind)
+    ) {
+        draft.write().setup_request = crate::SetupRequest::Rejected {
+            id: setup_id,
+            error,
+        };
     }
 }
 
