@@ -215,7 +215,7 @@ func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snaps
 // A release snapshot remains a fallback when no live mirror is reachable.
 // Caller cancellation stops waiting, not an update another task also needs.
 func (directory *Directory) Refresh(ctx context.Context) error {
-	return directory.requestRefresh(ctx, explicitRefresh, nil)
+	return directory.requestRefresh(ctx, explicitRefresh, aliasDemand{})
 }
 
 // TriggerRefresh advances periodic maintenance after an all-cooled plan or
@@ -360,7 +360,7 @@ func (directory *Directory) run() {
 		case <-timer.C:
 		case <-directory.scheduleChanged:
 		}
-		_ = directory.requestRefresh(directory.ctx, periodicRefresh, nil)
+		_ = directory.requestRefresh(directory.ctx, periodicRefresh, aliasDemand{})
 		directory.mu.Lock()
 		// Reading the schedule consumes all changes published before this lock.
 		select {

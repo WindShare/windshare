@@ -10,10 +10,13 @@ import (
 // AliasLookup pairs a usable snapshot with its wake signal under the same
 // lock. A receiver cannot miss a network change between lookup and sleep.
 type AliasLookup struct {
-	Snapshot   nodedirectory.Snapshot
-	RetryAfter time.Duration
-	Changed    <-chan struct{}
-	Failure    *UnavailableError
+	// SearchGeneration identifies the network of the pass a lookup would
+	// join. Until that pass finishes, a newer network still needs its turn.
+	SearchGeneration uint64
+	Snapshot         nodedirectory.Snapshot
+	RetryAfter       time.Duration
+	Changed          <-chan struct{}
+	Failure          *UnavailableError
 }
 
 func (directory *Directory) LookupAliases(aliases []string) AliasLookup {
@@ -29,13 +32,18 @@ func (directory *Directory) LookupAliases(aliases []string) AliasLookup {
 		return lookup
 	}
 	lookup.Changed = directory.changed
-	if directory.refreshing == nil {
-		if retry := directory.retryAtLocked(now); !retry.IsZero() {
-			lookup.Failure = directory.unavailableLocked(now)
-			lookup.RetryAfter = retry.Sub(now)
-		} else if len(directory.aliasRetries) > 0 {
-			lookup.RetryAfter = directory.planAliasesLocked(aliases, now).retryAfter
-		}
+	lookup.SearchGeneration = directory.networkGeneration
+	if cycle := directory.refreshing; cycle != nil {
+		lookup.SearchGeneration = cycle.networkGeneration
+	}
+	// A different link may have started its own pass between completing
+	// ours and this lookup. Keep our deadline visible until a new snapshot
+	// or network change actually invalidates it.
+	if retry := directory.retryAtLocked(now); !retry.IsZero() {
+		lookup.Failure = directory.unavailableLocked(now)
+		lookup.RetryAfter = retry.Sub(now)
+	} else if len(directory.aliasRetries) > 0 {
+		lookup.RetryAfter = directory.planAliasesLocked(aliases, now).retryAfter
 	}
 	return lookup
 }

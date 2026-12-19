@@ -106,7 +106,7 @@ func TestJoinDiscoversAliasesWhileFirstRelayStalls(t *testing.T) {
 				defer directory.Close()
 				synctest.Wait()
 				if tc.seedBackoff {
-					if err := directory.RefreshAliases(t.Context(), []string{"b"}); err != nil {
+					if err := directory.RefreshAliases(t.Context(), []string{"b"}, nil); err != nil {
 						t.Fatal(err)
 					}
 					if retry := directory.LookupAliases([]string{"b"}).RetryAfter; retry != time.Second {
@@ -160,6 +160,116 @@ func TestJoinDiscoversAliasesWhileFirstRelayStalls(t *testing.T) {
 				synctest.Wait()
 				if !slices.Equal(a, []time.Duration{tc.firstLatency}) || !slices.Equal(b, []time.Duration{tc.wantB}) || !slices.Equal(reads, tc.wantReads) {
 					t.Fatalf("A=%v B=%v reads=%v, want A=%v B=%v reads=%v", a, b, reads, tc.firstLatency, tc.wantB, tc.wantReads)
+				}
+			})
+		})
+	}
+}
+
+func TestJoinResumesAliasSearchOnNewestNetwork(t *testing.T) {
+	for _, oldResolves := range []bool{false, true} {
+		name := "stale miss"
+		if oldResolves {
+			name = "late hit"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				config, revisions := aliasRevisions(t, time.Now())
+				config.Mirrors = config.Mirrors[:1]
+				config.Order = func(int) []int { return []int{0} }
+				release := make(chan struct{})
+				reads := 0
+				config.Fetch = func(req *http.Request) ([]byte, error) {
+					reads++
+					switch reads {
+					case 1:
+						return revisions[1], nil // independent startup
+					case 2:
+						select {
+						case <-release:
+						case <-req.Context().Done():
+							return nil, req.Context().Err()
+						}
+						if !oldResolves {
+							return revisions[1], nil
+						}
+					}
+					return revisions[2], nil
+				}
+				dir, err := networkdirectory.New(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dir.Close()
+				synctest.Wait()
+				r := &Runtime{directory: dir}
+				const clients = 2
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				results := make(chan error, clients)
+				dials := make(chan string, clients*2)
+				for range clients {
+					capability := link.Link{ShareID: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, v2.ShareIDBytes)), NodeAliases: []string{"a", "b"}}
+					known, discovery, err := r.Resolve(capability)
+					if err != nil {
+						t.Fatal(err)
+					}
+					capability.Relays = known
+					recovery, err := relayset.NewReceiverRecovery(relayset.ReceiverRecoveryOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					go func() {
+						_, err := recovery.Join(ctx, relayset.ReceiverConfig{
+							Receiver: liveshare.ReceiverConfig{Capability: capability}, Discovery: discovery,
+							Dial: func(ctx context.Context, c relayv2.ReceiverConfig) (relayset.ReceiverConnection, error) {
+								dials <- c.RelayBaseURL
+								<-ctx.Done()
+								return nil, ctx.Err()
+							},
+						})
+						results <- err
+					}()
+				}
+				synctest.Wait()
+				if reads != 2 || len(dials) != clients {
+					t.Fatalf("initial reads=%d dials=%d", reads, len(dials))
+				}
+				for range clients {
+					if got := <-dials; got != "https://a.example" {
+						t.Fatal(got)
+					}
+				}
+				dir.NetworkChanged()
+				dir.NetworkChanged()
+				synctest.Wait()
+				if reads != 2 {
+					t.Fatalf("competing passes on network change: %d", reads)
+				}
+				close(release)
+				synctest.Wait()
+				wantReads := 3
+				if oldResolves {
+					wantReads = 2
+				}
+				if reads != wantReads || len(dials) != clients {
+					t.Fatalf("reads=%d B dials=%d", reads, len(dials))
+				}
+				for range clients {
+					if got := <-dials; got != "https://b.example" {
+						t.Fatal(got)
+					}
+				}
+				dir.NetworkChanged()
+				synctest.Wait()
+				cancel()
+				for range clients {
+					if err := <-results; !errors.Is(err, context.Canceled) {
+						t.Fatal(err)
+					}
+				}
+				if reads != wantReads {
+					t.Fatalf("resolved link started another read: %d", reads)
 				}
 			})
 		})

@@ -92,7 +92,7 @@ func TestRefreshJoiningMaintenance(t *testing.T) {
 						if test.alias == "" {
 							done <- d.Refresh(t.Context())
 						} else {
-							done <- d.RefreshAliases(t.Context(), []string{test.alias})
+							done <- d.RefreshAliases(t.Context(), []string{test.alias}, nil)
 						}
 					}()
 				}
@@ -173,7 +173,7 @@ func TestTargetedWaiterContinuesStartupPassAndPreservesAvailability(t *testing.T
 		}
 		<-began
 		done := make(chan error, 1)
-		go func() { done <- directory.RefreshAliases(t.Context(), []string{"new"}) }()
+		go func() { done <- directory.RefreshAliases(t.Context(), []string{"new"}, nil) }()
 		synctest.Wait()
 		close(unblock)
 		if err := <-done; err != nil {
@@ -185,7 +185,7 @@ func TestTargetedWaiterContinuesStartupPassAndPreservesAvailability(t *testing.T
 		// Resolving the first alias can precede completion of its shared pass.
 		// Finish that pass before measuring independent live and fallback reads.
 		synctest.Wait()
-		if err := directory.RefreshAliases(t.Context(), []string{"nonexistent"}); err != nil {
+		if err := directory.RefreshAliases(t.Context(), []string{"nonexistent"}, nil); err != nil {
 			t.Fatal(err)
 		}
 		if !slices.Equal(calls[2:], []string{primary, backup}) {
@@ -268,7 +268,7 @@ func TestEqualCursorLiveMirrorsAvoidRedundantWritesAndSkipFallback(t *testing.T)
 	}
 	calls = nil
 	cache.updates.Store(0)
-	if err := directory.RefreshAliases(t.Context(), []string{"missing"}); err != nil {
+	if err := directory.RefreshAliases(t.Context(), []string{"missing"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(calls, []string{primary, backup}) {
@@ -351,7 +351,7 @@ func TestExplicitAliasRefreshCapsCooldownWithoutShorteningBackgroundBackoff(t *t
 			t.Fatalf("RetryAt = %v, want explicit cap %v", got, now.Add(ExplicitRetryCooldown))
 		}
 		var failure *UnavailableError
-		if err := directory.RefreshAliases(t.Context(), []string{"new"}); !errors.As(err, &failure) || !failure.RetryAt.Equal(now.Add(ExplicitRetryCooldown)) {
+		if err := directory.RefreshAliases(t.Context(), []string{"new"}, nil); !errors.As(err, &failure) || !failure.RetryAt.Equal(now.Add(ExplicitRetryCooldown)) {
 			t.Fatalf("immediate explicit alias refresh = %v, want explicit cooldown", err)
 		}
 		if calls.Load() != 7 {
@@ -367,7 +367,7 @@ func TestExplicitAliasRefreshCapsCooldownWithoutShorteningBackgroundBackoff(t *t
 		if !directory.RetryAt().IsZero() {
 			t.Fatalf("expired explicit cooldown remained active: %v", directory.RetryAt())
 		}
-		if err := directory.RefreshAliases(t.Context(), []string{"new"}); !errors.As(err, &failure) || !failure.RetryAt.Equal(config.Now().Add(ExplicitRetryCooldown)) {
+		if err := directory.RefreshAliases(t.Context(), []string{"new"}, nil); !errors.As(err, &failure) || !failure.RetryAt.Equal(config.Now().Add(ExplicitRetryCooldown)) {
 			t.Fatalf("explicit retry after cooldown = %v, want new %v cooldown", err, ExplicitRetryCooldown)
 		}
 		if calls.Load() != 8 {
@@ -381,7 +381,7 @@ func TestExplicitAliasRefreshCapsCooldownWithoutShorteningBackgroundBackoff(t *t
 			t.Fatalf("background refresh ran before MaximumBackoff: calls=%d", calls.Load())
 		}
 		online.Store(true)
-		if err := directory.RefreshAliases(t.Context(), []string{"new"}); err != nil {
+		if err := directory.RefreshAliases(t.Context(), []string{"new"}, nil); err != nil {
 			t.Fatalf("explicit alias refresh after recovery failed: %v", err)
 		}
 		snapshot, usable := directory.Snapshot()

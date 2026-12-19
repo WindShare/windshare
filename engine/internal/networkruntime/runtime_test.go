@@ -591,7 +591,7 @@ func TestNetworkChangeResetsDirectoryBackoffForExplicitAliasResolve(t *testing.T
 	if pending == nil || pending.Refresh == nil {
 		t.Fatalf("expected refreshable alias, got %+v", pending)
 	}
-	if err := pending.Refresh(t.Context()); !errors.As(err, &unavailable) || unavailable.RetryAt.IsZero() {
+	if err := pending.Refresh(t.Context(), nil); !errors.As(err, &unavailable) || unavailable.RetryAt.IsZero() {
 		t.Fatalf("expected offline cooldown error, got %v", err)
 	}
 	_, pending = expand()
@@ -628,7 +628,7 @@ func TestNetworkChangeResetsDirectoryBackoffForExplicitAliasResolve(t *testing.T
 	}
 	known, pending := expand()
 	if pending != nil {
-		if err := pending.Refresh(t.Context()); err != nil {
+		if err := pending.Refresh(t.Context(), nil); err != nil {
 			t.Fatalf("alias expand after network change failed: %v", err)
 		}
 		known, pending = expand()

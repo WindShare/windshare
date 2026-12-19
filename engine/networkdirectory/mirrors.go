@@ -74,7 +74,7 @@ func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle)
 	// A partial read establishes availability but cannot establish absence.
 	if cycle.networkGeneration == directory.networkGeneration {
 		result := pass.unresolvedAliasResult(directory.config.Mirrors)
-		directory.recordAliasRetriesLocked(cycle.targets, result, directory.config.Now())
+		directory.recordAliasRetriesLocked(cycle.targets(), result, directory.config.Now())
 	}
 	directory.finishLocked(cycle, nil)
 	return nil
@@ -118,7 +118,29 @@ func (directory *Directory) probeTier(ctx context.Context, cycle *refreshCycle, 
 	return false, nil
 }
 
+// An alias-only pass cannot spend another request after the last interested
+// join wins. A scheduled or explicitly shared maintenance pass keeps its budget.
+func (directory *Directory) finishIfAbandoned(cycle *refreshCycle) bool {
+	directory.mu.Lock()
+	defer directory.mu.Unlock()
+	if cycle.maintenance {
+		return false
+	}
+	for _, demand := range cycle.searches {
+		if demand.active() {
+			return false
+		}
+	}
+	directory.refreshing = nil
+	directory.notifySchedule()
+	close(cycle.done)
+	return true
+}
+
 func (directory *Directory) probe(ctx context.Context, cycle *refreshCycle, pass *mirrorPass, read mirrorRead) bool {
+	if directory.finishIfAbandoned(cycle) {
+		return true
+	}
 	pass.attempts++
 	snapshot, err := directory.fetchMirror(ctx, read, pass.committed)
 	if err != nil {

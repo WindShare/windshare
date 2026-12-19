@@ -43,10 +43,13 @@ type CandidateDiscovery func() (additional []string, pending *PendingDiscovery)
 // A nil Refresh means the link has unresolved hints but no directory capable
 // of resolving them. They still prevent a share-wide conclusion.
 type PendingDiscovery struct {
-	Refresh    func(context.Context) error
-	RetryAfter time.Duration
-	Changed    <-chan struct{}
-	Cause      error
+	// Refresh joins one shared pass. Once ready closes, existing reads may
+	// still supply lanes, but this link no longer requests additional reads.
+	Refresh          func(ctx context.Context, ready <-chan struct{}) error
+	SearchGeneration uint64
+	RetryAfter       time.Duration
+	Changed          <-chan struct{}
+	Cause            error
 }
 
 type receiverCandidates struct {
@@ -84,22 +87,6 @@ func (c receiverCandidates) refreshDue() bool {
 	return c.canRefresh() && c.retryAt.IsZero()
 }
 
-// Other links can displace the last targeted directory result. Keep our
-// own deadline until it elapses or a new network or snapshot invalidates it.
-func (c receiverCandidates) nextWave(config ReceiverConfig) (receiverCandidates, error) {
-	if !c.canRefresh() {
-		return c, nil
-	}
-	if config.Clock.Now().Before(c.retryAt) {
-		select {
-		case <-c.pending.Changed:
-		default:
-			return c, nil
-		}
-	}
-	return config.candidates()
-}
-
 func (receiver *Receiver) candidateSnapshot() receiverCandidates {
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
@@ -107,62 +94,72 @@ func (receiver *Receiver) candidateSnapshot() receiverCandidates {
 }
 
 func (receiver *Receiver) expandCandidates(current receiverCandidates) {
-	if current.refreshDue() {
-		current = receiver.refreshCandidates(current)
-	}
-	for current.canRefresh() && receiver.waitForDiscovery(current) {
-		receiver.traceDiscoveryResumed(current)
-		next, err := receiver.updateCandidates(current)
-		if next.refreshDue() {
-			next = receiver.refreshCandidates(next)
-		} else {
-			receiver.finishInitial("", err)
+	var last error
+	defer func() { receiver.finishInitial("", last) }()
+	for attempt := uint32(0); current.canRefresh() && receiver.initialCtx.Err() == nil; attempt++ {
+		if current.refreshDue() {
+			previous := current
+			current, last = receiver.refreshCandidates(current)
+			if !current.canRefresh() || receiver.initialCtx.Err() != nil {
+				return
+			}
+			// A miss only applies to the network that started the shared pass.
+			if current.refreshDue() && current.pending.SearchGeneration != previous.pending.SearchGeneration {
+				if !receiver.resumeJoin() {
+					return
+				}
+				receiver.traceDiscoveryResumed(previous, current)
+				continue
+			}
 		}
+		// A standalone race can observe a change while a dial is pending,
+		// but a passive subscription must not keep a failed race open.
+		if receiver.window == nil {
+			receiver.finishInitial("", last)
+		}
+		if !receiver.waitForDiscovery(current, attempt) || !receiver.resumeJoin() {
+			return
+		}
+		next, err := receiver.updateCandidates(current)
+		if err != nil {
+			last = err
+			return
+		}
+		receiver.traceDiscoveryResumed(current, next)
 		current = next
 	}
 }
 
-// Only active discovery owns a slot. During backoff the last failed dial
-// must be free to end the wave and retry on its own schedule.
-func (receiver *Receiver) waitForDiscovery(current receiverCandidates) bool {
-	clock := receiver.config.Clock
-	if current.retryAt.IsZero() {
-		if current.pending.Changed == nil {
-			return false
-		}
-		// Another link may already be refreshing. Without an explicit retry
-		// deadline only a change can justify another lookup in this wave.
+func (receiver *Receiver) waitForDiscovery(current receiverCandidates, attempt uint32) bool {
+	if !current.retryAt.IsZero() {
+		return receiver.waitInitial(current.retryAt.Sub(receiver.config.Clock.Now()), current.pending.Changed) == nil
+	}
+	if changed := current.pending.Changed; changed != nil {
+		// A zero delay is not permission to poll a directory that can notify us.
 		select {
 		case <-receiver.initialCtx.Done():
 			return false
-		case <-current.pending.Changed:
+		case <-changed:
+			return true
 		}
-	} else if err := clock.Wait(receiver.initialCtx, max(0, current.retryAt.Sub(clock.Now())), current.pending.Changed); err != nil {
+	}
+	if receiver.window == nil {
 		return false
 	}
-
-	receiver.mu.Lock()
-	defer receiver.mu.Unlock()
-	select {
-	case <-receiver.ready:
-		return false
-	case <-receiver.initialCtx.Done():
-		return false
-	default:
-		receiver.remaining++
-		return true
-	}
+	// Resolvers with neither a deadline nor a notification source share
+	// the bounded retry policy, never the scheduling of any particular dial.
+	pace := receiver.config.recovery.retryPace(receiver.window.started, attempt)
+	return receiver.waitInitial(pace.delay, nil) == nil
 }
 
-func (receiver *Receiver) refreshCandidates(before receiverCandidates) receiverCandidates {
-	// A shared pass can publish several snapshots. Each batch can race the
-	// other dials immediately, even if another link keeps the pass alive.
+func (receiver *Receiver) refreshCandidates(before receiverCandidates) (receiverCandidates, error) {
+	// Each snapshot can race the other dials immediately. Wait for the
+	// outstanding read even after publication so a late route can attach.
 	ctx, cancel := context.WithCancel(receiver.ctx)
 	defer cancel()
 	done := make(chan error, 1)
 	refresh := before.pending.Refresh
-	receiver.workers.Go(func() { done <- refresh(ctx) })
-
+	receiver.workers.Go(func() { done <- refresh(ctx, receiver.ready) })
 	for {
 		var refreshErr error
 		var finished bool
@@ -171,24 +168,20 @@ func (receiver *Receiver) refreshCandidates(before receiverCandidates) receiverC
 			finished = true
 		case <-before.pending.Changed:
 		case <-ctx.Done():
-			receiver.finishInitial("", ctx.Err())
-			return receiverCandidates{}
+			return receiverCandidates{}, ctx.Err()
 		}
 		after, err := receiver.updateCandidates(before)
 		if err != nil {
-			receiver.finishInitial("", errors.Join(refreshErr, err))
-			return receiverCandidates{}
+			return receiverCandidates{}, errors.Join(refreshErr, err)
 		}
 		if after.pending == nil {
-			receiver.finishInitial("", nil)
-			return after
+			return after, nil
 		}
 		if finished {
 			if refreshErr == nil {
 				refreshErr = after.pending.Cause
 			}
-			receiver.finishInitial("", refreshErr)
-			return after
+			return after, refreshErr
 		}
 		before = after
 	}
@@ -202,15 +195,12 @@ func (receiver *Receiver) updateCandidates(before receiverCandidates) (receiverC
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
 	receiver.candidates = after
-	// Every previously known route already has a worker or a rejection for
-	// this wave. Only the newly bound endpoints need admission.
+	// Bind each route once, including results from an already issued read.
 	for _, endpoint := range after.endpoints {
 		if slices.Contains(before.endpoints, endpoint) {
 			continue
 		}
-		receiver.remaining++
-		receiver.workers.Add(1)
-		go receiver.run(endpoint)
+		receiver.startRoute(endpoint)
 	}
 	return after, nil
 }

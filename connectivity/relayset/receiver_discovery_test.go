@@ -28,7 +28,7 @@ func TestReceiverTraceExplainsWaveWithoutEligibleRoutes(t *testing.T) {
 	const cooldown = time.Minute
 	config := receiverUnavailableConfig()
 	config.Discovery = func() ([]string, *PendingDiscovery) {
-		return nil, &PendingDiscovery{RetryAfter: cooldown, Refresh: func(context.Context) error {
+		return nil, &PendingDiscovery{RetryAfter: cooldown, Refresh: func(context.Context, <-chan struct{}) error {
 			t.Error("discovery ran before the cooldown elapsed")
 			return nil
 		}}
@@ -90,7 +90,7 @@ func TestReceiverDiscoverySharesRetryWindow(t *testing.T) {
 				if n > 0 && !cooldownRead.Swap(true) {
 					p.RetryAfter = cooldown
 				}
-				p.Refresh = func(context.Context) error {
+				p.Refresh = func(context.Context, <-chan struct{}) error {
 					if queries.Add(1) == 1 {
 						return offline
 					}
@@ -125,7 +125,16 @@ func TestReceiverDiscoverySharesRetryWindow(t *testing.T) {
 				}
 				return
 			}
-			if !errors.Is(err, ErrReceiverShareStopped) || queries.Load() != 2 || extraDials.Load() != 1 || (len(tc.initial) > 0 && !confirmed.Load()) {
+			wantExtra := int32(1)
+			if tc.knownFailure == v2.ErrorNotFound {
+				// The directory wakes at 30s, but the known route's own retry
+				// is due at 32.75s. Confirm the earlier stop in that round.
+				wantExtra++
+				if elapsed := time.Since(start); elapsed != 32750*time.Millisecond {
+					t.Fatalf("directory wake changed the known retry to %v", elapsed)
+				}
+			}
+			if !errors.Is(err, ErrReceiverShareStopped) || queries.Load() != 2 || extraDials.Load() != wantExtra || (len(tc.initial) > 0 && !confirmed.Load()) {
 				t.Fatalf("queries=%d known=%d confirmed=%t extra=%d err=%v", queries.Load(), knownDials.Load(), confirmed.Load(), extraDials.Load(), err)
 			}
 			if tc.knownFailure == v2.ErrorStopped && knownDials.Load() != 2 {
@@ -150,7 +159,7 @@ func TestReceiverDiscoveryWakesOnSnapshotAndCancellation(t *testing.T) {
 				case <-changed:
 					return []string{"https://found.example"}, nil
 				default:
-					return nil, &PendingDiscovery{RetryAfter: time.Minute, Changed: changed, Refresh: func(context.Context) error {
+					return nil, &PendingDiscovery{RetryAfter: time.Minute, Changed: changed, Refresh: func(context.Context, <-chan struct{}) error {
 						t.Error("snapshot hit should not fetch")
 						return nil
 					}}
@@ -192,7 +201,7 @@ func TestStalledRelayAdmitsSharedSnapshotWithoutAnotherRead(t *testing.T) {
 					case <-changed:
 						return []string{extra}, nil
 					default:
-						return nil, &PendingDiscovery{Changed: changed, RetryAfter: delay, Refresh: func(context.Context) error {
+						return nil, &PendingDiscovery{Changed: changed, RetryAfter: delay, Refresh: func(context.Context, <-chan struct{}) error {
 							reads.Add(1)
 							return nil
 						}}
@@ -231,7 +240,7 @@ func TestDiscoveryAdmitsEachBatchOnceAndStopsWaitingWhenComplete(t *testing.T) {
 		first, second := make(chan struct{}), make(chan struct{})
 		var reads atomic.Int32
 		finished := make(chan struct{})
-		refresh := func(ctx context.Context) error {
+		refresh := func(ctx context.Context, _ <-chan struct{}) error {
 			reads.Add(1)
 			defer close(finished)
 			<-ctx.Done()
@@ -321,7 +330,7 @@ func TestDiscoveryBackoffEndsWithJoin(t *testing.T) {
 			lookups.Add(1)
 			return nil, &PendingDiscovery{
 				RetryAfter: time.Second, Changed: changed,
-				Refresh: func(context.Context) error {
+				Refresh: func(context.Context, <-chan struct{}) error {
 					t.Error("successful join started another mirror search")
 					return nil
 				},
@@ -362,7 +371,7 @@ func TestReceiverDiscoveryCanResumeAfterKnownPathWon(t *testing.T) {
 		if queries.Load() == 2 {
 			return []string{a + "/", b}, nil
 		}
-		return nil, &PendingDiscovery{Refresh: func(ctx context.Context) error {
+		return nil, &PendingDiscovery{Refresh: func(ctx context.Context, _ <-chan struct{}) error {
 			if queries.Add(1) == 1 {
 				close(started)
 				<-ctx.Done()

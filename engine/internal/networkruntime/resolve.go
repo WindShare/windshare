@@ -162,7 +162,7 @@ func (d *aliasDiscovery) snapshot() ([]string, *relayset.PendingDiscovery) {
 		return resolved, nil
 	}
 	pending := &relayset.PendingDiscovery{
-		RetryAfter: lookup.RetryAfter, Changed: lookup.Changed,
+		RetryAfter: lookup.RetryAfter, Changed: lookup.Changed, SearchGeneration: lookup.SearchGeneration,
 		Cause: unavailable(nil, AliasUnavailable),
 	}
 	if lookup.Failure != nil {
@@ -170,8 +170,8 @@ func (d *aliasDiscovery) snapshot() ([]string, *relayset.PendingDiscovery) {
 	}
 	if lookup.Changed != nil {
 		aliases := slices.Clone(missing)
-		pending.Refresh = func(ctx context.Context) error {
-			return d.directory.RefreshAliases(ctx, aliases)
+		pending.Refresh = func(ctx context.Context, ready <-chan struct{}) error {
+			return d.directory.RefreshAliases(ctx, aliases, ready)
 		}
 	}
 	return resolved, pending

@@ -19,24 +19,56 @@ const (
 
 type refreshCycle struct {
 	done              chan struct{}
-	targets           map[string]struct{}
+	searches          []aliasDemand
+	maintenance       bool
 	networkGeneration uint64
 	initialCursor     nodedirectory.Cursor
 	origin            refreshOrigin
 	err               error
 }
 
+// Demand ends when a caller connects, even if it still wants to consume
+// the current read. Each link owns its interest in a shared alias.
+type aliasDemand struct {
+	aliases             []string
+	canceled, satisfied <-chan struct{}
+}
+
+func (d aliasDemand) active() bool {
+	select {
+	case <-d.canceled:
+		return false
+	case <-d.satisfied:
+		return false
+	default:
+		return true
+	}
+}
+
+func (cycle *refreshCycle) targets() map[string]struct{} {
+	targets := make(map[string]struct{})
+	for _, demand := range cycle.searches {
+		if demand.active() {
+			for _, alias := range demand.aliases {
+				targets[alias] = struct{}{}
+			}
+		}
+	}
+	return targets
+}
+
 // RefreshAliases waits for this caller's aliases or the end of a shared pass.
 // A nil error allows unresolved targets. LookupAliases reports usable nodes
 // and the earliest retry without starting another read.
-func (directory *Directory) RefreshAliases(ctx context.Context, aliases []string) error {
+func (directory *Directory) RefreshAliases(ctx context.Context, aliases []string, satisfied <-chan struct{}) error {
 	if len(aliases) == 0 {
 		return directory.Refresh(ctx)
 	}
-	return directory.requestRefresh(ctx, explicitRefresh, aliases)
+	return directory.requestRefresh(ctx, explicitRefresh, aliasDemand{aliases: aliases, canceled: ctx.Done(), satisfied: satisfied})
 }
 
-func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOrigin, aliases []string) error {
+func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOrigin, demand aliasDemand) error {
+	aliases := demand.aliases
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -44,6 +76,10 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 	if err := directory.ctx.Err(); err != nil {
 		directory.mu.Unlock()
 		return err
+	}
+	if !demand.active() {
+		directory.mu.Unlock()
+		return ctx.Err()
 	}
 	now := directory.config.Now()
 	// Installation can race the gap between a link lookup and its refresh.
@@ -75,7 +111,6 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 		directory.triggerPending = false
 		cycle = &refreshCycle{
 			done:              make(chan struct{}),
-			targets:           make(map[string]struct{}),
 			networkGeneration: directory.networkGeneration,
 			initialCursor:     directory.highest,
 			origin:            origin,
@@ -84,12 +119,13 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 		directory.refreshing = cycle
 		go directory.refresh(cycle)
 	}
-	for _, alias := range plan.unresolved {
-		cycle.targets[alias] = struct{}{}
-	}
 	var changed <-chan struct{}
 	if len(aliases) > 0 {
+		demand.aliases = plan.unresolved
+		cycle.searches = append(cycle.searches, demand)
 		changed = directory.changed
+	} else {
+		cycle.maintenance = true
 	}
 	directory.mu.Unlock()
 	for {
@@ -180,10 +216,8 @@ func (directory *Directory) finishIfIdle(cycle *refreshCycle, snapshot nodedirec
 	// Never hold the shared pass open just to wait for a future deadline.
 	now := directory.config.Now()
 	due := false
-	for alias := range cycle.targets {
-		if _, ok := snapshot.Resolve(alias); ok {
-			delete(cycle.targets, alias)
-		} else if directory.aliasDelayLocked(alias, now) == 0 {
+	for alias := range cycle.targets() {
+		if _, ok := snapshot.Resolve(alias); !ok && directory.aliasDelayLocked(alias, now) == 0 {
 			due = true
 		}
 	}

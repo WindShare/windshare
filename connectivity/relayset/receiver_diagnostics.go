@@ -61,21 +61,24 @@ func (recovery *ReceiverRecovery) traceCooldownLocked(endpoint string, delay tim
 	sink.Emit(diagnostics.New(relayEligibilityEvent, fields))
 }
 
-func (receiver *Receiver) traceDiscoveryResumed(current receiverCandidates) {
+func (receiver *Receiver) traceDiscoveryResumed(previous, current receiverCandidates) {
 	sink := receiver.config.recovery.options.Diagnostics
 	if !sink.Enabled() {
 		return
 	}
 	now := receiver.config.Clock.Now()
 	trigger := "directory_changed"
-	if !current.retryAt.IsZero() && !now.Before(current.retryAt) {
+	if current.pending != nil && previous.pending.SearchGeneration != current.pending.SearchGeneration {
+		trigger = "network_changed"
+	} else if !previous.retryAt.IsZero() && !now.Before(previous.retryAt) {
 		trigger = "retry_due"
 	}
 	sink.Emit(diagnostics.New("receive.discovery_resumed", diagnostics.Fields{
-		"share_id":   diagnostics.Text(receiver.config.Receiver.Capability.ShareID),
-		"round":      diagnostics.Uint(receiver.waveID),
-		"trigger":    diagnostics.Text(trigger),
-		"candidates": diagnostics.Uint(uint64(len(current.endpoints))),
+		"share_id":          diagnostics.Text(receiver.config.Receiver.Capability.ShareID),
+		"round":             diagnostics.Uint(receiver.round()),
+		"trigger":           diagnostics.Text(trigger),
+		"search_generation": diagnostics.Uint(previous.pending.SearchGeneration),
+		"candidates":        diagnostics.Uint(uint64(len(current.endpoints))),
 	}).At(now))
 }
 
@@ -90,13 +93,14 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 	candidates := receiver.candidateSnapshot()
 	var current, cached, cooling, rechecked, disabled uint64
 	recovery.mu.Lock()
+	round := receiver.waveID
 	now := recovery.options.Clock.Now()
 	for _, endpoint := range candidates.endpoints {
 		route := recovery.routes[endpoint]
 		if route == nil {
 			continue
 		}
-		if route.recheckedIn == receiver.waveID {
+		if route.recheckedIn == round {
 			rechecked++
 		}
 		switch {
@@ -114,7 +118,7 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 	runtime := receiver.current()
 	fields := diagnostics.Fields{
 		"share_id":       diagnostics.Text(receiver.config.Receiver.Capability.ShareID),
-		"round":          diagnostics.Uint(receiver.waveID),
+		"round":          diagnostics.Uint(round),
 		"candidates":     diagnostics.Uint(uint64(len(candidates.endpoints))),
 		"complete":       diagnostics.Bool(candidates.pending == nil),
 		"connected":      diagnostics.Bool(runtime != nil),
