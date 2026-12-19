@@ -2,9 +2,10 @@ use super::spawn_failure_dialog_with;
 use std::{
     ffi::{OsStr, OsString},
     fs,
+    io::{self, Write},
     os::unix::{ffi::OsStringExt, fs::PermissionsExt},
     path::{Path, PathBuf},
-    process::Child,
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -43,15 +44,16 @@ fn spawn_failure_dialog_returns_without_blocking_when_dialog_helper_stays_open()
     write_recording_helper(&dir.path().join("zenity"), &args_file, true);
 
     let started = Instant::now();
-    let mut dialog = ReapOnDrop(
+    let mut dialog = ReapOnDrop(expect_spawned(
         spawn_failure_dialog_with(
             "-bad & <text>",
             true,
             Some("ubuntu:GNOME"),
             Some(dir.path().as_os_str()),
-        )
-        .expect("zenity helper should spawn"),
-    );
+        ),
+        "zenity helper should spawn",
+        dir.path().as_os_str(),
+    ));
     assert!(
         started.elapsed() < FAST_RETURN_BUDGET,
         "spawn_failure_dialog blocked waiting for modal helper: {:?}",
@@ -92,13 +94,16 @@ fn spawn_failure_dialog_falls_back_to_next_helper_when_execve_fails() {
     write_recording_helper(&dir.path().join("kdialog"), &args_file, false);
 
     let started = Instant::now();
-    let mut child = spawn_failure_dialog_with(
-        "launch failed",
-        true,
-        Some("ubuntu:GNOME"),
-        Some(dir.path().as_os_str()),
-    )
-    .expect("kdialog fallback should spawn");
+    let mut child = expect_spawned(
+        spawn_failure_dialog_with(
+            "launch failed",
+            true,
+            Some("ubuntu:GNOME"),
+            Some(dir.path().as_os_str()),
+        ),
+        "kdialog fallback should spawn",
+        dir.path().as_os_str(),
+    );
     assert!(
         started.elapsed() < FAST_RETURN_BUDGET,
         "fallback took too long after execve failure: {:?}",
@@ -124,8 +129,11 @@ fn spawn_failure_dialog_tries_later_paths_before_switching_helpers() {
     write_executable(&second.path().join("zenity"), "#!/bin/sh\nexit 0\n");
     let path = std::env::join_paths([first.path(), second.path()]).unwrap();
 
-    let mut child = spawn_failure_dialog_with("launch failed", true, Some("GNOME"), Some(&path))
-        .expect("working zenity should spawn");
+    let mut child = expect_spawned(
+        spawn_failure_dialog_with("launch failed", true, Some("GNOME"), Some(&path)),
+        "working zenity should spawn",
+        &path,
+    );
     assert!(child.wait().unwrap().success());
 }
 
@@ -141,7 +149,7 @@ fn spawn_failure_dialog_skips_helpers_without_graphical_session() {
         Some("ubuntu:GNOME"),
         Some(dir.path().as_os_str()),
     );
-    assert!(child.is_none());
+    assert!(child.unwrap().is_none());
     assert!(!marker.exists());
 
     for (wayland, x11) in [
@@ -179,7 +187,7 @@ fn spawn_failure_dialog_returns_none_when_no_helper_exists_in_path() {
         Some("KDE"),
         Some(dir.path().as_os_str()),
     );
-    assert!(child.is_none());
+    assert!(child.unwrap().is_none());
 }
 
 fn write_recording_helper(script_path: &Path, output_file: &Path, stay_open: bool) {
@@ -193,8 +201,40 @@ fn write_recording_helper(script_path: &Path, output_file: &Path, stay_open: boo
     write_executable(script_path, &body);
 }
 
+fn expect_spawned(
+    result: Result<Option<Child>, Vec<(PathBuf, io::Error)>>,
+    context: &str,
+    search_path: &OsStr,
+) -> Child {
+    match result {
+        Ok(Some(child)) => child,
+        Ok(None) => panic!(
+            "{context}, but no executable helper was found in {}",
+            search_path.to_string_lossy()
+        ),
+        Err(failures) => panic!("{context}, but spawn attempts failed: {failures:?}"),
+    }
+}
+
 fn write_executable(path: &Path, content: &str) {
-    fs::write(path, content).unwrap();
+    // Write the script in a short-lived child process so the multithreaded test
+    // binary never holds an open write descriptor to `path` that a sibling test's
+    // `posix_spawn`/`fork` could inherit (closing only at `execve`) and fail this
+    // test's `execve` with `ETXTBSY`.
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn helper script writer");
+    writer
+        .stdin
+        .take()
+        .expect("writer stdin pipe")
+        .write_all(content.as_bytes())
+        .expect("write helper script");
+    let status = writer.wait().expect("wait for helper script writer");
+    assert!(status.success(), "helper script writer failed: {status}");
     fs::set_permissions(path, fs::Permissions::from_mode(EXECUTABLE_MODE)).unwrap();
 }
 

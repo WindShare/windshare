@@ -1,6 +1,7 @@
 use super::{ACTIVATION_TOKEN_ENV, is_executable_file};
 use std::{
     ffi::OsStr,
+    io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -37,6 +38,8 @@ pub fn spawn_failure_dialog(message: &str) -> Option<Child> {
         desktop.as_deref(),
         path_var.as_deref(),
     )
+    .ok()
+    .flatten()
 }
 
 /// Displays a visible failure dialog right before the current process exits.
@@ -52,27 +55,35 @@ fn spawn_failure_dialog_with(
     graphical_session: bool,
     desktop_env: Option<&str>,
     path_var: Option<&OsStr>,
-) -> Option<Child> {
+) -> Result<Option<Child>, Vec<(PathBuf, io::Error)>> {
     if !graphical_session {
         tracing::debug!(
             event = "activation.notify_skipped",
             reason = "no_graphical_session"
         );
-        return None;
+        return Ok(None);
     }
+    let mut failures = Vec::new();
     for candidate in dialog_candidates(desktop_env, message) {
-        if let Some(child) = helper_paths(candidate.program, path_var)
-            .filter(|path| is_executable_file(path))
-            .find_map(|path| spawn_dialog_candidate(&candidate, &path))
+        for path in
+            helper_paths(candidate.program, path_var).filter(|path| is_executable_file(path))
         {
-            return Some(child);
+            match spawn_dialog_candidate(&candidate, &path) {
+                Ok(child) => return Ok(Some(child)),
+                Err(error) => failures.push((path, error)),
+            }
         }
     }
     tracing::debug!(
         event = "activation.notify_unavailable",
-        desktop = desktop_env.unwrap_or("")
+        desktop = desktop_env.unwrap_or(""),
+        failed_attempts = failures.len()
     );
-    None
+    if failures.is_empty() {
+        Ok(None)
+    } else {
+        Err(failures)
+    }
 }
 
 fn helper_paths(program: &'static str, path_var: Option<&OsStr>) -> impl Iterator<Item = PathBuf> {
@@ -85,7 +96,7 @@ fn helper_paths(program: &'static str, path_var: Option<&OsStr>) -> impl Iterato
         .map(move |dir| dir.join(program))
 }
 
-fn spawn_dialog_candidate(candidate: &DialogCommand, executable: &Path) -> Option<Child> {
+fn spawn_dialog_candidate(candidate: &DialogCommand, executable: &Path) -> io::Result<Child> {
     match Command::new(executable)
         .args(&candidate.args)
         .env_remove(ACTIVATION_TOKEN_ENV)
@@ -100,15 +111,16 @@ fn spawn_dialog_candidate(candidate: &DialogCommand, executable: &Path) -> Optio
                 program = candidate.program,
                 pid = child.id()
             );
-            Some(child)
+            Ok(child)
         }
         Err(error) => {
             tracing::debug!(
                 event = "activation.notify_helper_failed",
                 program = candidate.program,
+                path = %executable.display(),
                 %error
             );
-            None
+            Err(error)
         }
     }
 }
