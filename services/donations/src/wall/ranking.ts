@@ -4,10 +4,9 @@ import {
   type KnownCurrency,
   type PublicWallEntry,
 } from '../model'
-import { stripDefaultIgnorables } from './text'
 
 const MAX_RANKABLE_MINOR_DIGITS = 4
-const RANKING_RULE_VERSION = 2
+const RANKING_RULE_VERSION = 3
 
 // Fixed reference micro-USD per 1 major currency unit, used solely to establish a
 // stable cross-currency ordering for Top Supporters without rewriting original amounts.
@@ -74,10 +73,28 @@ export function computeComparableUsdScore(
   return BigInt(amountMinor) * microUsdPerMajor * scale
 }
 
+const HAS_IGNORABLE = /\p{Default_Ignorable_Code_Point}/u
+const ARABIC_LETTER = String.raw`[\p{Letter}&&\p{Script=Arabic}]`
+
+// Match whole display sequences first. A loose joiner, selector or tag must
+// never give an otherwise identical name a second slot on the wall.
+const SUPPORTER_NAME_PARTS = new RegExp([
+  // RGI covers emoji-style variants, joined emoji and tagged flags. A request
+  // for text style only changes the default on emoji-style pictographs.
+  String.raw`[\p{Extended_Pictographic}&&\p{Emoji_Presentation}]\uFE0E`,
+  String.raw`\p{RGI_Emoji}`,
+  // Persian names can rely on an explicit break between cursive letters.
+  String.raw`(?<=${ARABIC_LETTER}\p{Mark}*)\p{Join_Control}(?=${ARABIC_LETTER})`,
+  String.raw`\P{Default_Ignorable_Code_Point}`,
+].join('|'), 'gv')
+
 export function normalizeSupporterNameKey(displayName: string | null): string | null {
   if (displayName === null) return null
-  // Names render with collapsed spaces. Old records may contain only invisible characters.
-  const key = stripDefaultIgnorables(displayName).normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
+  const name = HAS_IGNORABLE.test(displayName)
+    ? displayName.match(SUPPORTER_NAME_PARTS)?.join('') ?? ''
+    : displayName
+  // Strip stray marks before composition so they cannot separate a letter from its accent.
+  const key = name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
   return key.length === 0 ? null : key
 }
 

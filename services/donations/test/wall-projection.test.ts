@@ -4,6 +4,7 @@ import {
   type PublicWallResponse,
 } from '../src/model'
 import { preparePublicSubmission } from '../src/wall/review'
+import { computePublicWallEtag } from '../src/wall-projection'
 import {
   PUBLIC_WALL_RANKABLE_SQL,
   PUBLIC_WALL_RECENT_SQL,
@@ -151,7 +152,7 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
 
   it('keeps all recent donations but ranks equivalent names once across incremental writes and rebuilds', () => {
     const { store, db } = createInMemoryWallStoreWithDb()
-    const names = ['Alice', 'Ａ\u034Flice', 'Ali\u2063ce', 'Bob', 'Carol']
+    const names = ['Alice', 'Ａ\u034Flice', 'Ali\u2063ce', 'Al\u200Dice', '👩‍💻', '👩💻', 'Carol']
     for (const [index, displayName] of names.entries()) {
       store.commitDonation({
         provider: 'kofi',
@@ -166,11 +167,21 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     const incremental = store.getPublicWallSnapshot()
     const wall = JSON.parse(incremental.json) as PublicWallResponse
     expect(wall.entries.map(entry => entry.displayName)).toEqual(names.toReversed())
-    expect(wall.topSupporters.map(entry => entry.displayName)).toEqual(['Alice', 'Bob', 'Carol'])
+    expect(wall.topSupporters.map(entry => entry.displayName)).toEqual(['Alice', '👩‍💻', '👩💻'])
 
-    // A cold deployment with old cached rules must compute the same winners from the stored names.
-    db.prepare("UPDATE public_wall_projection SET projection_fingerprint = 'old-rules'").run()
-    expect(createWallStoreFromDb(db).getPublicWallSnapshot()).toEqual(incremental)
+    // Under v2 the two emoji names shared one slot. Only a rescan can recover the missing winner.
+    const v2Fingerprint = 'proj-v1-3935bd84521ceecd'
+    const v2Winners = wall.entries.toReversed().filter(entry =>
+      entry.displayName === 'Alice' || entry.displayName === '👩‍💻' || entry.displayName === 'Carol',
+    )
+    const v2Json = JSON.stringify({ ...wall, topSupporters: v2Winners })
+    const v2Etag = computePublicWallEtag(wall.version, v2Json)
+    db.prepare(`UPDATE public_wall_projection
+      SET projection_fingerprint = ?, top_supporters_json = ?, snapshot_json = ?, etag = ?`)
+      .run(v2Fingerprint, JSON.stringify(v2Winners), v2Json, v2Etag)
+    const rebuilt = createWallStoreFromDb(db).getPublicWallSnapshot()
+    expect(rebuilt).toEqual(incremental)
+    expect(rebuilt.etag).not.toBe(v2Etag)
   })
 
   it('keeps wall_version and ETag stable on non-published writes and bumps only on published visibility changes', () => {

@@ -110,6 +110,32 @@ describe('top supporters ranking semantics', () => {
     expect(normalizeSupporterNameKey('A\u034F\u0301lice')).toBe(normalizeSupporterNameKey('Álice'))
   })
 
+  it('distinguishes complete emoji sequences and meaningful changes in presentation', () => {
+    const england = '🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}'
+    const scotland = '🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}'
+    const key = normalizeSupporterNameKey
+    expect(key('👩‍💻')).not.toBe(key('👩💻'))
+    expect(key('👩🏽‍💻')).not.toBe(key('👩🏽💻'))
+    expect(key('🏳️‍🌈')).not.toBe(key('🏳️🌈'))
+    expect(key('❤\uFE0E')).not.toBe(key('❤\uFE0F'))
+    expect(key('⌚\uFE0E')).not.toBe(key('⌚'))
+    expect(key(england)).not.toBe(key(scotland))
+    expect(key(england)).not.toBe(key('🏴'))
+    expect(key('Ａlice 👩‍💻  ' + england)).toBe(key('alice 👩‍💻 ' + england))
+  })
+
+  it('ignores stray formatting without flattening meaningful text', () => {
+    const key = normalizeSupporterNameKey
+    for (const mark of ['\u200C', '\u200D', '\uFE0E', '\uFE0F', '\u{E0067}', '\u{E007F}']) {
+      expect(key('Al' + mark + 'ice 👩‍💻')).toBe(key('Alice 👩‍💻'))
+      expect(key(mark)).toBeNull()
+    }
+    expect(key('🏴\u{E0067}\u{E0062}')).toBe(key('🏴'))
+    expect(key('⌚\uFE0F')).toBe(key('⌚'))
+    expect(key('❤\uFE0E')).toBe(key('❤'))
+    expect(key('می\u200Cخواهم')).not.toBe(key('میخواهم'))
+  })
+
   it('breaks exact amount and timestamp ties deterministically by id ASC', () => {
     const top = selectTopSupporters([
       makeEntry({ id: 'id-c', displayName: 'Carol', amountMinor: 5000, donatedAt: 1000 }),
