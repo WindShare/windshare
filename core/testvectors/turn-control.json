@@ -1,105 +1,145 @@
 {
-  "version": 1,
+  "version": 2,
   "kind": "turn-control",
-  "description": "Direction-bound TURN demand and grant bodies.",
+  "description": "Direction-bound TURN demand, grant renewal and issuer recheck timing.",
   "cases": [
     {
-      "bodyB64": "hQEBAQGA",
+      "bodyB64": "hQIBAQGA",
       "name": "demand",
       "sender": false
     },
     {
-      "bodyB64": "hQEBAgKBZGhvbWU=",
+      "bodyB64": "hQIBAgKBZGhvbWU=",
       "name": "demand",
       "sender": false
     },
     {
-      "bodyB64": "hQEBAwKDau+7v2hvbWXvu79raG9tZcKFcmVsYXlkY2FmPw==",
+      "bodyB64": "hQIBAwKDau+7v2hvbWXvu79raG9tZcKFcmVsYXlkY2FmPw==",
       "name": "demand",
       "sender": false
     },
     {
-      "bodyB64": "hgECAQH1gA==",
+      "bodyB64": "hwICAQH1AIA=",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hgECAgH0gYZkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlGgAbd0A=",
+      "bodyB64": "hwICAgH0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZRoAG3dAGgAbAhA=",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hgECAwL0gA==",
+      "bodyB64": "hwICAwL0AIA=",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hgECBAP1gA==",
+      "bodyB64": "hwICBAP1AIA=",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hgECBQT0gYZkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlGgAbd0A=",
+      "bodyB64": "hwICBQT0GgAB1MCBh2Rob21lUAEAAAAAAAAAAAAAAAAAAACCc3R1cm46bG9jYWxob3N0OjM0Nzh4I3R1cm5zOmV4YW1wbGUub3JnOjQ0Mz90cmFuc3BvcnQ9dGNwZWd1ZXN0Z2ZpeHR1cmUaABt3QBoAGwIQ",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hQEBAQOA",
+      "bodyB64": "hwICBgH0GgUmXACA",
+      "name": "grants",
+      "sender": true
+    },
+    {
+      "bodyB64": "hwICBwH0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZRl5GBkD6A==",
+      "name": "grants",
+      "sender": true
+    },
+    {
+      "bodyB64": "hQIBAQOA",
       "name": "unknown demand mode",
       "sender": false,
       "valid": false
     },
     {
-      "bodyB64": "hQEBAQKBZsKFaG9tZQ==",
+      "bodyB64": "hQIBAQKBZsKFaG9tZQ==",
       "name": "invalid service ID",
       "sender": false,
       "valid": false
     },
     {
-      "bodyB64": "hQEBAQKBZmhvbWXChQ==",
+      "bodyB64": "hQIBAQKBZmhvbWXChQ==",
       "name": "invalid service ID",
       "sender": false,
       "valid": false
     },
     {
-      "bodyB64": "hQEBAQKBZmhvbWXCoA==",
+      "bodyB64": "hQIBAQKBZmhvbWXCoA==",
       "name": "invalid service ID",
       "sender": false,
       "valid": false
     },
     {
-      "bodyB64": "hQEBAQKBZmNhZmXMgQ==",
+      "bodyB64": "hQIBAQKBZmNhZmXMgQ==",
       "name": "invalid service ID",
       "sender": false,
       "valid": false
     },
     {
-      "bodyB64": "hgECAQX0gA==",
+      "bodyB64": "hwICAQX0AIA=",
       "name": "unknown grant status",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hgECAQT1gA==",
+      "bodyB64": "hwICAQT1AIA=",
       "name": "partial without grants",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hgECAQP1gYZkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlGgAbd0A=",
+      "bodyB64": "hwICAQP1AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZRoAG3dAGgAbAhA=",
       "name": "retry with grants",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hgECAQL0gYZkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlGgAbd0A=",
+      "bodyB64": "hwICAQL0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZRoAG3dAGgAbAhA=",
       "name": "unconfigured with grants",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hgECAQL1gA==",
+      "bodyB64": "hwICAQL1AIA=",
       "name": "unconfigured with fallback",
+      "sender": true,
+      "valid": false
+    },
+    {
+      "bodyB64": "hwICAQL0AYA=",
+      "name": "unconfigured with cooldown",
+      "sender": true,
+      "valid": false
+    },
+    {
+      "bodyB64": "hwICAQH0GgUmXAGA",
+      "name": "excessive cooldown",
+      "sender": true,
+      "valid": false
+    },
+    {
+      "bodyB64": "hwICAQH0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZQEC",
+      "name": "invalid renewal",
+      "sender": true,
+      "valid": false
+    },
+    {
+      "bodyB64": "hwICAQH0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZQAB",
+      "name": "invalid renewal",
+      "sender": true,
+      "valid": false
+    },
+    {
+      "bodyB64": "hwICAQH0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZQEA",
+      "name": "invalid renewal",
       "sender": true,
       "valid": false
     }

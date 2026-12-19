@@ -19,7 +19,7 @@ func TestTURNRenewalRequestsFreshCredentialsWhenNetworkWorkResumes(t *testing.T)
 		f := newTURNFixture(t)
 		f.runtime.attach(session.LaneIdentity{ID: 100})
 		grant := turnGrant("home")
-		grant.ValidForMS = 60_000
+		grant.ValidForMS, grant.RenewAfterMS = 60_000, 45_000
 		f.manager.acceptService(f.origin, grant, false)
 		synctest.Wait()
 		first := receive(t, f.attempts)
@@ -37,6 +37,51 @@ func TestTURNRenewalRequestsFreshCredentialsWhenNetworkWorkResumes(t *testing.T)
 		if renewed.binding.PeerPathID != first.binding.PeerPathID || renewed.binding.AttemptSequence != 2 {
 			t.Fatal("normal renewal abandoned the service's established binding")
 		}
+	})
+}
+
+func TestTURNQuotaRecheckIsIndependentOfFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		d := turnPressure(0)
+		f.step(0, d)
+		f.reply(f.request(p.TURNParallel, ""), p.TURNOK)
+		for _, sec := range []int{3, 5, 15, 45} {
+			elapsed := time.Duration(sec) * time.Second
+			f.step(elapsed, d)
+			request := f.request(p.TURNAll, "")
+			f.manager.accept(f.origin.Add(elapsed), p.TURNGrants{RequestID: request.RequestID, Status: p.TURNRetryLater, RecheckAfterMS: uint64(120-sec) * 1000})
+		}
+		f.step(119*time.Second, d)
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("retried before the quota window reopened")
+		}
+		f.step(120*time.Second, d)
+		f.reply(f.request(p.TURNAll, ""), p.TURNOK, "recovered")
+		f.step(120*time.Second, d)
+		if got := receive(t, f.attempts); got.grant.ServiceID != "recovered" {
+			t.Fatal("lost quota wakeup after other failures")
+		}
+	})
+}
+
+func TestTURNReboundUsesIssuerDeadlineAndKeepsLiveLaneDuringCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		g := turnGrant("home")
+		g.ValidForMS, g.RenewAfterMS = 31_000, 1_000
+		f.manager.acceptService(f.origin, g, false)
+		f.admit(receive(t, f.attempts))
+		d := lanes.SchedulingDemand{UnfinishedBytes: 1}
+		f.step(time.Second, d)
+		req := f.request(p.TURNAll, "home")
+		f.manager.accept(f.origin.Add(time.Second), p.TURNGrants{RequestID: req.RequestID, Status: p.TURNOK, RecheckAfterMS: 120_000})
+		f.step(120*time.Second, d)
+		if len(f.runtime.requests) != 0 || len(f.manager.services) != 1 {
+			t.Fatal("renewal ignored the cooldown or retired a live lane")
+		}
+		f.step(121*time.Second, d)
+		f.request(p.TURNAll, "home")
 	})
 }
 

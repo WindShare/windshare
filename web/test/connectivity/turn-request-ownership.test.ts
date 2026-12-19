@@ -46,10 +46,10 @@ function fixture(onParallelReply: (manager: TURNPaths) => void) {
     manager, requests, started, admitted,
     step: (time: number) => { now = time; manager.step(demand) },
     reply: (request: TURNDemand, status: TURNStatus) => receive(encodeTURNGrants({
-      requestId: request.requestId, status, hasFallback: true,
+      requestId: request.requestId, status, recheckAfterMs: 0n, hasFallback: true,
       grants: status !== 'partial_retryable' ? [] : [{
         serviceId: 'home', grantId: new Uint8Array(16).fill(3), urls: ['turn:localhost'],
-        username: 'u', password: 'p', validForMs: 0n,
+        username: 'u', password: 'p', validForMs: 0n, renewAfterMs: 0n,
       }],
     })),
   }
@@ -219,10 +219,10 @@ it('withdraws other queued TURN requests when an authenticated reply marks TURN 
     const server = new EnvelopeSealer(KEY, { ...BINDING, direction: 1 })
     const deliver = async (requestId: bigint, status: TURNStatus, services: string[] = []) => {
       const grants = encodeTURNGrants({
-        requestId, status, hasFallback: false,
+        requestId, status, recheckAfterMs: 0n, hasFallback: false,
         grants: services.map((serviceId, index) => ({
           serviceId, grantId: new Uint8Array(16).fill(index + 3), urls: ['turn:localhost'],
-          username: 'u', password: 'p', validForMs: 0n,
+          username: 'u', password: 'p', validForMs: 0n, renewAfterMs: 0n,
         })),
       })
       f.channel.receive(await server.seal(encodeMessage(MESSAGE_KIND.turnControl, undefined, grants).plaintext))

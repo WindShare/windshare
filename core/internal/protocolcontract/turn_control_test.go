@@ -35,12 +35,16 @@ func turnControlCases(t *testing.T) []any {
 		b, err := p.EncodeTURNDemand(d)
 		add("demand", false, b, err)
 	}
-	home := p.TURNGrant{ServiceID: "home", GrantID: p.TURNGrantID{1}, URLs: []string{"turn:localhost:3478", "turns:example.org:443?transport=tcp"}, Username: "guest", Password: "fixture", ValidForMS: 1800000}
+	home := p.TURNGrant{ServiceID: "home", GrantID: p.TURNGrantID{1}, URLs: []string{"turn:localhost:3478", "turns:example.org:443?transport=tcp"}, Username: "guest", Password: "fixture", ValidForMS: 1800000, RenewAfterMS: 1770000}
+	rebound := home
+	rebound.ValidForMS, rebound.RenewAfterMS = 31_000, 1_000
 	for _, g := range []p.TURNGrants{
 		{RequestID: 1, Status: p.TURNOK, HasFallback: true},
 		{RequestID: 2, Status: p.TURNOK, Grants: []p.TURNGrant{home}},
 		{RequestID: 3, Status: p.TURNUnconfigured}, {RequestID: 4, Status: p.TURNRetryLater, HasFallback: true},
-		{RequestID: 5, Status: p.TURNPartialRetryable, Grants: []p.TURNGrant{home}},
+		{RequestID: 5, Status: p.TURNPartialRetryable, Grants: []p.TURNGrant{home}, RecheckAfterMS: 120_000},
+		{RequestID: 6, Status: p.TURNOK, RecheckAfterMS: p.MaxTURNRecheckMS},
+		{RequestID: 7, Status: p.TURNOK, Grants: []p.TURNGrant{rebound}},
 	} {
 		b, err := p.EncodeTURNGrants(g)
 		add("grants", true, b, err)
@@ -56,27 +60,34 @@ func turnControlCases(t *testing.T) []any {
 		}
 		cases = append(cases, map[string]any{"name": name, "sender": sender, "bodyB64": b64(body), "valid": false})
 	}
-	reject("unknown demand mode", false, []any{1, 1, 1, 3, []string{}})
+	reject("unknown demand mode", false, []any{2, 1, 1, 3, []string{}})
 	for _, id := range []string{"\u0085home", "home\u0085", "home\u00a0", "cafe\u0301"} {
-		reject("invalid service ID", false, []any{1, 1, 1, 2, []string{id}})
+		reject("invalid service ID", false, []any{2, 1, 1, 2, []string{id}})
 	}
-	reject("unknown grant status", true, []any{1, 2, 1, 5, false, []p.TURNGrant{}})
-	reject("partial without grants", true, []any{1, 2, 1, 4, true, []p.TURNGrant{}})
-	reject("retry with grants", true, []any{1, 2, 1, 3, true, []p.TURNGrant{home}})
-	reject("unconfigured with grants", true, []any{1, 2, 1, 2, false, []p.TURNGrant{home}})
-	reject("unconfigured with fallback", true, []any{1, 2, 1, 2, true, []p.TURNGrant{}})
+	reject("unknown grant status", true, []any{2, 2, 1, 5, false, 0, []p.TURNGrant{}})
+	reject("partial without grants", true, []any{2, 2, 1, 4, true, 0, []p.TURNGrant{}})
+	reject("retry with grants", true, []any{2, 2, 1, 3, true, 0, []p.TURNGrant{home}})
+	reject("unconfigured with grants", true, []any{2, 2, 1, 2, false, 0, []p.TURNGrant{home}})
+	reject("unconfigured with fallback", true, []any{2, 2, 1, 2, true, 0, []p.TURNGrant{}})
+	reject("unconfigured with cooldown", true, []any{2, 2, 1, 2, false, 1, []p.TURNGrant{}})
+	reject("excessive cooldown", true, []any{2, 2, 1, 1, false, p.MaxTURNRecheckMS + 1, []p.TURNGrant{}})
+	for _, times := range [][2]uint64{{1, 2}, {0, 1}, {1, 0}} {
+		invalid := home
+		invalid.ValidForMS, invalid.RenewAfterMS = times[0], times[1]
+		reject("invalid renewal", true, []any{2, 2, 1, 1, false, 0, []p.TURNGrant{invalid}})
+	}
 	return cases
 }
 
 func TestTURNRejectsAmbiguousWireValues(t *testing.T) {
 	id := p.TURNGrantID{1}
 	row := func(grantID p.TURNGrantID, endpoint string) []any {
-		return []any{"home", grantID, []string{endpoint}, "user", "password", 0}
+		return []any{"home", grantID, []string{endpoint}, "user", "password", 0, 0}
 	}
-	grants := func(rows ...[]any) []any { return []any{1, 2, 1, 1, false, rows} }
+	grants := func(rows ...[]any) []any { return []any{2, 2, 1, 1, false, 0, rows} }
 	valid := row(id, "turn:localhost")
 	for _, invalid := range []any{
-		[]any{1, 1, 1, 1, []string{"home", "home"}}, []any{1, 3, 1, 1, []string{}},
+		[]any{2, 1, 1, 1, []string{"home", "home"}}, []any{2, 3, 1, 1, []string{}},
 		grants(valid, valid), grants(row(p.TURNGrantID{}, "turn:localhost")),
 		grants(row(id, "turn:[::::]")), grants(row(id, "turns:bad_host:443")),
 		grants(row(id, "turn:u@host")), grants(row(id, "turn:host:65536")),

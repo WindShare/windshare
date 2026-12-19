@@ -120,7 +120,7 @@ func TestSenderLifetimeConversionKeepsOnlyExplicitStaticCredentials(t *testing.T
 	sender := NewSender(turngrant.Trace{}, provider, func() time.Time { return now })
 	defer sender.Close()
 	got := sender.resolve(t.Context(), p.TURNDemand{RequestID: 1, Mode: p.TURNAll})
-	if got.Status != p.TURNPartialRetryable || len(got.Grants) != 1 || got.Grants[0].ServiceID != "static" || got.Grants[0].ValidForMS != 0 || len(sender.issued) != 1 {
+	if got.Status != p.TURNPartialRetryable || len(got.Grants) != 1 || got.Grants[0].ServiceID != "static" || got.Grants[0].ValidForMS != 0 || len(sender.grants.issued) != 1 {
 		t.Fatal("unrepresentable lifetime reached the wire or cache")
 	}
 	now = now.Add(48 * time.Hour)

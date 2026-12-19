@@ -4,6 +4,7 @@ package turnissuer
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -34,6 +35,7 @@ type Resolver struct {
 	mu          sync.Mutex
 	randomMu    sync.Mutex
 	known       map[string]bool
+	cooldowns   map[string]time.Time
 	discovering map[string]chan struct{}
 	probes      sync.WaitGroup
 }
@@ -52,7 +54,11 @@ func (sources Sources) Open(owner context.Context, options Options) *Resolver {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	options.HTTP = &client
 	ctx, cancel := context.WithCancel(owner)
-	r := &Resolver{options: options, sources: sources.ordered, lifetime: ctx, cancel: cancel, known: make(map[string]bool), discovering: make(map[string]chan struct{})}
+	r := &Resolver{
+		options: options, sources: sources.ordered, lifetime: ctx, cancel: cancel,
+		known: make(map[string]bool), cooldowns: make(map[string]time.Time),
+		discovering: make(map[string]chan struct{}),
+	}
 	for _, s := range r.sources {
 		if s.advertised {
 			r.known[s.ID] = true
@@ -110,16 +116,18 @@ func (r *Resolver) discover(s source) <-chan struct{} {
 type outcome struct {
 	target     source
 	retained   bool
+	limited    bool
 	credential turngrant.Credential
 }
 
 func (r *Resolver) Issue(ctx context.Context, request turngrant.IssueRequest) turngrant.IssueResult {
 	ctx, cancel := context.WithTimeout(ctx, issueTimeout)
 	defer cancel()
-	available, unknown := r.availability()
+	view := r.availability(request)
+	available, unknown := view.sources, view.unknown
 	targets := activeServices(available, unknown, request)
 	ready := readyTargets(request, targets, unknown)
-	issued := make([]outcome, len(targets))
+	issued := make([]outcome, p.MaxGrantsPerMessage)
 	count := 0
 	var wg sync.WaitGroup
 	issue := func(target source, needsProbe bool) {
@@ -153,8 +161,17 @@ func (r *Resolver) Issue(ctx context.Context, request turngrant.IssueRequest) tu
 		}
 	}
 	wg.Wait()
-	available, unknown = r.availability()
-	return summarizeIssuance(request, issued[:count], available, unknown, missingFallback)
+	view = r.availability(request)
+	// Fill newly vacant places once within the original request deadline.
+	if replacements := view.replacements(request, issued[:count]); len(replacements) > 0 {
+		count = len(slices.DeleteFunc(issued[:count], func(item outcome) bool { return item.limited }))
+		for _, target := range replacements {
+			issue(target, false)
+		}
+		wg.Wait()
+		view = r.availability(request)
+	}
+	return summarizeIssuance(request, issued[:count], view, missingFallback)
 }
 
 func (r *Resolver) issueSelected(ctx context.Context, request turngrant.IssueRequest, target source, needsProbe bool) outcome {
@@ -171,6 +188,11 @@ func (r *Resolver) issueSelected(ctx context.Context, request turngrant.IssueReq
 	} else {
 		credential, err = fetch()
 	}
+	if limit, ok := errors.AsType[rateLimit](err); ok {
+		r.deferService(target.ID, limit.until)
+		request.Trace.Event("turn_issuer_limited", target.ID, d.Fields{"kind": d.Text(target.Kind), "retry_after_ms": d.Millis(limit.until.Sub(r.options.Now()))})
+		return outcome{target: target, limited: true}
+	}
 	if err != nil {
 		request.Trace.Event("turn_grant_failed", target.ID, d.Fields{"kind": d.Text(target.Kind), "role": d.Text(target.EffectiveRole()), "reason": d.Text("issuer_unavailable")})
 		return outcome{target: target}
@@ -178,8 +200,9 @@ func (r *Resolver) issueSelected(ctx context.Context, request turngrant.IssueReq
 	return outcome{target: target, credential: credential}
 }
 
-func summarizeIssuance(request turngrant.IssueRequest, issued []outcome, available []source, unknown map[string]bool, missingFallback bool) turngrant.IssueResult {
-	var result turngrant.IssueResult
+func summarizeIssuance(request turngrant.IssueRequest, issued []outcome, view availability, missingFallback bool) turngrant.IssueResult {
+	available, unknown := view.sources, view.unknown
+	result := turngrant.IssueResult{RecheckAt: view.recheckAt}
 	result.HasFallback = slices.ContainsFunc(available, func(s source) bool { return !unknown[s.ID] && s.EffectiveRole() == relayconfig.RoleFallback })
 	// A transient discovery failure leaves the fourth parallel grant usable.
 	// A receiver that still has room can retry the missing fallback role.
@@ -213,9 +236,9 @@ func summarizeIssuance(request turngrant.IssueRequest, issued []outcome, availab
 		result.Status = p.TURNRetryStatus(len(result.Retained) + len(result.Credentials))
 	case len(result.Credentials)+len(result.Retained) > 0:
 		result.Status = p.TURNOK
-	case len(available) == 0:
+	case !view.configured:
 		result.Status = p.TURNUnconfigured
-	case len(unknown) == len(available):
+	case len(unknown) > 0 && len(unknown) == len(available):
 		result.Status = p.TURNRetryLater
 	default:
 		result.Status = p.TURNOK
@@ -255,26 +278,4 @@ func (r *Resolver) awaitProbe(ctx context.Context, s source, done <-chan struct{
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.known[s.ID]
-}
-
-func (r *Resolver) availability() ([]source, map[string]bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var confirmed, pending []source
-	unknown := make(map[string]bool)
-	for _, s := range r.sources {
-		if s.origin != "" {
-			enabled, known := r.known[s.ID]
-			if !known {
-				unknown[s.ID] = true
-				pending = append(pending, s)
-				continue
-			}
-			if !enabled {
-				continue
-			}
-		}
-		confirmed = append(confirmed, s)
-	}
-	return append(confirmed, pending...), unknown
 }

@@ -610,7 +610,7 @@ test('managed TURN reserves durable attempts across devices and pauses only new 
   assert.equal(upstream, 0);
 
   assert.equal((await admin('turn/toggle', { enabled: true })).status, 200);
-  for (const invalid of [{}, { hourly: 0, daily: 1 }, { hourly: 1, daily: -1 }, { hourly: 0.5, daily: 1 }]) {
+  for (const invalid of [{}, { daily: null }, { monthly: 1 }, { hourly: 0, daily: 1 }, { hourly: 1, daily: -1 }, { hourly: 0.5, daily: 1 }]) {
     assert.equal((await admin('turn/limits', invalid)).status, 400);
   }
   assert.equal((await admin('turn/limits', limits)).status, 200);
@@ -626,7 +626,7 @@ test('managed TURN reserves durable attempts across devices and pauses only new 
   edge = await mf.getWorker('relay');
   ui = await mf.getWorker('console');
   authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
-  assert.deepEqual(await status(), { enabled: true, limits, used: { hourly: 20, daily: 20 } });
+  assert.deepEqual(await status(), { enabled: true, limits, device_per_minute: 20, used: { hourly: 20, daily: 20 } });
   const before = await changes();
   const limited = await issue(key);
   assert.equal(limited.status, 429);
@@ -644,7 +644,12 @@ test('managed TURN reserves durable attempts across devices and pauses only new 
   assert.equal((await admin('turn/toggle', { enabled: false })).status, 200);
   assert.equal((await admin('turn/toggle', { enabled: true })).status, 200);
   assert.equal((await issue(other)).status, 429);
-  assert.equal((await admin('turn/limits', { hourly: 23, daily: 22 })).status, 200);
+  assert.equal((await admin('turn/limits', { daily: 21 })).status, 200);
+  const updated = await (await admin('turn/limits', { hourly: 23 })).json();
+  assert.deepEqual(updated.limits, { hourly: 23, daily: 21 });
+  assert.deepEqual(updated.used, { hourly: 21, daily: 21 });
+  assert.equal((await issue(other)).status, 429);
+  assert.equal((await admin('turn/limits', { daily: 22 })).status, 200);
   assert.equal((await issue(other)).status, 200);
   const daily = await issue(other);
   assert.equal(daily.status, 429);

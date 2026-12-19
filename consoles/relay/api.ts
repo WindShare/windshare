@@ -15,6 +15,7 @@ export interface TURNLimits {
 interface TURNStatus {
   enabled: boolean
   limits: TURNLimits
+  device_per_minute: number
   used: TURNLimits
 }
 export interface ContributionPolicy {
@@ -86,7 +87,7 @@ export class RelayClient {
     (await this.call<{ policy: ContributionPolicy }>('contribution', changes)).policy
   turnStatus = (signal: AbortSignal) => this.call<TURNStatus>('turn/status', undefined, signal)
   toggleTURN = (enabled: boolean) => this.call<TURNStatus>('turn/toggle', { enabled })
-  updateTURNLimits = (limits: TURNLimits) => this.call<TURNStatus>('turn/limits', limits)
+  updateTURNLimits = (limits: Partial<TURNLimits>) => this.call<TURNStatus>('turn/limits', limits)
   signOut = () => this.call('logout', {})
   changePassword = (currentPassword: string, newPassword: string) =>
     this.call('password', { current_password: currentPassword, new_password: newPassword })

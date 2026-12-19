@@ -57,7 +57,7 @@ func TestManagedRecoveryReauthorizesWithoutSpendingAnotherCredential(t *testing.
 		time.Sleep(40 * time.Second)
 		recovery := (<-requestGrants(t, sender, 2, original.ServiceID)).Grants[0]
 		previous, ok := sender.Lookup(original.GrantID)
-		if !ok || previous.ValidForMS != 20_000 || recovery.ValidForMS != previous.ValidForMS ||
+		if !ok || previous.ValidForMS != 20_000 || recovery.ValidForMS != previous.ValidForMS || recovery.RenewAfterMS != 5_000 ||
 			recovery.GrantID == original.GrantID || attempts.Load() != 1 {
 			t.Fatal("recovery must rotate only the grant and preserve the credential deadline")
 		}

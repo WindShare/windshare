@@ -1,0 +1,173 @@
+package turnsession
+
+import (
+	"crypto/rand"
+	"slices"
+	"sync"
+	"time"
+
+	diag "github.com/windshare/windshare/core/diagnostics"
+	p "github.com/windshare/windshare/core/session/protocolsession"
+	"github.com/windshare/windshare/core/session/turngrant"
+)
+
+const refreshInterval = 2 * time.Second
+
+// The registry owns an authenticated session's credentials and the grant IDs
+// that authorize offers. No issuer I/O holds its lock.
+type grantRegistry struct {
+	mu       sync.Mutex
+	now      func() time.Time
+	trace    turngrant.Trace
+	issued   map[p.TURNGrantID]OfferGrant
+	services map[string]*serviceGrants
+}
+
+type serviceGrants struct {
+	latest, previous p.TURNGrantID
+	refresh          time.Time
+	pending          *credentialCall
+}
+
+func newGrantRegistry(trace turngrant.Trace, now func() time.Time) *grantRegistry {
+	return &grantRegistry{
+		now: now, trace: trace,
+		issued:   make(map[p.TURNGrantID]OfferGrant),
+		services: make(map[string]*serviceGrants),
+	}
+}
+
+func (s *grantRegistry) service(id string) *serviceGrants {
+	if s.services[id] == nil {
+		s.services[id] = &serviceGrants{}
+	}
+	return s.services[id]
+}
+
+func (s *grantRegistry) lookup(id p.TURNGrantID) (p.TURNGrant, bool) {
+	offer := s.issued[id]
+	now := s.now()
+	if !offer.validAt(now) {
+		delete(s.issued, id)
+		return p.TURNGrant{}, false
+	}
+	return offer.wireAt(now)
+}
+
+// A new negotiation needs enough remaining lifetime to finish before expiry.
+// Offers already carrying this ID keep their authorization until actual expiry.
+func (s *grantRegistry) reusable(id p.TURNGrantID) (p.TURNGrant, bool) {
+	grant, ok := s.lookup(id)
+	if !ok || grant.ValidForMS == 0 {
+		return grant, ok
+	}
+	return grant, grant.RenewAfterMS > 0
+}
+
+func (s *grantRegistry) publish(d p.TURNDemand, prior map[string]p.TURNGrantID, result turngrant.IssueResult) p.TURNGrants {
+	reply := p.TURNGrants{RequestID: d.RequestID}
+	reply.Status, reply.HasFallback = result.Status, result.HasFallback
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !result.RecheckAt.IsZero() {
+		remaining := result.RecheckAt.Sub(s.now())
+		reply.RecheckAfterMS = uint64(max(1, (remaining + time.Millisecond - 1).Milliseconds()))
+		// A quota window can reopen before the local duplicate-request guard.
+		if len(d.ServiceIDs) == 1 && len(result.Credentials)+len(result.Retained) == 0 {
+			id := d.ServiceIDs[0]
+			state := s.services[id]
+			if state.latest == prior[id] && result.RecheckAt.Before(state.refresh) {
+				state.refresh = result.RecheckAt
+			}
+		}
+	}
+	for _, service := range result.Retained {
+		id := s.service(service).latest
+		grant, ok := s.reusable(id)
+		// A live predecessor on the same path requires a distinct grant.
+		if ok && len(d.ServiceIDs) != 0 && id == prior[service] {
+			grant, ok = s.authorize(s.issued[id])
+		}
+		if ok {
+			reply.Grants = append(reply.Grants, grant)
+		}
+	}
+	for _, credential := range result.Credentials {
+		if grant, ok := s.install(credential, prior[credential.ServiceID]); ok {
+			reply.Grants = append(reply.Grants, grant)
+		}
+	}
+	if len(reply.Grants) < len(result.Retained)+len(result.Credentials) {
+		reply.Status = p.TURNRetryStatus(len(reply.Grants))
+	}
+	return reply
+}
+
+func (s *grantRegistry) prepareIssue(d p.TURNDemand) (turngrant.IssueRequest, map[string]p.TURNGrantID, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	request := turngrant.IssueRequest{Trace: s.trace, Mode: d.Mode, ServiceIDs: d.ServiceIDs, Acquire: s.acquire}
+	if len(d.ServiceIDs) != 0 {
+		now := s.now()
+		for _, id := range d.ServiceIDs {
+			// A targeted refresh can spend only an already issued service's budget.
+			state := s.services[id]
+			if state == nil || state.latest == (p.TURNGrantID{}) || now.Before(state.refresh) {
+				return request, nil, false
+			}
+		}
+		for _, id := range d.ServiceIDs {
+			s.services[id].refresh = now.Add(refreshInterval)
+		}
+	}
+	prior := make(map[string]p.TURNGrantID, len(s.services))
+	request.Reusable = make(map[string]bool, len(s.services))
+	for service, state := range s.services {
+		prior[service] = state.latest
+		if _, ok := s.reusable(state.latest); ok {
+			request.Reusable[service] = true
+		}
+	}
+	return request, prior, true
+}
+
+func (s *grantRegistry) install(c turngrant.Credential, prior p.TURNGrantID) (p.TURNGrant, bool) {
+	// An overlapping renewal may already have installed the shared credential.
+	// Preserve the winner and its predecessor for offers still negotiating.
+	state := s.service(c.ServiceID)
+	if current := state.latest; current != prior {
+		return s.reusable(current)
+	}
+	state.pending = nil
+	c.URLs = slices.Clone(c.URLs)
+	return s.authorize(OfferGrant{credential: c})
+}
+
+func (s *grantRegistry) authorize(offer OfferGrant) (p.TURNGrant, bool) {
+	now := s.now()
+	reused := offer.id != (p.TURNGrantID{})
+	rand.Read(offer.id[:])
+	if expires := offer.credential.ExpiresAt; !reused && !expires.IsZero() {
+		offer.renewAt = expires.Add(-turngrant.RenewalLead(expires.Sub(now)))
+	}
+	grant, ok := offer.wireAt(now)
+	if !ok || !grant.Valid() || (grant.ValidForMS > 0 && grant.RenewAfterMS == 0) {
+		return p.TURNGrant{}, false
+	}
+
+	service := grant.ServiceID
+	state := s.service(service)
+	delete(s.issued, state.previous)
+	state.previous, state.latest = state.latest, grant.GrantID
+	s.issued[grant.GrantID] = offer
+	state.refresh = now.Add(refreshInterval)
+	// Recovery just before renewal must not throttle the scheduled refresh.
+	if !offer.renewAt.IsZero() && offer.renewAt.Before(state.refresh) {
+		state.refresh = now.Add(time.Duration(grant.RenewAfterMS) * time.Millisecond)
+	}
+	s.trace.Event("turn_grant_issued", service, diag.Fields{
+		"grant_id": diag.Identity(grant.GrantID[:]), "credential_reused": diag.Bool(reused),
+		"ttl_ms": diag.Uint(grant.ValidForMS), "renew_after_ms": diag.Uint(grant.RenewAfterMS), "url_count": diag.Uint(uint64(len(grant.URLs))),
+	})
+	return grant, true
+}

@@ -83,15 +83,73 @@ function fixture(
     step: (elapsed: number, d = network) => { now += elapsed; manager.step(d) },
     available: (...ids: number[]) => { activeLanes = new Set(ids) },
     deliver: (lane: PeerAdmittedLane) => { delivered.add(laneKey(lane)) },
-    reply: (status: TURNStatus = 'ok', services = status === 'ok' ? ['home'] : [], ttl = 60_000n, request = requests.at(-1)!) =>
-      listener!(encodeTURNGrants({ requestId: request.requestId, status, hasFallback: true,
+    reply: (status: TURNStatus = 'ok', services = status === 'ok' ? ['home'] : [], ttl = 60_000n,
+      request = requests.at(-1)!, recheckAfterMs = 0n, renewAfterMs = ttl - ttl / 4n) =>
+      listener!(encodeTURNGrants({ requestId: request.requestId, status, hasFallback: true, recheckAfterMs,
         grants: services.map(serviceId => ({
           serviceId, grantId: new Uint8Array(16).fill(++value), urls: ['turn:localhost'],
-          username: 'u', password: 'p', validForMs: ttl,
+          username: 'u', password: 'p', validForMs: ttl, renewAfterMs,
         })),
       })),
   }
 }
+
+it('rechecks deferred capacity only when the quota window reopens and delivery still needs it', async () => {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', [])
+  f.step(3000)
+  expect(f.requests.at(-1)?.mode).toBe('all')
+  f.reply('ok', [], 0n, undefined, 120_000n)
+  f.step(119_999)
+  expect(f.requests).toHaveLength(2)
+  f.step(1)
+  expect(f.requests).toHaveLength(3)
+  f.reply('ok', ['home'])
+  expect(f.attempts).toHaveLength(1)
+  await f.manager.reset()
+})
+
+it('renews a rebound credential on its original schedule and waits out a targeted quota', async () => {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', ['home'], 31_000n, undefined, 0n, 1000n)
+  f.attempts[0]!.finish({ type: 'admitted', lane: { laneId: 2, laneEpoch: 1 } })
+  await settle()
+  const tail = { ...network, unfinishedBytes: 1, networkWaitingBytes: 0 }
+  f.step(999, tail)
+  expect(f.requests).toHaveLength(1)
+  f.step(1, tail)
+  expect(f.requests.at(-1)?.serviceIds).toEqual(['home'])
+  f.reply('ok', [], 0n, undefined, 120_000n)
+  f.step(119_999, tail)
+  expect(f.requests).toHaveLength(2)
+  expect(f.released).toEqual([])
+  f.step(1, tail)
+  expect(f.requests).toHaveLength(3)
+  expect(f.requests.at(-1)?.serviceIds).toEqual(['home'])
+  await f.manager.reset()
+})
+
+it('releases a detached cooling service for backfill without restarting a healthy sibling', async () => {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', ['limited', 'healthy'], 0n)
+  const lost = { laneId: 2, laneEpoch: 1 }
+  f.attempts[0]!.finish({ type: 'admitted', lane: lost })
+  f.attempts[1]!.finish({ type: 'admitted', lane: { laneId: 3, laneEpoch: 1 } })
+  await settle()
+  f.manager.detached(f.attempts[0]!.path, lost)
+  f.step(2000)
+  expect(f.requests.at(-1)?.serviceIds).toEqual(['limited'])
+  f.reply('ok', [], 0n, undefined, 120_000n)
+  f.step(1)
+  expect(f.requests.at(-1)?.serviceIds).toEqual([])
+  f.reply('ok', ['healthy', 'new'], 0n, undefined, 119_999n)
+  expect(f.attempts).toHaveLength(3)
+  expect(f.attempts[2]!.ordinal.peerSlot).toBe(f.attempts[0]!.ordinal.peerSlot)
+  await f.manager.reset()
+})
 
 it('reuses a slot for ordinary renewal and authenticates a spare before retiring the last lane', async () => {
   const f = fixture()

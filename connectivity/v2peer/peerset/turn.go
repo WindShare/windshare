@@ -59,18 +59,21 @@ type turnService struct {
 	current, next    *turnLeg
 	retry            turnRetry
 	awaitingDelivery bool
+	cooldown         time.Time
 }
 
 type fullTURNDemand struct {
 	mode     p.TURNMode
 	complete bool
+	recheck  time.Time
 	retry    turnRetry
 }
 
 // Escalation opens its own bounded budget. Once fallback was requested only
 // renewed fallback pressure can spend that budget on another full request.
 func (f fullTURNDemand) needed(now time.Time, mode p.TURNMode) bool {
-	return mode > f.mode || (mode != 0 && mode == f.mode && !f.complete && f.retry.ready(now))
+	due := !f.recheck.IsZero() && !now.Before(f.recheck)
+	return mode > f.mode || (mode != 0 && mode == f.mode && (due || (!f.complete && f.retry.ready(now))))
 }
 
 type requestState struct {
@@ -298,6 +301,19 @@ func (m *turnManager) maintainService(
 	m.observeLegLifecycle(now, s)
 	stalledNow := m.observeStalledLeg(now, s, failedLanes)
 	l := s.current
+	if now.Before(s.cooldown) {
+		// A live predecessor may still deliver. A lost lane must not reserve
+		// one of the four places while another issuer can cover it.
+		if l.stop == nil && s.next == nil {
+			l.close()
+			delete(m.services, id)
+			m.full.complete = false
+			if m.full.recheck.IsZero() || s.cooldown.Before(m.full.recheck) {
+				m.full.recheck = s.cooldown
+			}
+		}
+		return
+	}
 	if (l.stop == nil || l.stalled) && s.next == nil && (s.retry.exhausted() || m.disabled) && !m.pending(id) {
 		if l.stalled && l.stop != nil {
 			l.stalledClose.Store(true)
@@ -334,7 +350,7 @@ func (m *turnManager) failed(now time.Time, r requestState) {
 }
 
 func (m *turnManager) request(now time.Time, mode p.TURNMode, service, reason string) {
-	if service == "" && mode > m.full.mode {
+	if service == "" && (mode > m.full.mode || (!m.full.recheck.IsZero() && !now.Before(m.full.recheck))) {
 		m.full = fullTURNDemand{mode: mode}
 	}
 	m.serial++
@@ -365,10 +381,22 @@ func (m *turnManager) accept(now time.Time, g p.TURNGrants) {
 	m.trace.Event("turn_grants_received", r.service, diag.Fields{
 		"request_id": diag.Uint(g.RequestID), "mode": diag.Uint(uint64(r.mode)),
 		"status": diag.Uint(uint64(g.Status)), "has_fallback": diag.Bool(g.HasFallback),
+		"recheck_after_ms": diag.Uint(g.RecheckAfterMS),
 	})
 	if g.Status == p.TURNUnconfigured {
 		m.disabled = true
 		return
+	}
+	// A deferred issuer does not spend the transient retry budget. Mixed
+	// responses keep both clocks so other paths can still retry promptly.
+	if g.RecheckAfterMS > 0 {
+		until := now.Add(time.Duration(g.RecheckAfterMS) * time.Millisecond)
+		if r.service == "" {
+			m.full.recheck = until
+		} else if s := m.services[r.service]; s != nil && len(g.Grants) == 0 {
+			s.cooldown = until
+			return
+		}
 	}
 	if g.Status == p.TURNRetryLater {
 		m.failed(now, r)

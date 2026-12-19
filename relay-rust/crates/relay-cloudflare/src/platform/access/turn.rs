@@ -1,5 +1,5 @@
 use super::{AccessObject, Database, reply, reply_error, trace};
-use crate::turn_budget::{Limits, Usage};
+use crate::turn_budget::{DEVICE_ATTEMPTS, Limits, Usage};
 use serde_json::{Value, json};
 use windshare_relay_access::{Attribution, Digest};
 use windshare_relay_console::{
@@ -19,6 +19,7 @@ impl AccessObject {
             &json!({
                 "enabled": db.get::<bool>(SETTING)?.unwrap_or(true),
                 "limits": db.get::<Limits>(LIMITS)?.unwrap_or_default(),
+                "device_per_minute": DEVICE_ATTEMPTS,
                 "used": {"hourly": usage.hourly, "daily": usage.daily},
             }),
             200,
@@ -35,7 +36,16 @@ impl AccessObject {
     }
 
     pub(super) fn set_turn_limits(db: &Database, body: &Value, now: u64) -> Result<Response> {
-        let Ok(limits) = serde_json::from_value::<Limits>(body.clone()) else {
+        let Some(changes) = body.as_object().filter(|map| !map.is_empty()) else {
+            return reply_error(ConsoleError::bad_request("invalid_request"));
+        };
+        // Tabs may hold different snapshots. Merge only edited periods in the
+        // same synchronous turn as the write, then validate the full policy.
+        let mut merged = json!(db.get::<Limits>(LIMITS)?.unwrap_or_default());
+        for (period, value) in changes {
+            merged[period] = value.clone();
+        }
+        let Ok(limits) = serde_json::from_value::<Limits>(merged) else {
             return reply_error(ConsoleError::bad_request("invalid_request"));
         };
         db.put(LIMITS, &limits, None)?;

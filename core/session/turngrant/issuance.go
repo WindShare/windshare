@@ -36,6 +36,7 @@ type IssueRequest struct {
 	Acquire func(context.Context, string, FetchCredential) (Credential, error)
 }
 type IssueResult struct {
+	RecheckAt   time.Time
 	Retained    []string
 	Status      p.TURNStatus
 	HasFallback bool

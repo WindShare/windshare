@@ -4,7 +4,7 @@
 
 **Public links can incur charges.** Recipients can reuse temporary TURN credentials outside the share until expiry, up to 30 minutes after sharing or issuance stops. [Cloudflare](https://developers.cloudflare.com/realtime/sfu/platform/pricing/) includes 1,000 GB of monthly egress per account shared with Realtime SFU, then charges US$0.05/GB.
 
-In **Node settings → Managed TURN**, pause issuance or adjust the deployment limits (120 requests per UTC hour and 600 per UTC day by default). Each device credential also allows 20 requests per 60 seconds. Upstream failures count. **These limits cannot cap bytes or charges.** Direct and application-relay transfers remain available.
+In **Node settings → Managed TURN**, pause issuance or adjust the deployment limits (120 requests per UTC hour and 600 per UTC day by default). Each device credential also allows 20 requests per 60 seconds. Upstream failures count. **These limits cannot cap bytes or charges.** During cooldown, eligible alternatives can take over. Active downloads can retry when the window reopens. Direct and application-relay transfers remain available.
 
 To remove the binding and deployment-owned key, set `CLOUDFLARE_TURN_ENABLED=false` and redeploy.
 

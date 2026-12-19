@@ -6,7 +6,7 @@ const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const HOURS_PER_DAY: u64 = 24;
 const DAY_MS: u64 = HOURS_PER_DAY * HOUR_MS;
-const DEVICE_ATTEMPTS: u32 = 20;
+pub const DEVICE_ATTEMPTS: u32 = 20;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

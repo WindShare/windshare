@@ -84,7 +84,9 @@ After the handshake, every lane frame is an AES-256-GCM `OperationEnvelope` boun
 demand, revocation, mapping-ready, and network-change notices. Its body schema
 version evolves independently.
 
-A TURN grant advertises the milliseconds remaining until its issuer’s expiry. Zero denotes a static credential. A replacement lane can receive a new grant ID backed by the same credential and expiry. Once an offer is accepted for negotiation, its grant remains valid until that deadline across subsequent rotations.
+TURN control v2 grants carry the remaining milliseconds to expiry and to renewal. Both are zero for static credentials. Rebinding changes the grant ID and preserves both deadlines. Accepted offers remain authorized until expiry across rotations.
+
+A nonzero quota recheck delay schedules another demand when capacity is needed. It is independent of transient retry status. Healthy services can fill the available places immediately.
 
 ## Identities
 

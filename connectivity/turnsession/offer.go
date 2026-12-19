@@ -14,14 +14,23 @@ type OfferGrant struct {
 	id         p.TURNGrantID
 	credential turngrant.Credential
 	// Recovery can rebind a credential without moving its renewal threshold.
-	renewalLead time.Duration
+	renewAt time.Time
 }
 
 func (s *Sender) BindOffer(id p.TURNGrantID) (OfferGrant, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return OfferGrant{}, false
+	}
+	return s.grants.bindOffer(id)
+}
+
+func (s *grantRegistry) bindOffer(id p.TURNGrantID) (OfferGrant, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	g := s.issued[id]
-	if s.closed || !g.validAt(s.now()) {
+	if !g.validAt(s.now()) {
 		return OfferGrant{}, false
 	}
 	return g, true
@@ -54,7 +63,9 @@ func (g OfferGrant) wireAt(now time.Time) (p.TURNGrant, bool) {
 	if ms < 1 {
 		return p.TURNGrant{}, false
 	}
-	return g.grant(uint64(ms)), true
+	grant := g.grant(uint64(ms))
+	grant.RenewAfterMS = uint64(max(0, g.renewAt.Sub(now).Milliseconds()))
+	return grant, true
 }
 
 // GrantAt supplies local ICE credentials. Wire TTL rounding does not shorten

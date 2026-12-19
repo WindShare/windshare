@@ -73,7 +73,7 @@ label.settings-row-title { cursor: pointer; }
   .settings-link:hover .settings-chevron, .settings-link:focus-visible .settings-chevron { transform: translateX(2px); }
 }
 .turn-limits { margin-top: 1.25rem; padding-top: 1.1rem; border-top: 1px solid var(--line); }
-.turn-limits legend { padding: 0; margin-bottom: .85rem; font-size: .94rem; font-weight: 600; color: var(--ink); }
+.turn-limits legend { display: flex; align-items: center; justify-content: space-between; gap: .75rem; width: 100%; padding: 0; margin-bottom: .85rem; font-size: .94rem; font-weight: 600; color: var(--ink); }
 .turn-limits p { margin-top: .65rem; font-size: .86rem; }
 .turn-limits .actions { margin-top: 1rem; }
 .managed-turn .notice, .managed-turn .read-error { margin-top: .95rem; }
