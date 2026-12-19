@@ -85,6 +85,93 @@ impl Dispatch {
     }
 }
 
+pub(super) struct Mismatch {
+    key: AccountDay,
+    unsettled_ms: u64,
+    submitted_ms: u64,
+}
+
+// These snapshots outlive the scheduling lock. The next report may already
+// own a different dispatch by the time a subscriber formats the event.
+pub(super) enum ReportEffect {
+    Unchanged,
+    Dispatched {
+        slot: i64,
+        seq: u64,
+        mismatches: Vec<Mismatch>,
+    },
+    Covered {
+        slot: i64,
+        seq: u64,
+        accounts: Vec<AccountDay>,
+    },
+    Reconciled {
+        slot: i64,
+        seq: u64,
+        accounts: usize,
+    },
+}
+
+impl ReportEffect {
+    pub(super) fn log(self, issuer: Issuer) {
+        match self {
+            Self::Unchanged => {}
+            Self::Dispatched {
+                slot,
+                seq,
+                mismatches,
+            } => {
+                for Mismatch {
+                    key: (account, day),
+                    unsettled_ms,
+                    submitted_ms,
+                } in mismatches
+                {
+                    tracing::warn!(
+                        event = "priority_reservation_mismatch",
+                        ?issuer,
+                        ?account,
+                        day,
+                        slot,
+                        seq,
+                        unsettled_ms,
+                        submitted_ms,
+                    );
+                }
+            }
+            Self::Covered {
+                slot,
+                seq,
+                accounts,
+            } => {
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    for (account, day) in accounts {
+                        tracing::debug!(
+                            event = "priority_reservation_covered",
+                            ?issuer,
+                            ?account,
+                            day,
+                            seq,
+                            slot,
+                        );
+                    }
+                }
+            }
+            Self::Reconciled {
+                slot,
+                seq,
+                accounts,
+            } => tracing::debug!(
+                event = "governor_priority_reconciled",
+                ?issuer,
+                slot,
+                seq,
+                accounts,
+            ),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PriorityLedger {
     issuer: Option<Issuer>,
@@ -195,80 +282,79 @@ impl PriorityLedger {
         }
     }
 
-    pub(super) fn dispatch(&mut self, issuer: Issuer, mut batch: Dispatch) {
+    pub(super) fn dispatch(&mut self, issuer: Issuer, mut batch: Dispatch) -> ReportEffect {
         if self.issuer != Some(issuer) || batch.slot <= self.dispatch.slot {
-            return;
+            return ReportEffect::Unchanged;
         }
+        let mut mismatches = Vec::new();
         batch.durations_ms.retain(|key, submitted_ms| {
             let Some(estimate) = self.accounts.get(key) else {
                 return false;
             };
             if *submitted_ms > estimate.unsettled_ms {
-                tracing::warn!(
-                    event = "priority_reservation_mismatch",
-                    ?issuer,
-                    account = ?key.0,
-                    day = key.1,
-                    slot = batch.slot,
-                    seq = batch.seq,
-                    unsettled_ms = estimate.unsettled_ms,
-                    submitted_ms = *submitted_ms,
-                );
+                mismatches.push(Mismatch {
+                    key: *key,
+                    unsettled_ms: estimate.unsettled_ms,
+                    submitted_ms: *submitted_ms,
+                });
                 return false;
             }
             true
         });
         self.dispatch = batch;
+        ReportEffect::Dispatched {
+            slot: self.dispatch.slot,
+            seq: self.dispatch.seq,
+            mismatches,
+        }
     }
 
     pub(super) fn observe_status(
         &mut self,
         issuer: Issuer,
         seq: u64,
-        balances: &[(AccountId, u64)],
-    ) {
+        mut balances: Vec<AccountDay>,
+    ) -> ReportEffect {
         if self.issuer != Some(issuer) || seq < self.dispatch.seq {
-            return;
+            return ReportEffect::Unchanged;
         }
-        // A signed cursor may cover a lost response. Stop reserving against
-        // those snapshots, but keep retrying the exact outbox row for a receipt.
-        for &(account, day) in balances {
-            let key = (account, day);
-            if let Some(duration_ms) = self.dispatch.durations_ms.remove(&key)
-                && let Some(estimate) = self.accounts.get_mut(&key)
+        // A covering cursor retires the reservation, but the durable row
+        // still retries for its receipt. Reuse the input for the covered keys.
+        balances.retain(|key| {
+            if let Some(duration_ms) = self.dispatch.durations_ms.remove(key)
+                && let Some(estimate) = self.accounts.get_mut(key)
             {
                 estimate.settle(duration_ms);
                 self.changed = true;
-                tracing::debug!(
-                    event = "priority_reservation_covered",
-                    ?issuer,
-                    ?account,
-                    day,
-                    seq,
-                    slot = self.dispatch.slot
-                );
+                return true;
             }
+            false
+        });
+        ReportEffect::Covered {
+            slot: self.dispatch.slot,
+            seq,
+            accounts: balances,
         }
     }
 
-    pub(super) fn finish(&mut self, issuer: Issuer, slot: i64) {
-        if self.issuer == Some(issuer)
-            && slot == self.dispatch.slot
-            && !self.dispatch.durations_ms.is_empty()
+    pub(super) fn finish(&mut self, issuer: Issuer, slot: i64) -> ReportEffect {
+        if self.issuer != Some(issuer)
+            || slot != self.dispatch.slot
+            || self.dispatch.durations_ms.is_empty()
         {
-            self.changed = true;
-            tracing::debug!(
-                event = "governor_priority_reconciled",
-                ?issuer,
-                slot,
-                seq = self.dispatch.seq,
-                accounts = self.dispatch.durations_ms.len()
-            );
-            for (key, duration_ms) in std::mem::take(&mut self.dispatch.durations_ms) {
-                if let Some(estimate) = self.accounts.get_mut(&key) {
-                    estimate.settle(duration_ms);
-                }
+            return ReportEffect::Unchanged;
+        }
+        self.changed = true;
+        let accounts = self.dispatch.durations_ms.len();
+        for (key, duration_ms) in std::mem::take(&mut self.dispatch.durations_ms) {
+            if let Some(estimate) = self.accounts.get_mut(&key) {
+                estimate.settle(duration_ms);
             }
+        }
+        ReportEffect::Reconciled {
+            slot,
+            seq: self.dispatch.seq,
+            accounts,
         }
     }
 }

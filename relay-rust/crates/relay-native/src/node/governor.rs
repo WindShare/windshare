@@ -8,7 +8,7 @@ mod priority_ledger;
 mod scheduling;
 
 use crate::connection::{WritePermit, WriteWindow};
-use classification::{Reclassification, SchedulingDecision};
+use classification::{ClassChanges, Reclassification, SchedulingDecision};
 use handoff::WriterId;
 use scheduling::State;
 
@@ -105,11 +105,10 @@ impl Governor {
                 self.schedule_locked(&mut state, None, Sample::now(now), |_| {})
             } else {
                 if self.usage.is_configured() {
-                    let tail = state.close_contention(Sample::now(now));
-                    state.pending_priority.extend(tail);
+                    state.close_contention(Sample::now(now));
                 }
                 state.reset();
-                Vec::new()
+                ClassChanges::default()
             };
             self.paced.store(change.governed, Ordering::Release);
             self.preempting.store(change.preempting, Ordering::Release);
@@ -118,7 +117,7 @@ impl Governor {
             }
             effects
         } else {
-            Vec::new()
+            ClassChanges::default()
         };
         let exhausted = state.ledger.take_exhaustions();
         drop(state);
@@ -246,16 +245,15 @@ impl Governor {
         caller: Option<WriterId>,
         sample: Sample,
         before_grant: impl FnOnce(&mut State),
-    ) -> Vec<Reclassification> {
+    ) -> ClassChanges {
         let meter = self.usage.reporting_issuer().map(|issuer| {
             state.ledger.bind(issuer);
             (issuer, sample)
         });
-        let reclassified = state.refresh_classes(&self.access, sample.utc.as_secs());
+        let changes = state.refresh_classes(&self.access, sample.utc.as_secs());
         before_grant(state);
-        let emitted = state.grant_pending(caller, sample.monotonic, meter);
-        state.pending_priority.extend(emitted);
-        reclassified
+        state.grant_pending(caller, sample.monotonic, meter);
+        changes
     }
 
     pub(super) fn checkpoint_priority(&self) {
@@ -266,7 +264,7 @@ impl Governor {
             let spans = state.checkpoint_priority(Sample::now(Instant::now()));
             let exhausted = state.ledger.take_exhaustions();
             drop(state);
-            log_effects(Vec::new(), exhausted);
+            log_effects(ClassChanges::default(), exhausted);
             spans
         };
         if !spans.is_empty() {
@@ -282,19 +280,23 @@ impl Governor {
         records: &[UsageRecord],
     ) {
         let batch = priority_ledger::Dispatch::from_records(slot, seq, records);
-        self.state
+        let effect = self
+            .state
             .lock()
             .expect("governor")
             .ledger
             .dispatch(issuer, batch);
+        effect.log(issuer);
     }
 
     pub(super) fn finish_usage(&self, issuer: Issuer, slot: i64) {
-        self.state
+        let effect = self
+            .state
             .lock()
             .expect("governor")
             .ledger
             .finish(issuer, slot);
+        effect.log(issuer);
     }
 
     pub(super) fn apply_settlement(
@@ -305,9 +307,11 @@ impl Governor {
     ) -> anyhow::Result<()> {
         let issuer = update.authority.generation.issuer;
         let mut state = self.state.lock().expect("governor");
-        self.access.apply_access_update(update, now)?;
-        state.ledger.finish(issuer, slot);
+        let applied = self.access.apply_access_update(update, now)?;
+        let effect = state.ledger.finish(issuer, slot);
         drop(state);
+        applied.log();
+        effect.log(issuer);
         Ok(())
     }
 
@@ -316,17 +320,19 @@ impl Governor {
         update: super::access::AccessUpdate,
         now: u64,
         acknowledged_seq: u64,
-        balances: &[(AccountId, u64)],
+        balances: Vec<(AccountId, u64)>,
     ) -> anyhow::Result<()> {
         // The scheduler must never see a newly reduced balance with the same
         // service still subtracted locally. Persistence already completed.
         let issuer = update.authority.generation.issuer;
         let mut state = self.state.lock().expect("governor");
-        self.access.apply_access_update(update, now)?;
-        state
+        let applied = self.access.apply_access_update(update, now)?;
+        let effect = state
             .ledger
             .observe_status(issuer, acknowledged_seq, balances);
         drop(state);
+        applied.log();
+        effect.log(issuer);
         Ok(())
     }
 
@@ -372,8 +378,9 @@ fn log_preemption(transition: Option<preemption::Transition>) {
     }
 }
 
-fn log_effects(effects: Vec<Reclassification>, exhausted: Vec<priority_ledger::Exhaustion>) {
-    for effect in effects {
+fn log_effects(effects: ClassChanges, exhausted: Vec<priority_ledger::Exhaustion>) {
+    effects.pruning.log();
+    for effect in effects.reclassified {
         effect.log();
     }
     for event in exhausted {
@@ -392,7 +399,7 @@ impl Drop for LaneLease {
             self.governor
                 .schedule_locked(&mut state, None, Sample::now(Instant::now()), |_| {})
         } else {
-            Vec::new()
+            ClassChanges::default()
         };
         let exhausted = state.ledger.take_exhaustions();
         drop(state);

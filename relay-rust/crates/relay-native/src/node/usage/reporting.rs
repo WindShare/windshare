@@ -719,9 +719,9 @@ impl Reporter {
             let refreshed_quotas = saved.update.quotas.len();
             if let Some((seq, balances)) = status {
                 node.governor
-                    .apply_status(saved.update, now, seq, &balances)?;
+                    .apply_status(saved.update, now, seq, balances)?;
             } else {
-                node.access.apply_access_update(saved.update, now)?;
+                node.access.apply_access_update(saved.update, now)?.log();
             }
             Ok(PersistedAccess {
                 refreshed_quotas,

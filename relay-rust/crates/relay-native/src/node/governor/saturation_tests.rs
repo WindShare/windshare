@@ -71,7 +71,6 @@ fn served(
             )
             .unwrap()
     });
-    let mut emitted = Vec::new();
     for ms in 0..400 {
         let offset = Duration::from_millis(ms);
         let now = start + offset;
@@ -81,13 +80,17 @@ fn served(
         };
         for (i, lane) in lanes.into_iter().enumerate() {
             state.offer(lane, std::iter::repeat(FRAME), now);
-            emitted.extend(state.grant_pending(None, now, Some((ISSUER, at))));
+            state.grant_pending(None, now, Some((ISSUER, at)));
             while let Some((_, permit)) = state.take(WriterId::from(windows[i].as_ref())) {
                 drop(permit);
             }
         }
     }
-    let mut accounts: Vec<_> = emitted.into_iter().map(|span| span.account).collect();
+    let mut accounts: Vec<_> = state
+        .pending_priority
+        .into_iter()
+        .map(|span| span.account)
+        .collect();
     accounts.sort_unstable();
     accounts.dedup();
     accounts
@@ -302,7 +305,6 @@ fn one_grant_per_refill(
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    let mut emitted = Vec::new();
     // Exactly one frame fits at each refill. Both actors republish before the next pass.
     state.pacing.node.charge(MAX_FRAME);
     for ms in (0..=duration_ms).step_by(step_ms) {
@@ -310,7 +312,7 @@ fn one_grant_per_refill(
         for lane in &lanes {
             state.offer(*lane, std::iter::repeat_n(frame, lookahead), now);
         }
-        emitted.extend(state.grant_pending(
+        state.grant_pending(
             None,
             now,
             Some((
@@ -320,13 +322,13 @@ fn one_grant_per_refill(
                     utc: Duration::from_millis(100_000 + ms),
                 },
             )),
-        ));
+        );
         for window in &windows {
             drop(state.take(WriterId::from(window.as_ref())));
         }
     }
     assert_eq!(
-        emitted,
+        state.pending_priority,
         [span(1, 100_000, 100_000 + duration_ms)],
         "rate {rate}, step {step_ms}, lookahead {lookahead}, competitor {competitor:?}"
     );
@@ -372,14 +374,13 @@ fn unclaimed_competitor_grant_expires_without_billing_stalled_peer() {
         })
         .collect::<Vec<_>>();
     let frame = rate * 4 / 1000;
-    let mut emitted = Vec::new();
     state.pacing.node.charge(MAX_FRAME);
     for ms in (0..=400).step_by(4) {
         let now = start + Duration::from_millis(ms);
         for lane in &lanes {
             state.offer(*lane, std::iter::repeat_n(frame, 3), now);
         }
-        emitted.extend(state.grant_pending(
+        state.grant_pending(
             None,
             now,
             Some((
@@ -389,11 +390,11 @@ fn unclaimed_competitor_grant_expires_without_billing_stalled_peer() {
                     utc: Duration::from_millis(100_000 + ms),
                 },
             )),
-        ));
+        );
         // Only the Priority actor claims grants; the Standard actor stalls on its first grant.
         drop(state.take(WriterId::from(windows[0].as_ref())));
     }
-    assert_eq!(emitted, []);
+    assert_eq!(state.pending_priority, []);
 }
 
 #[test]
@@ -436,7 +437,6 @@ fn recent_competitor_grant_bridges_handoff_when_both_windows_are_full() {
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    let mut emitted = Vec::new();
     let mut both_full_handoffs = 0usize;
     state.pacing.node.charge(MAX_FRAME);
     for ms in (0..=150).step_by(2) {
@@ -448,7 +448,7 @@ fn recent_competitor_grant_bridges_handoff_when_both_windows_are_full() {
         for lane in &lanes {
             state.offer(*lane, std::iter::repeat_n(frame, 3), now);
         }
-        emitted.extend(state.grant_pending(None, now, Some((ISSUER, at))));
+        state.grant_pending(None, now, Some((ISSUER, at)));
         // On Standard's first WFQ turn (ms = 12), defer both actors across ms = 14
         // (Priority granted) and ms = 16 (Pressure::Handoff while both writers are full
         // and neither receives a grant in that pass), then drain and catch up at ms = 16.
@@ -462,14 +462,14 @@ fn recent_competitor_grant_bridges_handoff_when_both_windows_are_full() {
             assert!(state.is_bridging_handoff(now));
             assert!(took_priority && took_standard);
             both_full_handoffs += 1;
-            emitted.extend(state.grant_pending(None, now, Some((ISSUER, at))));
+            state.grant_pending(None, now, Some((ISSUER, at)));
             for window in &windows {
                 drop(state.take(WriterId::from(window.as_ref())));
             }
         }
     }
     assert_eq!(both_full_handoffs, 1);
-    assert_eq!(emitted, [span(1, 100_000, 100_150)]);
+    assert_eq!(state.pending_priority, [span(1, 100_000, 100_150)]);
 }
 
 #[test]
@@ -502,7 +502,7 @@ fn active_lanes_tracks_offer_grant_take_remove_and_reset() {
     );
     state.assert_active_lanes_consistent();
 
-    let _ = state.grant_pending(None, now, None);
+    state.grant_pending(None, now, None);
     assert_eq!(
         state.active_lanes().iter().copied().collect::<Vec<_>>(),
         [first]
@@ -631,7 +631,7 @@ fn resident_idle_lanes_stay_excluded_and_only_active_drop_reevaluates_contention
 
     state.offer(priority_id, std::iter::repeat_n(FRAME, 2), start);
     state.offer(competitor_id, std::iter::repeat_n(FRAME, 2), start);
-    let _ = state.grant_pending(None, start, Some((ISSUER, Sample::now(start))));
+    state.grant_pending(None, start, Some((ISSUER, Sample::now(start))));
     assert_eq!(state.active_lanes().len(), 2);
     assert!(state.is_bridging_handoff(start));
     state.assert_active_lanes_consistent();
@@ -726,7 +726,7 @@ fn active_lane_drop_refreshes_entitlement_classes_before_granting_and_metering()
     for lane in [lane1, lane2, lane3] {
         state.offer(lane, std::iter::repeat_n(MAX_FRAME, 2), start);
     }
-    let _ = state.grant_pending(None, start, Some((ISSUER, Sample::now(start))));
+    state.grant_pending(None, start, Some((ISSUER, Sample::now(start))));
     assert!(state.is_episode_active([1; 16]));
     assert!(!state.is_episode_active([2; 16]));
     drop(state);

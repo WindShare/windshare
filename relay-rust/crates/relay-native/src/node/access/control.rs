@@ -54,6 +54,43 @@ pub struct AccessUpdate {
     pub quota_day_floor: u64,
 }
 
+#[must_use = "log the applied change after releasing the scheduler lock"]
+pub struct AppliedAccess {
+    authority_changed: bool,
+    issuer: Issuer,
+    generation: u64,
+    advanced: Vec<(AccountKey, Quota)>,
+}
+
+impl AppliedAccess {
+    pub(crate) fn log(self) {
+        if !self.authority_changed && self.advanced.is_empty() {
+            return;
+        }
+        tracing::debug!(
+            event = "node_access_updated",
+            issuer = ?self.issuer,
+            generation = self.generation,
+            advanced = self.advanced.len(),
+        );
+        if tracing::enabled!(tracing::Level::TRACE) {
+            for ((issuer, account), quota) in self.advanced {
+                tracing::trace!(
+                    event = "entitlement_synced",
+                    ?issuer,
+                    ?account,
+                    version = quota.version,
+                    day = quota.day,
+                    valid_until = quota.valid_until,
+                    remaining_bytes = quota.balance.map(|b| b.remaining_bytes),
+                    remaining_priority_seconds =
+                        quota.balance.map(|b| b.remaining_priority_seconds),
+                );
+            }
+        }
+    }
+}
+
 pub struct AccessSnapshot {
     pub authorities: Vec<AuthorityState>,
     pub blocks: Vec<(Issuer, Blocks)>,
@@ -127,50 +164,32 @@ impl Service {
         Ok(())
     }
 
-    pub(crate) fn apply_access_update(&self, update: AccessUpdate, now: u64) -> Result<()> {
-        let trace_quotas = tracing::enabled!(tracing::Level::TRACE);
-        let mut traced = Vec::new();
+    pub(crate) fn apply_access_update(
+        &self,
+        mut update: AccessUpdate,
+        now: u64,
+    ) -> Result<AppliedAccess> {
         let mut state = self.write();
         let changed = state.authorities.apply(update.authority)?;
         let retired = state.quotas.retire_before(update.quota_day_floor, now);
-        let mut advanced = 0;
-        for (key, quota) in update.quotas {
-            if state.quotas.advance(key, quota, now) {
-                advanced += 1;
-                if trace_quotas {
-                    traced.push((key, quota));
-                }
-            }
-        }
-        if retired != 0 || advanced != 0 {
+        // Reuse the received batch so detailed diagnostics need neither a second
+        // allocation nor a fresh read of potentially newer balances after unlock.
+        update
+            .quotas
+            .retain(|&(key, quota)| state.quotas.advance(key, quota, now));
+        if retired != 0 || !update.quotas.is_empty() {
             self.bump_class_revision();
         }
         drop(state);
-        if changed || advanced != 0 {
+        if changed || !update.quotas.is_empty() {
             self.changes.send_modify(|version| *version += 1);
-            tracing::debug!(
-                event = "node_access_updated",
-                issuer = ?update.authority.generation.issuer,
-                generation = update.authority.generation.number,
-                advanced,
-            );
-            // Keep per-account entitlement details opt-in at TRACE and outside
-            // the state lock so 1-minute status syncs cannot flood INFO logs.
-            for ((issuer, account), quota) in traced {
-                tracing::trace!(
-                    event = "entitlement_synced",
-                    ?issuer,
-                    ?account,
-                    version = quota.version,
-                    day = quota.day,
-                    valid_until = quota.valid_until,
-                    remaining_bytes = quota.balance.map(|b| b.remaining_bytes),
-                    remaining_priority_seconds =
-                        quota.balance.map(|b| b.remaining_priority_seconds),
-                );
-            }
         }
-        Ok(())
+        Ok(AppliedAccess {
+            authority_changed: changed,
+            issuer: update.authority.generation.issuer,
+            generation: update.authority.generation.number,
+            advanced: update.quotas,
+        })
     }
 
     pub(crate) fn generation_installed(&self, generation: Generation) -> bool {

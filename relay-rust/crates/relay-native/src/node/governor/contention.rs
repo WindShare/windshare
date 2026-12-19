@@ -182,8 +182,9 @@ impl Episodes {
         pressure: Pressure,
         accounts: &[AccountId],
         turn: PublicTurn<'_>,
+        emitted: &mut Vec<PrioritySpan>,
         debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
-    ) -> Vec<PrioritySpan> {
+    ) {
         let at = self.project(at);
         let end = self.confirmed_until(at.monotonic);
         self.handoff_until = None;
@@ -194,10 +195,7 @@ impl Episodes {
             }
             _ => self.last_saturated = None,
         }
-        let mut output = Output {
-            emitted: Vec::new(),
-            debit,
-        };
+        let mut output = Output { emitted, debit };
         self.accounts.retain(|&account, episode| {
             let service = turn.for_account(account);
             episode.confirm(account, at, end, service, &mut output);
@@ -206,7 +204,7 @@ impl Episodes {
                 Pressure::Handoff => self.handoff_until.is_some() && episode.active(),
                 Pressure::Idle => false,
             } && accounts.binary_search(&account).is_ok();
-            episode.update(at.monotonic, competing, service, &mut output.emitted)
+            episode.update(at.monotonic, competing, service, output.emitted)
         });
         if pressure == Pressure::Saturated {
             for &account in accounts {
@@ -215,25 +213,21 @@ impl Episodes {
                     .or_insert_with(|| Episode::start(at.monotonic, turn.for_account(account)));
             }
         }
-        output.emitted
     }
 
     pub(super) fn checkpoint(
         &mut self,
         at: Sample,
+        emitted: &mut Vec<PrioritySpan>,
         debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
-    ) -> Vec<PrioritySpan> {
+    ) {
         let at = self.project(at);
         let end = self.confirmed_until(at.monotonic);
-        let mut output = Output {
-            emitted: Vec::new(),
-            debit,
-        };
+        let mut output = Output { emitted, debit };
         for (&account, episode) in &mut self.accounts {
             episode.confirm(account, at, end, Turn::Waiting, &mut output);
-            episode.publish(&mut output.emitted);
+            episode.publish(output.emitted);
         }
-        output.emitted
     }
 
     #[cfg(test)]
@@ -243,13 +237,16 @@ impl Episodes {
         pressure: Pressure,
         served: &[AccountId],
     ) -> Vec<PrioritySpan> {
+        let mut spans = Vec::new();
         self.schedule(
             at,
             pressure,
             served,
             PublicTurn::Granted(served),
+            &mut spans,
             PrioritySpan::append,
-        )
+        );
+        spans
     }
 
     #[cfg(test)]

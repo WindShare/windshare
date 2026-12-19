@@ -57,13 +57,13 @@ fn only_a_covering_balance_releases_the_dispatched_slot_once() {
         (ISSUER, 7, [3; 16], 0),
         (ISSUER, 7, ACCOUNT, 1),
     ] {
-        ledger.observe_status(issuer, seq, &[(account, day)]);
+        ledger.observe_status(issuer, seq, vec![(account, day)]);
         assert_eq!(ledger.classify(policy(0, 2, 2), 2).class(), Class::Standard);
     }
     // The first second overlapped another node. The second was earned in flight.
-    ledger.observe_status(ISSUER, 7, &[(ACCOUNT, 0)]);
+    ledger.observe_status(ISSUER, 7, vec![(ACCOUNT, 0)]);
     assert_eq!(ledger.classify(policy(0, 2, 2), 2).class(), Class::Priority);
-    ledger.observe_status(ISSUER, 8, &[(ACCOUNT, 0)]);
+    ledger.observe_status(ISSUER, 8, vec![(ACCOUNT, 0)]);
     debit(&mut ledger, 2_000, 3_000);
     assert_eq!(ledger.classify(policy(0, 3, 2), 3).class(), Class::Standard);
 }
@@ -85,7 +85,7 @@ fn a_limit_increase_adds_only_the_increment_and_a_new_day_starts_fresh() {
     );
     debit(&mut ledger, DAY_MILLIS - 500, DAY_MILLIS + 500);
     ledger.dispatch(ISSUER, Dispatch::from_records(9, 9, &[record(0, 2_000)]));
-    ledger.observe_status(ISSUER, 9, &[(ACCOUNT, 1)]);
+    ledger.observe_status(ISSUER, 9, vec![(ACCOUNT, 1)]);
     assert_eq!(
         ledger.classify(policy(1, 1, 1), DAY_SECONDS).class(),
         Class::Priority
@@ -202,7 +202,7 @@ fn successive_remote_charges_can_cover_separate_local_batches() {
         Dispatch::from_records(2, 2, &[record(30_000, 70_000)]),
     );
     debit(&mut ledger, 70_000, 90_000);
-    ledger.observe_status(ISSUER, 2, &[(ACCOUNT, 0)]);
+    ledger.observe_status(ISSUER, 2, vec![(ACCOUNT, 0)]);
     ledger.finish(ISSUER, 2);
     assert_eq!(ledger.classify(second, 90).class(), Class::Standard);
 }

@@ -124,6 +124,24 @@ impl Default for Service {
     }
 }
 
+#[derive(Default)]
+pub(super) struct QuotaPruning {
+    day: u64,
+    pruned: usize,
+}
+
+impl QuotaPruning {
+    pub(super) fn log(self) {
+        if self.pruned != 0 {
+            tracing::debug!(
+                event = "runtime_quotas_pruned",
+                day = self.day,
+                pruned = self.pruned
+            );
+        }
+    }
+}
+
 impl Service {
     fn read(&self) -> RwLockReadGuard<'_, State> {
         self.state.read().expect("node access state")
@@ -274,15 +292,15 @@ impl Service {
         changed
     }
 
-    pub(super) fn expire_quotas(&self, now: u64) {
+    pub(super) fn expire_quotas(&self, now: u64) -> QuotaPruning {
         let day = now / DAY_SECONDS;
         // Skip the exclusive lock on the 1s scheduler tick when no quota deadline is due.
         if !self.read().quotas.needs_retire(day, now) {
-            return;
+            return QuotaPruning::default();
         }
-        let pruned = self.write().quotas.retire_before(day, now);
-        if pruned != 0 {
-            tracing::debug!(event = "runtime_quotas_pruned", day, pruned);
+        QuotaPruning {
+            day,
+            pruned: self.write().quotas.retire_before(day, now),
         }
     }
 

@@ -58,7 +58,7 @@ fn governor_reclassification_updates_class_once_per_transition() {
         .unwrap();
     state.refresh_classes(&access, now);
     state.offer(id, std::iter::once(1_000), Instant::now());
-    assert_eq!(state.refresh_classes(&access, now), NO_CHANGES);
+    assert_eq!(state.refresh_classes(&access, now).reclassified, NO_CHANGES);
 
     for (version, bytes, seconds, from, to, allowance) in [
         (
@@ -91,7 +91,7 @@ fn governor_reclassification_updates_class_once_per_transition() {
             },
             now
         ));
-        let reclassified = state.refresh_classes(&access, now);
+        let reclassified = state.refresh_classes(&access, now).reclassified;
         assert_eq!(
             reclassified,
             [Reclassification {
@@ -105,7 +105,7 @@ fn governor_reclassification_updates_class_once_per_transition() {
             assert_eq!(effect.decision.class(), to);
             effect.log();
         }
-        assert_eq!(state.refresh_classes(&access, now), NO_CHANGES);
+        assert_eq!(state.refresh_classes(&access, now).reclassified, NO_CHANGES);
     }
     drop(state);
 }
@@ -168,7 +168,7 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
             Arc::clone(&windows[0]),
         )
         .unwrap();
-    assert_eq!(state.refresh_classes(&access, now), NO_CHANGES);
+    assert_eq!(state.refresh_classes(&access, now).reclassified, NO_CHANGES);
     state.offer(lane1, std::iter::repeat_n(1_000, 2), start);
 
     let changes = access.changes();
@@ -192,7 +192,7 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
         )
         .unwrap();
     assert_eq!(
-        state.refresh_classes(&access, now),
+        state.refresh_classes(&access, now).reclassified,
         [Reclassification {
             principal,
             from: Class::Lowest,
@@ -200,7 +200,7 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
             applied_at: now
         }]
     );
-    assert_eq!(state.refresh_classes(&access, now), NO_CHANGES);
+    assert_eq!(state.refresh_classes(&access, now).reclassified, NO_CHANGES);
 
     // Alternating republish across the pre-existing and newly registered lanes must keep
     // the account stably in `Priority` rather than oscillating back to `Lowest`.
@@ -211,7 +211,10 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
             drop(permit);
         }
     }
-    assert_eq!(state.refresh_classes(&access, now + 1), NO_CHANGES);
+    assert_eq!(
+        state.refresh_classes(&access, now + 1).reclassified,
+        NO_CHANGES
+    );
 
     let downgrade = ticket(2, 0);
     let downgrade_bearer =
@@ -229,7 +232,7 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
     ));
     assert!(!changes.has_changed().unwrap());
     assert_eq!(
-        state.refresh_classes(&access, now + 1),
+        state.refresh_classes(&access, now + 1).reclassified,
         [Reclassification {
             principal,
             from: Class::Priority,
@@ -306,14 +309,14 @@ fn uncapped_public_flows_never_stall_behind_another_writers_handoff() {
     // Fill slow's full write window with unclaimed grants, then keep offering frames to fast.
     state.offer(slow, std::iter::repeat_n(2_048, 4), start);
     state.offer(fast, std::iter::repeat_n(2_048, 4), start);
-    let _ = state.grant_pending(None, start, None);
+    state.grant_pending(None, start, None);
 
     let mut fast_granted = 0;
     while let Some((_, permit)) = state.take(WriterId::from(fast_window.as_ref())) {
         fast_granted += 1;
         drop(permit);
         state.offer(fast, std::iter::repeat_n(2_048, 4 - fast_granted), start);
-        let _ = state.grant_pending(None, start, None);
+        state.grant_pending(None, start, None);
     }
     assert_eq!(fast_granted, 4);
     drop(state);
@@ -386,7 +389,7 @@ fn adaptive_preemption_reclaims_low_uplink_through_governor_pacing() {
             }
 
             state.offer(public, std::iter::repeat_n(frame_bytes, 3), now);
-            let _ = state.grant_pending(None, now, None);
+            state.grant_pending(None, now, None);
             let mut granted_now = 0_u64;
             while let Some((_, permit)) = state.take(writer) {
                 granted_now += frame_bytes;
@@ -461,7 +464,7 @@ fn unpaced_and_owner_handoff_do_not_enqueue_into_scheduler() {
         std::iter::repeat_n(FRAME_BYTES, BACKLOG_FRAMES),
         start,
     );
-    let _ = state.grant_pending(None, start, None);
+    state.grant_pending(None, start, None);
     assert!(!state.waiting());
     state.offer(
         uncapped_lane,
@@ -501,7 +504,7 @@ fn unpaced_and_owner_handoff_do_not_enqueue_into_scheduler() {
         std::iter::repeat_n(FRAME_BYTES, BACKLOG_FRAMES),
         start,
     );
-    let _ = state.grant_pending(None, start, None);
+    state.grant_pending(None, start, None);
     assert!(!state.waiting());
     state.offer(
         owner_lane,
@@ -527,7 +530,7 @@ fn unpaced_and_owner_handoff_do_not_enqueue_into_scheduler() {
         std::iter::repeat_n(FRAME_BYTES, BACKLOG_FRAMES),
         start,
     );
-    let _ = state.grant_pending(None, start, None);
+    state.grant_pending(None, start, None);
     assert!(state.waiting());
     drop(state);
 }
@@ -562,7 +565,7 @@ fn multi_flow_unpaced_handoff_does_not_requeue_shared_window_peers() {
     for &lane in &lanes {
         state.offer(lane, std::iter::repeat_n(FRAME_BYTES, 2), start);
     }
-    let _ = state.grant_pending(Some(writer), start, None);
+    state.grant_pending(Some(writer), start, None);
     let (first_lane, first_permit) = state.take(writer).expect("first grant");
     assert!(!state.waiting());
 
@@ -573,7 +576,7 @@ fn multi_flow_unpaced_handoff_does_not_requeue_shared_window_peers() {
         state.offer(lane, std::iter::repeat_n(FRAME_BYTES, remaining), start);
     }
     assert!(!state.waiting());
-    let _ = state.grant_pending(Some(writer), start, None);
+    state.grant_pending(Some(writer), start, None);
     let (second_lane, second_permit) = state.take(writer).expect("second grant");
     assert_ne!(second_lane, first_lane);
 
@@ -583,7 +586,7 @@ fn multi_flow_unpaced_handoff_does_not_requeue_shared_window_peers() {
         state.offer(lane, std::iter::once(FRAME_BYTES), start);
     }
     assert!(state.waiting());
-    let _ = state.grant_pending(Some(writer), start, None);
+    state.grant_pending(Some(writer), start, None);
     assert!(state.take(writer).is_some());
     drop(state);
 }

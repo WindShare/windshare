@@ -2,8 +2,8 @@ use super::contention::{Candidates, Episodes, Grants, Pressure, PublicTurn, Samp
 use super::handoff::{Destination, WriterId};
 use super::priority_ledger::PriorityLedger;
 use super::{
-    Bandwidth, Key, MAX_FRAME, MAX_SESSIONS, PrioritySpan, Reclassification, Service, WritePermit,
-    WriteWindow,
+    Bandwidth, ClassChanges, Key, MAX_FRAME, MAX_SESSIONS, PrioritySpan, Reclassification, Service,
+    WritePermit, WriteWindow,
 };
 use crate::config::SUBMITTED_DATA_FRAMES;
 use std::sync::atomic::Ordering;
@@ -62,6 +62,7 @@ pub(super) struct State {
     grants: Grants,
     episodes: Episodes,
     pub(super) ledger: PriorityLedger,
+    // Grants and closing tails share one buffer until the reporter takes ownership.
     pub(super) pending_priority: Vec<PrioritySpan>,
 }
 
@@ -121,30 +122,26 @@ impl State {
         Some(id)
     }
 
-    pub(super) fn refresh_classes(
-        &mut self,
-        access: &Service,
-        second: u64,
-    ) -> Vec<Reclassification> {
+    pub(super) fn refresh_classes(&mut self, access: &Service, second: u64) -> ClassChanges {
         let revision = access.class_revision();
         if !self.ledger.take_change()
             && self.classified == second
             && self.class_revision == revision
         {
-            return Vec::new();
+            return ClassChanges::default();
         }
+        let mut changes = ClassChanges::default();
         if self.classified != second {
-            access.expire_quotas(second);
+            changes.pruning = access.expire_quotas(second);
             self.ledger.expire(second);
         }
-        let mut reclassified = Vec::new();
         let classify = access.classifier();
         for lane in self.lanes.values_mut() {
             let principal = lane.attribution.principal(lane.session.0);
             let decision = self.ledger.classify(classify(lane.attribution), second);
             lane.class = decision.class();
             if let Some(from) = self.scheduler.reclassify(principal, lane.class) {
-                reclassified.push(Reclassification {
+                changes.reclassified.push(Reclassification {
                     principal,
                     from,
                     decision,
@@ -154,7 +151,7 @@ impl State {
         }
         self.class_revision = revision;
         self.classified = second;
-        reclassified
+        changes
     }
 
     pub(super) fn offer(&mut self, id: u64, sizes: impl Iterator<Item = u64>, now: Instant) {
@@ -220,7 +217,7 @@ impl State {
         caller: Option<WriterId>,
         now: Instant,
         meter: Option<(Issuer, Sample)>,
-    ) -> Vec<PrioritySpan> {
+    ) {
         self.grants.clear();
         let available = self.pacing.replenish(now);
         let mut remaining = available;
@@ -289,7 +286,7 @@ impl State {
         };
         self.pacing.charge(&available, &remaining);
         let Some((issuer, at)) = meter else {
-            return Vec::new();
+            return;
         };
         let accounts = if self.episodes.needs_candidates(pressure, at.monotonic) {
             self.collect_candidates(issuer, now);
@@ -302,10 +299,9 @@ impl State {
             pressure,
             accounts,
             self.grants.finish(),
-            |span, output| {
-                self.ledger.debit(span, output);
-            },
-        )
+            &mut self.pending_priority,
+            |span, output| self.ledger.debit(span, output),
+        );
     }
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
@@ -326,23 +322,22 @@ impl State {
         }
     }
 
-    pub(super) fn close_contention(&mut self, at: Sample) -> Vec<PrioritySpan> {
+    pub(super) fn close_contention(&mut self, at: Sample) {
         self.episodes.schedule(
             at,
             Pressure::Idle,
             &[],
             PublicTurn::Waiting,
-            |span, output| {
-                self.ledger.debit(span, output);
-            },
-        )
+            &mut self.pending_priority,
+            |span, output| self.ledger.debit(span, output),
+        );
     }
 
     pub(super) fn checkpoint_priority(&mut self, at: Sample) -> Vec<PrioritySpan> {
-        let tail = self
-            .episodes
-            .checkpoint(at, |span, output| self.ledger.debit(span, output));
-        self.pending_priority.extend(tail);
+        self.episodes
+            .checkpoint(at, &mut self.pending_priority, |span, output| {
+                self.ledger.debit(span, output);
+            });
         std::mem::take(&mut self.pending_priority)
     }
 

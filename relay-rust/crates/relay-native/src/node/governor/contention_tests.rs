@@ -10,6 +10,7 @@ impl Episodes {
         accounts: &[AccountId],
         grants: &[AccountId],
     ) -> Vec<PrioritySpan> {
+        let mut spans = Vec::new();
         self.schedule(
             at,
             pressure,
@@ -19,12 +20,16 @@ impl Episodes {
             } else {
                 PublicTurn::Granted(grants)
             },
+            &mut spans,
             PrioritySpan::append,
-        )
+        );
+        spans
     }
 
     fn report(&mut self, at: Sample) -> Vec<PrioritySpan> {
-        self.checkpoint(at, PrioritySpan::append)
+        let mut spans = Vec::new();
+        self.checkpoint(at, &mut spans, PrioritySpan::append);
+        spans
     }
 }
 
@@ -247,13 +252,14 @@ fn a_stalled_scheduler_cannot_bridge_to_a_later_rotation() {
         spans.extend(tracker.observe(sample(ms), Pressure::Saturated, &[ACCOUNT]));
     }
     // Another account is the first to make progress after resuming.
-    spans.extend(tracker.schedule(
+    tracker.schedule(
         sample(30_000),
         Pressure::Saturated,
         &[ACCOUNT],
         PublicTurn::Granted(&[]),
+        &mut spans,
         PrioritySpan::append,
-    ));
+    );
     for ms in (30_005..=30_205).step_by(5) {
         spans.extend(tracker.observe(sample(ms), Pressure::Saturated, &[ACCOUNT]));
     }
@@ -282,21 +288,20 @@ fn first_grant_after_others_turns_cannot_retroactively_charge_the_queue() {
         } else {
             &[]
         };
-        spans.extend(tracker.schedule(
+        let mut debit = |span: PrioritySpan, output: &mut Vec<PrioritySpan>| {
+            debit_ms += span.end_ms - span.start_ms;
+            span.append(output);
+        };
+        tracker.schedule(
             at(ms),
             Pressure::Saturated,
             &[ACCOUNT],
             PublicTurn::Granted(served),
-            |span, output| {
-                debit_ms += span.end_ms - span.start_ms;
-                span.append(output);
-            },
-        ));
+            &mut spans,
+            &mut debit,
+        );
         if ms == 3_200 {
-            spans.extend(tracker.checkpoint(at(ms), |span, output| {
-                debit_ms += span.end_ms - span.start_ms;
-                span.append(output);
-            }));
+            tracker.checkpoint(at(ms), &mut spans, debit);
             assert_eq!(debit_ms, 0);
             assert_eq!(spans, []);
         }

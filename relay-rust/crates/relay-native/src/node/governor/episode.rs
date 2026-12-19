@@ -97,8 +97,8 @@ struct Burst {
     pending: Vec<PrioritySpan>,
 }
 
-pub(super) struct Output<F> {
-    pub(super) emitted: Vec<PrioritySpan>,
+pub(super) struct Output<'a, F> {
+    pub(super) emitted: &'a mut Vec<PrioritySpan>,
     pub(super) debit: F,
 }
 
@@ -114,12 +114,12 @@ impl Burst {
         at: Sample,
         start: Instant,
         end: Instant,
-        output: &mut Output<impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
+        output: &mut Output<'_, impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
     ) {
         // Only a gap between confirmed intervals separates bursts. A checkpoint
         // inside a rotation cannot decide whether the next grant will bridge it.
         if self.last_service.is_some() && self.expired(start) {
-            self.publish(&mut output.emitted);
+            self.publish(output.emitted);
             *self = Self::default();
         }
         self.last_service = Some(end);
@@ -153,11 +153,14 @@ impl Burst {
         }
     }
 
-    fn qualify(&mut self, output: &mut Output<impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>) {
+    fn qualify(
+        &mut self,
+        output: &mut Output<'_, impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
+    ) {
         if !self.qualified && self.pending_ms >= QUALIFY_MS {
             self.qualified = true;
             for span in self.pending.drain(..) {
-                (output.debit)(span, &mut output.emitted);
+                (output.debit)(span, output.emitted);
             }
             self.pending_ms = 0;
         }
@@ -189,7 +192,7 @@ impl Episode {
         at: Sample,
         end: Instant,
         turn: Turn,
-        output: &mut Output<impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
+        output: &mut Output<'_, impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
     ) {
         if let Some(active) = &mut self.competition {
             // A grant after an expired handoff belongs to a new competition.

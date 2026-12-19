@@ -136,7 +136,9 @@ impl Runtime {
             return Ok(WriteAttempt::Refill);
         }
         if state.budgets.node_remaining(&state.settings) == 0 {
-            self.revoke(&mut state, "budget_exhausted");
+            let change = self.revoke(&mut state, "budget_exhausted");
+            drop(state);
+            change.log();
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "relay budget exhausted",
@@ -218,7 +220,9 @@ impl Runtime {
             // monthly ledger independently. No credit from a failed transaction is issued.
             if records.public_daily.is_none() {
                 state.storage_failed = true;
-                self.revoke(&mut state, "budget_storage_failure");
+                let change = self.revoke(&mut state, "budget_storage_failure");
+                drop(state);
+                change.log();
             }
             tracing::error!(event = "relay_budget_reservation_failed", share = ?origin.share,
                 monthly = records.monthly.is_some(), public_daily = records.public_daily.is_some(), %error);

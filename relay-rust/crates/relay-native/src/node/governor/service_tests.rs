@@ -44,6 +44,86 @@ fn sample(start: Instant, ms: u64) -> Sample {
 }
 
 #[test]
+fn usage_diagnostics_release_the_scheduler_before_writing() {
+    use crate::node::access::{AccessUpdate, Quota};
+    use windshare_relay_access::{
+        entitlement::Entitlement, trust::Generation, usage::DayIntervalMs,
+    };
+
+    let usage = Collector::default();
+    usage.configure(ISSUER);
+    let governor = Governor::new(Service::default(), usage);
+    let id = [1; 16];
+    let update = || AccessUpdate {
+        authority: Generation {
+            issuer: ISSUER,
+            key: [2; 32],
+            number: 1,
+            not_before: 0,
+            expires_at: 300,
+        }
+        .into(),
+        quotas: vec![(
+            (ISSUER, id),
+            Quota::from_snapshot(
+                Entitlement {
+                    day: 0,
+                    version: 1,
+                    valid_until: 200,
+                    remaining_bytes: 1024,
+                    remaining_priority_seconds: 60,
+                },
+                100,
+            ),
+        )],
+        quota_day_floor: 0,
+    };
+    let record = |start, end| UsageRecord {
+        account: id,
+        day: 0,
+        bytes: 0,
+        priority_intervals: vec![DayIntervalMs(start, end)],
+    };
+    governor.test_class(account(1), 100);
+    governor.test_record_service(PrioritySpan {
+        account: id,
+        start_ms: 0,
+        end_ms: 2_000,
+    });
+    let wrote = Arc::new(AtomicBool::new(false));
+    let state = Arc::clone(&governor.state);
+    let observed = Arc::clone(&wrote);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || {
+            assert!(state.try_lock().is_ok(), "log writer blocked by scheduler");
+            observed.store(true, Ordering::Relaxed);
+            std::io::sink()
+        })
+        .finish();
+
+    // Install the suite's global dispatcher first so parallel tests cannot
+    // register a callsite against an absent subscriber.
+    crate::test_support::capture_events(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            governor.dispatch_usage(ISSUER, 1, 1, &[record(0, 3_000)]);
+            assert!(wrote.swap(false, Ordering::Relaxed));
+            governor.dispatch_usage(ISSUER, 2, 2, &[record(0, 1_000)]);
+            governor
+                .apply_status(update(), 100, 2, vec![(id, 0)])
+                .unwrap();
+            assert!(wrote.swap(false, Ordering::Relaxed));
+            governor.dispatch_usage(ISSUER, 3, 3, &[record(1_000, 2_000)]);
+            governor.apply_settlement(update(), 100, 3).unwrap();
+            assert!(wrote.swap(false, Ordering::Relaxed));
+            // The scheduler prunes the synthetic day-zero snapshot on its first tick.
+            governor.pump();
+            assert!(wrote.load(Ordering::Relaxed));
+        });
+    });
+}
+
+#[test]
 fn unrelated_wakes_cannot_change_service_for_the_same_grants() {
     let ordinary = run_refills(&[0, 5_000, 10_000]);
     let noisy = run_refills(&[0, 4_900, 5_000, 9_900, 10_000]);
@@ -72,7 +152,6 @@ fn run_refills(offsets_us: &[u64]) -> (Vec<(u64, u64)>, u64) {
         (lane, window)
     });
     let mut grants = Vec::new();
-    let mut spans = Vec::new();
     for n in 0..200 {
         for &offset in offsets_us {
             let us = n * 10_000 + offset;
@@ -85,7 +164,7 @@ fn run_refills(offsets_us: &[u64]) -> (Vec<(u64, u64)>, u64) {
                     state.offer(*lane, std::iter::once(5_000), at.monotonic);
                 }
             }
-            spans.extend(state.grant_pending(None, at.monotonic, Some((ISSUER, at))));
+            state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
             for (_, window) in &lanes {
                 while let Some((id, _)) = state.take(WriterId::from(window.as_ref())) {
                     grants.push((id, us));
@@ -93,11 +172,15 @@ fn run_refills(offsets_us: &[u64]) -> (Vec<(u64, u64)>, u64) {
             }
             if offset == 5_000 {
                 // The first actor has emptied its queue before the competing frame fits.
-                spans.extend(state.grant_pending(None, at.monotonic, Some((ISSUER, at))));
+                state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
             }
         }
     }
-    let duration = spans.iter().map(|span| span.end_ms - span.start_ms).sum();
+    let duration = state
+        .pending_priority
+        .iter()
+        .map(|span| span.end_ms - span.start_ms)
+        .sum();
     (grants, duration)
 }
 
@@ -121,26 +204,25 @@ fn a_full_queue_without_a_grant_never_spends_priority() {
         (id, lane, window)
     });
     let mut granted = std::collections::BTreeSet::new();
-    let mut spans = Vec::new();
     for ms in (0..=200).step_by(5) {
         let at = sample(start, ms);
         for (_, lane, _) in &lanes {
             state.offer(*lane, std::iter::repeat(MAX_FRAME), at.monotonic);
         }
-        spans.extend(state.grant_pending(None, at.monotonic, Some((ISSUER, at))));
+        state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
         for (id, _, window) in &lanes {
             while state.take(WriterId::from(window.as_ref())).is_some() {
                 granted.insert([*id; 16]);
             }
         }
     }
-    spans.extend(state.close_contention(sample(start, 200)));
+    state.close_contention(sample(start, 200));
     assert!(
         granted.len() < lanes.len(),
         "fixture must leave accounts unserved"
     );
     let mut charged: BTreeMap<AccountId, u64> = BTreeMap::new();
-    for span in spans {
+    for span in state.pending_priority {
         *charged.entry(span.account).or_default() += span.end_ms - span.start_ms;
     }
     assert!(!charged.is_empty());
@@ -247,13 +329,12 @@ fn rotate<const N: usize>(
         (lane, window)
     });
     let mut transfers: [Transfer; N] = std::array::from_fn(|_| Transfer::default());
-    let mut spans = Vec::new();
     for ms in (0..=duration_ms).step_by(step_ms) {
         let at = sample(start, ms);
         for ((lane, _), &(_, size)) in lanes.iter().zip(&flows) {
             state.offer(*lane, std::iter::repeat(size), at.monotonic);
         }
-        spans.extend(state.grant_pending(None, at.monotonic, Some((ISSUER, at))));
+        state.grant_pending(None, at.monotonic, Some((ISSUER, at)));
         for ((_, window), transfer) in lanes.iter().zip(&mut transfers) {
             while state.take(WriterId::from(window.as_ref())).is_some() {
                 transfer.first.get_or_insert(ms);
@@ -261,8 +342,8 @@ fn rotate<const N: usize>(
             }
         }
     }
-    spans.extend(state.close_contention(sample(start, duration_ms)));
-    for span in spans {
+    state.close_contention(sample(start, duration_ms));
+    for span in state.pending_priority {
         let index = usize::from(span.account[0] - 1);
         transfers[index].service.push(span);
     }

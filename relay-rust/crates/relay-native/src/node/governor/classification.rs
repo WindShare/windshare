@@ -41,6 +41,12 @@ impl SchedulingDecision {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ClassChanges {
+    pub(super) pruning: crate::node::access::QuotaPruning,
+    pub(super) reclassified: Vec<Reclassification>,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct Reclassification {
     pub(super) principal: Principal,
