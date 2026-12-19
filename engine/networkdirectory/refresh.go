@@ -26,8 +26,9 @@ type refreshCycle struct {
 	err               error
 }
 
-// RefreshAliases waits for this caller's aliases or the end of the shared
-// pass. Callers can observe partial progress through LookupAliases.
+// RefreshAliases waits for this caller's aliases or the end of a shared pass.
+// A nil error allows unresolved targets. LookupAliases reports usable nodes
+// and the earliest retry without starting another read.
 func (directory *Directory) RefreshAliases(ctx context.Context, aliases []string) error {
 	if len(aliases) == 0 {
 		return directory.Refresh(ctx)
@@ -46,7 +47,8 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 	}
 	now := directory.config.Now()
 	// Installation can race the gap between a link lookup and its refresh.
-	if len(aliases) > 0 && directory.current.Usable(now, nodedirectory.DefaultGrace) && resolvesAll(directory.current, aliases) {
+	due, retryAfter := directory.planAliasesLocked(aliases, now)
+	if len(aliases) > 0 && len(due) == 0 && retryAfter == 0 {
 		directory.mu.Unlock()
 		return nil
 	}
@@ -63,7 +65,7 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 			directory.emitRefreshDeferred(now, err)
 			return err
 		}
-		if directory.aliasMiss.covers(aliases, now) {
+		if retryAfter > 0 {
 			directory.mu.Unlock()
 			return nil
 		}
@@ -82,7 +84,7 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 		directory.refreshing = cycle
 		go directory.refresh(cycle)
 	}
-	for _, alias := range aliases {
+	for _, alias := range due {
 		cycle.targets[alias] = struct{}{}
 	}
 	var changed <-chan struct{}

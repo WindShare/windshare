@@ -163,6 +163,57 @@ func TestShareAndReceiveUseFirstSnapshotWhileOtherAliasesArePending(t *testing.T
 	})
 }
 
+func TestPartialDirectoryOutagePacesAliasReadsAcrossReceiverRetries(t *testing.T) {
+	config := fixtureDirectory(t)
+	synctest.Test(t, func(t *testing.T) {
+		started, now := time.Now(), config.Now()
+		config.Now = func() time.Time { return now.Add(time.Since(started)) }
+		config.Mirrors = []string{"https://one.example/network", "https://two.example/network"}
+		config.Order = func(int) []int { return []int{0, 1} }
+		var reads []time.Duration
+		config.Fetch = func(req *http.Request) ([]byte, error) {
+			reads = append(reads, time.Since(started))
+			if req.URL.Host == "two.example" {
+				return nil, errors.New("offline")
+			}
+			return config.Embedded, nil
+		}
+		directory, err := networkdirectory.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer directory.Close()
+		synctest.Wait()
+		reads = nil // Exclude the independent startup read.
+		runtime := &Runtime{directory: directory}
+		capability := link.Link{
+			ShareID:     base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, v2.ShareIDBytes)),
+			NodeAliases: []string{"unknown"},
+		}
+		_, discovery, err := runtime.Resolve(capability)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recovery, err := relayset.NewReceiverRecovery(relayset.ReceiverRecoveryOptions{
+			Jitter: func(delay time.Duration) time.Duration { return delay },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = recovery.Join(t.Context(), relayset.ReceiverConfig{
+			Receiver: liveshare.ReceiverConfig{Capability: capability}, Discovery: discovery,
+		})
+		if !errors.Is(err, relayset.ErrReceiverUnavailable) || time.Since(started) != relayset.ReceiverInitialWait {
+			t.Fatalf("join ended after %v: %v", time.Since(started), err)
+		}
+		// A newly published node should get another chance after one second,
+		// without every fast relay retry starting a new round of mirror reads.
+		if len(reads) < 4 || len(reads) > 6 || reads[2] != time.Second {
+			t.Fatalf("mirror reads during one join window: %v", reads)
+		}
+	})
+}
+
 func TestPlanningPreservesExplicitIntentAndFrontendAuthority(t *testing.T) {
 	r := fixtureRuntime(t)
 	candidate := relayprofile.Candidate{PublicURL: "https://own.example"}

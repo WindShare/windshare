@@ -3,6 +3,7 @@ package networkdirectory
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/windshare/windshare/core/nodedirectory"
 )
@@ -39,16 +40,16 @@ func (pass *mirrorPass) canRead(ctx context.Context) bool {
 	return pass.attempts < MirrorsPerRefresh && ctx.Err() == nil
 }
 
-func (pass *mirrorPass) searchedAllLive(mirrors []string) bool {
+func (pass *mirrorPass) unresolvedAliasResult(mirrors []string) aliasSearchResult {
 	if len(pass.failures) != 0 {
-		return false
+		return aliasSearchIncomplete
 	}
 	for _, address := range mirrors {
 		if !pass.seen[address] {
-			return false
+			return aliasSearchIncomplete
 		}
 	}
-	return true
+	return aliasNotFound
 }
 
 func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle) error {
@@ -71,8 +72,9 @@ func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle)
 	directory.mu.Lock()
 	defer directory.mu.Unlock()
 	// A partial read establishes availability but cannot establish absence.
-	if cycle.networkGeneration == directory.networkGeneration && pass.searchedAllLive(directory.config.Mirrors) {
-		directory.recordAliasMissLocked(cycle.targets, directory.config.Now())
+	if cycle.networkGeneration == directory.networkGeneration {
+		result := pass.unresolvedAliasResult(directory.config.Mirrors)
+		directory.recordAliasRetriesLocked(cycle.targets, result, directory.config.Now())
 	}
 	directory.finishLocked(cycle, nil)
 	return nil
@@ -88,6 +90,7 @@ func (directory *Directory) probeTier(ctx context.Context, cycle *refreshCycle, 
 		return false, err
 	}
 	var reachable string
+	var retryAt time.Time
 	for _, address := range mirrors {
 		if pass.seen[address] {
 			continue
@@ -101,13 +104,14 @@ func (directory *Directory) probeTier(ctx context.Context, cycle *refreshCycle, 
 		if directory.probe(ctx, cycle, pass, read) {
 			return true, nil
 		}
-		if pass.committed != nil && len(pass.failures) == 0 {
+		if tier == mirrorTierLive && pass.committed != nil && len(pass.failures) == 0 {
 			reachable = address
+			retryAt = directory.config.Now().Add(initialIncompleteRetry)
 		}
 	}
-	// Only retry after exhausting distinct live mirrors. If A was usable and
-	// B failed, A may have caught up while B timed out.
-	if tier == mirrorTierLive && reachable != "" && len(pass.failures) > 0 && pass.canRead(ctx) {
+	// A reachable mirror may catch up while an alternative times out.
+	// An immediate failure leaves that retry to the next targeted pass.
+	if reachable != "" && len(pass.failures) > 0 && pass.canRead(ctx) && !directory.config.Now().Before(retryAt) {
 		retry := mirrorRead{address: reachable, tier: tier, noCache: true}
 		return directory.probe(ctx, cycle, pass, retry), nil
 	}

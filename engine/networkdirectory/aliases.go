@@ -33,62 +33,109 @@ func (directory *Directory) LookupAliases(aliases []string) AliasLookup {
 		if retry := directory.retryAtLocked(now); !retry.IsZero() {
 			lookup.Failure = directory.unavailableLocked(now)
 			lookup.RetryAfter = retry.Sub(now)
-		} else if directory.aliasMiss.covers(aliases, now) {
-			lookup.RetryAfter = directory.aliasMiss.until.Sub(now)
+		} else if len(directory.aliasRetries) > 0 {
+			_, lookup.RetryAfter = directory.planAliasesLocked(aliases, now)
 		}
 	}
 	return lookup
 }
 
-// A successful targeted pass may exhaust the live mirrors without finding
-// its targets. Bound negative caching to one pass, independent of directory
-// availability, explicit maintenance and unrelated aliases.
-type aliasMiss struct {
-	targets map[string]struct{}
-	until   time.Time
-	delay   time.Duration
+type aliasSearchResult uint8
+
+const (
+	aliasSearchIncomplete aliasSearchResult = iota + 1
+	aliasNotFound
+
+	// Give a newly published route a quick second chance. Persistent outages
+	// should cost fewer directory reads than fast relay reconnection attempts.
+	initialIncompleteRetry = time.Second
+	incompleteRetryFactor  = 4
+)
+
+type aliasRetry struct {
+	result aliasSearchResult
+	until  time.Time
+	delay  time.Duration
 }
 
-func (miss aliasMiss) covers(aliases []string, now time.Time) bool {
-	if len(aliases) == 0 || !now.Before(miss.until) {
-		return false
+func (previous aliasRetry) next(result aliasSearchResult, now time.Time) aliasRetry {
+	delay := MinimumBackoff
+	if result == aliasSearchIncomplete {
+		delay = initialIncompleteRetry
+		// A later independent join should get the same quick retry.
+		if previous.result == result && now.Before(previous.until.Add(MinimumBackoff)) {
+			delay = min(incompleteRetryFactor*previous.delay, MinimumBackoff)
+		}
+	} else if previous.result == result {
+		delay = min(2*previous.delay, MaximumTriggerBackoff)
 	}
+	return aliasRetry{result: result, until: now.Add(delay), delay: delay}
+}
+
+// Only due targets may extend a shared refresh. A mixed link can still use
+// every resolved endpoint and wake at the first outstanding deadline.
+func (directory *Directory) planAliasesLocked(aliases []string, now time.Time) (due []string, retryAfter time.Duration) {
+	usable := directory.current.Usable(now, nodedirectory.DefaultGrace)
 	for _, alias := range aliases {
-		if _, ok := miss.targets[alias]; !ok {
-			return false
+		if _, ok := directory.current.Resolve(alias); usable && ok {
+			continue
+		}
+		remaining := directory.aliasRetries[alias].until.Sub(now)
+		if remaining <= 0 {
+			due = append(due, alias)
+		} else if retryAfter == 0 || remaining < retryAfter {
+			retryAfter = remaining
 		}
 	}
-	return true
+	if len(due) > 0 {
+		return due, 0
+	}
+	return nil, retryAfter
 }
 
-func (directory *Directory) recordAliasMissLocked(targets map[string]struct{}, now time.Time) {
-	missing := 0
-	repeated := true
+func (directory *Directory) recordAliasRetriesLocked(targets map[string]struct{}, result aliasSearchResult, now time.Time) {
+	var earliest time.Time
+	count := 0
 	for alias := range targets {
 		if _, ok := directory.current.Resolve(alias); ok {
 			continue
 		}
-		missing++
-		if _, ok := directory.aliasMiss.targets[alias]; !ok {
-			repeated = false
+		retry := directory.aliasRetries[alias].next(result, now)
+		directory.rememberAliasRetryLocked(alias, retry)
+		count++
+		if earliest.IsZero() || retry.until.Before(earliest) {
+			earliest = retry.until
 		}
 	}
-	if missing == 0 {
+	if count == 0 || !directory.config.Diagnostics.Enabled() {
 		return
 	}
-	delay := MinimumBackoff
-	if repeated {
-		delay = min(2*directory.aliasMiss.delay, MaximumTriggerBackoff)
+	event, field := "network_directory_alias_missing", "missing"
+	if result == aliasSearchIncomplete {
+		event, field = "network_directory_alias_incomplete", "unresolved"
 	}
-	until := now.Add(delay)
-	directory.aliasMiss = aliasMiss{targets: targets, until: until, delay: delay}
-	if directory.config.Diagnostics.Enabled() {
-		directory.config.Diagnostics.Emit(diagnostics.New("network_directory_alias_missing", diagnostics.Fields{
-			"network":    diagnostics.Text(directory.config.Network),
-			"generation": diagnostics.Uint(directory.highest.Generation),
-			"serial":     diagnostics.Uint(directory.highest.Serial),
-			"missing":    diagnostics.Int(int64(missing)),
-			"retry_at":   diagnostics.Text(until.UTC().Format(time.RFC3339Nano)),
-		}).At(now))
+	directory.config.Diagnostics.Emit(diagnostics.New(event, diagnostics.Fields{
+		"network":    diagnostics.Text(directory.config.Network),
+		"refresh_id": diagnostics.Uint(directory.refreshID),
+		"generation": diagnostics.Uint(directory.highest.Generation),
+		"serial":     diagnostics.Uint(directory.highest.Serial),
+		field:        diagnostics.Int(int64(count)),
+		"retry_at":   diagnostics.Text(earliest.UTC().Format(time.RFC3339Nano)),
+	}).At(now))
+}
+
+func (directory *Directory) rememberAliasRetryLocked(alias string, retry aliasRetry) {
+	// Link hints are supplied by callers. Retain at most one directory's
+	// worth of deadlines even if successive links name unrelated aliases.
+	retries := directory.aliasRetries
+	if _, exists := retries[alias]; !exists && len(retries) >= nodedirectory.MaximumNodes {
+		var earliest string
+		for key, entry := range retries {
+			if earliest == "" || entry.until.Before(retries[earliest].until) {
+				earliest = key
+			}
+		}
+		delete(retries, earliest)
 	}
+	retries[alias] = retry
 }

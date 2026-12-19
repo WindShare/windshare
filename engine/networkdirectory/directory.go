@@ -63,7 +63,7 @@ type Directory struct {
 	networkGeneration uint64
 	scheduleChanged   chan struct{}
 	changed           chan struct{}
-	aliasMiss         aliasMiss
+	aliasRetries      map[string]aliasRetry
 	failures          uint
 	unchangedTriggers uint
 	triggerPending    bool
@@ -115,6 +115,7 @@ func New(config Config) (*Directory, error) {
 	directory := &Directory{
 		config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}),
 		scheduleChanged: make(chan struct{}, 1), changed: make(chan struct{}),
+		aliasRetries: make(map[string]aliasRetry),
 	}
 	record, err := config.Cache.Load(ctx)
 	if err != nil {
@@ -158,9 +159,9 @@ func (directory *Directory) Changed() <-chan struct{} {
 }
 
 // Both newly installed nodes and a network change can invalidate a previous
-// miss. Reset the lookup backoff before waking alias and bootstrap waiters.
+// search. Reset the lookup backoff before waking alias and bootstrap waiters.
 func (directory *Directory) notifyChangeLocked() {
-	directory.aliasMiss = aliasMiss{}
+	clear(directory.aliasRetries)
 	close(directory.changed)
 	directory.changed = make(chan struct{})
 }

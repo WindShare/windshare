@@ -60,6 +60,8 @@ func TestRefreshJoiningMaintenance(t *testing.T) {
 				f := signing()
 				old, fresh := f.aliasUpdate(t, "new")
 				config := f.config()
+				started := time.Now()
+				config.Now = func() time.Time { return f.now.Add(time.Since(started)) }
 				config.Mirrors = test.mirrors
 				entered, release := make(chan struct{}), make(chan struct{})
 				var calls []string
@@ -115,10 +117,10 @@ func TestRefreshJoiningMaintenance(t *testing.T) {
 					}
 				}
 				if len(calls) > 1 && test.freshAt == "" {
-					for _, alias := range []string{test.alias, "unrelated"} {
+					for alias, want := range map[string]time.Duration{test.alias: time.Second, "unrelated": 0} {
 						lookup := d.LookupAliases([]string{alias})
-						if lookup.Failure != nil || lookup.RetryAfter != 0 {
-							t.Fatalf("incomplete search throttled %s: %v, %v", alias, lookup.Failure, lookup.RetryAfter)
+						if lookup.Failure != nil || lookup.RetryAfter != want {
+							t.Fatalf("incomplete search for %s: failure=%v retry=%v", alias, lookup.Failure, lookup.RetryAfter)
 						}
 					}
 				}
@@ -180,7 +182,9 @@ func TestTargetedWaiterContinuesStartupPassAndPreservesAvailability(t *testing.T
 		if !slices.Equal(calls, []string{primary, backup}) {
 			t.Fatalf("startup used %v", calls)
 		}
-		// Missing aliases must stop after live mirrors succeed without probing cold fallbacks.
+		// Resolving the first alias can precede completion of its shared pass.
+		// Finish that pass before measuring independent live and fallback reads.
+		synctest.Wait()
 		if err := directory.RefreshAliases(t.Context(), []string{"nonexistent"}); err != nil {
 			t.Fatal(err)
 		}

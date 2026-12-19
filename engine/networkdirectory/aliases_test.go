@@ -2,6 +2,7 @@ package networkdirectory
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -78,7 +79,7 @@ func TestUnvisitedLiveMirrorPreventsCachingAnAliasMiss(t *testing.T) {
 			t.Fatal(err)
 		}
 		lookup := d.LookupAliases(aliases)
-		if lookup.RetryAfter != 0 || lookup.Failure != nil || calls != MirrorsPerRefresh {
+		if lookup.RetryAfter != time.Second || lookup.Failure != nil || calls != MirrorsPerRefresh {
 			t.Fatalf("budget exhaustion: calls=%d delay=%s failure=%v", calls, lookup.RetryAfter, lookup.Failure)
 		}
 	})
@@ -159,4 +160,125 @@ func TestMissingAliasCooldownIsSharedAndScoped(t *testing.T) {
 			t.Fatal("new cursor retained negative cache")
 		}
 	})
+}
+
+func TestIncompleteAliasSearchRetriesIndependentlyAndUsesNewSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := signing()
+		stale, fresh := f.aliasUpdate(t, "new")
+		started := time.Now()
+		cfg := f.config()
+		cfg.Now = func() time.Time { return f.now.Add(time.Since(started)) }
+		cfg.Mirrors = []string{"https://one.example", "https://two.example"}
+		var calls int
+		cfg.Fetch = func(req *http.Request) ([]byte, error) {
+			calls++
+			if req.URL.Host == "two.example" {
+				return nil, errors.New("offline")
+			}
+			if time.Since(started) >= time.Second {
+				return fresh, nil
+			}
+			return stale, nil
+		}
+		d, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		synctest.Wait()
+		calls = 0
+
+		refresh := func(want int, aliases ...string) {
+			t.Helper()
+			if err := d.RefreshAliases(t.Context(), aliases); err != nil || calls != want {
+				t.Fatalf("refresh %v: calls=%d want=%d err=%v", aliases, calls, want, err)
+			}
+		}
+		refresh(2, "new")
+		refresh(2, "jp1", "new")
+		lookup := d.LookupAliases([]string{"jp1", "new"})
+		if _, ok := lookup.Snapshot.Resolve("jp1"); !ok || lookup.RetryAfter != time.Second || lookup.Failure != nil {
+			t.Fatalf("partial alias result: %+v", lookup)
+		}
+		time.Sleep(time.Second / 2)
+		refresh(4, "new", "other")
+		refresh(4, "new")
+		if got := d.LookupAliases([]string{"new", "other"}).RetryAfter; got != time.Second/2 {
+			t.Fatalf("unrelated lookup moved the first deadline: %s", got)
+		}
+		if err := d.Refresh(t.Context()); err != nil || calls != 5 {
+			t.Fatalf("explicit maintenance deferred: calls=%d err=%v", calls, err)
+		}
+		time.Sleep(time.Second / 2)
+		refresh(6, "new")
+		if _, ok := d.LookupAliases([]string{"new"}).Snapshot.Resolve("new"); !ok {
+			t.Fatal("updated mirror did not resolve the new alias on the first retry")
+		}
+		if d.LookupAliases([]string{"other"}).RetryAfter != 0 {
+			t.Fatal("new snapshot retained a partial search deadline")
+		}
+	})
+}
+
+func TestAliasRetryResetsWhenMirrorCoverageChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := signing()
+		data := f.envelope(t, 1, 1, 0)
+		started := time.Now()
+		cfg := f.config()
+		cfg.Now = func() time.Time { return f.now.Add(time.Since(started)) }
+		cfg.Mirrors = []string{"https://one.example", "https://two.example"}
+		online := false
+		cfg.Fetch = func(req *http.Request) ([]byte, error) {
+			if req.URL.Host == "two.example" && !online {
+				return nil, errors.New("offline")
+			}
+			return data, nil
+		}
+		d, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		synctest.Wait()
+		aliases := []string{"unknown"}
+		check := func(want time.Duration) {
+			t.Helper()
+			if err := d.RefreshAliases(t.Context(), aliases); err != nil {
+				t.Fatal(err)
+			}
+			lookup := d.LookupAliases(aliases)
+			if lookup.RetryAfter != want || lookup.Failure != nil || !d.RetryAt().IsZero() {
+				t.Fatalf("online=%v: retry=%v want=%v failure=%v global=%v", online, lookup.RetryAfter, want, lookup.Failure, d.RetryAt())
+			}
+		}
+		check(time.Second)
+		time.Sleep(time.Second)
+		online = true
+		check(MinimumBackoff)
+		time.Sleep(MinimumBackoff)
+		online = false
+		check(time.Second)
+		d.NetworkChanged()
+		if d.LookupAliases(aliases).RetryAfter != 0 {
+			t.Fatal("network change retained an incomplete search deadline")
+		}
+		check(time.Second)
+	})
+}
+
+func TestIncompleteSearchBackoffIsBoundedAndForgetsIdleAttempts(t *testing.T) {
+	now := time.Now()
+	var retry aliasRetry
+	for _, want := range []time.Duration{time.Second, 4 * time.Second, 16 * time.Second, MinimumBackoff, MinimumBackoff} {
+		retry = retry.next(aliasSearchIncomplete, now)
+		if got := retry.until.Sub(now); got != want {
+			t.Fatalf("retry delay = %v, want %v", got, want)
+		}
+		now = retry.until
+	}
+	if got := retry.next(aliasSearchIncomplete, now.Add(time.Minute)); got.delay != time.Second {
+		t.Fatalf("new attempt inherited stale delay: %v", got.delay)
+	}
 }
