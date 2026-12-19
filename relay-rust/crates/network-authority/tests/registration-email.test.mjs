@@ -1,47 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
-import { TEST_PASSWORD_PEPPER, derivePasswordVerifier, resolveTestBuild } from './local-worker.mjs';
-
-const crate = fileURLToPath(new URL('../', import.meta.url));
-const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } =
-  createRequire(new URL('../../relay-cloudflare/package.json', import.meta.url))('miniflare');
+import { startMailWorker } from './local-mail.mjs';
+import { derivePasswordVerifier } from './local-worker.mjs';
 
 test('the Worker isolates registration email challenges while tracking retries', async t => {
-  const keys = await mkdtemp(join(tmpdir(), 'windshare-registration-test-'));
-  t.after(() => rm(keys, { recursive: true, force: true }));
-  execFileSync('cargo', ['run', '--quiet', '--locked', '--bin', 'network-authority-keys', '--', keys, '1'], { cwd: crate });
-  const trust = JSON.parse(await readFile(join(keys, 'trust-1.json'), 'utf8'));
-  const build = resolveTestBuild();
-  let delivered;
-  const options = {
-    log: new Log(LogLevel.ERROR),
-    workers: [{
-      name: 'authority', compatibilityDate: '2026-09-28', modulesRoot: build,
-      modules: [{ type: 'ESModule', path: join(build, 'index.js') },
-        { type: 'CompiledWasm', path: join(build, 'index_bg.wasm') }],
-      bindings: { AUTHORITY_ROOT: trust.root, AUTHORITY_CERTIFICATE: trust.certificate,
-        AUTHORITY_SIGNING_SEED: (await readFile(join(keys, 'online-1.seed'), 'utf8')).trim(),
-        EMAIL_WEBHOOK_URL: 'https://mail.test/send', EMAIL_WEBHOOK_TOKEN: 'local-mail-token',
-        INITIALIZATION_TOKEN: 'local-initialization-token',
-        PASSWORD_PEPPER: TEST_PASSWORD_PEPPER },
-      durableObjects: { AUTHORITY: { className: 'NetworkAuthority', useSQLite: true } },
-      outboundService: async request => {
-        assert.equal(request.url, 'https://mail.test/send');
-        delivered = await request.json();
-        return new Response(null, { status: 204 });
-      },
-    }],
-  };
-  const mf = new Miniflare(convertV4MiniflareOptions(options));
-  t.after(() => mf.dispose());
-  let worker = await mf.getWorker('authority');
+  const mail = await startMailWorker(t);
+  let { worker } = mail;
   let cookie = '';
   let csrf = '';
   async function call(path, body, { status = 200, method = 'POST', admin = false, source, bearer } = {}) {
@@ -63,6 +28,7 @@ test('the Worker isolates registration email challenges while tracking retries',
   cookie = initialized.response.headers.get('set-cookie').split(';')[0];
   const console = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
   csrf = console.csrf;
+  assert.equal(console.email_configured, true);
   assert.equal(console.settings.registration, 'by_account_count');
   assert.equal(console.registration_mode, 'automatic');
   const secret = randomBytes(32).toString('base64url');
@@ -73,17 +39,14 @@ test('the Worker isolates registration email challenges while tracking retries',
   const email = async (body, options) => {
     const challenge = (await call('/v1/accounts/email', body, options)).value;
     const [local, domain] = body.email.split('@');
-    assert.equal(delivered.to, `${local}@${domain.toLowerCase()}`);
-    const code = delivered.text.match(/Verification code: (\S+)/)[1];
-    assert.match(code, /^\d{6}$/);
-    return { challenge, code };
+    return { challenge, code: await mail.takeCode(`${local}@${domain.toLowerCase()}`) };
   };
 
   // Unauthenticated registration mail stays disabled while registration mode is not email.
   const disabled = await call('/v1/accounts/email', { email: 'alice@qq.com', client_secret: secret }, { status: 403 });
   assert.equal(disabled.value.kind, 'denied');
   assert.equal(disabled.value.reason, 'email_registration_disabled');
-  assert.equal(delivered, undefined);
+  assert.deepEqual(await mail.unread(), []);
 
   const patchSettings = body => call('/v1/admin/settings', body, { method: 'PATCH', admin: true });
   const override = await patchSettings({ registration: 'email' });
@@ -102,7 +65,7 @@ test('the Worker isolates registration email challenges while tracking retries',
     const rejected = await call('/v1/accounts/email', body, { status: 400 });
     assert.equal(rejected.value.kind, 'invalid');
   }
-  assert.equal(delivered, undefined);
+  assert.deepEqual(await mail.unread(), []);
 
   const first = await email(alice);
   assert.ok(Number.isSafeInteger(first.challenge.delivery_revision) && first.challenge.delivery_revision > 0);
@@ -126,12 +89,11 @@ test('the Worker isolates registration email challenges while tracking retries',
   // The code follows the setup secret across a change of network.
   const completed = await register(second.challenge.id, second.code, { source: '203.0.113.7' });
   assert.equal(completed.profile.email, alice.email);
-  const lastDelivery = delivered;
   for (const email of ['different@qq.com', 'different@example.org']) {
     const retry = await call('/v1/accounts/email', { ...alice, email }, { status: 409 });
     assert.deepEqual(retry.value, { kind: 'registration_issued' });
   }
-  assert.equal(delivered, lastDelivery);
+  assert.deepEqual(await mail.unread(), []);
   assert.equal((await register(other.challenge.id, other.code, { clientSecret: otherSecret })).profile.email, bob.email);
 
   // Re-verifying Alice's canonical mailbox from a fresh device recovers her account instead of minting a new one.
@@ -162,11 +124,17 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.equal(recipientLimited.value.kind, 'rate_limited');
 
   // A deployment can lose mail configuration while a device still needs to save its registration.
-  const beforeRetry = delivered;
-  delete options.workers[0].bindings.EMAIL_WEBHOOK_URL;
-  delete options.workers[0].bindings.EMAIL_WEBHOOK_TOKEN;
-  await mf.setOptions(convertV4MiniflareOptions(options));
-  worker = await mf.getWorker('authority');
+  for (const change of [
+    config => { delete config.bindings.EMAIL_FROM; },
+    config => { config.bindings.EMAIL_FROM = 'invalid'; },
+    config => { delete config.email; config.bindings.EMAIL = 'misconfigured'; },
+    config => { delete config.email; },
+  ]) {
+    worker = await mail.reconfigure(change);
+    const snapshot = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
+    assert.equal(snapshot.email_configured, false);
+    await call('/v1/admin/settings', { registration: 'email' }, { method: 'PATCH', admin: true, status: 400 });
+  }
 
   const pending = { ...alice, client_secret: randomBytes(32).toString('base64url') };
   const unavailable = await call('/v1/accounts/email', pending, { status: 503 });
@@ -181,5 +149,5 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.deepEqual(restored.value.account, completed.account);
   assert.deepEqual(restored.value.credential, completed.credential);
   assert.equal(restored.value.profile.email, alice.email);
-  assert.equal(delivered, beforeRetry);
+  assert.deepEqual(await mail.unread(), []);
 });

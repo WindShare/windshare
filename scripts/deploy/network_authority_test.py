@@ -116,6 +116,24 @@ class DeployReleaseConsistencyTests(unittest.TestCase):
         )
         return crate, args
 
+    def _capture_deployment(self, crate, args, **variables):
+        configs = []
+
+        def capture_config(cmd, **kwargs):
+            if "--config" in cmd:
+                path = Path(cmd[cmd.index("--config") + 1])
+                configs.append(tomllib.loads(path.read_text(encoding="utf-8")))
+
+        with (
+            patch.object(DEPLOY, "CRATE", crate),
+            patch.dict(os.environ, {**DIRECTORY_ENV, **variables}, clear=True),
+            patch.object(DEPLOY.subprocess, "run", side_effect=capture_config) as run,
+            patch("builtins.print"),
+        ):
+            DEPLOY.deploy(args)
+        [config] = configs
+        return config, [call.args[0] for call in run.call_args_list]
+
     def test_mismatched_release_fails_before_subprocesses(self):
         with tempfile.TemporaryDirectory() as tmp:
             crate, args = self._stage_deploy(
@@ -147,27 +165,12 @@ class DeployReleaseConsistencyTests(unittest.TestCase):
             )
             args.origin_host = 'origin.ourworld.top'
             args.zone = 'ourworld.top'
-            generated_configs = []
-
-            def fake_run(cmd, **kwargs):
-                if "--config" in cmd:
-                    config_path = Path(cmd[cmd.index("--config") + 1])
-                    generated_configs.append(tomllib.loads(config_path.read_text(encoding="utf-8")))
-
-            with (
-                patch.object(DEPLOY, "CRATE", crate),
-                patch.dict(os.environ, DIRECTORY_ENV, clear=True),
-                patch.object(DEPLOY.subprocess, "run", side_effect=fake_run) as run,
-                patch("builtins.print"),
-            ):
-                DEPLOY.deploy(args)
-            commands = [call.args[0] for call in run.call_args_list]
+            config, commands = self._capture_deployment(crate, args)
             self.assertEqual(
                 [cmd[cmd.index("--") + 1] for cmd in commands[:-1]],
                 ["verify", "verify-publisher"],
             )
             self.assertIn("deploy", commands[-1])
-            [config] = generated_configs
             self.assertEqual(
                 config["routes"],
                 [
@@ -181,6 +184,36 @@ class DeployReleaseConsistencyTests(unittest.TestCase):
             self.assertEqual(config["kv_namespaces"], [{"binding": "DIRECTORY", "id": DIRECTORY_ENV["DIRECTORY_KV_ID"]}])
             self.assertNotIn("DIRECTORY_PUBLICATION", config["vars"])
             self.assertNotIn("DIRECTORY_ORIGIN", config["vars"])
+            self.assertNotIn("send_email", config)
+            self.assertNotIn("EMAIL_FROM", config["vars"])
+
+    def test_email_binding_is_scoped_to_the_configured_sender(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            crate, args = self._stage_deploy(Path(tmp))
+            config, _ = self._capture_deployment(
+                crate, args, EMAIL_FROM=" Codes@WindShare.CC ", EXTRA_EMAIL_DOMAINS="partner.edu",
+            )
+            self.assertEqual(config["vars"]["EMAIL_FROM"], "Codes@windshare.cc")
+            self.assertEqual(config["send_email"], [
+                {"name": "EMAIL", "allowed_sender_addresses": ["Codes@windshare.cc"]},
+            ])
+            self.assertEqual(config["vars"]["EXTRA_EMAIL_DOMAINS"], "partner.edu")
+
+    def test_malformed_sender_blocks_deployment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            crate, args = self._stage_deploy(Path(tmp))
+            for address in ("@example.org", "local", "x@localhost", "a..b@example.org",
+                            "a@example.org,b@example.org", "a@example.org\nBcc: b@example.org",
+                            "a" * 65 + "@example.org", "a@example.org-"):
+                with (
+                    self.subTest(address=address),
+                    patch.object(DEPLOY, "CRATE", crate),
+                    patch.dict(os.environ, {**DIRECTORY_ENV, "EMAIL_FROM": address}, clear=True),
+                    patch.object(DEPLOY.subprocess, "run") as run,
+                ):
+                    with self.assertRaisesRegex(ValueError, "EMAIL_FROM"):
+                        DEPLOY.deploy(args)
+                    run.assert_not_called()
 
     def test_same_origin_and_host_omits_authority_origin_and_saas_route(self):
         for origin_host in (None, "", "api.ourworld.top"):
@@ -191,21 +224,7 @@ class DeployReleaseConsistencyTests(unittest.TestCase):
                         api_host="api.ourworld.top",
                         origin_host=origin_host,
                     )
-                    generated_configs = []
-
-                    def fake_run(cmd, **kwargs):
-                        if "--config" in cmd:
-                            config_path = Path(cmd[cmd.index("--config") + 1])
-                            generated_configs.append(tomllib.loads(config_path.read_text(encoding="utf-8")))
-
-                    with (
-                        patch.object(DEPLOY, "CRATE", crate),
-                        patch.dict(os.environ, DIRECTORY_ENV, clear=True),
-                        patch.object(DEPLOY.subprocess, "run", side_effect=fake_run),
-                        patch("builtins.print"),
-                    ):
-                        DEPLOY.deploy(args)
-                    [config] = generated_configs
+                    config, _ = self._capture_deployment(crate, args)
                     self.assertEqual(
                         config["routes"],
                         [{"pattern": "api.ourworld.top", "custom_domain": True}],

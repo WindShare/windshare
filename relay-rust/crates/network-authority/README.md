@@ -40,11 +40,13 @@ Mainland DNS points to trusted API ingress hosts; use the
 [DNS-01 certificate renewal](../../../deploy/network/operations.md#certificate-renewal). Pass their outbound IPs in `--trusted-proxy-ips` so the Worker
 can apply source limits to original clients.
 
-For email registration and account email changes, set variable `EMAIL_WEBHOOK_URL` and secret `EMAIL_WEBHOOK_TOKEN` in the same environment.
-Both use the same [consumer mailbox domain allowlist](src/profile.rs), optionally extended via comma-separated `EXTRA_EMAIL_DOMAINS`, and issue 6-digit verification codes with per-source, per-recipient, and global delivery limits.
-Each canonical email address maps to one account: passwordless email verification recovers the existing account with a new device credential while preserving its allowance and block status.
-The HTTPS webhook receives bearer-authenticated JSON `{to,subject,text}`; a 2xx
-response confirms acceptance. Its timeout is 15 seconds.
+### Verification email
+
+1. [Onboard a sending domain](https://developers.cloudflare.com/email-service/get-started/send-emails/) in Cloudflare Email Sending. Public registration requires Workers Paid. Free accounts can send only to verified destinations.
+2. Set the `network-authority` environment variable `EMAIL_FROM` (e.g. `noreply@windshare.cc`) and run **Deploy network authority**. This creates the native `EMAIL` binding restricted to that sender. Leave the variable unset to deploy without email.
+3. Test delivery by linking an email to an existing desktop account before selecting **Policy → Email verification**. Switch away from fixed email registration before removing the binding.
+
+Registration and profile changes share the [recipient domain allowlist](src/profile.rs) (extend via comma-separated `EXTRA_EMAIL_DOMAINS`) and delivery limits. Six-digit codes expire after 15 minutes. Verifying a known address at registration restores its account on the new device, preserving allowance and blocks.
 
 ## Enroll and publish
 

@@ -131,9 +131,7 @@ impl NetworkAuthority {
         let bytes = bytes.to_vec();
         // A rejected fleet command rolls back the whole transaction, including
         // bootstrap and projection writes. Network reads and KV writes run outside it.
-        let result = self.transact(false, move |service, env| {
-            dispatch(service, env, route, &ctx, &bytes)
-        });
+        let result = self.transact(move |service, env| dispatch(service, env, route, &ctx, &bytes));
         // A failed renewal transaction cannot strand the last committed head in SQLite.
         let reconcile_mode = match route.reconcile_policy() {
             PostCommitReconcile::AlwaysAudit => Some(ReconcileMode::AuditKv),

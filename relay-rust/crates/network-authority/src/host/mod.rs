@@ -36,7 +36,11 @@ async fn read_body(request: &mut Request) -> Result<Option<Vec<u8>>> {
     }
     Ok(Some(bytes))
 }
-#[derive(Clone)]
+
+fn now_seconds() -> u64 {
+    worker::Date::now().as_millis() / 1000
+}
+
 struct WorkerEnvironment {
     email_delivery_configured: bool,
     peppers: PepperRing,
@@ -44,7 +48,7 @@ struct WorkerEnvironment {
 
 impl Environment for WorkerEnvironment {
     fn now(&self) -> u64 {
-        worker::Date::now().as_millis() / 1000
+        now_seconds()
     }
     fn email_delivery_configured(&self) -> bool {
         self.email_delivery_configured
@@ -63,6 +67,7 @@ impl Environment for WorkerEnvironment {
 pub struct NetworkAuthority {
     state: State,
     env: Env,
+    mailer: Option<mail::VerificationMailer>,
     signing: OnceCell<Signing>,
     peppers: OnceCell<PepperRing>,
     schema_ready: Cell<bool>,
@@ -114,7 +119,6 @@ impl NetworkAuthority {
 
     fn transact<T: 'static>(
         &self,
-        email_delivery_configured: bool,
         action: impl FnOnce(&mut Authority<Database, WorkerEnvironment>, &Env) -> anyhow::Result<T>
         + 'static,
     ) -> anyhow::Result<T> {
@@ -123,7 +127,7 @@ impl NetworkAuthority {
         let database = self.database()?;
         let env = self.env.clone();
         let environment = WorkerEnvironment {
-            email_delivery_configured,
+            email_delivery_configured: self.mailer.is_some(),
             peppers,
         };
         storage::transaction(&self.state, move || {
@@ -137,6 +141,7 @@ impl DurableObject for NetworkAuthority {
         telemetry::install(&env);
         Self {
             state,
+            mailer: mail::VerificationMailer::from_env(&env),
             env,
             signing: OnceCell::new(),
             peppers: OnceCell::new(),
@@ -165,10 +170,8 @@ impl DurableObject for NetworkAuthority {
             _ => {}
         }
         let context = routes::Context::new(&request, &self.env)?;
-        let email_delivery_configured = mail::Webhook::configured(&self.env).is_some();
-        match self.transact(
-            email_delivery_configured,
-            move |authority, _| match routes::dispatch(authority, context, &bytes) {
+        match self.transact(move |authority, _| {
+            match routes::dispatch(authority, context, &bytes) {
                 Ok(response) => Ok(response),
                 Err(error) => {
                     if let Some(fault) = error.downcast_ref::<Fault>() {
@@ -176,8 +179,8 @@ impl DurableObject for NetworkAuthority {
                     }
                     Err(error)
                 }
-            },
-        ) {
+            }
+        }) {
             Ok(response) => Ok(response),
             Err(error) => {
                 tracing::error!(event = "authority_request_failed", %error);

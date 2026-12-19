@@ -19,12 +19,25 @@ HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,
 WORKER = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
 PEPPER_ID = re.compile(r"[a-z0-9_-]{1,16}\Z")
 PEPPER_KEY = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+EMAIL_ATOM = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+")
+MAX_EMAIL_BYTES = 254
+MAX_LOCAL_PART_BYTES = 64
 
 
 def dns_host(value, label="hostname"):
     if not isinstance(value, str) or not HOST.fullmatch(value):
         raise ValueError(f"Expected a lowercase DNS hostname for {label}")
     return value
+
+
+def email_sender(address):
+    local, _, domain = address.partition("@")
+    domain = domain.lower()
+    if (len(address) > MAX_EMAIL_BYTES or len(local) > MAX_LOCAL_PART_BYTES
+            or not all(EMAIL_ATOM.fullmatch(part) for part in local.split("."))
+            or not HOST.fullmatch(domain) or domain.endswith("-")):
+        raise ValueError("EMAIL_FROM requires a single sender address on a Cloudflare Email Sending domain")
+    return f"{local}@{domain}"
 
 
 def https_origin(address):
@@ -165,14 +178,11 @@ def deploy(args):
     }
     if origin != host:
         values["AUTHORITY_ORIGIN"] = "https://" + origin
-    mail_url = os.environ.get("EMAIL_WEBHOOK_URL", "").strip()
-    mail_token = os.environ.get("EMAIL_WEBHOOK_TOKEN", "").strip()
-    if mail_url or mail_token:
-        endpoint = urlsplit(mail_url)
-        if endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None or endpoint.fragment or not mail_token:
-            raise ValueError("Email delivery requires an HTTPS EMAIL_WEBHOOK_URL and EMAIL_WEBHOOK_TOKEN")
-        values["EMAIL_WEBHOOK_URL"] = mail_url
-        secrets_to_upload["EMAIL_WEBHOOK_TOKEN"] = mail_token
+    if address := os.environ.get("EMAIL_FROM", "").strip():
+        sender = email_sender(address)
+        values["EMAIL_FROM"] = sender
+        # Bind only the configured sender, while recipient policy stays in the authority.
+        config += '\n[[send_email]]\nname = "EMAIL"\nallowed_sender_addresses = ' + json.dumps([sender]) + '\n'
     extra_domains = [d.strip().lower() for d in os.environ.get("EXTRA_EMAIL_DOMAINS", "").split(",") if d.strip()]
     for domain in extra_domains:
         if not HOST.fullmatch(domain):
