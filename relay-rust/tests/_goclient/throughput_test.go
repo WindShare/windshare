@@ -86,7 +86,7 @@ func benchmarkPair(b *testing.B, binaryPath string) (*runtimePair, *atomic.Uint6
 		if err != nil {
 			return nil, err
 		}
-		return &throughputSocket{BufferedSocket: relayv2.BufferedSocket{Conn: socket}, feedback: &feedback}, nil
+		return &throughputSocket{Conn: socket, feedback: &feedback}, nil
 	}
 	f := newDeliveryFixture()
 	sender, err := relayv2.DialSender(ctx, relayv2.SenderConfig{

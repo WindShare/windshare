@@ -20,6 +20,7 @@ type BinarySocket interface {
 
 // BufferedSocket reuses message storage across reads on one relay connection.
 // Decorators can embed it and intercept Read throughout registration and delivery.
+// Do not copy it after the first read. Copies would share mutable frame storage.
 type BufferedSocket struct {
 	*websocket.Conn
 	frame bytes.Buffer

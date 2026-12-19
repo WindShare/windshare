@@ -39,7 +39,7 @@ func (w *runtimeWire) dial(ctx context.Context, target string, header http.Heade
 	if err != nil {
 		return nil, err
 	}
-	return &observedSocket{BufferedSocket: relayv2.BufferedSocket{Conn: socket}, wire: w}, nil
+	return &observedSocket{Conn: socket, wire: w}, nil
 }
 
 func (s *observedSocket) Read(ctx context.Context) (websocket.MessageType, []byte, error) {

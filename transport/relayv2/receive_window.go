@@ -78,8 +78,8 @@ func wakeReceive(f *receiveFlow) {
 	}
 }
 
-// The queue outlives the socket read. Clone only after admission so discarded
-// frames never acquire storage of their own.
+// The queue outlives the socket read. Take ownership only after admission
+// so rejected frames and late arrivals on disposed flows need no copy.
 func (r *receiveBuffer) receive(f *receiveFlow, payload []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
