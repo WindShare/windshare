@@ -548,95 +548,107 @@ func TestNetworkChangeResetsDirectoryBackoffForExplicitAliasResolve(t *testing.T
 		t.Fatal(err)
 	}
 	key, _ := base64.RawURLEncoding.DecodeString(fixture.Roots[0].Key)
-	var clock atomic.Int64
-	clock.Store(fixture.Now.UnixNano())
-	now := func() time.Time { return time.Unix(0, clock.Load()) }
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		now := func() time.Time { return fixture.Now.Add(time.Since(start)) }
 
-	source := &fakeNetworkSource{}
-	source.setIP("192.0.2.1")
-	watcher := networkstate.NewWatcher(networkstate.WatcherConfig{
-		Source:   source,
-		Debounce: networkstate.DefaultDebounce,
-		Interval: time.Hour,
-		Now:      now,
-	})
-	defer watcher.Close()
+		source := &fakeNetworkSource{}
+		source.setIP("192.0.2.1")
+		watcher := networkstate.NewWatcher(networkstate.WatcherConfig{
+			Source:   source,
+			Debounce: networkstate.DefaultDebounce,
+			Interval: time.Hour,
+			Now:      now,
+		})
+		defer watcher.Close()
 
-	var online atomic.Bool
-	r, err := New(&networkconfig.Config{
-		Directory: networkdirectory.Config{
-			Network: "test",
-			Roots:   []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(key)}},
-			Mirrors: []string{"https://mirror.example/directory"},
-			Fetch: func(*http.Request) ([]byte, error) {
-				if !online.Load() {
-					return nil, errors.New("offline")
-				}
-				return fixture.Entries[0].Envelope, nil
+		var online atomic.Bool
+		release := make(chan struct{})
+		r, err := New(&networkconfig.Config{
+			Directory: networkdirectory.Config{
+				Network: "test",
+				Roots:   []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(key)}},
+				Mirrors: []string{"https://mirror.example/directory"},
+				Fetch: func(req *http.Request) ([]byte, error) {
+					if !online.Load() {
+						// Hold the startup offline pass open so the explicit alias resolve
+						// joins it instead of racing the 30s failure cooldown.
+						select {
+						case <-release:
+						case <-req.Context().Done():
+							return nil, req.Context().Err()
+						}
+						return nil, errors.New("offline")
+					}
+					return fixture.Entries[0].Envelope, nil
+				},
 			},
-		},
-	}, now, "", diagnostics.Sink{}, watcher)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-
-	// Seed failure backoff via an explicit alias refresh while offline.
-	_, expand, err := r.Resolve(link.Link{NodeAliases: []string{"jp1"}})
-	if err != nil || expand == nil {
-		t.Fatalf("Resolve = (expand=%t, err=%v)", expand != nil, err)
-	}
-	var unavailable *networkdirectory.UnavailableError
-	_, pending := expand()
-	if pending == nil || pending.Refresh == nil {
-		t.Fatalf("expected refreshable alias, got %+v", pending)
-	}
-	if err := pending.Refresh(t.Context(), nil); !errors.As(err, &unavailable) || unavailable.RetryAt.IsZero() {
-		t.Fatalf("expected offline cooldown error, got %v", err)
-	}
-	_, pending = expand()
-	if pending == nil || pending.Refresh != nil || pending.Schedule != relayset.ScheduleDiscovery(networkdirectory.ExplicitRetryCooldown) {
-		t.Fatalf("missing cooldown for existing lookup: %+v", pending)
-	}
-
-	// Initial baseline observation must not reset directory backoff.
-	if _, err := watcher.Snapshot(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if r.directory.RetryAt().IsZero() {
-		t.Fatal("initial network poll unexpectedly cleared directory backoff")
-	}
-
-	// Switching networks after debounce clears directory backoff via the shared watcher.
-	online.Store(true)
-	source.setIP("192.0.2.2")
-	_, _, _ = watcher.Step(t.Context())
-	clock.Store(now().Add(networkstate.DefaultDebounce).UnixNano())
-	_, _, _ = watcher.Step(t.Context())
-	deadline := time.Now().Add(time.Second)
-	for !r.directory.RetryAt().IsZero() && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if !r.directory.RetryAt().IsZero() {
-		t.Fatal("network change did not clear directory backoff")
-	}
-
-	select {
-	case <-pending.Changed:
-	default:
-		t.Fatal("network change did not wake pending discovery")
-	}
-	known, pending := expand()
-	if pending != nil {
-		if err := pending.Refresh(t.Context(), nil); err != nil {
-			t.Fatalf("alias expand after network change failed: %v", err)
+		}, now, "", diagnostics.Sink{}, watcher)
+		if err != nil {
+			t.Fatal(err)
 		}
-		known, pending = expand()
-	}
-	if pending != nil {
-		t.Fatalf("alias still pending after recovery: %+v", pending)
-	}
-	if !slices.Equal(known, []string{"https://jp1.example"}) {
-		t.Fatalf("resolved endpoints = %v, want [https://jp1.example]", known)
-	}
+		defer r.Close()
+		synctest.Wait()
+
+		// Seed failure backoff via an explicit alias refresh while offline.
+		_, expand, err := r.Resolve(link.Link{NodeAliases: []string{"jp1"}})
+		if err != nil || expand == nil {
+			t.Fatalf("Resolve = (expand=%t, err=%v)", expand != nil, err)
+		}
+		var unavailable *networkdirectory.UnavailableError
+		_, pending := expand()
+		if pending == nil || pending.Refresh == nil {
+			t.Fatalf("expected refreshable alias, got %+v", pending)
+		}
+		refreshErr := make(chan error, 1)
+		go func() { refreshErr <- pending.Refresh(t.Context(), nil) }()
+		synctest.Wait()
+		close(release)
+		if err := <-refreshErr; !errors.As(err, &unavailable) || unavailable.RetryAt.IsZero() {
+			t.Fatalf("expected offline cooldown error, got %v", err)
+		}
+		synctest.Wait()
+		_, pending = expand()
+		if pending == nil || pending.Refresh != nil || pending.Schedule != relayset.ScheduleDiscovery(networkdirectory.ExplicitRetryCooldown) {
+			t.Fatalf("missing cooldown for existing lookup: %+v", pending)
+		}
+
+		// Initial baseline observation must not reset directory backoff.
+		if _, err := watcher.Snapshot(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if r.directory.RetryAt().IsZero() {
+			t.Fatal("initial network poll unexpectedly cleared directory backoff")
+		}
+
+		// Switching networks after debounce clears directory backoff via the shared watcher.
+		online.Store(true)
+		source.setIP("192.0.2.2")
+		_, _, _ = watcher.Step(t.Context())
+		time.Sleep(networkstate.DefaultDebounce)
+		_, _, _ = watcher.Step(t.Context())
+		synctest.Wait()
+		if !r.directory.RetryAt().IsZero() {
+			t.Fatal("network change did not clear directory backoff")
+		}
+
+		select {
+		case <-pending.Changed:
+		default:
+			t.Fatal("network change did not wake pending discovery")
+		}
+		known, pending := expand()
+		if pending != nil {
+			if err := pending.Refresh(t.Context(), nil); err != nil {
+				t.Fatalf("alias expand after network change failed: %v", err)
+			}
+			known, pending = expand()
+		}
+		if pending != nil {
+			t.Fatalf("alias still pending after recovery: %+v", pending)
+		}
+		if !slices.Equal(known, []string{"https://jp1.example"}) {
+			t.Fatalf("resolved endpoints = %v, want [https://jp1.example]", known)
+		}
+	})
 }
