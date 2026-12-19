@@ -182,8 +182,9 @@ fn run_owner(
         let _ = controller.join();
         return Err(RunError::Launch(error.to_string()));
     }
+    let quit = std::rc::Rc::new(quit::QuitCoordinator::default());
     #[cfg(target_os = "macos")]
-    let termination = quit::macos::Registration::install(application.clone());
+    let termination = quit::macos::Registration::install(application.clone(), quit.clone());
     // A forwarding process can inherit the owner's CSV path. Open it only
     // once this process is ready to run GPUI, before the first frame.
     #[cfg(feature = "motion-profile")]
@@ -263,6 +264,7 @@ fn run_owner(
                 cx.new(|cx| {
                     let runtime = Runtime::native(
                         application_controller,
+                        quit,
                         event_application.clone(),
                         window,
                         cx,

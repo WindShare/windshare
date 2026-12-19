@@ -53,19 +53,12 @@ pub enum Runtime {
     Native(Box<Session>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum QuitState {
-    Running,
-    Confirming { generation: u64 },
-    Exiting,
-}
-
 pub struct Session {
     pub host: Entity<HostStore>,
     pub interaction_epoch: u64,
     pub application: super::application::Application,
     pub presentations: std::collections::HashMap<String, ShareRun>,
-    pub quit_state: QuitState,
+    pub(super) quit: std::rc::Rc<super::quit::QuitCoordinator>,
     retry_wakeup: Option<gpui::Task<()>>,
 }
 
@@ -171,8 +164,9 @@ impl Runtime {
         }))
     }
 
-    pub fn native(
+    pub(super) fn native(
         controller: Controller,
+        quit: std::rc::Rc<super::quit::QuitCoordinator>,
         application: super::application::Application,
         window: &Window,
         cx: &mut App,
@@ -183,7 +177,7 @@ impl Runtime {
             interaction_epoch: 0,
             application,
             presentations: std::collections::HashMap::new(),
-            quit_state: QuitState::Running,
+            quit,
             retry_wakeup: None,
         }))
     }
@@ -621,7 +615,7 @@ impl Desktop {
         let Runtime::Native(session) = &self.runtime else {
             return StopOutcome::AlreadyEnded;
         };
-        if matches!(session.quit_state, QuitState::Exiting) {
+        if session.quit.exiting() {
             // Shutdown already closes all shares; skip enqueue so a late click
             // never flashes a closing error banner during window teardown.
             tracing::debug!(

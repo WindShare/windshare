@@ -1,93 +1,177 @@
+mod decision;
 #[cfg(target_os = "macos")]
 pub(super) mod macos;
 #[cfg(any(target_os = "macos", test))]
 mod termination;
 
-use super::{
-    Runtime,
-    session::{QuitState, Session},
-};
+use super::{Runtime, session::Session};
 use crate::{
     desktop::Desktop,
     localization::{Text, language},
 };
-use gpui::{Context, PromptButton, PromptLevel, Window};
+pub(super) use decision::QuitCoordinator;
+use decision::{Action, Confirmation, WindowRequest};
+use gpui::{
+    AsyncApp, Context, ForegroundExecutor, PromptButton, PromptLevel, Window, WindowHandle,
+};
+use std::rc::Rc;
+use windshare_host::UnfinishedWork;
 
 const CONFIRM_QUIT: usize = 1;
 
-impl Session {
-    pub(super) fn cancel_quit(&mut self, generation: u64, cx: &mut Context<Desktop>) {
-        self.quit_state = QuitState::Running;
+impl QuitCoordinator {
+    fn dispatch(
+        self: &Rc<Self>,
+        window: WindowHandle<Desktop>,
+        request: WindowRequest,
+        cx: &mut AsyncApp,
+    ) {
+        let quit = self.clone();
+        let generation = request.generation();
+        let update = move |cx: &mut AsyncApp| {
+            window.update(cx, |desktop, window, cx| {
+                let Runtime::Native(session) = &desktop.runtime else {
+                    return;
+                };
+                match request {
+                    WindowRequest::Confirm(prompt) => {
+                        let action =
+                            quit.confirm(prompt, session.interaction_epoch, |generation| {
+                                session.application.commit_shutdown(generation)
+                            });
+                        session.apply_quit(generation, action, window, cx);
+                    }
+                    #[cfg(any(target_os = "macos", test))]
+                    WindowRequest::Menu(_) | WindowRequest::Native(_) => {
+                        if matches!(request, WindowRequest::Native(_))
+                            && *quit.native.borrow()
+                                != termination::Termination::Requested(generation)
+                        {
+                            return;
+                        }
+                        desktop.request_quit_at(generation, window, cx);
+                        #[cfg(target_os = "macos")]
+                        if quit.pending().is_some() {
+                            macos::reveal_confirmation(window, cx);
+                        }
+                    }
+                }
+            })
+        };
+        if let Err(error) = update(cx) {
+            tracing::debug!(
+                event = "desktop.quit_window_deferred",
+                session = std::process::id(),
+                ?request,
+                %error
+            );
+            // AppKit can re-enter while GPUI holds the app borrow. One more
+            // foreground turn gives it a chance to unwind without polling.
+            let quit = self.clone();
+            cx.spawn(async move |cx| {
+                if let Err(error) = update(cx) {
+                    tracing::warn!(
+                        event = "desktop.quit_window_unavailable",
+                        session = std::process::id(),
+                        ?request,
+                        %error
+                    );
+                    if quit.unavailable(request) {
+                        quit.decline(generation, cx.foreground_executor());
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn decline(self: &Rc<Self>, generation: u64, executor: &ForegroundExecutor) {
         tracing::info!(
             event = "desktop.quit_cancelled",
             session = std::process::id(),
-            generation
+            generation,
+            pending = ?self.pending()
         );
         #[cfg(target_os = "macos")]
-        macos::cancel(generation, cx);
-        cx.notify();
+        self.cancel_native(generation, executor);
+        #[cfg(not(target_os = "macos"))]
+        let _ = executor;
+    }
+
+    fn dismiss(self: &Rc<Self>, prompt: Confirmation, executor: &ForegroundExecutor) {
+        if self.cancel(prompt) {
+            self.decline(prompt.generation, executor);
+        }
+    }
+
+    pub(super) fn share_presented(self: &Rc<Self>, executor: &ForegroundExecutor) {
+        if let Some(prompt) = self.pending() {
+            self.dismiss(prompt, executor);
+        }
     }
 }
 
 impl Desktop {
-    fn quit(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &mut self.runtime {
-            if !session.application.commit_shutdown(generation) {
-                session.cancel_quit(generation, cx);
-                return;
-            }
-            session.quit_state = QuitState::Exiting;
-            session
-                .host
-                .update(cx, |host, cx| host.set_exiting(true, cx));
-        }
-        tracing::info!(
-            event = "desktop.window_close_requested",
-            session = std::process::id()
+    pub fn request_quit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Runtime::Native(session) = &self.runtime else {
+            window.remove_window();
+            return;
+        };
+        self.request_quit_at(session.application.generation(), window, cx);
+    }
+
+    fn request_quit_at(&self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Runtime::Native(session) = &self.runtime else {
+            return;
+        };
+        // Include queued selections and setup even when their page isn't visible yet.
+        let action = session.quit.request(
+            generation,
+            session.application.generation(),
+            session.interaction_epoch,
+            session.controller(cx).model().unfinished_work(),
+            |generation| session.application.commit_shutdown(generation),
         );
-        // Keep the event loop alive for queued Windows destruction. On macOS
-        // the independent join task owns termination after the window disappears.
-        window.remove_window();
+        session.apply_quit(generation, action, window, cx);
+    }
+}
+
+impl Session {
+    fn apply_quit(
+        &self,
+        generation: u64,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        match action {
+            Action::Ignore => {}
+            Action::Decline => self.quit.decline(generation, cx.foreground_executor()),
+            Action::Prompt(prompt, work) => self.prompt_quit(prompt, work, window, cx),
+            Action::Close => {
+                self.host.update(cx, |host, cx| host.set_exiting(true, cx));
+                tracing::info!(
+                    event = "desktop.window_close_requested",
+                    session = std::process::id(),
+                    generation
+                );
+                window.remove_window();
+            }
+        }
     }
 
-    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Runtime::Native(session) = &mut self.runtime else {
-            self.quit(0, window, cx);
-            return;
-        };
-        let generation = session.application.generation();
-        self.request_quit_at(generation, window, cx);
-    }
-
-    fn request_quit_at(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Runtime::Native(session) = &mut self.runtime else {
-            return;
-        };
-        // A native request can race both IPC admission and presentation of the
-        // newly admitted share. Never attach it to a different generation's prompt.
-        if generation != session.application.generation()
-            || matches!(session.quit_state, QuitState::Confirming { generation: prior } if prior != generation)
-        {
-            #[cfg(target_os = "macos")]
-            macos::cancel(generation, cx);
-            return;
-        }
-        if session.quit_state != QuitState::Running {
-            return;
-        }
-        // Read application ownership, including queued selections and setup,
-        // rather than the currently visible page or a possibly stale projection.
-        let work = session.controller(cx).model().unfinished_work();
-        if work.is_empty() {
-            self.quit(generation, window, cx);
-            return;
-        }
-        let confirmation = QuitState::Confirming { generation };
-        session.quit_state = confirmation;
-        let epoch = session.interaction_epoch;
+    fn prompt_quit(
+        &self,
+        prompt: Confirmation,
+        work: UnfinishedWork,
+        window: &mut Window,
+        cx: &mut Context<Desktop>,
+    ) {
+        let generation = prompt.generation;
         tracing::info!(
             event = "desktop.quit_confirmation_opened",
             session = std::process::id(),
+            generation,
             has_shares = work.has_shares(),
             has_receives = work.has_receives(),
             has_setup = work.has_setup(),
@@ -112,38 +196,24 @@ impl Desktop {
             ],
             cx,
         );
-        #[cfg(target_os = "macos")]
-        let app = cx.to_async();
-        cx.spawn_in(window, async move |view, cx| {
+        let quit = self.quit.clone();
+        let window = WindowHandle::new(window.window_handle().window_id());
+        cx.spawn(async move |_, cx| {
             let confirmed = answer.await == Ok(CONFIRM_QUIT);
-            if let Err(error) = view.update_in(cx, |this, window, cx| {
-                let Runtime::Native(session) = &mut this.runtime else {
-                    return;
-                };
-                if session.quit_state != confirmation {
-                    return;
-                }
-                let confirmed = confirmed && session.interaction_epoch == epoch;
-                tracing::info!(
-                    event = "desktop.quit_decision",
-                    session = std::process::id(),
-                    confirmed
-                );
-                if confirmed {
-                    this.quit(generation, window, cx);
-                } else {
-                    session.cancel_quit(generation, cx);
-                }
-            }) {
-                tracing::warn!(
-                    event = "desktop.quit_confirmation_unavailable",
-                    session = std::process::id(),
-                    generation,
-                    %error
-                );
-                #[cfg(target_os = "macos")]
-                app.update(macos::window_closed);
+            if quit.pending() != Some(prompt) {
+                return;
             }
+            tracing::info!(
+                event = "desktop.quit_decision",
+                session = std::process::id(),
+                generation,
+                confirmed
+            );
+            if !confirmed {
+                quit.dismiss(prompt, cx.foreground_executor());
+                return;
+            }
+            quit.dispatch(window, WindowRequest::Confirm(prompt), cx);
         })
         .detach();
     }

@@ -1,7 +1,6 @@
 use super::{
     Runtime,
     application::{Application, ForegroundRequest},
-    session::QuitState,
 };
 use crate::{
     desktop::Desktop,
@@ -135,9 +134,7 @@ impl Desktop {
         let operation = model.operations.iter().find(|op| op.id == operation_id)?;
         session.interaction_epoch += 1;
         let epoch = session.interaction_epoch;
-        if let QuitState::Confirming { generation } = session.quit_state {
-            session.cancel_quit(generation, cx);
-        }
+        session.quit.share_presented(cx.foreground_executor());
         if let Some(token) = self.picker.cancel() {
             tracing::info!(
                 event = "desktop.picker_preempted",

@@ -1,11 +1,16 @@
-use super::termination::{Completion, Request, Termination};
+use super::{
+    QuitCoordinator, WindowRequest,
+    termination::{Completion, HostCleanup, Request, Termination},
+};
 use crate::{
     desktop::Desktop,
-    live::{Runtime, application::Application, dock::Dock, session::QuitState},
+    live::{application::Application, dock::Dock},
     localization::{LanguageSettings, Text, language},
 };
-use gpui::{App, Context, FutureExt, Global, KeyBinding, Menu, MenuItem, Window, WindowHandle};
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use gpui::{
+    App, Context, ForegroundExecutor, FutureExt, KeyBinding, Menu, MenuItem, Window, WindowHandle,
+};
+use std::{rc::Rc, time::Duration};
 use windshare_activation::{
     PresentAction, PresentTrigger,
     macos::termination::{self, Decision},
@@ -20,29 +25,20 @@ const HOST_JOIN_LIMIT: Duration = Duration::from_secs(25);
 #[action(namespace = windshare)]
 struct Quit;
 
-struct AppTermination {
-    phase: Rc<RefCell<Termination>>,
-    application: Application,
-    controller: Controller,
-    dock: Dock,
-}
-impl Global for AppTermination {}
-
 pub(in crate::live) struct Registration {
-    phase: Rc<RefCell<Termination>>,
+    quit: Rc<QuitCoordinator>,
     application: Application,
     requests: async_channel::Receiver<()>,
 }
 
 impl Registration {
-    pub(in crate::live) fn install(application: Application) -> Self {
+    pub(in crate::live) fn install(application: Application, quit: Rc<QuitCoordinator>) -> Self {
         let (wake, requests) = async_channel::bounded(1);
-        let phase = Rc::new(RefCell::new(Termination::Starting));
-        let delegate = phase.clone();
+        let delegate = quit.clone();
         let owner = application.clone();
         if let Err(error) = termination::install(move || {
             let generation = owner.generation();
-            let request = delegate.borrow_mut().request(generation);
+            let request = delegate.native.borrow_mut().request(generation);
             tracing::info!(
                 event = "desktop.macos_quit_requested",
                 session = std::process::id(),
@@ -60,7 +56,7 @@ impl Registration {
                         wake.try_send(()),
                         Err(async_channel::TrySendError::Closed(()))
                     ) {
-                        *delegate.borrow_mut() = Termination::Running;
+                        *delegate.native.borrow_mut() = Termination::Running;
                         return Decision::Cancel;
                     }
                     Decision::Defer
@@ -76,7 +72,7 @@ impl Registration {
             );
         }
         Self {
-            phase,
+            quit,
             application,
             requests,
         }
@@ -89,51 +85,56 @@ impl Registration {
         dock: Dock,
         cx: &mut App,
     ) {
-        *self.phase.borrow_mut() = Termination::Running;
-        cx.set_global(AppTermination {
-            phase: self.phase.clone(),
-            application: self.application,
-            controller,
-            dock,
-        });
+        *self.quit.native.borrow_mut() = Termination::Running;
         let id = gpui::AnyWindowHandle::from(window).window_id();
+        let quit = self.quit.clone();
+        let application = self.application.clone();
         cx.on_window_closed(move |cx, closed| {
-            if closed == id {
-                window_closed(cx);
+            if closed == id && quit.window_closed() {
+                // Explicit quit mode keeps GPUI alive after unexpected native
+                // destruction. Only this notification can start the join.
+                application.begin_shutdown();
+                join_host(quit.clone(), controller.clone(), dock.clone(), cx);
             }
         })
         .detach();
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        let quit = self.quit.clone();
         cx.on_action(move |_: &Quit, cx| {
-            cx.defer(move |cx| {
-                if window
-                    .update(cx, |desktop, window, cx| {
-                        desktop.request_quit(window, cx);
-                        reveal_confirmation(desktop, window, cx);
-                    })
-                    .is_err()
-                {
-                    window_closed(cx);
-                }
-            });
+            let generation = self.application.generation();
+            let quit = quit.clone();
+            cx.spawn(async move |cx| {
+                quit.dispatch(window, WindowRequest::Menu(generation), cx);
+            })
+            .detach();
         });
         update_menu(cx);
         cx.observe_global::<LanguageSettings>(update_menu).detach();
         cx.spawn(async move |cx| {
             while self.requests.recv().await.is_ok() {
-                let Termination::Requested(generation) = *self.phase.borrow() else {
+                let Termination::Requested(generation) = *self.quit.native.borrow() else {
                     continue;
                 };
-                let result = window.update(cx, |desktop, window, cx| {
-                    desktop.request_quit_at(generation, window, cx);
-                    reveal_confirmation(desktop, window, cx);
-                });
-                if result.is_err() {
-                    cx.update(window_closed);
-                }
+                self.quit
+                    .dispatch(window, WindowRequest::Native(generation), cx);
             }
         })
         .detach();
+    }
+}
+
+impl QuitCoordinator {
+    pub(super) fn cancel_native(self: &Rc<Self>, generation: u64, executor: &ForegroundExecutor) {
+        if self.native.borrow_mut().cancel(generation) {
+            let quit = self.clone();
+            executor
+                .spawn(async move {
+                    if quit.native.borrow_mut().finish_cancel() {
+                        termination::reply(false);
+                    }
+                })
+                .detach();
+        }
     }
 }
 
@@ -143,13 +144,7 @@ fn update_menu(cx: &mut App) {
     ]);
 }
 
-fn reveal_confirmation(desktop: &Desktop, window: &Window, cx: &Context<Desktop>) {
-    let Runtime::Native(session) = &desktop.runtime else {
-        return;
-    };
-    if !matches!(session.quit_state, QuitState::Confirming { .. }) {
-        return;
-    }
+pub(super) fn reveal_confirmation(window: &Window, cx: &Context<Desktop>) {
     let foreground = window.is_visible() && window.is_window_active();
     if windshare_activation::present_window(window, PresentTrigger::External(None), foreground)
         == PresentAction::FallbackActivate
@@ -159,30 +154,7 @@ fn reveal_confirmation(desktop: &Desktop, window: &Window, cx: &Context<Desktop>
     }
 }
 
-pub(super) fn cancel(generation: u64, cx: &App) {
-    let phase = cx.global::<AppTermination>().phase.clone();
-    if phase.borrow_mut().cancel(generation) {
-        cx.foreground_executor()
-            .spawn(async move {
-                if phase.borrow_mut().finish_cancel() {
-                    termination::reply(false);
-                }
-            })
-            .detach();
-    }
-}
-
-// Explicit quit mode keeps GPUI alive without a window. Even an unexpected
-// native close must seal admission and settle any outstanding AppKit reply.
-pub(super) fn window_closed(cx: &mut App) {
-    let state = cx.global::<AppTermination>();
-    let phase = state.phase.clone();
-    if !phase.borrow_mut().window_closed() {
-        return;
-    }
-    state.application.begin_shutdown();
-    let controller = state.controller.clone();
-    let dock = state.dock.clone();
+fn join_host(quit: Rc<QuitCoordinator>, controller: Controller, dock: Dock, cx: &App) {
     dock.begin_shutdown(language(cx).dock_handoff_unconfirmed());
     let background = cx.background_executor().clone();
     let join = background.spawn(async move { controller.join() });
@@ -190,20 +162,20 @@ pub(super) fn window_closed(cx: &mut App) {
     cx.foreground_executor()
         .spawn(async move {
             let session = std::process::id();
-            let joined = join.with_timeout(HOST_JOIN_LIMIT, &background).await;
-            match &joined {
-                Ok(Ok(())) => tracing::info!(event = "desktop.macos_host_joined", session),
-                Ok(Err(error)) => {
+            let cleanup = HostCleanup::from(join.with_timeout(HOST_JOIN_LIMIT, &background).await);
+            match &cleanup {
+                HostCleanup::Clean => tracing::info!(event = "desktop.macos_host_joined", session),
+                HostCleanup::Failed(error) => {
                     tracing::error!(event = "desktop.macos_host_join_failed", session, %error);
                 }
-                Err(_) => tracing::error!(
+                HostCleanup::TimedOut => tracing::error!(
                     event = "desktop.macos_host_join_timeout",
                     session,
                     limit_s = HOST_JOIN_LIMIT.as_secs()
                 ),
             }
-            dock.finish(joined.is_ok(), &background).await;
-            let completion = phase.borrow_mut().finish_join();
+            dock.finish(cleanup.worker_joined(), &background).await;
+            let completion = quit.native.borrow_mut().finish_join();
             match completion {
                 Some(Completion::Reply) => termination::reply(true),
                 Some(Completion::Quit) => app.update(|cx| cx.quit()),

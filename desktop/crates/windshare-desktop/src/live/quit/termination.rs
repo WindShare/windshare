@@ -26,6 +26,31 @@ pub(super) enum Request {
     Allow,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HostCleanup {
+    Clean,
+    Failed(String),
+    TimedOut,
+}
+
+impl From<Result<Result<(), String>, gpui::Timeout>> for HostCleanup {
+    fn from(result: Result<Result<(), String>, gpui::Timeout>) -> Self {
+        match result {
+            Ok(Ok(())) => Self::Clean,
+            Ok(Err(error)) => Self::Failed(error),
+            Err(_) => Self::TimedOut,
+        }
+    }
+}
+
+impl HostCleanup {
+    // Controller::join returns the worker's retained failure after joining.
+    // A deadline, in contrast, can expire while it is still running.
+    pub(super) const fn worker_joined(&self) -> bool {
+        matches!(self, Self::Clean | Self::Failed(_))
+    }
+}
+
 impl Termination {
     pub(super) const fn request(&mut self, generation: u64) -> Request {
         match self {

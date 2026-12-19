@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn cleanup_failure_and_timeout_have_different_worker_lifetimes() {
+    let clean = HostCleanup::from(Ok(Ok(())));
+    let failed = HostCleanup::from(Ok(Err("cleanup failed".into())));
+    let timed_out = HostCleanup::from(Err(gpui::Timeout));
+    assert_eq!(clean, HostCleanup::Clean);
+    assert_eq!(failed, HostCleanup::Failed("cleanup failed".into()));
+    assert_eq!(timed_out, HostCleanup::TimedOut);
+    assert!(clean.worker_joined());
+    assert!(failed.worker_joined());
+    assert!(!timed_out.worker_joined());
+}
+
+#[test]
 fn startup_never_defers_to_an_unbound_window() {
     let mut state = Termination::default();
     assert_eq!(state.request(0), Request::Cancel);
