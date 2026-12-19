@@ -11,6 +11,13 @@ command = "worker-build --release"
 name = "AUTHORITY"
 class_name = "NetworkAuthority"
 
+# Allow discovery, submission and a retry for an entire default source burst.
+# The authority owns the durable creation limits across locations.
+[[ratelimits]]
+name = "REGISTRATION_REQUESTS"
+namespace_id = "713001"
+simple = { limit = 240, period = 10 }
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["NetworkAuthority"]

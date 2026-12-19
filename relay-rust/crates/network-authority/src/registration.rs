@@ -1,7 +1,8 @@
 use crate::{
     Account, Authority, Credential, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier,
     Profile, Rate, Registration, RegistrationPolicy, Session, Store, StoredPassword,
-    admission::{AdmissionProof, ThrottleTarget},
+    admission::ThrottleTarget,
+    challenges::Answer,
     password::invalid_credentials,
     profile::email_owner_key,
     store::{key, load, save},
@@ -123,10 +124,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let admission = self.creation_admission(
             source,
             attempt,
-            AdmissionProof {
-                challenge: request.challenge.as_deref(),
-                solution: request.solution.as_deref(),
-            },
+            Answer::parse(request.challenge.as_deref(), request.solution.as_deref())?,
             &settings,
             account_count,
         )?;

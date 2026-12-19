@@ -12,9 +12,10 @@ mod maintenance;
 mod routes;
 mod storage;
 mod telemetry;
-use crate::{Authority, Environment, Fault, PepperRing, Signing};
+use crate::{Authority, Environment, Fault, PepperRing, Signing, WorkIssuance};
 use futures_util::StreamExt;
 use std::cell::{Cell, OnceCell};
+use std::rc::Rc;
 use storage::Database;
 use worker::{DurableObject, Env, Method, Request, Response, Result, State, durable_object};
 
@@ -40,6 +41,7 @@ async fn read_body(request: &mut Request) -> Result<Option<Vec<u8>>> {
 struct WorkerEnvironment {
     email_delivery_configured: bool,
     peppers: PepperRing,
+    work_issuance: Rc<WorkIssuance>,
 }
 
 impl Environment for WorkerEnvironment {
@@ -48,6 +50,9 @@ impl Environment for WorkerEnvironment {
     }
     fn email_delivery_configured(&self) -> bool {
         self.email_delivery_configured
+    }
+    fn work_issuance(&self) -> &WorkIssuance {
+        &self.work_issuance
     }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
@@ -65,6 +70,7 @@ pub struct NetworkAuthority {
     env: Env,
     signing: OnceCell<Signing>,
     peppers: OnceCell<PepperRing>,
+    work_issuance: Rc<WorkIssuance>,
     schema_ready: Cell<bool>,
     publishing: futures_util::lock::Mutex<()>,
     kv_alarm_deadline: Cell<Option<u64>>,
@@ -112,6 +118,14 @@ impl NetworkAuthority {
         Ok(self.peppers.get_or_init(|| peppers).clone())
     }
 
+    fn environment(&self, email_delivery_configured: bool) -> anyhow::Result<WorkerEnvironment> {
+        Ok(WorkerEnvironment {
+            email_delivery_configured,
+            peppers: self.peppers()?,
+            work_issuance: Rc::clone(&self.work_issuance),
+        })
+    }
+
     fn transact<T: 'static>(
         &self,
         email_delivery_configured: bool,
@@ -119,13 +133,9 @@ impl NetworkAuthority {
         + 'static,
     ) -> anyhow::Result<T> {
         let signing = self.signing()?;
-        let peppers = self.peppers()?;
+        let environment = self.environment(email_delivery_configured)?;
         let database = self.database()?;
         let env = self.env.clone();
-        let environment = WorkerEnvironment {
-            email_delivery_configured,
-            peppers,
-        };
         storage::transaction(&self.state, move || {
             let mut authority = Authority::new(database, environment, signing)?;
             action(&mut authority, &env)
@@ -140,6 +150,7 @@ impl DurableObject for NetworkAuthority {
             env,
             signing: OnceCell::new(),
             peppers: OnceCell::new(),
+            work_issuance: Rc::default(),
             schema_ready: Cell::new(false),
             publishing: futures_util::lock::Mutex::new(()),
             kv_alarm_deadline: Cell::new(None),

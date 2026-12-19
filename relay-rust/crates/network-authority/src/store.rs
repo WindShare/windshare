@@ -22,11 +22,11 @@ pub trait Store {
     /// # Errors
     /// Propagates storage write failures.
     fn delete_range(&mut self, start: &str, end: &str) -> Result<()>;
-    /// Reclaims a bounded batch from the pending registration proof records.
+    /// Reclaims a bounded batch from the pending registration email records.
     ///
     /// # Errors
     /// Propagates storage write failures.
-    fn prune_registration_proofs(&mut self, kind: crate::ProofKind, now: u64) -> Result<()>;
+    fn prune_registration_emails(&mut self, now: u64) -> Result<()>;
     /// Reclaims a bounded batch of fully refilled rate-limit bucket records.
     ///
     /// # Errors
@@ -49,6 +49,7 @@ pub trait Store {
 pub trait Environment {
     fn now(&self) -> u64;
     fn email_delivery_configured(&self) -> bool;
+    fn work_issuance(&self) -> &crate::WorkIssuance;
     fn password_peppers(&self) -> &crate::PepperRing;
     /// # Errors
     /// Fails if cryptographic entropy is unavailable.

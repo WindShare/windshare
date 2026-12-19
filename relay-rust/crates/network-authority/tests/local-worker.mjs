@@ -86,10 +86,14 @@ function directoryRelease(nodes) {
     DIRECTORY_CERTIFICATE: JSON.stringify(certificate), DIRECTORY_SIGNING_SEED: online.privateKey.export({ format: 'jwk' }).d } };
 }
 
+export function registrationLimits(limit = 240) {
+  return { REGISTRATION_REQUESTS: { namespace_id: '713001', simple: { limit, period: 10 } } };
+}
+
 export async function fixture(
   t,
   extra = {},
-  { activeNode = false, outbound = null, testControl = false, manualAlarm = false } = {},
+  { activeNode = false, outbound = null, testControl = false, manualAlarm = false, registrationLimit } = {},
 ) {
   const keys = await mkdtemp(join(tmpdir(), 'windshare-password-edge-test-'));
   t.after(() => rm(keys, { recursive: true, force: true }));
@@ -367,6 +371,7 @@ export async function fixture(
         ...bindings,
         ...extra,
       },
+      ratelimits: registrationLimit === null ? {} : registrationLimits(registrationLimit),
       durableObjects: { AUTHORITY: { className: useWrapper ? 'AuthorityFixture' : 'NetworkAuthority', useSQLite: true } },
     }],
   }));

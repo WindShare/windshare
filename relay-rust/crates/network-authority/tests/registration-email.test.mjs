@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { TEST_PASSWORD_PEPPER, derivePasswordVerifier, resolveTestBuild } from './local-worker.mjs';
+import { TEST_PASSWORD_PEPPER, derivePasswordVerifier, registrationLimits, resolveTestBuild } from './local-worker.mjs';
 
 const crate = fileURLToPath(new URL('../', import.meta.url));
 const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } =
@@ -31,6 +31,7 @@ test('the Worker isolates registration email challenges while tracking retries',
         EMAIL_WEBHOOK_URL: 'https://mail.test/send', EMAIL_WEBHOOK_TOKEN: 'local-mail-token',
         INITIALIZATION_TOKEN: 'local-initialization-token',
         PASSWORD_PEPPER: TEST_PASSWORD_PEPPER },
+      ratelimits: registrationLimits(),
       durableObjects: { AUTHORITY: { className: 'NetworkAuthority', useSQLite: true } },
       outboundService: async request => {
         assert.equal(request.url, 'https://mail.test/send');

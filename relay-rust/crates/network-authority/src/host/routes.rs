@@ -387,7 +387,14 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         Fault::Verification { .. } => 428,
         Fault::EmailDeliveryUnavailable => 503,
     };
-    Response::from_json(fault)
-        .map(|response| response.with_status(status))
-        .map_err(|error| anyhow::anyhow!("{error}"))
+    let mut response = Response::from_json(fault)
+        .map_err(failure)?
+        .with_status(status);
+    if let Fault::RateLimited { retry_after } = fault {
+        response
+            .headers_mut()
+            .set("Retry-After", &retry_after.to_string())
+            .map_err(failure)?;
+    }
+    Ok(response)
 }

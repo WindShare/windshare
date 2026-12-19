@@ -81,6 +81,12 @@ standard priority. Exhausted data or stale entitlements give it lowest priority.
 Usage retries preserve batch IDs and accounting days across restarts.
 Revocations and blocks persist until an explicit newer decision.
 
+The edge binding `REGISTRATION_REQUESTS` limits bursts per source and location.
+PoW challenges expire after 15 minutes. The authority caches source limits and
+retry hints in memory, so a restart clears those counters but preserves valid work.
+Changing difficulty or retiring the issuing pepper invalidates pending work.
+Account creation quotas remain durable per source and globally.
+
 PoW defaults to 28 bits, about 16 seconds at 16M attempts/s. Calibrate with
 `go test ./engine/account -run '^$' -bench BenchmarkProofAttempt`; difficulty
 remains operator-controlled. Run `make rust vectors web` for shared contracts and hosts.

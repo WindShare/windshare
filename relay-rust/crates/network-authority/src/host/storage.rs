@@ -1,4 +1,4 @@
-use crate::{ProofKind, Store};
+use crate::{Store, challenges::REGISTRATION_EMAIL_PREFIX};
 use anyhow::{Result, anyhow};
 use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -8,16 +8,10 @@ const EXPIRED_PROOF_BATCH_SIZE: i64 = 64;
 const EXPIRED_RATE_LIMIT_BATCH_SIZE: i64 = 64;
 const PROOF_EXPIRY_EXPR: &str = "json_extract(value, '$.expires_at')";
 const RATE_LIMIT_EXPIRY_EXPR: &str = "COALESCE(json_extract(value, '$.expires_at'), 0)";
-const RATE_LIMIT_KEY_PREDICATE: &str =
-    "key GLOB 'throttle/*' OR key GLOB 'creation-source/*' OR key GLOB 'work-issuance-source/*'";
-const RATE_LIMIT_EXPIRY_INDEX: &str = "authority_rate_limit_expiry";
+const RATE_LIMIT_KEY_PREDICATE: &str = "key GLOB 'throttle/*' OR key GLOB 'creation-source/*'";
+const RATE_LIMIT_EXPIRY_INDEX: &str = "authority_throttle_expiry";
 
-const fn proof_expiry_index(kind: ProofKind) -> &'static str {
-    match kind {
-        ProofKind::Work => "registration_work_expiry",
-        ProofKind::Email => "registration_email_expiry",
-    }
-}
+const EMAIL_EXPIRY_INDEX: &str = "registration_email_expiry";
 
 #[derive(Clone)]
 pub struct Database(SqlStorage);
@@ -38,16 +32,13 @@ impl Database {
         ))?;
         // Provision partial indexes upfront outside transactions so online requests
         // never trigger full-table index builds or execute DDL on read paths.
-        for kind in [ProofKind::Work, ProofKind::Email] {
-            let index = proof_expiry_index(kind);
-            let proof_keys = format!("key GLOB '{}/*'", kind.registration_prefix());
-            api(self.0.exec(
-                &format!(
-                    "CREATE INDEX IF NOT EXISTS {index} ON authority_records ({PROOF_EXPIRY_EXPR}) WHERE {proof_keys}"
-                ),
-                None,
-            ))?;
-        }
+        api(self.0.exec(
+            &format!(
+                "CREATE INDEX IF NOT EXISTS {EMAIL_EXPIRY_INDEX} ON authority_records ({PROOF_EXPIRY_EXPR}) \
+                 WHERE key GLOB '{REGISTRATION_EMAIL_PREFIX}/*'"
+            ),
+            None,
+        ))?;
         api(self.0.exec(
             &format!(
                 "CREATE INDEX IF NOT EXISTS {RATE_LIMIT_EXPIRY_INDEX} \
@@ -98,15 +89,13 @@ impl Store for Database {
         ))?;
         Ok(())
     }
-    fn prune_registration_proofs(&mut self, kind: ProofKind, now: u64) -> Result<()> {
-        let index = proof_expiry_index(kind);
-        let proof_keys = format!("key GLOB '{}/*'", kind.registration_prefix());
+    fn prune_registration_emails(&mut self, now: u64) -> Result<()> {
         // Reclaim expired proof rows as new ones arrive, with bounded work per issuance.
         api(self.0.exec(
             &format!(
                 "DELETE FROM authority_records WHERE key IN (
-                    SELECT key FROM authority_records INDEXED BY {index}
-                    WHERE {proof_keys} AND {PROOF_EXPIRY_EXPR} <= ?
+                    SELECT key FROM authority_records INDEXED BY {EMAIL_EXPIRY_INDEX}
+                    WHERE key GLOB '{REGISTRATION_EMAIL_PREFIX}/*' AND {PROOF_EXPIRY_EXPR} <= ?
                     ORDER BY {PROOF_EXPIRY_EXPR} LIMIT ?
                 )"
             ),

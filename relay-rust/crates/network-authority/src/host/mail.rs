@@ -1,4 +1,4 @@
-use super::{NetworkAuthority, WorkerEnvironment, failure, storage};
+use super::{NetworkAuthority, failure, storage};
 use crate::{
     Authority, EmailVerification, Environment, Fault, Mailbox, challenges::CHALLENGE_SECONDS,
 };
@@ -85,13 +85,9 @@ impl NetworkAuthority {
             .get("X-Authority-Source")?
             .unwrap_or_default();
         let signing = self.signing().map_err(failure)?;
-        let peppers = self.peppers().map_err(failure)?;
+        let environment = self.environment(webhook.is_some()).map_err(failure)?;
         let mut database = self.database().map_err(failure)?;
         let admission_store = database.clone();
-        let environment = WorkerEnvironment {
-            email_delivery_configured: webhook.is_some(),
-            peppers,
-        };
         let admission_env = environment.clone();
         let outcome = storage::transaction(&self.state, move || {
             let mut authority = Authority::new(admission_store, admission_env, signing)?;

@@ -35,8 +35,8 @@ impl Store for SharedStore {
     fn delete_range(&mut self, start: &str, end: &str) -> Result<()> {
         self.0.borrow_mut().delete_range(start, end)
     }
-    fn prune_registration_proofs(&mut self, kind: ProofKind, now: u64) -> Result<()> {
-        self.0.borrow_mut().prune_registration_proofs(kind, now)
+    fn prune_registration_emails(&mut self, now: u64) -> Result<()> {
+        self.0.borrow_mut().prune_registration_emails(now)
     }
 
     fn prune_rate_limits(&mut self, now: u64) -> Result<()> {
