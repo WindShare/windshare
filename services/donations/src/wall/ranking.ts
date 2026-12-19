@@ -4,7 +4,7 @@ import {
   type KnownCurrency,
   type PublicWallEntry,
 } from '../model'
-import { normalizeWallTextForMatching } from './text'
+import { stripDefaultIgnorables } from './text'
 
 const MAX_RANKABLE_MINOR_DIGITS = 4
 const RANKING_RULE_VERSION = 2
@@ -77,7 +77,7 @@ export function computeComparableUsdScore(
 export function normalizeSupporterNameKey(displayName: string | null): string | null {
   if (displayName === null) return null
   // Names render with collapsed spaces. Old records may contain only invisible characters.
-  const key = normalizeWallTextForMatching(displayName).replace(/\s+/g, ' ').toLowerCase()
+  const key = stripDefaultIgnorables(displayName).normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
   return key.length === 0 ? null : key
 }
 

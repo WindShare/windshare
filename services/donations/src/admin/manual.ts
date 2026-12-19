@@ -15,6 +15,7 @@ import {
   type DonationProvider,
 } from '../model'
 import { parseFixedPointAmount, parseOptionalBoundedText } from '../sanitize'
+import { stripJoinControls } from '../wall/text'
 import type { RuntimeDeps } from '../webhooks/handlers'
 
 export type ManualDonationParseResult =
@@ -32,7 +33,7 @@ function parseManualProvider(raw: unknown): DonationProvider | null {
 
 function parseManualExternalId(raw: unknown) {
   // Join controls can shape donor text. In transaction IDs they must not split the same order.
-  const id = typeof raw === 'string' ? raw.replace(/\p{Join_Control}/gu, '') : raw
+  const id = typeof raw === 'string' ? stripJoinControls(raw) : raw
   return parseOptionalBoundedText(id, MAX_MANUAL_EXTERNAL_ID_CODEPOINTS)
 }
 

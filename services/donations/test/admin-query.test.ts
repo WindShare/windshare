@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { parseMajorTwoDecimalToMinor, formatDonationMoney } from '../admin-ui/src/format'
+import { parseManualDonationInput } from '../src/admin/manual'
 import type { DonationsEnv } from '../src/env'
 import type { AdminDonationsPage } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
@@ -11,7 +12,7 @@ import {
 } from './wall-harness'
 
 describe('admin donations server-side filtering, counts, and fixed-point currency helpers', () => {
-  it('filters by visibility, provider, and escaped LIKE query while preserving global counts', async () => {
+  it('filters by visibility, provider, and literal substring while preserving global counts', async () => {
     const store = createInMemoryWallStore()
     const now = 1_760_000_000
 
@@ -162,6 +163,27 @@ describe('admin donations server-side filtering, counts, and fixed-point currenc
       pending_review: 0,
       published: 2,
     })
+  })
+
+  it('finds the same manual order with pasted and typed IDs, names and messages', () => {
+    const store = createInMemoryWallStore()
+    const parsed = parseManualDonationInput({
+      amount: '10.00',
+      currency: 'USD',
+      externalId: 'AB\u200D123',
+      displayName: 'Al\u200Dice',
+      message: 'می\u200Cخواهم 👩‍💻',
+    })
+    if (!parsed.ok) throw new Error(parsed.code)
+    const result = store.createManualDonation(parsed.input, 1_760_000_000)
+    if (!result.ok) throw new Error(result.code)
+    expect(result.record.externalId).toBe('AB123')
+    for (const query of ['AB\u200D123', 'AB123', 'alICe', 'Al\u200Dice', 'میخواهم', 'می\u200Cخواهم', '👩‍💻']) {
+      const page = store.listAdminDonations(null, 10, { query })
+      expect(page.items, query).toEqual([result.record])
+    }
+    expect(result.record.displayName).toBe('Al\u200Dice')
+    expect(result.record.message).toBe('می\u200Cخواهم 👩‍💻')
   })
 
   it('converts major-unit currency inputs to exact minor integers without float drift', () => {

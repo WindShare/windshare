@@ -14,6 +14,7 @@ import {
   type WallVisibility,
 } from './model'
 import type { RankableSupporterEntry } from './wall/ranking'
+import { JOIN_CONTROLS, stripJoinControls } from './wall/text'
 
 const DEFAULT_ADMIN_PAGE_LIMIT = 50
 const MAX_ADMIN_PAGE_LIMIT = 100
@@ -226,9 +227,16 @@ export function rowToRankableSupporterEntry(row: Record<string, unknown>): Ranka
   }
 }
 
-function escapeLikePattern(raw: string): string {
-  return raw.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')
-}
+// Keep search in SQLite before pagination. Deriving the text here avoids
+// storing a second copy of messages that would also need private redaction.
+const ADMIN_SEARCH_COLUMNS = ['display_name', 'message', 'external_id', 'id'] as const
+const ADMIN_SEARCH_CLAUSE = ADMIN_SEARCH_COLUMNS.map(column => {
+  const searchable = JOIN_CONTROLS.reduce<string>(
+    (sql, mark) => `REPLACE(${sql}, char(${mark.codePointAt(0)}), '')`,
+    column,
+  )
+  return `INSTR(LOWER(${searchable}), LOWER(?)) > 0`
+}).join(' OR ')
 
 export function buildAdminDonationsQuery(
   cursor: AdminDonationsCursor | null,
@@ -246,16 +254,10 @@ export function buildAdminDonationsQuery(
     clauses.push('provider = ?')
     bindings.push(filter.provider)
   }
-  const search = filter?.query?.trim()
-  if (search !== undefined && search.length > 0) {
-    const pattern = `%${escapeLikePattern(search.toLowerCase())}%`
-    clauses.push(
-      `(LOWER(COALESCE(display_name, '')) LIKE ? ESCAPE '\\'`
-      + ` OR LOWER(COALESCE(message, '')) LIKE ? ESCAPE '\\'`
-      + ` OR LOWER(external_id) LIKE ? ESCAPE '\\'`
-      + ` OR LOWER(id) LIKE ? ESCAPE '\\')`,
-    )
-    bindings.push(pattern, pattern, pattern, pattern)
+  const search = stripJoinControls(filter?.query ?? '').trim()
+  if (search.length > 0) {
+    clauses.push(`(${ADMIN_SEARCH_CLAUSE})`)
+    bindings.push(...ADMIN_SEARCH_COLUMNS.map(() => search))
   }
   if (cursor !== null) {
     clauses.push('((donated_at < ?) OR (donated_at = ? AND id < ?))')

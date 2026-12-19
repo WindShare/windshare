@@ -43,7 +43,7 @@ import {
   verifyKofiWebhookToken,
   verifyNowPaymentsIpn,
 } from '../src/verify'
-import { wallTextReviewReason } from '../src/wall/text'
+import { wallTextReviewReason } from '../src/wall/review'
 import { determineInitialVisibility } from '../src/wall/visibility'
 import { computePublicWallEtag, matchesIfNoneMatch } from '../src/wall-store'
 import {

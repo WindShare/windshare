@@ -28,7 +28,7 @@ describe('public wall text', () => {
   it('sends common bare domains to review in either field without requiring a URL scheme', () => {
     for (const text of [
       'example.com/ad', '支持：Donate.Example.CN！', '（ＥＸＡＭＰＬＥ．ＯＲＧ）',
-      'example.net', 'Node.js 和 example.com', 't.me/channel', 'bit.ly/a',
+      'example.net', 'example.NET', 'Node.js 和 example.com', 't.me/channel', 'bit.ly/a', 't.me', '…example.com/ad',
     ]) {
       const pending = { kind: 'pending_review', reason: 'url_detected' }
       expect(classify(text, null)).toEqual(pending)
@@ -39,6 +39,47 @@ describe('public wall text', () => {
   it('keeps technical terms, dotted names and versions on the automatic publication path', () => {
     for (const text of ['Node.js / Vue.js', 'John.Doe', 'WindShare v1.0', '感谢支持 .NET', 'README.md', 'v1.0.0-beta']) {
       expect(classify(text, '谢谢！')).toEqual({ kind: 'published' })
+    }
+  })
+
+  it('preserves phone boundaries before compatibility normalization and detects full-width contacts', () => {
+    for (const text of [
+      '联系电话①138 1234 5678', '手机：＋８６13812345678', '13812345678②',
+      '①138\u200D12345678', '①１３８１２３４５６７８', '＋８６１３８１２３４５６７８',
+      'ａｌｉｃｅ＠ｅｘａｍｐｌｅ．ｃｏｍ', 'alice＠example.com', 'alice@ma\u200Dil.example.com',
+    ]) {
+      const pending = { kind: 'pending_review', reason: 'pii_detected' }
+      expect(classify(text, null), text).toEqual(pending)
+      expect(classify(null, text), text).toEqual(pending)
+    }
+    expect(classify(null, '订单号 20261121138123456789')).toEqual({ kind: 'published' })
+  })
+
+  it('keeps explicit links recognizable after punctuation without reclassifying email domains', () => {
+    for (const text of [
+      '去看…www.example.com', '...www.example.test', '-www.example.org',
+      '看这儿…t.me/channel', '-discord.gg/test', '...telegram.me/group', '-wa.me/123',
+      '…bit.ly/a', '-tinyurl.com/x', '…ｗｗｗ．ｅｘａｍｐｌｅ．ｃｏｍ',
+      'alice@mail.example.com …t.me/group',
+    ]) {
+      expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
+    }
+    expect(classify(null, 'alice@mail.www.example.com')).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
+  })
+
+  it('requires more than an ambiguous suffix for names, technical terms and application bundles', () => {
+    for (const text of [
+      'WindShare.app 很好用！', '喜欢 ASP.NET Core', 'VB.NET', 'System.IO', '感谢 Socket.IO',
+      'Alice.Dev', 'Alice.Me', 'alice.dev', 'windshare.app', '如何打开 WindShare.app？谢谢', 'ASP.Net',
+    ]) {
+      expect(classify(text, '支持！'), text).toEqual({ kind: 'published' })
+      expect(classify(null, text), text).toEqual({ kind: 'published' })
+    }
+    for (const text of [
+      'example.app/download', 'Alice.Dev?ref=test', 'example.io:8080', 'alice.me#info',
+      'ASP.NET/docs', 'www.windshare.app', 'https://alice.dev', 'promo.example.dev',
+    ]) {
+      expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     }
   })
 

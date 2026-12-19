@@ -1,5 +1,5 @@
 import type { DonationConfig, WallVisibility } from '../model'
-import { wallTextReviewReason } from './text'
+import { wallTextReviewReason } from './review'
 
 export interface VisibilityClassificationInput {
   readonly amountMinor: number

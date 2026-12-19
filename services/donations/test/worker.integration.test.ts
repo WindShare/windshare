@@ -239,6 +239,14 @@ async function loginAdmin(clientIp = '198.51.100.5', origin = DONATE_ORIGIN): Pr
   return { response, setCookie, cookiePair, data }
 }
 
+async function fetchAdminDonations(cookiePair: string, query?: Record<string, string>): Promise<AdminDonationsPage> {
+  const url = new URL('/v1/admin/donations', DONATE_ORIGIN)
+  url.search = new URLSearchParams(query).toString()
+  const response = await mf.dispatchFetch(url.href, { headers: { Cookie: cookiePair } })
+  expect(response.status).toBe(200)
+  return await response.json() as AdminDonationsPage
+}
+
 describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
   it('handles crypto intent creation, NOWPayments IPN lifecycle, concurrent idempotency, and wall ETag caching', async () => {
     const initialWall = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/donations/wall`)
@@ -401,6 +409,16 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
     })
     expect(kofiRes.status).toBe(200)
 
+    const phoneDonation = await postKofiWebhook({
+      kofi_transaction_id: 'KOFI-REVIEW-1',
+      amount: '100.00',
+      currency: 'USD',
+      is_public: true,
+      from_name: 'Al\u200Dice',
+      message: '联系电话①138 1234 5678',
+    })
+    expect(phoneDonation.status).toBe(200)
+
     // Ko-fi zero-decimal currency with ".00" string amount commits with exact minor units.
     const kofiJpyRes = await postKofiWebhook({
       kofi_transaction_id: 'KOFI-JPY-1',
@@ -416,15 +434,18 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
     expect(wall.entries).toHaveLength(1)
     expect(wall.entries.some(e => e.provider === 'afdian' && e.message === '支持开源' && e.displayName === null)).toBe(true)
     expect(wall.entries.some(e => e.provider === 'kofi')).toBe(false)
+    expect(wall.topSupporters).toEqual(wall.entries)
 
-    // Inspect persisted records via admin list to verify PII stripping and zero-decimal currency handling.
     const { response: loginRes, cookiePair } = await loginAdmin()
     expect(loginRes.status).toBe(200)
-    const listRes = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/admin/donations`, {
-      headers: { Cookie: cookiePair },
-    })
-    expect(listRes.status).toBe(200)
-    const listData = await listRes.json() as AdminDonationsPage
+    const reviewPage = await fetchAdminDonations(cookiePair, { visibility: 'pending_review', q: 'Alice' })
+    expect(reviewPage.items).toMatchObject([{
+      externalId: 'KOFI-REVIEW-1',
+      displayName: 'Al\u200Dice',
+      visibility: { kind: 'pending_review', reason: 'pii_detected' },
+    }])
+
+    const listData = await fetchAdminDonations(cookiePair)
     expect(listData.items.find((item: DonationRecord) => item.externalId === 'AF-1')).toMatchObject({
       displayName: null,
       donatedAt: 1_760_000_200,
@@ -538,11 +559,7 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
     expect(outbound.afdianSponsorCalls).toBe(sponsorCallsBeforeSync + 1)
 
     // Fetch admin list and verify private_donor cannot be approved (409), while published can hide/restore.
-    const listRes = await mf.dispatchFetch(`${DONATE_ORIGIN}/v1/admin/donations`, {
-      headers: { Cookie: cookiePair },
-    })
-    expect(listRes.status).toBe(200)
-    const listData = await listRes.json() as AdminDonationsPage
+    const listData = await fetchAdminDonations(cookiePair)
     const privateItem = listData.items.find((item: DonationRecord) => item.externalId === 'KOFI-PRIV-1')
     const syncedItem = listData.items.find((item: DonationRecord) => item.externalId === 'AF-SYNC-2')
     const webhookAfdianItem = listData.items.find((item: DonationRecord) => item.externalId === 'AF-1')

@@ -214,38 +214,30 @@ function parseNonNegativeMinorLimit(value: unknown): number | null {
 }
 
 function parseConfigPatch(data: Record<string, unknown>): AdminConfigPatch | null {
-  const patch: {
-    minPublicCnyMinor?: number
-    minPublicUsdMinor?: number
-    requireManualReview?: boolean
-    cryptoCheckoutPaused?: boolean
-  } = {}
-  let changed = false
+  const fields = Object.entries(data)
+  if (fields.length === 0) return null
 
-  if ('minPublicCnyMinor' in data) {
-    const parsed = parseNonNegativeMinorLimit(data.minPublicCnyMinor)
-    if (parsed === null) return null
-    patch.minPublicCnyMinor = parsed
-    changed = true
+  const patch: { -readonly [K in keyof AdminConfigPatch]: AdminConfigPatch[K] } = {}
+  for (const [key, value] of fields) {
+    switch (key) {
+      case 'minPublicCnyMinor':
+      case 'minPublicUsdMinor': {
+        const parsed = parseNonNegativeMinorLimit(value)
+        if (parsed === null) return null
+        patch[key] = parsed
+        break
+      }
+      case 'requireManualReview':
+      case 'cryptoCheckoutPaused':
+        if (typeof value !== 'boolean') return null
+        patch[key] = value
+        break
+      default:
+        // A stale console must never save only part of an operator's settings.
+        return null
+    }
   }
-  if ('minPublicUsdMinor' in data) {
-    const parsed = parseNonNegativeMinorLimit(data.minPublicUsdMinor)
-    if (parsed === null) return null
-    patch.minPublicUsdMinor = parsed
-    changed = true
-  }
-  if ('requireManualReview' in data) {
-    if (typeof data.requireManualReview !== 'boolean') return null
-    patch.requireManualReview = data.requireManualReview
-    changed = true
-  }
-  if ('cryptoCheckoutPaused' in data) {
-    if (typeof data.cryptoCheckoutPaused !== 'boolean') return null
-    patch.cryptoCheckoutPaused = data.cryptoCheckoutPaused
-    changed = true
-  }
-
-  return changed ? patch : null
+  return patch
 }
 
 interface ValidAfdianOrderDraft {

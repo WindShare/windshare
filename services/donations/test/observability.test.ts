@@ -272,6 +272,17 @@ describe('structured observability logs on failure, fallback, and admin config p
       { nowSec: () => NOW_SEC },
     )
 
+    const before = harness.store.getConfig()
+    for (const invalid of [
+      {},
+      { moderationEnabled: true, minPublicUsdMinor: 700 },
+      { requireManualReview: true, unknown: false },
+      { minPublicCnyMinor: 1200, cryptoCheckoutPaused: 1 },
+    ]) {
+      expect((await patchConfig(invalid)).status).toBe(400)
+      expect(harness.store.getConfig()).toEqual(before)
+    }
+
     expect((await patchConfig({ requireManualReview: true, minPublicUsdMinor: 1000 })).status).toBe(200)
     expect((await patchConfig({ requireManualReview: 'invalid' })).status).toBe(400)
     failUpstream = true

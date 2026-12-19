@@ -27,7 +27,7 @@ import {
   hmacSha512Hex,
   md5Hex,
 } from '../src/verify'
-import { wallTextReviewReason } from '../src/wall/text'
+import { wallTextReviewReason } from '../src/wall/review'
 import { determineInitialVisibility } from '../src/wall/visibility'
 import { computePublicWallEtag } from '../src/wall-store'
 import { createUnreachableSuperShareNamespace } from './wall-harness'
