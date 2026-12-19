@@ -22,6 +22,7 @@ func TestOptionalLoginDoesNotBlockNativeSetup(t *testing.T) {
 	}{
 		{"guest", "https://accounts.internal/device", "", true},
 		{"owner", "https://accounts.internal/device", "aW52aXRl", false},
+		{"remote relay advertises loopback", "https://127.0.0.1:5175/device", "aW52aXRl", false},
 		{"malformed invitation", "https://accounts.example/device", "not an invitation", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

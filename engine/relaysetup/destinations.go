@@ -56,6 +56,10 @@ type destination struct {
 
 func (d destination) delegated() bool { return d.relayOrigin != d.origin }
 
+// Separate loopback listeners still have distinct origins for console consent.
+// Only a relay explicitly addressed on loopback may offer a local destination.
+func (d destination) publicDelegation() bool { return d.delegated() && !d.loopback }
+
 func (d destination) requiredGrant() string {
 	if d.delegated() {
 		return d.origin
@@ -63,8 +67,6 @@ func (d destination) requiredGrant() string {
 	return ""
 }
 
-// Local development can split the console and relay across loopback listeners.
-// It still requires consent, and a remote relay cannot opt into this exception.
 func resolveDestination(relay, target string) (destination, error) {
 	base, err := discoveryBaseURL(relay)
 	if err != nil || !secureEndpoint(base.String()) || !secureEndpoint(target) {
@@ -79,8 +81,12 @@ func resolveDestination(relay, target string) (destination, error) {
 	if err != nil {
 		return destination{}, ErrInvalidDestination
 	}
-	d := destination{relayOrigin: relayOrigin, origin: origin, loopback: base.Scheme == u.Scheme && loopbackHost(base.Hostname()) && loopbackHost(u.Hostname())}
-	if d.delegated() && !d.loopback {
+	d := destination{
+		relayOrigin: relayOrigin,
+		origin:      origin,
+		loopback:    base.Scheme == u.Scheme && loopbackHost(base.Hostname()) && loopbackHost(u.Hostname()),
+	}
+	if d.publicDelegation() {
 		if _, err := (publicdial.Policy{}).RelayOrigin(target); err != nil {
 			return destination{}, ErrInvalidDestination
 		}
@@ -92,8 +98,8 @@ func validLoginPage(relay, page string) bool {
 	if page == "" {
 		return true
 	}
-	d, err := resolveDestination(relay, page)
-	return err == nil && (!d.delegated() || !d.loopback)
+	_, err := resolveDestination(relay, page)
+	return err == nil
 }
 
 // An explicit choice constrains this invocation, including work adopted from
@@ -173,10 +179,7 @@ func (authority claimAuthority) consoleDestination() (destination, error) {
 	return d, nil
 }
 
-// The local development exception requires both ends to be loopback.
+// Only a same-origin request inherits the relay's discovery route.
 func (d destination) requiresPublicDial(relay addressConstraint) bool {
-	if d.delegated() {
-		return !d.loopback
-	}
-	return relay == publicOnly
+	return d.publicDelegation() || (!d.delegated() && relay == publicOnly)
 }

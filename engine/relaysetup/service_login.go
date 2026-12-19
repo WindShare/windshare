@@ -85,8 +85,8 @@ func (pending *PendingSetup) serviceLogin(invitation string) (*ServiceLogin, err
 	return &ServiceLogin{Status: LoginAvailable, URL: page.String(), Host: page.Host}, nil
 }
 
-// Start owner approval immediately. A delegated account site is a second
-// choice only after the resolver has screened it. Each event is immutable.
+// Only public delegations need DNS screening. The owner can approve the
+// device immediately, even while that check is pending.
 func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) (Snapshot, error) {
 	enrolled := pending.enrollment()
 	approval := func(login *ServiceLogin) Progress {
@@ -110,7 +110,7 @@ func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, s
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if !d.delegated() {
+	if !d.publicDelegation() {
 		run.emit(progress, approval(login))
 		return run.awaitCredential(ctx, pending, progress)
 	}

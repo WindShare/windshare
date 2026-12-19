@@ -23,6 +23,8 @@ func TestDestinationScope(t *testing.T) {
 		{"http://localhost:8040", "http://localhost:8040", true, false},
 		{"http://localhost:8040", "http://localhost:8041", true, true},
 		{"http://127.0.0.1:8787", "http://localhost:5174", true, true},
+		{"http://[::1]:5174", "http://[::1]:5175/device", true, true},
+		{"https://localhost:5174", "https://127.0.0.1:5175/device", true, true},
 		{"https://localhost", "http://localhost:5174", false, false},
 		{"http://127.0.0.1", "https://192.168.1.2", false, false},
 		{"https://192.168.1.50", "https://192.168.1.50/ui", true, false},
@@ -33,7 +35,7 @@ func TestDestinationScope(t *testing.T) {
 		{"https://node.example", "https://login.local/device", false, false},
 	} {
 		d, err := resolveDestination(tc.relay, tc.target)
-		if (err == nil) != tc.allowed || d.delegated() != tc.delegated || validLoginPage(tc.relay, tc.target) != (tc.allowed && !(tc.delegated && d.loopback)) {
+		if (err == nil) != tc.allowed || d.delegated() != tc.delegated || validLoginPage(tc.relay, tc.target) != tc.allowed {
 			t.Errorf("%s -> %s: %+v, %v", tc.relay, tc.target, d, err)
 		}
 	}
