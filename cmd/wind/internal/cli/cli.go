@@ -23,6 +23,7 @@ import (
 	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/builtinnetwork"
 	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/networkdoctor"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 	"github.com/windshare/windshare/internal/buildinfo"
@@ -84,6 +85,7 @@ func usageText() string {
       Validate and replace sharing defaults. --front-url saves the website address; '-' reads JSON from stdin.
 
   ` + networkcommand.DoctorSynopsis() + `
+      ` + networkcommand.DoctorHelp + `
   ` + networkcommand.SetupSynopsis() + `
 
   ` + resumecommand.RetrySynopsis + `
@@ -252,9 +254,11 @@ func (a *App) networkRunner() networkcommand.Runner {
 		service = platformsetup.New()
 	}
 	return networkcommand.Runner{
-		Service:    service,
-		Output:     a.stderrLines(),
-		JSONOutput: a.Stdout,
+		Setup:        service,
+		InspectRules: service.InspectRules,
+		Doctor:       networkdoctor.Doctor{Network: a.ensureNetwork, Settings: relayconfig.Inspect},
+		Output:       a.stderrLines(),
+		JSONOutput:   a.Stdout,
 		Interactive: func() bool {
 			return networkcommand.IsInteractive(a.Stdin, a.Stderr)
 		},

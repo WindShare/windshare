@@ -77,6 +77,46 @@ func validMirrorURL(raw string) bool {
 }
 
 func New(config Config) (*Directory, error) {
+	directory, err := openDirectory(context.Background(), config)
+	if err != nil {
+		return nil, err
+	}
+	go directory.run()
+	return directory, nil
+}
+
+// ProbeSnapshot reads the same signed history as a transfer. Neither accepting
+// the embedded snapshot nor refreshing expired data may advance the on-disk
+// rollback cursor for a diagnostic invocation.
+func ProbeSnapshot(ctx context.Context, config Config) (nodedirectory.Snapshot, error) {
+	memory := &MemoryCache{}
+	if config.Cache != nil {
+		record, err := config.Cache.Load(ctx)
+		if err != nil {
+			return nodedirectory.Snapshot{}, blocked(TrustStateUnreadable, err)
+		}
+		memory.record = record.clone()
+	}
+	config.Cache = memory
+	directory, err := openDirectory(ctx, config)
+	if err != nil {
+		return nodedirectory.Snapshot{}, err
+	}
+	defer directory.cancel()
+	if snapshot, usable := directory.Snapshot(); usable {
+		return snapshot, nil
+	}
+	if err := directory.tryMirrors(ctx, &refreshCycle{done: make(chan struct{})}); err != nil {
+		return nodedirectory.Snapshot{}, err
+	}
+	snapshot, usable := directory.Snapshot()
+	if !usable {
+		return nodedirectory.Snapshot{}, nodedirectory.ErrExpired
+	}
+	return snapshot, nil
+}
+
+func openDirectory(parent context.Context, config Config) (*Directory, error) {
 	if config.Network == "" || len(config.Mirrors)+len(config.FallbackMirrors) > MaximumMirrors {
 		return nil, blocked(InvalidConfiguration, nodedirectory.ErrFormat)
 	}
@@ -109,7 +149,7 @@ func New(config Config) (*Directory, error) {
 	if config.Order == nil {
 		config.Order = rand.Perm
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	directory := &Directory{
 		config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}),
 		scheduleChanged: make(chan struct{}, 1), aliasChanged: make(chan struct{}),
@@ -143,7 +183,6 @@ func New(config Config) (*Directory, error) {
 			return nil, err
 		}
 	}
-	go directory.run()
 	return directory, nil
 }
 

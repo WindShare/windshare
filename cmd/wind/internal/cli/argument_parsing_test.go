@@ -158,7 +158,7 @@ func TestArgumentParsingReportsActionableDiagnostics(t *testing.T) {
 		{
 			name:       "invalid doctor network boolean",
 			args:       []string{"doctor", "network", "--json=maybe"},
-			wantPrefix: "doctor network: --json requires a boolean value (true or false)\nUsage: wind doctor network [--json]\n",
+			wantPrefix: "doctor network: --json requires a boolean value (true or false)\nUsage: wind doctor network [--probe] [--json]\n",
 			wantExact:  true,
 		},
 		{

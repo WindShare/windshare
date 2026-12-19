@@ -14,11 +14,11 @@ import (
 	"golang.org/x/term"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
+	"github.com/windshare/windshare/engine/networkdoctor"
 	"github.com/windshare/windshare/internal/platformsetup"
 )
 
-type Service interface {
-	Check(context.Context) platformsetup.Report
+type SetupService interface {
 	Setup(context.Context, platformsetup.RuleAction, bool) (platformsetup.Operation, platformsetup.Report)
 	Skip() error
 	// SupportsSetup reports whether this host can apply executable firewall
@@ -27,13 +27,16 @@ type Service interface {
 }
 
 type Runner struct {
-	Service     Service
-	Output      command.LineOutput
-	JSONOutput  io.Writer
-	Interactive func() bool
+	Setup        SetupService
+	InspectRules func(context.Context) *platformsetup.Report
+	Doctor       networkdoctor.Doctor
+	Output       command.LineOutput
+	JSONOutput   io.Writer
+	Interactive  func() bool
 }
 
 var (
+	probeOption          = command.Option{Name: "probe"}
 	jsonOption           = command.Option{Name: "json"}
 	skipOption           = command.Option{Name: "skip"}
 	removeOption         = command.Option{Name: "remove"}
@@ -41,7 +44,7 @@ var (
 )
 
 func DoctorSynopsis() string {
-	return command.Name + " doctor network [" + jsonOption.Syntax() + "]"
+	return command.Name + " doctor network [" + probeOption.Syntax() + "] [" + jsonOption.Syntax() + "]"
 }
 
 func SetupSynopsis() string {
@@ -77,7 +80,7 @@ func (runner Runner) command(cmd string) command.Node {
 		Name:        cmd,
 		UnknownNoun: "target",
 		Output:      runner.Output,
-		Usage:       func() { command.WriteLines(runner.Output, networkUsage(cmd)) },
+		Usage:       func() { runner.writeUsage(cmd) },
 		Subcommands: []command.Node{
 			command.Leaf(command.LeafSpec{
 				Name: "network",
@@ -114,11 +117,11 @@ func (runner Runner) runNetworkTarget(ctx context.Context, cmd string, args []st
 		runner.writeLine("%s network: %v", cmd, command.ErrOutputUnavailable)
 		return command.ExitFailure
 	}
-	if runner.Service == nil {
-		runner.Service = platformsetup.New()
-	}
 	if cmd == "doctor" {
-		return runner.runDoctor(ctx, options.jsonOutput)
+		return runner.runDoctor(ctx, options)
+	}
+	if runner.Setup == nil {
+		runner.Setup = platformsetup.New()
 	}
 	if options.skip {
 		return runner.runSkip(cmd, options.jsonOutput)
@@ -126,19 +129,8 @@ func (runner Runner) runNetworkTarget(ctx context.Context, cmd string, args []st
 	return runner.runSetup(ctx, cmd, options)
 }
 
-func (runner Runner) runDoctor(ctx context.Context, jsonOutput bool) command.ExitCode {
-	report := runner.Service.Check(ctx)
-	if err := runner.report("doctor", report, nil, jsonOutput); err != nil {
-		return command.ExitFailure
-	}
-	if report.InspectionError != "" || report.PreferenceError != "" {
-		return command.ExitFailure
-	}
-	return command.ExitOK
-}
-
 func (runner Runner) runSkip(cmd string, jsonOutput bool) command.ExitCode {
-	if err := runner.Service.Skip(); err != nil {
+	if err := runner.Setup.Skip(); err != nil {
 		runner.writeLine("Network preference: %v", err)
 		return command.ExitFailure
 	}
@@ -162,7 +154,7 @@ func (runner Runner) runSetup(ctx context.Context, cmd string, options networkOp
 	// Windows asks for consent, and redirected/CI execution never opens a prompt.
 	// Unsupported platforms cannot apply rules, so the Windows-specific consent
 	// text would only confuse the later OperationUnsupported result.
-	if !options.jsonOutput && runner.Service.SupportsSetup() {
+	if !options.jsonOutput && runner.Setup.SupportsSetup() {
 		if options.remove {
 			runner.writeLine("Remove this executable's WindShare firewall rules.")
 		} else {
@@ -171,7 +163,7 @@ func (runner Runner) runSetup(ctx context.Context, cmd string, options networkOp
 	}
 	// Elevation depends on the host's raw terminal handles, not its line sink.
 	allowElevation := !options.noninteractive && !options.jsonOutput && runner.Interactive != nil && runner.Interactive()
-	operation, report := runner.Service.Setup(ctx, action, allowElevation)
+	operation, report := runner.Setup.Setup(ctx, action, allowElevation)
 	if err := runner.report(cmd, report, &operation, options.jsonOutput); err != nil {
 		return command.ExitFailure
 	}
@@ -181,7 +173,7 @@ func (runner Runner) runSetup(ctx context.Context, cmd string, options networkOp
 	return command.ExitOK
 }
 
-type networkOptions struct{ skip, remove, noninteractive, jsonOutput bool }
+type networkOptions struct{ probe, skip, remove, noninteractive, jsonOutput bool }
 
 type networkParseError struct {
 	label string
@@ -200,9 +192,16 @@ func (err networkParseError) Error() string {
 
 func (err networkParseError) Unwrap() error { return err.cause }
 
+func (runner Runner) writeUsage(cmd string) {
+	command.WriteLines(runner.Output, networkUsage(cmd))
+	if cmd == "doctor" {
+		runner.writeLine("%s", DoctorHelp)
+	}
+}
+
 func (runner Runner) reportParseError(cmd string, err error) command.ExitCode {
 	if errors.Is(err, command.ErrHelp) {
-		runner.writeLine("%s", networkUsage(cmd))
+		runner.writeUsage(cmd)
 		return command.ExitOK
 	}
 	if parsed, ok := errors.AsType[networkParseError](err); ok {
@@ -221,6 +220,9 @@ func parseNetworkTargetArgs(cmd string, args []string) (networkOptions, error) {
 	label := cmd + " network"
 	flags := command.NewFlagSet(label)
 	flags.BoolVar(&options.jsonOutput, false, jsonOption)
+	if cmd == "doctor" {
+		flags.BoolVar(&options.probe, false, probeOption)
+	}
 	if cmd == "setup" {
 		flags.BoolVar(&options.skip, false, skipOption)
 		flags.BoolVar(&options.remove, false, removeOption)
@@ -261,6 +263,11 @@ func (runner Runner) report(cmd string, report platformsetup.Report, operation *
 	if operation != nil {
 		runner.writeLine("Rule operation: %s%s", operation.State, parenthesized(operation.Detail))
 	}
+	runner.displayRules(report)
+	return nil
+}
+
+func (runner Runner) displayRules(report platformsetup.Report) {
 	runner.writeLine("Executable: %s\nSetup choice: %s\nConfigured executable: %s\nScope: %s\nGlobal rules: not evaluated", report.Executable, report.Preference.Choice, report.Preference.Executable, platformsetup.InspectionScope)
 	if report.PreferenceError != "" {
 		runner.writeLine("Preference: unknown (%s)", report.PreferenceError)
@@ -277,7 +284,6 @@ func (runner Runner) report(cmd string, report platformsetup.Report, operation *
 	if report.SuggestSetup() {
 		runner.writeLine("Configure: %s setup network", command.Name)
 	}
-	return nil
 }
 
 func (runner Runner) writeLine(format string, args ...any) {

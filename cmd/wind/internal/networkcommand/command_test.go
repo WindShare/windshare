@@ -29,9 +29,9 @@ type fakeService struct {
 	supportsSetup         bool
 }
 
-func (service *fakeService) Check(context.Context) platformsetup.Report {
+func (service *fakeService) InspectRules(context.Context) *platformsetup.Report {
 	service.checks++
-	return service.report
+	return &service.report
 }
 func (service *fakeService) Setup(_ context.Context, action platformsetup.RuleAction, elevation bool) (platformsetup.Operation, platformsetup.Report) {
 	service.setups++
@@ -69,7 +69,7 @@ func TestCommandsKeepReadingPreferenceAndMutationIndependent(t *testing.T) {
 		{"setup", nil, 0, 0, 0, false, 0, command.ExitUsage},
 	} {
 		service := &fakeService{supportsSetup: true, operation: platformsetup.Operation{State: platformsetup.RulesApplied}}
-		runner := Runner{Service: service, Output: &recordedLines{}, JSONOutput: io.Discard, Interactive: func() bool { return true }}
+		runner := Runner{Setup: service, InspectRules: service.InspectRules, Output: &recordedLines{}, JSONOutput: io.Discard, Interactive: func() bool { return true }}
 		code := runner.Run(t.Context(), test.command, test.args)
 		if code != test.code || service.checks != test.checks || service.setups != test.setups || service.skips != test.skips || service.elevation != test.elevation || service.action != test.action {
 			t.Fatalf("%s %v: code=%d, service=%+v", test.command, test.args, code, service)
@@ -80,18 +80,18 @@ func TestCommandsKeepReadingPreferenceAndMutationIndependent(t *testing.T) {
 func TestCommandFailuresRemainSeparateFromPolicyVerdicts(t *testing.T) {
 	for _, state := range []platformsetup.OperationState{platformsetup.AuthorizationDeclined, platformsetup.PermissionRequired, platformsetup.OperationFailed, platformsetup.OperationUnsupported} {
 		service := &fakeService{supportsSetup: state != platformsetup.OperationUnsupported, operation: platformsetup.Operation{State: state, Detail: "failure"}}
-		runner := Runner{Service: service, Output: &recordedLines{}}
+		runner := Runner{Setup: service, InspectRules: service.InspectRules, Output: &recordedLines{}}
 		if code := runner.Run(t.Context(), "setup", []string{"network"}); code != command.ExitFailure || service.elevation {
 			t.Fatal(state, code)
 		}
 	}
 	for _, report := range []platformsetup.Report{{InspectionError: "read failed"}, {PreferenceError: "unreadable"}} {
-		runner := Runner{Service: &fakeService{report: report}, Output: &recordedLines{}}
+		runner := Runner{InspectRules: (&fakeService{report: report}).InspectRules, Output: &recordedLines{}}
 		if code := runner.Run(t.Context(), "doctor", []string{"network"}); code != command.ExitFailure {
 			t.Fatal(code)
 		}
 	}
-	runner := Runner{Service: &fakeService{skipErr: errors.New("disk full")}, Output: &recordedLines{}}
+	runner := Runner{Setup: &fakeService{skipErr: errors.New("disk full")}, Output: &recordedLines{}}
 	if code := runner.Run(t.Context(), "setup", []string{"network", "--skip"}); code != command.ExitFailure {
 		t.Fatal(code)
 	}
@@ -105,7 +105,7 @@ func TestJSONReportPreservesEvidenceOnItsOwnStream(t *testing.T) {
 		Status: platformsetup.PolicyRestricted, Reason: platformsetup.ExplicitBlock,
 		Rules: []platformsetup.Rule{{Name: "company policy", Action: platformsetup.Block}},
 	}}}}
-	runner := Runner{Service: service, Output: &human, JSONOutput: &machine}
+	runner := Runner{Setup: service, InspectRules: service.InspectRules, Output: &human, JSONOutput: &machine}
 	if code := runner.Run(t.Context(), "doctor", []string{"network", "--json"}); code != command.ExitOK {
 		t.Fatal(code)
 	}
@@ -145,7 +145,7 @@ func TestNetworkCommandReportsActionableParseDiagnostics(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var lines recordedLines
-			runner := Runner{Service: &fakeService{}, Output: &lines}
+			runner := Runner{Setup: &fakeService{}, Output: &lines}
 			if code := runner.Run(t.Context(), tc.cmd, tc.args); code != command.ExitUsage {
 				t.Fatalf("code=%d lines=%q", code, lines)
 			}
@@ -179,7 +179,7 @@ func TestNetworkJSONFailsClosedOnUnavailableOrFailingOutput(t *testing.T) {
 			t.Run(tc.cmd+"/"+strings.Join(tc.args, "_"), func(t *testing.T) {
 				var human recordedLines
 				service := &fakeService{supportsSetup: true, operation: platformsetup.Operation{State: platformsetup.RulesApplied}}
-				runner := Runner{Service: service, Output: &human}
+				runner := Runner{Setup: service, InspectRules: service.InspectRules, Output: &human}
 				if code := runner.Run(t.Context(), tc.cmd, tc.args); code != command.ExitFailure {
 					t.Fatalf("code=%d want=%d output=%q", code, command.ExitFailure, human)
 				}
@@ -207,7 +207,7 @@ func TestNetworkJSONFailsClosedOnUnavailableOrFailingOutput(t *testing.T) {
 				var human recordedLines
 				service := &fakeService{supportsSetup: true, operation: platformsetup.Operation{State: platformsetup.RulesApplied}}
 				runner := Runner{
-					Service:    service,
+					Setup: service, InspectRules: service.InspectRules,
 					Output:     &human,
 					JSONOutput: failingWriter{err: errors.New("broken pipe")},
 				}
@@ -225,7 +225,7 @@ func TestNetworkJSONFailsClosedOnUnavailableOrFailingOutput(t *testing.T) {
 		var human recordedLines
 		var machine bytes.Buffer
 		service := &fakeService{}
-		runner := Runner{Service: service, Output: &human, JSONOutput: &machine}
+		runner := Runner{Setup: service, InspectRules: service.InspectRules, Output: &human, JSONOutput: &machine}
 		if code := runner.Run(t.Context(), "setup", []string{"network", "--skip", "--json"}); code != command.ExitOK {
 			t.Fatalf("code=%d human=%q", code, human)
 		}

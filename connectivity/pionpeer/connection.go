@@ -14,6 +14,7 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
 	pion "github.com/pion/webrtc/v4"
+	"github.com/windshare/windshare/connectivity/hoststun"
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
@@ -71,7 +72,7 @@ type Connection struct {
 	release     func()
 	request     AttemptConfig
 	mapped      []MappedEndpoint
-	mux         hostPortDiscovery
+	mux         hoststun.Binding
 	candidateMu sync.Mutex
 	candidates  candidateDispatch
 	closed      bool

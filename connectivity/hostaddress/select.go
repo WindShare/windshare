@@ -1,4 +1,5 @@
-package nativepeer
+// Package hostaddress selects the bounded local addresses used by native ICE paths.
+package hostaddress
 
 import (
 	"cmp"
@@ -58,15 +59,34 @@ type orderedAddressBuckets struct {
 	fallback []addressBucketKey
 }
 
+// Candidate retains interface ownership even when the same IP is present
+// on two adapters. Socket allocation only needs the IP projection.
+type Candidate struct {
+	IP             netip.Addr
+	InterfaceIndex int
+}
+
+func Candidates(addresses []networkstate.Address, routes []networkstate.Route) []Candidate {
+	return selectValues(addresses, routes, func(ip netip.Addr, index int) Candidate {
+		return Candidate{IP: ip, InterfaceIndex: index}
+	})
+}
+
+func Select(addresses []networkstate.Address, routes []networkstate.Route) []netip.Addr {
+	return selectValues(addresses, routes, func(ip netip.Addr, _ int) netip.Addr { return ip })
+}
+
 // Allocation is bounded before opening sockets. Routed, LAN, and VPN buckets
 // interleave across interface/family so one multi-IP NIC cannot starve IPv6 or
 // overlays; unrouted host-local virtual switches only consume leftover slots.
-func selectAddresses(addresses []networkstate.Address, routes []networkstate.Route) []netip.Addr {
+func selectValues[T any](addresses []networkstate.Address, routes []networkstate.Route, project func(netip.Addr, int) T) []T {
 	eligible := filterEligibleAddresses(addresses)
 	routeMetrics := indexDefaultRoutes(routes)
 	groups, bucketClass := groupAddressBuckets(eligible)
 	ordered := orderAddressBuckets(groups, bucketClass, routeMetrics)
-	return interleaveBucketAddresses(ordered, groups, len(eligible))
+	result := make([]T, 0, min(len(eligible), socketauthority.MaxAddressesPerPath))
+	result = appendInterleavedBuckets(result, ordered.primary, groups, project)
+	return appendInterleavedBuckets(result, ordered.fallback, groups, project)
 }
 
 func filterEligibleAddresses(addresses []networkstate.Address) []networkstate.Address {
@@ -199,22 +219,13 @@ func compareBucketInfo(a, b addressBucketInfo) int {
 	return cmp.Compare(a.key.index, b.key.index)
 }
 
-func interleaveBucketAddresses(
-	ordered orderedAddressBuckets,
-	groups map[addressBucketKey][]netip.Addr,
-	total int,
-) []netip.Addr {
-	result := make([]netip.Addr, 0, min(total, socketauthority.MaxAddressesPerPath))
-	result = appendInterleavedBuckets(result, ordered.primary, groups, socketauthority.MaxAddressesPerPath)
-	return appendInterleavedBuckets(result, ordered.fallback, groups, socketauthority.MaxAddressesPerPath)
-}
-
-func appendInterleavedBuckets(
-	result []netip.Addr,
+func appendInterleavedBuckets[T any](
+	result []T,
 	buckets []addressBucketKey,
 	groups map[addressBucketKey][]netip.Addr,
-	limit int,
-) []netip.Addr {
+	project func(netip.Addr, int) T,
+) []T {
+	const limit = socketauthority.MaxAddressesPerPath
 	if len(buckets) == 0 || len(result) >= limit {
 		return result
 	}
@@ -222,7 +233,7 @@ func appendInterleavedBuckets(
 		added := false
 		for _, key := range buckets {
 			if round < len(groups[key]) {
-				result = append(result, groups[key][round])
+				result = append(result, project(groups[key][round], key.index))
 				added = true
 			}
 			if len(result) == limit {

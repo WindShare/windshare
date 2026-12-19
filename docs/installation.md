@@ -95,10 +95,32 @@ If macOS Gatekeeper blocks a manually downloaded browser archive before notarize
 
 The standalone Linux relay server is published separately as `wsrelay-vX.Y.Z-linux-amd64.tar.gz` and `wsrelay-vX.Y.Z-linux-arm64.tar.gz` (Windows relay builds are source-only). For server operation see [wsrelay deployment](../scripts/deploy/wsrelay/README.md). The source bundle contains its deployment scripts and templates.
 
+## Network diagnostics
+
+```sh
+wind doctor network          # Local interface, route and firewall evidence
+wind doctor network --probe  # Also check sockets, STUN and relay WebSocket upgrades
+```
+
+On Windows, Linux and macOS the default check stays local and never elevates.
+Linux reports UFW and firewalld state when readable. Missing tools or permission
+do not establish whether incoming traffic is allowed.
+
+`--probe` opens temporary UDP/TCP sockets and contacts trusted STUN services and
+enabled relays. Automatic mode may refresh the signed node directory in memory.
+The OS may prompt about listening sockets. No share, account or gateway mapping
+is created. The probe checks neither sharing authorization nor peer reachability.
+Use `-v` during a transfer for connection policy, selected ICE pairs and actual
+content paths. Automatic mode allows direct and relay traffic in parallel.
+
+Add `--json` for all candidate addresses and individual results on stdout.
+A completed check can report failed or skipped probes with exit code zero.
+Inspection, configuration and output errors fail the command.
+
 ## Windows CLI network setup
 
 ```powershell
-wind doctor network            # Inspect this executable's inbound rules; never elevates
+wind doctor network            # Includes this executable's inbound rules
 wind setup network             # Configure this executable's UDP/TCP rules
 wind setup network --skip      # Stop reminders; leave firewall rules unchanged
 ```

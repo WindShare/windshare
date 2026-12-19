@@ -1,6 +1,7 @@
 package humanoutput
 
 import (
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -8,6 +9,60 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/diagnostics"
 )
+
+// Admission explains policy, a selected ICE pair explains transport, and
+// ContentPathSelected alone describes which paths delivered useful data.
+func connectionEvidence(record diagnostics.Record, symbols Symbols) (terminalcanvas.Line, bool) {
+	fields := record.Payload()
+	var message string
+	switch record.Name() {
+	case "receive_admission_decision":
+		if fields.Get("terminal_owner").Text() == "resume_failure" {
+			message = "Relay content could not resume."
+			break
+		}
+		switch fields.Get("trigger").Text() {
+		case "relay_only_policy":
+			message = "Relay-only mode disables direct connections."
+		case "auto_policy":
+			message = "Automatic mode allows relay data while direct paths connect or transfer in parallel."
+		case "peer_failed", "peer_detached":
+			if fields.Get("terminal_owner").Text() == "p2p_unavailable" {
+				message = "Direct path unavailable. P2P-only mode disallows relay data."
+			}
+		}
+	case "native_connectivity":
+		pair := fields.Get("selected_pair")
+		if pair.Present() {
+			message = formatSelectedPair(pair)
+		}
+	}
+	if message == "" {
+		return terminalcanvas.Line{}, false
+	}
+	return statusLine(symbols.Path, escapedDisplay(message), terminalcanvas.StyleMuted), true
+}
+
+func formatSelectedPair(pair diagnostics.Value) string {
+	local, remote := pair.Get("local_type").Text(), pair.Get("remote_type").Text()
+	label := "ICE selected"
+	if local == "relay" || remote == "relay" {
+		label += " TURN relay"
+	}
+	protocol := strings.ToUpper(pair.Get("protocol").Text())
+	if ip, err := netip.ParseAddr(pair.Get("local_address").Text()); err == nil {
+		if ip.Unmap().Is4() {
+			protocol += " IPv4"
+		} else {
+			protocol += " IPv6"
+		}
+	}
+	message := label + ": " + protocol + " (" + local + " to " + remote + ")"
+	if rtt := pair.Get("pair_rtt_ms").Uint(); rtt > 0 {
+		message += ", " + strconv.FormatUint(rtt, 10) + " ms RTT"
+	}
+	return message
+}
 
 func formatPeerAttempt(record diagnostics.Record, symbols Symbols) terminalcanvas.Line {
 	f := record.Payload()

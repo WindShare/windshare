@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/pionpeer"
@@ -25,7 +26,7 @@ func (n *NativePeerConnectivity) selectProfileLocked(snapshot networkstate.Snaps
 		pool = n.config.Pool()
 	}
 	v4, v6 := false, false
-	for _, a := range selectAddresses(snapshot.Addresses(), snapshot.Routes()) {
+	for _, a := range hostaddress.Select(snapshot.Addresses(), snapshot.Routes()) {
 		v4 = v4 || a.Is4()
 		v6 = v6 || a.Is6()
 	}

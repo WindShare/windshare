@@ -1,0 +1,183 @@
+package networkdoctor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/windshare/windshare/connectivity/icepolicy"
+	"github.com/windshare/windshare/connectivity/networkstate"
+	"github.com/windshare/windshare/connectivity/socketauthority"
+	"github.com/windshare/windshare/engine/networkconfig"
+	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/engine/relayprofile"
+)
+
+type state networkstate.State
+
+func (s state) Snapshot(ctx context.Context) (networkstate.State, error) {
+	return networkstate.State(s), ctx.Err()
+}
+
+func TestLocalUsesTransferSelectionWithoutLoadingTargets(t *testing.T) {
+	private := netip.MustParseAddr("192.168.1.10")
+	vpn := netip.MustParseAddr("100.64.0.1")
+	source := state{
+		Addresses: []networkstate.Address{
+			{IP: netip.MustParseAddr("198.18.0.2"), Class: networkstate.ClassVPN, InterfaceIndex: 3},
+			{IP: netip.MustParseAddr("fe80::1"), InterfaceIndex: 1},
+			{IP: vpn, InterfaceIndex: 2, Class: networkstate.ClassVPN},
+			{IP: private, InterfaceIndex: 1, InterfaceName: "wifi"},
+		}, Routes: []networkstate.Route{{Family: 4, InterfaceIndex: 1}},
+	}
+	d := Doctor{Source: source, Settings: func() (relayconfig.Config, error) { panic("local inspection read relay settings") }, Network: func() (*networkconfig.Config, error) { panic("network loaded") }}
+	r := d.Run(t.Context(), false)
+	if len(r.Checks) != 0 || r.Active || r.Error != "" || len(r.Addresses) != 2 || r.Addresses[0].IP != private || !r.Addresses[0].DefaultRoute || r.Addresses[1].IP != vpn {
+		t.Fatalf("local inspection: %+v", r)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if r := d.Run(ctx, true); r.Error != "canceled" || len(r.Checks) != 0 {
+		t.Fatal(r)
+	}
+}
+
+func TestInvalidSettingsDoNotFallBackToPublicServices(t *testing.T) {
+	d := Doctor{Source: state{}, Network: func() (*networkconfig.Config, error) { panic("network loaded") }, Settings: func() (relayconfig.Config, error) {
+		return relayconfig.Config{}, errors.New("settings contain secret")
+	}}
+	if r := d.Run(t.Context(), true); r.Error != "configuration_unavailable" || len(r.Checks) > 0 {
+		t.Fatal(r)
+	}
+}
+
+func TestSelectedRelayUpgradeDoesNotRegisterOrLeakQuery(t *testing.T) {
+	var calls atomic.Int32
+	closed := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Query().Get("share_id") == "" || r.Header.Get("Authorization") != "" {
+			t.Error("invalid probe headers or routing")
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			closed <- err
+			return
+		}
+		defer conn.CloseNow()
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		if _, _, err := conn.Read(ctx); err == nil || ctx.Err() != nil {
+			closed <- errors.New("client sent application data or left socket open")
+			return
+		}
+		closed <- nil
+	}))
+	defer server.Close()
+	address := server.URL + "?ticket=private-query"
+	d := Doctor{Source: state{}, Network: func() (*networkconfig.Config, error) { panic("selected relays must not refresh directory") }, Settings: func() (relayconfig.Config, error) {
+		return relayconfig.Config{ConfiguredOnly: true, Profiles: []relayprofile.Candidate{{PublicURL: address}}, ActiveRelays: []string{address}}, nil
+	}}
+	report := d.Run(t.Context(), true)
+	if report.Error != "" || calls.Load() != 1 || len(report.Checks) != 4 || report.Checks[3].Kind != Relay || report.Checks[3].Status != Passed {
+		t.Fatal(report)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(report)
+	if strings.Contains(string(data), "private-query") {
+		t.Fatal("probe disclosed endpoint query")
+	}
+}
+
+func TestRelayFailureDoesNotFollowRedirect(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Redirect(w, r, "/other", http.StatusFound)
+	}))
+	defer server.Close()
+	got := probeRelay(t.Context(), server.URL)
+	if got.Status != Failed || got.Reason != "websocket_rejected" || calls.Load() != 1 {
+		t.Fatal(got, calls.Load())
+	}
+}
+
+func TestSocketLifetimeAndOptionalTCPFailure(t *testing.T) {
+	addresses := []Address{{IP: netip.MustParseAddr("127.0.0.1")}}
+	plan := probePlan{}
+	var udp net.Addr
+	result := plan.probeSockets(t.Context(), addresses, socketauthority.Config{
+		ListenPacket: func(network, address string) (net.PacketConn, error) {
+			c, err := net.ListenPacket(network, address)
+			if err == nil {
+				udp = c.LocalAddr()
+			}
+			return c, err
+		},
+		ListenTCP: func(string, string) (net.Listener, error) { return nil, os.ErrPermission },
+	})
+	if result[0].Status != Passed || result[1].Reason != "permission_denied" || result[2].Reason != "no_stun" {
+		t.Fatal(result)
+	}
+	reused, err := net.ListenPacket("udp4", udp.String())
+	if err != nil {
+		t.Fatal("probe retained socket", err)
+	}
+	reused.Close()
+	result = plan.probeSockets(t.Context(), addresses, socketauthority.Config{
+		ListenPacket: func(string, string) (net.PacketConn, error) { return nil, os.ErrPermission },
+		ListenTCP:    func(string, string) (net.Listener, error) { panic("TCP opened after UDP failure") },
+	})
+	if result[0].Reason != "permission_denied" || result[1].Status != Skipped || result[2].Status != Skipped {
+		t.Fatal(result)
+	}
+}
+
+type testBinding struct{}
+
+func (testBinding) DiscoverXORMappedAddr(_ context.Context, local netip.AddrPort, _ *net.UDPAddr, _ time.Duration) (netip.AddrPort, error) {
+	if local.Addr().Is4() {
+		return netip.AddrPort{}, context.DeadlineExceeded
+	}
+	return local, nil
+}
+
+func TestSTUNIndependentFamilyEvidence(t *testing.T) {
+	pool, err := icepolicy.NewICEEndpointPool([]icepolicy.Endpoint{
+		{ID: "v4", Family: "ipv4", URL: "stun:192.0.2.1:3478", Enabled: true, Trust: "local"},
+		{ID: "v6", Family: "ipv6", URL: "stun:[2001:db8::1]:3478", Enabled: true, Trust: "local"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	endpoints := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.2:1"), netip.MustParseAddrPort("192.0.2.3:1"), netip.MustParseAddrPort("[2001:db8::2]:1")}
+	checks := probeSTUN(t.Context(), testBinding{}, endpoints, pool)
+	if len(checks) != 2 || checks[0].Reason != "timeout" || checks[0].Local != "192.0.2.2" || checks[1].Status != Passed {
+		t.Fatal(checks)
+	}
+}
+
+func TestAddressOnMultipleInterfacesKeepsRouteOwnership(t *testing.T) {
+	ip := netip.MustParseAddr("192.168.1.1")
+	d := Doctor{Source: state{Addresses: []networkstate.Address{
+		{IP: ip, InterfaceIndex: 1, InterfaceName: "virtual", Class: networkstate.ClassVirtual},
+		{IP: ip, InterfaceIndex: 2, InterfaceName: "wifi", Class: networkstate.ClassWiFi},
+	}, Routes: []networkstate.Route{{Family: 4, InterfaceIndex: 2}}}}
+	r := d.Run(t.Context(), false)
+	if len(r.Addresses) != 2 || r.Addresses[0].Interface != "wifi" || !r.Addresses[0].DefaultRoute || r.Addresses[1].Interface != "virtual" || r.Addresses[1].DefaultRoute {
+		t.Fatal(r)
+	}
+}
