@@ -1,6 +1,6 @@
 use super::contention::{Candidates, Episodes, Grants, Pressure, PublicTurn, Sample};
 use super::handoff::{Destination, WriterId};
-use super::limits::Limits;
+use super::priority_ledger::PriorityLedger;
 use super::{
     Bandwidth, Key, MAX_FRAME, MAX_SESSIONS, PrioritySpan, Reclassification, Service, WritePermit,
     WriteWindow,
@@ -61,7 +61,7 @@ pub(super) struct State {
     candidates: Candidates,
     grants: Grants,
     episodes: Episodes,
-    pub(super) limits: Limits,
+    pub(super) ledger: PriorityLedger,
     pub(super) pending_priority: Vec<PrioritySpan>,
 }
 
@@ -80,7 +80,7 @@ impl State {
             candidates: Candidates::default(),
             grants: Grants::default(),
             episodes: Episodes::default(),
-            limits: Limits::default(),
+            ledger: PriorityLedger::default(),
             pending_priority: Vec::new(),
         }
     }
@@ -127,7 +127,7 @@ impl State {
         second: u64,
     ) -> Vec<Reclassification> {
         let revision = access.class_revision();
-        if !self.limits.take_change()
+        if !self.ledger.take_change()
             && self.classified == second
             && self.class_revision == revision
         {
@@ -135,20 +135,19 @@ impl State {
         }
         if self.classified != second {
             access.expire_quotas(second);
-            self.limits.expire(second);
+            self.ledger.expire(second);
         }
         let mut reclassified = Vec::new();
         let classify = access.classifier();
         for lane in self.lanes.values_mut() {
             let principal = lane.attribution.principal(lane.session.0);
-            let (to, allowance) = self.limits.classify(classify(lane.attribution), second);
-            lane.class = to;
-            if let Some(from) = self.scheduler.reclassify(principal, to) {
+            let decision = self.ledger.classify(classify(lane.attribution), second);
+            lane.class = decision.class();
+            if let Some(from) = self.scheduler.reclassify(principal, lane.class) {
                 reclassified.push(Reclassification {
                     principal,
                     from,
-                    to,
-                    allowance,
+                    decision,
                     applied_at: second,
                 });
             }
@@ -304,7 +303,7 @@ impl State {
             accounts,
             self.grants.finish(),
             |span, output| {
-                self.limits.debit(span, output);
+                self.ledger.debit(span, output);
             },
         )
     }
@@ -334,7 +333,7 @@ impl State {
             &[],
             PublicTurn::Waiting,
             |span, output| {
-                self.limits.debit(span, output);
+                self.ledger.debit(span, output);
             },
         )
     }
@@ -342,7 +341,7 @@ impl State {
     pub(super) fn checkpoint_priority(&mut self, at: Sample) -> Vec<PrioritySpan> {
         let tail = self
             .episodes
-            .checkpoint(at, |span, output| self.limits.debit(span, output));
+            .checkpoint(at, |span, output| self.ledger.debit(span, output));
         self.pending_priority.extend(tail);
         std::mem::take(&mut self.pending_priority)
     }

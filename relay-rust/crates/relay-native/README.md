@@ -73,10 +73,13 @@ previous grant, including peers' turns while the account stayed writable. Queuei
 alone is free. Losing contention, blocking or a scheduler outage breaks continuity.
 After 150 ms of service the entire burst counts. A quiet second separates bursts.
 
-Local exhaustion moves an account to Standard. A receipt settles only its batch
-and carries updated balances even after a share stops. A covering status prevents
-double counting while a lost receipt is retried. Exhausted data or a stale allowance
-gives Lowest. Completed socket writes count toward daily data. Blocks and revocations
+The ledger reserves local service until a receipt or covering status settles its
+batch. A balance drop can also reflect overlapping service on another node, even
+before dispatch. It reduces the current reservation without settling the batch.
+Local or confirmed priority exhaustion gives Standard. Exhausted data or a stale
+allowance gives Lowest. Registration logs show `policy_class`. Governor logs
+show `effective_class`, `authority_allowance` and `reason`.
+Completed socket writes count toward daily data. Blocks and revocations
 govern access.
 
 The reporter flushes due usage every minute. With a backlog it waits five seconds

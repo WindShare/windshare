@@ -7,21 +7,21 @@ const ISSUER: [u8; 32] = [7; 32];
 impl Governor {
     pub(in crate::node) fn test_class(&self, attribution: Attribution, now: u64) -> Class {
         let mut state = self.state.lock().unwrap();
-        state.limits.bind(self.usage.reporting_issuer().unwrap());
+        state.ledger.bind(self.usage.reporting_issuer().unwrap());
         state
-            .limits
+            .ledger
             .classify(self.access.classifier()(attribution), now)
-            .0
+            .class()
     }
 
     pub(in crate::node) fn test_record_service(&self, span: PrioritySpan) {
         let mut state = self.state.lock().unwrap();
         let State {
-            limits,
+            ledger,
             pending_priority,
             ..
         } = &mut *state;
-        limits.debit(span, pending_priority);
+        ledger.debit(span, pending_priority);
         drop(state);
     }
 }

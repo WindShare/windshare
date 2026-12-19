@@ -3,7 +3,7 @@ use crate::node::access::{Authorization, Bearer, Policy, Service, TrustedIssuer}
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
 use windshare_relay_access::{
-    entitlement::{DAY_SECONDS, ENTITLEMENT_LIFETIME, Entitlement},
+    entitlement::{Allowance, DAY_SECONDS, ENTITLEMENT_LIFETIME, Entitlement},
     ticket::Ticket,
     trust::Generation,
 };
@@ -97,12 +97,14 @@ fn governor_reclassification_updates_class_once_per_transition() {
             [Reclassification {
                 principal: attribution.principal(key.0),
                 from,
-                to,
-                allowance: Some(allowance),
+                decision: SchedulingDecision::Authority(allowance),
                 applied_at: now
             }]
         );
-        log_reclassifications(reclassified);
+        for effect in reclassified {
+            assert_eq!(effect.decision.class(), to);
+            effect.log();
+        }
         assert_eq!(state.refresh_classes(&access, now), NO_CHANGES);
     }
     drop(state);
@@ -194,8 +196,7 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
         [Reclassification {
             principal,
             from: Class::Lowest,
-            to: Class::Priority,
-            allowance: Some(Allowance::Available),
+            decision: SchedulingDecision::Authority(Allowance::Available),
             applied_at: now
         }]
     );
@@ -232,8 +233,7 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
         [Reclassification {
             principal,
             from: Class::Priority,
-            to: Class::Standard,
-            allowance: Some(Allowance::PrioritySpent),
+            decision: SchedulingDecision::Authority(Allowance::PrioritySpent),
             applied_at: now + 1
         }]
     );

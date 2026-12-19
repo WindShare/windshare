@@ -1,12 +1,14 @@
 //! Node-wide pacing, with one fair scheduling identity for both session directions.
+mod classification;
 mod contention;
 mod handoff;
-mod limits;
 mod pacing;
 mod preemption;
+mod priority_ledger;
 mod scheduling;
 
 use crate::connection::{WritePermit, WriteWindow};
+use classification::{Reclassification, SchedulingDecision};
 use handoff::WriterId;
 use scheduling::State;
 
@@ -24,11 +26,9 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Notify, time::Instant};
-use windshare_relay_access::{
-    AccountId, Attribution, Issuer, Principal,
-    entitlement::{Allowance, Class, DAY_SECONDS},
-    usage::UsageRecord,
-};
+#[cfg(test)]
+use windshare_relay_access::entitlement::Class;
+use windshare_relay_access::{AccountId, Attribution, Issuer, Principal, usage::UsageRecord};
 use windshare_relay_core::{flow::FlowKey, sessions::SessionKey};
 
 const TICK: Duration = Duration::from_millis(5);
@@ -66,15 +66,6 @@ pub struct Governor {
 pub struct LaneLease {
     id: u64,
     governor: Governor,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct Reclassification {
-    principal: Principal,
-    from: Class,
-    to: Class,
-    allowance: Option<Allowance>,
-    applied_at: u64,
 }
 
 impl Governor {
@@ -129,8 +120,9 @@ impl Governor {
         } else {
             Vec::new()
         };
+        let exhausted = state.ledger.take_exhaustions();
         drop(state);
-        log_reclassifications(effects);
+        log_effects(effects, exhausted);
         if change.changed {
             tracing::info!(
                 event = "governor_capacity_changed",
@@ -177,9 +169,20 @@ impl Governor {
     ) -> Option<LaneLease> {
         let mut state = self.state.lock().expect("governor");
         let policy = self.access.classifier()(attribution);
-        let class = state.limits.classify(policy, super::now().unsigned_abs()).0;
-        let id = state.register(Key::from(flow.session()), attribution, class, wake, window)?;
+        let now = super::now().unsigned_abs();
+        let decision = state.ledger.classify(policy, now);
+        let key = Key::from(flow.session());
+        let id = state.register(key, attribution, decision.class(), wake, window)?;
         drop(state);
+        if let Principal::Account { issuer, account } = attribution.principal(key.0) {
+            tracing::debug!(
+                event = "governor_lane_registered",
+                ?issuer, ?account, lane = id, applied_at = now,
+                authority_allowance = ?decision.authority_allowance(),
+                effective_class = ?decision.class(),
+                reason = decision.reason(),
+            );
+        }
         Some(LaneLease {
             id,
             governor: self.clone(),
@@ -228,8 +231,9 @@ impl Governor {
         if !was_waiting && state.waiting() {
             self.wake.notify_one();
         }
+        let exhausted = state.ledger.take_exhaustions();
         drop(state);
-        log_reclassifications(effects);
+        log_effects(effects, exhausted);
         log_preemption(preemption);
         grant
     }
@@ -244,7 +248,7 @@ impl Governor {
         before_grant: impl FnOnce(&mut State),
     ) -> Vec<Reclassification> {
         let meter = self.usage.reporting_issuer().map(|issuer| {
-            state.limits.bind(issuer);
+            state.ledger.bind(issuer);
             (issuer, sample)
         });
         let reclassified = state.refresh_classes(&self.access, sample.utc.as_secs());
@@ -259,7 +263,11 @@ impl Governor {
         // Publishing after unlocking on every grant lets a report overtake its tail.
         let spans = {
             let mut state = self.state.lock().expect("governor");
-            state.checkpoint_priority(Sample::now(Instant::now()))
+            let spans = state.checkpoint_priority(Sample::now(Instant::now()));
+            let exhausted = state.ledger.take_exhaustions();
+            drop(state);
+            log_effects(Vec::new(), exhausted);
+            spans
         };
         if !spans.is_empty() {
             self.usage.record_priority(&spans);
@@ -273,11 +281,11 @@ impl Governor {
         seq: u64,
         records: &[UsageRecord],
     ) {
-        let batch = limits::Dispatch::from_records(slot, seq, records);
+        let batch = priority_ledger::Dispatch::from_records(slot, seq, records);
         self.state
             .lock()
             .expect("governor")
-            .limits
+            .ledger
             .dispatch(issuer, batch);
     }
 
@@ -285,7 +293,7 @@ impl Governor {
         self.state
             .lock()
             .expect("governor")
-            .limits
+            .ledger
             .finish(issuer, slot);
     }
 
@@ -298,7 +306,7 @@ impl Governor {
         let issuer = update.authority.generation.issuer;
         let mut state = self.state.lock().expect("governor");
         self.access.apply_access_update(update, now)?;
-        state.limits.finish(issuer, slot);
+        state.ledger.finish(issuer, slot);
         drop(state);
         Ok(())
     }
@@ -316,7 +324,7 @@ impl Governor {
         let mut state = self.state.lock().expect("governor");
         self.access.apply_access_update(update, now)?;
         state
-            .limits
+            .ledger
             .observe_status(issuer, acknowledged_seq, balances);
         drop(state);
         Ok(())
@@ -341,8 +349,9 @@ impl Governor {
         let preemption = state.pacing.observe_wire(&self.egress, sample.monotonic);
         let effects = self.schedule_locked(&mut state, None, sample, |_| {});
         let waiting = state.waiting();
+        let exhausted = state.ledger.take_exhaustions();
         drop(state);
-        log_reclassifications(effects);
+        log_effects(effects, exhausted);
         log_preemption(preemption);
         waiting
     }
@@ -363,35 +372,12 @@ fn log_preemption(transition: Option<preemption::Transition>) {
     }
 }
 
-fn log_reclassifications(reclassified: Vec<Reclassification>) {
-    for Reclassification {
-        principal,
-        from,
-        to,
-        allowance,
-        applied_at,
-    } in reclassified
-    {
-        if let Principal::Account { issuer, account } = principal {
-            tracing::info!(
-                event = "governor_principal_reclassified",
-                ?issuer,
-                ?account,
-                day = applied_at / DAY_SECONDS,
-                applied_at,
-                ?from,
-                ?to,
-                ?allowance,
-            );
-        } else {
-            tracing::info!(
-                event = "governor_principal_reclassified",
-                ?principal,
-                ?from,
-                ?to,
-                applied_at,
-            );
-        }
+fn log_effects(effects: Vec<Reclassification>, exhausted: Vec<priority_ledger::Exhaustion>) {
+    for effect in effects {
+        effect.log();
+    }
+    for event in exhausted {
+        event.log();
     }
 }
 
@@ -408,8 +394,9 @@ impl Drop for LaneLease {
         } else {
             Vec::new()
         };
+        let exhausted = state.ledger.take_exhaustions();
         drop(state);
-        log_reclassifications(effects);
+        log_effects(effects, exhausted);
     }
 }
 
