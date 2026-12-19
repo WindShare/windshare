@@ -543,7 +543,7 @@ func TestRetainedDiscardCloseSkipsPostCloseSnapshot(t *testing.T) {
 	mu.Lock()
 	closingStarted = true
 	mu.Unlock()
-	if err := app.close(); err != nil {
+	if err := app.close().Err; err != nil {
 		t.Fatalf("close: %v", err)
 	}
 

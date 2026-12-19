@@ -289,7 +289,7 @@ func TestHostDesktopReceiveFullStackOverWebSocket(t *testing.T) {
 	}
 	defer func() {
 		srv.close()
-		if closeErr := app.close(); closeErr != nil {
+		if closeErr := app.close().Err; closeErr != nil {
 			t.Errorf("app.close: %v", closeErr)
 		}
 	}()
@@ -613,14 +613,14 @@ func TestHostDesktopReceiveCrossRestartPartialResume(t *testing.T) {
 	waitSnapshotCondition(t, app1, func(s Snapshot) bool {
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPaused && s.Receives[0].CanDiscard && !s.Receives[0].CanDismiss
 	})
-	if err := app1.close(); err != nil {
+	if err := app1.close().Err; err != nil {
 		t.Fatalf("app1 close: %v", err)
 	}
 
 	// Process 2 (fresh host simulating app restart): scan retained ops, open link, resume without re-selecting!
 	app2 := buildHost("run-2", 0, nil)
 	t.Cleanup(func() {
-		if closeErr := app2.close(); closeErr != nil {
+		if closeErr := app2.close().Err; closeErr != nil {
 			t.Errorf("app2 close: %v", closeErr)
 		}
 	})

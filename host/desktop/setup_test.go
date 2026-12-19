@@ -139,7 +139,7 @@ func TestShutdownWithdrawsLateAdmissionBeforeEngineClose(t *testing.T) {
 	if task.Snapshot().State != engine.TaskStopping {
 		t.Fatal("late share survived shutdown until engine close")
 	}
-	if err := a.close(); err != nil {
+	if err := a.close().Err; err != nil {
 		t.Fatal(err)
 	}
 	if reason := task.Snapshot().Result.StopReason; reason != engine.ApplicationClosed {
@@ -174,7 +174,7 @@ func TestShutdownWithdrawsLiveSharesBeforeRevokingEnrollment(t *testing.T) {
 		t.Fatal(reply.Error)
 	}
 	<-entered
-	if err := a.close(); err != nil {
+	if err := a.close().Err; err != nil {
 		t.Fatal(err)
 	}
 	if !revoked || task.Snapshot().Result.StopReason != engine.ApplicationClosed {
@@ -199,7 +199,7 @@ func TestShutdownCancelsAndJoinsSetupWithoutLateAdmission(t *testing.T) {
 	awaitShare(t, a, "operation", func(s Share) bool { return s.State == AwaitingNetwork })
 	a.execute(setupRequest())
 	<-entered
-	if err := a.close(); err != nil {
+	if err := a.close().Err; err != nil {
 		t.Fatal(err)
 	}
 	select {

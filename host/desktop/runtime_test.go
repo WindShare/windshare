@@ -46,11 +46,10 @@ func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.
 		view.Error.ConfigFailure.Path != missingConfig {
 		t.Fatalf("missing configuration failure = %+v", view.Error)
 	}
-	if err := host.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := host.Close(); err != nil {
-		t.Fatal(err)
+	for attempt := range 2 {
+		if result := host.Close(); !result.Released || result.Err != nil {
+			t.Fatalf("close attempt %d = %+v", attempt+1, result)
+		}
 	}
 	if conn, err := net.DialTimeout("tcp", host.Endpoint.Address, time.Second); err == nil {
 		conn.Close()
@@ -61,7 +60,7 @@ func TestHostReadinessAndJoinedShutdownAreIndependentOfConfiguration(t *testing.
 		t.Fatal(err)
 	}
 	defer func() {
-		if err := host.Close(); err != nil {
+		if err := host.Close().Err; err != nil {
 			t.Error(err)
 		}
 	}()
@@ -113,7 +112,7 @@ func TestHostRetainsSelectionWhenEngineCannotPlanNetwork(t *testing.T) {
 	if reply := host.app.execute(Request{Command: "cancel", OperationID: "operation"}); reply.Error != nil || reply.Snapshot.Shares[0].Result.Outcome != OutcomeCancelled {
 		t.Fatal("blocked creation cannot be cancelled", reply)
 	}
-	if err := host.Close(); err != nil {
+	if err := host.Close().Err; err != nil {
 		t.Fatal(err)
 	}
 	matches, err := filepath.Glob(filepath.Join(host.Endpoint.LogDirectory, "host-*.jsonl"))
@@ -147,7 +146,7 @@ func TestUnavailableLogStorageDoesNotPreventSharingHostStartup(t *testing.T) {
 	if host.Endpoint.LogDirectory != "" || host.app.snapshot().SenderTrace != SenderTraceUnavailable {
 		t.Fatal("host advertised tracing without log storage")
 	}
-	if err := host.Close(); err != nil {
+	if err := host.Close().Err; err != nil {
 		t.Fatal(err)
 	}
 }
@@ -203,7 +202,7 @@ func TestHostStartRoutesRelayEnrollmentThroughEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := host.Close(); err != nil {
+		if err := host.Close().Err; err != nil {
 			t.Error(err)
 		}
 	})
@@ -243,7 +242,7 @@ func TestHostRecordsDiagnosticStreamDropsOnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	host.diagnostics.Sink().Lost("test_source", 5)
-	if err := host.Close(); err != nil {
+	if err := host.Close().Err; err != nil {
 		t.Fatal(err)
 	}
 	matches, err := filepath.Glob(filepath.Join(host.Endpoint.LogDirectory, "host-*.jsonl"))

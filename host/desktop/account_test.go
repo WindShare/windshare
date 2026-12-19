@@ -400,7 +400,7 @@ func TestAccountCommandReplayAndShutdownOwnOneCancelableOperation(t *testing.T) 
 	if result := app.execute(Request{Command: "list"}); result.Error != nil || !result.Snapshot.active() {
 		t.Fatal("account work blocked host snapshots or lost activity")
 	}
-	if err := app.close(); err != nil {
+	if err := app.close().Err; err != nil {
 		t.Fatal(err)
 	}
 	if service.calls.Load() != 1 {

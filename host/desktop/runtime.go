@@ -44,7 +44,7 @@ type Host struct {
 	diagnostics    *diagnostics.Stream
 	diagnosticDone chan struct{}
 	closeOnce      sync.Once
-	closeErr       error
+	closeResult    CloseResult
 }
 
 // Start boots the desktop host with an explicit network configuration and
@@ -201,32 +201,28 @@ func (h *Host) stopDiagnostics() {
 	<-h.diagnosticDone
 }
 
-func (h *Host) closeEngine() error {
-	err := h.app.close()
+func (h *Host) closeEngine() CloseResult {
+	result := h.app.close()
 	h.stopDiagnostics()
 	if logErr := h.log.Close(); logErr != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "host.log_closed session_id=%s error=%v\n", h.Endpoint.SessionID, logErr)
 	}
-	return err
+	return result
 }
 
-// A remote enrollment can fail to revoke after all local owners have joined.
-// Keep that failure visible without treating local teardown faults as safe.
-type enrollmentCleanupError struct{ error }
-
-// ReleasedAfterClose reports whether a completed Host.Close established that a
-// successor can start. An unknown or combined error carries no release proof.
-func ReleasedAfterClose(err error) bool {
-	_, enrollmentOnly := err.(*enrollmentCleanupError)
-	return err == nil || enrollmentOnly
+// CloseResult separates local ownership from cleanup failures. Only Released
+// authorizes a successor, even when an enrollment could not be cancelled.
+type CloseResult struct {
+	Released bool
+	Err      error
 }
 
 // Close returns only after the control workers, engine, and log writer join.
-func (h *Host) Close() error {
+func (h *Host) Close() CloseResult {
 	h.closeOnce.Do(func() {
 		h.app.beginShutdown()
 		h.server.close()
-		h.closeErr = h.closeEngine()
+		h.closeResult = h.closeEngine()
 	})
-	return h.closeErr
+	return h.closeResult
 }

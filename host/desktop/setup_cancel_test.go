@@ -102,7 +102,7 @@ func TestShutdownWaitsForEnrollmentCancellation(t *testing.T) {
 	a.execute(request)
 	<-entered
 	done := make(chan error, 1)
-	go func() { done <- a.close() }()
+	go func() { done <- a.close().Err }()
 	<-cleanup
 	select {
 	case <-done:

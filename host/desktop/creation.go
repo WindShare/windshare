@@ -177,27 +177,35 @@ func (a *Application) validateFrontendAdmission(operationID, explicitFrontend st
 	return nil
 }
 
+func admissionStopReason(cause error) StopReason {
+	switch {
+	case cause == nil:
+		return NoStopReason
+	case errors.Is(cause, engine.ErrApplicationClosed):
+		return ApplicationClosed
+	default:
+		return Cancelled
+	}
+}
+
 func (a *Application) completeAdmission(ctx context.Context, op *operation, phase operationPhase) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	op.phase = phase
-	// The first cancellation wins even if shutdown overlaps a user cancellation.
-	shutdown := errors.Is(context.Cause(ctx), engine.ErrApplicationClosed)
+	// The context retains the first cause even if shutdown followed a user cancellation.
+	reason := admissionStopReason(context.Cause(ctx))
 	if current, ok := phase.(running); ok {
-		if shutdown {
+		switch reason {
+		case ApplicationClosed:
 			current.task.StopForShutdown()
-		} else if ctx.Err() != nil {
+		case Cancelled:
 			current.task.Cancel()
 		}
 		a.deps.log("host.share_created", map[string]string{"operation_id": op.id, "task_id": string(current.task.ID())})
 		a.readers.Add(1)
 		go a.observe(op.id, current.task)
 	} else {
-		if ctx.Err() != nil {
-			reason := Cancelled
-			if shutdown {
-				reason = ApplicationClosed
-			}
+		if reason != NoStopReason {
 			op.phase = terminal{result: Completion{Outcome: OutcomeCancelled, StopReason: reason}}
 		}
 		op.cancel(nil)

@@ -223,7 +223,7 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	}
 	defer func() {
 		srv.close()
-		if closeErr := app.close(); closeErr != nil {
+		if closeErr := app.close().Err; closeErr != nil {
 			t.Errorf("app.close: %v", closeErr)
 		}
 	}()

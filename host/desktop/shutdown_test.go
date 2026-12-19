@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,7 +60,7 @@ func TestShutdownDuringShareStartPreservesFirstStopReason(t *testing.T) {
 				t.Error("task did not stop before admission returned")
 			}
 			close(release)
-			if err := a.close(); err != nil {
+			if err := a.close().Err; err != nil {
 				t.Fatal(err)
 			}
 			result, err := current.Wait(context.Background())
@@ -69,20 +70,73 @@ func TestShutdownDuringShareStartPreservesFirstStopReason(t *testing.T) {
 		})
 	}
 }
-func TestReleaseRequiresJoinedEngineEvenWithEnrollmentFailure(t *testing.T) {
-	for _, engineErr := range []error{nil, errors.New("local resource still held")} {
-		a := newApplication("session", dependencies{
-			close: func(context.Context) error { return engineErr },
-			log:   func(string, any) {},
+
+func TestAdmissionWithoutTaskPreservesFirstStopReason(t *testing.T) {
+	for _, first := range []StopReason{Cancelled, ApplicationClosed} {
+		t.Run(string(first), func(t *testing.T) {
+			a, _, _ := fixture(t)
+			entered, release := make(chan struct{}), make(chan struct{})
+			a.deps.start = func(context.Context, engine.ShareRequest) (shareTask, error) {
+				close(entered)
+				<-release
+				return nil, engine.ErrNetworkUnavailable
+			}
+			a.execute(createRequest())
+			<-entered
+			cancel := Request{Command: "cancel", OperationID: "operation"}
+			if first == Cancelled {
+				a.execute(cancel)
+				a.beginShutdown()
+			} else {
+				a.beginShutdown()
+				a.execute(cancel)
+			}
+			close(release)
+			a.work.Wait()
+			share := a.snapshot().Shares[0]
+			if share.Result == nil || share.Result.Outcome != OutcomeCancelled || share.Result.StopReason != first {
+				t.Fatalf("late admission = %+v, want cancellation by %s", share, first)
+			}
 		})
-		a.beginShutdown()
-		a.setup = SetupView{State: "cancel_failed", Error: &Failure{Message: "enrollment failed"}}
-		err := a.close()
-		if err == nil || ReleasedAfterClose(err) != (engineErr == nil) {
-			t.Fatalf("engine = %v, close = %v, released = %v", engineErr, err, ReleasedAfterClose(err))
-		}
-		if engineErr != nil && !errors.Is(err, engineErr) {
-			t.Fatalf("lost engine error: %v", err)
-		}
+	}
+}
+
+func TestCloseSeparatesEngineReleaseFromEnrollmentCleanup(t *testing.T) {
+	engineErr := errors.New("local resource still held")
+	const enrollmentFailure = "enrollment cancellation failed"
+	for _, tc := range []struct {
+		name             string
+		engineErr        error
+		enrollmentFailed bool
+		wantReleased     bool
+	}{
+		{"clean", nil, false, true},
+		{"enrollment only", nil, true, true},
+		{"engine only", engineErr, false, false},
+		{"both", engineErr, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApplication("session", dependencies{
+				close: func(context.Context) error { return tc.engineErr },
+				log:   func(string, any) {},
+			})
+			a.beginShutdown()
+			if tc.enrollmentFailed {
+				a.setup = SetupView{State: "cancel_failed", Error: &Failure{Message: enrollmentFailure}}
+			}
+			result := a.close()
+			if result.Released != tc.wantReleased {
+				t.Fatalf("close = %+v, want released %v", result, tc.wantReleased)
+			}
+			if tc.engineErr == nil && !tc.enrollmentFailed && result.Err != nil {
+				t.Fatalf("clean close returned %v", result.Err)
+			}
+			if errors.Is(result.Err, engineErr) != (tc.engineErr != nil) {
+				t.Fatalf("engine error mismatch: %v", result.Err)
+			}
+			if strings.Contains(errorText(result.Err), enrollmentFailure) != tc.enrollmentFailed {
+				t.Fatalf("enrollment error mismatch: %v", result.Err)
+			}
+		})
 	}
 }
