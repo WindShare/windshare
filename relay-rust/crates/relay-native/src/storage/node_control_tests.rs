@@ -158,6 +158,42 @@ fn next_usage_batch_uses_queue_index_and_preserves_fifo_order_across_clock_steps
 }
 
 #[test]
+fn backlog_sample_is_bounded_per_issuer_and_ages_the_fifo_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("node.db"));
+    db.initialize_control(0).unwrap();
+    let batch = records(1, 0, 123);
+    let bytes = u64::try_from(serde_json::to_vec(&batch).unwrap().len()).unwrap();
+    db.enqueue_usage(ISSUER_B, NODE, 1, std::slice::from_ref(&batch))
+        .unwrap();
+    assert_eq!(db.usage_backlog(ISSUER_A).unwrap(), None);
+
+    let head = db
+        .enqueue_usage(ISSUER_A, NODE, 100, std::slice::from_ref(&batch))
+        .unwrap();
+    let limit = usize::try_from(BACKLOG_SAMPLE_LIMIT).unwrap();
+    db.enqueue_usage(ISSUER_A, NODE, 90, &vec![batch; limit])
+        .unwrap();
+    let sample = db.usage_backlog(ISSUER_A).unwrap().unwrap();
+    assert_eq!(sample.head_slot, head);
+    assert_eq!(sample.head_created_at, 100);
+    assert_eq!(sample.batches, BACKLOG_SAMPLE_LIMIT);
+    assert_eq!(sample.record_bytes, bytes * u64::from(BACKLOG_SAMPLE_LIMIT));
+    assert!(sample.truncated);
+
+    db.sync_usage_cursor(ISSUER_A, 0).unwrap();
+    let NextUsageBatch::Ready(pending) = db.next_usage_batch(ISSUER_A, NODE).unwrap() else {
+        panic!("expected a stamped batch");
+    };
+    db.acknowledge_usage(ISSUER_A, pending.slot, pending.seq.get())
+        .unwrap();
+    let remaining = db.usage_backlog(ISSUER_A).unwrap().unwrap();
+    assert!(!remaining.truncated);
+    assert_eq!(remaining.batches, BACKLOG_SAMPLE_LIMIT);
+    assert_eq!(remaining.head_created_at, 90);
+}
+
+#[test]
 fn superseded_stamped_batches_are_quarantined_without_blocking_newer_usage() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("node.db");

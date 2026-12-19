@@ -149,6 +149,31 @@ impl Reporter {
         Ok(true)
     }
 
+    pub(super) async fn log_usage_backlog(
+        &self,
+        now: u64,
+        schedule: &super::reporting::ReportSchedule,
+    ) -> Result<()> {
+        let store = self.store.clone();
+        let issuer = self.authority.issuer()?;
+        let backlog = tokio::task::spawn_blocking(move || store.usage_backlog(issuer)).await??;
+        if let Some(backlog) = backlog {
+            tracing::info!(
+                event = "usage_backlog",
+                node = ?self.signing_key.verifying_key().to_bytes(),
+                ?issuer,
+                head_slot = backlog.head_slot,
+                head_age_secs = now.saturating_sub(backlog.head_created_at),
+                queued_batches = backlog.batches,
+                queued_record_bytes = backlog.record_bytes,
+                truncated = backlog.truncated,
+                waiting_for_cursor = schedule.is_waiting_for_cursor(),
+                retry_attempts = schedule.usage_attempts(),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) async fn needs_cursor_bootstrap(&self) -> Result<bool> {
         let issuer = self.authority.issuer()?;
         let store = self.store.clone();

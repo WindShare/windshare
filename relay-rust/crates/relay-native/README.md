@@ -79,6 +79,11 @@ double counting while a lost receipt is retried. Exhausted data or a stale allow
 gives Lowest. Completed socket writes count toward daily data. Blocks and revocations
 govern access.
 
+The reporter flushes due usage every minute. With a backlog it waits five seconds
+after each successful reply. Failures back off independently. The `usage_backlog`
+event reports head age, batch count and stored record bytes. With `truncated=true`,
+counts and bytes cover only the first 64 queued batches.
+
 REGISTER acknowledgements follow committed SQLite receipts. STOP intent survives restart through cleanup.
 The relay retains the final receipt for 24 hours and reclaims expired rows in batches.
 Schema v9 requires a fresh node database (which resets local contribution policy and

@@ -154,11 +154,11 @@ async fn timeout_backoffs_and_drain_pacing_measure_from_completion() {
 
     clock.set_elapsed(Duration::from_secs(18));
     reporter.step_reports(&mut schedule, &signals, &clock).await;
-    // Usage finishes at +25s -> 10s drain pacing lands at +35s; recovered status finishes at +26s -> +86s.
+    // Start the healthy drain delay at the usage acknowledgement, before status completes.
     assert_eq!(clock.instant(), clock.at(Duration::from_secs(26)));
     assert_eq!(
         schedule.next_usage(),
-        Some(clock.at(Duration::from_secs(35)))
+        Some(clock.at(Duration::from_secs(30)))
     );
     assert_eq!(schedule.next_status(), clock.at(Duration::from_secs(86)));
     server.abort();
@@ -178,9 +178,9 @@ async fn lookup_cooldown_and_backoff_measure_from_completion_across_slow_awaits(
     let t0 = Instant::now();
     let clock = AdvancingClock::new(t0, wall0);
     let signals = crate::node::usage::sync::SyncSignals::default();
-    let mut schedule = no_jitter_schedule(t0);
+    // Align the second batch with the lookup deadline to exercise both awaits in one beat.
+    let mut schedule = no_jitter_schedule(t0).with_drain_interval(Duration::from_secs(10));
 
-    // Initial beat delivers batch 1 (next_usage = +10s) and refreshes status (next_status = +60s).
     reporter.step_reports(&mut schedule, &signals, &clock).await;
     assert_eq!(
         schedule.next_usage(),
@@ -257,7 +257,7 @@ async fn inflight_expiring_account_is_not_dropped_by_stale_wall_clock() {
     let t0 = Instant::now();
     let clock = AdvancingClock::new(t0, wall_start);
     let signals = crate::node::usage::sync::SyncSignals::default();
-    let mut schedule = no_jitter_schedule(t0);
+    let mut schedule = no_jitter_schedule(t0).with_drain_interval(Duration::from_secs(10));
     reporter.step_reports(&mut schedule, &signals, &clock).await;
 
     let account_a = account_attribution(issuer, 41);
@@ -380,6 +380,59 @@ async fn healthy_housekeeping_and_status_stay_phase_aligned_despite_http_latency
 }
 
 #[tokio::test]
+async fn healthy_delivery_clears_each_bursty_minute_before_the_next_flush() {
+    // Replay the batch pressure of 128 priority accounts bursting every 40 ms
+    // without building hundreds of thousands of intervals in the local suite.
+    const BATCHES: usize = 8;
+    const ACK_LATENCY: Duration = Duration::from_secs(2);
+    let wall = crate::node::now().unsigned_abs();
+    let start = Instant::now();
+    let clock = AdvancingClock::new(start, wall);
+    let mut authority = FakeAuthority::new(wall, u64::MAX, false);
+    let network = clock.clone();
+    authority.on_request = Some(Box::new(move |kind| {
+        if kind == "usage" {
+            network.advance(ACK_LATENCY);
+        }
+    }));
+    let state = Arc::new(Mutex::new(authority));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, account) = cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let issuer = reporter.authority.issuer().unwrap();
+    store.sync_usage_cursor(issuer, 0).unwrap();
+    let signals = sync::SyncSignals::default();
+    let mut schedule = ReportSchedule::new(start);
+
+    for minute in 0..3 {
+        let beat = minute * REPORT_INTERVAL_SECONDS;
+        // The last batch must wake an idle schedule through the real periodic flush.
+        enqueue_batches(&store, &reporter, [9; 16], wall + beat, BATCHES - 1);
+        reporter.node.usage.record(
+            account,
+            usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+            wall + beat,
+        );
+        let boundary = clock.at(Duration::from_secs(beat + REPORT_INTERVAL_SECONDS));
+        for _ in 0..BATCHES {
+            let due = schedule.next_deadline();
+            assert!(due >= clock.instant() && due < boundary);
+            clock.set_elapsed(due - start);
+            reporter.step_reports(&mut schedule, &signals, &clock).await;
+        }
+        assert!(clock.instant() < boundary);
+        assert!(!store.has_pending_usage(issuer).unwrap());
+        assert_eq!(schedule.next_usage(), None);
+        assert_eq!(schedule.next_deadline(), boundary);
+    }
+    let delivered = state.lock().unwrap();
+    assert_eq!(delivered.seen_seqs.len(), 3 * BATCHES);
+    assert_eq!(delivered.status_builds.len(), 3);
+    drop(delivered);
+    server.abort();
+}
+
+#[tokio::test]
 async fn slow_usage_crossing_status_deadline_does_not_preempt_housekeeping_flush() {
     let wall0 = crate::node::now().unsigned_abs();
     let state = Arc::new(Mutex::new(FakeAuthority::new(
@@ -398,18 +451,7 @@ async fn slow_usage_crossing_status_deadline_does_not_preempt_housekeeping_flush
     let t0 = Instant::now();
     let clock = AdvancingClock::new(t0, wall0);
     let signals = crate::node::usage::sync::SyncSignals::default();
-    let mut schedule = ReportSchedule::with_policies(
-        t0,
-        BackoffPolicy {
-            drain_interval: Duration::from_secs(58),
-            jitter_enabled: false,
-            ..BackoffPolicy::FAST_RETRY
-        },
-        BackoffPolicy {
-            jitter_enabled: false,
-            ..BackoffPolicy::STATUS_HEARTBEAT
-        },
-    );
+    let mut schedule = no_jitter_schedule(t0).with_drain_interval(Duration::from_secs(58));
 
     // Beat 0 delivers batch 1 (next_usage = +58s) and aligns housekeeping/status at +60s.
     reporter.step_reports(&mut schedule, &signals, &clock).await;

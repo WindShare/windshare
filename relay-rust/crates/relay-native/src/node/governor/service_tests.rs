@@ -215,7 +215,7 @@ struct Transfer {
     bytes: u64,
     first: Option<u64>,
     last: u64,
-    metered: u64,
+    service: Vec<PrioritySpan>,
 }
 
 fn rotate<const N: usize>(
@@ -261,7 +261,7 @@ fn rotate<const N: usize>(
     spans.extend(state.close_contention(sample(start, duration_ms)));
     for span in spans {
         let index = usize::from(span.account[0] - 1);
-        transfers[index].metered += span.end_ms - span.start_ms;
+        span.append(&mut transfers[index].service);
     }
     transfers
 }
@@ -269,10 +269,16 @@ fn rotate<const N: usize>(
 fn assert_continuous(transfer: &Transfer, duration_ms: u64) {
     // The first and final partial rounds need not line up with the measurement window.
     let confirmed = transfer.last - transfer.first.unwrap();
+    let [span] = transfer.service.as_slice() else {
+        panic!(
+            "one continuous transfer yielded {} disjoint intervals",
+            transfer.service.len()
+        );
+    };
+    let metered = span.end_ms - span.start_ms;
     assert!(
-        (confirmed..=duration_ms).contains(&transfer.metered),
-        "continuous for {confirmed} ms, metered {} ms",
-        transfer.metered
+        (confirmed..=duration_ms).contains(&metered),
+        "continuous for {confirmed} ms, metered {metered} ms"
     );
 }
 
@@ -292,6 +298,14 @@ fn changing_grant_batching_does_not_punch_holes_in_service() {
             assert_eq!(transfer.bytes, 400_000);
             assert_continuous(&transfer, 1_200);
         }
+    }
+}
+
+#[test]
+fn continuous_contention_stays_compact_across_many_accounts() {
+    // Cross a publication boundary without simulating a whole billing minute.
+    for transfer in rotate([15_625; 128], 62_500_000, 1_200, 5) {
+        assert_continuous(&transfer, 1_200);
     }
 }
 

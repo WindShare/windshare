@@ -1,6 +1,6 @@
 use super::{
     super::Runtime,
-    backoff::{AuthorityError, Backoff, BackoffPolicy, FailureClass, parse_retry_after},
+    backoff::{AuthorityError, Backoff, BackoffPolicy, parse_retry_after},
     lookup::{LookupAction, LookupSchedule},
     outbox::{BatchDelivery, FlushMode},
     sync::SyncSignals,
@@ -24,6 +24,10 @@ use windshare_relay_access::{
 };
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+const REPORT_INTERVAL: Duration = Duration::from_secs(super::REPORT_INTERVAL_SECONDS);
+// Eight batches per minute under bursty contention leave 2.5 s per
+// acknowledgement at this pace. An empty outbox has no polling deadline.
+const HEALTHY_DRAIN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Provides monotonic and wall-clock samples so reporting steps measure post-await
 /// backoffs, cooldowns, and stale-quota checks against elapsed time instead of a
@@ -118,7 +122,6 @@ pub(super) struct ReportSchedule {
     usage_backoff: Backoff,
     authority_recoveries: u64,
     drain_interval: Duration,
-    status_interval: Duration,
 }
 
 impl ReportSchedule {
@@ -143,9 +146,14 @@ impl ReportSchedule {
             status_backoff: Backoff::new(status),
             usage_backoff: Backoff::new(usage),
             authority_recoveries: 0,
-            drain_interval: usage.drain_interval,
-            status_interval: status.status_interval,
+            drain_interval: HEALTHY_DRAIN_INTERVAL,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn with_drain_interval(mut self, interval: Duration) -> Self {
+        self.drain_interval = interval;
+        self
     }
 
     pub(super) fn next_deadline(&self) -> Instant {
@@ -163,10 +171,7 @@ impl ReportSchedule {
         } else {
             UsageSchedule::Idle
         };
-        // A verified signed usage reply proves authority reachability, so wake a
-        // backed-off status heartbeat promptly unless status failed with 4xx rejection.
-        self.status_backoff.is_active()
-            && self.status_backoff.last_failure() != Some(FailureClass::Rejected)
+        self.status_backoff.can_retry_on_recovery()
     }
 
     #[cfg(test)]
@@ -184,7 +189,6 @@ impl ReportSchedule {
         self.usage.due()
     }
 
-    #[cfg(test)]
     pub(super) const fn is_waiting_for_cursor(&self) -> bool {
         matches!(self.usage, UsageSchedule::WaitingForCursor)
     }
@@ -194,7 +198,6 @@ impl ReportSchedule {
         self.next_status
     }
 
-    #[cfg(test)]
     pub(super) const fn usage_attempts(&self) -> u32 {
         self.usage_backoff.attempts()
     }
@@ -347,7 +350,7 @@ impl Reporter {
         let beat_start = clock.instant();
         let housekeeping_due = beat_start >= schedule.next_housekeeping;
         if housekeeping_due {
-            schedule.next_housekeeping = beat_start + schedule.status_interval;
+            schedule.next_housekeeping = beat_start + REPORT_INTERVAL;
             self.flush_due_into_schedule(schedule, clock).await;
         }
 
@@ -362,7 +365,8 @@ impl Reporter {
             {
                 schedule.usage_backoff.reset();
                 schedule.usage = UsageSchedule::WaitingForCursor;
-                self.finish_housekeeping(housekeeping_due, clock).await;
+                self.finish_housekeeping(housekeeping_due, schedule, clock)
+                    .await;
                 return;
             }
             schedule.usage = UsageSchedule::Scheduled(clock.instant());
@@ -392,7 +396,8 @@ impl Reporter {
                 .await;
         }
         self.attempt_lookup(schedule, clock).await;
-        self.finish_housekeeping(housekeeping_due, clock).await;
+        self.finish_housekeeping(housekeeping_due, schedule, clock)
+            .await;
     }
 
     async fn attempt_lookup(&self, schedule: &mut ReportSchedule, clock: &impl ReportClock) {
@@ -470,11 +475,24 @@ impl Reporter {
         }
     }
 
-    async fn finish_housekeeping(&self, housekeeping_due: bool, clock: &impl ReportClock) {
+    async fn finish_housekeeping(
+        &self,
+        housekeeping_due: bool,
+        schedule: &ReportSchedule,
+        clock: &impl ReportClock,
+    ) {
         if !housekeeping_due {
             return;
         }
         let now = clock.wall_secs();
+        // Sample only after the scheduled attempt, so an ordinary single-batch
+        // report pays no extra SQL cost and a blocked cursor remains observable.
+        if schedule.usage != UsageSchedule::Idle
+            && tracing::enabled!(tracing::Level::INFO)
+            && let Err(error) = self.log_usage_backlog(now, schedule).await
+        {
+            tracing::warn!(event = "usage_backlog_read_failed", %error);
+        }
         if let Err(error) = self.prune_revocations(now).await {
             tracing::warn!(event = "local_revocation_prune_failed", %error);
         }
@@ -548,23 +566,17 @@ impl Reporter {
                 // housekeeping beat so routine HTTP latency does not drift them apart
                 // and split `flush -> usage -> status` across separate wakeups.
                 schedule.next_status = if recovered && !housekeeping_due {
-                    finished_at + schedule.status_interval
+                    finished_at + REPORT_INTERVAL
                 } else {
-                    (beat_start + schedule.status_interval).max(finished_at)
+                    (beat_start + REPORT_INTERVAL).max(finished_at)
                 };
                 if recovered {
                     schedule.authority_recoveries = schedule.authority_recoveries.saturating_add(1);
                 }
                 signals.publish(refreshed.sync, schedule.authority_recoveries);
-                // Reset usage backoff only on a real outage recovery (not routine healthy
-                // heartbeats, which must not defeat backoff on usage-only failures) or when
-                // Status advanced the durable usage cursor (which can unblock stale sequence
-                // rejections or confirm a batch whose HTTP reply was lost).
-                let wake_usage = schedule.usage_backoff.is_active()
-                    && (refreshed.cursor_advanced
-                        || (recovered
-                            && schedule.usage_backoff.last_failure()
-                                != Some(FailureClass::Rejected)));
+                let wake_usage = (refreshed.cursor_advanced
+                    && schedule.usage_backoff.can_retry_on_cursor_advance())
+                    || (recovered && schedule.usage_backoff.can_retry_on_recovery());
                 if wake_usage {
                     schedule.usage_backoff.reset();
                     schedule.usage = UsageSchedule::Scheduled(finished_at);
