@@ -1,14 +1,23 @@
-use super::termination::{Completion, Request, Termination};
+use super::{
+    handoffs::Handoffs,
+    termination::{Completion, Request, Termination},
+};
 use crate::{
     desktop::Desktop,
-    live::{Runtime, application::Application, session::QuitState},
+    live::{
+        ActivationError, Runtime, SubmissionError, application::Application,
+        handle_macos_open_urls_result, session::QuitState,
+    },
     localization::{LanguageSettings, Text, language},
 };
 use gpui::{App, Context, FutureExt, Global, KeyBinding, Menu, MenuItem, Window, WindowHandle};
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use windshare_activation::{
     PresentAction, PresentTrigger,
-    macos::termination::{self, Decision},
+    macos::{
+        self, DockRequest,
+        termination::{self, Decision},
+    },
 };
 use windshare_host::Controller;
 
@@ -21,7 +30,10 @@ const HOST_JOIN_LIMIT: Duration = Duration::from_secs(25);
 struct Quit;
 
 #[derive(Clone, Default)]
-pub(super) struct AppTermination(Rc<RefCell<Termination>>);
+pub(super) struct AppTermination {
+    phase: Rc<RefCell<Termination>>,
+    handoffs: Rc<Handoffs<gpui::Task<Result<(), ActivationError>>>>,
+}
 impl Global for AppTermination {}
 
 impl AppTermination {
@@ -31,13 +43,13 @@ impl AppTermination {
             session = std::process::id(),
             generation
         );
-        if self.0.borrow_mut().cancel(generation) {
+        if self.phase.borrow_mut().cancel(generation) {
             self.reply_cancel();
         }
     }
 
     fn reply_cancel(&self) {
-        if self.0.borrow_mut().finish_cancel() {
+        if self.phase.borrow_mut().finish_cancel() {
             termination::reply(false);
         }
     }
@@ -55,7 +67,7 @@ impl Registration {
         let delegate = state.clone();
         if let Err(error) = termination::install(move || {
             let generation = application.generation();
-            let request = delegate.0.borrow_mut().request(generation);
+            let request = delegate.phase.borrow_mut().request(generation);
             tracing::info!(
                 event = "desktop.macos_quit_requested",
                 session = std::process::id(),
@@ -73,7 +85,7 @@ impl Registration {
                         wake.try_send(()),
                         Err(async_channel::TrySendError::Closed(()))
                     ) {
-                        *delegate.0.borrow_mut() = Termination::Running;
+                        *delegate.phase.borrow_mut() = Termination::Running;
                         return Decision::Cancel;
                     }
                     Decision::Defer
@@ -91,14 +103,50 @@ impl Registration {
         Self { state, requests }
     }
 
+    pub(in crate::live) fn register_activations(
+        &self,
+        app: &gpui::Application,
+        application: &Application,
+        compact: bool,
+    ) {
+        let open = application.clone();
+        let state = self.state.clone();
+        let background = app.background_executor();
+        app.on_open_urls(move |urls| {
+            if matches!(*state.phase.borrow(), Termination::Joining(_)) {
+                state
+                    .handoffs
+                    .submit(DockRequest::OpenUrls(urls), |request| {
+                        launch(&background, request, compact)
+                    });
+            } else {
+                handle_macos_open_urls_result(&open, macos::parse_open_urls(&urls), urls.len());
+            }
+        });
+        let reopen = application.clone();
+        let handoffs = self.state.handoffs.clone();
+        app.on_reopen(move |cx| match reopen.reopen() {
+            Ok(()) => {}
+            Err(SubmissionError::ApplicationClosing) => {
+                handoffs.submit(DockRequest::Reopen, |request| {
+                    launch(cx.background_executor(), request, compact)
+                });
+            }
+            Err(error) => tracing::warn!(
+                event = "activation.macos_reopen_rejected",
+                reason = error.reason()
+            ),
+        });
+    }
+
     pub(in crate::live) fn bind(self, window: WindowHandle<Desktop>, cx: &mut App) {
-        *self.state.0.borrow_mut() = Termination::Running;
+        *self.state.phase.borrow_mut() = Termination::Running;
         cx.set_global(self.state.clone());
         let id = gpui::AnyWindowHandle::from(window).window_id();
         cx.on_window_closed(move |cx, closed| {
             if closed == id {
                 // A native window can disappear without completing its prompt.
-                let phase = *cx.global::<AppTermination>().0.borrow();
+                let phase = *cx.global::<AppTermination>().phase.borrow();
                 if let Termination::Requested(generation) = phase {
                     cancel(generation, cx);
                 }
@@ -118,7 +166,7 @@ impl Registration {
         cx.observe_global::<LanguageSettings>(update_menu).detach();
         cx.spawn(async move |cx| {
             while self.requests.recv().await.is_ok() {
-                let Termination::Requested(generation) = *self.state.0.borrow() else {
+                let Termination::Requested(generation) = *self.state.phase.borrow() else {
                     continue;
                 };
                 let result = window.update(cx, |desktop, window, cx| {
@@ -158,21 +206,48 @@ fn reveal_confirmation(desktop: &Desktop, window: &Window, cx: &Context<Desktop>
 
 pub(super) fn cancel(generation: u64, cx: &App) {
     let state = cx.global::<AppTermination>().clone();
-    if state.0.borrow_mut().cancel(generation) {
+    if state.phase.borrow_mut().cancel(generation) {
         cx.foreground_executor()
             .spawn(async move { state.reply_cancel() })
             .detach();
     }
 }
 
+fn launch(
+    background: &gpui::BackgroundExecutor,
+    request: DockRequest,
+    compact: bool,
+) -> gpui::Task<Result<(), ActivationError>> {
+    background.spawn(async move {
+        let session = std::process::id();
+        let count = match &request {
+            DockRequest::Reopen => 0,
+            DockRequest::OpenUrls(urls) => urls.len(),
+        };
+        macos::handoff_during_shutdown(&request, compact).map_err(|error| {
+            tracing::warn!(event = "activation.macos_handoff_failed", session, count, %error);
+            error
+                .downcast_ref::<macos::SelectionUrlError>()
+                .copied()
+                .map_or(
+                    ActivationError::Submission(SubmissionError::ApplicationClosing),
+                    ActivationError::SelectionUrl,
+                )
+        })?;
+        tracing::info!(event = "activation.macos_handoff_launched", session, count);
+        Ok(())
+    })
+}
+
 pub(super) fn join_host(controller: Controller, cx: &App) {
     let state = cx.global::<AppTermination>().clone();
-    if !state.0.borrow_mut().begin_join() {
+    if !state.phase.borrow_mut().begin_join() {
         return;
     }
     let background = cx.background_executor().clone();
     let join = background.spawn(async move { controller.join() });
     let app = cx.to_async();
+    let locale = language(cx);
     // This task must outlive the window. AppKit's terminate: normally exits the
     // process without unwinding app.run(), even on a window-initiated quit.
     cx.foreground_executor()
@@ -189,7 +264,34 @@ pub(super) fn join_host(controller: Controller, cx: &App) {
                     limit_s = HOST_JOIN_LIMIT.as_secs()
                 ),
             }
-            let completion = state.0.borrow_mut().finish_join();
+            let handoffs = &state.handoffs;
+            if let Some(first) = handoffs.next() {
+                let closing = ActivationError::Submission(SubmissionError::ApplicationClosing);
+                // AppKit can deliver more files while we await a launch. One
+                // shared deadline covers them all, and idle quits never wait.
+                let drain = async {
+                    let mut pending = Some(first);
+                    while let Some(launch) = pending {
+                        if let Err(error) = launch.await {
+                            handoffs.reject(error);
+                        }
+                        pending = handoffs.next();
+                    }
+                };
+                if drain
+                    .with_timeout(macos::HANDOFF_LIMIT, &background)
+                    .await
+                    .is_err()
+                {
+                    handoffs.reject(closing);
+                }
+            }
+            if let Some(error) = handoffs.failure() {
+                windshare_activation::show_failure_before_exit(
+                    &locale.error_message(&error.into()),
+                );
+            }
+            let completion = state.phase.borrow_mut().finish_join();
             match completion {
                 Some(Completion::Reply) => termination::reply(true),
                 Some(Completion::Quit) => app.update(|cx| cx.quit()),

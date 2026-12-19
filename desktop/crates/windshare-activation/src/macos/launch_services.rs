@@ -1,9 +1,12 @@
 use super::{
-    bundle::LaunchServicesRequest,
+    DockRequest,
+    bundle::{LaunchServicesRequest, OwnerLaunchSpec, build_owner_launch_spec},
     exit_watch::ExitWatch,
+    parse_open_urls,
     startup::{FailureEndpoint, FailureInbox},
 };
 use crate::{
+    OwnerLaunch,
     launch::LaunchOrigin,
     transport::{ExitOutcome, OwnerProcess},
 };
@@ -12,7 +15,10 @@ use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_foundation::{NSArray, NSDate, NSError, NSMutableDictionary, NSString, NSURL};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::{
+    sync::mpsc::{self, Receiver, TryRecvError},
+    time::Duration,
+};
 
 #[cfg(test)]
 #[path = "launch_services_tests.rs"]
@@ -29,12 +35,75 @@ enum LaunchState {
 }
 
 enum LaunchObservation {
-    Instance { watch: ExitWatch, preexisting: bool },
+    Instance {
+        pid: libc::pid_t,
+        watch: ExitWatch,
+        preexisting: bool,
+    },
     Unobserved,
 }
 
+/// Hand a Dock request to a fresh bundle while the old owner is closing.
+///
+/// The secondary launch already handles election, IPC retries and error reporting.
+/// Call on a worker thread. Only wait for Launch Services, never for IPC back to us.
+///
+/// # Errors
+/// Returns an error if the selection is invalid or macOS cannot confirm launch.
+pub fn handoff_during_shutdown(event: &DockRequest, compact: bool) -> anyhow::Result<()> {
+    let executable = std::env::current_exe()?;
+    let cwd = std::env::current_dir().ok();
+    let launch = OwnerLaunch::new(&executable).with_compact(compact);
+    let OwnerLaunchSpec::LaunchServices(request) =
+        build_owner_launch_spec(launch, cwd.as_deref(), std::env::var_os)
+    else {
+        anyhow::bail!("Dock handoff requires a WindShare app bundle");
+    };
+    open_secondary(&request, event, HANDOFF_LIMIT).map(drop)
+}
+
+pub(super) fn open_secondary(
+    request: &LaunchServicesRequest,
+    event: &DockRequest,
+    limit: Duration,
+) -> anyhow::Result<ExitWatch> {
+    let launch = PendingLaunch::start(request, event)?;
+    match launch
+        .reply
+        .recv_timeout(limit)
+        .context("No Launch Services reply")??
+    {
+        // Creation is enforced by the launch configuration. A wall-clock
+        // comparison cannot establish whether the request came back to us.
+        LaunchObservation::Instance { pid, watch, .. }
+            if pid > 0 && u32::try_from(pid).ok() != Some(std::process::id()) =>
+        {
+            Ok(watch)
+        }
+        _ => anyhow::bail!("macOS did not confirm a fresh WindShare launch"),
+    }
+}
+
+// Only an explicit request arriving during teardown can extend the exit path.
+pub const HANDOFF_LIMIT: Duration = Duration::from_secs(5);
+
 impl BundleLaunch {
     pub(super) fn open(request: &LaunchServicesRequest) -> anyhow::Result<Self> {
+        let launch = PendingLaunch::start(request, &DockRequest::Reopen)?;
+        Ok(Self {
+            state: LaunchState::Pending(launch.reply),
+            failures: launch.failures,
+        })
+    }
+}
+
+struct PendingLaunch {
+    reply: Receiver<anyhow::Result<LaunchObservation>>,
+    failures: Option<FailureInbox>,
+}
+
+impl PendingLaunch {
+    fn start(request: &LaunchServicesRequest, event: &DockRequest) -> anyhow::Result<Self> {
         autoreleasepool(|_| {
             let url = NSURL::from_directory_path(&request.bundle)
                 .context("Invalid WindShare bundle URL")?;
@@ -59,13 +128,33 @@ impl BundleLaunch {
                 prompts_user_if_needed = config.promptsUserIfNeeded(),
                 compact = request.compact
             );
-            workspace.openApplicationAtURL_configuration_completionHandler(
-                &url,
-                &config,
-                Some(&completion),
-            );
+            match event {
+                DockRequest::Reopen => workspace
+                    .openApplicationAtURL_configuration_completionHandler(
+                        &url,
+                        &config,
+                        Some(&completion),
+                    ),
+                DockRequest::OpenUrls(raw) => {
+                    // Enforce the same local-file policy before asking Launch Services
+                    // to open anything. Preserve folder and file-reference URLs without
+                    // probing every path on potentially offline volumes.
+                    parse_open_urls(raw)?;
+                    let urls = raw
+                        .iter()
+                        .map(|raw| NSURL::URLWithString(&NSString::from_str(raw)))
+                        .collect::<Option<Vec<_>>>()
+                        .context("Invalid document URL")?;
+                    workspace.openURLs_withApplicationAtURL_configuration_completionHandler(
+                        &NSArray::from_retained_slice(&urls),
+                        &url,
+                        &config,
+                        Some(&completion),
+                    );
+                }
+            }
             Ok(Self {
-                state: LaunchState::Pending(rx),
+                reply: rx,
                 failures,
             })
         })
@@ -100,8 +189,9 @@ impl BundleLaunch {
                 }
             });
         }
-        if let LaunchState::Completed(LaunchObservation::Instance { watch, preexisting }) =
-            &mut self.state
+        if let LaunchState::Completed(LaunchObservation::Instance {
+            watch, preexisting, ..
+        }) = &mut self.state
             && watch.exited()
         {
             return Ok(Some(ExitOutcome::StatusUnavailable {
@@ -151,7 +241,11 @@ fn launch_result(
     } else {
         ExitWatch::attach(pid)
     };
-    Ok(LaunchObservation::Instance { watch, preexisting })
+    Ok(LaunchObservation::Instance {
+        pid,
+        watch,
+        preexisting,
+    })
 }
 
 fn configuration(
@@ -175,6 +269,9 @@ fn configuration(
             })
             .ok()
     } else {
+        // Neither a closing owner nor the forwarding bundle itself can
+        // serve as the next owner. Installed commands may reuse a live app.
+        config.setCreatesNewApplicationInstance(true);
         None
     };
     // Reuse the selected bundle, never an identically named installation elsewhere.

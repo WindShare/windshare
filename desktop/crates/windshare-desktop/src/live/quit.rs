@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", test))]
+mod handoffs;
 #[cfg(target_os = "macos")]
 pub(super) mod macos;
 #[cfg(any(target_os = "macos", test))]

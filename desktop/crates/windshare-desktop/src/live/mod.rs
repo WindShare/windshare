@@ -196,7 +196,7 @@ fn run_owner(
         activation_token,
     );
     #[cfg(target_os = "macos")]
-    register_macos_app_callbacks(&app, &application);
+    termination.register_activations(&app, &application, compact);
     app.run(move |cx| {
         // GPUI preserves a Windows-granted package identity and applies this
         // fallback only to unpackaged processes, including Explorer cold starts.
@@ -287,22 +287,6 @@ fn run_owner(
     // directly, so the macOS quit path already waited for the host.
     application.begin_shutdown();
     controller.join().map_err(RunError::Shutdown)
-}
-
-#[cfg(target_os = "macos")]
-fn register_macos_app_callbacks(app: &gpui::Application, application: &application::Application) {
-    let open_application = application.clone();
-    app.on_open_urls(move |urls| {
-        handle_macos_open_urls_result(
-            &open_application,
-            windshare_activation::macos::parse_open_urls(&urls),
-            urls.len(),
-        );
-    });
-    let reopen_application = application.clone();
-    app.on_reopen(move |_cx| {
-        let _ = reopen_application.reopen();
-    });
 }
 
 #[cfg(target_os = "macos")]

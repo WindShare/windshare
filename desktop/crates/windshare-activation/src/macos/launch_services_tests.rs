@@ -25,6 +25,8 @@ fn only_installed_commands_suppress_launch_services_prompts() {
     let (desktop, failures) = configuration(&request(LaunchOrigin::Desktop)).unwrap();
     assert!(failures.is_none());
     assert!(desktop.promptsUserIfNeeded());
+    assert!(desktop.createsNewApplicationInstance());
+    assert!(!desktop.allowsRunningApplicationSubstitution());
 }
 
 #[test]
@@ -49,6 +51,28 @@ fn configuration_targets_the_selected_copy_and_keeps_values_intact() {
     assert_eq!(value.to_string(), "windshare=debug,app=info");
     let (regular, _) = configuration(&request(LaunchOrigin::Desktop)).unwrap();
     assert_eq!(regular.arguments().count(), 0);
+}
+
+#[test]
+fn invalid_dock_events_never_launch_a_window_or_a_partial_selection() {
+    use crate::macos::SelectionUrlError;
+    let dir = tempfile::tempdir().unwrap();
+    let app = LaunchServicesRequest {
+        bundle: dir.path().join("Missing.app"),
+        ..request(LaunchOrigin::Desktop)
+    };
+    for (urls, reason) in [
+        (vec![], SelectionUrlError::Empty),
+        (
+            vec!["file:///tmp/local".into(), "https://example.com/a".into()],
+            SelectionUrlError::NonLocal,
+        ),
+    ] {
+        let Err(error) = PendingLaunch::start(&app, &DockRequest::OpenUrls(urls)) else {
+            panic!("invalid selection reached Launch Services");
+        };
+        assert_eq!(error.downcast_ref::<SelectionUrlError>(), Some(&reason));
+    }
 }
 
 #[test]
@@ -107,6 +131,7 @@ fn explicit_failure_wins_before_the_launch_callback_and_after_exit() {
         launcher.report("listener unavailable");
         if exited {
             tx.send(Ok(LaunchObservation::Instance {
+                pid: 1,
                 watch: ExitWatch::Exited,
                 preexisting: false,
             }))
@@ -149,6 +174,7 @@ fn exit_watch_observes_only_the_returned_process_even_without_a_run_loop() {
         failures: None,
     };
     tx.send(Ok(LaunchObservation::Instance {
+        pid,
         watch,
         preexisting: false,
     }))

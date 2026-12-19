@@ -6,6 +6,8 @@ mod exit_watch;
 #[cfg(target_os = "macos")]
 mod launch_services;
 #[cfg(target_os = "macos")]
+pub use launch_services::{HANDOFF_LIMIT, handoff_during_shutdown};
+#[cfg(target_os = "macos")]
 pub(crate) mod notify;
 #[cfg(target_os = "macos")]
 pub mod open_urls;
@@ -38,6 +40,14 @@ pub use secondary::forward_bundle_launch;
 fn short_runtime_directory() -> std::path::PathBuf {
     let uid = crate::unix::scope::current_euid();
     std::path::Path::new("/private/tmp").join(format!("windshare-runtime-{uid}"))
+}
+
+/// A Dock event is handed to Launch Services as received. The next owner
+/// creates the share intent after accepting the document event.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DockRequest {
+    Reopen,
+    OpenUrls(Vec<String>),
 }
 
 /// A macOS file selection is accepted or rejected as a whole.
