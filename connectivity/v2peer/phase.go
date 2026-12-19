@@ -729,6 +729,13 @@ func observePeerICE(peer any, lifecycle *peerPhaseLifecycle) {
 		observer.OnICEConnectionStateChange(lifecycle.observeICE)
 	}
 }
+
+// A candidate can wait behind relay traffic while ICE nominates a pair.
+func canSendCandidate(peer any) bool {
+	window, ok := peer.(interface{ CanTrickle() bool })
+	return !ok || window.CanTrickle()
+}
+
 func candidateAdmission(peer any, limit int) func(*pion.ICECandidate) bool {
 	budget := icepolicy.NewCandidateBudget(limit)
 	var mu sync.Mutex

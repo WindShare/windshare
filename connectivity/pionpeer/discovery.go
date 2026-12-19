@@ -27,11 +27,17 @@ func (s *candidateSubscription) handle(event candidateEvent) {
 	case transferredTrickleEnd:
 		s.endTrickle()
 		return
+	case mappingsChanged:
+		s.refreshMappings()
+		return
 	case hostProbeCompleted:
 		s.pending--
 		s.recordProbe(event.probe)
 	case pionGatheringEnded:
 		s.pionEnded = true
+		// Cover a gateway reply before callback installation or before its
+		// matching host arrived, without waiting on any outstanding STUN probe.
+		s.refreshMappings()
 	}
 	if s.pionEnded && s.pending == 0 {
 		if !s.profileUncertain {
@@ -42,7 +48,7 @@ func (s *candidateSubscription) handle(event candidateEvent) {
 }
 
 func (s *candidateSubscription) emit(candidate *pion.ICECandidate) {
-	if s.observe(func() { s.connection.observeCandidate(candidate) }) && s.callback != nil {
+	if s.observe(func() { s.connection.observeCandidate(candidate) }) && s.callback != nil && s.connection.CanTrickle() {
 		s.callback(candidate)
 	}
 }
@@ -57,6 +63,13 @@ func (s *candidateSubscription) gather(candidate *pion.ICECandidate) {
 		return
 	}
 	local := netip.AddrPortFrom(ip.Unmap(), host.Port)
+	if s.connection.request.CurrentMappings != nil && s.callback != nil &&
+		(host.Protocol == pion.ICEProtocolUDP || (host.Protocol == pion.ICEProtocolTCP && host.TCPType == "passive")) {
+		if s.hosts == nil {
+			s.hosts = make(map[hostEndpoint]pion.ICECandidate)
+		}
+		s.hosts[hostEndpoint{local, host.Protocol.String()}] = host
+	}
 	if host.Protocol == pion.ICEProtocolUDP && s.connection.mux != nil {
 		s.startProbes(local, &host)
 	}

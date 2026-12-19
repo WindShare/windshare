@@ -1,5 +1,5 @@
-// Package pionpeer adapts one Pion PeerConnection to an immutable connectivity
-// resource snapshot. Retry, mapping and network-generation ownership stay above it.
+// Package pionpeer binds one Pion PeerConnection to a fixed socket allocation.
+// The path owner manages gateway leases, network generations and retries.
 package pionpeer
 
 import (
@@ -30,7 +30,13 @@ type MappedEndpoint struct {
 	Protocol string
 }
 
-// AttemptConfig is a value snapshot; referenced lists are copied before creation.
+func (m MappedEndpoint) validTranslation() bool {
+	return m.External.IsValid() && m.External.Port() != 0 && m.External != m.Local &&
+		m.External.Addr().Is4() == m.Local.Addr().Is4()
+}
+
+// AttemptConfig snapshots startup inputs. CurrentMappings is the only live
+// source of additional translations for those same sockets.
 type AttemptConfig struct {
 	ProtocolSessionID   [16]byte
 	PeerPathID          [16]byte
@@ -40,7 +46,10 @@ type AttemptConfig struct {
 	ICE                 iceconfig.Connection
 	SocketLease         *socketauthority.Lease
 	MappedEndpoints     []MappedEndpoint
-	Observe             func(Event)
+	// CurrentMappings revalidates the attempt's lease after a gateway wake.
+	// A direct connection can gain content demand after speculative gathering.
+	CurrentMappings func() []MappedEndpoint
+	Observe         func(Event)
 	// OnClosed runs once synchronously inside Close after physical teardown and
 	// socket lease release, before Close returns to any concurrent caller. It
 	// must be lightweight, non-blocking, and must not reenter Connection.Close.
@@ -141,10 +150,10 @@ func NewPeerConnection(configuration pion.Configuration, request AttemptConfig) 
 		return fail(err)
 	}
 	connection.PeerConnection = pc
-	pc.OnICEConnectionStateChange(func(state pion.ICEConnectionState) { connection.observe("ice", state.String()) })
+	connection.OnICEConnectionStateChange(nil)
 	pc.OnConnectionStateChange(func(state pion.PeerConnectionState) { connection.observe("peerconnection", state.String()) })
 	connection.OnICECandidate(nil)
-	pc.SCTP().Transport().ICETransport().OnSelectedCandidatePairChange(func(pair *pion.ICECandidatePair) { connection.observeSelectedPair(pair) })
+	pc.SCTP().Transport().ICETransport().OnSelectedCandidatePairChange(connection.observeSelectedPair)
 	if tcpFailure != nil {
 		connection.observe("tcp_unavailable", tcpFailure.Error())
 	}
@@ -204,7 +213,7 @@ func localEndpointFilter(endpoints []netip.AddrPort) func(net.IP) bool {
 func (c *Connection) LocalDescription() *pion.SessionDescription {
 	description := c.PeerConnection.LocalDescription()
 	hasSTUN := c.mux != nil && len(c.request.ICE.DiscoveryServers()) != 0
-	if description == nil || (len(c.mapped) == 0 && !hasSTUN) {
+	if description == nil || (len(c.mapped) == 0 && !hasSTUN && c.request.CurrentMappings == nil) {
 		return description
 	}
 	return &pion.SessionDescription{
@@ -230,6 +239,9 @@ func (c *Connection) observe(milestone, state string) {
 // own callbacks. A PC state is recorded as itself, never as an invented DTLS fact.
 func (c *Connection) OnICEConnectionStateChange(callback func(pion.ICEConnectionState)) {
 	c.PeerConnection.OnICEConnectionStateChange(func(state pion.ICEConnectionState) {
+		if state != pion.ICEConnectionStateNew && state != pion.ICEConnectionStateChecking {
+			c.stopTrickle()
+		}
 		c.observe("ice", state.String())
 		if callback != nil {
 			callback(state)
@@ -320,8 +332,7 @@ func mapAttemptEndpoints(requested []MappedEndpoint, endpoints, tcpEndpoints []n
 		default:
 			return nil, errors.New("unsupported mapped endpoint protocol")
 		}
-		if !slices.Contains(bases, endpoint.Local) || !endpoint.External.IsValid() || endpoint.External.Port() == 0 ||
-			endpoint.External.Addr().Is4() != endpoint.Local.Addr().Is4() || endpoint.External == endpoint.Local {
+		if !slices.Contains(bases, endpoint.Local) || !endpoint.validTranslation() {
 			return nil, errors.New("mapped endpoint does not belong to attempt socket")
 		}
 		mapped = append(mapped, MappedEndpoint{

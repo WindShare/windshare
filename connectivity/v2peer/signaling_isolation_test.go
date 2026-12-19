@@ -87,6 +87,38 @@ func (operation *blockedCandidateOperation) SendCandidate(ctx context.Context, b
 	}
 }
 
+func TestNominationDropsQueuedCandidatesBeforeChannelOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var operation *blockedCandidateOperation
+		h := newReceiverHarness(t, func(_ *ReceiverFactoryConfig, signaling *receiverTestSignaling) {
+			operation = &blockedCandidateOperation{
+				receiverTestOperation: signaling.operation.(*receiverTestOperation),
+				started:               make(chan struct{}), release: make(chan struct{}),
+			}
+			signaling.open = func(context.Context, ReceiverSignalingOperationBinding, []byte) (ReceiverSignalingOperation, error) {
+				return operation, nil
+			}
+		})
+		defer h.attempt.Close()
+		h.answer(t)
+		candidate := pion.ICECandidate{Foundation: "1", Priority: 1, Address: "10.0.0.8", Port: 43000,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1}
+		h.peer.emitCandidate(&candidate)
+		receiveTest(t, operation.started)
+		candidate.Port++
+		h.peer.emitCandidate(&candidate)
+		synctest.Wait()
+		h.peer.nominated.Store(true)
+		close(operation.release)
+		synctest.Wait()
+		if got := operation.sendCalls.Load(); got != 1 {
+			t.Fatalf("candidate sent after nomination: %d calls", got)
+		}
+		h.openAndAwaitLane(t)
+		_ = h.admittedOwner.Close()
+	})
+}
+
 func TestReceiverAdmissionProgressesWhileCandidateSendIsBlocked(t *testing.T) {
 	synctest.Test(t, testReceiverAdmissionProgressesWhileCandidateSendIsBlocked)
 }

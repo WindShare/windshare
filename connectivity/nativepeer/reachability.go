@@ -5,6 +5,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability"
+	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
 func (n *NativePeerConnectivity) pathEndpointsLocked(path *pathResources) []reachability.Endpoint {
@@ -66,6 +67,54 @@ func (n *NativePeerConnectivity) mappedLocked(path *pathResources) []pionpeer.Ma
 	}
 	return mapped
 }
+
+// The path-level MappingReady edge is for retry scheduling. Each new lease
+// (e.g. TCP after UDP) can also improve an already running ICE checklist.
+func (n *NativePeerConnectivity) mappingAvailable(endpoint reachability.Endpoint) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed || endpoint.Generation != n.generation {
+		return
+	}
+	for _, path := range n.paths {
+		if path.retired || path.direct || !path.content || !slices.Contains(n.pathEndpointsLocked(path), endpoint) {
+			continue
+		}
+		path.refreshMappingsLocked()
+	}
+}
+
+// A new demand can reuse a lease during its cleanup grace period without
+// another gateway reply. The provider deduplicates any previous advertisement.
+func (path *pathResources) refreshMappingsLocked() {
+	for attempt := range path.attempts {
+		if attempt.refreshMappings != nil {
+			attempt.refreshMappings()
+		}
+	}
+}
+
+// Notifications carry no authority. A queued wake can outlive a demand,
+// a network generation or even a socket replacement on the same network.
+func (p *PreparedAttempt) currentMappings(allocation *socketauthority.Lease) []pionpeer.MappedEndpoint {
+	n := p.native
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	path := p.path
+	if n.closed || p.ctx.Err() != nil || n.paths[p.key] != path || path.retired ||
+		!path.content || path.direct || n.generation != p.snapshot.GenerationID() ||
+		!path.lease.SameAllocation(allocation) {
+		return nil
+	}
+	if path.remoteDemand {
+		now := n.config.Now()
+		if !now.Before(path.remoteExpires) || !now.Before(path.holdUntil) {
+			return nil
+		}
+	}
+	return n.mappedLocked(path)
+}
+
 func (n *NativePeerConnectivity) hasMappingLocked(path *pathResources) bool {
 	for _, fact := range n.mappingFactsLocked(path) {
 		if fact.GatewayID != "" {

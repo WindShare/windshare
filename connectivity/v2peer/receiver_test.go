@@ -290,6 +290,7 @@ func (operation *receiverTestOperation) bindReceiverSignalingOperation(
 }
 
 type receiverTestPeerConnection struct {
+	nominated      atomic.Bool
 	mu             sync.Mutex
 	onCandidate    func(*pion.ICECandidate)
 	onState        func(pion.PeerConnectionState)
@@ -305,6 +306,8 @@ type receiverTestPeerConnection struct {
 	channelLabel   string
 	channelInit    *pion.DataChannelInit
 }
+
+func (p *receiverTestPeerConnection) CanTrickle() bool { return !p.nominated.Load() }
 
 func (*receiverTestPeerConnection) SelectedPeerRoute() (transferlanes.Route, bool) {
 	return transferlanes.RouteDirect, true

@@ -16,6 +16,9 @@ type candidateDispatch struct {
 	queue            []candidateEvent
 	draining         bool
 	trickle          candidateTrickleState
+	stopped          bool
+	refreshQueued    bool
+	supplemental     []MappedEndpoint
 	observing        bool
 	afterObservation func()
 }
@@ -31,6 +34,7 @@ type candidateSubscription struct {
 	// The single drain owns gathering state, including when callbacks replace
 	// themselves while handling a host or its mapped candidate.
 	seen             map[MappedEndpoint]bool
+	hosts            map[hostEndpoint]pion.ICECandidate
 	pending          int
 	pionEnded        bool
 	profileUncertain bool
@@ -42,6 +46,7 @@ const (
 	awaitingFirstCandidate candidateTrickleState = iota
 	collectingCandidates
 	awaitingTrickleEnd
+	awaitingMappingEnd
 	trickleEnded
 )
 
@@ -53,6 +58,7 @@ const (
 	hostProbeCompleted
 	pionGatheringEnded
 	transferredTrickleEnd
+	mappingsChanged
 )
 
 type candidateEvent struct {
@@ -61,6 +67,9 @@ type candidateEvent struct {
 	probe     *hostProbeResult
 }
 
+// OnICECandidate delivers one ordered stream. With live mappings the final
+// nil follows both discovery and the end of the ICE nomination window.
+// GatheringComplete remains the independent STUN profile milestone.
 func (c *Connection) OnICECandidate(callback func(*pion.ICECandidate)) {
 	c.candidateMu.Lock()
 	defer c.candidateMu.Unlock()
@@ -86,11 +95,13 @@ func (d *candidateDispatch) replace(next *candidateSubscription) {
 	old := d.current
 	d.current = next
 	d.queue = nil
+	d.refreshQueued = false
+	d.supplemental = nil
 	if next != nil {
 		// An accepted host may still be queued when its subscription is
 		// retired. Only a fresh discovery can then establish profile health.
 		next.profileUncertain = d.trickle != awaitingFirstCandidate
-		if d.trickle == awaitingTrickleEnd {
+		if d.trickle >= awaitingTrickleEnd {
 			// Preserve the signaling obligation without replaying candidates or
 			// making a gathering claim on behalf of the retired subscription.
 			d.queue = append(d.queue, candidateEvent{kind: transferredTrickleEnd})
@@ -148,6 +159,9 @@ func (d *candidateDispatch) drain() {
 		sub, event := d.current, d.queue[0]
 		d.queue[0] = candidateEvent{}
 		d.queue = d.queue[1:]
+		if event.kind == mappingsChanged {
+			d.refreshQueued = false
+		}
 		d.mu.Unlock()
 		sub.handle(event)
 		d.mu.Lock()
@@ -164,11 +178,18 @@ func (d *candidateDispatch) drain() {
 func (s *candidateSubscription) endTrickle() {
 	d := &s.connection.candidates
 	d.mu.Lock()
-	if d.current != s || d.trickle != awaitingTrickleEnd {
+	if d.current != s || d.trickle < awaitingTrickleEnd || d.trickle == trickleEnded {
+		d.mu.Unlock()
+		return
+	}
+	if len(s.hosts) != 0 && !d.stopped {
+		d.trickle = awaitingMappingEnd
 		d.mu.Unlock()
 		return
 	}
 	d.trickle = trickleEnded
+	d.supplemental = nil
+	s.hosts = nil
 	callback := s.callback
 	s.callback = nil
 	s.seen = nil

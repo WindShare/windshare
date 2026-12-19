@@ -164,11 +164,17 @@ func (a *Authority) Facts() []Fact {
 	return facts
 }
 
-// Reconcile is invoked by the connectivity owner's background maintenance
-// worker. Each pass services at most one gateway step per resource, concurrently:
+func (a *Authority) Reconcile(ctx context.Context) {
+	a.ReconcileWithUpdates(ctx, nil)
+}
+
+// ReconcileWithUpdates reports new external endpoints as soon as they become
+// usable, even while sibling gateways are blocked. The concurrent callback
+// runs outside the state lock and must not wait for another maintenance pass.
+// Each pass services at most one gateway step per resource, concurrently:
 // a slow discovery must not hold unrelated renewal or revocation deadlines.
 // Capacity bounds the number of workers; serialized passes preserve single-flight.
-func (a *Authority) Reconcile(ctx context.Context) {
+func (a *Authority) ReconcileWithUpdates(ctx context.Context, ready func(Endpoint)) {
 	a.maintenance.Lock()
 	defer a.maintenance.Unlock()
 	a.mu.Lock()
@@ -192,12 +198,12 @@ func (a *Authority) Reconcile(ctx context.Context) {
 	var workers sync.WaitGroup
 	for _, key := range keys {
 		workers.Go(func() {
-			a.reconcileResource(ctx, key)
+			a.reconcileResource(ctx, key, ready)
 		})
 	}
 	workers.Wait()
 }
-func (a *Authority) reconcileResource(ctx context.Context, key resourceKey) {
+func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, ready func(Endpoint)) {
 	a.mu.Lock()
 	r := a.resources[key]
 	now := a.config.Now()
@@ -261,7 +267,7 @@ func (a *Authority) reconcileResource(ctx context.Context, key resourceKey) {
 	if oldGateway == nil && err != nil {
 		a.emit(Event{Kind: "gateway-unavailable", Endpoint: key.endpoint, Scope: key.scope, Error: err})
 	}
-	a.finishResource(ctx, key, r, gatewayResult{gateway: gateway, oldGateway: oldGateway, oldLease: oldLease, lease: lease, issued: issued, err: err})
+	a.finishResource(ctx, key, r, gatewayResult{gateway: gateway, oldGateway: oldGateway, oldLease: oldLease, lease: lease, issued: issued, err: err}, ready)
 }
 
 func minTime(first, second time.Time) time.Time {
@@ -299,7 +305,7 @@ type gatewayResult struct {
 	err        error
 }
 
-func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *resource, result gatewayResult) {
+func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *resource, result gatewayResult, ready func(Endpoint)) {
 	gateway, oldGateway, oldLease := result.gateway, result.oldGateway, result.oldLease
 	lease, issued, err := result.lease, result.issued, result.err
 	a.mu.Lock()
@@ -349,6 +355,9 @@ func (a *Authority) finishResource(ctx context.Context, key resourceKey, r *reso
 	if !stillNeeded {
 		a.deleteLease(ctx, r)
 		return
+	}
+	if ready != nil && !key.scope.Remote.IsValid() && lease.External != key.endpoint.Local && (oldGateway == nil || lease.External != oldLease.External) {
+		ready(key.endpoint)
 	}
 	a.emit(Event{Kind: "lease-ready", Endpoint: key.endpoint, Scope: key.scope, GatewayID: lease.GatewayID, ServerEpoch: lease.ServerEpoch, ServerRestarted: lease.ServerRestarted})
 	a.signal()

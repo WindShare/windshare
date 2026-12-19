@@ -54,6 +54,9 @@ func (n *NativePeerConnectivity) ApplyControl(session [16]byte, body []byte) (pr
 		}
 		n.refreshDemandLocked(key, path)
 		if changed && path.content && path.lease != nil {
+			if !path.direct {
+				path.refreshMappingsLocked()
+			}
 			n.wakeMaintenanceLocked()
 		}
 	case protocolsession.PeerPathRevoke:

@@ -25,8 +25,8 @@ type CandidateFacts struct {
 	Origin   string
 }
 
-// IsMappedCandidate matches a candidate to the trusted immutable lease snapshot;
-// srflx or passive TCP syntax alone can never grant mapped-candidate provenance.
+// Only a trusted initial or supplemental lease can grant mapped provenance.
+// A STUN result with srflx syntax alone cannot claim a reserved mapping slot.
 func (c *Connection) IsMappedCandidate(raw string) bool {
 	candidate, err := ice.UnmarshalCandidate(raw)
 	if err != nil || candidate.Port() < 1 || candidate.Port() > 65535 {
@@ -37,7 +37,16 @@ func (c *Connection) IsMappedCandidate(raw string) bool {
 		return false
 	}
 	addrPort := netip.AddrPortFrom(address.Unmap(), uint16(candidate.Port()))
-	for _, endpoint := range c.mapped {
+	if matchesMapping(candidate, addrPort, c.mapped) {
+		return true
+	}
+	c.candidates.mu.Lock()
+	defer c.candidates.mu.Unlock()
+	return matchesMapping(candidate, addrPort, c.candidates.supplemental)
+}
+
+func matchesMapping(candidate ice.Candidate, addrPort netip.AddrPort, mappings []MappedEndpoint) bool {
+	for _, endpoint := range mappings {
 		if candidate.NetworkType().NetworkShort() != endpoint.Protocol || endpoint.External != addrPort {
 			continue
 		}
@@ -121,6 +130,9 @@ func synthesizeMappedCandidate(endpoint MappedEndpoint, sdpMid string, sdpMLineI
 }
 
 func (c *Connection) observeSelectedPair(pair *pion.ICECandidatePair) {
+	if pair != nil {
+		c.stopTrickle()
+	}
 	if c.request.Observe == nil || pair == nil {
 		return
 	}

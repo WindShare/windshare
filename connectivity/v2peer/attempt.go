@@ -380,6 +380,9 @@ func newAttemptExecution(
 		cancelCandidates: cancelCandidates,
 	}
 	execution.candidateWriter = candidatewriter.New(candidateContext, attempt.config.factory.maxCandidates, func(ctx context.Context, body []byte) (bool, error) {
+		if !canSendCandidate(peer) {
+			return false, nil
+		}
 		disposition, err := attempt.config.session.SendPeerControl(ctx, attempt.config.operation, protocolsession.MessagePeerCandidate, body)
 		if err == nil && disposition == protocolsession.OperationDrop {
 			err = errCandidateDropped
