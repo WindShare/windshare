@@ -5,7 +5,8 @@ use super::{ErrorAlert, ShellFeedback};
 use crate::{localization::Language, model::Page};
 use std::cell::Cell;
 use windshare_host::{
-    ActionEvent, ActionEvents, Failure, HostAction, Model, RefreshSource, ShareState,
+    ActionEvent, ActionEvents, DownloadOrigin, Failure, HostAction, Model, RefreshSource,
+    ShareState,
 };
 
 #[cfg(test)]
@@ -26,6 +27,7 @@ pub(super) struct HostFailure {
 pub enum CommandNotice {
     Operation,
     Download,
+    CheckedDownload,
     PreviousDownload,
 }
 
@@ -47,23 +49,49 @@ impl ReceiveFocus {
 }
 
 impl HostFailure {
-    fn download_session(&self) -> Option<&str> {
-        match &self.action {
-            HostAction::Download { session_id, .. } => Some(session_id),
-            _ => None,
-        }
+    fn notice_scope(&self) -> (Option<&str>, CommandNotice) {
+        let HostAction::Download {
+            session_id, origin, ..
+        } = &self.action
+        else {
+            return (None, CommandNotice::Operation);
+        };
+        let notice = match origin {
+            DownloadOrigin::Direct => CommandNotice::Download,
+            DownloadOrigin::Checked { .. } => CommandNotice::CheckedDownload,
+        };
+        (Some(session_id), notice)
     }
 
     fn notice(&self, session: Option<&str>) -> CommandNotice {
-        match self.download_session() {
-            None => CommandNotice::Operation,
-            Some(id) if Some(id) == session => CommandNotice::Download,
-            Some(_) => CommandNotice::PreviousDownload,
+        let (owner, notice) = self.notice_scope();
+        if owner.is_some() && owner != session {
+            CommandNotice::PreviousDownload
+        } else {
+            notice
         }
     }
 
-    fn superseded_by(&self, action: &HostAction, next: Option<&TransferRecovery>) -> bool {
+    // An oversized command never leaves the client, so its editable selection
+    // still exists. A host rejection (including invalid_selection) belongs to
+    // an already submitted download, even if the user has since selected more.
+    fn editable_selection(&self) -> Option<(&str, u64)> {
+        if self.error.code == Failure::CODE_RECEIVE_SELECTION_TOO_LARGE {
+            checked_selection(&self.action)
+        } else {
+            None
+        }
+    }
+
+    fn matches_request(&self, action: &HostAction) -> bool {
         self.action.same_workflow(action)
+            && self
+                .editable_selection()
+                .is_none_or(|selection| checked_selection(action) == Some(selection))
+    }
+
+    fn superseded_by(&self, action: &HostAction, next: Option<&TransferRecovery>) -> bool {
+        self.matches_request(action)
             && self
                 .recovery
                 .as_ref()
@@ -73,7 +101,8 @@ impl HostFailure {
     fn resolved_by_reply(&self, action: &HostAction) -> bool {
         // An acknowledgement can join a running task, queue a restart after
         // pause, or only begin cleanup. A bound failure needs snapshot evidence.
-        self.recovery.is_none() && resolves(action, &self.action, &self.error)
+        self.recovery.is_none()
+            && (self.matches_request(action) || retires_related_action(action, &self.action))
     }
 
     fn resolved_by_snapshot(&self, previous: &Model, current: &Model) -> bool {
@@ -102,7 +131,7 @@ impl HostFailure {
     }
 
     fn same_notice(&self, other: &Self) -> bool {
-        self.error == other.error && self.download_session() == other.download_session()
+        self.error == other.error && self.notice_scope() == other.notice_scope()
     }
 }
 
@@ -130,16 +159,13 @@ impl VisibleAlert<'_> {
     }
 }
 
-fn invalid_selection_session<'a>(action: &'a HostAction, error: &Failure) -> Option<&'a str> {
+fn checked_selection(action: &HostAction) -> Option<(&str, u64)> {
     match action {
-        HostAction::Download { session_id, .. }
-            if matches!(
-                error.code.as_str(),
-                Failure::CODE_RECEIVE_SELECTION_TOO_LARGE | "invalid_selection"
-            ) =>
-        {
-            Some(session_id)
-        }
+        HostAction::Download {
+            session_id,
+            origin: DownloadOrigin::Checked { revision },
+            ..
+        } => Some((session_id, *revision)),
         _ => None,
     }
 }
@@ -171,14 +197,8 @@ fn transfer_id(action: &HostAction) -> Option<&str> {
     }
 }
 
-fn resolves(success: &HostAction, previous: &HostAction, error: &Failure) -> bool {
-    if success.same_workflow(previous) {
-        return true;
-    }
+fn retires_related_action(success: &HostAction, previous: &HostAction) -> bool {
     match success {
-        HostAction::Download { session_id, .. } => {
-            invalid_selection_session(previous, error) == Some(session_id)
-        }
         HostAction::Discard(id) | HostAction::DismissTransfer(id) | HostAction::Redownload(id) => {
             transfer_id(previous) == Some(id)
         }
@@ -222,7 +242,7 @@ impl ShellFeedback {
             tracing::debug!(
                 event = "desktop.command_failure_presented",
                 alert_id = latest.id,
-                session_id = latest.download_session(),
+                session_id = latest.notice_scope().0,
                 ?notice,
                 count,
             );
@@ -251,14 +271,11 @@ impl ShellFeedback {
         Some(id)
     }
 
-    fn retire_host_failures(&mut self, resolved: impl Fn(&HostAction, &Failure) -> bool) {
-        self.host_failures
-            .retain(|entry| !resolved(&entry.action, &entry.error));
-    }
-
-    pub fn selection_edited(&mut self, session: &str) {
-        self.retire_host_failures(|action, error| {
-            invalid_selection_session(action, error) == Some(session)
+    pub fn sync_selection(&mut self, (session, revision): (&str, u64)) {
+        self.host_failures.retain(|entry| {
+            entry
+                .editable_selection()
+                .is_none_or(|(owner, rejected)| owner != session || rejected == revision)
         });
     }
 
@@ -268,7 +285,7 @@ impl ShellFeedback {
             .retain(|entry| match entry.notice(session) {
                 CommandNotice::Operation => false,
                 CommandNotice::PreviousDownload => !entry.presented.get(),
-                CommandNotice::Download => {
+                CommandNotice::Download | CommandNotice::CheckedDownload => {
                     !entry.presented.get()
                         || matches!(to, Page::Receive | Page::Transfers)
                         || (to == Page::Settings && entry.error.code == "invalid_destination")
@@ -326,9 +343,8 @@ impl ShellFeedback {
     }
 
     pub fn focus_share(&mut self, operation: Option<&str>) {
-        self.retire_host_failures(|action, _| {
-            share_recovery(action).is_some_and(|id| Some(id) != operation)
-        });
+        self.host_failures
+            .retain(|entry| share_recovery(&entry.action).is_none_or(|id| Some(id) == operation));
     }
 
     pub fn download_directory_changed(&mut self) {
@@ -338,7 +354,7 @@ impl ShellFeedback {
             entry.error.code != "invalid_destination"
                 || match entry.notice(session) {
                     CommandNotice::Operation => true,
-                    CommandNotice::Download => false,
+                    CommandNotice::Download | CommandNotice::CheckedDownload => false,
                     // Repairing the directory cannot restart an unreported, rejected request.
                     CommandNotice::PreviousDownload => !entry.presented.get(),
                 }
@@ -382,9 +398,6 @@ impl ShellFeedback {
             }
             let error = &rejection.failure;
             let recovery = TransferRecovery::for_rejection(action, rejection);
-            if let Some(session_id) = invalid_selection_session(action, error) {
-                self.selection_edited(session_id);
-            }
             self.host_failures
                 .retain(|entry| !entry.superseded_by(action, recovery.as_ref()));
             let id = self.begin_alert();

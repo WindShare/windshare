@@ -74,6 +74,7 @@ fn conflict_pages_reply_only_to_the_requesting_drawer() {
 
 fn single_path_download(path: &str) -> ReceiveDownloadInput {
     ReceiveDownloadInput {
+        origin: crate::DownloadOrigin::Direct,
         session_id: "rs:1".into(),
         destination: "/tmp/downloads".into(),
         selection: ReceiveSelection::Paths(vec![path.into()]),
@@ -466,6 +467,7 @@ fn unscoped_receive_launches_count_as_unfinished_work_until_represented_or_rejec
         .receive_download(ReceiveDownloadInput {
             session_id: "rs:1".into(),
             destination: "/tmp/downloads".into(),
+            origin: crate::DownloadOrigin::Direct,
             selection: ReceiveSelection::All,
             display_name: Some("bundle".into()),
             display_kind: None,
@@ -483,6 +485,7 @@ fn unscoped_receive_launches_count_as_unfinished_work_until_represented_or_rejec
         .receive_download(ReceiveDownloadInput {
             session_id: "rs:1".into(),
             destination: "/tmp/downloads".into(),
+            origin: crate::DownloadOrigin::Checked { revision: 1 },
             selection: ReceiveSelection::Nodes {
                 default_selected: false,
                 include_directory_ids: vec!["d1".into()],
@@ -582,6 +585,7 @@ fn unscoped_receive_launches_count_as_unfinished_work_until_represented_or_rejec
             .receive_download(ReceiveDownloadInput {
                 session_id: "rs:1".into(),
                 destination: "/tmp/downloads".into(),
+                origin: crate::DownloadOrigin::Direct,
                 selection: ReceiveSelection::All,
                 display_name: None,
                 display_kind: None,
@@ -827,8 +831,12 @@ fn late_download_rejection_keeps_its_origin_once_after_reopen_and_replay() {
     let (controller, receiver) = test_controller();
     let mut pending = BTreeMap::new();
     seed_receive_session(&controller, &mut pending, &serde_json::json!([]));
+    let origin = crate::DownloadOrigin::Checked { revision: 7 };
     let operation = controller
-        .receive_download(single_path_download("a.bin"))
+        .receive_download(ReceiveDownloadInput {
+            origin,
+            ..single_path_download("a.bin")
+        })
         .unwrap();
     assert!(controller.receive_close_session());
     assert!(controller.receive_open(receive_open_input("https://example.test/s/a")));
@@ -868,8 +876,8 @@ fn late_download_rejection_keeps_its_origin_once_after_reopen_and_replay() {
     let event = events.next().unwrap();
     assert!(event.result.is_err());
     assert!(matches!(&event.action,
-        crate::HostAction::Download { session_id, operation_id, .. }
-            if session_id == "rs:1" && operation_id == &operation
+        crate::HostAction::Download { session_id, operation_id, origin: captured, .. }
+            if session_id == "rs:1" && operation_id == &operation && *captured == origin
     ));
     assert!(events.next().is_none());
 }

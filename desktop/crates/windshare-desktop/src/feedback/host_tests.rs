@@ -1,7 +1,8 @@
 use super::{CommandNotice, ShellFeedback, VisibleAlert};
 use crate::{feedback::ErrorScope, model::Page};
 use windshare_host::{
-    ActionAck, ActionEvent, Failure, HostAction, Model, Operation, OperationState, RefreshSource,
+    ActionAck, ActionEvent, DownloadOrigin, Failure, HostAction, Model, Operation, OperationState,
+    RefreshSource,
 };
 
 #[test]
@@ -60,11 +61,21 @@ fn accepted(sequence: u64, action: HostAction) -> ActionEvent {
     }
 }
 
-fn download(session: &str, selection: u64) -> HostAction {
+fn download(session: &str, selection_fingerprint: u64) -> HostAction {
     HostAction::Download {
-        operation_id: format!("request-{session}-{selection}"),
+        operation_id: format!("request-{session}-{selection_fingerprint}"),
         session_id: session.into(),
-        selection,
+        selection_fingerprint,
+        origin: DownloadOrigin::Direct,
+    }
+}
+
+fn checked(session: &str, selection_fingerprint: u64, revision: u64) -> HostAction {
+    HostAction::Download {
+        operation_id: format!("checked-{session}-{revision}"),
+        session_id: session.into(),
+        selection_fingerprint,
+        origin: DownloadOrigin::Checked { revision },
     }
 }
 
@@ -112,23 +123,16 @@ fn corrected_selection_and_closed_session_retire_only_their_own_errors() {
     let item = rejection(1, download("a", 1), "share_stopped");
     let oversize = rejection(
         2,
-        download("a", 2),
+        checked("a", 2, 7),
         Failure::CODE_RECEIVE_SELECTION_TOO_LARGE,
     );
-    let changed = accepted(3, download("a", 3));
-    shell.apply_host_events([&item, &oversize, &changed].into_iter());
-    assert_eq!(shell.visible_host_failure().unwrap().code, "share_stopped");
-    shell.apply_host_events(std::iter::once(&rejection(
-        4,
-        download("a", 4),
-        "invalid_selection",
-    )));
-    shell.selection_edited("other");
-    assert_eq!(
-        shell.visible_host_failure().unwrap().code,
-        "invalid_selection"
-    );
-    shell.selection_edited("a");
+    shell.apply_host_events([&item, &oversize].into_iter());
+    shell.sync_selection(("other", 8));
+    assert!(matches!(
+        shell.present_error(),
+        Some(VisibleAlert::Command(_, CommandNotice::CheckedDownload, 1))
+    ));
+    shell.sync_selection(("a", 8));
     assert_eq!(shell.visible_host_failure().unwrap().code, "share_stopped");
     assert!(matches!(
         shell.present_error(),
@@ -145,6 +149,102 @@ fn corrected_selection_and_closed_session_retire_only_their_own_errors() {
         8,
         HostAction::Discard("transfer".into()),
     )));
+    assert!(shell.is_empty());
+}
+
+#[test]
+fn quick_downloads_cannot_retire_an_unchanged_checked_selection() {
+    let code = Failure::CODE_RECEIVE_SELECTION_TOO_LARGE;
+    let events = [
+        rejection(1, checked("a", 2, 7), code),
+        accepted(2, download("a", 3)),
+        accepted(3, download("a", 2)),
+        accepted(4, checked("a", 2, 6)),
+    ];
+    for boundary in 0..=events.len() {
+        let mut shell = ShellFeedback::default();
+        shell.reconcile_host(&Model::default(), &browsing("a", "share"));
+        for batch in [&events[..boundary], &events[boundary..]] {
+            shell.apply_host_events(batch.iter());
+            shell.sync_selection(("a", 7));
+            let _ = shell.present_error();
+        }
+        assert_eq!(shell.visible_host_failure().unwrap().code, code);
+        shell.apply_host_events(std::iter::once(&accepted(5, checked("a", 2, 7))));
+        assert!(shell.is_empty());
+    }
+}
+
+#[test]
+fn a_new_edit_invalidates_local_validation_on_either_side_of_observer_delivery() {
+    let error = rejection(
+        1,
+        checked("a", 1, 7),
+        Failure::CODE_RECEIVE_SELECTION_TOO_LARGE,
+    );
+    for edited_first in [false, true] {
+        let mut shell = ShellFeedback::default();
+        shell.reconcile_host(&Model::default(), &browsing("a", "share"));
+        if edited_first {
+            shell.sync_selection(("a", 8));
+        }
+        shell.apply_host_events(std::iter::once(&error));
+        shell.sync_selection(("a", 8));
+        assert!(shell.is_empty());
+    }
+}
+
+#[test]
+fn a_late_submitted_rejection_cannot_replace_the_next_selection_problem() {
+    let code = Failure::CODE_RECEIVE_SELECTION_TOO_LARGE;
+    let mut shell = ShellFeedback::default();
+    shell.reconcile_host(&Model::default(), &browsing("a", "share"));
+    // The submitted batch was cleared on enqueue. A different batch now fails locally.
+    shell.sync_selection(("a", 8));
+    shell.apply_host_events(
+        [
+            rejection(1, checked("a", 2, 9), code),
+            rejection(2, checked("a", 1, 7), "invalid_selection"),
+        ]
+        .iter(),
+    );
+    shell.sync_selection(("a", 9));
+    assert_eq!(
+        shell.visible_host_failure().unwrap().code,
+        "invalid_selection"
+    );
+    assert!(matches!(
+        shell.present_error(),
+        Some(VisibleAlert::Command(_, CommandNotice::CheckedDownload, 1))
+    ));
+    shell.apply_host_events(std::iter::once(&accepted(3, checked("a", 1, 10))));
+    assert_eq!(shell.visible_host_failure().unwrap().code, code);
+    shell.sync_selection(("a", 11));
+    assert!(shell.is_empty());
+}
+
+#[test]
+fn direct_and_checked_errors_with_the_same_reason_have_independent_dismissals() {
+    let mut shell = ShellFeedback::default();
+    shell.reconcile_host(&Model::default(), &browsing("a", "share"));
+    let code = Failure::CODE_RECEIVE_SELECTION_TOO_LARGE;
+    shell.apply_host_events(
+        [
+            rejection(1, checked("a", 2, 7), code),
+            rejection(2, download("a", 3), code),
+        ]
+        .iter(),
+    );
+    assert!(matches!(
+        shell.present_error(),
+        Some(VisibleAlert::Command(_, CommandNotice::Download, 1))
+    ));
+    shell.dismiss_active_error();
+    assert!(matches!(
+        shell.present_error(),
+        Some(VisibleAlert::Command(_, CommandNotice::CheckedDownload, 1))
+    ));
+    shell.sync_selection(("a", 8));
     assert!(shell.is_empty());
 }
 
@@ -257,7 +357,7 @@ fn undelivered_launch_failure_survives_every_close_batch_boundary_once() {
         shell.reset_receive_session();
         shell.reconcile_host(&first, &next);
         shell.apply_host_events(events[boundary..].iter());
-        shell.selection_edited("rs:2");
+        shell.sync_selection(("rs:2", 1));
         shell.clear_error_on_navigate(Page::Receive, Page::Transfers);
         shell.apply_host_events(std::iter::once(&accepted(3, download("rs:2", 1))));
         assert!(matches!(

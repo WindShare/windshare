@@ -91,6 +91,8 @@ pub enum Command {
     ReceiveCloseSession,
     ReceiveDownload {
         operation_id: String,
+        #[serde(skip_serializing)]
+        origin: crate::DownloadOrigin,
         receive: crate::model::ReceiveWireInput,
         /// Retained locally to release the optimistic launch fence when this
         /// exact command settles without altering the wire contract.

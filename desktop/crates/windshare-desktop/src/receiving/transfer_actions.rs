@@ -1,3 +1,4 @@
+use super::selection::BuiltSelection;
 use crate::{
     desktop::Desktop,
     feedback::ErrorScope,
@@ -8,8 +9,8 @@ use crate::{
 use gpui::{App, Context, PromptButton, PromptLevel, Window};
 use std::path::Path;
 use windshare_host::{
-    DiscardIntent, DiscardPrompt, ReceiveDownloadInput, ReceiveSelection, ReceiveTransfer,
-    ReceiveTransferKind,
+    DiscardIntent, DiscardPrompt, DownloadOrigin, ReceiveDownloadInput, ReceiveSelection,
+    ReceiveTransfer, ReceiveTransferKind,
 };
 
 #[derive(Clone, Copy)]
@@ -34,31 +35,17 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (selection, display_name, display_kind) = match self.receive_ui.build_selection() {
-            Some(built) => (built.selection, built.display_name, built.display_kind),
-            None => match scope_path {
-                Some(path) => (
-                    ReceiveSelection::Paths(vec![path]),
-                    scope_name,
-                    Some(ReceiveTransferKind::Directory),
-                ),
-                None => (ReceiveSelection::All, scope_name, None),
-            },
-        };
-        if self
-            .start_native_receive_download(
-                session_id,
-                selection,
-                display_name,
-                display_kind,
-                false,
-                window,
-                cx,
-            )
-            .is_some()
-        {
-            self.clear_receive_selection(cx);
-        }
+        let (selection, origin) = self.receive_ui.checked_download().unwrap_or_else(|| {
+            let scope = BuiltSelection {
+                display_kind: scope_path.as_ref().map(|_| ReceiveTransferKind::Directory),
+                selection: scope_path.map_or(ReceiveSelection::All, |path| {
+                    ReceiveSelection::Paths(vec![path])
+                }),
+                display_name: scope_name,
+            };
+            (scope, DownloadOrigin::Direct)
+        });
+        self.start_native_receive_download(session_id, selection, origin, false, window, cx);
     }
 
     pub(super) fn start_entry_quick_download(
@@ -73,11 +60,10 @@ impl Desktop {
         if self.is_native_entry_downloading(&canonical_path, cx) {
             return;
         }
-        let _ = self.start_native_receive_download(
+        self.start_native_receive_download(
             session_id,
-            ReceiveSelection::Paths(vec![canonical_path]),
-            Some(display_name),
-            Some(kind),
+            BuiltSelection::entry(canonical_path, display_name, kind),
+            DownloadOrigin::Direct,
             false,
             window,
             cx,
@@ -134,19 +120,17 @@ impl Desktop {
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_native_receive_download(
         &mut self,
         session_id: String,
-        selection: ReceiveSelection,
-        display_name: Option<String>,
-        display_kind: Option<ReceiveTransferKind>,
+        download: BuiltSelection,
+        origin: DownloadOrigin,
         inline: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<String> {
+    ) {
         let Runtime::Native(session) = &self.runtime else {
-            return None;
+            return;
         };
         let host = session.host.clone();
         let destination = match cx.global::<DownloadDirectorySettings>().destination_path() {
@@ -166,7 +150,7 @@ impl Desktop {
                     %error,
                 );
                 self.report_download_directory_error(error, cx);
-                return None;
+                return;
             }
         };
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
@@ -174,10 +158,16 @@ impl Desktop {
         // full P2P/relay priority without fetching the file twice; already-decoded
         // previews stay visible and any loading lightbox closes cleanly.
         self.yield_loading_receive_preview_for_download(window, cx);
+        let BuiltSelection {
+            selection,
+            display_name,
+            display_kind,
+        } = download;
         let op_id = host.update(cx, |store, cx| {
             store.receive_download(
                 ReceiveDownloadInput {
                     session_id,
+                    origin,
                     destination,
                     selection,
                     display_name,
@@ -187,15 +177,17 @@ impl Desktop {
                 cx,
             )
         });
-        if let Some(ref op_id) = op_id {
+        if let Some(op_id) = op_id {
+            if matches!(origin, DownloadOrigin::Checked { .. }) {
+                self.clear_receive_selection(cx);
+            }
             if inline {
-                self.receive_ui.inline_transfer_op = Some(op_id.clone());
+                self.receive_ui.inline_transfer_op = Some(op_id);
             } else {
-                self.receive_ui.undismiss_dock_transfer(op_id);
+                self.receive_ui.undismiss_dock_transfer(&op_id);
             }
             cx.notify();
         }
-        op_id
     }
 
     pub fn pause_native_receive(&self, operation_id: &str, cx: &mut Context<Self>) {

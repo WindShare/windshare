@@ -13,8 +13,8 @@ mod config_failure;
 mod connection;
 mod feedback;
 pub use feedback::{
-    ActionAck, ActionEvent, ActionEvents, ActionRejection, HostAction, ReceiveBlocker,
-    RefreshSource,
+    ActionAck, ActionEvent, ActionEvents, ActionRejection, DownloadOrigin, HostAction,
+    ReceiveBlocker, RefreshSource,
 };
 mod model;
 mod preview;

@@ -31,6 +31,9 @@ impl Desktop {
         if current.action_events.sequence() == previous.action_events.sequence() {
             return;
         }
+        // Local validation can reach this observer after the user edits the selection.
+        self.feedback
+            .sync_selection(self.receive_ui.selection_identity());
         // A reply for the previous share may arrive after the next one opens.
         if self.page == Page::Share && self.overlays.is_empty() {
             let focused = match self.share_flow {

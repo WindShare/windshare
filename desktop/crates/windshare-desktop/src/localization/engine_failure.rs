@@ -262,15 +262,15 @@ impl Language {
             }
             (Self::English, "invalid_destination") => Some("Choose a valid download folder."),
             (Self::SimplifiedChinese, "invalid_destination") => Some("请选择有效的保存目录。"),
-            (Self::English, "invalid_selection") => Some("The selected items are no longer valid."),
-            (Self::SimplifiedChinese, "invalid_selection") => Some("当前选择的文件项无效。"),
+            (Self::English, "invalid_selection") => Some("The requested items are invalid."),
+            (Self::SimplifiedChinese, "invalid_selection") => Some("提交的下载项目无效。"),
             (Self::English, "invalid_connectivity") => Some("Invalid connection preference."),
             (Self::SimplifiedChinese, "invalid_connectivity") => Some("无效的连接策略设置。"),
             (Self::English, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE) => {
-                Some("Too many selected items; download their containing folder instead.")
+                Some("Select fewer items or download their parent folder.")
             }
             (Self::SimplifiedChinese, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE) => {
-                Some("选择的项目过多，请改为下载它们的父文件夹。")
+                Some("所选项目过多，请减少选择或下载父文件夹。")
             }
             (Self::English, Failure::CODE_REQUEST_TOO_LARGE) => Some("The request is too large."),
             (Self::SimplifiedChinese, Failure::CODE_REQUEST_TOO_LARGE) => Some("请求内容过大。"),

@@ -83,6 +83,7 @@ fn paused_transfer(operation_id: &str, share_instance: &str, target_path: &str) 
 
 fn download_input(session_id: &str, selection: ReceiveSelection) -> ReceiveDownloadInput {
     ReceiveDownloadInput {
+        origin: crate::DownloadOrigin::Direct,
         session_id: session_id.into(),
         destination: "/tmp/downloads".into(),
         selection,
@@ -435,21 +436,20 @@ fn oversized_receive_commands_fail_locally_with_semantic_failure_codes() {
     let oversized_paths: Vec<String> = (0..1024)
         .map(|index| format!("{index}/{}file.bin", "deep/".repeat(60)))
         .collect();
-    assert!(
-        controller
-            .receive_download(download_input(
-                "rs:1",
-                ReceiveSelection::Paths(oversized_paths),
-            ))
-            .is_none()
-    );
+    let origin = crate::DownloadOrigin::Checked { revision: 8 };
+    let input = ReceiveDownloadInput {
+        origin,
+        ..download_input("rs:1", ReceiveSelection::Paths(oversized_paths))
+    };
+    assert!(controller.receive_download(input).is_none());
     assert!(receiver.try_recv().is_err());
     let model = controller.model();
     assert!(model.pending_receive_starts.is_empty());
-    let error = &model
-        .action_events
-        .latest()
-        .unwrap()
+    let event = model.action_events.latest().unwrap();
+    assert!(
+        matches!(event.action, crate::HostAction::Download { origin: captured, .. } if captured == origin)
+    );
+    let error = &event
         .result
         .as_ref()
         .expect_err("oversized download error")

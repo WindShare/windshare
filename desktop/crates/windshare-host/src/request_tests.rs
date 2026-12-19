@@ -210,6 +210,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     assert!(open_wire.get("pending_id").is_none());
 
     let download = Command::ReceiveDownload {
+        origin: crate::DownloadOrigin::Direct,
         operation_id: "receive:7".into(),
         receive: crate::model::ReceiveWireInput {
             session_id: "rs:1".into(),
@@ -232,6 +233,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     assert!(dl_wire.get("pending_id").is_none());
 
     let nodes_download = Command::ReceiveDownload {
+        origin: crate::DownloadOrigin::Checked { revision: 12 },
         operation_id: "receive:8".into(),
         receive: crate::model::ReceiveWireInput {
             session_id: "rs:1".into(),
@@ -254,6 +256,8 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     assert!(!nodes_log.contains("01020304"));
     let nodes_wire = serde_json::to_value(&nodes_download).unwrap();
     assert!(nodes_wire.get("pending_id").is_none());
+    assert!(nodes_wire.get("origin").is_none());
+    assert!(nodes_wire["receive"].get("origin").is_none());
     assert_eq!(nodes_wire["receive"]["selection_mode"], "nodes");
     assert_eq!(
         nodes_wire["receive"]["include_directory_ids"],
@@ -360,6 +364,7 @@ fn oversized_validation_tailors_failure_code_and_message_to_command_kind() {
     );
 
     let receive_download = Command::ReceiveDownload {
+        origin: crate::DownloadOrigin::Checked { revision: 13 },
         operation_id: "receive:1".into(),
         receive: crate::model::ReceiveWireInput {
             session_id: "rs:1".into(),

@@ -8,7 +8,8 @@ fn download(request: &str) -> HostAction {
     HostAction::Download {
         operation_id: request.into(),
         session_id: "session".into(),
-        selection: 42,
+        selection_fingerprint: 42,
+        origin: windshare_host::DownloadOrigin::Direct,
     }
 }
 
@@ -97,7 +98,8 @@ fn two_sessions_can_be_blocked_by_one_checkpoint_before_either_rejection_is_seen
     let next_session = HostAction::Download {
         operation_id: "second".into(),
         session_id: "other".into(),
-        selection: 42,
+        selection_fingerprint: 42,
+        origin: windshare_host::DownloadOrigin::Direct,
     };
     let events = [
         rejected(download("first"), "a", "receive_requires_attention"),

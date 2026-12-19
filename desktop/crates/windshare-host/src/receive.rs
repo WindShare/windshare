@@ -247,6 +247,7 @@ impl Controller {
                 draft,
                 Command::ReceiveDownload {
                     operation_id: operation_id.clone(),
+                    origin: input.origin,
                     receive: wire,
                     pending_id,
                 },

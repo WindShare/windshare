@@ -20,6 +20,14 @@ impl RefreshSource {
     }
 }
 
+/// A one-item checkbox selection and a quick download can have identical
+/// wire payloads. Only the first belongs to an editable selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadOrigin {
+    Direct,
+    Checked { revision: u64 },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
     RetryAccountSelection,
@@ -34,7 +42,8 @@ pub enum HostAction {
     Download {
         operation_id: String,
         session_id: String,
-        selection: u64,
+        selection_fingerprint: u64,
+        origin: DownloadOrigin,
     },
     Pause(String),
     ResumeDownload(String),
@@ -51,15 +60,15 @@ impl HostAction {
             (
                 Self::Download {
                     session_id,
-                    selection,
+                    selection_fingerprint,
                     ..
                 },
                 Self::Download {
                     session_id: other_session,
-                    selection: other_selection,
+                    selection_fingerprint: other_selection,
                     ..
                 },
-            ) => session_id == other_session && selection == other_selection,
+            ) => session_id == other_session && selection_fingerprint == other_selection,
             _ => self == other,
         }
     }
@@ -229,6 +238,7 @@ impl Command {
             Self::ReceiveCloseSession => Action(HostAction::CloseSession),
             Self::ReceiveDownload {
                 operation_id,
+                origin,
                 receive,
                 ..
             } => {
@@ -246,7 +256,8 @@ impl Command {
                 Action(HostAction::Download {
                     operation_id: operation_id.clone(),
                     session_id: receive.session_id.clone(),
-                    selection: selection.finish(),
+                    selection_fingerprint: selection.finish(),
+                    origin: *origin,
                 })
             }
             Self::ReceivePause { operation_id } => Action(HostAction::Pause(operation_id.clone())),

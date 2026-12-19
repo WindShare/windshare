@@ -762,6 +762,7 @@ pub struct ReceiveBrowseInput {
 #[derive(Clone, Debug)]
 pub struct ReceiveDownloadInput {
     pub session_id: String,
+    pub origin: crate::DownloadOrigin,
     pub destination: String,
     pub selection: ReceiveSelection,
     pub display_name: Option<String>,

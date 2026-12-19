@@ -14,7 +14,8 @@ use crate::localization::{Language, Text};
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Task, Window};
 use std::{collections::HashSet, path::Path, time::Duration};
 use windshare_host::{
-    Model, ReceiveContentPath, ReceiveEntry, ReceiveSession, ReceiveTransfer, ReceiveTransferState,
+    DownloadOrigin, Model, ReceiveContentPath, ReceiveEntry, ReceiveSession, ReceiveTransfer,
+    ReceiveTransferState,
 };
 use windshare_ui::{Icon, Input, Tone};
 
@@ -271,8 +272,8 @@ impl ReceiveUiState {
             reconcile_inline_single_file_op(self.inline_transfer_op.as_deref(), previous, current);
     }
 
-    pub(super) fn session_id(&self) -> &str {
-        &self.session_id
+    pub(crate) fn selection_identity(&self) -> (&str, u64) {
+        (&self.session_id, self.selection.revision())
     }
 
     pub fn sync_session(&mut self, session_id: Option<&str>) -> bool {
@@ -344,8 +345,12 @@ impl ReceiveUiState {
         self.selection.summary()
     }
 
-    pub fn build_selection(&self) -> Option<BuiltSelection> {
-        self.selection.build_selection()
+    pub(super) fn checked_download(&self) -> Option<(BuiltSelection, DownloadOrigin)> {
+        let selection = self.selection.build_selection()?;
+        let origin = DownloadOrigin::Checked {
+            revision: self.selection.revision(),
+        };
+        Some((selection, origin))
     }
 }
 

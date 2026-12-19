@@ -129,6 +129,18 @@ impl Language {
             (CommandNotice::PreviousDownload, Self::SimplifiedChinese, _) => {
                 format!("上一个分享的 {count} 项下载未启动。{detail}")
             }
+            (CommandNotice::CheckedDownload, Self::English, 1) => {
+                format!("Download of the selected items didn’t start. {detail}")
+            }
+            (CommandNotice::CheckedDownload, Self::SimplifiedChinese, 1) => {
+                format!("所选项目的下载未启动。{detail}")
+            }
+            (CommandNotice::CheckedDownload, Self::English, _) => {
+                format!("{count} downloads of selected items didn’t start. {detail}")
+            }
+            (CommandNotice::CheckedDownload, Self::SimplifiedChinese, _) => {
+                format!("有 {count} 次勾选下载未启动。{detail}")
+            }
             (CommandNotice::Download, Self::English, 1) => {
                 format!("Download didn’t start. {detail}")
             }
