@@ -164,7 +164,7 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 	if needsTicket && renewal.appliesTo(record) {
 		err = service.renewFromLookup(ctx, record, renewal)
 	} else {
-		_, err = service.refreshRecord(ctx, record, now)
+		_, err = service.refreshRecord(ctx, record, record.liveProof(now))
 	}
 	service.scheduleNextRefresh(schedule, record, err)
 }
@@ -369,16 +369,16 @@ func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome
 		}
 		return RefreshSucceeded, nil
 	}
-	// Use the same expiry boundary as the request. Returning a cached prompt
-	// does not check the earlier submission.
-	now := service.config.Now()
+	var cached *Proof
 	if record.Credential == nil {
 		op = CommandRegister
-		if !record.hasLiveProof(now) {
+		cached = record.proofForRetry(service.config.Now())
+		// Only a new admission request can resolve an earlier submission.
+		if cached == nil {
 			ctx = service.withRegistrationOrigin(ctx, record)
 		}
 	}
-	return service.refreshRecord(ctx, record, now)
+	return service.refreshRecord(ctx, record, cached)
 }
 
 func (service *Service) syncRecord(ctx context.Context) (Record, error) {
@@ -394,14 +394,14 @@ func (service *Service) loadOrInitialize(ctx context.Context) (Record, error) {
 	return record, err
 }
 
-func (service *Service) refreshRecord(ctx context.Context, record Record, now time.Time) (RefreshOutcome, error) {
+func (service *Service) refreshRecord(ctx context.Context, record Record, cached *Proof) (RefreshOutcome, error) {
 	if record.Credential != nil {
 		if err := service.requestTicket(ctx, record); err != nil {
 			return "", err
 		}
 		return RefreshSucceeded, nil
 	}
-	proof, err := service.pendingRegistration(ctx, record, now)
+	proof, err := service.pendingRegistration(ctx, record, cached)
 	if err != nil {
 		return "", err
 	}

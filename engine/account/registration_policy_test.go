@@ -1,19 +1,156 @@
 package account
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
+
+func registrationWithEmailPrompt(cfg Config, issued session) Record {
+	return Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: Challenge{
+		Mode: emailChallenge, ExpiresAt: uint64(cfg.Now().Add(authorityChallengeLifetime).Unix()),
+	}}}
+}
+
+func TestRetryRechecksEmailPromptBeforeExpiry(t *testing.T) {
+	for _, action := range []Operation{CommandRegister, CommandRefresh} {
+		t.Run(string(action), func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			start := registrationWithEmailPrompt(cfg, issued)
+			cfg.Store = &MemoryStore{record: start}
+			work := Challenge{Mode: workChallenge, ID: "new-work", Bits: 4, ExpiresAt: start.registrationChallenge().ExpiresAt}
+			calls := 0
+			cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				var input struct {
+					Secret              string `json:"client_secret"`
+					Challenge, Solution string
+				}
+				if req.URL.Path != registrationPath || json.NewDecoder(req.Body).Decode(&input) != nil ||
+					input.Secret != start.SetupSecret || input.Challenge != "" || input.Solution != "" {
+					t.Fatal("expected fresh admission for the original setup")
+				}
+				if action == CommandRefresh {
+					return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: work}), nil
+				}
+				return accountReply(t, http.StatusOK, issued), nil
+			})
+			s := testService(t, cfg)
+			ctx := t.Context()
+			if action == CommandRefresh {
+				outcome, err := s.RefreshOnce(ctx)
+				if err != nil || outcome != RefreshNeedsRegistration {
+					t.Fatalf("refresh returned %s, %v", outcome, err)
+				}
+				saved, err := cfg.Store.Load(ctx)
+				if err != nil || saved.registrationChallenge() != work || saved.Proof.Solution != "" {
+					t.Fatal("refresh must save the new work without solving it")
+				}
+			} else {
+				if err := s.Register(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if current, _ := s.Snapshot(); current.State != Ready {
+					t.Fatalf("automatic registration still blocked: %s", current.State)
+				}
+			}
+			if calls != 1 {
+				t.Fatalf("admission requests = %d, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestShareKeepsEmailPromptUntilExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, issued := accountFixture(t)
+		base, start := cfg.Now(), time.Now()
+		cfg.Now = func() time.Time { return base.Add(time.Since(start)) }
+		cfg.Store = &MemoryStore{record: registrationWithEmailPrompt(cfg, issued)}
+		var attempts atomic.Int32
+		cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			if req.URL.Path != registrationPath {
+				t.Errorf("unexpected request %s", req.URL.Path)
+			}
+			return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "registration_unavailable"}), nil
+		})
+		s := testService(t, cfg)
+		share := s.NewShareAuthorization(t.Context())
+		defer share.Close()
+		share.Source("https://node.example")
+		synctest.Wait()
+		time.Sleep(authorityChallengeLifetime - time.Second)
+		synctest.Wait()
+		current, _ := s.Snapshot()
+		if calls := attempts.Load(); calls != 0 || current.Recovery != RequestEmailCode {
+			t.Fatalf("background rechecked a live prompt: calls=%d recovery=%s", calls, current.Recovery)
+		}
+		time.Sleep(time.Second + RefreshInterval)
+		synctest.Wait()
+		current, _ = s.Snapshot()
+		if calls := attempts.Load(); calls != 1 || current.State != RegistrationPaused {
+			t.Fatalf("expired prompt: calls=%d state=%s", calls, current.State)
+		}
+	})
+}
+
+func TestPromptRetryPreservesConcurrentDelivery(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	ctx := t.Context()
+	cfg.Store = &MemoryStore{record: registrationWithEmailPrompt(cfg, issued)}
+	delivery := registrationWithCode(cfg, issued).registrationChallenge()
+	cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != registrationPath {
+			t.Fatal("unexpected request during prompt retry")
+		}
+		if _, err := cfg.Store.Update(ctx, func(current Record) (Record, error) {
+			current.Proof = &Proof{Challenge: delivery}
+			return current, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "registration_unavailable"}), nil
+	})
+	s := testService(t, cfg)
+	_, err := s.RefreshOnce(ctx)
+	current, _ := s.Snapshot()
+	if err == nil || current.Recovery != EnterEmailCode || current.RegistrationCodeRevision != delivery.DeliveryRevision {
+		t.Fatalf("late pause displaced the new delivery: err=%v recovery=%s", err, current.Recovery)
+	}
+}
+
+func TestPromptRetryChecksLostRegistrationResponse(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	start := registrationWithEmailPrompt(cfg, issued)
+	cfg.Store = &MemoryStore{record: start}
+	calls := 0
+	cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 && req.URL.Path == registrationPath {
+			return nil, context.DeadlineExceeded
+		}
+		requireTicketRequest(t, req, start.SetupSecret)
+		return accountReply(t, http.StatusOK, issued), nil
+	})
+	s := testService(t, cfg)
+	err := s.Register(t.Context())
+	if current, _ := s.Snapshot(); err != nil || current.State != Ready || calls != 2 {
+		t.Fatalf("lost registration reply: err=%v state=%s calls=%d", err, current.State, calls)
+	}
+}
 
 func TestEmailPolicyChangeOnlyRetiresUndeliveredPrompts(t *testing.T) {
 	for _, delivered := range []bool{false, true} {
 		cfg, issued := accountFixture(t)
 		ctx := t.Context()
-		start := registrationWithCode(cfg, issued)
-		if !delivered {
-			start.Proof.Challenge.ID = ""
-			start.Proof.Challenge.DeliveryRevision = 0
+		start := registrationWithEmailPrompt(cfg, issued)
+		if delivered {
+			start = registrationWithCode(cfg, issued)
 		}
 		cfg.Store = &MemoryStore{record: start}
 		calls := 0

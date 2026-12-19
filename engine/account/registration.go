@@ -39,15 +39,37 @@ func (service *Service) transitionPrompt(ctx context.Context, record Record, cha
 	service.transition(ctx, record, requiredState(challenge), Failure{}, time.Time{})
 }
 
-func (record Record) hasLiveProof(now time.Time) bool {
-	return record.Proof != nil && record.Proof.Challenge.ExpiresAt > uint64(now.Unix())
+func (record Record) liveProof(now time.Time) *Proof {
+	if record.Proof == nil || record.Proof.Challenge.ExpiresAt <= uint64(now.Unix()) {
+		return nil
+	}
+	return record.Proof
+}
+
+// An address prompt only describes the last admission policy. A background
+// share can wait on it, but an explicit retry should check the current policy.
+func (record Record) proofForRetry(now time.Time) *Proof {
+	if record.registrationChallenge().EmailState(now) == challenge.AwaitingDelivery {
+		return nil
+	}
+	return record.liveProof(now)
 }
 
 // Automatic admission can issue a credential immediately. Once the authority asks
 // for user action, even a saved solution from an interrupted run needs a new gesture.
-func (service *Service) pendingRegistration(ctx context.Context, record Record, now time.Time) (*Proof, error) {
-	if record.hasLiveProof(now) {
-		return record.Proof, nil
+func (service *Service) pendingRegistration(ctx context.Context, record Record, cached *Proof) (*Proof, error) {
+	if cached != nil {
+		return cached, nil
+	}
+	// Keep the original step for the store comparison. A concurrent delivery
+	// must win over a late policy response.
+	if service.config.Diagnostics.Enabled() && record.Proof != nil {
+		previous := record.Proof.Challenge
+		fields := diagnostics.Fields{"previous_mode": diagnostics.Text(previous.Mode)}
+		if previous.ExpiresAt > 0 {
+			timestampField(fields, "expires_at", time.Unix(int64(previous.ExpiresAt), 0))
+		}
+		service.emitCommandEvent(ctx, "account_registration_admission_retried", fields)
 	}
 	challenge, err := service.submitRegistration(ctx, record, nil)
 	if err != nil || challenge == nil {
@@ -155,7 +177,8 @@ func (service *Service) Register(ctx context.Context) (err error) {
 		return errAlreadyRegistered
 	}
 	ctx = service.withRegistrationOrigin(ctx, record)
-	if record.registrationChallenge().HasEmailCode(service.config.Now()) {
+	now := service.config.Now()
+	if record.registrationChallenge().HasEmailCode(now) {
 		return service.continueEmailRegistration(ctx, record)
 	}
 	service.transition(ctx, record, Registering, Failure{}, time.Time{})
@@ -173,7 +196,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 			}
 		}
 	}()
-	pending, err := service.pendingRegistration(ctx, record, service.config.Now())
+	pending, err := service.pendingRegistration(ctx, record, record.proofForRetry(now))
 	if err != nil || pending == nil {
 		return service.resolveRegistration(ctx, record, err)
 	}
