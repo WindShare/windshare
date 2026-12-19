@@ -248,7 +248,7 @@ export const zhCN = {
   backToNodes: '返回节点列表',
   publicNodeKey: '节点公钥',
   zone: '分区',
-  nodePolicySaved: '策略已保存。',
+  nodePolicySaved: '策略已保存。节点通过心跳获取最新策略。',
   nodeDetails: '节点详情',
   loadingNode: '正在加载节点…',
   nodeNotFound: '找不到节点',

@@ -247,7 +247,7 @@ export const en = {
   backToNodes: 'Back to nodes',
   publicNodeKey: 'Node public key',
   zone: 'Zone',
-  nodePolicySaved: 'Policy saved.',
+  nodePolicySaved: 'Policy saved. The node retrieves the latest policy with each heartbeat.',
   nodeDetails: 'Node details',
   loadingNode: 'Loading node…',
   nodeNotFound: 'Node not found',
