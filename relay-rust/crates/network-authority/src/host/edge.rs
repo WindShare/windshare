@@ -6,7 +6,8 @@ use worker::{Context, Env, Method, Request, Response, Result, event};
 
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const REGISTRATION_LIMIT_DOMAIN: &[u8] = b"windshare/authority-registration-ingress/v1";
-const REGISTRATION_WINDOW_SECONDS: u64 = 10;
+const REGISTRATION_WINDOW_SECONDS: u64 =
+    include!(concat!(env!("OUT_DIR"), "/registration_window.rs"));
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const NO_STORE_CACHE_CONTROL: &str = "no-store";
 

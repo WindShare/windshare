@@ -1,7 +1,7 @@
 use crate::{
     Account, Authority, Credential, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier,
     Profile, Rate, Registration, RegistrationPolicy, Session, Store, StoredPassword,
-    admission::ThrottleTarget,
+    admission::{ThrottleTarget, WorkIssuance},
     challenges::Answer,
     password::invalid_credentials,
     profile::email_owner_key,
@@ -112,7 +112,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
 
     /// # Errors
     /// Refuses invalid or restricted creation requests; retries preserve existing credentials.
-    pub fn register(&mut self, source: &str, request: Registration) -> Result<Session> {
+    pub fn register_account(
+        &mut self,
+        source: &str,
+        request: Registration,
+        issuance: &mut WorkIssuance,
+    ) -> Result<Session> {
         let attempt = RegistrationAttempt::from_secret(&request.client_secret)?;
         // Persisted client entropy makes a lost setup response safe to retry without
         // creating another principal or spending another creation-rate token.
@@ -127,6 +132,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             Answer::parse(request.challenge.as_deref(), request.solution.as_deref())?,
             &settings,
             account_count,
+            issuance,
         )?;
         let mode = admission.mode();
         let existing_owner = admission

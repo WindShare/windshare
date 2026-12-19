@@ -5,68 +5,105 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use windshare_relay_access::source::hmac_sha256;
 
-const DOMAIN: &[u8] = b"windshare/authority-registration-work/v1\0";
-const EXPIRY_BYTES: usize = size_of::<u64>();
-// A 192-bit authentication tag leaves room for expiry in the original 32-byte
-// ID. A longer base64 ID would push ordinary client inputs into a second SHA block.
+const DOMAIN: &[u8] = b"windshare/authority-registration-work/v2\0";
+// One difficulty byte and seven bytes of Unix seconds preserve both the 192-bit
+// tag and the 32-byte ID used in the client's work loop.
+const HEADER_BYTES: usize = size_of::<u64>();
 const TAG_BYTES: usize = 24;
-const TOKEN_BYTES: usize = EXPIRY_BYTES + TAG_BYTES;
+const TOKEN_BYTES: usize = HEADER_BYTES + TAG_BYTES;
+
+#[derive(Clone, Copy)]
+pub struct Terms {
+    pub bits: u8,
+    pub expires_at: u64,
+}
+
+impl Terms {
+    pub const fn live(self, now: u64) -> bool {
+        self.expires_at > now && self.expires_at - now <= CHALLENGE_SECONDS
+    }
+
+    fn header(self) -> [u8; HEADER_BYTES] {
+        let mut header = self.expires_at.to_be_bytes();
+        assert_eq!(header[0], 0, "Unix seconds must fit the work token");
+        header[0] = self.bits;
+        header
+    }
+
+    const fn from_header(mut header: [u8; HEADER_BYTES]) -> Self {
+        let bits = header[0];
+        header[0] = 0;
+        Self {
+            bits,
+            expires_at: u64::from_be_bytes(header),
+        }
+    }
+
+    pub fn issue(self, peppers: &PepperRing, attempt: RegistrationAttempt) -> Challenge {
+        let header = self.header();
+        let tag = authentication_tag(peppers.active_key(), attempt, header);
+        let mut token = [0_u8; TOKEN_BYTES];
+        token[..HEADER_BYTES].copy_from_slice(&header);
+        token[HEADER_BYTES..].copy_from_slice(&tag);
+        Challenge {
+            id: URL_SAFE_NO_PAD.encode(token),
+            delivery_revision: None,
+            mode: RegistrationMode::ProofOfWork,
+            bits: self.bits,
+            expires_at: self.expires_at,
+        }
+    }
+}
 
 fn authentication_tag(
     key: &[u8],
     attempt: RegistrationAttempt,
-    bits: u8,
-    expiry: [u8; EXPIRY_BYTES],
+    header: [u8; HEADER_BYTES],
 ) -> [u8; TAG_BYTES] {
-    let mac = hmac_sha256(key, &[DOMAIN, attempt.digest(), &[bits], &expiry]);
+    let mac = hmac_sha256(key, &[DOMAIN, attempt.digest(), &header]);
     *mac.first_chunk().expect("tag fits SHA-256")
 }
 
-// Keep the ID opaque to the existing clients. The registration attempt and current
-// difficulty are already known to the verifier, so neither needs to travel in the ID.
-pub fn issue(
-    peppers: &PepperRing,
-    attempt: RegistrationAttempt,
-    bits: u8,
-    expires_at: u64,
-) -> Challenge {
-    let expiry = expires_at.to_be_bytes();
-    let tag = authentication_tag(peppers.active_key(), attempt, bits, expiry);
-    let mut token = [0_u8; TOKEN_BYTES];
-    token[..EXPIRY_BYTES].copy_from_slice(&expiry);
-    token[EXPIRY_BYTES..].copy_from_slice(&tag);
-    Challenge {
-        id: URL_SAFE_NO_PAD.encode(token),
-        delivery_revision: None,
-        mode: RegistrationMode::ProofOfWork,
-        bits,
-        expires_at,
-    }
+#[derive(Debug)]
+pub enum Rejection {
+    InvalidToken,
+    Expired,
+    DifficultyRaised,
+    IncorrectSolution,
 }
 
-pub fn accepts(
+pub fn verify(
     peppers: &PepperRing,
     attempt: RegistrationAttempt,
-    bits: u8,
+    minimum_bits: u8,
     now: u64,
     answer: Answer<'_>,
-) -> bool {
+) -> Result<Terms, Rejection> {
     let mut token = [0_u8; TOKEN_BYTES];
     if URL_SAFE_NO_PAD.decode_slice(answer.id, &mut token) != Ok(TOKEN_BYTES) {
-        return false;
+        return Err(Rejection::InvalidToken);
     }
-    let (expiry, tag) = token
-        .split_first_chunk::<EXPIRY_BYTES>()
+    let (header, tag) = token
+        .split_first_chunk::<HEADER_BYTES>()
         .expect("fixed-length token");
-    let expires_at = u64::from_be_bytes(*expiry);
-    if expires_at <= now || expires_at - now > CHALLENGE_SECONDS {
-        return false;
+    if !peppers
+        .any_key_matches(|key| bool::from(authentication_tag(key, attempt, *header).ct_eq(tag)))
+    {
+        return Err(Rejection::InvalidToken);
     }
-    // Bind to the durable registration identity, not the IP. Moving networks
-    // must preserve completed work, and issuance is idempotent for that identity.
-    peppers.any_key_matches(|key| {
-        bool::from(authentication_tag(key, attempt, bits, *expiry).ct_eq(tag))
-    }) && matches_difficulty(answer, bits)
+    let issued = Terms::from_header(*header);
+    if !issued.live(now) {
+        return Err(Rejection::Expired);
+    }
+    // A lower minimum must not strand completed work. The client still owes
+    // the difficulty it was issued, even if a new offer would be cheaper.
+    if issued.bits < minimum_bits {
+        return Err(Rejection::DifficultyRaised);
+    }
+    if !matches_difficulty(answer, issued.bits) {
+        return Err(Rejection::IncorrectSolution);
+    }
+    Ok(issued)
 }
 
 fn matches_difficulty(answer: Answer<'_>, bits: u8) -> bool {

@@ -144,6 +144,23 @@ fn completed_work_survives_cold_start_and_network_change_and_redeems_once() {
 }
 
 #[test]
+fn lowering_difficulty_preserves_completed_work_even_after_a_new_offer() {
+    let mut authority = work_authority(1, 1);
+    let original = work_challenge(&mut authority, "wifi", 1);
+    let answer = solved(1, original.clone());
+    let mut settings = authority.settings().unwrap();
+    settings.pow_bits -= 1;
+    save(&mut authority.store, "settings", &settings).unwrap();
+
+    authority.environment.work_issuance = WorkIssuance::default();
+    let easier = work_challenge(&mut authority, "mobile", 1);
+    assert_eq!(easier.bits, settings.pow_bits);
+    assert_ne!(easier.id, original.id);
+    authority.register("mobile", answer).unwrap();
+    assert_eq!(authority.account_count().unwrap(), 1);
+}
+
+#[test]
 fn work_is_bound_to_the_attempt_difficulty_and_authenticated_expiry() {
     let mut authority = work_authority(3, 10);
     let first = work_challenge(&mut authority, "shared", 1);
@@ -152,13 +169,20 @@ fn work_is_bound_to_the_attempt_difficulty_and_authenticated_expiry() {
     let mut wrong_attempt = answer.clone();
     wrong_attempt.client_secret = registration(2).client_secret;
     authority.environment.now += 1;
-    let mut altered = first;
-    let mut bytes = URL_SAFE_NO_PAD.decode(&altered.id).unwrap();
+    let mut altered_expiry = first.clone();
+    let mut bytes = URL_SAFE_NO_PAD.decode(&first.id).unwrap();
     bytes[size_of::<u64>() - 1] ^= 1;
-    altered.id = URL_SAFE_NO_PAD.encode(bytes);
+    altered_expiry.id = URL_SAFE_NO_PAD.encode(bytes);
+
+    let mut altered_difficulty = first;
+    let mut bytes = URL_SAFE_NO_PAD.decode(&altered_difficulty.id).unwrap();
+    altered_difficulty.bits += 1;
+    bytes[0] = altered_difficulty.bits;
+    altered_difficulty.id = URL_SAFE_NO_PAD.encode(bytes);
     let invalid = [
         wrong_attempt,
-        solved(1, altered),
+        solved(1, altered_expiry),
+        solved(1, altered_difficulty),
         Registration {
             challenge: Some("invalid".into()),
             ..answer.clone()

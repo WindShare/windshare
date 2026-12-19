@@ -39,5 +39,8 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 
+[build-dependencies]
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+
 [lints]
 workspace = true

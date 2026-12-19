@@ -14,7 +14,7 @@ mod storage;
 mod telemetry;
 use crate::{Authority, Environment, Fault, PepperRing, Signing, WorkIssuance};
 use futures_util::StreamExt;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use storage::Database;
 use worker::{DurableObject, Env, Method, Request, Response, Result, State, durable_object};
@@ -41,7 +41,6 @@ async fn read_body(request: &mut Request) -> Result<Option<Vec<u8>>> {
 struct WorkerEnvironment {
     email_delivery_configured: bool,
     peppers: PepperRing,
-    work_issuance: Rc<WorkIssuance>,
 }
 
 impl Environment for WorkerEnvironment {
@@ -50,9 +49,6 @@ impl Environment for WorkerEnvironment {
     }
     fn email_delivery_configured(&self) -> bool {
         self.email_delivery_configured
-    }
-    fn work_issuance(&self) -> &WorkIssuance {
-        &self.work_issuance
     }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
@@ -70,7 +66,7 @@ pub struct NetworkAuthority {
     env: Env,
     signing: OnceCell<Signing>,
     peppers: OnceCell<PepperRing>,
-    work_issuance: Rc<WorkIssuance>,
+    work_issuance: Rc<RefCell<WorkIssuance>>,
     schema_ready: Cell<bool>,
     publishing: futures_util::lock::Mutex<()>,
     kv_alarm_deadline: Cell<Option<u64>>,
@@ -122,7 +118,6 @@ impl NetworkAuthority {
         Ok(WorkerEnvironment {
             email_delivery_configured,
             peppers: self.peppers()?,
-            work_issuance: Rc::clone(&self.work_issuance),
         })
     }
 
@@ -176,10 +171,11 @@ impl DurableObject for NetworkAuthority {
             _ => {}
         }
         let context = routes::Context::new(&request, &self.env)?;
+        let work_issuance = Rc::clone(&self.work_issuance);
         let email_delivery_configured = mail::Webhook::configured(&self.env).is_some();
         match self.transact(
             email_delivery_configured,
-            move |authority, _| match routes::dispatch(authority, context, &bytes) {
+            move |authority, _| match routes::dispatch(authority, context, &bytes, &work_issuance) {
                 Ok(response) => Ok(response),
                 Err(error) => {
                     if let Some(fault) = error.downcast_ref::<Fault>() {

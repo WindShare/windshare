@@ -164,9 +164,6 @@ impl Environment for Clock {
     fn email_delivery_configured(&self) -> bool {
         self.email_delivery_configured
     }
-    fn work_issuance(&self) -> &WorkIssuance {
-        &self.work_issuance
-    }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
     }
@@ -201,6 +198,13 @@ fn listed_node(key: [u8; 32], zone: Zone, region: &str) -> Node {
 }
 
 impl Authority<Memory, Clock> {
+    fn register(&mut self, source: &str, request: Registration) -> Result<Session> {
+        let mut issuance = std::mem::take(&mut self.environment.work_issuance);
+        let outcome = self.register_account(source, request, &mut issuance);
+        self.environment.work_issuance = issuance;
+        outcome
+    }
+
     fn seed_node(&mut self, id: [u8; 32], zone: Zone, region: &str) -> Node {
         let node = listed_node(id, zone, region);
         save(&mut self.store, &key("node", &id), &node).unwrap();

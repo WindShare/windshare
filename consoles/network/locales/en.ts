@@ -206,7 +206,7 @@ export const en = {
   mailRequired: 'Email verification · mail service required',
   difficulty: 'Proof-of-work difficulty (bits)',
   allowance: 'Daily relay allowance per account (GiB)',
-  rateLimits: 'Registration rate limits',
+  rateLimits: 'Account creation rate limits',
   sourceBurst: 'Burst per source',
   sourceRefill: 'Seconds per new account, per source',
   networkBurst: 'Network-wide burst',

@@ -275,28 +275,30 @@ impl<R: Store, E: Environment> Authority<R, E> {
         ctx: &CreationContext<'_>,
         answer: Option<Answer<'_>>,
         settings: &Settings,
+        issuance: &mut WorkIssuance,
     ) -> Result<Authorization> {
         let challenge = match ctx.mode {
             RegistrationMode::Automatic => return Ok(Authorization::Automatic),
             RegistrationMode::ProofOfWork => {
                 let peppers = self.environment.password_peppers();
                 if let Some(answer) = answer {
-                    let accepted =
-                        work::accepts(peppers, ctx.attempt, settings.pow_bits, ctx.now, answer);
+                    let checked =
+                        work::verify(peppers, ctx.attempt, settings.pow_bits, ctx.now, answer);
                     tracing::debug!(
                         event = "registration_work_checked",
                         attempt = %ctx.attempt.fingerprint(),
                         source_bucket = ctx.source_bucket,
                         challenge_fingerprint = %fingerprint(answer.id),
-                        accepted,
+                        minimum_bits = settings.pow_bits,
+                        issued_bits = checked.as_ref().ok().map(|terms| terms.bits),
+                        rejection = ?checked.as_ref().err(),
+                        accepted = checked.is_ok(),
                     );
-                    if accepted {
+                    if checked.is_ok() {
                         return Ok(Authorization::Work);
                     }
                 }
-                self.environment
-                    .work_issuance()
-                    .challenge(ctx, settings, peppers)?
+                issuance.challenge(ctx, settings, peppers)?
             }
             RegistrationMode::Email => match self.check_registration_email(ctx.attempt, answer)? {
                 EmailCheck::Accepted(email) => return Ok(Authorization::Email(email)),
@@ -320,6 +322,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         answer: Option<Answer<'_>>,
         settings: &Settings,
         account_count: u64,
+        issuance: &mut WorkIssuance,
     ) -> Result<CreationAdmission> {
         let now = self.environment.now();
         let source_id = self.daily_digest(SOURCE_BUCKET_DOMAIN, source.as_bytes(), now);
@@ -380,7 +383,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             escalated,
             now,
         };
-        let authorization = self.authorize_creation(&ctx, answer, settings)?;
+        let authorization = self.authorize_creation(&ctx, answer, settings, issuance)?;
         Ok(CreationAdmission {
             source_key,
             source_bucket,

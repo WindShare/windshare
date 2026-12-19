@@ -81,11 +81,15 @@ standard priority. Exhausted data or stale entitlements give it lowest priority.
 Usage retries preserve batch IDs and accounting days across restarts.
 Revocations and blocks persist until an explicit newer decision.
 
-The edge binding `REGISTRATION_REQUESTS` limits bursts per source and location.
-PoW challenges expire after 15 minutes. The authority caches source limits and
-retry hints in memory, so a restart clears those counters but preserves valid work.
-Changing difficulty or retiring the issuing pepper invalidates pending work.
-Account creation quotas remain durable per source and globally.
+The console sets durable account creation quotas per source and globally.
+The separate `REGISTRATION_REQUESTS` edge binding limits all registration
+requests per source and location, including retries. Its period in `wrangler.toml`
+also sets the edge's `Retry-After` header.
+
+PoW verification is stateless. Restarting clears issuance counters and retry
+hints. For 15 minutes, completed work remains valid across restarts, network
+changes and difficulty decreases while PoW is required and the signing pepper
+is retained. A higher minimum requires a new challenge.
 
 PoW defaults to 28 bits, about 16 seconds at 16M attempts/s. Calibrate with
 `go test ./engine/account -run '^$' -bench BenchmarkProofAttempt`; difficulty

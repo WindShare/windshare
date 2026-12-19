@@ -49,7 +49,6 @@ pub trait Store {
 pub trait Environment {
     fn now(&self) -> u64;
     fn email_delivery_configured(&self) -> bool;
-    fn work_issuance(&self) -> &crate::WorkIssuance;
     fn password_peppers(&self) -> &crate::PepperRing;
     /// # Errors
     /// Fails if cryptographic entropy is unavailable.
