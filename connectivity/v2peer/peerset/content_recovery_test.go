@@ -308,7 +308,8 @@ func testRouteBlockedTURN(t *testing.T, limited bool) {
 		}
 
 		origin := owner.config.Clock.Now()
-		manager.acceptService(origin, turnGrant("home"), false)
+		manager.storeGrant(origin, turnGrant("home"), false)
+		manager.step(origin, true, transferlanes.SchedulingDemand{QueuedBytes: 1}, nil)
 		synctest.Wait()
 		first := receive(t, attempts)
 		admitTURN(first, true)

@@ -6,13 +6,12 @@ import { PeerSlotPool, type PeerSlotLease, type PeerAttemptOrdinal } from '../se
 import type { ReceiverSessionRuntime } from '../session/runtime'
 import type { PeerAttemptHandle } from './peer-set/contract'
 import type { PeerAdmittedLane } from './peer-failure'
-import { TURNDeliveryPressure, type TURNContentDemand, type TURNNeed } from './turn-demand'
-import { TURNRequestPlan, type FullRequest, type Retry } from './turn-requests'
+import { canRecover, TURNDeliveryPressure, type TURNContentDemand, type TURNNeed } from './turn-demand'
+import { ReceivedTURNGrant, TURNRequestPlan, type FullRequest, type Retry } from './turn-requests'
 
 const BACKOFF_MS = [2000, 10_000, 30_000] as const
 const RESPONSE_MS = 8000
 const SETTLING_MS = 2000
-const MAX_RENEWAL_DELAY_MS = 86_400_000n - 30_000n
 
 interface Request { mode: TURNMode; owner: Service | FullRequest; until: number; cancel: AbortController }
 interface Leg {
@@ -29,6 +28,7 @@ interface Service extends Retry {
   readonly id: string
   readonly role: TURNGrant['role']
   recheck: number
+  grant?: ReceivedTURNGrant
   current: Leg
   replacement?: Leg
   work?: Promise<void>
@@ -37,6 +37,7 @@ interface Options {
   session: Pick<ReceiverSessionRuntime, 'subscribeTURNControls' | 'sendTURNControl' | 'availableLaneIds' | 'laneEpoch' | 'retireLaneIfCovered'>
   slots: PeerSlotPool
   now(): number
+  demand(): TURNContentDemand
   identity(): Uint8Array
   hasDelivered(lane: PeerAdmittedLane): boolean
   start(grant: TURNGrant, identity: PeerPathIdentity, ordinal: PeerAttemptOrdinal): PeerAttemptHandle
@@ -107,18 +108,30 @@ export class TURNPaths {
   #maintain(service: Service, now: number, need: TURNNeed): void {
     if (service.work) return
     const leg = service.current
-    if (!leg.lane) {
-      if (now < service.recheck) {
-        this.#releaseCoolingService(service)
-        return
-      }
-      if (service.role === 'fallback' && need.recovery !== 'all') {
-        closeSlot(leg)
-        return
-      }
-      if (!need.recovery || (!leg.slot && (!this.#hasRoom() || this.#pendingFull()))) return
-    } else if (!need.networkWork || now < leg.refresh) return
-    if (now >= service.recheck && now >= service.due) this.#request(service)
+    if (leg.lane) {
+      if (now < leg.refresh) return
+      // A lane can become unavailable before its detach callback. It no longer
+      // qualifies for renewal, but may still have a useful replacement.
+      if (!canRecover(need, service.role) && !this.#available(leg.lane)) return
+    } else if (!this.#canAttach(service, now, need)) return
+
+    if (!need.networkWork || now < service.recheck || now < service.due) return
+    const grant = service.grant?.at(now)
+    delete service.grant
+    if (grant) this.#connectService(service, grant, now)
+    else this.#request(service)
+  }
+
+  #canAttach(service: Service, now: number, need: TURNNeed): boolean {
+    if (now < service.recheck) {
+      this.#releaseCoolingService(service)
+      return false
+    }
+    if (!canRecover(need, service.role)) {
+      if (service.role === 'fallback') closeSlot(service.current)
+      return false
+    }
+    return !!service.current.slot || (this.#hasRoom() && !this.#pendingFull())
   }
 
   #pendingFull(): boolean {
@@ -190,25 +203,35 @@ export class TURNPaths {
       this.#abortRequests()
       return
     }
+    const now = this.#options.now()
+    // An asynchronous reply may race a route change between throughput ticks.
+    const need = grants.grants.length && this.#options.session.availableLaneIds().length
+      ? this.#pressure.evaluate(now, this.#options.demand()) : undefined
     if ('id' in owner) {
-      this.#applyServiceResponse(owner, grants, targetedGrant)
+      if (targetedGrant) this.#storeGrant(owner, targetedGrant, now, need)
+      else this.#deferService(owner, grants)
       return
     }
-    this.#plan.observe(owner.mode, this.#options.now(), grants.recheck)
+    this.#plan.observe(owner.mode, now, grants.recheck)
     if (grants.status === 'retry_later') {
       this.#retry(owner)
       return
     }
-    this.#admitNewServices(this.#services, grants.grants)
+    this.#admitNewServices(this.#services, grants.grants, now, need)
     if (grants.status === 'partial_retryable') this.#retry(owner)
     else owner.complete = true
   }
 
-  #applyServiceResponse(service: Service, grants: TURNGrants, grant?: TURNGrant): void {
-    if (grant) {
-      if (service.current.slot || this.#hasRoom()) this.#connectService(service, grant)
-      return
-    }
+  #storeGrant(service: Service, grant: TURNGrant, now: number, need: TURNNeed | undefined): void {
+    service.recheck = 0
+    service.grant = new ReceivedTURNGrant(grant, now)
+    if (need) this.#maintain(service, now, need)
+    if (service.grant) this.#options.trace?.('turn_grant_deferred', {
+      serviceId: service.id, grantId: encodeBase64Url(grant.grantId), mode: need?.recovery ?? 'none',
+    })
+  }
+
+  #deferService(service: Service, grants: TURNGrants): void {
     const delay = Math.max(Number(grants.recheck.parallelMs), Number(grants.recheck.fallbackMs))
     if (delay === 0) {
       this.#retry(service)
@@ -221,14 +244,14 @@ export class TURNPaths {
     this.#releaseCoolingService(service)
   }
 
-  #admitNewServices(activation: Map<string, Service>, grants: readonly TURNGrant[]): void {
+  #admitNewServices(activation: Map<string, Service>, grants: readonly TURNGrant[], now: number, need: TURNNeed | undefined): void {
     for (const grant of grants) {
       if (this.#services !== activation) return
       if (this.#services.has(grant.serviceId)) continue
       if (!this.#hasRoom()) break
       const service: Service = { id: grant.serviceId, role: grant.role, recheck: 0, current: { refresh: Infinity }, failures: 0, due: 0 }
       this.#services.set(service.id, service)
-      this.#connectService(service, grant)
+      this.#storeGrant(service, grant, now, need)
     }
   }
 
@@ -254,13 +277,11 @@ export class TURNPaths {
       (!service.current.lane || !this.#available(service.current.lane))
   }
 
-  #connectService(service: Service, grant: TURNGrant): void {
-    if (service.work) return
-    service.recheck = 0
+  #connectService(service: Service, grant: TURNGrant, now: number): void {
     let finish!: () => void
     // Both starting a peer and withdrawing the previous lane can synchronously end the activation.
     service.work = new Promise<void>(resolve => { finish = resolve })
-    void this.#connect(service, grant).catch(() => this.#retry(service)).finally(() => {
+    void this.#connect(service, grant, now).catch(() => this.#retry(service)).finally(() => {
       delete service.work
       if (this.#services.get(service.id) === service && this.#exhausted(service)) closeSlot(service.current)
       finish()
@@ -272,12 +293,11 @@ export class TURNPaths {
       this.#options.session.laneEpoch(lane.laneId) === lane.laneEpoch
   }
 
-  async #connect(service: Service, grant: TURNGrant): Promise<void> {
+  async #connect(service: Service, grant: TURNGrant, now: number): Promise<void> {
     const old = service.current
     const predecessor = old.lane
     // Waiting for the previous lane to drain must not extend the issuer's deadline.
-    const delay = grant.renewAfterMs > MAX_RENEWAL_DELAY_MS ? MAX_RENEWAL_DELAY_MS : grant.renewAfterMs
-    const refresh = delay === 0n ? Infinity : this.#options.now() + Number(delay)
+    const refresh = grant.renewAfterMs === 0n ? Infinity : now + Number(grant.renewAfterMs)
     const retirement = predecessor && this.#options.session.retireLaneIfCovered(predecessor)
     const leg: Leg = predecessor && !retirement ? { refresh: Infinity } : old
     if (leg !== old) service.replacement = leg

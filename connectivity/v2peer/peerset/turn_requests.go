@@ -28,20 +28,18 @@ func (b *turnBatch) due(now time.Time) bool {
 	return !b.recheck.IsZero() && !now.Before(b.recheck)
 }
 
-// A sender deadline authorizes recovery before the first grant exists. A
-// parallel deadline alone must never widen discovery to fallback services.
+func (b *turnBatch) ready(now time.Time) bool {
+	return !b.complete && b.retry.ready(now)
+}
+
+// Discovery can start a new batch. Recovery can only revisit a scheduled one.
+// A parallel deadline alone must not reissue abandoned fallback credentials.
 func (f *turnRequestPlan) next(now time.Time, need turnsession.Need) p.TURNMode {
-	if need.Recover(p.TURNRoleFallback) && f.all.due(now) {
+	if (need.Discovery == p.TURNAll && f.all.ready(now)) || (need.Recover(p.TURNRoleFallback) && f.all.due(now)) {
 		return p.TURNAll
 	}
-	if need.Recover(p.TURNRoleParallel) && f.parallel.due(now) {
-		return max(p.TURNParallel, need.Discovery)
-	}
-	if need.Discovery != 0 {
-		b := f.batch(need.Discovery)
-		if !b.complete && b.retry.ready(now) {
-			return need.Discovery
-		}
+	if (need.Discovery != 0 && f.parallel.ready(now)) || (need.Recover(p.TURNRoleParallel) && f.parallel.due(now)) {
+		return p.TURNParallel
 	}
 	return 0
 }

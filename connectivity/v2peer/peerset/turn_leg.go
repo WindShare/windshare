@@ -16,6 +16,28 @@ import (
 
 const maximumRenewalDelay = 24*time.Hour - 30*time.Second
 
+// A grant can wait for demand without holding a peer slot. The sender's
+// remaining lifetime and renewal window keep running during that wait.
+type receivedTURNGrant struct {
+	value    p.TURNGrant
+	received time.Time
+}
+
+func (r receivedTURNGrant) at(now time.Time) (p.TURNGrant, bool) {
+	g := r.value
+	if g.ValidForMS == 0 {
+		return g, true
+	}
+	elapsed := uint64(max(0, (now.Sub(r.received) + time.Millisecond - 1).Milliseconds()))
+	renew := min(g.RenewAfterMS, uint64(maximumRenewalDelay.Milliseconds()))
+	if elapsed >= renew {
+		return p.TURNGrant{}, false
+	}
+	g.ValidForMS -= elapsed
+	g.RenewAfterMS = renew - elapsed
+	return g, true
+}
+
 type turnLeg struct {
 	counted      bool
 	stalled      bool
@@ -61,8 +83,7 @@ func (m *turnManager) start(now time.Time, l *turnLeg, g p.TURNGrant) {
 	l.stalledClose.Store(false)
 	l.refresh = time.Time{}
 	if g.RenewAfterMS > 0 {
-		delay := min(g.RenewAfterMS, uint64(maximumRenewalDelay.Milliseconds()))
-		l.refresh = now.Add(time.Duration(delay) * time.Millisecond)
+		l.refresh = now.Add(time.Duration(g.RenewAfterMS) * time.Millisecond)
 	}
 	ordinal, err := l.slot.Next()
 	if err != nil {

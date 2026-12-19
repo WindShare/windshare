@@ -16,7 +16,7 @@ func (f *turnFixture) fallback() *testTURNAttempt {
 	grant := turnGrant("backup")
 	grant.Role = p.TURNRoleFallback
 	grant.ValidForMS, grant.RenewAfterMS = 31000, 1000
-	f.manager.acceptService(f.origin, grant, false)
+	f.connect(grant, false)
 	synctest.Wait()
 	a := receive(f.t, f.attempts)
 	f.admit(a)
@@ -221,7 +221,7 @@ func TestTURNFastDeliveryDefersLostFallbackOnly(t *testing.T) {
 		backup := turnGrant("backup")
 		backup.Role = p.TURNRoleFallback
 		f.manager.accept(f.origin.Add(3*time.Second), p.TURNGrants{RequestID: req.RequestID, Status: p.TURNOK, Grants: []p.TURNGrant{backup, turnGrant("parallel")}})
-		synctest.Wait()
+		f.step(3*time.Second, d)
 		for range 2 {
 			a := receive(t, f.attempts)
 			f.admit(a)
@@ -244,6 +244,97 @@ func TestTURNFastDeliveryDefersLostFallbackOnly(t *testing.T) {
 		}
 		if got := receive(t, f.attempts); got.grant.ServiceID != "extra" {
 			t.Fatal("quota after slot release suppressed backfill")
+		}
+	})
+}
+
+func TestTURNLateRenewalUsesCurrentDemandAndOriginalDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		resume time.Duration
+	}{{"reuse", 6 * time.Second}, {"renewal-due", 13 * time.Second}, {"expired", 40 * time.Second}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newTURNFixture(t)
+				a := f.fallback()
+				f.step(0, turnPressure(0))
+				f.reply(f.request(p.TURNParallel, ""), p.TURNOK)
+				f.step(time.Second, turnPressure(4<<20))
+				req := f.request(p.TURNAll, "backup")
+				f.runtime.DetachLane(a.lane)
+				synctest.Wait()
+				f.step(2*time.Second, turnPressure(8<<20))
+				grant := turnGrant("backup")
+				grant.Role = p.TURNRoleFallback
+				// One second in the receive queue plus the time waiting for demand.
+				grant.ValidForMS, grant.RenewAfterMS = 31_000, 11_000
+				f.respond(p.TURNGrants{RequestID: req.RequestID, Status: p.TURNOK, Grants: []p.TURNGrant{grant}})
+				f.step(3*time.Second, turnPressure(12<<20))
+				if len(f.attempts) != 0 || f.manager.pool.Available() != peerslot.Count {
+					t.Fatal("late renewal rebuilt an idle fallback or reserved a slot")
+				}
+				blocked := lanes.SchedulingDemand{QueuedBytes: 4096, RemainingBytes: 4096}
+				f.step(tc.resume, blocked)
+				if tc.resume >= 13*time.Second {
+					if len(f.attempts) != 0 {
+						t.Fatal("used a grant past its renewal deadline")
+					}
+					f.request(p.TURNAll, "backup")
+					return
+				}
+				if len(f.runtime.requests) != 0 {
+					t.Fatal("requested a second credential while the deferred grant was reusable")
+				}
+				next := receive(t, f.attempts)
+				if next.grant.ValidForMS != 27000 || next.grant.RenewAfterMS != 7000 {
+					t.Fatalf("remaining lifetime %d, renewal %d", next.grant.ValidForMS, next.grant.RenewAfterMS)
+				}
+				f.admit(next)
+				f.step(13*time.Second-time.Millisecond, blocked)
+				if len(f.runtime.requests) != 0 {
+					t.Fatal("early renewal")
+				}
+				f.step(13*time.Second, blocked)
+				f.request(p.TURNAll, "backup")
+			})
+		})
+	}
+}
+
+func TestTURNLateMixedGrantsAdmitOnlyUsefulServices(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		f.step(0, turnPressure(0))
+		f.reply(f.request(p.TURNParallel, ""), p.TURNOK)
+		f.step(3*time.Second, turnPressure(0))
+		req := f.request(p.TURNAll, "")
+		backup := turnGrant("backup")
+		backup.Role = p.TURNRoleFallback
+		f.respond(p.TURNGrants{RequestID: req.RequestID, Status: p.TURNOK, Grants: []p.TURNGrant{backup, turnGrant("parallel")}})
+		f.step(4*time.Second, turnPressure(16<<20))
+		if len(f.attempts) != 1 || receive(t, f.attempts).grant.ServiceID != "parallel" {
+			t.Fatal("fast transfer should admit only parallel capacity")
+		}
+		f.step(7*time.Second, turnPressure(16<<20))
+		if len(f.runtime.requests) != 0 || receive(t, f.attempts).grant.ServiceID != "backup" {
+			t.Fatal("did not reuse the static fallback on stall")
+		}
+	})
+}
+
+func TestTURNDeferredGrantCannotOutliveDownload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		f.step(0, turnPressure(0))
+		f.reply(f.request(p.TURNParallel, ""), p.TURNOK, "home")
+		f.step(time.Second, lanes.SchedulingDemand{QueuedBytes: 1, CapacityWaitingBytes: 1})
+		if len(f.attempts) != 0 || f.manager.pool.Available() != peerslot.Count {
+			t.Fatal("sink pressure started a connection or reserved a slot")
+		}
+		f.manager.step(f.origin.Add(time.Second), false, lanes.SchedulingDemand{}, nil)
+		f.step(2*time.Second, lanes.SchedulingDemand{QueuedBytes: 1})
+		if len(f.attempts) != 0 || len(f.runtime.requests) != 0 {
+			t.Fatal("a later download inherited a deferred grant")
 		}
 	})
 }

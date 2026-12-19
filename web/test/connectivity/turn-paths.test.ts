@@ -5,7 +5,7 @@ import type { TURNTraceStage } from '../../src/connectivity/diagnostics'
 import type { PeerAdmittedLane, PeerAttemptResult } from '../../src/connectivity/peer-failure'
 import { createPeerAttemptIdentity, type PeerPathIdentity } from '../../src/session/identities'
 import { PeerSlotPool, type PeerAttemptOrdinal } from '../../src/session/peer-slots/slots'
-import { decodeTURNDemand, encodeTURNGrants, type TURNDemand, type TURNStatus } from '../../src/protocol/turn-control'
+import { decodeTURNDemand, encodeTURNGrants, type TURNDemand, type TURNGrant, type TURNStatus } from '../../src/protocol/turn-control'
 
 const network = {
   queuedBytes: 1, queuedBlocks: 1, networkWaitingBytes: 1, capacityWaitingBytes: 0, unfinishedBytes: 0,
@@ -25,6 +25,7 @@ function fixture(
   onTrace?: (stage: TURNTraceStage, lane?: PeerAdmittedLane) => void,
 ) {
   let now = 1000, value = 0
+  let current = network
   let activeLanes = new Set([1])
   const epochs = new Map([[1, 0]])
   let listener: ((body: Uint8Array<ArrayBuffer>) => void) | undefined
@@ -40,11 +41,11 @@ function fixture(
   const delivered = new Set<string>()
   const laneKey = (lane: PeerAdmittedLane) => `${lane.laneId}:${lane.laneEpoch}`
   const requests: TURNDemand[] = []
-  const attempts: Array<{ ordinal: PeerAttemptOrdinal; path: PeerPathIdentity; finish: (result: PeerAttemptResult) => void }> = []
+  const attempts: Array<{ grant: TURNGrant; ordinal: PeerAttemptOrdinal; path: PeerPathIdentity; finish: (result: PeerAttemptResult) => void }> = []
   const released: number[] = []
   const traces: Array<{ stage: TURNTraceStage; grantId?: string; reason?: string; path?: PeerPathIdentity; lane?: PeerAdmittedLane }> = []
   const manager = new TURNPaths({
-    now: () => now, slots, identity: () => new Uint8Array(16).fill(++value),
+    demand: () => current, now: () => now, slots, identity: () => new Uint8Array(16).fill(++value),
     hasDelivered: (lane) => delivered.has(laneKey(lane)),
     session: {
       subscribeTURNControls: (cb) => { listener = cb; return () => { listener = undefined } },
@@ -53,9 +54,9 @@ function fixture(
       laneEpoch: (id) => epochs.get(id),
       retireLaneIfCovered,
     },
-    start: (_grant, path, ordinal) => {
+    start: (grant, path, ordinal) => {
       const { promise, resolve } = deferred<PeerAttemptResult>()
-      attempts.push({ ordinal, path, finish: (result) => {
+      attempts.push({ grant, ordinal, path, finish: (result) => {
         if (result.type === 'admitted') {
           epochs.set(result.lane.laneId, result.lane.laneEpoch)
           activeLanes.add(result.lane.laneId)
@@ -80,7 +81,8 @@ function fixture(
   })
   return {
     manager, slots, attempts, requests, released, traces, epochs, retireLaneIfCovered,
-    step: (elapsed: number, d = network) => { now += elapsed; manager.step(d) },
+    step: (elapsed: number, d = network) => { now += elapsed; current = d; manager.step(d) },
+    advance: (elapsed: number, d = network) => { now += elapsed; current = d },
     available: (...ids: number[]) => { activeLanes = new Set(ids) },
     deliver: (lane: PeerAdmittedLane) => { delivered.add(laneKey(lane)) },
     reply: (status: TURNStatus = 'ok', services = status === 'ok' ? ['home'] : [], ttl = 60_000n,
@@ -797,5 +799,83 @@ it('does not let delivery on an outgoing live lane clear refresh backoff', async
   expect(f.requests).toHaveLength(count)
   advance(1)
   expect(f.requests).toHaveLength(count + 1)
+  await f.manager.reset()
+})
+
+it.each([3000, 10_000, 37_000])('re-evaluates a late renewal and preserves its original deadlines after %i ms', async wait => {
+  const { f, lose } = await activeFallback()
+  f.step(1000, { ...network, usefulBytes: 4 * MiB })
+  const request = f.requests.at(-1)!
+  expect(request.serviceIds).toEqual(['backup'])
+  lose()
+  f.step(2000, { ...network, usefulBytes: 12 * MiB })
+  f.reply('ok', ['backup'], 30_000n, request, undefined, 10_000n, ['backup'])
+  expect(f.attempts).toHaveLength(1)
+  expect(f.slots.available).toBe(8)
+  expect(f.traces.at(-1)?.stage).toBe('turn_grant_deferred')
+  const count = f.requests.length
+  f.step(wait, blocked)
+  if (wait < 10_000) {
+    expect(f.attempts).toHaveLength(2)
+    expect(f.attempts[1]!.grant).toMatchObject({ validForMs: 27_000n, renewAfterMs: 7000n })
+    f.attempts[1]!.finish({ type: 'admitted', lane: { laneId: 3, laneEpoch: 1 } })
+    await settle()
+    f.step(10_000 - wait - 1, blocked)
+    expect(f.requests).toHaveLength(count)
+    f.step(1, blocked)
+  } else {
+    expect(f.attempts).toHaveLength(1)
+  }
+  expect(f.requests).toHaveLength(count + 1)
+  expect(f.requests.at(-1)?.serviceIds).toEqual(['backup'])
+  await f.manager.reset()
+})
+
+it('admits only parallel capacity from a late mixed reply until delivery stalls again', async () => {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', [])
+  f.step(3000)
+  const fast = { ...network, usefulBytes: 16 * MiB }
+  f.advance(1000, fast)
+  f.reply('ok', ['backup', 'parallel'], 0n, undefined, undefined, 0n, ['backup'])
+  expect(f.attempts.map(a => a.grant.serviceId)).toEqual(['parallel'])
+  f.step(3000, fast)
+  expect(f.attempts).toHaveLength(2)
+  expect(f.requests).toHaveLength(2)
+  await f.manager.reset()
+})
+
+it('keeps parallel quota rechecks and retries from reissuing an exhausted fallback', async () => {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', [], 0n, undefined, { parallelMs: 60_000n, fallbackMs: 0n })
+  f.step(3000)
+  f.reply('ok', ['backup'], 0n, undefined, { parallelMs: 57_000n, fallbackMs: 0n }, 0n, ['backup'])
+  f.attempts[0]!.finish({ type: 'lifecycle-cancelled', owner: 'last-activation' })
+  await settle()
+  for (const wait of [2000, 10_000, 30_000]) {
+    f.step(wait)
+    expect(f.requests.at(-1)?.serviceIds).toEqual(['backup'])
+    f.reply('retry_later')
+  }
+  f.step(15_000)
+  f.reply('retry_later')
+  f.step(2000)
+  expect(f.requests.slice(-2).map(r => r.mode)).toEqual(['parallel', 'parallel'])
+  await f.manager.reset()
+})
+
+it('holds a late grant during sink backpressure and discards it when the download ends', async () => {
+  const f = fixture()
+  f.step(0)
+  f.advance(1000, { ...blocked, capacityWaitingBytes: 1 })
+  f.reply('ok', ['home'])
+  expect(f.attempts).toHaveLength(0)
+  expect(f.slots.available).toBe(8)
+  await f.manager.reset()
+  f.step(1000, blocked)
+  expect(f.attempts).toHaveLength(0)
+  expect(f.requests).toHaveLength(1)
   await f.manager.reset()
 })

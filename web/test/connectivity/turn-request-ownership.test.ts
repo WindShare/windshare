@@ -20,7 +20,7 @@ function fixture(onParallelReply: (manager: TURNPaths) => void) {
   const requests: TURNDemand[] = [], started: string[] = [], admitted: string[] = []
   const lanes = new Map([[1, 0]])
   const manager = new TURNPaths({
-    slots: new PeerSlotPool(), now: () => now, identity: () => new Uint8Array(16).fill(1),
+    demand: () => demand, slots: new PeerSlotPool(), now: () => now, identity: () => new Uint8Array(16).fill(1),
     hasDelivered: () => false,
     session: {
       subscribeTURNControls: (callback) => { receive = callback; return () => {} },
@@ -114,7 +114,7 @@ function queuedFixture(start?: ConstructorParameters<typeof TURNPaths>[0]['start
   })
   let now = 0
   const manager = new TURNPaths({
-    session: runtime,
+    session: runtime, demand: () => demand,
     slots: new PeerSlotPool(),
     now: () => now,
     identity: () => new Uint8Array(16).fill(1),

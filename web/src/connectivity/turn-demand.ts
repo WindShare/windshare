@@ -1,5 +1,5 @@
 import type { LaneSet } from '../content/lane-set'
-import type { TURNMode } from '../protocol/turn-control'
+import type { TURNGrant, TURNMode } from '../protocol/turn-control'
 import { THROUGHPUT_SAMPLE_MS } from './peer-set/throughput'
 
 export type TURNContentDemand = ReturnType<LaneSet['schedulingDemand']>
@@ -17,6 +17,10 @@ export interface TURNNeed {
   discovery: TURNMode | undefined
   recovery: TURNMode | undefined
   networkWork: boolean
+}
+
+export function canRecover(need: TURNNeed, role: TURNGrant['role']): boolean {
+  return need.recovery === 'all' || (need.recovery === 'parallel' && role === 'parallel')
 }
 
 export class TURNDeliveryPressure {

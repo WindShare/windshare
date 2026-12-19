@@ -20,7 +20,7 @@ func TestTURNRenewalRequestsFreshCredentialsWhenNetworkWorkResumes(t *testing.T)
 		f.runtime.attach(session.LaneIdentity{ID: 100})
 		grant := turnGrant("home")
 		grant.ValidForMS, grant.RenewAfterMS = 60_000, 45_000
-		f.manager.acceptService(f.origin, grant, false)
+		f.connect(grant, false)
 		synctest.Wait()
 		first := receive(t, f.attempts)
 		f.admit(first)
@@ -79,7 +79,7 @@ func TestTURNReboundUsesIssuerDeadlineAndKeepsLiveLaneDuringCooldown(t *testing.
 		f := newTURNFixture(t)
 		g := turnGrant("home")
 		g.ValidForMS, g.RenewAfterMS = 31_000, 1_000
-		f.manager.acceptService(f.origin, g, false)
+		f.connect(g, false)
 		f.admit(receive(t, f.attempts))
 		d := lanes.SchedulingDemand{UnfinishedBytes: 1}
 		f.step(time.Second, d)
@@ -274,5 +274,35 @@ func TestParallelQuotaSurvivesFallbackEscalation(t *testing.T) {
 		}
 		f.step(96*time.Second, turnPressure(180<<20))
 		f.request(p.TURNAll, "")
+	})
+}
+
+func TestTURNParallelRecheckDoesNotReissueExhaustedFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		d := turnPressure(0)
+		f.step(0, d)
+		f.manager.accept(f.origin, p.TURNGrants{RequestID: f.request(p.TURNParallel, "").RequestID, Status: p.TURNOK, Recheck: p.TURNRecheck{ParallelMS: 60000}})
+		f.step(3*time.Second, d)
+		grant := turnGrant("backup")
+		grant.Role = p.TURNRoleFallback
+		f.manager.accept(f.origin.Add(3*time.Second), p.TURNGrants{
+			RequestID: f.request(p.TURNAll, "").RequestID, Status: p.TURNOK, Recheck: p.TURNRecheck{ParallelMS: 57000}, Grants: []p.TURNGrant{grant},
+		})
+		f.step(3*time.Second, d)
+		receive(t, f.attempts).Close()
+		synctest.Wait()
+		f.step(3*time.Second, d)
+		for _, sec := range []int{5, 15, 45} {
+			elapsed := time.Duration(sec) * time.Second
+			f.step(elapsed, d)
+			f.reply(f.request(p.TURNAll, "backup"), p.TURNRetryLater)
+			f.step(elapsed, d)
+		}
+		f.step(60*time.Second, d)
+		f.reply(f.request(p.TURNParallel, ""), p.TURNRetryLater)
+		f.step(60*time.Second, d)
+		f.step(62*time.Second, d)
+		f.request(p.TURNParallel, "")
 	})
 }
