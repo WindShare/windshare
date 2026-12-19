@@ -208,7 +208,7 @@ type gatedBlockProtocolOpener struct {
 	err     error
 }
 
-func (opener gatedBlockProtocolOpener) DecodeBlock(content.FileRevisionDescriptor, uint64, []byte) (records.BlockRecord, error) {
+func (opener gatedBlockProtocolOpener) DecodeBlockOwned(content.FileRevisionDescriptor, uint64, []byte) (records.BlockRecord, error) {
 	close(opener.started)
 	<-opener.release
 	return records.BlockRecord{}, opener.err

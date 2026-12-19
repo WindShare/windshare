@@ -84,16 +84,16 @@ func testTransferReadmission(t *testing.T, changeStage func(string) error) {
 		ctx context.Context, lease transfer.RevisionHandle, descriptor content.FileRevisionDescriptor,
 		requested content.Range, sink transfer.RangeSink,
 	) error {
-		err := continuation.ReadRange(ctx, lease, descriptor, requested, transfer.RangeSinkFunc(func(ctx context.Context, offset uint64, data []byte) error {
-			transferred += uint64(len(data))
+		err := continuation.ReadRange(ctx, lease, descriptor, requested, transfer.RangeSinkFunc(func(ctx context.Context, offset uint64, data content.Plaintext) error {
+			transferred += uint64(data.Len())
 			if descriptor.FileRevision() != firstRevision && !cutAt.IsZero() && offset < firstRange.End {
-				retriedBytes += min(uint64(len(data)), firstRange.End-offset)
+				retriedBytes += min(uint64(data.Len()), firstRange.End-offset)
 			}
 			return sink.WriteRange(ctx, offset, data)
 		}))
 		if err != nil {
 			if reopened, ok := err.(*content.RevisionReopenedError); ok {
-				staleSink := transfer.RangeSinkFunc(func(context.Context, uint64, []byte) error {
+				staleSink := transfer.RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error {
 					t.Error("a stale reader wrote bytes after the revision changed")
 					return transfer.ErrBlockIdentity
 				})

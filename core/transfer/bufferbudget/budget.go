@@ -10,7 +10,7 @@ import (
 
 var ErrReservation = errors.New("buffer does not own a matching live reservation")
 
-// Budget owns both retained copies and immediately reclaimable cache across
+// Budget owns both active deliveries and immediately reclaimable cache across
 // receivers. Cache eviction never calls another receiver while holding a lock.
 type Budget struct {
 	mu      sync.Mutex

@@ -44,23 +44,23 @@ func (reader adversarialRangeReader) ReadRange(
 	sink RangeSink,
 ) error {
 	length := int(requested.Length())
-	data := make([]byte, length)
+	data := content.BorrowPlaintext(make([]byte, length))
 	switch reader.mode {
 	case adversarialRangeExtraFuture:
 		if err := sink.WriteRange(ctx, requested.Offset, data); err != nil {
 			return err
 		}
-		return sink.WriteRange(ctx, requested.End, []byte{1})
+		return sink.WriteRange(ctx, requested.End, content.BorrowPlaintext([]byte{1}))
 	case adversarialRangeOutside:
-		return sink.WriteRange(ctx, requested.End, []byte{1})
+		return sink.WriteRange(ctx, requested.End, content.BorrowPlaintext([]byte{1}))
 	case adversarialRangeDuplicate:
 		half := max(1, length/2)
-		if err := sink.WriteRange(ctx, requested.Offset, data[:half]); err != nil {
+		if err := sink.WriteRange(ctx, requested.Offset, data.Slice(0, half)); err != nil {
 			return err
 		}
-		return sink.WriteRange(ctx, requested.Offset, data[:half])
+		return sink.WriteRange(ctx, requested.Offset, data.Slice(0, half))
 	case adversarialRangePartial:
-		return sink.WriteRange(ctx, requested.Offset, data[:max(1, length/2)])
+		return sink.WriteRange(ctx, requested.Offset, data.Slice(0, max(1, length/2)))
 	case adversarialRangeErrorAfterWrite:
 		if err := sink.WriteRange(ctx, requested.Offset, data); err != nil {
 			return err
@@ -70,7 +70,7 @@ func (reader adversarialRangeReader) ReadRange(
 		if err := sink.WriteRange(ctx, requested.Offset, data); err != nil {
 			return err
 		}
-		_ = sink.WriteRange(ctx, requested.End, []byte{1})
+		_ = sink.WriteRange(ctx, requested.End, content.BorrowPlaintext([]byte{1}))
 		return reader.err
 	case adversarialRangeCanceledBeforeWrite:
 		// A block can arrive just as the caller stops the job: the broker's
@@ -88,15 +88,15 @@ func (reader adversarialRangeReader) ReadRange(
 		// Model receivercontinuation resuming into the same atomic sink after a
 		// retiring generation cancels an in-flight range write.
 		half := max(1, length/2)
-		if err := sink.WriteRange(ctx, requested.Offset, data[:half]); err != nil {
+		if err := sink.WriteRange(ctx, requested.Offset, data.Slice(0, half)); err != nil {
 			return err
 		}
 		internalCtx, cancel := context.WithCancel(ctx)
 		cancel()
-		if err := sink.WriteRange(internalCtx, requested.Offset+uint64(half), data[half:]); !errors.Is(err, context.Canceled) {
+		if err := sink.WriteRange(internalCtx, requested.Offset+uint64(half), data.Slice(half, length)); !errors.Is(err, context.Canceled) {
 			return errors.New("expected internal cancellation rejection")
 		}
-		return sink.WriteRange(ctx, requested.Offset+uint64(half), data[half:])
+		return sink.WriteRange(ctx, requested.Offset+uint64(half), data.Slice(half, length))
 	case adversarialRangeInternalCancelThenReopened:
 		internalCtx, cancel := context.WithCancel(ctx)
 		cancel()
@@ -263,7 +263,7 @@ func TestTransferJobRangeWriteRecoversAfterInternalContextCancel(t *testing.T) {
 }
 
 func TestAtomicRequestedRangeSinkEnforcesAllocationAndArithmeticBounds(t *testing.T) {
-	target := RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil })
+	target := func(context.Context, uint64, []byte) error { return nil }
 	for _, requested := range []content.Range{
 		{},
 		{Offset: 2, End: 1},
@@ -280,7 +280,7 @@ func TestAtomicRequestedRangeSinkEnforcesAllocationAndArithmeticBounds(t *testin
 	if err != nil || uint64(len(maximum.data)) != maximumAtomicRequestedRangeSize {
 		t.Fatalf("maximum atomic request = (bytes=%d, err=%v)", len(maximum.data), err)
 	}
-	if err := maximum.WriteRange(context.Background(), math.MaxUint64, []byte{1}); !isJobTerminalError(err) || normalizedFault(err) != fault.DependencyContractFault() {
+	if err := maximum.WriteRange(context.Background(), math.MaxUint64, content.BorrowPlaintext([]byte{1})); !isJobTerminalError(err) || normalizedFault(err) != fault.DependencyContractFault() {
 		t.Fatalf("overflowing write error = %v, want dependency contract", err)
 	}
 }

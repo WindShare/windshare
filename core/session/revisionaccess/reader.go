@@ -329,8 +329,8 @@ type progressSink struct {
 	failure error
 }
 
-func (s *progressSink) WriteRange(ctx context.Context, offset uint64, data []byte) error {
-	if offset != s.next || len(data) == 0 || uint64(len(data)) > s.end-s.next {
+func (s *progressSink) WriteRange(ctx context.Context, offset uint64, data content.Plaintext) error {
+	if offset != s.next || data.Len() == 0 || uint64(data.Len()) > s.end-s.next {
 		s.failure = transfer.ErrBlockIdentity
 		return s.failure
 	}
@@ -338,6 +338,6 @@ func (s *progressSink) WriteRange(ctx context.Context, offset uint64, data []byt
 		s.failure = err
 		return err
 	}
-	s.next += uint64(len(data))
+	s.next += uint64(data.Len())
 	return nil
 }

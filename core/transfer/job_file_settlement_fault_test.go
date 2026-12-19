@@ -597,7 +597,7 @@ func (r scriptedRangeReader) ReadRange(ctx context.Context, _ RevisionHandle, _ 
 	if r.err != nil {
 		return r.err
 	}
-	return sink.WriteRange(ctx, requested.Offset, make([]byte, requested.Length()))
+	return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.Length())))
 }
 
 func branchJob(t *testing.T, output *jobOutput, revisions *jobRevisionClient, blocks RangeReader) (*TransferJob, catalog.FileID) {

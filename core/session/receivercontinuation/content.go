@@ -222,13 +222,13 @@ func (s *remainingSink) ranges() []content.Range {
 	defer s.mu.Unlock()
 	return append([]content.Range(nil), s.missing...)
 }
-func (s *remainingSink) WriteRange(ctx context.Context, offset uint64, data []byte) error {
+func (s *remainingSink) WriteRange(ctx context.Context, offset uint64, data content.Plaintext) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.target.WriteRange(ctx, offset, data); err != nil {
 		return err
 	}
-	end := offset + uint64(len(data))
+	end := offset + uint64(data.Len())
 	next := make([]content.Range, 0, len(s.missing)+1)
 	for _, part := range s.missing {
 		if end <= part.Offset || offset >= part.End {

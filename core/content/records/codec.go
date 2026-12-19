@@ -135,12 +135,24 @@ const (
 )
 
 func encodeBlock(record BlockRecord) ([]byte, error) {
-	if uint64(len(record.data)) > math.MaxUint32 {
+	if len(record.data) == 0 || uint64(len(record.data)) > math.MaxUint32 {
 		return nil, ErrInvalidRecord
 	}
 	var prefixBuf [maxBlockPrefixBytes]byte
 	prefix := appendBlockPrefix(prefixBuf[:0], record.descriptor, record.index, uint32(len(record.data)))
 	return slices.Concat(prefix, record.data), nil
+}
+
+func prepareBlockBuffer(descriptor content.FileRevisionDescriptor, index uint64) ([]byte, []byte, error) {
+	plainLength, err := blockPlainLength(descriptor, index)
+	if err != nil {
+		return nil, nil, err
+	}
+	var prefixBuf [maxBlockPrefixBytes]byte
+	prefix := appendBlockPrefix(prefixBuf[:0], descriptor, index, plainLength)
+	object := make([]byte, len(prefix)+int(plainLength))
+	copy(object, prefix)
+	return object, object[len(prefix):], nil
 }
 
 func decodeBlock(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
@@ -182,7 +194,8 @@ func decodeBlockGeneral(plaintext []byte, expected content.FileRevisionDescripto
 	if err != nil {
 		return BlockRecord{}, ErrInvalidRecord
 	}
-	return NewBlockRecord(expected, index, data)
+	// The general CBOR decoder already allocated independent bytes.
+	return newOwnedBlockRecord(expected, index, data)
 }
 
 // matchCanonicalBlockPayload borrows the payload only when the entire record

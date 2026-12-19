@@ -49,7 +49,7 @@ func TestPreviewCapacityRetryPreservesRevisionRecovery(t *testing.T) {
 				if attempt == 1 {
 					return content.NewRevisionReopenedError(prev, next)
 				}
-				return sink.WriteRange(ctx, 0, []byte("a"))
+				return sink.WriteRange(ctx, 0, content.BorrowPlaintext([]byte("a")))
 			},
 		}
 		stream, err := diagnostics.NewStream(8, nil)
@@ -271,7 +271,7 @@ func TestPreviewReleasesPriorityOnExit(t *testing.T) {
 					if tc.name == "slow body" {
 						time.Sleep(previewCapacityBudget)
 					}
-					return sink.WriteRange(ctx, 0, []byte("a"))
+					return sink.WriteRange(ctx, 0, content.BorrowPlaintext([]byte("a")))
 				}
 				r.openFn = func(_ context.Context, attempt int, _ catalog.FileID) (transfer.OpenedRevision, error) {
 					if attempt == 2 && tc.name == "replaced during probe without release" {
@@ -429,7 +429,7 @@ func TestPreviewDoesNotRestartAfterPublishingHeaders(t *testing.T) {
 		},
 		readFn: func(ctx context.Context, _ int, _ transfer.RevisionHandle, _ content.FileRevisionDescriptor, span content.Range, sink transfer.RangeSink) error {
 			if span.Offset == 0 {
-				return sink.WriteRange(ctx, 0, header)
+				return sink.WriteRange(ctx, 0, content.BorrowPlaintext(header))
 			}
 			return busy
 		},

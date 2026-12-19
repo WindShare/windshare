@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
@@ -52,21 +53,44 @@ type BlockRecord struct {
 	data       []byte
 }
 
-func NewBlockRecord(descriptor content.FileRevisionDescriptor, index uint64, data []byte) (BlockRecord, error) {
+func blockPlainLength(descriptor content.FileRevisionDescriptor, index uint64) (uint32, error) {
 	if descriptor.ShareInstance().IsZero() || descriptor.FileID().IsZero() || descriptor.FileRevision().IsZero() {
-		return BlockRecord{}, ErrInvalidRecord
+		return 0, ErrInvalidRecord
 	}
-	expected, err := descriptor.Geometry().BlockPlainLength(index)
+	length, err := descriptor.Geometry().BlockPlainLength(index)
 	if err != nil {
-		return BlockRecord{}, fmt.Errorf("%w: %w", ErrInvalidRecord, err)
+		return 0, fmt.Errorf("%w: %w", ErrInvalidRecord, err)
 	}
-	if uint64(len(data)) != uint64(expected) {
-		return BlockRecord{}, fmt.Errorf("%w: block %d has %d bytes, expected %d", ErrInvalidRecord, index, len(data), expected)
+	return length, nil
+}
+
+func validateBlockRecord(descriptor content.FileRevisionDescriptor, index uint64, dataLen int) error {
+	expected, err := blockPlainLength(descriptor, index)
+	if err != nil {
+		return err
+	}
+	if uint64(dataLen) != uint64(expected) {
+		return fmt.Errorf("%w: block %d has %d bytes, expected %d", ErrInvalidRecord, index, dataLen, expected)
+	}
+	return nil
+}
+
+func NewBlockRecord(descriptor content.FileRevisionDescriptor, index uint64, data []byte) (BlockRecord, error) {
+	if err := validateBlockRecord(descriptor, index, len(data)); err != nil {
+		return BlockRecord{}, err
 	}
 	return BlockRecord{descriptor: descriptor, index: index, data: append([]byte(nil), data...)}, nil
+}
+
+func newOwnedBlockRecord(descriptor content.FileRevisionDescriptor, index uint64, data []byte) (BlockRecord, error) {
+	if err := validateBlockRecord(descriptor, index, len(data)); err != nil {
+		return BlockRecord{}, err
+	}
+	return BlockRecord{descriptor: descriptor, index: index, data: slices.Clip(data)}, nil
 }
 
 func (r BlockRecord) Descriptor() content.FileRevisionDescriptor { return r.descriptor }
 func (r BlockRecord) LocalBlockIndex() uint64                    { return r.index }
 func (r BlockRecord) DataLength() int                            { return len(r.data) }
-func (r BlockRecord) Data() []byte                               { return append([]byte(nil), r.data...) }
+func (r BlockRecord) Plaintext() content.Plaintext               { return content.BorrowPlaintext(r.data) }
+func (r BlockRecord) Data() []byte                               { return r.Plaintext().Clone() }

@@ -223,7 +223,7 @@ func TestStreamFilePreviewHandlesSourceDriftAndReusableReopen(t *testing.T) {
 				if attempt == 1 {
 					return content.NewRevisionReopenedError(prevDesc, sameDesc)
 				}
-				return sink.WriteRange(ctx, req.Offset, payload[req.Offset:req.End])
+				return sink.WriteRange(ctx, req.Offset, content.BorrowPlaintext(payload[req.Offset:req.End]))
 			},
 		}
 		var out bytes.Buffer
@@ -457,7 +457,7 @@ func TestStreamFilePreviewAutoPhotoPreservesMultiWindowRuntimeErrors(t *testing.
 					if attempt == 2 {
 						return tc.window2Err
 					}
-					return sink.WriteRange(ctx, req.Offset, validMultiWindow[req.Offset:req.End])
+					return sink.WriteRange(ctx, req.Offset, content.BorrowPlaintext(validMultiWindow[req.Offset:req.End]))
 				},
 			}
 			err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: reader}, FilePreviewRequest{
@@ -497,7 +497,7 @@ func TestStreamFilePreviewAutoPhotoPreservesMultiWindowRuntimeErrors(t *testing.
 				if attempt == 2 {
 					return content.NewRevisionReopenedError(prevDesc, sameDesc)
 				}
-				return sink.WriteRange(ctx, req.Offset, validMultiWindow[req.Offset:req.End])
+				return sink.WriteRange(ctx, req.Offset, content.BorrowPlaintext(validMultiWindow[req.Offset:req.End]))
 			},
 		}
 		var out bytes.Buffer
@@ -523,7 +523,7 @@ func TestStreamFilePreviewAutoPhotoPreservesMultiWindowRuntimeErrors(t *testing.
 				if req.Offset > 0 {
 					return content.NewRevisionReopenedError(prevDesc, sameDesc)
 				}
-				return sink.WriteRange(ctx, req.Offset, validMultiWindow[req.Offset:req.End])
+				return sink.WriteRange(ctx, req.Offset, content.BorrowPlaintext(validMultiWindow[req.Offset:req.End]))
 			},
 		}
 		err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: exhausted}, FilePreviewRequest{
@@ -573,7 +573,7 @@ func TestStreamFilePreviewAutoPhotoPreservesMultiWindowRuntimeErrors(t *testing.
 					return transfer.OpenedRevision{Handle: previewHandle(attempt), Descriptor: desc}, nil
 				},
 				readFn: func(ctx context.Context, _ int, _ transfer.RevisionHandle, _ content.FileRevisionDescriptor, req content.Range, sink transfer.RangeSink) error {
-					return sink.WriteRange(ctx, req.Offset, tc.payload[req.Offset:req.End])
+					return sink.WriteRange(ctx, req.Offset, content.BorrowPlaintext(tc.payload[req.Offset:req.End]))
 				},
 			}
 			err := streamFilePreview(context.Background(), context.Background(), previewSource{reader: reader}, FilePreviewRequest{

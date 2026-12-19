@@ -99,11 +99,11 @@ func (reader *reopeningEvidenceReader) ReadRange(
 			return err
 		}
 	}
-	return reader.Session.ReadRange(ctx, lease, descriptor, requested, transfer.RangeSinkFunc(func(ctx context.Context, offset uint64, data []byte) error {
+	return reader.Session.ReadRange(ctx, lease, descriptor, requested, transfer.RangeSinkFunc(func(ctx context.Context, offset uint64, data content.Plaintext) error {
 		if err := sink.WriteRange(ctx, offset, data); err != nil {
 			return err
 		}
-		return evidence.observePayload(descriptor.FileRevision(), offset, uint64(len(data)))
+		return evidence.observePayload(descriptor.FileRevision(), offset, uint64(data.Len()))
 	}))
 }
 

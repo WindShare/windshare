@@ -19,7 +19,7 @@ type queueWaitRecordDecoder struct {
 	delay time.Duration
 }
 
-func (opener queueWaitRecordDecoder) DecodeBlock(descriptor content.FileRevisionDescriptor, index uint64, _ []byte) (records.BlockRecord, error) {
+func (opener queueWaitRecordDecoder) DecodeBlockOwned(descriptor content.FileRevisionDescriptor, index uint64, _ []byte) (records.BlockRecord, error) {
 	if opener.delay > 0 {
 		time.Sleep(opener.delay)
 	}

@@ -64,7 +64,7 @@ func (reader *blockingFirstRangeReader) ReadRange(
 			return context.Cause(ctx)
 		}
 	}
-	return sink.WriteRange(ctx, requested.Offset, make([]byte, requested.Length()))
+	return sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.Length())))
 }
 
 func (reader *blockingFirstRangeReader) Unblock() {

@@ -33,7 +33,7 @@ func metricsBroker(t *testing.T, lanes *transferlanes.Set, descriptor content.Fi
 	return broker
 }
 func metricRead(broker *BlockBroker, descriptor content.FileRevisionDescriptor, start, end uint64) error {
-	return broker.ReadRange(context.Background(), transferID[content.LeaseID](77), descriptor, content.Range{Offset: start, End: end}, RangeSinkFunc(func(context.Context, uint64, []byte) error { return nil }))
+	return broker.ReadRange(context.Background(), transferID[content.LeaseID](77), descriptor, content.Range{Offset: start, End: end}, RangeSinkFunc(func(context.Context, uint64, content.Plaintext) error { return nil }))
 }
 
 func TestDownloadMetricsSurviveGenerationAndLaneEpochReplacement(t *testing.T) {
@@ -178,7 +178,7 @@ func TestDownloadMetricsExcludeOutputWaitWithActivePrefetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	broker := metricsBroker(t, lanes, descriptor, metrics)
-	err = broker.ReadRange(context.Background(), transferID[content.LeaseID](77), descriptor, content.Range{Offset: 0, End: uint64(catalog.MinChunkSize) * 2}, RangeSinkFunc(func(_ context.Context, offset uint64, _ []byte) error {
+	err = broker.ReadRange(context.Background(), transferID[content.LeaseID](77), descriptor, content.Range{Offset: 0, End: uint64(catalog.MinChunkSize) * 2}, RangeSinkFunc(func(_ context.Context, offset uint64, _ content.Plaintext) error {
 		if offset == 0 {
 			<-secondStarted
 			lanes.Remove(identity)

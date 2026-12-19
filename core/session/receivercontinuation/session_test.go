@@ -383,7 +383,7 @@ func TestTransferJobRecoversWhenPathRetirementRacesRangeWrite(t *testing.T) {
 	var writes atomic.Int32
 	var retired atomic.Bool
 	reader := observedContinuationReader{Session: continuation, read: func(ctx context.Context, lease transfer.RevisionHandle, descriptor content.FileRevisionDescriptor, requested content.Range, sink transfer.RangeSink) error {
-		intercept := transfer.RangeSinkFunc(func(writeCtx context.Context, offset uint64, data []byte) error {
+		intercept := transfer.RangeSinkFunc(func(writeCtx context.Context, offset uint64, data content.Plaintext) error {
 			if writes.Add(1) == 2 && retired.CompareAndSwap(false, true) {
 				// Force runtime lifetime cancellation to race the atomic sink write
 				// without deadlocking on broker.Close's reader WaitGroup.
@@ -438,7 +438,7 @@ func TestTransferJobPreservesProtocolFaultWhenSessionRejectRacesRangeWrite(t *te
 	var writes atomic.Int32
 	var rejected atomic.Bool
 	reader := observedContinuationReader{Session: continuation, read: func(ctx context.Context, lease transfer.RevisionHandle, descriptor content.FileRevisionDescriptor, requested content.Range, sink transfer.RangeSink) error {
-		intercept := transfer.RangeSinkFunc(func(writeCtx context.Context, offset uint64, data []byte) error {
+		intercept := transfer.RangeSinkFunc(func(writeCtx context.Context, offset uint64, data content.Plaintext) error {
 			if writes.Add(1) == 2 && rejected.CompareAndSwap(false, true) {
 				runtime.RejectShareIdentity(errors.New("contradictory share identity"))
 				<-writeCtx.Done()

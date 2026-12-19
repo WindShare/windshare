@@ -77,7 +77,7 @@ func (source *revisionTransferRanges) ReadRange(
 	if descriptor.FileID() == source.failed && requested.Offset != 0 {
 		return source.failure
 	}
-	if err := sink.WriteRange(ctx, requested.Offset, make([]byte, requested.Length())); err != nil {
+	if err := sink.WriteRange(ctx, requested.Offset, content.BorrowPlaintext(make([]byte, requested.Length()))); err != nil {
 		return err
 	}
 	if descriptor.FileID() == source.failed {
