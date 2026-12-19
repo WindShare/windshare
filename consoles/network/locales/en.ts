@@ -230,5 +230,7 @@ export const en = {
   nodeDescriptorExpired: 'The node descriptor is expired or outside the allowed clock skew.',
   nodeDescriptorMismatch: 'The node descriptor does not match this hostname or service settings.',
   nodeSettingsChanged: 'The node settings changed. Read node settings again and retry.',
+  sessionChangedTitle: 'Your session has changed',
+  refreshSession: 'Refresh session',
   sessionChanged: 'Your session has changed. Refresh the console and try again.',
 }

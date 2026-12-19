@@ -104,7 +104,7 @@ test('console static assets and non-API routes bypass AccessObject and cache onl
   assert.equal((await authority.fetch(origin + '/')).status, 404);
 });
 
-test('edge rejects malformed credentials and separates TURN bursts from console traffic', async t => {
+test('edge rejects malformed credentials and isolates TURN, console and logout bursts', async t => {
   const mf = new Miniflare(options(password, origin, 'https://127.0.0.1', true, () => Response.error(), 1));
   t.after(() => mf.dispose());
   const relay = await mf.getWorker('relay');
@@ -127,6 +127,17 @@ test('edge rejects malformed credentials and separates TURN bursts from console 
     body: JSON.stringify({ password }),
   });
   assert.equal(login.status, 200);
+  const session = { ...headers, Cookie: login.headers.get('Set-Cookie').split(';')[0] };
+  const read = () => relay.fetch(origin + '/api/session', { headers: session });
+  assert.equal((await read()).status, 200);
+  assert.equal((await read()).status, 429);
+  const logout = () => relay.fetch(origin + '/api/logout', {
+    method: 'POST', headers: { ...session, Origin: origin, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  const signedOut = await logout();
+  assert.equal(signedOut.status, 200);
+  assert.match(signedOut.headers.get('Set-Cookie'), /Max-Age=0/);
+  assert.equal((await logout()).status, 429);
 });
 
 test('SQLite access authority survives restart, approval retry, cancellation and password rotation', { timeout: 60_000 }, async () => {

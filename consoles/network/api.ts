@@ -124,7 +124,15 @@ export class AuthorityClient {
       throw error
     }
   }
-  signOut = () => this.write('logout', {})
+  async signOut(): Promise<'signed_out' | 'session_changed'> {
+    try {
+      await this.write('logout', {})
+      return 'signed_out'
+    } catch (error) {
+      if (error instanceof RequestError && error.code === 'csrf') return 'session_changed'
+      throw error
+    }
+  }
   changePassword = async (currentPassword: string, newPassword: string) => {
     const username = this.username
     if (!username) throw new MessageError(message(networkCopy, 'sessionChanged'))

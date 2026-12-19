@@ -146,9 +146,9 @@ impl Endpoint {
             Self::Mail => (Access::Public, "mail"),
             Self::ProfileMail => (Access::Bearer, "mail"),
             Self::Admin(Admin::Initialize | Admin::Login) => (Access::Browser, "admin_login"),
+            Self::Admin(Admin::Logout) => (Access::AdminSession, "admin_logout"),
             Self::Admin(
-                Admin::Logout
-                | Admin::Password
+                Admin::Password
                 | Admin::Console
                 | Admin::Settings
                 | Admin::Accounts

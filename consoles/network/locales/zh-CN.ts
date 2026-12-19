@@ -231,5 +231,7 @@ export const zhCN = {
   nodeDescriptorExpired: '节点描述符已过期或时间偏差过大，请检查节点系统时钟。',
   nodeDescriptorMismatch: '节点描述符中的地址或服务配置与输入域名不一致。',
   nodeSettingsChanged: '节点设置已变更，请重新读取节点设置后再试。',
+  sessionChangedTitle: '登录会话已变更',
+  refreshSession: '刷新会话',
   sessionChanged: '登录会话已变更，请刷新管理台后重试。',
 } satisfies typeof en

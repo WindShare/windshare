@@ -1,5 +1,6 @@
 import { useMemo, useReducer, useState } from 'react'
-import { useAction, useResource, type Feedback } from '../ui/activity'
+import { useAction, useResource } from '../ui/activity'
+import { FocusPage } from '../ui/FocusPage'
 import { ChangePasswordDialog, Login } from '../ui/forms'
 import { Icon } from '../ui/Icon'
 import { WorkspaceNav } from '../ui/chrome/WorkspaceNav'
@@ -159,26 +160,39 @@ function Console({ api, token, expired, clearToken, resetSession }: {
 }) {
   const state = useResource(api.snapshot)
   const logout = useAction()
-  const [changingPassword, setChangingPassword] = useState(false)
-  const [passwordNotice, setPasswordNotice] = useState<Feedback | null>(null)
+  const [account, setAccount] = useState<'idle' | 'changing_password' | 'password_updated' | 'session_changed'>('idle')
   const t = useCopy(networkCopy)
   const shared = useCopy(sharedCopy)
+  // A different tab may have established a new session. Let the operator review it before signing out again.
+  if (account === 'session_changed') return <Frame area={t.title}>
+    <FocusPage icon="alert" label={t.administrator} title={t.sessionChangedTitle}>
+      <button type="button" className="wide" onClick={resetSession}>
+        <Icon name="refresh" size={16} />{t.refreshSession}</button>
+    </FocusPage>
+  </Frame>
+  function signOut() {
+    setAccount('idle')
+    void logout.run(async () => {
+      if (await api.signOut() === 'session_changed') setAccount('session_changed')
+      else resetSession()
+    })
+  }
   const tools = state.value && <div className="mast-account">
     <button type="button" className="quiet" aria-label={shared.changePassword} title={shared.changePassword}
-      disabled={logout.busy} onClick={() => { setPasswordNotice(null); setChangingPassword(true) }}>
+      disabled={logout.busy} onClick={() => { logout.clearFeedback(); setAccount('changing_password') }}>
       <Icon name="key" size={16} /><span>{shared.changePassword}</span></button>
     <button type="button" className="quiet" aria-label={shared.signOut} title={shared.signOut} disabled={logout.busy}
-      onClick={() => { setPasswordNotice(null); void logout.run(async () => { await api.signOut(); resetSession() }) }}>
+      onClick={signOut}>
       <Icon name="logout" size={16} /><span>{shared.signOut}</span></button>
   </div>
   return <Frame area={t.title} tools={tools}>
-    <Notice feedback={logout.feedback ?? passwordNotice} />
+    <Notice feedback={account === 'password_updated'
+      ? { kind: 'success', message: message(sharedCopy, 'passwordUpdated') } : logout.feedback} />
     <ConsoleBody api={api} state={state} token={token} expired={expired} clearToken={clearToken} resetSession={resetSession} />
-    {changingPassword && <ChangePasswordDialog onCancel={() => setChangingPassword(false)}
+    {account === 'changing_password' && <ChangePasswordDialog onCancel={() => setAccount('idle')}
       onSubmit={async (current, next) => {
         await api.changePassword(current, next)
-        setChangingPassword(false)
-        setPasswordNotice({ kind: 'success', message: message(sharedCopy, 'passwordUpdated') })
+        setAccount('password_updated')
       }} />}
   </Frame>
 }

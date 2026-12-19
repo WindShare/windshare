@@ -6,7 +6,9 @@ import {
   type DonationConfig,
   type DonationRecord,
 } from '../../src/model'
+import type { ApiFailure } from './api'
 import type { FeedbackNotice, LocalizedText } from './chrome'
+import type { SignOutFailure } from './sign-out'
 import type { ProviderFilter, VisibilityFilter } from './donations-view'
 import {
   loadInitialAppearance,
@@ -16,15 +18,17 @@ import {
 } from './preferences'
 import { configToDraft, type SettingsDraft } from './settings-view'
 
-export type AuthPhase = 'checking' | 'signed_out' | 'signed_in' | 'signing_out'
+export type AuthState =
+  | { phase: 'signed_in' | 'signed_out' }
+  | { phase: 'checking'; failure: ApiFailure | null }
+  | { phase: 'signing_out'; failure: SignOutFailure | null }
 export type ActiveTab = 'donations' | 'settings' | 'codes'
 
 export interface AppState {
   locale: Locale
   appearance: Appearance
-  phase: AuthPhase
+  auth: AuthState
   activeTab: ActiveTab
-  sessionError: LocalizedText | null
   loginBusy: boolean
   loginFeedback: FeedbackNotice | null
   afdianSyncConfigured: boolean
@@ -57,9 +61,8 @@ export function createInitialState(): AppState {
   return {
     locale: loadInitialLocale(),
     appearance: loadInitialAppearance(),
-    phase: 'checking',
+    auth: { phase: 'checking', failure: null },
     activeTab: parseTabFromHash(),
-    sessionError: null,
     loginBusy: false,
     loginFeedback: null,
     afdianSyncConfigured: true,
@@ -84,13 +87,12 @@ export function createInitialState(): AppState {
 }
 
 export function clearSignedOutState(state: AppState, feedback: FeedbackNotice | null): void {
-  state.phase = 'signed_out'
+  state.auth = { phase: 'signed_out' }
   state.items = []
   state.nextCursor = null
   state.counts = emptyVisibilityCounts()
   state.busyIds.clear()
   state.loginBusy = false
-  state.sessionError = null
   state.settingsRefreshing = false
   state.loginFeedback = feedback
 }

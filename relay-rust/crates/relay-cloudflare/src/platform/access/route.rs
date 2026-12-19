@@ -61,6 +61,7 @@ impl Route {
         match self {
             Self::Login => "login",
             Self::Claim(_) => "enrollment",
+            Self::Manage(Management::Logout) => "logout",
             Self::Manage(_) => "console",
         }
     }

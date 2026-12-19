@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { authorityBursts, fixture } from './local-worker.mjs';
+import { authorityBursts, derivePasswordVerifier, fixture } from './local-worker.mjs';
 
 test('route, session and body checks precede the authority and keep CORS on rejections', async t => {
   const { mf, worker } = await fixture(t, {}, { testControl: true, burst: 1 });
@@ -38,4 +38,31 @@ test('route, session and body checks precede the authority and keep CORS on reje
   assert.equal(limited.headers.get('Access-Control-Allow-Origin'), origin);
   assert.equal((await post('/v1/accounts')).status, 400);
   assert.equal(await forwarded(), 2);
+});
+
+test('an administrator can sign out after the console read budget is exhausted', async t => {
+  const { worker } = await fixture(t, {}, { burst: 1 });
+  const origin = 'https://localhost';
+  const headers = { Origin: origin, 'CF-Connecting-IP': '192.0.2.15', 'Content-Type': 'application/json' };
+  const username = 'local-operator';
+  const login = await worker.fetch(origin + '/v1/admin/initialize', {
+    method: 'POST', headers, body: JSON.stringify({
+      username, token: 'local-initialization-token',
+      password_verifier: derivePasswordVerifier('admin', username, 'Local-P2-validation-2026'),
+    }),
+  });
+  assert.equal(login.status, 200);
+  const session = { ...headers, Cookie: login.headers.get('Set-Cookie').split(';')[0] };
+  const read = () => worker.fetch(origin + '/v1/admin/console', { headers: session });
+  const dashboard = await read();
+  assert.equal(dashboard.status, 200);
+  const { csrf } = await dashboard.json();
+  assert.equal((await read()).status, 429);
+  const logout = () => worker.fetch(origin + '/v1/admin/logout', {
+    method: 'POST', headers: { ...session, 'X-CSRF-Token': csrf }, body: '{}',
+  });
+  const signedOut = await logout();
+  assert.equal(signedOut.status, 200);
+  assert.match(signedOut.headers.get('Set-Cookie'), /Max-Age=0/);
+  assert.equal((await logout()).status, 429);
 });

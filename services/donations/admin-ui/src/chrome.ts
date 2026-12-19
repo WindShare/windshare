@@ -308,28 +308,35 @@ export function renderNotice(
   )
 }
 
+interface RecoveryAction {
+  readonly message: string
+  readonly label: string
+  readonly run: () => void
+}
+
 export function renderReadError(
   error: LocalizedText | null,
   t: CopyCatalog,
   onRetry: () => void,
 ): HTMLElement | null {
-  if (error === null) return null
+  return error && renderRecovery({ message: error(t), label: t.retry, run: onRetry })
+}
+
+function renderRecovery(action: RecoveryAction): HTMLElement {
   return h(
     'div',
     { className: 'read-error' },
     icon('alert', 17),
-    h('span', { role: 'alert' }, error(t)),
-    h('button', { className: 'quiet', attrs: { type: 'button' }, on: { click: onRetry } }, t.retry),
+    h('span', { role: 'alert' }, action.message),
+    h('button', { className: 'quiet', attrs: { type: 'button' }, on: { click: action.run } }, action.label),
   )
 }
 
 export function renderSessionWait(
   title: string,
-  error: LocalizedText | null,
   t: CopyCatalog,
-  onRetry: () => void,
+  recovery: RecoveryAction | null,
 ): HTMLElement {
-  const isError = error !== null
   return h(
     'div',
     { className: 'focus-page' },
@@ -342,12 +349,12 @@ export function renderSessionWait(
         h(
           'div',
           { className: 'focus-context' },
-          h('span', { className: 'context-icon' }, icon(isError ? 'alert' : 'loader', 19)),
+          h('span', { className: 'context-icon' }, icon(recovery ? 'alert' : 'loader', 19)),
           t.adminRole,
         ),
         h('h1', null, title),
       ),
-      h('div', { className: 'focus-body' }, renderReadError(error, t, onRetry)),
+      h('div', { className: 'focus-body' }, recovery && renderRecovery(recovery)),
     ),
   )
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { ApiResult } from '../admin-ui/src/api'
+import type { AdminApiClient, ApiResult } from '../admin-ui/src/api'
 import type { CodeApi } from '../admin-ui/src/codes/api'
 import { CodesController } from '../admin-ui/src/codes/controller'
 import type { CodeCopy } from '../admin-ui/src/codes/copy'
@@ -434,9 +434,12 @@ function createSignOutHarness(apiOverrides: Partial<CodeApi> = {}) {
   const confirmReasons: SignOutConfirmationReason[] = []
   let nextConfirm = true
   let logoutImpl: () => Promise<void> = async () => {}
-  const logout = vi.fn(async () => {
+  const logout = vi.fn<AdminApiClient['logout']>(async () => {
     await logoutImpl()
-    return { ok: true, status: 200, data: { ok: true } } as const
+    return { ok: true, status: 200, data: { ok: true } }
+  })
+  const signOutFailed = vi.fn(() => {
+    signingOut = false
   })
   const finishSignOut = vi.fn(() => {
     activeSession = false
@@ -450,6 +453,7 @@ function createSignOutHarness(apiOverrides: Partial<CodeApi> = {}) {
     expireSession,
     confirmReasons,
     logout,
+    signOutFailed,
     finishSignOut,
     isSigningOut: () => signingOut,
     setNextConfirm: (value: boolean) => {
@@ -474,13 +478,35 @@ function createSignOutHarness(apiOverrides: Partial<CodeApi> = {}) {
           signingOut = true
         },
         logout,
-        signOutFailed: vi.fn(),
+        signOutFailed,
         finishSignOut,
       }),
   }
 }
 
 describe('performManualSignOut coordination with in-flight code generation and DeliveredCodes', () => {
+  it('requires a session refresh when the page no longer represents the current login', async () => {
+    const h = createSignOutHarness()
+    h.logout.mockResolvedValueOnce({ ok: false, status: 403, error: 'invalid_csrf_token', retryAfterSeconds: null })
+    expect(await h.signOut()).toBe(false)
+    expect(h.signOutFailed).toHaveBeenCalledWith({ recovery: 'refresh_session' })
+    expect(h.finishSignOut).not.toHaveBeenCalled()
+    expect(h.logout).toHaveBeenCalledTimes(1)
+  })
+
+  it('allows a retry after a lost reply and accepts confirmation that the session already ended', async () => {
+    const h = createSignOutHarness()
+    const lost = { ok: false, status: 0, error: 'network_error', retryAfterSeconds: null } as const
+    h.logout.mockResolvedValueOnce(lost)
+      .mockResolvedValueOnce({ ok: false, status: 401, error: 'unauthorized', retryAfterSeconds: null })
+    expect(await h.signOut()).toBe(false)
+    expect(h.signOutFailed).toHaveBeenCalledWith({ recovery: 'retry', cause: lost })
+    expect(h.finishSignOut).not.toHaveBeenCalled()
+    expect(await h.signOut()).toBe(true)
+    expect(h.finishSignOut).toHaveBeenCalledTimes(1)
+    expect(h.confirmReasons).toEqual([])
+  })
+
   it('guards in-flight generation, switches to unsaved guard after delivery, and skips prompting once saved', async () => {
     const generateDeferred = createDeferred<ApiResult<CreatedCodes> | null>()
     let generateSignal: AbortSignal | undefined
