@@ -83,13 +83,20 @@ func readFrameInto(ctx context.Context, socket streamingBinarySocket, scratch []
 			return 0, nil, socketFailure(readErr)
 		}
 	}
+	// Probe for any trailing byte past scratch; oversized streaming frames
+	// return ErrProtocol instead of truncating or reallocating.
 	var overflow [1]byte
-	extra, readErr := reader.Read(overflow[:])
-	if extra == 0 && readErr == io.EOF {
-		return messageType, scratch[:n], nil
+	for {
+		extra, readErr := reader.Read(overflow[:])
+		if extra == 0 && readErr == nil {
+			continue
+		}
+		if extra == 0 && readErr == io.EOF {
+			return messageType, scratch[:n], nil
+		}
+		if readErr != nil && readErr != io.EOF {
+			return 0, nil, socketFailure(readErr)
+		}
+		return 0, nil, ErrProtocol
 	}
-	if readErr != nil && readErr != io.EOF {
-		return 0, nil, socketFailure(readErr)
-	}
-	return 0, nil, ErrProtocol
 }

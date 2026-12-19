@@ -62,9 +62,11 @@ func (f OpaqueRoute) MarshalBinary() ([]byte, error) {
 	return append(result, f.Ciphertext...), nil
 }
 
-// ParseOpaqueRouteHeader validates an encoded OpaqueRoute frame and returns its
-// relay session ID and ciphertext length without copying the payload. When err
-// is nil, encoded[OpaqueRouteHeaderBytes:] is the validated ciphertext.
+// ParseOpaqueRouteHeader validates a complete encoded OpaqueRoute frame
+// (including its ciphertext; a header-only slice returns ErrMalformed) and
+// returns its relay session ID and ciphertext length without copying the
+// payload. When err is nil, encoded[OpaqueRouteHeaderBytes:] is the validated
+// ciphertext and shares its backing array with encoded.
 func ParseOpaqueRouteHeader(encoded []byte) (RelaySessionID, uint32, error) {
 	if len(encoded) < OpaqueRouteHeaderBytes || !reservedPrefix(encoded, "WS2O") {
 		return RelaySessionID{}, 0, ErrMalformed

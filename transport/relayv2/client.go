@@ -175,7 +175,7 @@ func DialSender(ctx context.Context, config SenderConfig) (_ *SenderConnection, 
 		ack.DescriptorDigest != config.Init.DescriptorDigest {
 		return fail(ErrProtocol)
 	}
-	socket.SetReadLimit(v2.OpaqueRouteHeaderBytes + v2.MaxOpaqueCiphertextBytes)
+	socket.SetReadLimit(maxPostRegistrationFrameBytes)
 	link, err := newLink(context.Background(), socket, false, config.Dial)
 	if err != nil {
 		return fail(err)
@@ -311,7 +311,7 @@ func DialReceiver(ctx context.Context, config ReceiverConfig) (*ReceiverConnecti
 	if err != nil {
 		return fail(ErrProtocol)
 	}
-	socket.SetReadLimit(v2.OpaqueRouteHeaderBytes + v2.MaxOpaqueCiphertextBytes)
+	socket.SetReadLimit(maxPostRegistrationFrameBytes)
 	link, err := newLink(context.Background(), socket, true, config.Dial)
 	if err != nil {
 		return fail(err)

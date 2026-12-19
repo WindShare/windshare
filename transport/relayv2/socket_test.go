@@ -67,14 +67,19 @@ func (s *scriptedStreamingSocket) Reader(ctx context.Context) (websocket.Message
 }
 
 type chunkedReader struct {
-	data  []byte
-	chunk int
-	err   error
-	eofAt bool
+	data          []byte
+	chunk         int
+	err           error
+	eofAt         bool
+	zeroBeforeEOF int
 }
 
 func (r *chunkedReader) Read(p []byte) (int, error) {
 	if len(r.data) == 0 {
+		if r.zeroBeforeEOF > 0 {
+			r.zeroBeforeEOF--
+			return 0, nil
+		}
 		if r.err != nil {
 			return 0, r.err
 		}
@@ -157,6 +162,23 @@ func TestReadFrameIntoBoundariesAndErrors(t *testing.T) {
 		kind, got, err := readFrameInto(t.Context(), sock, scratch)
 		if err != nil || kind != websocket.MessageBinary || len(got) != 0 {
 			t.Fatalf("got (%v, %d, %v), want (MessageBinary, 0, nil)", kind, len(got), err)
+		}
+	})
+
+	t.Run("overflow probe tolerates zero-byte nil-error read", func(t *testing.T) {
+		sock := newScriptedStreamingSocket()
+		full := bytes.Repeat([]byte{0x5a}, maxPostRegistrationFrameBytes)
+		sock.streams <- scriptedStreamMessage{
+			kind:   websocket.MessageBinary,
+			reader: &chunkedReader{data: full, chunk: 8192, zeroBeforeEOF: 2},
+		}
+		scratch := make([]byte, maxPostRegistrationFrameBytes)
+		kind, got, err := readFrameInto(t.Context(), sock, scratch)
+		if err != nil {
+			t.Fatalf("readFrameInto failed: %v", err)
+		}
+		if kind != websocket.MessageBinary || !bytes.Equal(got, full) {
+			t.Fatalf("unexpected frame: kind=%v len=%d want=%d", kind, len(got), len(full))
 		}
 	})
 }

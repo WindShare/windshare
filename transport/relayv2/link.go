@@ -230,6 +230,9 @@ func (l *link) start() {
 	go l.heartbeatLoop()
 }
 
+// readLoop reads inbound frames into a single reusable scratch buffer when the
+// socket supports streaming reads. Each frame slice passed to receive may alias
+// scratch and is overwritten on the next iteration.
 func (l *link) readLoop() {
 	streamer, canStream := l.socket.(streamingBinarySocket)
 	var scratch []byte
@@ -264,6 +267,9 @@ func (l *link) readLoop() {
 	}
 }
 
+// receive dispatches a single inbound frame. encoded may alias readLoop's
+// reusable scratch buffer and is only valid until receive returns; no branch
+// may retain encoded or sub-slices of it past return.
 func (l *link) receive(messageType websocket.MessageType, encoded []byte) error {
 	if messageType != websocket.MessageBinary || len(encoded) < 4 {
 		return ErrProtocol
