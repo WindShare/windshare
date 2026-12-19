@@ -84,8 +84,8 @@ function fixture(
     available: (...ids: number[]) => { activeLanes = new Set(ids) },
     deliver: (lane: PeerAdmittedLane) => { delivered.add(laneKey(lane)) },
     reply: (status: TURNStatus = 'ok', services = status === 'ok' ? ['home'] : [], ttl = 60_000n,
-      request = requests.at(-1)!, recheckAfterMs = 0n, renewAfterMs = ttl - ttl / 4n) =>
-      listener!(encodeTURNGrants({ requestId: request.requestId, status, hasFallback: true, recheckAfterMs,
+      request = requests.at(-1)!, recheck = { parallelMs: 0n, fallbackMs: 0n }, renewAfterMs = ttl - ttl / 4n) =>
+      listener!(encodeTURNGrants({ requestId: request.requestId, status, hasFallback: true, recheck,
         grants: services.map(serviceId => ({
           serviceId, grantId: new Uint8Array(16).fill(++value), urls: ['turn:localhost'],
           username: 'u', password: 'p', validForMs: ttl, renewAfterMs,
@@ -100,7 +100,7 @@ it('rechecks deferred capacity only when the quota window reopens and delivery s
   f.reply('ok', [])
   f.step(3000)
   expect(f.requests.at(-1)?.mode).toBe('all')
-  f.reply('ok', [], 0n, undefined, 120_000n)
+  f.reply('ok', [], 0n, undefined, { parallelMs: 0n, fallbackMs: 120_000n })
   f.step(119_999)
   expect(f.requests).toHaveLength(2)
   f.step(1)
@@ -110,10 +110,46 @@ it('rechecks deferred capacity only when the quota window reopens and delivery s
   await f.manager.reset()
 })
 
+it('does not restart transient retries every time a sibling reaches its recheck deadline', () => {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', [])
+  let elapsed = 0
+  for (const delay of [3000, 2000, 10_000, 30_000]) {
+    elapsed += delay
+    f.step(delay)
+    f.reply('retry_later', [], 0n, undefined, { parallelMs: 0n, fallbackMs: BigInt(60_000 - elapsed) })
+  }
+  f.step(60_000 - elapsed)
+  expect(f.requests).toHaveLength(6)
+  f.reply('retry_later', [], 0n, undefined, { parallelMs: 0n, fallbackMs: 60_000n })
+  f.step(59_999)
+  expect(f.requests).toHaveLength(6)
+  f.step(1)
+  expect(f.requests).toHaveLength(7)
+})
+
+it('rechecks parallel quota after escalation without spending a quiet fallback budget', () => {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', [], 0n, undefined, { parallelMs: 60_000n, fallbackMs: 0n })
+  f.step(3000)
+  f.reply('ok', [], 0n, undefined, { parallelMs: 57_000n, fallbackMs: 90_000n })
+  for (let second = 4; second < 60; second++) f.step(1000, { ...network, usefulBytes: (second - 3) * 2 * MiB })
+  expect(f.requests.map(r => r.mode)).toEqual(['parallel', 'all'])
+  f.step(1000, { ...network, usefulBytes: 114 * MiB })
+  expect(f.requests.map(r => r.mode)).toEqual(['parallel', 'all', 'parallel'])
+  f.reply('ok', [])
+  f.step(33_000, { ...network, usefulBytes: 180 * MiB })
+  expect(f.requests).toHaveLength(3)
+  f.step(3000, { ...network, usefulBytes: 180 * MiB })
+  expect(f.requests.map(r => r.mode)).toEqual(['parallel', 'all', 'parallel', 'all'])
+})
+
 it('renews a rebound credential on its original schedule and waits out a targeted quota', async () => {
   const f = fixture()
   f.step(0)
-  f.reply('ok', ['home'], 31_000n, undefined, 0n, 1000n)
+  f.reply('ok', ['home'], 31_000n, undefined, undefined, 1000n)
   f.attempts[0]!.finish({ type: 'admitted', lane: { laneId: 2, laneEpoch: 1 } })
   await settle()
   const tail = { ...network, unfinishedBytes: 1, networkWaitingBytes: 0 }
@@ -121,7 +157,7 @@ it('renews a rebound credential on its original schedule and waits out a targete
   expect(f.requests).toHaveLength(1)
   f.step(1, tail)
   expect(f.requests.at(-1)?.serviceIds).toEqual(['home'])
-  f.reply('ok', [], 0n, undefined, 120_000n)
+  f.reply('ok', [], 0n, undefined, { parallelMs: 0n, fallbackMs: 120_000n })
   f.step(119_999, tail)
   expect(f.requests).toHaveLength(2)
   expect(f.released).toEqual([])
@@ -142,10 +178,10 @@ it('releases a detached cooling service for backfill without restarting a health
   f.manager.detached(f.attempts[0]!.path, lost)
   f.step(2000)
   expect(f.requests.at(-1)?.serviceIds).toEqual(['limited'])
-  f.reply('ok', [], 0n, undefined, 120_000n)
+  f.reply('ok', [], 0n, undefined, { parallelMs: 120_000n, fallbackMs: 0n })
   f.step(1)
   expect(f.requests.at(-1)?.serviceIds).toEqual([])
-  f.reply('ok', ['healthy', 'new'], 0n, undefined, 119_999n)
+  f.reply('ok', ['healthy', 'new'], 0n, undefined, { parallelMs: 119_999n, fallbackMs: 0n })
   expect(f.attempts).toHaveLength(3)
   expect(f.attempts[2]!.ordinal.peerSlot).toBe(f.attempts[0]!.ordinal.peerSlot)
   await f.manager.reset()

@@ -1,7 +1,9 @@
 package turnissuer
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -35,11 +37,51 @@ func retryDeadline(now time.Time, header string, body []byte) time.Time {
 	return time.Time{}
 }
 
-func (r *Resolver) deferService(id string, until time.Time) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.cooldowns[id].Before(until) {
-		r.cooldowns[id] = until
+type cooldown struct {
+	until    time.Time
+	checking chan struct{}
+}
+
+// On reopening, only the first session tests the shared quota. Waiters learn
+// the admission decision, never the credential of the session that got through.
+func (r *Resolver) issueWhenAvailable(ctx context.Context, target source, trace turngrant.Trace) (turngrant.Credential, error) {
+	id := target.ID
+	for {
+		r.mu.Lock()
+		window := r.cooldowns[id]
+		if window != nil {
+			if r.options.Now().Before(window.until) {
+				until := window.until
+				r.mu.Unlock()
+				return turngrant.Credential{}, rateLimit{until}
+			}
+			if done := window.checking; done != nil {
+				r.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return turngrant.Credential{}, ctx.Err()
+				case <-done:
+					continue
+				}
+			}
+			window.checking = make(chan struct{})
+		}
+		r.mu.Unlock()
+		credential, err := r.issue(ctx, target, trace)
+		r.mu.Lock()
+		if window != nil {
+			close(window.checking)
+			if r.cooldowns[id] == window {
+				delete(r.cooldowns, id)
+			}
+		}
+		if limit, ok := errors.AsType[rateLimit](err); ok {
+			if existing := r.cooldowns[id]; existing == nil || existing.until.Before(limit.until) {
+				r.cooldowns[id] = &cooldown{until: limit.until}
+			}
+		}
+		r.mu.Unlock()
+		return credential, err
 	}
 }
 
@@ -47,13 +89,13 @@ type availability struct {
 	sources    []source
 	unknown    map[string]bool
 	configured bool
-	recheckAt  time.Time
+	recheck    turngrant.Recheck
 }
 
 // Only a full request can substitute a different service. Do not duplicate a
 // sibling attempt, start speculative probes or consume unrelated capacity.
 func (v availability) replacements(request turngrant.IssueRequest, issued []outcome) []source {
-	if len(request.ServiceIDs) != 0 || v.recheckAt.IsZero() {
+	if len(request.ServiceIDs) != 0 || v.recheck == (turngrant.Recheck{}) {
 		return nil
 	}
 	places := 0
@@ -70,6 +112,22 @@ func (v availability) replacements(request turngrant.IssueRequest, issued []outc
 		return v.unknown[s.ID] || slices.ContainsFunc(issued, func(i outcome) bool { return i.target.ID == s.ID })
 	})
 	return candidates[:min(places, len(candidates))]
+}
+
+func (v *availability) deferIssuer(request turngrant.IssueRequest, s source, until time.Time) {
+	if len(request.ServiceIDs) != 0 && !slices.Contains(request.ServiceIDs, s.ID) {
+		return
+	}
+	deadline := &v.recheck.Parallel
+	if s.EffectiveRole() == relayconfig.RoleFallback {
+		if request.Mode != p.TURNAll {
+			return
+		}
+		deadline = &v.recheck.Fallback
+	}
+	if deadline.IsZero() || until.Before(*deadline) {
+		*deadline = until
+	}
 }
 
 func (r *Resolver) availability(request turngrant.IssueRequest) availability {
@@ -93,12 +151,8 @@ func (r *Resolver) availability(request turngrant.IssueRequest) availability {
 		}
 		view.configured = true
 		// An issuance quota cannot withdraw a credential already held by this session.
-		if until := r.cooldowns[s.ID]; now.Before(until) && !request.Reusable[s.ID] {
-			relevant := (request.Mode == p.TURNAll || s.EffectiveRole() != relayconfig.RoleFallback) &&
-				(len(request.ServiceIDs) == 0 || slices.Contains(request.ServiceIDs, s.ID))
-			if relevant && (view.recheckAt.IsZero() || until.Before(view.recheckAt)) {
-				view.recheckAt = until
-			}
+		if window := r.cooldowns[s.ID]; window != nil && now.Before(window.until) && !request.CanReuse(s.ID) {
+			view.deferIssuer(request, s, window.until)
 			continue
 		}
 		view.sources = append(view.sources, s)

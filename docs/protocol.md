@@ -84,9 +84,9 @@ After the handshake, every lane frame is an AES-256-GCM `OperationEnvelope` boun
 demand, revocation, mapping-ready, and network-change notices. Its body schema
 version evolves independently.
 
-TURN control v2 grants carry the remaining milliseconds to expiry and to renewal. Both are zero for static credentials. Rebinding changes the grant ID and preserves both deadlines. Accepted offers remain authorized until expiry across rotations.
+TURN control v2 grants carry the remaining milliseconds to expiry and to renewal. Both are zero for static credentials. Rebinding changes the grant ID and preserves both deadlines. Accepted offers remain authorized until expiry across rotations. Ship matching sender and receiver builds together, since an incompatible control body terminates the session.
 
-A nonzero quota recheck delay schedules another demand when capacity is needed. It is independent of transient retry status. Healthy services can fill the available places immediately.
+Quota recheck delays are encoded as `[parallel_ms, fallback_ms]`. Zero means no recheck. Each role resumes only under eligible demand, independently of transient retries. Healthy services can fill vacant paths immediately.
 
 ## Identities
 

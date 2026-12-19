@@ -41,7 +41,19 @@ pub struct DeviceWindow {
 #[derive(Debug)]
 pub struct Exhausted {
     pub scope: &'static str,
-    pub retry_ms: u64,
+    pub window_remaining_ms: u64,
+}
+
+impl Exhausted {
+    // Owners can raise deployment limits mid-window. A rejected recheck
+    // spends no capacity and never reaches the upstream issuer.
+    pub const fn retry_ms(&self) -> u64 {
+        if self.window_remaining_ms < MINUTE_MS {
+            self.window_remaining_ms
+        } else {
+            MINUTE_MS
+        }
+    }
 }
 
 impl Usage {
@@ -74,19 +86,19 @@ impl Usage {
         if usage.daily >= limits.daily.get() {
             return Err(Exhausted {
                 scope: "deployment_day",
-                retry_ms: DAY_MS - now % DAY_MS,
+                window_remaining_ms: DAY_MS - now % DAY_MS,
             });
         }
         if usage.hourly >= limits.hourly.get() {
             return Err(Exhausted {
                 scope: "deployment_hour",
-                retry_ms: HOUR_MS - now % HOUR_MS,
+                window_remaining_ms: HOUR_MS - now % HOUR_MS,
             });
         }
         if device.attempts >= DEVICE_ATTEMPTS {
             return Err(Exhausted {
                 scope: "device",
-                retry_ms: device.expires_at - now,
+                window_remaining_ms: device.expires_at - now,
             });
         }
         usage.daily += 1;

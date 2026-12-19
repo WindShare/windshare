@@ -118,7 +118,7 @@ function createFakeSession(seed: number) {
         requestId: request.requestId,
         status: 'ok',
         hasFallback: false,
-        recheckAfterMs: 0n,
+        recheck: { parallelMs: 0n, fallbackMs: 0n },
         grants: serviceIds.map((serviceId) => ({
           serviceId,
           grantId: new Uint8Array(16).fill(++nextGrantByte),

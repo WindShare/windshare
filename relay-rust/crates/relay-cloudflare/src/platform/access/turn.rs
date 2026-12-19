@@ -90,13 +90,15 @@ impl AccessObject {
             Err(limit) => {
                 trace(
                     "turn_attempt_limited",
-                    &json!({"credential_id": id, "scope": limit.scope, "retry_ms": limit.retry_ms}),
+                    &json!({"credential_id": id, "scope": limit.scope, "window_remaining_ms": limit.window_remaining_ms, "retry_ms": limit.retry_ms()}),
                 );
-                let mut response =
-                    reply_error(ConsoleError::too_many_requests("slow_down", limit.retry_ms))?;
+                let mut response = reply_error(ConsoleError::too_many_requests(
+                    "slow_down",
+                    limit.retry_ms(),
+                ))?;
                 response
                     .headers_mut()
-                    .set("Retry-After", &limit.retry_ms.div_ceil(1_000).to_string())?;
+                    .set("Retry-After", &limit.retry_ms().div_ceil(1_000).to_string())?;
                 Ok(response)
             }
         }

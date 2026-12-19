@@ -59,21 +59,7 @@ type turnService struct {
 	current, next    *turnLeg
 	retry            turnRetry
 	awaitingDelivery bool
-	cooldown         time.Time
-}
-
-type fullTURNDemand struct {
-	mode     p.TURNMode
-	complete bool
-	recheck  time.Time
-	retry    turnRetry
-}
-
-// Escalation opens its own bounded budget. Once fallback was requested only
-// renewed fallback pressure can spend that budget on another full request.
-func (f fullTURNDemand) needed(now time.Time, mode p.TURNMode) bool {
-	due := !f.recheck.IsZero() && !now.Before(f.recheck)
-	return mode > f.mode || (mode != 0 && mode == f.mode && (due || (!f.complete && f.retry.ready(now))))
+	cooldown         turnCooldown
 }
 
 type requestState struct {
@@ -95,7 +81,7 @@ type turnManager struct {
 	services  map[string]*turnService
 	exhausted map[string]struct{}
 	policy    turnsession.Demand
-	full      fullTURNDemand
+	full      turnRequestPlan
 	disabled  bool
 	settling  time.Time
 }
@@ -148,7 +134,7 @@ func (m *turnManager) reset() {
 	clear(m.services)
 	clear(m.exhausted)
 	clear(m.wait)
-	m.full = fullTURNDemand{}
+	m.full = turnRequestPlan{}
 	m.policy = turnsession.Demand{}
 	m.settling = time.Time{}
 }
@@ -301,16 +287,13 @@ func (m *turnManager) maintainService(
 	m.observeLegLifecycle(now, s)
 	stalledNow := m.observeStalledLeg(now, s, failedLanes)
 	l := s.current
-	if now.Before(s.cooldown) {
+	if now.Before(s.cooldown.until) {
 		// A live predecessor may still deliver. A lost lane must not reserve
 		// one of the four places while another issuer can cover it.
 		if l.stop == nil && s.next == nil {
 			l.close()
 			delete(m.services, id)
-			m.full.complete = false
-			if m.full.recheck.IsZero() || s.cooldown.Before(m.full.recheck) {
-				m.full.recheck = s.cooldown
-			}
+			m.full.vacant(s.cooldown)
 		}
 		return
 	}
@@ -343,15 +326,15 @@ func (m *turnManager) pending(id string) bool {
 }
 func (m *turnManager) failed(now time.Time, r requestState) {
 	if r.service == "" {
-		m.full.retry.failed(now)
+		m.full.batch(r.mode).retry.failed(now)
 	} else if s := m.services[r.service]; s != nil {
 		s.retry.failed(now)
 	}
 }
 
 func (m *turnManager) request(now time.Time, mode p.TURNMode, service, reason string) {
-	if service == "" && (mode > m.full.mode || (!m.full.recheck.IsZero() && !now.Before(m.full.recheck))) {
-		m.full = fullTURNDemand{mode: mode}
+	if service == "" {
+		m.full.begin(now, mode)
 	}
 	m.serial++
 	d := p.TURNDemand{RequestID: m.serial, Mode: mode}
@@ -381,22 +364,17 @@ func (m *turnManager) accept(now time.Time, g p.TURNGrants) {
 	m.trace.Event("turn_grants_received", r.service, diag.Fields{
 		"request_id": diag.Uint(g.RequestID), "mode": diag.Uint(uint64(r.mode)),
 		"status": diag.Uint(uint64(g.Status)), "has_fallback": diag.Bool(g.HasFallback),
-		"recheck_after_ms": diag.Uint(g.RecheckAfterMS),
+		"parallel_recheck_ms": diag.Uint(g.Recheck.ParallelMS), "fallback_recheck_ms": diag.Uint(g.Recheck.FallbackMS),
 	})
 	if g.Status == p.TURNUnconfigured {
 		m.disabled = true
 		return
 	}
-	// A deferred issuer does not spend the transient retry budget. Mixed
-	// responses keep both clocks so other paths can still retry promptly.
-	if g.RecheckAfterMS > 0 {
-		until := now.Add(time.Duration(g.RecheckAfterMS) * time.Millisecond)
-		if r.service == "" {
-			m.full.recheck = until
-		} else if s := m.services[r.service]; s != nil && len(g.Grants) == 0 {
-			s.cooldown = until
-			return
-		}
+	if r.service == "" {
+		m.full.observe(now, r.mode, g.Recheck)
+	} else if s := m.services[r.service]; s != nil && len(g.Grants) == 0 && g.Recheck != (p.TURNRecheck{}) {
+		s.cooldown = serviceCooldown(now, g.Recheck)
+		return
 	}
 	if g.Status == p.TURNRetryLater {
 		m.failed(now, r)
@@ -411,9 +389,9 @@ func (m *turnManager) accept(now time.Time, g p.TURNGrants) {
 	}
 	if r.service == "" {
 		if g.Status == p.TURNPartialRetryable {
-			m.full.retry.failed(now)
+			m.full.batch(r.mode).retry.failed(now)
 		} else {
-			m.full.complete = true
+			m.full.batch(r.mode).complete = true
 		}
 	} else if !matched {
 		m.failed(now, r)

@@ -17,7 +17,7 @@ func TestFullGrantFreshnessPreservesOutstandingOffer(t *testing.T) {
 	now := time.Unix(100, 0)
 	issued := 0
 	provider := issueFunc(func(_ context.Context, request turngrant.IssueRequest) turngrant.IssueResult {
-		if request.Reusable["home"] {
+		if request.CanReuse("home") {
 			return turngrant.IssueResult{Status: p.TURNOK, Retained: []string{"home"}}
 		}
 		issued++
@@ -89,7 +89,7 @@ func TestGrantExpiryDuringIssuancePreservesUsableReplies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Unix(100, 0)
 			provider := issueFunc(func(_ context.Context, r turngrant.IssueRequest) turngrant.IssueResult {
-				if !r.Reusable["home"] {
+				if !r.CanReuse("home") {
 					return turngrant.IssueResult{Status: p.TURNOK, Credentials: []turngrant.Credential{testCredential("home", now.Add(time.Minute))}}
 				}
 				now = now.Add(time.Minute)

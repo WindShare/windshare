@@ -339,6 +339,9 @@ func (handler *senderHandler) scheduleRetireReplacedLane(
 }
 
 func (handler *senderHandler) attemptDone(attempt *peerAttempt, result error) {
+	if attempt.binding().Purpose == v2signal.TURNRelay {
+		handler.observeTURNNegotiation(attempt, result)
+	}
 	operation := attempt.operationID()
 	binding := attempt.binding()
 	handler.mu.Lock()

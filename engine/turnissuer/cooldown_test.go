@@ -61,21 +61,21 @@ func TestManagedQuotaBackfillsFourthPathAndPreservesSessionCredentials(t *testin
 			t.Fatal("missing initial fallback")
 		}
 		denied := <-requestGrants(t, other, 1)
-		if denied.Status != p.TURNOK || denied.RecheckAfterMS != 120_000 || len(denied.Grants) != 4 || !has(denied, "d") || has(denied, id) {
+		if denied.Status != p.TURNOK || denied.Recheck.FallbackMS != 120_000 || len(denied.Grants) != 4 || !has(denied, "d") || has(denied, id) {
 			t.Fatal("limited issuer displaced a usable parallel path")
 		}
 		time.Sleep(119 * time.Second)
 		reuse := <-requestGrants(t, live, 2, id)
-		if !has(reuse, id) || reuse.RecheckAfterMS != 0 {
+		if !has(reuse, id) || reuse.Recheck.FallbackMS != 0 {
 			t.Fatal("a different session's quota blocked a reusable credential")
 		}
 		waiting := <-requestGrants(t, other, 2)
-		if waiting.RecheckAfterMS != 1000 || len(waiting.Grants) != 4 || calls.Load() != 2 {
+		if waiting.Recheck.FallbackMS != 1000 || len(waiting.Grants) != 4 || calls.Load() != 2 {
 			t.Fatal("issued during cooldown or lost its deadline")
 		}
 		time.Sleep(time.Second)
 		recovered := <-requestGrants(t, other, 3)
-		if !has(recovered, id) || recovered.RecheckAfterMS != 0 || calls.Load() != 3 {
+		if !has(recovered, id) || recovered.Recheck.FallbackMS != 0 || calls.Load() != 3 {
 			t.Fatal("issuer did not return after reset")
 		}
 	})
@@ -98,18 +98,18 @@ func TestManagedOnlyQuotaReopensAtTheServerDeadline(t *testing.T) {
 		s := turnsession.NewSender(turngrant.Trace{}, r, time.Now)
 		defer s.Close()
 		initial := <-requestGrants(t, s, 1)
-		if initial.Status != p.TURNOK || initial.RecheckAfterMS != 120_000 || len(initial.Grants) != 0 {
+		if initial.Status != p.TURNOK || initial.Recheck.FallbackMS != 120_000 || len(initial.Grants) != 0 {
 			t.Fatal("temporarily empty deployment disabled or consumed transient retries")
 		}
 		time.Sleep(2 * time.Minute)
 		fresh := <-requestGrants(t, s, 2)
-		if len(fresh.Grants) != 1 || fresh.RecheckAfterMS != 0 {
+		if len(fresh.Grants) != 1 || fresh.Recheck.FallbackMS != 0 {
 			t.Fatal("issuer still blocked after midnight or hour reset")
 		}
 		id := fresh.Grants[0].ServiceID
 		time.Sleep(45 * time.Second)
 		denied := <-requestGrants(t, s, 3, id)
-		if denied.RecheckAfterMS != 500 || len(denied.Grants) != 0 {
+		if denied.Recheck.FallbackMS != 500 || len(denied.Grants) != 0 {
 			t.Fatal("lost the precise remaining window")
 		}
 		time.Sleep(500 * time.Millisecond)

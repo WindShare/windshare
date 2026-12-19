@@ -79,13 +79,20 @@ type TURNDemand struct {
 	ServiceIDs []string
 }
 
+// Independent windows let a parallel issuer recover without requesting fallback.
+type TURNRecheck struct {
+	_          struct{} `cbor:",toarray"`
+	ParallelMS uint64
+	FallbackMS uint64
+}
+
 type TURNGrants struct {
 	RequestID   uint64
 	Status      TURNStatus
 	HasFallback bool
 	// A quota recheck is independent of failures on other services.
-	RecheckAfterMS uint64
-	Grants         []TURNGrant
+	Recheck TURNRecheck
+	Grants  []TURNGrant
 }
 
 // Service IDs preserve internal spaces and reject Unicode White_Space at either boundary.
@@ -159,14 +166,14 @@ func TURNRetryStatus(grants int) TURNStatus {
 }
 
 func (g TURNGrants) validStatus() bool {
-	if g.RecheckAfterMS > MaxTURNRecheckMS {
+	if g.Recheck.ParallelMS > MaxTURNRecheckMS || g.Recheck.FallbackMS > MaxTURNRecheckMS {
 		return false
 	}
 	switch g.Status {
 	case TURNOK:
 		return true
 	case TURNUnconfigured:
-		return len(g.Grants) == 0 && !g.HasFallback && g.RecheckAfterMS == 0
+		return len(g.Grants) == 0 && !g.HasFallback && g.Recheck == (TURNRecheck{})
 	case TURNRetryLater:
 		return len(g.Grants) == 0
 	case TURNPartialRetryable:
@@ -195,7 +202,7 @@ func EncodeTURNGrants(g TURNGrants) ([]byte, error) {
 	if items == nil {
 		items = []TURNGrant{}
 	}
-	body, err := EncodeBody([]any{turnSchema, turnGrantsKind, g.RequestID, g.Status, g.HasFallback, g.RecheckAfterMS, items})
+	body, err := EncodeBody([]any{turnSchema, turnGrantsKind, g.RequestID, g.Status, g.HasFallback, g.Recheck, items})
 	if len(body) > MaxTURNBodyBytes {
 		return nil, ErrTURNControl
 	}
@@ -208,13 +215,13 @@ func DecodeTURNGrants(body []byte) (TURNGrants, error) {
 		Schema, Kind, RequestID uint64
 		Status                  TURNStatus
 		Fallback                bool
-		RecheckAfterMS          uint64
+		Recheck                 TURNRecheck
 		Grants                  []TURNGrant
 	}
 	if len(body) > MaxTURNBodyBytes || messageDecMode.Unmarshal(body, &wire) != nil {
 		return TURNGrants{}, ErrTURNControl
 	}
-	g := TURNGrants{wire.RequestID, wire.Status, wire.Fallback, wire.RecheckAfterMS, wire.Grants}
+	g := TURNGrants{wire.RequestID, wire.Status, wire.Fallback, wire.Recheck, wire.Grants}
 	encoded, err := EncodeTURNGrants(g)
 	if err != nil || !bytes.Equal(encoded, body) {
 		return TURNGrants{}, ErrTURNControl

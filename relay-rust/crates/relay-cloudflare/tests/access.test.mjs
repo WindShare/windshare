@@ -639,7 +639,9 @@ test('managed TURN reserves durable attempts across devices and pauses only new 
   const other = (await (await admin('credentials', { name: 'second device' })).json()).configuration.access_key;
   const responses = await Promise.all([issue(other), issue(other)]);
   assert.deepEqual(responses.map(r => r.status).sort(), [200, 429]);
-  assert.equal(responses.find(r => r.status === 429).headers.get('retry-after'), '1800');
+  const hourly = responses.find(r => r.status === 429);
+  assert.equal(hourly.headers.get('retry-after'), '60');
+  assert.equal((await hourly.json()).retry_after_ms, 60_000);
   assert.equal(upstream, 21);
   assert.equal((await admin('turn/toggle', { enabled: false })).status, 200);
   assert.equal((await admin('turn/toggle', { enabled: true })).status, 200);
@@ -653,7 +655,8 @@ test('managed TURN reserves durable attempts across devices and pauses only new 
   assert.equal((await issue(other)).status, 200);
   const daily = await issue(other);
   assert.equal(daily.status, 429);
-  assert.equal(daily.headers.get('retry-after'), String(11.5 * 3600));
+  assert.equal(daily.headers.get('retry-after'), '60');
+  assert.equal((await daily.json()).retry_after_ms, 60_000);
   assert.deepEqual((await status()).used, { hourly: 22, daily: 22 });
   assert.equal(upstream, 22);
 

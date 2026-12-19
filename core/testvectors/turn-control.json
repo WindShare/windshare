@@ -19,37 +19,37 @@
       "sender": false
     },
     {
-      "bodyB64": "hwICAQH1AIA=",
+      "bodyB64": "hwICAQH1ggAAgA==",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hwICAgH0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZRoAG3dAGgAbAhA=",
+      "bodyB64": "hwICAgH0ggAAgYdkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlGgAbd0AaABsCEA==",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hwICAwL0AIA=",
+      "bodyB64": "hwICAwL0ggAAgA==",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hwICBAP1AIA=",
+      "bodyB64": "hwICBAP1ggAAgA==",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hwICBQT0GgAB1MCBh2Rob21lUAEAAAAAAAAAAAAAAAAAAACCc3R1cm46bG9jYWxob3N0OjM0Nzh4I3R1cm5zOmV4YW1wbGUub3JnOjQ0Mz90cmFuc3BvcnQ9dGNwZWd1ZXN0Z2ZpeHR1cmUaABt3QBoAGwIQ",
+      "bodyB64": "hwICBQT0ghkH0BoAAdTAgYdkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlGgAbd0AaABsCEA==",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hwICBgH0GgUmXACA",
+      "bodyB64": "hwICBgH0ggAaBSZcAIA=",
       "name": "grants",
       "sender": true
     },
     {
-      "bodyB64": "hwICBwH0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZRl5GBkD6A==",
+      "bodyB64": "hwICBwH0ggAAgYdkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlGXkYGQPo",
       "name": "grants",
       "sender": true
     },
@@ -84,61 +84,79 @@
       "valid": false
     },
     {
-      "bodyB64": "hwICAQX0AIA=",
+      "bodyB64": "hwICAQX0ggAAgA==",
       "name": "unknown grant status",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hwICAQT1AIA=",
+      "bodyB64": "hwICAQT1ggAAgA==",
       "name": "partial without grants",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hwICAQP1AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZRoAG3dAGgAbAhA=",
+      "bodyB64": "hwICAQP1ggAAgYdkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlGgAbd0AaABsCEA==",
       "name": "retry with grants",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hwICAQL0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZRoAG3dAGgAbAhA=",
+      "bodyB64": "hwICAQL0ggAAgYdkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlGgAbd0AaABsCEA==",
       "name": "unconfigured with grants",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hwICAQL1AIA=",
+      "bodyB64": "hwICAQL1ggAAgA==",
       "name": "unconfigured with fallback",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hwICAQL0AYA=",
+      "bodyB64": "hwICAQL0ggEAgA==",
       "name": "unconfigured with cooldown",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hwICAQH0GgUmXAGA",
-      "name": "excessive cooldown",
+      "bodyB64": "hwICAQH0gQCA",
+      "name": "invalid recheck windows",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hwICAQH0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZQEC",
+      "bodyB64": "hwICAQH0gwAAAIA=",
+      "name": "invalid recheck windows",
+      "sender": true,
+      "valid": false
+    },
+    {
+      "bodyB64": "hwICAQH0ghoFJlwBAIA=",
+      "name": "invalid recheck windows",
+      "sender": true,
+      "valid": false
+    },
+    {
+      "bodyB64": "hwICAQH0ggAaBSZcAYA=",
+      "name": "invalid recheck windows",
+      "sender": true,
+      "valid": false
+    },
+    {
+      "bodyB64": "hwICAQH0ggAAgYdkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlAQI=",
       "name": "invalid renewal",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hwICAQH0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZQAB",
+      "bodyB64": "hwICAQH0ggAAgYdkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlAAE=",
       "name": "invalid renewal",
       "sender": true,
       "valid": false
     },
     {
-      "bodyB64": "hwICAQH0AIGHZGhvbWVQAQAAAAAAAAAAAAAAAAAAAIJzdHVybjpsb2NhbGhvc3Q6MzQ3OHgjdHVybnM6ZXhhbXBsZS5vcmc6NDQzP3RyYW5zcG9ydD10Y3BlZ3Vlc3RnZml4dHVyZQEA",
+      "bodyB64": "hwICAQH0ggAAgYdkaG9tZVABAAAAAAAAAAAAAAAAAAAAgnN0dXJuOmxvY2FsaG9zdDozNDc4eCN0dXJuczpleGFtcGxlLm9yZzo0NDM/dHJhbnNwb3J0PXRjcGVndWVzdGdmaXh0dXJlAQA=",
       "name": "invalid renewal",
       "sender": true,
       "valid": false

@@ -6,6 +6,15 @@ import (
 	"github.com/windshare/windshare/core/session/turngrant"
 )
 
+// Selection reads a stable snapshot without nesting session and resolver locks.
+// Acquisition checks again because overlapping demands can publish meanwhile.
+type issueBatch struct {
+	registry *grantRegistry
+	reusable map[string]bool
+}
+
+func (b issueBatch) CanReuse(service string) bool { return b.reusable[service] }
+
 type credentialCall struct {
 	done       chan struct{}
 	credential turngrant.Credential
@@ -14,7 +23,8 @@ type credentialCall struct {
 
 // Discovery and multi-service batches can finish out of order. A success stays
 // joinable until install publishes the corresponding grant under the same lock.
-func (s *grantRegistry) acquire(ctx context.Context, service string, fetch turngrant.FetchCredential) (turngrant.Credential, error) {
+func (b issueBatch) Acquire(ctx context.Context, service string, fetch turngrant.FetchCredential) (turngrant.Credential, error) {
+	s := b.registry
 	s.mu.Lock()
 	state := s.service(service)
 	if grant, ok := s.reusable(state.latest); ok {
@@ -39,6 +49,9 @@ func (s *grantRegistry) acquire(ctx context.Context, service string, fetch turng
 	s.mu.Lock()
 	if call.err != nil {
 		state.pending = nil
+		// A timeout may already have cost one upstream attempt. Fall back to
+		// rebinding until normal renewal instead of forcing another issuance.
+		state.negotiation.resetFailures()
 	}
 	close(call.done)
 	s.mu.Unlock()

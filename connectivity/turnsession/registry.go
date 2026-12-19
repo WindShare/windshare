@@ -27,6 +27,7 @@ type serviceGrants struct {
 	latest, previous p.TURNGrantID
 	refresh          time.Time
 	pending          *credentialCall
+	negotiation      negotiationHistory
 }
 
 func newGrantRegistry(trace turngrant.Trace, now func() time.Time) *grantRegistry {
@@ -61,7 +62,14 @@ func (s *grantRegistry) reusable(id p.TURNGrantID) (p.TURNGrant, bool) {
 	if !ok || grant.ValidForMS == 0 {
 		return grant, ok
 	}
-	return grant, grant.RenewAfterMS > 0
+	return grant, grant.RenewAfterMS > 0 && s.services[grant.ServiceID].negotiation.replace != id
+}
+
+func recheckDelay(deadline, now time.Time) uint64 {
+	if deadline.IsZero() {
+		return 0
+	}
+	return uint64(max(1, (deadline.Sub(now) + time.Millisecond - 1).Milliseconds()))
 }
 
 func (s *grantRegistry) publish(d p.TURNDemand, prior map[string]p.TURNGrantID, result turngrant.IssueResult) p.TURNGrants {
@@ -69,15 +77,18 @@ func (s *grantRegistry) publish(d p.TURNDemand, prior map[string]p.TURNGrantID, 
 	reply.Status, reply.HasFallback = result.Status, result.HasFallback
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !result.RecheckAt.IsZero() {
-		remaining := result.RecheckAt.Sub(s.now())
-		reply.RecheckAfterMS = uint64(max(1, (remaining + time.Millisecond - 1).Milliseconds()))
-		// A quota window can reopen before the local duplicate-request guard.
-		if len(d.ServiceIDs) == 1 && len(result.Credentials)+len(result.Retained) == 0 {
-			id := d.ServiceIDs[0]
-			state := s.services[id]
-			if state.latest == prior[id] && result.RecheckAt.Before(state.refresh) {
-				state.refresh = result.RecheckAt
+	now := s.now()
+	reply.Recheck = p.TURNRecheck{
+		ParallelMS: recheckDelay(result.Recheck.Parallel, now),
+		FallbackMS: recheckDelay(result.Recheck.Fallback, now),
+	}
+	// A quota window can reopen before the local duplicate-request guard.
+	if len(d.ServiceIDs) == 1 && len(result.Credentials)+len(result.Retained) == 0 {
+		id := d.ServiceIDs[0]
+		state := s.services[id]
+		for _, deadline := range []time.Time{result.Recheck.Parallel, result.Recheck.Fallback} {
+			if !deadline.IsZero() && state.latest == prior[id] && deadline.Before(state.refresh) {
+				state.refresh = deadline
 			}
 		}
 	}
@@ -106,7 +117,7 @@ func (s *grantRegistry) publish(d p.TURNDemand, prior map[string]p.TURNGrantID, 
 func (s *grantRegistry) prepareIssue(d p.TURNDemand) (turngrant.IssueRequest, map[string]p.TURNGrantID, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	request := turngrant.IssueRequest{Trace: s.trace, Mode: d.Mode, ServiceIDs: d.ServiceIDs, Acquire: s.acquire}
+	request := turngrant.IssueRequest{Trace: s.trace, Mode: d.Mode, ServiceIDs: d.ServiceIDs}
 	if len(d.ServiceIDs) != 0 {
 		now := s.now()
 		for _, id := range d.ServiceIDs {
@@ -121,13 +132,14 @@ func (s *grantRegistry) prepareIssue(d p.TURNDemand) (turngrant.IssueRequest, ma
 		}
 	}
 	prior := make(map[string]p.TURNGrantID, len(s.services))
-	request.Reusable = make(map[string]bool, len(s.services))
+	batch := issueBatch{registry: s, reusable: make(map[string]bool, len(s.services))}
 	for service, state := range s.services {
 		prior[service] = state.latest
 		if _, ok := s.reusable(state.latest); ok {
-			request.Reusable[service] = true
+			batch.reusable[service] = true
 		}
 	}
+	request.Session = batch
 	return request, prior, true
 }
 
@@ -161,6 +173,9 @@ func (s *grantRegistry) authorize(offer OfferGrant) (p.TURNGrant, bool) {
 	state.previous, state.latest = state.latest, grant.GrantID
 	s.issued[grant.GrantID] = offer
 	state.refresh = now.Add(refreshInterval)
+	if !reused {
+		state.negotiation.resetFailures()
+	}
 	// Recovery just before renewal must not throttle the scheduled refresh.
 	if !offer.renewAt.IsZero() && offer.renewAt.Before(state.refresh) {
 		state.refresh = now.Add(time.Duration(grant.RenewAfterMS) * time.Millisecond)

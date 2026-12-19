@@ -26,7 +26,7 @@ func TestSessionCoalescesDemandAndRenewsOneGrantAtATime(t *testing.T) {
 			close(entered)
 			<-release
 		}
-		if r.Reusable["a"] {
+		if r.CanReuse("a") {
 			return turngrant.IssueResult{Status: p.TURNOK, Retained: []string{"a"}}
 		}
 		return turngrant.IssueResult{Status: p.TURNOK, Credentials: []turngrant.Credential{{ServiceID: "a", URLs: []string{"turn:one"}, Username: "u", Password: "p", ExpiresAt: clock.Add(time.Minute)}}}

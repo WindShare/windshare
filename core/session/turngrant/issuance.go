@@ -25,18 +25,30 @@ type Credential struct {
 
 type FetchCredential func() (Credential, error)
 
-// Reusable describes credentials owned by this session. The session can
-// authorize a replacement lane without asking the issuer for a new password.
+// SessionCredentials owns both reuse decisions and in-flight acquisition.
+// A provider may share availability across sessions, never their credentials.
+type SessionCredentials interface {
+	CanReuse(service string) bool
+	Acquire(context.Context, string, FetchCredential) (Credential, error)
+}
+
 type IssueRequest struct {
 	Trace      Trace
 	Mode       p.TURNMode
 	ServiceIDs []string
-	Reusable   map[string]bool
-	// A share-wide resolver must only join upstream work within one session.
-	Acquire func(context.Context, string, FetchCredential) (Credential, error)
+	Session    SessionCredentials
 }
+
+func (r IssueRequest) CanReuse(service string) bool {
+	return r.Session != nil && r.Session.CanReuse(service)
+}
+
+type Recheck struct {
+	Parallel, Fallback time.Time
+}
+
 type IssueResult struct {
-	RecheckAt   time.Time
+	Recheck     Recheck
 	Retained    []string
 	Status      p.TURNStatus
 	HasFallback bool

@@ -35,7 +35,7 @@ type Resolver struct {
 	mu          sync.Mutex
 	randomMu    sync.Mutex
 	known       map[string]bool
-	cooldowns   map[string]time.Time
+	cooldowns   map[string]*cooldown
 	discovering map[string]chan struct{}
 	probes      sync.WaitGroup
 }
@@ -56,7 +56,7 @@ func (sources Sources) Open(owner context.Context, options Options) *Resolver {
 	ctx, cancel := context.WithCancel(owner)
 	r := &Resolver{
 		options: options, sources: sources.ordered, lifetime: ctx, cancel: cancel,
-		known: make(map[string]bool), cooldowns: make(map[string]time.Time),
+		known: make(map[string]bool), cooldowns: make(map[string]*cooldown),
 		discovering: make(map[string]chan struct{}),
 	}
 	for _, s := range r.sources {
@@ -133,7 +133,7 @@ func (r *Resolver) Issue(ctx context.Context, request turngrant.IssueRequest) tu
 	issue := func(target source, needsProbe bool) {
 		slot := &issued[count]
 		count++
-		if request.Reusable[target.ID] {
+		if request.CanReuse(target.ID) {
 			*slot = outcome{target: target, retained: true}
 			return
 		}
@@ -179,17 +179,16 @@ func (r *Resolver) issueSelected(ctx context.Context, request turngrant.IssueReq
 		return outcome{target: target}
 	}
 	fetch := func() (turngrant.Credential, error) {
-		return r.issue(ctx, target, request.Trace)
+		return r.issueWhenAvailable(ctx, target, request.Trace)
 	}
 	var credential turngrant.Credential
 	var err error
-	if request.Acquire != nil {
-		credential, err = request.Acquire(ctx, target.ID, fetch)
+	if request.Session != nil {
+		credential, err = request.Session.Acquire(ctx, target.ID, fetch)
 	} else {
 		credential, err = fetch()
 	}
 	if limit, ok := errors.AsType[rateLimit](err); ok {
-		r.deferService(target.ID, limit.until)
 		request.Trace.Event("turn_issuer_limited", target.ID, d.Fields{"kind": d.Text(target.Kind), "retry_after_ms": d.Millis(limit.until.Sub(r.options.Now()))})
 		return outcome{target: target, limited: true}
 	}
@@ -202,7 +201,7 @@ func (r *Resolver) issueSelected(ctx context.Context, request turngrant.IssueReq
 
 func summarizeIssuance(request turngrant.IssueRequest, issued []outcome, view availability, missingFallback bool) turngrant.IssueResult {
 	available, unknown := view.sources, view.unknown
-	result := turngrant.IssueResult{RecheckAt: view.recheckAt}
+	result := turngrant.IssueResult{Recheck: view.recheck}
 	result.HasFallback = slices.ContainsFunc(available, func(s source) bool { return !unknown[s.ID] && s.EffectiveRole() == relayconfig.RoleFallback })
 	// A transient discovery failure leaves the fourth parallel grant usable.
 	// A receiver that still has room can retry the missing fallback role.
@@ -225,7 +224,7 @@ func summarizeIssuance(request turngrant.IssueRequest, issued []outcome, view av
 		if slices.ContainsFunc(issued, func(item outcome) bool { return item.target.ID == s.ID }) {
 			continue
 		}
-		if request.Reusable[s.ID] && len(result.Retained)+len(result.Credentials) < p.MaxGrantsPerMessage {
+		if request.CanReuse(s.ID) && len(result.Retained)+len(result.Credentials) < p.MaxGrantsPerMessage {
 			result.Retained = append(result.Retained, s.ID)
 		} else {
 			retry = true

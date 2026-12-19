@@ -37,11 +37,15 @@ export interface TURNGrant {
   readonly validForMs: bigint
   readonly renewAfterMs: bigint
 }
+export interface TURNRecheck {
+  readonly parallelMs: bigint
+  readonly fallbackMs: bigint
+}
 export interface TURNGrants {
   readonly requestId: bigint
   readonly status: TURNStatus
   readonly hasFallback: boolean
-  readonly recheckAfterMs: bigint
+  readonly recheck: TURNRecheck
   readonly grants: readonly TURNGrant[]
 }
 
@@ -116,16 +120,20 @@ export function decodeTURNGrants(body: Uint8Array): TURNGrants {
   const fields = header(body, 2, 7)
   const status = statuses[Number(requireUnsigned(fields[3], 'TURN status')) - 1]
   const hasFallback = requireBoolean(fields[4], 'TURN fallback role')
-  const recheckAfterMs = requireUnsigned(fields[5], 'TURN quota recheck')
+  const windows = requireArray(fields[5], 2, 'TURN quota windows')
+  if (windows.length !== 2) throw new CborError('Invalid TURN quota windows')
+  const parallelMs = requireUnsigned(windows[0], 'TURN parallel recheck')
+  const fallbackMs = requireUnsigned(windows[1], 'TURN fallback recheck')
+  if (parallelMs > MAX_RECHECK_MS || fallbackMs > MAX_RECHECK_MS) throw new CborError('Invalid TURN quota delay')
   const grants = requireArray(fields[6], MAX_TURN_PATHS, 'TURN grants').map(grant)
-  if (!status || recheckAfterMs > MAX_RECHECK_MS || (status === 'partial_retryable' && grants.length === 0) ||
+  if (!status || (status === 'partial_retryable' && grants.length === 0) ||
     ((status === 'retry_later' || status === 'unconfigured') && grants.length !== 0) ||
-    (status === 'unconfigured' && (hasFallback || recheckAfterMs !== 0n))) {
+    (status === 'unconfigured' && (hasFallback || parallelMs !== 0n || fallbackMs !== 0n))) {
     throw new CborError('Invalid TURN status')
   }
   unique(grants.map((item) => item.serviceId))
   unique(grants.map((item) => item.grantId.toString()))
-  return { requestId: requireUnsigned(fields[2], 'request ID'), status, hasFallback, recheckAfterMs, grants }
+  return { requestId: requireUnsigned(fields[2], 'request ID'), status, hasFallback, recheck: { parallelMs, fallbackMs }, grants }
 }
 export function encodeTURNGrants(value: TURNGrants): Uint8Array<ArrayBuffer> {
   const body = encodeCanonicalCbor([
@@ -134,7 +142,7 @@ export function encodeTURNGrants(value: TURNGrants): Uint8Array<ArrayBuffer> {
     value.requestId,
     statuses.indexOf(value.status) + 1,
     value.hasFallback,
-    value.recheckAfterMs,
+    [value.recheck.parallelMs, value.recheck.fallbackMs],
     value.grants.map((g) => [g.serviceId, g.grantId, g.urls, g.username, g.password, g.validForMs, g.renewAfterMs]),
   ])
   decodeTURNGrants(body)

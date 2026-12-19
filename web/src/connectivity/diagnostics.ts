@@ -197,7 +197,8 @@ type TURNTraceEvent = Readonly<{
   eventName: 'peer_recovery'
   correlation: ProtocolCorrelation & Readonly<{ protocolSessionId: ProtocolSessionIdentity }>
   stage: TURNTraceStage
-  recheckAfterMs?: number
+  parallelRecheckMs?: number
+  fallbackRecheckMs?: number
   serviceId?: string
   grantId?: string
   status?: string
