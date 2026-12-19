@@ -167,7 +167,15 @@ pub struct NodeLoadReport {
     pub build: Option<NodeBuild>,
     pub load: Load,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub average_egress_bps: Option<u64>,
+    pub interval: Option<LoadInterval>,
+}
+
+// A missing interval means there is no trustworthy baseline for either metric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct LoadInterval {
+    pub seconds: u64,
+    pub average_egress_bps: u64,
+    pub admission_refusals: u64,
 }
 
 impl NodeDetails {
@@ -192,14 +200,14 @@ impl NodeDetails {
 }
 
 impl NodeLoadReport {
-    pub(crate) fn egress_bps_until(
+    pub(crate) fn interval_until(
         &self,
         created_at: u64,
         received_at: u64,
         build: Option<&NodeBuild>,
         load: &Load,
-    ) -> Option<u64> {
-        // Wire bytes are sampled on the node. Check elapsed time on both clocks
+    ) -> Option<LoadInterval> {
+        // Counters are sampled on the node. Check elapsed time on both clocks
         // without requiring their absolute timestamps to agree.
         let elapsed = created_at.checked_sub(self.created_at)?;
         let receipts = received_at.checked_sub(self.reported_at)?;
@@ -213,16 +221,19 @@ impl NodeLoadReport {
 
         // All three counters share the process lifetime. A reset in any of
         // them can reveal a restart even if wire traffic already caught up.
-        if build != self.build.as_ref()
-            || load.forwarded_bytes < self.load.forwarded_bytes
-            || load.admission_refusals < self.load.admission_refusals
-        {
+        if build != self.build.as_ref() || load.forwarded_bytes < self.load.forwarded_bytes {
             return None;
         }
         let bytes = load.wire_bytes.checked_sub(self.load.wire_bytes)?;
         // Keep zero exclusive to idle intervals, even below one bit per second.
         let bits = u128::from(bytes) * u128::from(u8::BITS);
-        u64::try_from(bits.div_ceil(u128::from(elapsed))).ok()
+        Some(LoadInterval {
+            seconds: elapsed,
+            average_egress_bps: u64::try_from(bits.div_ceil(u128::from(elapsed))).ok()?,
+            admission_refusals: load
+                .admission_refusals
+                .checked_sub(self.load.admission_refusals)?,
+        })
     }
 
     pub(crate) const fn confirms(&self, policy_version: u64, now: u64) -> bool {

@@ -1,4 +1,4 @@
-import type { ConnectionLoad, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode } from '../model'
+import type { ConnectionLoad, LoadInterval, LoadReport, NodeBuild, NodeDetails, PoolLoad, PublicConnectionLoad, RelayNode } from '../model'
 
 export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
   return node.spec.roles.includes('relay')
@@ -24,14 +24,18 @@ function findLimitedPools(connections: ConnectionLoad, anonymous: boolean): Pool
   return limitedPools
 }
 
-export type NodeIssue = 'heartbeatOverdue' | 'connectionPressure' | 'awaitingReport' | 'policySyncPending'
+export type NodeIssue = 'heartbeatOverdue' | 'connectionPressure' | 'recentRefusals' | 'awaitingReport' | 'policySyncPending'
 export const BITS_PER_MEGABIT = 1_000_000
 export type RelayEgress = { bps: number; capacityMbps: number; utilization: number }
-type Health = { currentReport: LoadReport | null; egress: RelayEgress | null; issues: NodeIssue[]; limitedPools: Pool[] }
+type Health = {
+  currentReport: LoadReport | null
+  interval: LoadInterval | null
+  egress: RelayEgress | null
+  issues: NodeIssue[]
+  limitedPools: Pool[]
+}
 
-function relayEgress(node: NodeDetails, report: LoadReport): RelayEgress | null {
-  const bps = report.average_egress_bps
-  if (!servesRelay(node) || bps === undefined) return null
+function relayEgress(node: NodeDetails, bps: number): RelayEgress {
   const capacityMbps = node.spec.capacity_mbps
   // Enrollment records sustainable capacity, not a hard ceiling.
   return { bps, capacityMbps, utilization: bps / (capacityMbps * BITS_PER_MEGABIT) }
@@ -39,17 +43,21 @@ function relayEgress(node: NodeDetails, report: LoadReport): RelayEgress | null 
 
 export function nodeHealth(node: NodeDetails): Health {
   // Only the authority can judge heartbeat freshness on its receipt clock.
-  const inactive = { currentReport: null, egress: null, limitedPools: [] }
+  const inactive = { currentReport: null, interval: null, egress: null, limitedPools: [] }
   if (node.state === 'disabled') return { ...inactive, issues: [] }
   if (!node.report) return { ...inactive, issues: ['awaitingReport'] }
   if (node.report_stale) return { ...inactive, issues: ['heartbeatOverdue'] }
 
   const { load } = node.report
-  const limitedPools = servesRelay(node) && load.connections ? findLimitedPools(load.connections, node.anonymous) : []
+  const relay = servesRelay(node)
+  const interval = relay ? node.report.interval ?? null : null
+  const egress = interval && relayEgress(node, interval.average_egress_bps)
+  const limitedPools = relay && load.connections ? findLimitedPools(load.connections, node.anonymous) : []
   const issues: NodeIssue[] = []
   if (limitedPools.length) issues.push('connectionPressure')
+  if (interval && interval.admission_refusals > 0) issues.push('recentRefusals')
   if (load.applied_policy_version < node.version) issues.push('policySyncPending')
-  return { currentReport: node.report, egress: relayEgress(node, node.report), issues, limitedPools }
+  return { currentReport: node.report, interval, egress, issues, limitedPools }
 }
 
 function runningVersionKey(build: NodeBuild): string {
@@ -60,7 +68,9 @@ function runningVersionKey(build: NodeBuild): string {
 export function summarizeNodes(nodes: NodeDetails[], directoryKeys: string[]) {
   const published = new Set(directoryKeys)
   const versions = new Set<string>()
-  const counts: Record<NodeIssue, number> = { heartbeatOverdue: 0, connectionPressure: 0, awaitingReport: 0, policySyncPending: 0 }
+  const counts: Record<NodeIssue, number> = {
+    heartbeatOverdue: 0, connectionPressure: 0, recentRefusals: 0, awaitingReport: 0, policySyncPending: 0,
+  }
   let enabled = 0
   let fresh = 0
   let relays = 0

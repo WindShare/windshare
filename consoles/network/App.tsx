@@ -4,32 +4,22 @@ import { ChangePasswordDialog, Login } from '../ui/forms'
 import { Icon } from '../ui/Icon'
 import { WorkspaceNav } from '../ui/chrome/WorkspaceNav'
 import { Frame, Notice, ReadError, SessionWait } from '../ui/layout'
-import { message, type Message } from '../ui/locale'
+import { message } from '../ui/locale'
 import { useCopy } from '../ui/use-locale'
 import { sharedCopy } from '../ui/locales'
 import { networkCopy } from './locales'
 import { usePage } from '../ui/location'
 import { AuthorityClient } from './api'
 import { EnrollNode } from './onboarding'
-import type { Blocks, NodeDetails, ReceivedSnapshot } from './model'
+import type { Blocks, ReceivedSnapshot } from './model'
 import { Nodes } from './nodes'
+import { useFleet, type ConsoleResource } from './fleet/use-fleet'
 import { Community } from './community'
 import { useCommunity } from './community/use-community'
 import { Accounts } from './accounts'
 import { BlocksView } from './blocks'
 import { usePolicyEditor } from './policy-editor'
 import { PolicySettings } from './settings'
-
-function mergeNodeEntries(current: NodeDetails[], received: NodeDetails[]) {
-  const byKey = new Map(current.map(entry => [entry.spec.node_key, entry]))
-  for (const entry of received) {
-    const key = entry.spec.node_key
-    const cached = byKey.get(key)
-    // A report and its authority-computed freshness belong to the same receipt.
-    if (!cached || entry.version >= cached.version) byKey.set(key, entry)
-  }
-  return [...byKey.values()]
-}
 
 function WorkspaceRefreshAction({ busy, idleLabel, busyLabel, onRefresh }: {
   busy: boolean; idleLabel: string; busyLabel: string; onRefresh: () => Promise<void>
@@ -45,10 +35,10 @@ function newerBlocks(current: Blocks, incoming: Blocks): Blocks {
   return incoming.version > current.version ? incoming : current
 }
 
-function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, retry, refreshing, error }: {
-  api: AuthorityClient; snapshot: ReceivedSnapshot; update: (merge: (current: ReceivedSnapshot) => ReceivedSnapshot) => void
-  refresh: () => Promise<void>; loadMoreNodes: () => void; retry: () => void; refreshing: boolean; error: Message | null
+function Dashboard({ api, snapshot: incoming, resource }: {
+  api: AuthorityClient; snapshot: ReceivedSnapshot; resource: ConsoleResource
 }) {
+  const { busy: refreshing, error, retry, reload: refresh } = resource
   const t = useCopy(networkCopy)
   const [page, id] = usePage().split('/')
   // A lookup, a write receipt and a full refresh can arrive in any order. Only the
@@ -65,37 +55,26 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
   const [accountRevision, setAccountRevision] = useState({ list: 0, detail: 0 })
   const [nodeRevision, setNodeRevision] = useState(0)
   const communityResource = useCommunity(api, community)
-
-  function saveNode(next: NodeDetails) {
-    const key = next.spec.node_key
-    update(current => ({ ...current, node_page: { ...current.node_page,
-      entries: current.node_page.entries.map(entry => entry.spec.node_key === key && next.version >= entry.version
-        ? next : entry),
-    } }))
-  }
-
-  function enrollNode(next: NodeDetails) {
-    update(current => ({ ...current, node_page: { ...current.node_page,
-      entries: mergeNodeEntries(current.node_page.entries, [next]),
-    } }))
-  }
-
+  const nodes = !community && !policy && !accounts && !showingBlocks
+  const nodeList = nodes && page !== 'enroll' && page !== 'node'
+  const fleet = useFleet(api, incoming, resource, nodeList)
   const access = { api, blocks, acceptBlocks }
 
   function refreshCurrent(): Promise<void> {
+    if (nodeList) return fleet.refresh()
     if (page === 'accounts') setAccountRevision(current => ({ ...current, list: current.list + 1 }))
     if (page === 'account') setAccountRevision(current => ({ ...current, detail: current.detail + 1 }))
     if (page === 'node') setNodeRevision(current => current + 1)
-    return refresh()
+    return nodes ? fleet.reload() : refresh()
   }
 
   let view
   if (policy) {
     view = <PolicySettings api={api} snapshot={snapshot} editor={editor}
-      saved={({ settings, registration_mode }) => update(current => ({ ...current, settings, registration_mode }))}
-      reviewsSaved={reviews => update(current => ({ ...current, reviews }))} />
+      saved={({ settings, registration_mode }) => resource.update(current => current && { ...current, settings, registration_mode })}
+      reviewsSaved={reviews => resource.update(current => current && { ...current, reviews })} />
   } else if (page === 'enroll') {
-    view = <EnrollNode api={api} saved={enrollNode} refresh={refresh} setup={directory.setup} />
+    view = <EnrollNode api={api} saved={fleet.enrolled} refresh={fleet.reload} setup={directory.setup} />
   } else if (community) {
     view = <Community resource={communityResource} />
   } else if (accounts) {
@@ -103,15 +82,15 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
   } else if (showingBlocks) {
     view = <BlocksView {...access} />
   } else {
-    view = <Nodes snapshot={snapshot} loading={refreshing} loadMore={loadMoreNodes}
-      detail={page === 'node' ? { id: id ?? '', revision: nodeRevision, api, saved: saveNode, refresh: refreshCurrent } : undefined} />
+    view = <Nodes snapshot={snapshot} stale={fleet.stale} loading={refreshing} loadMore={fleet.loadMore}
+      detail={page === 'node' ? { id: id ?? '', revision: nodeRevision, api, saved: fleet.saved, refresh: refreshCurrent } : undefined} />
   }
   const refreshAction = community
     ? <WorkspaceRefreshAction busy={communityResource.busy} idleLabel={t.resample} busyLabel={t.sampling} onRefresh={communityResource.reload} />
-    : <WorkspaceRefreshAction busy={refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
+    : <WorkspaceRefreshAction busy={refreshing || fleet.refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
-      { href: '#nodes', label: t.nodes, icon: 'server', current: !community && !showingBlocks && !policy && !accounts },
+      { href: '#nodes', label: t.nodes, icon: 'server', current: nodes },
       { href: '#accounts', label: t.accounts, icon: 'user', current: accounts },
       { href: '#restrictions', label: t.restrictions, icon: 'shield', current: showingBlocks },
       { href: '#policy', label: t.policy, icon: 'policy', current: policy },
@@ -124,7 +103,7 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
 
 function ConsoleBody({ api, state, token, expired, clearToken, resetSession }: {
   api: AuthorityClient
-  state: ReturnType<typeof useResource<ReceivedSnapshot | null>>
+  state: ConsoleResource
   token: string | null
   expired: boolean
   clearToken: () => void
@@ -136,19 +115,7 @@ function ConsoleBody({ api, state, token, expired, clearToken, resetSession }: {
     return <Login area={t.administrator} username initialize={!!token} expired={expired} cancelSetup={clearToken}
       submit={async (password, name) => { await api.signIn(name, password, token); resetSession() }} />
   }
-  const snapshot = state.value
-  function loadMoreNodes() {
-    const cursor = snapshot.node_page.next_cursor
-    if (!cursor) return
-    state.extend(async signal => ({ ...snapshot, node_page: await api.nodes(cursor, signal) }), (current, next) => {
-      if (!current || !next) return next
-      return { ...current, node_page: { ...next.node_page,
-        entries: mergeNodeEntries(current.node_page.entries, next.node_page.entries),
-      } }
-    })
-  }
-  return <Dashboard api={api} snapshot={snapshot} refreshing={state.busy} refresh={state.reload} error={state.error}
-    loadMoreNodes={loadMoreNodes} retry={state.retry} update={merge => state.update(previous => previous && merge(previous))} />
+  return <Dashboard api={api} snapshot={state.value} resource={state} />
 }
 
 function Console({ api, token, expired, clearToken, resetSession }: {

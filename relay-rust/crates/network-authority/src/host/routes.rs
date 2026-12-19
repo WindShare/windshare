@@ -320,8 +320,7 @@ fn admin_routes(
             authority.account_by_id(&session, &path["/v1/admin/accounts/".len()..])?,
         )?,
         (Method::Get, "/v1/admin/nodes") => {
-            let after = admin_after.as_deref().map(node_key).transpose()?;
-            serde_json::to_value(authority.nodes(&session, after)?)?
+            admin_nodes(authority, &env, &session, admin_after.as_deref())?
         }
         (Method::Get, path) if path.starts_with("/v1/admin/nodes/") => {
             let key = node_key(&path["/v1/admin/nodes/".len()..])?;
@@ -356,6 +355,27 @@ fn admin_routes(
     };
     Response::from_json(&value).map_err(|error| anyhow::anyhow!("{error}"))
 }
+fn admin_nodes(
+    authority: &mut Authority<Database, WorkerEnvironment>,
+    env: &Env,
+    session: &str,
+    after: Option<&str>,
+) -> Result<serde_json::Value> {
+    if let Some(cursor) = after {
+        return Ok(serde_json::to_value(
+            authority.nodes(session, Some(node_key(cursor)?))?,
+        )?);
+    }
+    // The first page owns the overview. Keep it in the same transaction as the
+    // nodes without scanning reviews or blocks on every refresh.
+    authority.require_admin(session)?;
+    let directory = super::fleet::console(authority, env)?;
+    let mut page = serde_json::to_value(authority.node_page(None)?)?;
+    page["directory"] = directory;
+    page["account_count"] = authority.account_count()?.into();
+    Ok(page)
+}
+
 fn node_key(text: &str) -> Result<[u8; 32]> {
     if text.len() != 43 {
         return Err(Fault::Invalid.into());

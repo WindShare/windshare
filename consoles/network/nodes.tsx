@@ -1,8 +1,9 @@
 import { useCallback, useState, type ReactNode } from 'react'
 import { nodeHealth, servesRelay, summarizeNodes, type FleetSummary, type NodeIssue } from './fleet/health'
 import { FleetOverview, NodeFilters, NodeIssues } from './fleet/overview'
+import { useMonitor } from './fleet/use-monitor'
 import { FleetControls } from './fleet/operations'
-import { NodeEgress } from './fleet/metrics'
+import { MissingMetric, NodeEgress } from './fleet/metrics'
 import { useAction, useResource } from '../ui/activity'
 import { message } from '../ui/locale'
 import { useCopy } from '../ui/use-locale'
@@ -31,7 +32,7 @@ function ConnectionPool({ label, pool, anonymous, pressured, extra }: {
   // per-source refusals can appear at low occupancy, while hover still exposes them.
   return <><dt>{label}</dt><dd title={thresholds}>
     {pressured ? <Badge tone="warning">{usage}</Badge> : usage}
-    {pool.refusals > 0 ? ` · ${t.refusals(pool.refusals)}` : ''}
+    {pool.refusals > 0 ? ` · ${t.totalRefusals(pool.refusals)}` : ''}
     {extra ? ` · ${extra}` : ''}
     {pressured && <small>{thresholds}</small>}
   </dd></>
@@ -43,7 +44,7 @@ function PublicConnectionCeiling({ pool, pressured }: { pool: PublicConnectionLo
   const usage = `${total} / ${pool.limit}`
   return <><dt>{t.publicConnectionCeiling}</dt><dd>
     {pressured ? <Badge tone="warning">{usage}</Badge> : usage}
-    {pool.refusals > 0 ? ` · ${t.refusals(pool.refusals)}` : ''}
+    {pool.refusals > 0 ? ` · ${t.totalRefusals(pool.refusals)}` : ''}
     <small>{t.publicPoolBreakdown(pool.senders, pool.sender_limit, pool.receivers)}</small>
   </dd></>
 }
@@ -104,7 +105,7 @@ function Latest({ report, issues, children }: { report: LoadReport | null; issue
   return <>
     {report && <DateStamp millis={report.reported_at * 1000} />}
     {children}
-    <NodeIssues issues={issues} />
+    <NodeIssues issues={issues} interval={report?.interval} />
   </>
 }
 
@@ -134,9 +135,9 @@ function NodeTable({ rows, directory }: { rows: FleetSummary['rows']; directory:
 
 type NodeActions = { refresh: () => Promise<void>; api: AuthorityClient; saved: (node: NodeDetails) => void }
 
-export function Nodes({ snapshot, detail, loading, loadMore }: {
+export function Nodes({ snapshot, detail, stale, loading, loadMore }: {
   snapshot: ReceivedSnapshot; detail?: NodeActions & { id: string; revision: number }
-  loading: boolean; loadMore: () => void
+  stale: boolean; loading: boolean; loadMore: () => void
 }) {
   const t = useCopy(networkCopy)
   const shared = useCopy(sharedCopy)
@@ -146,11 +147,11 @@ export function Nodes({ snapshot, detail, loading, loadMore }: {
   const [selected, select] = useState<NodeIssue | null>(null)
   if (detail) {
     const cached = nodes.find(entry => entry.spec.node_key === detail.id)
-    return cached ? <NodeDetail key={detail.id} node={cached} directory={directory} {...detail} />
-      : <LookupNode key={detail.id + ':' + detail.revision} directory={directory} {...detail} />
+    const actions = { ...detail, directory, refreshing: loading }
+    return cached ? <NodeDetail key={detail.id} node={cached} {...actions} />
+      : <LookupNode key={detail.id + ':' + detail.revision} {...actions} />
   }
   const summary = summarizeNodes(nodes, directory.keys)
-  if (selected && !summary.counts[selected]) select(null)
   const visible = selected ? summary.rows.filter(row => row.issues.includes(selected)) : summary.rows
   const enroll = <a className="button" href="#enroll"><Icon name="plus" size={17} />{t.enroll}</a>
   return <div className="view"><div className="page-title fleet-title">
@@ -159,26 +160,28 @@ export function Nodes({ snapshot, detail, loading, loadMore }: {
       <small>{t.snapshotReceived} <DateStamp millis={snapshot.receivedAt} seconds /></small>
     </div>
     {nodes.length > 0 && enroll}</div>
+    {stale && <Notice feedback={{ kind: 'warning', message: message(networkCopy, 'snapshotStale') }} />}
     <FleetOverview summary={summary} snapshot={snapshot} />
     {nodes.length === 0 ? <div className="panel"><EmptyState icon="network" title={t.noNodes}>
       <p>{t.registerHint}</p>{enroll}</EmptyState></div>
       : <><div>
         <NodeFilters summary={summary} selected={selected} select={select} />
-        <NodeTable key={selected} rows={visible} directory={directory} />
+        {visible.length ? <NodeTable key={selected} rows={visible} directory={directory} />
+          : <div className="panel padded" role="status">{t.noMatchingNodes}</div>}
       </div>
       {cursor && <div className="actions"><button type="button" className="secondary" disabled={loading}
         onClick={loadMore}>{loading ? shared.loadingMore : shared.loadMore}</button></div>}</>}
   </div>
 }
 
-type NodeDetailActions = NodeActions & { directory: Publication }
+type NodeDetailActions = NodeActions & { directory: Publication; refreshing: boolean }
 
-function LookupNode({ id, api, directory, saved, refresh }: NodeDetailActions & { id: string }) {
+function LookupNode({ id, api, directory, saved, refresh, refreshing }: NodeDetailActions & { id: string }) {
   const t = useCopy(networkCopy)
   const read = useCallback((signal: AbortSignal) => api.node(id, signal), [api, id])
   const resource = useResource(read)
   const node = resource.value
-  if (node) return <NodeDetail node={node} api={api} directory={directory} refresh={refresh} saved={next => {
+  if (node) return <NodeDetail node={node} api={api} directory={directory} refreshing={refreshing} refresh={refresh} saved={next => {
     resource.update(() => next)
     saved(next)
   }} />
@@ -200,13 +203,22 @@ function NodeSpecFacts({ spec }: { spec: NodeSpec }) {
   </>
 }
 
-function NodeDetail({ node, directory, api, saved, refresh }: NodeDetailActions & { node: NodeDetails }) {
+function NodeDetail({ node, directory, api, saved, refresh, refreshing }: NodeDetailActions & { node: NodeDetails }) {
   const { report, spec } = node
   const t = useCopy(networkCopy)
   const action = useAction()
   const id = spec.node_key
+  const { stale } = useMonitor({
+    source: node, enabled: !refreshing && !action.busy,
+    read: signal => api.node(id, signal),
+    accept: next => {
+      // A removed or relisted node also invalidates its cached directory entry.
+      if (!next || next.state !== node.state) void refresh()
+      else saved(next)
+    },
+  })
   const hasRelay = servesRelay(node)
-  const { issues, limitedPools, egress } = nodeHealth(node)
+  const { issues, limitedPools, egress, interval } = nodeHealth(node)
   const relayPolicy = relayPolicyStatus(node, t)
   function change(change: PolicyChange) {
     void action.run(async () => {
@@ -216,12 +228,18 @@ function NodeDetail({ node, directory, api, saved, refresh }: NodeDetailActions 
   }
   return <div className="view"><BackLink href="#nodes">{t.backToNodes}</BackLink>
     <h1>{spec.alias}</h1>
+    {stale && <Notice feedback={{ kind: 'warning', message: message(networkCopy, 'snapshotStale') }} />}
     <div className="node-detail-grid"><section className="panel padded"><h2>{t.nodeDetails}</h2>
       <dl className="facts"><NodeSpecFacts spec={spec} />
         <dt>{t.region}</dt><dd>{spec.region}</dd><dt>{t.zone}</dt><dd>{t.zones[spec.zone]}</dd><dt>{t.publicKey}</dt><dd><code>{id}</code></dd>
         <dt>{t.directory}</dt><dd><DirectoryStatus directory={directory} listed={directory.keys.includes(id)} state={node.state} /></dd>
-        <dt>{t.lastReport}</dt><dd><Latest report={report} issues={issues} /></dd>
-        {hasRelay && <><dt>{t.averageEgress}</dt><dd><NodeEgress egress={egress} /></dd></>}
+        <dt>{t.lastReport}</dt><dd><Latest report={report} issues={issues.filter(issue => issue !== 'recentRefusals')} /></dd>
+        {hasRelay && <>
+          <dt>{t.averageEgress}</dt><dd><NodeEgress egress={egress} /></dd>
+          <dt>{t.recentRefusals}</dt><dd>{interval
+            ? t.intervalRefusals(interval.admission_refusals, interval.seconds)
+            : <MissingMetric label={t.noInterval} />}</dd>
+        </>}
         {report && <><dt>{t.runningVersion}</dt><dd><NodeVersionDetail build={report.build} /></dd>
           {report.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}
           <dt>{t.appliedPolicy}</dt><dd>v{report.load.applied_policy_version} / v{node.version}</dd>
@@ -241,7 +259,7 @@ function NodeDetail({ node, directory, api, saved, refresh }: NodeDetailActions 
             {report.load.connections.public && <PublicConnectionCeiling pool={report.load.connections.public} pressured={limitedPools.includes('public')} />}
           </>}
           <dt>{t.loadSnapshot} · <DateStamp millis={report.created_at * 1000} /></dt><dd>
-          {t.sessions(report.load.active_sessions)} · {t.relayed} <Bytes value={report.load.forwarded_bytes} /> · {report.load.connections ? t.totalRefusals(report.load.admission_refusals) : t.refusals(report.load.admission_refusals)}</dd></>}
+          {t.sessions(report.load.active_sessions)} · {t.relayed} <Bytes value={report.load.forwarded_bytes} /> · {t.totalRefusals(report.load.admission_refusals)}</dd></>}
       </dl></section>
     <section className="panel padded"><div className="section-title"><h2>{t.savedNodePolicy}</h2><Badge>v{node.version}</Badge></div>
       <div className="setting-row"><div><h3>{t.publicRelay}</h3><p>{relayPolicy.label}</p></div></div>

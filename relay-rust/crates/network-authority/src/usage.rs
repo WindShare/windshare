@@ -560,9 +560,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 .map_or(now, |entry| now.max(entry.reported_at)),
             build: build.cloned(),
             load: load_snapshot.clone(),
-            average_egress_bps: previous
+            interval: previous
                 .as_ref()
-                .and_then(|entry| entry.egress_bps_until(created_at, now, build, load_snapshot)),
+                .and_then(|entry| entry.interval_until(created_at, now, build, load_snapshot)),
         };
         save(&mut self.store, &load_key, &next)?;
         if previous_build != next.build.as_ref() {
@@ -581,7 +581,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
             previous_created_at = previous.as_ref().map(|r| r.created_at),
             previous_reported_at = previous.as_ref().map(|r| r.reported_at),
             wire_bytes = load_snapshot.wire_bytes,
-            average_egress_bps = next.average_egress_bps,
+            interval_seconds = next.interval.map(|s| s.seconds),
+            average_egress_bps = next.interval.map(|s| s.average_egress_bps),
+            interval_refusals = next.interval.map(|s| s.admission_refusals),
             build = next.build.as_ref().map(ToString::to_string)
         );
         Ok(())

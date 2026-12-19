@@ -160,6 +160,12 @@ test('the local Worker preserves account and node policy across signed reports a
   await call(accountsEndpoint + '/' + Buffer.alloc(16).toString('base64url'), undefined, { ...adminGet, status: 400 });
   const nodesEndpoint = '/v1/admin/nodes';
   const encodedNodeKey = Buffer.from(node).toString('base64url');
+  await call(nodesEndpoint, undefined, { method: 'GET', status: 403 });
+  const { value: fleet } = await call(nodesEndpoint, undefined, adminGet);
+  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'directory', 'entries', 'next_cursor']);
+  assert.equal(fleet.account_count, consoleState.account_count + 1);
+  assert(fleet.directory.keys.includes(encodedNodeKey));
+  assert.deepEqual(fleet.entries.find(entry => entry.spec.node_key === encodedNodeKey).report.load, initialLoad);
   const nodeDetail = nodesEndpoint + '/' + encodedNodeKey;
   await call(nodeDetail, undefined, { method: 'GET', status: 403 });
   const { value: inspected } = await call(nodeDetail, undefined, adminGet);
@@ -178,6 +184,7 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.deepEqual(reenrolled.report.load, liveLoad);
   const { value: nextNodes } = await call(nodesEndpoint + '?after=' + encodedNodeKey, undefined, adminGet);
   assert(!nextNodes.entries.some(item => Buffer.from(item.key).equals(Buffer.from(node))));
+  assert.equal(nextNodes.directory, undefined);
   await call(nodesEndpoint + '?after=invalid', undefined, { ...adminGet, status: 400 });
   const { value: missingNode } = await call(nodesEndpoint + '/' + Buffer.from(randomBytes(32)).toString('base64url'),
     undefined, { ...adminGet, status: 404 });

@@ -45,10 +45,16 @@ export interface ConnectionLoad {
   public?: PublicConnectionLoad
 }
 
+export interface LoadInterval {
+  seconds: number
+  average_egress_bps: number
+  admission_refusals: number
+}
+
 export interface LoadReport {
   created_at: number
   reported_at: number
-  average_egress_bps?: number
+  interval?: LoadInterval
   build?: NodeBuild
   load: {
     resident_shares: number
@@ -162,5 +168,5 @@ export interface Snapshot extends PolicySnapshot {
   account_count: number
   reviews: MilestoneReview[]
 }
-export interface ReceivedSnapshot extends Snapshot { receivedAt: number }
+export interface ReceivedSnapshot extends Snapshot { receivedAt: number; nodePages: number }
 export const GIB = 1024 ** 3

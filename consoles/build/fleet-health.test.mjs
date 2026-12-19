@@ -2,11 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { nodeHealth, summarizeNodes } from '../network/fleet/health.ts'
 
-function node({ key = 'relay', state = 'active', roles = ['relay'], stale = false, anonymous = true, load = {}, build, bps, capacity = 200 } = {}) {
+function node({ key = 'relay', state = 'active', roles = ['relay'], stale = false, anonymous = true, load = {}, build, bps, refusals = 0, capacity = 200 } = {}) {
   return {
     spec: { node_key: key, roles, capacity_mbps: capacity }, state, anonymous, version: 3, report_stale: stale,
     report: load === null ? null : {
-      build, average_egress_bps: bps, load: { applied_policy_version: 3, active_sessions: 2, resident_shares: 4, ...load },
+      build, interval: bps === undefined ? undefined : { average_egress_bps: bps, seconds: 60, admission_refusals: refusals },
+      load: { applied_policy_version: 3, active_sessions: 2, resident_shares: 4, ...load },
     },
   }
 }
@@ -30,7 +31,7 @@ test('only fresh relays contribute load, including draining and dual-role nodes'
   assert.equal(summary.relays, 4)
   assert.equal(summary.reportingRelays, 2)
   assert.deepEqual(summary.load, { sessions: 4, residentShares: 8 })
-  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, awaitingReport: 1, connectionPressure: 0, policySyncPending: 0 })
+  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, awaitingReport: 1, recentRefusals: 0, connectionPressure: 0, policySyncPending: 0 })
 })
 
 test('unknown relay load is distinct from a reported zero', () => {
@@ -68,8 +69,28 @@ test('simultaneous limits count once per relay and can coexist with pending poli
   const load = { applied_policy_version: 2, connections: { ...connections, senders: full, controls: full } }
   const summary = summarizeNodes([node({ load }), node({ load, stale: true }), node({ load, state: 'disabled' })], [])
   assert.deepEqual(summary.rows.map(row => row.limitedPools), [['senders', 'controls'], [], []])
-  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, awaitingReport: 0, connectionPressure: 1, policySyncPending: 1 })
+  assert.deepEqual(summary.counts, { heartbeatOverdue: 1, awaitingReport: 0, recentRefusals: 0, connectionPressure: 1, policySyncPending: 1 })
   assert.deepEqual(nodeHealth(node({ roles: ['stun'], load })).issues, ['policySyncPending'])
+})
+
+test('only positive deltas from fresh relay intervals count as recent refusals, independently of pressure', () => {
+  const refused = { bps: 0, refusals: 7 }
+  const full = { connections: { ...connections, controls: { ...pool, in_use: pool.limit } } }
+  const lifetime = { admission_refusals: 10_000, connections }
+  const summary = summarizeNodes([
+    node({ ...refused, load: lifetime }),
+    node({ ...refused, state: 'draining', load: full }),
+    node({ bps: 0, load: lifetime }),
+    node({ load: lifetime }),
+    node({ ...refused, stale: true }),
+    node({ ...refused, state: 'disabled' }),
+    node({ ...refused, roles: ['stun'] }),
+  ], [])
+  assert.equal(summary.counts.recentRefusals, 2)
+  assert.equal(summary.counts.connectionPressure, 1)
+  assert.deepEqual(summary.rows[0].issues, ['recentRefusals'])
+  assert.deepEqual(summary.rows[1].issues, ['connectionPressure', 'recentRefusals'])
+  assert.deepEqual(summary.rows.map(row => row.interval?.admission_refusals ?? null), [7, 7, 0, null, null, null, null])
 })
 
 test('pool pressure follows applicable admission thresholds, independent of past refusals', () => {

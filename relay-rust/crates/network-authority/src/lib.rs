@@ -30,7 +30,9 @@ pub use challenges::EmailDelivery;
 pub use device_login::DeviceApproval;
 pub use governance::{Block, MilestoneReview};
 pub use model::*;
-pub use nodes::{Node, NodeDetails, NodeLoadReport, NodePage, NodePolicyChange, Zone};
+pub use nodes::{
+    LoadInterval, Node, NodeDetails, NodeLoadReport, NodePage, NodePolicyChange, Zone,
+};
 pub use password::{PASSWORD_SALT_BYTES, PasswordVerifier, PepperRing, StoredPassword};
 pub use profile::{EmailVerification, Mailbox};
 pub use signing::Signing;

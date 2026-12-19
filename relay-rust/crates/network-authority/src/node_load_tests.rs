@@ -195,7 +195,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
         &mut authority.store,
         &key("node-load", &disabled_key),
         &NodeLoadReport {
-            average_egress_bps: None,
+            interval: None,
             created_at: slow_created,
             reported_at: slow_receipt,
             build: None,
@@ -381,8 +381,12 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
         let detail = authority.node_by_key(&admin, &node_key).unwrap();
         assert_eq!(detail.report.as_ref().unwrap().reported_at, now);
         assert_eq!(
-            detail.report.as_ref().unwrap().average_egress_bps,
-            (step > 1).then_some(0)
+            detail.report.as_ref().unwrap().interval,
+            (step > 1).then_some(LoadInterval {
+                seconds: REPORT_INTERVAL_SECONDS,
+                average_egress_bps: 0,
+                admission_refusals: 0,
+            })
         );
         assert_eq!(
             detail.report.as_ref().unwrap().load.connections.as_deref(),
@@ -403,7 +407,7 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
 }
 
 #[test]
-fn status_egress_uses_adjacent_wire_counters_and_node_sample_times() {
+fn status_interval_uses_adjacent_counters_and_node_sample_times() {
     let mut authority = fixture();
     let admin = authority
         .initialize("once", "once", "admin", "correct horse battery")
@@ -433,6 +437,7 @@ fn status_egress_uses_adjacent_wire_counters_and_node_sample_times() {
     ] {
         authority.environment.now = start + received;
         let load = Load {
+            admission_refusals: 10_000 + u64::from(id) * 7,
             wire_bytes,
             ..status_load(2, 0)
         };
@@ -442,18 +447,26 @@ fn status_egress_uses_adjacent_wire_counters_and_node_sample_times() {
         let row = &page.entries[0];
         assert!(row.cutoff_ready);
         let report = row.report.as_ref().unwrap();
-        assert_eq!(report.average_egress_bps, expected, "heartbeat {id}");
+        assert_eq!(
+            report.interval,
+            expected.map(|average_egress_bps| LoadInterval {
+                seconds: 60,
+                average_egress_bps,
+                admission_refusals: 7,
+            }),
+            "heartbeat {id}"
+        );
         assert_eq!(report.load.wire_bytes, wire_bytes);
     }
 }
 
 #[test]
-fn egress_handles_wide_deltas_and_restarts_that_already_recovered_wire_bytes() {
+fn interval_handles_wide_deltas_and_restarts_that_already_recovered_wire_bytes() {
     let previous = NodeLoadReport {
         created_at: 0,
         reported_at: 0,
         build: None,
-        average_egress_bps: None,
+        interval: None,
         load: Load {
             forwarded_bytes: 1,
             admission_refusals: 1,
@@ -462,8 +475,16 @@ fn egress_handles_wide_deltas_and_restarts_that_already_recovered_wire_bytes() {
     };
     let mut load = previous.load.clone();
     load.wire_bytes = u64::MAX;
-    let sample = |load: &Load| previous.egress_bps_until(64, 64, None, load);
-    assert_eq!(sample(&load), Some(1 << 61));
+    load.admission_refusals = u64::MAX;
+    let sample = |load: &Load| previous.interval_until(64, 64, None, load);
+    assert_eq!(
+        sample(&load),
+        Some(LoadInterval {
+            seconds: 64,
+            average_egress_bps: 1 << 61,
+            admission_refusals: u64::MAX - 1,
+        })
+    );
     load.forwarded_bytes = 0;
     assert_eq!(sample(&load), None);
     load.forwarded_bytes = 1;
@@ -588,7 +609,7 @@ fn status_heartbeats_persist_node_build_and_trace_transitions() {
         .unwrap()
         .report
         .unwrap();
-    assert_eq!(upgraded.average_egress_bps, None);
+    assert_eq!(upgraded.interval, None);
     let upgrade_changed = observability::events_named(&upgrade_events, "node_build_changed");
     assert_eq!(upgrade_changed.len(), 1);
     assert_eq!(

@@ -196,7 +196,7 @@ fn node_details_and_load_remain_reachable_beyond_the_console_page() {
         &mut authority.store,
         &key("node-load", &last),
         &NodeLoadReport {
-            average_egress_bps: None,
+            interval: None,
             created_at: now - 1,
             reported_at: now,
             build: None,

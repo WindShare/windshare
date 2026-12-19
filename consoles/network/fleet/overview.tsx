@@ -3,22 +3,24 @@ import { Icon, type IconName } from '../../ui/Icon'
 import { Badge, DateStamp } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import type { ReceivedSnapshot } from '../model'
+import type { LoadInterval, ReceivedSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric } from './metrics'
 
 const issueTones = {
   heartbeatOverdue: 'danger',
   connectionPressure: 'warning',
+  recentRefusals: 'warning',
   awaitingReport: 'neutral',
   policySyncPending: 'info',
 } as const satisfies Record<NodeIssue, string>
 
-export function NodeIssues({ issues }: { issues: NodeIssue[] }) {
+export function NodeIssues({ issues, interval }: { issues: NodeIssue[]; interval?: LoadInterval }) {
   const t = useCopy(networkCopy)
   if (!issues.length) return null
   return <span className="node-issues">{issues.map(issue =>
-    <Badge key={issue} tone={issueTones[issue]}>{t[issue]}</Badge>)}</span>
+    <Badge key={issue} tone={issueTones[issue]}>{issue === 'recentRefusals' && interval
+      ? t.intervalRefusals(interval.admission_refusals, interval.seconds) : t[issue]}</Badge>)}</span>
 }
 
 export function NodeFilters({ summary, selected, select }: {
@@ -26,7 +28,7 @@ export function NodeFilters({ summary, selected, select }: {
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const issues = (Object.keys(issueTones) as NodeIssue[]).filter(issue => summary.counts[issue] > 0)
+  const issues = (Object.keys(issueTones) as NodeIssue[]).filter(issue => issue === selected || summary.counts[issue] > 0)
   if (!issues.length) return null
   return <div className="node-filters" role="group" aria-label={t.filterNodes}>
     <button type="button" aria-pressed={selected === null} onClick={() => select(null)}>

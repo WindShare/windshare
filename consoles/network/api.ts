@@ -50,7 +50,7 @@ export class AuthorityClient {
         this.csrf = snapshot.csrf
         this.username = snapshot.username
       }
-      return { ...snapshot, receivedAt: Date.now() }
+      return { ...snapshot, receivedAt: Date.now(), nodePages: 1 }
     } catch (error) {
       if (error instanceof RequestError && error.code === 'administrator_session') return null
       throw error
@@ -78,6 +78,8 @@ export class AuthorityClient {
       throw error
     }
   }
+  fleet = (signal: AbortSignal) =>
+    this.read<NodePage & Pick<Snapshot, 'directory' | 'account_count'>>('nodes', signal)
   nodes = (after: string, signal: AbortSignal) =>
     this.read<NodePage>('nodes?after=' + encodeURIComponent(after), signal)
   community = (signal: AbortSignal) =>
