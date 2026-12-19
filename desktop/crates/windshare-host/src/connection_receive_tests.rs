@@ -754,6 +754,59 @@ fn receive_open_replayed_after_reconnecting_still_settles_reply_and_error() {
         ReceiveOpenRequest::Idle
     );
 }
+
+#[test]
+fn late_download_rejection_keeps_its_origin_once_after_reopen_and_replay() {
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+    seed_receive_session(&controller, &mut pending, &serde_json::json!([]));
+    let operation = controller
+        .receive_download(single_path_download("a.bin"))
+        .unwrap();
+    assert!(controller.receive_close_session());
+    assert!(controller.receive_open(receive_open_input("https://example.test/s/a")));
+    for id in 1..=3 {
+        pending.insert(
+            id,
+            Request {
+                id: id.to_string(),
+                command: receiver.try_recv().unwrap(),
+            },
+        );
+    }
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"2","snapshot":{"session_id":"session-1","revision":2,"shares":[]}}"#,
+    )
+    .unwrap();
+    let reopened = serde_json::json!({
+        "version": 1, "id": "3",
+        "snapshot": {
+            "session_id": "session-1", "revision": 3, "shares": [],
+            "receive_session": {"session_id": "rs:2", "state": "connected", "share_instance": "inst-a"}
+        }
+    });
+    receive(&controller.shared, &mut pending, &reopened.to_string()).unwrap();
+    let before = controller.model();
+    let rejected =
+        r#"{"version":1,"id":"1","error":{"code":"invalid_selection","message":"rejected"}}"#;
+    for _ in 0..2 {
+        receive(&controller.shared, &mut pending, rejected).unwrap();
+    }
+    let after = controller.model();
+    assert_eq!(after.receive_session.as_ref().unwrap().session_id, "rs:2");
+    assert!(after.pending_receive_starts.is_empty());
+    let mut events = after.action_events.since(&before.action_events);
+    let event = events.next().unwrap();
+    assert!(event.result.is_err());
+    assert!(matches!(&event.action,
+        crate::HostAction::Download { session_id, operation_id, .. }
+            if session_id == "rs:1" && operation_id == &operation
+    ));
+    assert!(events.next().is_none());
+}
+
 #[test]
 fn download_retries_match_the_selection_and_session_across_new_operation_ids() {
     let (controller, receiver) = test_controller();

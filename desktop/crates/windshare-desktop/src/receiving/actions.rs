@@ -91,19 +91,20 @@ impl Desktop {
             operation_id = %target.operation_id,
         );
         self.navigate(Page::Receive, window, cx);
-        if !self.runtime.is_preview() {
-            self.reset_native_receive(window, cx);
+        if !self.runtime.is_preview() && self.reset_native_receive(window, cx) {
             self.receive_ui.set_pending_resume(target);
         }
         cx.notify();
     }
 
-    pub fn reset_native_receive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &self.runtime {
-            let host = session.host.clone();
-            host.update(cx, |store, cx| {
-                store.receive_close_session(cx);
-            });
+    pub fn reset_native_receive(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Runtime::Native(session) = &self.runtime
+            && !session
+                .host
+                .clone()
+                .update(cx, crate::live::HostStore::receive_close_session)
+        {
+            return false;
         }
         self.clear_receive_preview(window, cx);
         let _ = self.receive_ui.sync_session(None);
@@ -116,6 +117,7 @@ impl Desktop {
             .update(cx, |input, cx| input.set_value("", cx));
         let focus = self.link_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        true
     }
 
     pub fn clear_native_receive_open_error(&self, cx: &mut Context<Self>) {

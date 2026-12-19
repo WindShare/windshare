@@ -1,5 +1,6 @@
 use super::{ErrorAlert, ShellFeedback};
 use crate::{localization::Language, model::Page};
+use std::cell::Cell;
 use windshare_host::{
     ActionEvent, ActionEvents, Failure, HostAction, Model, RefreshSource, ShareState,
 };
@@ -14,35 +15,73 @@ pub(super) struct HostFailure {
     id: usize,
     action: HostAction,
     error: Box<Failure>,
+    presented: Cell<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandNotice {
+    Operation,
+    Download,
+    PreviousDownload,
+}
+
+#[derive(Default)]
+pub(super) enum ReceiveFocus {
+    #[default]
+    Idle,
+    Browsing(String),
+    Closing(String),
+}
+
+impl ReceiveFocus {
+    fn session(&self) -> Option<&str> {
+        match self {
+            Self::Browsing(id) => Some(id),
+            Self::Idle | Self::Closing(_) => None,
+        }
+    }
 }
 
 impl HostFailure {
+    fn download_session(&self) -> Option<&str> {
+        match &self.action {
+            HostAction::Download { session_id, .. } => Some(session_id),
+            _ => None,
+        }
+    }
+
+    fn notice(&self, session: Option<&str>) -> CommandNotice {
+        match self.download_session() {
+            None => CommandNotice::Operation,
+            Some(id) if Some(id) == session => CommandNotice::Download,
+            Some(_) => CommandNotice::PreviousDownload,
+        }
+    }
+
     fn same_notice(&self, other: &Self) -> bool {
-        self.error == other.error
-            && matches!(self.action, HostAction::Download { .. })
-                == matches!(other.action, HostAction::Download { .. })
+        self.error == other.error && self.download_session() == other.download_session()
     }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum VisibleAlert<'a> {
     Local(&'a ErrorAlert),
-    Command(&'a HostFailure, usize),
+    Command(&'a HostFailure, CommandNotice, usize),
 }
 
 impl VisibleAlert<'_> {
     pub(super) const fn id(self) -> usize {
         match self {
             Self::Local(alert) => alert.id,
-            Self::Command(entry, _) => entry.id,
+            Self::Command(entry, ..) => entry.id,
         }
     }
 
     pub(super) fn message(self, locale: Language) -> String {
         match self {
             Self::Local(alert) => locale.error_message(&alert.message),
-            Self::Command(entry, count) => {
-                locale.command_failure(&entry.action, &entry.error, count)
+            Self::Command(entry, notice, count) => {
+                locale.command_failure(notice, &entry.error, count)
             }
         }
     }
@@ -94,9 +133,6 @@ fn resolves(success: &HostAction, previous: &HostAction, error: &Failure) -> boo
         return true;
     }
     match success {
-        // Closing a browser leaves its requested downloads running. A rejected
-        // launch has no transfer row that could explain the missing download.
-        HostAction::CloseSession => browsing_session(previous).is_some(),
         HostAction::Download { session_id, .. } => {
             invalid_selection_session(previous, error) == Some(session_id)
         }
@@ -122,14 +158,38 @@ impl ShellFeedback {
                 .iter()
                 .filter(|e| e.same_notice(latest))
                 .count();
-            return Some(VisibleAlert::Command(latest, count));
+            let notice = latest.notice(self.receive_focus.session());
+            return Some(VisibleAlert::Command(latest, notice, count));
         }
         local.map(VisibleAlert::Local)
     }
 
+    // Only the banner delivers an alert. Deduplication, keyboard handling and a
+    // newer error covering this one must not consume an unseen rejection.
+    pub(super) fn present_error(&self) -> Option<VisibleAlert<'_>> {
+        let alert = self.visible_error()?;
+        if let VisibleAlert::Command(latest, notice, count) = alert
+            && !latest.presented.get()
+        {
+            for entry in &self.host_failures {
+                if entry.same_notice(latest) {
+                    entry.presented.set(true);
+                }
+            }
+            tracing::debug!(
+                event = "desktop.command_failure_presented",
+                alert_id = latest.id,
+                session_id = latest.download_session(),
+                ?notice,
+                count,
+            );
+        }
+        Some(alert)
+    }
+
     pub fn visible_host_failure(&self) -> Option<&Failure> {
         match self.visible_error()? {
-            VisibleAlert::Command(entry, _) => Some(&entry.error),
+            VisibleAlert::Command(entry, ..) => Some(&entry.error),
             VisibleAlert::Local(_) => None,
         }
     }
@@ -139,7 +199,7 @@ impl ShellFeedback {
         let id = active.id();
         match active {
             VisibleAlert::Local(_) => self.local_error = None,
-            VisibleAlert::Command(_, _) => {
+            VisibleAlert::Command(..) => {
                 let latest = self.host_failures.pop()?;
                 self.host_failures
                     .retain(|entry| !entry.same_notice(&latest));
@@ -160,15 +220,66 @@ impl ShellFeedback {
     }
 
     pub(super) fn leave_page(&mut self, to: Page) {
+        let session = self.receive_focus.session();
+        self.host_failures
+            .retain(|entry| match entry.notice(session) {
+                CommandNotice::Operation => false,
+                CommandNotice::PreviousDownload => !entry.presented.get(),
+                CommandNotice::Download => {
+                    !entry.presented.get()
+                        || matches!(to, Page::Receive | Page::Transfers)
+                        || (to == Page::Settings && entry.error.code == "invalid_destination")
+                }
+            });
+    }
+
+    // A rejected launch may have no transfer row. Keep it until delivered,
+    // but never resurrect a previous share's banner after it is superseded.
+    fn retire_presented_previous_downloads(&mut self) {
+        let session = self.receive_focus.session();
         self.host_failures.retain(|entry| {
-            matches!(entry.action, HostAction::Download { .. })
-                && (matches!(to, Page::Receive | Page::Transfers)
-                    || (to == Page::Settings && entry.error.code == "invalid_destination"))
+            !entry.presented.get() || entry.notice(session) != CommandNotice::PreviousDownload
         });
     }
 
+    pub(super) fn begin_alert(&mut self) -> usize {
+        self.retire_presented_previous_downloads();
+        self.next_sequence += 1;
+        self.next_sequence
+    }
+
+    fn receive_focus_changed(&mut self) {
+        self.retire_presented_previous_downloads();
+        let session = self.receive_focus.session();
+        self.host_failures
+            .retain(|entry| browsing_session(&entry.action).is_none_or(|id| Some(id) == session));
+    }
+
+    fn observe_receive_session(&mut self, current: &Model) {
+        // Progress snapshots can still refer to the session the user just closed.
+        // Its close acknowledgement must not count as another departure.
+        let next = match (&self.receive_focus, &current.receive_session) {
+            (ReceiveFocus::Idle, None) => return,
+            (ReceiveFocus::Browsing(id) | ReceiveFocus::Closing(id), Some(s))
+                if *id == s.session_id =>
+            {
+                return;
+            }
+            (_, Some(s)) => ReceiveFocus::Browsing(s.session_id.clone()),
+            (_, None) => ReceiveFocus::Idle,
+        };
+        let changed = self.receive_focus.session() != next.session();
+        self.receive_focus = next;
+        if changed {
+            self.receive_focus_changed();
+        }
+    }
+
     pub fn reset_receive_session(&mut self) {
-        self.retire_host_failures(|action, _| browsing_session(action).is_some());
+        if let ReceiveFocus::Browsing(id) = &mut self.receive_focus {
+            self.receive_focus = ReceiveFocus::Closing(std::mem::take(id));
+            self.receive_focus_changed();
+        }
     }
 
     pub fn focus_share(&mut self, operation: Option<&str>) {
@@ -179,8 +290,15 @@ impl ShellFeedback {
 
     pub fn download_directory_changed(&mut self) {
         self.muted_refreshes.clear();
-        self.retire_host_failures(|action, error| {
-            matches!(action, HostAction::Download { .. }) && error.code == "invalid_destination"
+        let session = self.receive_focus.session();
+        self.host_failures.retain(|entry| {
+            entry.error.code != "invalid_destination"
+                || match entry.notice(session) {
+                    CommandNotice::Operation => true,
+                    CommandNotice::Download => false,
+                    // Repairing the directory cannot restart an unreported, rejected request.
+                    CommandNotice::PreviousDownload => !entry.presented.get(),
+                }
         });
     }
 
@@ -197,11 +315,8 @@ impl ShellFeedback {
             current.refresh_failures.contains_key(source)
                 && previous.refresh_failures.get(source) == current.refresh_failures.get(source)
         });
+        self.observe_receive_session(current);
         self.apply_host_events(current.action_events.since(&previous.action_events));
-        let session = current
-            .receive_session
-            .as_ref()
-            .map(|s| s.session_id.as_str());
         self.retire_host_failures(|action, _| {
             if let Some(id) = share_recovery(action) {
                 // Account authorization or an external configuration change can
@@ -217,11 +332,10 @@ impl ShellFeedback {
                             })
                     });
             }
-            browsing_session(action).is_some_and(|id| Some(id) != session)
-                || transfer_id(action).is_some_and(|id| {
-                    !current.receives.iter().any(|tr| tr.operation_id == id)
-                        && previous.receives.iter().any(|tr| tr.operation_id == id)
-                })
+            transfer_id(action).is_some_and(|id| {
+                !current.receives.iter().any(|tr| tr.operation_id == id)
+                    && previous.receives.iter().any(|tr| tr.operation_id == id)
+            })
         });
     }
 
@@ -229,25 +343,34 @@ impl ShellFeedback {
         for event in events {
             let action = &event.action;
             let Err(error) = &event.result else {
+                if let HostAction::Download { session_id, .. } = action
+                    && Some(session_id.as_str()) == self.receive_focus.session()
+                {
+                    self.retire_presented_previous_downloads();
+                }
                 self.retire_host_failures(|old, failure| resolves(action, old, failure));
                 continue;
             };
+            if browsing_session(action).is_some_and(|id| Some(id) != self.receive_focus.session()) {
+                continue;
+            }
             if let Some(session_id) = invalid_selection_session(action, error) {
                 self.selection_edited(session_id);
             }
             self.retire_host_failures(|old, _| action.same_workflow(old));
+            let id = self.begin_alert();
             if self.host_failures.len() == ActionEvents::CAPACITY {
                 self.host_failures.remove(0);
             }
-            self.next_sequence += 1;
             self.host_failures.push(HostFailure {
-                id: self.next_sequence,
+                id,
                 action: action.clone(),
                 error: error.clone(),
+                presented: Cell::new(false),
             });
             tracing::debug!(
                 event = "desktop.command_failure_recorded",
-                alert_id = self.next_sequence,
+                alert_id = id,
                 sequence = event.sequence,
                 code = %error.code,
             );

@@ -1,4 +1,4 @@
-use super::{ShellFeedback, VisibleAlert};
+use super::{CommandNotice, ShellFeedback, VisibleAlert};
 use crate::{feedback::ErrorScope, model::Page};
 use windshare_host::{
     ActionAck, ActionEvent, Failure, HostAction, Model, Operation, OperationState, RefreshSource,
@@ -25,12 +25,12 @@ fn retries_keep_their_own_lifetime_within_a_group() {
     assert!(!shell.dismiss_error(id));
     assert!(matches!(
         shell.visible_error(),
-        Some(VisibleAlert::Command(_, 2))
+        Some(VisibleAlert::Command(_, CommandNotice::Operation, 2))
     ));
     shell.apply_host_events(std::iter::once(&accepted(5, pause)));
     assert!(matches!(
         shell.visible_error(),
-        Some(VisibleAlert::Command(_, 1))
+        Some(VisibleAlert::Command(_, CommandNotice::Operation, 1))
     ));
     shell.clear_error_on_navigate(Page::Receive, Page::Share);
     assert!(shell.is_empty());
@@ -47,16 +47,33 @@ fn rejection(sequence: u64, action: HostAction, code: &str) -> ActionEvent {
 fn accepted(sequence: u64, action: HostAction) -> ActionEvent {
     ActionEvent {
         sequence,
+        result: Ok(match &action {
+            HostAction::Download { operation_id, .. } => ActionAck::Download {
+                transfer_id: operation_id.clone(),
+            },
+            _ => ActionAck::Accepted,
+        }),
         action,
-        result: Ok(ActionAck::Accepted),
     }
 }
 
 fn download(session: &str, selection: u64) -> HostAction {
     HostAction::Download {
-        operation_id: format!("request-{selection}"),
+        operation_id: format!("request-{session}-{selection}"),
         session_id: session.into(),
         selection,
+    }
+}
+
+fn browsing(session: &str, share: &str) -> Model {
+    Model {
+        receive_session: Some(
+            serde_json::from_value(serde_json::json!({
+                "session_id": session, "state": "connected", "share_instance": share,
+            }))
+            .unwrap(),
+        ),
+        ..Model::default()
     }
 }
 
@@ -88,6 +105,7 @@ fn outstanding_commands_do_not_depend_on_observer_batch_boundaries() {
 #[test]
 fn corrected_selection_and_closed_session_retire_only_their_own_errors() {
     let mut shell = ShellFeedback::default();
+    shell.reconcile_host(&Model::default(), &browsing("a", "share"));
     let item = rejection(1, download("a", 1), "share_stopped");
     let oversize = rejection(
         2,
@@ -109,17 +127,21 @@ fn corrected_selection_and_closed_session_retire_only_their_own_errors() {
     );
     shell.selection_edited("a");
     assert_eq!(shell.visible_host_failure().unwrap().code, "share_stopped");
+    assert!(matches!(
+        shell.present_error(),
+        Some(VisibleAlert::Command(_, CommandNotice::Download, 1))
+    ));
     let pause = rejection(5, HostAction::Pause("transfer".into()), "busy");
     let browse = rejection(6, HostAction::Browse("a".into()), "browse");
     let close = accepted(7, HostAction::CloseSession);
-    shell.apply_host_events([&pause, &browse, &close].into_iter());
+    shell.apply_host_events([&pause, &browse].into_iter());
+    shell.reset_receive_session();
+    shell.apply_host_events(std::iter::once(&close));
     assert_eq!(shell.visible_host_failure().unwrap().code, "busy");
     shell.apply_host_events(std::iter::once(&accepted(
         8,
         HostAction::Discard("transfer".into()),
     )));
-    assert_eq!(shell.visible_host_failure().unwrap().code, "share_stopped");
-    shell.dismiss_active_error();
     assert!(shell.is_empty());
 }
 
@@ -165,7 +187,7 @@ fn dismissing_a_reason_keeps_other_reasons_and_local_errors() {
     assert!(!shell.dismiss_error(local));
     assert!(matches!(
         shell.visible_error(),
-        Some(VisibleAlert::Command(_, 2))
+        Some(VisibleAlert::Command(_, CommandNotice::Operation, 2))
     ));
     shell.dismiss_active_error();
     assert_eq!(shell.visible_host_failure().unwrap().code, "unavailable");
@@ -181,26 +203,132 @@ fn dismissing_a_reason_keeps_other_reasons_and_local_errors() {
 }
 
 #[test]
-fn launch_rejection_survives_a_coalesced_close_until_retry() {
+fn delivered_rejections_retire_on_close_or_replacement_even_when_reopening_the_same_link() {
+    let first = browsing("rs:1", "a");
+    for next in [browsing("rs:2", "a"), browsing("rs:2", "b")] {
+        for explicit_close in [false, true] {
+            let mut shell = ShellFeedback::default();
+            shell.reconcile_host(&Model::default(), &first);
+            shell.apply_host_events(
+                [
+                    rejection(1, download("rs:1", 1), "busy"),
+                    rejection(2, download("rs:1", 2), "busy"),
+                ]
+                .iter(),
+            );
+            assert!(matches!(
+                shell.present_error(),
+                Some(VisibleAlert::Command(_, CommandNotice::Download, 2))
+            ));
+            shell.clear_error_on_navigate(Page::Receive, Page::Transfers);
+            shell.reconcile_host(&first, &first);
+            assert!(shell.visible_host_failure().is_some());
+            if explicit_close {
+                shell.reset_receive_session();
+                assert!(shell.is_empty());
+                shell.reconcile_host(&first, &Model::default());
+                shell.reconcile_host(&Model::default(), &next);
+            } else {
+                shell.reconcile_host(&first, &next);
+            }
+            assert!(shell.is_empty());
+            shell.apply_host_events(std::iter::once(&accepted(3, download("rs:2", 1))));
+            assert!(shell.is_empty());
+        }
+    }
+}
+
+#[test]
+fn undelivered_launch_failure_survives_every_close_batch_boundary_once() {
+    let first = browsing("rs:1", "a");
+    let next = browsing("rs:2", "a");
     let events = [
-        rejection(1, download("old", 1), "invalid_selection"),
+        rejection(1, download("rs:1", 1), "invalid_selection"),
         accepted(2, HostAction::CloseSession),
     ];
     for boundary in 0..=events.len() {
         let mut shell = ShellFeedback::default();
+        shell.reconcile_host(&Model::default(), &first);
         shell.apply_host_events(events[..boundary].iter());
+        let _ = shell.visible_host_failure();
         shell.reset_receive_session();
+        shell.reconcile_host(&first, &next);
         shell.apply_host_events(events[boundary..].iter());
-        shell.reconcile_host(&Model::default(), &Model::default());
-        shell.selection_edited("next");
+        shell.selection_edited("rs:2");
         shell.clear_error_on_navigate(Page::Receive, Page::Transfers);
-        assert_eq!(
-            shell.visible_host_failure().unwrap().code,
-            "invalid_selection"
-        );
-        shell.apply_host_events(std::iter::once(&accepted(3, download("old", 1))));
+        shell.apply_host_events(std::iter::once(&accepted(3, download("rs:2", 1))));
+        assert!(matches!(
+            shell.present_error(),
+            Some(VisibleAlert::Command(_, CommandNotice::PreviousDownload, 1))
+        ));
+        let id = shell.visible_error().unwrap().id();
+        shell.reconcile_host(&next, &next);
+        assert!(shell.dismiss_error(id));
+        shell.reconcile_host(&next, &next);
         assert!(shell.is_empty());
     }
+}
+
+#[test]
+fn late_failure_before_close_ack_is_not_reattached_by_progress_updates() {
+    let first = browsing("rs:1", "a");
+    let mut shell = ShellFeedback::default();
+    shell.reconcile_host(&Model::default(), &first);
+    shell.reset_receive_session();
+    shell.apply_host_events(std::iter::once(&rejection(1, download("rs:1", 1), "busy")));
+    shell.reconcile_host(&first, &first);
+    assert!(matches!(
+        shell.present_error(),
+        Some(VisibleAlert::Command(_, CommandNotice::PreviousDownload, 1))
+    ));
+    shell.reconcile_host(&first, &Model::default());
+    assert!(shell.visible_host_failure().is_some());
+    shell.reconcile_host(&Model::default(), &browsing("rs:2", "b"));
+    assert!(shell.is_empty());
+}
+
+#[test]
+fn repairing_the_directory_cannot_silently_drop_a_late_rejection() {
+    let mut shell = ShellFeedback::default();
+    let next = browsing("rs:2", "b");
+    shell.reconcile_host(&browsing("rs:1", "a"), &next);
+    shell.apply_host_events(std::iter::once(&rejection(
+        1,
+        download("rs:1", 1),
+        "invalid_destination",
+    )));
+    shell.clear_error_on_navigate(Page::Receive, Page::Settings);
+    shell.download_directory_changed();
+    shell.clear_error_on_navigate(Page::Settings, Page::Receive);
+    assert!(matches!(
+        shell.present_error(),
+        Some(VisibleAlert::Command(_, CommandNotice::PreviousDownload, 1))
+    ));
+    shell.apply_host_events(std::iter::once(&accepted(2, download("rs:2", 1))));
+    assert!(shell.is_empty());
+}
+
+#[test]
+fn same_reason_from_another_session_cannot_group_or_dismiss_an_unseen_failure() {
+    let first = browsing("rs:1", "a");
+    let next = browsing("rs:2", "b");
+    let mut shell = ShellFeedback::default();
+    shell.reconcile_host(&Model::default(), &first);
+    shell.apply_host_events(std::iter::once(&rejection(1, download("rs:1", 1), "busy")));
+    shell.reconcile_host(&first, &next);
+    shell.apply_host_events(std::iter::once(&rejection(2, download("rs:2", 1), "busy")));
+    assert!(matches!(
+        shell.present_error(),
+        Some(VisibleAlert::Command(_, CommandNotice::Download, 1))
+    ));
+    shell.dismiss_active_error();
+    assert!(matches!(
+        shell.present_error(),
+        Some(VisibleAlert::Command(_, CommandNotice::PreviousDownload, 1))
+    ));
+    shell.show_error(ErrorScope::Share, "new error");
+    shell.dismiss_active_error();
+    assert!(shell.is_empty());
 }
 
 #[test]

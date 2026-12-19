@@ -1,5 +1,8 @@
 use super::{Language, startup};
-use crate::{feedback::ErrorMessage, live::SubmissionError};
+use crate::{
+    feedback::{CommandNotice, ErrorMessage},
+    live::SubmissionError,
+};
 use windshare_activation::macos::SelectionUrlError;
 use windshare_host::{AdmissionError, RepeatError, SelectionError};
 
@@ -108,23 +111,43 @@ impl Language {
 
     pub fn command_failure(
         self,
-        action: &windshare_host::HostAction,
+        notice: CommandNotice,
         failure: &windshare_host::Failure,
         count: usize,
     ) -> String {
         let detail = self.failure_message(failure);
-        if matches!(action, windshare_host::HostAction::Download { .. }) {
-            return match (self, count) {
-                (Self::English, 1) => format!("Download didn’t start. {detail}"),
-                (Self::SimplifiedChinese, 1) => format!("下载未启动。{detail}"),
-                (Self::English, _) => format!("{count} downloads didn’t start. {detail}"),
-                (Self::SimplifiedChinese, _) => format!("{count} 项下载未启动。{detail}"),
-            };
-        }
-        match (self, count) {
-            (_, 1) => detail,
-            (Self::English, _) => format!("{count} operations failed. {detail}"),
-            (Self::SimplifiedChinese, _) => format!("{count} 项操作失败。{detail}"),
+        match (notice, self, count) {
+            (CommandNotice::PreviousDownload, Self::English, 1) => {
+                format!("A download from a previous share didn’t start. {detail}")
+            }
+            (CommandNotice::PreviousDownload, Self::SimplifiedChinese, 1) => {
+                format!("上一个分享的下载未启动。{detail}")
+            }
+            (CommandNotice::PreviousDownload, Self::English, _) => {
+                format!("{count} downloads from a previous share didn’t start. {detail}")
+            }
+            (CommandNotice::PreviousDownload, Self::SimplifiedChinese, _) => {
+                format!("上一个分享的 {count} 项下载未启动。{detail}")
+            }
+            (CommandNotice::Download, Self::English, 1) => {
+                format!("Download didn’t start. {detail}")
+            }
+            (CommandNotice::Download, Self::SimplifiedChinese, 1) => {
+                format!("下载未启动。{detail}")
+            }
+            (CommandNotice::Download, Self::English, _) => {
+                format!("{count} downloads didn’t start. {detail}")
+            }
+            (CommandNotice::Download, Self::SimplifiedChinese, _) => {
+                format!("{count} 项下载未启动。{detail}")
+            }
+            (CommandNotice::Operation, _, 1) => detail,
+            (CommandNotice::Operation, Self::English, _) => {
+                format!("{count} operations failed. {detail}")
+            }
+            (CommandNotice::Operation, Self::SimplifiedChinese, _) => {
+                format!("{count} 项操作失败。{detail}")
+            }
         }
     }
 

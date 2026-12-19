@@ -16,6 +16,8 @@ use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
 mod host;
 
+pub use host::CommandNotice;
+
 #[cfg(test)]
 #[path = "feedback_tests.rs"]
 mod tests;
@@ -172,6 +174,7 @@ pub struct ShellFeedback {
     toast: Option<Toast>,
     local_error: Option<ErrorAlert>,
     host_failures: Vec<host::HostFailure>,
+    receive_focus: host::ReceiveFocus,
     muted_refreshes: BTreeSet<RefreshSource>,
 }
 
@@ -237,8 +240,7 @@ impl ShellFeedback {
         if message.is_empty() {
             return None;
         }
-        self.next_sequence += 1;
-        let id = self.next_sequence;
+        let id = self.begin_alert();
         self.local_error = Some(ErrorAlert { id, scope, message });
         Some(id)
     }
@@ -598,7 +600,7 @@ impl Desktop {
         theme: Theme,
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let alert = self.feedback.visible_error()?;
+        let alert = self.feedback.present_error()?;
         let locale = language(cx);
         let id = alert.id();
         let reveal_ms = if cx.reduce_motion() {
