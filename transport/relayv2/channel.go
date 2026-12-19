@@ -2,7 +2,6 @@
 package relayv2
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -307,7 +306,7 @@ func (c *Channel) prepareSend(
 	if err := ctx.Err(); err != nil {
 		return reject(err)
 	}
-	route, err := (v2.OpaqueRoute{RelaySessionID: c.id, Ciphertext: bytes.Clone(frame)}).MarshalBinary()
+	route, err := (v2.OpaqueRoute{RelaySessionID: c.id, Ciphertext: frame}).MarshalBinary()
 	if err != nil {
 		return reject(err)
 	}

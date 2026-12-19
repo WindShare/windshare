@@ -1,6 +1,9 @@
 package v2
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"slices"
+)
 
 type DescriptorUpload struct{ Object []byte }
 
@@ -56,32 +59,49 @@ func (f OpaqueRoute) MarshalBinary() ([]byte, error) {
 	if !nonzero(f.RelaySessionID[:]) || len(f.Ciphertext) == 0 || len(f.Ciphertext) > MaxOpaqueCiphertextBytes {
 		return nil, ErrMalformed
 	}
-	result := appendReservedPrefix(nil, "WS2O")
+	result := appendReservedPrefix(make([]byte, 0, OpaqueRouteHeaderBytes+len(f.Ciphertext)), "WS2O")
 	result = append(result, f.RelaySessionID[:]...)
 	result = binary.BigEndian.AppendUint32(result, uint32(len(f.Ciphertext)))
 	return append(result, f.Ciphertext...), nil
 }
 
-func ParseOpaqueRoute(encoded []byte) (OpaqueRoute, error) {
+// OpaqueRouteView borrows its ciphertext from the encoded frame. The view
+// remains valid only until the caller modifies or reuses that storage.
+type OpaqueRouteView OpaqueRoute
+
+// ParseOpaqueRouteView validates a complete frame without copying its ciphertext.
+func ParseOpaqueRouteView(encoded []byte) (OpaqueRouteView, error) {
 	if len(encoded) < OpaqueRouteHeaderBytes || !reservedPrefix(encoded, "WS2O") {
-		return OpaqueRoute{}, ErrMalformed
+		return OpaqueRouteView{}, ErrMalformed
 	}
-	var frame OpaqueRoute
-	copy(frame.RelaySessionID[:], encoded[8:8+RelaySessionIDBytes])
+	var view OpaqueRouteView
+	copy(view.RelaySessionID[:], encoded[8:8+RelaySessionIDBytes])
 	length := binary.BigEndian.Uint32(encoded[8+RelaySessionIDBytes : OpaqueRouteHeaderBytes])
-	if !nonzero(frame.RelaySessionID[:]) || length == 0 || length > MaxOpaqueCiphertextBytes ||
+	if !nonzero(view.RelaySessionID[:]) || length == 0 || length > MaxOpaqueCiphertextBytes ||
 		uint64(OpaqueRouteHeaderBytes)+uint64(length) != uint64(len(encoded)) {
-		return OpaqueRoute{}, ErrMalformed
+		return OpaqueRouteView{}, ErrMalformed
 	}
-	frame.Ciphertext = cloneBytes(encoded[OpaqueRouteHeaderBytes:])
-	return frame, nil
+	view.Ciphertext = slices.Clip(encoded[OpaqueRouteHeaderBytes:])
+	return view, nil
+}
+
+// ParseOpaqueRoute returns an owned frame that survives reuse of encoded.
+func ParseOpaqueRoute(encoded []byte) (OpaqueRoute, error) {
+	view, err := ParseOpaqueRouteView(encoded)
+	if err != nil {
+		return OpaqueRoute{}, err
+	}
+	return OpaqueRoute{
+		RelaySessionID: view.RelaySessionID,
+		Ciphertext:     cloneBytes(view.Ciphertext),
+	}, nil
 }
 
 func encodeVariable(magic string, identity, object []byte, headerBytes int) ([]byte, error) {
 	if len(object) == 0 || len(object) > MaxDescriptorBytes {
 		return nil, ErrMalformed
 	}
-	result := appendReservedPrefix(nil, magic)
+	result := appendReservedPrefix(make([]byte, 0, headerBytes+len(object)), magic)
 	result = append(result, identity...)
 	result = binary.BigEndian.AppendUint32(result, uint32(len(object)))
 	if len(result) != headerBytes {
