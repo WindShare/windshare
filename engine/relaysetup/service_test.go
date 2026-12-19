@@ -6,9 +6,7 @@ import (
 	"errors"
 	"io"
 	"maps"
-	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/netip"
 	"slices"
 	"strings"
@@ -69,16 +67,7 @@ func (store *memoryStore) Update(ctx context.Context, change func(*Snapshot) err
 
 type fakeHTTP func(*http.Request) (*http.Response, error)
 
-type testLocalConn struct{ net.Conn }
-
-func (testLocalConn) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
-
-func (client fakeHTTP) Do(request *http.Request) (*http.Response, error) {
-	if trace := httptrace.ContextClientTrace(request.Context()); request.Method == http.MethodGet && trace != nil && trace.GotConn != nil {
-		trace.GotConn(httptrace.GotConnInfo{Conn: testLocalConn{}})
-	}
-	return client(request)
-}
+func (client fakeHTTP) Do(request *http.Request) (*http.Response, error) { return client(request) }
 func response(status int, value any) (*http.Response, error) {
 	body, _ := json.Marshal(value)
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(body)))}, nil

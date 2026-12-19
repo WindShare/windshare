@@ -125,7 +125,7 @@ func TestInitialDialFailureReleasesSetupForManualImport(t *testing.T) {
 				return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: console})
 			})})
 			_, err := service.Run(t.Context(), Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop", TrustedConsoleOrigin: console}, nil)
-			if !errors.Is(err, tc.want) || errors.Is(err, ErrDirectConsole) || store.saved.Pending != nil || setupRecovery(t, err).Action != RecoveryRestart {
+			if !errors.Is(err, tc.want) || errors.Is(err, ErrConsoleProxy) || store.saved.Pending != nil || setupRecovery(t, err).Action != RecoveryRestart {
 				t.Fatal(err, store.saved.Pending)
 			}
 			_, err = service.Run(t.Context(), Request{URL: "https://another.example", Operation: AddProfile, AccessKey: "manual"}, nil)

@@ -185,7 +185,7 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 	}
 	pending := &PendingSetup{
 		SettingsRevision: saved.SettingsRevision(), OperationID: encode(operation), Node: discovery.Node, GuestAvailable: discovery.Access == "open" && request.Operation == AddProfile, PublicRelay: discovery.PublicRelay,
-		DiscoveryRoute: discovery.route, RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
+		RelayConstraint: discovery.relayConstraint, RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
 		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName, ClaimSecret: encode(secret), Operation: request.Operation, phase: requesting{}}
 
 	// Check capacity before asking the user to approve a new destination.

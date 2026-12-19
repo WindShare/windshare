@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
+	"net"
 	"net/url"
 	"strings"
 
@@ -25,8 +25,8 @@ type ConfirmConsole func(context.Context, ConsoleConfirmation) error
 var (
 	ErrConsoleConfirmation = errors.New("confirm the relay's separate console before pairing")
 	ErrInvalidDestination  = errors.New("use a public HTTPS console, a same-origin console, or matching schemes on loopback")
-	ErrPublicAddress       = errors.New("the console did not resolve to a public address. For a LAN console, use the same origin as the relay")
-	ErrDirectConsole       = errors.New("public console pairing needs a direct HTTPS connection without an environment proxy")
+	ErrPublicAddress       = errors.New("the console requires a public HTTPS address. Check your network or use an existing access key")
+	ErrConsoleProxy        = errors.New("the configured proxy prevents verifying the console's public address. Use a direct connection or add the relay with an existing access key")
 	errInvalidConsoleGrant = errors.New("an explicit console requires browser pairing and a public HTTPS or loopback origin")
 	ErrConsoleMismatch     = errors.New("relay console differs from the explicitly approved origin")
 )
@@ -42,6 +42,10 @@ func ParseConsoleOrigin(raw string) (string, error) {
 		return "", err
 	}
 	return origin.String(), nil
+}
+
+func loopbackHost(host string) bool {
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }
 
 type destination struct {
@@ -114,10 +118,20 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 	if err != nil {
 		return err
 	}
-	run.dependencies.Log.Info("relay_console_route", "operation_id", pending.OperationID, "discovery_route", pending.DiscoveryRoute,
-		"delegated", d.delegated(), "public_dial", d.requiresPublicDial(pending.DiscoveryRoute))
-	if err := request.checkConsole(d); err != nil || !d.delegated() {
+	if err := request.checkConsole(d); err != nil {
 		return err
+	}
+	public := d.requiresPublicDial(pending.RelayConstraint)
+	run.dependencies.Log.Info("relay_console_route", "operation_id", pending.OperationID,
+		"delegated", d.delegated(), "public_dial", public)
+	// Do not ask for consent or reserve a pairing slot for a blocked route.
+	if public {
+		if _, _, err := run.dependencies.consoleRequest(ctx, pending.claimAuthority, d, "", nil); err != nil {
+			return err
+		}
+	}
+	if !d.delegated() {
+		return nil
 	}
 	var source string
 	switch {
@@ -150,7 +164,7 @@ func (authority claimAuthority) consoleDestination() (destination, error) {
 	if err != nil {
 		return destination{}, err
 	}
-	if !authority.DiscoveryRoute.valid() {
+	if authority.RelayConstraint != userNetwork && authority.RelayConstraint != publicOnly {
 		return destination{}, ErrInvalidDestination
 	}
 	if authority.ApprovedConsoleOrigin != d.requiredGrant() {
@@ -159,22 +173,10 @@ func (authority claimAuthority) consoleDestination() (destination, error) {
 	return d, nil
 }
 
-// All device traffic, including a deferred cancellation, goes through the
-// same decision. An origin check alone cannot constrain a later DNS answer.
-func (run *workflow) post(ctx context.Context, authority claimAuthority, action string, body, out any) error {
-	d, err := authority.consoleDestination()
-	if err != nil {
-		return err
+// The local development exception requires both ends to be loopback.
+func (d destination) requiresPublicDial(relay addressConstraint) bool {
+	if d.delegated() {
+		return !d.loopback
 	}
-	client := run.dependencies.HTTP
-	public := d.requiresPublicDial(authority.DiscoveryRoute)
-	if public {
-		client = run.dependencies.PublicHTTP
-	}
-	address := strings.TrimRight(authority.ConsoleURL, "/") + "/api/enrollments" + action
-	err = call(ctx, client, http.MethodPost, address, body, out)
-	if public && authority.DiscoveryRoute == routeProxy && ConnectionProblemOf(err) == problemUnreachable {
-		return fmt.Errorf("%w (%w)", err, ErrDirectConsole)
-	}
-	return err
+	return relay == publicOnly
 }

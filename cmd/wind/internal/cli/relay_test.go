@@ -963,7 +963,7 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 			store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 			var setupOut, setupErr bytes.Buffer
 			setupApp := &App{Stdout: &setupOut, Stderr: &setupErr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-				Store: relaysetup.FileStore{Settings: store}, HTTP: setupServer.Client(), PublicHTTP: setupServer.Client(), Now: func() time.Time { return now },
+				Store: relaysetup.FileStore{Settings: store}, HTTP: setupServer.Client(), Now: func() time.Time { return now },
 			}}}
 			t.Cleanup(setupApp.closeTerminalOutput)
 			if code := setupApp.Run(ctx, []string{"relay", "add", relayURL, "--no-browser"}); code != ExitFailure {
@@ -972,7 +972,7 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 
 			var stdout, stderr bytes.Buffer
 			cancelApp := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
-				Store: relaysetup.FileStore{Settings: store}, PublicHTTP: test.cancelHTTP(), Now: func() time.Time { return now },
+				Store: relaysetup.FileStore{Settings: store}, HTTP: test.cancelHTTP(), Now: func() time.Time { return now },
 			}}}
 			t.Cleanup(cancelApp.closeTerminalOutput)
 			if code := cancelApp.Run(t.Context(), []string{"relay", "cancel", relayURL}); code != ExitFailure {

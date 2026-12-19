@@ -1,7 +1,6 @@
 package relaysetup
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -352,7 +351,7 @@ func sanitizeRemoteCode(raw string) string {
 }
 
 type discovery struct {
-	route            discoveryRoute
+	relayConstraint  addressConstraint
 	consoleErr       error
 	Platform         string                       `json:"platform"`
 	Node             relayprofile.NodeIdentity    `json:"-"`
@@ -366,22 +365,8 @@ type discovery struct {
 	AccountLoginPage string                       `json:"account_login_page"`
 }
 
-func call(ctx context.Context, client HTTPClient, method, address string, body, out any) error {
-	var reader io.Reader
-	if body != nil {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		reader = bytes.NewReader(encoded)
-	}
-	request, err := http.NewRequestWithContext(ctx, method, address, reader)
-	if err != nil {
-		return errors.New("invalid access endpoint")
-	}
-	if body != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
+func call(client HTTPClient, request *http.Request, out any) error {
+	ctx, method := request.Context(), request.Method
 	response, err := client.Do(request)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -436,8 +421,8 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	// RFC 8615: WindShare discovery lives at origin root even for subpath mounts.
 	parsed.Path = "/.well-known/windshare"
 	var raw json.RawMessage
-	var trace discoveryTrace
-	if err = call(trace.observe(ctx, parsed), run.dependencies.HTTP, http.MethodGet, parsed.String(), nil, &raw); err != nil {
+	constraint, err := run.dependencies.fetchDiscovery(ctx, parsed, &raw)
+	if err != nil {
 		return result, err
 	}
 	if err = json.Unmarshal(raw, &result); err != nil {
@@ -452,7 +437,7 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	} else if result.Version != 1 || (result.Access != "open" && result.Access != "restricted") {
 		return result, errors.New("relay discovery returned an unsupported version or access policy")
 	}
-	result.route = trace.route()
+	result.relayConstraint = constraint
 	if result.Version == 1 {
 		result.Node.Platform = result.Platform
 	}

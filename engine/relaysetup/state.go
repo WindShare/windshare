@@ -26,12 +26,12 @@ const (
 )
 
 type claimAuthority struct {
-	ApprovedConsoleOrigin string         `json:"approved_console_origin,omitempty"`
-	DiscoveryRoute        discoveryRoute `json:"discovery_route,omitempty"`
-	OperationID           string         `json:"operation_id"`
-	RelayURL              string         `json:"relay_url"`
-	ConsoleURL            string         `json:"console_url"`
-	ClaimSecret           string         `json:"claim_secret"`
+	ApprovedConsoleOrigin string            `json:"approved_console_origin,omitempty"`
+	RelayConstraint       addressConstraint `json:"relay_address_constraint,omitempty"`
+	OperationID           string            `json:"operation_id"`
+	RelayURL              string            `json:"relay_url"`
+	ConsoleURL            string            `json:"console_url"`
+	ClaimSecret           string            `json:"claim_secret"`
 }
 
 type setupIntent struct {

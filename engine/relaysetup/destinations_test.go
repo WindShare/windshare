@@ -3,17 +3,13 @@ package relaysetup
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/netip"
 	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
@@ -183,54 +179,6 @@ func TestResumedApprovalNeverRequestsBrowserLaunch(t *testing.T) {
 	}
 }
 
-type discoveryConn struct{ net.Conn }
-
-func (discoveryConn) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 443} }
-
-func TestPublicDiscoveryKeepsPublicDialPolicyOnResume(t *testing.T) {
-	const address = "https://node.example"
-	store := &memoryStore{saved: prior()}
-	lookups := 0
-	public := publicdial.Policy{
-		Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
-			lookups++
-			return []netip.Addr{netip.MustParseAddr("192.168.1.10")}, nil
-		},
-		Dial: func(context.Context, string, string) (net.Conn, error) {
-			t.Fatal("unexpected connection")
-			return nil, errors.New("unexpected connection")
-		},
-	}
-	deps := Dependencies{Store: store, PublicHTTP: public.Client(), HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-		if r.Method != http.MethodGet {
-			t.Fatal("unexpected direct enrollment")
-		}
-		httptrace.ContextClientTrace(r.Context()).GotConn(httptrace.GotConnInfo{Conn: discoveryConn{}})
-		return response(200, discovery{Version: 1, Access: "restricted", RelayURL: address, ConsoleURL: address})
-	})}
-	// A lost response leaves the original request eligible for replay.
-	original := deps.PublicHTTP
-	deps.PublicHTTP = fakeHTTP(func(*http.Request) (*http.Response, error) { return nil, errors.New("lost response") })
-	if _, err := New(deps).Run(t.Context(), Request{URL: address, Operation: AddProfile, DeviceName: "Test"}, nil); err == nil || store.saved.Pending == nil {
-		t.Fatal("missing recovery record", err)
-	}
-	deps.PublicHTTP = original
-	for pass := 1; pass <= 2; pass++ {
-		_, err := New(deps).Run(t.Context(), Request{URL: address, Operation: AddProfile, DeviceName: "Test"}, nil)
-		if !errors.Is(err, ErrPublicAddress) || lookups != pass {
-			t.Fatalf("pass %d: %v, lookups=%d", pass, err, lookups)
-		}
-		raw, err := json.Marshal(store.saved.Pending)
-		if err != nil {
-			t.Fatal(err)
-		}
-		store.saved.Pending = nil
-		if err := json.Unmarshal(raw, &store.saved.Pending); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 func TestApprovedConsoleBoundToRecoveryAndCancellation(t *testing.T) {
 	now := time.Unix(100, 0)
 	saved := pendingCredential(now)
@@ -260,56 +208,5 @@ func TestApprovedConsoleBoundToRecoveryAndCancellation(t *testing.T) {
 		})})
 	if err := service.Cancel(t.Context(), pending.RelayURL); err != nil || calls != 1 {
 		t.Fatal(err, calls)
-	}
-}
-
-func TestDiscoveryRouteConstrainsSameOriginPairing(t *testing.T) {
-	const relay = "https://node.example"
-	endpoint, err := discoveryBaseURL(relay)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := resolveDestination(relay, relay)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		hop  string
-		conn net.Conn
-		want discoveryRoute
-	}{
-		{"", nil, routeUnknown},
-		{"node.example:443", testLocalConn{}, routeLocal},
-		{"NODE.example:443", discoveryConn{}, routePublic},
-		{"127.0.0.1:8888", testLocalConn{}, routeProxy},
-	} {
-		var discovery discoveryTrace
-		trace := httptrace.ContextClientTrace(discovery.observe(t.Context(), endpoint))
-		if tc.hop != "" {
-			trace.GetConn(tc.hop)
-		}
-		trace.GotConn(httptrace.GotConnInfo{Conn: tc.conn})
-		if got := discovery.route(); got != tc.want || d.requiresPublicDial(got) != (tc.want != routeLocal) {
-			t.Fatalf("first hop %q: route=%q, want %q", tc.hop, got, tc.want)
-		}
-	}
-}
-
-func TestProxyHintPreservesSpecificConnectionProblems(t *testing.T) {
-	const relay = "https://node.example"
-	for _, tc := range []struct {
-		cause   error
-		problem ConnectionProblem
-		hint    bool
-	}{
-		{errors.New("offline"), problemUnreachable, true},
-		{context.DeadlineExceeded, problemTimeout, false},
-		{&net.DNSError{Err: "no such host"}, problemDNS, false},
-	} {
-		run := workflow{dependencies: Dependencies{PublicHTTP: fakeHTTP(func(*http.Request) (*http.Response, error) { return nil, tc.cause })}}
-		err := run.post(t.Context(), claimAuthority{RelayURL: relay, ConsoleURL: relay, DiscoveryRoute: routeProxy}, "", nil, nil)
-		if !errors.Is(err, tc.cause) || ConnectionProblemOf(err) != tc.problem || errors.Is(err, ErrDirectConsole) != tc.hint {
-			t.Fatal(tc.problem, err)
-		}
 	}
 }

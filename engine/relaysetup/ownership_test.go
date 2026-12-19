@@ -3,7 +3,6 @@ package relaysetup
 import (
 	"errors"
 	"net/http"
-	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,7 +30,7 @@ func TestFirstDialCannotDiscardAdoptedEnrollment(t *testing.T) {
 			t.Fatal("missing initial checkpoint", err)
 		}
 		operation = before.Pending.OperationID
-		httptrace.ContextClientTrace(r.Context()).GetConn("relay.example:443")
+
 		// A second process gets the same operation while the first is connecting.
 		second := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path != "/api/enrollments" {
@@ -43,7 +42,7 @@ func TestFirstDialCannotDiscardAdoptedEnrollment(t *testing.T) {
 		if _, err := second.Run(t.Context(), request, nil); !errors.Is(err, lost) {
 			t.Fatal(err)
 		}
-		return nil, first
+		return nil, &unsentError{first}
 	})
 	_, err := New(Dependencies{Store: store, HTTP: client}).Run(t.Context(), request, nil)
 	if !errors.Is(err, first) || errors.Is(err, ErrSetupSuperseded) || setupRecovery(t, err).Action != RecoveryContinue {

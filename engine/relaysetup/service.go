@@ -8,13 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"sync"
 	"time"
-
-	"github.com/windshare/windshare/connectivity/publicdial"
 )
 
 type Operation string
@@ -56,11 +54,14 @@ type Dependencies struct {
 	Store      Store
 	HTTP       HTTPClient
 	PublicHTTP HTTPClient
-	LookupIP   func(context.Context, string, string) ([]netip.Addr, error)
-	Now        func() time.Time
-	Random     io.Reader
-	Wait       func(context.Context, time.Duration) error
-	Log        *slog.Logger
+	// Proxy selects the route for a URL without dialing. An injected HTTP
+	// client that uses a proxy must supply its matching selector.
+	Proxy    func(*http.Request) (*url.URL, error)
+	LookupIP func(context.Context, string, string) ([]netip.Addr, error)
+	Now      func() time.Time
+	Random   io.Reader
+	Wait     func(context.Context, time.Duration) error
+	Log      *slog.Logger
 }
 type Request struct {
 	TrustedConsoleOrigin string
@@ -112,17 +113,7 @@ type Service struct {
 const requestTimeout = 20 * time.Second
 
 func New(dependencies Dependencies) *Service {
-	if dependencies.HTTP == nil {
-		dependencies.HTTP = &http.Client{Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	}
-	if dependencies.LookupIP == nil {
-		dependencies.LookupIP = net.DefaultResolver.LookupNetIP
-	}
-	if dependencies.PublicHTTP == nil {
-		client := (publicdial.Policy{Lookup: dependencies.LookupIP}).Client()
-		client.Timeout = requestTimeout
-		dependencies.PublicHTTP = client
-	}
+	dependencies.initNetwork()
 	if dependencies.Now == nil {
 		dependencies.Now = time.Now
 	}

@@ -3,7 +3,6 @@ package relaysetup
 import (
 	"errors"
 	"net/http"
-	"net/http/httptrace"
 	"slices"
 	"testing"
 	"time"
@@ -52,8 +51,7 @@ func TestOverlappingEnrollmentRequests(t *testing.T) {
 							t.Fatalf("retry: %v", err)
 						}
 					} else if tc.retryErr == offline {
-						httptrace.ContextClientTrace(r.Context()).GetConn("relay.example:443")
-						return nil, offline
+						return nil, &unsentError{offline}
 					} else if tc.retryErr == ErrExpired {
 						return response(http.StatusGone, map[string]string{"error": codeExpiredToken})
 					}

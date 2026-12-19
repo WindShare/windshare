@@ -5,9 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
-	"net/http/httptrace"
 	"net/url"
-	"sync/atomic"
 
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -136,10 +134,9 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Sna
 	}
 	digest := sha256.Sum256(secret)
 	var response enrollmentResponse
-	var dial enrollmentDial
-	if err := run.post(dial.observe(ctx), pending.claimAuthority, "",
+	if err := run.post(ctx, pending.claimAuthority, "",
 		map[string]string{"device_name": pending.DeviceName, "claim_digest": encode(digest[:])}, &response); err != nil {
-		if pending.isInitialRequest() && dial.unsent(err) {
+		if pending.isInitialRequest() && definitelyUnsent(err) {
 			released, clearErr := run.releaseUnsent(ctx, pending)
 			run.dependencies.Log.Info("relay_enrollment_unsent", "operation_id", pending.OperationID, "reason", err, "released", released)
 			return Snapshot{}, errors.Join(err, clearErr)
@@ -169,25 +166,4 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Sna
 
 func credentialValue(value credentialResponse) credential {
 	return credential(value)
-}
-
-// Only the transport can establish that it never acquired a connection.
-// Missing trace hooks on an injected client are not evidence of non-delivery.
-type enrollmentDial struct {
-	started, connected atomic.Bool
-}
-
-func (dial *enrollmentDial) observe(ctx context.Context) context.Context {
-	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GetConn: func(string) { dial.started.Store(true) },
-		GotConn: func(httptrace.GotConnInfo) { dial.connected.Store(true) },
-	})
-}
-
-func (dial *enrollmentDial) unsent(err error) bool {
-	if dial.connected.Load() {
-		return false
-	}
-	transport, failed := errors.AsType[*transportError](err)
-	return errors.Is(err, ErrPublicAddress) || (dial.started.Load() && failed && !transport.readingBody)
 }
