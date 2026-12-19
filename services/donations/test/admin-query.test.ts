@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { parseMajorTwoDecimalToMinor, formatDonationMoney } from '../admin-ui/src/format'
 import { parseManualDonationInput } from '../src/admin/manual'
 import type { DonationsEnv } from '../src/env'
-import type { AdminDonationsPage } from '../src/model'
+import { decodeAdminCursor, type AdminDonationsPage } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
 import { preparePublicSubmission } from '../src/wall/review'
 import {
@@ -175,6 +175,50 @@ describe('admin donations server-side filtering, counts, and fixed-point currenc
     }
     expect(result.record.displayName).toBe('Al\u200Dice')
     expect(result.record.message).toBe('می\u200Cخواهم 👩‍💻')
+  })
+
+  it('matches Unicode case variants in either direction without folding accents or interpreting patterns', () => {
+    const store = createInMemoryWallStore()
+    const now = 1_760_000_000
+    for (const [externalId, name, message] of [
+      ['TX+[1]%_', 'émi\u200Dle!', 'привет κόσμος 支持\u200C开源'],
+      ['TX111', 'ÉMILE!', 'ПРИВЕТ ΚΌΣΜΟΣ 支持开源'],
+    ] as const) {
+      store.commitDonation({
+        provider: 'kofi', externalId, submission: preparePublicSubmission(name, message),
+        amountMinor: 1000, currency: 'USD', minorDigits: 2, donatedAt: now,
+      }, now)
+    }
+
+    const search = (query: string) => store.listAdminDonations(null, 10, { query }).items
+    for (const query of ['ÉMILE', 'é\u200Cmile', 'ПРИВЕТ', 'привет', 'οσ', '支持开源']) {
+      expect(search(query), query).toHaveLength(2)
+    }
+    expect(search('emile!')).toEqual([])
+    expect(search('开源TX')).toEqual([])
+    expect(search('.*')).toEqual([])
+    expect(search('tx+[1]%_').map(item => item.externalId)).toEqual(['TX+[1]%_'])
+  })
+
+  it('paginates matching donations across gaps and stops after the last match', () => {
+    const store = createInMemoryWallStore()
+    const now = 1_760_000_000
+    for (let i = 0; i < 8; i++) {
+      const message = i === 1 || i === 4 ? 'привет' : 'Thanks'
+      store.commitDonation({
+        provider: 'kofi', externalId: `order-${i}`, submission: preparePublicSubmission(null, message),
+        amountMinor: 1000, currency: 'USD', minorDigits: 2, donatedAt: now + i,
+      }, now + i)
+    }
+
+    const filter = { query: 'ПРИВЕТ' }
+    const first = store.listAdminDonations(null, 1, filter)
+    expect(first.items.map(item => item.externalId)).toEqual(['order-4'])
+    expect(first.counts.total).toBe(8)
+    expect(first.nextCursor).not.toBeNull()
+    const second = store.listAdminDonations(decodeAdminCursor(first.nextCursor), 1, filter)
+    expect(second.items.map(item => item.externalId)).toEqual(['order-1'])
+    expect(second.nextCursor).toBeNull()
   })
 
   it('converts major-unit currency inputs to exact minor integers without float drift', () => {

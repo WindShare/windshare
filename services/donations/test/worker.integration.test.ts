@@ -438,7 +438,7 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
       amount: '100.00',
       currency: 'USD',
       is_public: true,
-      from_name: 'Al\u200Dice',
+      from_name: 'émi\u200Dle',
       message: '联系电话①138 1234 5678',
     })
     expect(phoneDonation.status).toBe(200)
@@ -462,10 +462,10 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
 
     const { response: loginRes, cookiePair } = await loginAdmin()
     expect(loginRes.status).toBe(200)
-    const reviewPage = await fetchAdminDonations(cookiePair, { visibility: 'pending_review', q: 'Alice' })
+    const reviewPage = await fetchAdminDonations(cookiePair, { visibility: 'pending_review', q: 'ÉMILE' })
     expect(reviewPage.items).toMatchObject([{
       externalId: 'KOFI-REVIEW-1',
-      displayName: 'Al\u200Dice',
+      displayName: 'émi\u200Dle',
       visibility: { kind: 'pending_review', reason: 'pii_detected' },
     }])
 

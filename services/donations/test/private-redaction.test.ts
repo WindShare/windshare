@@ -73,6 +73,10 @@ describe('WallStore private callback precedence over pre-existing records', () =
     if (!manual.ok) throw new Error('expected manual donation')
     expect(manual.record.visibility).toEqual({ kind: 'published' })
 
+    const search = (query: string) => store.listAdminDonations(null, 10, { query }).items
+    expect(search(manualInput.displayName)).toEqual([manual.record])
+    expect(search(manualInput.message)).toEqual([manual.record])
+
     const beforeRedact = store.getPublicWallSnapshot()
     const beforeWall = JSON.parse(beforeRedact.json) as PublicWallResponse
     expect(beforeWall.entries.some(e => e.id === manual.record.id)).toBe(true)
@@ -98,6 +102,10 @@ describe('WallStore private callback precedence over pre-existing records', () =
         visibility: { kind: 'private_donor' },
       },
     })
+
+    expect(search(manualInput.displayName)).toEqual([])
+    expect(search(manualInput.message)).toEqual([])
+    expect(search(manualInput.externalId)).toEqual([redacted.record])
 
     const afterRedact = store.getPublicWallSnapshot()
     expect(afterRedact.version).toBe(beforeRedact.version + 1)

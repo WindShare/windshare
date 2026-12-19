@@ -524,16 +524,17 @@ export class WallStore {
     const built = buildAdminDonationsQuery(afterCursor, limit, filter)
     const rows = this.sql.exec(built.sql, ...built.bindings)
 
-    const all: DonationRecord[] = []
+    const items: DonationRecord[] = []
+    let nextCursor: string | null = null
     for (const row of rows) {
-      all.push(rowToDonationRecord(row))
+      if (built.matchesRow !== null && !built.matchesRow(row)) continue
+      const lastOnPage = items[limit - 1]
+      if (lastOnPage !== undefined) {
+        nextCursor = encodeAdminCursor(lastOnPage)
+        break
+      }
+      items.push(rowToDonationRecord(row))
     }
-    const hasMore = all.length > limit
-    const items = hasMore ? all.slice(0, limit) : all
-    const lastItem = items[items.length - 1]
-    const nextCursor = hasMore && lastItem !== undefined
-      ? encodeAdminCursor({ donatedAt: lastItem.donatedAt, id: lastItem.id })
-      : null
 
     return {
       items,
