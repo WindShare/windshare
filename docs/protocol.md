@@ -84,7 +84,7 @@ After the handshake, every lane frame is an AES-256-GCM `OperationEnvelope` boun
 demand, revocation, mapping-ready, and network-change notices. Its body schema
 version evolves independently.
 
-A TURN grant advertises the milliseconds remaining until its issuer’s expiry. Zero denotes a static credential. Once an offer is accepted for negotiation, its grant remains valid until that deadline across subsequent rotations.
+A TURN grant advertises the milliseconds remaining until its issuer’s expiry. Zero denotes a static credential. A replacement lane can receive a new grant ID backed by the same credential and expiry. Once an offer is accepted for negotiation, its grant remains valid until that deadline across subsequent rotations.
 
 ## Identities
 

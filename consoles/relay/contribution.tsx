@@ -164,7 +164,7 @@ function ContributionEditor({ api, settings, onPolicySaved }: {
       }}>
         <fieldset disabled={!policy.enabled || busy} className="contribution-limits">
           <legend>{t.contributionLimits}</legend>
-          <div className="contribution-grid">
+          <div className="limits-grid">
             {limits.map(({ key, label, unit, unitLabel, min, max, required, placeholder }) => {
               const ceiling = settings.ceiling[key]
               const split = key === 'connections'

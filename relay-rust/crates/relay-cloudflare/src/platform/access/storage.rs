@@ -107,6 +107,27 @@ impl Database {
             Some(vec![key.into(), serde_json::to_string(value)?.into(), expiry]))?;
         Ok(())
     }
+    // Both scopes must commit together even if a write fails. Synchronous SQL
+    // on the single access object keeps the preceding reads in the same turn.
+    pub fn record_turn_attempt(
+        &self,
+        usage: &crate::turn_budget::Usage,
+        device_key: &str,
+        device: &crate::turn_budget::DeviceWindow,
+    ) -> Result<()> {
+        self.0.exec(
+            "INSERT INTO access_entries(key,value,expires) VALUES (?,?,NULL),(?,?,?)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, expires=excluded.expires",
+            Some(vec![
+                super::turn::USAGE.into(),
+                serde_json::to_string(usage)?.into(),
+                device_key.into(),
+                serde_json::to_string(device)?.into(),
+                i64::try_from(device.expires_at).map_err(failure)?.into(),
+            ]),
+        )?;
+        Ok(())
+    }
     pub fn delete(&self, key: &str) -> Result<()> {
         self.0.exec(
             "DELETE FROM access_entries WHERE key=?",

@@ -8,6 +8,15 @@ export interface Capabilities {
   revocation_stops_shares?: boolean
   password_change?: boolean
 }
+export interface TURNLimits {
+  hourly: number
+  daily: number
+}
+interface TURNStatus {
+  enabled: boolean
+  limits: TURNLimits
+  used: TURNLimits
+}
 export interface ContributionPolicy {
   enabled: boolean
   daily_bytes: number | null
@@ -75,8 +84,9 @@ export class RelayClient {
   contribution = (signal: AbortSignal) => this.call<ContributionSettings>('contribution', undefined, signal)
   updateContribution = async (changes: ContributionPolicyChanges) =>
     (await this.call<{ policy: ContributionPolicy }>('contribution', changes)).policy
-  turnStatus = (signal: AbortSignal) => this.call<{ enabled: boolean }>('turn/status', undefined, signal)
-  toggleTURN = (enabled: boolean) => this.call<{ enabled: boolean }>('turn/toggle', { enabled })
+  turnStatus = (signal: AbortSignal) => this.call<TURNStatus>('turn/status', undefined, signal)
+  toggleTURN = (enabled: boolean) => this.call<TURNStatus>('turn/toggle', { enabled })
+  updateTURNLimits = (limits: TURNLimits) => this.call<TURNStatus>('turn/limits', limits)
   signOut = () => this.call('logout', {})
   changePassword = (currentPassword: string, newPassword: string) =>
     this.call('password', { current_password: currentPassword, new_password: newPassword })

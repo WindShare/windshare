@@ -7,7 +7,7 @@ mod turn;
 
 use super::io;
 use serde_json::{Value, json};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use storage::Database;
 use windshare_relay_console::{
     MAX_BODY_BYTES, MAX_RECORDS,
@@ -40,7 +40,6 @@ pub struct AccessObject {
     state: State,
     env: Env,
     schema_ready: Cell<bool>,
-    turn_limits: RefCell<turn::Limits>,
 }
 
 pub fn failure(error: impl std::fmt::Display) -> worker::Error {
@@ -168,7 +167,7 @@ impl AccessObject {
         if path == "/internal/authorize-turn" && req.method() == Method::Post {
             let digest = req.json().await?;
             // Avoid provisioning schema on uninitialized objects for TURN probes.
-            return self.authorize_turn(&Database::new(&self.state), &digest, io::now().0);
+            return Self::authorize_turn(&Database::new(&self.state), &digest, io::now().0);
         }
         if path == "/internal/retire" && req.method() == Method::Post {
             let RetireRegistrations {
@@ -251,7 +250,6 @@ impl DurableObject for AccessObject {
             state,
             env,
             schema_ready: Cell::new(false),
-            turn_limits: RefCell::default(),
         }
     }
 

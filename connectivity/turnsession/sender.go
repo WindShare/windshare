@@ -27,6 +27,7 @@ type Sender struct {
 	latest   map[string]p.TURNGrantID
 	previous map[string]p.TURNGrantID
 	refresh  map[string]time.Time
+	pending  map[string]*credentialCall
 	full     map[p.TURNMode][]uint64
 	active   int
 	closed   bool
@@ -34,7 +35,13 @@ type Sender struct {
 }
 
 func NewSender(trace turngrant.Trace, provider Provider, now func() time.Time) *Sender {
-	return &Sender{trace: trace, provider: provider, now: now, issued: make(map[p.TURNGrantID]OfferGrant), latest: make(map[string]p.TURNGrantID), previous: make(map[string]p.TURNGrantID), refresh: make(map[string]time.Time), full: make(map[p.TURNMode][]uint64)}
+	return &Sender{
+		trace: trace, provider: provider, now: now,
+		issued: make(map[p.TURNGrantID]OfferGrant),
+		latest: make(map[string]p.TURNGrantID), previous: make(map[string]p.TURNGrantID),
+		refresh: make(map[string]time.Time), pending: make(map[string]*credentialCall),
+		full: make(map[p.TURNMode][]uint64),
+	}
 }
 func (s *Sender) Close() { s.mu.Lock(); s.closed = true; s.mu.Unlock(); s.work.Wait() }
 
@@ -47,34 +54,24 @@ func (s *Sender) Lookup(id p.TURNGrantID) (p.TURNGrant, bool) {
 	return grant, ok
 }
 func (s *Sender) lookup(id p.TURNGrantID) (p.TURNGrant, bool) {
-	e, ok := s.issued[id]
-	if !ok {
+	offer := s.issued[id]
+	now := s.now()
+	if !offer.validAt(now) {
+		delete(s.issued, id)
 		return p.TURNGrant{}, false
 	}
-	if !e.expires.IsZero() {
-		remaining := e.expires.Sub(s.now())
-		if remaining <= 0 {
-			delete(s.issued, id)
-			return p.TURNGrant{}, false
-		}
-		if remaining < time.Millisecond {
-			return p.TURNGrant{}, false
-		}
-		e.grant.ValidForMS = uint64(remaining.Milliseconds())
-	}
-	return e.grant, true
+	return offer.wireAt(now)
 }
 
-// Full replies need enough remaining lifetime to start another negotiation.
+// A new negotiation needs enough remaining lifetime to finish before expiry.
 // Offers already carrying this ID keep their authorization until actual expiry.
 func (s *Sender) reusable(id p.TURNGrantID) (p.TURNGrant, bool) {
 	grant, ok := s.lookup(id)
 	if !ok || grant.ValidForMS == 0 {
 		return grant, ok
 	}
-	lifetime := time.Duration(s.issued[id].grant.ValidForMS) * time.Millisecond
 	remaining := time.Duration(grant.ValidForMS) * time.Millisecond
-	return grant, remaining > turngrant.RenewalLead(lifetime)
+	return grant, remaining > s.issued[id].renewalLead
 }
 
 type Send func(context.Context, []byte) error
@@ -168,7 +165,13 @@ func (s *Sender) resolve(ctx context.Context, d p.TURNDemand) p.TURNGrants {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, service := range result.Retained {
-		if grant, ok := s.reusable(s.latest[service]); ok {
+		id := s.latest[service]
+		grant, ok := s.reusable(id)
+		// A live predecessor on the same path requires a distinct grant.
+		if ok && len(d.ServiceIDs) != 0 && id == prior[service] {
+			grant, ok = s.authorize(s.issued[id])
+		}
+		if ok {
 			reply.Grants = append(reply.Grants, grant)
 		}
 	}
@@ -186,15 +189,8 @@ func (s *Sender) resolve(ctx context.Context, d p.TURNDemand) p.TURNGrants {
 func (s *Sender) prepareIssue(d p.TURNDemand) (turngrant.IssueRequest, map[string]p.TURNGrantID, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	request := turngrant.IssueRequest{Trace: s.trace, Mode: d.Mode, ServiceIDs: d.ServiceIDs}
-	if len(d.ServiceIDs) == 0 {
-		request.Reusable = make(map[string]bool, len(s.latest))
-		for service, id := range s.latest {
-			if _, ok := s.reusable(id); ok {
-				request.Reusable[service] = true
-			}
-		}
-	} else {
+	request := turngrant.IssueRequest{Trace: s.trace, Mode: d.Mode, ServiceIDs: d.ServiceIDs, Acquire: s.acquire}
+	if len(d.ServiceIDs) != 0 {
 		now := s.now()
 		for _, id := range d.ServiceIDs {
 			// A targeted refresh can spend only an already issued service's budget.
@@ -207,38 +203,47 @@ func (s *Sender) prepareIssue(d p.TURNDemand) (turngrant.IssueRequest, map[strin
 			s.refresh[id] = now.Add(refreshInterval)
 		}
 	}
+	request.Reusable = make(map[string]bool, len(s.latest))
+	for service, id := range s.latest {
+		if _, ok := s.reusable(id); ok {
+			request.Reusable[service] = true
+		}
+	}
 	return request, maps.Clone(s.latest), true
 }
 
 func (s *Sender) install(c turngrant.Credential, prior p.TURNGrantID) (p.TURNGrant, bool) {
-	now := s.now()
-	var validForMS uint64
-	if !c.ExpiresAt.IsZero() {
-		// Only a static credential can advertise zero lifetime on the wire.
-		remaining := c.ExpiresAt.Sub(now).Milliseconds()
-		if remaining <= 0 {
-			return p.TURNGrant{}, false
-		}
-		validForMS = uint64(remaining)
-	}
-	// A targeted renewal and full escalation may finish together. Keep the
-	// winning rotation so both replies leave the original offer authorized.
+	// An overlapping renewal may already have installed the shared credential.
+	// Preserve the winner and its predecessor for offers still negotiating.
 	if current := s.latest[c.ServiceID]; current != prior {
-		if grant, ok := s.reusable(current); ok {
-			return grant, true
-		}
+		return s.reusable(current)
 	}
-	grant := p.TURNGrant{ServiceID: c.ServiceID, URLs: slices.Clone(c.URLs), Username: c.Username, Password: c.Password, ValidForMS: validForMS}
-	rand.Read(grant.GrantID[:])
-	if !grant.Valid() {
+	delete(s.pending, c.ServiceID)
+	c.URLs = slices.Clone(c.URLs)
+	return s.authorize(OfferGrant{credential: c})
+}
+
+func (s *Sender) authorize(offer OfferGrant) (p.TURNGrant, bool) {
+	now := s.now()
+	reused := offer.id != (p.TURNGrantID{})
+	rand.Read(offer.id[:])
+	grant, ok := offer.wireAt(now)
+	if !ok || !grant.Valid() {
 		return p.TURNGrant{}, false
 	}
-	// Keep one predecessor while an authenticated replacement is negotiating.
-	delete(s.issued, s.previous[c.ServiceID])
-	s.previous[c.ServiceID], s.latest[c.ServiceID] = s.latest[c.ServiceID], grant.GrantID
-	s.issued[grant.GrantID] = OfferGrant{grant: grant, expires: c.ExpiresAt}
-	s.refresh[c.ServiceID] = now.Add(refreshInterval)
-	s.trace.Event("turn_grant_issued", c.ServiceID, diag.Fields{"grant_id": diag.Identity(grant.GrantID[:]), "ttl_ms": diag.Uint(grant.ValidForMS), "url_count": diag.Uint(uint64(len(grant.URLs)))})
+	if !reused {
+		offer.renewalLead = turngrant.RenewalLead(time.Duration(grant.ValidForMS) * time.Millisecond)
+	}
+
+	service := grant.ServiceID
+	delete(s.issued, s.previous[service])
+	s.previous[service], s.latest[service] = s.latest[service], grant.GrantID
+	s.issued[grant.GrantID] = offer
+	s.refresh[service] = now.Add(refreshInterval)
+	s.trace.Event("turn_grant_issued", service, diag.Fields{
+		"grant_id": diag.Identity(grant.GrantID[:]), "credential_reused": diag.Bool(reused),
+		"ttl_ms": diag.Uint(grant.ValidForMS), "url_count": diag.Uint(uint64(len(grant.URLs))),
+	})
 	return grant, true
 }
 

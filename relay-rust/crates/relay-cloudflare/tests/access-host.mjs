@@ -6,6 +6,8 @@ export { default } from '../entry.mjs';
 export class AccessObject extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    // Keep the quota scenario in the same UTC hour across Worker restarts.
+    if (env.TURN_TEST_TIME) Date.now = () => env.TURN_TEST_TIME;
     this.ddlCount = 0;
     const self = this;
     const wrapSql = sql => new Proxy(sql, {

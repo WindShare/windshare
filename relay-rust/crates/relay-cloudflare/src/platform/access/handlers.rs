@@ -98,9 +98,9 @@ impl AccessObject {
         let mut store = CloudflareAccessStore::new(db, None);
         match (req.method(), req.path().as_str()) {
             (Method::Get, "/api/session") => reply(&json!({"authenticated": true}), 200),
-            (Method::Get, "/api/turn/status") | (Method::Post, "/api/turn/toggle") => {
-                Self::turn_setting(db, &req.method(), body)
-            }
+            (Method::Get, "/api/turn/status") => Self::turn_status(db, now),
+            (Method::Post, "/api/turn/toggle") => Self::toggle_turn(db, body, now),
+            (Method::Post, "/api/turn/limits") => Self::set_turn_limits(db, body, now),
             (Method::Post, "/api/logout") => Self::logout(db, req),
             (Method::Get, "/api/credentials") => {
                 finish(access::list_active_credentials(&store), |value| {

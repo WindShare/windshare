@@ -2,6 +2,7 @@
 package turngrant
 
 import (
+	"context"
 	"time"
 
 	p "github.com/windshare/windshare/core/session/protocolsession"
@@ -22,12 +23,17 @@ type Credential struct {
 	ExpiresAt time.Time
 }
 
-// Reusable contains only live grants already owned by the requesting session.
+type FetchCredential func() (Credential, error)
+
+// Reusable describes credentials owned by this session. The session can
+// authorize a replacement lane without asking the issuer for a new password.
 type IssueRequest struct {
 	Trace      Trace
 	Mode       p.TURNMode
 	ServiceIDs []string
 	Reusable   map[string]bool
+	// A share-wide resolver must only join upstream work within one session.
+	Acquire func(context.Context, string, FetchCredential) (Credential, error)
 }
 type IssueResult struct {
 	Retained    []string

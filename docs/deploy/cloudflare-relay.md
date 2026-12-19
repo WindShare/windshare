@@ -1,6 +1,12 @@
 # Cloudflare deployment
 
-**Managed TURN is enabled by default for `full` and `relay-only` deployments.** Enable Realtime TURN on the account and include **Account / Cloudflare Realtime / Edit** (formerly *Cloudflare Calls*) in the deployment token. Without Realtime access, the relay and frontend still deploy while managed TURN is skipped. Cloudflare includes 1,000 GB of monthly egress per account shared with Realtime SFU, then charges US$0.05/GB ([Cloudflare pricing](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)). Pausing managed TURN in the console stops new credentials (existing ones expire within 30 minutes). Set the `CLOUDFLARE_TURN_ENABLED` Actions variable to `false` and redeploy to remove the binding and deployment-owned key.
+**Managed TURN is enabled by default for `full` and `relay-only` deployments.** Enable Realtime TURN on your Cloudflare account and grant the deployment token Realtime Edit. Without Realtime access, deployment skips TURN.
+
+**Public links can incur charges.** Recipients can reuse temporary TURN credentials outside the share until expiry, up to 30 minutes after sharing or issuance stops. [Cloudflare](https://developers.cloudflare.com/realtime/sfu/platform/pricing/) includes 1,000 GB of monthly egress per account shared with Realtime SFU, then charges US$0.05/GB.
+
+In **Node settings → Managed TURN**, pause issuance or adjust the deployment limits (120 requests per UTC hour and 600 per UTC day by default). Each device credential also allows 20 requests per 60 seconds. Upstream failures count. **These limits cannot cap bytes or charges.** Direct and application-relay transfers remain available.
+
+To remove the binding and deployment-owned key, set `CLOUDFLARE_TURN_ENABLED=false` and redeploy.
 
 Fork the repository and run **Deploy private relay** in GitHub Actions.
 The default `full` mode hosts the receiver frontend and private relay together.

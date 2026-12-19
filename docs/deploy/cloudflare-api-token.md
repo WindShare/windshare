@@ -1,6 +1,6 @@
 # Creating CLOUDFLARE_API_TOKEN
 
-**Managed TURN is enabled by default for `full` and `relay-only` deployments.** Enable Realtime TURN on the account and include **Account / Cloudflare Realtime / Edit** (formerly *Cloudflare Calls*) in the deployment token. Without Realtime access, the relay and frontend still deploy while managed TURN is skipped. Cloudflare includes 1,000 GB of monthly egress per account shared with Realtime SFU, then charges US$0.05/GB ([Cloudflare pricing](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)). Pausing managed TURN in the console stops new credentials (existing ones expire within 30 minutes). Set the `CLOUDFLARE_TURN_ENABLED` Actions variable to `false` and redeploy to remove the binding and deployment-owned key.
+**Managed TURN is enabled by default for `full` and `relay-only` deployments with Realtime access.** Public links can incur charges. Review [pricing and credential limits](cloudflare-relay.md#cloudflare-deployment) before granting Realtime permissions. Set `CLOUDFLARE_TURN_ENABLED=false` to opt out.
 
 This API token authorizes GitHub Actions to deploy a WindShare relay to your Cloudflare account. Everything takes place in your browser—no local tools or commands are required.
 

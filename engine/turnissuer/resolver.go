@@ -161,7 +161,16 @@ func (r *Resolver) issueSelected(ctx context.Context, request turngrant.IssueReq
 	if needsProbe && !r.awaitDiscovery(ctx, target) {
 		return outcome{target: target}
 	}
-	credential, err := r.issue(ctx, target, request.Trace)
+	fetch := func() (turngrant.Credential, error) {
+		return r.issue(ctx, target, request.Trace)
+	}
+	var credential turngrant.Credential
+	var err error
+	if request.Acquire != nil {
+		credential, err = request.Acquire(ctx, target.ID, fetch)
+	} else {
+		credential, err = fetch()
+	}
 	if err != nil {
 		request.Trace.Event("turn_grant_failed", target.ID, d.Fields{"kind": d.Text(target.Kind), "role": d.Text(target.EffectiveRole()), "reason": d.Text("issuer_unavailable")})
 		return outcome{target: target}
