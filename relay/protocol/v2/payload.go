@@ -56,32 +56,45 @@ func (f OpaqueRoute) MarshalBinary() ([]byte, error) {
 	if !nonzero(f.RelaySessionID[:]) || len(f.Ciphertext) == 0 || len(f.Ciphertext) > MaxOpaqueCiphertextBytes {
 		return nil, ErrMalformed
 	}
-	result := appendReservedPrefix(nil, "WS2O")
+	result := appendReservedPrefix(make([]byte, 0, OpaqueRouteHeaderBytes+len(f.Ciphertext)), "WS2O")
 	result = append(result, f.RelaySessionID[:]...)
 	result = binary.BigEndian.AppendUint32(result, uint32(len(f.Ciphertext)))
 	return append(result, f.Ciphertext...), nil
 }
 
-func ParseOpaqueRoute(encoded []byte) (OpaqueRoute, error) {
+// ParseOpaqueRouteHeader validates an encoded OpaqueRoute frame and returns its
+// relay session ID and ciphertext length without copying the payload. When err
+// is nil, encoded[OpaqueRouteHeaderBytes:] is the validated ciphertext.
+func ParseOpaqueRouteHeader(encoded []byte) (RelaySessionID, uint32, error) {
 	if len(encoded) < OpaqueRouteHeaderBytes || !reservedPrefix(encoded, "WS2O") {
-		return OpaqueRoute{}, ErrMalformed
+		return RelaySessionID{}, 0, ErrMalformed
 	}
-	var frame OpaqueRoute
-	copy(frame.RelaySessionID[:], encoded[8:8+RelaySessionIDBytes])
+	var id RelaySessionID
+	copy(id[:], encoded[8:8+RelaySessionIDBytes])
 	length := binary.BigEndian.Uint32(encoded[8+RelaySessionIDBytes : OpaqueRouteHeaderBytes])
-	if !nonzero(frame.RelaySessionID[:]) || length == 0 || length > MaxOpaqueCiphertextBytes ||
+	if !nonzero(id[:]) || length == 0 || length > MaxOpaqueCiphertextBytes ||
 		uint64(OpaqueRouteHeaderBytes)+uint64(length) != uint64(len(encoded)) {
-		return OpaqueRoute{}, ErrMalformed
+		return RelaySessionID{}, 0, ErrMalformed
 	}
-	frame.Ciphertext = cloneBytes(encoded[OpaqueRouteHeaderBytes:])
-	return frame, nil
+	return id, length, nil
+}
+
+func ParseOpaqueRoute(encoded []byte) (OpaqueRoute, error) {
+	id, _, err := ParseOpaqueRouteHeader(encoded)
+	if err != nil {
+		return OpaqueRoute{}, err
+	}
+	return OpaqueRoute{
+		RelaySessionID: id,
+		Ciphertext:     cloneBytes(encoded[OpaqueRouteHeaderBytes:]),
+	}, nil
 }
 
 func encodeVariable(magic string, identity, object []byte, headerBytes int) ([]byte, error) {
 	if len(object) == 0 || len(object) > MaxDescriptorBytes {
 		return nil, ErrMalformed
 	}
-	result := appendReservedPrefix(nil, magic)
+	result := appendReservedPrefix(make([]byte, 0, headerBytes+len(object)), magic)
 	result = append(result, identity...)
 	result = binary.BigEndian.AppendUint32(result, uint32(len(object)))
 	if len(result) != headerBytes {

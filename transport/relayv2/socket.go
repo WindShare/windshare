@@ -3,8 +3,11 @@ package relayv2
 import (
 	"context"
 	"errors"
+	"io"
 
 	"github.com/coder/websocket"
+
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
 // BinarySocket is the narrow WebSocket surface owned by this protocol
@@ -52,4 +55,41 @@ func readBinary(ctx context.Context, socket BinarySocket) ([]byte, error) {
 
 func writeBinary(ctx context.Context, socket BinarySocket, encoded []byte) error {
 	return socketFailure(socket.Write(ctx, websocket.MessageBinary, encoded))
+}
+
+const maxPostRegistrationFrameBytes = v2.OpaqueRouteHeaderBytes + v2.MaxOpaqueCiphertextBytes
+
+// streamingBinarySocket is optionally implemented by BinarySocket values (such
+// as *websocket.Conn) that expose a per-message io.Reader, allowing readLoop to
+// read directly into a reusable scratch buffer instead of growing a new slice
+// through io.ReadAll on every frame.
+type streamingBinarySocket interface {
+	Reader(context.Context) (websocket.MessageType, io.Reader, error)
+}
+
+func readFrameInto(ctx context.Context, socket streamingBinarySocket, scratch []byte) (websocket.MessageType, []byte, error) {
+	messageType, reader, err := socket.Reader(ctx)
+	if err != nil {
+		return 0, nil, socketFailure(err)
+	}
+	n := 0
+	for n < len(scratch) {
+		readN, readErr := reader.Read(scratch[n:])
+		n += readN
+		if readErr == io.EOF {
+			return messageType, scratch[:n], nil
+		}
+		if readErr != nil {
+			return 0, nil, socketFailure(readErr)
+		}
+	}
+	var overflow [1]byte
+	extra, readErr := reader.Read(overflow[:])
+	if extra == 0 && readErr == io.EOF {
+		return messageType, scratch[:n], nil
+	}
+	if readErr != nil && readErr != io.EOF {
+		return 0, nil, socketFailure(readErr)
+	}
+	return 0, nil, ErrProtocol
 }

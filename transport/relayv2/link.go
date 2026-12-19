@@ -231,10 +231,27 @@ func (l *link) start() {
 }
 
 func (l *link) readLoop() {
+	streamer, canStream := l.socket.(streamingBinarySocket)
+	var scratch []byte
+	if canStream {
+		scratch = make([]byte, maxPostRegistrationFrameBytes)
+	}
 	for {
-		messageType, encoded, err := l.socket.Read(l.ctx)
+		var (
+			messageType websocket.MessageType
+			encoded     []byte
+			err         error
+		)
+		if canStream {
+			messageType, encoded, err = readFrameInto(l.ctx, streamer, scratch)
+		} else {
+			messageType, encoded, err = l.socket.Read(l.ctx)
+			if err != nil {
+				err = socketFailure(err)
+			}
+		}
 		if err != nil {
-			l.stop(socketFailure(err))
+			l.stop(err)
 			return
 		}
 		if err := l.receive(messageType, encoded); err != nil {
@@ -278,18 +295,18 @@ func (l *link) receive(messageType websocket.MessageType, encoded []byte) error 
 	case v2.ConnectionProbeAckMagic:
 		return l.acknowledgeProbe(encoded)
 	}
-	route, err := v2.ParseOpaqueRoute(encoded)
+	sessionID, _, err := v2.ParseOpaqueRouteHeader(encoded)
 	if err != nil {
 		return ErrProtocol
 	}
 	l.channelMu.Lock()
-	channel := l.channels[route.RelaySessionID]
+	channel := l.channels[sessionID]
 	pending := channel != nil && channel.ownership == ownershipPending
 	l.channelMu.Unlock()
 	if channel == nil {
 		return ErrProtocol
 	}
-	if err := channel.deliver(route.Ciphertext); err != nil {
+	if err := channel.deliver(encoded[v2.OpaqueRouteHeaderBytes:]); err != nil {
 		return errors.Join(ErrProtocol, err)
 	}
 	if !l.fixed && pending && !l.announceChannel(channel) {
