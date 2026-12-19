@@ -1,4 +1,5 @@
 use crate::Fault;
+use serde::{Deserialize, Serialize};
 
 const MAX_MAILBOX_BYTES: usize = 254;
 const MAX_LOCAL_PART_BYTES: usize = 64;
@@ -67,7 +68,9 @@ impl IdentityRule {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Keep the identity used at verification with its delivery address. A later rule
+// change must not redirect cleanup to a different account index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mailbox {
     address: String,
     canonical: String,
@@ -115,20 +118,13 @@ impl Mailbox {
         &self.canonical
     }
 
-    // An operator may have disabled the old domain since the address was verified.
-    pub(super) fn stored_identity(address: &str) -> Option<String> {
-        let (local, domain) = parse_syntax(address).ok()?;
-        let (_, identity) = domain_policy(&domain);
-        Some(identity.canonicalize(local, &domain))
-    }
-
     pub(super) fn into_address(self) -> String {
         self.address
     }
 }
 
 // The configured sender needs syntax validation without recipient admission or alias rules.
-pub(crate) fn parse_syntax(input: &str) -> Result<(&str, String), Fault> {
+pub fn parse_syntax(input: &str) -> Result<(&str, String), Fault> {
     let input = input.trim();
     let (local, domain) = input.split_once('@').ok_or(Fault::InvalidEmail)?;
     let valid_local = !local.is_empty()

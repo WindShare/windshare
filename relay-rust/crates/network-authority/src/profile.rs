@@ -8,8 +8,8 @@ use crate::{
     store::{key, load, save},
 };
 use anyhow::{Result, anyhow, ensure};
-pub use mailbox::Mailbox;
-pub(crate) use mailbox::parse_syntax;
+pub use mailbox::{Mailbox, parse_syntax};
+use serde::{Deserialize, Serialize};
 use windshare_relay_access::{AccountId, entitlement::DAY_SECONDS};
 
 const NICKNAME_INTERVAL: u64 = 30 * DAY_SECONDS;
@@ -21,8 +21,26 @@ pub enum EmailVerification {
     PublicTest { session: String },
 }
 
-pub fn email_owner_key(canonical: &str) -> String {
-    key("email", &digest(canonical))
+// The ownership index is internal. Clients and the console only see the verified address.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StoredProfile {
+    pub revision: u64,
+    pub nickname: Option<Nickname>,
+    pub email: Option<Mailbox>,
+}
+
+impl From<StoredProfile> for Profile {
+    fn from(stored: StoredProfile) -> Self {
+        Self {
+            revision: stored.revision,
+            nickname: stored.nickname,
+            email: stored.email.map(Mailbox::into_address),
+        }
+    }
+}
+
+pub fn email_owner_key(mailbox: &Mailbox) -> String {
+    key("email", &digest(mailbox.canonical()))
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
@@ -42,12 +60,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
         if let Some(current) = &account.profile.nickname {
             // A retry after a lost response must preserve the original deadline.
             if current.value == value {
-                return Ok(account.profile);
+                return Ok(account.profile.into());
             }
             if now < current.next_change_at {
                 tracing::info!(event="nickname_change_deferred", account=?account.id, credential=?credential.id, next_change_at=current.next_change_at);
                 return Err(Fault::NicknameCooldown {
-                    profile: account.profile,
+                    profile: account.profile.into(),
                 }
                 .into());
             }
@@ -59,23 +77,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
         self.save_profile(account, "nickname", credential.id)
     }
 
-    pub(crate) fn email_owner(&self, canonical: &str) -> Result<Option<AccountId>> {
-        load(&self.store, &email_owner_key(canonical))
-    }
-
-    pub(crate) fn ensure_email_available(
-        &self,
-        canonical: &str,
-        account: Option<AccountId>,
-    ) -> Result<()> {
-        let owner = self.email_owner(canonical)?;
-        ensure!(
-            owner.is_none() || owner == account,
-            Fault::Denied {
-                reason: "email_taken".into()
-            }
-        );
-        Ok(())
+    pub(crate) fn email_owner(&self, mailbox: &Mailbox) -> Result<Option<AccountId>> {
+        load(&self.store, &email_owner_key(mailbox))
     }
 
     /// # Errors
@@ -128,8 +131,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 (EmailOwner::PublicTest(active.generation), mailbox, active)
             }
         };
-        let delivery = self.issue_email_code(source, owner, &mailbox, active.generation)?;
-        Ok((mailbox.into_address(), delivery))
+        let recipient = mailbox.as_str().to_owned();
+        let delivery = self.issue_email_code(source, owner, mailbox, active.generation)?;
+        Ok((recipient, delivery))
     }
 
     /// # Errors
@@ -143,36 +147,36 @@ impl<R: Store, E: Environment> Authority<R, E> {
         code: &str,
     ) -> Result<Profile> {
         let (credential, mut account) = self.authenticate(secret)?;
-        if account.profile.email.as_deref() == Some(address.as_str()) {
-            return Ok(account.profile);
+        let address = address.into_address();
+        if account
+            .profile
+            .email
+            .as_ref()
+            .is_some_and(|bound| bound.as_str() == address)
+        {
+            return Ok(account.profile.into());
         }
         // Verify ownership of the mailbox before checking uniqueness so unverified
         // callers cannot probe whether an address is bound to another account.
-        self.verify_mailbox(
-            &EmailOwner::Account(account.id),
-            address.as_str(),
-            challenge,
-            code,
-        )?;
-        self.ensure_email_available(address.canonical(), Some(account.id))?;
-        if let Some(previous) = account
-            .profile
-            .email
-            .as_deref()
-            .and_then(Mailbox::stored_identity)
-            && previous != address.canonical()
+        let verified =
+            self.verify_mailbox(&EmailOwner::Account(account.id), &address, challenge, code)?;
+        let owner_key = email_owner_key(&verified);
+        ensure!(
+            load::<AccountId>(&self.store, &owner_key)?.is_none_or(|owner| owner == account.id),
+            Fault::Denied {
+                reason: "email_taken".into()
+            }
+        );
+        if let Some(previous) = &account.profile.email
+            && previous.canonical() != verified.canonical()
         {
-            let previous_key = email_owner_key(&previous);
+            let previous_key = email_owner_key(previous);
             if load::<AccountId>(&self.store, &previous_key)? == Some(account.id) {
                 self.store.delete(&previous_key)?;
             }
         }
-        save(
-            &mut self.store,
-            &email_owner_key(address.canonical()),
-            &account.id,
-        )?;
-        account.profile.email = Some(address.into_address());
+        save(&mut self.store, &owner_key, &account.id)?;
+        account.profile.email = Some(verified);
         self.save_profile(account, "email", credential.id)
     }
 
@@ -189,6 +193,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
             .ok_or_else(|| anyhow!("profile revision exhausted"))?;
         save(&mut self.store, &key("account", &account.id), &account)?;
         tracing::info!(event="account_profile_updated", account=?account.id, ?credential, field, revision=account.profile.revision);
-        Ok(account.profile)
+        Ok(account.profile.into())
     }
 }

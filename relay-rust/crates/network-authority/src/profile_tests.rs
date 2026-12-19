@@ -644,9 +644,15 @@ fn optional_proton_domains_keep_separate_accounts_and_recipient_limits() {
     authority
         .confirm_email(&secret, next, &challenge.id, &code)
         .unwrap();
-    assert_eq!(authority.email_owner("alice@pm.me").unwrap(), None);
+    let mailbox = |address: &str| Mailbox::parse_with_extra_domains(address, &extra).unwrap();
     assert_eq!(
-        authority.email_owner("alice@protonmail.ch").unwrap(),
+        authority.email_owner(&mailbox("alice@pm.me")).unwrap(),
+        None
+    );
+    assert_eq!(
+        authority
+            .email_owner(&mailbox("alice@protonmail.ch"))
+            .unwrap(),
         Some(other)
     );
 }
@@ -674,10 +680,73 @@ fn configured_domains_keep_distinct_recovery_addresses_and_release_the_exact_bin
     authority
         .confirm_email(&secret, next, &challenge.id, &code)
         .unwrap();
-    assert_eq!(authority.email_owner(tagged).unwrap(), None);
+    let mailbox = |address: &str| Mailbox::parse_with_extra_domains(address, &extra).unwrap();
+    assert_eq!(authority.email_owner(&mailbox(tagged)).unwrap(), None);
     assert_eq!(
-        authority.email_owner("alice@partner.edu").unwrap(),
+        authority
+            .email_owner(&mailbox("alice@partner.edu"))
+            .unwrap(),
         Some(other.account)
+    );
+}
+
+#[test]
+fn custom_domain_recipient_limits_preserve_tags_but_ignore_case() {
+    let mut authority = email_registration_authority();
+    let extra = Mailbox::parse_extra_domains("partner.edu");
+    let mut send = |source, secret, address: &str| {
+        authority.prepare_email(
+            source,
+            registration_email(&registration(secret)),
+            address,
+            &extra,
+        )
+    };
+    for (source, secret) in [("home", 1), ("office", 2), ("phone", 3)] {
+        send(source, secret, "alice+work@partner.edu").unwrap();
+    }
+    // A fresh source isolates the recipient budget from the source budget.
+    assert!(matches!(
+        send("laptop", 4, "ALICE+WORK@partner.edu"),
+        Err(error) if matches!(error.downcast_ref::<Fault>(), Some(Fault::RateLimited { .. }))
+    ));
+    send("laptop", 5, "alice@partner.edu").unwrap();
+    send("laptop", 6, "alice+home@partner.edu").unwrap();
+}
+
+#[test]
+fn changing_email_releases_the_identity_recorded_at_verification() {
+    let mut authority = email_registration_authority();
+    let extra = Mailbox::parse_extra_domains("partner.edu");
+    let base = "alice@partner.edu";
+    let tagged = "alice+work@partner.edu";
+    let first = verified_email_registration(&mut authority, "home", 1, base, &extra);
+    let account = authority.register("home", first).unwrap().account;
+    let mut stored = authority.ensure_account(account).unwrap();
+    // Simulate a binding created when this domain treated tags as aliases.
+    stored.profile.email = Some(
+        serde_json::from_value(serde_json::json!({
+            "address": tagged, "canonical": base,
+        }))
+        .unwrap(),
+    );
+    save(&mut authority.store, &key("account", &account), &stored).unwrap();
+
+    let secret = setup_secret(1);
+    let profile = authority.set_nickname(&secret, "Alice").unwrap();
+    assert_eq!(profile.email.as_deref(), Some(tagged));
+    let next = Mailbox::parse("alice@proton.me").unwrap();
+    let (challenge, code) = authority
+        .deliver_email("office", profile_email(&secret), &next)
+        .unwrap();
+    authority
+        .confirm_email(&secret, next, &challenge.id, &code)
+        .unwrap();
+
+    let released = verified_email_registration(&mut authority, "phone", 2, base, &extra);
+    assert_ne!(
+        authority.register("phone", released).unwrap().account,
+        account
     );
 }
 

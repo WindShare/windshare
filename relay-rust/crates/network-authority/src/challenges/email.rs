@@ -71,18 +71,12 @@ fn account_email_key(id: &AccountId) -> String {
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct EmailRecipient {
-    pub address: String,
-    pub canonical: String,
-}
-
-#[derive(Serialize, Deserialize)]
 struct EmailProof {
     id: String,
     delivery_revision: u64,
     expires_at: u64,
     attempts: u8,
-    mailbox: EmailRecipient,
+    mailbox: Mailbox,
     code_digest: [u8; 32],
 }
 
@@ -114,11 +108,11 @@ pub struct AcceptedEmail {
 }
 
 impl AcceptedEmail {
-    pub(crate) const fn mailbox(&self) -> &EmailRecipient {
+    pub(crate) const fn mailbox(&self) -> &Mailbox {
         &self.proof.mailbox
     }
 
-    pub(crate) fn consume(self, store: &mut impl Store) -> Result<EmailRecipient> {
+    pub(crate) fn consume(self, store: &mut impl Store) -> Result<Mailbox> {
         store.delete(&self.storage_key)?;
         tracing::debug!(
             event = "verification_proof_redeemed",
@@ -134,7 +128,7 @@ pub struct EmailDelivery {
     pub(crate) mail_generation: u64,
     id: String,
     expires_at: u64,
-    mailbox: EmailRecipient,
+    mailbox: Mailbox,
     code: String,
 }
 
@@ -196,7 +190,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         &mut self,
         source: &str,
         owner: EmailOwner,
-        address: &Mailbox,
+        mailbox: Mailbox,
         mail_generation: u64,
     ) -> Result<EmailDelivery> {
         let source_limit = (
@@ -206,7 +200,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         );
         let recipient_limit = (
             "email-recipient",
-            ThrottleTarget::Recipient(address),
+            ThrottleTarget::Recipient(&mailbox),
             EMAIL_RECIPIENT_RATE,
         );
         let global_limit = ("email-global", ThrottleTarget::Global, EMAIL_GLOBAL_RATE);
@@ -239,10 +233,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             mail_generation,
             id,
             expires_at: self.environment.now() + CHALLENGE_SECONDS,
-            mailbox: EmailRecipient {
-                address: address.as_str().into(),
-                canonical: address.canonical().into(),
-            },
+            mailbox,
             code,
         };
         tracing::info!(
@@ -284,17 +275,16 @@ impl<R: Store, E: Environment> Authority<R, E> {
         address: &str,
         id: &str,
         code: &str,
-    ) -> Result<()> {
+    ) -> Result<Mailbox> {
         let checked = self.check_proof(owner.key(), code, |proof| {
-            proof.id == id && proof.mailbox.address == address
+            proof.id == id && proof.mailbox.as_str() == address
         })?;
         let proof = match checked {
             EmailCheck::Accepted(proof) => proof,
             EmailCheck::Retry(_) => return Err(Fault::EmailCodeIncorrect.into()),
             EmailCheck::Unavailable => return Err(Fault::EmailCodeRejected.into()),
         };
-        proof.consume(&mut self.store)?;
-        Ok(())
+        proof.consume(&mut self.store)
     }
 
     fn check_proof(

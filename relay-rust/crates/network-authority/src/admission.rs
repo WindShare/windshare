@@ -4,9 +4,7 @@ pub use issuance::WorkIssuance;
 use crate::{
     Authority, Challenge, Environment, Fault, Mailbox, Rate, Registration, RegistrationMode,
     Settings, Store,
-    challenges::{
-        AcceptedEmail, Answer, CHALLENGE_SECONDS, EmailCheck, EmailRecipient, fingerprint, work,
-    },
+    challenges::{AcceptedEmail, Answer, CHALLENGE_SECONDS, EmailCheck, fingerprint, work},
     registration::RegistrationAttempt,
     store::{key, load, save},
 };
@@ -142,14 +140,14 @@ impl RegistrationAdmission {
         &self.source_bucket
     }
 
-    pub(crate) const fn verified_email(&self) -> Option<&EmailRecipient> {
+    pub(crate) const fn verified_email(&self) -> Option<&Mailbox> {
         match &self.authorization {
             Authorization::Email(email) => Some(email.mailbox()),
             Authorization::Automatic | Authorization::Work => None,
         }
     }
 
-    pub(crate) fn consume(mut self, store: &mut impl Store) -> Result<Option<EmailRecipient>> {
+    pub(crate) fn consume(mut self, store: &mut impl Store) -> Result<Option<Mailbox>> {
         // Registration on a fresh device spends one slot even if its mailbox
         // recovers an existing account. A retry of an issued device never gets here.
         self.source.bucket.spend(&self.source_rate);
