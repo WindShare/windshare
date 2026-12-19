@@ -10,13 +10,14 @@ use gpui::{
     Animation, AnimationExt, Context, Div, MouseButton, Role, Window, ease_out_quint, prelude::*,
     px,
 };
-use std::{collections::BTreeSet, time::Duration};
-use windshare_host::RefreshSource;
+use std::time::Duration;
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
 
 mod host;
+mod refresh;
 
 pub use host::CommandNotice;
+pub use refresh::RuntimeNotice;
 
 #[cfg(test)]
 #[path = "feedback_tests.rs"]
@@ -214,7 +215,7 @@ pub struct ShellFeedback {
     local_error: Option<ErrorAlert>,
     host_failures: Vec<host::HostFailure>,
     receive_focus: host::ReceiveFocus,
-    muted_refreshes: BTreeSet<RefreshSource>,
+    pub(crate) refreshes: refresh::RefreshNotices,
 }
 
 impl ShellFeedback {

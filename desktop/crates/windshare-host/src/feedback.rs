@@ -5,20 +5,8 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RefreshSource {
-    Preferences,
-    AccountSelection,
-    AccountView,
-    RetainedRequest,
-    RetainedScan,
-}
-
-impl RefreshSource {
-    pub const fn is_retained(self) -> bool {
-        matches!(self, Self::RetainedRequest | Self::RetainedScan)
-    }
-}
+mod refresh;
+pub use refresh::{RefreshFailure, RefreshFailureId, RefreshFailures, RefreshSource};
 
 /// A one-item checkbox selection and a quick download can have identical
 /// wire payloads. Only the first belongs to an editable selection.
@@ -300,7 +288,7 @@ impl ModelDraft<'_> {
                 if action == HostAction::RetryAccountSelection && result.is_ok() {
                     model
                         .refresh_failures
-                        .remove(&RefreshSource::AccountSelection);
+                        .update(RefreshSource::AccountSelection, None);
                 }
                 model.action_events.push(action, result);
             }
@@ -310,7 +298,8 @@ impl ModelDraft<'_> {
                     tracing::debug!(event = "desktop.refresh_status_changed", session_id = ?self.read().session_id,
                         ?source, code = ?error.as_ref().map(|failure| &failure.code));
                     self.write()
-                        .set_refresh_failure(source, error.map(|failure| *failure));
+                        .refresh_failures
+                        .update(source, error.map(|failure| *failure));
                 }
             }
             FeedbackRoute::Dedicated => {}

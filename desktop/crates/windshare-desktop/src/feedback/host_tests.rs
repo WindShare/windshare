@@ -256,21 +256,61 @@ fn rejected_download_outlives_explorer_and_scan_recovery() {
         download("old", 1),
         "rejected",
     )));
-    let source = RefreshSource::RetainedScan;
     let mut failed = Model::default();
-    failed
-        .refresh_failures
-        .insert(source, Failure::new("retained_scan_failed", "failed"));
-    shell.mute_refresh(source);
+    failed.refresh_failures.update(
+        RefreshSource::RetainedScan,
+        Some(Failure::new("retained_scan_failed", "failed")),
+    );
+    let id = failed.refresh_failures.active().next().unwrap().1.id;
+    let scan_visible = |shell: &ShellFeedback| {
+        !shell
+            .refreshes
+            .select(
+                &failed,
+                Page::Receive,
+                crate::model::SettingsSection::General,
+                None,
+                &[],
+            )
+            .is_empty()
+    };
+    shell.refreshes.dismiss(&failed, id);
     shell.reconcile_host(&failed, &failed);
+    assert!(!scan_visible(&shell));
     assert_eq!(shell.visible_host_failure().unwrap().code, "rejected");
-    assert!(shell.refresh_muted(source));
     shell.reconcile_host(&failed, &Model::default());
-    assert!(!shell.refresh_muted(source));
-    shell.mute_refresh(source);
+    assert!(scan_visible(&shell));
+    shell.refreshes.dismiss(&failed, id);
     shell.download_directory_changed();
-    assert!(!shell.refresh_muted(source));
+    assert!(scan_visible(&shell));
     assert_eq!(shell.visible_host_failure().unwrap().code, "rejected");
+}
+
+#[test]
+fn hiding_automatic_account_failure_does_not_hide_a_manual_retry() {
+    let mut shell = ShellFeedback::default();
+    let mut model = Model::default();
+    let retry = rejection(1, HostAction::RetryAccountSelection, "unavailable");
+    let error = retry.result.as_ref().unwrap_err().failure.as_ref();
+    model
+        .refresh_failures
+        .update(RefreshSource::AccountSelection, Some(error.clone()));
+    let id = model.refresh_failures.active().next().unwrap().1.id;
+    shell.refreshes.dismiss(&model, id);
+    shell.download_directory_changed();
+    shell.apply_host_events(std::iter::once(&retry));
+    assert_eq!(shell.visible_host_failure(), Some(error));
+    shell.dismiss_active_error();
+    assert_eq!(
+        shell.refreshes.select(
+            &model,
+            Page::Share,
+            crate::model::SettingsSection::Account,
+            None,
+            &[]
+        ),
+        Vec::new()
+    );
 }
 
 #[test]

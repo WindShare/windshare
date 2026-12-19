@@ -1,12 +1,14 @@
 use super::Runtime;
 use crate::{
     desktop::Desktop,
+    feedback::RuntimeNotice,
     localization::{Text, language},
     model::{Overlay, Page, SettingsSection, ShareSource},
 };
 use gpui::{Context, Div, prelude::*, px};
 use windshare_host::{
-    ConfigFailure, Connection, Failure, HostAction, Model, RefreshSource, ShareState, StopKind,
+    ConfigFailure, Connection, HostAction, Model, RefreshFailure, RefreshSource, ShareState,
+    StopKind,
 };
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, row};
 
@@ -72,7 +74,6 @@ impl Desktop {
             return Vec::new();
         };
         let model = session.model(cx);
-        let locale = language(cx);
         if model.refresh_failures.is_empty()
             && !matches!(model.connection, Connection::Closed(Err(_)))
         {
@@ -93,47 +94,41 @@ impl Desktop {
         let shown = dialog
             .and_then(|dialog| dialog.visible_failure(cx))
             .or(inline.as_deref());
-        select_runtime_notices(
-            model,
-            self.page,
-            self.settings_section,
-            rendered_config,
-            &[shown, self.feedback.visible_host_failure()],
-        )
-        .into_iter()
-        .filter_map(|notice| {
-            let message = match notice {
-                RuntimeNotice::Closed(error) => error.to_owned(),
-                RuntimeNotice::Refresh(source, error) => {
-                    if source.is_retained() {
-                        if self.feedback.refresh_muted(source) {
-                            return None;
-                        }
-                        return Some(Self::retained_notice(theme, source, error, cx));
-                    }
-                    locale.failure_message(error)
-                }
-            };
-            Some(
-                theme.card().px(px(18.)).py(px(14.)).child(
+        self.feedback
+            .refreshes
+            .select(
+                model,
+                self.page,
+                self.settings_section,
+                rendered_config,
+                &[shown, self.feedback.visible_host_failure()],
+            )
+            .into_iter()
+            .map(|notice| match notice {
+                RuntimeNotice::Closed(error) => theme.card().px(px(18.)).py(px(14.)).child(
                     theme
-                        .label(message, 15.)
+                        .label(error.to_owned(), 15.)
                         .text_color(Tone::Rose.text(theme))
                         .min_w_0(),
                 ),
-            )
-        })
-        .collect()
+                RuntimeNotice::Refresh(source, failure) => {
+                    Self::refresh_notice(theme, source, failure, cx)
+                }
+                RuntimeNotice::RecheckDownloads => row().justify_end().child(
+                    Self::retained_retry_button(Text::RecheckDownloads, cx).icon(Icon::Refresh),
+                ),
+            })
+            .collect()
     }
 
-    fn retained_notice(
+    fn refresh_notice(
         theme: Theme,
         source: RefreshSource,
-        failure: &Failure,
+        failure: &RefreshFailure,
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let code = failure.code.clone();
+        let id = failure.id;
         row()
             .gap(px(8.))
             .items_center()
@@ -141,35 +136,42 @@ impl Desktop {
             .px(px(8.))
             .child(
                 theme
-                    .caption(locale.failure_message(failure))
+                    .caption(locale.failure_message(&failure.error))
                     .flex_1()
                     .min_w_0()
                     .text_color(Tone::Peach.text(theme)),
             )
+            .when(source.is_retained(), |el| {
+                el.child(Self::retained_retry_button(Text::Retry, cx))
+            })
             .child(
-                Button::new("retry-retained-scan", locale.text(Text::Retry))
-                    .style(ButtonStyle::Quiet)
-                    .compact()
-                    .on_press(cx.listener(|this, (), _, cx| {
-                        // Identical scan failures intentionally produce no new snapshot.
-                        // Acknowledge only the request and leave the last result in place.
-                        if this.refresh_retained_receives(cx) {
-                            this.notify(Text::RetainedScanRequested, cx);
-                        }
-                    })),
-            )
-            .child(
-                Button::new("dismiss-retained-scan", "")
+                Button::new(("dismiss-refresh-notice", source as usize), "")
                     .icon(Icon::Close)
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .tooltip(locale.text(Text::CloseNotice))
                     .on_press(cx.listener(move |this, (), _, cx| {
-                        tracing::debug!(event = "desktop.retained_notice_hidden", ?source, %code);
-                        this.feedback.mute_refresh(source);
-                        cx.notify();
+                        if let Runtime::Native(session) = &this.runtime {
+                            this.feedback.refreshes.dismiss(session.model(cx), id);
+                            cx.notify();
+                        }
                     })),
             )
+    }
+
+    fn retained_retry_button(label: Text, cx: &Context<Self>) -> Button {
+        Button::new("retry-retained-scan", language(cx).text(label))
+            .style(ButtonStyle::Quiet)
+            .compact()
+            .on_press(cx.listener(|this, (), _, cx| {
+                // An identical failure may produce no snapshot. A manual retry
+                // should reveal the last result until the scan really recovers.
+                this.feedback.refreshes.reset_retained();
+                if this.refresh_retained_receives(cx) {
+                    this.notify(Text::RetainedScanRequested, cx);
+                }
+                cx.notify();
+            }))
     }
 }
 
@@ -210,64 +212,4 @@ fn should_recheck_preferences(previous: &Model, current: &Model) -> bool {
             .or_else(|| previous.operations.iter().find(|old| old.id == op.id));
         !prior.is_some_and(passed_config)
     })
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum RuntimeNotice<'a> {
-    Closed(&'a str),
-    Refresh(RefreshSource, &'a Failure),
-}
-
-fn same_failure(left: &Failure, right: &Failure) -> bool {
-    left == right || (left.config_failure.is_some() && left.config_failure == right.config_failure)
-}
-
-fn select_runtime_notices<'a>(
-    model: &'a Model,
-    page: Page,
-    section: SettingsSection,
-    rendered_config: Option<&ConfigFailure>,
-    shown: &[Option<&Failure>],
-) -> Vec<RuntimeNotice<'a>> {
-    let mut notices = Vec::new();
-    if let Connection::Closed(Err(error)) = &model.connection {
-        notices.push(RuntimeNotice::Closed(error));
-    }
-    for (&source, failure) in &model.refresh_failures {
-        let relevant = match source {
-            RefreshSource::Preferences => matches!(page, Page::Share | Page::Settings),
-            RefreshSource::AccountSelection | RefreshSource::AccountView => {
-                page == Page::Share
-                    || (page == Page::Settings && section == SettingsSection::Account)
-            }
-            RefreshSource::RetainedRequest | RefreshSource::RetainedScan => {
-                matches!(page, Page::Receive | Page::Transfers)
-            }
-        };
-        // A rejected refresh request has no new scan result. Offer one retry for both.
-        if source == RefreshSource::RetainedScan
-            && model
-                .refresh_failures
-                .contains_key(&RefreshSource::RetainedRequest)
-        {
-            continue;
-        }
-        // A modal showing progress owns no error. Suppress only the exact
-        // diagnostic rendered elsewhere, leaving its lifetime with its source.
-        if !relevant
-            || rendered_config.is_some_and(|c| failure.config_failure.as_deref() == Some(c))
-            || shown
-                .iter()
-                .flatten()
-                .any(|other| same_failure(other, failure))
-            || notices.iter().any(|notice| {
-                matches!(notice,
-                RuntimeNotice::Refresh(_, other) if same_failure(other, failure))
-            })
-        {
-            continue;
-        }
-        notices.push(RuntimeNotice::Refresh(source, failure));
-    }
-    notices
 }

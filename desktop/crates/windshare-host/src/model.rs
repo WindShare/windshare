@@ -19,7 +19,7 @@ pub use share::{
 use crate::Setup;
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -205,7 +205,7 @@ pub struct Model {
     /// queued for the host and awaiting their reply.
     pub pending_receive_starts: HashMap<u64, PendingReceiveStart>,
     pub action_events: crate::ActionEvents,
-    pub refresh_failures: BTreeMap<crate::RefreshSource, Failure>,
+    pub refresh_failures: crate::RefreshFailures,
     pub account_request: crate::AccountRequest,
     pub supershare_request: crate::SuperShareRequest,
     pub setup_request: crate::SetupRequest,
@@ -230,7 +230,7 @@ impl Default for Model {
             stopping_operations: HashSet::new(),
             pending_receive_starts: HashMap::new(),
             action_events: crate::ActionEvents::default(),
-            refresh_failures: BTreeMap::new(),
+            refresh_failures: crate::RefreshFailures::default(),
             account_request: crate::AccountRequest::Idle,
             supershare_request: crate::SuperShareRequest::default(),
             setup_request: crate::SetupRequest::Idle,
@@ -247,18 +247,6 @@ impl Default for Model {
 }
 
 impl Model {
-    pub(crate) fn set_refresh_failure(
-        &mut self,
-        source: crate::RefreshSource,
-        error: Option<Failure>,
-    ) {
-        if let Some(error) = error {
-            self.refresh_failures.insert(source, error);
-        } else {
-            self.refresh_failures.remove(&source);
-        }
-    }
-
     pub fn has_pending_receive_start(&self, share_instance: &str, target_path: &str) -> bool {
         !share_instance.is_empty()
             && !target_path.is_empty()
@@ -552,7 +540,7 @@ impl Model {
         self.sender_trace = snapshot.sender_trace;
         self.receive_session = snapshot.receive_session;
         self.receives = snapshot.receives;
-        self.set_refresh_failure(
+        self.refresh_failures.update(
             crate::RefreshSource::RetainedScan,
             snapshot.retained_scan_error,
         );

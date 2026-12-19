@@ -36,7 +36,7 @@ fn only_the_matching_reply_clears_a_refresh_failure_even_without_a_new_revision(
     assert!(controller.receive_refresh_retained("root".into()));
     deliver(2, unavailable.clone());
     let failed = controller.model();
-    assert_eq!(failed.refresh_failures.len(), 3);
+    assert_eq!(failed.refresh_failures.active().len(), 3);
     assert!(failed.action_events.latest().is_none());
 
     controller.refresh_preferences();
@@ -57,7 +57,7 @@ fn only_the_matching_reply_clears_a_refresh_failure_even_without_a_new_revision(
     controller.refresh_preferences();
     deliver(6, json!({"snapshot":snapshot}));
     let confirmed = controller.model();
-    assert_eq!(confirmed.refresh_failures.len(), 1);
+    assert_eq!(confirmed.refresh_failures.active().len(), 1);
     assert!(
         confirmed
             .refresh_failures
@@ -69,6 +69,45 @@ fn only_the_matching_reply_clears_a_refresh_failure_even_without_a_new_revision(
     );
     assert!(controller.model().refresh_failures.is_empty());
     assert_eq!(controller.model().action_events, confirmed.action_events);
+}
+
+#[test]
+fn account_view_failure_identity_survives_progress_but_not_recovery() {
+    let (controller, _) = test_controller();
+    let mut pending = BTreeMap::new();
+    let submit_view = |id: u64, visible: bool| {
+        let mut pending = BTreeMap::from([(
+            id,
+            Request {
+                id: id.to_string(),
+                command: Command::SetAccountView {
+                    account_view_visible: visible,
+                },
+            },
+        )]);
+        let mut reply = json!({"version":1, "id":id.to_string()});
+        if visible {
+            reply["error"] = json!({"code":"request_rejected","message":"unavailable"});
+        }
+        receive(&controller.shared, &mut pending, &reply.to_string()).unwrap();
+    };
+    let failure_id = || {
+        let model = controller.model();
+        let (source, failure) = model.refresh_failures.active().next().unwrap();
+        assert_eq!(source, RefreshSource::AccountView);
+        failure.id
+    };
+    submit_view(1, true);
+    let first = failure_id();
+    let progress =
+        json!({"version":1,"snapshot":{"session_id":"session-1","revision":1,"shares":[]}});
+    receive(&controller.shared, &mut pending, &progress.to_string()).unwrap();
+    assert_eq!(first, failure_id());
+    submit_view(2, false);
+    assert!(controller.model().refresh_failures.is_empty());
+    submit_view(3, true);
+    assert_ne!(first, failure_id());
+    assert!(controller.model().action_events.latest().is_none());
 }
 
 #[test]

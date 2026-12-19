@@ -5,8 +5,7 @@ use super::{ErrorAlert, ShellFeedback};
 use crate::{localization::Language, model::Page};
 use std::cell::Cell;
 use windshare_host::{
-    ActionEvent, ActionEvents, DownloadOrigin, Failure, HostAction, Model, RefreshSource,
-    ShareState,
+    ActionEvent, ActionEvents, DownloadOrigin, Failure, HostAction, Model, ShareState,
 };
 
 #[cfg(test)]
@@ -348,7 +347,7 @@ impl ShellFeedback {
     }
 
     pub fn download_directory_changed(&mut self) {
-        self.muted_refreshes.clear();
+        self.refreshes.reset_retained();
         let session = self.receive_focus.session();
         self.host_failures.retain(|entry| {
             entry.error.code != "invalid_destination"
@@ -361,19 +360,8 @@ impl ShellFeedback {
         });
     }
 
-    pub fn mute_refresh(&mut self, source: RefreshSource) {
-        self.muted_refreshes.insert(source);
-    }
-
-    pub fn refresh_muted(&self, source: RefreshSource) -> bool {
-        self.muted_refreshes.contains(&source)
-    }
-
     pub fn reconcile_host(&mut self, previous: &Model, current: &Model) {
-        self.muted_refreshes.retain(|source| {
-            current.refresh_failures.contains_key(source)
-                && previous.refresh_failures.get(source) == current.refresh_failures.get(source)
-        });
+        self.refreshes.reconcile(current);
         self.observe_receive_session(current);
         self.apply_host_events(current.action_events.since(&previous.action_events));
         self.host_failures
