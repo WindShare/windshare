@@ -24,7 +24,7 @@ func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
 		status int
 		code   FailureCode
 	}{
-		{"email_recipient_rejected", http.StatusBadRequest, FailureEmailRecipientRejected},
+		{"email_delivery_refused", http.StatusBadRequest, FailureEmailDeliveryRefused},
 		{"email_delivery_unavailable", http.StatusServiceUnavailable, FailureEmailDeliveryUnavailable},
 		{"email_delivery_timeout", http.StatusGatewayTimeout, FailureEmailDeliveryTimeout},
 	} {

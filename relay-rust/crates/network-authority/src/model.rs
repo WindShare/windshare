@@ -299,7 +299,7 @@ pub enum Fault {
     EmailCodeIncorrect,
     EmailCodeRejected,
     PublicMailRequired,
-    EmailRecipientRejected,
+    EmailDeliveryRefused,
     EmailDeliveryUnavailable,
     EmailDeliveryTimeout,
     RegistrationUnavailable,

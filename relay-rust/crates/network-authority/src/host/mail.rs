@@ -54,7 +54,10 @@ impl SendFailure {
             "E_EMAIL_SENDING_NOT_READY" => MailFailureReason::NotReady,
             "E_DAILY_LIMIT_EXCEEDED" => MailFailureReason::DailyLimit,
             "E_RATE_LIMIT_EXCEEDED" => MailFailureReason::RateLimit,
-            "E_RECIPIENT_NOT_ALLOWED" | "E_RECIPIENT_SUPPRESSED" => MailFailureReason::Recipient,
+            // The binding can restrict destinations and suppression can apply to the
+            // sender. Neither code identifies a bad inbox or proves a global outage.
+            "E_RECIPIENT_NOT_ALLOWED" => MailFailureReason::DeliveryNotAllowed,
+            "E_RECIPIENT_SUPPRESSED" => MailFailureReason::AddressSuppressed,
             "E_INTERNAL_SERVER_ERROR" => MailFailureReason::ServiceUnavailable,
             _ => MailFailureReason::Rejected,
         }
@@ -267,9 +270,10 @@ impl NetworkAuthority {
                 (Route::Registration, _) if applied_block.is_some() => {
                     Fault::RegistrationUnavailable
                 }
-                (Route::Registration | Route::Profile, MailFailureReason::Recipient) => {
-                    Fault::EmailRecipientRejected
-                }
+                (
+                    Route::Registration | Route::Profile,
+                    MailFailureReason::DeliveryNotAllowed | MailFailureReason::AddressSuppressed,
+                ) => Fault::EmailDeliveryRefused,
                 (_, MailFailureReason::Timeout) => Fault::EmailDeliveryTimeout,
                 _ => Fault::EmailDeliveryUnavailable,
             };

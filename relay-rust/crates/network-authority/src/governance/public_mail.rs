@@ -70,7 +70,8 @@ pub enum MailFailureReason {
     NotReady,
     RateLimit,
     DailyLimit,
-    Recipient,
+    DeliveryNotAllowed,
+    AddressSuppressed,
     ServiceUnavailable,
     Rejected,
     #[serde(untagged)]
@@ -171,7 +172,7 @@ pub fn save_failure(
             tracing::debug!(event = "stale_mail_refusal", generation, ?reason);
         }
     }
-    // A later recipient failure may change diagnostics, never the active block.
+    // A later delivery failure may change diagnostics, never the active block.
     save(store, &key(FAILURE_PREFIX, &fingerprint), &failure)?;
     Ok(applied_block)
 }

@@ -218,7 +218,7 @@ messages! {
     EmailDeliveryTimeout => ("Sending timed out. Ignore any code from this request.", "发送超时。如果收到本次验证码，请忽略。"),
     EmailResendTimeout => ("The resend timed out. Ignore any code from this request. You can try your previous code.", "重发超时，请忽略本次验证码。可尝试之前的验证码。"),
     EmailRegistrationUnavailable => ("Email registration is temporarily unavailable.", "邮箱注册暂时不可用。"),
-    EmailRecipientRejected => ("We couldn’t send a code to this address. Try another email address.", "无法向这个邮箱发送验证码，请换个邮箱。"),
+    EmailDeliveryRefused => ("We couldn’t send a code to this address. Check the address or try again later.", "未能向该邮箱发送验证码。请核对邮箱地址或稍后重试。"),
     EmailDeliveryUnavailable => ("The verification email could not be sent.", "验证码邮件暂时无法发送。"),
     EmailResendUnavailable => ("A new code couldn’t be sent. You can try your previous code.", "暂时无法发送新验证码，可尝试之前的验证码。"),
     ProfileEmailSaved => ("Email verified and saved", "邮箱已验证并保存"),

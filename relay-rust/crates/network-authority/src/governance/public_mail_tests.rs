@@ -71,14 +71,21 @@ fn global_refusal_preserves_the_policy_and_issued_codes_but_requires_a_fresh_pub
         Some(ConfigurationFault::Plan)
     );
     assert_eq!(
-        record(&mut authority, generation, MailFailureReason::Recipient),
+        record(
+            &mut authority,
+            generation,
+            MailFailureReason::AddressSuppressed
+        ),
         None
     );
     let snapshot = authority.console(&admin).unwrap();
     assert_eq!(snapshot["registration_mode"], "email");
     assert_eq!(snapshot["mail"]["verified_at"], DAY_SECONDS);
     assert_eq!(snapshot["mail"]["delivery"]["reason"], "plan");
-    assert_eq!(snapshot["last_mail_failure"]["reason"], "recipient");
+    assert_eq!(
+        snapshot["last_mail_failure"]["reason"],
+        "address_suppressed"
+    );
     assert!(matches!(
         authority
             .register("next", registration(2))
@@ -158,7 +165,7 @@ fn reselecting_a_sender_keeps_its_history_but_not_its_qualification_or_old_test(
 }
 
 #[test]
-fn transient_and_recipient_failures_leave_public_delivery_eligible() {
+fn failures_without_a_confirmed_configuration_fault_leave_public_delivery_eligible() {
     let (mut authority, admin) = setup();
     let generation = authority.active_sender().unwrap().generation;
     for reason in [
@@ -166,7 +173,8 @@ fn transient_and_recipient_failures_leave_public_delivery_eligible() {
         MailFailureReason::DailyLimit,
         MailFailureReason::Timeout,
         MailFailureReason::NotReady,
-        MailFailureReason::Recipient,
+        MailFailureReason::DeliveryNotAllowed,
+        MailFailureReason::AddressSuppressed,
         MailFailureReason::Rejected,
         MailFailureReason::ServiceUnavailable,
     ] {

@@ -162,7 +162,7 @@ func TestRefusedDeliveryRequiresLiveCode(t *testing.T) {
 		withoutCode RecoveryAction
 	}{
 		{"email_delivery_timeout", http.StatusGatewayTimeout, RequestEmailCode},
-		{"email_recipient_rejected", http.StatusBadRequest, RequestEmailCode},
+		{"email_delivery_refused", http.StatusBadRequest, RequestEmailCode},
 		{"email_delivery_unavailable", http.StatusServiceUnavailable, RetryLater},
 		{"registration_unavailable", http.StatusServiceUnavailable, RetryLater},
 	} {

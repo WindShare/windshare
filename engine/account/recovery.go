@@ -344,7 +344,7 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 		switch receipt.Code {
 		case FailureEmailDeliveryUnavailable:
 			return receipt.refusedDelivery(current, RetryLater)
-		case FailureEmailRecipientRejected, FailureEmailDeliveryTimeout:
+		case FailureEmailDeliveryRefused, FailureEmailDeliveryTimeout:
 			return receipt.refusedDelivery(current, RequestEmailCode)
 		}
 	}

@@ -69,7 +69,7 @@ const fn primary_text(failure: AccountIssue, page: AccountPage) -> Text {
         Code::InvalidEmail => Text::InvalidEmail,
         Code::UnsupportedEmail => Text::UnsupportedEmail,
         Code::RegistrationUnavailable => Text::EmailRegistrationUnavailable,
-        Code::EmailRecipientRejected => Text::EmailRecipientRejected,
+        Code::EmailDeliveryRefused => Text::EmailDeliveryRefused,
         Code::EmailDeliveryUnavailable => Text::EmailDeliveryUnavailable,
         Code::EmailDeliveryTimeout => Text::EmailDeliveryTimeout,
         Code::AccountDenied => Text::AccountDenied,
@@ -143,7 +143,11 @@ fn format_issue_message(
             Text::AccountLoginBlocked
         }
         Code::EmailDeliveryTimeout if code_available => Text::EmailResendTimeout,
-        Code::RegistrationUnavailable | Code::EmailDeliveryUnavailable if code_available => {
+        Code::RegistrationUnavailable
+        | Code::EmailDeliveryUnavailable
+        | Code::EmailDeliveryRefused
+            if code_available =>
+        {
             Text::EmailResendUnavailable
         }
         Code::AccountSetupChanged if editing_address && code_available => {
@@ -190,8 +194,7 @@ fn format_issue_message(
         // It may belong to a different mailbox than the current draft.
         if matches!(page, AccountPage::Email(..))
             && (action == Recovery::EnterEmailCode
-                || issue.code == Code::EmailRecipientRejected
-                    && action == Recovery::RequestEmailCode)
+                || issue.code == Code::EmailDeliveryRefused && action == Recovery::RequestEmailCode)
         {
             return message;
         }

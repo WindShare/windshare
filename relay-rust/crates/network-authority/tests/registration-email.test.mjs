@@ -175,18 +175,19 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.deepEqual(restricted.mail, receipt.mail);
   assert.equal(restricted.registration_mode, 'email');
   assert.ok(restricted.last_mail_failure.at >= receipt.mail.verified_at);
-  assert.ok(['recipient', 'rejected'].includes(restricted.last_mail_failure.reason));
+  assert.ok(['delivery_not_allowed', 'rejected'].includes(restricted.last_mail_failure.reason));
 
-  const transient = [
-    ['E_RECIPIENT_SUPPRESSED', 'recipient', 400, 'email_recipient_rejected'],
+  const nonBlocking = [
+    ['E_RECIPIENT_NOT_ALLOWED', 'delivery_not_allowed', 400, 'email_delivery_refused'],
+    ['E_RECIPIENT_SUPPRESSED', 'address_suppressed', 400, 'email_delivery_refused'],
     ['E_EMAIL_SENDING_NOT_READY', 'not_ready', 503, 'email_delivery_unavailable'],
     ['E_RATE_LIMIT_EXCEEDED', 'rate_limit', 503, 'email_delivery_unavailable'],
     ['E_DAILY_LIMIT_EXCEEDED', 'daily_limit', 503, 'email_delivery_unavailable'],
   ];
-  worker = await mail.rejectNextSends([...transient.map(([code]) => code), null, 'E_RECIPIENT_PLAN_RESTRICTED']);
+  worker = await mail.rejectNextSends([...nonBlocking.map(([code]) => code), null, 'E_RECIPIENT_PLAN_RESTRICTED']);
   const applicant = name => ({ email: name + '@gmail.com', client_secret: randomBytes(32).toString('base64url') });
-  for (const [index, [, reason, status, kind]] of transient.entries()) {
-    const refusal = await call('/v1/accounts/email', applicant('limited' + index), { status, source: '198.51.100.' + (90 + index) });
+  for (const [index, [, reason, status, kind]] of nonBlocking.entries()) {
+    const refusal = await call('/v1/accounts/email', applicant('limited' + index), { status, source: '198.51.100.' + (89 + index) });
     assert.deepEqual(refusal.value, { kind });
     const state = await policy();
     assert.equal(state.last_mail_failure.reason, reason);

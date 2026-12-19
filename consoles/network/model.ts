@@ -150,7 +150,7 @@ export type SettingsChanges = Partial<Pick<Settings, 'registration' | 'pow_bits'
 }
 type MailConfigurationFault = 'sender' | 'domain_unavailable' | 'domain_not_configured' | 'account_suspended' | 'plan'
 type MailFailureReason = MailConfigurationFault | 'timeout' | 'not_ready' | 'rate_limit' | 'daily_limit'
-  | 'recipient' | 'service_unavailable' | 'rejected'
+  | 'delivery_not_allowed' | 'address_suppressed' | 'service_unavailable' | 'rejected'
 type PublicDelivery =
   | { state: 'needs_test' | 'ready' }
   | { state: 'blocked'; at: number; reason: MailConfigurationFault }

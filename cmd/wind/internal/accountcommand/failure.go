@@ -37,7 +37,7 @@ var failureMessages = map[account.FailureCode]string{
 	account.FailureInvalidEmail:              "Enter a valid email address.",
 	account.FailureUnsupportedEmail:          "This email domain is unsupported. Try another provider.",
 	account.FailureRegistrationUnavailable:   humanoutput.EmailRegistrationUnavailable,
-	account.FailureEmailRecipientRejected:    "Could not send a code to this address. Try another email address.",
+	account.FailureEmailDeliveryRefused:      "Could not send a code to this address.",
 	account.FailureEmailDeliveryUnavailable:  "The verification email could not be sent.",
 	account.FailureEmailDeliveryTimeout:      "Sending timed out. Ignore any code from this request.",
 	account.FailureEmailCodeIncorrect:        "The code is incorrect.",
@@ -117,6 +117,9 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 			message = "New registration codes are temporarily unavailable."
 		}
 		return message + " Try your previous code with " + verifyCommand + "."
+	}
+	if receipt.Code == account.FailureEmailDeliveryRefused && receipt.Recovery == account.RequestEmailCode {
+		message += " Check the address or try again later."
 	}
 	return withRecovery(message, receipt.Recovery, snapshot.RetryAt)
 }

@@ -53,7 +53,7 @@ const (
 	FailureInvalidEmail              FailureCode = "invalid_email"
 	FailureUnsupportedEmail          FailureCode = "unsupported_email"
 	FailureRegistrationUnavailable   FailureCode = "registration_unavailable"
-	FailureEmailRecipientRejected    FailureCode = "email_recipient_rejected"
+	FailureEmailDeliveryRefused      FailureCode = "email_delivery_refused"
 	FailureEmailDeliveryUnavailable  FailureCode = "email_delivery_unavailable"
 	FailureEmailDeliveryTimeout      FailureCode = "email_delivery_timeout"
 	FailureTimeout                   FailureCode = "account_timeout"

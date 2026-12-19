@@ -51,6 +51,10 @@ test('the Worker changes email only after the provider accepts delivery and the 
   assert.equal((await call('/profile/email', { email: 'user@example.org' }, 400, otherSecret, '198.51.100.21')).kind, 'unsupported_email');
   const partner = await call('/profile/email', { email: 'student@PARTNER.EDU' }, 200, otherSecret, '198.51.100.21');
   const partnerCode = await takeCode(partner.address);
+  worker = await mail.rejectNextSends(['E_RECIPIENT_SUPPRESSED']);
+  const refused = await call('/profile/email', { email: partner.address }, 400, otherSecret, '198.51.100.21');
+  assert.deepEqual(refused, { kind: 'email_delivery_refused' });
+  assert.deepEqual(await unread(), []);
   const partnerVerified = await call('/profile/email/verify', {
     email: partner.address, challenge: partner.challenge.id, code: partnerCode,
   }, 200, otherSecret, '198.51.100.21');
