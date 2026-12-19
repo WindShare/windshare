@@ -112,7 +112,7 @@ func fixture(t *testing.T) (*Application, *fakeShare, *atomic.Int32) {
 		cancelSetup:     func(context.Context, string) error { return nil },
 	})
 	t.Cleanup(func() {
-		if err := a.close(); err != nil {
+		if err := a.close().Err; err != nil {
 			t.Error(err)
 		}
 	})
@@ -265,7 +265,7 @@ func TestApplicationReportsTaskObservationCapacityDropsOnce(t *testing.T) {
 	admitted(t, a)
 	task.finish()
 	awaitShare(t, a, "operation", func(s Share) bool { return s.Result != nil })
-	if err := a.close(); err != nil {
+	if err := a.close().Err; err != nil {
 		t.Fatal(err)
 	}
 	if got := dropped.Load(); got != 7 {
@@ -298,7 +298,7 @@ func TestWatchCommunityNoticesIncrementsSnapshotAndStopsOnClose(t *testing.T) {
 
 	// Closing must exit watchCommunityNotices cleanly via lifetime without closing notices.
 	done := make(chan error, 1)
-	go func() { done <- a.close() }()
+	go func() { done <- a.close().Err }()
 	select {
 	case err := <-done:
 		if err != nil {

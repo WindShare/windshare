@@ -364,7 +364,7 @@ func (a *Application) beginShutdown() {
 	})
 }
 
-func (a *Application) close() error {
+func (a *Application) close() CloseResult {
 	a.beginShutdown()
 	a.mu.Lock()
 	a.closeReceiveLocked()
@@ -372,20 +372,18 @@ func (a *Application) close() error {
 	// Admission may be returning an engine handle. Join it before closing the
 	// engine so no late worker can escape the application's ownership barrier.
 	a.work.Wait()
-	err := a.deps.close(context.Background())
+	engineErr := a.deps.close(context.Background())
+	result := CloseResult{Released: engineErr == nil, Err: engineErr}
 	a.mu.Lock()
 	if a.setup.State == "cancel_failed" {
-		enrollmentErr := errors.New(a.setup.Error.Message)
-		if err == nil {
-			err = &enrollmentCleanupError{enrollmentErr}
-		} else {
-			err = errors.Join(err, enrollmentErr)
-		}
+		result.Err = errors.Join(engineErr, errors.New(a.setup.Error.Message))
 	}
 	a.mu.Unlock()
 	a.readers.Wait()
-	a.deps.log("host.engine_joined", map[string]string{"error": errorText(err)})
-	return err
+	a.deps.log("host.engine_joined", map[string]any{
+		"session_id": a.sessionID, "released": result.Released, "error": errorText(result.Err),
+	})
+	return result
 }
 
 func (a *Application) closeReceiveLocked() {

@@ -117,7 +117,7 @@ func TestCloseCancelsRedemption(t *testing.T) {
 		t.Fatal("rejected")
 	}
 	<-started
-	if err := app.close(); err != nil {
+	if err := app.close().Err; err != nil {
 		t.Fatal(err)
 	}
 	if app.snapshot().SuperShareRedemption.State != redemptionUnavailable {
@@ -286,7 +286,7 @@ func TestRedemptionValidationAndWatermarkGuards(t *testing.T) {
 		t.Fatalf("calls=%d, want 1", calls.Load())
 	}
 
-	if err := app.close(); err != nil {
+	if err := app.close().Err; err != nil {
 		t.Fatal(err)
 	}
 	closedReply := app.execute(Request{

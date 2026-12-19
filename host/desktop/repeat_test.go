@@ -251,7 +251,7 @@ func officialAccountFixture(t *testing.T, accounts *stubOfficialAccount) (*Appli
 		cancelSetup: func(context.Context, string) error { return nil },
 	})
 	t.Cleanup(func() {
-		if err := a.close(); err != nil {
+		if err := a.close().Err; err != nil {
 			t.Error(err)
 		}
 	})

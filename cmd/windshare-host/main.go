@@ -96,10 +96,10 @@ func stopHost(handle uint64) response {
 		result.Error = "unknown host handle"
 		return result
 	}
-	err := registry.host.Close()
-	result.Released = desktop.ReleasedAfterClose(err)
-	if err != nil {
-		result.Error = err.Error()
+	closed := registry.host.Close()
+	result.Released = closed.Released
+	if closed.Err != nil {
+		result.Error = closed.Err.Error()
 	}
 	registry.host = nil
 	return result
