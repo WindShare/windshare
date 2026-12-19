@@ -1,5 +1,6 @@
 use crate::{
     desktop::Desktop,
+    feedback::{DownloadSummary, ToastMessage},
     localization::Text,
     model::{Action, Page},
 };
@@ -13,18 +14,55 @@ use windshare_ui::Icon;
 mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TransferNotice {
+enum TransferNotice<'a> {
     Started,
-    Completed,
+    Completed(&'a str),
     Partial,
     Failed,
 }
 
-fn transfer_notice(
+#[derive(Debug, Default, PartialEq, Eq)]
+enum DownloadFeedback<'a> {
+    #[default]
+    None,
+    Single(TransferNotice<'a>),
+    Summary(DownloadSummary),
+}
+
+impl<'a> DownloadFeedback<'a> {
+    // The host sorts rows by urgency. A later row must not hide an earlier failure.
+    // Only a lone completion has an unambiguous folder to reveal.
+    fn include(&mut self, notice: TransferNotice<'a>) {
+        match self {
+            Self::None | Self::Single(TransferNotice::Started) => *self = Self::Single(notice),
+            _ if notice == TransferNotice::Started => {}
+            Self::Single(first) => {
+                let mut summary = DownloadSummary::default();
+                first.count_into(&mut summary);
+                notice.count_into(&mut summary);
+                *self = Self::Summary(summary);
+            }
+            Self::Summary(summary) => notice.count_into(summary),
+        }
+    }
+}
+
+impl TransferNotice<'_> {
+    const fn count_into(self, summary: &mut DownloadSummary) {
+        match self {
+            Self::Started => {}
+            Self::Completed(_) => summary.completed += 1,
+            Self::Partial => summary.partial += 1,
+            Self::Failed => summary.failed += 1,
+        }
+    }
+}
+
+fn transfer_notice<'a>(
     prior: Option<&ReceiveTransfer>,
-    transfer: &ReceiveTransfer,
+    transfer: &'a ReceiveTransfer,
     accepted: bool,
-) -> Option<TransferNotice> {
+) -> Option<TransferNotice<'a>> {
     let was_active = prior.is_some_and(ReceiveTransfer::is_active);
     // A refused discard restores the previous terminal state while the user
     // reviews the prompt. That state is not the outcome of a new download.
@@ -42,7 +80,9 @@ fn transfer_notice(
         return None;
     }
     match transfer.state {
-        ReceiveTransferState::Completed => Some(TransferNotice::Completed),
+        ReceiveTransferState::Completed => {
+            Some(TransferNotice::Completed(transfer.reveal_target()))
+        }
         ReceiveTransferState::Partial => Some(TransferNotice::Partial),
         ReceiveTransferState::Failed => Some(TransferNotice::Failed),
         _ => None,
@@ -62,6 +102,7 @@ impl Desktop {
             .accepted_downloads_since(&previous.action_events)
             .map(|(_, transfer_id)| transfer_id)
             .collect();
+        let mut feedback = DownloadFeedback::default();
         for (index, transfer) in current.receives.iter().enumerate() {
             // Progress snapshots normally keep the same order, including long histories.
             let prior = previous
@@ -87,61 +128,36 @@ impl Desktop {
             ) else {
                 continue;
             };
-            if self.page == Page::Transfers {
-                continue;
-            }
-            if notice == TransferNotice::Started {
-                if self.page != Page::Receive
-                    && self.receive_ui.inline_transfer_op.as_ref() != Some(&transfer.operation_id)
-                {
-                    self.notify_transfer_action(Text::DownloadStartedToast, cx);
-                }
-                continue;
-            }
-            let viewing_inline = self.page == Page::Receive
-                && self.overlays.is_empty()
-                && current.receive_session.as_ref().is_some_and(|session| {
-                    session.single_file.is_some()
-                        && self
-                            .find_inline_single_file_transfer(current, session)
-                            .is_some_and(|inline| inline.operation_id == transfer.operation_id)
-                });
-            let viewing_receive_dock = self.page == Page::Receive
-                && self.overlays.is_empty()
-                && current.receive_session.as_ref().is_some_and(|session| {
-                    session.single_file.is_none()
-                        && !session.share_instance.is_empty()
-                        && session.share_instance == transfer.share_instance
-                        && !transfer.retained
-                        && !self
-                            .receive_ui
-                            .is_dock_transfer_dismissed(&transfer.operation_id)
-                });
-            if viewing_inline || viewing_receive_dock {
-                continue;
-            }
-            match notice {
-                TransferNotice::Completed => {
-                    // An inline completion must not retarget an existing toast.
-                    self.last_completed_receive_path = Some(transfer.reveal_target().to_owned());
-                    self.notify_with_action(
-                        Text::DownloadCompletedToast,
-                        Some((Text::OpenFolder, Icon::Folder, Action::RevealLastReceived)),
-                        cx,
-                    );
-                }
-                TransferNotice::Partial => {
-                    self.notify_transfer_action(Text::DownloadPartialToast, cx);
-                }
-                TransferNotice::Failed => {
-                    self.notify_transfer_action(Text::DownloadFailedToast, cx);
-                }
-                TransferNotice::Started => {}
+            if self.should_notify_transfer(current, transfer, notice) {
+                feedback.include(notice);
             }
         }
-    }
-
-    fn notify_transfer_action(&mut self, message: Text, cx: &mut Context<Self>) {
+        let message = match feedback {
+            DownloadFeedback::None => return,
+            DownloadFeedback::Single(TransferNotice::Completed(target)) => {
+                self.last_completed_receive_path = Some(target.to_owned());
+                self.notify_with_action(
+                    Text::DownloadCompletedToast,
+                    Some((Text::OpenFolder, Icon::Folder, Action::RevealLastReceived)),
+                    cx,
+                );
+                return;
+            }
+            DownloadFeedback::Single(TransferNotice::Started) => Text::DownloadStartedToast.into(),
+            DownloadFeedback::Single(TransferNotice::Partial) => Text::DownloadPartialToast.into(),
+            DownloadFeedback::Single(TransferNotice::Failed) => Text::DownloadFailedToast.into(),
+            DownloadFeedback::Summary(summary) => {
+                tracing::debug!(
+                    event = "desktop.download_results_grouped",
+                    session_id = ?current.session_id,
+                    revision = current.revision,
+                    completed = summary.completed,
+                    partial = summary.partial,
+                    failed = summary.failed,
+                );
+                ToastMessage::DownloadSummary(summary)
+            }
+        };
         self.notify_with_action(
             message,
             Some((
@@ -151,5 +167,36 @@ impl Desktop {
             )),
             cx,
         );
+    }
+
+    fn should_notify_transfer(
+        &self,
+        current: &Model,
+        transfer: &ReceiveTransfer,
+        notice: TransferNotice<'_>,
+    ) -> bool {
+        if self.page == Page::Transfers {
+            return false;
+        }
+        if notice == TransferNotice::Started {
+            return self.page != Page::Receive
+                && self.receive_ui.inline_transfer_op.as_ref() != Some(&transfer.operation_id);
+        }
+        if self.page != Page::Receive || !self.overlays.is_empty() {
+            return true;
+        }
+        let Some(session) = &current.receive_session else {
+            return true;
+        };
+        if session.single_file.is_some() {
+            return self
+                .find_inline_single_file_transfer(current, session)
+                .is_none_or(|inline| inline.operation_id != transfer.operation_id);
+        }
+        session.share_instance.is_empty()
+            || session.share_instance != transfer.share_instance
+            || self
+                .receive_ui
+                .is_dock_transfer_dismissed(&transfer.operation_id)
     }
 }

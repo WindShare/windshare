@@ -40,10 +40,49 @@ pub enum ToastAnchor {
     ExplorerList,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DownloadSummary {
+    pub completed: usize,
+    pub partial: usize,
+    pub failed: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ToastMessage {
+    Text(Text),
+    DownloadSummary(DownloadSummary),
+}
+
+impl From<Text> for ToastMessage {
+    fn from(value: Text) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl ToastMessage {
+    const fn icon(self) -> Icon {
+        match self {
+            Self::Text(Text::DownloadFailedToast | Text::DownloadPartialToast) => Icon::Alert,
+            Self::DownloadSummary(summary) if summary.partial > 0 || summary.failed > 0 => {
+                Icon::Alert
+            }
+            Self::Text(Text::RetainedScanRequested) => Icon::Refresh,
+            _ => Icon::Check,
+        }
+    }
+
+    fn label(self, locale: Language) -> gpui::SharedString {
+        match self {
+            Self::Text(text) => locale.text(text).into(),
+            Self::DownloadSummary(summary) => locale.download_summary(summary).into(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Toast {
     pub id: usize,
-    pub message: Text,
+    pub message: ToastMessage,
     pub action: Option<(Text, Icon, Action)>,
 }
 
@@ -192,9 +231,9 @@ impl ShellFeedback {
         self.local_error.as_ref()
     }
 
-    pub const fn show_toast(
+    pub fn show_toast(
         &mut self,
-        message: Text,
+        message: impl Into<ToastMessage>,
         action: Option<(Text, Icon, Action)>,
         notifications_enabled: bool,
     ) -> Option<(usize, Duration)> {
@@ -210,7 +249,7 @@ impl ShellFeedback {
         });
         self.toast = Some(Toast {
             id,
-            message,
+            message: message.into(),
             action,
         });
         Some((id, duration))
@@ -286,7 +325,7 @@ impl Desktop {
 
     pub fn notify_with_action(
         &mut self,
-        message: Text,
+        message: impl Into<ToastMessage>,
         action: Option<(Text, Icon, Action)>,
         cx: &mut Context<Self>,
     ) {
@@ -522,11 +561,7 @@ impl Desktop {
     ) -> impl IntoElement {
         let locale = language(cx);
         let has_action = toast.action.is_some();
-        let symbol = match toast.message {
-            Text::DownloadFailedToast | Text::DownloadPartialToast => Icon::Alert,
-            Text::RetainedScanRequested => Icon::Refresh,
-            _ => Icon::Check,
-        };
+        let symbol = toast.message.icon();
         let reduce_motion = cx.reduce_motion();
         let reveal_ms = if reduce_motion { 1 } else { FEEDBACK_REVEAL_MS };
         row()
@@ -554,7 +589,7 @@ impl Desktop {
                     .child(icon(symbol, 18.).text_color(theme.accent_text()))
                     .child(
                         theme
-                            .label(locale.text(toast.message), 15.)
+                            .label(toast.message.label(locale), 15.)
                             .min_w_0()
                             .text_color(theme.accent_text()),
                     ),
