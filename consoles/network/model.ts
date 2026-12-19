@@ -219,7 +219,13 @@ export interface Activity {
   total: RequestCounts
   services: (RequestCounts & { service: Service })[]
 }
+export interface DailyRelayUsage {
+  day: number
+  bytes: string
+  accounts: number
+}
 export interface Overview {
+  daily_relay_usage: DailyRelayUsage[] | null
   directory: Publication
   activity: Activity
   account_count: number

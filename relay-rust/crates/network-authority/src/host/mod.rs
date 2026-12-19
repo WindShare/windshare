@@ -77,8 +77,16 @@ struct Instance {
 }
 
 impl Instance {
-    fn report(&self) -> serde_json::Value {
-        serde_json::json!(self.activity.borrow().report(now_seconds()))
+    fn add_metrics(&self, snapshot: &mut serde_json::Value, database: &Database) {
+        let now = now_seconds();
+        snapshot["activity"] = serde_json::json!(self.activity.borrow().report(now));
+        snapshot["daily_relay_usage"] = match crate::usage::daily::report(database, now) {
+            Ok(days) => serde_json::json!(days),
+            Err(error) => {
+                tracing::warn!(event = "relay_usage_unavailable", %error, now);
+                serde_json::Value::Null
+            }
+        };
     }
 }
 
@@ -97,11 +105,15 @@ pub struct NetworkAuthority {
 }
 impl NetworkAuthority {
     pub(super) fn database(&self) -> anyhow::Result<Database> {
-        let database = Database::new(&self.state);
+        let mut database = Database::new(&self.state);
         if !self.schema_ready.get() {
             // Run table and index DDL once per DO instance outside rollbackable
             // transactions so online requests never run DDL or lose schema setup on abort.
             database.ensure_schema()?;
+            // A failed metrics bootstrap must not block login or ticket issuance.
+            if let Err(error) = crate::usage::daily::initialize(&mut database, now_seconds()) {
+                tracing::warn!(event = "relay_usage_initialization_failed", %error);
+            }
             // Bindings are immutable for this instance. Observe a rotation even
             // if the first request under the new sender never asks for email.
             if let Ok(mailer) = &self.mailer {

@@ -50,7 +50,7 @@ fn overlapping_nodes_and_late_reports_charge_the_wall_clock_union_once() {
         reply(&mut authority, &request);
         authority.store.put_count - before
     };
-    assert_eq!(submit(0, 1, vec![record(10, 70, 80), record(20, 0, 60)]), 2);
+    assert_eq!(submit(0, 1, vec![record(10, 70, 80), record(20, 0, 60)]), 3);
     assert_eq!(submit(1, 1, vec![record(0, 30, 75)]), 2);
     // New node sequence must advance even when the daily usage row is already complete.
     assert_eq!(submit(0, 2, vec![record(0, 40, 60)]), 1);

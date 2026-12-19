@@ -1,3 +1,5 @@
+pub mod daily;
+
 use crate::{
     Authority, Environment, Fault, LoadInterval, Node, NodeHeartbeat, Store,
     accounts::DailyUsageRecord,
@@ -148,7 +150,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 self.entitlement_lookup(batch.node, batch.id, &accounts, now)?
             }
             ReportBody::Usage { seq, records } => {
-                self.charge_usage(batch.node, batch.id, seq, &records, signed)?
+                self.charge_usage(batch.node, batch.id, seq, &records, signed, now)?
             }
             ReportBody::Status {
                 resident_accounts,
@@ -427,6 +429,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         seq: NonZeroU64,
         records: &[UsageRecord],
         signed: &[u8],
+        now: u64,
     ) -> Result<ReportResult> {
         let (cursor_key, cursor) =
             match self.check_usage_cursor(node, batch_id, seq, signed, false)? {
@@ -473,13 +476,16 @@ impl<R: Store, E: Environment> Authority<R, E> {
         } else {
             None
         };
+        let mut totals = daily::BatchTotals::new(now);
         for ((account, day), (bytes, intervals)) in charges {
             let reported_seconds: u64 = intervals.iter().map(|i| i.seconds()).sum();
             let usage_key = format!("{}/{day}", key("usage", &account));
             let mut usage = load::<DailyUsageRecord>(&self.store, &usage_key)?.unwrap_or_default();
             let previous = usage.priority_seconds;
+            let previous_bytes = usage.bytes;
             if usage.charge(bytes, intervals)? {
                 save(&mut self.store, &usage_key, &usage)?;
+                totals.record(day, previous_bytes, bytes);
             }
             if reported_seconds > 0
                 && let Some(policy) = &limits
@@ -499,6 +505,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 );
             }
         }
+        let summary_days = totals.apply(&mut self.store)?;
         // Keep a single per-node cursor so delayed head-of-line retries stay
         // idempotent without accumulating unbounded per-batch rows.
         save(&mut self.store, &cursor_key, &cursor)?;
@@ -508,6 +515,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             batch = ?batch_id,
             seq = cursor.seq,
             records = records.len(),
+            summary_days,
             duplicate = false,
         );
         Ok(ReportResult::UsageReceived {

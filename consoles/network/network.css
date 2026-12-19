@@ -20,7 +20,7 @@
   --inset: clamp(.8rem, 1.6vw, 1.25rem);
   font-size: .84rem; font-variant-numeric: tabular-nums;
 }
-.fleet-overview ~ .fleet-breakdown { border-top: 1px solid var(--line); }
+.fleet-breakdown:not(:first-child) { border-top: 1px solid var(--line); }
 .fleet-breakdown summary {
   display: flex; align-items: baseline; flex-wrap: wrap; gap: .45rem clamp(1rem, 3vw, 2rem);
   min-height: 2.8rem; padding: .75rem var(--inset); color: var(--muted); cursor: pointer;
@@ -40,6 +40,15 @@
 .breakdown-table th:first-child { text-align: start; }
 .breakdown-table thead th:first-child { border-start-start-radius: .55rem; }
 .breakdown-table thead th:last-child { border-start-end-radius: .55rem; }
+.usage-table td > div { display: flex; align-items: center; justify-content: end; gap: 1rem; }
+.usage-table svg { flex: 1; min-width: 0; height: .4rem; fill: var(--accent); background: var(--surface-muted); border-radius: .2rem; }
+.usage-table .byte-value { min-width: 11ch; }
+.usage-table th:first-child, .usage-table td:last-child { width: 22%; }
+@media (max-width: 36rem) {
+  .usage-table :is(th, td) { padding-inline: .24rem; font-size: .79rem; }
+  .usage-table svg { display: none; }
+  .usage-table th:first-child, .usage-table td:last-child { width: auto; }
+}
 .zone-status { display: inline-flex; align-items: center; gap: .32rem; flex-wrap: wrap; }
 .zone-status[data-gap="true"], .zone-status[data-gap="true"] strong { color: var(--warning-ink); }
 .zone-coverage .egress-unit { font-size: .92em; }

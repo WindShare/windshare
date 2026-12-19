@@ -5,6 +5,8 @@ mod account_admin;
 mod block_sync;
 #[path = "contract_vectors_tests.rs"]
 mod contract_vectors;
+#[path = "usage/daily_tests.rs"]
+mod daily_relay_usage;
 #[path = "device_login_tests.rs"]
 mod device_login;
 #[path = "entitlement_snapshot_tests.rs"]

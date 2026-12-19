@@ -320,7 +320,7 @@ fn admin_routes(
             let mut value = authority.console(&session)?;
             value["csrf"] = csrf(&session).into();
             value["directory"] = directory;
-            value["activity"] = instance.report();
+            instance.add_metrics(&mut value, &authority.store);
             value
         }
         Admin::VerifyPublicMail => {
@@ -395,7 +395,7 @@ fn admin_nodes(
     let directory = super::fleet::console(authority, env)?;
     let mut page = serde_json::to_value(authority.node_page(None)?)?;
     page["directory"] = directory;
-    page["activity"] = instance.report();
+    instance.add_metrics(&mut page, &authority.store);
     page["account_count"] = authority.account_count()?.into();
     Ok(page)
 }
