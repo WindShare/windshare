@@ -6,7 +6,8 @@ import { RequestError } from '../../ui/request'
 import { useCopy } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { AuthorityClient } from '../api'
-import { servesRelay, type FleetAction, type NodeDetails } from '../model'
+import { servesRelay } from './health'
+import type { FleetAction, NodeDetails } from '../model'
 
 type PendingAction = { kind: 'disable' | 'remove'; earlyCutoff: boolean; node: NodeDetails }
 

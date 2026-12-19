@@ -95,8 +95,8 @@ impl Store for Memory {
         }
         Ok(())
     }
-    fn prune_registration_proofs(&mut self, kind: ProofKind, now: u64) -> Result<()> {
-        let prefix = format!("{}/", kind.registration_prefix());
+    fn prune_registration_emails(&mut self, now: u64) -> Result<()> {
+        let prefix = format!("{}/", challenges::REGISTRATION_EMAIL_PREFIX);
         for (key, value) in self.scan(&prefix, None)? {
             let proof: serde_json::Value = serde_json::from_str(&value)?;
             if proof["expires_at"]
@@ -109,7 +109,7 @@ impl Store for Memory {
         Ok(())
     }
     fn prune_rate_limits(&mut self, now: u64) -> Result<()> {
-        for prefix in ["throttle/", "creation-source/", "work-issuance-source/"] {
+        for prefix in ["throttle/", "creation-source/"] {
             for (key, value) in self.scan(prefix, None)? {
                 let record: serde_json::Value = serde_json::from_str(&value)?;
                 if record["expires_at"].as_u64().unwrap_or(0) <= now {
@@ -145,6 +145,7 @@ struct Clock {
     next: u64,
     email_delivery_configured: bool,
     peppers: PepperRing,
+    work_issuance: WorkIssuance,
 }
 impl Clock {
     fn reset_now_count(&self) {
@@ -197,6 +198,13 @@ fn listed_node(key: [u8; 32], zone: Zone, region: &str) -> Node {
 }
 
 impl Authority<Memory, Clock> {
+    fn register(&mut self, source: &str, request: Registration) -> Result<Session> {
+        let mut issuance = std::mem::take(&mut self.environment.work_issuance);
+        let outcome = self.register_account(source, request, &mut issuance);
+        self.environment.work_issuance = issuance;
+        outcome
+    }
+
     fn seed_node(&mut self, id: [u8; 32], zone: Zone, region: &str) -> Node {
         let node = listed_node(id, zone, region);
         save(&mut self.store, &key("node", &id), &node).unwrap();
@@ -241,6 +249,7 @@ fn fixture() -> Authority<Memory, Clock> {
             next: 10,
             email_delivery_configured: true,
             peppers: test_peppers(),
+            work_issuance: WorkIssuance::default(),
         },
         signing_fixture(1),
     )

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { authorityBursts, derivePasswordVerifier, fixture } from './local-worker.mjs';
+import { derivePasswordVerifier, edgeLimits, fixture } from './local-worker.mjs';
 
 test('route, session and body checks precede the authority and keep CORS on rejections', async t => {
-  const { mf, worker } = await fixture(t, {}, { testControl: true, burst: 1 });
+  const { mf, worker } = await fixture(t, {}, { testControl: true, limits: { AUTHORITY_BURSTS: 1 } });
   const namespace = await mf.getDurableObjectNamespace('AUTHORITY', 'authority');
   const object = namespace.get(namespace.idFromName('network-authority-v1'));
   const forwarded = async () => (await object.fetch('https://authority/__test/forwarded')).json();
@@ -34,7 +34,7 @@ test('route, session and body checks precede the authority and keep CORS on reje
   assert.equal((await post('/v1/accounts/login')).status, 400);
   const limited = await post('/v1/accounts/login');
   assert.equal(limited.status, 429);
-  assert.equal(limited.headers.get('Retry-After'), String(authorityBursts.simple.period));
+  assert.equal(limited.headers.get('Retry-After'), String(edgeLimits().AUTHORITY_BURSTS.simple.period));
   assert.equal(limited.headers.get('Access-Control-Allow-Origin'), origin);
   assert.equal((await post('/v1/accounts')).status, 400);
   assert.equal(await forwarded(), 2);
@@ -42,7 +42,9 @@ test('route, session and body checks precede the authority and keep CORS on reje
 
 test('an administrator can sign out after the console read budget is exhausted', async t => {
   const messages = [];
-  const { worker } = await fixture(t, {}, { burst: 1, handleStructuredLogs: ({ message }) => messages.push(message) });
+  const { worker } = await fixture(t, {}, {
+    limits: { AUTHORITY_BURSTS: 1 }, handleStructuredLogs: ({ message }) => messages.push(message),
+  });
   const origin = 'https://localhost';
   const headers = { Origin: origin, 'CF-Connecting-IP': '192.0.2.15', 'Content-Type': 'application/json' };
   const username = 'local-operator';

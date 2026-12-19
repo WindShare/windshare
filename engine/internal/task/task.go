@@ -58,7 +58,7 @@ func Start[T any](parent context.Context, config Config[T]) (*Task[T], error) {
 		result: Result[T]{StartedAt: started}, project: config.Project, publish: producer.TryPublish,
 	}
 	current.emit(Lifecycle{State: Running})
-	stopParent := context.AfterFunc(parent, func() { current.Stop(Cancelled) })
+	stopParent := context.AfterFunc(parent, func() { current.Stop(Reason(parent)) })
 	control := Control{
 		ID: config.ID, Now: config.Now, Random: config.Random, Emit: current.emit, Diagnostics: config.Diagnostics,
 		StateChanged: current.notifyChanged,

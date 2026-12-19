@@ -4,7 +4,8 @@ use std::{
 };
 use windshare_activation::{
     Activation, ActivationToken, ForegroundPresentation, IntentId, Phase, Reply, Request,
-    ShareIntent, protocol::PRESENTATION_CAPACITY,
+    ShareIntent,
+    protocol::{PRESENTATION_CAPACITY, SelectionFeedback},
 };
 use windshare_host::{AdmissionError, Controller};
 
@@ -224,6 +225,7 @@ impl<Owner: ShareOwner> Application<Owner> {
                 activation,
                 config,
                 foreground,
+                selection_feedback,
             } => {
                 if instance != self.instance {
                     let message = match activation {
@@ -261,7 +263,12 @@ impl<Owner: ShareOwner> Application<Owner> {
                         message: conflict.to_string(),
                     };
                 }
-                let admission = self.accept_external_locked(&mut state, activation, foreground);
+                let admission = self.accept_external_locked(
+                    &mut state,
+                    activation,
+                    foreground,
+                    selection_feedback,
+                );
                 drop(state);
                 match admission {
                     Ok(()) => Reply::Accepted { instance },
@@ -270,6 +277,9 @@ impl<Owner: ShareOwner> Application<Owner> {
                         SubmissionError::ApplicationClosing
                         | SubmissionError::Admission(AdmissionError::Closing),
                     ) => Reply::Closing,
+                    Err(SubmissionError::Admission(AdmissionError::InvalidSelection(error))) => {
+                        Reply::InvalidSelection { error }
+                    }
                     // With HostClosed the window can still advertise Running. Retrying
                     // would keep probing the same instance until the delivery timeout.
                     Err(error) => Reply::Rejected {
@@ -291,6 +301,7 @@ impl<Owner: ShareOwner> Application<Owner> {
             &mut state,
             Activation::ShareSelection(intent),
             ForegroundPresentation::AlreadyHandled,
+            SelectionFeedback::Window,
         )
     }
 
@@ -301,6 +312,7 @@ impl<Owner: ShareOwner> Application<Owner> {
             &mut state,
             Activation::ShowWindow,
             ForegroundPresentation::Focus,
+            SelectionFeedback::Window,
         )
     }
 
@@ -351,6 +363,7 @@ impl<Owner: ShareOwner> Application<Owner> {
         state: &mut State<Owner>,
         activation: Activation,
         foreground: ForegroundPresentation,
+        selection_feedback: SelectionFeedback,
     ) -> Result<(), SubmissionError> {
         match activation {
             Activation::ShowWindow => {
@@ -369,12 +382,23 @@ impl<Owner: ShareOwner> Application<Owner> {
                 Ok(())
             }
             Activation::ShareSelection(intent) => {
-                match self.admit_share_locked(state, intent, Some(&foreground)) {
-                    // The window owns feedback for a delivered activation. Returning a
-                    // launch failure here would exit on cold start or alert twice over IPC.
-                    Err(
-                        error @ SubmissionError::Admission(AdmissionError::InvalidSelection(_)),
-                    ) => {
+                let id = intent.id;
+                let result = self.admit_share_locked(state, intent, Some(&foreground));
+                let Err(error @ SubmissionError::Admission(AdmissionError::InvalidSelection(_))) =
+                    result
+                else {
+                    return result;
+                };
+                tracing::info!(
+                    event = "activation.selection_rejected",
+                    instance = %self.instance,
+                    intent_id = %id,
+                    reason = error.reason(),
+                    feedback = ?selection_feedback
+                );
+                match selection_feedback {
+                    // Normal launches must stay open and present the error exactly once.
+                    SelectionFeedback::Window => {
                         self.queue_error_locked(
                             state,
                             ActivationError::Submission(error),
@@ -382,7 +406,8 @@ impl<Owner: ShareOwner> Application<Owner> {
                         );
                         Ok(())
                     }
-                    result => result,
+                    // The next independent request can clear a window error before it is drawn.
+                    SelectionFeedback::Sender => Err(error),
                 }
             }
         }
@@ -463,11 +488,22 @@ impl<Owner: ShareOwner> Application<Owner> {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn is_closing(&self) -> bool {
+        matches!(
+            self.state.lock().expect("activation state").lifetime,
+            Lifetime::Closing
+        )
+    }
+
     pub fn begin_shutdown(&self) {
         self.close_locked(&mut self.state.lock().expect("activation state"));
     }
 
     fn close_locked(&self, state: &mut State<Owner>) {
+        if matches!(state.lifetime, Lifetime::Closing) {
+            return;
+        }
         if let Ok(controller) = state.lifetime.local_owner() {
             controller.begin_shutdown();
         }

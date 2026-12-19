@@ -89,7 +89,7 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 	if receipt.Feedback == account.FeedbackRetired && snapshot.Recovery == account.EnterEmailCode {
 		return withRecovery("Use the latest verification email.", snapshot.Recovery, snapshot.RetryAt)
 	}
-	message := describeFailure(receipt.Failure)
+	message := describeFailure(receipt.Failure, receipt.Attempt.Operation)
 	if receipt.Effect == account.LoginNotSaved && !receipt.SelectionChanged {
 		message += " " + unsavedLoginMessage(snapshot)
 	}
@@ -152,16 +152,22 @@ func withRecovery(message string, action account.RecoveryAction, scheduled time.
 	return message
 }
 
-func describeFailure(failure account.Failure) string {
-	message := failureCause(failure)
+func describeFailure(failure account.Failure, operation account.Operation) string {
+	message := failureCause(failure, operation)
 	if failure.Code != account.FailureStorage && failure.Storage.Kind != "" {
 		message += " " + describeStorage(failure.Storage)
 	}
 	return message
 }
 
-func failureCause(failure account.Failure) string {
+func failureCause(failure account.Failure, operation account.Operation) string {
 	switch failure.Code {
+	case account.FailureRateLimited:
+		// A shared network can exhaust the registration limit before a user's first attempt.
+		switch operation {
+		case account.CommandRegister, account.CommandEmail, account.CommandVerify, account.CommandResume:
+			return "Registration is temporarily limited."
+		}
 	case account.FailureStorage:
 		return describeStorage(failure.Storage)
 	case account.FailureUnreachable:

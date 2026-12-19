@@ -18,18 +18,21 @@ type NATPMP struct {
 type pmpToken struct{ Epoch uint32 }
 
 func (p *NATPMP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
-	return p.mapping(ctx, request, r.Lease{}, false)
+	return p.mapping(ctx, request, r.Lease{}, leaseMapping)
 }
 func (p *NATPMP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
-	return p.mapping(ctx, request, lease, false)
+	return p.mapping(ctx, request, lease, leaseMapping)
 }
 func (p *NATPMP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
-	request.Lifetime = 0
-	_, err := p.mapping(ctx, request, lease, true)
+	_, err := p.mapping(ctx, request, lease, deleteMapping)
 	return err
 }
-func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Lease, deleting bool) (r.Lease, error) {
+func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
+		return r.Lease{}, err
+	}
+	seconds, err := op.lifetimeSeconds(request.Lifetime)
+	if err != nil {
 		return r.Lease{}, err
 	}
 	if request.Endpoint.Egress != p.Egress || !request.Endpoint.Local.Addr().Is4() || request.Scope.Remote.IsValid() || !p.Server.Addr().Is4() {
@@ -41,7 +44,7 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	}
 	var externalIP netip.Addr
 	var publicEpoch uint32
-	if !deleting {
+	if op == leaseMapping {
 		response, err := exchange(ctx, request.Endpoint.Local.Addr(), p.Server, []byte{0, 0})
 		if err != nil {
 			return r.Lease{}, err
@@ -62,12 +65,14 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	body := make([]byte, 12)
 	body[1] = opcode
 	binary.BigEndian.PutUint16(body[4:6], request.Endpoint.Local.Port())
-	port := request.Endpoint.Local.Port()
-	if previous.External.IsValid() {
-		port = previous.External.Port()
+	if op == leaseMapping {
+		port := request.Endpoint.Local.Port()
+		if previous.External.IsValid() {
+			port = previous.External.Port()
+		}
+		binary.BigEndian.PutUint16(body[6:8], port)
 	}
-	binary.BigEndian.PutUint16(body[6:8], port)
-	binary.BigEndian.PutUint32(body[8:12], uint32(request.Lifetime/time.Second))
+	binary.BigEndian.PutUint32(body[8:12], seconds)
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err
 	}
@@ -82,7 +87,7 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 		return r.Lease{}, r.ErrInvalidResponse
 	}
 	lifetime := time.Duration(binary.BigEndian.Uint32(response[12:16])) * time.Second
-	if deleting {
+	if op == deleteMapping {
 		if lifetime != 0 {
 			return r.Lease{}, r.ErrInvalidResponse
 		}

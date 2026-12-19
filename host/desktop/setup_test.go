@@ -123,6 +123,65 @@ func TestCancellationDuringAdmissionRemainsQueryableAndCancelsLateTask(t *testin
 	}
 }
 
+func TestShutdownWithdrawsLateAdmissionBeforeEngineClose(t *testing.T) {
+	a, task, _ := fixture(t)
+	entered := make(chan struct{})
+	a.deps.start = func(ctx context.Context, _ engine.ShareRequest) (shareTask, error) {
+		close(entered)
+		// A concurrent engine start may still return a handle after cancellation.
+		<-ctx.Done()
+		return task, nil
+	}
+	a.execute(createRequest())
+	<-entered
+	a.beginShutdown()
+	a.work.Wait()
+	if task.Snapshot().State != engine.TaskStopping {
+		t.Fatal("late share survived shutdown until engine close")
+	}
+	if err := a.close(); err != nil {
+		t.Fatal(err)
+	}
+	if reason := task.Snapshot().Result.StopReason; reason != engine.ApplicationClosed {
+		t.Fatalf("late share stopped with reason %v", reason)
+	}
+}
+
+func TestShutdownWithdrawsLiveSharesBeforeRevokingEnrollment(t *testing.T) {
+	a, task, _ := fixture(t)
+	entered := make(chan struct{})
+	a.deps.setup = func(ctx context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
+		close(entered)
+		<-ctx.Done()
+		return SetupResult{RelayURL: input.RelayURL, receiptID: "pending"}, ctx.Err()
+	}
+	var revoked bool
+	a.deps.cancelSetup = func(context.Context, string) error {
+		revoked = true
+		// An unreachable relay can consume the whole cleanup budget here.
+		if task.Snapshot().State != engine.TaskStopping {
+			t.Error("active share was still serving during enrollment cleanup")
+		}
+		return nil
+	}
+	a.execute(createRequest())
+	admitted(t, a)
+	task.ready()
+	awaitShare(t, a, "operation", func(s Share) bool { return s.State == Sharing })
+	setup := setupRequest()
+	setup.OperationID = ""
+	if reply := a.execute(setup); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	<-entered
+	if err := a.close(); err != nil {
+		t.Fatal(err)
+	}
+	if !revoked || task.Snapshot().Result.StopReason != engine.ApplicationClosed {
+		t.Fatal("shutdown lost the enrollment cleanup or the application close reason")
+	}
+}
+
 func TestShutdownCancelsAndJoinsSetupWithoutLateAdmission(t *testing.T) {
 	a, _, starts := fixture(t)
 	a.deps.load = func() (relayconfig.Config, error) { return relayconfig.Config{}, nil }

@@ -1,14 +1,14 @@
 use crate::{
     Activation, ActivationToken, ConfigRequirement, EntrySource, ForegroundPresentation, IntentId,
     OwnerLaunch, Phase, Reply, Request,
-    protocol::{self, EncodeError},
+    protocol::{self, EncodeError, SelectionFeedback},
     server::{ExchangeFailure, exchange},
     transport::{OwnerProcess, Transport},
 };
 use std::time::{Duration, Instant};
 
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
-const RETRY_INTERVAL: Duration = Duration::from_millis(75);
+pub const RETRY_INTERVAL: Duration = Duration::from_millis(75);
 // Once the listener responds, a full reconnect delay can leave the newly
 // opened window on the file picker for several frames before a CLI share.
 const STARTING_PROBE_INTERVAL: Duration = Duration::from_millis(10);
@@ -46,102 +46,257 @@ fn deliver_with_options<T: Transport>(
     timeout: Duration,
     retry_interval: Duration,
 ) -> anyhow::Result<()> {
-    let started = Instant::now();
-    let deadline = started + timeout;
-    let pending = PendingActivation { activation, config };
-    let mut foreground = ForegroundPresentation::from_token(activation_token);
-    let mut state = DeliveryState::<T::Process>::default();
-    loop {
-        if Instant::now() >= deadline {
-            let failure = match state.target {
-                DeliveryTarget::Unconfirmed(_) => DeliveryFailure::AcceptanceUnconfirmed,
-                DeliveryTarget::Discovering | DeliveryTarget::Ready(_) => DeliveryFailure::TimedOut,
-            };
-            anyhow::bail!("{}", delivery_error(activation, failure));
+    DeliverySession::new(
+        Instant::now() + timeout,
+        retry_interval,
+        SelectionFeedback::Window,
+    )
+    .deliver(transport, activation, activation_token, launch, config)
+    .map_err(DeliveryError::into_launch_error)
+}
+
+/// Only unresolved submissions need to warn the caller against blindly
+/// repeating a share. Selection failures return to the sender when it owns feedback.
+#[derive(Debug)]
+pub enum DeliveryError {
+    NotSubmitted(anyhow::Error),
+    Rejected(String),
+    InvalidSelection(crate::SelectionError),
+    Unconfirmed(MissingReceipt),
+}
+
+impl DeliveryError {
+    fn into_launch_error(self) -> anyhow::Error {
+        match self {
+            // Selection and encoding errors already have their own localized recovery.
+            Self::NotSubmitted(error) => error,
+            Self::Rejected(message) => anyhow::Error::msg(message),
+            Self::InvalidSelection(error) => anyhow::Error::msg(error),
+            Self::Unconfirmed(receipt) => receipt.into(),
         }
-        let instance = state.target.instance();
-        let request = instance.map_or(Request::Probe, |instance| {
-            pending.request(instance, &foreground)
-        });
-        let mut retry_after = retry_interval;
-        match exchange(transport, &request, deadline) {
-            Ok(Reply::Accepted { instance: accepted }) => {
-                anyhow::ensure!(instance == Some(accepted), "Unexpected application session");
-                tracing::info!(
-                    event = "activation.application_accepted",
-                    instance = %accepted,
-                    intent = ?activation_id(activation),
-                    foreground = foreground.mode_label(),
-                    elapsed_ms = started.elapsed().as_millis()
-                );
-                return Ok(());
-            }
-            Ok(Reply::Status {
-                instance: current,
-                phase,
-            }) => {
-                if let DeliveryTarget::Unconfirmed(previous) = state.target
-                    && previous != current
-                {
-                    anyhow::bail!("{}", delivery_error(activation, DeliveryFailure::Restarted));
-                }
-                // Only a probe can select a new target. A status update cannot
-                // settle an earlier activation whose receipt was lost.
-                if matches!(request, Request::Probe) && phase == Phase::Running {
-                    state.target = DeliveryTarget::Ready(current);
-                    continue;
-                }
-                if phase == Phase::Starting {
-                    retry_after = retry_interval.min(STARTING_PROBE_INTERVAL);
-                }
-            }
-            Ok(reply @ (Reply::Starting | Reply::Closing)) => {
-                // Refusing this retry says nothing about earlier attempts. Only
-                // the original instance can deduplicate a share by its intent ID.
-                if let DeliveryTarget::Unconfirmed(instance) = state.target
-                    && let Activation::ShareSelection(intent) = activation
-                {
-                    tracing::warn!(
-                        event = "activation.share_acceptance_unconfirmed",
-                        %instance,
-                        intent = %intent.id,
-                        ?reply,
-                    );
-                    anyhow::bail!(
-                        "{}",
-                        delivery_error(activation, DeliveryFailure::AcceptanceUnconfirmed)
-                    );
-                }
-                state.target = DeliveryTarget::Discovering;
-            }
-            Ok(Reply::Rejected { message }) => anyhow::bail!("{message}"),
-            Err(failure) => {
-                handle_exchange_failure(
-                    transport,
-                    &pending,
-                    &mut foreground,
-                    launch,
-                    failure,
-                    &mut state,
-                )?;
-            }
+    }
+}
+
+/// Only a share that may still be active can be duplicated by a manual retry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MissingReceipt {
+    Share,
+    Window,
+    OwnerEnded(String),
+}
+
+impl std::fmt::Display for MissingReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Share => f.write_str(
+                "Couldn’t confirm your request. Check your shares in WindShare before trying again.",
+            ),
+            Self::Window => f.write_str(
+                "WindShare did not confirm the window request. Try opening it again.",
+            ),
+            Self::OwnerEnded(message) => f.write_str(message),
         }
-        std::thread::sleep(retry_after);
+    }
+}
+
+impl std::error::Error for MissingReceipt {}
+
+// A burst of requests shares the same launch budget and absolute deadline.
+// Only the current intent can have an unconfirmed receipt.
+pub struct DeliverySession<P> {
+    deadline: Instant,
+    retry_interval: Duration,
+    selection_feedback: SelectionFeedback,
+    child: Option<P>,
+    launches: u32,
+}
+
+impl<P: OwnerProcess> DeliverySession<P> {
+    pub(crate) const fn new(
+        deadline: Instant,
+        retry_interval: Duration,
+        selection_feedback: SelectionFeedback,
+    ) -> Self {
+        Self {
+            deadline,
+            retry_interval,
+            selection_feedback,
+            child: None,
+            launches: 0,
+        }
+    }
+
+    pub(crate) fn deliver<T: Transport<Process = P>>(
+        &mut self,
+        transport: &T,
+        activation: &Activation,
+        activation_token: Option<ActivationToken>,
+        launch: OwnerLaunch<'_>,
+        config: &ConfigRequirement,
+    ) -> Result<(), DeliveryError> {
+        let started = Instant::now();
+        let deadline = self.deadline;
+        let mut pending = PendingActivation {
+            activation,
+            config,
+            selection_feedback: self.selection_feedback,
+            target: DeliveryTarget::Discovering,
+        };
+        let mut foreground = ForegroundPresentation::from_token(activation_token);
+        loop {
+            if Instant::now() >= deadline {
+                return Err(pending.timeout());
+            }
+            let instance = pending.target.instance();
+            let request = instance.map_or(Request::Probe, |instance| {
+                pending.request(instance, &foreground)
+            });
+            let mut retry_after = self.retry_interval;
+            match exchange(transport, &request, deadline) {
+                Ok(Reply::Accepted { instance: accepted }) => {
+                    if instance != Some(accepted) {
+                        let error = anyhow::anyhow!("Unexpected application session");
+                        return Err(if instance.is_some() {
+                            pending.unconfirmed(error)
+                        } else {
+                            DeliveryError::NotSubmitted(error)
+                        });
+                    }
+                    tracing::info!(
+                        event = "activation.application_accepted",
+                        instance = %accepted,
+                        intent = ?activation_id(activation),
+                        foreground = foreground.mode_label(),
+                        elapsed_ms = started.elapsed().as_millis()
+                    );
+                    return Ok(());
+                }
+                Ok(Reply::Status {
+                    instance: current,
+                    phase,
+                }) => {
+                    if let DeliveryTarget::Unconfirmed(previous) = pending.target
+                        && previous != current
+                    {
+                        return Err(pending.owner_ended(DeliveryFailure::Restarted));
+                    }
+                    // Only a probe can select a new target. A status update cannot
+                    // settle an earlier activation whose receipt was lost.
+                    if matches!(request, Request::Probe) && phase == Phase::Running {
+                        pending.target = DeliveryTarget::Ready(current);
+                        continue;
+                    }
+                    if phase == Phase::Starting {
+                        retry_after = self.retry_interval.min(STARTING_PROBE_INTERVAL);
+                    }
+                }
+                Ok(reply @ (Reply::Starting | Reply::Closing)) => {
+                    // Refusing this retry says nothing about earlier attempts. Only
+                    // the original instance can deduplicate a share by its intent ID.
+                    if matches!(pending.target, DeliveryTarget::Unconfirmed(_))
+                        && matches!(activation, Activation::ShareSelection(_))
+                    {
+                        return Err(pending.unconfirmed(format_args!("{reply:?}")));
+                    }
+                    pending.target = DeliveryTarget::Discovering;
+                }
+                // Rejecting a retry cannot settle an earlier lost receipt.
+                Ok(reply @ (Reply::Rejected { .. } | Reply::InvalidSelection { .. }))
+                    if matches!(pending.target, DeliveryTarget::Unconfirmed(_)) =>
+                {
+                    return Err(pending.unconfirmed(format_args!("{reply:?}")));
+                }
+                Ok(Reply::InvalidSelection { error }) => {
+                    return Err(DeliveryError::InvalidSelection(error));
+                }
+                Ok(Reply::Rejected { message }) => return Err(DeliveryError::Rejected(message)),
+                Err(failure) => {
+                    handle_exchange_failure(
+                        transport,
+                        &mut pending,
+                        &mut foreground,
+                        launch,
+                        failure,
+                        self,
+                    )?;
+                }
+            }
+            // Don't let the foreground watchdog turn a known pre-submission
+            // failure into an unknown receipt while we sleep past the deadline.
+            if retry_after >= deadline.saturating_duration_since(Instant::now()) {
+                return Err(pending.timeout());
+            }
+            std::thread::sleep(retry_after);
+        }
     }
 }
 
 struct PendingActivation<'a> {
+    target: DeliveryTarget,
     activation: &'a Activation,
     config: &'a ConfigRequirement,
+    selection_feedback: SelectionFeedback,
 }
 
 impl PendingActivation<'_> {
+    fn timeout(&self) -> DeliveryError {
+        match self.target {
+            DeliveryTarget::Unconfirmed(_) => self.unconfirmed("receipt timeout"),
+            DeliveryTarget::Discovering | DeliveryTarget::Ready(_) => DeliveryError::NotSubmitted(
+                anyhow::Error::msg(delivery_error(self.activation, DeliveryFailure::TimedOut)),
+            ),
+        }
+    }
+
+    fn failure(&self, error: anyhow::Error) -> DeliveryError {
+        match self.target {
+            DeliveryTarget::Unconfirmed(_) => self.unconfirmed(error),
+            DeliveryTarget::Discovering | DeliveryTarget::Ready(_) => {
+                DeliveryError::NotSubmitted(error)
+            }
+        }
+    }
+
+    fn unconfirmed(&self, cause: impl std::fmt::Display) -> DeliveryError {
+        // The last error may carry retry advice for just that attempt. Keep it in
+        // diagnostics without letting it override the missing original receipt.
+        let receipt = match self.activation {
+            Activation::ShareSelection(intent) => {
+                tracing::warn!(
+                    event = "activation.share_acceptance_unconfirmed",
+                    instance = ?self.target.instance(),
+                    intent = %intent.id,
+                    source = ?intent.source,
+                    %cause,
+                );
+                MissingReceipt::Share
+            }
+            Activation::ShowWindow => {
+                tracing::warn!(
+                    event = "activation.window_acceptance_unconfirmed",
+                    instance = ?self.target.instance(),
+                    %cause,
+                );
+                MissingReceipt::Window
+            }
+        };
+        DeliveryError::Unconfirmed(receipt)
+    }
+
+    fn owner_ended(&self, reason: DeliveryFailure) -> DeliveryError {
+        DeliveryError::Unconfirmed(MissingReceipt::OwnerEnded(delivery_error(
+            self.activation,
+            reason,
+        )))
+    }
+
     fn request(&self, instance: IntentId, foreground: &ForegroundPresentation) -> Request {
         Request::Activate {
             instance,
             activation: self.activation.clone(),
             config: self.config.clone(),
             foreground: foreground.clone(),
+            selection_feedback: self.selection_feedback,
         }
     }
 
@@ -181,39 +336,23 @@ impl DeliveryTarget {
     }
 }
 
-struct DeliveryState<P> {
-    target: DeliveryTarget,
-    child: Option<P>,
-    launches: u32,
-}
-
-impl<P> Default for DeliveryState<P> {
-    fn default() -> Self {
-        Self {
-            target: DeliveryTarget::Discovering,
-            child: None,
-            launches: 0,
-        }
-    }
-}
-
 fn handle_exchange_failure<T: Transport>(
     transport: &T,
-    pending: &PendingActivation<'_>,
+    pending: &mut PendingActivation<'_>,
     foreground: &mut ForegroundPresentation,
     launch: OwnerLaunch<'_>,
     failure: ExchangeFailure,
-    state: &mut DeliveryState<T::Process>,
-) -> anyhow::Result<()> {
+    state: &mut DeliverySession<T::Process>,
+) -> Result<(), DeliveryError> {
     let activation = pending.activation;
     let error = match failure {
         ExchangeFailure::Encode(error) => {
-            return Err(pending.encoding_failure(state.target, error));
+            return Err(pending.failure(pending.encoding_failure(pending.target, error)));
         }
         ExchangeFailure::NotConnected(error) => error,
         ExchangeFailure::DeliveryUncertain(error) => {
-            if let DeliveryTarget::Ready(instance) = state.target {
-                state.target = DeliveryTarget::Unconfirmed(instance);
+            if let DeliveryTarget::Ready(instance) = pending.target {
+                pending.target = DeliveryTarget::Unconfirmed(instance);
             }
             error
         }
@@ -222,17 +361,26 @@ fn handle_exchange_failure<T: Transport>(
         event = "activation.reconnecting",
         %error,
         intent = ?activation_id(activation),
-        target = ?state.target
+        target = ?pending.target
     );
-    let Some(owner) = transport.elect()? else {
+    let Some(owner) = transport.elect().map_err(|error| pending.failure(error))? else {
         return Ok(());
     };
     drop(owner);
-    anyhow::ensure!(
-        !matches!(state.target, DeliveryTarget::Unconfirmed(_)),
-        "{}",
-        delivery_error(activation, DeliveryFailure::Exited)
-    );
+    if matches!(pending.target, DeliveryTarget::Unconfirmed(_)) {
+        return Err(pending.owner_ended(DeliveryFailure::Exited));
+    }
+    launch_owner(transport, pending, foreground, launch, state).map_err(DeliveryError::NotSubmitted)
+}
+
+fn launch_owner<T: Transport>(
+    transport: &T,
+    pending: &mut PendingActivation<'_>,
+    foreground: &mut ForegroundPresentation,
+    launch: OwnerLaunch<'_>,
+    state: &mut DeliverySession<T::Process>,
+) -> anyhow::Result<()> {
+    let activation = pending.activation;
     if let Some(process) = state.child.as_mut()
         && let Some(outcome) = process.poll_exit()?
     {
@@ -271,14 +419,13 @@ fn handle_exchange_failure<T: Transport>(
             attempt = state.launches
         );
     }
-    state.target = DeliveryTarget::Discovering;
+    pending.target = DeliveryTarget::Discovering;
     Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeliveryFailure {
     TimedOut,
-    AcceptanceUnconfirmed,
     Restarted,
     Exited,
 }
@@ -303,9 +450,6 @@ fn format_delivery_error(
         Activation::ShowWindow => {
             let reason = match failure {
                 DeliveryFailure::TimedOut => "WindShare did not respond in time.",
-                DeliveryFailure::AcceptanceUnconfirmed => {
-                    "WindShare did not confirm the window request."
-                }
                 DeliveryFailure::Restarted => "WindShare restarted before responding.",
                 DeliveryFailure::Exited => "WindShare exited before responding.",
             };
@@ -314,9 +458,6 @@ fn format_delivery_error(
         Activation::ShareSelection(intent) => {
             let reason = match failure {
                 DeliveryFailure::TimedOut => "WindShare did not accept the selection in time.",
-                DeliveryFailure::AcceptanceUnconfirmed => {
-                    "WindShare could not confirm your share request."
-                }
                 DeliveryFailure::Restarted => {
                     "WindShare restarted before confirming the selection."
                 }

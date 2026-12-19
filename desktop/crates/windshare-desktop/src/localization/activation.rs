@@ -15,6 +15,76 @@ pub fn activation_failure(error: &(dyn std::error::Error + 'static)) -> String {
 }
 
 impl Language {
+    #[cfg(target_os = "macos")]
+    pub fn dock_handoff_notice(self, accepted: usize, failed: usize, reason: &str) -> String {
+        let total = accepted + failed;
+        if total <= 1 {
+            return reason.to_owned();
+        }
+        match self {
+            Self::English => {
+                format!("WindShare confirmed {accepted} of {total} Dock requests. {reason}")
+            }
+            Self::SimplifiedChinese => {
+                format!("共 {total} 次程序坞请求，已确认接收 {accepted} 次。{reason}")
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn dock_selection_failure(self, request: usize, reason: &str) -> String {
+        match self {
+            Self::English => format!("Request {request} couldn’t start a share. {reason}"),
+            Self::SimplifiedChinese => format!("第 {request} 次请求未能创建分享。{reason}"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub const fn dock_startup_failure(
+        self,
+        failure: &windshare_activation::launch::StartupFailure,
+    ) -> &'static str {
+        use windshare_activation::launch::StartupFailure;
+        match (self, failure) {
+            (Self::English, StartupFailure::Listener(_)) => {
+                "WindShare couldn’t set up local communication. Reopen the app and try again."
+            }
+            (Self::SimplifiedChinese, StartupFailure::Listener(_)) => {
+                "WindShare 无法建立本地通信。请重新打开应用后重试。"
+            }
+            (Self::English, StartupFailure::Controller(_)) => {
+                "WindShare couldn’t start its background service. Reopen the app and try again."
+            }
+            (Self::SimplifiedChinese, StartupFailure::Controller(_)) => {
+                "WindShare 无法启动后台服务。请重新打开应用后重试。"
+            }
+            (Self::English, StartupFailure::Application(_)) => {
+                "WindShare couldn’t start. Open it in Finder and try again."
+            }
+            (Self::SimplifiedChinese, StartupFailure::Application(_)) => {
+                "WindShare 启动失败。请从访达打开应用后重试。"
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub const fn dock_handoff_not_submitted(self) -> &'static str {
+        match self {
+            Self::English => "Couldn’t send the Dock request. Reopen WindShare and try again.",
+            Self::SimplifiedChinese => "未能发送程序坞请求。请重新打开 WindShare 后重试。",
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub const fn dock_handoff_unconfirmed(self) -> &'static str {
+        match self {
+            Self::English => {
+                "Couldn’t confirm every Dock request. Check WindShare before trying again."
+            }
+            Self::SimplifiedChinese => "部分来自程序坞的操作未能确认。重试前，请先查看 WindShare。",
+        }
+    }
+
     pub const fn selection_url_error(self, error: SelectionUrlError) -> &'static str {
         match (self, error) {
             (Self::English, SelectionUrlError::Empty) => {
@@ -54,8 +124,12 @@ impl Language {
                     }
                 },
             },
-            (Self::English, AdmissionError::Closing) => "WindShare is closing",
-            (Self::SimplifiedChinese, AdmissionError::Closing) => "WindShare 正在关闭",
+            (Self::English, AdmissionError::Closing) => {
+                "WindShare is closing. Try again in a moment."
+            }
+            (Self::SimplifiedChinese, AdmissionError::Closing) => {
+                "WindShare 正在关闭，请稍后重试。"
+            }
             (Self::English, AdmissionError::HostClosed) => {
                 "WindShare has stopped. Restart WindShare and try again."
             }

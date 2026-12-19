@@ -194,6 +194,7 @@ fn activation_token_rejects_empty_control_and_oversized_values_including_wire_de
             activation: Activation::ShowWindow,
             config: crate::ConfigRequirement::Unspecified,
             foreground: foreground.clone(),
+            selection_feedback: protocol::SelectionFeedback::Window,
         };
         let decoded: Request = protocol::decode(&protocol::encode(&request).unwrap()).unwrap();
         assert!(matches!(

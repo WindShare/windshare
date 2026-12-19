@@ -3,6 +3,7 @@ use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt, sync::Arc};
+use subtle::ConstantTimeEq;
 use windshare_relay_access::source::hmac_sha256 as keyed_hmac_sha256;
 
 pub const PASSWORD_SALT_BYTES: usize = 16;
@@ -40,14 +41,6 @@ fn decode_fixed<const N: usize>(encoded: &str, expected_len: usize) -> Option<[u
 
 pub fn hmac_sha256(key: &[u8; PASSWORD_PEPPER_BYTES], parts: &[&[u8]]) -> [u8; 32] {
     keyed_hmac_sha256(key, parts)
-}
-
-fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    let mut diff = 0_u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    std::hint::black_box(diff) == 0
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -122,6 +115,14 @@ impl PepperRing {
 
     pub(crate) fn active_key(&self) -> &[u8; PASSWORD_PEPPER_BYTES] {
         &self.active().key
+    }
+
+    pub(crate) fn any_key_matches(
+        &self,
+        verify: impl Fn(&[u8; PASSWORD_PEPPER_BYTES]) -> bool,
+    ) -> bool {
+        // In-flight tokens survive rotation while the signing pepper is retained.
+        self.0.iter().any(|pepper| verify(&pepper.key))
     }
 
     fn active(&self) -> &PasswordPepper {
@@ -212,7 +213,7 @@ impl StoredPassword {
             &pepper.key,
             &[STORED_PASSWORD_MAC_DOMAIN, &self.salt, verifier.as_bytes()],
         );
-        constant_time_eq(&self.tag, &expected)
+        bool::from(self.tag.ct_eq(&expected))
     }
 
     pub fn fingerprint(&self) -> [u8; 32] {

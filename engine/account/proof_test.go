@@ -1,6 +1,7 @@
 package account
 
 import (
+	"encoding/base64"
 	"strconv"
 	"testing"
 )
@@ -8,7 +9,8 @@ import (
 // This optional benchmark calibrates the operator's difficulty without adding
 // CPU work to ordinary test runs. Expected seconds are 2^bits / attempts per second.
 func BenchmarkProofAttempt(b *testing.B) {
-	prefix := []byte("source-bound-challenge-id")
+	// Use the wire length because SHA-256 padding affects client latency.
+	prefix := []byte(base64.RawURLEncoding.EncodeToString(make([]byte, 32)))
 	buffer := make([]byte, len(prefix), len(prefix)+20)
 	copy(buffer, prefix)
 	var nonce uint64

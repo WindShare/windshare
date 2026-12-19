@@ -232,12 +232,12 @@ func (l *link) start() {
 
 func (l *link) readLoop() {
 	for {
-		messageType, encoded, err := l.socket.Read(l.ctx)
+		encoded, err := readBinary(l.ctx, l.socket)
 		if err != nil {
-			l.stop(socketFailure(err))
+			l.stop(err)
 			return
 		}
-		if err := l.receive(messageType, encoded); err != nil {
+		if err := l.receive(encoded); err != nil {
 			l.stop(err)
 			return
 		}
@@ -247,8 +247,9 @@ func (l *link) readLoop() {
 	}
 }
 
-func (l *link) receive(messageType websocket.MessageType, encoded []byte) error {
-	if messageType != websocket.MessageBinary || len(encoded) < 4 {
+// Socket reads can borrow storage. Only owned values may outlive dispatch.
+func (l *link) receive(encoded []byte) error {
+	if len(encoded) < 4 {
 		return ErrProtocol
 	}
 	switch string(encoded[:4]) {
@@ -278,7 +279,7 @@ func (l *link) receive(messageType websocket.MessageType, encoded []byte) error 
 	case v2.ConnectionProbeAckMagic:
 		return l.acknowledgeProbe(encoded)
 	}
-	route, err := v2.ParseOpaqueRoute(encoded)
+	route, err := v2.ParseOpaqueRouteView(encoded)
 	if err != nil {
 		return ErrProtocol
 	}

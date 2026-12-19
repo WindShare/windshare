@@ -18,10 +18,6 @@ export interface RelayNode {
 }
 export type PolicyChange = { field: 'anonymous_sharing'; value: boolean }
 
-export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
-  return node.spec.roles.includes('relay')
-}
-
 export type NodeBuild =
   | { release: string; commit: string; dirty?: false }
   | { release?: undefined; commit: string; dirty?: boolean }
@@ -165,4 +161,5 @@ export interface Snapshot extends PolicySnapshot {
   account_count: number
   reviews: MilestoneReview[]
 }
+export interface ReceivedSnapshot extends Snapshot { receivedAt: number }
 export const GIB = 1024 ** 3

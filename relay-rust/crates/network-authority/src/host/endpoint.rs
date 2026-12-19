@@ -72,9 +72,28 @@ pub(super) enum Access {
     Internal,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BurstBudget {
+    Registration,
+    Authority(&'static str),
+}
+
 pub(super) struct Admission {
     pub(super) access: Access,
-    pub(super) burst: BurstRoute,
+    pub(super) budget: BurstBudget,
+    operation: &'static str,
+}
+
+impl Admission {
+    pub(super) const fn burst_route(&self) -> BurstRoute {
+        BurstRoute {
+            operation: self.operation,
+            bucket: match self.budget {
+                BurstBudget::Registration => "register",
+                BurstBudget::Authority(bucket) => bucket,
+            },
+        }
+    }
 }
 
 impl Endpoint {
@@ -132,22 +151,27 @@ impl Endpoint {
         })
     }
 
-    // New endpoints must choose both an admission rule and a shared source
-    // budget. Public and authenticated mail intentionally share one budget.
+    // Registration has its own binding. All other operations choose a bucket
+    // in the general binding, including the shared budget for both mail routes.
     pub(super) const fn admission(self) -> Admission {
-        let (access, bucket) = match self {
-            Self::Api(Api::Register) => (Access::Public, "register"),
-            Self::Api(Api::Login) => (Access::Public, "login"),
-            Self::Api(Api::Device(_)) => (Access::Browser, "device"),
-            Self::Api(Api::Usage) => (Access::NodeReport, "usage"),
-            Self::Api(Api::NodeBlocks | Api::Revocations) => (Access::NodeReport, "sync"),
+        use BurstBudget::{Authority, Registration};
+        let (access, budget) = match self {
+            Self::Api(Api::Register) => (Access::Public, Registration),
+            Self::Api(Api::Login) => (Access::Public, Authority("login")),
+            Self::Api(Api::Device(_)) => (Access::Browser, Authority("device")),
+            Self::Api(Api::Usage) => (Access::NodeReport, Authority("usage")),
+            Self::Api(Api::NodeBlocks | Api::Revocations) => {
+                (Access::NodeReport, Authority("sync"))
+            }
             Self::Api(
                 Api::Password | Api::Ticket | Api::Nickname | Api::VerifyEmail | Api::Revoke,
-            ) => (Access::Bearer, "account"),
-            Self::Mail => (Access::Public, "mail"),
-            Self::ProfileMail => (Access::Bearer, "mail"),
-            Self::Admin(Admin::Initialize | Admin::Login) => (Access::Browser, "admin_login"),
-            Self::Admin(Admin::Logout) => (Access::AdminSession, "admin_logout"),
+            ) => (Access::Bearer, Authority("account")),
+            Self::Mail => (Access::Public, Authority("mail")),
+            Self::ProfileMail => (Access::Bearer, Authority("mail")),
+            Self::Admin(Admin::Initialize | Admin::Login) => {
+                (Access::Browser, Authority("admin_login"))
+            }
+            Self::Admin(Admin::Logout) => (Access::AdminSession, Authority("admin_logout")),
             Self::Admin(
                 Admin::Password
                 | Admin::Console
@@ -164,19 +188,17 @@ impl Endpoint {
             )
             | Self::Community
             | Self::Discovery(_)
-            | Self::Fleet(fleet::Route::Manage) => (Access::AdminSession, "admin"),
+            | Self::Fleet(fleet::Route::Manage) => (Access::AdminSession, Authority("admin")),
             Self::Api(Api::Prune)
             | Self::Admin(Admin::Seeds)
             | Self::Fleet(fleet::Route::Tick | fleet::Route::Prepare | fleet::Route::Enroll) => {
-                (Access::Internal, "internal")
+                (Access::Internal, Authority("internal"))
             }
         };
         Admission {
             access,
-            burst: BurstRoute {
-                operation: self.operation(),
-                bucket,
-            },
+            budget,
+            operation: self.operation(),
         }
     }
 

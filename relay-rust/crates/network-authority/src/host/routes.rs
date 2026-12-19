@@ -6,11 +6,12 @@ use super::{
 };
 use crate::{
     Authority, Block, Fault, Mailbox, NodePolicyChange, PasswordVerifier, Registration,
-    SettingsChanges,
+    SettingsChanges, WorkIssuance,
 };
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
+use std::cell::RefCell;
 use worker::{Env, Method, Request, Response};
 
 pub struct Context {
@@ -163,10 +164,11 @@ pub fn dispatch(
     authority: &mut Authority<Database, WorkerEnvironment>,
     context: Context,
     bytes: &[u8],
+    issuance: &RefCell<WorkIssuance>,
 ) -> Result<Response> {
     match endpoint {
         Endpoint::Admin(admin) => admin_routes(admin, authority, context, bytes),
-        Endpoint::Api(api) => api_routes(api, authority, context, bytes),
+        Endpoint::Api(api) => api_routes(api, authority, context, bytes, issuance),
         _ => Err(Fault::Invalid.into()),
     }
 }
@@ -176,6 +178,7 @@ fn api_routes(
     authority: &mut Authority<Database, WorkerEnvironment>,
     context: Context,
     bytes: &[u8],
+    issuance: &RefCell<WorkIssuance>,
 ) -> Result<Response> {
     let Context {
         source,
@@ -188,9 +191,11 @@ fn api_routes(
         Api::Device(action) => {
             return super::device_login::handle(authority, action, &source, &device_session, bytes);
         }
-        Api::Register => {
-            serde_json::to_value(authority.register(&source, parse::<Registration>(bytes)?)?)?
-        }
+        Api::Register => serde_json::to_value(authority.register_account(
+            &source,
+            parse::<Registration>(bytes)?,
+            &mut issuance.borrow_mut(),
+        )?)?,
         Api::Login => {
             let input: PasswordLoginRequest = parse(bytes)?;
             serde_json::to_value(authority.login(
@@ -389,7 +394,14 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         Fault::Verification { .. } => 428,
         Fault::EmailDeliveryUnavailable => 503,
     };
-    Response::from_json(fault)
-        .map(|response| response.with_status(status))
-        .map_err(|error| anyhow::anyhow!("{error}"))
+    let mut response = Response::from_json(fault)
+        .map_err(failure)?
+        .with_status(status);
+    if let Fault::RateLimited { retry_after } = fault {
+        response
+            .headers_mut()
+            .set("Retry-After", &retry_after.to_string())
+            .map_err(failure)?;
+    }
+    Ok(response)
 }

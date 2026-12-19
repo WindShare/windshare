@@ -34,18 +34,21 @@ func (p *PCP) Create(ctx context.Context, request r.Request) (r.Lease, error) {
 	if _, err := nonce(token.Nonce[:]); err != nil {
 		return r.Lease{}, err
 	}
-	return p.mapping(ctx, request, r.Lease{Token: token}, false)
+	return p.mapping(ctx, request, r.Lease{Token: token}, leaseMapping)
 }
 func (p *PCP) Renew(ctx context.Context, request r.Request, lease r.Lease) (r.Lease, error) {
-	return p.mapping(ctx, request, lease, false)
+	return p.mapping(ctx, request, lease, leaseMapping)
 }
 func (p *PCP) Delete(ctx context.Context, request r.Request, lease r.Lease) error {
-	request.Lifetime = 0
-	_, err := p.mapping(ctx, request, lease, true)
+	_, err := p.mapping(ctx, request, lease, deleteMapping)
 	return err
 }
-func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, deleting bool) (r.Lease, error) {
+func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, op mappingOperation) (r.Lease, error) {
 	if err := ctx.Err(); err != nil {
+		return r.Lease{}, err
+	}
+	seconds, err := op.lifetimeSeconds(request.Lifetime)
+	if err != nil {
 		return r.Lease{}, err
 	}
 	if request.Endpoint.Egress != p.Egress || !p.Server.IsValid() || request.Endpoint.Local.Addr().Is4() != p.Server.Addr().Is4() {
@@ -58,18 +61,27 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	body := make([]byte, pcpMapLength)
 	body[0] = 2
 	body[1] = 1
-	binary.BigEndian.PutUint32(body[4:8], uint32(request.Lifetime/time.Second))
+	binary.BigEndian.PutUint32(body[4:8], seconds)
 	local := request.Endpoint.Local.Addr().As16()
 	copy(body[8:24], local[:])
 	copy(body[24:36], token.Nonce[:])
 	body[36] = byte(request.Endpoint.Protocol)
 	binary.BigEndian.PutUint16(body[40:42], request.Endpoint.Local.Port())
-	if previous.External.IsValid() {
-		binary.BigEndian.PutUint16(body[42:44], previous.External.Port())
-		external := previous.External.Addr().As16()
-		copy(body[44:60], external[:])
+	if op == leaseMapping {
+		if previous.External.IsValid() {
+			binary.BigEndian.PutUint16(body[42:44], previous.External.Port())
+			external := previous.External.Addr().As16()
+			copy(body[44:60], external[:])
+		} else if request.Endpoint.Local.Addr().Is4() {
+			// RFC 6887 §5 & §11.1: IPv4 MAP requests without a known external
+			// address must send the IPv4 all-zeros address (::ffff:0.0.0.0).
+			external := netip.IPv4Unspecified().As16()
+			copy(body[44:60], external[:])
+		}
 	}
-	if request.Scope.Remote.IsValid() {
+	// RFC 6887 §13.3: MAP deletion requests (lifetime 0) must not include the
+	// FILTER option; servers return MALFORMED_OPTION if present.
+	if op == leaseMapping && request.Scope.Remote.IsValid() {
 		// FILTER is optional code 3 and precisely preserves the remote restriction.
 		filter := make([]byte, 24)
 		filter[0] = 3
@@ -98,7 +110,7 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 		return r.Lease{}, r.ErrInvalidResponse
 	}
 	lifetime := time.Duration(binary.BigEndian.Uint32(response[4:8])) * time.Second
-	if deleting {
+	if op == deleteMapping {
 		if lifetime != 0 {
 			return r.Lease{}, r.ErrInvalidResponse
 		}

@@ -30,7 +30,7 @@ func newRuntimeWire() *runtimeWire {
 }
 
 type observedSocket struct {
-	*websocket.Conn
+	relayv2.BufferedSocket
 	wire *runtimeWire
 }
 
@@ -43,7 +43,7 @@ func (w *runtimeWire) dial(ctx context.Context, target string, header http.Heade
 }
 
 func (s *observedSocket) Read(ctx context.Context) (websocket.MessageType, []byte, error) {
-	kind, frame, err := s.Conn.Read(ctx)
+	kind, frame, err := s.BufferedSocket.Read(ctx)
 	if err == nil {
 		s.wire.observe(frame, false)
 	}
@@ -51,7 +51,7 @@ func (s *observedSocket) Read(ctx context.Context) (websocket.MessageType, []byt
 }
 
 func (s *observedSocket) Write(ctx context.Context, kind websocket.MessageType, frame []byte) error {
-	err := s.Conn.Write(ctx, kind, frame)
+	err := s.BufferedSocket.Write(ctx, kind, frame)
 	if err == nil {
 		s.wire.observe(frame, true)
 	}
@@ -88,7 +88,7 @@ func (w *runtimeWire) observe(frame []byte, outbound bool) {
 	} else {
 		switch string(frame[:4]) {
 		case "WS2O":
-			route, err := v2.ParseOpaqueRoute(frame)
+			route, err := v2.ParseOpaqueRouteView(frame)
 			check(err)
 			state := w.flows[route.RelaySessionID]
 			state.received.TotalFrames++

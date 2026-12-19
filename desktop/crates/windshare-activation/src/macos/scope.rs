@@ -1,6 +1,7 @@
 use super::{
     bundle::{CLI_LAUNCH_ENV, OwnerLaunchSpec, build_owner_launch_spec},
     launch_services::BundleLaunch,
+    startup::FailureInbox,
 };
 use crate::{
     ActivationToken, ForegroundPresentation, OwnerLaunch,
@@ -128,14 +129,21 @@ pub(super) fn darwin_user_temp_dir() -> Option<PathBuf> {
 /// Handle for a macOS owner process spawned during cold start or handoff recovery.
 pub enum OwnerHandle {
     /// Directly spawned unbundled executable (`cargo run` or test binary).
-    Direct(Child),
+    Direct {
+        child: Child,
+        failures: Option<FailureInbox>,
+    },
     LaunchServices(BundleLaunch),
 }
 
 impl OwnerProcess for OwnerHandle {
     fn poll_exit(&mut self) -> anyhow::Result<Option<ExitOutcome>> {
         match self {
-            Self::Direct(child) => child.poll_exit(),
+            Self::Direct { child, failures } => {
+                let observation = child.poll_exit();
+                FailureInbox::check(failures.as_ref())?;
+                observation
+            }
             Self::LaunchServices(launch) => launch.poll_exit(),
         }
     }
@@ -184,13 +192,13 @@ impl Transport for Scope {
             }
             OwnerLaunchSpec::DirectExecutable {
                 executable,
+                startup_feedback,
                 compact,
             } => {
+                let (arguments, failures) = startup_feedback.arguments(compact, FailureInbox::open);
                 let mut command = Command::new(executable);
-                if compact {
-                    command.arg(crate::launch::COMPACT_FLAG);
-                }
                 command
+                    .args(arguments)
                     .env_remove(CLI_LAUNCH_ENV)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -203,7 +211,10 @@ impl Transport for Scope {
                         Ok(())
                     });
                 }
-                Ok(OwnerHandle::Direct(command.spawn()?))
+                Ok(OwnerHandle::Direct {
+                    child: command.spawn()?,
+                    failures,
+                })
             }
         }
     }

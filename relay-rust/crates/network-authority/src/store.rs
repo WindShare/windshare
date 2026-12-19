@@ -22,11 +22,11 @@ pub trait Store {
     /// # Errors
     /// Propagates storage write failures.
     fn delete_range(&mut self, start: &str, end: &str) -> Result<()>;
-    /// Reclaims a bounded batch from the pending registration proof records.
+    /// Reclaims a bounded batch from the pending registration email records.
     ///
     /// # Errors
     /// Propagates storage write failures.
-    fn prune_registration_proofs(&mut self, kind: crate::ProofKind, now: u64) -> Result<()>;
+    fn prune_registration_emails(&mut self, now: u64) -> Result<()>;
     /// Reclaims a bounded batch of fully refilled rate-limit bucket records.
     ///
     /// # Errors

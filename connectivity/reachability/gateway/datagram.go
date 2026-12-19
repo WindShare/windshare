@@ -2,10 +2,11 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
+	"io"
 	"net"
 	"net/netip"
-	"time"
 )
 
 const controlPort = 5351
@@ -23,21 +24,32 @@ func DatagramExchange(ctx context.Context, local netip.Addr, server netip.AddrPo
 	dialer := net.Dialer{LocalAddr: net.UDPAddrFromAddrPort(netip.AddrPortFrom(local, 0))}
 	conn, err := dialer.DialContext(ctx, network, server.String())
 	if err != nil {
+		return nil, cmp.Or(ctx.Err(), err)
+	}
+	return exchangeAndClose(ctx, conn, request)
+}
+
+// Each exchange owns its socket. Closing on cancellation gives the context
+// sole control of the deadline, so a later socket deadline cannot undo it.
+func exchangeAndClose(ctx context.Context, conn io.ReadWriteCloser, request []byte) ([]byte, error) {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer func() {
+		if stop() {
+			_ = conn.Close()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
-	defer stop()
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
-	if _, err = conn.Write(request); err != nil {
-		return nil, err
+	// The authority retries a canceled probe for surviving demand, but
+	// advances to another gateway on an independent network failure.
+	if _, err := conn.Write(request); err != nil {
+		return nil, cmp.Or(ctx.Err(), err)
 	}
 	response := make([]byte, maxDatagram+1)
 	n, err := conn.Read(response)
 	if err != nil {
-		return nil, err
+		return nil, cmp.Or(ctx.Err(), err)
 	}
 	return response[:n], nil
 }

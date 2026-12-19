@@ -1,5 +1,7 @@
 mod application;
 mod blocking;
+#[cfg(any(target_os = "macos", test))]
+mod dock;
 mod host_store;
 mod presentation;
 mod projection;
@@ -18,7 +20,7 @@ use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px,
 use windshare_activation::windows::TaskbarIdentity;
 use windshare_activation::{
     Activation, ActivationToken, InstanceOwner, OwnerLaunch, Scope,
-    launch::{Invocation, LaunchOrigin},
+    launch::{Invocation, LaunchOrigin, StartupFailure},
 };
 use windshare_host::Controller;
 
@@ -28,12 +30,18 @@ mod tests;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RunError {
-    Launch(String),
+    Launch(StartupFailure),
     Shutdown(String),
 }
 
+impl RunError {
+    pub fn launch(error: impl std::fmt::Display) -> Self {
+        Self::Launch(StartupFailure::Application(error.to_string()))
+    }
+}
+
 pub fn run(invocation: Invocation, activation: Activation, compact: bool) -> Result<(), RunError> {
-    let scope = Scope::current().map_err(|error| RunError::Launch(error.to_string()))?;
+    let scope = Scope::current().map_err(RunError::launch)?;
     run_in_scope(
         invocation,
         scope,
@@ -70,11 +78,7 @@ pub fn run_in_scope(
                     compact
                 );
             }
-            let launch = OwnerLaunch {
-                executable: &executable,
-                origin,
-                compact,
-            };
+            let launch = OwnerLaunch::from_invocation(&executable, origin).with_compact(compact);
             // Launch Services sends documents independently of argv. Only a secondary
             // bundle without an explicit request needs AppKit to disambiguate startup.
             #[cfg(target_os = "macos")]
@@ -111,7 +115,7 @@ where
     RunOwner: FnOnce(S, Owner, Activation, Option<ActivationToken>) -> Result<(), RunError>,
 {
     if origin == LaunchOrigin::Desktop {
-        if let Some(owner) = elect(&scope).map_err(|error| RunError::Launch(error.to_string()))? {
+        if let Some(owner) = elect(&scope).map_err(RunError::launch)? {
             tracing::info!(
                 event = "activation.claimed_in_place_owner",
                 source = ?activation.source(),
@@ -125,8 +129,7 @@ where
             has_token = activation_token.is_some()
         );
     }
-    deliver(&scope, &activation, activation_token)
-        .map_err(|error| RunError::Launch(error.to_string()))
+    deliver(&scope, &activation, activation_token).map_err(RunError::launch)
 }
 
 // On Linux this configures `GraphicalEnvironment` for Wayland startup activation;
@@ -153,18 +156,23 @@ fn apply_startup_activation_token(
 
 fn run_owner(
     scope: Scope,
-    _owner: InstanceOwner,
+    owner: InstanceOwner,
     activation: Activation,
     activation_token: Option<&ActivationToken>,
     compact: bool,
 ) -> Result<(), RunError> {
     let application = application::Application::new();
-    let _server = {
+    #[cfg(target_os = "macos")]
+    let dock_scope = scope.clone();
+    let server = {
         let receiver = application.clone();
         windshare_activation::Server::start(scope, move |request| receiver.receive(request))
-            .map_err(|error| RunError::Launch(format!("{error:#}")))?
+            .map_err(|error| RunError::Launch(StartupFailure::Listener(format!("{error:#}"))))?
     };
-    let controller = Controller::start().map_err(|error| RunError::Launch(error.to_string()))?;
+    #[cfg(not(target_os = "macos"))]
+    let _instance = (server, owner);
+    let controller = Controller::start()
+        .map_err(|error| RunError::Launch(StartupFailure::Controller(error.to_string())))?;
     application.attach_owner(controller.clone());
     // Cold-start `ShowWindow` opens the initial window directly via `cx.open_window`
     // (which also consumes Wayland's `XDG_ACTIVATION_TOKEN` on Linux). Only an
@@ -174,8 +182,11 @@ fn run_owner(
     {
         application.begin_shutdown();
         let _ = controller.join();
-        return Err(RunError::Launch(error.to_string()));
+        return Err(RunError::launch(error));
     }
+    let quit = std::rc::Rc::new(quit::QuitCoordinator::default());
+    #[cfg(target_os = "macos")]
+    let termination = quit::macos::Registration::install(application.clone(), quit.clone());
     // A forwarding process can inherit the owner's CSV path. Open it only
     // once this process is ready to run GPUI, before the first frame.
     #[cfg(feature = "motion-profile")]
@@ -185,11 +196,18 @@ fn run_owner(
     let app = apply_startup_activation_token(
         gpui_platform::application()
             .with_assets(crate::DesktopAssets)
-            .with_quit_mode(gpui::QuitMode::LastWindowClosed),
+            .with_quit_mode(if cfg!(target_os = "macos") {
+                // Keep the event loop available until the host join resolves.
+                gpui::QuitMode::Explicit
+            } else {
+                gpui::QuitMode::LastWindowClosed
+            }),
         activation_token,
     );
     #[cfg(target_os = "macos")]
-    register_macos_app_callbacks(&app, &application);
+    let dock = dock::Dock::register(&app, &application, dock_scope, server, owner, compact);
+    #[cfg(target_os = "macos")]
+    let shutdown_controller = controller.clone();
     app.run(move |cx| {
         // GPUI preserves a Windows-granted package identity and applies this
         // fallback only to unpackaged processes, including Explorer cold starts.
@@ -215,8 +233,8 @@ fn run_owner(
         cx.on_app_quit(move |_| {
             #[cfg(target_os = "macos")]
             drop(macos_services.take());
-            // OS quit paths also seal admission. Joining belongs after the event
-            // loop so network cleanup cannot exhaust GPUI's short quit budget.
+            // Final notification only. The decision and any AppKit reply must
+            // precede this callback, which cannot veto termination.
             quit_application.begin_shutdown();
             std::future::ready(())
         })
@@ -243,24 +261,30 @@ fn run_owner(
             ),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| {
-            cx.new(|cx| {
-                let runtime = Runtime::native(
-                    application_controller,
-                    event_application.clone(),
-                    window,
-                    cx,
-                );
-                let mut desktop = Desktop::new(window, runtime, cx);
-                desktop.consume_activations_or_present(
-                    presentation::FallbackPresentation::ColdStart,
-                    window,
-                    cx,
-                );
-                desktop
+        let window = cx
+            .open_window(options, |window, cx| {
+                cx.new(|cx| {
+                    let runtime = Runtime::native(
+                        application_controller,
+                        quit,
+                        event_application.clone(),
+                        window,
+                        cx,
+                    );
+                    let mut desktop = Desktop::new(window, runtime, cx);
+                    desktop.consume_activations_or_present(
+                        presentation::FallbackPresentation::ColdStart,
+                        window,
+                        cx,
+                    );
+                    desktop
+                })
             })
-        })
-        .expect("open WindShare window");
+            .expect("open WindShare window");
+        #[cfg(target_os = "macos")]
+        termination.bind(window, shutdown_controller, dock, cx);
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
         // Activates the `NSApplication` on macOS; GPUI's Windows and Linux backends
         // treat `App::activate` as a no-op and rely on native window presentation above.
         cx.activate(true);
@@ -271,25 +295,12 @@ fn run_owner(
         event = "desktop.event_loop_stopped",
         session = std::process::id()
     );
-    // Keep process ownership until cleanup settles, without keeping a window open.
+    // Windows and Linux return here. AppKit normally terminates the process
+    // directly, so the macOS quit path already waited for the host.
     application.begin_shutdown();
-    controller.join().map_err(RunError::Shutdown)
-}
-
-#[cfg(target_os = "macos")]
-fn register_macos_app_callbacks(app: &gpui::Application, application: &application::Application) {
-    let open_application = application.clone();
-    app.on_open_urls(move |urls| {
-        handle_macos_open_urls_result(
-            &open_application,
-            windshare_activation::macos::parse_open_urls(&urls),
-            urls.len(),
-        );
-    });
-    let reopen_application = application.clone();
-    app.on_reopen(move |_cx| {
-        let _ = reopen_application.reopen();
-    });
+    controller
+        .join()
+        .map_err(|error| RunError::Shutdown(error.to_string()))
 }
 
 #[cfg(target_os = "macos")]

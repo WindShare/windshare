@@ -10,6 +10,26 @@
 .node-overview > :nth-child(3) .metric-icon { background: var(--lilac); color: var(--lilac-ink); }
 .node-overview dd { padding-inline-start: 2.48rem; margin-top: .1rem; font-size: 2rem; line-height: 1.25; font-weight: 550; font-variant-numeric: tabular-nums; }
 .node-overview dd small { display: block; margin-top: .5rem; font-size: .84rem; font-weight: 500; }
+.fleet-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: .22rem 1rem; }
+.view > .fleet-meta { margin-top: .7rem; }
+.fleet-overview { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.fleet-overview > div { align-content: end; padding-inline: clamp(1rem, 2vw, 1.7rem); }
+.fleet-overview dd { overflow-wrap: anywhere; }
+.heartbeat-total { font-size: .7em; color: var(--muted); }
+.node-issues { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; }
+.node-issues:not(:first-child) { margin-top: .35rem; }
+.node-filters { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; margin-bottom: .75rem; }
+.node-filters button {
+  min-height: 2.25rem; padding: .35rem .7rem; font-size: .84rem; font-weight: 540;
+  background: transparent; color: var(--muted); transition: background-color .15s var(--ease), border-color .15s var(--ease);
+}
+.node-filters button[data-tone]::before { content: ""; flex: none; width: .45rem; height: .45rem; border-radius: 50%; background: currentColor; }
+.node-filters [data-tone="danger"] { color: var(--error-ink); }
+.node-filters [data-tone="warning"] { color: var(--warning-ink); }
+.node-filters [data-tone="info"] { color: var(--lilac-ink); }
+.node-filters button:enabled:hover { border-color: var(--line); background: var(--paper); }
+.node-filters button[aria-pressed="true"] { border-color: var(--control-border); background: var(--paper); color: var(--ink); }
+.node-filters button span { font-variant-numeric: tabular-nums; font-weight: 650; }
 .table-wrap { container-type: inline-size; max-height: 74vh; overflow: auto; }
 table { width: 100%; border-spacing: 0; text-align: start; font-size: .9rem; }
 th, td { padding: 1.08rem 1.25rem; text-align: start; vertical-align: middle; }
@@ -74,16 +94,35 @@ fieldset legend { font-size: 1.15rem; font-weight: 610; margin-bottom: 1rem; pad
   tbody td { display: grid; grid-template-columns: minmax(5rem, .85fr) minmax(0, 1.4fr); align-items: baseline; gap: .75rem; padding: .4rem 0; }
   tbody td::before { content: attr(data-label); color: var(--muted); font-size: .81rem; }
 }
+@media (max-width: 64rem) {
+  .fleet-overview .metric-icon { display: none; }
+  .fleet-overview dd { padding: 0; margin-top: .25rem; font-size: 1.75rem; }
+}
+@media (max-width: 48rem) {
+  .fleet-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 1rem; }
+  .fleet-overview > :nth-child(3) { border-inline-start: 0; }
+  .node-filters:lang(en) { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); }
+  .node-filters button { min-height: 2.75rem; font-size: .8rem; padding-inline: .45rem; gap: .35rem; text-align: start; }
+}
 @media (max-width: 54rem) {
   .node-detail-grid { grid-template-columns: 1fr; }
   .policy-fields { grid-template-columns: 1fr; }
   .table-wrap { max-height: none; }
 }
 @media (max-width: 38rem) {
+  .fleet-title { display: grid; grid-template-columns: 1fr auto; gap: .25rem; }
+  .fleet-heading { display: contents; }
+  .fleet-heading small { grid-row: 2; grid-column: 1/-1; font-size: .76rem; }
+  .fleet-title .button { grid-row: 1; grid-column: 2; }
   .node-overview { padding-block: .95rem; }
   .node-overview > div { padding-inline: .8rem; }
   .node-overview dt { display: block; font-size: .77rem; }
   .node-overview .metric-icon { display: none; }
   .node-overview dd { margin-top: .25rem; padding: 0; font-size: 1.55rem; }
   .rate-grid, .setup-fields { grid-template-columns: 1fr; }
+}
+@media (max-width: 22.5rem) {
+  .mast-inner:has(.mast-account) .wind-mark { display: none; }
+  .mast-inner:has(.mast-account) .wordmark { font-size: 1rem; }
+  .mast-inner:has(.mast-account) .area { font-size: .68rem; }
 }

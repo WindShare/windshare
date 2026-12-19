@@ -80,14 +80,7 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
         AccountState::Denied | AccountState::StorageError | AccountState::TemporarilyUnavailable
     ) && let Some(failure) = value.failure
     {
-        return super::failure::issue_message(
-            failure,
-            AccountPage::Overview,
-            None,
-            value.recovery,
-            view.retry_local.as_deref(),
-            locale,
-        );
+        return super::failure::status_issue_message(failure, view, locale);
     }
     let text = match value.state {
         AccountState::PendingSetup | AccountState::RegistrationRequired => Text::AccountDormant,

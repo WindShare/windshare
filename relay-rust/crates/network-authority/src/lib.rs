@@ -23,8 +23,9 @@ mod source;
 mod store;
 mod usage;
 pub use account_admin::{AccountDetails, AccountPage, AccountSummary, DailyUsage};
+pub use admission::WorkIssuance;
 use anyhow::Result;
-pub use challenges::{EmailDelivery, ProofKind};
+pub use challenges::EmailDelivery;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub use device_login::DeviceApproval;
 pub use governance::{Block, MilestoneReview};

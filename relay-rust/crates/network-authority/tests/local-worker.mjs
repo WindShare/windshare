@@ -14,11 +14,10 @@ export function resolveTestBuild() {
   return resolve(crate, process.env.AUTHORITY_TEST_BUILD || DEFAULT_TEST_BUILD);
 }
 
-const require = createRequire(new URL('../../relay-cloudflare/package.json', import.meta.url));
-const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } = require('miniflare');
-const { unstable_readConfig } = require('wrangler');
-export const authorityBursts = unstable_readConfig({ config: join(crate, 'wrangler.toml') })
-  .ratelimits.find(binding => binding.name === 'AUTHORITY_BURSTS');
+const requireWorkerTool = createRequire(new URL('../../relay-cloudflare/package.json', import.meta.url));
+const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } = requireWorkerTool('miniflare');
+const { unstable_readConfig } = requireWorkerTool('wrangler');
+const { ratelimits } = unstable_readConfig({ config: join(crate, 'wrangler.toml') });
 
 const PASSWORD_DOMAINS = {
   account: 'windshare-account-password-v1:',
@@ -89,12 +88,20 @@ function directoryRelease(nodes) {
     DIRECTORY_CERTIFICATE: JSON.stringify(certificate), DIRECTORY_SIGNING_SEED: online.privateKey.export({ format: 'jwk' }).d } };
 }
 
+export function edgeLimits(overrides = {}) {
+  return Object.fromEntries(ratelimits
+    .filter(({ name }) => overrides[name] !== null)
+    .map(({ name, namespace_id, simple }) => [
+      name, { namespace_id, simple: { ...simple, limit: overrides[name] ?? simple.limit } },
+    ]));
+}
+
 export async function fixture(
   t,
   extra = {},
   {
     activeNode = false, outbound = null, testControl = false, manualAlarm = false,
-    burst = authorityBursts.simple.limit, handleStructuredLogs,
+    limits, handleStructuredLogs,
   } = {},
 ) {
   const keys = await mkdtemp(join(tmpdir(), 'windshare-password-edge-test-'));
@@ -366,9 +373,6 @@ export async function fixture(
         if (url.href !== base + '/.well-known/windshare') throw Error('Unexpected outbound request ' + url.href);
         return Response.json(signedDescriptor(host, nodeKey, node, authority));
       },
-      ratelimits: { AUTHORITY_BURSTS: {
-        namespace_id: authorityBursts.namespace_id, simple: { ...authorityBursts.simple, limit: burst },
-      } },
       kvNamespaces: ['DIRECTORY'],
       bindings: {
         API_ORIGIN: 'https://localhost',
@@ -380,6 +384,7 @@ export async function fixture(
         ...bindings,
         ...extra,
       },
+      ratelimits: edgeLimits(limits),
       durableObjects: { AUTHORITY: { className: useWrapper ? 'AuthorityFixture' : 'NetworkAuthority', useSQLite: true } },
     }],
   }));

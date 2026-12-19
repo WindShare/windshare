@@ -202,8 +202,8 @@ func (service *Service) Register(ctx context.Context) (err error) {
 		service.transitionPrompt(ctx, record, *challenge)
 		return nil
 	}
-	// A changed policy or source can invalidate completed work. Let the user retry
-	// against the newly saved challenge instead of repeatedly consuming their CPU.
+	// Work can expire in transit. Require a new user action before spending
+	// more CPU on the replacement challenge.
 	return Rejected.failure(errSetupChanged)
 }
 

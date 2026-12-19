@@ -60,7 +60,7 @@ pub fn check_host() -> Result<()> {
         Ok(())
     })();
     let closed = host.close();
-    result.and(closed)
+    result.and_then(|()| closed.map_err(Into::into))
 }
 
 fn connect(endpoint: &Endpoint) -> Result<WebSocket<TcpStream>> {
@@ -77,7 +77,7 @@ fn connect(endpoint: &Endpoint) -> Result<WebSocket<TcpStream>> {
     Ok(socket)
 }
 
-pub fn run(shared: &Shared, commands: &Receiver<Command>) -> Result<()> {
+pub fn run(shared: &Shared, commands: &Receiver<Command>) -> Result<(), crate::HostFailure> {
     let host = Host::start().context("start local engine host")?;
     publish_host_endpoint(shared, &host.endpoint);
     let mut sequence = 0_u64;
@@ -100,7 +100,8 @@ pub fn run(shared: &Shared, commands: &Receiver<Command>) -> Result<()> {
         tracing::warn!(event = "desktop.control_reconnecting", session_id = %host.endpoint.session_id, %error);
         shared
             .wake
-            .wait(&mut polling::Events::new(), Some(RETRY_INTERVAL))?;
+            .wait(&mut polling::Events::new(), Some(RETRY_INTERVAL))
+            .context("waiting for host reconnection")?;
     }
     shutdown_host(shared, host)
 }
@@ -124,7 +125,7 @@ fn publish_host_endpoint(shared: &Shared, endpoint: &Endpoint) {
     });
 }
 
-fn shutdown_host(shared: &Shared, host: Host) -> Result<()> {
+fn shutdown_host(shared: &Shared, host: Host) -> Result<(), crate::HostFailure> {
     *shared.endpoint.lock().expect("endpoint lock") = None;
     shared.update(|draft| draft.set_connection(Connection::Closing));
     let session_id = host.endpoint.session_id.clone();

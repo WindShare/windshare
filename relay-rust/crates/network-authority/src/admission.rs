@@ -1,6 +1,11 @@
+mod issuance;
+pub use issuance::WorkIssuance;
+
 use crate::{
     Authority, Challenge, Environment, Fault, Rate, RegistrationMode, Settings, Store,
-    challenges::{AcceptedProof, CHALLENGE_SECONDS, ProofCheck, ProofKind, VerifiedEmail},
+    challenges::{
+        AcceptedEmail, Answer, CHALLENGE_SECONDS, EmailCheck, EmailRecipient, fingerprint, work,
+    },
     registration::RegistrationAttempt,
     store::{key, load, save},
 };
@@ -14,9 +19,7 @@ use windshare_relay_access::{
 };
 
 const SOURCE_BURSTS_FOR_WORK: u64 = 2;
-const WORK_ISSUANCE_HEADROOM: u64 = 4;
-const GLOBAL_CREATION_KEY: &str = "creation-global";
-const GLOBAL_WORK_ISSUANCE_KEY: &str = "work-issuance-global";
+const GLOBAL_REGISTRATION_KEY: &str = "creation-global";
 const SOURCE_BUCKET_DOMAIN: &[u8] = b"windshare/authority-source-bucket/v1";
 const SOURCE_LOG_DOMAIN: &[u8] = b"windshare/authority-source-log/v1";
 const THROTTLE_BUCKET_DOMAIN: &[u8] = b"windshare/authority-throttle-bucket/v1";
@@ -36,13 +39,13 @@ pub enum ThrottleTarget<'a> {
     Global,
 }
 
-#[derive(Clone, Copy)]
-pub struct AdmissionProof<'a> {
-    pub challenge: Option<&'a str>,
-    pub solution: Option<&'a str>,
+enum Authorization {
+    Automatic,
+    Work,
+    Email(AcceptedEmail),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct TokenBucket {
     credit: u64,
     updated: u64,
@@ -60,9 +63,15 @@ impl TokenBucket {
     }
 
     fn load(store: &impl Store, key: &str, rate: &Rate, now: u64) -> Result<Self> {
-        let mut bucket = load::<Self>(store, key)?.unwrap_or_else(|| Self::new(rate, now));
+        Ok(Self::restore(load(store, key)?, rate, now))
+    }
+
+    const fn restore(previous: Option<Self>, rate: &Rate, now: u64) -> Self {
+        let Some(mut bucket) = previous else {
+            return Self::new(rate, now);
+        };
         bucket.refill(rate, now);
-        Ok(bucket)
+        bucket
     }
 
     const fn refill(&mut self, rate: &Rate, now: u64) {
@@ -77,6 +86,11 @@ impl TokenBucket {
             self.credit = credit;
             self.updated = now - elapsed % rate.refill_seconds;
         }
+    }
+
+    const fn spend(&mut self, rate: &Rate) {
+        self.credit -= 1;
+        self.mark_expiry(rate);
     }
 
     const fn mark_expiry(&mut self, rate: &Rate) {
@@ -97,27 +111,30 @@ impl TokenBucket {
 }
 
 #[derive(Serialize, Deserialize)]
-struct SourceCreation {
+struct SourceRegistrations {
     #[serde(flatten)]
     bucket: TokenBucket,
     bursts: u64,
 }
 
-pub struct CreationAdmission {
+pub struct RegistrationAdmission {
     source_key: String,
     source_bucket: String,
-    source: SourceCreation,
+    source: SourceRegistrations,
     source_rate: Rate,
     global: TokenBucket,
     global_rate: Rate,
     now: u64,
-    mode: RegistrationMode,
-    proof: Option<AcceptedProof>,
+    authorization: Authorization,
 }
 
-impl CreationAdmission {
+impl RegistrationAdmission {
     pub(crate) const fn mode(&self) -> RegistrationMode {
-        self.mode
+        match self.authorization {
+            Authorization::Automatic => RegistrationMode::Automatic,
+            Authorization::Work => RegistrationMode::ProofOfWork,
+            Authorization::Email(_) => RegistrationMode::Email,
+        }
     }
 
     pub(crate) fn source_bucket(&self) -> &str {
@@ -125,33 +142,34 @@ impl CreationAdmission {
     }
 
     pub(crate) const fn verified_email(&self) -> Option<(&str, &str)> {
-        match &self.proof {
-            Some(proof) => proof.verified_email(),
-            None => None,
+        match &self.authorization {
+            Authorization::Email(email) => Some(email.mailbox()),
+            Authorization::Automatic | Authorization::Work => None,
         }
     }
 
-    pub(crate) fn consume(mut self, store: &mut impl Store) -> Result<Option<VerifiedEmail>> {
-        self.source.bucket.credit -= 1;
-        self.source.bucket.mark_expiry(&self.source_rate);
-        self.global.credit -= 1;
-        self.global.mark_expiry(&self.global_rate);
+    pub(crate) fn consume(mut self, store: &mut impl Store) -> Result<Option<EmailRecipient>> {
+        // Registration on a fresh device spends one slot even if its mailbox
+        // recovers an existing account. A retry of an issued device never gets here.
+        self.source.bucket.spend(&self.source_rate);
+        self.global.spend(&self.global_rate);
         store.prune_rate_limits(self.now)?;
         save(store, &self.source_key, &self.source)?;
-        save(store, GLOBAL_CREATION_KEY, &self.global)?;
-        self.proof
-            .map(|proof| proof.consume(store))
-            .transpose()
-            .map(Option::flatten)
+        save(store, GLOBAL_REGISTRATION_KEY, &self.global)?;
+        match self.authorization {
+            Authorization::Email(email) => email.consume(store).map(Some),
+            Authorization::Automatic | Authorization::Work => Ok(None),
+        }
     }
 }
 
-struct CreationContext<'a> {
+struct RegistrationContext<'a> {
     attempt: RegistrationAttempt,
     source_id: &'a [u8; 32],
     source_bucket: &'a str,
     mode: RegistrationMode,
     escalated: bool,
+    global_credit: u64,
     now: u64,
 }
 
@@ -257,92 +275,101 @@ impl<R: Store, E: Environment> Authority<R, E> {
         // drains an innocent caller's local budget.
         self.store.prune_rate_limits(now)?;
         for (bucket_key, mut bucket, rate) in buckets {
-            bucket.credit -= 1;
-            bucket.mark_expiry(&rate);
+            bucket.spend(&rate);
             save(&mut self.store, &bucket_key, &bucket)?;
         }
         Ok(())
     }
 
-    fn verify_creation_proof(
+    fn authorize_registration(
         &mut self,
-        ctx: &CreationContext<'_>,
-        proof: AdmissionProof<'_>,
+        ctx: &RegistrationContext<'_>,
+        answer: Option<Answer<'_>>,
         settings: &Settings,
-    ) -> Result<Option<AcceptedProof>> {
-        let kind = match ctx.mode {
-            RegistrationMode::Automatic => return Ok(None),
-            RegistrationMode::ProofOfWork => ProofKind::Work,
-            RegistrationMode::Email => ProofKind::Email,
-        };
-        match self.check_registration_proof(ctx.attempt, kind, proof.challenge, proof.solution)? {
-            ProofCheck::Accepted(accepted) => Ok(Some(accepted)),
-            ProofCheck::Retry(challenge) if kind == ProofKind::Email => Err(verification_required(
-                ctx.attempt,
-                ctx.source_bucket,
-                ctx.mode,
-                ctx.escalated,
-                challenge,
-            )),
-            ProofCheck::Retry(_) | ProofCheck::Unavailable => {
-                let challenge = match kind {
-                    ProofKind::Email => Challenge {
-                        id: String::new(),
-                        delivery_revision: None,
-                        mode: ctx.mode,
-                        bits: 0,
-                        expires_at: ctx.now + CHALLENGE_SECONDS,
-                    },
-                    ProofKind::Work => self.work_challenge(
-                        ctx.attempt,
-                        ctx.source_id,
-                        ctx.source_bucket,
-                        settings,
-                    )?,
-                };
-                Err(verification_required(
-                    ctx.attempt,
-                    ctx.source_bucket,
-                    ctx.mode,
-                    ctx.escalated,
-                    challenge,
-                ))
+        issuance: &mut WorkIssuance,
+    ) -> Result<Authorization> {
+        let challenge = match ctx.mode {
+            RegistrationMode::Automatic => return Ok(Authorization::Automatic),
+            RegistrationMode::ProofOfWork => {
+                let peppers = self.environment.password_peppers();
+                if let Some(answer) = answer {
+                    let checked = work::verify(peppers, ctx.attempt, ctx.now, answer);
+                    tracing::debug!(
+                        event = "registration_work_checked",
+                        attempt = %ctx.attempt.fingerprint(),
+                        source_bucket = ctx.source_bucket,
+                        challenge_fingerprint = %fingerprint(answer.id),
+                        configured_bits = settings.pow_bits,
+                        issued_bits = checked.as_ref().ok().map(|terms| terms.bits),
+                        rejection = ?checked.as_ref().err(),
+                        accepted = checked.is_ok(),
+                    );
+                    if checked.is_ok() {
+                        return Ok(Authorization::Work);
+                    }
+                }
+                issuance.challenge(ctx, settings, peppers)?
             }
-        }
+            RegistrationMode::Email => match self.check_registration_email(ctx.attempt, answer)? {
+                EmailCheck::Accepted(email) => return Ok(Authorization::Email(email)),
+                EmailCheck::Retry(challenge) => challenge,
+                EmailCheck::Unavailable => Challenge {
+                    id: String::new(),
+                    delivery_revision: None,
+                    mode: ctx.mode,
+                    bits: 0,
+                    expires_at: ctx.now + CHALLENGE_SECONDS,
+                },
+            },
+        };
+        Err(verification_required(ctx, challenge))
     }
 
-    pub(crate) fn creation_admission(
+    pub(crate) fn admit_registration(
         &mut self,
         source: &str,
         attempt: RegistrationAttempt,
-        proof: AdmissionProof<'_>,
+        answer: Option<Answer<'_>>,
         settings: &Settings,
         account_count: u64,
-    ) -> Result<CreationAdmission> {
+        issuance: &mut WorkIssuance,
+    ) -> Result<RegistrationAdmission> {
         let now = self.environment.now();
         let source_id = self.daily_digest(SOURCE_BUCKET_DOMAIN, source.as_bytes(), now);
         let source_key = key("creation-source", &source_id);
         let source_bucket = self.source_log_tag(source, now);
         let mut local =
-            load::<SourceCreation>(&self.store, &source_key)?.unwrap_or_else(|| SourceCreation {
-                bucket: TokenBucket::new(&settings.source_rate, now),
-                bursts: 0,
+            load::<SourceRegistrations>(&self.store, &source_key)?.unwrap_or_else(|| {
+                SourceRegistrations {
+                    bucket: TokenBucket::new(&settings.source_rate, now),
+                    bursts: 0,
+                }
             });
-        let global =
-            TokenBucket::load(&self.store, GLOBAL_CREATION_KEY, &settings.global_rate, now)?;
+        let global = TokenBucket::load(
+            &self.store,
+            GLOBAL_REGISTRATION_KEY,
+            &settings.global_rate,
+            now,
+        )?;
         local.bucket.refill(&settings.source_rate, now);
         if local.bucket.credit == settings.source_rate.burst {
             local.bursts = 0;
         }
+        let policy_mode = settings
+            .registration
+            .mode(account_count, self.environment.email_delivery_configured());
         let local_wait = local.bucket.retry_after(&settings.source_rate, now);
         let global_wait = global.retry_after(&settings.global_rate, now);
         let retry_after = local_wait.max(global_wait);
         if retry_after > 0 {
-            let reason = creation_rate_reason(local_wait > 0, global_wait > 0);
-            if local_wait > 0 {
-                // Global backpressure must not push an innocent source into PoW
-                // or allocate per-source storage during a network-wide spike.
-                local.bursts = local.bursts.saturating_add(1);
+            let reason = registration_rate_reason(local_wait > 0, global_wait > 0);
+            // Only automatic registration can escalate. Once it has escalated,
+            // repeated refusals cannot affect admission and must stay read-only.
+            if local_wait > 0
+                && policy_mode == RegistrationMode::Automatic
+                && local.bursts < SOURCE_BURSTS_FOR_WORK
+            {
+                local.bursts += 1;
                 local.bucket.mark_expiry(&settings.source_rate);
                 self.store.prune_rate_limits(now)?;
                 save(&mut self.store, &source_key, &local)?;
@@ -357,9 +384,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
             );
             return Err(Fault::RateLimited { retry_after }.into());
         }
-        let policy_mode = settings
-            .registration
-            .mode(account_count, self.environment.email_delivery_configured());
         let escalated =
             policy_mode == RegistrationMode::Automatic && local.bursts >= SOURCE_BURSTS_FOR_WORK;
         let mode = if escalated {
@@ -367,16 +391,17 @@ impl<R: Store, E: Environment> Authority<R, E> {
         } else {
             policy_mode
         };
-        let ctx = CreationContext {
+        let ctx = RegistrationContext {
             attempt,
             source_id: &source_id,
             source_bucket: &source_bucket,
             mode,
             escalated,
+            global_credit: global.credit,
             now,
         };
-        let accepted = self.verify_creation_proof(&ctx, proof, settings)?;
-        Ok(CreationAdmission {
+        let authorization = self.authorize_registration(&ctx, answer, settings, issuance)?;
+        Ok(RegistrationAdmission {
             source_key,
             source_bucket,
             source: local,
@@ -384,48 +409,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
             global,
             global_rate: settings.global_rate.clone(),
             now,
-            mode,
-            proof: accepted,
+            authorization,
         })
-    }
-
-    pub(crate) fn charge_work_issuance(
-        &mut self,
-        source_id: &[u8; 32],
-        source_bucket: &str,
-        settings: &Settings,
-        now: u64,
-    ) -> Result<()> {
-        let source_key = key("work-issuance-source", source_id);
-        let source_rate = work_issuance_rate(&settings.source_rate);
-        let global_rate = work_issuance_rate(&settings.global_rate);
-        let mut local = TokenBucket::load(&self.store, &source_key, &source_rate, now)?;
-        let mut global =
-            TokenBucket::load(&self.store, GLOBAL_WORK_ISSUANCE_KEY, &global_rate, now)?;
-
-        let source_wait = local.retry_after(&source_rate, now);
-        let global_wait = global.retry_after(&global_rate, now);
-        let retry_after = source_wait.max(global_wait);
-        if retry_after > 0 {
-            tracing::debug!(
-                event = "registration_work_issuance_limited",
-                source_bucket,
-                source_wait,
-                global_wait
-            );
-            return Err(Fault::RateLimited { retry_after }.into());
-        }
-        local.credit -= 1;
-        local.mark_expiry(&source_rate);
-        global.credit -= 1;
-        global.mark_expiry(&global_rate);
-        self.store.prune_rate_limits(now)?;
-        save(&mut self.store, &source_key, &local)?;
-        save(&mut self.store, GLOBAL_WORK_ISSUANCE_KEY, &global)
     }
 }
 
-const fn creation_rate_reason(local_empty: bool, global_empty: bool) -> &'static str {
+const fn registration_rate_reason(local_empty: bool, global_empty: bool) -> &'static str {
     match (local_empty, global_empty) {
         (true, true) => "source_and_global_rate_limited",
         (true, false) => "source_rate_limited",
@@ -433,27 +422,13 @@ const fn creation_rate_reason(local_empty: bool, global_empty: bool) -> &'static
     }
 }
 
-fn verification_required(
-    attempt: RegistrationAttempt,
-    source_bucket: &str,
-    mode: RegistrationMode,
-    escalated: bool,
-    challenge: Challenge,
-) -> anyhow::Error {
+fn verification_required(ctx: &RegistrationContext<'_>, challenge: Challenge) -> anyhow::Error {
     tracing::debug!(
         event = "registration_verification_required",
-        attempt = %attempt.fingerprint(),
-        source_bucket,
-        ?mode,
-        reason = if escalated { "source_burst" } else { "policy" },
+        attempt = %ctx.attempt.fingerprint(),
+        source_bucket = ctx.source_bucket,
+        mode = ?ctx.mode,
+        reason = if ctx.escalated { "source_burst" } else { "policy" },
     );
     Fault::Verification { challenge }.into()
-}
-
-const fn work_issuance_rate(rate: &Rate) -> Rate {
-    // Abandoned and expired challenges use issuance capacity without creating accounts.
-    Rate {
-        burst: rate.burst.saturating_mul(WORK_ISSUANCE_HEADROOM),
-        refill_seconds: rate.refill_seconds.div_ceil(WORK_ISSUANCE_HEADROOM),
-    }
 }

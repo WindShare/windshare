@@ -110,32 +110,46 @@ const fn code_entry_text(attempt: Option<Attempt>) -> Text {
     }
 }
 
-pub(super) fn issue_message(
+pub(super) fn status_issue_message(
     issue: AccountIssue,
-    page: AccountPage,
-    attempt: Option<Attempt>,
-    recovery: Option<Recovery>,
-    retry_local: Option<&str>,
+    view: &AccountView,
     locale: Language,
 ) -> String {
-    format_issue_message(issue, page, attempt, None, recovery, retry_local, locale)
+    // Background setup has no command receipt. Only a signed-out selection needs registration.
+    let primary = match issue.code {
+        Code::RateLimited { .. } if view.status.signed_out() => Text::AccountRegistrationLimited,
+        _ => primary_text(issue, AccountPage::Overview),
+    };
+    format_issue_message(
+        issue,
+        AccountPage::Overview,
+        primary,
+        None,
+        view.status.recovery,
+        view.retry_local.as_deref(),
+        locale,
+    )
 }
 
-fn format_issue_message(
-    issue: AccountIssue,
-    page: AccountPage,
-    attempt: Option<Attempt>,
-    detail: Option<&str>,
-    recovery: Option<Recovery>,
-    retry_local: Option<&str>,
-    locale: Language,
-) -> String {
+fn command_issue_text(receipt: &AccountFailure, page: AccountPage) -> Text {
+    let attempt = receipt.attempt;
+    let recovery = receipt.recovery;
     let code_available = matches!(
         recovery,
         Some(Recovery::EnterEmailCode | Recovery::UseSessionCode)
     );
     let editing_address = matches!(page, AccountPage::Email(_, EmailStep::Address));
-    let primary = match issue.code {
+    match receipt.issue.code {
+        Code::RateLimited { .. }
+            if matches!(
+                attempt,
+                Some(Attempt::Rejected(
+                    Action::Register | Action::Email | Action::Verify | Action::Resume
+                ))
+            ) =>
+        {
+            Text::AccountRegistrationLimited
+        }
         Code::AccountBlocked if matches!(attempt, Some(Attempt::Rejected(Action::Login))) => {
             Text::AccountLoginBlocked
         }
@@ -152,8 +166,20 @@ fn format_issue_message(
         {
             code_entry_text(attempt)
         }
-        _ => primary_text(issue, page),
-    };
+        _ => primary_text(receipt.issue, page),
+    }
+}
+
+fn format_issue_message(
+    issue: AccountIssue,
+    page: AccountPage,
+    primary: Text,
+    detail: Option<&str>,
+    recovery: Option<Recovery>,
+    retry_local: Option<&str>,
+    locale: Language,
+) -> String {
+    let editing_address = matches!(page, AccountPage::Email(_, EmailStep::Address));
     let mut message = locale.text(primary).to_owned();
     if let Code::AccountServiceResponse {
         http_status: Some(status),
@@ -270,7 +296,7 @@ pub(super) fn failure_message(
             format_issue_message(
                 receipt.issue,
                 page,
-                receipt.attempt,
+                command_issue_text(receipt, page),
                 unsaved_login.as_deref(),
                 receipt.recovery,
                 receipt.retry_local.as_deref(),
