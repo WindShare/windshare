@@ -73,7 +73,7 @@ func (s *candidateSubscription) gather(candidate *pion.ICECandidate) {
 	s.emit(candidate)
 	for _, mapping := range s.connection.mapped {
 		if mapping.Local == local && mapping.Protocol == host.Protocol.String() {
-			s.emitMapping(mapping, &host)
+			s.emitMapping(mapping, &host, true)
 		}
 	}
 }
@@ -111,15 +111,27 @@ func (s *candidateSubscription) recordProbe(result *hostProbeResult) {
 	// A matching router mapping suppresses a second advertisement. STUN still
 	// succeeded on this socket, and profile accounting precedes gathering completion.
 	s.observe(func() { s.connection.observe(HostSTUNDiscovered, family) })
-	s.emitMapping(result.mapping, result.host)
+	s.emitMapping(result.mapping, result.host, false)
 }
 
-func (s *candidateSubscription) emitMapping(mapping MappedEndpoint, host *pion.ICECandidate) {
-	if s.seen[mapping] || !s.connection.claimInitialMapping(mapping) {
+func (s *candidateSubscription) emitMapping(mapping MappedEndpoint, host *pion.ICECandidate, trusted bool) {
+	if s.seen[mapping] || s.connection.hasDeliveredMapping(mapping) {
 		return
 	}
-	if candidate, ok := synthesizeMappedCandidate(mapping, host.SDPMid, host.SDPMLineIndex); ok {
-		s.seen[mapping] = true
-		s.emit(candidate)
+	candidate, ok := synthesizeMappedCandidate(mapping, host.SDPMid, host.SDPMLineIndex)
+	if !ok {
+		return
 	}
+	s.seen[mapping] = true
+	if !s.observe(func() { s.connection.observeCandidate(candidate) }) || s.callback == nil {
+		return
+	}
+	// Only trusted initial leases that actually reached a non-nil callback may
+	// suppress supplemental delivery. Ordinary STUN lacks mapped provenance and
+	// can be rejected when CandidateBudget reserves slots for mapped candidates,
+	// while nil or revoked callbacks never delivered the lease to any consumer.
+	if trusted {
+		s.connection.recordDeliveredInitialMapping(mapping)
+	}
+	s.callback(candidate)
 }

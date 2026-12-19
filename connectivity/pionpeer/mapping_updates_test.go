@@ -218,7 +218,7 @@ func TestSupplementalMappingsPreserveGatheringAndNormalize(t *testing.T) {
 		synctest.Wait()
 		d := &peer.candidates
 		if closedEvents != 1 || gathered != 1 || discovered != 0 || len(advertised) != 2 || candidateObs != obsBeforeStop ||
-			d.supplementalCallback != nil || d.hosts != nil || d.supplementalSeen != nil {
+			d.supplementalCallback != nil || d.hosts != nil || d.deliveredInitialMappings != nil {
 			t.Fatalf("post-stop state mismatch: closed=%d gathered=%d discovered=%d candidates=%d obs=%d/%d",
 				closedEvents, gathered, discovered, len(advertised), candidateObs, obsBeforeStop)
 		}
@@ -573,6 +573,210 @@ func TestOnICECandidateHandoffPreservesSupplementalState(t *testing.T) {
 			if nextEnds != 1 || !peer.candidates.hostsComplete || !slices.Equal(rejected, []string{supplementalRejectUnmatchedHost}) {
 				t.Fatalf("gathering completion after handoff failed: nextEnds=%d hostsComplete=%v rejected=%v",
 					nextEnds, peer.candidates.hostsComplete, rejected)
+			}
+		})
+	})
+}
+
+func TestSameTupleSTUNAllowsSupplementalProvenanceUpgradeAndReverseDedup(t *testing.T) {
+	t.Run("stun_before_supplemental", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			external := netip.MustParseAddrPort("203.0.113.1:4000")
+			udp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: external, Protocol: "udp"}
+			peer := lifecyclePeer(t, lifecycleProbe(func(context.Context, netip.AddrPort) (netip.AddrPort, error) {
+				return external, nil
+			}))
+			var mappings []MappedEndpoint
+			peer.request.CurrentMappings = func() []MappedEndpoint { return mappings }
+			var srflxOrigins []string
+			peer.request.Observe = func(e Event) {
+				if e.Milestone == "candidate" && e.Candidate != nil && e.Candidate.Type == "srflx" {
+					srflxOrigins = append(srflxOrigins, e.Candidate.Origin)
+				}
+			}
+			var primarySrflx []bool
+			peer.OnICECandidate(func(c *pion.ICECandidate) {
+				if c != nil && c.Typ == pion.ICECandidateTypeSrflx {
+					primarySrflx = append(primarySrflx, peer.IsMappedCandidate(c.ToJSON().Candidate))
+				}
+			})
+			var supplemental []*pion.ICECandidate
+			var supplementalMapped []bool
+			peer.OnSupplementalCandidate(func(c *pion.ICECandidate) {
+				supplemental = append(supplemental, c)
+				supplementalMapped = append(supplementalMapped, peer.IsMappedCandidate(c.ToJSON().Candidate))
+			})
+
+			peer.candidates.receive(lifecycleHost(2000))
+			peer.candidates.receive(nil)
+			synctest.Wait()
+			if !slices.Equal(primarySrflx, []bool{false}) || len(supplemental) != 0 {
+				t.Fatalf("ordinary STUN result misclassified or leaked: primary=%v supplemental=%v", primarySrflx, supplemental)
+			}
+
+			// A later trusted gateway lease for the same tuple must upgrade provenance
+			// and deliver via OnSupplementalCandidate without duplicating on re-refresh.
+			mappings = []MappedEndpoint{udp}
+			peer.RefreshMappings()
+			peer.RefreshMappings()
+			synctest.Wait()
+			if len(supplemental) != 1 || !slices.Equal(supplementalMapped, []bool{true}) || !slices.Equal(srflxOrigins, []string{"ordinary", "mapped"}) {
+				t.Fatalf("supplemental upgrade failed: supplemental=%d mapped=%v origins=%v", len(supplemental), supplementalMapped, srflxOrigins)
+			}
+			peer.stopSupplementalMappings(supplementalStopReasonSelectedPair)
+			if !peer.IsMappedCandidate(supplemental[0].ToJSON().Candidate) {
+				t.Fatal("upgraded supplemental mapping lost provenance after stop")
+			}
+		})
+	})
+
+	t.Run("supplemental_before_stun", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			external := netip.MustParseAddrPort("203.0.113.1:4000")
+			udp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: external, Protocol: "udp"}
+			releaseSTUN := make(chan struct{})
+			peer := lifecyclePeer(t, lifecycleProbe(func(ctx context.Context, _ netip.AddrPort) (netip.AddrPort, error) {
+				select {
+				case <-ctx.Done():
+					return netip.AddrPort{}, ctx.Err()
+				case <-releaseSTUN:
+					return external, nil
+				}
+			}))
+			peer.request.CurrentMappings = func() []MappedEndpoint { return []MappedEndpoint{udp} }
+			var discovered int
+			peer.request.Observe = func(e Event) {
+				if e.Milestone == HostSTUNDiscovered {
+					discovered++
+				}
+			}
+			var primarySrflx, supplementalGot int
+			peer.OnICECandidate(func(c *pion.ICECandidate) {
+				if c != nil && c.Typ == pion.ICECandidateTypeSrflx {
+					primarySrflx++
+				}
+			})
+			peer.OnSupplementalCandidate(func(c *pion.ICECandidate) {
+				if c != nil && peer.IsMappedCandidate(c.ToJSON().Candidate) {
+					supplementalGot++
+				}
+			})
+
+			peer.candidates.receive(lifecycleHost(2000))
+			synctest.Wait()
+			peer.RefreshMappings()
+			synctest.Wait()
+			if supplementalGot != 1 || primarySrflx != 0 {
+				t.Fatalf("supplemental did not precede STUN: supplemental=%d primarySrflx=%d", supplementalGot, primarySrflx)
+			}
+			close(releaseSTUN)
+			peer.candidates.receive(nil)
+			synctest.Wait()
+			if discovered != 1 || primarySrflx != 0 || supplementalGot != 1 {
+				t.Fatalf("late matching STUN lost accounting or duplicated emission: discovered=%d primarySrflx=%d supplemental=%d",
+					discovered, primarySrflx, supplementalGot)
+			}
+		})
+	})
+
+	t.Run("delivered_initial_mapping_suppresses_supplemental", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			udp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: netip.MustParseAddrPort("203.0.113.1:4000"), Protocol: "udp"}
+			peer := lifecyclePeer(t, nil)
+			peer.mapped = []MappedEndpoint{udp}
+			peer.request.CurrentMappings = func() []MappedEndpoint { return []MappedEndpoint{udp} }
+			var primarySrflx, supplementalGot int
+			peer.OnICECandidate(func(c *pion.ICECandidate) {
+				if c != nil && c.Typ == pion.ICECandidateTypeSrflx && peer.IsMappedCandidate(c.ToJSON().Candidate) {
+					primarySrflx++
+				}
+			})
+			peer.OnSupplementalCandidate(func(*pion.ICECandidate) { supplementalGot++ })
+
+			peer.candidates.receive(lifecycleHost(2000))
+			peer.candidates.receive(nil)
+			synctest.Wait()
+			peer.RefreshMappings()
+			synctest.Wait()
+			if primarySrflx != 1 || supplementalGot != 0 {
+				t.Fatalf("initial delivered lease was lost or duplicated: primary=%d supplemental=%d", primarySrflx, supplementalGot)
+			}
+			peer.stopSupplementalMappings(supplementalStopReasonSelectedPair)
+			if peer.candidates.deliveredInitialMappings != nil {
+				t.Fatal("deliveredInitialMappings was not cleared on stop")
+			}
+		})
+	})
+}
+
+func TestNilOrRevokedPrimaryCallbackDoesNotConsumeSupplementalDelivery(t *testing.T) {
+	t.Run("nil_callback_with_initial_mapped_and_stun", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			udp1 := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: netip.MustParseAddrPort("203.0.113.1:4000"), Protocol: "udp"}
+			udp2 := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2001"), External: netip.MustParseAddrPort("203.0.113.1:4001"), Protocol: "udp"}
+			peer := lifecyclePeer(t, lifecycleProbe(func(_ context.Context, local netip.AddrPort) (netip.AddrPort, error) {
+				if local.Port() == 2001 {
+					return udp2.External, nil
+				}
+				return udp1.External, nil
+			}))
+			peer.mapped = []MappedEndpoint{udp1}
+			peer.request.CurrentMappings = func() []MappedEndpoint { return []MappedEndpoint{udp1, udp2} }
+
+			// Gather while OnICECandidate still holds the constructor's nil callback.
+			peer.OnICECandidate(nil)
+			peer.candidates.receive(lifecycleHost(2000))
+			peer.candidates.receive(lifecycleHost(2001))
+			peer.candidates.receive(nil)
+			synctest.Wait()
+
+			var got []uint16
+			peer.OnSupplementalCandidate(func(c *pion.ICECandidate) {
+				if c != nil && peer.IsMappedCandidate(c.ToJSON().Candidate) {
+					got = append(got, c.Port)
+				}
+			})
+			synctest.Wait()
+			peer.RefreshMappings()
+			synctest.Wait()
+			if !slices.Equal(got, []uint16{4000, 4001}) {
+				t.Fatalf("late OnSupplementalCandidate missed or duplicated mappings after nil primary callback: %v", got)
+			}
+		})
+	})
+
+	t.Run("observer_revoked_primary_callback_with_initial_mapped", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			udp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: netip.MustParseAddrPort("203.0.113.1:4000"), Protocol: "udp"}
+			peer := lifecyclePeer(t, nil)
+			peer.mapped = []MappedEndpoint{udp}
+			peer.request.CurrentMappings = func() []MappedEndpoint { return []MappedEndpoint{udp} }
+			revoked := false
+			peer.request.Observe = func(e Event) {
+				if !revoked && e.Milestone == "candidate" && e.Candidate != nil && e.Candidate.Type == "srflx" {
+					revoked = true
+					peer.OnICECandidate(func(*pion.ICECandidate) {})
+				}
+			}
+			var primarySrflx int
+			peer.OnICECandidate(func(c *pion.ICECandidate) {
+				if c != nil && c.Typ == pion.ICECandidateTypeSrflx {
+					primarySrflx++
+				}
+			})
+			var supplemental []uint16
+			peer.OnSupplementalCandidate(func(c *pion.ICECandidate) {
+				if c != nil && peer.IsMappedCandidate(c.ToJSON().Candidate) {
+					supplemental = append(supplemental, c.Port)
+				}
+			})
+
+			peer.candidates.receive(lifecycleHost(2000))
+			peer.candidates.receive(nil)
+			synctest.Wait()
+			if !revoked || primarySrflx != 0 || !slices.Equal(supplemental, []uint16{4000}) {
+				t.Fatalf("revoked initial mapping not recovered by supplemental stream: revoked=%v primary=%d supplemental=%v",
+					revoked, primarySrflx, supplemental)
 			}
 		})
 	})

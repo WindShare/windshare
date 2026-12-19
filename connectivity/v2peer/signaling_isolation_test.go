@@ -479,3 +479,63 @@ func TestSenderUncertainCandidateCancelAfterOpenDoesNotCountAsEmitted(t *testing
 		}
 	})
 }
+
+func TestCandidateAdmissionUpgradesReservedSTUNSlotWhenLateMappingArrives(t *testing.T) {
+	t.Run("reserved_slot_claimed_after_provenance_upgrade", func(t *testing.T) {
+		peer := newTestPeerConnection()
+		accept := candidateAdmission(peer, 12)
+		fillers := []pion.ICECandidate{
+			{Foundation: "1", Priority: 100, Address: "192.168.1.2", Port: 5000, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+			{Foundation: "1", Priority: 100, Address: "192.168.1.2", Port: 5001, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+			{Foundation: "2", Priority: 100, Address: "2001:db8::1", Port: 5000, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+			{Foundation: "2", Priority: 100, Address: "2001:db8::1", Port: 5001, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+			{Foundation: "3", Priority: 100, Address: "198.51.100.1", Port: 5000, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1},
+			{Foundation: "3", Priority: 100, Address: "198.51.100.1", Port: 5001, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1},
+			{Foundation: "4", Priority: 100, Address: "192.168.1.2", Port: 5000, Protocol: pion.ICEProtocolTCP, Typ: pion.ICECandidateTypeHost, Component: 1, TCPType: "passive"},
+			{Foundation: "4", Priority: 100, Address: "192.168.1.2", Port: 5001, Protocol: pion.ICEProtocolTCP, Typ: pion.ICECandidateTypeHost, Component: 1, TCPType: "passive"},
+			{Foundation: "5", Priority: 100, Address: "192.168.1.2", Port: 5002, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+			{Foundation: "5", Priority: 100, Address: "192.168.1.2", Port: 5003, Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeHost, Component: 1},
+		}
+		for i := range fillers {
+			if !accept(&fillers[i]) {
+				t.Fatalf("filler %d unexpectedly rejected", i)
+			}
+		}
+
+		sameTuple := pion.ICECandidate{
+			Foundation: "6", Priority: 100, Address: "203.0.113.1", Port: 6000,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1,
+			RelatedAddress: "192.168.1.2", RelatedPort: 6000,
+		}
+		// Ordinary STUN lacks mapped provenance and is rejected by the mapped reserve.
+		if accept(&sameTuple) {
+			t.Fatal("ordinary STUN candidate consumed reserved mapped slot")
+		}
+		// Once the late gateway lease grants mapped provenance, the same tuple is admitted.
+		peer.mu.Lock()
+		peer.mapped = map[string]bool{sameTuple.ToJSON().Candidate: true}
+		peer.mu.Unlock()
+		if !accept(&sameTuple) {
+			t.Fatal("late trusted mapped candidate failed to claim reserved slot")
+		}
+	})
+
+	t.Run("already_accepted_stun_deduplicates_without_extra_signal", func(t *testing.T) {
+		peer := newTestPeerConnection()
+		accept := candidateAdmission(peer, 12)
+		sameTuple := pion.ICECandidate{
+			Foundation: "6", Priority: 100, Address: "203.0.113.1", Port: 6000,
+			Protocol: pion.ICEProtocolUDP, Typ: pion.ICECandidateTypeSrflx, Component: 1,
+			RelatedAddress: "192.168.1.2", RelatedPort: 6000,
+		}
+		if !accept(&sameTuple) {
+			t.Fatal("ordinary STUN candidate should be admitted when budget is open")
+		}
+		peer.mu.Lock()
+		peer.mapped = map[string]bool{sameTuple.ToJSON().Candidate: true}
+		peer.mu.Unlock()
+		if accept(&sameTuple) {
+			t.Fatal("upgraded mapped candidate duplicated an already-admitted STUN path")
+		}
+	})
+}

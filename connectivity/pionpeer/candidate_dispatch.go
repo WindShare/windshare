@@ -11,20 +11,20 @@ import (
 // retires only its delivery and discovery work, so a Pion callback racing the
 // handoff still posts to the same ordered stream.
 type candidateDispatch struct {
-	mu                   sync.Mutex
-	current              *candidateSubscription
-	queue                []candidateEvent
-	draining             bool
-	trickle              candidateTrickleState
-	observing            int
-	afterObservation     func()
-	supplementalCallback func(*pion.ICECandidate)
-	supplementalStopped  bool
-	refreshQueued        bool
-	hosts                map[hostEndpoint]pion.ICECandidate
-	hostsComplete        bool
-	supplementalSeen     map[MappedEndpoint]bool
-	admittedMappings     []MappedEndpoint
+	mu                       sync.Mutex
+	current                  *candidateSubscription
+	queue                    []candidateEvent
+	draining                 bool
+	trickle                  candidateTrickleState
+	observing                int
+	afterObservation         func()
+	supplementalCallback     func(*pion.ICECandidate)
+	supplementalStopped      bool
+	refreshQueued            bool
+	hosts                    map[hostEndpoint]pion.ICECandidate
+	hostsComplete            bool
+	deliveredInitialMappings map[MappedEndpoint]bool
+	admittedMappings         []MappedEndpoint
 }
 
 type candidateSubscription struct {
@@ -136,7 +136,7 @@ func (d *candidateDispatch) close() {
 	d.supplementalCallback = nil
 	d.hosts = nil
 	d.hostsComplete = false
-	d.supplementalSeen = nil
+	d.deliveredInitialMappings = nil
 	d.refreshQueued = false
 	d.mu.Unlock()
 	d.replace(nil)

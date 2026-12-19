@@ -143,30 +143,39 @@ func (c *Connection) hasSupplementalConsumer() bool {
 	return d.current != nil && !d.supplementalStopped && d.supplementalCallback != nil
 }
 
-// claimInitialMapping prevents an initial or STUN-discovered mapping from
-// duplicating an already-emitted supplemental mapping, and records it so a
-// later gateway refresh will not re-emit the same translation.
-func (c *Connection) claimInitialMapping(mapping MappedEndpoint) bool {
+// hasDeliveredMapping reports whether mapping has already been delivered to an
+// application callback with trusted mapped provenance, preventing duplicate
+// STUN or initial emissions after a supplemental delivery.
+func (c *Connection) hasDeliveredMapping(mapping MappedEndpoint) bool {
 	if c.request.CurrentMappings == nil {
-		return true
+		return false
 	}
 	d := &c.candidates
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.alreadyEmittedMappingLocked(mapping) {
-		return false
-	}
-	if !d.supplementalStopped {
-		if d.supplementalSeen == nil {
-			d.supplementalSeen = make(map[MappedEndpoint]bool)
-		}
-		d.supplementalSeen[mapping] = true
-	}
-	return true
+	return d.alreadyDeliveredMappingLocked(mapping)
 }
 
-func (d *candidateDispatch) alreadyEmittedMappingLocked(mapping MappedEndpoint) bool {
-	return d.supplementalSeen[mapping] || slices.Contains(d.admittedMappings, mapping)
+// recordDeliveredInitialMapping records an initial trusted lease that actually
+// reached a non-nil OnICECandidate callback so later gateway refreshes do not
+// re-emit it via OnSupplementalCandidate.
+func (c *Connection) recordDeliveredInitialMapping(mapping MappedEndpoint) {
+	if c.request.CurrentMappings == nil {
+		return
+	}
+	d := &c.candidates
+	d.mu.Lock()
+	if !d.supplementalStopped {
+		if d.deliveredInitialMappings == nil {
+			d.deliveredInitialMappings = make(map[MappedEndpoint]bool)
+		}
+		d.deliveredInitialMappings[mapping] = true
+	}
+	d.mu.Unlock()
+}
+
+func (d *candidateDispatch) alreadyDeliveredMappingLocked(mapping MappedEndpoint) bool {
+	return d.deliveredInitialMappings[mapping] || slices.Contains(d.admittedMappings, mapping)
 }
 
 func (c *Connection) refreshMappings() {
@@ -238,7 +247,7 @@ func (c *Connection) prepareSupplementalEmission(mapping MappedEndpoint) (pion.I
 		// simply not have arrived yet; pionGatheringEnded reconciles once complete.
 		return pion.ICECandidate{}, false, d.hostsComplete
 	}
-	if d.alreadyEmittedMappingLocked(mapping) {
+	if d.alreadyDeliveredMappingLocked(mapping) {
 		return pion.ICECandidate{}, false, false
 	}
 	return host, true, false
@@ -254,14 +263,10 @@ func (c *Connection) deliverSupplementalMapping(mapping MappedEndpoint, candidat
 		d.mu.Unlock()
 		return false
 	}
-	if d.alreadyEmittedMappingLocked(mapping) {
+	if d.alreadyDeliveredMappingLocked(mapping) {
 		d.mu.Unlock()
 		return true
 	}
-	if d.supplementalSeen == nil {
-		d.supplementalSeen = make(map[MappedEndpoint]bool)
-	}
-	d.supplementalSeen[mapping] = true
 	// Retain admitted mappings for the lifetime of Connection so IsMappedCandidate
 	// stays consistent after nomination, matching initial MappedEndpoints.
 	d.admittedMappings = append(d.admittedMappings, mapping)
@@ -319,7 +324,7 @@ func (c *Connection) stopSupplementalMappings(reason string) {
 	d.supplementalCallback = nil
 	d.hosts = nil
 	d.hostsComplete = false
-	d.supplementalSeen = nil
+	d.deliveredInitialMappings = nil
 	d.refreshQueued = false
 	d.observing++
 	d.mu.Unlock()
