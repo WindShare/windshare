@@ -157,11 +157,14 @@ func TestPendingIssuanceSurvivesDeliveryExpiry(t *testing.T) {
 
 func TestRefusedDeliveryRequiresLiveCode(t *testing.T) {
 	for _, failure := range []struct {
-		kind   string
-		status int
+		kind        string
+		status      int
+		withoutCode RecoveryAction
 	}{
-		{"email_delivery_timeout", http.StatusGatewayTimeout},
-		{"email_delivery_unavailable", http.StatusServiceUnavailable},
+		{"email_delivery_timeout", http.StatusGatewayTimeout, RequestEmailCode},
+		{"email_recipient_rejected", http.StatusBadRequest, RequestEmailCode},
+		{"email_delivery_unavailable", http.StatusServiceUnavailable, RetryLater},
+		{"registration_unavailable", http.StatusServiceUnavailable, RetryLater},
 	} {
 		t.Run(failure.kind, func(t *testing.T) {
 			for _, resend := range []bool{false, true} {
@@ -180,13 +183,16 @@ func TestRefusedDeliveryRequiresLiveCode(t *testing.T) {
 				_, err := s.RequestEmail(t.Context(), "target@example.test")
 				start, _ := s.Snapshot()
 				receipt := ResolveCommandFailure(err, start)
-				if resend && receipt.Recovery != EnterEmailCode || !resend && receipt.Recovery != RequestEmailCode {
+				if resend && receipt.Recovery != EnterEmailCode || !resend && receipt.Recovery != failure.withoutCode {
 					t.Fatalf("unexpected initial advice (resend=%t): %+v", resend, receipt)
 				}
 				now = now.Add(authorityChallengeLifetime)
 				expired, _ := s.Snapshot()
+				if failure.kind == "registration_unavailable" {
+					assertRegistrationPaused(t, s)
+				}
 				followup := receipt.FollowUp(expired)
-				if followup.Recovery != RequestEmailCode || followup != ResolveCommandFailure(err, expired) {
+				if followup.Recovery != failure.withoutCode || followup != ResolveCommandFailure(err, expired) {
 					t.Fatalf("refusal without a live code (resend=%t): %+v", resend, followup)
 				}
 			}

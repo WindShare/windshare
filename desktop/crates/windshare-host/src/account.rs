@@ -509,6 +509,7 @@ pub enum AccountFailureCode {
     InvalidEmail,
     UnsupportedEmail,
     RegistrationUnavailable,
+    EmailRecipientRejected,
     EmailDeliveryUnavailable,
     EmailDeliveryTimeout,
     AccountTimeout,

@@ -174,14 +174,7 @@ func (service *Service) RequestEmail(ctx context.Context, email string) (op Oper
 		return CommandResume, service.checkRegistration(ctx, previous)
 	}
 	if err != nil {
-		// A refused send invalidates the address prompt, but says nothing
-		// about an earlier delivery that can still recover the account.
-		prompt := previous.registrationChallenge()
-		if failure, ok := errors.AsType[*fault](err); ok && failure.code() == FailureEmailRegistrationDisabled &&
-			prompt.Mode == emailChallenge && !prompt.HasEmailCode(service.config.Now()) {
-			err = service.requireRegistrationRestart(ctx, previous, err)
-		}
-		return CommandEmail, err
+		return CommandEmail, service.registrationSendFailure(ctx, previous, err)
 	}
 	next := verification{registration: &RegistrationStep{Challenge: challenge}}
 	if err := service.saveDelivery(ctx, previous, next); err != nil {

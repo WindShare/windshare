@@ -237,12 +237,6 @@ func (current Snapshot) recoveryForFailure(receipt CommandFailure) RecoveryActio
 	if op == CommandResume && (receipt.Code == FailureUnreachable || receipt.Code == FailureTimeout) {
 		return CheckRegistration
 	}
-	// A refusal rules out this send only. An earlier send whose reply was
-	// lost may have replaced the stored code. Only verification can settle that.
-	if (op == CommandEmail || op == CommandRequestProfileEmail) &&
-		(receipt.Code == FailureEmailDeliveryTimeout || receipt.Code == FailureEmailDeliveryUnavailable) {
-		return current.deliveryAdvice(op)
-	}
 	if op == CommandRequestProfileEmail && receipt.Code == FailureSetupChanged {
 		return current.deliveryAdvice(op)
 	}
@@ -341,6 +335,14 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 		return receipt
 	}
 	op := receipt.Attempt.Operation
+	if op == CommandEmail || op == CommandRequestProfileEmail {
+		switch receipt.Code {
+		case FailureRegistrationUnavailable, FailureEmailDeliveryUnavailable:
+			return receipt.refusedDelivery(current, RetryLater)
+		case FailureEmailRecipientRejected, FailureEmailDeliveryTimeout:
+			return receipt.refusedDelivery(current, RequestEmailCode)
+		}
+	}
 	switch receipt.Recovery {
 	case EnterEmailCode, UseSessionCode, RequestEmailCode, CheckDelivery, CheckRegistration, ResumeRegistration:
 		return receipt.reconcileVerification(current)
@@ -358,6 +360,21 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 		if current.Recovery != WaitForRetry || !current.Failure.sameCause(receipt.Failure) {
 			return receipt.withdraw()
 		}
+	}
+	return receipt
+}
+
+// A refusal rules out this send only. A prior send whose reply was lost
+// may have replaced the saved code. Only verification can settle that.
+func (receipt CommandFailure) refusedDelivery(current Snapshot, withoutCode RecoveryAction) CommandFailure {
+	op := receipt.Attempt.Operation
+	paused := receipt.Code == FailureRegistrationUnavailable && current.State == RegistrationPaused
+	if receipt.deliveryReplaced(current) || !paused && !current.acceptsEmailAdvice(op) {
+		return receipt.withdraw()
+	}
+	receipt.Recovery = current.deliveryAdvice(op)
+	if receipt.Recovery == RequestEmailCode {
+		receipt.Recovery = withoutCode
 	}
 	return receipt
 }

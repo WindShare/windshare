@@ -452,8 +452,31 @@ func (service *Service) reconcileRegistrationSend(ctx context.Context, record Re
 	return nil, Rejected.failure(errSetupChanged)
 }
 
-// The authority checks submitted codes before reporting a pause. Retire
-// only that rejected step, never a concurrent resend.
+func (service *Service) registrationSendFailure(ctx context.Context, record Record, err error) error {
+	// Unlike verification, a refused send says nothing about the validity of
+	// an earlier delivery. Keep its identity even when policy changed.
+	failure, ok := errors.AsType[*fault](err)
+	prompt := record.registrationChallenge()
+	if !ok {
+		return err
+	}
+	switch failure.code() {
+	case FailureRegistrationUnavailable:
+		if prompt.HasEmailCode(service.config.Now()) {
+			service.transition(ctx, record, RegistrationPaused, DescribeFailure(err), time.Time{})
+			return err
+		}
+		return service.pauseRegistration(ctx, record, err)
+	case FailureEmailRegistrationDisabled:
+		if prompt.Mode == emailChallenge && !prompt.HasEmailCode(service.config.Now()) {
+			return service.requireRegistrationRestart(ctx, record, err)
+		}
+	}
+	return err
+}
+
+// Admission checks submitted codes first. A send may only retire a step
+// without a usable code. The store comparison protects concurrent deliveries.
 func (service *Service) pauseRegistration(ctx context.Context, record Record, refusal error) error {
 	if record.Registration != nil {
 		retired := retireVerification(record)

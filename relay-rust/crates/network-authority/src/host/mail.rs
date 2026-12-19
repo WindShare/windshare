@@ -235,7 +235,11 @@ impl NetworkAuthority {
             Err(fault) => return super::routes::fault(&fault).map_err(failure),
         };
         let Ok(mailer) = &self.mailer else {
-            return super::routes::fault(&Fault::EmailDeliveryUnavailable).map_err(failure);
+            let fault = match route {
+                Route::Registration => Fault::RegistrationUnavailable,
+                Route::Profile | Route::PublicTest => Fault::EmailDeliveryUnavailable,
+            };
+            return super::routes::fault(&fault).map_err(failure);
         };
         if let Err(error) = mailer.send(&recipient, &delivery).await {
             // Commit the block and its diagnostic together. A storage failure
@@ -246,22 +250,37 @@ impl NetworkAuthority {
             };
             let generation = delivery.mail_generation;
             let sender = mailer.sender();
-            if let Err(cause) = self.database().and_then(|mut db| {
-                storage::transaction(&self.state, move || {
-                    public_mail::save_failure(&mut db, &sender, generation, status)
+            let applied_block = self
+                .database()
+                .and_then(|mut db| {
+                    storage::transaction(&self.state, move || {
+                        public_mail::save_failure(&mut db, &sender, generation, status)
+                    })
                 })
-            }) {
-                tracing::warn!(event = "mail_failure_record_failed",
+                .unwrap_or_else(|cause| {
+                    tracing::warn!(event = "mail_failure_record_failed",
                     challenge_fingerprint = %delivery.challenge_fingerprint(), %cause);
-            }
-            let (fault, reason) = match error {
-                SendFailure::Timeout => (Fault::EmailDeliveryTimeout, "timeout".to_owned()),
-                SendFailure::Rejected(reason) => (Fault::EmailDeliveryUnavailable, reason),
+                    None
+                });
+            // A late refusal from an old sender must not pause a newly verified one.
+            let fault = match (&route, status.reason) {
+                (Route::Registration, _) if applied_block.is_some() => {
+                    Fault::RegistrationUnavailable
+                }
+                (Route::Registration | Route::Profile, MailFailureReason::Recipient) => {
+                    Fault::EmailRecipientRejected
+                }
+                (_, MailFailureReason::Timeout) => Fault::EmailDeliveryTimeout,
+                _ => Fault::EmailDeliveryUnavailable,
+            };
+            let reason = match &error {
+                SendFailure::Timeout => "timeout",
+                SendFailure::Rejected(code) => code.as_str(),
             };
             tracing::warn!(
                 event = "email_delivery_failed",
                 challenge_fingerprint = %delivery.challenge_fingerprint(),
-                generation, %reason,
+                generation, %reason, registration_blocked = applied_block.is_some(),
             );
             return super::routes::fault(&fault).map_err(failure);
         }

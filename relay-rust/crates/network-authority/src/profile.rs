@@ -259,11 +259,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         reason: "email_registration_disabled".into()
                     }
                 );
-                let active = self.active_sender()?;
-                ensure!(
-                    active.permits_registration(),
-                    Fault::EmailDeliveryUnavailable
-                );
+                let active = self
+                    .registration_sender()?
+                    .ok_or(Fault::RegistrationUnavailable)?;
                 (
                     EmailOwner::Registration(self.registration_sends.begin(attempt)),
                     mailbox,

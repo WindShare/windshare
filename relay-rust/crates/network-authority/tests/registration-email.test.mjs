@@ -178,22 +178,24 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.ok(['recipient', 'rejected'].includes(restricted.last_mail_failure.reason));
 
   const transient = [
-    ['E_RECIPIENT_SUPPRESSED', 'recipient'],
-    ['E_EMAIL_SENDING_NOT_READY', 'not_ready'],
-    ['E_RATE_LIMIT_EXCEEDED', 'rate_limit'],
-    ['E_DAILY_LIMIT_EXCEEDED', 'daily_limit'],
+    ['E_RECIPIENT_SUPPRESSED', 'recipient', 400, 'email_recipient_rejected'],
+    ['E_EMAIL_SENDING_NOT_READY', 'not_ready', 503, 'email_delivery_unavailable'],
+    ['E_RATE_LIMIT_EXCEEDED', 'rate_limit', 503, 'email_delivery_unavailable'],
+    ['E_DAILY_LIMIT_EXCEEDED', 'daily_limit', 503, 'email_delivery_unavailable'],
   ];
   worker = await mail.rejectNextSends([...transient.map(([code]) => code), null, 'E_RECIPIENT_PLAN_RESTRICTED']);
   const applicant = name => ({ email: name + '@gmail.com', client_secret: randomBytes(32).toString('base64url') });
-  for (const [index, [, reason]] of transient.entries()) {
-    await call('/v1/accounts/email', applicant('limited' + index), { status: 503, source: '198.51.100.' + (90 + index) });
+  for (const [index, [, reason, status, kind]] of transient.entries()) {
+    const refusal = await call('/v1/accounts/email', applicant('limited' + index), { status, source: '198.51.100.' + (90 + index) });
+    assert.deepEqual(refusal.value, { kind });
     const state = await policy();
     assert.equal(state.last_mail_failure.reason, reason);
     assert.deepEqual(state.mail, receipt.mail);
   }
   const beforeOutage = applicant('beforeoutage');
   const active = await email(beforeOutage, { source: '198.51.100.94' });
-  await call('/v1/accounts/email', applicant('restricted'), { status: 503, source: '198.51.100.95' });
+  const restrictedSend = await call('/v1/accounts/email', beforeOutage, { status: 503, source: '198.51.100.95' });
+  assert.deepEqual(restrictedSend.value, { kind: 'registration_unavailable' });
   const blocked = await policy();
   assert.equal(blocked.mail.delivery.state, 'blocked');
   assert.equal(blocked.mail.delivery.reason, 'plan');
@@ -203,7 +205,8 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.equal(emailSetting.value.kind, 'public_mail_required');
   const next = applicant('next');
   assert.equal((await register(undefined, undefined, { status: 503, clientSecret: next.client_secret })).kind, 'registration_unavailable');
-  await call('/v1/accounts/email', next, { status: 503, source: '198.51.100.96' });
+  const pausedSend = await call('/v1/accounts/email', next, { status: 503, source: '198.51.100.96' });
+  assert.deepEqual(pausedSend.value, { kind: 'registration_unavailable' });
   const redeemed = await register(active.challenge.id, active.code, { clientSecret: beforeOutage.client_secret });
   assert.equal(redeemed.profile.email, beforeOutage.email);
 
@@ -259,7 +262,7 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.equal((await register(undefined, undefined, { status: 503, clientSecret: pending.client_secret })).kind,
     'registration_unavailable');
   const unavailable = await call('/v1/accounts/email', pending, { status: 503 });
-  assert.equal(unavailable.value.kind, 'email_delivery_unavailable');
+  assert.equal(unavailable.value.kind, 'registration_unavailable');
   const profileChange = await call(
     '/v1/accounts/profile/email', { email: 'different@qq.com' }, { bearer: secret, status: 503 },
   );

@@ -218,7 +218,7 @@ fn unavailable_delivery_preserves_the_last_code_and_spends_no_email_credit() {
         .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<Fault>(),
-        Some(Fault::EmailDeliveryUnavailable)
+        Some(Fault::RegistrationUnavailable)
     ));
     assert_eq!(authority.store.put_count, writes);
 

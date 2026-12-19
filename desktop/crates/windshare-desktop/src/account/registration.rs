@@ -121,7 +121,7 @@ pub(super) fn registration_panel_view(
             AccountState::TemporarilyUnavailable | AccountState::Denied
         ) {
         Some(account_status_summary(view, locale))
-    } else if intent.is_lookup() && feedback.is_some() {
+    } else if (intent.is_lookup() || intent == RegistrationIntent::Retry) && feedback.is_some() {
         None
     } else {
         Some(locale.text(intent.detail()).to_owned())

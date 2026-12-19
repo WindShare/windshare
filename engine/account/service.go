@@ -267,6 +267,11 @@ func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snap
 	if proof := service.record.Registration; proof != nil && service.record.allowsRegistrationEmail() {
 		value.EmailCodePending = proof.Challenge.HasEmailCode(now)
 		if value.EmailCodePending {
+			// Only new deliveries are paused. The existing expiry notification
+			// will expose the pause as soon as verification stops being an option.
+			if value.State == RegistrationPaused {
+				value.State, value.Failure = EmailRequired, Failure{}
+			}
 			value.registrationCodeID = proof.Challenge.ID
 			value.RegistrationCodeRevision = proof.Challenge.DeliveryRevision
 		}

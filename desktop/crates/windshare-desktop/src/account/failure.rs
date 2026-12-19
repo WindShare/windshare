@@ -69,6 +69,7 @@ const fn primary_text(failure: AccountIssue, page: AccountPage) -> Text {
         Code::InvalidEmail => Text::InvalidEmail,
         Code::UnsupportedEmail => Text::UnsupportedEmail,
         Code::RegistrationUnavailable => Text::EmailRegistrationUnavailable,
+        Code::EmailRecipientRejected => Text::EmailRecipientRejected,
         Code::EmailDeliveryUnavailable => Text::EmailDeliveryUnavailable,
         Code::EmailDeliveryTimeout => Text::EmailDeliveryTimeout,
         Code::AccountDenied => Text::AccountDenied,
@@ -142,7 +143,9 @@ fn format_issue_message(
             Text::AccountLoginBlocked
         }
         Code::EmailDeliveryTimeout if code_available => Text::EmailResendTimeout,
-        Code::EmailDeliveryUnavailable if code_available => Text::EmailResendUnavailable,
+        Code::RegistrationUnavailable | Code::EmailDeliveryUnavailable if code_available => {
+            Text::EmailResendUnavailable
+        }
         Code::AccountSetupChanged if editing_address && code_available => {
             Text::AccountDeliveryAvailable
         }
@@ -185,7 +188,11 @@ fn format_issue_message(
     } else if let Some(action) = recovery {
         // The address editor already offers the existing code as an alternative.
         // It may belong to a different mailbox than the current draft.
-        if matches!(page, AccountPage::Email(..)) && action == Recovery::EnterEmailCode {
+        if matches!(page, AccountPage::Email(..))
+            && (action == Recovery::EnterEmailCode
+                || issue.code == Code::EmailRecipientRejected
+                    && action == Recovery::RequestEmailCode)
+        {
             return message;
         }
         message.push(' ');

@@ -731,7 +731,7 @@ fn new_account_requirements_follow_milestones_and_available_email_delivery() {
         ));
     }
     authority.environment.mail_sender = Some(TEST_SENDER);
-    assert!(!authority.registration_mail_available().unwrap());
+    assert!(authority.registration_sender().unwrap().is_none());
     crate::governance::public_mail::save_check(
         &mut authority.store,
         TEST_SENDER,

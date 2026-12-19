@@ -32,7 +32,11 @@ fn test_code(authority: &mut Authority<Memory, Clock>, admin: &str) -> (String, 
     (address, challenge, code)
 }
 
-fn record(authority: &mut Authority<Memory, Clock>, generation: u64, reason: MailFailureReason) {
+fn record(
+    authority: &mut Authority<Memory, Clock>,
+    generation: u64,
+    reason: MailFailureReason,
+) -> Option<ConfigurationFault> {
     save_failure(
         &mut authority.store,
         TEST_SENDER,
@@ -42,7 +46,7 @@ fn record(authority: &mut Authority<Memory, Clock>, generation: u64, reason: Mai
             reason,
         },
     )
-    .unwrap();
+    .unwrap()
 }
 
 #[test]
@@ -62,8 +66,14 @@ fn global_refusal_preserves_the_policy_and_issued_codes_but_requires_a_fresh_pub
     issued.answer(challenge.id, code);
 
     let plan = MailFailureReason::Configuration(ConfigurationFault::Plan);
-    record(&mut authority, generation, plan);
-    record(&mut authority, generation, MailFailureReason::Recipient);
+    assert_eq!(
+        record(&mut authority, generation, plan),
+        Some(ConfigurationFault::Plan)
+    );
+    assert_eq!(
+        record(&mut authority, generation, MailFailureReason::Recipient),
+        None
+    );
     let snapshot = authority.console(&admin).unwrap();
     assert_eq!(snapshot["registration_mode"], "email");
     assert_eq!(snapshot["mail"]["verified_at"], DAY_SECONDS);
@@ -78,7 +88,7 @@ fn global_refusal_preserves_the_policy_and_issued_codes_but_requires_a_fresh_pub
     ));
     assert!(
         matches!(authority.prepare_email("next", registration_email(&registration(2)), "next@qq.com", &[]),
-        Err(error) if matches!(error.downcast_ref(), Some(Fault::EmailDeliveryUnavailable)))
+        Err(error) if matches!(error.downcast_ref(), Some(Fault::RegistrationUnavailable)))
     );
     let session = authority.register("user", issued).unwrap();
     assert_eq!(session.profile.email.as_deref(), Some("user@qq.com"));
@@ -118,7 +128,7 @@ fn global_refusal_preserves_the_policy_and_issued_codes_but_requires_a_fresh_pub
         .confirm_public_mail(&admin, &inbox, &challenge.id, &code)
         .unwrap();
     // Even within one clock tick, a late failure cannot revoke a newer check.
-    record(&mut authority, pending, plan);
+    assert_eq!(record(&mut authority, pending, plan), None);
     let restored = authority
         .update_settings(&admin, &change(RegistrationPolicy::ByAccountCount))
         .unwrap();
@@ -160,7 +170,7 @@ fn transient_and_recipient_failures_leave_public_delivery_eligible() {
         MailFailureReason::Rejected,
         MailFailureReason::ServiceUnavailable,
     ] {
-        record(&mut authority, generation, reason);
+        assert_eq!(record(&mut authority, generation, reason), None);
         let policy = authority
             .update_settings(&admin, &SettingsChanges::default())
             .unwrap();

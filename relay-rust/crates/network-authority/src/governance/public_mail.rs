@@ -150,8 +150,9 @@ pub fn save_failure(
     sender: &str,
     generation: u64,
     failure: MailFailure,
-) -> Result<()> {
+) -> Result<Option<ConfigurationFault>> {
     let fingerprint = digest(sender);
+    let mut applied_block = None;
     if let MailFailureReason::Configuration(reason) = failure.reason {
         // Sends are asynchronous. An old refusal cannot undo a newer inbox check.
         if let Some(mut active) = load::<ActiveSender>(store, ACTIVE_SENDER)?
@@ -165,12 +166,14 @@ pub fn save_failure(
                     reason,
                 },
             )?;
+            applied_block = Some(reason);
         } else {
             tracing::debug!(event = "stale_mail_refusal", generation, ?reason);
         }
     }
     // A later recipient failure may change diagnostics, never the active block.
-    save(store, &key(FAILURE_PREFIX, &fingerprint), &failure)
+    save(store, &key(FAILURE_PREFIX, &fingerprint), &failure)?;
+    Ok(applied_block)
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
@@ -182,11 +185,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
         ActiveSender::observe(&mut self.store, sender)
     }
 
-    pub(crate) fn registration_mail_available(&mut self) -> Result<bool> {
+    // Admission and a later send must agree even when the sender changed between them.
+    pub(crate) fn registration_sender(&mut self) -> Result<Option<ActiveSender>> {
         let Ok(sender) = self.environment.mail_sender() else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(ActiveSender::observe(&mut self.store, sender)?.permits_registration())
+        let active = ActiveSender::observe(&mut self.store, sender)?;
+        Ok(active.permits_registration().then_some(active))
     }
 
     pub(super) fn mail_snapshot(&mut self) -> Result<(MailReadiness, Option<MailFailure>)> {

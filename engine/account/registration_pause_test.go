@@ -107,6 +107,108 @@ func assertRegistrationPaused(t *testing.T, service *Service) {
 	}
 }
 
+func TestRegistrationPauseWhileRequestingEmail(t *testing.T) {
+	for _, step := range []string{"address", "expired", "live", "concurrent"} {
+		t.Run(step, func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			ctx := t.Context()
+			initial := registrationWithEmailPrompt(cfg, issued)
+			delivered := registrationWithCode(cfg, issued)
+			if step == "live" || step == "expired" {
+				initial = delivered
+				if step == "expired" {
+					initial.Registration.Challenge.ExpiresAt = uint64(cfg.Now().Unix())
+				}
+			}
+			cfg.Store = &MemoryStore{record: initial}
+			calls := 0
+			cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 2 && req.URL.Path == registrationPath {
+					checkSubmittedChallenge(t, req, delivered.registrationChallenge())
+					return accountReply(t, http.StatusOK, issued), nil
+				}
+				if calls != 1 || req.URL.Path != registrationEmailPath {
+					t.Fatalf("unexpected request %d to %s", calls, req.URL.Path)
+				}
+				if step == "concurrent" {
+					if _, err := cfg.Store.Update(ctx, func(current Record) (Record, error) {
+						current.Registration = delivered.Registration
+						return current, nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "registration_unavailable"}), nil
+			})
+			s := testService(t, cfg)
+			_, err := s.RequestEmail(ctx, "another@example.test")
+			snap, _ := s.Snapshot()
+			receipt := ResolveCommandFailure(err, snap)
+			if calls != 1 || receipt.Code != FailureRegistrationUnavailable || receipt.Attempt != (Attempt{CommandEmail, Rejected}) {
+				t.Fatalf("requests=%d receipt=%+v", calls, receipt)
+			}
+			switch step {
+			case "address", "expired":
+				assertRegistrationPaused(t, s)
+				if receipt.Recovery != RetryLater || snap.EmailCodePending {
+					t.Fatalf("paused delivery: %+v", receipt)
+				}
+				return
+			case "concurrent":
+				if receipt.Feedback != FeedbackRetired {
+					t.Fatalf("late refusal applied to newer delivery: %+v", receipt)
+				}
+			case "live":
+				if receipt.Recovery != EnterEmailCode {
+					t.Fatalf("lost previous code: %+v", receipt)
+				}
+			}
+			if snap.State != EmailRequired || snap.Recovery != EnterEmailCode {
+				t.Fatalf("cannot verify: state=%s recovery=%s", snap.State, snap.Recovery)
+			}
+			if err := s.VerifyEmailCodeForDelivery(ctx, snap.RegistrationCodeRevision, "code"); err != nil || calls != 2 {
+				t.Fatalf("verification=%v requests=%d", err, calls)
+			}
+		})
+	}
+}
+
+func TestShareRequiresCodeUntilPausedDeliveryExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, issued := accountFixture(t)
+		base, start := cfg.Now(), time.Now()
+		cfg.Now = func() time.Time { return base.Add(time.Since(start)) }
+		initial := registrationWithCode(cfg, issued)
+		cfg.Store = &MemoryStore{record: initial}
+		cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != registrationEmailPath {
+				t.Errorf("unexpected request during pause: %s", req.URL.Path)
+			}
+			return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "registration_unavailable"}), nil
+		})
+		s := testService(t, cfg)
+		if _, err := s.RequestEmail(t.Context(), "second@example.test"); DescribeFailure(err).Code != FailureRegistrationUnavailable {
+			t.Fatal(err)
+		}
+		share := s.NewShareAuthorization(t.Context())
+		defer share.Close()
+		source := share.Source("https://node.example")
+		source.InvalidateAnonymous()
+		synctest.Wait()
+		if auth := source.ReserveRegistrationAuthorization(); auth.State != serviceauthority.AdmissionUserActionRequired || auth.Cause != nil {
+			t.Fatalf("expected code entry: %s, %v", auth.State.Name(), auth.Cause)
+		}
+		expires := time.Unix(int64(initial.registrationChallenge().ExpiresAt), 0)
+		time.Sleep(expires.Sub(cfg.Now()))
+		synctest.Wait()
+		assertRegistrationPaused(t, s)
+		if auth := source.ReserveRegistrationAuthorization(); DescribeFailure(auth.Cause).Code != FailureRegistrationUnavailable {
+			t.Fatalf("expired code still offered: %s, %v", auth.State.Name(), auth.Cause)
+		}
+	})
+}
+
 func TestAutomaticRegistrationRetriesOrdinaryServiceOutage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config, _ := accountFixture(t)
