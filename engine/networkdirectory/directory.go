@@ -56,6 +56,7 @@ type Directory struct {
 	current           nodedirectory.Snapshot
 	highest           nodedirectory.Cursor
 	refreshing        *refreshCycle
+	refreshID         uint64
 	nextRefresh       time.Time
 	earliestTrigger   time.Time
 	explicitRetryAt   time.Time
@@ -209,11 +210,11 @@ func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snaps
 	return nil
 }
 
-// Refresh asks live mirrors to revalidate, even when joining maintenance.
+// Refresh starts an active read or joins the pass already in flight.
 // A release snapshot remains a fallback when no live mirror is reachable.
 // Caller cancellation stops waiting, not an update another task also needs.
 func (directory *Directory) Refresh(ctx context.Context) error {
-	return directory.requestRefresh(ctx, revalidateDirectory, nil)
+	return directory.requestRefresh(ctx, explicitRefresh, nil)
 }
 
 // TriggerRefresh advances periodic maintenance after an all-cooled plan or
@@ -306,6 +307,8 @@ func (directory *Directory) emitRefreshCompleted(now time.Time, cursor nodedirec
 		"serial":       diagnostics.Uint(cursor.Serial),
 		"failures":     diagnostics.Uint(uint64(failures)),
 		"next_refresh": diagnostics.Text(nextRefresh.UTC().Format(time.RFC3339Nano)),
+		"refresh_id":   diagnostics.Uint(directory.refreshID),
+		"origin":       diagnostics.Text(string(directory.refreshing.origin)),
 	}
 	if err == nil && unchangedTriggers > 0 {
 		fields["unchanged_triggers"] = diagnostics.Uint(uint64(unchangedTriggers))
@@ -326,14 +329,15 @@ func (directory *Directory) emitMirrorAttempt(now time.Time, read mirrorRead, st
 	}
 	cursor := snapshot.Cursor()
 	fields := diagnostics.Fields{
-		"network":     diagnostics.Text(directory.config.Network),
-		"mirror":      diagnostics.Text(read.address),
-		"tier":        diagnostics.Text(read.tier),
-		"revalidate":  diagnostics.Bool(read.revalidate),
-		"stage":       diagnostics.Text(stage),
-		"generation":  diagnostics.Uint(cursor.Generation),
-		"serial":      diagnostics.Uint(cursor.Serial),
-		"duration_ms": diagnostics.Millis(max(duration, 0)),
+		"network":       diagnostics.Text(directory.config.Network),
+		"mirror":        diagnostics.Text(read.address),
+		"tier":          diagnostics.Text(read.tier),
+		"refresh_id":    diagnostics.Uint(directory.refreshID),
+		"http_no_cache": diagnostics.Bool(read.noCache),
+		"stage":         diagnostics.Text(stage),
+		"generation":    diagnostics.Uint(cursor.Generation),
+		"serial":        diagnostics.Uint(cursor.Serial),
+		"duration_ms":   diagnostics.Millis(max(duration, 0)),
 	}
 	if trustedUntil := snapshot.TrustedUntil(nodedirectory.DefaultGrace); !trustedUntil.IsZero() {
 		fields["trusted_until"] = diagnostics.Text(trustedUntil.UTC().Format(time.RFC3339Nano))
@@ -355,7 +359,7 @@ func (directory *Directory) run() {
 		case <-timer.C:
 		case <-directory.scheduleChanged:
 		}
-		_ = directory.requestRefresh(directory.ctx, maintainDirectory, nil)
+		_ = directory.requestRefresh(directory.ctx, periodicRefresh, nil)
 		directory.mu.Lock()
 		// Reading the schedule consumes all changes published before this lock.
 		select {

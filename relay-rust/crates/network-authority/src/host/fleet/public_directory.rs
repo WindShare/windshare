@@ -10,15 +10,13 @@ use {
     crate::fleet::publication::KV_KEY,
     anyhow::Context as _,
     std::{cell::RefCell, sync::OnceLock},
-    worker::{Env, Method, Request, Response},
+    worker::{Env, Method, Response},
 };
 
 #[cfg(target_arch = "wasm32")]
 const METHODS: &str = "GET, HEAD, OPTIONS";
 #[cfg(target_arch = "wasm32")]
 const CACHE_SECONDS: u32 = 60;
-// Keep retries for newly published node aliases responsive even on a hot isolate.
-const REUSE_SECONDS: i64 = 3;
 const CLOCK_SKEW: Duration = Duration::minutes(5);
 const GRACE_PERIOD: Duration = Duration::days(7);
 
@@ -103,7 +101,6 @@ impl EvaluatedKv {
 pub struct DirectoryCache {
     latest: Option<Rc<VerifiedDirectory>>,
     last_kv: Option<EvaluatedKv>,
-    read_at: Option<i64>,
 }
 
 impl DirectoryCache {
@@ -111,7 +108,6 @@ impl DirectoryCache {
         Self {
             latest: None,
             last_kv: None,
-            read_at: None,
         }
     }
 
@@ -121,20 +117,7 @@ impl DirectoryCache {
         body: Option<String>,
         now: i64,
     ) -> Result<Option<Rc<VerifiedDirectory>>> {
-        self.read_at = None;
-        let found = body.is_some();
-        let selected = self.select_with(release, body, now, &mut VerifiedMetadata::verify)?;
-        // An unpromoted candidate, missing key or outage must not delay a repair.
-        if found && selected.is_some() && self.last_kv.is_none() {
-            self.read_at = Some(now);
-        }
-        Ok(selected)
-    }
-
-    pub fn recent(&self, now: i64) -> Option<(Rc<VerifiedDirectory>, i64)> {
-        let age = now.checked_sub(self.read_at?)?;
-        let copy = self.latest.as_ref()?;
-        ((0..REUSE_SECONDS).contains(&age) && copy.usable(now)).then(|| (Rc::clone(copy), age))
+        self.select_with(release, body, now, &mut VerifiedMetadata::verify)
     }
 
     pub fn select_with(
@@ -235,43 +218,10 @@ fn now_seconds() -> worker::Result<i64> {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn requires_revalidation(request: &Request) -> worker::Result<bool> {
-    let headers = request.headers();
-    let control = headers.get("Cache-Control")?.unwrap_or_default();
-    Ok(control.split(',').map(str::trim).any(|directive| {
-        directive.eq_ignore_ascii_case("no-cache")
-            || directive.eq_ignore_ascii_case("no-store")
-            || directive.split_once('=').is_some_and(|(name, value)| {
-                name.trim().eq_ignore_ascii_case("max-age") && value.trim() == "0"
-            })
-    }) || headers
-        .get("Pragma")?
-        .is_some_and(|v| v.eq_ignore_ascii_case("no-cache")))
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn directory(
-    request: &Request,
-    env: &Env,
-) -> worker::Result<Option<(Rc<VerifiedDirectory>, i64)>> {
-    let now = now_seconds()?;
-    let revalidate = requires_revalidation(request)?;
-    let recent = if revalidate {
-        None
-    } else {
-        CACHE.with_borrow(|cache| cache.recent(now))
-    };
+async fn directory(env: &Env) -> worker::Result<Option<Rc<VerifiedDirectory>>> {
     let sample_rate = crate::host::edge::EDGE_SAMPLE_RATE;
     if js_sys::Math::random() < sample_rate {
-        tracing::info!(
-            event = "directory_read",
-            revalidate,
-            source = if recent.is_some() { "isolate" } else { "kv" },
-            sample_rate
-        );
-    }
-    if recent.is_some() {
-        return Ok(recent);
+        tracing::info!(event = "directory_read", source = "kv", sample_rate);
     }
     let lookup = async {
         env.kv("DIRECTORY")?
@@ -293,19 +243,18 @@ async fn directory(
             tracing::error!(event = "directory_bundled_invalid", %error);
             None
         });
-    Ok(selected.map(|copy| (copy, 0)))
+    Ok(selected)
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn response(request: &Request, env: &Env) -> worker::Result<Response> {
-    let method = request.method();
+async fn response(method: Method, env: &Env) -> worker::Result<Response> {
     if method == Method::Options {
         return Ok(Response::empty()?.with_status(204));
     }
     if !matches!(method, Method::Get | Method::Head) {
         return Ok(Response::empty()?.with_status(405));
     }
-    let Some((copy, age)) = directory(request, env).await? else {
+    let Some(copy) = directory(env).await? else {
         let mut response = Response::empty()?.with_status(503);
         response.headers_mut().set("Retry-After", "30")?;
         return Ok(response);
@@ -321,7 +270,7 @@ async fn response(request: &Request, env: &Env) -> worker::Result<Response> {
     let ttl = copy
         .until
         .saturating_sub(now_seconds()?)
-        .clamp(0, i64::from(CACHE_SECONDS) - age);
+        .clamp(0, i64::from(CACHE_SECONDS));
     response
         .headers_mut()
         .set("Cache-Control", &format!("public, max-age={ttl}"))?;
@@ -329,8 +278,8 @@ async fn response(request: &Request, env: &Env) -> worker::Result<Response> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(in crate::host) async fn serve(request: &Request, env: &Env) -> worker::Result<Response> {
-    let mut response = response(request, env).await?;
+pub(in crate::host) async fn serve(method: Method, env: &Env) -> worker::Result<Response> {
+    let mut response = response(method, env).await?;
     if response.status_code() != 200 {
         response.headers_mut().set("Cache-Control", "no-store")?;
     }

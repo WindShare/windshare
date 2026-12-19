@@ -170,11 +170,7 @@ test('published mirror serves newer KV revisions with a 60s TTL and falls back c
   assert.equal(live.headers.get('cache-control'), 'public, max-age=60');
   assert.equal(await (await serve(new Request(request, { method: 'HEAD' }))).text(), '');
   assert.equal(reads, 1);
-  assert.equal(kvReads, 2, 'HEAD reuses the eligible result of GET');
-  now += 2_000;
-  assert.equal((await serve()).headers.get('cache-control'), 'public, max-age=58');
-  assert.equal(kvReads, 2);
-  now += 1_000;
+  assert.equal(kvReads, 3, 'HEAD reads the current revision from KV');
 
   // Clearing KV or encountering a KV outage falls back to the valid bundled snapshot without sticky state.
   current = null;
@@ -227,10 +223,8 @@ test('mirror recovers from a bad high-revision KV write at the next read', async
   assert.equal(poisoned.headers.get('cache-control'), 'public, max-age=60');
 
   // A repaired lower generation becomes eligible at the next KV read.
-  now += 3_000;
   current = newer;
   assert.equal(await (await serveDirectory(request, env)).text(), newer);
-  now += 3_000;
   current = null;
   assert.equal(await (await serveDirectory(request, env)).text(), baseline);
 
@@ -288,30 +282,24 @@ test('directoryRevision enforces structural bounds and rejects mismatched KV net
   assert.deepEqual(warnings, []);
 });
 
-test('a directory retry revalidates a warm mirror and repairs subsequent reads', async t => {
-  const now = Date.parse(vectors.now);
-  t.mock.method(Date, 'now', () => now);
+test('ordinary requests see changes at the next KV read and reuse identical evaluations', async t => {
+  t.mock.method(Date, 'now', () => Date.parse(vectors.now));
   const baseline = signed('valid'), newer = signed('new_generation');
-  const url = 'https://windshare.cc/.well-known/windshare-network';
-  for (const init of [
-    { cache: 'no-store' },
-    { headers: { 'Cache-Control': 'no-cache' } },
-    { headers: { 'Cache-Control': 'private, No-Store' } },
-    { headers: { 'Cache-Control': 'max-age=0' } },
-    { headers: { Pragma: 'no-cache' } },
-  ]) {
-    let current = baseline, reads = 0;
-    const env = {
-      BUNDLED_DIRECTORY_REVISION: JSON.stringify(await directoryRevision(baseline)),
-      DIRECTORY: { get: async () => { reads++; return current; } },
-    };
-    const read = async options => (await serveDirectory(new Request(url, options), env)).text();
-    assert.equal(await read(), baseline);
-    current = newer;
-    assert.equal(await read(init), newer);
-    assert.equal(await read(), newer);
-    assert.equal(reads, 2);
-  }
+  let current = baseline;
+  const env = {
+    BUNDLED_DIRECTORY_REVISION: JSON.stringify(await directoryRevision(baseline)),
+    DIRECTORY: { get: async () => current },
+  };
+  const request = new Request('https://windshare.cc/.well-known/windshare-network');
+  const read = async () => (await serveDirectory(request, env)).text();
+  const digest = t.mock.method(crypto.subtle, 'digest');
+  assert.equal(await read(), baseline);
+  current = newer;
+  assert.equal(await read(), newer);
+  const count = digest.mock.callCount();
+  assert.equal(count, 2);
+  assert.equal(await read(), newer);
+  assert.equal(digest.mock.callCount(), count);
 });
 
 test('concurrent directory reads never pin an older revision in either completion order', async t => {
@@ -338,7 +326,7 @@ test('concurrent directory reads never pin an older revision in either completio
       assert.equal(await (await oldResponse).text(), baseline);
     }
     assert.equal(await (await serveDirectory(request, env)).text(), newer);
-    assert.equal(reads, 2);
+    assert.equal(reads, 3);
   }
 });
 
@@ -429,8 +417,7 @@ test('transient ASSETS 5xx does not poison bundled directory cache while 404 and
 });
 
 test('oversized KV payloads are rejected without pinning isolate memory and recovery clears KV cache', async t => {
-  let now = Date.parse(vectors.now);
-  t.mock.method(Date, 'now', () => now);
+  t.mock.method(Date, 'now', () => Date.parse(vectors.now));
   const warnings = [];
   t.mock.method(console, 'warn', (event, fields) => warnings.push({ event, ...fields }));
   const baseline = signed('valid'), newer = signed('new_generation');
@@ -492,13 +479,11 @@ test('oversized KV payloads are rejected without pinning isolate memory and reco
 
   current = newer;
   assert.equal(await (await serveDirectory(request, env)).text(), newer);
-  now += 3_000;
   current = invalidSmall;
   assert.equal(await (await serveDirectory(request, env)).text(), baseline);
   assert.equal(encodedCount(invalidSmall), smallFirstCalls * 4);
   current = newer;
   assert.equal(await (await serveDirectory(request, env)).text(), newer);
-  now += 3_000;
   current = invalidSmall;
   assert.equal(await (await serveDirectory(request, env)).text(), baseline);
   assert.equal(encodedCount(invalidSmall), smallFirstCalls * 5);

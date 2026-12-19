@@ -2,7 +2,6 @@ import { compare, directoryRevision, exceedsWireLimit } from './directory-revisi
 
 const mirrors = new WeakMap();
 const EDGE_TTL = 60;
-const REUSE_MS = 3_000;
 const SAMPLE_RATE = 0.01;
 const DIRECTORY_KEY = 'windshare-network';
 const PUBLIC = { 'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
@@ -43,14 +42,6 @@ async function asset(request, env) {
     return null;
   }
   return response.text();
-}
-
-function requiresRevalidation(request) {
-  // Browsers translate a no-store fetch into HTTP cache directives.
-  if (request.cache === 'no-store' || request.cache === 'no-cache' || request.cache === 'reload') return true;
-  const control = request.headers.get('Cache-Control') ?? '';
-  return control.split(',').some(value => /^(?:no-cache|no-store|max-age\s*=\s*0)$/i.test(value.trim()))
-    || request.headers.get('Pragma')?.toLowerCase() === 'no-cache';
 }
 
 async function readKv(env) {
@@ -111,35 +102,23 @@ export async function serveDirectory(request, env) {
     state = { bundle: undefined, kv: null };
     mirrors.set(env, state);
   }
-  const started = Date.now();
-  const previous = state.kv;
-  const readAt = previous?.readAt;
-  const revalidate = requiresRevalidation(request);
-  const hit = readAt != null && started >= readAt && started - readAt < REUSE_MS
-    && usable(previous.copy.revision, started) && !revalidate;
-  if (Math.random() < SAMPLE_RATE) {
-    console.info('directory_read', { revalidate, source: hit ? 'isolate' : env.DIRECTORY ? 'kv' : 'asset', sampleRate: SAMPLE_RATE });
-  }
   const [raw, bundle] = await Promise.all([
-    hit ? null : readKv(env),
+    readKv(env),
     bundledRevision(env, request, state).catch(() => null),
   ]);
-  const evaluated = hit ? previous : await evaluateKv(previous, raw);
+  // Cache the evaluation only. Each response uses its own read even if an
+  // overlapping request finished with different bytes.
+  const evaluated = await evaluateKv(state.kv, raw);
+  state.kv = evaluated;
   const remote = evaluated?.copy;
   const now = Date.now();
   const floor = bundle && bundle.start <= now ? bundle : null;
   const useRemote = Boolean(remote && usable(remote.revision, now) && atLeast(remote.revision, floor));
-  // Compare revisions only for overlapping reads. A later independent KV
-  // read must still be able to replace a bad high revision with a repaired one.
-  if (!hit) {
-    const current = state.kv;
-    const concurrent = current !== previous && current?.readAt != null;
-    if (!concurrent || (useRemote && compare(remote.revision, current.copy.revision) > 0)) {
-      state.kv = evaluated && { ...evaluated, readAt: useRemote ? started : null };
-    }
-  }
   const useBundle = !useRemote && usable(bundle, now);
   const revision = useRemote ? remote.revision : useBundle ? bundle : null;
+  if (Math.random() < SAMPLE_RATE) {
+    console.info('directory_read', { source: useRemote ? 'kv' : useBundle ? 'asset' : 'unavailable', sampleRate: SAMPLE_RATE });
+  }
   if (!revision) return unavailable();
   let body = null;
   if (request.method === 'GET') {
@@ -150,7 +129,6 @@ export async function serveDirectory(request, env) {
       body = copy.body;
     }
   }
-  const age = hit && useRemote ? Math.floor((now - readAt) / 1000) : 0;
-  const ttl = Math.max(0, Math.min(EDGE_TTL - age, Math.floor((revision.until - now) / 1000)));
+  const ttl = Math.max(0, Math.min(EDGE_TTL, Math.floor((revision.until - Date.now()) / 1000)));
   return new Response(body, { headers: { ...PUBLIC, 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=' + ttl } });
 }

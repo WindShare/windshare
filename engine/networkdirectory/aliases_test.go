@@ -9,6 +9,81 @@ import (
 	"time"
 )
 
+func TestAliasWaiterLeavesWhileOtherTargetsUseTheSamePass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := signing()
+		old, fresh := f.aliasUpdate(t, "new")
+		config := f.config()
+		config.Mirrors = []string{"https://one.example/directory", "https://two.example/directory"}
+		first, second := make(chan struct{}), make(chan struct{})
+		calls := 0
+		config.Fetch = func(req *http.Request) ([]byte, error) {
+			calls++
+			if calls == 1 {
+				<-first
+				return old, nil
+			}
+			select {
+			case <-second:
+				return fresh, nil
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+		}
+		d, err := New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		synctest.Wait()
+		early, late := make(chan error, 1), make(chan error, 1)
+		go func() { early <- d.RefreshAliases(t.Context(), []string{"jp1"}) }()
+		go func() { late <- d.RefreshAliases(t.Context(), []string{"new"}) }()
+		synctest.Wait()
+		close(first)
+		synctest.Wait()
+		if len(early) != 1 || <-early != nil || len(late) != 0 || calls != 2 {
+			t.Fatal("the first caller did not finish independently of the second read")
+		}
+		close(second)
+		if err := <-late; err != nil || calls != 2 {
+			t.Fatalf("second lookup: calls=%d err=%v", calls, err)
+		}
+	})
+}
+
+func TestUnvisitedLiveMirrorPreventsCachingAnAliasMiss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := signing()
+		old, fresh := f.aliasUpdate(t, "new")
+		cfg := f.config()
+		cfg.Mirrors = []string{"https://a.example", "https://b.example", "https://c.example", "https://d.example"}
+		calls := 0
+		cfg.Fetch = func(req *http.Request) ([]byte, error) {
+			calls++
+			if req.URL.Host == "d.example" {
+				return fresh, nil
+			}
+			return old, nil
+		}
+		d, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		synctest.Wait()
+		calls = 0
+		aliases := []string{"new"}
+		if err := d.RefreshAliases(t.Context(), aliases); err != nil {
+			t.Fatal(err)
+		}
+		lookup := d.LookupAliases(aliases)
+		if lookup.RetryAfter != 0 || lookup.Failure != nil || calls != MirrorsPerRefresh {
+			t.Fatalf("budget exhaustion: calls=%d delay=%s failure=%v", calls, lookup.RetryAfter, lookup.Failure)
+		}
+	})
+}
+
 func TestMissingAliasCooldownIsSharedAndScoped(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := signing()

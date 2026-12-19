@@ -24,112 +24,107 @@ func (directory *Directory) orderedTier(mirrors []string) ([]string, error) {
 
 type mirrorRead struct {
 	address, tier string
-	revalidate    bool
+	noCache       bool
 }
 
-func (read mirrorRead) allowsCachedLive() bool {
-	return read.tier == mirrorTierLive && !read.revalidate
+// Each pass spends the same budget on live mirrors, recovery and static releases.
+type mirrorPass struct {
+	seen      map[string]bool
+	attempts  int
+	committed *nodedirectory.Cursor
+	failures  []error
 }
 
-func (directory *Directory) nextRead(cycle *refreshCycle, address, tier string) mirrorRead {
-	directory.mu.Lock()
-	defer directory.mu.Unlock()
-	return mirrorRead{address: address, tier: tier, revalidate: tier == mirrorTierLive && cycle.goal != maintainDirectory}
+func (pass *mirrorPass) canRead(ctx context.Context) bool {
+	return pass.attempts < MirrorsPerRefresh && ctx.Err() == nil
 }
 
-// A cached response can arrive after another caller has strengthened the goal.
-// Prefer an independent live mirror, but reserve the last attempt for the
-// known reachable source, regardless of how many more mirrors are configured.
-type mirrorPlan struct {
-	pending   []string
-	seen      map[string]struct{}
-	remaining int
-	retry     string
-}
-
-func (plan *mirrorPlan) next() (string, bool) {
-	if plan.remaining == 0 {
-		return "", false
+func (pass *mirrorPass) searchedAllLive(mirrors []string) bool {
+	if len(pass.failures) != 0 {
+		return false
 	}
-	for len(plan.pending) > 0 && (plan.retry == "" || plan.remaining > 1) {
-		address := plan.pending[0]
-		plan.pending = plan.pending[1:]
-		if _, duplicate := plan.seen[address]; duplicate {
-			continue
+	for _, address := range mirrors {
+		if !pass.seen[address] {
+			return false
 		}
-		plan.seen[address] = struct{}{}
-		plan.remaining--
-		return address, true
 	}
-	if plan.retry == "" {
-		return "", false
-	}
-	address := plan.retry
-	plan.retry = ""
-	plan.remaining--
-	return address, true
+	return true
 }
 
 func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle) error {
 	if len(directory.config.Roots) == 0 {
 		return blocked(Unprovisioned, nil)
 	}
-	plan := mirrorPlan{remaining: MirrorsPerRefresh, seen: make(map[string]struct{}, MirrorsPerRefresh)}
-	var committed *nodedirectory.Cursor
-	var failures []error
-	var confirmed bool
-	for _, tier := range []string{mirrorTierLive, mirrorTierFallback} {
-		sources := directory.config.Mirrors
-		if tier == mirrorTierFallback {
-			// A static release cannot improve a reachable live mirror.
-			if committed != nil || ctx.Err() != nil {
-				break
-			}
-			sources = directory.config.FallbackMirrors
-		}
-		mirrors, err := directory.orderedTier(sources)
-		if err != nil {
+	pass := mirrorPass{seen: make(map[string]bool, MirrorsPerRefresh)}
+	if done, err := directory.probeTier(ctx, cycle, &pass, mirrorTierLive); done || err != nil {
+		return err
+	}
+	// Static releases restore availability only when every live read failed.
+	if pass.committed == nil && pass.canRead(ctx) {
+		if done, err := directory.probeTier(ctx, cycle, &pass, mirrorTierFallback); done || err != nil {
 			return err
 		}
-		plan.pending = mirrors
-		for ctx.Err() == nil {
-			address, ok := plan.next()
-			if !ok {
-				break
-			}
-			read := directory.nextRead(cycle, address, tier)
-			snapshot, err := directory.fetchMirror(ctx, read, committed)
-			if err != nil {
-				failures = append(failures, err)
-				continue
-			}
-			cursor := snapshot.Cursor()
-			committed = &cursor
-			if directory.finishIfResolved(cycle, read, snapshot) {
-				return nil
-			}
-			if read.allowsCachedLive() {
-				plan.retry = address
-			} else {
-				confirmed = true
-			}
-		}
 	}
-	// A usable provisional snapshot can unblock sharing, but is insufficient
-	// evidence for a successful explicit refresh or a cached negative lookup.
-	if confirmed {
-		directory.mu.Lock()
-		directory.finishLocked(cycle, nil)
-		directory.mu.Unlock()
-		return nil
+	if pass.committed == nil {
+		return errors.Join(append(pass.failures, nodedirectory.ErrExpired)...)
 	}
-	if committed != nil {
-		return errors.Join(append(failures, errRevalidationIncomplete)...)
+	directory.mu.Lock()
+	defer directory.mu.Unlock()
+	// A partial read establishes availability but cannot establish absence.
+	if cycle.networkGeneration == directory.networkGeneration && pass.searchedAllLive(directory.config.Mirrors) {
+		directory.recordAliasMissLocked(cycle.targets, directory.config.Now())
 	}
-	return errors.Join(append(failures, nodedirectory.ErrExpired)...)
+	directory.finishLocked(cycle, nil)
+	return nil
 }
 
-var errRevalidationIncomplete = errors.New("live directory revalidation incomplete")
+func (directory *Directory) probeTier(ctx context.Context, cycle *refreshCycle, pass *mirrorPass, tier string) (bool, error) {
+	sources := directory.config.Mirrors
+	if tier == mirrorTierFallback {
+		sources = directory.config.FallbackMirrors
+	}
+	mirrors, err := directory.orderedTier(sources)
+	if err != nil {
+		return false, err
+	}
+	var reachable string
+	for _, address := range mirrors {
+		if pass.seen[address] {
+			continue
+		}
+		if !pass.canRead(ctx) {
+			return false, nil
+		}
+		pass.seen[address] = true
+		active := cycle.origin != periodicRefresh || pass.committed != nil
+		read := mirrorRead{address: address, tier: tier, noCache: tier == mirrorTierLive && active}
+		if directory.probe(ctx, cycle, pass, read) {
+			return true, nil
+		}
+		if pass.committed != nil && len(pass.failures) == 0 {
+			reachable = address
+		}
+	}
+	// Only retry after exhausting distinct live mirrors. If A was usable and
+	// B failed, A may have caught up while B timed out.
+	if tier == mirrorTierLive && reachable != "" && len(pass.failures) > 0 && pass.canRead(ctx) {
+		retry := mirrorRead{address: reachable, tier: tier, noCache: true}
+		return directory.probe(ctx, cycle, pass, retry), nil
+	}
+	return false, nil
+}
+
+func (directory *Directory) probe(ctx context.Context, cycle *refreshCycle, pass *mirrorPass, read mirrorRead) bool {
+	pass.attempts++
+	snapshot, err := directory.fetchMirror(ctx, read, pass.committed)
+	if err != nil {
+		pass.failures = append(pass.failures, err)
+		return false
+	}
+	cursor := snapshot.Cursor()
+	pass.committed = &cursor
+	return directory.finishIfResolved(cycle, snapshot)
+}
 
 func (directory *Directory) fetchMirror(ctx context.Context, read mirrorRead, committed *nodedirectory.Cursor) (nodedirectory.Snapshot, error) {
 	request, cancel := context.WithTimeout(ctx, MirrorTimeout)

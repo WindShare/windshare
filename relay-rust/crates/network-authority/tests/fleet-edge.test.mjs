@@ -348,7 +348,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal((await directory()).kv_sync_pending, false);
   assert.equal(await getAlarm(), null, 'flushed KV update must leave no DO alarm armed');
 
-  const publicHead = await worker.fetch(publicURL, { headers: { 'Cache-Control': 'no-cache' } });
+  const publicHead = await worker.fetch(publicURL);
   assert.equal(publicHead.status, 200);
   assert.equal(directoryDigest(await publicHead.json()), updated.digest);
   const badManageCsrf = await call('/v1/admin/nodes/manage', command, {

@@ -7,14 +7,14 @@ import (
 	"github.com/windshare/windshare/core/nodedirectory"
 )
 
-// Joined requests may strengthen the goal, but never relax it. Alias lookups
-// can accept an in-flight cached answer if it already resolves every target.
-type refreshGoal uint8
+// The origin determines scheduling and HTTP cache policy once. Joining a
+// pass can add aliases to look for, but cannot invalidate accepted snapshots.
+type refreshOrigin string
 
 const (
-	maintainDirectory refreshGoal = iota
-	resolveAliases
-	revalidateDirectory
+	periodicRefresh  refreshOrigin = "periodic"
+	triggeredRefresh refreshOrigin = "triggered"
+	explicitRefresh  refreshOrigin = "explicit"
 )
 
 type refreshCycle struct {
@@ -22,21 +22,20 @@ type refreshCycle struct {
 	targets           map[string]struct{}
 	networkGeneration uint64
 	initialCursor     nodedirectory.Cursor
-	triggered         bool
-	goal              refreshGoal
+	origin            refreshOrigin
 	err               error
 }
 
-// RefreshAliases joins the current pass, including startup maintenance, and
-// asks it to continue past usable snapshots that still lack these aliases.
+// RefreshAliases waits for this caller's aliases or the end of the shared
+// pass. Callers can observe partial progress through LookupAliases.
 func (directory *Directory) RefreshAliases(ctx context.Context, aliases []string) error {
 	if len(aliases) == 0 {
 		return directory.Refresh(ctx)
 	}
-	return directory.requestRefresh(ctx, resolveAliases, aliases)
+	return directory.requestRefresh(ctx, explicitRefresh, aliases)
 }
 
-func (directory *Directory) requestRefresh(ctx context.Context, goal refreshGoal, aliases []string) error {
+func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOrigin, aliases []string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -45,10 +44,15 @@ func (directory *Directory) requestRefresh(ctx context.Context, goal refreshGoal
 		directory.mu.Unlock()
 		return err
 	}
-	cycle := directory.refreshing
 	now := directory.config.Now()
+	// Installation can race the gap between a link lookup and its refresh.
+	if len(aliases) > 0 && directory.current.Usable(now, nodedirectory.DefaultGrace) && resolvesAll(directory.current, aliases) {
+		directory.mu.Unlock()
+		return nil
+	}
+	cycle := directory.refreshing
 	if cycle == nil {
-		scheduled := goal == maintainDirectory
+		scheduled := origin == periodicRefresh
 		if scheduled && now.Before(directory.nextRefresh) {
 			directory.mu.Unlock()
 			return nil
@@ -59,13 +63,12 @@ func (directory *Directory) requestRefresh(ctx context.Context, goal refreshGoal
 			directory.emitRefreshDeferred(now, err)
 			return err
 		}
-		if goal == resolveAliases && directory.aliasMiss.covers(aliases, now) {
+		if directory.aliasMiss.covers(aliases, now) {
 			directory.mu.Unlock()
 			return nil
 		}
-		triggered := scheduled && directory.triggerPending
-		if triggered {
-			goal = revalidateDirectory
+		if scheduled && directory.triggerPending {
+			origin = triggeredRefresh
 		}
 		directory.triggerPending = false
 		cycle = &refreshCycle{
@@ -73,23 +76,35 @@ func (directory *Directory) requestRefresh(ctx context.Context, goal refreshGoal
 			targets:           make(map[string]struct{}),
 			networkGeneration: directory.networkGeneration,
 			initialCursor:     directory.highest,
-			triggered:         triggered,
+			origin:            origin,
 		}
+		directory.refreshID++
 		directory.refreshing = cycle
 		go directory.refresh(cycle)
 	}
-	cycle.goal = max(cycle.goal, goal)
 	for _, alias := range aliases {
 		cycle.targets[alias] = struct{}{}
 	}
+	var changed <-chan struct{}
+	if len(aliases) > 0 {
+		changed = directory.changed
+	}
 	directory.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-directory.ctx.Done():
-		return directory.ctx.Err()
-	case <-cycle.done:
-		return cycle.err
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-directory.ctx.Done():
+			return directory.ctx.Err()
+		case <-cycle.done:
+			return cycle.err
+		case <-changed:
+			lookup := directory.LookupAliases(aliases)
+			if resolvesAll(lookup.Snapshot, aliases) {
+				return nil
+			}
+			changed = lookup.Changed
+		}
 	}
 }
 
@@ -101,7 +116,7 @@ func (directory *Directory) finishLocked(cycle *refreshCycle, err error) {
 	case err == nil:
 		directory.failures = 0
 		directory.triggerPending = false
-		if cycle.triggered && cycle.networkGeneration == directory.networkGeneration && directory.highest == cycle.initialCursor {
+		if cycle.origin == triggeredRefresh && cycle.networkGeneration == directory.networkGeneration && directory.highest == cycle.initialCursor {
 			directory.unchangedTriggers = min(directory.unchangedTriggers+1, maxBackoffShift)
 		} else {
 			directory.unchangedTriggers = 0
@@ -109,9 +124,6 @@ func (directory *Directory) finishLocked(cycle *refreshCycle, err error) {
 		triggerCooldown := min(MinimumBackoff<<directory.unchangedTriggers, MaximumTriggerBackoff)
 		directory.nextRefresh = now.Add(RefreshInterval)
 		directory.earliestTrigger = now.Add(triggerCooldown)
-		if cycle.networkGeneration == directory.networkGeneration {
-			directory.recordAliasMissLocked(cycle.targets, now)
-		}
 		directory.explicitRetryAt = time.Time{}
 	case cycle.networkGeneration != directory.networkGeneration:
 		// A network transition occurred while this pass was in flight, so its
@@ -150,16 +162,25 @@ func (directory *Directory) refresh(cycle *refreshCycle) {
 	}
 }
 
-func (directory *Directory) finishIfResolved(cycle *refreshCycle, read mirrorRead, snapshot nodedirectory.Snapshot) bool {
-	directory.mu.Lock()
-	defer directory.mu.Unlock()
-	if read.allowsCachedLive() && cycle.goal == revalidateDirectory {
-		return false
-	}
-	for alias := range cycle.targets {
+func resolvesAll(snapshot nodedirectory.Snapshot, aliases []string) bool {
+	for _, alias := range aliases {
 		if _, ok := snapshot.Resolve(alias); !ok {
 			return false
 		}
+	}
+	return true
+}
+
+func (directory *Directory) finishIfResolved(cycle *refreshCycle, snapshot nodedirectory.Snapshot) bool {
+	directory.mu.Lock()
+	defer directory.mu.Unlock()
+	for alias := range cycle.targets {
+		if _, ok := snapshot.Resolve(alias); ok {
+			delete(cycle.targets, alias)
+		}
+	}
+	if len(cycle.targets) != 0 {
+		return false
 	}
 	directory.finishLocked(cycle, nil)
 	return true

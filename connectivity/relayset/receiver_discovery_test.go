@@ -174,6 +174,62 @@ func TestReceiverDiscoveryWakesOnSnapshotAndCancellation(t *testing.T) {
 	}
 }
 
+func TestDiscoveryAdmitsEachBatchOnceAndStopsWaitingWhenComplete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const a = "https://one.example"
+		const b = "https://two.example"
+		first, second := make(chan struct{}), make(chan struct{})
+		var reads atomic.Int32
+		finished := make(chan struct{})
+		refresh := func(ctx context.Context) error {
+			reads.Add(1)
+			defer close(finished)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		cfg := receiverUnavailableConfig()
+		cfg.Discovery = func() ([]string, *PendingDiscovery) {
+			select {
+			case <-second:
+				return []string{a, b}, nil
+			default:
+			}
+			select {
+			case <-first:
+				return []string{a}, &PendingDiscovery{Refresh: refresh, Changed: second}
+			default:
+				return nil, &PendingDiscovery{Refresh: refresh, Changed: first}
+			}
+		}
+		dialed := make(chan string, 3)
+		cfg.Dial = func(_ context.Context, cfg relayv2.ReceiverConfig) (ReceiverConnection, error) {
+			dialed <- cfg.RelayBaseURL
+			return nil, &relayv2.RelayError{Code: v2.ErrorStopped}
+		}
+		receiver, err := NewReceiver(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer receiver.Close()
+		synctest.Wait()
+		close(first)
+		synctest.Wait()
+		if len(dialed) != 1 || <-dialed != a || receiver.AllRelaysStopped() {
+			t.Fatal("first route should be attempted without concluding that the entire share stopped")
+		}
+		close(second)
+		synctest.Wait()
+		if len(dialed) != 1 || <-dialed != b || !receiver.AllRelaysStopped() || reads.Load() != 1 {
+			t.Fatalf("expected both routes in one discovery pass, refreshes=%d", reads.Load())
+		}
+		select {
+		case <-finished:
+		default:
+			t.Fatal("complete link is still waiting on other links")
+		}
+	})
+}
+
 func TestReceiverDiscoveryCanResumeAfterKnownPathWon(t *testing.T) {
 	const a = "http://127.0.0.1:18090"
 	const b = "http://127.0.0.1:18091"

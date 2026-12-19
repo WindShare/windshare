@@ -14,7 +14,7 @@ func (directory *Directory) readMirror(ctx context.Context, read mirrorRead) ([]
 	if err != nil {
 		return nil, err
 	}
-	if read.revalidate {
+	if read.noCache {
 		request.Header.Set("Cache-Control", "no-cache")
 	}
 	return directory.config.Fetch(request)

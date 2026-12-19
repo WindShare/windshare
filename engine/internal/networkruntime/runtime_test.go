@@ -22,8 +22,10 @@ import (
 
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/relayplan"
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/account"
@@ -32,6 +34,8 @@ import (
 	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func fixtureDirectory(t *testing.T) networkdirectory.Config {
@@ -73,22 +77,22 @@ func fixtureRuntime(t *testing.T) *Runtime {
 	return r
 }
 
-func TestBootstrapUsesAvailableNodesWhileRevalidationIsPending(t *testing.T) {
+func TestShareAndReceiveUseFirstSnapshotWhileOtherAliasesArePending(t *testing.T) {
 	config := fixtureDirectory(t)
 	snapshot := config.Embedded
 	config.Embedded = nil
-	config.Mirrors = []string{"https://mirror.example/network"}
+	config.Mirrors = []string{"https://one.example/network", "https://two.example/network"}
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
-		revalidating := make(chan struct{})
+		calls := 0
 		config.Fetch = func(req *http.Request) ([]byte, error) {
-			if req.Header.Get("Cache-Control") == "no-cache" {
-				close(revalidating)
-				<-req.Context().Done()
-				return nil, req.Context().Err()
+			calls++
+			if calls == 1 {
+				<-release
+				return snapshot, nil
 			}
-			<-release
-			return snapshot, nil
+			<-req.Context().Done()
+			return nil, req.Context().Err()
 		}
 		directory, err := networkdirectory.New(config)
 		if err != nil {
@@ -102,7 +106,7 @@ func TestBootstrapUsesAvailableNodesWhileRevalidationIsPending(t *testing.T) {
 			plan, err := r.bootstrap(t.Context(), community.Scope{}, relayconfig.Config{}, false, func() (relayplan.Plan, error) {
 				var plan relayplan.Plan
 				if _, usable := directory.Snapshot(); usable {
-					plan.Network = []relayplan.Candidate{{URL: "https://node.example"}}
+					plan.Network = []relayplan.Candidate{{URL: "https://jp1.example"}}
 				}
 				return plan, nil
 			})
@@ -111,13 +115,37 @@ func TestBootstrapUsesAvailableNodesWhileRevalidationIsPending(t *testing.T) {
 			}
 			done <- err
 		}()
+		var receivers []<-chan string
+		for _, aliases := range [][]string{{"jp1"}, {"jp1", "unknown"}} {
+			capability := link.Link{ShareID: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, v2.ShareIDBytes)), NodeAliases: aliases}
+			known, discovery, err := r.Resolve(capability)
+			if err != nil || len(known) != 0 || discovery == nil {
+				t.Fatalf("cold resolve returned %v, %v", known, err)
+			}
+			dialed := make(chan string, 2)
+			receiver, err := relayset.NewReceiver(t.Context(), relayset.ReceiverConfig{
+				Receiver: liveshare.ReceiverConfig{Capability: capability}, Discovery: discovery,
+				Dial: func(ctx context.Context, cfg relayv2.ReceiverConfig) (relayset.ReceiverConnection, error) {
+					dialed <- cfg.RelayBaseURL
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer receiver.Close()
+			receivers = append(receivers, dialed)
+		}
 		synctest.Wait()
+		if calls != 1 {
+			t.Fatalf("concurrent consumers started %d reads", calls)
+		}
+		start := time.Now()
 		close(release)
 		synctest.Wait()
-		select {
-		case <-revalidating:
-		default:
-			t.Fatal("explicit read did not start")
+		if calls != 2 || !start.Equal(time.Now()) {
+			t.Fatalf("expected second mirror still pending, reads=%d elapsed=%s", calls, time.Since(start))
 		}
 		select {
 		case err := <-done:
@@ -125,7 +153,12 @@ func TestBootstrapUsesAvailableNodesWhileRevalidationIsPending(t *testing.T) {
 				t.Fatal(err)
 			}
 		default:
-			t.Fatal("bootstrap blocked behind revalidation")
+			t.Fatal("sharing waited for an unrelated alias")
+		}
+		for i, dialed := range receivers {
+			if len(dialed) != 1 || <-dialed != "https://jp1.example" {
+				t.Fatalf("receiver %d did not dial the first available endpoint exactly once", i)
+			}
 		}
 	})
 }

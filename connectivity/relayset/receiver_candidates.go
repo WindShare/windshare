@@ -104,32 +104,60 @@ func (receiver *Receiver) candidateSnapshot() receiverCandidates {
 
 func (receiver *Receiver) expandCandidates(before receiverCandidates) {
 	defer receiver.workers.Done()
-	refreshErr := before.pending.Refresh(receiver.ctx)
-	after, err := receiver.config.candidates()
-	if err != nil {
-		receiver.finishInitial("", errors.Join(refreshErr, err))
-		return
-	}
-	receiver.mu.Lock()
-	receiver.candidates = after
-	receiver.mu.Unlock()
+	// One refresh may serve many links and publish several snapshots. Keep
+	// one slot in the race until this link is complete or the pass ends.
+	ctx, cancel := context.WithCancel(receiver.ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	refresh := before.pending.Refresh
+	receiver.workers.Go(func() { done <- refresh(ctx) })
 
+	for {
+		var refreshErr error
+		var finished bool
+		select {
+		case refreshErr = <-done:
+			finished = true
+		case <-before.pending.Changed:
+		case <-ctx.Done():
+			receiver.finishInitial("", ctx.Err())
+			return
+		}
+		after, err := receiver.config.candidates()
+		if err != nil {
+			receiver.finishInitial("", errors.Join(refreshErr, err))
+			return
+		}
+		receiver.admitNewCandidates(before, after)
+		if after.pending == nil {
+			receiver.finishInitial("", nil)
+			return
+		}
+		if finished {
+			if refreshErr == nil {
+				refreshErr = after.pending.Cause
+			}
+			receiver.finishInitial("", refreshErr)
+			return
+		}
+		before = after
+	}
+}
+
+func (receiver *Receiver) admitNewCandidates(before, after receiverCandidates) {
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	receiver.candidates = after
 	// Every previously known route already has a worker or a rejection for
 	// this wave. Only the newly bound endpoints need admission.
 	for _, endpoint := range after.endpoints {
 		if slices.Contains(before.endpoints, endpoint) {
 			continue
 		}
-		receiver.mu.Lock()
 		receiver.remaining++
 		receiver.workers.Add(1)
-		receiver.mu.Unlock()
 		go receiver.run(endpoint)
 	}
-	if refreshErr == nil && after.pending != nil {
-		refreshErr = after.pending.Cause
-	}
-	receiver.finishInitial("", refreshErr)
 }
 
 // Park only retries, preserving initial races and every admitted lane. Network

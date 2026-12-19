@@ -423,8 +423,8 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 	}
 	var changed <-chan struct{}
 	if r.directory != nil {
-		// An overlapping maintenance read can publish usable nodes before
-		// the explicit refresh has finished revalidating the directory.
+		// Subscribe before building so a snapshot installed for another link
+		// can start sharing while its remaining aliases are still pending.
 		changed = r.directory.Changed()
 		if plan, err := build(); err != nil || len(plan.Network)+len(plan.Configured) > 0 {
 			return plan, err

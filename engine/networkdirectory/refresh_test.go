@@ -39,20 +39,21 @@ func (f signingFixture) aliasUpdate(t *testing.T, alias string) ([]byte, []byte)
 }
 
 func TestRefreshJoiningMaintenance(t *testing.T) {
-	const primary = "https://one.example/directory"
-	const backup = "https://two.example/directory"
-	const third = "https://three.example/directory"
+	const a = "https://one.example/directory"
+	const b = "https://two.example/directory"
+	const c = "https://three.example/directory"
 	for _, test := range []struct {
 		name          string
 		alias         string
 		mirrors, want []string
-		offline       bool
+		freshAt       string
 	}{
-		{"explicit", "", []string{primary}, []string{primary, primary}, false},
-		{"alias already resolved", "jp1", []string{primary}, []string{primary}, false},
-		{"unknown alias", "new", []string{primary}, []string{primary, primary}, false},
-		{"reserve final attempt", "new", []string{primary, backup, third}, []string{primary, backup, primary}, false},
-		{"outage after cached response", "new", []string{primary}, []string{primary, primary}, true},
+		{"explicit shares current read", "", []string{a}, []string{a}, ""},
+		{"alias already resolved", "jp1", []string{a, b}, []string{a}, ""},
+		{"one live source is not polled twice", "new", []string{a}, []string{a}, ""},
+		{"third live source has update", "new", []string{a, b, c}, []string{a, b, c}, c},
+		{"retry after alternative failed", "new", []string{a, b}, []string{a, b, a}, a},
+		{"partial outage", "new", []string{a, b}, []string{a, b, a}, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -70,13 +71,11 @@ func TestRefreshJoiningMaintenance(t *testing.T) {
 						<-release
 						return old, nil
 					}
-					if req.Header.Get("Cache-Control") != "no-cache" {
-						t.Error("joined refresh did not revalidate")
+					if address == test.freshAt {
+						return fresh, nil
 					}
-					if test.offline || address != primary {
-						return nil, errors.New("offline")
-					}
-					return fresh, nil
+					<-req.Context().Done()
+					return nil, req.Context().Err()
 				}
 				d, err := New(config)
 				if err != nil {
@@ -84,43 +83,44 @@ func TestRefreshJoiningMaintenance(t *testing.T) {
 				}
 				defer d.Close()
 				<-entered
-				done := make(chan error, 1)
-				go func() {
-					if test.alias == "" {
-						done <- d.Refresh(t.Context())
-					} else {
-						done <- d.RefreshAliases(t.Context(), []string{test.alias})
-					}
-				}()
+				const waiters = 8
+				done := make(chan error, waiters)
+				for range waiters {
+					go func() {
+						if test.alias == "" {
+							done <- d.Refresh(t.Context())
+						} else {
+							done <- d.RefreshAliases(t.Context(), []string{test.alias})
+						}
+					}()
+				}
 				synctest.Wait()
 				close(release)
-				err = <-done
+				for range waiters {
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+				}
 				if !slices.Equal(calls, test.want) {
 					t.Fatalf("mirror calls = %v, want %v", calls, test.want)
 				}
 				snapshot, usable := d.Snapshot()
-				if !usable {
-					t.Fatal("lost usable maintenance snapshot")
+				if !usable || d.Unavailability() != nil || !d.RetryAt().IsZero() {
+					t.Fatal("a follow-up failure poisoned directory availability")
 				}
-				if test.offline {
-					lookup := d.LookupAliases([]string{test.alias})
-					if !errors.Is(err, errRevalidationIncomplete) || d.Unavailability() != nil || lookup.Failure == nil {
-						t.Fatalf("failed revalidation should not imply missing aliases or unavailability: %v", err)
+				if test.alias != "" {
+					_, found := snapshot.Resolve(test.alias)
+					if found != (test.alias == "jp1" || test.freshAt != "") {
+						t.Fatalf("unexpected resolution for %q: %t", test.alias, found)
 					}
-					return
 				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				if test.alias == "" {
-					if snapshot.Cursor().Serial != 2 {
-						t.Fatal("explicit refresh accepted a stale maintenance response")
+				if len(calls) > 1 && test.freshAt == "" {
+					for _, alias := range []string{test.alias, "unrelated"} {
+						lookup := d.LookupAliases([]string{alias})
+						if lookup.Failure != nil || lookup.RetryAfter != 0 {
+							t.Fatalf("incomplete search throttled %s: %v, %v", alias, lookup.Failure, lookup.RetryAfter)
+						}
 					}
-					return
-				}
-				lookup := d.LookupAliases([]string{test.alias})
-				if _, ok := lookup.Snapshot.Resolve(test.alias); !ok || lookup.RetryAfter > 0 {
-					t.Fatalf("targeted refresh failed to resolve %q", test.alias)
 				}
 			})
 		})
