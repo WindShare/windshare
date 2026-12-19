@@ -275,3 +275,112 @@ func TestJoinResumesAliasSearchOnNewestNetwork(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscoveryRechecksAliasCooldownAfterSharedPass(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		replacing bool
+		expire    bool
+	}{
+		{name: "new revision during join"},
+		{name: "new revision during replacement", replacing: true},
+		{name: "incomplete search cooldown elapsed", expire: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				config, revisions := aliasRevisions(t, time.Now())
+				published := false
+				var reads []string
+				config.Fetch = func(req *http.Request) ([]byte, error) {
+					host := req.URL.Host
+					if !published {
+						if tc.expire && host == "two.example" {
+							return nil, errors.New("mirror offline")
+						}
+						return revisions[0], nil
+					}
+					reads = append(reads, host)
+					if host == "one.example" {
+						return revisions[1], nil
+					}
+					return revisions[2], nil
+				}
+				dir, err := networkdirectory.New(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dir.Close()
+				synctest.Wait()
+				r := &Runtime{directory: dir}
+				capability := link.Link{
+					ShareID:     base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, v2.ShareIDBytes)),
+					NodeAliases: []string{"b"},
+				}
+				_, discover, err := r.Resolve(capability)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recovery, err := relayset.NewReceiverRecovery(relayset.ReceiverRecoveryOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				open := recovery.Join
+				if tc.replacing {
+					open = recovery.Replace
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				resume := make(chan struct{})
+				done := make(chan error, 1)
+				var dials []string
+				go func() {
+					first := true
+					_, err := open(ctx, relayset.ReceiverConfig{
+						Receiver: liveshare.ReceiverConfig{Capability: capability},
+						Discovery: func() ([]string, *relayset.PendingDiscovery) {
+							// Pause the receiver after its miss, before it can observe
+							// either the retry deadline or the next change subscription.
+							if !first {
+								select {
+								case <-resume:
+								case <-ctx.Done():
+								}
+							}
+							first = false
+							return discover()
+						},
+						Dial: func(ctx context.Context, c relayv2.ReceiverConfig) (relayset.ReceiverConnection, error) {
+							dials = append(dials, c.RelayBaseURL)
+							<-ctx.Done()
+							return nil, ctx.Err()
+						},
+					})
+					done <- err
+				}()
+				synctest.Wait()
+				cooldown := dir.LookupAliases(capability.NodeAliases).RetryAfter
+				if cooldown <= 0 {
+					t.Fatal("first search did not record a cooldown")
+				}
+				published = true
+				if tc.expire {
+					time.Sleep(cooldown)
+				} else if err := dir.RefreshAliases(ctx, []string{"a"}, nil); err != nil {
+					t.Fatal(err)
+				}
+				// A's search stops at the first mirror. Only another pass for B
+				// can reach the second one, with no further event to wake it.
+				reads = nil
+				close(resume)
+				synctest.Wait()
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				if !slices.Equal(reads, []string{"one.example", "two.example"}) || !slices.Equal(dials, []string{"https://b.example"}) {
+					t.Fatalf("after cooldown invalidation: mirrors=%v dials=%v", reads, dials)
+				}
+			})
+		})
+	}
+}

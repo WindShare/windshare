@@ -1,29 +1,31 @@
 package networkdirectory
 
 import (
+	"context"
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/nodedirectory"
 )
 
-// AliasLookup pairs a usable snapshot with its wake signal under the same
-// lock. A receiver cannot miss a network change between lookup and sleep.
+// AliasLookup captures the next search and its wake signal under the same lock.
+// A completed pass can already be stale by the time its caller reads this result.
 type AliasLookup struct {
-	// SearchGeneration identifies the network of the pass a lookup would
-	// join. Until that pass finishes, a newer network still needs its turn.
-	SearchGeneration uint64
-	Snapshot         nodedirectory.Snapshot
-	RetryAfter       time.Duration
-	Changed          <-chan struct{}
-	Failure          *UnavailableError
+	Snapshot nodedirectory.Snapshot
+	// Refresh is present only when this lookup can start or join a pass now.
+	// A delayed caller must look up the aliases again on timeout or change.
+	Refresh           func(context.Context, <-chan struct{}) error
+	RetryAfter        time.Duration
+	Changed           <-chan struct{}
+	Failure           *UnavailableError
+	NetworkGeneration uint64
 }
 
 func (directory *Directory) LookupAliases(aliases []string) AliasLookup {
 	directory.mu.Lock()
 	defer directory.mu.Unlock()
 	now := directory.config.Now()
-	var lookup AliasLookup
+	lookup := AliasLookup{NetworkGeneration: directory.networkGeneration}
 	if directory.current.Usable(now, nodedirectory.DefaultGrace) {
 		lookup.Snapshot = directory.current
 	}
@@ -32,18 +34,19 @@ func (directory *Directory) LookupAliases(aliases []string) AliasLookup {
 		return lookup
 	}
 	lookup.Changed = directory.changed
-	lookup.SearchGeneration = directory.networkGeneration
-	if cycle := directory.refreshing; cycle != nil {
-		lookup.SearchGeneration = cycle.networkGeneration
-	}
-	// A different link may have started its own pass between completing
-	// ours and this lookup. Keep our deadline visible until a new snapshot
-	// or network change actually invalidates it.
 	if retry := directory.retryAtLocked(now); !retry.IsZero() {
 		lookup.Failure = directory.unavailableLocked(now)
 		lookup.RetryAfter = retry.Sub(now)
-	} else if len(directory.aliasRetries) > 0 {
-		lookup.RetryAfter = directory.planAliasesLocked(aliases, now).retryAfter
+		return lookup
+	}
+	plan := directory.planAliasesLocked(aliases, now)
+	lookup.RetryAfter = plan.retryAfter
+	if len(plan.unresolved) > 0 && plan.retryAfter == 0 {
+		// requestRefresh rechecks eligibility under the lock before spending
+		// a read. Another link may have satisfied or deferred us in the meantime.
+		lookup.Refresh = func(ctx context.Context, satisfied <-chan struct{}) error {
+			return directory.RefreshAliases(ctx, plan.unresolved, satisfied)
+		}
 	}
 	return lookup
 }

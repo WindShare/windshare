@@ -40,16 +40,29 @@ func validateReceiverCandidates(config ReceiverConfig) error {
 // I/O. Only a missing alias keeps the discovery open across connection waves.
 type CandidateDiscovery func() (additional []string, pending *PendingDiscovery)
 
-// A nil Refresh means the link has unresolved hints but no directory capable
-// of resolving them. They still prevent a share-wide conclusion.
+// A resolver can offer a single probe on each wake, or explicitly schedule
+// its next pass. An unscheduled probe must not poll a passive subscription.
+type DiscoverySchedule struct {
+	scheduled bool
+	delay     time.Duration
+}
+
+// ScheduleDiscovery requests another lookup after the given delay, including
+// immediately if the source has already invalidated a completed search.
+func ScheduleDiscovery(delay time.Duration) DiscoverySchedule {
+	return DiscoverySchedule{scheduled: true, delay: delay}
+}
+
+// An unresolved hint prevents a share-wide conclusion even when no source
+// is available to resolve it.
 type PendingDiscovery struct {
 	// Refresh joins one shared pass. Once ready closes, existing reads may
 	// still supply lanes, but this link no longer requests additional reads.
-	Refresh          func(ctx context.Context, ready <-chan struct{}) error
-	SearchGeneration uint64
-	RetryAfter       time.Duration
-	Changed          <-chan struct{}
-	Cause            error
+	Refresh           func(ctx context.Context, ready <-chan struct{}) error
+	NetworkGeneration uint64
+	Schedule          DiscoverySchedule
+	Changed           <-chan struct{}
+	Cause             error
 }
 
 type receiverCandidates struct {
@@ -73,18 +86,22 @@ func (config ReceiverConfig) candidates() (receiverCandidates, error) {
 		endpoints = merged
 	}
 	snapshot := receiverCandidates{endpoints: endpoints, pending: pending}
-	if pending != nil && pending.RetryAfter > 0 {
-		snapshot.retryAt = config.Clock.Now().Add(pending.RetryAfter)
+	if pending != nil && pending.Schedule.delay > 0 {
+		snapshot.retryAt = config.Clock.Now().Add(pending.Schedule.delay)
 	}
 	return snapshot, nil
 }
 
-func (c receiverCandidates) canRefresh() bool {
-	return c.pending != nil && c.pending.Refresh != nil
+func (c receiverCandidates) discoveryPending() bool {
+	return c.pending != nil && (c.pending.Refresh != nil || c.pending.Schedule.scheduled || c.pending.Changed != nil)
 }
 
 func (c receiverCandidates) refreshDue() bool {
-	return c.canRefresh() && c.retryAt.IsZero()
+	return c.pending != nil && c.pending.Refresh != nil && c.retryAt.IsZero()
+}
+
+func (c receiverCandidates) searchRequested() bool {
+	return c.refreshDue() && c.pending.Schedule.scheduled
 }
 
 func (receiver *Receiver) candidateSnapshot() receiverCandidates {
@@ -96,15 +113,15 @@ func (receiver *Receiver) candidateSnapshot() receiverCandidates {
 func (receiver *Receiver) expandCandidates(current receiverCandidates) {
 	var last error
 	defer func() { receiver.finishInitial("", last) }()
-	for attempt := uint32(0); current.canRefresh() && receiver.initialCtx.Err() == nil; attempt++ {
+	for attempt := uint32(0); current.discoveryPending() && receiver.initialCtx.Err() == nil; attempt++ {
 		if current.refreshDue() {
 			previous := current
 			current, last = receiver.refreshCandidates(current)
-			if !current.canRefresh() || receiver.initialCtx.Err() != nil {
+			if !current.discoveryPending() || receiver.initialCtx.Err() != nil {
 				return
 			}
-			// A miss only applies to the network that started the shared pass.
-			if current.refreshDue() && current.pending.SearchGeneration != previous.pending.SearchGeneration {
+			// Only the source knows whether the previous miss still applies.
+			if current.searchRequested() {
 				if !receiver.resumeJoin() {
 					return
 				}

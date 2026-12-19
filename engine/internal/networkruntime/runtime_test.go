@@ -595,7 +595,7 @@ func TestNetworkChangeResetsDirectoryBackoffForExplicitAliasResolve(t *testing.T
 		t.Fatalf("expected offline cooldown error, got %v", err)
 	}
 	_, pending = expand()
-	if pending == nil || pending.RetryAfter <= 0 {
+	if pending == nil || pending.Refresh != nil || pending.Schedule != relayset.ScheduleDiscovery(networkdirectory.ExplicitRetryCooldown) {
 		t.Fatalf("missing cooldown for existing lookup: %+v", pending)
 	}
 

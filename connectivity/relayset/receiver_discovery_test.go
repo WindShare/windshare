@@ -28,7 +28,7 @@ func TestReceiverTraceExplainsWaveWithoutEligibleRoutes(t *testing.T) {
 	const cooldown = time.Minute
 	config := receiverUnavailableConfig()
 	config.Discovery = func() ([]string, *PendingDiscovery) {
-		return nil, &PendingDiscovery{RetryAfter: cooldown, Refresh: func(context.Context, <-chan struct{}) error {
+		return nil, &PendingDiscovery{Schedule: ScheduleDiscovery(cooldown), Refresh: func(context.Context, <-chan struct{}) error {
 			t.Error("discovery ran before the cooldown elapsed")
 			return nil
 		}}
@@ -88,7 +88,7 @@ func TestReceiverDiscoverySharesRetryWindow(t *testing.T) {
 				// Another link can replace the shared directory's last miss
 				// before this link's next dial. Only the first read sees it.
 				if n > 0 && !cooldownRead.Swap(true) {
-					p.RetryAfter = cooldown
+					p.Schedule = ScheduleDiscovery(cooldown)
 				}
 				p.Refresh = func(context.Context, <-chan struct{}) error {
 					if queries.Add(1) == 1 {
@@ -159,7 +159,7 @@ func TestReceiverDiscoveryWakesOnSnapshotAndCancellation(t *testing.T) {
 				case <-changed:
 					return []string{"https://found.example"}, nil
 				default:
-					return nil, &PendingDiscovery{RetryAfter: time.Minute, Changed: changed, Refresh: func(context.Context, <-chan struct{}) error {
+					return nil, &PendingDiscovery{Schedule: ScheduleDiscovery(time.Minute), Changed: changed, Refresh: func(context.Context, <-chan struct{}) error {
 						t.Error("snapshot hit should not fetch")
 						return nil
 					}}
@@ -201,7 +201,10 @@ func TestStalledRelayAdmitsSharedSnapshotWithoutAnotherRead(t *testing.T) {
 					case <-changed:
 						return []string{extra}, nil
 					default:
-						return nil, &PendingDiscovery{Changed: changed, RetryAfter: delay, Refresh: func(context.Context, <-chan struct{}) error {
+						if delay > 0 {
+							return nil, &PendingDiscovery{Changed: changed, Schedule: ScheduleDiscovery(delay)}
+						}
+						return nil, &PendingDiscovery{Changed: changed, Refresh: func(context.Context, <-chan struct{}) error {
 							reads.Add(1)
 							return nil
 						}}
@@ -329,7 +332,7 @@ func TestDiscoveryBackoffEndsWithJoin(t *testing.T) {
 		config.Discovery = func() ([]string, *PendingDiscovery) {
 			lookups.Add(1)
 			return nil, &PendingDiscovery{
-				RetryAfter: time.Second, Changed: changed,
+				Schedule: ScheduleDiscovery(time.Second), Changed: changed,
 				Refresh: func(context.Context, <-chan struct{}) error {
 					t.Error("successful join started another mirror search")
 					return nil

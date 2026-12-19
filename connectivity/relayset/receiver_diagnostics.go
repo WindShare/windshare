@@ -68,17 +68,20 @@ func (receiver *Receiver) traceDiscoveryResumed(previous, current receiverCandid
 	}
 	now := receiver.config.Clock.Now()
 	trigger := "directory_changed"
-	if current.pending != nil && previous.pending.SearchGeneration != current.pending.SearchGeneration {
+	switch {
+	case current.pending != nil && previous.pending.NetworkGeneration != current.pending.NetworkGeneration:
 		trigger = "network_changed"
-	} else if !previous.retryAt.IsZero() && !now.Before(previous.retryAt) {
+	case previous.refreshDue() && current.searchRequested():
+		trigger = "search_due"
+	case !previous.retryAt.IsZero() && !now.Before(previous.retryAt):
 		trigger = "retry_due"
 	}
 	sink.Emit(diagnostics.New("receive.discovery_resumed", diagnostics.Fields{
-		"share_id":          diagnostics.Text(receiver.config.Receiver.Capability.ShareID),
-		"round":             diagnostics.Uint(receiver.round()),
-		"trigger":           diagnostics.Text(trigger),
-		"search_generation": diagnostics.Uint(previous.pending.SearchGeneration),
-		"candidates":        diagnostics.Uint(uint64(len(current.endpoints))),
+		"share_id":           diagnostics.Text(receiver.config.Receiver.Capability.ShareID),
+		"round":              diagnostics.Uint(receiver.round()),
+		"trigger":            diagnostics.Text(trigger),
+		"network_generation": diagnostics.Uint(previous.pending.NetworkGeneration),
+		"candidates":         diagnostics.Uint(uint64(len(current.endpoints))),
 	}).At(now))
 }
 
@@ -137,7 +140,7 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 	}
 	if candidates.pending != nil {
 		switch {
-		case !candidates.canRefresh():
+		case !candidates.discoveryPending():
 			fields["discovery"] = diagnostics.Text("unavailable")
 		case candidates.retryAt.After(now):
 			fields["discovery"] = diagnostics.Text("backoff")

@@ -150,7 +150,7 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	if config.recovery == nil {
 		config.recovery, _ = NewReceiverRecovery(ReceiverRecoveryOptions{Clock: config.Clock})
 	}
-	discovering := candidates.canRefresh() && (window != nil || candidates.refreshDue())
+	discovering := candidates.discoveryPending() && (window != nil || candidates.refreshDue())
 	eligible, waveID, err := config.recovery.startWave(candidates)
 	receiver := &Receiver{
 		config: config, shareID: share, waveID: waveID, candidates: candidates, window: window,
@@ -171,7 +171,7 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 		receiver.startRoute(endpoint)
 	}
 	receiver.mu.Unlock()
-	if candidates.canRefresh() {
+	if candidates.discoveryPending() {
 		if len(eligible) == 0 && !candidates.refreshDue() {
 			receiver.traceSelection(false)
 		}

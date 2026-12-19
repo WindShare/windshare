@@ -1,7 +1,6 @@
 package networkruntime
 
 import (
-	"context"
 	"slices"
 	"sync"
 
@@ -162,17 +161,15 @@ func (d *aliasDiscovery) snapshot() ([]string, *relayset.PendingDiscovery) {
 		return resolved, nil
 	}
 	pending := &relayset.PendingDiscovery{
-		RetryAfter: lookup.RetryAfter, Changed: lookup.Changed, SearchGeneration: lookup.SearchGeneration,
-		Cause: unavailable(nil, AliasUnavailable),
+		Refresh: lookup.Refresh, Changed: lookup.Changed,
+		NetworkGeneration: lookup.NetworkGeneration,
+		Cause:             unavailable(nil, AliasUnavailable),
+	}
+	if lookup.Refresh != nil || lookup.RetryAfter > 0 {
+		pending.Schedule = relayset.ScheduleDiscovery(lookup.RetryAfter)
 	}
 	if lookup.Failure != nil {
 		pending.Cause = lookup.Failure
-	}
-	if lookup.Changed != nil {
-		aliases := slices.Clone(missing)
-		pending.Refresh = func(ctx context.Context, ready <-chan struct{}) error {
-			return d.directory.RefreshAliases(ctx, aliases, ready)
-		}
 	}
 	return resolved, pending
 }

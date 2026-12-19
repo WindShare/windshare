@@ -127,10 +127,10 @@ func TestMissingAliasCooldownIsSharedAndScoped(t *testing.T) {
 		refresh(2)
 		refresh(2)
 		lookup := d.LookupAliases(aliases)
-		if lookup.RetryAfter != MinimumBackoff || lookup.Changed == nil || lookup.Failure != nil || !d.RetryAt().IsZero() {
+		if lookup.Refresh != nil || lookup.RetryAfter != MinimumBackoff || lookup.Changed == nil || lookup.Failure != nil || !d.RetryAt().IsZero() {
 			t.Fatalf("missing alias affected directory availability: %+v", lookup)
 		}
-		if d.LookupAliases([]string{"other"}).RetryAfter != 0 {
+		if d.LookupAliases([]string{"other"}).Refresh == nil {
 			t.Fatal("unrelated alias was throttled")
 		}
 		time.Sleep(MinimumBackoff)
@@ -156,7 +156,7 @@ func TestMissingAliasCooldownIsSharedAndScoped(t *testing.T) {
 		default:
 			t.Fatal("new directory did not release waiters")
 		}
-		if d.LookupAliases(aliases).RetryAfter != 0 {
+		if d.LookupAliases(aliases).Refresh == nil {
 			t.Fatal("new cursor retained negative cache")
 		}
 	})
@@ -226,7 +226,7 @@ func TestIncompleteAliasSearchRetriesIndependentlyAndUsesNewSnapshot(t *testing.
 		if _, ok := d.LookupAliases([]string{"new"}).Snapshot.Resolve("new"); !ok {
 			t.Fatal("updated mirror did not resolve the new alias on the first retry")
 		}
-		if d.LookupAliases([]string{"other"}).RetryAfter != 0 {
+		if d.LookupAliases([]string{"other"}).Refresh == nil {
 			t.Fatal("new snapshot retained a partial search deadline")
 		}
 	})
@@ -337,7 +337,7 @@ func TestAliasRetryResetsWhenMirrorCoverageChanges(t *testing.T) {
 		online = false
 		check(time.Second)
 		d.NetworkChanged()
-		if d.LookupAliases(aliases).RetryAfter != 0 {
+		if d.LookupAliases(aliases).Refresh == nil {
 			t.Fatal("network change retained an incomplete search deadline")
 		}
 		check(time.Second)
