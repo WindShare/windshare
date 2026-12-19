@@ -507,6 +507,7 @@ pub enum AccountFailureCode {
     NicknameCooldown,
     InvalidEmail,
     UnsupportedEmail,
+    RegistrationUnavailable,
     EmailDeliveryUnavailable,
     EmailDeliveryTimeout,
     AccountTimeout,

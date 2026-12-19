@@ -1,6 +1,7 @@
 use super::{NetworkAuthority, failure, now_seconds, storage};
 use crate::{
-    EmailDelivery, EmailVerification, Fault, Mailbox, challenges::CHALLENGE_SECONDS, profile,
+    EmailDelivery, EmailVerification, Fault, MailFailure, MailFailureReason, Mailbox,
+    challenges::CHALLENGE_SECONDS, governance::public_mail, profile,
 };
 use futures_util::future::{Either, select};
 use serde::Deserialize;
@@ -27,6 +28,25 @@ pub(super) struct VerificationMailer {
 enum SendFailure {
     Rejected(String),
     Timeout,
+}
+
+impl SendFailure {
+    fn category(&self) -> MailFailureReason {
+        let Self::Rejected(code) = self else {
+            return MailFailureReason::Timeout;
+        };
+        match code.as_str() {
+            "E_SENDER_NOT_VERIFIED"
+            | "E_SENDER_DOMAIN_NOT_AVAILABLE"
+            | "E_SENDER_DOMAIN_NOT_CONFIGURED"
+            | "E_EMAIL_SENDING_NOT_READY"
+            | "E_ACCOUNT_SUSPENDED" => MailFailureReason::Sender,
+            "E_RECIPIENT_PLAN_RESTRICTED" => MailFailureReason::Plan,
+            "E_DAILY_LIMIT_EXCEEDED" | "E_RATE_LIMIT_EXCEEDED" => MailFailureReason::Limit,
+            "E_RECIPIENT_NOT_ALLOWED" | "E_RECIPIENT_SUPPRESSED" => MailFailureReason::Recipient,
+            _ => MailFailureReason::Rejected,
+        }
+    }
 }
 
 impl VerificationMailer {
@@ -203,6 +223,18 @@ impl NetworkAuthority {
             return super::routes::fault(&Fault::EmailDeliveryUnavailable).map_err(failure);
         };
         if let Err(error) = mailer.send(&recipient, &delivery).await {
+            // A diagnostic write cannot turn a definitive refusal into a lost reply.
+            let status = MailFailure {
+                at: now_seconds(),
+                reason: error.category(),
+            };
+            if let Err(cause) = self
+                .database()
+                .and_then(|mut db| public_mail::save_failure(&mut db, &mailer.from, &status))
+            {
+                tracing::warn!(event = "mail_failure_record_failed",
+                    challenge_fingerprint = %delivery.challenge_fingerprint(), %cause);
+            }
             let (fault, reason) = match error {
                 SendFailure::Timeout => (Fault::EmailDeliveryTimeout, "timeout".to_owned()),
                 SendFailure::Rejected(reason) => (Fault::EmailDeliveryUnavailable, reason),

@@ -29,8 +29,10 @@ fn public_mail_requires_an_inbox_check_for_the_bound_sender() {
         .accepted(&mut authority.store, authority.environment.now())
         .unwrap();
     assert_eq!(
-        authority.mail_capability().unwrap(),
-        MailCapability::ProfileOnly
+        authority.mail_readiness().unwrap(),
+        MailReadiness::Unverified {
+            sender: sender.into()
+        }
     );
     assert!(authority.update_settings(&admin, &email).is_err());
     let confirm = |a: &mut Authority<Memory, Clock>, session: &str, answer: &str| {
@@ -41,8 +43,15 @@ fn public_mail_requires_an_inbox_check_for_the_bound_sender() {
     authority.environment.mail_sender = Some("other@windshare.test");
     assert!(confirm(&mut authority, &admin, &code).is_err());
     authority.environment.mail_sender = Some(sender);
-    confirm(&mut authority, &admin, &code).unwrap();
-    assert_eq!(authority.mail_capability().unwrap(), MailCapability::Public);
+    let receipt = confirm(&mut authority, &admin, &code).unwrap();
+    assert_eq!(receipt.registration_mode, RegistrationMode::Automatic);
+    assert_eq!(
+        receipt.mail,
+        MailReadiness::Verified {
+            sender: sender.into(),
+            verified_at: authority.environment.now
+        }
+    );
     assert!(confirm(&mut authority, &admin, &code).is_err());
     authority.update_settings(&admin, &email).unwrap();
 
@@ -51,12 +60,40 @@ fn public_mail_requires_an_inbox_check_for_the_bound_sender() {
         daily_bytes: Some(1234),
         ..SettingsChanges::default()
     };
-    let (settings, mode) = authority.update_settings(&admin, &quota).unwrap();
-    assert_eq!(settings.daily_bytes, 1234);
-    assert_eq!(mode, RegistrationMode::Email);
+    let policy = authority.update_settings(&admin, &quota).unwrap();
+    assert_eq!(policy.settings.daily_bytes, 1234);
+    assert_eq!(policy.registration_mode, RegistrationMode::Email);
+    assert_eq!(policy.mail, MailReadiness::Disabled);
+}
+
+#[test]
+fn missing_sender_never_relaxes_the_count_policy_or_prevents_an_explicit_override() {
+    let mut authority = fixture();
+    let admin = authority
+        .initialize("once", "once", "admin", "correct horse battery")
+        .unwrap();
+    authority.environment.mail_sender = None;
+    save(&mut authority.store, "account-count", &4_000u64).unwrap();
+    let change = |registration| SettingsChanges {
+        registration: Some(registration),
+        ..SettingsChanges::default()
+    };
+    let snapshot = authority.console(&admin).unwrap();
+    assert_eq!(snapshot["registration_mode"], "email");
+    assert_eq!(snapshot["mail"]["state"], "disabled");
+    let manual = authority
+        .update_settings(&admin, &change(RegistrationPolicy::ProofOfWork))
+        .unwrap();
+    assert_eq!(manual.registration_mode, RegistrationMode::ProofOfWork);
+    let by_count = change(RegistrationPolicy::ByAccountCount);
+    assert!(authority.update_settings(&admin, &by_count).is_err());
+    authority.environment.mail_sender = Some(TEST_SENDER);
     assert_eq!(
-        authority.mail_capability().unwrap(),
-        MailCapability::Disabled
+        authority
+            .update_settings(&admin, &by_count)
+            .unwrap()
+            .registration_mode,
+        RegistrationMode::Email
     );
 }
 
@@ -78,15 +115,16 @@ fn policy_updates_merge_only_specified_fields() {
 
     let daily_bytes = initial.daily_bytes + 1;
     let quota = parse(json!({ "daily_bytes": daily_bytes }));
-    let (after_quota, mode) = authority.update_settings(&admin, &quota).unwrap();
-    assert_eq!(mode, RegistrationMode::ProofOfWork);
+    let policy = authority.update_settings(&admin, &quota).unwrap();
+    assert_eq!(policy.registration_mode, RegistrationMode::ProofOfWork);
+    let after_quota = policy.settings;
     assert_eq!(after_quota.registration, RegistrationPolicy::ProofOfWork);
     assert_eq!(after_quota.daily_bytes, daily_bytes);
     assert_eq!(after_quota.pow_bits, initial.pow_bits);
 
     let burst = initial.source_rate.burst + 1;
     let rate = parse(json!({ "source_rate": { "burst": burst } }));
-    let (saved, _) = authority.update_settings(&admin, &rate).unwrap();
+    let saved = authority.update_settings(&admin, &rate).unwrap().settings;
     assert_eq!(
         saved,
         Settings {

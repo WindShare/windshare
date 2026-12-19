@@ -68,6 +68,7 @@ const fn primary_text(failure: AccountIssue, page: AccountPage) -> Text {
         Code::NicknameCooldown => Text::NicknameInterval,
         Code::InvalidEmail => Text::InvalidEmail,
         Code::UnsupportedEmail => Text::UnsupportedEmail,
+        Code::RegistrationUnavailable => Text::EmailRegistrationUnavailable,
         Code::EmailDeliveryUnavailable => Text::EmailDeliveryUnavailable,
         Code::EmailDeliveryTimeout => Text::EmailDeliveryTimeout,
         Code::AccountDenied => Text::AccountDenied,
@@ -141,6 +142,7 @@ fn format_issue_message(
             Text::AccountLoginBlocked
         }
         Code::EmailDeliveryTimeout if code_available => Text::EmailResendTimeout,
+        Code::EmailDeliveryUnavailable if code_available => Text::EmailResendUnavailable,
         Code::AccountSetupChanged if editing_address && code_available => {
             Text::AccountDeliveryAvailable
         }

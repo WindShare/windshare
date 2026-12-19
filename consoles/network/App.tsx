@@ -91,8 +91,8 @@ function Dashboard({ api, snapshot: incoming, update, refresh, loadMoreNodes, re
 
   let view
   if (policy) {
-    view = <PolicySettings api={api} snapshot={snapshot} editor={editor} refresh={refresh}
-      saved={({ settings, registration_mode }) => update(current => ({ ...current, settings, registration_mode }))}
+    view = <PolicySettings api={api} snapshot={snapshot} editor={editor}
+      saved={policy => update(current => ({ ...current, ...policy }))}
       reviewsSaved={reviews => update(current => ({ ...current, reviews }))} />
   } else if (page === 'enroll') {
     view = <EnrollNode api={api} saved={enrollNode} refresh={refresh} setup={directory.setup} />

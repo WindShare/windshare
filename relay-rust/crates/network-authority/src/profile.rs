@@ -1,6 +1,6 @@
 use crate::{
-    Account, Authority, EmailDelivery, Environment, Fault, MailCapability, Nickname, Profile,
-    RegistrationMode, Store,
+    Account, Authority, EmailDelivery, Environment, Fault, Nickname, Profile, RegistrationMode,
+    Store,
     challenges::EmailOwner,
     registration::{RegistrationAttempt, digest},
     store::{key, load, save},
@@ -252,20 +252,16 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     return Err(Fault::RegistrationIssued.into());
                 }
                 let mailbox = recipient()?;
-                let mail = self.mail_capability()?;
-                ensure!(
-                    mail == MailCapability::Public,
-                    Fault::EmailDeliveryUnavailable
-                );
-                let mode = self
-                    .settings()?
-                    .registration
-                    .mode(self.account_count()?, mail);
+                let mode = self.settings()?.registration.mode(self.account_count()?);
                 ensure!(
                     mode == RegistrationMode::Email,
                     Fault::Denied {
                         reason: "email_registration_disabled".into()
                     }
+                );
+                ensure!(
+                    self.mail_readiness()?.verified(),
+                    Fault::EmailDeliveryUnavailable
                 );
                 (EmailOwner::Registration(attempt), mailbox)
             }

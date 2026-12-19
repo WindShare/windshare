@@ -119,9 +119,9 @@ def prepare_token(path, host):
 
 def report_mail_configuration(configured):
     summary = (
-        "Verification email is configured. Check public delivery under **Policy** before requiring email registration."
+        "Verification email is configured. Verify public delivery under **Policy** before the default 4,000-account threshold or enabling email registration."
         if configured else
-        "Verification email is disabled. A fixed email policy will block new registrations."
+        "Verification email is disabled. New registrations pause when email is required (by default at 4,000 accounts)."
     )
     print(summary)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):

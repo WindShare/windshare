@@ -28,7 +28,8 @@ test('the Worker isolates registration email challenges while tracking retries',
   cookie = initialized.response.headers.get('set-cookie').split(';')[0];
   const console = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
   csrf = console.csrf;
-  assert.equal(console.mail_capability, 'profile_only');
+  assert.equal(console.mail.state, 'unverified');
+  assert.equal(console.last_mail_failure, null);
   assert.equal(console.settings.registration, 'by_account_count');
   assert.equal(console.registration_mode, 'automatic');
   const secret = randomBytes(32).toString('base64url');
@@ -43,7 +44,7 @@ test('the Worker isolates registration email challenges while tracking retries',
   };
 
   const patchSettings = body => call('/v1/admin/settings', body, { method: 'PATCH', admin: true });
-  const mailStatus = async () => (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value.mail_capability;
+  const policy = async () => (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
   const testAddress = { email: 'operator@gmail.com' };
   const probe = '/v1/admin/public-mail';
   await call(probe, testAddress, { status: 403 });
@@ -55,16 +56,20 @@ test('the Worker isolates registration email challenges while tracking retries',
   });
   const testOptions = { admin: true, source: '198.51.100.80' };
   await call(probe, testAddress, { ...testOptions, status: 503 });
-  assert.equal(await mailStatus(), 'profile_only');
+  assert.equal((await policy()).mail.state, 'unverified');
   assert.deepEqual(await mail.unread(), []);
   worker = await mail.reconfigure(() => {});
   const { address, challenge } = (await call(probe, testAddress, testOptions)).value;
   assert.match(address, /^operator\+ws[0-9a-f]+@gmail\.com$/);
   const proof = { email: address, challenge: challenge.id, code: await mail.takeCode(address) };
   await call(probe + '/verify', { ...proof, code: 'wrong' }, { admin: true, status: 400 });
-  assert.equal(await mailStatus(), 'profile_only');
-  await call(probe + '/verify', proof, { admin: true });
-  assert.equal(await mailStatus(), 'public');
+  assert.equal((await policy()).mail.state, 'unverified');
+  const receipt = (await call(probe + '/verify', proof, { admin: true })).value;
+  assert.equal(receipt.mail.state, 'verified');
+  assert.equal(receipt.mail.sender, console.mail.sender);
+  assert.ok(receipt.mail.verified_at > 0);
+  assert.equal(receipt.registration_mode, 'automatic');
+  assert.deepEqual((await policy()).mail, receipt.mail);
 
   // Unauthenticated registration mail stays disabled while registration mode is not email.
   const disabled = await call('/v1/accounts/email', { email: 'alice@qq.com', client_secret: secret }, { status: 403 });
@@ -146,6 +151,27 @@ test('the Worker isolates registration email challenges while tracking retries',
   );
   assert.equal(recipientLimited.value.kind, 'rate_limited');
 
+  // A successful test is historical evidence, even when the same sender later faces restrictions.
+  worker = await mail.reconfigure(config => {
+    config.email.send_email[0].allowed_destination_addresses = [testAddress.email];
+  });
+  await call(probe, { email: 'operator2@gmail.com' }, { admin: true, source: '198.51.100.81', status: 503 });
+  const restricted = await policy();
+  assert.deepEqual(restricted.mail, receipt.mail);
+  assert.equal(restricted.registration_mode, 'email');
+  assert.ok(restricted.last_mail_failure.at >= receipt.mail.verified_at);
+  assert.ok(['recipient', 'rejected'].includes(restricted.last_mail_failure.reason));
+
+  worker = await mail.reconfigure(config => {
+    config.bindings.EMAIL_FROM = 'new@windshare.test';
+    config.email.send_email[0].allowed_sender_addresses = [config.bindings.EMAIL_FROM];
+  });
+  const rotated = await policy();
+  assert.equal(rotated.mail.state, 'unverified');
+  assert.equal(rotated.last_mail_failure, null);
+  const fresh = randomBytes(32).toString('base64url');
+  assert.equal((await register(undefined, undefined, { status: 503, clientSecret: fresh })).kind, 'registration_unavailable');
+
   // A deployment can lose mail configuration while a device still needs to save its registration.
   for (const change of [
     config => { delete config.bindings.EMAIL_FROM; },
@@ -154,7 +180,7 @@ test('the Worker isolates registration email challenges while tracking retries',
     config => { delete config.email; },
   ]) {
     worker = await mail.reconfigure(change);
-    assert.equal(await mailStatus(), 'disabled');
+    assert.equal((await policy()).mail.state, 'disabled');
     await call('/v1/admin/settings', { registration: 'email' }, { method: 'PATCH', admin: true, status: 400 });
   }
 
@@ -162,6 +188,8 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.equal(updated.value.registration_mode, 'email');
   assert.equal(updated.value.settings.daily_bytes, daily_bytes + 1);
   const pending = { ...alice, client_secret: randomBytes(32).toString('base64url') };
+  assert.equal((await register(undefined, undefined, { status: 503, clientSecret: pending.client_secret })).kind,
+    'registration_unavailable');
   const unavailable = await call('/v1/accounts/email', pending, { status: 503 });
   assert.equal(unavailable.value.kind, 'email_delivery_unavailable');
   const profileChange = await call(

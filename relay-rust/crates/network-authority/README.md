@@ -46,7 +46,7 @@ can apply source limits to original clients.
 2. Set the `network-authority` environment variable `EMAIL_FROM` (e.g. `noreply@windshare.cc`) and run **Deploy network authority**. This creates the native `EMAIL` binding restricted to that sender. Leave the variable unset to deploy without email.
 3. Under **Policy → Test public delivery**, enter a supported inbox that accepts plus tags (e.g. Gmail). Confirm the code sent to a fresh alias. This verifies the current sender without changing an account.
 
-Until confirmed, a configured sender supports profile changes only. At 4,000 accounts the default policy keeps proof of work until public delivery is verified. A fixed **Email verification** policy stays in force if mail is removed. Switch policies before disabling mail or changing senders.
+A configured sender can send profile codes before confirmation. Registration codes require a successful inbox check for that sender. **Policy** shows the last successful check and most recent send failure. Retest after changing provider settings.
 
 Registration and profile changes share the [recipient domain allowlist](src/profile.rs) (extend via comma-separated `EXTRA_EMAIL_DOMAINS`) and delivery limits. Six-digit codes expire after 15 minutes. Verifying a known address at registration restores its account on the new device, preserving allowance and blocks.
 
@@ -71,9 +71,9 @@ Signed status v4 requires matching authority and relay builds. Nodes pull versio
 The console controls registration policy/difficulty, source/global creation rates,
 daily data and contention priority limits, node admission, and share/account blocks. Under the default
 `by_account_count` policy, new accounts switch from automatic to proof of work
-after 1,000 accounts and to email verification after 4,000 when mail delivery
-is configured (otherwise staying on proof of work); selecting a fixed mode keeps
-it unchanged. Both milestones prompt a capacity review.
+after 1,000 accounts and to email verification after 4,000. Both milestones prompt a capacity review.
+If email is required and the sender is missing or unverified, new registrations pause.
+Existing codes and logins still work. Select **Proof of work** explicitly to admit new accounts without email.
 Use **Community** to sample community nodes currently observed by enrolled official Gossip seeds (read-only, on demand, without Durable Object writes).
 Use **Accounts** to find an account by ID or username and inspect its daily usage.
 **Restrictions** manages active account and share restrictions.

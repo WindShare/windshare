@@ -1,26 +1,84 @@
 use crate::{
-    Authority, Environment, Fault, MailCapability, Mailbox, Store,
+    Authority, Environment, Fault, Mailbox, Store,
     challenges::EmailOwner,
     profile::parse_syntax,
     registration::digest,
-    store::{load, save},
+    store::{key, load, save},
 };
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 
-const VERIFIED_SENDER: &str = "public-mail-sender";
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MailReadiness {
+    Disabled,
+    Unverified { sender: String },
+    Verified { sender: String, verified_at: u64 },
+}
+
+impl MailReadiness {
+    pub(crate) const fn verified(&self) -> bool {
+        matches!(self, Self::Verified { .. })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailFailureReason {
+    Timeout,
+    Sender,
+    Plan,
+    Limit,
+    Recipient,
+    Rejected,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MailFailure {
+    pub at: u64,
+    pub reason: MailFailureReason,
+}
+
+fn check_key(sender: &str) -> String {
+    key("public-mail-check", &digest(sender))
+}
+
+fn failure_key(sender: &str) -> String {
+    key("last-mail-failure", &digest(sender))
+}
+
+// Only the operator's sender determines the keys. Never persist recipient
+// details or let a single failed delivery invalidate the sender's inbox check.
+pub fn save_check(store: &mut impl Store, sender: &str, at: u64) -> Result<()> {
+    save(store, &check_key(sender), &at)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_failure(store: &mut impl Store, sender: &str, failure: &MailFailure) -> Result<()> {
+    save(store, &failure_key(sender), failure)
+}
 
 impl<R: Store, E: Environment> Authority<R, E> {
-    pub(crate) fn mail_capability(&self) -> Result<MailCapability> {
+    pub(crate) fn mail_readiness(&self) -> Result<MailReadiness> {
         let Some(sender) = self.environment.mail_sender() else {
-            return Ok(MailCapability::Disabled);
+            return Ok(MailReadiness::Disabled);
         };
-        Ok(
-            if load::<String>(&self.store, VERIFIED_SENDER)?.as_deref() == Some(sender) {
-                MailCapability::Public
-            } else {
-                MailCapability::ProfileOnly
+        Ok(load(&self.store, &check_key(sender))?.map_or_else(
+            || MailReadiness::Unverified {
+                sender: sender.into(),
             },
-        )
+            |verified_at| MailReadiness::Verified {
+                sender: sender.into(),
+                verified_at,
+            },
+        ))
+    }
+
+    pub(super) fn last_mail_failure(&self) -> Result<Option<MailFailure>> {
+        let Some(sender) = self.environment.mail_sender() else {
+            return Ok(None);
+        };
+        load(&self.store, &failure_key(sender))
     }
 
     pub(crate) fn public_mail_probe(
@@ -51,7 +109,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         address: &str,
         challenge: &str,
         code: &str,
-    ) -> Result<()> {
+    ) -> Result<super::PolicySnapshot> {
         self.require_admin(session)?;
         let sender = self
             .environment
@@ -65,11 +123,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
             challenge,
             code,
         )?;
-        save(&mut self.store, VERIFIED_SENDER, &sender)?;
+        save_check(&mut self.store, &sender, self.environment.now())?;
         tracing::info!(
             event = "public_mail_verified",
             sender_fingerprint = %crate::store::key("sender", &fingerprint),
         );
-        Ok(())
+        self.policy_snapshot(self.settings()?)
     }
 }

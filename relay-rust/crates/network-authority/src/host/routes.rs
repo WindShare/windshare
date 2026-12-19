@@ -303,14 +303,16 @@ fn admin_routes(
         }
         (Method::Post, "/v1/admin/public-mail/verify") => {
             let input: ConfirmEmail = parse(bytes)?;
-            authority.confirm_public_mail(&session, &input.email, &input.challenge, &input.code)?;
-            serde_json::Value::Null
+            serde_json::to_value(authority.confirm_public_mail(
+                &session,
+                &input.email,
+                &input.challenge,
+                &input.code,
+            )?)?
         }
-        (Method::Patch, "/v1/admin/settings") => {
-            let (settings, mode) =
-                authority.update_settings(&session, &parse::<SettingsChanges>(bytes)?)?;
-            serde_json::json!({"settings": settings, "registration_mode": mode})
-        }
+        (Method::Patch, "/v1/admin/settings") => serde_json::to_value(
+            authority.update_settings(&session, &parse::<SettingsChanges>(bytes)?)?,
+        )?,
         (Method::Get, "/v1/admin/accounts") => {
             serde_json::to_value(authority.accounts(&session, admin_after.as_deref())?)?
         }
@@ -391,7 +393,7 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         Fault::NodeNotFound | Fault::AccountNotFound => 404,
         Fault::RateLimited { .. } | Fault::NicknameCooldown { .. } => 429,
         Fault::Verification { .. } => 428,
-        Fault::EmailDeliveryUnavailable => 503,
+        Fault::EmailDeliveryUnavailable | Fault::RegistrationUnavailable => 503,
         Fault::EmailDeliveryTimeout => 504,
     };
     Response::from_json(fault)

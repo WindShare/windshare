@@ -50,11 +50,11 @@ func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
 				var sendErr, verifyErr error
 				if mode == "profile" {
 					sendErr = service.RequestProfileEmail(t.Context(), start.Account, address)
-					checkTimeoutAdvice(t, service, sendErr)
+					checkRefusedDeliveryAdvice(t, service, sendErr)
 					verifyErr = service.ConfirmProfileEmail(t.Context(), start.Account, challenge.ID, "code")
 				} else {
 					_, sendErr = service.RequestEmail(t.Context(), address)
-					checkTimeoutAdvice(t, service, sendErr)
+					checkRefusedDeliveryAdvice(t, service, sendErr)
 					verifyErr = service.VerifyEmailCodeForDelivery(t.Context(), start.RegistrationCodeRevision, "code")
 				}
 				if DescribeFailure(sendErr).Code != failure.code || verifyErr != nil || calls != 2 {
@@ -65,15 +65,42 @@ func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
 	}
 }
 
-func checkTimeoutAdvice(t *testing.T, service *Service, err error) {
+func checkRefusedDeliveryAdvice(t *testing.T, service *Service, err error) {
 	t.Helper()
-	if DescribeFailure(err).Code != FailureEmailDeliveryTimeout {
-		return
-	}
 	current, _ := service.Snapshot()
 	receipt := ResolveCommandFailure(err, current)
 	if receipt.Attempt.Outcome != Rejected || receipt.Recovery != EnterEmailCode {
-		t.Fatalf("authority timeout lost previous delivery: %+v", receipt)
+		t.Fatalf("refused send lost previous delivery: %+v", receipt)
+	}
+}
+
+func TestRegistrationUnavailableDoesNotPromptForUndeliverableMail(t *testing.T) {
+	for _, submitted := range []bool{false, true} {
+		cfg, issued := accountFixture(t)
+		initial := Record{SetupSecret: issued.Secret}
+		if submitted {
+			initial = registrationWithCode(cfg, issued)
+		}
+		cfg.Store = &MemoryStore{record: initial}
+		cfg.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path != "/v1/accounts" {
+				t.Fatalf("unexpected request %v", request.URL.Path)
+			}
+			return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "registration_unavailable"}), nil
+		})
+		s := testService(t, cfg)
+		var err error
+		if submitted {
+			err = s.VerifyLatestEmailCode(t.Context(), "expired")
+		} else {
+			err = s.Register(t.Context())
+		}
+		current, _ := s.Snapshot()
+		receipt := ResolveCommandFailure(err, current)
+		if current.EmailCodePending || current.State != Unavailable || receipt.Code != FailureRegistrationUnavailable ||
+			receipt.Recovery != RetryLater || receipt.Attempt.Outcome != Rejected {
+			t.Fatalf("submitted=%t state=%s pending=%v receipt=%+v", submitted, current.State, current.EmailCodePending, receipt)
+		}
 	}
 }
 

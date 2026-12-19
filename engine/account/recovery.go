@@ -231,9 +231,10 @@ func (current Snapshot) recoveryForFailure(receipt CommandFailure) RecoveryActio
 	if op == CommandResume && (receipt.Code == FailureUnreachable || receipt.Code == FailureTimeout) {
 		return CheckRegistration
 	}
-	// The authority declined to activate this code even if the provider
-	// delivers it late. A client-side timeout has no such guarantee.
-	if receipt.Code == FailureEmailDeliveryTimeout && (op == CommandEmail || op == CommandRequestProfileEmail) {
+	// Only an explicit refusal leaves the previous delivery in place.
+	// A lost reply takes the unconfirmed path in commandRecovery instead.
+	if (op == CommandEmail || op == CommandRequestProfileEmail) &&
+		(receipt.Code == FailureEmailDeliveryTimeout || receipt.Code == FailureEmailDeliveryUnavailable) {
 		return current.deliveryAdvice(op)
 	}
 	if op == CommandRequestProfileEmail && receipt.Code == FailureSetupChanged {
@@ -274,7 +275,7 @@ func (s Snapshot) failureRecovery(issue Failure) RecoveryAction {
 		return RequestEmailCode
 	case FailureSetupChanged, FailureSetupExpired:
 		return RestartRegistration
-	case FailureRateLimited, FailureTimeout, FailureOperation:
+	case FailureRateLimited, FailureTimeout, FailureOperation, FailureRegistrationUnavailable:
 		return RetryLater
 	case FailureServiceResponse:
 		if issue.ResponseIssue != ResponseExpired {

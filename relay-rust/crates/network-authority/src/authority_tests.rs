@@ -236,10 +236,8 @@ const TEST_SENDER: &str = "noreply@windshare.test";
 
 fn fixture() -> Authority<Memory, Clock> {
     let mut store = Memory::default();
-    store.records.insert(
-        "public-mail-sender".into(),
-        serde_json::to_string(TEST_SENDER).unwrap(),
-    );
+    crate::governance::public_mail::save_check(&mut store, TEST_SENDER, DAY_SECONDS).unwrap();
+    store.put_count = 0;
     Authority::new(
         store,
         Clock {
@@ -695,10 +693,14 @@ fn new_account_requirements_follow_milestones_and_available_email_delivery() {
     assert_eq!(authority.account_count().unwrap(), 1_000);
 
     save(&mut authority.store, "account-count", &4_000u64).unwrap();
-    authority.environment.mail_sender = None;
-    attempt(RegistrationMode::ProofOfWork, &mut authority);
-    authority.environment.mail_sender = Some("new@windshare.test");
-    attempt(RegistrationMode::ProofOfWork, &mut authority);
+    for sender in [None, Some("new@windshare.test")] {
+        authority.environment.mail_sender = sender;
+        let failure = authority.register("source", registration(2)).unwrap_err();
+        assert!(matches!(
+            failure.downcast_ref::<Fault>(),
+            Some(Fault::RegistrationUnavailable)
+        ));
+    }
     authority.environment.mail_sender = Some(TEST_SENDER);
     attempt(RegistrationMode::Email, &mut authority);
     assert_eq!(authority.account_count().unwrap(), 4_000);

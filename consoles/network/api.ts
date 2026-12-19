@@ -164,7 +164,7 @@ export class AuthorityClient {
     }
   }
   confirmPublicMail = (email: string, challenge: string, code: string) =>
-    this.write('public-mail/verify', { email, challenge, code })
+    this.write<PolicySnapshot>('public-mail/verify', { email, challenge, code })
   updateSettings = (changes: SettingsChanges) => this.write<PolicySnapshot>('settings', changes, 'PATCH')
   dismissReview = (count: number) => this.write<MilestoneReview[]>('reviews/dismiss', { count })
   setBlock = (target: Target, blocked: boolean) => this.write<Blocks>('blocks', { ...target, blocked })

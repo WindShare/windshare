@@ -286,6 +286,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
             )),
             ProofCheck::Retry(_) | ProofCheck::Unavailable => {
                 let challenge = match kind {
+                    // A sender is needed only to start a new delivery. A live code,
+                    // including a retry after a typo, survives a sender change.
+                    ProofKind::Email if !self.mail_readiness()?.verified() => {
+                        tracing::debug!(event = "registration_mail_not_ready",
+                            attempt = %ctx.attempt.fingerprint(), source_bucket = ctx.source_bucket);
+                        return Err(Fault::RegistrationUnavailable.into());
+                    }
                     ProofKind::Email => Challenge {
                         id: String::new(),
                         delivery_revision: None,
@@ -357,9 +364,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             );
             return Err(Fault::RateLimited { retry_after }.into());
         }
-        let policy_mode = settings
-            .registration
-            .mode(account_count, self.mail_capability()?);
+        let policy_mode = settings.registration.mode(account_count);
         let escalated =
             policy_mode == RegistrationMode::Automatic && local.bursts >= SOURCE_BURSTS_FOR_WORK;
         let mode = if escalated {

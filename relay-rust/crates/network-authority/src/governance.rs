@@ -1,12 +1,23 @@
 use crate::{
-    Authority, Environment, Fault, MailCapability, RegistrationMode, RegistrationPolicy, Settings,
-    SettingsChanges, Store, accounts::ALLOWANCE_POLICY_VERSION_KEY, store::save,
+    Authority, Environment, Fault, RegistrationMode, Settings, SettingsChanges, Store,
+    accounts::ALLOWANCE_POLICY_VERSION_KEY, store::save,
 };
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use windshare_relay_access::blocks::BlockEntry;
 
-mod public_mail;
+pub mod public_mail;
+use public_mail::{MailFailure, MailReadiness};
+
+#[derive(Debug, Serialize)]
+pub struct PolicySnapshot {
+    pub settings: Settings,
+    pub account_count: u64,
+    pub registration_mode: RegistrationMode,
+    pub email_threshold: u64,
+    pub mail: MailReadiness,
+    pub last_mail_failure: Option<MailFailure>,
+}
 
 const MAX_CONSOLE_REVIEWS: usize = 1000;
 const MIN_DAILY_PRIORITY_SECONDS: u64 = 60;
@@ -24,23 +35,28 @@ pub struct MilestoneReview {
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
+    fn policy_snapshot(&self, settings: Settings) -> Result<PolicySnapshot> {
+        let account_count = self.account_count()?;
+        Ok(PolicySnapshot {
+            registration_mode: settings.registration.mode(account_count),
+            settings,
+            account_count,
+            email_threshold: crate::model::EMAIL_REGISTRATION_THRESHOLD,
+            mail: self.mail_readiness()?,
+            last_mail_failure: self.last_mail_failure()?,
+        })
+    }
+
     /// # Errors
     /// Requires a live administrator session and a valid registration policy.
     pub fn update_settings(
         &mut self,
         session: &str,
         changes: &SettingsChanges,
-    ) -> Result<(Settings, RegistrationMode)> {
+    ) -> Result<PolicySnapshot> {
         self.require_admin(session)?;
         let current = self.settings()?;
         let settings = changes.apply_to(&current);
-        let mail = self.mail_capability()?;
-        // A lost binding must not prevent unrelated quota or rate changes.
-        ensure!(
-            changes.registration != Some(RegistrationPolicy::Email)
-                || mail == MailCapability::Public,
-            Fault::Invalid
-        );
         ensure!(
             (16..=30).contains(&settings.pow_bits)
                 && settings.daily_bytes > 0
@@ -52,10 +68,18 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 && settings.global_rate.refill_seconds > 0,
             Fault::Invalid
         );
-        let account_count = self.account_count()?;
-        let mode = settings.registration.mode(account_count, mail);
-        if settings != current {
-            save(&mut self.store, "settings", &settings)?;
+        let policy = self.policy_snapshot(settings)?;
+        // Also guard switching back to the count policy after the threshold.
+        // Unrelated quota edits must remain possible during a mail outage.
+        ensure!(
+            changes.registration.is_none()
+                || policy.registration_mode != RegistrationMode::Email
+                || policy.mail.verified(),
+            Fault::Invalid
+        );
+        let settings = &policy.settings;
+        if settings != &current {
+            save(&mut self.store, "settings", settings)?;
             if settings.daily_bytes != current.daily_bytes
                 || settings.daily_priority_seconds != current.daily_priority_seconds
             {
@@ -69,12 +93,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 event = "authority_policy_changed",
                 ?changes,
                 policy = ?settings.registration,
-                ?mode,
-                account_count,
+                mode = ?policy.registration_mode,
+                account_count = policy.account_count,
                 pow_bits = settings.pow_bits
             );
         }
-        Ok((settings, mode))
+        Ok(policy)
     }
     /// # Errors
     /// Requires a live administrator session and a nonzero target identity.
@@ -147,16 +171,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
     pub fn console(&self, session: &str) -> Result<serde_json::Value> {
         self.require_admin(session)?;
         let reviews = self.reviews()?;
-        let settings = self.settings()?;
-        let account_count = self.account_count()?;
-        let mail = self.mail_capability()?;
-        let registration_mode = settings.registration.mode(account_count, mail);
-        let username = self.administrator_username()?;
-        Ok(
-            serde_json::json!({"username":username,"settings":settings,"account_count":account_count,
-            "registration_mode":registration_mode,"mail_capability":mail,
-            "reviews":reviews,"node_page":self.node_page(None)?,
-            "blocks":self.blocks()?}),
-        )
+        let mut snapshot = serde_json::to_value(self.policy_snapshot(self.settings()?)?)?;
+        snapshot["username"] = serde_json::to_value(self.administrator_username()?)?;
+        snapshot["reviews"] = serde_json::to_value(reviews)?;
+        snapshot["node_page"] = serde_json::to_value(self.node_page(None)?)?;
+        snapshot["blocks"] = serde_json::to_value(self.blocks()?)?;
+        Ok(snapshot)
     }
 }

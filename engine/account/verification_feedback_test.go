@@ -21,6 +21,7 @@ func TestVerificationFeedbackOrder(t *testing.T) {
 		{"lookup", CommandResume, FailureUnreachable, CheckRegistration},
 		{"resend", CommandEmail, FailureUnreachable, CheckDelivery},
 		{"resend timed out at authority", CommandEmail, FailureEmailDeliveryTimeout, EnterEmailCode},
+		{"resend rejected by authority", CommandEmail, FailureEmailDeliveryUnavailable, EnterEmailCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config, issued := accountFixture(t)
@@ -37,6 +38,9 @@ func TestVerificationFeedbackOrder(t *testing.T) {
 				calls++
 				if tc.code == FailureUnreachable {
 					return nil, context.DeadlineExceeded
+				}
+				if tc.code == FailureEmailDeliveryUnavailable {
+					return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "email_delivery_unavailable"}), nil
 				}
 				if tc.code == FailureEmailDeliveryTimeout {
 					return accountReply(t, http.StatusGatewayTimeout, fault{Kind: "email_delivery_timeout"}), nil
@@ -151,32 +155,42 @@ func TestPendingIssuanceSurvivesDeliveryExpiry(t *testing.T) {
 	}
 }
 
-func TestDeliveryTimeoutRequiresLiveCode(t *testing.T) {
-	for _, resend := range []bool{false, true} {
-		cfg, issued := accountFixture(t)
-		now := cfg.Now()
-		cfg.Now = func() time.Time { return now }
-		initial := Record{SetupSecret: issued.Secret}
-		if resend {
-			initial = registrationWithCode(cfg, issued)
-		}
-		cfg.Store = &MemoryStore{record: initial}
-		cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
-			return accountReply(t, http.StatusGatewayTimeout, fault{Kind: "email_delivery_timeout"}), nil
+func TestRefusedDeliveryRequiresLiveCode(t *testing.T) {
+	for _, failure := range []struct {
+		kind   string
+		status int
+	}{
+		{"email_delivery_timeout", http.StatusGatewayTimeout},
+		{"email_delivery_unavailable", http.StatusServiceUnavailable},
+	} {
+		t.Run(failure.kind, func(t *testing.T) {
+			for _, resend := range []bool{false, true} {
+				cfg, issued := accountFixture(t)
+				now := cfg.Now()
+				cfg.Now = func() time.Time { return now }
+				initial := Record{SetupSecret: issued.Secret}
+				if resend {
+					initial = registrationWithCode(cfg, issued)
+				}
+				cfg.Store = &MemoryStore{record: initial}
+				cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+					return accountReply(t, failure.status, fault{Kind: failure.kind}), nil
+				})
+				s := testService(t, cfg)
+				_, err := s.RequestEmail(t.Context(), "target@example.test")
+				start, _ := s.Snapshot()
+				receipt := ResolveCommandFailure(err, start)
+				if resend && receipt.Recovery != EnterEmailCode || !resend && receipt.Recovery != RequestEmailCode {
+					t.Fatalf("unexpected initial advice (resend=%t): %+v", resend, receipt)
+				}
+				now = now.Add(authorityChallengeLifetime)
+				expired, _ := s.Snapshot()
+				followup := receipt.FollowUp(expired)
+				if followup.Recovery != RequestEmailCode || followup != ResolveCommandFailure(err, expired) {
+					t.Fatalf("refusal without a live code (resend=%t): %+v", resend, followup)
+				}
+			}
 		})
-		s := testService(t, cfg)
-		_, err := s.RequestEmail(t.Context(), "target@example.test")
-		start, _ := s.Snapshot()
-		receipt := ResolveCommandFailure(err, start)
-		if resend && receipt.Recovery != EnterEmailCode {
-			t.Fatal("resend timeout hid the previous code")
-		}
-		now = now.Add(authorityChallengeLifetime)
-		expired, _ := s.Snapshot()
-		followup := receipt.FollowUp(expired)
-		if followup.Recovery != RequestEmailCode || followup != ResolveCommandFailure(err, expired) {
-			t.Fatalf("timeout without a live code (resend=%t): %+v", resend, followup)
-		}
 	}
 }
 

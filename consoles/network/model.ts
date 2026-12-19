@@ -148,9 +148,18 @@ export type SettingsChanges = Partial<Pick<Settings, 'registration' | 'pow_bits'
   source_rate?: Partial<Rate>
   global_rate?: Partial<Rate>
 }
+export type MailReadiness =
+  | { state: 'disabled' }
+  | { state: 'unverified'; sender: string }
+  | { state: 'verified'; sender: string; verified_at: number }
+
 export interface PolicySnapshot {
   settings: Settings
+  account_count: number
   registration_mode: RegistrationMode
+  email_threshold: number
+  mail: MailReadiness
+  last_mail_failure: { at: number; reason: 'timeout' | 'sender' | 'plan' | 'limit' | 'recipient' | 'rejected' } | null
 }
 export type Target = { kind: 'share' | 'account'; id: number[] }
 export interface Blocks { version: number; shares: number[][]; accounts: number[][] }
@@ -161,8 +170,6 @@ export interface Snapshot extends PolicySnapshot {
   node_page: NodePage
   directory: Publication
   blocks: Blocks
-  mail_capability: 'disabled' | 'profile_only' | 'public'
-  account_count: number
   reviews: MilestoneReview[]
 }
 export const GIB = 1024 ** 3

@@ -164,6 +164,10 @@ func (service *Service) Register(ctx context.Context) (err error) {
 				service.mu.Unlock()
 				return
 			}
+			if issue := DescribeFailure(err); issue.Code == FailureRegistrationUnavailable {
+				service.transition(ctx, record, Unavailable, issue, time.Time{})
+				return
+			}
 			service.transition(ctx, record, RegistrationRequired, Failure{}, time.Time{})
 		}
 	}()
@@ -339,6 +343,16 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 	err := service.call(ctx, "/v1/accounts", "", request, &result)
 	err = service.finishIssuance(ctx, record, result, err)
 	failure, ok := errors.AsType[*fault](err)
+	// The authority checks a submitted code before reporting that no new
+	// delivery is possible. Retire only that rejected step, never a concurrent resend.
+	if ok && failure.code() == FailureRegistrationUnavailable && record.Proof != nil {
+		retired := retireVerification(record)
+		writeErr := service.saveVerification(ctx, record, retired)
+		if writeErr == nil || writeApplied(writeErr) {
+			service.transition(ctx, retired.apply(record), Unavailable, DescribeFailure(err), time.Time{})
+		}
+		return nil, errors.Join(err, writeErr)
+	}
 	if !ok || failure.Kind != "verification" {
 		return nil, err
 	}

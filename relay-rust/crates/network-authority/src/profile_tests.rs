@@ -173,6 +173,32 @@ fn only_the_current_code_for_the_target_account_and_new_mailbox_can_replace_emai
 }
 
 #[test]
+fn sender_rotation_preserves_count_based_registration_and_recovery() {
+    let mut authority = fixture();
+    save(&mut authority.store, "account-count", &4_000u64).unwrap();
+    let address = Mailbox::parse("returning@qq.com").unwrap();
+    let mut owner = None;
+    for (id, sender) in [(1, Some("new@windshare.test")), (2, None)] {
+        authority.environment.mail_sender = Some(TEST_SENDER);
+        let mut request = registration(id);
+        let (challenge, code) = authority
+            .deliver_email("source", registration_email(&request), &address)
+            .unwrap();
+        authority.environment.mail_sender = sender;
+        request.challenge = Some(challenge.id.clone());
+        request.solution = Some("typo".into());
+        let error = authority.register("source", request.clone()).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Fault>(),
+            Some(Fault::Verification { challenge: retry }) if retry.id == challenge.id));
+        request.solution = Some(code);
+        let session = authority.register("source", request).unwrap();
+        assert_eq!(session.profile.email.as_deref(), Some(address.as_str()));
+        assert_eq!(session.account, *owner.get_or_insert(session.account));
+        assert_eq!(authority.account_count().unwrap(), 4_001);
+    }
+}
+
+#[test]
 fn unavailable_delivery_preserves_the_last_code_and_spends_no_email_credit() {
     let mut authority = fixture();
     let settings = Settings {

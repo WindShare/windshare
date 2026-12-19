@@ -59,6 +59,7 @@ var authorityFaults = map[string]struct {
 	"verification":               {http.StatusPreconditionRequired, FailureServiceResponse},
 	"rate_limited":               {http.StatusTooManyRequests, FailureRateLimited},
 	"nickname_cooldown":          {http.StatusTooManyRequests, FailureNicknameCooldown},
+	"registration_unavailable":   {http.StatusServiceUnavailable, FailureRegistrationUnavailable},
 	"email_delivery_unavailable": {http.StatusServiceUnavailable, FailureEmailDeliveryUnavailable},
 	"email_delivery_timeout":     {http.StatusGatewayTimeout, FailureEmailDeliveryTimeout},
 }

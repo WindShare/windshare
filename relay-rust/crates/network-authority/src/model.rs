@@ -8,7 +8,7 @@ use windshare_relay_access::{
 // Approximately 16 seconds at the native client's measured 16M attempts/s.
 const DEFAULT_POW_BITS: u8 = 28;
 const AUTOMATIC_ACCOUNT_LIMIT: u64 = 1_000;
-const WORK_ACCOUNT_LIMIT: u64 = 4_000;
+pub const EMAIL_REGISTRATION_THRESHOLD: u64 = 4_000;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -16,14 +16,6 @@ pub enum RegistrationMode {
     Automatic,
     ProofOfWork,
     Email,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MailCapability {
-    Disabled,
-    ProfileOnly,
-    Public,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,25 +29,24 @@ pub enum RegistrationPolicy {
 
 impl RegistrationPolicy {
     pub(crate) const fn is_milestone(count: u64) -> bool {
-        matches!(count, AUTOMATIC_ACCOUNT_LIMIT | WORK_ACCOUNT_LIMIT)
+        matches!(
+            count,
+            AUTOMATIC_ACCOUNT_LIMIT | EMAIL_REGISTRATION_THRESHOLD
+        )
     }
 
-    pub(crate) const fn mode(self, account_count: u64, mail: MailCapability) -> RegistrationMode {
+    pub(crate) const fn mode(self, account_count: u64) -> RegistrationMode {
         match self {
             Self::ByAccountCount if account_count < AUTOMATIC_ACCOUNT_LIMIT => {
                 RegistrationMode::Automatic
             }
-            Self::ByAccountCount
-                if account_count >= WORK_ACCOUNT_LIMIT
-                    && matches!(mail, MailCapability::Public) =>
-            {
-                RegistrationMode::Email
+            Self::ByAccountCount if account_count < EMAIL_REGISTRATION_THRESHOLD => {
+                RegistrationMode::ProofOfWork
             }
-            // Only a verified public sender can replace work at the final milestone.
-            Self::ByAccountCount | Self::ProofOfWork => RegistrationMode::ProofOfWork,
+            // Changing senders must never change which proof a registration requires.
+            Self::ByAccountCount | Self::Email => RegistrationMode::Email,
             Self::Automatic => RegistrationMode::Automatic,
-            // A missing sender must never relax an explicit admission policy.
-            Self::Email => RegistrationMode::Email,
+            Self::ProofOfWork => RegistrationMode::ProofOfWork,
         }
     }
 }
@@ -282,6 +273,7 @@ pub enum Fault {
     EmailCodeRejected,
     EmailDeliveryUnavailable,
     EmailDeliveryTimeout,
+    RegistrationUnavailable,
     RegistrationIssued,
     NicknameCooldown {
         profile: Profile,

@@ -184,9 +184,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 &format!("review/{count}"),
                 &self.environment.now(),
             )?;
-            let mail = self.mail_capability()?;
             tracing::info!(event = "account_registration_milestone", count, policy = ?settings.registration,
-                next_mode = ?settings.registration.mode(count, mail), ?mail);
+                next_mode = ?settings.registration.mode(count));
         }
         tracing::info!(
             event = "account_created",
