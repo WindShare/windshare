@@ -107,7 +107,7 @@ impl Desktop {
             .map(|notice| match notice {
                 RuntimeNotice::Closed(error) => theme.card().px(px(18.)).py(px(14.)).child(
                     theme
-                        .label(error.to_owned(), 15.)
+                        .label(error.to_string(), 15.)
                         .text_color(Tone::Rose.text(theme))
                         .min_w_0(),
                 ),

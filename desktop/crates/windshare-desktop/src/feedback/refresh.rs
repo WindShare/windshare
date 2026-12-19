@@ -1,7 +1,8 @@
 use crate::model::{Page, SettingsSection};
 use std::collections::BTreeMap;
 use windshare_host::{
-    ConfigFailure, Connection, Failure, Model, RefreshFailure, RefreshFailureId, RefreshSource,
+    ConfigFailure, Connection, Failure, HostFailure, Model, RefreshFailure, RefreshFailureId,
+    RefreshSource,
 };
 
 #[cfg(test)]
@@ -10,7 +11,7 @@ mod tests;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RuntimeNotice<'a> {
-    Closed(&'a str),
+    Closed(&'a HostFailure),
     Refresh(RefreshSource, &'a RefreshFailure),
     RecheckDownloads,
 }

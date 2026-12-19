@@ -3,6 +3,7 @@ use super::{
 };
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigPathOrigin, Connection, Failure,
+    HostFailure,
 };
 
 fn active(model: &Model, source: RefreshSource) -> &RefreshFailure {
@@ -45,8 +46,9 @@ fn failure_with(config: ConfigFailure) -> Failure {
 fn notices_keep_closed_host_and_suppress_only_the_visible_config() {
     let config = empty_env_config();
     let failure = failure_with(config.clone());
+    let host_failure = HostFailure::ReleaseUnconfirmed("host closed".into());
     let mut model = Model {
-        connection: Connection::Closed(Err("host closed".into())),
+        connection: Connection::Closed(Err(host_failure.clone())),
         ..Model::default()
     };
     model
@@ -66,7 +68,7 @@ fn notices_keep_closed_host_and_suppress_only_the_visible_config() {
     };
     assert_eq!(
         notices(Some(&config)),
-        vec![RuntimeNotice::Closed("host closed")]
+        vec![RuntimeNotice::Closed(&host_failure)]
     );
     let other = ConfigFailure {
         kind: ConfigFailureKind::NotFound,
@@ -74,7 +76,7 @@ fn notices_keep_closed_host_and_suppress_only_the_visible_config() {
         ..config
     };
     let expected = vec![
-        RuntimeNotice::Closed("host closed"),
+        RuntimeNotice::Closed(&host_failure),
         RuntimeNotice::Refresh(
             RefreshSource::Preferences,
             active(&model, RefreshSource::Preferences),
@@ -156,8 +158,9 @@ fn dismissal_lasts_only_for_the_uninterrupted_failure() {
         RefreshSource::AccountView,
     ] {
         let mut notices = RefreshNotices::default();
+        let host_failure = HostFailure::AfterRelease("closed".into());
         let mut model = Model {
-            connection: Connection::Closed(Err("closed".into())),
+            connection: Connection::Closed(Err(host_failure.clone())),
             ..Model::default()
         };
         let failure = || Some(Failure::new("unavailable", "settings"));
@@ -172,7 +175,7 @@ fn dismissal_lasts_only_for_the_uninterrupted_failure() {
         assert_eq!(next.refresh_failures, model.refresh_failures);
         assert_eq!(
             notices.select(&next, Page::Settings, SettingsSection::Account, None, &[]),
-            vec![RuntimeNotice::Closed("closed")]
+            vec![RuntimeNotice::Closed(&host_failure)]
         );
 
         // The observer skipped the recovery in between two identical failures.
@@ -184,7 +187,7 @@ fn dismissal_lasts_only_for_the_uninterrupted_failure() {
         assert_eq!(
             notices.select(&next, Page::Share, SettingsSection::Account, None, &[]),
             vec![
-                RuntimeNotice::Closed("closed"),
+                RuntimeNotice::Closed(&host_failure),
                 RuntimeNotice::Refresh(source, current)
             ]
         );
