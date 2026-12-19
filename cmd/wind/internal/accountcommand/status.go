@@ -36,7 +36,12 @@ func Describe(value account.Snapshot) string {
 	case account.Refreshing:
 		return "Refreshing account access…"
 	case account.Unavailable, account.StorageError, account.Denied:
-		return withRecovery(describeFailure(value.Failure), value.Recovery, value.RetryAt)
+		// Without a credential, background refresh is setting up the account.
+		operation := account.CommandRefresh
+		if value.Selection == account.SignedOut {
+			operation = account.CommandRegister
+		}
+		return withRecovery(describeFailure(value.Failure, operation), value.Recovery, value.RetryAt)
 	case account.Ready:
 		return describeAllowance(value)
 	default:
