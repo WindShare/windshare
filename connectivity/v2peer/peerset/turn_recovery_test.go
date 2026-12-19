@@ -30,6 +30,103 @@ func (f *turnFixture) deferFallback(at time.Duration) {
 	})
 }
 
+func (f *turnFixture) deferInitialFallback() {
+	f.step(0, turnPressure(0))
+	f.reply(f.request(p.TURNParallel, ""), p.TURNOK)
+	f.step(3*time.Second, turnPressure(0))
+	f.manager.accept(f.origin.Add(3*time.Second), p.TURNGrants{
+		RequestID: f.request(p.TURNAll, "").RequestID,
+		Status:    p.TURNOK, Recheck: p.TURNRecheck{FallbackMS: 6000},
+	})
+}
+
+func TestTURNInitialQuotaWaitsForTailStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		f.deferInitialFallback()
+		tail := lanes.SchedulingDemand{UnfinishedBytes: 4096, InFlightBytes: 4096, RemainingBytes: 4096}
+		for second := 4; second <= 10; second++ {
+			tail.UnfinishedBytes -= 128
+			f.step(time.Duration(second)*time.Second, tail)
+		}
+		f.step(13*time.Second-time.Millisecond, tail)
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("progressing tail spent a deferred grant")
+		}
+		f.step(13*time.Second, tail)
+		grant := turnGrant("backup")
+		grant.Role = p.TURNRoleFallback
+		f.manager.accept(f.origin.Add(13*time.Second), p.TURNGrants{
+			RequestID: f.request(p.TURNAll, "").RequestID,
+			Status:    p.TURNOK, Grants: []p.TURNGrant{grant},
+		})
+		f.step(14*time.Second, tail)
+		if got := receive(t, f.attempts); got.grant.ServiceID != "backup" || len(f.runtime.requests) != 0 {
+			t.Fatal("expected one fallback attempt for the stalled tail")
+		}
+	})
+}
+
+func TestTURNInitialQuotaRequiresEligibleRouteDemand(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		f.deferInitialFallback()
+		blocked := lanes.SchedulingDemand{QueuedBytes: 1, RemainingBytes: 1}
+		f.step(9*time.Second-time.Millisecond, blocked)
+		f.step(9*time.Second, lanes.SchedulingDemand{QueuedBytes: 1, CapacityWaitingBytes: 1})
+		f.step(10*time.Second, lanes.SchedulingDemand{QueuedBytes: 1, NetworkWaitingBytes: 1, RemainingBytes: 1})
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("early, sink-bound or parallel-only demand spent the fallback recheck")
+		}
+		f.step(11*time.Second, blocked)
+		f.manager.accept(f.origin.Add(11*time.Second), p.TURNGrants{
+			RequestID: f.request(p.TURNAll, "").RequestID,
+			Status:    p.TURNOK, Recheck: p.TURNRecheck{FallbackMS: 6000},
+		})
+		f.manager.step(f.origin.Add(12*time.Second), false, blocked, nil)
+		f.step(17*time.Second, blocked)
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("quota recheck leaked into a new activation")
+		}
+	})
+}
+
+func TestTURNInitialQuotaRechecksOnlyScheduledParallelCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		f.step(0, turnPressure(0))
+		f.manager.accept(f.origin, p.TURNGrants{
+			RequestID: f.request(p.TURNParallel, "").RequestID,
+			Status:    p.TURNOK, Recheck: p.TURNRecheck{ParallelMS: 6000},
+		})
+		blocked := lanes.SchedulingDemand{QueuedBytes: 1, RemainingBytes: 1}
+		f.step(6*time.Second-time.Millisecond, blocked)
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("route loss forced early discovery")
+		}
+		f.step(6*time.Second, blocked)
+		f.reply(f.request(p.TURNParallel, ""), p.TURNOK)
+		f.step(7*time.Second, blocked)
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("parallel recheck triggered unsolicited fallback discovery")
+		}
+	})
+}
+
+func TestTURNRecoveryAloneNeverStartsDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		f.step(0, lanes.SchedulingDemand{QueuedBytes: 1, NetworkWaitingBytes: 1, RemainingBytes: 1 << 20})
+		f.step(time.Second, lanes.SchedulingDemand{QueuedBytes: 1, RemainingBytes: 1})
+		tail := lanes.SchedulingDemand{InFlightBytes: 1, UnfinishedBytes: 1, RemainingBytes: 1}
+		f.step(2*time.Second, tail)
+		f.step(5*time.Second, tail)
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("short transfer initiated discovery without a prior recheck")
+		}
+	})
+}
+
 func TestTURNDetachedQuotaRecoveryTracksTailProgress(t *testing.T) {
 	for _, order := range []string{"quota-first", "loss-first"} {
 		t.Run(order, func(t *testing.T) {

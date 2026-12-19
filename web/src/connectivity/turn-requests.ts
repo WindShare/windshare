@@ -1,4 +1,5 @@
 import type { TURNMode, TURNRecheck } from '../protocol/turn-control'
+import type { TURNNeed } from './turn-demand'
 
 export interface Retry { failures: number; due: number }
 export interface FullRequest extends Retry { mode: TURNMode; complete: boolean; recheck: number }
@@ -15,11 +16,18 @@ export class TURNRequestPlan {
   readonly parallel = batch('parallel')
   readonly all = batch('all')
 
-  begin(mode: TURNMode, now: number): FullRequest | undefined {
+  // A sender deadline authorizes recovery even without a first grant. A
+  // parallel deadline alone must never widen discovery to fallback services.
+  next(need: TURNNeed, now: number): TURNMode | undefined {
+    if (need.recovery === 'all' && now >= this.all.recheck) return 'all'
+    if (need.recovery && now >= this.parallel.recheck) return need.discovery ?? 'parallel'
+    if (!need.discovery) return
+    const owner = this[need.discovery]
+    if (!owner.complete && now >= owner.due) return need.discovery
+  }
+
+  begin(mode: TURNMode, now: number): FullRequest {
     const owner = this[mode]
-    // Sender deadlines survive exhaustion of the control exchange retries.
-    const recheckDue = now >= owner.recheck || now >= this.parallel.recheck
-    if (!recheckDue && (owner.complete || now < owner.due)) return
     if (owner.complete) {
       owner.complete = false
       owner.failures = owner.due = 0

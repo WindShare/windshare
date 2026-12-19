@@ -170,8 +170,8 @@ drained:
 			m.maintainService(now, id, service, need, failedLanes)
 		}
 	}
-	if m.full.needed(now, need.Discovery) && !m.pending("") && m.hasRoom() && m.claimingSlots() == 0 {
-		m.request(now, need.Discovery, "", "")
+	if mode := m.full.next(now, need); mode != 0 && !m.pending("") && m.hasRoom() && m.claimingSlots() == 0 {
+		m.request(now, mode, "", "")
 	}
 	for id, service := range m.services {
 		if service.current.slot != nil {

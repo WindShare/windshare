@@ -3,6 +3,7 @@ package peerset
 import (
 	"time"
 
+	"github.com/windshare/windshare/connectivity/turnsession"
 	p "github.com/windshare/windshare/core/session/protocolsession"
 )
 
@@ -27,12 +28,22 @@ func (b *turnBatch) due(now time.Time) bool {
 	return !b.recheck.IsZero() && !now.Before(b.recheck)
 }
 
-func (f *turnRequestPlan) needed(now time.Time, mode p.TURNMode) bool {
-	if mode == 0 {
-		return false
+// A sender deadline authorizes recovery before the first grant exists. A
+// parallel deadline alone must never widen discovery to fallback services.
+func (f *turnRequestPlan) next(now time.Time, need turnsession.Need) p.TURNMode {
+	if need.Recover(p.TURNRoleFallback) && f.all.due(now) {
+		return p.TURNAll
 	}
-	b := f.batch(mode)
-	return f.parallel.due(now) || b.due(now) || (!b.complete && b.retry.ready(now))
+	if need.Recover(p.TURNRoleParallel) && f.parallel.due(now) {
+		return max(p.TURNParallel, need.Discovery)
+	}
+	if need.Discovery != 0 {
+		b := f.batch(need.Discovery)
+		if !b.complete && b.retry.ready(now) {
+			return need.Discovery
+		}
+	}
+	return 0
 }
 
 func (f *turnRequestPlan) begin(now time.Time, mode p.TURNMode) {

@@ -91,13 +91,14 @@ export class TURNPaths {
     }
     this.#observeDeliveries()
     const need = this.#pressure.evaluate(now, demand)
-    if ((!need.discovery && !this.#services.size) || !this.#options.session.availableLaneIds().length) return
+    const mode = this.#plan.next(need, now)
+    if ((!mode && !this.#services.size) || !this.#options.session.availableLaneIds().length) return
     // Detached services claim open places first. Discovery can still run
     // alongside live renewals, which have a predecessor to protect.
     for (const service of this.#services.values()) {
       if (!service.current.slot) this.#maintain(service, now, need)
     }
-    if (need.discovery && this.#hasRoom()) this.#considerFull(need.discovery, now)
+    if (mode && this.#hasRoom()) this.#considerFull(mode, now)
     for (const service of this.#services.values()) {
       if (service.current.slot) this.#maintain(service, now, need)
     }
@@ -136,8 +137,7 @@ export class TURNPaths {
 
   #considerFull(mode: TURNMode, now: number): void {
     if ([...this.#requests.values()].some(({ owner }) => !('id' in owner) || !owner.current.slot)) return
-    const owner = this.#plan.begin(mode, now)
-    if (owner) this.#request(owner)
+    this.#request(this.#plan.begin(mode, now))
   }
 
   #request(owner: Service | FullRequest): void {
