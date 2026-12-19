@@ -52,7 +52,7 @@ response confirms acceptance. Its timeout is 15 seconds.
 2. Inspect the signed descriptor, confirm the alias, location, roles and capacity, and enroll. The authority verifies the issuer and authority origin, binds the alias permanently and signs the directory with the new node listed as **Canary**. Submitting the same settings again preserves its state and directory revision.
 3. Wait for a heartbeat confirming the policy, [test the advertised services](../../../deploy/network/operations.md#test-a-new-node), then choose **Activate**. A Canary can fill a vacant registration slot or take over when all initial Active candidates fail before link publication.
 
-The authority serves the signed head at `/.well-known/windshare-network`. A transaction records directory changes before delivery to KV. The console shows directory and certificate expiry, the current revision’s KV write time or pending delivery, and consecutive write failures. Once fast retries run out, the hourly reconciliation still repairs KV and renews the 90-day directory near expiry. See the [directory export guide](../../../deploy/network/README.md) for Git history and embedded releases.
+The authority serves the signed head at `/.well-known/windshare-network`. A transaction records directory changes before delivery to KV. The console shows directory and certificate expiry, the current revision’s KV write time or pending delivery, and consecutive write failures. **KV sync status unavailable** means the console could not read the delivery record. Once fast retries run out, the hourly reconciliation still repairs KV and renews the 90-day directory near expiry. See the [directory export guide](../../../deploy/network/README.md) for Git history and embedded releases.
 
 ## Fleet operations
 

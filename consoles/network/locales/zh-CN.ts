@@ -112,6 +112,7 @@ export const zhCN = {
   directoryExpires: '目录有效期至',
   directoryExpired: '目录已过期',
   kvDelivered: '写入 KV',
+  kvSyncUnavailable: '无法读取 KV 同步状态',
   kvFailures: (count: number) => `KV 连续写入失败 ${number.format(count)} 次`,
   kvRetryAvailable: '仍可快速重试',
   kvRetriesExhausted: '快速重试已用尽',

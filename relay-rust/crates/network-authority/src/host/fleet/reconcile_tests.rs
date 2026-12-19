@@ -5,7 +5,7 @@
 use super::*;
 use crate::directory_reconcile::{
     AUDIT_SETTLE_MS, Delivery, DirectoryMirror, RETRY_BACKOFF_MS, ReconcileMode, ReconcileOutcome,
-    WRITE_COOLDOWN_MS, delivery, reconcile,
+    WRITE_COOLDOWN_MS, console_delivery, reconcile,
 };
 use anyhow::anyhow;
 use std::{
@@ -181,6 +181,23 @@ fn advance_head(store: &mut SharedStore, signer: &Publisher, now: u64) -> String
 }
 
 #[test]
+fn malformed_delivery_record_is_unavailable_to_the_console_and_blocks_publication() {
+    let (mut store, _, _) = bootstrap_store();
+    store.put("directory/kv-delivery", "{").unwrap();
+    assert_eq!(console_delivery(&store, "revision"), Delivery::Unavailable);
+
+    let mirror = FakeMirror::default();
+    let result = block_on(reconcile(
+        &mut store,
+        &mirror,
+        ReconcileMode::PendingOnly,
+        || 0,
+    ));
+    assert!(result.is_err());
+    assert_eq!(mirror.0.borrow().writes, Vec::<String>::new());
+}
+
+#[test]
 fn pending_only_publishes_new_head_and_skips_kv_audit_on_unchanged_head() {
     let (mut store, _signer, h1) = bootstrap_store();
     let digest = crate::fleet::publication::current(&store)
@@ -188,7 +205,7 @@ fn pending_only_publishes_new_head_and_skips_kv_audit_on_unchanged_head() {
         .revision()
         .unwrap()
         .digest;
-    assert_eq!(delivery(&store, &digest).unwrap(), Delivery::Pending);
+    assert_eq!(console_delivery(&store, &digest), Delivery::Pending);
     let mirror = FakeMirror::default();
     let clock = TestClock::new(10_000);
 
@@ -203,15 +220,12 @@ fn pending_only_publishes_new_head_and_skips_kv_audit_on_unchanged_head() {
         ReconcileOutcome::Published
     );
     assert_eq!(
-        delivery(&store, &digest).unwrap(),
+        console_delivery(&store, &digest),
         Delivery::Delivered {
             delivered_at_ms: clock.now()
         }
     );
-    assert_eq!(
-        delivery(&store, "next revision").unwrap(),
-        Delivery::Pending
-    );
+    assert_eq!(console_delivery(&store, "next revision"), Delivery::Pending);
     assert_eq!(ReconcileOutcome::Published.retry_after_ms(), None);
     assert_eq!(mirror.0.borrow().reads, 0);
     assert_eq!(mirror.0.borrow().writes, vec![h1.clone()]);
@@ -531,7 +545,7 @@ fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
             }
         );
         assert_eq!(
-            delivery(&store, &digest).unwrap(),
+            console_delivery(&store, &digest),
             Delivery::RetryAvailable {
                 failed_attempts: u8::try_from(index + 1).unwrap(),
             }
@@ -556,7 +570,7 @@ fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
     assert_eq!(mirror.0.borrow().writes, Vec::<String>::new());
 
     assert_eq!(
-        delivery(&store, &digest).unwrap(),
+        console_delivery(&store, &digest),
         Delivery::RetriesExhausted {
             failed_attempts: u8::try_from(RETRY_BACKOFF_MS.len() + 1).unwrap(),
         }
@@ -575,7 +589,7 @@ fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
     );
     assert_eq!(mirror.0.borrow().writes, vec![h1]);
     assert_eq!(
-        delivery(&store, &digest).unwrap(),
+        console_delivery(&store, &digest),
         Delivery::Delivered {
             delivered_at_ms: clock.now()
         }

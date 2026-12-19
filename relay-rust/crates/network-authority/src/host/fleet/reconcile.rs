@@ -121,6 +121,7 @@ impl DeliveryState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Delivery {
+    Unavailable,
     Delivered { delivered_at_ms: u64 },
     Pending,
     RetryAvailable { failed_attempts: u8 },
@@ -135,24 +136,34 @@ fn retry_delay(failed_attempts: u8) -> Option<u64> {
 
 // The ledger tracks consecutive write failures across revisions. It cannot
 // attest that an alarm was armed or that every edge cache has propagated.
-pub fn delivery(store: &impl Store, digest: &str) -> Result<Delivery> {
-    let DeliveryState {
-        delivered,
-        failed_attempts,
-    } = DeliveryState::load(store)?;
+pub fn console_delivery(store: &impl Store, digest: &str) -> Delivery {
+    // The console can report uncertainty. Reconciliation needs the actual ledger
+    // to respect the write cooldown and retry budget.
+    let state = match DeliveryState::load(store) {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::warn!(
+                event = "directory_kv_delivery_unavailable",
+                operation_id = %digest,
+                %error
+            );
+            return Delivery::Unavailable;
+        }
+    };
+    let failed_attempts = state.failed_attempts;
     if failed_attempts > 0 {
-        return Ok(if retry_delay(failed_attempts).is_some() {
+        return if retry_delay(failed_attempts).is_some() {
             Delivery::RetryAvailable { failed_attempts }
         } else {
             Delivery::RetriesExhausted { failed_attempts }
-        });
+        };
     }
-    Ok(match delivered {
+    match state.delivered {
         Some(record) if record.digest == digest => Delivery::Delivered {
             delivered_at_ms: record.delivered_at_ms,
         },
         _ => Delivery::Pending,
-    })
+    }
 }
 
 struct Snapshot {

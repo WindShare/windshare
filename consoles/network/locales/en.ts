@@ -111,6 +111,7 @@ export const en = {
   directoryExpires: 'Directory expires',
   directoryExpired: 'Directory expired',
   kvDelivered: 'Written to KV',
+  kvSyncUnavailable: 'KV sync status unavailable',
   kvFailures: (count: number) => `${number.format(count)} consecutive KV write ${count === 1 ? 'failure' : 'failures'}`,
   kvRetryAvailable: 'Fast retries available',
   kvRetriesExhausted: 'Fast retries exhausted',

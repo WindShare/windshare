@@ -20,6 +20,7 @@ function DeliveryStatus({ delivery }: { delivery: Delivery }) {
   const t = useCopy(networkCopy)
   if (delivery.state === 'delivered') return null
   if (delivery.state === 'pending') return <Badge>{t.kvSyncPending}</Badge>
+  if (delivery.state === 'unavailable') return <Badge tone="warning">{t.kvSyncUnavailable}</Badge>
   const exhausted = delivery.state === 'retries_exhausted'
   return <Badge tone={exhausted ? 'danger' : 'warning'}>
     {t.kvFailures(delivery.failed_attempts)} · {exhausted ? t.kvRetriesExhausted : t.kvRetryAvailable}

@@ -509,10 +509,10 @@ test('directory KV publish failures retry via bounded Durable Object alarms and 
   };
 
   const admin = await initAdmin(worker);
-  const delivery = async () => {
-    const response = await worker.fetch('https://localhost/v1/admin/console', { headers: { Cookie: admin.cookie } });
+  const overview = async route => {
+    const response = await worker.fetch('https://localhost/v1/admin/' + route, { headers: { Cookie: admin.cookie } });
     assert.equal(response.status, 200);
-    return (await response.json()).directory.kv_delivery;
+    return response.json();
   };
   // A transient KV 429 during publish arms a ~2 s DO alarm and recovers on alarm execution.
   await failKvPuts(1);
@@ -551,13 +551,16 @@ test('directory KV publish failures retry via bounded Durable Object alarms and 
   }
   await runAlarm();
   assert.equal(await getAlarm(), null, 'exhausted retries must stop arming DO alarms');
-  assert.deepEqual(await delivery(), { state: 'retries_exhausted', failed_attempts: delays.length + 1 });
+  assert.deepEqual((await overview('console')).directory.kv_delivery, {
+    state: 'retries_exhausted', failed_attempts: delays.length + 1,
+  });
   assert.equal(await kv.get(KV_DIRECTORY_KEY), null);
 
   // Once KV recovers, the next scheduled tick repairs KV and leaves no alarm armed.
   const recovered = await worker.scheduled({ cron: '0 * * * *' });
   assert.equal(recovered.outcome, 'ok');
-  assert.equal((await delivery()).state, 'delivered');
+  const delivered = (await overview('console')).directory;
+  assert.equal(delivered.kv_delivery.state, 'delivered');
   assert.equal(await kv.get(KV_DIRECTORY_KEY), published);
   assert.equal(await getAlarm(), null);
 
@@ -573,6 +576,16 @@ test('directory KV publish failures retry via bounded Durable Object alarms and 
     assert.equal(response.status, 500);
     return response.json();
   };
+
+  // A ledger outage must leave both the initial snapshot and the refresh usable.
+  await setAlarmFaults({ deliverySql: 2 });
+  const initialSnapshot = await overview('console');
+  const refresh = await overview('nodes');
+  const unavailable = { ...delivered, kv_delivery: { state: 'unavailable' } };
+  assert.deepEqual(initialSnapshot.directory, unavailable);
+  assert.deepEqual(refresh.directory, unavailable);
+  assert.deepEqual(refresh.entries, initialSnapshot.node_page.entries);
+  assert.deepEqual((await overview('nodes')).directory, delivered);
 
   // Unexpected SQLite reconciliation errors inside alarm() must propagate Err so Cloudflare retries.
   await authority.fetch('https://authority/__test/age-delivery', { method: 'POST', body: JSON.stringify({ ms: 120_000 }) });

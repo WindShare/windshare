@@ -136,6 +136,7 @@ export interface NodeSetup { url: string; issuer: string; certificate: string }
 export type Delivery =
   | { state: 'delivered'; delivered_at_ms: number }
   | { state: 'pending' }
+  | { state: 'unavailable' }
   | { state: 'retry_available' | 'retries_exhausted'; failed_attempts: number }
 export interface Publication {
   generation: number
