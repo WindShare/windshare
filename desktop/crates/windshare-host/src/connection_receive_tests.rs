@@ -262,6 +262,7 @@ fn concurrent_receive_fences_survive_unrelated_snapshots_and_release_per_reply()
 
     // Reply for a.bin hands off atomically to the host transfer while keeping b.bin fenced.
     let ack_a = serde_json::json!({
+        "download_transfer_id": op_a,
         "version": 1,
         "id": "1",
         "snapshot": {
@@ -292,6 +293,10 @@ fn concurrent_receive_fences_survive_unrelated_snapshots_and_release_per_reply()
     });
     receive(&controller.shared, &mut pending, &ack_a.to_string()).unwrap();
     let after_a = controller.model();
+    assert_eq!(
+        after_a.action_events.latest().unwrap().result,
+        Ok(crate::ActionAck::Download { transfer_id: op_a })
+    );
     assert!(!after_a.has_pending_receive_start("inst-a", "a.bin"));
     assert!(after_a.has_pending_receive_start("inst-a", "b.bin"));
     assert_eq!(after_a.receives.len(), 1);
@@ -299,6 +304,7 @@ fn concurrent_receive_fences_survive_unrelated_snapshots_and_release_per_reply()
 
     // An unchanged-revision reply (e.g. idempotent dedup) still clears b.bin's fence.
     let ack_b_same_rev = serde_json::json!({
+        "download_transfer_id": "existing-transfer",
         "version": 1,
         "id": "2",
         "snapshot": {
@@ -319,7 +325,22 @@ fn concurrent_receive_fences_survive_unrelated_snapshots_and_release_per_reply()
             .model()
             .has_pending_receive_start("inst-a", "b.bin")
     );
-    assert!(controller.model().pending_receive_starts.is_empty());
+    let model = controller.model();
+    assert!(model.pending_receive_starts.is_empty());
+    assert_eq!(
+        model
+            .action_events
+            .accepted_downloads_since(&after_a.action_events)
+            .collect::<Vec<_>>(),
+        [("rs:1", "existing-transfer")]
+    );
+    assert_eq!(
+        model
+            .action_events
+            .accepted_downloads_since(&model.action_events)
+            .count(),
+        0
+    );
 }
 
 #[test]

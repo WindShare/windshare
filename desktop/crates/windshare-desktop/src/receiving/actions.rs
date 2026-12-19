@@ -99,6 +99,7 @@ impl Desktop {
         }
         self.clear_receive_preview(window, cx);
         let _ = self.receive_ui.sync_session(None);
+        self.feedback.reset_receive_session();
         self.link_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.receive_ui
@@ -141,9 +142,8 @@ impl Desktop {
             );
         }
         self.sync_statusbar_receive_indicator(current, cx);
-        self.receive_ui.undismiss_active_dock_transfers(current);
         self.receive_ui
-            .reconcile_inline_transfer_op(previous, current);
+            .reconcile_transfer_bindings(previous, current);
         if let Some(session) = curr_session
             && session.single_file_source_changed
         {
@@ -162,6 +162,7 @@ impl Desktop {
         });
         if session_unavailable {
             self.receive_ui.clear_selection();
+            self.feedback.selection_edited();
         }
         if session_changed || location_changed || session_unavailable {
             self.clear_receive_preview(window, cx);
@@ -432,6 +433,7 @@ impl Desktop {
             if session.can_download() && !session.entries.is_empty() {
                 let ancestry = session.ancestry_ids();
                 self.receive_ui.select_page(&session.entries, &ancestry);
+                self.feedback.selection_edited();
                 cx.notify();
                 return true;
             }
@@ -439,6 +441,7 @@ impl Desktop {
         }
         if no_mods && key.key == "escape" && !self.receive_ui.selection_summary().is_empty() {
             self.receive_ui.clear_selection();
+            self.feedback.selection_edited();
             cx.notify();
             return true;
         }

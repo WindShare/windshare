@@ -200,8 +200,11 @@ func (a *Application) execute(request Request) Message {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	reply := Message{Version: ProtocolVersion, ID: request.ID}
 	var err error
 	switch request.Command {
+	case "receive_download":
+		reply.DownloadTransferID, err = a.receiveDownloadLocked(request)
 	case "set_sender_trace":
 		err = a.setSenderTrace(request)
 	case "reload_account_selection":
@@ -242,7 +245,6 @@ func (a *Application) execute(request Request) Message {
 			err = errors.New("unknown host command")
 		}
 	}
-	reply := Message{Version: ProtocolVersion, ID: request.ID}
 	if err != nil {
 		if reqErr, ok := errors.AsType[requestError](err); ok {
 			f := failure(reqErr.code, reqErr.err)

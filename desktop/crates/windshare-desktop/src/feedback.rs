@@ -9,8 +9,11 @@ use crate::{
 use gpui::{
     Animation, AnimationExt, Context, Div, MouseButton, Role, ease_out_quint, prelude::*, px,
 };
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
+use windshare_host::RefreshSource;
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
+
+mod host;
 
 #[cfg(test)]
 #[path = "feedback_tests.rs"]
@@ -163,6 +166,7 @@ pub struct ShellFeedback {
     next_sequence: usize,
     toast: Option<Toast>,
     error: Option<ErrorAlert>,
+    muted_refreshes: BTreeSet<RefreshSource>,
 }
 
 impl ShellFeedback {
@@ -177,13 +181,6 @@ impl ShellFeedback {
 
     pub const fn error(&self) -> Option<&ErrorAlert> {
         self.error.as_ref()
-    }
-
-    pub fn visible_host_failure(&self) -> Option<&windshare_host::Failure> {
-        let ErrorMessage::Host(failures) = &self.error()?.message else {
-            return None;
-        };
-        failures.last().map(|(_, failure)| failure.as_ref())
     }
 
     pub const fn show_toast(
@@ -240,41 +237,9 @@ impl ShellFeedback {
         Some(id)
     }
 
-    /// Multiple commands can settle during a single GUI wakeup. Keep one
-    /// dismissible alert, replacing repeated attempts at the same action.
-    pub fn apply_host_events<'a>(
-        &mut self,
-        events: impl Iterator<Item = &'a windshare_host::ActionEvent>,
-    ) {
-        let mut failures = Vec::new();
-        for event in events {
-            let action = &event.action;
-            failures.retain(|(previous, _)| !action.same_workflow(previous));
-            match &event.result {
-                Err(error) => failures.push((action.clone(), error.clone())),
-                Ok(()) => {
-                    if let Some(ErrorAlert {
-                        message: ErrorMessage::Host(active),
-                        ..
-                    }) = &mut self.error
-                    {
-                        active.retain(|(previous, _)| !action.same_workflow(previous));
-                        if active.is_empty() {
-                            self.error = None;
-                        }
-                    }
-                }
-            }
-        }
-        if !failures.is_empty() {
-            let id = self.show_error(ErrorScope::Host, ErrorMessage::Host(failures));
-            tracing::debug!(event = "desktop.host_alert_shown", alert_id = id);
-        }
-    }
-
     pub fn dismiss_error(&mut self, id: usize) -> bool {
         if self.error.as_ref().is_some_and(|current| current.id == id) {
-            self.error = None;
+            self.dismiss_active_error();
             true
         } else {
             false
@@ -282,7 +247,19 @@ impl ShellFeedback {
     }
 
     pub fn dismiss_active_error(&mut self) -> Option<usize> {
-        self.error.take().map(|alert| alert.id)
+        let id = self.error.as_ref()?.id;
+        if let Some(ErrorAlert {
+            message: ErrorMessage::Host(failures),
+            ..
+        }) = &mut self.error
+            && failures.len() > 1
+        {
+            failures.pop();
+            self.renew_alert_id();
+        } else {
+            self.error = None;
+        }
+        Some(id)
     }
 
     pub fn clear_error_for(&mut self, scope: ErrorScope) -> Option<usize> {
@@ -412,7 +389,18 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn clear_error_on_navigate(&mut self, from: Page, to: Page, cx: &mut Context<Self>) {
+    pub(crate) fn clear_feedback_on_navigate(
+        &mut self,
+        from: Page,
+        to: Page,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, _, Action::Navigate(target))) =
+            self.feedback.toast().and_then(|toast| toast.action)
+            && target == to
+        {
+            self.clear_toast();
+        }
         if let Some((id, scope)) = self.feedback.clear_error_on_navigate(from, to) {
             tracing::debug!(
                 event = "desktop.error_alert_cleared",
@@ -476,6 +464,10 @@ impl Desktop {
     pub(crate) fn toast_banner(theme: Theme, toast: Toast, cx: &Context<Self>) -> impl IntoElement {
         let locale = language(cx);
         let has_action = toast.action.is_some();
+        let symbol = match toast.message {
+            Text::DownloadFailedToast | Text::DownloadPartialToast => Icon::Alert,
+            _ => Icon::Check,
+        };
         let reduce_motion = cx.reduce_motion();
         let reveal_ms = if reduce_motion { 1 } else { FEEDBACK_REVEAL_MS };
         row()
@@ -497,7 +489,7 @@ impl Desktop {
             .child(
                 row()
                     .gap(px(10.))
-                    .child(icon(Icon::Check, 18.).text_color(theme.accent_text()))
+                    .child(icon(symbol, 18.).text_color(theme.accent_text()))
                     .child(
                         theme
                             .label(locale.text(toast.message), 15.)

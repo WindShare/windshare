@@ -9,7 +9,7 @@ pub use admission::{AdmissionError, RepeatError};
 mod config_failure;
 mod connection;
 mod feedback;
-pub use feedback::{ActionEvent, ActionEvents, HostAction, RefreshSource};
+pub use feedback::{ActionAck, ActionEvent, ActionEvents, HostAction, RefreshSource};
 mod model;
 mod preview;
 mod receive;

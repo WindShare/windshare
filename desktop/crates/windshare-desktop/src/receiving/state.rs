@@ -237,7 +237,28 @@ impl ReceiveUiState {
         });
     }
 
-    pub fn reconcile_inline_transfer_op(&mut self, previous: &Model, current: &Model) {
+    pub fn reconcile_transfer_bindings(&mut self, previous: &Model, current: &Model) {
+        self.undismiss_active_dock_transfers(current);
+        // A reused task may finish before we see even one active snapshot. Prefer the
+        // receipt over matching by share when several destinations have the same file.
+        for (session_id, transfer_id) in current
+            .action_events
+            .accepted_downloads_since(&previous.action_events)
+        {
+            if let Some(session) = &current.receive_session
+                && session.session_id == session_id
+            {
+                self.undismiss_dock_transfer(transfer_id);
+                if session.single_file.is_some()
+                    && current
+                        .receives
+                        .iter()
+                        .any(|task| task.operation_id == transfer_id)
+                {
+                    self.inline_transfer_op = Some(transfer_id.to_owned());
+                }
+            }
+        }
         self.inline_transfer_op =
             reconcile_inline_single_file_op(self.inline_transfer_op.as_deref(), previous, current);
     }
@@ -266,7 +287,7 @@ impl ReceiveUiState {
         self.dismissed_dock_ops.remove(operation_id);
     }
 
-    pub fn undismiss_active_dock_transfers(&mut self, model: &Model) {
+    fn undismiss_active_dock_transfers(&mut self, model: &Model) {
         if self.dismissed_dock_ops.is_empty() {
             return;
         }

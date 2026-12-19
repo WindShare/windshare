@@ -457,12 +457,12 @@ func TestHostProjectionStripsRedundantLinkErrorsOnAttentionAndGatesInspectionDed
 
 		app.mu.Lock()
 		rules, _ := transfer.NewSelectionRules(true, nil)
-		deduped, dedupErr := app.deduplicateReceiveDownloadLocked(
+		ownerID, dedupErr := app.deduplicateReceiveDownloadLocked(
 			"dl-dedup-inspect-2", "", nil, shareInstance, app.receives["dl-dedup-inspect"].capability,
 			engine.ConnectivityAuto, destRoot, rules,
 		)
 		app.mu.Unlock()
-		if !deduped {
+		if ownerID != "" || dedupErr == nil {
 			t.Fatalf("expected retained inspection record to deduplicate")
 		}
 		if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "receive_requires_attention" {
@@ -859,6 +859,9 @@ func TestSyncOwnedReceiveInspectionClearsOnlyWhenDiskHealthyAndIdle(t *testing.T
 			}); res.Error != nil {
 				t.Fatalf("refresh retained: %+v", res.Error)
 			}
+			// The initial scan must read the empty inventory before the fixture advances.
+			// Otherwise it can publish the sentinel while the download is still preparing.
+			app.work.Wait()
 			if res := app.execute(Request{
 				ID:          "1",
 				Command:     "receive_download",

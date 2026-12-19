@@ -634,6 +634,7 @@ impl Desktop {
                                 .compact()
                                 .on_press(cx.listener(|this, (), _, cx| {
                                     this.receive_ui.clear_selection();
+                                    this.feedback.selection_edited();
                                     cx.notify();
                                 })),
                         )

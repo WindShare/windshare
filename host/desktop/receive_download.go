@@ -21,54 +21,54 @@ const (
 	receiveSelectionNodes = "nodes"
 )
 
-func (a *Application) receiveDownloadLocked(request Request) error {
+func (a *Application) receiveDownloadLocked(request Request) (string, error) {
 	if a.closing {
-		return engine.ErrClosed
+		return "", engine.ErrClosed
 	}
 	if !validOperation(request.OperationID) {
-		return errors.New("operation_id must contain 1–128 bytes")
+		return "", errors.New("operation_id must contain 1–128 bytes")
 	}
 	if request.Receive == nil {
-		return errors.New("receive payload is required")
+		return "", errors.New("receive payload is required")
 	}
 	digest, err := receiveDownloadDigest(request.Receive)
 	if err != nil {
-		return errors.New("invalid receive payload")
+		return "", errors.New("invalid receive payload")
 	}
 	if existing, exists := a.receives[request.OperationID]; exists {
 		if existing.hasRequestDigest && existing.requestDigest == digest {
 			a.logReceiveCommandIdempotent("receive_download", request.OperationID, "already_registered", existing.state)
-			return nil
+			return existing.id, nil
 		}
-		return errors.New("receive operation_id already belongs to another download")
+		return "", errors.New("receive operation_id already belongs to another download")
 	}
 	if previous, seen := a.receiveDownloadReceipts.lookup(request.OperationID); seen {
-		if previous == digest {
+		if previous.digest == digest {
 			a.logReceiveCommandIdempotent("receive_download", request.OperationID, "already_accepted", "")
-			return nil
+			return previous.transferID, nil
 		}
-		return errors.New("receive operation_id already belongs to another download")
+		return "", errors.New("receive operation_id already belongs to another download")
 	}
 	if a.deps.startReceive == nil {
-		return errors.New("receive is unavailable in this host")
+		return "", errors.New("receive is unavailable in this host")
 	}
 	input := request.Receive
 	absDest, ok, err := resolveDestinationRoot(input.Destination)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !ok {
-		return requestError{code: "invalid_destination", err: errors.New("destination folder is required")}
+		return "", requestError{code: "invalid_destination", err: errors.New("destination folder is required")}
 	}
 
 	sessionRec, capability, connectivity, err := a.resolveDownloadSourceLocked(input)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	only, selection, err := buildReceiveSelection(input)
 	if err != nil {
-		return requestError{code: "invalid_selection", err: err}
+		return "", requestError{code: "invalid_selection", err: err}
 	}
 	rules := canonicalReceiveSelection(only, selection)
 
@@ -76,16 +76,18 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	if sessionRec != nil {
 		shareInstance = sessionRec.shareInstance
 	}
-	if handled, dedupErr := a.deduplicateReceiveDownloadLocked(
+	transferID, err := a.deduplicateReceiveDownloadLocked(
 		request.OperationID, input.SessionID, sessionRec, shareInstance, capability, connectivity, absDest, rules,
-	); handled {
-		if dedupErr == nil {
-			a.receiveDownloadReceipts.record(request.OperationID, digest)
-		}
-		return dedupErr
+	)
+	if err != nil {
+		return "", err
+	}
+	if transferID != "" {
+		a.receiveDownloadReceipts.record(request.OperationID, receiveDownloadReceipt{digest: digest, transferID: transferID})
+		return transferID, nil
 	}
 	if len(a.receives) >= maximumOperations {
-		return errors.New("application operation limit reached")
+		return "", errors.New("application operation limit reached")
 	}
 
 	name, kind := resolveReceiveDisplayMeta(input, sessionRec, only)
@@ -108,9 +110,9 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 		state:            ReceiveTransferPreparing,
 	}
 	a.receives[tr.id] = tr
-	a.receiveDownloadReceipts.record(tr.id, digest)
+	a.receiveDownloadReceipts.record(tr.id, receiveDownloadReceipt{digest: digest, transferID: tr.id})
 	a.launchReceiveTransferLocked(tr, engine.ReceiveCreateOrResume, sessionRec)
-	return nil
+	return tr.id, nil
 }
 
 func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receiveSessionRecord, link.Link, engine.ConnectivityPolicy, error) {
@@ -278,9 +280,9 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 	connectivity engine.ConnectivityPolicy,
 	absDest string,
 	rules transfer.SelectionRules,
-) (bool, error) {
+) (string, error) {
 	if shareInstance.IsZero() {
-		return false, nil
+		return "", nil
 	}
 	if existing := a.findMatchingReceiveLocked(shareInstance, absDest, rules); existing != nil {
 		switch {
@@ -288,17 +290,17 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "already_running", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
-			return true, nil
+			return existing.id, nil
 		case existing.running() && existing.pauseRequested:
 			existing.restartOnSettle = &receiveRestartRequest{sessionID: sessionID, capability: capability, connectivity: connectivity}
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "queued_after_pause", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
-			return true, nil
+			return existing.id, nil
 		case existing.discarding():
-			return true, errors.New("receive transfer is busy")
+			return "", errors.New("receive transfer is busy")
 		case existing.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(shareInstance):
-			return true, requestError{
+			return "", requestError{
 				code: "share_stopped",
 				err:  errors.New("share has ended"),
 			}
@@ -306,29 +308,29 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "single_file_source_changed", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
-			return true, receiveNeedsNewLinkError()
+			return "", receiveNeedsNewLinkError()
 		case existing.attention != "":
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "needs_attention", "existing_operation_id": existing.id,
 				"requested_operation_id": requestOpID, "attention": existing.attention,
 			})
-			return true, receiveNeedsAttentionError()
+			return "", receiveNeedsAttentionError()
 		case existing.canRetry && !existing.continuation.cannotContinueOnLink() && existing.hasRetainedCheckpoint:
 			a.restartReceiveTransferLocked(existing, sessionID, capability, connectivity)
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "resumed_existing", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
-			return true, nil
+			return existing.id, nil
 		case !existing.hasRetainedCheckpoint:
 			// An idle attempt without an owned on-disk operation must defer to
 			// any authoritative retained operation discovered in the same root
 			// (blocking cleanup/running records reject synchronously; resumable
 			// records promote and replace the obsolete attempt shell).
-			if handled, err := a.deduplicateRetainedDownloadLocked(requestOpID, sessionRec, shareInstance, connectivity, absDest, rules); handled {
+			if id, err := a.deduplicateRetainedDownloadLocked(requestOpID, sessionRec, shareInstance, connectivity, absDest, rules); id != "" || err != nil {
 				if err == nil {
 					delete(a.receives, existing.id)
 				}
-				return true, err
+				return id, err
 			}
 			reason := "restarted_failed"
 			if existing.canRetry {
@@ -338,9 +340,9 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": reason, "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
-			return true, nil
+			return existing.id, nil
 		default:
-			return true, requestError{
+			return "", requestError{
 				code: "receive_requires_attention",
 				err:  errors.New("unfinished download requires redownload or discard before starting again"),
 			}
@@ -350,7 +352,7 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 		a.deps.log("host.receive_download_deduplicated", map[string]any{
 			"reason": "share_stopped", "requested_operation_id": requestOpID,
 		})
-		return true, requestError{
+		return "", requestError{
 			code: "share_stopped",
 			err:  errors.New("share has ended"),
 		}
@@ -359,7 +361,7 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 		a.deps.log("host.receive_download_deduplicated", map[string]any{
 			"reason": "single_file_source_changed", "requested_operation_id": requestOpID,
 		})
-		return true, receiveNeedsNewLinkError()
+		return "", receiveNeedsNewLinkError()
 	}
 	return a.deduplicateRetainedDownloadLocked(requestOpID, sessionRec, shareInstance, connectivity, absDest, rules)
 }
@@ -371,7 +373,7 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 	connectivity engine.ConnectivityPolicy,
 	absDest string,
 	rules transfer.SelectionRules,
-) (bool, error) {
+) (string, error) {
 	var resumable, attention *retainedReceiveRecord
 	for _, ret := range a.retainedOps {
 		if ret.shareInstance != shareInstance || !sameDestinationRoot(ret.root, absDest) ||
@@ -382,13 +384,13 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "retained_discarding", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
 			})
-			return true, errors.New("receive transfer is busy")
+			return "", errors.New("receive transfer is busy")
 		}
 		if ret.running {
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "retained_running", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
 			})
-			return true, receiveAlreadyRunningError()
+			return "", receiveAlreadyRunningError()
 		}
 		switch ret.state {
 		case recovery.OperationIncomplete, recovery.OperationResumable:
@@ -405,16 +407,19 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 		a.deps.log("host.receive_download_deduplicated", map[string]any{
 			"reason": "promoted_retained", "existing_operation_id": resumable.viewID(), "requested_operation_id": requestOpID,
 		})
-		return true, a.promoteRetainedTransferLocked(resumable, connectivity, true)
+		if err := a.promoteRetainedTransferLocked(resumable, connectivity, true); err != nil {
+			return "", err
+		}
+		return resumable.viewID(), nil
 	}
 	if attention != nil {
 		a.deps.log("host.receive_download_deduplicated", map[string]any{
 			"reason": "retained_needs_attention", "existing_operation_id": attention.viewID(),
 			"requested_operation_id": requestOpID, "attention": string(attention.attention),
 		})
-		return true, receiveNeedsAttentionError()
+		return "", receiveNeedsAttentionError()
 	}
-	return false, nil
+	return "", nil
 }
 
 // ownsOutputLifecycle reports whether a transfer record still owns an active,

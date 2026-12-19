@@ -338,7 +338,7 @@ fn host_feedback_is_scoped_across_recovery_dismissal_and_retry() {
     let unrelated = ActionEvent {
         sequence: 2,
         action: HostAction::Pause("b".into()),
-        result: Ok(()),
+        result: Ok(windshare_host::ActionAck::Accepted),
     };
     shell.apply_host_events(std::iter::once(&unrelated));
     assert_eq!(shell.dismiss_active_error(), Some(id));
@@ -352,7 +352,7 @@ fn host_feedback_is_scoped_across_recovery_dismissal_and_retry() {
     let recovered = ActionEvent {
         sequence: 5,
         action: paused,
-        result: Ok(()),
+        result: Ok(windshare_host::ActionAck::Accepted),
     };
     shell.apply_host_events(std::iter::once(&recovered));
     assert!(
@@ -361,4 +361,115 @@ fn host_feedback_is_scoped_across_recovery_dismissal_and_retry() {
     );
     shell.clear_error_on_navigate(Page::Receive, Page::Share);
     assert!(shell.is_empty());
+}
+
+fn rejection(
+    sequence: u64,
+    action: windshare_host::HostAction,
+    code: &str,
+) -> windshare_host::ActionEvent {
+    windshare_host::ActionEvent {
+        sequence,
+        action,
+        result: Err(Box::new(windshare_host::Failure::new(code, "rejected"))),
+    }
+}
+
+fn accepted(sequence: u64, action: windshare_host::HostAction) -> windshare_host::ActionEvent {
+    windshare_host::ActionEvent {
+        sequence,
+        action,
+        result: Ok(windshare_host::ActionAck::Accepted),
+    }
+}
+
+fn download(session: &str, selection: u64) -> windshare_host::HostAction {
+    windshare_host::HostAction::Download {
+        operation_id: format!("request-{selection}"),
+        session_id: session.into(),
+        selection,
+    }
+}
+
+#[test]
+fn outstanding_commands_do_not_depend_on_observer_batch_boundaries() {
+    use windshare_host::HostAction;
+    let events = [
+        rejection(1, HostAction::Pause("a".into()), "first"),
+        rejection(2, HostAction::Pause("b".into()), "second"),
+        accepted(3, HostAction::Pause("b".into())),
+    ];
+    for boundary in 0..=events.len() {
+        let mut shell = ShellFeedback::default();
+        shell.apply_host_events(events[..boundary].iter());
+        shell.apply_host_events(events[boundary..].iter());
+        assert_eq!(shell.visible_host_failure().unwrap().code, "first");
+    }
+    let mut shell = ShellFeedback::default();
+    for event in &events {
+        shell.apply_host_events(std::iter::once(event));
+    }
+    assert_eq!(shell.visible_host_failure().unwrap().code, "first");
+    shell.apply_host_events(events[1..2].iter());
+    let id = shell.error().unwrap().id;
+    assert!(shell.dismiss_error(id));
+    assert!(!shell.dismiss_error(id));
+    assert_eq!(shell.visible_host_failure().unwrap().code, "first");
+}
+
+#[test]
+fn corrected_selection_and_closed_session_retire_only_their_own_errors() {
+    use windshare_host::{Failure, HostAction};
+    let mut shell = ShellFeedback::default();
+    let item = rejection(1, download("a", 1), "share_stopped");
+    let oversize = rejection(
+        2,
+        download("a", 2),
+        Failure::CODE_RECEIVE_SELECTION_TOO_LARGE,
+    );
+    let changed = accepted(3, download("a", 3));
+    shell.apply_host_events([&item, &oversize, &changed].into_iter());
+    assert_eq!(shell.visible_host_failure().unwrap().code, "share_stopped");
+    shell.apply_host_events(std::iter::once(&rejection(
+        4,
+        download("a", 4),
+        "invalid_selection",
+    )));
+    shell.selection_edited();
+    assert_eq!(shell.visible_host_failure().unwrap().code, "share_stopped");
+    let pause = rejection(5, HostAction::Pause("transfer".into()), "busy");
+    let browse = rejection(6, HostAction::Browse("a".into()), "browse");
+    let close = accepted(7, HostAction::CloseSession);
+    shell.apply_host_events([&pause, &browse, &close].into_iter());
+    assert_eq!(shell.visible_host_failure().unwrap().code, "busy");
+    shell.apply_host_events(std::iter::once(&accepted(
+        8,
+        HostAction::Discard("transfer".into()),
+    )));
+    assert!(shell.is_empty());
+}
+
+#[test]
+fn retired_sessions_and_recovered_scans_do_not_leave_stale_alerts() {
+    use windshare_host::{Failure, Model, RefreshSource};
+    let mut shell = ShellFeedback::default();
+    shell.apply_host_events(std::iter::once(&rejection(
+        1,
+        download("old", 1),
+        "rejected",
+    )));
+    let source = RefreshSource::RetainedScan;
+    let mut failed = Model::default();
+    failed
+        .refresh_failures
+        .insert(source, Failure::new("retained_scan_failed", "failed"));
+    shell.mute_refresh(source);
+    shell.reconcile_host(&failed, &failed);
+    assert!(shell.error().is_none());
+    assert!(shell.refresh_muted(source));
+    shell.reconcile_host(&failed, &Model::default());
+    assert!(!shell.refresh_muted(source));
+    shell.mute_refresh(source);
+    shell.download_directory_changed();
+    assert!(!shell.refresh_muted(source));
 }

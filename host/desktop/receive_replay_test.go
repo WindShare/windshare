@@ -179,7 +179,7 @@ func TestReceiveDownloadReplayIsIdempotentAcrossLifecycleAndRejectsConflicts(t *
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPaused
 	})
 	// Replaying dl-dedup while dl-a is paused must NOT restart dl-a.
-	if res := app.execute(dlDedup); res.Error != nil || res.Snapshot.Revision != pausedSnap.Revision {
+	if res := app.execute(dlDedup); res.Error != nil || res.DownloadTransferID != "dl-a" || res.Snapshot.Revision != pausedSnap.Revision {
 		t.Fatalf("replaying deduplicated download mutated paused state: %+v", res)
 	}
 	// Conflicting reuse of deduplicated operation_id must still reject.
@@ -333,10 +333,10 @@ func TestReceiveDownloadReplayIsIdempotentAcrossLifecycleAndRejectsConflicts(t *
 
 func TestReceiveDownloadReceiptRingEvictsOldestWithoutBlockingCapacity(t *testing.T) {
 	ring := newReceiveDownloadReceipts(3)
-	d1 := [32]byte{1}
-	d2 := [32]byte{2}
-	d3 := [32]byte{3}
-	d4 := [32]byte{4}
+	d1 := receiveDownloadReceipt{digest: [32]byte{1}, transferID: "owner-1"}
+	d2 := receiveDownloadReceipt{digest: [32]byte{2}, transferID: "owner-2"}
+	d3 := receiveDownloadReceipt{digest: [32]byte{3}, transferID: "owner-3"}
+	d4 := receiveDownloadReceipt{digest: [32]byte{4}, transferID: "owner-4"}
 
 	ring.record("dl-1", d1)
 	ring.record("dl-2", d2)
@@ -346,13 +346,13 @@ func TestReceiveDownloadReceiptRingEvictsOldestWithoutBlockingCapacity(t *testin
 	if _, ok := ring.lookup("dl-1"); ok {
 		t.Fatal("oldest receipt dl-1 should have been evicted")
 	}
-	for id, want := range map[string][32]byte{"dl-2": d2, "dl-3": d3, "dl-4": d4} {
+	for id, want := range map[string]receiveDownloadReceipt{"dl-2": d2, "dl-3": d3, "dl-4": d4} {
 		if got, ok := ring.lookup(id); !ok || got != want {
 			t.Fatalf("lookup(%q) = (%v, %t), want (%v, true)", id, got, ok, want)
 		}
 	}
 	// Re-recording an existing key updates in place without evicting another entry.
-	d2Updated := [32]byte{22}
+	d2Updated := receiveDownloadReceipt{digest: [32]byte{22}, transferID: "owner-new"}
 	ring.record("dl-2", d2Updated)
 	if got, ok := ring.lookup("dl-2"); !ok || got != d2Updated {
 		t.Fatalf("updated lookup(dl-2) = (%v, %t)", got, ok)

@@ -5,10 +5,6 @@ use std::{
     sync::Arc,
 };
 
-/// Covers a full local queue plus a full batch of outstanding control replies.
-/// Only command outcomes belong here. Progress snapshots must stay cheap to clone.
-const EVENT_CAPACITY: usize = crate::COMMAND_QUEUE_CAPACITY + crate::connection::MAX_PENDING;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RefreshSource {
     Preferences,
@@ -16,6 +12,12 @@ pub enum RefreshSource {
     AccountView,
     RetainedRequest,
     RetainedScan,
+}
+
+impl RefreshSource {
+    pub const fn is_retained(self) -> bool {
+        matches!(self, Self::RetainedRequest | Self::RetainedScan)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,11 +65,18 @@ impl HostAction {
     }
 }
 
+/// Acknowledgement describes what the host accepted. Completion belongs to the task snapshot.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ActionAck {
+    Accepted,
+    Download { transfer_id: String },
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ActionEvent {
     pub sequence: u64,
     pub action: HostAction,
-    pub result: Result<(), Box<Failure>>,
+    pub result: Result<ActionAck, Box<Failure>>,
 }
 
 /// Each observer reads from its own previous immutable snapshot. A coalesced
@@ -76,6 +85,9 @@ pub struct ActionEvent {
 pub struct ActionEvents(Arc<VecDeque<Arc<ActionEvent>>>);
 
 impl ActionEvents {
+    /// Covers both outstanding replies and a full queue of local commands.
+    pub const CAPACITY: usize = crate::COMMAND_QUEUE_CAPACITY + crate::connection::MAX_PENDING;
+
     pub fn sequence(&self) -> u64 {
         self.latest().map_or(0, |event| event.sequence)
     }
@@ -86,14 +98,30 @@ impl ActionEvents {
 
     pub fn since(&self, previous: &Self) -> impl Iterator<Item = &ActionEvent> {
         let last = previous.sequence();
-        let start = self.0.partition_point(|event| event.sequence <= last);
+        let start = if last == self.sequence() {
+            self.0.len()
+        } else {
+            self.0.partition_point(|event| event.sequence <= last)
+        };
         self.0.iter().skip(start).map(AsRef::as_ref)
     }
 
-    fn push(&mut self, action: HostAction, result: Result<(), Box<Failure>>) {
+    /// A transfer can have a different ID from the command when the host reuses an existing row.
+    pub fn accepted_downloads_since(&self, previous: &Self) -> impl Iterator<Item = (&str, &str)> {
+        self.since(previous)
+            .filter_map(|event| match (&event.action, &event.result) {
+                (
+                    HostAction::Download { session_id, .. },
+                    Ok(ActionAck::Download { transfer_id }),
+                ) => Some((session_id.as_str(), transfer_id.as_str())),
+                _ => None,
+            })
+    }
+
+    fn push(&mut self, action: HostAction, result: Result<ActionAck, Box<Failure>>) {
         let sequence = self.sequence() + 1;
         let events = Arc::make_mut(&mut self.0);
-        if events.len() == EVENT_CAPACITY {
+        if events.len() == Self::CAPACITY {
             events.pop_front();
         }
         if let Err(error) = &result {
@@ -197,7 +225,7 @@ impl ModelDraft<'_> {
     pub(crate) fn settle_feedback(
         &mut self,
         route: FeedbackRoute,
-        result: Result<(), Box<Failure>>,
+        result: Result<ActionAck, Box<Failure>>,
     ) {
         match route {
             FeedbackRoute::Action(action) => {

@@ -410,6 +410,7 @@ impl Desktop {
     ) {
         // Previous transfers keep their original destinations when the default changes.
         self.clear_error_for(ErrorScope::DownloadDirectory, reason, cx);
+        self.feedback.download_directory_changed();
         self.clear_error_for(ErrorScope::OpenDownloadDirectory, reason, cx);
         self.refresh_retained_receives(cx);
     }

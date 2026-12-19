@@ -2,13 +2,13 @@ use super::Runtime;
 use crate::{
     desktop::Desktop,
     localization::{Text, language},
-    model::{Action, Overlay, Page, SettingsSection, ShareSource},
+    model::{Overlay, Page, SettingsSection, ShareSource},
 };
-use gpui::{App, Context};
+use gpui::{Context, Div, prelude::*, px};
 use windshare_host::{
-    ConfigFailure, Connection, Failure, HostAction, Model, RefreshSource, StopKind,
+    ConfigFailure, Connection, Failure, HostAction, Model, RefreshSource, ShareState, StopKind,
 };
-use windshare_ui::Icon;
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, row};
 
 #[cfg(test)]
 #[path = "command_feedback_tests.rs"]
@@ -21,62 +21,40 @@ impl Desktop {
         current: &Model,
         cx: &mut Context<Self>,
     ) {
-        // A successful setup may have repaired the file. Only a fresh read
-        // can confirm recovery, even if the preferences themselves did not change.
-        if current
-            .refresh_failures
-            .contains_key(&RefreshSource::Preferences)
-            && current.setup != previous.setup
-            && matches!(current.setup, windshare_host::Setup::Finished { .. })
+        if should_recheck_preferences(previous, current)
             && let Runtime::Native(session) = &self.runtime
         {
+            tracing::debug!(event = "desktop.preferences_recheck", session_id = ?current.session_id, revision = current.revision);
             session.controller(cx).refresh_preferences();
         }
+        self.feedback.reconcile_host(previous, current);
         if current.action_events.sequence() == previous.action_events.sequence() {
             return;
         }
-        let events = || current.action_events.since(&previous.action_events);
-        self.feedback.apply_host_events(events());
-        for event in events().filter(|event| event.result.is_ok()) {
-            match &event.action {
-                HostAction::Stop(operation_id) | HostAction::Cancel(operation_id) => {
-                    let Some(share) = self.shares.iter().find(|share| {
-                        matches!(&share.source, ShareSource::Native { operation_id: id } if id == operation_id)
-                    }) else { continue; };
-                    let kind = if matches!(event.action, HostAction::Stop(_)) {
-                        StopKind::Stop
-                    } else {
-                        StopKind::Cancel
-                    };
-                    self.notify_share_stopped(share.id, kind, cx);
-                }
-                HostAction::Download { operation_id, .. }
-                    if self.page != Page::Receive
-                        && self.receive_ui.inline_transfer_op.as_ref() != Some(operation_id)
-                        && current.receives.iter().any(|transfer| {
-                            transfer.operation_id == *operation_id && transfer.is_active()
-                        }) =>
-                {
-                    self.notify_with_action(
-                        Text::DownloadStartedToast,
-                        Some((
-                            Text::ViewTransfers,
-                            Icon::Activity,
-                            Action::Navigate(Page::Transfers),
-                        )),
-                        cx,
-                    );
-                }
-                _ => {}
+        for event in current
+            .action_events
+            .since(&previous.action_events)
+            .filter(|event| event.result.is_ok())
+        {
+            let (operation_id, kind) = match &event.action {
+                HostAction::Stop(id) => (id, StopKind::Stop),
+                HostAction::Cancel(id) => (id, StopKind::Cancel),
+                _ => continue,
+            };
+            if let Some(share) = self.shares.iter().find(|share| {
+                matches!(&share.source, ShareSource::Native { operation_id: id } if id == operation_id)
+            }) {
+                self.notify_share_stopped(share.id, kind, cx);
             }
         }
     }
 
     pub(crate) fn runtime_notices(
         &self,
+        theme: Theme,
         rendered_config: Option<&ConfigFailure>,
-        cx: &App,
-    ) -> Vec<String> {
+        cx: &Context<Self>,
+    ) -> Vec<Div> {
         let Runtime::Native(session) = &self.runtime else {
             return Vec::new();
         };
@@ -110,18 +88,115 @@ impl Desktop {
             &[shown, self.feedback.visible_host_failure()],
         )
         .into_iter()
-        .map(|notice| match notice {
-            RuntimeNotice::Closed(error) => error.to_owned(),
-            RuntimeNotice::Refresh(error) => locale.failure_message(error),
+        .filter_map(|notice| {
+            let message = match notice {
+                RuntimeNotice::Closed(error) => error.to_owned(),
+                RuntimeNotice::Refresh(source, error) => {
+                    if source.is_retained() {
+                        if self.feedback.refresh_muted(source) {
+                            return None;
+                        }
+                        return Some(Self::retained_notice(theme, source, error, cx));
+                    }
+                    locale.failure_message(error)
+                }
+            };
+            Some(
+                theme.card().px(px(18.)).py(px(14.)).child(
+                    theme
+                        .label(message, 15.)
+                        .text_color(Tone::Rose.text(theme))
+                        .min_w_0(),
+                ),
+            )
         })
         .collect()
     }
+
+    fn retained_notice(
+        theme: Theme,
+        source: RefreshSource,
+        failure: &Failure,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let code = failure.code.clone();
+        row()
+            .gap(px(8.))
+            .items_center()
+            .w_full()
+            .px(px(8.))
+            .child(
+                theme
+                    .caption(locale.failure_message(failure))
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(Tone::Peach.text(theme)),
+            )
+            .child(
+                Button::new("retry-retained-scan", locale.text(Text::Retry))
+                    .style(ButtonStyle::Quiet)
+                    .compact()
+                    .on_press(cx.listener(|this, (), _, cx| this.refresh_retained_receives(cx))),
+            )
+            .child(
+                Button::new("dismiss-retained-scan", "")
+                    .icon(Icon::Close)
+                    .style(ButtonStyle::Ghost)
+                    .compact()
+                    .tooltip(locale.text(Text::CloseNotice))
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        tracing::debug!(event = "desktop.retained_notice_hidden", ?source, %code);
+                        this.feedback.mute_refresh(source);
+                        cx.notify();
+                    })),
+            )
+    }
+}
+
+// An external CLI edit can unblock admission without running a desktop setup.
+// Re-read only on a recovery edge, even if GPUI skipped the intermediate admitting snapshot.
+fn should_recheck_preferences(previous: &Model, current: &Model) -> bool {
+    if !current
+        .refresh_failures
+        .contains_key(&RefreshSource::Preferences)
+    {
+        return false;
+    }
+    if current.setup != previous.setup
+        && matches!(current.setup, windshare_host::Setup::Finished { .. })
+    {
+        return true;
+    }
+    let passed_config = |op: &windshare_host::Operation| {
+        op.share().is_some_and(|share| {
+            matches!(
+                share.state,
+                ShareState::Preparing { .. }
+                    | ShareState::Sharing { .. }
+                    | ShareState::AwaitingAuthorization { .. }
+                    | ShareState::AwaitingNetwork { .. }
+            )
+        })
+    };
+    // Published operations keep their positions unless a previous row was removed.
+    current.operations.iter().enumerate().any(|(index, op)| {
+        if !passed_config(op) {
+            return false;
+        }
+        let prior = previous
+            .operations
+            .get(index)
+            .filter(|old| old.id == op.id)
+            .or_else(|| previous.operations.iter().find(|old| old.id == op.id));
+        !prior.is_some_and(passed_config)
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum RuntimeNotice<'a> {
     Closed(&'a str),
-    Refresh(&'a Failure),
+    Refresh(RefreshSource, &'a Failure),
 }
 
 fn same_failure(left: &Failure, right: &Failure) -> bool {
@@ -150,6 +225,14 @@ fn select_runtime_notices<'a>(
                 matches!(page, Page::Receive | Page::Transfers)
             }
         };
+        // A rejected refresh request has no new scan result. Offer one retry for both.
+        if source == RefreshSource::RetainedScan
+            && model
+                .refresh_failures
+                .contains_key(&RefreshSource::RetainedRequest)
+        {
+            continue;
+        }
         // A modal showing progress owns no error. Suppress only the exact
         // diagnostic rendered elsewhere, leaving its lifetime with its source.
         if !relevant
@@ -160,12 +243,12 @@ fn select_runtime_notices<'a>(
                 .any(|other| same_failure(other, failure))
             || notices.iter().any(|notice| {
                 matches!(notice,
-                RuntimeNotice::Refresh(other) if same_failure(other, failure))
+                RuntimeNotice::Refresh(_, other) if same_failure(other, failure))
             })
         {
             continue;
         }
-        notices.push(RuntimeNotice::Refresh(failure));
+        notices.push(RuntimeNotice::Refresh(source, failure));
     }
     notices
 }

@@ -183,6 +183,7 @@ impl Desktop {
         }
         let ancestry = rendered.ancestry_ids();
         self.receive_ui.toggle_page(&rendered.entries, &ancestry);
+        self.feedback.selection_edited();
         cx.notify();
     }
 }

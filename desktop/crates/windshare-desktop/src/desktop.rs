@@ -241,7 +241,7 @@ impl Desktop {
         }
         let previous_page = self.page;
         self.page = page;
-        self.clear_error_on_navigate(previous_page, page, cx);
+        self.clear_feedback_on_navigate(previous_page, page, cx);
         self.clear_modal_receive_preview_on_navigate(window, cx);
         self.overlays.clear();
         self.network_ui.clear_transient();
@@ -504,18 +504,7 @@ impl Desktop {
         rendered_config: Option<&windshare_host::ConfigFailure>,
         cx: &Context<Self>,
     ) -> Vec<gpui::Div> {
-        let mut notices = self
-            .runtime_notices(rendered_config, cx)
-            .into_iter()
-            .map(|message| {
-                theme.card().px(px(18.)).py(px(14.)).child(
-                    theme
-                        .label(message, 15.)
-                        .text_color(Tone::Rose.text(theme))
-                        .min_w_0(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut notices = self.runtime_notices(theme, rendered_config, cx);
         if let Some(error) = self.runtime.setup_cancellation_error(cx) {
             notices.push(self.setup_cancellation_notice(theme, &error, cx));
         }

@@ -43,6 +43,7 @@ struct Envelope {
     #[serde(default)]
     id: String,
     snapshot: Option<Snapshot>,
+    download_transfer_id: Option<String>,
     error: Option<crate::Failure>,
 }
 
@@ -269,7 +270,13 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
     if message.error.is_none()
         && let Some(request) = &command
     {
-        draft.settle_feedback(request.feedback_route(), Ok(()));
+        let ack = match (request, message.download_transfer_id) {
+            (Command::ReceiveDownload { .. }, Some(transfer_id)) => {
+                crate::ActionAck::Download { transfer_id }
+            }
+            _ => crate::ActionAck::Accepted,
+        };
+        draft.settle_feedback(request.feedback_route(), Ok(ack));
     }
     if matches!(command, Some(Command::SetSenderTrace { .. })) {
         let next = if message.error.is_some() {

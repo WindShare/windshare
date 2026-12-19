@@ -124,13 +124,13 @@ func TestInMemoryReceiveDiscardCleanupPendingProjectsAttentionAndAllowsRetry(t *
 
 	app.mu.Lock()
 	rules, _ := transfer.NewSelectionRules(true, nil)
-	deduped, dedupErr := app.deduplicateReceiveDownloadLocked(
+	ownerID, dedupErr := app.deduplicateReceiveDownloadLocked(
 		"dl-clean-2", "", nil, shareInstance, app.receives["dl-clean"].capability,
 		engine.ConnectivityAuto, destRoot, rules,
 	)
 	app.mu.Unlock()
-	if !deduped || dedupErr == nil {
-		t.Fatalf("deduplicate cleanup_pending transfer = (%t, %v), want rejection", deduped, dedupErr)
+	if ownerID != "" || dedupErr == nil {
+		t.Fatalf("deduplicate cleanup_pending transfer = (%q, %v), want rejection", ownerID, dedupErr)
 	}
 	if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "output_needs_attention" {
 		t.Fatalf("deduplicate error = %#v, want output_needs_attention", dedupErr)

@@ -5,6 +5,7 @@ mod host_store;
 mod presentation;
 mod projection;
 mod quit;
+mod receive_feedback;
 mod selection;
 mod session;
 

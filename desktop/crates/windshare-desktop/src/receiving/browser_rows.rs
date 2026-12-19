@@ -450,6 +450,7 @@ impl Desktop {
         }
         let ancestry = rendered.ancestry_ids();
         self.receive_ui.toggle_entry(entry, &ancestry);
+        self.feedback.selection_edited();
         cx.notify();
     }
 

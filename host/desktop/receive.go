@@ -213,8 +213,6 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 		return true, a.receiveDismissPageErrorLocked(request)
 	case "receive_close_session":
 		return true, a.receiveCloseSessionLocked()
-	case "receive_download":
-		return true, a.receiveDownloadLocked(request)
 	case "receive_pause":
 		return true, a.receivePauseLocked(request)
 	case "receive_resume":
@@ -245,50 +243,56 @@ const (
 	receiveDiscardForRedownload
 )
 
+// Replaying the command must identify the same row even after it was dismissed.
+type receiveDownloadReceipt struct {
+	digest     [32]byte
+	transferID string
+}
+
 // receiveDownloadReceipts retains a bounded FIFO ring of accepted receive_download
 // request digests so WebSocket reconnect replays stay idempotent even when the
 // original command was deduplicated onto another transfer or later dismissed,
 // without ever blocking capacity reclamation in Application.receives.
 type receiveDownloadReceipts struct {
-	limit   int
-	order   []string
-	head    int
-	digests map[string][32]byte
+	limit    int
+	order    []string
+	head     int
+	receipts map[string]receiveDownloadReceipt
 }
 
 func newReceiveDownloadReceipts(limit int) receiveDownloadReceipts {
 	return receiveDownloadReceipts{
-		limit:   limit,
-		digests: make(map[string][32]byte),
+		limit:    limit,
+		receipts: make(map[string]receiveDownloadReceipt),
 	}
 }
 
-func (r *receiveDownloadReceipts) lookup(operationID string) ([32]byte, bool) {
-	digest, ok := r.digests[operationID]
-	return digest, ok
+func (r *receiveDownloadReceipts) lookup(operationID string) (receiveDownloadReceipt, bool) {
+	receipt, ok := r.receipts[operationID]
+	return receipt, ok
 }
 
-func (r *receiveDownloadReceipts) record(operationID string, digest [32]byte) {
+func (r *receiveDownloadReceipts) record(operationID string, receipt receiveDownloadReceipt) {
 	if r.limit <= 0 {
 		return
 	}
-	if r.digests == nil {
-		r.digests = make(map[string][32]byte)
+	if r.receipts == nil {
+		r.receipts = make(map[string]receiveDownloadReceipt)
 	}
-	if _, exists := r.digests[operationID]; exists {
-		r.digests[operationID] = digest
+	if _, exists := r.receipts[operationID]; exists {
+		r.receipts[operationID] = receipt
 		return
 	}
 	if len(r.order) < r.limit {
 		r.order = append(r.order, operationID)
-		r.digests[operationID] = digest
+		r.receipts[operationID] = receipt
 		return
 	}
 	evicted := r.order[r.head]
-	delete(r.digests, evicted)
+	delete(r.receipts, evicted)
 	r.order[r.head] = operationID
 	r.head = (r.head + 1) % r.limit
-	r.digests[operationID] = digest
+	r.receipts[operationID] = receipt
 }
 
 func receiveDownloadDigest(input *ReceiveInput) ([32]byte, error) {

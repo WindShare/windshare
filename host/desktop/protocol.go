@@ -383,6 +383,8 @@ type Message struct {
 	ID       string    `json:"id,omitempty"`
 	Snapshot *Snapshot `json:"snapshot,omitempty"`
 	Error    *Failure  `json:"error,omitempty"`
+	// A new download request can resume a different, already visible transfer.
+	DownloadTransferID string `json:"download_transfer_id,omitempty"`
 }
 
 // failure builds a host/control-layer error without engine domain classification
