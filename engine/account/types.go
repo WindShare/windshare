@@ -84,12 +84,12 @@ const (
 
 type Challenge = challenge.Descriptor
 
-// A nil step permits automatic setup. A saved step with no challenge waits
-// for an explicit application, including across restarts. Only solved work
-// may persist a solution. Email codes stay in the submitting command.
+// Stage describes the next action when there is no authority challenge.
+// Only solved work may persist a solution. Email codes stay in the command.
 type RegistrationStep struct {
-	Challenge    Challenge `json:"challenge,omitzero"`
-	WorkSolution string    `json:"work_solution,omitempty"`
+	Stage        registrationStage `json:"stage,omitempty"`
+	Challenge    Challenge         `json:"challenge,omitzero"`
+	WorkSolution string            `json:"work_solution,omitempty"`
 }
 type Snapshot struct {
 	Selection                SelectionState             `json:"selection"`

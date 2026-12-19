@@ -174,7 +174,7 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 func (service *Service) registrationPaused() bool {
 	service.mu.Lock()
 	defer service.mu.Unlock()
-	return service.state == RegistrationPaused
+	return service.workflow.mailPause.Code != ""
 }
 
 func (service *Service) handleLocalPollFailure(schedule *refreshSchedule, record Record, err error) {
@@ -401,13 +401,7 @@ func (service *Service) refreshRecord(ctx context.Context, record Record, cached
 		}
 		return RefreshSucceeded, nil
 	}
-	// Initial setup may complete in one request. Rechecking a saved prompt
-	// never grants permission to create an unrelated account.
-	intent := applyRegistration
-	if record.Registration != nil {
-		intent = inspectRegistration
-	}
-	step, err := service.pendingRegistration(ctx, record, intent, cached)
+	step, err := service.pendingRegistration(ctx, record, record.Registration.refreshIntent(), cached)
 	if err != nil {
 		return "", err
 	}

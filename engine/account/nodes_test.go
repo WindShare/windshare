@@ -166,7 +166,7 @@ func TestRegistrationPromptsAllowLateAnonymousAdmission(t *testing.T) {
 		{"proof of work", Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: work}}},
 		{"email address", registrationWithEmailPrompt(base, issued)},
 		{"email code", registrationWithCode(base, issued)},
-		{"restart", Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{}}},
+		{"restart", Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Stage: awaitApplication}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

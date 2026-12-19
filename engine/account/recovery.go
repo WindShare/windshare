@@ -335,9 +335,14 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 		return receipt
 	}
 	op := receipt.Attempt.Operation
+	// A paused registration may be reported by admission, verification or
+	// delivery. All three answers refer to the same original delivery.
+	if receipt.Code == FailureRegistrationUnavailable {
+		return receipt.refusedDelivery(current, RetryLater)
+	}
 	if op == CommandEmail || op == CommandRequestProfileEmail {
 		switch receipt.Code {
-		case FailureRegistrationUnavailable, FailureEmailDeliveryUnavailable:
+		case FailureEmailDeliveryUnavailable:
 			return receipt.refusedDelivery(current, RetryLater)
 		case FailureEmailRecipientRejected, FailureEmailDeliveryTimeout:
 			return receipt.refusedDelivery(current, RequestEmailCode)
@@ -368,8 +373,21 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 // may have replaced the saved code. Only verification can settle that.
 func (receipt CommandFailure) refusedDelivery(current Snapshot, withoutCode RecoveryAction) CommandFailure {
 	op := receipt.Attempt.Operation
-	paused := receipt.Code == FailureRegistrationUnavailable && current.State == RegistrationPaused
-	if receipt.deliveryReplaced(current) || !paused && !current.acceptsEmailAdvice(op) {
+	if receipt.deliveryReplaced(current) {
+		return receipt.withdraw()
+	}
+	if receipt.Code == FailureRegistrationUnavailable {
+		// A successful policy check can reopen delivery without issuing a code
+		// or advancing the revision. The pause no longer explains that prompt.
+		if current.State == RegistrationPaused {
+			receipt.Recovery = RetryLater
+			return receipt
+		}
+		if !current.EmailCodePending {
+			return receipt.withdraw()
+		}
+	}
+	if !current.acceptsEmailAdvice(op) {
 		return receipt.withdraw()
 	}
 	receipt.Recovery = current.deliveryAdvice(op)

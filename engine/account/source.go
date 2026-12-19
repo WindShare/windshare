@@ -192,13 +192,6 @@ func (share *ShareAuthorization) releaseNodesLocked() {
 	clear(share.nodes)
 }
 
-func (service *Service) admissionStateLocked() State {
-	if service.state == RegistrationPaused && service.record.registrationChallenge().HasEmailCode(service.config.Now()) {
-		return EmailRequired
-	}
-	return service.state
-}
-
 func (share *ShareAuthorization) beginOfficialUse() {
 	service := share.service
 	service.mu.Lock()
@@ -215,7 +208,9 @@ func (share *ShareAuthorization) beginOfficialUse() {
 	service.officialShares[share] = struct{}{}
 	// A new share may recheck the policy. Extra routes on an existing share
 	// and periodic local reads must never restart a paused registration.
-	if share.credential == nil && service.admissionStateLocked() == RegistrationPaused {
+	state, _ := service.registrationStatusLocked(service.state, service.config.Now())
+	if share.credential == nil && state == RegistrationPaused {
+		service.workflow.mailPause = Failure{}
 		service.state, service.issue = Pending, Failure{}
 		service.emitStateChanged(service.ctx, RegistrationPaused, Pending, Failure{}, time.Time{}, nil)
 	}
@@ -423,14 +418,14 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 func (share *ShareAuthorization) accountWaitLocked(identity shareAttribution, record Record) serviceauthority.RegistrationAuthorization {
 	service := share.service
 	authorization := serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: service.changed}
-	state := service.admissionStateLocked()
+	state, issue := service.registrationStatusLocked(service.state, service.config.Now())
 	switch {
 	case identity == attributionAccount || share.credential != nil && !record.sameDevice(service.record):
 		authorization.State = serviceauthority.AdmissionExpired
 	case state == StorageError || state == RegistrationPaused:
-		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, &admissionFailure{Failure: service.issue}
+		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, &admissionFailure{Failure: issue}
 	case state == Unavailable:
-		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, &admissionFailure{Failure: service.issue}
+		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, &admissionFailure{Failure: issue}
 	case record.Credential != nil:
 		authorization.State = serviceauthority.AdmissionExpired
 	case state == RegistrationRequired || state == EmailRequired:

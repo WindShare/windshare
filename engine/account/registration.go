@@ -18,50 +18,6 @@ const (
 	authorityChallengeLifetime = 15 * time.Minute
 )
 
-func (step *RegistrationStep) awaitsApplication() bool {
-	return step != nil && step.Challenge == (Challenge{})
-}
-
-func (record Record) sameRegistrationStep(other Record) bool {
-	if !record.sameSetup(other) {
-		return false
-	}
-	if record.Registration == nil || other.Registration == nil {
-		return record.Registration == other.Registration
-	}
-	return record.Registration.Challenge == other.Registration.Challenge
-}
-
-func (step *RegistrationStep) requiredState() State {
-	if step != nil && step.Challenge.Mode == emailChallenge {
-		return EmailRequired
-	}
-	return RegistrationRequired
-}
-
-// A saved step becomes the expected state for this transition. A newer
-// delivery observed between the commit and notification takes priority.
-func (service *Service) transitionRegistration(ctx context.Context, record Record, step *RegistrationStep) {
-	record.Registration = step
-	service.transition(ctx, record, step.requiredState(), Failure{}, time.Time{})
-}
-
-func (record Record) liveStep(now time.Time) *RegistrationStep {
-	if record.Registration == nil || record.Registration.Challenge.ExpiresAt <= uint64(now.Unix()) {
-		return nil
-	}
-	return record.Registration
-}
-
-// An address prompt only describes the last admission policy. A background
-// share can wait on it, but an explicit retry should check the current policy.
-func (record Record) stepForRetry(now time.Time) *RegistrationStep {
-	if record.registrationChallenge().EmailState(now) == challenge.AwaitingDelivery {
-		return nil
-	}
-	return record.liveStep(now)
-}
-
 // Automatic admission can issue a credential immediately. Once the authority asks
 // for user action, even a saved solution from an interrupted run needs a new gesture.
 func (service *Service) pendingRegistration(ctx context.Context, record Record, intent registrationIntent, cached *RegistrationStep) (*RegistrationStep, error) {
@@ -73,6 +29,9 @@ func (service *Service) pendingRegistration(ctx context.Context, record Record, 
 	if service.config.Diagnostics.Enabled() && record.Registration != nil {
 		previous := record.Registration.Challenge
 		fields := diagnostics.Fields{"previous_mode": diagnostics.Text(previous.Mode)}
+		if stage := record.Registration.Stage; stage != "" {
+			fields["previous_stage"] = diagnostics.Text(string(stage))
+		}
 		if previous.ExpiresAt > 0 {
 			timestampField(fields, "expires_at", time.Unix(int64(previous.ExpiresAt), 0))
 		}
@@ -395,7 +354,7 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, r
 		case errors.Is(err, errRegistrationSending):
 			return service.reconcileRegistrationSend(ctx, record)
 		case request.Intent == inspectRegistration && errors.Is(err, errRegistrationAvailable):
-			step := &RegistrationStep{}
+			step := &RegistrationStep{Stage: awaitApplication}
 			if err := service.saveRegistrationStep(ctx, record, step); err != nil {
 				return nil, Rejected.failure(err)
 			}
@@ -405,6 +364,10 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, r
 	err = service.finishIssuance(ctx, record, result, err)
 	failure, ok := errors.AsType[*fault](err)
 	if ok && failure.code() == FailureRegistrationUnavailable {
+		if record.Registration == nil {
+			// A fresh install hasn't selected a mailbox or started any proof.
+			return nil, service.pauseCurrentStep(ctx, record, err)
+		}
 		return nil, service.pauseRegistration(ctx, record, err)
 	}
 	if !ok || failure.Kind != "verification" {
@@ -463,8 +426,7 @@ func (service *Service) registrationSendFailure(ctx context.Context, record Reco
 	switch failure.code() {
 	case FailureRegistrationUnavailable:
 		if prompt.HasEmailCode(service.config.Now()) {
-			service.transition(ctx, record, RegistrationPaused, DescribeFailure(err), time.Time{})
-			return err
+			return service.pauseCurrentStep(ctx, record, err)
 		}
 		return service.pauseRegistration(ctx, record, err)
 	case FailureEmailRegistrationDisabled:
@@ -475,24 +437,38 @@ func (service *Service) registrationSendFailure(ctx context.Context, record Reco
 	return err
 }
 
-// Admission checks submitted codes first. A send may only retire a step
-// without a usable code. The store comparison protects concurrent deliveries.
-func (service *Service) pauseRegistration(ctx context.Context, record Record, refusal error) error {
-	if record.Registration != nil {
-		retired := retireVerification(record)
-		writeErr := service.saveVerification(ctx, record, retired)
-		if writeErr != nil && !writeApplied(writeErr) {
-			return errors.Join(refusal, writeErr)
-		}
-		record = retired.apply(record)
-		refusal = errors.Join(refusal, writeErr)
+// A refusal that leaves the proof intact still needs to observe a delivery
+// committed by another process while this request was in flight.
+func (service *Service) pauseCurrentStep(ctx context.Context, record Record, refusal error) error {
+	current, err := service.syncSelection(ctx, service.load, nil)
+	if err != nil {
+		return errors.Join(refusal, err)
+	}
+	if err := record.checkVerification(current); err != nil {
+		return errors.Join(refusal, err)
 	}
 	service.transition(ctx, record, RegistrationPaused, DescribeFailure(refusal), time.Time{})
 	return refusal
 }
 
+// Retiring a proof preserves the requirement for a fresh user application.
+// The next share may inspect policy even if the process restarts meanwhile.
+func (service *Service) pauseRegistration(ctx context.Context, record Record, refusal error) error {
+	if record.Registration != nil && record.Registration.Stage == recheckPolicy {
+		return service.pauseCurrentStep(ctx, record, refusal)
+	}
+	step := &RegistrationStep{Stage: recheckPolicy}
+	writeErr := service.saveRegistrationStep(ctx, record, step)
+	refusal = errors.Join(refusal, writeErr)
+	if writeErr == nil || writeApplied(writeErr) {
+		record.Registration = step
+		service.transition(ctx, record, RegistrationPaused, DescribeFailure(refusal), time.Time{})
+	}
+	return refusal
+}
+
 func (service *Service) requireRegistrationRestart(ctx context.Context, record Record, refusal error) error {
-	step := &RegistrationStep{}
+	step := &RegistrationStep{Stage: awaitApplication}
 	writeErr := service.saveRegistrationStep(ctx, record, step)
 	if writeErr == nil || writeApplied(writeErr) {
 		service.transitionRegistration(ctx, record, step)

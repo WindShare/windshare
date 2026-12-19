@@ -174,6 +174,81 @@ func TestRegistrationPauseWhileRequestingEmail(t *testing.T) {
 	}
 }
 
+func TestCachedVerificationPreservesMailPause(t *testing.T) {
+	for _, action := range []string{"refresh", "register", "typo"} {
+		t.Run(action, func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			ctx := t.Context()
+			initial := registrationWithCode(cfg, issued)
+			cfg.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret}}
+			now := cfg.Now()
+			cfg.Now = func() time.Time { return now }
+			delivery := initial.registrationChallenge()
+			newer := delivery
+			newer.ID = "replacement"
+			newer.DeliveryRevision++
+			newer.ExpiresAt += uint64(authorityChallengeLifetime / time.Second)
+			first := true
+			cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+				switch {
+				case req.URL.Path == registrationEmailPath && first:
+					first = false
+					return accountReply(t, http.StatusOK, delivery), nil
+				case req.URL.Path == registrationEmailPath && delivery.HasEmailCode(now):
+					return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "registration_unavailable"}), nil
+				case req.URL.Path == registrationEmailPath:
+					return accountReply(t, http.StatusOK, newer), nil
+				case req.URL.Path == registrationPath && action == "typo":
+					return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: delivery}), nil
+				default:
+					t.Fatalf("unexpected recheck: %s", req.URL.Path)
+					return nil, nil
+				}
+			})
+			s := testService(t, cfg)
+			if _, err := s.RequestEmail(ctx, "member@example.test"); err != nil {
+				t.Fatal(err)
+			}
+			_, err := s.RequestEmail(ctx, "member@example.test")
+			if DescribeFailure(err).Code != FailureRegistrationUnavailable {
+				t.Fatal(err)
+			}
+			before, _ := s.Snapshot()
+			receipt := ResolveCommandFailure(err, before)
+			switch action {
+			case "refresh":
+				if outcome, err := s.RefreshOnce(ctx); err != nil || outcome != RefreshNeedsEmailCode {
+					t.Fatal(outcome, err)
+				}
+			case "register":
+				if err := s.Register(ctx); err != nil {
+					t.Fatal(err)
+				}
+			case "typo":
+				if err := s.VerifyLatestEmailCode(ctx, "typo"); DescribeFailure(err).Code != FailureEmailCodeIncorrect {
+					t.Fatal(err)
+				}
+			}
+			if snap, _ := s.Snapshot(); snap.Recovery != EnterEmailCode {
+				t.Fatal(snap.Recovery)
+			}
+			now = time.Unix(int64(delivery.ExpiresAt), 0)
+			assertRegistrationPaused(t, s)
+			if _, err := s.RequestEmail(ctx, "member@example.test"); err != nil {
+				t.Fatal(err)
+			}
+			after, _ := s.Snapshot()
+			if next := receipt.FollowUp(after); next.Feedback != FeedbackRetired || next != ResolveCommandFailure(err, after) {
+				t.Fatalf("old refusal affected replacement: %+v", next)
+			}
+			now = time.Unix(int64(newer.ExpiresAt), 0)
+			if snap, _ := s.Snapshot(); snap.Recovery != RequestEmailCode {
+				t.Fatalf("successful delivery kept an old pause: %s", snap.Recovery)
+			}
+		})
+	}
+}
+
 func TestShareRequiresCodeUntilPausedDeliveryExpires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg, issued := accountFixture(t)

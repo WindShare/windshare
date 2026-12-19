@@ -100,27 +100,80 @@ func TestShareKeepsEmailPromptUntilExpiry(t *testing.T) {
 }
 
 func TestPromptRetryPreservesConcurrentDelivery(t *testing.T) {
+	for _, action := range []string{"first check", "refresh", "register", "verify", "resend"} {
+		t.Run(action, func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			ctx := t.Context()
+			initial := registrationWithEmailPrompt(cfg, issued)
+			switch action {
+			case "first check":
+				initial = Record{SetupSecret: issued.Secret}
+			case "verify", "resend":
+				initial = registrationWithCode(cfg, issued)
+			}
+			cfg.Store = &MemoryStore{record: initial}
+			delivery := registrationWithCode(cfg, issued).registrationChallenge()
+			delivery.ID = "replacement"
+			delivery.DeliveryRevision++
+			cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+				if _, err := cfg.Store.Update(ctx, func(current Record) (Record, error) {
+					current.Registration = &RegistrationStep{Challenge: delivery}
+					return current, nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "registration_unavailable"}), nil
+			})
+			s := testService(t, cfg)
+			var err error
+			switch action {
+			case "first check", "refresh":
+				_, err = s.RefreshOnce(ctx)
+			case "register":
+				err = s.Register(ctx)
+			case "verify":
+				err = s.VerifyLatestEmailCode(ctx, "expired")
+			case "resend":
+				_, err = s.RequestEmail(ctx, "member@example.test")
+			}
+			current, _ := s.Snapshot()
+			if err == nil || current.Recovery != EnterEmailCode || current.RegistrationCodeRevision != delivery.DeliveryRevision {
+				t.Fatalf("late pause displaced the new delivery: err=%v recovery=%s", err, current.Recovery)
+			}
+			receipt := ResolveCommandFailure(err, current)
+			if receipt.Feedback != FeedbackRetired || receipt.Recovery != "" || receipt.Code != FailureRegistrationUnavailable {
+				t.Fatalf("late pause advice: %+v", receipt)
+			}
+		})
+	}
+}
+
+func TestPauseFeedbackEndsWhenPolicyRecovers(t *testing.T) {
 	cfg, issued := accountFixture(t)
 	ctx := t.Context()
-	cfg.Store = &MemoryStore{record: registrationWithEmailPrompt(cfg, issued)}
-	delivery := registrationWithCode(cfg, issued).registrationChallenge()
+	initial := registrationWithEmailPrompt(cfg, issued)
+	cfg.Store = &MemoryStore{record: initial}
+	available := false
 	cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Path != registrationPath {
-			t.Fatal("unexpected request during prompt retry")
+		if !available {
+			return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "registration_unavailable"}), nil
 		}
-		if _, err := cfg.Store.Update(ctx, func(current Record) (Record, error) {
-			current.Registration = &RegistrationStep{Challenge: delivery}
-			return current, nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return accountReply(t, http.StatusServiceUnavailable, fault{Kind: "registration_unavailable"}), nil
+		return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: initial.registrationChallenge()}), nil
 	})
 	s := testService(t, cfg)
 	_, err := s.RefreshOnce(ctx)
 	current, _ := s.Snapshot()
-	if err == nil || current.Recovery != EnterEmailCode || current.RegistrationCodeRevision != delivery.DeliveryRevision {
-		t.Fatalf("late pause displaced the new delivery: err=%v recovery=%s", err, current.Recovery)
+	receipt := ResolveCommandFailure(err, current)
+	if receipt.Recovery != RetryLater {
+		t.Fatal(receipt.Recovery)
+	}
+	available = true
+	if outcome, err := s.RefreshOnce(ctx); err != nil || outcome != RefreshNeedsEmail {
+		t.Fatal(outcome, err)
+	}
+	current, _ = s.Snapshot()
+	if next := receipt.FollowUp(current); next.Feedback != FeedbackRetired || next.Recovery != "" || next != ResolveCommandFailure(err, current) {
+		t.Fatalf("obsolete pause survived policy recovery: %+v", next)
 	}
 }
 

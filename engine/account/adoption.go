@@ -124,8 +124,11 @@ func (record Record) registrationChallenge() Challenge {
 
 // The snapshot of an earlier command remains independent of these live options.
 type accountWorkflow struct {
-	profile      profileWorkflow
-	issuance     registrationIssuance
+	profile  profileWorkflow
+	issuance registrationIssuance
+	// Delivery availability is local to this step. Cached prompts and code
+	// retries provide no evidence that the authority can send mail again.
+	mailPause    Failure
 	verification verificationWorkflow
 	// The selected record remains the durable baseline for an unsaved rename.
 	confirmedUsername string
@@ -138,6 +141,7 @@ func (service *Service) replaceRecordLocked(record Record) {
 	workflow := &service.workflow
 	if !previous.sameRegistrationStep(record) {
 		workflow.issuance = registrationIssuance{}
+		workflow.mailPause = Failure{}
 	}
 	if !previous.sameDevice(record) {
 		workflow.profile = profileWorkflow{}
