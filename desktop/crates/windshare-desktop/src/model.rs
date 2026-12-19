@@ -143,6 +143,7 @@ pub enum Action {
     Navigate(Page),
     Filter(Filter),
     TransferFilter(crate::transfers::TransferFilter),
+    ViewDownloadResults,
     ClearCompletedTransfers,
     NewShare,
     SelectFiles,

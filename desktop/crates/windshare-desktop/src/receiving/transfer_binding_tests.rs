@@ -118,7 +118,7 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
     assert_eq!(
         transfer_to_entry_badge(&conflict),
         Some(EntryTransferBadge::NeedsRedownload {
-            operation_id: "dl-conflict".into(),
+            operation_id: "dl-conflict",
         })
     );
 
@@ -129,7 +129,7 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
     assert_eq!(
         transfer_to_entry_badge(&paused_conflict),
         Some(EntryTransferBadge::NeedsRedownload {
-            operation_id: "dl-paused".into(),
+            operation_id: "dl-paused",
         })
     );
 
@@ -177,7 +177,7 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
     assert_eq!(
         transfer_to_entry_badge(&drift_partial_dir),
         Some(EntryTransferBadge::NeedsNewLink {
-            reveal_target: Some("/tmp/photos".into()),
+            reveal_target: Some("/tmp/photos"),
         })
     );
 
@@ -201,14 +201,14 @@ fn entry_badge_surfaces_needs_redownload_for_conflict_and_hides_cancelled_or_sto
     assert_eq!(
         host_entry_transfer_badge(&model, &session, "a.bin"),
         Some(EntryTransferBadge::NeedsRedownload {
-            operation_id: "dl-conflict".into(),
+            operation_id: "dl-conflict",
         })
     );
     let indexed = host_entry_transfer_badges(&model, &session);
     assert_eq!(
         indexed.get("a.bin"),
         Some(&EntryTransferBadge::NeedsRedownload {
-            operation_id: "dl-conflict".into(),
+            operation_id: "dl-conflict",
         })
     );
 }
@@ -254,7 +254,7 @@ fn host_entry_transfer_badges_preserves_priority_and_share_scope() {
     assert_eq!(indexed.get("a.bin"), Some(&EntryTransferBadge::Downloading));
     assert_eq!(indexed.get("b.bin"), None);
     assert_eq!(
-        indexed.get("a.bin").cloned(),
+        indexed.get("a.bin").copied(),
         host_entry_transfer_badge(&model, &session, "a.bin")
     );
 }

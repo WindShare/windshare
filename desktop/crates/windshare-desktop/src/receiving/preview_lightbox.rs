@@ -298,12 +298,12 @@ impl Desktop {
             )
     }
 
-    fn lightbox_transfer_badge(
+    fn lightbox_transfer_badge<'a>(
         &self,
-        model: &Model,
+        model: &'a Model,
         session: Option<&ReceiveSession>,
         preview: &ActiveReceivePreview,
-    ) -> Option<EntryTransferBadge> {
+    ) -> Option<EntryTransferBadge<'a>> {
         let session = session?;
         if preview.is_inline() {
             let transfer = self.find_inline_single_file_transfer(model, session)?;
@@ -315,12 +315,13 @@ impl Desktop {
     fn lightbox_primary_action(
         session: Option<&ReceiveSession>,
         preview: &ActiveReceivePreview,
-        badge: Option<EntryTransferBadge>,
+        badge: Option<EntryTransferBadge<'_>>,
         inline_source_changed: bool,
         locale: Language,
         cx: &Context<Self>,
     ) -> Button {
-        if let Some(EntryTransferBadge::Downloaded { reveal_target }) = badge {
+        if let Some(EntryTransferBadge::Downloaded { reveal_target, .. }) = badge {
+            let reveal_target = reveal_target.to_owned();
             return Button::new("preview-open-folder", locale.text(Text::OpenFolder))
                 .icon(Icon::Folder)
                 .style(ButtonStyle::Secondary)
@@ -343,6 +344,7 @@ impl Desktop {
                 .tooltip(locale.text(Text::SourceChangedNeedsNewLink));
         }
         if let Some(EntryTransferBadge::Paused { operation_id }) = badge {
+            let operation_id = operation_id.to_owned();
             let can_resume = session.is_some_and(ReceiveSession::can_download);
             let inline_origin = preview.is_inline();
             return Button::new("preview-resume", locale.text(Text::Resume))
@@ -360,9 +362,10 @@ impl Desktop {
                 }));
         }
         if let Some(EntryTransferBadge::ReviewFiles { operation_id }) = badge {
-            return Self::review_files_button(&operation_id, cx);
+            return Self::review_files_button(operation_id, cx);
         }
         if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = badge {
+            let operation_id = operation_id.to_owned();
             let can_redownload = session.is_some_and(ReceiveSession::can_download);
             let inline_origin = preview.is_inline();
             return Button::new("preview-redownload", locale.text(Text::Redownload))

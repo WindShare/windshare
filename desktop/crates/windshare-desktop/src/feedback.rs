@@ -483,10 +483,12 @@ impl Desktop {
         to: Page,
         cx: &mut Context<Self>,
     ) {
-        if let Some(ToastAction::Dispatch(_, _, Action::Navigate(target))) =
-            self.feedback.toast().and_then(|toast| toast.action)
-            && target == to
-        {
+        let destination = match self.feedback.toast().and_then(|toast| toast.action) {
+            Some(ToastAction::Dispatch(_, _, Action::Navigate(page))) => Some(page),
+            Some(ToastAction::Dispatch(_, _, Action::ViewDownloadResults)) => Some(Page::Transfers),
+            _ => None,
+        };
+        if destination == Some(to) {
             self.clear_toast();
         }
         if let Some((id, scope)) = self.feedback.clear_error_on_navigate(from, to) {

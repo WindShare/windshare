@@ -21,6 +21,29 @@ enum DownloadFeedback<'a> {
 }
 
 impl<'a> DownloadFeedback<'a> {
+    fn toast(self) -> Option<(ToastMessage, ToastAction)> {
+        let view = |action| ToastAction::Dispatch(Text::ViewTransfers, Icon::Activity, action);
+        let message = match self {
+            Self::None => return None,
+            Self::Single(DownloadNotice::Completed(target)) => {
+                return Some((
+                    Text::DownloadCompletedToast.into(),
+                    ToastAction::RevealReceived(target.into()),
+                ));
+            }
+            Self::Single(DownloadNotice::Started) => {
+                return Some((
+                    Text::DownloadStartedToast.into(),
+                    view(Action::Navigate(Page::Transfers)),
+                ));
+            }
+            Self::Single(DownloadNotice::Partial) => Text::DownloadPartialToast.into(),
+            Self::Single(DownloadNotice::Failed) => Text::DownloadFailedToast.into(),
+            Self::Summary(summary) => ToastMessage::DownloadSummary(summary),
+        };
+        Some((message, view(Action::ViewDownloadResults)))
+    }
+
     // The host sorts rows by urgency. A later row must not hide an earlier failure.
     // Only a lone completion has an unambiguous folder to reveal.
     fn include(&mut self, notice: DownloadNotice<'a>) {
@@ -34,6 +57,31 @@ impl<'a> DownloadFeedback<'a> {
                 *self = Self::Summary(summary);
             }
             Self::Summary(summary) => summary.include(notice),
+        }
+    }
+}
+
+/// Visibility decides whether to send the whole batch. Filtering individual tasks
+/// first could turn a mixed outcome into a misleading single success.
+#[derive(Default)]
+struct DownloadBatch<'a> {
+    results: Vec<&'a ReceiveTransfer>,
+    feedback: DownloadFeedback<'a>,
+}
+
+impl<'a> DownloadBatch<'a> {
+    fn include(&mut self, transfer: &'a ReceiveTransfer, notice: DownloadNotice<'a>) {
+        if notice != DownloadNotice::Started {
+            self.results.push(transfer);
+        }
+        self.feedback.include(notice);
+    }
+
+    fn notification(self, shown: impl FnOnce(&[&ReceiveTransfer]) -> bool) -> DownloadFeedback<'a> {
+        if !self.results.is_empty() && shown(&self.results) {
+            DownloadFeedback::None
+        } else {
+            self.feedback
         }
     }
 }
@@ -58,81 +106,50 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut feedback = DownloadFeedback::default();
+        let mut batch = DownloadBatch::default();
         transitions.observe(previous, current, |transfer, change| match change {
             ReceiveChange::DiscardPrompt(prompt) => {
                 self.prompt_refused_discard(transfer, prompt, window, cx);
             }
-            ReceiveChange::Download(notice) => {
-                if self.should_notify_transfer(current, transfer, notice) {
-                    feedback.include(notice);
-                }
-            }
+            ReceiveChange::Download(DownloadNotice::Started)
+                if matches!(self.page, Page::Transfers | Page::Receive)
+                    || self.receive_ui.inline_transfer_op.as_ref()
+                        == Some(&transfer.operation_id) => {}
+            ReceiveChange::Download(notice) => batch.include(transfer, notice),
         });
-        let message = match feedback {
-            DownloadFeedback::None => return,
-            DownloadFeedback::Single(DownloadNotice::Completed(target)) => {
-                self.notify_with_action(
-                    Text::DownloadCompletedToast,
-                    Some(ToastAction::RevealReceived(target.into())),
-                    cx,
-                );
-                return;
-            }
-            DownloadFeedback::Single(DownloadNotice::Started) => Text::DownloadStartedToast.into(),
-            DownloadFeedback::Single(DownloadNotice::Partial) => Text::DownloadPartialToast.into(),
-            DownloadFeedback::Single(DownloadNotice::Failed) => Text::DownloadFailedToast.into(),
-            DownloadFeedback::Summary(summary) => {
-                tracing::debug!(
-                    event = "desktop.download_results_grouped",
-                    session_id = ?current.session_id,
-                    revision = current.revision,
-                    completed = summary.completed,
-                    partial = summary.partial,
-                    failed = summary.failed,
-                );
-                ToastMessage::DownloadSummary(summary)
-            }
+        let feedback = batch.notification(|results| {
+            let shown = self.overlays.is_empty()
+                && match self.page {
+                    Page::Transfers => self
+                        .transfer_filter
+                        .shows_results(&current.receives, results),
+                    Page::Receive => self.receive_shows_results(current, results, cx),
+                    _ => false,
+                };
+            tracing::debug!(
+                event = "desktop.download_results_visibility",
+                session_id = ?current.session_id,
+                revision = current.revision,
+                page = ?self.page,
+                overlay_depth = self.overlays.len(),
+                results = results.len(),
+                shown,
+            );
+            shown
+        });
+        let Some((message, action)) = feedback.toast() else {
+            return;
         };
-        self.notify_with_action(
-            message,
-            Some(ToastAction::Dispatch(
-                Text::ViewTransfers,
-                Icon::Activity,
-                Action::Navigate(Page::Transfers),
-            )),
-            cx,
-        );
-    }
-
-    fn should_notify_transfer(
-        &self,
-        current: &Model,
-        transfer: &ReceiveTransfer,
-        notice: DownloadNotice<'_>,
-    ) -> bool {
-        if self.page == Page::Transfers {
-            return false;
+        if let ToastMessage::DownloadSummary(summary) = message {
+            tracing::debug!(
+                event = "desktop.download_results_grouped",
+                session_id = ?current.session_id,
+                revision = current.revision,
+                completed = summary.completed,
+                partial = summary.partial,
+                failed = summary.failed,
+            );
         }
-        if notice == DownloadNotice::Started {
-            return self.page != Page::Receive
-                && self.receive_ui.inline_transfer_op.as_ref() != Some(&transfer.operation_id);
-        }
-        if self.page != Page::Receive || !self.overlays.is_empty() {
-            return true;
-        }
-        let Some(session) = &current.receive_session else {
-            return true;
-        };
-        if session.single_file.is_some() {
-            return self
-                .find_inline_single_file_transfer(current, session)
-                .is_none_or(|inline| inline.operation_id != transfer.operation_id);
-        }
-        session.share_instance.is_empty()
-            || session.share_instance != transfer.share_instance
-            || self
-                .receive_ui
-                .is_dock_transfer_dismissed(&transfer.operation_id)
+        self.notify_with_action(message, Some(action), cx);
     }
 }

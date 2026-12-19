@@ -187,7 +187,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
     assert_eq!(
         host_entry_transfer_badge(&model, &session, "docs/a.txt"),
         Some(EntryTransferBadge::Paused {
-            operation_id: "paused-a".into()
+            operation_id: "paused-a"
         })
     );
     assert_eq!(

@@ -133,6 +133,10 @@ impl Desktop {
             }
             Action::Filter(filter) => self.filter = filter,
             Action::TransferFilter(filter) => self.transfer_filter = filter,
+            Action::ViewDownloadResults => {
+                self.transfer_filter = crate::transfers::TransferFilter::All;
+                self.navigate(Page::Transfers, window, cx);
+            }
             Action::ClearCompletedTransfers => self.clear_completed_native_receives(cx),
             Action::ToggleGrid => self.grid = !self.grid,
             Action::Detail(id) => self.open_overlay(Overlay::Detail(id), window, cx),
