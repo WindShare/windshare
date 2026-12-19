@@ -85,6 +85,68 @@ fn single_path_download(path: &str) -> ReceiveDownloadInput {
 }
 
 #[test]
+fn completed_snapshot_before_download_reply_reports_each_attempt_once() {
+    use crate::{DownloadNotice, ReceiveChange, ReceiveTransitions};
+    use serde_json::json;
+
+    for (state, expected) in [
+        ("completed", DownloadNotice::Completed("folder")),
+        ("partial", DownloadNotice::Partial),
+        ("failed", DownloadNotice::Failed),
+    ] {
+        let (controller, receiver) = test_controller();
+        let mut pending = BTreeMap::new();
+        seed_receive_session(&controller, &mut pending, &json!([]));
+        let op = controller
+            .receive_download(single_path_download("a.bin"))
+            .unwrap();
+        pending.insert(
+            1,
+            Request {
+                id: "1".into(),
+                command: receiver.try_recv().unwrap(),
+            },
+        );
+        let queued = controller.model();
+        let snapshot = json!({"session_id":"session-1","revision":2,"shares":[],"receives":[{
+            "operation_id":op, "state":state, "attempt":1, "started_attempt":1,
+            "destination_root":"folder", "name":"a.bin"
+        }]});
+        receive(
+            &controller.shared,
+            &mut pending,
+            &json!({"version":1, "snapshot":snapshot}).to_string(),
+        )
+        .unwrap();
+        let reconnected = controller.model();
+        let reply = json!({"version":1, "id":"1", "download_transfer_id":op, "snapshot":snapshot})
+            .to_string();
+        receive(&controller.shared, &mut pending, &reply).unwrap();
+        let confirmed = controller.model();
+        assert_eq!(reconnected.revision, confirmed.revision);
+        receive(&controller.shared, &mut pending, &reply).unwrap();
+        let replayed = controller.model();
+
+        for frames in [
+            vec![&queued, &confirmed, &replayed],
+            vec![&queued, &reconnected, &reconnected, &confirmed, &replayed],
+        ] {
+            let mut transitions = ReceiveTransitions::default();
+            let mut count = 0;
+            for pair in frames.windows(2) {
+                transitions.observe(pair[0], pair[1], |row, change| {
+                    assert_eq!(row.operation_id, op);
+                    assert_eq!(change, ReceiveChange::Download(expected));
+                    assert!(pair[1].pending_receive_starts.is_empty());
+                    count += 1;
+                });
+            }
+            assert_eq!(count, 1, "{state}");
+        }
+    }
+}
+
+#[test]
 fn rejected_download_binds_the_blocker_without_claiming_a_launch_or_rebinding_on_replay() {
     let (controller, receiver) = test_controller();
     let mut pending = BTreeMap::new();
@@ -406,10 +468,10 @@ fn concurrent_receive_fences_survive_unrelated_snapshots_and_release_per_reply()
     });
     receive(&controller.shared, &mut pending, &ack_a.to_string()).unwrap();
     let after_a = controller.model();
-    assert_eq!(
-        after_a.action_events.latest().unwrap().result,
-        Ok(crate::ActionAck::Download { transfer_id: op_a })
-    );
+    assert!(matches!(
+        &after_a.action_events.latest().unwrap().result,
+        Ok(crate::ActionAck::Download { transfer_id, .. }) if transfer_id == &op_a
+    ));
     assert!(!after_a.has_pending_receive_start("inst-a", "a.bin"));
     assert!(after_a.has_pending_receive_start("inst-a", "b.bin"));
     assert_eq!(after_a.receives.len(), 1);

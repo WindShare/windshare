@@ -13,8 +13,9 @@ mod config_failure;
 mod connection;
 mod feedback;
 pub use feedback::{
-    ActionAck, ActionEvent, ActionEvents, ActionRejection, DownloadOrigin, HostAction,
-    ReceiveBlocker, RefreshFailure, RefreshFailureId, RefreshFailures, RefreshSource,
+    ActionAck, ActionEvent, ActionEvents, ActionRejection, DownloadNotice, DownloadOrigin,
+    HostAction, ReceiveBlocker, ReceiveChange, ReceiveTransitions, RefreshFailure,
+    RefreshFailureId, RefreshFailures, RefreshSource,
 };
 mod model;
 mod preview;

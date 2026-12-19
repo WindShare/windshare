@@ -13,8 +13,8 @@ use std::{
 };
 use windshare_host::{
     AccountProfile, AccountState, AccountStatus, AccountView, Allowance, Connection, Controller,
-    Model, Nickname, RelayMode, RelayPreferences, SavedRelay, ShareState as HostShareState,
-    StopOutcome,
+    Model, Nickname, ReceiveTransitions, RelayMode, RelayPreferences, SavedRelay,
+    ShareState as HostShareState, StopOutcome,
 };
 use windshare_ui::Icon;
 
@@ -267,14 +267,16 @@ impl Desktop {
             let _ = weak.update(cx, |this, cx| this.request_quit(window, cx));
             false
         });
-        HostStore::observe_in(host, window, cx, |this, change, window, cx| {
-            this.on_host_changed(change, window, cx);
+        let mut transitions = ReceiveTransitions::default();
+        HostStore::observe_in(host, window, cx, move |this, change, window, cx| {
+            this.on_host_changed(change, &mut transitions, window, cx);
         })
     }
 
     fn on_host_changed(
         &mut self,
         change: &HostChange,
+        transitions: &mut ReceiveTransitions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -311,7 +313,7 @@ impl Desktop {
         {
             self.refresh_retained_receives(cx);
         }
-        self.notify_receive_transitions(previous_model, model, window, cx);
+        self.notify_receive_transitions(transitions, previous_model, model, window, cx);
         if self
             .account_ui
             .background_login_changed(previous_model, model)

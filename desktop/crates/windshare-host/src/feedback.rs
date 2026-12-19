@@ -6,7 +6,9 @@ use std::{
 };
 
 mod refresh;
+mod transitions;
 pub use refresh::{RefreshFailure, RefreshFailureId, RefreshFailures, RefreshSource};
+pub use transitions::{DownloadNotice, ReceiveChange, ReceiveTransitions};
 
 /// A one-item checkbox selection and a quick download can have identical
 /// wire payloads. Only the first belongs to an editable selection.
@@ -66,7 +68,11 @@ impl HostAction {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ActionAck {
     Accepted,
-    Download { transfer_id: String },
+    Download {
+        /// Local launch awaiting this receipt, even if the host reused another row.
+        pending_id: u64,
+        transfer_id: String,
+    },
 }
 
 /// The matching row can outlive the browser that requested the download.
@@ -151,12 +157,20 @@ impl ActionEvents {
 
     /// A transfer can have a different ID from the command when the host reuses an existing row.
     pub fn accepted_downloads_since(&self, previous: &Self) -> impl Iterator<Item = (&str, &str)> {
+        self.download_receipts_since(previous)
+            .map(|(session, transfer, _)| (session, transfer))
+    }
+
+    fn download_receipts_since(&self, previous: &Self) -> impl Iterator<Item = (&str, &str, u64)> {
         self.since(previous)
             .filter_map(|event| match (&event.action, &event.result) {
                 (
                     HostAction::Download { session_id, .. },
-                    Ok(ActionAck::Download { transfer_id }),
-                ) => Some((session_id.as_str(), transfer_id.as_str())),
+                    Ok(ActionAck::Download {
+                        transfer_id,
+                        pending_id,
+                    }),
+                ) => Some((session_id.as_str(), transfer_id.as_str(), *pending_id)),
                 _ => None,
             })
     }

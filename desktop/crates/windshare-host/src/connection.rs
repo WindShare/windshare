@@ -286,8 +286,11 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
         && let Some(request) = &command
     {
         let ack = match (request, message.download_transfer_id) {
-            (Command::ReceiveDownload { .. }, Some(transfer_id)) => {
-                crate::ActionAck::Download { transfer_id }
+            (Command::ReceiveDownload { pending_id, .. }, Some(transfer_id)) => {
+                crate::ActionAck::Download {
+                    pending_id: *pending_id,
+                    transfer_id,
+                }
             }
             _ => crate::ActionAck::Accepted,
         };

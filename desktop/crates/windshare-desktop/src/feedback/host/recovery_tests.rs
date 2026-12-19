@@ -66,6 +66,7 @@ fn redownload_retires_only_its_blocked_launch_even_if_preparation_was_skipped() 
             sequence: 3,
             action: download("third"),
             result: Ok(ActionAck::Download {
+                pending_id: 3,
                 transfer_id: "c".into(),
             }),
         },
@@ -129,6 +130,7 @@ fn retry_from_another_entry_point_needs_a_real_start_and_can_finish_immediately(
             sequence: 2,
             action: download("new"),
             result: Ok(ActionAck::Download {
+                pending_id: 2,
                 transfer_id: "a".into(),
             }),
         },

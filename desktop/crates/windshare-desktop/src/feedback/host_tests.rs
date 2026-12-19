@@ -53,6 +53,7 @@ fn accepted(sequence: u64, action: HostAction) -> ActionEvent {
         sequence,
         result: Ok(match &action {
             HostAction::Download { operation_id, .. } => ActionAck::Download {
+                pending_id: sequence,
                 transfer_id: operation_id.clone(),
             },
             _ => ActionAck::Accepted,
