@@ -97,6 +97,14 @@ export const zhCN = {
   loadedNodes: '已加载节点',
   networkOverview: '网络概览',
   serviceActivity: '后台 API',
+  relayTrends: '中转趋势',
+  peakEgress: '最高出口带宽',
+  peakSessions: '最高会话数',
+  admissionRefusals: '接入拒绝',
+  noRelaySamples: '此时段暂无中转心跳',
+  noSample: '无样本',
+  relaySources: (reports: number, intervals: number) => `会话来自 ${number.format(reports)} 个节点 · 带宽与拒绝来自 ${number.format(intervals)} 个节点`,
+  relayTrendScope: '按心跳接收时间统计。每分钟汇总各节点最后上报的会话数和最近有效区间的平均带宽，拒绝次数按区间累加。虚线表示无样本。',
   activityWindow: (minutes: number) => `近 ${number.format(minutes)} 分钟`,
   sinceStart: (minutes: number, seconds: number) => {
     if (!minutes && !seconds) return '刚刚启动'

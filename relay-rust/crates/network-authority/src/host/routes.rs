@@ -241,7 +241,14 @@ pub fn dispatch(
             serde_json::json!({})
         }
         Api::Revocations => serde_json::to_value(authority.revocations(bytes)?)?,
-        Api::Usage => serde_json::to_value(authority.usage(bytes)?)?,
+        Api::Usage => {
+            let outcome = authority.usage(bytes)?;
+            let response = Response::from_json(&outcome.reply).map_err(failure)?;
+            return Ok(match outcome.relay {
+                Some(sample) => Reply::RelayStatus(response, sample),
+                None => Reply::Standard(response),
+            });
+        }
         Api::NodeBlocks => serde_json::to_value(authority.block_page(bytes)?)?,
     };
     Ok(Reply::Standard(

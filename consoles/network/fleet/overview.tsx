@@ -6,6 +6,7 @@ import { networkCopy } from '../locales'
 import type { LoadInterval, ReceivedSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric } from './metrics'
+import { RelayActivity } from './relay-activity'
 import { PublicationAlerts, ServiceActivity } from './service'
 import { ZoneCoverage } from './zone-coverage'
 
@@ -87,6 +88,7 @@ export function FleetOverview({ summary, snapshot }: {
         </div>)}
       </dl>}
       {relays > 0 && <ZoneCoverage zones={summary.zones} complete={complete} />}
+      <RelayActivity activity={activity} relays={relays} />
       <ServiceActivity activity={activity} directory={directory} />
     </div>
   </>

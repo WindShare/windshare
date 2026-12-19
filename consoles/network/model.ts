@@ -192,7 +192,17 @@ interface RequestCounts {
   challenges: number
   other_4xx: number
 }
+interface RelayMinute {
+  reporting_relays: number
+  active_sessions: number
+  intervals: {
+    sampled_relays: number
+    egress_bps: number
+    admission_refusals: number
+  } | null
+}
 export interface ActivityMinute {
+  relay?: RelayMinute
   first_second: number
   last_second: number
   requests: number

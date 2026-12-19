@@ -406,7 +406,7 @@ fn status_batch(
     trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), node)
 }
 fn reply(authority: &mut Authority<Memory, Clock>, bytes: &[u8]) -> ReportResult {
-    let response = authority.usage(bytes).unwrap();
+    let response = authority.usage(bytes).unwrap().reply;
     let body = URL_SAFE_NO_PAD.decode(response.body).unwrap();
     serde_json::from_slice::<Reply<ReportResult>>(
         trust::verify(RESPONSE_DOMAIN, &body, &authority.signing.generation.key).unwrap(),

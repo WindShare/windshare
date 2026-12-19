@@ -172,6 +172,9 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(fleet.activity.accounts_created, 1, 'a registration retry must not count twice');
   assert.equal(fleet.activity.total.requests, 6);
   const minutes = fleet.activity.minutes.filter(Boolean);
+  assert.deepEqual(minutes.flatMap(minute => minute.relay ?? []), [
+    { reporting_relays: 1, active_sessions: 0, intervals: null },
+  ]);
   for (const key of ['requests', 'server_errors', 'rate_limited', 'accounts_created']) {
     const total = key === 'accounts_created' ? fleet.activity.accounts_created : fleet.activity.total[key];
     assert.equal(minutes.reduce((sum, minute) => sum + minute[key], 0), total);

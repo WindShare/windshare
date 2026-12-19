@@ -253,6 +253,7 @@ impl DurableObject for NetworkAuthority {
         if let Some(service) = endpoint.service() {
             let outcome = match &result {
                 Ok(Reply::AccountCreated(_)) => Outcome::AccountCreated,
+                Ok(Reply::RelayStatus(_, sample)) => Outcome::RelayStatus(*sample),
                 Ok(Reply::Standard(response)) => Outcome::Response(response.status_code()),
                 Err(_) => Outcome::HandlerError,
             };
@@ -262,7 +263,9 @@ impl DurableObject for NetworkAuthority {
                 .record(now_seconds(), service, outcome);
         }
         result.map(|reply| match reply {
-            Reply::Standard(response) | Reply::AccountCreated(response) => response,
+            Reply::Standard(response)
+            | Reply::AccountCreated(response)
+            | Reply::RelayStatus(response, _) => response,
         })
     }
 

@@ -1,3 +1,7 @@
+#[path = "relay_history.rs"]
+mod relay_history;
+
+use relay_history::{RelayHistory, RelayMinute};
 use serde::Serialize;
 
 const WINDOW_MINUTES: usize = 15;
@@ -31,6 +35,7 @@ const SERVICES: [Service; 6] = [
 #[derive(Clone, Copy)]
 pub enum Outcome {
     AccountCreated,
+    RelayStatus(crate::RelaySample),
     Response(u16),
     HandlerError,
 }
@@ -72,6 +77,8 @@ struct ServiceReport {
 struct Minute {
     first_second: u64,
     last_second: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay: Option<RelayMinute>,
     requests: u32,
     server_errors: u32,
     rate_limited: u32,
@@ -113,6 +120,7 @@ pub struct Report {
 pub struct Activity {
     started_at: u64,
     buckets: Box<[Bucket]>,
+    relays: RelayHistory,
 }
 
 impl Activity {
@@ -120,6 +128,7 @@ impl Activity {
         Self {
             started_at: now,
             buckets: vec![Bucket::default(); WINDOW_SECONDS].into_boxed_slice(),
+            relays: RelayHistory::new(),
         }
     }
 
@@ -135,6 +144,10 @@ impl Activity {
         counts.requests = counts.requests.saturating_add(1);
         let counter = match outcome {
             Outcome::AccountCreated => &mut bucket.accounts_created,
+            Outcome::RelayStatus(sample) => {
+                self.relays.record(sample);
+                return;
+            }
             Outcome::Response(429) => &mut counts.rate_limited,
             Outcome::Response(428) => &mut counts.challenges,
             Outcome::Response(400..=499) => &mut counts.other_4xx,
@@ -183,6 +196,7 @@ impl Activity {
                 .saturating_add(minute.accounts_created);
             *slot = Some(minute);
         }
+        self.relays.summarize(&mut report.minutes);
         for row in &report.services {
             report.total.add(row.counts);
         }

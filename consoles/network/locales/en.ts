@@ -96,6 +96,14 @@ export const en = {
   loadedNodes: 'Loaded nodes',
   networkOverview: 'Network overview',
   serviceActivity: 'Service API',
+  relayTrends: 'Relay trends',
+  peakEgress: 'Peak egress',
+  peakSessions: 'Peak sessions',
+  admissionRefusals: 'Refusals',
+  noRelaySamples: 'No relay heartbeats in this window',
+  noSample: 'No sample',
+  relaySources: (reports: number, intervals: number) => `Reporting relays ${number.format(reports)} · Valid intervals from ${number.format(intervals)}`,
+  relayTrendScope: 'Each minute sums the latest session count and valid average rate per relay. Refusals count all valid intervals received that minute. Dashed lines indicate missing samples.',
   activityWindow: (minutes: number) => `Last ${number.format(minutes)} min`,
   sinceStart: (minutes: number, seconds: number) => {
     if (!minutes && !seconds) return 'Just started'

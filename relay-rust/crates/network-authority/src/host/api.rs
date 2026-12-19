@@ -8,6 +8,7 @@ use worker::Response;
 pub(super) enum Reply {
     Standard(Response),
     AccountCreated(Response),
+    RelayStatus(Response, crate::RelaySample),
 }
 
 impl Endpoint {

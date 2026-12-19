@@ -1,6 +1,7 @@
 use crate::{
-    Authority, Environment, Fault, Node, NodeHeartbeat, Store,
+    Authority, Environment, Fault, LoadInterval, Node, NodeHeartbeat, Store,
     accounts::DailyUsageRecord,
+    fleet::{NodeState, topology::Role},
     store::{key, load, save},
 };
 use anyhow::{Result, anyhow, ensure};
@@ -22,8 +23,27 @@ use windshare_relay_access::{
     },
 };
 
+/// Only the signed reply goes on the wire. Publish the sample after storage commits.
+#[derive(Debug)]
+pub struct UsageOutcome {
+    pub reply: SignedReply,
+    pub relay: Option<RelaySample>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RelaySample {
+    pub node: [u8; 32],
+    pub created_at: u64,
+    pub reported_at: u64,
+    pub active_sessions: u64,
+    pub interval: Option<LoadInterval>,
+}
+
 enum ReportingNode {
-    Enrolled(NodePolicy),
+    Enrolled {
+        policy: NodePolicy,
+        enabled_relay: bool,
+    },
     Retired(NodePolicy),
 }
 
@@ -47,7 +67,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     /// # Errors
     /// Refuses unauthenticated nodes, out-of-order usage sequences, invalid records,
     /// or storage failures.
-    pub fn usage(&mut self, signed: &[u8]) -> Result<SignedReply> {
+    pub fn usage(&mut self, signed: &[u8]) -> Result<UsageOutcome> {
         let batch: Batch = parse_signed(signed)?;
         let now = self.environment.now();
         ensure!(batch.valid(), Fault::Invalid);
@@ -77,8 +97,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
             );
             return Err(Fault::Invalid.into());
         }
-        let policy = match reporting {
-            ReportingNode::Enrolled(policy) => policy,
+        let (policy, enabled_relay) = match reporting {
+            ReportingNode::Enrolled {
+                policy,
+                enabled_relay,
+            } => (policy, enabled_relay),
             ReportingNode::Retired(policy) => {
                 // An offline node may first learn of an early cutoff after removal.
                 // Give it the final policy without granting access to any user records,
@@ -112,10 +135,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         acknowledged_seq: self.usage_cursor_seq(&batch.node)?,
                     },
                 };
-                return self.sign_reply(RESPONSE_DOMAIN, batch.node, batch.id, now, reply);
+                return Ok(UsageOutcome {
+                    reply: self.sign_reply(RESPONSE_DOMAIN, batch.node, batch.id, now, reply)?,
+                    relay: None,
+                });
             }
         };
 
+        let mut relay = None;
         let result = match batch.body {
             ReportBody::EntitlementLookup { accounts } => {
                 self.entitlement_lookup(batch.node, batch.id, &accounts, now)?
@@ -139,7 +166,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 )?;
                 // Queued accounting batches can outlive several policy revisions.
                 // Only the signed status round trip can acknowledge a drain.
-                self.record_heartbeat(
+                let report = self.record_heartbeat(
                     batch.node,
                     NodeHeartbeat {
                         created_at: batch.created_at,
@@ -148,10 +175,22 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         load,
                     },
                 )?;
+                if enabled_relay && report.heartbeat.reported_at == now {
+                    relay = Some(RelaySample {
+                        node: batch.node,
+                        created_at: batch.created_at,
+                        reported_at: now,
+                        active_sessions: report.heartbeat.load.active_sessions,
+                        interval: report.interval,
+                    });
+                }
                 status
             }
         };
-        self.sign_reply(RESPONSE_DOMAIN, batch.node, batch.id, now, result)
+        Ok(UsageOutcome {
+            reply: self.sign_reply(RESPONSE_DOMAIN, batch.node, batch.id, now, result)?,
+            relay,
+        })
     }
 
     /// # Errors
@@ -206,7 +245,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         ensure!(
             matches!(
                 self.authenticate_node(issuer, node, domain, signed)?,
-                ReportingNode::Enrolled(_)
+                ReportingNode::Enrolled { .. }
             ),
             Fault::Denied {
                 reason: "node_unregistered".into()
@@ -224,7 +263,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
     ) -> Result<ReportingNode> {
         ensure!(issuer == self.signing.generation.issuer, Fault::Invalid);
         let reporter = if let Some(enrolled) = load::<Node>(&self.store, &key("node", &node))? {
-            ReportingNode::Enrolled(enrolled.policy())
+            ReportingNode::Enrolled {
+                policy: enrolled.policy(),
+                // Draining relays can still carry existing sessions.
+                enabled_relay: enrolled.state() != NodeState::Disabled
+                    && enrolled.spec.roles.contains(&Role::Relay),
+            }
         } else {
             let policy =
                 load(&self.store, &key("retired-node", &node))?.ok_or_else(|| Fault::Denied {

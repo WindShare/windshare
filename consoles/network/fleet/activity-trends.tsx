@@ -3,6 +3,7 @@ import type { Locale } from '../../ui/locale'
 import { useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { Activity, ActivityMinute } from '../model'
+import { fleetRate } from './egress'
 import './activity-trends.css'
 
 const SECONDS_PER_MINUTE = 60
@@ -17,37 +18,70 @@ function minuteRange(minute: ActivityMinute, time: Intl.DateTimeFormat, partial:
   return last_second - first_second + 1 < SECONDS_PER_MINUTE ? range + ' · ' + partial : range
 }
 
-function describeMinutes(minutes: Activity['minutes'], locale: Locale) {
+type Kind = 'relay' | 'service'
+type Metric = {
+  key: string
+  label: string
+  read: (minute: ActivityMinute) => number | undefined
+  format?: (value: number) => string
+}
+
+function metrics(kind: Kind, locale: Locale): Metric[] {
+  const t = networkCopy[locale]
+  if (kind === 'service') return [
+    { key: 'requests', label: t.requests, read: m => m.requests },
+    { key: 'server_errors', label: t.serverErrors, read: m => m.server_errors },
+    { key: 'rate_limited', label: t.limited, read: m => m.rate_limited },
+    { key: 'accounts_created', label: t.accountsCreated, read: m => m.accounts_created },
+  ]
+  return [
+    { key: 'egress', label: t.zoneEgress, read: m => m.relay?.intervals?.egress_bps, format: bps => {
+      const { value, unit } = fleetRate(bps, locale)
+      return value + ' ' + unit
+    } },
+    { key: 'sessions', label: t.zoneSessions, read: m => m.relay?.active_sessions },
+    { key: 'refusals', label: t.admissionRefusals, read: m => m.relay?.intervals?.admission_refusals },
+  ]
+}
+
+function describeMinutes(minutes: Activity['minutes'], kind: Kind, locale: Locale) {
   const t = networkCopy[locale]
   const time = new Intl.DateTimeFormat(locale, { timeStyle: 'medium', hourCycle: 'h23' })
   const number = new Intl.NumberFormat(locale)
-  const metrics = [
-    ['requests', t.requests],
-    ['server_errors', t.serverErrors],
-    ['rate_limited', t.limited],
-    ['accounts_created', t.accountsCreated],
-  ] as const
   // A single failure must stay visible even when request counts are orders of magnitude higher.
-  const rows = metrics.map(([key, label]) => ({
-    key, label, peak: Math.max(...minutes.map(minute => minute?.[key] ?? 0)),
+  const rows = metrics(kind, locale).map(metric => ({
+    ...metric, peak: Math.max(...minutes.map(minute => minute ? metric.read(minute) ?? 0 : 0)),
   }))
   return minutes.map(minute => {
     if (!minute) return null
     const range = minuteRange(minute, time, t.partialMinute)
-    const bars = rows.map(({ key, label, peak }) => {
-      const value = minute[key]
+    const bars = rows.map(({ key, label, read, format = number.format, peak }) => {
+      const value = read(minute)
+      if (value === undefined) return { key, label, value: null, height: null }
       const height = value ? Math.max(MIN_BAR_PERCENT, 100 * value / peak) : 0
-      return { key, label, value: number.format(value), height }
+      return { key, label, value: format(value), height }
     })
-    return { range, bars, description: [range, ...bars.map(bar => bar.label + ' ' + bar.value)].join(', ') }
+    const sources = kind === 'relay' && minute.relay
+      ? t.relaySources(minute.relay.reporting_relays, minute.relay.intervals?.sampled_relays ?? 0) : ''
+    const values = bars.map(bar => bar.label + ' ' + (bar.value ?? t.noSample))
+    return { range, bars, sources, description: [range, ...values, sources].filter(Boolean).join(', ') }
   })
 }
 
-export function ActivityTrends({ minutes }: Pick<Activity, 'minutes'>) {
+function TrendBar({ metric, height }: { metric: string; height: number | null }) {
+  return <svg aria-hidden="true" data-metric={metric}>
+    {height
+      ? <rect y={100 - height + '%'} width="100%" height={height + '%'} rx="2" />
+      : <line x2="100%" y1="100%" y2="100%" data-missing={height === null} />}
+  </svg>
+}
+
+export function ActivityTrends({ minutes, kind }: Pick<Activity, 'minutes'> & { kind: Kind }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const group = useId()
-  const columns = useMemo(() => describeMinutes(minutes, locale), [minutes, locale])
+  const columns = useMemo(() => describeMinutes(minutes, kind, locale), [minutes, kind, locale])
+  const title = kind === 'relay' ? t.relayTrends : t.serviceActivity
   const latest = columns.length - 1
   const [selected, setSelected] = useState(latest)
   const [hovered, setHovered] = useState<number | null>(null)
@@ -67,9 +101,13 @@ export function ActivityTrends({ minutes }: Pick<Activity, 'minutes'>) {
   }
 
   return <div className="activity-trends">
-    <div className="trend-heading"><span>{t.perMinute}</span><span>{minute.range}</span></div>
+    <div className="trend-heading">
+      <span>{t.perMinute}</span>
+      {kind === 'relay' && <span className="trend-sources">{minute.sources || t.noSample}</span>}
+      <span>{minute.range}</span>
+    </div>
     <div className="trend-labels">{minute.bars.map(bar => <span key={bar.key}>{bar.label}</span>)}</div>
-    <div className="trend-columns" role="radiogroup" aria-label={t.perMinute}
+    <div className="trend-columns" role="radiogroup" aria-label={title + ' · ' + t.perMinute}
       onPointerMove={scrub} onPointerLeave={() => setHovered(null)}>
       {columns.map((column, index) => column
         ? <label key={index} data-current={index === current}
@@ -77,15 +115,12 @@ export function ActivityTrends({ minutes }: Pick<Activity, 'minutes'>) {
           <input type="radio" name={group} className="sr-only" aria-label={column.description}
             checked={index === checked} onChange={() => { setSelected(index); setHovered(null) }} />
           {column.bars.map(({ key, height }) =>
-            <svg key={key} aria-hidden="true" data-metric={key}>
-              {height > 0
-                ? <rect y={100 - height + '%'} width="100%" height={height + '%'} rx="2" />
-                : <line x2="100%" y1="100%" y2="100%" />}
-            </svg>)}
+            <TrendBar key={key} metric={key} height={height} />)}
         </label>
         : <span key={index} className="trend-missing" title={t.beforeStart} onPointerEnter={() => setHovered(null)} />)}
     </div>
     <div className="trend-values">{minute.bars.map(bar =>
-      <strong key={bar.key} data-errors={bar.key === 'server_errors' && bar.height > 0}>{bar.value}</strong>)}</div>
+      <strong key={bar.key} data-errors={bar.key === 'server_errors' && !!bar.height}
+        data-refusals={bar.key === 'refusals' && !!bar.height}>{bar.value ?? '—'}</strong>)}</div>
   </div>
 }
