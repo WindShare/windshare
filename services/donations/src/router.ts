@@ -21,7 +21,7 @@ import { createNowPaymentsInvoice, type FetchLike } from './providers'
 import {
   formatUsdMinorForInvoice,
   parseCryptoUsdAmount,
-  sanitizeAndTruncatePlainText,
+  parseOptionalBoundedText,
 } from './sanitize'
 import {
   handleAfdianWebhook,
@@ -157,14 +157,13 @@ async function handleCreateCryptoIntent(
     return jsonResponse({ error: 'invalid_amount' }, 400, cors)
   }
 
-  const displayName = sanitizeAndTruncatePlainText(
-    typeof parsed.displayName === 'string' ? parsed.displayName : null,
-    MAX_DISPLAY_NAME_CODEPOINTS,
-  )
-  const message = sanitizeAndTruncatePlainText(
-    typeof parsed.message === 'string' ? parsed.message : null,
-    MAX_MESSAGE_CODEPOINTS,
-  )
+  // Before checkout the donor can still correct the text. Never persist a clipped
+  // contact that would lose its review signal by the time payment is confirmed.
+  const displayName = parseOptionalBoundedText(parsed.displayName, MAX_DISPLAY_NAME_CODEPOINTS)
+  const message = parseOptionalBoundedText(parsed.message, MAX_MESSAGE_CODEPOINTS)
+  if (!displayName.ok || !message.ok) {
+    return jsonResponse({ error: 'invalid_wall_text' }, 400, cors)
+  }
 
   const source = requestSource(request, env.TRUSTED_PROXY_IPS)
   if (!source.ok) {
@@ -177,8 +176,8 @@ async function handleCreateCryptoIntent(
   }
   const created = await getDonationWallStub(env).createCryptoIntent({
     source: source.key,
-    displayName,
-    message,
+    displayName: displayName.value,
+    message: message.value,
     requestedUsdMinor,
     returnOrigin: origin,
     nowSec: deps.nowSec(),

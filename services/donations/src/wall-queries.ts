@@ -13,14 +13,16 @@ import {
   type VisibilityKind,
   type WallVisibility,
 } from './model'
-import type { RankableSupporterEntry } from './ranking'
+import type { RankableSupporterEntry } from './wall/ranking'
+import { JOIN_CONTROLS, stripJoinControls } from './wall/text'
 
 const DEFAULT_ADMIN_PAGE_LIMIT = 50
 const MAX_ADMIN_PAGE_LIMIT = 100
 
-export interface BuiltSqlQuery {
+interface AdminDonationsQuery {
   readonly sql: string
   readonly bindings: readonly unknown[]
+  readonly matchesRow: ((row: Record<string, unknown>) => boolean) | null
 }
 
 export const WALL_SCHEMA_STATEMENTS: readonly string[] = [
@@ -226,15 +228,36 @@ export function rowToRankableSupporterEntry(row: Record<string, unknown>): Ranka
   }
 }
 
-function escapeLikePattern(raw: string): string {
-  return raw.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')
+const ADMIN_SEARCH_COLUMNS = ['display_name', 'message', 'external_id', 'id'] as const
+const ADMIN_SEARCH_TEXT = JOIN_CONTROLS.reduce<string>(
+  (sql, mark) => `REPLACE(${sql}, char(${mark.codePointAt(0)}), '')`,
+  `CONCAT(${ADMIN_SEARCH_COLUMNS.join(', ')})`,
+)
+
+function compileAdminSearch(query?: string) {
+  if (!query) return null
+  const literal = stripJoinControls(query).trim()
+  if (!literal) return null
+
+  // Any match must contain every uncased run (e.g. order digits or Chinese text).
+  // The longest one lets SQLite discard misses before rows cross into JavaScript.
+  const requiredFragment = literal.match(/[^\p{Cased}\s]+/gu)?.sort((a, b) => b.length - a.length)[0]
+
+  // SQLite LOWER is ASCII-only. Unicode simple case folding handles final sigma
+  // even in substrings. Check each field separately so matches cannot span columns.
+  const pattern = new RegExp(RegExp.escape(literal), 'iu')
+  const matchesRow = (row: Record<string, unknown>) => ADMIN_SEARCH_COLUMNS.some(column => {
+    const value = row[column]
+    return typeof value === 'string' && pattern.test(stripJoinControls(value))
+  })
+  return { requiredFragment, matchesRow }
 }
 
 export function buildAdminDonationsQuery(
   cursor: AdminDonationsCursor | null,
   limit: number,
   filter?: AdminDonationsFilter,
-): BuiltSqlQuery {
+): AdminDonationsQuery {
   const clauses: string[] = []
   const bindings: unknown[] = []
 
@@ -246,32 +269,25 @@ export function buildAdminDonationsQuery(
     clauses.push('provider = ?')
     bindings.push(filter.provider)
   }
-  const search = filter?.query?.trim()
-  if (search !== undefined && search.length > 0) {
-    const pattern = `%${escapeLikePattern(search.toLowerCase())}%`
-    clauses.push(
-      `(LOWER(COALESCE(display_name, '')) LIKE ? ESCAPE '\\'`
-      + ` OR LOWER(COALESCE(message, '')) LIKE ? ESCAPE '\\'`
-      + ` OR LOWER(external_id) LIKE ? ESCAPE '\\'`
-      + ` OR LOWER(id) LIKE ? ESCAPE '\\')`,
-    )
-    bindings.push(pattern, pattern, pattern, pattern)
-  }
   if (cursor !== null) {
     clauses.push('((donated_at < ?) OR (donated_at = ? AND id < ?))')
     bindings.push(cursor.donatedAt, cursor.donatedAt, cursor.id)
   }
 
-  const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}\n` : ''
-  bindings.push(limit + 1)
-
-  return {
-    sql: `SELECT ${ADMIN_DONATION_COLUMNS}
-      FROM donations
-      ${whereClause}ORDER BY donated_at DESC, id DESC
-      LIMIT ?`,
-    bindings,
+  const search = compileAdminSearch(filter?.query)
+  if (search?.requiredFragment) {
+    clauses.push(`INSTR(${ADMIN_SEARCH_TEXT}, ?) > 0`)
+    bindings.push(search.requiredFragment)
   }
+
+  const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}\n` : ''
+  const sql = `SELECT ${ADMIN_DONATION_COLUMNS}
+    FROM donations
+    ${whereClause}ORDER BY donated_at DESC, id DESC`
+  // With a text filter the page boundary depends on matches, not candidate rows.
+  if (search) return { sql, bindings, matchesRow: search.matchesRow }
+  bindings.push(limit + 1)
+  return { sql: `${sql} LIMIT ?`, bindings, matchesRow: null }
 }
 
 export function reduceVisibilityCounts(

@@ -17,7 +17,7 @@ import {
   TopSupportersAccumulator,
   selectTopSupporters,
   type RankableSupporterEntry,
-} from './ranking'
+} from './wall/ranking'
 import {
   PUBLIC_WALL_ENTRY_COLUMNS,
   PUBLIC_WALL_RANKABLE_SQL,

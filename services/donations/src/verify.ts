@@ -23,18 +23,17 @@ export interface AfdianOrderRecord {
   readonly donatedAt: number | null
 }
 
-// Ko-fi webhook payload projected without PII or credentials
-// (email and verification_token are intentionally discarded before domain handling).
-export interface KofiWebhookPayload {
+// Only explicit consent allows donor text to leave the provider payload.
+export type KofiWebhookPayload = {
   readonly kofiTransactionId: string
   readonly type: string
   readonly amount: string | number
   readonly currency: string
-  readonly isPublic: boolean
-  readonly fromName: string | null
-  readonly message: string | null
   readonly donatedAt: number | null
-}
+} & (
+  | { readonly isPublic: true; readonly fromName: string | null; readonly message: string | null }
+  | { readonly isPublic: false; readonly fromName?: never; readonly message?: never }
+)
 
 export interface NowPaymentsIpnPayload {
   readonly paymentId: string
@@ -251,20 +250,23 @@ export function parseKofiWebhookPayload(
     return { ok: false, reason: 'invalid_payload' }
   }
 
-  // Default to private if is_public is absent or non-boolean so privacy fails closed.
-  const isPublic = rawObject.is_public === true
-
+  const payment = {
+    kofiTransactionId,
+    type,
+    amount,
+    currency,
+    donatedAt: parseIsoTimestampSeconds(rawObject.timestamp),
+  }
+  if (rawObject.is_public !== true) {
+    return { ok: true, payload: { ...payment, isPublic: false } }
+  }
   return {
     ok: true,
     payload: {
-      kofiTransactionId,
-      type,
-      amount,
-      currency,
-      isPublic,
+      ...payment,
+      isPublic: true,
       fromName: readOptionalString(rawObject.from_name),
       message: readOptionalString(rawObject.message),
-      donatedAt: parseIsoTimestampSeconds(rawObject.timestamp),
     },
   }
 }

@@ -68,11 +68,11 @@ export default defineConfig([
   {
     // Pure domain, sanitization, verification, and env helpers must stay testable
     // in plain Node without Durable Object or edge entrypoint runtime coupling.
-    files: ['src/env.ts', 'src/model.ts', 'src/ranking.ts', 'src/sanitize.ts', 'src/verify.ts'],
+    files: ['src/env.ts', 'src/model.ts', 'src/sanitize.ts', 'src/verify.ts', 'src/wall/*.ts'],
     rules: {
       'no-restricted-imports': ['error', {
         patterns: [{
-          group: ['cloudflare:*', './wall-do*', './supershare/codes-do*', './worker*', './admin/**'],
+          group: ['cloudflare:*', '**/wall-do*', '**/supershare/codes-do*', '**/worker*', '**/router*', '**/admin/**'],
           message: 'Pure domain modules must not depend on Cloudflare Workers runtime, Durable Objects, or HTTP routes.',
         }],
       }],
@@ -96,7 +96,7 @@ export default defineConfig([
     rules: {
       'no-restricted-imports': ['error', {
         patterns: [{
-          group: ['../worker*', '../router*', '../admin/**', '../wall-*', './redeem*', './admin-routes*'],
+          group: ['../worker*', '../router*', '../admin/**', '../wall-*', '../wall/**', './redeem*', './admin-routes*'],
           message: 'SuperShareCodes Durable Object must stay decoupled from HTTP routing and DonationWall storage.',
         }],
       }],

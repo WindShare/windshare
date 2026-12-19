@@ -2,10 +2,9 @@ import { randomBytes } from 'node:crypto'
 import {
   ADMIN_SESSION_TTL_SECONDS,
   CRYPTO_INTENT_TTL_SECONDS,
-  MIN_PUBLIC_CNY_MINOR,
-  MIN_PUBLIC_USD_MINOR,
   applyVisibilityCommand,
   clampDonatedAt,
+  defaultDonationConfig,
   encodeAdminCursor,
   type AdminConfigPatch,
   type AdminDonationsCursor,
@@ -30,7 +29,7 @@ import {
 } from './model'
 import { firstRow, type SqlStoragePort } from './sqlite'
 import { consumeRateLimitInTx, type RateLimitDecision, type RateLimitScope } from './rate-limit'
-import { determineInitialVisibility } from './sanitize'
+import { determineInitialVisibility } from './wall/visibility'
 import {
   PublicWallProjectionStore,
   commitResultToPublicWallDelta,
@@ -110,6 +109,7 @@ export class WallStore {
       for (const statement of WALL_SCHEMA_STATEMENTS) {
         this.sql.exec(statement)
       }
+      const defaults = defaultDonationConfig()
       this.sql.exec(
         `INSERT OR IGNORE INTO donation_config (
           singleton_id,
@@ -118,9 +118,11 @@ export class WallStore {
           moderation_enabled,
           crypto_checkout_paused,
           wall_version
-        ) VALUES (1, ?, ?, 0, 0, 0)`,
-        MIN_PUBLIC_CNY_MINOR,
-        MIN_PUBLIC_USD_MINOR,
+        ) VALUES (1, ?, ?, ?, ?, 0)`,
+        defaults.minPublicCnyMinor,
+        defaults.minPublicUsdMinor,
+        Number(defaults.requireManualReview),
+        Number(defaults.cryptoCheckoutPaused),
       )
       this.wallProjection.seedEmptyProjectionInTx()
     })
@@ -139,7 +141,7 @@ export class WallStore {
       config: {
         minPublicCnyMinor: Number(row.min_public_cny_minor),
         minPublicUsdMinor: Number(row.min_public_usd_minor),
-        moderationEnabled: Number(row.moderation_enabled) === 1,
+        requireManualReview: Number(row.moderation_enabled) === 1,
         cryptoCheckoutPaused: Number(row.crypto_checkout_paused) === 1,
       },
       wallVersion: Number(row.wall_version),
@@ -156,7 +158,7 @@ export class WallStore {
       const next: DonationConfig = {
         minPublicCnyMinor: patch.minPublicCnyMinor ?? config.minPublicCnyMinor,
         minPublicUsdMinor: patch.minPublicUsdMinor ?? config.minPublicUsdMinor,
-        moderationEnabled: patch.moderationEnabled ?? config.moderationEnabled,
+        requireManualReview: patch.requireManualReview ?? config.requireManualReview,
         cryptoCheckoutPaused: patch.cryptoCheckoutPaused ?? config.cryptoCheckoutPaused,
       }
       // Config governs future intake and checkout admission only; it is not projected into the public wall.
@@ -169,7 +171,7 @@ export class WallStore {
          WHERE singleton_id = 1`,
         next.minPublicCnyMinor,
         next.minPublicUsdMinor,
-        next.moderationEnabled ? 1 : 0,
+        next.requireManualReview ? 1 : 0,
         next.cryptoCheckoutPaused ? 1 : 0,
       )
       return next
@@ -332,21 +334,17 @@ export class WallStore {
       const existingRecord = rowToDonationRecord(existing)
       // Authoritative provider privacy overrides any pre-existing non-private record
       // (e.g. a manual entry published before a delayed private Ko-fi webhook arrived).
-      if (!input.isPublic && existingRecord.visibility.kind !== 'private_donor') {
+      if (input.submission.kind === 'private' && existingRecord.visibility.kind !== 'private_donor') {
         return this.redactExistingDonationAsPrivateInTx(existingRecord, existingRecord.visibility.kind)
       }
       return { outcome: 'deduplicated', record: existingRecord }
     }
 
-    // Enforce privacy invariant at the persistence boundary even if a caller passes text.
-    const displayName = input.isPublic ? input.displayName : null
-    const message = input.isPublic ? input.message : null
+    const text = input.submission.kind === 'public' ? input.submission : null
     const visibility = determineInitialVisibility({
       amountMinor: input.amountMinor,
       currency: input.currency,
-      displayName,
-      message,
-      isPublic: input.isPublic,
+      submission: input.submission,
       config,
     })
     const donatedAt = clampDonatedAt(input.donatedAt, nowSec)
@@ -354,11 +352,11 @@ export class WallStore {
       id: generateUrlSafeId(12),
       provider: input.provider,
       externalId: input.externalId,
-      displayName,
+      displayName: text?.displayName ?? null,
       amountMinor: input.amountMinor,
       currency: input.currency,
       minorDigits: input.minorDigits,
-      message,
+      message: text?.message ?? null,
       visibility,
       donatedAt,
     }
@@ -526,16 +524,17 @@ export class WallStore {
     const built = buildAdminDonationsQuery(afterCursor, limit, filter)
     const rows = this.sql.exec(built.sql, ...built.bindings)
 
-    const all: DonationRecord[] = []
+    const items: DonationRecord[] = []
+    let nextCursor: string | null = null
     for (const row of rows) {
-      all.push(rowToDonationRecord(row))
+      if (built.matchesRow !== null && !built.matchesRow(row)) continue
+      const lastOnPage = items[limit - 1]
+      if (lastOnPage !== undefined) {
+        nextCursor = encodeAdminCursor(lastOnPage)
+        break
+      }
+      items.push(rowToDonationRecord(row))
     }
-    const hasMore = all.length > limit
-    const items = hasMore ? all.slice(0, limit) : all
-    const lastItem = items[items.length - 1]
-    const nextCursor = hasMore && lastItem !== undefined
-      ? encodeAdminCursor({ donatedAt: lastItem.donatedAt, id: lastItem.id })
-      : null
 
     return {
       items,

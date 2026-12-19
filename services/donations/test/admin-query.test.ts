@@ -1,9 +1,11 @@
 import { randomBytes } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { parseMajorTwoDecimalToMinor, formatDonationMoney } from '../admin-ui/src/format'
+import { parseManualDonationInput } from '../src/admin/manual'
 import type { DonationsEnv } from '../src/env'
-import type { AdminDonationsPage } from '../src/model'
+import { decodeAdminCursor, type AdminDonationsPage } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
+import { preparePublicSubmission } from '../src/wall/review'
 import {
   createInMemoryWallStore,
   createUnreachableSuperShareNamespace,
@@ -11,67 +13,57 @@ import {
 } from './wall-harness'
 
 describe('admin donations server-side filtering, counts, and fixed-point currency helpers', () => {
-  it('filters by visibility, provider, and escaped LIKE query while preserving global counts', async () => {
+  it('filters by visibility, provider, and literal substring while preserving global counts', async () => {
     const store = createInMemoryWallStore()
     const now = 1_760_000_000
 
     store.commitDonation({
       provider: 'afdian',
       externalId: 'AF-100_1',
-      displayName: 'Alice',
+      submission: preparePublicSubmission('Alice', 'Keep shipping!'),
       amountMinor: 2000,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'Keep shipping!',
-      isPublic: true,
       donatedAt: now + 1,
     }, now + 1)
 
     const flagged = store.commitDonation({
       provider: 'kofi',
       externalId: 'KOFI-URL-1',
-      displayName: 'Bob',
+      submission: preparePublicSubmission('Bob', 'Check https://promo.example for 100% off'),
       amountMinor: 1000,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Check https://promo.example for 100% off',
-      isPublic: true,
       donatedAt: now + 2,
     }, now + 2)
 
     store.commitDonation({
       provider: 'nowpayments',
       externalId: 'NP-SMALL',
-      displayName: 'Carol',
+      submission: preparePublicSubmission('Carol', 'Coffee'),
       amountMinor: 100,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Coffee',
-      isPublic: true,
       donatedAt: now + 3,
     }, now + 3)
 
     store.commitDonation({
       provider: 'kofi',
       externalId: 'KOFI-PRIV',
-      displayName: 'Secret',
+      submission: { kind: 'private' },
       amountMinor: 2500,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Hidden',
-      isPublic: false,
       donatedAt: now + 4,
     }, now + 4)
 
     const toHide = store.commitDonation({
       provider: 'afdian',
       externalId: 'AF-HIDE',
-      displayName: 'Dave',
+      submission: preparePublicSubmission('Dave', 'Spam text'),
       amountMinor: 1500,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'Spam text',
-      isPublic: true,
       donatedAt: now + 5,
     }, now + 5)
     store.moderateDonationVisibility(toHide.record.id, { action: 'hide', reason: 'spam' }, now + 6)
@@ -162,6 +154,71 @@ describe('admin donations server-side filtering, counts, and fixed-point currenc
       pending_review: 0,
       published: 2,
     })
+  })
+
+  it('finds the same manual order with pasted and typed IDs, names and messages', () => {
+    const store = createInMemoryWallStore()
+    const parsed = parseManualDonationInput({
+      amount: '10.00',
+      currency: 'USD',
+      externalId: 'AB\u200D123',
+      displayName: 'Al\u200Dice',
+      message: 'می\u200Cخواهم 👩‍💻',
+    })
+    if (!parsed.ok) throw new Error(parsed.code)
+    const result = store.createManualDonation(parsed.input, 1_760_000_000)
+    if (!result.ok) throw new Error(result.code)
+    expect(result.record.externalId).toBe('AB123')
+    for (const query of ['AB\u200D123', 'AB123', 'alICe', 'Al\u200Dice', 'میخواهم', 'می\u200Cخواهم', '👩‍💻']) {
+      const page = store.listAdminDonations(null, 10, { query })
+      expect(page.items, query).toEqual([result.record])
+    }
+    expect(result.record.displayName).toBe('Al\u200Dice')
+    expect(result.record.message).toBe('می\u200Cخواهم 👩‍💻')
+  })
+
+  it('matches Unicode case variants in either direction without folding accents or interpreting patterns', () => {
+    const store = createInMemoryWallStore()
+    const now = 1_760_000_000
+    for (const [externalId, name, message] of [
+      ['TX+[1]%_', 'émi\u200Dle!', 'привет κόσμος 支持\u200C开源'],
+      ['TX111', 'ÉMILE!', 'ПРИВЕТ ΚΌΣΜΟΣ 支持开源'],
+    ] as const) {
+      store.commitDonation({
+        provider: 'kofi', externalId, submission: preparePublicSubmission(name, message),
+        amountMinor: 1000, currency: 'USD', minorDigits: 2, donatedAt: now,
+      }, now)
+    }
+
+    const search = (query: string) => store.listAdminDonations(null, 10, { query }).items
+    for (const query of ['ÉMILE', 'é\u200Cmile', 'ПРИВЕТ', 'привет', 'οσ', '支持开源']) {
+      expect(search(query), query).toHaveLength(2)
+    }
+    expect(search('emile!')).toEqual([])
+    expect(search('开源TX')).toEqual([])
+    expect(search('.*')).toEqual([])
+    expect(search('tx+[1]%_').map(item => item.externalId)).toEqual(['TX+[1]%_'])
+  })
+
+  it('paginates matching donations across gaps and stops after the last match', () => {
+    const store = createInMemoryWallStore()
+    const now = 1_760_000_000
+    for (let i = 0; i < 8; i++) {
+      const message = i === 1 || i === 4 ? 'привет' : 'Thanks'
+      store.commitDonation({
+        provider: 'kofi', externalId: `order-${i}`, submission: preparePublicSubmission(null, message),
+        amountMinor: 1000, currency: 'USD', minorDigits: 2, donatedAt: now + i,
+      }, now + i)
+    }
+
+    const filter = { query: 'ПРИВЕТ' }
+    const first = store.listAdminDonations(null, 1, filter)
+    expect(first.items.map(item => item.externalId)).toEqual(['order-4'])
+    expect(first.counts.total).toBe(8)
+    expect(first.nextCursor).not.toBeNull()
+    const second = store.listAdminDonations(decodeAdminCursor(first.nextCursor), 1, filter)
+    expect(second.items.map(item => item.externalId)).toEqual(['order-1'])
+    expect(second.nextCursor).toBeNull()
   })
 
   it('converts major-unit currency inputs to exact minor integers without float drift', () => {

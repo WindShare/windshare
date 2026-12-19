@@ -64,10 +64,11 @@ export function isKnownCurrency(currency: string): currency is KnownCurrency {
   return Object.hasOwn(KNOWN_CURRENCY_DECIMALS, currency)
 }
 
+export type TextReviewReason = 'url_detected' | 'pii_detected'
+
 export type PendingReviewReason =
   | 'moderation_mode'
-  | 'url_detected'
-  | 'pii_detected'
+  | TextReviewReason
   | 'unsupported_currency'
 
 export type RestorableVisibility =
@@ -147,16 +148,11 @@ export interface CreateAdminSessionInput {
 export interface DonationConfig {
   readonly minPublicCnyMinor: number
   readonly minPublicUsdMinor: number
-  readonly moderationEnabled: boolean
+  readonly requireManualReview: boolean
   readonly cryptoCheckoutPaused: boolean
 }
 
-export interface AdminConfigPatch {
-  readonly minPublicCnyMinor?: number
-  readonly minPublicUsdMinor?: number
-  readonly moderationEnabled?: boolean
-  readonly cryptoCheckoutPaused?: boolean
-}
+export type AdminConfigPatch = Partial<DonationConfig>
 
 export type AdminVisibilityCommand =
   | { readonly action: 'approve' }
@@ -167,15 +163,35 @@ export type VisibilityTransitionResult =
   | { readonly ok: true; readonly next: WallVisibility }
   | { readonly ok: false; readonly code: 'private_donor_immutable' | 'invalid_transition' }
 
+// Object spread drops private members, so a copy with edited text needs a fresh
+// review. This type-only marker keeps the RPC payload a plain object.
+declare class PublicWallSubmission {
+  private readonly preparedByWallReview: never
+  readonly kind: 'public'
+  readonly displayName: string | null
+  readonly message: string | null
+  readonly reviewReason: TextReviewReason | null
+}
+
+export type { PublicWallSubmission }
+
+interface PrivateWallSubmission {
+  readonly kind: 'private'
+  readonly displayName?: never
+  readonly message?: never
+  readonly reviewReason?: never
+}
+
+// Public consent still leaves publication subject to the wall policy.
+export type WallSubmission = PublicWallSubmission | PrivateWallSubmission
+
 export interface CommitDonationInput {
   readonly provider: DonationProvider
   readonly externalId: string
-  readonly displayName: string | null
+  readonly submission: WallSubmission
   readonly amountMinor: number
   readonly currency: string
   readonly minorDigits: number
-  readonly message: string | null
-  readonly isPublic: boolean
   readonly donatedAt: number | null
 }
 
@@ -286,7 +302,7 @@ export function defaultDonationConfig(): DonationConfig {
   return {
     minPublicCnyMinor: MIN_PUBLIC_CNY_MINOR,
     minPublicUsdMinor: MIN_PUBLIC_USD_MINOR,
-    moderationEnabled: false,
+    requireManualReview: false,
     cryptoCheckoutPaused: false,
   }
 }

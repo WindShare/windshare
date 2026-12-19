@@ -78,11 +78,11 @@ function statusBadgeTone(kind: VisibilityKind): string {
 }
 
 function renderStatusPills(config: DonationConfig, t: CopyCatalog): HTMLElement | null {
-  if (!config.moderationEnabled && !config.cryptoCheckoutPaused) return null
+  if (!config.requireManualReview && !config.cryptoCheckoutPaused) return null
   return h(
     'div',
     { className: 'status-pills' },
-    config.moderationEnabled
+    config.requireManualReview
       ? h('a', { className: 'badge warning badge-link', attrs: { href: '#settings' } }, t.preReviewOn)
       : null,
     config.cryptoCheckoutPaused

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DonationsEnv } from '../src/env'
-import type { CommitDonationInput } from '../src/model'
+import { MAX_MESSAGE_CODEPOINTS, type CommitDonationInput } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
 import { MAX_NOWPAYMENTS_JSON_DEPTH, computeNowPaymentsSignature, hmacSha512Hex } from '../src/verify'
 import {
@@ -228,7 +228,9 @@ describe('structured observability logs on failure, fallback, and admin config p
     })).status).toBe(200)
 
     expect(commits).toHaveLength(2)
-    expect(commits.every(item => item.displayName === null && item.message === null)).toBe(true)
+    for (const { submission } of commits) {
+      expect(submission).toEqual({ kind: 'public', displayName: null, message: null, reviewReason: null })
+    }
 
     const fallbackLogs = logs.filter(entry => entry.payload.event === 'donation.nowpayments_intent_fallback')
     expect(fallbackLogs).toEqual([
@@ -272,8 +274,19 @@ describe('structured observability logs on failure, fallback, and admin config p
       { nowSec: () => NOW_SEC },
     )
 
-    expect((await patchConfig({ moderationEnabled: true, minPublicUsdMinor: 1000 })).status).toBe(200)
-    expect((await patchConfig({ moderationEnabled: 'invalid' })).status).toBe(400)
+    const before = harness.store.getConfig()
+    for (const invalid of [
+      {},
+      { moderationEnabled: true, minPublicUsdMinor: 700 },
+      { requireManualReview: true, unknown: false },
+      { minPublicCnyMinor: 1200, cryptoCheckoutPaused: 1 },
+    ]) {
+      expect((await patchConfig(invalid)).status).toBe(400)
+      expect(harness.store.getConfig()).toEqual(before)
+    }
+
+    expect((await patchConfig({ requireManualReview: true, minPublicUsdMinor: 1000 })).status).toBe(200)
+    expect((await patchConfig({ requireManualReview: 'invalid' })).status).toBe(400)
     failUpstream = true
     expect((await patchConfig({ cryptoCheckoutPaused: true })).status).toBe(503)
 
@@ -284,11 +297,53 @@ describe('structured observability logs on failure, fallback, and admin config p
         payload: {
           event: 'donation.admin_config_updated',
           min_public_usd_minor: 1000,
-          moderation_enabled: true,
+          require_manual_review: true,
         },
       },
     ])
     expect(logs.some(entry => entry.level === 'error' && entry.payload.event === 'donation.admin_storage_error')).toBe(true)
+  })
+
+  it.each([
+    { message: 'example.com/ad', reason: 'url_detected', sensitive: 'example.com' },
+    { message: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 10) + '13812345678', reason: 'pii_detected', sensitive: '1381234567' },
+  ])('records $reason without publishing or logging donor text', async ({ message, reason, sensitive }) => {
+    const logs = captureStructuredLogs()
+    const { env, store, commits } = createObservabilityHarness()
+    const before = store.getPublicWallSnapshot()
+    const data = JSON.stringify({
+      verification_token: KOFI_TOKEN,
+      kofi_transaction_id: 'review-1',
+      type: 'Donation',
+      amount: '10.00',
+      currency: 'USD',
+      is_public: true,
+      from_name: 'Private Label',
+      message,
+    })
+    const response = await handleWorkerFetch(
+      new Request(`${API_ORIGIN}/v1/donations/webhooks/kofi`, {
+        method: 'POST',
+        body: new URLSearchParams({ data }),
+      }),
+      env,
+      { nowSec: () => NOW_SEC },
+    )
+    expect(response.status).toBe(200)
+    expect(store.getPublicWallSnapshot()).toEqual(before)
+    expect(logs.find(entry => entry.payload.event === 'donation.committed')?.payload).toMatchObject({
+      external_id: 'review-1',
+      visibility: 'pending_review',
+      review_reason: reason,
+    })
+    expect(JSON.stringify(logs)).not.toContain('Private Label')
+    expect(JSON.stringify(logs)).not.toContain(sensitive)
+    expect(commits[0]?.submission).toEqual({
+      kind: 'public',
+      displayName: 'Private Label',
+      message: Array.from(message).slice(0, MAX_MESSAGE_CODEPOINTS).join(''),
+      reviewReason: reason,
+    })
   })
 
   it('verifies Ko-fi verification_token before validating business fields and logs distinct rejection reasons', async () => {

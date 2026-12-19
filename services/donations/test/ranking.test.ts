@@ -15,9 +15,10 @@ import {
   REFERENCE_MICRO_USD_PER_MAJOR,
   TopSupportersAccumulator,
   computeComparableUsdScore,
-  normalizeDonorDedupKey,
+  normalizeSupporterNameKey,
   selectTopSupporters,
-} from '../src/ranking'
+} from '../src/wall/ranking'
+import { preparePublicSubmission } from '../src/wall/review'
 import { computePublicWallProjectionFingerprint } from '../src/wall-projection'
 import { createInMemoryWallStore } from './wall-harness'
 
@@ -71,11 +72,11 @@ describe('top supporters ranking semantics', () => {
     expect(computeComparableUsdScore(10_000, 'NZD', 2)).toBe(590_000_000_000n)
   })
 
-  it('deduplicates named supporters by NFKC case-insensitive key keeping highest single order while keeping anonymous independent', () => {
-    expect(normalizeDonorDedupKey('  Ａｌｉｃｅ  ')).toBe('alice')
+  it('keeps the highest single donation per name and ranks anonymous donations independently', () => {
+    expect(normalizeSupporterNameKey('  Ａｌｉｃｅ  ')).toBe('alice')
 
     const entries: PublicWallEntry[] = [
-      // Same person with case + full-width variants: keep only $200, never sum to $350.
+      // Case and width variants represent the same name. Keep only $200, never sum to $350.
       makeEntry({ id: 'alice-small', displayName: 'alice', amountMinor: 15_000, currency: 'USD', donatedAt: 100 }),
       makeEntry({ id: 'alice-big', displayName: 'Ａｌｉｃｅ', amountMinor: 20_000, currency: 'USD', donatedAt: 200 }),
       // Earlier tie at $200 wins over later $200.
@@ -92,6 +93,83 @@ describe('top supporters ranking semantics', () => {
 
     const top5 = selectTopSupporters(entries, 5)
     expect(top5.map(e => e.id)).toEqual(['bob-earlier', 'alice-big', 'anon-1', 'anon-2'])
+  })
+
+  it('groups equivalent display names without changing the winning entry or folding visible diacritics', () => {
+    const winner = makeEntry({ id: 'winner', displayName: 'Ａｌ\u2061ｉｃｅ', amountMinor: 4000 })
+    const other = makeEntry({ id: 'other', displayName: 'Álice' })
+    const top = selectTopSupporters([
+      makeEntry({ id: 'first', displayName: 'Alice', amountMinor: 3000 }),
+      winner,
+      makeEntry({ id: 'last', displayName: 'A\u034Flice\u2064', amountMinor: 2000 }),
+      other,
+    ])
+    expect(top).toEqual([winner, other])
+    expect(normalizeSupporterNameKey('Ada \u2062  Lovelace')).toBe('ada lovelace')
+    expect(normalizeSupporterNameKey('\u2063\u034F')).toBeNull()
+    expect(normalizeSupporterNameKey('A\u034F\u0301lice')).toBe(normalizeSupporterNameKey('Álice'))
+  })
+
+  it('folds width and composes accents without erasing distinct letters or symbols', () => {
+    const key = normalizeSupporterNameKey
+    expect(key('ＡＬＩＣＥ')).toBe(key('Alice'))
+    expect(key('Ａ\u0301lice')).toBe(key('Álice'))
+    expect(key('ﾊﾟﾝﾀﾞ')).toBe(key('パンダ'))
+    expect(key('ﾡￂ')).toBe(key('ㄱㅏ'))
+    expect(key('ﾡￂ')).not.toBe(key('가'))
+    expect(key('￣')).toBe(key('¯'))
+    expect(key('阿明２')).toBe(key('阿明2'))
+    expect(key('阿明²')).not.toBe(key('阿明2'))
+    expect(key('🉐')).not.toBe(key('得'))
+    expect(key('Ａ①')).not.toBe(key('A1'))
+    expect(key('𝐀𝐥𝐢𝐜𝐞')).not.toBe(key('Alice'))
+  })
+
+  it('distinguishes complete emoji sequences and meaningful changes in presentation', () => {
+    const england = '🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}'
+    const scotland = '🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}'
+    const key = normalizeSupporterNameKey
+    expect(key('👩‍💻')).not.toBe(key('👩💻'))
+    expect(key('👩🏽‍💻')).not.toBe(key('👩🏽💻'))
+    expect(key('🏳️‍🌈')).not.toBe(key('🏳️🌈'))
+    expect(key('❤\uFE0E')).not.toBe(key('❤\uFE0F'))
+    expect(key('⌚\uFE0E')).not.toBe(key('⌚'))
+    expect(key(england)).not.toBe(key(scotland))
+    expect(key(england)).not.toBe(key('🏴'))
+    expect(key('Ａlice 👩‍💻  ' + england)).toBe(key('alice 👩‍💻 ' + england))
+  })
+
+  it('preserves assigned Han variants, including supplementary bases and selectors', () => {
+    const key = normalizeSupporterNameKey
+    expect(key('葛\u{E0100}野')).not.toBe(key('葛\u{E0101}野'))
+    expect(key('葛\u{E0100}野')).not.toBe(key('葛野'))
+    expect(key('神\uFE00')).not.toBe(key('神'))
+    expect(key('者\uFE02')).not.toBe(key('者\uFE01'))
+    expect(key('\u{20000}\u{E0102}')).not.toBe(key('\u{20000}'))
+    expect(key('  Ａ葛\u{E0101}野  👩‍💻')).toBe(key('a葛\u{E0101}野 👩‍💻'))
+  })
+
+  it('does not give a name another slot for unassigned or misplaced selectors', () => {
+    const key = normalizeSupporterNameKey
+    expect(key('神\uFE01')).toBe(key('神'))
+    expect(key('阿明\u{E0104}')).toBe(key('阿明'))
+    expect(key('阿明\u{E01EF}')).toBe(key('阿明'))
+    expect(key('\u{20000}\u{E0103}')).toBe(key('\u{20000}'))
+    expect(key('葛\u2063\u{E0100}野')).toBe(key('葛野'))
+    expect(key('葛\u{E0100}\u{E0101}野')).toBe(key('葛\u{E0100}野'))
+    expect(key('葛\uFE0F野')).toBe(key('葛野'))
+  })
+
+  it('ignores stray formatting without flattening meaningful text', () => {
+    const key = normalizeSupporterNameKey
+    for (const mark of ['\u200C', '\u200D', '\uFE0E', '\uFE0F', '\uFE00', '\u{E0100}', '\u{E0067}', '\u{E007F}']) {
+      expect(key('Al' + mark + 'ice 👩‍💻')).toBe(key('Alice 👩‍💻'))
+      expect(key(mark)).toBeNull()
+    }
+    expect(key('🏴\u{E0067}\u{E0062}')).toBe(key('🏴'))
+    expect(key('⌚\uFE0F')).toBe(key('⌚'))
+    expect(key('❤\uFE0E')).toBe(key('❤'))
+    expect(key('می\u200Cخواهم')).not.toBe(key('میخواهم'))
   })
 
   it('breaks exact amount and timestamp ties deterministically by id ASC', () => {
@@ -122,8 +200,8 @@ describe('top supporters ranking semantics', () => {
       const seenNamed = new Set<string>()
       const result: PublicWallEntry[] = []
       for (const { entry } of scored) {
-        const key = entry.displayName === null ? '' : normalizeDonorDedupKey(entry.displayName)
-        if (key.length > 0) {
+        const key = normalizeSupporterNameKey(entry.displayName)
+        if (key !== null) {
           if (seenNamed.has(key)) continue
           seenNamed.add(key)
         }
@@ -188,12 +266,10 @@ describe('WallStore long-term Top 3 persistence and manual donations', () => {
     const founding = store.commitDonation({
       provider: 'afdian',
       externalId: 'EARLY-BIG',
-      displayName: 'Founding Patron',
+      submission: preparePublicSubmission('Founding Patron', 'Keep shipping!'),
       amountMinor: 88_800,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'Keep shipping!',
-      isPublic: true,
       donatedAt: 1000,
     }, 1000)
 
@@ -231,12 +307,10 @@ describe('WallStore long-term Top 3 persistence and manual donations', () => {
       store.commitDonation({
         provider: 'kofi',
         externalId: `small-${i}`,
-        displayName: `Recent ${i}`,
+        submission: preparePublicSubmission(`Recent ${i}`, null),
         amountMinor: 500 + (i === 10 ? 5000 : 0), // Recent 10 gave $55 (#3)
         currency: 'USD',
         minorDigits: 2,
-        message: null,
-        isPublic: true,
         donatedAt: 2000 + i,
       }, 2000 + i)
     }
@@ -270,6 +344,19 @@ describe('WallStore long-term Top 3 persistence and manual donations', () => {
       'Founding Patron',
       'Recent 10',
     ])
+  })
+
+  it('keeps joining marks in public text without changing manual transaction identity', () => {
+    expect(parseManualDonationInput({
+      amount: '10',
+      currency: 'USD',
+      externalId: '0xabc\u200D123',
+      displayName: '👩‍💻',
+      message: '👨‍👩‍👧‍👦',
+    })).toMatchObject({
+      ok: true,
+      input: { externalId: '0xabc123', displayName: '👩‍💻', message: '👨‍👩‍👧‍👦' },
+    })
   })
 
   it('validates manual donation payloads strictly', () => {

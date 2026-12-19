@@ -22,13 +22,9 @@ import {
 } from '../src/providers'
 import { handleWorkerFetch } from '../src/router'
 import {
-  containsContactPii,
-  containsExternalUrl,
-  determineInitialVisibility,
   formatUsdMinorForInvoice,
   parseCryptoUsdAmount,
   parseFixedPointAmount,
-  sanitizeAndTruncatePlainText,
 } from '../src/sanitize'
 import {
   buildAfdianSignedBody,
@@ -46,6 +42,8 @@ import {
   verifyKofiWebhookToken,
   verifyNowPaymentsIpn,
 } from '../src/verify'
+import { preparePublicSubmission } from '../src/wall/review'
+import { determineInitialVisibility } from '../src/wall/visibility'
 import { computePublicWallEtag, matchesIfNoneMatch } from '../src/wall-store'
 import {
   createInMemoryWallStore,
@@ -125,16 +123,16 @@ describe('sanitization, fixed-point money, and visibility classification', () =>
   })
 
   it('detects external URLs and contact PII without flagging normal blessings', () => {
-    expect(containsExternalUrl('Check https://spam.example now')).toBe(true)
-    expect(containsExternalUrl('Visit www.casino.example')).toBe(true)
-    expect(containsExternalUrl('Join t.me/promo_channel')).toBe(true)
-    expect(containsExternalUrl('Thanks for building WindShare v1.0!')).toBe(false)
+    expect(preparePublicSubmission(null, 'Check https://spam.example now').reviewReason).toBe('url_detected')
+    expect(preparePublicSubmission(null, 'Visit www.casino.example').reviewReason).toBe('url_detected')
+    expect(preparePublicSubmission(null, 'Join t.me/promo_channel').reviewReason).toBe('url_detected')
+    expect(preparePublicSubmission(null, 'Thanks for building WindShare v1.0!').reviewReason).toBeNull()
 
-    expect(containsContactPii('Contact me at alice@example.com')).toBe(true)
-    expect(containsContactPii('我的手机 13812345678 请联系')).toBe(true)
-    expect(containsContactPii('Phone 138-1234-5678')).toBe(true)
-    expect(containsContactPii('Order 20261121138123456789')).toBe(false)
-    expect(containsContactPii('Keep up the great work!')).toBe(false)
+    expect(preparePublicSubmission(null, 'Contact me at alice@example.com').reviewReason).toBe('pii_detected')
+    expect(preparePublicSubmission(null, '我的手机 13812345678 请联系').reviewReason).toBe('pii_detected')
+    expect(preparePublicSubmission(null, 'Phone 138-1234-5678').reviewReason).toBe('pii_detected')
+    expect(preparePublicSubmission(null, 'Order 20261121138123456789').reviewReason).toBeNull()
+    expect(preparePublicSubmission(null, 'Keep up the great work!').reviewReason).toBeNull()
   })
 
   it('classifies initial visibility with strict precedence', () => {
@@ -143,63 +141,49 @@ describe('sanitization, fixed-point money, and visibility classification', () =>
     expect(determineInitialVisibility({
       amountMinor: 5000,
       currency: 'USD',
-      displayName: 'Alice',
-      message: 'Secret note',
-      isPublic: false,
+      submission: { kind: 'private' },
       config,
     })).toEqual({ kind: 'private_donor' })
 
     expect(determineInitialVisibility({
       amountMinor: 2000,
       currency: 'CAD',
-      displayName: 'Bob',
-      message: 'Thanks',
-      isPublic: true,
+      submission: preparePublicSubmission('Bob', 'Thanks'),
       config,
     })).toEqual({ kind: 'pending_review', reason: 'unsupported_currency' })
 
     expect(determineInitialVisibility({
       amountMinor: MIN_PUBLIC_CNY_MINOR - 1,
       currency: 'CNY',
-      displayName: 'Spammer',
-      message: 'https://spam.example',
-      isPublic: true,
+      submission: preparePublicSubmission('Spammer', 'https://spam.example'),
       config,
     })).toEqual({ kind: 'below_threshold' })
 
     expect(determineInitialVisibility({
       amountMinor: MIN_PUBLIC_USD_MINOR,
       currency: 'USD',
-      displayName: 'Alice',
-      message: 'See https://evil.example',
-      isPublic: true,
+      submission: preparePublicSubmission('Alice', 'See https://evil.example'),
       config,
     })).toEqual({ kind: 'pending_review', reason: 'url_detected' })
 
     expect(determineInitialVisibility({
       amountMinor: MIN_PUBLIC_CNY_MINOR,
       currency: 'CNY',
-      displayName: '张三',
-      message: '联系我 13900139000',
-      isPublic: true,
+      submission: preparePublicSubmission('张三', '联系我 13900139000'),
       config,
     })).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
 
     expect(determineInitialVisibility({
       amountMinor: MIN_PUBLIC_USD_MINOR,
       currency: 'USD',
-      displayName: 'Carol',
-      message: 'Love it!',
-      isPublic: true,
-      config: { ...config, moderationEnabled: true },
+      submission: preparePublicSubmission('Carol', 'Love it!'),
+      config: { ...config, requireManualReview: true },
     })).toEqual({ kind: 'pending_review', reason: 'moderation_mode' })
 
     expect(determineInitialVisibility({
       amountMinor: MIN_PUBLIC_USD_MINOR,
       currency: 'USD',
-      displayName: 'Carol',
-      message: 'Love it!',
-      isPublic: true,
+      submission: preparePublicSubmission('Carol', 'Love it!'),
       config,
     })).toEqual({ kind: 'published' })
   })
@@ -326,12 +310,15 @@ describe('provider protocol signing, parsing, and outbound adapters', () => {
     expect(parseKofiFormDataObject('data=not-json')).toBeNull()
     expect(parseKofiFormDataObject('data=[]')).toBeNull()
 
-    const parsed = parseKofiWebhookPayload(rawObject)
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) throw new Error('expected valid Ko-fi payload')
-    expect('email' in parsed.payload).toBe(false)
-    expect('verificationToken' in parsed.payload).toBe(false)
-    expect(parsed.payload.isPublic).toBe(false)
+    for (const consent of [false, undefined, 'true']) {
+      const parsed = parseKofiWebhookPayload({ ...rawObject, is_public: consent })
+      if (!parsed.ok) throw new Error('expected valid Ko-fi payload')
+      expect(parsed.payload.isPublic).toBe(false)
+      expect(parsed.payload).not.toHaveProperty('email')
+      expect(parsed.payload).not.toHaveProperty('verificationToken')
+      expect(parsed.payload).not.toHaveProperty('fromName')
+      expect(parsed.payload).not.toHaveProperty('message')
+    }
     expect(isSupportedKofiType('Donation')).toBe(true)
     expect(isSupportedKofiType('Tip')).toBe(true)
     expect(isSupportedKofiType('Subscription')).toBe(true)
@@ -566,12 +553,10 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     const first = store.commitDonation({
       provider: 'afdian',
       externalId: 'ORD-1',
-      displayName: sanitizeAndTruncatePlainText('Alice', 32),
+      submission: preparePublicSubmission('Alice', 'Thanks!'),
       amountMinor: 1000,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'Thanks!',
-      isPublic: true,
       donatedAt: 1000,
     }, 1000)
     expect(first.outcome).toBe('inserted')
@@ -579,12 +564,10 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     const duplicate = store.commitDonation({
       provider: 'afdian',
       externalId: 'ORD-1',
-      displayName: 'Mutated',
+      submission: preparePublicSubmission('Mutated', 'Should be ignored'),
       amountMinor: 9999,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'Should be ignored',
-      isPublic: true,
       donatedAt: 1005,
     }, 1005)
     expect(duplicate.outcome).toBe('deduplicated')
@@ -594,22 +577,20 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     const afterFirst = store.getPublicWallSnapshot()
     expect(afterFirst.version).toBe(1)
     expect(afterFirst.etag).toBe(computePublicWallEtag(1, afterFirst.json))
-    expect(JSON.parse(afterFirst.json)).not.toHaveProperty('moderationEnabled')
+    expect(JSON.parse(afterFirst.json)).not.toHaveProperty('requireManualReview')
 
-    store.patchConfig({ moderationEnabled: true })
+    store.patchConfig({ requireManualReview: true })
     expect(store.getPublicWallSnapshot().etag).toBe(afterFirst.etag)
-    store.patchConfig({ moderationEnabled: false })
+    store.patchConfig({ requireManualReview: false })
 
     for (let i = 2; i <= PUBLIC_WALL_LIMIT + 5; i += 1) {
       store.commitDonation({
         provider: 'kofi',
         externalId: `tx-${i}`,
-        displayName: `Supporter ${i}`,
+        submission: preparePublicSubmission(`Supporter ${i}`, null),
         amountMinor: 500,
         currency: 'USD',
         minorDigits: 2,
-        message: null,
-        isPublic: true,
         donatedAt: 1000 + i,
       }, 1000 + i)
     }
@@ -624,12 +605,10 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     const privateCommit = store.commitDonation({
       provider: 'kofi',
       externalId: 'priv-1',
-      displayName: 'ShouldBeStripped',
+      submission: { kind: 'private' },
       amountMinor: 1000,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Secret',
-      isPublic: false,
       donatedAt: 2000,
     }, 2000)
     expect(privateCommit.record.displayName).toBeNull()
@@ -643,12 +622,10 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     const flagged = store.commitDonation({
       provider: 'afdian',
       externalId: 'url-1',
-      displayName: 'Bob',
+      submission: preparePublicSubmission('Bob', 'https://example.org'),
       amountMinor: 2000,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'https://example.org',
-      isPublic: true,
       donatedAt: 2000,
     }, 2000)
     expect(flagged.record.visibility).toEqual({ kind: 'pending_review', reason: 'url_detected' })
@@ -665,12 +642,10 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     store.commitDonation({
       provider: 'nowpayments',
       externalId: 'np-1',
-      displayName: 'Carol',
+      submission: preparePublicSubmission('Carol', 'Nice'),
       amountMinor: 1000,
       currency: 'USD',
       minorDigits: 2,
-      message: 'Nice',
-      isPublic: true,
       donatedAt: 2000,
     }, 2000)
 
@@ -829,23 +804,19 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     store.commitDonation({
       provider: 'afdian',
       externalId: 'AF-PRE',
-      displayName: 'Existing',
+      submission: preparePublicSubmission('Existing', null),
       amountMinor: 1500,
       currency: 'CNY',
       minorDigits: 2,
-      message: null,
-      isPublic: true,
       donatedAt: 1000,
     }, 1000)
     store.commitDonation({
       provider: 'kofi',
       externalId: 'AF-OTHER-PROVIDER',
-      displayName: 'KofiUser',
+      submission: preparePublicSubmission('KofiUser', null),
       amountMinor: 1000,
       currency: 'USD',
       minorDigits: 2,
-      message: null,
-      isPublic: true,
       donatedAt: 1001,
     }, 1001)
 
@@ -858,45 +829,37 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
       {
         provider: 'afdian',
         externalId: 'AF-PRE',
-        displayName: 'Ignored',
+        submission: preparePublicSubmission('Ignored', null),
         amountMinor: 9999,
         currency: 'CNY',
         minorDigits: 2,
-        message: null,
-        isPublic: true,
         donatedAt: 1002,
       },
       {
         provider: 'afdian',
         externalId: 'AF-B1',
-        displayName: 'First',
+        submission: preparePublicSubmission('First', 'hi'),
         amountMinor: 1000,
         currency: 'CNY',
         minorDigits: 2,
-        message: 'hi',
-        isPublic: true,
         donatedAt: 1003,
       },
       {
         provider: 'afdian',
         externalId: 'AF-B2',
-        displayName: 'Second',
+        submission: preparePublicSubmission('Second', 'hello'),
         amountMinor: 2000,
         currency: 'CNY',
         minorDigits: 2,
-        message: 'hello',
-        isPublic: true,
         donatedAt: 1004,
       },
       {
         provider: 'afdian',
         externalId: 'AF-B1',
-        displayName: 'DuplicateInSameBatch',
+        submission: preparePublicSubmission('DuplicateInSameBatch', null),
         amountMinor: 1000,
         currency: 'CNY',
         minorDigits: 2,
-        message: null,
-        isPublic: true,
         donatedAt: 1005,
       },
     ], 1005)
@@ -908,12 +871,10 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     const dupOnly = store.commitDonationsBatch([{
       provider: 'afdian',
       externalId: 'AF-B1',
-      displayName: 'First',
+      submission: preparePublicSubmission('First', 'hi'),
       amountMinor: 1000,
       currency: 'CNY',
       minorDigits: 2,
-      message: 'hi',
-      isPublic: true,
       donatedAt: 1006,
     }], 1006)
     expect(dupOnly[0]?.outcome).toBe('deduplicated')
@@ -929,12 +890,10 @@ describe('admin donations page limit normalization', () => {
       store.commitDonation({
         provider: 'kofi',
         externalId: `lim-${i}`,
-        displayName: `Donor ${i}`,
+        submission: preparePublicSubmission(`Donor ${i}`, null),
         amountMinor: 500,
         currency: 'USD',
         minorDigits: 2,
-        message: null,
-        isPublic: true,
         donatedAt: now + i,
       }, now + i)
     }
@@ -1084,12 +1043,10 @@ describe('handleSyncAfdian batching, sponsor cache, and subrequest budgeting', (
       existingOrders.map(order => ({
         provider: 'afdian',
         externalId: order.out_trade_no,
-        displayName: 'Old',
+        submission: preparePublicSubmission('Old', null),
         amountMinor: 1000,
         currency: 'CNY',
         minorDigits: 2,
-        message: null,
-        isPublic: true,
         donatedAt: 1_700_000_000,
       })),
       1_700_000_000,
@@ -1247,12 +1204,10 @@ describe('handleSyncAfdian batching, sponsor cache, and subrequest budgeting', (
     store.commitDonation({
       provider: 'kofi',
       externalId: 'KOFI-RECENT',
-      displayName: 'Recent Kofi',
+      submission: preparePublicSubmission('Recent Kofi', 'recent'),
       amountMinor: 500,
       currency: 'USD',
       minorDigits: 2,
-      message: 'recent',
-      isPublic: true,
       donatedAt: now - 120,
     }, now - 120)
 

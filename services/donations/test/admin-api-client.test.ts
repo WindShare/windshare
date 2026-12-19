@@ -330,7 +330,7 @@ describe('AdminApiClient response validation and transport semantics', () => {
     expect((await validClient.listDonations({}))?.ok).toBe(true)
     expect((await validClient.moderate('don_1', { action: 'restore' }))?.ok).toBe(true)
     expect((await validClient.syncAfdian())?.ok).toBe(true)
-    expect((await validClient.patchConfig({ moderationEnabled: true }))?.ok).toBe(true)
+    expect((await validClient.patchConfig({ requireManualReview: true }))?.ok).toBe(true)
 
     const malformedClient = new AdminApiClient(vi.fn(), async () => makeMockResponse({
       ok: true,
@@ -362,7 +362,7 @@ describe('AdminApiClient response validation and transport semantics', () => {
       await malformedClient.listDonations({}),
       await malformedClient.moderate('don_1', { action: 'approve' }),
       await malformedClient.syncAfdian(),
-      await malformedClient.patchConfig({ moderationEnabled: true }),
+      await malformedClient.patchConfig({ requireManualReview: true }),
     ]) {
       expect(result).toEqual({
         ok: false,
