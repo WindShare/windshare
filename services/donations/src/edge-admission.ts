@@ -13,12 +13,14 @@ export function sampleEdge(operation: string, outcome: string): void {
 export async function withinBurst(
   env: DonationsEnv,
   source: string,
-  operation: 'login' | 'admin' | 'wall_refresh',
+  operation: 'login' | 'admin',
 ): Promise<boolean> {
   const limiter = env.DONATION_BURSTS
   if (!limiter) return true
   try {
-    return (await limiter.limit({ key: operation + '/' + source })).success
+    const { success } = await limiter.limit({ key: operation + '/' + source })
+    if (!success) sampleEdge(operation, 'rate_limited')
+    return success
   } catch {
     // A local shedding failure must not disable sign-in. The authoritative
     // session checks and durable login attempt limits still run downstream.

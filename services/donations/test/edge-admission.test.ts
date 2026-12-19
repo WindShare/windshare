@@ -8,7 +8,7 @@ const origin = 'https://donate.example'
 function fixture() {
   const store = createInMemoryWallStore()
   let calls = 0
-  let now = 1_700_000_000
+  const now = 1_700_000_000
   const buckets: string[] = []
   const env: DonationsEnv = {
     DONATION_WALL: createWallNamespaceFromStore(store, { onCall: () => { calls++ } }),
@@ -27,36 +27,29 @@ function fixture() {
   function send(path: string, headers: Record<string, string> = {}, method = 'GET') {
     return handleWorkerFetch(new Request(origin + path, { headers, method }), env, { nowSec: () => now })
   }
-  return { send, buckets, calls: () => calls, advance: (seconds: number) => { now += seconds } }
+  return { send, buckets, calls: () => calls, store, now }
 }
 
-it('shares public wall reads across query strings, honors ETags and bounds explicit refreshes', async () => {
-  const { send, buckets, calls, advance } = fixture()
+it('revalidates wall reads after another Worker handles a private donation update', async () => {
+  const { send, store, now } = fixture()
   const path = '/v1/donations/wall'
+  const donation = {
+    provider: 'kofi' as const, externalId: 'receipt', displayName: 'Alice', message: null,
+    amountMinor: 1000, currency: 'USD', minorDigits: 2, donatedAt: now, isPublic: true,
+  }
+  store.commitDonation(donation, now)
   const initial = await send(path)
-  const tag = initial.headers.get('etag') ?? ''
-  expect(tag).not.toBe('')
-  advance(1)
-  const cached = await send(path + '?page=1', { 'If-None-Match': 'W/' + tag })
-  expect(cached.status).toBe(304)
-  expect(cached.headers.get('age')).toBe('1')
-  expect(await (await send(path)).text()).toBe(await initial.text())
-  expect(calls()).toBe(1)
+  expect(await initial.text()).toContain('Alice')
+  const validator = { 'If-None-Match': 'W/' + initial.headers.get('etag') }
+  expect((await send(path, validator)).status).toBe(304)
 
-  const refresh = { 'Cache-Control': 'no-cache' }
-  expect((await send(path, refresh)).status).toBe(200)
-  expect(calls()).toBe(2)
-  expect((await send(path, refresh)).status).toBe(200)
-  expect(calls()).toBe(2)
-  expect(buckets).toEqual(['wall_refresh/unknown', 'wall_refresh/unknown'])
-  advance(5)
-  await send(path)
-  expect(calls()).toBe(3)
-
-  const cold = fixture()
-  expect((await cold.send(path, { 'If-None-Match': '*' })).status).toBe(304)
-  expect((await cold.send(path)).status).toBe(200)
-  expect(cold.calls()).toBe(1)
+  // A webhook in a different isolate only changes the shared Durable Object.
+  store.commitDonation({ ...donation, isPublic: false }, now)
+  const revalidated = await send(path, validator)
+  expect(revalidated.status).toBe(200)
+  expect(revalidated.headers.get('etag')).not.toBe(initial.headers.get('etag'))
+  expect(await revalidated.text()).not.toContain('Alice')
+  expect(await (await send(path)).text()).not.toContain('Alice')
 })
 
 it('discards unknown operations and invalid sessions before invoking the singleton', async () => {

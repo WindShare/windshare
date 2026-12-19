@@ -1,5 +1,4 @@
 import { ADMIN_APP_CSS, ADMIN_APP_JS, ADMIN_FAVICON_SVG, ADMIN_HTML } from './admin/assets'
-import { handlePublicWall } from './public-wall'
 import { handleAdminApi } from './admin/routes'
 import { parseAllowedOrigins, resolveCryptoCheckoutApiKey, type DonationsEnv } from './env'
 import {
@@ -31,6 +30,7 @@ import {
   type RuntimeDeps,
 } from './webhooks/handlers'
 
+const PUBLIC_WALL_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60'
 const AFDIAN_WEBHOOK_PREFIX = '/v1/donations/webhooks/afdian/'
 
 export interface WorkerDeps {
@@ -72,6 +72,21 @@ function handleAdminAssetRoute(method: string, pathname: string): Response | nul
     })
   }
   return null
+}
+
+async function handlePublicWall(request: Request, env: DonationsEnv): Promise<Response> {
+  const result = await getDonationWallStub(env).getPublicWall(request.headers.get('If-None-Match'))
+  const headers = new Headers({
+    'Access-Control-Allow-Origin': '*',
+    'Cache-Control': PUBLIC_WALL_CACHE_CONTROL,
+    ETag: result.etag,
+    'X-Content-Type-Options': 'nosniff',
+  })
+  if (result.notModified) {
+    return new Response(null, { status: 304, headers })
+  }
+  headers.set('Content-Type', 'application/json; charset=utf-8')
+  return new Response(result.json, { status: 200, headers })
 }
 
 function cryptoCorsHeaders(origin: string): Record<string, string> {
@@ -251,7 +266,7 @@ export async function handleWorkerFetch(
     })
   }
   if (method === 'GET' && pathname === '/v1/donations/wall') {
-    return handlePublicWall(request, env, runtime.nowSec())
+    return handlePublicWall(request, env)
   }
   if (method === 'OPTIONS' && pathname === '/v1/donations/crypto-intents') {
     return handleCryptoPreflight(request, env)

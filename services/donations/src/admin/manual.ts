@@ -1,4 +1,3 @@
-import { invalidateWall } from '../public-wall'
 import { parseOptionalIdempotencyKey } from '../idempotency'
 import type { DonationsEnv } from '../env'
 import { adminJsonResponse, getDonationWallStub } from '../http'
@@ -106,7 +105,6 @@ export async function handleCreateManualDonation(
   }
 
   const result = await getDonationWallStub(env).createManualDonation(parsed.input, deps.nowSec())
-  if (result.ok) invalidateWall(env)
   if (!result.ok) {
     if (result.code === 'idempotency_key_conflict' && parsed.input.idempotencyKey !== null) {
       logAdminManualIdempotencyConflict({

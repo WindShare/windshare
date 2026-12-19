@@ -52,7 +52,6 @@ import {
   type RuntimeDeps,
 } from '../webhooks/handlers'
 import { requestSource } from '../source'
-import { invalidateWall } from '../public-wall'
 import { BURST_SECONDS, sampleEdge, withinBurst } from '../edge-admission'
 import { handleSuperShareAdmin } from '../supershare/admin-routes'
 import { resolveAdminRoute, type Mutation } from './route'
@@ -135,7 +134,10 @@ async function authenticateAdmin(
     return credentials
   }
   const source = requestSource(request, env.TRUSTED_PROXY_IPS)
-  if (!source.ok) return adminJsonResponse({ error: source.error }, source.status)
+  if (!source.ok) {
+    logRequestSourceRejected({ route: '/v1/admin/', reason: source.reason, status: source.status })
+    return adminJsonResponse({ error: source.error }, source.status)
+  }
   if (!await withinBurst(env, source.key, 'admin')) return throttled()
   const sessionHash = deriveAdminSessionHash(adminPassword, credentials.token)
   sampleEdge('admin', 'verify_session')
@@ -503,7 +505,6 @@ async function handleVisibilityMutation(
     return adminJsonResponse({ error: result.code }, result.code === 'not_found' ? 404 : 409)
   }
 
-  invalidateWall(env)
   logDonationModerated({
     donationId: result.record.id,
     action: command.action,
