@@ -214,6 +214,12 @@ impl Language {
             (Self::SimplifiedChinese, "receive_session_required") => {
                 Some("请先重新打开分享链接，再继续此下载。")
             }
+            (Self::English, Failure::CODE_OUTPUT_OPERATION_ALREADY_RUNNING) => {
+                Some("Another program was handling the same download at the time.")
+            }
+            (Self::SimplifiedChinese, Failure::CODE_OUTPUT_OPERATION_ALREADY_RUNNING) => {
+                Some("当时有其他程序正在处理同一项下载。")
+            }
             (Self::English, "receive_requires_attention") => Some(
                 "This unfinished download cannot be resumed. Choose Download again or discard its partial data.",
             ),

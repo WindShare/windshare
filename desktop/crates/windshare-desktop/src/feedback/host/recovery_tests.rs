@@ -14,6 +14,10 @@ fn download(request: &str) -> HostAction {
 }
 
 fn rejected(action: HostAction, row: &str, code: &str) -> ActionEvent {
+    rejected_at(action, row, code, 1)
+}
+
+fn rejected_at(action: HostAction, row: &str, code: &str, started_attempt: u64) -> ActionEvent {
     ActionEvent {
         sequence: 1,
         action,
@@ -22,7 +26,7 @@ fn rejected(action: HostAction, row: &str, code: &str) -> ActionEvent {
             Some(ReceiveBlocker {
                 transfer_id: row.into(),
                 receive_operation_id: "old".into(),
-                started_attempt: 1,
+                started_attempt,
                 revision: 5,
             }),
         )),
@@ -195,19 +199,133 @@ fn discard_failure_follows_the_checkpoint_until_it_is_retired() {
     assert!(shell.is_empty());
 }
 
-#[test]
-fn restored_inventory_and_late_replies_use_the_row_that_was_blocking() {
-    let mut shell = ShellFeedback::default();
-    let busy = rejected(download("busy"), "a", "output_operation_already_running");
-    shell.apply_host_events(std::iter::once(&busy));
-    let mut row = task("a", "downloading", 1);
-    row.external_running = true;
-    observe(&mut shell, vec![row]);
-    assert!(shell.visible_host_failure().is_some());
-    observe(&mut shell, vec![task("a", "paused", 1)]);
-    assert!(shell.is_empty());
+fn external_rejection() -> ActionEvent {
+    rejected_at(
+        download("busy"),
+        "a",
+        Failure::CODE_OUTPUT_OPERATION_ALREADY_RUNNING,
+        0,
+    )
+}
 
-    // A lost reply can arrive after both the new launch and its failure.
+fn external_task(running: bool) -> ReceiveTransfer {
+    let mut row = task("a", if running { "downloading" } else { "paused" }, 0);
+    row.attempt = 0;
+    row.retained = true;
+    row.external_running = running;
+    row.can_resume = !running;
+    row
+}
+
+#[test]
+fn external_release_retires_a_rejection_already_shown() {
+    let mut shell = ShellFeedback::default();
+    shell.apply_host_events(std::iter::once(&external_rejection()));
+    observe(&mut shell, vec![external_task(true)]);
+    assert!(shell.present_error().is_some());
+    observe(&mut shell, vec![external_task(false)]);
+    assert!(shell.is_empty());
+}
+
+#[test]
+fn external_release_preserves_one_unseen_rejection_across_refreshes() {
+    for saw_external_task in [false, true] {
+        let mut shell = ShellFeedback::default();
+        shell.apply_host_events(std::iter::once(&external_rejection()));
+        if saw_external_task {
+            observe(&mut shell, vec![external_task(true)]);
+        }
+        let id = shell.visible_error().unwrap().id();
+        observe(&mut shell, vec![external_task(false)]);
+        assert_eq!(shell.present_error().unwrap().id(), id);
+        observe(
+            &mut shell,
+            vec![external_task(false), task("b", "downloading", 2)],
+        );
+        assert!(shell.dismiss_error(id));
+        observe(&mut shell, vec![external_task(false)]);
+        assert!(shell.is_empty());
+    }
+}
+
+#[test]
+fn a_covered_rejection_is_shown_once_in_the_current_session() {
+    let mut shell = ShellFeedback::default();
+    let released = Model {
+        revision: 7,
+        receives: vec![external_task(false)],
+        receive_session: Some(
+            serde_json::from_value(serde_json::json!({
+                "session_id": "session", "state": "connected", "share_instance": "share"
+            }))
+            .unwrap(),
+        ),
+        ..Model::default()
+    };
+    shell.apply_host_events(std::iter::once(&external_rejection()));
+    let cover = shell
+        .show_error(crate::feedback::ErrorScope::Share, "cover")
+        .unwrap();
+    shell.reconcile_host(&Model::default(), &released);
+    assert!(shell.dismiss_error(cover));
+    assert!(shell.present_error().is_some());
+
+    shell.apply_host_events(std::iter::once(&accepted(HostAction::Download {
+        operation_id: "other".into(),
+        session_id: "session".into(),
+        selection_fingerprint: 73,
+        origin: windshare_host::DownloadOrigin::Direct,
+    })));
+    assert!(shell.visible_host_failure().is_some());
+    let newer = shell
+        .show_error(crate::feedback::ErrorScope::Share, "newer")
+        .unwrap();
+    assert!(shell.dismiss_error(newer));
+    assert!(shell.is_empty());
+}
+
+#[test]
+fn repeated_external_refusals_replace_the_unseen_rejection() {
+    let mut shell = ShellFeedback::default();
+    shell.apply_host_events(std::iter::once(&external_rejection()));
+    observe(&mut shell, vec![external_task(false)]);
+    let first_id = shell.visible_error().unwrap().id();
+
+    let retry = ActionEvent {
+        sequence: 2,
+        ..external_rejection()
+    };
+    shell.apply_host_events(std::iter::once(&retry));
+    observe(&mut shell, vec![external_task(true)]);
+    assert_eq!(shell.host_failures.len(), 1);
+    assert_ne!(shell.present_error().unwrap().id(), first_id);
+    observe(&mut shell, vec![external_task(false)]);
+    assert!(shell.is_empty());
+}
+
+#[test]
+fn a_real_restart_or_completion_retires_an_unseen_external_rejection() {
+    for released_first in [false, true] {
+        for row in [
+            task("a", "preparing", 1),
+            task("a", "failed", 1),
+            task("a", "completed", 0),
+        ] {
+            let mut shell = ShellFeedback::default();
+            shell.apply_host_events(std::iter::once(&external_rejection()));
+            if released_first {
+                observe(&mut shell, vec![external_task(false)]);
+                assert!(shell.visible_host_failure().is_some());
+            }
+            observe(&mut shell, vec![row]);
+            assert!(shell.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_lost_reply_can_arrive_after_both_the_new_launch_and_its_failure() {
+    let mut shell = ShellFeedback::default();
     let old = rejected(
         HostAction::Redownload(windshare_host::TransferLaunch::from_transfers("a")),
         "a",

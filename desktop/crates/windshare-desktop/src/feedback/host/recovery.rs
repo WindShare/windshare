@@ -1,5 +1,6 @@
 use windshare_host::{
-    ActionRejection, HostAction, Model, ReceiveBlocker, ReceiveTransfer, ReceiveTransferState,
+    ActionRejection, Failure, HostAction, Model, ReceiveBlocker, ReceiveTransfer,
+    ReceiveTransferState,
 };
 
 #[cfg(test)]
@@ -11,7 +12,20 @@ enum Remedy {
     Start,
     Inspect,
     Discard,
-    ReleaseExternalOwner,
+    ExternalOwner(Ownership),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ownership {
+    Held,
+    Released,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Recovery {
+    Unchanged,
+    ExternalOwnerReleased,
+    Resolved,
 }
 
 pub(super) struct TransferRecovery {
@@ -25,35 +39,53 @@ impl TransferRecovery {
         let remedy = match (action, rejection.failure.code.as_str()) {
             (HostAction::Discard(_), _) => Remedy::Discard,
             (_, "receive_requires_attention" | "output_needs_attention") => Remedy::Inspect,
-            (_, "output_operation_already_running") => Remedy::ReleaseExternalOwner,
+            (_, Failure::CODE_OUTPUT_OPERATION_ALREADY_RUNNING) => {
+                Remedy::ExternalOwner(Ownership::Held)
+            }
             _ => Remedy::Start,
         };
         Some(Self { blocker, remedy })
     }
 
     pub(super) fn same_problem(&self, other: &Self) -> bool {
-        self.blocker.transfer_id == other.blocker.transfer_id && self.remedy == other.remedy
+        // A renewed refusal replaces the same launch even after the previous owner left.
+        self.blocker.transfer_id == other.blocker.transfer_id
+            && std::mem::discriminant(&self.remedy) == std::mem::discriminant(&other.remedy)
     }
 
-    pub(super) fn resolved(&self, model: &Model) -> bool {
+    pub(super) fn external_owner_released(&self) -> bool {
+        self.remedy == Remedy::ExternalOwner(Ownership::Released)
+    }
+
+    pub(super) fn observe(&mut self, model: &Model) -> Recovery {
         if model.revision <= self.blocker.revision {
-            return false;
+            return Recovery::Unchanged;
         }
-        let id = &self.blocker.transfer_id;
         // A newer full inventory also covers a task discarded entirely between wakeups.
-        let row = model.receives.iter().find(|row| row.operation_id == *id);
-        let resolved = row.is_none_or(|row| self.restored(row));
-        if resolved {
+        let row = model
+            .receives
+            .iter()
+            .find(|row| row.operation_id == self.blocker.transfer_id);
+        if row.is_none_or(|row| self.restored(row)) {
             tracing::debug!(
                 event = "desktop.transfer_failure_resolved",
-                transfer_id = %id,
+                transfer_id = %self.blocker.transfer_id,
                 remedy = ?self.remedy,
                 rejected_at = self.blocker.revision,
                 revision = model.revision,
                 started_attempt = row.map(|tr| tr.started_attempt),
             );
+            return Recovery::Resolved;
         }
-        resolved
+        // Release is a transition. Replaying it on every progress update could
+        // clear a late banner as soon as its first frame is drawn.
+        if self.remedy == Remedy::ExternalOwner(Ownership::Held)
+            && row.is_some_and(|row| !row.external_running)
+        {
+            self.remedy = Remedy::ExternalOwner(Ownership::Released);
+            return Recovery::ExternalOwnerReleased;
+        }
+        Recovery::Unchanged
     }
 
     fn restored(&self, row: &ReceiveTransfer) -> bool {
@@ -69,8 +101,7 @@ impl TransferRecovery {
         match self.remedy {
             // A later failure belongs to the new attempt, even when its entire
             // lifetime fits between two observations. Cleanup alone does not start it.
-            Remedy::Start => started || delivered,
-            Remedy::ReleaseExternalOwner => !row.external_running,
+            Remedy::Start | Remedy::ExternalOwner(_) => started || delivered,
             // A successful resume can reuse the same checkpoint. Only retirement
             // or replacement proves a request to discard it has been satisfied.
             Remedy::Discard => checkpoint_replaced || (output_clear && row.can_dismiss),

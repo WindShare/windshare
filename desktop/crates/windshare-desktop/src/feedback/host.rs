@@ -1,6 +1,6 @@
 mod recovery;
 
-use self::recovery::TransferRecovery;
+use self::recovery::{Recovery, TransferRecovery};
 use super::{ErrorAlert, ShellFeedback};
 use crate::{localization::Language, model::Page};
 use std::cell::Cell;
@@ -108,9 +108,22 @@ impl HostFailure {
             && (self.matches_request(action) || retires_related_action(action, &self.action))
     }
 
-    fn resolved_by_snapshot(&self, previous: &Model, current: &Model) -> bool {
-        if let Some(recovery) = &self.recovery {
-            return recovery.resolved(current);
+    fn retire_on_snapshot(&mut self, previous: &Model, current: &Model) -> bool {
+        if let Some(recovery) = &mut self.recovery {
+            return match recovery.observe(current) {
+                Recovery::Unchanged => false,
+                Recovery::ExternalOwnerReleased => {
+                    let presented = self.presented.get();
+                    tracing::debug!(
+                        event = "desktop.external_download_owner_released",
+                        alert_id = self.id,
+                        revision = current.revision,
+                        presented,
+                    );
+                    presented
+                }
+                Recovery::Resolved => true,
+            };
         }
         let action = &self.action;
         if let Some(id) = share_recovery(action) {
@@ -131,6 +144,18 @@ impl HostFailure {
             !current.receives.iter().any(|tr| tr.operation_id == id)
                 && previous.receives.iter().any(|tr| tr.operation_id == id)
         })
+    }
+
+    fn was_presented_for_previous_session(&self, session: Option<&str>) -> bool {
+        self.presented.get() && self.notice(session) == CommandNotice::PreviousDownload
+    }
+
+    fn was_presented_after_release(&self) -> bool {
+        self.presented.get()
+            && self
+                .recovery
+                .as_ref()
+                .is_some_and(TransferRecovery::external_owner_released)
     }
 
     fn same_notice(&self, other: &Self) -> bool {
@@ -282,6 +307,7 @@ impl ShellFeedback {
         let session = self.receive_focus.session();
         self.host_failures
             .retain(|entry| match entry.notice(session) {
+                _ if entry.was_presented_after_release() => false,
                 CommandNotice::Operation => false,
                 CommandNotice::PreviousDownload | CommandNotice::TransferDownload(_) => {
                     !entry.presented.get()
@@ -294,26 +320,24 @@ impl ShellFeedback {
             });
     }
 
-    // A rejected launch may have no transfer row. Keep it until delivered,
-    // but never resurrect a previous share's banner after it is superseded.
-    fn retire_presented_previous_downloads(&mut self) {
+    pub(super) fn begin_alert(&mut self) -> usize {
+        // A late rejection only explains a past action. Once shown, it must
+        // not reappear when the user dismisses a newer alert.
         let session = self.receive_focus.session();
         self.host_failures.retain(|entry| {
-            !entry.presented.get() || entry.notice(session) != CommandNotice::PreviousDownload
+            !entry.was_presented_for_previous_session(session)
+                && !entry.was_presented_after_release()
         });
-    }
-
-    pub(super) fn begin_alert(&mut self) -> usize {
-        self.retire_presented_previous_downloads();
         self.next_sequence += 1;
         self.next_sequence
     }
 
     fn receive_focus_changed(&mut self) {
-        self.retire_presented_previous_downloads();
         let session = self.receive_focus.session();
-        self.host_failures
-            .retain(|entry| browsing_session(&entry.action).is_none_or(|id| Some(id) == session));
+        self.host_failures.retain(|entry| {
+            !entry.was_presented_for_previous_session(session)
+                && browsing_session(&entry.action).is_none_or(|id| Some(id) == session)
+        });
     }
 
     fn observe_receive_session(&mut self, current: &Model) {
@@ -366,20 +390,19 @@ impl ShellFeedback {
         self.observe_receive_session(current);
         self.apply_host_events(current.action_events.since(&previous.action_events));
         self.host_failures
-            .retain(|entry| !entry.resolved_by_snapshot(previous, current));
+            .retain_mut(|entry| !entry.retire_on_snapshot(previous, current));
     }
 
     pub(super) fn apply_host_events<'a>(&mut self, events: impl Iterator<Item = &'a ActionEvent>) {
         for event in events {
             let action = &event.action;
             let Err(rejection) = &event.result else {
-                if let Some(session_id) = action.download_session()
-                    && Some(session_id) == self.receive_focus.session()
-                {
-                    self.retire_presented_previous_downloads();
-                }
-                self.host_failures
-                    .retain(|entry| !entry.resolved_by_reply(action));
+                let session = self.receive_focus.session();
+                let current_download = session.is_some() && action.download_session() == session;
+                self.host_failures.retain(|entry| {
+                    !(entry.resolved_by_reply(action)
+                        || current_download && entry.was_presented_for_previous_session(session))
+                });
                 continue;
             };
             if browsing_session(action).is_some_and(|id| Some(id) != self.receive_focus.session()) {
