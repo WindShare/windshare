@@ -63,12 +63,12 @@ func BenchmarkNativeRelaySignalingLatency(b *testing.B) {
 }
 
 type throughputSocket struct {
-	*websocket.Conn
+	relayv2.BufferedSocket
 	feedback *atomic.Uint64
 }
 
 func (s *throughputSocket) Write(ctx context.Context, kind websocket.MessageType, frame []byte) error {
-	err := s.Conn.Write(ctx, kind, frame)
+	err := s.BufferedSocket.Write(ctx, kind, frame)
 	if err == nil && len(frame) >= len(v2.DeliveryConsumedMagic) && string(frame[:4]) == v2.DeliveryConsumedMagic {
 		s.feedback.Add(1)
 	}
@@ -86,7 +86,7 @@ func benchmarkPair(b *testing.B, binaryPath string) (*runtimePair, *atomic.Uint6
 		if err != nil {
 			return nil, err
 		}
-		return &throughputSocket{Conn: socket, feedback: &feedback}, nil
+		return &throughputSocket{BufferedSocket: relayv2.BufferedSocket{Conn: socket}, feedback: &feedback}, nil
 	}
 	f := newDeliveryFixture()
 	sender, err := relayv2.DialSender(ctx, relayv2.SenderConfig{

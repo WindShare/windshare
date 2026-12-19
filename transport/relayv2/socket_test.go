@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,181 +41,128 @@ func TestQueuedWriteAndLinkReportSameSocketFailure(t *testing.T) {
 	}
 }
 
-type scriptedStreamMessage struct {
-	kind   websocket.MessageType
-	reader io.Reader
-	err    error
+// Embedding Conn promotes Reader. It must never bypass a decorator's Read.
+type observedReadSocket struct {
+	*websocket.Conn
+	reads *atomic.Int32
 }
 
-type scriptedStreamingSocket struct {
-	*scriptedSocket
-	streams chan scriptedStreamMessage
-}
-
-func newScriptedStreamingSocket() *scriptedStreamingSocket {
-	return &scriptedStreamingSocket{
-		scriptedSocket: newScriptedSocket(),
-		streams:        make(chan scriptedStreamMessage, 16),
+func (s *observedReadSocket) Read(ctx context.Context) (websocket.MessageType, []byte, error) {
+	kind, frame, err := s.Conn.Read(ctx)
+	if err == nil {
+		s.reads.Add(1)
 	}
+	return kind, frame, err
 }
 
-func (s *scriptedStreamingSocket) Reader(ctx context.Context) (websocket.MessageType, io.Reader, error) {
-	select {
-	case <-ctx.Done():
-		return 0, nil, ctx.Err()
-	case msg := <-s.streams:
-		return msg.kind, msg.reader, msg.err
-	}
-}
-
-type chunkedReader struct {
-	data          []byte
-	chunk         int
-	err           error
-	eofAt         bool
-	zeroBeforeEOF int
-}
-
-func (r *chunkedReader) Read(p []byte) (int, error) {
-	if len(r.data) == 0 {
-		if r.zeroBeforeEOF > 0 {
-			r.zeroBeforeEOF--
-			return 0, nil
+func TestRelaySocketReadContract(t *testing.T) {
+	t.Run("buffered", func(t *testing.T) {
+		checkRelaySocketReads(t, DialOptions{})
+	})
+	t.Run("decorated", func(t *testing.T) {
+		var reads atomic.Int32
+		checkRelaySocketReads(t, DialOptions{SocketDialer: func(ctx context.Context, target string, headers http.Header) (BinarySocket, error) {
+			conn, _, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPHeader: headers})
+			if err != nil {
+				return nil, err
+			}
+			return &observedReadSocket{Conn: conn, reads: &reads}, nil
+		}})
+		if got := reads.Load(); got != 3 {
+			t.Fatalf("observed %d successful reads, want descriptor and both data frames", got)
 		}
-		if r.err != nil {
-			return 0, r.err
-		}
-		return 0, io.EOF
-	}
-	n := min(len(p), len(r.data))
-	if r.chunk > 0 && n > r.chunk {
-		n = r.chunk
-	}
-	copy(p[:n], r.data[:n])
-	r.data = r.data[n:]
-	if len(r.data) == 0 && r.eofAt {
-		if r.err != nil {
-			return n, r.err
-		}
-		return n, io.EOF
-	}
-	return n, nil
+	})
 }
 
-func TestReadFrameIntoBoundariesAndErrors(t *testing.T) {
-	t.Run("chunked max size frame", func(t *testing.T) {
-		sock := newScriptedStreamingSocket()
-		payload := bytes.Repeat([]byte{0xab}, v2.MaxOpaqueCiphertextBytes)
-		encoded, err := (v2.OpaqueRoute{RelaySessionID: relaySessionID(7), Ciphertext: payload}).MarshalBinary()
+func checkRelaySocketReads(t *testing.T, options DialOptions) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	id := relaySessionID(3)
+	descriptor, err := (v2.DescriptorDelivery{RelaySessionID: id, Object: []byte("descriptor")}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := [][]byte{descriptor}
+	payloads := [][]byte{
+		bytes.Repeat([]byte{0x11}, v2.MaxOpaqueCiphertextBytes),
+		bytes.Repeat([]byte{0x22}, v2.MaxOpaqueCiphertextBytes),
+	}
+	for _, data := range payloads {
+		wire, err := (v2.OpaqueRoute{RelaySessionID: id, Ciphertext: data}).MarshalBinary()
 		if err != nil {
 			t.Fatal(err)
 		}
-		sock.streams <- scriptedStreamMessage{
-			kind:   websocket.MessageBinary,
-			reader: &chunkedReader{data: encoded, chunk: 1021},
+		messages = append(messages, wire)
+	}
+	// A valid prefix followed by one extra byte must reach the WebSocket
+	// limit, even after receiving a full-size frame.
+	oversized := append(bytes.Clone(messages[1]), 0xff)
+	messages = append(messages, oversized)
+	url, peerResult := serveRelayMessages(t, ctx, messages)
+	receiver, err := DialReceiver(ctx, ReceiverConfig{RelayBaseURL: url, ShareID: v2.ShareID{1}, Dial: options})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-receiver.Done():
+	}
+	if err := receiver.Err(); !errors.Is(err, ErrClosed) || !errors.Is(err, websocket.ErrMessageTooBig) || errors.Is(err, ErrProtocol) {
+		t.Fatalf("oversize message lost retryable socket failure: %v", err)
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case err := <-peerResult:
+		if websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
+			t.Fatalf("peer saw %v, want message-too-big close", err)
 		}
-		scratch := make([]byte, maxPostRegistrationFrameBytes)
-		kind, got, err := readFrameInto(t.Context(), sock, scratch)
-		if err != nil {
-			t.Fatalf("readFrameInto failed: %v", err)
-		}
-		if kind != websocket.MessageBinary || !bytes.Equal(got, encoded) {
-			t.Fatalf("unexpected frame: kind=%v len=%d want=%d", kind, len(got), len(encoded))
-		}
-	})
-
-	t.Run("overflow by one byte returns ErrProtocol", func(t *testing.T) {
-		for _, eofAt := range []bool{false, true} {
-			sock := newScriptedStreamingSocket()
-			oversize := make([]byte, maxPostRegistrationFrameBytes+1)
-			sock.streams <- scriptedStreamMessage{
-				kind:   websocket.MessageBinary,
-				reader: &chunkedReader{data: oversize, chunk: 4096, eofAt: eofAt},
+	}
+	// Delaying consumption until all reads have finished exposes borrowed
+	// storage escaping into either the descriptor or the asynchronous queue.
+	if string(receiver.Descriptor()) != "descriptor" {
+		t.Fatal("descriptor changed after socket reuse")
+	}
+	for i, want := range payloads {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case got := <-receiver.Channel().Recv():
+			if !bytes.Equal(got, want) {
+				t.Fatalf("frame %d changed after socket reuse", i)
 			}
-			scratch := make([]byte, maxPostRegistrationFrameBytes)
-			_, _, err := readFrameInto(t.Context(), sock, scratch)
-			if !errors.Is(err, ErrProtocol) {
-				t.Fatalf("eofAt=%v: err = %v, want ErrProtocol", eofAt, err)
-			}
 		}
-	})
-
-	t.Run("reader error wrapped as SocketError", func(t *testing.T) {
-		sock := newScriptedStreamingSocket()
-		cause := errors.New("boom")
-		sock.streams <- scriptedStreamMessage{
-			kind:   websocket.MessageBinary,
-			reader: &chunkedReader{data: []byte("partial"), chunk: 7, err: cause},
-		}
-		scratch := make([]byte, maxPostRegistrationFrameBytes)
-		_, _, err := readFrameInto(t.Context(), sock, scratch)
-		if !errors.Is(err, ErrClosed) || !errors.Is(err, cause) {
-			t.Fatalf("err = %v, want wrapped ErrClosed + cause", err)
-		}
-	})
-
-	t.Run("zero-byte frame", func(t *testing.T) {
-		sock := newScriptedStreamingSocket()
-		sock.streams <- scriptedStreamMessage{
-			kind:   websocket.MessageBinary,
-			reader: bytes.NewReader(nil),
-		}
-		scratch := make([]byte, maxPostRegistrationFrameBytes)
-		kind, got, err := readFrameInto(t.Context(), sock, scratch)
-		if err != nil || kind != websocket.MessageBinary || len(got) != 0 {
-			t.Fatalf("got (%v, %d, %v), want (MessageBinary, 0, nil)", kind, len(got), err)
-		}
-	})
-
-	t.Run("overflow probe tolerates zero-byte nil-error read", func(t *testing.T) {
-		sock := newScriptedStreamingSocket()
-		full := bytes.Repeat([]byte{0x5a}, maxPostRegistrationFrameBytes)
-		sock.streams <- scriptedStreamMessage{
-			kind:   websocket.MessageBinary,
-			reader: &chunkedReader{data: full, chunk: 8192, zeroBeforeEOF: 2},
-		}
-		scratch := make([]byte, maxPostRegistrationFrameBytes)
-		kind, got, err := readFrameInto(t.Context(), sock, scratch)
-		if err != nil {
-			t.Fatalf("readFrameInto failed: %v", err)
-		}
-		if kind != websocket.MessageBinary || !bytes.Equal(got, full) {
-			t.Fatalf("unexpected frame: kind=%v len=%d want=%d", kind, len(got), len(full))
-		}
-	})
+	}
 }
 
-func TestStreamingReadLoopDoesNotAliasConsecutiveFrames(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	sock := newScriptedStreamingSocket()
-	link := newTestLink(ctx, sock, false)
-	t.Cleanup(func() { link.stop(nil) })
-	channel := installGrantedChannel(link, relaySessionID(3))
-
-	firstPayload := bytes.Repeat([]byte{0x11}, 4096)
-	secondPayload := bytes.Repeat([]byte{0x22}, 4096)
-	firstWire, err := (v2.OpaqueRoute{RelaySessionID: channel.id, Ciphertext: firstPayload}).MarshalBinary()
-	if err != nil {
-		t.Fatal(err)
-	}
-	secondWire, err := (v2.OpaqueRoute{RelaySessionID: channel.id, Ciphertext: secondPayload}).MarshalBinary()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	sock.streams <- scriptedStreamMessage{kind: websocket.MessageBinary, reader: &chunkedReader{data: firstWire, chunk: 333}}
-	sock.streams <- scriptedStreamMessage{kind: websocket.MessageBinary, reader: &chunkedReader{data: secondWire, chunk: 555}}
-	go link.readLoop()
-
-	gotFirst := <-channel.Recv()
-	gotSecond := <-channel.Recv()
-	if !bytes.Equal(gotFirst, firstPayload) {
-		t.Fatalf("first received frame was corrupted after second frame reused scratch buffer")
-	}
-	if !bytes.Equal(gotSecond, secondPayload) {
-		t.Fatalf("second received frame mismatch")
-	}
+func serveRelayMessages(t *testing.T, ctx context.Context, messages [][]byte) (string, <-chan error) {
+	t.Helper()
+	peerResult := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			peerResult <- err
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		if _, _, err := conn.Read(ctx); err != nil {
+			peerResult <- err
+			return
+		}
+		for _, message := range messages {
+			if err := conn.Write(ctx, websocket.MessageBinary, message); err != nil {
+				peerResult <- err
+				return
+			}
+		}
+		_, _, err = conn.Read(ctx)
+		peerResult <- err
+	}))
+	t.Cleanup(server.Close)
+	return server.URL, peerResult
 }
 
 func TestPrepareSendDoesNotAliasCallerFrame(t *testing.T) {

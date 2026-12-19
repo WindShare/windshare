@@ -230,34 +230,14 @@ func (l *link) start() {
 	go l.heartbeatLoop()
 }
 
-// readLoop reads inbound frames into a single reusable scratch buffer when the
-// socket supports streaming reads. Each frame slice passed to receive may alias
-// scratch and is overwritten on the next iteration.
 func (l *link) readLoop() {
-	streamer, canStream := l.socket.(streamingBinarySocket)
-	var scratch []byte
-	if canStream {
-		scratch = make([]byte, maxPostRegistrationFrameBytes)
-	}
 	for {
-		var (
-			messageType websocket.MessageType
-			encoded     []byte
-			err         error
-		)
-		if canStream {
-			messageType, encoded, err = readFrameInto(l.ctx, streamer, scratch)
-		} else {
-			messageType, encoded, err = l.socket.Read(l.ctx)
-			if err != nil {
-				err = socketFailure(err)
-			}
-		}
+		encoded, err := readBinary(l.ctx, l.socket)
 		if err != nil {
 			l.stop(err)
 			return
 		}
-		if err := l.receive(messageType, encoded); err != nil {
+		if err := l.receive(encoded); err != nil {
 			l.stop(err)
 			return
 		}
@@ -267,11 +247,9 @@ func (l *link) readLoop() {
 	}
 }
 
-// receive dispatches a single inbound frame. encoded may alias readLoop's
-// reusable scratch buffer and is only valid until receive returns; no branch
-// may retain encoded or sub-slices of it past return.
-func (l *link) receive(messageType websocket.MessageType, encoded []byte) error {
-	if messageType != websocket.MessageBinary || len(encoded) < 4 {
+// Socket reads can borrow storage. Only owned values may outlive dispatch.
+func (l *link) receive(encoded []byte) error {
+	if len(encoded) < 4 {
 		return ErrProtocol
 	}
 	switch string(encoded[:4]) {
@@ -301,18 +279,18 @@ func (l *link) receive(messageType websocket.MessageType, encoded []byte) error 
 	case v2.ConnectionProbeAckMagic:
 		return l.acknowledgeProbe(encoded)
 	}
-	sessionID, _, err := v2.ParseOpaqueRouteHeader(encoded)
+	route, err := v2.ParseOpaqueRouteView(encoded)
 	if err != nil {
 		return ErrProtocol
 	}
 	l.channelMu.Lock()
-	channel := l.channels[sessionID]
+	channel := l.channels[route.RelaySessionID]
 	pending := channel != nil && channel.ownership == ownershipPending
 	l.channelMu.Unlock()
 	if channel == nil {
 		return ErrProtocol
 	}
-	if err := channel.deliver(encoded[v2.OpaqueRouteHeaderBytes:]); err != nil {
+	if err := channel.deliver(route.Ciphertext); err != nil {
 		return errors.Join(ErrProtocol, err)
 	}
 	if !l.fixed && pending && !l.announceChannel(channel) {

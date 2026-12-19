@@ -14,7 +14,10 @@ import (
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
-const registrationReadLimit = v2.MaxDescriptorBytes + v2.DescriptorDeliveryHeaderBytes
+const (
+	registrationReadLimit         = v2.MaxDescriptorBytes + v2.DescriptorDeliveryHeaderBytes
+	maxPostRegistrationFrameBytes = v2.OpaqueRouteHeaderBytes + v2.MaxOpaqueCiphertextBytes
+)
 
 type DialOptions struct {
 	HTTPClient *http.Client
@@ -49,7 +52,10 @@ func (options DialOptions) dial(ctx context.Context, target, relayBaseURL string
 	socket, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{ //nolint:bodyclose
 		HTTPClient: options.HTTPClient, HTTPHeader: options.Header,
 	})
-	return socket, dialFailure(relayBaseURL, response, err)
+	if err != nil {
+		return nil, dialFailure(relayBaseURL, response, err)
+	}
+	return &BufferedSocket{Conn: socket}, nil
 }
 
 type RegistrationStats struct {
@@ -323,7 +329,7 @@ func DialReceiver(ctx context.Context, config ReceiverConfig) (*ReceiverConnecti
 	}
 	link.start()
 	return &ReceiverConnection{
-		endpoint: endpoint, descriptor: append([]byte(nil), delivery.Object...), channel: channel, link: link,
+		endpoint: endpoint, descriptor: delivery.Object, channel: channel, link: link,
 	}, nil
 }
 

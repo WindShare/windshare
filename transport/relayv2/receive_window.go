@@ -78,10 +78,8 @@ func wakeReceive(f *receiveFlow) {
 	}
 }
 
-// receive enqueues a single inbound ciphertext frame. payload is borrowed from
-// the link's reusable read scratch buffer and will be overwritten by the next
-// frame, so bytes.Clone(payload) below is the single required ownership copy
-// and must not be removed.
+// The queue outlives the socket read. Clone only after admission so discarded
+// frames never acquire storage of their own.
 func (r *receiveBuffer) receive(f *receiveFlow, payload []byte) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -252,9 +250,6 @@ func (c *Channel) stopReceiving() {
 	}
 }
 
-// deliver hands an inbound ciphertext slice to the receive buffer. frame is
-// borrowed from the link's reusable read scratch buffer and is only valid until
-// deliver returns; receiveBuffer.receive takes an owned copy before queuing.
 func (c *Channel) deliver(frame []byte) error {
 	return c.link.receives.receive(c.receive, frame)
 }

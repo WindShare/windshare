@@ -1,6 +1,9 @@
 package v2
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"slices"
+)
 
 type DescriptorUpload struct{ Object []byte }
 
@@ -62,33 +65,35 @@ func (f OpaqueRoute) MarshalBinary() ([]byte, error) {
 	return append(result, f.Ciphertext...), nil
 }
 
-// ParseOpaqueRouteHeader validates a complete encoded OpaqueRoute frame
-// (including its ciphertext; a header-only slice returns ErrMalformed) and
-// returns its relay session ID and ciphertext length without copying the
-// payload. When err is nil, encoded[OpaqueRouteHeaderBytes:] is the validated
-// ciphertext and shares its backing array with encoded.
-func ParseOpaqueRouteHeader(encoded []byte) (RelaySessionID, uint32, error) {
+// OpaqueRouteView borrows its ciphertext from the encoded frame. The view
+// remains valid only until the caller modifies or reuses that storage.
+type OpaqueRouteView OpaqueRoute
+
+// ParseOpaqueRouteView validates a complete frame without copying its ciphertext.
+func ParseOpaqueRouteView(encoded []byte) (OpaqueRouteView, error) {
 	if len(encoded) < OpaqueRouteHeaderBytes || !reservedPrefix(encoded, "WS2O") {
-		return RelaySessionID{}, 0, ErrMalformed
+		return OpaqueRouteView{}, ErrMalformed
 	}
-	var id RelaySessionID
-	copy(id[:], encoded[8:8+RelaySessionIDBytes])
+	var view OpaqueRouteView
+	copy(view.RelaySessionID[:], encoded[8:8+RelaySessionIDBytes])
 	length := binary.BigEndian.Uint32(encoded[8+RelaySessionIDBytes : OpaqueRouteHeaderBytes])
-	if !nonzero(id[:]) || length == 0 || length > MaxOpaqueCiphertextBytes ||
+	if !nonzero(view.RelaySessionID[:]) || length == 0 || length > MaxOpaqueCiphertextBytes ||
 		uint64(OpaqueRouteHeaderBytes)+uint64(length) != uint64(len(encoded)) {
-		return RelaySessionID{}, 0, ErrMalformed
+		return OpaqueRouteView{}, ErrMalformed
 	}
-	return id, length, nil
+	view.Ciphertext = slices.Clip(encoded[OpaqueRouteHeaderBytes:])
+	return view, nil
 }
 
+// ParseOpaqueRoute returns an owned frame that survives reuse of encoded.
 func ParseOpaqueRoute(encoded []byte) (OpaqueRoute, error) {
-	id, _, err := ParseOpaqueRouteHeader(encoded)
+	view, err := ParseOpaqueRouteView(encoded)
 	if err != nil {
 		return OpaqueRoute{}, err
 	}
 	return OpaqueRoute{
-		RelaySessionID: id,
-		Ciphertext:     cloneBytes(encoded[OpaqueRouteHeaderBytes:]),
+		RelaySessionID: view.RelaySessionID,
+		Ciphertext:     cloneBytes(view.Ciphertext),
 	}, nil
 }
 

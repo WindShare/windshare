@@ -25,36 +25,39 @@ func TestOpaqueRouteMarshalExactCapacity(t *testing.T) {
 	}
 }
 
-func TestParseOpaqueRouteHeaderMatchesParseOpaqueRoute(t *testing.T) {
+func TestOpaqueRouteOwnership(t *testing.T) {
 	session := RelaySessionID{9, 8, 7, 6}
 	for _, size := range []int{1, 17, 1024, MaxOpaqueCiphertextBytes} {
-		payload := make([]byte, size)
-		for i := range payload {
-			payload[i] = byte(i*31 + 7)
-		}
-		encoded, err := (OpaqueRoute{RelaySessionID: session, Ciphertext: payload}).MarshalBinary()
+		payload := bytes.Repeat([]byte{0x61}, size)
+		wire, err := (OpaqueRoute{RelaySessionID: session, Ciphertext: payload}).MarshalBinary()
 		if err != nil {
-			t.Fatalf("size %d: MarshalBinary failed: %v", size, err)
+			t.Fatal(err)
 		}
-		id, length, err := ParseOpaqueRouteHeader(encoded)
+		// A pooled input may have room for another message beyond this frame.
+		encoded := append(wire, 0xff)[:len(wire)]
+		view, err := ParseOpaqueRouteView(encoded)
+		if err != nil || view.RelaySessionID != session || !bytes.Equal(view.Ciphertext, payload) {
+			t.Fatalf("size %d: invalid view: %v", size, err)
+		}
+		if cap(view.Ciphertext) != size {
+			t.Fatalf("size %d: borrowed payload exposes bytes beyond the frame", size)
+		}
+		owned, err := ParseOpaqueRoute(encoded)
 		if err != nil {
-			t.Fatalf("size %d: ParseOpaqueRouteHeader failed: %v", size, err)
+			t.Fatal(err)
 		}
-		route, err := ParseOpaqueRoute(encoded)
-		if err != nil {
-			t.Fatalf("size %d: ParseOpaqueRoute failed: %v", size, err)
+		clear(encoded)
+		if view.Ciphertext[0] != 0 || view.RelaySessionID != session {
+			t.Fatalf("size %d: only the view's ciphertext should borrow the input", size)
 		}
-		if id != route.RelaySessionID {
-			t.Fatalf("size %d: id = %x, want %x", size, id, route.RelaySessionID)
-		}
-		if int(length) != len(route.Ciphertext) {
-			t.Fatalf("size %d: length = %d, want %d", size, length, len(route.Ciphertext))
-		}
-		if !bytes.Equal(encoded[OpaqueRouteHeaderBytes:], route.Ciphertext) {
-			t.Fatalf("size %d: header view payload differs from ParseOpaqueRoute", size)
+		if owned.RelaySessionID != session || !bytes.Equal(owned.Ciphertext, payload) {
+			t.Fatalf("size %d: owned route changed after input reuse", size)
 		}
 	}
+}
 
+func TestOpaqueRouteParsersRejectMalformedFrames(t *testing.T) {
+	session := RelaySessionID{9, 8, 7, 6}
 	valid, err := (OpaqueRoute{RelaySessionID: session, Ciphertext: []byte("abc")}).MarshalBinary()
 	if err != nil {
 		t.Fatalf("MarshalBinary failed: %v", err)
@@ -66,6 +69,7 @@ func TestParseOpaqueRouteHeaderMatchesParseOpaqueRoute(t *testing.T) {
 	}{
 		{"empty", nil},
 		{"short header", valid[:OpaqueRouteHeaderBytes-1]},
+		{"missing ciphertext", valid[:OpaqueRouteHeaderBytes]},
 		{"wrong magic", append([]byte("WS2X"), valid[4:]...)},
 		{"wrong version", func() []byte { b := bytes.Clone(valid); b[4] = WireVersion + 1; return b }()},
 		{"nonzero reserved", func() []byte { b := bytes.Clone(valid); b[5] = 1; return b }()},
@@ -87,10 +91,10 @@ func TestParseOpaqueRouteHeaderMatchesParseOpaqueRoute(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, headerErr := ParseOpaqueRouteHeader(tc.input)
+			_, viewErr := ParseOpaqueRouteView(tc.input)
 			_, fullErr := ParseOpaqueRoute(tc.input)
-			if !errors.Is(headerErr, ErrMalformed) {
-				t.Fatalf("ParseOpaqueRouteHeader error = %v, want ErrMalformed", headerErr)
+			if !errors.Is(viewErr, ErrMalformed) {
+				t.Fatalf("ParseOpaqueRouteView error = %v, want ErrMalformed", viewErr)
 			}
 			if !errors.Is(fullErr, ErrMalformed) {
 				t.Fatalf("ParseOpaqueRoute error = %v, want ErrMalformed", fullErr)
@@ -114,7 +118,7 @@ func BenchmarkOpaqueRouteMarshal64KiB(b *testing.B) {
 	}
 }
 
-func BenchmarkParseOpaqueRouteHeader64KiB(b *testing.B) {
+func BenchmarkParseOpaqueRouteView64KiB(b *testing.B) {
 	encoded, err := (OpaqueRoute{
 		RelaySessionID: RelaySessionID{1, 2, 3, 4},
 		Ciphertext:     bytes.Repeat([]byte{0x5a}, MaxOpaqueCiphertextBytes),
@@ -125,9 +129,9 @@ func BenchmarkParseOpaqueRouteHeader64KiB(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(int64(MaxOpaqueCiphertextBytes))
 	for b.Loop() {
-		id, length, err := ParseOpaqueRouteHeader(encoded)
-		if err != nil || id == (RelaySessionID{}) || length != MaxOpaqueCiphertextBytes {
-			b.Fatalf("unexpected result: len=%d err=%v", length, err)
+		view, err := ParseOpaqueRouteView(encoded)
+		if err != nil || view.RelaySessionID == (RelaySessionID{}) || len(view.Ciphertext) != MaxOpaqueCiphertextBytes {
+			b.Fatalf("unexpected result: len=%d err=%v", len(view.Ciphertext), err)
 		}
 	}
 }
