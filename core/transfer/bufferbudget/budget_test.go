@@ -17,7 +17,13 @@ func TestProcessPressureReclaimsCacheWithoutRevokingActiveViews(t *testing.T) {
 	if !ok {
 		t.Fatal("initial reservation failed")
 	}
-	cached := storeTestBuffer(t, first, "first", []byte{1, 2}, firstHeld)
+	// The encoded prefix stays in the backing array. The reservation follows
+	// just the logical payload even after eviction while a delivery is live.
+	payload := content.BorrowPlaintext([]byte{0x42, 1, 2}).Slice(1, 3)
+	cached, err := first.Store("first", payload, firstHeld)
+	if err != nil {
+		t.Fatal(err)
+	}
 	view, delivery, live := cached.Acquire()
 	if !live || !bytes.Equal(view.Clone(), []byte{1, 2}) || first.Used() != 4 {
 		t.Fatal("delivery was not independently charged")

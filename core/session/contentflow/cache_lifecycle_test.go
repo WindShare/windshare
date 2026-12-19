@@ -170,8 +170,8 @@ func TestBlockCacheIsolatesLoaderAndPublicGetPayloads(t *testing.T) {
 	exported[0] ^= 1
 
 	second, err := cache.loadBlock(t.Context(), key, load)
-	if err != nil || loads != 1 || second.recordID != records.RecordIDFromObject([]byte("committed")) || string(second.payload) != "committed" {
-		t.Fatalf("cached hit loads=%d payload=%q id=%x err=%v", loads, second.payload, second.recordID, err)
+	if err != nil || loads != 1 || second.recordID != records.RecordIDFromObject([]byte("committed")) || string(second.source.Clone()) != "committed" {
+		t.Fatalf("cached hit loads=%d payload=%q id=%x err=%v", loads, second.source.Clone(), second.recordID, err)
 	}
 }
 
@@ -222,7 +222,7 @@ func TestSharedBlockCacheRetireRevisionReleasesBudgetAndSuppressesInFlightCachin
 
 		loadStarted := make(chan struct{})
 		allowFinish := make(chan struct{})
-		inFlightDone := make(chan cachedBlock, 1)
+		inFlightDone := make(chan encodedBlock, 1)
 		inFlightErr := make(chan error, 1)
 		go func() {
 			block, getErr := cache.loadBlock(context.Background(), keyFirst1, func(loadCtx context.Context) ([]byte, error) {
@@ -272,8 +272,8 @@ func TestSharedBlockCacheRetireRevisionReleasesBudgetAndSuppressesInFlightCachin
 		if err := <-inFlightErr; err != nil {
 			t.Fatalf("retired in-flight load failed: %v", err)
 		}
-		if block := <-inFlightDone; string(block.payload) != "in-flight" {
-			t.Fatalf("retired in-flight payload=%q", block.payload)
+		if block := <-inFlightDone; string(block.source.Clone()) != "in-flight" {
+			t.Fatalf("retired in-flight payload=%q", block.source.Clone())
 		}
 		if cache.UsedBytes() != 8 {
 			t.Fatalf("retired in-flight load repopulated cache: used=%d want=8", cache.UsedBytes())
@@ -287,7 +287,7 @@ func TestSharedBlockCacheRetireRevisionReleasesBudgetAndSuppressesInFlightCachin
 	})
 }
 
-func TestSharedBlockCacheLoadBlockSharesBufferAndExportedGetClones(t *testing.T) {
+func TestSharedBlockCacheExportedGetIsolatesCommittedSource(t *testing.T) {
 	descriptor := flowDescriptor(t, uint64(catalog.MinChunkSize))
 	process, err := NewProcessCacheBudget(64)
 	if err != nil {
@@ -310,8 +310,8 @@ func TestSharedBlockCacheLoadBlockSharesBufferAndExportedGetClones(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if &block.payload[0] != &loaded[0] {
-		t.Fatal("loadBlock unexpectedly copied the freshly loaded payload")
+	if block.source.Len() != len(loaded) || block.recordID != records.RecordIDFromObject(loaded) {
+		t.Fatal("cache committed an unexpected record")
 	}
 
 	exported, err := cache.Get(t.Context(), key, func(context.Context) ([]byte, error) {
@@ -321,7 +321,7 @@ func TestSharedBlockCacheLoadBlockSharesBufferAndExportedGetClones(t *testing.T)
 		t.Fatalf("exported Get = %q, err=%v", exported, err)
 	}
 	exported[0] ^= 0xff
-	if string(block.payload) != "owned-block-bytes" {
+	if string(block.source.Clone()) != "owned-block-bytes" {
 		t.Fatal("mutating exported Get result mutated cached payload")
 	}
 }

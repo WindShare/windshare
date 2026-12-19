@@ -279,7 +279,7 @@ func mustOpener(t *testing.T, key TrafficKey, binding EnvelopeBinding) *Envelope
 	return opener
 }
 
-func TestNewFragmentMessageMatchesDecodeMessageAndIsolatesCallerBuffers(t *testing.T) {
+func TestFragmentSourceMessageMatchesDecodeAndIsolatesCallerBuffers(t *testing.T) {
 	header := make([]byte, 44)
 	header[0] = 1
 	header[1] = byte(MessageBlockFragment)
@@ -295,57 +295,56 @@ func TestNewFragmentMessageMatchesDecodeMessageAndIsolatesCallerBuffers(t *testi
 	if err != nil {
 		t.Fatalf("DecodeMessage: %v", err)
 	}
-	gotBytes, err := NewFragmentMessage(header, payload)
-	if err != nil {
-		t.Fatalf("NewFragmentMessage([]byte): %v", err)
+	source := BorrowFragmentSource(payload)
+	if &source.data[0] != &payload[0] {
+		t.Fatal("borrowing a source copied the encoded record")
 	}
-	gotString, err := NewFragmentMessage(header, string(payload))
+	clone := source.Clone()
+	clone[0] ^= 0xff
+	got, err := source.Message(header, 0, source.Len())
 	if err != nil {
-		t.Fatalf("NewFragmentMessage(string): %v", err)
+		t.Fatal(err)
 	}
-
-	// Mutating caller slices after construction must not affect the Message.
+	for _, bounds := range [][2]int{{-1, 0}, {1, 0}, {0, 0}, {0, source.Len() + 1}} {
+		if _, err := source.Message(header, bounds[0], bounds[1]); !errors.Is(err, ErrInvalidMessage) {
+			t.Fatalf("invalid fragment bounds %v: %v", bounds, err)
+		}
+	}
+	// The message can outlive both the header and the borrowed source.
 	header[0] ^= 0xff
 	payload[0] ^= 0xff
-
-	for _, tc := range []struct {
-		name string
-		msg  Message
-	}{
-		{name: "bytes", msg: gotBytes},
-		{name: "string", msg: gotString},
-	} {
-		if !tc.msg.CanSeal() || tc.msg.Kind() != want.Kind() || tc.msg.PlaintextLen() != len(combined) || tc.msg.BodyLen() != len(combined) {
-			t.Fatalf("%s: metadata mismatch: canSeal=%t kind=%d len=%d/%d", tc.name, tc.msg.CanSeal(), tc.msg.Kind(), tc.msg.PlaintextLen(), tc.msg.BodyLen())
-		}
-		gotOp, ok := tc.msg.OperationID()
-		wantOp, _ := want.OperationID()
-		if !ok || gotOp != wantOp {
-			t.Fatalf("%s: operationID=%v ok=%t want=%v", tc.name, gotOp, ok, wantOp)
-		}
-		if !bytes.Equal(tc.msg.Body(), combined) {
-			t.Fatalf("%s: Body mutated or mismatched", tc.name)
-		}
-		enc, err := EncodeMessage(tc.msg)
-		if err != nil || !bytes.Equal(enc, combined) {
-			t.Fatalf("%s: EncodeMessage err=%v match=%t", tc.name, err, bytes.Equal(enc, combined))
-		}
+	if !got.CanSeal() || got.Kind() != want.Kind() || got.PlaintextLen() != len(combined) || got.BodyLen() != len(combined) {
+		t.Fatalf("metadata mismatch: canSeal=%t kind=%d len=%d/%d", got.CanSeal(), got.Kind(), got.PlaintextLen(), got.BodyLen())
 	}
+	gotOp, ok := got.OperationID()
+	wantOp, _ := want.OperationID()
+	if !ok || gotOp != wantOp {
+		t.Fatalf("operationID=%v ok=%t want=%v", gotOp, ok, wantOp)
+	}
+	if !bytes.Equal(got.Body(), combined) {
+		t.Fatal("Body mutated or mismatched")
+	}
+	enc, err := EncodeMessage(got)
+	if err != nil || !bytes.Equal(enc, combined) {
+		t.Fatalf("EncodeMessage err=%v match=%t", err, bytes.Equal(enc, combined))
+	}
+}
 
-	// Rejection parity.
-	if _, err := NewFragmentMessage(make([]byte, 4), payload); !errors.Is(err, ErrFragmentHeader) {
+func TestFragmentSourceRejectsInvalidHeadersAndSize(t *testing.T) {
+	source := BorrowFragmentSource([]byte("payload"))
+	if _, err := source.Message(make([]byte, 4), 0, source.Len()); !errors.Is(err, ErrFragmentHeader) {
 		t.Fatalf("short header err=%v want ErrFragmentHeader", err)
 	}
 	badKind := make([]byte, 12)
 	badKind[0] = 1
 	badKind[1] = byte(MessageSessionTerminal)
-	if _, err := NewFragmentMessage(badKind, payload); !errors.Is(err, ErrInvalidMessage) {
+	if _, err := source.Message(badKind, 0, source.Len()); !errors.Is(err, ErrInvalidMessage) {
 		t.Fatalf("bad kind err=%v want ErrInvalidMessage", err)
 	}
 	zeroOp := make([]byte, 12)
 	zeroOp[0] = 1
 	zeroOp[1] = byte(MessageBlockFragment)
-	if _, err := NewFragmentMessage(zeroOp, payload); !errors.Is(err, ErrInvalidOperationID) {
+	if _, err := source.Message(zeroOp, 0, source.Len()); !errors.Is(err, ErrInvalidOperationID) {
 		t.Fatalf("zero op err=%v want ErrInvalidOperationID", err)
 	}
 	validHeader := make([]byte, 12)
@@ -353,7 +352,7 @@ func TestNewFragmentMessageMatchesDecodeMessageAndIsolatesCallerBuffers(t *testi
 	validHeader[1] = byte(MessageBlockFragment)
 	OperationID(9).PutBigEndian(validHeader[4:12])
 	oversized := make([]byte, MaxEnvelopePlaintextBytes-len(validHeader)+1)
-	if _, err := NewFragmentMessage(validHeader, oversized); !errors.Is(err, ErrMessageTooLarge) {
+	if _, err := BorrowFragmentSource(oversized).Message(validHeader, 0, len(oversized)); !errors.Is(err, ErrMessageTooLarge) {
 		t.Fatalf("oversized err=%v want ErrMessageTooLarge", err)
 	}
 }
@@ -375,7 +374,8 @@ func TestMessageBodyReadHelpersAndZeroValue(t *testing.T) {
 	header[0] = 1
 	header[1] = byte(MessageBlockFragment)
 	OperationID(12).PutBigEndian(header[4:12])
-	msg, err := NewFragmentMessage(header, []byte("abcdef"))
+	source := BorrowFragmentSource([]byte("abcdef"))
+	msg, err := source.Message(header, 0, source.Len())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +417,8 @@ func TestSealMessageAndOpenMessageParityAndErrorWrapping(t *testing.T) {
 	header[1] = byte(MessageBlockFragment)
 	header[2] = 1
 	OperationID(42).PutBigEndian(header[4:12])
-	fragMsg, err := NewFragmentMessage(header, bytes.Repeat([]byte{0x5a}, 1024))
+	source := BorrowFragmentSource(bytes.Repeat([]byte{0x5a}, 1024))
+	fragMsg, err := source.Message(header, 0, source.Len())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -503,7 +504,7 @@ func BenchmarkFragmentSealOpen(b *testing.B) {
 		b.SetBytes(int64(len(payload)))
 		b.ResetTimer()
 		for range b.N {
-			msg, err := NewFragmentMessage(header, payload)
+			msg, err := BorrowFragmentSource(payload).Message(header, 0, len(payload))
 			if err != nil {
 				b.Fatal(err)
 			}

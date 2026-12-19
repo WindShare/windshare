@@ -14,6 +14,7 @@ type Cached[K comparable] struct {
 }
 
 // Store consumes a matching reservation without changing the charged total.
+// Only the view's plaintext length follows it from delivery into the cache.
 // Rejecting an invalid handoff leaves the caller's ownership untouched.
 func (a *Account[K]) Store(key K, data content.Plaintext, reservation Reservation) (*Cached[K], error) {
 	b := a.budget

@@ -31,7 +31,8 @@ type RevisionStore interface {
 type RecordEncoder interface {
 	EncodeRevision(content.FileRevisionDescriptor) ([]byte, error)
 	// PrepareBlockBuffer gives the caller an exclusive object and its plaintext
-	// slot. The object can enter the shared cache once the slot is filled.
+	// slot. Neither slice may be retained by the encoder because the filled
+	// object is shared by all recipients without another copy.
 	PrepareBlockBuffer(content.FileRevisionDescriptor, uint64) (object, payload []byte, err error)
 }
 
@@ -349,22 +350,22 @@ func (s *SenderService) blockPayload(
 	leaseID content.LeaseID,
 	descriptor content.FileRevisionDescriptor,
 	index uint64,
-) (cachedBlock, error) {
+) (encodedBlock, error) {
 	if err := s.store.ValidateLease(leaseID, descriptor); err != nil {
 		if content.IsRevisionInvalidated(err) {
 			s.invalidateOwnedRevision(descriptor)
 		} else if errors.Is(err, content.ErrLeaseExpired) || errors.Is(err, content.ErrInvalidLease) {
 			s.detachLease(leaseID)
 		}
-		return cachedBlock{}, errors.Join(errRevisionOperationScope, err)
+		return encodedBlock{}, errors.Join(errRevisionOperationScope, err)
 	}
 	ref, err := content.NewBlockRef(descriptor.FileID(), descriptor.FileRevision(), index, descriptor.Geometry())
 	if err != nil {
-		return cachedBlock{}, err
+		return encodedBlock{}, err
 	}
 	cacheKey, err := NewBlockCacheKey(descriptor, index)
 	if err != nil {
-		return cachedBlock{}, err
+		return encodedBlock{}, err
 	}
 	object, err := s.cache.loadBlock(ctx, cacheKey, func(ctx context.Context) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
@@ -389,10 +390,10 @@ func (s *SenderService) blockPayload(
 func emitBlockPayload(
 	ctx context.Context,
 	operationID protocolsession.OperationID,
-	block cachedBlock,
+	block encodedBlock,
 	emit func(context.Context, protocolsession.Message) error,
 ) error {
-	fragments, err := fragmentRecord(operationID, block.recordID, block.payload)
+	fragments, err := block.fragments(operationID)
 	if err != nil {
 		return err
 	}

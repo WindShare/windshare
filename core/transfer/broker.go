@@ -32,7 +32,10 @@ const (
 	DefaultProcessPlaintextBytes = uint64(1) << 30
 )
 
-// PlaintextBudget is shared by receivers without sharing their plaintext.
+// PlaintextBudget limits logical plaintext bytes across receivers. Attempts,
+// deliveries and cached blocks have independent lifetimes even when they share
+// storage. A cached view can also keep its record prefix and allocator padding
+// alive, so this admission limit cannot predict heap usage.
 type PlaintextBudget = bufferbudget.Budget
 
 func NewPlaintextBudget(limit uint64) (*PlaintextBudget, error) {

@@ -9,7 +9,6 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
-	"github.com/windshare/windshare/core/content/records"
 )
 
 const (
@@ -50,18 +49,9 @@ func NewBlockCacheKey(descriptor content.FileRevisionDescriptor, index uint64) (
 	}, nil
 }
 
-// cachedBlock holds an immutable encoded block payload alongside the RecordID
-// committed when that payload entered the cache. payload is read-only after
-// entering the cache; in-package callers share the backing slice without
-// copying and must never mutate it, while exported Get clones on exit.
-type cachedBlock struct {
-	payload  []byte
-	recordID records.RecordID
-}
-
 type cacheEntry struct {
 	key   BlockCacheKey
-	block cachedBlock
+	block encodedBlock
 	bytes uint64
 }
 
@@ -72,7 +62,7 @@ type cacheCall struct {
 	waiters     int
 	completed   bool
 	uncacheable bool
-	block       cachedBlock
+	block       encodedBlock
 	err         error
 }
 
@@ -127,22 +117,22 @@ func (c *SharedBlockCache) Get(ctx context.Context, key BlockCacheKey, load func
 	if err != nil {
 		return nil, err
 	}
-	return bytes.Clone(block.payload), nil
+	return block.source.Clone(), nil
 }
 
 // loadBlock takes ownership of a successful loader result. All waiters and
 // later cache hits share the same immutable payload and its committed digest.
-func (c *SharedBlockCache) loadBlock(ctx context.Context, key BlockCacheKey, load func(context.Context) ([]byte, error)) (cachedBlock, error) {
+func (c *SharedBlockCache) loadBlock(ctx context.Context, key BlockCacheKey, load func(context.Context) ([]byte, error)) (encodedBlock, error) {
 	if err := ctx.Err(); err != nil {
-		return cachedBlock{}, err
+		return encodedBlock{}, err
 	}
 	if load == nil || key.ShareInstance != c.share || key.FileID.IsZero() || key.FileRevision.IsZero() {
-		return cachedBlock{}, ErrInvalidCacheKey
+		return encodedBlock{}, ErrInvalidCacheKey
 	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return cachedBlock{}, ErrServiceClosed
+		return encodedBlock{}, ErrServiceClosed
 	}
 	if element := c.entries[key]; element != nil {
 		c.lru.MoveToFront(element)
@@ -200,7 +190,7 @@ func (c *SharedBlockCache) watchRevision(
 	}, nil
 }
 
-func (c *SharedBlockCache) await(ctx context.Context, key BlockCacheKey, call *cacheCall) (cachedBlock, error) {
+func (c *SharedBlockCache) await(ctx context.Context, key BlockCacheKey, call *cacheCall) (encodedBlock, error) {
 	select {
 	case <-call.done:
 		return call.block, call.err
@@ -214,20 +204,19 @@ func (c *SharedBlockCache) await(ctx context.Context, key BlockCacheKey, call *c
 			}
 		}
 		c.mu.Unlock()
-		return cachedBlock{}, ctx.Err()
+		return encodedBlock{}, ctx.Err()
 	}
 }
 
 func (c *SharedBlockCache) runLoad(key BlockCacheKey, call *cacheCall, load func(context.Context) ([]byte, error)) {
 	defer c.loads.Done()
 	payload, err := load(call.ctx)
-	var block cachedBlock
+	var block encodedBlock
 	if err == nil {
 		if len(payload) == 0 {
 			err = errors.New("block loader returned an empty payload")
 		} else {
-			block.recordID = records.RecordIDFromObject(payload)
-			block.payload = payload
+			block = bindEncodedBlock(payload)
 		}
 	}
 	c.mu.Lock()
@@ -278,13 +267,13 @@ func (c *SharedBlockCache) completeTerminatedCallLocked(call *cacheCall, err err
 		return
 	}
 	call.completed = true
-	call.block, call.err = cachedBlock{}, err
+	call.block, call.err = encodedBlock{}, err
 	close(call.done)
 	call.cancel()
 }
 
-func (c *SharedBlockCache) storeLocked(key BlockCacheKey, block cachedBlock) {
-	bytes := uint64(len(block.payload))
+func (c *SharedBlockCache) storeLocked(key BlockCacheKey, block encodedBlock) {
+	bytes := uint64(block.source.Len())
 	if bytes > c.maxBytes {
 		return
 	}

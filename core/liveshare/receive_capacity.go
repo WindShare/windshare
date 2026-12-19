@@ -8,7 +8,9 @@ import (
 )
 
 type ReceiveCapacityLimits struct {
-	Reassembly     contentflow.ReassemblyLimits
+	Reassembly contentflow.ReassemblyLimits
+	// PlaintextBytes limits logical reservations for blocks and their readers.
+	// Encoded record sizes are charged separately during reassembly.
 	PlaintextBytes uint64
 }
 

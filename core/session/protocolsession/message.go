@@ -144,7 +144,7 @@ func EncodeBody(value any) ([]byte, error) {
 }
 
 // NewMessage validates an ordinary CBOR message and owns copies of all input.
-// Binary block fragments use DecodeMessage or NewFragmentMessage because their
+// Binary block fragments use DecodeMessage or FragmentSource.Message because their
 // operation identity is part of the fixed fragment header rather than the CBOR
 // wrapper.
 func NewMessage(kind MessageKind, operationID *OperationID, body []byte) (Message, error) {
@@ -265,9 +265,27 @@ func EncodeMessage(message Message) ([]byte, error) {
 	return bytes.Clone(message.plaintext), nil
 }
 
-// NewFragmentMessage validates a block-fragment routing header and copies
-// header and payload into a single owned Message buffer without an extra clone.
-func NewFragmentMessage[T ~[]byte | ~string](header []byte, payload T) (Message, error) {
+// FragmentSource shares an encoded object across recipients without exposing
+// writable bytes after the sender has committed the record digest.
+type FragmentSource struct {
+	data []byte
+}
+
+// BorrowFragmentSource requires the owner to keep data unchanged until the
+// last source is dropped. Messages own their bytes independently.
+func BorrowFragmentSource(data []byte) FragmentSource {
+	return FragmentSource{data: data}
+}
+
+func (s FragmentSource) Len() int { return len(s.data) }
+
+func (s FragmentSource) Clone() []byte { return bytes.Clone(s.data) }
+
+func (s FragmentSource) Message(header []byte, start, end int) (Message, error) {
+	if start < 0 || start >= end || end > len(s.data) {
+		return Message{}, fmt.Errorf("%w: fragment range [%d,%d) outside source of %d bytes", ErrInvalidMessage, start, end, len(s.data))
+	}
+	payload := s.data[start:end]
 	if len(header) < fragmentRoutingHeaderBytes {
 		return Message{}, ErrFragmentHeader
 	}

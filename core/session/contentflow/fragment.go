@@ -39,22 +39,37 @@ type Fragment struct {
 	Payload     []byte
 }
 
-func FragmentRecord(operationID protocolsession.OperationID, object []byte) ([]protocolsession.Message, error) {
-	return fragmentRecord(operationID, records.RecordIDFromObject(object), object)
+// The digest and its immutable source travel together so a cache hit cannot
+// accidentally frame one record with another record's identity.
+type encodedBlock struct {
+	source   protocolsession.FragmentSource
+	recordID records.RecordID
 }
 
-func fragmentRecord[T ~[]byte | ~string](operationID protocolsession.OperationID, recordID records.RecordID, object T) ([]protocolsession.Message, error) {
-	if operationID.IsZero() || recordID.IsZero() || len(object) == 0 || len(object) > records.MaxBlockRecordObjectBytes {
+func bindEncodedBlock(object []byte) encodedBlock {
+	return encodedBlock{
+		source:   protocolsession.BorrowFragmentSource(object),
+		recordID: records.RecordIDFromObject(object),
+	}
+}
+
+func FragmentRecord(operationID protocolsession.OperationID, object []byte) ([]protocolsession.Message, error) {
+	return bindEncodedBlock(object).fragments(operationID)
+}
+
+func (block encodedBlock) fragments(operationID protocolsession.OperationID) ([]protocolsession.Message, error) {
+	length := block.source.Len()
+	if operationID.IsZero() || block.recordID.IsZero() || length == 0 || length > records.MaxBlockRecordObjectBytes {
 		return nil, ErrFragmentMalformed
 	}
-	count := (len(object) + MaxFragmentPayloadBytes - 1) / MaxFragmentPayloadBytes
+	count := (length + MaxFragmentPayloadBytes - 1) / MaxFragmentPayloadBytes
 	if count == 0 || count > MaxFragmentCount {
 		return nil, ErrFragmentMalformed
 	}
 	messages := make([]protocolsession.Message, count)
 	for index := range count {
 		start := index * MaxFragmentPayloadBytes
-		end := min(start+MaxFragmentPayloadBytes, len(object))
+		end := min(start+MaxFragmentPayloadBytes, length)
 		var header [FragmentHeaderBytes]byte
 		header[0] = protocolsession.FragmentCodecVersion
 		header[1] = byte(protocolsession.MessageBlockFragment)
@@ -62,12 +77,12 @@ func fragmentRecord[T ~[]byte | ~string](operationID protocolsession.OperationID
 			header[2] = 1
 		}
 		operationID.PutBigEndian(header[4:12])
-		copy(header[12:28], recordID.Bytes())
+		copy(header[12:28], block.recordID[:])
 		binary.BigEndian.PutUint32(header[28:32], uint32(index))
 		binary.BigEndian.PutUint32(header[32:36], uint32(count))
-		binary.BigEndian.PutUint32(header[36:40], uint32(len(object)))
+		binary.BigEndian.PutUint32(header[36:40], uint32(length))
 		binary.BigEndian.PutUint32(header[40:44], uint32(end-start))
-		message, err := protocolsession.NewFragmentMessage(header[:], object[start:end])
+		message, err := block.source.Message(header[:], start, end)
 		if err != nil {
 			return nil, fmt.Errorf("build block fragment %d: %w", index, err)
 		}

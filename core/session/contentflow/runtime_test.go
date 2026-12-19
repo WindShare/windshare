@@ -490,7 +490,7 @@ func testSharedBlockCacheIsolatesConsumerCancellationAndInvalidation(t *testing.
 	secondResult := make(chan string, 1)
 	go func() {
 		object, _ := cache.loadBlock(context.Background(), key, loader)
-		secondResult <- string(object.payload)
+		secondResult <- string(object.source.Clone())
 	}()
 	synctest.Wait()
 	cache.mu.Lock()
@@ -507,7 +507,7 @@ func testSharedBlockCacheIsolatesConsumerCancellationAndInvalidation(t *testing.
 	if object := <-secondResult; object != "payload" {
 		t.Fatalf("second consumer object=%q", object)
 	}
-	if object, err := cache.loadBlock(context.Background(), key, loader); err != nil || string(object.payload) != "payload" || loads.Load() != 1 {
+	if object, err := cache.loadBlock(context.Background(), key, loader); err != nil || string(object.source.Clone()) != "payload" || loads.Load() != 1 {
 		t.Fatalf("cache hit object=%q loads=%d err=%v", object, loads.Load(), err)
 	}
 

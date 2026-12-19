@@ -556,7 +556,7 @@ func BenchmarkFragmentAndReassemble1MiB(b *testing.B) {
 	for i := range object {
 		object[i] = byte(i)
 	}
-	block := cachedBlock{recordID: records.RecordIDFromObject(object), payload: object}
+	block := bindEncodedBlock(object)
 	hierarchy, _ := reassemblyHierarchy(b, ReassemblyLimits{Bytes: uint64(len(object)), Records: 1})
 	assembler, err := NewAssembler(flowID[protocolsession.ProtocolSessionID](12), hierarchy, nil)
 	if err != nil {
@@ -572,7 +572,7 @@ func BenchmarkFragmentAndReassemble1MiB(b *testing.B) {
 		if err != nil || capacity == nil {
 			b.Fatalf("reserve assembly: %v", err)
 		}
-		messages, err := fragmentRecord(op, block.recordID, block.payload)
+		messages, err := block.fragments(op)
 		if err != nil {
 			b.Fatal(err)
 		}

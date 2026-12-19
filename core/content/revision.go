@@ -99,6 +99,8 @@ type StableFile interface {
 	ExactSize() uint64
 	ModifiedTime() catalog.ModifiedTime
 	Verify(context.Context) error
+	// The destination may become part of a shared, digest-bound record as soon
+	// as ReadAt returns. Never retain it, even on cancellation or failure.
 	ReadAt(context.Context, []byte, uint64) (int, error)
 	Close() error
 }
