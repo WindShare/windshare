@@ -152,12 +152,20 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
 
   it('keeps all recent donations but ranks equivalent names once across incremental writes and rebuilds', () => {
     const { store, db } = createInMemoryWallStoreWithDb()
-    const names = ['Alice', 'Ａ\u034Flice', 'Ali\u2063ce', 'Al\u200Dice', '👩‍💻', '👩💻', 'Carol']
-    for (const [index, displayName] of names.entries()) {
+    const donations = [
+      ['Alice', '第一次支持 👩‍💻'],
+      ['Ａ\u034Flice', '再接再厉！'],
+      ['Ali\u2063ce', 'Keep building'],
+      ['Al\u200Dice', '谢谢 ❤️'],
+      ['👩‍💻', 'Joined emoji'],
+      ['👩💻', 'Separate emoji'],
+      ['Carol', '支持开源'],
+    ] as const
+    for (const [index, [displayName, message]] of donations.entries()) {
       store.commitDonation({
         provider: 'kofi',
         externalId: String(index),
-        submission: preparePublicSubmission(displayName, null),
+        submission: preparePublicSubmission(displayName, message),
         amountMinor: 5000 - index * 500,
         currency: 'USD',
         minorDigits: 2,
@@ -166,7 +174,7 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     }
     const incremental = store.getPublicWallSnapshot()
     const wall = JSON.parse(incremental.json) as PublicWallResponse
-    expect(wall.entries.map(entry => entry.displayName)).toEqual(names.toReversed())
+    expect(wall.entries.map(({ displayName, message }) => [displayName, message])).toEqual(donations.toReversed())
     expect(wall.topSupporters.map(entry => entry.displayName)).toEqual(['Alice', '👩‍💻', '👩💻'])
 
     // Under v2 the two emoji names shared one slot. Only a rescan can recover the missing winner.
