@@ -8,8 +8,16 @@ import { sanitizePlainText, truncateForDisplay } from '../sanitize'
 import { containsExplicitLink, containsLikelyHost } from './links'
 import { stripDefaultIgnorables, stripJoinControls } from './text'
 
-const EMAIL = /[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})+/gi
-const MAINLAND_MOBILE = /(?<!\d)(?:\+86[\s-]?)?1[3-9]\d(?:[\s-]?\d{4}){2}(?!\d)/
+// Two domain labels establish contact evidence. Leave later Chinese sentence
+// stops intact so masking the address cannot hide a separate link.
+const EMAIL = /[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}[.。][a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})*/gi
+
+// Only allow separators at group boundaries to avoid joining unrelated digits.
+const MOBILE_SEPARATOR = String.raw`\s*(?:\p{Dash}\s*)?`
+const MAINLAND_MOBILE = new RegExp(
+  String.raw`(?<!\d)(?:\+86${MOBILE_SEPARATOR})?1[3-9]\d(?:${MOBILE_SEPARATOR}\d{4}){2}(?!\d)`,
+  'u',
+)
 
 function foldText(text: string): string {
   return stripDefaultIgnorables(text).normalize('NFKC')

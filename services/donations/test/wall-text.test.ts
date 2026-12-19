@@ -133,6 +133,29 @@ describe('public wall text', () => {
     expect(classify(null, '订单号 20261121138123456789')).toEqual({ kind: 'published' })
   })
 
+  it('reviews contact separators in either field without rewriting the displayed text', () => {
+    for (const text of [
+      '138  1234  5678', '138\u00A0\u00A01234\u3000 5678', '+86  138 ‑ 1234 – 5678',
+      '138‐1234‑5678', '138–1234—5678', '１３８−１２３４−５６７８',
+      'alice@example。com', 'bob@mail。example.cn', 'alice＠163。com',
+    ]) {
+      expect(preparePublicSubmission(text, null), text).toMatchObject({ displayName: text, reviewReason: 'pii_detected' })
+      expect(preparePublicSubmission(null, text), text).toMatchObject({ message: text, reviewReason: 'pii_detected' })
+    }
+  })
+
+  it('keeps phone grouping and email punctuation local to the contact', () => {
+    for (const text of [
+      '谢谢 WindShare。CN 用户也很流畅！', '订单号 9138  1234  5678', '订单号 138‑1234‑56789',
+      '编号 13  81234  5678', '编号 138  1234  567',
+    ]) {
+      expect(classify(null, text), text).toEqual({ kind: 'published' })
+    }
+    for (const text of ['alice@example.com。t.me/group', 'alice@example。com。https://example.test']) {
+      expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
+    }
+  })
+
   it('keeps explicit links recognizable after punctuation without reclassifying email domains', () => {
     for (const text of [
       '去看…www.example.com', '...www.example.test', '-www.example.org',
@@ -237,6 +260,9 @@ describe('public wall text', () => {
       { prefix: '👩‍💻' + '谢'.repeat(127), contact: '13812345678', shown: '1381234567' },
       { prefix: '👨‍👩‍👧‍👦' + '谢'.repeat(122), contact: 'bob@example.cn', shown: 'bob@example' },
       { prefix: '…' + '谢'.repeat(129), contact: '１３８１２３４５６７８', shown: '１３８１２３４５６７' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 12), contact: '138  1234  5678', shown: '138  1234  5' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 11), contact: '138‑1234‑5678', shown: '138‑1234‑56' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 13), contact: 'alice@example。com', shown: 'alice@example' },
     ]
     for (const [index, { prefix, contact, shown }] of samples.entries()) {
       const input = toAfdianCommitInput({
@@ -258,7 +284,7 @@ describe('public wall text', () => {
     expect(classify(name, '谢谢')).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
     expect(classify(name, 'example.com')).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     const visible = '谢'.repeat(MAX_MESSAGE_CODEPOINTS)
-    for (const tail of ['13812345678', 'bob@example.cn', 'https://example.com', '谢谢']) {
+    for (const tail of ['13812345678', '138  1234‑5678', 'bob@example.cn', 'bob@example。cn', 'https://example.com', '谢谢']) {
       expect(preparePublicSubmission(null, visible + tail)).toMatchObject({ message: visible, reviewReason: null })
     }
   })
