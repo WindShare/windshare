@@ -12,7 +12,7 @@ mod maintenance;
 mod routes;
 mod storage;
 mod telemetry;
-use crate::{Authority, Environment, Fault, PepperRing, Signing};
+use crate::{Authority, Environment, Fault, MailDisabled, PepperRing, Signing};
 use futures_util::StreamExt;
 use std::{
     cell::{Cell, OnceCell},
@@ -45,7 +45,7 @@ fn now_seconds() -> u64 {
 }
 
 struct WorkerEnvironment {
-    mail_sender: Option<Rc<str>>,
+    mail_sender: std::result::Result<Rc<str>, MailDisabled>,
     peppers: PepperRing,
 }
 
@@ -53,8 +53,8 @@ impl Environment for WorkerEnvironment {
     fn now(&self) -> u64 {
         now_seconds()
     }
-    fn mail_sender(&self) -> Option<&str> {
-        self.mail_sender.as_deref()
+    fn mail_sender(&self) -> std::result::Result<&str, MailDisabled> {
+        self.mail_sender.as_deref().map_err(|reason| *reason)
     }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
@@ -70,7 +70,7 @@ impl Environment for WorkerEnvironment {
 pub struct NetworkAuthority {
     state: State,
     env: Env,
-    mailer: Option<mail::VerificationMailer>,
+    mailer: std::result::Result<mail::VerificationMailer, MailDisabled>,
     signing: OnceCell<Signing>,
     peppers: OnceCell<PepperRing>,
     schema_ready: Cell<bool>,
@@ -84,6 +84,18 @@ impl NetworkAuthority {
             // Run table and index DDL once per DO instance outside rollbackable
             // transactions so online requests never run DDL or lose schema setup on abort.
             database.ensure_schema()?;
+            // Bindings are immutable for this instance. Observe a rotation even
+            // if the first request under the new sender never asks for email.
+            if let Ok(mailer) = &self.mailer {
+                let sender = mailer.sender();
+                let mut db = database.clone();
+                if let Err(error) = storage::transaction(&self.state, move || {
+                    crate::governance::public_mail::ActiveSender::observe(&mut db, &sender)
+                }) {
+                    // Mail operations recheck storage. Login and tickets don't depend on it.
+                    tracing::warn!(event = "mail_sender_activation_failed", %error);
+                }
+            }
             self.schema_ready.set(true);
             tracing::debug!(event = "authority_schema_ready");
         }
@@ -130,7 +142,11 @@ impl NetworkAuthority {
         let database = self.database()?;
         let env = self.env.clone();
         let environment = WorkerEnvironment {
-            mail_sender: self.mailer.as_ref().map(mail::VerificationMailer::sender),
+            mail_sender: self
+                .mailer
+                .as_ref()
+                .map(mail::VerificationMailer::sender)
+                .map_err(|reason| *reason),
             peppers,
         };
         storage::transaction(&self.state, move || {

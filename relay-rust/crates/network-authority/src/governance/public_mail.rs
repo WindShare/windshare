@@ -5,100 +5,230 @@ use crate::{
     registration::digest,
     store::{key, load, save},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
+
+const ACTIVE_SENDER: &str = "public-mail-sender";
+const CHECK_PREFIX: &str = "public-mail-check";
+const FAILURE_PREFIX: &str = "last-mail-failure";
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MailDisabled {
+    MissingSender,
+    InvalidSender,
+    InvalidBinding,
+}
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum MailReadiness {
-    Disabled,
-    Unverified { sender: String },
-    Verified { sender: String, verified_at: u64 },
+    Disabled {
+        reason: MailDisabled,
+    },
+    Configured {
+        sender: String,
+        verified_at: Option<u64>,
+        delivery: PublicDelivery,
+    },
 }
 
 impl MailReadiness {
-    pub(crate) const fn verified(&self) -> bool {
-        matches!(self, Self::Verified { .. })
+    pub(crate) const fn permits_registration(&self) -> bool {
+        matches!(self, Self::Configured { delivery, .. } if delivery.permits_registration())
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PublicDelivery {
+    NeedsTest,
+    Ready,
+    Blocked { at: u64, reason: ConfigurationFault },
+}
+
+impl PublicDelivery {
+    const fn permits_registration(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigurationFault {
+    Sender,
+    DomainUnavailable,
+    DomainNotConfigured,
+    Plan,
+    AccountSuspended,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MailFailureReason {
     Timeout,
-    Sender,
-    Plan,
-    Limit,
+    NotReady,
+    RateLimit,
+    DailyLimit,
     Recipient,
+    ServiceUnavailable,
     Rejected,
+    #[serde(untagged)]
+    Configuration(ConfigurationFault),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MailFailure {
     pub at: u64,
     pub reason: MailFailureReason,
 }
 
-fn check_key(sender: &str) -> String {
-    key("public-mail-check", &digest(sender))
+// A sender can be selected again. Its previous check is useful to the operator,
+// but only a test from the active generation can authorize public delivery.
+#[derive(Serialize, Deserialize)]
+pub struct ActiveSender {
+    fingerprint: [u8; 32],
+    pub(crate) generation: u64,
+    delivery: PublicDelivery,
 }
 
-fn failure_key(sender: &str) -> String {
-    key("last-mail-failure", &digest(sender))
+impl ActiveSender {
+    pub(crate) fn observe(store: &mut impl Store, sender: &str) -> Result<Self> {
+        let fingerprint = digest(sender);
+        let mut active = load::<Self>(store, ACTIVE_SENDER)?.unwrap_or(Self {
+            fingerprint,
+            generation: 0,
+            delivery: PublicDelivery::NeedsTest,
+        });
+        if active.generation == 0 || active.fingerprint != fingerprint {
+            active.fingerprint = fingerprint;
+            active.transition(store, PublicDelivery::NeedsTest)?;
+        }
+        Ok(active)
+    }
+
+    fn transition(&mut self, store: &mut impl Store, delivery: PublicDelivery) -> Result<()> {
+        // The test belongs to the operator. Registration and profile codes belong
+        // to their recipients and must survive a change of sender or entitlement.
+        if self.generation != 0 && delivery != PublicDelivery::Ready {
+            store.delete(&EmailOwner::PublicTest(self.generation).key())?;
+        }
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("mail generation exhausted"))?;
+        self.delivery = delivery;
+        save(store, ACTIVE_SENDER, self)?;
+        tracing::info!(event = "public_mail_changed",
+            sender_fingerprint = %key("sender", &self.fingerprint),
+            generation = self.generation, ?delivery);
+        Ok(())
+    }
+
+    pub(crate) const fn permits_registration(&self) -> bool {
+        self.delivery.permits_registration()
+    }
+
+    fn verified(&mut self, store: &mut impl Store, at: u64) -> Result<()> {
+        save(store, &key(CHECK_PREFIX, &self.fingerprint), &at)?;
+        self.transition(store, PublicDelivery::Ready)
+    }
 }
 
-// Only the operator's sender determines the keys. Never persist recipient
-// details or let a single failed delivery invalidate the sender's inbox check.
+#[cfg(test)]
 pub fn save_check(store: &mut impl Store, sender: &str, at: u64) -> Result<()> {
-    save(store, &check_key(sender), &at)
+    ActiveSender::observe(store, sender)?.verified(store, at)
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn save_failure(store: &mut impl Store, sender: &str, failure: &MailFailure) -> Result<()> {
-    save(store, &failure_key(sender), failure)
+pub fn is_current(store: &impl Store, generation: u64) -> Result<bool> {
+    Ok(load::<ActiveSender>(store, ACTIVE_SENDER)?.is_some_and(|s| s.generation == generation))
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub fn save_failure(
+    store: &mut impl Store,
+    sender: &str,
+    generation: u64,
+    failure: MailFailure,
+) -> Result<()> {
+    let fingerprint = digest(sender);
+    if let MailFailureReason::Configuration(reason) = failure.reason {
+        // Sends are asynchronous. An old refusal cannot undo a newer inbox check.
+        if let Some(mut active) = load::<ActiveSender>(store, ACTIVE_SENDER)?
+            && active.fingerprint == fingerprint
+            && active.generation == generation
+        {
+            active.transition(
+                store,
+                PublicDelivery::Blocked {
+                    at: failure.at,
+                    reason,
+                },
+            )?;
+        } else {
+            tracing::debug!(event = "stale_mail_refusal", generation, ?reason);
+        }
+    }
+    // A later recipient failure may change diagnostics, never the active block.
+    save(store, &key(FAILURE_PREFIX, &fingerprint), &failure)
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
-    pub(crate) fn mail_readiness(&self) -> Result<MailReadiness> {
-        let Some(sender) = self.environment.mail_sender() else {
-            return Ok(MailReadiness::Disabled);
-        };
-        Ok(load(&self.store, &check_key(sender))?.map_or_else(
-            || MailReadiness::Unverified {
-                sender: sender.into(),
-            },
-            |verified_at| MailReadiness::Verified {
-                sender: sender.into(),
-                verified_at,
-            },
-        ))
+    pub(crate) fn active_sender(&mut self) -> Result<ActiveSender> {
+        let sender = self
+            .environment
+            .mail_sender()
+            .map_err(|_| Fault::EmailDeliveryUnavailable)?;
+        ActiveSender::observe(&mut self.store, sender)
     }
 
-    pub(super) fn last_mail_failure(&self) -> Result<Option<MailFailure>> {
-        let Some(sender) = self.environment.mail_sender() else {
-            return Ok(None);
+    pub(crate) fn registration_mail_available(&mut self) -> Result<bool> {
+        let Ok(sender) = self.environment.mail_sender() else {
+            return Ok(false);
         };
-        load(&self.store, &failure_key(sender))
+        Ok(ActiveSender::observe(&mut self.store, sender)?.permits_registration())
+    }
+
+    pub(super) fn mail_snapshot(&mut self) -> Result<(MailReadiness, Option<MailFailure>)> {
+        let sender = match self.environment.mail_sender() {
+            Ok(sender) => sender,
+            Err(reason) => return Ok((MailReadiness::Disabled { reason }, None)),
+        };
+        let active = ActiveSender::observe(&mut self.store, sender)?;
+        let mail = MailReadiness::Configured {
+            sender: sender.into(),
+            verified_at: load(&self.store, &key(CHECK_PREFIX, &active.fingerprint))?,
+            delivery: active.delivery,
+        };
+        // Diagnostics must never prevent a policy edit or a recovery test.
+        let failure = self
+            .store
+            .get(&key(FAILURE_PREFIX, &active.fingerprint))?
+            .and_then(|row| {
+                serde_json::from_str(&row)
+                    .map_err(|_| {
+                        tracing::warn!(
+                            event = "mail_diagnostic_unreadable",
+                            generation = active.generation
+                        );
+                    })
+                    .ok()
+            });
+        Ok((mail, failure))
     }
 
     pub(crate) fn public_mail_probe(
         &mut self,
         address: &str,
         extra_domains: &[String],
-    ) -> Result<(EmailOwner, Mailbox)> {
-        let sender = self
-            .environment
-            .mail_sender()
-            .ok_or(Fault::EmailDeliveryUnavailable)?;
-        let owner = EmailOwner::PublicTest(digest(sender));
+    ) -> Result<Mailbox> {
         let (local, domain) = parse_syntax(address)?;
         ensure!(!local.contains('+'), Fault::InvalidEmail);
         // A verified destination can receive mail even on a restricted plan.
         // A fresh subaddress reaches the same inbox without reusing that exemption.
         let tag = u64::from_be_bytes(self.environment.random()?);
         let target = format!("{local}+ws{tag:016x}@{domain}");
-        let mailbox = Mailbox::parse_with_extra_domains(&target, extra_domains)?;
-        Ok((owner, mailbox))
+        Ok(Mailbox::parse_with_extra_domains(&target, extra_domains)?)
     }
 
     /// # Errors
@@ -111,23 +241,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
         code: &str,
     ) -> Result<super::PolicySnapshot> {
         self.require_admin(session)?;
-        let sender = self
-            .environment
-            .mail_sender()
-            .ok_or(Fault::EmailDeliveryUnavailable)?
-            .to_owned();
-        let fingerprint = digest(&sender);
+        let mut active = self.active_sender()?;
         self.verify_mailbox(
-            &EmailOwner::PublicTest(fingerprint),
+            &EmailOwner::PublicTest(active.generation),
             address,
             challenge,
             code,
         )?;
-        save_check(&mut self.store, &sender, self.environment.now())?;
-        tracing::info!(
-            event = "public_mail_verified",
-            sender_fingerprint = %crate::store::key("sender", &fingerprint),
-        );
+        active.verified(&mut self.store, self.environment.now())?;
         self.policy_snapshot(self.settings()?)
     }
 }

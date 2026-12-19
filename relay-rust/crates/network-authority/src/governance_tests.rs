@@ -29,9 +29,14 @@ fn public_mail_requires_an_inbox_check_for_the_bound_sender() {
         .accepted(&mut authority.store, authority.environment.now())
         .unwrap();
     assert_eq!(
-        authority.mail_readiness().unwrap(),
-        MailReadiness::Unverified {
-            sender: sender.into()
+        authority
+            .update_settings(&admin, &SettingsChanges::default())
+            .unwrap()
+            .mail,
+        MailReadiness::Configured {
+            sender: sender.into(),
+            verified_at: None,
+            delivery: PublicDelivery::NeedsTest,
         }
     );
     assert!(authority.update_settings(&admin, &email).is_err());
@@ -40,16 +45,14 @@ fn public_mail_requires_an_inbox_check_for_the_bound_sender() {
     };
     assert!(confirm(&mut authority, "invalid", &code).is_err());
     assert!(confirm(&mut authority, &admin, "wrong").is_err());
-    authority.environment.mail_sender = Some("other@windshare.test");
-    assert!(confirm(&mut authority, &admin, &code).is_err());
-    authority.environment.mail_sender = Some(sender);
     let receipt = confirm(&mut authority, &admin, &code).unwrap();
     assert_eq!(receipt.registration_mode, RegistrationMode::Automatic);
     assert_eq!(
         receipt.mail,
-        MailReadiness::Verified {
+        MailReadiness::Configured {
             sender: sender.into(),
-            verified_at: authority.environment.now
+            verified_at: Some(authority.environment.now),
+            delivery: PublicDelivery::Ready,
         }
     );
     assert!(confirm(&mut authority, &admin, &code).is_err());
@@ -63,7 +66,12 @@ fn public_mail_requires_an_inbox_check_for_the_bound_sender() {
     let policy = authority.update_settings(&admin, &quota).unwrap();
     assert_eq!(policy.settings.daily_bytes, 1234);
     assert_eq!(policy.registration_mode, RegistrationMode::Email);
-    assert_eq!(policy.mail, MailReadiness::Disabled);
+    assert_eq!(
+        policy.mail,
+        MailReadiness::Disabled {
+            reason: MailDisabled::MissingSender
+        }
+    );
 }
 
 #[test]

@@ -35,6 +35,7 @@ const messages: Readonly<Record<string, FaultMessage>> = {
   rate_limited: message(networkCopy, 'rateLimited'),
   invalid_email: message(networkCopy, 'invalidTestMailbox'),
   unsupported_email: message(networkCopy, 'invalidTestMailbox'),
+  public_mail_required: message(networkCopy, 'publicMailRequired'),
   email_delivery_unavailable: message(networkCopy, 'mailUnavailable'),
   email_delivery_timeout: message(networkCopy, 'mailTimedOut'),
   email_code_incorrect: message(networkCopy, 'wrongMailCode'),

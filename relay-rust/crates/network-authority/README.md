@@ -46,7 +46,7 @@ can apply source limits to original clients.
 2. Set the `network-authority` environment variable `EMAIL_FROM` (e.g. `noreply@windshare.cc`) and run **Deploy network authority**. This creates the native `EMAIL` binding restricted to that sender. Leave the variable unset to deploy without email.
 3. Under **Policy → Test public delivery**, enter a supported inbox that accepts plus tags (e.g. Gmail). Confirm the code sent to a fresh alias. This verifies the current sender without changing an account.
 
-A configured sender can send profile codes before confirmation. Registration codes require a successful inbox check for that sender. **Policy** shows the last successful check and most recent send failure. Retest after changing provider settings.
+Profile codes only require a configured sender. Registration codes require a fresh inbox check after switching senders or a confirmed plan, domain, sender or account block. **Policy** shows the active block separately from the last check and send failure. Recipient errors, timeouts and temporary limits allow a retry without revalidation. Existing user codes remain valid.
 
 Registration and profile changes share the [recipient domain allowlist](src/profile.rs) (extend via comma-separated `EXTRA_EMAIL_DOMAINS`) and delivery limits. Six-digit codes expire after 15 minutes. Verifying a known address at registration restores its account on the new device, preserving allowance and blocks.
 

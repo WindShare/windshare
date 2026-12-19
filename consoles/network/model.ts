@@ -148,10 +148,16 @@ export type SettingsChanges = Partial<Pick<Settings, 'registration' | 'pow_bits'
   source_rate?: Partial<Rate>
   global_rate?: Partial<Rate>
 }
+type MailConfigurationFault = 'sender' | 'domain_unavailable' | 'domain_not_configured' | 'account_suspended' | 'plan'
+type MailFailureReason = MailConfigurationFault | 'timeout' | 'not_ready' | 'rate_limit' | 'daily_limit'
+  | 'recipient' | 'service_unavailable' | 'rejected'
+type PublicDelivery =
+  | { state: 'needs_test' | 'ready' }
+  | { state: 'blocked'; at: number; reason: MailConfigurationFault }
+
 export type MailReadiness =
-  | { state: 'disabled' }
-  | { state: 'unverified'; sender: string }
-  | { state: 'verified'; sender: string; verified_at: number }
+  | { state: 'disabled'; reason: 'missing_sender' | 'invalid_sender' | 'invalid_binding' }
+  | { state: 'configured'; sender: string; verified_at: number | null; delivery: PublicDelivery }
 
 export interface PolicySnapshot {
   settings: Settings
@@ -159,7 +165,7 @@ export interface PolicySnapshot {
   registration_mode: RegistrationMode
   email_threshold: number
   mail: MailReadiness
-  last_mail_failure: { at: number; reason: 'timeout' | 'sender' | 'plan' | 'limit' | 'recipient' | 'rejected' } | null
+  last_mail_failure: { at: number; reason: MailFailureReason } | null
 }
 export type Target = { kind: 'share' | 'account'; id: number[] }
 export interface Blocks { version: number; shares: number[][]; accounts: number[][] }

@@ -28,7 +28,9 @@ test('the Worker isolates registration email challenges while tracking retries',
   cookie = initialized.response.headers.get('set-cookie').split(';')[0];
   const console = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
   csrf = console.csrf;
-  assert.equal(console.mail.state, 'unverified');
+  assert.equal(console.mail.state, 'configured');
+  assert.equal(console.mail.verified_at, null);
+  assert.equal(console.mail.delivery.state, 'needs_test');
   assert.equal(console.last_mail_failure, null);
   assert.equal(console.settings.registration, 'by_account_count');
   assert.equal(console.registration_mode, 'automatic');
@@ -56,16 +58,16 @@ test('the Worker isolates registration email challenges while tracking retries',
   });
   const testOptions = { admin: true, source: '198.51.100.80' };
   await call(probe, testAddress, { ...testOptions, status: 503 });
-  assert.equal((await policy()).mail.state, 'unverified');
+  assert.equal((await policy()).mail.delivery.state, 'needs_test');
   assert.deepEqual(await mail.unread(), []);
   worker = await mail.reconfigure(() => {});
   const { address, challenge } = (await call(probe, testAddress, testOptions)).value;
   assert.match(address, /^operator\+ws[0-9a-f]+@gmail\.com$/);
   const proof = { email: address, challenge: challenge.id, code: await mail.takeCode(address) };
   await call(probe + '/verify', { ...proof, code: 'wrong' }, { admin: true, status: 400 });
-  assert.equal((await policy()).mail.state, 'unverified');
+  assert.equal((await policy()).mail.delivery.state, 'needs_test');
   const receipt = (await call(probe + '/verify', proof, { admin: true })).value;
-  assert.equal(receipt.mail.state, 'verified');
+  assert.equal(receipt.mail.delivery.state, 'ready');
   assert.equal(receipt.mail.sender, console.mail.sender);
   assert.ok(receipt.mail.verified_at > 0);
   assert.equal(receipt.registration_mode, 'automatic');
@@ -169,25 +171,78 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.ok(restricted.last_mail_failure.at >= receipt.mail.verified_at);
   assert.ok(['recipient', 'rejected'].includes(restricted.last_mail_failure.reason));
 
+  const transient = [
+    ['E_RECIPIENT_SUPPRESSED', 'recipient'],
+    ['E_EMAIL_SENDING_NOT_READY', 'not_ready'],
+    ['E_RATE_LIMIT_EXCEEDED', 'rate_limit'],
+    ['E_DAILY_LIMIT_EXCEEDED', 'daily_limit'],
+  ];
+  worker = await mail.rejectNextSends([...transient.map(([code]) => code), null, 'E_RECIPIENT_PLAN_RESTRICTED']);
+  const applicant = name => ({ email: name + '@gmail.com', client_secret: randomBytes(32).toString('base64url') });
+  for (const [index, [, reason]] of transient.entries()) {
+    await call('/v1/accounts/email', applicant('limited' + index), { status: 503, source: '198.51.100.' + (90 + index) });
+    const state = await policy();
+    assert.equal(state.last_mail_failure.reason, reason);
+    assert.deepEqual(state.mail, receipt.mail);
+  }
+  const beforeOutage = applicant('beforeoutage');
+  const active = await email(beforeOutage, { source: '198.51.100.94' });
+  await call('/v1/accounts/email', applicant('restricted'), { status: 503, source: '198.51.100.95' });
+  const blocked = await policy();
+  assert.equal(blocked.mail.delivery.state, 'blocked');
+  assert.equal(blocked.mail.delivery.reason, 'plan');
+  assert.equal(blocked.mail.verified_at, receipt.mail.verified_at);
+  assert.equal(blocked.registration_mode, 'email');
+  const emailSetting = await call('/v1/admin/settings', { registration: 'email' }, { method: 'PATCH', admin: true, status: 400 });
+  assert.equal(emailSetting.value.kind, 'public_mail_required');
+  const next = applicant('next');
+  assert.equal((await register(undefined, undefined, { status: 503, clientSecret: next.client_secret })).kind, 'registration_unavailable');
+  await call('/v1/accounts/email', next, { status: 503, source: '198.51.100.96' });
+  const redeemed = await register(active.challenge.id, active.code, { clientSecret: beforeOutage.client_secret });
+  assert.equal(redeemed.profile.email, beforeOutage.email);
+
+  // A working profile delivery cannot restore public registration.
+  const profile = { email: 'profile@qq.com' };
+  await call('/v1/accounts/profile/email', profile, { bearer: secret, source: '198.51.100.97' });
+  await mail.takeCode(profile.email);
+  assert.deepEqual((await policy()).mail, blocked.mail);
+  const recheck = (await call(probe, { email: 'retest@gmail.com' }, { admin: true, source: '198.51.100.98' })).value;
+  const verifiedAgain = await call(probe + '/verify', {
+    email: recheck.address, challenge: recheck.challenge.id, code: await mail.takeCode(recheck.address),
+  }, { admin: true });
+  assert.equal(verifiedAgain.value.mail.delivery.state, 'ready');
+  await email(next, { source: '198.51.100.99' });
+
   worker = await mail.reconfigure(config => {
     config.bindings.EMAIL_FROM = 'new@windshare.test';
     config.email.send_email[0].allowed_sender_addresses = [config.bindings.EMAIL_FROM];
   });
   const rotated = await policy();
-  assert.equal(rotated.mail.state, 'unverified');
+  assert.equal(rotated.mail.delivery.state, 'needs_test');
   assert.equal(rotated.last_mail_failure, null);
   const fresh = randomBytes(32).toString('base64url');
   assert.equal((await register(undefined, undefined, { status: 503, clientSecret: fresh })).kind, 'registration_unavailable');
 
+  worker = await mail.reconfigure(() => {});
+  const reselected = await policy();
+  assert.equal(reselected.mail.delivery.state, 'needs_test');
+  assert.equal(reselected.mail.verified_at, verifiedAgain.value.mail.verified_at);
+
+  worker = await mail.rejectNextSends(['E_SENDER_DOMAIN_NOT_CONFIGURED']);
+  await call(probe, { email: 'domaincheck@gmail.com' }, { admin: true, source: '198.51.100.101', status: 503 });
+  const domainFailure = await policy();
+  assert.equal(domainFailure.mail.delivery.reason, 'domain_not_configured');
+  assert.equal(domainFailure.last_mail_failure.reason, 'domain_not_configured');
+
   // A deployment can lose mail configuration while a device still needs to save its registration.
-  for (const change of [
-    config => { delete config.bindings.EMAIL_FROM; },
-    config => { config.bindings.EMAIL_FROM = 'invalid'; },
-    config => { delete config.email; config.bindings.EMAIL = 'misconfigured'; },
-    config => { delete config.email; },
+  for (const [reason, change] of [
+    ['missing_sender', config => { delete config.bindings.EMAIL_FROM; }],
+    ['invalid_sender', config => { config.bindings.EMAIL_FROM = 'invalid'; }],
+    ['invalid_binding', config => { delete config.email; config.bindings.EMAIL = 'misconfigured'; }],
+    ['invalid_binding', config => { delete config.email; }],
   ]) {
     worker = await mail.reconfigure(change);
-    assert.equal((await policy()).mail.state, 'disabled');
+    assert.deepEqual((await policy()).mail, { state: 'disabled', reason });
     await call('/v1/admin/settings', { registration: 'email' }, { method: 'PATCH', admin: true, status: 400 });
   }
 

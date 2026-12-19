@@ -242,7 +242,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         extra_domains: &[String],
     ) -> Result<(String, EmailDelivery)> {
         let recipient = || Mailbox::parse_with_extra_domains(address, extra_domains);
-        let (owner, mailbox) = match verification {
+        let (owner, mailbox, active) = match verification {
             EmailVerification::Registration { client_secret } => {
                 let attempt = RegistrationAttempt::from_secret(&client_secret)?;
                 // The device may retry a failed local save after the provider
@@ -259,27 +259,27 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         reason: "email_registration_disabled".into()
                     }
                 );
+                let active = self.active_sender()?;
                 ensure!(
-                    self.mail_readiness()?.verified(),
+                    active.permits_registration(),
                     Fault::EmailDeliveryUnavailable
                 );
-                (EmailOwner::Registration(attempt), mailbox)
+                (EmailOwner::Registration(attempt), mailbox, active)
             }
             EmailVerification::Profile { bearer } => {
                 let mailbox = recipient()?;
-                ensure!(
-                    self.environment.mail_sender().is_some(),
-                    Fault::EmailDeliveryUnavailable
-                );
+                let active = self.active_sender()?;
                 let account = self.authenticate(&bearer)?.1.id;
-                (EmailOwner::Account(account), mailbox)
+                (EmailOwner::Account(account), mailbox, active)
             }
             EmailVerification::PublicTest { session } => {
                 self.require_admin(&session)?;
-                self.public_mail_probe(address, extra_domains)?
+                let active = self.active_sender()?;
+                let mailbox = self.public_mail_probe(address, extra_domains)?;
+                (EmailOwner::PublicTest(active.generation), mailbox, active)
             }
         };
-        let delivery = self.issue_email_code(source, owner, &mailbox)?;
+        let delivery = self.issue_email_code(source, owner, &mailbox, active.generation)?;
         Ok((mailbox.into_address(), delivery))
     }
 

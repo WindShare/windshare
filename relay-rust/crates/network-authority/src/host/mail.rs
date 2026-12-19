@@ -1,7 +1,7 @@
 use super::{NetworkAuthority, failure, now_seconds, storage};
 use crate::{
-    EmailDelivery, EmailVerification, Fault, MailFailure, MailFailureReason, Mailbox,
-    challenges::CHALLENGE_SECONDS, governance::public_mail, profile,
+    ConfigurationFault, EmailDelivery, EmailVerification, Fault, MailDisabled, MailFailure,
+    MailFailureReason, Mailbox, challenges::CHALLENGE_SECONDS, governance::public_mail, profile,
 };
 use futures_util::future::{Either, select};
 use serde::Deserialize;
@@ -35,15 +35,27 @@ impl SendFailure {
         let Self::Rejected(code) = self else {
             return MailFailureReason::Timeout;
         };
+        // The binding supplies no reliable reset time or shared scope for quota
+        // refusals. Let the next real send try again, without probing the provider.
         match code.as_str() {
-            "E_SENDER_NOT_VERIFIED"
-            | "E_SENDER_DOMAIN_NOT_AVAILABLE"
-            | "E_SENDER_DOMAIN_NOT_CONFIGURED"
-            | "E_EMAIL_SENDING_NOT_READY"
-            | "E_ACCOUNT_SUSPENDED" => MailFailureReason::Sender,
-            "E_RECIPIENT_PLAN_RESTRICTED" => MailFailureReason::Plan,
-            "E_DAILY_LIMIT_EXCEEDED" | "E_RATE_LIMIT_EXCEEDED" => MailFailureReason::Limit,
+            "E_SENDER_NOT_VERIFIED" => MailFailureReason::Configuration(ConfigurationFault::Sender),
+            "E_SENDER_DOMAIN_NOT_AVAILABLE" => {
+                MailFailureReason::Configuration(ConfigurationFault::DomainUnavailable)
+            }
+            "E_SENDER_DOMAIN_NOT_CONFIGURED" => {
+                MailFailureReason::Configuration(ConfigurationFault::DomainNotConfigured)
+            }
+            "E_ACCOUNT_SUSPENDED" => {
+                MailFailureReason::Configuration(ConfigurationFault::AccountSuspended)
+            }
+            "E_RECIPIENT_PLAN_RESTRICTED" => {
+                MailFailureReason::Configuration(ConfigurationFault::Plan)
+            }
+            "E_EMAIL_SENDING_NOT_READY" => MailFailureReason::NotReady,
+            "E_DAILY_LIMIT_EXCEEDED" => MailFailureReason::DailyLimit,
+            "E_RATE_LIMIT_EXCEEDED" => MailFailureReason::RateLimit,
             "E_RECIPIENT_NOT_ALLOWED" | "E_RECIPIENT_SUPPRESSED" => MailFailureReason::Recipient,
+            "E_INTERNAL_SERVER_ERROR" => MailFailureReason::ServiceUnavailable,
             _ => MailFailureReason::Rejected,
         }
     }
@@ -54,12 +66,15 @@ impl VerificationMailer {
         Rc::clone(&self.from)
     }
 
-    pub(super) fn from_env(env: &Env) -> Option<Self> {
-        let from = env.var("EMAIL_FROM").ok()?.to_string();
+    pub(super) fn from_env(env: &Env) -> std::result::Result<Self, MailDisabled> {
+        let from = env
+            .var("EMAIL_FROM")
+            .map_err(|_| MailDisabled::MissingSender)?
+            .to_string();
         // The sender belongs to our onboarded domain, outside the recipient allowlist.
         let Ok((local, domain)) = profile::parse_syntax(&from) else {
             tracing::warn!(event = "email_delivery_disabled", reason = "invalid_sender");
-            return None;
+            return Err(MailDisabled::InvalidSender);
         };
         // The SDK casts any defined value to SendEmail. A text variable with the
         // same name must not enable email registration in the console.
@@ -72,9 +87,9 @@ impl VerificationMailer {
                 event = "email_delivery_disabled",
                 reason = "invalid_binding"
             );
-            return None;
+            return Err(MailDisabled::InvalidBinding);
         };
-        Some(Self {
+        Ok(Self {
             binding,
             from: format!("{local}@{domain}").into(),
         })
@@ -219,19 +234,23 @@ impl NetworkAuthority {
             Ok(value) => value,
             Err(fault) => return super::routes::fault(&fault).map_err(failure),
         };
-        let Some(mailer) = &self.mailer else {
+        let Ok(mailer) = &self.mailer else {
             return super::routes::fault(&Fault::EmailDeliveryUnavailable).map_err(failure);
         };
         if let Err(error) = mailer.send(&recipient, &delivery).await {
-            // A diagnostic write cannot turn a definitive refusal into a lost reply.
+            // Commit the block and its diagnostic together. A storage failure
+            // must not turn a definitive provider refusal into a lost reply.
             let status = MailFailure {
                 at: now_seconds(),
                 reason: error.category(),
             };
-            if let Err(cause) = self
-                .database()
-                .and_then(|mut db| public_mail::save_failure(&mut db, &mailer.from, &status))
-            {
+            let generation = delivery.mail_generation;
+            let sender = mailer.sender();
+            if let Err(cause) = self.database().and_then(|mut db| {
+                storage::transaction(&self.state, move || {
+                    public_mail::save_failure(&mut db, &sender, generation, status)
+                })
+            }) {
                 tracing::warn!(event = "mail_failure_record_failed",
                     challenge_fingerprint = %delivery.challenge_fingerprint(), %cause);
             }
@@ -242,15 +261,20 @@ impl NetworkAuthority {
             tracing::warn!(
                 event = "email_delivery_failed",
                 challenge_fingerprint = %delivery.challenge_fingerprint(),
-                %reason,
+                generation, %reason,
             );
             return super::routes::fault(&fault).map_err(failure);
         }
         let mut database = self.database().map_err(failure)?;
-        let challenge = storage::transaction(&self.state, move || {
+        let challenge = match storage::transaction(&self.state, move || {
             delivery.accepted(&mut database, now_seconds())
-        })
-        .map_err(failure)?;
+        }) {
+            Ok(challenge) => challenge,
+            Err(error) => {
+                return super::routes::fault(&error.downcast::<Fault>().map_err(failure)?)
+                    .map_err(failure);
+            }
+        };
         if matches!(route, Route::Registration) {
             Response::from_json(&challenge)
         } else {

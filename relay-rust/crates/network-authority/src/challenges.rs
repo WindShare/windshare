@@ -61,15 +61,15 @@ impl ProofKind {
 pub enum EmailOwner {
     Registration(RegistrationAttempt),
     Account(AccountId),
-    PublicTest([u8; 32]),
+    PublicTest(u64),
 }
 
 impl EmailOwner {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         match self {
             Self::Registration(attempt) => ProofKind::Email.registration_key(*attempt),
             Self::Account(id) => account_email_key(id),
-            Self::PublicTest(sender) => key("public-mail-test", sender),
+            Self::PublicTest(generation) => key("public-mail-test", &generation.to_be_bytes()),
         }
     }
 
@@ -229,6 +229,7 @@ impl AcceptedProof {
 
 pub struct EmailDelivery {
     owner: EmailOwner,
+    pub(crate) mail_generation: u64,
     proof: Proof,
     code: String,
 }
@@ -247,6 +248,13 @@ impl EmailDelivery {
     /// # Errors
     /// Propagates errors while pruning expired proofs or saving the delivered proof.
     pub fn accepted(mut self, store: &mut impl Store, now: u64) -> Result<Challenge> {
+        if matches!(self.owner, EmailOwner::PublicTest(_)) {
+            // A test still in flight during a configuration failure cannot clear it.
+            anyhow::ensure!(
+                crate::governance::public_mail::is_current(store, self.mail_generation)?,
+                Fault::EmailCodeRejected
+            );
+        }
         if matches!(self.owner, EmailOwner::Registration(_)) {
             store.prune_registration_proofs(ProofKind::Email, now)?;
         }
@@ -317,6 +325,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         source: &str,
         owner: EmailOwner,
         address: &Mailbox,
+        mail_generation: u64,
     ) -> Result<EmailDelivery> {
         let source_limit = (
             "email-source",
@@ -360,7 +369,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
             binding = owner.binding(),
             challenge_fingerprint = %proof.challenge_fingerprint(),
         );
-        Ok(EmailDelivery { owner, proof, code })
+        Ok(EmailDelivery {
+            owner,
+            mail_generation,
+            proof,
+            code,
+        })
     }
 
     pub(crate) fn check_registration_answer(

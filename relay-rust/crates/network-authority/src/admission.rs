@@ -313,7 +313,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 self.work_challenge(ctx.attempt, ctx.source_id, ctx.source_bucket, settings)?
             }
             RegistrationMode::Email => {
-                if !self.mail_readiness()?.verified() {
+                if !self.registration_mail_available()? {
                     tracing::debug!(event = "registration_mail_not_ready",
                         attempt = %ctx.attempt.fingerprint(), source_bucket = ctx.source_bucket);
                     return Err(Fault::RegistrationUnavailable.into());

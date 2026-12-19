@@ -23,6 +23,8 @@ mod password_flow;
 mod priority;
 #[path = "profile_tests.rs"]
 mod profile;
+#[path = "governance/public_mail_tests.rs"]
+mod public_mail;
 #[path = "registration_policy_tests.rs"]
 mod registration_policy;
 #[path = "revocation_tests.rs"]
@@ -162,8 +164,8 @@ impl Environment for Clock {
         self.now_count.set(self.now_count.get() + 1);
         self.now
     }
-    fn mail_sender(&self) -> Option<&str> {
-        self.mail_sender
+    fn mail_sender(&self) -> Result<&str, MailDisabled> {
+        self.mail_sender.ok_or(MailDisabled::MissingSender)
     }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
@@ -704,6 +706,13 @@ fn new_account_requirements_follow_milestones_and_available_email_delivery() {
         ));
     }
     authority.environment.mail_sender = Some(TEST_SENDER);
+    assert!(!authority.registration_mail_available().unwrap());
+    crate::governance::public_mail::save_check(
+        &mut authority.store,
+        TEST_SENDER,
+        authority.environment.now,
+    )
+    .unwrap();
     attempt(RegistrationMode::Email, &mut authority);
     assert_eq!(authority.account_count().unwrap(), 4_000);
 

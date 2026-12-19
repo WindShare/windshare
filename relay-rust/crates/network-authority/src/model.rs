@@ -271,6 +271,7 @@ pub enum Fault {
     InvalidEmail,
     EmailCodeIncorrect,
     EmailCodeRejected,
+    PublicMailRequired,
     EmailDeliveryUnavailable,
     EmailDeliveryTimeout,
     RegistrationUnavailable,

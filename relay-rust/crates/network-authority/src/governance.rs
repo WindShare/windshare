@@ -35,15 +35,16 @@ pub struct MilestoneReview {
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
-    fn policy_snapshot(&self, settings: Settings) -> Result<PolicySnapshot> {
+    fn policy_snapshot(&mut self, settings: Settings) -> Result<PolicySnapshot> {
         let account_count = self.account_count()?;
+        let (mail, last_mail_failure) = self.mail_snapshot()?;
         Ok(PolicySnapshot {
             registration_mode: settings.registration.mode(account_count),
             settings,
             account_count,
             email_threshold: crate::model::EMAIL_REGISTRATION_THRESHOLD,
-            mail: self.mail_readiness()?,
-            last_mail_failure: self.last_mail_failure()?,
+            mail,
+            last_mail_failure,
         })
     }
 
@@ -74,8 +75,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
         ensure!(
             changes.registration.is_none()
                 || policy.registration_mode != RegistrationMode::Email
-                || policy.mail.verified(),
-            Fault::Invalid
+                || policy.mail.permits_registration(),
+            Fault::PublicMailRequired
         );
         let settings = &policy.settings;
         if settings != &current {
@@ -168,7 +169,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
 
     /// # Errors
     /// Requires a live administrator session and readable persistent records.
-    pub fn console(&self, session: &str) -> Result<serde_json::Value> {
+    pub fn console(&mut self, session: &str) -> Result<serde_json::Value> {
         self.require_admin(session)?;
         let reviews = self.reviews()?;
         let mut snapshot = serde_json::to_value(self.policy_snapshot(self.settings()?)?)?;

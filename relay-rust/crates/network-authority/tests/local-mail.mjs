@@ -70,6 +70,28 @@ export async function startMailWorker(t, allowedRecipients) {
     await mf.setOptions(convertV4MiniflareOptions({ ...options, workers: [config] }));
     return mf.getWorker('authority');
   }
+  // Miniflare cannot model a change to the account's sending plan. Keep the
+  // real binding and outbox for every send after the scripted refusals.
+  function rejectNextSends(codes) {
+    return reconfigure(config => {
+      config.modules.unshift({ type: 'ESModule', path: join(build, 'mail-refusals.mjs'), contents: `
+        import { NetworkAuthority as Authority } from './index.js';
+        export { default } from './index.js';
+        export class NetworkAuthority {
+          constructor(state, env) {
+            const codes = ${JSON.stringify(codes)};
+            const binding = { send: async message => {
+              const code = codes.shift();
+              if (code) throw Object.assign(new Error("Delivery refused"), { code });
+              return env.EMAIL.send(message);
+            }};
+            this.authority = new Authority(state, { ...env, EMAIL: binding });
+          }
+          fetch(request) { return this.authority.fetch(request); }
+        }
+      ` });
+    });
+  }
   // Advance the deadline only after the emulator has accepted the message.
   // Hold the provider result until the Worker has returned its timeout response.
   async function timeoutNextSend() {
@@ -102,5 +124,5 @@ export async function startMailWorker(t, allowedRecipients) {
       ` });
     });
   }
-  return { worker: await mf.getWorker('authority'), unread, takeCode, reconfigure, timeoutNextSend };
+  return { worker: await mf.getWorker('authority'), unread, takeCode, reconfigure, rejectNextSends, timeoutNextSend };
 }

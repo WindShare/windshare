@@ -29,7 +29,10 @@ pub use challenges::{EmailDelivery, ProofKind};
 pub use device_login::DeviceApproval;
 pub use governance::{
     Block, MilestoneReview, PolicySnapshot,
-    public_mail::{MailFailure, MailFailureReason, MailReadiness},
+    public_mail::{
+        ConfigurationFault, MailDisabled, MailFailure, MailFailureReason, MailReadiness,
+        PublicDelivery,
+    },
 };
 pub use model::*;
 pub use nodes::{Node, NodeDetails, NodeLoadReport, NodePage, NodePolicyChange, Zone};

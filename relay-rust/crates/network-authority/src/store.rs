@@ -49,7 +49,10 @@ pub trait Store {
 pub trait Environment {
     fn now(&self) -> u64;
     /// The normalized sender of a configured delivery binding.
-    fn mail_sender(&self) -> Option<&str>;
+    ///
+    /// # Errors
+    /// Identifies missing or invalid configuration for the administrator.
+    fn mail_sender(&self) -> Result<&str, crate::MailDisabled>;
     fn password_peppers(&self) -> &crate::PepperRing;
     /// # Errors
     /// Fails if cryptographic entropy is unavailable.
