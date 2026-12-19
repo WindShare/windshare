@@ -4,7 +4,7 @@ use crate::{
     registration::{RegistrationAttempt, digest},
     store::{key, load, save},
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -164,6 +164,28 @@ impl Proof {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Answer<'a> {
+    id: &'a str,
+    solution: &'a str,
+}
+
+impl<'a> Answer<'a> {
+    pub(crate) fn parse(id: Option<&'a str>, solution: Option<&'a str>) -> Result<Option<Self>> {
+        match (id, solution) {
+            (None, None) => Ok(None),
+            (Some(id), Some(solution))
+                if !id.is_empty()
+                    && id.len() <= MAX_CHALLENGE_ID_BYTES
+                    && solution.len() <= MAX_SOLUTION_BYTES =>
+            {
+                Ok(Some(Self { id, solution }))
+            }
+            _ => Err(Fault::Invalid.into()),
+        }
+    }
+}
+
 pub enum ProofCheck {
     Accepted(AcceptedProof),
     Retry(Challenge),
@@ -176,6 +198,10 @@ pub struct AcceptedProof {
 }
 
 impl AcceptedProof {
+    pub(crate) const fn mode(&self) -> RegistrationMode {
+        self.proof.method.kind().mode()
+    }
+
     pub(crate) const fn verified_email(&self) -> Option<(&str, &str)> {
         match &self.proof.method {
             ProofMethod::Work { .. } => None,
@@ -337,23 +363,24 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(EmailDelivery { owner, proof, code })
     }
 
-    pub(crate) fn check_registration_proof(
+    pub(crate) fn check_registration_answer(
         &mut self,
         attempt: RegistrationAttempt,
-        kind: ProofKind,
-        id: Option<&str>,
-        solution: Option<&str>,
+        answer: Answer<'_>,
+        eligible: &[ProofKind],
     ) -> Result<ProofCheck> {
-        let (Some(id), Some(solution)) = (id, solution) else {
-            return Ok(ProofCheck::Unavailable);
-        };
-        ensure!(
-            id.len() <= MAX_CHALLENGE_ID_BYTES && solution.len() <= MAX_SOLUTION_BYTES,
-            Fault::Invalid
-        );
-        self.check_proof(kind.registration_key(attempt), solution, |proof| {
-            proof.id == id && proof.method.kind() == kind
-        })
+        // The same setup can hold a work challenge and a delivery. Only the
+        // matching ID can spend an attempt, even if the policy has changed.
+        for &kind in eligible {
+            let checked =
+                self.check_proof(kind.registration_key(attempt), answer.solution, |proof| {
+                    proof.id == answer.id && proof.method.kind() == kind
+                })?;
+            if !matches!(checked, ProofCheck::Unavailable) {
+                return Ok(checked);
+            }
+        }
+        Ok(ProofCheck::Unavailable)
     }
 
     pub(crate) fn verify_mailbox(

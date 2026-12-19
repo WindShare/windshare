@@ -224,6 +224,12 @@ func (current Snapshot) recoveryForFailure(receipt CommandFailure) RecoveryActio
 		}
 		return current.Recovery
 	}
+	if op == CommandEmail && receipt.Code == FailureEmailRegistrationDisabled {
+		if current.State == EmailRequired || current.State == Denied {
+			return current.Recovery
+		}
+		return RestartRegistration
+	}
 	if receipt.Code == FailureSetupChanged && (current.State == EmailRequired || current.State == Denied) {
 		// Another process may already have delivered the code we need.
 		return current.Recovery

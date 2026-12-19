@@ -387,7 +387,7 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         | Fault::UnsupportedEmail
         | Fault::EmailCodeIncorrect
         | Fault::EmailCodeRejected => 400,
-        Fault::Conflict { .. } | Fault::RegistrationIssued => 409,
+        Fault::Conflict { .. } | Fault::RegistrationIssued | Fault::RegistrationChanged => 409,
         Fault::Denied { .. } => 403,
         Fault::NodeDiscovery { failure } => failure.http_status(),
         Fault::NodeNotFound | Fault::AccountNotFound => 404,

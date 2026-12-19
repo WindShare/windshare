@@ -63,6 +63,33 @@ fn solved(secret: u8, challenge: Challenge) -> Registration {
 }
 
 #[test]
+fn work_can_finish_after_relaxation_but_cannot_replace_required_email() {
+    for next in [RegistrationPolicy::Email, RegistrationPolicy::Automatic] {
+        let mut authority = work_authority(2, 10);
+        let answer = solved(1, work_challenge(&mut authority, "source", 1));
+        let mut settings = authority.settings().unwrap();
+        settings.registration = next;
+        save(&mut authority.store, "settings", &settings).unwrap();
+        if next == RegistrationPolicy::Email {
+            assert!(
+                matches!(registration_fault(&mut authority, "source", answer),
+                Fault::Verification { challenge } if challenge.mode == RegistrationMode::Email && challenge.id.is_empty())
+            );
+            assert_eq!(authority.account_count().unwrap(), 0);
+        } else {
+            assert!(
+                authority
+                    .register("source", answer)
+                    .unwrap()
+                    .profile
+                    .email
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
 fn shared_source_registrations_keep_their_work_and_share_creation_credit() {
     let mut authority = work_authority(2, 10);
     let first = work_challenge(&mut authority, "shared", 1);

@@ -275,6 +275,7 @@ pub enum Fault {
     EmailDeliveryTimeout,
     RegistrationUnavailable,
     RegistrationIssued,
+    RegistrationChanged,
     NicknameCooldown {
         profile: Profile,
     },

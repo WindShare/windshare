@@ -129,6 +129,12 @@ test('the Worker isolates registration email challenges while tracking retries',
     { email: 'Alice+reinstall@QQ.COM', client_secret: thirdSecret },
     { source: '198.51.100.31' },
   );
+  // A policy change must not reinterpret delivery answers as new registrations.
+  await patchSettings({ registration: 'automatic' });
+  const stale = await register(first.challenge.id, first.code, { clientSecret: thirdSecret, status: 409 });
+  assert.deepEqual(stale, { kind: 'registration_changed' });
+  const retryCode = await register(recoveredCode.challenge.id, 'typo', { clientSecret: thirdSecret, status: 428 });
+  assert.deepEqual(retryCode.challenge, recoveredCode.challenge);
   const recovered = await register(recoveredCode.challenge.id, recoveredCode.code, {
     clientSecret: thirdSecret, source: '198.51.100.31',
   });
@@ -136,6 +142,7 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.notDeepEqual(recovered.credential, completed.credential);
   const afterRecovery = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
   assert.equal(afterRecovery.account_count, 2);
+  await patchSettings({ registration: 'email' });
 
   // Rotating IPs targeting the same canonical Gmail mailbox hits the per-recipient limit after burst 3.
   for (const [idx, alias] of ['target@gmail.com', 'T.a.r.g.e.t+1@googlemail.com', 'target+2@gmail.com'].entries()) {

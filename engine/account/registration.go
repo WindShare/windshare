@@ -14,6 +14,9 @@ import (
 const (
 	workChallenge  = challenge.Work
 	emailChallenge = challenge.Email
+	// This local step has no answer or deadline. A passive share must not
+	// turn an obsolete verification into consent to register another account.
+	restartPrompt = "restart"
 	// Matches CHALLENGE_SECONDS in the authority's challenge policy.
 	authorityChallengeLifetime = 15 * time.Minute
 )
@@ -339,7 +342,10 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 		request.Challenge, request.Solution = &proof.Challenge.ID, &proof.Solution
 	}
 	var result session
-	err := service.call(ctx, "/v1/accounts", "", request, &result)
+	err := service.call(ctx, registrationPath, "", request, &result)
+	if proof != nil && remoteOutcome(err) == Rejected && errors.Is(err, errSetupChanged) {
+		return nil, service.requireRegistrationRestart(ctx, record, err)
+	}
 	err = service.finishIssuance(ctx, record, result, err)
 	failure, ok := errors.AsType[*fault](err)
 	// The authority checks a submitted code before reporting that no new
@@ -381,6 +387,15 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 		service.emitCommandEvent(ctx, "account_registration_challenge_received", fields)
 	}
 	return &challenge, nil
+}
+
+func (service *Service) requireRegistrationRestart(ctx context.Context, record Record, refusal error) error {
+	step := Challenge{Mode: restartPrompt}
+	writeErr := service.saveProof(ctx, record, &Proof{Challenge: step})
+	if writeErr == nil || writeApplied(writeErr) {
+		service.transitionPrompt(ctx, record, step)
+	}
+	return errors.Join(refusal, writeErr)
 }
 
 func (service *Service) installRegistration(ctx context.Context, record Record, result session) error {

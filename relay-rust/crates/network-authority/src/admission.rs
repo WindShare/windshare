@@ -1,6 +1,6 @@
 use crate::{
     Authority, Challenge, Environment, Fault, Rate, RegistrationMode, Settings, Store,
-    challenges::{AcceptedProof, CHALLENGE_SECONDS, ProofCheck, ProofKind, VerifiedEmail},
+    challenges::{AcceptedProof, Answer, CHALLENGE_SECONDS, ProofCheck, ProofKind, VerifiedEmail},
     registration::RegistrationAttempt,
     store::{key, load, save},
 };
@@ -34,12 +34,6 @@ pub enum ThrottleTarget<'a> {
     Account(&'a AccountId),
     /// Singleton global budget: stable across day rollover and pepper rotation.
     Global,
-}
-
-#[derive(Clone, Copy)]
-pub struct AdmissionProof<'a> {
-    pub challenge: Option<&'a str>,
-    pub solution: Option<&'a str>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,13 +105,14 @@ pub struct CreationAdmission {
     global: TokenBucket,
     global_rate: Rate,
     now: u64,
-    mode: RegistrationMode,
     proof: Option<AcceptedProof>,
 }
 
 impl CreationAdmission {
-    pub(crate) const fn mode(&self) -> RegistrationMode {
-        self.mode
+    pub(crate) fn mode(&self) -> RegistrationMode {
+        self.proof
+            .as_ref()
+            .map_or(RegistrationMode::Automatic, AcceptedProof::mode)
     }
 
     pub(crate) fn source_bucket(&self) -> &str {
@@ -153,6 +148,24 @@ struct CreationContext<'a> {
     mode: RegistrationMode,
     escalated: bool,
     now: u64,
+}
+
+impl CreationContext<'_> {
+    const fn eligible_proofs(&self) -> &'static [ProofKind] {
+        // Match the common case in one read. A valid delivery retains its identity
+        // semantics under every policy, while work never substitutes for email.
+        match self.mode {
+            RegistrationMode::Email => &[ProofKind::Email],
+            RegistrationMode::ProofOfWork => &[ProofKind::Work, ProofKind::Email],
+            RegistrationMode::Automatic => &[ProofKind::Email, ProofKind::Work],
+        }
+    }
+
+    fn changed(&self) -> anyhow::Error {
+        tracing::debug!(event = "registration_answer_obsolete",
+            attempt = %self.attempt.fingerprint(), source_bucket = self.source_bucket, required = ?self.mode);
+        Fault::RegistrationChanged.into()
+    }
 }
 
 impl<R: Store, E: Environment> Authority<R, E> {
@@ -264,65 +277,64 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(())
     }
 
-    fn verify_creation_proof(
+    fn authorize_registration(
         &mut self,
         ctx: &CreationContext<'_>,
-        proof: AdmissionProof<'_>,
+        answer: Option<Answer<'_>>,
         settings: &Settings,
     ) -> Result<Option<AcceptedProof>> {
-        let kind = match ctx.mode {
-            RegistrationMode::Automatic => return Ok(None),
-            RegistrationMode::ProofOfWork => ProofKind::Work,
-            RegistrationMode::Email => ProofKind::Email,
-        };
-        match self.check_registration_proof(ctx.attempt, kind, proof.challenge, proof.solution)? {
-            ProofCheck::Accepted(accepted) => Ok(Some(accepted)),
-            ProofCheck::Retry(challenge) if kind == ProofKind::Email => Err(verification_required(
-                ctx.attempt,
-                ctx.source_bucket,
-                ctx.mode,
-                ctx.escalated,
-                challenge,
-            )),
-            ProofCheck::Retry(_) | ProofCheck::Unavailable => {
-                let challenge = match kind {
-                    // A sender is needed only to start a new delivery. A live code,
-                    // including a retry after a typo, survives a sender change.
-                    ProofKind::Email if !self.mail_readiness()?.verified() => {
-                        tracing::debug!(event = "registration_mail_not_ready",
-                            attempt = %ctx.attempt.fingerprint(), source_bucket = ctx.source_bucket);
-                        return Err(Fault::RegistrationUnavailable.into());
+        if let Some(answer) = answer {
+            match self.check_registration_answer(ctx.attempt, answer, ctx.eligible_proofs())? {
+                ProofCheck::Accepted(proof) => {
+                    if proof.mode() != ctx.mode {
+                        tracing::info!(event = "registration_proof_honored",
+                            attempt = %ctx.attempt.fingerprint(), source_bucket = ctx.source_bucket,
+                            required = ?ctx.mode, verified = ?proof.mode());
                     }
-                    ProofKind::Email => Challenge {
-                        id: String::new(),
-                        delivery_revision: None,
-                        mode: ctx.mode,
-                        bits: 0,
-                        expires_at: ctx.now + CHALLENGE_SECONDS,
-                    },
-                    ProofKind::Work => self.work_challenge(
-                        ctx.attempt,
-                        ctx.source_id,
-                        ctx.source_bucket,
-                        settings,
-                    )?,
-                };
-                Err(verification_required(
-                    ctx.attempt,
-                    ctx.source_bucket,
-                    ctx.mode,
-                    ctx.escalated,
-                    challenge,
-                ))
+                    return Ok(Some(proof));
+                }
+                ProofCheck::Retry(challenge) if challenge.mode == RegistrationMode::Email => {
+                    return Err(verification_required(ctx, challenge));
+                }
+                // An obsolete answer cannot consent to creating an unrelated account.
+                // Require a fresh request before applying the relaxed policy.
+                ProofCheck::Unavailable if ctx.mode != RegistrationMode::Email => {
+                    return Err(ctx.changed());
+                }
+                ProofCheck::Retry(_) if ctx.mode == RegistrationMode::Automatic => {
+                    return Err(ctx.changed());
+                }
+                ProofCheck::Retry(_) | ProofCheck::Unavailable => {}
             }
         }
+        let challenge = match ctx.mode {
+            RegistrationMode::Automatic => return Ok(None),
+            RegistrationMode::ProofOfWork => {
+                self.work_challenge(ctx.attempt, ctx.source_id, ctx.source_bucket, settings)?
+            }
+            RegistrationMode::Email => {
+                if !self.mail_readiness()?.verified() {
+                    tracing::debug!(event = "registration_mail_not_ready",
+                        attempt = %ctx.attempt.fingerprint(), source_bucket = ctx.source_bucket);
+                    return Err(Fault::RegistrationUnavailable.into());
+                }
+                Challenge {
+                    id: String::new(),
+                    delivery_revision: None,
+                    mode: ctx.mode,
+                    bits: 0,
+                    expires_at: ctx.now + CHALLENGE_SECONDS,
+                }
+            }
+        };
+        Err(verification_required(ctx, challenge))
     }
 
     pub(crate) fn creation_admission(
         &mut self,
         source: &str,
         attempt: RegistrationAttempt,
-        proof: AdmissionProof<'_>,
+        answer: Option<Answer<'_>>,
         settings: &Settings,
         account_count: u64,
     ) -> Result<CreationAdmission> {
@@ -380,7 +392,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             escalated,
             now,
         };
-        let accepted = self.verify_creation_proof(&ctx, proof, settings)?;
+        let proof = self.authorize_registration(&ctx, answer, settings)?;
         Ok(CreationAdmission {
             source_key,
             source_bucket,
@@ -389,8 +401,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             global,
             global_rate: settings.global_rate.clone(),
             now,
-            mode,
-            proof: accepted,
+            proof,
         })
     }
 
@@ -438,19 +449,15 @@ const fn creation_rate_reason(local_empty: bool, global_empty: bool) -> &'static
     }
 }
 
-fn verification_required(
-    attempt: RegistrationAttempt,
-    source_bucket: &str,
-    mode: RegistrationMode,
-    escalated: bool,
-    challenge: Challenge,
-) -> anyhow::Error {
+fn verification_required(ctx: &CreationContext<'_>, challenge: Challenge) -> anyhow::Error {
     tracing::debug!(
         event = "registration_verification_required",
-        attempt = %attempt.fingerprint(),
-        source_bucket,
-        ?mode,
-        reason = if escalated { "source_burst" } else { "policy" },
+        attempt = %ctx.attempt.fingerprint(),
+        source_bucket = ctx.source_bucket,
+        mode = ?challenge.mode,
+        required = ?ctx.mode,
+        reason = if challenge.delivery_revision.is_some() { "email_retry" }
+            else if ctx.escalated { "source_burst" } else { "policy" },
     );
     Fault::Verification { challenge }.into()
 }

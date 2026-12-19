@@ -73,7 +73,7 @@ daily data and contention priority limits, node admission, and share/account blo
 `by_account_count` policy, new accounts switch from automatic to proof of work
 after 1,000 accounts and to email verification after 4,000. Both milestones prompt a capacity review.
 If email is required and the sender is missing or unverified, new registrations pause.
-Existing codes and logins still work. Select **Proof of work** explicitly to admit new accounts without email.
+Policy changes preserve existing logins and unexpired codes. A verified mailbox still recovers its account. Select **Proof of work** to admit new accounts without email.
 Use **Community** to sample community nodes currently observed by enrolled official Gossip seeds (read-only, on demand, without Durable Object writes).
 Use **Accounts** to find an account by ID or username and inspect its daily usage.
 **Restrictions** manages active account and share restrictions.

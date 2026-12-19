@@ -23,6 +23,8 @@ mod password_flow;
 mod priority;
 #[path = "profile_tests.rs"]
 mod profile;
+#[path = "registration_policy_tests.rs"]
+mod registration_policy;
 #[path = "revocation_tests.rs"]
 mod revocations;
 #[path = "work_registration_tests.rs"]

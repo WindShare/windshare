@@ -17,7 +17,10 @@ const (
 // Only an installed device can renew in the background after a refusal.
 // With just a setup secret, automatic admission could start a new account.
 func (record Record) allowsBackgroundRefresh() bool {
-	return record.Denial == "" || record.Credential != nil && record.Denial != denialCredentialRevoked
+	if record.Credential != nil {
+		return record.Denial != denialCredentialRevoked
+	}
+	return record.Denial == "" && record.registrationChallenge().Mode != restartPrompt
 }
 
 func (record Record) allowsRegistrationEmail() bool {
