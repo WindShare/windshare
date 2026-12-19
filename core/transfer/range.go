@@ -358,7 +358,7 @@ func (b *BlockBroker) writeRangeBlock(ctx context.Context, descriptor content.Fi
 		return ErrBlockIdentity
 	}
 	b.observeDownloadSlice(descriptor, offset+start, offset+end, block.route)
-	return sink.WriteRange(ctx, offset+start, data[start:end])
+	return sink.WriteRange(ctx, offset+start, data[start:end:end])
 }
 
 func (r *jobRun) transferMissingRanges(

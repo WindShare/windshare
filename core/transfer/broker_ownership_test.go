@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -110,4 +111,98 @@ func TestBlockBrokerGetBlockOwnsSliceWhileReadRangeSharesImmutableCallData(t *te
 	if err := budget.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestBlockBrokerConcurrentInflightGetBlockAndPartialReadRangeOwnership(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		descriptor := transferDescriptor(t, 1)
+		expected := transferRecord(t, descriptor, 0)
+		want := expected.Data()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		lane := &countingLane{
+			records: map[uint64]records.BlockRecord{0: expected},
+			started: started,
+			release: release,
+		}
+		limit := uint64(catalog.MinChunkSize) * 4
+		broker, lanes, _, lease, budget := newBrokerFixture(t, 1, lane, limit, limit)
+		defer lanes.Close()
+
+		partial := content.Range{Offset: 17, End: 129}
+		var partialOut []byte
+		var sinkCap int
+		var sinkLen int
+		readDone := make(chan error, 1)
+		go func() {
+			readDone <- broker.ReadRange(context.Background(), lease, descriptor, partial,
+				RangeSinkFunc(func(_ context.Context, _ uint64, data []byte) error {
+					sinkLen = len(data)
+					sinkCap = cap(data)
+					partialOut = append(partialOut, data...)
+					// Appending to the partial slice must not overwrite cached bytes past End.
+					_ = append(data, 0xaa, 0xbb)
+					return nil
+				}))
+		}()
+
+		<-started
+		type blockResult struct {
+			data []byte
+			err  error
+		}
+		getDone := make(chan blockResult, 1)
+		go func() {
+			data, err := broker.GetBlock(context.Background(), lease, descriptor, 0)
+			getDone <- blockResult{data: data, err: err}
+		}()
+
+		synctest.Wait()
+		close(release)
+
+		if err := <-readDone; err != nil {
+			t.Fatalf("cache-miss ReadRange: %v", err)
+		}
+		got := <-getDone
+		if got.err != nil {
+			t.Fatalf("concurrent GetBlock: %v", got.err)
+		}
+		if len(lane.indices()) != 1 {
+			t.Fatalf("expected single shared inflight fetch, got %v", lane.indices())
+		}
+		if sinkCap != sinkLen {
+			t.Fatalf("partial WriteRange cap=%d, want len=%d", sinkCap, sinkLen)
+		}
+		if !bytes.Equal(partialOut, want[partial.Offset:partial.End]) {
+			t.Fatal("cache-miss ReadRange returned unexpected bytes")
+		}
+		if !bytes.Equal(got.data, want) {
+			t.Fatal("concurrent GetBlock returned unexpected bytes")
+		}
+
+		// Mutating GetBlock's owned slice must not affect ReadRange or the cache.
+		got.data[0] ^= 0xff
+		got.data[partial.Offset] ^= 0xff
+		if !bytes.Equal(partialOut, want[partial.Offset:partial.End]) {
+			t.Fatal("GetBlock mutation aliased ReadRange output")
+		}
+
+		var fullOut []byte
+		if err := broker.ReadRange(context.Background(), lease, descriptor, content.Range{End: descriptor.ExactSize()},
+			RangeSinkFunc(func(_ context.Context, _ uint64, data []byte) error {
+				fullOut = append(fullOut, data...)
+				return nil
+			})); err != nil {
+			t.Fatalf("post-mutation ReadRange: %v", err)
+		}
+		if !bytes.Equal(fullOut, want) {
+			t.Fatal("GetBlock mutation or partial append corrupted cached block")
+		}
+		if err := broker.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := budget.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

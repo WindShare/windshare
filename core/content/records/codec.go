@@ -135,7 +135,7 @@ const (
 )
 
 func encodeBlock(record BlockRecord) ([]byte, error) {
-	if uint64(len(record.data)) > math.MaxUint32 {
+	if len(record.data) == 0 || uint64(len(record.data)) > math.MaxUint32 {
 		return nil, ErrInvalidRecord
 	}
 	var prefixBuf [maxBlockPrefixBytes]byte

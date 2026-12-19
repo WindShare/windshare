@@ -251,6 +251,17 @@ func TestPrepareBlockBufferDecodeBlockOwnedAndTakeData(t *testing.T) {
 		if decodedOwned.DataLength() != 0 || decodedOwned.Data() != nil {
 			t.Fatalf("TakeData(%d) did not clear receiver", index)
 		}
+		if _, err := encoder.EncodeBlock(decodedOwned); !errors.Is(err, ErrInvalidRecord) {
+			t.Fatalf("EncodeBlock after TakeData(%d) error = %v, want %v", index, err, ErrInvalidRecord)
+		}
+	}
+
+	var nilRecord *BlockRecord
+	if nilRecord.TakeData() != nil {
+		t.Fatal("nil TakeData returned non-nil slice")
+	}
+	if _, err := encoder.EncodeBlock(BlockRecord{}); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("zero-value EncodeBlock error = %v, want %v", err, ErrInvalidRecord)
 	}
 
 	if _, _, err := encoder.PrepareBlockBuffer(content.FileRevisionDescriptor{}, 0); !errors.Is(err, ErrInvalidRecord) {

@@ -80,6 +80,8 @@ func (s *RevisionSession) ReadBlock(ctx context.Context, leaseID LeaseID, ref Bl
 	return s.store.ReadBlock(ctx, leaseID, ref)
 }
 
+// ReadBlockInto reads the exact plaintext of ref into dst, which must have
+// length equal to the block's plaintext length (otherwise ErrInvalidBlockRef).
 func (s *RevisionSession) ReadBlockInto(ctx context.Context, leaseID LeaseID, ref BlockRef, dst []byte) error {
 	if s == nil || s.store == nil {
 		return errors.New("revision session is unavailable")

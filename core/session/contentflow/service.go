@@ -371,9 +371,17 @@ func (s *SenderService) blockPayload(
 	if err != nil {
 		return cachedBlock{}, err
 	}
-	object, err := s.cache.getOwned(ctx, cacheKey, func(loadContext context.Context) ([]byte, error) {
+	_, canReadInto := s.store.(directBlockReader)
+	_, canPrepare := s.encoder.(directBlockEncoder)
+	load := func(loadContext context.Context) ([]byte, error) {
 		return s.readAndEncodeBlock(loadContext, leaseID, descriptor, index, ref)
-	})
+	}
+	var object cachedBlock
+	if canReadInto && canPrepare {
+		object, err = s.cache.getOwned(ctx, cacheKey, load)
+	} else {
+		object, err = s.cache.get(ctx, cacheKey, load)
+	}
 	if content.IsRevisionInvalidated(err) {
 		s.invalidateOwnedRevision(descriptor)
 		return object, errors.Join(errRevisionOperationScope, err)

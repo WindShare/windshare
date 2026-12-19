@@ -86,9 +86,14 @@ func (r BlockRecord) DataLength() int                            { return len(r.
 func (r BlockRecord) Data() []byte                               { return append([]byte(nil), r.data...) }
 
 // TakeData transfers ownership of the block's plaintext bytes to the caller and
-// clears the receiver's reference. Callers must not mutate the returned slice
-// if this BlockRecord value was copied and shared with another owner.
+// empties the receiver's reference. A consumed receiver is no longer a valid
+// block record and must not be passed to EncodeBlock. Callers must not mutate
+// the returned slice if this BlockRecord value was copied and shared with
+// another owner.
 func (r *BlockRecord) TakeData() []byte {
+	if r == nil {
+		return nil
+	}
 	data := r.data
 	r.data = nil
 	return data

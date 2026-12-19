@@ -17,8 +17,8 @@ func (Encoder) EncodeRevision(descriptor content.FileRevisionDescriptor) ([]byte
 }
 
 func (Encoder) EncodeBlock(record BlockRecord) ([]byte, error) {
-	if record.DataLength() == 0 {
-		return nil, ErrInvalidRecord
+	if err := validateBlockRecord(record.descriptor, record.index, len(record.data)); err != nil {
+		return nil, err
 	}
 	return encodeBlock(record)
 }
