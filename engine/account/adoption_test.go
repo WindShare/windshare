@@ -22,7 +22,7 @@ func TestReloadSelectionAdoptsSharedLogin(t *testing.T) {
 		return Record{
 			SetupSecret: issued.Secret,
 			Proof: &Proof{Challenge: Challenge{
-				ID: "email-code", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Add(time.Minute).Unix()),
+				ID: "email-code", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Add(time.Minute).Unix()),
 			}},
 		}, nil
 	})
@@ -169,12 +169,14 @@ func TestRefreshOnceReportsDenialWithCachedSetupChallenge(t *testing.T) {
 		Denial:      "account_blocked",
 		Proof:       &Proof{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: uint64(config.Now().Add(time.Minute).Unix())}},
 	}}
-	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
-		t.Fatal("live setup challenge should be evaluated from the store")
-		return nil, nil
+	calls := 0
+	config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		requireTicketRequest(t, req, response.Secret)
+		return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialAccountBlocked}), nil
 	})
 	service := testService(t, config)
-	if outcome, err := service.RefreshOnce(t.Context()); outcome != "" || err == nil || CommandErrorCode(err) != "account_denied" {
+	if outcome, err := service.RefreshOnce(t.Context()); calls != 1 || outcome != "" || remoteOutcome(err) != Rejected || DescribeFailure(err).Code != FailureAccountBlocked {
 		t.Fatalf("known denial returned a setup outcome: %s, %v", outcome, err)
 	}
 }
@@ -204,15 +206,13 @@ func TestRevokeCredentialSerializesWithOperationAndLocalGates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config.Store = &MemoryStore{record: cachedRecord(issued)}
 		revoked := make(chan struct{})
+		reply := make(chan struct{})
 		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 			if request.URL.Path != "/v1/accounts/credentials/revoke" {
 				t.Errorf("unexpected route %s", request.URL.Path)
 			}
-			select {
-			case <-revoked:
-			default:
-				close(revoked)
-			}
+			close(revoked)
+			<-reply
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		})
 		service := testService(t, config)
@@ -230,17 +230,15 @@ func TestRevokeCredentialSerializesWithOperationAndLocalGates(t *testing.T) {
 		default:
 		}
 
-		// Hold local before releasing operation so revocation must wait before persisting.
+		<-service.operation
+		<-revoked
+		// The preflight read must release the local gate during the request.
+		// A share can read the selection before the refusal is persisted.
 		if err := service.lockLocal(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		<-service.operation
+		close(reply)
 		synctest.Wait()
-		select {
-		case <-revoked:
-		default:
-			t.Fatal("RevokeCredential did not contact the authority after operation released")
-		}
 		select {
 		case err := <-done:
 			t.Fatalf("RevokeCredential persisted without the local gate: %v", err)
@@ -255,13 +253,13 @@ func TestRevokeCredentialSerializesWithOperationAndLocalGates(t *testing.T) {
 		if err != nil || stored.Denial != "credential_revoked" {
 			t.Fatalf("revocation not persisted: record=%+v err=%v", stored, err)
 		}
-		if snapshot, _ := service.Snapshot(); snapshot.State != Denied || snapshot.Reason != "credential_revoked" {
+		if snapshot, _ := service.Snapshot(); snapshot.State != Denied || snapshot.Failure.Code != FailureCredentialRevoked {
 			t.Fatalf("revocation not reflected in snapshot: %+v", snapshot)
 		}
 	})
 }
 
-func TestRequestIssuanceDenialSerializesWithLocalGate(t *testing.T) {
+func TestTicketDenialSerializesWithLocalGate(t *testing.T) {
 	config, issued := accountFixture(t)
 	synctest.Test(t, func(t *testing.T) {
 		config.Store = &MemoryStore{record: cachedRecord(issued)}
@@ -281,7 +279,7 @@ func TestRequestIssuanceDenialSerializesWithLocalGate(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() {
-			done <- service.requestIssuance(t.Context(), record, "/v1/accounts/ticket", record.Credential.Secret, struct{}{})
+			done <- service.requestTicket(t.Context(), record)
 		}()
 		<-denied
 		synctest.Wait()
@@ -292,7 +290,7 @@ func TestRequestIssuanceDenialSerializesWithLocalGate(t *testing.T) {
 		}
 
 		<-service.local
-		if err := <-done; CommandErrorCode(err) != "account_denied" {
+		if err := <-done; DescribeFailure(err).Code != FailureCredentialRevoked {
 			t.Fatalf("expected denial fault, got %v", err)
 		}
 		stored, err := service.load(t.Context())
@@ -321,7 +319,7 @@ func TestLateRefreshDoesNotOverwriteNewerDenial(t *testing.T) {
 			name:   "concurrent account block",
 			reason: denialAccountBlocked,
 			deny: func(t *testing.T, cli *Service, _ Snapshot, _ session) {
-				if _, err := cli.RefreshOnce(t.Context()); CommandErrorCode(err) != "account_denied" {
+				if _, err := cli.RefreshOnce(t.Context()); DescribeFailure(err).Code != FailureAccountBlocked {
 					t.Fatalf("cli block refresh: %v", err)
 				}
 			},
@@ -379,14 +377,14 @@ func TestLateRefreshDoesNotOverwriteNewerDenial(t *testing.T) {
 			tc.deny(t, cli, active, issued)
 			close(release)
 
-			if refreshErr := <-done; CommandErrorCode(refreshErr) != "account_denied" {
-				t.Fatalf("late refresh error = %v (%s), want account_denied", refreshErr, CommandErrorCode(refreshErr))
+			if refreshErr := <-done; DescribeFailure(refreshErr).Code != denialCode(tc.reason) {
+				t.Fatalf("late refresh error = %v (%s), want %s", refreshErr, DescribeFailure(refreshErr).Code, denialCode(tc.reason))
 			}
 			stored, err := config.Store.Load(t.Context())
 			if err != nil || stored.Denial != tc.reason {
 				t.Fatalf("stored denial = %q (err=%v), want %q", stored.Denial, err, tc.reason)
 			}
-			if snapshot, _ := desktop.Snapshot(); snapshot.State != Denied || snapshot.Reason != tc.reason {
+			if snapshot, _ := desktop.Snapshot(); snapshot.State != Denied || snapshot.Failure.Code != denialCode(tc.reason) {
 				t.Fatalf("desktop snapshot = %+v, want Denied/%s", snapshot, tc.reason)
 			}
 
@@ -442,13 +440,13 @@ func TestAccountUnblockStillRecoversWhileRevokedCredentialRequiresNewLogin(t *te
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.RefreshOnce(t.Context()); CommandErrorCode(err) != "account_denied" {
+	if _, err := service.RefreshOnce(t.Context()); DescribeFailure(err).Code != FailureCredentialRevoked {
 		t.Fatalf("revoked refresh = %v, want account_denied", err)
 	}
 	if stored, err := config.Store.Load(t.Context()); err != nil || stored.Denial != denialCredentialRevoked {
 		t.Fatalf("revoked denial cleared by refresh: %+v, %v", stored, err)
 	}
-	if snapshot, _ := service.Snapshot(); snapshot.State != Denied || snapshot.Reason != denialCredentialRevoked {
+	if snapshot, _ := service.Snapshot(); snapshot.State != Denied || snapshot.Failure.Code != FailureCredentialRevoked {
 		t.Fatalf("revoked snapshot = %+v, want Denied/%s", snapshot, denialCredentialRevoked)
 	}
 

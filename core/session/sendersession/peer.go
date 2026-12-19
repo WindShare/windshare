@@ -212,7 +212,7 @@ func (peer senderPeerSession) AdmitPeerChannel(
 ) (PeerAdmissionResult, error) {
 	if peer.runtime == nil {
 		if channel != nil {
-			_ = channel.Close()
+			sessioncore.NewCandidate(channel).Discard()
 		}
 		return silentSenderPeerAdmission(), session.ErrRuntimeClosed
 	}

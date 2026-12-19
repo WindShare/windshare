@@ -247,7 +247,7 @@ func TestDirectorySorterInPlaceAdmissionReleasesRawNamesAndAllCollidingBatches(t
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result.records != nil || result.omittedCount != 2 || len(result.omittedSamples) != 2 {
+		if result.records != nil || result.omittedCount != 2 || len(result.omittedSamples) != 1 || result.omittedSamples[0].EntryCount() != 2 {
 			t.Fatalf("all-colliding result = %+v", result)
 		}
 		if !strings.Contains(result.omittedSamples[0].Detail, "U+00E9") || !strings.Contains(result.omittedSamples[0].Detail, "U+0065 U+0301") {
@@ -257,4 +257,21 @@ func TestDirectorySorterInPlaceAdmissionReleasesRawNamesAndAllCollidingBatches(t
 			t.Fatalf("all-colliding batch retained memory: %d", used)
 		}
 	})
+}
+
+func TestOmissionNameKeyMatchesCanonicalSiblingIdentity(t *testing.T) {
+	// The ypogegrammeni moves after the acute accent during canonicalization,
+	// but folds to a starter that cannot move if folding happens first.
+	for _, raw := range []string{"a\u0345\u0301", "á\u0345", "Straße", "e\u0301", "Ω", "File10"} {
+		canonical, err := CanonicalName(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := (SourceOmission{Name: raw}).portableSortKey(), SiblingNameKey(canonical); got != want {
+			t.Fatalf("key for %+q=%+q, want %+q", raw, got, want)
+		}
+	}
+	if got := (SourceOmission{Name: "bad\xff"}).portableSortKey(); got != "bad\xff" {
+		t.Fatalf("invalid bytes lost: %+q", got)
+	}
 }

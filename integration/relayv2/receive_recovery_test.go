@@ -34,7 +34,7 @@ const recoveryIntegrationTimeout = 30 * time.Second
 type recoveryClock struct{ elapsed atomic.Int64 }
 
 func (c *recoveryClock) Now() time.Time { return time.Unix(1, c.elapsed.Load()) }
-func (c *recoveryClock) Wait(ctx context.Context, d time.Duration) error {
+func (c *recoveryClock) Wait(ctx context.Context, d time.Duration, _ <-chan struct{}) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -94,15 +94,32 @@ func TestGetReplacesLostSessionAndKeepsOneJobAndOutputReservation(t *testing.T) 
 	}
 	connections := make(chan engine.ReceiveConnection, 8)
 	clock := &recoveryClock{}
-	var dials, primaryAttempts, stoppedAttempts, lookups, creates, authorities atomic.Int32
+	var dials, primaryAttempts, lookups, creates, authorities atomic.Int32
+	var initialStops, replacementStops atomic.Int32
+	firstProbe := make(chan struct{})
 	application, err := engine.New(engine.Config{Receive: engine.ReceiveDependencies{
 		Recovery: engine.ReceiveRecoverySettings{Clock: clock, Jitter: func(d time.Duration) time.Duration { return d }},
 		ReceiverDial: func(ctx context.Context, config engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
 			if config.RelayBaseURL == stoppedRelayURL {
-				stoppedAttempts.Add(1)
+				if dials.Load() == 0 {
+					if initialStops.Add(1) == 1 {
+						close(firstProbe)
+					}
+					// A losing dial can return its stop after the winning session
+					// has already transferred data and is being torn down.
+					<-ctx.Done()
+				} else {
+					replacementStops.Add(1)
+				}
 				return nil, &relayv2.RelayError{Code: v2.ErrorStopped}
 			}
-			if primaryAttempts.Add(1) > 1 && clock.Now().Before(time.Unix(181, 0)) {
+			if primaryAttempts.Add(1) == 1 {
+				select {
+				case <-firstProbe:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else if clock.Now().Before(time.Unix(181, 0)) {
 				return nil, errors.New("injected endpoint outage")
 			}
 			shareID, err := v2.ShareIDFromBytes(config.ShareID)
@@ -210,8 +227,9 @@ func TestGetReplacesLostSessionAndKeepsOneJobAndOutputReservation(t *testing.T) 
 		t.Fatalf("outcome=%v failure=%v cause=%v test_context=%v progress=%+v wait=%v",
 			result.Outcome, result.FailureClass, result.Err, ctx.Err(), result.Value.Transfer.Progress, err)
 	}
-	if dials.Load() != 2 || primaryAttempts.Load() < 4 || stoppedAttempts.Load() != 1 {
-		t.Fatalf("generations=%d attempts=%d stopped=%d", dials.Load(), primaryAttempts.Load(), stoppedAttempts.Load())
+	if dials.Load() != 2 || primaryAttempts.Load() < 4 || initialStops.Load() != 1 || replacementStops.Load() != 1 {
+		t.Fatalf("generations=%d attempts=%d initial_stops=%d replacement_stops=%d",
+			dials.Load(), primaryAttempts.Load(), initialStops.Load(), replacementStops.Load())
 	}
 	if authorities.Load() != 1 || lookups.Load() != 1 || creates.Load() != 1 {
 		t.Fatalf("operation resources authorities=%d lookups=%d creates=%d", authorities.Load(), lookups.Load(), creates.Load())

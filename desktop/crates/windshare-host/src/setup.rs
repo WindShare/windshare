@@ -81,6 +81,7 @@ pub enum SetupRecovery {
     Continue,
     Cancel,
     RetryCancel,
+    Revoke,
     Blocked,
 }
 
@@ -118,10 +119,20 @@ impl Setup {
             Self::Running { .. } | Self::Cancelling { .. } | Self::CancelFailed { .. } => true,
             Self::Failed { recovery, .. } => !matches!(
                 recovery,
-                Some(SetupRecovery::Restart | SetupRecovery::Blocked)
+                Some(SetupRecovery::Restart | SetupRecovery::Blocked | SetupRecovery::Revoke)
             ),
             _ => false,
         }
+    }
+
+    pub const fn revocation_pending(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed {
+                recovery: Some(SetupRecovery::Revoke),
+                ..
+            }
+        )
     }
 
     pub fn can_configure(&self, operation: &str) -> bool {

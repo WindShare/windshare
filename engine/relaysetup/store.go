@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -16,7 +17,8 @@ import (
 // Snapshot is a setup transaction's view, never a configuration document.
 type Snapshot struct {
 	relayconfig.Config
-	Pending *PendingSetup
+	Pending     *PendingSetup
+	revocations map[string]revocation
 }
 
 type FileStore struct{ Settings relayconfig.FileStore }
@@ -39,33 +41,58 @@ func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snaps
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if len(names) > 1 {
-		return Snapshot{}, ErrPendingSetup
-	}
 	snapshot := Snapshot{Config: settings}
-	if len(names) == 1 {
-		data, err := tx.Read(names[0])
+	for _, name := range names {
+		data, err := tx.Read(name)
 		if errors.Is(err, os.ErrNotExist) {
-			// Under lock-free reads, a concurrent single-file checkpoint removal
-			// can delete the setup record between ReadDir and Open.
-			return snapshot, nil
+			// A lock-free reader may race a completed operation's removal.
+			continue
 		}
 		if err != nil {
 			return Snapshot{}, err
 		}
-		var pending PendingSetup
-		if err := json.Unmarshal(data, &pending); err != nil {
+		if err := snapshot.restoreRecord(name, data); err != nil {
 			return Snapshot{}, err
 		}
-		if names[0] != recordName(&pending) {
-			return Snapshot{}, errors.New("setup record identity mismatch")
-		}
-		snapshot.Pending = &pending
 	}
 	return snapshot, nil
 }
 
-func recordName(pending *PendingSetup) string { return "setup/" + pending.OperationID + ".json" }
+func recordName(operationID string) string { return "setup/" + operationID + ".json" }
+
+func (snapshot *Snapshot) restoreRecord(name string, data []byte) error {
+	var disk checkpointDocument
+	if err := disk.decode(data); err != nil {
+		return err
+	}
+	mismatch := errors.New("setup record identity mismatch")
+	if disk.Stage == revocationStage {
+		var work revocation
+		if err := strictDecode(disk.Data, &work); err != nil {
+			return err
+		}
+		if disk.Intent != nil || !work.valid() {
+			return errors.New("invalid credential revocation record")
+		}
+		if name != recordName(work.OperationID) {
+			return mismatch
+		}
+		snapshot.trackRevocation(work)
+		return nil
+	}
+	if snapshot.Pending != nil {
+		return ErrPendingSetup
+	}
+	var pending PendingSetup
+	if err := pending.restore(disk); err != nil {
+		return err
+	}
+	if name != recordName(pending.OperationID) {
+		return mismatch
+	}
+	snapshot.Pending = &pending
+	return nil
+}
 
 func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error) (Snapshot, error) {
 	var result Snapshot
@@ -75,6 +102,7 @@ func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error)
 			return err
 		}
 		revision, before := current.SettingsRevision(), current.Pending
+		revocations := maps.Clone(current.revocations)
 		if before != nil {
 			copy := *before
 			current.Pending = &copy
@@ -95,6 +123,9 @@ func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error)
 			}
 		}
 		if err := stageCheckpoint(tx, before, current.Pending); err != nil {
+			return err
+		}
+		if err := stageRevocations(tx, revocations, current.revocations); err != nil {
 			return err
 		}
 		result = current
@@ -119,7 +150,7 @@ func stageCheckpoint(tx *statefile.Transaction, before, next *PendingSetup) erro
 		if before == nil {
 			return nil
 		}
-		return tx.Delete(recordName(before))
+		return tx.Delete(recordName(before.OperationID))
 	}
 	data, err := json.Marshal(next)
 	if err != nil {
@@ -130,12 +161,12 @@ func stageCheckpoint(tx *statefile.Transaction, before, next *PendingSetup) erro
 		return err
 	}
 	if !bytes.Equal(data, previous) {
-		if err := tx.Put(recordName(next), data); err != nil {
+		if err := tx.Put(recordName(next.OperationID), data); err != nil {
 			return err
 		}
 	}
 	if before != nil && next.OperationID != before.OperationID {
-		return tx.Delete(recordName(before))
+		return tx.Delete(recordName(before.OperationID))
 	}
 	return nil
 }

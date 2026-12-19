@@ -31,10 +31,10 @@ type DeliveryError struct {
 func (e *DeliveryError) Error() string { return e.err.Error() }
 func (e *DeliveryError) Unwrap() error { return e.err }
 
-// EnvelopeSealer seals encoded session messages into wire envelopes in
-// monotonic sequence order for a single lane.
+// One writer owns the sequence of a lane. Accepting immutable messages here
+// keeps decorators and test doubles on the same sealing path as production.
 type EnvelopeSealer interface {
-	Seal(plaintext []byte) (protocolsession.SealedEnvelope, error)
+	SealMessage(message protocolsession.Message) (protocolsession.SealedEnvelope, error)
 }
 
 // TerminalSend tracks an admitted session terminal frame until delivery settles
@@ -361,9 +361,9 @@ func (w *Writer) popNext() *writeEntry {
 }
 
 func (w *Writer) deliver(ctx context.Context, entry *writeEntry) error {
-	sealed, err := w.sealer.Seal(entry.plaintext)
+	sealed, err := w.sealer.SealMessage(entry.message)
 	if err != nil {
-		wrapped := protocolsession.MarkNotSent(&DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.kind, err)})
+		wrapped := protocolsession.MarkNotSent(&DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.message.Kind(), err)})
 		w.finishEntry(entry, 0, wrapped)
 		return wrapped
 	}
@@ -383,7 +383,7 @@ func (w *Writer) deliver(ctx context.Context, entry *writeEntry) error {
 		w.finishEntry(entry, disposition, stoppedErr)
 		return ctx.Err()
 	}
-	var wrapped error = &DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.kind, sendErr)}
+	var wrapped error = &DeliveryError{err: fmt.Errorf("write message kind %d: %w", entry.message.Kind(), sendErr)}
 	if disposition != framechannel.SendAccepted {
 		wrapped = protocolsession.MarkNotSent(wrapped)
 	}

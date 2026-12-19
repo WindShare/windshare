@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SenderObjectError } from '../../src/crypto/sender-object'
-import { BrowserSessionFactory, StaleShareInstanceError } from '../../src/receiver/session-factory'
+import { StaleShareInstanceError } from '../../src/receiver/recovery-failure'
+import { BrowserSessionFactory } from '../../src/receiver/session-factory'
 import { ReceiverReconnectSupervisor } from '../../src/receiver/supervisor'
 import type { ReceiverSessionRuntime } from '../../src/session/runtime'
 import { TranscriptError } from '../../src/session/transcript'

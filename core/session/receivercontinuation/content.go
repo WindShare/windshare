@@ -8,9 +8,12 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 
+	"github.com/windshare/windshare/core/session/protocolsession"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
+	"github.com/windshare/windshare/core/session/revisionaccess"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/core/transfer/revisionwait"
 )
 
 type revisionLease struct {
@@ -22,13 +25,21 @@ type revisionLease struct {
 }
 
 func (s *Session) OpenRevision(ctx context.Context, file catalog.FileID) (transfer.OpenedRevision, error) {
+	return s.openRevision(ctx, file, revisionaccess.OpenDownload)
+}
+
+func (s *Session) OpenInteractiveRevision(ctx context.Context, file catalog.FileID) (transfer.OpenedRevision, error) {
+	return s.openRevision(ctx, file, revisionaccess.OpenInteractive)
+}
+
+func (s *Session) openRevision(ctx context.Context, file catalog.FileID, intent revisionaccess.OpenIntent) (transfer.OpenedRevision, error) {
 	for {
 		runtime := s.Runtime()
 		dependencies, err := runtime.TransferDependencies()
 		if err != nil {
 			return transfer.OpenedRevision{}, err
 		}
-		opened, err := dependencies.OpenRevision(ctx, file)
+		opened, err := dependencies.OpenRevisionFor(ctx, file, intent)
 		if err == nil {
 			s.mu.Lock()
 			s.leases[opened.Handle] = &revisionLease{runtime: runtime, opened: opened}
@@ -42,6 +53,29 @@ func (s *Session) OpenRevision(ctx context.Context, file catalog.FileID) (transf
 			return transfer.OpenedRevision{}, err
 		}
 	}
+}
+
+// Discovery can replace the session while output commits. Only a successful
+// refresh of this handle can move its lease to the replacement generation.
+func (s *Session) RevisionSessionID(handle transfer.RevisionHandle) protocolsession.ProtocolSessionID {
+	s.mu.Lock()
+	binding := s.leases[handle]
+	s.mu.Unlock()
+	if binding == nil {
+		return protocolsession.ProtocolSessionID{}
+	}
+	binding.mu.Lock()
+	defer binding.mu.Unlock()
+	return binding.runtime.ProtocolSessionID()
+}
+
+func (s *Session) PrioritizeRevisionRetry(ctx context.Context, signal *revisionwait.CapacitySignal) *revisionwait.RetryTurn {
+	return s.Runtime().PrioritizeRevisionRetry(ctx, signal)
+}
+
+func (s *Session) TryReserveReleaseOverlap(owner protocolsession.ProtocolSessionID) func() {
+	// The returned reservation stays bound to this runtime across reconnects.
+	return s.Runtime().TryReserveReleaseOverlap(owner)
 }
 
 func (s *Session) ReleaseRevision(ctx context.Context, lease transfer.RevisionHandle) error {
@@ -220,7 +254,7 @@ func (binding *revisionLease) refresh(ctx context.Context, runtime *receiversess
 	if err != nil {
 		return err
 	}
-	opened, err := dependencies.OpenRevision(ctx, descriptor.FileID())
+	opened, err := dependencies.OpenRevisionFor(ctx, descriptor.FileID(), revisionaccess.OpenRefresh)
 	if err != nil {
 		return err
 	}

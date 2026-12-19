@@ -28,7 +28,7 @@ func TestAssemblerSustainsBlocksBeyondOperationTableRetentionAtFrozenClock(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, err := assembler.AcceptAuthenticated(flowMessagePlaintext(t, fragments[0]))
+		result, err := assembler.AcceptAuthenticated(fragments[0])
 		if err != nil || result.Status != RecordComplete {
 			t.Fatalf("block %d of %d: status=%v err=%v", index, blocks, result.Status, err)
 		}
@@ -60,7 +60,7 @@ func TestAssemblerSuppressesInOperationDuplicateUntilRetired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fragment := flowMessagePlaintext(t, fragments[0])
+	fragment := fragments[0]
 	if result, err := assembler.AcceptAuthenticated(fragment); err != nil || result.Status != RecordComplete {
 		t.Fatalf("status=%v err=%v", result.Status, err)
 	}
@@ -75,9 +75,9 @@ func TestAssemblerSuppressesInOperationDuplicateUntilRetired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conflictingPlaintext := flowMessagePlaintext(t, conflicting[0])
-	copy(conflictingPlaintext[12:28], fragment[12:28])
-	if _, err := assembler.AcceptAuthenticated(conflictingPlaintext); !errors.Is(err, ErrFragmentConflict) {
+	conflictingPlaintext := conflicting[0].Body()
+	copy(conflictingPlaintext[12:28], fragment.Body()[12:28])
+	if _, err := assembler.AcceptAuthenticated(decodeFlowMessage(t, conflictingPlaintext)); !errors.Is(err, ErrFragmentConflict) {
 		t.Fatalf("completed-record geometry conflict err=%v", err)
 	}
 	if len(assembler.completedRecords) != 0 {
@@ -122,7 +122,7 @@ func TestReservedAssemblySustainsDelayedCapacityReleasePastRetentionCap(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		result, err := capacity.AcceptAuthenticated(fragments[0].Body())
+		result, err := capacity.AcceptAuthenticated(fragments[0])
 		if err != nil || result.Status != RecordComplete {
 			t.Fatalf("block %d accept: status=%v err=%v", index, result.Status, err)
 		}

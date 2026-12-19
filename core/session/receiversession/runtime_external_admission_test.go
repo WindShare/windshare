@@ -12,6 +12,37 @@ import (
 	"time"
 )
 
+func TestRefusedPeerChannelDrainsWithoutConsumingGrant(t *testing.T) {
+	fixture := newVerticalFixture(t)
+	sender, receiver := connectVerticalPair(t, fixture.senderFactory, fixture.receiverFactory)
+	t.Cleanup(sender.Close)
+	t.Cleanup(receiver.Close)
+	grant := mustRequestLane(t, receiver)
+	candidate, peer := newObservedChannelPair()
+	defer peer.Close()
+	if err := peer.Send(t.Context(), laneHelloForGrant(t, receiver, grant)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Even a valid queued hello has no authority without an admission controller.
+	result, err := sender.AdmitPeerChannel(t.Context(), candidate, nil)
+	if !errors.Is(err, session.ErrRuntimeConfig) || result.Disposition != sendersession.PeerAdmissionSilentClose ||
+		result.SettlementBegan || result.ResponseDelivery != sendersession.PeerResponseNotAttempted {
+		t.Fatalf("refused admission = %+v, %v", result, err)
+	}
+	if candidate.sends.Load() != 0 || candidate.terminals.Load() != 0 {
+		t.Fatal("refused candidate responded to a queued hello")
+	}
+	if candidate.State() != framechannel.Closed || candidate.recvCalls.Load() != 1 {
+		t.Fatalf("candidate state=%v receive subscriptions=%d", candidate.State(), candidate.recvCalls.Load())
+	}
+
+	_, receiverErr, senderErr := attachGrantedLane(t, fixture.senderFactory, receiver, grant)
+	if receiverErr != nil || senderErr != nil {
+		t.Fatalf("retry after refusal: receiver=%v sender=%v", receiverErr, senderErr)
+	}
+}
+
 func TestRuntimeCloseCancelsAndJoinsExternalLaneHandshakes(t *testing.T) {
 	t.Run("sender peer channel", func(t *testing.T) {
 		fixture := newVerticalFixture(t)

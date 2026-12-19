@@ -32,7 +32,7 @@ func TestShareAttributionSurvivesLoginAcrossOfficialNodes(t *testing.T) {
 	defer starting.Close()
 	requireBearer(t, &Source{share: published, address: "primary"}, first.Ticket)
 
-	if err := service.install(t.Context(), previous, second, true); err != nil {
+	if err := service.install(t.Context(), previous, second, sessionLogin); err != nil {
 		t.Fatal(err)
 	}
 	requireBearer(t, &Source{share: published, address: "backup"}, first.Ticket)

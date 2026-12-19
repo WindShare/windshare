@@ -1,6 +1,6 @@
 # Cloudflare deployment
 
-**Managed TURN is enabled by default for `full` and `relay-only` deployments.** Enable Realtime TURN on the account and include **Account / Cloudflare Calls / Edit** in the deployment token. Without Calls access, the relay and frontend still deploy while managed TURN is skipped. Cloudflare includes 1,000 GB of monthly egress per account shared with Realtime SFU, then charges US$0.05/GB ([Cloudflare pricing](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)). Pausing managed TURN in the console stops new credentials (existing ones expire within 30 minutes). Set the `CLOUDFLARE_TURN_ENABLED` Actions variable to `false` and redeploy to remove the binding and deployment-owned key.
+**Managed TURN is enabled by default for `full` and `relay-only` deployments.** Enable Realtime TURN on the account and include **Account / Cloudflare Realtime / Edit** (formerly *Cloudflare Calls*) in the deployment token. Without Realtime access, the relay and frontend still deploy while managed TURN is skipped. Cloudflare includes 1,000 GB of monthly egress per account shared with Realtime SFU, then charges US$0.05/GB ([Cloudflare pricing](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)). Pausing managed TURN in the console stops new credentials (existing ones expire within 30 minutes). Set the `CLOUDFLARE_TURN_ENABLED` Actions variable to `false` and redeploy to remove the binding and deployment-owned key.
 
 Fork the repository and run **Deploy private relay** in GitHub Actions.
 The default `full` mode hosts the receiver frontend and private relay together.
@@ -8,18 +8,18 @@ A separate console origin handles owner sign-in, device approval and credentials
 `relay-only` omits the receiver frontend but keeps the console.
 
 `frontend` mode serves static assets and installer redirects without relay storage,
-an owner console, or TURN. It needs no owner password or Calls permission. The official
+an owner console, or TURN. It needs no owner password or Realtime permission. The official
 split deployment uses [network operations](../../deploy/network/operations.md) to publish
 one build to Cloudflare and mainland hosts. The steps below cover private relays.
 
 ## First deployment
 
 1. Create a Cloudflare **workers.dev** subdomain, or choose two unused hostnames in
-   an active Cloudflare zone. Create an account token with **Account / Workers / Admin**
-   and **Account / Cloudflare Calls / Edit** (omit Calls Edit only when disabling managed
+   an active Cloudflare zone. Create a Cloudflare API token with **Account / Workers / Admin**
+   and **Account / Cloudflare Realtime / Edit** (omit Realtime Edit only when disabling managed
    TURN with `CLOUDFLARE_TURN_ENABLED=false` or deploying `frontend` mode).
    Custom domains also need **Zone / Workers Routes / Edit** and **Zone / Zone / Read**.
-   See the [token setup guide (中文)](cloudflare-api-token.zh-CN.md).
+   See the [token setup guide](cloudflare-api-token.md).
 2. In the fork's **Settings → Secrets and variables → Actions**, set:
 
    | Kind | Name | Value |
@@ -34,14 +34,18 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    | Secret, optional pair | `CLOUDFLARE_ZONE_ID` | That hostname's zone ID |
    | Secret, optional | `CLOUDFLARE_CONSOLE_DOMAIN` | Console hostname in the same zone; defaults to `console.<relay-hostname>` |
 
+   Find **Account ID** in Cloudflare's top-right user menu (**Copy Account ID**) or dashboard URL
+   (`dash.cloudflare.com/<account-id>/...`). For custom domains, find both **Zone ID** and
+   **Account ID** on the domain's **Overview** page under **API**.
+
 3. Enable Actions, open **Deploy private relay**, and click **Run workflow**.
    It deploys the latest published release without building in Actions (leave `version`
    empty for latest, or enter `vX.Y.Z` to pin or roll back). To build and deploy from
    your fork's `main` branch instead, run **Deploy private relay (main source)**.
    Find the addresses in the Cloudflare dashboard under the Worker's
-   **Domains & Routes**. For workers.dev, the workflow creates `<name>-console`,
-   bound to the relay Worker. Custom domains route both hostnames to one Worker with
-   managed DNS/TLS.
+   **Domains** tab (Custom Domains and Routes). For workers.dev, the workflow creates
+   `<name>-console`, bound to the relay Worker. Custom domains route both hostnames to
+   one Worker with managed DNS/TLS.
 4. [Install WindShare](../installation.md) from the matching release (or build from `main`
    when using **Deploy private relay (main source)**), then use your relay address:
 
@@ -73,8 +77,14 @@ maintain fork customizations—run **Deploy private relay (main source)** manual
 the Actions variable `CLOUDFLARE_AUTO_DEPLOY_MAIN` to `true` to deploy relay or frontend
 source changes automatically on push/sync to `main`.
 
-Keep the account, Worker name and both hostnames stable. Updates preserve the `SHARES` and
-`ACCESS` SQLite namespaces and permanent STOP state. Failed uploads can be retried with the
+Deployments predating share record v8 and Access registration epochs cannot be
+updated in place. The deployer checks the storage format before upload. Use a
+new Worker name and unused routes for fresh `SHARES` and `ACCESS` namespaces.
+To reuse names, retire the old deployment first, including the `-console` Worker
+on workers.dev. Enroll devices again. Existing shares and keys do not carry over.
+
+For subsequent updates, keep the account, Worker name and both hostnames stable. Updates preserve the `SHARES` and
+`ACCESS` SQLite namespaces and unexpired STOP receipts. Failed uploads can be retried with the
 same settings. Unmanaged names or changed storage bindings fail explicitly instead of replacing
 another deployment.
 

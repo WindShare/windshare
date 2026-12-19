@@ -225,11 +225,22 @@ func (r *Runtime) directoryListsSchedulableRelay(identity string) bool {
 	return false
 }
 
+type admissionDiagnostic interface {
+	error
+	AddDiagnosticFields(diagnostics.Fields)
+}
+
 func attemptFields(url string, attempt relayset.Attempt, now time.Time) diagnostics.Fields {
 	fields := diagnostics.Fields{"endpoint": diagnostics.Text(url), "attempt": diagnostics.Uint(uint64(attempt.Number)), "state": diagnostics.Text(attempt.State.DiagnosticName()),
 		"registration_generation": diagnostics.Uint(attempt.Generation), "timeout": diagnostics.Bool(errors.Is(attempt.Failure, context.DeadlineExceeded)),
 		"stage": diagnostics.Text(attempt.Stage), "duration_ms": diagnostics.Millis(attempt.Duration), "resume": diagnostics.Bool(attempt.Resume),
 		"terminal": diagnostics.Bool(attempt.Terminal), "backoff_ms": diagnostics.Millis(attempt.NextDelay)}
+	if attempt.State == relayset.AttemptAuthorization {
+		fields["authorization_state"] = diagnostics.Text(attempt.Authorization.Name())
+		if issue, ok := errors.AsType[admissionDiagnostic](attempt.Failure); ok {
+			issue.AddDiagnosticFields(fields)
+		}
+	}
 	if attempt.Failure != nil {
 		fields["failure"] = diagnostics.Text(attempt.Failure.Error())
 	}

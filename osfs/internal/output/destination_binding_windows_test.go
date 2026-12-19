@@ -4,12 +4,8 @@ package output
 
 import (
 	"errors"
-	"io/fs"
 	"os"
-	"path/filepath"
-	"syscall"
 	"testing"
-	"time"
 
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"golang.org/x/sys/windows"
@@ -34,6 +30,11 @@ func TestWindowsPlatformDestinationBindingClassification(t *testing.T) {
 		{"probe ERROR_PATH_NOT_FOUND stays unclassified", bindingStepProbeDestination, windows.ERROR_PATH_NOT_FOUND, 0},
 		{"open ERROR_PATH_NOT_FOUND", bindingStepOpenContainer, windows.ERROR_PATH_NOT_FOUND, DestinationBindingNotFound},
 		{"open ERROR_ACCESS_DENIED", bindingStepOpenContainer, windows.ERROR_ACCESS_DENIED, DestinationBindingAccessDenied},
+		{"open ERROR_INVALID_NAME", bindingStepOpenContainer, windows.ERROR_INVALID_NAME, DestinationBindingInvalidPath},
+		{"open ERROR_BAD_PATHNAME", bindingStepOpenContainer, windows.ERROR_BAD_PATHNAME, DestinationBindingInvalidPath},
+		{"open ERROR_FILENAME_EXCED_RANGE", bindingStepOpenContainer, windows.ERROR_FILENAME_EXCED_RANGE, DestinationBindingInvalidPath},
+		{"probe ERROR_INVALID_NAME stays unclassified", bindingStepProbeDestination, windows.ERROR_INVALID_NAME, 0},
+		{"probe ERROR_FILENAME_EXCED_RANGE stays unclassified", bindingStepProbeDestination, windows.ERROR_FILENAME_EXCED_RANGE, 0},
 		{"probe ERROR_IO_DEVICE", bindingStepProbeDestination, windows.ERROR_IO_DEVICE, DestinationBindingIO},
 	}
 	for _, tc := range cases {
@@ -43,44 +44,6 @@ func TestWindowsPlatformDestinationBindingClassification(t *testing.T) {
 				t.Fatalf("DiagnosticFor = (%+v, %t), want reason %v", diag, ok, tc.want)
 			}
 		})
-	}
-}
-
-type stubWindowsReparseInfo struct {
-	name string
-	dir  bool
-}
-
-func (i stubWindowsReparseInfo) Name() string { return i.name }
-func (i stubWindowsReparseInfo) Size() int64  { return 0 }
-func (i stubWindowsReparseInfo) Mode() fs.FileMode {
-	if i.dir {
-		return fs.ModeDir | 0o755
-	}
-	return 0o600
-}
-func (i stubWindowsReparseInfo) ModTime() time.Time { return time.Time{} }
-func (i stubWindowsReparseInfo) IsDir() bool        { return i.dir }
-func (i stubWindowsReparseInfo) Sys() any {
-	attrs := uint32(windows.FILE_ATTRIBUTE_REPARSE_POINT)
-	if i.dir {
-		attrs |= windows.FILE_ATTRIBUTE_DIRECTORY
-	}
-	return &syscall.Win32FileAttributeData{FileAttributes: attrs}
-}
-
-func TestWindowsResolveContainerTargetSeparatesNonLinkReparseFileAndDir(t *testing.T) {
-	probeFile := filepath.Join(t.TempDir(), "entry")
-	if err := os.WriteFile(probeFile, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, _, fileErr := resolveContainerTarget(probeFile, stubWindowsReparseInfo{name: "entry", dir: false}, os.Stat)
-	if !errors.Is(fileErr, ErrUnsafeNamespace) || !errors.Is(fileErr, ErrNotDirectory) {
-		t.Fatalf("non-link reparse file err = %v, want ErrUnsafeNamespace + ErrNotDirectory", fileErr)
-	}
-	_, _, dirErr := resolveContainerTarget(probeFile, stubWindowsReparseInfo{name: "entry", dir: true}, os.Stat)
-	if !errors.Is(dirErr, ErrUnsafeNamespace) || errors.Is(dirErr, ErrNotDirectory) {
-		t.Fatalf("non-link reparse dir err = %v, want ErrUnsafeNamespace without ErrNotDirectory", dirErr)
 	}
 }
 
@@ -97,7 +60,7 @@ func TestWindowsNoSpaceEscalatesOutputFaultsToOutputPause(t *testing.T) {
 		{"file write ERROR_DISK_FULL", true, transferfault.OutputStateIO, &os.PathError{Op: "write", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
 		{"file write ERROR_HANDLE_DISK_FULL", true, transferfault.OutputStateIO, &os.PathError{Op: "write", Err: windows.ERROR_HANDLE_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
 		{"file write ERROR_DISK_QUOTA_EXCEEDED", true, transferfault.OutputStateIO, &os.PathError{Op: "write", Err: windows.ERROR_DISK_QUOTA_EXCEEDED}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
-		{"nt create STATUS_DISK_QUOTA_EXCEEDED", true, transferfault.OutputStateIO, &os.PathError{Op: "openat", Err: ntStatusToError(windows.STATUS_DISK_QUOTA_EXCEEDED, windowsSyncFileOpts)}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
+		{"nt create STATUS_DISK_QUOTA_EXCEEDED", true, transferfault.OutputStateIO, &os.PathError{Op: "openat", Err: windows.STATUS_DISK_QUOTA_EXCEEDED.Errno()}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
 		{"mkdir ERROR_DISK_FULL", false, transferfault.OutputNamespaceUnsafe, &os.PathError{Op: "mkdir", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
 		{"name map ERROR_DISK_FULL", true, transferfault.OutputNamespaceUnsafe, &os.PathError{Op: "write", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
 		{"operation create ERROR_DISK_FULL", false, transferfault.OutputOwnership, &os.PathError{Op: "open", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},

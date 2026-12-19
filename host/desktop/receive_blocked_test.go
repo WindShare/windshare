@@ -3,16 +3,173 @@ package desktop
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
+
+func TestResumeAfterBusyPreparationKeepsSelectedOperation(t *testing.T) {
+	requests := make(chan engine.ReceiveRequest, 1)
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		log:             func(string, any) {},
+		close:           func(context.Context) error { return nil },
+		startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			requests <- req
+			return nil, context.Canceled
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+	root := t.TempDir()
+	id := receivecontract.OperationID{0xa2}
+	destination := filepath.Join(root, "photos-2")
+	task := newFakeReceiveTask("resume", root)
+	const saved = 16 << 10
+	tr := &receiveTransferRecord{
+		id: "redownload", receiveOpID: id, destinationRoot: root, destination: destination,
+		retention:  engine.ReceiveRetentionCheckpoints,
+		checkpoint: checkpointPresent, completedBytes: saved, restartReusableBytes: saved,
+		state: ReceiveTransferPreparing, activeAdmission: engine.ReceiveResumeExisting, task: task,
+	}
+	busy, err := fault.NewOutput(fault.ScopeOutputPause, fault.OutputFileAlreadyActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	app.receives[tr.id] = tr
+	app.applyReceiveTaskSnapshotLocked(tr, task, task.Snapshot())
+	task.finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureLocal,
+		Err:          engine.ReceiveFailure{Fault: busy},
+		Value: engine.ReceiveResult{
+			Recovery: engine.ReceiveRecoveryOutcome{Reason: engine.ReceiveRecoveryTransferFailure},
+		},
+	})
+	app.applyReceiveTaskSnapshotLocked(tr, task, task.Snapshot())
+	view := projectReceiveView(tr)
+	app.mu.Unlock()
+	if !view.CanResume || !view.CanDiscard || view.Error == nil || view.Error.EngineCode != string(engine.FailureOutputBusy) ||
+		view.CompletedBytes != saved || view.RestartReusableBytes != saved || view.Destination != destination {
+		t.Errorf("lost retained state after busy preparation: %+v", view)
+	}
+	if res := app.execute(Request{ID: "retry", Command: "receive_resume", OperationID: tr.id}); res.Error != nil {
+		t.Fatalf("resume: %+v", res.Error)
+	}
+	req := <-requests
+	if req.Admission != engine.ReceiveResumeExisting || req.OperationID != id {
+		t.Fatalf("retry would fall back to a different download: admission=%v id=%x", req.Admission, req.OperationID)
+	}
+}
+
+func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
+	const published, staged = 30 << 20, 20 << 20
+	root := t.TempDir()
+	id := receivecontract.OperationID{0x46}
+	destination := filepath.Join(root, "photos-2")
+	settle := func(t *testing.T, result engine.TaskResult[engine.ReceiveResult]) (ReceiveView, int32) {
+		t.Helper()
+		var discards atomic.Int32
+		app := newApplication("sess", dependencies{
+			defaultFrontend: "https://front.example",
+			log:             func(string, any) {},
+			close:           func(context.Context) error { return nil },
+			discardReceive: func(_ context.Context, dir string, op receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+				if dir != root || op != id {
+					t.Errorf("discard targeted %q / %x, want %q / %x", dir, op, root, id)
+				}
+				discards.Add(1)
+				return recovery.DiscardReport{ID: op, Status: recovery.Discarded}, nil
+			},
+		})
+		t.Cleanup(func() { _ = app.close() })
+		tr := newReceiveTransferFromRetained(&retainedReceiveRecord{
+			id: retainedViewID(root, id), root: root, opID: id, shareInstance: catalog.ShareInstance{1},
+			physicalName: "photos-2",
+			receiveProgress: progressFromInventory(&recovery.RetainedMetadata{
+				PublishedFiles: 2, PublishedBytes: published, StagedBytes: staged,
+			}),
+		})
+		task := newFakeReceiveTask("resume", root)
+		tr.task, tr.activeAdmission, tr.state = task, engine.ReceiveResumeExisting, ReceiveTransferPreparing
+		task.finish(result)
+		app.mu.Lock()
+		app.receives[tr.id] = tr
+		app.applyReceiveTaskSnapshotLocked(tr, task, task.Snapshot())
+		app.mu.Unlock()
+		app.work.Wait()
+		return projectReceiveView(tr), discards.Load()
+	}
+
+	var stopped engine.TaskResult[engine.ReceiveResult]
+	stopped.Outcome = engine.OutcomeFailed
+	stopped.FailureClass = engine.FailureNetwork
+	stopped.Err = engine.ReceiveFailure{Code: engine.ReceiveFailureShareStopped}
+	stopped.Value.ShareInstance = catalog.ShareInstance{1}
+	stopped.Value.Recovery = engine.ReceiveRecoveryOutcome{
+		Reason: engine.ReceiveRecoveryTransferFailure, ShareStop: engine.ReceiveShareStopSender,
+	}
+
+	t.Run("share stopped retires only unfinished data", func(t *testing.T) {
+		view, discards := settle(t, stopped)
+		if discards != 1 || view.State != ReceiveTransferPartial || view.Continuation != ReceiveContinuationShareStopped ||
+			view.Destination != destination || view.PublishedFiles != 2 || view.PublishedBytes != published ||
+			view.CompletedBytes != published || view.RestartReusableBytes != 0 ||
+			view.CanResume || view.CanRedownload || view.CanDiscard || !view.CanDismiss {
+			t.Fatalf("discards=%d, want one retirement and only published progress: %+v", discards, view)
+		}
+	})
+
+	t.Run("output inspection takes precedence over share stop", func(t *testing.T) {
+		result := stopped
+		result.CleanupError = errors.New("output close failed")
+		result.CleanupClass = engine.FailureLocal
+		result.Value.CleanupScope = engine.ReceiveCleanupOutput
+		result.Value.Recovery = result.Value.Recovery.WithInspectionRequired()
+		view, discards := settle(t, result)
+		if discards != 0 || view.State != ReceiveTransferFailed || view.Continuation != ReceiveContinuationShareStopped ||
+			view.CleanupError == nil || view.CompletedBytes != published || view.PendingResumeBytes != staged || view.RestartReusableBytes != 0 ||
+			view.CanResume || view.CanRedownload || !view.CanDiscard || view.CanDismiss {
+			t.Fatalf("discards=%d, want inspection without retirement: %+v", discards, view)
+		}
+	})
+
+	t.Run("inspection retains the selected operation", func(t *testing.T) {
+		var result engine.TaskResult[engine.ReceiveResult]
+		result.Outcome = engine.OutcomeFailed
+		result.FailureClass = engine.FailureLocal
+		result.Err = engine.ReceiveFailure{Code: engine.ReceiveFailureOutputNeedsAttention}
+		result.Value.BlockingOperation = id
+		result.Value.Recovery.Reason = engine.ReceiveRecoveryOutputAttention
+		view, discards := settle(t, result)
+		if discards != 0 || view.ReceiveOperationID != encodeIdentity(id[:]) || view.Destination != destination ||
+			view.PublishedFiles != 2 || view.CompletedBytes != published || view.PendingResumeBytes != staged || view.RestartReusableBytes != 0 ||
+			view.CanResume || !view.CanRedownload || !view.CanDiscard || view.CanDismiss {
+			t.Fatalf("discards=%d, want owned checkpoint pending inspection: %+v", discards, view)
+		}
+	})
+
+	t.Run("no matching operation releases the checkpoint claim", func(t *testing.T) {
+		var result engine.TaskResult[engine.ReceiveResult]
+		result.Outcome = engine.OutcomeFailed
+		result.FailureClass = engine.FailureLocal
+		result.Err = errors.Join(engine.ReceiveFailure{Code: engine.ReceiveFailureRetainedOutputMissing}, errors.New("no matching operation"))
+		result.Value.Recovery.Reason = engine.ReceiveRecoveryTransferFailure
+		view, discards := settle(t, result)
+		if discards != 0 || view.CanDiscard || !view.CanDismiss || view.CompletedBytes != 0 || view.PublishedFiles != 0 {
+			t.Fatalf("discards=%d, want no claim on missing checkpoint: %+v", discards, view)
+		}
+	})
+}
 
 func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRetained(t *testing.T) {
 	fullURL, _, _ := testReceiveLinks(t)
@@ -73,7 +230,7 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 			copy(out, diskOperations)
 			return recovery.Snapshot{Operations: out}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			diskOperations = nil
 			mu.Unlock()
@@ -82,7 +239,7 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 	})
 	t.Cleanup(func() { _ = app.close() })
 
-	// Establish retainedRoot and open session with an initially empty disk scan
+	// Establish discoveryRoot and open session with an initially empty disk scan
 	// (simulating an external CLI leaving a cleanup-pending operation afterwards).
 	if res := app.execute(Request{ID: "1", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
 		t.Fatalf("initial refresh: %+v", res.Error)
@@ -170,7 +327,7 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 	for _, view := range loadedSnap.Receives {
 		byID[view.OperationID] = view
 	}
-	ret, ok := byID[retainedViewID(blockingOp)]
+	ret, ok := byID[retainedViewID(destRoot, blockingOp)]
 	if !ok || !ret.Retained || ret.State != ReceiveTransferFailed || ret.Attention != "cleanup_pending" || !ret.CanDiscard || ret.CanDismiss {
 		t.Fatalf("loaded retained view = %+v (present=%t)", ret, ok)
 	}
@@ -197,7 +354,7 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 
 	// After the user clears the blocking retained op, clicking download again cleanly
 	// reuses and restarts dl-race in place.
-	if res := app.execute(Request{ID: "7", Command: "receive_discard", OperationID: retainedViewID(blockingOp)}); res.Error != nil {
+	if res := app.execute(Request{ID: "7", Command: "receive_discard", OperationID: retainedViewID(destRoot, blockingOp)}); res.Error != nil {
 		t.Fatalf("discard retained: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
@@ -327,7 +484,7 @@ func TestUnownedFailedAttemptDefersToRunningAndResumableRetainedOps(t *testing.T
 			if r.OperationID == "dl-running" && r.State == ReceiveTransferFailed && r.CanResume && r.CanDismiss && !r.CanPause {
 				hasFailed = true
 			}
-			if r.OperationID == retainedViewID(runningOp) && r.ExternalRunning {
+			if r.OperationID == retainedViewID(destRoot, runningOp) && r.ExternalRunning {
 				hasRet = true
 			}
 		}
@@ -381,7 +538,7 @@ func TestUnownedFailedAttemptDefersToRunningAndResumableRetainedOps(t *testing.T
 			if r.OperationID == "dl-resumable" && r.State == ReceiveTransferFailed {
 				hasFailed = true
 			}
-			if r.OperationID == retainedViewID(resumableOp) && r.Retained && r.CanResume {
+			if r.OperationID == retainedViewID(destRoot, resumableOp) && r.Retained && r.CanResume {
 				hasRet = true
 			}
 		}
@@ -408,7 +565,7 @@ func TestUnownedFailedAttemptDefersToRunningAndResumableRetainedOps(t *testing.T
 			if r.OperationID == "dl-resumable" {
 				return false
 			}
-			if r.OperationID == retainedViewID(resumableOp) && !r.Retained && r.State == ReceiveTransferPreparing {
+			if r.OperationID == retainedViewID(destRoot, resumableOp) && !r.Retained && r.State == ReceiveTransferPreparing {
 				hasPromoted = true
 			}
 		}

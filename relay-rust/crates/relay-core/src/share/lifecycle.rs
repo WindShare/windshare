@@ -1,5 +1,5 @@
 use super::{
-    Admission, ConnectionRef, Control, Observer, RelayDecision, RelayStep, ShareRelay,
+    ConnectionRef, Control, Observer, RelayDecision, RelayStep, ShareRelay,
     storage::{AfterWrite, TaskKind},
 };
 use crate::{
@@ -10,13 +10,21 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 
 impl<O: Observer> ShareRelay<O> {
-    pub(super) fn lifecycle_event(
+    pub fn access_at(&self, now: UnixMillis) -> crate::lifecycle::RouteAccess {
+        self.lifecycle.access_at(now)
+    }
+
+    /// Hosts with per-share storage can schedule collection without pinning a live actor.
+    pub const fn receipt_expiry(&self) -> Option<UnixMillis> {
+        self.lifecycle.receipt_expiry()
+    }
+
+    pub(super) fn handle_lifecycle<'f>(
         &mut self,
-        event: Event<'_>,
-        requester: Option<ConnectionRef>,
+        event: Event<'f>,
         now: UnixMillis,
         step: &mut RelayStep,
-    ) {
+    ) -> crate::lifecycle::Effects<'f> {
         let effects = self.lifecycle.handle(event, now);
         self.flush_lifecycle();
         if let Some(revocation) = effects.revocation {
@@ -32,6 +40,9 @@ impl<O: Observer> ShareRelay<O> {
                     self.action(Action::Detached(route), None, now, step);
                 }
                 Expiration::Released(id) => self.close(id.connection(), step),
+                Expiration::Stopped(stopped) => {
+                    self.action(Action::RemoveStopped(stopped), None, now, step);
+                }
                 Expiration::Lapsed(_) => self.enqueue(
                     TaskKind::Write {
                         next: None,
@@ -41,6 +52,27 @@ impl<O: Observer> ShareRelay<O> {
                 ),
             }
         }
+        effects
+    }
+
+    /// Dispatches a lifecycle event that cannot promote a role or install a
+    /// session. Gated admission paths (`admit_registration` and `join`) must
+    /// call `handle_lifecycle` and consume their admission action directly.
+    pub(super) fn lifecycle_event(
+        &mut self,
+        event: Event<'_>,
+        requester: Option<ConnectionRef>,
+        now: UnixMillis,
+        step: &mut RelayStep,
+    ) {
+        assert!(
+            !matches!(
+                event,
+                Event::Reserve { .. } | Event::BeginResume { .. } | Event::Join { .. }
+            ),
+            "admission lifecycle events must go through their gated callers"
+        );
+        let effects = self.handle_lifecycle(event, now, step);
         self.action(effects.action, requester, now, step);
     }
 
@@ -52,12 +84,11 @@ impl<O: Observer> ShareRelay<O> {
         step: &mut RelayStep,
     ) {
         match action {
-            Action::Reserved(reservation) => {
-                let connection = reservation.id().connection();
-                self.offer_admission(connection, Admission::Fresh(reservation), step);
-            }
-            Action::ResumeAdmitted(attempt) => {
-                self.offer_admission(attempt.id().connection(), Admission::Resume(attempt), step);
+            Action::Reserved(_) | Action::ResumeAdmitted(_) | Action::Joined(_) => {
+                // Admission actions require RoleGate enforcement and error
+                // propagation at their callers (`admit_registration` / `join`)
+                // and must never bypass those guards through `action`.
+                unreachable!("admission lifecycle action must be consumed by its gated caller")
             }
             Action::Register(request) => {
                 self.enqueue(
@@ -99,6 +130,16 @@ impl<O: Observer> ShareRelay<O> {
                     step,
                 );
             }
+            Action::RemoveStopped(stopped) => {
+                debug_assert_eq!(self.stored, Some(stopped.record()));
+                self.enqueue(
+                    TaskKind::Write {
+                        next: None,
+                        after: AfterWrite::None,
+                    },
+                    step,
+                );
+            }
             Action::Stop(work) => self.stop_work(work, now, step),
             Action::Stopped(ack) => {
                 if self.generations.connection(&ack.connection()).is_some() {
@@ -121,7 +162,6 @@ impl<O: Observer> ShareRelay<O> {
                     self.close(ack.connection(), step);
                 }
             }
-            Action::Joined(joined) => self.install_session(joined, now, step),
             Action::Released(id) => self.close(id.connection(), step),
             Action::Refused(reason) => {
                 if let Some(connection) = requester {
@@ -144,9 +184,9 @@ impl<O: Observer> ShareRelay<O> {
                 },
                 step,
             ),
-            StopWork::Commit(pending) => self.enqueue(
+            StopWork::Commit(commit) => self.enqueue(
                 TaskKind::Write {
-                    next: Some(pending.stopped().record()),
+                    next: Some(commit.stopped().record()),
                     after: AfterWrite::Stop(Box::new(work)),
                 },
                 step,

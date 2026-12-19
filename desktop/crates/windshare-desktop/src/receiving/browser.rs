@@ -6,7 +6,7 @@ use super::{
     },
     transfer_dock::{
         CompletedScopeMatch, EXPLORER_FOOTER_HEIGHT, ShareTransferDock, completed_scope_match,
-        matching_resumable_transfers, select_share_transfer_dock,
+        matching_resumable_transfers, select_share_transfer_dock, separate_resume,
     },
 };
 use crate::{
@@ -165,7 +165,8 @@ impl Desktop {
         );
         let dock = select_share_transfer_dock(model, session, |op_id| {
             self.receive_ui.is_dock_transfer_dismissed(op_id)
-        });
+        })
+        .filter(|dock| !session.can_download() || !separate_resume(dock.primary, cx));
         let excluded_ops: &[&str] = dock
             .as_ref()
             .map_or(&[], |item| item.represented_ops.as_slice());
@@ -284,7 +285,7 @@ impl Desktop {
             .when(!session.entries.is_empty(), |col| {
                 col.child(Self::explorer_list_header(theme, &scope, window, cx))
             })
-            .child(Self::explorer_entry_list(theme, &scope, window, cx))
+            .child(self.explorer_entry_list(theme, &scope, window, cx))
             .when_some(
                 match footer_mode {
                     ExplorerFooterMode::Transfer(active_dock) => {
@@ -633,8 +634,7 @@ impl Desktop {
                                 .style(ButtonStyle::Ghost)
                                 .compact()
                                 .on_press(cx.listener(|this, (), _, cx| {
-                                    this.receive_ui.clear_selection();
-                                    cx.notify();
+                                    this.clear_receive_selection(cx);
                                 })),
                         )
                     })

@@ -1,5 +1,6 @@
 .portal-hero { position: relative; padding: 60px 0 0; }
-.portal-hero-layout { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); gap: 64px; align-items: center; }
+/* Expanding downloads must not move the headline or the tab controls. */
+.portal-hero-layout { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); gap: 64px; align-items: start; }
 .portal-hero-copy { position: relative; min-width: 0; animation: portal-arrive 560ms var(--portal-ease) both; }
 .portal-eyebrow { display: flex; align-items: center; gap: 10px; margin: 0 0 22px; color: var(--portal-accent); font-size: 12px; font-weight: 550; letter-spacing: .05em; }
 .portal-eyebrow > span { width: 24px; height: 1px; background: var(--portal-accent); }

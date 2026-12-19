@@ -1,7 +1,8 @@
 use super::{
     CommunityNoticeState, NetworkSettingsState, SettingsSetupBanner,
     dialog_host::{
-        DialogCloseAction, dialog_close_action, operation_display, other_running_for_model,
+        DialogCloseAction, DialogFeedback, dialog_close_action, operation_display,
+        other_running_for_model, revocation_pending_for,
     },
     relay_removed_toast, settings_setup_banner, settings_visible_setup,
 };
@@ -9,7 +10,7 @@ use crate::{localization::Text, model::SharingSetupTarget};
 use windshare_host::{
     BlockingReason, Completion, CreationBlock, Failure, Model, Operation, OperationState, Outcome,
     RecoveryAction, RelayOperation, SavedRelay, Setup, SetupContext, SetupRecovery, SetupRequest,
-    SetupRequestKind, Share, ShareAuthorization, ShareState, StopReason,
+    SetupRequestKind, SetupSettlement, Share, ShareAuthorization, ShareState, StopReason,
 };
 
 fn global_context(id: &str) -> SetupContext {
@@ -270,6 +271,46 @@ fn relay_removed_toast_fires_once_per_finished_removal_regardless_of_scope() {
         ..Model::default()
     };
     assert!(relay_removed_toast(&saved, &failed).is_none());
+}
+
+#[test]
+fn rejected_setup_keeps_its_failure_while_an_earlier_revocation_is_pending() {
+    let revocation = |id| Setup::Failed {
+        context: global_context(id),
+        recovery: Some(SetupRecovery::Revoke),
+        error: failure("offline"),
+    };
+    let rejected = Failure::new("request_rejected", "application setup limit reached");
+    let model = Model {
+        setup: revocation("setup:1"),
+        setup_request: SetupRequest::Rejected {
+            id: "setup:2".into(),
+            error: rejected.clone(),
+        },
+        ..Model::default()
+    };
+    let feedback = |id: &str| {
+        let Some(SetupSettlement::Failed(error)) = model.setup_settlement(id) else {
+            panic!("expected failed settlement for {id}");
+        };
+        DialogFeedback::from_failure(&model.setup, id, error)
+    };
+
+    assert!(matches!(
+        feedback("setup:2"),
+        Some(DialogFeedback::Failure(error)) if *error == rejected
+    ));
+    let Some(DialogFeedback::RevocationPending { setup_id }) = feedback("setup:1") else {
+        panic!("the original setup must still offer revocation");
+    };
+    assert!(revocation_pending_for(&model.setup, &setup_id));
+    assert!(!revocation_pending_for(&revocation("setup:3"), &setup_id));
+    assert!(!revocation_pending_for(
+        &Setup::Cancelled {
+            context: global_context(&setup_id),
+        },
+        &setup_id
+    ));
 }
 
 #[test]

@@ -63,12 +63,12 @@ func BenchmarkNativeRelaySignalingLatency(b *testing.B) {
 }
 
 type throughputSocket struct {
-	*websocket.Conn
+	relayv2.BufferedSocket
 	feedback *atomic.Uint64
 }
 
 func (s *throughputSocket) Write(ctx context.Context, kind websocket.MessageType, frame []byte) error {
-	err := s.Conn.Write(ctx, kind, frame)
+	err := s.BufferedSocket.Write(ctx, kind, frame)
 	if err == nil && len(frame) >= len(v2.DeliveryConsumedMagic) && string(frame[:4]) == v2.DeliveryConsumedMagic {
 		s.feedback.Add(1)
 	}

@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/url"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/windshare/windshare/core/serviceauthority"
-	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
@@ -26,19 +24,23 @@ const (
 	maximumUserCodeBytes    = 128
 )
 
+type claimAuthority struct {
+	OperationID string `json:"operation_id"`
+	RelayURL    string `json:"relay_url"`
+	ConsoleURL  string `json:"console_url"`
+	ClaimSecret string `json:"claim_secret"`
+}
+
 type setupIntent struct {
+	claimAuthority
 	Node             relayprofile.NodeIdentity    `json:"node,omitzero"`
 	GuestAvailable   bool                         `json:"guest_available,omitempty"`
 	PublicRelay      serviceauthority.PublicRelay `json:"public_relay,omitempty"`
 	ManagedTurn      bool                         `json:"managed_turn,omitempty"`
 	SettingsRevision string                       `json:"settings_revision"`
-	OperationID      string                       `json:"operation_id"`
-	RelayURL         string                       `json:"relay_url"`
-	ConsoleURL       string                       `json:"console_url"`
 	OfferedFrontend  string                       `json:"offered_frontend,omitempty"`
 	AccountLoginPage string                       `json:"account_login_page,omitempty"`
 	DeviceName       string                       `json:"device_name"`
-	ClaimSecret      string                       `json:"claim_secret"`
 	Operation        Operation                    `json:"operation"`
 }
 
@@ -56,8 +58,7 @@ type credential struct {
 	ID        string                      `json:"id"`
 }
 
-// The private sum type prevents a caller from combining a cancellation with an
-// installable credential or constructing an installation without its approval.
+// Only an installation checkpoint can publish a credential.
 type setupPhase interface{ stage() string }
 type requesting struct{}
 type awaiting struct {
@@ -67,14 +68,10 @@ type installing struct {
 	Enrollment enrollment `json:"enrollment"`
 	Credential credential `json:"credential"`
 }
-type cancelling struct {
-	EnrollmentID string `json:"enrollment_id,omitempty"`
-}
 
 func (requesting) stage() string { return "requesting" }
 func (awaiting) stage() string   { return "awaiting" }
 func (installing) stage() string { return "installing" }
-func (cancelling) stage() string { return "cancelling" }
 
 type PendingSetup struct {
 	setupIntent
@@ -93,8 +90,6 @@ func (pending *PendingSetup) enrollment() enrollment {
 		return phase.Enrollment
 	case installing:
 		return phase.Enrollment
-	case cancelling:
-		return enrollment{ID: phase.EnrollmentID}
 	default:
 		return enrollment{}
 	}
@@ -111,35 +106,30 @@ func (pending *PendingSetup) withPhase(phase setupPhase) *PendingSetup {
 	return &next
 }
 
+func (authority claimAuthority) validAuthority() bool {
+	secret, err := base64.RawURLEncoding.DecodeString(authority.ClaimSecret)
+	return err == nil && len(secret) == claimSecretBytes && secureEndpoint(authority.ConsoleURL) &&
+		authority.OperationID != "" && len(authority.OperationID) <= maximumOperationIDBytes &&
+		!strings.ContainsFunc(authority.OperationID, func(c rune) bool {
+			return (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_'
+		})
+}
+
 func (pending *PendingSetup) validate() error {
 	invalid := errors.New("invalid relay setup checkpoint")
-	secret, err := base64.RawURLEncoding.DecodeString(pending.ClaimSecret)
-	if err != nil || len(secret) != claimSecretBytes || pending.SettingsRevision == "" || pending.OperationID == "" ||
-		len(pending.OperationID) > maximumOperationIDBytes || strings.ContainsFunc(pending.OperationID, func(c rune) bool {
-		return (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_'
-	}) ||
+	if !pending.validAuthority() || pending.SettingsRevision == "" ||
 		(pending.Operation != AddProfile && pending.Operation != AuthorizeDevice) ||
-		ValidateDeviceName(pending.DeviceName) != nil {
-		return invalid
-	}
-	if pending.AccountLoginPage != "" && !secureEndpoint(pending.AccountLoginPage) {
-		return invalid
-	}
-	if relayconfig.ValidateFrontURL(pending.ConsoleURL) != nil {
+		ValidateDeviceName(pending.DeviceName) != nil ||
+		(pending.AccountLoginPage != "" && !secureEndpoint(pending.AccountLoginPage)) {
 		return invalid
 	}
 	console, _ := url.Parse(pending.ConsoleURL)
-	if console.Scheme != "https" && console.Hostname() != "localhost" && !net.ParseIP(console.Hostname()).IsLoopback() {
-		return invalid
-	}
 	candidate := relayprofile.Candidate{PublicURL: pending.RelayURL, Role: pending.credential().Role, AccessKey: pending.credential().AccessKey}
 	if candidate.Validate() != nil {
 		return invalid
 	}
 	switch phase := pending.phase.(type) {
 	case requesting:
-		return nil
-	case cancelling:
 		return nil
 	case installing:
 		if phase.Credential.ID == "" || phase.Credential.AccessKey == "" {
@@ -182,7 +172,7 @@ func validEnrollment(approval enrollment, console *url.URL) bool {
 }
 
 type checkpointDocument struct {
-	Intent setupIntent     `json:"intent"`
+	Intent *setupIntent    `json:"intent,omitempty"`
 	Stage  string          `json:"stage"`
 	Data   json.RawMessage `json:"data"`
 }
@@ -195,7 +185,7 @@ func (pending *PendingSetup) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	encoded, err := json.Marshal(checkpointDocument{Intent: pending.setupIntent, Stage: pending.phase.stage(), Data: data})
+	encoded, err := json.Marshal(checkpointDocument{Intent: &pending.setupIntent, Stage: pending.phase.stage(), Data: data})
 	if err == nil && len(encoded) > maximumCheckpointBytes {
 		return nil, errors.New("setup checkpoint too large")
 	}
@@ -216,15 +206,26 @@ func strictDecode(data []byte, value any) error {
 	}
 	return nil
 }
-func (pending *PendingSetup) UnmarshalJSON(data []byte) error {
+func (disk *checkpointDocument) decode(data []byte) error {
 	if len(data) > maximumCheckpointBytes {
 		return errors.New("setup checkpoint too large")
 	}
+	return strictDecode(data, disk)
+}
+
+func (pending *PendingSetup) UnmarshalJSON(data []byte) error {
 	var disk checkpointDocument
-	if err := strictDecode(data, &disk); err != nil {
+	if err := disk.decode(data); err != nil {
 		return err
 	}
-	pending.setupIntent = disk.Intent
+	return pending.restore(disk)
+}
+
+func (pending *PendingSetup) restore(disk checkpointDocument) error {
+	if disk.Intent == nil {
+		return errors.New("missing relay setup intent")
+	}
+	pending.setupIntent = *disk.Intent
 	switch disk.Stage {
 	case "requesting":
 		var value requesting
@@ -240,12 +241,6 @@ func (pending *PendingSetup) UnmarshalJSON(data []byte) error {
 		pending.phase = value
 	case "installing":
 		var value installing
-		if err := strictDecode(disk.Data, &value); err != nil {
-			return err
-		}
-		pending.phase = value
-	case "cancelling":
-		var value cancelling
 		if err := strictDecode(disk.Data, &value); err != nil {
 			return err
 		}

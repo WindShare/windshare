@@ -1,5 +1,6 @@
 use crate::{
-    Account, Authority, Credential, Environment, Fault, Session, Store,
+    Account, Authority, Credential, Environment, Fault, Rate, Session, Store,
+    admission::ThrottleTarget,
     registration::digest,
     store::{key, load, save},
 };
@@ -7,8 +8,8 @@ use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use windshare_relay_access::{
     AccountId, CredentialId,
+    blocks::BlockEntry,
     entitlement::{DAY_SECONDS, ENTITLEMENT_LIFETIME, Entitlement},
-    restrictions::Restriction,
     ticket::{TICKET_LIFETIME, Ticket},
 };
 
@@ -51,7 +52,7 @@ impl EntitlementPolicy {
 
 impl<R: Store, E: Environment> Authority<R, E> {
     pub(crate) fn ensure_account(&self, id: AccountId) -> Result<Account> {
-        if self.restricted(Restriction::Account(id))? {
+        if self.blocked(BlockEntry::Account(id))? {
             tracing::debug!(
                 event = "account_auth_refused",
                 account = ?id,
@@ -74,7 +75,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             .into()
         })
     }
-    pub(crate) fn authenticate(&self, secret: &str) -> Result<(Credential, Account)> {
+    fn credential_for_secret(&self, secret: &str) -> Result<Credential> {
         ensure!(secret.len() <= 128, Fault::Invalid);
         let Some(credential) =
             load::<Credential>(&self.store, &key("credential", &digest(secret)))?
@@ -85,7 +86,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
             }
             .into());
         };
-        if credential.revoked || self.restricted(Restriction::Credential(credential.id))? {
+        Ok(credential)
+    }
+
+    fn live_account(&self, credential: &Credential) -> Result<Account> {
+        if credential.revoked {
             tracing::debug!(
                 event = "account_auth_refused",
                 account = ?credential.account,
@@ -97,7 +102,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
             }
             .into());
         }
-        let account = self.ensure_account(credential.account)?;
+        self.ensure_account(credential.account)
+    }
+
+    pub(crate) fn authenticate(&self, secret: &str) -> Result<(Credential, Account)> {
+        let credential = self.credential_for_secret(secret)?;
+        let account = self.live_account(&credential)?;
         Ok((credential, account))
     }
     /// # Errors
@@ -176,24 +186,89 @@ impl<R: Store, E: Environment> Authority<R, E> {
         policy.evaluate(&usage)
     }
     /// # Errors
-    /// Only a live credential belonging to the same account can revoke a sibling.
-    pub fn revoke_credential(&mut self, secret: &str, id: CredentialId) -> Result<()> {
-        let (caller, _) = self.authenticate(secret)?;
-        let digest =
-            load::<[u8; 32]>(&self.store, &key("credential-id", &id))?.ok_or(Fault::Invalid)?;
-        let mut credential =
-            load::<Credential>(&self.store, &key("credential", &digest))?.ok_or(Fault::Invalid)?;
+    /// Only a live credential can revoke a device on its own account.
+    pub fn revoke_credential(
+        &mut self,
+        source: &str,
+        secret: &str,
+        id: CredentialId,
+    ) -> Result<()> {
+        const SOURCE: &str = "revoke-source";
+        const DEVICE_CLEANUP: Rate = Rate {
+            burst: 10,
+            refill_seconds: 60,
+        };
+        const GLOBAL: Rate = Rate {
+            burst: 60,
+            refill_seconds: 1,
+        };
+        let source_limit = (SOURCE, ThrottleTarget::Source(source), DEVICE_CLEANUP);
+        self.check_throttle(SOURCE, source_limit.1, &DEVICE_CLEANUP)?;
+        let mut credential = match self.revocation_target(secret, id) {
+            Ok(target) => target,
+            Err(error) => {
+                // Failed ownership proofs must never spend another account's budget.
+                if error.is::<Fault>() {
+                    self.throttle_all([source_limit])?;
+                }
+                return Err(error);
+            }
+        };
+        if credential.revoked {
+            return Ok(());
+        }
+        self.throttle_all([
+            source_limit,
+            (
+                "revoke-account",
+                ThrottleTarget::Account(&credential.account),
+                DEVICE_CLEANUP,
+            ),
+            ("revoke-global", ThrottleTarget::Global, GLOBAL),
+        ])?;
+        credential.revoked = true;
+        save(
+            &mut self.store,
+            &key("credential", &credential.secret_digest),
+            &credential,
+        )?;
+        let entry = self.append_revocation(id)?;
+        tracing::warn!(event="credential_revoked",account=?credential.account,credential=?id,
+            seq=entry.seq,expires_at=entry.expires_at);
+        Ok(())
+    }
+
+    fn revocation_target(&self, secret: &str, id: CredentialId) -> Result<Credential> {
+        let caller = self.credential_for_secret(secret)?;
+        // A lost self-revocation reply must be retryable. This proves possession
+        // only for the completed operation, never for access to another device.
+        if caller.revoked && caller.id == id {
+            return Ok(caller);
+        }
+        self.live_account(&caller)?;
+        if caller.id == id {
+            return Ok(caller);
+        }
+        let credential = self.credential_by_id(id)?.ok_or(Fault::Invalid)?;
         ensure!(
             credential.account == caller.account,
             Fault::Denied {
                 reason: "credential_owner".into()
             }
         );
-        credential.revoked = true;
-        save(&mut self.store, &key("credential", &digest), &credential)?;
-        if self.set_restriction(Restriction::Credential(id), true)? {
-            tracing::warn!(event="credential_revoked",account=?caller.account,credential=?id);
-        }
-        Ok(())
+        Ok(credential)
+    }
+
+    pub(crate) fn credential_by_id(&self, id: CredentialId) -> Result<Option<Credential>> {
+        let Some(digest) = load::<[u8; 32]>(&self.store, &key("credential-id", &id))? else {
+            return Ok(None);
+        };
+        let credential: Credential = load(&self.store, &key("credential", &digest))?
+            .ok_or_else(|| anyhow!("missing indexed credential"))?;
+        ensure!(
+            credential.id == id && credential.secret_digest == digest,
+            "invalid credential index"
+        );
+        Ok(Some(credential))
     }
 }

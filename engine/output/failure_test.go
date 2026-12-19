@@ -61,7 +61,7 @@ func TestFailureLookupIsBoundedAndDoesNotInventProviderEvidence(t *testing.T) {
 			t.Fatalf("invalid diagnostic %+v accepted", diagnostic)
 		}
 	}
-	for reason := DestinationBindingAccessDenied; reason <= DestinationBindingIO; reason++ {
+	for reason := DestinationBindingAccessDenied; reason <= DestinationBindingInvalidPath; reason++ {
 		if !reason.Valid() || reason.String() == "" {
 			t.Fatalf("missing destination binding reason %d", reason)
 		}

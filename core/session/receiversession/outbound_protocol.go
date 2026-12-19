@@ -186,6 +186,9 @@ func classifyRevisionFailure(diagnostic error, code uint16, retryable bool) erro
 		// Retryability cannot turn an obsolete candidate into authority to retire
 		// an already-opened revision's download progress.
 		return sourceBoundaryError(transferfault.SourceRevisionChanged, revisionFailure)
+	case contentflow.RevisionCodeBusy, contentflow.RevisionCodeUnavailable:
+		// Neither failure authorizes retiring ranges, even without a retry delay.
+		return sourceBoundaryError(transferfault.SourceUnavailable, revisionFailure)
 	case contentflow.RevisionCodeNotFound,
 		contentflow.RevisionCodeUnreadable,
 		contentflow.RevisionCodeUnsupportedStability:
@@ -193,9 +196,6 @@ func classifyRevisionFailure(diagnostic error, code uint16, retryable bool) erro
 			return sourceBoundaryError(transferfault.SourcePermanent, revisionFailure)
 		}
 	}
-	// RevisionCodeBusy intentionally maps to SourceUnavailable rather than
-	// SourcePermanent so active transactions settle as FilePaused and keep
-	// resumable progress instead of retiring the file.
 	return sourceBoundaryError(transferfault.SourceUnavailable, revisionFailure)
 }
 

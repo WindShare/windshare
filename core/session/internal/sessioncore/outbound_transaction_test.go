@@ -668,7 +668,7 @@ func TestOpenRevisionsMixedCrossLaneFailurePreservesRecoveryGraceInBothOrders(t 
 				Source:        source,
 				HandlePool:    pool,
 				ShareLimits:   content.DefaultShareCapacityLimits(),
-				Clock:         &graceTestClock{now: time.Unix(10_000, 0)},
+				ManualClock:   &graceTestClock{now: time.Unix(10_000, 0)},
 				Cache:         cache,
 			})
 			if err != nil {

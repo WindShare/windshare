@@ -3,7 +3,7 @@ package engine
 import (
 	"context"
 
-	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/engine/internal/share"
 )
 
 type ShareStartupState uint8
@@ -15,12 +15,9 @@ const (
 	ShareStartupFailed
 )
 
-// ShareSourceOmissions retains the cumulative count and bounded examples of
-// entries skipped across directories discovered so far during a share.
-type ShareSourceOmissions struct {
-	Count   uint64
-	Samples []catalog.SourceOmission
-}
+// ShareSourceOmissions counts all skipped entries. Issues are bounded per cause.
+type ShareSourceOmissions = share.SourceOmissionSummary
+type ShareSourceIssue = share.SourceIssue
 
 // ShareSnapshot separates retained startup from lifecycle and current relay
 // admission. Existing P2P transfers do not depend on relay availability.
@@ -96,10 +93,7 @@ func (current *ShareTask) controllerSnapshot() ShareSnapshot {
 		}
 	}
 	if omissions, hasOmissions := current.controller.SourceOmissions(); hasOmissions {
-		snapshot.SourceOmissions = &ShareSourceOmissions{
-			Count:   omissions.Count,
-			Samples: omissions.Samples,
-		}
+		snapshot.SourceOmissions = &omissions
 	}
 	return snapshot
 }

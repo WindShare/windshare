@@ -21,13 +21,14 @@ const (
 )
 
 var (
-	ErrDenied          = errors.New("relay access was refused; approve this device or install a new access key")
-	ErrExpired         = errors.New("relay enrollment expired; start setup again")
-	ErrPendingSetup    = errors.New("another relay setup is pending; finish or cancel it first")
-	ErrNoPendingSetup  = errors.New("no relay setup is pending; nothing was cancelled")
-	ErrSetupRunning    = errors.New("relay setup is already running; finish or cancel it first")
-	ErrSettingsChanged = errors.New("sharing settings changed during relay setup")
-	ErrSetupSuperseded = errors.New("relay setup was completed, cancelled or replaced")
+	ErrDenied            = errors.New("relay access was refused; approve this device or install a new access key")
+	ErrExpired           = errors.New("relay enrollment expired; start setup again")
+	ErrRevocationPending = errors.New("setup cancelled locally, credential revocation still pending")
+	ErrPendingSetup      = errors.New("another relay setup is pending; finish or cancel it first")
+	ErrNoPendingSetup    = errors.New("no relay setup is pending; nothing was cancelled")
+	ErrSetupRunning      = errors.New("relay setup is already running; finish or cancel it first")
+	ErrSettingsChanged   = errors.New("sharing settings changed during relay setup")
+	ErrSetupSuperseded   = errors.New("relay setup was completed, cancelled or replaced")
 )
 
 // The recovery for ErrSettingsChanged depends on whether a pending record
@@ -112,6 +113,9 @@ func wait(ctx context.Context, duration time.Duration) error {
 	}
 }
 func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (result Result, resultErr error) {
+	if err := validateSetupRequest(request); err != nil {
+		return Result{}, err
+	}
 	ctx, finish, err := service.begin(ctx, request.URL)
 	if err != nil {
 		return Result{}, err
@@ -127,10 +131,15 @@ func (service *Service) Run(ctx context.Context, request Request, progress func(
 	run := workflow{dependencies: dependencies}
 	result, resultErr = run.execute(ctx, request, progress)
 	if resultErr != nil {
+		failure, ok := errors.AsType[*SetupError](resultErr)
+		if !ok {
+			failure = &SetupError{Recovery: store.recovery, cause: resultErr}
+		}
+		recovery := failure.Recovery
 		logFailure(service.dependencies.Log, "relay_setup_failed", resultErr,
-			"operation", request.Operation, "operation_id", store.recovery.OperationID,
-			"relay_url", store.recovery.RelayURL, "recovery", store.recovery.Action, "reason", resultErr)
-		resultErr = &SetupError{Recovery: store.recovery, cause: resultErr}
+			"operation", request.Operation, "operation_id", recovery.OperationID,
+			"relay_url", recovery.RelayURL, "recovery", recovery.Action, "reason", resultErr)
+		resultErr = failure
 	}
 	return result, resultErr
 }

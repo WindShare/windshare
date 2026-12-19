@@ -25,11 +25,44 @@ export function servesRelay(node: Pick<RelayNode, 'spec'>): boolean {
 export type NodeBuild =
   | { release: string; commit: string; dirty?: false }
   | { release?: undefined; commit: string; dirty?: boolean }
+export interface PoolLoad {
+  in_use: number
+  limit: number
+  authenticated_limit: number
+  anonymous_limit: number
+  refusals: number
+}
+
+export interface PublicConnectionLoad {
+  senders: number
+  receivers: number
+  limit: number
+  sender_limit: number
+  refusals: number
+}
+
+export interface ConnectionLoad {
+  senders: PoolLoad
+  receivers: PoolLoad
+  controls: PoolLoad
+  attempt_rate_refusals?: number
+  public?: PublicConnectionLoad
+}
+
 export interface LoadReport {
   created_at: number
   reported_at: number
   build?: NodeBuild
-  load: { resident_shares: number; applied_policy_version: number; relay_budget?: { bytes: number; reset_day_utc: number }; active_sessions: number; forwarded_bytes: number; admission_refusals: number; wire_bytes: number }
+  load: {
+    resident_shares: number
+    applied_policy_version: number
+    relay_budget?: { bytes: number; reset_day_utc: number }
+    active_sessions: number
+    forwarded_bytes: number
+    admission_refusals: number
+    wire_bytes: number
+    connections?: ConnectionLoad
+  }
 }
 export interface NodeDetails extends RelayNode { report: LoadReport | null; cutoff_ready: boolean; report_stale: boolean }
 export interface NodePage { entries: NodeDetails[]; next_cursor: string | null }
@@ -89,8 +122,8 @@ export interface AccountDetails extends AccountSummary {
   daily_limit_bytes: number
   daily_priority_seconds: number
   remaining_bytes: number
-  restricted: boolean
-  restriction_version: number
+  blocked: boolean
+  block_version: number
   entitlement_version: number
   recent_usage: DailyUsage[]
   has_older_usage: boolean
@@ -119,17 +152,15 @@ export interface PolicySnapshot {
   settings: Settings
   registration_mode: RegistrationMode
 }
-export interface Report { id: number[]; share: number[]; reason: string; created_at: number }
-export interface ReportPage { reports: Report[]; next_cursor: string | null }
 export type Target = { kind: 'share' | 'account'; id: number[] }
-export interface Restrictions { version: number; shares: number[][]; accounts: number[][] }
+export interface Blocks { version: number; shares: number[][]; accounts: number[][] }
 export interface MilestoneReview { count: number; reached_at: number }
 export interface Snapshot extends PolicySnapshot {
   username: string | null
   csrf: string
   node_page: NodePage
   directory: Publication
-  restrictions: Restrictions
+  blocks: Blocks
   email_configured: boolean
   account_count: number
   reviews: MilestoneReview[]

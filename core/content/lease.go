@@ -108,7 +108,7 @@ func (s *RevisionStore) OpenRevisions(ctx context.Context, requests []OpenRevisi
 }
 
 func (s *RevisionStore) RenewLease(id LeaseID) (RevisionLease, error) {
-	now := s.clock.Now()
+	now := s.now()
 	s.reap(now)
 	s.pool.mu.Lock()
 	defer s.pool.mu.Unlock()
@@ -140,6 +140,7 @@ func (s *RevisionStore) RenewLease(id LeaseID) (RevisionLease, error) {
 		return RevisionLease{}, ErrLeaseLifetime
 	}
 	state.expiresAt = next
+	s.refreshExpiryLocked()
 	state.lease.ttl = LeaseTTL
 	state.lease.renewAfter = LeaseTTL - LeaseRenewWindow
 	return state.lease, nil
@@ -149,7 +150,7 @@ func (s *RevisionStore) EndLease(id LeaseID, kind LeaseEndKind) error {
 	if !kind.valid() {
 		return ErrInvalidLeaseEnd
 	}
-	now := s.clock.Now()
+	now := s.now()
 	// Expiry is authoritative detachment. Reaping first prevents a later caller
 	// from replacing that evidence or extending its recovery deadline.
 	s.reap(now)
@@ -171,6 +172,7 @@ func (s *RevisionStore) EndLease(id LeaseID, kind LeaseEndKind) error {
 	delete(state.revision.leases, id)
 	s.rememberLeaseTombstoneLocked(id, leaseEnded)
 	cleanup, retire, retired := s.retireRevisionIfIdleLocked(state.revision, now)
+	s.refreshExpiryLocked()
 	identity := state.revision.identity()
 	// Pin store.Close() until detached StableFile close, handleHold release,
 	// cache retirement, and traces complete outside pool.mu. Checking s.closed
@@ -198,7 +200,7 @@ func (s *RevisionStore) ValidateLease(id LeaseID, descriptor FileRevisionDescrip
 	if id.IsZero() || descriptor.ShareInstance().IsZero() || descriptor.FileID().IsZero() || descriptor.FileRevision().IsZero() {
 		return ErrInvalidLease
 	}
-	now := s.clock.Now()
+	now := s.now()
 	s.reap(now)
 	s.pool.mu.Lock()
 	defer s.pool.mu.Unlock()
@@ -252,9 +254,6 @@ func (s *RevisionStore) endLeaseLocked(state *leaseState, kind LeaseEndKind, end
 
 func (s *RevisionStore) retireRevisionIfIdleLocked(revision *revisionState, now time.Time) (revisionCleanup, revisionIdentity, bool) {
 	if revision == nil || revision.lifecycle != revisionLifecycleActive || revision.activeLeases != 0 {
-		return revisionCleanup{}, revisionIdentity{}, false
-	}
-	if attempt := s.opening[revision.descriptor.FileID()]; attempt != nil && attempt.revision == revision {
 		return revisionCleanup{}, revisionIdentity{}, false
 	}
 	if !s.closed && !revision.recoveryUntil.IsZero() && now.Before(revision.recoveryUntil) {
@@ -326,7 +325,7 @@ func (s *RevisionStore) ReadBlock(ctx context.Context, leaseID LeaseID, ref Bloc
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	now := s.clock.Now()
+	now := s.now()
 	s.reap(now)
 	s.pool.mu.Lock()
 	if s.closed {
@@ -440,7 +439,10 @@ func (s *RevisionStore) finishRead(revision *revisionState, comparison RevisionC
 	if invalidate {
 		cleanups = s.invalidateIdentityLocked(revision.identity(), revision)
 	} else {
-		cleanup, retiredID, _ := s.retireRevisionIfIdleLocked(revision, s.clock.Now())
+		cleanup, retiredID, retired := s.retireRevisionIfIdleLocked(revision, s.now())
+		if retired {
+			s.refreshExpiryLocked()
+		}
 		if cleanup.source != nil || cleanup.handleHold.Units() != 0 {
 			cleanups = append(cleanups, cleanup)
 		}
@@ -515,7 +517,7 @@ func (s *RevisionStore) reap(now time.Time) {
 }
 
 func (s *RevisionStore) reapLocked(now time.Time, effects *reapEffects) bool {
-	if s.closed {
+	if s.closed || (!s.expiry.deadline.IsZero() && now.Before(s.expiry.deadline)) {
 		return false
 	}
 	beforeCleanups := len(effects.cleanups)
@@ -548,6 +550,7 @@ func (s *RevisionStore) reapLocked(now time.Time, effects *reapEffects) bool {
 			}
 		}
 	}
+	s.refreshExpiryLocked()
 	reaped := len(effects.cleanups) > beforeCleanups ||
 		len(effects.retired) > beforeRetired ||
 		len(effects.detached) > beforeDetached

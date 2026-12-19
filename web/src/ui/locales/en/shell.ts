@@ -25,7 +25,6 @@ export const shell = {
   donateLoadFailed: 'Could not load the donation page. Reload to try again.',
   backToShare: 'Back to share',
   closeDownloads: 'Close downloads',
-  reportShare: 'Report share',
   appearanceSystem: 'Appearance: System',
   appearanceLight: 'Appearance: Light',
   appearanceDark: 'Appearance: Dark',

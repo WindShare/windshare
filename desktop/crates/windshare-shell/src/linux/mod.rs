@@ -1,6 +1,7 @@
 //! GNOME Files / Nautilus 43+ (`libnautilus-extension-4`) native context menu extension.
 
 mod command;
+mod dialog;
 mod ffi;
 
 #[cfg(test)]
@@ -8,16 +9,14 @@ mod ffi;
 mod tests;
 
 use ffi::{
-    GCallback, GInterfaceInfo, GList, GPid, GType, GTypeInfo, GTypeModule, GTypeQuery,
-    NautilusFileInfo, NautilusMenuItem, NautilusMenuProvider, NautilusMenuProviderInterface,
-    Symbols, symbols,
+    GCallback, GInterfaceInfo, GList, GType, GTypeInfo, GTypeModule, GTypeQuery, NautilusFileInfo,
+    NautilusMenuItem, NautilusMenuProvider, NautilusMenuProviderInterface, Symbols, symbols,
 };
 use std::{
-    ffi::{CStr, CString, OsString, c_char, c_int, c_uint, c_void},
+    ffi::{CStr, CString, OsString, c_char, c_int, c_void},
     os::unix::ffi::OsStringExt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    process::Child,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -29,7 +28,6 @@ use windshare_activation::{ActivationToken, InstallChannel, MAX_SELECTED_ROOTS};
 static REGISTERED_TYPE: AtomicUsize = AtomicUsize::new(0);
 static TYPE_LIST: [AtomicUsize; 1] = [AtomicUsize::new(0)];
 static DISPATCH_WORKERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
-static DIALOG_WATCHES: Mutex<Vec<(GPid, c_uint)>> = Mutex::new(Vec::new());
 
 /// # Safety
 /// Called by Nautilus's `GModule` loader with a live `GTypeModule` pointer.
@@ -61,7 +59,7 @@ pub unsafe extern "C" fn nautilus_module_shutdown() {
                 let _ = handle.join();
             }
         }
-        detach_dialog_watches();
+        dialog::detach_pending();
     });
 }
 
@@ -225,7 +223,7 @@ unsafe extern "C" fn on_activate(_item: *mut NautilusMenuItem, data: *mut c_void
         let roots = match unsafe { collect_local_paths(syms, data.cast::<GList>()) } {
             Ok(roots) => roots,
             Err(error) => {
-                show_failure_dialog(&format!(
+                dialog::show_failure(&format!(
                     "{error:#}\nPlease select local files or folders and try again."
                 ));
                 return;
@@ -250,77 +248,9 @@ fn spawn_dispatch_worker(roots: Vec<PathBuf>, activation_token: Option<Activatio
             }
         }
         Err(error) => {
-            show_failure_dialog(&format!(
+            dialog::show_failure(&format!(
                 "Could not start WindShare selection handoff: {error}"
             ));
-        }
-    }
-}
-
-/// Spawns a failure dialog via `posix_spawn` and registers `GLib`'s main loop to reap
-/// the child asynchronously so Nautilus neither calls `fork()` nor accumulates zombies.
-pub(super) fn show_failure_dialog(message: &str) {
-    let Some(child) = windshare_activation::linux::notify::spawn_failure_dialog(message) else {
-        return;
-    };
-    reap_dialog_child_async(child);
-}
-
-fn reap_dialog_child_async(mut child: Child) {
-    if let Some(child_watch_add) = symbols().and_then(|syms| syms.watch.child_watch_add)
-        && let Ok(pid) = GPid::try_from(child.id())
-        && let Ok(mut watches) = DIALOG_WATCHES.lock()
-    {
-        // SAFETY: `pid` is an un-reaped direct child spawned by `Command::spawn`,
-        // `on_dialog_child_exited` matches `GChildWatchFunc`, and holding
-        // `DIALOG_WATCHES` across registration ensures the main-loop callback cannot
-        // observe `pid` before its source ID is recorded.
-        let source_id =
-            unsafe { child_watch_add(pid, on_dialog_child_exited, std::ptr::null_mut()) };
-        if source_id != 0 {
-            watches.push((pid, source_id));
-            return;
-        }
-    }
-    // Fallback when GLib child-watch symbols are unavailable (only outside Nautilus):
-    // reap in a background thread so the caller still returns without blocking or zombies.
-    let _ = std::thread::Builder::new()
-        .name("windshare-dialog-reap".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-}
-
-unsafe extern "C" fn on_dialog_child_exited(
-    pid: GPid,
-    _wait_status: c_int,
-    _user_data: *mut c_void,
-) {
-    let _ = catch_unwind(|| {
-        // GLib already reaped `pid` before invoking this one-shot callback and
-        // automatically detaches the source; `g_spawn_close_pid` is a no-op on Unix.
-        if let Ok(mut watches) = DIALOG_WATCHES.lock()
-            && let Some(index) = watches
-                .iter()
-                .position(|&(watched_pid, _)| watched_pid == pid)
-        {
-            watches.swap_remove(index);
-        }
-    });
-}
-
-fn detach_dialog_watches() {
-    let pending: Vec<c_uint> = DIALOG_WATCHES
-        .lock()
-        .map_or_default(|mut watches| watches.drain(..).map(|(_, source_id)| source_id).collect());
-    if pending.is_empty() {
-        return;
-    }
-    if let Some(source_remove) = symbols().and_then(|syms| syms.watch.source_remove) {
-        for source_id in pending {
-            // SAFETY: Each `source_id` was registered via `g_child_watch_add` and has
-            // not fired yet; detaching prevents callbacks after module shutdown.
-            unsafe { source_remove(source_id) };
         }
     }
 }
@@ -344,7 +274,7 @@ unsafe fn collect_local_paths(
         let file = node.data.cast::<NautilusFileInfo>();
         // SAFETY: `file` is a live `NautilusFileInfo*` element from Nautilus's `GList`.
         let path = unsafe {
-            resolve_location_local_path(syms, file)
+            resolve_native_location_path(syms, file)
                 .or_else(|| resolve_activation_local_path(syms, file))
         };
         let path = path.ok_or_else(|| {
@@ -356,7 +286,14 @@ unsafe fn collect_local_paths(
     Ok(roots)
 }
 
-unsafe fn resolve_location_local_path(
+/// Resolves a `NautilusFileInfo`'s direct location only when GIO reports it as native.
+///
+/// `g_file_get_path` maps non-native `GVfs` backends (`smb://`, `sftp://`, `mtp://`, cloud
+/// drives) onto `gvfsd-fuse` paths whose random-read and stability guarantees vary by
+/// backend, and may query mount metadata on Nautilus's GTK main thread. Gating on
+/// `g_file_is_native` keeps local storage and OS-mounted filesystems working while letting
+/// virtual views (such as `recent:///`) fall through to `resolve_activation_local_path`.
+unsafe fn resolve_native_location_path(
     syms: &Symbols,
     file: *mut NautilusFileInfo,
 ) -> Option<PathBuf> {
@@ -365,8 +302,14 @@ unsafe fn resolve_location_local_path(
     if location.is_null() {
         return None;
     }
-    // SAFETY: `location` is a live `GFile*`; `raw` is owned by the caller when non-null.
-    let raw = unsafe { (syms.gobject.file_get_path)(location) };
+    // SAFETY: `location` is a live `GFile*`; `g_file_is_native` performs no I/O and prevents
+    // `g_file_get_path` from resolving non-native GVfs locations through `gvfsd-fuse`.
+    let raw = if unsafe { (syms.gobject.file_is_native)(location) } != 0 {
+        // SAFETY: `location` is a live native `GFile*`; `raw` is owned by the caller when non-null.
+        unsafe { (syms.gobject.file_get_path)(location) }
+    } else {
+        std::ptr::null_mut()
+    };
     // SAFETY: Release the `GFile` reference obtained from `nautilus_file_info_get_location`.
     unsafe { (syms.gobject.object_unref)(location.cast()) };
     if raw.is_null() {
@@ -378,9 +321,9 @@ unsafe fn resolve_location_local_path(
 }
 
 /// Resolves virtual views such as GNOME Files Recent (`recent:///`) whose `GFile`
-/// location has no direct local path but whose activation URI targets a local `file://`
-/// resource. Uses `g_filename_from_uri` instead of `g_file_new_for_uri` so remote
-/// activation URIs never resolve through `GVfs` FUSE mounts.
+/// location is non-native (or has no direct path) but whose activation URI targets a
+/// local `file://` resource. Uses `g_filename_from_uri` instead of `g_file_new_for_uri`
+/// so remote activation URIs never resolve through `GVfs` FUSE mounts.
 unsafe fn resolve_activation_local_path(
     syms: &Symbols,
     file: *mut NautilusFileInfo,

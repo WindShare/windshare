@@ -322,11 +322,11 @@ func (lifecycle *SenderLifecycle) recordDialDelivery(
 	err error,
 ) serviceauthority.ShareAttribution {
 	// Delivery uncertainty survives later failures: a lost acknowledgement can
-	// leave a registration that must be resumed and permanently revoked on stop.
-	// An explicit protocol ErrorAccessDenied on fresh REGISTER proves the relay
-	// rejected admission before reserving share state.
+	// leave a registration that must be resumed and revoked on stop.
+	// Explicit pre-registration refusals (AccessDenied, AccessUnavailable,
+	// Admission) prove the relay rejected the request before reserving share state.
 	_, notSent := errors.AsType[*relayv2.RegistrationNotSentError](err)
-	refusedFresh := !resume && isRelayAccessDenied(err)
+	refusedFresh := !resume && isRelayRefusedBeforeRegistration(err)
 	delivery := serviceauthority.RegistrationNotSent
 	if !notSent && !refusedFresh {
 		delivery = serviceauthority.RegistrationMayHaveBeenSent
@@ -390,6 +390,19 @@ func isRelayAccessDenied(err error) bool {
 	return ok && relayErr.Code == v2.ErrorAccessDenied
 }
 
+func isRelayRefusedBeforeRegistration(err error) bool {
+	relayErr, ok := errors.AsType[*relayv2.RelayError](err)
+	if !ok {
+		return false
+	}
+	switch relayErr.Code {
+	case v2.ErrorAccessDenied, v2.ErrorAccessUnavailable, v2.ErrorAdmission:
+		return true
+	default:
+		return false
+	}
+}
+
 func classifyRegistrationFailure(resume bool, failure error) (resumeNext, terminal bool) {
 	if _, notSent := errors.AsType[*relayv2.RegistrationNotSentError](failure); notSent {
 		// No new registration uncertainty was introduced. Keep the mode selected
@@ -404,14 +417,17 @@ func classifyRegistrationFailure(resume bool, failure error) (resumeNext, termin
 	case v2.ErrorNotFound:
 		// Only an authenticated absent RESUME authorizes reuse of the fresh publication.
 		return !resume, false
-	case v2.ErrorAccessUnavailable:
+	case v2.ErrorAccessUnavailable, v2.ErrorAdmission:
+		// Capacity and access-service refusals occur before share state commits,
+		// so fresh attempts must keep their bearer and priority instead of falling
+		// back to unauthenticated RESUME.
 		return resume, false
 	case v2.ErrorAccessDenied, v2.ErrorMalformed, v2.ErrorUnsupportedMode, v2.ErrorShareIDCollision,
 		v2.ErrorInvalidProof, v2.ErrorDescriptorInvalid, v2.ErrorStopped:
 		return true, true
 	default:
 		// This includes uncertain REGISTER acknowledgements / AlreadyRegistered,
-		// admission limits, Starting, expired challenges and competing resume claims.
+		// Starting, expired challenges and competing resume claims.
 		return true, false
 	}
 }

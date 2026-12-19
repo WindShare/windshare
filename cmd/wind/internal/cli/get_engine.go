@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -13,6 +14,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/commandinput"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
+	"github.com/windshare/windshare/cmd/wind/internal/resumecommand"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
 )
@@ -66,7 +68,11 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	a.reportReceiveRecovery(result.Value, report)
 	if result.Value.Job.IsZero() {
 		if hasFailure {
-			runtime.stageCommandFailure(code, failure, "", cleanupFailure, cleanupScope)
+			var detail string
+			if failure.Code == engine.FailureDeadline && engine.IsReceiveWaitExpired(primaryErr) {
+				detail = humanoutput.ReceiveWaitTimeoutMessage(result.Value.Recovery)
+			}
+			runtime.stageCommandFailure(code, failure, detail, cleanupFailure, cleanupScope)
 			return code
 		}
 		if cleanupFailure != nil {
@@ -264,20 +270,30 @@ func (a *App) reportReceiveTask(result engine.TaskResult[engine.ReceiveResult], 
 	return a.reportEngineReceive(result.Completion, report, runtime, closeErr)
 }
 
+func (a *App) reportReceiveRetention(result engine.ReceiveResult) {
+	removed := result.StoppedCheckpointsRemoved
+	switch {
+	case removed == 1:
+		a.writeCompleteLine("Cleared local progress for one unfinished download. Completed files were kept.")
+	case removed > 1:
+		a.writeCompleteLine("Cleared local progress for %d unfinished downloads. Completed files were kept.", removed)
+	case result.Recovery.Retention == engine.ReceiveRetentionDiscarded:
+		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
+	case hasReusableCheckpoints(result.Recovery):
+		if line, ok := humanoutput.FormatRetainedProgress(result.Transfer.Progress); ok {
+			a.writeCompleteLine("%s", line)
+		}
+	}
+}
+
 func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveReportContext) {
 	outputDir := recoveryOutputDirectoryArg(report.outputDirectory, hostShellIsWindows())
 	recovery := result.Recovery
-	switch recovery.Retention {
-	case engine.ReceiveRetentionCheckpoints:
-		if hasReusableCheckpoints(recovery) {
-			if line, ok := humanoutput.FormatRetainedProgress(result.Transfer.Progress); ok {
-				a.writeCompleteLine("%s", line)
-			}
-		}
-	case engine.ReceiveRetentionDiscarded:
-		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
+	a.reportReceiveRetention(result)
+	if recovery.Retention == engine.ReceiveRetentionCleanupReview {
+		a.writeCompleteLine("%s", resumecommand.CleanupReviewMessage(result.Operation))
 	}
-	a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
+	selectionPossiblySkipped := a.reportMissingSelection(result.MissingSelections, report.selection)
 	if recovery.ShareStopped() {
 		a.reportStoppedReceiveRecovery(result, outputDir)
 		return
@@ -300,6 +316,10 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		a.writeCompleteLine(partialSourceChangeNote)
 	}
 	if recovery.CleanupPending() {
+		if recovery.Retention == engine.ReceiveRetentionCleanupReview {
+			a.reportRetainedOperationCleanup(result, outputDir)
+			return
+		}
 		if retainsOnlyScratchDirectory(result) {
 			a.writeCompleteLine("Scratch directory cleanup did not finish. Inspect the reported failure before removing it.")
 		} else {
@@ -314,18 +334,37 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	}
 	switch recovery.Reason {
 	case engine.ReceiveRecoverySelectionMissing:
-		a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
+		if selectionPossiblySkipped {
+			a.writeCompleteLine("If you find a typo, correct --only and run wind get again.")
+			a.writeCompleteLine("If a path is correct, ask the sender to check for a skipped item or parent folder and share again.")
+		} else {
+			a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
+		}
 		a.reportRetainedOperationCleanup(result, outputDir)
 	case engine.ReceiveRecoveryInvalidRequest:
 		a.writeCompleteLine("Correct the request before starting another download.")
 		a.reportRetainedOperationCleanup(result, outputDir)
 	default:
 		if recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.Retryable() {
-			a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", outputDir, result.Operation.Bytes())
+			a.reportRetryInstructions(result, outputDir)
 		} else {
 			a.reportRetainedOperationCleanup(result, outputDir)
 		}
 	}
+}
+
+func (a *App) reportRetryInstructions(result engine.ReceiveResult, outputDir shellArgument) {
+	if f := result.Transfer.Progress.FileOutcomes; f.CollisionFiles != 0 || f.RevisionConflictFiles != 0 ||
+		f.CheckpointInvalidFiles != 0 || f.OwnedObjectUnknownFiles != 0 {
+		a.writeCompleteLine("Other files keep their saved progress. Run wind resume list -o %s to locate blocked files.", outputDir)
+		if f.RevisionConflictFiles != 0 {
+			a.writeCompleteLine("To replace only the older file version, add --restart-file <restart_id> to the retry command.")
+		}
+		if f.CheckpointInvalidFiles != 0 || f.OwnedObjectUnknownFiles != 0 {
+			a.writeCompleteLine("Restore the original temporary file or move the disputed file aside before retrying.")
+		}
+	}
+	a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", outputDir, result.Operation.Bytes())
 }
 
 func (a *App) reportInspectionReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
@@ -406,37 +445,60 @@ func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, output
 // the terminal; the first lines are enough to show the shared mistake.
 const maxReportedMissingSelections = 20
 
-// reportMissingSelection echoes the --only values whose canonical target the
-// complete catalog proved absent, as typed and in command-line order.
-func (a *App) reportMissingSelection(missing []string, selection receiveSelection) {
+// Keep the first spelling and argument order even when the catalog uses a
+// normalized path. Only the directory count is known, never the skipped names.
+func (a *App) reportMissingSelection(missing []transfer.MissingSelection, selection receiveSelection) bool {
 	if len(missing) == 0 {
-		return
+		return false
 	}
-	absent := make(map[string]struct{}, len(missing))
-	for _, path := range missing {
-		absent[path] = struct{}{}
-	}
-	named := make([]string, 0, len(missing))
-	for index, path := range selection.paths {
-		if _, found := absent[path]; found {
-			named = append(named, selection.typed[index])
-			delete(absent, path)
-		}
-	}
-	// Name a canonical target the CLI cannot map back rather than hide it.
-	for _, path := range missing {
-		if _, found := absent[path]; found {
-			named = append(named, path)
-		}
+	absent := make(map[string]transfer.DirectoryOmission, len(missing))
+	for _, item := range missing {
+		absent[item.Path] = item.PossibleOmission
 	}
 	a.writeCompleteLine("Not found in this share:")
-	for _, value := range named[:min(len(named), maxReportedMissingSelections)] {
-		a.writeCompleteLine("  --only %q", value)
+	shown := 0
+	var directories []transfer.DirectoryOmission
+	hiddenSkip := false
+	report := func(path, typed string) {
+		omission, found := absent[path]
+		if !found {
+			return
+		}
+		delete(absent, path)
+		if shown == maxReportedMissingSelections {
+			hiddenSkip = hiddenSkip || omission.OmittedChildren != 0
+			return
+		}
+		shown++
+		if omission.OmittedChildren == 0 {
+			a.writeCompleteLine("  --only %q", typed)
+			return
+		}
+		a.writeCompleteLine("  --only %q (possibly skipped)", typed)
+		// Several paths can point into one skipped directory. Its count belongs
+		// to the listing, so report it once, in first-visible-path order.
+		if !slices.Contains(directories, omission) {
+			directories = append(directories, omission)
+		}
 	}
-	if omitted := len(named) - maxReportedMissingSelections; omitted > 0 {
+	for i, path := range selection.paths {
+		report(path, selection.typed[i])
+	}
+	// A recovered operation can lack the original command-line spelling.
+	for _, item := range missing {
+		report(item.Path, item.Path)
+	}
+	if omitted := len(missing) - shown; omitted > 0 {
 		a.writeCompleteLine("  %d more omitted.", omitted)
+		if hiddenSkip {
+			a.writeCompleteLine("Some paths not shown may be affected by skipped items.")
+		}
 	}
-	a.writeCompleteLine("--only paths start with the shared file or folder name (<name>/...) and are case-sensitive.")
+	for _, directory := range directories {
+		a.writeCompleteLine("%s", humanoutput.FormatSkippedChildren(directory.DirectoryPath, directory.OmittedChildren))
+	}
+	a.writeCompleteLine("%s and are case-sensitive.", selectionPathHint)
+	return len(directories) != 0 || hiddenSkip
 }
 
 func receiveRecoveryChoices(pause engine.ReceivePause) (string, string) {
@@ -605,12 +667,20 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 	if err := ctx.Err(); err != nil {
 		return engine.ReceiveRecoveryExit, err
 	}
-	if retained, ok := humanoutput.FormatRetainedProgress(pause.Transfer.Progress); ok {
+	retained, ok := humanoutput.FormatRetainedProgress(pause.Transfer.Progress)
+	if !ok && pause.Allows(engine.ReceiveRecoveryDiscard) {
+		// A pre-transfer failure can still leave the previous operation at risk.
+		retained = humanoutput.UncheckedProgress
+	}
+	if retained != "" {
 		a.writeCompleteLine("Download paused: %s. %s", receivePauseReason(pause), retained)
 	} else {
 		a.writeCompleteLine("Download paused: %s.", receivePauseReason(pause))
 	}
 	a.reportBlockedReceiveItems(pause.ItemFailures)
+	if message := humanoutput.RelayCooldownMessage(pause.RelayRetryAfter); message != "" {
+		a.writeCompleteLine("%s", message)
+	}
 	if pause.Allows(engine.ReceiveRecoveryRetry) && pause.Recovery.HasSourceDrift() {
 		a.writeCompleteLine("%s Retry can finish the rest.", partialSourceChangeNote)
 	}
@@ -636,7 +706,7 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 func receivePauseReason(pause engine.ReceivePause) string {
 	switch pause.Recovery.Reason {
 	case engine.ReceiveRecoveryCollision:
-		return "a destination collision; move the conflicting entry before retrying"
+		return "a destination collision. Check the existing file before retrying"
 	case engine.ReceiveRecoveryOwnershipUnknown:
 		return "blocked output ownership; unknown objects will remain untouched"
 	case engine.ReceiveRecoveryCheckpointRevisionConflict:

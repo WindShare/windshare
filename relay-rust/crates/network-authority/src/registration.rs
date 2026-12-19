@@ -59,6 +59,10 @@ impl RegistrationAttempt {
         &self.0
     }
 
+    pub(crate) fn is_issued(self, store: &impl Store) -> Result<bool> {
+        Ok(load::<Credential>(store, &key("credential", self.digest()))?.is_some())
+    }
+
     /// Domain-separated secondary digest for diagnostics so traces correlate
     /// retries without exposing the stored `credential/<digest>` lookup key.
     pub(crate) fn fingerprint(&self) -> String {
@@ -111,7 +115,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let attempt = RegistrationAttempt::from_secret(&request.client_secret)?;
         // Persisted client entropy makes a lost setup response safe to retry without
         // creating another principal or spending another creation-rate token.
-        if load::<Credential>(&self.store, &key("credential", attempt.digest()))?.is_some() {
+        if attempt.is_issued(&self.store)? {
             return self.refresh(&request.client_secret);
         }
         let settings = self.settings()?;
@@ -180,7 +184,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 &format!("review/{count}"),
                 &self.environment.now(),
             )?;
-            let email_configured = self.environment.registration_email_configured();
+            let email_configured = self.environment.email_delivery_configured();
             tracing::info!(event = "account_registration_milestone", count, policy = ?settings.registration,
                 next_mode = ?settings.registration.mode(count, email_configured), email_configured);
         }
@@ -196,7 +200,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     /// Enforces login rate limits, verifies the client-derived password verifier,
-    /// and checks account restrictions only after the verifier matches.
+    /// and checks account blocks only after the verifier matches.
     pub(crate) fn verify_account_login(
         &mut self,
         source: &str,
@@ -251,7 +255,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             tracing::debug!(event = "account_login_denied", account = ?id);
             return Err(invalid_credentials().into());
         }
-        // Check account restriction only after password verification so
+        // Check account block only after password verification so
         // unauthenticated callers cannot probe which usernames are blocked.
         self.ensure_account(id)
     }

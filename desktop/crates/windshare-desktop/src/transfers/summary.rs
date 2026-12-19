@@ -11,7 +11,9 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use std::fmt::Write as _;
-use windshare_host::{ReceiveCleanupScope, ReceiveTransfer, ReceiveTransferState};
+use windshare_host::{
+    ReceiveCleanupScope, ReceiveRecoveryIntent, ReceiveTransfer, ReceiveTransferState,
+};
 use windshare_ui::{Theme, Tone, column, row};
 
 const MAX_ITEM_FAILURE_HINTS: usize = 2;
@@ -42,10 +44,11 @@ impl Desktop {
     }
 
     pub(crate) fn transfer_progress_facts(transfer: &ReceiveTransfer, locale: Language) -> String {
+        let displayed = transfer.display_bytes();
         if transfer.continuation.cannot_continue_on_link()
             && transfer.state != ReceiveTransferState::Completed
             && transfer.published_files == 0
-            && transfer.completed_bytes == 0
+            && displayed == 0
         {
             return String::new();
         }
@@ -57,12 +60,9 @@ impl Desktop {
                 );
             }
             if transfer.discovery_complete && transfer.discovered_bytes > 0 {
-                parts.push(format_byte_progress(
-                    transfer.completed_bytes,
-                    transfer.discovered_bytes,
-                ));
-            } else if transfer.completed_bytes > 0 {
-                parts.push(locale.saved_bytes_label(transfer.completed_bytes));
+                parts.push(format_byte_progress(displayed, transfer.discovered_bytes));
+            } else if displayed > 0 {
+                parts.push(locale.saved_bytes_label(displayed));
             }
             return parts.join(" · ");
         }
@@ -72,7 +72,7 @@ impl Desktop {
             if file_count > 1 {
                 parts.push(locale.files(usize::try_from(file_count).unwrap_or(usize::MAX)));
             }
-            let total = transfer.discovered_bytes.max(transfer.completed_bytes);
+            let total = transfer.discovered_bytes.max(displayed);
             if total > 0 {
                 parts.push(format_bytes(total));
             }
@@ -86,12 +86,9 @@ impl Desktop {
                 );
             }
             if transfer.discovered_bytes > 0 {
-                parts.push(format_byte_progress(
-                    transfer.completed_bytes,
-                    transfer.discovered_bytes,
-                ));
-            } else if transfer.completed_bytes > 0 {
-                parts.push(format_bytes_floor(transfer.completed_bytes));
+                parts.push(format_byte_progress(displayed, transfer.discovered_bytes));
+            } else if displayed > 0 {
+                parts.push(format_bytes_floor(displayed));
             }
         } else {
             // While directory discovery is still streaming, report only monotonically
@@ -101,8 +98,8 @@ impl Desktop {
                     locale.files(usize::try_from(transfer.published_files).unwrap_or(usize::MAX)),
                 );
             }
-            if transfer.completed_bytes > 0 {
-                parts.push(format_bytes_floor(transfer.completed_bytes));
+            if displayed > 0 {
+                parts.push(format_bytes_floor(displayed));
             }
         }
         parts.join(" · ")
@@ -120,13 +117,11 @@ impl Desktop {
             return None;
         }
         let mut parts = vec![format_rate(transfer.bytes_per_second)];
-        if show_eta && transfer.discovery_complete && transfer.discovered_bytes > 0 {
-            let remaining = transfer
-                .discovered_bytes
-                .saturating_sub(transfer.completed_bytes);
-            if let Some(eta) = locale.format_eta(remaining, transfer.bytes_per_second) {
-                parts.push(eta);
-            }
+        if show_eta
+            && let Some(remaining) = transfer.remaining_transfer_bytes()
+            && let Some(eta) = locale.format_eta(remaining, transfer.bytes_per_second)
+        {
+            parts.push(eta);
         }
         Some(parts.join(" · "))
     }
@@ -240,9 +235,11 @@ impl Desktop {
     }
 
     pub(super) fn transfer_details_panel(
+        &self,
         theme: Theme,
         transfer: &ReceiveTransfer,
         locale: Language,
+        cx: &Context<Self>,
     ) -> Div {
         let mut panel = column()
             .gap(px(6.))
@@ -265,25 +262,11 @@ impl Desktop {
             panel = panel
                 .child(theme.caption(locale.omitted_entries_note(transfer.source_omitted_entries)));
         }
-        for item in &transfer.item_failures {
-            let path = if item.path.is_empty() {
-                locale.text(Text::UnfinishedDownloadFallback).to_owned()
-            } else {
-                Language::safe_display_name(&item.path)
-            };
-            let reason = locale.item_failure_kind_label(&item.kind);
-            panel = panel.child(
-                theme
-                    .caption(format!("{path} · {reason}"))
-                    .text_color(Tone::Rose.text(theme)),
-            );
-        }
-        if transfer.omitted_item_failures > 0 {
-            panel = panel.child(
-                theme
-                    .caption(format!("+{}", transfer.omitted_item_failures))
-                    .text_color(Tone::Rose.text(theme)),
-            );
+        panel = self.append_file_failures(panel, theme, transfer, locale, cx);
+        if transfer.can_redownload
+            && transfer.recovery_intent() == ReceiveRecoveryIntent::ReviewFiles
+        {
+            panel = panel.child(Self::restart_task_button(transfer, cx));
         }
         let target = transfer.reveal_target();
         if !target.is_empty() {

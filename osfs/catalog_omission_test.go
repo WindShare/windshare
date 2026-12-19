@@ -18,7 +18,7 @@ func TestCatalogOmissionsRetainBoundedPathsAndScanCorrelation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "target.bin"), []byte("target"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const omitted = catalog.MaxSourceOmissionSamples + 2
+	const omitted = catalog.MaxDirectoryOmissionSamples + 2
 	for index := range omitted {
 		if err := os.Symlink("target.bin", filepath.Join(root, fmt.Sprintf("link-%02d", index))); err != nil {
 			t.Skipf("symlink creation unavailable: %v", err)
@@ -65,14 +65,17 @@ func TestCatalogOmissionsRetainBoundedPathsAndScanCorrelation(t *testing.T) {
 			}
 		case "catalog_source_omission_summary":
 			summaries++
-			if payload.Get("omitted_entries").Uint() != omitted || payload.Get("unsampled_entries").Uint() != 2 {
+			counts := payload.Get("reason_counts").Elements()
+			if payload.Get("omitted_entries").Uint() != omitted || payload.Get("unsampled_entries").Uint() != 2 ||
+				len(counts) != 1 || counts[0].Get("reason").Text() != string(catalog.SourceOmissionSymbolicLink) ||
+				counts[0].Get("count").Uint() != omitted {
 				t.Fatalf("unaccounted omission samples: %+v", payload)
 			}
 		default:
 			t.Fatalf("unexpected record %s", record.Name())
 		}
 	}
-	if samples != catalog.MaxSourceOmissionSamples || summaries != 1 {
+	if samples != catalog.MaxDirectoryOmissionSamples || summaries != 1 {
 		t.Fatalf("samples=%d summaries=%d", samples, summaries)
 	}
 }

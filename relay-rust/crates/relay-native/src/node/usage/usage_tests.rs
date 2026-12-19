@@ -376,7 +376,7 @@ struct FakeAuthority {
     fail_usage: bool,
     fail_status: Option<hyper::StatusCode>,
     fail_lookup: Option<hyper::StatusCode>,
-    restriction_version: u64,
+    block_version: u64,
     used_bytes: u64,
     entitlement_version: u64,
     acknowledged_seq: u64,
@@ -416,7 +416,7 @@ impl FakeAuthority {
             fail_usage,
             fail_status: None,
             fail_lookup: None,
-            restriction_version: 3,
+            block_version: 3,
             used_bytes: 0,
             entitlement_version: 0,
             acknowledged_seq: 0,
@@ -501,7 +501,10 @@ impl FakeAuthority {
                 let entitlements = self.entitlements(resident_accounts, now);
                 ReportResult::Status {
                     entitlements,
-                    restriction_version: self.restriction_version,
+                    sync: Some(windshare_relay_access::usage::SyncWatermarks {
+                        block_version: self.block_version,
+                        revocation_seq: 0,
+                    }),
                     policy: NodePolicy {
                         version: 1,
                         admission: windshare_relay_access::usage::Admission::Accepting,
@@ -687,7 +690,8 @@ async fn report_cycle_submits_usage_before_refreshing_entitlements() {
         now,
     );
 
-    let (versions, updates) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let versions = crate::node::usage::sync::SyncSignals::default();
+    let updates = versions.blocks.subscribe();
     reporter.run_report_cycle(&versions, now).await;
     server.abort();
 
@@ -712,7 +716,10 @@ async fn report_cycle_submits_usage_before_refreshing_entitlements() {
         reporter.node.access.class(attribution, now),
         (Class::Lowest, Some(Allowance::Spent))
     );
-    assert_eq!(updates.borrow().restriction_version, 3);
+    assert_eq!(
+        updates.borrow().target,
+        crate::node::usage::sync::SyncTarget::Enrolled(3)
+    );
     let node = reporter.signing_key.verifying_key().to_bytes();
     assert_eq!(
         store.next_usage_batch(issuer, node).unwrap(),
@@ -750,7 +757,8 @@ async fn report_cycle_still_refreshes_status_when_usage_retry_fails() {
         now,
     );
 
-    let (versions, updates) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let versions = crate::node::usage::sync::SyncSignals::default();
+    let updates = versions.blocks.subscribe();
     reporter.run_report_cycle(&versions, now).await;
     server.abort();
 
@@ -760,7 +768,10 @@ async fn report_cycle_still_refreshes_status_when_usage_retry_fails() {
         reporter.node.access.class(attribution, now),
         (Class::Priority, Some(Allowance::Available))
     );
-    assert_eq!(updates.borrow().restriction_version, 3);
+    assert_eq!(
+        updates.borrow().target,
+        crate::node::usage::sync::SyncTarget::Enrolled(3)
+    );
     let node = reporter.signing_key.verifying_key().to_bytes();
     assert!(matches!(
         store.next_usage_batch(issuer, node).unwrap(),
@@ -794,7 +805,7 @@ async fn fresh_database_bootstraps_cursor_from_status_before_stamping_usage() {
         now,
     );
 
-    let (versions, _) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let versions = crate::node::usage::sync::SyncSignals::default();
     reporter.run_report_cycle(&versions, now).await;
     server.abort();
 

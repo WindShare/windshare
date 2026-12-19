@@ -1,6 +1,7 @@
 use super::*;
+use crate::protocol::encode;
 use crate::{Activation, ActivationToken, DispatchAck, DispatchEnvelope, EntrySource, ShareIntent};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
@@ -30,10 +31,9 @@ impl MemoryChannel {
 }
 
 impl Channel for MemoryChannel {
-    fn send<T: Serialize>(&self, value: &T, _deadline: Instant) -> anyhow::Result<()> {
-        let bytes = crate::protocol::encode(value).map_err(anyhow::Error::msg)?;
+    fn send_encoded(&self, bytes: EncodedMessage, _deadline: Instant) -> anyhow::Result<()> {
         self.tx
-            .send(bytes)
+            .send(bytes.to_vec())
             .map_err(|_| anyhow::anyhow!("memory channel closed"))
     }
 
@@ -64,7 +64,7 @@ fn handoff_exchange_accepts_valid_envelope_and_propagates_post_connect_rejection
         activation_token: ActivationToken::parse("tok-handoff"),
     };
     let receiver = std::thread::spawn(move || receive(&child_ch, deadline, || Ok(())));
-    assert!(send(&host_ch, &expected, deadline).is_ok());
+    assert!(send(&host_ch, encode(&expected).unwrap(), deadline).is_ok());
     assert_eq!(receiver.join().unwrap().unwrap(), expected);
 
     // Case 2: Validation fails -> before_ack skipped, concrete error returned via Rejected.
@@ -84,7 +84,7 @@ fn handoff_exchange_accepts_valid_envelope_and_propagates_post_connect_rejection
             Ok(())
         })
     });
-    match send(&host_ch, &invalid, deadline) {
+    match send(&host_ch, encode(&invalid).unwrap(), deadline) {
         Err(SendError::Rejected(message)) => {
             assert!(
                 message.contains("absolute"),
@@ -113,7 +113,7 @@ fn handoff_exchange_accepts_valid_envelope_and_propagates_post_connect_rejection
             anyhow::bail!("cannot self-detach after background threads started (threads=2)")
         })
     });
-    match send(&host_ch, &valid, deadline) {
+    match send(&host_ch, encode(&valid).unwrap(), deadline) {
         Err(SendError::Rejected(message)) => {
             assert!(
                 message.contains("background threads"),
@@ -144,7 +144,7 @@ fn handoff_exchange_accepts_valid_envelope_and_propagates_post_connect_rejection
     // Case 5: Broken peer channel surfaces a Transport error with cause details.
     let (host_ch, child_ch) = MemoryChannel::pair();
     drop(child_ch);
-    match send(&host_ch, &valid, deadline) {
+    match send(&host_ch, encode(&valid).unwrap(), deadline) {
         Err(SendError::Transport(error)) => {
             assert!(
                 error.to_string().contains("closed"),

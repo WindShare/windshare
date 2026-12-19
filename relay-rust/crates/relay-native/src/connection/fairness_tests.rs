@@ -34,7 +34,7 @@ impl Stream {
         count: usize,
     ) -> Self {
         let mut scenario = Scenario::with_incarnation(incarnation);
-        let (mut outbox, writer, _) = channel(connection(3), node.clone());
+        let (mut outbox, writer, _) = test_channel(connection(3), node.clone());
         let wake = Arc::new(Notify::new());
         outbox.set_wake(Arc::clone(&wake));
         if count > 1 {

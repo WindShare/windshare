@@ -64,10 +64,11 @@ fn base(raw: &str) -> Result<Url> {
     let (authority, path) = authority.split_once('/').unwrap_or((authority, ""));
     ensure!(
         !authority.is_empty()
+            && !authority.ends_with(':')
             && !authority.contains('@')
             && !raw.contains(['?', '#', '\\'])
             && !raw.bytes().any(|byte| byte.is_ascii_control())
-            && raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') == raw,
+            && !raw.chars().any(|c| c.is_whitespace() || c == '\u{feff}'),
         Fault::Invalid
     );
     // URL parsers erase dot segments before exposing the path. The signed spelling must pass first.

@@ -14,19 +14,6 @@ import {
   type CollectedSafeRenamedState,
 } from './safe-name'
 
-// FAT32 truncates file timestamps downward to 2-second boundaries.
-const PLACEHOLDER_MTIME_SKEW_MS = 2_000
-
-export function isUncommittedEmptyPlaceholder(
-  fingerprint: FSADiskFingerprint,
-  earliestMs: number,
-  latestMs: number,
-): boolean {
-  return fingerprint.size === 0 &&
-    fingerprint.lastModified >= earliestMs - PLACEHOLDER_MTIME_SKEW_MS &&
-    fingerprint.lastModified <= latestMs
-}
-
 export async function readFSADiskFingerprint(handle: FileSystemFileHandle): Promise<FSADiskFingerprint> {
   const file = await handle.getFile()
   return { size: file.size, lastModified: file.lastModified }
@@ -89,18 +76,6 @@ export async function removeVerifiedFSALeaf(
   } catch (error) {
     return entryFailure(error)
   }
-}
-
-export async function removeUncommittedEmptyPlaceholder(
-  parent: FileSystemDirectoryHandle, name: string, expected: FileSystemFileHandle, openedAtMs: number, acquiredAtMs: number,
-): Promise<CleanupOutcome> {
-  const current = await parent.getFileHandle(name).catch(entryFailure)
-  if (typeof current === 'string') return current
-  if (!await sameFSAEntry(current, expected)) return 'changed'
-  const file = await readFSADiskFingerprint(current)
-  if (expected !== current && !matchesFSADiskFingerprint(await readFSADiskFingerprint(expected), file)) return 'changed'
-  if (!isUncommittedEmptyPlaceholder(file, openedAtMs, acquiredAtMs)) return 'changed'
-  return removeVerifiedFSALeaf(parent, name, expected, file)
 }
 
 interface CleanupOptions {

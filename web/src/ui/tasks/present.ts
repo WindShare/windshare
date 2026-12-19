@@ -134,9 +134,14 @@ export function presentTask(facts: TaskFacts, language: Language = 'en'): TaskPr
   const details = collectTaskDetails(facts, progress, showProgress, language)
   const safeNameRestore = resolveSafeNameRestore(facts)
   const transition = transitionFor(facts, copy, attention)
+  const label = facts.display?.objectLabel
+  const extractionHint = typeof label === 'object' && label.kind === 'apk-zip' &&
+    (copy.stage === 'ready-to-save' || copy.stage === 'handed-to-browser')
+    ? receiverCopy[language].saving.extractApk : null
   return Object.freeze({
     operationId: facts.lifecycle.taskId,
     generation: facts.lifecycle.generation,
+    extractionHint,
     objectLabel: facts.display === null
       ? receiverCopy[language].downloads.unnamedTask(facts.lifecycle.taskId.slice(0, FALLBACK_OPERATION_LABEL_LENGTH))
       : objectLabel(facts.display.objectLabel, receiverCopy[language].browse),

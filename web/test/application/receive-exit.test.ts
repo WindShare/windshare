@@ -3,7 +3,9 @@ import type { JoinedBrowserShare } from '../../src/application/browser-share/gat
 import { ReceiveCoordinator, type ReceiveCoordinatorOptions } from '../../src/application/receive/coordinator'
 import { DISCONNECT_CHECKPOINT_DELAY_MS } from '../../src/application/receive/disconnect-checkpoint-guard'
 import { ReceiveStorage, type ReceiveStoreAccess } from '../../src/application/receive/receive-storage'
+import * as sessionOpener from '../../src/application/receive/session-opener'
 import * as outputContract from '../../src/output/backends/contract'
+import type { NativeObjectTarget } from '../../src/output/native-object/contracts'
 import { createMemoryOPFSEnv } from '../output/opfs-fixture'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import type { BlockRangeReader } from '../../src/content/broker'
@@ -18,6 +20,7 @@ import { EMPTY_PROGRESS } from '../../src/ui/model'
 import { presentReceiveOutput } from '../../src/ui/output'
 import { FakeDirectoryHandle, FakeFileHandle, MemoryReceiveStore } from '../output/fsa-fixture'
 import { makeShareFixture } from '../transfer/share-fixture'
+import { makeFileEntry, waitForSnapshot } from './receive-coordinator-fixture'
 
 function gate() {
   let resolve!: () => void
@@ -25,12 +28,14 @@ function gate() {
   return { promise, resolve }
 }
 
-function fixture(picker?: () => Promise<FileSystemDirectoryHandle>) {
+function fixture(
+  picker?: () => Promise<FileSystemDirectoryHandle>,
+  source = makeShareFixture([{ seed: 42, name: 'data.bin', bytes: Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8) }]),
+) {
   const memory = new MemoryReceiveStore()
   const close = vi.fn(() => { memory.events.push('db.close') })
   const store = Object.assign(memory, { close }) as unknown as ReceiveStore
   vi.spyOn(ReceiveStore, 'open').mockResolvedValue(store)
-  const source = makeShareFixture([{ seed: 42, name: 'data.bin', bytes: Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8) }])
   const parent = new FakeDirectoryHandle('Downloads', memory.events)
   const connection = new ReceiverConnectionState()
   const waiting = gate()
@@ -149,7 +154,7 @@ describe('receive session shutdown', () => {
     const f = fixture(), { env, root } = createMemoryOPFSEnv()
     const receive = f.coordinator({ opfsEnv: env }), base = pausedTask(f)
     const stale = { ...base, taskId: 'stale', backend: 'opfs' as const,
-      target: { kind: 'opfs' as const, objectName: 'stale.part', fileName: 'data.bin', isZip: false, allocatedLength: 8n },
+      target: { kind: 'opfs', objectName: 'stale.part', fileName: 'data.bin', isZip: false, allocatedLength: 8n } as const,
       lifecycle: transitionReceiveState(initialReceiveState('stale'), { kind: 'downloading' }) }
     const dir = await root.getDirectoryHandle('windshare-tasks', { create: true })
     await dir.getFileHandle(stale.target.objectName, { create: true })
@@ -319,8 +324,8 @@ describe('receive session shutdown', () => {
 
   it.each(['fsa', 'opfs'] as const)('drains an in-flight %s checkpoint and resumes only the missing bytes', async backend => {
     const f = fixture(), { env, root } = createMemoryOPFSEnv()
-    const opfsEnv = { ...env, locks: f.locks, openNativeObject: async (handle: FileSystemFileHandle) => {
-      const io = await env.openNativeObject!(handle)
+    const opfsEnv = { ...env, locks: f.locks, openNativeObject: async (target: NativeObjectTarget) => {
+      const io = await env.openNativeObject(target)
       return { ...io, close: async () => { await io.close(); f.memory.events.push('io.close') } }
     } }
     vi.spyOn(outputContract, 'probeBrowserOutputCapabilities').mockResolvedValue({
@@ -361,6 +366,41 @@ describe('receive session shutdown', () => {
     const file = backend === 'fsa' ? await f.parent.getFileHandle('data.bin')
       : await (await root.getDirectoryHandle('windshare-tasks')).getFileHandle(task.taskId + '.part')
     expect([...file.bytes]).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    await reopened.dispose()
+  })
+
+  it('reopens a multi-file task with its original discovery hints after the draft is gone', async () => {
+    const files = [42, 43].map(seed => ({ seed, name: seed + '.bin', bytes: new Uint8Array(8).fill(seed) }))
+    const f = fixture(undefined, makeShareFixture(files))
+    const root = f.source.descriptor.syntheticRootId
+    const selection = new SelectionPolicy(false)
+    const entries = files.map(file => makeFileEntry(file.seed, file.name, 8n))
+    for (const entry of entries) selection.set(entry, [root], true)
+    const share = {
+      ...f.share, selection,
+      inspectSelection: async () => ({
+        kind: 'tree', suggestedName: 'Pair', rootPath: [], knownFileCount: 2, knownBytes: 16n, complete: true,
+      }),
+    } as unknown as JoinedBrowserShare
+    const receive = f.coordinator({ currentJoinedShare: () => share })
+    receive.refreshOffers(share)
+    await waitForSnapshot(receive, s => s.offers?.kind === 'ready')
+    expect(receive.startDownload('fsa:tree')).toBe(true)
+    await f.waiting.promise
+    receive.performActiveAction('pause')
+    await receive.dispose()
+
+    f.reconnect()
+    const jobs = vi.spyOn(f.share, 'createTransferJob')
+    const reopened = f.coordinator()
+    await reopened.loadRetained()
+    const task = reopened.getSnapshot().retained.tasks[0]!
+    expect(task.lifecycle.kind).toBe('paused')
+    reopened.performRetainedAction(task, 'continue')
+    const finished = await waitForSnapshot(reopened, s => s.lifecycle?.kind === 'saved')
+    expect(finished.lifecycle).toMatchObject({ savedFiles: 2n, savedBytes: 16n })
+    const restored = jobs.mock.calls[0]?.[2]?.selection
+    for (const entry of entries) expect(restored?.parentAncestryHint(entry.idText)).toEqual([root])
     await reopened.dispose()
   })
 
@@ -516,17 +556,16 @@ describe('unsettled settlement failure reconciliation', () => {
     })
     const onActionError = vi.fn()
     const receive = f.coordinator({ opfsEnv, onActionError })
-    const listTaskFiles = f.memory.listTaskFiles.bind(f.memory)
-    let intercepted = false
-    vi.spyOn(f.memory, 'listTaskFiles').mockImplementation(async id => {
-      if (!intercepted && f.memory.tasks.get(id)?.lifecycle.kind === 'ready-to-save') {
-        intercepted = true
-        // Cache the already-committed ready-to-save row while the task is still locally owned so
-        // the post-close silent refresh sees no inventory diff and relies on post-refresh reconcile.
+    const open = sessionOpener.openNewOutputSession
+    vi.spyOn(sessionOpener, 'openNewOutputSession').mockImplementationOnce(async input => {
+      const session = await open(input)
+      vi.spyOn(session, 'settle').mockImplementationOnce(async () => {
+        // Cache the committed row under the task lock. After release the inventory won't
+        // change, so reconciliation must still restore the durable ready-to-save state.
         await receive.loadRetained()
-        throw new DOMException('transient read failure', 'DataError')
-      }
-      return listTaskFiles(id)
+        throw new DOMException('transient settlement failure', 'DataError')
+      })
+      return session
     })
 
     f.reconnect()

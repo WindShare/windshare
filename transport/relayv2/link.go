@@ -39,10 +39,11 @@ type link struct {
 	pendingSendResults   map[*sendRequest]struct{}
 	sendResultPublishers sync.WaitGroup
 
-	channelMu sync.Mutex
-	channels  map[v2.RelaySessionID]*Channel
-	accept    chan *Channel
-	fixed     bool
+	channelMu   sync.Mutex
+	channels    map[v2.RelaySessionID]*Channel
+	acceptQueue []*Channel
+	acceptWake  chan struct{}
+	fixed       bool
 
 	lifecycleMu  sync.Mutex
 	lifecycle    linkLifecycle
@@ -67,7 +68,7 @@ func newLink(parent context.Context, socket BinarySocket, fixed bool, options Di
 		liveness:  connectionliveness.NewMonitor(time.Now()),
 		writeWake: make(chan struct{}, 1), queues: make(map[v2.RelaySessionID]*sendQueue),
 		windows:  make(map[v2.RelaySessionID]*sendWindow),
-		channels: make(map[v2.RelaySessionID]*Channel), accept: make(chan *Channel, channelReceiveFrames),
+		channels: make(map[v2.RelaySessionID]*Channel), acceptWake: make(chan struct{}, 1),
 		done: make(chan struct{}), traces: newLifecycleSource(linkID, options.LifecycleObservationCapacity),
 	}
 	l.receives, err = newReceiveBuffer(linkID, capacity, l.wakeWriter, l.stop)
@@ -76,6 +77,79 @@ func newLink(parent context.Context, socket BinarySocket, fixed bool, options Di
 		return nil, err
 	}
 	return l, nil
+}
+
+func (l *link) wakeAccept() {
+	select {
+	case l.acceptWake <- struct{}{}:
+	default:
+	}
+}
+
+func (l *link) wakeAcceptIfPending() {
+	l.channelMu.Lock()
+	if len(l.acceptQueue) > 0 {
+		l.wakeAccept()
+	}
+	l.channelMu.Unlock()
+}
+
+func (l *link) announceChannel(channel *Channel) bool {
+	l.lifecycleMu.Lock()
+	defer l.lifecycleMu.Unlock()
+	channel.mu.Lock()
+	defer channel.mu.Unlock()
+	l.channelMu.Lock()
+	defer l.channelMu.Unlock()
+	if l.lifecycle != linkOpen || channel.ownership != ownershipPending || channel.state != framechannel.Open {
+		return true
+	}
+	if len(l.acceptQueue) >= maxPendingAcceptChannels {
+		return false
+	}
+	channel.ownership = ownershipQueued
+	l.acceptQueue = append(l.acceptQueue, channel)
+	l.wakeAccept()
+	return true
+}
+
+func (l *link) dequeueAccepted() *Channel {
+	l.lifecycleMu.Lock()
+	defer l.lifecycleMu.Unlock()
+	if l.lifecycle != linkOpen {
+		return nil
+	}
+	l.channelMu.Lock()
+	defer l.channelMu.Unlock()
+	if len(l.acceptQueue) == 0 {
+		return nil
+	}
+	channel := l.removeAcceptAtLocked(0)
+	channel.ownership = ownershipAccepted
+	if len(l.acceptQueue) > 0 {
+		l.wakeAccept()
+	}
+	return channel
+}
+
+func (l *link) removePendingAcceptLocked(target *Channel) {
+	for index, candidate := range l.acceptQueue {
+		if candidate == target {
+			l.removeAcceptAtLocked(index)
+			return
+		}
+	}
+}
+
+func (l *link) removeAcceptAtLocked(index int) *Channel {
+	channel := l.acceptQueue[index]
+	copy(l.acceptQueue[index:], l.acceptQueue[index+1:])
+	l.acceptQueue[len(l.acceptQueue)-1] = nil
+	l.acceptQueue = l.acceptQueue[:len(l.acceptQueue)-1]
+	if len(l.acceptQueue) == 0 {
+		l.acceptQueue = nil
+	}
+	return channel
 }
 
 func (l *link) wakeWriter() {
@@ -158,12 +232,12 @@ func (l *link) start() {
 
 func (l *link) readLoop() {
 	for {
-		messageType, encoded, err := l.socket.Read(l.ctx)
+		encoded, err := readBinary(l.ctx, l.socket)
 		if err != nil {
-			l.stop(socketFailure(err))
+			l.stop(err)
 			return
 		}
-		if err := l.receive(messageType, encoded); err != nil {
+		if err := l.receive(encoded); err != nil {
 			l.stop(err)
 			return
 		}
@@ -173,8 +247,9 @@ func (l *link) readLoop() {
 	}
 }
 
-func (l *link) receive(messageType websocket.MessageType, encoded []byte) error {
-	if messageType != websocket.MessageBinary || len(encoded) < 4 {
+// Socket reads can borrow storage. Only owned values may outlive dispatch.
+func (l *link) receive(encoded []byte) error {
+	if len(encoded) < 4 {
 		return ErrProtocol
 	}
 	switch string(encoded[:4]) {
@@ -204,12 +279,13 @@ func (l *link) receive(messageType websocket.MessageType, encoded []byte) error 
 	case v2.ConnectionProbeAckMagic:
 		return l.acknowledgeProbe(encoded)
 	}
-	route, err := v2.ParseOpaqueRoute(encoded)
+	route, err := v2.ParseOpaqueRouteView(encoded)
 	if err != nil {
 		return ErrProtocol
 	}
 	l.channelMu.Lock()
 	channel := l.channels[route.RelaySessionID]
+	pending := channel != nil && channel.ownership == ownershipPending
 	l.channelMu.Unlock()
 	if channel == nil {
 		return ErrProtocol
@@ -217,14 +293,9 @@ func (l *link) receive(messageType websocket.MessageType, encoded []byte) error 
 	if err := channel.deliver(route.Ciphertext); err != nil {
 		return errors.Join(ErrProtocol, err)
 	}
-	if !l.fixed && !channel.announced && channel.State() == framechannel.Open {
-		channel.announced = true
-		select {
-		case l.accept <- channel:
-		default:
-			l.failChannel(channel, LifecycleRetirementIngressFailure, ErrIngressOverflow)
-			return nil
-		}
+	if !l.fixed && pending && !l.announceChannel(channel) {
+		l.failChannel(channel, LifecycleRetirementIngressFailure, ErrIngressOverflow)
+		return nil
 	}
 	return nil
 }
@@ -311,6 +382,9 @@ func (l *link) installFixed(id v2.RelaySessionID) *Channel {
 	}
 	channel := newChannel(id, l)
 	if channel != nil {
+		// Fixed channels are returned directly to their application owner and
+		// never traverse Accept.
+		channel.ownership = ownershipAccepted
 		l.channels[id] = channel
 	}
 	return channel

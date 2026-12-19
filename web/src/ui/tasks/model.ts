@@ -98,6 +98,7 @@ export interface TaskPresentation {
   readonly operationId: string
   readonly generation: bigint
   readonly objectLabel: string
+  readonly extractionHint: string | null
   readonly destinationLabel: string | null
   readonly createdAtMilliseconds: number | null
   readonly elapsedMilliseconds: number | null

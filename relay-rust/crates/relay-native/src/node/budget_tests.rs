@@ -8,7 +8,7 @@ fn timestamp(raw: &str) -> i64 {
 }
 
 fn configure(store: &Database, budgets: &mut Budgets, settings: &Settings, now: i64) -> Result<()> {
-    let records = budgets.rollover(settings, now)?;
+    let records = budgets.rollover(Limits::configured(settings), now)?;
     store.persist_budgets(records)?;
     budgets.advance(records);
     Ok(())
@@ -53,10 +53,7 @@ fn restart_and_clock_rollback_preserve_both_ledgers_and_utc_midnight_resets_only
         },
         ..Settings::default()
     };
-    let limits = Limits {
-        monthly: Some(4_000_000),
-        public_daily: Some(100),
-    };
+    let limits = Limits::configured(&settings);
     let now = timestamp("2026-11-16T23:59:59Z");
     let open = || Database::open(&path, endpoint.identity).unwrap();
     {
@@ -69,6 +66,15 @@ fn restart_and_clock_rollback_preserve_both_ledgers_and_utc_midnight_resets_only
     }
     let store = open();
     let mut budgets = Budgets::restore(store.load_budgets().unwrap());
+    let owner = Limits {
+        public_daily: None,
+        ..limits
+    };
+    assert_eq!(budgets.next_rollover(limits), now + 1);
+    assert_eq!(
+        budgets.next_rollover(owner),
+        timestamp("2026-12-15T00:00:00Z")
+    );
     configure(
         &store,
         &mut budgets,
@@ -94,5 +100,9 @@ fn restart_and_clock_rollback_preserve_both_ledgers_and_utc_midnight_resets_only
     )
     .unwrap();
     assert_eq!(budgets.node_remaining(&settings), 4_000_000);
+    assert_eq!(
+        budgets.next_rollover(owner),
+        timestamp("2027-01-15T00:00:00Z")
+    );
     assert_eq!(budgets.public_remaining(&settings), 100);
 }

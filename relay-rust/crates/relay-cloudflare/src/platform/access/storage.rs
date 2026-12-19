@@ -81,7 +81,8 @@ impl Database {
             None,
         )?;
         self.0.exec("CREATE TABLE IF NOT EXISTS access_credentials (digest TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL) STRICT", None)?;
-        self.0.exec("CREATE TABLE IF NOT EXISTS credential_shares (credential TEXT NOT NULL, share TEXT NOT NULL, PRIMARY KEY(credential,share)) STRICT", None)?;
+        self.0.exec("CREATE TABLE IF NOT EXISTS credential_shares (credential TEXT NOT NULL, share TEXT NOT NULL, epoch TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY(credential,share,epoch)) STRICT", None)?;
+        self.0.exec("CREATE INDEX IF NOT EXISTS credential_shares_by_share ON credential_shares(share, epoch, generation)", None)?;
         self.0.exec("CREATE TABLE IF NOT EXISTS termination_queue (credential TEXT NOT NULL, share TEXT NOT NULL, next_attempt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(credential,share)) STRICT", None)?;
         Ok(())
     }
@@ -257,10 +258,34 @@ impl Database {
         )?;
         Ok(())
     }
-    pub fn track_share(&self, credential: &str, share: &str) -> Result<()> {
+    pub fn track_share(
+        &self,
+        credential: &str,
+        share: &str,
+        epoch: &str,
+        generation: i64,
+    ) -> Result<()> {
+        // A late grant must not lower the generation protected from old cleanup.
         self.0.exec(
-            "INSERT OR IGNORE INTO credential_shares(credential,share) VALUES(?,?)",
-            Some(vec![credential.into(), share.into()]),
+            "INSERT INTO credential_shares(credential,share,epoch,generation) VALUES(?,?,?,?)
+             ON CONFLICT(credential,share,epoch) DO UPDATE SET generation=max(generation,excluded.generation)",
+            Some(vec![credential.into(), share.into(), epoch.into(), generation.into()]),
+        )?;
+        Ok(())
+    }
+    pub fn retire(
+        &self,
+        share: &str,
+        epoch: &str,
+        retirement: crate::revocation::Retirement,
+    ) -> Result<()> {
+        let retain = retirement
+            .retain
+            .map_or(SqlStorageValue::Null, |id| text_id(&id).into());
+        // An already queued termination still owns its durable fence and retries.
+        self.0.exec(
+            "DELETE FROM credential_shares WHERE share=? AND epoch=? AND generation<=? AND credential IS NOT ?",
+            Some(vec![share.into(), epoch.into(), retirement.through.into(), retain]),
         )?;
         Ok(())
     }

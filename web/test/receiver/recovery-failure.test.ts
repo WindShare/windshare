@@ -2,27 +2,27 @@ import { describe, expect, it } from 'vitest'
 import { SenderObjectError } from '../../src/crypto/sender-object'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
 import { RELAY_ERROR, RelayProtocolError, type RelayErrorCode } from '../../src/transport/relay/protocol'
-import { StaleShareInstanceError } from '../../src/receiver/session-factory'
 import { CborError } from '../../src/protocol/cbor'
 import { CatalogProtocolError } from '../../src/catalog/root-preload'
 import { TranscriptError } from '../../src/session/transcript'
 import { EnvelopeError } from '../../src/session/envelope'
-import { OperationRetryError, SessionRuntimeError } from '../../src/session/runtime-types'
+import { OperationRetryError, SenderStoppedError, SessionRuntimeError } from '../../src/session/runtime-types'
 import { BlockLaneAttemptsError } from '../../src/content/broker'
 import { BlockInactivityTimeoutError } from '../../src/content/scheduling/block-response-wait'
 import { BandwidthWaitError } from '../../src/contracts/capacity'
 import {
+  StaleShareInstanceError,
   earliestRecoveryRetry,
   isDescriptorAuthenticationFailure,
   isLaneRecoveryFailure,
   isShareRecoveryFailure,
   isTerminalRecoveryFailure,
   latestRecoveryRetry,
-  planRecoveryWait,
   recoveryRetry,
   stalledBlockLanes,
 } from '../../src/receiver/recovery-failure'
-import { isRecoverableTransferInterruption } from '../../src/transfer/fault'
+import { planRecoveryWait } from '../../src/receiver/recovery-wait'
+import { interruptedOutput } from '../../src/transfer/fault'
 import { RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
 
 function relayFailure(code: RelayErrorCode, retryAfterMilliseconds = 0) {
@@ -39,6 +39,45 @@ describe('receiver failure scope', () => {
     expect(isShareRecoveryFailure(stopped)).toBe(false)
     expect(isTerminalRecoveryFailure(new AggregateError([stopped, transient]))).toBe(false)
     expect(isTerminalRecoveryFailure(new AggregateError([stopped, stopped]))).toBe(true)
+  })
+
+  it('distinguishes a confirmed stop from a session conflict in nested relay races', () => {
+    const stopped = new RelayEndpointFailure('a', relayFailure(RELAY_ERROR.stopped))
+    const missing = new RelayEndpointFailure('b', relayFailure(RELAY_ERROR.notFound))
+    const mixed = new AggregateError([stopped, new AggregateError([missing, stopped])])
+    for (const retry of [
+      mixed, new BlockLaneAttemptsError([mixed]),
+      new AggregateError([stopped, new RelayEndpointFailure('b', new Error('offline'))]),
+      new AggregateError([stopped, new DOMException('timeout', 'TimeoutError')]),
+    ]) {
+      expect(isTerminalRecoveryFailure(retry)).toBe(false)
+      expect(interruptedOutput(retry, () => false)).toEqual({ action: 'retain', reason: 'transient' })
+    }
+    const confirmed = new AggregateError([mixed, new SenderStoppedError()])
+    const conflict = new BlockLaneAttemptsError([mixed, new StaleShareInstanceError('different instance')])
+    expect(isTerminalRecoveryFailure(confirmed)).toBe(true)
+    expect(isTerminalRecoveryFailure(conflict)).toBe(true)
+    expect(interruptedOutput(confirmed, () => true)).toEqual({ action: 'retire', reason: 'sender-stopped' })
+    expect(interruptedOutput(conflict, () => true)).toEqual({ action: 'retain', reason: 'share-replaced' })
+    expect(interruptedOutput(new AggregateError([mixed, new Error('disk full')]), () => true)).toBeUndefined()
+    expect(interruptedOutput(new AggregateError([]), () => true)).toBeUndefined()
+  })
+
+  it('preserves bytes when all routes are rejected without confirming a share end', () => {
+    const stopped = new RelayEndpointFailure('a', relayFailure(RELAY_ERROR.stopped))
+    const denied = relayFailure(RELAY_ERROR.accessDenied)
+    const malformed = new RelayProtocolError('malformed', 'Invalid relay frame')
+    for (const failure of [
+      stopped, new AggregateError([stopped, new AggregateError([stopped])]),
+      denied, new AggregateError([stopped, denied]),
+      new AggregateError([stopped, new RelayEndpointFailure('b', malformed)]),
+    ]) {
+      expect(isTerminalRecoveryFailure(failure)).toBe(true)
+      expect(interruptedOutput(failure, () => true)).toEqual({ action: 'retain', reason: 'refused' })
+      expect(interruptedOutput(failure, () => false)).toEqual({ action: 'empty', reason: 'refused' })
+    }
+    expect(interruptedOutput(malformed, () => true)).toBeUndefined()
+    expect(interruptedOutput(new SessionRuntimeError('session', 'failed'), () => true)).toBeUndefined()
   })
 
   it.each([
@@ -95,13 +134,13 @@ describe('receiver failure scope', () => {
     expect(latestRecoveryRetry(serverRetry, bandwidthRetry)).toEqual(bandwidthRetry)
     expect(earliestRecoveryRetry(serverRetry, shareRetry)).toEqual(shareRetry)
     expect(earliestRecoveryRetry(shareRetry, serverRetry)).toEqual(shareRetry)
-    expect(planRecoveryWait(10, 0, 5_000, shareRetry)).toEqual({
+    expect(planRecoveryWait(10, 0, 5_000, { automatic: shareRetry, manual: shareRetry })).toEqual({
       retryAt: 5_010, shareFloorAt: 260,
     })
-    expect(planRecoveryWait(10, 100, 5_000, shareRetry)).toEqual({
+    expect(planRecoveryWait(10, 100, 5_000, { automatic: shareRetry, manual: shareRetry })).toEqual({
       retryAt: 5_010, mandatory: { milliseconds: 100, reason: 'capacity' }, shareFloorAt: 260,
     })
-    expect(planRecoveryWait(10, 0, 5_000, serverRetry)).toEqual({
+    expect(planRecoveryWait(10, 0, 5_000, { automatic: serverRetry, manual: serverRetry })).toEqual({
       retryAt: 5_010, mandatory: { milliseconds: 250, reason: 'server' },
     })
   })
@@ -123,7 +162,7 @@ describe('receiver failure scope', () => {
     const retry = new OperationRetryError()
     expect(retry).not.toBeInstanceOf(SessionRuntimeError)
     expect(isLaneRecoveryFailure(retry)).toBe(true)
-    expect(isRecoverableTransferInterruption(retry)).toBe(true)
+    expect(interruptedOutput(retry, () => false)).toEqual({ action: 'retain', reason: 'transient' })
     expect(isTerminalRecoveryFailure(retry)).toBe(false)
     expect(isShareRecoveryFailure(retry)).toBe(false)
   })

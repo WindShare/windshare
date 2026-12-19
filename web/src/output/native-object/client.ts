@@ -1,4 +1,4 @@
-import type { NativeObjectFactory, NativeObjectIO, NativeReply, NativeRequest } from './contracts'
+import type { NativeObjectFactory, NativeObjectIO, NativeObjectTarget, NativeReply, NativeRequest } from './contracts'
 import { NativeOutputInitializationError } from './errors'
 
 export const NATIVE_QUEUE_MAX_REQUESTS = 64
@@ -36,8 +36,12 @@ export class NativeObjectWorkerClient implements NativeObjectIO {
     worker.onmessageerror = () => this.#fail(new Error('Native output worker reply could not be decoded'))
   }
 
-  async open(handle: FileSystemFileHandle): Promise<void> {
-    await this.#request({ kind: 'open', handle })
+  async open(target: NativeObjectTarget): Promise<void> {
+    await this.#request({
+      kind: 'open',
+      directoryName: target.directoryName,
+      objectName: target.objectName,
+    })
   }
 
   async writeAt(offset: bigint, bytes: Uint8Array): Promise<void> {
@@ -131,12 +135,12 @@ export class NativeObjectWorkerClient implements NativeObjectIO {
   }
 }
 
-export const openNativeObject: NativeObjectFactory = async handle => {
+export const openNativeObject: NativeObjectFactory = async target => {
   let client: NativeObjectWorkerClient | undefined
   try {
     const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
     client = new NativeObjectWorkerClient(worker)
-    await client.open(handle)
+    await client.open(target)
     return client
   } catch (error) {
     await client?.close()

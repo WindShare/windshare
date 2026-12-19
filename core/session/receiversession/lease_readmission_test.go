@@ -27,9 +27,9 @@ const expiringLeasePrefix = 0xde
 
 func testFileLease(n byte) content.LeaseID { return content.LeaseID{expiringLeasePrefix, n} }
 
-func (s *expiringFileSource) OpenLease(ctx context.Context, file catalog.FileID) (revisionaccess.Lease, error) {
+func (s *expiringFileSource) OpenLease(ctx context.Context, file catalog.FileID, intent revisionaccess.OpenIntent) (revisionaccess.Lease, error) {
 	if file != s.before.FileID() {
-		return s.Source.OpenLease(ctx, file)
+		return s.Source.OpenLease(ctx, file, intent)
 	}
 	s.opens++
 	descriptor := s.after

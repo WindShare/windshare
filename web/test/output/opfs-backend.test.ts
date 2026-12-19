@@ -289,8 +289,8 @@ describe('OPFS partial settlement and export', () => {
     expect(sizeAfterSettle).toBeLessThan(256)
     expect(stoppedTask.target.kind === 'opfs' && stoppedTask.target.allocatedLength).toBe(BigInt(sizeAfterSettle))
 
-    const partialBlob = await exportPartialOPFSZip(stoppedTask, store as unknown as ReceiveStore, env, windowPort)
-    // Exporting via buildPartialZipBlob must exclude the 64 KiB failed slot rather than padding the ZIP.
+    const partialBlob = await exportPartialOPFSZip(stoppedTask.taskId, { store: store as unknown as ReceiveStore, env, windowPort })
+    // Partial export must exclude the 64 KiB failed slot rather than padding the ZIP.
     expect(partialBlob.size).toBeLessThan(1024)
     const stoppedEntries = await readZipFiles(partialBlob)
     expect(stoppedEntries.get('a.txt')).toEqual(payloadA)
@@ -330,7 +330,7 @@ describe('OPFS partial settlement and export', () => {
       failedDirectories: 0n,
     })
     await interleavedSession.close()
-    const interleavedBlob = await exportPartialOPFSZip(interleavedTask, store as unknown as ReceiveStore, env, windowPort)
+    const interleavedBlob = await exportPartialOPFSZip(interleavedTask.taskId, { store: store as unknown as ReceiveStore, env, windowPort })
     expect(interleavedBlob.size).toBeLessThan(1024)
     expect((await readZipFiles(interleavedBlob)).get('z.txt')).toEqual(payloadA)
 
@@ -713,8 +713,8 @@ describe('OPFS abandoned and failed output', () => {
         taskId: 'zip-outage', selection: { shareInstance: 'share', syntheticRoot: 'root', defaultSelected: true, rules: [] },
         selectionKey: 'key', artifact: { kind: 'zip-archive', name: 'Folder.zip' }, lifecycle: initialReceiveState('zip-outage'),
       },
-      store, windowPort, env: { ...env, openNativeObject: async handle => {
-        const io = await env.openNativeObject!(handle)
+      store, windowPort, env: { ...env, openNativeObject: async target => {
+        const io = await env.openNativeObject(target)
         return { ...io, flush: async () => {
           beforeFlush?.()
           await io.flush()
@@ -755,7 +755,7 @@ describe('OPFS abandoned and failed output', () => {
     })
     await session.close()
     expect((await store.getTask(task.taskId))?.lifecycle).toMatchObject(expected)
-    const exported = await exportPartialOPFSZip(task, store, env, windowPort)
+    const exported = await exportPartialOPFSZip(task.taskId, { store, env, windowPort })
     expect((await readZipFiles(exported)).get('a.txt')).toEqual(bytes)
   })
 

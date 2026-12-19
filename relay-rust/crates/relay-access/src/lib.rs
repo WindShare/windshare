@@ -3,6 +3,7 @@
 extern crate alloc;
 
 mod attribution;
+pub mod blocks;
 pub mod build;
 mod cbor;
 mod credential;
@@ -10,7 +11,7 @@ pub mod descriptor;
 pub mod device_login;
 pub mod entitlement;
 pub mod governor;
-pub mod restrictions;
+pub mod revocations;
 pub mod source;
 pub mod ticket;
 pub mod trust;

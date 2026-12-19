@@ -1,4 +1,6 @@
-export type ReceiveObjectLabel = string | Readonly<{ kind: 'shared-files' | 'all-selected' }> |
+import type { SingleFileArchive } from './offers'
+
+export type ReceiveObjectLabel = string | SingleFileArchive | Readonly<{ kind: 'shared-files' | 'all-selected' }> |
   Readonly<{ kind: 'selection'; folders: number; files: number }>
 
 export type ReceiveDestinationLabel = string | Readonly<{ kind: 'browser-downloads' }>
@@ -46,6 +48,7 @@ function validLabel(value: unknown): value is string {
 function snapshotObjectLabel(label: ReceiveObjectLabel | undefined): ReceiveObjectLabel | undefined {
   if (validLabel(label)) return label
   if (typeof label !== 'object' || label === null) return undefined
+  if (label.kind === 'apk-zip' && validLabel(label.name)) return Object.freeze({ kind: label.kind, name: label.name })
   if (label.kind === 'shared-files' || label.kind === 'all-selected') return Object.freeze({ kind: label.kind })
   if (label.kind !== 'selection' || !Number.isSafeInteger(label.folders) || label.folders < 0 ||
       !Number.isSafeInteger(label.files) || label.files < 0) return undefined

@@ -1,5 +1,6 @@
-import { chmod, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { LICENSE_FILES } from '../licenses.mjs';
 
 const CHANNELS = new Set(['development', 'release']);
 const ARCHITECTURES = new Set(['x64', 'arm64']);
@@ -56,9 +57,17 @@ function defaultDevVersion() {
   return `0.1.${Math.max(0, days)}.${tick}`;
 }
 
-// Desktop Entry Specification Exec quoting for path arguments.
-// Field code escaping (`%` -> `%%`) applies unconditionally, quoted or not.
+// Readers decode the desktop string before parsing Exec, so encode in reverse order.
 export function quoteDesktopArg(value) {
+  return quoteExecArg(value)
+    .replaceAll('\\', '\\\\')
+    .replaceAll('\n', '\\n')
+    .replaceAll('\r', '\\r')
+    .replaceAll('\t', '\\t');
+}
+
+// Field code escaping (`%` -> `%%`) applies unconditionally, quoted or not.
+function quoteExecArg(value) {
   const percentEscaped = value.replaceAll('%', '%%');
   if (!/[\s"'`\\$<>~|&;*?#()]/u.test(percentEscaped)) return percentEscaped;
   const escaped = percentEscaped
@@ -140,28 +149,14 @@ export function nautilusScript(_id, executablePath, { prequoted = false } = {}) 
   return [
     '#!/usr/bin/env bash',
     'set -euo pipefail',
-    'paths=()',
-    'if [[ -n "${NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}" ]]; then',
-    '  while IFS= read -r line; do',
-    '    [[ -n "$line" ]] && paths+=("$line")',
-    '  done <<< "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"',
-    'elif [[ -z "${NAUTILUS_SCRIPT_SELECTED_URIS:-}" && "$#" -gt 0 ]]; then',
-    '  paths=("$@")',
+    // Nautilus can pass relative names even when the selection has no usable
+    // local paths. Only a direct invocation may treat positional args as paths.
+    'if [[ -v NAUTILUS_SCRIPT_SELECTED_URIS || -v NAUTILUS_SCRIPT_SELECTED_FILE_PATHS || -v NAUTILUS_SCRIPT_CURRENT_URI ]]; then',
+    '  uris="${NAUTILUS_SCRIPT_SELECTED_URIS-}"',
+    '  unset NAUTILUS_SCRIPT_SELECTED_URIS NAUTILUS_SCRIPT_SELECTED_FILE_PATHS NAUTILUS_SCRIPT_CURRENT_URI',
+    `  exec ${exec} --nautilus-share "$uris"`,
     'fi',
-    'if [[ "${#paths[@]}" -eq 0 ]]; then',
-    '  msg="One or more selected items are not local files or folders. Please select local files or folders and try again."',
-    '  if command -v zenity >/dev/null 2>&1; then',
-    '    zenity --error --no-markup --title=WindShare "--text=$msg" >/dev/null 2>&1 || true',
-    '  elif command -v kdialog >/dev/null 2>&1; then',
-    '    kdialog --title=WindShare "--error=$msg" >/dev/null 2>&1 || true',
-    '  elif command -v notify-send >/dev/null 2>&1; then',
-    '    notify-send -u critical -- WindShare "$msg" >/dev/null 2>&1 || true',
-    '  else',
-    '    printf "windshare: %s\\n" "$msg" >&2',
-    '  fi',
-    '  exit 1',
-    'fi',
-    `exec ${exec} --file-manager-share "\${paths[@]}"`,
+    `exec ${exec} --file-manager-share "$@"`,
     '',
   ].join('\n');
 }
@@ -305,6 +300,41 @@ export function shadowCheckScript(id) {
   ].join('\n');
 }
 
+// Apply deterministic 0755/0644 modes across a staged directory tree without following symlinks.
+export async function normalizeDirectoryPermissions(root, executables) {
+  await chmod(root, 0o755);
+  const walk = async directory => {
+    const entries = await readdir(directory);
+    for (const entry of entries) {
+      const fullPath = join(directory, entry);
+      const stats = await lstat(fullPath);
+      if (stats.isSymbolicLink()) continue;
+      if (stats.isDirectory()) {
+        await chmod(fullPath, 0o755);
+        await walk(fullPath);
+      } else {
+        await chmod(fullPath, executables.has(fullPath) ? 0o755 : 0o644);
+      }
+    }
+  };
+  await walk(root);
+}
+
+export async function stageLinuxInstaller(directory, id) {
+  await writeLinuxMeta(directory, id);
+  await writeLinuxTemplates(directory, id);
+  for (const [script, mode] of [
+    ['install.sh', 0o755],
+    ['installation.sh', 0o644],
+    ['uninstall.sh', 0o755],
+    ['thunar-uca.py', 0o755],
+  ]) {
+    const destination = join(directory, script);
+    await copyFile(new URL(script, import.meta.url), destination);
+    await chmod(destination, mode);
+  }
+}
+
 export async function writeLinuxMeta(directory, id) {
   await mkdir(directory, { recursive: true });
   await writeFile(join(directory, 'identity.json'), JSON.stringify(id, null, 2) + '\n');
@@ -325,6 +355,7 @@ export async function writeLinuxMeta(directory, id) {
     `THUNAR_UNIQUE_ID=${quoteShellArg(id.thunarUniqueId)}`,
     `MULTIARCH=${quoteShellArg(id.multiarch)}`,
     `ICON_SIZES=(${LINUX_ICON_SIZES.map(quoteShellArg).join(' ')})`,
+    `LICENSE_FILES=(${LICENSE_FILES.map(quoteShellArg).join(' ')})`,
     '',
   ].join('\n');
   await writeFile(join(directory, 'install-meta.sh'), envLines);

@@ -1,6 +1,6 @@
 use crate::localization::{LanguageSettings, Text, language};
 use crate::{
-    feedback::{ErrorScope, ShellFeedback},
+    feedback::{ErrorScope, ShellFeedback, ToastAnchor},
     flow_state::{CopyFeedback, LinkFeedback, ReceiveFlow, ShareFlow},
     layout::{FlowLayout, MAX_PAGE_WIDTH, page_gutter},
     live::Runtime,
@@ -15,9 +15,12 @@ use gpui::{
 use std::time::Duration;
 use windshare_ui::InputEvent;
 use windshare_ui::{
-    Button, ButtonStyle, COMPACT_WIDTH, Icon, Input, Theme, Tone, UI_FONT, advance_focus, column,
-    row,
+    Button, ButtonStyle, COMPACT_WIDTH, Icon, Input, PromptHost, Theme, Tone, UI_FONT,
+    advance_focus, column, is_plain_escape, row,
 };
+
+const WINDOW_TOAST_BOTTOM: f32 = 52.;
+const WINDOW_TOAST_RIGHT: f32 = 32.;
 
 pub struct Desktop {
     pub page: Page,
@@ -330,13 +333,10 @@ impl Desktop {
                 .map_or(&self.focus, |frame| &frame.scope);
             advance_focus(scope, key.modifiers.shift, window, cx);
             cx.stop_propagation();
-        } else if is_plain_escape(key) && self.dismiss_error_with_escape(cx) {
-            // Peel off the active error alert before closing a modal beneath it or
-            // clearing an Explorer file selection so Esc matches visual z-order.
-            cx.stop_propagation();
-        } else if key.key == "escape" && !self.overlays.is_empty() {
-            self.close_overlay(window, cx);
-            cx.notify();
+        } else if is_plain_escape(key) {
+            if self.dismiss_top_layer(window, cx) {
+                cx.stop_propagation();
+            }
         } else if self.handle_receive_preview_key(key, window, cx)
             || self.handle_receive_explorer_key(key, window, cx)
         {
@@ -350,6 +350,20 @@ impl Desktop {
             cx.notify();
         }
     }
+
+    fn dismiss_top_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // A single Escape must only affect the topmost visible layer.
+        if self.dismiss_active_alert(cx) {
+            return true;
+        }
+        if self.overlays.is_empty() {
+            return self.dismiss_explorer_selection(cx);
+        }
+        self.close_overlay(window, cx);
+        cx.notify();
+        true
+    }
+
     fn page_content(&self, layout: FlowLayout, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let theme = Theme::current(window, cx);
         let compact = window.viewport_size().width < px(COMPACT_WIDTH);
@@ -378,7 +392,7 @@ impl Desktop {
             .min_w_0()
             .child(Self::titlebar(window, cx))
             .when_some(
-                self.workspace_error_banner(theme, compact, cx),
+                self.workspace_error_banner(theme, compact, window, cx),
                 gpui::ParentElement::child,
             )
             .child(body)
@@ -619,19 +633,21 @@ impl Render for Desktop {
             .when(!self.overlays.is_empty(), |root| {
                 root.child(self.overlay_view(window, cx))
             })
-            .when_some(self.overlay_error_banner(theme, cx), |root, alert| {
-                root.child(alert)
-            })
-            .when_some(self.feedback.toast(), |root, toast| {
-                root.child(Self::toast_banner(theme, toast, cx))
-            })
+            .when_some(
+                self.overlay_error_banner(theme, window, cx),
+                gpui::ParentElement::child,
+            )
+            .when_some(
+                self.toast_at(ToastAnchor::Window, theme, cx),
+                |root, toast| {
+                    root.child(
+                        row()
+                            .absolute()
+                            .bottom(px(WINDOW_TOAST_BOTTOM))
+                            .right(px(WINDOW_TOAST_RIGHT))
+                            .child(toast),
+                    )
+                },
+            )
     }
-}
-
-fn is_plain_escape(key: &gpui::Keystroke) -> bool {
-    key.key == "escape"
-        && !key.modifiers.control
-        && !key.modifiers.alt
-        && !key.modifiers.platform
-        && !key.modifiers.shift
 }

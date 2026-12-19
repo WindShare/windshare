@@ -14,6 +14,12 @@ func TestWorkRegistrationRequiresUserAfterDiscoveryAndRestart(t *testing.T) {
 	var secret, solution string
 	var service *Service
 	config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == ticketPath && requests == 2 {
+			if request.Header.Get("Authorization") != "Bearer "+secret {
+				t.Fatal("checked a different registration")
+			}
+			return nil, errors.New("issuance still unknown")
+		}
 		requests++
 		var input struct {
 			Secret              string `json:"client_secret"`
@@ -142,7 +148,7 @@ func TestExplicitRegistrationPreservesDenialBeforeCredentialRecovery(t *testing.
 		return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: "account_blocked"}), nil
 	})
 	service := testService(t, config)
-	if err := service.Register(t.Context()); CommandErrorCode(err) != "account_denied" {
+	if err := service.Register(t.Context()); DescribeFailure(err).Code != FailureAccountBlocked {
 		t.Fatal(err)
 	}
 	current, err := service.load(t.Context())
@@ -152,7 +158,7 @@ func TestExplicitRegistrationPreservesDenialBeforeCredentialRecovery(t *testing.
 	service.mu.Lock()
 	service.adoptLocked(current)
 	service.mu.Unlock()
-	if status, _ := service.Snapshot(); status.State != Denied || status.Reason != "account_blocked" || service.record.Denial == "" {
-		t.Fatalf("registration denial lost: %s %s", status.State, status.Reason)
+	if status, _ := service.Snapshot(); status.State != Denied || status.Failure.Code != FailureAccountBlocked || service.record.Denial == "" {
+		t.Fatalf("registration denial lost: %s %s", status.State, status.Failure.Code)
 	}
 }

@@ -61,6 +61,7 @@ test('the Worker changes email only after the provider accepts delivery and the 
   const email = 'alice@qq.com';
   const { challenge, address } = await call('/profile/email', { email: 'alice@QQ.COM' });
   assert.equal(address, email);
+  assert.ok(Number.isSafeInteger(challenge.delivery_revision) && challenge.delivery_revision > 0);
   assert.equal(delivered.to, email);
   rejectDelivery = true;
   assert.equal((await call('/profile/email', { email: 'alice@gmail.com' }, 503)).kind, 'email_delivery_unavailable');

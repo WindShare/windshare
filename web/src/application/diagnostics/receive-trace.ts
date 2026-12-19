@@ -90,7 +90,7 @@ export function projectReceiverTraceEvent(event: ReceiverTraceEvent): TraceEntry
         },
       }
     case 'join_transition':
-      return { event: 'join_transition', payload: { transition: event.transition } }
+      return { event: 'join_transition', payload: { transition: event.transition, join_session_id: String(event.joinSessionId) } }
   }
 }
 
@@ -260,6 +260,8 @@ function projectPeerRecoveryPayload(
           },
         }),
       }
+    case 'ice-preparation':
+      return { stage: 'ice_preparation', wave_ordinal: String(event.waveOrdinal), outcome: event.outcome }
     case 'wave-started':
     case 'wave-rearmed':
       return { stage: snake(event.stage), wave_ordinal: String(event.waveOrdinal), trigger: snake(event.trigger) }

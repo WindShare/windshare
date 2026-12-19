@@ -10,6 +10,8 @@ const MONTHLY_BUDGET_DAYS: u64 = 30;
 const MONTHLY_PUBLIC_SHARE_DIVISOR: u64 = 2;
 const MONTHLY_PUBLIC_DAILY_DIVISOR: u64 = MONTHLY_BUDGET_DAYS * MONTHLY_PUBLIC_SHARE_DIVISOR;
 const DEFAULT_PUBLIC_CONNECTIONS: usize = 64;
+// A public share requires at least one sender and one recipient connection.
+pub const MIN_PUBLIC_CONNECTIONS: usize = 2;
 
 const fn default_daily_bytes(relay_budget: Option<MonthlyBudget>) -> u64 {
     match relay_budget {
@@ -43,7 +45,7 @@ impl Policy {
         ensure!(
             self.daily_bytes.is_none_or(|n| i64::try_from(n).is_ok())
                 && self.bytes_per_second != Some(0)
-                && self.connections > 0
+                && self.connections >= MIN_PUBLIC_CONNECTIONS
                 && self.host_uplink != Some(0),
             "invalid contribution limits"
         );

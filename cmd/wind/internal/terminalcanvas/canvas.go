@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"sync"
 )
 
 const (
@@ -24,11 +23,18 @@ type Config struct {
 	CellWidth    CellWidthFunc
 }
 
+// Prompts must be able to cancel while waiting behind another writer.
+// A single slot serializes all rendering without a goroutine per waiter.
+type outputLock chan struct{}
+
+func (lock outputLock) Lock()   { lock <- struct{}{} }
+func (lock outputLock) Unlock() { <-lock }
+
 // Canvas serializes complete lines around at most one dynamic progress line.
-// Writer failures are observable through Err but deliberately never returned
-// from rendering calls, so diagnostics cannot become transfer authority.
+// Diagnostic failures are observable through Err and never decide transfers.
+// Prompt also returns delivery failures because input depends on the prompt.
 type Canvas struct {
-	mu           sync.Mutex
+	mu           outputLock
 	writer       io.Writer
 	capabilities CapabilityProvider
 	cellWidth    CellWidthFunc
@@ -42,6 +48,7 @@ type Canvas struct {
 // writer here and the raw stderr handle only to NewNativeEnvironment.
 func New(config Config) *Canvas {
 	canvas := &Canvas{
+		mu:           make(outputLock, 1),
 		writer:       config.Writer,
 		capabilities: config.Capabilities,
 		cellWidth:    normalizeCellWidth(config.CellWidth),
@@ -95,7 +102,10 @@ func (canvas *Canvas) Insert(lines []Line) {
 	if canvas.disabledLocked() || len(lines) == 0 {
 		return
 	}
+	canvas.insertLocked(lines, canvas.writeLocked)
+}
 
+func (canvas *Canvas) insertLocked(lines []Line, write func([]byte) bool) {
 	capabilities := canvas.capabilities.Snapshot()
 	dynamic := dynamicAvailable(capabilities)
 	var output bytes.Buffer
@@ -114,7 +124,7 @@ func (canvas *Canvas) Insert(lines []Line) {
 		output.WriteString(clearTerminalLine)
 		canvas.renderProgressLocked(&output, canvas.active, capabilities)
 	}
-	if canvas.writeLocked(output.Bytes()) && !dynamic {
+	if write(output.Bytes()) && !dynamic {
 		canvas.hasActive = false
 	}
 }
@@ -138,7 +148,7 @@ func (canvas *Canvas) Close() {
 	canvas.closed = true
 }
 
-// Err returns the first writer or short-write error.
+// Err reports the first failed or abandoned write that disabled the canvas.
 func (canvas *Canvas) Err() error {
 	canvas.mu.Lock()
 	defer canvas.mu.Unlock()
@@ -199,11 +209,15 @@ func (canvas *Canvas) writeLocked(payload []byte) bool {
 		return true
 	}
 	written, err := canvas.writer.Write(payload)
+	return canvas.recordWriteLocked(len(payload), written, err)
+}
+
+func (canvas *Canvas) recordWriteLocked(expected, written int, err error) bool {
 	if err != nil {
 		canvas.err = err
 		return false
 	}
-	if written != len(payload) {
+	if written != expected {
 		canvas.err = io.ErrShortWrite
 		return false
 	}

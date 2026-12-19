@@ -57,7 +57,8 @@ impl Fixture {
         let capacity =
             |frames| Counts::new(frames, frames * u64::from(OpaqueHeader::MAX_ENCODED_BYTES));
         Limits {
-            business_connections: 16,
+            senders: 2,
+            receivers: 15,
             handshakes: crate::share::HandshakeLimits {
                 concurrent: 16,
                 attempts: crate::share::AttemptRate {
@@ -107,6 +108,9 @@ impl Fixture {
         relay.handle(input, at)
     }
     fn begin_registration(&self, relay: &mut Relay) -> Work {
+        work(&self.upload(relay))
+    }
+    fn upload(&self, relay: &mut Relay) -> RelayStep {
         let sender = connection(1);
         assert_eq!(
             relay.handle(Input::Connected(sender), self.at).refusal,
@@ -134,7 +138,7 @@ impl Fixture {
                 .outputs
                 .is_empty()
         );
-        work(&self.control(relay, sender, "descriptorUploadB64", self.at))
+        self.control(relay, sender, "descriptorUploadB64", self.at)
     }
     fn register(&self, relay: &mut Relay) -> Record {
         let durable = self.begin_registration(relay);
@@ -648,7 +652,7 @@ fn snapshot_all(relay: &Relay) -> Vec<ConnectionSnapshot> {
         .collect()
 }
 
-fn assert_business_capacity_refused(
+fn assert_receiver_capacity_refused(
     fixture: &Fixture,
     relay: &mut Relay,
     candidate: ConnectionRef,
@@ -658,12 +662,97 @@ fn assert_business_capacity_refused(
     let step = fixture.control(relay, candidate, "joinB64", now);
     assert_eq!(step.refusal, Some(Error::Capacity));
     assert!(step.outputs.iter().any(|output| matches!(output,
-        Output::Send { connection, control: Control::Error(crate::error_frame::ErrorFrame::Admission(_)) }
-            if *connection == candidate)));
+        Output::Send { connection, control: Control::Error(crate::error_frame::ErrorFrame::Admission(retry)) }
+            if *connection == candidate && *retry == admission::ADMISSION_RETRY)));
     let _ = relay.handle(Input::Closed(candidate), now);
 }
 
 // Keep scenario assertions independent of the registry's storage representation.
 fn ledger_of(relay: &Relay, connection: ConnectionRef) -> &crate::flow::ConnectionLedger<Journal> {
     relay.generations.ledger(&connection).unwrap()
+}
+
+#[test]
+fn challenge_never_consults_role_gate() {
+    struct ForbidGate;
+    impl RoleGate for ForbidGate {
+        fn admit(&mut self, _connection: ConnectionRef, _request: RoleRequest<'_>) -> RoleDecision {
+            panic!("Input::Challenge must not consult RoleGate")
+        }
+    }
+
+    let fixture = Fixture::new();
+    let mut relay = fixture.relay();
+    let sender = connection(1);
+    assert_eq!(
+        relay.handle(Input::Connected(sender), fixture.at).refusal,
+        None
+    );
+    let step = fixture.control(&mut relay, sender, "registerInitB64", fixture.at);
+    let request = challenge(&step);
+    let seed = challenge_seed(
+        fixture.text("challengeIdB64"),
+        fixture.text("challengeNonceB64"),
+    );
+    let issued = relay.handle_with(
+        Input::Challenge { request, seed },
+        fixture.at,
+        &mut ForbidGate,
+    );
+    assert_eq!(issued.refusal, None);
+    assert!(issued.outputs.iter().any(|output| matches!(
+        output,
+        Output::Send {
+            connection: target,
+            control: Control::Challenge(_),
+        } if *target == sender
+    )));
+}
+
+#[test]
+#[should_panic(expected = "admission lifecycle action must be consumed by its gated caller")]
+fn action_traps_ungated_admission_action() {
+    let fixture = Fixture::new();
+    let mut relay = fixture.relay();
+    let sender = connection(1);
+    let init = RegisterInit::decode(&fixture.frame("registerInitB64")).unwrap();
+    let deadline = fixture
+        .at
+        .saturating_add(Duration::from_millis(REGISTRATION_BUDGET));
+    let mut step = RelayStep::default();
+    let effects = relay.handle_lifecycle(
+        crate::lifecycle::Event::Reserve {
+            connection: sender,
+            init,
+            attribution: crate::access::Attribution::Anonymous,
+            deadline,
+        },
+        fixture.at,
+        &mut step,
+    );
+    relay.action(effects.action, Some(sender), fixture.at, &mut step);
+}
+
+#[test]
+#[should_panic(expected = "admission lifecycle events must go through their gated callers")]
+fn lifecycle_event_traps_admission_event() {
+    let fixture = Fixture::new();
+    let mut relay = fixture.relay();
+    let sender = connection(1);
+    let init = RegisterInit::decode(&fixture.frame("registerInitB64")).unwrap();
+    let deadline = fixture
+        .at
+        .saturating_add(Duration::from_millis(REGISTRATION_BUDGET));
+    let mut step = RelayStep::default();
+    relay.lifecycle_event(
+        crate::lifecycle::Event::Reserve {
+            connection: sender,
+            init,
+            attribution: crate::access::Attribution::Anonymous,
+            deadline,
+        },
+        Some(sender),
+        fixture.at,
+        &mut step,
+    );
 }

@@ -217,6 +217,7 @@ pub struct ActiveReceiveSummary {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransferDetailsExpansion {
     operation_id: Option<String>,
+    pub(super) conflict_page: Option<super::conflict_pages::ConflictPage>,
 }
 
 impl TransferDetailsExpansion {
@@ -228,22 +229,32 @@ impl TransferDetailsExpansion {
     pub fn toggle(&mut self, operation_id: &str, receives: &[ReceiveTransfer]) {
         if self.operation_id.as_deref() == Some(operation_id) {
             self.operation_id = None;
+            self.conflict_page = None;
         } else if receives
             .iter()
             .any(|transfer| transfer.operation_id == operation_id && transfer.has_details())
         {
             self.operation_id = Some(operation_id.to_owned());
+            self.conflict_page = None;
         }
     }
 
     pub fn prune(&mut self, receives: &[ReceiveTransfer]) -> Option<String> {
         let id = self.operation_id.as_deref()?;
-        if receives
+        if let Some(transfer) = receives
             .iter()
-            .any(|transfer| transfer.operation_id == id && transfer.has_details())
+            .find(|tr| tr.operation_id == id && tr.has_details())
         {
+            if self
+                .conflict_page
+                .as_ref()
+                .is_some_and(|page| !page.matches(transfer))
+            {
+                self.conflict_page = None;
+            }
             return None;
         }
+        self.conflict_page = None;
         self.operation_id.take()
     }
 }
@@ -341,7 +352,7 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
 
     if status_badge.is_some() {
         return TransferStatusPresentation {
-            caption: None,
+            caption: (transfer.state == ReceiveTransferState::Completed).then_some(Text::Complete),
             route: None,
             status_badge,
             continuation_badge,

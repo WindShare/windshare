@@ -137,7 +137,7 @@ func TestRepeatedInvalidationsAndStaleOpensNeverStopFreshAdmission(t *testing.T)
 	defer pool.Close()
 	store, err := NewRevisionStore(RevisionStoreConfig{
 		ShareInstance: catalogID[catalog.ShareInstance](1), ChunkSize: catalog.MinChunkSize,
-		Catalog: testCatalog{records: records}, Source: source, Clock: &testClock{now: time.Unix(100, 0)},
+		Catalog: testCatalog{records: records}, Source: source, ManualClock: &testClock{now: time.Unix(100, 0)},
 		HandlePool:  pool,
 		ShareLimits: CapacityLimits{StableHandles: 100, ActiveLeases: 100},
 	})

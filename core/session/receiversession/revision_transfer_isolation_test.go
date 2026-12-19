@@ -224,11 +224,11 @@ func (output *revisionTransferOutput) PauseTree(
 
 func (output *revisionTransferOutput) FinalizeTree(
 	_ context.Context,
-	outcome transfer.DirectTreeOutcome,
+	final transfer.TreeFinalization,
 ) (transfer.DirectTreeSettlement, error) {
 	output.jobCompletes++
 	kind := transfer.DirectTreeSettlementSuccess
-	if outcome == transfer.DirectTreeOutcomePartial {
+	if final.Outcome == transfer.DirectTreeOutcomePartial {
 		kind = transfer.DirectTreeSettlementPartial
 	}
 	return transfer.NewDirectTreeSettlement(kind)
@@ -324,6 +324,8 @@ func TestEveryRevisionFailureDispositionSettlesOneFileAndContinuesSibling(t *tes
 		{contentflow.RevisionCodeInvalidLease, true, transfer.FilePaused, transferfault.SourceUnavailable},
 		{contentflow.RevisionCodeBusy, false, transfer.FilePaused, transferfault.SourceUnavailable},
 		{contentflow.RevisionCodeBusy, true, transfer.FilePaused, transferfault.SourceUnavailable},
+		{contentflow.RevisionCodeUnavailable, false, transfer.FilePaused, transferfault.SourceUnavailable},
+		{contentflow.RevisionCodeUnavailable, true, transfer.FilePaused, transferfault.SourceUnavailable},
 	}
 	for _, test := range tests {
 		t.Run(fmt.Sprintf("code_%04x_retryable_%t", test.code, test.retryable), func(t *testing.T) {
@@ -353,54 +355,37 @@ func TestTerminalBlockOperationFailureSettlesOneFileAndContinuesSibling(t *testi
 	)
 }
 
-func TestOpenResultRevisionDriftRemainsCLIVisibleAndContinuesSibling(t *testing.T) {
-	fixture := newVerticalFixture(t)
-	fixture.contentStore.openErr = content.ErrRevisionDrift
-	sender, receiver := connectVerticalPair(t, fixture.senderFactory, fixture.receiverFactory)
-	defer sender.Close()
-	defer receiver.Close()
-	_, failure := receiver.OpenRevision(context.Background(), fixture.fileID)
-	if failure == nil {
-		t.Fatal("authenticated OPEN_RESULTS drift unexpectedly opened a revision")
+func TestOpenResultEvidenceControlsSourceExhaustionAndContinuesSibling(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		cause  error
+		code   uint16
+		source transferfault.SourceCode
+	}{
+		{"invalidated", content.ErrRevisionDrift, contentflow.RevisionCodeDrift, transferfault.SourceRevisionInvalidated},
+		{"stale", content.ErrRevisionStale, contentflow.RevisionCodeStale, transferfault.SourceRevisionChanged},
+		{"replaced", content.WithRevisionComparison(content.ErrRevisionStale, content.RevisionComparisonMismatch),
+			contentflow.RevisionCodeStale, transferfault.SourceRevisionChanged},
+		{"unavailable", content.WithRevisionComparison(errors.Join(content.ErrRevisionStale, errors.New("missing parent")), content.RevisionComparisonUnavailable),
+			contentflow.RevisionCodeUnavailable, transferfault.SourceUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newVerticalFixture(t)
+			fixture.contentStore.openErr = test.cause
+			sender, receiver := connectVerticalPair(t, fixture.senderFactory, fixture.receiverFactory)
+			defer sender.Close()
+			defer receiver.Close()
+			_, failure := receiver.OpenRevision(t.Context(), fixture.fileID)
+			if failure == nil {
+				t.Fatal("rejected OPEN_RESULTS unexpectedly opened a revision")
+			}
+			if _, err := receiver.RequestLane(t.Context(), 0); err != nil {
+				t.Fatalf("revision-open failure damaged the protocol session: %v", err)
+			}
+			runContentTransferIsolationCase(t, protocolsession.OperationScopeRevision,
+				test.code, false, 0, failure, true, test.source)
+		})
 	}
-	if _, err := receiver.RequestLane(context.Background(), 0); err != nil {
-		t.Fatalf("revision-open drift damaged the protocol session: %v", err)
-	}
-	runContentTransferIsolationCase(
-		t,
-		protocolsession.OperationScopeRevision,
-		contentflow.RevisionCodeDrift,
-		false,
-		0,
-		failure,
-		true,
-		transferfault.SourceRevisionInvalidated,
-	)
-}
-
-func TestOpenResultRevisionStaleRemainsCLIVisibleAndContinuesSibling(t *testing.T) {
-	fixture := newVerticalFixture(t)
-	fixture.contentStore.openErr = content.ErrRevisionStale
-	sender, receiver := connectVerticalPair(t, fixture.senderFactory, fixture.receiverFactory)
-	defer sender.Close()
-	defer receiver.Close()
-	_, failure := receiver.OpenRevision(context.Background(), fixture.fileID)
-	if failure == nil {
-		t.Fatal("authenticated OPEN_RESULTS stale unexpectedly opened a revision")
-	}
-	if _, err := receiver.RequestLane(context.Background(), 0); err != nil {
-		t.Fatalf("revision-open stale damaged the protocol session: %v", err)
-	}
-	runContentTransferIsolationCase(
-		t,
-		protocolsession.OperationScopeRevision,
-		contentflow.RevisionCodeStale,
-		false,
-		0,
-		failure,
-		true,
-		transferfault.SourceRevisionChanged,
-	)
 }
 
 func runContentTransferIsolationCase(
@@ -536,6 +521,9 @@ func runContentTransferIsolationCase(
 		output.settlements[failed] != wantSettlement || output.settlements[good] != transfer.FilePublished ||
 		output.jobPauses != 0 || output.jobCompletes != 1 {
 		t.Fatalf("result=%+v settlements=%v", result, output.settlements)
+	}
+	if result.OnlySourceChangedItems() != wantSourceDrift {
+		t.Fatalf("only unfinished file: link exhausted=%v, want %v for %v", result.OnlySourceChangedItems(), wantSourceDrift, wantFault)
 	}
 	if result.Files[0].Fault != wantFault || result.Files[0].Settlement.Kind() != wantSettlement ||
 		(result.SourceDriftFailure != nil) != wantSourceDrift ||

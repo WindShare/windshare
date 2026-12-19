@@ -37,59 +37,32 @@ jobs:
         with:
           persist-credentials: false
       - id: setup-go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          check-latest: true
-          cache-dependency-path: go.sum
+        uses: ./.github/actions/setup-go
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      # Resolve @latest on every run so a new upstream release immediately owns
-      # a new cache key. Installation uses the resolved versions to prevent a
-      # release published between resolution and compilation from poisoning it.
-      - name: Resolve current Go validation tools
+      # Analyzer upgrades change which diagnostics block a merge. Keep those
+      # explicit while actionlint follows changes in GitHub's workflow syntax.
+      - name: Resolve Go validation tools
         id: go-validation-tools
         env:
-          GOWORK: "off"
           TOOL_SPECS_FILE: ${{ runner.temp }}/go-validation-tools.txt
         run: |
-          set -o pipefail
-          modules=(
-            github.com/rhysd/actionlint
-            github.com/golangci/golangci-lint/v2
-            golang.org/x/tools/gopls
-          )
-          go list -m -f '{{.Path}} {{.Version}}' "${modules[@]/%/@latest}" |
-            while read -r module version; do
-              case "$module" in
-                github.com/rhysd/actionlint)
-                  package="$module/cmd/actionlint"
-                  ;;
-                github.com/golangci/golangci-lint/v2)
-                  package="$module/cmd/golangci-lint"
-                  ;;
-                golang.org/x/tools/gopls)
-                  package="$module"
-                  ;;
-                *)
-                  echo "unexpected validation tool module: $module" >&2
-                  exit 1
-                  ;;
-              esac
-              printf '%s@%s\n' "$package" "$version"
-            done | sort | tee "$TOOL_SPECS_FILE"
+          set -euo pipefail
+          actionlint_version="$(go list -m -f '{{.Version}}' github.com/rhysd/actionlint@latest)"
+          printf '%s\n' \
+            "github.com/rhysd/actionlint/cmd/actionlint@$actionlint_version" \
+            'github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0' \
+            'golang.org/x/tools/gopls@v0.25.0' | sort | tee "$TOOL_SPECS_FILE"
           fingerprint="$(sha256sum "$TOOL_SPECS_FILE" | cut -d ' ' -f 1)"
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
-      # Exact-only restoration is intentional: a prefix fallback could execute
-      # a stale analyzer after @latest resolves to a newer upstream release.
-      - name: Restore current Go validation tools
+      - name: Restore Go validation tools
         id: go-validation-tools-cache
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/go-tools
           key: go-validation-tools-v1-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ steps.go-validation-tools.outputs.fingerprint }}
-      - name: Install current Go validation tools
+      - name: Install Go validation tools
         if: steps.go-validation-tools-cache.outputs.cache-hit != 'true'
         env:
           GOBIN: ${{ runner.temp }}/go-tools
@@ -106,7 +79,7 @@ jobs:
           for pid in "${pids[@]}"; do
             wait "$pid"
           done
-      - name: Expose current Go validation tools
+      - name: Expose Go validation tools
         env:
           GOBIN: ${{ runner.temp }}/go-tools
         run: |
@@ -114,9 +87,8 @@ jobs:
             test -x "$GOBIN/$tool"
           done
           echo "$GOBIN" >> "$GITHUB_PATH"
-      # Save immediately after a cold install so a newly released analyzer is
-      # reusable even when its new diagnostics correctly fail a later gate.
-      - name: Save current Go validation tools
+      # Keep cold installs reusable even if a later check fails.
+      - name: Save Go validation tools
         if: steps.go-validation-tools-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
@@ -169,11 +141,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          check-latest: true
-          cache-dependency-path: go.sum
+      - uses: ./.github/actions/setup-go
       - name: Install current coverage checker
         env:
           GOBIN: ${{ runner.temp }}/go-tools
@@ -223,11 +191,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          check-latest: true
-          cache-dependency-path: go.sum
+      - uses: ./.github/actions/setup-go
       - name: Install current coverage checker
         env:
           GOBIN: ${{ runner.temp }}/go-tools
@@ -263,10 +227,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
+      - uses: ./.github/actions/setup-go
       - name: Install stable Rust and validation components
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --component llvm-tools-preview --target wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
@@ -294,10 +255,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
+      - uses: ./.github/actions/setup-go
       - name: Prepare Rust native relay toolchain
         run: rustup toolchain install stable --profile minimal
       # rust-windows and go-e2e populate one native dependency cache per OS.
@@ -313,30 +271,16 @@ jobs:
         working-directory: relay-rust
         run: rustup run stable cargo test -p windshare-relay-native --locked
 
-  desktop-windows:
-    name: Rust desktop (windows-latest)
+  desktop-linux:
+    name: Rust desktop (ubuntu-latest)
     if: *ci-run
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache-dependency-path: go.sum
-      - id: msys2
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-gcc
-          path-type: inherit
-      - name: Add Go C compiler to the native build path
-        shell: pwsh
-        env:
-          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
-        run: 'Join-Path $env:MSYS2_LOCATION "ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append'
+      - uses: ./.github/actions/setup-go
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -347,16 +291,168 @@ jobs:
           workspaces: desktop -> target
           cache-bin: false
           cmd-format: rustup run stable {0}
-      - name: Check desktop formatting, Clippy, and native build
-        run: make desktop-check
-      - name: Verify relocated desktop package and native host shutdown
-        run: node desktop/package.mjs debug
+          key: ${{ hashFiles('scripts/ci/linux/desktop/build.Dockerfile') }}
+      - name: Restore Linux desktop baseline Docker image
+        id: linux-desktop-image-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/linux-desktop-build-image.tar
+          key: linux-desktop-build-image-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/linux/desktop/build.Dockerfile') }}
+      - name: Load or build Linux desktop baseline Docker image
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/linux-desktop-build-image.tar
+          CACHE_HIT: ${{ steps.linux-desktop-image-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          source scripts/ci/linux/desktop/image.sh
+          dockerfile=scripts/ci/linux/desktop/build.Dockerfile
+          image_tag="$(linux_desktop_build_image_tag amd64 "$dockerfile")"
+          if [[ -f "$IMAGE_TAR" ]]; then
+            if ! docker load -i "$IMAGE_TAR"; then
+              printf 'event=linux_desktop_build_image_cache_corrupt action=rebuild\n' >&2
+            fi
+            rm -f -- "$IMAGE_TAR"
+          fi
+          ensure_linux_desktop_build_image "$image_tag" amd64 "$dockerfile"
+          if [[ "$CACHE_HIT" != "true" ]]; then
+            docker save -o "$IMAGE_TAR" "$image_tag"
+          fi
+      # Save immediately after a cold build so the baseline image stays cached even if a later check fails.
+      - name: Save Linux desktop baseline Docker image
+        if: steps.linux-desktop-image-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/linux-desktop-build-image.tar
+          key: ${{ steps.linux-desktop-image-cache.outputs.cache-primary-key }}
+      - name: Remove temporary Linux desktop baseline Docker image archive
+        if: always() && steps.linux-desktop-image-cache.outcome == 'success' && steps.linux-desktop-image-cache.outputs.cache-hit != 'true'
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/linux-desktop-build-image.tar
+        run: rm -f -- "$IMAGE_TAR"
+      - name: Check desktop formatting, Clippy, tests, and native Linux build
+        run: bash scripts/ci/linux/desktop/run-in-container.sh make -j2 -f scripts/ci/rust/gates.mk desktop-check
+      - name: Package Linux development .deb and .tar.gz
+        env:
+          # Keep WINDSHARE_INSTALL_CHANNEL unset (matching make desktop-check) so Cargo reuses compiled artifacts.
+          WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-linux-amd64
+          CARGO_BUILD_JOBS: default
+        run: bash scripts/ci/linux/desktop/run-in-container.sh node desktop/package.mjs debug rustup run stable cargo
+      - name: Smoke-test packaged Linux desktop .deb and .tar.gz
+        run: >-
+          bash scripts/ci/linux/desktop/smoke-installer.sh
+          --assets-dir dist/desktop
+          --arch amd64
+          --channel development
+          --profile debug
+          --deb-images ubuntu:22.04
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windshare-desktop-linux
+          path: |
+            dist/desktop/*.deb
+            dist/desktop/*.tar.gz
+            dist/desktop/SHA256SUMS-desktop-linux-amd64
+
+  desktop-windows:
+    name: Rust desktop (windows-latest)
+    if: *ci-run
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-windows-desktop
+        with:
+          save-rust-cache: 'true'
+      - name: Check desktop formatting, Clippy, tests, and native build
+        run: make -j2 -f scripts/ci/rust/gates.mk desktop-check
+
+  desktop-windows-recovery:
+    name: Windows installer recovery
+    if: *ci-run
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The fixtures compile their own probe with csc and exercise Inno Setup directly.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Verify Windows installer checks, upgrade rollback and repair
+        run: node --test scripts/ci/windows/desktop/verify-development.test.mjs scripts/ci/windows/desktop-upgrade.test.mjs
+
+  desktop-windows-package:
+    name: Windows desktop packaging and installation
+    if: *ci-run
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-windows-desktop
+      - name: Package Windows Classic development installer
+        shell: pwsh
+        env:
+          WINDSHARE_WINDOWS_REGISTRATION_MODE: classic
+          WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-windows-amd64
+        run: |
+          $env:CARGO_BUILD_JOBS = [Environment]::ProcessorCount
+          "CARGO_BUILD_JOBS=$env:CARGO_BUILD_JOBS" >> $env:GITHUB_ENV
+          node desktop/package.mjs debug
+      - name: Smoke-test Classic while packaging Sparse and checking signatures
+        run: node scripts/ci/windows/desktop/verify-development.mjs
+      - name: Package Windows Classic release identity
+        shell: pwsh
+        env:
+          WINDSHARE_INSTALL_CHANNEL: release
+          WINDSHARE_WINDOWS_REGISTRATION_MODE: classic
+          WINDSHARE_PACKAGE_VERSION: '1.0.0.0'
+          WINDSHARE_DESKTOP_OUT: ${{ runner.temp }}\desktop-release-channel
+        run: |
+          # Only identity changes, so the second build reuses debug dependencies.
+          node desktop/package.mjs debug
+      - name: Verify Windows Classic channels side by side
+        shell: pwsh
+        run: |
+          ./scripts/ci/windows/desktop/smoke-channels.ps1 `
+            -DevelopmentInstaller dist/desktop/windshare-desktop-windows-amd64-debug.exe `
+            -ReleaseInstaller "$env:RUNNER_TEMP\desktop-release-channel\windshare-desktop-release-windows-amd64-debug-classic.exe"
       - uses: actions/upload-artifact@v7
         with:
           name: windshare-desktop-windows
+          if-no-files-found: error
           path: |
-            dist/desktop/*.tar.gz
-            dist/desktop/*.sha256
+            dist/desktop/windshare-desktop-windows-amd64-debug.exe
+            dist/desktop/windshare-desktop-windows-amd64-debug-sparse-msix.exe
+            dist/desktop/SHA256SUMS-desktop-windows-amd64
+
+  desktop-windows-sparse:
+    name: Windows Sparse installation and removal
+    if: github.event_name == 'workflow_dispatch'
+    needs: desktop-windows-package
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: windshare-desktop-windows
+          path: dist/desktop
+      - name: Exercise loose manifest registration on a fresh runner
+        shell: pwsh
+        run: |
+          # Only the disposable runner needs Developer Mode for the unsigned package.
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+          if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key | Out-Null }
+          New-ItemProperty -Path $key -Name AllowDevelopmentWithoutDevLicense -PropertyType DWord -Value 1 -Force | Out-Null
+          ./scripts/ci/windows/smoke-desktop-installer.ps1 `
+            -AssetsDir dist/desktop -Channel development -RegistrationMode sparse-msix -Profile debug -Arch amd64
 
   desktop-macos:
     name: Rust desktop (macos-15)
@@ -367,10 +463,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache-dependency-path: go.sum
+      - uses: ./.github/actions/setup-go
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -381,16 +474,34 @@ jobs:
           workspaces: desktop -> target
           cache-bin: false
           cmd-format: rustup run stable {0}
-      - name: Check desktop formatting, Clippy, and native build
-        run: make desktop-check
+      - name: Check desktop formatting, Clippy, tests, and native build
+        run: make -j2 -f scripts/ci/rust/gates.mk desktop-check
       - name: Package and verify macOS .app bundle
+        env:
+          CARGO_BUILD_JOBS: default
         run: node desktop/package.mjs debug
+      - name: Build the macOS disk image and test the profiling CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The DMG reads only the completed archive. Cargo can now replace
+          # the debug executable without profiling the app we distribute.
+          node desktop/install/macos/dmg.mjs debug dist/desktop "$RUNNER_TEMP/desktop-dmg" unnotarized &
+          image_pid=$!
+          cli_status=0
+          image_status=0
+          node scripts/ci/macos/stage-profiling-cli.mjs "$RUNNER_TEMP/profiling-cli" || cli_status=$?
+          wait "$image_pid" || image_status=$?
+          echo "event=macos_fixtures_finished cli_status=$cli_status image_status=$image_status"
+          (( cli_status == 0 && image_status == 0 ))
+      - name: Verify drag-and-drop installation from a macOS disk image
+        run: bash scripts/ci/macos/smoke-dmg.sh "$RUNNER_TEMP/desktop-dmg" arm64 dev unnotarized
       - name: Verify extracted macOS archive, Launch Services contract, and installer lifecycle
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          archives=(dist/desktop/windshare-darwin-*-debug.tar.gz)
+          archives=(dist/desktop/windshare-desktop-dev-darwin-*-debug.tar.gz)
           test "${#archives[@]}" -eq 1
           archive="${archives[0]}"
           expected_sha="$(tr -d '[:space:]' < "${archive}.sha256")"
@@ -410,6 +521,11 @@ jobs:
           test -d "$app_bundle"
           test -x "$app_bundle/Contents/MacOS/windshare"
           test -f "$app_bundle/Contents/Frameworks/libwindshare_host.dylib"
+          licenses="$app_bundle/Contents/Resources/Licenses"
+          cmp LICENSE "$licenses/LICENSE"
+          cmp NOTICE "$licenses/NOTICE"
+          cmp third_party/pion/sctp/LICENSE "$licenses/THIRD_PARTY_LICENSES/pion-sctp-LICENSE"
+          cmp desktop/crates/windshare-ui/assets/fonts/OFL.txt "$licenses/THIRD_PARTY_LICENSES/manrope-OFL.txt"
           test ! -e "$app_bundle/Contents/PlugIns"
           plutil -lint -s "$app_bundle/Contents/Info.plist"
           codesign --verify --deep --strict --verbose=4 "$app_bundle"
@@ -451,6 +567,7 @@ jobs:
           test ! -e "$persisted_uninstall"
           "$lsregister" -f "$app_bundle"
           swift scripts/ci/macos/verify-launch-services.swift "$app_bundle"
+          bash scripts/ci/macos/verify-cli.sh "$work_dir" "$RUNNER_TEMP/profiling-cli"
           "$lsregister" -u "$app_bundle"
       - uses: actions/upload-artifact@v7
         with:
@@ -494,11 +611,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          check-latest: true
-          cache-dependency-path: go.sum
+      - uses: ./.github/actions/setup-go
       - name: Prepare Rust native relay toolchain
         run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
@@ -515,11 +628,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          check-latest: true
-          cache-dependency-path: go.sum
+      - uses: ./.github/actions/setup-go
       - name: Prepare Rust native relay toolchain
         run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
@@ -581,11 +690,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          check-latest: true
-          cache-dependency-path: go.sum
+      - uses: ./.github/actions/setup-go
       - name: Verify Windows output release selectors
         run: ./scripts/ci/native-output/windows/certify.tests.ps1
       - name: Vet the native Windows source set

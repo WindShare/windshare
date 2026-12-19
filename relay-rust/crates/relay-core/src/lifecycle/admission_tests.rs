@@ -33,7 +33,7 @@ fn fresh_admission_is_bound_to_relay_connection_registration_and_deadline() {
         let mut handshake = fixture.handshake(connection(1, 1), fixture.at);
         assert_eq!(
             handshake.admit(Admission::Fresh(reservation), fixture.seed(), fixture.at),
-            Step::Close(CloseReason::AdmissionMismatch)
+            ChallengeStep::Close(CloseReason::AdmissionMismatch)
         );
         assert_eq!(handshake.phase(), crate::handshake::Phase::Finished);
         assert_eq!(
@@ -94,7 +94,7 @@ fn resume_admission_is_bound_to_relay_connection_registration_and_deadline() {
         ));
         assert_eq!(
             handshake.admit(admission, fixture.seed(), at),
-            Step::Close(CloseReason::AdmissionMismatch)
+            ChallengeStep::Close(CloseReason::AdmissionMismatch)
         );
         assert_eq!(handshake.phase(), crate::handshake::Phase::Finished);
     }
@@ -108,7 +108,7 @@ fn fresh_handshake_cannot_spend_a_challenge_without_its_reservation() {
         let mut handshake = fixture.handshake(connection(1, 1), fixture.at);
         assert_eq!(
             handshake.admit(admission, fixture.seed(), fixture.at),
-            Step::Close(CloseReason::AdmissionMismatch)
+            ChallengeStep::Close(CloseReason::AdmissionMismatch)
         );
         assert_eq!(
             handshake.receive(&bytes(&fixture.vector.register_proof_b64), fixture.at),
@@ -127,7 +127,7 @@ fn delayed_admission_does_not_extend_either_handshake_or_route_ownership() {
     let mut handshake = fixture.handshake(connection(1, 1), fixture.at);
     assert_eq!(
         handshake.admit(Admission::Fresh(reservation), fixture.seed(), deadline),
-        Step::Close(CloseReason::Expired)
+        ChallengeStep::Close(CloseReason::Expired)
     );
     let effects = engine.handle(
         Event::Cancel {

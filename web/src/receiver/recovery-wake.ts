@@ -1,3 +1,4 @@
+import { linkAbortSignals } from '../contracts/cancellation'
 import type { ReconnectClock } from './recovery-clock'
 
 // Short verification window after confirmed OS wake or network recovery so
@@ -83,27 +84,31 @@ function defaultDocumentTarget(): VisibilityEventTarget | undefined {
   return doc !== undefined && typeof doc.addEventListener === 'function' ? doc : undefined
 }
 
-/** A retry request releases current delays; it never starts or cancels a handshake. */
-export class RecoveryWake {
-  readonly #waiting = new Set<() => void>()
+type WakeReason = 'wake' | 'retry'
+export type RecoveryWakeOutcome = WakeReason | 'elapsed'
 
-  request(): boolean {
+/** Bind the reason to the released wait so a late click cannot change the next handshake. */
+export class RecoveryWake {
+  readonly #waiting = new Set<(reason: WakeReason) => void>()
+
+  request(reason: WakeReason = 'wake'): boolean {
     if (this.#waiting.size === 0) return false
     const waiters = [...this.#waiting]
     this.#waiting.clear()
-    for (const wake of waiters) wake()
+    for (const wake of waiters) wake(reason)
     return true
   }
 
-  async sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<void> {
+  async sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<RecoveryWakeOutcome> {
     signal.throwIfAborted()
-    const delay = new AbortController()
-    let wake!: () => void
-    const requested = new Promise<void>(resolve => { wake = resolve })
+    const delay = linkAbortSignals(signal)
+    let wake!: (reason: WakeReason) => void
+    const requested = new Promise<WakeReason>(resolve => { wake = resolve })
     this.#waiting.add(wake)
     try {
-      await Promise.race([requested, clock.sleep(milliseconds, AbortSignal.any([signal, delay.signal]))])
+      const outcome = await Promise.race([requested, clock.sleep(milliseconds, delay.signal)])
       signal.throwIfAborted()
+      return outcome ?? 'elapsed'
     } finally {
       this.#waiting.delete(wake)
       delay.abort()

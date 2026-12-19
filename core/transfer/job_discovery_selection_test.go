@@ -434,7 +434,7 @@ func TestTransferJobResolvesPathSelectionInsideBoundedJobTraversal(t *testing.T)
 	}
 	result := job.Run(context.Background())
 	if result.Outcome != DirectTreeOutcomeSuccess || result.SucceededFiles != 1 || result.Progress.DiscoveredFiles != 1 ||
-		result.MissingSelectionPaths != nil {
+		result.MissingSelections != nil {
 		t.Fatalf("result=%+v", result)
 	}
 	if source.loadCount(root) != 1 || source.loadCount(folder) != 1 || source.loadCount(unrelated) != 0 {
@@ -619,8 +619,8 @@ func TestTransferJobNamesOnlyTheMissingPathTargets(t *testing.T) {
 	if result.SelectionFailureReason != SelectionFailureTargetMissing ||
 		!errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
 		!result.OnlyMissingSelectionTargets() || result.SucceededFiles != 1 ||
-		!slices.Equal(result.MissingSelectionPaths, []string{"folder/missing.txt", "missing.bin"}) {
-		t.Fatalf("reason=%v missing paths=%q succeeded=%d failure=%v",
-			result.SelectionFailureReason, result.MissingSelectionPaths, result.SucceededFiles, result.SelectionResolutionFailure)
+		!slices.Equal(result.MissingSelections, []MissingSelection{{Path: "folder/missing.txt"}, {Path: "missing.bin"}}) {
+		t.Fatalf("reason=%v missing paths=%+v succeeded=%d failure=%v",
+			result.SelectionFailureReason, result.MissingSelections, result.SucceededFiles, result.SelectionResolutionFailure)
 	}
 }

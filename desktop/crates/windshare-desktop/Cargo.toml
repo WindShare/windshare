@@ -1,5 +1,6 @@
 [package]
 name = "windshare-desktop"
+default-run = "windshare"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -9,11 +10,35 @@ publish.workspace = true
 name = "windshare"
 path = "src/main.rs"
 
+[[bin]]
+name = "windshare-bootstrap"
+path = "src/bootstrap.rs"
+required-features = ["windows-bootstrap"]
+
+[[bin]]
+name = "windshare-probe"
+path = "src/probe.rs"
+required-features = ["windows-installer"]
+
+# Cargo only allows one [lib]. A feature-gated library example links the
+# installer DLL against that same rlib without building it for ordinary runs.
+[[example]]
+name = "windshare_runtime"
+path = "src/windows_runtime.rs"
+crate-type = ["cdylib"]
+required-features = ["windows-installer"]
+
+[[test]]
+name = "windows_dispatch_tests"
+required-features = ["windows-bootstrap"]
+
 [[test]]
 name = "motion_profile_tests"
 required-features = ["motion-profile"]
 
 [features]
+windows-bootstrap = ["dep:anyhow", "dep:libloading"]
+windows-installer = ["windows-bootstrap", "dep:windows"]
 motion-profile = ["gpui/profiler"]
 
 [lints]
@@ -35,3 +60,11 @@ windshare-ui.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+anyhow = { workspace = true, optional = true }
+libloading = { version = "0.8.9", optional = true }
+windows = { version = "0.62.2", optional = true, features = ["Win32_Storage_Packaging_Appx", "Win32_System_Com", "Win32_UI_Shell"] }
+
+[target.'cfg(windows)'.build-dependencies]
+resvg = { version = "0.46", default-features = false }

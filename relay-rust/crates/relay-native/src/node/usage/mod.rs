@@ -1,9 +1,11 @@
 //! Completed socket writes and governor contention are independent usage measurements.
 mod backoff;
+mod block_sync;
 mod lookup;
 mod outbox;
 mod reporting;
-mod restriction_sync;
+mod revocation_sync;
+mod sync;
 #[cfg(test)]
 #[path = "usage_tests.rs"]
 mod tests;

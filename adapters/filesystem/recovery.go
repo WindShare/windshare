@@ -2,26 +2,47 @@ package filesystem
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/osfs"
 )
 
-// Recovery binds no handles until an operation is invoked. Native list and
-// discard each reacquire the selected destination and release it before return.
-func Recovery(rootPath string) recovery.Authority {
-	return &recoveryAuthority{native: osfs.NewRecoveryAuthority(rootPath)}
+func ValidRestartID(id string) bool {
+	if len(id) != sha256.Size*2 {
+		return false
+	}
+	raw, err := hex.DecodeString(id)
+	return err == nil && hex.EncodeToString(raw) == id
 }
 
-type recoveryAuthority struct {
+type RecoveryConfig struct {
+	RootPath    string
+	Diagnostics diagnostics.Sink
+}
+
+// Recovery binds no handles until an operation is invoked.
+func Recovery(cfg RecoveryConfig) *RecoveryAuthority {
+	return &RecoveryAuthority{
+		native: osfs.NewRecoveryAuthority(osfs.RecoveryConfig{
+			RootPath:    cfg.RootPath,
+			Diagnostics: cfg.Diagnostics,
+		}),
+	}
+}
+
+// RecoveryAuthority projects native recovery evidence for one destination.
+type RecoveryAuthority struct {
 	native *osfs.RecoveryAuthority
 }
 
-var _ recovery.Authority = (*recoveryAuthority)(nil)
+var _ recovery.Authority = (*RecoveryAuthority)(nil)
 
-func (authority *recoveryAuthority) List(ctx context.Context) (recovery.Snapshot, error) {
+func (authority *RecoveryAuthority) List(ctx context.Context) (recovery.Snapshot, error) {
 	inventory, err := authority.native.List(ctx)
 	if err != nil {
 		return recovery.Snapshot{}, sealRecoveryError(err)
@@ -29,11 +50,32 @@ func (authority *recoveryAuthority) List(ctx context.Context) (recovery.Snapshot
 	return projectRecoveryInventory(inventory)
 }
 
-func (authority *recoveryAuthority) Discard(
+// Lookup returns nil only for a missing or retired operation. Unreadable
+// evidence must never certify an empty checkpoint.
+func (authority *RecoveryAuthority) Lookup(ctx context.Context, id receivecontract.OperationID) (*recovery.Operation, error) {
+	summary, err := authority.native.Lookup(ctx, id)
+	if err != nil {
+		return nil, sealRecoveryError(err)
+	}
+	if !summary.Valid() || summary.OperationID() != id {
+		return nil, recovery.ErrContract
+	}
+	if summary.State() == osfs.RecoveryOperationAlreadyAbsent {
+		return nil, nil
+	}
+	op, err := projectRecoverySummary(summary)
+	if err != nil {
+		return nil, err
+	}
+	return &op, nil
+}
+
+func (authority *RecoveryAuthority) Discard(
 	ctx context.Context,
 	id receivecontract.OperationID,
+	policy receivecontract.DiscardPolicy,
 ) (recovery.DiscardReport, error) {
-	summary, discardErr := authority.native.Discard(ctx, id)
+	summary, discardErr := authority.native.Discard(ctx, id, policy)
 	discardErr = sealRecoveryError(discardErr)
 	if !summary.Valid() {
 		return recovery.DiscardReport{}, discardErr
@@ -102,15 +144,9 @@ func projectRecoverySummary(summary osfs.RecoverySummary) (recovery.Operation, e
 		Running:   summary.Busy(),
 		Retained:  projectRetainedMetadata(summary),
 	}
-	for _, item := range summary.Items() {
-		if item.State() != osfs.RecoveryItemBlocked {
-			continue
-		}
-		blocked, err := projectBlockedItem(item)
-		if err != nil {
-			return recovery.Operation{}, err
-		}
-		operation.BlockedItems = append(operation.BlockedItems, blocked)
+	operation.BlockedItems, err = projectBlockedItems(summary.Items())
+	if err != nil {
+		return recovery.Operation{}, err
 	}
 	if !operation.Valid() {
 		return recovery.Operation{}, recovery.ErrContract
@@ -131,8 +167,12 @@ func projectDiscardSummary(summary osfs.RecoverySummary) (recovery.DiscardReport
 		Attention: attention,
 	}
 	switch summary.State() {
+	case osfs.RecoveryOperationProgressAtRisk:
+		report.Status = recovery.DiscardProgressAtRisk
 	case osfs.RecoveryOperationDiscarded:
 		report.Status = recovery.Discarded
+	case osfs.RecoveryOperationAlreadyAbsent:
+		report.Status = recovery.DiscardAlreadyAbsent
 	case osfs.RecoveryOperationCleanupPending:
 		report.Status = recovery.DiscardCleanupPending
 	case osfs.RecoveryOperationNeedsAttention:
@@ -140,15 +180,9 @@ func projectDiscardSummary(summary osfs.RecoverySummary) (recovery.DiscardReport
 	default:
 		return recovery.DiscardReport{}, recovery.ErrContract
 	}
-	for _, item := range summary.Items() {
-		if item.State() != osfs.RecoveryItemBlocked {
-			continue
-		}
-		blocked, err := projectBlockedItem(item)
-		if err != nil {
-			return recovery.DiscardReport{}, err
-		}
-		report.BlockedItems = append(report.BlockedItems, blocked)
+	report.BlockedItems, err = projectBlockedItems(summary.Items())
+	if err != nil {
+		return recovery.DiscardReport{}, err
 	}
 	if !report.Valid() {
 		return recovery.DiscardReport{}, recovery.ErrContract
@@ -184,6 +218,8 @@ func projectAttentionReason(reason osfs.RecoveryClosedReason) (recovery.Attentio
 		return recovery.AttentionLease, nil
 	case osfs.RecoveryReasonOperationOwnership:
 		return recovery.AttentionOperation, nil
+	case osfs.RecoveryReasonUnclaimedStage:
+		return recovery.AttentionUnclaimed, nil
 	case osfs.RecoveryReasonCleanupUncertain:
 		return recovery.AttentionCleanup, nil
 	default:
@@ -191,18 +227,34 @@ func projectAttentionReason(reason osfs.RecoveryClosedReason) (recovery.Attentio
 	}
 }
 
-func projectBlockedItem(item osfs.RecoveryItem) (recovery.BlockedItem, error) {
-	if item.State() != osfs.RecoveryItemBlocked {
-		return recovery.BlockedItem{}, recovery.ErrContract
+func projectBlockedItems(items []osfs.RecoveryItem) ([]recovery.BlockedItem, error) {
+	var blocked []recovery.BlockedItem
+	for _, item := range items {
+		// Even a fully reusable stage can have a contested destination.
+		if item.BlockReason() == osfs.RecoveryItemBlockNone {
+			continue
+		}
+		review, err := projectBlockedItem(item)
+		if err != nil {
+			return nil, err
+		}
+		blocked = append(blocked, review)
 	}
+	return blocked, nil
+}
+
+func projectBlockedItem(item osfs.RecoveryItem) (recovery.BlockedItem, error) {
 	reason, err := projectBlockedReason(item.BlockReason())
 	if err != nil {
 		return recovery.BlockedItem{}, err
 	}
 	projected := recovery.BlockedItem{
-		ArtifactPath: item.CanonicalPath(),
-		PathKnown:    item.CanonicalPath() != "",
-		Reason:       reason,
+		ArtifactPath:          item.CanonicalPath(),
+		ReviewTarget:          item.ReviewTarget(),
+		ConcurrentDestination: item.ConcurrentDestination(),
+		RestartID:             item.RestartID(),
+		PathKnown:             item.CanonicalPath() != "",
+		Reason:                reason,
 	}
 	// A diagnostic reference identifies a corrupt control record. It is authority
 	// evidence, not a user artifact path, so it is intentionally never projected.
@@ -217,6 +269,8 @@ func projectBlockedItem(item osfs.RecoveryItem) (recovery.BlockedItem, error) {
 
 func projectBlockedReason(reason osfs.RecoveryItemBlockReason) (recovery.BlockedReason, error) {
 	switch reason {
+	case osfs.RecoveryItemBlockDestinationCollision:
+		return recovery.BlockedDestinationCollision, nil
 	case osfs.RecoveryItemBlockPublicationUnknown:
 		return recovery.BlockedPublicationUnknown, nil
 	case osfs.RecoveryItemBlockCheckpointInvalid:
@@ -232,25 +286,35 @@ func projectBlockedReason(reason osfs.RecoveryItemBlockReason) (recovery.Blocked
 
 func projectRetainedMetadata(summary osfs.RecoverySummary) *recovery.RetainedMetadata {
 	rules, hasSelection := summary.SelectionRules()
-	hasMetadata := !summary.ShareInstance().IsZero() ||
+	delivery, finalized := summary.FinalizedDelivery()
+	hasMetadata := finalized || !summary.ShareInstance().IsZero() ||
 		summary.DestinationName() != "" ||
 		summary.PhysicalName() != "" ||
 		hasSelection ||
 		summary.PublishedFiles() > 0 ||
 		summary.PartialFiles() > 0 ||
-		summary.StagedBytes() > 0
+		summary.StagedBytes() > 0 ||
+		summary.UnverifiedBytes() > 0
 	if !hasMetadata {
 		return nil
 	}
 	meta := &recovery.RetainedMetadata{
 		ShareInstance:     summary.ShareInstance(),
+		RecoveryScope:     summary.RecoveryScope(),
 		DestinationName:   summary.DestinationName(),
 		PhysicalName:      summary.PhysicalName(),
 		PublishedFiles:    summary.PublishedFiles(),
 		PublishedBytes:    summary.PublishedBytes(),
 		PartialFiles:      summary.PartialFiles(),
 		StagedBytes:       summary.StagedBytes(),
+		UnverifiedBytes:   summary.UnverifiedBytes(),
 		PartialTotalBytes: summary.PartialTotalBytes(),
+	}
+	if finalized {
+		meta.Delivery = &recovery.FinalizedDelivery{
+			SourceOmittedEntries: delivery.SourceOmittedEntries,
+			CountersExact:        delivery.CountersExact,
+		}
 	}
 	switch summary.EntryKind() {
 	case osfs.RecoveryEntryKindSingleFile:

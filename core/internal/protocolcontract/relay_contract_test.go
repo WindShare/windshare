@@ -122,16 +122,22 @@ func v2RelayEndpointCases() []v2RelayEndpointVector {
 		rejected("reserved-ascii-label", "https://ab--cd.example"),
 		rejected("decimal-final-label", "https://relay.123"),
 		rejected("hex-final-label", "https://relay.0x10:8443"),
+		accepted("escaped-space-path", "https://relay.example/my%20team", "wss://relay.example/my%20team/v2/ws", "wss://relay.example/my%20team/v2/ws"),
+		rejected("empty-port", "https://relay.example:"),
+		rejected("empty-port-ipv6", "https://[::1]:"),
 		rejected("userinfo", "https://user:pass@relay.example/base"),
 		rejected("fragment", "https://relay.example/base#redirect"),
 		rejected("dot-segment", "https://relay.example/a/../base"),
 		rejected("boundary-whitespace", " https://relay.example"),
+		rejected("interior-space-path", "https://relay.example/my team"),
+		rejected("interior-nbsp-path", "https://relay.example/a\u00a0b"),
+		rejected("interior-bom-path", "https://relay.example/\ufeff/team"),
 		rejected("raw-unicode-query", "https://relay.example/base?token=文件"),
 	}
 }
 
 func canonicalV2RelayEndpoints(raw string) (string, string, error) {
-	if raw == "" || !utf8.ValidString(raw) || hasRelayEndpointBoundaryWhitespace(raw) || strings.ContainsRune(raw, '\\') {
+	if raw == "" || !utf8.ValidString(raw) || strings.ContainsFunc(raw, isForbiddenRelayEndpointWhitespace) || strings.ContainsRune(raw, '\\') {
 		return "", "", fmt.Errorf("relay base spelling is invalid")
 	}
 	for index := range len(raw) {
@@ -182,13 +188,7 @@ func canonicalV2RelayEndpoints(raw string) (string, string, error) {
 	return u.String(), identity.String(), nil
 }
 
-func hasRelayEndpointBoundaryWhitespace(raw string) bool {
-	firstRune, _ := utf8.DecodeRuneInString(raw)
-	lastRune, _ := utf8.DecodeLastRuneInString(raw)
-	return isRelayEndpointBoundaryWhitespace(firstRune) || isRelayEndpointBoundaryWhitespace(lastRune)
-}
-
-func isRelayEndpointBoundaryWhitespace(character rune) bool {
+func isForbiddenRelayEndpointWhitespace(character rune) bool {
 	return character >= '\u0009' && character <= '\u000d' || character == '\u0020' ||
 		character == '\u0085' || character == '\u00a0' || character == '\u1680' ||
 		character >= '\u2000' && character <= '\u200a' || character == '\u2028' ||
@@ -197,6 +197,7 @@ func isRelayEndpointBoundaryWhitespace(character rune) bool {
 }
 
 func canonicalizeV2RelayAuthority(u *url.URL) error {
+	emptyPort := strings.HasSuffix(u.Host, ":")
 	if err := urlhost.Normalize(u); err != nil {
 		return fmt.Errorf("relay host is invalid")
 	}
@@ -214,6 +215,9 @@ func canonicalizeV2RelayAuthority(u *url.URL) error {
 		canonicalHost = strings.ToLower(ip.String())
 	} else if !validV2RelayDNSName(canonicalHost) || relayHostEndsInNumber(canonicalHost) {
 		return fmt.Errorf("relay host is invalid")
+	}
+	if emptyPort {
+		return fmt.Errorf("relay port is empty")
 	}
 	if (u.Scheme == "ws" && port == "80") || (u.Scheme == "wss" && port == "443") {
 		port = ""

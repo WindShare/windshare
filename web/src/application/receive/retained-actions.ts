@@ -1,7 +1,7 @@
 import type { BrowserOutputWindow, OutputSessionHandle } from '../../output/backends/contract'
 import { loadFSARestorePlan, writeFSARestoreArtifact } from '../../output/backends/fsa-restore'
 import type { OPFSEnvironment } from '../../output/backends/opfs'
-import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
+import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
 import type {
   RestorePlatform,
   SafeNameRestoreExportResult,
@@ -9,20 +9,21 @@ import type {
 } from '../../output/model'
 import { formatInlineRestoreCommand } from '../../output/names/restore-plan'
 import { TaskBusyError } from '../../output/store/tab-lock'
-import { isPermissionDeniedError } from '../../transfer/fault'
+import { classifyNativeError, isPermissionDeniedError, isQuotaExceededError } from '../../transfer/fault'
 import {
   artifactRootPath,
   discoveryPathHintsForArtifact,
   policyFromSelectionSpec,
 } from '../../transfer/selection'
-import type { JoinedBrowserShare } from '../browser-share/gateway'
+import type { JoinedBrowserShare, StoppedShare } from '../browser-share/gateway'
 import type { TerminalConnectionBlock } from './contracts'
 import type { ExecutionState, RetainedLocalCommand, WorkspaceTask } from './execution-state'
 import type { ReceiveStorage, ReceiveStoreAccess } from './receive-storage'
-import { executeRetainedTaskAction, reopenRetainedTask, retainedTaskEnvironment } from './retained'
+import { executeRetainedTaskAction, reopenRetainedTask, retainedSnapshot, retainedTaskEnvironment } from './retained'
 import type { RetainedTaskInventory } from './retained-inventory'
 import type { SessionRunInput } from './session-runner'
 import { ReceiveBlockedError } from './single-file'
+import { retireStoppedShare } from './stopped-share'
 
 export interface RetainedActionCallbacks {
   readonly onActivated?: () => void
@@ -60,6 +61,31 @@ export class RetainedTaskActions {
 
   constructor(options: RetainedTaskActionsOptions) {
     this.#options = options
+  }
+
+  retireShare(share: StoppedShare): Promise<void> {
+    return this.#options.storage.run(async access => {
+      const store = await access.openStoreOptional()
+      if (this.#options.isDisposed()) return
+      if (store === undefined) {
+        emitOutputTrace(this.#options.outputTrace, 'cleanup', {
+          share_instance_id: share.descriptor?.shareInstanceId, evidence: share.evidence, transition: 'store_unavailable',
+        })
+        return
+      }
+      const env = retainedTaskEnvironment(store, this.#envPorts(), this.#options.signal)
+      await retireStoppedShare(env, share, record => {
+        this.#options.inventory.upsertRecord(record)
+        this.#options.workspace.reconcileFromRetained(retainedSnapshot(record, false))
+        if (record.backend === 'opfs') this.#options.refreshStorageEstimate()
+        this.#options.publish()
+      })
+    }).catch((error: unknown) => {
+      emitOutputTrace(this.#options.outputTrace, 'cleanup', {
+        share_instance_id: share.descriptor?.shareInstanceId, evidence: share.evidence,
+        transition: 'scan_failed', error_class: classifyNativeError(error),
+      })
+    })
   }
 
   runContinue(
@@ -163,6 +189,14 @@ export class RetainedTaskActions {
       let sessionInput: SessionRunInput
       try {
         const selection = policyFromSelectionSpec(task.selection)
+        if (this.#options.outputTrace?.current && task.selection.rules.length > 0) {
+          const targets = task.selection.rules.filter(rule => rule.selected)
+          emitOutputTrace(this.#options.outputTrace, 'continuation', {
+            task_id: taskId, backend: diagnosticBackendName(task.backend), transition: 'selection_restored',
+            selected_targets: targets.length,
+            hinted_targets: targets.filter(rule => selection.parentAncestryHint(rule.id) !== undefined).length,
+          })
+        }
         sessionInput = {
           transferToken: token,
           joined,
@@ -257,6 +291,7 @@ export class RetainedTaskActions {
     if (this.#options.isDisposed()) return
     this.#options.execution.releaseTransferIfOwned(token)
     if (isNotFoundError(error)) this.#options.inventory.removeTask(taskId)
+    if (isQuotaExceededError(error)) this.#options.refreshStorageEstimate()
     this.#options.publish()
     await this.#options.inventory.refreshAll()
     const mapped = error instanceof TaskBusyError ? new ReceiveBlockedError('activeInAnotherTab') : error

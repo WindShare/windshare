@@ -103,7 +103,7 @@ func newRetainedCandidateFixture(t *testing.T, name string, seed byte) retainedC
 
 func listRetainedCandidate(t *testing.T, fixture retainedCandidateFixture) *RecoveryAuthority {
 	t.Helper()
-	resume := NewRecoveryAuthority(fixture.root)
+	resume := NewRecoveryAuthority(RecoveryConfig{RootPath: fixture.root})
 	inventory, err := resume.List(context.Background())
 	summaries := inventory.Summaries()
 	if err != nil || inventory.Status() != RecoveryListReady ||
@@ -122,7 +122,7 @@ func reopenRetainedCandidateOutput(t *testing.T, fixture retainedCandidateFixtur
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reopened.BindDestination(ctx); err != nil {
+	if err := reopened.PrepareDestination(ctx); err != nil {
 		t.Fatalf("reopen bind = %v", err)
 	}
 	lookup, err := reopened.SelectOperation(ctx, fixture.intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -189,7 +189,7 @@ func discardRetainedCandidate(t *testing.T, resume *RecoveryAuthority, operation
 		exactSummaries[0].OperationID() != operation || exactSummaries[0].State() != RecoveryOperationResumable {
 		t.Fatalf("exact pre-discard snapshot = (%+v, %v)", exact, err)
 	}
-	discarded, err := resume.Discard(context.Background(), operation)
+	discarded, err := resume.Discard(context.Background(), operation, receivecontract.DiscardAllowProgressLoss)
 	if err != nil || discarded.State() != RecoveryOperationDiscarded || discarded.OperationID() != operation {
 		t.Fatalf("exact discard = (%+v, %v)", discarded, err)
 	}

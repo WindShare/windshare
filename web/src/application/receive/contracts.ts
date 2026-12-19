@@ -1,4 +1,8 @@
-import type { ArtifactOffers, ReceiveOperationDisplay, SaveBackendKind } from '../../output/model'
+import type { FrozenSelectionPolicy } from '../../catalog/selection'
+import type { ArtifactChoice, ArtifactOffers, ReceiveOperationDisplay, SaveBackendKind, SingleFileArchiveOffer } from '../../output/model'
+import type { SelectionShape } from '../../transfer/discovery'
+import type { SelectionSpec } from '../../transfer/selection'
+import type { JoinedBrowserShare } from '../browser-share/gateway'
 import type { TransferProgress } from '../../transfer/progress'
 import type {
   ReceiveLifecycleState,
@@ -86,6 +90,16 @@ export const EMPTY_RETAINED_INVENTORY: RetainedInventorySnapshot = Object.freeze
   pending: null,
 })
 
+export interface DownloadLaunchRequest {
+  readonly joined: JoinedBrowserShare
+  readonly choice: ArtifactChoice
+  readonly shape: SelectionShape
+  readonly spec: SelectionSpec
+  readonly selection: FrozenSelectionPolicy
+  readonly key: string
+  readonly display: ReceiveOperationDisplay | undefined
+}
+
 export interface ActiveActivationSnapshot {
   readonly kind: 'waiting-picker' | 'committing'
   readonly choiceId: string
@@ -96,6 +110,7 @@ export interface ActiveActivationSnapshot {
 export interface ReceiveRuntimeSnapshot {
   readonly offers: ArtifactOffers | null
   readonly capabilitiesState: BrowserCapabilitiesState
+  readonly shortcutArchive: ((name: string, fileBytes: bigint) => SingleFileArchiveOffer | null) | null
   readonly activation: ActiveActivationSnapshot | null
   readonly activeTaskId: string | null
   readonly activeSingleFileId: string | null
@@ -127,9 +142,12 @@ export type PreviewTraceEvent = Readonly<{
   error: unknown
 }>
 
+export type JoinTransition = 'started' | 'joined' | 'failed' | 'stale_replacement'
+  | 'restored_after_failure' | 'restored_after_cancel'
+
 export type ReceiverTraceEvent =
   | PreviewTraceEvent
-  | Readonly<{ name: 'join_transition'; transition: 'started' | 'joined' | 'failed' | 'stale_replacement' }>
+  | Readonly<{ name: 'join_transition'; transition: JoinTransition; joinSessionId: number }>
   | Readonly<{
       name: 'receiver_experience'
       transition: 'task'

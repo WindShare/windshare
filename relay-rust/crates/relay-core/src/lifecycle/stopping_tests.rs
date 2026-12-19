@@ -29,7 +29,7 @@ pub(super) fn authority(fixture: &Fixture, connection: ConnectionRef) -> StopAut
     );
     assert!(matches!(
         handshake.admit(Admission::Stop, seed, at),
-        Step::SendChallenge(_)
+        ChallengeStep::SendChallenge(_)
     ));
     match handshake.receive(&bytes(&vector.stop_proof_b64), fixture.at) {
         Step::Complete(Outcome::Stop(authority)) => authority,
@@ -120,11 +120,17 @@ fn stopped_waits_for_recording_exact_retirement_and_final_durability() {
         StopCleanup::Owner(published.owner.connection())
     );
     assert_eq!(pending.id().connection(), connection(2, 1));
-    assert_eq!(pending.stopped().record(), fixture.stopped());
+    assert_eq!(
+        StopCommit::new(pending, fixture.at).stopped().record(),
+        fixture.stopped()
+    );
     assert_fenced(&fixture, &mut engine, fixture.at);
 
     // Even an otherwise authentic completion cannot skip a prerequisite phase.
-    for premature in [StopWork::Retire(pending), StopWork::Commit(pending)] {
+    for premature in [
+        StopWork::Retire(pending),
+        StopWork::Commit(StopCommit::new(pending, fixture.at)),
+    ] {
         assert_eq!(
             finish(&mut engine, premature, StopResult::Complete, fixture.at),
             Action::Refused(Refusal::StaleOperation)
@@ -139,7 +145,10 @@ fn stopped_waits_for_recording_exact_retirement_and_final_durability() {
         Action::Refused(Refusal::StaleOperation)
     );
     let commit = advance(&mut engine, retire, fixture.at);
-    assert_eq!(commit, StopWork::Commit(pending));
+    assert_eq!(
+        commit,
+        StopWork::Commit(StopCommit::new(pending, fixture.at))
+    );
     assert_fenced(&fixture, &mut engine, fixture.at);
     let ack = complete(&mut engine, commit, fixture.at);
     let vector: StopVector = session_case("fresh-relay-registration-proof");
@@ -197,7 +206,7 @@ fn uncertainty_at_each_phase_keeps_the_same_irreversible_obligation() {
 }
 
 #[test]
-fn stop_owns_expired_reservation_cleanup_and_rejects_delayed_uploads() {
+fn stop_fences_live_reservations_and_preserves_expired_reservation_cleanup() {
     let fixture = Fixture::new();
     for at_deadline in [false, true] {
         let mut engine = fixture.engine();
@@ -209,8 +218,17 @@ fn stop_owns_expired_reservation_cleanup_and_rejects_delayed_uploads() {
             fixture.at
         };
         let upload = fixture.authenticate(reservation);
-        let work = stop(&fixture, &mut engine, at);
-        assert_eq!(work.pending().cleanup(), StopCleanup::Reservation(id));
+        if at_deadline {
+            let effects = engine.handle(stop_event(&fixture, connection(2, 1)), at);
+            assert_eq!(effects.expiration, Some(Expiration::Released(id)));
+            assert_eq!(effects.action, Action::Refused(Refusal::NotFound));
+            assert_eq!(engine.phase(), Phase::Vacant);
+        } else {
+            let work = stop(&fixture, &mut engine, at);
+            assert_eq!(work.pending().cleanup(), StopCleanup::Reservation(id));
+            complete(&mut engine, work, at);
+            assert_eq!(engine.phase(), Phase::Stopped);
+        }
         assert_eq!(
             engine.handle(Event::Publish(upload), at).action,
             Action::Refused(Refusal::StaleOperation)
@@ -227,8 +245,6 @@ fn stop_owns_expired_reservation_cleanup_and_rejects_delayed_uploads() {
                 .action,
             Action::Refused(Refusal::StaleOperation)
         );
-        complete(&mut engine, work, at);
-        assert_eq!(engine.phase(), Phase::Stopped);
     }
 }
 
@@ -299,34 +315,40 @@ fn stop_supersedes_pending_registration_even_at_its_deadline() {
 }
 
 #[test]
-fn absent_and_grace_routes_stop_permanently_even_at_the_grace_boundary() {
+fn vacant_and_lapsed_routes_never_start_stop_work() {
     let fixture = Fixture::new();
-    for grace in [false, true] {
+    let mut engine = fixture.engine();
+    let absent = engine.handle(stop_event(&fixture, connection(2, 1)), fixture.at);
+    assert_eq!(absent.action, Action::Refused(Refusal::NotFound));
+    assert_eq!(absent.expiration, None);
+    assert_eq!(engine.last_sequence, 0);
+
+    for expired in [false, true] {
         let mut engine = fixture.engine();
-        let at = if grace {
-            let published = fixture.register(&mut engine);
-            let Action::Detached(route) = engine
-                .handle(
-                    Event::OwnerDisconnected(published.owner.connection()),
-                    fixture.at,
-                )
-                .action
-            else {
-                panic!("grace");
-            };
-            route.deadline()
-        } else {
-            fixture.at
+        let published = fixture.register(&mut engine);
+        let Action::Detached(route) = engine
+            .handle(
+                Event::OwnerDisconnected(published.owner.connection()),
+                fixture.at,
+            )
+            .action
+        else {
+            panic!("grace")
         };
-        let work = stop(&fixture, &mut engine, at);
-        assert_eq!(work.pending().cleanup(), StopCleanup::None);
-        complete(&mut engine, work, at);
-        let later = at.saturating_add(Duration::from_secs(600));
-        assert_eq!(engine.handle(Event::Tick, later).expiration, None);
-        assert_eq!(
-            engine.handle(fixture.reserve_event(later), later).action,
-            Action::Refused(Refusal::Stopped)
-        );
+        if expired {
+            let effects = engine.handle(stop_event(&fixture, connection(2, 1)), route.deadline());
+            assert_eq!(
+                effects.expiration,
+                Some(Expiration::Lapsed(published.route))
+            );
+            assert_eq!(effects.action, Action::Refused(Refusal::NotFound));
+            assert_eq!(engine.phase(), Phase::Vacant);
+        } else {
+            let at = UnixMillis(route.deadline().0 - 1);
+            let work = stop(&fixture, &mut engine, at);
+            assert_eq!(work.pending().cleanup(), StopCleanup::None);
+            complete(&mut engine, work, at);
+        }
     }
 }
 
@@ -433,7 +455,7 @@ fn observations_correlate_stop_identity_stage_uncertainty_and_exact_connections(
     assert_eq!(observations.len(), 5);
     assert_eq!(
         observations[0].event,
-        ObservedEvent::Stop(persist.pending().stopped().stop_id())
+        ObservedEvent::Stop(persist.pending().fact.stop_id)
     );
     assert_eq!(
         (observations[0].before, observations[0].after),

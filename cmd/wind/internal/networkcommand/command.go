@@ -33,26 +33,78 @@ type Runner struct {
 	Interactive func() bool
 }
 
-// DoctorSynopsis and SetupSynopsis are the single source of truth for network
-// command lines shared between subcommand usage and top-level wind usage.
-const (
-	DoctorSynopsis = command.Name + " doctor network [--json]"
-	SetupSynopsis  = command.Name + " setup network [--skip|--remove] [--non-interactive] [--json]"
+var (
+	jsonOption           = command.Option{Name: "json"}
+	skipOption           = command.Option{Name: "skip"}
+	removeOption         = command.Option{Name: "remove"}
+	nonInteractiveOption = command.Option{Name: "non-interactive"}
 )
+
+func DoctorSynopsis() string {
+	return command.Name + " doctor network [" + jsonOption.Syntax() + "]"
+}
+
+func SetupSynopsis() string {
+	return command.Name + " setup network [" + skipOption.Syntax() + "|" + removeOption.Syntax() +
+		"] [" + nonInteractiveOption.Syntax() + "] [" + jsonOption.Syntax() + "]"
+}
 
 func networkUsage(cmd string) string {
 	switch cmd {
 	case "doctor":
-		return "Usage: " + DoctorSynopsis
+		return "Usage: " + DoctorSynopsis()
 	case "setup":
-		return "Usage: " + SetupSynopsis
+		return "Usage: " + SetupSynopsis()
 	default:
-		return "Usage:\n  " + DoctorSynopsis + "\n  " + SetupSynopsis
+		return "Usage:\n  " + DoctorSynopsis() + "\n  " + SetupSynopsis()
 	}
 }
 
+// DoctorCommand returns the doctor command node sharing execution dispatch and
+// help routing without inspecting host firewall state on help requests.
+func (runner Runner) DoctorCommand() command.Node {
+	return runner.command("doctor")
+}
+
+// SetupCommand returns the setup command node sharing execution dispatch and
+// help routing without mutating host firewall state on help requests.
+func (runner Runner) SetupCommand() command.Node {
+	return runner.command("setup")
+}
+
+func (runner Runner) command(cmd string) command.Node {
+	return command.Group(command.GroupSpec{
+		Name:        cmd,
+		UnknownNoun: "target",
+		Output:      runner.Output,
+		Usage:       func() { command.WriteLines(runner.Output, networkUsage(cmd)) },
+		Subcommands: []command.Node{
+			command.Leaf(command.LeafSpec{
+				Name: "network",
+				Run: func(ctx context.Context, args []string) command.ExitCode {
+					return runner.runNetworkTarget(ctx, cmd, args)
+				},
+			}),
+		},
+	})
+}
+
 func (runner Runner) Run(ctx context.Context, cmd string, args []string) command.ExitCode {
-	options, err := parseNetworkArgs(cmd, args)
+	switch cmd {
+	case "doctor":
+		return runner.DoctorCommand().Execute(ctx, args)
+	case "setup":
+		return runner.SetupCommand().Execute(ctx, args)
+	default:
+		return runner.reportParseError(cmd, networkParseError{
+			label: command.Name,
+			cause: fmt.Errorf("unknown command %q", command.RedactCommandToken(cmd)),
+		})
+	}
+}
+
+func (runner Runner) runNetworkTarget(ctx context.Context, cmd string, args []string) command.ExitCode {
+	options, err := parseNetworkTargetArgs(cmd, args)
 	if err != nil {
 		return runner.reportParseError(cmd, err)
 	}
@@ -164,35 +216,17 @@ func (runner Runner) reportParseError(cmd string, err error) command.ExitCode {
 	return command.ParseExitCode(err)
 }
 
-func parseNetworkArgs(cmd string, args []string) (networkOptions, error) {
+func parseNetworkTargetArgs(cmd string, args []string) (networkOptions, error) {
 	var options networkOptions
-	if cmd != "doctor" && cmd != "setup" {
-		return options, networkParseError{
-			label: command.Name,
-			cause: fmt.Errorf("unknown command %q", command.RedactToken(cmd)),
-		}
-	}
-	if len(args) == 0 {
-		return options, networkParseError{}
-	}
-	if command.IsHelpToken(args[0]) {
-		return options, command.ErrHelp
-	}
-	if args[0] != "network" {
-		return options, networkParseError{
-			label: cmd,
-			cause: fmt.Errorf("unknown target %q", command.RedactToken(args[0])),
-		}
-	}
 	label := cmd + " network"
 	flags := command.NewFlagSet(label)
-	flags.BoolVar(&options.jsonOutput, "json", false, "write the executable rule inspection as JSON")
+	flags.BoolVar(&options.jsonOutput, false, jsonOption)
 	if cmd == "setup" {
-		flags.BoolVar(&options.skip, "skip", false, "save the preference to stop reminders")
-		flags.BoolVar(&options.remove, "remove", false, "remove only this executable's WindShare rules")
-		flags.BoolVar(&options.noninteractive, "non-interactive", false, "never request elevation")
+		flags.BoolVar(&options.skip, false, skipOption)
+		flags.BoolVar(&options.remove, false, removeOption)
+		flags.BoolVar(&options.noninteractive, false, nonInteractiveOption)
 	}
-	if err := command.ParseNoPositionals(flags, args[1:]); err != nil {
+	if err := command.ParseNoPositionals(flags, args); err != nil {
 		if errors.Is(err, command.ErrHelp) {
 			return options, command.ErrHelp
 		}

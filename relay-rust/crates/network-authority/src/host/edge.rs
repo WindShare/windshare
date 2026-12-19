@@ -60,7 +60,7 @@ pub async fn fetch(request: Request, env: Env, _context: Context) -> Result<Resp
         }
         if !matches!(
             request.path().as_str(),
-            "/v1/node/usage" | "/v1/node/restrictions"
+            "/v1/node/usage" | "/v1/node/blocks" | "/v1/node/revocations"
         ) && request
             .headers()
             .get("Content-Type")?

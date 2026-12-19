@@ -1,8 +1,23 @@
 import type { ArtifactKind } from '../../transfer/selection'
+import type { FileDownloadPolicy, SingleFileArchive } from '../model/offers'
 
 export const ORIGINAL_FILE_MEDIA_TYPE = 'application/octet-stream'
 export const ZIP_ARCHIVE_MEDIA_TYPE = 'application/zip'
 export const OBJECT_URL_LEASE_MILLISECONDS = 60_000
+
+const ANDROID_PACKAGE_EXTENSION = '.apk'
+const MI_BROWSER = /\bMi(?:ui)?Browser\//i
+
+export function browserHandoffProfile(userAgent = ''): Pick<FileDownloadPolicy, 'preferredPackaging'> {
+  // Mi Browser can delegate APKs to a separate app that cannot fetch a page's blob URL.
+  return MI_BROWSER.test(userAgent) ? { preferredPackaging: 'apk-zip' } : {}
+}
+
+export function singleFileArchive(name: string): SingleFileArchive | null {
+  if (!name.toLowerCase().endsWith(ANDROID_PACKAGE_EXTENSION)) return null
+  const stem = name.slice(0, -ANDROID_PACKAGE_EXTENSION.length) || name
+  return Object.freeze({ kind: 'apk-zip', name: `${stem}.zip` })
+}
 
 export interface BrowserDownloadWindow {
   readonly URL?: Pick<typeof URL, 'createObjectURL' | 'revokeObjectURL'>

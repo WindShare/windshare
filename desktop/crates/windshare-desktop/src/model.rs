@@ -165,7 +165,7 @@ pub enum Action {
     ShareAgain(usize),
     ConfigureShare(usize),
     ChooseShareRelays(usize),
-    OpenAccount,
+    OpenAccount(crate::account::AccountEntry),
     ReloadAccountSelection,
     DismissCommunityNotice,
     SettingsSection(SettingsSection),

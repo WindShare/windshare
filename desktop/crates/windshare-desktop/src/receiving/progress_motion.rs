@@ -121,9 +121,7 @@ impl TransferPresentationState {
     pub fn should_show_eta(&self, transfer: &ReceiveTransfer, now: Instant) -> bool {
         if transfer.state != ReceiveTransferState::Downloading
             || transfer.external_running
-            || !transfer.discovery_complete
             || transfer.bytes_per_second == 0
-            || transfer.discovered_bytes <= transfer.completed_bytes
         {
             return false;
         }
@@ -137,10 +135,11 @@ impl TransferPresentationState {
         if now.saturating_duration_since(since) < ETA_MIN_DOWNLOAD_DURATION {
             return false;
         }
-        let remaining = transfer
-            .discovered_bytes
-            .saturating_sub(transfer.completed_bytes);
-        remaining.div_ceil(transfer.bytes_per_second) >= ETA_MIN_REMAINING_SECS
+        transfer
+            .remaining_transfer_bytes()
+            .is_some_and(|remaining| {
+                remaining.div_ceil(transfer.bytes_per_second) >= ETA_MIN_REMAINING_SECS
+            })
     }
 }
 

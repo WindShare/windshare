@@ -1,4 +1,4 @@
-//! Events and host effects of share ownership and permanent retirement.
+//! Events and host effects of share ownership and revocation.
 
 use crate::{
     clock::UnixMillis,
@@ -76,13 +76,12 @@ pub enum Event<'f> {
         /// Only proof authentication can mint this authority.
         authority: StopAuthority,
     },
-    /// Reports evidence for the exact requested STOP step. Out-of-order and
-    /// stale completions cannot advance the transaction.
     /// Service administration can terminate only this credential's attributed share.
     Terminate {
         credential: [u8; 16],
         stop_id: crate::identifiers::StopId,
     },
+    /// Only the exact outstanding step may advance the transaction.
     StopFinished {
         /// Copy the work from `Action::Stop`, never look it up after an await.
         work: StopWork,
@@ -129,14 +128,13 @@ pub enum Refusal {
     SequenceExhausted,
     /// The reservation, transaction or owner is no longer current.
     StaleOperation,
-    /// No route exists: a receiver arrived before a share was reserved, or an
-    /// authenticated resume found nothing to resume.
+    /// No route exists for a JOIN, authenticated RESUME or signed STOP.
     NotFound,
     /// A receiver or resume must wait for publication.
     Starting,
     /// A receiver must wait for the grace route's sender to resume.
     SenderDetached,
-    /// The share instance was permanently stopped.
+    /// The relay is revoking the route or still retains its receipt.
     Stopped,
     /// The share holds a registration other than the one the resume names.
     ResumeMismatch,
@@ -197,10 +195,12 @@ pub enum Action<'f> {
     /// Execute this STOP phase and report its exact work through
     /// `Event::StopFinished`. No phase authorizes a reply.
     Stop(StopWork),
-    /// Permanent revocation, queue discard and publication quiescence are durable.
+    /// Route revocation, queue discard and publication quiescence are durable.
     /// Send STOPPED only to this generation; retry recovers a lost response.
     /// Submitted delivery occupancy remains the independent ledger's responsibility.
     Stopped(StopAcknowledgement),
+    /// Restore found an expired receipt. Delete only this exact record.
+    RemoveStopped(super::StoppedShare),
     /// Lifecycle permits receiver admission using these exact host resources.
     JoinReady(PublishedRegistration),
     /// Install this session and deliver the owner's sealed descriptor. Any failed
@@ -230,6 +230,8 @@ pub enum Expiration {
     /// If the delete fails, restore the share from storage, which lapses the
     /// stored route again instead of leaving it to block a new publication.
     Lapsed(PublishedRoute),
+    /// Retention elapsed. Delete only this receipt before a new publication.
+    Stopped(super::StoppedShare),
 }
 
 /// One event may expire an older attempt before deciding on the current input.

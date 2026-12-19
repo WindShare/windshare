@@ -16,7 +16,7 @@ import {
   type CatalogPage,
   type ShareDescriptor,
 } from '../../src/catalog/records'
-import { frozenSelectionPolicy, SelectionPolicy, type FrozenSelectionPolicy } from '../../src/catalog/selection'
+import { frozenSelectionPolicy, SelectionPolicy } from '../../src/catalog/selection'
 import { RemoteOperationError } from '../../src/content/session-operations'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
 import { RELAY_ERROR } from '../../src/transport/relay/protocol'
@@ -378,25 +378,10 @@ describe('selection shape probing and progressive discovery', () => {
       },
     ]])
     const moved = tree.entry(42)
-    const basePolicy = frozenSelectionPolicy(false, [{
-      kind: 'file',
-      id: moved.id.slice(),
-      selected: true,
+    const staleHintPolicy = frozenSelectionPolicy(false, [{
+      kind: 'file', id: moved.id, selected: true,
+      parentAncestry: [tree.rootIdText, tree.entry(40).idText],
     }])
-    const staleHintPolicy: FrozenSelectionPolicy = Object.freeze<FrozenSelectionPolicy>({
-      defaultSelected: basePolicy.defaultSelected,
-      canonicalRules: basePolicy.canonicalRules,
-      draftRules: Object.freeze([{
-        kind: 'file' as const,
-        id: moved.id.slice(),
-        selected: true,
-        ancestry: Object.freeze([tree.rootIdText, tree.entry(40).idText]),
-      }]),
-      selected: (entry, ancestry) => basePolicy.selected(entry, ancestry),
-      directorySelected: (dirId, ancestry) => basePolicy.directorySelected(dirId, ancestry),
-      decision: (entry, ancestry) => basePolicy.decision(entry, ancestry),
-      shouldDiscover: (dirId, ancestry) => basePolicy.shouldDiscover(dirId, ancestry),
-    })
 
     const shape = await inspectSelectionShape(tree.descriptor, tree.catalog, staleHintPolicy, new AbortController().signal)
     expect(shape).toEqual({

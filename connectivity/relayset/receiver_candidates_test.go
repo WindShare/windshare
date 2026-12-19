@@ -13,6 +13,21 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
+func testCandidateDiscovery(resolve func(context.Context) ([]string, error)) CandidateDiscovery {
+	var additional []string
+	var pending *PendingDiscovery
+	pending = &PendingDiscovery{Refresh: func(ctx context.Context) error {
+		endpoints, err := resolve(ctx)
+		additional = endpoints
+		pending = nil
+		if err != nil {
+			pending = &PendingDiscovery{Cause: err}
+		}
+		return err
+	}}
+	return func() ([]string, *PendingDiscovery) { return additional, pending }
+}
+
 func TestReceiverExpandsAliasesWithoutBlockingKnownDialAndOwnsCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -22,14 +37,14 @@ func TestReceiverExpandsAliasesWithoutBlockingKnownDialAndOwnsCancellation(t *te
 	raw[0] = 1
 	set, err := NewReceiver(ctx, ReceiverConfig{Receiver: liveshare.ReceiverConfig{Capacity: testReceiveCapacity(t),
 		Capability: link.Link{ShareID: base64.RawURLEncoding.EncodeToString(raw), Relays: []string{"https://known.example"}}},
-		ResolveEndpoints: func(ctx context.Context) ([]string, error) {
+		Discovery: testCandidateDiscovery(func(ctx context.Context) ([]string, error) {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-refresh:
 				return []string{"https://known.example/", "https://resolved.example"}, nil
 			}
-		},
+		}),
 		Dial: func(ctx context.Context, config relayv2.ReceiverConfig) (ReceiverConnection, error) {
 			dialed <- config.RelayBaseURL
 			<-ctx.Done()
@@ -76,7 +91,7 @@ func TestExpandedEndpointsShareThePublishedLimit(t *testing.T) {
 	if _, err := mergeEndpoints(nil, []string{"invalid"}); err == nil {
 		t.Fatal("invalid expanded endpoint")
 	}
-	if err := validateReceiverCandidates(ReceiverConfig{ResolveEndpoints: func(context.Context) ([]string, error) { return nil, nil }}); err != nil {
+	if err := validateReceiverCandidates(ReceiverConfig{Discovery: func() ([]string, *PendingDiscovery) { return nil, &PendingDiscovery{} }}); err != nil {
 		t.Fatal("alias-only link", err)
 	}
 }

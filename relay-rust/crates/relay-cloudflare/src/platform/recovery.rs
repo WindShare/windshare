@@ -20,16 +20,29 @@ pub struct Ready {
     pub database: Database,
 }
 
-pub fn restore(state: &State, route: Option<&config::Route>) -> Result<Ready> {
+pub fn restore(state: &State, route: Option<&config::Route>) -> Result<Option<Ready>> {
     let database = Database::open(state)?;
     let existing = database.get::<Image>(IMAGE)?;
     let mut image = if let Some(image) = &existing {
         image.clone()
     } else {
-        ensure!(
-            state.get_websockets().is_empty(),
-            "identity missing with surviving sockets"
-        );
+        // Handshakes cannot survive hibernation without a committed registration.
+        // A pristine object has no state to restore, even on a late alarm/close.
+        if database.has_schema() {
+            ensure!(
+                state.get_websockets().is_empty(),
+                "identity missing with surviving sockets"
+            );
+            ensure!(
+                database.route_absent()?,
+                "identity missing with stored authority"
+            );
+        } else {
+            for ws in state.get_websockets().iter().filter(|ws| io::is_open(ws)) {
+                api(ws.close(Some(1012), Some("handshake interrupted")))?;
+            }
+        }
+        let Some(route) = route else { return Ok(None) };
         database.new_image(route)?
     };
     let identity = image.identity(io::incarnation()?)?;
@@ -79,13 +92,10 @@ pub fn restore(state: &State, route: Option<&config::Route>) -> Result<Ready> {
         },
         observer,
     )?;
-    if existing.is_none() {
-        host.database.put(IMAGE, host.image)?;
-    }
-    Ok(Ready {
+    Ok(Some(Ready {
         runtime,
         image,
         identity,
         database,
-    })
+    }))
 }

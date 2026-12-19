@@ -23,7 +23,7 @@ func TestPortablePublicationCollisionRetainsDiscardAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := authority.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -62,8 +62,8 @@ func TestPortablePublicationCollisionRetainsDiscardAuthority(t *testing.T) {
 	}
 
 	// Discard must delete only private staged data and preserve the user's colliding file.
-	recoveryAuthority := NewRecoveryAuthority(root)
-	result, err := recoveryAuthority.Discard(ctx, intent.OperationID())
+	recoveryAuthority := NewRecoveryAuthority(RecoveryConfig{RootPath: root})
+	result, err := recoveryAuthority.Discard(ctx, intent.OperationID(), receivecontract.DiscardAllowProgressLoss)
 	if err != nil || result.State() != RecoveryOperationDiscarded {
 		t.Fatalf("discard after publication collision: %v %v", result.State(), err)
 	}
@@ -88,7 +88,7 @@ func TestPortableResumePreflightCollisionRetainsDiscardAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := authority.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -118,8 +118,8 @@ func TestPortableResumePreflightCollisionRetainsDiscardAuthority(t *testing.T) {
 	}
 
 	// Discard must delete only private staged data and preserve the user's colliding file.
-	recoveryAuthority := NewRecoveryAuthority(root)
-	result, err := recoveryAuthority.Discard(ctx, intent.OperationID())
+	recoveryAuthority := NewRecoveryAuthority(RecoveryConfig{RootPath: root})
+	result, err := recoveryAuthority.Discard(ctx, intent.OperationID(), receivecontract.DiscardAllowProgressLoss)
 	if err != nil || result.State() != RecoveryOperationDiscarded {
 		t.Fatalf("discard after preflight collision: %v %v", result.State(), err)
 	}

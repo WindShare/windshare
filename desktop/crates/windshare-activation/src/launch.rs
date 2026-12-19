@@ -7,6 +7,15 @@ use std::{
 mod invocation;
 pub use invocation::{Invocation, LaunchOrigin};
 
+/// Opening the bundle on behalf of a command changes who reports startup
+/// errors, while the new process still participates in desktop election.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupReporter {
+    Local(LaunchOrigin),
+    #[cfg(any(target_os = "macos", test))]
+    Launcher(crate::macos::FailureEndpoint),
+}
+
 pub enum Launch {
     Application {
         activation: Activation,
@@ -41,13 +50,30 @@ enum StandardArgsState {
     // `--dispatch` or leaving an unreachable `Ok` branch in `parse_standard`.
     MalformedDispatch(ParseError),
     Arguments(Vec<OsString>),
+    #[cfg(any(target_os = "macos", test))]
+    Bundle {
+        launcher: crate::macos::FailureEndpoint,
+        compact: bool,
+    },
 }
 
 impl StandardArgs {
+    pub const fn reporter(&self, origin: LaunchOrigin) -> StartupReporter {
+        #[cfg(any(target_os = "macos", test))]
+        if matches!(origin, LaunchOrigin::Desktop)
+            && let StandardArgsState::Bundle { launcher, .. } = self.state
+        {
+            return StartupReporter::Launcher(launcher);
+        }
+        StartupReporter::Local(origin)
+    }
+
     pub fn kind(&self) -> LaunchKind {
         match &self.state {
             StandardArgsState::MalformedDispatch(error) => error.kind,
             StandardArgsState::Arguments(arguments) => classify(arguments),
+            #[cfg(any(target_os = "macos", test))]
+            StandardArgsState::Bundle { .. } => LaunchKind::UserFacing,
         }
     }
 
@@ -58,6 +84,11 @@ impl StandardArgs {
         match self.state {
             StandardArgsState::MalformedDispatch(error) => Err(error),
             StandardArgsState::Arguments(arguments) => parse_standard(arguments, cwd),
+            #[cfg(any(target_os = "macos", test))]
+            StandardArgsState::Bundle { compact, .. } => Ok(Launch::Application {
+                activation: Activation::ShowWindow,
+                compact,
+            }),
         }
     }
 }
@@ -125,6 +156,12 @@ const FILE_MANAGER_NON_LOCAL_ERROR: &str = "One or more selected items are not l
 /// stay on [`StartupMode::Standard`] so they receive normal logged error reporting.
 pub fn inspect(arguments: impl IntoIterator<Item = OsString>) -> StartupMode {
     let arguments = filter_platform_args(arguments);
+    #[cfg(any(target_os = "macos", test))]
+    if let Some((launcher, compact)) = crate::macos::FailureEndpoint::parse(&arguments) {
+        return StartupMode::Standard(StandardArgs {
+            state: StandardArgsState::Bundle { launcher, compact },
+        });
+    }
     if let Some((first, rest)) = arguments.split_first()
         && first == "--dispatch"
     {
@@ -243,6 +280,12 @@ struct UiFlags {
 }
 
 fn parse_standard(arguments: Vec<OsString>, cwd: &Path) -> Result<Launch, ParseError> {
+    #[cfg(target_os = "linux")]
+    if let [mode, selection @ ..] = arguments.as_slice()
+        && mode == "--nautilus-share"
+    {
+        return nautilus_share(selection).map_err(ParseError::user_facing);
+    }
     let mut arguments = arguments.into_iter().peekable();
     if let Some(diagnostic) = arguments
         .peek()
@@ -331,6 +374,47 @@ fn share_launch(
     let roots = arguments
         .map(|path| absolute(PathBuf::from(path), cwd, source))
         .collect::<Result<Vec<_>, _>>()?;
+    selection_launch(source, roots, flags.compact)
+}
+
+#[cfg(target_os = "linux")]
+fn nautilus_share(arguments: &[OsString]) -> Result<Launch, String> {
+    use crate::file_url::{SelectionUrlError, local_file_path};
+
+    const INVALID_SELECTION: &str =
+        "Could not read the selection from Files. Select local files or folders and try again.";
+    let [list] = arguments else {
+        return Err(INVALID_SELECTION.into());
+    };
+    let list = list.to_str().ok_or(INVALID_SELECTION)?;
+    // Only the URI list escapes embedded newlines. Split before decoding and
+    // consume just the final delimiter so a missing item rejects the whole batch.
+    let roots = list
+        .split_terminator('\n')
+        .enumerate()
+        .map(|(index, uri)| {
+            local_file_path(uri).map_err(|error| {
+                tracing::warn!(
+                    event = "activation.nautilus_selection_rejected",
+                    session = std::process::id(),
+                    index,
+                    reason = error.reason(),
+                );
+                match error {
+                    SelectionUrlError::NonLocal => FILE_MANAGER_NON_LOCAL_ERROR,
+                    _ => INVALID_SELECTION,
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    selection_launch(EntrySource::FileManager, roots, false)
+}
+
+fn selection_launch(
+    source: EntrySource,
+    roots: Vec<PathBuf>,
+    compact: bool,
+) -> Result<Launch, String> {
     // File managers using unquoted `%F` (such as Thunar) expand to zero arguments
     // when none of the selected items resolve to a local filesystem path.
     if roots.is_empty() && source == EntrySource::FileManager {
@@ -340,7 +424,7 @@ fn share_launch(
     intent.validate().map_err(|error| error.to_string())?;
     Ok(Launch::Application {
         activation: Activation::ShareSelection(intent),
-        compact: flags.compact,
+        compact,
     })
 }
 

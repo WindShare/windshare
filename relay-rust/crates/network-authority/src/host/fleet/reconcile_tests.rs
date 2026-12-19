@@ -32,20 +32,15 @@ impl Store for SharedStore {
         self.0.borrow_mut().delete(key)
     }
 
+    fn delete_range(&mut self, start: &str, end: &str) -> Result<()> {
+        self.0.borrow_mut().delete_range(start, end)
+    }
     fn prune_registration_proofs(&mut self, kind: ProofKind, now: u64) -> Result<()> {
         self.0.borrow_mut().prune_registration_proofs(kind, now)
     }
 
     fn prune_rate_limits(&mut self, now: u64) -> Result<()> {
         self.0.borrow_mut().prune_rate_limits(now)
-    }
-
-    fn reports_after(
-        &self,
-        after: Option<crate::ReportPosition>,
-        limit: usize,
-    ) -> Result<Vec<crate::Report>> {
-        self.0.borrow().reports_after(after, limit)
     }
 
     fn scan_after(

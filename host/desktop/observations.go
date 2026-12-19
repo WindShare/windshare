@@ -47,6 +47,76 @@ func (a *Application) observe(operationID string, task shareTask) {
 	}
 }
 
+func (a *Application) observeReceiveSession(rec *receiveSessionRecord, handle receiveSessionHandle) {
+	defer a.readers.Done()
+	events := handle.Observations()
+	changed := handle.Changes()
+	snap := handle.Snapshot()
+	a.mu.Lock()
+	a.applyReceiveSessionSnapshotLocked(rec, snap)
+	a.snapshotLocked()
+	a.mu.Unlock()
+
+	for snap.Result == nil || events != nil {
+		if snap.Result != nil {
+			changed = nil
+		}
+		select {
+		case <-changed:
+			changed = handle.Changes()
+			snap = handle.Snapshot()
+			a.mu.Lock()
+			a.applyReceiveSessionSnapshotLocked(rec, snap)
+			a.snapshotLocked()
+			a.mu.Unlock()
+		case record, ok := <-events:
+			if !ok {
+				events = nil
+			} else {
+				a.logObservation(rec.id, record)
+			}
+		}
+	}
+	if a.deps.addDropped != nil && snap.Result != nil {
+		a.deps.addDropped(snap.Result.Observations.CapacityDropped)
+	}
+}
+
+func (a *Application) observeReceiveTask(tr *receiveTransferRecord, handle receiveTaskHandle) {
+	defer a.readers.Done()
+	events := handle.Observations()
+	changed := handle.Changes()
+	snap := handle.Snapshot()
+	a.mu.Lock()
+	a.applyReceiveTaskSnapshotLocked(tr, handle, snap)
+	a.snapshotLocked()
+	a.mu.Unlock()
+
+	for snap.Result == nil || events != nil {
+		if snap.Result != nil {
+			changed = nil
+		}
+		select {
+		case <-changed:
+			changed = handle.Changes()
+			snap = handle.Snapshot()
+			a.mu.Lock()
+			a.applyReceiveTaskSnapshotLocked(tr, handle, snap)
+			a.snapshotLocked()
+			a.mu.Unlock()
+		case record, ok := <-events:
+			if !ok {
+				events = nil
+			} else {
+				a.logObservation(tr.id, record)
+			}
+		}
+	}
+	if a.deps.addDropped != nil && snap.Result != nil {
+		a.deps.addDropped(snap.Result.Observations.CapacityDropped)
+	}
+}
+
 // Engine observations stay in local support logs; control sockets only consume
 // authoritative snapshots.
 func (a *Application) logObservation(operationID string, record engine.Observation) {

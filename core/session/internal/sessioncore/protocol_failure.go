@@ -31,6 +31,8 @@ func RevisionOperationCause(code uint16) (error, bool) {
 		return content.ErrInvalidLease, true
 	case contentflow.RevisionCodeBusy:
 		return content.ErrSourceBusy, true
+	case contentflow.RevisionCodeUnavailable:
+		return content.ErrRevisionUnavailable, true
 	default:
 		return nil, false
 	}

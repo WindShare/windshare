@@ -356,7 +356,7 @@ func TestFormatRetainedProgressMatchesSummaryUnits(t *testing.T) {
 		},
 		{
 			name:     "first pause with nothing saved omits previously delivered clause",
-			progress: transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryOpen, CountersExact: true},
+			progress: transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryOpen, CountersExact: true, Resume: transfer.ResumeProgress{Known: true}},
 			want:     "Saved partials: 0 B.",
 			wantOK:   true,
 		},
@@ -389,7 +389,7 @@ func TestFormatRetainedProgressMatchesSummaryUnits(t *testing.T) {
 			name: "previously delivered empty file is still reported",
 			progress: transfer.ReceiveProgressSnapshot{
 				Discovery: transfer.DiscoveryComplete, FileOutcomes: transfer.FileOutcomeSummary{PreviouslyPublishedFiles: 1},
-				CountersExact: true,
+				PublishedFiles: 1, CountersExact: true,
 			},
 			want:   "Saved partials: 0 B. Previously delivered: 1 file (0 B).",
 			wantOK: true,

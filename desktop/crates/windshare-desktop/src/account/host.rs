@@ -1,6 +1,6 @@
 use super::{
-    AccountDialog, AccountDialogEvent, AccountFormError, AccountOrigin, AccountPage, AccountSource,
-    PreviewAccountEdit, can_register_account,
+    AccountDialog, AccountDialogEvent, AccountEntry, AccountFormError, AccountOrigin, AccountPage,
+    AccountSource, PreviewAccountEdit, RegistrationIntent, can_register_account,
 };
 use crate::{
     desktop::Desktop,
@@ -44,18 +44,33 @@ impl Desktop {
         self.account_ui.inline_feedback(session.model(cx))
     }
 
-    pub fn open_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &self.runtime {
-            session.controller(cx).reload_account_selection();
-        }
-        let Some(page) = self.account_view(cx).map(|view| AccountPage::entry(view).0) else {
+    pub(crate) fn open_account(
+        &mut self,
+        entry: AccountEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.account_view(cx) else {
             return;
         };
-        if page == AccountPage::Overview {
+        // A host update can replace an offer between render and click. Never
+        // reinterpret a click as whichever action became primary in the meantime.
+        if !entry.available(view) {
+            tracing::debug!(
+                event = "desktop.account_entry_superseded",
+                session = std::process::id(),
+                ?entry,
+                state = ?view.status.state,
+                recovery = ?view.status.recovery,
+            );
+            cx.notify();
+            return;
+        }
+        if entry == AccountEntry::Overview {
             self.select_settings_section(SettingsSection::Account, window, cx);
             return;
         }
-        self.open_account_modal(page, window, cx);
+        self.open_account_modal(entry.page(), window, cx);
     }
 
     pub fn open_account_modal(
@@ -73,7 +88,7 @@ impl Desktop {
                 let handoff = self.account_ui.prepare_modal(page, session.model(cx));
                 if let Some(ref handoff) = handoff {
                     tracing::info!(
-                        event = "desktop.account_registration_attached",
+                        event = "desktop.account_request_attached",
                         session = std::process::id(),
                         request_id = handoff.request_id,
                         surface = "modal",
@@ -157,6 +172,7 @@ impl Desktop {
                 self.apply_preview_account_edit(edit.clone(), window, cx);
             }
             AccountDialogEvent::Close => self.close_overlay(window, cx),
+            AccountDialogEvent::ReloadSelection => self.reload_account_selection(cx),
             AccountDialogEvent::PageChanged | AccountDialogEvent::FocusChanged => {
                 let focus = dialog.read(cx).focus_target(cx);
                 window.focus(&focus, cx);
@@ -171,9 +187,8 @@ impl Desktop {
             && let Runtime::Native(session) = &self.runtime
         {
             let host = session.host.clone();
-            let request_id = host.update(cx, |host, cx| {
-                host.submit_account(AccountCommand::Register, cx)
-            });
+            let command = RegistrationIntent::for_view(view).command();
+            let request_id = host.update(cx, |host, cx| host.submit_account(command, cx));
             self.account_ui.track_registration(request_id);
             cx.notify();
         }
@@ -186,15 +201,18 @@ impl Desktop {
     }
 
     pub(crate) fn refresh_account(&mut self, cx: &mut Context<Self>) {
-        if self.account_view(cx).is_some()
+        if let Some(view) = self.account_view(cx)
             && !self.account_busy(cx)
             && let Runtime::Native(session) = &self.runtime
         {
             let host = session.host.clone();
+            let Some(device) = view.status.selected().cloned() else {
+                return;
+            };
             let request_id = host.update(cx, |host, cx| {
                 host.submit_account(AccountCommand::Refresh, cx)
             });
-            self.account_ui.track_refresh(request_id);
+            self.account_ui.track_refresh(request_id, device);
             cx.notify();
         }
     }
@@ -211,7 +229,7 @@ impl Desktop {
             .observe_overlay_dismissed(session.model(cx), settings_visible)
         {
             tracing::info!(
-                event = "desktop.account_registration_observed",
+                event = "desktop.account_request_observed",
                 session = std::process::id(),
                 request_id,
                 settings_visible,
@@ -230,7 +248,7 @@ impl Desktop {
         if on_account_settings {
             if let Some(request_id) = self.account_ui.enter_settings(model) {
                 tracing::info!(
-                    event = "desktop.account_registration_attached",
+                    event = "desktop.account_request_attached",
                     session = std::process::id(),
                     request_id,
                     surface = "settings",
@@ -238,7 +256,7 @@ impl Desktop {
             }
         } else if let Some(request_id) = self.account_ui.leave_settings(model) {
             tracing::info!(
-                event = "desktop.account_registration_backgrounded",
+                event = "desktop.account_request_backgrounded",
                 session = std::process::id(),
                 request_id,
             );
@@ -282,8 +300,8 @@ impl Desktop {
     pub(crate) fn copy_account_uid(&mut self, cx: &Context<Self>) {
         let Some(uid) = self
             .account_view(cx)
-            .map(|view| view.status.account.clone())
-            .filter(|uid| !uid.is_empty())
+            .and_then(|view| view.status.selected())
+            .map(|device| device.account.clone())
         else {
             return;
         };
@@ -317,7 +335,7 @@ impl Desktop {
                     && (viewing_page || viewing_overlay)
                     && self
                         .account_view(cx)
-                        .is_some_and(|view| !view.status.account.is_empty()),
+                        .is_some_and(|view| view.status.selected().is_some()),
             );
         }
     }

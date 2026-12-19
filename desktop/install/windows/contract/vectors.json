@@ -1,0 +1,32 @@
+{
+  "versions": [
+    { "channel": "development", "packageVersion": " 1.2.3.4 ", "expected": "1.2.3.4" },
+    { "channel": "release", "releaseVersion": "v0.2.15", "expected": "0.2.15.0" },
+    { "channel": "release", "releaseVersion": "v1.2.3", "packageVersion": "1.2.3.0", "expected": "1.2.3.0" },
+    { "channel": "release", "packageVersion": "65535.65535.65535.65535", "expected": "65535.65535.65535.65535" },
+    { "channel": "release", "releaseVersion": "v1.2.3", "packageVersion": "1.2.3.4", "expected": null },
+    { "channel": "development", "releaseVersion": "v1.2.3", "expected": null },
+    { "channel": "Release", "packageVersion": "1.2.3.4", "expected": null },
+    { "channel": "", "packageVersion": "1.2.3.4", "expected": null },
+    { "channel": "release", "releaseVersion": "v01.2.3", "expected": null },
+    { "channel": "release", "releaseVersion": "v1.65536.0", "expected": null },
+    { "channel": "release", "packageVersion": "1.2.03.0", "expected": null },
+    { "channel": "release", "packageVersion": "1.2.3.65536", "expected": null },
+    { "channel": "release", "packageVersion": "1.2.3", "expected": null },
+    { "channel": "release", "releaseVersion": "1.2.3", "expected": null },
+    { "channel": "release", "releaseVersion": "v1.2.3.4", "expected": null }
+  ],
+  "generations": [
+    ["1.2.3.0-42-classic", true],
+    ["65535.65535.65535.65535-1-msix", true],
+    ["0.0.0.0-1-manifest", true],
+    ["1.2.3.0-0042-none", true],
+    ["01.2.3.0-42-classic", false],
+    ["1.2.3.00-42-classic", false],
+    ["1.2.65536.0-42-classic", false],
+    ["1.2.3-42-classic", false],
+    ["1.2.3.0--classic", false],
+    ["1.2.3.0-42-sparse-msix", false],
+    ["1.2.3.0-42-none-extra", false]
+  ]
+}

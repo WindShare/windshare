@@ -703,7 +703,7 @@ fn production_sender_issues_full_to_sender_window_and_rejects_ninth_across_hiber
 
 #[test]
 fn seven_concurrent_receivers_and_settling_churn_survive_hibernation() {
-    const RECEIVERS: u64 = config::MAX_BUSINESS_CONNECTIONS as u64 - 1;
+    const RECEIVERS: u64 = config::MAX_RECEIVERS as u64;
     const CHURN: usize = 3;
     let small = u64::from(OpaqueHeader::MIN_ENCODED_BYTES);
 
@@ -712,7 +712,7 @@ fn seven_concurrent_receivers_and_settling_churn_survive_hibernation() {
     let mut receivers: Vec<_> = (2..2 + RECEIVERS)
         .map(|id| (id, share.join_and_idle(&mut host, &mut runtime, id)))
         .collect();
-    assert_eq!(host.live.len(), config::MAX_BUSINESS_CONNECTIONS);
+    assert_eq!(host.live.len(), 1 + config::MAX_RECEIVERS);
     runtime = hibernate(&mut host, runtime, 2);
 
     let (active_id, active_session) = receivers[0];
@@ -793,7 +793,7 @@ fn seven_concurrent_receivers_and_settling_churn_survive_hibernation() {
     for (session, total) in settling {
         settle_ack(&mut host, &mut runtime, session, total);
     }
-    assert_eq!(host.live.len(), config::MAX_BUSINESS_CONNECTIONS);
+    assert_eq!(host.live.len(), 1 + config::MAX_RECEIVERS);
     for (id, session) in receivers {
         let before = host.sent.len();
         forward(&mut host, &mut runtime, id, session, 1);

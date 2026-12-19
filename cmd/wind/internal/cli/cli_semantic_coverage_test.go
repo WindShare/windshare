@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"path/filepath"
 	"reflect"
@@ -135,42 +136,74 @@ func TestTopLevelHelpStaysAlignedWithSubcommandSynopsesAndFlags(t *testing.T) {
 		}
 	}
 
-	// Verify every flag registered on flag-based commands is surfaced in top-level help.
-	for _, args := range [][]string{
-		{"share", "--help"},
-		{"s", "--help"},
-		{"get", "--help"},
-		{"relay", "add", "--help"},
-		{"relay", "onboard", "--help"},
-	} {
-		subApp, subOut, subErr := newSemanticTestApp(strings.NewReader(""))
-		if code := subApp.Run(context.Background(), args); code != ExitOK || subOut.Len() != 0 {
-			t.Fatalf("args=%v exit=%d stdout=%q stderr=%q", args, code, subOut.String(), subErr.String())
+	// An option mentioned in another command or in explanatory text must not
+	// satisfy this command's contract. Only aliases inherit a different synopsis.
+	for _, path := range []string{"share", "s", "get", "resume retry", "relay add", "relay onboard"} {
+		args := append(strings.Fields(path), "--help")
+		out, help, code := runHelpTopicCase(t, args)
+		if code != ExitOK || out != "" {
+			t.Fatalf("args=%v exit=%d stdout=%q stderr=%q", args, code, out, help)
 		}
-		_, optionsSection, ok := strings.Cut(subErr.String(), "\nOptions:\n")
-		if !ok {
-			t.Fatalf("args=%v help missing Options section:\n%s", args, subErr.String())
+		canonical := path
+		if path == "s" {
+			canonical = "share"
 		}
-		flagCount := 0
-		for line := range strings.SplitSeq(optionsSection, "\n") {
-			rest, isFlagLine := strings.CutPrefix(line, "  -")
-			if !isFlagLine {
-				continue
-			}
-			flagCount++
-			name, _, _ := strings.Cut(rest, " ")
-			spelling := "-" + name
-			if len(name) > 1 {
-				spelling = "--" + name
-			}
-			if !strings.Contains(topLevel, spelling) {
-				t.Fatalf("top-level help is missing flag %q registered by %v", spelling, args)
-			}
-		}
-		if flagCount == 0 {
-			t.Fatalf("args=%v parsed zero options from:\n%s", args, optionsSection)
+		advertised := synopsisOptions(topLevel, canonical)
+		_, section, ok := strings.Cut(help, "\nOptions:\n")
+		detailed := detailedOptions(section)
+		if !ok || len(detailed) == 0 || !maps.Equal(advertised, detailed) {
+			t.Errorf("%s option mismatch: synopsis=%v detailed=%v", path, advertised, detailed)
 		}
 	}
+}
+
+func synopsisOptions(usage, path string) map[string]string {
+	options := make(map[string]string)
+	// Keep inline choices together while separating alternative spellings.
+	separators := strings.NewReplacer("[", " ", "]", " ] ", "|-", " -")
+	for line := range strings.SplitSeq(usage, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "wind "+path+" ")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(separators.Replace(rest))
+		for i, name := range fields {
+			if !strings.HasPrefix(name, "-") {
+				continue
+			}
+			var placeholder string
+			if i+1 < len(fields) {
+				next := fields[i+1]
+				switch {
+				case strings.HasPrefix(next, "<"):
+					placeholder = next
+				case name == "--connectivity" && strings.Contains(next, "|"):
+					placeholder = "<policy>"
+				}
+			}
+			options[name] = placeholder
+		}
+	}
+	return options
+}
+
+func detailedOptions(section string) map[string]string {
+	options := make(map[string]string)
+	for line := range strings.SplitSeq(section, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || !strings.HasPrefix(fields[0], "-") {
+			continue
+		}
+		var placeholder string
+		if last := fields[len(fields)-1]; strings.HasPrefix(last, "<") {
+			placeholder = last
+			fields = fields[:len(fields)-1]
+		}
+		for _, field := range fields {
+			options[strings.TrimSuffix(field, ",")] = placeholder
+		}
+	}
+	return options
 }
 
 func TestShareRequestValidationPreservesSuiteBoundaries(t *testing.T) {

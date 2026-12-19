@@ -10,9 +10,11 @@ import (
 )
 
 type OutputConfig struct {
-	RootPath    string
-	CreateRoot  bool
-	Diagnostics diagnostics.Sink
+	RecoveryScope     receivecontract.RecoveryScope
+	RootPath          string
+	CreateRoot        bool
+	RestartCheckpoint string
+	Diagnostics       diagnostics.Sink
 }
 
 type NameAdjustment = output.NameAdjustment
@@ -26,9 +28,11 @@ type OutputAuthority struct {
 
 func NewOutputAuthority(cfg OutputConfig) (*OutputAuthority, error) {
 	runtimeAuthority, err := output.New(output.Config{
-		RootPath:    cfg.RootPath,
-		CreateRoot:  cfg.CreateRoot,
-		Diagnostics: cfg.Diagnostics,
+		RecoveryScope:     cfg.RecoveryScope,
+		RootPath:          cfg.RootPath,
+		CreateRoot:        cfg.CreateRoot,
+		RestartCheckpoint: cfg.RestartCheckpoint,
+		Diagnostics:       cfg.Diagnostics,
 	})
 	if err != nil {
 		return nil, err
@@ -36,11 +40,11 @@ func NewOutputAuthority(cfg OutputConfig) (*OutputAuthority, error) {
 	return &OutputAuthority{runtime: runtimeAuthority}, nil
 }
 
-func (authority *OutputAuthority) BindDestination(ctx context.Context) error {
+func (authority *OutputAuthority) PrepareDestination(ctx context.Context) error {
 	if authority == nil || authority.runtime == nil {
 		return output.DiagnoseFailure(output.FailureDestinationBinding, transfer.ErrInvalidOutputBinding)
 	}
-	return authority.runtime.BindDestination(ctx)
+	return authority.runtime.PrepareDestination(ctx)
 }
 
 func (authority *OutputAuthority) SelectOperation(
@@ -56,6 +60,13 @@ func (authority *OutputAuthority) SelectOperation(
 		return OutputLookup{}, err
 	}
 	return OutputLookup{authority: authority, native: native}, nil
+}
+
+func (authority *OutputAuthority) DiscardMatching(ctx context.Context, match transfer.RecoveryMatch, report func(transfer.CheckpointDiscard)) error {
+	if authority == nil || authority.runtime == nil {
+		return output.DiagnoseFailure(output.FailureLookup, transfer.ErrInvalidOutputBinding)
+	}
+	return authority.runtime.DiscardMatching(ctx, match, report)
 }
 
 func (authority *OutputAuthority) Close() error {
@@ -107,6 +118,13 @@ type OutputOperation struct {
 
 var _ transfer.DirectTreeMaterializer = (*OutputOperation)(nil)
 
+func (operation *OutputOperation) RecoveryScope() receivecontract.RecoveryScope {
+	if operation == nil || operation.native == nil {
+		return receivecontract.RecoveryScope{}
+	}
+	return operation.native.RecoveryScope()
+}
+
 func (operation *OutputOperation) ReceiveIntent() (transfer.ReceiveIntent, bool) {
 	if operation == nil || operation.native == nil {
 		return transfer.ReceiveIntent{}, false
@@ -144,6 +162,15 @@ func (operation *OutputOperation) Discard(ctx context.Context) error {
 		return transfer.ErrInvalidOutputBinding
 	}
 	return operation.native.Discard(ctx)
+}
+
+// Retire removes only a finished operation's private scratch directory and
+// keeps every destination entry, including published empty directories.
+func (operation *OutputOperation) Retire(ctx context.Context) error {
+	if operation == nil || operation.native == nil {
+		return transfer.ErrInvalidOutputBinding
+	}
+	return operation.native.Retire(ctx)
 }
 
 func (operation *OutputOperation) NameAdjustments() NameAdjustmentSummary {

@@ -35,6 +35,7 @@ export const BROWSER_CONNECTIVITY_RECOVERY_STAGES = Object.freeze([
   ...TURN_TRACE_STAGES,
   'parallelism',
   'wave-started',
+  'ice-preparation',
   'retry-decided',
   'backoff-scheduled',
   'attempt-replaced',
@@ -216,6 +217,7 @@ export type PeerRecoveryTraceEvent = TURNTraceEvent | (PeerRecoveryBase & (
       waveOrdinal: number
       trigger: PeerRecoveryWaveTrigger
     }>
+  | Readonly<{ stage: 'ice-preparation'; waveOrdinal: number; outcome: 'ready' | 'timeout' | 'failed' }>
   | Readonly<{
       stage: 'wave-rearmed'
       waveOrdinal: number

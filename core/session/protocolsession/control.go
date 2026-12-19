@@ -31,7 +31,7 @@ func SenderMessageValidator(semantic SenderControlSemanticValidator) InboundMess
 			return InboundValidationResult{}, ErrInvalidDirection
 		}
 		operationID, _ := message.OperationID()
-		if err := validateSenderControlSemantic(semantic, message.kind, operationID, message.body); err != nil {
+		if err := validateSenderControlSemantic(semantic, message.kind, operationID, message.bodyBytes()); err != nil {
 			switch message.kind {
 			case MessageOperationError:
 				return authenticatedOperationViolationResult(AuthenticatedOperationViolationMalformedFailure), nil
@@ -46,7 +46,7 @@ func SenderMessageValidator(semantic SenderControlSemanticValidator) InboundMess
 
 func ValidateReceiverMessage(message Message) (InboundValidationResult, error) {
 	if message.kind.IsSessionControl() {
-		return InboundValidationResult{}, ValidateSessionControlBody(RoleReceiver, message.kind, message.body)
+		return InboundValidationResult{}, ValidateSessionControlBody(RoleReceiver, message.kind, message.bodyBytes())
 	}
 	return InboundValidationResult{}, nil
 }

@@ -95,6 +95,18 @@ func statusLine(symbol, text string, style terminalcanvas.Style) terminalcanvas.
 
 const ConfigureRelaysGuidance = "add a relay with " + command.Name + " relay add <url>, or pass --relay for this share"
 
+// ReceiveWaitTimeoutMessage leaves recovery instructions to the existing
+// inspection or discard report when the same request cannot be retried.
+func ReceiveWaitTimeoutMessage(recovery engine.ReceiveRecoveryOutcome) string {
+	// A reconnect can time out even when every relay replied to every attempt.
+	const cause = "Connection timed out."
+	if !recovery.Retryable() {
+		return cause
+	}
+	return cause + " Check that the sender is still sharing and the relay is reachable, then retry. " +
+		"--wait-timeout <duration> applies to the first connection and each reconnection."
+}
+
 // Sub-second RetryAfter values (such as relay-core's 250ms lifecycle and
 // admission polling hints) pace automatic client retries rather than human
 // action; rounding them up to "Retry after 1s." distorts the delay and misleads
@@ -206,7 +218,7 @@ func failureCause(failure engine.Failure) string {
 	case engine.FailureRetainedOutputMissing:
 		return "No saved download matches this resume request."
 	case engine.FailureSelectionCollision:
-		message := "Selected names must differ even ignoring case. Rename one item or remove a duplicate selection."
+		message := "Selected names must differ even ignoring case. Rename one item or leave it out of the selection."
 		if failure.SelectionCollision != nil {
 			return "Selected names collide: " + escapedDisplay(failure.SelectionCollision.FirstPath) + " and " +
 				escapedDisplay(failure.SelectionCollision.SecondPath) + ". " + message
@@ -270,7 +282,7 @@ func failureRecoveryAdvice(code engine.FailureCode) string {
 	case engine.FailureRelayAnonymousDisallowed:
 		return "Run wind account register or wind account login, then retry."
 	case engine.FailureAccountStorageError:
-		return "Repair or remove it, then retry."
+		return "Check the file and its permissions. Back it up before making changes."
 	case engine.FailureRelayNotFound:
 		return "Retry the original link."
 	case engine.FailureOutputNoSpace:
@@ -278,6 +290,15 @@ func failureRecoveryAdvice(code engine.FailureCode) string {
 	default:
 		return ""
 	}
+}
+
+// RelayCooldownMessage uses the remaining wait across all candidates. A raw
+// relay error may carry the original delay from just one of several routes.
+func RelayCooldownMessage(remaining time.Duration) string {
+	if advice := formatHumanRetryAfter(remaining); advice != "" {
+		return "All relays are cooling down. " + advice
+	}
+	return ""
 }
 
 func formatHumanRetryAfter(retryAfter time.Duration) string {
@@ -358,6 +379,10 @@ func destinationBindingCause(failure engine.Failure, existingOnly bool) string {
 		return subject + " is in use by another program."
 	case engine.DestinationBindingIO:
 		return subject + " could not be read or written (I/O error)."
+	case engine.DestinationBindingChanged:
+		return subject + " changed before it could be used."
+	case engine.DestinationBindingInvalidPath:
+		return subject + " is not a valid directory path."
 	default:
 		return subject + " could not be used."
 	}
@@ -402,6 +427,16 @@ func destinationBindingAdvice(reason engine.DestinationBindingReason, existingOn
 			return "Check the disk and retry."
 		}
 		return "Check the disk, or choose another directory with -o."
+	case engine.DestinationBindingChanged:
+		if existingOnly {
+			return "Verify the path and retry, or check -o."
+		}
+		return "Verify the path and retry, or choose another directory with -o."
+	case engine.DestinationBindingInvalidPath:
+		if existingOnly {
+			return "Check -o."
+		}
+		return "Choose a valid directory path with -o."
 	default:
 		if existingOnly {
 			return "Check that -o names an existing writable directory."

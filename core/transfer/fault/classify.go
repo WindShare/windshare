@@ -14,6 +14,9 @@ func ClassifyContent(err error) (Fault, bool) {
 	case errors.Is(err, content.ErrRevisionDrift):
 		value, _ := NewSource(ScopeFileLocal, SourceRevisionInvalidated)
 		return value, true
+	case content.IsRevisionUnavailable(err):
+		value, _ := NewSource(ScopeFileLocal, SourceUnavailable)
+		return value, true
 	case errors.Is(err, content.ErrRevisionStale), errors.Is(err, content.ErrSourceDrift):
 		value, _ := NewSource(ScopeFileLocal, SourceRevisionChanged)
 		return value, true

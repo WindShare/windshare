@@ -159,6 +159,8 @@ func TestRelayPreferenceEditsReportUnparsableAddressesAsInvalidURLs(t *testing.T
 		{"127.0.0.1:8484", "not an accepted relay address"},
 		{"relay.example", "not an accepted relay address"},
 		{" " + saved, "whitespace"},
+		{"https://relay.example:", "port cannot be empty"},
+		{"https://relay.example:65536", "port must be between 1 and 65535"},
 		{"http://relay.0", "ends in a number"},
 		{"https://relay.example?share_id=1", "share_id"},
 	} {

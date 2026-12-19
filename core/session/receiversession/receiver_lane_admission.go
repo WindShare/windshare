@@ -71,20 +71,19 @@ func (runtime *Runtime) AttachLane(
 	route transferlanes.Route,
 ) (LaneAdmissionResult, error) {
 	unverified := unverifiedReceiverLaneAdmission()
-	if runtime == nil || channel == nil || ctx == nil || grant.LaneID == 0 ||
-		grant.LaneEpoch == 0 || grant.OperationID.IsZero() {
-		if channel != nil {
-			_ = channel.Close()
-		}
+	if channel == nil {
 		return unverified, session.ErrRuntimeConfig
 	}
 	owner := sessioncore.NewCandidate(channel)
 	transferred := false
 	defer func() {
 		if !transferred {
-			_ = owner.Close()
+			owner.Discard()
 		}
 	}()
+	if runtime == nil || ctx == nil || grant.LaneID == 0 || grant.LaneEpoch == 0 || grant.OperationID.IsZero() {
+		return unverified, session.ErrRuntimeConfig
+	}
 	admissionContext, endAdmission, err := runtime.core.BeginExternalAdmission(ctx)
 	if err != nil {
 		return unverified, err

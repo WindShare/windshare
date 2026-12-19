@@ -6,15 +6,27 @@ use chrono::{DateTime, Datelike, Months, NaiveDate};
 // of unused credit, but restarting cannot spend it twice.
 const RESERVATION_BYTES: u64 = 1024 * 1024;
 
-#[derive(Default)]
 pub(super) struct Ledger {
     record: Option<BudgetRecord>,
     credit: u64,
+    // Cache the UTC boundary so even an overdue public ledger cannot put
+    // calendar arithmetic on the owner's socket path.
+    period_end: i64,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self::restore(None)
+    }
 }
 
 impl Ledger {
-    pub(super) const fn restore(record: Option<BudgetRecord>) -> Self {
-        Self { record, credit: 0 }
+    pub(super) fn restore(record: Option<BudgetRecord>) -> Self {
+        Self {
+            record,
+            credit: 0,
+            period_end: record.map_or(i64::MIN, period_end),
+        }
     }
 
     pub(super) fn rollover(&self, window: Window, now: i64) -> Result<Option<BudgetRecord>> {
@@ -37,32 +49,16 @@ impl Ledger {
 
     pub(super) fn advance(&mut self, next: Option<BudgetRecord>) {
         if let Some(record) = next {
-            self.record = next;
-            self.credit = 0;
+            *self = Self::restore(next);
             tracing::info!(event = "relay_budget_period", window = ?record.window, period = record.period);
         }
     }
 
-    pub(super) fn day_elapsed(&self, timestamp: i64) -> bool {
-        self.record.is_some_and(|record| {
-            timestamp.saturating_sub(record.period) >= chrono::TimeDelta::days(1).num_seconds()
-        })
-    }
-
-    pub(super) fn next_rollover(&self, window: Window) -> Option<i64> {
-        let Some(record) = self.record else {
-            return Some(i64::MIN);
-        };
-        if record.window != window {
-            return Some(i64::MIN);
-        }
-        match window {
-            Window::PublicDay => record
-                .period
-                .checked_add(chrono::TimeDelta::days(1).num_seconds()),
-            Window::BillingMonth { .. } => DateTime::from_timestamp(record.period, 0)
-                .and_then(|start| start.checked_add_months(Months::new(1)))
-                .map(|next| next.timestamp()),
+    pub(super) const fn next_rollover(&self, limit: Option<u64>) -> i64 {
+        if limit.is_some() {
+            self.period_end
+        } else {
+            i64::MAX
         }
     }
 
@@ -101,6 +97,18 @@ impl Ledger {
             self.record = next;
         }
     }
+}
+
+fn period_end(record: BudgetRecord) -> i64 {
+    match record.window {
+        Window::PublicDay => record
+            .period
+            .checked_add(chrono::TimeDelta::days(1).num_seconds()),
+        Window::BillingMonth { .. } => DateTime::from_timestamp(record.period, 0)
+            .and_then(|start| start.checked_add_months(Months::new(1)))
+            .map(|next| next.timestamp()),
+    }
+    .unwrap_or(i64::MAX)
 }
 
 pub(super) fn period_start(window: Window, now: i64) -> Result<i64> {

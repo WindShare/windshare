@@ -60,6 +60,8 @@ type Directory struct {
 	explicitRetryAt   time.Time
 	networkGeneration uint64
 	scheduleChanged   chan struct{}
+	aliasChanged      chan struct{}
+	aliasMiss         aliasMiss
 	failures          uint
 	unchangedTriggers uint
 	triggerPending    bool
@@ -108,7 +110,10 @@ func New(config Config) (*Directory, error) {
 		config.Order = rand.Perm
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	directory := &Directory{config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}), scheduleChanged: make(chan struct{}, 1)}
+	directory := &Directory{
+		config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		scheduleChanged: make(chan struct{}, 1), aliasChanged: make(chan struct{}),
+	}
 	record, err := config.Cache.Load(ctx)
 	if err != nil {
 		cancel()
@@ -180,6 +185,9 @@ func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snaps
 	if err := nodedirectory.Compare(directory.highest, next.Cursor()); err != nil {
 		return err
 	}
+	if directory.highest != record.Cursor {
+		directory.invalidateAliasesLocked()
+	}
 	directory.current, directory.highest = next, record.Cursor
 	return nil
 }
@@ -213,6 +221,7 @@ func (directory *Directory) NetworkChanged() {
 		return
 	}
 	directory.networkGeneration++
+	directory.invalidateAliasesLocked()
 	now := directory.config.Now()
 	directory.unchangedTriggers = 0
 	if earliest := now.Add(MinimumBackoff); directory.earliestTrigger.After(earliest) {
@@ -343,6 +352,7 @@ func (directory *Directory) run() {
 func (directory *Directory) Close() {
 	directory.mu.Lock()
 	directory.cancel()
+	directory.invalidateAliasesLocked()
 	refreshing := directory.refreshing
 	directory.mu.Unlock()
 	<-directory.done

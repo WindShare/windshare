@@ -10,6 +10,34 @@ use super::{
 };
 
 impl<O: Observer> ConnectionLedger<O> {
+    /// Read-only check that this ledger can open one more startup flow without
+    /// modifying state or recording an observation.
+    ///
+    /// # Errors
+    /// Refuses closed ledgers, exhausted startup/ordinary capacity, or full retained slots.
+    pub fn check_open_capacity(&self) -> Result<(), Refusal> {
+        self.ensure_open()?;
+        let credit = self.limits.startup_grant;
+        if !self.receive_available()?.covers(credit) {
+            return Err(Refusal::StartupCapacity);
+        }
+        let pools = self.capacity_pools();
+        let startup = credit.min(pools.startup.sub(self.startup_used));
+        // A prior handshake may retain unused byte credit after consuming its
+        // frame allowance. Free ordinary capacity must still admit newcomers.
+        if !pools
+            .regular
+            .sub(self.regular_used())
+            .covers(credit.sub(startup))
+        {
+            return Err(Refusal::StartupCapacity);
+        }
+        if self.entries.usage().retained_flows >= self.entries.usage().limit {
+            return Err(Refusal::FlowCapacity);
+        }
+        Ok(())
+    }
+
     /// Reserves startup credit before the first frame, using a live session route.
     ///
     /// Hosts open both directions before advertising initial credit. If opening
@@ -40,21 +68,10 @@ impl<O: Observer> ConnectionLedger<O> {
             {
                 return Err(Refusal::AlreadyOpen);
             }
+            ledger.check_open_capacity()?;
             let credit = ledger.limits.startup_grant;
-            if !ledger.receive_available()?.covers(credit) {
-                return Err(Refusal::StartupCapacity);
-            }
             let pools = ledger.capacity_pools();
             let startup = credit.min(pools.startup.sub(ledger.startup_used));
-            // A prior handshake may retain unused byte credit after consuming its
-            // frame allowance. Free ordinary capacity must still admit newcomers.
-            if !pools
-                .regular
-                .sub(ledger.regular_used())
-                .covers(credit.sub(startup))
-            {
-                return Err(Refusal::StartupCapacity);
-            }
             let slot = ledger.entries.vacant()?;
             let flow = FlowKey { slot, permit };
             ledger.replace(slot, Some(Delivery::new(flow, credit, startup)));

@@ -9,11 +9,13 @@ export type CatalogCapacityReason =
   | 'share-catalog-limit'
 
 export type ReceivePartialReason =
+  | 'share-stopped'
   | 'failures'
   | 'stopped'
   | CatalogCapacityReason
 
 export type ReceiveFailureReason =
+  | 'share-stopped'
   | 'relay-access-denied'
   | 'source-changed'
   | 'source-busy'

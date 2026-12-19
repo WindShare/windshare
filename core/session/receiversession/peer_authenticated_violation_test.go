@@ -2,10 +2,77 @@ package receiversession
 
 import (
 	"context"
-
-	"github.com/windshare/windshare/core/session/protocolsession"
 	"testing"
+	"testing/synctest"
+
+	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/contentflow"
+	"github.com/windshare/windshare/core/session/internal/sessioncore"
+	sessionobs "github.com/windshare/windshare/core/session/observation"
+	"github.com/windshare/windshare/core/session/protocolsession"
 )
+
+type earlyPeerReplyClient struct {
+	*sessioncore.Requests
+	reply func(protocolsession.OperationID)
+}
+
+func (client earlyPeerReplyClient) BeginCall(ctx context.Context, lane *session.LaneIdentity, call *sessioncore.Call, message protocolsession.Message) error {
+	if err := client.Requests.BeginCall(ctx, lane, call, message); err != nil {
+		return err
+	}
+	client.reply(call.ID())
+	return nil
+}
+
+func TestPeerOfferPreservesScopeViolationBeforeOpenReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runtime, _ := newUnstartedRuntimeWithContinuations(t, protocolsession.RoleReceiver,
+			protocolsession.OperationLimits{}, nil, continuationReplayClassifier{})
+		recorder := newProtocolTraceRecorder(runtime)
+		validator, err := newReceiverSenderControlValidator(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := protocolsession.EncodeOperationFailure(protocolsession.OperationFailure{
+			Scope: contentflow.BlockErrorScope, Code: contentflow.BlockCodeInvalidRef, Message: "wrong scope",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rpc := earlyPeerReplyClient{Requests: sessioncore.NewRequests(runtime), reply: func(id protocolsession.OperationID) {
+			// A fast peer can answer while the offer sender is still waiting to resume.
+			// Let the pump and RPC finalizer run to completion before it resumes.
+			message := peerOperationControl(t, protocolsession.MessageOperationError, id, body)
+			sendAuthenticatedTestMessage(t, runtime, message, protocolsession.SenderMessageValidator(validator))
+			<-runtime.Done()
+			if events := recorder.snapshot(); len(events) != 0 {
+				t.Errorf("terminal trace published before the offer send returned: %+v", events)
+			}
+		}}
+		if err := runtime.AddFinalizer(rpc.Close); err != nil {
+			t.Fatal(err)
+		}
+		if err := rpc.Register(); err != nil {
+			t.Fatal(err)
+		}
+		startReceiverPeerWriter(t, runtime)
+		receiver := &Runtime{core: runtime, lifecycle: runtime, rpc: rpc}
+		operation, err := receiver.OpenPeerOperation(t.Context(), []byte{0xf6})
+		if err != nil {
+			t.Fatal(err)
+		}
+		terminal := requireReceiverPeerTermination(t, operation.Receive(t.Context()))
+		assertReceiverPeerTermination(t, operation, terminal, PeerTerminalAuthorityRemote,
+			PeerProvenanceRemoteFailureScopeViolation, PeerTerminalSessionUnsafe,
+			PeerProvenanceRemoteFailureScopeViolation, PeerDiagnosticRemoteFailureScopeViolation)
+		if receiverPeerDiagnosticsContain(terminal.Diagnostics(), PeerDiagnosticOperationMissing) {
+			t.Errorf("RPC finalization triggered a second cleanup: %+v", terminal.Diagnostics().Components())
+		}
+		fixture := receiverPeerTerminalFixture{runtime: runtime, operation: operation}
+		assertReceiverPeerProtocolTrace(t, fixture, recorder, sessionobs.ProtocolOperationReceiverFailed, sessionobs.ProtocolOperationCauseProtocolFailure)
+	})
+}
 
 func TestAuthenticatedMalformedPeerFailurePublishesUnsafeExactOperationBeforeShutdown(t *testing.T) {
 	fixture := newReceiverPeerTerminalFixture(t)

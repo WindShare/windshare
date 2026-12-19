@@ -2,9 +2,7 @@ package account
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,38 +19,38 @@ import (
 func TestShareBindsLoginFromSharedStoreBeforeDesktopRefresh(t *testing.T) {
 	config, first := accountFixture(t)
 	second := otherAccount(t, config, first)
-	config.Store = FileStore{Path: filepath.Join(t.TempDir(), "shared.account.json")}
-	if _, err := config.Store.Update(t.Context(), func(Record) (Record, error) {
-		return cachedRecord(first), nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
+	store := publicationFixture(t, cachedRecord(first))
+	config.Store = store
 	config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 		t.Errorf("desktop authorization called the authority: %s", request.URL.Path)
 		return nil, context.Canceled
 	})
 	desktop := testService(t, config)
+	store.requireIO(t, "desktop startup", 1, 0)
 	oldShare := desktop.NewShareAuthorization(t.Context())
 	defer oldShare.Close()
 	requireBearer(t, &Source{share: oldShare, address: "primary"}, first.Ticket)
+	store.requireIO(t, "share with cached ticket", 1, 0)
 
-	payload, err := json.Marshal(second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requests := 0
 	cliConfig := config
 	cliConfig.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+		requests++
 		if request.URL.Path != "/v1/accounts/login" {
-			return nil, context.Canceled
+			t.Fatalf("unexpected CLI request: %s", request.URL.Path)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(payload)))}, nil
+		return accountReply(t, http.StatusOK, second), nil
 	})
 	cli := testService(t, cliConfig)
+	store.requireIO(t, "CLI startup", 1, 0)
 	if err := cli.Login(t.Context(), "second-account", "fixture-password"); err != nil {
 		t.Fatal(err)
 	}
 	cli.Close()
+	if requests != 1 {
+		t.Fatalf("CLI login made %d requests, want 1", requests)
+	}
+	store.requireIO(t, "login", 2, 1)
 
 	// A remote desktop account operation may still be in progress when the
 	// share is created. Capturing the stored selection must remain independent.
@@ -67,6 +65,7 @@ func TestShareBindsLoginFromSharedStoreBeforeDesktopRefresh(t *testing.T) {
 		requireBearer(t, &Source{share: newShare, address: address}, second.Ticket)
 		requireBearer(t, &Source{share: oldShare, address: address}, first.Ticket)
 	}
+	store.requireIO(t, "share after account change", 1, 0)
 }
 
 type interruptedSelectionStore struct {
@@ -109,7 +108,7 @@ func TestShareWaitsForConfirmedSelectionAfterLocalReadFailure(t *testing.T) {
 	service := testService(t, config)
 	service.nodes.put("primary", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 
-	failure := errors.New("could not open shared account state")
+	failure := &os.PathError{Op: "open", Path: "private.account.json", Err: errors.New("temporary read failure")}
 	store.err = failure
 	share := service.NewShareAuthorization(t.Context())
 	defer share.Close()
@@ -117,6 +116,13 @@ func TestShareWaitsForConfirmedSelectionAfterLocalReadFailure(t *testing.T) {
 	waiting := source.ReserveRegistrationAuthorization()
 	if waiting.State != serviceauthority.AdmissionTemporaryFailure || waiting.Bearer != "" || !errors.Is(waiting.Cause, failure) {
 		t.Fatalf("share did not wait for a confirmed identity: %+v", waiting)
+	}
+	if pathErr, ok := errors.AsType[*os.PathError](waiting.Cause); !ok || pathErr != failure {
+		t.Fatalf("lost original read error: %v", waiting.Cause)
+	}
+	wantStorage := StorageFailure{Kind: StorageReadFailed, Path: failure.Path}
+	if got := DescribeFailure(waiting.Cause); waiting.Cause.Error() != string(FailureStorage) || got.Storage != wantStorage {
+		t.Fatalf("unexpected selection failure: %v (%+v)", waiting.Cause, got)
 	}
 
 	store.err = nil
@@ -334,7 +340,7 @@ func TestCorruptOrUnreadableAccountStoreRequiresActionWithoutAnonymousFallback(t
 
 			service := testService(t, config)
 			service.nodes.put("primary", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
-			if snapshot, _ := service.Snapshot(); snapshot.State != StorageError || snapshot.Reason == "" {
+			if snapshot, _ := service.Snapshot(); snapshot.State != StorageError || snapshot.Failure.Code != FailureStorage {
 				t.Fatalf("startup snapshot = %+v, want storage_error", snapshot)
 			}
 
@@ -345,8 +351,8 @@ func TestCorruptOrUnreadableAccountStoreRequiresActionWithoutAnonymousFallback(t
 			if got.State != serviceauthority.AdmissionUserActionRequired || got.Bearer != "" || got.Changed == nil || !isLocalStoreError(got.Cause) {
 				t.Fatalf("corrupt store authorization = %+v, want user_action_required without anonymous fallback", got)
 			}
-			if code := CommandErrorCode(got.Cause); code != "account_storage_error" {
-				t.Fatalf("CommandErrorCode = %q, want account_storage_error", code)
+			if code := DescribeFailure(got.Cause).Code; code != "account_storage_error" {
+				t.Fatalf("DescribeFailure code = %q, want account_storage_error", code)
 			}
 
 			if err := os.RemoveAll(path); err != nil {

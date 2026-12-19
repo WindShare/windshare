@@ -78,8 +78,9 @@ func TestLoggedInShareSkipsNodeDiscovery(t *testing.T) {
 			}
 			return Node{}, false
 		}
-		var discoveries atomic.Int32
+		var requests, discoveries atomic.Int32
 		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+			requests.Add(1)
 			if request.URL.Path == "/.well-known/windshare" {
 				discoveries.Add(1)
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(rawDescriptor)))}, nil
@@ -95,6 +96,10 @@ func TestLoggedInShareSkipsNodeDiscovery(t *testing.T) {
 			t.Fatalf("auth=%+v, want ready with cached ticket", auth)
 		}
 		auth.Reservation.Finish(serviceauthority.RegistrationMayHaveBeenSent)
+		synctest.Wait()
+		if got := requests.Load(); got != 0 {
+			t.Fatalf("starting a share with a fresh ticket made %d requests", got)
+		}
 
 		time.Sleep(2 * RefreshInterval)
 		synctest.Wait()

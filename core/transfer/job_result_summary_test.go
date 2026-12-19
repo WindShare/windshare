@@ -47,7 +47,7 @@ func TestJobRunAggregatesSettlementOwnedFileOutcomes(t *testing.T) {
 	selection.addFile(binding.ExactSize())
 	selection.addFile(binding.ExactSize())
 	tracker.addDiscovery(selection)
-	tracker.addRecoveredVerified(2 * binding.ExactSize())
+	tracker.admitCoverage(SavedProgress{}, 2*binding.ExactSize(), 0)
 	for _, settlement := range []FileSettlement{downloaded, resumed, previouslyPublished, paused, collision, blocked, failed} {
 		tracker.acceptFileSettlement(settlement, binding.ExactSize())
 	}

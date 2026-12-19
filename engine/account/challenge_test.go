@@ -37,7 +37,7 @@ func TestFreshChallengesSurviveLocalClockBehindAuthority(t *testing.T) {
 			if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.ClientSecret != session.Secret {
 				return nil, errors.New("registration email request did not use the setup secret")
 			}
-			status, body = http.StatusOK, Challenge{ID: "email-challenge", Mode: "email", ExpiresAt: expiresAt.Load()}
+			status, body = http.StatusOK, Challenge{ID: "email-challenge", Mode: "email", DeliveryRevision: 1, ExpiresAt: expiresAt.Load()}
 		default:
 			err := fmt.Errorf("unexpected route %s", request.URL.Path)
 			t.Error(err)
@@ -51,9 +51,9 @@ func TestFreshChallengesSurviveLocalClockBehindAuthority(t *testing.T) {
 		t.Fatalf("registration did not require email: %s, %v", outcome, err)
 	}
 	if snapshot, _ := service.Snapshot(); snapshot.State != EmailRequired || snapshot.EmailCodePending {
-		t.Fatalf("state=%s reason=%q", snapshot.State, snapshot.Reason)
+		t.Fatalf("state=%s reason=%q", snapshot.State, snapshot.Failure.Code)
 	}
-	if err := service.RequestEmail(t.Context(), "person@example.com"); err != nil {
+	if _, err := service.RequestEmail(t.Context(), "person@example.com"); err != nil {
 		t.Fatalf("email challenge rejected: %v", err)
 	}
 	if snapshot, _ := service.Snapshot(); !snapshot.EmailCodePending {
@@ -66,7 +66,7 @@ func TestFreshChallengesSurviveLocalClockBehindAuthority(t *testing.T) {
 		t.Fatalf("email challenge was not saved: %+v", proof)
 	}
 	expiresAt.Store(uint64(config.Now().Unix()) + 60*60)
-	if err := service.RequestEmail(t.Context(), "person@example.com"); err == nil || err.Error() != "invalid email challenge" {
+	if _, err := service.RequestEmail(t.Context(), "person@example.com"); !errors.Is(err, errInvalidRegistrationChallenge) {
 		t.Fatalf("challenge lifetime beyond the authority's: %v", err)
 	}
 }
@@ -79,15 +79,15 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 	}{
 		{name: "registered"},
 		{name: "expired at the authority", want: errEmailCodeRejected},
-		{name: "email replaced during verification", want: ErrSuperseded, superseded: true},
+		{name: "email replaced during verification", want: errSetupChanged, superseded: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config, session := accountFixture(t)
 			now := uint64(config.Now().Unix())
 			// A faster authority can reject the code while it is still current locally.
-			original := Challenge{ID: "original", Mode: "email", ExpiresAt: now + 1}
+			original := Challenge{ID: "original", Mode: "email", DeliveryRevision: 1, ExpiresAt: now + 1}
 			prompt := Challenge{Mode: "email", ExpiresAt: now + uint64(authorityChallengeLifetime.Seconds()) + 2}
-			newEmail := Challenge{ID: "new-email", Mode: "email", ExpiresAt: prompt.ExpiresAt}
+			newEmail := Challenge{ID: "new-email", Mode: "email", DeliveryRevision: 2, ExpiresAt: prompt.ExpiresAt}
 			config.Store = &MemoryStore{record: Record{SetupSecret: session.Secret, Proof: &Proof{Challenge: original}}}
 			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 				var input struct {
@@ -121,9 +121,9 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 			})
 			service := testService(t, config)
-			if err := service.VerifyEmail(t.Context(), "local-code"); !errors.Is(err, test.want) {
-				t.Fatalf("VerifyEmail = %v, want %v", err, test.want)
-			} else if errors.Is(err, errEmailCodeRejected) && CommandErrorCode(err) != "email_code_rejected" {
+			if err := service.VerifyLatestEmailCode(t.Context(), "local-code"); !errors.Is(err, test.want) {
+				t.Fatalf("VerifyLatestEmailCode = %v, want %v", err, test.want)
+			} else if errors.Is(err, errEmailCodeRejected) && DescribeFailure(err).Code != "email_code_rejected" {
 				t.Fatalf("wrong email verification failure: %v", err)
 			}
 			record, err := service.load(t.Context())
@@ -139,6 +139,10 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 			wantProof := Proof{Challenge: prompt}
 			if test.superseded {
 				wantProof.Challenge = newEmail
+				snapshot, _ := service.Snapshot()
+				if snapshot.registrationCodeID != newEmail.ID || snapshot.Recovery != EnterEmailCode {
+					t.Fatal("the editor did not receive the replacement challenge")
+				}
 			}
 			if record.Proof == nil || *record.Proof != wantProof || record.Credential != nil {
 				t.Fatal("rejected verification left the wrong challenge")
@@ -153,7 +157,7 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 		prompt   func(Challenge) Challenge
 		replyLag time.Duration
 		want     error
-		wantCode string
+		wantCode FailureCode
 		pending  bool
 	}{
 		{
@@ -175,21 +179,28 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 				delivered.ID = "other"
 				return delivered
 			},
-			want: errInvalidRegistrationChallenge, wantCode: "account_operation_failed", pending: true,
+			want: errInvalidRegistrationChallenge, wantCode: FailureServiceResponse, pending: true,
+		},
+		{
+			name: "changed delivery revision on the same ID", prompt: func(delivered Challenge) Challenge {
+				delivered.DeliveryRevision++
+				return delivered
+			},
+			want: errInvalidRegistrationChallenge, wantCode: FailureServiceResponse, pending: true,
 		},
 		{
 			name: "changed expiry on the same ID", prompt: func(delivered Challenge) Challenge {
 				delivered.ExpiresAt++
 				return delivered
 			},
-			want: errInvalidRegistrationChallenge, wantCode: "account_operation_failed", pending: true,
+			want: errInvalidRegistrationChallenge, wantCode: FailureServiceResponse, pending: true,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config, session := accountFixture(t)
 			now := config.Now()
 			config.Now = func() time.Time { return now }
-			delivered := Challenge{ID: "delivered", Mode: emailChallenge, ExpiresAt: uint64(now.Unix()) + 1}
+			delivered := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(now.Unix()) + 1}
 			prompt := delivered
 			if test.prompt != nil {
 				prompt = test.prompt(delivered)
@@ -209,8 +220,8 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 				return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: prompt}), nil
 			})
 			service := testService(t, config)
-			if err := service.VerifyEmail(t.Context(), "mistyped"); !errors.Is(err, test.want) || CommandErrorCode(err) != test.wantCode {
-				t.Fatalf("mistyped code: %v (%s), want %v (%s)", err, CommandErrorCode(err), test.want, test.wantCode)
+			if err := service.VerifyLatestEmailCode(t.Context(), "mistyped"); !errors.Is(err, test.want) || DescribeFailure(err).Code != test.wantCode {
+				t.Fatalf("mistyped code: %v (%s), want %v (%s)", err, DescribeFailure(err).Code, test.want, test.wantCode)
 			}
 			record, err := service.load(t.Context())
 			if err != nil {
@@ -236,7 +247,7 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 			if err := service.Register(t.Context()); err != nil {
 				t.Fatalf("account setup: %v", err)
 			}
-			if err := service.VerifyEmail(t.Context(), "code"); err != nil {
+			if err := service.VerifyLatestEmailCode(t.Context(), "code"); err != nil {
 				t.Fatalf("corrected code: %v", err)
 			}
 			if snapshot, _ := service.Snapshot(); snapshot.State != Ready || len(submitted) != 2 || submitted[0] != "mistyped" {
@@ -269,7 +280,7 @@ func TestChallengeExpiryBoundaries(t *testing.T) {
 					expiresAt = math.MaxUint64
 				}
 				config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
-					status, body := http.StatusOK, any(Challenge{ID: "email-challenge", Mode: "email", ExpiresAt: expiresAt})
+					status, body := http.StatusOK, any(Challenge{ID: "email-challenge", Mode: "email", DeliveryRevision: 1, ExpiresAt: expiresAt})
 					if request.URL.Path == "/v1/accounts" {
 						status = http.StatusPreconditionRequired
 						body = map[string]any{"kind": "verification", "challenge": Challenge{Mode: "email", ExpiresAt: expiresAt}}
@@ -279,17 +290,17 @@ func TestChallengeExpiryBoundaries(t *testing.T) {
 				})
 				service := testService(t, config)
 				var err error
-				want := "invalid account challenge"
+
 				if path == "registration" {
 					_, err = service.RefreshOnce(t.Context())
 				} else {
-					err, want = service.RequestEmail(t.Context(), "person@example.com"), "invalid email challenge"
+					_, err = service.RequestEmail(t.Context(), "person@example.com")
 				}
 				if test.accept && err != nil {
 					t.Fatalf("%s rejected expiry offset %d: %v", path, test.offset, err)
 				}
-				if !test.accept && (err == nil || err.Error() != want) {
-					t.Fatalf("%s expiry offset %d: got %v, want %q", path, test.offset, err, want)
+				if !test.accept && !errors.Is(err, errInvalidRegistrationChallenge) {
+					t.Fatalf("%s expiry offset %d: got %v, want invalid challenge", path, test.offset, err)
 				}
 			}
 		})

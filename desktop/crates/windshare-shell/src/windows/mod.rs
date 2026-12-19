@@ -3,8 +3,20 @@ mod factory;
 
 use windshare_activation::InstallChannel;
 
-const DEVELOPMENT_COMMAND_CLSID: u128 = 0xe09c97a5_7670_4317_877f_d14dbf33c9ab;
-const RELEASE_COMMAND_CLSID: u128 = 0xc4c39339_1ade_4a87_ae3f_20db91eac9a1;
+// The DLL and installer must publish the same command, including direct Cargo builds.
+const DEVELOPMENT_COMMAND_CLSID: u128 = parse_clsid(include_str!(
+    "../../../../install/windows/contract/development.clsid"
+));
+const RELEASE_COMMAND_CLSID: u128 = parse_clsid(include_str!(
+    "../../../../install/windows/contract/release.clsid"
+));
+
+const fn parse_clsid(text: &str) -> u128 {
+    match uuid::Uuid::try_parse(text.trim_ascii()) {
+        Ok(id) => id.as_u128(),
+        Err(_) => panic!("invalid Windows Explorer command CLSID"),
+    }
+}
 
 pub const fn command_clsid() -> u128 {
     command_clsid_for(InstallChannel::current())

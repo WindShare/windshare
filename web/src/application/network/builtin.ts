@@ -1,19 +1,18 @@
 import release from '../../../../deploy/network/release.json'
 import { NetworkDirectory, type DirectoryObservation, type NetworkDirectoryOptions } from '../../network/directory'
-import { directoryICEEndpointPool } from '../../connectivity/ice-policy/defaults'
-import type { ICEEndpointPool } from '../../connectivity/ice-policy/endpoints'
+import { defaultICEEndpointPool, directoryICEEndpointPool } from '../../connectivity/ice-policy/defaults'
+import type { ICEEndpointSource } from '../../connectivity/ice-policy/endpoints'
 import type { NetworkRoot } from '../../network/contracts/node-directory'
 import type { Suite02CapabilityLink } from '../../crypto/suite02-link'
 import { resolveLinkRelays } from './resolve'
+import { canonicalRelayIdentity } from '../../network/contracts/relay-endpoint'
 import type { RelayCandidates } from '../../receiver/relay-selection/candidates'
-import { OfficialShareReporter, type ShareReport } from './report'
 
 export interface BuiltinNetworkRelease {
   readonly network: string
   readonly roots: readonly NetworkRoot[]
   readonly mirrors: readonly string[]
   readonly snapshot: unknown
-  readonly authority?: { readonly url: string } | null
 }
 
 export interface BuiltinNetworkDependencies {
@@ -21,16 +20,10 @@ export interface BuiltinNetworkDependencies {
   readonly directory?: Pick<NetworkDirectoryOptions, 'cache' | 'fetch' | 'now' | 'origin'>
 }
 
-export interface ResolvedLinkRelays {
-  readonly candidates: RelayCandidates
-  readonly report: ShareReport | undefined
-}
-
 export class BuiltinNetwork {
   readonly #release: BuiltinNetworkRelease
   readonly #directoryOptions: BuiltinNetworkDependencies['directory']
   #directory: NetworkDirectory | undefined
-  readonly #reporter: OfficialShareReporter | undefined
   readonly #observe: ((event: DirectoryObservation) => void) | undefined
   constructor(
     observe?: (event: DirectoryObservation) => void,
@@ -39,9 +32,8 @@ export class BuiltinNetwork {
     this.#observe = observe
     this.#release = dependencies.release ?? (release as BuiltinNetworkRelease)
     this.#directoryOptions = dependencies.directory
-    if (this.#release.authority) this.#reporter = new OfficialShareReporter(this.#release.authority.url)
   }
-  #source(): NetworkDirectory {
+  #liveDirectory(): NetworkDirectory {
     const origin = this.#directoryOptions?.origin ?? (typeof location === 'undefined' ? undefined : location.origin)
     this.#directory ??= new NetworkDirectory({
       network: this.#release.network,
@@ -56,16 +48,28 @@ export class BuiltinNetwork {
       ...(this.#directoryOptions?.fetch === undefined ? {} : { fetch: this.#directoryOptions.fetch }),
       ...(this.#directoryOptions?.now === undefined ? {} : { now: this.#directoryOptions.now }),
     })
+    // Alias resolution and ICE share a single refresh that can finish during the relay handshake.
+    this.#directory.startUpdates()
     return this.#directory
   }
-  icePool = (): ICEEndpointPool => directoryICEEndpointPool(this.#release.roots.length === 0 ? undefined : this.#source().snapshot)
-  resolve(capability: Suite02CapabilityLink): ResolvedLinkRelays {
-    const source = capability.nodeAliases.length > 0 || this.#reporter ? this.#source() : undefined
-    const candidates = resolveLinkRelays(capability, source)
-    const report = this.#reporter && source
-      ? this.#reporter.track(capability.shareId, candidates, source)
-      : undefined
-    return Object.freeze({ candidates, report })
+  iceEndpoints(): ICEEndpointSource {
+    if (this.#release.roots.length === 0) return defaultICEEndpointPool()
+    const source = this.#liveDirectory()
+    return {
+      localVerification: source.localVerification,
+      current: () => directoryICEEndpointPool(source.snapshot),
+    }
+  }
+  resolve(capability: Suite02CapabilityLink): RelayCandidates {
+    const source = capability.nodeAliases.length > 0 ? this.#liveDirectory() : undefined
+    return resolveLinkRelays(capability, source)
+  }
+  verifiedAliases(endpoints: readonly string[]): readonly string[] {
+    // Reading existing trust must not start a directory update for a URL-only link.
+    const snapshot = this.#directory?.snapshot
+    if (!snapshot) return []
+    const identities = new Set(endpoints.map(canonicalRelayIdentity))
+    return snapshot.nodes.filter(node => identities.has(node.identity)).map(node => node.alias)
   }
   close(): void {
     this.#directory?.close()

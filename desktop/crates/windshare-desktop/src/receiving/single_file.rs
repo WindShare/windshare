@@ -2,7 +2,7 @@ use super::{
     preview_controller::{ActiveReceivePreview, PreviewContent},
     preview_model::file_preview_capability,
     state::{PendingResumeTarget, file_icon_for_name},
-    transfer_dock::matching_resumable_transfers,
+    transfer_dock::{matching_resumable_transfers, separate_resume},
 };
 use crate::{
     desktop::Desktop,
@@ -10,6 +10,7 @@ use crate::{
     localization::{Language, Text, format_bytes, language},
     model::{Action, Page},
     motion::reveal,
+    preferences::DownloadDirectorySettings,
     transfers::{discard_action_tooltip, should_promote_retry_cleanup},
 };
 use gpui::{Div, FocusHandle, prelude::*, px};
@@ -94,8 +95,8 @@ impl Desktop {
         } else {
             Language::safe_display_name(&first.name)
         };
-        let saved = if first.completed_bytes > 0 {
-            Some(locale.saved_bytes_label(first.completed_bytes))
+        let saved = if first.display_bytes() > 0 {
+            Some(locale.saved_bytes_label(first.display_bytes()))
         } else {
             None
         };
@@ -107,12 +108,22 @@ impl Desktop {
         if extra > 0 {
             let _ = write!(subtitle, " (+{extra})");
         }
-        let heading = locale.unfinished_downloads_found(transfers.len());
+        let mut heading = locale.unfinished_downloads_found(transfers.len());
+        let folder = locale.save_to_folder(&first.destination_root);
+        if transfers
+            .iter()
+            .any(|t| t.destination_root != first.destination_root)
+            || std::path::Path::new(&first.destination_root)
+                != cx.global::<DownloadDirectorySettings>().effective_path()
+        {
+            let _ = write!(heading, " · {folder}");
+        }
         let mut resume_btn =
             Button::new("resume-retained-stage", locale.text(Text::ResumeDownload))
                 .icon(Icon::Play)
                 .style(ButtonStyle::Primary)
                 .compact()
+                .tooltip(folder)
                 .on_press(cx.listener(move |this, (), _, cx| {
                     this.resume_retained_from_stage(&op_id, inline, cx);
                 }));
@@ -145,6 +156,7 @@ impl Desktop {
                                 .child(
                                     theme
                                         .label(heading, 14.)
+                                        .truncate()
                                         .text_color(Tone::Lavender.text(theme)),
                                 )
                                 .child(theme.caption(subtitle).truncate()),
@@ -205,6 +217,9 @@ impl Desktop {
         let preview_source_changed =
             active_preview.is_some_and(ActiveReceivePreview::is_source_changed);
         let source_changed = preview_source_changed || session.single_file_source_changed;
+        let inline_transfer = inline_transfer.filter(|transfer| {
+            source_changed || !session.can_download() || !separate_resume(transfer, cx)
+        });
         let retained = if inline_transfer.is_none() && !source_changed {
             matching_resumable_transfers(model, session, preferred_op, |_| false)
         } else {
@@ -526,7 +541,8 @@ impl Desktop {
                     .disabled(true),
             );
         }
-        match transfer.recovery_intent() {
+        let intent = transfer.recovery_intent();
+        match intent {
             ReceiveRecoveryIntent::None | ReceiveRecoveryIntent::OpenLink => {}
             ReceiveRecoveryIntent::Resume => {
                 let resume_id = op_id.clone();
@@ -539,7 +555,9 @@ impl Desktop {
                         })),
                 );
             }
-            ReceiveRecoveryIntent::Retry => {
+            ReceiveRecoveryIntent::Retry
+            | ReceiveRecoveryIntent::RetryOrRedownload
+            | ReceiveRecoveryIntent::ReviewFiles => {
                 let resume_id = op_id.clone();
                 actions = actions.child(
                     Button::new("inline-resume", locale.text(Text::Retry))
@@ -549,6 +567,20 @@ impl Desktop {
                             this.resume_native_receive(&resume_id, cx);
                         })),
                 );
+
+                if intent == ReceiveRecoveryIntent::ReviewFiles {
+                    actions = actions.child(Self::review_files_button(&transfer.operation_id, cx));
+                } else if intent == ReceiveRecoveryIntent::RetryOrRedownload {
+                    let redownload_id = transfer.operation_id.clone();
+                    actions = actions.child(
+                        Button::new("inline-redownload", locale.text(Text::Redownload))
+                            .icon(Icon::Refresh)
+                            .style(ButtonStyle::Secondary)
+                            .on_press(cx.listener(move |this, (), window, cx| {
+                                this.confirm_redownload_native_receive(&redownload_id, window, cx);
+                            })),
+                    );
+                }
             }
             ReceiveRecoveryIntent::Redownload => {
                 let redl_id = op_id.clone();
@@ -560,48 +592,6 @@ impl Desktop {
                             this.confirm_redownload_native_receive(&redl_id, window, cx);
                         })),
                 );
-            }
-            ReceiveRecoveryIntent::RetryOrRedownload => {
-                let resume_id = op_id.clone();
-                let redl_id = op_id.clone();
-                actions = actions
-                    .child(
-                        Button::new("inline-resume", locale.text(Text::Retry))
-                            .icon(Icon::Play)
-                            .style(ButtonStyle::Primary)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.resume_native_receive(&resume_id, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("inline-redownload", locale.text(Text::Redownload))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Secondary)
-                            .on_press(cx.listener(move |this, (), window, cx| {
-                                this.confirm_redownload_native_receive(&redl_id, window, cx);
-                            })),
-                    );
-            }
-            ReceiveRecoveryIntent::RedownloadOrRetry => {
-                let redl_id = op_id.clone();
-                let retry_id = op_id.clone();
-                actions = actions
-                    .child(
-                        Button::new("inline-redownload", locale.text(Text::Redownload))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Primary)
-                            .on_press(cx.listener(move |this, (), window, cx| {
-                                this.confirm_redownload_native_receive(&redl_id, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("inline-resume", locale.text(Text::Retry))
-                            .icon(Icon::Play)
-                            .style(ButtonStyle::Secondary)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.resume_native_receive(&retry_id, cx);
-                            })),
-                    );
             }
         }
         // In single-file mode the sole file is the entire share, so once this
@@ -618,7 +608,6 @@ impl Desktop {
             );
         }
         if transfer.can_discard {
-            let confirm = transfer.has_reusable_progress();
             let tip = discard_action_tooltip(transfer);
             let (icon_kind, style) = if should_promote_retry_cleanup(transfer) {
                 (Icon::Refresh, ButtonStyle::Secondary)
@@ -630,7 +619,7 @@ impl Desktop {
                     .icon(icon_kind)
                     .style(style)
                     .on_press(cx.listener(move |this, (), window, cx| {
-                        this.confirm_discard_native_receive(&op_id, confirm, window, cx);
+                        this.confirm_discard_native_receive(&op_id, window, cx);
                     })),
             );
         } else if transfer.can_dismiss {

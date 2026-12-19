@@ -205,17 +205,11 @@ type SourceOmissions struct {
 func (SourceOmissions) EngineEvent() {}
 
 func (e SourceOmissions) DiagnosticRecord() diagnostics.Record {
-	// Default support logs retain omission counts and reason categories only.
-	// Sample names and details can carry user filenames or colliding sibling spellings.
-	samples := make([]diagnostics.Value, 0, len(e.Summary.Samples))
-	for _, sample := range e.Summary.Samples {
-		samples = append(samples, diagnostics.Object(diagnostics.Fields{
-			"reason": diagnostics.Text(string(sample.Reason)),
-		}))
-	}
+	// Support logs need every cause, even when only a few names fit the preview.
+	// Native paths, spellings and collision details stay on the sender.
 	return diagnostics.New("source_omissions", diagnostics.Fields{
-		"count":   diagnostics.Uint(e.Summary.Count),
-		"samples": diagnostics.Array(samples...),
+		"count":         diagnostics.Uint(e.Summary.Count),
+		"reason_counts": e.Summary.ReasonCounts.DiagnosticValue(),
 	})
 }
 

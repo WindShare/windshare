@@ -23,9 +23,18 @@ type HistoricalDelivery struct {
 }
 
 func (delivery HistoricalDelivery) Valid() bool {
-	canonical, err := catalog.CanonicalPath(delivery.MaterializationPath)
+	canonical, err := receivecontract.CanonicalResultPath(delivery.MaterializationPath)
 	return err == nil && canonical == delivery.MaterializationPath && canonical != "" &&
 		!delivery.OperationID.IsZero() && !delivery.FileID.IsZero() && !delivery.FileRevision.IsZero() && delivery.Size <= catalog.MaxFileSize
+}
+
+// ResumeHistory describes the selected operation's journal without opening
+// files. Read totals once and each path before delivery lookup, which may
+// turn a pending publication into a receipt. On admission failure the same
+// path can be rechecked to detect a retired stage.
+type ResumeHistory interface {
+	SavedProgress() SavedProgress
+	SavedFileProgress(MaterializationRootRelativePath) SavedProgress
 }
 
 // DeliveryHistory is queried before source revision acquisition. Revision drift
@@ -96,7 +105,7 @@ type MaterializationLocator struct {
 }
 
 func NewPathMaterializationLocator(path string) (MaterializationLocator, error) {
-	canonical, err := catalog.CanonicalPath(path)
+	canonical, err := receivecontract.CanonicalResultPath(path)
 	if err != nil {
 		return MaterializationLocator{}, err
 	}
@@ -167,7 +176,7 @@ func (target FileMaterializationTarget) valid() bool {
 		return false
 	}
 	if target.locator.kind == MaterializationPathLocator {
-		canonical, err := catalog.CanonicalPath(target.locator.canonicalPath)
+		canonical, err := receivecontract.CanonicalResultPath(target.locator.canonicalPath)
 		return err == nil && canonical == target.locator.canonicalPath
 	}
 	return target.locator.kind == MaterializationObjectLocator &&

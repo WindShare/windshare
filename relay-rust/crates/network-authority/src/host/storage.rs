@@ -11,8 +11,6 @@ const RATE_LIMIT_EXPIRY_EXPR: &str = "COALESCE(json_extract(value, '$.expires_at
 const RATE_LIMIT_KEY_PREDICATE: &str =
     "key GLOB 'throttle/*' OR key GLOB 'creation-source/*' OR key GLOB 'work-issuance-source/*'";
 const RATE_LIMIT_EXPIRY_INDEX: &str = "authority_rate_limit_expiry";
-const REPORT_CREATED_AT_EXPR: &str = "json_extract(value, '$.created_at')";
-const REPORTS_NEWEST_INDEX: &str = "authority_reports_newest";
 
 const fn proof_expiry_index(kind: ProofKind) -> &'static str {
     match kind {
@@ -58,13 +56,6 @@ impl Database {
             ),
             None,
         ))?;
-        api(self.0.exec(
-            &format!(
-                "CREATE INDEX IF NOT EXISTS {REPORTS_NEWEST_INDEX} \
-                 ON authority_records ({REPORT_CREATED_AT_EXPR} DESC, key DESC) WHERE key GLOB 'report/*'"
-            ),
-            None,
-        ))?;
         Ok(())
     }
 }
@@ -97,6 +88,13 @@ impl Store for Database {
         api(self.0.exec(
             "DELETE FROM authority_records WHERE key=?",
             Some(vec![key.into()]),
+        ))?;
+        Ok(())
+    }
+    fn delete_range(&mut self, start: &str, end: &str) -> Result<()> {
+        api(self.0.exec(
+            "DELETE FROM authority_records WHERE key BETWEEN ? AND ?",
+            Some(vec![start.into(), end.into()]),
         ))?;
         Ok(())
     }
@@ -136,53 +134,6 @@ impl Store for Database {
             ]),
         ))?;
         Ok(())
-    }
-    fn reports_after(
-        &self,
-        after: Option<crate::ReportPosition>,
-        limit: usize,
-    ) -> Result<Vec<crate::Report>> {
-        let read = |filter: &str,
-                    order: &str,
-                    mut args: Vec<SqlStorageValue>,
-                    limit: usize|
-         -> Result<Vec<crate::Report>> {
-            args.push(i64::try_from(limit)?.into());
-            let rows = api(self.0.exec(
-                &format!(
-                    "SELECT value FROM authority_records INDEXED BY {REPORTS_NEWEST_INDEX}
-                 WHERE key GLOB 'report/*' {filter} ORDER BY {order} LIMIT ?"
-                ),
-                Some(args),
-            ))?;
-            rows.raw()
-                .map(|row| match api(row)?.as_slice() {
-                    [SqlStorageValue::String(value)] => Ok(serde_json::from_str(value)?),
-                    _ => Err(anyhow!("invalid report row")),
-                })
-                .collect()
-        };
-        let order = format!("{REPORT_CREATED_AT_EXPR} DESC, key DESC");
-        let Some(after) = after else {
-            return read("", &order, vec![], limit);
-        };
-        // Two index ranges let SQLite seek past both timestamp and ID ties.
-        let time = i64::try_from(after.created_at)?;
-        let mut reports = read(
-            &format!("AND {REPORT_CREATED_AT_EXPR} = ? AND key < ?"),
-            "key DESC",
-            vec![time.into(), crate::store::key("report", &after.id).into()],
-            limit,
-        )?;
-        if reports.len() < limit {
-            reports.extend(read(
-                &format!("AND {REPORT_CREATED_AT_EXPR} < ?"),
-                &order,
-                vec![time.into()],
-                limit - reports.len(),
-            )?);
-        }
-        Ok(reports)
     }
     fn scan_after(
         &self,

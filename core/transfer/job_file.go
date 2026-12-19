@@ -10,6 +10,9 @@ import (
 )
 
 func (r *jobRun) transferPlannedFile(ctx context.Context, plan plannedFile) error {
+	if r.history != nil {
+		plan.saved = r.history.SavedFileProgress(plan.materializationRelativePath)
+	}
 	if handled, err := r.skipDeliveredFile(ctx, plan); handled || err != nil {
 		return err
 	}
@@ -23,6 +26,9 @@ func (r *jobRun) transferPlannedFile(ctx context.Context, plan plannedFile) erro
 		if retry == nil {
 			return err
 		}
+		// Readmission replaces the previous transaction's coverage. The
+		// journal contribution was already consumed at first admission.
+		plan.saved = SavedProgress{}
 		opened, stage, err = r.openReadmittedRevision(ctx, plan, retry)
 	}
 }
@@ -81,7 +87,7 @@ func (r *jobRun) transferFileAttempt(
 			ctx, plan, opened, transaction, FailureFileOutput, contractFailure, false, nil,
 		)
 	}
-	fileProgress.recovered = r.reconcileFileCoverage(retry, fileProgress.initial, fileProgress.persistedBytes, recovered)
+	fileProgress.recovered = r.reconcileFileCoverage(plan.saved, retry, fileProgress.initial, fileProgress.persistedBytes, recovered)
 	if retry != nil {
 		reused := overlapBytes(fileProgress.initial, retry.progress.trusted.Ranges())
 		r.traceFileRevisionRetry(plan, retry.reopened, "readmitted", retry.progress.persistedBytes, reused, retry.started)
@@ -128,7 +134,7 @@ func (r *jobRun) reconcileImmediateSettlementCoverage(
 		if !exact || recovered > plan.expectedSize {
 			return outputContractFault(ErrOutputContract)
 		}
-		r.reconcileFileCoverage(retry, checkpoint.Ranges(), 0, recovered)
+		r.reconcileFileCoverage(plan.saved, retry, checkpoint.Ranges(), 0, recovered)
 		return nil
 	}
 	if retry == nil {
@@ -141,11 +147,11 @@ func (r *jobRun) reconcileImmediateSettlementCoverage(
 	case FileItemBlocked, FileFailed:
 		// The pause proved coverage at the time, but this terminal settlement
 		// withdraws any reusable partial for this file alone.
-		r.reconcileFileCoverage(retry, content.RangeSet{}, 0, 0)
+		r.reconcileFileCoverage(SavedProgress{}, retry, content.RangeSet{}, 0, 0)
 	case FilePreviouslyPublished:
 		// Withdraw prior partial credit before acceptFileSettlement records
 		// historical delivery so CompletedBytes never double-counts this file.
-		r.reconcileFileCoverage(retry, content.RangeSet{}, 0, 0)
+		r.reconcileFileCoverage(SavedProgress{}, retry, content.RangeSet{}, 0, 0)
 		return nil
 	default:
 		return outputContractFault(ErrOutputContract)
@@ -190,9 +196,12 @@ func (r *jobRun) handleImmediateSettlement(
 	opened OpenedRevision,
 	settlement FileSettlement,
 ) error {
-	r.job.progress.acceptFileSettlement(settlement, plan.expectedSize)
+	if settlement.Kind() == FileCollision {
+		r.reconcileUnavailableStage(plan)
+	}
+	r.job.progress.acceptImmediateSettlement(plan.saved, settlement, plan.expectedSize)
 	r.traceFileSettlement(plan, settlement, nil)
-	r.releaseRevision(ctx, plan, opened.Handle)
+	r.releaseAfterSettlement(ctx, plan, opened.Handle)
 	switch settlement.Kind() {
 	case FilePublished, FilePreviouslyPublished:
 		return nil
@@ -321,9 +330,23 @@ func (r *jobRun) settleReopenedRevision(
 	return nil, nil
 }
 
+// A collision or an open failure can follow retirement of a missing or
+// replaced stage. Only withdraw its hint if the journal confirms the loss.
+func (r *jobRun) reconcileUnavailableStage(plan plannedFile) {
+	if plan.saved.StagedBytes == 0 {
+		return
+	}
+	if current := r.history.SavedFileProgress(plan.materializationRelativePath); current.StagedBytes == 0 {
+		r.job.progress.admitCoverage(plan.saved, 0, 0)
+	}
+}
+
 func (r *jobRun) rejectFileAdmission(
 	ctx context.Context, plan plannedFile, lease RevisionHandle, retry *fileRevisionRetry, stage FailureStage, err error,
 ) error {
+	if stage == FailureFileOutput {
+		r.reconcileUnavailableStage(plan)
+	}
 	policy := lifecyclePolicyFor(err)
 	stopsJob := policy.jobTerminal() || policy.outputRequiresJobPause(r.output.Capabilities())
 	failure := FileJobFailure{FileID: plan.file, Path: plan.failurePath(), Stage: stage, Cause: err}
@@ -357,11 +380,10 @@ func (r *jobRun) rejectFileAdmission(
 }
 
 func (r *jobRun) reconcileFileCoverage(
-	retry *fileRevisionRetry, admitted content.RangeSet, persisted, verified uint64,
+	saved SavedProgress, retry *fileRevisionRetry, admitted content.RangeSet, persisted, verified uint64,
 ) content.RangeSet {
 	if retry == nil {
-		r.job.progress.addRecoveredVerified(verified)
-		r.job.progress.replaceRestartReusable(0, persisted)
+		r.job.progress.admitCoverage(saved, verified, persisted)
 		return admitted
 	}
 	prior := retry.progress.trusted.Ranges()

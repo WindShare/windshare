@@ -28,7 +28,7 @@ async fn status_does_not_wake_rejected_usage_after_self_acknowledged_batch_in_sa
     let harness = TestHarness::start(mock, true).await;
     enqueue_batches(&harness, 3);
 
-    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = harness.schedule();
 
     // t=0: batch 1 succeeds (next drain at +10s) and healthy status observes seq=1 (+60s).
@@ -66,7 +66,7 @@ async fn status_does_not_override_retry_after_after_self_acknowledged_batch_in_s
     let harness = TestHarness::start(mock, true).await;
     enqueue_batches(&harness, 3);
 
-    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = harness.schedule();
 
     harness.step(&mut schedule, &signals, 0).await;
@@ -105,7 +105,7 @@ async fn beat_zero_status_cursor_advance_immediately_unblocks_stale_stamped_batc
     };
     assert_eq!(stamped.seq.get(), 6);
 
-    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = harness.schedule();
 
     // Beat 0: seq=6 is rejected with 400, then Status in the same beat advances the durable cursor
@@ -140,7 +140,7 @@ async fn usage_conflict_quarantines_head_batch_advances_cursor_and_drains_follow
     harness.store.sync_usage_cursor(harness.issuer, 5).unwrap();
     enqueue_batches(&harness, 2);
 
-    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = harness.schedule();
 
     // Beat 0: first batch stamps seq=6, receives signed UsageConflict(6), quarantines it,
@@ -194,7 +194,7 @@ async fn mismatched_usage_conflict_sequence_does_not_quarantine_or_advance_curso
     harness.store.sync_usage_cursor(harness.issuer, 5).unwrap();
     enqueue_batches(&harness, 1);
 
-    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = harness.schedule();
 
     // Beat 0: seq=6 receives UsageConflict(9) -> treated as transient error, not quarantined.
@@ -233,7 +233,8 @@ async fn usage_conflict_wakes_backed_off_status_heartbeat() {
     harness.store.sync_usage_cursor(harness.issuer, 5).unwrap();
     enqueue_batches(&harness, 1);
 
-    let (signals, rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
+    let rx = signals.blocks.subscribe();
     let mut schedule = harness.schedule();
 
     // Beat 0: both usage (+10s) and status (+60s) back off on outage.
@@ -248,7 +249,7 @@ async fn usage_conflict_wakes_backed_off_status_heartbeat() {
         guard.acknowledged_seq = 6;
         guard.usage_response = MockResponse::Conflict(6);
         guard.status_response = MockResponse::Ok;
-        guard.restriction_version = 4;
+        guard.block_version = 4;
     }
     harness.step(&mut schedule, &signals, 10).await;
     assert_eq!(schedule.usage_attempts(), 0);
@@ -258,7 +259,7 @@ async fn usage_conflict_wakes_backed_off_status_heartbeat() {
     assert_eq!(
         *rx.borrow(),
         StatusSignal {
-            restriction_version: 4,
+            target: SyncTarget::Enrolled(4),
             authority_recoveries: 1,
         }
     );
@@ -331,7 +332,7 @@ async fn oversized_outbox_row_is_quarantined_and_does_not_deadlock_reporting_loo
     drop(sql);
     enqueue_batches(&harness, 1);
 
-    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = harness.schedule();
     harness.step(&mut schedule, &signals, 0).await;
 

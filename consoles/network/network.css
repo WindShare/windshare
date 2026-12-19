@@ -43,16 +43,6 @@ fieldset legend { font-size: 1.15rem; font-weight: 610; margin-bottom: 1rem; pad
 .setup-body { margin-top: 1rem; }
 .setup-command { font-family: var(--mono); font-size: .84rem; line-height: 1.5; white-space: pre; overflow-x: auto; }
 .service-checks legend { font-size: .9rem; font-weight: 560; margin-bottom: .35rem; }
-.report-list { list-style: none; padding: 0; overflow: hidden; }
-.report-list li + li { border-top: 1px solid var(--line); }
-.report-list a { display: flex; align-items: center; gap: .85rem; padding: 1.15rem 1.3rem; color: var(--ink); text-decoration: none; }
-.report-list a:hover { background: var(--surface-hover); }
-.report-list a:focus-visible { outline-offset: -4px; }
-.report-list .row-icon { color: var(--sand-ink); background: var(--sand); }
-.report-entry { min-width: 0; flex: 1; }
-.report-entry strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.report-entry small, .section-title time { color: var(--muted); font-size: .81rem; }
-.report-reason { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); }
 .resource-loading { display: flex; align-items: center; gap: .6rem; }
 .account-search, .identity-list li, .usage-days > div { display: flex; align-items: center; gap: .75rem; }
 .account-search input { flex: 1; min-width: 0; }

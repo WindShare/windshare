@@ -17,7 +17,7 @@ func TestLinuxTmpfsDefaultOutputRetainsRangesAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bindErr := authority.BindDestination(context.Background())
+	bindErr := authority.PrepareDestination(context.Background())
 	closeErr := authority.Close()
 	if bindErr != nil || closeErr != nil {
 		t.Fatalf("tmpfs lost portable recovery: bind=%v close=%v", bindErr, closeErr)

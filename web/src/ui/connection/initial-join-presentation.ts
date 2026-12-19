@@ -1,4 +1,4 @@
-import type { ReceiverReconnectActivity } from '../../receiver/connection-state'
+import { canRetryConnection, type ReceiverReconnectActivity } from '../../receiver/connection-state'
 import type { InitialJoinState } from '../../receiver/initial-join'
 import type { receiverCopy } from '../locales/receiver'
 import type { ReceiverConnection, ReceiverFailure } from '../model'
@@ -167,12 +167,28 @@ function probingReconnectAction(
   }
 }
 
-function activeJoinSubject(
-  scenario: 'bandwidth' | 'continuous' | 'initial',
+function pausedJoinTitle(
+  reason: Extract<InitialJoinState, { kind: 'paused' }>['reason'],
   t: typeof receiverCopy.en.connection,
-): JoinSubjectCopy {
-  if (scenario === 'bandwidth') return { title: t.waitingBandwidth, subtitle: t.bandwidthStatus }
-  if (scenario === 'continuous') return { title: t.waitingSender, subtitle: t.senderStatus }
+): string {
+  switch (reason) {
+    case 'server': return t.relayUnavailable
+    case 'bandwidth': return t.bandwidthBusy
+    case 'share_not_ready': return t.shareNotReady
+    case 'timeout': return t.connectionTimedOut
+    case 'unreachable': return t.temporarilyUnavailable
+  }
+}
+
+/** The card and connection details must agree even during silent first retries. */
+export function initialJoinSubject(join: InitialJoinState, t: typeof receiverCopy.en.connection): JoinSubjectCopy {
+  if (join.kind === 'paused') return { title: pausedJoinTitle(join.reason, t), subtitle: null }
+  const reason = join.kind === 'connecting' ? join.congestion : join.reason
+  if (reason === 'bandwidth') return { title: t.waitingBandwidth, subtitle: t.bandwidthStatus }
+  if (join.kind === 'waiting' && reason === 'server' && isVisibleRetryWait(join)) {
+    return { title: t.relayUnavailable, subtitle: null }
+  }
+  if (join.mode === 'continuous') return { title: t.waitingSender, subtitle: t.senderStatus }
   return { title: t.connectingSender, subtitle: null }
 }
 
@@ -230,8 +246,7 @@ function presentPaused(
     // the in-memory share key needed by Reconnect and Continue waiting.
     preventPullRefresh: true,
     icon: 'alert',
-    title: join.reason === 'bandwidth' ? t.relayUnavailable : t.senderUnreachable,
-    subtitle: join.reason === 'bandwidth' ? t.bandwidthTimeout : t.unreachableStatus,
+    ...initialJoinSubject(join, t),
     statusPill: coolingDown ? { kind: 'countdown', label: t.retryAvailableIn(cooldownSeconds) } : null,
     reconnect: {
       emphasis: 'primary',
@@ -256,10 +271,7 @@ function presentWaiting(
   if (!isVisibleRetryWait(join) && !retryEngaged) {
     return presentCalmConnecting(slowElapsed, t)
   }
-  let scenario: 'bandwidth' | 'continuous' | 'initial' = 'initial'
-  if (join.reason === 'bandwidth') scenario = 'bandwidth'
-  else if (join.mode === 'continuous') scenario = 'continuous'
-  return presentActiveConnecting(activeJoinSubject(scenario, t), {
+  return presentActiveConnecting(initialJoinSubject(join, t), {
     statusPill: { kind: 'countdown', label: formatRetryCountdown(retrySeconds, t) },
     reconnect: waitingReconnectAction(cooldownSeconds > 0, t),
     refreshReassurance: t.retryingNoNeedToRefresh,
@@ -274,24 +286,12 @@ function presentConnecting(
   t: typeof receiverCopy.en.connection,
 ): JoinLifecyclePresentation {
   const keepRetrySlots = retryEngaged || join.mode === 'continuous'
-  if (join.congestion === 'bandwidth') {
-    return presentActiveConnecting(activeJoinSubject('bandwidth', t), {
-      statusPill: keepRetrySlots ? { kind: 'probing', label: t.retryingNow } : null,
-      reconnect: keepRetrySlots ? probingReconnectAction(t) : null,
-      refreshReassurance: keepRetrySlots ? t.retryingNoNeedToRefresh : t.noNeedToRefresh,
-      showDiagnostics: join.mode === 'continuous',
-    })
-  }
-  if (!keepRetrySlots) {
-    return presentCalmConnecting(slowElapsed, t)
-  }
-  // Keep the status pill and action slots mounted during in-flight probes so
-  // the card never shifts layout or implies canceling the active handshake.
-  const scenario = join.mode === 'continuous' ? 'continuous' : 'initial'
-  return presentActiveConnecting(activeJoinSubject(scenario, t), {
-    statusPill: { kind: 'probing', label: t.retryingNow },
-    reconnect: probingReconnectAction(t),
-    refreshReassurance: t.retryingNoNeedToRefresh,
+  if (!keepRetrySlots && join.congestion === undefined) return presentCalmConnecting(slowElapsed, t)
+  // Keep the action slots stable during probes without offering to interrupt a live handshake.
+  return presentActiveConnecting(initialJoinSubject(join, t), {
+    statusPill: keepRetrySlots ? { kind: 'probing', label: t.retryingNow } : null,
+    reconnect: keepRetrySlots ? probingReconnectAction(t) : null,
+    refreshReassurance: keepRetrySlots ? t.retryingNoNeedToRefresh : t.noNeedToRefresh,
     showDiagnostics: join.mode === 'continuous',
   })
 }
@@ -329,7 +329,7 @@ function presentReconnecting(
   }
   return presentActiveConnecting(reconnectingWaitSubject(activity.reason, t), {
     statusPill: { kind: 'countdown', label: formatRetryCountdown(retrySeconds, t) },
-    reconnect: waitingReconnectAction(activity.reason !== 'backoff', t),
+    reconnect: waitingReconnectAction(!canRetryConnection(activity), t),
     refreshReassurance: t.retryingNoNeedToRefresh,
     showDiagnostics: true,
   })
@@ -382,14 +382,36 @@ function presentJoinLifecycle(input: InitialJoinCardInput): JoinLifecyclePresent
   }
 }
 
+export function showPartialStop(activity: InitialJoinState | ReceiverReconnectActivity | undefined): boolean {
+  if (activity?.relayReport !== 'partial-stop') return false
+  if (activity.kind === 'connecting') return !('congestion' in activity)
+  if (activity.kind === 'paused') return true
+  return activity.reason === 'unreachable' || activity.reason === 'share_not_ready' || activity.reason === 'backoff'
+}
+
 /**
  * Pure projection from connection timing and browser online hint to focused initial-join UI.
  * navigator.onLine is advisory only: it never masks paused/waiting states, disables recovery
  * controls, or promises automatic resumption past the finite initial join window.
  */
 export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoinCardModel {
+  const lifecycle = presentJoinLifecycle(input)
+  const { connection } = input
+  let subtitle = lifecycle.subtitle
+  if (connection.kind === 'idle') {
+    // A fast alternative may still connect during the silent first backoffs.
+    const { join } = connection
+    const visible = input.retryEngaged || join?.kind === 'paused' || shouldEngageRetry(join)
+    if (visible && showPartialStop(join)) subtitle = input.t.partialStopHint
+    if (join?.kind === 'paused' && join.reason === 'unreachable' && input.online) {
+      subtitle ??= input.t.unreachableHint
+    }
+  } else if (connection.kind === 'reconnecting' && showPartialStop(connection.activity)) {
+    subtitle = input.t.partialStopHint
+  }
   return {
-    ...presentJoinLifecycle(input),
+    ...lifecycle,
+    subtitle,
     offlineNotice: input.online ? null : input.t.offlineNotice,
   }
 }
@@ -410,6 +432,8 @@ function initialJoinFailureCopy(
   switch (failure.kind) {
     case 'invalidLink':
       return { title: t.invalidLinkTitle, canTryAnotherLink: true }
+    case 'shareEnded':
+      return { title: t.shareEnded, canTryAnotherLink: true }
     case 'relayAccessDenied':
       return { title: t.relayAccessDenied, canTryAnotherLink: true }
     case 'secureContext':

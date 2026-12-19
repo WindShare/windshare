@@ -30,7 +30,7 @@ import {
   planZipEntry,
   requiresZip64End,
 } from '../../src/output/zip/policy'
-import { buildPartialZipBlob, ProgressiveZipWriter } from '../../src/output/zip/progressive-zip'
+import { preparePartialZipExport, ProgressiveZipWriter } from '../../src/output/zip/progressive-zip'
 import { StreamingZipWriter } from '../../src/output/zip/streaming-zip'
 import { initialReceiveState } from '../../src/transfer/state'
 
@@ -274,7 +274,7 @@ describe('ZIP64 encoding boundaries and scale invariants', () => {
         return new Blob([io.readRange(BigInt(start), BigInt(end))])
       },
     } as unknown as File
-    const partialBlob = await buildPartialZipBlob(sparseFile, await store.listTaskFiles(taskId))
+    const { blob: partialBlob } = await preparePartialZipExport(sparseFile, await store.listTaskFiles(taskId))
     const partialReader = new ZipReader(new BlobReader(partialBlob), { checkSignature: true, useWebWorkers: false })
     try {
       const partialEntries = await partialReader.getEntries()

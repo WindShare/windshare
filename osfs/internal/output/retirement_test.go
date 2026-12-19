@@ -19,6 +19,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const (
@@ -36,16 +37,16 @@ func TestDiscardOperationAcquiresDirLockBeforeProbingTaskLock(t *testing.T) {
 	sel, intent, fileID := createPausedSingleFileOp(t, root, 0x71)
 	opID := intent.OperationID()
 
-	rootDir, _, err := OpenContainer(root, false)
+	rootDir, err := containerfs.OpenExistingContainer(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rootDir.Close()
-	dirLock, err := acquireDirLock(rootDir)
+	dirLock, err := containerfs.AcquireDirLock(rootDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrlDir, err := openChildDir(rootDir, ControlDirName)
+	ctrlDir, err := containerfs.OpenChildDir(rootDir, ControlDirName)
 	if err != nil {
 		_ = dirLock.Close()
 		t.Fatal(err)
@@ -65,12 +66,12 @@ func TestDiscardOperationAcquiresDirLockBeforeProbingTaskLock(t *testing.T) {
 	// Simulate a concurrent get/resume retry winning dirLock and acquiring
 	// task.lock before releasing dirLock.
 	opDirName := hex.EncodeToString(opID.Bytes())
-	opDir, err := openChildDir(ctrlDir, opDirName)
+	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if err != nil {
 		_ = dirLock.Close()
 		t.Fatal(err)
 	}
-	taskLock, _, err := acquireLockFile(opDir, taskLockFileName, false)
+	taskLock, err := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if err != nil {
 		_ = opDir.Close()
 		_ = dirLock.Close()
@@ -126,7 +127,7 @@ func TestDiscardOperationAndConcurrentReopenNeverCorruptActiveResume(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := reopen.BindDestination(ctx); err != nil {
+		if err := reopen.PrepareDestination(ctx); err != nil {
 			_ = reopen.Close()
 			t.Fatal(err)
 		}
@@ -165,14 +166,11 @@ func TestDiscardOperationAndConcurrentReopenNeverCorruptActiveResume(t *testing.
 
 		switch lookup.Kind() {
 		case LookupReopened:
-			// completeReopenedSingleFile retires the operation via FinalizeTree(Success),
-			// so a concurrent DiscardOperation either observes the active task.lock
-			// (ErrBusy) or acquires dirLock after completion already removed opDir
-			// (FailureLookup with fs.ErrNotExist). It must never discard or corrupt it.
-			diag, hasDiag := DiagnosticFor(discardErr)
-			retiredBeforeDiscard := hasDiag && diag.Stage == FailureLookup && errors.Is(discardErr, fs.ErrNotExist)
-			if discardRes.Valid() || FailureForStage(discardErr, FailureClose) != nil ||
-				(!errors.Is(discardErr, ErrBusy) && !retiredBeforeDiscard) {
+			// A successful reopen owns the lease until retirement. Discard can
+			// only observe that lease or the absence of the retired operation.
+			busy := !discardRes.Valid() && errors.Is(discardErr, ErrBusy) && FailureForStage(discardErr, FailureClose) == nil
+			retired := discardErr == nil && discardRes.OperationID() == opID && discardRes.State() == RecoveryOperationAlreadyAbsent
+			if !busy && !retired {
 				t.Fatalf(
 					"iter %d: reopened op raced with discard = (%+v, %v), want ErrBusy or not-found after retirement",
 					i, discardRes, discardErr,
@@ -212,7 +210,7 @@ func TestOperationDiscardKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 	// Discard detaches the operation and stops Authority before blocking on dirLock.
 	waitUntil(t, func() bool { return !op.Idle() })
 
-	probe, _, probeErr := acquireLockFile(opDir, taskLockFileName, true)
+	probe, probeErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if !errors.Is(probeErr, ErrNamespaceLockBusy) {
 		if probe != nil {
 			_ = probe.Close()
@@ -273,21 +271,20 @@ func TestOperationDiscardLeavesRootCloseToAuthorityClose(t *testing.T) {
 		t.Fatalf("operation dir survived Discard: %v", err)
 	}
 
-	// Pre-closing the underlying root handle proves Authority.Close (not
-	// Operation.Discard) owns closing a.root and surfaces trailing close errors.
-	if auth.root == nil || auth.root.handle == nil {
-		t.Fatal("Authority.root was closed prematurely by Operation.Discard")
+	// Keeping auth.root usable after Operation.Discard and closed only once
+	// Authority.Close runs proves Authority (not Operation.Discard) owns a.root.
+	savedRoot := auth.root
+	if savedRoot == nil {
+		t.Fatal("Authority.root was cleared prematurely by Operation.Discard")
 	}
-	if err := auth.root.handle.Close(); err != nil {
-		t.Fatalf("pre-close root handle = %v", err)
+	if _, err := containerfs.ReadDirNames(savedRoot); err != nil {
+		t.Fatalf("Authority.root handle was closed prematurely by Operation.Discard: %v", err)
 	}
-	closeErr := auth.Close()
-	if closeErr == nil {
-		t.Fatal("Authority.Close returned nil after pre-closed root handle")
+	if err := auth.Close(); err != nil {
+		t.Fatalf("Authority.Close after Discard = %v", err)
 	}
-	diag, ok := DiagnosticFor(closeErr)
-	if !ok || diag.Stage != FailureClose {
-		t.Fatalf("Authority.Close diagnostic = (%+v, %t), want FailureClose", diag, ok)
+	if _, err := containerfs.ReadDirNames(savedRoot); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("ReadDirNames(savedRoot) after Authority.Close = %v, want fs.ErrClosed", err)
 	}
 }
 
@@ -323,7 +320,7 @@ func TestOperationDiscardCanceledContextRetainsDirectory(t *testing.T) {
 
 func TestRetireControlDirDistinguishesAbsentDirCloseErrorFromUnremovedDir(t *testing.T) {
 	root := t.TempDir()
-	rootDir, _, err := OpenContainer(root, false)
+	rootDir, err := containerfs.OpenExistingContainer(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +329,7 @@ func TestRetireControlDirDistinguishesAbsentDirCloseErrorFromUnremovedDir(t *tes
 	closeErr := errors.New("trailing release failed")
 	marked := false
 	retired, err := retireControlDir(rootDir, "00000000000000000000000000000000", operationRetirementHooks{
-		markCleanupPending: func() {
+		markCleanupPending: func(retirementIntent) {
 			marked = true
 		},
 		release: func() error {
@@ -380,7 +377,7 @@ func TestFinalizeTreeSuccessKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		settlement, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+		settlement, finErr := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 		if finErr == nil && settlement.Kind() != transfer.DirectTreeSettlementSuccess {
 			finErr = errors.New("unexpected tree settlement")
 		}
@@ -393,7 +390,7 @@ func TestFinalizeTreeSuccessKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 		return op.completed
 	})
 
-	probe, _, probeErr := acquireLockFile(opDir, taskLockFileName, true)
+	probe, probeErr := containerfs.AcquireLockFile(opDir, taskLockFileName)
 	if !errors.Is(probeErr, ErrNamespaceLockBusy) {
 		if probe != nil {
 			_ = probe.Close()
@@ -421,7 +418,7 @@ func TestFinalizeTreeSuccessKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 	}
 }
 
-func TestDiscardOperationRemovesCorruptJournalUnderDirLock(t *testing.T) {
+func TestDiscardOperationPreservesUnidentifiableScratch(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	_, intent, _ := createPausedSingleFileOp(t, root, 0xc1)
@@ -433,11 +430,14 @@ func TestDiscardOperationRemovesCorruptJournalUnderDirLock(t *testing.T) {
 	}
 
 	summary, err := DiscardOperation(ctx, root, opID)
-	if err != nil || summary.State() != RecoveryOperationDiscarded || summary.OperationID() != opID {
+	if !errors.Is(err, ErrOperationChanged) || summary.Valid() {
 		t.Fatalf("DiscardOperation on corrupt journal = (%+v, %v)", summary, err)
 	}
-	if _, err := os.Stat(filepath.Join(root, ControlDirName)); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("control dir survived corrupt-journal discard: %v", err)
+	// Without a header even the purported journal could be a replacement.
+	requirePresent(t, journalPath)
+	parts := partFilesInOpDirForTest(t, filepath.Dir(journalPath))
+	if len(parts) != 1 {
+		t.Fatalf("unverifiable stages = %v", parts)
 	}
 }
 
@@ -494,7 +494,7 @@ func TestDiscardOperationRejectsReplacedOperationIdentityUnderDirLock(t *testing
 	}
 }
 
-func TestOperationRetirementRemovesPrivateScratchAndPreservesExternalEntries(t *testing.T) {
+func TestOperationRetirementRemovesOnlyOwnedScratch(t *testing.T) {
 	ctx := context.Background()
 	for _, mode := range []string{"discard", "complete"} {
 		t.Run(mode, func(t *testing.T) {
@@ -515,6 +515,16 @@ func TestOperationRetirementRemovesPrivateScratchAndPreservesExternalEntries(t *
 				t.Fatal(err)
 			}
 			opDir := filepath.Join(root, ControlDirName, hex.EncodeToString(opID.Bytes()))
+			parts := partFilesInOpDirForTest(t, opDir)
+			if len(parts) != 1 {
+				t.Fatal(parts)
+			}
+			known := filepath.Join(opDir, parts[0])
+			nested := filepath.Join(opDir, "unknown.part", "nested")
+			mkdirAll(t, nested)
+			if err := os.WriteFile(filepath.Join(nested, "keep.txt"), []byte("keep"), privateFileMode); err != nil {
+				t.Fatal(err)
+			}
 			scratchExtra := filepath.Join(opDir, "state.log (conflicted copy)")
 			if err := os.WriteFile(scratchExtra, []byte("scratch-junk"), 0o600); err != nil {
 				t.Fatal(err)
@@ -529,8 +539,16 @@ func TestOperationRetirementRemovesPrivateScratchAndPreservesExternalEntries(t *
 				finishPausedSingleFileOp(t, root, sel, receivecontract.AutomaticOperation(), fileID, seed)
 			}
 
-			if _, err := os.Stat(opDir); !errors.Is(err, fs.ErrNotExist) {
-				t.Fatalf("operation scratch dir survived %s: %v", mode, err)
+			requireDiscarded(t, known)
+			requireDiscarded(t, filepath.Join(opDir, journalFileName))
+			requireDiscarded(t, filepath.Join(opDir, taskLockFileName))
+			requirePresent(t, filepath.Join(nested, "keep.txt"))
+			if got, err := os.ReadFile(scratchExtra); err != nil || string(got) != "scratch-junk" {
+				t.Fatalf("conflict copy after %s = (%q, %v)", mode, got, err)
+			}
+			inv, err := ListOperations(ctx, root)
+			if err != nil || len(inv.Summaries()) != 0 || !inv.UnknownEntries() {
+				t.Fatalf("retired scratch inventory: %+v, %v", inv, err)
 			}
 			if got, err := os.ReadFile(destForeign); err != nil || string(got) != "keep-dest" {
 				t.Fatalf("destination file after %s = (%q, %v)", mode, got, err)
@@ -549,7 +567,7 @@ func openActiveSingleFileOp(t *testing.T, root string, seed byte) (*Authority, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
@@ -628,7 +646,7 @@ func finishPausedSingleFileOp(
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := reopen.SelectOperation(ctx, sel, selector)
@@ -683,7 +701,7 @@ func completeReopenedSingleFile(
 	if _, err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	_, err = session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	_, err = session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 	return err
 }
 
@@ -818,7 +836,7 @@ func prepareCreateReadyAuthority(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
@@ -843,23 +861,23 @@ func mustPhysicalReservationName(t *testing.T, op *Operation) string {
 	return res.PhysicalName()
 }
 
-func holdDirLockAndOpenOpDir(t *testing.T, root string, opID receivecontract.OperationID) (*DirLock, *Dir, *Dir) {
+func holdDirLockAndOpenOpDir(t *testing.T, root string, opID receivecontract.OperationID) (*containerfs.DirLock, *containerfs.Dir, *containerfs.Dir) {
 	t.Helper()
-	rootDir, _, err := OpenContainer(root, false)
+	rootDir, err := containerfs.OpenExistingContainer(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rootDir.Close()
-	dirLock, err := acquireDirLock(rootDir)
+	dirLock, err := containerfs.AcquireDirLock(rootDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrlDir, err := openChildDir(rootDir, ControlDirName)
+	ctrlDir, err := containerfs.OpenChildDir(rootDir, ControlDirName)
 	if err != nil {
 		_ = dirLock.Close()
 		t.Fatal(err)
 	}
-	opDir, err := openChildDir(ctrlDir, hex.EncodeToString(opID.Bytes()))
+	opDir, err := containerfs.OpenChildDir(ctrlDir, hex.EncodeToString(opID.Bytes()))
 	if err != nil {
 		_ = errors.Join(ctrlDir.Close(), dirLock.Close())
 		t.Fatal(err)

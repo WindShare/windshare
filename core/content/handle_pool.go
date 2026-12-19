@@ -280,7 +280,7 @@ func (e *evictedRevision) close() error {
 func (p *HandlePool) reapAllStoresLocked(effects *reapEffects) bool {
 	reaped := false
 	for store := range p.stores {
-		if store.reapLocked(store.clock.Now(), effects) {
+		if store.reapLocked(store.now(), effects) {
 			reaped = true
 		}
 	}
@@ -390,6 +390,7 @@ func (p *HandlePool) detachIdleVictimLocked(
 ) *evictedRevision {
 	victimStore := victim.store
 	p.unlinkIdleLocked(victim)
+	victimStore.refreshExpiryLocked()
 	if victimStore.revisions[victim.descriptor.FileID()] == victim {
 		delete(victimStore.revisions, victim.descriptor.FileID())
 	}

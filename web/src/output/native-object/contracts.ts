@@ -1,3 +1,25 @@
+import type { NativeErrorClass } from '../../transfer/native-error'
+
+/**
+ * Plain serializable OPFS file location passed to the Dedicated Worker so the worker
+ * acquires its own `FileSystemFileHandle` instead of structured-cloning handles across
+ * `postMessage` (which Safari/WebKit rejects with `DataCloneError`).
+ */
+export interface NativeObjectTarget {
+  readonly directoryName: string
+  readonly objectName: string
+}
+
+export type NativeSupportProbeStage =
+  | 'worker'
+  | 'prototype'
+  | 'storage'
+  | 'root'
+
+export type NativeSupportProbeResult =
+  | Readonly<{ supported: true }>
+  | Readonly<{ supported: false; stage: NativeSupportProbeStage; errorClass?: NativeErrorClass }>
+
 /** The worker resolves a write only after every byte has reached the native handle. */
 export interface NativeObjectIO {
   writeAt(offset: bigint, bytes: Uint8Array): Promise<void>
@@ -7,7 +29,7 @@ export interface NativeObjectIO {
   close(): Promise<void>
 }
 
-export type NativeObjectFactory = (handle: FileSystemFileHandle) => Promise<NativeObjectIO>
+export type NativeObjectFactory = (target: NativeObjectTarget) => Promise<NativeObjectIO>
 
 export interface NativeSyncHandle {
   write(bytes: Uint8Array, options: { at: number }): number
@@ -18,7 +40,7 @@ export interface NativeSyncHandle {
 }
 
 export type NativeRequest = Readonly<{ id: number } & (
-  | { kind: 'open'; handle: FileSystemFileHandle }
+  | { kind: 'open'; directoryName: string; objectName: string }
   | { kind: 'write'; offset: bigint; bytes: Uint8Array }
   | { kind: 'truncate'; length: bigint }
   | { kind: 'size' | 'flush' | 'close' }

@@ -14,6 +14,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/networkendpoint"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine/internal/networkruntime"
@@ -91,6 +92,8 @@ const (
 	DestinationBindingNoSpace               = output.DestinationBindingNoSpace
 	DestinationBindingInUse                 = output.DestinationBindingInUse
 	DestinationBindingIO                    = output.DestinationBindingIO
+	DestinationBindingChanged               = output.DestinationBindingChanged
+	DestinationBindingInvalidPath           = output.DestinationBindingInvalidPath
 )
 
 type InvalidNameReason = catalog.InvalidNameReason
@@ -303,7 +306,7 @@ func classifyBoundaryError(cause error) (Failure, bool) {
 // on unproven initial joins, keeping class, recovery reason, and code aligned.
 func classifyRecoveryOutcome(cause error) (Failure, bool) {
 	switch {
-	case errors.Is(cause, relayset.ErrReceiverShareStopped):
+	case session.PeerStopped(cause), errors.Is(cause, relayset.ErrReceiverShareStopped):
 		return Failure{Code: FailureShareStopped}, true
 	case errors.Is(cause, relayset.ErrReceiverWaitExpired):
 		return Failure{Code: FailureDeadline}, true

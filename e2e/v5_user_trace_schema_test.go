@@ -144,9 +144,9 @@ func buildV5TracePayloadSchemas() map[string]*v5TraceObjectSchema {
 		v5TraceObjectField("file_outcomes", fileOutcomes, false),
 		v5TraceObjectField("capacity_wait", capacityWait, false),
 	)
-	omissionSample := v5TraceSchema(
+	omissionCount := v5TraceSchema(
 		v5TraceFields(v5TraceString, "reason"),
-		v5TraceOptionalFields(v5TraceRawString, "detail"),
+		v5TraceFields(v5TraceDecimal, "count"),
 	)
 
 	return map[string]*v5TraceObjectSchema{
@@ -170,7 +170,7 @@ func buildV5TracePayloadSchemas() map[string]*v5TraceObjectSchema {
 		),
 		"source_omissions": v5TraceSchema(
 			v5TraceFields(v5TraceDecimal, "count"),
-			v5TraceObjectSliceField("samples", omissionSample),
+			v5TraceObjectSliceField("reason_counts", omissionCount),
 		),
 		"relay_connected": v5TraceSchema(v5TraceObjectField("relay_origin", relayOrigin, false)),
 		"relay_availability": v5TraceSchema(

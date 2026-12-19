@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine/output"
 )
 
 // Authority reacquires the destination and exact operation ownership for each
@@ -13,7 +14,7 @@ import (
 // Discard must release its leases before returning, preserving any close error.
 type Authority interface {
 	List(context.Context) (Snapshot, error)
-	Discard(context.Context, receivecontract.OperationID) (DiscardReport, error)
+	Discard(context.Context, receivecontract.OperationID, receivecontract.DiscardPolicy) (DiscardReport, error)
 }
 
 type Inventory struct {
@@ -75,6 +76,8 @@ func (inventory *Inventory) CheckDiscard(id receivecontract.OperationID) *Failur
 	return &Failure{Kind: FailureChanged, Reason: reasonOperationChanged, Cause: ErrContract}
 }
 
+// Discard relinquishes the selected operation's progress after interactive
+// confirmation. Conditional one-click actions use Authority.Discard directly.
 func (inventory *Inventory) Discard(ctx context.Context, id receivecontract.OperationID) DiscardResult {
 	if failure := inventory.CheckDiscard(id); failure != nil {
 		return DiscardResult{Failure: failure, Err: failure}
@@ -87,9 +90,15 @@ func (inventory *Inventory) Discard(ctx context.Context, id receivecontract.Oper
 		failure := classifyFailure(err, true)
 		return DiscardResult{Failure: failure, Err: err}
 	}
-	report, err := inventory.authority.Discard(ctx, id)
+	report, err := inventory.authority.Discard(ctx, id, receivecontract.DiscardAllowProgressLoss)
 	if !report.Valid() || report.ID != id {
 		cause := errors.Join(ErrContract, err)
+		return DiscardResult{Failure: classifyFailure(cause, true), Err: cause, CleanupError: AuthorityCloseFailure(err)}
+	}
+	// A numbered inventory selection must still match the task that the user
+	// confirmed. An idempotent desktop discard can accept absence directly.
+	if report.Status == DiscardAlreadyAbsent {
+		cause := errors.Join(output.ErrOperationChanged, err)
 		return DiscardResult{Failure: classifyFailure(cause, true), Err: cause, CleanupError: AuthorityCloseFailure(err)}
 	}
 	// Report and error are independent: cleanup may have finished even when the

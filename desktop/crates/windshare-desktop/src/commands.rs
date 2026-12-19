@@ -146,7 +146,7 @@ impl Desktop {
             Action::StopShare(id) => self.stop_share(id, window, cx),
             Action::ShareAgain(id) => self.share_again(id, window, cx),
             Action::ConfigureShare(id) => self.configure_share(id, window, cx),
-            Action::OpenAccount => self.open_account(window, cx),
+            Action::OpenAccount(entry) => self.open_account(entry, window, cx),
             Action::ReloadAccountSelection => self.reload_account_selection(cx),
             Action::DismissCommunityNotice => {
                 if self.community_notice.dismiss() {
@@ -397,6 +397,7 @@ impl Desktop {
         }
         let operation = self.next_operation();
         self.receive_flow = ReceiveFlow::Opening { operation };
+        self.on_receive_link_entry_exit(cx);
         self.focus_task(window, cx);
         tracing::info!(
             event = "receive.opening",

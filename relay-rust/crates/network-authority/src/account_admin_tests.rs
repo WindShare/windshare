@@ -1,5 +1,5 @@
 use super::*;
-use windshare_relay_access::restrictions::Restriction;
+use windshare_relay_access::blocks::BlockEntry;
 
 const ADMIN: &str = "active-admin";
 
@@ -194,12 +194,10 @@ fn blocked_account_diagnostics_are_read_only_numeric_and_bounded() {
         },
     )
     .unwrap();
-    authority
-        .set_restriction(Restriction::Account(id), true)
-        .unwrap();
+    authority.set_block(BlockEntry::Account(id), true).unwrap();
     let writes = authority.store.put_count;
     let details = authority.account_by_id(ADMIN, &text).unwrap();
-    assert!(details.restricted && details.has_older_usage);
+    assert!(details.blocked && details.has_older_usage);
     assert_eq!(
         (
             details.today_day,
@@ -220,10 +218,7 @@ fn blocked_account_diagnostics_are_read_only_numeric_and_bounded() {
             .version
     );
     assert_eq!(details.entitlement_version, session.entitlement.version + 1);
-    assert_eq!(
-        details.restriction_version,
-        authority.restriction_version().unwrap()
-    );
+    assert_eq!(details.block_version, authority.block_version().unwrap());
     assert_eq!(
         details
             .recent_usage

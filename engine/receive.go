@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/transfer"
@@ -16,6 +17,8 @@ import (
 type ReceiveRecoveryAction = receive.RecoveryAction
 type ReceiveRecoveryReason = receive.RecoveryReason
 type ReceiveShareStopSource = receive.ShareStopSource
+type ReceiveStopEvidence = receive.StopEvidence
+type ReceiveStopAssessment = receive.StopAssessment
 type ReceiveSourceDriftState = receive.SourceDriftState
 type ReceiveRecoveryOutcome = receive.RecoveryOutcome
 type ReceiveProgressRetention = receive.ProgressRetention
@@ -30,12 +33,14 @@ type ReceiveItemFailures = receive.ItemFailures
 // owns its retained output and awaits a recovery decision. Both Failure and
 // ItemFailures are closed, privacy-safe domain projections computed by Engine.
 type ReceivePause struct {
-	Operation    receivecontract.OperationID
-	Recovery     ReceiveRecoveryOutcome
-	Failure      Failure
-	Actions      []ReceiveRecoveryAction
-	ItemFailures ReceiveItemFailures
-	Transfer     transfer.JobResult
+	// RelayRetryAfter is the remaining wait at pause time when every relay is cooling down.
+	RelayRetryAfter time.Duration
+	Operation       receivecontract.OperationID
+	Recovery        ReceiveRecoveryOutcome
+	Failure         Failure
+	Actions         []ReceiveRecoveryAction
+	ItemFailures    ReceiveItemFailures
+	Transfer        transfer.JobResult
 }
 
 func (pause ReceivePause) Allows(action ReceiveRecoveryAction) bool {
@@ -65,6 +70,7 @@ const (
 	ReceiveRetentionNone                      = receive.RetentionNone
 	ReceiveRetentionCheckpoints               = receive.RetentionCheckpoints
 	ReceiveRetentionCleanupPending            = receive.RetentionCleanupPending
+	ReceiveRetentionCleanupReview             = receive.RetentionCleanupReview
 	ReceiveRetentionDiscarded                 = receive.RetentionDiscarded
 	ReceiveCleanupNone                        = receive.CleanupScopeNone
 	ReceiveCleanupOutput                      = receive.CleanupScopeOutput
@@ -168,14 +174,15 @@ type ReceiveTask struct {
 func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) (*ReceiveTask, error) {
 	// Admission transfers value ownership before asynchronous work can outlive its caller.
 	capability := cloneLink(request.Capability)
-	var expand func(context.Context) ([]string, error)
+	var discovery relayset.CandidateDiscovery
+	var resolvedRelays []string
 	if request.Session == nil {
-		known, resolveExpand, resolveErr := engine.network.Resolve(capability)
+		known, discover, resolveErr := engine.network.Resolve(capability)
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
-		capability.Relays = known
-		expand = resolveExpand
+		resolvedRelays = known
+		discovery = discover
 	}
 	var selection *transfer.SelectionRules
 	if request.Selection != nil {
@@ -210,12 +217,14 @@ func (engine *Engine) StartReceive(ctx context.Context, request ReceiveRequest) 
 	dependencies := receive.Dependencies{
 		Clock: injected.Clock, ReceiverDial: receiveDial(injected.ReceiverDial),
 		Recovery: injected.Recovery.native(), PeerFactory: injected.PeerFactory,
-		Connectivity:     engine.connectivity,
-		Capacity:         engine.receiveCapacity,
-		ResolveEndpoints: expand,
-		ICEPool:          engine.network.ICEPool,
-		SleepInhibitor:   engine.config.SleepInhibitor,
-		Tracker:          tracker,
+		Connectivity:   engine.connectivity,
+		Capacity:       engine.receiveCapacity,
+		ResolvedRelays: resolvedRelays,
+		Discovery:      discovery,
+		RelayAliases:   engine.network.VerifiedAliases,
+		ICEPool:        engine.network.ICEPool,
+		SleepInhibitor: engine.config.SleepInhibitor,
+		Tracker:        tracker,
 	}
 	current, err := startWorkflow(engine, ctx, "receive", internalRequest.Diagnostics, func(ctx context.Context, control task.Control) task.Completion[receive.Result] {
 		dependencies.Control = control
@@ -239,12 +248,13 @@ func cloneLink(value link.Link) link.Link {
 func projectReceivePause(paused receive.Pause) ReceivePause {
 	failure, _ := DescribeFailure(paused.Cause)
 	return ReceivePause{
-		Operation:    paused.Operation,
-		Recovery:     paused.Recovery,
-		Failure:      failure,
-		Actions:      paused.Actions,
-		ItemFailures: paused.ItemFailures,
-		Transfer:     paused.Transfer,
+		RelayRetryAfter: paused.RelayRetryAfter,
+		Operation:       paused.Operation,
+		Recovery:        paused.Recovery,
+		Failure:         failure,
+		Actions:         paused.Actions,
+		ItemFailures:    paused.ItemFailures,
+		Transfer:        paused.Transfer,
 	}
 }
 

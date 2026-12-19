@@ -527,7 +527,7 @@ func (q *inboundQueue) deferInboundLocked(
 	if consumesFrame && q.deferredFrames >= cap(q.control) {
 		return protocolsession.OperationDrop, protocolsession.ErrRouterControlFull
 	}
-	bodyLen := len(message.Body())
+	bodyLen := message.BodyLen()
 	if message.Kind() == protocolsession.MessageCancel {
 		if bodyLen > protocolsession.RouterControlQueueByteLimit-q.deferredCancelBytes {
 			return protocolsession.OperationDrop, protocolsession.ErrRouterControlFull
@@ -651,9 +651,9 @@ func (q *inboundQueue) retireDeferred(id protocolsession.OperationID, pending []
 			q.deferredFrames--
 		}
 		if retired.message.Kind() == protocolsession.MessageCancel {
-			q.deferredCancelBytes -= len(retired.message.Body())
+			q.deferredCancelBytes -= retired.message.BodyLen()
 		} else {
-			q.deferredBytes -= len(retired.message.Body())
+			q.deferredBytes -= retired.message.BodyLen()
 		}
 	}
 }

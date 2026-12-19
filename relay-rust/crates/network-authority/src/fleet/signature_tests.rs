@@ -97,8 +97,9 @@ fn relay_spelling_and_text_match_the_shared_edge_table() {
         assert!(!valid_text(&format!("region{c}")));
         assert!(relay_identity(&format!("https://relay.example/base{c}")).is_err());
     }
+    assert!(relay_identity("https://relay.example/a\u{0085}b").is_err());
     assert_eq!(
-        relay_identity("https://relay.example/a\u{0085}b").unwrap(),
+        relay_identity("https://relay.example/a%C2%85b").unwrap(),
         "wss://relay.example/a%C2%85b/v2/ws"
     );
     assert_eq!(

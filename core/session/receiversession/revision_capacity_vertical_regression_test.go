@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -126,6 +127,39 @@ func TestTransferJobExplicitlySettlesMoreThanShareStableHandleLimit(t *testing.T
 	}
 }
 
+func TestTransferJobReusesSingleSenderSlotAcrossFiles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const fileCount = 16
+		pool := content.DefaultHandlePoolConfig()
+		pool.Limits = content.CapacityLimits{StableHandles: 1, ActiveLeases: 1}
+		fixture := newCapacityFixtureWithPool(t, fileCount, pool)
+		sender, receiver := connectVerticalPair(t, fixture.senderFactory, fixture.receiverFactory)
+		defer sender.Close()
+		defer receiver.Close()
+
+		intent := syntheticCapacityReceiveIntent(t, fixture.share, fixture.syntheticRoot)
+		jobID, err := transfer.TransferJobIDFromBytes(intent.Digest().Bytes()[:transfer.TransferJobIdentityBytes])
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, err := receiver.NewTransferJob(intent, jobID, newSyntheticCapacityOutput(t, intent), diagnostics.Sink{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// RELEASE can reach the sender before OPEN. Only the first actual
+		// collision may consume the shared retry budget.
+		result := job.Run(context.Background())
+		if result.Outcome != transfer.DirectTreeOutcomeSuccess || result.SucceededFiles != fileCount ||
+			result.Progress.CapacityWait.Attempts > 1 || len(result.RevisionCleanupFailures) != 0 ||
+			fixture.settlements.relinquished.Load() != fileCount {
+			t.Fatalf("published=%d releases=%d wait=%+v cleanup=%v cause=%v",
+				result.SucceededFiles, fixture.settlements.relinquished.Load(), result.Progress.CapacityWait,
+				result.RevisionCleanupFailures, result.TerminationCause)
+		}
+	})
+}
+
 var syntheticCapacityPayload = []byte{0x5a}
 
 type syntheticCapacityFixture struct {
@@ -139,6 +173,11 @@ type syntheticCapacityFixture struct {
 }
 
 func newSyntheticCapacityFixture(t *testing.T, fileCount uint64) *syntheticCapacityFixture {
+	t.Helper()
+	return newCapacityFixtureWithPool(t, fileCount, content.DefaultHandlePoolConfig())
+}
+
+func newCapacityFixtureWithPool(t *testing.T, fileCount uint64, config content.HandlePoolConfig) *syntheticCapacityFixture {
 	t.Helper()
 	share := syntheticCapacityID[catalog.ShareInstance](1)
 	syntheticRoot := syntheticCapacityID[catalog.DirectoryID](2)
@@ -240,7 +279,7 @@ func newSyntheticCapacityFixture(t *testing.T, fileCount uint64) *syntheticCapac
 		t.Fatal(err)
 	}
 
-	pool, err := content.NewHandlePool(content.DefaultHandlePoolConfig())
+	pool, err := content.NewHandlePool(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -582,9 +621,9 @@ func (*syntheticCapacityOutput) PauseTree(
 
 func (*syntheticCapacityOutput) FinalizeTree(
 	_ context.Context,
-	outcome transfer.DirectTreeOutcome,
+	final transfer.TreeFinalization,
 ) (transfer.DirectTreeSettlement, error) {
-	if outcome != transfer.DirectTreeOutcomeSuccess {
+	if final.Outcome != transfer.DirectTreeOutcomeSuccess {
 		return transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementPartial)
 	}
 	return transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementSuccess)

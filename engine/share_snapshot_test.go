@@ -24,9 +24,10 @@ func TestShareSnapshotTerminalIncludesOmissionsRecordedBeforeDone(t *testing.T) 
 	const relayURL = "https://relay.example"
 	dirID, _ := catalog.DirectoryIDFromBytes([]byte{9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9})
 	expected := catalog.SourceOmissions{
-		Directory: dirID,
-		Count:     2,
-		Samples: []catalog.SourceOmission{
+		Directory:    dirID,
+		Count:        2,
+		ReasonCounts: catalog.SourceOmissionCounts{catalog.SourceOmissionCloudPlaceholder: 2},
+		Issues: []catalog.SourceOmission{
 			{Name: "cloud.docx", Reason: catalog.SourceOmissionCloudPlaceholder},
 		},
 	}
@@ -83,7 +84,8 @@ func TestShareSnapshotTerminalIncludesOmissionsRecordedBeforeDone(t *testing.T) 
 			t.Fatalf("terminal state = %v, want %v", terminal.State, TaskFinished)
 		}
 		if terminal.SourceOmissions == nil || terminal.SourceOmissions.Count != expected.Count ||
-			len(terminal.SourceOmissions.Samples) != 1 || terminal.SourceOmissions.Samples[0] != expected.Samples[0] {
+			terminal.SourceOmissions.ReasonCounts[catalog.SourceOmissionCloudPlaceholder] != 2 ||
+			len(terminal.SourceOmissions.Issues) != 1 || terminal.SourceOmissions.Issues[0].SourceOmission != expected.Issues[0] {
 			t.Fatalf("terminal snapshot tore SourceOmissions: %+v", terminal.SourceOmissions)
 		}
 	}

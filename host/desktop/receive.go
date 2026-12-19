@@ -13,17 +13,9 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 )
-
-type requestError struct {
-	code       string
-	engineCode engine.FailureCode
-	err        error
-}
-
-func (e requestError) Error() string { return e.err.Error() }
-func (e requestError) Unwrap() error { return e.err }
 
 type receiveSessionHandle interface {
 	ID() engine.TaskID
@@ -218,11 +210,12 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 	case "receive_pause":
 		return true, a.receivePauseLocked(request)
 	case "receive_resume":
+		if request.RestartCheckpoint != "" {
+			return true, a.receiveDiscardCommandLocked(request)
+		}
 		return true, a.receiveResumeLocked(request)
-	case "receive_redownload":
-		return true, a.receiveRedownloadLocked(request)
-	case "receive_discard":
-		return true, a.receiveDiscardLocked(request)
+	case "receive_redownload", "receive_discard":
+		return true, a.receiveDiscardCommandLocked(request)
 	case "receive_dismiss":
 		return true, a.receiveDismissLocked(request)
 	case "receive_clear_completed":
@@ -245,60 +238,123 @@ const (
 	receiveDiscardForRedownload
 )
 
-// receiveDownloadReceipts retains a bounded FIFO ring of accepted receive_download
-// request digests so WebSocket reconnect replays stay idempotent even when the
-// original command was deduplicated onto another transfer or later dismissed,
-// without ever blocking capacity reclamation in Application.receives.
-type receiveDownloadReceipts struct {
+// Receipts outlive transfer rows, including dismissed and coalesced downloads.
+// Separate FIFOs keep operation IDs and request IDs in their own namespaces.
+// The control client replays outstanding requests in order before new commands,
+// so each window only needs to cover its bounded in-flight batch.
+type receiveReceipts[T any] struct {
 	limit   int
 	order   []string
 	head    int
-	digests map[string][32]byte
+	entries map[string]T
 }
 
-func newReceiveDownloadReceipts(limit int) receiveDownloadReceipts {
-	return receiveDownloadReceipts{
-		limit:   limit,
-		digests: make(map[string][32]byte),
-	}
+func newReceiveReceipts[T any](limit int) receiveReceipts[T] {
+	return receiveReceipts[T]{limit: limit, entries: make(map[string]T)}
 }
 
-func (r *receiveDownloadReceipts) lookup(operationID string) ([32]byte, bool) {
-	digest, ok := r.digests[operationID]
-	return digest, ok
+func (r *receiveReceipts[T]) lookup(id string) (T, bool) {
+	receipt, ok := r.entries[id]
+	return receipt, ok
 }
 
-func (r *receiveDownloadReceipts) record(operationID string, digest [32]byte) {
+func (r *receiveReceipts[T]) record(id string, receipt T) {
 	if r.limit <= 0 {
 		return
 	}
-	if r.digests == nil {
-		r.digests = make(map[string][32]byte)
+	if _, exists := r.entries[id]; !exists {
+		if len(r.order) < r.limit {
+			r.order = append(r.order, id)
+		} else {
+			delete(r.entries, r.order[r.head])
+			r.order[r.head] = id
+			r.head = (r.head + 1) % r.limit
+		}
 	}
-	if _, exists := r.digests[operationID]; exists {
-		r.digests[operationID] = digest
-		return
-	}
-	if len(r.order) < r.limit {
-		r.order = append(r.order, operationID)
-		r.digests[operationID] = digest
-		return
-	}
-	evicted := r.order[r.head]
-	delete(r.digests, evicted)
-	r.order[r.head] = operationID
-	r.head = (r.head + 1) % r.limit
-	r.digests[operationID] = digest
+	r.entries[id] = receipt
 }
 
-func receiveDownloadDigest(input *ReceiveInput) ([32]byte, error) {
-	encoded, err := json.Marshal(input)
+type downloadDigest [sha256.Size]byte
+
+type discardReceipt struct {
+	digest    downloadDigest
+	rejection error
+}
+
+func (a *Application) receiveDiscardCommandLocked(request Request) error {
+	digest, err := receiveDownloadDigest(request)
 	if err != nil {
-		return [32]byte{}, err
+		return errors.New("invalid receive payload")
+	}
+	if previous, seen := a.discardReceipts.lookup(request.ID); seen {
+		if previous.digest != digest {
+			return requestError{code: "request_id_conflict", err: errors.New("request ID already belongs to another discard command")}
+		}
+		a.deps.log("host.receive_discard_replayed", map[string]any{
+			"command":      request.Command,
+			"request_id":   request.ID,
+			"operation_id": request.OperationID,
+			"accepted":     previous.rejection == nil,
+		})
+		return previous.rejection
+	}
+
+	// A single confirmation cannot authorize discarding a later checkpoint.
+	// Freeze the admission decision (even a rejection) under the application
+	// lock. execute still projects the latest snapshot for an accepted replay.
+	switch request.Command {
+	case "receive_resume":
+		err = a.restartFileCheckpointLocked(request)
+	case "receive_redownload":
+		err = a.admitReceiveRedownloadLocked(request)
+	default:
+		err = a.receiveDiscardLocked(request)
+	}
+	a.discardReceipts.record(request.ID, discardReceipt{digest: digest, rejection: err})
+	return err
+}
+
+func receiveDownloadDigest(request Request) (downloadDigest, error) {
+	encoded, err := json.Marshal(struct {
+		Command           string
+		OperationID       string
+		Receive           *ReceiveInput
+		Discard           *DiscardIntent
+		RestartCheckpoint string
+	}{request.Command, request.OperationID, request.Receive, request.Discard, request.RestartCheckpoint})
+	if err != nil {
+		return downloadDigest{}, err
 	}
 	digest := sha256.Sum256(encoded)
 	clear(encoded)
 	return digest, nil
+}
+
+func (r Request) discardPolicy(id receivecontract.OperationID) (receivecontract.DiscardPolicy, error) {
+	if r.Discard == nil {
+		return receivecontract.DiscardIfNoProgress, nil
+	}
+	target := ""
+	if !id.IsZero() {
+		target = encodeIdentity(id[:])
+	}
+	if !r.Discard.Policy.Valid() || r.Discard.ReceiveOperationID != target ||
+		(id.IsZero() && r.Discard.Policy == receivecontract.DiscardAllowProgressLoss) {
+		return "", requestError{code: "receive_discard_target_changed", err: errors.New("discard requires the selected checkpoint")}
+	}
+	return r.Discard.Policy, nil
+}
+
+// A refusal leaves the transfer intact. The request ID lets the UI show one
+// prompt even if snapshots are coalesced or an acknowledgement is replayed.
+func (a *Application) discardPrompt(requestID, command, row string, id receivecontract.OperationID) *DiscardPrompt {
+	a.deps.log("host.receive_discard_progress_at_risk", map[string]any{
+		"request_id":           requestID,
+		"command":              command,
+		"operation_id":         row,
+		"receive_operation_id": encodeIdentity(id[:]),
+	})
+	return &DiscardPrompt{RequestID: requestID, Command: command}
 }
 
 func (a *Application) receiveCloseSessionLocked() error {
@@ -315,7 +371,7 @@ func (a *Application) receiveDismissLocked(request Request) error {
 	}
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
-		if a.findRetainedByViewIDLocked(request.OperationID) != nil {
+		if a.retainedOps[request.OperationID] != nil {
 			return errors.New("transfer with retained partial data must be discarded instead of dismissed")
 		}
 		a.logReceiveCommandIdempotent("receive_dismiss", request.OperationID, "already_absent", "")
@@ -324,7 +380,7 @@ func (a *Application) receiveDismissLocked(request Request) error {
 	if tr.running() || tr.discarding() {
 		return errors.New("active receive transfer cannot be dismissed")
 	}
-	if tr.hasRetainedCheckpoint {
+	if tr.retention.HasRetainedOutput() {
 		return errors.New("transfer with retained partial data must be discarded instead of dismissed")
 	}
 	delete(a.receives, tr.id)
@@ -333,7 +389,7 @@ func (a *Application) receiveDismissLocked(request Request) error {
 
 func (a *Application) receiveClearCompletedLocked() error {
 	for id, tr := range a.receives {
-		if tr.state == ReceiveTransferCompleted && !tr.running() && !tr.discarding() && !tr.hasRetainedCheckpoint {
+		if tr.state == ReceiveTransferCompleted && !tr.running() && !tr.discarding() && !tr.retention.HasRetainedOutput() {
 			delete(a.receives, id)
 		}
 	}
@@ -401,41 +457,6 @@ func (a *Application) releaseReceiveSessionIfUnusedLocked(rec *receiveSessionRec
 	delete(a.receiveSessions, rec.id)
 }
 
-func (a *Application) observeReceiveSession(rec *receiveSessionRecord, handle receiveSessionHandle) {
-	defer a.readers.Done()
-	events := handle.Observations()
-	changed := handle.Changes()
-	snap := handle.Snapshot()
-	a.mu.Lock()
-	a.applyReceiveSessionSnapshotLocked(rec, snap)
-	a.snapshotLocked()
-	a.mu.Unlock()
-
-	for snap.Result == nil || events != nil {
-		if snap.Result != nil {
-			changed = nil
-		}
-		select {
-		case <-changed:
-			changed = handle.Changes()
-			snap = handle.Snapshot()
-			a.mu.Lock()
-			a.applyReceiveSessionSnapshotLocked(rec, snap)
-			a.snapshotLocked()
-			a.mu.Unlock()
-		case record, ok := <-events:
-			if !ok {
-				events = nil
-			} else {
-				a.logObservation(rec.id, record)
-			}
-		}
-	}
-	if a.deps.addDropped != nil && snap.Result != nil {
-		a.deps.addDropped(snap.Result.Observations.CapacityDropped)
-	}
-}
-
 func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecord, snap engine.ReceiveSessionSnapshot) {
 	if rec.closed {
 		return
@@ -470,25 +491,11 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 	case engine.ReceiveSessionConnecting:
 		rec.state = ReceiveSessionConnecting
 	case engine.ReceiveSessionConnected:
-		rec.state = ReceiveSessionConnected
-		rec.err = nil
-		if rec.stageActive && !rec.rootBrowseStarted && !rec.syntheticRoot.IsZero() {
-			rec.rootBrowseStarted = true
-			rootTarget := browseTarget{
-				directoryID: rec.syntheticRoot,
-				pageIndex:   0,
-				breadcrumbs: []ReceiveBreadcrumb{{
-					DirectoryID: encodeIdentity(rec.syntheticRoot[:]),
-					Name:        "",
-				}},
-			}
-			a.startBrowseLocked(rec, rootTarget, false)
-			a.scheduleRetainedRefreshLocked()
-		}
+		a.markReceiveSessionConnectedLocked(rec)
 	case engine.ReceiveSessionReconnecting:
 		rec.state = ReceiveSessionReconnecting
 	case engine.ReceiveSessionStopped:
-		a.markReceiveSessionStoppedLocked(rec, snap.Error)
+		a.markReceiveSessionStoppedLocked(rec, snap.Stop, snap.Error)
 	case engine.ReceiveSessionFailed:
 		rec.state = ReceiveSessionFailed
 		rec.activeBrowse = nil
@@ -506,8 +513,8 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 		}
 	case engine.ReceiveSessionClosed:
 		rec.activeBrowse = nil
-		if snap.ShareStopped {
-			a.markReceiveSessionStoppedLocked(rec, nil)
+		if snap.Stop.Source != engine.ReceiveShareStopUnconfirmed {
+			a.markReceiveSessionStoppedLocked(rec, snap.Stop, nil)
 		} else if snap.Error != nil && !isCancellationError(snap.Error) {
 			rec.state = ReceiveSessionFailed
 			rec.err = engineFailure("receive_session_failed", snap.Error)
@@ -515,19 +522,77 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 	}
 }
 
-func (a *Application) markReceiveSessionStoppedLocked(rec *receiveSessionRecord, stopErr error) {
-	rec.state = ReceiveSessionStopped
-	rec.activeBrowse = nil
-	rec.pageError = nil
-	rec.failedBrowse = nil
-	if rec.browseCancel != nil {
-		rec.browseCancel()
-		rec.browseCancel = nil
+func (a *Application) isShareInstanceStoppedLocked(instance catalog.ShareInstance) bool {
+	if instance.IsZero() {
+		return false
 	}
-	if stopErr != nil {
-		rec.err = engineFailure("share_stopped", stopErr)
+	_, stopped := a.senderStops[instance]
+	return stopped
+}
+
+// A relay verdict ends only the observed link. Keep it just long enough to
+// evaluate writers settling now and the next inventory of this destination.
+// Separate attempts never contribute candidates to one another.
+func (a *Application) applyReceiveStopLocked(stop engine.ReceiveStopEvidence, origin *receiveTransferRecord) {
+	if stop.Source == engine.ReceiveShareStopUnconfirmed || (stop.Instance.IsZero() && stop.Scope.IsZero()) {
+		return
 	}
-	a.markShareInstanceStoppedLocked(rec.shareInstance)
+	if stop.Source == engine.ReceiveShareStopSender && !stop.Instance.IsZero() {
+		a.senderStops[stop.Instance] = stop
+	} else if a.discoveryRoot != "" && a.deps.listRetainedReceives != nil {
+		a.pendingRetainedStops = append(a.pendingRetainedStops, stop)
+	}
+	a.logReceiveStop(stop)
+	for _, tr := range a.receives {
+		if tr == origin || tr.hasFinalizedDelivery() {
+			continue
+		}
+		if tr.running() {
+			same := !stop.Instance.IsZero() && stop.Instance == tr.shareInstance
+			if stop.Instance.IsZero() || tr.shareInstance.IsZero() {
+				same = stop.Scope.SameShare(tr.originalScope) || stop.Scope.SameShare(receivecontract.NewRecoveryScope(tr.capability))
+			}
+			if same {
+				tr.pendingStops = append(tr.pendingStops, stop)
+			}
+			continue
+		}
+		a.applyCheckpointStopLocked(tr, stop)
+	}
+	for _, ret := range a.retainedOps {
+		a.retireStoppedRetainedLocked(ret, stop)
+	}
+}
+
+func (a *Application) applyCheckpointStopLocked(tr *receiveTransferRecord, stop engine.ReceiveStopEvidence) {
+	if tr.hasFinalizedDelivery() {
+		return
+	}
+	assessment := stop.Assess(tr.shareInstance, tr.originalScope)
+	if !assessment.Covered() {
+		if tr.retention == engine.ReceiveRetentionCheckpoints && stop.Related(tr.shareInstance, tr.originalScope) {
+			a.logCheckpointDecision(tr.checkpointRef(), assessment, "retain", assessment.Reason())
+		}
+		// A pause can retain the original A+B checkpoint while its current A-only link ends.
+		if tr.retention == engine.ReceiveRetentionCheckpoints && tr.canRetry && !tr.needsInspection && stop.Source == engine.ReceiveShareStopRelays &&
+			stop.Covers(tr.shareInstance, receivecontract.NewRecoveryScope(tr.capability)) {
+			a.requireReopenedLinkLocked(tr)
+		}
+		return
+	}
+	tr.restartOnSettle = nil
+	tr.disableContinuation(ReceiveContinuationShareStopped)
+	if tr.state == ReceiveTransferPaused {
+		tr.state = stoppedPausedTransferState(tr.publishedFiles, tr.hasLocalFault())
+	}
+	a.retireStoppedTransferCheckpointLocked(tr, assessment)
+}
+
+func (a *Application) settlePendingStopsLocked(tr *receiveTransferRecord) {
+	for _, stop := range tr.pendingStops {
+		a.applyCheckpointStopLocked(tr, stop)
+	}
+	tr.pendingStops = nil
 }
 
 func (a *Application) receiveDiagnosticsSink() diagnostics.Sink {

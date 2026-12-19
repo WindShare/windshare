@@ -5,28 +5,45 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/host/desktop/internal/filereview"
+	"github.com/windshare/windshare/host/desktop/internal/omissions"
 )
 
 const ProtocolVersion = 1
 
+// The row survives a redownload, but permission to lose its old checkpoint does not.
+type DiscardIntent struct {
+	ReceiveOperationID string                        `json:"receive_operation_id"`
+	Policy             receivecontract.DiscardPolicy `json:"policy"`
+}
+
+type DiscardPrompt struct {
+	RequestID string `json:"request_id"`
+	Command   string `json:"command"`
+}
+
 type Request struct {
-	SuperShare         *SuperShareInput `json:"supershare,omitempty"`
-	ID                 string           `json:"id"`
-	Command            string           `json:"command"`
-	SourceOperationID  string           `json:"source_operation_id,omitempty"`
-	OperationID        string           `json:"operation_id,omitempty"`
-	TaskID             string           `json:"task_id,omitempty"`
-	Relays             []string         `json:"relays,omitempty"`
-	RelayURL           string           `json:"relay_url,omitempty"`
-	Paths              []string         `json:"paths,omitempty"`
-	Setup              *SetupInput      `json:"setup,omitempty"`
-	SetupID            string           `json:"setup_id,omitempty"`
-	Account            *AccountInput    `json:"account,omitempty"`
-	AccountViewVisible *bool            `json:"account_view_visible,omitempty"`
-	SenderTrace        *bool            `json:"sender_trace,omitempty"`
-	Receive            *ReceiveInput    `json:"receive,omitempty"`
+	ConflictPage       *filereview.PageRequest `json:"conflict_page,omitempty"`
+	RestartCheckpoint  string                  `json:"restart_checkpoint,omitempty"`
+	Discard            *DiscardIntent          `json:"discard,omitempty"`
+	SuperShare         *SuperShareInput        `json:"supershare,omitempty"`
+	ID                 string                  `json:"id"`
+	Command            string                  `json:"command"`
+	SourceOperationID  string                  `json:"source_operation_id,omitempty"`
+	OperationID        string                  `json:"operation_id,omitempty"`
+	TaskID             string                  `json:"task_id,omitempty"`
+	Relays             []string                `json:"relays,omitempty"`
+	RelayURL           string                  `json:"relay_url,omitempty"`
+	Paths              []string                `json:"paths,omitempty"`
+	Setup              *SetupInput             `json:"setup,omitempty"`
+	SetupID            string                  `json:"setup_id,omitempty"`
+	Account            *AccountInput           `json:"account,omitempty"`
+	AccountViewVisible *bool                   `json:"account_view_visible,omitempty"`
+	SenderTrace        *bool                   `json:"sender_trace,omitempty"`
+	Receive            *ReceiveInput           `json:"receive,omitempty"`
 }
 
 type ReceiveInput struct {
@@ -141,14 +158,11 @@ func (s ReceiveTransferState) active() bool {
 	}
 }
 
-type ReceiveItemFailureView struct {
-	Path string `json:"path"`
-	Kind string `json:"kind"`
-}
+type ReceiveItemFailureView = filereview.Item
 
 // ReceiveContinuation models whether this specific transfer can continue or
-// restart using its share link. ShareStopped is share-wide, ReopenNeeded is
-// process-session attachment, and SourceChanged disables transfer-row recovery
+// restart using its share link. ShareStopped ends this task, ReopenNeeded
+// preserves a checkpoint for another session, and SourceChanged disables transfer-row recovery
 // when every remaining unfinished item changed on the sender (whole-share
 // single-file exhaustion is additionally projected via
 // ReceiveSessionView.SingleFileSourceChanged while multi-file sibling items
@@ -175,7 +189,18 @@ func (c ReceiveContinuation) cannotContinueOnLink() bool {
 	return c == ReceiveContinuationShareStopped || c == ReceiveContinuationSourceChanged
 }
 
+// A retained task can have no measured progress yet. Only an idle inventory
+// can prove it is empty, since a new attempt may not have opened its files.
+type CheckpointProgress string
+
+const (
+	checkpointUnknown CheckpointProgress = ""
+	checkpointEmpty   CheckpointProgress = "empty"
+	checkpointPresent CheckpointProgress = "present"
+)
+
 type ReceiveView struct {
+	DiscardPrompt        *DiscardPrompt           `json:"discard_prompt,omitempty"`
 	OperationID          string                   `json:"operation_id"`
 	ReceiveOperationID   string                   `json:"receive_operation_id,omitempty"`
 	SessionID            string                   `json:"session_id,omitempty"`
@@ -198,7 +223,10 @@ type ReceiveView struct {
 	PublishedFiles       uint64                   `json:"published_files"`
 	PublishedBytes       uint64                   `json:"published_bytes"`
 	CompletedBytes       uint64                   `json:"completed_bytes"`
+	PendingResumeBytes   uint64                   `json:"pending_resume_bytes,omitempty"`
 	RestartReusableBytes uint64                   `json:"restart_reusable_bytes,omitempty"`
+	UnverifiedBytes      uint64                   `json:"unverified_bytes,omitempty"`
+	CheckpointProgress   CheckpointProgress       `json:"checkpoint_progress,omitempty"`
 	BytesPerSecond       uint64                   `json:"bytes_per_second"`
 	DiscoveryComplete    bool                     `json:"discovery_complete"`
 	CountersExact        bool                     `json:"counters_exact"`
@@ -212,6 +240,7 @@ type ReceiveView struct {
 	Error                *Failure                 `json:"error,omitempty"`
 	CleanupError         *Failure                 `json:"cleanup_error,omitempty"`
 	CleanupScope         string                   `json:"cleanup_scope,omitempty"`
+	ConflictPages        filereview.Pages         `json:"conflict_pages,omitzero"`
 	ItemFailures         []ReceiveItemFailureView `json:"item_failures,omitempty"`
 	OmittedItemFailures  uint64                   `json:"omitted_item_failures,omitempty"`
 	NameAdjustmentsCount uint64                   `json:"name_adjustments_count,omitempty"`
@@ -245,16 +274,8 @@ type Failure struct {
 	ConfigFailure      *ConfigFailure             `json:"config_failure,omitempty"`
 }
 
-type SourceOmission struct {
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
-	Detail string `json:"detail,omitempty"`
-}
-
-type SourceOmissions struct {
-	Count   uint64           `json:"count"`
-	Samples []SourceOmission `json:"samples,omitempty"`
-}
+type SourceOmission = omissions.Example
+type SourceOmissions = omissions.Summary
 
 type ShareState string
 
@@ -377,11 +398,22 @@ func (s Snapshot) active() bool {
 	return false
 }
 
+// A rejected control request has no asynchronous operation receipt.
+type requestError struct {
+	code       string
+	engineCode engine.FailureCode
+	err        error
+}
+
+func (e requestError) Error() string { return e.err.Error() }
+func (e requestError) Unwrap() error { return e.err }
+
 type Message struct {
-	Version  int       `json:"version"`
-	ID       string    `json:"id,omitempty"`
-	Snapshot *Snapshot `json:"snapshot,omitempty"`
-	Error    *Failure  `json:"error,omitempty"`
+	ConflictPage []ReceiveItemFailureView `json:"conflict_page,omitempty"`
+	Version      int                      `json:"version"`
+	ID           string                   `json:"id,omitempty"`
+	Snapshot     *Snapshot                `json:"snapshot,omitempty"`
+	Error        *Failure                 `json:"error,omitempty"`
 }
 
 // failure builds a host/control-layer error without engine domain classification

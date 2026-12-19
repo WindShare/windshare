@@ -39,7 +39,7 @@ func customRevisionStore(t *testing.T, nodeSource CatalogNodeSource, source Revi
 	}
 	store, err := NewRevisionStore(RevisionStoreConfig{
 		ShareInstance: catalogID[catalog.ShareInstance](1), ChunkSize: catalog.MinChunkSize,
-		Catalog: nodeSource, Source: source, Clock: clock, LeaseIDs: ids,
+		Catalog: nodeSource, Source: source, ManualClock: clock, LeaseIDs: ids,
 		HandlePool:  pool,
 		ShareLimits: CapacityLimits{StableHandles: 100, ActiveLeases: 100},
 	})

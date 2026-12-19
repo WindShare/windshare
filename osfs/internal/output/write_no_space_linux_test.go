@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 	"golang.org/x/sys/unix"
 )
 
@@ -20,7 +21,7 @@ func TestWriteRangeReportsFullVolumeAsOutputPauseNoSpaceFault(t *testing.T) {
 		t.Skipf("/dev/full unavailable: %v", err)
 	}
 	defer full.Close()
-	tx := &fileTransaction{file: full, exactSize: 16}
+	tx := &fileTransaction{session: &Session{op: &Operation{journal: &taskJournal{}}}, stage: transactionStage{StagedFile: containerfs.NewStagedFile(nil, "", full), ownership: stageCreated}, exactSize: 16}
 
 	err = tx.WriteRange(context.Background(), 0, []byte("payload"))
 

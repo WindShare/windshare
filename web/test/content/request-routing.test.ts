@@ -106,6 +106,18 @@ describe('latency-sensitive request routing', () => {
     requests.close()
   })
 
+  it.each(['native', 'fallback'])('keeps the caller cancellation during synchronous lane teardown (%s)', async mode => {
+    if (mode === 'fallback') vi.stubGlobal('AbortSignal', class extends EventTarget {})
+    const requests = new LaneRequests()
+    const caller = new AbortController()
+    const reason = new DOMException('Directory closed', 'AbortError')
+    caller.signal.addEventListener('abort', () => requests.close(), { once: true })
+    const pending = requests.run({ kind: 'list_children', signal: caller.signal }, async route => route.laneId)
+
+    caller.abort(reason)
+    await expect(pending).rejects.toBe(reason)
+  })
+
   it('honors route authority and waits for an allowed lane without polling', async () => {
     const requests = new LaneRequests()
     requests.add({ id: 1, epoch: 0, route: 'application-relay' })

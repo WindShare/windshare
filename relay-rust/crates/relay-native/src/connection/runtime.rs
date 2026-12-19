@@ -1,5 +1,9 @@
 use super::{Admission, Closure, channel, transport::AdmittedSocket};
-use crate::{actor::Event, config::SOCKET_TIMEOUT, generation::Generation};
+use crate::{
+    actor::Event,
+    config::{REFUSAL_DRAIN_TIMEOUT, SOCKET_TIMEOUT},
+    generation::Generation,
+};
 use anyhow::{Result, anyhow, bail};
 use futures_util::{Stream, StreamExt};
 use std::{future::Future, sync::Arc};
@@ -43,9 +47,8 @@ async fn supervise<I>(
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (outbox, writer, mut closure) = channel(connection, node.clone());
+    let (outbox, writer, mut closure) = channel(connection, Arc::clone(&admission), node.clone());
     let writer = writer.with_usage(admission.usage.clone(), node.clone());
-    let outbox = outbox.with_admission(&admission);
     tokio::select! {
         result = events.send(Event::Connected(connection, Box::new(outbox))) => {
             // SendError owns the rejected event. Do not let an Outbox escape
@@ -60,9 +63,9 @@ where
     let mut tasks = JoinSet::new();
     let read_events = events.clone();
     let read_flush = Arc::clone(&flush);
-    let read_admission = Arc::clone(&admission);
+    let read_closure = closure.clone();
     let reader = tasks.spawn(generation.track(async move {
-        read(source, read_events, connection, read_flush, read_admission).await
+        read(source, read_events, connection, read_flush, read_closure).await
     }));
     let write_events = events.clone();
     let writer = tasks.spawn(generation.track(async move {
@@ -83,12 +86,24 @@ where
         completed = tasks.join_next() => outcome(completed),
     };
     tracing::debug!(event = "connection_closing", ?connection, ?mode);
-    if mode != Closure::Drain {
+    if !matches!(mode, Closure::Drain | Closure::Refuse) {
         reader.abort();
         writer.abort();
     }
     let _ = events.send(Event::Disconnected(connection)).await;
-    let cleanup = drain(&mut tasks, &mut shutdown, &generation, connection).await;
+    let drain_budget = if mode == Closure::Refuse {
+        REFUSAL_DRAIN_TIMEOUT
+    } else {
+        SOCKET_TIMEOUT
+    };
+    let cleanup = drain(
+        &mut tasks,
+        &mut shutdown,
+        &generation,
+        connection,
+        drain_budget,
+    )
+    .await;
     // Joining, rather than dropping JoinHandles, proves the split transport,
     // in-flight frame and writer mailboxes have actually been destroyed.
     tracing::debug!(event = "connection_transport_released", ?connection);
@@ -111,11 +126,12 @@ async fn drain(
     shutdown: &mut watch::Receiver<bool>,
     generation: &Generation,
     connection: ConnectionRef,
+    budget: std::time::Duration,
 ) -> Result<()> {
     // One total deadline prevents terminal draining from being prolonged by
     // trickling progress; a server shutdown interrupts it immediately.
     tokio::select! {
-        result = tokio::time::timeout(SOCKET_TIMEOUT, join(tasks)) => {
+        result = tokio::time::timeout(budget, join(tasks)) => {
             if let Ok(result) = result {
                 result
             } else {
@@ -170,7 +186,7 @@ async fn read<S>(
     events: mpsc::Sender<Event>,
     connection: ConnectionRef,
     flush: Arc<Notify>,
-    admission: Arc<Admission>,
+    closure: watch::Receiver<Closure>,
 ) -> Result<Closure>
 where
     S: Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -178,7 +194,7 @@ where
     let mut accepting = true;
     while let Some(message) = source.next().await {
         match message? {
-            Message::Binary(bytes) if accepting => {
+            Message::Binary(bytes) if accepting && *closure.borrow() == Closure::Open => {
                 let kind = FrameKind::classify(&bytes);
                 if kind == FrameKind::Opaque {
                     events
@@ -186,7 +202,6 @@ where
                         .await
                         .map_err(|_| anyhow!("share actor unavailable"))?;
                 } else if kind != FrameKind::Unsupported {
-                    admission.inspect(&bytes)?;
                     events
                         .send(Event::Control(connection, bytes.to_vec()))
                         .await

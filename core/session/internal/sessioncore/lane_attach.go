@@ -13,12 +13,12 @@ const (
 	laneNonceAttempts   = 4
 )
 
-// candidateChannelOwner makes the admission boundary consume one close
-// authority. Failure paths and runtime lanes may converge on Close without
-// calling provider cleanup more than once.
+// Candidate keeps a single subscription and close authority across the
+// handshake, installation and eventual lane teardown.
 type Candidate struct {
 	protocolsession.FrameChannel
-	receive   func() <-chan framechannel.Frame
+	subscribe sync.Once
+	receive   <-chan framechannel.Frame
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -27,13 +27,7 @@ func NewCandidate(channel protocolsession.FrameChannel) *Candidate {
 	if owner, ok := channel.(*Candidate); ok {
 		return owner
 	}
-	// Transport receive subscription must follow lifecycle admission so runtime
-	// cancellation owns every externally visible handshake side effect. OnceValue
-	// retains the channel's single receive stream without subscribing eagerly.
-	return &Candidate{
-		FrameChannel: channel,
-		receive:      sync.OnceValue(channel.Recv),
-	}
+	return &Candidate{FrameChannel: channel}
 }
 
 func NewCandidateWithReceive(
@@ -43,13 +37,26 @@ func NewCandidateWithReceive(
 	if owner, ok := channel.(*Candidate); ok {
 		return owner
 	}
-	return &Candidate{
-		FrameChannel: channel,
-		receive:      func() <-chan framechannel.Frame { return receive },
-	}
+	return &Candidate{FrameChannel: channel, receive: receive}
 }
 
-func (owner *Candidate) Recv() <-chan framechannel.Frame { return owner.receive() }
+func (owner *Candidate) Recv() <-chan framechannel.Frame {
+	owner.subscribe.Do(func() {
+		if owner.receive == nil {
+			owner.receive = owner.FrameChannel.Recv()
+		}
+	})
+	return owner.receive
+}
+
+// Discard owns the receive stream once admission has failed. The transport
+// may already need queue space for a final frame even before the first read.
+func (owner *Candidate) Discard() {
+	owner.closeOnce.Do(func() {
+		// Closing through owner would re-enter closeOnce.
+		owner.closeErr = framechannel.CloseAndDrain(HandOff(owner.FrameChannel, owner.Recv()))
+	})
+}
 
 func (owner *Candidate) Unwrap() framechannel.Channel {
 	if owner == nil {

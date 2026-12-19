@@ -7,6 +7,7 @@ import type { Language } from '../preferences/model'
 export interface SingleFileDownloadReadiness {
   readonly startAdmission: ReceiverSnapshot['startAdmission']
   readonly capabilitiesState: BrowserCapabilitiesState
+  readonly shortcutArchive?: ReceiverSnapshot['output']['shortcutArchive']
   readonly activeSingleFileId: string | null
   readonly language: Language
 }

@@ -98,7 +98,7 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 			startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 				return task, nil
 			},
-			discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				discards.Add(1)
 				return recovery.DiscardReport{Status: recovery.Discarded}, nil
 			},
@@ -117,6 +117,12 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 			return len(s.Receives) == 1 && s.Receives[0].CanPause
 		})
 
+		// A separate session confirms the stop while this writer is settling.
+		app.mu.Lock()
+		instance := catalog.ShareInstance{opID[0]}
+		app.receives["dl-stop-runtime-cleanup"].shareInstance = instance
+		app.markShareInstanceStoppedLocked(instance)
+		app.mu.Unlock()
 		task.finish(engine.TaskResult[engine.ReceiveResult]{
 			Outcome:      engine.OutcomeFailed,
 			FailureClass: engine.FailureNetwork,
@@ -130,7 +136,6 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 				Recovery: engine.ReceiveRecoveryOutcome{
 					Retention: engine.ReceiveRetentionCheckpoints,
 					Reason:    engine.ReceiveRecoveryTransferFailure,
-					ShareStop: engine.ReceiveShareStopSender,
 				},
 			},
 		})
@@ -222,7 +227,7 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 				}
 				return secondTask, nil
 			},
-			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
 			},
 		})
@@ -294,7 +299,7 @@ func TestHostProjectionStripsRedundantLinkErrorsOnAttentionAndGatesInspectionDed
 			startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 				return task, nil
 			},
-			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				return recovery.DiscardReport{
 					ID:        id,
 					Status:    recovery.DiscardCleanupPending,
@@ -312,6 +317,12 @@ func TestHostProjectionStripsRedundantLinkErrorsOnAttentionAndGatesInspectionDed
 		}); res.Error != nil {
 			t.Fatalf("download: %+v", res.Error)
 		}
+		// A separate session confirms the stop while this writer is settling.
+		app.mu.Lock()
+		instance := catalog.ShareInstance{opID[0]}
+		app.receives["dl-stop-pending"].shareInstance = instance
+		app.markShareInstanceStoppedLocked(instance)
+		app.mu.Unlock()
 		task.finish(engine.TaskResult[engine.ReceiveResult]{
 			Outcome:      engine.OutcomeFailed,
 			FailureClass: engine.FailureNetwork,
@@ -322,7 +333,6 @@ func TestHostProjectionStripsRedundantLinkErrorsOnAttentionAndGatesInspectionDed
 				Recovery: engine.ReceiveRecoveryOutcome{
 					Retention: engine.ReceiveRetentionCheckpoints,
 					Reason:    engine.ReceiveRecoveryTransferFailure,
-					ShareStop: engine.ReceiveShareStopSender,
 				},
 			},
 		})
@@ -596,7 +606,7 @@ func TestReceiveRuntimeCleanupCompletedAndPausedProjection(t *testing.T) {
 			startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 				return task, nil
 			},
-			discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				discards.Add(1)
 				return recovery.DiscardReport{Status: recovery.Discarded}, nil
 			},
@@ -904,7 +914,7 @@ func TestSyncOwnedReceiveInspectionClearsOnlyWhenDiskHealthyAndIdle(t *testing.T
 			// Wait until the post-settlement retained scan has completed (sentinel row appears).
 			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				for _, r := range s.Receives {
-					if r.OperationID == retainedViewID(sentinelID) {
+					if r.OperationID == retainedViewID(destRoot, sentinelID) {
 						return true
 					}
 				}

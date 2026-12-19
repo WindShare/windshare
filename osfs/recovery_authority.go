@@ -3,6 +3,7 @@ package osfs
 import (
 	"context"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/osfs/internal/output"
 )
@@ -10,6 +11,7 @@ import (
 type (
 	RecoveryInventory       = output.RecoveryInventory
 	RecoverySummary         = output.RecoverySummary
+	DeliverySummary         = output.DeliverySummary
 	RecoveryItem            = output.RecoveryItem
 	RecoveryListStatus      = output.RecoveryListStatus
 	RecoveryOperationState  = output.RecoveryOperationState
@@ -28,6 +30,8 @@ const (
 	RecoveryOperationCleanupPending = output.RecoveryOperationCleanupPending
 	RecoveryOperationNeedsAttention = output.RecoveryOperationNeedsAttention
 	RecoveryOperationDiscarded      = output.RecoveryOperationDiscarded
+	RecoveryOperationAlreadyAbsent  = output.RecoveryOperationAlreadyAbsent
+	RecoveryOperationProgressAtRisk = output.RecoveryOperationProgressAtRisk
 
 	RecoveryItemIncomplete = output.RecoveryItemIncomplete
 	RecoveryItemResumable  = output.RecoveryItemResumable
@@ -35,11 +39,12 @@ const (
 	RecoveryItemFailed     = output.RecoveryItemFailed
 	RecoveryItemBlocked    = output.RecoveryItemBlocked
 
-	RecoveryItemBlockNone               = output.RecoveryItemBlockNone
-	RecoveryItemBlockPublicationUnknown = output.RecoveryItemBlockPublicationUnknown
-	RecoveryItemBlockCheckpointInvalid  = output.RecoveryItemBlockCheckpointInvalid
-	RecoveryItemBlockOwnedObjectUnknown = output.RecoveryItemBlockOwnedObjectUnknown
-	RecoveryItemBlockRevisionConflict   = output.RecoveryItemBlockRevisionConflict
+	RecoveryItemBlockNone                 = output.RecoveryItemBlockNone
+	RecoveryItemBlockPublicationUnknown   = output.RecoveryItemBlockPublicationUnknown
+	RecoveryItemBlockCheckpointInvalid    = output.RecoveryItemBlockCheckpointInvalid
+	RecoveryItemBlockOwnedObjectUnknown   = output.RecoveryItemBlockOwnedObjectUnknown
+	RecoveryItemBlockRevisionConflict     = output.RecoveryItemBlockRevisionConflict
+	RecoveryItemBlockDestinationCollision = output.RecoveryItemBlockDestinationCollision
 
 	RecoveryEntryKindUnknown    = output.RecoveryEntryKindUnknown
 	RecoveryEntryKindSingleFile = output.RecoveryEntryKindSingleFile
@@ -51,31 +56,50 @@ const (
 	RecoveryReasonLeaseOwnership       = output.AttentionLease
 	RecoveryReasonOperationOwnership   = output.AttentionOperation
 	RecoveryReasonCleanupUncertain     = output.AttentionCleanup
+	RecoveryReasonUnclaimedStage       = output.AttentionUnclaimed
 )
 
-// RecoveryAuthority inspects and discards retained native receive state.
-// It binds no handles until List or Discard is called, and releases them on return.
-type RecoveryAuthority struct {
-	rootPath string
+type RecoveryConfig struct {
+	RootPath    string
+	Diagnostics diagnostics.Sink
 }
 
-func NewRecoveryAuthority(rootPath string) *RecoveryAuthority {
-	return &RecoveryAuthority{rootPath: rootPath}
+// RecoveryAuthority inspects and discards retained native receive state.
+// Each call reacquires the destination and releases its handles before returning.
+type RecoveryAuthority struct {
+	native output.Recovery
+}
+
+func NewRecoveryAuthority(cfg RecoveryConfig) *RecoveryAuthority {
+	return &RecoveryAuthority{
+		native: output.Recovery{
+			RootPath:    cfg.RootPath,
+			Diagnostics: cfg.Diagnostics,
+		},
+	}
 }
 
 func (authority *RecoveryAuthority) List(ctx context.Context) (RecoveryInventory, error) {
 	if authority == nil {
 		return RecoveryInventory{}, ErrRecoveryContract
 	}
-	return output.ListOperations(ctx, authority.rootPath)
+	return authority.native.List(ctx)
+}
+
+func (authority *RecoveryAuthority) Lookup(ctx context.Context, id receivecontract.OperationID) (RecoverySummary, error) {
+	if authority == nil {
+		return RecoverySummary{}, ErrRecoveryContract
+	}
+	return authority.native.Lookup(ctx, id)
 }
 
 func (authority *RecoveryAuthority) Discard(
 	ctx context.Context,
 	id receivecontract.OperationID,
+	policy receivecontract.DiscardPolicy,
 ) (RecoverySummary, error) {
 	if authority == nil {
 		return RecoverySummary{}, ErrRecoveryContract
 	}
-	return output.DiscardOperation(ctx, authority.rootPath, id)
+	return authority.native.Discard(ctx, id, policy)
 }

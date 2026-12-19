@@ -387,10 +387,9 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal((await directory()).kv_sync_pending, false);
 
   // All partial indexes exist upfront from ensure_schema(), WITHOUT ROWID removes the
-  // redundant TEXT PRIMARY KEY autoindex, and neither report reads, PoW pruning, nor rate-limit pruning run DDL.
+  // redundant TEXT PRIMARY KEY autoindex, and neither PoW pruning nor rate-limit pruning run DDL.
   const expectedIndexes = [
     'authority_rate_limit_expiry',
-    'authority_reports_newest',
     'registration_email_expiry',
     'registration_work_expiry',
   ];
@@ -404,8 +403,6 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     ddlCount: expectedDdlCount,
     ddlInTransaction: 0,
   });
-  const emptyReports = (await call('/v1/admin/reports', undefined, { method: 'GET', adminAuth: true })).value;
-  assert.deepEqual(emptyReports.reports, []);
   await call('/v1/admin/settings', { registration: 'proof_of_work' }, { method: 'PATCH', adminAuth: true });
   const powChallenge = (
     await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 428 })

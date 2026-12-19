@@ -14,6 +14,8 @@ pub use session::{PREVIEW_DEFAULT_FRONTEND, Runtime};
 
 use crate::desktop::Desktop;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+#[cfg(windows)]
+use windshare_activation::windows::TaskbarIdentity;
 use windshare_activation::{
     Activation, ActivationToken, InstanceOwner, OwnerLaunch, Scope,
     launch::{Invocation, LaunchOrigin},
@@ -68,13 +70,23 @@ pub fn run_in_scope(
                     compact
                 );
             }
-            windshare_activation::deliver(
-                scope,
-                activation,
-                token,
-                OwnerLaunch::new(&executable).with_compact(compact),
-            )
-            .map_err(|error| error.to_string())
+            let launch = OwnerLaunch {
+                executable: &executable,
+                origin,
+                compact,
+            };
+            // Launch Services sends documents independently of argv. Only a secondary
+            // bundle without an explicit request needs AppKit to disambiguate startup.
+            #[cfg(target_os = "macos")]
+            if origin == LaunchOrigin::Desktop
+                && matches!(activation, Activation::ShowWindow)
+                && windshare_activation::macos::bundle::app_bundle_root(&executable).is_some()
+            {
+                return windshare_activation::macos::forward_bundle_launch(scope, launch)
+                    .map_err(|error| crate::localization::activation_failure(error.as_ref()));
+            }
+            windshare_activation::deliver(scope, activation, token, launch)
+                .map_err(|error| crate::localization::activation_failure(error.as_ref()))
         },
         |scope, owner, activation, token| {
             run_owner(scope, owner, activation, token.as_ref(), compact)
@@ -150,15 +162,15 @@ fn run_owner(
     let _server = {
         let receiver = application.clone();
         windshare_activation::Server::start(scope, move |request| receiver.receive(request))
-            .map_err(|error| RunError::Launch(error.to_string()))?
+            .map_err(|error| RunError::Launch(format!("{error:#}")))?
     };
     let controller = Controller::start().map_err(|error| RunError::Launch(error.to_string()))?;
-    application.start(controller.clone());
+    application.attach_owner(controller.clone());
     // Cold-start `ShowWindow` opens the initial window directly via `cx.open_window`
     // (which also consumes Wayland's `XDG_ACTIVATION_TOKEN` on Linux). Only an
     // initial share selection needs admission before the window opens.
     if let Activation::ShareSelection(intent) = activation
-        && let Err(error) = application.submit_share(intent)
+        && let Err(error) = application.submit_initial_share(intent)
     {
         application.begin_shutdown();
         let _ = controller.join();
@@ -190,7 +202,18 @@ fn run_owner(
     #[cfg(target_os = "macos")]
     register_macos_app_callbacks(&app, &application);
     app.run(move |cx| {
-        windshare_ui::init(cx);
+        // GPUI preserves a Windows-granted package identity and applies this
+        // fallback only to unpackaged processes, including Explorer cold starts.
+        #[cfg(windows)]
+        if let Some(identity) = TaskbarIdentity::INSTALLED {
+            cx.set_app_identity(identity.unpackaged_id, identity.display_name);
+            tracing::info!(
+                event = "desktop.taskbar_identity",
+                session = std::process::id(),
+                unpackaged_id = identity.unpackaged_id,
+            );
+        }
+        windshare_ui::init::<Desktop>(cx);
         crate::preferences::init(cx);
         crate::artwork::Artwork::preload();
         #[cfg(target_os = "macos")]
@@ -234,8 +257,12 @@ fn run_owner(
         let window = cx
             .open_window(options, |window, cx| {
                 cx.new(|cx| {
-                    let runtime =
-                        Runtime::native(application_controller, event_application, window, cx);
+                    let runtime = Runtime::native(
+                        application_controller,
+                        event_application.clone(),
+                        window,
+                        cx,
+                    );
                     let mut desktop = Desktop::new(window, runtime, cx);
                     desktop.consume_activations_or_present(
                         presentation::FallbackPresentation::ColdStart,
@@ -253,6 +280,8 @@ fn run_owner(
         // Activates the `NSApplication` on macOS; GPUI's Windows and Linux backends
         // treat `App::activate` as a no-op and rely on native window presentation above.
         cx.activate(true);
+        // The launcher stops observing early exits as soon as we accept its request.
+        event_application.window_opened();
     });
     tracing::info!(
         event = "desktop.event_loop_stopped",
@@ -276,7 +305,7 @@ fn register_macos_app_callbacks(app: &gpui::Application, application: &applicati
     });
     let reopen_application = application.clone();
     app.on_reopen(move |_cx| {
-        let _ = reopen_application.submit_os_activation(Activation::ShowWindow);
+        let _ = reopen_application.reopen();
     });
 }
 
@@ -286,54 +315,31 @@ fn install_macos_services(
     active_language: crate::localization::ActiveLanguage,
 ) -> Option<windshare_activation::macos::services::ServicesRegistration> {
     let services_application = application.clone();
-    let submit_language = active_language.clone();
-    windshare_activation::macos::services::install(
-        move |roots| handle_macos_service_selection(&services_application, &submit_language, roots),
-        move |error| format_macos_service_selection_error(&active_language, error),
-    )
+    windshare_activation::macos::services::install(move |selection| {
+        handle_macos_service_selection(&services_application, &active_language, selection)
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn handle_macos_open_urls_result<Owner: application::ShareOwner>(
     application: &application::Application<Owner>,
-    parsed: Result<Vec<std::path::PathBuf>, windshare_activation::macos::SelectionUrlError>,
+    selection: windshare_activation::macos::ParsedSelection,
     url_count: usize,
 ) {
-    match parsed {
-        Ok(roots) => {
-            let intent = windshare_activation::ShareIntent::new(
-                windshare_activation::EntrySource::FileManager,
-                roots,
-            );
-            match application.submit_os_activation(Activation::ShareSelection(intent)) {
-                Ok(()) => {
-                    tracing::info!(
-                        event = "activation.macos_open_urls_accepted",
-                        count = url_count
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        event = "activation.macos_open_urls_rejected",
-                        reason = error.reason(),
-                        count = url_count,
-                        detail = %error
-                    );
-                    application.record_os_activation_error(
-                        application::ActivationError::Submission(error),
-                    );
-                }
-            }
-        }
-        Err(error) => {
-            tracing::warn!(
-                event = "activation.macos_open_urls_rejected",
-                reason = error.reason(),
-                count = url_count
-            );
-            application
-                .record_os_activation_error(application::ActivationError::SelectionUrl(error));
-        }
+    let session = std::process::id();
+    match application.submit_os_selection(selection) {
+        Ok(id) => tracing::info!(
+            event = "activation.macos_open_urls_accepted",
+            session,
+            intent_id = %id,
+            count = url_count,
+        ),
+        Err(error) => tracing::warn!(
+            event = "activation.macos_open_urls_rejected",
+            session,
+            reason = error.reason(),
+            count = url_count,
+        ),
     }
 }
 
@@ -341,21 +347,21 @@ fn handle_macos_open_urls_result<Owner: application::ShareOwner>(
 fn handle_macos_service_selection<Owner: application::ShareOwner>(
     application: &application::Application<Owner>,
     active_language: &crate::localization::ActiveLanguage,
-    roots: Vec<std::path::PathBuf>,
+    selection: windshare_activation::macos::ParsedSelection,
 ) -> Result<(), String> {
-    let intent = windshare_activation::ShareIntent::new(
-        windshare_activation::EntrySource::FileManager,
-        roots,
-    );
-    application
-        .submit_os_activation(Activation::ShareSelection(intent))
-        .map_err(|error| active_language.get().submission_error(error).to_owned())
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn format_macos_service_selection_error(
-    active_language: &crate::localization::ActiveLanguage,
-    error: windshare_activation::macos::SelectionUrlError,
-) -> String {
-    active_language.get().selection_url_error(error).to_owned()
+    let session = std::process::id();
+    match application.submit_os_selection(selection) {
+        Ok(id) => {
+            tracing::info!(event = "activation.macos_service_accepted", session, intent_id = %id);
+            Ok(())
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "activation.macos_service_rejected",
+                session,
+                reason = error.reason(),
+            );
+            Err(active_language.get().error_message(&error.into()))
+        }
+    }
 }

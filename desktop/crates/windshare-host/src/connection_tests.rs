@@ -109,19 +109,28 @@ fn a_rejected_settings_submission_retains_its_own_failure() {
                 command,
             },
         );
+        let code = match i {
+            0 => "account_operation_limit",
+            1 => "account_operation_busy",
+            _ => "request_rejected",
+        };
         let response = serde_json::json!({
             "version": 1,
             "id": id,
-            "error": { "code": "request_rejected", "message": id },
+            "error": { "code": code, "message": id },
         });
         receive(&shared, &mut pending, &response.to_string()).unwrap();
+        if i == 0 {
+            assert!(shared.model.lock().unwrap().account_request.is_pending());
+        }
     }
     let model = shared.model.lock().unwrap();
     assert_eq!(
         model.account_request,
-        crate::AccountRequest::Failed {
+        crate::AccountRequest::Rejected {
             id: "account:1".into(),
-            error: crate::Failure::new("request_rejected", "3"),
+            action: crate::AccountAction::Refresh,
+            error: crate::AccountSubmissionError::OperationBusy,
         }
     );
     assert_eq!(
@@ -240,6 +249,42 @@ fn cancel_setup_ignores_stale_failure_until_acknowledged() {
     assert!(!model.setup_pending());
     assert!(model.setup.unfinished());
     assert_eq!(model.setup_settlement("setup:1"), None);
+}
+
+#[test]
+fn deferred_revocation_settles_cancel_without_reserving_setup() {
+    let (shared, mut pending) = pending_create();
+    shared.update(|draft| {
+        draft.write().setup_request = crate::SetupRequest::Pending {
+            id: "setup:1".into(),
+            operation_id: "share:a".into(),
+            kind: crate::SetupRequestKind::Cancel { acknowledged: true },
+        };
+    });
+    let deferred = serde_json::json!({
+        "version": 1,
+        "snapshot": {
+            "session_id": "session",
+            "revision": 1,
+            "shares": [],
+            "setup": {
+                "state": "failed",
+                "id": "setup:1",
+                "operation_id": "share:a",
+                "recovery": "revoke",
+                "error": { "code": "setup_revocation_pending", "message": "offline" }
+            }
+        }
+    });
+    receive(&shared, &mut pending, &deferred.to_string()).unwrap();
+    let model = Arc::clone(&shared.model.lock().unwrap());
+    assert!(!model.setup_pending());
+    assert!(model.setup.can_configure("share:b"));
+    assert!(model.can_cancel_setup("setup:1"));
+    assert!(matches!(
+        model.setup_settlement("setup:1"),
+        Some(crate::SetupSettlement::Failed(_))
+    ));
 }
 
 #[test]

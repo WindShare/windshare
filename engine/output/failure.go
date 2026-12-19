@@ -53,7 +53,11 @@ func (stage FailureStage) String() string {
 }
 
 // DestinationBindingReason classifies why a destination container could not be
-// bound before transfer work starts, independently of OS-specific error codes.
+// preflighted, bound, or materialized, independently of OS-specific error codes.
+// When a deferred destination changes while waiting, deletion reports NotFound
+// and replacement by a non-directory reports NotADirectory; Changed covers
+// identity drift (such as an unmounted volume or recreated ancestor) and newly
+// planted symlinks or junctions.
 type DestinationBindingReason uint8
 
 const (
@@ -65,10 +69,12 @@ const (
 	DestinationBindingNoSpace
 	DestinationBindingInUse
 	DestinationBindingIO
+	DestinationBindingChanged
+	DestinationBindingInvalidPath
 )
 
 func (reason DestinationBindingReason) Valid() bool {
-	return reason >= DestinationBindingAccessDenied && reason <= DestinationBindingIO
+	return reason >= DestinationBindingAccessDenied && reason <= DestinationBindingInvalidPath
 }
 
 func (reason DestinationBindingReason) String() string {
@@ -89,6 +95,10 @@ func (reason DestinationBindingReason) String() string {
 		return "in_use"
 	case DestinationBindingIO:
 		return "io"
+	case DestinationBindingChanged:
+		return "changed"
+	case DestinationBindingInvalidPath:
+		return "invalid_path"
 	default:
 		return ""
 	}

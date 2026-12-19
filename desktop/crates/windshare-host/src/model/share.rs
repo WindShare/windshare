@@ -1,5 +1,10 @@
 use crate::ConfigFailure;
 use serde::Deserialize;
+use std::{collections::BTreeMap, sync::Arc};
+
+#[cfg(test)]
+#[path = "share_tests.rs"]
+mod tests;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Share {
@@ -8,7 +13,7 @@ pub struct Share {
     pub created_at_ms: u64,
     pub selection: Option<Selection>,
     #[serde(default)]
-    pub omissions: Option<SourceOmissions>,
+    pub omissions: Option<Arc<SourceOmissions>>,
     #[serde(flatten)]
     pub state: ShareState,
 }
@@ -233,16 +238,172 @@ pub enum SourceInvalidName {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SourceOmission {
     pub name: String,
-    pub reason: String,
     #[serde(default)]
-    pub detail: String,
+    pub parent_hint: String,
+    #[serde(flatten)]
+    pub cause: SourceOmissionCause,
+}
+
+// Counts use the same tags as examples, without the per-collision evidence.
+// Keep known variants in wire-name order for deterministic ties in the desktop summary.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, strum::EnumDiscriminants)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+#[strum_discriminants(name(SourceOmissionReason), derive(Deserialize, PartialOrd, Ord))]
+#[strum_discriminants(serde(rename_all = "snake_case"))]
+#[cfg_attr(test, strum_discriminants(derive(strum::VariantArray)))]
+pub enum SourceOmissionCause {
+    AccessDenied,
+    CloudPlaceholder,
+    NameCollision {
+        conflict_kind: SiblingConflictKind,
+        #[serde(flatten)]
+        members: CollisionMembers,
+    },
+    NativePathTooLong,
+    PathTooDeep,
+    PathTooLong,
+    ReparsePoint,
+    SpecialFile,
+    SymbolicLink,
+    UnrepresentableName,
+    #[serde(other)]
+    #[strum_discriminants(serde(other))]
+    Unknown,
+}
+
+impl SourceOmissionCause {
+    pub fn reason(&self) -> SourceOmissionReason {
+        self.into()
+    }
+}
+
+impl SourceOmissionReason {
+    pub const fn is_path_limit(self) -> bool {
+        matches!(
+            self,
+            Self::PathTooDeep | Self::PathTooLong | Self::NativePathTooLong
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SiblingConflictKind {
+    CaseFold,
+    Normalization,
+    Duplicate,
+    Mixed,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "CollisionPreview")]
+pub enum CollisionMembers {
+    Pair(String),
+    Group { others: [String; 2], count: u64 },
+}
+
+#[derive(Deserialize)]
+struct CollisionPreview {
+    conflicting_names: Vec<String>,
+    member_count: u64,
+}
+
+impl TryFrom<CollisionPreview> for CollisionMembers {
+    type Error = &'static str;
+
+    fn try_from(preview: CollisionPreview) -> Result<Self, Self::Error> {
+        // The representative name lives on SourceOmission. A pair must identify
+        // its partner, while a larger group includes two more native spellings.
+        let mut names = preview.conflicting_names.into_iter();
+        match (
+            preview.member_count,
+            names.next(),
+            names.next(),
+            names.next(),
+        ) {
+            (2, Some(other), None, None) => Ok(Self::Pair(other)),
+            (count @ 3.., Some(a), Some(b), None) => Ok(Self::Group {
+                others: [a, b],
+                count,
+            }),
+            _ => Err("inconsistent collision member count and preview"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SourceOmissions {
     pub count: u64,
+    #[serde(deserialize_with = "deserialize_reason_counts")]
+    pub reason_counts: BTreeMap<SourceOmissionReason, u64>,
+    pub remaining_count: u64,
     #[serde(default)]
-    pub samples: Vec<SourceOmission>,
+    pub examples: Vec<SourceOmission>,
+}
+
+impl SourceOmissions {
+    /// Limit the card before grouping labels, so two repairs with the same
+    /// cause still occupy both slots. Details use the full ranked list.
+    pub fn preview(&self) -> &[SourceOmission] {
+        const CARD_EXAMPLE_LIMIT: usize = 2;
+        &self.examples[..self.examples.len().min(CARD_EXAMPLE_LIMIT)]
+    }
+
+    // A repair may apply to skipped items outside the retained examples.
+    fn reported_reasons(&self) -> impl Iterator<Item = SourceOmissionReason> {
+        self.reason_counts
+            .iter()
+            .filter_map(|(&reason, &count)| (count > 0).then_some(reason))
+    }
+
+    pub fn has_path_limit(&self) -> bool {
+        self.reported_reasons()
+            .any(SourceOmissionReason::is_path_limit)
+    }
+
+    /// A new share can pick up source fixes. Path limits instead call for a closer root.
+    pub fn has_source_repairs(&self) -> bool {
+        use SourceOmissionReason as Reason;
+        self.reported_reasons().any(|reason| {
+            matches!(
+                reason,
+                Reason::AccessDenied
+                    | Reason::CloudPlaceholder
+                    | Reason::NameCollision
+                    | Reason::UnrepresentableName
+            )
+        })
+    }
+}
+
+fn deserialize_reason_counts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<SourceOmissionReason, u64>, D::Error> {
+    struct Counts;
+
+    impl<'de> serde::de::Visitor<'de> for Counts {
+        type Value = BTreeMap<SourceOmissionReason, u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("skipped item counts by reason")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            // Several distinct wire keys may decode to Unknown. A normal map
+            // insert would silently replace all but the last count.
+            let mut counts = Self::Value::new();
+            while let Some((reason, count)) = map.next_entry()? {
+                let total = counts.entry(reason).or_default();
+                *total = total.saturating_add(count);
+            }
+            Ok(counts)
+        }
+    }
+
+    deserializer.deserialize_map(Counts)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -266,7 +427,6 @@ pub struct Failure {
 }
 
 impl Failure {
-    pub const CODE_SHARE_SELECTION_TOO_LARGE: &'static str = "share_selection_too_large";
     pub const CODE_RECEIVE_SELECTION_TOO_LARGE: &'static str = "receive_selection_too_large";
     pub const CODE_REQUEST_TOO_LARGE: &'static str = "request_too_large";
 

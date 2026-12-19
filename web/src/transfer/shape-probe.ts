@@ -4,19 +4,24 @@ import {
   type CatalogClient,
   type CatalogScanOptions,
 } from '../catalog/client'
-import { CATALOG_PATH_DEPTH, snapshotCatalogPath } from '../catalog/path-policy'
+import { extendCatalogPathBytes } from '../catalog/path-policy'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../catalog/records'
 import type { FrozenSelectionPolicy } from '../catalog/selection'
 import { isRelayAccessDenied } from '../receiver/recovery-failure'
 import {
-  DiscoveryQueues,
+  buildChainFileSourcePath,
+  createChildChainNode,
+  createRootChainNode,
+  directoryChainAncestry,
+  directoryChainIdBytes,
+  directoryChainSourcePath,
   EMPTY_PATH,
   SelectionDiscoveryTracker,
-  isSegmentPrefix,
   shouldTraverseDirectory,
-  type DeferredDirectoryScan,
-  type TraversableFrame,
+  type DirectoryChainNode,
+  type DiscoveryFrame,
 } from './discovery-traversal'
+import { commonDirectoryAncestor, ProbeFrontier } from './probe-frontier'
 
 export type SelectionShape =
   | Readonly<{ kind: 'empty' }>
@@ -40,12 +45,6 @@ export type SelectionShape =
     }>
 
 const DEFAULT_ARCHIVE_NAME = 'windshare-download'
-// Bound unhinted fallback directory reads when locating explicit targets without
-// valid ancestry hints, so offer probing never scans an entire share upfront.
-const SHAPE_FALLBACK_DIRECTORY_LIMIT = 4
-// Bound guided ancestor verification to the maximum legal catalog depth plus root
-// so deep explicitly selected targets still resolve without allowing unbounded walks.
-const SHAPE_GUIDED_DIRECTORY_LIMIT = CATALOG_PATH_DEPTH + 1
 // Small flat directories (up to SMALL_DIRECTORY_MAX_PAGES / 1,024 entries,
 // ~1 pipelined round-trip past page 0) finish probing so Quick ZIP and upfront
 // size/quota warnings stay accurate and cacheSmallDirectory warms the browse
@@ -54,33 +53,28 @@ export const SHAPE_EXACT_FLAT_PAGE_LIMIT = SMALL_DIRECTORY_MAX_PAGES
 
 export type ShapeProbeCatalog = Pick<CatalogClient, 'scanDirectoryUnordered'>
 
-interface ProbeFrame extends TraversableFrame {
-  readonly resume?: DeferredDirectoryScan
+interface ActiveDirectory extends DiscoveryFrame {
+  readonly ancestry: readonly string[]
 }
 
 interface ProbeState {
-  singleFile: { file: Extract<CatalogEntry, { kind: 'file' }>; sourcePath: readonly string[] } | undefined
+  singleFile: Extract<CatalogEntry, { kind: 'file' }> | undefined
   selectedFiles: number
   selectedDirectories: number
   knownBytes: bigint
-  commonRoot: readonly string[] | undefined
-  unprobedRoot: readonly string[] | undefined
-  failedUnselectedRoot: readonly string[] | undefined
+  commonRoot: DirectoryChainNode | undefined
+  unprobedRoot: DirectoryChainNode | undefined
+  failedUnselectedRoot: DirectoryChainNode | undefined
   firstDirectoryError: unknown
   complete: boolean
-}
-
-interface ProbeBudget {
-  fallbackScanned: number
-  guidedScanned: number
 }
 
 interface ProbeContext {
   readonly catalog: ShapeProbeCatalog
   readonly selection: FrozenSelectionPolicy
   readonly tracker: SelectionDiscoveryTracker
-  readonly visited: Set<string>
-  readonly queues: DiscoveryQueues<ProbeFrame>
+  readonly syntheticRoot: ShareDescriptor['syntheticRoot']
+  readonly frontier: ProbeFrontier
   readonly state: ProbeState
   readonly signal: AbortSignal
 }
@@ -117,8 +111,8 @@ async function probeSelectionSubtree(
     catalog,
     selection,
     tracker,
-    visited: new Set<string>([descriptor.syntheticRootId]),
-    queues: new DiscoveryQueues<ProbeFrame>({ ancestryOf: frame => frame.ancestry }),
+    syntheticRoot: descriptor.syntheticRoot,
+    frontier: new ProbeFrontier(),
     state: {
       singleFile: undefined,
       selectedFiles: 0,
@@ -132,42 +126,19 @@ async function probeSelectionSubtree(
     },
     signal,
   }
-  const rootFrame: ProbeFrame = {
-    id: descriptor.syntheticRoot,
-    idText: descriptor.syntheticRootId,
-    path: EMPTY_PATH,
-    ancestry: [descriptor.syntheticRootId],
-    selected: rootSelected,
-  }
-  ctx.queues.enqueue(rootFrame, tracker.isHintedDirectory(rootFrame.ancestry))
-
-  const budget: ProbeBudget = { fallbackScanned: 0, guidedScanned: 0 }
+  const root = createRootChainNode(descriptor.syntheticRootId)
+  ctx.frontier.schedule(root, rootSelected, tracker.isHintedDirectory([root.idText]))
   while (true) {
     signal.throwIfAborted()
-    const next = ctx.queues.next(tracker)
-    if (next === undefined) break
-    // A selected non-root directory enqueued only for a hinted descendant becomes
-    // redundant once that hint is satisfied elsewhere; never scan its contents
-    // unless it is resuming an already-opened scan.
-    if (
-      next.frame.selected &&
-      next.frame.ancestry.length > 1 &&
-      next.frame.resume === undefined &&
-      !next.guided
-    ) {
-      continue
-    }
-    // A deferred directory already paid its admission budget on initial entry;
-    // resuming its remaining pages continues that scan without double-charging fallbackScanned.
-    if (next.frame.resume === undefined && !admitProbeDirectory(next.guided, budget)) {
+    const next = ctx.frontier.next(tracker)
+    if (next.kind === 'done') break
+    if (next.kind === 'incomplete') {
       ctx.state.complete = false
-      ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, next.frame.path)
-      ctx.queues.forEachPendingFrame(tracker, frame => {
-        ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, frame.path)
-      })
+      ctx.state.unprobedRoot = commonDirectoryAncestor(ctx.state.unprobedRoot, next.root)
       break
     }
-    await probeDirectoryPages(ctx, next.frame, next.guided)
+    const ancestry = directoryChainAncestry(next.frame.node)
+    await probeDirectoryPages(ctx, { ...next.frame, ancestry }, next.guided)
   }
 
   if (ctx.state.selectedFiles === 0 && ctx.state.selectedDirectories === 0 && ctx.state.firstDirectoryError !== undefined) {
@@ -175,25 +146,15 @@ async function probeSelectionSubtree(
   }
   if (tracker.hasRemainingTargets && ctx.state.failedUnselectedRoot !== undefined) {
     ctx.state.complete = false
-    ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, ctx.state.failedUnselectedRoot)
+    ctx.state.unprobedRoot = commonDirectoryAncestor(ctx.state.unprobedRoot, ctx.state.failedUnselectedRoot)
   }
 
   return buildProbeShape(ctx.state)
 }
 
-function admitProbeDirectory(guided: boolean, budget: ProbeBudget): boolean {
-  if (guided && budget.guidedScanned < SHAPE_GUIDED_DIRECTORY_LIMIT) {
-    budget.guidedScanned += 1
-    return true
-  }
-  if (budget.fallbackScanned >= SHAPE_FALLBACK_DIRECTORY_LIMIT) return false
-  budget.fallbackScanned += 1
-  return true
-}
-
 function recordProbeDirectoryError(
   ctx: ProbeContext,
-  frame: ProbeFrame,
+  frame: DiscoveryFrame,
   afterFirstPage: boolean,
   error: unknown,
 ): void {
@@ -204,15 +165,15 @@ function recordProbeDirectoryError(
   if (afterFirstPage) {
     ctx.state.complete = false
     if (frame.selected) {
-      ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, frame.path)
+      ctx.state.unprobedRoot = commonDirectoryAncestor(ctx.state.unprobedRoot, frame.node)
     }
   }
   if (!frame.selected) {
-    ctx.state.failedUnselectedRoot = mergePathPrefix(ctx.state.failedUnselectedRoot, frame.path)
+    ctx.state.failedUnselectedRoot = commonDirectoryAncestor(ctx.state.failedUnselectedRoot, frame.node)
   }
 }
 
-async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: boolean): Promise<void> {
+async function probeDirectoryPages(ctx: ProbeContext, dir: ActiveDirectory, guided: boolean): Promise<void> {
   const queuedGuidedChildren = new Set<string>()
   const scannedPages = dir.resume?.scannedPages ?? new Set<number>()
   if (
@@ -223,7 +184,7 @@ async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: b
   }
   try {
     await ctx.catalog.scanDirectoryUnordered(
-      dir.id,
+      directoryChainIdBytes(dir.node, ctx.syntheticRoot),
       page => {
         if (scannedPages.has(page.pageIndex)) return 'continue'
         scannedPages.add(page.pageIndex)
@@ -249,8 +210,8 @@ async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: b
 // immediately following downloads, pagination, and offer refreshes stay 0 RTT
 // for small roots, while wide roots and unselected ancestor/fallback searches
 // remain strictly non-polluting.
-function probeScanOptions(dir: ProbeFrame, signal: AbortSignal): CatalogScanOptions {
-  if (dir.selected && dir.ancestry.length === 1) {
+function probeScanOptions(dir: DiscoveryFrame, signal: AbortSignal): CatalogScanOptions {
+  if (dir.selected && dir.node.depth === 0) {
     return { signal, cacheSmallDirectory: true }
   }
   return { signal }
@@ -258,7 +219,7 @@ function probeScanOptions(dir: ProbeFrame, signal: AbortSignal): CatalogScanOpti
 
 function shouldStopAfterScan(
   ctx: ProbeContext,
-  dir: ProbeFrame,
+  dir: ActiveDirectory,
   guided: boolean,
   scannedPages: Set<number>,
   pageCount: number,
@@ -273,40 +234,15 @@ function shouldStopAfterScan(
   // of never-loaded pages before descending into the hinted child (orthogonal to
   // browse cache retention, which only protects already-loaded pages).
   if (guided && ctx.tracker.canDeferDirectoryScan(dir.ancestry, queuedGuidedChildren)) {
-    deferRemainingProbePages(dir, scannedPages, pageCount, ctx.queues)
+    ctx.frontier.defer(dir, scannedPages, pageCount)
     return true
   }
   return false
 }
 
-function deferRemainingProbePages(
-  dir: ProbeFrame,
-  scannedPages: Set<number>,
-  pageCount: number,
-  queues: DiscoveryQueues<ProbeFrame>,
-): void {
-  if (scannedPages.size >= pageCount) return
-  const deferred: ProbeFrame = {
-    id: dir.id,
-    idText: dir.idText,
-    path: dir.path,
-    ancestry: dir.ancestry,
-    selected: dir.selected,
-    resume: { scannedPages, pageCount },
-  }
-  // A selected synthetic root may still need its remaining pages for
-  // single-file-vs-tree disambiguation after guided targets resolve; all other
-  // directories only need their remaining pages as a stale-hint fallback.
-  if (dir.selected && dir.ancestry.length === 1) {
-    queues.enqueue(deferred, false)
-  } else {
-    queues.deferFallback(deferred)
-  }
-}
-
 function recordProbedPageEntries(
   ctx: ProbeContext,
-  dir: ProbeFrame,
+  dir: ActiveDirectory,
   page: CatalogPage,
   queuedGuidedChildren: Set<string>,
 ): void {
@@ -315,14 +251,10 @@ function recordProbedPageEntries(
   }
 }
 
-// Once a selected multi-page directory has already confirmed a tree shape
-// anchored at or above dir.path with no unmatched explicit targets remaining,
-// later pages cannot alter shape classification or rootPath:
-// - any selected subdirectory already makes the subtree incomplete, so settle immediately;
-// - flat multi-file roots beyond SHAPE_EXACT_FLAT_PAGE_LIMIT settle on page 0 in 1 RTT,
-//   while 2–4 page flat roots finish probing so Quick ZIP and size/quota checks stay exact.
+// Once the tree root covers this directory and no targets remain, later pages
+// cannot change the shape. Only small flat roots still need exact ZIP totals.
 function canSettleMultiPageTreeProbe(
-  dir: ProbeFrame,
+  dir: DiscoveryFrame,
   hasUnscannedPages: boolean,
   pageCount: number,
   tracker: SelectionDiscoveryTracker,
@@ -334,64 +266,56 @@ function canSettleMultiPageTreeProbe(
     !tracker.hasRemainingTargets &&
     (state.selectedDirectories > 0 || (pageCount > SHAPE_EXACT_FLAT_PAGE_LIMIT && state.selectedFiles > 1)) &&
     state.commonRoot !== undefined &&
-    isSegmentPrefix(state.commonRoot, dir.path)
+    commonDirectoryAncestor(state.commonRoot, dir.node) === state.commonRoot
   )
 }
 
 function recordProbedEntry(
   ctx: ProbeContext,
-  dir: ProbeFrame,
+  dir: ActiveDirectory,
   entry: CatalogEntry,
   queuedGuidedChildren: Set<string>,
 ): void {
   ctx.tracker.observe(entry)
-  const entryPath = snapshotCatalogPath([...dir.path, entry.name])
   const selected = ctx.selection.selected(entry, dir.ancestry)
   if (entry.kind === 'file') {
+    // Every entry must still satisfy the path policy, including unselected
+    // siblings. Only a confirmed single-file offer needs the full file path.
+    extendCatalogPathBytes(dir.node.depth, dir.node.pathBytes, entry.name)
     if (!selected) return
     ctx.state.selectedFiles += 1
     ctx.state.knownBytes += entry.expectedSize
-    extendCommonRoot(ctx.state, dir.path)
+    ctx.state.commonRoot = commonDirectoryAncestor(ctx.state.commonRoot, dir.node)
     ctx.state.singleFile = ctx.state.selectedFiles === 1 && ctx.state.selectedDirectories === 0
-      ? { file: entry, sourcePath: entryPath }
+      ? entry
       : undefined
     return
   }
+  const node = createChildChainNode(dir.node, entry.idText, entry.name)
   if (selected) {
     ctx.state.selectedDirectories += 1
     ctx.state.singleFile = undefined
     ctx.state.complete = false
-    extendCommonRoot(ctx.state, entryPath)
+    ctx.state.commonRoot = commonDirectoryAncestor(ctx.state.commonRoot, node)
   }
-  if (ctx.visited.has(entry.idText) || dir.ancestry.includes(entry.idText)) return
-  ctx.visited.add(entry.idText)
-  const childAncestry = [...dir.ancestry, entry.idText]
-  const hinted = ctx.tracker.isHintedDirectory(childAncestry)
-  // A selected directory already settles the shape as a tree anchored at or above
-  // its own path; only descend into it if a hinted descendant target must be matched
-  // to avoid fallback scans across unselected siblings.
+  const hinted = ctx.tracker.isHintedChildDirectory(dir.ancestry, entry.idText)
+  // Selecting a folder settles the tree without opening its contents, unless
+  // a nested explicit override still needs verification.
   if (selected && !hinted) return
-  if (!selected && !shouldTraverseDirectory(ctx.selection, ctx.tracker, entry.idText, dir.ancestry, false)) return
-  if (hinted) queuedGuidedChildren.add(entry.idText)
-  ctx.queues.enqueue({
-    id: entry.id,
-    idText: entry.idText,
-    path: entryPath,
-    ancestry: childAncestry,
-    selected,
-  }, hinted)
+  if (!shouldTraverseDirectory(ctx.selection, ctx.tracker, entry.idText, dir.ancestry, selected)) return
+  if (ctx.frontier.schedule(node, selected, hinted) && hinted) queuedGuidedChildren.add(entry.idText)
 }
 
 function buildProbeShape(state: ProbeState): SelectionShape {
   if (state.selectedFiles === 0 && state.selectedDirectories === 0 && state.complete) {
     return Object.freeze({ kind: 'empty' })
   }
-  if (state.complete && state.singleFile !== undefined && state.selectedFiles === 1 && state.selectedDirectories === 0) {
+  if (state.complete && state.singleFile !== undefined && state.commonRoot !== undefined) {
     return Object.freeze({
       kind: 'single-file',
-      file: state.singleFile.file,
-      sourcePath: state.singleFile.sourcePath,
-      exactBytes: state.singleFile.file.expectedSize,
+      file: state.singleFile,
+      sourcePath: buildChainFileSourcePath(state.commonRoot, state.singleFile.name),
+      exactBytes: state.singleFile.expectedSize,
     })
   }
   const rootPath = resolveProbeRootPath(state)
@@ -405,34 +329,7 @@ function buildProbeShape(state: ProbeState): SelectionShape {
   })
 }
 
-function mergePathPrefix(
-  current: readonly string[] | undefined,
-  next: readonly string[],
-): readonly string[] {
-  return current === undefined ? next : commonPathPrefix(current, next)
-}
-
-function extendCommonRoot(state: ProbeState, directoryPath: readonly string[]): void {
-  state.commonRoot = mergePathPrefix(state.commonRoot, directoryPath)
-}
-
-function commonPathPrefix(
-  left: readonly string[],
-  right: readonly string[],
-): readonly string[] {
-  const limit = Math.min(left.length, right.length)
-  let matched = 0
-  while (matched < limit && left[matched] === right[matched]) matched += 1
-  if (matched === left.length) return left
-  if (matched === right.length) return right
-  return Object.freeze(left.slice(0, matched))
-}
-
 function resolveProbeRootPath(state: ProbeState): readonly string[] {
-  let root = state.commonRoot
-  if (root === undefined) return EMPTY_PATH
-  if (state.unprobedRoot !== undefined) {
-    root = commonPathPrefix(root, state.unprobedRoot)
-  }
-  return root.length === 0 ? EMPTY_PATH : root
+  if (state.commonRoot === undefined) return EMPTY_PATH
+  return directoryChainSourcePath(commonDirectoryAncestor(state.unprobedRoot, state.commonRoot))
 }

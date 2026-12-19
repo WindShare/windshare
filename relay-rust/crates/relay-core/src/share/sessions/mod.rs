@@ -64,13 +64,19 @@ impl Sessions {
         }
     }
 
-    pub fn allocate(&mut self, limit: usize) -> Result<RelaySessionId, Error> {
-        let admitted = self
-            .entries
+    pub fn active_count(&self) -> usize {
+        self.entries
             .values()
             .filter(|entry| entry.session.phase() != Phase::Retired)
-            .count();
-        if admitted >= limit {
+            .count()
+    }
+
+    pub fn has_capacity(&self, limit: usize) -> bool {
+        self.active_count() < limit && self.last_issued < u64::MAX
+    }
+
+    pub fn allocate(&mut self, limit: usize) -> Result<RelaySessionId, Error> {
+        if self.active_count() >= limit {
             return Err(Error::Capacity);
         }
         let next = self.last_issued.checked_add(1).ok_or(Error::Capacity)?;

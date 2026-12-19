@@ -229,7 +229,7 @@ func TestLaneWriterNormalControlYieldsToBackgroundWithoutOvertakingPeerHandshake
 		}
 		for i := range protocolsession.MaximumControlBurst {
 			entry := writer.popNext()
-			if entry == nil || entry.kind != protocolsession.MessageRequestBlocks {
+			if entry == nil || entry.message.Kind() != protocolsession.MessageRequestBlocks {
 				t.Fatalf("idle normal slot %d = %v, want MessageRequestBlocks", i, entry)
 			}
 		}
@@ -240,11 +240,11 @@ func TestLaneWriterNormalControlYieldsToBackgroundWithoutOvertakingPeerHandshake
 			t.Fatal(err)
 		}
 		first := writer.popNext()
-		if first == nil || first.kind != protocolsession.MessageRequestBlocks {
+		if first == nil || first.message.Kind() != protocolsession.MessageRequestBlocks {
 			t.Fatalf("first pop = %v, want MessageRequestBlocks ahead of freshly arrived candidate", first)
 		}
 		second := writer.popNext()
-		if second == nil || second.kind != protocolsession.MessagePeerCandidate {
+		if second == nil || second.message.Kind() != protocolsession.MessagePeerCandidate {
 			t.Fatalf("second pop = %v, want MessagePeerCandidate", second)
 		}
 	})
@@ -276,7 +276,7 @@ func TestLaneWriterNormalControlYieldsToBackgroundWithoutOvertakingPeerHandshake
 		}
 		for i := range protocolsession.MaximumControlBurst {
 			entry := writer.popNext()
-			if entry == nil || entry.kind != protocolsession.MessageRequestBlocks {
+			if entry == nil || entry.message.Kind() != protocolsession.MessageRequestBlocks {
 				t.Fatalf("burst slot %d = %v, want MessageRequestBlocks", i, entry)
 			}
 		}
@@ -290,11 +290,11 @@ func TestLaneWriterNormalControlYieldsToBackgroundWithoutOvertakingPeerHandshake
 			t.Fatal(err)
 		}
 		first := writer.popNext()
-		if first == nil || first.kind != protocolsession.MessageRequestBlocks {
+		if first == nil || first.message.Kind() != protocolsession.MessageRequestBlocks {
 			t.Fatalf("first pop after candidate withdrawal = %v, want MessageRequestBlocks", first)
 		}
 		second := writer.popNext()
-		if second == nil || second.kind != protocolsession.MessagePeerCandidate {
+		if second == nil || second.message.Kind() != protocolsession.MessagePeerCandidate {
 			t.Fatalf("second pop after candidate withdrawal = %v, want MessagePeerCandidate", second)
 		}
 	})
@@ -321,7 +321,7 @@ func TestLaneWriterControlsPreemptOngoingDataStreamWithoutBurstLockIn(t *testing
 
 	// Simulate an active data stream that has already emitted its first fragment.
 	first := writer.popNext()
-	if first == nil || first.kind != protocolsession.MessageBlockFragment {
+	if first == nil || first.message.Kind() != protocolsession.MessageBlockFragment {
 		t.Fatalf("first pop = %v, want MessageBlockFragment", first)
 	}
 	if err := writer.EnqueueControl(
@@ -344,7 +344,7 @@ func TestLaneWriterControlsPreemptOngoingDataStreamWithoutBurstLockIn(t *testing
 	}
 	for i, wantKind := range want {
 		entry := writer.popNext()
-		if entry == nil || entry.kind != wantKind {
+		if entry == nil || entry.message.Kind() != wantKind {
 			t.Fatalf("slot %d = %v, want kind %d", i, entry, wantKind)
 		}
 	}
@@ -380,7 +380,7 @@ func TestLaneWriterBackgroundBurstDoesNotBlockUrgentBehindData(t *testing.T) {
 	// Drain a full burst of background candidates while data waits.
 	for i := range protocolsession.MaximumControlBurst {
 		entry := writer.popNext()
-		if entry == nil || entry.kind != protocolsession.MessagePeerCandidate {
+		if entry == nil || entry.message.Kind() != protocolsession.MessagePeerCandidate {
 			t.Fatalf("background slot %d = %v, want MessagePeerCandidate", i, entry)
 		}
 	}
@@ -408,7 +408,7 @@ func TestLaneWriterBackgroundBurstDoesNotBlockUrgentBehindData(t *testing.T) {
 	}
 	for i, wantKind := range want {
 		entry := writer.popNext()
-		if entry == nil || entry.kind != wantKind {
+		if entry == nil || entry.message.Kind() != wantKind {
 			t.Fatalf("post-burst slot %d = %v, want kind %d", i, entry, wantKind)
 		}
 	}
@@ -444,7 +444,7 @@ func TestLaneWriterUrgentFloodYieldsSingleDataFrameAndIgnoresIdleHistory(t *test
 
 		for i := range protocolsession.MaximumControlBurst {
 			entry := writer.popNext()
-			if entry == nil || entry.kind != protocolsession.MessageTURNControl {
+			if entry == nil || entry.message.Kind() != protocolsession.MessageTURNControl {
 				t.Fatalf("slot %d = %v, want MessageTURNControl", i, entry)
 			}
 		}
@@ -456,7 +456,7 @@ func TestLaneWriterUrgentFloodYieldsSingleDataFrameAndIgnoresIdleHistory(t *test
 		}
 		for i, wantKind := range wantTail {
 			entry := writer.popNext()
-			if entry == nil || entry.kind != wantKind {
+			if entry == nil || entry.message.Kind() != wantKind {
 				t.Fatalf("tail slot %d = %v, want kind %d", i, entry, wantKind)
 			}
 		}
@@ -479,7 +479,7 @@ func TestLaneWriterUrgentFloodYieldsSingleDataFrameAndIgnoresIdleHistory(t *test
 				t.Fatal(err)
 			}
 			entry := writer.popNext()
-			if entry == nil || entry.kind != protocolsession.MessagePeerPathControl {
+			if entry == nil || entry.message.Kind() != protocolsession.MessagePeerPathControl {
 				t.Fatalf("idle drain = %v, want MessagePeerPathControl", entry)
 			}
 		}
@@ -497,11 +497,11 @@ func TestLaneWriterUrgentFloodYieldsSingleDataFrameAndIgnoresIdleHistory(t *test
 			t.Fatal(err)
 		}
 		first := writer.popNext()
-		if first == nil || first.kind != protocolsession.MessagePeerPathControl {
+		if first == nil || first.message.Kind() != protocolsession.MessagePeerPathControl {
 			t.Fatalf("first pop = %v, want MessagePeerPathControl", first)
 		}
 		second := writer.popNext()
-		if second == nil || second.kind != protocolsession.MessageBlockFragment {
+		if second == nil || second.message.Kind() != protocolsession.MessageBlockFragment {
 			t.Fatalf("second pop = %v, want MessageBlockFragment", second)
 		}
 	})
@@ -542,7 +542,7 @@ func TestLaneWriterAdmissionIsolationAcrossControlTiers(t *testing.T) {
 			t.Fatalf("overflow urgent err=%v, want MarkNotSent(ErrControlQueueFull)", err)
 		}
 		popped := writer.popNext()
-		if popped == nil || popped.kind != protocolsession.MessageLaneAttach {
+		if popped == nil || popped.message.Kind() != protocolsession.MessageLaneAttach {
 			t.Fatalf("first pop = %v, want MessageLaneAttach", popped)
 		}
 		if err := writer.EnqueueControl(overflowUrgent, nil); err != nil {

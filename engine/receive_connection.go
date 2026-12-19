@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
@@ -9,6 +10,13 @@ import (
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
+
+// IsReceiveWaitExpired reports whether the connection wait ended during join
+// or replacement. A join can still have a more specific relay diagnosis, so
+// callers should preserve the primary code returned by DescribeFailure.
+func IsReceiveWaitExpired(err error) bool {
+	return errors.Is(err, relayset.ErrReceiverUnavailable) || errors.Is(err, relayset.ErrReceiverWaitExpired)
+}
 
 // ReceiveConnection transfers one authenticated relay connection's ownership to the task.
 type ReceiveConnection interface {
@@ -23,12 +31,8 @@ type ReceiveDialRequest struct {
 	ShareID      []byte
 	Diagnostics  bool
 }
-type RecoveryClock interface {
-	Now() time.Time
-	Wait(context.Context, time.Duration) error
-}
 type ReceiveRecoverySettings struct {
-	Clock          RecoveryClock
+	Clock          Clock
 	TimeoutContext func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	InitialWait    time.Duration
 	FastWindow     time.Duration

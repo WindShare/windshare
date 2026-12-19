@@ -1,5 +1,6 @@
 use super::{
     link_views::{LINK_COLUMN_GAP, LINK_PANEL_WIDTH, link_columns_fit},
+    notice::{omission_details, status_notice},
     qr_slot::QrSlot,
 };
 use crate::{
@@ -102,9 +103,7 @@ impl Desktop {
                             .child(theme.badge(locale.text(share.status().0), share.status().1)),
                     ),
             )
-            .when(share.has_notice(), |el| {
-                el.child(Self::share_notice(theme, share, cx))
-            })
+            .children(status_notice(theme, share, locale))
             .child(
                 column()
                     .gap(px(8.))
@@ -157,6 +156,7 @@ impl Desktop {
                         .compact(),
                     ),
             )
+            .children(omission_details(theme, share, locale))
     }
 
     fn settled_share_detail(theme: Theme, share: &Share, cx: &Context<Self>) -> Div {
@@ -180,9 +180,7 @@ impl Desktop {
                     .child(theme.caption(locale.created(&share.age.description(locale))))
                     .child(theme.badge(locale.text(status_text), status_tone)),
             )
-            .when(share.has_notice(), |el| {
-                el.child(Self::share_notice(theme, share, cx))
-            })
+            .children(status_notice(theme, share, locale))
             .child(
                 row()
                     .justify_end()
@@ -200,6 +198,7 @@ impl Desktop {
                         cx,
                     )),
             )
+            .children(omission_details(theme, share, locale))
     }
 
     pub(crate) fn share_qr_detail(

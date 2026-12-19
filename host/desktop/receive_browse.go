@@ -51,6 +51,75 @@ type browseLoadState struct {
 	discoveredEntries *uint64
 }
 
+func (a *Application) markReceiveSessionConnectedLocked(rec *receiveSessionRecord) {
+	if rec.state != ReceiveSessionConnected {
+		for _, tr := range a.receives {
+			a.rebindRetainedTransferLocked(tr, rec)
+		}
+	}
+	rec.state = ReceiveSessionConnected
+	rec.err = nil
+	if rec.stageActive && !rec.rootBrowseStarted && !rec.syntheticRoot.IsZero() {
+		rec.rootBrowseStarted = true
+		rootTarget := browseTarget{
+			directoryID: rec.syntheticRoot,
+			pageIndex:   0,
+			breadcrumbs: []ReceiveBreadcrumb{{
+				DirectoryID: encodeIdentity(rec.syntheticRoot[:]),
+				Name:        "",
+			}},
+		}
+		a.startBrowseLocked(rec, rootTarget, false)
+		a.scheduleRetainedRefreshLocked()
+	}
+}
+
+func (a *Application) markReceiveSessionStoppedLocked(rec *receiveSessionRecord, stop engine.ReceiveStopEvidence, stopErr error) {
+	first := rec.state != ReceiveSessionStopped
+	rec.state = ReceiveSessionStopped
+	rec.activeBrowse = nil
+	rec.pageError = nil
+	rec.failedBrowse = nil
+	if rec.browseCancel != nil {
+		rec.browseCancel()
+		rec.browseCancel = nil
+	}
+	if stopErr != nil {
+		rec.err = engineFailure("share_stopped", stopErr)
+	}
+	if first && stop.Source != engine.ReceiveShareStopUnconfirmed {
+		a.applyReceiveStopLocked(stop, nil)
+		a.scheduleRetainedRefreshLocked()
+	}
+}
+
+func (a *Application) requireReopenedLinkLocked(tr *receiveTransferRecord) {
+	tr.continuation = ReceiveContinuationReopenNeeded
+	tr.canRetry = false
+	if isLinkExhaustionPrimaryFailure(ReceiveContinuationShareStopped, tr.err) {
+		tr.err = nil
+	}
+	if !tr.hasLocalFault() {
+		tr.state = ReceiveTransferPaused
+	}
+	// A replacement link may have finished joining before the old writer settled.
+	if next := a.receiveStage; next != nil && next.id != tr.sessionID && next.state == ReceiveSessionConnected {
+		a.rebindRetainedTransferLocked(tr, next)
+	}
+}
+
+func (a *Application) rebindRetainedTransferLocked(tr *receiveTransferRecord, rec *receiveSessionRecord) {
+	if tr.continuation != ReceiveContinuationReopenNeeded || tr.running() || tr.discarding() ||
+		tr.needsInspection || tr.attention != "" || rec.shareInstance.IsZero() ||
+		tr.shareInstance != rec.shareInstance || a.isShareInstanceStoppedLocked(rec.shareInstance) {
+		return
+	}
+	tr.capability = rec.capability
+	tr.sessionID = rec.id
+	tr.continuation = ReceiveContinuationReady
+	tr.canRetry = true
+}
+
 func (a *Application) receiveBrowseLocked(request Request) error {
 	if a.closing {
 		return engine.ErrClosed
@@ -359,4 +428,87 @@ func detectSingleFileShare(
 		return nil
 	}
 	return cloneReceiveEntry(&entries[0])
+}
+
+func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
+	rec := a.receiveStage
+	if rec == nil || !rec.stageActive {
+		return nil
+	}
+	view := &ReceiveSessionView{
+		SessionID:               rec.id,
+		State:                   rec.state,
+		Connectivity:            rec.connectivity.String(),
+		PageIndex:               rec.pageIndex,
+		PageCount:               rec.pageCount,
+		RootLoaded:              rec.rootLoaded,
+		OmittedCount:            rec.omittedCount,
+		PageError:               clonePageError(rec.pageError),
+		Error:                   cloneFailure(rec.err),
+		Breadcrumbs:             append([]ReceiveBreadcrumb(nil), rec.breadcrumbs...),
+		Entries:                 cloneReceiveEntries(rec.entries),
+		SingleFile:              cloneReceiveEntry(rec.singleFile),
+		SingleFileSourceChanged: a.isSessionSingleFileSourceChangedLocked(rec),
+	}
+	if rec.activeBrowse != nil {
+		loading := &BrowseLoadingView{
+			DirectoryName: rec.activeBrowse.target.loadingDisplayName(),
+		}
+		if rec.activeBrowse.discoveredEntries != nil {
+			count := *rec.activeBrowse.discoveredEntries
+			loading.DiscoveredEntries = &count
+		}
+		view.BrowseLoading = loading
+	}
+	if rec.hasCapability {
+		view.ShareID = rec.capability.ShareID
+	}
+	if !rec.shareInstance.IsZero() {
+		view.ShareInstance = encodeIdentity(rec.shareInstance[:])
+	}
+	if !rec.syntheticRoot.IsZero() {
+		view.SyntheticRoot = encodeIdentity(rec.syntheticRoot[:])
+	}
+	if !rec.currentDirectory.IsZero() {
+		view.CurrentDirectory = encodeIdentity(rec.currentDirectory[:])
+	}
+	if rec.contentPath != "" {
+		view.ContentPath = string(rec.contentPath)
+	}
+	return view
+}
+
+func clonePageError(value *ReceivePageError) *ReceivePageError {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+func cloneReceiveEntry(value *ReceiveEntryView) *ReceiveEntryView {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	if value.Size != nil {
+		size := *value.Size
+		copied.Size = &size
+	}
+	if value.ModifiedAtMs != nil {
+		ms := *value.ModifiedAtMs
+		copied.ModifiedAtMs = &ms
+	}
+	return &copied
+}
+
+func cloneReceiveEntries(entries []ReceiveEntryView) []ReceiveEntryView {
+	if len(entries) == 0 {
+		return nil
+	}
+	result := make([]ReceiveEntryView, len(entries))
+	for i := range entries {
+		result[i] = *cloneReceiveEntry(&entries[i])
+	}
+	return result
 }

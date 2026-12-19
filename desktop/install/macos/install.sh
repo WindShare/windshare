@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=installation.sh
 source "$SCRIPT_DIR/installation.sh"
 # shellcheck source=recovery.sh
@@ -55,8 +55,4 @@ echo "Finder integration:"
 echo "  - Dock / open -a: Drag files or folders onto the WindShare Dock icon, or run: open -a \"${APP_NAME%.app}\" <paths>"
 echo "  - Services menu & shortcut: Right-click files/folders -> Services -> Share with WindShare."
 echo "  - In-app sharing: Drop files or folders into the WindShare window or pick them directly."
-if [[ "$MODE" == system ]]; then
-  echo "Remove with: sudo \"$SUPPORT/uninstall.sh\" --system"
-else
-  echo "Remove with: \"$SUPPORT/uninstall.sh\" --user"
-fi
+printf 'Remove with: %s\n' "$(installation_command "$SUPPORT/uninstall.sh" "$MODE")"

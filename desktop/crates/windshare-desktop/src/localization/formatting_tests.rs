@@ -1,7 +1,7 @@
 use super::*;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
-    Failure, SelectionCollision, SourceInvalidName,
+    Failure, SelectionCollision, SourceInvalidName, SourceOmissionReason as Reason,
 };
 
 #[test]
@@ -432,6 +432,63 @@ fn config_failure_localizes_validation_reasons_and_sanitizes_paths() {
 }
 
 #[test]
+fn config_failure_localizes_relay_and_frontend_port_reasons() {
+    for (kind, field, reason, en_want, zh_want) in [
+        (
+            ConfigFailureKind::InvalidRelay,
+            Some("profiles[0].url"),
+            ConfigFailureReason::RelayEmptyPort,
+            "Port cannot be empty",
+            "端口不能为空",
+        ),
+        (
+            ConfigFailureKind::InvalidFrontend,
+            None,
+            ConfigFailureReason::FrontendEmptyPort,
+            "Port cannot be empty",
+            "端口不能为空",
+        ),
+        (
+            ConfigFailureKind::InvalidRelay,
+            Some("profiles[0].url"),
+            ConfigFailureReason::RelayInvalidPort,
+            "Port must be between 1 and 65535",
+            "端口号必须在 1 到 65535 之间",
+        ),
+        (
+            ConfigFailureKind::InvalidFrontend,
+            None,
+            ConfigFailureReason::FrontendInvalidPort,
+            "Port must be between 1 and 65535",
+            "端口号必须在 1 到 65535 之间",
+        ),
+    ] {
+        let failure = ConfigFailure {
+            operation: ConfigAccessOp::Load,
+            kind,
+            origin: ConfigPathOrigin::Default,
+            path: Some(r"C:\Users\张三\config.json".into()),
+            field: field.map(str::to_owned),
+            member: None,
+            reason: Some(reason),
+            reason_arg: None,
+        };
+        assert!(
+            Language::English
+                .config_failure_error(&failure)
+                .contains(en_want),
+            "{reason:?}"
+        );
+        assert!(
+            Language::SimplifiedChinese
+                .config_failure_error(&failure)
+                .contains(zh_want),
+            "{reason:?}"
+        );
+    }
+}
+
+#[test]
 fn priority_time_formats_hours_minutes_and_seconds() {
     for (seconds, english, chinese) in [
         (0, "0s", "0 秒"),
@@ -586,6 +643,8 @@ fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
         "unsupported_filesystem",
         "in_use",
         "io",
+        "changed",
+        "invalid_path",
     ] {
         let failure = Failure {
             destination_binding: Some(reason.into()),
@@ -800,25 +859,55 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
 
     let omissions = windshare_host::SourceOmissions {
         count: 2,
-        samples: vec![
+        remaining_count: 0,
+        reason_counts: [(Reason::UnrepresentableName, 1), (Reason::SymbolicLink, 1)].into(),
+        examples: vec![
             windshare_host::SourceOmission {
+                parent_hint: String::new(),
                 name: "hidden\u{200B}.txt".into(),
-                reason: "unrepresentable_name".into(),
-                detail: String::new(),
+                cause: windshare_host::SourceOmissionCause::UnrepresentableName,
             },
             windshare_host::SourceOmission {
+                parent_hint: String::new(),
                 name: "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}".into(),
-                reason: "symbolic_link".into(),
-                detail: String::new(),
+                cause: windshare_host::SourceOmissionCause::SymbolicLink,
             },
         ],
     };
-    let notice = Language::English.source_omissions_notice(&omissions);
-    assert!(
-        notice.contains(r"hidden\u{200B}.txt")
-            && notice.contains("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
-        "omissions notice = {notice:?}"
-    );
+    let summary = Language::English.source_omissions_summary(&omissions);
+    for notice in [
+        summary
+            .examples
+            .into_iter()
+            .map(|example| match example {
+                crate::localization::OmissionExample::Text(text) => text,
+                crate::localization::OmissionExample::Path { name, .. } => name,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Language::English.source_omissions_details(&omissions),
+    ] {
+        assert!(
+            notice.contains(r"hidden\u{200B}.txt")
+                && notice.contains("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
+            "omissions notice = {notice:?}"
+        );
+    }
+}
+
+#[test]
+fn path_omission_reasons_are_distinct_in_each_language() {
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        let fallback = locale.omission_reason_label(Reason::Unknown);
+        let depth = locale.omission_reason_label(Reason::PathTooDeep);
+        let length = locale.omission_reason_label(Reason::PathTooLong);
+        let native = locale.omission_reason_label(Reason::NativePathTooLong);
+        assert_ne!(native, length);
+        assert_ne!(native, fallback);
+        assert_ne!(depth, fallback);
+        assert_ne!(length, fallback);
+        assert_ne!(depth, length);
+    }
 }
 
 #[test]

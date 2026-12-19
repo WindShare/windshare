@@ -3,7 +3,7 @@ use crate::storage::node_control::{NextUsageBatch, USAGE_SEQUENCE_CONFLICT_REASO
 use anyhow::Result;
 use std::collections::BTreeMap;
 use windshare_relay_access::usage::{
-    Batch, Load, ReportBody, ReportResult, STATUS_BATCH_ENTRIES, UsageRecord,
+    Batch, Load, ReportBody, ReportResult, STATUS_BATCH_ENTRIES, SyncWatermarks, UsageRecord,
 };
 
 const _: () = assert!(crate::config::MAX_RESIDENT_SHARES <= STATUS_BATCH_ENTRIES);
@@ -17,7 +17,7 @@ pub(super) enum FlushMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct StatusRefresh {
     pub disabled: bool,
-    pub restriction_version: u64,
+    pub sync: Option<SyncWatermarks>,
     pub cursor_advanced: bool,
 }
 
@@ -62,6 +62,7 @@ impl Reporter {
                     wire_bytes: load.wire_bytes,
                     forwarded_bytes: load.forwarded_bytes,
                     admission_refusals: load.admission_refusals,
+                    connections: load.connections.map(Box::new),
                 },
             },
         })
@@ -166,7 +167,7 @@ impl Reporter {
         };
         let ReportResult::Status {
             entitlements,
-            restriction_version,
+            sync,
             policy,
             acknowledged_seq,
         } = reply.result
@@ -199,14 +200,14 @@ impl Reporter {
             node = ?batch.node,
             batch = ?batch.id,
             entitlements = entitlement_count,
-            restriction_version,
+            ?sync,
             policy_version = policy.version,
             acknowledged_seq,
             cursor_advanced = persisted.cursor_advanced,
         );
         Ok(StatusRefresh {
             disabled: policy.admission == windshare_relay_access::usage::Admission::Disabled,
-            restriction_version,
+            sync,
             cursor_advanced: persisted.cursor_advanced,
         })
     }

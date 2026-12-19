@@ -3,6 +3,7 @@ mod account_admin;
 mod accounts;
 mod administrator;
 mod admission;
+mod block_store;
 mod challenges;
 pub mod community;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -15,7 +16,7 @@ mod nodes;
 mod password;
 mod profile;
 mod registration;
-mod restriction_store;
+mod revocation_store;
 mod signing;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod source;
@@ -26,7 +27,7 @@ use anyhow::Result;
 pub use challenges::{EmailDelivery, ProofKind};
 #[cfg(any(test, target_arch = "wasm32"))]
 pub use device_login::DeviceApproval;
-pub use governance::{Block, MilestoneReview, Report, ReportPage, ReportPosition};
+pub use governance::{Block, MilestoneReview};
 pub use model::*;
 pub use nodes::{Node, NodeDetails, NodeLoadReport, NodePage, NodePolicyChange, Zone};
 pub use password::{PASSWORD_SALT_BYTES, PasswordVerifier, PepperRing, StoredPassword};

@@ -3,13 +3,14 @@ package receive
 import (
 	"context"
 	"errors"
-	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"testing"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/output"
 )
@@ -18,11 +19,16 @@ type retainedAttemptAuthority struct {
 	getOutputAuthority
 	closes            int
 	discards          int
+	retires           int
 	discardErr        error
 	discardRetirement *output.OperationRetirement
 	closeErr          error
 	busy              bool
 	retirement        output.OperationRetirement
+}
+
+func (authority *retainedAttemptAuthority) DiscardMatching(context.Context, transfer.RecoveryMatch, func(transfer.CheckpointDiscard)) error {
+	return nil
 }
 
 func (authority *retainedAttemptAuthority) Close() error {
@@ -35,8 +41,7 @@ func (authority *retainedAttemptAuthority) Idle() bool {
 func (authority *retainedAttemptAuthority) Retirement() output.OperationRetirement {
 	return authority.retirement
 }
-func (authority *retainedAttemptAuthority) Discard(context.Context) error {
-	authority.discards++
+func (authority *retainedAttemptAuthority) applyRetirement() error {
 	switch {
 	case authority.discardRetirement != nil:
 		authority.retirement = *authority.discardRetirement
@@ -46,6 +51,14 @@ func (authority *retainedAttemptAuthority) Discard(context.Context) error {
 		authority.retirement = output.OperationRetired
 	}
 	return authority.discardErr
+}
+func (authority *retainedAttemptAuthority) Discard(context.Context) error {
+	authority.discards++
+	return authority.applyRetirement()
+}
+func (authority *retainedAttemptAuthority) Retire(context.Context) error {
+	authority.retires++
+	return authority.applyRetirement()
 }
 func (authority *retainedAttemptAuthority) NameAdjustments() output.NameAdjustmentSummary {
 	return output.NameAdjustmentSummary{}
@@ -132,7 +145,7 @@ func TestExplicitResumeNeverCreatesMissingOperation(t *testing.T) {
 		t.Fatalf("missing resume: %v events=%v shape=%d", err, events, resolver.calls)
 	}
 	observation, _ := newTestObservation(t)
-	step := reportGetOutputAdmissionFailure(observation, err)
+	step := reportGetOutputAdmissionFailure(observation, "", err)
 	completed := settlePreparationFailure(step, observation.failureSnapshot(), nil, cleanupErrors{})
 	failure, ok := errors.AsType[Failure](completed.Err)
 	if !ok || failure.Code != FailureRetainedOutputMissing || completed.FailureClass != task.FailureLocal || !errors.Is(completed.Err, ErrRetainedOutputMissing) {
@@ -219,6 +232,7 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 		})
 		evaluated, ok := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
 		if !ok ||
+			evaluated.Payload().Get("share_instance_id").Text() == "" ||
 			evaluated.Payload().Get("outcome").Text() != "failed" ||
 			evaluated.Payload().Get("failure_class").Text() != "network" ||
 			evaluated.Payload().Get("reason").Text() != "transfer_failure" ||
@@ -227,6 +241,7 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 		}
 		decision, ok := findDiagnosticRecord(records, "receive.output_recovery_decision")
 		if !ok ||
+			decision.Payload().Get("share_instance_id").Text() != evaluated.Payload().Get("share_instance_id").Text() ||
 			decision.Payload().Get("action").Text() != "exit" ||
 			decision.Payload().Get("reason").Text() != "transfer_failure" ||
 			decision.Payload().Get("retention").Text() != "checkpoints" {

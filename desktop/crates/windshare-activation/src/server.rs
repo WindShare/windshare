@@ -1,8 +1,11 @@
 use crate::{
     Reply, Request,
+    protocol::{self, EncodeError},
     transport::{AcceptOutcome, Channel, Transport},
 };
 use std::{
+    borrow::Borrow as _,
+    ops::ControlFlow,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -65,34 +68,61 @@ fn run<T: Transport>(
     );
     let _entered = span.enter();
     while !stop.load(Ordering::Acquire) {
-        match transport.accept(listener, Instant::now() + ACCEPT_POLL) {
-            AcceptOutcome::Accepted(connection) => {
-                let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-                if let Err(error) = serve(&connection, deadline, receive) {
-                    tracing::warn!(event = "activation.connection_failed", %error);
-                }
-                if let Err(error) = transport.after_serve(listener, connection) {
-                    tracing::error!(event = "activation.listener_failed", %error);
-                    break;
-                }
-            }
-            AcceptOutcome::TimedOut => {}
-            AcceptOutcome::Retryable(error) => {
-                tracing::warn!(
-                    event = "activation.accept_failed",
-                    backoff_ms = ACCEPT_RETRY_BACKOFF.as_millis(),
-                    %error
-                );
-                if !stop.load(Ordering::Acquire) {
-                    std::thread::sleep(ACCEPT_RETRY_BACKOFF);
-                }
-            }
-            AcceptOutcome::Fatal(error) => {
-                tracing::error!(event = "activation.listener_failed", %error);
-                break;
-            }
+        if poll_once(transport, listener, stop, receive).is_break() {
+            break;
         }
     }
+}
+
+fn poll_once<T: Transport>(
+    transport: &T,
+    listener: &mut T::Listener,
+    stop: &AtomicBool,
+    receive: &impl Fn(Request) -> Reply,
+) -> ControlFlow<()> {
+    match transport.accept(listener, Instant::now() + ACCEPT_POLL) {
+        AcceptOutcome::Accepted(session) => handle_accepted(transport, session, receive),
+        AcceptOutcome::TimedOut => ControlFlow::Continue(()),
+        AcceptOutcome::Retryable(error) => {
+            tracing::warn!(
+                event = "activation.accept_failed",
+                backoff_ms = ACCEPT_RETRY_BACKOFF.as_millis(),
+                %error
+            );
+            if !stop.load(Ordering::Acquire) {
+                std::thread::sleep(ACCEPT_RETRY_BACKOFF);
+            }
+            ControlFlow::Continue(())
+        }
+        AcceptOutcome::Fatal(error) => {
+            tracing::error!(
+                event = "activation.listener_failed",
+                stage = "accept",
+                error = %format_args!("{error:#}")
+            );
+            ControlFlow::Break(())
+        }
+    }
+}
+
+fn handle_accepted<T: Transport>(
+    transport: &T,
+    session: T::Session<'_>,
+    receive: &impl Fn(Request) -> Reply,
+) -> ControlFlow<()> {
+    let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+    if let Err(error) = serve(session.borrow(), deadline, receive) {
+        tracing::warn!(event = "activation.connection_failed", %error);
+    }
+    if let Err(error) = transport.end_session(session) {
+        tracing::error!(
+            event = "activation.listener_failed",
+            stage = "end_session",
+            error = %format_args!("{error:#}")
+        );
+        return ControlFlow::Break(());
+    }
+    ControlFlow::Continue(())
 }
 
 fn serve<C: Channel>(
@@ -119,6 +149,7 @@ impl Drop for Server {
 
 #[derive(Debug)]
 pub enum ExchangeFailure {
+    Encode(EncodeError),
     NotConnected(anyhow::Error),
     DeliveryUncertain(anyhow::Error),
 }
@@ -128,6 +159,8 @@ pub fn exchange<T: Transport>(
     request: &Request,
     deadline: Instant,
 ) -> Result<Reply, ExchangeFailure> {
+    // Never open a connection or grant foreground access for an unsendable request.
+    let message = protocol::encode(request).map_err(ExchangeFailure::Encode)?;
     let allow_foreground = matches!(
         request,
         Request::Activate { foreground, .. } if foreground.needs_present()
@@ -137,7 +170,7 @@ pub fn exchange<T: Transport>(
         .map_err(ExchangeFailure::NotConnected)?;
     let deadline = deadline.min(Instant::now() + EXCHANGE_TIMEOUT);
     connection
-        .send(request, deadline)
+        .send_encoded(message, deadline)
         .map_err(ExchangeFailure::DeliveryUncertain)?;
     let reply = connection
         .receive(deadline)

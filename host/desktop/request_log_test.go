@@ -125,9 +125,11 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 			},
 		},
 		Omissions: &SourceOmissions{
-			Count: 3,
-			Samples: []SourceOmission{
-				{Name: "private-omitted-fixture.docx", Reason: "cloud_placeholder", Detail: "private-omission-detail-fixture"},
+			Count: 4,
+			Examples: []SourceOmission{
+				{Name: "private-contracts-fixture", Reason: "access_denied"},
+				{Name: "private-report-fixture", ParentHint: "private-path-hint-fixture", Reason: "path_too_long"},
+				{Name: "private-omitted-fixture.docx", ParentHint: "private-parent-fixture", Reason: "name_collision", ConflictingNames: []string{"private-conflict-fixture"}, MemberCount: 2, ConflictKind: "case_fold"},
 			},
 		},
 	})
@@ -162,7 +164,8 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 		"private-error-message-fixture", "private-source-fixture",
 		"private-invalid-name-message-fixture", "private-invalid-name-fixture",
 		"collision-first-fixture", "collision-second-fixture",
-		"private-omitted-fixture", "private-omission-detail-fixture",
+		"private-contracts-fixture", "private-report-fixture", "private-path-hint-fixture",
+		"private-omitted-fixture", "private-conflict-fixture", "private-parent-fixture",
 	} {
 		if strings.Contains(body, secret) {
 			t.Fatalf("log contains credential-bearing input %q", secret)
@@ -171,12 +174,12 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 	for _, fields := range [][]string{
 		{`"event":"host.request_result"`, `"request_id":"invalid-setup"`, `"accepted":false`, `"error_code":"request_rejected"`},
 		{`"event":"host.request_result"`, `"request_id":"accepted-setup"`, `"setup_id":"relay-setup"`, `"accepted":true`, `"relay_origin":"https://relay.example:8443"`},
-		{`"event":"host.request_result"`, `"request_id":"account-login"`, `"operation_id":"account-operation"`, `"action":"login"`, `"accepted":false`},
+		{`"event":"host.request_result"`, `"request_id":"account-login"`, `"operation_id":"account-operation"`, `"action":"login"`, `"accepted":false`, `"error_code":"account_not_configured"`},
 		{`"event":"host.request_result"`, `"request_id":"redeem-invalid"`, `"command":"redeem_supershare_code"`, `"operation_id":"supershare:0"`, `"accepted":false`, `"error_code":"request_rejected"`},
 		{`"event":"host.request_result"`, `"request_id":"redeem-accepted"`, `"command":"redeem_supershare_code"`, `"operation_id":"supershare:1"`, `"accepted":true`},
 		{`"event":"host.supershare_redeem_completed"`, `"operation_id":"supershare:1"`, `"state":"succeeded"`, `"plan":"month"`},
 		{`"event":"host.setup_completed"`, `"setup_id":"relay-setup"`, `"state":"failed"`, `"error_code":"setup_failed"`},
-		{`"event":"host.share_state"`, `"operation_id":"share-fixture"`, `"state":"sharing"`, `"engine_error_code":"selection_collision"`, `"omitted_count":3`},
+		{`"event":"host.share_state"`, `"operation_id":"share-fixture"`, `"state":"sharing"`, `"engine_error_code":"selection_collision"`, `"omitted_count":4`},
 		{`"event":"host.share_state"`, `"operation_id":"share-invalid-name"`, `"state":"finished"`, `"engine_error_code":"source_invalid_name"`, `"invalid_name_reason":"control_or_format"`, `"invalid_name_code_point":"U+200B"`},
 	} {
 		found := false

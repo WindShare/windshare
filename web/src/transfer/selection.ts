@@ -1,9 +1,8 @@
+import { DEFAULT_MAX_DISCOVERY_CLAIMED_NODES } from '../catalog/directory-scan'
+import { CATALOG_PATH_DEPTH } from '../catalog/path-policy'
+import { CATALOG_IDENTITY_BYTES } from '../catalog/records'
+import { frozenSelectionPolicy, type FrozenSelectionPolicy } from '../catalog/selection'
 import { decodeBase64Url, encodeBase64Url } from '../crypto/bytes'
-import {
-  frozenSelectionPolicy,
-  type CanonicalSelectionRule,
-  type FrozenSelectionPolicy,
-} from '../catalog/selection'
 
 export interface DiscoveryPathHint {
   readonly kind: 'directory' | 'file'
@@ -25,6 +24,8 @@ export interface SelectionSpec {
   readonly syntheticRoot: string
   readonly defaultSelected: boolean
   readonly rules: readonly SelectionRuleRecord[]
+  /** Optional child-to-parent links for discovery only, excluded from task identity. */
+  readonly parentIdHints?: Readonly<Record<string, string>>
 }
 
 export interface ResolvedArtifactSpec {
@@ -119,13 +120,66 @@ export function selectionSpecFromPolicy(
   })
 }
 
+/**
+ * Even a single target can lack an artifact path, for example when reselected
+ * inside an excluded folder. Shared ancestors cost one link each.
+ */
+export function selectionForResume(spec: SelectionSpec, policy: FrozenSelectionPolicy): SelectionSpec {
+  const parents = new Map<string, string>()
+  for (const target of spec.rules) {
+    if (!target.selected) continue
+    const ancestry = policy.parentAncestryHint(target.id)
+    if (ancestry?.[0] !== spec.syntheticRoot) continue
+    let child = target.id
+    for (let depth = ancestry.length - 1; depth >= 0; depth--) {
+      // Catalog IDs have one parent per share. A known edge already leads to the root.
+      if (parents.has(child)) break
+      if (parents.size >= DEFAULT_MAX_DISCOVERY_CLAIMED_NODES) return spec
+      const parent = ancestry[depth]!
+      parents.set(child, parent)
+      child = parent
+    }
+  }
+  if (parents.size === 0) return spec
+  return Object.freeze({ ...spec, parentIdHints: Object.freeze(Object.fromEntries(parents)) })
+}
+
+function restoreParentAncestry(
+  spec: SelectionSpec, targetId: string, validIds: Set<string>,
+): readonly string[] | undefined {
+  const parents = spec.parentIdHints
+  if (parents == null || typeof parents !== 'object' || targetId === spec.syntheticRoot) return undefined
+  const ancestry = new Set<string>()
+  let child = targetId
+  // A cycle, disconnected chain or malformed link must not invalidate a resumable selection.
+  while (ancestry.size < CATALOG_PATH_DEPTH && Object.hasOwn(parents, child)) {
+    const parent = parents[child]
+    if (typeof parent !== 'string' || parent === targetId || ancestry.has(parent)) return undefined
+    if (!validIds.has(parent)) {
+      if (parent.length !== targetId.length || validIds.size >= DEFAULT_MAX_DISCOVERY_CLAIMED_NODES) return undefined
+      const id = decodeBase64Url(parent)
+      if (id?.length !== CATALOG_IDENTITY_BYTES || id.every(byte => byte === 0)) return undefined
+      validIds.add(parent)
+    }
+    ancestry.add(parent)
+    if (parent === spec.syntheticRoot) return [...ancestry].reverse()
+    child = parent
+  }
+  return undefined
+}
+
 export function policyFromSelectionSpec(spec: SelectionSpec): FrozenSelectionPolicy {
-  const canonicalRules: CanonicalSelectionRule[] = spec.rules.map(rule => {
+  const validIds = new Set<string>()
+  const rules = spec.rules.map(rule => {
     const id = decodeBase64Url(rule.id)
     if (id === undefined) throw new TypeError('Invalid selection rule identity')
-    return Object.freeze({ kind: rule.kind, id, selected: rule.selected })
+    const parentAncestry = rule.selected ? restoreParentAncestry(spec, rule.id, validIds) : undefined
+    return {
+      kind: rule.kind, id, selected: rule.selected,
+      ...(parentAncestry === undefined ? {} : { parentAncestry }),
+    }
   })
-  return frozenSelectionPolicy(spec.defaultSelected, canonicalRules)
+  return frozenSelectionPolicy(spec.defaultSelected, rules)
 }
 
 export function selectionKey(spec: SelectionSpec): string {

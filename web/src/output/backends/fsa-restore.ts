@@ -18,7 +18,7 @@ import type { ReceiveStore } from '../store/database'
 import { acquireTaskLock, withFSAReservationLock } from '../store/tab-lock'
 import type { FSADiskFingerprint } from '../store/types'
 import { isMissingFSAEntry, readFSADiskFingerprint, removeVerifiedFSALeaf } from './fsa-cleanup'
-import { ensureFSAPermission, entryExists } from './fsa-reservation'
+import { ensureFSAPermission, entryExists, isEmptyFSAPlaceholder } from './fsa-reservation'
 
 const MAX_ARTIFACT_COLLISION_ATTEMPTS = 1_000
 const TEXT_ENCODER = new TextEncoder()
@@ -232,8 +232,7 @@ async function tryReserveArtifactCandidate(
     throw error
   }
   const fingerprint = await readFSADiskFingerprint(handle)
-  // An external writer can populate the same path after entryExists; never adopt or overwrite non-empty bytes.
-  if (fingerprint.size !== 0) return 'exists'
+  if (!isEmptyFSAPlaceholder(fingerprint)) return 'exists'
   return { fileName: candidate, handle, fingerprint }
 }
 

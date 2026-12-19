@@ -348,11 +348,11 @@ func (a *App) reportTransferResultWithAdmission(
 func TestMissingSelectionEchoesTypedOnlyValuesInCommandLineOrder(t *testing.T) {
 	const hint = "--only paths start with the shared file or folder name (<name>/...) and are case-sensitive."
 	many := receiveSelection{}
-	var manyMissing []string
+	var manyMissing []transfer.MissingSelection
 	for index := range maxReportedMissingSelections + 3 {
 		path := fmt.Sprintf("file-%02d", index)
 		many.paths, many.typed = append(many.paths, path), append(many.typed, path+"/")
-		manyMissing = append(manyMissing, path)
+		manyMissing = append(manyMissing, transfer.MissingSelection{Path: path})
 	}
 	manyLines := []string{"Not found in this share:"}
 	for _, typed := range many.typed[:maxReportedMissingSelections] {
@@ -361,7 +361,7 @@ func TestMissingSelectionEchoesTypedOnlyValuesInCommandLineOrder(t *testing.T) {
 	tests := []struct {
 		name      string
 		selection receiveSelection
-		missing   []string
+		missing   []transfer.MissingSelection
 		wantLines []string
 		absent    []string
 	}{
@@ -371,7 +371,7 @@ func TestMissingSelectionEchoesTypedOnlyValuesInCommandLineOrder(t *testing.T) {
 				paths: []string{"d/nope", "d/a b.txt", "a b.txt"},
 				typed: []string{"d/nope", "d/a b.txt", "a b.txt/"},
 			},
-			missing:   []string{"a b.txt", "d/nope"},
+			missing:   []transfer.MissingSelection{{Path: "a b.txt"}, {Path: "d/nope"}},
 			wantLines: []string{"Not found in this share:", `  --only "d/nope"`, `  --only "a b.txt/"`, hint},
 			absent:    []string{`"d/a b.txt"`, `--only "a b.txt"` + "\n", "omitted"},
 		},
@@ -402,7 +402,7 @@ func TestMissingSelectionEchoesTypedOnlyValuesInCommandLineOrder(t *testing.T) {
 					Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 					SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 					SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-					MissingSelectionPaths:      test.missing,
+					MissingSelections:          test.missing,
 				},
 				Destination: t.TempDir(),
 			})
@@ -456,7 +456,7 @@ func TestUnmatchedSelectionPreparationFailureReportsMissingPathsWithoutPartialTr
 				Retention: engine.ReceiveRetentionNone,
 				Reason:    engine.ReceiveRecoverySelectionMissing,
 			},
-			MissingSelectionPaths: []string{"missing-root", "tree/nested/missing.txt"},
+			MissingSelections: []transfer.MissingSelection{{Path: "missing-root"}, {Path: "tree/nested/missing.txt"}},
 		},
 	}
 	code := app.reportEngineReceive(completion, receiveReportContext{selection: selection}, runtime, nil)
@@ -670,6 +670,7 @@ func TestReceiveItemFailureLabels(t *testing.T) {
 func TestReceivePausePromptAlignsHeadlineAndItemLabels(t *testing.T) {
 	startedJob := transfer.JobResult{
 		Progress: transfer.ReceiveProgressSnapshot{
+			Resume:        transfer.ResumeProgress{Known: true},
 			Discovery:     transfer.DiscoveryComplete,
 			CountersExact: true,
 		},

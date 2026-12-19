@@ -7,13 +7,12 @@ use super::{
     },
 };
 use crate::model::ShareError;
-use std::{borrow::Cow, fmt::Write as _, time::Duration};
+use std::{borrow::Cow, time::Duration};
 
 #[cfg(test)]
 #[path = "formatting_tests.rs"]
 mod tests;
 
-const MAX_OMISSION_PREVIEW_ITEMS: usize = 2;
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
 const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
@@ -50,7 +49,6 @@ impl Language {
                     Text::RelayAnonymousDisallowed
                 })
                 .into(),
-            ShareError::SelectionTooLarge => self.share_selection_too_large_text().into(),
             ShareError::Config(config) => self.config_failure_error(config),
             ShareError::Message(message) => message.clone(),
         }
@@ -59,17 +57,17 @@ impl Language {
     fn selection_collision_error(self, first_path: &str, second_path: &str) -> String {
         match (self, distinguishing_display_names(first_path, second_path)) {
             (Self::English, Some((first, second))) => format!(
-                "“{first}” and “{second}” have conflicting names. Rename one item or remove a duplicate before sharing."
+                "“{first}” and “{second}” have conflicting names. Rename one item or leave it out of the selection."
             ),
             (Self::English, None) => {
-                "Selected items have conflicting names. Rename one item or remove a duplicate before sharing."
+                "Selected items have conflicting names. Rename one item or leave it out of the selection."
                     .into()
             }
             (Self::SimplifiedChinese, Some((first, second))) => format!(
-                "“{first}”与“{second}”名称冲突。请重命名其中一项或移除重复项后再分享。"
+                "“{first}”与“{second}”名称冲突。请重命名其中一项，或取消选择该项。"
             ),
             (Self::SimplifiedChinese, None) => {
-                "所选项目存在名称冲突。请重命名其中一项或移除重复项后再分享。".into()
+                "所选项目存在名称冲突。请重命名其中一项，或取消选择该项。".into()
             }
         }
     }
@@ -278,74 +276,6 @@ impl Language {
             (Self::SimplifiedChinese, None) => {
                 "无法直接分享磁盘或文件系统根目录。请选择其中的文件或文件夹。".into()
             }
-        }
-    }
-
-    pub fn source_omissions_notice(self, omissions: &windshare_host::SourceOmissions) -> String {
-        let count = omissions.count;
-        let header = match self {
-            Self::English => format!(
-                "{count} {} skipped so far",
-                if count == 1 { "item" } else { "items" }
-            ),
-            Self::SimplifiedChinese => format!("目前已跳过 {count} 项"),
-        };
-        if omissions.samples.is_empty() {
-            return header;
-        }
-        let separator = match self {
-            Self::English => ", ",
-            Self::SimplifiedChinese => "、",
-        };
-        let examples: Vec<String> = omissions
-            .samples
-            .iter()
-            .take(MAX_OMISSION_PREVIEW_ITEMS)
-            .map(|sample| {
-                let name = if sample.reason == "unrepresentable_name" {
-                    sanitize_invalid_catalog_name(&sample.name)
-                } else {
-                    sanitize_display_text(&sample.name)
-                };
-                let reason = self.omission_reason_label(&sample.reason);
-                match self {
-                    Self::English => format!("{name} ({reason})"),
-                    Self::SimplifiedChinese => format!("{name}（{reason}）"),
-                }
-            })
-            .collect();
-        let shown = u64::try_from(examples.len()).unwrap_or(u64::MAX);
-        let remaining = count.saturating_sub(shown);
-        let mut notice = format!("{header} · {}", examples.join(separator));
-        if remaining > 0 {
-            match self {
-                Self::English => {
-                    let _ = write!(notice, ", +{remaining} more");
-                }
-                Self::SimplifiedChinese => notice.push('等'),
-            }
-        }
-        notice
-    }
-
-    fn omission_reason_label(self, reason: &str) -> &'static str {
-        match (self, reason) {
-            (Self::English, "cloud_placeholder") => "cloud-only",
-            (Self::SimplifiedChinese, "cloud_placeholder") => "仅存云端",
-            (Self::English, "symbolic_link") => "symbolic link",
-            (Self::SimplifiedChinese, "symbolic_link") => "符号链接",
-            (Self::English, "reparse_point") => "reparse point",
-            (Self::SimplifiedChinese, "reparse_point") => "重解析点",
-            (Self::English, "special_file") => "special file",
-            (Self::SimplifiedChinese, "special_file") => "特殊文件",
-            (Self::English, "unrepresentable_name") => "unsupported name",
-            (Self::SimplifiedChinese, "unrepresentable_name") => "名称不受支持",
-            (Self::English, "name_collision") => "name conflict",
-            (Self::SimplifiedChinese, "name_collision") => "名称冲突",
-            (Self::English, "access_denied") => "access denied",
-            (Self::SimplifiedChinese, "access_denied") => "无访问权限",
-            (Self::English, _) => "unavailable",
-            (Self::SimplifiedChinese, _) => "暂不可用",
         }
     }
 

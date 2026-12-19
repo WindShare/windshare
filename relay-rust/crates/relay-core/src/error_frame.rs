@@ -50,7 +50,7 @@ pub enum ErrorFrame {
     Starting(RetryAfter),
     /// Relay capacity refused admission; retry after the hint.
     Admission(RetryAfter),
-    /// The share instance was explicitly stopped and never resumes.
+    /// This relay has stopped the registration. Only a fresh REGISTER after receipt expiry can reopen the route.
     Stopped,
     /// The resume refers to a superseded registration.
     ResumeStale,

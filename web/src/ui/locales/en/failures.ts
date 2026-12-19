@@ -1,7 +1,10 @@
 export const failures = {
+  switchFailed: 'Could not open the new share. You’re back on the previous share.',
+  attemptedShareId: 'ID of the share that failed to open',
   invalidLink: 'This share link or key is invalid. Reopen the original link or ask the sender for a new one.',
   secureContext: 'This browser cannot decrypt the share. Open the link in a browser with secure connections enabled.',
   open: 'Could not open this share. Reopen the original link or check that the sender is online.',
+  shareEnded: 'This share has ended. Ask the sender for a new link.',
   relayAccessDenied: 'Relay access was denied for this share.',
   permissionDenied: 'Folder access was not granted. Allow access to the chosen folder and try again.',
   action: 'The download action could not be completed.',

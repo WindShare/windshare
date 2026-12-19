@@ -1,6 +1,6 @@
 import type { BrowserDownloadWindow } from '../../src/output/backends/browser-handoff'
 import type { OPFSEnvironment } from '../../src/output/backends/opfs'
-import type { NativeObjectIO } from '../../src/output/native-object/contracts'
+import type { NativeObjectIO, NativeObjectTarget } from '../../src/output/native-object/contracts'
 import type { ReceiveFileRecord, ReceiveTaskRecord } from '../../src/output/store/types'
 
 export class MemoryReceiveStore {
@@ -40,6 +40,11 @@ export class MemoryReceiveStore {
 
   async listTaskFiles(taskId: string): Promise<readonly ReceiveFileRecord[]> {
     return [...this.files.values()].filter(file => file.taskId === taskId)
+  }
+
+  async putTaskAndDeleteFiles(task: ReceiveTaskRecord, ids: readonly string[]): Promise<void> {
+    await this.putTask(task)
+    for (const id of ids) this.files.delete(id)
   }
 
   async deleteTask(taskId: string): Promise<void> {
@@ -134,8 +139,11 @@ export function createMemoryOPFSEnv(): {
   const root = new MemoryOPFSDirectoryHandle('opfs-root')
   const env: OPFSEnvironment = Object.freeze({
     getRootDirectory: async () => root as unknown as FileSystemDirectoryHandle,
-    openNativeObject: async (handle: FileSystemFileHandle) =>
-      (handle as unknown as MemoryOPFSFileHandle).createNativeIO(),
+    openNativeObject: async (target: NativeObjectTarget) => {
+      const directory = await root.getDirectoryHandle(target.directoryName, { create: true })
+      const handle = await directory.getFileHandle(target.objectName, { create: true })
+      return handle.createNativeIO()
+    },
   })
   return { env, root }
 }

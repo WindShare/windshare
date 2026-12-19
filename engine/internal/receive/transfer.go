@@ -34,6 +34,7 @@ var (
 )
 
 type getOutputPreparation struct {
+	scope        receivecontract.RecoveryScope
 	admission    OutputAdmission
 	operationID  receivecontract.OperationID
 	operation    *getOutputOperation
@@ -49,16 +50,22 @@ func (a *runner) prepareGetOutput(
 	observation getObservation,
 ) (getOutputPreparation, stepOutcome) {
 	outputRoot := request.outDir
-	// Starting the command certifies the caller-provided container. The operation
-	// identity is resolved later, after selection is frozen, so a repeated command
-	// can reopen exactly one compatible owned reservation.
+	// Starting the command binds an existing container or preflights a missing
+	// creatable one before connecting. Operation identity is resolved later,
+	// after selection is frozen, and deferred destinations materialize and
+	// certify immediately before creating operation state.
 	factory := a.getOutputFactory
 	if factory == nil {
 		return getOutputPreparation{}, observation.fail(stepInvalidRequest, ErrMissingOutputFactory)
 	}
+	capability := request.link
+	if request.session != nil {
+		capability = request.session.request.Capability
+	}
+	scope := receivecontract.NewRecoveryScope(capability)
 	authority, err := factory.NewOutputAuthority(getOutputAuthorityConfig{
-
-		Diagnostics: observation.control.Diagnostics,
+		RecoveryScope: scope,
+		Diagnostics:   observation.control.Diagnostics,
 	})
 	if err != nil {
 		if authority != nil {
@@ -69,12 +76,13 @@ func (a *runner) prepareGetOutput(
 	if authority == nil {
 		return getOutputPreparation{}, observation.fail(stepLocalFailure, errGetOutputAdapterContract)
 	}
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		observation.recordOutputCleanup(authority.Close())
 		return getOutputPreparation{}, observation.failDestination(stepLocalFailure, outputRoot, err)
 	}
 	return getOutputPreparation{
-		authority: authority, displayRoot: outputRoot, operation: new(getOutputOperation), admission: request.admission, operationID: request.operationID,
+		scope: scope, authority: authority, displayRoot: outputRoot,
+		operation: new(getOutputOperation), admission: request.admission, operationID: request.operationID,
 		contentReady: make(chan struct{}), paths: newReceiverContentPaths(observation),
 	}, stepReady
 }
@@ -85,35 +93,37 @@ type getReceiverRecovery struct {
 	observation getObservation
 }
 
-func (a *runner) connectGetReceiver(ctx context.Context, request preparedRequest, hasRetainedOperation bool, observation getObservation) (*getReceiverSession, stepOutcome) {
-	return a.connectGetReceiverWithProgress(ctx, request, hasRetainedOperation, observation, nil)
-}
-
-func (a *runner) connectGetReceiverWithProgress(
-	ctx context.Context,
+func (a *runner) prepareReceiverRecovery(
 	request preparedRequest,
-	hasRetainedOperation bool,
 	observation getObservation,
 	catalogProgress receiversession.CatalogScanProgressObserver,
-) (*getReceiverSession, stepOutcome) {
+) (*getReceiverRecovery, stepOutcome) {
 	options := a.receiverRecoveryOptions
 	options.WaitTimeout = request.waitTimeout
 	options.Observe = observation.receiverRecovery
+	options.Diagnostics = observation.control.Diagnostics
 	owner, err := relayset.NewReceiverRecovery(options)
 	if err != nil {
 		return nil, observation.fail(stepLocalFailure, err)
 	}
-	recovery := &getReceiverRecovery{
+	// Keep the capability's original candidate scope independent of the
+	// directory snapshot available when this join was admitted.
+	capability := request.link
+	if a.resolvedRelays != nil {
+		capability.Relays = a.resolvedRelays
+	}
+	return &getReceiverRecovery{
 		owner:       owner,
 		observation: observation,
 		config: relayset.ReceiverConfig{
-			ResolveEndpoints: a.resolveEndpoints,
-			Dial:             a.receiverDial,
+			Discovery: a.discovery,
+			Dial:      a.receiverDial,
 			Receiver: liveshare.ReceiverConfig{
 				Capacity:                          a.receiveCapacity,
-				Capability:                        request.link,
+				Capability:                        capability,
 				ContentRoutePolicy:                receiverRoutePolicy(request.connectivity),
 				CatalogProgress:                   catalogProgress,
+				CatalogDiagnostics:                observation.control.Diagnostics,
 				PeerControls:                      v2signal.ReceiverControlValidator{},
 				ProtocolObservations:              observation.protocolObservations(),
 				LaneSettlementObservationCapacity: observation.laneSettlementObservationCapacity(),
@@ -126,10 +136,13 @@ func (a *runner) connectGetReceiverWithProgress(
 				observation.relayConnected(connection.Endpoint())
 			},
 		},
-	}
-	connect := owner.Join
+	}, stepReady
+}
+
+func (recovery *getReceiverRecovery) join(ctx context.Context, hasRetainedOperation bool) (*getReceiverSession, stepOutcome) {
+	connect := recovery.owner.Join
 	if hasRetainedOperation {
-		connect = owner.Rejoin
+		connect = recovery.owner.Rejoin
 	}
 	session, err := recovery.open(ctx, connect)
 	if err != nil {
@@ -138,9 +151,9 @@ func (a *runner) connectGetReceiverWithProgress(
 			// AEAD authentication. Settle both class and code here so usage exit
 			// code and failure vocabulary always stay aligned, while Rejoin keeps
 			// retries of already-opened operations on the retryable network path.
-			return nil, observation.failCode(stepInvalidRequest, FailureCapabilityInvalid, err)
+			return nil, recovery.observation.failCode(stepInvalidRequest, FailureCapabilityInvalid, err)
 		}
-		return nil, observation.fail(stepNetworkFailure, err)
+		return nil, recovery.observation.fail(stepNetworkFailure, err)
 	}
 	return session, stepReady
 }
@@ -358,11 +371,11 @@ func (a *runner) buildGetTransferJob(
 		if sessionID := currentProtocolSessionID(dependencies, runtime); !sessionID.IsZero() {
 			observation.session = sessionID
 		}
-		return nil, getOutputOperation{}, "", false, reportGetOutputAdmissionFailure(observation, err)
+		return nil, getOutputOperation{}, "", false, reportGetOutputAdmissionFailure(observation, output.displayRoot, err)
 	}
 	destination, adjusted, err := getOperationDestination(output.displayRoot, admission.operation)
 	if err != nil {
-		return nil, getOutputOperation{}, "", false, reportGetOutputAdmissionFailure(observation, err)
+		return nil, getOutputOperation{}, "", false, reportGetOutputAdmissionFailure(observation, output.displayRoot, err)
 	}
 	var identity [receivecontract.StableIdentityBytes]byte
 	_, err = io.ReadFull(a.control.Random, identity[:])
@@ -563,11 +576,11 @@ func currentProtocolSessionID(
 	return protocolsession.ProtocolSessionID{}
 }
 
-func reportGetOutputAdmissionFailure(observation getObservation, err error) stepOutcome {
+func reportGetOutputAdmissionFailure(observation getObservation, displayRoot string, err error) stepOutcome {
 	if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](err); ok && unmatched != nil {
 		if observation.control.Diagnostics.Enabled() {
 			record := diagnostics.New("receive.selection_unmatched", diagnostics.Fields{
-				"missing_selection_count": diagnostics.Uint(uint64(len(unmatched.MissingPaths()))),
+				"missing_selection_count": diagnostics.Uint(uint64(len(unmatched.MissingSelections()))),
 			})
 			if !observation.session.IsZero() {
 				record = record.Correlate(diagnostics.Fields{
@@ -608,6 +621,9 @@ func reportGetOutputAdmissionFailure(observation getObservation, err error) step
 			); faultErr == nil {
 				return observation.failFault(stepSourceDrift, fault, err)
 			}
+		}
+		if diag, ok := output.FindDiagnostic(err); ok && diag.Stage == output.FailureDestinationBinding {
+			return observation.failDestination(stepLocalFailure, displayRoot, err)
 		}
 		return observation.fail(stepLocalFailure, err)
 	}

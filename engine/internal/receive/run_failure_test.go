@@ -30,12 +30,16 @@ type failedOutputAuthority struct {
 	closed            int
 }
 
-func (a *failedOutputAuthority) BindDestination(context.Context) error {
+func (a *failedOutputAuthority) PrepareDestination(context.Context) error {
 	return a.bindErr
 }
 func (a *failedOutputAuthority) SelectOperation(context.Context, transfer.SelectionSpec, receivecontract.OperationSelection) (OutputLookup, error) {
 	panic("failed preparation performed selection")
 }
+func (a *failedOutputAuthority) DiscardMatching(context.Context, transfer.RecoveryMatch, func(transfer.CheckpointDiscard)) error {
+	panic("failed preparation performed recovery")
+}
+
 func (a *failedOutputAuthority) Close() error { a.closed++; return a.closeErr }
 
 func TestReceivePreparationRetainsCleanupFailureAndJoinsBeforeReturn(t *testing.T) {

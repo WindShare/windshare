@@ -31,6 +31,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || vars.OFFICIAL_NETWORK_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
     steps:
       # Fail loudly instead of silently skipping via job-level `if`, so dispatching
       # from a tag or side branch stops with an actionable error before checkout or
@@ -63,9 +65,7 @@ jobs:
           set -euo pipefail
           [[ $RELEASE_SHA =~ ^[0-9a-f]{40}$ && $RELEASE_VERSION =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           test "$(git rev-parse "refs/tags/$RELEASE_VERSION^{commit}")" = "$RELEASE_SHA"
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
+      - uses: ./.github/actions/setup-go
       - name: Verify directory authority, validity and mirror identity
         run: go run ./cmd/network-sign verify
       - name: Download release metadata and verify the published directory

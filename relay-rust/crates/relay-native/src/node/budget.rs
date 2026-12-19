@@ -1,7 +1,7 @@
 mod egress;
 mod ledger;
 
-use super::Settings;
+use super::{MonthlyBudget, Settings};
 use crate::storage::budget::{BudgetRecords, Window};
 use anyhow::Result;
 pub(super) use egress::WriteAttempt;
@@ -9,9 +9,25 @@ pub use egress::WriteOrigin;
 use ledger::Ledger;
 
 #[derive(Clone, Copy)]
-struct Limits {
-    monthly: Option<u64>,
+pub(super) struct Limits {
+    monthly: Option<MonthlyBudget>,
     public_daily: Option<u64>,
+}
+
+impl Limits {
+    pub(super) const fn configured(settings: &Settings) -> Self {
+        Self {
+            monthly: settings.relay_budget,
+            public_daily: settings.contribution.daily_bytes,
+        }
+    }
+
+    const fn monthly_bytes(self) -> Option<u64> {
+        match self.monthly {
+            Some(budget) => Some(budget.bytes),
+            None => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -21,16 +37,16 @@ pub(super) struct Budgets {
 }
 
 impl Budgets {
-    pub(super) const fn restore(records: BudgetRecords) -> Self {
+    pub(super) fn restore(records: BudgetRecords) -> Self {
         Self {
             monthly: Ledger::restore(records.monthly),
             public_daily: Ledger::restore(records.public_daily),
         }
     }
 
-    pub(super) fn rollover(&self, settings: &Settings, now: i64) -> Result<BudgetRecords> {
+    pub(super) fn rollover(&self, limits: Limits, now: i64) -> Result<BudgetRecords> {
         Ok(BudgetRecords {
-            monthly: match settings.relay_budget {
+            monthly: match limits.monthly {
                 Some(config) => self.monthly.rollover(
                     Window::BillingMonth {
                         reset_day: config.reset_day_utc,
@@ -39,7 +55,7 @@ impl Budgets {
                 )?,
                 None => None,
             },
-            public_daily: match settings.contribution.daily_bytes {
+            public_daily: match limits.public_daily {
                 Some(_) => self.public_daily.rollover(Window::PublicDay, now)?,
                 None => None,
             },
@@ -53,7 +69,7 @@ impl Budgets {
 
     pub(super) fn node_remaining(&self, settings: &Settings) -> u64 {
         self.monthly
-            .remaining(settings.relay_budget.map(|budget| budget.bytes))
+            .remaining(Limits::configured(settings).monthly_bytes())
     }
 
     pub(super) fn public_remaining(&self, settings: &Settings) -> u64 {
@@ -62,51 +78,40 @@ impl Budgets {
     }
 
     pub(super) fn public_exhausted(&self, settings: &Settings, timestamp: i64) -> bool {
-        match settings.contribution.daily_bytes {
+        let daily = settings.contribution.daily_bytes;
+        match daily {
             None => false,
             Some(0) => true,
-            Some(_) => self.public_remaining(settings) == 0 && !self.public_day_elapsed(timestamp),
+            Some(_) => {
+                self.public_daily.remaining(daily) == 0
+                    && timestamp < self.public_daily.next_rollover(daily)
+            }
         }
     }
 
-    pub(super) fn public_day_elapsed(&self, timestamp: i64) -> bool {
-        self.public_daily.day_elapsed(timestamp)
-    }
-
-    pub(super) fn next_rollover(&self, settings: &Settings) -> i64 {
-        let monthly = settings.relay_budget.and_then(|config| {
-            self.monthly.next_rollover(Window::BillingMonth {
-                reset_day: config.reset_day_utc,
-            })
-        });
-        let daily = settings
-            .contribution
-            .daily_bytes
-            .and_then(|_| self.public_daily.next_rollover(Window::PublicDay));
-        match (monthly, daily) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(value), None) | (None, Some(value)) => value,
-            (None, None) => i64::MAX,
-        }
+    pub(super) fn next_rollover(&self, limits: Limits) -> i64 {
+        self.monthly
+            .next_rollover(limits.monthly_bytes())
+            .min(self.public_daily.next_rollover(limits.public_daily))
     }
 
     fn ready(&self, limits: Limits) -> u64 {
         self.monthly
-            .ready(limits.monthly)
+            .ready(limits.monthly_bytes())
             .min(self.public_daily.ready(limits.public_daily))
     }
 
     const fn charge(&mut self, limits: Limits, written: u64) {
-        self.monthly.spend(limits.monthly, written);
+        self.monthly.spend(limits.monthly_bytes(), written);
         self.public_daily.spend(limits.public_daily, written);
     }
 
     fn refill(&self, limits: Limits, requested: u64) -> BudgetRecords {
         let bytes = requested
-            .min(self.monthly.remaining(limits.monthly))
+            .min(self.monthly.remaining(limits.monthly_bytes()))
             .min(self.public_daily.remaining(limits.public_daily));
         BudgetRecords {
-            monthly: self.monthly.refill(limits.monthly, bytes),
+            monthly: self.monthly.refill(limits.monthly_bytes(), bytes),
             public_daily: self.public_daily.refill(limits.public_daily, bytes),
         }
     }

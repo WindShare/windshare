@@ -16,7 +16,6 @@
 ### docs
 
 - Doc Maintenance: Keep concise, avoid redundancy, clean up outdated content promptly to reduce AI context usage. Keep only what is needed to understand the system's shape and vocabulary; added detail is a regression, not an improvement.
-- Use English as much as possible to make it easier for international developers.
 
 ### Go Specifics
 - **Accept Interfaces, Return Structs**: Define interfaces where they are used (consumer side), not where they are implemented. The bigger the interface, the weaker the abstraction.
@@ -38,7 +37,7 @@
 - 新增测试如果没有合理的理由，就不能导致本地测试运行时间大幅增加。
 - UI 不要写测试，尤其是脆弱且无意义的测试，例如固定文案、CSS 类名、锁死 HTML 结构等类似行为。
 - 当前产品正在开发阶段，一个使用者都没有、没有线上兼容，没有任何负担。
-- 如果需要做产品决策，可以从用户使用体验升级/降级角度出发，是否为了低频场景大幅牺牲高频场景体验？或者查看 `docs/clarifications/原始需求.md`。
+- 如果需要做产品决策，可以从用户使用体验升级/降级角度出发，是否为了低频场景大幅牺牲高频场景体验？
 - UI-UX 设计简单易懂，操作直观，高频路径少选择，降低用户心智负担。
 
 
@@ -82,7 +81,7 @@ The root `go.mod` owns WindShare's production Go packages; the pinned Pion SCTP 
 │   ├── crates/relay-cloudflare/  Worker/DO host, access console, credential management, and managed TURN
 │   └── crates/network-authority/ Official account admission, tickets, usage accounting, and authority Worker/DO
 ├── consoles/                     React/TypeScript management consoles built into Rust console-dist
-│   ├── relay/, network/          Node device console, network authority console, and public report form
+│   ├── relay/, network/          Node device console and network authority console
 │   └── ui/, build/               Shared UI, themes, locales, and embedded asset build helpers
 ├── desktop/                      GPUI desktop app with native sharing, receiving, transfers, and SuperShare
 │   ├── crates/windshare-desktop/  Application lifecycle, live share projection, views and previews
@@ -90,7 +89,7 @@ The root `go.mod` owns WindShare's production Go packages; the pinned Pion SCTP 
 │   ├── crates/windshare-ui/       UI components, themes, icons, typography, native input
 │   ├── crates/windshare-activation/ Native share intents, instance election/IPC, and Windows Share acquisition
 │   ├── crates/windshare-shell/    Windows Explorer Share with WindShare COM command
-│   └── install/                  Windows package identity, installation, and uninstallation scripts
+│   └── install/                  Platform-specific desktop packaging, metadata, and installer scripts (linux/, macos/, windows/)
 ├── web/                          React/TypeScript landing portal and browser receiver
 │   ├── src/                      Protocol/crypto, session/connectivity, transfer/output, network/document, preview, and UI
 │   └── scripts/, test/, e2e/     Boundary/evidence scripts, unit/contract tests, and Playwright scenarios

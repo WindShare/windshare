@@ -279,6 +279,9 @@ func prepareSenderCatalog(
 	if err != nil {
 		return senderCatalog{}, err
 	}
+	if groups, ok := sender.source.(groupedSelection); ok {
+		sender.selectedSummary.groupedChildren = groups.GroupedChildCount()
+	}
 	rootCommit, err := catalog.NewSyntheticRootCommit(catalog.SyntheticRootCommitSpec{
 		ShareInstance: authority.shareInstance, SyntheticRoot: authority.syntheticRoot,
 		Generation: authority.rootGeneration, SelectedRoots: selectedRoots,

@@ -1,5 +1,7 @@
+import { linkAbortSignals } from '../../contracts/cancellation'
 import { BandwidthWaitError } from '../../contracts/capacity'
 import type { FrameChannel } from '../../contracts/channel'
+import type { RelayAttemptIntent } from '../relay-selection/recovery'
 import { RelayEndpointFailure } from '../relay-selection/race'
 import { runAbortableConnection } from './lifetime'
 
@@ -8,7 +10,7 @@ const MAXIMUM_ATTEMPT_MILLISECONDS = 30_000
 
 export interface InitialJoinAttempt {
   readonly signal: AbortSignal
-  readonly explicitRetry: boolean
+  readonly intent: RelayAttemptIntent
   trackHandshake(relayBase: string, channel: FrameChannel, signal: AbortSignal): () => void
 }
 
@@ -16,7 +18,7 @@ interface AttemptOptions<T> {
   readonly parent: AbortSignal
   readonly deadline: number
   readonly now: () => number
-  readonly explicitRetry?: boolean
+  readonly intent?: RelayAttemptIntent
   readonly connect: (attempt: InitialJoinAttempt) => Promise<T>
   readonly close: (value: T) => Promise<void>
   readonly onBandwidthWait: (milliseconds: number) => void
@@ -27,12 +29,12 @@ export async function runInitialJoinAttempt<T>(options: AttemptOptions<T>): Prom
   const startedAt = options.now()
   const fastDeadline = Math.min(options.deadline, startedAt + FAST_ATTEMPT_MILLISECONDS)
   const finalDeadline = Math.min(options.deadline, startedAt + MAXIMUM_ATTEMPT_MILLISECONDS)
-  const timeout = new AbortController()
-  const signal = AbortSignal.any([options.parent, timeout.signal])
+  const timeout = linkAbortSignals(options.parent)
+  const { signal } = timeout
   const handshakes = new Map<FrameChannel, { relayBase: string; signal: AbortSignal }>()
   const attempt: InitialJoinAttempt = {
     signal,
-    explicitRetry: options.explicitRetry ?? false,
+    intent: options.intent ?? 'automatic',
     trackHandshake(relayBase, channel, candidateSignal) {
       handshakes.set(channel, { relayBase, signal: candidateSignal })
       return () => { handshakes.delete(channel) }
@@ -78,6 +80,7 @@ export async function runInitialJoinAttempt<T>(options: AttemptOptions<T>): Prom
     return await runAbortableConnection(signal, () => options.connect(attempt), options.close)
   } finally {
     clearTimeout(timer)
+    timeout.unlink()
     handshakes.clear()
   }
 }

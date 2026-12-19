@@ -6,7 +6,10 @@
 //! handoff occur under the same exclusive borrow, without an await or cached grant.
 
 mod admission;
-pub use admission::{AttemptLimiter, AttemptRate, HandshakeLimits};
+pub use admission::{
+    AllowAllRoles, AttemptLimiter, AttemptRate, HandshakeLimits, RoleDecision, RoleGate,
+    RoleRequest,
+};
 mod connections;
 mod deadlines;
 mod delivery;
@@ -72,9 +75,33 @@ impl<O: Observer> ShareRelay<O> {
     /// # Errors
     /// Refuses unknown participants, invalid capacity, stale routes and accounting violations.
     pub fn handle(&mut self, input: Input<'_>, now: crate::clock::UnixMillis) -> RelayStep {
+        self.handle_with(input, now, &mut AllowAllRoles)
+    }
+
+    /// Processes one control or lifecycle input while consulting `gate`
+    /// synchronously whenever a validated connection promotes out of control.
+    pub fn handle_with(
+        &mut self,
+        input: Input<'_>,
+        now: crate::clock::UnixMillis,
+        gate: &mut impl RoleGate,
+    ) -> RelayStep {
         let mut step = RelayStep::default();
-        self.expire(now, &mut step);
-        let result = self.apply(input, now, &mut step);
+        // A termination must reach the lifecycle before a synthetic timer event.
+        // Only an admitted handshake can produce that event and it checks its own expiry.
+        let result = if self
+            .lifecycle
+            .deadline()
+            .is_some_and(|deadline| now >= deadline)
+            && self.is_termination_request(&input)
+        {
+            let result = self.apply(input, now, &mut step, gate);
+            self.expire(now, &mut step);
+            result
+        } else {
+            self.expire(now, &mut step);
+            self.apply(input, now, &mut step, gate)
+        };
         self.flush_lifecycle();
         self.progress_stop(now, &mut step);
         self.start_work(now, &mut step);
@@ -92,6 +119,7 @@ impl<O: Observer> ShareRelay<O> {
         input: Input<'_>,
         now: crate::clock::UnixMillis,
         step: &mut RelayStep,
+        gate: &mut impl RoleGate,
     ) -> Result<(), Error> {
         match input {
             Input::Connected(connection) => {
@@ -101,7 +129,7 @@ impl<O: Observer> ShareRelay<O> {
                 }
                 result
             }
-            Input::Register(authorization) => self.register(authorization, now, step),
+            Input::Register(authorization) => self.register(authorization, now, step, gate),
             Input::Unsupported(connection) => {
                 Self::send(
                     step,
@@ -126,7 +154,9 @@ impl<O: Observer> ShareRelay<O> {
                 );
                 Ok(())
             }
-            Input::Control { connection, frame } => self.control(connection, frame, now, step),
+            Input::Control { connection, frame } => {
+                self.control(connection, frame, now, step, gate)
+            }
             Input::Challenge { request, seed } => {
                 if request.incarnation != self.identity.incarnation {
                     return Err(Error::Unavailable);
@@ -238,6 +268,9 @@ impl<O: Observer> ShareRelay<O> {
     }
 
     fn expire(&mut self, now: crate::clock::UnixMillis, step: &mut RelayStep) {
+        if self.lifecycle.stop_expired(now) {
+            self.lifecycle_event(crate::lifecycle::Event::Tick, None, now, step);
+        }
         while let Some((_, key)) = self.next_deadline().filter(|(at, _)| *at <= now) {
             match key {
                 Key::Lifecycle => {}

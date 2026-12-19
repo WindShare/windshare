@@ -14,7 +14,60 @@ import (
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
+
+func TestAuthorityRefRequiresEvidenceBeforeReplacement(t *testing.T) {
+	root := t.TempDir()
+	a := newBoundAuthority(t, root)
+	defer a.Close()
+	dir, err := ensureControlDir(a.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	original, err := a.ensureAuthorityRef(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir.Path(), authorityIDFile)
+	for _, tc := range []struct {
+		name string
+		open func(*containerfs.Dir, string) (*os.File, error)
+		want error
+	}{
+		{"query failed", func(*containerfs.Dir, string) (*os.File, error) { return nil, testMetadataIO }, testMetadataIO},
+		{"read failed", func(dir *containerfs.Dir, name string) (*os.File, error) {
+			f, err := openReadOnlyChild(dir, name)
+			if err != nil {
+				return nil, err
+			}
+			return f, f.Close()
+		}, os.ErrClosed},
+		{"appeared after lookup", func(*containerfs.Dir, string) (*os.File, error) { return nil, os.ErrNotExist }, os.ErrExist},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a.openReadOnly = tc.open
+			if _, err := a.ensureAuthorityRef(dir); !errors.Is(err, tc.want) {
+				t.Fatalf("load authority = %v, want %v", err, tc.want)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original.Bytes()) {
+				t.Fatalf("authority changed after failed lookup: %v", err)
+			}
+		})
+	}
+	a.openReadOnly = openReadOnlyChild
+	if err := os.WriteFile(path, append(original.Bytes(), '!'), privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	repaired, err := a.ensureAuthorityRef(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.ensureAuthorityRef(dir); err != nil || got != repaired {
+		t.Fatalf("repaired identity did not survive reopen: %v", err)
+	}
+}
 
 func TestCopiedScratchDirCannotBypassActiveTaskLock(t *testing.T) {
 	ctx := context.Background()
@@ -57,7 +110,7 @@ func TestCopiedScratchDirCannotBypassActiveTaskLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := byIDAuth.BindDestination(ctx); err != nil {
+	if err := byIDAuth.PrepareDestination(ctx); err != nil {
 		_ = byIDAuth.Close()
 		t.Fatal(err)
 	}
@@ -235,7 +288,7 @@ func TestJournalRejectsDuplicateMetaIntentRebindingOperationID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dirB, err := openDirHandle(journalBDirPath)
+	dirB, err := containerfs.OpenExistingContainer(journalBDirPath)
 	if err != nil {
 		t.Fatal(err)
 	}

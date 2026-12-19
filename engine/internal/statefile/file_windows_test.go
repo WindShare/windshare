@@ -13,7 +13,7 @@ import (
 )
 
 func TestReplaceFileOnWindowsRetriesTransientErrorsWithBackoff(t *testing.T) {
-	failures := []error{windows.ERROR_SHARING_VIOLATION, windows.ERROR_ACCESS_DENIED}
+	failures := []error{windows.ERROR_SHARING_VIOLATION, windows.ERROR_LOCK_VIOLATION, windows.ERROR_ACCESS_DENIED}
 	attempts := 0
 	var waited []time.Duration
 	err := replaceFileOnWindows(
@@ -33,10 +33,10 @@ func TestReplaceFileOnWindowsRetriesTransientErrorsWithBackoff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replaceFileOnWindows returned %v, want nil", err)
 	}
-	if attempts != 3 {
-		t.Fatalf("attempts = %d, want 3", attempts)
+	if want := len(failures) + 1; attempts != want {
+		t.Fatalf("attempts = %d, want %d", attempts, want)
 	}
-	wantWaits := windowsReplaceBackoff[:2]
+	wantWaits := windowsReplaceBackoff[:len(failures)]
 	if !slices.Equal(waited, wantWaits) {
 		t.Fatalf("waited = %v, want %v", waited, wantWaits)
 	}

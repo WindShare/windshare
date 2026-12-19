@@ -1,5 +1,6 @@
 use super::{
     SetupDialog, SetupDialogEvent, SetupPage,
+    dialog_host::{DialogFeedback, revocation_pending_for},
     relay_preferences::{
         community_toggle, relay_actions_drawer, relay_actions_toggle, relay_mode_option,
     },
@@ -85,9 +86,10 @@ impl SetupDialog {
     fn progress_view(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let guest_disabled = self.guest_disabled(cx);
         let cancel_disabled = self.cancel_disabled(cx);
+        let setup = self.setup(cx);
         setup_progress_panel(
             theme,
-            self.setup(cx),
+            setup,
             |cx| {
                 Button::new("approve-owner", language(cx).text(Text::ApproveAsOwner))
                     .icon(Icon::Shield)
@@ -111,7 +113,13 @@ impl SetupDialog {
                     .icon(Icon::Close)
                     .style(ButtonStyle::Secondary)
                     .disabled(cancel_disabled)
-                    .on_press(cx.listener(|this, (), _, cx| this.cancel_setup(cx)))
+                    .when_some(setup.context(), |button, context| {
+                        // A later snapshot may replace the setup before the click is handled.
+                        let setup_id = context.id.clone();
+                        button.on_press(cx.listener(move |this, (), _, cx| {
+                            this.cancel_setup(&setup_id, cx);
+                        }))
+                    })
             },
             cx,
         )
@@ -398,20 +406,21 @@ impl SetupDialog {
         let locale = language(cx);
         let setup = self.setup(cx);
         if setup.unfinished() && !setup.busy() {
-            Some(self.progress_view(theme, cx))
-        } else if let Some(feedback) = &self.feedback {
-            let (message, tone) = match feedback {
-                Ok(label) => (locale.text(*label).to_owned(), Tone::Mint),
-                Err(error) => (locale.failure_message(error), Tone::Rose),
-            };
-            Some(theme.caption(message).text_color(tone.text(theme)))
-        } else {
-            self.command_error(cx).map(|error| {
-                theme
-                    .caption(locale.failure_message(error))
-                    .text_color(Tone::Rose.text(theme))
-            })
+            return Some(self.progress_view(theme, cx));
         }
+        let (message, tone) = match &self.feedback {
+            Some(DialogFeedback::RevocationPending { setup_id })
+                if revocation_pending_for(setup, setup_id) =>
+            {
+                return Some(self.progress_view(theme, cx));
+            }
+            Some(DialogFeedback::Notice(label)) => (locale.text(*label).to_owned(), Tone::Mint),
+            Some(DialogFeedback::Failure(error)) => (locale.failure_message(error), Tone::Rose),
+            Some(DialogFeedback::RevocationPending { .. }) | None => {
+                (locale.failure_message(self.command_error(cx)?), Tone::Rose)
+            }
+        };
+        Some(theme.caption(message).text_color(tone.text(theme)))
     }
 
     fn connect_relay_fields(

@@ -6,11 +6,8 @@ import (
 	"testing"
 )
 
-func TestSlowerCacheReadCannotRollBackIssuerOrAllowance(t *testing.T) {
-	config, response := accountFixture(t)
-	previous := cachedRecord(response)
-	config.Store = &MemoryStore{record: previous}
-	service := testService(t, config)
+func nextCertificate(t *testing.T) string {
+	t.Helper()
 	data, err := os.ReadFile("../../testdata/network/authority.json")
 	if err != nil {
 		t.Fatal(err)
@@ -21,16 +18,25 @@ func TestSlowerCacheReadCannotRollBackIssuerOrAllowance(t *testing.T) {
 	if err := json.Unmarshal(data, &fixture); err != nil {
 		t.Fatal(err)
 	}
+	return fixture.Certificate
+}
+
+func TestSlowerCacheReadCannotRollBackIssuerOrAllowance(t *testing.T) {
+	config, response := accountFixture(t)
+	previous := cachedRecord(response)
+	config.Store = &MemoryStore{record: previous}
+	service := testService(t, config)
+	certificate := nextCertificate(t)
 	service.mu.Lock()
 	latest := cloneRecord(previous)
-	latest.Certificate = fixture.Certificate
+	latest.Certificate = certificate
 	latest.Entitlement.Version++
 	latest.Entitlement.RemainingBytes = 0
 	service.adoptLocked(latest)
 	service.adoptLocked(previous)
 	record := cloneRecord(service.record)
 	service.mu.Unlock()
-	if record.Certificate != fixture.Certificate || service.validTicket(record) {
+	if record.Certificate != certificate || service.validTicket(record) {
 		t.Fatal("slower read restored an old signing generation")
 	}
 	if record.Entitlement.Version != latest.Entitlement.Version || record.Entitlement.RemainingBytes != 0 {

@@ -1,22 +1,20 @@
-use super::Language;
+use super::{Language, startup};
 use crate::{feedback::ErrorMessage, live::SubmissionError};
-use windshare_activation::{IntentValidationError, macos::SelectionUrlError};
-use windshare_host::{AdmissionError, RepeatError};
+use windshare_activation::macos::SelectionUrlError;
+use windshare_host::{AdmissionError, RepeatError, SelectionError};
 
 #[cfg(test)]
 #[path = "activation_tests.rs"]
 mod tests;
 
-impl Language {
-    const fn invalid_selection_paths_text(self) -> &'static str {
-        match self {
-            Self::English => {
-                "One or more selected file paths are invalid. Please select local files or folders and try again."
-            }
-            Self::SimplifiedChinese => "所选文件路径无效。请选择有效的本地文件或文件夹后重试。",
-        }
+pub fn activation_failure(error: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(reason) = error.downcast_ref::<SelectionUrlError>() {
+        return Language::load().selection_url_error(*reason).to_owned();
     }
+    startup::localize_failure(error).unwrap_or_else(|| error.to_string())
+}
 
+impl Language {
     pub const fn selection_url_error(self, error: SelectionUrlError) -> &'static str {
         match (self, error) {
             (Self::English, SelectionUrlError::Empty) => {
@@ -42,19 +40,20 @@ impl Language {
         }
     }
 
-    pub const fn intent_validation_error(self, error: IntentValidationError) -> &'static str {
-        match (self, error) {
-            (Self::English, IntentValidationError::Empty) => "Select at least one file or folder.",
-            (Self::SimplifiedChinese, IntentValidationError::Empty) => {
-                "请至少选择一个文件或文件夹。"
-            }
-            (_, IntentValidationError::TooManyRoots) => self.share_selection_too_large_text(),
-            (_, IntentValidationError::RelativePath) => self.invalid_selection_paths_text(),
-        }
-    }
-
     pub const fn admission_error(self, error: AdmissionError) -> &'static str {
         match (self, error) {
+            (_, AdmissionError::InvalidSelection(selection)) => match selection {
+                SelectionError::Intent(error) => self.intent_validation_error(error),
+                SelectionError::RequestTooLarge => self.share_selection_too_large_text(),
+                SelectionError::NonUnicodePath => match self {
+                    Self::English => {
+                        "A selected path cannot be represented as Unicode. Rename the file or folder and try again."
+                    }
+                    Self::SimplifiedChinese => {
+                        "所选路径无法用 Unicode 表示，请重命名文件或文件夹后重试。"
+                    }
+                },
+            },
             (Self::English, AdmissionError::Closing) => "WindShare is closing",
             (Self::SimplifiedChinese, AdmissionError::Closing) => "WindShare 正在关闭",
             (Self::English, AdmissionError::HostClosed) => {

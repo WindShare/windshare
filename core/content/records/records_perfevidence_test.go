@@ -100,6 +100,25 @@ func BenchmarkOpenBlock(b *testing.B) {
 	}
 }
 
+func BenchmarkEncodeBlock(b *testing.B) {
+	for _, blockBytes := range fileLocalBlockSizes {
+		b.Run(fmt.Sprintf("block_bytes=%07d", blockBytes), func(b *testing.B) {
+			fixture := prepareBenchmarkBlock(b, blockBytes)
+			b.ReportAllocs()
+			b.SetBytes(int64(blockBytes))
+			for b.Loop() {
+				encoded, err := fixture.encoder.EncodeBlock(fixture.record)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(encoded) <= int(blockBytes) {
+					b.Fatal("encoded block missing header")
+				}
+			}
+		})
+	}
+}
+
 func checkBenchmarkBlock(b *testing.B, opened BlockRecord, descriptor content.FileRevisionDescriptor, blockBytes uint32) {
 	b.Helper()
 	if opened.Descriptor() != descriptor || opened.LocalBlockIndex() != 0 || opened.DataLength() != int(blockBytes) {

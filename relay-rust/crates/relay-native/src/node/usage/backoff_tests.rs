@@ -1,4 +1,5 @@
 use super::*;
+use crate::node::usage::sync::{StatusSignal, SyncSignals, SyncTarget};
 use crate::{
     Database, Endpoint,
     node::{
@@ -21,8 +22,8 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 use windshare_relay_access::{
     Attribution,
+    blocks::{self, BlockEntry, PAGE_ENTRIES, PageRequest, PageResult},
     entitlement::{DAY_SECONDS, ENTITLEMENT_LIFETIME, Entitlement},
-    restrictions::{self, PAGE_ENTRIES, PageRequest, PageResult, Restriction},
     trust::{self, Generation},
     usage::{
         AccountEntitlement, Admission, Batch, NodePolicy, RESPONSE_DOMAIN, Reply, ReportBody,
@@ -33,6 +34,8 @@ use windshare_relay_core::identifiers::ShareId;
 
 #[path = "cursor_backoff_tests.rs"]
 mod cursor;
+#[path = "sync_tests.rs"]
+mod sync_tests;
 
 const NO_JITTER_USAGE: BackoffPolicy = BackoffPolicy {
     jitter_enabled: false,
@@ -188,6 +191,8 @@ enum MockResponse {
     Error(StatusCode, Option<&'static str>),
 }
 
+type BlockPageHook = Box<dyn FnMut(u64, bool, &mut u64) + Send>;
+
 struct MockAuthority {
     root: ed25519_dalek::SigningKey,
     signing: ed25519_dalek::SigningKey,
@@ -195,13 +200,17 @@ struct MockAuthority {
     certificate: String,
     usage_response: MockResponse,
     status_response: MockResponse,
-    restriction_response: MockResponse,
-    restriction_version: u64,
+    block_response: MockResponse,
+    block_version: u64,
     acknowledged_seq: u64,
     events: Vec<&'static str>,
-    restriction_requests: Vec<(u64, Option<Restriction>)>,
-    restriction_pages: Vec<Vec<Restriction>>,
+    block_requests: Vec<(u64, Option<BlockEntry>)>,
+    block_pages: Vec<Vec<BlockEntry>>,
     fail_second_page_remaining: usize,
+    supersede_remaining: usize,
+    block_times: Vec<Instant>,
+    on_block_page_served: Option<BlockPageHook>,
+    revocations: sync_tests::Revocations,
 }
 
 impl MockAuthority {
@@ -223,13 +232,17 @@ impl MockAuthority {
             certificate,
             usage_response: MockResponse::Ok,
             status_response: MockResponse::Ok,
-            restriction_response: MockResponse::Ok,
-            restriction_version: 0,
+            block_response: MockResponse::Ok,
+            block_version: 0,
             acknowledged_seq: 0,
             events: Vec::new(),
-            restriction_requests: Vec::new(),
-            restriction_pages: Vec::new(),
+            block_requests: Vec::new(),
+            block_pages: Vec::new(),
             fail_second_page_remaining: 0,
+            supersede_remaining: 0,
+            block_times: Vec::new(),
+            on_block_page_served: None,
+            revocations: sync_tests::Revocations::default(),
         }
     }
 
@@ -268,7 +281,8 @@ impl MockAuthority {
     ) -> (StatusCode, Option<&'static str>, Vec<u8>) {
         match path {
             "/v1/node/usage" => self.handle_usage(body, now),
-            "/v1/node/restrictions" => self.handle_restrictions(body, now),
+            "/v1/node/revocations" => self.handle_revocations(body, now),
+            "/v1/node/blocks" => self.handle_blocks(body, now),
             _ => (StatusCode::NOT_FOUND, None, Vec::new()),
         }
     }
@@ -343,7 +357,10 @@ impl MockAuthority {
                     now,
                     ReportResult::Status {
                         entitlements,
-                        restriction_version: self.restriction_version,
+                        sync: Some(windshare_relay_access::usage::SyncWatermarks {
+                            block_version: self.block_version,
+                            revocation_seq: 0,
+                        }),
                         policy: NodePolicy {
                             version: 1,
                             admission: Admission::Accepting,
@@ -357,26 +374,30 @@ impl MockAuthority {
         }
     }
 
-    fn handle_restrictions(
+    fn handle_blocks(
         &mut self,
         body: &[u8],
         now: u64,
     ) -> (StatusCode, Option<&'static str>, Vec<u8>) {
         let request: PageRequest = serde_json::from_slice(&body[..body.len() - 64]).unwrap();
-        self.events.push("restrictions");
-        self.restriction_requests
-            .push((request.version, request.after));
-        if let MockResponse::Error(status, retry_after) = self.restriction_response {
+        self.events.push("blocks");
+        self.block_times.push(Instant::now());
+        if request.after.is_some() && self.supersede_remaining > 0 {
+            self.supersede_remaining -= 1;
+            self.block_version = request.version + 1;
+        }
+        self.block_requests.push((request.version, request.after));
+        if let MockResponse::Error(status, retry_after) = self.block_response {
             return (status, retry_after, Vec::new());
         }
-        if request.version < self.restriction_version {
+        if request.version < self.block_version {
             let payload = self.sign_reply(
-                restrictions::RESPONSE_DOMAIN,
+                blocks::BLOCKS_RESPONSE_DOMAIN,
                 request.id,
                 request.node,
                 now,
                 PageResult::Superseded {
-                    version: self.restriction_version,
+                    version: self.block_version,
                 },
             );
             return (StatusCode::OK, None, payload);
@@ -387,13 +408,17 @@ impl MockAuthority {
             return (StatusCode::SERVICE_UNAVAILABLE, None, Vec::new());
         }
         let entries = self
-            .restriction_pages
+            .block_pages
             .get(page_index)
             .cloned()
             .unwrap_or_default();
-        let more = page_index + 1 < self.restriction_pages.len();
+        let more = page_index + 1 < self.block_pages.len();
+        if let Some(mut hook) = self.on_block_page_served.take() {
+            hook(request.version, more, &mut self.block_version);
+            self.on_block_page_served = Some(hook);
+        }
         let payload = self.sign_reply(
-            restrictions::RESPONSE_DOMAIN,
+            blocks::BLOCKS_RESPONSE_DOMAIN,
             request.id,
             request.node,
             now,
@@ -549,12 +574,7 @@ impl TestHarness {
         ReportSchedule::with_policies(self.t0, NO_JITTER_USAGE, NO_JITTER_STATUS)
     }
 
-    async fn step(
-        &self,
-        schedule: &mut ReportSchedule,
-        signals: &watch::Sender<StatusSignal>,
-        offset_secs: u64,
-    ) {
+    async fn step(&self, schedule: &mut ReportSchedule, signals: &SyncSignals, offset_secs: u64) {
         self.reporter
             .step_reports(
                 schedule,
@@ -585,7 +605,7 @@ async fn usage_only_failures_back_off_while_status_stays_healthy_then_drain_at_1
         .unwrap();
     harness.record_due(0);
 
-    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = harness.schedule();
 
     // t=0: usage fails (attempt 1 -> +10s), status succeeds (+60s) without resetting usage backoff.
@@ -628,7 +648,7 @@ async fn rejected_usage_stays_backed_off_until_authority_cursor_advances() {
     let harness = TestHarness::start(mock, true).await;
     harness.record_due(0);
 
-    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = harness.schedule();
 
     // 400 Rejected starts at 60s instead of 10s; attempt 2 backs off to +120s (t=180s).
@@ -659,7 +679,8 @@ async fn rate_limited_and_unauthorized_back_off_and_cross_wake_on_recovery() {
     let harness = TestHarness::start(mock, true).await;
     harness.record_due(0);
 
-    let (signals, rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
+    let rx = signals.blocks.subscribe();
     let mut schedule = harness.schedule();
 
     // 429 with Retry-After: 120 lifts both usage (base 30s) and status (base 60s) to 120s.
@@ -684,7 +705,7 @@ async fn rate_limited_and_unauthorized_back_off_and_cross_wake_on_recovery() {
         let mut guard = harness.state.lock().unwrap();
         guard.usage_response = MockResponse::Ok;
         guard.status_response = MockResponse::Ok;
-        guard.restriction_version = 4;
+        guard.block_version = 4;
     }
     harness.step(&mut schedule, &signals, 240).await;
     assert_eq!(schedule.usage_attempts(), 0);
@@ -693,7 +714,7 @@ async fn rate_limited_and_unauthorized_back_off_and_cross_wake_on_recovery() {
     assert_eq!(
         *rx.borrow(),
         StatusSignal {
-            restriction_version: 4,
+            target: SyncTarget::Enrolled(4),
             authority_recoveries: 1,
         }
     );
@@ -737,7 +758,7 @@ async fn failed_cursor_bootstrap_backs_off_status_and_resumes_usage_once_bootstr
     let harness = TestHarness::start(mock, false).await;
     harness.record_due(0);
 
-    let (signals, _rx) = watch::channel(StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = harness.schedule();
 
     // Fresh DB without cursor: bootstrap Status fails -> backs off 60s and pauses usage retries.
@@ -784,17 +805,17 @@ async fn wait_until(mut predicate: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
-async fn restriction_sync_backs_off_page_retry_without_restarting_and_wakes_on_recovery() {
+async fn block_sync_backs_off_page_retry_without_restarting_and_wakes_on_recovery() {
     let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
     let page1: Vec<_> = (0..PAGE_ENTRIES)
         .map(|index| {
             let mut id = [0u8; 16];
             id[..2].copy_from_slice(&u16::try_from(index).unwrap().to_be_bytes());
-            Restriction::Account(id)
+            BlockEntry::Account(id)
         })
         .collect();
-    mock.restriction_version = 2;
-    mock.restriction_pages = vec![page1, vec![Restriction::Share([77; 12])]];
+    mock.block_version = 2;
+    mock.block_pages = vec![page1, vec![BlockEntry::Share([77; 12])]];
     mock.fail_second_page_remaining = 1;
 
     let harness = TestHarness::start(mock, false).await;
@@ -804,33 +825,33 @@ async fn restriction_sync_backs_off_page_retry_without_restarting_and_wakes_on_r
     let reporter = harness.reporter;
     let _guard = harness.guard;
     let (signals, updates) = watch::channel(StatusSignal {
-        restriction_version: 2,
+        target: SyncTarget::Enrolled(2),
         authority_recoveries: 0,
     });
 
     // Long 5s backoff proves recovery signal wakes immediately instead of sleeping 5s.
     let policy = fast_sync_policy(Duration::from_secs(5), Duration::from_secs(10));
     let sync = tokio::spawn(async move {
-        reporter.sync_restrictions(updates, policy).await;
+        reporter.sync_blocks(updates, policy).await;
     });
 
-    wait_until(|| state.lock().unwrap().restriction_requests.len() >= 2).await;
+    wait_until(|| state.lock().unwrap().block_requests.len() >= 2).await;
 
     // Signal authority recovery -> wakes retry_page immediately to finish page 2.
     signals
         .send(StatusSignal {
-            restriction_version: 2,
+            target: SyncTarget::Enrolled(2),
             authority_recoveries: 1,
         })
         .unwrap();
-    wait_until(|| node.access.restriction_version(issuer) == 2).await;
+    wait_until(|| node.access.block_version(issuer) == 2).await;
     drop(signals);
     tokio::time::timeout(Duration::from_secs(2), sync)
         .await
         .unwrap()
         .unwrap();
 
-    let requests = state.lock().unwrap().restriction_requests.clone();
+    let requests = state.lock().unwrap().block_requests.clone();
     // Exactly 3 requests: page 1 (after=None), failed page 2 (after=Some), recovered page 2 (after=Some).
     assert_eq!(requests.len(), 3);
     assert!(requests[0].1.is_none());
@@ -839,10 +860,10 @@ async fn restriction_sync_backs_off_page_retry_without_restarting_and_wakes_on_r
 }
 
 #[tokio::test]
-async fn retired_node_stops_polling_restrictions_on_403_and_resumes_when_reenrolled() {
+async fn retired_node_stops_polling_blocks_on_403_and_resumes_when_reenrolled() {
     let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
-    mock.restriction_version = 3;
-    mock.restriction_response = MockResponse::Error(StatusCode::FORBIDDEN, None);
+    mock.block_version = 3;
+    mock.block_response = MockResponse::Error(StatusCode::FORBIDDEN, None);
     let harness = TestHarness::start(mock, false).await;
     let node = harness.reporter.node.clone();
     let state = Arc::clone(&harness.state);
@@ -850,55 +871,55 @@ async fn retired_node_stops_polling_restrictions_on_403_and_resumes_when_reenrol
     let reporter = harness.reporter;
     let _guard = harness.guard;
     let (signals, updates) = watch::channel(StatusSignal {
-        restriction_version: 3,
+        target: SyncTarget::Enrolled(3),
         authority_recoveries: 0,
     });
 
     let policy = fast_sync_policy(Duration::from_secs(5), Duration::from_secs(5));
     let sync = tokio::spawn(async move {
-        reporter.sync_restrictions(updates, policy).await;
+        reporter.sync_blocks(updates, policy).await;
     });
 
-    wait_until(|| !state.lock().unwrap().restriction_requests.is_empty()).await;
+    wait_until(|| !state.lock().unwrap().block_requests.is_empty()).await;
 
-    // Status observes node retirement (restriction_version = 0) -> cancels polling without retrying 403.
+    // Status observes node retirement -> cancels polling without retrying 403.
     signals
         .send(StatusSignal {
-            restriction_version: 0,
+            target: SyncTarget::Retired,
             authority_recoveries: 0,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert_eq!(state.lock().unwrap().restriction_requests.len(), 1);
+    assert_eq!(state.lock().unwrap().block_requests.len(), 1);
 
-    // Re-enroll node and advertise version 4 -> wakes immediately and installs version 4.
+    // Re-enroll node and advertise the same version -> wakes immediately.
     {
         let mut guard = state.lock().unwrap();
-        guard.restriction_response = MockResponse::Ok;
-        guard.restriction_version = 4;
-        guard.restriction_pages = vec![vec![Restriction::Share([88; 12])]];
+        guard.block_response = MockResponse::Ok;
+        guard.block_version = 3;
+        guard.block_pages = vec![vec![BlockEntry::Share([88; 12])]];
     }
     signals
         .send(StatusSignal {
-            restriction_version: 4,
+            target: SyncTarget::Enrolled(3),
             authority_recoveries: 0,
         })
         .unwrap();
-    wait_until(|| node.access.restriction_version(issuer) == 4).await;
+    wait_until(|| node.access.block_version(issuer) == 3).await;
     drop(signals);
     tokio::time::timeout(Duration::from_secs(2), sync)
         .await
         .unwrap()
         .unwrap();
 
-    assert_eq!(state.lock().unwrap().restriction_requests.len(), 2);
+    assert_eq!(state.lock().unwrap().block_requests.len(), 2);
 }
 
 #[tokio::test]
-async fn restriction_sync_aborts_superseded_version_during_backoff() {
+async fn block_sync_picks_up_new_target_when_authority_recovers() {
     let mut mock = MockAuthority::new(crate::node::now().unsigned_abs());
-    mock.restriction_version = 3;
-    mock.restriction_response = MockResponse::Error(StatusCode::SERVICE_UNAVAILABLE, None);
+    mock.block_version = 3;
+    mock.block_response = MockResponse::Error(StatusCode::SERVICE_UNAVAILABLE, None);
     let harness = TestHarness::start(mock, false).await;
     let node = harness.reporter.node.clone();
     let state = Arc::clone(&harness.state);
@@ -906,37 +927,37 @@ async fn restriction_sync_aborts_superseded_version_during_backoff() {
     let reporter = harness.reporter;
     let _guard = harness.guard;
     let (signals, updates) = watch::channel(StatusSignal {
-        restriction_version: 3,
+        target: SyncTarget::Enrolled(3),
         authority_recoveries: 0,
     });
 
     let policy = fast_sync_policy(Duration::from_secs(5), Duration::from_secs(5));
     let sync = tokio::spawn(async move {
-        reporter.sync_restrictions(updates, policy).await;
+        reporter.sync_blocks(updates, policy).await;
     });
 
-    wait_until(|| !state.lock().unwrap().restriction_requests.is_empty()).await;
+    wait_until(|| !state.lock().unwrap().block_requests.is_empty()).await;
 
     // Authority comes back with version 4 while version 3 is sleeping in 5s backoff.
     {
         let mut guard = state.lock().unwrap();
-        guard.restriction_response = MockResponse::Ok;
-        guard.restriction_version = 4;
-        guard.restriction_pages = vec![vec![Restriction::Share([99; 12])]];
+        guard.block_response = MockResponse::Ok;
+        guard.block_version = 4;
+        guard.block_pages = vec![vec![BlockEntry::Share([99; 12])]];
     }
     signals
         .send(StatusSignal {
-            restriction_version: 4,
-            authority_recoveries: 0,
+            target: SyncTarget::Enrolled(4),
+            authority_recoveries: 1,
         })
         .unwrap();
-    wait_until(|| node.access.restriction_version(issuer) == 4).await;
+    wait_until(|| node.access.block_version(issuer) == 4).await;
     drop(signals);
     tokio::time::timeout(Duration::from_secs(2), sync)
         .await
         .unwrap()
         .unwrap();
 
-    let requests = state.lock().unwrap().restriction_requests.clone();
+    let requests = state.lock().unwrap().block_requests.clone();
     assert_eq!(requests, vec![(3, None), (4, None)]);
 }

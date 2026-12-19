@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { actionsForState, canForgetState } from '../../src/application/receive/admission'
 import { byteRange } from '../../src/content/geometry'
 import { discardFSATask, openNewFSASession, reopenFSASession } from '../../src/output/backends/fsa'
@@ -152,7 +152,7 @@ describe('FSA publication and recovery', () => {
     await resumed.close()
   })
 
-  it('performs one metadata write for a new file and reads the row only when the saved name is rediscovered', async () => {
+  it('checks creation and publication once each, writing one row and reading it only on rediscovery', async () => {
     const { open, root, session, memory } = await openFolderFixture()
     const lookup = vi.spyOn(memory, 'getFile')
     const persist = vi.spyOn(memory, 'putFile')
@@ -163,7 +163,7 @@ describe('FSA publication and recovery', () => {
     const handle = await root.getFileHandle('large')
     expect(lookup).not.toHaveBeenCalled()
     expect(persist).toHaveBeenCalledOnce()
-    expect(handle.getFileCalls).toBe(0)
+    expect(handle.getFileCalls).toBe(2)
     const again = await open('large')
     expect(again.completedRanges).toEqual(ranges)
     expect(lookup).toHaveBeenCalledExactlyOnceWith(session.taskId, 'large')
@@ -313,124 +313,223 @@ describe('FSA publication and recovery', () => {
     await reopened.close()
   })
 
-  it('rejects foreign or post-reopen 0-byte files while still rejecting unexpected files in a fresh session', async () => {
-    const { root, session, store } = await openFolderFixture()
-    // Fresh session must never reclaim an unexpected 0-byte entry created externally.
-    root.putUserFile('fresh', new Uint8Array(0), Date.now())
-    await expect(session.transferOutput.openFile({ ...request, fileId: 'fresh', path: ['fresh'] }, signal))
-      .rejects.toMatchObject({ fault: { code: 'target-collision' } })
-    expect(root.children.has('fresh')).toBe(true)
+  it('preserves an empty file already present at the first lookup in a fresh session', async () => {
+    const { root, session, open } = await openFolderFixture()
+    onTestFinished(() => session.close())
+    const existing = root.putUserFile('large', new Uint8Array(0), Date.now())
+    await expect(open('large')).rejects.toMatchObject({ fault: { code: 'target-collision' } })
+    expect(await root.getFileHandle('large')).toBe(existing)
+  })
 
+  it('allows one coarse timestamp tick before reservation but no grace period after reopen', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const { open, root, session, store } = await openFolderFixture()
+    const earliestMs = Date.now() - 2_000
+    await open('large')
+    const placeholder = await root.getFileHandle('large')
+    placeholder.lastModified = earliestMs
+    const older = root.putUserFile('older', new Uint8Array(0), earliestMs - 1)
+
+    vi.setSystemTime(Date.now() + 10_000)
     const reopened = await reopen(session, store)
-    // A 0-byte file created after reopenFSASession acquired the task lock cannot be a prior session's placeholder.
-    root.putUserFile('newer', new Uint8Array(0), Date.now() + 10_000)
-    await expect(reopened.transferOutput.openFile({ ...request, fileId: 'newer', path: ['newer'] }, signal))
-      .rejects.toMatchObject({ fault: { code: 'target-collision' } })
-    expect(root.children.has('newer')).toBe(true)
-    await reopened.close()
+    onTestFinished(() => reopened.close())
+    const newer = root.putUserFile('newer', new Uint8Array(0), Date.now() + 1)
+    for (const existing of [older, newer]) {
+      const { name } = existing
+      await expect(reopened.transferOutput.openFile({ ...request, fileId: name, path: [name] }, signal))
+        .rejects.toMatchObject({ fault: { code: 'target-collision' } })
+      expect(await root.getFileHandle(name)).toBe(existing)
+    }
+    const reclaimed = await reopened.transferOutput.openFile(request, signal)
+    await reclaimed.abort()
+    expect(root.children.has('large')).toBe(false)
+  })
+})
+
+describe('FSA directory file creation', () => {
+  const TEN_MINUTES_MS = 10 * 60 * 1_000
+
+  async function openFolderWithDiskTime(offsetMs: number, bytes = new Uint8Array(0)) {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const fixture = await openFolderFixture()
+    onTestFinished(() => fixture.session.close())
+    const { root } = fixture
+    const lookup = root.getFileHandle.bind(root)
+    vi.spyOn(root, 'getFileHandle').mockImplementation(async (name, options) => {
+      // A create request can return a file placed there since the missing-name probe.
+      if (options?.create && !root.children.has(name)) root.putUserFile(name, bytes, Date.now() + offsetMs)
+      return lookup(name, options)
+    })
+    return fixture
+  }
+
+  it.each([5_000, TEN_MINUTES_MS, -TEN_MINUTES_MS])('publishes unchanged files with a %i ms disk offset', async offsetMs => {
+    const { open, root, session, memory } = await openFolderWithDiskTime(offsetMs)
+    const file = await open('large')
+    await file.writeAt(0n, new Uint8Array(8).fill(7))
+    await file.commit([byteRange(0n, 8n)])
+    expect((await root.getFileHandle('large')).bytes).toEqual(new Uint8Array(8).fill(7))
+
+    const empty = await session.transferOutput.openFile({ ...request, fileId: 'empty', path: ['empty'], exactSize: 0n }, signal)
+    await empty.commit([])
+    expect(await memory.getFile(session.taskId, 'empty')).toMatchObject({ status: 'completed', size: 0n })
+  })
+
+  it('keeps the first checkpoint resumable and removes only the cancelled placeholder when disk time is ahead', async () => {
+    const { open, root, session, store } = await openFolderWithDiskTime(TEN_MINUTES_MS)
+    const file = await open('large')
+    await file.writeAt(0n, Uint8Array.of(1, 2))
+    expect(await file.checkpoint(prefix, 'disconnect')).toBe('saved')
+    const cancelled = await open('cancelled')
+    await cancelled.abort()
+    expect(root.children.has('cancelled')).toBe(false)
+
+    const resumed = await reopen(session, store)
+    onTestFinished(() => resumed.close())
+    const restored = await resumed.transferOutput.openFile(request, signal)
+    expect(restored.completedRanges).toEqual(prefix)
+    expect([...(await root.getFileHandle('large')).bytes]).toEqual([1, 2])
+  })
+
+  it('preserves non-empty files that appear between the missing-name probe and creation', async () => {
+    const bytes = Uint8Array.of(9)
+    const { open, root, session, memory } = await openFolderWithDiskTime(0, bytes)
+    await expect(open('large')).rejects.toMatchObject({ fault: { code: 'target-collision' } })
+    const physical = await root.getFileHandle('large')
+    expect(physical.bytes).toEqual(bytes)
+    expect(physical.writableCalls).toEqual([])
+    expect(await memory.getFile(session.taskId, 'large')).toBeUndefined()
+  })
+
+  it('detects a 1 ms change to a clock-skewed placeholder on publish and abort', async () => {
+    const { open, root, session, memory } = await openFolderWithDiskTime(-TEN_MINUTES_MS)
+    const file = await open('large')
+    await file.writeAt(0n, new Uint8Array(8))
+    const physical = await root.getFileHandle('large')
+    physical.overwriteExternally(new Uint8Array(0), physical.lastModified - 1)
+    await expect(file.commit([byteRange(0n, 8n)])).rejects.toMatchObject({ fault: { code: 'target-collision' } })
+    await file.abort()
+    expect(await root.getFileHandle('large')).toBe(physical)
+    expect(physical.bytes).toHaveLength(0)
+    expect(await memory.getFile(session.taskId, 'large')).toBeUndefined()
   })
 })
 
 describe('FSA placeholder verification', () => {
-  it.each(['directory', 'single-file'] as const)(
-    'rejects an externally edited %s placeholder before first write without truncating user content',
-    async mode => {
-      const memory = new MemoryReceiveStore()
-      const parent = new FakeDirectoryHandle('Downloads', memory.events)
-      const store = memory as unknown as ReceiveStore
-      const traces: OutputTraceEvent[] = []
-      const diagnostics = { backend: 'file_system_access' as const, trace: { current: (event: OutputTraceEvent) => traces.push(event) } }
-      const taskId = `toctou-write-${mode}`
-      const artifact = mode === 'single-file'
-        ? { kind: 'directory-tree' as const, name: 'large', singleFileId: 'large' }
-        : { kind: 'directory-tree' as const, name: 'Folder' }
+  const origins = ['fresh', 'reserved', 'reclaimed'] as const
 
-      let activeSession = await openNewFSASession({
-        task: {
-          taskId, selectionKey: 'selection',
-          selection: { shareInstance: 'share', syntheticRoot: 'root', defaultSelected: true, rules: [] },
-          artifact, lifecycle: initialReceiveState(taskId),
-        },
-        parentHandle: parent as unknown as FileSystemDirectoryHandle, store, diagnostics,
-      })
-      if (mode === 'directory') {
-        await activeSession.transferOutput.openFile(request, signal)
-        await activeSession.close()
-        activeSession = await reopenFSASession({
-          task: (await memory.getTask(taskId))!, store, allowPermissionPrompt: false, diagnostics,
-        })
+  async function openPlaceholder(mode: typeof origins[number], taskId: string, exactSize: bigint) {
+    const memory = new MemoryReceiveStore()
+    const parent = new FakeDirectoryHandle('Downloads', memory.events)
+    const store = memory as unknown as ReceiveStore
+    const traces: OutputTraceEvent[] = []
+    const diagnostics = { backend: 'file_system_access' as const, trace: { current: (event: OutputTraceEvent) => traces.push(event) } }
+    const artifact = mode === 'reserved'
+      ? { kind: 'directory-tree' as const, name: 'large', singleFileId: 'large' }
+      : { kind: 'directory-tree' as const, name: 'Folder' }
+    let session = await openNewFSASession({
+      task: {
+        taskId, selectionKey: 'selection',
+        selection: { shareInstance: 'share', syntheticRoot: 'root', defaultSelected: true, rules: [] },
+        artifact, lifecycle: initialReceiveState(taskId),
+      },
+      parentHandle: parent as unknown as FileSystemDirectoryHandle, store, diagnostics,
+    })
+    const file = { ...request, exactSize }
+    if (mode === 'reclaimed') {
+      await session.transferOutput.openFile(file, signal)
+      await session.close()
+      session = await reopenFSASession({ task: (await memory.getTask(taskId))!, store, allowPermissionPrompt: false, diagnostics })
+    }
+    const container = mode === 'reserved' ? parent : await parent.getDirectoryHandle('Folder')
+    const writer = await session.transferOutput.openFile(file, signal)
+    const physical = await container.getFileHandle('large')
+    return { memory, container, session, writer, physical, traces }
+  }
+
+  it.each([
+    { mode: 'fresh', edit: 'before-write' },
+    { mode: 'fresh', edit: 'before-close' },
+    { mode: 'reserved', edit: 'before-write' },
+    { mode: 'reserved', edit: 'before-close' },
+    { mode: 'reclaimed', edit: 'before-write' },
+    { mode: 'reclaimed', edit: 'before-close' },
+  ] as const)(
+    'preserves a $mode placeholder edited externally ($edit)',
+    async ({ mode, edit }) => {
+      const taskId = `toctou-write-${mode}-${edit}`
+      const { session, memory, writer, physical, container, traces } = await openPlaceholder(mode, taskId, request.exactSize)
+      const write = () => writer.writeAt(0n, new Uint8Array(8))
+      if (edit === 'before-close') await write()
+      // A coarse filesystem clock can give the user edit the same timestamp as the reservation.
+      physical.overwriteExternally(Uint8Array.of(9, 8, 7), physical.lastModified)
+
+      const conflict = { fault: { code: 'target-collision' } }
+      if (edit === 'before-write' && mode !== 'fresh') {
+        await expect(write()).rejects.toMatchObject(conflict)
+        expect(physical.writableCalls).toHaveLength(0)
+      } else {
+        if (edit === 'before-write') await write()
+        await expect(writer.commit([byteRange(0n, 8n)])).rejects.toMatchObject(conflict)
       }
-
-      const container = mode === 'single-file' ? parent : await parent.getDirectoryHandle('Folder')
-      const writer = await activeSession.transferOutput.openFile(request, signal)
-      const physical = await container.getFileHandle('large')
-      const callsBefore = physical.writableCalls.length
-      physical.overwriteExternally(Uint8Array.of(9, 8, 7))
-
-      await expect(writer.writeAt(0n, Uint8Array.of(1, 2, 3))).rejects.toMatchObject({ fault: { code: 'target-collision' } })
-      expect(physical.writableCalls).toHaveLength(callsBefore)
+      expect(memory.events).not.toContain('writer.close:large')
       expect(traces).toContainEqual({
         eventName: 'output_write',
         payload: {
           backend: 'file_system_access', task_id: taskId, file_id: 'large',
           transition: 'placeholder_conflict',
-          placeholder_kind: mode === 'single-file' ? 'reserved-placeholder' : 'reclaimed-placeholder',
+          placeholder_kind: `${mode}-placeholder`,
         },
       })
       await writer.abort(new DOMException('conflict', 'AbortError'))
       expect([...(await container.getFileHandle('large')).bytes]).toEqual([9, 8, 7])
       expect(await memory.getFile(taskId, 'large')).toBeUndefined()
-      await activeSession.close()
+      await session.close()
     },
   )
 
-  it.each(['directory', 'single-file'] as const)(
-    'verifies an adopted %s placeholder before committing a remote 0-byte file',
-    async mode => {
-      const emptyRequest = { ...request, exactSize: 0n }
-      const openAdopted = async (taskId: string) => {
-        const memory = new MemoryReceiveStore()
-        const parent = new FakeDirectoryHandle('Downloads', memory.events)
-        const store = memory as unknown as ReceiveStore
-        const artifact = mode === 'single-file'
-          ? { kind: 'directory-tree' as const, name: 'large', singleFileId: 'large' }
-          : { kind: 'directory-tree' as const, name: 'Folder' }
-        let activeSession = await openNewFSASession({
-          task: {
-            taskId, selectionKey: 'selection',
-            selection: { shareInstance: 'share', syntheticRoot: 'root', defaultSelected: true, rules: [] },
-            artifact, lifecycle: initialReceiveState(taskId),
-          },
-          parentHandle: parent as unknown as FileSystemDirectoryHandle, store,
-        })
-        if (mode === 'directory') {
-          await activeSession.transferOutput.openFile(emptyRequest, signal)
-          await activeSession.close()
-          activeSession = await reopenFSASession({ task: (await memory.getTask(taskId))!, store, allowPermissionPrompt: false })
-        }
-        const container = mode === 'single-file' ? parent : await parent.getDirectoryHandle('Folder')
-        const writer = await activeSession.transferOutput.openFile(emptyRequest, signal)
-        return { memory, container, activeSession, writer }
-      }
+  it.each(origins)('verifies a %s placeholder before committing a remote 0-byte file', async mode => {
+    const conflicted = await openPlaceholder(mode, `empty-conflict-${mode}`, 0n)
+    conflicted.physical.overwriteExternally(Uint8Array.of(4, 2))
+    await expect(conflicted.writer.commit([])).rejects.toMatchObject({ fault: { code: 'target-collision' } })
+    await conflicted.writer.abort()
+    expect([...(await conflicted.container.getFileHandle('large')).bytes]).toEqual([4, 2])
+    expect(await conflicted.memory.getFile(conflicted.session.taskId, 'large')).toBeUndefined()
+    await conflicted.session.close()
 
-      // 1. User writes content before commit([]) -> reject conflict, do not record completion, preserve user bytes.
-      const conflicted = await openAdopted(`empty-conflict-${mode}`)
-      ;(await conflicted.container.getFileHandle('large')).overwriteExternally(Uint8Array.of(4, 2))
-      await expect(conflicted.writer.commit([])).rejects.toMatchObject({ fault: { code: 'target-collision' } })
-      await conflicted.writer.abort(new DOMException('conflict', 'AbortError'))
-      expect([...(await conflicted.container.getFileHandle('large')).bytes]).toEqual([4, 2])
-      expect(await conflicted.memory.getFile(`empty-conflict-${mode}`, 'large')).toBeUndefined()
-      await conflicted.activeSession.close()
+    const clean = await openPlaceholder(mode, `empty-clean-${mode}`, 0n)
+    await clean.writer.commit([])
+    expect(await clean.memory.getFile(clean.session.taskId, 'large')).toMatchObject({
+      status: 'completed', size: 0n, completedRanges: [],
+    })
+    await clean.session.close()
+  })
 
-      // 2. Untouched 0-byte placeholder commits cleanly.
-      const clean = await openAdopted(`empty-clean-${mode}`)
-      await clean.writer.commit([])
-      expect(await clean.memory.getFile(`empty-clean-${mode}`, 'large')).toMatchObject({
-        status: 'completed', size: 0n, completedRanges: [],
-      })
-      await clean.activeSession.close()
-    },
-  )
+  it('preserves a fresh empty file whose modification time advanced during the write', async () => {
+    const { session, memory, container, physical, writer } = await openPlaceholder('fresh', 'newer-empty', 2n)
+    await writer.writeAt(0n, Uint8Array.of(1, 2))
+    physical.overwriteExternally(new Uint8Array(0))
+    await expect(writer.commit(prefix)).rejects.toMatchObject({ fault: { code: 'target-collision' } })
+    await writer.abort()
+    expect(await container.getFileHandle('large')).toBe(physical)
+    expect(physical.bytes).toHaveLength(0)
+    expect(await memory.getFile(session.taskId, 'large')).toBeUndefined()
+    await session.close()
+  })
+
+  it('reports lost access at publication without replacing or deleting an unreadable destination', async () => {
+    const { session, memory, container, physical, writer } = await openPlaceholder('fresh', 'lost-access', 2n)
+    await writer.writeAt(0n, Uint8Array.of(1, 2))
+    vi.spyOn(physical, 'getFile').mockRejectedValue(new DOMException('denied', 'NotAllowedError'))
+    await expect(writer.commit(prefix)).rejects.toMatchObject({ fault: { code: 'permission-denied' } })
+    await writer.abort()
+    expect(await container.getFileHandle('large')).toBe(physical)
+    expect(physical.bytes).toHaveLength(0)
+    expect(await memory.getFile(session.taskId, 'large')).toBeUndefined()
+    await session.close()
+  })
 
   it('preserves a reclaimed 0-byte placeholder on abort when its exact fingerprint changed', async () => {
     const { open, root, session, store } = await openFolderFixture()

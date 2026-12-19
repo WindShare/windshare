@@ -3,7 +3,6 @@ package account
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -46,7 +45,7 @@ type ShareAuthorization struct {
 	credential        *credentialSession
 	nodes             map[string]struct{}
 	anonymousRejected map[string]struct{}
-	selectionErr      error
+	selectionErr      *admissionFailure
 	loading           chan struct{}
 }
 
@@ -110,7 +109,7 @@ func (share *ShareAuthorization) loadSelection(ctx context.Context) {
 	if share.attribution == attributionClosed {
 		return
 	}
-	share.selectionErr = fmt.Errorf("read selected account: %w", err)
+	share.selectionErr = &admissionFailure{Failure: DescribeFailure(err), cause: err}
 	if service.unconfirmedShares == nil {
 		service.unconfirmedShares = make(map[*ShareAuthorization]struct{})
 	}
@@ -366,7 +365,10 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 	}
 	record = service.withDenialLocked(record)
 	if record.Denial != "" {
-		return deniedAuthorization(record.Denial)
+		return serviceauthority.RegistrationAuthorization{
+			State: serviceauthority.AdmissionDenied,
+			Cause: &admissionFailure{Failure: denialFailure(record.Denial)},
+		}
 	}
 	identity := share.attribution
 	if share.reservation != nil {
@@ -388,15 +390,15 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 	}
 	authorization := serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: service.changed}
 	switch {
-	case identity == attributionAccount || share.credential != nil && !sameIdentity(record, service.record):
-		if !sameIdentity(record, service.record) {
+	case identity == attributionAccount || share.credential != nil && !record.sameDevice(service.record):
+		if !record.sameDevice(service.record) {
 			service.refreshCredentialLocked(share.credential)
 		}
 		authorization.State = serviceauthority.AdmissionExpired
 	case service.state == StorageError:
-		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, errors.New(service.reason)
+		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, &admissionFailure{Failure: service.issue}
 	case service.state == Unavailable:
-		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, errors.New(service.reason)
+		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, &admissionFailure{Failure: service.issue}
 	case record.Credential != nil:
 		authorization.State = serviceauthority.AdmissionExpired
 	case service.state == RegistrationRequired || service.state == EmailRequired:
@@ -415,7 +417,7 @@ func (share *ShareAuthorization) allowsAnonymousFallbackLocked(record Record) bo
 	if record.Credential == nil {
 		return true
 	}
-	if share.credential != nil && !sameIdentity(record, share.service.record) {
+	if share.credential != nil && !record.sameDevice(share.service.record) {
 		return share.credential.retry > 0
 	}
 	return share.service.state == Unavailable && share.service.config.Now().Before(share.service.retryAt)

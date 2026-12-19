@@ -33,13 +33,22 @@ func (root SelectedRootDisplay) FileSize() (uint64, bool) {
 	return root.fileSize, root.kind == SelectedRootKindFile
 }
 
-// SelectedRootSummary is an immutable projection of the root records already
-// opened by osfs. Multiple selections expose only their count so constructing
-// the summary cannot accidentally turn into per-root or descendant work.
-type SelectedRootSummary struct {
-	selectedCount uint64
-	single        SelectedRootDisplay
+// Sources with a native hierarchy can report groups without exposing paths
+// or reading directories. A flat object store has no such relationship.
+type groupedSelection interface {
+	GroupedChildCount() uint64
 }
+
+// SelectedRootSummary freezes display facts without scanning descendants.
+type SelectedRootSummary struct {
+	selectedCount   uint64
+	groupedChildren uint64
+	single          SelectedRootDisplay
+}
+
+// GroupedChildCount counts direct children selected with both their parent
+// and at least one sibling. It does not predict what a later scan will admit.
+func (summary SelectedRootSummary) GroupedChildCount() uint64 { return summary.groupedChildren }
 
 func (summary SelectedRootSummary) SelectedCount() uint64 { return summary.selectedCount }
 

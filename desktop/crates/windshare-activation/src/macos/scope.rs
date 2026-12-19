@@ -23,7 +23,6 @@ use std::{
 
 // macOS `sockaddr_un.sun_path` holds 104 bytes including the NUL terminator.
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
-const FALLBACK_TMP_ROOT: &str = "/private/tmp";
 
 #[derive(Clone, Debug)]
 pub struct Scope {
@@ -69,8 +68,7 @@ impl Scope {
                 return Self::in_dir(candidate, namespace);
             }
         }
-        let fallback = Path::new(FALLBACK_TMP_ROOT).join(format!("windshare-runtime-{uid}"));
-        Self::in_dir(fallback, namespace)
+        Self::in_dir(super::short_runtime_directory(), namespace)
     }
 
     pub(super) fn in_dir(directory: PathBuf, namespace: &str) -> anyhow::Result<Self> {
@@ -147,6 +145,7 @@ impl Transport for Scope {
     type Owner = InstanceOwner;
     type Listener = Listener;
     type Conn = Connection;
+    type Session<'a> = Self::Conn;
     type Process = OwnerHandle;
 
     fn endpoint_label(&self) -> String {
@@ -158,7 +157,7 @@ impl Transport for Scope {
     }
 
     fn bind_owner(&self) -> anyhow::Result<Self::Listener> {
-        Listener::bind(&self.socket)
+        Listener::bind_owner(&self.socket)
     }
 
     fn accept(
@@ -179,18 +178,9 @@ impl Transport for Scope {
         _activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
         let cwd = std::env::current_dir().ok();
-        match build_owner_launch_spec(
-            launch.executable,
-            launch.compact,
-            cwd.as_deref(),
-            std::env::var_os,
-        ) {
-            OwnerLaunchSpec::LaunchServices {
-                bundle,
-                compact,
-                environment,
-            } => {
-                BundleLaunch::open(&bundle, compact, &environment).map(OwnerHandle::LaunchServices)
+        match build_owner_launch_spec(launch, cwd.as_deref(), std::env::var_os) {
+            OwnerLaunchSpec::LaunchServices(request) => {
+                BundleLaunch::open(&request).map(OwnerHandle::LaunchServices)
             }
             OwnerLaunchSpec::DirectExecutable {
                 executable,

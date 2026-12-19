@@ -1,7 +1,7 @@
 use super::{WorkerEnvironment, failure, storage::Database};
 use crate::{
     Authority, Block, Fault, Mailbox, NodePolicyChange, PasswordVerifier, Registration,
-    ReportPosition, SettingsChanges,
+    SettingsChanges,
 };
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -12,6 +12,7 @@ pub struct Context {
     pub(super) path: String,
     admin_after: Option<String>,
     account_query: Option<String>,
+    known_block_version: Option<String>,
     pub(super) method: Method,
     pub(super) source: String,
     pub(super) bearer: String,
@@ -38,7 +39,7 @@ impl Context {
                 .find_map(|(key, value)| (key == name).then(|| value.into_owned())))
         };
         let admin_after = match path.as_str() {
-            "/v1/admin/reports" | "/v1/admin/nodes" | "/v1/admin/accounts" => parameter("after")?,
+            "/v1/admin/nodes" | "/v1/admin/accounts" => parameter("after")?,
             _ => None,
         };
         let account_query = if path == "/v1/admin/accounts/lookup" {
@@ -46,8 +47,14 @@ impl Context {
         } else {
             None
         };
+        let known_block_version = if path == "/v1/admin/blocks" {
+            parameter("version")?
+        } else {
+            None
+        };
         Ok(Self {
             path,
+            known_block_version,
             admin_after,
             account_query,
             method: request.method(),
@@ -97,13 +104,9 @@ struct NodePolicyRequest {
     change: NodePolicyChange,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Revoke {
     credential: [u8; 16],
-}
-#[derive(Deserialize)]
-struct Report {
-    share: [u8; 12],
-    reason: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -215,17 +218,18 @@ fn api_routes(
         }
         (Method::Post, "/v1/accounts/credentials/revoke") => {
             let value: Revoke = parse(bytes)?;
-            authority.revoke_credential(&bearer, value.credential)?;
+            authority.revoke_credential(&source, &bearer, value.credential)?;
             serde_json::json!({})
         }
+        (Method::Post, super::maintenance::PRUNE_PATH) => {
+            authority.prune_revocation_log()?;
+            serde_json::json!({})
+        }
+        (Method::Post, "/v1/node/revocations") => {
+            serde_json::to_value(authority.revocations(bytes)?)?
+        }
         (Method::Post, "/v1/node/usage") => serde_json::to_value(authority.usage(bytes)?)?,
-        (Method::Post, "/v1/node/restrictions") => {
-            serde_json::to_value(authority.restriction_page(bytes)?)?
-        }
-        (Method::Post, "/v1/reports") => {
-            let report: Report = parse(bytes)?;
-            serde_json::json!({"id":authority.report(&source,report.share,report.reason)?})
-        }
+        (Method::Post, "/v1/node/blocks") => serde_json::to_value(authority.block_page(bytes)?)?,
         _ => return Response::error("not found", 404).map_err(|error| anyhow::anyhow!("{error}")),
     };
     Response::from_json(&value).map_err(|error| anyhow::anyhow!("{error}"))
@@ -240,6 +244,7 @@ fn admin_routes(
         path,
         admin_after,
         account_query,
+        known_block_version,
         method,
         source,
         session,
@@ -295,22 +300,6 @@ fn admin_routes(
             value["directory"] = directory;
             value
         }
-        (Method::Get, "/v1/admin/reports") => {
-            let after = admin_after.as_deref().map(report_position).transpose()?;
-            let page = authority.reports(&session, after)?;
-            let next = page.next.map(|position| {
-                format!(
-                    "{}.{}",
-                    position.created_at,
-                    URL_SAFE_NO_PAD.encode(position.id)
-                )
-            });
-            serde_json::json!({ "reports": page.reports, "next_cursor": next })
-        }
-        (Method::Get, path) if path.starts_with("/v1/admin/reports/") => {
-            let id = report_id(&path["/v1/admin/reports/".len()..])?;
-            serde_json::to_value(authority.report_by_id(&session, id)?)?
-        }
         (Method::Patch, "/v1/admin/settings") => {
             let (settings, mode) =
                 authority.update_settings(&session, &parse::<SettingsChanges>(bytes)?)?;
@@ -338,6 +327,18 @@ fn admin_routes(
             let node = authority.set_node_policy(&session, &update.key, update.change)?;
             serde_json::to_value(authority.node_details(node)?)?
         }
+        (Method::Get, "/v1/admin/blocks") => {
+            authority.require_admin(&session)?;
+            let known = known_block_version
+                .map(|version| version.parse::<u64>())
+                .transpose()
+                .map_err(|_| Fault::Invalid)?;
+            if known == Some(authority.block_version()?) {
+                serde_json::Value::Null
+            } else {
+                serde_json::to_value(authority.blocks()?)?
+            }
+        }
         (Method::Post, "/v1/admin/blocks") => {
             authority.block(&session, parse::<Block>(bytes)?)?;
             serde_json::to_value(authority.blocks()?)?
@@ -363,29 +364,6 @@ fn node_key(text: &str) -> Result<[u8; 32]> {
     Ok(key)
 }
 
-fn report_id(text: &str) -> Result<[u8; 16]> {
-    if text.len() != 22 {
-        return Err(Fault::Invalid.into());
-    }
-    URL_SAFE_NO_PAD
-        .decode(text)
-        .map_err(|_| Fault::Invalid)?
-        .try_into()
-        .map_err(|_| Fault::Invalid.into())
-}
-
-fn report_position(text: &str) -> Result<ReportPosition> {
-    let (time, id) = text.split_once('.').ok_or(Fault::Invalid)?;
-    Ok(ReportPosition {
-        created_at: time
-            .parse::<i64>()
-            .ok()
-            .and_then(|time| u64::try_from(time).ok())
-            .ok_or(Fault::Invalid)?,
-        id: report_id(id)?,
-    })
-}
-
 pub(super) fn signed_in(session: &str) -> Result<Response> {
     let mut response =
         Response::from_json(&serde_json::json!({"csrf":csrf(session)})).map_err(failure)?;
@@ -399,11 +377,12 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         | Fault::InvalidNickname
         | Fault::InvalidEmail
         | Fault::UnsupportedEmail
+        | Fault::EmailCodeIncorrect
         | Fault::EmailCodeRejected => 400,
-        Fault::Conflict { .. } => 409,
+        Fault::Conflict { .. } | Fault::RegistrationIssued => 409,
         Fault::Denied { .. } => 403,
         Fault::NodeDiscovery { failure } => failure.http_status(),
-        Fault::ReportNotFound | Fault::NodeNotFound | Fault::AccountNotFound => 404,
+        Fault::NodeNotFound | Fault::AccountNotFound => 404,
         Fault::RateLimited { .. } | Fault::NicknameCooldown { .. } => 429,
         Fault::Verification { .. } => 428,
         Fault::EmailDeliveryUnavailable => 503,

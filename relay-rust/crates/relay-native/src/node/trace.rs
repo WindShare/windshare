@@ -1,7 +1,7 @@
 use super::metrics::Metrics;
 use crate::environment::Trace;
 use windshare_relay_core::{
-    observation::{Observation, Observer, RelayDecision},
+    observation::{Observation, Observer},
     sessions::{Decision, SessionKey},
 };
 
@@ -35,14 +35,9 @@ impl Observer for NodeTrace {
                 }
                 _ => {}
             },
-            Observation::Relay {
-                decision:
-                    RelayDecision::HandshakeRateLimited
-                    | RelayDecision::BusinessCapacity { .. }
-                    | RelayDecision::ControlCapacity { .. }
-                    | RelayDecision::RegistrationRefused(_),
-                ..
-            } => self.metrics.admission_refused(),
+            Observation::Relay { decision, .. } if decision.is_admission_refusal() => {
+                self.metrics.admission_refused();
+            }
             Observation::Delivery(value)
                 if matches!(
                     value.decision,

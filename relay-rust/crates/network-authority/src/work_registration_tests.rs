@@ -124,17 +124,93 @@ fn issuing_work_reclaims_expired_challenges_without_evicting_live_attempts() {
 }
 
 #[test]
+fn creation_refill_is_independent_of_unrelated_cleanup() {
+    for prune in [false, true] {
+        let mut authority = fixture();
+        let settings = Settings {
+            source_rate: Rate {
+                burst: 1,
+                refill_seconds: 60,
+            },
+            ..Settings::default()
+        };
+        save(&mut authority.store, "settings", &settings).unwrap();
+        authority.register("shared", registration(1)).unwrap();
+        // Full recovery must also clear the two refusals that would otherwise trigger PoW.
+        for _ in 0..2 {
+            assert!(matches!(
+                registration_fault(&mut authority, "shared", registration(2)),
+                Fault::RateLimited { .. }
+            ));
+        }
+
+        authority.environment.now += 60;
+        if prune {
+            authority.throttle("other", "probe", 10, 60).unwrap();
+        }
+        authority.environment.now += 59;
+        authority.register("shared", registration(2)).unwrap();
+        authority.environment.now += 1;
+        assert!(matches!(
+            registration_fault(&mut authority, "shared", registration(3)),
+            Fault::RateLimited { retry_after: 59 }
+        ));
+    }
+}
+
+#[test]
+fn creation_refill_respects_stored_expiry_and_current_rate() {
+    // Slowing down cannot revive a reclaimable row. Speeding up can fill it earlier.
+    for (previous, current) in [(60, 600), (600, 60)] {
+        let mut authority = fixture();
+        let mut settings = Settings {
+            source_rate: Rate {
+                burst: 1,
+                refill_seconds: previous,
+            },
+            ..Settings::default()
+        };
+        save(&mut authority.store, "settings", &settings).unwrap();
+        authority.register("shared", registration(1)).unwrap();
+        settings.source_rate.refill_seconds = current;
+        save(&mut authority.store, "settings", &settings).unwrap();
+
+        authority.environment.now += 119;
+        authority.register("shared", registration(2)).unwrap();
+        assert!(matches!(
+            registration_fault(&mut authority, "shared", registration(3)),
+            Fault::RateLimited { retry_after } if retry_after == current
+        ));
+    }
+}
+
+#[test]
+fn partial_refill_preserves_progress_toward_the_next_credit() {
+    let mut authority = fixture();
+    let spend =
+        |authority: &mut Authority<Memory, Clock>| authority.throttle("source", "test", 2, 60);
+    spend(&mut authority).unwrap();
+    spend(&mut authority).unwrap();
+    authority.environment.now += 119;
+    spend(&mut authority).unwrap();
+    assert!(matches!(
+        spend(&mut authority).unwrap_err().downcast_ref::<Fault>(),
+        Some(Fault::RateLimited { retry_after: 1 })
+    ));
+    authority.environment.now += 1;
+    spend(&mut authority).unwrap();
+}
+
+#[test]
 fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
     let mut authority = fixture();
-    // Seed a legacy un-expiring throttle row (missing `expires_at`) plus live creation & report buckets.
+    // Seed a legacy un-expiring throttle row (missing `expires_at`) plus live creation & source buckets.
     authority
         .store
         .put("throttle/legacy/stale", r#"{"credit":0,"updated":1}"#)
         .unwrap();
     authority.register("203.0.113.1", registration(1)).unwrap();
-    authority
-        .report("203.0.113.2", [7; 12], "spam".into())
-        .unwrap();
+    authority.throttle("203.0.113.2", "probe", 10, 60).unwrap();
     assert!(
         authority
             .store
@@ -151,19 +227,13 @@ fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
         1
     );
     assert_eq!(
-        authority
-            .store
-            .scan("throttle/reports/", None)
-            .unwrap()
-            .len(),
+        authority.store.scan("throttle/probe/", None).unwrap().len(),
         1
     );
 
     // Advance past full refill of both buckets; the next admitted write reclaims the expired rows.
     authority.environment.now += 20 * 600 + 1;
-    authority
-        .report("203.0.113.3", [8; 12], "later".into())
-        .unwrap();
+    authority.throttle("203.0.113.3", "probe", 10, 60).unwrap();
     assert_eq!(
         authority
             .store
@@ -173,11 +243,7 @@ fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
         0
     );
     assert_eq!(
-        authority
-            .store
-            .scan("throttle/reports/", None)
-            .unwrap()
-            .len(),
+        authority.store.scan("throttle/probe/", None).unwrap().len(),
         1
     );
 }
