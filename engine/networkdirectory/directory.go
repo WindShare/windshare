@@ -79,6 +79,72 @@ func validMirrorURL(raw string) bool {
 }
 
 func New(config Config) (*Directory, error) {
+	directory, err := openDirectory(context.Background(), config)
+	if err != nil {
+		return nil, err
+	}
+	go directory.run()
+	return directory, nil
+}
+
+type ProbePolicy uint8
+
+const (
+	LocalOnly ProbePolicy = iota
+	RefreshIfNeeded
+)
+
+// ProbeSnapshot reads the same signed history as a transfer. Neither accepting
+// the embedded snapshot nor refreshing expired data may advance the on-disk
+// rollback cursor for a diagnostic invocation.
+func ProbeSnapshot(ctx context.Context, config Config, policy ProbePolicy) (nodedirectory.Snapshot, error) {
+	memory := &MemoryCache{}
+	if config.Cache != nil {
+		record, err := config.Cache.Load(ctx)
+		if err != nil {
+			return nodedirectory.Snapshot{}, blocked(TrustStateUnreadable, err)
+		}
+		memory.record = record.clone()
+	}
+	config.Cache = memory
+	directory, err := openDirectory(ctx, config)
+	if err != nil {
+		return nodedirectory.Snapshot{}, err
+	}
+	// There is no maintenance loop. Close still has to join a refresh if
+	// the caller cancels while a mirror request is in flight.
+	close(directory.done)
+	defer directory.Close()
+	snapshot, usable := directory.Snapshot()
+	if usable {
+		return snapshot, nil
+	}
+	if policy != RefreshIfNeeded || len(config.Mirrors)+len(config.FallbackMirrors) == 0 {
+		// A clock behind the issue date also makes a snapshot unusable.
+		if snapshot.Cursor().Generation == 0 || directory.config.Now().Before(snapshot.TrustedUntil(nodedirectory.DefaultGrace)) {
+			return nodedirectory.Snapshot{}, blocked(SnapshotUnavailable, nil)
+		}
+		return nodedirectory.Snapshot{}, nodedirectory.ErrExpired
+	}
+	// Mirror exhaustion includes ErrExpired even when all requests failed.
+	// Preserve the refresh phase separately from local trust and freshness.
+	if err := directory.Refresh(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nodedirectory.Snapshot{}, ctx.Err()
+		}
+		if problem, ok := errors.AsType[*UnavailableError](err); ok && problem.Reason == SnapshotUnavailable {
+			err = problem.Cause
+		}
+		return nodedirectory.Snapshot{}, blocked(RefreshFailed, err)
+	}
+	snapshot, usable = directory.Snapshot()
+	if !usable {
+		return nodedirectory.Snapshot{}, nodedirectory.ErrExpired
+	}
+	return snapshot, nil
+}
+
+func openDirectory(parent context.Context, config Config) (*Directory, error) {
 	if config.Network == "" || len(config.Mirrors)+len(config.FallbackMirrors) > MaximumMirrors {
 		return nil, blocked(InvalidConfiguration, nodedirectory.ErrFormat)
 	}
@@ -111,7 +177,7 @@ func New(config Config) (*Directory, error) {
 	if config.Order == nil {
 		config.Order = rand.Perm
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	directory := &Directory{
 		config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}),
 		scheduleChanged: make(chan struct{}, 1), changed: make(chan struct{}),
@@ -146,7 +212,6 @@ func New(config Config) (*Directory, error) {
 			return nil, err
 		}
 	}
-	go directory.run()
 	return directory, nil
 }
 

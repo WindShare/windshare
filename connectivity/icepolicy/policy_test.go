@@ -82,6 +82,32 @@ func TestProfilesBoundTrustDiversityAndGeneration(t *testing.T) {
 		t.Fatal("incompatible")
 	}
 }
+func TestCatalogLiteralFamilies(t *testing.T) {
+	entries := []Endpoint{
+		{ID: "v4", URL: "stun:192.0.2.1:3478", Family: "any", Trust: "local", Enabled: true},
+		{ID: "v6", URL: "stun:[2001:db8::1]:3478", Family: "any", Trust: "local", Enabled: true},
+	}
+	pool, err := NewICEEndpointPool(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ipv4 := range []bool{true, false} {
+		req := selection()
+		req.IPv4, req.IPv6 = ipv4, !ipv4
+		got := SelectAttemptProfile(pool, req, GenerationFacts{}).EndpointIDs()
+		if len(got) != 1 || (got[0] == "v4") != ipv4 {
+			t.Fatal(ipv4, got)
+		}
+	}
+	if entries[0].Family != "any" || entries[1].Family != "any" {
+		t.Fatal("changed caller's catalog")
+	}
+	entries[0].Family = "ipv6"
+	if _, err := NewICEEndpointPool(entries); err == nil {
+		t.Fatal("contradictory address family accepted")
+	}
+}
+
 func TestCatalogConfiguration(t *testing.T) {
 	base := Endpoint{ID: "node", URL: "stun:node.test:3478", Family: "any", Trust: "local", Enabled: true}
 	for _, url := range []string{"turn:node:3478", "stun:node", "stun:user@node:3478", "stun:node:0", "stun:node:65536", "stun:node:abc", "stun://node:3478"} {

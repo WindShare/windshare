@@ -1,4 +1,4 @@
-package nativepeer
+package hostaddress
 
 import (
 	"fmt"
@@ -24,7 +24,7 @@ func TestAddressSelectionInterleavesInterfacesBeforeExtraAddresses(t *testing.T)
 		netip.MustParseAddr("192.168.1.1"), netip.MustParseAddr("2001:db8:2::1"),
 		netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("2001:db8:1::2"),
 	}
-	if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
+	if got := Select(inputs, nil); !slices.Equal(got, want) {
 		t.Fatalf("interface opportunity=%v, want %v", got, want)
 	}
 }
@@ -61,8 +61,8 @@ func TestAddressSelectionFiltersFakeIPAndPrioritizesRoutedPhysicalInterfaces(t *
 		netip.MustParseAddr("fdfe::1"),
 		netip.MustParseAddr("172.31.192.1"),
 	}
-	if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
-		t.Fatalf("selectAddresses = %v, want %v", got, want)
+	if got := Select(inputs, routes); !slices.Equal(got, want) {
+		t.Fatalf("Select = %v, want %v", got, want)
 	}
 }
 
@@ -92,8 +92,8 @@ func TestAddressSelectionOrdersRoutedPhysicalAheadOfRoutedVPNAndByMetric(t *test
 		netip.MustParseAddr("10.8.0.2"),
 		netip.MustParseAddr("fdfe:dcba:9876::1"),
 	}
-	if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
-		t.Fatalf("selectAddresses = %v, want %v", got, want)
+	if got := Select(inputs, routes); !slices.Equal(got, want) {
+		t.Fatalf("Select = %v, want %v", got, want)
 	}
 }
 
@@ -111,14 +111,14 @@ func TestAddressSelectionNormalizesMappedIPv4AndIgnoresInvalidRouteIndex(t *test
 		{InterfaceIndex: -1, Family: 6, Metric: 0},
 		{InterfaceIndex: 6, Family: 4, Metric: 25},
 	}
-	got := selectAddresses(inputs, routes)
+	got := Select(inputs, routes)
 	want := []netip.Addr{
 		netip.MustParseAddr("192.168.1.10"),
 		netip.MustParseAddr("240e:390::6"),
 		netip.MustParseAddr("10.0.0.5"),
 	}
 	if !slices.Equal(got, want) {
-		t.Fatalf("selectAddresses = %v, want %v", got, want)
+		t.Fatalf("Select = %v, want %v", got, want)
 	}
 	if !got[0].Is4() || got[0].Is4In6() {
 		t.Fatalf("expected unmapped IPv4 at index 0, got %v (is4=%v is4in6=%v)", got[0], got[0].Is4(), got[0].Is4In6())
@@ -138,8 +138,8 @@ func TestAddressSelectionDeprioritizesUnroutedVPNWithoutDroppingIt(t *testing.T)
 		netip.MustParseAddr("100.80.102.46"),
 		netip.MustParseAddr("fd7a:115c:a1e0::1"),
 	}
-	if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
-		t.Fatalf("selectAddresses = %v, want %v", got, want)
+	if got := Select(inputs, nil); !slices.Equal(got, want) {
+		t.Fatalf("Select = %v, want %v", got, want)
 	}
 }
 
@@ -169,9 +169,9 @@ func TestAddressSelectionPreventsVirtualBridgesFromEvictingOverlayVPN(t *testing
 		{InterfaceIndex: 2, Family: 6, Metric: 100},
 	}
 
-	got := selectAddresses(inputs, routes)
+	got := Select(inputs, routes)
 	if len(got) != socketauthority.MaxAddressesPerPath {
-		t.Fatalf("len(selectAddresses) = %d, want %d", len(got), socketauthority.MaxAddressesPerPath)
+		t.Fatalf("len(Select) = %d, want %d", len(got), socketauthority.MaxAddressesPerPath)
 	}
 	wantPrefix := []netip.Addr{
 		netip.MustParseAddr("192.168.1.10"),
@@ -210,9 +210,9 @@ func TestAddressSelectionKeepsSecondaryPrimaryIPsAheadOfVirtualBridges(t *testin
 			{InterfaceIndex: 25, Family: 6, Metric: 25},
 		}
 
-		got := selectAddresses(inputs, routes)
+		got := Select(inputs, routes)
 		if len(got) != socketauthority.MaxAddressesPerPath {
-			t.Fatalf("len(selectAddresses) = %d, want %d", len(got), socketauthority.MaxAddressesPerPath)
+			t.Fatalf("len(Select) = %d, want %d", len(got), socketauthority.MaxAddressesPerPath)
 		}
 		wantPrefix := []netip.Addr{
 			// Phase 1 Round 0: routed Wi-Fi v4/v6 + overlay VPN v4/v6.
@@ -241,8 +241,8 @@ func TestAddressSelectionKeepsSecondaryPrimaryIPsAheadOfVirtualBridges(t *testin
 			netip.MustParseAddr("172.17.0.1"),
 			netip.MustParseAddr("172.18.0.1"),
 		}
-		if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
-			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		if got := Select(inputs, nil); !slices.Equal(got, want) {
+			t.Fatalf("Select = %v, want %v", got, want)
 		}
 	})
 
@@ -258,9 +258,9 @@ func TestAddressSelectionKeepsSecondaryPrimaryIPsAheadOfVirtualBridges(t *testin
 			})
 		}
 		routes := []networkstate.Route{{InterfaceIndex: 10, Family: 4, Metric: 15}}
-		got := selectAddresses(inputs, routes)
+		got := Select(inputs, routes)
 		if len(got) != socketauthority.MaxAddressesPerPath {
-			t.Fatalf("len(selectAddresses) = %d, want %d", len(got), socketauthority.MaxAddressesPerPath)
+			t.Fatalf("len(Select) = %d, want %d", len(got), socketauthority.MaxAddressesPerPath)
 		}
 		if slices.Contains(got, netip.MustParseAddr("172.17.0.1")) {
 			t.Fatalf("unrouted virtual address entered saturated primary pool: %v", got)
@@ -284,8 +284,8 @@ func TestAddressSelectionPreservesRoutedVirtualBridgeAndOfflineOrVPNEscapedLAN(t
 			netip.MustParseAddr("100.80.102.46"),
 			netip.MustParseAddr("172.17.0.1"),
 		}
-		if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
-			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		if got := Select(inputs, routes); !slices.Equal(got, want) {
+			t.Fatalf("Select = %v, want %v", got, want)
 		}
 	})
 
@@ -300,8 +300,8 @@ func TestAddressSelectionPreservesRoutedVirtualBridgeAndOfflineOrVPNEscapedLAN(t
 			netip.MustParseAddr("100.80.102.46"),
 			netip.MustParseAddr("172.17.0.1"),
 		}
-		if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
-			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		if got := Select(inputs, nil); !slices.Equal(got, want) {
+			t.Fatalf("Select = %v, want %v", got, want)
 		}
 	})
 
@@ -321,8 +321,8 @@ func TestAddressSelectionPreservesRoutedVirtualBridgeAndOfflineOrVPNEscapedLAN(t
 			netip.MustParseAddr("100.80.102.46"),
 			netip.MustParseAddr("172.17.0.1"),
 		}
-		if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
-			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		if got := Select(inputs, routes); !slices.Equal(got, want) {
+			t.Fatalf("Select = %v, want %v", got, want)
 		}
 	})
 }
@@ -347,8 +347,8 @@ func TestAddressSelectionScopesFakeIPFilterToVPNAndRanksRFC2544AsNonGlobal(t *te
 			netip.MustParseAddr("198.18.20.4"),
 			netip.MustParseAddr("198.18.30.5"),
 		}
-		if got := selectAddresses(inputs, routes); !slices.Equal(got, want) {
-			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		if got := Select(inputs, routes); !slices.Equal(got, want) {
+			t.Fatalf("Select = %v, want %v", got, want)
 		}
 	})
 
@@ -358,8 +358,8 @@ func TestAddressSelectionScopesFakeIPFilterToVPNAndRanksRFC2544AsNonGlobal(t *te
 			{InterfaceIndex: 3, Class: networkstate.ClassEthernet, IP: only},
 		}
 		want := []netip.Addr{only}
-		if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
-			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		if got := Select(inputs, nil); !slices.Equal(got, want) {
+			t.Fatalf("Select = %v, want %v", got, want)
 		}
 	})
 
@@ -374,8 +374,8 @@ func TestAddressSelectionScopesFakeIPFilterToVPNAndRanksRFC2544AsNonGlobal(t *te
 			netip.MustParseAddr("198.18.0.10"),
 			netip.MustParseAddr("169.254.1.2"),
 		}
-		if got := selectAddresses(inputs, nil); !slices.Equal(got, want) {
-			t.Fatalf("selectAddresses = %v, want %v", got, want)
+		if got := Select(inputs, nil); !slices.Equal(got, want) {
+			t.Fatalf("Select = %v, want %v", got, want)
 		}
 	})
 }
