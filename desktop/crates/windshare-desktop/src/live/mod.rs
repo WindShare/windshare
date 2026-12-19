@@ -177,11 +177,7 @@ fn run_owner(
         return Err(RunError::Launch(error.to_string()));
     }
     #[cfg(target_os = "macos")]
-    let termination = quit::macos::Registration::install(application.clone()).map_err(|error| {
-        application.begin_shutdown();
-        let _ = controller.join();
-        RunError::Launch(error)
-    })?;
+    let termination = quit::macos::Registration::install(application.clone());
     // A forwarding process can inherit the owner's CSV path. Open it only
     // once this process is ready to run GPUI, before the first frame.
     #[cfg(feature = "motion-profile")]

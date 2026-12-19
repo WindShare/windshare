@@ -4,8 +4,10 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Termination {
     #[default]
+    Starting,
     Running,
     Requested(u64),
+    Cancelling,
     Joining(Completion),
     Approved,
 }
@@ -18,6 +20,7 @@ pub(super) enum Completion {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Request {
+    Cancel,
     Notify,
     Defer,
     Allow,
@@ -26,11 +29,13 @@ pub(super) enum Request {
 impl Termination {
     pub(super) const fn request(&mut self, generation: u64) -> Request {
         match self {
+            // The foreground receiver cannot answer until the window is bound.
+            Self::Starting => Request::Cancel,
             Self::Running => {
                 *self = Self::Requested(generation);
                 Request::Notify
             }
-            Self::Requested(_) => Request::Defer,
+            Self::Requested(_) | Self::Cancelling => Request::Defer,
             Self::Joining(_) => {
                 *self = Self::Joining(Completion::Reply);
                 Request::Defer
@@ -41,6 +46,17 @@ impl Termination {
 
     pub(super) const fn cancel(&mut self, generation: u64) -> bool {
         if matches!(*self, Self::Requested(pending) if pending == generation) {
+            *self = Self::Cancelling;
+            true
+        } else {
+            false
+        }
+    }
+
+    // The deferred reply must not cancel a newer request, or a committed
+    // window quit that took over the same outstanding AppKit decision.
+    pub(super) const fn finish_cancel(&mut self) -> bool {
+        if matches!(*self, Self::Cancelling) {
             *self = Self::Running;
             true
         } else {
@@ -51,8 +67,8 @@ impl Termination {
     pub(super) const fn begin_join(&mut self) -> bool {
         let completion = match self {
             Self::Running => Completion::Quit,
-            Self::Requested(_) => Completion::Reply,
-            Self::Joining(_) | Self::Approved => return false,
+            Self::Requested(_) | Self::Cancelling => Completion::Reply,
+            Self::Starting | Self::Joining(_) | Self::Approved => return false,
         };
         *self = Self::Joining(completion);
         true

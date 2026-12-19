@@ -101,7 +101,7 @@ impl Desktop {
         let (detail, confirm_label) = match (work.has_shares(), work.has_receives()) {
             (true, true) => (Text::QuitWithBothDetail, Text::QuitNow),
             (true, false) => (Text::QuitWithSharesDetail, Text::QuitAndStopShares),
-            (false, true) => (Text::QuitWithReceivesDetail, Text::QuitAndPauseReceives),
+            (false, true) => (Text::QuitWithReceivesDetail, Text::QuitNow),
             (false, false) => (Text::QuitWithPendingWorkDetail, Text::QuitNow),
         };
         let answer = window.prompt(
@@ -114,9 +114,11 @@ impl Desktop {
             ],
             cx,
         );
+        #[cfg(target_os = "macos")]
+        let termination = cx.global::<macos::AppTermination>().clone();
         cx.spawn_in(window, async move |view, cx| {
             let confirmed = answer.await == Ok(CONFIRM_QUIT);
-            let _ = view.update_in(cx, |this, window, cx| {
+            if let Err(error) = view.update_in(cx, |this, window, cx| {
                 let Runtime::Native(session) = &mut this.runtime else {
                     return;
                 };
@@ -134,7 +136,16 @@ impl Desktop {
                 } else {
                     session.cancel_quit(generation, cx);
                 }
-            });
+            }) {
+                tracing::warn!(
+                    event = "desktop.quit_confirmation_unavailable",
+                    session = std::process::id(),
+                    generation,
+                    %error
+                );
+                #[cfg(target_os = "macos")]
+                termination.window_unavailable(generation);
+            }
         })
         .detach();
     }

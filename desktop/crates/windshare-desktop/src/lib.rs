@@ -226,6 +226,12 @@ fn run(
         .map_err(|error| live::RunError::Launch(error.message))?
     {
         Launch::HostCheck => {
+            // Exercise the pinned GPUI delegate in the actual packaged binary.
+            #[cfg(target_os = "macos")]
+            windshare_activation::macos::termination::install(|| {
+                windshare_activation::macos::termination::Decision::Allow
+            })
+            .map_err(|error| live::RunError::Launch(error.to_string()))?;
             windshare_host::check_host()
                 .map_err(|error| live::RunError::Launch(error.to_string()))?;
             #[cfg(all(windows, feature = "windows-installer"))]

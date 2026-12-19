@@ -54,8 +54,12 @@ impl Language {
                     }
                 },
             },
-            (Self::English, AdmissionError::Closing) => "WindShare is closing",
-            (Self::SimplifiedChinese, AdmissionError::Closing) => "WindShare 正在关闭",
+            (Self::English, AdmissionError::Closing) => {
+                "WindShare is closing. Try again in a moment."
+            }
+            (Self::SimplifiedChinese, AdmissionError::Closing) => {
+                "WindShare 正在关闭，请稍后重试。"
+            }
             (Self::English, AdmissionError::HostClosed) => {
                 "WindShare has stopped. Restart WindShare and try again."
             }

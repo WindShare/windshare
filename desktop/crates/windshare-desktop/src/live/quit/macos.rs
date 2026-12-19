@@ -21,8 +21,27 @@ const HOST_JOIN_LIMIT: Duration = Duration::from_secs(25);
 struct Quit;
 
 #[derive(Clone, Default)]
-struct AppTermination(Rc<RefCell<Termination>>);
+pub(super) struct AppTermination(Rc<RefCell<Termination>>);
 impl Global for AppTermination {}
+
+impl AppTermination {
+    pub(super) fn window_unavailable(&self, generation: u64) {
+        tracing::warn!(
+            event = "desktop.macos_quit_window_unavailable",
+            session = std::process::id(),
+            generation
+        );
+        if self.0.borrow_mut().cancel(generation) {
+            self.reply_cancel();
+        }
+    }
+
+    fn reply_cancel(&self) {
+        if self.0.borrow_mut().finish_cancel() {
+            termination::reply(false);
+        }
+    }
+}
 
 pub(in crate::live) struct Registration {
     state: AppTermination,
@@ -30,11 +49,11 @@ pub(in crate::live) struct Registration {
 }
 
 impl Registration {
-    pub(in crate::live) fn install(application: Application) -> Result<Self, String> {
+    pub(in crate::live) fn install(application: Application) -> Self {
         let (wake, requests) = async_channel::bounded(1);
         let state = AppTermination::default();
         let delegate = state.clone();
-        termination::install(move || {
+        if let Err(error) = termination::install(move || {
             let generation = application.generation();
             let request = delegate.0.borrow_mut().request(generation);
             tracing::info!(
@@ -44,6 +63,7 @@ impl Registration {
                 ?request
             );
             match request {
+                Request::Cancel => Decision::Cancel,
                 Request::Allow => Decision::Allow,
                 Request::Defer => Decision::Defer,
                 Request::Notify => {
@@ -53,19 +73,38 @@ impl Registration {
                         wake.try_send(()),
                         Err(async_channel::TrySendError::Closed(()))
                     ) {
-                        delegate.0.borrow_mut().cancel(generation);
+                        *delegate.0.borrow_mut() = Termination::Running;
                         return Decision::Cancel;
                     }
                     Decision::Defer
                 }
             }
-        })
-        .map_err(|error| error.to_string())?;
-        Ok(Self { state, requests })
+        }) {
+            // The package smoke check enforces this GPUI contract. Keep the
+            // window, menu and keyboard quit paths usable if it drifts at runtime.
+            tracing::error!(
+                event = "desktop.macos_native_quit_unavailable",
+                session = std::process::id(),
+                %error
+            );
+        }
+        Self { state, requests }
     }
 
     pub(in crate::live) fn bind(self, window: WindowHandle<Desktop>, cx: &mut App) {
+        *self.state.0.borrow_mut() = Termination::Running;
         cx.set_global(self.state.clone());
+        let id = gpui::AnyWindowHandle::from(window).window_id();
+        cx.on_window_closed(move |cx, closed| {
+            if closed == id {
+                // A native window can disappear without completing its prompt.
+                let phase = *cx.global::<AppTermination>().0.borrow();
+                if let Termination::Requested(generation) = phase {
+                    cancel(generation, cx);
+                }
+            }
+        })
+        .detach();
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(move |_: &Quit, cx| {
             cx.defer(move |cx| {
@@ -86,13 +125,8 @@ impl Registration {
                     desktop.request_quit_at(generation, window, cx);
                     reveal_confirmation(desktop, window, cx);
                 });
-                if result.is_err() && self.state.0.borrow_mut().cancel(generation) {
-                    tracing::warn!(
-                        event = "desktop.macos_quit_window_unavailable",
-                        session = std::process::id(),
-                        generation
-                    );
-                    termination::reply(false);
+                if result.is_err() {
+                    self.state.window_unavailable(generation);
                 }
             }
         })
@@ -123,14 +157,10 @@ fn reveal_confirmation(desktop: &Desktop, window: &Window, cx: &Context<Desktop>
 }
 
 pub(super) fn cancel(generation: u64, cx: &App) {
-    if cx
-        .global::<AppTermination>()
-        .0
-        .borrow_mut()
-        .cancel(generation)
-    {
+    let state = cx.global::<AppTermination>().clone();
+    if state.0.borrow_mut().cancel(generation) {
         cx.foreground_executor()
-            .spawn(async { termination::reply(false) })
+            .spawn(async move { state.reply_cancel() })
             .detach();
     }
 }

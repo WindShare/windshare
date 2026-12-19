@@ -1,12 +1,32 @@
 use super::*;
 
 #[test]
-fn native_requests_share_one_decision_and_can_be_cancelled() {
+fn startup_never_defers_to_an_unbound_window() {
     let mut state = Termination::default();
+    assert_eq!(state.request(0), Request::Cancel);
+    assert!(!state.begin_join());
+}
+
+#[test]
+fn window_quit_takes_over_an_unsent_native_cancellation() {
+    let mut state = Termination::Running;
+    assert_eq!(state.request(1), Request::Notify);
+    assert!(state.cancel(1));
+    assert!(state.begin_join());
+    assert!(!state.finish_cancel());
+    assert_eq!(state.finish_join(), Some(Completion::Reply));
+}
+
+#[test]
+fn native_requests_share_one_decision_and_can_be_cancelled() {
+    let mut state = Termination::Running;
     assert_eq!(state.request(1), Request::Notify);
     assert_eq!(state.request(1), Request::Defer);
     assert!(state.cancel(1));
     assert!(!state.cancel(1));
+    assert_eq!(state.request(2), Request::Defer);
+    assert!(state.finish_cancel());
+    assert!(!state.finish_cancel());
     assert_eq!(state, Termination::Running);
     assert_eq!(state.request(2), Request::Notify);
     assert!(!state.cancel(1));
@@ -15,7 +35,7 @@ fn native_requests_share_one_decision_and_can_be_cancelled() {
 
 #[test]
 fn native_confirmation_commits_one_join_before_replying() {
-    let mut state = Termination::default();
+    let mut state = Termination::Running;
     assert_eq!(state.request(1), Request::Notify);
     assert_eq!(state.finish_join(), None);
     assert!(state.begin_join());
@@ -29,7 +49,7 @@ fn native_confirmation_commits_one_join_before_replying() {
 
 #[test]
 fn window_quit_only_initiates_termination_if_appkit_is_not_already_waiting() {
-    let mut window = Termination::default();
+    let mut window = Termination::Running;
     assert!(window.begin_join());
     let mut overlapping = window;
     assert_eq!(window.finish_join(), Some(Completion::Quit));
