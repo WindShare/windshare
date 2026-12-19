@@ -59,6 +59,7 @@ fn request_with_foreground(
     foreground: ForegroundPresentation,
 ) -> Request {
     Request::Activate {
+        selection_feedback: SelectionFeedback::Window,
         config: windshare_activation::ConfigRequirement::Unspecified,
         instance: app.instance,
         activation: Activation::ShareSelection(intent),
@@ -74,6 +75,7 @@ fn config_conflicts_leave_existing_shares_and_foreground_untouched() {
     app.drain_pending();
     let generation = app.generation();
     let conflicting = |activation| Request::Activate {
+        selection_feedback: SelectionFeedback::Window,
         instance: app.instance,
         activation,
         config: windshare_activation::ConfigRequirement::File(
@@ -127,6 +129,7 @@ fn ipc_waits_for_the_window_without_taking_ownership_or_focus() {
     ));
     let show = || {
         app.receive(Request::Activate {
+            selection_feedback: SelectionFeedback::Window,
             instance: app.instance,
             activation: Activation::ShowWindow,
             foreground: ForegroundPresentation::Focus,
@@ -259,6 +262,7 @@ fn bounded_presentation_queue_rejects_before_ownership_but_accepts_retries_and_s
     // remains available even when the share queue is full.
     assert!(matches!(
         app.receive(Request::Activate {
+            selection_feedback: SelectionFeedback::Window,
             config: windshare_activation::ConfigRequirement::Unspecified,
             instance: app.instance,
             activation: Activation::ShowWindow,
@@ -291,6 +295,7 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
     assert_eq!(owner.0.lock().unwrap().selections.len(), 1);
     assert!(matches!(
         app.receive(Request::Activate {
+            selection_feedback: SelectionFeedback::Window,
             config: windshare_activation::ConfigRequirement::Unspecified,
             instance: IntentId::new(),
             activation: Activation::ShowWindow,
@@ -301,6 +306,7 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
     ));
     assert!(matches!(
         app.receive(Request::Activate {
+            selection_feedback: SelectionFeedback::Window,
             config: windshare_activation::ConfigRequirement::Unspecified,
             instance: IntentId::new(),
             activation: Activation::ShareSelection(intent()),
@@ -363,6 +369,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
     ));
     assert!(matches!(
         app.receive(Request::Activate {
+            selection_feedback: SelectionFeedback::Window,
             config: windshare_activation::ConfigRequirement::Unspecified,
             instance: app.instance,
             activation: Activation::ShowWindow,
@@ -372,6 +379,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
     ));
     assert!(matches!(
         app.receive(Request::Activate {
+            selection_feedback: SelectionFeedback::Window,
             config: windshare_activation::ConfigRequirement::Unspecified,
             instance: app.instance,
             activation: Activation::ShowWindow,
@@ -399,6 +407,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
     let tok1_again = ActivationToken::parse("tok-1b").unwrap();
     assert!(matches!(
         app.receive(Request::Activate {
+            selection_feedback: SelectionFeedback::Window,
             config: windshare_activation::ConfigRequirement::Unspecified,
             instance: app.instance,
             activation: Activation::ShowWindow,
@@ -590,6 +599,40 @@ fn selection_errors_preserve_interactions_and_follow_the_activation_owner() {
     assert!(app.state.lock().unwrap().presented.is_empty());
     assert!(owner.0.lock().unwrap().selections.is_empty());
     assert!(app.commit_shutdown(0));
+}
+
+#[test]
+fn handoff_returns_selection_failure_before_the_next_share_can_clear_it() {
+    let (app, owner) = running_application();
+    let handoff = |intent| Request::Activate {
+        instance: app.instance,
+        config: windshare_activation::ConfigRequirement::Unspecified,
+        activation: Activation::ShareSelection(intent),
+        foreground: ForegroundPresentation::Focus,
+        selection_feedback: SelectionFeedback::Sender,
+    };
+    let error = SelectionError::RequestTooLarge;
+    owner.0.lock().unwrap().forced_error = Some(AdmissionError::InvalidSelection(error));
+    let rejected = app.receive(handoff(intent()));
+    assert!(app.updates.is_empty());
+    assert_eq!(app.generation(), 0);
+
+    // Simulate consecutive IPC calls before the window can drain either request.
+    owner.0.lock().unwrap().forced_error = None;
+    let valid = intent();
+    let id = valid.id;
+    let accepted = app.receive(handoff(valid));
+    assert!(matches!(rejected, Reply::InvalidSelection { error: reason } if reason == error));
+    assert!(matches!(accepted, Reply::Accepted { instance } if instance == app.instance));
+    assert_eq!(app.generation(), 1);
+    assert_eq!(
+        app.drain_pending(),
+        PendingPresentations {
+            shares: vec![id.to_string()],
+            error: None,
+            foreground: Some(ForegroundRequest::Focus),
+        }
+    );
 }
 
 #[test]

@@ -76,7 +76,9 @@ fn select_runtime_notices_suppresses_only_matching_config_failure() {
     assert_eq!(
         select_runtime_notices(
             Some(&command_error),
-            &Connection::Closed(Err("host closed".into())),
+            &Connection::Closed(Err(windshare_host::HostFailure::ReleaseUnconfirmed(
+                "host closed".into()
+            ))),
             Some(&empty_env),
             Language::English,
         ),
@@ -92,7 +94,9 @@ fn select_runtime_notices_keeps_closed_host_visible_ahead_of_command_error() {
     let command_error = failure_with(empty_env_config());
     let notices = select_runtime_notices(
         Some(&command_error),
-        &Connection::Closed(Err("host closed".into())),
+        &Connection::Closed(Err(windshare_host::HostFailure::ReleaseUnconfirmed(
+            "host closed".into(),
+        ))),
         None,
         Language::English,
     );

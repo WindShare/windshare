@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
 };
-use windshare_activation::{IntentId, IntentValidationError, ShareIntent};
+use windshare_activation::{IntentId, SelectionError, ShareIntent};
 
 /// Structured rejection returned when the host refuses to admit a share operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,38 +82,6 @@ impl std::fmt::Display for RepeatError {
 }
 
 impl std::error::Error for RepeatError {}
-
-/// Repeating these paths cannot succeed. No share operation owns them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SelectionError {
-    Intent(IntentValidationError),
-    NonUnicodePath,
-    RequestTooLarge,
-}
-
-impl SelectionError {
-    pub const fn reason(self) -> &'static str {
-        match self {
-            Self::Intent(error) => error.reason(),
-            Self::NonUnicodePath => "non_unicode_path",
-            Self::RequestTooLarge => "share_selection_too_large",
-        }
-    }
-}
-
-impl std::fmt::Display for SelectionError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Intent(error) => error.fmt(formatter),
-            Self::NonUnicodePath => formatter.write_str(
-                "A selected path cannot be represented as Unicode. Rename the file or folder and try again.",
-            ),
-            Self::RequestTooLarge => formatter.write_str(
-                "The share request is too large. Select fewer files or folders and try again.",
-            ),
-        }
-    }
-}
 
 impl Controller {
     /// Owns each valid selection once, even if a full queue requires a later retry.

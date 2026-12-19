@@ -44,8 +44,9 @@ func (f *fakeShare) CancelBeforeReady() bool {
 	f.signal()
 	return true
 }
-func (f *fakeShare) StopShare() { f.stop(engine.ShareStopped) }
-func (f *fakeShare) signal()    { close(f.changed); f.changed = make(chan struct{}) }
+func (f *fakeShare) StopShare()       { f.stop(engine.ShareStopped) }
+func (f *fakeShare) StopForShutdown() { f.stop(engine.ApplicationClosed) }
+func (f *fakeShare) signal()          { close(f.changed); f.changed = make(chan struct{}) }
 func (f *fakeShare) stop(reason engine.StopReason) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

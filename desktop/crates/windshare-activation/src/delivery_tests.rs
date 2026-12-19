@@ -68,6 +68,7 @@ struct FakeState {
     spawned_launches: Vec<(PathBuf, bool)>,
     spawned_tokens: Vec<Option<ActivationToken>>,
     activate_foregrounds: Vec<ForegroundPresentation>,
+    selection_feedback: Vec<SelectionFeedback>,
     connect_allow_foreground: Vec<bool>,
     foreground_after_spawn: ForegroundPresentation,
     spawn_outcomes: VecDeque<VecDeque<Option<ExitOutcome>>>,
@@ -163,8 +164,10 @@ impl Transport for FakeTransport {
                     foreground,
                     config,
                     activation,
+                    selection_feedback,
                 } => {
                     let mut state = state_arc.lock().unwrap();
+                    state.selection_feedback.push(selection_feedback);
                     state.activate_foregrounds.push(foreground);
                     state.activate_attempts += 1;
                     assert_eq!(instance, state.instance, "must probe the new owner");
@@ -265,6 +268,7 @@ fn base_state(owner_running: bool) -> FakeState {
         spawned_launches: Vec::new(),
         spawned_tokens: Vec::new(),
         activate_foregrounds: Vec::new(),
+        selection_feedback: Vec::new(),
         connect_allow_foreground: Vec::new(),
         foreground_after_spawn: ForegroundPresentation::AlreadyHandled,
         spawn_outcomes: VecDeque::new(),
@@ -276,6 +280,57 @@ fn base_state(owner_running: bool) -> FakeState {
         lost_receipts: 0,
         accepted: Vec::new(),
     }
+}
+
+impl FakeTransport {
+    fn forward(
+        &self,
+        session: &mut DeliverySession<FakeProcess>,
+        activation: &Activation,
+    ) -> Result<(), DeliveryError> {
+        session.deliver(
+            self,
+            activation,
+            None,
+            OwnerLaunch::new(Path::new("windshare")),
+            &ConfigRequirement::Unspecified,
+        )
+    }
+}
+
+#[test]
+fn one_session_preserves_separate_drop_receipts_and_a_shared_deadline() {
+    let transport = FakeTransport {
+        state: Arc::new(Mutex::new(FakeState {
+            make_running_after_spawn: true,
+            ..base_state(false)
+        })),
+    };
+    let mut session = DeliverySession::new(
+        Instant::now() + Duration::from_secs(1),
+        Duration::ZERO,
+        SelectionFeedback::Sender,
+    );
+    let requests = [
+        sample_activation(),
+        sample_activation(),
+        Activation::ShowWindow,
+    ];
+    for request in &requests {
+        transport.forward(&mut session, request).unwrap();
+    }
+    session.deadline = Instant::now();
+    assert!(
+        transport
+            .forward(&mut session, &sample_activation())
+            .is_err()
+    );
+    let state = transport.state.lock().unwrap();
+    assert_eq!(state.spawned_launches.len(), 1);
+    assert_eq!(
+        state.accepted,
+        requests.map(|request| (state.instance, request))
+    );
 }
 
 #[test]
@@ -584,6 +639,7 @@ fn oversized_selection_fails_before_launching_an_owner_or_handing_off_its_token(
         instance,
         activation,
         config,
+        selection_feedback: SelectionFeedback::Window,
         foreground: ForegroundPresentation::AlreadyHandled,
     })
     .unwrap();
@@ -648,6 +704,7 @@ fn lost_receipt_retries_the_same_intent_in_the_same_session() {
     deliver_without_backoff(&transport, &activation).unwrap();
 
     let state = transport.state.lock().unwrap();
+    assert_eq!(state.selection_feedback, [SelectionFeedback::Window; 2]);
     assert_eq!(
         state.accepted,
         [
@@ -679,8 +736,8 @@ fn lost_share_receipt_prevents_handoff_when_the_original_owner_stops_accepting()
         };
         let result = deliver_without_backoff(&transport, &share);
         assert_eq!(
-            result.unwrap_err().to_string(),
-            delivery_error(&share, DeliveryFailure::AcceptanceUnconfirmed)
+            result.unwrap_err().downcast_ref::<MissingReceipt>(),
+            Some(&MissingReceipt::Share)
         );
         let state = transport.state.lock().unwrap();
         assert_eq!(state.accepted, [(original, share)]);
@@ -939,4 +996,104 @@ fn cold_start_forwards_owner_launch_executable_and_compact_flag() {
             vec![(PathBuf::from("/opt/windshare"), compact)]
         );
     }
+}
+
+#[test]
+fn rejection_of_a_retry_cannot_disprove_earlier_acceptance() {
+    let error = crate::SelectionError::RequestTooLarge;
+    for reply in [
+        Reply::Rejected {
+            message: "owner changed".into(),
+        },
+        Reply::InvalidSelection { error },
+    ] {
+        for lost_receipts in [0, 1] {
+            let transport = FakeTransport {
+                state: Arc::new(Mutex::new(FakeState {
+                    lost_receipts,
+                    owner_behavior: OwnerBehavior::ExitOnActivate(reply.clone()),
+                    ..base_state(true)
+                })),
+            };
+            let mut session = DeliverySession::new(
+                Instant::now() + Duration::from_secs(1),
+                Duration::ZERO,
+                SelectionFeedback::Sender,
+            );
+            let failure = transport
+                .forward(&mut session, &sample_activation())
+                .unwrap_err();
+            match (&reply, lost_receipts, failure) {
+                (_, 1, DeliveryError::Unconfirmed(MissingReceipt::Share))
+                | (Reply::Rejected { .. }, 0, DeliveryError::Rejected(_)) => {}
+                (Reply::InvalidSelection { .. }, 0, DeliveryError::InvalidSelection(reason)) => {
+                    assert_eq!(reason, error);
+                }
+                other => panic!("unexpected delivery outcome: {other:?}"),
+            }
+            let state = transport.state.lock().unwrap();
+            assert_eq!(
+                state.selection_feedback,
+                vec![SelectionFeedback::Sender; lost_receipts as usize + 1]
+            );
+            assert_eq!(state.accepted.len(), lost_receipts as usize);
+            assert_eq!(state.spawned_launches, vec![]);
+            drop(state);
+        }
+    }
+}
+
+#[test]
+fn lost_receipt_timeout_preserves_the_recovery_action_at_launch() {
+    for (activation, expected) in [
+        (
+            share_activation(EntrySource::CommandLine),
+            MissingReceipt::Share,
+        ),
+        (
+            share_activation(EntrySource::FileManager),
+            MissingReceipt::Share,
+        ),
+        (
+            share_activation(EntrySource::ShareTarget),
+            MissingReceipt::Share,
+        ),
+        (Activation::ShowWindow, MissingReceipt::Window),
+    ] {
+        let transport = FakeTransport {
+            state: Arc::new(Mutex::new(FakeState {
+                lost_receipts: 1,
+                ..base_state(true)
+            })),
+        };
+        // Exhaust the budget at the first backoff without sleeping or stopping the owner.
+        let budget = Duration::from_secs(1);
+        let error = deliver_with_options(
+            &transport,
+            &activation,
+            None,
+            OwnerLaunch::new(Path::new("windshare")),
+            &ConfigRequirement::Unspecified,
+            budget,
+            budget,
+        )
+        .unwrap_err();
+        let presented: &dyn std::error::Error = error.as_ref();
+        assert_eq!(presented.downcast_ref::<MissingReceipt>(), Some(&expected));
+        let state = transport.state.lock().unwrap();
+        assert!(state.owner_running);
+        assert_eq!(state.accepted, [(state.instance, activation)]);
+    }
+}
+
+#[test]
+fn timeout_before_delivery_is_safe_to_retry() {
+    let transport = FakeTransport {
+        state: Arc::new(Mutex::new(base_state(true))),
+    };
+    let mut session =
+        DeliverySession::new(Instant::now(), Duration::ZERO, SelectionFeedback::Sender);
+    let result = transport.forward(&mut session, &sample_activation());
+    assert!(matches!(result, Err(DeliveryError::NotSubmitted(_))));
+    assert_eq!(transport.state.lock().unwrap().activate_attempts, 0);
 }

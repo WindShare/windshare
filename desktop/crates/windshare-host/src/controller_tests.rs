@@ -158,7 +158,9 @@ fn closed_host_missing_source_and_share_limit_return_typed_admission_errors() {
     );
 
     closed_controller.shared.update(|draft| {
-        draft.set_connection(Connection::Closed(Err("host exited".into())));
+        draft.set_connection(Connection::Closed(Err(
+            crate::HostFailure::ReleaseUnconfirmed("host exited".into()),
+        )));
     });
     assert_eq!(
         closed_controller.create(intent("after-host-closed")),

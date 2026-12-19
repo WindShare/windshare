@@ -4,7 +4,13 @@ pub use config::{ConfigConflict, ConfigRequirement};
 #[cfg(target_os = "macos")]
 mod exit_watch;
 #[cfg(target_os = "macos")]
+mod handoff;
+#[cfg(target_os = "macos")]
 mod launch_services;
+#[cfg(target_os = "macos")]
+pub use handoff::DockHandoff;
+#[cfg(target_os = "macos")]
+pub use notify::{report_handoff_failure, set_handoff_badge};
 #[cfg(target_os = "macos")]
 pub(crate) mod notify;
 #[cfg(target_os = "macos")]
@@ -19,6 +25,8 @@ pub mod services;
 mod startup;
 #[cfg(any(target_os = "macos", test))]
 pub use startup::FailureEndpoint;
+#[cfg(all(target_os = "macos", feature = "window"))]
+pub mod termination;
 #[cfg(all(target_os = "macos", feature = "window"))]
 pub(crate) mod window;
 
@@ -36,6 +44,13 @@ pub use secondary::forward_bundle_launch;
 fn short_runtime_directory() -> std::path::PathBuf {
     let uid = crate::unix::scope::current_euid();
     std::path::Path::new("/private/tmp").join(format!("windshare-runtime-{uid}"))
+}
+
+/// Each drop keeps its original selection boundary until delivery.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DockRequest {
+    Reopen,
+    OpenUrls(Vec<String>),
 }
 
 /// A macOS file selection is accepted or rejected as a whole.

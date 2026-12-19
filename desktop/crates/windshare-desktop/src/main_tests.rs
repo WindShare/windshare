@@ -12,18 +12,12 @@ fn failure_dialog_decouples_diagnostic_commands_from_runtime_environment() {
         kind,
         error,
     };
-    let launch = desktop(
-        LaunchKind::UserFacing,
-        RunError::Launch("host unavailable".into()),
-    );
+    let launch = desktop(LaunchKind::UserFacing, RunError::launch("host unavailable"));
     assert!(launch.should_show_dialog(false, false));
     assert!(!launch.should_show_dialog(false, true));
     assert_eq!(launch.should_show_dialog(true, false), cfg!(windows));
 
-    let diagnostic = desktop(
-        LaunchKind::Diagnostic,
-        RunError::Launch("probe failed".into()),
-    );
+    let diagnostic = desktop(LaunchKind::Diagnostic, RunError::launch("probe failed"));
     let shutdown = desktop(
         LaunchKind::UserFacing,
         RunError::Shutdown("cleanup failed".into()),
@@ -38,7 +32,7 @@ fn failure_dialog_decouples_diagnostic_commands_from_runtime_environment() {
 fn installed_cli_never_waits_for_a_dialog_on_startup_errors() {
     for reason in [CliLauncher::Wrapper, CliLauncher::ExternalSymlink] {
         let failure = MainError::Run {
-            error: RunError::Launch("scope unavailable".into()),
+            error: RunError::launch("scope unavailable"),
             reporter: StartupReporter::Local(LaunchOrigin::InstalledCli(reason)),
             kind: LaunchKind::UserFacing,
         };

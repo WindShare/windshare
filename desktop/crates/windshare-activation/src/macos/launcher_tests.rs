@@ -1,7 +1,7 @@
-use super::{Scope, bundle::CLI_LAUNCH_ENV, exit_watch::ExitWatch};
+use super::{DockHandoff, DockRequest, Scope, bundle::CLI_LAUNCH_ENV, exit_watch::ExitWatch};
 use crate::{
-    Activation, EntrySource, InstallChannel, IntentId, Phase, Reply, Request, Server,
-    transport::Channel, unix::socket::Connection,
+    Activation, DeliveryError, EntrySource, InstallChannel, IntentId, Phase, Reply, Request,
+    Server, launch::StartupFailure, transport::Channel, unix::socket::Connection,
 };
 use block2::RcBlock;
 use objc2::rc::autoreleasepool;
@@ -104,6 +104,26 @@ impl StagedApp {
         }
     }
 
+    fn verify_idle_quit(&self, scope: &Scope, root: &Path) {
+        let mut launch = launcher(root, "windshare-cli-wrapper");
+        launch.env("WINDSHARE_CONFIG_FILE", SETTINGS);
+        invoke(launch, 0, STARTUP_LIMIT);
+        let (pid, _) = probe(scope);
+        self.verify_owner(pid);
+        let app = self.processes().pop().unwrap();
+        let mut watch = ExitWatch::attach(app.processIdentifier());
+        assert!(app.terminate(), "could not request normal termination");
+        let deadline = Instant::now() + EARLY_EXIT_LIMIT;
+        while !watch.exited() {
+            assert!(Instant::now() < deadline, "idle owner did not quit");
+            thread::sleep(POLL_INTERVAL);
+        }
+        assert!(
+            scope.elect().unwrap().is_some(),
+            "idle owner retained its lock"
+        );
+    }
+
     fn processes(&self) -> Vec<objc2::rc::Retained<NSRunningApplication>> {
         let id = NSString::from_str(InstallChannel::Development.desktop_app_id());
         NSRunningApplication::runningApplicationsWithBundleIdentifier(&id)
@@ -166,6 +186,24 @@ fn verify_startup_failure(app: &StagedApp, scope: &Scope, root: &Path) {
     assert!(
         message.contains(&*scope.socket.to_string_lossy()),
         "{message}"
+    );
+
+    // Use the same broken listener for a retiring desktop. An exit or timeout
+    // alone would not prove that the successor returned the actual cause.
+    let mut dock = DockHandoff::for_executable(
+        scope.clone(),
+        app.0.join("Contents/MacOS/windshare"),
+        true,
+        Instant::now() + EARLY_EXIT_LIMIT,
+    )
+    .unwrap();
+    let Err(DeliveryError::NotSubmitted(error)) = dock.deliver(DockRequest::Reopen) else {
+        panic!("the successor cannot accept requests without a listener");
+    };
+    assert!(
+        matches!(error.downcast_ref(), Some(StartupFailure::Listener(detail))
+        if detail.contains(&*scope.socket.to_string_lossy())),
+        "{error:#}"
     );
 
     // Receiving the cause alone is insufficient if the app still waits on a modal.
@@ -332,6 +370,7 @@ fn packaged_cli_handoff() {
     let app = StagedApp(bundle);
     verify_secondary_bundle_launch(&app, &scope, &root);
     verify_startup_failure(&app, &scope, &root);
+    app.verify_idle_quit(&scope, &root);
     let mut cold = launcher(&root, "windshare-cli-wrapper");
     cold.env("WINDSHARE_CONFIG_FILE", SETTINGS)
         .args(["--live-share", SELECTION]);

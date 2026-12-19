@@ -1,6 +1,8 @@
 mod channel;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod delivery;
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+pub use delivery::{DeliveryError, MissingReceipt};
 mod file_url;
 #[cfg(any(windows, target_os = "linux"))]
 mod handoff;
@@ -21,7 +23,9 @@ mod unix;
 pub mod windows;
 
 pub use channel::InstallChannel;
-pub use intent::{EntrySource, IntentId, IntentValidationError, MAX_SELECTED_ROOTS, ShareIntent};
+pub use intent::{
+    EntrySource, IntentId, IntentValidationError, MAX_SELECTED_ROOTS, SelectionError, ShareIntent,
+};
 pub use macos::ConfigRequirement;
 pub use platform::{
     DispatchHandoff, InstanceOwner, OwnerLaunch, Scope, Server, deliver, receive_dispatch,
