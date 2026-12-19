@@ -11,6 +11,7 @@ import (
 	"time"
 
 	pion "github.com/pion/webrtc/v4"
+	"github.com/windshare/windshare/connectivity/hoststun"
 	"github.com/windshare/windshare/connectivity/iceconfig"
 )
 
@@ -22,7 +23,7 @@ func (p lifecycleProbe) DiscoverXORMappedAddr(ctx context.Context, local netip.A
 
 // Pion stays idle. Driving its registered input directly allows synctest to
 // place cancellation between an actual probe's final socket access and return.
-func lifecyclePeer(t *testing.T, probe hostPortDiscovery) *Connection {
+func lifecyclePeer(t *testing.T, probe hoststun.Binding) *Connection {
 	t.Helper()
 	pc, err := pion.NewPeerConnection(pion.Configuration{})
 	if err != nil {
@@ -64,7 +65,7 @@ func TestHostPortSTUNTimeoutCompletesGathering(t *testing.T) {
 		if len(events) != 0 {
 			t.Fatal("gathering completed before the probe settled")
 		}
-		time.Sleep(hostSTUNTimeout)
+		time.Sleep(hoststun.Timeout)
 		if err := <-stopped; !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal(err)
 		}

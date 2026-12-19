@@ -219,7 +219,7 @@ func NewFactory(config Config) (*Factory, error) {
 		config.TURNCapacity = turnsession.NewCapacity()
 	}
 	factory := &Factory{
-		trace: config.Trace, turnPeers: openTURNPeer, turnCapacity: config.TURNCapacity, turnProvider: config.TURNProvider,
+		trace: config.Trace, turnPeers: newTURNPeerFactory(config.Native), turnCapacity: config.TURNCapacity, turnProvider: config.TURNProvider,
 		native:        config.Native,
 		configuration: config.Configuration, peerConnections: config.PeerConnections,
 		dataChannels:      config.DataChannels,

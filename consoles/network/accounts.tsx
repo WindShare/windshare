@@ -7,6 +7,7 @@ import { sharedCopy } from '../ui/locales'
 import { useCopy, useLocale } from '../ui/use-locale'
 import { ValidatedForm } from '../ui/ValidatedForm'
 import type { AuthorityClient } from './api'
+import { DAY_MS, utcDate } from './accounting-day'
 import { accountFromFragment, decode, directlyBlocked, encode } from './identity'
 import { networkCopy } from './locales'
 import { identityErrors } from './locales/identity'
@@ -14,13 +15,8 @@ import type { AccountDetails, AccountPage, Blocks, Snapshot } from './model'
 import { useListNavigation } from './list-navigation'
 import { DirectBlock, type AccessProps } from './blocks'
 
-const DAY_MS = 86_400_000
 const SECONDS_PER_MINUTE = 60
 const SECONDS_PER_HOUR = 60 * SECONDS_PER_MINUTE
-
-function utcDate(day: number) {
-  return new Date(day * DAY_MS).toISOString().slice(0, 10)
-}
 
 function PriorityTime({ seconds }: { seconds: number }) {
   const { locale } = useLocale()

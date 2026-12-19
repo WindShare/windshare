@@ -92,8 +92,22 @@ func Load() (Config, error) {
 	return loadPath(path, origin, origin != OriginEnvironment)
 }
 
+// Inspect reads the saved sharing policy without performing transaction recovery.
+func Inspect() (Config, error) {
+	path, origin, err := configurationPath()
+	if err != nil {
+		return Config{}, err
+	}
+	data, err := statefile.InspectSettings(path)
+	return loadedConfig(path, origin, origin != OriginEnvironment, data, err)
+}
+
 func loadPath(path string, origin PathOrigin, missingAllowed bool) (Config, error) {
 	data, err := statefile.ReadSettings(context.Background(), path)
+	return loadedConfig(path, origin, missingAllowed, data, err)
+}
+
+func loadedConfig(path string, origin PathOrigin, missingAllowed bool, data []byte, err error) (Config, error) {
 	if missingAllowed && errors.Is(err, os.ErrNotExist) {
 		return emptyConfig(), nil
 	}

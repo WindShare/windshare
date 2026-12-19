@@ -1,10 +1,9 @@
 use crate::{
     Account, Authority, Credential, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier,
-    Profile, Rate, Registration, RegistrationOutcome, RegistrationPolicy, Session, Store,
-    StoredPassword,
+    Rate, Registration, RegistrationOutcome, RegistrationPolicy, Session, Store, StoredPassword,
     admission::{ThrottleTarget, WorkIssuance},
     password::invalid_credentials,
-    profile::email_owner_key,
+    profile::{StoredProfile, email_owner_key},
     store::{key, load, save},
 };
 use anyhow::{Result, ensure};
@@ -141,7 +140,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let mode = admission.mode();
         let existing_owner = admission
             .verified_email()
-            .map(|(_, canonical)| self.email_owner(canonical))
+            .map(|mailbox| self.email_owner(mailbox))
             .transpose()?
             .flatten();
         if let Some(existing_id) = existing_owner {
@@ -171,14 +170,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
             created_at: self.environment.now(),
             username: None,
             password: None,
-            profile: Profile {
+            profile: StoredProfile {
                 revision: u64::from(verified_email.is_some()),
-                email: verified_email.as_ref().map(|email| email.address.clone()),
-                ..Profile::default()
+                email: verified_email,
+                ..StoredProfile::default()
             },
         };
-        if let Some(email) = &verified_email {
-            save(&mut self.store, &email_owner_key(&email.canonical), &id)?;
+        if let Some(mailbox) = &account.profile.email {
+            save(&mut self.store, &email_owner_key(mailbox), &id)?;
         }
         save(&mut self.store, &key("account", &id), &account)?;
         // Registration order is immutable, while accounts are updated only on login/profile edits.

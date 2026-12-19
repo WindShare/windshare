@@ -16,37 +16,49 @@
 .fleet-overview > div { align-content: end; padding-inline: clamp(.8rem, 1.4vw, 1.25rem); }
 .fleet-overview dd { overflow-wrap: anywhere; }
 .heartbeat-total { font-size: .7em; color: var(--muted); }
-.service-activity {
+.fleet-breakdown {
   --inset: clamp(.8rem, 1.6vw, 1.25rem);
   font-size: .84rem; font-variant-numeric: tabular-nums;
 }
-.fleet-overview + .service-activity { border-top: 1px solid var(--line); }
-.service-activity summary {
+.fleet-breakdown:not(:first-child) { border-top: 1px solid var(--line); }
+.fleet-breakdown summary {
   display: flex; align-items: baseline; flex-wrap: wrap; gap: .45rem clamp(1rem, 3vw, 2rem);
   min-height: 2.8rem; padding: .75rem var(--inset); color: var(--muted); cursor: pointer;
   list-style: none; border-radius: var(--radius); transition: background-color .15s var(--ease);
 }
-.service-activity summary::-webkit-details-marker { display: none; }
-.service-activity summary:hover { background: var(--surface-hover); }
-.service-activity summary:focus-visible { outline-offset: -2px; }
-.service-activity summary strong { margin-inline-start: .18rem; font-weight: 610; color: var(--ink); }
-.service-activity .activity-title { margin-inline-end: auto; }
-.service-activity .activity-title strong { margin-inline: 0 .45rem; }
-.service-activity .icon { align-self: center; transition: transform .15s var(--ease); }
-.service-activity[open] .icon { transform: rotate(180deg); }
-.service-activity [data-errors="true"], .service-activity [data-errors="true"] strong { color: var(--error-ink); font-weight: 610; }
-.activity-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; padding: 0 var(--inset) 1rem; }
-.activity-table :is(td, th) { padding: .45rem .75rem; text-align: end; font-size: .82rem; overflow-wrap: anywhere; }
-.activity-table th:first-child { text-align: start; }
-.activity-table thead th:first-child { border-start-start-radius: .55rem; }
-.activity-table thead th:last-child { border-start-end-radius: .55rem; }
+.fleet-breakdown summary::-webkit-details-marker { display: none; }
+.fleet-breakdown summary:hover { background: var(--surface-hover); }
+.fleet-breakdown summary:focus-visible { outline-offset: -2px; }
+.fleet-breakdown summary strong { margin-inline-start: .18rem; font-weight: 610; color: var(--ink); }
+.fleet-breakdown .breakdown-title { margin-inline-end: auto; }
+.fleet-breakdown .breakdown-title strong { margin-inline: 0 .45rem; }
+.fleet-breakdown summary > .icon { align-self: center; transition: transform .15s var(--ease); }
+.fleet-breakdown[open] summary > .icon { transform: rotate(180deg); }
+.fleet-breakdown [data-errors="true"], .fleet-breakdown [data-errors="true"] strong { color: var(--error-ink); font-weight: 610; }
+.breakdown-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; padding: 0 var(--inset) 1rem; }
+.breakdown-table :is(td, th) { padding: .45rem .75rem; text-align: end; font-size: .82rem; overflow-wrap: anywhere; }
+.breakdown-table th:first-child { text-align: start; }
+.breakdown-table thead th:first-child { border-start-start-radius: .55rem; }
+.breakdown-table thead th:last-child { border-start-end-radius: .55rem; }
+.usage-table td > div { display: flex; align-items: center; justify-content: end; gap: 1rem; }
+.usage-table svg { flex: 1; min-width: 0; height: .4rem; fill: var(--accent); background: var(--surface-muted); border-radius: .2rem; }
+.usage-table .byte-value { min-width: 11ch; }
+.usage-table th:first-child, .usage-table td:last-child { width: 22%; }
+@media (max-width: 36rem) {
+  .usage-table :is(th, td) { padding-inline: .24rem; font-size: .79rem; }
+  .usage-table svg { display: none; }
+  .usage-table th:first-child, .usage-table td:last-child { width: auto; }
+}
+.zone-status { display: inline-flex; align-items: center; gap: .32rem; flex-wrap: wrap; }
+.zone-status[data-gap="true"], .zone-status[data-gap="true"] strong { color: var(--warning-ink); }
+.zone-coverage .egress-unit { font-size: .92em; }
 .activity-directory:empty { display: none; }
 .activity-directory { display: flex; flex-wrap: wrap; gap: .4rem 1.6rem; border-top: 1px solid var(--line); padding-top: .8rem; color: var(--muted); }
 .activity-directory time { color: var(--ink); margin-inline-start: .3rem; }
 @media (max-width: 52rem) {
-  .service-activity summary { display: grid; grid-template-columns: 1fr 1fr; gap: .28rem .75rem; font-size: .8rem; }
-  .service-activity .activity-title { grid-column: 1/-1; grid-row: 1; margin-inline-end: 1.4rem; }
-  .service-activity .icon { grid-row: 1; grid-column: 2; justify-self: end; }
+  .fleet-breakdown summary { display: grid; grid-template-columns: 1fr 1fr; gap: .28rem .75rem; font-size: .8rem; }
+  .fleet-breakdown .breakdown-title { grid-column: 1/-1; grid-row: 1; margin-inline-end: 1.4rem; }
+  .fleet-breakdown summary > .icon { grid-row: 1; grid-column: 2; justify-self: end; }
 }
 @media (max-width: 46rem) {
   .activity-table, .activity-table tbody { display: block; }
@@ -56,6 +68,17 @@
   .activity-table td:nth-child(2) { text-align: end; }
   .activity-table td[data-empty="true"] { display: none; }
   .activity-table td::before { content: attr(data-label); margin-inline-end: .35rem; color: var(--muted); font-weight: 400; }
+  /* Transpose the zone heading and five metrics so narrow screens can share the labels. */
+  .zone-table { display: grid; grid-auto-flow: column; grid-template-rows: repeat(6, auto); grid-auto-columns: minmax(0, 1fr); }
+  .zone-table :is(thead, tbody, tr) { display: contents; }
+  .zone-table :is(th, td) { padding: .3rem .2rem; font-size: .79rem; border: 0; text-align: end; }
+  .zone-table thead th { position: static; background: none; text-align: start; font-weight: 450; }
+  .zone-table tr > :first-child { text-align: end; border-bottom: 1px solid var(--line); }
+  .zone-table thead th:first-child { text-align: start; }
+}
+@media (max-width: 24rem) {
+  .zone-coverage .zone-status { grid-column: 1/-1; }
+  .zone-coverage .zone-status strong { margin-inline-start: auto; }
 }
 .egress-unit { font-size: .52em; font-weight: 500; color: var(--muted); }
 .node-egress { font-variant-numeric: tabular-nums; }

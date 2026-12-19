@@ -101,6 +101,7 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"deadline", relayset.ErrReceiverWaitExpired, FailureDeadline},
 		{"network runtime", networkruntime.ErrUnavailable, FailureNetworkUnavailable},
 		{"receiver unavailable", relayset.ErrReceiverUnavailable, FailureRelayNotFound},
+		{"alias unresolved at join expiry", errors.Join(relayset.ErrReceiverUnavailable, networkruntime.ErrAliasUnresolved), FailureRelayAliasUnresolved},
 		{"share stopped", relayset.ErrReceiverShareStopped, FailureShareStopped},
 		{"receiver auth", relayset.ErrReceiverAuthentication, FailureSessionFailed},
 		{"per-endpoint descriptor auth stays session failed", errors.Join(relayset.ErrReceiverAuthentication, liveshare.ErrDescriptorAuthentication), FailureSessionFailed},

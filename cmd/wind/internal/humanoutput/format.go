@@ -192,9 +192,19 @@ func failureMessage(failure engine.Failure) string {
 	return appendFailureSourcePath(message, failure)
 }
 
+func receiveFailureMessage(failure engine.Failure) string {
+	if failure.Code == engine.FailureRelayUnavailable && failure.RetryAfter < minHumanRetryAfter {
+		return "Could not connect to the share. Try again later."
+	}
+	return failureMessage(failure)
+}
+
 func commandFailureMessage(command CommandKind, failure engine.Failure) string {
 	if failure.Code == engine.FailureDestinationBinding {
 		return destinationBindingMessage(failure, command == CommandResumeRetry)
+	}
+	if command == CommandGet || command == CommandResumeRetry {
+		return receiveFailureMessage(failure)
 	}
 	message := failureMessage(failure)
 	if command == CommandShare {
@@ -243,6 +253,8 @@ func failureCause(failure engine.Failure) string {
 		return "The relay rejected the request."
 	case engine.FailureRelayUnavailable:
 		return "The relay is unavailable."
+	case engine.FailureRelayAliasUnresolved:
+		return "Could not connect to the share."
 	case engine.FailureRelayNotFound:
 		return "The share is not currently available."
 	case engine.FailureRelayStopped:
@@ -292,6 +304,8 @@ func failureRecoveryAdvice(code engine.FailureCode) string {
 		return "Sign in with " + command.Name + " account login <username> or retry later."
 	case engine.FailureAccountStorageError:
 		return "Check the file and its permissions. Back it up before making changes."
+	case engine.FailureRelayAliasUnresolved:
+		return "Try again later."
 	case engine.FailureRelayNotFound:
 		return "Retry the original link."
 	case engine.FailureOutputNoSpace:

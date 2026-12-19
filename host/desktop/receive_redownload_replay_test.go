@@ -72,8 +72,9 @@ func TestReceiveRedownloadReplayPreservesNewCheckpoint(t *testing.T) {
 		}
 		synctest.Wait()
 		rejected := Request{ID: "2", Command: "receive_redownload", OperationID: "dl"}
-		busy := app.execute(rejected).Error
-		if busy == nil {
+		refusal := app.execute(rejected)
+		busy := refusal.Error
+		if busy == nil || refusal.ReceiveBlocker == nil || refusal.ReceiveBlocker.StartedAttempt != 1 {
 			t.Fatal("redownload during a normal download should be rejected")
 		}
 		fail(oldID)
@@ -98,8 +99,12 @@ func TestReceiveRedownloadReplayPreservesNewCheckpoint(t *testing.T) {
 				t.Fatalf("replay %s changed the failed download or returned a stale snapshot: %+v", replay.ID, res)
 			}
 		}
-		if got := app.execute(rejected).Error; got == nil || got.Code != busy.Code || got.Message != busy.Message {
+		replay := app.execute(rejected)
+		if got := replay.Error; got == nil || got.Code != busy.Code || got.Message != busy.Message {
 			t.Fatalf("busy rejection changed on replay: got %+v, want %+v", got, busy)
+		}
+		if replay.ReceiveBlocker == nil || *replay.ReceiveBlocker != *refusal.ReceiveBlocker {
+			t.Fatalf("replay rebound failure to a later attempt: %+v, want %+v", replay.ReceiveBlocker, refusal.ReceiveBlocker)
 		}
 		mismatch := request
 		mismatch.Receive = &ReceiveInput{Connectivity: "p2p-only"}

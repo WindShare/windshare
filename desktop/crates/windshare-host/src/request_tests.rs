@@ -210,6 +210,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     assert!(open_wire.get("pending_id").is_none());
 
     let download = Command::ReceiveDownload {
+        origin: crate::DownloadOrigin::Direct,
         operation_id: "receive:7".into(),
         receive: crate::model::ReceiveWireInput {
             session_id: "rs:1".into(),
@@ -232,6 +233,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     assert!(dl_wire.get("pending_id").is_none());
 
     let nodes_download = Command::ReceiveDownload {
+        origin: crate::DownloadOrigin::Checked { revision: 12 },
         operation_id: "receive:8".into(),
         receive: crate::model::ReceiveWireInput {
             session_id: "rs:1".into(),
@@ -254,6 +256,8 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     assert!(!nodes_log.contains("01020304"));
     let nodes_wire = serde_json::to_value(&nodes_download).unwrap();
     assert!(nodes_wire.get("pending_id").is_none());
+    assert!(nodes_wire.get("origin").is_none());
+    assert!(nodes_wire["receive"].get("origin").is_none());
     assert_eq!(nodes_wire["receive"]["selection_mode"], "nodes");
     assert_eq!(
         nodes_wire["receive"]["include_directory_ids"],
@@ -287,7 +291,7 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
 
     let resume = Command::ReceiveResume {
         restart_checkpoint: Some("one-checkpoint".into()),
-        operation_id: "receive:7".into(),
+        launch: crate::TransferLaunch::from_receive("receive:7", "rs:2"),
         receive: Some(crate::model::ReceiveWireInput {
             connectivity: Some(crate::ReceiveConnectivity::RelayOnly),
             ..Default::default()
@@ -298,13 +302,17 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert_eq!(resume_fields.command, "receive_resume");
     assert_eq!(resume_fields.action, Some("relay-only"));
     let resume_wire = serde_json::to_value(&resume).unwrap();
-    assert_eq!(resume_wire["receive"]["connectivity"], "relay-only");
-    assert_eq!(resume_wire["restart_checkpoint"], "one-checkpoint");
-    assert!(resume_wire.get("pending_id").is_none());
+    assert_eq!(
+        resume_wire,
+        serde_json::json!({
+            "command": "receive_resume", "operation_id": "receive:7",
+            "restart_checkpoint": "one-checkpoint", "receive": { "connectivity": "relay-only" }
+        })
+    );
 
     let redownload = Command::ReceiveRedownload {
         discard: crate::DiscardIntent::allow_progress_loss("checkpoint".into()),
-        operation_id: "receive:7".into(),
+        launch: crate::TransferLaunch::from_receive("receive:7", "rs:2"),
         receive: Some(crate::model::ReceiveWireInput {
             connectivity: Some(crate::ReceiveConnectivity::P2pOnly),
             ..Default::default()
@@ -315,12 +323,14 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert_eq!(redownload_fields.command, "receive_redownload");
     assert_eq!(redownload_fields.action, Some("p2p-only"));
     let redownload_wire = serde_json::to_value(&redownload).unwrap();
-    assert_eq!(redownload_wire["receive"]["connectivity"], "p2p-only");
     assert_eq!(
-        redownload_wire["discard"]["receive_operation_id"],
-        "checkpoint"
+        redownload_wire,
+        serde_json::json!({
+            "command": "receive_redownload", "operation_id": "receive:7",
+            "receive": { "connectivity": "p2p-only" },
+            "discard": { "receive_operation_id": "checkpoint", "policy": "allow_progress_loss" }
+        })
     );
-    assert_eq!(redownload_wire["discard"]["policy"], "allow_progress_loss");
     let clear = Command::ReceiveDiscard {
         operation_id: "receive:7".into(),
         discard: crate::DiscardIntent::if_no_progress("checkpoint".into()),
@@ -328,7 +338,6 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     let wire = serde_json::to_value(clear).unwrap();
     assert_eq!(wire["discard"]["policy"], "if_no_progress");
     assert_eq!(wire["discard"]["receive_operation_id"], "checkpoint");
-    assert!(redownload_wire.get("pending_id").is_none());
 
     let dismiss_error = Command::ReceiveDismissPageError {
         receive: crate::model::ReceiveWireInput {
@@ -360,6 +369,7 @@ fn oversized_validation_tailors_failure_code_and_message_to_command_kind() {
     );
 
     let receive_download = Command::ReceiveDownload {
+        origin: crate::DownloadOrigin::Checked { revision: 13 },
         operation_id: "receive:1".into(),
         receive: crate::model::ReceiveWireInput {
             session_id: "rs:1".into(),

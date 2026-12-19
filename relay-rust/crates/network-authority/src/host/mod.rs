@@ -7,8 +7,10 @@ mod api;
 mod community;
 mod device_login;
 mod edge;
+mod endpoint;
 mod fetch;
 mod fleet;
+mod limits;
 mod mail;
 mod maintenance;
 mod routes;
@@ -16,7 +18,8 @@ mod storage;
 mod telemetry;
 use crate::{Authority, Environment, Fault, MailDisabled, PepperRing, Signing, WorkIssuance};
 use activity::{Activity, Outcome};
-use api::{Reply, Route};
+use api::Reply;
+use endpoint::Endpoint;
 use futures_util::StreamExt;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
@@ -74,8 +77,16 @@ struct Instance {
 }
 
 impl Instance {
-    fn report(&self) -> serde_json::Value {
-        serde_json::json!(self.activity.borrow().report(now_seconds()))
+    fn add_metrics(&self, snapshot: &mut serde_json::Value, database: &Database) {
+        let now = now_seconds();
+        snapshot["activity"] = serde_json::json!(self.activity.borrow().report(now));
+        snapshot["daily_relay_usage"] = match crate::usage::daily::report(database, now) {
+            Ok(days) => serde_json::json!(days),
+            Err(error) => {
+                tracing::warn!(event = "relay_usage_unavailable", %error, now);
+                serde_json::Value::Null
+            }
+        };
     }
 }
 
@@ -94,11 +105,15 @@ pub struct NetworkAuthority {
 }
 impl NetworkAuthority {
     pub(super) fn database(&self) -> anyhow::Result<Database> {
-        let database = Database::new(&self.state);
+        let mut database = Database::new(&self.state);
         if !self.schema_ready.get() {
             // Run table and index DDL once per DO instance outside rollbackable
             // transactions so online requests never run DDL or lose schema setup on abort.
             database.ensure_schema()?;
+            // A failed metrics bootstrap must not block login or ticket issuance.
+            if let Err(error) = crate::usage::daily::initialize(&mut database, now_seconds()) {
+                tracing::warn!(event = "relay_usage_initialization_failed", %error);
+            }
             // Bindings are immutable for this instance. Observe a rotation even
             // if the first request under the new sender never asks for email.
             if let Ok(mailer) = &self.mailer {
@@ -172,7 +187,7 @@ impl NetworkAuthority {
         })
     }
 
-    async fn handle(&self, mut request: Request, route: Route) -> Result<Reply> {
+    async fn handle(&self, mut request: Request, endpoint: Endpoint) -> Result<Reply> {
         let bytes = if request.method() == Method::Get {
             Vec::new()
         } else if let Some(bytes) = read_body(&mut request).await? {
@@ -180,30 +195,29 @@ impl NetworkAuthority {
         } else {
             return Response::error("request too large", 413).map(Reply::Standard);
         };
-        let action = match route {
-            Route::Email(route) => {
-                let context = routes::Context::new(&request, &self.env)?;
+        match endpoint {
+            Endpoint::Mail(route) => {
+                let context = routes::Context::new(&request, &self.env, endpoint)?;
                 return self
                     .email(route, context, &bytes)
                     .await
                     .map(Reply::Standard);
             }
-            Route::Fleet(route) => {
+            Endpoint::Fleet(route) => {
                 return self
                     .fleet(route, &request, &bytes)
                     .await
                     .map(Reply::Standard);
             }
-            Route::PostRequired => {
-                return Response::error("POST required", 405).map(Reply::Standard);
+            Endpoint::Discovery(_) | Endpoint::Community => {
+                return Response::error("not found", 404).map(Reply::Standard);
             }
-            Route::NotFound => return Response::error("not found", 404).map(Reply::Standard),
-            Route::Transaction(action) => action,
-        };
-        let context = routes::Context::new(&request, &self.env)?;
+            Endpoint::Admin(_) | Endpoint::Api(_) => {}
+        }
+        let context = routes::Context::new(&request, &self.env, endpoint)?;
         let instance = Rc::clone(&self.instance);
         match self.transact(move |authority, _| {
-            match routes::dispatch(authority, context, &bytes, action, &instance) {
+            match routes::dispatch(endpoint, authority, context, &bytes, &instance) {
                 Ok(response) => Ok(response),
                 Err(error) => {
                     if let Some(fault) = error.downcast_ref::<Fault>() {
@@ -215,7 +229,7 @@ impl NetworkAuthority {
         }) {
             Ok(response) => Ok(response),
             Err(error) => {
-                tracing::error!(event = "authority_request_failed", ?action, %error,
+                tracing::error!(event = "authority_request_failed", operation = endpoint.operation(), %error,
                     ray_id = ?request.headers().get("CF-Ray").ok().flatten());
                 Response::error("authority temporarily unavailable", 503).map(Reply::Standard)
             }
@@ -242,13 +256,16 @@ impl DurableObject for NetworkAuthority {
         }
     }
     async fn fetch(&self, request: Request) -> Result<Response> {
-        let route = Route::parse(&request.method(), &request.path());
-        let result = self.handle(request, route).await;
+        let Some(endpoint) = Endpoint::parse(&request) else {
+            return Response::error("not found", 404);
+        };
+        let result = self.handle(request, endpoint).await;
         // Only observe committed results. A successful transaction callback
         // can still roll back, and email delivery may suspend between requests.
-        if let Some(service) = route.service() {
+        if let Some(service) = endpoint.service() {
             let outcome = match &result {
                 Ok(Reply::AccountCreated(_)) => Outcome::AccountCreated,
+                Ok(Reply::RelayStatus(_, sample)) => Outcome::RelayStatus(*sample),
                 Ok(Reply::Standard(response)) => Outcome::Response(response.status_code()),
                 Err(_) => Outcome::HandlerError,
             };
@@ -258,7 +275,9 @@ impl DurableObject for NetworkAuthority {
                 .record(now_seconds(), service, outcome);
         }
         result.map(|reply| match reply {
-            Reply::Standard(response) | Reply::AccountCreated(response) => response,
+            Reply::Standard(response)
+            | Reply::AccountCreated(response)
+            | Reply::RelayStatus(response, _) => response,
         })
     }
 

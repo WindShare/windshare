@@ -1,7 +1,7 @@
 use crate::localization::{LanguageSettings, Text};
 use crate::{
     desktop::Desktop,
-    feedback::ErrorScope,
+    feedback::{ErrorScope, ToastAction},
     flow_state::{
         COPY_FEEDBACK_MS, CopyFeedback, CopyTarget, LinkFeedback, RECEIVE_OPEN_MS, RECEIVE_SAVE_MS,
         ReceiveFlow, SampleBundle, ShareFlow,
@@ -81,6 +81,7 @@ impl Desktop {
                     self.choose_return_sequence += 1;
                 }
                 self.share_flow = ShareFlow::Choose;
+                self.feedback.focus_share(None);
                 self.clear_error_for(ErrorScope::Share, "new_share_started", cx);
                 self.navigate(Page::Share, window, cx);
             }
@@ -132,6 +133,10 @@ impl Desktop {
             }
             Action::Filter(filter) => self.filter = filter,
             Action::TransferFilter(filter) => self.transfer_filter = filter,
+            Action::ViewDownloadResults => {
+                self.transfer_filter = crate::transfers::TransferFilter::All;
+                self.navigate(Page::Transfers, window, cx);
+            }
             Action::ClearCompletedTransfers => self.clear_completed_native_receives(cx),
             Action::ToggleGrid => self.grid = !self.grid,
             Action::Detail(id) => self.open_overlay(Overlay::Detail(id), window, cx),
@@ -147,7 +152,7 @@ impl Desktop {
             Action::ShareAgain(id) => self.share_again(id, window, cx),
             Action::ConfigureShare(id) => self.configure_share(id, window, cx),
             Action::OpenAccount(entry) => self.open_account(entry, window, cx),
-            Action::ReloadAccountSelection => self.reload_account_selection(cx),
+            Action::ReloadAccountSelection => self.retry_account_selection(cx),
             Action::DismissCommunityNotice => {
                 if self.community_notice.dismiss() {
                     tracing::info!(
@@ -185,13 +190,6 @@ impl Desktop {
             Action::OpenDownloadDirectory => self.open_download_directory(cx),
             Action::SetReceiveConnectivity(choice) => {
                 crate::preferences::select_receive_connectivity(choice, cx);
-            }
-            Action::RevealLastReceived => {
-                if let Some(target) = self.last_completed_receive_path.clone() {
-                    self.reveal_received_path(&target, cx);
-                } else {
-                    self.navigate(Page::Transfers, window, cx);
-                }
             }
             Action::Toast(message) => self.notify(message, cx),
         }
@@ -273,10 +271,25 @@ impl Desktop {
             closed_overlays,
             preview = self.runtime.is_preview(),
         );
+        if self.runtime.is_preview() {
+            self.notify_share_stopped(id, kind, cx);
+        }
+    }
+
+    pub(crate) fn notify_share_stopped(
+        &mut self,
+        id: usize,
+        kind: StopKind,
+        cx: &mut Context<Self>,
+    ) {
         match kind {
             StopKind::Stop => self.notify_with_action(
                 Text::SharingStoppedToast,
-                Some((Text::ShareAgain, Icon::Refresh, Action::ShareAgain(id))),
+                Some(ToastAction::Dispatch(
+                    Text::ShareAgain,
+                    Icon::Refresh,
+                    Action::ShareAgain(id),
+                )),
                 cx,
             ),
             StopKind::Cancel => self.notify(Text::ShareCancelledToast, cx),

@@ -2,6 +2,8 @@ use super::{
     Language, Text, format_bytes, format_bytes_floor, format_rate,
     formatting::sanitize_display_text,
 };
+use crate::feedback::DownloadSummary;
+use std::fmt::Write as _;
 use windshare_host::{BrowseLoading, ReceivePageError};
 
 /// Minimum discovered entries before displaying incremental scan progress;
@@ -114,6 +116,31 @@ impl Language {
             Self::English => format!("Opening {name}…"),
             Self::SimplifiedChinese => format!("正在打开 {name}…"),
         }
+    }
+
+    pub fn download_summary(self, summary: DownloadSummary) -> String {
+        let (title, separator) = match self {
+            Self::English => ("Downloads", ", "),
+            Self::SimplifiedChinese => ("下载", "，"),
+        };
+        let mut text = title.to_owned();
+        let mut prefix = " · ";
+        for (count, english, chinese) in [
+            (summary.completed, "completed", "项完成"),
+            (summary.partial, "partial", "项部分完成"),
+            (summary.failed, "failed", "项失败"),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            let label = match self {
+                Self::English => english,
+                Self::SimplifiedChinese => chinese,
+            };
+            let _ = write!(text, "{prefix}{count} {label}");
+            prefix = separator;
+        }
+        text
     }
 
     pub fn unfinished_downloads_found(self, count: usize) -> String {

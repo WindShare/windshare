@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TEST_PASSWORD_PEPPER, registrationLimits, resolveTestBuild } from './local-worker.mjs';
+import { TEST_PASSWORD_PEPPER, edgeLimits, resolveTestBuild } from './local-worker.mjs';
 
 const crate = fileURLToPath(new URL('../', import.meta.url));
 const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } =
@@ -33,7 +33,7 @@ export async function startMailWorker(t, allowedRecipients) {
         PASSWORD_PEPPER: TEST_PASSWORD_PEPPER },
       email: { send_email: [{ name: 'EMAIL', allowed_sender_addresses: [sender],
         allowed_destination_addresses: allowedRecipients }] },
-      ratelimits: registrationLimits(),
+      ratelimits: edgeLimits(),
       durableObjects: { AUTHORITY: { className: 'NetworkAuthority', useSQLite: true } },
     }],
   };

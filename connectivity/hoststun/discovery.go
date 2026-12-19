@@ -1,4 +1,5 @@
-package pionpeer
+// Package hoststun discovers a server-reflexive address on an existing host socket.
+package hoststun
 
 import (
 	"context"
@@ -12,40 +13,43 @@ import (
 )
 
 const (
-	hostSTUNTimeout = 5 * time.Second
+	Timeout = 5 * time.Second
 	// Limit retries per hostname so each address can still receive STUN retransmissions.
 	maxHostSTUNAddresses = 3
 )
 
-type hostPortDiscovery interface {
+// ErrNoUsableAddress means no binding was attempted on this socket family.
+var ErrNoUsableAddress = errors.New("no usable STUN server address for host socket")
+
+type Binding interface {
 	DiscoverXORMappedAddr(context.Context, netip.AddrPort, *net.UDPAddr, time.Duration) (netip.AddrPort, error)
 }
 
 type stunHostLookup func(context.Context, string, string) ([]netip.Addr, error)
 
-func hostSTUNFamily(ip netip.Addr) string {
+func Family(ip netip.Addr) string {
 	if ip.Unmap().Is4() {
 		return "ip4"
 	}
 	return "ip6"
 }
 
-func discoverHostSTUN(ctx context.Context, mux hostPortDiscovery, local netip.AddrPort, server iceconfig.STUNServer, allowLoopback bool) (netip.AddrPort, error) {
-	return discoverHostSTUNWithLookup(ctx, mux, local, server, allowLoopback, net.DefaultResolver.LookupNetIP)
+func Discover(ctx context.Context, mux Binding, local netip.AddrPort, server iceconfig.STUNServer, allowLoopback bool) (netip.AddrPort, error) {
+	return discoverWithLookup(ctx, mux, local, server, allowLoopback, net.DefaultResolver.LookupNetIP)
 }
 
-func discoverHostSTUNWithLookup(ctx context.Context, mux hostPortDiscovery, local netip.AddrPort, server iceconfig.STUNServer, allowLoopback bool, lookup stunHostLookup) (netip.AddrPort, error) {
-	ctx, cancel := context.WithTimeout(ctx, hostSTUNTimeout)
+func discoverWithLookup(ctx context.Context, mux Binding, local netip.AddrPort, server iceconfig.STUNServer, allowLoopback bool, lookup stunHostLookup) (netip.AddrPort, error) {
+	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
 
 	local = netip.AddrPortFrom(local.Addr().Unmap(), local.Port())
-	answers, err := lookup(ctx, hostSTUNFamily(local.Addr()), server.Host)
+	answers, err := lookup(ctx, Family(local.Addr()), server.Host)
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
 	targets := hostSTUNAddresses(answers, local.Addr())
 	if len(targets) == 0 {
-		return netip.AddrPort{}, errors.New("no usable STUN server address for host socket")
+		return netip.AddrPort{}, ErrNoUsableAddress
 	}
 	deadline, _ := ctx.Deadline()
 	var lastErr error

@@ -16,7 +16,7 @@ import (
 func testCandidateDiscovery(resolve func(context.Context) ([]string, error)) CandidateDiscovery {
 	var additional []string
 	var pending *PendingDiscovery
-	pending = &PendingDiscovery{Refresh: func(ctx context.Context) error {
+	pending = &PendingDiscovery{Refresh: func(ctx context.Context, _ <-chan struct{}) error {
 		endpoints, err := resolve(ctx)
 		additional = endpoints
 		pending = nil

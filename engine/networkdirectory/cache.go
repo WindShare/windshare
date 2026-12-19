@@ -67,7 +67,7 @@ func NewFileCache(configPath, network string) *FileCache {
 
 func (cache *FileCache) Load(context.Context) (Record, error) { return cache.read() }
 func (cache *FileCache) read() (Record, error) {
-	file, err := os.Open(cache.path)
+	file, err := statefile.OpenRegular(cache.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Record{}, nil
 	}

@@ -3,9 +3,10 @@ package relayset
 import (
 	"context"
 	"errors"
-	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
@@ -15,9 +16,14 @@ import (
 )
 
 func TestReceiverBandwidthWaitOnlyBindsItsEndpoint(t *testing.T) {
-	clock := &receiverFakeClock{now: time.Unix(1, 0)}
+	synctest.Test(t, runReceiverBandwidthWaitOnlyBindsItsEndpoint)
+}
+
+func runReceiverBandwidthWaitOnlyBindsItsEndpoint(t *testing.T) {
+	clock := SystemClock{}
 	start := clock.Now()
 	var busy, restarting atomic.Int32
+	var mu sync.Mutex
 	var retries []ReceiverRecoveryObservation
 	stream, err := diagnostics.NewStream(16, nil)
 	if err != nil {
@@ -28,7 +34,9 @@ func TestReceiverBandwidthWaitOnlyBindsItsEndpoint(t *testing.T) {
 		Jitter: func(delay time.Duration) time.Duration { return delay },
 		Observe: func(o ReceiverRecoveryObservation) {
 			if o.Phase == ReceiverRecoveryWaiting || o.Phase == ReceiverRecoveryRetrying {
+				mu.Lock()
 				retries = append(retries, o)
+				mu.Unlock()
 			}
 		},
 	})
@@ -49,8 +57,8 @@ func TestReceiverBandwidthWaitOnlyBindsItsEndpoint(t *testing.T) {
 	if !errors.Is(err, ErrReceiverUnavailable) || !errors.Is(err, starting) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("join lost endpoint failures: %v", err)
 	}
-	if busy.Load() != 1 || restarting.Load() != 3 || !slices.Equal(clock.waits, []time.Duration{receiverRetryDelay, 2 * receiverRetryDelay, receiverRetryDelay}) {
-		t.Fatalf("busy=%d restarting=%d waits=%v", busy.Load(), restarting.Load(), clock.waits)
+	if busy.Load() != 1 || restarting.Load() != 3 || clock.Now().Sub(start) != time.Second {
+		t.Fatalf("busy=%d restarting=%d elapsed=%v", busy.Load(), restarting.Load(), clock.Now().Sub(start))
 	}
 	var sawBusy, sawRestarting bool
 	for _, o := range retries {
@@ -95,7 +103,11 @@ func TestReceiverBandwidthWaitOnlyBindsItsEndpoint(t *testing.T) {
 }
 
 func TestReceiverBandwidthWaitHonorsEachDeadline(t *testing.T) {
-	clock := &receiverFakeClock{now: time.Unix(1, 0)}
+	synctest.Test(t, runReceiverBandwidthWaitHonorsEachDeadline)
+}
+
+func runReceiverBandwidthWaitHonorsEachDeadline(t *testing.T) {
+	clock := SystemClock{}
 	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{
 		Clock: clock, Jitter: func(delay time.Duration) time.Duration { return delay },
 	})
@@ -125,7 +137,7 @@ func TestReceiverBandwidthWaitHonorsEachDeadline(t *testing.T) {
 		return nil, &framechannel.BandwidthWaitError{Cause: context.DeadlineExceeded, RetryAfter: delay}
 	}
 	_, err = recovery.Replace(t.Context(), config)
-	if !errors.Is(err, ErrReceiverShareStopped) || shortDials.Load() != 3 || !slices.Equal(clock.waits, []time.Duration{receiverSlowRetryDelay, longerWait - receiverSlowRetryDelay}) {
-		t.Fatalf("replacement=%v waits=%v", err, clock.waits)
+	if !errors.Is(err, ErrReceiverShareStopped) || shortDials.Load() != 3 || clock.Now().Sub(start) != longerWait {
+		t.Fatalf("replacement=%v elapsed=%v", err, clock.Now().Sub(start))
 	}
 }

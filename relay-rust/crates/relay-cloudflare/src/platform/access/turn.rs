@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use windshare_relay_access::Digest;
 use windshare_relay_console::http::{ConsoleError, required_id};
-use worker::{Method, Response, Result};
+use worker::{Response, Result};
 
 const SETTING: &str = "setting:managed_turn";
 const WINDOW_MS: u64 = 60_000;
@@ -28,13 +28,15 @@ impl Limits {
     }
 }
 impl AccessObject {
-    pub(super) fn turn_setting(db: &Database, method: &Method, body: &Value) -> Result<Response> {
-        if *method == Method::Post {
-            let Some(enabled) = body["enabled"].as_bool() else {
-                return reply_error(ConsoleError::bad_request("invalid_request"));
-            };
-            db.put(SETTING, &enabled, None)?;
-        }
+    pub(super) fn toggle_turn(db: &Database, body: &Value) -> Result<Response> {
+        let Some(enabled) = body["enabled"].as_bool() else {
+            return reply_error(ConsoleError::bad_request("invalid_request"));
+        };
+        db.put(SETTING, &enabled, None)?;
+        Self::turn_status(db)
+    }
+
+    pub(super) fn turn_status(db: &Database) -> Result<Response> {
         reply(
             &json!({"enabled":db.get::<bool>(SETTING)?.unwrap_or(true)}),
             200,

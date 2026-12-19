@@ -65,18 +65,20 @@ export function DateStamp({ millis, seconds = false }: { millis: number; seconds
   </time>
 }
 
-export function Bytes({ value }: { value: number }) {
+export function Bytes({ value }: { value: number | string }) {
   const { locale } = useLocale()
   const decimals = 2
   const precision = 10 ** decimals
-  let scaled = value
+  // Network totals arrive as decimal strings. Only round the scaled display.
+  let scaled = Number(value)
+  const exact = typeof value === 'string' && !Number.isSafeInteger(scaled) ? BigInt(value) : scaled
   let unit = 0
   while (unit + 1 < BYTE_UNITS.length && Math.round(scaled * precision) >= 1024 * precision) {
     scaled /= 1024
     unit++
   }
   const amount = scaled.toLocaleString(locale, { maximumFractionDigits: decimals })
-  return <span className="byte-value" title={sharedCopy[locale].exactBytes(value)}>{amount} {BYTE_UNITS[unit]}</span>
+  return <span className="byte-value" title={sharedCopy[locale].exactBytes(exact)}>{amount} {BYTE_UNITS[unit]}</span>
 }
 
 export function EmptyState({ icon, title, children }: { icon: IconName; title: string; children?: ReactNode }) {

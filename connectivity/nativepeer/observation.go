@@ -94,6 +94,26 @@ func (n *NativePeerConnectivity) CompleteObservations() observationstream.Comple
 	}
 	return n.producer.Complete()
 }
+
+// TURNAttemptConfig binds only selected-pair evidence to the attempt. TURN
+// uses no direct ICE profile or gateway lease and its provider logs can
+// contain allocation details that don't belong in the observation stream.
+func (n *NativePeerConnectivity) TURNAttemptConfig(request AttemptRequest) pionpeer.AttemptConfig {
+	b := request.Binding
+	config := pionpeer.AttemptConfig{ProtocolSessionID: request.ProtocolSessionID, PeerPathID: b.PeerPathID, AttemptID: b.AttemptID}
+	if n.Observations() == nil {
+		return config
+	}
+	subject := Subject{ProtocolSessionID: request.ProtocolSessionID, PeerPathID: b.PeerPathID, AttemptID: b.AttemptID,
+		AttemptSequence: b.AttemptSequence, Side: n.config.Side}
+	config.Observe = func(event pionpeer.Event) {
+		if event.Pair != nil {
+			n.observeProvider(subject, event)
+		}
+	}
+	return config
+}
+
 func (n *NativePeerConnectivity) observeProvider(subject Subject, event pionpeer.Event) {
 	if event.Diagnostic != nil {
 		copy := *event.Diagnostic

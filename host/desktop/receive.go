@@ -205,15 +205,13 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 		return true, a.receiveDismissPageErrorLocked(request)
 	case "receive_close_session":
 		return true, a.receiveCloseSessionLocked()
-	case "receive_download":
-		return true, a.receiveDownloadLocked(request)
 	case "receive_pause":
 		return true, a.receivePauseLocked(request)
 	case "receive_resume":
 		if request.RestartCheckpoint != "" {
 			return true, a.receiveDiscardCommandLocked(request)
 		}
-		return true, a.receiveResumeLocked(request)
+		return true, a.blockedReceiveLocked(request.OperationID, a.receiveResumeLocked(request))
 	case "receive_redownload", "receive_discard":
 		return true, a.receiveDiscardCommandLocked(request)
 	case "receive_dismiss":
@@ -262,6 +260,9 @@ func (r *receiveReceipts[T]) record(id string, receipt T) {
 	if r.limit <= 0 {
 		return
 	}
+	if r.entries == nil {
+		r.entries = make(map[string]T)
+	}
 	if _, exists := r.entries[id]; !exists {
 		if len(r.order) < r.limit {
 			r.order = append(r.order, id)
@@ -275,6 +276,12 @@ func (r *receiveReceipts[T]) record(id string, receipt T) {
 }
 
 type downloadDigest [sha256.Size]byte
+
+// Replaying the command must identify the same row even after it was dismissed.
+type receiveDownloadReceipt struct {
+	digest     downloadDigest
+	transferID string
+}
 
 type discardReceipt struct {
 	digest    downloadDigest
@@ -310,6 +317,7 @@ func (a *Application) receiveDiscardCommandLocked(request Request) error {
 	default:
 		err = a.receiveDiscardLocked(request)
 	}
+	err = a.blockedReceiveLocked(request.OperationID, err)
 	a.discardReceipts.record(request.ID, discardReceipt{digest: digest, rejection: err})
 	return err
 }

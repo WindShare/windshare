@@ -1,10 +1,9 @@
-import { Icon } from '../../ui/Icon'
 import { Badge, DateStamp } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { Activity, Delivery, Publication } from '../model'
+import { ActivityPanel } from './activity-panel'
 
-const SECONDS_PER_MINUTE = 60
 const PERCENT_DIGITS = 2
 
 function errorRate({ requests, server_errors }: Activity['total'], locale: string) {
@@ -48,7 +47,7 @@ function ActivityBreakdown({ activity }: { activity: Activity }) {
     ['challenges', t.challenges + ' (428)'],
     ['other_4xx', t.other4xx],
   ] as const
-  return <table className="activity-table" aria-label={t.serviceActivity}>
+  return <table className="breakdown-table activity-table" aria-label={t.serviceActivity}>
     <thead><tr>
       <th scope="col">{t.apiGroup}</th>
       {columns.map(([key, label]) => <th key={key} scope="col">{label}</th>)}
@@ -65,30 +64,23 @@ function ActivityBreakdown({ activity }: { activity: Activity }) {
 export function ServiceActivity({ activity, directory }: { activity: Activity; directory: Publication }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { total, window_seconds, covered_seconds } = activity
-  const coverage = covered_seconds < window_seconds
-    ? t.sinceStart(Math.floor(covered_seconds / SECONDS_PER_MINUTE), covered_seconds % SECONDS_PER_MINUTE)
-    : t.activityWindow(window_seconds / SECONDS_PER_MINUTE)
+  const { total } = activity
   const rate = errorRate(total, locale)
   const delivery = directory.kv_delivery
-  return <details className="service-activity">
-    <summary>
-      <span className="activity-title"><strong>{t.serviceActivity}</strong> {coverage}</span>
-      <span>{t.requests} <strong>{total.requests.toLocaleString(locale)}</strong></span>
-      <span data-errors={total.server_errors > 0} title={t.serverErrorScope}>{t.serverErrors}{' '}
-        <strong>{total.server_errors.toLocaleString(locale)}</strong>{rate && ` (${rate})`}
-      </span>
-      <span>{t.limited} <strong>{total.rate_limited.toLocaleString(locale)}</strong></span>
-      <span>{t.accountsCreated} <strong>{activity.accounts_created.toLocaleString(locale)}</strong></span>
-      <Icon name="down" size={16} />
-    </summary>
-    <div className="activity-body">
-      <ActivityBreakdown activity={activity} />
-      <small>{t.activityScope} {t.serverErrorScope}</small>
-      <div className="activity-directory">
-        {directory.validity === 'current' && <span>{t.directoryExpires} <DateStamp millis={directory.expires * 1000} /></span>}
-        {delivery.state === 'delivered' && <span>{t.kvDelivered} <DateStamp millis={delivery.delivered_at_ms} seconds /></span>}
-      </div>
+  const summary = <>
+    <span>{t.requests} <strong>{total.requests.toLocaleString(locale)}</strong></span>
+    <span data-errors={total.server_errors > 0} title={t.serverErrorScope}>{t.serverErrors}{' '}
+      <strong>{total.server_errors.toLocaleString(locale)}</strong>{rate && ` (${rate})`}
+    </span>
+    <span>{t.limited} <strong>{total.rate_limited.toLocaleString(locale)}</strong></span>
+    <span>{t.accountsCreated} <strong>{activity.accounts_created.toLocaleString(locale)}</strong></span>
+  </>
+  return <ActivityPanel activity={activity} kind="service" hasSamples={total.requests > 0} summary={summary}>
+    <ActivityBreakdown activity={activity} />
+    <small>{t.activityScope} {t.serverErrorScope}</small>
+    <div className="activity-directory">
+      {directory.validity === 'current' && <span>{t.directoryExpires} <DateStamp millis={directory.expires * 1000} /></span>}
+      {delivery.state === 'delivered' && <span>{t.kvDelivered} <DateStamp millis={delivery.delivered_at_ms} seconds /></span>}
     </div>
-  </details>
+  </ActivityPanel>
 }

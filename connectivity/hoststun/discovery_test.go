@@ -1,4 +1,4 @@
-package pionpeer
+package hoststun
 
 import (
 	"context"
@@ -31,8 +31,8 @@ func TestHostSTUNFallsBackAfterBlackholedDNSAnswer(t *testing.T) {
 			if network != "ip4" || host != server.Host {
 				t.Fatalf("unexpected lookup %s %s", network, host)
 			}
-			if deadline, ok := ctx.Deadline(); !ok || deadline.Sub(start) != hostSTUNTimeout {
-				t.Fatalf("DNS deadline = %v, want %v", deadline, start.Add(hostSTUNTimeout))
+			if deadline, ok := ctx.Deadline(); !ok || deadline.Sub(start) != Timeout {
+				t.Fatalf("DNS deadline = %v, want %v", deadline, start.Add(Timeout))
 			}
 			time.Sleep(time.Second)
 			return []netip.Addr{
@@ -47,7 +47,7 @@ func TestHostSTUNFallsBackAfterBlackholedDNSAnswer(t *testing.T) {
 				t.Fatalf("probe used %v, want canonical host socket %v", socket, local)
 			}
 			probed = append(probed, target)
-			remaining := time.Until(start.Add(hostSTUNTimeout))
+			remaining := time.Until(start.Add(Timeout))
 			switch target {
 			case first:
 				if timeout <= 0 || timeout >= remaining {
@@ -66,7 +66,7 @@ func TestHostSTUNFallsBackAfterBlackholedDNSAnswer(t *testing.T) {
 			}
 		})
 		input := netip.MustParseAddrPort("[::ffff:192.0.2.10]:23500")
-		got, err := discoverHostSTUNWithLookup(t.Context(), probe, input, server, false, lookup)
+		got, err := discoverWithLookup(t.Context(), probe, input, server, false, lookup)
 		if err != nil || got != mapped || !slices.Equal(probed, []netip.AddrPort{first, second}) {
 			t.Fatalf("mapped = %v, error = %v, probe order = %v", got, err, probed)
 		}
@@ -83,7 +83,7 @@ func TestHostSTUNDNSHonorsEarlierCallerDeadline(t *testing.T) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		got, err := discoverHostSTUNWithLookup(ctx, nil, netip.MustParseAddrPort("[2001:db8::1]:1234"),
+		got, err := discoverWithLookup(ctx, nil, netip.MustParseAddrPort("[2001:db8::1]:1234"),
 			iceconfig.STUNServer{Host: "stun.example", Port: 3478}, false, lookup)
 		if !errors.Is(err, context.DeadlineExceeded) || got.IsValid() || time.Since(start) != budget {
 			t.Fatalf("DNS completed after %v with mapped = %v, error = %v", time.Since(start), got, err)
@@ -109,12 +109,12 @@ func TestHostSTUNSingleLocalServer(t *testing.T) {
 				probes := 0
 				probe := stubHostBinding(func(_ context.Context, _, target netip.AddrPort, timeout time.Duration) (netip.AddrPort, error) {
 					probes++
-					if timeout != hostSTUNTimeout || target != netip.MustParseAddrPort("127.0.0.1:3478") {
+					if timeout != Timeout || target != netip.MustParseAddrPort("127.0.0.1:3478") {
 						t.Fatalf("probed %v for %v", target, timeout)
 					}
 					return mapped, nil
 				})
-				got, err := discoverHostSTUN(t.Context(), probe, local, server, test.allowLoopback)
+				got, err := Discover(t.Context(), probe, local, server, test.allowLoopback)
 				if probes != 1 || (err == nil) != test.wantSuccess || (test.wantSuccess && got != mapped) {
 					t.Fatalf("probes = %d, mapped = %v, error = %v", probes, got, err)
 				}

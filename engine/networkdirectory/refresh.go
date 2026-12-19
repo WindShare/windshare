@@ -2,39 +2,95 @@ package networkdirectory
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/windshare/windshare/core/nodedirectory"
 )
 
+// The origin determines scheduling and HTTP cache policy once. Joining a
+// pass can add aliases to look for, but cannot invalidate accepted snapshots.
+type refreshOrigin string
+
+const (
+	periodicRefresh  refreshOrigin = "periodic"
+	triggeredRefresh refreshOrigin = "triggered"
+	explicitRefresh  refreshOrigin = "explicit"
+)
+
 type refreshCycle struct {
 	done              chan struct{}
-	targets           map[string]struct{}
+	searches          []aliasDemand
+	maintenance       bool
 	networkGeneration uint64
 	initialCursor     nodedirectory.Cursor
-	triggered         bool
+	origin            refreshOrigin
 	err               error
 }
 
-// RefreshAliases joins the current pass, including startup maintenance, and
-// asks it to continue past usable snapshots that still lack these aliases.
-func (directory *Directory) RefreshAliases(ctx context.Context, aliases []string) error {
+// Demand ends when a caller connects, even if it still wants to consume
+// the current read. Each link owns its interest in a shared alias.
+type aliasDemand struct {
+	aliases             []string
+	canceled, satisfied <-chan struct{}
+}
+
+func (d aliasDemand) active() bool {
+	select {
+	case <-d.canceled:
+		return false
+	case <-d.satisfied:
+		return false
+	default:
+		return true
+	}
+}
+
+func (cycle *refreshCycle) targets() map[string]struct{} {
+	targets := make(map[string]struct{})
+	for _, demand := range cycle.searches {
+		if demand.active() {
+			for _, alias := range demand.aliases {
+				targets[alias] = struct{}{}
+			}
+		}
+	}
+	return targets
+}
+
+// RefreshAliases waits for this caller's aliases or the end of a shared pass.
+// A nil error allows unresolved targets. LookupAliases reports usable nodes
+// and the earliest retry without starting another read.
+func (directory *Directory) RefreshAliases(ctx context.Context, aliases []string, satisfied <-chan struct{}) error {
+	if len(aliases) == 0 {
+		return directory.Refresh(ctx)
+	}
+	return directory.requestRefresh(ctx, explicitRefresh, aliasDemand{aliases: aliases, canceled: ctx.Done(), satisfied: satisfied})
+}
+
+func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOrigin, demand aliasDemand) error {
+	aliases := demand.aliases
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return directory.requestRefresh(ctx, false, aliases)
-}
-
-func (directory *Directory) requestRefresh(ctx context.Context, scheduled bool, aliases []string) error {
 	directory.mu.Lock()
 	if err := directory.ctx.Err(); err != nil {
 		directory.mu.Unlock()
 		return err
 	}
-	cycle := directory.refreshing
+	if !demand.active() {
+		directory.mu.Unlock()
+		return ctx.Err()
+	}
 	now := directory.config.Now()
+	// Installation can race the gap between a link lookup and its refresh.
+	plan := directory.planAliasesLocked(aliases, now)
+	if len(aliases) > 0 && len(plan.unresolved) == 0 {
+		directory.mu.Unlock()
+		return nil
+	}
+	cycle := directory.refreshing
 	if cycle == nil {
+		scheduled := origin == periodicRefresh
 		if scheduled && now.Before(directory.nextRefresh) {
 			directory.mu.Unlock()
 			return nil
@@ -45,33 +101,48 @@ func (directory *Directory) requestRefresh(ctx context.Context, scheduled bool, 
 			directory.emitRefreshDeferred(now, err)
 			return err
 		}
-		if !scheduled && directory.aliasMiss.covers(aliases, now) {
+		if plan.retryAfter > 0 {
 			directory.mu.Unlock()
 			return nil
 		}
-		triggered := scheduled && directory.triggerPending
+		if scheduled && directory.triggerPending {
+			origin = triggeredRefresh
+		}
 		directory.triggerPending = false
 		cycle = &refreshCycle{
 			done:              make(chan struct{}),
-			targets:           make(map[string]struct{}),
 			networkGeneration: directory.networkGeneration,
 			initialCursor:     directory.highest,
-			triggered:         triggered,
+			origin:            origin,
 		}
+		directory.refreshID++
 		directory.refreshing = cycle
 		go directory.refresh(cycle)
 	}
-	for _, alias := range aliases {
-		cycle.targets[alias] = struct{}{}
+	var changed <-chan struct{}
+	if len(aliases) > 0 {
+		demand.aliases = plan.unresolved
+		cycle.searches = append(cycle.searches, demand)
+		changed = directory.changed
+	} else {
+		cycle.maintenance = true
 	}
 	directory.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-directory.ctx.Done():
-		return directory.ctx.Err()
-	case <-cycle.done:
-		return cycle.err
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-directory.ctx.Done():
+			return directory.ctx.Err()
+		case <-cycle.done:
+			return cycle.err
+		case <-changed:
+			lookup := directory.LookupAliases(aliases)
+			if resolvesAll(lookup.Snapshot, aliases) {
+				return nil
+			}
+			changed = lookup.Changed
+		}
 	}
 }
 
@@ -83,7 +154,7 @@ func (directory *Directory) finishLocked(cycle *refreshCycle, err error) {
 	case err == nil:
 		directory.failures = 0
 		directory.triggerPending = false
-		if cycle.triggered && cycle.networkGeneration == directory.networkGeneration && directory.highest == cycle.initialCursor {
+		if cycle.origin == triggeredRefresh && cycle.networkGeneration == directory.networkGeneration && directory.highest == cycle.initialCursor {
 			directory.unchangedTriggers = min(directory.unchangedTriggers+1, maxBackoffShift)
 		} else {
 			directory.unchangedTriggers = 0
@@ -91,9 +162,6 @@ func (directory *Directory) finishLocked(cycle *refreshCycle, err error) {
 		triggerCooldown := min(MinimumBackoff<<directory.unchangedTriggers, MaximumTriggerBackoff)
 		directory.nextRefresh = now.Add(RefreshInterval)
 		directory.earliestTrigger = now.Add(triggerCooldown)
-		if cycle.networkGeneration == directory.networkGeneration {
-			directory.recordAliasMissLocked(cycle.targets, now)
-		}
 		directory.explicitRetryAt = time.Time{}
 	case cycle.networkGeneration != directory.networkGeneration:
 		// A network transition occurred while this pass was in flight, so its
@@ -132,119 +200,30 @@ func (directory *Directory) refresh(cycle *refreshCycle) {
 	}
 }
 
-func (directory *Directory) finishIfResolved(cycle *refreshCycle, snapshot nodedirectory.Snapshot) bool {
-	directory.mu.Lock()
-	defer directory.mu.Unlock()
-	for alias := range cycle.targets {
+func resolvesAll(snapshot nodedirectory.Snapshot, aliases []string) bool {
+	for _, alias := range aliases {
 		if _, ok := snapshot.Resolve(alias); !ok {
 			return false
 		}
 	}
-	directory.finishLocked(cycle, nil)
 	return true
 }
 
-func (directory *Directory) orderedTier(mirrors []string) ([]string, error) {
-	if len(mirrors) == 0 {
-		return nil, nil
-	}
-	order := directory.config.Order(len(mirrors))
-	ordered := make([]string, 0, len(order))
-	for _, index := range order {
-		if index < 0 || index >= len(mirrors) {
-			return nil, nodedirectory.ErrFormat
+func (directory *Directory) finishIfIdle(cycle *refreshCycle, snapshot nodedirectory.Snapshot) bool {
+	directory.mu.Lock()
+	defer directory.mu.Unlock()
+	// A read can outlast a deadline or install a revision that clears it.
+	// Never hold the shared pass open just to wait for a future deadline.
+	now := directory.config.Now()
+	due := false
+	for alias := range cycle.targets() {
+		if _, ok := snapshot.Resolve(alias); !ok && directory.aliasDelayLocked(alias, now) == 0 {
+			due = true
 		}
-		ordered = append(ordered, mirrors[index])
 	}
-	return ordered, nil
-}
-
-func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle) error {
-	if len(directory.config.Roots) == 0 {
-		return blocked(Unprovisioned, nil)
-	}
-	live, err := directory.orderedTier(directory.config.Mirrors)
-	if err != nil {
-		return err
-	}
-	var committed *nodedirectory.Cursor
-	var failures []error
-	seen := make(map[string]struct{}, MirrorsPerRefresh)
-	attempts := 0
-	tryTier := func(mirrors []string, tier string) bool {
-		for _, mirror := range mirrors {
-			if attempts >= MirrorsPerRefresh || ctx.Err() != nil {
-				break
-			}
-			if _, duplicate := seen[mirror]; duplicate {
-				continue
-			}
-			seen[mirror] = struct{}{}
-			attempts++
-			snapshot, err := directory.fetchMirror(ctx, mirror, tier, committed)
-			if err == nil {
-				cursor := snapshot.Cursor()
-				committed = &cursor
-				if directory.finishIfResolved(cycle, snapshot) {
-					return true
-				}
-				continue
-			}
-			failures = append(failures, err)
-		}
+	if due {
 		return false
 	}
-	if tryTier(live, mirrorTierLive) {
-		return nil
-	}
-	// Cold fallback mirrors carry static release snapshots and cannot advertise
-	// newer aliases than a reachable live mirror; use them only when all live
-	// mirrors fail.
-	if committed == nil && ctx.Err() == nil && len(directory.config.FallbackMirrors) > 0 {
-		fallback, err := directory.orderedTier(directory.config.FallbackMirrors)
-		if err != nil {
-			return err
-		}
-		if tryTier(fallback, mirrorTierFallback) {
-			return nil
-		}
-	}
-	if committed != nil {
-		directory.mu.Lock()
-		directory.finishLocked(cycle, nil)
-		directory.mu.Unlock()
-		return nil
-	}
-	return errors.Join(append(failures, nodedirectory.ErrExpired)...)
-}
-
-func (directory *Directory) fetchMirror(ctx context.Context, mirror, tier string, committed *nodedirectory.Cursor) (nodedirectory.Snapshot, error) {
-	request, cancel := context.WithTimeout(ctx, MirrorTimeout)
-	started := directory.config.Now()
-	stage := refreshStageFetch
-	data, err := directory.config.Fetch(request, mirror)
-	cancel()
-	var snapshot nodedirectory.Snapshot
-	if err == nil {
-		stage = refreshStageVerify
-		snapshot, err = nodedirectory.Verify(data, directory.config.Network, directory.config.Roots)
-	}
-	if err == nil {
-		stage = refreshStageInstall
-		// Skip redundant durable lock/write passes when another mirror in
-		// this same cycle already committed the exact same signed cursor.
-		if committed != nil && snapshot.Cursor() == *committed {
-			if !snapshot.Usable(directory.config.Now(), nodedirectory.DefaultGrace) {
-				err = nodedirectory.ErrExpired
-			}
-		} else {
-			err = directory.install(ctx, snapshot)
-		}
-	}
-	if err == nil {
-		stage = refreshStageAccepted
-	}
-	finished := directory.config.Now()
-	directory.emitMirrorAttempt(finished, mirror, tier, stage, snapshot, finished.Sub(started), err)
-	return snapshot, err
+	directory.finishLocked(cycle, nil)
+	return true
 }

@@ -31,6 +31,8 @@ type receiveRestartRequest struct {
 
 type receiveTransferRecord struct {
 	id                  string
+	attempt             uint64
+	startedAttempt      uint64
 	hasRequestDigest    bool
 	requestDigest       downloadDigest
 	sessionID           string
@@ -247,6 +249,8 @@ func (a *Application) admitReceiveRedownloadLocked(request Request) error {
 	if hasOverride {
 		tr.connectivity = overrideConn
 	}
+	// A redownload can fail during cleanup, before the engine is started.
+	tr.attempt++
 	oldRoot := tr.destinationRoot
 	needsDiscard := tr.retention.HasRetainedOutput() && !oldOpID.IsZero() && a.deps.discardReceive != nil
 	if needsDiscard {
@@ -402,7 +406,7 @@ func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 	if candidate != nil {
 		tr.sessionID = candidate.id
 	}
-	a.launchReceiveTransferLocked(tr, engine.ReceiveRequest{Admission: engine.ReceiveRedownload}, candidate)
+	a.startReceiveEngineLocked(tr, engine.ReceiveRequest{Admission: engine.ReceiveRedownload}, candidate)
 }
 
 func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
@@ -425,6 +429,18 @@ func (a *Application) launchReceiveTransferLocked(
 	req engine.ReceiveRequest,
 	candidateSession *receiveSessionRecord,
 ) {
+	// A replay or join never gets here. A real retry may settle within the
+	// same clock tick and reuse both the row ID and its previous end state.
+	tr.attempt++
+	a.startReceiveEngineLocked(tr, req, candidateSession)
+}
+
+func (a *Application) startReceiveEngineLocked(
+	tr *receiveTransferRecord,
+	req engine.ReceiveRequest,
+	candidateSession *receiveSessionRecord,
+) {
+	tr.startedAttempt = tr.attempt
 	var attached *receiveSessionRecord
 	var sessionHandle receiveSessionHandle
 	// Only reuse an open session when its connectivity policy matches the transfer;

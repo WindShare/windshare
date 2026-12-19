@@ -166,7 +166,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         &mut self,
         node: [u8; 32],
         mut heartbeat: NodeHeartbeat,
-    ) -> Result<()> {
+    ) -> Result<NodeLoadReport> {
         let load_key = key("node-load", &node);
         let previous = load::<NodeHeartbeat>(&self.store, &load_key)?;
         let previous_build = previous.as_ref().and_then(|entry| entry.build.as_ref());
@@ -204,6 +204,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
             interval_refusals = next.interval.map(|s| s.admission_refusals),
             build = next.heartbeat.build.as_ref().map(ToString::to_string)
         );
-        Ok(())
+        Ok(next)
     }
 }
