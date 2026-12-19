@@ -16,6 +16,7 @@ export interface OutputPresentationSnapshot {
   readonly language: Language
   readonly offers: ArtifactOffers | null
   readonly capabilitiesState: BrowserCapabilitiesState
+  readonly shortcutArchive: ReceiveRuntimeSnapshot['shortcutArchive']
   readonly activation: ActiveActivationSnapshot | null
   readonly activationPresentation: ArtifactActivationPresentation | null
   readonly activeTaskId: string | null
@@ -34,6 +35,7 @@ export interface OutputPresentationSnapshot {
 export const EMPTY_RECEIVE_RUNTIME: ReceiveRuntimeSnapshot = Object.freeze({
   offers: null,
   capabilitiesState: 'probing',
+  shortcutArchive: null,
   activation: null,
   activeTaskId: null,
   activeSingleFileId: null,
@@ -59,6 +61,7 @@ export function presentReceiveOutput(
     language,
     offers: runtime.offers,
     capabilitiesState: runtime.capabilitiesState,
+    shortcutArchive: runtime.shortcutArchive,
     activation: runtime.activation,
     activationPresentation: presentActivation(runtime.activation, language),
     activeTaskId: runtime.activeTaskId,

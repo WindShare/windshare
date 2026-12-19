@@ -1,8 +1,6 @@
 import { portableLimitExceededError } from '../../transfer/fault'
 import { completeZipMember } from './member'
 import {
-  ZIP64_END_BYTES,
-  ZIP_CLASSIC_END_BYTES,
   ZipCrc32,
   checkedZipAdd,
   encodeZipEndRecords,
@@ -10,6 +8,7 @@ import {
   normalizeZipEntry,
   planZipEntry,
   requiresZip64End,
+  zipArchiveBytes,
   type NormalizedZipEntry,
   type ZipEntryPlanV1,
 } from './policy'
@@ -304,14 +303,11 @@ export class StreamingZipWriter {
     const streamEnd = checkedZipAdd(baseStreamEnd, this.#pendingDirectoryStreamBytes, addedStreamBytes)
     const centralEnd = checkedZipAdd(baseCentral, this.#pendingDirectoryCentralBytes, addedCentralBytes)
     const totalEntries = checkedZipAdd(baseEntries, BigInt(this.#pendingDirectories.length), addedEntries)
-    const endBytes = requiresZip64End({
+    return zipArchiveBytes({
       entryCount: totalEntries,
       centralDirectoryOffset: streamEnd,
       centralDirectoryBytes: centralEnd,
     })
-      ? checkedZipAdd(ZIP_CLASSIC_END_BYTES, ZIP64_END_BYTES)
-      : ZIP_CLASSIC_END_BYTES
-    return checkedZipAdd(streamEnd, centralEnd, endBytes)
   }
 
   #checkBudget(projectedBytes: bigint): void {

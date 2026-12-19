@@ -387,12 +387,10 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal((await directory()).kv_sync_pending, false);
 
   // All partial indexes exist upfront from ensure_schema(), WITHOUT ROWID removes the
-  // redundant TEXT PRIMARY KEY autoindex, and neither report reads, PoW pruning, nor rate-limit pruning run DDL.
+  // redundant TEXT PRIMARY KEY autoindex, and neither challenge issuance nor rate-limit pruning runs DDL.
   const expectedIndexes = [
-    'authority_rate_limit_expiry',
-    'authority_reports_newest',
+    'authority_throttle_expiry',
     'registration_email_expiry',
-    'registration_work_expiry',
   ];
   const expectedDdlCount = 1 + expectedIndexes.length;
   const beforeOnlineQueries = await (await authority.fetch('https://authority/__test/schema-audit')).json();
@@ -404,13 +402,25 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     ddlCount: expectedDdlCount,
     ddlInTransaction: 0,
   });
-  const emptyReports = (await call('/v1/admin/reports', undefined, { method: 'GET', adminAuth: true })).value;
-  assert.deepEqual(emptyReports.reports, []);
-  await call('/v1/admin/settings', { registration: 'proof_of_work' }, { method: 'PATCH', adminAuth: true });
-  const powChallenge = (
-    await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 428 })
-  ).value;
+  await call('/v1/admin/settings', {
+    registration: 'proof_of_work', global_rate: { burst: 1, refill_seconds: 120 },
+  }, { method: 'PATCH', adminAuth: true });
+  const resetSqlWrites = () => authority.fetch('https://authority/__test/sql-writes/reset', { method: 'POST' });
+  const sqlWrites = async () => (await authority.fetch('https://authority/__test/sql-writes')).json();
+  await resetSqlWrites();
+  const attempt = { client_secret: randomBytes(32).toString('base64url') };
+  const powChallenge = (await call('/v1/accounts', attempt, { status: 428 })).value;
   assert.equal(powChallenge.kind, 'verification');
+  // Four fresh offers share one network budget across independent DO requests.
+  for (let i = 1; i <= 3; i++) {
+    await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') },
+      { status: 428, headers: { 'CF-Connecting-IP': '203.0.113.' + i } });
+  }
+  const limited = await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 429 });
+  assert.equal(limited.value.kind, 'rate_limited');
+  assert.ok(limited.value.retry_after > 0 && limited.value.retry_after <= 30);
+  assert.equal(limited.response.headers.get('Retry-After'), String(limited.value.retry_after));
+  assert.deepEqual(await sqlWrites(), { queries: 0, rowsWritten: 0 }, 'work discovery must not modify durable state');
   const afterOnlineQueries = await (await authority.fetch('https://authority/__test/schema-audit')).json();
   assert.deepEqual(afterOnlineQueries, {
     indexes: expectedIndexes,
@@ -423,8 +433,6 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
 
   // A transactionSync failure at commit must surface as 503 rather than returning 200
   // for an uncommitted write on both fleet and standard DO routes.
-  const resetSqlWrites = () => authority.fetch('https://authority/__test/sql-writes/reset', { method: 'POST' });
-  const sqlWrites = async () => (await authority.fetch('https://authority/__test/sql-writes')).json();
   const drainedNode = (
     await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true })
   ).value;
@@ -463,10 +471,9 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     settingsRollbackWrites.queries > 0 && settingsRollbackWrites.rowsWritten > 0,
     `expected settings mutation write before rollback, got ${JSON.stringify(settingsRollbackWrites)}`,
   );
-  const stillPow = (
-    await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 428 })
-  ).value;
-  assert.equal(stillPow.kind, 'verification');
+  // A retry after rollback can recover its offer even at the issuance limit.
+  const stillPow = (await call('/v1/accounts', attempt, { status: 428 })).value;
+  assert.deepEqual(stillPow, powChallenge);
 });
 
 test('directory KV publish failures retry via bounded Durable Object alarms and recover cleanly', async t => {

@@ -5,7 +5,7 @@ use crate::{
     access::Attribution,
     challenge::ChallengeSeed,
     clock::UnixMillis,
-    handshake::{Admission, ControlHandshake, Outcome, Step},
+    handshake::{Admission, ChallengeStep, ControlHandshake, Outcome, Step},
     heartbeat::{ConnectionProbe, Liveness},
     identifiers::RelayIdentity,
     lifecycle::{ConnectionRef, OperationId},
@@ -79,6 +79,11 @@ impl Connection {
             Role::Stopping => Phase::Stopping,
             Role::Closing => Phase::Closing,
         }
+    }
+
+    pub fn awaiting_stop_proof(&self) -> bool {
+        matches!(&self.role, Role::Handshake { handshake, .. }
+            if handshake.phase() == crate::handshake::Phase::AwaitingStopProof)
     }
 
     pub const fn reservation(&self) -> Option<OperationId> {
@@ -213,7 +218,7 @@ impl Generations {
         connection: ConnectionRef,
         seed: ChallengeSeed,
         now: UnixMillis,
-    ) -> Result<Step<'static>, Error> {
+    ) -> Result<ChallengeStep, Error> {
         let socket = self
             .entries
             .get_mut(&connection)
@@ -233,9 +238,6 @@ impl Generations {
             handshake,
             fresh_attribution: None,
         };
-        if let Step::Complete(outcome) = &step {
-            socket.complete(outcome, now);
-        }
         socket.synchronize_deadlines(connection, &mut self.deadlines);
         Ok(step)
     }

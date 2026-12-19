@@ -1,7 +1,9 @@
 # STUN endpoints
 
-WindShare retains its shipped `stun:stun.l.google.com:19302` endpoint.
-The allowlist is build configuration, not a claim of availability or geographic coverage.
+In automatic mode the browser refreshes its signed network directory for STUN
+during relay negotiation, even for links with only self-hosted relay URLs.
+Isolated deployments should review the mirrors in `deploy/network/release.json`
+and fallback STUN servers in `web/src/connectivity/ice-policy/defaults.ts`.
 
 `connectivity/icepolicy` and `web/src/connectivity/ice-policy` accept trusted build,
 deployment, or explicit local endpoint catalogs. Remote signaling and capability

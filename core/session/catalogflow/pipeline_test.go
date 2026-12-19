@@ -534,7 +534,7 @@ func TestPausedPipelinedCursorsDoNotExhaustClientConcurrencyBudget(t *testing.T)
 		t.Fatalf("expected speculative pool to reach 3, peak=%d", peakSpec.Load())
 	}
 
-	// Idle paused cursors must never bypass speculativePageLimit or pin activeCursorFetches.
+	// Idle paused cursors must never bypass speculativePageLimit or pin directory slots.
 	if peakSpec.Load() != 3 {
 		t.Fatalf("paused cursors exceeded speculative pool cap: peak=%d, want 3", peakSpec.Load())
 	}

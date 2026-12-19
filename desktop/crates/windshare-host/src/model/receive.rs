@@ -1,3 +1,5 @@
+mod progress;
+
 use crate::Failure;
 use serde::{Deserialize, Serialize};
 
@@ -284,9 +286,29 @@ pub enum ReceiveTransferKind {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "path", rename_all = "snake_case")]
+pub enum ReceiveReviewTarget {
+    TemporaryFile(String),
+    DestinationFile(String),
+    Directory(String),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct ConflictPages {
+    pub revision: u64,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveItemFailure {
     pub path: String,
     pub kind: String,
+    #[serde(default)]
+    pub review_target: Option<ReceiveReviewTarget>,
+    #[serde(default)]
+    pub concurrent_destination: Option<ReceiveReviewTarget>,
+    #[serde(default)]
+    pub restart_id: Option<String>,
 }
 
 /// Models whether this specific transfer can continue or restart using its share link.
@@ -327,6 +349,55 @@ pub enum ReceiveCleanupScope {
     Output,
     /// Non-output runtime/connection teardown failure whose on-disk files and checkpoints remain intact.
     Runtime,
+}
+
+#[derive(Serialize)]
+pub struct DiscardIntent {
+    receive_operation_id: String,
+    policy: DiscardPolicy,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DiscardPolicy {
+    IfNoProgress,
+    AllowProgressLoss,
+}
+
+impl DiscardIntent {
+    pub const fn if_no_progress(receive_operation_id: String) -> Self {
+        Self {
+            receive_operation_id,
+            policy: DiscardPolicy::IfNoProgress,
+        }
+    }
+
+    pub const fn allow_progress_loss(receive_operation_id: String) -> Self {
+        Self {
+            receive_operation_id,
+            policy: DiscardPolicy::AllowProgressLoss,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "command")]
+pub enum DiscardPrompt {
+    #[serde(rename = "receive_discard")]
+    Clear { request_id: String },
+    #[serde(rename = "receive_redownload")]
+    Redownload { request_id: String },
+}
+
+/// A missing or unreadable inventory cannot authorize a silent discard.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveCheckpointProgress {
+    #[default]
+    Unknown,
+    Empty,
+    /// Includes guarded checkpoints that are not yet reusable.
+    Present,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -372,8 +443,18 @@ pub struct ReceiveTransfer {
     pub published_bytes: u64,
     #[serde(default)]
     pub completed_bytes: u64,
+    /// Journal entries still awaiting reconciliation, disjoint from `completed_bytes`.
+    #[serde(default)]
+    pub pending_resume_bytes: u64,
     #[serde(default)]
     pub restart_reusable_bytes: u64,
+    /// Blocked checkpoints are at risk on discard but excluded from display progress.
+    #[serde(default)]
+    pub unverified_bytes: u64,
+    #[serde(default)]
+    pub checkpoint_progress: ReceiveCheckpointProgress,
+    #[serde(default)]
+    pub discard_prompt: Option<DiscardPrompt>,
     #[serde(default)]
     pub bytes_per_second: u64,
     #[serde(default)]
@@ -403,6 +484,8 @@ pub struct ReceiveTransfer {
     #[serde(default)]
     pub item_failures: Vec<ReceiveItemFailure>,
     #[serde(default)]
+    pub conflict_pages: Option<ConflictPages>,
+    #[serde(default)]
     pub omitted_item_failures: u64,
     #[serde(default)]
     pub name_adjustments_count: u64,
@@ -414,17 +497,16 @@ pub enum ReceiveRecoveryIntent {
     Resume,
     Retry,
     Redownload,
-    /// Mixed source-drift outcome where retrying can finish remaining unchanged files
-    /// and redownloading restarts from scratch.
+    /// An idle inventory identified specific files the user can inspect.
+    ReviewFiles,
+    /// Preserve the original operation before offering a full restart.
     RetryOrRedownload,
-    /// Partial transfer with checkpoint revision conflict where redownloading is the
-    /// primary remediation while retrying remains available for unchanged files.
-    RedownloadOrRetry,
     OpenLink,
 }
 
 impl ReceiveTransfer {
     pub const ATTENTION_CLEANUP_PENDING: &'static str = "cleanup_pending";
+    pub const ATTENTION_UNCLAIMED_STAGE: &'static str = "stage-ownership-unknown";
     pub const ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN: &'static str =
         "destination-ownership-unknown";
     pub const ATTENTION_LEASE_OWNERSHIP_UNKNOWN: &'static str = "lease-ownership-unknown";
@@ -434,7 +516,21 @@ impl ReceiveTransfer {
     }
 
     pub fn is_cleanup_pending(&self) -> bool {
-        self.attention == Self::ATTENTION_CLEANUP_PENDING
+        matches!(
+            self.attention.as_str(),
+            Self::ATTENTION_CLEANUP_PENDING | Self::ATTENTION_UNCLAIMED_STAGE
+        )
+    }
+
+    pub fn cleanup_review_directory(&self) -> Option<std::path::PathBuf> {
+        const SCRATCH: &str = ".windshare-tmp";
+        let root = std::path::Path::new(&self.destination_root);
+        let id = &self.receive_operation_id;
+        (self.attention == Self::ATTENTION_UNCLAIMED_STAGE
+            && root.is_absolute()
+            && !id.is_empty()
+            && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| root.join(SCRATCH).join(id))
     }
 
     /// True when `attention` names a specific actionable wire reason rather
@@ -443,6 +539,7 @@ impl ReceiveTransfer {
         matches!(
             self.attention.as_str(),
             Self::ATTENTION_CLEANUP_PENDING
+                | Self::ATTENTION_UNCLAIMED_STAGE
                 | Self::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN
                 | Self::ATTENTION_LEASE_OWNERSHIP_UNKNOWN
         )
@@ -457,33 +554,13 @@ impl ReceiveTransfer {
             || (!self.is_active() && !self.external_running && self.published_files > 0)
     }
 
-    /// True when discarding this transfer would delete progress that could still be resumed
-    /// or needs user inspection before removal.
-    ///
-    /// Covers both staged `.part` bytes and a resumable delivery manifest.
-    /// Transfers that can no longer continue on this link (`ShareStopped`,
-    /// `SourceChanged`) or are already mid-cleanup (`cleanup_pending`) hold no
-    /// reusable progress, and discard never removes already-published files.
-    pub fn has_reusable_progress(&self) -> bool {
+    /// Discard and Redownload retire the same operation. Retry cleanup has
+    /// already crossed that boundary, and exhausted links cannot reuse progress.
+    pub fn should_confirm_discard(&self) -> bool {
         self.can_discard
             && !self.is_cleanup_pending()
             && !self.continuation.cannot_continue_on_link()
-            && (self.restart_reusable_bytes > 0
-                || self.completed_bytes > 0
-                || self.published_files > 0)
-    }
-
-    /// True when redownloading would discard reusable on-disk progress
-    /// (non-conflicted staged `.part` bytes or a resumable delivery manifest).
-    ///
-    /// Mirrors `has_reusable_progress()` instead of exempting
-    /// `has_checkpoint_conflict()`: host redownload discards the entire
-    /// operation checkpoint, so one conflicted file must not suppress
-    /// confirmation for sibling files that still hold reusable progress. Purely
-    /// conflicted and zero-progress failures already report zero reusable bytes
-    /// and published files, keeping them one-click.
-    pub fn should_confirm_redownload(&self) -> bool {
-        self.has_reusable_progress()
+            && !matches!(self.checkpoint_progress, ReceiveCheckpointProgress::Empty)
     }
 
     /// Pairs any cleanup failure with its effective scope, failing closed as
@@ -548,6 +625,8 @@ impl ReceiveTransfer {
                 ReceiveTransferState::Failed | ReceiveTransferState::Partial
             ) && !self.is_quietly_share_stopped())
             || self.is_fault_paused()
+            || (matches!(self.state, ReceiveTransferState::Paused)
+                && !self.item_failures.is_empty())
     }
 
     /// True when a Transfers list row should display a live or paused progress bar.
@@ -572,25 +651,28 @@ impl ReceiveTransfer {
             || !self.attention.is_empty()
     }
 
+    pub fn has_file_recovery(&self) -> bool {
+        self.conflict_pages.is_some()
+            || self
+                .item_failures
+                .iter()
+                .any(|item| item.review_target.is_some())
+    }
+
     pub fn has_checkpoint_conflict(&self) -> bool {
-        let error_conflict = self
+        self.item_failures.iter().any(|item| {
+            matches!(
+                item.kind.as_str(),
+                "revision-conflict" | "checkpoint-invalid" | "owned-object-unknown"
+            )
+        }) || self
             .error
             .as_ref()
-            .and_then(|err| err.engine_code.as_deref())
+            .and_then(|error| error.engine_code.as_deref())
             .is_some_and(|code| {
                 matches!(
                     code,
-                    "checkpoint_revision_conflict"
-                        | "checkpoint_invalid"
-                        | "checkpoint_failed"
-                        | "retained_output_missing"
-                )
-            });
-        error_conflict
-            || self.item_failures.iter().any(|item| {
-                matches!(
-                    item.kind.as_str(),
-                    "revision-conflict" | "checkpoint-invalid"
+                    "checkpoint_revision_conflict" | "checkpoint_invalid" | "owned_object_unknown"
                 )
             })
     }
@@ -604,17 +686,18 @@ impl ReceiveTransfer {
         {
             return ReceiveRecoveryIntent::None;
         }
-        if self.has_checkpoint_conflict() && self.can_redownload {
-            if self.can_resume && self.state == ReceiveTransferState::Partial {
-                return ReceiveRecoveryIntent::RedownloadOrRetry;
-            }
-            return ReceiveRecoveryIntent::Redownload;
+        if self.can_resume && self.has_file_recovery() {
+            return ReceiveRecoveryIntent::ReviewFiles;
         }
-        if self.has_source_drift && self.can_resume && self.can_redownload {
+        if self.can_resume
+            && self.can_redownload
+            && (self.has_source_drift || self.has_checkpoint_conflict())
+        {
             return ReceiveRecoveryIntent::RetryOrRedownload;
         }
         if self.can_resume {
-            return if self.state == ReceiveTransferState::Paused {
+            return if self.state == ReceiveTransferState::Paused && !self.has_checkpoint_conflict()
+            {
                 ReceiveRecoveryIntent::Resume
             } else {
                 ReceiveRecoveryIntent::Retry
@@ -635,27 +718,6 @@ impl ReceiveTransfer {
         } else {
             &self.destination
         }
-    }
-
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    pub fn progress_fraction(&self) -> Option<f32> {
-        if self.state == ReceiveTransferState::Completed {
-            return Some(1.0);
-        }
-        // Uncontinuable transfers (ShareStopped, SourceChanged) can no longer
-        // advance toward completion; suppress percentages and bar fills so
-        // retired checkpoints never animate backward or display a dead 0%.
-        if self.continuation.cannot_continue_on_link() {
-            return None;
-        }
-        // Progressive folder discovery grows discovered_bytes as subdirectories
-        // are scanned; suppress percentages until the total is settled so the
-        // bar and ETA never jump backwards.
-        if !self.discovery_complete || self.discovered_bytes == 0 {
-            return None;
-        }
-        let ratio = (self.completed_bytes as f64 / self.discovered_bytes as f64).clamp(0.0, 1.0);
-        Some(ratio as f32)
     }
 }
 

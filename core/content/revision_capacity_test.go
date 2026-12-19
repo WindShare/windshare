@@ -165,7 +165,7 @@ func newCapacityTestStore(
 	t.Helper()
 	store, err := NewRevisionStore(RevisionStoreConfig{
 		ShareInstance: catalogID[catalog.ShareInstance](shareByte), ChunkSize: catalog.MinChunkSize,
-		Catalog: testCatalog{records: records}, Source: source, Clock: clock,
+		Catalog: testCatalog{records: records}, Source: source, ManualClock: clock,
 		LeaseIDs: &sequenceIDs{}, HandlePool: pool, ShareLimits: limits,
 	})
 	if err != nil {

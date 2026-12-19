@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import macosRelease from '../../../testdata/release/macos-dmg.json'
 import {
   renderHostedInstallerScript,
   resolveHostedInstallerDownloadBase,
@@ -13,16 +14,20 @@ import {
 import {
   buildQuickInstallCommand,
   collectReleaseDownloads,
-  detectVisitorEnvironment,
+  featuredMacDownloads,
   formatAssetChipLabel,
   formatAssetLabel,
   formatDownloadAction,
   groupReleaseAssets,
   hasMultipleArchesForTarget,
+  hasMultipleFormatsForAsset,
+  macInstallGuidance,
   parseReleaseDownloadAsset,
   parseReleaseDownloadsPayload,
+  selectDownloadTarget,
   selectRecommendedAsset,
 } from '../../src/ui/portal/console/release-downloads'
+import { detectVisitorEnvironment } from '../../src/ui/portal/console/download-visitor'
 import { en } from '../../src/ui/portal/locales/en'
 import { zh } from '../../src/ui/portal/locales/zh'
 
@@ -64,11 +69,13 @@ describe('runtime release downloads manifest parsing', () => {
     const manifest = collectReleaseDownloads('v0.1.3', RELEASE_ASSETS_V013)
     expect(manifest).toEqual({
       version: 'v0.1.3',
+      checksumsHref: '/downloads/v0.1.3/SHA256SUMS',
       assets: [
         {
           kind: 'cli',
           platform: 'windows',
           arch: 'amd64',
+          format: 'zip',
           filename: 'windshare-v0.1.3-windows-amd64.zip',
           href: '/downloads/v0.1.3/windshare-v0.1.3-windows-amd64.zip',
         },
@@ -76,6 +83,7 @@ describe('runtime release downloads manifest parsing', () => {
           kind: 'cli',
           platform: 'linux',
           arch: 'amd64',
+          format: 'zip',
           filename: 'windshare-v0.1.3-linux-amd64.zip',
           href: '/downloads/v0.1.3/windshare-v0.1.3-linux-amd64.zip',
         },
@@ -100,11 +108,13 @@ describe('runtime release downloads manifest parsing', () => {
       ],
     })).toEqual({
       version: 'v0.1.8',
+      checksumsHref: '/downloads/v0.1.8/SHA256SUMS',
       assets: [
         {
           kind: 'cli',
           platform: 'windows',
           arch: 'amd64',
+          format: 'zip',
           filename: 'windshare-v0.1.8-windows-amd64.zip',
           href: '/downloads/v0.1.8/windshare-v0.1.8-windows-amd64.zip',
         },
@@ -112,6 +122,7 @@ describe('runtime release downloads manifest parsing', () => {
           kind: 'cli',
           platform: 'macos',
           arch: 'arm64',
+          format: 'tar.gz',
           filename: 'windshare-v0.1.8-darwin-arm64.tar.gz',
           href: '/downloads/v0.1.8/windshare-v0.1.8-darwin-arm64.tar.gz',
         },
@@ -152,7 +163,64 @@ describe('runtime release downloads manifest parsing', () => {
     expect(parseReleaseDownloadAsset('v0.1.3', 'windshare-v0.1.4-windows-amd64.zip')).toBeUndefined()
   })
 
-  it('orders Apple Silicon before Intel on macOS and recommends arm64 when macOS UA omits arch', () => {
+  it('recommends one notarized DMG per chip while preserving alternative downloads', () => {
+    const { version, images } = macosRelease
+    const manifest = collectReleaseDownloads(version, images.map(image => image.filename))
+    expect(manifest.assets).toHaveLength(images.length)
+    for (const { arch, distribution, filename } of images) {
+      expect(manifest.assets).toContainEqual(expect.objectContaining({
+        filename, arch, platform: 'macos', kind: 'desktop', format: 'dmg', notarization: distribution,
+      }))
+    }
+    const preference = { preferredKind: 'desktop', allowOtherKind: true } as const
+    const unknownCpu = { platform: 'macos', arch: undefined } as const
+    expect(selectDownloadTarget(manifest, unknownCpu, preference)).toEqual({
+      kind: 'architecture-choice',
+      assets: [
+        expect.objectContaining({ arch: 'arm64', notarization: 'notarized' }),
+        expect.objectContaining({ arch: 'amd64', notarization: 'notarized' }),
+      ],
+    })
+    const intel = { platform: 'macos', arch: 'amd64' } as const
+    expect(selectRecommendedAsset(manifest, intel, preference)).toMatchObject({
+      arch: 'amd64', notarization: 'notarized',
+    })
+    const partial = collectReleaseDownloads(version, images
+      .filter(image => image.arch === 'arm64' && image.distribution === 'unnotarized')
+      .map(image => image.filename))
+    expect(selectDownloadTarget(partial, unknownCpu, preference)).toEqual({
+      kind: 'architecture-choice', assets: [expect.objectContaining({ arch: 'arm64', notarization: 'unnotarized' })],
+    })
+    expect(selectDownloadTarget(partial, intel, preference)).toBeUndefined()
+  })
+
+  it('scopes first-launch warnings to the DMGs in each download group', () => {
+    const { version, images } = macosRelease
+    const manifest = collectReleaseDownloads(version, images.map(image => image.filename))
+    const target = selectDownloadTarget(manifest, { platform: 'macos', arch: undefined }, {
+      preferredKind: 'desktop', allowOtherKind: true,
+    })
+    const featured = featuredMacDownloads(target)
+    const alternatives = manifest.assets.filter(asset => !featured.assets.includes(asset))
+    expect(featured.guidance).toBe('standard')
+    expect(macInstallGuidance(alternatives)).toBe('warn-group')
+
+    const mixed = [
+      ...featured.assets.filter(asset => asset.arch === 'arm64'),
+      ...alternatives.filter(asset => asset.arch === 'amd64'),
+    ]
+    expect(macInstallGuidance(mixed)).toBe('warn-per-asset')
+    const single = selectDownloadTarget({ ...manifest, assets: mixed }, { platform: 'macos', arch: 'arm64' }, {
+      preferredKind: 'desktop', allowOtherKind: true,
+    })
+    expect(featuredMacDownloads(single).guidance).toBe('standard')
+
+    const archives = collectReleaseDownloads(version, [`windshare-desktop-${version}-darwin-arm64.tar.gz`])
+    expect(macInstallGuidance(archives.assets)).toBeUndefined()
+    expect(macInstallGuidance([...alternatives, ...archives.assets])).toBe('warn-per-asset')
+  })
+
+  it('prefers Apple Silicon for CLI-only macOS releases when the browser omits the CPU', () => {
     const manifest = collectReleaseDownloads('v0.2.0', [
       'SHA256SUMS',
       'wsrelay-v0.2.0-linux-amd64.tar.gz',
@@ -238,10 +306,12 @@ describe('official downloads runtime store', () => {
       status: 'ready',
       manifest: {
         version: 'v0.1.9',
+        checksumsHref: '/downloads/v0.1.9/SHA256SUMS',
         assets: [{
           kind: 'cli',
           platform: 'windows',
           arch: 'amd64',
+          format: 'zip',
           filename: 'windshare-v0.1.9-windows-amd64.zip',
           href: '/downloads/v0.1.9/windshare-v0.1.9-windows-amd64.zip',
         }],
@@ -531,13 +601,43 @@ describe('portal release download recommendation', () => {
     const withDesktop = collectReleaseDownloads('v0.2.0', [
       'windshare-v0.2.0-windows-amd64.zip',
       'windshare-desktop-v0.2.0-windows-amd64.msi',
-      'windshare-desktop-v0.2.0-linux-amd64.AppImage',
+      'windshare-desktop-v0.2.0-linux-amd64.tar.gz',
+      'windshare-desktop-v0.2.0-linux-amd64.deb',
       'windshare-v0.2.0-linux-arm64.zip',
     ])
     expect(selectRecommendedAsset(withDesktop, winVisitor, {
       preferredKind: 'desktop',
       allowOtherKind: true,
     })?.filename).toBe('windshare-desktop-v0.2.0-windows-amd64.msi')
+    expect(selectRecommendedAsset(withDesktop, { platform: 'linux', arch: 'amd64' }, {
+      preferredKind: 'desktop',
+      allowOtherKind: true,
+    })?.filename).toBe('windshare-desktop-v0.2.0-linux-amd64.deb')
+    const linuxDesktopGroup = groupReleaseAssets(withDesktop).find(group => group.key === 'desktop:linux')
+    expect(linuxDesktopGroup?.assets.map(asset => formatAssetChipLabel(asset, linuxDesktopGroup.assets)))
+      .toEqual(['x64 · deb', 'x64 · tar.gz'])
+    expect(linuxDesktopGroup?.assets.map(asset => formatDownloadAction(en, asset, {
+      includeArch: hasMultipleArchesForTarget(withDesktop, linuxDesktopGroup),
+      includeFormat: hasMultipleFormatsForAsset(withDesktop.assets, asset),
+    }))).toEqual(['Download for Linux (deb)', 'Download for Linux (tar.gz)'])
+    const multiArchLinux = collectReleaseDownloads('v0.2.0', [
+      'windshare-desktop-v0.2.0-linux-amd64.deb',
+      'windshare-desktop-v0.2.0-linux-amd64.tar.gz',
+      'windshare-desktop-v0.2.0-linux-arm64.deb',
+      'windshare-desktop-v0.2.0-linux-arm64.tar.gz',
+    ])
+    const recommendedLinux = selectRecommendedAsset(multiArchLinux, { platform: 'linux', arch: 'amd64' }, {
+      preferredKind: 'desktop',
+      allowOtherKind: true,
+    })
+    expect(recommendedLinux && formatDownloadAction(en, recommendedLinux, {
+      includeArch: hasMultipleArchesForTarget(multiArchLinux, recommendedLinux),
+      includeFormat: hasMultipleFormatsForAsset(multiArchLinux.assets, recommendedLinux),
+    })).toBe('Download for Linux (x64 · deb)')
+    expect(recommendedLinux && formatDownloadAction(zh, recommendedLinux, {
+      includeArch: hasMultipleArchesForTarget(multiArchLinux, recommendedLinux),
+      includeFormat: hasMultipleFormatsForAsset(multiArchLinux.assets, recommendedLinux),
+    })).toBe('下载 Linux 版 (x64 · deb)')
     expect(selectRecommendedAsset(withDesktop, winVisitor, {
       preferredKind: 'cli',
       allowOtherKind: false,
@@ -588,5 +688,34 @@ describe('portal release download recommendation', () => {
     expect(buildQuickInstallCommand({ platform: 'macos', arch: undefined }, 'https://evil.example;id'))
       .toBe('curl -fsSL https://ws.ourworld.top/get-wind.sh | sh')
     expect(buildQuickInstallCommand({ platform: 'windows', arch: 'amd64' })).toBeUndefined()
+  })
+
+  it('deduplicates canonical extensions when checking whether an asset target has multiple formats', () => {
+    const linuxTarget = { kind: 'desktop', platform: 'linux', arch: 'amd64' } as const
+    const sameFormatVariants = collectReleaseDownloads('v0.2.0', [
+      'windshare-desktop-v0.2.0-linux-amd64.deb',
+      'windshare-desktop-v0.2.0-linux-x64.DEB',
+    ])
+    expect(sameFormatVariants.assets).toHaveLength(2)
+    expect(hasMultipleFormatsForAsset(sameFormatVariants.assets, linuxTarget)).toBe(false)
+
+    const macCliSameFormat = collectReleaseDownloads('v0.2.0', [
+      'windshare-v0.2.0-darwin-arm64.tar.gz',
+      'windshare-v0.2.0-macos-arm64.TAR.GZ',
+    ])
+    expect(macCliSameFormat.assets).toHaveLength(2)
+    expect(hasMultipleFormatsForAsset(macCliSameFormat.assets, {
+      kind: 'cli',
+      platform: 'macos',
+      arch: 'arm64',
+    })).toBe(false)
+
+    expect(parseReleaseDownloadAsset('v0.2.0', 'windshare-desktop-v0.2.0-linux-amd64')).toBeUndefined()
+
+    const distinctFormats = collectReleaseDownloads('v0.2.0', [
+      'windshare-desktop-v0.2.0-linux-amd64.deb',
+      'windshare-desktop-v0.2.0-linux-AMD64.TAR.GZ',
+    ])
+    expect(hasMultipleFormatsForAsset(distinctFormats.assets, linuxTarget)).toBe(true)
   })
 })

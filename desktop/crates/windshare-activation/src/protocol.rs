@@ -182,14 +182,44 @@ pub enum Reply {
     Rejected { message: String },
 }
 
+#[derive(Debug)]
+pub enum EncodeError {
+    Serialize(serde_json::Error),
+    TooLarge { bytes: usize },
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Serialize(error) => write!(formatter, "Could not encode the request: {error}"),
+            Self::TooLarge { .. } => formatter.write_str(
+                "The selected paths are too long to send together. Select fewer files or folders and try again.",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+/// Only payloads that passed the IPC size check can reach a channel writer.
+pub struct EncodedMessage(Vec<u8>);
+
+impl std::ops::Deref for EncodedMessage {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// # Errors
 /// Rejects serialization failures and messages larger than the IPC bound.
-pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+pub fn encode<T: Serialize>(value: &T) -> Result<EncodedMessage, EncodeError> {
+    let bytes = serde_json::to_vec(value).map_err(EncodeError::Serialize)?;
     if bytes.len() > MAX_MESSAGE_BYTES {
-        return Err("Selection is too large; share its containing folder instead".into());
+        return Err(EncodeError::TooLarge { bytes: bytes.len() });
     }
-    Ok(bytes)
+    Ok(EncodedMessage(bytes))
 }
 
 /// # Errors

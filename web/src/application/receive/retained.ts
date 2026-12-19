@@ -323,7 +323,9 @@ async function exportPartialRetainedTask(
   if (record.backend !== 'opfs') {
     throw new DOMException('Partial ZIP export is only available for browser-stored ZIP downloads', 'InvalidStateError')
   }
-  await exportPartialOPFSZip(record, env.store, resolveOPFSEnv(env), env.windowPort, env.signal)
+  await exportPartialOPFSZip(record.taskId, {
+    store: env.store, env: resolveOPFSEnv(env), windowPort: env.windowPort, diagnostics: retainedDiagnostics(env, record),
+  }, env.signal)
   return { kind: 'completed' }
 }
 

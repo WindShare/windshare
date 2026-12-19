@@ -6,7 +6,8 @@ import { ReceiveForm } from './ReceiveForm'
 import { ClientDownloads } from './ClientDownloads'
 import { ShareGuide } from './ShareGuide'
 import { loadOfficialDownloads, prefetchOfficialDownloads } from './official-downloads'
-import { buildQuickInstallCommand, detectVisitorEnvironment } from './release-downloads'
+import { detectVisitorEnvironment } from './download-visitor'
+import { buildQuickInstallCommand } from './release-downloads'
 import { CONSOLE_TABS, type PortalTab } from './tabs'
 
 function tabNeedsReleaseManifest(tab: PortalTab, hasUnixQuickInstall: boolean): boolean {
@@ -61,15 +62,13 @@ export function ShareConsole({ controller, activeTab, onTabChange }: {
           </button>
         })}
       </div>
-      <div className="portal-console-panels">
-        {CONSOLE_TABS.map(tab => <div key={tab.id} role="tabpanel" className="portal-tab-panel"
-          id={`portal-panel-${tab.id}`} aria-labelledby={`portal-tab-${tab.id}`}
-          aria-hidden={activeTab !== tab.id} inert={activeTab !== tab.id}>
-          {tab.id === 'receive' && <ReceiveForm controller={controller} />}
-          {tab.id === 'cli' && <ShareGuide />}
-          {tab.id === 'download' && <ClientDownloads />}
-        </div>)}
-      </div>
+      {/* Keep form and disclosure state mounted without sizing the active tab from hidden content. */}
+      {CONSOLE_TABS.map(tab => <div key={tab.id} role="tabpanel" className="portal-tab-panel"
+        id={`portal-panel-${tab.id}`} aria-labelledby={`portal-tab-${tab.id}`} hidden={activeTab !== tab.id}>
+        {tab.id === 'receive' && <ReceiveForm controller={controller} />}
+        {tab.id === 'cli' && <ShareGuide />}
+        {tab.id === 'download' && <ClientDownloads active={activeTab === 'download'} />}
+      </div>)}
     </div>
   )
 }

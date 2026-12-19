@@ -17,18 +17,19 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 	path := t.TempDir()
-	root, _, err := OpenContainer(path, false)
+	root, err := containerfs.OpenExistingContainer(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer root.Close()
 
 	// Create staged file and publish to absent destination.
-	staged, err := openChildFile(root, "staged.part", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
+	staged, err := containerfs.OpenChildFile(root, "staged.part", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,10 +37,9 @@ func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 		_ = staged.Close()
 		t.Fatal(err)
 	}
-	if err := staged.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := renameFileNoReplace(root, "staged.part", root, "final.txt", false); err != nil {
+	firstStage := containerfs.NewStagedFile(root, "staged.part", staged)
+	publishErr := firstStage.Publish(root, "final.txt")
+	if err := errors.Join(publishErr, firstStage.Close()); err != nil {
 		t.Fatalf("publish to absent target failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(path, "staged.part")); !errors.Is(err, fs.ErrNotExist) {
@@ -51,7 +51,7 @@ func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 	}
 
 	// Second publish to existing target must report collision and leave target untouched.
-	second, err := openChildFile(root, "second.part", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
+	second, err := containerfs.OpenChildFile(root, "second.part", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,10 +59,11 @@ func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 		_ = second.Close()
 		t.Fatal(err)
 	}
-	if err := second.Close(); err != nil {
+	secondStage := containerfs.NewStagedFile(root, "second.part", second)
+	collisionErr := secondStage.Publish(root, "final.txt")
+	if err := secondStage.Close(); err != nil {
 		t.Fatal(err)
 	}
-	collisionErr := renameFileNoReplace(root, "second.part", root, "final.txt", false)
 	if !errors.Is(collisionErr, ErrNamespaceCollision) && !errors.Is(collisionErr, fs.ErrExist) {
 		t.Fatalf("no-replace publish over existing target = %v, want collision", collisionErr)
 	}
@@ -75,38 +76,11 @@ func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 	}
 }
 
-func TestSmallFilesFastPathLeavesNoSidecarArtifacts(t *testing.T) {
-	ctx := context.Background()
-	root := t.TempDir()
-	auth, err := New(Config{RootPath: root, CreateRoot: true})
-	if err != nil {
-		t.Fatal(err)
-	}
+func publishSmallFiles(t testing.TB, root string, fileCount int) {
+	t.Helper()
+	ctx := t.Context()
+	auth, session, intent, rootAdm := openTestResultRootSession(t, root, 0x21)
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
-		t.Fatal(err)
-	}
-	sel := testSelectionSpec(t, 0x21)
-	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
-	if err != nil || lookup.Kind() != LookupCreateReady {
-		t.Fatalf("select = (%v, %v)", lookup.Kind(), err)
-	}
-	art, err := receivecontract.NewResultRootDirectoryTree(receivecontract.NewSyntheticSelectionResultRoot())
-	if err != nil {
-		t.Fatal(err)
-	}
-	op, err := auth.CreateOperation(ctx, lookup, art)
-	if err != nil {
-		t.Fatal(err)
-	}
-	intent, _ := op.ReceiveIntent()
-	session, err := auth.OpenOperation(ctx, op)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rootAdm := testAdmitRoot(t, session, intent, 0x22)
-
-	const fileCount = 200
 	for i := range fileCount {
 		name := fmt.Sprintf("file-%03d.txt", i)
 		payload := fmt.Appendf(nil, "payload-%03d", i)
@@ -133,12 +107,29 @@ func TestSmallFilesFastPathLeavesNoSidecarArtifacts(t *testing.T) {
 	if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 	if err := auth.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func BenchmarkPublishSmallFiles(b *testing.B) {
+	// Include journal batching and final retirement. A fresh destination
+	// keeps each batch independent of earlier receipts and collisions.
+	const filesPerBatch = 2000
+	for b.Loop() {
+		publishSmallFiles(b, b.TempDir(), filesPerBatch)
+	}
+	b.ReportMetric(float64(b.N)*filesPerBatch/b.Elapsed().Seconds(), "files/s")
+}
+
+func TestSmallFilesFastPathLeavesNoSidecarArtifacts(t *testing.T) {
+	t.Parallel()
+	const fileCount = 200
+	root := t.TempDir()
+	publishSmallFiles(t, root, fileCount)
 
 	// Destination must contain only the result root directory (no .windshare-tmp,
 	// no .wsresume-*, no windshare-names-*.json, no .anchor).
@@ -164,7 +155,7 @@ func TestCompatibleNameRepairReusesMappingAcrossRestartWithoutJSONDump(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, 0x41)
@@ -222,7 +213,7 @@ func TestCompatibleNameRepairReusesMappingAcrossRestartWithoutJSONDump(t *testin
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -249,7 +240,7 @@ func TestCompatibleNameRepairReusesMappingAcrossRestartWithoutJSONDump(t *testin
 	if _, err := reTx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reSession.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := reSession.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -277,7 +268,7 @@ func TestJournalCompactionAndRedownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, 0x51)
@@ -315,7 +306,7 @@ func TestJournalCompactionAndRedownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := check.BindDestination(ctx); err != nil {
+	if err := check.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := check.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -329,7 +320,7 @@ func TestJournalCompactionAndRedownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer redl.Close()
-	if err := redl.BindDestination(ctx); err != nil {
+	if err := redl.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	redlLookup, err := redl.SelectOperation(ctx, sel, receivecontract.RedownloadOperation())
@@ -405,7 +396,7 @@ func TestConcurrentAutomaticCreateRechecksSelectionWhilePreservingRedownload(t *
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := auth.BindDestination(ctx); err != nil {
+		if err := auth.PrepareDestination(ctx); err != nil {
 			_ = auth.Close()
 			t.Fatal(err)
 		}
@@ -542,7 +533,7 @@ func TestSmallFileAcceptClockAndSameSessionPauseReadmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, 0x61)
@@ -622,7 +613,7 @@ func TestSmallFileAcceptClockAndSameSessionPauseReadmission(t *testing.T) {
 	if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 	res, _ := intent.MaterializationPlan().DestinationReservation()
@@ -640,7 +631,7 @@ func testID16[T ~[catalog.IdentityBytes]byte](seed byte) T {
 	return id
 }
 
-func testSelectionSpec(t *testing.T, seed byte) transfer.SelectionSpec {
+func testSelectionSpec(t testing.TB, seed byte) transfer.SelectionSpec {
 	t.Helper()
 	rules, err := transfer.NewSelectionRules(true, nil)
 	if err != nil {
@@ -653,7 +644,7 @@ func testSelectionSpec(t *testing.T, seed byte) transfer.SelectionSpec {
 	return sel
 }
 
-func testAdmitRoot(t *testing.T, session transfer.DirectTreeSession, intent transfer.ReceiveIntent, seed byte) transfer.DirectoryAdmission {
+func testAdmitRoot(t testing.TB, session transfer.DirectTreeSession, intent transfer.ReceiveIntent, seed byte) transfer.DirectoryAdmission {
 	t.Helper()
 	req, err := transfer.NewDirectoryMaterializationRequest(
 		intent,
@@ -743,7 +734,7 @@ func testMaterializationFile(
 }
 
 func testMaterializationFileSeq(
-	t *testing.T,
+	t testing.TB,
 	session transfer.DirectTreeSession,
 	intent transfer.ReceiveIntent,
 	seq uint64,

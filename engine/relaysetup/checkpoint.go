@@ -1,14 +1,17 @@
 package relaysetup
 
-import (
-	"context"
-)
+import "context"
 
 func ownsPending(current Snapshot, pending *PendingSetup) error {
-	if current.Pending == nil || current.Pending.OperationID != pending.OperationID {
-		return ErrSetupSuperseded
+	if current.Pending != nil && current.Pending.OperationID == pending.OperationID {
+		return nil
 	}
-	return nil
+	// Cancellation frees the pairing slot before the relay confirms revocation.
+	// Another pairing may already own that slot when this operation resumes.
+	if work, ok := current.revocations[pending.OperationID]; ok {
+		return work.failure(ErrSetupSuperseded)
+	}
+	return ErrSetupSuperseded
 }
 
 func (run *workflow) currentPending(pending *PendingSetup) (Snapshot, error) {
@@ -38,8 +41,8 @@ func (run *workflow) checkpoint(ctx context.Context, pending *PendingSetup, chan
 	})
 }
 
-func (run *workflow) clearPending(ctx context.Context, pending *PendingSetup) error {
-	_, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+func (run *workflow) clearPending(ctx context.Context, pending *PendingSetup) (Snapshot, error) {
+	return run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		if err := ownsPending(*current, pending); err != nil {
 			return err
 		}
@@ -49,5 +52,4 @@ func (run *workflow) clearPending(ctx context.Context, pending *PendingSetup) er
 		current.Pending = nil
 		return nil
 	})
-	return err
 }

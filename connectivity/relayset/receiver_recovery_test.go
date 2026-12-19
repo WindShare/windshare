@@ -94,7 +94,7 @@ func TestReceiverRecoveryLongOutagePreservesEndpointDecisions(t *testing.T) {
 			previousAttempt = value.Attempt
 		}
 		if value.Phase == ReceiverRecoveryWaiting && value.Endpoint == "stopped" {
-			t.Fatal("permanently stopped relay entered retry waiting")
+			t.Fatal("stopped relay entered retry waiting")
 		}
 	}
 	if !waiting {
@@ -196,10 +196,10 @@ func TestReceiverRecoveryRequiresStopsFromEveryResolvedRoute(t *testing.T) {
 			}
 			var resolutions, alternateDials atomic.Int32
 			config := receiverUnavailableConfig(known)
-			config.ResolveEndpoints = func(context.Context) ([]string, error) {
+			config.Discovery = testCandidateDiscovery(func(context.Context) ([]string, error) {
 				resolutions.Add(1)
 				return test.additional, test.resolveErr
-			}
+			})
 			config.Dial = func(_ context.Context, dial relayv2.ReceiverConfig) (ReceiverConnection, error) {
 				if dial.RelayBaseURL == alternate {
 					alternateDials.Add(1)
@@ -271,7 +271,7 @@ func TestReceiverRecoveryAttemptDeadlineAndCancellationJoin(t *testing.T) {
 type receiverBlockedRetryClock struct{ waiting chan struct{} }
 
 func (*receiverBlockedRetryClock) Now() time.Time { return time.Unix(1, 0) }
-func (clock *receiverBlockedRetryClock) Wait(ctx context.Context, _ time.Duration) error {
+func (clock *receiverBlockedRetryClock) Wait(ctx context.Context, _ time.Duration, _ <-chan struct{}) error {
 	close(clock.waiting)
 	<-ctx.Done()
 	return ctx.Err()
@@ -376,17 +376,17 @@ func TestReceiverRecoveryDescriptorAndDelayBounds(t *testing.T) {
 		t.Fatal("identity failure was reversible")
 	}
 	started := clock.Now()
-	delay, phase := recovery.localRetryDelay(started, 0, nil)
-	if delay != receiverRetryDelay/2 || phase != ReceiverRecoveryRetrying {
-		t.Fatal(delay, phase)
+	pace := recovery.retryPace(started, 0)
+	if pace.delay != receiverRetryDelay/2 || pace.phase != ReceiverRecoveryRetrying {
+		t.Fatal(pace)
 	}
-	clock.Wait(context.Background(), time.Hour)
+	clock.Wait(context.Background(), time.Hour, nil)
 	err := &relayv2.RelayError{Code: v2.ErrorAdmission, RetryAfter: time.Hour}
 	recovery.recordFailure("one", err)
-	delay, phase = recovery.localRetryDelay(started, 100, err)
-	delay = recovery.scheduleEndpointRetry("one", phase, delay, nil, err)
-	if delay != receiverMaximumRetryDelay || phase != ReceiverRecoveryWaiting {
-		t.Fatal(delay, phase)
+	pace = recovery.retryPace(started, 100)
+	delay := recovery.scheduleEndpointRetry("one", pace, nil)
+	if delay != receiverMaximumRetryDelay || pace.phase != ReceiverRecoveryWaiting {
+		t.Fatal(delay, pace)
 	}
 	for _, options := range []ReceiverRecoveryOptions{{InitialWait: -1}, {FastWindow: -1}, {WaitTimeout: -1}} {
 		if _, err := NewReceiverRecovery(options); err == nil {
@@ -448,7 +448,7 @@ func TestReceiverHardDeadlineOnlyBindsItsEndpointAcrossJoins(t *testing.T) {
 		t.Fatalf("join=%v elapsed=%s dials=(%d,%d)", err, clock.Now().Sub(start), busy.Load(), healthy.Load())
 	}
 	// A replacement on the blocked route waits out the original deadline even
-	// with minimum jitter, then receives a permanent answer on the next dial.
+	// with minimum jitter, then receives a terminal answer on the next dial.
 	config.Receiver.Capability.Relays = []string{blocked}
 	config.Dial = func(context.Context, relayv2.ReceiverConfig) (ReceiverConnection, error) {
 		busy.Add(1)
@@ -504,9 +504,9 @@ func TestReceiverRecoveryRequiresInitialDescriptorAuthFromEveryResolvedRoute(t *
 			var alternateDials atomic.Int32
 			config := receiverUnavailableConfig(known)
 			if len(test.additional) != 0 || test.resolveErr != nil {
-				config.ResolveEndpoints = func(context.Context) ([]string, error) {
+				config.Discovery = testCandidateDiscovery(func(context.Context) ([]string, error) {
 					return test.additional, test.resolveErr
-				}
+				})
 			}
 			config.Dial = func(_ context.Context, dial relayv2.ReceiverConfig) (ReceiverConnection, error) {
 				if dial.RelayBaseURL == alternate {

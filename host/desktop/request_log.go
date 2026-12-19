@@ -3,9 +3,12 @@ package desktop
 import (
 	"net/url"
 
+	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/core/urlhost"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/recovery"
 )
 
@@ -40,7 +43,7 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 	}
 	switch request.Command {
 	case "account":
-		if request.Account != nil {
+		if request.Account != nil && accountHandlerFor(account.Operation(request.Account.Action)) != nil {
 			fields.Action = request.Account.Action
 		}
 	case "switch_relay":
@@ -125,6 +128,9 @@ func (a *Application) logReceiveState(view ReceiveView) {
 		"content_path":         view.ContentPath,
 		"discovered_files":     view.DiscoveredFiles,
 		"published_files":      view.PublishedFiles,
+		"checkpoint_progress":  view.CheckpointProgress,
+		"completed_bytes":      view.CompletedBytes,
+		"pending_resume_bytes": view.PendingResumeBytes,
 	}
 	if view.Attention != "" {
 		fields["attention"] = view.Attention
@@ -204,6 +210,104 @@ func (a *Application) logReceiveCommandIdempotent(
 	a.deps.log("host.receive_command_idempotent", fields)
 }
 
+func (a *Application) logReceiveStop(stop engine.ReceiveStopEvidence) {
+	fields := map[string]any{"share_stop": stop.Source.String()}
+	if !stop.Instance.IsZero() {
+		fields["share_instance_id"] = diagnostics.EncodeIdentity(stop.Instance[:])
+	}
+	a.deps.log("host.receive_stop_confirmed", fields)
+}
+
+// The host view uses hex IDs. Include the engine's encoding so traces can
+// be joined even when a historical task has no active desktop session.
+type checkpointRef struct {
+	viewID string
+	id     receivecontract.OperationID
+	share  catalog.ShareInstance
+}
+
+func (tr *receiveTransferRecord) checkpointRef() checkpointRef {
+	return checkpointRef{tr.id, tr.receiveOpID, tr.shareInstance}
+}
+
+func (ret *retainedReceiveRecord) checkpointRef() checkpointRef {
+	return checkpointRef{ret.id, ret.opID, ret.shareInstance}
+}
+
+func (ref checkpointRef) fields() map[string]any {
+	fields := map[string]any{
+		"operation_id":         ref.viewID,
+		"receive_operation_id": encodeIdentity(ref.id[:]),
+		"operation":            diagnostics.EncodeIdentity(ref.id[:]),
+	}
+	if !ref.share.IsZero() {
+		fields["share_instance_id"] = diagnostics.EncodeIdentity(ref.share[:])
+	}
+	return fields
+}
+
+func (a *Application) logCheckpointDecision(ref checkpointRef, assessment engine.ReceiveStopAssessment, action, reason string) {
+	fields := ref.fields()
+	fields["share_stop"] = assessment.Source.String()
+	fields["relay_coverage"] = assessment.RelayCoverage()
+	fields["action"] = action
+	fields["reason"] = reason
+	a.deps.log("host.receive_stopped_checkpoint_decision", fields)
+}
+
+func (a *Application) logProtectedCheckpoint(ret *retainedReceiveRecord, assessment engine.ReceiveStopAssessment) {
+	reason := "inspection_required"
+	switch {
+	case ret.running:
+		reason = "output_busy"
+	case ret.state == recovery.OperationCleanupPending:
+		reason = "cleanup_pending"
+	case ret.cleanupErr != nil:
+		reason = "previous_cleanup_error"
+	}
+	a.logCheckpointDecision(ret.checkpointRef(), assessment, "retain", reason)
+}
+
+func (a *Application) logEngineCheckpoint(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult], assessment engine.ReceiveStopAssessment) {
+	rec := result.Value.Recovery
+	fields := tr.checkpointRef().fields()
+	fields["share_stop"] = assessment.Source.String()
+	fields["relay_coverage"] = assessment.RelayCoverage()
+	fields["evidence_reason"] = assessment.Reason()
+	fields["retention"] = rec.Retention.String()
+	fields["inspection_required"] = rec.NeedsInspection()
+	fields["cleanup_scope"] = result.Value.CleanupScope.String()
+	a.deps.log("host.receive_stopped_checkpoint_settled", fields)
+}
+
+func (a *Application) logCheckpointDiscard(ref checkpointRef, report recovery.DiscardReport, outcome receiveDiscardOutcome, err error, rootChanged bool) {
+	fields := ref.fields()
+	fields["status"] = string(report.Status)
+	if rootChanged {
+		fields["root_changed"] = true
+	}
+	switch outcome {
+	case receiveDiscardRetired:
+		if report.Status == recovery.Discarded {
+			fields["cleanup_result"] = "removed"
+		} else {
+			fields["cleanup_result"] = "already_absent"
+		}
+	case receiveDiscardConfirmationRequired:
+		fields["cleanup_result"] = "confirmation_required"
+	case receiveDiscardIncomplete:
+		fields["cleanup_result"] = "pending"
+	case receiveDiscardFailed:
+		fields["cleanup_result"] = "failed"
+	}
+	if err != nil {
+		f := engineFailure(receiveDiscardFailedCode, err)
+		fields["error_code"] = f.Code
+		fields["engine_error_code"] = f.EngineCode
+	}
+	a.deps.log("host.receive_retained_discard_settled", fields)
+}
+
 func (a *Application) logDiscardSettledWithError(
 	operationID string,
 	receiveOpID receivecontract.OperationID,
@@ -220,6 +324,21 @@ func (a *Application) logDiscardSettledWithError(
 		"report_status":        string(status),
 		"error_code":           f.Code,
 		"engine_error_code":    f.EngineCode,
+	})
+}
+
+func (a *Application) logReceiveDeliveryReconciledLocked(tr *receiveTransferRecord, previous ReceiveTransferState) {
+	if a.deps.log == nil {
+		return
+	}
+	a.deps.log("host.receive_delivery_reconciled", map[string]any{
+		"operation_id":           tr.id,
+		"receive_operation_id":   encodeIdentity(tr.receiveOpID[:]),
+		"previous_state":         previous,
+		"state":                  tr.state,
+		"attention":              tr.attention,
+		"published_bytes":        tr.publishedBytes,
+		"source_omitted_entries": tr.sourceOmittedEntries,
 	})
 }
 
@@ -340,4 +459,32 @@ func endpointOrigin(raw string) string {
 		return ""
 	}
 	return origin
+}
+
+func (target receiveRecoveryTarget) logFields() map[string]any {
+	var rowID string
+	if target.restored != nil {
+		rowID = target.restored.id
+	} else {
+		rowID = target.owner.id
+	}
+	return map[string]any{
+		"operation_id":         rowID,
+		"receive_operation_id": encodeIdentity(target.opID[:]),
+		"recovery_version":     target.version,
+	}
+}
+
+func (a *Application) logInterruptedResumeLookup(target receiveRecoveryTarget) {
+	fields := target.logFields()
+	fields["state"] = target.owner.state
+	a.deps.log("host.receive_interrupted_resume_lookup", fields)
+}
+
+func (a *Application) logReceiveLookupFailed(target receiveRecoveryTarget, err error) {
+	f := engineFailure("retained_lookup_failed", err)
+	fields := target.logFields()
+	fields["error_code"] = f.Code
+	fields["engine_error_code"] = f.EngineCode
+	a.deps.log("host.receive_retained_lookup_failed", fields)
 }

@@ -10,8 +10,11 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/core/transfer/revisionwait"
 	"github.com/windshare/windshare/engine/internal/preview"
 )
 
@@ -22,9 +25,18 @@ const (
 )
 
 type previewRevisionReader interface {
-	OpenRevision(ctx context.Context, file catalog.FileID) (transfer.OpenedRevision, error)
-	ReadRange(ctx context.Context, lease transfer.RevisionHandle, descriptor content.FileRevisionDescriptor, requested content.Range, sink transfer.RangeSink) error
-	ReleaseRevision(ctx context.Context, lease transfer.RevisionHandle) error
+	OpenInteractiveRevision(context.Context, catalog.FileID) (transfer.OpenedRevision, error)
+	ReleaseRevision(context.Context, transfer.RevisionHandle) error
+	transfer.RangeReader
+	transfer.SessionIdentity
+	WaitSessionChange(context.Context, protocolsession.ProtocolSessionID) (protocolsession.ProtocolSessionID, error)
+	PrioritizeRevisionRetry(context.Context, *revisionwait.CapacitySignal) *revisionwait.RetryTurn
+}
+
+type previewSource struct {
+	reader      previewRevisionReader
+	observe     func(context.Context)
+	diagnostics diagnostics.Sink
 }
 
 type FilePreviewKind string
@@ -98,46 +110,66 @@ func (s *Session) StreamFilePreview(
 	defer stopSession()
 
 	request.Mode = mode
-	observe := func(ctx context.Context) { lease.ObserveContent(ctx) }
-	return streamFilePreview(opCtx, lease.Context(), lease.Continuation(), observe, request, onReady)
+	source := previewSource{
+		reader: lease.Continuation(), diagnostics: s.deps.Control.Diagnostics,
+		observe: func(ctx context.Context) { lease.ObserveContent(ctx) },
+	}
+	return streamFilePreview(opCtx, lease.Context(), source, request, onReady)
 }
 
 func streamFilePreview(
 	opCtx context.Context,
 	releaseBaseCtx context.Context,
-	cont previewRevisionReader,
-	observe func(context.Context),
+	source previewSource,
 	request FilePreviewRequest,
 	onReady func(FilePreviewMeta) (io.Writer, error),
 ) error {
-	for attempt := 0; ; attempt++ {
+	var reopens int
+	var capacityRecoveryUsed bool
+	before := source.reader.ProtocolSessionID()
+	opened, err := source.reader.OpenInteractiveRevision(opCtx, request.FileID)
+	for {
 		ready := false
-		err := streamFilePreviewOnce(opCtx, releaseBaseCtx, cont, observe, request, func(meta FilePreviewMeta) (io.Writer, error) {
-			ready = true
-			return onReady(meta)
-		})
-		// A reconnect or idle-handle eviction on an unchanged file reopens a fresh
-		// RevisionHandle before headers are sent; restarting from offset 0 keeps the
-		// single-handle header verification invariant without surfacing a false drift error.
-		if err == nil || ready || attempt >= maxPreviewReopenRetries || opCtx.Err() != nil || !isReusableRevisionReopen(err) {
+		if err == nil {
+			err = source.streamOpenedPreview(opCtx, releaseBaseCtx, opened, request, func(meta FilePreviewMeta) (io.Writer, error) {
+				ready = true
+				return onReady(meta)
+			})
+		} else {
+			err = classifyPreviewError(err)
+		}
+		// Once headers are sent a restart could splice two different payloads.
+		if err == nil || ready || opCtx.Err() != nil {
 			return err
 		}
+		if signal, busy := revisionwait.MatchCapacitySignal(err); busy {
+			if capacityRecoveryUsed {
+				return err
+			}
+			capacityRecoveryUsed = true
+			opened, err = source.retryAfterCapacity(opCtx, request, before, signal)
+			continue
+		}
+		// Reopening a matching revision preserves the single-handle header check.
+		// A transient quota denial must not spend that separate recovery attempt.
+		if reopens >= maxPreviewReopenRetries || !isReusableRevisionReopen(err) {
+			return err
+		}
+		reopens++
+		before = source.reader.ProtocolSessionID()
+		opened, err = source.reader.OpenInteractiveRevision(opCtx, request.FileID)
 	}
 }
 
-func streamFilePreviewOnce(
+func (source previewSource) streamOpenedPreview(
 	opCtx context.Context,
 	releaseBaseCtx context.Context,
-	cont previewRevisionReader,
-	observe func(context.Context),
+	opened transfer.OpenedRevision,
 	request FilePreviewRequest,
 	onReady func(FilePreviewMeta) (io.Writer, error),
 ) error {
 	mode := request.Mode
-	opened, err := cont.OpenRevision(opCtx, request.FileID)
-	if err != nil {
-		return classifyPreviewError(err)
-	}
+	cont := source.reader
 	defer func() {
 		releaseCtx, releaseCancel := context.WithTimeout(releaseBaseCtx, previewReleaseTimeout)
 		defer releaseCancel()
@@ -155,8 +187,8 @@ func streamFilePreviewOnce(
 		if readErr != nil {
 			return nil, classifyPreviewError(readErr)
 		}
-		if observe != nil {
-			observe(opCtx)
+		if source.observe != nil {
+			source.observe(opCtx)
 		}
 		return data, nil
 	}

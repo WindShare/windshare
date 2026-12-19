@@ -2,6 +2,7 @@ import type { ReceiveStore } from '../../src/output/store/database'
 import type { ReceiveFileRecord, ReceiveTaskRecord } from '../../src/output/store/types'
 import { openNewFSASession } from '../../src/output/backends/fsa'
 import { initialReceiveState } from '../../src/transfer/state'
+import type { RecoveryScope } from '../../src/transfer/recovery-scope'
 
 export class MemoryReceiveStore {
   readonly tasks = new Map<string, ReceiveTaskRecord>()
@@ -47,6 +48,11 @@ export class MemoryReceiveStore {
   }
 
   async deleteFiles(ids: readonly string[]): Promise<void> {
+    for (const id of ids) this.files.delete(id)
+  }
+
+  async putTaskAndDeleteFiles(task: ReceiveTaskRecord, ids: readonly string[]): Promise<void> {
+    await this.putTask(task)
     for (const id of ids) this.files.delete(id)
   }
 
@@ -211,13 +217,14 @@ export class FakeDirectoryHandle {
   }
 }
 
-export async function openFolderFixture() {
+export async function openFolderFixture(recoveryScope?: RecoveryScope) {
   const memory = new MemoryReceiveStore()
   const parent = new FakeDirectoryHandle('Downloads', memory.events)
   const store = memory as unknown as ReceiveStore
   const session = await openNewFSASession({
     task: {
       taskId: 'task', selectionKey: 'selection',
+      ...(recoveryScope === undefined ? {} : { recoveryScope }),
       selection: { shareInstance: 'share', syntheticRoot: 'root', defaultSelected: true, rules: [] },
       artifact: { kind: 'directory-tree', name: 'Folder' }, lifecycle: initialReceiveState('task'),
     },

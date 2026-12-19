@@ -9,13 +9,11 @@ import './shell-frame.css'
 export function AppShell({
   className,
   bodyClassName,
-  leadingActions,
   trailingActions,
   children,
 }: {
   readonly className?: string
   readonly bodyClassName?: string
-  readonly leadingActions?: ReactNode
   readonly trailingActions?: ReactNode
   readonly children?: ReactNode
 }) {
@@ -30,7 +28,6 @@ export function AppShell({
           <span>WindShare</span>
         </a>
         <div className="app-shell-actions">
-          {leadingActions}
           <LanguageSelect className="app-shell-language" />
           <AppearanceToggle />
           {trailingActions}

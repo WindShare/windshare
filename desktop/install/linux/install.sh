@@ -4,61 +4,11 @@ set -euo pipefail
 shopt -u patsub_replacement 2>/dev/null || true
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=/dev/null
-source "$SCRIPT_DIR/install-meta.sh"
+# shellcheck source=installation.sh
+source "$SCRIPT_DIR/installation.sh"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/templates/shadow-check.sh"
-
-MODE="auto"
-while [[ "$#" -gt 0 ]]; do
-  case "$1" in
-    --user) MODE="user" ;;
-    --system) MODE="system" ;;
-    -h|--help)
-      echo "Usage: $0 [--user | --system]"
-      exit 0
-      ;;
-    *)
-      echo "Unknown option: $1" >&2
-      exit 1
-      ;;
-  esac
-  shift
-done
-
-if [[ "$MODE" == "auto" ]]; then
-  if [[ "$(id -u)" -eq 0 ]]; then
-    MODE="system"
-  else
-    MODE="user"
-  fi
-fi
-
-# System installs must remain world-readable even under restrictive root umasks.
-if [[ "$MODE" == "system" ]]; then
-  umask 022
-fi
-
-detect_nautilus_ext_dir() {
-  if command -v pkg-config >/dev/null 2>&1; then
-    local pc_dir
-    pc_dir="$(pkg-config --variable=extensiondir libnautilus-extension-4 2>/dev/null || true)"
-    if [[ -n "$pc_dir" ]]; then
-      printf '%s\n' "$pc_dir"
-      return
-    fi
-  fi
-  for candidate in \
-    "/usr/lib/${MULTIARCH}/nautilus/extensions-4" \
-    "/usr/lib64/nautilus/extensions-4" \
-    "/usr/lib/nautilus/extensions-4"; do
-    if [[ -d "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return
-    fi
-  done
-  printf '/usr/lib/%s/nautilus/extensions-4\n' "$MULTIARCH"
-}
+select_installation install "$@"
 
 quote_desktop() {
   # Escape `%` unconditionally so desktop launchers and file managers never expand
@@ -69,10 +19,15 @@ quote_desktop() {
     value="${value//\"/\\\"}"
     value="${value//\$/\\\$}"
     value="${value//\`/\\\`}"
-    printf '"%s"' "$value"
-  else
-    printf '%s' "$value"
+    value="\"$value\""
   fi
+
+  # The desktop string decoder runs first. Preserve Exec escapes through that pass.
+  value="${value//\\/\\\\}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\t'/\\t}"
+  printf '%s' "$value"
 }
 
 quote_shell() {
@@ -85,11 +40,9 @@ render_template() {
   local placeholder="$2"
   local replacement="$3"
   local destination="$4"
-  local mode="$5"
   local content
   content="$(<"$template_path")"
   printf '%s\n' "${content//"$placeholder"/$replacement}" > "$destination"
-  chmod "$mode" "$destination"
 }
 
 preferred_locale() {
@@ -110,127 +63,163 @@ preferred_locale() {
   printf '%s\n' "$primary"
 }
 
-write_entries() {
-  local share_dir="$1"
-  local exe_path="$2"
-  local exec_quoted
-  exec_quoted="$(quote_desktop "$exe_path")"
-
-  mkdir -p \
-    "$share_dir/applications" \
-    "$share_dir/kio/servicemenus" \
-    "$share_dir/kservices5/ServiceMenus" \
-    "$share_dir/nemo/actions"
-  render_template \
-    "$SCRIPT_DIR/templates/app.desktop.in" \
-    "@WINDSHARE_EXEC@" \
-    "$exec_quoted" \
-    "$share_dir/applications/${APP_ID}.desktop" \
-    0644
-
-  # KDE's KDesktopFile::isAuthorizedDesktopFile requires user-owned
-  # kio/servicemenus entries to be executable; root-owned system entries do not.
-  local service_menu_mode=0644
-  if [[ "$MODE" == "user" ]]; then
-    service_menu_mode=0755
+prepare_assets() {
+  local templates="$SCRIPT_DIR/templates" exe
+  exe="$(quote_desktop "$APP_DIR/windshare")"
+  cat "$SCRIPT_DIR/install-meta.sh" > "$GENERATED/install-meta.sh"
+  printf 'INSTALL_SCOPE=%s\n' "$MODE" >> "$GENERATED/install-meta.sh"
+  if [[ "$MODE" == system ]]; then
+    # Publish both locations before creating any links. A retry can then
+    # recover every live destination even if the next probe changes again.
+    printf '%s\n' "$NAUTILUS_EXT_DIR" "${RETIRING_EXT_DIRS[@]}" > "${FILE_SOURCE[$NAUTILUS_RECORD]}"
   fi
-  render_template \
-    "$SCRIPT_DIR/templates/dolphin-kf6.desktop.in" \
-    "@WINDSHARE_EXEC@" \
-    "$exec_quoted" \
-    "$share_dir/kio/servicemenus/${SERVICE_MENU_NAME}" \
-    "$service_menu_mode"
-
-  # Write the Plasma 5 menu unconditionally: clean Plasma 5 accounts do not
-  # pre-create ~/.local/share/kservices5/ServiceMenus, and KF5 >= 5.85 / KF6
-  # deduplicate matching basenames against kio/servicemenus.
-  render_template \
-    "$SCRIPT_DIR/templates/dolphin-kf5.desktop.in" \
-    "@WINDSHARE_EXEC@" \
-    "$exec_quoted" \
-    "$share_dir/kservices5/ServiceMenus/${SERVICE_MENU_NAME}" \
-    "$service_menu_mode"
-
-  render_template \
-    "$SCRIPT_DIR/templates/nemo.nemo_action.in" \
-    "@WINDSHARE_EXEC@" \
-    "$exec_quoted" \
-    "$share_dir/nemo/actions/${NEMO_ACTION_NAME}" \
-    0644
+  render_template "$templates/app.desktop.in" @WINDSHARE_EXEC@ "$exe" "$GENERATED/app"
+  render_template "$templates/dolphin-kf6.desktop.in" @WINDSHARE_EXEC@ "$exe" "$GENERATED/kf6"
+  render_template "$templates/dolphin-kf5.desktop.in" @WINDSHARE_EXEC@ "$exe" "$GENERATED/kf5"
+  render_template "$templates/nemo.nemo_action.in" @WINDSHARE_EXEC@ "$exe" "$GENERATED/nemo"
+  render_template "$templates/nautilus-script.sh.in" @WINDSHARE_EXEC_SH@ \
+    "$(quote_shell "$APP_DIR/windshare")" "$GENERATED/nautilus"
 }
 
-install_icons() {
-  local icons_root="$1"
-  # Install only WindShare's known hicolor assets so system installs never mutate
-  # permissions across unrelated entries under /usr/share/icons/hicolor.
-  local size
-  for size in "${ICON_SIZES[@]}"; do
-    install -D -m 0644 \
-      "$SCRIPT_DIR/icons/hicolor/${size}/apps/${APP_ID}.png" \
-      "${icons_root}/hicolor/${size}/apps/${APP_ID}.png"
+# Only carry forward files that still match on disk. Retrying with a newer
+# archive must neither lose evidence of a half-upgrade nor trust all past plans.
+check_destinations() {
+  local path fingerprint
+  command -v cmp >/dev/null || fail "Cannot verify staged files without cmp."
+  for path in "${!FILE_SOURCE[@]}"; do
+    regular "${FILE_SOURCE[$path]}" || fail "Missing archive file: ${FILE_SOURCE[$path]}"
+    if exists "$SYSTEM_ROOT$path"; then
+      fingerprint="$(owned_fingerprint "$path")" ||
+        fail "Cannot confirm ownership of $SYSTEM_ROOT$path. Move it aside before installing."
+      PREVIOUS+=("$fingerprint")
+    fi
   done
-  install -D -m 0644 \
-    "$SCRIPT_DIR/icons/hicolor/scalable/apps/${APP_ID}.svg" \
-    "${icons_root}/hicolor/scalable/apps/${APP_ID}.svg"
+  for path in "${!LINK_TARGET[@]}"; do
+    if exists "$SYSTEM_ROOT$path" && ! matches_link "$path" "${LINK_TARGET[$path]}"; then
+      fail "Existing command or extension at $SYSTEM_ROOT$path. Move it aside before installing."
+    fi
+  done
 }
 
-SYSTEM_ROOT=""
-if [[ "$MODE" == "system" ]]; then
-  SYSTEM_ROOT="${DESTDIR:-}"
-  SYSTEM_ROOT="${SYSTEM_ROOT%/}"
-  APP_DIR="/usr/lib/${INSTALL_SUBDIR}"
-  BIN_DIR="/usr/bin"
-  SHARE_DIR="/usr/share"
-else
-  APP_DIR="${HOME}/.local/lib/windshare/${CHANNEL}"
-  BIN_DIR="${HOME}/.local/bin"
-  SHARE_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
+write_receipt() {
+  local state="$1" header="$RECORD" next
+  shift
+  if [[ "$state" == pending ]]; then
+    STAGED_FILE="$(mktemp -- "$RECEIPT.$TOKEN_TEMPLATE")"
+    TRANSACTION="${STAGED_FILE##*.}"
+    header="$RECORD pending $TRANSACTION"
+  else
+    # A kill just before the commit rename must leave a discoverable sibling.
+    next="$(stage_path "$RECEIPT")"
+    (umask 077; set -C; : > "$next") || fail "Cannot stage receipt at $next."
+    STAGED_FILE="$next"
+  fi
+  {
+    printf '%s\n' "$header"
+    if (( $# )); then printf '%s\n' "$@"; fi
+  } > "$STAGED_FILE"
+  mv -fT -- "$STAGED_FILE" "$RECEIPT"
+  STAGED_FILE=""
+  RECEIPT_STATE="$state"
+}
+
+publish_file() {
+  local path="$1" source="${FILE_SOURCE[$1]}" stage fingerprint
+  stage="$(stage_path "$path")"
+  if exists "$SYSTEM_ROOT$stage"; then fail "Staging file already exists at $SYSTEM_ROOT$stage."; fi
+  STAGED_FILE="$SYSTEM_ROOT$stage"
+  install -DT -m "${FILE_MODE[$path]}" -- "$source" "$STAGED_FILE"
+  cmp -s -- "$source" "$STAGED_FILE" || fail "Incomplete copy of $source."
+  fingerprint="$(cd "${SYSTEM_ROOT:-/}" && sha256sum -- "${stage#/}")"
+  # Only the controlled basename changes on rename. Keep sha256sum's escaping
+  # of the parent, including any newlines or backslashes in HOME.
+  fingerprint="${fingerprint%/*}/${path##*/}"
+  # Append before rename so even a process killed immediately after publication
+  # leaves proof of the new bytes. No unprepared destination gets a fingerprint.
+  printf '%s\n' "$fingerprint" >> "$RECEIPT"
+  mv -fT -- "$STAGED_FILE" "$SYSTEM_ROOT$path"
+  STAGED_FILE=""
+  PUBLISHED["$path"]="$fingerprint"
+}
+
+retire_extensions() {
+  local dir path
+  for dir in "${RETIRING_EXT_DIRS[@]}"; do
+    path="$dir/$NAUTILUS_LIB_NAME"
+    if matches_link "$path" "$NAUTILUS_TARGET"; then
+      rm -- "$SYSTEM_ROOT$path"
+      trace "action=retire_extension transaction=$TRANSACTION"
+    elif exists "$SYSTEM_ROOT$path"; then
+      echo "Kept changed extension at $SYSTEM_ROOT$path." >&2
+    fi
+  done
+  # The pending receipt covers either version across this final rename.
+  printf '%s\n' "$NAUTILUS_EXT_DIR" > "${FILE_SOURCE[$NAUTILUS_RECORD]}"
+  publish_file "$NAUTILUS_RECORD"
+}
+
+install_archive() {
+  local path
+  write_receipt pending "${PREVIOUS[@]}" "${RETIRING[@]}"
+  trace "action=publishing transaction=$TRANSACTION files=${#FILE_SOURCE[@]}"
+  for path in "${!FILE_SOURCE[@]}"; do
+    publish_file "$path"
+  done
+  for path in "${!LINK_TARGET[@]}"; do
+    if matches_link "$path" "${LINK_TARGET[$path]}"; then continue; fi
+    mkdir -p -- "$SYSTEM_ROOT${path%/*}"
+    ln -sT -- "${LINK_TARGET[$path]}" "$SYSTEM_ROOT$path"
+  done
+  if (( ${#RETIRING_EXT_DIRS[@]} )); then retire_extensions; fi
+  # Keep the old fallback's proof through commit so an interrupted retirement
+  # can be finished by a later install or uninstall.
+  write_receipt committed "${PUBLISHED[@]}" "${RETIRING[@]}"
+  trace "action=installed transaction=$TRANSACTION files=${#PUBLISHED[@]} links=${#LINK_TARGET[@]}"
+  if (( ${#RETIRING[@]} )); then
+    if matches_file "$NAUTILUS_SCRIPT"; then rm -- "$NAUTILUS_SCRIPT"; fi
+    write_receipt committed "${PUBLISHED[@]}"
+  fi
+}
+
+cleanup_install() {
+  if [[ -n "$STAGED_FILE" ]]; then rm -f -- "$STAGED_FILE"; fi
+  if [[ "${RECEIPT_STATE:-}" == pending ]]; then
+    trace "action=interrupted transaction=$TRANSACTION"
+  fi
+  rm -f -- "$GENERATED"/*
+  rmdir -- "$GENERATED"
+}
+
+GENERATED="$(mktemp -d)"
+STAGED_FILE=""
+trap cleanup_install EXIT
+declare -a PREVIOUS=() RETIRING=()
+declare -A PUBLISHED=()
+plan_archive "$GENERATED"
+inspect_archive
+prepare_assets
+# The system extension supersedes the per-user Scripts entry on an upgrade.
+if [[ "$MODE" == user && -e "$NAUTILUS_EXT_DIR/$NAUTILUS_LIB_NAME" ]]; then
+  unset 'FILE_SOURCE[$NAUTILUS_SCRIPT]'
+  if fingerprint="$(owned_fingerprint "$NAUTILUS_SCRIPT")"; then
+    RETIRING+=("$fingerprint")
+  fi
 fi
+check_destinations
+install_archive
 
-TARGET_APP_DIR="${SYSTEM_ROOT}${APP_DIR}"
-TARGET_BIN_DIR="${SYSTEM_ROOT}${BIN_DIR}"
-TARGET_SHARE_DIR="${SYSTEM_ROOT}${SHARE_DIR}"
-
-mkdir -p "$TARGET_APP_DIR" "$TARGET_BIN_DIR"
-install -m 0755 "$SCRIPT_DIR/windshare" "$TARGET_APP_DIR/windshare"
-install -m 0755 "$SCRIPT_DIR/libwindshare_host.so" "$TARGET_APP_DIR/libwindshare_host.so"
-install -m 0755 "$SCRIPT_DIR/libwindshare_shell.so" "$TARGET_APP_DIR/libwindshare_shell.so"
-install -m 0644 "$SCRIPT_DIR/LICENSE" "$TARGET_APP_DIR/LICENSE"
-install -m 0644 "$SCRIPT_DIR/README.txt" "$TARGET_APP_DIR/README.txt"
-install -m 0644 "$SCRIPT_DIR/install-meta.sh" "$TARGET_APP_DIR/install-meta.sh"
-install -m 0755 "$SCRIPT_DIR/uninstall.sh" "$TARGET_APP_DIR/uninstall.sh"
-install -m 0755 "$SCRIPT_DIR/thunar-uca.py" "$TARGET_APP_DIR/thunar-uca.py"
-
-ln -sfn "$APP_DIR/windshare" "$TARGET_BIN_DIR/${BIN_NAME}"
-install_icons "$TARGET_SHARE_DIR/icons"
-write_entries "$TARGET_SHARE_DIR" "$APP_DIR/windshare"
-
-NAUTILUS_EXT_DIR="$(detect_nautilus_ext_dir)"
-if [[ "$MODE" == "system" ]]; then
-  TARGET_NAUTILUS_EXT_DIR="${SYSTEM_ROOT}${NAUTILUS_EXT_DIR}"
-  mkdir -p "$TARGET_NAUTILUS_EXT_DIR"
-  ln -sfn "$APP_DIR/libwindshare_shell.so" "$TARGET_NAUTILUS_EXT_DIR/${NAUTILUS_LIB_NAME}"
-  echo "Installed native GNOME Files (Nautilus 43+) extension: ${TARGET_NAUTILUS_EXT_DIR}/${NAUTILUS_LIB_NAME}"
-  echo "If GNOME Files (Nautilus 43+) is already running, run 'nautilus -q' to load the new context menu."
+if [[ "$MODE" == system ]]; then
+  echo "Installed native GNOME Files (Nautilus 43+) extension: $SYSTEM_ROOT$NAUTILUS_EXT_DIR/$NAUTILUS_LIB_NAME"
+  echo "If GNOME Files (Nautilus 43+) is running, run 'nautilus -q' to load the new context menu."
   if [[ -z "$SYSTEM_ROOT" ]]; then
     warn_shadowing_user_install || true
   fi
 else
-  # Skip the Nautilus script fallback if the matching channel's native system
-  # extension is already installed, avoiding duplicate context menu entries.
-  if [[ ! -e "$NAUTILUS_EXT_DIR/${NAUTILUS_LIB_NAME}" ]]; then
-    mkdir -p "$TARGET_SHARE_DIR/nautilus/scripts"
-    render_template \
-      "$SCRIPT_DIR/templates/nautilus-script.sh.in" \
-      "@WINDSHARE_EXEC_SH@" \
-      "$(quote_shell "$APP_DIR/windshare")" \
-      "$TARGET_SHARE_DIR/nautilus/scripts/${SCRIPT_NAME}" \
-      0755
+  if [[ -n "${FILE_SOURCE[$NAUTILUS_SCRIPT]:-}" ]]; then
     echo "Installed user Nautilus script fallback (Scripts submenu)."
     echo "For top-level GNOME Files (Nautilus 43+) menus, uninstall this user install first (${APP_DIR}/uninstall.sh --user), then run 'sudo ./install.sh --system' or install the .deb (note: system installs do not configure XFCE Thunar)."
   fi
 
-  THUNAR_UCA="${XDG_CONFIG_HOME:-${HOME}/.config}/Thunar/uca.xml"
   if command -v python3 >/dev/null 2>&1 && { command -v thunar >/dev/null 2>&1 || [[ -f "$THUNAR_UCA" ]]; }; then
     LABEL="$ACTION_LABEL_EN"
     case "$(preferred_locale)" in
@@ -246,14 +235,7 @@ else
   warn_shadowing_system_install "" "${NAUTILUS_EXT_DIR}/${NAUTILUS_LIB_NAME}" || true
 fi
 
-if [[ -z "$SYSTEM_ROOT" ]]; then
-  if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database -q "$TARGET_SHARE_DIR/applications" || true
-  fi
-  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    gtk-update-icon-cache -q -t -f "$TARGET_SHARE_DIR/icons/hicolor" || true
-  fi
-fi
+refresh_caches
 
 echo "WindShare (${CHANNEL}) installed to ${TARGET_APP_DIR}."
-echo "Remove with: ${APP_DIR}/uninstall.sh --${MODE}"
+echo "Remove with: $(archive_command "$TARGET_APP_DIR/uninstall.sh")"

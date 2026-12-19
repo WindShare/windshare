@@ -1,24 +1,19 @@
-use super::{open_urls::resolve_file_url, urls::SelectionUrlError};
-use crate::MAX_SELECTED_ROOTS;
+use super::{
+    ParsedSelection, SelectionUrlError,
+    open_urls::{resolve_file_url, validate_count},
+};
 use objc2::{ClassType, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardTypeFileURL};
 use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
-use std::path::PathBuf;
 
-type ServiceHandler = Box<dyn Fn(Vec<PathBuf>) -> Result<(), String>>;
-type SelectionErrorFormatter = Box<dyn Fn(SelectionUrlError) -> String>;
-
-struct ServicesIvars {
-    handler: ServiceHandler,
-    format_selection_error: SelectionErrorFormatter,
-}
+type ServiceHandler = Box<dyn Fn(ParsedSelection) -> Result<(), String>>;
 
 define_class!(
     // SAFETY: `NSObject` has no subclassing requirements and `ServicesProvider`
     // relies on automatic ivar drop without a custom `Drop` impl.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = ServicesIvars]
+    #[ivars = ServiceHandler]
     struct ServicesProvider;
 
     unsafe impl NSObjectProtocol for ServicesProvider {}
@@ -36,30 +31,11 @@ define_class!(
             _user_data: Option<&NSString>,
             error_out: *mut *mut NSString,
         ) {
-            match extract_pasteboard_file_paths(pasteboard) {
-                Ok(roots) => match (self.ivars().handler)(roots) {
-                    Ok(()) => {
-                        tracing::info!(event = "activation.macos_service_accepted");
-                    }
-                    Err(message) => {
-                        tracing::warn!(
-                            event = "activation.macos_service_rejected",
-                            reason = "application_rejected",
-                            detail = %message
-                        );
-                        // SAFETY: `error_out` is the out-parameter passed by AppKit's Services dispatch.
-                        unsafe { write_service_error(error_out, &message) };
-                    }
-                },
-                Err(error) => {
-                    tracing::warn!(
-                        event = "activation.macos_service_rejected",
-                        reason = error.reason()
-                    );
-                    let message = (self.ivars().format_selection_error)(error);
-                    // SAFETY: `error_out` is the out-parameter passed by AppKit's Services dispatch.
-                    unsafe { write_service_error(error_out, &message) };
-                }
+            // AppKit's error channel is optional. The desktop must see every selection
+            // even when there is no caller to receive a rejection.
+            if let Err(message) = (self.ivars())(extract_pasteboard_file_paths(pasteboard)) {
+                // SAFETY: This is the out-parameter passed by AppKit's Services dispatch.
+                unsafe { write_service_error(error_out, &message) };
             }
         }
     }
@@ -78,15 +54,8 @@ unsafe fn write_service_error(error_out: *mut *mut NSString, message: &str) {
 }
 
 impl ServicesProvider {
-    fn new(
-        handler: ServiceHandler,
-        format_selection_error: SelectionErrorFormatter,
-        mtm: MainThreadMarker,
-    ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(ServicesIvars {
-            handler,
-            format_selection_error,
-        });
+    fn new(handler: ServiceHandler, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(handler);
         // SAFETY: `NSObject`'s `init` is its designated initializer.
         unsafe { msg_send![super(this), init] }
     }
@@ -111,19 +80,16 @@ impl Drop for ServicesRegistration {
 
 /// Registers the macOS Services provider (`NSMessage = shareSelection`) on `NSApplication`.
 ///
-/// `handler` admits validated local filesystem selections and returns any user-facing
-/// rejection message; `format_selection_error` formats categorized pasteboard rejections
-/// in the caller's active UI language.
+/// The handler receives pasteboard errors as well as valid paths so the desktop can
+/// present either kind of rejection and return its localized message to `AppKit`.
 ///
 /// Returns `None` if invoked off the `AppKit` main thread.
-pub fn install<F, E>(handler: F, format_selection_error: E) -> Option<ServicesRegistration>
-where
-    F: Fn(Vec<PathBuf>) -> Result<(), String> + 'static,
-    E: Fn(SelectionUrlError) -> String + 'static,
-{
+pub fn install(
+    handler: impl Fn(ParsedSelection) -> Result<(), String> + 'static,
+) -> Option<ServicesRegistration> {
     let mtm = MainThreadMarker::new()?;
     let app = NSApplication::sharedApplication(mtm);
-    let provider = ServicesProvider::new(Box::new(handler), Box::new(format_selection_error), mtm);
+    let provider = ServicesProvider::new(Box::new(handler), mtm);
     // SAFETY: `ServicesRegistration` retains `provider` for as long as it remains installed
     // on `NSApplication`, and clears `servicesProvider` in `Drop`.
     unsafe {
@@ -144,19 +110,12 @@ where
 /// # Errors
 /// Returns a categorized [`SelectionUrlError`] when the pasteboard is empty, exceeds
 /// [`crate::MAX_SELECTED_ROOTS`], or contains any non-local, unresolvable, or malformed file URL.
-pub(super) fn extract_pasteboard_file_paths(
-    pasteboard: &NSPasteboard,
-) -> Result<Vec<PathBuf>, SelectionUrlError> {
+pub(super) fn extract_pasteboard_file_paths(pasteboard: &NSPasteboard) -> ParsedSelection {
     let Some(items) = pasteboard.pasteboardItems() else {
         return Err(SelectionUrlError::Empty);
     };
     let count = items.count();
-    if count == 0 {
-        return Err(SelectionUrlError::Empty);
-    }
-    if count > MAX_SELECTED_ROOTS {
-        return Err(SelectionUrlError::TooManyItems);
-    }
+    validate_count(count)?;
     // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit static constant.
     let file_url_type = unsafe { NSPasteboardTypeFileURL };
     let mut roots = Vec::with_capacity(count);

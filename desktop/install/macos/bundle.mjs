@@ -1,20 +1,13 @@
 import { chmod, copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { AD_HOC_SIGNING_IDENTITY, runTool } from './signing.mjs';
+import { stageLicenses } from '../licenses.mjs';
 import {
   appInfoPlist,
   servicesMenuStrings,
 } from './entries.mjs';
 
 const LOCALES = ['en', 'zh-Hans'];
-
-function runTool(command, args, label) {
-  const result = spawnSync(command, args, { stdio: 'inherit' });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    throw new Error(`${label} failed with status ${result.status ?? result.signal}`);
-  }
-}
 
 export async function buildMacosAppBundle({
   staging,
@@ -23,7 +16,7 @@ export async function buildMacosAppBundle({
   executable,
   hostLibrary,
   id,
-  signIdentity = process.env.WINDSHARE_MACOS_SIGN_IDENTITY ?? '-',
+  signingIdentity,
 }) {
   const appDir = join(staging, id.appName);
   const contentsDir = join(appDir, 'Contents');
@@ -76,6 +69,9 @@ export async function buildMacosAppBundle({
   );
   await rm(iconsetDir, { recursive: true, force: true });
 
+  // Finder may copy just the app. Seal its own notices with the other resources.
+  await stageLicenses(join(resourcesDir, 'Licenses'));
+
   const appPlistPath = join(contentsDir, 'Info.plist');
   await writeFile(appPlistPath, appInfoPlist(id));
   await writeFile(join(contentsDir, 'PkgInfo'), 'APPL????');
@@ -95,20 +91,30 @@ export async function buildMacosAppBundle({
     runTool('plutil', ['-lint', '-s', plistFile], `plutil lint (${plistFile})`);
   }
 
-  const isAdHoc = signIdentity === '-';
-  const signBase = ['--force', '--sign', signIdentity, ...(isAdHoc ? [] : ['--options', 'runtime', '--timestamp'])];
-  // Sign inside-out per Apple bundle sealing rules: embedded dylib -> outer app.
-  runTool('codesign', [...signBase, bundledLibrary], 'codesign host dylib');
-  runTool('codesign', [...signBase, appDir], 'codesign WindShare.app');
-  runTool(
-    'codesign',
-    ['--verify', '--deep', '--strict', '--verbose=4', appDir],
-    'codesign strict verification',
-  );
-
+  signMacosAppBundle(appDir, id, { identity: signingIdentity });
   return {
     appDir,
     executablePath: bundledExecutable,
     libraryPath: bundledLibrary,
   };
+}
+
+export function signMacosAppBundle(appDir, id, { identity, keychain }, run = runTool) {
+  const bundledLibrary = join(appDir, 'Contents', 'Frameworks', 'libwindshare_host.dylib');
+  const isAdHoc = identity === AD_HOC_SIGNING_IDENTITY;
+  const signBase = ['--force', '--sign', identity];
+  if (keychain) signBase.push('--keychain', keychain);
+  if (!isAdHoc) signBase.push('--options', 'runtime', '--timestamp');
+  console.log(JSON.stringify({
+    event: 'macos_bundle_signing', bundleId: id.bundleId, version: id.bundleVersion,
+    mode: isAdHoc ? 'ad-hoc' : 'certificate',
+  }));
+  // Sign inside-out per Apple bundle sealing rules: embedded dylib -> outer app.
+  run('codesign', [...signBase, bundledLibrary], 'codesign host dylib');
+  run('codesign', [...signBase, appDir], 'codesign WindShare.app');
+  run(
+    'codesign',
+    ['--verify', '--deep', '--strict', '--verbose=4', appDir],
+    'codesign strict verification',
+  );
 }

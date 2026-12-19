@@ -201,7 +201,7 @@ impl Command {
             Self::ReceiveRedownload { operation_id, .. } => {
                 Action(HostAction::Redownload(operation_id.clone()))
             }
-            Self::ReceiveDiscard { operation_id } => {
+            Self::ReceiveDiscard { operation_id, .. } => {
                 Action(HostAction::Discard(operation_id.clone()))
             }
             Self::ReceiveDismiss { operation_id } => {
@@ -216,6 +216,7 @@ impl Command {
             | Self::Create { .. }
             | Self::Repeat { .. }
             | Self::ReceiveOpen { .. }
+            | Self::ReceiveConflictPage { .. }
             | Self::SetSenderTrace { .. } => Dedicated,
         }
     }

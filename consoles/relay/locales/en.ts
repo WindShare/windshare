@@ -11,6 +11,7 @@ export const en = {
   dailyBudget: 'Daily public traffic (GiB)',
   publicRate: 'Public bandwidth (Mbps)',
   publicConnections: 'Public connections',
+  publicConnectionSplit: (senders: number, receivers: number) => `Up to ${senders.toLocaleString('en')} senders · ${receivers.toLocaleString('en')} reserved for receivers`,
   hostUplink: 'Host uplink (Mbps, optional)',
   saveChanges: 'Save changes',
   saving: 'Saving…',

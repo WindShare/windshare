@@ -4,7 +4,8 @@ import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catal
 import { SelectionPolicy } from '../../src/catalog/selection'
 import { BlockLaneAttemptsError, type BlockRangeReader } from '../../src/content/broker'
 import { BlockInactivityTimeoutError } from '../../src/content/scheduling/block-response-wait'
-import { SessionRuntimeError } from '../../src/session/runtime-types'
+import { RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
+import { SenderStoppedError, SessionRuntimeError } from '../../src/session/runtime-types'
 import { RELAY_ERROR } from '../../src/transport/relay/protocol'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
 import { FileGeometry, byteRange, type ByteRange } from '../../src/content/geometry'
@@ -72,30 +73,27 @@ describe('transfer discovery and job execution', () => {
     expect(fixture.readRanges).toEqual([byteRange(4n, 8n)])
     expect([...target]).toEqual([...payload])
 
-    // Now simulate a mismatched saved revision -> must report source-changed without overwriting.
-    const staleOutput: TransferOutputSession = {
-      ...output,
-      openFile: async (): Promise<TransferOutputFile> => ({
-        completedRanges: [byteRange(0n, 4n)],
-        savedRevision: encodeBase64Url(id(77)),
-        savedSize: 8n,
-        writeAt: async () => { throw new Error('must not write to changed revision') },
-        checkpoint: async () => 'saved',
-        commit: async () => undefined,
-        pause: async () => undefined,
-        abort: async () => undefined,
-      }),
-    }
-    const staleResult = await new TransferJob({
-      descriptor: fixture.descriptor,
-      catalog: fixture.catalog,
+    // A different handle alone cannot prove drift when source metadata is unavailable.
+    const resume = (savedSize: bigint) => new TransferJob({
+      ...fixture,
       selection: new SelectionPolicy(true).snapshot(),
-      revisions: fixture.revisions,
-      broker: fixture.broker,
-      output: staleOutput,
+      output: {
+        ...output,
+        openFile: async () => outputFile({
+          completedRanges: [byteRange(0n, 4n)],
+          savedRevision: encodeBase64Url(id(77)),
+          savedSize,
+          writeAt: async () => { throw new Error('must not write to an unverified revision') },
+        }),
+      },
     }).run()
-    expect(staleResult.status).toBe('source-changed')
-    expect(staleResult.sourceRevisionFailures?.count).toBe(1n)
+    const unavailable = await resume(8n)
+    expect(unavailable.status).toBe('paused')
+    expect(unavailable.sourceRevisionFailures?.files[0]?.reason).toBe('source-unavailable')
+    const changed = await resume(9n)
+    expect(changed.status).toBe('source-changed')
+    expect(changed.sourceRevisionFailures?.files[0]?.reason).toBe('source-changed')
+    expect(fixture.readRanges).toEqual([byteRange(4n, 8n)])
   })
 
   it('pauses cleanly mid-stream and preserves written ranges', async () => {
@@ -713,7 +711,7 @@ describe('reopened revision readmission', () => {
     expect(portableCheckpoints).toBe(0)
     expect(portableAborts).toBe(1)
 
-    // 3. Observed source change reports source-changed immediately; unavailable metadata fails without retry.
+    // 3. Observed source change reports source-changed immediately; unavailable metadata pauses without retry.
     const changedResult = await new TransferJob({
       descriptor,
       catalog,
@@ -768,7 +766,7 @@ describe('reopened revision readmission', () => {
         }),
       },
     }).run()
-    expect(unavailableResult.status).toBe('failed')
+    expect(unavailableResult.status).toBe('paused')
     expect(unavailableOpens).toBe(1)
   })
 
@@ -816,7 +814,20 @@ describe('reopened revision readmission', () => {
 })
 
 describe('TransferJob resumable interruption handling', () => {
-  it('pauses resumable transfers with interrupted reason instead of aborting written bytes on transport failure', async () => {
+  it.each([
+    new BlockLaneAttemptsError([
+      new BlockInactivityTimeoutError('receiving_fragments', 15_000, 0, { lane: { laneId: 1, laneEpoch: 0 } }),
+    ]),
+    new RelayReceiverError('denied', { relayError: { code: RELAY_ERROR.accessDenied, retryAfterMilliseconds: 0 } }),
+    new AggregateError([
+      new RelayEndpointFailure('a', new RelayReceiverError('stopped', {
+        relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
+      })),
+      new RelayEndpointFailure('b', new RelayReceiverError('missing', {
+        relayError: { code: RELAY_ERROR.notFound, retryAfterMilliseconds: 0 },
+      })),
+    ]),
+  ])('pauses resumable transfers and preserves written bytes on $name', async interruption => {
     const fileId = id(54)
     const { shareInstance, descriptor, catalog } = makeSingleFileCatalog(fileId, 'movie.mkv', 12n)
     const rev = makeDescriptor({ shareInstance, fileId, revision: id(83), exactSize: 12n })
@@ -834,9 +845,7 @@ describe('TransferJob resumable interruption handling', () => {
       broker: {
         readRange: async function* () {
           yield Object.freeze({ offset: 0n, data: new Uint8Array([1, 2, 3, 4]) })
-          throw new BlockLaneAttemptsError([
-            new BlockInactivityTimeoutError('receiving_fragments', 15_000, 0, { lane: { laneId: 1, laneEpoch: 0 } }),
-          ])
+          throw interruption
         },
       },
       output: {
@@ -942,7 +951,7 @@ describe('TransferJob resumable interruption handling', () => {
     expect(portableResult.status).toBe('failed')
     expect(portableAborts).toBe(1)
 
-    // 3. Permanent share stop remains terminal even on resumable backends.
+    // 3. A confirmed share stop remains terminal even on resumable backends.
     let stoppedAborts = 0
     const stoppedResult = await new TransferJob({
       descriptor,
@@ -952,9 +961,7 @@ describe('TransferJob resumable interruption handling', () => {
       broker: {
         readRange: async function* () {
           yield Object.freeze({ offset: 0n, data: new Uint8Array([1, 2]) })
-          throw new RelayReceiverError('stopped', {
-            relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
-          })
+          throw new SenderStoppedError()
         },
       },
       output: {

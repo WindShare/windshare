@@ -12,7 +12,7 @@ import (
 
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/osfs/internal/output"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const (
@@ -63,11 +63,11 @@ func TestNativeOutputProcessRestartKeepsRanges(t *testing.T) {
 	if err := os.Mkdir(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	preflight, _, err := output.OpenContainer(root, false)
+	preflight, err := containerfs.OpenExistingContainer(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	caps, err := output.ProbeDestination(preflight)
+	caps, err := containerfs.ProbeDestination(preflight)
 	_ = preflight.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +94,7 @@ func TestNativeOutputProcessRestartKeepsRanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer authority.Close()
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := authority.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -125,7 +125,7 @@ func TestNativeOutputProcessRestartKeepsRanges(t *testing.T) {
 	if _, err := session.FinalizeDirectory(ctx, admission); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+	if _, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil {
 		t.Fatal(err)
 	}
 	final := filepath.Join(nativeDirectTreeResultRoot(t, root, intent), "resume.bin")

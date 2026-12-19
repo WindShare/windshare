@@ -147,7 +147,7 @@ func TestReceiveSingleFileSourceChangedAuthoritativeAcrossDismissReopenAndRetain
 	})
 	var sawRetainedDrifted bool
 	for _, r := range settled.Receives {
-		if r.OperationID == retainedViewID(retainedOpID) {
+		if r.OperationID == retainedViewID(destRoot, retainedOpID) {
 			sawRetainedDrifted = r.State == ReceiveTransferFailed &&
 				r.Continuation == ReceiveContinuationSourceChanged &&
 				!r.CanResume && r.RestartReusableBytes == 0
@@ -158,7 +158,7 @@ func TestReceiveSingleFileSourceChangedAuthoritativeAcrossDismissReopenAndRetain
 	}
 
 	// Resume on retained op and fresh download both before and after Dismiss must reject.
-	if res := app.execute(Request{ID: "4", Command: "receive_resume", OperationID: retainedViewID(retainedOpID)}); res.Error == nil || res.Error.Code != "receive_needs_new_link" {
+	if res := app.execute(Request{ID: "4", Command: "receive_resume", OperationID: retainedViewID(destRoot, retainedOpID)}); res.Error == nil || res.Error.Code != "receive_needs_new_link" {
 		t.Fatalf("retained resume error = %+v, want receive_needs_new_link", res.Error)
 	}
 	if res := app.execute(Request{

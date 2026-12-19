@@ -7,7 +7,7 @@ import { canonicalRelayIdentity } from '../../network/contracts/relay-endpoint'
 export function resolveLinkRelays(capability: Suite02CapabilityLink, directory?: NetworkDirectory): RelayCandidates {
   if (capability.nodeAliases.length === 0) return new RelayCandidates(uniqueEndpoints(capability.relays))
   if (!directory) {
-    if (capability.relays.length) return new RelayCandidates(uniqueEndpoints(capability.relays))
+    if (capability.relays.length) return new RelayCandidates(uniqueEndpoints(capability.relays), async () => 'incomplete')
     throw new Error('Network directory is unavailable')
   }
   const source = directory
@@ -22,7 +22,7 @@ export function resolveLinkRelays(capability: Suite02CapabilityLink, directory?:
     const publish = () => emit(uniqueEndpoints([...initial, ...resolve()]))
     const stop = source.observeSnapshot(publish)
     try {
-      await source.ready
+      await source.localVerification
       publish()
       const missing = missingAliases()
       if (missing.length === 0) return 'complete'

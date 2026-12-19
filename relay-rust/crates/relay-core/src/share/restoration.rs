@@ -80,14 +80,15 @@ impl<O: Observer> ShareRelay<O> {
 }
 
 pub(super) const fn validate_limits(limits: Limits) -> Result<(), Error> {
-    if limits.business_connections == 0
+    let Some(roles) = limits.senders.checked_add(limits.receivers) else {
+        return Err(Error::Configuration);
+    };
+    if limits.senders == 0
+        || limits.receivers == 0
         || limits.handshakes.concurrent == 0
         || limits.sessions == 0
         || limits.retained_flows_per_connection == 0
-        || limits
-            .business_connections
-            .checked_add(limits.handshakes.concurrent)
-            .is_none()
+        || roles.checked_add(limits.handshakes.concurrent).is_none()
     {
         return Err(Error::Configuration);
     }

@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { firstUsableRelay, RelayEndpointFailure } from '../../src/receiver/relay-selection/race'
-import { StaleShareInstanceError } from '../../src/receiver/session-factory'
-import { isRelayAccessDenied, isShareRecoveryFailure, isTerminalRecoveryFailure } from '../../src/receiver/recovery-failure'
+import { StaleShareInstanceError, recoveryDecision, isRelayAccessDenied, isShareRecoveryFailure, isTerminalRecoveryFailure } from '../../src/receiver/recovery-failure'
 import { BandwidthWaitError } from '../../src/contracts/capacity'
+import type { RelayEligibilityTraceEvent } from '../../src/session/diagnostics'
 import { receiverRelayBases, RelayCandidates } from '../../src/receiver/relay-selection/candidates'
 import { RelayRecovery } from '../../src/receiver/relay-selection/recovery'
-import { RELAY_ERROR, RelayProtocolError } from '../../src/transport/relay/protocol'
+import { RELAY_ERROR, RelayProtocolError, type RelayErrorCode } from '../../src/transport/relay/protocol'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
 
 function deferred<T>() {
@@ -111,6 +111,11 @@ describe('first usable relay', () => {
     expect(isRelayAccessDenied(failure)).toBe(false)
     expect(isTerminalRecoveryFailure(failure)).toBe(false)
     expect(recovery.nextRetry()).toEqual({ retryAt: 5_000, reason: 'bandwidth' })
+    const connect = vi.fn(async () => 'unexpected')
+    const waiting = await recovery.race(new AbortController().signal, connect, async () => undefined)
+      .catch((error: unknown) => error)
+    expect(connect).not.toHaveBeenCalled()
+    expect(recoveryDecision(waiting).kind).toBe('retry')
   })
 
   it('allows a failed endpoint without delaying a healthy one and bounds configuration fanout', async () => {
@@ -169,18 +174,22 @@ describe('first usable relay', () => {
 
     const firstFailure = await recovery.race(signal, connect, close).catch((error: unknown) => error)
     expect(source.complete).toBe(false)
-    expect(isTerminalRecoveryFailure(firstFailure)).toBe(false)
+    expect(recovery.selection?.discovery).toBe('failed')
+    expect(recoveryDecision(firstFailure).kind).toBe('retry')
 
     const secondFailure = await recovery.race(signal, connect, close).catch((error: unknown) => error)
     expect(isTerminalRecoveryFailure(secondFailure)).toBe(false)
+    expect(recovery.selection?.discovery).toBe('incomplete')
     expect(secondFailure).toBeInstanceOf(Error)
     expect((secondFailure as Error).message).toContain('not yet resolved')
     expect(connect).toHaveBeenCalledTimes(1)
 
-    const finalFailure = await recovery.race(signal, connect, close, { explicit: true }).catch((error: unknown) => error)
+    const finalFailure = await recovery.race(signal, connect, close, 'retry').catch((error: unknown) => error)
     expect(source.complete).toBe(true)
+    expect(recovery.selection?.discovery).toBeUndefined()
     expect(isTerminalRecoveryFailure(finalFailure)).toBe(true)
-    expect(connect.mock.calls.map(([base]) => base)).toEqual(['known', 'resolved'])
+    expect(recoveryDecision(finalFailure)).toEqual({ kind: 'ended', evidence: 'all-relays-stopped' })
+    expect(connect.mock.calls.map(([base]) => base)).toEqual(['known', 'known', 'resolved'])
 
     const rejectedOneShot = new RelayCandidates(['known'], Promise.reject(new Error('one-shot failed')))
     const oneShotRecovery = new RelayRecovery(rejectedOneShot, { now: () => 0 })
@@ -188,6 +197,94 @@ describe('first usable relay', () => {
       .catch((error: unknown) => error)
     expect(rejectedOneShot.complete).toBe(false)
     expect(isTerminalRecoveryFailure(oneShotFailure)).toBe(false)
+  })
+
+  it('distinguishes directory-only failures from unknown local failures', async () => {
+    const source = new RelayCandidates([], async () => { throw new Error('directory offline') })
+    const failure = await new RelayRecovery(source).race(new AbortController().signal, async () => 'ok', async () => {})
+      .catch((error: unknown) => error)
+    expect(recoveryDecision(failure).kind).toBe('retry')
+  })
+
+  it.each([
+    { scenario: 'last-route-stopped', expected: ['b', 'c', 'a'], release: 'stop_recheck' },
+    { scenario: 'last-route-denied', expected: ['b', 'c', 'a'], release: 'stop_recheck' },
+    { scenario: 'probe-due', expected: ['a', 'b', 'c'], release: 'stop_probe_due' },
+    { scenario: 'connected', expected: ['a', 'b'], release: 'stop_cleared_on_connect' },
+  ])('rechecks a partial stop after $scenario', async ({ scenario, expected, release }) => {
+    let now = 0
+    const events: RelayEligibilityTraceEvent[] = []
+    const recovery = new RelayRecovery(['a', 'b', 'c'], { now: () => now }, {
+      shareId: 'share',
+      source: { current: event => {
+        if (event.eventName === 'relay_eligibility' && event.relayIdentity === 'a') events.push(event)
+      } },
+    })
+    const signal = new AbortController().signal
+    const close = async () => undefined
+    const refused = (code: RelayErrorCode) =>
+      new RelayReceiverError('relay rejected', { relayError: { code, retryAfterMilliseconds: 0 } })
+    // Keep an unrelated denial out of the race only when exercising a successful generation.
+    if (scenario === 'connected') recovery.recordFailure('c', refused(RELAY_ERROR.accessDenied))
+    const initial = await recovery.race(signal, async base => {
+      throw refused(base === 'a' ? RELAY_ERROR.stopped : RELAY_ERROR.notFound)
+    }, close).catch((error: unknown) => error)
+    expect(recoveryDecision(initial).kind).toBe('retry')
+    expect(recovery.waitContext).toEqual({ relayReport: 'partial-stop' })
+    if (scenario === 'connected') {
+      await expect(recovery.race(signal, async base => base, close)).resolves.toBe('b')
+    } else if (scenario === 'probe-due') {
+      now += 10 * 60 * 1_000
+    }
+    if (scenario === 'connected' || scenario === 'probe-due') expect(recovery.waitContext).toEqual({})
+    const connect = vi.fn(async (base: string) => {
+      if (base === 'a') return 'recovered'
+      if (scenario === 'last-route-denied') throw refused(RELAY_ERROR.accessDenied)
+      throw refused(scenario === 'probe-due' ? RELAY_ERROR.notFound : RELAY_ERROR.stopped)
+    })
+    await expect(recovery.race(signal, connect, close)).resolves.toBe('recovered')
+    expect(connect.mock.calls.map(([base]) => base)).toEqual(expected)
+    expect(events.map(event => event.transition)).toEqual(['stop_cached', release])
+    expect(recovery.waitContext).toEqual({})
+  })
+
+  it('does not combine a concurrent endpoint report with the current race to end a share', async () => {
+    const recovery = new RelayRecovery(['a', 'b'])
+    const stopped = new RelayReceiverError('stopped', {
+      relayError: { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 },
+    })
+    const failure = await recovery.race(new AbortController().signal, async base => {
+      if (base === 'a') {
+        recovery.recordFailure(base, stopped)
+        throw new RelayReceiverError('missing', {
+          relayError: { code: RELAY_ERROR.notFound, retryAfterMilliseconds: 0 },
+        })
+      }
+      throw stopped
+    }, async () => undefined).catch((error: unknown) => error)
+    expect(recoveryDecision(failure).kind).toBe('retry')
+    expect(isShareRecoveryFailure(failure)).toBe(false)
+  })
+
+  it('refreshes stops on manual retry while respecting cooldowns and admission denials', async () => {
+    const recovery = new RelayRecovery(['stopped', 'cooling', 'denied', 'missing'], { now: () => 0 }, {
+      shareId: 'share', source: { current: () => { throw new Error('trace unavailable') } },
+    })
+    const signal = new AbortController().signal
+    const close = async () => undefined
+    const reply = (code: RelayErrorCode, retryAfterMilliseconds = 0) =>
+      new RelayReceiverError('reply', { relayError: { code, retryAfterMilliseconds } })
+    recovery.recordFailure('stopped', reply(RELAY_ERROR.stopped))
+    recovery.recordFailure('cooling', reply(RELAY_ERROR.admission, 5_000))
+    recovery.recordFailure('denied', reply(RELAY_ERROR.accessDenied))
+    const dial = vi.fn(async (base: string) => {
+      if (base === 'stopped') return base
+      throw reply(RELAY_ERROR.notFound)
+    })
+    await expect(recovery.race(signal, dial, close, 'continue')).rejects.toBeInstanceOf(RelayEndpointFailure)
+    expect(dial.mock.calls.map(([base]) => base)).toEqual(['missing'])
+    await expect(recovery.race(signal, dial, close, 'retry')).resolves.toBe('stopped')
+    expect(dial.mock.calls.map(([base]) => base)).toEqual(['missing', 'stopped', 'missing'])
   })
 
   it('does not claim all relays are restricted while candidate expansion is incomplete', async () => {

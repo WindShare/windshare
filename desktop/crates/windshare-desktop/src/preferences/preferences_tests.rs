@@ -2,6 +2,7 @@ use super::*;
 use crate::localization::LanguageChoice;
 use crate::motion::ShareAnimation;
 use gpui::WindowAppearance;
+use std::{fs, path::Path};
 use windshare_ui::{Theme, ThemePreference};
 
 #[test]
@@ -291,11 +292,11 @@ fn appearance_and_language_save_independently() {
     ));
     appearance.select(ThemePreference::Explicit(Theme::Dark));
     assert_eq!(
-        Preference::<LanguageChoice>::read(&language_path).unwrap(),
+        read_choice::<LanguageChoice>(Some(&language_path)).unwrap(),
         language.choice
     );
     assert_eq!(
-        AppearanceSettings::read(&appearance_path).unwrap(),
+        read_choice::<ThemePreference>(Some(&appearance_path)).unwrap(),
         appearance.choice
     );
 }
@@ -335,7 +336,7 @@ fn corrupt_preference_falls_back_and_can_be_replaced() {
         let choice = ThemePreference::Explicit(Theme::Dark);
         settings.select(choice);
         assert_eq!(settings.persistence, Persistence::Saved);
-        assert_eq!(AppearanceSettings::read(&path).unwrap(), choice);
+        assert_eq!(read_choice::<ThemePreference>(Some(&path)).unwrap(), choice);
     }
 }
 
@@ -353,7 +354,7 @@ fn failed_save_keeps_live_choice_and_can_be_retried() {
     fs::remove_file(&parent).unwrap();
     settings.select(choice);
     assert_eq!(settings.persistence, Persistence::Saved);
-    assert_eq!(AppearanceSettings::read(&path).unwrap(), choice);
+    assert_eq!(read_choice::<ThemePreference>(Some(&path)).unwrap(), choice);
 }
 
 #[test]

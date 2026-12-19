@@ -15,6 +15,13 @@ fn test_context() -> AcquisitionContext {
     }
 }
 
+fn assert_save_locally(error: &anyhow::Error) {
+    assert_eq!(
+        error.downcast_ref::<AcquisitionError>(),
+        Some(&AcquisitionError::SaveLocally)
+    );
+}
+
 fn custom_ephemeral_roots(roots: Vec<PathBuf>) -> Provenance {
     Provenance::from_ephemeral_roots(
         roots
@@ -153,12 +160,12 @@ fn durable_items_acquire_independently_and_transient_or_ephemeral_items_are_reje
     let ephemeral_error = provenance
         .acquire(&scratch_item, deadline, context)
         .unwrap_err();
-    assert!(ephemeral_error.to_string().contains(SAVE_LOCALLY));
+    assert_save_locally(&ephemeral_error);
 
     let native = wide(&file_path);
     for (attribute, expected) in [
-        (FILE_ATTRIBUTE_TEMPORARY, SAVE_LOCALLY),
-        (FILE_ATTRIBUTE_OFFLINE, CLOUD_PLACEHOLDER),
+        (FILE_ATTRIBUTE_TEMPORARY, AcquisitionError::SaveLocally),
+        (FILE_ATTRIBUTE_OFFLINE, AcquisitionError::CloudPlaceholder),
     ] {
         // SAFETY: only this test's existing file attribute is toggled; buffer is NUL-terminated.
         unsafe {
@@ -166,7 +173,7 @@ fn durable_items_acquire_independently_and_transient_or_ephemeral_items_are_reje
         }
         let flagged = open_file(&file_path, deadline);
         let error = provenance.acquire(&flagged, deadline, context).unwrap_err();
-        assert!(error.to_string().contains(expected));
+        assert_eq!(error.downcast_ref::<AcquisitionError>(), Some(&expected));
     }
     // SAFETY: restore the test file attribute before fixture cleanup.
     unsafe {
@@ -216,7 +223,7 @@ fn ancestor_junctions_follow_target_durability() {
             context,
         )
         .unwrap_err();
-    assert!(rejected.to_string().contains(SAVE_LOCALLY));
+    assert_save_locally(&rejected);
 
     let ephemeral_to_durable =
         create_junction(ephemeral_target.join("temp-to-durable"), &durable_target);
@@ -228,7 +235,7 @@ fn ancestor_junctions_follow_target_durability() {
             context,
         )
         .unwrap_err();
-    assert!(alias_rejected.to_string().contains(SAVE_LOCALLY));
+    assert_save_locally(&alias_rejected);
 
     let ephemeral_root_alias =
         create_junction(fixture.0.join("temp-root-alias"), &ephemeral_target);
@@ -244,7 +251,7 @@ fn ancestor_junctions_follow_target_durability() {
             context,
         )
         .unwrap_err();
-    assert!(aliased_root_rejected.to_string().contains(SAVE_LOCALLY));
+    assert_save_locally(&aliased_root_rejected);
 }
 
 #[test]
@@ -263,7 +270,7 @@ fn default_provenance_rejects_system_temp_and_accepts_project_directories() {
     let temp_error = provenance
         .acquire(&open_file(&temp_file, deadline), deadline, context)
         .unwrap_err();
-    assert!(temp_error.to_string().contains(SAVE_LOCALLY));
+    assert_save_locally(&temp_error);
 
     // Verify a real project file outside the 6 Windows Known Folders is accepted
     // (skip only if the workspace itself was placed under an ephemeral directory).
@@ -287,7 +294,7 @@ fn default_provenance_rejects_system_temp_and_accepts_project_directories() {
                 context,
             )
             .unwrap_err();
-        assert!(temp_alias_error.to_string().contains(SAVE_LOCALLY));
+        assert_save_locally(&temp_alias_error);
     }
 }
 
@@ -333,7 +340,7 @@ fn short_path_aliases_expand_durable_items_and_still_catch_ephemeral_roots() {
             context,
         )
         .unwrap_err();
-    assert!(error.to_string().contains(SAVE_LOCALLY));
+    assert_save_locally(&error);
 }
 
 #[test]

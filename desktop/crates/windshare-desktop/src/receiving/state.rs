@@ -8,6 +8,7 @@ pub use super::transfer_binding::{
 use super::{
     preview_controller::{ActiveReceivePreview, drop_preview_image},
     progress_motion::TransferPresentationState,
+    selection::SelectionLimitExceeded,
 };
 use crate::localization::{Language, Text};
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Task, Window};
@@ -48,7 +49,7 @@ impl PendingResumeTarget {
         Self {
             operation_id: transfer.operation_id.clone(),
             name,
-            saved_bytes: transfer.completed_bytes,
+            saved_bytes: transfer.display_bytes(),
             share_instance: transfer.share_instance.clone(),
         }
     }
@@ -67,6 +68,13 @@ impl PendingResumeTarget {
                 && !transfer.has_output_cleanup_error()
         })
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SelectionAction<'a> {
+    ToggleEntry(&'a ReceiveEntry),
+    TogglePage,
+    SelectPage,
 }
 
 pub struct ReceiveUiState {
@@ -307,16 +315,17 @@ impl ReceiveUiState {
         self.selection.clear();
     }
 
-    pub fn toggle_entry<S: AsRef<str>>(&mut self, entry: &ReceiveEntry, parent_ancestry: &[S]) {
-        let _ = self.selection.toggle(entry, parent_ancestry);
-    }
-
-    pub fn toggle_page<S: AsRef<str>>(&mut self, entries: &[ReceiveEntry], parent_ancestry: &[S]) {
-        self.selection.toggle_page(entries, parent_ancestry);
-    }
-
-    pub fn select_page<S: AsRef<str>>(&mut self, entries: &[ReceiveEntry], parent_ancestry: &[S]) {
-        self.selection.select_page(entries, parent_ancestry);
+    pub(super) fn change_selection(
+        &mut self,
+        session: &ReceiveSession,
+        action: SelectionAction<'_>,
+    ) -> Result<(), SelectionLimitExceeded> {
+        let ancestry = session.ancestry_ids();
+        match action {
+            SelectionAction::ToggleEntry(entry) => self.selection.toggle(entry, &ancestry),
+            SelectionAction::TogglePage => self.selection.toggle_page(&session.entries, &ancestry),
+            SelectionAction::SelectPage => self.selection.select_page(&session.entries, &ancestry),
+        }
     }
 
     pub fn resolve_session_page_selection(&self, session: &ReceiveSession) -> PageSelectionView {

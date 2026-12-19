@@ -8,11 +8,14 @@ import (
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/engine/account/internal/challenge"
 )
 
 const (
 	CacheLoadTimeout = 100 * time.Millisecond
 	RequestTimeout   = 8 * time.Second
+	// A lost reply should not hold the account operation lock for another full request.
+	outcomeCheckTimeout = 2 * time.Second
 	// The authority waits up to 15 seconds for the mail provider to accept delivery.
 	EmailRequestTimeout = 20 * time.Second
 	RefreshInterval     = time.Minute
@@ -50,6 +53,17 @@ const (
 	RefreshSucceeded         RefreshOutcome = "refreshed"
 	RefreshNeedsRegistration RefreshOutcome = "registration_required"
 	RefreshNeedsEmail        RefreshOutcome = "email_required"
+	RefreshNeedsEmailCode    RefreshOutcome = "email_code_required"
+)
+
+// SelectionState describes local identity only. An installed device can be
+// blocked, out of quota or waiting for a new ticket without being signed out.
+type SelectionState string
+
+const (
+	SelectionUnknown SelectionState = "unknown"
+	SignedOut        SelectionState = "signed_out"
+	Selected         SelectionState = "selected"
 )
 
 type State string
@@ -67,24 +81,22 @@ const (
 	Denied               State = "denied"
 )
 
-type Challenge struct {
-	ID        string `json:"id"`
-	Mode      string `json:"mode"`
-	Bits      uint8  `json:"bits"`
-	ExpiresAt uint64 `json:"expires_at"`
-}
+type Challenge = challenge.Descriptor
 type Proof struct {
 	Challenge Challenge `json:"challenge"`
 	Solution  string    `json:"solution"`
 }
 type Snapshot struct {
+	Selection                SelectionState             `json:"selection"`
 	Active                   bool                       `json:"active"`
 	State                    State                      `json:"state"`
 	EmailCodePending         bool                       `json:"email_code_pending,omitempty"`
+	RegistrationCodeRevision uint64                     `json:"registration_code_revision,omitempty"`
 	Account                  string                     `json:"account,omitempty"`
 	Credential               string                     `json:"credential,omitempty"`
 	Username                 string                     `json:"username,omitempty"`
 	Profile                  Profile                    `json:"profile"`
+	ProfileReview            ProfileReview              `json:"profile_review,omitzero"`
 	PendingEmail             PendingEmail               `json:"pending_email,omitzero"`
 	Allowance                serviceauthority.Allowance `json:"allowance"`
 	RemainingBytes           uint64                     `json:"remaining_bytes"`
@@ -94,21 +106,39 @@ type Snapshot struct {
 	TicketExpires            time.Time                  `json:"ticket_expires,omitzero"`
 	RetryAt                  time.Time                  `json:"retry_at,omitzero"`
 	RegistrationPermille     uint16                     `json:"registration_permille,omitempty"`
-	Reason                   string                     `json:"reason,omitempty"`
-	StorageErr               error                      `json:"-"`
+	Recovery                 RecoveryAction             `json:"recovery,omitempty"`
+	Failure                  Failure                    `json:"failure,omitzero"`
+	// An operator's custom policy label is only for the escaped local share renderer.
+	PolicyReason string `json:"-"`
+	StorageErr   error  `json:"-"`
+	// A visible delivery need not be published. A delayed read must not
+	// mistake the session's own projection for evidence of a write.
+	setup              registrationKey       `json:"-"`
+	registrationCodeID string                `json:"-"`
+	delivery           challenge.DeliveryKey `json:"-"`
+	deliverySource     deliverySource        `json:"-"`
+}
+
+// HasUsableAllowance describes the current selection for display. A spent
+// priority budget still allows standard traffic. Relay admission is separate.
+func (s Snapshot) HasUsableAllowance() bool {
+	return s.Selection == Selected && s.State == Ready &&
+		(s.Allowance == serviceauthority.AllowanceAvailable || s.Allowance == serviceauthority.AllowancePrioritySpent)
 }
 
 // Equal reports whether two snapshots carry identical wire-visible state,
-// ignoring the non-serialized StorageErr so callers never pass error values to
-// reflect.DeepEqual.
+// excluding paths, operator-defined policy labels and underlying errors.
 func (s Snapshot) Equal(other Snapshot) bool {
-	return s.Active == other.Active &&
+	s.Failure.Storage.Path, other.Failure.Storage.Path = "", ""
+	return s.Selection == other.Selection && s.Active == other.Active &&
 		s.State == other.State &&
 		s.EmailCodePending == other.EmailCodePending &&
+		s.RegistrationCodeRevision == other.RegistrationCodeRevision &&
 		s.Account == other.Account &&
 		s.Credential == other.Credential &&
 		s.Username == other.Username &&
 		s.Profile == other.Profile &&
+		s.ProfileReview == other.ProfileReview &&
 		s.PendingEmail == other.PendingEmail &&
 		s.Allowance == other.Allowance &&
 		s.RemainingBytes == other.RemainingBytes &&
@@ -118,7 +148,7 @@ func (s Snapshot) Equal(other Snapshot) bool {
 		s.TicketExpires.Equal(other.TicketExpires) &&
 		s.RetryAt.Equal(other.RetryAt) &&
 		s.RegistrationPermille == other.RegistrationPermille &&
-		s.Reason == other.Reason
+		s.Recovery == other.Recovery && s.Failure == other.Failure
 }
 
 type Credential struct {
@@ -138,6 +168,8 @@ type Record struct {
 	Entitlement  serviceauthority.Entitlement `json:"entitlement"`
 	Denial       string                       `json:"denial,omitempty"`
 	Proof        *Proof                       `json:"proof,omitempty"`
+	// A delayed reply can arrive after the newer delivery has been consumed.
+	RetiredDeliveryRevision uint64 `json:"retired_delivery_revision,omitempty"`
 }
 
 type session struct {

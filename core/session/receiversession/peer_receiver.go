@@ -3,6 +3,7 @@ package receiversession
 import (
 	"context"
 	"errors"
+
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/internal/sessioncore"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
@@ -20,31 +21,35 @@ func (runtime *Runtime) OpenPeerOperation(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	call, err := runtime.rpc.Begin(ctx, protocolsession.MessagePeerOffer, offer)
+	call, message, err := runtime.rpc.PrepareCall(ctx, protocolsession.MessagePeerOffer, offer)
 	if err != nil {
 		return nil, err
 	}
-	maximumContinuations, hasContinuationLimit := call.ContinuationLimit()
-	if !hasContinuationLimit {
+	operation := &PeerOperation{
+		rpc: runtime.rpc, id: call.ID(), call: call,
+		token: new(receiverPeerOperationToken), terminalDone: make(chan struct{}),
+	}
+	terminal := call.BindPeerOwner(operation.observeAuthenticatedOperationViolation)
+	if err := runtime.rpc.BeginCall(ctx, nil, call, message); err != nil {
+		terminal.Finish(runtime.core, sessioncore.OperationOutcome{Stage: sessionobs.ProtocolOperationReceiverFailed})
+		return nil, err
+	}
+	operation.maximumContinuations, operation.hasContinuationLimit = call.ContinuationLimit()
+	if !operation.hasContinuationLimit {
 		cleanupErr := runtime.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
+		terminal.Finish(runtime.core, sessioncore.OperationOutcome{Stage: sessionobs.ProtocolOperationReceiverFailed})
 		if runtime.Stopping() {
 			return nil, errors.Join(session.ErrRuntimeClosed, runtime.Err(), cleanupErr)
 		}
 		return nil, errors.Join(runtime.core.FailOperationAuthority(), cleanupErr)
 	}
-	operation := &PeerOperation{
-		rpc: runtime.rpc, id: call.ID(), call: call,
-		token:                new(receiverPeerOperationToken),
-		maximumContinuations: maximumContinuations, hasContinuationLimit: true,
-		terminalDone: make(chan struct{}),
-	}
-	if err := call.BindOperationObserver(peerOperationObserver{operation}); err != nil {
-		cleanupErr := runtime.rpc.CancelAndEnd(call, protocolsession.CancelReasonOutputAbort)
-		if runtime.Stopping() {
-			return nil, errors.Join(session.ErrRuntimeClosed, runtime.Err(), err, cleanupErr)
-		}
-		return nil, errors.Join(runtime.core.FailOperationAuthority(), err, cleanupErr)
-	}
+
+	// A peer can reply before BeginCall records the send result. Transfer trace
+	// ownership only once both the send status and the continuation limit are known.
+	operation.mu.Lock()
+	operation.protocolTerminal = terminal
+	operation.finishProtocolTraceLocked()
+	operation.mu.Unlock()
 	return operation, nil
 }
 
@@ -419,15 +424,18 @@ func (operation *PeerOperation) publishTerminalLocked() {
 		return
 	}
 	operation.terminalPublished = true
-	if operation.rpc != nil && operation.rpc.Runtime() != nil {
-		runtime := operation.rpc.Runtime()
-		termination := operation.terminationLocked()
-		stage, cause := receiverPeerProtocolOutcome(termination, sessionobs.ProtocolOperationCauseNone)
-		operation.protocolTerminal.Finish(runtime, sessioncore.OperationOutcome{Stage: stage, Cause: cause})
-	}
-	operation.protocolTerminal = nil
+	operation.finishProtocolTraceLocked()
 	operation.call = nil
 	close(operation.terminalDoneLocked())
+}
+
+func (operation *PeerOperation) finishProtocolTraceLocked() {
+	if !operation.terminalPublished || operation.protocolTerminal == nil {
+		return
+	}
+	stage, cause := receiverPeerProtocolOutcome(operation.terminationLocked(), sessionobs.ProtocolOperationCauseNone)
+	operation.protocolTerminal.Finish(operation.rpc.Runtime(), sessioncore.OperationOutcome{Stage: stage, Cause: cause})
+	operation.protocolTerminal = nil
 }
 
 func (operation *PeerOperation) awaitTerminal(done <-chan struct{}) PeerTermination {

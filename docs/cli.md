@@ -23,7 +23,9 @@ wind share <path...> [--relay <url>]... [--configured-relays-only] [--front-url 
 wind s <path...> [options]
 ```
 
-- `wind s` is an alias for `wind share`.
+- `wind s` is an alias for `wind share`. Repeated paths count once. Each distinct selection gets its own top-level entry, even inside another selected folder. Top-level names must be unique ignoring case.
+- For each directory, the sender lists up to 16 examples in case-insensitive name order, covering each cause. A group of conflicting names takes one example and counts every skipped item.
+- Shared paths include the selected root name. WindShare skips items beyond 256 components or 32 KiB of NFC-normalized UTF-8, or whose original path is too long for the sender. Share the item or its parent directly to shorten the path.
 - Commits the selected roots, registers the descriptor with active relays, prints the capability link once a relay admits sessions, and serves catalog pages and file blocks on demand until stopped.
 - Default stdout output is `Link: <link>`. `--split-key` prints `Bare link: <link-without-key>` and `Key: <key>`.
 - Automatic sharing combines saved active relays, official nodes and eligible community nodes. `--configured-relays-only` uses saved active relays. Repeat `--relay` to choose the complete set for one share.
@@ -42,7 +44,7 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 
 - `relay add` opens owner pairing for a native relay with a console. Use `--anonymous` for guest access to an open relay, or `--access-key` for a manual credential. `relay onboard` explicitly pairs this device through the owner or service account.
 - New relays are enabled while a slot is free. `relay community off` keeps the official network available in automatic mode. `relay list` shows the shared CLI and desktop settings.
-- `relay cancel` abandons an unfinished enrollment and revokes its issued credential; it fails when nothing is pending for that relay.
+- `relay cancel` abandons an unfinished pairing locally. If revoking a credential is still pending, retry `relay cancel <url>` when that relay is reachable. Other relays remain available.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`).
 - Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
 
@@ -58,11 +60,11 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 ## Download
 
 ```text
-wind get <link> [-o <directory>] [--only <path>]... [--redownload] [--key <key>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>]
+wind get <link> [-o <directory>] [--only <path>]... [--redownload] [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>]
 ```
 
 - `--wait-timeout` limits the wait for the first connection and each later reconnection; `0` uses the default first-join limit and waits indefinitely after joining. A bare integer is seconds (`10` or `10s`).
-- Joins the share, resolves the selected catalog paths (`--only`, repeatable), and writes the result under `-o` (default `.`), creating a missing `-o` directory before connecting. Paths are relative, slash-separated, case-sensitive, and start with the shared file or folder name (`d/a.txt` when sharing `d`); a trailing directory slash and equivalent Unicode forms are normalized, and repeated paths are ignored. A bare link uses `--key` or prompts for the key on stdin.
+- Joins the share, resolves the selected catalog paths (`--only`, repeatable), and writes the result under `-o` (default `.`), validating `-o` before connecting and creating a missing `-o` directory when starting the download. Paths are relative, slash-separated, case-sensitive, and start with the shared file or folder name (`d/a.txt` when sharing `d`); a trailing directory slash and equivalent Unicode forms are normalized, and repeated paths are ignored. A bare link uses `--key` or prompts for the key on stdin.
 - Terminal result states are `success`, `partial`, `paused`, `stopped`, and `failed`. Source omissions produce `partial` with a nonzero exit status; published files remain complete. The sender reports sampled skipped names and reasons, including missing permissions and sibling names that match ignoring letter case or Unicode form. A skipped directory excludes its whole subtree. Fix source access or names and share again; retrying the same link does not restore omitted items.
 
 | Selection | Saved as |
@@ -108,19 +110,20 @@ CLI and desktop senders use the same `config.json`. Configure up to eight servic
 ## Resume
 
 ```text
-wind resume retry [-o <directory>] [--operation <id>] [--only <path>]... <link>
+wind resume retry [-o <directory>] [--operation <id>] [--only <path>]... [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>] <link>
 wind resume list -o <directory>
 wind resume discard -o <directory> --item <N>
 ```
 
 - `get` automatically reopens matching progress. `resume retry` searches an existing `-o` directory (default `.`) for the same link and selection, optionally choosing `--operation`, and refuses to create a directory or start a new download when none matches.
-- Recoverable interactive failures offer retry, discard, or exit. Retry keeps the operation and verified ranges. Missing `--only` paths are listed as typed (up to 20), exiting with status 2; when every matched file is published, its empty `.windshare-tmp/<op>/` scratch directory is removed while keeping completed files, and unfinished matched files keep their saved operation. Ctrl+C exits; unattended runs report retained progress and printed `resume` commands naming `-o` without prompting.
-- `get --redownload` starts a separate task in a collision-safe destination. The original task and its automatic continuation remain intact; `resume retry --operation <id>` selects either task.
-- Delivered files stay completed within a task even after being moved or deleted. Saved partials resume only when their source revision matches. Checkpoints survive normal exit; a crash may lose the latest unsaved ranges. See [native output](native-output.md).
-- Items whose source changed after the link was created are listed as `changed at the source` and need a new link; when nothing else is unfinished, the download stops and automatically removes its unfinished `.windshare-tmp/<op>/` scratch directory while keeping completed files.
-- When a share has stopped, ask for a new link; once confirmed while owning the operation, unfinished `.windshare-tmp/<op>/` scratch data is automatically removed while keeping completed files.
-- `resume list` shows recovery state and blocked items.
-- `resume discard` re-lists the inventory and confirms the selected operation before removing its private `.windshare-tmp/<op>/` scratch directory. Published and unrelated files in the destination remain.
+- Recoverable interactive failures offer retry, discard, or exit. Retry keeps the operation and verified ranges. Relays still in cooldown wait out their original deadlines while other routes can reconnect immediately. Missing `--only` paths are listed as typed (up to 20), exiting with status 2; when every matched file is published, its empty `.windshare-tmp/<op>/` scratch directory is removed while keeping completed files, and unfinished matched files keep their saved operation. Ctrl+C exits; unattended runs report retained progress and printed `resume` commands naming `-o` without prompting.
+- `get --redownload` starts a separate task in a collision-safe destination. While the share is available, automatic continuation still targets the original task. `resume retry --operation <id>` selects either task.
+- Delivered files stay completed within a task even after being moved or deleted. If the sender cannot verify a file's revision, its saved ranges stay on disk. Retry with the same link once the source is available. Only matching revisions can reuse those ranges. Checkpoints survive normal exit; a crash may lose the latest unsaved ranges. See [native output](native-output.md).
+- Items whose source changed after the link was created are listed as `changed at the source` and need a new link; when nothing else is unfinished, the download stops and automatically removes verified temporary files while keeping completed files.
+- After a confirmed stop, `get` and `resume retry` clear eligible unfinished downloads of that share in the chosen directory, including independent downloads and other selections, even with `--operation`. An authenticated sender stop covers all of them. Relay stops must cover each task's original candidates in one round. Completed files and busy or unverifiable tasks stay on disk.
+- `resume list -o <directory>` shows the `operation_id` for `resume retry --operation` and the temporary file, destination, or directory to inspect. Check the destination first. It may already be complete. Move a conflicting file aside or restore the original temporary file, then retry to reuse saved progress.
+- `resume discard` confirms the selected operation before removing its verified scratch files. Published files and unrecognized entries remain in place. If cleanup stays pending, close apps using the files. For `stage-ownership-unknown`, inspect the listed `review_directory` and move unverified `.part` files out before retrying.
+- Discarding unfinished output that delivered no files (automatically when a new link is needed, by the interactive discard choice, or by `resume discard`) also removes its verified result folder if it holds nothing but empty directories, so the next download of that folder keeps its name. Cleanup is best effort and never deletes files or links; finished downloads (including missing-`--only` selections and pending scratch cleanup retries) keep delivered empty directories.
 
 Ctrl-C, SIGTERM, and SIGHUP request graceful shutdown and return the command's normal exit status. Repeated SIGTERM/SIGHUP keep cleanup running; a second Ctrl-C forces exit 130. `nohup` keeps ignoring SIGHUP.
 
@@ -128,9 +131,11 @@ Canceling `share` before publication exits 0 after successful cleanup and report
 
 ## Diagnostics
 
-- `-v`, `--verbose`: writes milestone and connection diagnostics to stderr (`share`, `get`, `config import`).
-- `--trace <file>`: writes one run's structured NDJSON trace to a new file (`share`, `get`).
-- `--trace-dir <directory>`: writes a run-specific NDJSON trace file in `<directory>` (`share`, `get`).
+`share`, `get` and `resume retry` support these diagnostics.
+
+- `-v` or `--verbose` writes milestones to stderr. `config import` also accepts this option.
+- `--trace <file>` writes one run's NDJSON trace to a new file.
+- `--trace-dir <directory>` generates a trace file in that directory.
 
 Traces record lifecycle, connectivity, catalog, content, and provider diagnostics while redacting links, keys, credentials, and file content.
 

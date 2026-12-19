@@ -1,4 +1,4 @@
-use super::AccountPage;
+use super::{AccountEntry, AccountPage, RegistrationIntent};
 use crate::{
     desktop::Desktop,
     flow_state::ShareFlow,
@@ -7,10 +7,10 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use windshare_host::{
-    AccountState, AccountStatus, AccountView, Allowance, ConfigFailure, ConfigFailureKind,
-    ShareAuthorization,
+    AccountRecovery, AccountState, AccountStatus, AccountView, Allowance, ConfigFailure,
+    ConfigFailureKind, ShareAuthorization,
 };
-use windshare_ui::{ButtonStyle, Icon, Theme, row};
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, row};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AccountNoticeSurface {
@@ -56,18 +56,31 @@ const fn should_show_account_notice(
             demand.official_auth_wait
         }
         AccountState::Registering { .. } => demand.preparing,
-        AccountState::TemporarilyUnavailable
-        | AccountState::StorageError
-        | AccountState::Denied => true,
+        AccountState::TemporarilyUnavailable => {
+            !matches!(status.recovery, Some(AccountRecovery::WaitForRetry))
+                || demand.official_auth_wait
+        }
+        AccountState::StorageError | AccountState::Denied => true,
     }
 }
 
 pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
     let value = &view.status;
+    let intent = RegistrationIntent::for_view(view);
+    if intent.is_lookup() && value.state != AccountState::Denied {
+        return locale.text(intent.detail()).to_owned();
+    }
     if value.state == AccountState::StorageError
         && let Some(failure) = view.config_failure.as_deref()
     {
         return locale.config_failure_error(failure);
+    }
+    if matches!(
+        value.state,
+        AccountState::Denied | AccountState::StorageError | AccountState::TemporarilyUnavailable
+    ) && let Some(failure) = value.failure
+    {
+        return super::failure::status_issue_message(failure, view, locale);
     }
     let text = match value.state {
         AccountState::PendingSetup | AccountState::RegistrationRequired => Text::AccountDormant,
@@ -95,6 +108,41 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
 }
 
 impl Desktop {
+    pub(super) fn account_recovery_button(
+        view: &AccountView,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        let recovery = view.status.recovery;
+        if super::rate_limit_retry_scheduled(view) {
+            return None;
+        }
+        let button = if matches!(
+            recovery,
+            Some(AccountRecovery::SignInAgain | AccountRecovery::SignInIfConfigured)
+        ) {
+            Self::account_modal_button(
+                "account-login",
+                Text::AccountLogin,
+                Icon::Lock,
+                ButtonStyle::Primary,
+                AccountPage::Login,
+                cx,
+            )
+        } else {
+            let label = match recovery {
+                Some(AccountRecovery::WaitForRetry) => Text::AccountRetryNow,
+                Some(AccountRecovery::CheckDevice) => Text::AccountCheckAccess,
+                _ => Text::RetryConnection,
+            };
+            Button::new("retry-account", language(cx).text(label))
+                .icon(Icon::Refresh)
+                .style(ButtonStyle::Secondary)
+                .on_press(cx.listener(|this, (), _, cx| this.refresh_account(cx)))
+        };
+        Some(button.compact().disabled(busy))
+    }
+
     fn account_notice_surface(&self) -> AccountNoticeSurface {
         if self.page == Page::Settings && self.settings_section == SettingsSection::Account {
             return AccountNoticeSurface::AccountSettings;
@@ -144,11 +192,8 @@ impl Desktop {
 
     pub fn account_notice(&self, theme: Theme, cx: &Context<Self>) -> Option<Div> {
         let view = self.account_view(cx)?;
-        if !should_show_account_notice(
-            &view.status,
-            self.account_notice_surface(),
-            self.active_share_demand(),
-        ) {
+        let demand = self.active_share_demand();
+        if !should_show_account_notice(&view.status, self.account_notice_surface(), demand) {
             return None;
         }
         let locale = language(cx);
@@ -156,6 +201,7 @@ impl Desktop {
             .config_failure
             .as_deref()
             .is_some_and(|failure| failure.kind == ConfigFailureKind::EmptyEnvPath);
+        let entry = AccountEntry::for_view(view);
         let banner = row()
             .gap(px(12.))
             .justify_between()
@@ -166,10 +212,10 @@ impl Desktop {
             banner.child(
                 Self::button(
                     "account-attention",
-                    locale.text(AccountPage::entry(view).1),
+                    locale.text(entry.label()),
                     Icon::User,
                     ButtonStyle::Quiet,
-                    Action::OpenAccount,
+                    Action::OpenAccount(entry),
                     cx,
                 )
                 .compact(),

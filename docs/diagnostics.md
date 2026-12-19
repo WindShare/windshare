@@ -43,9 +43,11 @@ Correlate events across the session using:
 - `relay_authorization`: Per-relay official admission waits, denials, and anonymous-share exclusions across startup and recovery (`connection_generation`, `state`, `terminal`, optional `after_dial`/`duration_ms`/`failure`).
 - `relay_recovering`: Per-relay attempt state and failure; sender details include connection generation, fast/slow waiting, resume/publication mode, terminal disposition, and next delay.
 - `relay_lifecycle`: Connection and channel transitions, including heartbeat probe, acknowledgement, and failure with round, timeout, and elapsed wait (round trip for an acknowledgement, inbound silence for a failure).
-- `filesystem_output`: Output ownership, `runtime_component`, `runtime_operation`, `runtime_decision`, `failure_stage`, `destination_binding_reason`, `native_error_class`, and probed destination `capabilities` (`safe_publish`, `operation_recovery`).
+- `filesystem_output`: Output ownership, `runtime_component`, `runtime_operation` (including `preflight_destination` for deferred missing destinations and `admit_destination` for immediate or late binding), `runtime_decision` (`deferred`/`admitted`/`materialized`/`rejected`), `failure_stage`, `destination_binding_reason`, `native_error_class`, and probed destination `capabilities` (`safe_publish`, `operation_recovery`).
 - `receive.selection_unmatched`: Shape resolution proved every requested `--only` path absent before creating an output operation (`missing_selection_count`).
-- `receive.output_recovery_decision`: Operation identity, retry/discard/exit choice, recovery reason, retention, and verified bytes across attempts.
+- `receive.relay_selection`: Per-round candidate coverage and stop evidence. `receive.relay_eligibility` records stop cache changes and cooldowns by query-free relay digest. `latest_round` can differ from the original `report_round`.
+- `receive.stopped_output_lookup` summarizes the destination scan after a confirmed stop. Its counts exclude the current transfer. Match `receive.stopped_output_decision` to `receive.uncontinuable_output_retired` by `operation` and `share_instance_id`. Use `cleanup_result` for physical removal. A later handle-close error can still set `failed`.
+- `receive.output_recovery_evaluated` and `receive.output_recovery_decision` record retention and the user's choice.
 
 `Trace is incomplete` reports diagnostic loss, independently of transfer results.
 `trace_summary` records `events_written`, total `dropped` records, and `writer_failed`.
@@ -61,6 +63,8 @@ even during a local stop. For peer terminations, correlate with `receiver_termin
 Use **Preferences → Diagnostics** to turn on **Browser trace** or **Sender trace** for the current desktop session (both reset to off on restart).
 
 With **Browser trace** on, share links, QR codes, and backup links include `trace=1` so the recipient’s browser starts recording automatically when opened. Turning **Sender trace** on records detailed host events for shares started while it is enabled; turning it off ends sender capture and keeps the logs already recorded. **Open folder** reveals the rotating desktop and host logs.
+
+Desktop logs use the same `operation` and `share_instance_id` as engine traces. For paused and historical downloads, pair `host.receive_stopped_checkpoint_decision` with `host.receive_retained_discard_settled`. Active downloads report engine retention in `host.receive_stopped_checkpoint_settled`.
 
 ## Browser Diagnostics
 
@@ -117,7 +121,8 @@ The same controls are available through `window.windshareDiagnostics`:
 
 - `content_scheduling`: Dispatched block requests, lane selection, standby probes, and throughput metrics (see [performance](performance.md#content-paths)).
 - `operation_recovery`: Operation retry decisions, protocol generation, and available lanes.
-- `connection_recovery`: Initial, fast, and slow waiting phases; attempt, generation, retry delay, wait reason (backoff, recovery capacity, or service cooldown), outcome, and failure context.
+- `connection_recovery`: Attempt, generation, wait reason, delay and per-round relay selection. `relay_eligibility` explains stop rechecks, invalidation and cooldowns between attempts.
+- `interruption_decision` (active) and `checkpoint_decision` (retained) explain stop evidence and original relay coverage. An authenticated sender stop makes relay coverage inapplicable. Follow `task_id` through `settlement` and `cleanup` for the actual result.
 - `relay_heartbeat`: Per-relay probe round, acknowledgement or failure, buffered bytes, elapsed time (round trip, or inbound silence on failure), and timeout. Initial events can precede protocol-session identity.
 - `protocol_operation`: Frame lifecycle states (`queued`, `sending`, `completed`, `withdrawn`, `failed`); failures include compact redacted failure details.
 - `lease_retirement`: Block lease cleanup and timeouts.

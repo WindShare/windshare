@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,46 +30,88 @@ const relayUsage = "Usage:\n" +
 	"  " + relayPreferenceSynopsis + "\n" +
 	"  " + relayCancelSynopsis
 
-func (app *App) runRelay(ctx context.Context, args []string) (code int) {
-	if len(args) == 0 {
-		app.stderrLines().WriteLines(relayUsage)
-		return ExitUsage
+const relayCancelHelpSynopsis = "relay cancel <url>"
+
+func relaySetupHelpSynopsis(operation string) string {
+	return "relay " + operation + " <url> [options]"
+}
+
+func (app *App) runRelay(ctx context.Context, args []string) int {
+	return app.relayCommand().Execute(ctx, args).Int()
+}
+
+func (app *App) relayCommand() command.Node {
+	setupAction := func(name string) command.Node {
+		return command.Leaf(command.LeafSpec{
+			Name: name,
+			Run: func(ctx context.Context, args []string) command.ExitCode {
+				request, outcome := app.parseRelaySetupRequest(name, args)
+				if outcome != requestParseReady {
+					return command.ExitCode(outcome.exitCode())
+				}
+				return command.ExitCode(app.runRelaySetup(ctx, request))
+			},
+			Help: func() { app.writeRelaySetupHelp(name) },
+		})
 	}
-	if command.IsHelpToken(args[0]) {
-		app.stderrLines().WriteLines(relayUsage)
-		return ExitOK
+	preferenceAction := func(name string) command.Node {
+		return command.Leaf(command.LeafSpec{
+			Name: name,
+			Run: func(ctx context.Context, args []string) command.ExitCode {
+				return command.ExitCode(app.relayPreferences(ctx, append([]string{name}, args...)))
+			},
+		})
 	}
-	switch args[0] {
-	case "add", "onboard":
-		request, outcome := app.parseRelaySetupRequest(args[0], args[1:])
-		if outcome != requestParseReady {
-			return outcome.exitCode()
-		}
-		return app.runRelaySetup(ctx, request)
-	case "list", "mode", "enable", "disable", "remove", "frontend", "community":
-		return app.relayPreferences(ctx, args)
-	case "cancel":
-		flags := command.NewFlagSet("relay cancel")
-		address, outcome := app.parseRelayURL(flags, "relay cancel <url>", args[1:])
-		if outcome != requestParseReady {
-			return outcome.exitCode()
-		}
-		closeApp, err := app.ensureApplication(diagnostics.Sink{})
-		if err != nil {
-			return ExitFailure
-		}
-		defer app.closeCommandApplication(closeApp, &code)
-		if err := app.application.CancelRelaySetup(ctx, address); err != nil {
-			app.writeCompleteLine("relay cancel: %v", err)
-			return relayCancelExitCode(err)
-		}
-		app.writeCompleteLine("Pending relay setup cancelled.")
-		return ExitOK
-	default:
-		app.writeCompleteLine("relay: unknown action %q", command.RedactToken(args[0]))
-		app.stderrLines().WriteLines(relayUsage)
-		return ExitUsage
+	return command.Group(command.GroupSpec{
+		Name:        "relay",
+		UnknownNoun: "action",
+		Output:      app.stderrLines(),
+		Usage:       func() { app.stderrLines().WriteLines(relayUsage) },
+		Subcommands: []command.Node{
+			setupAction("add"),
+			setupAction("onboard"),
+			preferenceAction("list"),
+			preferenceAction("mode"),
+			preferenceAction("enable"),
+			preferenceAction("disable"),
+			preferenceAction("remove"),
+			preferenceAction("frontend"),
+			preferenceAction("community"),
+			command.Leaf(command.LeafSpec{
+				Name: "cancel",
+				Run: func(ctx context.Context, args []string) command.ExitCode {
+					return command.ExitCode(app.runRelayCancel(ctx, args))
+				},
+				Help: app.writeRelayCancelHelp,
+			}),
+		},
+	})
+}
+
+func (app *App) writeRelayCancelHelp() {
+	command.WriteFlagHelp(app.stderrLines(), command.NewFlagSet("relay cancel"), relayCancelHelpSynopsis)
+}
+
+func (app *App) runRelayCancel(ctx context.Context, args []string) (code int) {
+	flags := command.NewFlagSet("relay cancel")
+	address, outcome := app.parseRelayURL(flags, relayCancelHelpSynopsis, args)
+	if outcome != requestParseReady {
+		return outcome.exitCode()
 	}
+	closeApp, err := app.ensureApplication(diagnostics.Sink{})
+	if err != nil {
+		return ExitFailure
+	}
+	defer app.closeCommandApplication(closeApp, &code)
+	if err := app.application.CancelRelaySetup(ctx, address); err != nil {
+		app.writeCompleteLine("relay cancel: %v", err)
+		if errors.Is(err, relaysetup.ErrRevocationPending) {
+			app.writeRelaySetupHint(err)
+		}
+		return relayCancelExitCode(err)
+	}
+	app.writeCompleteLine("Pending relay setup cancelled.")
+	return ExitOK
 }
 
 type relaySetupCommand struct {
@@ -78,20 +119,34 @@ type relaySetupCommand struct {
 	noBrowser bool
 }
 
-func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySetupCommand, requestParseOutcome) {
-	cmd := relaySetupCommand{request: engine.RelaySetupRequest{Operation: relaysetup.AddProfile}}
+func newRelaySetupFlagSet(operation string) (*command.FlagSet, *relaySetupCommand) {
+	cmd := &relaySetupCommand{request: engine.RelaySetupRequest{Operation: relaysetup.AddProfile}}
 	if operation == "onboard" {
 		cmd.request.Operation = relaysetup.AuthorizeDevice
 	}
 	flags := command.NewFlagSet("relay " + operation)
 	if operation == "add" {
-		flags.BoolVar(&cmd.request.Anonymous, "anonymous", false, "use public guest access without pairing")
-		flags.StringVar(&cmd.request.AccessKey, "access-key", "", "save this relay access key")
+		flags.BoolVar(&cmd.request.Anonymous, false, command.Option{Name: "anonymous", Usage: "use public guest access without pairing"})
+		flags.StringVar(&cmd.request.AccessKey, "", command.Option{
+			Name: "access-key", Placeholder: "key", Usage: "save this relay access key",
+		})
 	}
 	hostname, _ := os.Hostname()
-	flags.BoolVar(&cmd.noBrowser, "no-browser", false, "display the approval URL without opening a browser")
-	flags.StringVar(&cmd.request.DeviceName, "name", relaysetup.DefaultDeviceName(hostname), "device name displayed for browser approval")
-	address, outcome := app.parseRelayURL(flags, flags.Name()+" <url> [options]", args)
+	flags.BoolVar(&cmd.noBrowser, false, command.Option{Name: "no-browser", Usage: "display the approval URL without opening a browser"})
+	flags.StringVar(&cmd.request.DeviceName, relaysetup.DefaultDeviceName(hostname), command.Option{
+		Name: "name", Placeholder: "device", Usage: "device name displayed for browser approval",
+	})
+	return flags, cmd
+}
+
+func (app *App) writeRelaySetupHelp(operation string) {
+	flags, _ := newRelaySetupFlagSet(operation)
+	command.WriteFlagHelp(app.stderrLines(), flags, relaySetupHelpSynopsis(operation))
+}
+
+func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySetupCommand, requestParseOutcome) {
+	flags, cmd := newRelaySetupFlagSet(operation)
+	address, outcome := app.parseRelayURL(flags, relaySetupHelpSynopsis(operation), args)
 	if outcome != requestParseReady {
 		return relaySetupCommand{}, outcome
 	}
@@ -104,12 +159,12 @@ func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySe
 		return relaySetupCommand{}, requestParseUsageFailure
 	}
 	cmd.request.URL = address
-	return cmd, requestParseReady
+	return *cmd, requestParseReady
 }
 
-func (app *App) parseRelayURL(flags *flag.FlagSet, synopsis string, args []string) (string, requestParseOutcome) {
+func (app *App) parseRelayURL(flags *command.FlagSet, synopsis string, args []string) (string, requestParseOutcome) {
 	positionals, err := command.ParseInterleaved(flags, args)
-	if outcome := app.projectFlagParse(flags.Name(), flags, synopsis, err); outcome != requestParseReady {
+	if outcome := app.projectFlagParse(flags, synopsis, err); outcome != requestParseReady {
 		return "", outcome
 	}
 	if len(positionals) != 1 || positionals[0] == "" {
@@ -142,8 +197,8 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 		code := app.writeRelaySetupFailure(result.Err)
 		// A concrete input error takes precedence over cancellation: retrying
 		// the unchanged command would fail again.
-		if code != ExitUsage && ctx.Err() != nil {
-			app.writeInterruptedRelaySetupHint(result.Err)
+		if code != ExitUsage && (ctx.Err() != nil || errors.Is(result.Err, relaysetup.ErrRevocationPending)) {
+			app.writeRelaySetupHint(result.Err)
 		}
 		return code
 	}
@@ -202,7 +257,7 @@ func (app *App) writeRelaySetupFailure(err error) int {
 		app.writeCompleteLine("Choose another device name with --name.")
 		return ExitUsage
 	}
-	if relayconfig.IsUsageError(err) {
+	if relaysetup.IsUsageError(err) {
 		return ExitUsage
 	}
 	return ExitFailure
@@ -233,7 +288,7 @@ func offeredFrontendHint(offered string, windows bool) (string, bool) {
 	return "Use your receiver website: " + relayActionCommand("frontend", target), true
 }
 
-func (app *App) writeInterruptedRelaySetupHint(err error) {
+func (app *App) writeRelaySetupHint(err error) {
 	var failure *relaysetup.SetupError
 	if !errors.As(err, &failure) {
 		return
@@ -250,6 +305,8 @@ func interruptedRelaySetupHint(recovery relaysetup.Recovery, windows bool) strin
 		return "Setup was saved. Run the same command to continue, or cancel it with: " + cancelCmd
 	case relaysetup.RecoveryCancel:
 		return "Run " + cancelCmd + " to cancel the saved setup, then run the same command again."
+	case relaysetup.RecoveryRevoke:
+		return "Other relays are available. Retry revocation with " + cancelCmd
 	case relaysetup.RecoveryRetryCancel:
 		return "Cancellation is unfinished; run " + cancelCmd + " to finish it."
 	case relaysetup.RecoveryBlocked:

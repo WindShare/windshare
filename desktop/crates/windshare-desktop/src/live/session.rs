@@ -16,6 +16,7 @@ use windshare_host::{
     Model, Nickname, RelayMode, RelayPreferences, SavedRelay, ShareState as HostShareState,
     StopOutcome,
 };
+use windshare_ui::Icon;
 
 pub const PREVIEW_DEFAULT_FRONTEND: &str = "https://windshare.top";
 // Smallest byte count >= 1.8 * 1024^3 so compact floor formatting renders "1.8 GB".
@@ -126,12 +127,19 @@ impl Runtime {
                 at_capacity: false,
             },
             account: AccountView {
+                has_usable_allowance: true,
                 status: AccountStatus {
+                    profile_review: windshare_host::PendingProfileReview::default(),
+                    registration_code_revision: 0,
                     active: true,
                     state: AccountState::Ready,
-                    email_code_pending: false,
-                    account: "k9M4pQ2xL7vN8rT3wY6zBa".into(),
-                    credential: "dR5tY8uI2oP4aS7fG9hJkL".into(),
+                    recovery: None,
+                    selection: windshare_host::AccountSelection::Selected(
+                        windshare_host::SelectedDevice {
+                            account: "k9M4pQ2xL7vN8rT3wY6zBa".into(),
+                            credential: "dR5tY8uI2oP4aS7fG9hJkL".into(),
+                        },
+                    ),
                     username: "alex_dev".into(),
                     profile: AccountProfile {
                         nickname: Some(Nickname {
@@ -145,10 +153,12 @@ impl Runtime {
                     remaining_bytes: PREVIEW_REMAINING_BYTES,
                     remaining_priority_seconds: PREVIEW_REMAINING_PRIORITY_SECONDS,
                     reset_at: String::new(),
-                    reason: String::new(),
+                    failure: None,
                 },
+                storage_path: String::new(),
                 reset_local: "2026-11-21 08:00 CST".into(),
                 nickname_change_local: String::new(),
+                retry_local: None,
                 operation: None,
                 config_failure: None,
             },
@@ -301,7 +311,21 @@ impl Desktop {
         {
             self.refresh_retained_receives(cx);
         }
-        self.notify_receive_transitions(previous_model, model, cx);
+        self.notify_receive_transitions(previous_model, model, window, cx);
+        if self
+            .account_ui
+            .background_login_changed(previous_model, model)
+        {
+            self.notify_with_action(
+                Text::AccountLoginAttention,
+                Some((
+                    Text::ViewAccount,
+                    Icon::User,
+                    crate::model::Action::SettingsSection(crate::model::SettingsSection::Account),
+                )),
+                cx,
+            );
+        }
         let notice = model.preferences.community_notice;
         if self.community_notice.observe(notice) {
             tracing::info!(
@@ -365,6 +389,7 @@ impl Desktop {
             || matches!(
                 model.account_request,
                 windshare_host::AccountRequest::Failed { .. }
+                    | windshare_host::AccountRequest::Rejected { .. }
             )
         {
             return false;

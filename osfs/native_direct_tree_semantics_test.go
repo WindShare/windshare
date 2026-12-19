@@ -37,7 +37,7 @@ func TestNativeDirectTreeHostSemantics(t *testing.T) {
 		if _, err := session.FinalizeDirectory(context.Background(), rootAdmission); err != nil {
 			t.Fatal(err)
 		}
-		tree, err := session.FinalizeTree(context.Background(), transfer.DirectTreeOutcomeSuccess)
+		tree, err := session.FinalizeTree(context.Background(), transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess})
 		if err != nil || tree.Kind() != transfer.DirectTreeSettlementSuccess {
 			t.Fatalf("zero-byte tree = (%d, %v)", tree.Kind(), err)
 		}
@@ -89,7 +89,7 @@ func TestNativeDirectTreeHostSemantics(t *testing.T) {
 		if _, err := session.FinalizeDirectory(context.Background(), rootAdmission); err != nil {
 			t.Fatal(err)
 		}
-		tree, err := session.FinalizeTree(context.Background(), transfer.DirectTreeOutcomePartial)
+		tree, err := session.FinalizeTree(context.Background(), transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomePartial})
 		if err != nil || tree.Kind() != transfer.DirectTreeSettlementPartial {
 			t.Fatalf("partial tree = (%d, %v)", tree.Kind(), err)
 		}

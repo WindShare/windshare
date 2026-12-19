@@ -45,29 +45,28 @@ const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// first-frame budget for a sender shutting down on a congested uplink.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The validated first frame also lets hosts reserve process-wide capacity.
-/// Naming an intent grants no sender authority and never bypasses the handshake.
+/// Long-lived share connection role reserved once lifecycle admits a sender or receiver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionRole {
+    Sender,
+    Receiver,
+}
+
 #[derive(Debug)]
-pub enum Initiation {
+enum Initiation {
     Register(RegisterInit),
     Join(Join),
     Stop(StopInit),
 }
 
 impl Initiation {
-    /// # Errors
-    /// Rejects malformed or non-initial control frames.
-    pub fn decode(frame: &[u8]) -> Result<Self, FrameError> {
+    fn decode(frame: &[u8]) -> Result<Self, FrameError> {
         match FrameKind::classify(frame) {
             FrameKind::RegisterInit => RegisterInit::decode(frame).map(Self::Register),
             FrameKind::Join => Join::decode(frame).map(Self::Join),
             FrameKind::StopInit => StopInit::decode(frame).map(Self::Stop),
             _ => Err(FrameError::Header),
         }
-    }
-
-    pub const fn uses_business_capacity(&self) -> bool {
-        matches!(self, Self::Register(_) | Self::Join(_))
     }
 }
 
@@ -106,7 +105,7 @@ pub enum AdmissionRequest {
 /// The share authority's decision for the exact admission request.
 ///
 /// Fresh registration and RESUME consume lifecycle admission. STOP authenticates
-/// independently so a sender can stop an absent route or unfinished publication.
+/// independently so only a verified sender learns that a route is absent.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Admission {
     /// Consume the share's reservation for this connection and deadline.
@@ -173,7 +172,7 @@ impl From<DescriptorDigestMismatch> for CloseReason {
     }
 }
 
-/// The action a host takes next.
+/// The action a host takes next after receiving a peer frame.
 #[derive(Debug, Eq, PartialEq)]
 #[must_use = "every step names an action the host must carry out"]
 pub enum Step<'f> {
@@ -182,12 +181,20 @@ pub enum Step<'f> {
     /// Ask the share lifecycle to admit this operation, then either call
     /// [`ControlHandshake::admit`] or send the lifecycle's refusal and close.
     RequestAdmission(AdmissionRequest),
-    /// Send this `CHALLENGE` frame and wait for the proof.
-    SendChallenge([u8; Challenge::ENCODED_BYTES]),
     /// The handshake succeeded; the connection continues with this outcome.
     Complete(Outcome<'f>),
     /// Send this refusal, then close.
     Refuse(ErrorFrame),
+    /// Close without replying.
+    Close(CloseReason),
+}
+
+/// The action a host takes after admitting a handshake operation.
+#[derive(Debug, Eq, PartialEq)]
+#[must_use = "every challenge step names an action the host must carry out"]
+pub enum ChallengeStep {
+    /// Send this `CHALLENGE` frame and wait for the proof.
+    SendChallenge([u8; Challenge::ENCODED_BYTES]),
     /// Close without replying.
     Close(CloseReason),
 }
@@ -336,13 +343,13 @@ impl ControlHandshake {
         admission: Admission,
         seed: ChallengeSeed,
         now: UnixMillis,
-    ) -> Step<'static> {
+    ) -> ChallengeStep {
         let (awaiting, deadline) = match self.take_pending(now, CloseReason::NoPendingAdmission) {
             Ok(pending) => pending,
-            Err(reason) => return Step::Close(reason),
+            Err(reason) => return ChallengeStep::Close(reason),
         };
         let Awaiting::Admission(request) = awaiting else {
-            return Step::Close(CloseReason::NoPendingAdmission);
+            return ChallengeStep::Close(CloseReason::NoPendingAdmission);
         };
         let (awaiting, challenge) = match (request, admission) {
             (AdmissionRequest::Registration(init), Admission::Fresh(reservation))
@@ -384,10 +391,10 @@ impl ControlHandshake {
                 let encoded = challenge.encode();
                 (Awaiting::StopProof { init, challenge }, encoded)
             }
-            _ => return Step::Close(CloseReason::AdmissionMismatch),
+            _ => return ChallengeStep::Close(CloseReason::AdmissionMismatch),
         };
         self.continue_with(awaiting, deadline);
-        Step::SendChallenge(challenge)
+        ChallengeStep::SendChallenge(challenge)
     }
 
     /// Takes the pending input and leaves the handshake finished, so any path

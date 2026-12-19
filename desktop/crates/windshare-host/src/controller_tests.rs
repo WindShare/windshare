@@ -1,5 +1,5 @@
 use super::*;
-use windshare_activation::{EntrySource, ShareIntent};
+use windshare_activation::{EntrySource, IntentValidationError, ShareIntent};
 
 fn controller() -> (Controller, mpsc::Receiver<Command>) {
     let (commands, receiver) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
@@ -70,69 +70,61 @@ fn retries_find_the_owned_operation_and_conflicting_content_is_rejected() {
 }
 
 #[test]
-fn oversized_selection_is_retained_as_failure_without_queueing() {
+fn invalid_selections_never_own_an_operation_or_disturb_the_model() {
     let (controller, receiver) = controller();
-    let paths = (0..2048)
-        .map(|index| {
-            std::env::current_dir()
-                .unwrap()
-                .join(format!("{index}/{}", "long-path".repeat(20)))
-        })
+    let base = std::env::current_dir().unwrap();
+    let long_paths = (0..2048)
+        .map(|index| base.join(format!("{index}/{}", "long-path".repeat(20))))
         .collect();
-    let id = controller
-        .create(ShareIntent::new(EntrySource::Drop, paths))
-        .unwrap();
-    let model = controller.model();
-    assert_eq!(model.operations[0].id, id);
-    assert_eq!(
-        model.operations[0].failure().unwrap().code,
-        crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE
-    );
-    assert!(
-        model.operations[0]
-            .error()
-            .unwrap()
-            .contains("containing folder")
-    );
-    assert_eq!(model.operations[0].paths.len(), 2048);
+    let too_many = vec![base.join("a"); windshare_activation::MAX_SELECTED_ROOTS + 1];
+    let before = controller.model();
+    for (paths, cause) in [
+        (long_paths, SelectionError::RequestTooLarge),
+        (
+            too_many,
+            SelectionError::Intent(IntentValidationError::TooManyRoots),
+        ),
+        (
+            Vec::new(),
+            SelectionError::Intent(IntentValidationError::Empty),
+        ),
+        (
+            vec!["relative".into()],
+            SelectionError::Intent(IntentValidationError::RelativePath),
+        ),
+    ] {
+        assert_eq!(
+            controller.create(ShareIntent::new(EntrySource::Drop, paths)),
+            Err(AdmissionError::InvalidSelection(cause))
+        );
+    }
+    assert!(Arc::ptr_eq(&before, &controller.model()));
+    assert!(controller.updates.is_empty());
     assert!(receiver.try_recv().is_err());
 }
 
-#[cfg(windows)]
 #[test]
-fn unsupported_native_paths_remain_visible_without_unicode_replacement() {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+fn non_unicode_paths_are_rejected_without_lossy_conversion() {
+    use std::ffi::OsString;
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xd800])
+    };
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    };
     let (controller, receiver) = controller();
-    let path = std::env::current_dir()
-        .unwrap()
-        .join(OsString::from_wide(&[0xd800]));
-    controller
-        .create(ShareIntent::new(
-            EntrySource::FileManager,
-            vec![path.clone()],
+    let path = std::env::current_dir().unwrap().join(name);
+    assert_eq!(
+        controller.create(ShareIntent::new(EntrySource::FileManager, vec![path])),
+        Err(AdmissionError::InvalidSelection(
+            SelectionError::NonUnicodePath
         ))
-        .unwrap();
-    let model = controller.model();
-    let operation = &model.operations[0];
-    assert_eq!(operation.paths, vec![path]);
-    assert!(operation.error().unwrap().contains("Unicode"));
-    assert!(receiver.try_recv().is_err());
-}
-
-#[test]
-fn selection_exceeding_max_roots_uses_canonical_selection_too_large_code() {
-    let (controller, receiver) = controller();
-    let root_dir = std::env::current_dir().unwrap();
-    let paths = vec![root_dir.join("a"); windshare_activation::MAX_SELECTED_ROOTS + 1];
-    let id = controller
-        .create(ShareIntent::new(EntrySource::Drop, paths))
-        .unwrap();
-    let model = controller.model();
-    assert_eq!(model.operations[0].id, id);
-    assert_eq!(
-        model.operations[0].failure().unwrap().code,
-        crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE
     );
+    assert_eq!(controller.model().operations.len(), 0);
     assert!(receiver.try_recv().is_err());
 }
 
@@ -299,7 +291,10 @@ fn account_and_setup_submissions_record_pending_and_local_failure_atomically() {
     assert!(controller.account(AccountCommand::Refresh).is_none());
     assert!(matches!(
         controller.model().account_request,
-        AccountRequest::Failed { .. }
+        AccountRequest::Rejected {
+            error: AccountSubmissionError::Closing,
+            ..
+        }
     ));
     assert!(controller.model().action_events.latest().is_none());
     let rejected_id = controller.edit_preference("", PreferenceEdit::Mode(RelayMode::Automatic));
@@ -311,6 +306,49 @@ fn account_and_setup_submissions_record_pending_and_local_failure_atomically() {
         controller.model().setup_settlement(&rejected_id),
         Some(SetupSettlement::Failed(_))
     ));
+    assert!(controller.model().action_events.latest().is_none());
+}
+
+#[test]
+fn local_account_rejections_preserve_the_action_without_queuing_or_starting_work() {
+    let (controller, receiver) = controller();
+    let oversized = AccountCommand::Login {
+        username: "user".into(),
+        password: "x".repeat(300 * 1024),
+    };
+    assert!(controller.account(oversized).is_none());
+    assert!(matches!(
+        controller.model().account_request,
+        AccountRequest::Rejected {
+            action: AccountAction::Login,
+            error: AccountSubmissionError::RequestTooLarge,
+            ..
+        }
+    ));
+    assert!(receiver.try_recv().is_err());
+
+    for _ in 0..COMMAND_QUEUE_CAPACITY {
+        controller.commands.try_send(Command::Preferences).unwrap();
+    }
+    assert!(controller.account(AccountCommand::Resume).is_none());
+    assert!(matches!(
+        controller.model().account_request,
+        AccountRequest::Rejected {
+            action: AccountAction::Resume,
+            error: AccountSubmissionError::QueueFull,
+            ..
+        }
+    ));
+    drop(receiver);
+    assert!(controller.account(AccountCommand::Refresh).is_none());
+    assert!(matches!(
+        controller.model().account_request,
+        AccountRequest::Rejected {
+            error: AccountSubmissionError::ChannelClosed,
+            ..
+        }
+    ));
+    assert!(!controller.model().account_busy());
     assert!(controller.model().action_events.latest().is_none());
 }
 

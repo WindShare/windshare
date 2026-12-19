@@ -18,6 +18,7 @@ const FRAME_HEADER_BYTES: usize = 8;
 const STOP_ROUTE_BYTES: usize = 12 + 16 + 16;
 // Distinct bytes, so the layout test pins their order.
 const GRACE_DEADLINE: u64 = 0x0102_0304_0506_0708;
+const STOP_EXPIRES_AT: u64 = 0x2122_2324_2526_2728;
 const OWNER_EPOCH: u64 = 0x1112_1314_1516_1718;
 
 #[derive(Deserialize)]
@@ -100,9 +101,12 @@ impl Fixture {
         let stop = StopInit::decode(&self.stop_init).unwrap();
         Record::Stopped(StoppedShare {
             relay: stop.relay(),
-            route: stop.route(),
-            share_instance: stop.share_instance(),
-            stop_id: stop.stop_id(),
+            fact: crate::lifecycle::stopping::StopFact {
+                route: stop.route(),
+                share_instance: stop.share_instance(),
+                stop_id: stop.stop_id(),
+            },
+            expires_at: UnixMillis(STOP_EXPIRES_AT),
         })
     }
 
@@ -110,7 +114,7 @@ impl Fixture {
         let Record::Stopped(stopped) = self.stopped() else {
             unreachable!()
         };
-        PendingStop::new(self.operation(), stopped, cleanup)
+        PendingStop::new(self.operation(), stopped.fact, cleanup)
     }
 
     /// Format, kind and relay, then the shared frame's body from its share ID.
@@ -155,6 +159,7 @@ fn records_persist_registration_ownership_and_stop_facts_in_the_shared_frame_ord
             [
                 fixture.prefix(STOPPED, &fixture.stop_init, STOP_ROUTE_BYTES),
                 stop.stop_id().as_bytes().to_vec(),
+                STOP_EXPIRES_AT.to_be_bytes().to_vec(),
             ]
             .concat(),
         ),
@@ -207,10 +212,10 @@ fn stopping_records_preserve_the_exact_cleanup_obligation_in_bounded_bytes() {
         assert_eq!(raw[tag_offset], tag);
         assert_eq!(raw[0], FORMAT);
         assert_eq!(raw[1], STOPPING);
-        let stopped = pending.stopped().record().encode();
+        let stopped = fixture.stopped().encode();
         assert_eq!(
             &raw[2..HEADER_BYTES + STOP_FACT_BYTES],
-            &stopped.as_bytes()[2..]
+            &stopped.as_bytes()[2..HEADER_BYTES + STOP_FACT_BYTES]
         );
         assert_eq!(Record::decode(raw), Ok(record));
         assert_eq!(record.relay(), fixture.relay);
@@ -281,6 +286,10 @@ fn stored_bytes_that_this_kernel_did_not_write_are_refused() {
         ),
         ([&published[..], &[0]].concat(), RecordError::Length),
         (grace[..grace.len() - 1].to_vec(), RecordError::Length),
+        (
+            stopped[..stopped.len() - size_of::<u64>()].to_vec(),
+            RecordError::Length,
+        ),
         (edit(&stopped, 0..1, FORMAT + 1), RecordError::Format),
         (edit(&grace, 0..1, FORMAT - 1), RecordError::Format),
         (edit(&published, 1..2, 0), RecordError::Kind),

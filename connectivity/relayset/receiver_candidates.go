@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/core/session"
@@ -29,42 +30,106 @@ func mergeEndpoints(known, additional []string) ([]string, error) {
 }
 
 func validateReceiverCandidates(config ReceiverConfig) error {
-	if len(config.Receiver.Capability.Relays) == 0 && config.ResolveEndpoints != nil {
+	if len(config.Receiver.Capability.Relays) == 0 && config.Discovery != nil {
 		return nil
 	}
 	return validateReceiverEndpoints(config.Receiver.Capability.Relays)
 }
 
-func (receiver *Receiver) candidateSnapshot() ([]string, bool) {
-	receiver.mu.Lock()
-	defer receiver.mu.Unlock()
-	return receiver.candidates, receiver.incomplete
+// CandidateDiscovery reads the link's cumulative additional endpoints without
+// I/O. Only a missing alias keeps the discovery open across connection waves.
+type CandidateDiscovery func() (additional []string, pending *PendingDiscovery)
+
+// A nil Refresh means the link has unresolved hints but no directory capable
+// of resolving them. They still prevent a share-wide conclusion.
+type PendingDiscovery struct {
+	Refresh    func(context.Context) error
+	RetryAfter time.Duration
+	Changed    <-chan struct{}
+	Cause      error
 }
 
-func (receiver *Receiver) expandCandidates() {
-	defer receiver.workers.Done()
-	additional, resolveErr := receiver.config.ResolveEndpoints(receiver.ctx)
-	known := receiver.config.Receiver.Capability.Relays
-	endpoints, err := mergeEndpoints(known, additional)
-	if err == nil {
-		receiver.mu.Lock()
-		receiver.candidates = endpoints
-		receiver.incomplete = resolveErr != nil
-		receiver.mu.Unlock()
-		var eligible []string
-		eligible, err = receiver.config.recovery.endpoints(endpoints)
-		for _, endpoint := range eligible {
-			if slices.Contains(known, endpoint) {
-				continue
-			}
-			receiver.mu.Lock()
-			receiver.remaining++
-			receiver.workers.Add(1)
-			receiver.mu.Unlock()
-			go receiver.run(endpoint)
+type receiverCandidates struct {
+	endpoints []string
+	pending   *PendingDiscovery
+	retryAt   time.Time
+}
+
+func (config ReceiverConfig) candidates() (receiverCandidates, error) {
+	known := config.Receiver.Capability.Relays
+	if config.Discovery == nil {
+		return receiverCandidates{endpoints: slices.Clone(known)}, nil
+	}
+	additional, pending := config.Discovery()
+	var endpoints []string
+	if len(known)+len(additional) > 0 || pending == nil {
+		merged, err := mergeEndpoints(known, additional)
+		if err != nil {
+			return receiverCandidates{}, err
+		}
+		endpoints = merged
+	}
+	snapshot := receiverCandidates{endpoints: endpoints, pending: pending}
+	if pending != nil && pending.RetryAfter > 0 {
+		snapshot.retryAt = config.Clock.Now().Add(pending.RetryAfter)
+	}
+	return snapshot, nil
+}
+
+func (c receiverCandidates) canRefresh() bool {
+	return c.pending != nil && c.pending.Refresh != nil
+}
+
+// Other links can displace the last targeted directory result. Keep our
+// own deadline until it elapses or a new network or snapshot invalidates it.
+func (c receiverCandidates) nextWave(config ReceiverConfig) (receiverCandidates, error) {
+	if !c.canRefresh() {
+		return c, nil
+	}
+	if config.Clock.Now().Before(c.retryAt) {
+		select {
+		case <-c.pending.Changed:
+		default:
+			return c, nil
 		}
 	}
-	receiver.finishInitial("", errors.Join(resolveErr, err))
+	return config.candidates()
+}
+
+func (receiver *Receiver) candidateSnapshot() receiverCandidates {
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	return receiver.candidates
+}
+
+func (receiver *Receiver) expandCandidates(before receiverCandidates) {
+	defer receiver.workers.Done()
+	refreshErr := before.pending.Refresh(receiver.ctx)
+	after, err := receiver.config.candidates()
+	if err != nil {
+		receiver.finishInitial("", errors.Join(refreshErr, err))
+		return
+	}
+	receiver.mu.Lock()
+	receiver.candidates = after
+	receiver.mu.Unlock()
+
+	// Every previously known route already has a worker or a rejection for
+	// this wave. Only the newly bound endpoints need admission.
+	for _, endpoint := range after.endpoints {
+		if slices.Contains(before.endpoints, endpoint) {
+			continue
+		}
+		receiver.mu.Lock()
+		receiver.remaining++
+		receiver.workers.Add(1)
+		receiver.mu.Unlock()
+		go receiver.run(endpoint)
+	}
+	if refreshErr == nil && after.pending != nil {
+		refreshErr = after.pending.Cause
+	}
+	receiver.finishInitial("", refreshErr)
 }
 
 // Park only retries, preserving initial races and every admitted lane. Network
@@ -83,7 +148,7 @@ func (receiver *Receiver) waitForDemand(ctx context.Context) error {
 		if runtime.LaneSet().SchedulingDemand().NetworkWaitingBytes > 0 {
 			return nil
 		}
-		if err := receiver.config.Clock.Wait(ctx, receiverRetryDelay); err != nil {
+		if err := receiver.config.Clock.Wait(ctx, receiverRetryDelay, nil); err != nil {
 			return err
 		}
 	}

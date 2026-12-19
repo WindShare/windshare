@@ -36,6 +36,21 @@ assert_precedes() {
     fail "$file_path runs '$earlier' after '$later'"
 }
 
+assert_job_precedes() {
+  local file_path="$1"
+  local job_id="$2"
+  local earlier="$3"
+  local later="$4"
+  awk -v job="$job_id" -v e="$earlier" -v l="$later" '
+    $0 ~ ("^  " job ":$") { in_job = 1; next }
+    in_job && /^  [A-Za-z0-9_-]+:$/ { in_job = 0 }
+    in_job && index($0, e) > 0 && !e_line { e_line = NR }
+    in_job && index($0, l) > 0 && !l_line { l_line = NR }
+    END { exit !(e_line && l_line && e_line < l_line) }
+  ' "$file_path" ||
+    fail "$file_path job '\''$job_id'\'' must run '\''$earlier'\'' before '\''$later'\''"
+}
+
 workflow=.github/workflows/release.yml
 official_network=.github/workflows/official-network.yml
 console_bundle=.github/workflows/console-bundle.yml
@@ -80,12 +95,51 @@ assert_contains "$workflow" 'group: release-cli-binaries-${{ needs.release.outpu
 assert_contains "$workflow" 'group: release-cli-macos-smoke-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-relay-binaries-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-cloudflare-bundle-${{ needs.release.outputs.version }}'
+assert_contains "$workflow" 'group: release-desktop-windows-${{ needs.release.outputs.version }}'
+assert_contains "$workflow" 'group: release-desktop-linux-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-publish-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-homebrew'
 assert_not_contains "$workflow" 'group: release-homebrew-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" '- cli-binaries'
 assert_contains "$workflow" '- relay-binaries'
 assert_contains "$workflow" '- cloudflare-bundle'
+assert_contains "$workflow" '- desktop-windows'
+assert_contains "$workflow" '- desktop-linux'
+assert_job_precedes "$workflow" publish '- desktop-macos' 'pattern: release-*'
+assert_contains "$workflow" 'default: notarized'
+assert_contains "$workflow" 'WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-macos-${{ matrix.arch }}'
+assert_contains "$workflow" 'MACOS_DISTRIBUTION: ${{ inputs.macos_distribution }}'
+assert_contains "$workflow" 'smoke-dmg.sh "$RUNNER_TEMP/release-assets" "$ARCH" "$WINDSHARE_RELEASE_VERSION" "$MACOS_DISTRIBUTION"'
+assert_contains "$workflow" 'group: release-desktop-macos-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
+mac_archive='name: macos-app-${{ matrix.arch }}'
+mac_image='name: macos-image-${{ matrix.arch }}'
+mac_submit='notary-release.mjs submit "$RUNNER_TEMP/macos-app" "$RUNNER_TEMP/macos-image"'
+mac_complete='notary-release.mjs complete "$RUNNER_TEMP/macos-submission" "$RUNNER_TEMP/release-assets"'
+assert_job_precedes "$workflow" desktop-macos-build 'node desktop/package.mjs release' 'actions/upload-artifact@'
+assert_job_precedes "$workflow" desktop-macos-build 'actions/upload-artifact@' "$mac_archive"
+assert_job_precedes "$workflow" desktop-macos-image 'needs: [release, desktop-macos-build]' 'actions/download-artifact@'
+assert_job_precedes "$workflow" desktop-macos-image "$mac_archive" "$mac_submit"
+assert_job_precedes "$workflow" desktop-macos-image "if: inputs.macos_distribution == 'unnotarized'" 'dmg.mjs release'
+assert_job_precedes "$workflow" desktop-macos-image "if: inputs.macos_distribution == 'notarized'" "$mac_submit"
+assert_job_precedes "$workflow" desktop-macos-image "$mac_submit" 'actions/upload-artifact@'
+assert_job_precedes "$workflow" desktop-macos-image "$mac_image" '/macos-image/submission.json'
+assert_job_precedes "$workflow" desktop-macos 'needs: [release, desktop-macos-image]' 'actions/download-artifact@'
+assert_job_precedes "$workflow" desktop-macos "$mac_image" "$mac_complete"
+assert_job_precedes "$workflow" desktop-macos "if: inputs.macos_distribution == 'notarized'" "$mac_complete"
+assert_job_precedes "$workflow" desktop-macos "$mac_complete" 'bash scripts/ci/macos/smoke-dmg.sh'
+assert_job_precedes "$workflow" desktop-macos 'bash scripts/ci/macos/smoke-dmg.sh' 'actions/upload-artifact@'
+assert_job_precedes "$workflow" desktop-macos 'actions/upload-artifact@' 'name: release-desktop-macos-${{ matrix.arch }}'
+mac_completion="$(sed -n '/^  desktop-macos:$/,/^  [a-z].*:$/p' "$workflow")"
+case "$mac_completion" in
+  *MACOS_CERTIFICATE_*|*'notary-release.mjs submit'*|*'dmg.mjs release'*)
+    fail 'macOS completion must never sign or resubmit the image' ;;
+esac
+# A profiling build replaces the Cargo executable. The distributable archive must already be sealed.
+assert_job_precedes "$ci" desktop-macos 'node desktop/package.mjs debug' 'node scripts/ci/macos/stage-profiling-cli.mjs'
+assert_job_precedes "$ci" desktop-macos 'node desktop/install/macos/dmg.mjs debug' 'bash scripts/ci/macos/smoke-dmg.sh'
+assert_job_precedes "$ci" desktop-macos 'bash scripts/ci/macos/smoke-dmg.sh' 'bash scripts/ci/macos/verify-cli.sh'
+assert_job_precedes "$workflow" publish 'stage_macos_dmgs' '> SHA256SUMS'
+bash scripts/ci/macos/dmg-assets.tests.sh
 assert_contains "$workflow" 'runner: macos-15'
 assert_contains "$workflow" 'runner: macos-15-intel'
 assert_contains "$workflow" 'runner: ubuntu-24.04-arm'
@@ -102,6 +156,59 @@ assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz'
 assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz'
 assert_contains "$workflow" 'windshare-cloudflare-$RELEASE_VERSION.tar.gz'
 assert_contains "$workflow" 'SHA256SUMS-cloudflare'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-windows-amd64.exe'
+assert_contains "$workflow" 'SHA256SUMS-desktop-windows-amd64'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-amd64.deb'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-amd64.tar.gz'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-arm64.deb'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-arm64.tar.gz'
+assert_contains "$workflow" 'SHA256SUMS-desktop-linux-amd64'
+assert_contains "$workflow" 'SHA256SUMS-desktop-linux-arm64'
+assert_contains "$workflow" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
+assert_not_contains "$workflow" "WINDSHARE_DESKTOP_ARCHIVE"
+assert_contains "$workflow" "WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'"
+assert_contains "$workflow" 'WINDSHARE_DESKTOP_CHECKSUM_MANIFEST="SHA256SUMS-desktop-linux-$LINUX_ARCH"'
+assert_contains "$workflow" 'node desktop/package.mjs release rustup run stable cargo'
+assert_contains "$workflow" './scripts/ci/windows/smoke-desktop-installer.ps1'
+assert_job_precedes "$workflow" desktop-windows \
+  'node desktop/package.mjs release rustup run stable cargo' \
+  './scripts/ci/windows/smoke-desktop-installer.ps1'
+assert_contains "$workflow" 'bash scripts/ci/linux/desktop/run-in-container.sh --clean-room'
+assert_contains "$workflow" 'bash scripts/ci/linux/desktop/smoke-installer.sh'
+assert_contains "$workflow" '--deb-images ubuntu:22.04,ubuntu:24.04,debian:12'
+assert_job_precedes "$workflow" desktop-linux \
+  'node desktop/package.mjs release rustup run stable cargo' \
+  'bash scripts/ci/linux/desktop/smoke-installer.sh'
+# Manual Sparse coverage cannot substitute for the PR checks on the uploaded Classic installer.
+assert_job_precedes "$ci" desktop-windows-package \
+  'WINDSHARE_WINDOWS_REGISTRATION_MODE: classic' \
+  'node scripts/ci/windows/desktop/verify-development.mjs'
+assert_job_precedes "$ci" desktop-windows-package \
+  'node scripts/ci/windows/desktop/verify-development.mjs' \
+  'WINDSHARE_INSTALL_CHANNEL: release'
+assert_job_precedes "$ci" desktop-windows-package \
+  'WINDSHARE_INSTALL_CHANNEL: release' \
+  './scripts/ci/windows/desktop/smoke-channels.ps1'
+assert_job_precedes "$ci" desktop-windows-package \
+  '-DevelopmentInstaller dist/desktop/windshare-desktop-windows-amd64-debug.exe' \
+  'name: windshare-desktop-windows'
+assert_contains "$ci" 'linux-desktop-build-image-v1-'
+assert_contains "$ci" "if: always() && steps.linux-desktop-image-cache.outcome == 'success' && steps.linux-desktop-image-cache.outputs.cache-hit != 'true'"
+desktop_check='make -j2 -f scripts/ci/rust/gates.mk desktop-check'
+linux_desktop_check="bash scripts/ci/linux/desktop/run-in-container.sh $desktop_check"
+assert_job_precedes "$ci" desktop-windows 'setup-windows-desktop' "$desktop_check"
+assert_job_precedes "$ci" desktop-macos "$desktop_check" 'node desktop/package.mjs debug'
+assert_contains "$ci" 'bash scripts/ci/linux/desktop/smoke-installer.sh'
+assert_contains "$ci" '--deb-images ubuntu:22.04'
+assert_job_precedes "$ci" desktop-linux \
+  'Save Linux desktop baseline Docker image' \
+  'Remove temporary Linux desktop baseline Docker image archive'
+assert_job_precedes "$ci" desktop-linux \
+  'Remove temporary Linux desktop baseline Docker image archive' \
+  "$linux_desktop_check"
+assert_job_precedes "$ci" desktop-linux \
+  "$linux_desktop_check" \
+  'bash scripts/ci/linux/desktop/smoke-installer.sh'
 assert_contains "$workflow" 'run: worker-build --release --locked'
 assert_not_contains "$workflow" 'shared-key: relay-cloudflare-wasm'
 assert_contains "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package'
@@ -212,6 +319,10 @@ for cf_test_runner in \
   scripts/ci/windows/hygiene.ps1; do
   assert_contains "$cf_test_runner" "node --test 'scripts/deploy/cloudflare/**/*.test.mjs'"
 done
+assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.exe'
+assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.deb'
+assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.dmg'
+assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.tar.gz'
 assert_contains "$workflow" 'windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz'
 assert_contains "$workflow" '"$PUBLISH_ROOT/SHA256SUMS"'
 assert_contains "$workflow" 'id: attest'

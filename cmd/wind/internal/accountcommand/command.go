@@ -16,13 +16,18 @@ import (
 	"golang.org/x/term"
 )
 
-// Synopsis is the single source of truth for account command lines shared
-// between accountcommand.Usage and top-level wind usage.
-const Synopsis = "  " + command.Name + " account status [--json] | register | refresh\n" +
-	"  " + command.Name + " account login <username> | password <username> [--password-stdin]\n" +
-	"  " + command.Name + " account email <address> | verify <code> | revoke <credential>"
+var (
+	jsonOption          = command.Option{Name: "json"}
+	passwordStdinOption = command.Option{Name: "password-stdin"}
+)
 
-const Usage = "Usage:\n" + Synopsis
+func Synopsis() string {
+	return "  " + command.Name + " account status [" + jsonOption.Syntax() + "] | register | resume | refresh\n" +
+		"  " + command.Name + " account login <username> | password <username> [" + passwordStdinOption.Syntax() + "]\n" +
+		"  " + command.Name + " account email <address> | verify <code> | revoke <credential>"
+}
+
+func accountUsage() string { return "Usage:\n" + Synopsis() }
 
 type usageError struct{ message string }
 
@@ -32,17 +37,26 @@ type Service interface {
 	Snapshot() (account.Snapshot, <-chan struct{})
 	RefreshOnce(context.Context) (account.RefreshOutcome, error)
 	Register(context.Context) error
+	ResumeRegistration(context.Context) error
 	Login(context.Context, string, string) error
 	SetPassword(context.Context, string, string, string) error
-	RequestEmail(context.Context, string) error
-	VerifyEmail(context.Context, string) error
+	RequestEmail(context.Context, string) (account.Operation, error)
+	VerifyLatestEmailCode(context.Context, string) error
 	RevokeCredential(context.Context, string, [16]byte) error
+}
+
+// Output keeps diagnostics best-effort. WritePrompt must complete the write
+// before input starts and honor cancellation so terminal mode can be restored.
+// A successful write to redirected stderr cannot guarantee visibility.
+type Output interface {
+	command.LineOutput
+	WritePrompt(context.Context, string) error
 }
 
 type Runner struct {
 	Service    Service
 	Input      io.Reader
-	Output     command.LineOutput
+	Output     Output
 	JSONOutput io.Writer
 }
 
@@ -55,80 +69,118 @@ type Request struct {
 	credential    [16]byte
 }
 
-// Parse validates account subcommand arguments without requiring an initialized
-// engine or account service. When ready is false, code is the terminal exit status.
-func Parse(args []string, output command.LineOutput) (Request, command.ExitCode, bool) {
-	if len(args) == 0 {
-		return Request{action: "status"}, command.ExitOK, true
+// Command returns the account command node sharing execution dispatch and help
+// routing. Arguments are parsed and help requests are answered before execute
+// is invoked so callers can initialize the account service lazily.
+func Command(
+	output command.LineOutput,
+	execute func(context.Context, Request) command.ExitCode,
+) command.Node {
+	run := func(ctx context.Context, request Request) command.ExitCode {
+		if execute == nil {
+			return command.ExitFailure
+		}
+		return execute(ctx, request)
 	}
-	if command.IsHelpToken(args[0]) {
-		command.WriteLines(output, Usage)
-		return Request{}, command.ExitOK, false
+	action := func(
+		name string,
+		parse func(string, []string, command.LineOutput) (Request, command.ExitCode, bool),
+	) command.Node {
+		return command.Leaf(command.LeafSpec{
+			Name: name,
+			Run: func(ctx context.Context, args []string) command.ExitCode {
+				request, code, ready := parse(name, args, output)
+				if !ready {
+					return code
+				}
+				return run(ctx, request)
+			},
+		})
 	}
-	action := args[0]
-	rest := args[1:]
-	switch action {
-	case "status":
-		var req Request
-		req.action = action
-		flags := command.NewFlagSet("account status")
-		flags.BoolVar(&req.jsonOutput, "json", false, "write account status as JSON")
-		if code, ok := projectAccountFlagParse(output, "account status", command.ParseNoPositionals(flags, rest)); !ok {
-			return Request{}, code, false
-		}
-		return req, command.ExitOK, true
-	case "register", "refresh":
-		flags := command.NewFlagSet("account " + action)
-		if code, ok := projectAccountFlagParse(output, "account "+action, command.ParseNoPositionals(flags, rest)); !ok {
-			return Request{}, code, false
-		}
-		return Request{action: action}, command.ExitOK, true
-	case "login", "password":
-		var req Request
-		req.action = action
-		flags := command.NewFlagSet("account " + action)
-		flags.BoolVar(&req.passwordStdin, "password-stdin", false, "read password from standard input")
-		positionals, err := command.ParseInterleaved(flags, rest)
-		if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
-			return Request{}, code, false
-		}
-		if len(positionals) != 1 || positionals[0] == "" {
-			command.WriteLines(output, Usage)
-			return Request{}, command.ExitUsage, false
-		}
-		req.value = positionals[0]
-		return req, command.ExitOK, true
-	case "email", "verify":
-		flags := command.NewFlagSet("account " + action)
-		positionals, err := command.ParseInterleaved(flags, rest)
-		if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
-			return Request{}, code, false
-		}
-		if len(positionals) != 1 || positionals[0] == "" {
-			command.WriteLines(output, Usage)
-			return Request{}, command.ExitUsage, false
-		}
-		return Request{action: action, value: positionals[0]}, command.ExitOK, true
-	case "revoke":
-		positionals, err := parseRevokePositionals(rest)
-		if code, ok := projectAccountFlagParse(output, "account revoke", err); !ok {
-			return Request{}, code, false
-		}
-		if len(positionals) != 1 || positionals[0] == "" {
-			command.WriteLines(output, Usage)
-			return Request{}, command.ExitUsage, false
-		}
-		raw, err := base64.RawURLEncoding.Strict().DecodeString(positionals[0])
-		if err != nil || len(raw) != 16 {
-			command.WriteLines(output, "Account: invalid credential ID")
-			return Request{}, command.ExitUsage, false
-		}
-		return Request{action: action, credential: [16]byte(raw)}, command.ExitOK, true
-	default:
-		command.WriteLinef(output, "account: unknown action %q", command.RedactToken(action))
-		command.WriteLines(output, Usage)
+	return command.Group(command.GroupSpec{
+		Name:        "account",
+		UnknownNoun: "action",
+		Output:      output,
+		Usage:       func() { command.WriteLines(output, accountUsage()) },
+		OnEmpty:     func(ctx context.Context) command.ExitCode { return run(ctx, Request{action: "status"}) },
+		Subcommands: []command.Node{
+			action("status", parseAccountStatus),
+			action("register", parseAccountNoArgAction),
+			action("resume", parseAccountNoArgAction),
+			action("refresh", parseAccountNoArgAction),
+			action("login", parseAccountPasswordAction),
+			action("password", parseAccountPasswordAction),
+			action("email", parseAccountSingleArgAction),
+			action("verify", parseAccountSingleArgAction),
+			action("revoke", parseAccountRevoke),
+		},
+	})
+}
+
+func parseAccountStatus(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+	var req Request
+	req.action = action
+	flags := command.NewFlagSet("account " + action)
+	flags.BoolVar(&req.jsonOutput, false, jsonOption)
+	if code, ok := projectAccountFlagParse(output, "account "+action, command.ParseNoPositionals(flags, rest)); !ok {
+		return Request{}, code, false
+	}
+	return req, command.ExitOK, true
+}
+
+func parseAccountNoArgAction(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+	flags := command.NewFlagSet("account " + action)
+	if code, ok := projectAccountFlagParse(output, "account "+action, command.ParseNoPositionals(flags, rest)); !ok {
+		return Request{}, code, false
+	}
+	return Request{action: action}, command.ExitOK, true
+}
+
+func parseAccountPasswordAction(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+	var req Request
+	req.action = action
+	flags := command.NewFlagSet("account " + action)
+	flags.BoolVar(&req.passwordStdin, false, passwordStdinOption)
+	positionals, err := command.ParseInterleaved(flags, rest)
+	if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
+		return Request{}, code, false
+	}
+	if len(positionals) != 1 || positionals[0] == "" {
+		command.WriteLines(output, accountUsage())
 		return Request{}, command.ExitUsage, false
 	}
+	req.value = positionals[0]
+	return req, command.ExitOK, true
+}
+
+func parseAccountSingleArgAction(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+	flags := command.NewFlagSet("account " + action)
+	positionals, err := command.ParseInterleaved(flags, rest)
+	if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
+		return Request{}, code, false
+	}
+	if len(positionals) != 1 || positionals[0] == "" {
+		command.WriteLines(output, accountUsage())
+		return Request{}, command.ExitUsage, false
+	}
+	return Request{action: action, value: positionals[0]}, command.ExitOK, true
+}
+
+func parseAccountRevoke(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+	positionals, err := parseRevokePositionals(rest)
+	if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
+		return Request{}, code, false
+	}
+	if len(positionals) != 1 || positionals[0] == "" {
+		command.WriteLines(output, accountUsage())
+		return Request{}, command.ExitUsage, false
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(positionals[0])
+	if err != nil || len(raw) != 16 {
+		command.WriteLines(output, "Account: invalid credential ID")
+		return Request{}, command.ExitUsage, false
+	}
+	return Request{action: action, credential: [16]byte(raw)}, command.ExitOK, true
 }
 
 // parseRevokePositionals enforces revoke's option-free positional contract:
@@ -153,7 +205,7 @@ func projectAccountFlagParse(output command.LineOutput, label string, err error)
 		return command.ExitOK, true
 	}
 	if errors.Is(err, command.ErrHelp) {
-		command.WriteLines(output, Usage)
+		command.WriteLines(output, accountUsage())
 		return command.ExitOK, false
 	}
 	command.WriteLinef(output, "%s: %v", label, err)
@@ -161,11 +213,7 @@ func projectAccountFlagParse(output command.LineOutput, label string, err error)
 }
 
 func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
-	request, code, ready := Parse(args, runner.Output)
-	if !ready {
-		return code
-	}
-	return runner.Execute(ctx, request)
+	return Command(runner.Output, runner.Execute).Execute(ctx, args)
 }
 
 func (runner Runner) Execute(ctx context.Context, request Request) command.ExitCode {
@@ -182,11 +230,17 @@ func (runner Runner) Execute(ctx context.Context, request Request) command.ExitC
 		return command.ExitOK
 	}
 	if err := runner.execute(ctx, request); err != nil {
+		// A pipe that accepted the prompt may have filled while we waited for
+		// input. Reporting cancellation synchronously could trap the CLI again.
+		if ctx.Err() != nil {
+			return command.ExitFailure
+		}
 		if usage, ok := errors.AsType[usageError](err); ok {
 			runner.writeLines(usage.message)
 			return command.ExitUsage
 		}
-		runner.writeLines("Account: " + err.Error())
+		snapshot, _ := runner.Service.Snapshot()
+		runner.writeLines("Account: " + failureMessage(err, snapshot))
 		return command.ExitFailure
 	}
 	snapshot, _ := runner.Service.Snapshot()
@@ -213,6 +267,8 @@ func (runner Runner) execute(ctx context.Context, request Request) error {
 	switch request.action {
 	case "register":
 		return runner.register(ctx)
+	case "resume":
+		return runner.Service.ResumeRegistration(ctx)
 	case "status":
 		return nil
 	case "refresh":
@@ -226,13 +282,17 @@ func (runner Runner) execute(ctx context.Context, request Request) error {
 	case "password":
 		return runner.setPassword(ctx, request.value, request.passwordStdin)
 	case "email":
-		return runner.Service.RequestEmail(ctx, request.value)
+		completed, err := runner.Service.RequestEmail(ctx, request.value)
+		if err == nil && completed == account.CommandResume {
+			runner.writeLines("Restored the original registration. No new verification email was sent.")
+		}
+		return err
 	case "verify":
-		return runner.Service.VerifyEmail(ctx, request.value)
+		return runner.Service.VerifyLatestEmailCode(ctx, request.value)
 	case "revoke":
 		return runner.revoke(ctx, request.credential)
 	default:
-		return usageError{message: Usage}
+		return usageError{message: accountUsage()}
 	}
 }
 
@@ -251,33 +311,27 @@ func (runner Runner) register(ctx context.Context) error {
 		}
 		select {
 		case err := <-done:
-			if err == nil || ctx.Err() != nil {
-				return err
-			}
-			switch account.CommandErrorCode(err) {
-			case "rate_limited":
-				return errors.New("too many attempts, please try again later")
-			case "account_service_unreachable":
-				return errors.New("could not reach the official relay service, please try again")
-			case "account_changed":
-				return errors.New("the account changed, run wind account status to check it")
-			case "account_denied":
-				return errors.New("this account was denied access to the official relay service")
-			case "account_storage_error":
-				return errors.New("local account file is unreadable or invalid; repair or remove it and try again")
-			default:
-				return errors.New("could not create your account, please try again")
-			}
+			return err
 		case <-changed:
 		}
 	}
 }
 
+func requireAccount(snapshot account.Snapshot) error {
+	if snapshot.Selection == account.SelectionUnknown {
+		return localMessage(Describe(snapshot))
+	}
+	if snapshot.Selection != account.Selected {
+		return localMessage("account setup is still pending")
+	}
+	return nil
+}
+
 func (runner Runner) setPassword(ctx context.Context, username string, stdin bool) error {
 	// Bind the update to the current account before password entry can block.
 	snapshot, _ := runner.Service.Snapshot()
-	if snapshot.Account == "" {
-		return errors.New("account setup is still pending")
+	if err := requireAccount(snapshot); err != nil {
+		return err
 	}
 	password, err := runner.password(ctx, stdin)
 	if err != nil {
@@ -288,8 +342,8 @@ func (runner Runner) setPassword(ctx context.Context, username string, stdin boo
 
 func (runner Runner) revoke(ctx context.Context, credential [16]byte) error {
 	snapshot, _ := runner.Service.Snapshot()
-	if snapshot.Account == "" {
-		return errors.New("account setup is still pending")
+	if err := requireAccount(snapshot); err != nil {
+		return err
 	}
 	return runner.Service.RevokeCredential(ctx, snapshot.Account, credential)
 }
@@ -297,11 +351,11 @@ func (runner Runner) revoke(ctx context.Context, credential [16]byte) error {
 func (runner Runner) password(ctx context.Context, stdin bool) (string, error) {
 	if stdin {
 		if runner.Input == nil {
-			return "", errors.New("standard input is unavailable")
+			return "", localMessage("standard input is unavailable")
 		}
 		text, err := commandinput.ReadLine(ctx, bufio.NewReader(io.LimitReader(runner.Input, 258)))
 		if err != nil && !errors.Is(err, io.EOF) {
-			return "", err
+			return "", localMessage("could not read the password from standard input")
 		}
 		return strings.TrimRight(text, "\r\n"), nil
 	}
@@ -309,11 +363,18 @@ func (runner Runner) password(ctx context.Context, stdin bool) (string, error) {
 	if !ok || !term.IsTerminal(int(input.Fd())) {
 		return "", usageError{message: "Account: use --password-stdin when input is redirected"}
 	}
-	runner.writeLines("Password:")
-	secret, err := commandinput.Read(ctx, func() ([]byte, error) { return term.ReadPassword(int(input.Fd())) })
+	if runner.Output == nil {
+		return "", localMessage(command.ErrOutputUnavailable.Error())
+	}
+	secret, err := commandinput.ReadTerminalPassword(ctx, input, func() error {
+		return runner.Output.WritePrompt(ctx, "Password:")
+	})
 	defer clear(secret)
 	if err != nil {
-		return "", err
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", localMessage(err.Error())
 	}
 	return string(secret), nil
 }
@@ -327,10 +388,12 @@ func (runner Runner) refresh(ctx context.Context) error {
 	case account.RefreshSucceeded:
 		return nil
 	case account.RefreshNeedsRegistration:
-		return errors.New(Describe(account.Snapshot{State: account.RegistrationRequired}))
+		return localMessage(Describe(account.Snapshot{State: account.RegistrationRequired}))
 	case account.RefreshNeedsEmail:
-		return errors.New(Describe(account.Snapshot{State: account.EmailRequired}))
+		return localMessage(recoveryMessages[account.RequestEmailCode])
+	case account.RefreshNeedsEmailCode:
+		return localMessage(recoveryMessages[account.EnterEmailCode])
 	default:
-		return errors.New("account refresh did not complete")
+		return localMessage("account refresh did not complete")
 	}
 }

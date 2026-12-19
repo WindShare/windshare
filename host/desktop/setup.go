@@ -24,6 +24,7 @@ type SetupInput struct {
 }
 
 type SetupResult struct {
+	receiptID     string
 	FrontendSaved bool
 	RelayURL      string
 	RelaySaved    bool
@@ -52,6 +53,7 @@ func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
 type SetupView struct {
 	GuestAvailable  bool `json:"guest_available,omitempty"`
 	guestRequested  bool
+	receiptID       string
 	State           string                    `json:"state"`
 	ID              string                    `json:"id,omitempty"`
 	OperationID     string                    `json:"operation_id,omitempty"`
@@ -205,6 +207,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	}
 	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.RelayRemoved = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.RelayRemoved
 	a.setup.RelayURL = result.RelayURL
+	a.setup.receiptID = result.receiptID
 	// guestSetup interrupts ctx to switch to anonymous access, not to cancel
 	// setup. If owner approval already committed before the interrupt took
 	// effect, keep the saved owner credential and finish normally.
@@ -213,8 +216,8 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	a.interruptSetup()
 	a.interruptSetup = nil
 	a.setup.clearApproval()
-	if cancelled {
-		cleanup := setupCleanupFor(a.setup.RelayURL, a.setup.RelaySaved, setupRecovery(result, err))
+	if cancelled && !errors.Is(err, relaysetup.ErrRevocationPending) {
+		cleanup := a.setup.cleanupID(setupRecovery(result, err))
 		a.setup.State, a.setup.Recovery = "cancelling", ""
 		a.snapshotLocked()
 		a.mu.Unlock()
@@ -290,22 +293,20 @@ func (a *Application) cancelSetupRequest(id string) error {
 	// Cancelling relay setup aborts only the setup workflow so a blocked share
 	// keeps its selection and can retry with another relay or preference.
 	// Cancelling the share itself cascades to setup via Application.cancel.
-	a.cancelSetupLocked()
+	if a.setup.Recovery == relaysetup.RecoveryRevoke {
+		a.retrySetupCleanupLocked()
+	} else {
+		a.cancelSetupLocked()
+	}
 	return nil
 }
 
-type setupCleanup struct {
-	relayURL string
-	pending  bool
-}
-
-func setupCleanupFor(relayURL string, relaySaved bool, recovery relaysetup.RecoveryAction) setupCleanup {
-	// A finished or unacquired enrollment does not belong to this intent. Do not
-	// cancel a different workflow that another process may have started since.
-	pending := !relaySaved && relayURL != "" &&
-		recovery != relaysetup.RecoveryRestart &&
-		recovery != relaysetup.RecoveryBlocked
-	return setupCleanup{relayURL: relayURL, pending: pending}
+func (view SetupView) cleanupID(recovery relaysetup.RecoveryAction) string {
+	// A blocked request observes another operation's receipt without owning it.
+	if view.RelaySaved || recovery == relaysetup.RecoveryRestart || recovery == relaysetup.RecoveryBlocked {
+		return ""
+	}
+	return view.receiptID
 }
 
 // The application fences admission synchronously, then joins Run before asking
@@ -318,26 +319,39 @@ func (a *Application) cancelSetupLocked() {
 		a.setup.clearApproval()
 		a.interruptSetup()
 	case "failed", "cancel_failed":
-		cleanup := setupCleanupFor(a.setup.RelayURL, a.setup.RelaySaved, a.setup.Recovery)
-		a.setup.State, a.setup.Recovery, a.setup.Error = "cancelling", "", nil
-		a.work.Go(func() { a.finishSetupCancellation(cleanup) })
+		// Once local cancellation has settled, neither closing the app nor
+		// stopping a share should wait on an unreachable relay a second time.
+		if a.setup.Recovery != relaysetup.RecoveryRevoke {
+			a.retrySetupCleanupLocked()
+		}
 	}
 }
 
-func (a *Application) finishSetupCancellation(cleanup setupCleanup) {
+func (a *Application) retrySetupCleanupLocked() {
+	cleanup := a.setup.cleanupID(a.setup.Recovery)
+	a.setup.State, a.setup.Recovery, a.setup.Error = "cancelling", "", nil
+	a.work.Go(func() { a.finishSetupCancellation(cleanup) })
+}
+
+func (a *Application) finishSetupCancellation(operationID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), setupCancellationTimeout)
 	var err error
-	if cleanup.pending {
-		err = a.deps.cancelSetup(ctx, cleanup.relayURL)
+	if operationID != "" {
+		err = a.deps.cancelSetup(ctx, operationID)
 	}
 	cancel()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.setup.clearApproval()
 	a.setup.Recovery, a.setup.Error = "", nil
-	if err == nil {
+	switch {
+	case err == nil:
 		a.setup.State = "cancelled"
-	} else {
+	case errors.Is(err, relaysetup.ErrRevocationPending):
+		a.setup.State = "failed"
+		a.setup.Recovery = relaysetup.RecoveryRevoke
+		a.setup.Error = failure("setup_revocation_pending", err)
+	default:
 		a.setup.State = "cancel_failed"
 		a.setup.Recovery = relaysetup.RecoveryRetryCancel
 		a.setup.Error = failure("setup_cancel_failed", err)

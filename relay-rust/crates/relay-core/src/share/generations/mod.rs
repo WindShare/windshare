@@ -6,6 +6,7 @@ use super::{
 use crate::{
     clock::UnixMillis,
     flow::ConnectionLedger,
+    handshake::ConnectionRole,
     observation::{Journal, Observer},
 };
 use alloc::{boxed::Box, collections::BTreeMap};
@@ -14,7 +15,7 @@ mod control;
 pub(in crate::share) use control::{Connection, Phase as ConnectionPhase};
 mod transitions;
 
-/// How a detached business generation frees its admission slot after queue cleanup.
+/// How a detached sender or receiver generation frees its admission slot after queue cleanup.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetirementPolicy {
     /// Wait for explicit host `Input::Closed` confirming transport buffer release.
@@ -24,10 +25,11 @@ pub enum RetirementPolicy {
     AfterDiscard,
 }
 
-/// Active connection counts across business and control admission pools.
+/// Active connection counts across sender, receiver and control admission pools.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ConnectionUsage {
-    pub business: usize,
+    pub senders: usize,
+    pub receivers: usize,
     pub controls: usize,
 }
 
@@ -36,11 +38,13 @@ enum Generation {
     Control {
         socket: Connection,
     },
-    Business {
+    Active {
+        role: ConnectionRole,
         socket: Connection,
         ledger: Box<ConnectionLedger<Journal>>,
     },
     Detached {
+        role: ConnectionRole,
         ledger: Box<ConnectionLedger<Journal>>,
         released: bool,
     },
@@ -49,28 +53,28 @@ enum Generation {
 impl Generation {
     const fn socket(&self) -> Option<&Connection> {
         match self {
-            Self::Control { socket, .. } | Self::Business { socket, .. } => Some(socket),
+            Self::Control { socket, .. } | Self::Active { socket, .. } => Some(socket),
             Self::Detached { .. } => None,
         }
     }
 
     const fn socket_mut(&mut self) -> Option<&mut Connection> {
         match self {
-            Self::Control { socket, .. } | Self::Business { socket, .. } => Some(socket),
+            Self::Control { socket, .. } | Self::Active { socket, .. } => Some(socket),
             Self::Detached { .. } => None,
         }
     }
 
     fn ledger(&self) -> Option<&ConnectionLedger<Journal>> {
         match self {
-            Self::Business { ledger, .. } | Self::Detached { ledger, .. } => Some(ledger),
+            Self::Active { ledger, .. } | Self::Detached { ledger, .. } => Some(ledger),
             Self::Control { .. } => None,
         }
     }
 
     fn ledger_mut(&mut self) -> Option<&mut ConnectionLedger<Journal>> {
         match self {
-            Self::Business { ledger, .. } | Self::Detached { ledger, .. } => Some(ledger),
+            Self::Active { ledger, .. } | Self::Detached { ledger, .. } => Some(ledger),
             Self::Control { .. } => None,
         }
     }
@@ -122,7 +126,7 @@ impl Generations {
     #[cfg(feature = "hibernation")]
     pub fn established_ids(&self) -> impl Iterator<Item = ConnectionRef> + '_ {
         self.entries.iter().filter_map(|(&id, entry)| match entry {
-            Generation::Business { socket, .. } if socket.liveness().is_some() => Some(id),
+            Generation::Active { socket, .. } if socket.liveness().is_some() => Some(id),
             _ => None,
         })
     }
@@ -131,9 +135,17 @@ impl Generations {
     pub fn established_entry(
         &self,
         connection: ConnectionRef,
-    ) -> Option<(crate::heartbeat::Liveness, &ConnectionLedger<Journal>)> {
+    ) -> Option<(
+        ConnectionRole,
+        crate::heartbeat::Liveness,
+        &ConnectionLedger<Journal>,
+    )> {
         match self.entries.get(&connection)? {
-            Generation::Business { socket, ledger } => Some((socket.liveness()?, ledger.as_ref())),
+            Generation::Active {
+                role,
+                socket,
+                ledger,
+            } => Some((*role, socket.liveness()?, ledger.as_ref())),
             _ => None,
         }
     }
@@ -142,6 +154,7 @@ impl Generations {
     pub fn restore_established(
         &mut self,
         connection: ConnectionRef,
+        role: ConnectionRole,
         liveness: crate::heartbeat::Liveness,
         ledger: ConnectionLedger<Journal>,
     ) {
@@ -151,7 +164,8 @@ impl Generations {
             .set(Key::Ledger(connection), ledger.deadline());
         self.entries.insert(
             connection,
-            Generation::Business {
+            Generation::Active {
+                role,
                 socket,
                 ledger: Box::new(ledger),
             },
@@ -176,7 +190,10 @@ impl Generations {
         for entry in self.entries.values() {
             match entry {
                 Generation::Control { .. } => usage.controls += 1,
-                Generation::Business { .. } | Generation::Detached { .. } => usage.business += 1,
+                Generation::Active { role, .. } | Generation::Detached { role, .. } => match role {
+                    ConnectionRole::Sender => usage.senders += 1,
+                    ConnectionRole::Receiver => usage.receivers += 1,
+                },
             }
         }
         usage

@@ -4,7 +4,7 @@ use std::{fmt, time::Duration};
 use windshare_relay_access::usage::REPORT_INTERVAL_SECONDS;
 
 /// Pacing between consecutive backlog batches once delivery is succeeding,
-/// and initial transient retry delay for usage and restriction sync.
+/// and initial transient retry delay for usage and access sync.
 pub(super) const DRAIN_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const STATUS_INTERVAL: Duration = Duration::from_secs(REPORT_INTERVAL_SECONDS);
 const RATE_LIMITED_MIN_DELAY: Duration = Duration::from_secs(30);
@@ -14,16 +14,6 @@ const LONG_MAX_BACKOFF: Duration = Duration::from_secs(15 * REPORT_INTERVAL_SECO
 const MAX_BACKOFF_SHIFT: u32 = 16;
 const JITTER_DIVISOR: u128 = 4; // Up to +25% upward jitter.
 const JITTER_BASIS_POINTS: u16 = 10_000;
-
-/// Latest authority status observation forwarded from the reporting loop to restriction sync.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct StatusSignal {
-    /// Latest restriction version advertised by the authority (`0` when none exist or node is retired).
-    pub restriction_version: u64,
-    /// Incremented only when `Status` recovers from a failing state so `restriction_sync`
-    /// wakes immediately after an authority outage without defeating backoff on endpoint-specific errors.
-    pub authority_recoveries: u64,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FailureClass {

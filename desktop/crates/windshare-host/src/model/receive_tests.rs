@@ -1,7 +1,8 @@
 use super::{
-    ReceiveBreadcrumb, ReceiveCleanupScope, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
-    ReceiveItemFailure, ReceivePageError, ReceiveRecoveryIntent, ReceiveSession,
-    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    ReceiveBreadcrumb, ReceiveCheckpointProgress, ReceiveCleanupScope, ReceiveContinuation,
+    ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure, ReceivePageError, ReceiveRecoveryIntent,
+    ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 use crate::Failure;
 
@@ -29,7 +30,11 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         published_files: 0,
         published_bytes: 0,
         completed_bytes: 500,
+        pending_resume_bytes: 0,
         restart_reusable_bytes: 500,
+        unverified_bytes: 0,
+        checkpoint_progress: ReceiveCheckpointProgress::Present,
+        discard_prompt: None,
         bytes_per_second: 0,
         discovery_complete: true,
         counters_exact: true,
@@ -50,8 +55,28 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         cleanup_scope: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
+        conflict_pages: None,
         name_adjustments_count: 0,
     }
+}
+
+#[test]
+fn pending_history_is_display_only_until_reconciled() {
+    let mut transfer = sample_transfer(ReceiveTransferState::Downloading, None);
+    transfer.pending_resume_bytes = 300;
+    assert_eq!(transfer.display_bytes(), 800);
+    assert_eq!(transfer.remaining_transfer_bytes(), None);
+
+    // A valid prefix replaces its hint, while the rest may be withdrawn.
+    transfer.completed_bytes += 200;
+    transfer.pending_resume_bytes -= 200;
+    assert_eq!(transfer.display_bytes(), 800);
+    assert_eq!(transfer.remaining_transfer_bytes(), None);
+    transfer.pending_resume_bytes = 0;
+    assert_eq!(transfer.display_bytes(), 700);
+    assert_eq!(transfer.remaining_transfer_bytes(), Some(300));
+    transfer.counters_exact = false;
+    assert_eq!(transfer.remaining_transfer_bytes(), None);
 }
 
 #[test]
@@ -102,13 +127,13 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     paused_dir.completed_bytes = 50_000;
     paused_dir.restart_reusable_bytes = 0;
     paused_dir.can_discard = true;
-    assert!(paused_dir.has_reusable_progress());
+    assert!(paused_dir.should_confirm_discard());
 
     // Cross-restart retained transfer waiting to reopen the original link is still resumable.
     let mut reopen_needed = paused_dir.clone();
     reopen_needed.retained = true;
     reopen_needed.continuation = ReceiveContinuation::ReopenNeeded;
-    assert!(reopen_needed.has_reusable_progress());
+    assert!(reopen_needed.should_confirm_discard());
 
     // Non-cleanup needs_attention transfer keeps confirmation so users can inspect before discarding,
     // while still disabling resume/redownload recovery actions.
@@ -116,7 +141,7 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     attention.state = ReceiveTransferState::Failed;
     attention.attention = "destination-ownership-unknown".into();
     assert!(!attention.is_cleanup_pending());
-    assert!(attention.has_reusable_progress());
+    assert!(attention.should_confirm_discard());
     assert_eq!(attention.recovery_intent(), ReceiveRecoveryIntent::None);
 
     // Mid-cleanup transfers have already started retirement: allow one-click Retry cleanup without
@@ -125,7 +150,7 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     cleanup_pending.state = ReceiveTransferState::Failed;
     cleanup_pending.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
     assert!(cleanup_pending.is_cleanup_pending());
-    assert!(!cleanup_pending.has_reusable_progress());
+    assert!(!cleanup_pending.should_confirm_discard());
     assert_eq!(
         cleanup_pending.recovery_intent(),
         ReceiveRecoveryIntent::None
@@ -139,7 +164,7 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     source_changed.continuation = ReceiveContinuation::SourceChanged;
     source_changed.can_resume = false;
     source_changed.can_redownload = false;
-    assert!(!source_changed.has_reusable_progress());
+    assert!(!source_changed.should_confirm_discard());
 
     // ShareStopped holds no reusable progress even when historical bytes were recorded.
     let mut share_stopped = paused_dir;
@@ -147,7 +172,7 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
     share_stopped.continuation = ReceiveContinuation::ShareStopped;
     share_stopped.can_resume = false;
     share_stopped.can_redownload = false;
-    assert!(!share_stopped.has_reusable_progress());
+    assert!(!share_stopped.should_confirm_discard());
 }
 
 #[test]
@@ -160,7 +185,7 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
     mem_inspected.can_discard = true;
     mem_inspected.restart_reusable_bytes = 0;
     mem_inspected.completed_bytes = 40_000_000_000;
-    assert!(mem_inspected.should_confirm_redownload());
+    assert!(mem_inspected.should_confirm_discard());
 
     // Mixed source drift with reusable progress confirms before wiping progress on secondary Redownload.
     let mut mixed_drift = sample_transfer(ReceiveTransferState::Partial, None);
@@ -172,11 +197,11 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
         mixed_drift.recovery_intent(),
         ReceiveRecoveryIntent::RetryOrRedownload
     );
-    assert!(mixed_drift.should_confirm_redownload());
+    assert!(mixed_drift.should_confirm_discard());
 
     // Mixed checkpoint conflict: one conflicted file alongside sibling files with
     // reusable staged .part data must confirm before discarding the entire task,
-    // while keeping RedownloadOrRetry recovery ordering intact.
+    // while presenting the non-destructive retry first.
     for code in [
         "checkpoint_revision_conflict",
         "checkpoint_invalid",
@@ -193,10 +218,14 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
         mixed_staged.completed_bytes = 40_000_000_000;
         assert_eq!(
             mixed_staged.recovery_intent(),
-            ReceiveRecoveryIntent::RedownloadOrRetry
+            if code == "checkpoint_failed" {
+                ReceiveRecoveryIntent::Retry
+            } else {
+                ReceiveRecoveryIntent::RetryOrRedownload
+            }
         );
         assert!(
-            mixed_staged.should_confirm_redownload(),
+            mixed_staged.should_confirm_discard(),
             "mixed checkpoint conflict {code} with reusable staged data must confirm"
         );
     }
@@ -216,13 +245,16 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
         mixed_manifest.item_failures.push(ReceiveItemFailure {
             path: "changed.bin".into(),
             kind: kind.into(),
+            review_target: None,
+            concurrent_destination: None,
+            restart_id: None,
         });
         assert_eq!(
             mixed_manifest.recovery_intent(),
-            ReceiveRecoveryIntent::RedownloadOrRetry
+            ReceiveRecoveryIntent::RetryOrRedownload
         );
         assert!(
-            mixed_manifest.should_confirm_redownload(),
+            mixed_manifest.should_confirm_discard(),
             "mixed item conflict {kind} with delivery manifest must confirm"
         );
     }
@@ -244,23 +276,45 @@ fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts(
         conflicted.completed_bytes = 0;
         conflicted.restart_reusable_bytes = 0;
         conflicted.published_files = 0;
+        conflicted.checkpoint_progress = ReceiveCheckpointProgress::Empty;
         assert!(
-            !conflicted.should_confirm_redownload(),
+            !conflicted.should_confirm_discard(),
             "pure checkpoint conflict {code} with zero reusable data should remain one-click"
         );
     }
+}
 
-    // Zero-progress or checkpointless failures stay one-click.
-    let mut zero_progress = sample_transfer(ReceiveTransferState::Failed, None);
-    zero_progress.completed_bytes = 0;
-    zero_progress.restart_reusable_bytes = 0;
-    zero_progress.published_files = 0;
-    zero_progress.can_discard = true;
-    assert!(!zero_progress.should_confirm_redownload());
+#[test]
+fn discard_confirmation_requires_positive_evidence_of_empty_progress() {
+    let mut raw = serde_json::json!({
+        "operation_id": "row",
+        "receive_operation_id": "a1",
+        "name": "archive.tar",
+        "destination_root": "C:/Downloads",
+        "state": "paused",
+        "can_discard": true,
+        "can_redownload": true,
+        "completed_bytes": 0,
+    });
+    let confirm = |row: &serde_json::Value| {
+        serde_json::from_value::<ReceiveTransfer>(row.clone())
+            .expect("valid transfer")
+            .should_confirm_discard()
+    };
+    assert!(confirm(&raw));
+    raw["checkpoint_progress"] = "unknown".into();
+    assert!(confirm(&raw));
+    raw["checkpoint_progress"] = "empty".into();
+    assert!(!confirm(&raw));
+    raw["checkpoint_progress"] = "present".into();
+    raw["unverified_bytes"] = 500.into();
+    assert!(confirm(&raw));
+    raw["attention"] = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert!(!confirm(&raw));
 
     let mut no_checkpoint = sample_transfer(ReceiveTransferState::Failed, None);
     no_checkpoint.can_discard = false;
-    assert!(!no_checkpoint.should_confirm_redownload());
+    assert!(!no_checkpoint.should_confirm_discard());
 }
 
 #[test]
@@ -708,4 +762,28 @@ fn breadcrumb_display_fallback_preserves_whitespace_canonical_path() {
         name: " ".into(),
     };
     assert_eq!(no_id.display_name(), None);
+}
+
+#[test]
+fn discard_prompt_preserves_the_refused_request_and_action() {
+    for (command, expected) in [
+        (
+            "receive_discard",
+            super::DiscardPrompt::Clear {
+                request_id: "12".into(),
+            },
+        ),
+        (
+            "receive_redownload",
+            super::DiscardPrompt::Redownload {
+                request_id: "12".into(),
+            },
+        ),
+    ] {
+        let prompt: super::DiscardPrompt = serde_json::from_value(serde_json::json!({
+            "command": command, "request_id": "12"
+        }))
+        .unwrap();
+        assert_eq!(prompt, expected);
+    }
 }

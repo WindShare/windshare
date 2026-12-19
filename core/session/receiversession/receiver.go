@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/content/records"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/observationstream"
@@ -94,6 +95,7 @@ type FactoryConfig struct {
 	PlaintextProcess                  *transfer.PlaintextBudget
 	Random                            io.Reader
 	ReceiverInstances                 InstanceSource
+	CatalogDiagnostics                diagnostics.Sink
 	CatalogProgress                   CatalogScanProgressObserver
 	PeerControls                      PeerSemantics
 	RuntimeResources                  RuntimeResourceSource
@@ -119,6 +121,7 @@ type Factory struct {
 	plaintextProcess                  *transfer.PlaintextBudget
 	random                            *sessioncore.LockedReader
 	instances                         InstanceSource
+	catalogDiagnostics                diagnostics.Sink
 	catalogProgress                   CatalogScanProgressObserver
 	semantic                          protocolsession.SenderControlSemanticValidator
 	peerSemantics                     PeerSemantics
@@ -184,6 +187,7 @@ func NewFactory(config FactoryConfig) (*Factory, error) {
 		resources:       config.RuntimeResources,
 		operationLimits: config.OperationLimits, routerLimits: config.RouterLimits,
 		now: config.Now, after: config.After,
+		catalogDiagnostics:                config.CatalogDiagnostics,
 		protocolObservations:              config.ProtocolObservations,
 		laneSettlementObservationCapacity: config.LaneSettlementObservationCapacity,
 		closeDone:                         make(chan struct{}),
@@ -248,6 +252,7 @@ func (factory *Factory) Connect(ctx context.Context, channel protocolsession.Fra
 	}
 	catalogClient, err := catalogflow.NewClient(catalogflow.ClientConfig{
 		ShareInstance: factory.descriptor.ShareInstance(),
+		Diagnostics:   factory.catalogDiagnostics,
 		Transport:     rpcCatalogTransport{rpc: rpc, progress: factory.catalogProgress},
 		Verifier:      factory.verifier,
 	})
@@ -564,7 +569,7 @@ func (runtime *Runtime) OpenRevision(
 	ctx context.Context,
 	file catalog.FileID,
 ) (revisionaccess.Lease, error) {
-	return (receiverLeaseDependencies{runtime: runtime}).OpenLease(ctx, file)
+	return (receiverLeaseDependencies{runtime: runtime}).OpenLease(ctx, file, revisionaccess.OpenInteractive)
 }
 
 func (runtime *Runtime) ReleaseRevision(ctx context.Context, lease content.LeaseID) error {

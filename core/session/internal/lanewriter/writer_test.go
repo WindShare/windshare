@@ -383,7 +383,7 @@ func TestLaneWriterStopDrainsAllControlTiersAndData(t *testing.T) {
 	for _, entry := range entries {
 		<-entry.done
 		if !errors.Is(entry.err, protocolsession.ErrWriterStopped) || !protocolsession.IsNotSent(entry.err) {
-			t.Fatalf("kind %d stop err=%v, want MarkNotSent(ErrWriterStopped)", entry.kind, entry.err)
+			t.Fatalf("kind %d stop err=%v, want MarkNotSent(ErrWriterStopped)", entry.message.Kind(), entry.err)
 		}
 	}
 	writer.mu.Lock()

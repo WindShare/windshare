@@ -4,10 +4,12 @@
 )]
 
 mod access;
+mod collection;
 mod edge;
 pub use access::AccessObject;
 mod io;
 mod recovery;
+mod registration;
 mod storage;
 mod trace;
 mod turn;
@@ -20,7 +22,6 @@ use serde_json::json;
 use std::cell::{Cell, RefCell};
 use storage::{IMAGE, api};
 use windshare_relay_core::{
-    access::{RegistrationDecision, RegistrationRequest},
     ingress::{Control, FrameKind},
     share::Input,
 };
@@ -30,6 +31,7 @@ use worker::{
 };
 
 const RECOVERY_RETRY_MS: u64 = 1_000;
+const ABNORMAL_CLOSURE: usize = 1006;
 
 enum Loaded {
     Cold,
@@ -48,6 +50,7 @@ pub struct ShareRelayObject {
     env: Env,
     loaded: RefCell<Loaded>,
     alarm: Cell<AlarmState>,
+    registrations: registration::Maintenance,
 }
 
 fn failure(error: impl std::fmt::Display) -> worker::Error {
@@ -55,12 +58,15 @@ fn failure(error: impl std::fmt::Display) -> worker::Error {
 }
 
 impl ShareRelayObject {
-    fn initialize(&self, route: Option<&config::Route>) -> HostResult<()> {
+    fn initialize(&self, route: Option<&config::Route>) -> HostResult<bool> {
         let mut loaded = self.loaded.borrow_mut();
         if matches!(*loaded, Loaded::Cold) {
-            *loaded = Loaded::Ready(Box::new(recovery::restore(&self.state, route)?));
+            let Some(ready) = recovery::restore(&self.state, route)? else {
+                return Ok(false);
+            };
+            *loaded = Loaded::Ready(Box::new(ready));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn with_runtime<T>(
@@ -128,7 +134,13 @@ impl ShareRelayObject {
             }
         };
         let deadline = match &*self.loaded.borrow() {
-            Loaded::Ready(ready) => ready.runtime.deadline().map(|at| at.0),
+            Loaded::Ready(ready) => ready
+                .runtime
+                .deadline()
+                .map(|at| at.0)
+                .into_iter()
+                .chain(self.registrations.deadline(ready))
+                .min(),
             Loaded::Cold => Some(io::now().0.saturating_add(RECOVERY_RETRY_MS)),
         };
         if let Some(at) = config::earlier_alarm(scheduled, deadline) {
@@ -150,7 +162,11 @@ impl ShareRelayObject {
                 return api(Response::error("relay endpoint identity mismatch", 400));
             }
             let connection = host.image.allocate()?;
-            host.database.put(IMAGE, host.image)?;
+            // An unaffiliated socket needs only its in-memory handshake. The first
+            // credential lookup durably binds the allocator before crossing to Access.
+            if host.database.has_schema() {
+                host.database.put(IMAGE, host.image)?;
+            }
             let pair = api(WebSocketPair::new())?;
             let tag = persistence::tag(connection);
             let digest = api(req.headers().get(access::CREDENTIAL_HEADER))?;
@@ -165,75 +181,25 @@ impl ShareRelayObject {
         })
     }
 
-    async fn registration_access(
-        &self,
-        ws: &WebSocket,
-        request: &RegistrationRequest,
-    ) -> RegistrationDecision {
-        let connection = request.connection();
-        // Authorization records drive revocation. Bind their target before any
-        // remote side effect, using the object's restored identity as authority.
-        let route = request.registration().route();
-        let matches_object = matches!(&*self.loaded.borrow(), Loaded::Ready(ready)
-            if route.share_id() == ready.identity.share);
-        if !matches_object {
-            worker::console_log!(
-                "{}",
-                json!({"event":"registration_route_refused",
-                "operation_id":persistence::tag(connection),
-                "share_id":windshare_relay_console::text_id(route.share_id().as_bytes())})
-            );
-            return RegistrationDecision::Denied;
-        }
-        let digest = self
-            .state
-            .get_tags(ws)
-            .iter()
-            .find_map(|tag| tag.strip_prefix(access::CREDENTIAL_TAG).map(str::to_string));
-        let Some(digest) = digest else {
-            return RegistrationDecision::Denied;
+    async fn finish_disconnect(&self, ws: &WebSocket, code: usize) -> Result<()> {
+        // Hibernatable sockets need an explicit reply even with auto-reply enabled.
+        // A peer close has already removed the socket from the open send targets.
+        let result = self.disconnected(ws);
+        let close = if code != ABNORMAL_CLOSURE || io::is_open(ws) {
+            io::close_socket(ws)
+        } else {
+            Ok(())
         };
-        let body = json!({"digest":digest, "share_id":windshare_relay_console::text_id(request.registration().route().share_id().as_bytes()),
-            "operation_id":persistence::tag(connection)});
-        let resolve = async {
-            let request = Request::new_with_init(
-                "https://internal/internal/authorize",
-                worker::RequestInit::new()
-                    .with_method(Method::Post)
-                    .with_body(Some(body.to_string().into())),
-            )?;
-            let mut response = access::fetch(&self.env, request).await?;
-            if response.status_code() == 403 {
-                return Ok(RegistrationDecision::Denied);
-            }
-            if response.status_code() != 200 {
-                return Ok(RegistrationDecision::SERVICE_UNAVAILABLE);
-            }
-            let value: serde_json::Value = response.json().await?;
-            let attribution =
-                serde_json::from_value(value["attribution"].clone()).map_err(failure)?;
-            Ok::<_, worker::Error>(RegistrationDecision::Granted(attribution))
-        };
-        match resolve.await {
-            Ok(access) => access,
-            Err(error) => {
-                worker::console_log!(
-                    "{}",
-                    json!({"event":"registration_access_unavailable",
-                    "operation_id":persistence::tag(connection),"share_id":windshare_relay_console::text_id(request.registration().route().share_id().as_bytes()),"reason":error.to_string()})
-                );
-                RegistrationDecision::SERVICE_UNAVAILABLE
-            }
-        }
+        self.finish(result).await?;
+        close
     }
 
     fn disconnected(&self, ws: &WebSocket) -> HostResult<()> {
-        self.initialize(None)?;
+        if !self.initialize(None)? {
+            return Ok(());
+        }
         let connection = io::connection(&self.state, ws)?;
-        self.with_runtime(|runtime, host| {
-            host.close(connection)?;
-            runtime.event(host, Input::Disconnected(connection))
-        })
+        self.with_runtime(|runtime, host| runtime.event(host, Input::Disconnected(connection)))
     }
 }
 
@@ -244,6 +210,7 @@ impl DurableObject for ShareRelayObject {
             env,
             loaded: RefCell::new(Loaded::Cold),
             alarm: Cell::new(AlarmState::Unknown),
+            registrations: registration::Maintenance::default(),
         }
     }
 
@@ -257,7 +224,9 @@ impl DurableObject for ShareRelayObject {
             let database = storage::Database::open(&self.state).map_err(failure)?;
             // Empty targets need no runtime, but must retain the same fence as
             // live targets. Unknown or damaged authority must still fail closed.
-            if database.uninitialized().map_err(failure)? && self.state.get_websockets().is_empty()
+            if matches!(*self.loaded.borrow(), Loaded::Cold)
+                && database.route_absent().map_err(failure)?
+                && self.state.get_websockets().is_empty()
             {
                 database
                     .put(
@@ -276,6 +245,9 @@ impl DurableObject for ShareRelayObject {
             let result = (|| {
                 self.initialize(None)?;
                 self.with_runtime(|runtime, host| {
+                    if !host.database.has_schema() {
+                        host.database.put(IMAGE, host.image)?;
+                    }
                     // Fence an authorization response still in flight when revocation arrived.
                     host.database.put(
                         &format!(
@@ -318,7 +290,9 @@ impl DurableObject for ShareRelayObject {
         ws: WebSocket,
         message: WebSocketIncomingMessage,
     ) -> Result<()> {
-        self.initialize(None).map_err(failure)?;
+        if !self.initialize(None).map_err(failure)? {
+            return Ok(());
+        }
         let connection = io::connection(&self.state, &ws).map_err(failure)?;
         let result = match message {
             WebSocketIncomingMessage::Binary(bytes)
@@ -336,31 +310,7 @@ impl DurableObject for ShareRelayObject {
                     Control::Ready(input) => {
                         self.with_runtime(|runtime, host| runtime.event(host, input))
                     }
-                    Control::Authorize(request) => {
-                        let decision = self.registration_access(&ws, &request).await;
-                        self.with_runtime(|runtime, host| {
-                            let decision = match decision {
-                                RegistrationDecision::Granted(
-                                    windshare_relay_core::access::Attribution::Credential {
-                                        credential,
-                                        ..
-                                    },
-                                ) if host
-                                    .database
-                                    .get::<bool>(&format!(
-                                        "access-stop:{}",
-                                        windshare_relay_console::text_id(&credential)
-                                    ))?
-                                    .unwrap_or(false) =>
-                                {
-                                    RegistrationDecision::Denied
-                                }
-                                decision => decision,
-                            };
-                            let authorization = request.resolve(decision, host.now());
-                            runtime.event(host, Input::Register(authorization))
-                        })
-                    }
+                    Control::Authorize(request) => self.register(&ws, request).await,
                 }
             }
             WebSocketIncomingMessage::String(_) => self.with_runtime(|runtime, host| {
@@ -374,11 +324,11 @@ impl DurableObject for ShareRelayObject {
     async fn websocket_close(
         &self,
         ws: WebSocket,
-        _code: usize,
+        code: usize,
         _reason: String,
         _clean: bool,
     ) -> Result<()> {
-        self.finish(self.disconnected(&ws)).await
+        self.finish_disconnect(&ws, code).await
     }
 
     async fn websocket_error(&self, ws: WebSocket, error: worker::Error) -> Result<()> {
@@ -389,16 +339,24 @@ impl DurableObject for ShareRelayObject {
                 "object": self.state.id().to_string(), "reason": error.to_string(),
             })
         );
-        self.finish(self.disconnected(&ws)).await
+        self.finish_disconnect(&ws, ABNORMAL_CLOSURE).await
     }
 
     async fn alarm(&self) -> Result<Response> {
         self.alarm.set(AlarmState::Known(None));
         let result = (|| {
-            self.initialize(None)?;
-            self.with_runtime(|runtime, host| runtime.event(host, Input::Tick))?;
+            if self.initialize(None)? {
+                self.with_runtime(|runtime, host| runtime.event(host, Input::Tick))?;
+            }
             api(Response::empty())
         })();
+        if result.is_ok() {
+            // Let the platform retry a failed alarm without sending healthy sockets into recovery.
+            self.retire_registrations().await?;
+            if self.collect_idle().await? || matches!(*self.loaded.borrow(), Loaded::Cold) {
+                return result.map_err(failure);
+            }
+        }
         self.finish(result).await
     }
 }

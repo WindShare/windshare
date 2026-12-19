@@ -1,11 +1,52 @@
 use super::{Actor, Environment, Event, Persistence};
+use crate::connection::{Outbox, Refusal};
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use windshare_relay_core::{
+    identifiers::ShareId,
     ingress::{Control, FrameKind},
     lifecycle::ConnectionRef,
     sessions::OpaqueHeader,
-    share::{Input, Output, RelayStep},
+    share::{Error, Input, Output, RelayStep, RoleDecision, RoleGate, RoleRequest},
 };
+
+pub(super) struct HostRoleGate<'a> {
+    pub(super) share: ShareId,
+    pub(super) ports: &'a BTreeMap<ConnectionRef, Outbox>,
+}
+
+impl RoleGate for HostRoleGate<'_> {
+    fn admit(&mut self, connection: ConnectionRef, request: RoleRequest<'_>) -> RoleDecision {
+        let Some(outbox) = self.ports.get(&connection) else {
+            // Event::Control checks port membership before entering the kernel;
+            // fail closed so a missing port can never silently bypass host limits.
+            tracing::error!(
+                event = "connection_role_port_missing",
+                share = ?self.share,
+                ?connection,
+                role = ?request.role(),
+            );
+            return RoleDecision::Refuse(crate::config::ADMISSION_RETRY);
+        };
+        match outbox.admission().promote_role(request) {
+            Ok(()) => RoleDecision::Allow,
+            Err(Refusal::ShareMismatch) => {
+                // Event::Connected binds admission.share to Actor.identity.share and
+                // relay-core validates registration.share_id before RoleGate; reaching
+                // this branch means a core invariant broke.
+                tracing::error!(
+                    event = "connection_role_invariant_failed",
+                    share = ?self.share,
+                    ?connection,
+                    role = ?request.role(),
+                    reason = %Refusal::ShareMismatch,
+                );
+                RoleDecision::Refuse(crate::config::ADMISSION_RETRY)
+            }
+            Err(_) => RoleDecision::Refuse(crate::config::ADMISSION_RETRY),
+        }
+    }
+}
 
 impl<S: Persistence, E: Environment> Actor<S, E> {
     pub(super) fn event(&mut self, event: Event) -> Result<()> {
@@ -13,9 +54,25 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
         let now = self.environment.now();
         let step = match event {
             Event::Connected(connection, mut writer) => {
+                let admission_share = writer.admission().share();
+                if admission_share != self.identity.share {
+                    // Reject misbound sockets at the actor boundary across every role
+                    // (sender, receiver, STOP) without sending ErrorAdmission or inflating
+                    // admission_refusals; dropping `writer` aborts only this socket.
+                    tracing::error!(
+                        event = "connection_share_mismatch",
+                        share = ?self.identity.share,
+                        admission_share = ?admission_share,
+                        ?connection,
+                        source = %writer.source(),
+                    );
+                    return Ok(());
+                }
                 writer.set_wake(std::sync::Arc::clone(&self.scheduling));
                 self.ports.insert(connection, *writer);
-                self.relay.handle(Input::Connected(connection), now)
+                let step = self.relay.handle(Input::Connected(connection), now);
+                let refusal_close = (step.refusal == Some(Error::Capacity)).then_some(connection);
+                return self.outputs_with_close(step, refusal_close);
             }
             Event::Control(connection, frame) => {
                 if !self.ports.contains_key(&connection) {
@@ -23,12 +80,12 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                 }
                 let input = match Control::inspect(connection, &frame) {
                     Control::Authorize(request) => {
-                        let decision = self.authorize(&request);
+                        let decision = self.authorize(&request, now);
                         Input::Register(request.resolve(decision, now))
                     }
                     Control::Ready(input) => {
                         let kind = FrameKind::classify(&frame);
-                        if let Some(reason) = self.control_access_refusal(kind) {
+                        if let Some(reason) = self.control_access_refusal(kind, now) {
                             return self.refuse_connection_access(connection, kind, reason, now);
                         }
                         if kind == FrameKind::Join
@@ -39,9 +96,17 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
                         input
                     }
                 };
-                let mut step = self.relay.handle(input, now);
+                let mut step = self.relay.handle_with(
+                    input,
+                    now,
+                    &mut HostRoleGate {
+                        share: self.identity.share,
+                        ports: &self.ports,
+                    },
+                );
+                let refusal_close = (step.refusal == Some(Error::Capacity)).then_some(connection);
                 self.disconnect_refused(connection, &mut step);
-                step
+                return self.outputs_with_close(step, refusal_close);
             }
             Event::Frame(connection, bytes) => return self.receive(connection, bytes),
             Event::Unsupported(connection) => {
@@ -163,17 +228,26 @@ impl<S: Persistence, E: Environment> Actor<S, E> {
             available,
             required
         );
+        self.refuse_capacity(connection, now)?;
+        Ok(true)
+    }
+
+    fn refuse_capacity(
+        &mut self,
+        connection: ConnectionRef,
+        now: windshare_relay_core::clock::UnixMillis,
+    ) -> Result<()> {
         let error = windshare_relay_core::error_frame::ErrorFrame::Admission(
-            crate::config::JOIN_BACKPRESSURE_RETRY,
+            crate::config::ADMISSION_RETRY,
         );
-        if let Some(port) = self.ports.remove(&connection)
-            && port.control(error.encode().to_vec()).is_ok()
-        {
-            port.finish();
+        if let Some(port) = self.ports.remove(&connection) {
+            self.node.metrics.admission_refused();
+            if port.control(error.encode().to_vec()).is_ok() {
+                port.finish_refusal();
+            }
         }
         let step = self.relay.handle(Input::Disconnected(connection), now);
-        self.outputs(step)?;
-        Ok(true)
+        self.outputs(step)
     }
 
     pub(super) fn pump(&mut self, connection: ConnectionRef) -> Result<()> {

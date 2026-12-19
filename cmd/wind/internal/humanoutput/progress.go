@@ -151,7 +151,7 @@ func progressView(
 	if snapshot.DiscoveredBytes > completed {
 		remaining = snapshot.DiscoveredBytes - completed
 	}
-	if remaining != 0 && metrics.RateValid && metrics.RateStable &&
+	if remaining != 0 && snapshot.PendingResumeBytes() == 0 && metrics.RateValid && metrics.RateStable &&
 		metrics.RateBytesPerSecond != 0 && !hasNonSuccessOutcome(snapshot.FileOutcomes) {
 		seconds := remaining / metrics.RateBytesPerSecond
 		if remaining%metrics.RateBytesPerSecond != 0 {

@@ -21,7 +21,7 @@ export interface RelayEndpoint {
   readonly relayIdentity: Uint8Array<ArrayBuffer>
 }
 
-function boundaryWhitespace(character: string | undefined): boolean {
+function forbiddenWhitespace(character: string | undefined): boolean {
   if (character === undefined) return false
   const codePoint = character.codePointAt(0) ?? 0
   return (
@@ -111,8 +111,7 @@ function validateSpelling(raw: string): void {
   const characters = Array.from(raw)
   if (
     raw.length === 0 ||
-    boundaryWhitespace(characters[0]) ||
-    boundaryWhitespace(characters.at(-1)) ||
+    characters.some(forbiddenWhitespace) ||
     raw.includes('\\') ||
     raw.includes('#')
   ) {
@@ -137,8 +136,9 @@ function rawPathAndQuery(raw: string): { readonly path: string; readonly query: 
   let authorityEnd = raw.length
   if (pathStart !== -1) authorityEnd = pathStart
   if (queryStart !== -1) authorityEnd = Math.min(authorityEnd, queryStart)
-  if (authorityEnd === authorityStart || queryStart === raw.length - 1) {
-    throw new TypeError('v2 relay base must contain an authority and no empty query marker')
+  const authority = raw.slice(authorityStart, authorityEnd)
+  if (authority.length === 0 || authority.endsWith(':') || queryStart === raw.length - 1) {
+    throw new TypeError('v2 relay base must contain an authority without an empty port or query marker')
   }
   let path = ''
   if (pathStart !== -1 && (queryStart === -1 || pathStart < queryStart)) {

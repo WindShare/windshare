@@ -41,11 +41,10 @@ import {
   parseAfdianWebhookPayload,
   parseKofiFormDataObject,
   parseKofiWebhookPayload,
-  parseNowPaymentsIpnPayload,
   parseUnixTimestampSeconds,
-  sortJsonKeysRecursively,
+  sortNowPaymentsPayload,
   verifyKofiWebhookToken,
-  verifyNowPaymentsSignature,
+  verifyNowPaymentsIpn,
 } from '../src/verify'
 import { computePublicWallEtag, matchesIfNoneMatch } from '../src/wall-store'
 import {
@@ -348,7 +347,7 @@ describe('provider protocol signing, parsing, and outbound adapters', () => {
       order_id: 'intent-abc',
       nested: { z: 1, a: 2 },
     }
-    expect(Object.keys(sortJsonKeysRecursively(ipnObject) as Record<string, unknown>)).toEqual([
+    expect(Object.keys(sortNowPaymentsPayload(ipnObject))).toEqual([
       'nested',
       'order_id',
       'payment_id',
@@ -358,12 +357,12 @@ describe('provider protocol signing, parsing, and outbound adapters', () => {
     ])
 
     const sig = computeNowPaymentsSignature(ipnObject, 'ipn-secret')
-    expect(verifyNowPaymentsSignature(ipnObject, sig, 'ipn-secret')).toBe(true)
-    expect(verifyNowPaymentsSignature(ipnObject, sig.toUpperCase(), 'ipn-secret')).toBe(true)
-    expect(verifyNowPaymentsSignature(ipnObject, '0'.repeat(128), 'ipn-secret')).toBe(false)
+    expect(verifyNowPaymentsIpn(ipnObject, sig.toUpperCase(), 'ipn-secret').ok).toBe(true)
+    expect(verifyNowPaymentsIpn(ipnObject, '0'.repeat(128), 'ipn-secret')).toEqual({
+      ok: false, reason: 'invalid_signature',
+    })
 
-    const parsed = parseNowPaymentsIpnPayload(ipnObject)
-    expect(parsed).toEqual({
+    expect(verifyNowPaymentsIpn(ipnObject, sig, 'ipn-secret')).toEqual({
       ok: true,
       ipn: {
         paymentId: '987654321',
@@ -380,7 +379,7 @@ describe('provider protocol signing, parsing, and outbound adapters', () => {
     const rawWithProto = JSON.parse(
       '{"b":2,"__proto__":{"z":1,"a":2},"nested":[{"k":1,"__proto__":null}]}',
     ) as Record<string, unknown>
-    const sorted = sortJsonKeysRecursively(rawWithProto) as Record<string, unknown>
+    const sorted = sortNowPaymentsPayload(rawWithProto)
 
     expect(Object.getPrototypeOf(sorted)).toBe(Object.prototype)
     expect(Object.hasOwn(sorted, '__proto__')).toBe(true)
@@ -401,9 +400,9 @@ describe('provider protocol signing, parsing, and outbound adapters', () => {
       `{"__proto__":{"injected":true},${JSON.stringify(basePayload).slice(1)}`,
     ) as Record<string, unknown>
 
-    expect(verifyNowPaymentsSignature(tamperedPayload, baseSig, 'ipn-secret')).toBe(false)
+    expect(verifyNowPaymentsIpn(tamperedPayload, baseSig, 'ipn-secret').ok).toBe(false)
     const tamperedSig = computeNowPaymentsSignature(tamperedPayload, 'ipn-secret')
-    expect(verifyNowPaymentsSignature(tamperedPayload, tamperedSig, 'ipn-secret')).toBe(true)
+    expect(verifyNowPaymentsIpn(tamperedPayload, tamperedSig, 'ipn-secret').ok).toBe(true)
   })
 
   it('handles Afdian sponsor page fallback, timeouts, and NOWPayments redirect rejection', async () => {

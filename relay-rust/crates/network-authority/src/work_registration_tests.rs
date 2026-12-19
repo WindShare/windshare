@@ -82,8 +82,10 @@ fn shared_source_registrations_keep_their_work_and_share_creation_credit() {
 }
 
 #[test]
-fn issuance_budgets_only_charge_new_challenges() {
+fn source_issuance_refusals_do_not_spend_network_credit_or_write_to_storage() {
     let mut authority = work_authority(1, 2);
+    let before = authority.store.records.clone();
+    let writes = authority.store.put_count;
     let first = work_challenge(&mut authority, "shared", 1);
     for secret in 2..=4 {
         work_challenge(&mut authority, "shared", secret);
@@ -92,49 +94,349 @@ fn issuance_budgets_only_charge_new_challenges() {
         registration_fault(&mut authority, "shared", registration(5)),
         Fault::RateLimited { retry_after: 60 }
     ));
+    // Outstanding work can exceed the global creation burst without spending it.
     for secret in 5..=8 {
         work_challenge(&mut authority, "other", secret);
     }
-    let writes = authority.store.put_count;
+    // All eight offers were issued despite the earlier source refusal.
     assert!(matches!(
         registration_fault(&mut authority, "third", registration(9)),
         Fault::RateLimited { retry_after: 30 }
     ));
-    assert_eq!(authority.store.put_count, writes);
+    authority.environment.now += 29;
+    assert!(matches!(
+        registration_fault(&mut authority, "third", registration(9)),
+        Fault::RateLimited { retry_after: 1 }
+    ));
+    authority.environment.now += 1;
+    let third = work_challenge(&mut authority, "third", 9);
+    authority.environment.now += 29;
     assert_eq!(first.id, work_challenge(&mut authority, "shared", 1).id);
+    assert!(matches!(
+        registration_fault(&mut authority, "shared", registration(10)),
+        Fault::RateLimited { retry_after: 1 }
+    ));
+    authority.environment.now += 1;
+    work_challenge(&mut authority, "shared", 10);
     assert_eq!(authority.store.put_count, writes);
-    authority.register("shared", solved(1, first)).unwrap();
+    assert_eq!(authority.store.records, before);
 
-    authority.environment.now += 30;
-    work_challenge(&mut authority, "third", 9);
+    authority.register("shared", solved(1, first)).unwrap();
+    let writes = authority.store.put_count;
+    assert!(matches!(
+        registration_fault(&mut authority, "shared", registration(10)),
+        Fault::RateLimited {
+            retry_after: SOURCE_REFILL_SECONDS
+        }
+    ));
+    assert_eq!(authority.store.put_count, writes);
+    // Completed work never needs another issuance token.
+    authority.register("third", solved(9, third)).unwrap();
+    assert!(matches!(
+        registration_fault(&mut authority, "other", registration(5)),
+        Fault::RateLimited {
+            retry_after: GLOBAL_REFILL_SECONDS
+        }
+    ));
 }
 
 #[test]
-fn issuing_work_reclaims_expired_challenges_without_evicting_live_attempts() {
-    let mut authority = work_authority(3, 10);
-    let expired = work_challenge(&mut authority, "shared", 1);
-    authority.environment.now += 1;
-    let live = work_challenge(&mut authority, "shared", 2);
-    authority.environment.now = expired.expires_at;
-    work_challenge(&mut authority, "shared", 3);
+fn network_backpressure_precedes_work_and_spares_retries_and_redemption() {
+    let mut authority = work_authority(1, 1);
+    let first = work_challenge(&mut authority, "shared", 1);
+    let writes = authority.store.put_count;
+    for secret in 2..=4 {
+        work_challenge(&mut authority, "shared", secret);
+    }
+    // The slower source refill wins when both limits apply.
+    assert!(matches!(
+        registration_fault(&mut authority, "shared", registration(5)),
+        Fault::RateLimited { retry_after: 60 }
+    ));
+    for secret in 5..=9 {
+        assert!(matches!(
+            registration_fault(&mut authority, "other", registration(secret)),
+            Fault::RateLimited { retry_after: 30 }
+        ));
+    }
+    assert_eq!(first.id, work_challenge(&mut authority, "other", 1).id);
+    assert_eq!(authority.store.put_count, writes);
+    authority.register("other", solved(1, first)).unwrap();
+    assert_eq!(authority.account_count().unwrap(), 1);
+}
 
-    let prefix = format!("{}/", ProofKind::Work.registration_prefix());
-    assert_eq!(authority.store.scan(&prefix, None).unwrap().len(), 2);
-    assert_eq!(live.id, work_challenge(&mut authority, "shared", 2).id);
+#[test]
+fn passive_discovery_leaves_room_for_registration_without_granting_an_extra_slot() {
+    const HOURLY_REFILL_SECONDS: u64 = 60 * 60;
+    let mut authority = work_authority(1, 1);
+    let mut settings = authority.settings().unwrap();
+    settings.global_rate.refill_seconds = HOURLY_REFILL_SECONDS;
+    save(&mut authority.store, "settings", &settings).unwrap();
+
+    let passive = work_challenge(&mut authority, "passive", 1);
+    let active = work_challenge(&mut authority, "active", 2);
+    assert!(matches!(
+        registration_fault(&mut authority, "third", registration(3)),
+        Fault::RateLimited {
+            retry_after: challenges::CHALLENGE_SECONDS
+        }
+    ));
+    assert_eq!(authority.account_count().unwrap(), 0);
+
+    authority.register("active", solved(2, active)).unwrap();
+    assert!(matches!(
+        registration_fault(&mut authority, "passive", solved(1, passive)),
+        Fault::RateLimited {
+            retry_after: HOURLY_REFILL_SECONDS
+        }
+    ));
+    assert_eq!(authority.account_count().unwrap(), 1);
+}
+
+#[test]
+fn network_offer_burst_excludes_refills_at_expiry() {
+    let mut authority = work_authority(2, 3);
+    let mut settings = authority.settings().unwrap();
+    settings.global_rate.refill_seconds = challenges::CHALLENGE_SECONDS;
+    settings.registration = RegistrationPolicy::Automatic;
+    save(&mut authority.store, "settings", &settings).unwrap();
+    authority.register("first", registration(1)).unwrap();
+
+    // Two slots remain. The next one arrives exactly when the offers expire.
+    settings.registration = RegistrationPolicy::ProofOfWork;
+    save(&mut authority.store, "settings", &settings).unwrap();
+    let first = work_challenge(&mut authority, "second", 2);
+    work_challenge(&mut authority, "third", 3);
+    assert!(matches!(
+        registration_fault(&mut authority, "fourth", registration(4)),
+        Fault::RateLimited { retry_after: 225 }
+    ));
+    authority.register("second", solved(2, first)).unwrap();
+}
+
+#[test]
+fn completed_work_survives_cold_start_and_network_change_and_redeems_once() {
+    let mut authority = work_authority(1, 1);
+    let first = work_challenge(&mut authority, "wifi", 1);
+    assert_eq!(URL_SAFE_NO_PAD.decode(&first.id).unwrap().len(), 32);
+    let answer = solved(1, first);
+    authority.environment.work_issuance = WorkIssuance::default();
+    authority.environment.now += 1;
+    let replacement = work_challenge(&mut authority, "mobile", 1);
+    assert_ne!(Some(&replacement.id), answer.challenge.as_ref());
+    let created = authority.register("mobile", answer.clone()).unwrap();
+    let retried = authority.register("wifi", answer).unwrap();
+    assert_eq!(created.credential, retried.credential);
+    assert_eq!(authority.account_count().unwrap(), 1);
+}
+
+#[test]
+fn difficulty_changes_apply_to_new_offers_and_honor_outstanding_work() {
+    for next_bits in [3, 5] {
+        let mut authority = work_authority(1, 1);
+        let original = work_challenge(&mut authority, "wifi", 1);
+        let answer = solved(1, original.clone());
+        let mut settings = authority.settings().unwrap();
+        settings.pow_bits = next_bits;
+        save(&mut authority.store, "settings", &settings).unwrap();
+
+        let replacement = work_challenge(&mut authority, "mobile", 1);
+        assert_eq!(replacement.bits, next_bits);
+        assert_ne!(replacement.id, original.id);
+        authority.environment.work_issuance = WorkIssuance::default();
+        authority.environment.now = original.expires_at - 1;
+        authority.register("mobile", answer).unwrap();
+        assert_eq!(authority.account_count().unwrap(), 1);
+    }
+}
+
+#[test]
+fn switching_to_email_still_requires_a_mailbox_for_outstanding_work() {
+    let mut authority = work_authority(1, 1);
+    let first = work_challenge(&mut authority, "wifi", 1);
+    let mut settings = authority.settings().unwrap();
+    settings.registration = RegistrationPolicy::Email;
+    save(&mut authority.store, "settings", &settings).unwrap();
+    assert!(matches!(
+        registration_fault(&mut authority, "wifi", solved(1, first)),
+        Fault::Verification { challenge } if challenge.mode == RegistrationMode::Email
+    ));
+    assert_eq!(authority.account_count().unwrap(), 0);
+}
+
+#[test]
+fn work_is_bound_to_the_attempt_difficulty_and_authenticated_expiry() {
+    let mut authority = work_authority(3, 10);
+    let first = work_challenge(&mut authority, "shared", 1);
+    let expired_at = first.expires_at;
+    let answer = solved(1, first.clone());
+    let mut wrong_attempt = answer.clone();
+    wrong_attempt.client_secret = registration(2).client_secret;
+    authority.environment.now += 1;
+    let mut altered_expiry = first.clone();
+    let mut bytes = URL_SAFE_NO_PAD.decode(&first.id).unwrap();
+    bytes[size_of::<u64>() - 1] ^= 1;
+    altered_expiry.id = URL_SAFE_NO_PAD.encode(bytes);
+
+    let mut altered_difficulty = first;
+    let mut bytes = URL_SAFE_NO_PAD.decode(&altered_difficulty.id).unwrap();
+    altered_difficulty.bits += 1;
+    bytes[0] = altered_difficulty.bits;
+    altered_difficulty.id = URL_SAFE_NO_PAD.encode(bytes);
+    let invalid = [
+        wrong_attempt,
+        solved(1, altered_expiry),
+        solved(1, altered_difficulty),
+        Registration {
+            challenge: Some("invalid".into()),
+            ..answer.clone()
+        },
+    ];
+    let writes = authority.store.put_count;
+    for request in invalid {
+        assert!(matches!(
+            registration_fault(&mut authority, "shared", request),
+            Fault::Verification { challenge } if challenge.mode == RegistrationMode::ProofOfWork
+        ));
+    }
+    assert_eq!(authority.store.put_count, writes);
+    authority.environment.now = expired_at;
+    assert!(matches!(
+        registration_fault(&mut authority, "shared", answer),
+        Fault::Verification { challenge } if challenge.expires_at > expired_at
+    ));
+    assert_eq!(authority.account_count().unwrap(), 0);
+}
+
+#[test]
+fn rejected_work_keeps_the_live_challenge_without_writing_attempts() {
+    let mut authority = fixture();
+    let settings = Settings {
+        registration: RegistrationPolicy::ProofOfWork,
+        ..Settings::default()
+    };
+    save(&mut authority.store, "settings", &settings).unwrap();
+    let first = work_challenge(&mut authority, "wifi", 1);
+    let writes = authority.store.put_count;
+    let mut request = registration(1);
+    request.challenge = Some(first.id.clone());
+    request.solution = Some("incorrect".to_owned());
+    assert!(matches!(
+        registration_fault(&mut authority, "wifi", request.clone()),
+        Fault::Verification { challenge } if challenge.id == first.id
+    ));
+    request.solution = Some("x".repeat(129));
+    assert!(matches!(
+        registration_fault(&mut authority, "wifi", request),
+        Fault::Invalid
+    ));
+    assert_eq!(authority.store.put_count, writes);
+}
+
+#[test]
+fn work_accepts_only_retained_peppers() {
+    let mut authority = work_authority(2, 2);
+    let first = work_challenge(&mut authority, "wifi", 1);
+    let second = work_challenge(&mut authority, "wifi", 2);
+    let next = format!("v2:{}", URL_SAFE_NO_PAD.encode([0x7a; 32]));
+    authority.environment.peppers =
+        PepperRing::parse(&format!("{next},v1:{}", URL_SAFE_NO_PAD.encode([0x5a; 32]))).unwrap();
+    authority.register("wifi", solved(1, first)).unwrap();
+    authority.environment.peppers = PepperRing::parse(&next).unwrap();
+    assert!(matches!(
+        registration_fault(&mut authority, "wifi", solved(2, second)),
+        Fault::Verification { challenge } if challenge.mode == RegistrationMode::ProofOfWork
+    ));
+}
+
+#[test]
+fn creation_refill_is_independent_of_unrelated_cleanup() {
+    for prune in [false, true] {
+        let mut authority = fixture();
+        let settings = Settings {
+            source_rate: Rate {
+                burst: 1,
+                refill_seconds: 60,
+            },
+            ..Settings::default()
+        };
+        save(&mut authority.store, "settings", &settings).unwrap();
+        authority.register("shared", registration(1)).unwrap();
+        // Full recovery must also clear the two refusals that would otherwise trigger PoW.
+        for _ in 0..2 {
+            assert!(matches!(
+                registration_fault(&mut authority, "shared", registration(2)),
+                Fault::RateLimited { .. }
+            ));
+        }
+
+        authority.environment.now += 60;
+        if prune {
+            authority.throttle("other", "probe", 10, 60).unwrap();
+        }
+        authority.environment.now += 59;
+        authority.register("shared", registration(2)).unwrap();
+        authority.environment.now += 1;
+        assert!(matches!(
+            registration_fault(&mut authority, "shared", registration(3)),
+            Fault::RateLimited { retry_after: 59 }
+        ));
+    }
+}
+
+#[test]
+fn creation_refill_respects_stored_expiry_and_current_rate() {
+    // Slowing down cannot revive a reclaimable row. Speeding up can fill it earlier.
+    for (previous, current) in [(60, 600), (600, 60)] {
+        let mut authority = fixture();
+        let mut settings = Settings {
+            source_rate: Rate {
+                burst: 1,
+                refill_seconds: previous,
+            },
+            ..Settings::default()
+        };
+        save(&mut authority.store, "settings", &settings).unwrap();
+        authority.register("shared", registration(1)).unwrap();
+        settings.source_rate.refill_seconds = current;
+        save(&mut authority.store, "settings", &settings).unwrap();
+
+        authority.environment.now += 119;
+        authority.register("shared", registration(2)).unwrap();
+        assert!(matches!(
+            registration_fault(&mut authority, "shared", registration(3)),
+            Fault::RateLimited { retry_after } if retry_after == current
+        ));
+    }
+}
+
+#[test]
+fn partial_refill_preserves_progress_toward_the_next_credit() {
+    let mut authority = fixture();
+    let spend =
+        |authority: &mut Authority<Memory, Clock>| authority.throttle("source", "test", 2, 60);
+    spend(&mut authority).unwrap();
+    spend(&mut authority).unwrap();
+    authority.environment.now += 119;
+    spend(&mut authority).unwrap();
+    assert!(matches!(
+        spend(&mut authority).unwrap_err().downcast_ref::<Fault>(),
+        Some(Fault::RateLimited { retry_after: 1 })
+    ));
+    authority.environment.now += 1;
+    spend(&mut authority).unwrap();
 }
 
 #[test]
 fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
     let mut authority = fixture();
-    // Seed a legacy un-expiring throttle row (missing `expires_at`) plus live creation & report buckets.
+    // Seed a legacy un-expiring throttle row (missing `expires_at`) plus live creation & source buckets.
     authority
         .store
         .put("throttle/legacy/stale", r#"{"credit":0,"updated":1}"#)
         .unwrap();
     authority.register("203.0.113.1", registration(1)).unwrap();
-    authority
-        .report("203.0.113.2", [7; 12], "spam".into())
-        .unwrap();
+    authority.throttle("203.0.113.2", "probe", 10, 60).unwrap();
     assert!(
         authority
             .store
@@ -151,19 +453,13 @@ fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
         1
     );
     assert_eq!(
-        authority
-            .store
-            .scan("throttle/reports/", None)
-            .unwrap()
-            .len(),
+        authority.store.scan("throttle/probe/", None).unwrap().len(),
         1
     );
 
     // Advance past full refill of both buckets; the next admitted write reclaims the expired rows.
     authority.environment.now += 20 * 600 + 1;
-    authority
-        .report("203.0.113.3", [8; 12], "later".into())
-        .unwrap();
+    authority.throttle("203.0.113.3", "probe", 10, 60).unwrap();
     assert_eq!(
         authority
             .store
@@ -173,11 +469,7 @@ fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
         0
     );
     assert_eq!(
-        authority
-            .store
-            .scan("throttle/reports/", None)
-            .unwrap()
-            .len(),
+        authority.store.scan("throttle/probe/", None).unwrap().len(),
         1
     );
 }

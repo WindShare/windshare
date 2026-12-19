@@ -20,16 +20,18 @@ var (
 	// ErrUnreadableState reports a local account file that cannot be read due
 	// to filesystem permissions or an unexpected file type.
 	ErrUnreadableState = errors.New("account state unreadable")
+	errWriteDenied     = errors.New("account state update denied")
+	errIssuerMismatch  = fmt.Errorf("%w: account store belongs to another issuer", ErrInvalidState)
 )
 
 func isLocalStoreError(err error) bool {
-	return errors.Is(err, ErrInvalidState) || errors.Is(err, ErrUnreadableState)
+	return errors.Is(err, ErrInvalidState) || errors.Is(err, ErrUnreadableState) || errors.Is(err, errWriteDenied)
 }
 
 type FileStore struct{ Path string }
 
 // Load reads the latest committed record without taking the write lock.
-// statefile.Write replaces files atomically, so concurrent readers always see a
+// statefile.Publish replaces files atomically, so concurrent readers always see a
 // complete state file and never contend on an exclusive lock during polling.
 func (store FileStore) Load(ctx context.Context) (Record, error) {
 	if err := ctx.Err(); err != nil {
@@ -43,28 +45,36 @@ func (store FileStore) Load(ctx context.Context) (Record, error) {
 		return Record{}, nil
 	}
 	if err != nil {
-		return Record{}, err
+		return Record{}, storeFailure(errReadState, err)
 	}
 	var record Record
 	if json.Unmarshal(data, &record) != nil {
-		return Record{}, ErrInvalidState
+		return Record{}, &os.PathError{Op: "decode", Path: store.Path, Err: ErrInvalidState}
 	}
 	return record, nil
 }
 
 func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, error)) (Record, error) {
+	return store.update(ctx, apply, store.Load, statefile.Publish)
+}
+
+type publishRecord func(context.Context, string, []byte) (statefile.Publication, error)
+
+func (store FileStore) update(ctx context.Context, apply func(Record) (Record, error),
+	load func(context.Context) (Record, error), publish publishRecord,
+) (Record, error) {
 	var result Record
 	if store.Path == "" {
 		return result, fmt.Errorf("%w: account storage path is empty", ErrInvalidState)
 	}
+	// Only a deadline before entry means lock contention. Once inside, a
+	// deadline belongs to the read or commit and must preserve that context.
+	var entered bool
 	err := statefile.WithLock(ctx, store.Path, func() error {
-		var previous Record
-		data, err := readRecord(store.Path)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		entered = true
+		previous, err := load(ctx)
+		if err != nil {
 			return err
-		}
-		if err == nil && json.Unmarshal(data, &previous) != nil {
-			return ErrInvalidState
 		}
 		result, err = apply(cloneRecord(previous))
 		if err != nil {
@@ -73,25 +83,58 @@ func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, e
 		if reflect.DeepEqual(previous, result) {
 			return nil
 		}
-		data, err = json.Marshal(result)
+		data, err := json.Marshal(result)
 		if err != nil {
 			return err
 		}
-		return statefile.Write(ctx, store.Path, data)
+		publication, err := publish(ctx, store.Path, data)
+		if err == nil {
+			return nil
+		}
+		// The failed readback below may erase result. Keep only the intended
+		// identity so a later trusted read can resolve this specific write.
+		failure := &accountWriteError{target: store.Path, cause: err, publication: publication, proposed: result.selectionKey()}
+		switch publication {
+		case statefile.ReplacementUnknown:
+			// Keep the writer lock through the check. Another CLI can legitimately
+			// change the selection immediately after unlock. Never undo that edit.
+			current, readErr := load(ctx)
+			failure.check = compareReplacement(previous, result, current, readErr)
+			if readErr != nil {
+				failure.cause = errors.Join(err, readErr)
+			}
+			result = current
+		case statefile.NotReplaced:
+			result = previous
+		}
+		return failure
 	})
-	if errors.Is(err, os.ErrPermission) && !isLocalStoreError(err) {
-		return result, fmt.Errorf("%w: %w", ErrUnreadableState, err)
+	if !entered && errors.Is(err, context.DeadlineExceeded) {
+		return result, fmt.Errorf("%w: %w", errLockTimeout, err)
+	}
+	if errors.Is(err, os.ErrPermission) && !isLocalStoreError(err) && !writeApplied(err) {
+		return result, fmt.Errorf("%w: %w", errWriteDenied, err)
 	}
 	return result, err
+}
+
+func compareReplacement(previous, proposed, current Record, err error) replacementCheck {
+	switch {
+	case err != nil:
+		return checkUnreadable
+	case reflect.DeepEqual(current, proposed):
+		return checkProposed
+	case reflect.DeepEqual(current, previous):
+		return checkPrevious
+	default:
+		return checkDifferent
+	}
 }
 
 func readRecord(path string) ([]byte, error) {
 	file, err := statefile.OpenRegular(path)
 	if err != nil {
-		if errors.Is(err, statefile.ErrNotRegularFile) {
-			return nil, fmt.Errorf("%w: account state must be a regular file", ErrUnreadableState)
-		}
-		if errors.Is(err, os.ErrPermission) {
+		if errors.Is(err, statefile.ErrNotRegularFile) || errors.Is(err, os.ErrPermission) {
 			return nil, fmt.Errorf("%w: %w", ErrUnreadableState, err)
 		}
 		return nil, err
@@ -106,7 +149,7 @@ func readRecord(path string) ([]byte, error) {
 		return nil, err
 	}
 	if len(data) > maximumRecordBytes {
-		return nil, fmt.Errorf("%w: account state too large", ErrInvalidState)
+		return nil, &os.PathError{Op: "read", Path: path, Err: fmt.Errorf("%w: account state too large", ErrInvalidState)}
 	}
 	return data, nil
 }

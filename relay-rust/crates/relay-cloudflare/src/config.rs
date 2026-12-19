@@ -12,7 +12,10 @@ use windshare_relay_core::{
 pub const WEBSOCKET_PATH: &str = "/v2/ws";
 pub const MAX_CONTROL_BYTES: usize =
     windshare_relay_core::descriptor_upload::MAX_DESCRIPTOR_BYTES + 12;
-pub const MAX_BUSINESS_CONNECTIONS: usize = 8;
+// Active owner plus one replacement/retiring sender so full receiver rooms
+// never block sender recovery before the replaced socket closes.
+pub const MAX_SENDERS: usize = 2;
+pub const MAX_RECEIVERS: usize = 7;
 const CONTROL_CONNECTIONS: usize = 8;
 const CONNECTION_ATTEMPTS: windshare_relay_core::share::AttemptRate =
     windshare_relay_core::share::AttemptRate {
@@ -24,7 +27,7 @@ const ATTACHMENT_BYTES: usize = 16_384;
 const ATTACHMENT_ENVELOPE_BYTES: usize = 512;
 const MAX_DATA_BYTES: u64 = OpaqueHeader::MAX_ENCODED_BYTES as u64;
 const STARTUP_RESERVE_FRAMES: u64 = 2;
-const MAX_RECEIVERS: u64 = MAX_BUSINESS_CONNECTIONS as u64 - 1;
+const MAX_RECEIVERS_U64: u64 = MAX_RECEIVERS as u64;
 // Connection-wide delivery bounds. Receivers' ToSender envelopes carry small
 // signaling and request messages rather than bulk fragments, so frames can
 // exceed full-sized frame bytes while bytes keep Cloudflare's ~1 MiB ceiling.
@@ -36,19 +39,20 @@ const CONNECTION_DATA_BYTES: u64 = 16 * MAX_DATA_BYTES;
 pub const TO_RECEIVER_DELIVERY_WINDOW: Counts = Counts::new(14, 14 * MAX_DATA_BYTES);
 // Every receiver's ToSender flow shares the sender connection's ledger and
 // carries only small control/request envelopes. Sizing each flow to 8 frames
-// and 1 full frame of bytes lets all 7 business receivers hold their full
+// and 1 full frame of bytes lets all 7 receivers hold their full
 // window concurrently (7 * 8 = 56 <= 62 ordinary frames) while leaving half
 // the sender byte pool free for settling churn.
 pub const TO_SENDER_DELIVERY_WINDOW: Counts = Counts::new(8, MAX_DATA_BYTES);
 const _: () = assert!(
-    MAX_RECEIVERS > 0
+    MAX_SENDERS >= 2
+        && MAX_RECEIVERS_U64 > 0
         && TO_SENDER_DELIVERY_WINDOW.frames > 0
         && TO_SENDER_DELIVERY_WINDOW.encoded_bytes >= MAX_DATA_BYTES
         && TO_RECEIVER_DELIVERY_WINDOW.frames > 0
         && TO_RECEIVER_DELIVERY_WINDOW.encoded_bytes >= MAX_DATA_BYTES
-        && TO_SENDER_DELIVERY_WINDOW.frames * MAX_RECEIVERS
+        && TO_SENDER_DELIVERY_WINDOW.frames * MAX_RECEIVERS_U64
             <= CONNECTION_DATA_FRAMES - STARTUP_RESERVE_FRAMES
-        && TO_SENDER_DELIVERY_WINDOW.encoded_bytes * MAX_RECEIVERS
+        && TO_SENDER_DELIVERY_WINDOW.encoded_bytes * MAX_RECEIVERS_U64
             <= CONNECTION_DATA_BYTES - STARTUP_RESERVE_FRAMES * MAX_DATA_BYTES
         && TO_RECEIVER_DELIVERY_WINDOW.frames <= CONNECTION_DATA_FRAMES - STARTUP_RESERVE_FRAMES
         && TO_RECEIVER_DELIVERY_WINDOW.encoded_bytes
@@ -122,7 +126,8 @@ impl Route {
 pub fn limits() -> Limits {
     let capacity = |frames| Counts::new(frames, frames * MAX_DATA_BYTES);
     Limits {
-        business_connections: MAX_BUSINESS_CONNECTIONS,
+        senders: MAX_SENDERS,
+        receivers: MAX_RECEIVERS,
         handshakes: windshare_relay_core::share::HandshakeLimits {
             concurrent: CONTROL_CONNECTIONS,
             attempts: CONNECTION_ATTEMPTS,
@@ -152,10 +157,10 @@ pub const fn delivery_window(direction: Direction, regular_capacity: Counts) -> 
     match direction {
         Direction::ToReceiver => TO_RECEIVER_DELIVERY_WINDOW,
         Direction::ToSender => {
-            // Preserve equal access across all MAX_RECEIVERS business slots even
+            // Preserve equal access across all MAX_RECEIVERS receiver slots even
             // when a sender declares a smaller receive bound than the host cap,
             // while retaining at least one max-sized frame of byte headroom.
-            let fair_frames = regular_capacity.frames / MAX_RECEIVERS;
+            let fair_frames = regular_capacity.frames / MAX_RECEIVERS_U64;
             let frames = if fair_frames < TO_SENDER_DELIVERY_WINDOW.frames {
                 if fair_frames > 0 { fair_frames } else { 1 }
             } else {

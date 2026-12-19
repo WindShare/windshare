@@ -29,7 +29,7 @@ func TestNativeReferencesPreserveNamesIndependentlyOfCatalogAdmission(t *testing
 		if err != nil || location.RelativePath() != "dir/"+name {
 			t.Fatalf("native spelling changed: %+v %v", location, err)
 		}
-		child, err := newChildSourceReference(sourceLocation{path: "dir"}, name)
+		child, err := newChildSourceReference(sourceLocation{path: "dir", depth: 1}, name)
 		if err != nil || !bytes.Equal(child.Bytes(), full.Bytes()) {
 			t.Fatalf("child locator differs from full locator: %q %v", name, err)
 		}
@@ -42,11 +42,18 @@ func TestNativeReferencesPreserveNamesIndependentlyOfCatalogAdmission(t *testing
 }
 
 func TestChildSourceReferenceKeepsNativePathBounds(t *testing.T) {
-	deep := sourceLocation{path: "a" + strings.Repeat("/a", catalog.MaxPathDepth-1)}
+	ref, err := NewSourceReference(0, "a"+strings.Repeat("/a", catalog.MaxPathDepth-1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deep, err := parseSourceReference(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := newChildSourceReference(deep, "b"); !errors.Is(err, catalog.ErrPathTooDeep) {
 		t.Fatalf("too deep child = %v", err)
 	}
-	long := sourceLocation{path: strings.Repeat("a", maxNativeSourcePathBytes-2)}
+	long := sourceLocation{path: strings.Repeat("a", maxNativeSourcePathBytes-2), depth: 1}
 	if _, err := newChildSourceReference(long, "b"); err != nil {
 		t.Fatalf("child at native reference byte limit = %v", err)
 	}

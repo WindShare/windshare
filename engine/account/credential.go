@@ -123,14 +123,14 @@ func (service *Service) applyCredentialRefreshLocked(current *credentialSession,
 	}
 	if err == nil {
 		if reason := service.memoryDenialLocked(previous, record); supersededByDenial(previous.Denial, reason) {
-			service.emitIssuanceSupersededByDenial(record, reason)
+			service.emitIssuanceSupersededByDenial(service.ctx, record, reason)
 			err = &fault{Kind: "denied", Reason: reason}
 		}
 	}
 	if err == nil {
 		service.clearIssuedDenialLocked(record)
 		service.record.Certificate = record.Certificate
-		if sameIdentity(service.record, record) {
+		if service.record.sameDevice(record) {
 			service.adoptLocked(record)
 		}
 		current.record = service.withDenialLocked(record)
@@ -179,7 +179,7 @@ func (service *Service) emitRetainedCredentialDenied(credential *Credential, rea
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
-	fields := diagnostics.Fields{"reason": diagnostics.Text(reason)}
+	fields := diagnostics.Fields{"reason": diagnostics.Text(string(denialCode(reason)))}
 	credentialFields(fields, credential)
 	service.emitDiagnostic("account_retained_credential_denied", fields)
 }
@@ -191,7 +191,7 @@ func (service *Service) emitRetainedCredentialBackoff(credential *Credential, de
 	fields := diagnostics.Fields{"retry_in_ms": diagnostics.Millis(delay)}
 	credentialFields(fields, credential)
 	if err != nil {
-		fields["error"] = diagnostics.Text(err.Error())
+		DescribeFailure(err).AddDiagnosticFields(fields)
 	}
 	service.emitDiagnostic("account_retained_credential_refresh_backoff", fields)
 }
@@ -209,7 +209,7 @@ func (service *Service) refreshRetained(ctx context.Context, previous Record) (R
 		return Record{}, serviceauthority.Generation{}, serviceauthority.ErrFormat
 	}
 	var result session
-	if err := service.call(ctx, "/v1/accounts/ticket", previous.Credential.Secret, struct{}{}, &result); err != nil {
+	if err := service.call(ctx, ticketPath, previous.Credential.Secret, struct{}{}, &result); err != nil {
 		return Record{}, serviceauthority.Generation{}, err
 	}
 	record, generation, err := service.verifySession(previous, result, false)
@@ -230,16 +230,16 @@ func (service *Service) persistRetained(ctx context.Context, previous, record Re
 	var supersededReason string
 	// Every live publication shares the issuer's rollback barrier, while the
 	// selected login remains independent from credentials retained by old shares.
-	_, err := service.config.Store.Update(ctx, func(selected Record) (Record, error) {
+	_, err := service.updateRecord(ctx, sessionChange, func(selected Record) (Record, error) {
 		if err := service.checkGeneration(selected.Certificate, generation); err != nil {
 			return Record{}, err
 		}
-		if sameIdentity(selected, record) {
+		if selected.sameDevice(record) {
 			if reason, blocked := deniedIssuance(previous.Denial, selected.Denial, memoryReason); blocked {
 				supersededReason = reason
 				return Record{}, &fault{Kind: "denied", Reason: reason}
 			}
-			record.mergeIssuance(selected)
+			record.mergeIssuance(service.withVerification(selected))
 			return record, nil
 		}
 		if supersededByDenial(previous.Denial, memoryReason) {
@@ -256,8 +256,12 @@ func (service *Service) persistRetained(ctx context.Context, previous, record Re
 		selected.Certificate = record.Certificate
 		return selected, nil
 	})
+	if writeApplied(err) {
+		// The current process can renew the retained share immediately.
+		return record, nil
+	}
 	if supersededReason != "" {
-		service.emitIssuanceSupersededByDenial(record, supersededReason)
+		service.emitIssuanceSupersededByDenial(service.ctx, record, supersededReason)
 	}
 	return record, err
 }

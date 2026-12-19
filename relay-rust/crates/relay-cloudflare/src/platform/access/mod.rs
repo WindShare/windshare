@@ -19,6 +19,13 @@ use windshare_relay_console::{
 };
 use worker::{DurableObject, Env, Method, Request, Response, Result, State, durable_object};
 
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) struct RetireRegistrations {
+    pub share_id: [u8; 12],
+    pub epoch: String,
+    pub retirement: crate::revocation::Retirement,
+}
+
 pub const NAMESPACE: &str = "ACCESS";
 pub const OBJECT_NAME: &str = "authority";
 pub const CREDENTIAL_HEADER: &str = "x-windshare-credential-digest";
@@ -162,6 +169,21 @@ impl AccessObject {
             let digest = req.json().await?;
             // Avoid provisioning schema on uninitialized objects for TURN probes.
             return self.authorize_turn(&Database::new(&self.state), &digest, io::now().0);
+        }
+        if path == "/internal/retire" && req.method() == Method::Post {
+            let RetireRegistrations {
+                share_id,
+                epoch,
+                retirement,
+            } = req.json().await?;
+            let share = text_id(&share_id);
+            self.database()?.retire(&share, &epoch, retirement)?;
+            trace(
+                "registration_index_retired",
+                &json!({"share_id": share,
+                 "through": retirement.through, "retained": retirement.retain.map(|id| text_id(&id))}),
+            );
+            return Response::empty();
         }
         if path == "/internal/authorize" {
             let db = self.database()?;

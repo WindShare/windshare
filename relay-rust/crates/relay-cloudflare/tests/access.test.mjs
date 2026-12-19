@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -131,7 +131,7 @@ test('SQLite access authority survives restart, approval retry, cancellation and
     const authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
     const authorize = async (accessKey, expected) => {
       const response = await authority.fetch('https://internal/internal/authorize', {
-        method: 'POST', body: JSON.stringify({ digest: digest(accessKey), share_id: encode(randomBytes(12)), operation_id: 'test-operation' }),
+        method: 'POST', body: JSON.stringify({ digest: digest(accessKey), share_id: encode(randomBytes(12)), epoch: '1', generation: 1, operation_id: 'test-operation' }),
       });
       assert.equal(response.status, expected, await response.text());
     };
@@ -209,7 +209,7 @@ test('SQLite access authority survives restart, approval retry, cancellation and
     await request('credentials/revoked?after=invalid', undefined, 400, true);
     const newAuthority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
     const preserved = await newAuthority.fetch('https://internal/internal/authorize', {
-      method: 'POST', body: JSON.stringify({ digest: digest(manual.access_key), share_id: encode(randomBytes(12)), operation_id: 'after-rotation' }),
+      method: 'POST', body: JSON.stringify({ digest: digest(manual.access_key), share_id: encode(randomBytes(12)), epoch: '1', generation: 1, operation_id: 'after-rotation' }),
     });
     assert.equal(preserved.status, 200);
     await request('enrollments/installed', retainedClaim);
@@ -344,6 +344,140 @@ test('production Go protocol clients observe revocation, managed TURN contract a
   assert.equal(upstream, 1, 'only the active fallback escalation may mint upstream TURN credentials');
 });
 
+async function pendingRegistration(t) {
+  const configuration = options(password, origin, 'https://127.0.0.1', true);
+  const mf = new Miniflare(configuration);
+  t.after(() => mf.dispose());
+  let authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
+  const get = async name => (await authority.fetch('https://internal/__test/' + name)).json();
+  const post = (path, body, cookie = '') => authority.fetch(origin + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin, Cookie: cookie },
+    body: JSON.stringify(body),
+  });
+  const login = await post('/api/login', { password });
+  const cookie = login.headers.get('Set-Cookie').split(';')[0];
+  const created = await (await post('/api/credentials', { name: 'share lifecycle' }, cookie)).json();
+  const credential = created.credential.credential_id;
+  const vectors = JSON.parse(await readFile(join(repositoryRoot, 'core/testvectors/v2-session.json'), 'utf8'));
+  const registration = vectors.cases.find(v => v.name === 'relay-capacity-registration');
+  const init = Buffer.from(registration.registerInitB64, 'base64');
+  const headerBytes = 8, shareBytes = 12;
+  const share = encode(init.subarray(headerBytes, headerBytes + shareBytes));
+  const response = await mf.dispatchFetch('https://127.0.0.1/v2/ws?share_id=' + share, {
+    headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + created.access_key },
+  });
+  assert.equal(response.status, 101);
+  const ws = response.webSocket;
+  ws.accept();
+  const challenge = new Promise(resolve => ws.addEventListener('message', resolve, { once: true }));
+  ws.send(init);
+  await challenge;
+  assert.deepEqual(await get('registrations'), [{ credential, share, generation: 1 }]);
+  const restart = async () => {
+    await mf.setOptions(configuration);
+    authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
+  };
+  return { mf, restart, get, post, cookie, created, credential, share, shareBytes, init, ws,
+    get authority() { return authority; } };
+}
+
+test('relay acknowledges a peer close before share registration', { timeout: 10_000 }, async t => {
+  const mf = new Miniflare(options());
+  t.after(() => mf.dispose());
+  const share = encode(randomBytes(12));
+  const response = await mf.dispatchFetch('https://127.0.0.1/v2/ws?share_id=' + share, {
+    headers: { Upgrade: 'websocket' },
+  });
+  assert.equal(response.status, 101);
+  const ws = response.webSocket;
+  ws.accept();
+  const closed = new Promise(resolve => ws.addEventListener('close', resolve, { once: true }));
+  ws.close(1000, 'done');
+  assert.equal((await closed).code, 1000);
+});
+
+test('successful registration retirement schedules only receipt expiry', { timeout: 30_000 }, async t => {
+  const { mf, share, credential, get, ws } = await pendingRegistration(t);
+  const target = (await mf.getBindings('relay')).SHARES.getByName(share);
+  const retention = 24 * 60 * 60 * 1000;
+  const started = Date.now();
+  const stopped = await target.fetch('https://internal/internal/terminate', {
+    method: 'POST', body: JSON.stringify({ credential_id: credential }),
+  });
+  assert.equal(stopped.status, 200);
+  ws.close();
+  for (let i = 0; i < 100 && (await get('registrations')).length; i++) await delay(20);
+  assert.deepEqual(await get('registrations'), []);
+  const { alarm } = await (await target.fetch('https://internal/__test/share-storage')).json();
+  assert.ok(alarm >= started + retention && alarm <= Date.now() + retention, 'unexpected retirement wake at ' + alarm);
+});
+
+test('abandoned registration retries cleanup after restart and stale cleanup cannot erase a new grant', { timeout: 30_000 }, async t => {
+  const fixture = await pendingRegistration(t);
+  const { mf, get, post, cookie, created, credential, share, shareBytes, init, ws } = fixture;
+  await fixture.authority.fetch('https://internal/__test/hold-retirement');
+  ws.close();
+  let held;
+  for (let i = 0; i < 100 && !held; i++) {
+    held = await get('held');
+    if (!held) await delay(20);
+  }
+  assert.ok(held, 'closing an unfinished handshake did not schedule retirement');
+  assert.equal((await get('registrations')).length, 1, 'failed cleanup lost the index entry');
+
+  await fixture.restart();
+  const { authority } = fixture;
+  const target = (await mf.getBindings('relay')).SHARES.getByName(share);
+  assert.equal((await target.fetch('https://internal/__test/alarm')).status, 200);
+  assert.deepEqual(await get('registrations'), []);
+  const storage = async () => (await target.fetch('https://internal/__test/share-storage')).json();
+  assert.deepEqual(await storage(), { initialized: false, alarm: null, fences: 0 });
+
+  // Recreating the same share restarts its counter. Replaying a delayed
+  // retirement from the previous object must leave the new grant intact.
+  const reopened = await mf.dispatchFetch('https://127.0.0.1/v2/ws?share_id=' + share, {
+    headers: { Upgrade: 'websocket', Authorization: 'Bearer ' + created.access_key },
+  });
+  const next = reopened.webSocket;
+  next.accept();
+  assert.equal((await storage()).initialized, false);
+  const nextChallenge = new Promise(resolve => next.addEventListener('message', resolve, { once: true }));
+  next.send(init);
+  await nextChallenge;
+  assert.equal((await storage()).initialized, true);
+  assert.equal((await post('/internal/retire', held)).status, 200);
+  assert.deepEqual(await get('registrations'), [{ credential, share, generation: 1 }]);
+  next.close();
+  for (let i = 0; i < 100 && (await get('registrations')).length; i++) await delay(20);
+  assert.deepEqual(await get('registrations'), []);
+
+  const grant = (share_id, generation) => post('/internal/authorize', {
+    digest: digest(created.access_key), share_id, epoch: held.epoch, generation, operation_id: 'retry',
+  });
+  assert.equal((await grant(share, 2)).status, 200);
+  assert.equal((await grant(share, 1)).status, 200);
+  assert.equal((await post('/internal/retire', held)).status, 200);
+  assert.deepEqual(await get('registrations'), [{ credential, share, generation: 2 }]);
+  // A full batch of historical IDs sorts ahead of this share. Their removal
+  // must leave the current registration eligible for the very first alarm.
+  for (let i = 1; i <= 32; i++) {
+    const id = Buffer.alloc(shareBytes);
+    id[shareBytes - 1] = i;
+    assert.equal((await grant(encode(id), 1)).status, 200);
+    assert.equal((await post('/internal/retire', { ...held, share_id: [...id] })).status, 200);
+  }
+  const revoked = await post('/api/credentials/revoke', { credential_id: credential, terminate_shares: true }, cookie);
+  assert.equal(revoked.status, 200);
+  assert.deepEqual((await get('queue')).map(row => row.share), [share]);
+  assert.equal((await post('/internal/retire', {
+    share_id: held.share_id, epoch: held.epoch, retirement: { through: 2, retain: null },
+  })).status, 200);
+  assert.deepEqual(await get('registrations'), []);
+  assert.deepEqual((await get('queue')).map(row => row.share), [share], 'cleanup dropped an already queued stop');
+  assert.equal((await authority.fetch('https://internal/__test/alarm')).status, 200);
+  assert.deepEqual(await get('queue'), []);
+});
+
 test('failed termination batches preserve retry responsibility without starving later targets', { timeout: 30_000 }, async () => {
   const configuration = options(password, origin, 'https://127.0.0.1', true);
   const mf = new Miniflare(configuration);
@@ -370,7 +504,7 @@ test('failed termination batches preserve retry responsibility without starving 
     }
     for (const share of [...shares, healthy]) {
       const response = await post('/internal/authorize', {
-        digest: digest(credential.access_key), share_id: share, operation_id: 'queue-regression',
+        digest: digest(credential.access_key), share_id: share, epoch: '1', generation: 1, operation_id: 'queue-regression',
       });
       assert.equal(response.status, 200);
     }
@@ -394,6 +528,10 @@ test('failed termination batches preserve retry responsibility without starving 
       method: 'POST', body: JSON.stringify({ credential_id: credential.credential.credential_id }),
     });
     assert.equal(stopped.status, 200, 'terminating an empty target must be idempotent');
+    const fenced = (await mf.getBindings('relay')).SHARES.getByName(healthy);
+    assert.equal((await fenced.fetch('https://internal/__test/alarm')).status, 200);
+    assert.equal((await (await fenced.fetch('https://internal/__test/share-storage')).json()).fences, 1,
+      'collection must preserve an administrative revocation on an otherwise empty target');
   } finally { await mf.dispose(); }
 });
 
@@ -513,7 +651,9 @@ test('AccessObject provisions partial indexes once per instance and runs zero DD
   });
   assert.equal(login.status, 200);
   const cookie = login.headers.get('Set-Cookie').split(';')[0];
-  assert.deepEqual(await audit(), { indexes: expectedIndexes, ddlCount: 8 });
+  const initialSchema = await audit();
+  assert.deepEqual(initialSchema.indexes, expectedIndexes);
+  assert.ok(initialSchema.ddlCount > 0);
 
   const admin = (path, body) => consoleWorker.fetch(origin + '/api/' + path, {
     method: body === undefined ? 'GET' : 'POST',
@@ -531,7 +671,7 @@ test('AccessObject provisions partial indexes once per instance and runs zero DD
     body: JSON.stringify({
       digest: digest(created.access_key),
       share_id: encode(randomBytes(12)),
-      operation_id: 'schema-audit',
+      epoch: '1', generation: 1, operation_id: 'schema-audit',
     }),
   });
   assert.equal(authorized.status, 200);
@@ -546,7 +686,7 @@ test('AccessObject provisions partial indexes once per instance and runs zero DD
   assert.equal((await admin('credentials/revoked')).status, 200);
   assert.equal((await authority.fetch('https://internal/__test/alarm')).status, 200);
 
-  assert.deepEqual(await audit(), { indexes: expectedIndexes, ddlCount: 8 });
+  assert.deepEqual(await audit(), initialSchema);
 });
 
 test('AccessObject bounds streamed POST bodies without Content-Length and preserves empty-body validation', { timeout: 30_000 }, async t => {

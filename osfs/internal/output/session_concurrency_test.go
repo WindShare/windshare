@@ -292,7 +292,7 @@ func TestSessionConcurrentBeginFileSamePathAdmitsExactlyOne(t *testing.T) {
 	if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 		t.Fatal(err)
 	}
-	if tree, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil || tree.Kind() != transfer.DirectTreeSettlementSuccess {
+	if tree, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil || tree.Kind() != transfer.DirectTreeSettlementSuccess {
 		t.Fatalf("FinalizeTree = (%v, %v)", tree.Kind(), err)
 	}
 
@@ -373,7 +373,7 @@ func TestSessionConcurrentBeginFileAndFinalizeDirectoryIsRaceFree(t *testing.T) 
 	if _, err := session.FinalizeDirectory(ctx, rootAdm); err != nil {
 		t.Fatal(err)
 	}
-	if tree, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil || tree.Kind() != transfer.DirectTreeSettlementSuccess {
+	if tree, err := session.FinalizeTree(ctx, transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess}); err != nil || tree.Kind() != transfer.DirectTreeSettlementSuccess {
 		t.Fatalf("FinalizeTree = (%v, %v)", tree.Kind(), err)
 	}
 }
@@ -574,7 +574,7 @@ func TestSessionPauseTreeConcurrentFileSettlementSucceedsCleanly(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer reopen.Close()
-				if err := reopen.BindDestination(ctx); err != nil {
+				if err := reopen.PrepareDestination(ctx); err != nil {
 					t.Fatal(err)
 				}
 				lookup, err := reopen.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -618,7 +618,7 @@ func TestSessionPauseTreeConcurrentFileSettlementSucceedsCleanly(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer reopen.Close()
-				if err := reopen.BindDestination(ctx); err != nil {
+				if err := reopen.PrepareDestination(ctx); err != nil {
 					t.Fatal(err)
 				}
 				lookup, err := reopen.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -656,7 +656,7 @@ func TestSessionPauseTreeConcurrentFileSettlementSucceedsCleanly(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer reopen.Close()
-				if err := reopen.BindDestination(ctx); err != nil {
+				if err := reopen.PrepareDestination(ctx); err != nil {
 					t.Fatal(err)
 				}
 				lookup, err := reopen.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())

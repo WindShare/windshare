@@ -66,9 +66,9 @@ type ScanResult struct {
 	Omissions ScanOmissionReporter
 }
 
-func (r ScanResult) PublishOmissions(additionalCount uint64, additionalSamples []SourceOmission) {
+func (r ScanResult) PublishOmissions(collisionCount uint64, collisionSamples []SourceOmission) {
 	if r.Omissions != nil {
-		r.Omissions.ReportScanOmissions(additionalCount, additionalSamples)
+		r.Omissions.ReportScanOmissions(collisionCount, collisionSamples)
 	}
 }
 

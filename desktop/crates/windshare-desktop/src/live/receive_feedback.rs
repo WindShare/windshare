@@ -3,7 +3,7 @@ use crate::{
     localization::Text,
     model::{Action, Page},
 };
-use gpui::Context;
+use gpui::{Context, Window};
 use std::collections::HashSet;
 use windshare_host::{Model, ReceiveTransfer, ReceiveTransferState};
 use windshare_ui::Icon;
@@ -51,6 +51,7 @@ impl Desktop {
         &mut self,
         previous: &Model,
         current: &Model,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let accepted: HashSet<_> = current
@@ -70,6 +71,12 @@ impl Desktop {
                         .iter()
                         .find(|old| old.operation_id == transfer.operation_id)
                 });
+            if let Some(prompt) = &transfer.discard_prompt
+                && prior.and_then(|old| old.discard_prompt.as_ref()) != Some(prompt)
+            {
+                self.prompt_refused_discard(transfer, prompt, window, cx);
+                continue;
+            }
             let Some(notice) = transfer_notice(
                 prior,
                 transfer,

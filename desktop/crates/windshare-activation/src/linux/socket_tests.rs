@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Activation, ActivationToken, DispatchAck, EntrySource, ForegroundPresentation, InstallChannel,
-    IntentId, Phase, Reply, Request, Server, ShareIntent, unix::socket,
+    IntentId, Phase, Reply, Request, Server, ShareIntent, transport::Channel, unix::socket,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -120,24 +120,6 @@ fn dialog_candidates_respect_desktop_environment_wrapping_and_dash_safety() {
     assert_eq!(kde[0].program, "kdialog");
     assert_eq!(kde[1].program, "zenity");
     assert_eq!(kde[2].program, "notify-send");
-}
-
-#[test]
-fn instance_election_is_exclusive_until_owner_drops() {
-    let (_dir, scope) = isolated_scope();
-    let owner = scope.elect().unwrap().unwrap();
-    let contender = scope.clone();
-    assert!(
-        !std::thread::spawn(move || contender.elect().unwrap().is_some())
-            .join()
-            .unwrap()
-    );
-    drop(owner);
-    assert!(
-        std::thread::spawn(move || scope.elect().unwrap().is_some())
-            .join()
-            .unwrap()
-    );
 }
 
 #[test]

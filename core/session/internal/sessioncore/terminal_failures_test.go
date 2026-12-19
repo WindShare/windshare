@@ -13,9 +13,7 @@ import (
 
 type failingTerminalSealer struct{ err error }
 
-func (sealer failingTerminalSealer) NextSequence() (uint64, error) { return 1, nil }
-
-func (sealer failingTerminalSealer) Seal([]byte) (protocolsession.SealedEnvelope, error) {
+func (sealer failingTerminalSealer) SealMessage(protocolsession.Message) (protocolsession.SealedEnvelope, error) {
 	return protocolsession.SealedEnvelope{}, sealer.err
 }
 

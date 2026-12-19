@@ -19,6 +19,7 @@ fn sample_status(relay_budget: Option<MonthlyBudget>) -> Batch {
                 wire_bytes: 0,
                 forwarded_bytes: 0,
                 admission_refusals: 0,
+                connections: None,
             },
         },
     }
@@ -262,5 +263,71 @@ fn report_result_usage_conflict_round_trips_tagged_json() {
     assert_eq!(
         serde_json::from_str::<ReportResult>(&encoded).unwrap(),
         conflict
+    );
+}
+
+#[test]
+fn disabled_nodes_can_sync_even_before_the_first_change() {
+    for sync in [
+        None,
+        Some(SyncWatermarks {
+            block_version: 0,
+            revocation_seq: 0,
+        }),
+    ] {
+        let status = ReportResult::Status {
+            entitlements: alloc::vec![],
+            sync,
+            policy: NodePolicy {
+                version: 1,
+                admission: Admission::Disabled,
+                anonymous: false,
+            },
+            acknowledged_seq: 0,
+        };
+        assert_eq!(
+            serde_json::from_slice::<ReportResult>(&serde_json::to_vec(&status).unwrap()).unwrap(),
+            status
+        );
+    }
+}
+
+#[test]
+fn connection_load_round_trips_with_optional_public_ceiling_and_rate_refusals() {
+    let pool = |limit, in_use| PoolLoad {
+        in_use,
+        limit,
+        authenticated_limit: limit - limit / 8,
+        anonymous_limit: limit - 2 * (limit / 8),
+        refusals: 1,
+    };
+    let uncapped = ConnectionLoad {
+        senders: pool(512, 10),
+        receivers: pool(256, 4),
+        controls: pool(32, 0),
+        attempt_rate_refusals: 2,
+        public: None,
+    };
+    let encoded = serde_json::to_string(&uncapped).unwrap();
+    assert!(!encoded.contains("\"public\""));
+    assert_eq!(
+        serde_json::from_str::<ConnectionLoad>(&encoded).unwrap(),
+        uncapped
+    );
+
+    let capped = ConnectionLoad {
+        public: Some(PublicConnectionLoad {
+            senders: 48,
+            receivers: 16,
+            limit: 64,
+            sender_limit: 48,
+            refusals: 5,
+        }),
+        ..uncapped
+    };
+    let encoded_capped = serde_json::to_string(&capped).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ConnectionLoad>(&encoded_capped).unwrap(),
+        capped
     );
 }

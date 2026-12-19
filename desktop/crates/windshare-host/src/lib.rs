@@ -1,11 +1,14 @@
 mod abi;
 mod account;
 pub use account::{
-    AccountAction, AccountCommand, AccountOutcome, AccountProfile, AccountRequest, AccountState,
-    AccountStatus, AccountView, Allowance, Nickname,
+    AccountAction, AccountAttempt, AccountCommand, AccountConnectionIssue, AccountEffect,
+    AccountFailure, AccountFailureCode, AccountIssue, AccountOutcome, AccountProfile,
+    AccountRecovery, AccountRequest, AccountResponseIssue, AccountSelection, AccountState,
+    AccountStatus, AccountStorageFailure, AccountSubmissionError, AccountView, Allowance,
+    EmailCodeDelivery, Nickname, PendingProfileReview, SelectedDevice,
 };
 mod admission;
-pub use admission::{AdmissionError, RepeatError};
+pub use admission::{AdmissionError, RepeatError, SelectionError};
 mod config_failure;
 mod connection;
 mod feedback;
@@ -15,6 +18,7 @@ mod preview;
 mod receive;
 pub use receive::ReceiveOpenRequest;
 mod request;
+pub use request::ConflictPageRequest;
 mod setup;
 mod supershare;
 pub use config_failure::{
@@ -54,15 +58,17 @@ pub fn check_host() -> anyhow::Result<()> {
 }
 
 pub use model::{
-    BlockingReason, BrowseLoading, Completion, Connection, CreationBlock, Failure, Model,
-    Operation, OperationState, Outcome, PendingReceiveStart, PendingReceiveTarget,
-    ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveCleanupScope, ReceiveConnectivity,
-    ReceiveContentPath, ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind,
-    ReceiveItemFailure, ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent,
+    BlockingReason, BrowseLoading, CollisionMembers, Completion, ConflictPages, Connection,
+    CreationBlock, DiscardIntent, DiscardPrompt, Failure, Model, Operation, OperationState,
+    Outcome, PendingReceiveStart, PendingReceiveTarget, ReceiveBreadcrumb, ReceiveBrowseInput,
+    ReceiveCheckpointProgress, ReceiveCleanupScope, ReceiveConnectivity, ReceiveContentPath,
+    ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
+    ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent, ReceiveReviewTarget,
     ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState, RecoveryAction, RelayAvailability, RelayStatus, SelectedRoot, Selection,
-    SelectionCollision, SenderTrace, SenderTraceChange, Share, ShareState, Snapshot,
-    SourceInvalidName, SourceOmission, SourceOmissions, StopReason, UnfinishedWork,
+    SelectionCollision, SenderTrace, SenderTraceChange, Share, ShareState, SiblingConflictKind,
+    Snapshot, SourceInvalidName, SourceOmission, SourceOmissionCause, SourceOmissionReason,
+    SourceOmissions, StopReason, UnfinishedWork,
 };
 pub use preview::{
     PreviewCancelToken, ReceivePreviewData, ReceivePreviewError, ReceivePreviewImageFormat,
@@ -225,6 +231,9 @@ impl EnqueueError {
     pub(crate) const fn reason(&self) -> &'static str {
         match self {
             Self::Closing => "closing",
+            Self::Invalid(CommandValidationError::RequestTooLarge) => {
+                Failure::CODE_REQUEST_TOO_LARGE
+            }
             Self::Invalid(_) => "invalid_request",
             Self::QueueFull => "queue_full",
             Self::ChannelClosed => "channel_closed",
@@ -395,10 +404,20 @@ impl Controller {
                         action,
                     }
                 }
-                Err(error) => AccountRequest::Failed {
-                    id: id.clone(),
-                    error: error.into_failure(),
-                },
+                Err(error) => {
+                    tracing::warn!(
+                        event = "desktop.account_enqueue_failed",
+                        session_id = ?draft.read().session_id,
+                        operation_id = %id,
+                        action = action.as_str(),
+                        reason = error.reason(),
+                    );
+                    AccountRequest::Rejected {
+                        id: id.clone(),
+                        action,
+                        error: error.into(),
+                    }
+                }
             };
             draft.write().account_request = next;
         });

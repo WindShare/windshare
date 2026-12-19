@@ -20,6 +20,7 @@ fn peer() -> SocketAddr {
 fn admission(ingress: &Ingress) -> Result<Arc<Admission>> {
     Ok(ingress.capacity.accept(
         peer().ip(),
+        crate::test_support::Fixture::new().identity().share,
         connection(1),
         ingress.environment.now(),
         crate::connection::AdmissionPriority::Authenticated,
@@ -30,9 +31,11 @@ fn ingress(burst: u32) -> Ingress {
     ingress_with_limits(
         burst,
         ConnectionLimits {
-            business: 1,
+            senders: 1,
+            receivers: 1,
             controls: 1,
-            business_per_source: 1,
+            senders_per_source: 1,
+            receivers_per_source: 1,
             controls_per_source: 1,
         },
     )
@@ -285,8 +288,15 @@ async fn health_and_rejections_do_not_consume_upgrade_attempts() {
 async fn health_survives_full_business_and_control_budgets_and_upgrade_owns_its_slot() {
     let ingress = ingress(16);
     let business = admission(&ingress).unwrap();
+    let init = windshare_relay_core::registration::RegisterInit::decode(
+        &crate::test_support::Fixture::new().bytes("registerInitB64"),
+    )
+    .unwrap();
     business
-        .inspect(&crate::test_support::Fixture::new().bytes("registerInitB64"))
+        .promote_role(windshare_relay_core::share::RoleRequest::Sender {
+            mode: windshare_relay_core::registration::RegistrationMode::Fresh,
+            registration: init.registration(),
+        })
         .unwrap();
     let (response, upgraded) = exchange(&ingress, &format!("{UPGRADE_REQUEST}\r\n")).await;
     assert!(response.starts_with("HTTP/1.1 101 "));
@@ -386,9 +396,11 @@ async fn proxy_sources_are_isolated_and_invalid_identity_does_not_spend_admissio
     let mut ingress = ingress_with_limits(
         3,
         ConnectionLimits {
-            business: 2,
+            senders: 2,
+            receivers: 2,
             controls: 2,
-            business_per_source: 1,
+            senders_per_source: 1,
+            receivers_per_source: 1,
             controls_per_source: 1,
         },
     );
@@ -427,9 +439,11 @@ async fn direct_upgrade_uses_socket_ip_without_port_or_forwarded_header_bypass()
     let ingress = ingress_with_limits(
         8,
         ConnectionLimits {
-            business: 2,
+            senders: 2,
+            receivers: 2,
             controls: 2,
-            business_per_source: 1,
+            senders_per_source: 1,
+            receivers_per_source: 1,
             controls_per_source: 1,
         },
     );

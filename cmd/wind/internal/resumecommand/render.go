@@ -6,15 +6,22 @@ import (
 	"strings"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
+	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine"
 )
 
-// Resume synopses are the single source of truth shared between resumecommand
-// help and top-level wind usage.
-const (
-	RetrySynopsis   = command.Name + " resume retry [-o <directory>] [--operation <id>] [--only <path>]... <link>"
-	ListSynopsis    = command.Name + " resume list -o <directory>"
-	DiscardSynopsis = command.Name + " resume discard -o <directory> --item <N>"
-)
+const RetrySynopsis = command.Name + " resume retry [-o <directory>] [--operation <id> [--restart-file <checkpoint-id>]] [--only <path>]..." +
+	" [--key <key-string>] [--connectivity auto|relay-only|p2p-only] [--wait-timeout <duration>]" +
+	" [-v|--verbose] [--trace <file>|--trace-dir <directory>] <link>"
+
+func ListSynopsis() string {
+	return command.Name + " resume list " + rootOption.Syntax()
+}
+
+func DiscardSynopsis() string {
+	return command.Name + " resume discard " + rootOption.Syntax() + " " + itemOption.Syntax()
+}
 
 type textRenderer struct{}
 
@@ -22,11 +29,11 @@ func (textRenderer) Usage() string {
 	return "Usage:\n" +
 		"  " + RetrySynopsis + "\n" +
 		"      Continue the matching retained download; never create a new one.\n\n" +
-		"  " + ListSynopsis + "\n" +
+		"  " + ListSynopsis() + "\n" +
 		"      List unfinished operations owned by that output directory.\n\n" +
-		"  " + DiscardSynopsis + "\n" +
+		"  " + DiscardSynopsis() + "\n" +
 		"      Re-list one operation and require the exact confirmation \"discard N\".\n" +
-		"      Removes the operation's .windshare-tmp/<op>/ scratch directory; published and unrelated destination files stay.\n\n" +
+		"      Removes verified files from the .windshare-tmp/<op>/ scratch directory (and an empty unfinished result folder if no files were delivered); published and unrelated destination files stay.\n\n" +
 		"States:\n" +
 		"  incomplete                 Unfinished, with no currently usable owned partial.\n" +
 		"  resumable                  At least one verified owned partial can continue.\n" +
@@ -35,6 +42,10 @@ func (textRenderer) Usage() string {
 		"  item-blocked               A child cannot be resolved safely; its objects stay.\n" +
 		"  running=true               Another process holds the operation; details are not inspected.\n" +
 		"  registry_unknown=true      Registry ownership is incomplete, so discard is disabled.\n"
+}
+
+func CleanupReviewMessage(id receivecontract.OperationID) string {
+	return fmt.Sprintf("WindShare could not verify some temporary files. Inspect .windshare-tmp/%x/ in the output directory and move any unverified files, including .part files, elsewhere before retrying cleanup.", id.Bytes())
 }
 
 func (textRenderer) Inventory(snapshot resumeInventorySnapshot) (string, bool, error) {
@@ -110,24 +121,41 @@ func renderResumeOperation(itemNumber int, operation resumeOperation) (string, e
 	if operation.Attention != "" {
 		fmt.Fprintf(&output, " reason=%q", operation.Attention)
 	}
+	if operation.Attention == engine.RecoveryAttentionUnclaimed {
+		fmt.Fprintf(&output, " review_directory=\".windshare-tmp/%x/\"", operation.ID.Bytes())
+	}
 	output.WriteByte('\n')
-	for _, item := range operation.BlockedItems {
-		if item.PathKnown {
-			fmt.Fprintf(
-				&output,
-				"  item-blocked path=%q reason=%q\n",
-				item.ArtifactPath,
-				item.Reason.String(),
-			)
+	renderBlockedItems(&output, operation.BlockedItems)
+	return output.String(), nil
+}
+
+func renderBlockedItems(output *strings.Builder, items []resumeBlockedItem) {
+	for _, item := range items {
+		if !item.PathKnown {
+			fmt.Fprintf(output, "  item-blocked path_known=false reason=%q\n", item.Reason.String())
 			continue
 		}
-		fmt.Fprintf(
-			&output,
-			"  item-blocked path_known=false reason=%q\n",
-			item.Reason.String(),
-		)
+		fmt.Fprintf(output, "  item-blocked path=%q reason=%q", item.ArtifactPath, item.Reason.String())
+		target := item.ReviewTarget
+		switch target.Kind {
+		case receivecontract.ReviewTemporaryFile:
+			fmt.Fprintf(output, " temporary_file=%q", target.Path)
+		case receivecontract.ReviewDestinationFile:
+			fmt.Fprintf(output, " destination_file=%q", target.Path)
+		case receivecontract.ReviewDirectory:
+			fmt.Fprintf(output, " review_directory=%q", target.Path)
+		}
+		switch extra := item.ConcurrentDestination; extra.Kind {
+		case receivecontract.ReviewDestinationFile:
+			fmt.Fprintf(output, " destination_file=%q", extra.Path)
+		case receivecontract.ReviewDirectory:
+			fmt.Fprintf(output, " destination_directory=%q", extra.Path)
+		}
+		if item.RestartID != "" {
+			fmt.Fprintf(output, " restart_id=%q", item.RestartID)
+		}
+		output.WriteByte('\n')
 	}
-	return output.String(), nil
 }
 
 func (textRenderer) DiscardPrompt(
@@ -139,8 +167,17 @@ func (textRenderer) DiscardPrompt(
 	if err != nil {
 		return "", err
 	}
+	// Inventory reads the journal without admitting any files for resume.
+	if meta := operation.Retained; meta != nil && operation.State != engine.RecoveryCleanupPending {
+		if meta.StagedBytes != 0 {
+			preview += humanoutput.FormatPendingPartials(meta.StagedBytes, true) + "\n"
+		}
+		if meta.UnverifiedBytes != 0 {
+			preview += "Blocked checkpoints at risk: " + humanoutput.FormatBytesCompactFloor(meta.UnverifiedBytes) + ".\n"
+		}
+	}
 	return fmt.Sprintf(
-		"Selected resume operation:\n%sRemoves this operation's .windshare-tmp/<op>/ scratch directory. Published and unrelated destination files are preserved.\nType %q exactly to continue: ",
+		"Selected resume operation:\n%sRemoves verified files from the .windshare-tmp/<op>/ scratch directory (and an empty unfinished result folder if no files were delivered). Published and unrelated destination files are preserved.\nType %q exactly to continue: ",
 		preview,
 		expected,
 	), nil
@@ -188,21 +225,6 @@ func (textRenderer) DiscardReport(itemNumber int, report resumeDiscardReport) (s
 		fmt.Fprintf(&output, " reason=%q", report.Attention)
 	}
 	output.WriteByte('\n')
-	for _, item := range report.BlockedItems {
-		if item.PathKnown {
-			fmt.Fprintf(
-				&output,
-				"  item-blocked path=%q reason=%q\n",
-				item.ArtifactPath,
-				item.Reason.String(),
-			)
-			continue
-		}
-		fmt.Fprintf(
-			&output,
-			"  item-blocked path_known=false reason=%q\n",
-			item.Reason.String(),
-		)
-	}
+	renderBlockedItems(&output, report.BlockedItems)
 	return output.String(), nil
 }

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/networkendpoint"
+	"github.com/windshare/windshare/engine/relayconfig"
 )
 
 type interruptedBody struct{}
@@ -240,8 +241,8 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 
 	t.Run("cancel 5xx failure logs http_status", func(t *testing.T) {
 		var logs bytes.Buffer
-		pending := expiredPending(time.Now().Add(time.Hour))
-		store := &memoryStore{saved: Snapshot{Pending: pending}}
+		store := &memoryStore{saved: pendingCredential(time.Now())}
+		pending := store.saved.Pending
 		service := New(Dependencies{
 			Store: store,
 			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
@@ -250,12 +251,18 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
 		})
 		err := service.Cancel(t.Context(), pending.RelayURL)
-		if err == nil || err.Error() != "relay is temporarily unavailable (HTTP 503)" {
+		if !errors.Is(err, ErrRevocationPending) || !strings.Contains(err.Error(), "HTTP 503") {
 			t.Fatalf("Cancel error = %v", err)
 		}
 		var record map[string]any
-		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
-			t.Fatalf("log json: %v (%q)", err, logs.String())
+		decoder := json.NewDecoder(&logs)
+		for decoder.More() {
+			if err := decoder.Decode(&record); err != nil {
+				t.Fatal(err)
+			}
+			if record["msg"] == "relay_cancel_failed" {
+				break
+			}
 		}
 		if record["msg"] != "relay_cancel_failed" || record["http_status"] != float64(http.StatusServiceUnavailable) {
 			t.Fatalf("unexpected cancel log record: %v", record)
@@ -471,15 +478,24 @@ func TestRelayIdentityMismatchOmitsUnusableAdvertisedRelayURL(t *testing.T) {
 
 func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 	t.Parallel()
+	const (
+		wantWhitespace = "invalid relay URL: contains whitespace or invisible spacing; remove it from the address"
+		wantFormat     = "invalid relay URL: not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"
+	)
 	for _, test := range []struct {
-		name    string
-		entered string
+		name           string
+		entered        string
+		want           string
+		wantWhitespace bool
 	}{
-		{name: "embedded space", entered: "https://relay.example/my team"},
-		{name: "trailing space in path", entered: "ws://relay.example/team "},
-		{name: "non-ASCII whitespace", entered: "https://relay.example/a\u00a0b"},
-		{name: "BOM in path", entered: "wss://relay.example/\ufeff"},
-		{name: "backslash in path", entered: `https://relay.example/a\b`},
+		{name: "embedded space", entered: "https://relay.example/my team", want: wantWhitespace, wantWhitespace: true},
+		{name: "trailing space in path", entered: "ws://relay.example/team ", want: wantWhitespace, wantWhitespace: true},
+		{name: "space in host", entered: "https://my relay.example", want: wantWhitespace, wantWhitespace: true},
+		{name: "non-ASCII whitespace", entered: "https://relay.example/a\u00a0b", want: wantWhitespace, wantWhitespace: true},
+		{name: "BOM in host", entered: "https://\ufeffrelay.example", want: wantWhitespace, wantWhitespace: true},
+		{name: "BOM at end of path", entered: "wss://relay.example/\ufeff", want: wantWhitespace, wantWhitespace: true},
+		{name: "BOM inside path", entered: "wss://relay.example/\ufeff/team", want: wantWhitespace, wantWhitespace: true},
+		{name: "backslash in path", entered: `https://relay.example/a\b`, want: wantFormat},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -491,8 +507,14 @@ func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 				}),
 			})
 			_, err := service.Run(t.Context(), Request{URL: test.entered, Operation: AddProfile, Anonymous: true}, nil)
-			if err == nil || err.Error() != "relay discovery requires an HTTP(S) base URL" {
-				t.Fatalf("error = %v, want base URL rejection", err)
+			if err == nil || err.Error() != test.want {
+				t.Fatalf("error = %v, want %q", err, test.want)
+			}
+			if !errors.Is(err, relayconfig.ErrRelayURL) || !relayconfig.IsUsageError(err) {
+				t.Fatalf("error %v is not classified as an invalid relay URL usage error", err)
+			}
+			if errors.Is(err, networkendpoint.ErrWhitespace) != test.wantWhitespace {
+				t.Fatalf("whitespace sentinel = %v, want %v for %v", errors.Is(err, networkendpoint.ErrWhitespace), test.wantWhitespace, err)
 			}
 		})
 	}

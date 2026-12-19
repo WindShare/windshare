@@ -1,3 +1,4 @@
+import { withAbortSignals } from '../contracts/cancellation'
 import { BandwidthWaitError } from '../contracts/capacity'
 import { ContentAttemptLifetimes } from './scheduling/attempt-lifetimes'
 import { BlockAttempts, type BlockRetryDecision } from './scheduling/attempts'
@@ -344,7 +345,7 @@ export class LaneSet {
   }
 
   fetchWork(work: ContentWork): Promise<BlockRecord> {
-    const task = this.#fetchWork(work)
+    const task = withAbortSignals([work.signal, this.#lifetime.signal], signal => this.#fetchWork(work, signal))
     this.#work.add(task)
     const settled = () => {
       this.#work.delete(task)
@@ -356,10 +357,9 @@ export class LaneSet {
     return task
   }
 
-  async #fetchWork(work: ContentWork): Promise<BlockRecord> {
+  async #fetchWork(work: ContentWork, signal: AbortSignal): Promise<BlockRecord> {
     this.#admissionLifetime.signal.throwIfAborted()
     const { demand, routes } = work
-    const signal = AbortSignal.any([work.signal, this.#lifetime.signal])
     signal.throwIfAborted()
     routes.assertActive()
     const failures: unknown[] = []
@@ -391,17 +391,18 @@ export class LaneSet {
     }
   }
 
-  async #admit(
-    work: ContentWork, signal: AbortSignal, attempts: BlockAttempts, failures: readonly unknown[],
+  #admit(
+    work: ContentWork, parent: AbortSignal, attempts: BlockAttempts, failures: readonly unknown[],
   ): Promise<ContentAdmission> {
-    signal = AbortSignal.any([signal, this.#admissionLifetime.signal])
-    signal.throwIfAborted()
-    while (!this.#availableLanes(work.routes).some(lane => attempts.allows(lane))) {
-      await this.#awaitReplacementOrThrow(failures, attempts, work.routes, signal)
-    }
-    const admission = await this.#admissions.request(work, signal, lane => attempts.allows(lane))
-    if (signal.aborted) { admission.close('cancelled'); throw signal.reason }
-    return admission
+    return withAbortSignals([parent, this.#admissionLifetime.signal], async signal => {
+      signal.throwIfAborted()
+      while (!this.#availableLanes(work.routes).some(lane => attempts.allows(lane))) {
+        await this.#awaitReplacementOrThrow(failures, attempts, work.routes, signal)
+      }
+      const admission = await this.#admissions.request(work, signal, lane => attempts.allows(lane))
+      if (signal.aborted) { admission.close('cancelled'); throw signal.reason }
+      return admission
+    })
   }
 
   #rescue(

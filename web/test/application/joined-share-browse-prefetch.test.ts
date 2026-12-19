@@ -73,7 +73,8 @@ function makeJoinedShare(
     descriptor: fixture.descriptor,
     supervisor: { close: async () => undefined } as never,
     catalog,
-    recoveryIdentity: 'joined-prefetch-test',
+    publicShareId: 'joined-prefetch-test',
+    senderKeyHash: new Uint8Array(32),
   })
 }
 

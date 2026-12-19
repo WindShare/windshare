@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { TEST_PASSWORD_PEPPER, resolveTestBuild } from './local-worker.mjs';
+import { TEST_PASSWORD_PEPPER, registrationLimits, resolveTestBuild } from './local-worker.mjs';
 
 const crate = fileURLToPath(new URL('../', import.meta.url));
 const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } =
@@ -32,6 +32,7 @@ test('the Worker changes email only after the provider accepts delivery and the 
         EMAIL_WEBHOOK_URL: 'https://mail.test/send', EMAIL_WEBHOOK_TOKEN: 'local-mail-token',
         EXTRA_EMAIL_DOMAINS: 'partner.edu',
         PASSWORD_PEPPER: TEST_PASSWORD_PEPPER },
+      ratelimits: registrationLimits(),
       durableObjects: { AUTHORITY: { className: 'NetworkAuthority', useSQLite: true } },
       outboundService: async request => {
         assert.equal(request.url, 'https://mail.test/send');
@@ -61,6 +62,7 @@ test('the Worker changes email only after the provider accepts delivery and the 
   const email = 'alice@qq.com';
   const { challenge, address } = await call('/profile/email', { email: 'alice@QQ.COM' });
   assert.equal(address, email);
+  assert.ok(Number.isSafeInteger(challenge.delivery_revision) && challenge.delivery_revision > 0);
   assert.equal(delivered.to, email);
   rejectDelivery = true;
   assert.equal((await call('/profile/email', { email: 'alice@gmail.com' }, 503)).kind, 'email_delivery_unavailable');

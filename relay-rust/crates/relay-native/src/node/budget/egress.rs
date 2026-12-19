@@ -24,18 +24,17 @@ pub struct WriteOrigin {
 
 impl WriteOrigin {
     fn limits(&self, settings: &Settings, access: &Service) -> Limits {
-        Limits {
-            monthly: settings.relay_budget.map(|budget| budget.bytes),
-            public_daily: settings.contribution.daily_bytes.filter(|_| {
-                access.egress_owner(
-                    self.share,
-                    self.bearer.as_ref(),
-                    self.usage
-                        .attribution()
-                        .or_else(|| self.share_attribution.get().copied()),
-                ) != Some(true)
-            }),
-        }
+        let mut limits = Limits::configured(settings);
+        limits.public_daily = limits.public_daily.filter(|_| {
+            access.egress_owner(
+                self.share,
+                self.bearer.as_ref(),
+                self.usage
+                    .attribution()
+                    .or_else(|| self.share_attribution.get().copied()),
+            ) != Some(true)
+        });
+        limits
     }
 }
 
@@ -131,8 +130,9 @@ impl Runtime {
             drop(state);
             return Ok(WriteAttempt::Socket(poll_socket(requested)));
         }
-        if limits.public_daily.is_some() && state.budgets.public_day_elapsed(timestamp) {
-            // A pending write can beat the maintenance tick at UTC midnight.
+        if timestamp >= state.budgets.next_rollover(limits) {
+            // A pending write can beat maintenance. Old credit and old
+            // exhaustion both stop applying at the period boundary.
             return Ok(WriteAttempt::Refill);
         }
         if state.budgets.node_remaining(&state.settings) == 0 {
@@ -185,19 +185,18 @@ impl Runtime {
         timestamp: i64,
     ) -> Result<()> {
         let _writer = self.lock_control()?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| anyhow!("node state poisoned"))?;
-        let mut limits = origin.limits(&state.settings, &self.access);
-        if limits.public_daily.is_some() && state.budgets.public_day_elapsed(timestamp) {
-            let settings = state.settings.clone();
-            drop(state);
-            let generations = settings.validate()?;
-            self.apply_settings(settings, &generations, timestamp)?;
-            state = self.state.lock().expect("node state");
-            limits = origin.limits(&state.settings, &self.access);
-        }
+        let (state, limits) = loop {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| anyhow!("node state poisoned"))?;
+            let limits = origin.limits(&state.settings, &self.access);
+            if timestamp < state.budgets.next_rollover(limits) {
+                break (state, limits);
+            }
+            // Attribution can change while the state lock is released for SQLite.
+            self.rollover_locked(state, limits, timestamp)?;
+        };
         if state.unavailable {
             return Ok(());
         }

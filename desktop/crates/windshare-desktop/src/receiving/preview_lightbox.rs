@@ -164,13 +164,10 @@ impl Desktop {
                     )
                 }
             }
-            PreviewContent::Text {
-                text, truncated, ..
-            } => Self::preview_text_box(
+            PreviewContent::Text { text, .. } => Self::preview_text_box(
                 theme,
                 ("lightbox-preview-text", preview.generation),
                 text,
-                *truncated,
                 stage_h,
                 locale,
             ),
@@ -230,10 +227,6 @@ impl Desktop {
             PreviewContent::Image { width, height, .. }
                 if image_can_zoom_actual(*width, *height, stage_w, stage_h)
         );
-        let has_copy_text = matches!(
-            &preview.content,
-            PreviewContent::Text { copy_text, .. } if !copy_text.is_empty()
-        );
 
         row()
             .w_full()
@@ -287,15 +280,13 @@ impl Desktop {
                                 })),
                         )
                     })
-                    .when(has_copy_text, |el| {
-                        el.child(self.preview_copy_button(
-                            "copy-lightbox-preview-text",
-                            preview.generation,
-                            ButtonStyle::Secondary,
-                            locale,
-                            cx,
-                        ))
-                    })
+                    .children(self.preview_copy_button(
+                        "copy-lightbox-preview-text",
+                        preview,
+                        ButtonStyle::Secondary,
+                        locale,
+                        cx,
+                    ))
                     .child(Self::lightbox_primary_action(
                         session,
                         preview,
@@ -368,6 +359,9 @@ impl Desktop {
                         this.resume_entry_transfer(&operation_id, cx);
                     }
                 }));
+        }
+        if let Some(EntryTransferBadge::ReviewFiles { operation_id }) = badge {
+            return Self::review_files_button(&operation_id, cx);
         }
         if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = badge {
             let can_redownload = session.is_some_and(ReceiveSession::can_download);

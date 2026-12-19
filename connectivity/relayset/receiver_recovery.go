@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/session"
@@ -50,7 +51,9 @@ const (
 // A joined share keeps endpoint decisions and retry pressure across protocol
 // generations. Neither a new session nor a lane attachment resets this owner.
 type ReceiverRecoveryOptions struct {
-	Clock          ReceiverClock
+	Cooldowns      ReceiverCooldowns
+	Diagnostics    diagnostics.Sink
+	Clock          Clock
 	TimeoutContext func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	InitialWait    time.Duration
 	FastWindow     time.Duration
@@ -71,19 +74,23 @@ type ReceiverRecoveryObservation struct {
 }
 
 type ReceiverRecovery struct {
-	options    ReceiverRecoveryOptions
-	mu         sync.Mutex
-	routes     map[string]*endpointRecovery
-	descriptor []byte
-	terminal   error
+	options       ReceiverRecoveryOptions
+	mu            sync.Mutex
+	routes        map[string]*endpointRecovery
+	nextWaveID    uint64
+	connectedWave uint64
+	descriptor    []byte
+	terminal      error
 }
 
 type endpointRecovery struct {
-	attempts   uint32
-	generation uint64
-	failed     bool
-	disabled   error
-	backoff    endpointBackoff
+	recheckedIn uint64
+	attempts    uint32
+	generation  uint64
+	failed      bool
+	disabled    error
+	stop        *receiverStopReport
+	backoff     endpointBackoff
 }
 
 type endpointBackoff struct {
@@ -96,7 +103,7 @@ func NewReceiverRecovery(options ReceiverRecoveryOptions) (*ReceiverRecovery, er
 		return nil, errors.New("receiver recovery durations must not be negative")
 	}
 	if options.Clock == nil {
-		options.Clock = receiverClock{}
+		options.Clock = SystemClock{}
 	}
 	if options.TimeoutContext == nil {
 		options.TimeoutContext = context.WithTimeout
@@ -113,23 +120,32 @@ func NewReceiverRecovery(options ReceiverRecoveryOptions) (*ReceiverRecovery, er
 			return delay - delay/spread + time.Duration(rand.Int64N(int64(2*delay/spread)+1))
 		}
 	}
-	return &ReceiverRecovery{options: options, routes: make(map[string]*endpointRecovery)}, nil
+	routes := options.Cooldowns.initialRoutes(options.Clock)
+	options.Cooldowns = ReceiverCooldowns{}
+	return &ReceiverRecovery{options: options, routes: routes}, nil
 }
 
+type receiverOpenMode uint8
+
+const (
+	initialJoin receiverOpenMode = iota
+	resumedJoin
+	replaceGeneration
+)
+
 type receiverOpenSpec struct {
-	window          time.Duration
-	expiry          error
-	initial         bool
-	omitRootPreload bool
+	window time.Duration
+	expiry error
+	mode   receiverOpenMode
 }
 
 // Join has a finite default window. An explicit caller wait limit also selects
 // how long the caller wants to wait before any usable share has been observed.
 func (recovery *ReceiverRecovery) Join(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
 	return recovery.open(ctx, config, receiverOpenSpec{
-		window:  recovery.joinWindow(),
-		expiry:  ErrReceiverUnavailable,
-		initial: true,
+		window: recovery.joinWindow(),
+		expiry: ErrReceiverUnavailable,
+		mode:   initialJoin,
 	})
 }
 
@@ -141,6 +157,7 @@ func (recovery *ReceiverRecovery) Rejoin(ctx context.Context, config ReceiverCon
 	return recovery.open(ctx, config, receiverOpenSpec{
 		window: recovery.joinWindow(),
 		expiry: ErrReceiverUnavailable,
+		mode:   resumedJoin,
 	})
 }
 
@@ -159,9 +176,9 @@ func (recovery *ReceiverRecovery) joinWindow() time.Duration {
 // keep reconnects minimal.
 func (recovery *ReceiverRecovery) Replace(ctx context.Context, config ReceiverConfig) (*Receiver, error) {
 	return recovery.open(ctx, config, receiverOpenSpec{
-		window:          recovery.options.WaitTimeout,
-		expiry:          ErrReceiverWaitExpired,
-		omitRootPreload: true,
+		window: recovery.options.WaitTimeout,
+		expiry: ErrReceiverWaitExpired,
+		mode:   replaceGeneration,
 	})
 }
 
@@ -173,6 +190,10 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 	started := recovery.options.Clock.Now()
 	waitCtx, cancel := recovery.joinWaitContext(ctx, spec.window)
 	defer cancel()
+	candidates, err := config.candidates()
+	if err != nil {
+		return nil, err
+	}
 	var last error
 	for attempt := uint32(0); ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -181,7 +202,7 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 		if waitCtx.Err() != nil || (spec.window > 0 && !recovery.options.Clock.Now().Before(started.Add(spec.window))) {
 			return nil, errors.Join(spec.expiry, last)
 		}
-		set, err := recovery.joinOnce(ctx, waitCtx, &config, spec.initial)
+		set, err := recovery.joinOnce(ctx, waitCtx, config, &candidates, spec.mode == initialJoin)
 		if err == nil {
 			return set, nil
 		}
@@ -189,7 +210,11 @@ func (recovery *ReceiverRecovery) open(ctx context.Context, config ReceiverConfi
 		if terminalErr := terminalAttemptError(ctx, waitCtx, spec.expiry, err); terminalErr != nil {
 			return nil, terminalErr
 		}
-		if err := recovery.waitForRetryWave(ctx, waitCtx, started, attempt, config.Receiver.Capability.Relays, spec, last); err != nil {
+		if err := recovery.waitForRetryWave(ctx, waitCtx, started, attempt, candidates, spec, last); err != nil {
+			return nil, err
+		}
+		candidates, err = candidates.nextWave(config)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -212,8 +237,14 @@ func (recovery *ReceiverRecovery) prepareOpenConfig(
 	if !config.Receiver.RootPreloadPolicy.Valid() {
 		return ReceiverConfig{}, session.ErrRuntimeConfig
 	}
-	if spec.omitRootPreload {
+	if spec.mode == replaceGeneration {
 		config.Receiver.RootPreloadPolicy = receiversession.RootPreloadOmit
+	} else {
+		// A caller opening a new join window can retry an expired receipt.
+		// Automatic waves within the window keep their per-route suppression.
+		recovery.mu.Lock()
+		recovery.clearStopReportsLocked("stop_cleared_on_join")
+		recovery.mu.Unlock()
 	}
 	config.recovery = recovery
 	config.Clock = recovery.options.Clock
@@ -240,20 +271,38 @@ func (recovery *ReceiverRecovery) waitForRetryWave(
 	ctx, waitCtx context.Context,
 	started time.Time,
 	attempt uint32,
-	endpoints []string,
+	candidates receiverCandidates,
 	spec receiverOpenSpec,
 	last error,
 ) error {
-	eligible, err := recovery.endpoints(endpoints)
-	if err != nil {
+	eligible, err := recovery.endpoints(candidates.endpoints)
+	if err != nil && (candidates.pending == nil || isShareWideJoinTerminal(err)) {
 		return err
 	}
-	delay, phase := recovery.localRetryDelay(started, attempt, last)
-	delay = recovery.scheduleWave(eligible, phase, delay, last)
+	if err != nil && !candidates.canRefresh() {
+		return last
+	}
+
+	pace := recovery.retryPace(started, attempt)
+	delay := recovery.scheduleWave(eligible, pace)
+	var wake <-chan struct{}
+	if candidates.canRefresh() {
+		wake = candidates.pending.Changed
+		remaining := candidates.retryAt.Sub(recovery.options.Clock.Now())
+		if candidates.retryAt.IsZero() {
+			// A resolver without a cooldown still shares the wave's retry budget.
+			remaining = pace.delay
+		}
+		if len(eligible) == 0 {
+			delay = remaining
+		} else {
+			delay = min(delay, remaining)
+		}
+	}
 	if spec.window > 0 {
 		delay = min(delay, max(0, started.Add(spec.window).Sub(recovery.options.Clock.Now())))
 	}
-	if err = recovery.options.Clock.Wait(waitCtx, delay); err != nil {
+	if err = recovery.options.Clock.Wait(waitCtx, max(0, delay), wake); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -263,7 +312,8 @@ func (recovery *ReceiverRecovery) waitForRetryWave(
 }
 
 func isShareWideJoinTerminal(err error) bool {
-	return errors.Is(err, ErrReceiverShareStopped) || errors.Is(err, ErrReceiverDescriptorAuthentication)
+	return session.PeerStopped(err) || errors.Is(err, ErrReceiverShareChanged) ||
+		errors.Is(err, ErrReceiverShareStopped) || errors.Is(err, ErrReceiverDescriptorAuthentication)
 }
 
 func (recovery *ReceiverRecovery) joinWaitContext(ctx context.Context, window time.Duration) (context.Context, context.CancelFunc) {
@@ -273,31 +323,37 @@ func (recovery *ReceiverRecovery) joinWaitContext(ctx context.Context, window ti
 	return context.WithCancel(ctx)
 }
 
-func (recovery *ReceiverRecovery) joinOnce(ctx, waitCtx context.Context, config *ReceiverConfig, initial bool) (*Receiver, error) {
+func (recovery *ReceiverRecovery) joinOnce(ctx, waitCtx context.Context, config ReceiverConfig, candidates *receiverCandidates, initial bool) (*Receiver, error) {
 	// A successful session borrows the caller lifetime, never the waiting
 	// deadline. Failed candidates are joined before another one is created.
-	set, err := NewReceiver(ctx, *config)
+	set, err := newReceiver(ctx, config, *candidates)
 	if err != nil {
-		if initial && config.ResolveEndpoints == nil && !config.incompleteCandidates &&
-			recovery.allRelaysFailedDescriptorAuth(config.Receiver.Capability.Relays) {
+		if initial && candidates.pending == nil &&
+			recovery.allRelaysFailedDescriptorAuth(candidates.endpoints) {
 			return nil, errors.Join(ErrReceiverDescriptorAuthentication, err)
 		}
 		return nil, err
 	}
 	if _, _, err = set.WaitReady(waitCtx); err != nil {
 		set.Close()
-		if set.AllRelaysStopped() {
+		// WaitReady can lose to the join deadline while a candidate is
+		// delivering an authenticated stop. Close joins every candidate.
+		if stop := set.SenderStop(); stop != nil {
+			set.traceSelection(true)
+			return nil, stop
+		}
+		stopped := set.AllRelaysStopped()
+		set.traceSelection(stopped)
+		if stopped {
 			return nil, errors.Join(ErrReceiverShareStopped, err)
 		}
 		if initial && set.allRelaysFailedDescriptorAuth() {
 			return nil, errors.Join(ErrReceiverDescriptorAuthentication, err)
 		}
-		// Keep the first bounded expansion across recovery waves. Its omissions
-		// still matter when deciding whether every route rejected the share.
-		config.Receiver.Capability.Relays, config.incompleteCandidates = set.candidateSnapshot()
-		config.ResolveEndpoints = nil
+		*candidates = set.candidateSnapshot()
 		return nil, err
 	}
+	set.traceSelection(false)
 	return set, nil
 }
 
@@ -313,13 +369,18 @@ func (recovery *ReceiverRecovery) routeLocked(endpoint string) *endpointRecovery
 func (recovery *ReceiverRecovery) endpoints(endpoints []string) ([]string, error) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
+	return recovery.endpointsLocked(endpoints)
+}
+
+func (recovery *ReceiverRecovery) endpointsLocked(endpoints []string) ([]string, error) {
 	if recovery.terminal != nil {
 		return nil, recovery.terminal
 	}
 	eligible := make([]string, 0, len(endpoints))
 	var rejected []error
+	now := recovery.options.Clock.Now()
 	for _, endpoint := range endpoints {
-		if err := recovery.routeLocked(endpoint).disabled; err != nil {
+		if err := recovery.rejectionLocked(endpoint, now); err != nil {
 			rejected = append(rejected, err)
 		} else {
 			eligible = append(eligible, endpoint)
@@ -329,18 +390,6 @@ func (recovery *ReceiverRecovery) endpoints(endpoints []string) ([]string, error
 		return nil, &ReceiverJoinFailure{causes: rejected}
 	}
 	return eligible, nil
-}
-
-func (recovery *ReceiverRecovery) allRelaysStopped(candidates []string) bool {
-	recovery.mu.Lock()
-	defer recovery.mu.Unlock()
-	for _, endpoint := range candidates {
-		rejection, ok := errors.AsType[*relayv2.RelayError](recovery.routeLocked(endpoint).disabled)
-		if !ok || rejection == nil || rejection.Code != v2.ErrorStopped {
-			return false
-		}
-	}
-	return len(candidates) != 0 && recovery.terminal == nil
 }
 
 func (recovery *ReceiverRecovery) allRelaysFailedDescriptorAuth(candidates []string) bool {
@@ -378,30 +427,63 @@ func (recovery *ReceiverRecovery) validateDescriptor(object []byte) error {
 }
 
 func (recovery *ReceiverRecovery) recordFailure(endpoint string, err error) {
-	if err == nil {
+	// A retired lane can influence routing but never confirm a fresh join.
+	recovery.recordDialFailure(endpoint, err, 0)
+}
+
+func (recovery *ReceiverRecovery) recordDialFailure(endpoint string, err error, waveID uint64) {
+	if err == nil || session.PeerStopped(err) {
 		return
+	}
+	retryable := receiverEndpointRetryable(err)
+	var backoff endpointBackoff
+	var delay time.Duration
+	if retryable {
+		backoff, delay = recovery.failureBackoff(err)
 	}
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
 	route := recovery.routeLocked(endpoint)
 	route.failed = true
-	if !receiverEndpointRetryable(err) {
-		route.disabled = err
+	if !retryable {
+		if rejection, ok := errors.AsType[*relayv2.RelayError](err); ok && rejection != nil && rejection.Code == v2.ErrorStopped {
+			recovery.cacheStopLocked(endpoint, err, waveID)
+		} else {
+			route.disabled = err
+		}
 		return
 	}
-	if delay := min(relayv2.RetryAfter(err), receiverMaximumRetryDelay); delay > 0 {
-		if until := recovery.options.Clock.Now().Add(delay); until.After(route.backoff.until) {
-			route.backoff = endpointBackoff{until: until, cause: err}
+	if !backoff.until.Before(route.backoff.until) {
+		if delay > 0 && backoff.until.After(route.backoff.until) {
+			recovery.traceCooldownLocked(endpoint, delay, backoff.cause)
 		}
+		route.backoff = backoff
 	}
+}
+
+// Sample congestion backoff once per real failure. A sibling waking the race
+// must neither redial this route early nor renew its wait. Server deadlines
+// remain a floor independent of local jitter.
+func (recovery *ReceiverRecovery) failureBackoff(err error) (endpointBackoff, time.Duration) {
+	delay := min(relayv2.RetryAfter(err), receiverMaximumRetryDelay)
+	if pressure, ok := errors.AsType[*framechannel.BandwidthWaitError](err); ok {
+		delay = max(delay, recovery.jitteredDelay(max(receiverSlowRetryDelay, pressure.RetryAfter)))
+		// The recovery owner outlives the retired channel held by Pressure.
+		err = &framechannel.BandwidthWaitError{Cause: pressure.Cause, RetryAfter: pressure.RetryAfter}
+	}
+	return endpointBackoff{until: recovery.options.Clock.Now().Add(delay), cause: err}, delay
 }
 
 func (recovery *ReceiverRecovery) begin(endpoint string) (uint32, error) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
-	route := recovery.routeLocked(endpoint)
-	if route.disabled != nil {
-		return route.attempts, route.disabled
+	if recovery.terminal != nil {
+		return 0, recovery.terminal
+	}
+	rejection := recovery.rejectionLocked(endpoint, recovery.options.Clock.Now())
+	route := recovery.routes[endpoint]
+	if rejection != nil {
+		return route.attempts, rejection
 	}
 	if route.backoff.cause != nil {
 		if route.backoff.until.After(recovery.options.Clock.Now()) {
@@ -413,29 +495,42 @@ func (recovery *ReceiverRecovery) begin(endpoint string) (uint32, error) {
 	return route.attempts, nil
 }
 
-// A wave can retry as soon as any eligible route can dial. Its siblings keep
-// their own absolute deadlines across initial races and session replacement.
-func (recovery *ReceiverRecovery) scheduleWave(endpoints []string, phase ReceiverRecoveryPhase, delay time.Duration, cause error) time.Duration {
+type receiverRetryPace struct {
+	phase ReceiverRecoveryPhase
+	delay time.Duration
+}
+
+// Ordinary failures share the wave's jittered pace. Endpoint-specific waits
+// and observations depend only on that endpoint's own failure.
+func (recovery *ReceiverRecovery) scheduleWave(endpoints []string, pace receiverRetryPace) time.Duration {
 	earliest := receiverMaximumRetryDelay
 	for _, endpoint := range endpoints {
-		wait := recovery.scheduleEndpointRetry(endpoint, phase, delay, nil, cause)
-		earliest = min(earliest, wait)
+		earliest = min(earliest, recovery.scheduleEndpointRetry(endpoint, pace, nil))
 	}
 	return earliest
 }
 
-func (recovery *ReceiverRecovery) scheduleEndpointRetry(endpoint string, phase ReceiverRecoveryPhase, delay time.Duration, runtime *receiversession.Runtime, cause error) time.Duration {
+func (recovery *ReceiverRecovery) scheduleEndpointRetry(endpoint string, pace receiverRetryPace, runtime *receiversession.Runtime) time.Duration {
 	recovery.mu.Lock()
 	route := recovery.routeLocked(endpoint)
-	ordinal := route.attempts
-	if backoff := route.backoff; backoff.cause != nil {
-		if remaining := backoff.until.Sub(recovery.options.Clock.Now()); remaining > 0 {
-			delay, cause = max(delay, remaining), backoff.cause
-		}
-	}
+	ordinal, backoff := route.attempts, route.backoff
+	inherited := backoff.cause != nil && !route.failed
 	recovery.mu.Unlock()
-	recovery.observe(endpoint, ordinal, phase, delay, runtime, cause)
-	return delay
+
+	remaining := backoff.until.Sub(recovery.options.Clock.Now())
+	if inherited {
+		// An inherited deadline blocked the first dial. There is no new
+		// failure to report or local retry interval to apply.
+		return max(0, remaining)
+	}
+	if _, busy := errors.AsType[*framechannel.BandwidthWaitError](backoff.cause); busy {
+		pace.phase = ReceiverRecoveryWaiting
+		pace.delay = max(0, remaining)
+	} else {
+		pace.delay = max(pace.delay, remaining)
+	}
+	recovery.observe(endpoint, ordinal, pace.phase, pace.delay, runtime, backoff.cause)
+	return pace.delay
 }
 
 func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase ReceiverRecoveryPhase, delay time.Duration, runtime *receiversession.Runtime, err error) {
@@ -462,19 +557,17 @@ func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase
 	recovery.options.Observe(observation)
 }
 
-func (recovery *ReceiverRecovery) localRetryDelay(started time.Time, attempt uint32, cause error) (time.Duration, ReceiverRecoveryPhase) {
-	phase := ReceiverRecoveryRetrying
-	delay := min(receiverRetryDelay*time.Duration(uint64(1)<<min(attempt, 5)), receiverMaximumFastDelay)
+func (recovery *ReceiverRecovery) retryPace(started time.Time, attempt uint32) receiverRetryPace {
 	if !recovery.options.Clock.Now().Before(started.Add(recovery.options.FastWindow)) {
-		phase = ReceiverRecoveryWaiting
-		delay = receiverSlowRetryDelay
+		return receiverRetryPace{phase: ReceiverRecoveryWaiting, delay: recovery.jitteredDelay(receiverSlowRetryDelay)}
 	}
-	if pressure, ok := errors.AsType[*framechannel.BandwidthWaitError](cause); ok {
-		phase = ReceiverRecoveryWaiting
-		delay = max(receiverSlowRetryDelay, pressure.RetryAfter)
-	}
+	delay := min(receiverRetryDelay*time.Duration(uint64(1)<<min(attempt, 5)), receiverMaximumFastDelay)
+	return receiverRetryPace{phase: ReceiverRecoveryRetrying, delay: recovery.jitteredDelay(delay)}
+}
+
+func (recovery *ReceiverRecovery) jitteredDelay(delay time.Duration) time.Duration {
 	delay = min(delay, receiverMaximumRetryDelay)
 	// A supplied jitter source cannot introduce an immediate busy loop or
 	// bypass the bounded retry interval.
-	return min(max(recovery.options.Jitter(delay), delay/2), receiverMaximumRetryDelay), phase
+	return min(max(recovery.options.Jitter(delay), delay/2), receiverMaximumRetryDelay)
 }

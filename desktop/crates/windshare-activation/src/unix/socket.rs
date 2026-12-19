@@ -1,15 +1,15 @@
 use super::scope::current_euid;
 use crate::{
-    protocol::{MAX_MESSAGE_BYTES, decode, encode},
+    protocol::{EncodedMessage, MAX_MESSAGE_BYTES, decode},
     transport::{AcceptOutcome, Channel},
 };
 use anyhow::{Context as _, ensure};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::{
     fs,
     io::{self, Read, Write},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
         io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
@@ -26,30 +26,72 @@ pub struct PeerCredentials {
     pub uid: u32,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SocketIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl SocketIdentity {
+    fn read(path: &Path) -> io::Result<Self> {
+        // On Linux the listening descriptor and the filesystem entry have different inodes.
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "activation path is not a Unix socket",
+            ));
+        }
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
 pub struct Listener {
-    listener: UnixListener,
+    socket: UnixListener,
     path: PathBuf,
+    identity: SocketIdentity,
 }
 
 impl Listener {
+    // Only the elected owner can infer that a previous socket is stale. Dispatch
+    // endpoints use fresh names and must leave any existing entry untouched.
+    pub fn bind_owner(path: &Path) -> anyhow::Result<Self> {
+        match SocketIdentity::read(path).and_then(|_| fs::remove_file(path)) {
+            Ok(()) => tracing::debug!(
+                event = "activation.stale_socket_removed",
+                endpoint = %path.display(),
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("clear stale socket {}", path.display()));
+            }
+        }
+        Self::bind(path)
+    }
+
     pub fn bind(path: &Path) -> anyhow::Result<Self> {
-        remove_stale_socket(path)?;
-        let listener =
-            UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+        let bound = Self {
+            socket: UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?,
+            path: path.to_path_buf(),
+            identity: SocketIdentity::read(path)
+                .with_context(|| format!("inspect {}", path.display()))?,
+        };
         fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_MODE))
             .with_context(|| format!("chmod {}", path.display()))?;
-        listener
+        bound
+            .socket
             .set_nonblocking(true)
             .with_context(|| format!("nonblocking {}", path.display()))?;
-        Ok(Self {
-            listener,
-            path: path.to_path_buf(),
-        })
+        Ok(bound)
     }
 
     pub fn accept_outcome(&self, deadline: Instant) -> AcceptOutcome<Connection> {
         loop {
-            match self.listener.accept() {
+            match self.socket.accept() {
                 Ok((stream, _)) => {
                     return match Connection::from_accepted(stream) {
                         Ok(connection) => AcceptOutcome::Accepted(connection),
@@ -59,7 +101,7 @@ impl Listener {
                     };
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    match poll_readable(self.listener.as_raw_fd(), deadline) {
+                    match poll_readable(self.socket.as_raw_fd(), deadline) {
                         Ok(PollOutcome::Ready) => {}
                         Ok(PollOutcome::TimedOut) => return AcceptOutcome::TimedOut,
                         Ok(PollOutcome::Fatal(reason)) => {
@@ -114,18 +156,41 @@ impl Listener {
 
     #[cfg(all(target_os = "linux", test))]
     pub fn raw_fd(&self) -> i32 {
-        self.listener.as_raw_fd()
+        self.socket.as_raw_fd()
     }
 
     #[cfg(all(target_os = "linux", test))]
-    pub const fn from_raw_for_test(listener: UnixListener, path: PathBuf) -> Self {
-        Self { listener, path }
+    pub fn replace_descriptor_for_test(&mut self, listener: UnixListener) {
+        self.socket = listener;
+    }
+
+    fn unlink_owned_socket(&self) -> io::Result<()> {
+        let current = SocketIdentity::read(&self.path)?;
+        if current != self.identity {
+            tracing::warn!(
+                event = "activation.socket_replaced",
+                endpoint = %self.path.display(),
+                expected = ?self.identity,
+                ?current,
+            );
+            return Ok(());
+        }
+        fs::remove_file(&self.path)
     }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let Err(error) = self.unlink_owned_socket()
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                event = "activation.socket_cleanup_failed",
+                endpoint = %self.path.display(),
+                expected = ?self.identity,
+                %error,
+            );
+        }
     }
 }
 
@@ -177,16 +242,17 @@ impl Connection {
             peer,
         })
     }
+}
 
-    pub fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()> {
-        let payload = encode(value).map_err(anyhow::Error::msg)?;
-        let length = u32::try_from(payload.len())?;
+impl Channel for Connection {
+    fn send_encoded(&self, message: EncodedMessage, deadline: Instant) -> anyhow::Result<()> {
+        let length = u32::try_from(message.len())?;
         write_all_until(&self.stream, &length.to_le_bytes(), deadline)?;
-        write_all_until(&self.stream, &payload, deadline)?;
+        write_all_until(&self.stream, &message, deadline)?;
         Ok(())
     }
 
-    pub fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T> {
+    fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T> {
         let mut header = [0_u8; 4];
         read_exact_until(&self.stream, &mut header, deadline)?;
         let length = u32::from_le_bytes(header) as usize;
@@ -197,16 +263,6 @@ impl Connection {
         let mut payload = vec![0_u8; length];
         read_exact_until(&self.stream, &mut payload, deadline)?;
         decode(&payload).map_err(anyhow::Error::msg)
-    }
-}
-
-impl Channel for Connection {
-    fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()> {
-        Self::send(self, value, deadline)
-    }
-
-    fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T> {
-        Self::receive(self, deadline)
     }
 }
 
@@ -246,14 +302,6 @@ fn write_all_until(stream: &UnixStream, mut buf: &[u8], deadline: Instant) -> io
         }
     }
     Ok(())
-}
-
-fn remove_stale_socket(path: &Path) -> anyhow::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("remove stale {}", path.display())),
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -400,3 +448,7 @@ fn set_read_deadline(stream: &UnixStream, deadline: Instant) -> io::Result<()> {
 fn set_write_deadline(stream: &UnixStream, deadline: Instant) -> io::Result<()> {
     stream.set_write_timeout(Some(remaining_timeout(deadline)?))
 }
+
+#[cfg(test)]
+#[path = "socket_tests.rs"]
+mod tests;

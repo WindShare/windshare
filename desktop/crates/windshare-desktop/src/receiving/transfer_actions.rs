@@ -5,23 +5,24 @@ use crate::{
     localization::{Text, language},
     preferences::{DownloadDirectoryError, DownloadDirectorySettings, ReceiveConnectivitySettings},
 };
-use gpui::{Context, PromptButton, PromptLevel, Window};
+use gpui::{App, Context, PromptButton, PromptLevel, Window};
 use std::path::Path;
-use windshare_host::{ReceiveDownloadInput, ReceiveSelection, ReceiveTransferKind};
+use windshare_host::{
+    DiscardIntent, DiscardPrompt, ReceiveDownloadInput, ReceiveSelection, ReceiveTransfer,
+    ReceiveTransferKind,
+};
 
 #[derive(Clone, Copy)]
-enum RedownloadAfterConfirm {
-    Standard,
-    ExplorerEntry,
-    InlinePreview,
+enum DiscardAction {
+    Clear,
+    Redownload(RedownloadOrigin),
 }
 
 #[derive(Clone, Copy)]
-struct RedownloadConfirmContext {
-    restart_reusable_bytes: u64,
-    completed_bytes: u64,
-    published_files: u64,
-    has_checkpoint_conflict: bool,
+enum RedownloadOrigin {
+    Standard,
+    ExplorerEntry,
+    InlinePreview,
 }
 
 impl Desktop {
@@ -56,7 +57,7 @@ impl Desktop {
             )
             .is_some()
         {
-            self.receive_ui.clear_selection();
+            self.clear_receive_selection(cx);
         }
     }
 
@@ -95,9 +96,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_redownload_with_action(
+        self.confirm_discard_action(
             operation_id,
-            RedownloadAfterConfirm::ExplorerEntry,
+            DiscardAction::Redownload(RedownloadOrigin::ExplorerEntry),
             window,
             cx,
         );
@@ -109,9 +110,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_redownload_with_action(
+        self.confirm_discard_action(
             operation_id,
-            RedownloadAfterConfirm::InlinePreview,
+            DiscardAction::Redownload(RedownloadOrigin::InlinePreview),
             window,
             cx,
         );
@@ -221,29 +222,46 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_redownload_with_action(
+        self.confirm_discard_action(
             operation_id,
-            RedownloadAfterConfirm::Standard,
+            DiscardAction::Redownload(RedownloadOrigin::Standard),
             window,
             cx,
         );
     }
 
-    pub fn redownload_native_receive(&self, operation_id: &str, cx: &mut Context<Self>) {
+    fn redownload_native_receive(
+        &self,
+        operation_id: &str,
+        discard: DiscardIntent,
+        cx: &mut Context<Self>,
+    ) {
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| {
-                store.receive_redownload(operation_id, Some(connectivity), cx);
+                store.receive_redownload(operation_id, discard, Some(connectivity), cx);
             });
         }
     }
 
-    fn redownload_confirm_context(
+    pub fn confirm_discard_native_receive(
+        &mut self,
+        operation_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_discard_action(operation_id, DiscardAction::Clear, window, cx);
+    }
+
+    // A scan can finish between rendering a row and clicking it. A vanished
+    // or newly active transfer must not fall through to one-click discard.
+    fn discard_target<'a>(
         &self,
         operation_id: &str,
-        cx: &Context<Self>,
-    ) -> Option<RedownloadConfirmContext> {
+        action: DiscardAction,
+        cx: &'a App,
+    ) -> Option<&'a ReceiveTransfer> {
         let Runtime::Native(session) = &self.runtime else {
             return None;
         };
@@ -252,99 +270,100 @@ impl Desktop {
             .receives
             .iter()
             .find(|transfer| transfer.operation_id == operation_id)
-            .filter(|transfer| transfer.should_confirm_redownload())
-            .map(|transfer| RedownloadConfirmContext {
-                restart_reusable_bytes: transfer.restart_reusable_bytes,
-                completed_bytes: transfer.completed_bytes,
-                published_files: transfer.published_files,
-                has_checkpoint_conflict: transfer.has_checkpoint_conflict(),
+            .filter(|transfer| match action {
+                DiscardAction::Clear => transfer.can_discard,
+                DiscardAction::Redownload(_) => transfer.can_redownload,
             })
     }
 
-    fn execute_redownload_native_receive(
+    fn confirm_discard_action(
         &mut self,
         operation_id: &str,
-        after: RedownloadAfterConfirm,
+        action: DiscardAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match after {
-            RedownloadAfterConfirm::Standard => self.redownload_native_receive(operation_id, cx),
-            RedownloadAfterConfirm::ExplorerEntry => {
-                self.receive_ui.undismiss_dock_transfer(operation_id);
-                self.redownload_native_receive(operation_id, cx);
-                cx.notify();
-            }
-            RedownloadAfterConfirm::InlinePreview => {
-                self.receive_ui.inline_transfer_op = Some(operation_id.to_owned());
-                self.redownload_native_receive(operation_id, cx);
-                self.close_receive_preview_overlay_if_open(window, cx);
-            }
-        }
-    }
-
-    fn confirm_redownload_with_action(
-        &mut self,
-        operation_id: &str,
-        after: RedownloadAfterConfirm,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(confirm) = self.redownload_confirm_context(operation_id, cx) else {
-            self.execute_redownload_native_receive(operation_id, after, window, cx);
+        let Some(transfer) = self.discard_target(operation_id, action, cx) else {
             return;
         };
-        tracing::info!(
-            event = "desktop.receive_redownload_confirm_prompted",
-            operation_id = %operation_id,
-            restart_reusable_bytes = confirm.restart_reusable_bytes,
-            completed_bytes = confirm.completed_bytes,
-            published_files = confirm.published_files,
-            has_checkpoint_conflict = confirm.has_checkpoint_conflict,
-        );
-        let op_id = operation_id.to_owned();
-        Self::confirm_receive_warning(
-            Text::RedownloadConfirmTitle,
-            Text::RedownloadConfirmDetail,
-            Text::RedownloadConfirmAction,
-            window,
-            cx,
-            move |this, window, cx| {
-                this.execute_redownload_native_receive(&op_id, after, window, cx);
-            },
-        );
-    }
-
-    pub fn confirm_discard_native_receive(
-        &mut self,
-        operation_id: &str,
-        has_reusable_progress: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !has_reusable_progress {
-            self.discard_native_receive(operation_id, cx);
-            return;
+        if transfer.should_confirm_discard() {
+            self.prompt_discard_action(operation_id, action, window, cx);
+        } else {
+            // A link already known to be exhausted has no continuation to lose.
+            // The host must never widen a conditional request based on a later state.
+            let target = transfer.receive_operation_id.clone();
+            let intent = if transfer.continuation.cannot_continue_on_link() {
+                DiscardIntent::allow_progress_loss(target)
+            } else {
+                DiscardIntent::if_no_progress(target)
+            };
+            self.execute_discard_action(operation_id, action, intent, window, cx);
         }
-        let op_id = operation_id.to_owned();
-        Self::confirm_receive_warning(
-            Text::DiscardConfirmTitle,
-            Text::DiscardConfirmDetail,
-            Text::DiscardConfirmAction,
-            window,
-            cx,
-            move |this, _, cx| this.discard_native_receive(&op_id, cx),
-        );
     }
 
-    fn confirm_receive_warning(
-        title: Text,
-        detail: Text,
-        action: Text,
+    // A refused discard has already applied its launch origin (dock or preview).
+    // Only retry the disk operation after the user accepts the prompt.
+    pub(crate) fn prompt_refused_discard(
+        &self,
+        row: &ReceiveTransfer,
+        prompt: &DiscardPrompt,
         window: &mut Window,
         cx: &mut Context<Self>,
-        on_confirm: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        let action = match prompt {
+            DiscardPrompt::Clear { .. } => DiscardAction::Clear,
+            DiscardPrompt::Redownload { .. } => {
+                DiscardAction::Redownload(RedownloadOrigin::Standard)
+            }
+        };
+        if self
+            .discard_target(&row.operation_id, action, cx)
+            .is_some_and(|live| {
+                live.receive_operation_id == row.receive_operation_id
+                    && live.discard_prompt.as_ref() == Some(prompt)
+            })
+        {
+            self.prompt_discard_action(&row.operation_id, action, window, cx);
+        }
+    }
+
+    fn prompt_discard_action(
+        &self,
+        operation_id: &str,
+        action: DiscardAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(transfer) = self.discard_target(operation_id, action, cx) else {
+            return;
+        };
+        let (event, title, detail, button) = match action {
+            DiscardAction::Clear => (
+                "desktop.receive_discard_confirm_prompted",
+                Text::DiscardConfirmTitle,
+                Text::DiscardConfirmDetail,
+                Text::DiscardConfirmAction,
+            ),
+            DiscardAction::Redownload(_) => (
+                "desktop.receive_redownload_confirm_prompted",
+                Text::RedownloadConfirmTitle,
+                Text::RedownloadConfirmDetail,
+                Text::RedownloadConfirmAction,
+            ),
+        };
+        let checkpoint_id = transfer.receive_operation_id.clone();
+        tracing::info!(
+            event,
+            operation_id = %operation_id,
+            receive_operation_id = %checkpoint_id,
+            checkpoint_progress = ?transfer.checkpoint_progress,
+            restart_reusable_bytes = transfer.restart_reusable_bytes,
+            unverified_bytes = transfer.unverified_bytes,
+            completed_bytes = transfer.completed_bytes,
+            pending_resume_bytes = transfer.pending_resume_bytes,
+            published_files = transfer.published_files,
+            has_checkpoint_conflict = transfer.has_checkpoint_conflict(),
+        );
         let locale = language(cx);
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -352,23 +371,72 @@ impl Desktop {
             Some(locale.text(detail)),
             &[
                 PromptButton::Cancel(locale.text(Text::Cancel).into()),
-                PromptButton::Other(locale.text(action).into()),
+                PromptButton::Other(locale.text(button).into()),
             ],
             cx,
         );
+        let operation_id = operation_id.to_owned();
         cx.spawn_in(window, async move |view, cx| {
-            if answer.await == Ok(1) {
-                let _ = view.update_in(cx, on_confirm);
+            if answer.await != Ok(1) {
+                return;
             }
+            let _ = view.update_in(cx, |this, window, cx| {
+                // Redownload reuses the row ID for a different disk operation.
+                if this
+                    .discard_target(&operation_id, action, cx)
+                    .is_some_and(|current| current.receive_operation_id == checkpoint_id)
+                {
+                    this.execute_discard_action(
+                        &operation_id,
+                        action,
+                        DiscardIntent::allow_progress_loss(checkpoint_id),
+                        window,
+                        cx,
+                    );
+                }
+            });
         })
         .detach();
     }
 
-    pub fn discard_native_receive(&mut self, operation_id: &str, cx: &mut Context<Self>) {
+    fn execute_discard_action(
+        &mut self,
+        operation_id: &str,
+        action: DiscardAction,
+        discard: DiscardIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            DiscardAction::Clear => self.discard_native_receive(operation_id, discard, cx),
+            DiscardAction::Redownload(RedownloadOrigin::Standard) => {
+                self.redownload_native_receive(operation_id, discard, cx);
+            }
+            DiscardAction::Redownload(RedownloadOrigin::ExplorerEntry) => {
+                self.receive_ui.undismiss_dock_transfer(operation_id);
+                self.redownload_native_receive(operation_id, discard, cx);
+                cx.notify();
+            }
+            DiscardAction::Redownload(RedownloadOrigin::InlinePreview) => {
+                self.receive_ui.inline_transfer_op = Some(operation_id.to_owned());
+                self.redownload_native_receive(operation_id, discard, cx);
+                self.close_receive_preview_overlay_if_open(window, cx);
+            }
+        }
+    }
+
+    fn discard_native_receive(
+        &mut self,
+        operation_id: &str,
+        discard: DiscardIntent,
+        cx: &mut Context<Self>,
+    ) {
         self.receive_ui.clear_pending_resume_for(operation_id);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
-            host.update(cx, |store, cx| store.receive_discard(operation_id, cx));
+            host.update(cx, |store, cx| {
+                store.receive_discard(operation_id, discard, cx)
+            });
         }
     }
 

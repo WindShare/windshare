@@ -3,30 +3,27 @@ import type { SettledTransferJobResult } from '../../transfer/job'
 import { transitionReceiveState, type ReceiveContentWarning, type ReceivePartialReason } from '../../transfer/state'
 import { emitOutputTrace, type OutputTraceSource } from '../diagnostics'
 import type { ReceiveStore } from '../store/database'
-import { maxRangeEnd, type OPFSTargetRecord, type ReceiveFileRecord, type ReceiveTaskRecord } from '../store/types'
-import { hasZipLayout } from '../zip/stored-members'
+import { maxRangeEnd, type OPFSTargetRecord, type ReceiveFileRecord, type ReceiveTaskRecord, type StoredTaskFileSummary } from '../store/types'
+import type { ProgressiveZipWriter } from '../zip/progressive-zip'
 import {
   artifactDownloadMediaType,
   triggerBrowserDownload,
   type BrowserDownloadWindow,
 } from './browser-handoff'
-import { mergeSourceOmittedEntries } from './contract'
+import { mergeSourceOmittedEntries, stoppedShareLifecycle } from './contract'
 
 export type IncompleteOPFSJobStatus = Exclude<SettledTransferJobResult['status'], 'completed'>
 
-export function hasCompletedZipFile(files: readonly ReceiveFileRecord[]): boolean {
-  return files.some(file => file.status === 'completed' && file.zipEntry?.kind !== 'directory')
-}
-
-export function completedZipTailOffset(files: readonly ReceiveFileRecord[]): bigint {
-  let tail = 0n
-  for (const file of files) {
-    if (file.status !== 'completed' || !hasZipLayout(file)) continue
-    // Empty files and directories regenerate headers without reading bytes from the OPFS object.
-    if (file.zipEntry.kind !== 'file' || file.size === 0n) continue
-    if (file.zipEntry.endOffset > tail) tail = file.zipEntry.endOffset
-  }
-  return tail
+export function canSealZip(
+  zip: Pick<ProgressiveZipWriter, 'completedFile'>,
+  singleFileId: string | undefined,
+  result: SettledTransferJobResult,
+): boolean {
+  // Trees need a successful discovery exit. For a single file the committed member proves completeness.
+  if (singleFileId === undefined) return result.status === 'completed'
+  if (zip.completedFile(singleFileId) === undefined) return false
+  return result.status === 'completed' || result.status === 'paused' || result.status === 'stopped' ||
+    (result.status === 'partial' && result.partialReason === 'stopped')
 }
 
 export function readyToSaveLifecycle(
@@ -200,6 +197,7 @@ function handoffCompletedFile(
     emitOutputTrace(input.trace, 'publication', {
       backend: 'origin_private',
       task_id: input.record.taskId,
+      artifact_kind: input.record.artifact.kind,
       transition: 'committed',
       ...(sourceOmittedEntries === undefined ? {} : { source_omitted_entries: String(sourceOmittedEntries) }),
     })
@@ -246,30 +244,25 @@ export function nextOPFSIncompleteLifecycle(
   current: ReceiveTaskRecord['lifecycle'],
   status: IncompleteOPFSJobStatus,
   result: SettledTransferJobResult,
-  input: Readonly<{
-    isZip: boolean
-    retainedBytes: bigint
-    storedCompletedFiles: bigint
-    storedCompletedBytes: bigint
-  }>,
+  input: Readonly<{ isZip: boolean; stored: StoredTaskFileSummary }>,
 ): ReceiveTaskRecord['lifecycle'] {
+  if (result.interruptedOutput?.action === 'retire') return stoppedShareLifecycle(current, 'opfs', input.stored, result)
   const warning = result.contentWarning ?? null
   if (status === 'paused') {
     return transitionReceiveState(current, {
       kind: 'paused',
       reason: result.pauseReason ?? 'user',
-      completedFiles: input.storedCompletedFiles,
-      completedBytes: input.storedCompletedBytes,
-      retainedBytes: input.retainedBytes,
+      completedFiles: input.stored.completedFiles,
+      completedBytes: input.stored.completedBytes,
+      retainedBytes: input.stored.retainedBytes,
       contentWarning: warning,
     })
   }
 
   const failedCount = result.failedFiles + result.failedDirectories
-  const savedFiles = input.storedCompletedFiles
+  const savedFiles = input.stored.completedFiles
   if (input.isZip && savedFiles > 0n) {
-    // Keep completed OPFS ZIP members exportable via zero-copy `buildPartialZipBlob`
-    // instead of sealing in place, which would turn pre-allocated failed slots into dead padding.
+    // Sealing in place would turn pre-allocated failed slots into dead padding in the exported ZIP.
     return transitionReceiveState(current, {
       kind: 'partial',
       reason: resolveOPFSPartialReason(status, result),

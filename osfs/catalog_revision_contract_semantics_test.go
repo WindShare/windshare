@@ -97,6 +97,62 @@ func TestSelectedCatalogSourcePreservesAuthorityAcrossNestedScans(t *testing.T) 
 	}
 }
 
+func TestReopeningFileAfterParentRenamePreservesCatalogEvidence(t *testing.T) {
+	root := t.TempDir()
+	folder := filepath.Join(root, "folder")
+	if err := os.Mkdir(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(folder, "file.bin")
+	if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	source, selected := selectedDirectorySource(t, root, 31)
+	parent := discoverChildDirectoryRecord(t, source, selected, "folder")
+	children := &collectingScanChildren{}
+	if _, err := source.ScanDirectory(t.Context(), catalog.ScanRequest{
+		Directory: parent, Work: &countingScanWork{}, Children: children,
+	}); err != nil || len(children.items) != 1 {
+		t.Fatalf("scan children=%v err=%v", children.items, err)
+	}
+	child := children.items[0]
+	parentID, _ := parent.DirectoryID()
+	record, err := catalog.NewFileNodeRecord(child.FileID, parentID, child.Name,
+		child.SourceReference, child.SourceIdentity, child.VersionCandidate, child.ExpectedSize, child.ModifiedTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revisions, err := source.RevisionSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revisions.Close()
+
+	moved := filepath.Join(root, "moved")
+	if err := os.Rename(folder, moved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := revisions.OpenStable(t.Context(), record); !content.IsRevisionUnavailable(err) {
+		t.Fatalf("missing parent must leave revision unverified: %v", err)
+	}
+	if err := os.Rename(moved, folder); err != nil {
+		t.Fatal(err)
+	}
+	stable, err := revisions.OpenStable(t.Context(), record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(stable.Verify(t.Context()), stable.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := revisions.OpenStable(t.Context(), record); content.RevisionComparisonOf(err) != content.RevisionComparisonMismatch {
+		t.Fatalf("modified source must still reject the original revision: %v", err)
+	}
+}
+
 func TestSelectedCatalogSourceClassifiesFilesystemAndIdentityFailures(t *testing.T) {
 	sentinel := errors.New("injected identity failure")
 	invalidName := filepath.Join(t.TempDir(), "invalid\u200b.bin")
@@ -165,16 +221,13 @@ func TestSelectedCatalogSourceClassifiesFilesystemAndIdentityFailures(t *testing
 		t.Fatal(err)
 	}
 	defer dirHandle.Close()
-	if _, _, _, err := source.scanChild(cancelled, catalog.ScanRequest{}, authority, dirHandle, sourceLocation{}, entries[0]); !errors.Is(err, context.Canceled) {
+	if _, _, _, err := source.scanChild(cancelled, catalog.ScanRequest{}, authority, dirHandle, scanParent{}, entries[0]); !errors.Is(err, context.Canceled) {
 		t.Fatalf("child cancellation error = %v", err)
 	}
-	components := []string{strings.Repeat("a", maxNativeSourcePathBytes-1)}
-	parentLocator, err := NewSourceReference(0, strings.Join(components, "/"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, _, err := source.scanChild(context.Background(), catalog.ScanRequest{}, authority, dirHandle, sourceLocation{path: string(parentLocator.Bytes()[sourceReferenceHeaderBytes:])}, entries[0]); !errors.Is(err, catalog.ErrInvalidPath) {
-		t.Fatalf("expanded child locator error = %v", err)
+	// An invalid ancestor was never eligible for publication. Only individual
+	// children can be skipped without invalidating the parent snapshot.
+	if _, err := newScanParent("root", sourceLocation{path: strings.Repeat("a", catalog.MaxNameBytes+1), depth: 1}); !errors.Is(err, catalog.ErrDirectoryStale) {
+		t.Fatalf("invalid parent path error = %v", err)
 	}
 	closedHandle, err := os.Open(directRoot)
 	if err != nil {

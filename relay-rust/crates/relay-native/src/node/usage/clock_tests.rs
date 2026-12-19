@@ -126,7 +126,7 @@ async fn timeout_backoffs_and_drain_pacing_measure_from_completion() {
         }));
     }
 
-    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = no_jitter_schedule(t0);
 
     // Usage times out at +8s (+10s backoff -> +18s) and Status times out at +16s (+60s -> +76s).
@@ -177,7 +177,7 @@ async fn lookup_cooldown_and_backoff_measure_from_completion_across_slow_awaits(
 
     let t0 = Instant::now();
     let clock = AdvancingClock::new(t0, wall0);
-    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = no_jitter_schedule(t0);
 
     // Initial beat delivers batch 1 (next_usage = +10s) and refreshes status (next_status = +60s).
@@ -256,7 +256,7 @@ async fn inflight_expiring_account_is_not_dropped_by_stale_wall_clock() {
 
     let t0 = Instant::now();
     let clock = AdvancingClock::new(t0, wall_start);
-    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = no_jitter_schedule(t0);
     reporter.step_reports(&mut schedule, &signals, &clock).await;
 
@@ -355,7 +355,7 @@ async fn healthy_housekeeping_and_status_stay_phase_aligned_despite_http_latency
         }));
     }
 
-    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = no_jitter_schedule(t0);
 
     for beat in 0..3u64 {
@@ -397,7 +397,7 @@ async fn slow_usage_crossing_status_deadline_does_not_preempt_housekeeping_flush
 
     let t0 = Instant::now();
     let clock = AdvancingClock::new(t0, wall0);
-    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = ReportSchedule::with_policies(
         t0,
         BackoffPolicy {
@@ -480,7 +480,7 @@ async fn transient_cursor_check_error_still_wakes_usage_after_status_persists_cu
 
     let t0 = Instant::now();
     let clock = AdvancingClock::new(t0, wall0);
-    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = no_jitter_schedule(t0);
 
     // Beat 0: cursor-bootstrap pre-check fails transiently (e.g. SQLITE_BUSY), so
@@ -529,7 +529,7 @@ async fn usage_flushed_while_status_backed_off_waits_for_cursor_without_dropping
 
     let t0 = Instant::now();
     let clock = AdvancingClock::new(t0, wall0);
-    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = no_jitter_schedule(t0);
 
     // Beat 0 (+0s) with an empty outbox stays Idle (not WaitingForCursor); status fails -> +60s.
@@ -626,7 +626,7 @@ async fn lost_reply_duplicate_at_acknowledged_seq_completes_without_quarantine()
 
     let t0 = Instant::now();
     let clock = AdvancingClock::new(t0, wall0);
-    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let mut schedule = no_jitter_schedule(t0);
 
     reporter.step_reports(&mut schedule, &signals, &clock).await;

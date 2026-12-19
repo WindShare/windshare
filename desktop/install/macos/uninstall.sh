@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=installation.sh
 source "$SCRIPT_DIR/installation.sh"
 select_installation uninstall "$@"
 
-peer="$(other_installation)"
 if [[ -d "$SUPPORT" && ! -L "$SUPPORT" && ! -L "$SUPPORT_ROOT" ]]; then
   lock_installation
   if exists "$JOURNAL"; then
@@ -18,11 +17,12 @@ if [[ "$RECORD" != managed ]]; then
   if [[ "$RECORD" == unknown || "$APP_STATE" == unmanaged ]]; then
     fail "Cannot confirm ownership at $APP or $SUPPORT. Existing files preserved."
   fi
+  peer="$(other_installation)"
   if [[ -n "$peer" ]]; then
     if [[ "$MODE" == user ]]; then
-      note="a system installation exists at $peer. Run: sudo \"$0\" --system"
+      note="a system installation exists at $peer. Run: $(installation_command "$SCRIPT_DIR/uninstall.sh" system)"
     else
-      note="a user installation exists at $peer. Run without sudo: \"$0\" --user"
+      note="a user installation exists at $peer. Run without sudo: $(installation_command "$SCRIPT_DIR/uninstall.sh" user)"
     fi
     if [[ "$AUTO" == 1 ]]; then fail "No $MODE installation of WindShare ($CHANNEL) found, but $note"; fi
     echo "Note: $note" >&2
@@ -43,17 +43,8 @@ elif [[ "$CLI_STATE" == unmanaged ]]; then
   echo "Kept existing command at $CLI." >&2
 fi
 
-# The two scopes share one activation per user and channel. A replacement
-# app may still use it, as may an installation in the other scope.
-if [[ "$MODE" == user && -z "$peer" && "$APP_STATE" != unmanaged &&
-      ! -L "$SUPPORT_ROOT/desktop" && ! -L "$SUPPORT_ROOT/desktop/$CHANNEL" ]]; then
-  state_dir="$SUPPORT_ROOT/desktop/$CHANNEL"
-  if regular "$state_dir/supershare"; then
-    rm -f -- "$state_dir/supershare"
-    trace "action=reset_activation"
-    rmdir "$state_dir" "$SUPPORT_ROOT/desktop" 2>/dev/null || true
-  fi
-fi
+# Preferences are shared across channels. SuperShare activation follows the user and channel.
+# Both outlive this installation, so cleanup stops at the receipt and its managed components.
 for file in "${SUPPORT_FILES[@]}" receipt; do rm -f -- "$SUPPORT/$file"; done
 rmdir "$SUPPORT" "$SUPPORT_ROOT" 2>/dev/null || true
 unlock_installation

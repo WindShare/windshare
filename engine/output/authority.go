@@ -83,8 +83,11 @@ const (
 	// OperationCleanupPending reports that retiring the scratch control
 	// directory failed and requires later cleanup.
 	OperationCleanupPending
-	// OperationRetired reports that the scratch control directory has been
-	// removed from disk, even if a trailing handle close failed.
+	// OperationCleanupReview means delivery is unaffected but an unverified
+	// temporary file requires user review before cleanup can finish.
+	OperationCleanupReview
+	// OperationRetired releases the task reservation. Unrelated entries can
+	// remain in the former scratch directory without requiring a retry.
 	OperationRetired
 )
 
@@ -100,16 +103,23 @@ type OperationControl interface {
 	// Retirement reports the on-disk retirement state of this operation's
 	// scratch control directory.
 	Retirement() OperationRetirement
+	// Discard drops unfinished output: it retires the scratch control
+	// directory and, when no files were delivered, best-effort removes a
+	// verified result folder holding only empty directories.
 	Discard(context.Context) error
+	// Retire retires a finished operation's scratch control directory and
+	// keeps every destination entry, including published empty directories.
+	Retire(context.Context) error
 	// NameAdjustments returns a bounded value snapshot of compatible-name
 	// repairs made for this operation. It remains readable after terminal close.
 	NameAdjustments() NameAdjustmentSummary
 }
 
 type Operation struct {
-	Intent       transfer.ReceiveIntent
-	Materializer transfer.DirectTreeMaterializer
-	Control      OperationControl
+	RecoveryScope receivecontract.RecoveryScope
+	Intent        transfer.ReceiveIntent
+	Materializer  transfer.DirectTreeMaterializer
+	Control       OperationControl
 	// Destination is an optional provider-owned display label, never output authority.
 	Destination         string
 	DestinationAdjusted bool
@@ -171,13 +181,23 @@ func (lookup Lookup) Valid() bool {
 	}
 }
 
+// Authority owns one caller-selected destination container across preparation,
+// operation selection/creation, and terminal release. PrepareDestination binds
+// an existing container or preflights a missing creatable destination before
+// connecting; providers that defer directory creation until writing may surface
+// FailureDestinationBinding from SelectOperation or Reservation.Create.
 type Authority interface {
-	BindDestination(context.Context) error
+	// DiscardMatching visits idle checkpoints in the bound destination only.
+	// Each candidate is revalidated under its own lock. Reports are synchronous
+	// and independent of the currently selected operation and of scan errors.
+	DiscardMatching(ctx context.Context, match transfer.RecoveryMatch, report func(transfer.CheckpointDiscard)) error
+	PrepareDestination(context.Context) error
 	SelectOperation(context.Context, transfer.SelectionSpec, receivecontract.OperationSelection) (Lookup, error)
 	Close() error
 }
 type Config struct {
-	Diagnostics diagnostics.Sink
+	RecoveryScope receivecontract.RecoveryScope
+	Diagnostics   diagnostics.Sink
 }
 type Factory interface {
 	NewOutputAuthority(Config) (Authority, error)

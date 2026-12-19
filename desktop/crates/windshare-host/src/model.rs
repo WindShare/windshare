@@ -2,16 +2,18 @@ mod receive;
 mod share;
 pub use receive::ReceiveWireInput;
 pub use receive::{
-    BrowseLoading, ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveCleanupScope, ReceiveConnectivity,
+    BrowseLoading, ConflictPages, DiscardIntent, DiscardPrompt, ReceiveBreadcrumb,
+    ReceiveBrowseInput, ReceiveCheckpointProgress, ReceiveCleanupScope, ReceiveConnectivity,
     ReceiveContentPath, ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind,
     ReceiveItemFailure, ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent,
-    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
-    ReceiveTransferState,
+    ReceiveReviewTarget, ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
+    ReceiveTransferKind, ReceiveTransferState,
 };
 pub use share::{
-    BlockingReason, Completion, CreationBlock, Failure, Outcome, RecoveryAction, RelayAvailability,
-    RelayStatus, SelectedRoot, Selection, SelectionCollision, Share, ShareAuthorization,
-    ShareState, SourceInvalidName, SourceOmission, SourceOmissions, StopReason,
+    BlockingReason, CollisionMembers, Completion, CreationBlock, Failure, Outcome, RecoveryAction,
+    RelayAvailability, RelayStatus, SelectedRoot, Selection, SelectionCollision, Share,
+    ShareAuthorization, ShareState, SiblingConflictKind, SourceInvalidName, SourceOmission,
+    SourceOmissionCause, SourceOmissionReason, SourceOmissions, StopReason,
 };
 
 use crate::Setup;
@@ -273,12 +275,34 @@ impl Model {
             || self.account.as_ref().is_some_and(crate::AccountView::busy)
     }
 
-    /// Returns the active request ID only while a registration command is in flight.
+    /// A completed command can still be waiting for the account file. Check
+    /// both receipts so a later unrelated read error cannot revive a seen result.
+    pub fn unresolved_login_id(&self) -> Option<&str> {
+        match &self.account_request {
+            crate::AccountRequest::Pending {
+                id,
+                action: crate::AccountAction::Login,
+            } => Some(id),
+            crate::AccountRequest::Failed { id, error } if error.awaits_login_readback() => self
+                .account
+                .as_ref()?
+                .command_feedback(id, error)?
+                .awaits_login_readback()
+                .then_some(id),
+            _ => None,
+        }
+    }
+
+    /// A request for another code can also recover an already issued registration.
     pub const fn in_flight_registration_id(&self) -> Option<&str> {
         match &self.account_request {
             crate::AccountRequest::Pending {
                 id,
-                action: crate::AccountAction::Register,
+                action:
+                    crate::AccountAction::Register
+                    | crate::AccountAction::Email
+                    | crate::AccountAction::Verify
+                    | crate::AccountAction::Resume,
             } => Some(id.as_str()),
             _ => None,
         }
@@ -475,7 +499,7 @@ impl Model {
                 crate::SetupRequestKind::Configure | crate::SetupRequestKind::Guest
             );
         }
-        self.setup.unfinished()
+        (self.setup.unfinished() || self.setup.revocation_pending())
             && !matches!(self.setup, Setup::Cancelling { .. })
             && self.setup.context().is_some_and(|ctx| ctx.id == setup_id)
     }
@@ -602,8 +626,11 @@ impl Model {
         };
         match &operation.outcome {
             crate::AccountOutcome::Running => {}
-            crate::AccountOutcome::Succeeded => {
-                self.account_request = crate::AccountRequest::Succeeded { id: id.clone() };
+            crate::AccountOutcome::Succeeded { completed } => {
+                self.account_request = crate::AccountRequest::Succeeded {
+                    id: id.clone(),
+                    completed: *completed,
+                };
             }
             crate::AccountOutcome::Failed { error } => {
                 self.account_request = crate::AccountRequest::Failed {
@@ -663,7 +690,11 @@ impl Model {
                         crate::SetupRequestKind::Guest,
                     )
                     | (
-                        Setup::CancelFailed { .. },
+                        Setup::CancelFailed { .. }
+                        | Setup::Failed {
+                            recovery: Some(crate::SetupRecovery::Revoke),
+                            ..
+                        },
                         crate::SetupRequestKind::Cancel { acknowledged: true },
                     ) => true,
                     _ => false,

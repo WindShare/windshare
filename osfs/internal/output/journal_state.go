@@ -18,6 +18,7 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const (
@@ -26,7 +27,8 @@ const (
 	journalMaxLineBytes            = 4 << 20
 	stageFingerprintBytes          = sha256.Size
 	journalLifecycleActive         = "active"
-	journalLifecycleCleanupPending = "cleanup_pending"
+	journalLifecycleRetirePending  = "retire_pending"
+	journalLifecycleDiscardPending = "discard_pending"
 	journalLifecycleAttn           = "attention"
 )
 
@@ -39,12 +41,15 @@ type journalRecord struct {
 	Kind string `json:"k"`
 
 	// Meta record ("meta")
-	Intent          json.RawMessage `json:"intent,omitempty"`
-	SelectionDigest string          `json:"sel,omitempty"`
-	Redownload      bool            `json:"redl,omitempty"`
-	Lifecycle       string          `json:"life,omitempty"`
-	Attention       string          `json:"attn,omitempty"`
-	StateGen        uint64          `json:"sgen,omitempty"`
+	RecoveryScope   receivecontract.RecoveryScope `json:"scope,omitzero"`
+	Intent          json.RawMessage               `json:"intent,omitempty"`
+	SelectionDigest string                        `json:"sel,omitempty"`
+	Redownload      bool                          `json:"redl,omitempty"`
+	ResultRoot      resultRootIdentity            `json:"result_root,omitzero"`
+	Lifecycle       string                        `json:"life,omitempty"`
+	Attention       string                        `json:"attn,omitempty"`
+	StateGen        uint64                        `json:"sgen,omitempty"`
+	Delivery        *DeliverySummary              `json:"delivery,omitempty"`
 
 	// Name mapping record ("name")
 	LogicalPath       string `json:"lpath,omitempty"`
@@ -52,17 +57,21 @@ type journalRecord struct {
 	Attempt           uint32 `json:"att,omitempty"`
 	Directory         bool   `json:"dir,omitempty"`
 
-	// File state records ("partial", "publishing", "delivered", "retired")
-	FileID        string          `json:"fid,omitempty"`
-	Path          string          `json:"path,omitempty"`
-	Revision      string          `json:"rev,omitempty"`
-	Metadata      string          `json:"meta,omitempty"`
-	ExactSize     uint64          `json:"size,omitempty"`
-	PartName      string          `json:"part,omitempty"`
-	Ranges        []content.Range `json:"ranges,omitempty"`
-	CheckpointGen uint64          `json:"cgen,omitempty"`
-	BlockedReason uint16          `json:"blk,omitempty"`
-	Fingerprint   string          `json:"fp,omitempty"`
+	// File state records ("partial", "publishing", "guard", "collision", "delivered", "retired", "scratch", "unlinked", "writer")
+	FileID              string          `json:"fid,omitempty"`
+	Path                string          `json:"path,omitempty"`
+	Revision            string          `json:"rev,omitempty"`
+	Metadata            string          `json:"meta,omitempty"`
+	ExactSize           uint64          `json:"size,omitempty"`
+	PartName            string          `json:"part,omitempty"`
+	Ranges              []content.Range `json:"ranges,omitempty"`
+	CheckpointGen       uint64          `json:"cgen,omitempty"`
+	BlockedReason       uint16          `json:"blk,omitempty"`
+	Fingerprint         string          `json:"fp,omitempty"`
+	PublicationIdentity nativeObjectID  `json:"pub_id,omitempty"`
+	StageIdentity       nativeObjectID  `json:"stage_id,omitempty"`
+	ClosedExtent        *uint64         `json:"closed_extent,omitempty"`
+	ExtentLimit         uint64          `json:"extent_limit,omitempty"`
 }
 
 // taskHeader holds the immutable creation fields persisted on the first record
@@ -70,21 +79,62 @@ type journalRecord struct {
 // fields (Lifecycle, Attention, StateGen) can be updated by later records and
 // are excluded here so header-only readers cannot observe stale state.
 type taskHeader struct {
+	RecoveryScope   receivecontract.RecoveryScope
+	ResultRoot      resultRootIdentity
 	Intent          transfer.ReceiveIntent
 	SelectionDigest [transfer.SelectionSpecDigestBytes]byte
 	Redownload      bool
+	// CleanupOnly is set only by a terminal journal rewrite. A later
+	// attention change cannot restore its reservation.
+	CleanupOnly bool
+}
+
+// Presence records successful output finalization, including empty trees.
+// Source omissions can still make the user's selection incomplete.
+type DeliverySummary struct {
+	Files                uint64 `json:"files"`
+	Bytes                uint64 `json:"bytes"`
+	SourceOmittedEntries uint64 `json:"omitted,omitempty"`
+	CountersExact        bool   `json:"exact"`
 }
 
 type taskMeta struct {
-	Intent          transfer.ReceiveIntent
-	SelectionDigest [transfer.SelectionSpecDigestBytes]byte
-	Redownload      bool
-	Lifecycle       string
-	Attention       AttentionReason
-	StateGen        uint64
+	taskHeader
+	Delivery  *DeliverySummary
+	Lifecycle string
+	Attention AttentionReason
+	StateGen  uint64
+}
+
+func validJournalLifecycle(lifecycle string) bool {
+	switch lifecycle {
+	case journalLifecycleActive, journalLifecycleRetirePending, journalLifecycleDiscardPending, journalLifecycleAttn:
+		return true
+	default:
+		return false
+	}
+}
+
+func (meta taskMeta) cleanupPending() bool {
+	return meta.Lifecycle == journalLifecycleRetirePending || meta.Lifecycle == journalLifecycleDiscardPending
+}
+
+func (meta taskMeta) cleanupAttention() AttentionReason {
+	if meta.Attention == AttentionUnclaimed {
+		return AttentionUnclaimed
+	}
+	return AttentionCleanup
+}
+
+// preservesResultRoot reports a completed or finished operation whose pending
+// scratch cleanup must never prune delivered destination directories.
+func (meta taskMeta) preservesResultRoot() bool {
+	return meta.Lifecycle == journalLifecycleRetirePending
 }
 
 type partialEntry struct {
+	ClosedExtent  *uint64
+	StageIdentity nativeObjectID
 	FileID        catalog.FileID
 	Path          string
 	Revision      content.FileRevision
@@ -97,19 +147,33 @@ type partialEntry struct {
 	Fingerprint   [stageFingerprintBytes]byte
 }
 
+func (p partialEntry) validExtent(extent *uint64) bool {
+	// Sparse checkpoints can extend past a gap that the writer cannot claim.
+	return (extent == nil || *extent <= p.ExactSize) && maxRangeEnd(p.Ranges) <= p.ExactSize
+}
+
+func newPartialEntry(binding transfer.MaterializedFileBinding, path, partName string) partialEntry {
+	desc := binding.Descriptor()
+	return partialEntry{
+		FileID: desc.FileID(), Path: path, PartName: partName,
+		Revision: desc.FileRevision(), Metadata: desc.SourceMetadata(), ExactSize: desc.ExactSize(),
+	}
+}
+
 // publishingEntry records a completed staged file just before its no-replace
 // rename so restart recovery can reconcile a lost delivery receipt without
 // re-downloading or overwriting a foreign destination file.
 type publishingEntry struct {
-	FileID        catalog.FileID
-	Path          string
-	Revision      content.FileRevision
-	Metadata      content.SourceMetadata
-	ExactSize     uint64
-	PartName      string
-	CheckpointGen uint64
-	BlockedReason transfer.ItemBlockReason
-	Fingerprint   [stageFingerprintBytes]byte
+	FileID              catalog.FileID
+	Path                string
+	Revision            content.FileRevision
+	Metadata            content.SourceMetadata
+	ExactSize           uint64
+	PartName            string
+	CheckpointGen       uint64
+	BlockedReason       transfer.ItemBlockReason
+	Fingerprint         [stageFingerprintBytes]byte
+	PublicationIdentity nativeObjectID
 }
 
 type deliveredEntry struct {
@@ -123,6 +187,9 @@ type journalState struct {
 	hasMeta    bool
 	meta       taskMeta
 	names      map[string]NameMapping
+	guards     map[string]stageGuard
+	collisions map[string]catalog.FileID
+	scratch    map[string]scratchClaim
 	partials   map[string]partialEntry
 	publishing map[string]publishingEntry
 	delivered  map[string]deliveredEntry
@@ -133,6 +200,7 @@ type journalState struct {
 func newJournalState() journalState {
 	return journalState{
 		names:      make(map[string]NameMapping),
+		guards:     make(map[string]stageGuard),
 		partials:   make(map[string]partialEntry),
 		publishing: make(map[string]publishingEntry),
 		delivered:  make(map[string]deliveredEntry),
@@ -145,6 +213,46 @@ func (s *journalState) apply(rec journalRecord) error {
 		return s.applyMeta(rec)
 	case "name":
 		return s.applyName(rec)
+	case "collision_resolved":
+		delete(s.collisions, rec.Path)
+		return nil
+	case "collision":
+		id, err := decodeID16[catalog.FileID](rec.FileID)
+		path, pathErr := receivecontract.CanonicalResultPath(rec.Path)
+		if err != nil || id.IsZero() || pathErr != nil || path == "" || path != rec.Path {
+			return fmt.Errorf("%w: invalid destination collision", errJournalCorrupt)
+		}
+		if s.collisions == nil {
+			s.collisions = make(map[string]catalog.FileID)
+		}
+		s.collisions[path] = id
+		return nil
+	case "guard":
+		id, err := decodeID16[catalog.FileID](rec.FileID)
+		reason := transfer.ItemBlockReason(rec.BlockedReason)
+		if err != nil || rec.Path == "" || rec.PartName == "" || rec.Fingerprint != "" || len(rec.Ranges) != 0 ||
+			rec.CheckpointGen != 0 || rec.StageIdentity != "" || rec.PublicationIdentity != "" ||
+			(reason != 0 && reason != transfer.ItemBlockOwnedObjectUnknown && reason != transfer.ItemBlockPublicationAmbiguous &&
+				reason != transfer.ItemBlockCheckpointInvalid) {
+			return fmt.Errorf("%w: invalid stage guard", errJournalCorrupt)
+		}
+		delete(s.scratch, rec.PartName)
+		delete(s.collisions, rec.Path)
+		s.guards[rec.Path] = stageGuard{FileID: id, Path: rec.Path, PartName: rec.PartName, Reason: reason}
+		return nil
+	case "scratch":
+		return s.applyScratch(rec)
+	case "writer":
+		p, ok := s.partials[rec.Path]
+		if !ok || rec.PartName != p.PartName || !p.validExtent(rec.ClosedExtent) {
+			return errJournalCorrupt
+		}
+		p.ClosedExtent = rec.ClosedExtent
+		s.partials[rec.Path] = p
+		return nil
+	case "unlinked":
+		delete(s.scratch, rec.PartName)
+		return nil
 	case "partial":
 		return s.applyPartial(rec)
 	case "publishing":
@@ -152,12 +260,32 @@ func (s *journalState) apply(rec journalRecord) error {
 	case "delivered":
 		return s.applyDelivered(rec)
 	case "retired":
+		s.replaceStage(rec.Path, rec.PartName)
+		delete(s.collisions, rec.Path)
+		delete(s.guards, rec.Path)
 		delete(s.partials, rec.Path)
 		delete(s.publishing, rec.Path)
 		return nil
 	default:
 		return fmt.Errorf("%w: unknown record kind %q", errJournalCorrupt, rec.Kind)
 	}
+}
+
+// The chosen evidence is immutable. Reject mixed or absent methods rather
+// than letting a damaged header silently downgrade a directory reservation.
+func (id resultRootIdentity) validFor(kind receivecontract.ContainerEntryKind) bool {
+	switch kind {
+	case receivecontract.ContainerEntrySingleFile:
+		return id == (resultRootIdentity{})
+	case receivecontract.ContainerEntryResultRoot:
+		switch id.Method {
+		case rootByNativeID:
+			return id.NativeID.Valid()
+		case rootByMarker, rootByReservation:
+			return id.NativeID == ""
+		}
+	}
+	return false
 }
 
 func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
@@ -168,18 +296,23 @@ func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
 	if err := json.Unmarshal(rec.Intent, &intent); err != nil {
 		return taskHeader{}, fmt.Errorf("%w: decode intent: %w", errJournalCorrupt, err)
 	}
+	res, _ := intent.MaterializationPlan().DestinationReservation()
+	if !rec.ResultRoot.validFor(res.EntryKind()) {
+		return taskHeader{}, fmt.Errorf("%w: invalid result root identity", errJournalCorrupt)
+	}
 	return taskHeader{
+		RecoveryScope:   rec.RecoveryScope,
+		ResultRoot:      rec.ResultRoot,
 		Intent:          intent,
 		SelectionDigest: intent.SelectionSpec().Digest(),
 		Redownload:      rec.Redownload,
+		CleanupOnly:     rec.Lifecycle == journalLifecycleRetirePending && rec.Attention == string(AttentionUnclaimed),
 	}, nil
 }
 
 func (s *journalState) applyMeta(rec journalRecord) error {
 	if len(rec.Intent) > 0 {
-		// Creation fields (Intent, SelectionDigest, Redownload) are immutable
-		// once established on the first record so header-only scans and full
-		// replays can never disagree about operation identity or reservations.
+		// Header-only scans and full replays must agree about ownership.
 		if s.hasMeta {
 			return fmt.Errorf("%w: duplicate meta intent", errJournalCorrupt)
 		}
@@ -187,13 +320,23 @@ func (s *journalState) applyMeta(rec journalRecord) error {
 		if err != nil {
 			return err
 		}
-		s.meta.Intent = header.Intent
-		s.meta.SelectionDigest = header.SelectionDigest
-		s.meta.Redownload = header.Redownload
+		s.meta.taskHeader = header
 		s.hasMeta = true
 	}
 	if rec.Lifecycle != "" {
+		if !validJournalLifecycle(rec.Lifecycle) {
+			return fmt.Errorf("%w: invalid lifecycle %q", errJournalCorrupt, rec.Lifecycle)
+		}
 		s.meta.Lifecycle = rec.Lifecycle
+	}
+	if rec.Delivery != nil {
+		if s.meta.Delivery != nil && *rec.Delivery != *s.meta.Delivery {
+			return fmt.Errorf("%w: conflicting delivery summary", errJournalCorrupt)
+		}
+		s.meta.Delivery = rec.Delivery
+	}
+	if s.meta.Delivery != nil && !s.meta.preservesResultRoot() {
+		return fmt.Errorf("%w: delivery outside tree retirement", errJournalCorrupt)
 	}
 	s.meta.Attention = AttentionReason(rec.Attention)
 	if rec.StateGen > 0 {
@@ -239,8 +382,9 @@ func (s *journalState) applyPartial(rec journalRecord) error {
 	if len(rec.Ranges) > 0 && fp == ([stageFingerprintBytes]byte{}) {
 		return fmt.Errorf("%w: partial record missing stage fingerprint", errJournalCorrupt)
 	}
-	delete(s.publishing, rec.Path)
-	s.partials[rec.Path] = partialEntry{
+	entry := partialEntry{
+		ClosedExtent:  rec.ClosedExtent,
+		StageIdentity: rec.StageIdentity,
 		FileID:        fid,
 		Path:          rec.Path,
 		Revision:      rev,
@@ -252,6 +396,21 @@ func (s *journalState) applyPartial(rec journalRecord) error {
 		BlockedReason: transfer.ItemBlockReason(rec.BlockedReason),
 		Fingerprint:   fp,
 	}
+	if rec.PublicationIdentity != "" {
+		return fmt.Errorf("%w: partial record with publication identity", errJournalCorrupt)
+	}
+	if !entry.validExtent(rec.ClosedExtent) {
+		return fmt.Errorf("%w: invalid closed extent", errJournalCorrupt)
+	}
+	if rec.CheckpointGen == 0 || (rec.StageIdentity != "" && !rec.StageIdentity.Valid()) ||
+		(entry.BlockedReason != 0 && entry.BlockedReason != transfer.ItemBlockRevisionConflict) {
+		return fmt.Errorf("%w: invalid partial evidence", errJournalCorrupt)
+	}
+	s.replaceStage(rec.Path, rec.PartName)
+	delete(s.collisions, rec.Path)
+	delete(s.guards, rec.Path)
+	delete(s.publishing, rec.Path)
+	s.partials[rec.Path] = entry
 	return nil
 }
 
@@ -264,20 +423,27 @@ func (s *journalState) applyPublishing(rec journalRecord) error {
 	if err != nil {
 		return err
 	}
-	if rec.Path == "" || rec.PartName == "" || rec.CheckpointGen == 0 {
+	reason := transfer.ItemBlockReason(rec.BlockedReason)
+	if rec.Path == "" || rec.PartName == "" || rec.CheckpointGen == 0 || rec.StageIdentity != "" || len(rec.Ranges) != 0 ||
+		(reason != 0 && reason != transfer.ItemBlockRevisionConflict && reason != transfer.ItemBlockPublicationAmbiguous) ||
+		(rec.PublicationIdentity != "" && !rec.PublicationIdentity.Valid()) {
 		return fmt.Errorf("%w: invalid publishing record", errJournalCorrupt)
 	}
+	s.replaceStage(rec.Path, rec.PartName)
+	delete(s.collisions, rec.Path)
+	delete(s.guards, rec.Path)
 	delete(s.partials, rec.Path)
 	s.publishing[rec.Path] = publishingEntry{
-		FileID:        fid,
-		Path:          rec.Path,
-		Revision:      rev,
-		Metadata:      meta,
-		ExactSize:     rec.ExactSize,
-		PartName:      rec.PartName,
-		CheckpointGen: rec.CheckpointGen,
-		BlockedReason: transfer.ItemBlockReason(rec.BlockedReason),
-		Fingerprint:   fp,
+		FileID:              fid,
+		Path:                rec.Path,
+		Revision:            rev,
+		Metadata:            meta,
+		ExactSize:           rec.ExactSize,
+		PartName:            rec.PartName,
+		CheckpointGen:       rec.CheckpointGen,
+		BlockedReason:       reason,
+		Fingerprint:         fp,
+		PublicationIdentity: rec.PublicationIdentity,
 	}
 	return nil
 }
@@ -294,6 +460,15 @@ func (s *journalState) applyDelivered(rec journalRecord) error {
 	if rec.Path == "" {
 		return fmt.Errorf("%w: invalid delivered record", errJournalCorrupt)
 	}
+	// A one-shot writer can publish at a logical path whose old partial
+	// failed verification. The receipt only consumes its own publication.
+	if p, ok := s.partials[rec.Path]; ok {
+		if _, guarded := s.guards[rec.Path]; !guarded {
+			s.retainScratch(p.PartName, p.claim())
+		}
+	}
+	delete(s.collisions, rec.Path)
+	delete(s.guards, rec.Path)
 	delete(s.partials, rec.Path)
 	delete(s.publishing, rec.Path)
 	s.delivered[rec.Path] = deliveredEntry{
@@ -357,6 +532,7 @@ func metaToRecord(meta taskMeta, includeIntent bool) (journalRecord, error) {
 		Lifecycle: meta.Lifecycle,
 		Attention: string(meta.Attention),
 		StateGen:  meta.StateGen,
+		Delivery:  meta.Delivery,
 	}
 	if includeIntent {
 		encoded, err := json.Marshal(meta.Intent)
@@ -365,7 +541,9 @@ func metaToRecord(meta taskMeta, includeIntent bool) (journalRecord, error) {
 		}
 		rec.Intent = encoded
 		rec.SelectionDigest = hex.EncodeToString(meta.SelectionDigest[:])
+		rec.RecoveryScope = meta.RecoveryScope
 		rec.Redownload = meta.Redownload
+		rec.ResultRoot = meta.ResultRoot
 	}
 	return rec, nil
 }
@@ -391,6 +569,8 @@ func partialToRecord(entry partialEntry) journalRecord {
 	}
 	return journalRecord{
 		Kind:          "partial",
+		ClosedExtent:  entry.ClosedExtent,
+		StageIdentity: entry.StageIdentity,
 		FileID:        hex.EncodeToString(entry.FileID.Bytes()),
 		Path:          entry.Path,
 		Revision:      hex.EncodeToString(entry.Revision.Bytes()),
@@ -410,16 +590,17 @@ func publishingToRecord(entry publishingEntry) journalRecord {
 		metaHex = hex.EncodeToString(entry.Metadata.Bytes())
 	}
 	return journalRecord{
-		Kind:          "publishing",
-		FileID:        hex.EncodeToString(entry.FileID.Bytes()),
-		Path:          entry.Path,
-		Revision:      hex.EncodeToString(entry.Revision.Bytes()),
-		Metadata:      metaHex,
-		ExactSize:     entry.ExactSize,
-		PartName:      entry.PartName,
-		CheckpointGen: entry.CheckpointGen,
-		BlockedReason: uint16(entry.BlockedReason),
-		Fingerprint:   hex.EncodeToString(entry.Fingerprint[:]),
+		Kind:                "publishing",
+		FileID:              hex.EncodeToString(entry.FileID.Bytes()),
+		Path:                entry.Path,
+		Revision:            hex.EncodeToString(entry.Revision.Bytes()),
+		Metadata:            metaHex,
+		ExactSize:           entry.ExactSize,
+		PartName:            entry.PartName,
+		PublicationIdentity: entry.PublicationIdentity,
+		CheckpointGen:       entry.CheckpointGen,
+		BlockedReason:       uint16(entry.BlockedReason),
+		Fingerprint:         hex.EncodeToString(entry.Fingerprint[:]),
 	}
 }
 
@@ -502,13 +683,16 @@ func readBoundedJournalLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 // replaying file-level progress entries. Callers that need mutable lifecycle
 // state, full integrity validation, or per-file checkpoints must use
 // readJournalState.
-func readJournalHeader(opDir *Dir) (taskHeader, error) {
-	f, err := openJournalHeaderFile(opDir)
+func readJournalHeader(opDir *containerfs.Dir) (taskHeader, error) {
+	f, err := containerfs.OpenChildFileRetry(opDir, journalFileName, os.O_RDONLY, 0, containerfs.OpenRetryShort)
 	if err != nil {
 		return taskHeader{}, err
 	}
 	defer f.Close()
+	return decodeJournalHeader(f)
+}
 
+func decodeJournalHeader(f io.Reader) (taskHeader, error) {
 	// Bound total bytes read so a corrupt file without a newline or padded with
 	// leading blank lines cannot force unbounded work during directory-wide scans.
 	reader := bufio.NewReaderSize(io.LimitReader(f, journalMaxLineBytes+1), journalHeaderReadBufferBytes)
@@ -539,7 +723,7 @@ func readJournalHeader(opDir *Dir) (taskHeader, error) {
 // enforces that its OperationID matches the enclosing scratch directory name.
 // Binding directory identity and journal OperationID together ensures each
 // per-directory task.lock protects only its own public output reservation.
-func readVerifiedJournalHeader(opDir *Dir, expectedOpID receivecontract.OperationID) (taskHeader, error) {
+func readVerifiedJournalHeader(opDir *containerfs.Dir, expectedOpID receivecontract.OperationID) (taskHeader, error) {
 	header, err := readJournalHeader(opDir)
 	if err != nil {
 		return taskHeader{}, err
@@ -555,8 +739,8 @@ func readVerifiedJournalHeader(opDir *Dir, expectedOpID receivecontract.Operatio
 // mid-write crash, even if the JSON payload and CRC happen to be intact) are
 // treated as an uncommitted torn tail to be truncated before appending.
 // Corruption in earlier lines or a missing meta header returns errJournalCorrupt.
-func readJournalState(opDir *Dir) (journalState, int64, error) {
-	f, err := openChildFile(opDir, journalFileName, os.O_RDONLY, 0)
+func readJournalState(opDir *containerfs.Dir) (journalState, int64, error) {
+	f, err := containerfs.OpenChildFile(opDir, journalFileName, os.O_RDONLY, 0)
 	if err != nil {
 		return newJournalState(), 0, err
 	}

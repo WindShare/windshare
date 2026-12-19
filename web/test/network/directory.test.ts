@@ -98,6 +98,7 @@ describe('root-authorized network directory', () => {
       },
     })
     directories.push(directory)
+    directory.startUpdates()
     await entered
     const target = directory.refresh(['jp1'])
     release(new Response(envelope('removed')))
@@ -125,7 +126,7 @@ describe('root-authorized network directory', () => {
     const known = 'https://explicit.example'
     const candidates = resolveLinkRelays({ ...key, relays: [known], nodeAliases: ['jp1', 'missing'] }, directory)
     expect(candidates.bases).toContain(known)
-    await directory.ready
+    await directory.localVerification
     expect(candidates.bases).toEqual([known, 'https://jp1.example'])
     expect(candidates.expanding).toBe(true)
     finish(new Response(envelope('new_generation')))
@@ -141,7 +142,7 @@ describe('root-authorized network directory', () => {
     const publishedGenerations: number[] = []
     directory.observeSnapshot(() => publishedGenerations.push(directory.snapshot!.cursor.generation))
 
-    await directory.ready
+    await directory.localVerification
     expect(publishedGenerations).toEqual([2])
   })
   it('resolves an alias-only link and keeps refreshing when IndexedDB access is denied', async () => {
@@ -173,7 +174,7 @@ describe('root-authorized network directory', () => {
     })
     directories.push(directory)
 
-    await expect(directory.ready).rejects.toBe(failure)
+    await expect(directory.localVerification).rejects.toBe(failure)
     await expect(directory.refresh()).rejects.toBe(failure)
     expect(directory.snapshot).toBeUndefined()
     expect(fetch).not.toHaveBeenCalled()
@@ -220,9 +221,11 @@ describe('root-authorized network directory', () => {
     })).toThrow('Too many network mirrors')
 
     const requests: string[] = []
+    const cache = new MemoryDirectoryCache()
+    const load = vi.spyOn(cache, 'load')
     const network = new BuiltinNetwork(undefined, {
       directory: {
-        cache: new MemoryDirectoryCache(),
+        cache,
         origin: 'https://self-hosted.example',
         fetch: async input => {
           requests.push(String(input))
@@ -230,16 +233,17 @@ describe('root-authorized network directory', () => {
         },
       },
     })
-    let report: { close(): void } | undefined
     try {
       const key = await encodeSuite02CapabilityKey(new Uint8Array(16), new Uint8Array(16))
-      const resolved = network.resolve({ ...key, relays: [], nodeAliases: ['missing-node'] })
-      report = resolved.report
-      await expect(resolved.candidates.all()).rejects.toThrow()
+      const selfHosted = network.resolve({ ...key, relays: ['https://self-hosted.example'], nodeAliases: [] })
+      expect(await selfHosted.all()).toEqual(['https://self-hosted.example'])
+      expect(load).not.toHaveBeenCalled()
+      expect(requests).toEqual([])
+      const candidates = network.resolve({ ...key, relays: [], nodeAliases: ['missing-node'] })
+      await expect(candidates.all()).rejects.toThrow()
       expect(requests.length).toBeGreaterThanOrEqual(2)
       expect(requests.every(url => !url.toLowerCase().includes('github.com'))).toBe(true)
     } finally {
-      report?.close()
       network.close()
     }
   })

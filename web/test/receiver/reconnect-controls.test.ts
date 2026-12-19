@@ -31,7 +31,10 @@ function fixture(budget = new GenerationRecoveryBudget()) {
 }
 
 describe('reconnect control admission', () => {
-  it('rebuilds from the independent relay after the official relay denies access', async () => {
+  it.each([
+    { code: RELAY_ERROR.accessDenied, report: {} },
+    { code: RELAY_ERROR.stopped, report: { relayReport: 'partial-stop', manualRetry: 'recheck-stop' } },
+  ])('rebuilds from the independent relay after official relay rejection $code', async ({ code, report }) => {
     vi.useFakeTimers()
     vi.setSystemTime(0)
     const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
@@ -42,8 +45,8 @@ describe('reconnect control admission', () => {
     const relay = new TrackedRelay(1)
     const nextRelay = new TrackedRelay(1)
     const dial = vi.fn(async (base: string) => {
-      if (base === official) throw new RelayReceiverError('Access denied', { relayError: {
-        code: RELAY_ERROR.accessDenied, retryAfterMilliseconds: 0,
+      if (base === official) throw new RelayReceiverError('Relay rejected', { relayError: {
+        code, retryAfterMilliseconds: 0,
       } })
       if (Date.now() < 1_000) throw new RelayReceiverError('Share is starting', { relayError: {
         code: RELAY_ERROR.starting, retryAfterMilliseconds: 250,
@@ -71,17 +74,84 @@ describe('reconnect control admission', () => {
       session.detach(1)
       await vi.advanceTimersByTimeAsync(0)
       expect(states.at(-1)).toEqual({ kind: 'reconnecting', activity: {
-        kind: 'waiting', reason: 'backoff', retryAt: 250,
+        kind: 'waiting', reason: 'backoff', retryAt: 250, ...report,
       } })
       supervisor.requestReconnect()
       await vi.advanceTimersByTimeAsync(249)
-      expect(states.at(-1)).toEqual({ kind: 'reconnecting', activity: { kind: 'connecting' } })
-      expect(dial.mock.calls.map(([base]) => base)).toEqual([official, independent])
+      const stopped = code === RELAY_ERROR.stopped
+      expect(states.at(-1)).toEqual({ kind: 'reconnecting', activity: stopped
+        ? { kind: 'waiting', reason: 'backoff', retryAt: 250, ...report }
+        : { kind: 'connecting' } })
+      expect(dial.mock.calls.map(([base]) => base)).toEqual(stopped
+        ? [official, independent, official] : [official, independent])
       await vi.advanceTimersByTimeAsync(751)
       expect(states.at(-1)).toEqual({ kind: 'connected' })
       expect(states.some(state => state.kind === 'reconnecting' && state.activity.kind === 'waiting' && state.activity.reason === 'server')).toBe(false)
       expect(supervisor.generationId).toBe(2)
-      expect(dial.mock.calls.filter(([base]) => base === official)).toHaveLength(1)
+      expect(dial.mock.calls.filter(([base]) => base === official)).toHaveLength(code === RELAY_ERROR.stopped ? 2 : 1)
+    } finally { await supervisor.close() }
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each([
+    { pressure: 'last attempt', clicks: [1_000], expectedProbes: 0 },
+    { pressure: 'last handshake allowance', clicks: [1_000], expectedProbes: 0 },
+    { pressure: 'repeated clicks', clicks: [1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000], expectedProbes: 6 },
+    { pressure: 'late rejection', clicks: [29_990], expectedProbes: 1 },
+    { pressure: 'stalled probe', clicks: [1_000], expectedProbes: 1 },
+  ])('protects the scheduled reconnect during a stop recheck under $pressure', async ({ pressure, clicks, expectedProbes }) => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+    const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
+    const budget = new GenerationRecoveryBudget()
+    if (pressure === 'last attempt') {
+      for (let i = 0; i < 6; i++) budget.reserve(0).finish(0)
+    }
+    if (pressure === 'last handshake allowance') {
+      const spent = Array.from({ length: 3 }, () => budget.reserve(0))
+      vi.setSystemTime(45_000)
+      for (const reservation of spent) reservation.finish(clock.now())
+    }
+    const start = clock.now()
+    const busy = 'https://relay.example'
+    const stopped = 'https://stopped.example'
+    const share = descriptor()
+    const session = new FakeSession([1])
+    const relay = new TrackedRelay(1)
+    const dials: [string, number][] = []
+    const factory = new BrowserSessionFactory({
+      relayRecovery: new RelayRecovery([busy, stopped], clock),
+      capability: { suite: 2, readSecret: identity(1), pkHash: identity(2),
+        shareIdRaw: new Uint8Array(12), shareId: 'share' },
+      descriptor: share, descriptorObject: relay.connection.descriptorObject,
+      dialRelay: async base => {
+        const elapsed = clock.now() - start
+        dials.push([base, elapsed])
+        if (base === busy && elapsed >= 30_000) return new TrackedRelay(1).connection
+        if (base === stopped && elapsed > 0 && pressure === 'stalled probe') return new Promise<never>(() => undefined)
+        throw new RelayReceiverError('unavailable', { relayError: base === stopped
+          ? { code: RELAY_ERROR.stopped, retryAfterMilliseconds: 0 }
+          : { code: RELAY_ERROR.accessUnavailable, retryAfterMilliseconds: 30_000 } })
+      },
+      openDescriptor: async () => share,
+      connectSession: async () => new FakeSession([2]) as unknown as ReceiverSessionRuntime,
+    })
+    const supervisor = new ReceiverReconnectSupervisor({
+      descriptor: share, initial: core(session, relay), sessionFactory: factory, clock,
+      generationRecovery: budget, policy: 'relay-only',
+    })
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      session.detach(1)
+      await vi.advanceTimersByTimeAsync(0)
+      for (const at of clicks) {
+        await vi.advanceTimersByTimeAsync(start + at - clock.now())
+        supervisor.requestReconnect()
+      }
+      await vi.advanceTimersByTimeAsync(start + 30_000 - clock.now())
+      expect(dials.filter(([base]) => base === busy)).toEqual([[busy, 0], [busy, 30_000]])
+      expect(dials.filter(([base]) => base === stopped)).toHaveLength(1 + expectedProbes)
+      expect(supervisor.generationId).toBe(2)
     } finally { await supervisor.close() }
     expect(vi.getTimerCount()).toBe(0)
   })

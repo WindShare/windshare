@@ -165,13 +165,19 @@ func errorText(err error) string {
 }
 
 func stopRuntime(endpoint string, f fixture) {
+	require(stopResult(endpoint, f) == relayv2.StopRevoked, "expected a durable STOPPED receipt")
+}
+
+func stopResult(endpoint string, f fixture) relayv2.StopResult {
 	ctx, cancel := context.WithTimeout(context.Background(), operationTimeout)
 	defer cancel()
-	check(relayv2.Stop(ctx, relayv2.StopConfig{
+	result, err := relayv2.Stop(ctx, relayv2.StopConfig{
 		RelayBaseURL: strings.TrimSuffix(endpoint, v2.WebSocketPath),
 		ShareID:      f.init.Registration.ShareID, ShareInstance: f.init.Registration.ShareInstance,
 		PKHash: f.init.Registration.PKHash, StopID: f.stopID, SenderPrivateKey: f.key,
-	}))
+	})
+	check(err)
+	return result
 }
 
 func (p *runtimePair) stopped(sender runtimeSender) {

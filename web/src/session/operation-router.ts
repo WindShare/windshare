@@ -2,9 +2,15 @@ import { inferredRetiredRequestKind, OperationTombstone, requireRequestKind, typ
 import { cancellationTraceReason, snapshotOperationRequest, type CancellationTraceReason } from './operation-diagnostics'
 import { createReceivedProtocolError, protocolMessageKindV1, type ProtocolOperationSettlement, type ProtocolTraceEvent, type ReceivedProtocolError } from './diagnostics'
 import { createPeerAttemptIdentity, createPeerPathIdentityValue, createProtocolOperationIdentity, type ProtocolCorrelation } from './identities'
-import { decodeOperationErrorControl, decodeOperationRetry, peerFailureScope, type MessageKind, MESSAGE_KIND, type SessionMessage } from './message'
+import { decodeOperationErrorControl, decodeOperationRetry, decodeSessionTerminalCode, SENDER_STOPPED_CODE, peerFailureScope, type MessageKind, MESSAGE_KIND, type SessionMessage } from './message'
 import { OperationContinuationAuthority, RetiredPeerContinuations } from './operation-continuation'
-import { type OperationCancelReason, OperationRetryError, type SessionOperation, SessionRuntimeError } from './runtime-types'
+import { type OperationCancelReason, OperationRetryError, type SessionOperation, SenderStoppedError, SessionRuntimeError } from './runtime-types'
+
+function sessionTerminalFailure(body: Uint8Array): SessionRuntimeError {
+  return decodeSessionTerminalCode(body) === SENDER_STOPPED_CODE
+    ? new SenderStoppedError()
+    : new SessionRuntimeError('session', 'Sender ended the protocol session')
+}
 
 export const SESSION_OPERATION_RESPONSE_QUEUE = 512
 export const SESSION_CONTROL_BACKLOG = 256
@@ -297,6 +303,10 @@ export class OperationRouter {
   #lastIssuedId = 0n
   #terminal: unknown
 
+  get senderStop(): SenderStoppedError | undefined {
+    return this.#terminal instanceof SenderStoppedError ? this.#terminal : undefined
+  }
+
   constructor(
     onTerminal: (reason: unknown) => void,
     diagnostics?: ProtocolTraceContext,
@@ -448,7 +458,7 @@ export class OperationRouter {
   ): Promise<void> {
     if (this.#terminal !== undefined) return
     if (message.kind === MESSAGE_KIND.sessionTerminal) {
-      const reason = new SessionRuntimeError('session', 'Sender ended the protocol session')
+      const reason = sessionTerminalFailure(message.body)
       this.terminate(reason)
       this.#onTerminal(reason)
       return

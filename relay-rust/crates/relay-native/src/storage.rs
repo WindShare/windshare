@@ -22,11 +22,12 @@ pub mod budget;
 mod contribution;
 mod discovery;
 pub mod node_control;
+mod retention;
 mod transactions;
 pub mod usage_batch;
 use transactions::read;
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 9;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub trait Persistence: Clone + Send + Sync + 'static {
@@ -122,7 +123,7 @@ impl Database {
         ))?;
         let mut rows = statement.query([])?;
         let mut records = Vec::new();
-        // Permanent STOP history is not an in-memory actor inventory.
+        // Only live routes and unfinished revocations need actors at startup.
         while let Some(row) = rows.next()? {
             let share = ShareId::new(
                 row.get::<_, Vec<u8>>(0)?
@@ -190,7 +191,7 @@ impl Persistence for Database {
 }
 
 // Idle senders have a bounded reconnect window. A restart must scale with live
-// routes and pending STOP cleanup, independently of the permanent STOP history.
+// routes and pending STOP cleanup, independently of retained receipts.
 // Unknown formats stay in the recovery set and still pass through full decoding.
 pub fn recovery_filter() -> String {
     let ([format, kind], length) = Record::STOPPED_ENCODING;
@@ -213,7 +214,8 @@ fn initialize(connection: &mut Connection, relay: RelayIdentity) -> Result<NonZe
          CREATE TABLE IF NOT EXISTS shares (
             share BLOB PRIMARY KEY CHECK(length(share) = 12),
             record BLOB NOT NULL,
-            descriptor BLOB
+            descriptor BLOB,
+            stopped_expires_at INTEGER CHECK(stopped_expires_at IS NULL OR descriptor IS NULL)
          ) STRICT;",
     )?;
     transaction.execute_batch(&format!(
@@ -227,20 +229,15 @@ fn initialize(connection: &mut Connection, relay: RelayIdentity) -> Result<NonZe
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let mut migrated_from = None;
     let generation = if let Some((format, stored_relay, previous)) = existing {
         ensure!(
-            matches!(format, 6 | SCHEMA_VERSION),
-            "unsupported native authority schema"
+            format == SCHEMA_VERSION,
+            "unsupported native authority schema; rebuild the pre-release database"
         );
         ensure!(
             stored_relay == relay.as_bytes(),
             "database belongs to a different public endpoint"
         );
-        if format == 6 {
-            let migrated_quotas = access_control::migrate_v6(&transaction)?;
-            migrated_from = Some((format, migrated_quotas));
-        }
         previous
             .checked_add(1)
             .ok_or_else(|| anyhow!("connection generation exhausted"))?
@@ -250,20 +247,16 @@ fn initialize(connection: &mut Connection, relay: RelayIdentity) -> Result<NonZe
         ensure!(count == 0, "missing host identity for existing shares");
         1
     };
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS shares_stop_expiry ON shares(stopped_expires_at)
+         WHERE stopped_expires_at IS NOT NULL",
+    )?;
     transaction.execute(
         "INSERT INTO host VALUES (1, ?1, ?2, ?3)
          ON CONFLICT(singleton) DO UPDATE SET format=excluded.format,generation=excluded.generation",
         params![SCHEMA_VERSION, relay.as_bytes(), generation],
     )?;
     transaction.commit()?;
-    if let Some((from, migrated_quotas)) = migrated_from {
-        tracing::info!(
-            event = "storage_schema_migrated",
-            from,
-            to = SCHEMA_VERSION,
-            migrated_quotas,
-        );
-    }
     NonZeroU64::new(u64::try_from(generation)?).ok_or_else(|| anyhow!("invalid generation"))
 }
 

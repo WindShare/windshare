@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
 use std::cmp::Reverse;
-use windshare_relay_access::{AccountId, entitlement::DAY_SECONDS, restrictions::Restriction};
+use windshare_relay_access::{AccountId, blocks::BlockEntry, entitlement::DAY_SECONDS};
 
 const ACCOUNT_INDEX: &str = "account-index/";
 const ACCOUNT_PAGE_SIZE: usize = 50;
@@ -48,8 +48,8 @@ pub struct AccountDetails {
     pub daily_limit_bytes: u64,
     pub daily_priority_seconds: u64,
     pub remaining_bytes: u64,
-    pub restricted: bool,
-    pub restriction_version: u64,
+    pub blocked: bool,
+    pub block_version: u64,
     pub entitlement_version: u64,
     pub recent_usage: Vec<DailyUsage>,
     pub has_older_usage: bool,
@@ -160,7 +160,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let today_usage = self.daily_usage(&id, policy.day)?;
         let entitlement = policy.evaluate(&today_usage)?;
         let summary = account_summary_with_usage(account, &today_usage);
-        let restricted = self.restricted(Restriction::Account(id))?;
+        let blocked = self.blocked(BlockEntry::Account(id))?;
         let (recent_usage, has_older_usage) = self.recent_usage(&id)?;
         Ok(AccountDetails {
             summary,
@@ -168,8 +168,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
             daily_limit_bytes: policy.daily_bytes,
             daily_priority_seconds: policy.daily_priority_seconds,
             remaining_bytes: entitlement.remaining_bytes,
-            restricted,
-            restriction_version: self.restriction_version()?,
+            blocked,
+            block_version: self.block_version()?,
             entitlement_version: entitlement.version,
             recent_usage,
             has_older_usage,

@@ -16,6 +16,12 @@ export interface ICEEndpoint {
  readonly enabled: boolean
 }
 
+/** The first attempt may wait for local trust checks, never for a remote refresh. */
+export type ICEEndpointSource = ICEEndpointPool | {
+ readonly localVerification: Promise<void>
+ readonly current: () => ICEEndpointPool
+}
+
 // The caller is the trusted build/deployment/local configuration boundary.
 // Never construct this directory from signaling or capability link data.
 export class ICEEndpointPool {

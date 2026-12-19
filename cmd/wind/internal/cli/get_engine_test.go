@@ -300,7 +300,7 @@ func TestReportRetiredUncontinuableRuntimeCleanupPreservesExitCodeAndGuidance(t 
 		class     engine.FailureClass
 		err       error
 		recovery  engine.ReceiveRecoveryOutcome
-		missing   []string
+		missing   []transfer.MissingSelection
 		selection receiveSelection
 		wantExit  int
 		present   []string
@@ -315,7 +315,7 @@ func TestReportRetiredUncontinuableRuntimeCleanupPreservesExitCodeAndGuidance(t 
 				Retention: engine.ReceiveRetentionNone,
 				Reason:    engine.ReceiveRecoverySelectionMissing,
 			},
-			missing:   []string{"missing.txt"},
+			missing:   []transfer.MissingSelection{{Path: "missing.txt"}},
 			selection: receiveSelection{paths: []string{"a.txt", "missing.txt"}, typed: []string{"a.txt", "missing.txt"}},
 			wantExit:  ExitUsage,
 			present: []string{
@@ -379,12 +379,12 @@ func TestReportRetiredUncontinuableRuntimeCleanupPreservesExitCodeAndGuidance(t 
 				CleanupError: closeErr,
 				CleanupClass: engine.FailureLocal,
 				Value: engine.ReceiveResult{
-					Operation:             operation,
-					Job:                   jobID,
-					Destination:           t.TempDir(),
-					CleanupScope:          engine.ReceiveCleanupRuntime,
-					Recovery:              tc.recovery,
-					MissingSelectionPaths: tc.missing,
+					Operation:         operation,
+					Job:               jobID,
+					Destination:       t.TempDir(),
+					CleanupScope:      engine.ReceiveCleanupRuntime,
+					Recovery:          tc.recovery,
+					MissingSelections: tc.missing,
 					Transfer: transfer.JobResult{
 						Progress: transfer.ReceiveProgressSnapshot{
 							Discovery:       transfer.DiscoveryComplete,

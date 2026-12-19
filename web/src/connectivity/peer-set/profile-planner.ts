@@ -1,11 +1,16 @@
+import { linkAbortSignals } from '../../contracts/cancellation'
+import type { PeerRecoveryClock } from './contract'
 import { defaultICEEndpointPool } from '../ice-policy/defaults'
-import { selectAttemptProfile, ICEEndpointPool, type AttemptICEProfile } from '../ice-policy/endpoints'
+import { selectAttemptProfile, ICEEndpointPool, type ICEEndpointSource, type AttemptICEProfile } from '../ice-policy/endpoints'
 import { ICEFactStore } from '../ice-policy/facts'
 import type { PeerProviderFact } from './provider-facts'
 import { PeerNetworkGeneration } from './network-generation'
 
+// Local verification normally overlaps the relay handshake. A blocked cache must not stall ICE.
+export const ICE_PREPARATION_BUDGET_MS = 100
+
 export class PeerProfilePlanner {
-  readonly #pool: () => ICEEndpointPool
+  readonly #source: ICEEndpointSource
   readonly #network: PeerNetworkGeneration
   #wave = 0
   #usedEndpointIDs: string[] = []
@@ -14,10 +19,33 @@ export class PeerProfilePlanner {
   #rotationConsidered = false
   readonly #facts: ICEFactStore
 
-  constructor(pool?: ICEEndpointPool | (() => ICEEndpointPool), network = new PeerNetworkGeneration()) {
-    this.#pool = typeof pool === 'function' ? pool : () => pool ?? defaultICEEndpointPool()
+  constructor(source: ICEEndpointSource = defaultICEEndpointPool(), network = new PeerNetworkGeneration()) {
+    this.#source = source
     this.#network = network
     this.#facts = new ICEFactStore(network.id)
+  }
+
+  get needsPreparation(): boolean { return 'localVerification' in this.#source }
+
+  async prepare(clock: PeerRecoveryClock, signal: AbortSignal, waitBudgetMs: number): Promise<'ready' | 'timeout' | 'failed'> {
+    if (!('localVerification' in this.#source)) return 'ready'
+    const ready = this.#source.localVerification
+    if (waitBudgetMs <= 0) {
+      void ready.catch(() => undefined)
+      return 'timeout'
+    }
+    const timer = linkAbortSignals(signal)
+    try {
+      return await Promise.race([
+        ready.then(() => 'ready' as const),
+        clock.sleep(Math.min(ICE_PREPARATION_BUDGET_MS, waitBudgetMs), timer.signal).then(() => 'timeout' as const),
+      ])
+    } catch {
+      // A failed directory still leaves the shipped STUN endpoints available.
+      return 'failed'
+    } finally {
+      timer.abort()
+    }
   }
 
   networkChanged(now: number): void {
@@ -33,11 +61,12 @@ export class PeerProfilePlanner {
       this.#selected = undefined
       this.#rotationConsidered = false
     }
+    const pool = 'current' in this.#source ? this.#source.current() : this.#source
     if (this.#selected !== undefined && this.#rotationConsidered) {
-      return this.#reuse(wave, sequence, nowMs)
+      return this.#reuse(pool, wave, sequence, nowMs)
     }
     this.#rotationConsidered = this.#selected !== undefined
-    const profile = selectAttemptProfile(this.#pool(), {
+    const profile = selectAttemptProfile(pool, {
       networkGenerationID: this.#network.id, waveID: String(wave),
       sequence, nowMs, usedEndpointIDs: this.#usedEndpointIDs,
       usedFailureDomains: this.#usedFailureDomains, ipv4: true, ipv6: true,
@@ -45,13 +74,13 @@ export class PeerProfilePlanner {
     this.#usedEndpointIDs.push(...profile.endpointIDs)
     this.#usedFailureDomains.push(...profile.failureDomains)
     if (this.#selected === undefined || profile.endpointIDs.length > 0) this.#selected = profile
-    return this.#reuse(wave, sequence, nowMs)
+    return this.#reuse(pool, wave, sequence, nowMs)
   }
 
-  #reuse(wave: number, sequence: number, nowMs: number): AttemptICEProfile {
+  #reuse(source: ICEEndpointPool, wave: number, sequence: number, nowMs: number): AttemptICEProfile {
     // Footprint limits govern discovery of alternatives, never permission to reuse
     // the chosen profile. Only attributable failures can cool an endpoint down.
-    const pool = new ICEEndpointPool(this.#pool().endpoints.filter((endpoint) =>
+    const pool = new ICEEndpointPool(source.endpoints.filter((endpoint) =>
       this.#selected!.endpointIDs.includes(endpoint.id)))
     return selectAttemptProfile(pool, { networkGenerationID: this.#network.id,
       waveID: String(wave), sequence, nowMs, usedEndpointIDs: [], ipv4: true, ipv6: true },

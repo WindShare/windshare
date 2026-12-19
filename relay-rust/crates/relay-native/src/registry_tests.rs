@@ -133,6 +133,53 @@ fn registry() -> (tempfile::TempDir, Registry, Fixture) {
     (directory, registry, fixture)
 }
 
+#[tokio::test]
+async fn serving_without_node_configuration_reaps_expired_receipts_without_actors() {
+    use crate::storage::Persistence;
+    let (directory, registry, fixture) = registry();
+    let share = fixture.identity().share;
+    for operation in fixture.works() {
+        registry.store.execute(share, &operation).unwrap();
+    }
+    let endpoint = registry.endpoint.clone();
+    drop(registry);
+    assert_reaped_without_actor(
+        Server::open(
+            endpoint,
+            OriginPolicy::default(),
+            SourcePolicy::default(),
+            ConnectionLimits::default(),
+            &directory.path().join("authority.sqlite"),
+        )
+        .unwrap(),
+        share,
+    )
+    .await;
+}
+
+async fn assert_reaped_without_actor(server: Server, share: ShareId) {
+    use crate::storage::Persistence;
+    assert!(server.registry.actors.lock().unwrap().is_empty());
+    let store = server.registry.store.clone();
+    let windshare_relay_core::lifecycle::Record::Stopped(receipt) =
+        store.load(share).unwrap().unwrap().record()
+    else {
+        panic!("receipt")
+    };
+    assert!(receipt.expires_at() < server.registry.environment.now());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reaped = async move {
+        while store.load(share).unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(TEST_BUDGET, server.serve(listener, reaped))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rebuild_waits_for_writer_destruction_and_fences_old_callbacks() {
     let (_directory, registry, fixture) = registry();
@@ -203,7 +250,8 @@ async fn rebuild_waits_for_writer_destruction_and_fences_old_callbacks() {
 
     // Deliberately reuse the numeric reference: mailbox ownership must fence the
     // old callback independently of the production connection-ID allocator.
-    let (port, mut writer, _) = connection::channel(connection, crate::node::Runtime::default());
+    let (port, mut writer, _) =
+        connection::test_channel(connection, crate::node::Runtime::default());
     next.tx
         .send(Event::Connected(connection, Box::new(port)))
         .await
@@ -246,13 +294,12 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
     let (directory, registry, fixture) = registry();
     let now = registry.environment.now();
     let capacity = two_source_capacity(now);
+    let share = fixture.identity().share;
     let source = "192.0.2.1".parse().unwrap();
     let admission = capacity
-        .accept(source, reference(1), now, Authenticated)
+        .accept(source, share, reference(1), now, Authenticated)
         .unwrap();
-    let old = registry
-        .attach(fixture.identity().share, Authenticated)
-        .unwrap();
+    let old = registry.attach(share, Authenticated).unwrap();
     let HeldSocket {
         server,
         mut client,
@@ -294,12 +341,13 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
     let actor = old.task.clone();
     assert!(
         capacity
-            .accept(source, reference(2), now, Authenticated)
+            .accept(source, share, reference(2), now, Authenticated)
             .is_err()
     );
     let other = capacity
         .accept(
             "192.0.2.2".parse().unwrap(),
+            share,
             reference(3),
             registry.environment.now(),
             Authenticated,
@@ -309,6 +357,7 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
         capacity
             .accept(
                 "192.0.2.3".parse().unwrap(),
+                share,
                 reference(4),
                 now,
                 Authenticated
@@ -340,7 +389,7 @@ async fn cancelled_connection_supervisor_keeps_host_lease_until_children_exit() 
     assert!(reopened.generation() > NonZeroU64::MIN);
     assert!(
         capacity
-            .accept(source, reference(5), now, Authenticated)
+            .accept(source, share, reference(5), now, Authenticated)
             .is_ok()
     );
 }
@@ -511,7 +560,7 @@ async fn connect_share(
     secret: Option<&str>,
 ) -> (Arc<Handle>, connection::Writer) {
     let handle = registry.attach(share, Authenticated).unwrap();
-    let admission = crate::test_support::socket_admission();
+    let admission = crate::test_support::socket_admission_for(share);
     if let Some(secret) = secret {
         let mut bearer = crate::node::access::Bearer::new(secret);
         registry.node.access.admission_priority(
@@ -521,13 +570,11 @@ async fn connect_share(
         );
         admission.set_bearer(bearer);
     }
-    let (port, writer, _) = connection::channel(reference(conn_id), registry.node.clone());
+    let (port, writer, _) =
+        connection::channel(reference(conn_id), admission, registry.node.clone());
     handle
         .tx
-        .send(Event::Connected(
-            reference(conn_id),
-            Box::new(port.with_admission(&admission)),
-        ))
+        .send(Event::Connected(reference(conn_id), Box::new(port)))
         .await
         .unwrap();
     (handle, writer)

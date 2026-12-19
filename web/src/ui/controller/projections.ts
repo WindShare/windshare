@@ -37,15 +37,15 @@ function browse(snapshot: ReceiverSnapshot) {
     share, rows, breadcrumbs, pageIndex, pageCount, omittedCount,
     browse, directoryRetryable, draft, preview, startAdmission,
   } = snapshot
-  const { capabilitiesState, activeSingleFileId, language } = snapshot.output
+  const { capabilitiesState, shortcutArchive, activeSingleFileId, language } = snapshot.output
   return Object.freeze({
     share, rows, breadcrumbs, pageIndex, pageCount, omittedCount, browse, directoryRetryable, draft, preview,
-    startAdmission, capabilitiesState, activeSingleFileId, language,
+    startAdmission, capabilitiesState, shortcutArchive, activeSingleFileId, language,
   })
 }
 function connection(snapshot: ReceiverSnapshot) {
-  const { phase, replacementStatus, error, connection, joinSessionId, pathActivity } = snapshot
-  return Object.freeze({ phase, replacementStatus, error, connection, joinSessionId, pathActivity })
+  const { phase, replacementStatus, error, connection, joinSessionId, publicShareId, pathActivity } = snapshot
+  return Object.freeze({ phase, replacementStatus, error, connection, joinSessionId, publicShareId, pathActivity })
 }
 function task(snapshot: ReceiverSnapshot) {
   const { output, progress, taskDisplay, connection, share, retained, activeReceiveOperationId, startAdmission, draft } = snapshot
@@ -62,6 +62,7 @@ function shareScope(snapshot: ReceiverSnapshot, visitId: number) {
   return Object.freeze({
     kind: snapshot.share?.kind ?? ('pending' as const),
     shareInstance: snapshot.share?.shareInstance ?? null,
+    joinSessionId: snapshot.joinSessionId,
     visitId,
   })
 }
@@ -91,7 +92,6 @@ export class ReceiverProjections {
   readonly surface: PresentationRegion<ReceiverSurfaceState>
   readonly viewStage: PresentationRegion<ReceiverViewStage>
   readonly shareScope: PresentationRegion<ShareScopeSnapshot>
-  readonly report: PresentationRegion<string | null>
   readonly #composer = new TaskComposer()
   readonly #admission: RetainedAdmission
   readonly #activeAdmission: ActiveAdmission
@@ -113,7 +113,6 @@ export class ReceiverProjections {
     this.surface = new PresentationRegion(receiverSurfaceState(stage, snapshot.idleReason))
     this.viewStage = new PresentationRegion(stage)
     this.shareScope = new PresentationRegion(shareScope(snapshot, this.#shareVisitId))
-    this.report = new PresentationRegion(snapshot.reportUrl)
   }
   stage(snapshot: ReceiverSnapshot): TaskComposition {
     this.browsing.stage(browse(snapshot))
@@ -130,7 +129,6 @@ export class ReceiverProjections {
       this.#shareVisitId += 1
     }
     this.shareScope.stage(shareScope(snapshot, this.#shareVisitId))
-    this.report.stage(snapshot.reportUrl)
     return composition
   }
   publish(): void {
@@ -141,7 +139,6 @@ export class ReceiverProjections {
     this.surface.publish()
     this.viewStage.publish()
     this.shareScope.publish()
-    this.report.publish()
   }
   commit(snapshot: ReceiverSnapshot): TaskComposition {
     const composition = this.stage(snapshot)
@@ -149,6 +146,6 @@ export class ReceiverProjections {
     return composition
   }
   close(): void {
-    this.browsing.clear(); this.connection.clear(); this.task.clear(); this.surface.clear(); this.viewStage.clear(); this.shareScope.clear(); this.downloads.clear(); this.report.clear()
+    this.browsing.clear(); this.connection.clear(); this.task.clear(); this.surface.clear(); this.viewStage.clear(); this.shareScope.clear(); this.downloads.clear()
   }
 }

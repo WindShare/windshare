@@ -12,18 +12,22 @@ import (
 )
 
 // FilesystemOutput adapts one caller-selected container to receive authority.
-// Destination binding happens after clients have initialized their
-// own presentation resources, and before any remote session is established.
+// PrepareDestination binds an existing container or preflights a missing one
+// read-only before any remote session is established, deferring directory
+// creation until an operation starts writing.
 type FilesystemOutput struct {
-	RootPath   string
-	CreateRoot bool
+	RootPath          string
+	CreateRoot        bool
+	RestartCheckpoint string
 }
 
 func (f FilesystemOutput) NewOutputAuthority(c output.Config) (output.Authority, error) {
 	native, err := osfs.NewOutputAuthority(osfs.OutputConfig{
-		RootPath:    f.RootPath,
-		CreateRoot:  f.CreateRoot,
-		Diagnostics: c.Diagnostics,
+		RecoveryScope:     c.RecoveryScope,
+		RootPath:          f.RootPath,
+		CreateRoot:        f.CreateRoot,
+		RestartCheckpoint: f.RestartCheckpoint,
+		Diagnostics:       c.Diagnostics,
 	})
 	if err != nil {
 		return nil, sealOutputError(err)
@@ -42,8 +46,8 @@ type outputAuthority struct {
 
 var _ output.Authority = (*outputAuthority)(nil)
 
-func (authority *outputAuthority) BindDestination(ctx context.Context) error {
-	return sealOutputError(authority.native.BindDestination(ctx))
+func (authority *outputAuthority) PrepareDestination(ctx context.Context) error {
+	return sealOutputError(authority.native.PrepareDestination(ctx))
 }
 
 func (authority *outputAuthority) SelectOperation(
@@ -51,7 +55,20 @@ func (authority *outputAuthority) SelectOperation(
 	selection transfer.SelectionSpec,
 	selector receivecontract.OperationSelection,
 ) (output.Lookup, error) {
-	native, err := authority.native.SelectOperation(ctx, selection, selector)
+	return authority.projectLookup(authority.native.SelectOperation(ctx, selection, selector))
+}
+
+func (authority *outputAuthority) DiscardMatching(ctx context.Context, match transfer.RecoveryMatch, report func(transfer.CheckpointDiscard)) error {
+	if report == nil {
+		return output.ErrContract
+	}
+	return sealOutputError(authority.native.DiscardMatching(ctx, match, func(result transfer.CheckpointDiscard) {
+		result.Err = sealOutputError(result.Err)
+		report(result)
+	}))
+}
+
+func (authority *outputAuthority) projectLookup(native osfs.OutputLookup, err error) (output.Lookup, error) {
 	if err != nil {
 		return output.Lookup{}, sealOutputError(err)
 	}
@@ -134,6 +151,8 @@ func projectOperationRetirement(retirement osfs.OutputOperationRetirement) outpu
 	switch retirement {
 	case osfs.OutputOperationCleanupPending:
 		return output.OperationCleanupPending
+	case osfs.OutputOperationCleanupReview:
+		return output.OperationCleanupReview
 	case osfs.OutputOperationRetired:
 		return output.OperationRetired
 	default:
@@ -143,6 +162,10 @@ func projectOperationRetirement(retirement osfs.OutputOperationRetirement) outpu
 
 func (control outputOperationControl) Discard(ctx context.Context) error {
 	return sealOutputError(control.operation.Discard(ctx))
+}
+
+func (control outputOperationControl) Retire(ctx context.Context) error {
+	return sealOutputError(control.operation.Retire(ctx))
 }
 
 func (control outputOperationControl) NameAdjustments() output.NameAdjustmentSummary {
@@ -176,6 +199,7 @@ func projectOperation(native *osfs.OutputOperation, absRoot string) (output.Oper
 	}
 	destination := filepath.Join(absRoot, reservation.PhysicalName())
 	return output.Operation{
+		RecoveryScope:       native.RecoveryScope(),
 		Intent:              intent,
 		Control:             outputOperationControl{operation: native},
 		Materializer:        outputMaterializer{operation: native},

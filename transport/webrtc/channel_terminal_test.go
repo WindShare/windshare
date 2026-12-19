@@ -646,6 +646,42 @@ func TestPhysicalTerminationBeforeRemoteAckRemainsFailure(t *testing.T) {
 	}
 }
 
+func TestReceiveOwnerCanRetireWithFullTerminalQueue(t *testing.T) {
+	for _, disconnected := range []bool{false, true} {
+		name := "acknowledge"
+		if disconnected {
+			name = "physical close"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fake, channel := openFakeChannel(t, defaultFlowControl)
+				for i := range receiveQueueFrames {
+					fake.deliverBinary(framechannel.Frame{byte(i + 1)})
+				}
+				fake.deliverText(terminalIntentControl)
+				fake.deliverBinary(framechannel.Frame{0xf1})
+				synctest.Wait()
+				if disconnected {
+					fake.fireCloseCallback()
+				}
+				if err := framechannel.CloseAndDrain(channel); err != nil {
+					t.Fatal(err)
+				}
+				if disconnected {
+					if !errors.Is(channel.Err(), ErrRemoteClosed) || errors.Is(channel.Err(), ErrPeerProtocol) {
+						t.Fatalf("buffered final frame misclassified: %v", channel.Err())
+					}
+					if len(fake.terminalAck) != 0 {
+						t.Fatal("acknowledged after disconnect")
+					}
+				} else if channel.Err() != nil || len(fake.terminalAck) != 1 {
+					t.Fatalf("terminal acknowledgement count=%d, err=%v", len(fake.terminalAck), channel.Err())
+				}
+			})
+		})
+	}
+}
+
 func TestCloseCannotOvertakeObservedRemoteTerminal(t *testing.T) {
 	synctest.Test(t, testCloseCannotOvertakeObservedRemoteTerminal)
 }

@@ -1,9 +1,13 @@
 use super::{
-    preview_model::file_preview_capability, progress_motion::STATUSBAR_REVEAL_DELAY,
-    state::PendingResumeTarget,
+    classify_native_receive_stage,
+    preview_model::file_preview_capability,
+    progress_motion::STATUSBAR_REVEAL_DELAY,
+    selection::MAX_SELECTION_RULE_OVERRIDES,
+    state::{PendingResumeTarget, SelectionAction},
 };
 use crate::{
-    desktop::Desktop, live::Runtime, model::Page, preferences::ReceiveConnectivitySettings,
+    desktop::Desktop, feedback::ErrorScope, live::Runtime, localization::Text, model::Page,
+    preferences::ReceiveConnectivitySettings,
 };
 use gpui::{Context, Focusable, Window};
 use std::{sync::Arc, time::Instant};
@@ -48,6 +52,10 @@ impl Desktop {
             );
         });
         self.focus_task(window, cx);
+    }
+
+    pub(crate) fn on_receive_link_entry_exit(&mut self, cx: &mut Context<Self>) {
+        self.clear_error_for(ErrorScope::ClipboardPaste, "receive_link_entry_exited", cx);
     }
 
     pub fn on_receive_link_edited(&self, cx: &mut Context<Self>) {
@@ -100,6 +108,7 @@ impl Desktop {
         self.clear_receive_preview(window, cx);
         let _ = self.receive_ui.sync_session(None);
         self.feedback.reset_receive_session();
+        self.clear_error_for(ErrorScope::ReceiveSelection, "receive_reset", cx);
         self.link_input
             .update(cx, |input, cx| input.set_value("", cx));
         self.receive_ui
@@ -128,6 +137,11 @@ impl Desktop {
         let prev_session = previous.receive_session.as_ref();
         let prev_state = prev_session.map(|s| s.state);
         let curr_session = current.receive_session.as_ref();
+        if classify_native_receive_stage(prev_session).is_link_entry()
+            && !classify_native_receive_stage(curr_session).is_link_entry()
+        {
+            self.on_receive_link_entry_exit(cx);
+        }
         let session_changed = self
             .receive_ui
             .sync_session(curr_session.map(|s| s.session_id.as_str()));
@@ -165,6 +179,7 @@ impl Desktop {
             self.feedback.selection_edited();
         }
         if session_changed || location_changed || session_unavailable {
+            self.clear_error_for(ErrorScope::ReceiveSelection, "receive_page_changed", cx);
             self.clear_receive_preview(window, cx);
         }
 
@@ -374,6 +389,52 @@ impl Desktop {
         self.receive_ui.set_statusbar_receive_timer(timer);
     }
 
+    pub(super) fn change_receive_selection(
+        &mut self,
+        session: &ReceiveSession,
+        action: SelectionAction<'_>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.receive_ui.change_selection(session, action) {
+            tracing::debug!(
+                event = "desktop.receive_selection_limit_exceeded",
+                session_id = %session.session_id,
+                page_index = session.page_index,
+                target_selected = error.target_selected,
+                required_rules = error.required_rules,
+                limit = MAX_SELECTION_RULE_OVERRIDES,
+            );
+            let message = if error.target_selected {
+                Text::ReceiveSelectionLimit
+            } else {
+                Text::ReceiveExclusionLimit
+            };
+            self.report_error(ErrorScope::ReceiveSelection, "selection_limit", message, cx);
+            return;
+        }
+        self.clear_error_for(ErrorScope::ReceiveSelection, "selection_updated", cx);
+        self.feedback.selection_edited();
+        cx.notify();
+    }
+
+    pub(super) fn clear_receive_selection(&mut self, cx: &mut Context<Self>) {
+        self.receive_ui.clear_selection();
+        self.clear_error_for(ErrorScope::ReceiveSelection, "selection_cleared", cx);
+        self.feedback.selection_edited();
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_explorer_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.page != Page::Receive
+            || self.active_native_explorer_session(cx).is_none()
+            || self.receive_ui.selection_summary().is_empty()
+        {
+            return false;
+        }
+        self.clear_receive_selection(cx);
+        true
+    }
+
     pub(crate) fn handle_receive_explorer_key(
         &mut self,
         key: &gpui::Keystroke,
@@ -431,19 +492,10 @@ impl Desktop {
         }
         if command && key.key == "a" {
             if session.can_download() && !session.entries.is_empty() {
-                let ancestry = session.ancestry_ids();
-                self.receive_ui.select_page(&session.entries, &ancestry);
-                self.feedback.selection_edited();
-                cx.notify();
+                self.change_receive_selection(session, SelectionAction::SelectPage, cx);
                 return true;
             }
             return false;
-        }
-        if no_mods && key.key == "escape" && !self.receive_ui.selection_summary().is_empty() {
-            self.receive_ui.clear_selection();
-            self.feedback.selection_edited();
-            cx.notify();
-            return true;
         }
         false
     }

@@ -1,0 +1,7 @@
+# Main nginx.conf context. Replace the existing events block.
+# Each proxied WebSocket needs a client connection and an upstream connection.
+worker_rlimit_nofile 16384;
+
+events {
+    worker_connections 4096;
+}

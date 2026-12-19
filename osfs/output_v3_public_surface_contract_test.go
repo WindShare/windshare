@@ -25,7 +25,7 @@ func TestOutputAuthorityExportsOnlyIntentionalSurface(t *testing.T) {
 	for method := range authorityType.Methods() {
 		methods = append(methods, method.Name)
 	}
-	if want := []string{"BindDestination", "Close", "SelectOperation"}; !slices.Equal(methods, want) {
+	if want := []string{"Close", "DiscardMatching", "PrepareDestination", "SelectOperation"}; !slices.Equal(methods, want) {
 		t.Fatalf("public output-authority methods = %v, want %v", methods, want)
 	}
 
@@ -34,7 +34,7 @@ func TestOutputAuthorityExportsOnlyIntentionalSurface(t *testing.T) {
 	for method := range recoveryType.Methods() {
 		recoveryMethods = append(recoveryMethods, method.Name)
 	}
-	if want := []string{"Discard", "List"}; !slices.Equal(recoveryMethods, want) {
+	if want := []string{"Discard", "List", "Lookup"}; !slices.Equal(recoveryMethods, want) {
 		t.Fatalf("public recovery-authority methods = %v, want %v", recoveryMethods, want)
 	}
 }

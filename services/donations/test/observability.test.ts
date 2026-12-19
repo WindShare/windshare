@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DonationsEnv } from '../src/env'
 import type { CommitDonationInput } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
-import { computeNowPaymentsSignature } from '../src/verify'
+import { MAX_NOWPAYMENTS_JSON_DEPTH, computeNowPaymentsSignature, hmacSha512Hex } from '../src/verify'
 import {
   createInMemoryWallStore,
   createUnreachableSuperShareNamespace,
@@ -141,6 +141,43 @@ describe('structured observability logs on failure, fallback, and admin config p
         upstream_reason: 'http_503',
       },
     })
+  })
+
+  it('counts objects and arrays together and distinguishes excessive IPN depth from a bad signature', async () => {
+    const logs = captureStructuredLogs()
+    const { env, commits } = createObservabilityHarness()
+    let metadata: unknown = 'leaf'
+    for (let depth = 1; depth < MAX_NOWPAYMENTS_JSON_DEPTH; depth++) {
+      metadata = depth % 2 === 0 ? { child: metadata } : [null, metadata]
+    }
+
+    // Pre-sorted keys let us sign even out-of-policy fixtures independently of the verifier.
+    const send = (extra: unknown, secret = NOWPAYMENTS_IPN_SECRET) => {
+      const body = JSON.stringify({
+        metadata: extra,
+        payment_id: 7000,
+        payment_status: 'finished',
+        price_amount: 10,
+        price_currency: 'usd',
+      })
+      return handleWorkerFetch(new Request(`${API_ORIGIN}/v1/donations/webhooks/nowpayments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-nowpayments-sig': hmacSha512Hex(secret, body) },
+        body,
+      }), env)
+    }
+
+    expect((await send(metadata, 'wrong-secret')).status).toBe(403)
+    expect((await send({ child: metadata })).status).toBe(400)
+    expect((await send([metadata], 'wrong-secret')).status).toBe(400)
+    expect(commits).toHaveLength(0)
+    const rejections = logs.filter(entry => entry.payload.event === 'donation.webhook_rejected')
+    expect(rejections.map(entry => entry.payload.reason)).toEqual([
+      'invalid_signature', 'payload_too_deep', 'payload_too_deep',
+    ])
+
+    expect((await send(metadata)).status).toBe(200)
+    expect(commits).toHaveLength(1)
   })
 
   it('logs NOWPayments intent fallback when expired and propagates DO RPC outages for provider retry', async () => {

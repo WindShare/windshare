@@ -297,7 +297,8 @@ async fn stale_admission_wakes_the_sleeping_reporter_without_a_status_write() {
     let (reporter, store, attribution) =
         cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
     let reporter = Arc::new(reporter);
-    let (signals, mut changes) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
+    let mut changes = signals.blocks.subscribe();
     let task = tokio::spawn({
         let reporter = reporter.clone();
         async move { reporter.run_reports(&signals).await }
@@ -395,7 +396,7 @@ async fn usage_backoff_suppression_rearms_pending_and_subsequent_stale_lookups()
         now,
     );
 
-    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let t0 = Instant::now();
     let ms = |v| t0 + Duration::from_millis(v);
     let mut schedule = no_jitter_schedule(t0);
@@ -507,7 +508,7 @@ async fn lookup_transient_failure_retries_and_unauthorized_disables_without_requ
     let issuer = reporter.authority.issuer().unwrap();
     store.sync_usage_cursor(issuer, 0).unwrap();
 
-    let (signals, _rx) = tokio::sync::watch::channel(backoff::StatusSignal::default());
+    let signals = crate::node::usage::sync::SyncSignals::default();
     let t0 = Instant::now();
     let ms = |v| t0 + Duration::from_millis(v);
     let mut schedule = no_jitter_schedule(t0);

@@ -1,7 +1,13 @@
+use crate::{Fault, PepperRing};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::json;
+use windshare_relay_access::{entitlement::DAY_SECONDS, source::daily_bucket_digest};
 use worker::{Context, Env, Method, Request, Response, Result, event};
 
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const REGISTRATION_LIMIT_DOMAIN: &[u8] = b"windshare/authority-registration-ingress/v1";
+const REGISTRATION_WINDOW_SECONDS: u64 =
+    include!(concat!(env!("OUT_DIR"), "/registration_window.rs"));
 const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 const NO_STORE_CACHE_CONTROL: &str = "no-store";
 
@@ -60,7 +66,7 @@ pub async fn fetch(request: Request, env: Env, _context: Context) -> Result<Resp
         }
         if !matches!(
             request.path().as_str(),
-            "/v1/node/usage" | "/v1/node/restrictions"
+            "/v1/node/usage" | "/v1/node/blocks" | "/v1/node/revocations"
         ) && request
             .headers()
             .get("Content-Type")?
@@ -143,8 +149,48 @@ pub(super) fn source_for_request(request: &Request, env: &Env) -> Result<String>
     crate::source::source_key(peer.as_deref(), forwarded.as_deref(), &trusted)
         .map_err(super::failure)
 }
+
+// Count all registration requests before forwarding to the database owner.
+// Discovery, retries and submissions share an intentionally generous short window.
+async fn registration_limited(env: &Env, source: &str) -> Result<bool> {
+    let limiter = env.rate_limiter("REGISTRATION_REQUESTS")?;
+    let peppers =
+        PepperRing::parse(&env.secret("PASSWORD_PEPPER")?.to_string()).map_err(super::failure)?;
+    let day = worker::Date::now().as_millis() / 1000 / DAY_SECONDS;
+    let key = URL_SAFE_NO_PAD.encode(daily_bucket_digest(
+        peppers.active_key(),
+        REGISTRATION_LIMIT_DOMAIN,
+        day,
+        source.as_bytes(),
+    ));
+    Ok(!limiter.limit(key).await?.success)
+}
+
 async fn forward(request: Request, env: &Env) -> Result<Response> {
     let source = source_for_request(&request, env)?;
+    if request.method() == Method::Post && request.path() == "/v1/accounts" {
+        match registration_limited(env, &source).await {
+            Ok(true) => {
+                tracing::debug!(
+                    event = "registration_ingress_limited",
+                    ray_id = ?request.headers().get("CF-Ray").ok().flatten(),
+                    retry_after = REGISTRATION_WINDOW_SECONDS
+                );
+                return super::routes::fault(&Fault::RateLimited {
+                    retry_after: REGISTRATION_WINDOW_SECONDS,
+                })
+                .map_err(super::failure);
+            }
+            // This layer only sheds load. A binding outage must not block every
+            // registration while the authority can still enforce its own quotas.
+            Err(_) => tracing::warn!(
+                event = "registration_ingress_limiter_unavailable",
+                ray_id = ?request.headers().get("CF-Ray").ok().flatten(),
+                decision = "defer_to_authority",
+            ),
+            Ok(false) => {}
+        }
+    }
     let mut request = request.clone_mut()?;
     request.headers_mut()?.set("X-Authority-Source", &source)?;
     env.durable_object("AUTHORITY")?

@@ -142,6 +142,11 @@ fn entitlement_lookups_are_read_only_fresh_and_private_to_enrolled_nodes() {
     )
     .unwrap();
     authority.store.reset_reads();
+    let status = status_batch(&authority, &node, session.account, 3);
+    assert!(matches!(
+        reply(&mut authority, &status),
+        ReportResult::Status { sync: None, .. }
+    ));
     let denied_events = observability::capture_events(|| {
         assert!(
             matches!(authority.usage(&request).unwrap_err().downcast::<Fault>().unwrap(), Fault::Denied { reason } if reason == "node_unregistered")

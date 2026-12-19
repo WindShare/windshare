@@ -22,6 +22,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/output"
 )
 
 func TestResumeMissingOperationReportsDomainFailureBeforeShapeResolution(t *testing.T) {
@@ -39,7 +40,7 @@ func TestResumeMissingOperationReportsDomainFailureBeforeShapeResolution(t *test
 				t.Fatal(err)
 			}
 			defer authority.Close()
-			if err := authority.BindDestination(ctx); err != nil {
+			if err := authority.PrepareDestination(ctx); err != nil {
 				t.Fatalf("bind = %v", err)
 			}
 			var id receivecontract.OperationID
@@ -54,7 +55,7 @@ func TestResumeMissingOperationReportsDomainFailureBeforeShapeResolution(t *test
 				t.Fatalf("missing resume = %+v, %v; shape calls = %d", admission, err, resolver.calls)
 			}
 			observation := getObservation{observationState: &observationState{}}
-			if result := reportGetOutputAdmissionFailure(observation, err); result != stepLocalFailure ||
+			if result := reportGetOutputAdmissionFailure(observation, "", err); result != stepLocalFailure ||
 				observation.failureCode != FailureRetainedOutputMissing {
 				t.Fatalf("missing resume lost its failure code: %v, %v", result, observation.failureCode)
 			}
@@ -87,7 +88,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		t.Fatal(err)
 	}
 	defer authority.Close()
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatalf("bind = %v", err)
 	}
 
@@ -130,7 +131,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		},
 		session: sessionID,
 	}
-	step := reportGetOutputAdmissionFailure(observation, resolveErr)
+	step := reportGetOutputAdmissionFailure(observation, outDir, resolveErr)
 	stream.Close()
 
 	failure := observation.failureSnapshot()
@@ -161,7 +162,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	}
 	reportGetOutputAdmissionFailure(getObservation{
 		observationState: &observationState{control: task.Control{Diagnostics: zeroStream.Sink()}},
-	}, resolveErr)
+	}, outDir, resolveErr)
 	zeroStream.Close()
 	for rec := range zeroStream.Records() {
 		if rec.Name() == "receive.selection_unmatched" && rec.Correlation().Get("protocol_session_id").Present() {
@@ -195,15 +196,15 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
 		!completed.Value.Operation.IsZero() || !completed.Value.Job.IsZero() ||
 		completed.Value.Destination != outDir ||
-		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"missing-root", "tree/nested/missing.txt"}) ||
-		completed.Value.Transfer.Outcome != 0 || completed.Value.Transfer.MissingSelectionPaths != nil {
+		!slices.Equal(completed.Value.MissingSelections, []transfer.MissingSelection{{Path: "missing-root"}, {Path: "tree/nested/missing.txt"}}) ||
+		completed.Value.Transfer.Outcome != 0 || completed.Value.Transfer.MissingSelections != nil {
 		t.Fatalf("completed=%+v prompts=%d", completed, prompts)
 	}
 
 	// A cleanup error forces OutcomeFailed and inspection while preserving the
 	// primary missing-selection failure, usage class, missing paths, reason,
 	// and teardown share-stop suppression orthogonally.
-	wantMissing := []string{"missing-root", "tree/nested/missing.txt"}
+	wantMissing := []transfer.MissingSelection{{Path: "missing-root"}, {Path: "tree/nested/missing.txt"}}
 	cleanupErr := errors.New("cleanup failed")
 	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
 	enrichedStep, enrichedPeerStop := enrichPreparationFailure(step, failure, preparationFailureEvidence{
@@ -232,7 +233,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 				!cleanupSettled.Settlement.Valid() ||
 				cleanupSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 				cleanupSettled.Value.Recovery.RetryableAfterInspection() ||
-				!slices.Equal(cleanupSettled.Value.MissingSelectionPaths, wantMissing) {
+				!slices.Equal(cleanupSettled.Value.MissingSelections, wantMissing) {
 				t.Fatalf("cleanupSettled=%+v failure=%+v", cleanupSettled, settledFailure)
 			}
 			if tc.wantStopDiag != nil && !errors.Is(cleanupSettled.Err, tc.wantStopDiag) {
@@ -263,7 +264,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		!hasAuthorityFailure || authorityFailure.Local != LocalSelectionMissing ||
 		authorityCloseSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 		authorityCloseSettled.Value.Recovery.RetryableAfterInspection() ||
-		!slices.Equal(authorityCloseSettled.Value.MissingSelectionPaths, wantMissing) {
+		!slices.Equal(authorityCloseSettled.Value.MissingSelections, wantMissing) {
 		t.Fatalf("authorityCloseSettled=%+v failure=%+v", authorityCloseSettled, authorityFailure)
 	}
 	transferCleanupErr := errors.New("cleanup failed")
@@ -272,7 +273,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			Outcome:                    transfer.DirectTreeOutcomePartial,
 			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-			MissingSelectionPaths:      []string{"missing-root"},
+			MissingSelections:          []transfer.MissingSelection{{Path: "missing-root"}},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 		OutputCleanupError: transferCleanupErr,
@@ -288,36 +289,36 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		transferCleanupSettled.Value.Recovery.Reason != RecoverySelectionMissing ||
 		!transferCleanupSettled.Value.Recovery.NeedsInspection() ||
 		transferCleanupSettled.Value.Recovery.RetryableAfterInspection() ||
-		!slices.Equal(transferCleanupSettled.Value.MissingSelectionPaths, []string{"missing-root"}) {
+		!slices.Equal(transferCleanupSettled.Value.MissingSelections, []transfer.MissingSelection{{Path: "missing-root"}}) {
 		t.Fatalf("transferCleanupSettled=%+v failure=%+v err=%v", transferCleanupSettled, transferFailure, err)
 	}
 
-	// Transfer settlement only exposes MissingSelectionPaths when discovery proves
+	// Transfer settlement only exposes MissingSelections when discovery proves
 	// absence, and keeps it when source drift coexists with proved absence.
 	for _, unproved := range []transfer.JobResult{
 		{
 			Outcome:                    transfer.DirectTreeOutcomePaused,
 			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-			MissingSelectionPaths:      []string{"missing-root"},
+			MissingSelections:          []transfer.MissingSelection{{Path: "missing-root"}},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 		{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
 			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-			MissingSelectionPaths:      []string{"missing-root"},
+			MissingSelections:          []transfer.MissingSelection{{Path: "missing-root"}},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: false},
 		},
 		{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
 			SelectionResolutionFailure: spoofedMissingSelectionError{},
-			MissingSelectionPaths:      []string{"missing-root"},
+			MissingSelections:          []transfer.MissingSelection{{Path: "missing-root"}},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 	} {
 		settled, settleErr := Settle(SettlementInput{Result: unproved})
-		if settleErr != nil || settled.Value.MissingSelectionPaths != nil {
+		if settleErr != nil || settled.Value.MissingSelections != nil {
 			t.Fatalf("unproved missing selection leaked paths: settled=%+v err=%v", settled, settleErr)
 		}
 	}
@@ -331,12 +332,12 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			SourceDriftFault:           driftFault,
 			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
-			MissingSelectionPaths:      []string{"missing-root"},
+			MissingSelections:          []transfer.MissingSelection{{Path: "missing-root"}},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 	})
 	if err != nil || driftWithMissing.Value.Recovery.Reason != RecoverySelectionMissing ||
-		!slices.Equal(driftWithMissing.Value.MissingSelectionPaths, []string{"missing-root"}) {
+		!slices.Equal(driftWithMissing.Value.MissingSelections, []transfer.MissingSelection{{Path: "missing-root"}}) {
 		t.Fatalf("driftWithMissing=%+v err=%v", driftWithMissing, err)
 	}
 
@@ -373,5 +374,68 @@ func TestCurrentProtocolSessionIDPrefersContinuationSession(t *testing.T) {
 	got := currentProtocolSessionID(sessionIDTransferDeps{sessionID: replaced}, nil)
 	if got != replaced {
 		t.Fatalf("currentProtocolSessionID = %x, want %x", got, replaced)
+	}
+}
+
+func TestLateDestinationBindingFailurePreservesDisplayRoot(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	outDir := filepath.Join(base, "deferred", "dest")
+
+	authority, err := (filesystem.FilesystemOutput{
+		RootPath: outDir, CreateRoot: true,
+	}).NewOutputAuthority(OutputConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authority.Close()
+	if err := authority.PrepareDestination(ctx); err != nil {
+		t.Fatalf("PrepareDestination: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "deferred")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("PrepareDestination created deferred output tree early: err=%v", err)
+	}
+
+	// Replace the deferred target with a regular file before SelectOperation.
+	if err := os.MkdirAll(filepath.Dir(outDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outDir, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := &fixedGetShapeResolver{err: errors.New("late binding failure must stop before shape resolution")}
+	_, resolveErr := resolveGetOutputOperation(
+		ctx, authority, resolver, getReopenSelection(t, true, nil), OutputCreateOrResume, receivecontract.OperationID{},
+	)
+	diag, ok := output.FindDiagnostic(resolveErr)
+	if !ok || diag.Stage != output.FailureDestinationBinding || diag.DestinationBinding != output.DestinationBindingNotADirectory {
+		t.Fatalf("FindDiagnostic(%v) = (%+v, %t), want destination_binding/not_a_directory", resolveErr, diag, ok)
+	}
+
+	observation := getObservation{observationState: &observationState{}}
+	step := reportGetOutputAdmissionFailure(observation, outDir, resolveErr)
+	snap := observation.failureSnapshot()
+	if step != stepLocalFailure || snap.Destination != outDir {
+		t.Fatalf("step=%v snap=%+v, want stepLocalFailure with destination=%q", step, snap, outDir)
+	}
+	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
+	enrichedStep, enriched := enrichPreparationFailure(step, snap, preparationFailureEvidence{
+		admissionErr: errReceiverP2PPathUnavailable,
+		peerStop:     peerStop,
+	})
+	if enrichedStep != stepLocalFailure || enriched.Destination != outDir {
+		t.Fatalf("enrichPreparationFailure overwrote late destination binding failure: step=%v failure=%+v", enrichedStep, enriched)
+	}
+	settled := settlePreparationFailure(enrichedStep, enriched, nil, cleanupErrors{})
+	settledFailure, ok := errors.AsType[Failure](settled.Err)
+	if !ok || settled.FailureClass != task.FailureLocal || settledFailure.Code != 0 ||
+		settledFailure.Destination != outDir || settled.Value.Recovery.ShareStop != ShareStopSender {
+		t.Fatalf("settlePreparationFailure masked late destination binding with share stop: class=%v stop=%v failure=%+v",
+			settled.FailureClass, settled.Value.Recovery.ShareStop, settledFailure)
+	}
+	if diag, ok := output.FindDiagnostic(settled.Err); !ok || diag.Stage != output.FailureDestinationBinding ||
+		diag.DestinationBinding != output.DestinationBindingNotADirectory {
+		t.Fatalf("settled error lost destination binding diagnostic: %+v (%t)", diag, ok)
 	}
 }

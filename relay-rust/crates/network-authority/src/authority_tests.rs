@@ -1,6 +1,8 @@
 use super::*;
 #[path = "account_admin_tests.rs"]
 mod account_admin;
+#[path = "block_sync_tests.rs"]
+mod block_sync;
 #[path = "contract_vectors_tests.rs"]
 mod contract_vectors;
 #[path = "device_login_tests.rs"]
@@ -21,8 +23,8 @@ mod password_flow;
 mod priority;
 #[path = "profile_tests.rs"]
 mod profile;
-#[path = "restriction_sync_tests.rs"]
-mod restriction_sync;
+#[path = "revocation_tests.rs"]
+mod revocations;
 #[path = "work_registration_tests.rs"]
 mod work_registration;
 use crate::{
@@ -58,6 +60,8 @@ fn manifest_dir() -> PathBuf {
 struct Memory {
     records: BTreeMap<String, String>,
     put_count: usize,
+    range_deletes: usize,
+    revocation_scans: Cell<usize>,
     read_counts: RefCell<BTreeMap<String, usize>>,
 }
 impl Memory {
@@ -83,8 +87,16 @@ impl Store for Memory {
         self.records.remove(key);
         Ok(())
     }
-    fn prune_registration_proofs(&mut self, kind: ProofKind, now: u64) -> Result<()> {
-        let prefix = format!("{}/", kind.registration_prefix());
+    fn delete_range(&mut self, start: &str, end: &str) -> Result<()> {
+        if start <= end {
+            self.records
+                .retain(|key, _| key.as_str() < start || key.as_str() > end);
+            self.range_deletes += 1;
+        }
+        Ok(())
+    }
+    fn prune_registration_emails(&mut self, now: u64) -> Result<()> {
+        let prefix = format!("{}/", challenges::REGISTRATION_EMAIL_PREFIX);
         for (key, value) in self.scan(&prefix, None)? {
             let proof: serde_json::Value = serde_json::from_str(&value)?;
             if proof["expires_at"]
@@ -97,7 +109,7 @@ impl Store for Memory {
         Ok(())
     }
     fn prune_rate_limits(&mut self, now: u64) -> Result<()> {
-        for prefix in ["throttle/", "creation-source/", "work-issuance-source/"] {
+        for prefix in ["throttle/", "creation-source/"] {
             for (key, value) in self.scan(prefix, None)? {
                 let record: serde_json::Value = serde_json::from_str(&value)?;
                 if record["expires_at"].as_u64().unwrap_or(0) <= now {
@@ -113,6 +125,9 @@ impl Store for Memory {
         after: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<(String, String)>> {
+        if prefix == "revocation/" {
+            self.revocation_scans.set(self.revocation_scans.get() + 1);
+        }
         Ok(self
             .records
             .iter()
@@ -123,32 +138,14 @@ impl Store for Memory {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect())
     }
-    fn reports_after(&self, after: Option<ReportPosition>, limit: usize) -> Result<Vec<Report>> {
-        let after = after.map(|position| (position.created_at, key("report", &position.id)));
-        let mut reports = self
-            .scan("report/", None)?
-            .into_iter()
-            .map(|(key, value)| Ok((key, serde_json::from_str::<Report>(&value)?)))
-            .collect::<Result<Vec<_>>>()?;
-        reports.sort_by(|(key_a, a), (key_b, b)| (b.created_at, key_b).cmp(&(a.created_at, key_a)));
-        Ok(reports
-            .into_iter()
-            .filter(|(key, report)| {
-                after
-                    .as_ref()
-                    .is_none_or(|(time, id)| (report.created_at, key) < (*time, id))
-            })
-            .take(limit)
-            .map(|(_, report)| report)
-            .collect())
-    }
 }
 struct Clock {
     now: u64,
     now_count: Cell<usize>,
     next: u64,
-    registration_email_configured: bool,
+    email_delivery_configured: bool,
     peppers: PepperRing,
+    work_issuance: WorkIssuance,
 }
 impl Clock {
     fn reset_now_count(&self) {
@@ -164,8 +161,8 @@ impl Environment for Clock {
         self.now_count.set(self.now_count.get() + 1);
         self.now
     }
-    fn registration_email_configured(&self) -> bool {
-        self.registration_email_configured
+    fn email_delivery_configured(&self) -> bool {
+        self.email_delivery_configured
     }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
@@ -201,6 +198,13 @@ fn listed_node(key: [u8; 32], zone: Zone, region: &str) -> Node {
 }
 
 impl Authority<Memory, Clock> {
+    fn register(&mut self, source: &str, request: Registration) -> Result<Session> {
+        let mut issuance = std::mem::take(&mut self.environment.work_issuance);
+        let outcome = self.register_account(source, request, &mut issuance);
+        self.environment.work_issuance = issuance;
+        outcome
+    }
+
     fn seed_node(&mut self, id: [u8; 32], zone: Zone, region: &str) -> Node {
         let node = listed_node(id, zone, region);
         save(&mut self.store, &key("node", &id), &node).unwrap();
@@ -243,8 +247,9 @@ fn fixture() -> Authority<Memory, Clock> {
             now: DAY_SECONDS * 2,
             now_count: Cell::new(0),
             next: 10,
-            registration_email_configured: false,
+            email_delivery_configured: true,
             peppers: test_peppers(),
+            work_issuance: WorkIssuance::default(),
         },
         signing_fixture(1),
     )
@@ -277,7 +282,7 @@ impl Authority<Memory, Clock> {
         verification: EmailVerification,
         address: &Mailbox,
     ) -> Result<(Challenge, String)> {
-        let delivery = self.prepare_email(source, verification, address)?;
+        let (_, delivery) = self.prepare_email(source, verification, address.as_str(), &[])?;
         let code = delivery.code().to_owned();
         Ok((
             delivery.accepted(&mut self.store, self.environment.now())?,
@@ -356,6 +361,7 @@ fn status_batch(
                 wire_bytes: 0,
                 forwarded_bytes: 0,
                 admission_refusals: 0,
+                connections: None,
             },
         },
     };
@@ -636,16 +642,12 @@ fn credential_revocation_preserves_siblings_and_is_not_reset_by_new_days() {
     )
     .unwrap();
     authority
-        .revoke_credential(&URL_SAFE_NO_PAD.encode([1; 32]), second.id)
+        .revoke_credential("source", &URL_SAFE_NO_PAD.encode([1; 32]), second.id)
         .unwrap();
     authority.environment.now += DAY_SECONDS;
     assert!(authority.refresh("second").is_err());
     assert!(authority.refresh(&URL_SAFE_NO_PAD.encode([1; 32])).is_ok());
-    assert!(
-        authority
-            .restricted(windshare_relay_access::restrictions::Restriction::Credential(second.id))
-            .unwrap()
-    );
+    assert_eq!(authority.revocation_seq().unwrap(), 1);
 }
 #[test]
 fn creation_bursts_do_not_limit_existing_accounts_and_a_fixed_mode_survives_a_milestone() {
@@ -695,8 +697,9 @@ fn new_account_requirements_follow_milestones_and_available_email_delivery() {
     assert_eq!(authority.account_count().unwrap(), 1_000);
 
     save(&mut authority.store, "account-count", &4_000u64).unwrap();
+    authority.environment.email_delivery_configured = false;
     attempt(RegistrationMode::ProofOfWork, &mut authority);
-    authority.environment.registration_email_configured = true;
+    authority.environment.email_delivery_configured = true;
     attempt(RegistrationMode::Email, &mut authority);
     assert_eq!(authority.account_count().unwrap(), 4_000);
 
@@ -847,6 +850,7 @@ fn usage_report_rejects_invalid_monthly_relay_budget() {
                     wire_bytes: 0,
                     forwarded_bytes: 0,
                     admission_refusals: 0,
+                    connections: None,
                 },
             },
         };

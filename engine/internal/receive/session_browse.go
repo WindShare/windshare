@@ -345,7 +345,7 @@ func (l *ContentLease) SettlementErrors() (admissionErr, runtimeErr, connectionE
 		if activeSession.runtime != nil && !activeSession.runtime.PathsExhausted() {
 			connectionErr = nil
 		}
-		peerStop, relayStop = s.shareStopErrorsFor(activeSession)
+		peerStop, relayStop = activeSession.shareStopErrors()
 	}
 	return
 }
@@ -400,7 +400,7 @@ func (s *Session) unavailableErrorLocked() error {
 	if s.err != nil {
 		return s.err
 	}
-	if s.shareStopped {
+	if s.stop.Source == ShareStopRelays {
 		return relayset.ErrReceiverShareStopped
 	}
 	if s.closing || s.state == SessionClosed || s.lifetime.Err() != nil {

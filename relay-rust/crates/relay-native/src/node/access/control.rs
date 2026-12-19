@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use windshare_relay_access::{
     Issuer,
-    restrictions::Restrictions,
+    blocks::Blocks,
     trust::{self, Generation, TrustStore},
     usage::{NodePolicy, Reply, SignedReply},
 };
@@ -56,7 +56,8 @@ pub struct AccessUpdate {
 
 pub struct AccessSnapshot {
     pub authorities: Vec<AuthorityState>,
-    pub restrictions: Vec<(Issuer, Restrictions)>,
+    pub blocks: Vec<(Issuer, Blocks)>,
+    pub revocations: BTreeMap<Issuer, super::RevocationState>,
     pub quotas: Vec<(AccountKey, Quota)>,
     pub quota_day_floor: u64,
 }
@@ -96,12 +97,15 @@ impl Service {
         for authority in snapshot.authorities {
             state.authorities.apply(authority)?;
         }
-        for (issuer, restrictions) in snapshot.restrictions {
+        for (issuer, blocks) in snapshot.blocks {
+            state.blocks.entry(issuer).or_default().advance(blocks);
+        }
+        for (issuer, revocations) in snapshot.revocations {
             state
-                .restrictions
+                .revocations
                 .entry(issuer)
                 .or_default()
-                .advance(restrictions);
+                .merge(revocations);
         }
         let mut quotas_changed = state.quotas.retire_before(snapshot.quota_day_floor, now) != 0;
         for (key, quota) in snapshot.quotas {
@@ -167,6 +171,14 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn generation_installed(&self, generation: Generation) -> bool {
+        self.read()
+            .authorities
+            .trusted
+            .generation(generation.issuer)
+            .is_some_and(|known| known.number >= generation.number)
     }
 
     pub fn verify_reply<T: DeserializeOwned>(

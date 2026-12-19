@@ -58,23 +58,101 @@ fn classifies_image_gif_text_and_unsupported_files() {
 }
 
 #[test]
-fn sanitizes_and_soft_wraps_minified_text_safely() {
-    let raw = "line1\r\n\tindented\u{202E}hidden\n";
-    let clean = sanitize_preview_text(raw);
-    assert_eq!(clean.text, "line1\n    indentedhidden\n");
+fn display_and_clipboard_share_normalization_but_not_layout() {
+    let raw = "line1\r\n\tindented\u{202E}hidden\u{0007}\rend";
+    let preview = prepare_preview_text(raw, false);
+    assert_eq!(preview.extent, TextPreviewExtent::Complete);
+    assert_eq!(preview.display.as_ref(), "line1\n    indentedhidden\nend");
+    assert_eq!(preview.clipboard, "line1\n\tindentedhidden\nend");
 
-    let minified = "a".repeat(600);
-    let wrapped = sanitize_preview_text(&minified);
-    assert!(wrapped.line_count >= 3);
-    assert!(
-        wrapped
-            .text
-            .lines()
-            .all(|line| line.chars().count() <= MAX_DISPLAY_LINE_CHARS)
+    let prefix = prepare_preview_text(raw, true);
+    assert_eq!(prefix.extent, TextPreviewExtent::SourceTruncated);
+    assert_eq!(prefix.display, preview.display);
+    assert_eq!(prefix.clipboard, preview.clipboard);
+}
+
+#[test]
+fn tab_expansion_preserves_all_loaded_rows_even_when_the_file_continues() {
+    let row = "1\t2\n";
+    let raw = row.repeat(MAX_RENDERED_TEXT_BYTES / row.len());
+    let full = prepare_preview_text(&raw, false);
+    let prefix = prepare_preview_text(&raw, true);
+
+    let displayed_row = "1    2\n";
+    let rows = MAX_RENDERED_TEXT_BYTES / displayed_row.len();
+    assert_eq!(full.extent, TextPreviewExtent::DisplayTruncated);
+    assert_eq!(full.clipboard, raw);
+    assert_eq!(
+        full.display.as_ref(),
+        format!("{}1", displayed_row.repeat(rows))
     );
-    // Clipboard copy text preserves tabs and long single lines without soft-wrapping.
-    assert_eq!(sanitize_copy_text(raw), "line1\n\tindentedhidden\n");
-    assert_eq!(sanitize_copy_text(&minified), minified);
+    assert_eq!(prefix.extent, TextPreviewExtent::SourceTruncated);
+    assert_eq!(prefix.display, full.display);
+    assert_eq!(prefix.clipboard.len(), raw.len());
+    assert_eq!(prefix.clipboard, raw);
+}
+
+#[test]
+fn soft_breaks_preserve_all_loaded_json_text() {
+    let value = "x".repeat(MAX_RENDERED_TEXT_BYTES - 2);
+    let json = format!("\"{value}\"");
+    let preview = prepare_preview_text(&json, false);
+    assert_eq!(preview.extent, TextPreviewExtent::DisplayTruncated);
+    assert_eq!(preview.clipboard, json);
+    assert_eq!(preview.display.len(), MAX_RENDERED_TEXT_BYTES);
+    assert!(
+        preview
+            .display
+            .lines()
+            .all(|line| line.len() <= MAX_DISPLAY_LINE_CHARS)
+    );
+
+    let prefix = prepare_preview_text(&json, true);
+    assert_eq!(prefix.extent, TextPreviewExtent::SourceTruncated);
+    assert_eq!(prefix.clipboard.len(), json.len());
+    assert_eq!(prefix.clipboard, json);
+}
+
+#[test]
+fn render_budget_never_splits_a_tab_wrap_or_utf8_character() {
+    let line = "a".repeat(MAX_DISPLAY_LINE_CHARS - 2);
+    let tab = format!("{line}\t");
+    let expanded = format!("{line}  \n  ");
+    let partial = render_preview_text(&tab, expanded.len() - 1);
+    assert!(partial.truncated);
+    assert_eq!(partial.text, line);
+    let exact = render_preview_text(&tab, expanded.len());
+    assert!(!exact.truncated);
+    assert_eq!(exact.text, expanded);
+
+    let line = "a".repeat(MAX_DISPLAY_LINE_CHARS);
+    let emoji = format!("{line}🍂");
+    let partial = render_preview_text(&emoji, emoji.len());
+    assert!(partial.truncated);
+    assert_eq!(partial.text, line);
+    let exact = render_preview_text(&emoji, emoji.len() + 1);
+    assert!(!exact.truncated);
+    assert_eq!(exact.text, format!("{line}\n🍂"));
+
+    let partial = render_preview_text("中\t🍂", 10);
+    assert!(partial.truncated);
+    assert_eq!(partial.text, "中    ");
+}
+
+#[test]
+fn exact_display_limit_and_filtered_tail_are_not_truncation() {
+    let raw = "abc\n".repeat(MAX_RENDERED_TEXT_BYTES / 4);
+    let preview = prepare_preview_text(&raw, false);
+    assert_eq!(preview.extent, TextPreviewExtent::Complete);
+    assert_eq!(preview.display.as_ref(), raw);
+    assert_eq!(preview.clipboard, raw);
+
+    let cleaned = prepare_preview_text("abc\n\u{2066}", false);
+    assert_eq!(cleaned.extent, TextPreviewExtent::Complete);
+    assert_eq!(cleaned.clipboard, "abc\n");
+    let empty = prepare_preview_text("", false);
+    assert_eq!(empty.extent, TextPreviewExtent::Complete);
+    assert!(empty.clipboard.is_empty() && empty.display.is_empty());
 }
 
 #[test]

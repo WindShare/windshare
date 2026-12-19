@@ -96,5 +96,6 @@ func (s *RevisionStore) publishLeaseLocked(
 	revision.activeLeases++
 	revision.leases[leaseID] = state
 	s.leases[leaseID] = state
+	s.refreshExpiryLocked()
 	return lease, nil
 }

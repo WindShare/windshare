@@ -1,0 +1,1 @@
+[ChineseSimplified.isl](https://github.com/jrsoftware/issrc/blob/6ef32198ef1f7b7b375cd4b6b90896c2a58eb4c2/Files/Languages/ChineseSimplified.isl) is the upstream Inno Setup 6.5+ translation. It is pinned here because some installations omit the language file. See [license.txt](license.txt).

@@ -252,7 +252,7 @@ func runReceiveEvidenceSample(
 }
 
 func reserveReceiveEvidenceOutput(ctx context.Context, descriptor catalog.ShareDescriptor, authority output.Authority) (output.Operation, error) {
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		return output.Operation{}, err
 	}
 	rules, err := transfer.NewSelectionRules(true, nil)

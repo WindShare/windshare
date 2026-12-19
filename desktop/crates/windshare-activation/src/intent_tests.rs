@@ -98,6 +98,69 @@ fn file_manager_launch_preserves_mixed_roots_dash_names_and_user_facing_kind() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn nautilus_preserves_item_boundaries_and_decodes_each_uri_once() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let selection = concat!(
+        "file:///tmp/report.txt\n",
+        "file:///tmp/report.txt%0A\n",
+        "file:///tmp/a%0Ab\n",
+        "file:///tmp/dir%0a/child\n",
+        "file://localhost/tmp/%E8%B5%84%E6%96%99%20+%23%250A\n",
+        "file:///tmp/raw%FFbyte\n",
+    );
+    let standard = inspect_standard(["--nautilus-share", selection].map(OsString::from));
+    let launch::Launch::Application {
+        activation: Activation::ShareSelection(intent),
+        ..
+    } = standard.parse(&root("unrelated")).unwrap()
+    else {
+        panic!("expected a file manager selection");
+    };
+    assert_eq!(intent.source, EntrySource::FileManager);
+    let paths: Vec<_> = intent
+        .roots
+        .iter()
+        .map(|path| path.as_os_str().as_bytes())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            b"/tmp/report.txt".as_slice(),
+            b"/tmp/report.txt\n",
+            b"/tmp/a\nb",
+            b"/tmp/dir\n/child",
+            "/tmp/资料 +#%0A".as_bytes(),
+            b"/tmp/raw\xffbyte",
+        ]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nautilus_rejects_the_entire_selection_if_any_item_is_ambiguous_or_remote() {
+    for args in [
+        vec!["--nautilus-share"],
+        vec!["--nautilus-share", ""],
+        vec!["--nautilus-share", "recent:///synthetic-recent-id\n"],
+        vec!["--nautilus-share", "file:///tmp/a\nsftp://host/b\n"],
+        vec!["--nautilus-share", "file:///tmp/a\nfile://other/tmp/b"],
+        vec!["--nautilus-share", "file:///tmp/a\nfile:///tmp/%ZZ\n"],
+        vec!["--nautilus-share", "file:///tmp/a\n\nfile:///tmp/b\n"],
+        vec!["--nautilus-share", "file:///tmp/a\n\n"],
+        vec!["--nautilus-share", "/tmp/a\n/tmp/b"],
+        vec!["--nautilus-share", "file:///tmp/a", "b"],
+    ] {
+        let standard = inspect_standard(args.iter().map(OsString::from));
+        let Err(error) = standard.parse(&root("unrelated")) else {
+            panic!("unexpectedly accepted {args:?}");
+        };
+        assert_eq!(error.kind, launch::LaunchKind::UserFacing);
+    }
+}
+
 #[test]
 fn activation_token_rejects_empty_control_and_oversized_values_including_wire_decode() {
     let valid = ActivationToken::parse("xdg-token-123").unwrap();

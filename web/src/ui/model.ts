@@ -97,17 +97,28 @@ export interface SelectionDraft {
   readonly empty: boolean
 }
 
+export type ShareJoinFailure = Readonly<{
+  kind: 'open' | 'shareEnded' | 'invalidLink' | 'secureContext' | 'relayAccessDenied' | 'browserCatalogLimit'
+  detail: string
+}>
+
+export type ShareSwitchFailure = Readonly<{
+  kind: 'share-switch-failed'
+  attemptedShareId: string | null
+  cause: ShareJoinFailure
+}>
+
 export type ReceiverFailure =
   | string
+  | ShareJoinFailure
+  | ShareSwitchFailure
   | Readonly<{ kind: 'blocked'; reason: ReceiveBlockReason }>
   | Readonly<{ kind: 'save-unavailable'; reason: SaveUnavailableReason }>
+  | Readonly<{ kind: 'save-alternative'; choice: import('../output/model').ArtifactChoice; retry: () => void }>
   | Readonly<{ kind: 'source-changed'; scope: SourceChangeScope }>
   | Readonly<{ kind: 'replacement-not-found'; path: string }>
   | Readonly<{ kind: 'restore-target-missing'; directoryLabel: string }>
-  | Readonly<{
-      kind: 'open' | 'invalidLink' | 'secureContext' | 'permissionDenied' | 'relayAccessDenied' | 'browserCatalogLimit' | 'shareCatalogLimit'
-      detail: string
-    }>
+  | Readonly<{ kind: 'permissionDenied' | 'shareCatalogLimit'; detail: string }>
 
 /**
  * Failures where downloading the original file from the current share link is
@@ -115,7 +126,7 @@ export type ReceiverFailure =
  */
 export function suppressesPreviewOriginalDownload(failure: ReceiverFailure): boolean {
   return typeof failure !== 'string' &&
-    (failure.kind === 'relayAccessDenied' || failure.kind === 'source-changed')
+    (failure.kind === 'shareEnded' || failure.kind === 'relayAccessDenied' || failure.kind === 'source-changed')
 }
 
 export interface LocalChoiceAdmission {
@@ -141,8 +152,8 @@ export type ReceiverConnection =
 export interface ReceiverSnapshot {
   readonly connection: ReceiverConnection
   readonly joinSessionId: number
+  readonly publicShareId: string | null
   readonly share: ShareIdentity | null
-  readonly reportUrl: string | null
   readonly browse: BrowseState
   readonly draft: SelectionDraft
   readonly startAdmission: StartAdmission

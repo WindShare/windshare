@@ -36,14 +36,16 @@ type accountService interface {
 	ReloadSelection(context.Context) error
 	ObserveAccount() func()
 	RefreshOnce(context.Context) (account.RefreshOutcome, error)
+	RefreshProfile(context.Context, string, string) error
 	Register(context.Context) error
+	ResumeRegistration(context.Context) error
 	Login(context.Context, string, string) error
 	SetPassword(context.Context, string, string, string) error
 	SetNickname(context.Context, string, string) error
 	RequestProfileEmail(context.Context, string, string) error
 	ConfirmProfileEmail(context.Context, string, string, string) error
-	RequestEmail(context.Context, string) error
-	VerifyEmail(context.Context, string) error
+	RequestEmail(context.Context, string) (account.Operation, error)
+	VerifyEmailCodeForDelivery(context.Context, uint64, string) error
 	RevokeCredential(context.Context, string, [16]byte) error
 }
 
@@ -56,7 +58,8 @@ type dependencies struct {
 	openReceiveSession    func(context.Context, engine.ReceiveSessionRequest) (receiveSessionHandle, error)
 	startReceive          func(context.Context, engine.ReceiveRequest, receiveSessionHandle) (receiveTaskHandle, error)
 	listRetainedReceives  func(context.Context, string) (recovery.Snapshot, error)
-	discardReceive        func(context.Context, string, receivecontract.OperationID) (recovery.DiscardReport, error)
+	lookupRetainedReceive func(context.Context, string, receivecontract.OperationID) (*recovery.Operation, error)
+	discardReceive        func(context.Context, string, receivecontract.OperationID, receivecontract.DiscardPolicy) (recovery.DiscardReport, error)
 	close                 func(context.Context) error
 	load                  func() (relayconfig.Config, error)
 	setup                 func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error)
@@ -138,14 +141,16 @@ type Application struct {
 	receiveSessions          map[string]*receiveSessionRecord
 	receiveSessionSeq        uint64
 	receives                 map[string]*receiveTransferRecord
-	receiveDownloadReceipts  receiveDownloadReceipts
-	stoppedShareInstances    map[catalog.ShareInstance]struct{}
+	receiveDownloadReceipts  receiveReceipts[receiveDownloadReceipt]
+	discardReceipts          receiveReceipts[discardReceipt]
+	senderStops              map[catalog.ShareInstance]engine.ReceiveStopEvidence
+	pendingRetainedStops     []engine.ReceiveStopEvidence
 	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
-	retainedRoot             string
+	discoveryRoot            string
 	retainedScanSeq          uint64
 	retainedScanError        *Failure
-	retainedOps              []*retainedReceiveRecord
-	retainedDiscards         map[receivecontract.OperationID]struct{}
+	retainedOps              map[string]*retainedReceiveRecord
+	retainedDiscards         map[string]struct{}
 }
 
 func newApplication(sessionID string, deps dependencies) *Application {
@@ -159,10 +164,11 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		setupRequests:            make(map[string]setupCommand),
 		receiveSessions:          make(map[string]*receiveSessionRecord),
 		receives:                 make(map[string]*receiveTransferRecord),
-		receiveDownloadReceipts:  newReceiveDownloadReceipts(maximumOperations),
-		stoppedShareInstances:    make(map[catalog.ShareInstance]struct{}),
+		receiveDownloadReceipts:  newReceiveReceipts[receiveDownloadReceipt](maximumOperations),
+		discardReceipts:          newReceiveReceipts[discardReceipt](maximumOperations),
+		senderStops:              make(map[catalog.ShareInstance]engine.ReceiveStopEvidence),
 		sourceChangedSingleFiles: make(map[catalog.ShareInstance]struct{}),
-		retainedDiscards:         make(map[receivecontract.OperationID]struct{}),
+		retainedDiscards:         make(map[string]struct{}),
 	}
 	a.preferences = (relayconfig.Config{}).Preferences(deps.defaultFrontend)
 	a.lifetime, a.cancelLifetime = context.WithCancel(context.Background())
@@ -170,20 +176,24 @@ func newApplication(sessionID string, deps dependencies) *Application {
 	return a
 }
 
+func (a *Application) executePreferences(request Request) Message {
+	settings, err := a.deps.load()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	reply := Message{Version: ProtocolVersion, ID: request.ID}
+	if err != nil {
+		reply.Error = failure("settings_unavailable", err)
+		return reply
+	}
+	a.preferences = settings.Preferences(a.deps.defaultFrontend)
+	snapshot := a.snapshotLocked()
+	reply.Snapshot = &snapshot
+	return reply
+}
+
 func (a *Application) execute(request Request) Message {
 	if request.Command == "preferences" {
-		settings, err := a.deps.load()
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		reply := Message{Version: ProtocolVersion, ID: request.ID}
-		if err != nil {
-			reply.Error = failure("settings_unavailable", err)
-			return reply
-		}
-		a.preferences = settings.Preferences(a.deps.defaultFrontend)
-		snapshot := a.snapshotLocked()
-		reply.Snapshot = &snapshot
-		return reply
+		return a.executePreferences(request)
 	}
 	var loadedPreferences *relayconfig.Preferences
 	var loadErr error
@@ -205,6 +215,9 @@ func (a *Application) execute(request Request) Message {
 	switch request.Command {
 	case "receive_download":
 		reply.DownloadTransferID, err = a.receiveDownloadLocked(request)
+	case "receive_conflict_page":
+		// A drawer read is private to its requester and must not publish a snapshot.
+		return a.receiveConflictPageLocked(request)
 	case "set_sender_trace":
 		err = a.setSenderTrace(request)
 	case "reload_account_selection":

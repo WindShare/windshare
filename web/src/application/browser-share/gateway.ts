@@ -1,5 +1,4 @@
 import { BuiltinNetwork } from '../network/builtin'
-import type { ShareReport } from '../network/report'
 import {
   CatalogClient,
   type CatalogScanProgressListener,
@@ -28,8 +27,11 @@ import { capabilityFromInput } from './capability-input'
 import { encodeBase64Url } from '../../crypto/bytes'
 import { BrowserSessionFactory } from '../../receiver/session-factory'
 import { joinBrowserRelays } from '../../receiver/browser-join'
-import type { InitialJoinOptions } from '../../receiver/initial-join'
-import { receiverRelayBases, type RelayCandidateSource } from '../../receiver/relay-selection/candidates'
+import { confirmedShareEnd } from '../../receiver/recovery-failure'
+import type { RecoveryScope, ShareStopEvidence } from '../../transfer/recovery-scope'
+import { LinkRecovery, type ReceiverNetwork } from './link-recovery'
+import type { InitialJoinOptions, InitialJoinState } from '../../receiver/initial-join'
+import { receiverRelayBases, RelayCandidates } from '../../receiver/relay-selection/candidates'
 import type { ReceiverPathActivitySnapshot } from '../../receiver/path-activity'
 import type { ConnectivityPolicy } from '../../connectivity/receiver-policy'
 import { ReceiverReconnectSupervisor } from '../../receiver/supervisor'
@@ -90,10 +92,22 @@ export class BrowseNavigationError extends Error {
   }
 }
 
+export type StoppedShare = { readonly evidence: ShareStopEvidence } & (
+  | { readonly descriptor: Pick<ShareDescriptor, 'shareInstanceId' | 'syntheticRootId'>; readonly scope: RecoveryScope | undefined }
+  | { readonly descriptor?: never; readonly scope: RecoveryScope }
+)
+
+type ShareStopListener = (stop: StoppedShare) => void
+
 export class JoinedBrowserShare {
   readonly descriptor: ShareDescriptor
+  readonly publicShareId: string
   readonly recoveryIdentity: string
-  readonly report: ShareReport | undefined
+  readonly recoveryScope: RecoveryScope | undefined
+  readonly #linkRecovery: LinkRecovery | undefined
+
+  get stopScope(): RecoveryScope | undefined { return this.#linkRecovery?.confirmed ?? this.recoveryScope }
+
   #selection = new SelectionPolicy(true)
 
   get selection(): SelectionPolicy { return this.#selection }
@@ -116,14 +130,32 @@ export class JoinedBrowserShare {
     readonly descriptor: ShareDescriptor
     readonly supervisor: ReceiverReconnectSupervisor
     readonly catalog: CatalogClient
-    readonly recoveryIdentity: string
-    readonly report?: ShareReport
+    readonly publicShareId: string
+    readonly senderKeyHash: Uint8Array
+    readonly recoveryScope?: RecoveryScope
+    readonly linkRecovery?: LinkRecovery
+    readonly onStopped?: ShareStopListener
   }) {
     this.descriptor = options.descriptor
-    this.recoveryIdentity = options.recoveryIdentity
-    this.report = options.report
+    this.publicShareId = options.publicShareId
+    this.recoveryScope = options.recoveryScope
+    this.#linkRecovery = options.linkRecovery
+    this.recoveryIdentity = [
+      this.publicShareId,
+      encodeBase64Url(options.senderKeyHash),
+      this.descriptor.shareInstanceId,
+    ].join('.')
     this.#supervisor = options.supervisor
     this.#catalog = options.catalog
+
+    // The supervisor replays stops that raced setup and drops this listener on close.
+    // A parked share still owns its checkpoints even while another link is opening.
+    const { onStopped, descriptor } = options
+    if (onStopped) this.subscribeConnection(connection => {
+      if (connection.kind === 'ended' && connection.reason !== 'share-replaced') {
+        onStopped({ descriptor, scope: this.stopScope, evidence: connection.reason })
+      }
+    })
   }
 
   subscribeConnection(listener: (snapshot: import('../../receiver/connection-state').ReceiverConnectionSnapshot) => void): () => void {
@@ -237,7 +269,7 @@ export class JoinedBrowserShare {
     connectivity: ConnectivityActivation,
     options: Partial<Pick<
       TransferJobOptions,
-      'transferJobId' | 'onProgress' | 'onUncheckpointedWrite' | 'rootPath' | 'discoveryPathHints'
+      'checkpointScopes' | 'transferJobId' | 'onProgress' | 'onUncheckpointedWrite' | 'rootPath' | 'discoveryPathHints'
     >> & {
       readonly selection?: FrozenSelectionPolicy
     } = {},
@@ -282,11 +314,6 @@ export class JoinedBrowserShare {
   async #close(): Promise<void> {
     const failures: unknown[] = []
     try {
-      this.report?.close()
-    } catch (error) {
-      failures.push(error)
-    }
-    try {
       this.#catalog.close()
     } catch (error) {
       failures.push(error)
@@ -299,18 +326,18 @@ export class JoinedBrowserShare {
   }
 }
 
-export interface BrowserJoinOptions extends InitialJoinOptions {
-  /**
-   * Called once relay resolution produces a per-share report tracker.
-   * Returning true transfers failure-path cleanup ownership to the caller
-   * unless the join signal is aborted; successful joins transfer ownership
-   * to the returned JoinedBrowserShare.
-   */
-  readonly onReport?: (report: ShareReport) => boolean
+export interface BrowserJoinProgress {
+  readonly publicShareId: string
+  readonly join: InitialJoinState
+}
+
+interface BrowserJoinOptions extends Omit<InitialJoinOptions, 'onState'> {
+  readonly onState?: (progress: BrowserJoinProgress) => void
+  readonly onStopped?: ShareStopListener
 }
 
 export interface BrowserReceiverGatewayOptions {
-  readonly network?: Pick<BuiltinNetwork, 'resolve' | 'icePool'>
+  readonly network?: ReceiverNetwork
   readonly relayBases?: readonly string[]
   readonly policy?: ConnectivityPolicy
   readonly createCatalogStore?: () => CatalogPageStore
@@ -326,7 +353,7 @@ export interface BrowserReceiverGatewayOptions {
 }
 
 export class BrowserReceiverGateway {
-  readonly #network: Pick<BuiltinNetwork, 'resolve' | 'icePool'>
+  readonly #network: ReceiverNetwork
   readonly #relayBases: readonly string[] | undefined
   readonly #policy: ConnectivityPolicy
   readonly #createCatalogStore: () => CatalogPageStore
@@ -353,7 +380,7 @@ export class BrowserReceiverGateway {
     this.#nativePeerUsable = options.nativePeerUsable
     this.#protocolTrace = options.protocolTrace
     this.#connectivityTrace = options.connectivityTrace
-    this.#peerRecovery = { ...options.peerRecovery, endpoints: options.peerRecovery?.endpoints ?? this.#network.icePool }
+    this.#peerRecovery = options.peerRecovery
     this.#onBlockDispatched = options.onBlockDispatched
     this.#onBlockFetched = options.onBlockFetched
     this.#onContentLaneAdmitted = options.onContentLaneAdmitted
@@ -362,9 +389,7 @@ export class BrowserReceiverGateway {
 
   async join(input: string, pageUrl: string, signal?: AbortSignal, recovery: BrowserJoinOptions = {}): Promise<JoinedBrowserShare> {
     signal?.throwIfAborted()
-    let capability: Suite02CapabilityLink | undefined
-    let report: ShareReport | undefined
-    let reportAdopted = false
+    const capability = await capabilityFromInput(input, pageUrl)
     let relay: RelayReceiverConnection | undefined
     let session: ReceiverSessionRuntime | undefined
     let catalog: CatalogClient | undefined
@@ -372,19 +397,25 @@ export class BrowserReceiverGateway {
     let supervisor: ReceiverReconnectSupervisor | undefined
     let sessionFactory: BrowserSessionFactory | undefined
     try {
-      capability = await capabilityFromInput(input, pageUrl)
       signal?.throwIfAborted()
-      const { onReport, ...initialJoinOptions } = recovery
-      const resolved = this.#resolveRelays(capability, onReport)
-      report = resolved.report
-      reportAdopted = resolved.reportAdopted
+      const publicShareId = capability.shareId
+      const { relayBases, linkRecovery } = this.#resolveRelays(capability)
+      const peerRecovery = this.#policy === 'relay-only' || this.#peerRecovery?.endpoints !== undefined
+        ? this.#peerRecovery
+        : { ...this.#peerRecovery, endpoints: this.#network.iceEndpoints() }
+      const { onStopped, ...initialJoin } = recovery
       const initial = await joinBrowserRelays({
-        ...initialJoinOptions,
-        relayBases: resolved.relayBases,
+        ...initialJoin,
+        // Only the verified public ID belongs in connection details, even for separate-key opens.
+        onState: join => recovery.onState?.({ publicShareId, join }),
+        relayBases,
         capability,
         signal: signal ?? new AbortController().signal,
         decodeRootPreload: decodePreloadedRootPage,
         ...(this.#protocolTrace === undefined ? {} : { protocolTrace: this.#protocolTrace }),
+      }).catch(async (error: unknown) => {
+        await reportInitialStop(error, linkRecovery, capability, onStopped, signal)
+        throw error
       })
       relay = initial.relay
       session = initial.session
@@ -398,13 +429,9 @@ export class BrowserReceiverGateway {
         seedPreloadedRootPage(store, descriptor, initial.preloadedRoot, signal)
       }
       signal?.throwIfAborted()
-      const recoveryIdentity = [
-        capability.shareId,
-        encodeBase64Url(capability.pkHash),
-        descriptor.shareInstanceId,
-      ].join('.')
       sessionFactory = new BrowserSessionFactory({
         relayRecovery: initial.relayRecovery,
+        onRelaysStopped: linkRecovery.confirmRelays,
         capability,
         descriptor,
         descriptorObject: relay.descriptorObject,
@@ -421,7 +448,7 @@ export class BrowserReceiverGateway {
           this.#offersFactory,
           this.#nativePeerUsable,
           this.#connectivityTrace,
-          this.#peerRecovery,
+          peerRecovery,
           this.#onBlockDispatched,
           this.#onBlockFetched,
           this.#onContentLaneAdmitted,
@@ -433,17 +460,20 @@ export class BrowserReceiverGateway {
         operations: supervisor.catalogOperations,
         store,
       })
+      const recoveryScope = await linkRecovery.original
       signal?.throwIfAborted()
       return new JoinedBrowserShare({
         descriptor,
+        linkRecovery,
+        ...(recoveryScope === undefined ? {} : { recoveryScope }),
+        ...(onStopped === undefined ? {} : { onStopped }),
         supervisor,
         catalog,
-        recoveryIdentity,
-        ...(report === undefined ? {} : { report }),
+        publicShareId,
+        senderKeyHash: capability.pkHash,
       })
     } catch (error) {
       await cleanupFailedJoin({
-        report: !reportAdopted || signal?.aborted ? report : undefined,
         catalog,
         store,
         supervisor,
@@ -453,25 +483,33 @@ export class BrowserReceiverGateway {
       })
       throw error
     } finally {
-      capability?.readSecret.fill(0)
+      capability.readSecret.fill(0)
     }
   }
 
-  #resolveRelays(
-    capability: Suite02CapabilityLink,
-    onReport?: BrowserJoinOptions['onReport'],
-  ): {
-    readonly relayBases: RelayCandidateSource
-    readonly report: ShareReport | undefined
-    readonly reportAdopted: boolean
+  #resolveRelays(capability: Suite02CapabilityLink): {
+    relayBases: RelayCandidates; linkRecovery: LinkRecovery
   } {
-    if (this.#relayBases !== undefined) {
-      return { relayBases: this.#relayBases, report: undefined, reportAdopted: false }
-    }
-    const resolved = this.#network.resolve(capability)
-    const reportAdopted = resolved.report !== undefined && onReport?.(resolved.report) === true
-    return { relayBases: resolved.candidates, report: resolved.report, reportAdopted }
+    // Snapshot the hints used for this race before alias expansion. Derivation runs
+    // alongside the handshake and cannot prevent admission if local crypto fails.
+    const hints = this.#relayBases === undefined ? capability : { ...capability, relays: this.#relayBases, nodeAliases: [] }
+    const relayBases = this.#relayBases === undefined ? this.#network.resolve(capability) : new RelayCandidates(this.#relayBases)
+    return { relayBases, linkRecovery: new LinkRecovery(hints, relayBases, this.#network) }
   }
+}
+
+async function reportInitialStop(
+  error: unknown, recovery: LinkRecovery, capability: Suite02CapabilityLink,
+  onStopped: ShareStopListener | undefined, signal?: AbortSignal,
+): Promise<void> {
+  const evidence = confirmedShareEnd(error)
+  if (!onStopped || evidence === null || evidence === 'share-replaced') return
+  if (evidence === 'all-relays-stopped') {
+    try { await recovery.confirmRelays(capability) } catch { /* Original hints remain usable. */ }
+  }
+  const scope = recovery.confirmed ?? await recovery.original
+  if (!scope || signal?.aborted) return
+  try { onStopped({ evidence, scope }) } catch { /* Local cleanup cannot replace the join failure. */ }
 }
 
 function freezeBrowsePage(directory: BrowseDirectory, page: CatalogPage): BrowsePage {
@@ -485,7 +523,6 @@ function freezeBrowsePage(directory: BrowseDirectory, page: CatalogPage): Browse
 }
 
 async function cleanupFailedJoin(resources: {
-  readonly report: ShareReport | undefined
   readonly catalog: CatalogClient | undefined
   readonly store: CatalogPageStore | undefined
   readonly supervisor: ReceiverReconnectSupervisor | undefined
@@ -493,11 +530,6 @@ async function cleanupFailedJoin(resources: {
   readonly relay: RelayReceiverConnection | undefined
   readonly sessionFactory: BrowserSessionFactory | undefined
 }): Promise<void> {
-  try {
-    resources.report?.close()
-  } catch {
-    // The join failure remains the actionable cause; cleanup continues below.
-  }
   try {
     (resources.catalog ?? resources.store)?.close()
   } catch {

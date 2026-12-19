@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -70,8 +72,14 @@ func TestInterruptedRangeRetainsOnlyAuthenticatedDeliveredIntervals(t *testing.T
 	if count.Load() != 1 || !bytes.Equal(written, f.payload) {
 		t.Fatalf("replacement=%d output=%d", count.Load(), len(written))
 	}
+	if owner := s.RevisionSessionID(opened.Handle); owner != s.ProtocolSessionID() || owner == runtime.ProtocolSessionID() {
+		t.Fatalf("refreshed handle retained the wrong generation: %v", owner)
+	}
 	if err = s.ReleaseRevision(context.Background(), opened.Handle); err != nil {
 		t.Fatal(err)
+	}
+	if owner := s.RevisionSessionID(opened.Handle); !owner.IsZero() {
+		t.Fatalf("released handle still has an owner: %v", owner)
 	}
 	if err = s.ReleaseRevision(context.Background(), opened.Handle); !errors.Is(err, content.ErrInvalidLease) {
 		t.Fatal(err)
@@ -123,6 +131,9 @@ func TestReplacementRevisionDriftRejectsRetainedProgress(t *testing.T) {
 	err = s.ReadRange(context.Background(), opened.Handle, opened.Descriptor, content.Range{Offset: first.End, End: opened.Descriptor.ExactSize()}, sink)
 	if !errors.Is(err, content.ErrRevisionStale) || delivered != first.End {
 		t.Fatalf("drift=%v delivered=%d", err, delivered)
+	}
+	if owner := s.RevisionSessionID(opened.Handle); owner != runtime.ProtocolSessionID() || owner == s.ProtocolSessionID() {
+		t.Fatalf("rejected refresh changed the lease owner: %v", owner)
 	}
 	if err = s.ReleaseRevision(context.Background(), opened.Handle); err != nil {
 		t.Fatal(err)
@@ -390,6 +401,61 @@ func TestCatalogReplayPreservesCommitmentAndGenerationFence(t *testing.T) {
 	}
 	if _, err = s.NewTransferJob(transfer.ReceiveIntent{}, transfer.TransferJobID{}, nil, diagnostics.Sink{}); !errors.Is(err, transfer.ErrInvalidTransferJob) {
 		t.Fatal(err)
+	}
+}
+
+func TestCanceledDirectoryReopenAfterSessionReplacement(t *testing.T) {
+	f := newFixture(t, true)
+	// The fixture already has one file, so adding a full page leaves a second page to fetch.
+	for i := range catalog.MaxCatalogPageEntries {
+		name := filepath.Join(filepath.Dir(f.filename), fmt.Sprintf("sibling-%d", i))
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	initial, wire := f.connect()
+	s, err := New(t.Context(), initial, func(context.Context, *receiversession.Runtime) (*receiversession.Runtime, error) {
+		next, _ := f.connect()
+		return next, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	root := readDirectoryEntries(t, t.Context(), s, initial.Descriptor().SyntheticRoot())
+	directory, _ := root[0].DirectoryID()
+	cursor, err := s.OpenDirectoryPagesLive(t.Context(), directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, ok, err := cursor.Next(t.Context())
+	if err != nil || !ok || first.Terminal() {
+		t.Fatalf("expected a nonterminal first page, ok=%v err=%v", ok, err)
+	}
+
+	// A parked browse cursor can outlive its session when the engine reconnects in the background.
+	_ = wire.Close()
+	if _, err := s.WaitSessionChange(t.Context(), initial.ProtocolSessionID()); err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, ok, err := cursor.Next(canceled); ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled page turn: ok=%v err=%v", ok, err)
+	}
+	if err := cursor.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	retry, err := s.OpenDirectoryPagesLive(t.Context(), directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := readAllCursorPages(t, retry)
+	if len(pages) != 2 || pages[0].Commitment() != first.Commitment() || !pages[1].Terminal() {
+		t.Fatalf("retry did not return the same complete directory, pages=%d", len(pages))
 	}
 }
 

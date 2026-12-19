@@ -1,4 +1,4 @@
-use crate::{ProofKind, Store};
+use crate::{Store, challenges::REGISTRATION_EMAIL_PREFIX};
 use anyhow::{Result, anyhow};
 use std::{cell::RefCell, rc::Rc};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -8,18 +8,10 @@ const EXPIRED_PROOF_BATCH_SIZE: i64 = 64;
 const EXPIRED_RATE_LIMIT_BATCH_SIZE: i64 = 64;
 const PROOF_EXPIRY_EXPR: &str = "json_extract(value, '$.expires_at')";
 const RATE_LIMIT_EXPIRY_EXPR: &str = "COALESCE(json_extract(value, '$.expires_at'), 0)";
-const RATE_LIMIT_KEY_PREDICATE: &str =
-    "key GLOB 'throttle/*' OR key GLOB 'creation-source/*' OR key GLOB 'work-issuance-source/*'";
-const RATE_LIMIT_EXPIRY_INDEX: &str = "authority_rate_limit_expiry";
-const REPORT_CREATED_AT_EXPR: &str = "json_extract(value, '$.created_at')";
-const REPORTS_NEWEST_INDEX: &str = "authority_reports_newest";
+const RATE_LIMIT_KEY_PREDICATE: &str = "key GLOB 'throttle/*' OR key GLOB 'creation-source/*'";
+const RATE_LIMIT_EXPIRY_INDEX: &str = "authority_throttle_expiry";
 
-const fn proof_expiry_index(kind: ProofKind) -> &'static str {
-    match kind {
-        ProofKind::Work => "registration_work_expiry",
-        ProofKind::Email => "registration_email_expiry",
-    }
-}
+const EMAIL_EXPIRY_INDEX: &str = "registration_email_expiry";
 
 #[derive(Clone)]
 pub struct Database(SqlStorage);
@@ -40,28 +32,18 @@ impl Database {
         ))?;
         // Provision partial indexes upfront outside transactions so online requests
         // never trigger full-table index builds or execute DDL on read paths.
-        for kind in [ProofKind::Work, ProofKind::Email] {
-            let index = proof_expiry_index(kind);
-            let proof_keys = format!("key GLOB '{}/*'", kind.registration_prefix());
-            api(self.0.exec(
-                &format!(
-                    "CREATE INDEX IF NOT EXISTS {index} ON authority_records ({PROOF_EXPIRY_EXPR}) WHERE {proof_keys}"
-                ),
-                None,
-            ))?;
-        }
         api(self.0.exec(
             &format!(
-                "CREATE INDEX IF NOT EXISTS {RATE_LIMIT_EXPIRY_INDEX} \
-                 ON authority_records ({RATE_LIMIT_EXPIRY_EXPR}) \
-                 WHERE {RATE_LIMIT_KEY_PREDICATE}"
+                "CREATE INDEX IF NOT EXISTS {EMAIL_EXPIRY_INDEX} ON authority_records ({PROOF_EXPIRY_EXPR}) \
+                 WHERE key GLOB '{REGISTRATION_EMAIL_PREFIX}/*'"
             ),
             None,
         ))?;
         api(self.0.exec(
             &format!(
-                "CREATE INDEX IF NOT EXISTS {REPORTS_NEWEST_INDEX} \
-                 ON authority_records ({REPORT_CREATED_AT_EXPR} DESC, key DESC) WHERE key GLOB 'report/*'"
+                "CREATE INDEX IF NOT EXISTS {RATE_LIMIT_EXPIRY_INDEX} \
+                 ON authority_records ({RATE_LIMIT_EXPIRY_EXPR}) \
+                 WHERE {RATE_LIMIT_KEY_PREDICATE}"
             ),
             None,
         ))?;
@@ -100,15 +82,20 @@ impl Store for Database {
         ))?;
         Ok(())
     }
-    fn prune_registration_proofs(&mut self, kind: ProofKind, now: u64) -> Result<()> {
-        let index = proof_expiry_index(kind);
-        let proof_keys = format!("key GLOB '{}/*'", kind.registration_prefix());
+    fn delete_range(&mut self, start: &str, end: &str) -> Result<()> {
+        api(self.0.exec(
+            "DELETE FROM authority_records WHERE key BETWEEN ? AND ?",
+            Some(vec![start.into(), end.into()]),
+        ))?;
+        Ok(())
+    }
+    fn prune_registration_emails(&mut self, now: u64) -> Result<()> {
         // Reclaim expired proof rows as new ones arrive, with bounded work per issuance.
         api(self.0.exec(
             &format!(
                 "DELETE FROM authority_records WHERE key IN (
-                    SELECT key FROM authority_records INDEXED BY {index}
-                    WHERE {proof_keys} AND {PROOF_EXPIRY_EXPR} <= ?
+                    SELECT key FROM authority_records INDEXED BY {EMAIL_EXPIRY_INDEX}
+                    WHERE key GLOB '{REGISTRATION_EMAIL_PREFIX}/*' AND {PROOF_EXPIRY_EXPR} <= ?
                     ORDER BY {PROOF_EXPIRY_EXPR} LIMIT ?
                 )"
             ),
@@ -136,53 +123,6 @@ impl Store for Database {
             ]),
         ))?;
         Ok(())
-    }
-    fn reports_after(
-        &self,
-        after: Option<crate::ReportPosition>,
-        limit: usize,
-    ) -> Result<Vec<crate::Report>> {
-        let read = |filter: &str,
-                    order: &str,
-                    mut args: Vec<SqlStorageValue>,
-                    limit: usize|
-         -> Result<Vec<crate::Report>> {
-            args.push(i64::try_from(limit)?.into());
-            let rows = api(self.0.exec(
-                &format!(
-                    "SELECT value FROM authority_records INDEXED BY {REPORTS_NEWEST_INDEX}
-                 WHERE key GLOB 'report/*' {filter} ORDER BY {order} LIMIT ?"
-                ),
-                Some(args),
-            ))?;
-            rows.raw()
-                .map(|row| match api(row)?.as_slice() {
-                    [SqlStorageValue::String(value)] => Ok(serde_json::from_str(value)?),
-                    _ => Err(anyhow!("invalid report row")),
-                })
-                .collect()
-        };
-        let order = format!("{REPORT_CREATED_AT_EXPR} DESC, key DESC");
-        let Some(after) = after else {
-            return read("", &order, vec![], limit);
-        };
-        // Two index ranges let SQLite seek past both timestamp and ID ties.
-        let time = i64::try_from(after.created_at)?;
-        let mut reports = read(
-            &format!("AND {REPORT_CREATED_AT_EXPR} = ? AND key < ?"),
-            "key DESC",
-            vec![time.into(), crate::store::key("report", &after.id).into()],
-            limit,
-        )?;
-        if reports.len() < limit {
-            reports.extend(read(
-                &format!("AND {REPORT_CREATED_AT_EXPR} < ?"),
-                &order,
-                vec![time.into()],
-                limit - reports.len(),
-            )?);
-        }
-        Ok(reports)
     }
     fn scan_after(
         &self,

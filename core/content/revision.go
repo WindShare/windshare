@@ -10,6 +10,7 @@ import (
 
 var (
 	ErrRevisionStale        = errors.New("catalog file version candidate is stale")
+	ErrRevisionUnavailable  = errors.New("source revision cannot be verified at this time")
 	ErrRevisionNotFound     = errors.New("catalog file was not found")
 	ErrRevisionUnreadable   = errors.New("file revision is unreadable")
 	ErrSourceBusy           = errors.New("source file is currently in use by another process")
@@ -119,13 +120,10 @@ type RevisionCache interface {
 	RetireRevision(catalog.FileID, FileRevision)
 }
 
+// Clock supplies time for manually driven expiry. Now must be safe for concurrent use.
 type Clock interface {
 	Now() time.Time
 }
-
-type wallClock struct{}
-
-func (wallClock) Now() time.Time { return time.Now() }
 
 type RevisionIDGenerator interface {
 	NewFileRevision() (FileRevision, error)

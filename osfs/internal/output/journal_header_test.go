@@ -19,6 +19,7 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func TestReadJournalHeaderReadsOnlyImmutableFirstRecord(t *testing.T) {
@@ -59,7 +60,7 @@ func TestReadJournalHeaderReadsOnlyImmutableFirstRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opDir, err := openDirHandle(opPath)
+	opDir, err := containerfs.OpenExistingContainer(opPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +94,7 @@ func TestReadJournalHeaderReadsOnlyImmutableFirstRecord(t *testing.T) {
 
 func TestReadJournalHeaderRejectsMalformedInputs(t *testing.T) {
 	t.Run("missing file", func(t *testing.T) {
-		dir, err := openDirHandle(t.TempDir())
+		dir, err := containerfs.OpenExistingContainer(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -124,7 +125,7 @@ func TestReadJournalHeaderRejectsMalformedInputs(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(path, journalFileName), tc.content, privateFileMode); err != nil {
 				t.Fatal(err)
 			}
-			dir, err := openDirHandle(path)
+			dir, err := containerfs.OpenExistingContainer(path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -164,7 +165,7 @@ func TestAutomaticLookupAndSingleFileReservationUseHeaderOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := redlAuth.BindDestination(ctx); err != nil {
+	if err := redlAuth.PrepareDestination(ctx); err != nil {
 		_ = redlAuth.Close()
 		t.Fatal(err)
 	}
@@ -202,7 +203,7 @@ func TestAutomaticLookupAndSingleFileReservationUseHeaderOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer autoAuth.Close()
-	if err := autoAuth.BindDestination(ctx); err != nil {
+	if err := autoAuth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookupB, err := autoAuth.SelectOperation(ctx, selB, receivecontract.AutomaticOperation())
@@ -228,7 +229,7 @@ func TestAutomaticLookupAndSingleFileReservationUseHeaderOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopenA.Close()
-	if err := reopenA.BindDestination(ctx); err != nil {
+	if err := reopenA.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookupA, err := reopenA.SelectOperation(ctx, selA, receivecontract.AutomaticOperation())
@@ -254,7 +255,7 @@ func TestReopenReleasesDirLockBeforeJournalReplay(t *testing.T) {
 	cases := []struct {
 		name string
 		seed byte
-		run  func(t *testing.T, root string, hook func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)) (
+		run  func(t *testing.T, root string, hook func(*containerfs.Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)) (
 			opID receivecontract.OperationID,
 			selector receivecontract.OperationSelection,
 			reopen func() (receivecontract.OperationID, error),
@@ -264,7 +265,7 @@ func TestReopenReleasesDirLockBeforeJournalReplay(t *testing.T) {
 		{
 			name: "automatic select",
 			seed: 0xf1,
-			run: func(t *testing.T, root string, hook func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)) (
+			run: func(t *testing.T, root string, hook func(*containerfs.Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)) (
 				receivecontract.OperationID, receivecontract.OperationSelection, func() (receivecontract.OperationID, error), func() error,
 			) {
 				sel, intent, _ := createPausedSingleFileOp(t, root, 0xf1)
@@ -287,7 +288,7 @@ func TestReopenReleasesDirLockBeforeJournalReplay(t *testing.T) {
 		{
 			name: "explicit by id",
 			seed: 0xf4,
-			run: func(t *testing.T, root string, hook func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)) (
+			run: func(t *testing.T, root string, hook func(*containerfs.Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)) (
 				receivecontract.OperationID, receivecontract.OperationSelection, func() (receivecontract.OperationID, error), func() error,
 			) {
 				sel, intent, _ := createPausedSingleFileOp(t, root, 0xf4)
@@ -314,7 +315,7 @@ func TestReopenReleasesDirLockBeforeJournalReplay(t *testing.T) {
 		{
 			name: "create recheck",
 			seed: 0xf7,
-			run: func(t *testing.T, root string, hook func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)) (
+			run: func(t *testing.T, root string, hook func(*containerfs.Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)) (
 				receivecontract.OperationID, receivecontract.OperationSelection, func() (receivecontract.OperationID, error), func() error,
 			) {
 				sel := testSelectionSpec(t, 0xf7)
@@ -346,7 +347,7 @@ func TestReopenReleasesDirLockBeforeJournalReplay(t *testing.T) {
 			root := t.TempDir()
 			entered := make(chan struct{})
 			release := make(chan struct{})
-			hook := func(opDir *Dir, opID receivecontract.OperationID, now func() time.Time) (*taskJournal, error) {
+			hook := func(opDir *containerfs.Dir, opID receivecontract.OperationID, now func() time.Time) (*taskJournal, error) {
 				close(entered)
 				<-release
 				return openTaskJournal(opDir, opID, now)
@@ -451,6 +452,10 @@ func TestReopenReleasesDirLockBeforeJournalReplay(t *testing.T) {
 		opID := intent.OperationID()
 
 		journalPath := filepath.Join(root, ControlDirName, hex.EncodeToString(opID.Bytes()), journalFileName)
+		original, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
 		f, err := os.OpenFile(journalPath, os.O_WRONLY|os.O_APPEND, privateFileMode)
 		if err != nil {
 			t.Fatal(err)
@@ -467,7 +472,7 @@ func TestReopenReleasesDirLockBeforeJournalReplay(t *testing.T) {
 		release := make(chan struct{})
 		auth := newBoundAuthority(t, root)
 		defer auth.Close()
-		auth.openJournal = func(opDir *Dir, opID receivecontract.OperationID, now func() time.Time) (*taskJournal, error) {
+		auth.openJournal = func(opDir *containerfs.Dir, opID receivecontract.OperationID, now func() time.Time) (*taskJournal, error) {
 			close(entered)
 			<-release
 			return openTaskJournal(opDir, opID, now)
@@ -504,6 +509,12 @@ func TestReopenReleasesDirLockBeforeJournalReplay(t *testing.T) {
 			t.Fatal("timed out waiting for corrupt reopen result")
 		}
 
+		if _, err := DiscardOperation(ctx, root, opID); !errors.Is(err, ErrOperationChanged) {
+			t.Fatalf("corrupt journal after release: %v", err)
+		}
+		if err := os.WriteFile(journalPath, original, privateFileMode); err != nil {
+			t.Fatal(err)
+		}
 		summary, err := DiscardOperation(ctx, root, opID)
 		if err != nil || summary.State() != RecoveryOperationDiscarded {
 			t.Fatalf("DiscardOperation after rejected reopen = (%+v, %v), want discarded", summary, err)
@@ -600,7 +611,7 @@ func newBoundAuthority(t *testing.T, root string) *Authority {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(context.Background()); err != nil {
+	if err := auth.PrepareDestination(context.Background()); err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
@@ -642,7 +653,7 @@ func TestHeaderScanIsolatesUnreadableSiblingAndEmitsTrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
@@ -670,7 +681,7 @@ func TestHeaderScanIsolatesUnreadableSiblingAndEmitsTrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := redlAuth.BindDestination(ctx); err != nil {
+	if err := redlAuth.PrepareDestination(ctx); err != nil {
 		_ = redlAuth.Close()
 		t.Fatal(err)
 	}

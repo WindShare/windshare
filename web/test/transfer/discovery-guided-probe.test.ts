@@ -9,6 +9,8 @@ import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../../src/catal
 import { frozenSelectionPolicy, SelectionPolicy, type FrozenSelectionPolicy } from '../../src/catalog/selection'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { inspectSelectionShape } from '../../src/transfer/discovery'
+import { createChildChainNode, createRootChainNode } from '../../src/transfer/discovery-traversal'
+import { ProbeFrontier } from '../../src/transfer/probe-frontier'
 
 interface ProbeDirSpec {
   readonly seed: number
@@ -163,24 +165,9 @@ function makeBrowseTree(rootPages: readonly (readonly ProbeNodeSpec[])[]) {
 function makeStaleHintPolicy(
   rules: readonly { readonly kind: 'directory' | 'file'; readonly entry: CatalogEntry; readonly ancestry: readonly string[] }[],
 ): FrozenSelectionPolicy {
-  const base = frozenSelectionPolicy(
-    false,
-    rules.map(rule => ({ kind: rule.kind, id: rule.entry.id.slice(), selected: true })),
-  )
-  return Object.freeze<FrozenSelectionPolicy>({
-    defaultSelected: base.defaultSelected,
-    canonicalRules: base.canonicalRules,
-    draftRules: Object.freeze(rules.map(rule => Object.freeze({
-      kind: rule.kind,
-      id: rule.entry.id.slice(),
-      selected: true,
-      ancestry: Object.freeze([...rule.ancestry]),
-    }))),
-    selected: (entry, ancestry) => base.selected(entry, ancestry),
-    directorySelected: (dirId, ancestry) => base.directorySelected(dirId, ancestry),
-    decision: (entry, ancestry) => base.decision(entry, ancestry),
-    shouldDiscover: (dirId, ancestry) => base.shouldDiscover(dirId, ancestry),
-  })
+  return frozenSelectionPolicy(false, rules.map(rule => ({
+    kind: rule.kind, id: rule.entry.id, selected: true, parentAncestry: rule.ancestry,
+  })))
 }
 
 function makeDriftingRootCatalog(tree: ReturnType<typeof makeBrowseTree>) {
@@ -677,5 +664,101 @@ describe('deferred probe resume safety, cached probing, and budget accounting', 
       sourcePath: ['sib-4', 'found.bin'],
       exactBytes: 88n,
     })
+  })
+})
+
+describe('bounded offer probe candidates', () => {
+  function siblings(count: number): ProbeNodeSpec[] {
+    return Array.from({ length: count }, (_, index) => ({
+      kind: 'directory', seed: 1000 + index, name: `dir-${index}`, pages: [[]],
+    }))
+  }
+
+  it('keeps the fallback search budget and one cutoff even when thousands of siblings precede a hint', () => {
+    const frontier = new ProbeFrontier()
+    const root = createRootChainNode('root')
+    let scheduled = 0
+    for (let index = 0; index < 4096; index += 1) {
+      const child = createChildChainNode(root, String(index), `dir-${index}`)
+      if (frontier.schedule(child, false, false)) scheduled += 1
+    }
+    expect(scheduled).toBe(5)
+    expect(frontier.schedule(createChildChainNode(root, 'target', 'target'), false, true)).toBe(true)
+  })
+
+  it('discards the overflow when a later hinted branch resolves the only file without extra reads', async () => {
+    const tree = makeBrowseTree([
+      siblings(32),
+      [{
+        kind: 'directory', seed: 10, name: 'photos',
+        pages: [[{ kind: 'file', seed: 11, name: 'portrait.jpg', size: 12n }]],
+      }],
+      [{ kind: 'file', seed: 12, name: 'tail', size: 1n }],
+    ])
+    const photos = tree.entry(10)
+    const target = tree.entry(11)
+    const selection = new SelectionPolicy(false)
+    selection.set(target, [tree.rootIdText, photos.idText], true)
+
+    const shape = await inspectSelectionShape(tree.descriptor, tree.catalog, selection.snapshot(), new AbortController().signal)
+    expect(shape).toEqual({
+      kind: 'single-file', file: target, sourcePath: ['photos', 'portrait.jpg'], exactBytes: 12n,
+    })
+    expect(tree.fetchedPages).toEqual([`${tree.rootIdText}#0`, `${tree.rootIdText}#1`, `${photos.idText}#0`])
+  })
+
+  it('preserves the cutoff before deferred pages when a stale target lives in the fifth fallback folder', async () => {
+    const tree = makeBrowseTree([
+      [
+        ...siblings(4),
+        {
+          kind: 'directory', seed: 10, name: 'fifth',
+          pages: [[{ kind: 'file', seed: 11, name: 'missing.txt', size: 2n }]],
+        },
+        { kind: 'file', seed: 12, name: 'known.txt', size: 8n },
+        { kind: 'directory', seed: 13, name: 'stale', pages: [[]] },
+      ],
+      [{ kind: 'file', seed: 14, name: 'tail', size: 1n }],
+    ])
+    const policy = makeStaleHintPolicy([
+      { kind: 'file', entry: tree.entry(12), ancestry: [tree.rootIdText] },
+      { kind: 'file', entry: tree.entry(11), ancestry: [tree.rootIdText, tree.entry(13).idText] },
+    ])
+
+    const shape = await inspectSelectionShape(tree.descriptor, tree.catalog, policy, new AbortController().signal)
+    expect(shape).toMatchObject({ kind: 'tree', complete: false, knownFileCount: 1, knownBytes: 8n, rootPath: [] })
+    expect(tree.fetchedPages).toEqual([
+      `${tree.rootIdText}#0`, `${tree.entry(13).idText}#0`,
+      ...[1000, 1001, 1002, 1003].map(seed => `${tree.entry(seed).idText}#0`),
+    ])
+  })
+
+  it('includes summarized branches in the common root when an explicit target remains unresolved', async () => {
+    const tree = makeBrowseTree([[{
+      kind: 'directory', seed: 10, name: 'Album', pages: [[
+        {
+          kind: 'directory', seed: 11, name: 'A', pages: [[{
+            kind: 'directory', seed: 12, name: 'actual',
+            pages: [[{ kind: 'file', seed: 13, name: 'missing.jpg', size: 2n }]],
+          }]],
+        },
+        {
+          kind: 'directory', seed: 14, name: 'B',
+          pages: [[...siblings(8), { kind: 'file', seed: 15, name: 'known.jpg', size: 3n }]],
+        },
+      ]],
+    }]])
+    // Guided work visits B first. A's child arrives after the cutoff under B
+    // and must widen the output root without consuming another directory read.
+    const album = [tree.rootIdText, tree.entry(10).idText]
+    const policy = makeStaleHintPolicy([
+      { kind: 'file', entry: tree.entry(13), ancestry: [...album, tree.entry(11).idText] },
+      { kind: 'file', entry: tree.entry(15), ancestry: [...album, tree.entry(14).idText] },
+    ])
+    const shape = await inspectSelectionShape(tree.descriptor, tree.catalog, policy, new AbortController().signal)
+    expect(shape).toEqual({
+      kind: 'tree', complete: false, knownFileCount: 1, knownBytes: 3n, rootPath: ['Album'], suggestedName: 'Album',
+    })
+    expect(tree.fetchedPages).not.toContain(`${tree.entry(12).idText}#0`)
   })
 })

@@ -200,7 +200,7 @@ func TestOperationCandidateGateCancellationDoesNotLeakToken(t *testing.T) {
 
 type continuationFailingSealer struct{ err error }
 
-func (sealer continuationFailingSealer) Seal([]byte) (protocolsession.SealedEnvelope, error) {
+func (sealer continuationFailingSealer) SealMessage(protocolsession.Message) (protocolsession.SealedEnvelope, error) {
 	return protocolsession.SealedEnvelope{}, sealer.err
 }
 
@@ -210,7 +210,7 @@ type continuationBlockingFailingSealer struct {
 	err     error
 }
 
-func (sealer *continuationBlockingFailingSealer) Seal([]byte) (protocolsession.SealedEnvelope, error) {
+func (sealer *continuationBlockingFailingSealer) SealMessage(protocolsession.Message) (protocolsession.SealedEnvelope, error) {
 	close(sealer.entered)
 	<-sealer.release
 	return protocolsession.SealedEnvelope{}, sealer.err

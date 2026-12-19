@@ -2,7 +2,7 @@ import { catalogCapacityReason, transferFailureReason } from '../../transfer/fau
 import type { SettledTransferJobResult } from '../../transfer/job'
 import { transitionReceiveState, type ReceiveContentWarning, type ReceivePartialReason } from '../../transfer/state'
 import type { ReceiveTaskRecord, StoredTaskFileSummary } from '../store/types'
-import { MISSING_COMMITTED_FILE_MESSAGE } from './contract'
+import { MISSING_COMMITTED_FILE_MESSAGE, stoppedShareLifecycle } from './contract'
 
 export interface FSALifecycleSettlementInput {
   readonly singleFile: boolean
@@ -30,6 +30,7 @@ export function nextFSALifecycle(
     })
   }
 
+  if (result.interruptedOutput?.action === 'retire') return stoppedShareLifecycle(current, 'fsa', stored, result)
   if (result.status === 'completed') {
     if (singleFile) {
       // A single-file FSA task with zero committed rows never published its target;

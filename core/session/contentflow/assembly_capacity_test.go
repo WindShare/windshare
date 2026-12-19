@@ -23,7 +23,7 @@ func TestReservedAssemblyKeepsSharedCapacityThroughAuthentication(t *testing.T) 
 		t.Fatalf("first admission: %v", err)
 	}
 	fragments, _ := FragmentRecord(protocolsession.OperationID(3), bytes.Repeat([]byte{7}, size))
-	result, err := capacity.AcceptAuthenticated(fragments[0].Body())
+	result, err := capacity.AcceptAuthenticated(fragments[0])
 	if err != nil || result.Status != RecordComplete || len(result.Object) != size {
 		t.Fatalf("assembly: %+v %v", result, err)
 	}
@@ -71,15 +71,15 @@ func TestReservedAssemblyRejectsCapacityAndRecordSubstitution(t *testing.T) {
 	}
 	capacity, _, _ := assembler.TryReserve(64)
 	oversized, _ := FragmentRecord(protocolsession.OperationID(2), make([]byte, 65))
-	if _, err := capacity.AcceptAuthenticated(oversized[0].Body()); !errors.Is(err, ErrReassemblyBudget) {
+	if _, err := capacity.AcceptAuthenticated(oversized[0]); !errors.Is(err, ErrReassemblyBudget) {
 		t.Fatalf("oversized: %v", err)
 	}
 	fragments, _ := FragmentRecord(protocolsession.OperationID(2), make([]byte, 64))
-	if _, err := capacity.AcceptAuthenticated(fragments[0].Body()); err != nil {
+	if _, err := capacity.AcceptAuthenticated(fragments[0]); err != nil {
 		t.Fatal(err)
 	}
 	other, _ := FragmentRecord(protocolsession.OperationID(3), make([]byte, 64))
-	if _, err := capacity.AcceptAuthenticated(other[0].Body()); !errors.Is(err, ErrFragmentConflict) {
+	if _, err := capacity.AcceptAuthenticated(other[0]); !errors.Is(err, ErrFragmentConflict) {
 		t.Fatalf("substitution: %v", err)
 	}
 	if err := hierarchy.Process.Close(); err == nil {

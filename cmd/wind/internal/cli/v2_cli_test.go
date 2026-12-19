@@ -25,10 +25,11 @@ import (
 
 func TestParseInterleavedV2Flags(t *testing.T) {
 	flags := command.NewFlagSet("share")
-	relay := flags.String("relay", "", "")
+	var relay string
+	flags.StringVar(&relay, "", command.Option{Name: "relay", Placeholder: "url"})
 	positionals, err := command.ParseInterleaved(flags, []string{"first", "--relay", "ws://relay.example", "second"})
-	if err != nil || *relay != "ws://relay.example" || strings.Join(positionals, ",") != "first,second" {
-		t.Fatalf("parse result = %v %q %v", positionals, *relay, err)
+	if err != nil || relay != "ws://relay.example" || strings.Join(positionals, ",") != "first,second" {
+		t.Fatalf("parse result = %v %q %v", positionals, relay, err)
 	}
 }
 

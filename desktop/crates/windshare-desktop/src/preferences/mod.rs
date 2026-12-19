@@ -2,6 +2,7 @@ mod appearance;
 mod diagnostics;
 mod download_directory;
 mod notifications;
+mod reader;
 mod receive_connectivity;
 mod share_animation;
 mod share_animation_view;
@@ -18,22 +19,12 @@ pub use receive_connectivity::{
 };
 pub use share_animation::{ShareAnimationSettings, select_share_animation};
 
+use reader::{CONFIG_DIRECTORY, PREFERENCES_DIRECTORY, storage_unavailable};
+pub use reader::{PreferenceChoice, preference_path, read_choice};
 use std::{
-    fs,
     io::{self, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
-
-// Match relayconfig's lowercase "windshare" config root so desktop UI settings
-// and shared CLI/host configuration stay in one folder on case-sensitive OSes.
-const CONFIG_DIRECTORY: &str = "windshare";
-const PREFERENCES_DIRECTORY: &str = "desktop";
-
-pub trait PreferenceChoice: Copy + Default {
-    const KEY: &'static str;
-    fn code(self) -> &'static str;
-    fn parse(value: &str) -> Option<Self>;
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Persistence {
@@ -50,35 +41,13 @@ pub struct Preference<C> {
 
 impl<C: PreferenceChoice> Preference<C> {
     pub fn load() -> Self {
-        Self::load_from(dirs::config_dir().map(|directory| {
-            directory
-                .join(CONFIG_DIRECTORY)
-                .join(PREFERENCES_DIRECTORY)
-                .join(C::KEY)
-        }))
+        Self::load_from(preference_path(C::KEY))
     }
 
     fn load_from(path: Option<PathBuf>) -> Self {
-        let loaded = path
-            .as_deref()
-            .ok_or_else(storage_unavailable)
-            .and_then(Self::read);
-        let (choice, persistence) = match loaded {
-            Ok(choice) => (choice, Persistence::Saved),
-            Err(error) => {
-                tracing::warn!(
-                    operation = "desktop.preference.load_failed",
-                    session = std::process::id(), key = C::KEY, ?path, %error
-                );
-                (C::default(), Persistence::LoadFailed)
-            }
-        };
-        tracing::info!(
-            operation = "desktop.preference.loaded",
-            session = std::process::id(),
-            key = C::KEY,
-            choice = choice.code(),
-            ?path,
+        let (choice, persistence) = read_choice(path.as_deref()).map_or_else(
+            |_| (C::default(), Persistence::LoadFailed),
+            |choice| (choice, Persistence::Saved),
         );
         Self {
             choice,
@@ -113,16 +82,6 @@ impl<C: PreferenceChoice> Preference<C> {
         );
     }
 
-    fn read(path: &Path) -> io::Result<C> {
-        match fs::read_to_string(path) {
-            Ok(value) => C::parse(value.trim()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "unknown desktop preference")
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(C::default()),
-            Err(error) => Err(error),
-        }
-    }
-
     fn save(&self) -> io::Result<()> {
         let path = self.path.as_deref().ok_or_else(storage_unavailable)?;
         let parent = path.parent().ok_or_else(|| {
@@ -141,13 +100,6 @@ impl<C: PreferenceChoice> Preference<C> {
         pending.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
-}
-
-fn storage_unavailable() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        "user configuration directory unavailable",
-    )
 }
 
 pub fn init(cx: &mut gpui::App) {

@@ -3,7 +3,7 @@ import { FailureNotice } from '../controls/FailureNotice'
 import { selectionSummary } from '../draft/presentation'
 import { receiverCopy } from '../locales/receiver'
 import { useCopy } from '../preferences/use-preferences'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { BrowseRow, Breadcrumb, ReceiverSnapshot } from '../model'
 import { canPreviewFile } from '../../preview/capability'
 import { formatBytes } from '../progress-presentation'
@@ -62,8 +62,9 @@ function entrySize(row: BrowseRow, t: BrowseCopy): string {
   return row.expectedSize === undefined ? t.sizeUnknown : formatBytes(row.expectedSize)
 }
 
-function EntryBody({ row, isDirectory, showPreviewCue, t }: {
+function EntryBody({ row, isDirectory, showPreviewCue, t, archiveSpace }: {
   readonly row: BrowseRow
+  readonly archiveSpace?: string | null
   readonly isDirectory: boolean
   readonly t: BrowseCopy
   readonly showPreviewCue: boolean
@@ -81,6 +82,7 @@ function EntryBody({ row, isDirectory, showPreviewCue, t }: {
       <span className="entry-label">
         <span className="entry-filename">{row.name}</span>
         <span className="entry-mobile-meta">{meta}</span>
+        {archiveSpace != null && <span className="entry-archive-space">{t.apkZipSpace(archiveSpace)}</span>}
       </span>
     </span>
     <span className="entry-metadata">{meta}</span>
@@ -92,8 +94,7 @@ function EntryBody({ row, isDirectory, showPreviewCue, t }: {
   </>
 }
 
-function fileDownloadButtonMeta(name: string, state: SingleFileDownloadState, t: BrowseCopy) {
-  const itemLabel = t.downloadItem(name)
+function fileDownloadButtonMeta(itemLabel: string, state: SingleFileDownloadState, t: BrowseCopy) {
   if (state.downloading) {
     return { ariaLabel: `${itemLabel} — ${t.downloading}`, title: t.downloading }
   }
@@ -154,7 +155,17 @@ function BrowseExplorerRow({ row, previewable, downloadReadiness, actions, t }: 
   const isDirectory = row.kind === 'directory'
   const interactive = isDirectory || previewable
   const fileState = isDirectory ? null : singleFileDownloadState(row.id, downloadReadiness)
-  const buttonMeta = fileState === null ? null : fileDownloadButtonMeta(row.name, fileState, t)
+  const { shortcutArchive } = downloadReadiness
+  // An active task may have been started with a different format from the picker or history.
+  const showShortcut = fileState !== null && !fileState.downloading
+  const archive = useMemo(() => showShortcut && row.expectedSize !== undefined
+    ? shortcutArchive?.(row.name, row.expectedSize) ?? null
+    : null, [showShortcut, shortcutArchive, row.name, row.expectedSize])
+  const archiveSpace = archive === null ? null : formatBytes(archive.peakDiskBytes)
+  const itemLabel = archive !== null && archiveSpace !== null
+    ? t.downloadApkZip(archive.label.name, archiveSpace)
+    : t.downloadItem(row.name)
+  const buttonMeta = fileState === null ? null : fileDownloadButtonMeta(itemLabel, fileState, t)
 
   return <li className={`explorer-row${interactive ? ' explorer-row-interactive' : ''}`}
     data-selection="unselected"
@@ -166,7 +177,7 @@ function BrowseExplorerRow({ row, previewable, downloadReadiness, actions, t }: 
       </button>
     ) : (
       <div className="entry-trigger entry-trigger-static" title={row.name}>
-        <EntryBody t={t} row={row} isDirectory={false} showPreviewCue={false} />
+        <EntryBody t={t} row={row} isDirectory={false} showPreviewCue={false} archiveSpace={archiveSpace} />
       </div>
     )}
     {fileState === null || buttonMeta === null ? (
@@ -179,6 +190,7 @@ function BrowseExplorerRow({ row, previewable, downloadReadiness, actions, t }: 
         title={buttonMeta.title}
         onClick={() => actions.download(row.id)}>
         <AppIcon name={fileState.downloading ? 'clock' : 'download'} />
+        {archive !== null && <span className="entry-download-format" aria-hidden="true">ZIP</span>}
       </button>
     )}
   </li>

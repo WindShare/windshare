@@ -99,10 +99,12 @@ func TestLaneAttachmentBoundarySilentlyClosesUntrustedFailures(t *testing.T) {
 
 	sendFailureGrant := mustRequestLane(t, receiver)
 	sendFailure, sendFailurePeer := newMemoryChannelPair()
-	_ = sendFailure.Close()
-	t.Cleanup(func() { _ = sendFailurePeer.Close() })
+	_ = sendFailurePeer.Close()
 	if _, err := receiver.AttachLane(context.Background(), sendFailureGrant, sendFailure, transferlanes.RouteDirect); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("lane hello send error = %v", err)
+	}
+	if sendFailure.State() != framechannel.Closed || sendFailure.recvCalls.Load() != 1 {
+		t.Fatalf("failed hello state=%v receive subscriptions=%d", sendFailure.State(), sendFailure.recvCalls.Load())
 	}
 
 	receiveFailureGrant := mustRequestLane(t, receiver)

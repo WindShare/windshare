@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const (
@@ -28,12 +30,12 @@ const (
 // kernel lock while preserving the file needed by its replacement process.
 func TestTaskLockIsProcessExclusiveAndRecoversAfterExit(t *testing.T) {
 	if path := os.Getenv(taskLockChildRoot); path != "" {
-		root, _, err := OpenContainer(path, false)
+		root, err := containerfs.OpenExistingContainer(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer root.Close()
-		held, _, err := acquireLockFile(root, taskLockTestName, false)
+		held, err := containerfs.CreateLockFile(root, taskLockTestName, []byte("owner"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,12 +86,12 @@ ready:
 			}
 		}
 	}
-	root, _, err := OpenContainer(path, false)
+	root, err := containerfs.OpenExistingContainer(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if held, _, err := acquireLockFile(root, taskLockTestName, true); !errors.Is(err, ErrNamespaceLockBusy) {
+	if held, err := containerfs.AcquireLockFile(root, taskLockTestName); !errors.Is(err, ErrNamespaceLockBusy) {
 		if held != nil {
 			_ = held.Close()
 		}
@@ -103,25 +105,25 @@ ready:
 	if err == nil {
 		t.Fatal("lock holder exited normally")
 	}
-	recovered, created, err := acquireLockFile(root, taskLockTestName, true)
+	recovered, err := containerfs.AcquireLockFile(root, taskLockTestName)
 	if err != nil {
 		t.Fatalf("process exit left the task locked: %v", err)
 	}
-	defer recovered.Close()
-	if created {
-		t.Fatal("recovery replaced the existing lock file")
+	if err := recovered.Close(); err != nil {
+		t.Fatal(err)
 	}
+	requireScratchContents(t, filepath.Join(path, taskLockTestName), "owner")
 }
 
 func TestDirLockIsProcessExclusiveAndRecoversAfterCrash(t *testing.T) {
 	if path := os.Getenv(dirLockChildRoot); path != "" {
 		readyPath := os.Getenv(dirLockChildReadyPath)
-		root, _, err := OpenContainer(path, false)
+		root, err := containerfs.OpenExistingContainer(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer root.Close()
-		held, err := acquireDirLock(root)
+		held, err := containerfs.AcquireDirLock(root)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -174,7 +176,7 @@ ready:
 		}
 	}
 
-	root, _, err := OpenContainer(path, false)
+	root, err := containerfs.OpenExistingContainer(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +186,7 @@ ready:
 	releaseParent := make(chan struct{})
 	released := make(chan error, 1)
 	go func() {
-		lock, lockErr := acquireDirLock(root)
+		lock, lockErr := containerfs.AcquireDirLock(root)
 		acquired <- lockErr
 		if lockErr != nil {
 			released <- nil

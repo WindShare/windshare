@@ -60,7 +60,7 @@ pub(in crate::host) async fn handle_edge(mut req: Request, env: &Env) -> Result<
     let cookie = req.headers().get("Cookie")?;
     let csrf = req.headers().get("X-CSRF-Token")?;
     let auth = (cookie.as_deref(), csrf.as_deref());
-    let verified = internal(env, Route::Prepare, auth, &json!({})).await?;
+    let verified = internal(env, Route::Prepare.path(), auth, &json!({})).await?;
     if verified.status_code() != HTTP_OK {
         return Ok(verified);
     }
@@ -142,7 +142,7 @@ async fn handle_discover_or_enroll(
         operator: "official".into(),
         capacity_mbps: command.capacity_mbps,
     };
-    internal(env, Route::Enroll, auth, &spec).await
+    internal(env, Route::Enroll.path(), auth, &spec).await
 }
 
 fn invalid() -> Result<Response> {

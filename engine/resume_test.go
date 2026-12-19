@@ -24,7 +24,7 @@ func (authority resumeTestAuthority) List(ctx context.Context) (RecoverySnapshot
 	return authority.snapshot, nil
 }
 
-func (authority resumeTestAuthority) Discard(ctx context.Context, id receivecontract.OperationID) (RecoveryDiscardReport, error) {
+func (authority resumeTestAuthority) Discard(ctx context.Context, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (RecoveryDiscardReport, error) {
 	return authority.discard(ctx, id)
 }
 

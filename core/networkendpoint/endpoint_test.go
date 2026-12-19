@@ -146,3 +146,73 @@ func TestHostsEndingInNumberAreNotDNSNames(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeRelayClassifiesEmptyPortAndWhitespaceAcrossComponents(t *testing.T) {
+	for _, raw := range []string{
+		"https://relay.example:",
+		"https://[::1]:",
+		"https://[2001:db8::]:",
+		"https://bücher.example:",
+		"https://relay.example:?route=eu",
+		"https://relay.example:?",
+		"https://relay.example:/team",
+	} {
+		if _, err := NormalizeRelay(raw); !errors.Is(err, ErrInvalid) || !errors.Is(err, ErrEmptyPort) {
+			t.Fatalf("NormalizeRelay(%q) = %v, want ErrEmptyPort", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		"https://relay.example:0",
+		"https://relay.example:65536",
+		"https://[::1]:65536",
+		"https://bücher.example:65536",
+		"https://relay.example:0?route=eu",
+		"https://relay.example:65536?",
+	} {
+		if _, err := NormalizeRelay(raw); !errors.Is(err, ErrInvalid) || !errors.Is(err, ErrInvalidPort) || errors.Is(err, ErrEmptyPort) {
+			t.Fatalf("NormalizeRelay(%q) = %v, want ErrInvalidPort without ErrEmptyPort", raw, err)
+		}
+	}
+	// Broken hosts keep their host diagnostics instead of collapsing into ErrEmptyPort.
+	for _, raw := range []string{"https://:", "https://[bad]:", "https://[192.0.2.1]:", "https://relay.0:"} {
+		_, err := NormalizeRelay(raw)
+		if !errors.Is(err, ErrInvalid) || errors.Is(err, ErrEmptyPort) {
+			t.Fatalf("NormalizeRelay(%q) = %v, want host error without ErrEmptyPort", raw, err)
+		}
+	}
+	if _, err := NormalizeRelay("https://relay.0:"); err == nil {
+		t.Fatal("numeric host with trailing colon accepted")
+	} else if _, ok := errors.AsType[*NumericHostError](err); !ok {
+		t.Fatalf("NormalizeRelay(numeric host with empty port) = %v, want NumericHostError", err)
+	}
+
+	for _, raw := range []string{
+		" https://relay.example",
+		"https://relay.example ",
+		"https://relay.example\n",
+		"\ufeffhttps://relay.example",
+		"https://\ufeffrelay.example",
+		"https://my relay.example",
+		"https://relay.example: 8443",
+		"https://relay.example/my team",
+		"https://relay.example/a\u00a0b",
+		"https://relay.example/a\u0085b",
+		"https://relay.example/\ufeff/team",
+		"https://relay.example?x=1 2",
+		"https://relay.example?x=1\t2",
+	} {
+		if _, err := NormalizeRelay(raw); !errors.Is(err, ErrInvalid) || !errors.Is(err, ErrWhitespace) {
+			t.Fatalf("NormalizeRelay(%q) = %v, want ErrWhitespace", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		"https://relay.example/my%20team",
+		"https://relay.example/a%C2%A0b",
+		"https://relay.example/a%C2%85b",
+		"https://[2001:db8::]",
+	} {
+		if _, err := NormalizeRelay(raw); err != nil {
+			t.Fatalf("valid relay URL %q rejected: %v", raw, err)
+		}
+	}
+}

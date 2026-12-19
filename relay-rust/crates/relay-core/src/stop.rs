@@ -1,4 +1,4 @@
-//! `STOP`: how a sender permanently retires a share instance on this relay.
+//! `STOP`: how a sender revokes a share's current relay route.
 //!
 //! STOP proofs sign the target relay identity inside the init frame, so a
 //! proof obtained for one relay can never stop the same share on another.
@@ -114,7 +114,7 @@ impl StopProof {
     }
 }
 
-/// `STOPPED` (`WS2Y`): confirms durable permanent revocation.
+/// `STOPPED` (`WS2Y`): confirms durable route revocation. The receipt lasts 24 hours.
 ///
 /// Unsubmitted queues are discarded and publication writes are quiescent.
 /// Previously submitted bytes can still arrive; their responsibility settles independently.

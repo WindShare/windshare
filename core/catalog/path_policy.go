@@ -89,6 +89,137 @@ func (err *InvalidNameError) Error() string {
 
 func (err *InvalidNameError) Unwrap() error { return ErrInvalidName }
 
+// InvalidPathReason classifies why CanonicalPath rejected a catalog path
+// without carrying raw user text, letting presenters distinguish path-syntax
+// errors (such as slashes or "."/".." components) from component name failures.
+type InvalidPathReason uint8
+
+const (
+	InvalidPathInvalidUTF8 InvalidPathReason = iota + 1
+	InvalidPathEmpty
+	InvalidPathTooLong
+	InvalidPathBackslash
+	InvalidPathLeadingSlash
+	InvalidPathTrailingSlash
+	InvalidPathTooDeep
+	InvalidPathEmptyComponent
+	InvalidPathCurrentDir
+	InvalidPathParentDir
+	InvalidPathInvalidName
+)
+
+func (reason InvalidPathReason) Valid() bool {
+	return reason >= InvalidPathInvalidUTF8 && reason <= InvalidPathInvalidName
+}
+
+func (reason InvalidPathReason) String() string {
+	switch reason {
+	case InvalidPathInvalidUTF8:
+		return "invalid_utf8"
+	case InvalidPathEmpty:
+		return "empty"
+	case InvalidPathTooLong:
+		return "too_long"
+	case InvalidPathBackslash:
+		return "backslash"
+	case InvalidPathLeadingSlash:
+		return "leading_slash"
+	case InvalidPathTrailingSlash:
+		return "trailing_slash"
+	case InvalidPathTooDeep:
+		return "too_deep"
+	case InvalidPathEmptyComponent:
+		return "empty_component"
+	case InvalidPathCurrentDir:
+		return "current_dir"
+	case InvalidPathParentDir:
+		return "parent_dir"
+	case InvalidPathInvalidName:
+		return "invalid_name"
+	default:
+		return ""
+	}
+}
+
+// InvalidPathError explains why CanonicalPath rejected a candidate path while
+// unwrapping to ErrInvalidPath (plus ErrPathTooDeep or NameError when
+// applicable) for sentinel callers. Depth counts named path components
+// (excluding empty, ".", and ".." components) so structural typos do not mask
+// themselves as excessive depth.
+type InvalidPathError struct {
+	Reason            InvalidPathReason
+	ComponentIndex    int
+	HasComponentIndex bool
+	ByteLength        int
+	Depth             int
+	NameError         *InvalidNameError
+}
+
+func (err *InvalidPathError) Error() string {
+	switch err.Reason {
+	case InvalidPathInvalidUTF8:
+		return fmt.Sprintf("%v: invalid UTF-8", ErrInvalidPath)
+	case InvalidPathEmpty:
+		return fmt.Sprintf("%v: path is empty", ErrInvalidPath)
+	case InvalidPathTooLong:
+		if err.ByteLength > 0 {
+			return fmt.Sprintf("%v: NFC path is %d UTF-8 bytes; limit is %d", ErrInvalidPath, err.ByteLength, MaxPathBytes)
+		}
+		return fmt.Sprintf("%v: NFC path exceeds %d UTF-8 bytes", ErrInvalidPath, MaxPathBytes)
+	case InvalidPathBackslash:
+		return fmt.Sprintf(`%v: path must use "/" separators, not "\"`, ErrInvalidPath)
+	case InvalidPathLeadingSlash:
+		return fmt.Sprintf(`%v: path must not start with "/"`, ErrInvalidPath)
+	case InvalidPathTrailingSlash:
+		return fmt.Sprintf(`%v: path must not end with "/"`, ErrInvalidPath)
+	case InvalidPathTooDeep:
+		if err.Depth > 0 {
+			return fmt.Sprintf("%v: got %d components", ErrPathTooDeep, err.Depth)
+		}
+		return ErrPathTooDeep.Error()
+	case InvalidPathEmptyComponent:
+		if err.HasComponentIndex && err.ComponentIndex >= 0 {
+			return fmt.Sprintf("%v: component %d: empty component", ErrInvalidPath, err.ComponentIndex)
+		}
+		return fmt.Sprintf("%v: empty component", ErrInvalidPath)
+	case InvalidPathCurrentDir:
+		if err.HasComponentIndex && err.ComponentIndex >= 0 {
+			return fmt.Sprintf(`%v: component %d: "." component is not allowed`, ErrInvalidPath, err.ComponentIndex)
+		}
+		return fmt.Sprintf(`%v: "." component is not allowed`, ErrInvalidPath)
+	case InvalidPathParentDir:
+		if err.HasComponentIndex && err.ComponentIndex >= 0 {
+			return fmt.Sprintf(`%v: component %d: ".." component is not allowed`, ErrInvalidPath, err.ComponentIndex)
+		}
+		return fmt.Sprintf(`%v: ".." component is not allowed`, ErrInvalidPath)
+	case InvalidPathInvalidName:
+		nameErr := ErrInvalidName
+		if err.NameError != nil {
+			nameErr = err.NameError
+		}
+		if err.HasComponentIndex && err.ComponentIndex >= 0 {
+			return fmt.Sprintf("%v: component %d: %v", ErrInvalidPath, err.ComponentIndex, nameErr)
+		}
+		return fmt.Sprintf("%v: %v", ErrInvalidPath, nameErr)
+	default:
+		return ErrInvalidPath.Error()
+	}
+}
+
+func (err *InvalidPathError) Unwrap() []error {
+	switch err.Reason {
+	case InvalidPathTooDeep:
+		return []error{ErrPathTooDeep, ErrInvalidPath}
+	case InvalidPathInvalidName:
+		if err.NameError != nil {
+			return []error{ErrInvalidPath, err.NameError}
+		}
+		return []error{ErrInvalidPath, ErrInvalidName}
+	default:
+		return []error{ErrInvalidPath}
+	}
+}
+
 // General-category tables advance with the Go toolchain. Freezing the Unicode
 // 15 Cf ranges keeps validation aligned with the versioned path identity.
 var formatCharacterRanges = [...]struct {
@@ -126,7 +257,10 @@ func CanonicalName(name string) (string, error) {
 	if !utf8.ValidString(name) {
 		return "", &InvalidNameError{Reason: InvalidNameInvalidUTF8}
 	}
-	canonical := unicode15.NormalizeNFC(name)
+	return validateCanonicalName(unicode15.NormalizeNFC(name))
+}
+
+func validateCanonicalName(canonical string) (string, error) {
 	if canonical == "" || canonical == "." || canonical == ".." {
 		return "", &InvalidNameError{Reason: InvalidNameEmptyOrRelative}
 	}
@@ -144,29 +278,151 @@ func CanonicalName(name string) (string, error) {
 	return canonical, nil
 }
 
+// SourcePathExtent counts public components and NFC bytes, including separators.
+// The zero value represents the synthetic root, which has no name of its own.
+type SourcePathExtent struct {
+	depth int
+	bytes int
+}
+
+func (parent SourcePathExtent) Child(name string) (SourcePathExtent, error) {
+	canonical, err := CanonicalName(name)
+	if err != nil {
+		return SourcePathExtent{}, err
+	}
+	return parent.extend(1, len(canonical))
+}
+
+func (parent SourcePathExtent) extend(depth, size int) (SourcePathExtent, error) {
+	next := SourcePathExtent{depth: parent.depth + depth, bytes: parent.bytes + size}
+	if parent.depth != 0 {
+		next.bytes++
+	}
+	if err := validatePathBytes(next.bytes); err != nil {
+		return SourcePathExtent{}, err
+	}
+	if err := validatePathDepth(next.depth); err != nil {
+		return SourcePathExtent{}, err
+	}
+	return next, nil
+}
+
+// MeasureSourcePath validates a selected root and its slash-separated ancestry.
+// Normalizing the relative path as a unit avoids per-ancestor allocations.
+func MeasureSourcePath(rootName, relative string) (SourcePathExtent, error) {
+	root, err := (SourcePathExtent{}).Child(rootName)
+	if err != nil || relative == "" {
+		return root, err
+	}
+	canonical, err := CanonicalPath(relative)
+	if err != nil {
+		return SourcePathExtent{}, err
+	}
+	return root.extend(1+strings.Count(canonical, "/"), len(canonical))
+}
+
+func validatePathBytes(size int) error {
+	if size > MaxPathBytes {
+		return &InvalidPathError{Reason: InvalidPathTooLong, ByteLength: size}
+	}
+	return nil
+}
+
+func validatePathDepth(depth int) error {
+	if depth > MaxPathDepth {
+		return &InvalidPathError{Reason: InvalidPathTooDeep, Depth: depth}
+	}
+	return nil
+}
+
 func CanonicalPath(path string) (string, error) {
 	if !utf8.ValidString(path) {
-		return "", fmt.Errorf("%w: invalid UTF-8", ErrInvalidPath)
+		return "", &InvalidPathError{Reason: InvalidPathInvalidUTF8}
 	}
 	canonical := unicode15.NormalizeNFC(path)
-	if canonical == "" || !utf8.ValidString(canonical) || len(canonical) > MaxPathBytes {
-		return "", fmt.Errorf("%w: empty, invalid UTF-8, or too long", ErrInvalidPath)
+	if canonical == "" {
+		return "", &InvalidPathError{Reason: InvalidPathEmpty}
 	}
-	if strings.ContainsRune(canonical, '\\') || strings.HasPrefix(canonical, "/") || strings.HasSuffix(canonical, "/") {
-		return "", fmt.Errorf("%w: path must be relative and slash-separated", ErrInvalidPath)
+	if !utf8.ValidString(canonical) {
+		return "", &InvalidPathError{Reason: InvalidPathInvalidUTF8}
 	}
-	components := strings.Split(canonical, "/")
-	if len(components) > MaxPathDepth {
-		return "", fmt.Errorf("%w: got %d components", ErrPathTooDeep, len(components))
+	if err := validatePathBytes(len(canonical)); err != nil {
+		return "", err
 	}
-	for index, component := range components {
-		validated, err := CanonicalName(component)
-		if err != nil {
-			return "", fmt.Errorf("%w: component %d: %w", ErrInvalidPath, index, err)
+	if strings.ContainsRune(canonical, '\\') {
+		return "", &InvalidPathError{Reason: InvalidPathBackslash}
+	}
+	if strings.HasPrefix(canonical, "/") {
+		return "", &InvalidPathError{Reason: InvalidPathLeadingSlash}
+	}
+	count := 1 + strings.Count(canonical, "/")
+	if count > MaxPathDepth {
+		if err := validatePathDepth(namedPathDepth(canonical)); err != nil {
+			return "", err
 		}
-		components[index] = validated
 	}
-	return strings.Join(components, "/"), nil
+	// Remember the first structural component violation ("", ".", "..", trailing "/")
+	// but keep scanning remaining components so harder name violations (control
+	// characters or over-long names) are not hidden behind a leading dot or "//".
+	var firstComponentErr *InvalidPathError
+	index := -1
+	for component := range strings.SplitSeq(canonical, "/") {
+		index++
+		if reason, structural := structuralComponentReason(component, index, count); structural {
+			if firstComponentErr == nil {
+				firstComponentErr = &InvalidPathError{Reason: reason}
+				if reason != InvalidPathTrailingSlash {
+					firstComponentErr.ComponentIndex = index
+					firstComponentErr.HasComponentIndex = true
+				}
+			}
+			continue
+		}
+		// Slash has combining class zero and cannot compose with a neighbor,
+		// so every component of the normalized path is already NFC.
+		if _, err := validateCanonicalName(component); err != nil {
+			nameErr, _ := errors.AsType[*InvalidNameError](err)
+			return "", &InvalidPathError{
+				Reason:            InvalidPathInvalidName,
+				ComponentIndex:    index,
+				HasComponentIndex: true,
+				NameError:         nameErr,
+			}
+		}
+	}
+	if firstComponentErr != nil {
+		return "", firstComponentErr
+	}
+	return canonical, nil
+}
+
+// namedPathDepth counts only named components so repeated slashes or "."/".."
+// components at or near MaxPathDepth report their structural typo rather than
+// fabricating excessive depth.
+func namedPathDepth(path string) int {
+	depth := 0
+	for component := range strings.SplitSeq(path, "/") {
+		if component != "" && component != "." && component != ".." {
+			depth++
+		}
+	}
+	return depth
+}
+
+func structuralComponentReason(component string, index, total int) (InvalidPathReason, bool) {
+	switch component {
+	case "":
+		if index == total-1 {
+			return InvalidPathTrailingSlash, true
+		}
+		return InvalidPathEmptyComponent, true
+	case ".":
+		return InvalidPathCurrentDir, true
+	case "..":
+		return InvalidPathParentDir, true
+	default:
+		return 0, false
+	}
 }
 
 // SiblingNameKey returns the key under which sibling names collide: two names

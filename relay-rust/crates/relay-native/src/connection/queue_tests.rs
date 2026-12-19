@@ -179,7 +179,7 @@ impl Scenario {
 #[test]
 fn synchronous_bandwidth_grant_does_not_wake_the_share() {
     let mut scenario = Scenario::new();
-    let (mut outbox, _writer, _) = channel(connection(3), Runtime::default());
+    let (mut outbox, _writer, _) = test_channel(connection(3), Runtime::default());
     let wake = Arc::new(Notify::new());
     outbox.set_wake(Arc::clone(&wake));
 
@@ -288,7 +288,7 @@ impl TestLane {
 #[tokio::test]
 async fn pressure_is_bounded_directional_and_clears_after_submission() {
     let mut scenario = Scenario::new();
-    let (mut outbox, _writer, _) = channel(connection(3), crate::node::Runtime::default());
+    let (mut outbox, _writer, _) = test_channel(connection(3), crate::node::Runtime::default());
     scenario.queue(&mut outbox, 1);
     let now = tokio::time::Instant::now();
     assert_eq!(outbox.capacity_updates(now), vec![]);
@@ -313,7 +313,7 @@ async fn pressure_is_bounded_directional_and_clears_after_submission() {
 async fn submission_is_fifo_bounded_and_old_receipts_cannot_cross_stop() {
     let mut scenario = Scenario::new();
     scenario.grant(3);
-    let (mut outbox, mut writer, _) = channel(connection(3), crate::node::Runtime::default());
+    let (mut outbox, mut writer, _) = test_channel(connection(3), crate::node::Runtime::default());
     for _ in 0..4 {
         scenario.queue(&mut outbox, 1);
     }
@@ -384,7 +384,7 @@ async fn submission_is_fifo_bounded_and_old_receipts_cannot_cross_stop() {
 fn byte_limit_rejects_before_growing_the_pending_queue() {
     let mut scenario = Scenario::new();
     scenario.grant(8);
-    let (mut outbox, _writer, _) = channel(connection(3), crate::node::Runtime::default());
+    let (mut outbox, _writer, _) = test_channel(connection(3), crate::node::Runtime::default());
     outbox.pending_limit = Counts::new(
         CONNECTION_DATA_FRAMES as u64,
         8 * u64::from(OpaqueHeader::MAX_ENCODED_BYTES),
@@ -412,10 +412,10 @@ fn byte_limit_rejects_before_growing_the_pending_queue() {
 #[test]
 fn queue_rejects_mismatched_payload_and_destination() {
     let mut scenario = Scenario::new();
-    let (mut wrong, _writer, _) = channel(connection(4), crate::node::Runtime::default());
+    let (mut wrong, _writer, _) = test_channel(connection(4), crate::node::Runtime::default());
     let (receipt, bytes) = scenario.receive(1);
     assert!(wrong.queue(receipt, bytes, Attribution::Anonymous).is_err());
-    let (mut outbox, _writer, _) = channel(connection(3), crate::node::Runtime::default());
+    let (mut outbox, _writer, _) = test_channel(connection(3), crate::node::Runtime::default());
     scenario.grant(1);
     let (receipt, _) = scenario.receive(1);
     assert!(
@@ -427,7 +427,7 @@ fn queue_rejects_mismatched_payload_and_destination() {
 
 #[tokio::test]
 async fn control_grant_and_capacity_notice_budgets_are_independent_of_each_other_and_probes() {
-    let (outbox, mut writer, _) = channel(connection(3), crate::node::Runtime::default());
+    let (outbox, mut writer, _) = test_channel(connection(3), crate::node::Runtime::default());
     let notice = CapacityWait {
         session: RelaySessionId::new(1_u64.to_be_bytes()).unwrap(),
         direction: Direction::ToReceiver,
@@ -476,7 +476,7 @@ async fn control_grant_and_capacity_notice_budgets_are_independent_of_each_other
 fn frame_limit_is_independent_of_byte_capacity() {
     let mut scenario = Scenario::new();
     scenario.grant(2);
-    let (mut outbox, _writer, _) = channel(connection(3), crate::node::Runtime::default());
+    let (mut outbox, _writer, _) = test_channel(connection(3), crate::node::Runtime::default());
     outbox.pending_limit.frames = 2;
     scenario.queue(&mut outbox, 1);
     scenario.queue(&mut outbox, 1);
@@ -493,7 +493,7 @@ fn frame_limit_is_independent_of_byte_capacity() {
 #[test]
 fn byte_reservation_failure_does_not_consume_a_frame_slot_or_commit() {
     let mut scenario = Scenario::new();
-    let (mut outbox, _writer, _) = channel(connection(3), crate::node::Runtime::default());
+    let (mut outbox, _writer, _) = test_channel(connection(3), crate::node::Runtime::default());
     scenario.queue(&mut outbox, 1);
     let held = Arc::clone(&outbox.pending.window.bytes)
         .try_acquire_many_owned(u32::try_from(crate::config::SUBMITTED_DATA_BYTES - 20).unwrap())

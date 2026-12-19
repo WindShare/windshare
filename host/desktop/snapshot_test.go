@@ -223,9 +223,11 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 			Startup: engine.ShareReadyReached,
 			Ready:   engine.ShareReady{Capability: capability, Frontend: "https://ws.example"},
 			SourceOmissions: &engine.ShareSourceOmissions{
-				Count: 2,
-				Samples: []catalog.SourceOmission{
+				Count:        2,
+				ReasonCounts: catalog.SourceOmissionCounts{catalog.SourceOmissionCloudPlaceholder: 1, catalog.SourceOmissionPathTooDeep: 1},
+				Issues: []engine.ShareSourceIssue{
 					{Name: "cloud-only.docx", Reason: catalog.SourceOmissionCloudPlaceholder},
+					{Parents: catalog.NewOmissionParents("docs", "team/2026/march"), Name: "file.txt", Reason: catalog.SourceOmissionPathTooDeep},
 				},
 			},
 			Result: &engine.TaskResult[engine.ShareResult]{Outcome: engine.OutcomeFailed, Err: runtimeErr},
@@ -236,8 +238,10 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 		t.Fatalf("runtime failure = %+v", runtimeView.Error)
 	}
 	if runtimeView.Omissions == nil || runtimeView.Omissions.Count != 2 ||
-		len(runtimeView.Omissions.Samples) != 1 || runtimeView.Omissions.Samples[0].Name != "cloud-only.docx" ||
-		runtimeView.Omissions.Samples[0].Reason != string(catalog.SourceOmissionCloudPlaceholder) {
+		runtimeView.Omissions.ReasonCounts[catalog.SourceOmissionCloudPlaceholder] != 1 ||
+		len(runtimeView.Omissions.Examples) != 2 || runtimeView.Omissions.Examples[0].ParentHint != "docs/…/2026/march" ||
+		runtimeView.Omissions.Examples[1].Name != "cloud-only.docx" ||
+		runtimeView.Omissions.Examples[1].Reason != catalog.SourceOmissionCloudPlaceholder {
 		t.Fatalf("omissions projection = %+v", runtimeView.Omissions)
 	}
 }
@@ -283,7 +287,7 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 			changed: make(chan struct{}),
 			status: account.Snapshot{
 				State:      account.StorageError,
-				Reason:     relayconfig.ErrEmptyConfigFileEnv.Error(),
+				Failure:    account.Failure{Code: account.FailureStorage},
 				StorageErr: relayconfig.ErrEmptyConfigFileEnv,
 			},
 		},
@@ -308,7 +312,7 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 			changed: make(chan struct{}),
 			status: account.Snapshot{
 				State:      account.StorageError,
-				Reason:     localAccountErr.Error(),
+				Failure:    account.DescribeFailure(localAccountErr),
 				StorageErr: localAccountErr,
 			},
 		},
@@ -317,7 +321,7 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 		close: func(context.Context) error { return nil },
 	})
 	t.Cleanup(func() { _ = localAccountApp.close() })
-	if view := localAccountApp.snapshot().Account; view == nil || view.ConfigFailure != nil {
+	if view := localAccountApp.snapshot().Account; view == nil || view.ConfigFailure != nil || view.StoragePath != "/tmp/windshare/config.json.account.json.lock" {
 		t.Fatalf("local .account.json failure wrongly projected ConfigFailure: %+v", view)
 	}
 
@@ -327,7 +331,7 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 		log:   func(string, any) {},
 		close: func(context.Context) error { return nil },
 		setup: func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error) {
-			return SetupResult{RelayURL: "https://relay.example"}, netErr
+			return SetupResult{RelayURL: "https://relay.example", receiptID: "enrollment-1"}, netErr
 		},
 		cancelSetup: func(context.Context, string) error { return netErr },
 	})
@@ -367,8 +371,8 @@ func TestHostFailuresOmitEngineClassificationWhileEngineBoundariesPreserveIt(t *
 	accountApp.work.Wait()
 	if acctView := accountApp.snapshot().Account; acctView == nil || acctView.Operation == nil ||
 		acctView.Operation.State != "failed" || acctView.Operation.Error == nil ||
-		acctView.Operation.Error.EngineCode != "" {
-		t.Fatalf("account command error = %+v, want failed without EngineCode", acctView)
+		acctView.Operation.Error.Code != account.FailureUnreachable {
+		t.Fatalf("account command error = %+v, want account service unreachable", acctView)
 	}
 
 	// Engine boundaries preserve structured EngineCode.
@@ -649,5 +653,25 @@ func TestEngineFailureSeparatesMidTransferNoSpaceFromDestinationBindingWireValue
 	if bindFailure.EngineCode != "destination_binding_failed" || bindFailure.DestinationBinding != "no_space" {
 		t.Fatalf("bind-time no-space wire failure = %+v, want engine_code=%q destination_binding=%q",
 			bindFailure, "destination_binding_failed", "no_space")
+	}
+
+	for _, tc := range []struct {
+		reason output.DestinationBindingReason
+		want   string
+	}{
+		{reason: output.DestinationBindingChanged, want: "changed"},
+		{reason: output.DestinationBindingInvalidPath, want: "invalid_path"},
+	} {
+		sealed, sealedOK := output.SealFailure(errors.New("bind failed"), output.FailureDiagnostic{
+			Stage:              output.FailureDestinationBinding,
+			DestinationBinding: tc.reason,
+		})
+		if !sealedOK {
+			t.Fatalf("SealFailure(%v) failed", tc.reason)
+		}
+		got := engineFailure("receive_failed", sealed)
+		if got.EngineCode != "destination_binding_failed" || got.DestinationBinding != tc.want {
+			t.Fatalf("engineFailure(%v) = %+v, want destination_binding=%q", tc.reason, got, tc.want)
+		}
 	}
 }

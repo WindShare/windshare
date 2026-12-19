@@ -1,15 +1,35 @@
+import type { ReactNode } from 'react'
+import { PublicShareId } from '../connection/PublicShareId'
 import { receiverCopy } from '../locales/receiver'
 import { usePreferences } from '../preferences/use-preferences'
 import type { ReceiverFailure } from '../model'
-import { presentSaveUnavailable } from '../saving'
+import { choiceLabel, presentSaveUnavailable } from '../saving'
 
-export function FailureNotice({ failure, context }: {
+export function FailureNotice({ failure, context, children }: {
+  readonly children?: ReactNode
   readonly failure: ReceiverFailure
   readonly context: 'open' | 'action' | 'directory' | 'preview' | 'frame'
 }) {
   const { language } = usePreferences()
   const t = receiverCopy[language].failures
+  if (typeof failure !== 'string' && failure.kind === 'share-switch-failed') {
+    const { cause, attemptedShareId } = failure
+    return <div><p>{t.switchFailed}</p><details>
+      <summary>{t.technical}</summary>
+      <p>{t[cause.kind]}</p>{cause.detail}
+      {attemptedShareId && <div className="failure-share-id">
+        {t.attemptedShareId}<PublicShareId key={attemptedShareId} id={attemptedShareId} />
+      </div>}
+    </details></div>
+  }
   if (typeof failure !== 'string' && failure.kind === 'blocked') return <p>{receiverCopy[language].admission[failure.reason]}</p>
+  if (typeof failure !== 'string' && failure.kind === 'save-alternative') {
+    const saving = receiverCopy[language].saving
+    return <div>
+      <p>{saving.resumableStorageFull} {failure.choice.resumeSupport === 'none' && saving.quickRetryNotice}</p>
+      <button type="button" className="quiet-action" onClick={failure.retry}>{choiceLabel(failure.choice, language)}</button>
+    </div>
+  }
   if (typeof failure !== 'string' && failure.kind === 'save-unavailable') {
     const { description, desktopGuidance } = presentSaveUnavailable(failure.reason, receiverCopy[language].saving)
     return <div><p>{description}</p>{desktopGuidance !== null && <p>{desktopGuidance}</p>}</div>
@@ -25,5 +45,5 @@ export function FailureNotice({ failure, context }: {
   }
   const message = t[typeof failure === 'string' ? context : failure.kind]
   const detail = typeof failure === 'string' ? failure : failure.detail
-  return <div><p>{message}</p><details><summary>{t.technical}</summary>{detail}</details></div>
+  return <div><p>{message}</p><details><summary>{t.technical}</summary>{detail}{children}</details></div>
 }

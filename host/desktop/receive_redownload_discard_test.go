@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -117,7 +118,7 @@ func TestReceiveRedownloadHaltsOnGenericDiscardFailureWithoutStrandingCheckpoint
 					copy(out, retainedOps)
 					return recovery.Snapshot{Operations: out}, nil
 				},
-				discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+				discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 					mu.Lock()
 					defer mu.Unlock()
 					discardCalls++
@@ -299,7 +300,7 @@ func TestReceiveRedownloadInvalidatesInFlightRetainedScanOnSuccess(t *testing.T)
 			}
 			return recovery.Snapshot{Operations: []recovery.Operation{staleOp}}, nil
 		},
-		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 			mu.Lock()
 			discarded = true
 			mu.Unlock()
@@ -308,12 +309,12 @@ func TestReceiveRedownloadInvalidatesInFlightRetainedScanOnSuccess(t *testing.T)
 	})
 	t.Cleanup(func() { _ = app.close() })
 
-	// Establish retainedRoot (scan #1) before starting the transfer.
+	// Establish discoveryRoot (scan #1) before starting the transfer.
 	if res := app.execute(Request{ID: "0", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
 		t.Fatalf("initial refresh retained: %+v", res.Error)
 	}
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(oldOpID)
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(destRoot, oldOpID)
 	})
 
 	if res := app.execute(Request{
@@ -417,8 +418,8 @@ func TestReceiveRedownloadAndDiscardProceedWhenScratchAlreadyAbsentOrCloseFails(
 						secondTask.updateProgress(5_000, 500, 0, 500, engine.ContentPathRelay)
 						return secondTask, nil
 					},
-					discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-						return filesystem.Recovery(root).Discard(ctx, id)
+					discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID, policy receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+						return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id, policy)
 					},
 				})
 				t.Cleanup(func() { _ = app.close() })
@@ -515,8 +516,8 @@ func TestReceiveRedownloadAndDiscardProceedWhenScratchAlreadyAbsentOrCloseFails(
 				secondTask.updateProgress(5_000, 100, 0, 100, engine.ContentPathRelay)
 				return secondTask, nil
 			},
-			discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
-				return filesystem.Recovery(root).Discard(ctx, id)
+			discardReceive: func(ctx context.Context, root string, id receivecontract.OperationID, policy receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: root}).Discard(ctx, id, policy)
 			},
 		})
 		t.Cleanup(func() { _ = app.close() })
@@ -613,7 +614,7 @@ func TestReceiveRedownloadAndDiscardProceedWhenScratchAlreadyAbsentOrCloseFails(
 				secondTask.updateProgress(1000, 100, 0, 100, engine.ContentPathRelay)
 				return secondTask, nil
 			},
-			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, errors.New("close handle failed")
 			},
 		})
@@ -715,7 +716,7 @@ func TestReceiveRedownloadShareStoppedDuringDiscardClearsOrRetainsOwnershipAccur
 				mu.Unlock()
 				return task, nil
 			},
-			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				close(discardStarted)
 				<-releaseDiscard
 				return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
@@ -807,7 +808,7 @@ func TestReceiveRedownloadShareStoppedDuringDiscardClearsOrRetainsOwnershipAccur
 			startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
 				return task, nil
 			},
-			discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				close(discardStarted)
 				<-releaseDiscard
 				return recovery.DiscardReport{}, recovery.ErrBusy
@@ -891,7 +892,7 @@ func TestReceiveRedownloadShareStoppedDuringDiscardClearsOrRetainsOwnershipAccur
 				mu.Unlock()
 				return task, nil
 			},
-			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID, _ receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
 				close(discardStarted)
 				<-releaseDiscard
 				return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
@@ -963,6 +964,78 @@ func TestReceiveRedownloadShareStoppedDuringDiscardClearsOrRetainsOwnershipAccur
 	})
 }
 
+func TestMissingJournalStopsReplacementAndKeepsCleanupVisible(t *testing.T) {
+	root := t.TempDir()
+	id := receivecontract.OperationID{0xe7}
+	dir := filepath.Join(root, ".windshare-tmp", encodeIdentity(id[:]))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	part := filepath.Join(dir, "attempt-12345678123456781234567812345678.part")
+	if err := os.WriteFile(part, []byte("unfinished"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newHost := func() *Application {
+		app := newApplication("test", dependencies{
+			close: func(context.Context) error { return nil }, log: func(string, any) {},
+			startReceive: func(context.Context, engine.ReceiveRequest, receiveSessionHandle) (receiveTaskHandle, error) {
+				t.Error("started a replacement over unclaimed data")
+				return nil, errors.New("unexpected download")
+			},
+			listRetainedReceives: func(ctx context.Context, path string) (recovery.Snapshot, error) {
+				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: path}).List(ctx)
+			},
+			discardReceive: func(ctx context.Context, path string, op receivecontract.OperationID, policy receivecontract.DiscardPolicy) (recovery.DiscardReport, error) {
+				return filesystem.Recovery(filesystem.RecoveryConfig{RootPath: path}).Discard(ctx, op, policy)
+			},
+		})
+		app.discoveryRoot = root
+		t.Cleanup(func() { _ = app.close() })
+		return app
+	}
+	// Retrying after moving a file is a new click. The same request ID
+	// denotes a transport replay and cannot authorize a second deletion.
+	sequence := 0
+	run := func(app *Application, command, row string) []ReceiveView {
+		t.Helper()
+		sequence++
+		if res := app.execute(Request{ID: strconv.Itoa(sequence), Command: command, OperationID: row}); res.Error != nil {
+			t.Fatalf("%s: %+v", command, res.Error)
+		}
+		app.work.Wait()
+		return app.snapshot().Receives
+	}
+	check := func(rows []ReceiveView, row string) {
+		t.Helper()
+		if len(rows) != 1 || rows[0].OperationID != row || rows[0].ReceiveOperationID != encodeIdentity(id[:]) ||
+			rows[0].DestinationRoot != root || rows[0].Attention != string(recovery.AttentionUnclaimed) ||
+			!rows[0].CanDiscard || rows[0].CanResume || rows[0].CanRedownload || rows[0].CanDismiss {
+			t.Fatalf("cleanup review lost after settlement: %+v", rows)
+		}
+		if data, err := os.ReadFile(part); err != nil || string(data) != "unfinished" {
+			t.Fatalf("unverified data = %q, %v", data, err)
+		}
+	}
+	app := newHost()
+	app.receives["live"] = &receiveTransferRecord{
+		id: "live", state: ReceiveTransferPaused, destinationRoot: root, receiveOpID: id,
+		retention: engine.ReceiveRetentionCheckpoints, canRetry: true,
+	}
+	check(run(app, "receive_redownload", "live"), "live")
+	check(run(app, "receive_discard", "live"), "live")
+
+	restarted := newHost()
+	row := retainedViewID(root, id)
+	check(run(restarted, "receive_refresh_retained", ""), row)
+	check(run(restarted, "receive_discard", row), row)
+	if err := os.Rename(part, filepath.Join(root, "saved")); err != nil {
+		t.Fatal(err)
+	}
+	if rows := run(restarted, "receive_discard", row); len(rows) != 0 {
+		t.Fatalf("cleanup survived successful retry: %+v", rows)
+	}
+}
+
 func TestClassifyReceiveDiscard(t *testing.T) {
 	var opID receivecontract.OperationID
 	opID[0] = 0xee
@@ -995,9 +1068,14 @@ func TestClassifyReceiveDiscard(t *testing.T) {
 			want:   receiveDiscardIncomplete,
 		},
 		{
-			name: "absent scratch directory",
+			name:   "confirmed absent scratch directory",
+			report: recovery.DiscardReport{ID: opID, Status: recovery.DiscardAlreadyAbsent},
+			want:   receiveDiscardRetired,
+		},
+		{
+			name: "missing component cannot establish task absence",
 			err:  fs.ErrNotExist,
-			want: receiveDiscardRetired,
+			want: receiveDiscardFailed,
 		},
 		{
 			name: "busy operation",

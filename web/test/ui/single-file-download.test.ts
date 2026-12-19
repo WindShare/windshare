@@ -281,7 +281,7 @@ describe('ReceiverController.downloadFile', () => {
     photoController.initialize({ capabilityInput: 'key', pageUrl: 'https://receiver.invalid/s/photo' })
     await waitForController(photoController, s => s.preview.state === 'image' && s.output.offers?.kind === 'ready')
 
-    emitConnection?.({ kind: 'ended', reason: 'share-stopped' })
+    emitConnection?.({ kind: 'ended', reason: 'sender-stopped' })
     const photoSnap = photoController.getSnapshot()
     expect(photoSnap.startAdmission).toEqual({
       allowed: false,

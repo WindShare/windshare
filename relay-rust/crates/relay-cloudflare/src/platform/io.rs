@@ -114,6 +114,10 @@ pub fn is_open(ws: &WebSocket) -> bool {
     ws.as_ref().ready_state() == SOCKET_OPEN
 }
 
+pub fn close_socket(ws: &WebSocket) -> worker::Result<()> {
+    ws.close(Some(CLOSE_NORMAL), Some("relay control ended"))
+}
+
 pub fn attachment(ws: &WebSocket) -> Result<Vec<u8>> {
     let value = ws
         .as_ref()
@@ -136,6 +140,16 @@ pub struct CloudflareHost<'a> {
     pub database: Database,
     pub identity: Identity,
     pub image: &'a mut Image,
+}
+
+impl CloudflareHost<'_> {
+    pub fn save_index(&mut self, index: crate::revocation::Index) -> Result<()> {
+        let mut updated = self.image.clone();
+        updated.revocation = index;
+        self.database.put(IMAGE, &updated)?;
+        self.image.revocation = index;
+        Ok(())
+    }
 }
 
 impl Host for CloudflareHost<'_> {
@@ -173,7 +187,7 @@ impl Host for CloudflareHost<'_> {
 
     fn close(&mut self, connection: ConnectionRef) -> Result<()> {
         if let Some(ws) = socket(self.state, connection) {
-            api(ws.close(Some(CLOSE_NORMAL), Some("relay control ended")))?;
+            api(close_socket(&ws))?;
         }
         Ok(())
     }

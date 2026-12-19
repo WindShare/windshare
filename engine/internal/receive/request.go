@@ -75,17 +75,19 @@ type SleepInhibitor interface {
 }
 
 type Dependencies struct {
-	Capacity         *liveshare.ReceiveCapacity
-	Connectivity     *nativeconnectivity.Capacity
-	ICEPool          func() icepolicy.ICEEndpointPool
-	SleepInhibitor   SleepInhibitor
-	Control          task.Control
-	Clock            Clock
-	Tracker          *Tracker
-	ReceiverDial     func(context.Context, relayv2.ReceiverConfig) (relayset.ReceiverConnection, error)
-	Recovery         relayset.ReceiverRecoveryOptions
-	PeerFactory      func() (PeerStarter, error)
-	ResolveEndpoints func(context.Context) ([]string, error)
+	Capacity       *liveshare.ReceiveCapacity
+	Connectivity   *nativeconnectivity.Capacity
+	ICEPool        func() icepolicy.ICEEndpointPool
+	SleepInhibitor SleepInhibitor
+	Control        task.Control
+	Clock          Clock
+	Tracker        *Tracker
+	ReceiverDial   func(context.Context, relayv2.ReceiverConfig) (relayset.ReceiverConnection, error)
+	Recovery       relayset.ReceiverRecoveryOptions
+	PeerFactory    func() (PeerStarter, error)
+	ResolvedRelays []string
+	Discovery      relayset.CandidateDiscovery
+	RelayAliases   func([]string) []string
 }
 
 func (d Dependencies) normalized() Dependencies {
@@ -164,10 +166,26 @@ type runner struct {
 	receiverRecoveryOptions relayset.ReceiverRecoveryOptions
 	receiverPeerFactory     func() (receiverPeerStarter, error)
 	receiverDial            func(context.Context, relayv2.ReceiverConfig) (relayset.ReceiverConnection, error)
-	resolveEndpoints        func(context.Context) ([]string, error)
+	resolvedRelays          []string
+	discovery               relayset.CandidateDiscovery
 	getOutputFactory        getOutputAuthorityFactory
 	control                 task.Control
 	clock                   Clock
+}
+
+func (d Dependencies) newRunner(output getOutputAuthorityFactory) *runner {
+	return &runner{
+		receiverRecoveryOptions: d.Recovery,
+		receiverPeerFactory:     d.PeerFactory,
+		receiverDial:            d.ReceiverDial,
+		control:                 d.Control,
+		clock:                   d.Clock,
+		receiveCapacity:         d.Capacity,
+		connectivityCapacity:    d.Connectivity,
+		resolvedRelays:          d.ResolvedRelays,
+		discovery:               d.Discovery,
+		getOutputFactory:        output,
+	}
 }
 
 type stepOutcome uint8

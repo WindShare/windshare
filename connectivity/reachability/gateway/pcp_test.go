@@ -19,6 +19,9 @@ func pcpResponse(body []byte) []byte {
 	copy(response, body[:60])
 	response[1] = 129
 	binary.BigEndian.PutUint32(response[8:12], 100)
+	if binary.BigEndian.Uint32(body[4:8]) == 0 {
+		return response
+	}
 	binary.BigEndian.PutUint16(response[42:44], 55000)
 	ip := netip.MustParseAddr("8.8.8.8").As16()
 	copy(response[44:60], ip[:])
@@ -122,5 +125,70 @@ func TestPCPIPv6FilterAndFailures(t *testing.T) {
 	p.Egress = "wrong"
 	if _, err = p.Renew(context.Background(), req, lease); !errors.Is(err, r.ErrUnavailable) {
 		t.Fatal(err)
+	}
+}
+
+func TestPCPRequestWireEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		family, local, server, remote, unspecified, external string
+	}{
+		{"ipv4", "192.168.1.2:4000", "192.168.1.1:5351", "198.51.100.2:6000", "::ffff:0.0.0.0", "8.8.8.8:55000"},
+		{"ipv6", "[2606:4700::1]:4000", "[fe80::1%7]:5351", "[2001:4860::1]:5000", "::", "[2606:4700::1]:55000"},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			req := request()
+			req.Endpoint.Local = netip.MustParseAddrPort(tc.local)
+			req.Scope.Remote = netip.MustParseAddrPort(tc.remote)
+			assigned := netip.MustParseAddrPort(tc.external)
+			var sent [][]byte
+			p := &PCP{Egress: req.Endpoint.Egress, Server: netip.MustParseAddrPort(tc.server)}
+			p.Exchange = func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
+				sent = append(sent, append([]byte(nil), body...))
+				response := pcpResponse(body)
+				if binary.BigEndian.Uint32(body[4:8]) != 0 {
+					ip := assigned.Addr().As16()
+					copy(response[44:60], ip[:])
+				}
+				return response, nil
+			}
+			lease, err := p.Create(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			renewed, err := p.Renew(t.Context(), req, lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = p.Delete(t.Context(), req, renewed); err != nil {
+				t.Fatal(err)
+			}
+			if len(sent) != 3 {
+				t.Fatalf("expected 3 PCP requests, got %d", len(sent))
+			}
+
+			// Only the initial suggestion selects the address family. Deletion
+			// must clear both fields without losing the mapping identity.
+			initial := netip.AddrPortFrom(netip.MustParseAddr(tc.unspecified), 0)
+			cleared := netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+			for i, want := range []netip.AddrPort{initial, assigned, cleared} {
+				body := sent[i]
+				port := binary.BigEndian.Uint16(body[42:44])
+				if [16]byte(body[44:60]) != want.Addr().As16() || port != want.Port() {
+					t.Errorf("request %d: suggested %x port %d, want %s", i, body[44:60], port, want)
+				}
+				if [12]byte(body[24:36]) != [12]byte(sent[0][24:36]) || body[36] != byte(req.Endpoint.Protocol) ||
+					binary.BigEndian.Uint16(body[40:42]) != req.Endpoint.Local.Port() {
+					t.Errorf("request %d: mapping identity changed", i)
+				}
+			}
+			for _, body := range sent[:2] {
+				if binary.BigEndian.Uint32(body[4:8]) != uint32(req.Lifetime/time.Second) || len(body) != 84 || body[60] != 3 {
+					t.Errorf("missing lease lifetime or FILTER: %x", body)
+				}
+			}
+			if binary.BigEndian.Uint32(sent[2][4:8]) != 0 || len(sent[2]) != pcpMapLength {
+				t.Errorf("deletion must have zero lifetime and no FILTER: %x", sent[2])
+			}
+		})
 	}
 }

@@ -27,16 +27,16 @@ func TestShareCancellationJoinsSetupAndRetainsRetryableCleanup(t *testing.T) {
 		close(entered)
 		<-ctx.Done()
 		close(joined)
-		return SetupResult{FrontendSaved: true, RelayURL: input.RelayURL}, ctx.Err()
+		return SetupResult{FrontendSaved: true, RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
 	}
 	var cancellations atomic.Int32
-	a.deps.cancelSetup = func(_ context.Context, address string) error {
+	a.deps.cancelSetup = func(_ context.Context, operationID string) error {
 		select {
 		case <-joined:
 		default:
 			t.Error("enrollment cleanup raced the running setup")
 		}
-		if address != setupRequest().Setup.RelayURL {
+		if operationID != "enrollment-1" {
 			t.Error("cancellation targeted another relay")
 		}
 		if cancellations.Add(1) == 1 {
@@ -90,7 +90,7 @@ func TestShutdownWaitsForEnrollmentCancellation(t *testing.T) {
 	a.deps.setup = func(ctx context.Context, input SetupInput, _ func(relaysetup.Progress)) (SetupResult, error) {
 		close(entered)
 		<-ctx.Done()
-		return SetupResult{RelayURL: input.RelayURL}, ctx.Err()
+		return SetupResult{RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
 	}
 	a.deps.cancelSetup = func(context.Context, string) error {
 		close(cleanup)
@@ -120,9 +120,9 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 		name    string
 		receipt SetupView
 	}{
-		{name: "restart", receipt: SetupView{State: "failed", RelayURL: "https://relay.example", Recovery: relaysetup.RecoveryRestart}},
-		{name: "blocked", receipt: SetupView{State: "failed", RelayURL: "https://relay.example", Recovery: relaysetup.RecoveryBlocked}},
-		{name: "relay_saved", receipt: SetupView{State: "cancelling", RelayURL: "https://relay.example", RelaySaved: true}},
+		{name: "restart", receipt: SetupView{State: "failed", RelayURL: "https://relay.example", receiptID: "other", Recovery: relaysetup.RecoveryRestart}},
+		{name: "blocked", receipt: SetupView{State: "failed", RelayURL: "https://relay.example", receiptID: "other", Recovery: relaysetup.RecoveryBlocked}},
+		{name: "relay_saved", receipt: SetupView{State: "cancelling", RelayURL: "https://relay.example", receiptID: "settled", RelaySaved: true}},
 		{name: "empty_relay", receipt: SetupView{State: "cancelling"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -136,7 +136,7 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 				t.Error("cleanup attempted to revoke another workflow's approval")
 				return nil
 			}
-			a.finishSetupCancellation(setupCleanupFor(receipt.RelayURL, receipt.RelaySaved, receipt.Recovery))
+			a.finishSetupCancellation(receipt.cleanupID(receipt.Recovery))
 			settled := a.snapshot().Setup
 			if settled.State != "cancelled" || settled.Recovery != "" || settled.VerificationURL != "" || settled.UserCode != "" || settled.ServiceLogin != nil {
 				t.Fatalf("finished setup did not settle cleanly: %+v", settled)
@@ -220,14 +220,14 @@ func TestShareScopedSetupCancellationPreservesBlockedShareForRetry(t *testing.T)
 		if input.ID == "setup:1" {
 			close(entered)
 			<-ctx.Done()
-			return SetupResult{RelayURL: input.RelayURL}, ctx.Err()
+			return SetupResult{RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
 		}
 		saved.Store(true)
 		return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
 	}
-	a.deps.cancelSetup = func(_ context.Context, address string) error {
-		if address != setupRequest().Setup.RelayURL {
-			t.Errorf("unexpected cleanup address: %q", address)
+	a.deps.cancelSetup = func(_ context.Context, operationID string) error {
+		if operationID != "enrollment-1" {
+			t.Errorf("unexpected cleanup operation: %q", operationID)
 		}
 		cleanedUp.Add(1)
 		return nil
@@ -406,7 +406,7 @@ func TestGuestOptInRacePreservesCommittedOwnerAndNormalGuestSwitchStillWorks(t *
 				})
 				close(approvalReady)
 				<-ctx.Done()
-				return SetupResult{RelayURL: input.RelayURL}, ctx.Err()
+				return SetupResult{RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
 			}
 			if input.FrontURL != "" {
 				t.Errorf("guest retry re-sent front_url: %q", input.FrontURL)
@@ -499,7 +499,7 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 				close(approvalReady)
 				<-ctx.Done()
 				<-releaseOwner
-				return SetupResult{RelayURL: input.RelayURL}, ctx.Err()
+				return SetupResult{RelayURL: input.RelayURL, receiptID: "enrollment-1"}, ctx.Err()
 			}
 			anonymousCalls.Add(1)
 			close(guestStarted)

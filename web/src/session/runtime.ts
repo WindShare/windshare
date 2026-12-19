@@ -692,7 +692,9 @@ export class ReceiverSessionRuntime {
     termination: LaneTermination,
   ): Promise<void> {
     if (this.#lanes.get(lane.id) !== lane) return
-    const failure = termination.kind === 'closed' ? undefined : termination.failure
+    // Closing all lanes after an authenticated terminal must preserve the sender's
+    // decision even if the transport itself reports a clean detach.
+    const failure = this.#router.senderStop ?? (termination.kind === 'closed' ? undefined : termination.failure)
     const reason = failure ?? new SessionRuntimeError('lane', 'Operation lane became unavailable')
     const drains: Promise<void>[] = []
     for (const [operation, laneId] of this.#operationLanes) {

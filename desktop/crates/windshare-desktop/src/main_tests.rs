@@ -1,14 +1,14 @@
 use super::{MainError, is_ci_env, live::RunError};
 use std::ffi::OsStr;
 use windshare_activation::{
-    launch::{LaunchKind, LaunchOrigin},
+    launch::{LaunchKind, LaunchOrigin, StartupReporter},
     macos::bundle::CliLauncher,
 };
 
 #[test]
 fn failure_dialog_decouples_diagnostic_commands_from_runtime_environment() {
-    let desktop = |kind, error| MainError::Owned {
-        origin: LaunchOrigin::Desktop,
+    let desktop = |kind, error| MainError::Run {
+        reporter: StartupReporter::Local(LaunchOrigin::Desktop),
         kind,
         error,
     };
@@ -37,9 +37,9 @@ fn failure_dialog_decouples_diagnostic_commands_from_runtime_environment() {
 #[test]
 fn installed_cli_never_waits_for_a_dialog_on_startup_errors() {
     for reason in [CliLauncher::Wrapper, CliLauncher::ExternalSymlink] {
-        let failure = MainError::Owned {
+        let failure = MainError::Run {
             error: RunError::Launch("scope unavailable".into()),
-            origin: LaunchOrigin::InstalledCli(reason),
+            reporter: StartupReporter::Local(LaunchOrigin::InstalledCli(reason)),
             kind: LaunchKind::UserFacing,
         };
         assert!(!failure.should_show_dialog(false, false));

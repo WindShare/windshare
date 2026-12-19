@@ -145,7 +145,7 @@ func TestPublishedTransferCompletesAfterReleaseAcknowledgementLoss(t *testing.T)
 		t.Fatal(err)
 	}
 	defer output.Close()
-	if err := output.BindDestination(t.Context()); err != nil {
+	if err := output.PrepareDestination(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	rules, _ := transfer.NewSelectionRules(true, nil)
@@ -208,7 +208,7 @@ func TestPublishedTransferCompletesAfterReleaseAcknowledgementLoss(t *testing.T)
 	if err := output.Close(); err != nil {
 		t.Fatal(err)
 	}
-	resume := osfs.NewRecoveryAuthority(out.RootPath)
+	resume := osfs.NewRecoveryAuthority(osfs.RecoveryConfig{RootPath: out.RootPath})
 	inventory, err := resume.List(t.Context())
 	if err != nil || inventory.Status() != osfs.RecoveryListReady || inventory.UnknownEntries() || len(inventory.Summaries()) != 0 {
 		t.Fatalf("completed download retained recovery state: inventory=%+v err=%v", inventory, err)

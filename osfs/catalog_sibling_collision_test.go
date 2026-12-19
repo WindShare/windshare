@@ -146,7 +146,7 @@ func TestCatalogStoreWithholdsFullCaseFoldSiblingsOnFilesystem(t *testing.T) {
 	if !slices.Equal(kept, []string{"unique.txt"}) || committed.OmittedCount() != 2 {
 		t.Fatalf("kept=%v committed=%+v", kept, committed)
 	}
-	if len(reports) != 1 || reports[0].Count != 2 || reports[0].DirectoryPath != root {
+	if len(reports) != 1 || reports[0].Count != 2 || len(reports[0].Samples) != 1 || reports[0].DirectoryPath != root {
 		t.Fatalf("reports=%+v", reports)
 	}
 	for _, sample := range reports[0].Samples {
@@ -160,17 +160,19 @@ func TestCatalogStoreWithholdsFullCaseFoldSiblingsOnFilesystem(t *testing.T) {
 		switch record.Name() {
 		case "catalog_source_omission":
 			omissionRecords++
-			if record.Payload().Get("reason").Text() != "name_collision" {
+			if record.Payload().Get("reason").Text() != "name_collision" ||
+				record.Payload().Get("member_count").Uint() != 2 || record.Payload().Get("conflict_kind").Text() != "case_fold" {
 				t.Fatalf("unexpected trace reason: %+v", record.Payload())
 			}
 		case "catalog_source_omission_summary":
 			summaryRecords++
-			if record.Payload().Get("omitted_entries").Uint() != 2 {
+			if record.Payload().Get("omitted_entries").Uint() != 2 || record.Payload().Get("sampled_entries").Uint() != 2 ||
+				record.Payload().Get("unsampled_entries").Uint() != 0 {
 				t.Fatalf("unexpected summary: %+v", record.Payload())
 			}
 		}
 	}
-	if omissionRecords != 2 || summaryRecords != 1 {
+	if omissionRecords != 1 || summaryRecords != 1 {
 		t.Fatalf("omissionRecords=%d summaryRecords=%d", omissionRecords, summaryRecords)
 	}
 }
@@ -219,6 +221,9 @@ func TestCatalogStoreWithholdsCollidingSiblingsWithoutShadowingFromOmittedSource
 	reasons := map[string]catalog.SourceOmissionReason{}
 	for _, sample := range reports[0].Samples {
 		reasons[sample.Name] = sample.Reason
+		for _, name := range sample.ConflictingNames() {
+			reasons[name] = sample.Reason
+		}
 	}
 	for _, name := range []string{"Readme.md", "README.md", "Docs", "docs"} {
 		if reasons[name] != catalog.SourceOmissionNameCollision {

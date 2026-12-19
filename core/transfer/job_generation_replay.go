@@ -163,6 +163,41 @@ func retainedChildDirectoryMemoryBytes(child retainedChildDirectory) uint64 {
 	return uint64(catalog.CatalogEntryMemoryOverhead + catalog.CatalogNameMemoryOverhead + len(child.name))
 }
 
+// Keep the slice based at the start of its allocation. Reslicing from the
+// front would hide consumed slots from cap while still pinning them across
+// recursive calls.
+type pendingChildDirectories struct {
+	owner   *incrementalDirectoryDiscovery
+	entries []retainedChildDirectory
+	head    int
+}
+
+func (pending *pendingChildDirectories) remaining() int {
+	return len(pending.entries) - pending.head
+}
+
+func (pending *pendingChildDirectories) pop() retainedChildDirectory {
+	child := pending.entries[pending.head]
+	pending.entries[pending.head] = retainedChildDirectory{}
+	pending.head++
+
+	// Descending can keep this frame live for an entire subtree. Halving
+	// bounds unused storage while keeping total copying linear in the width.
+	remaining := pending.remaining()
+	switch {
+	case remaining == 0:
+		pending.entries = nil
+		pending.head = 0
+	case remaining <= cap(pending.entries)/2:
+		tail := make([]retainedChildDirectory, remaining)
+		copy(tail, pending.entries[pending.head:])
+		pending.entries = tail
+		pending.head = 0
+	}
+	pending.owner.releaseDebitedReplayCacheBytes(retainedChildDirectoryMemoryBytes(child))
+	return child
+}
+
 // joinValidatedChildPath joins an already-canonical parent path with a catalog
 // entry name that already passed appendOutputPath during acceptEntry, avoiding
 // redundant full-path splitting and Unicode NFC passes on retained pages.
@@ -216,24 +251,13 @@ func (discovery *incrementalDirectoryDiscovery) replayRetainedDirectories(
 	// Phase 2 only consumes discoverable subdirectories. Compacting them out of
 	// multi-page snapshots releases all dead file entries, unselected directories,
 	// and page overhead back to descendants before recursing into the first child.
-	pending, retainedBytes := discovery.compactRetainedDirectories()
-	discovery.replaceRetainedPagesWithCompactedBytes(retainedBytes)
-	if len(pending) == 0 {
-		return false, nil
-	}
+	pending := discovery.compactRetainedDirectories()
 	selectedSubtree := false
-	for len(pending) != 0 {
+	for pending.remaining() != 0 {
 		if err := context.Cause(ctx); err != nil {
 			return false, fault.FromCancellation(ctx, err)
 		}
-		child := pending[0]
-		pending[0] = retainedChildDirectory{}
-		pending = pending[1:]
-		if len(pending) == 0 {
-			pending = nil
-		}
-		discovery.releaseDebitedReplayCacheBytes(retainedChildDirectoryMemoryBytes(child))
-
+		child := pending.pop()
 		path := joinValidatedChildPath(discovery.request.path, child.name)
 		childSelected, err := discovery.dispatchChildDirectory(ctx, child, path, admission, materialization)
 		if err != nil {
@@ -248,7 +272,7 @@ func (discovery *incrementalDirectoryDiscovery) replayRetainedDirectories(
 	return selectedSubtree, nil
 }
 
-func (discovery *incrementalDirectoryDiscovery) compactRetainedDirectories() ([]retainedChildDirectory, uint64) {
+func (discovery *incrementalDirectoryDiscovery) compactRetainedDirectories() pendingChildDirectories {
 	var children []retainedChildDirectory
 	var retainedBytes uint64
 	for _, page := range discovery.retainedPages {
@@ -271,7 +295,8 @@ func (discovery *incrementalDirectoryDiscovery) compactRetainedDirectories() ([]
 			retainedBytes += retainedChildDirectoryMemoryBytes(child)
 		}
 	}
-	return children, retainedBytes
+	discovery.replaceRetainedPagesWithCompactedBytes(retainedBytes)
+	return pendingChildDirectories{owner: discovery, entries: children}
 }
 
 func (discovery *incrementalDirectoryDiscovery) matchesReplayPage(

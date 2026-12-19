@@ -17,11 +17,16 @@ pub trait Store {
     /// # Errors
     /// Propagates storage write failures.
     fn delete(&mut self, key: &str) -> Result<()>;
-    /// Reclaims a bounded batch from the pending registration proof records.
+    /// Deletes an inclusive primary-key interval.
     ///
     /// # Errors
     /// Propagates storage write failures.
-    fn prune_registration_proofs(&mut self, kind: crate::ProofKind, now: u64) -> Result<()>;
+    fn delete_range(&mut self, start: &str, end: &str) -> Result<()>;
+    /// Reclaims a bounded batch from the pending registration email records.
+    ///
+    /// # Errors
+    /// Propagates storage write failures.
+    fn prune_registration_emails(&mut self, now: u64) -> Result<()>;
     /// Reclaims a bounded batch of fully refilled rate-limit bucket records.
     ///
     /// # Errors
@@ -40,17 +45,10 @@ pub trait Store {
         after: Option<&str>,
         limit: Option<usize>,
     ) -> Result<Vec<(String, String)>>;
-    /// # Errors
-    /// Propagates storage read or report decoding failures.
-    fn reports_after(
-        &self,
-        after: Option<crate::ReportPosition>,
-        limit: usize,
-    ) -> Result<Vec<crate::Report>>;
 }
 pub trait Environment {
     fn now(&self) -> u64;
-    fn registration_email_configured(&self) -> bool;
+    fn email_delivery_configured(&self) -> bool;
     fn password_peppers(&self) -> &crate::PepperRing;
     /// # Errors
     /// Fails if cryptographic entropy is unavailable.

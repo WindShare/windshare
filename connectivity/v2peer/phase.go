@@ -653,7 +653,7 @@ func (owner *ownedPeerDataChannel) closeIfUnconsumed() peerTransportTeardown {
 	}
 	owner.consumed = true
 	owner.mu.Unlock()
-	_ = owner.Close()
+	_ = framechannel.CloseAndDrain(owner)
 	return owner.teardownSnapshot()
 }
 

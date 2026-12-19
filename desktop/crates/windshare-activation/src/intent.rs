@@ -69,8 +69,10 @@ impl std::fmt::Display for IntentValidationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty => formatter.write_str("Select at least one file or folder"),
-            Self::TooManyRoots => formatter
-                .write_str("Too many selected paths; share their containing folder instead"),
+            Self::TooManyRoots => write!(
+                formatter,
+                "Select at most {MAX_SELECTED_ROOTS} files or folders."
+            ),
             Self::RelativePath => formatter.write_str("Selected paths must be absolute"),
         }
     }
@@ -87,15 +89,19 @@ impl ShareIntent {
         Self { id, source, roots }
     }
 
+    // Windows must reject an invalid count before allocating or opening any items.
+    pub(crate) const fn validate_root_count(count: usize) -> Result<(), IntentValidationError> {
+        match count {
+            0 => Err(IntentValidationError::Empty),
+            1..=MAX_SELECTED_ROOTS => Ok(()),
+            _ => Err(IntentValidationError::TooManyRoots),
+        }
+    }
+
     /// # Errors
     /// Rejects an empty, excessive, or relative-path selection.
     pub fn validate(&self) -> Result<(), IntentValidationError> {
-        if self.roots.is_empty() {
-            return Err(IntentValidationError::Empty);
-        }
-        if self.roots.len() > MAX_SELECTED_ROOTS {
-            return Err(IntentValidationError::TooManyRoots);
-        }
+        Self::validate_root_count(self.roots.len())?;
         if self.roots.iter().any(|path| !path.is_absolute()) {
             return Err(IntentValidationError::RelativePath);
         }

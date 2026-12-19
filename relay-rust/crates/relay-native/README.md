@@ -14,8 +14,8 @@ using a consistent SQLite backup. The console stores sessions, per-device instal
 receipts and revocations. Owner-approved devices share owner priority. Devices approved
 through a service account use that account's allowance and receive a key scoped to this node. The console can issue a service key for a separate principal. Revoking a key
 also stops its active shares on this node. One host
-owns each database; its endpoint identity and permanent STOP history cannot be reset
-by changing configuration. JSON readiness goes to stdout; traces go to stderr.
+owns each database. Configuration changes preserve its endpoint identity and retained STOP
+receipts. JSON readiness goes to stdout and traces go to stderr.
 `RUST_LOG=debug` includes kernel decisions.
 
 ## Configuration
@@ -26,9 +26,16 @@ by changing configuration. JSON readiness goes to stdout; traces go to stderr.
   from sender authorization.
 - `proxy`: optional `{"peers":["127.0.0.1","::1"],"header":"CF-Connecting-IP"}`.
   Only these socket peers may supply one source IP; malformed trusted headers fail.
-- `connections`: `business` (256), `controls` (32), `business_per_source` (128),
-  `controls_per_source` (8). Public load leaves owner capacity; anonymous admission
-  is refused before authenticated admission. STOP has separate control capacity.
+- `connections`: independent `senders` (512), `receivers` (256), `controls` (32).
+  Per-IP limits are `senders_per_source` (128), `receivers_per_source` (128) and
+  `controls_per_source` (8). Replace the former `business` settings before restart.
+  Each pool reserves owner and authenticated capacity. Matching live sender
+  resumes (including across source IPs when destination per-IP capacity allows)
+  get a bounded temporary sender overlap (up to 1/8, rounded up, of each sender
+  limit: global, per IP, and public) without consuming control/STOP slots or
+  eroding reserved receiver headroom. If fronting `wsrelay` with Nginx, raise
+  `worker_connections` and `worker_rlimit_nofile` (800 default WebSockets
+  require 1600+ proxied connections, exceeding Nginx's default 768 limit).
 - `stun`: `udp_addresses`, optional `admin_address`, and `limits`;
   see [STUN](../../../docs/stun.md).
 - `node` sets services, locality hints, STUN endpoints, optional monthly billing
@@ -38,7 +45,8 @@ by changing configuration. JSON readiness goes to stdout; traces go to stderr.
 - Self-hosted contribution lives in SQLite. Edit it in the native console.
   The defaults allow `relay_budget / 60` per UTC day when a monthly `relay_budget`
   is configured (20 GiB per UTC day otherwise), unlimited public bandwidth (with
-  dynamic owner preemption), and 64 public business connections.
+  dynamic owner preemption), and 64 public connections (minimum 2). A quarter of
+  the public ceiling (rounded up) is protected from new senders for recipients.
   `node.ceiling` can bound `daily_bytes`, `bytes_per_second` and `connections`.
   Owner traffic bypasses public pacing and the public daily budget.
 - `node.access`: local credentials/owner principals, trusted issuer certificates,
@@ -63,12 +71,13 @@ Official accounts spend priority time only when competing with another principal
 saturated bandwidth. The authority unions usage intervals across nodes by UTC day.
 Spending the daily priority time moves an account to Standard. Spending its relay data,
 or waiting for a fresh allowance, moves it to Lowest. Completed socket writes count
-toward daily relay data. Restrictions and revocations independently control access.
+toward daily relay data. Admin blocks and credential revocations independently control access.
 
-REGISTER acknowledgements follow committed SQLite receipts. STOP retains its permanent
-intent through cleanup; process restart recovers committed ownership and grace.
-Schema v7 migrates v6 quota watermarks and refreshes both balances. Roll out the authority,
-official nodes (canary first) and clients together for the signed ticket change.
+REGISTER acknowledgements follow committed SQLite receipts. STOP intent survives restart through cleanup.
+The relay retains the final receipt for 24 hours and reclaims expired rows in batches.
+Schema v9 requires a fresh node database (which resets local contribution policy and
+relay budgets while keeping the identity file and `.console.sqlite`). Deploy matching
+authority and node builds for signed status v4, block snapshots and incremental credential revocations.
 Unsubmitted frames are discarded on closure;
 already submitted bytes may still arrive. Slow socket writes cannot block share actors.
 

@@ -8,11 +8,13 @@ fn routing_and_durable_identity_are_bound_without_credentials() {
     let route = Route::parse(&format!("https://relay.example/v2/ws?share_id={hint}")).unwrap();
     assert_eq!(route.endpoint, "wss://relay.example/v2/ws");
     assert_eq!(route.object_name(), hint);
-    let mut image = Image::new(&route);
+    let mut image = Image::new(&route, std::num::NonZeroU64::MIN);
     let first = image.allocate().unwrap();
     let mut restored: Image = serde_json::from_slice(&serde_json::to_vec(&image).unwrap()).unwrap();
     let second = restored.allocate().unwrap();
     assert_ne!(first, second);
+    let mut recreated = Image::new(&route, std::num::NonZeroU64::new(2).unwrap());
+    assert_ne!(first, recreated.allocate().unwrap());
     assert_eq!(parse_tag(&tag(second)), Some(second));
     assert_eq!(
         restored
@@ -66,18 +68,18 @@ fn delivery_window_clamps_to_sender_fair_share_across_boundaries() {
         TO_RECEIVER_DELIVERY_WINDOW
     );
 
-    let cap_threshold = TO_SENDER_DELIVERY_WINDOW.frames * MAX_RECEIVERS;
+    let cap_threshold = TO_SENDER_DELIVERY_WINDOW.frames * MAX_RECEIVERS_U64;
     for (regular_frames, expected_frames) in [
         (0, 1),
         (1, 1),
-        (MAX_RECEIVERS - 1, 1),
-        (MAX_RECEIVERS, 1),
-        (2 * MAX_RECEIVERS - 1, 1),
-        (2 * MAX_RECEIVERS, 2),
+        (MAX_RECEIVERS_U64 - 1, 1),
+        (MAX_RECEIVERS_U64, 1),
+        (2 * MAX_RECEIVERS_U64 - 1, 1),
+        (2 * MAX_RECEIVERS_U64, 2),
         (cap_threshold - 1, TO_SENDER_DELIVERY_WINDOW.frames - 1),
         (cap_threshold, TO_SENDER_DELIVERY_WINDOW.frames),
         (
-            cap_threshold + MAX_RECEIVERS,
+            cap_threshold + MAX_RECEIVERS_U64,
             TO_SENDER_DELIVERY_WINDOW.frames,
         ),
     ] {

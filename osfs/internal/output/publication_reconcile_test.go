@@ -17,6 +17,7 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func makeLargeTestPayload(size uint64) []byte {
@@ -28,17 +29,22 @@ func makeLargeTestPayload(size uint64) []byte {
 	return buf
 }
 
+// These single-object scenarios exercise receipt replay and sample checks even
+// when the test volume cannot report a persistent ID (e.g. missing statx btime).
+func newStablePublicationAuthority(t *testing.T, root string) *Authority {
+	t.Helper()
+	a := newBoundAuthority(t, root)
+	a.identifyFile = func(*os.File) (containerfs.NativeObjectID, error) {
+		return containerfs.FormatNativeObjectID("stable test file"), nil
+	}
+	return a
+}
+
 func setupLostReceiptLargeFile(t *testing.T, seed byte) (string, transfer.SelectionSpec, transfer.ReceiveIntent, []byte, string) {
 	t.Helper()
 	ctx := context.Background()
 	root := t.TempDir()
-	auth, err := New(Config{RootPath: root, CreateRoot: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := auth.BindDestination(ctx); err != nil {
-		t.Fatal(err)
-	}
+	auth := newStablePublicationAuthority(t, root)
 	sel := testSelectionSpec(t, seed)
 	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
 	if err != nil || lookup.Kind() != LookupCreateReady {
@@ -110,14 +116,8 @@ func TestLargeFilePublishReceiptFailureReconcilesWithoutRedownload(t *testing.T)
 		t.Fatalf("inventory = (%+v, %v), want 1 resumable operation", inv, err)
 	}
 
-	reopen, err := New(Config{RootPath: root})
-	if err != nil {
-		t.Fatal(err)
-	}
+	reopen := newStablePublicationAuthority(t, root)
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
-		t.Fatal(err)
-	}
 	lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
 	if err != nil || lookup.Kind() != LookupReopened {
 		t.Fatalf("reopen = (%v, %v)", lookup.Kind(), err)
@@ -158,7 +158,7 @@ func TestLargeFilePublishReceiptFailureReconcilesWithoutRedownload(t *testing.T)
 		t.Fatal(err)
 	}
 	defer third.Close()
-	if err := third.BindDestination(ctx); err != nil {
+	if err := third.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	thirdLookup, err := third.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -180,14 +180,8 @@ func TestPublishReceiptFailureReconcilesViaLookupDeliveryBeforeBeginFile(t *test
 	const seed byte = 0x76
 	root, sel, intent, payload, _ := setupLostReceiptLargeFile(t, seed)
 
-	reopen, err := New(Config{RootPath: root})
-	if err != nil {
-		t.Fatal(err)
-	}
+	reopen := newStablePublicationAuthority(t, root)
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
-		t.Fatal(err)
-	}
 	lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
 	if err != nil || lookup.Kind() != LookupReopened {
 		t.Fatalf("reopen = (%v, %v)", lookup.Kind(), err)
@@ -236,14 +230,8 @@ func TestPublishReceiptFailureProtectsForeignReplacement(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			reopen, err := New(Config{RootPath: root})
-			if err != nil {
-				t.Fatal(err)
-			}
+			reopen := newStablePublicationAuthority(t, root)
 			defer reopen.Close()
-			if err := reopen.BindDestination(ctx); err != nil {
-				t.Fatal(err)
-			}
 			lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
 			if err != nil || lookup.Kind() != LookupReopened {
 				t.Fatalf("reopen = (%v, %v)", lookup.Kind(), err)
@@ -283,7 +271,7 @@ func TestPublishInterruptedBeforeRenameResumesWithoutRedownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, seed)
@@ -333,24 +321,29 @@ func TestPublishInterruptedBeforeRenameResumesWithoutRedownload(t *testing.T) {
 	}
 	// Now simulate a crash right after durable publishing intent, before rename runs.
 	partName := partFileName(f.Descriptor().FileID(), f.Target().Locator().Digest())
-	partHandle, err := openChildFile(op.opDir, partName, os.O_RDONLY, 0)
+	partHandle, err := containerfs.OpenChildFile(op.opDir, partName, os.O_RDONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fp, err := samplePublicationFingerprint(partHandle, uint64(len(payload)))
+	pubID, idErr := containerfs.NativePublicationIdentity(partHandle)
 	_ = partHandle.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
+	if idErr != nil {
+		t.Fatal(idErr)
+	}
 	if err := op.journal.recordPublishing(publishingEntry{
-		FileID:        f.Descriptor().FileID(),
-		Path:          f.MaterializationRelativePath().String(),
-		Revision:      f.Descriptor().FileRevision(),
-		Metadata:      f.Descriptor().SourceMetadata(),
-		ExactSize:     uint64(len(payload)),
-		PartName:      partName,
-		CheckpointGen: 2,
-		Fingerprint:   fp,
+		FileID:              f.Descriptor().FileID(),
+		Path:                f.MaterializationRelativePath().String(),
+		Revision:            f.Descriptor().FileRevision(),
+		Metadata:            f.Descriptor().SourceMetadata(),
+		ExactSize:           uint64(len(payload)),
+		PartName:            partName,
+		CheckpointGen:       2,
+		Fingerprint:         fp,
+		PublicationIdentity: pubID,
 	}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +359,7 @@ func TestPublishInterruptedBeforeRenameResumesWithoutRedownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -410,7 +403,7 @@ func TestMissingStageWithExistingDestinationPreflightsCollision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, seed)
@@ -464,7 +457,7 @@ func TestMissingStageWithExistingDestinationPreflightsCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -492,6 +485,16 @@ func TestMissingStageWithExistingDestinationPreflightsCollision(t *testing.T) {
 	if got, err := os.ReadFile(finalPath); err != nil || string(got) != "keep-foreign" {
 		t.Fatalf("foreign file altered: %q %v", got, err)
 	}
+	if _, err := reSession.PauseTree(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopen.Close(); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := ListOperations(ctx, root)
+	if err != nil || len(inv.Summaries()) != 1 || inv.Summaries()[0].StagedBytes() != 0 {
+		t.Fatalf("missing stage still counted after collision: %+v, %v", inv, err)
+	}
 }
 
 func TestSmallFileFastPathOmitsPublishingRecord(t *testing.T) {
@@ -503,7 +506,7 @@ func TestSmallFileFastPathOmitsPublishingRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, seed)
@@ -522,6 +525,10 @@ func TestSmallFileFastPathOmitsPublishingRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	rootAdm := testAdmitRoot(t, session, intent, seed+1)
+	auth.identifyFile = func(*os.File) (nativeObjectID, error) {
+		t.Fatal("one-shot success should not need a persistent identity")
+		return "", nil
+	}
 	payload := []byte("small-fast-path")
 	f := testMaterializationFile(t, session, intent, seed+2, "small.txt", uint64(len(payload)), rootAdm)
 	start, err := session.BeginFile(ctx, f)
@@ -546,8 +553,10 @@ func TestSmallFileFastPathOmitsPublishingRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), `"k":"publishing"`) || strings.Contains(string(raw), `"k":"partial"`) {
-		t.Fatalf("small-file fast path unexpectedly wrote partial/publishing journal records:\n%s", raw)
+	for _, kind := range []string{"publishing", "partial", "scratch", "writer", "guard"} {
+		if strings.Contains(string(raw), `"k":"`+kind+`"`) {
+			t.Fatalf("small-file fast path unexpectedly wrote %s:\n%s", kind, raw)
+		}
 	}
 	if !strings.Contains(string(raw), `"k":"delivered"`) {
 		t.Fatalf("missing delivered record in journal:\n%s", raw)
@@ -558,13 +567,7 @@ func TestSingleFileLayoutLostReceiptReconcilesViaLookupDelivery(t *testing.T) {
 	ctx := context.Background()
 	const seed byte = 0xa9
 	root := t.TempDir()
-	auth, err := New(Config{RootPath: root, CreateRoot: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := auth.BindDestination(ctx); err != nil {
-		t.Fatal(err)
-	}
+	auth := newStablePublicationAuthority(t, root)
 	sel := testSelectionSpec(t, seed)
 	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
 	if err != nil || lookup.Kind() != LookupCreateReady {
@@ -611,14 +614,8 @@ func TestSingleFileLayoutLostReceiptReconcilesViaLookupDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopen, err := New(Config{RootPath: root})
-	if err != nil {
-		t.Fatal(err)
-	}
+	reopen := newStablePublicationAuthority(t, root)
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
-		t.Fatal(err)
-	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
 	if err != nil || reLookup.Kind() != LookupReopened {
 		t.Fatalf("reopen = (%v, %v)", reLookup.Kind(), err)
@@ -641,7 +638,7 @@ func TestLargeFileCommitCollisionKeepsPublishingIntactWithoutDowngrade(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, seed)
@@ -721,7 +718,7 @@ func TestLargeFileCommitCollisionKeepsPublishingIntactWithoutDowngrade(t *testin
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -763,7 +760,7 @@ func TestPublishingRevisionConflictPreservesStageAndResumesWhenSourceMatches(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, seed)
@@ -821,7 +818,7 @@ func TestPublishingRevisionConflictPreservesStageAndResumesWhenSourceMatches(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reopen1.BindDestination(ctx); err != nil {
+	if err := reopen1.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup1, err := reopen1.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -882,7 +879,7 @@ func TestPublishingRevisionConflictPreservesStageAndResumesWhenSourceMatches(t *
 		t.Fatal(err)
 	}
 	defer reopen2.Close()
-	if err := reopen2.BindDestination(ctx); err != nil {
+	if err := reopen2.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup2, err := reopen2.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())

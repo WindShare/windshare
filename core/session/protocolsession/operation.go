@@ -210,7 +210,8 @@ func IsNotSent(err error) bool {
 }
 
 // FrameChannel is defined where it is consumed. Retaining the parent Frame and
-// ChannelState types keeps transport adapters wire-neutral.
+// ChannelState types keeps transport adapters wire-neutral. The receive owner
+// follows framechannel.Channel's shutdown contract through the return of Close.
 type FrameChannel interface {
 	Send(ctx context.Context, frame framechannel.Frame) error
 	SendTerminal(ctx context.Context, frame framechannel.Frame) error

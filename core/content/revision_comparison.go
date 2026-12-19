@@ -140,6 +140,24 @@ func WithRevisionComparison(err error, comparison RevisionComparison) error {
 	return revisionComparisonError{comparison: comparison, err: err}
 }
 
+// IsRevisionUnavailable separates a rejected lookup from proven drift. An
+// unclassified error also lacks evidence, but may belong to a different domain.
+func IsRevisionUnavailable(err error) bool {
+	if errors.Is(err, ErrRevisionUnavailable) {
+		return true
+	}
+	return (errors.Is(err, ErrRevisionStale) || errors.Is(err, ErrSourceDrift)) &&
+		RevisionComparisonOf(err) == RevisionComparisonUnavailable
+}
+
+// IsRevisionInvalidated reports whether a failure revokes an open revision.
+// Store revocation is authoritative. A provider's drift error can also carry
+// explicit evidence that verification was unavailable, leaving leases valid.
+func IsRevisionInvalidated(err error) bool {
+	return errors.Is(err, ErrRevisionDrift) ||
+		(errors.Is(err, ErrSourceDrift) && !IsRevisionUnavailable(err))
+}
+
 func RevisionComparisonOf(err error) RevisionComparison {
 	if err == nil {
 		return RevisionComparisonMetadataAgreement

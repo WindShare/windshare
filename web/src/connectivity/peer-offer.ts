@@ -1,3 +1,4 @@
+import { withAbortSignals } from '../contracts/cancellation'
 import {
   createWindShareFrameChannel,
   type WebRTCFrameChannel,
@@ -425,10 +426,9 @@ class OfferNegotiation {
   #queueCandidate(candidate: RTCIceCandidateInit, parent: AbortSignal): void {
     // The lifetime candidate budget bounds this serial chain. Relay backpressure
     // must not keep answer, Open, or teardown events behind an outbound send.
-    const signal = AbortSignal.any([parent, this.#candidateStop.signal])
     this.#candidateTask = this.#candidateTask.then(async () => {
-      if (!this.#signalingAvailable || this.#localCandidatesStopped || signal.aborted) return
-      await this.#sendCandidate(candidate, signal)
+      if (!this.#signalingAvailable || this.#candidateStop.signal.aborted || parent.aborted) return
+      await withAbortSignals([parent, this.#candidateStop.signal], signal => this.#sendCandidate(candidate, signal))
     }).catch((reason: unknown) => {
       if (!this.#candidateStop.signal.aborted) this.#interrupt(reason)
     })

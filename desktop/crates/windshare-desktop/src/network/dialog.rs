@@ -1,8 +1,8 @@
 use super::{
     SetupPage,
     dialog_host::{
-        OtherRunningSetup, ShareDisplay, operation_display, other_running_for_model,
-        setup_shows_progress,
+        DialogFeedback, OtherRunningSetup, ShareDisplay, operation_display,
+        other_running_for_model, revocation_pending_for, setup_shows_progress,
     },
 };
 use crate::{
@@ -48,7 +48,7 @@ pub struct SetupDialog {
     pub(super) access_key: Entity<Input>,
     pub(super) frontend: Entity<Input>,
     pub(super) expanded_relay: Option<String>,
-    pub(super) feedback: Option<Result<Text, Box<windshare_host::Failure>>>,
+    pub(super) feedback: Option<DialogFeedback>,
     pub(super) in_flight_id: Option<String>,
     overlay_scope: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -176,19 +176,26 @@ impl SetupDialog {
         if !self.form_visible(cx) || (setup.unfinished() && !setup.busy()) {
             return None;
         }
-        if let Some(feedback) = &self.feedback {
-            return feedback.as_ref().err().map(AsRef::as_ref);
-        }
-        // Loading the saved relays is a dependency of the form, unlike other
-        // refreshes that can happen while the dialog is open.
-
-        match &self.source {
-            SetupSource::Native { host, .. } => host
-                .read(cx)
-                .model()
-                .refresh_failures
-                .get(&windshare_host::RefreshSource::Preferences),
-            SetupSource::Preview { .. } => None,
+        match &self.feedback {
+            Some(DialogFeedback::Failure(error)) => Some(error.as_ref()),
+            Some(DialogFeedback::Notice(_)) => None,
+            Some(DialogFeedback::RevocationPending { setup_id })
+                if revocation_pending_for(setup, setup_id) =>
+            {
+                None
+            }
+            Some(DialogFeedback::RevocationPending { .. }) | None => {
+                // Loading the saved relays is a dependency of the form, unlike other
+                // refreshes that can happen while the dialog is open.
+                match &self.source {
+                    SetupSource::Native { host, .. } => host
+                        .read(cx)
+                        .model()
+                        .refresh_failures
+                        .get(&windshare_host::RefreshSource::Preferences),
+                    SetupSource::Preview { .. } => None,
+                }
+            }
         }
     }
 

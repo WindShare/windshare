@@ -22,7 +22,7 @@ type relaysetRetryBarrierClock struct {
 
 func (*relaysetRetryBarrierClock) Now() time.Time { return time.Unix(1, 0) }
 
-func (clock *relaysetRetryBarrierClock) Wait(ctx context.Context, _ time.Duration) error {
+func (clock *relaysetRetryBarrierClock) Wait(ctx context.Context, _ time.Duration, _ <-chan struct{}) error {
 	select {
 	case clock.waiting <- ctx:
 	case <-ctx.Done():

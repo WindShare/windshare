@@ -84,11 +84,9 @@ type Result struct {
 	OutputAttention recovery.AttentionReason
 	Recovery        RecoveryOutcome
 	CleanupScope    CleanupScope
-	// MissingSelectionPaths is the authoritative consumer-facing list of
-	// unmatched --only catalog paths, populated whenever selection absence is
-	// proved (construction-time rejection with zero Transfer, or transfer-time
-	// complete discovery) and preserved orthogonally if later cleanup fails.
-	MissingSelectionPaths []string
+	// MissingSelections preserves proven absences across preparation, transfer
+	// and cleanup failures, even when no transfer job was created.
+	MissingSelections []transfer.MissingSelection
 	// ItemFailures is the bounded consumer-facing projection of unfinished files
 	// and directories computed once at settlement time from transfer evidence
 	// and authoritative task verdicts.
@@ -96,6 +94,12 @@ type Result struct {
 	Transfer      transfer.JobResult
 	ShareInstance catalog.ShareInstance
 	Operation     receivecontract.OperationID
+	// A resumed operation can predate the link whose relays just stopped.
+	OriginalScope receivecontract.RecoveryScope
+	LinkScope     receivecontract.RecoveryScope
+	// StoppedCheckpointsRemoved counts all removals in this destination. The
+	// operation and its retention still describe the current transfer alone.
+	StoppedCheckpointsRemoved uint64
 	// BlockingOperation identifies an existing unowned persisted operation at the
 	// destination that rejected preparation (already running or needing
 	// attention). Unlike Operation, this attempt never claimed or modified it.
@@ -116,9 +120,9 @@ type SettlementInput struct {
 	// OutputCleanupError records local destination/checkpoint teardown failures
 	// that leave on-disk state requiring inspection.
 	// RuntimeCleanupError records non-output teardown failures (plaintext
-	// settlement, local socket close, or post-retirement handle close after the
-	// scratch directory was removed) that attach orthogonally to CleanupError
-	// and Engine.Close without forcing OutcomeFailed or tainting on-disk state.
+	// settlement, local socket close, or post-retirement handle close) that
+	// surface through CleanupError and Engine.Close without forcing
+	// OutcomeFailed or tainting on-disk state.
 	OutputCleanupError  error
 	RuntimeCleanupError error
 	Elapsed             time.Duration
@@ -242,7 +246,8 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr erro
 		// share stops from masking the missing-path or inspection outcome.
 		stop = ShareStopUnconfirmed
 	}
-	if stop != ShareStopUnconfirmed && failure.Code == 0 && class != task.FailureUsage && class != task.FailureSourceDrift {
+	if stop != ShareStopUnconfirmed && failure.Code == 0 && class != task.FailureUsage && class != task.FailureSourceDrift &&
+		failure.Destination == "" && !isLocalOutputCause(cause) {
 		failure = Failure{Code: FailureShareStopped, Cause: cause}
 		class = task.FailureNetwork
 	}
@@ -268,7 +273,7 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr erro
 	value := Result{Recovery: rec, CleanupScope: cleanup.scope()}
 	if selectionMissing {
 		if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](cause); ok && unmatched != nil {
-			value.MissingSelectionPaths = unmatched.MissingPaths()
+			value.MissingSelections = unmatched.MissingSelections()
 		}
 	}
 	if attention, ok := errors.AsType[*output.AttentionError](cause); ok && attention != nil {
@@ -323,7 +328,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	combinedCleanup := cleanup.combined()
 	hasOutputCleanup := cleanup.output != nil
 	cleanSuccess := completed && !hasOutputCleanup
-	// OperationRetired or OperationCleanupPending at Settle time can only come
+	// A retirement decision at Settle time can only come
 	// from FinalizeTree(Success), which requires complete durable publication.
 	contractViolation := (input.Retirement != output.OperationRetained && !completed) ||
 		(r.Outcome == transfer.DirectTreeOutcomeSuccess && !completed)
@@ -338,10 +343,16 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		FailureClass: class,
 		CleanupError: combinedCleanup,
 		CleanupClass: localCleanupClass(combinedCleanup),
-		Value:        Result{CleanupScope: cleanup.scope(), MissingSelectionPaths: settledMissingSelectionPaths(r), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
+		Value: Result{
+			CleanupScope:      cleanup.scope(),
+			MissingSelections: settledMissingSelections(r),
+			Transfer:          r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job,
+			Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted,
+			NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity,
+		},
 	}
 	if outcome == task.OutcomeSuccess {
-		result.Value.Recovery = RecoveryOutcome{Reason: RecoveryTransferCompleted}
+		result.Value.Recovery = postCompletionRetirementRecovery(r, input.Retirement, false)
 		return result, nil
 	}
 	// The typed reason keeps application precedence while the error tree retains
@@ -423,11 +434,9 @@ func settledRecoveryOutcome(
 	if contractViolation {
 		rec := RecoveryOutcome{
 			Reason:      RecoveryContractFailure,
+			Retention:   cleanupRetention(input.Retirement),
 			ShareStop:   stop,
 			SourceDrift: settledSourceDrift(r),
-		}
-		if input.Retirement == output.OperationCleanupPending {
-			rec.Retention = RetentionCleanupPending
 		}
 		if input.OutputCleanupError != nil {
 			rec = rec.WithInspectionRequired()
@@ -436,6 +445,7 @@ func settledRecoveryOutcome(
 	}
 	rec := RecoveryOutcome{
 		Reason:      recoveryReason(class, failure, r),
+		Retention:   cleanupRetention(input.Retirement),
 		ShareStop:   stop,
 		SourceDrift: settledSourceDrift(r),
 	}
@@ -455,10 +465,9 @@ func settlePostCompletionRetirement(input SettlementInput) task.Completion[Resul
 			runtime: input.RuntimeCleanupError,
 		}
 	} else {
-		// OperationRetired proves every file is published and the scratch
-		// directory is already gone from disk; treat the trailing handle-close
-		// error as non-output teardown unless an explicit OutputCleanupError
-		// arrived alongside it.
+		// OperationRetired proves every file is published and no task cleanup
+		// remains. A trailing close failure belongs to runtime teardown unless
+		// an explicit OutputCleanupError arrived alongside it.
 		cleanup = cleanupErrors{
 			output:  input.OutputCleanupError,
 			runtime: joinOptionalError(retirementErr, input.RuntimeCleanupError),
@@ -577,11 +586,11 @@ func (input SettlementInput) nonRetirementDiagnosticCauses() error {
 		r.SelectionResolutionFailure, r.SourceDriftFailure)
 }
 
-func settledMissingSelectionPaths(r transfer.JobResult) []string {
+func settledMissingSelections(r transfer.JobResult) []transfer.MissingSelection {
 	if !r.ProvesMissingSelection() {
 		return nil
 	}
-	return slices.Clone(r.MissingSelectionPaths)
+	return slices.Clone(r.MissingSelections)
 }
 
 func completedDirectTreeResult(r transfer.JobResult) bool {

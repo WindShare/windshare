@@ -52,8 +52,8 @@ func NewArtifactPath(value string) (ArtifactPath, error) {
 	if value == "" {
 		return ArtifactPath{}, ErrInvalidArtifactPath
 	}
-	canonical, err := catalog.CanonicalPath(value)
-	if err != nil || canonical != value || artifactPathHasOversizedComponent(value) {
+	canonical, err := receivecontract.CanonicalResultPath(value)
+	if err != nil || canonical != value {
 		return ArtifactPath{}, errors.Join(ErrInvalidArtifactPath, err)
 	}
 	return ArtifactPath{value: canonical, valid: true}, nil
@@ -500,21 +500,12 @@ func sourceLeaf(path string) string {
 	return path
 }
 
-func artifactPathHasOversizedComponent(value string) bool {
-	for component := range strings.SplitSeq(value, "/") {
-		if len([]byte(component)) > receivecontract.MaxResultComponentBytes {
-			return true
-		}
-	}
-	return false
-}
-
 func canonicalArtifactComponent(value string) bool {
 	if value == "" || len([]byte(value)) > receivecontract.MaxResultComponentBytes ||
 		strings.ContainsRune(value, '/') {
 		return false
 	}
-	canonical, err := catalog.CanonicalPath(value)
+	canonical, err := catalog.CanonicalName(value)
 	return err == nil && canonical == value
 }
 

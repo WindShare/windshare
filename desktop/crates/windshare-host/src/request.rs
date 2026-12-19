@@ -9,6 +9,12 @@ pub enum ReloadOrigin {
     UserRetry,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub struct ConflictPageRequest {
+    pub revision: u64,
+    pub offset: usize,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
@@ -91,11 +97,19 @@ pub enum Command {
         #[serde(skip_serializing)]
         pending_id: u64,
     },
+    ReceiveConflictPage {
+        operation_id: String,
+        conflict_page: ConflictPageRequest,
+        #[serde(skip_serializing)]
+        reply: async_channel::Sender<Vec<crate::ReceiveItemFailure>>,
+    },
     ReceivePause {
         operation_id: String,
     },
     ReceiveResume {
         operation_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        restart_checkpoint: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         receive: Option<crate::model::ReceiveWireInput>,
         #[serde(skip_serializing)]
@@ -103,6 +117,7 @@ pub enum Command {
     },
     ReceiveRedownload {
         operation_id: String,
+        discard: crate::DiscardIntent,
         #[serde(skip_serializing_if = "Option::is_none")]
         receive: Option<crate::model::ReceiveWireInput>,
         #[serde(skip_serializing)]
@@ -110,6 +125,7 @@ pub enum Command {
     },
     ReceiveDiscard {
         operation_id: String,
+        discard: crate::DiscardIntent,
     },
     ReceiveDismiss {
         operation_id: String,
@@ -291,6 +307,10 @@ impl Command {
                 fields.path_count = (count > 0).then_some(count);
                 "receive_download"
             }
+            Self::ReceiveConflictPage { operation_id, .. } => {
+                fields.operation_id = Some(operation_id);
+                "receive_conflict_page"
+            }
             Self::ReceivePause { operation_id } => {
                 fields.operation_id = Some(operation_id);
                 "receive_pause"
@@ -319,7 +339,7 @@ impl Command {
                     .map(crate::ReceiveConnectivity::as_str);
                 "receive_redownload"
             }
-            Self::ReceiveDiscard { operation_id } => {
+            Self::ReceiveDiscard { operation_id, .. } => {
                 fields.operation_id = Some(operation_id);
                 "receive_discard"
             }
@@ -341,7 +361,6 @@ const MAXIMUM_REQUEST_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandValidationError {
-    ShareSelectionTooLarge,
     ReceiveSelectionTooLarge,
     RequestTooLarge,
     Serialize(String),
@@ -351,10 +370,6 @@ impl CommandValidationError {
     #[must_use]
     pub fn into_failure(self) -> crate::Failure {
         match self {
-            Self::ShareSelectionTooLarge => crate::Failure::new(
-                crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE,
-                "Too many selected paths; share their containing folder instead",
-            ),
             Self::ReceiveSelectionTooLarge => crate::Failure::new(
                 crate::Failure::CODE_RECEIVE_SELECTION_TOO_LARGE,
                 "Too many selected items; download their containing folder instead",
@@ -396,7 +411,6 @@ impl Command {
 
     const fn oversized_error(&self) -> CommandValidationError {
         match self {
-            Self::Create { .. } => CommandValidationError::ShareSelectionTooLarge,
             Self::ReceiveDownload { .. } => CommandValidationError::ReceiveSelectionTooLarge,
             _ => CommandValidationError::RequestTooLarge,
         }

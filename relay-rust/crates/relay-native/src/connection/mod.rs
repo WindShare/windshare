@@ -9,7 +9,7 @@ use crate::config::{
 };
 use crate::node::{Runtime, access::Bearer};
 use anyhow::{Result, ensure};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use windshare_relay_access::Attribution;
 mod pending;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -23,8 +23,10 @@ use windshare_relay_core::{
 };
 
 mod admission;
+mod handover;
 mod limits;
-pub use admission::{Admission, AdmissionPriority, Capacity};
+mod pools;
+pub use admission::{Admission, AdmissionPriority, Capacity, Refusal};
 pub use limits::ConnectionLimits;
 mod runtime;
 mod transport;
@@ -38,15 +40,14 @@ pub use writer::Writer;
 pub enum Closure {
     Open,
     Drain,
+    Refuse,
     Abort,
 }
 
 /// A share actor's exclusive owner of one destination's unsubmitted payloads.
 /// Dropping it aborts the connection; orderly terminal replies use `finish`.
 pub struct Outbox {
-    bearer: Option<Bearer>,
-    share_attribution: Arc<OnceLock<Attribution>>,
-    source: Option<std::net::IpAddr>,
+    admission: Arc<Admission>,
     connection: ConnectionRef,
     pending: pending::Queues,
     node: Runtime,
@@ -62,6 +63,7 @@ pub struct Outbox {
 
 pub fn channel(
     connection: ConnectionRef,
+    admission: Arc<Admission>,
     node: Runtime,
 ) -> (Outbox, Writer, watch::Receiver<Closure>) {
     let ordered_slots = CONTROL_QUEUE_FRAMES
@@ -72,9 +74,7 @@ pub fn channel(
     let (probe, probes) = watch::channel(None);
     let (closure, closing) = watch::channel(Closure::Open);
     let outbox = Outbox {
-        bearer: None,
-        share_attribution: Arc::new(OnceLock::new()),
-        source: None,
+        admission,
         connection,
         pending: pending::Queues::default(),
         node,
@@ -90,24 +90,42 @@ pub fn channel(
     (outbox, Writer::new(incoming, probes), closing)
 }
 
+#[cfg(test)]
+pub fn test_channel(
+    connection: ConnectionRef,
+    node: Runtime,
+) -> (Outbox, Writer, watch::Receiver<Closure>) {
+    channel(connection, crate::test_support::socket_admission(), node)
+}
+
+#[cfg(test)]
+pub fn test_channel_for(
+    connection: ConnectionRef,
+    share: windshare_relay_core::identifiers::ShareId,
+    node: Runtime,
+) -> (Outbox, Writer, watch::Receiver<Closure>) {
+    channel(
+        connection,
+        crate::test_support::socket_admission_for(share),
+        node,
+    )
+}
+
 impl Outbox {
     pub fn set_wake(&mut self, wake: Arc<tokio::sync::Notify>) {
         self.pending.set_wake(wake);
     }
-    pub fn with_admission(mut self, admission: &Admission) -> Self {
-        self.bearer = admission.bearer().cloned();
-        self.share_attribution = admission.share_attribution();
-        self.source = Some(admission.source());
-        self
+    pub(crate) fn admission(&self) -> &Admission {
+        &self.admission
     }
     pub(crate) fn retain_share_attribution(&self, attribution: Attribution) {
-        let _ = self.share_attribution.set(attribution);
+        self.admission.retain_share_attribution(attribution);
     }
-    pub(crate) const fn bearer(&self) -> Option<&Bearer> {
-        self.bearer.as_ref()
+    pub(crate) fn bearer(&self) -> Option<&Bearer> {
+        self.admission.bearer()
     }
-    pub const fn source(&self) -> Option<std::net::IpAddr> {
-        self.source
+    pub fn source(&self) -> std::net::IpAddr {
+        self.admission.source()
     }
 
     /// Retains a kernel receipt and its exact payload until submission or discard.
@@ -265,6 +283,10 @@ impl Outbox {
 
     pub fn finish(self) {
         self.closure.send_replace(Closure::Drain);
+    }
+
+    pub fn finish_refusal(self) {
+        self.closure.send_replace(Closure::Refuse);
     }
 }
 

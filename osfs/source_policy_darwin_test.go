@@ -5,61 +5,105 @@ package osfs
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
-	"time"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/content"
 	diag "github.com/windshare/windshare/core/diagnostics"
+	"golang.org/x/sys/unix"
 )
 
-type syntheticDarwinFileInfo struct {
-	name  string
-	mode  fs.FileMode
-	flags uint32
+func TestDarwinStubMetadataRejectsPathReplacement(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".report.pdf.icloud")
+	if err := os.WriteFile(path, []byte("local"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, filepath.Join(dir, "original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	markDarwinICloudStub(t, path, "report.pdf")
+	if _, audit, err := inspectPOSIXPath(before, path, os.OpenFile); !errors.Is(err, catalog.ErrDirectoryStale) || audit.present() {
+		t.Fatalf("replacement classified with audit=%+v err=%v", audit, err)
+	}
 }
 
-func (f syntheticDarwinFileInfo) Name() string       { return f.name }
-func (f syntheticDarwinFileInfo) Size() int64        { return 0 }
-func (f syntheticDarwinFileInfo) Mode() fs.FileMode  { return f.mode }
-func (f syntheticDarwinFileInfo) ModTime() time.Time { return time.Time{} }
-func (f syntheticDarwinFileInfo) IsDir() bool        { return f.mode.IsDir() }
-func (f syntheticDarwinFileInfo) Sys() any           { return &syscall.Stat_t{Flags: f.flags} }
+func TestDarwinStubMetadataRecheckedOnOpenedHandle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".report.pdf.icloud")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	before, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kind, _, err := inspectPOSIXPath(before, path, os.OpenFile); err != nil || kind != sourceEntryRegularFile {
+		t.Fatalf("local file classified as %v, err=%v", kind, err)
+	}
+	markDarwinICloudStub(t, path, "report.pdf")
+	opened, err := inspectOpenedSourceHandle(file)
+	if err != nil || opened.kind != sourceEntryCloudPlaceholder || !opened.audit.icloudStub {
+		t.Fatalf("opened candidate = %+v, err=%v", opened, err)
+	}
+}
 
-func TestDarwinClassifyPOSIXFileInfoDetectsDatalessFlagsAndICloudStubs(t *testing.T) {
-	datalessFile := syntheticDarwinFileInfo{name: "movie.mov", mode: 0o644, flags: darwinSFDataless}
-	if kind, audit := classifyPOSIXFileInfo(datalessFile); kind != sourceEntryCloudPlaceholder || audit.bsdFlags != darwinSFDataless || audit.icloudStub || audit.attributes != 0 {
-		t.Fatalf("dataless file = (%v, %+v), want cloud placeholder with SF_DATALESS bsdFlags audit", kind, audit)
+func markDarwinICloudStub(t *testing.T, path, originalName string) {
+	t.Helper()
+	if err := unix.Setxattr(path, iCloudItemNameAttribute, []byte(originalName), 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDarwinLocalICloudNameSurvivesSelectionAndStableReads(t *testing.T) {
+	root := t.TempDir()
+	local := filepath.Join(root, ".report.pdf.icloud")
+	const payload = "local data"
+	if err := os.WriteFile(local, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "report-link")
+	if err := os.Symlink(local, link); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	source, err := NewSelectedFileSource(ctx, SelectedCatalogSourceConfig{
+		Paths: []string{local, link}, SyntheticRoot: catalog.DirectoryID{1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = source.Close() })
+	roots := source.SelectedRoots()
+	if len(roots) != 2 {
+		t.Fatalf("selected %d roots, want both file and link", len(roots))
+	}
+	for _, record := range roots {
+		file, err := source.OpenStable(ctx, record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, len(payload))
+		n, readErr := file.ReadAt(ctx, buf, 0)
+		if err := errors.Join(readErr, file.Close()); err != nil || n != len(payload) || string(buf) != payload {
+			t.Fatalf("read %d bytes %q, err=%v", n, buf, err)
+		}
 	}
 
-	datalessDir := syntheticDarwinFileInfo{name: "CloudFolder", mode: fs.ModeDir | 0o755, flags: darwinSFDataless}
-	if kind, audit := classifyPOSIXFileInfo(datalessDir); kind != sourceEntryCloudPlaceholder || audit.bsdFlags != darwinSFDataless || audit.icloudStub || audit.attributes != 0 {
-		t.Fatalf("dataless dir = (%v, %+v), want cloud placeholder with SF_DATALESS bsdFlags audit", kind, audit)
-	}
-
-	stub := syntheticDarwinFileInfo{name: ".photo.heic.icloud", mode: 0o644}
-	if kind, audit := classifyPOSIXFileInfo(stub); kind != sourceEntryCloudPlaceholder || !audit.icloudStub || audit.bsdFlags != 0 || audit.hasWindowsAudit() {
-		t.Fatalf("icloud stub = (%v, %+v), want cloud placeholder with icloudStub audit", kind, audit)
-	}
-
-	// Real directories that happen to match `.name.icloud` without SF_DATALESS are not Bird file stubs.
-	realICloudNamedDir := syntheticDarwinFileInfo{name: ".backup.icloud", mode: fs.ModeDir | 0o755}
-	if kind, _ := classifyPOSIXFileInfo(realICloudNamedDir); kind != sourceEntryDirectory {
-		t.Fatalf("directory named .backup.icloud = %v, want directory", kind)
-	}
-
-	// Symlinks keep symbolic-link classification so top-level resolution inspects the target.
-	link := syntheticDarwinFileInfo{name: ".link.icloud", mode: fs.ModeSymlink | 0o777, flags: darwinSFDataless}
-	if kind, _ := classifyPOSIXFileInfo(link); kind != sourceEntrySymbolicLink {
-		t.Fatalf("symlink = %v, want symbolic link", kind)
-	}
-
-	localFile := syntheticDarwinFileInfo{name: "notes.txt", mode: 0o644}
-	if kind, _ := classifyPOSIXFileInfo(localFile); kind != sourceEntryRegularFile {
-		t.Fatalf("local file = %v, want regular file", kind)
+	// A published local file can become a placeholder before a receiver opens it.
+	markDarwinICloudStub(t, local, "report.pdf")
+	if file, err := source.OpenStable(ctx, roots[0]); file != nil || !errors.Is(err, content.ErrRevisionStale) {
+		t.Fatalf("open after eviction = (%v, %v), want stale revision", file, err)
 	}
 }
 
@@ -69,6 +113,7 @@ func TestDarwinSelectedRootAndSymlinkRejectICloudStubAsCloudPlaceholder(t *testi
 	if err := os.WriteFile(stub, []byte("stub"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	markDarwinICloudStub(t, stub, "evicted.pdf")
 	link := filepath.Join(root, "evicted-link.pdf")
 	if err := os.Symlink(stub, link); err != nil {
 		t.Fatal(err)
@@ -107,12 +152,14 @@ func TestDarwinSelectedRootAndSymlinkRejectICloudStubAsCloudPlaceholder(t *testi
 
 func TestDarwinScanDirectoryOmitsICloudStubChildrenAsCloudPlaceholder(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "local.txt"), []byte("hello"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".local.txt.icloud"), []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, ".evicted.pdf.icloud"), []byte("stub"), 0o600); err != nil {
+	stub := filepath.Join(root, ".evicted.pdf.icloud")
+	if err := os.WriteFile(stub, []byte("stub"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	markDarwinICloudStub(t, stub, "evicted.pdf")
 
 	stream, err := diag.NewStream(16, nil)
 	if err != nil {
@@ -136,7 +183,7 @@ func TestDarwinScanDirectoryOmitsICloudStubChildrenAsCloudPlaceholder(t *testing
 	}
 	stream.Close()
 
-	if err != nil || result.OmittedCount != 1 || len(children.items) != 1 || children.items[0].Name != "local.txt" {
+	if err != nil || result.OmittedCount != 1 || len(children.items) != 1 || children.items[0].Name != ".local.txt.icloud" {
 		t.Fatalf("scan=%+v children=%v err=%v", result, children.items, err)
 	}
 	foundCloudOmission := false

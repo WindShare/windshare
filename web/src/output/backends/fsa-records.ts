@@ -1,6 +1,6 @@
 import { foldPortableName15 } from '../../unicode/case-fold'
 import type { ReceiveStore } from '../store/database'
-import { fileRecordId, type ReceiveFileRecord } from '../store/types'
+import { fileRecordId, hasUnfinishedCheckpoints, type ReceiveFileRecord } from '../store/types'
 import { sameFSAEntry } from './fsa-cleanup'
 
 export type FSAEntryOwnerKind = 'completed' | 'unfinished' | 'reclaimed'
@@ -33,6 +33,10 @@ export class FSAFileRecords {
       if (file.status === 'completed') this.completedAtOpen.set(file.fileId, file)
       else this.#unfinished.set(file.id, file)
     }
+  }
+
+  hasUnfinishedCheckpoints(): boolean {
+    return hasUnfinishedCheckpoints(this.#unfinished.values())
   }
 
   find(taskId: string, fileId: string): ReceiveFileRecord | undefined {

@@ -12,7 +12,7 @@ import (
 
 type relaySetupEngine interface {
 	StartRelaySetup(context.Context, engine.RelaySetupRequest) (*engine.Task[engine.RelaySetupResult], error)
-	CancelRelaySetup(context.Context, string) error
+	CancelRelaySetupOperation(context.Context, string) error
 	NotifyRelaySettingsChanged(context.Context)
 }
 
@@ -85,16 +85,17 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 		var failure *relaysetup.SetupError
 		if errors.As(err, &failure) && failure.Recovery.Action != relaysetup.RecoveryBlocked {
 			result.RelayURL = failure.Recovery.RelayURL
+			result.receiptID = failure.Recovery.OperationID
 		}
 	}
 	return result, err
 }
 
-func (setup nativeSetup) cancel(ctx context.Context, address string) error {
-	if address == "" {
+func (setup nativeSetup) cancel(ctx context.Context, operationID string) error {
+	if operationID == "" {
 		return nil
 	}
-	err := setup.engine.CancelRelaySetup(ctx, address)
+	err := setup.engine.CancelRelaySetupOperation(ctx, operationID)
 	// Run has joined before this call. An installation that won the race stays
 	// committed; only an unfinished enrollment belongs to this cleanup.
 	if errors.Is(err, relaysetup.ErrNoPendingSetup) {

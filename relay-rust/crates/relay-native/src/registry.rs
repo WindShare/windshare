@@ -26,11 +26,7 @@ use tokio::{
     sync::{Semaphore, mpsc, watch},
     task::{AbortHandle, JoinSet},
 };
-use windshare_relay_core::{
-    identifiers::ShareId,
-    lifecycle::{ConnectionRef, Record},
-    share::Identity,
-};
+use windshare_relay_core::{identifiers::ShareId, lifecycle::ConnectionRef, share::Identity};
 
 pub struct Handle {
     pub tx: mpsc::Sender<Event>,
@@ -176,11 +172,8 @@ impl Server {
             environment: NativeEnvironment::new()?,
         });
         // Lost-owner grace starts at process recovery, not at the next request.
-        // Permanent STOP facts stay on disk without retaining an idle actor each.
         for record in records {
-            if !matches!(record, Record::Stopped(_)) {
-                registry.attach(record.share(), crate::connection::AdmissionPriority::Owner)?;
-            }
+            registry.attach(record.share(), crate::connection::AdmissionPriority::Owner)?;
         }
         Ok(Self {
             registry,
@@ -245,6 +238,11 @@ impl Server {
         let http_requests = Arc::new(Semaphore::new(MAX_HTTP_REQUESTS));
         let mut tasks = JoinSet::new();
         let (stop_connections, stopping) = watch::channel(false);
+        let retention = self
+            .registry
+            .store
+            .maintain_stops(&self.registry.environment, stopping.clone());
+        tokio::pin!(retention);
         let mut next_connection = NonZeroU64::MIN;
         tokio::pin!(shutdown);
         let maintenance = self.node.maintain(self.settings_path);
@@ -262,6 +260,7 @@ impl Server {
         tokio::pin!(reporting);
         let result = loop {
             tokio::select! {
+                () = &mut retention => unreachable!("retention lives with ingress"),
                 () = &mut gossip => unreachable!("discovery lives with ingress"),
                 () = &mut shutdown => break Ok(()),
                 () = &mut maintenance => unreachable!("node maintenance runs until server shutdown"),
@@ -304,6 +303,7 @@ impl Server {
         // Supervisors must join their own reader/writer tasks and return release
         // receipts before actors disappear. Aborting supervisors would skip that work.
         stop_connections.send_replace(true);
+        retention.await;
         while tasks.join_next().await.is_some() {}
         self.registry.shutdown().await?;
         if let Some(reporter) = &reporter {

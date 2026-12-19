@@ -640,10 +640,7 @@ func inspectOpenedSourceHandle(handle *os.File) (openedSourceHandle, error) {
 func classifyRootRelativeOpenError(operation, relative string, err error) error {
 	switch {
 	case errors.Is(err, content.ErrRevisionStale):
-		if content.RevisionComparisonOf(err) != content.RevisionComparisonUnavailable {
-			return err
-		}
-		return content.WithRevisionComparison(err, content.RevisionComparisonMismatch)
+		return err
 	case errors.Is(err, os.ErrNotExist), errors.Is(err, windows.ERROR_CANT_ACCESS_FILE):
 		return content.WithRevisionComparison(errors.Join(content.ErrRevisionStale, err), content.RevisionComparisonUnavailable)
 	case errors.Is(err, windows.ERROR_SHARING_VIOLATION):

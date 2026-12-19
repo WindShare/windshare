@@ -2,7 +2,6 @@ package v2
 
 import (
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -13,8 +12,6 @@ import (
 const WebSocketPath = networkendpoint.WebSocketPath
 const ShareRouteQuery = networkendpoint.ShareRouteQuery
 
-var ErrRelayEndpointWhitespace = fmt.Errorf("%w: %w", ErrIdentity, networkendpoint.ErrWhitespace)
-
 type RelayEndpoint struct {
 	DialURL     string
 	IdentityURL string
@@ -23,9 +20,6 @@ type RelayEndpoint struct {
 
 func NormalizeRelayEndpoint(raw string) (RelayEndpoint, error) {
 	endpoint, err := networkendpoint.NormalizeRelay(raw)
-	if errors.Is(err, networkendpoint.ErrWhitespace) {
-		return RelayEndpoint{}, ErrRelayEndpointWhitespace
-	}
 	if err != nil {
 		return RelayEndpoint{}, fmt.Errorf("%w: %w", ErrIdentity, err)
 	}

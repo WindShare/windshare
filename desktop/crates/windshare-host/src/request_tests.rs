@@ -1,4 +1,4 @@
-use super::{Command, SetupInput};
+use super::{Command, CommandValidationError, SetupInput};
 use crate::{AccountCommand, PreferenceEdit, RelayOperation, supershare::SuperShareInput};
 
 #[test]
@@ -80,6 +80,7 @@ fn credential_commands_project_only_diagnostic_fields() {
         ),
         (
             account(AccountCommand::Verify {
+                delivery_revision: 7.try_into().unwrap(),
                 code: "email-code-fixture".into(),
             }),
             "verify",
@@ -104,6 +105,9 @@ fn credential_commands_project_only_diagnostic_fields() {
         assert!(!format!("{fields:?}").contains(secret));
         let request = serde_json::to_value(&command).unwrap();
         assert_eq!(request.pointer(pointer).unwrap(), secret);
+        if action == "verify" {
+            assert_eq!(request["account"]["delivery_revision"], 7);
+        }
         if matches!(action, "password" | "revoke") {
             assert_eq!(request["account"]["account_id"], "target-account");
         }
@@ -282,6 +286,7 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert_eq!(clear_wire["command"], "receive_clear_completed");
 
     let resume = Command::ReceiveResume {
+        restart_checkpoint: Some("one-checkpoint".into()),
         operation_id: "receive:7".into(),
         receive: Some(crate::model::ReceiveWireInput {
             connectivity: Some(crate::ReceiveConnectivity::RelayOnly),
@@ -294,9 +299,11 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert_eq!(resume_fields.action, Some("relay-only"));
     let resume_wire = serde_json::to_value(&resume).unwrap();
     assert_eq!(resume_wire["receive"]["connectivity"], "relay-only");
+    assert_eq!(resume_wire["restart_checkpoint"], "one-checkpoint");
     assert!(resume_wire.get("pending_id").is_none());
 
     let redownload = Command::ReceiveRedownload {
+        discard: crate::DiscardIntent::allow_progress_loss("checkpoint".into()),
         operation_id: "receive:7".into(),
         receive: Some(crate::model::ReceiveWireInput {
             connectivity: Some(crate::ReceiveConnectivity::P2pOnly),
@@ -309,6 +316,18 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert_eq!(redownload_fields.action, Some("p2p-only"));
     let redownload_wire = serde_json::to_value(&redownload).unwrap();
     assert_eq!(redownload_wire["receive"]["connectivity"], "p2p-only");
+    assert_eq!(
+        redownload_wire["discard"]["receive_operation_id"],
+        "checkpoint"
+    );
+    assert_eq!(redownload_wire["discard"]["policy"], "allow_progress_loss");
+    let clear = Command::ReceiveDiscard {
+        operation_id: "receive:7".into(),
+        discard: crate::DiscardIntent::if_no_progress("checkpoint".into()),
+    };
+    let wire = serde_json::to_value(clear).unwrap();
+    assert_eq!(wire["discard"]["policy"], "if_no_progress");
+    assert_eq!(wire["discard"]["receive_operation_id"], "checkpoint");
     assert!(redownload_wire.get("pending_id").is_none());
 
     let dismiss_error = Command::ReceiveDismissPageError {
@@ -335,16 +354,10 @@ fn oversized_validation_tailors_failure_code_and_message_to_command_kind() {
         operation_id: "share:1".into(),
         paths: oversized_paths.clone(),
     };
-    let create_error = create
-        .validate()
-        .expect_err("oversized create must fail")
-        .into_failure();
     assert_eq!(
-        create_error.code,
-        crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE
+        create.validate(),
+        Err(CommandValidationError::RequestTooLarge)
     );
-    assert!(create_error.message.contains("share"));
-    assert!(!create_error.message.contains("download"));
 
     let receive_download = Command::ReceiveDownload {
         operation_id: "receive:1".into(),

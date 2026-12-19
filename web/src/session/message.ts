@@ -4,8 +4,7 @@ import { requirePeerSlot } from './peer-slots/slots'
 import {
   DIRECTORY_FAILURE_CODE_CANCELLED,
   DIRECTORY_FAILURE_CODE_STALE,
-  REVISION_CODE_BUSY,
-  REVISION_CODE_STALE,
+  REVISION_CODE_RANGE,
 } from '../protocol/operation-codes'
 import { isWellFormedUnicode } from '../protocol/text'
 import {
@@ -234,7 +233,7 @@ function operationErrorCodeRange(
     case 'directory':
       return [BigInt(DIRECTORY_FAILURE_CODE_STALE), BigInt(DIRECTORY_FAILURE_CODE_CANCELLED)]
     case 'revision':
-      return [BigInt(REVISION_CODE_STALE), BigInt(REVISION_CODE_BUSY)]
+      return REVISION_CODE_RANGE
     case 'block':
       return [0x4001n, 0x4006n]
     case 'peer':
@@ -317,7 +316,7 @@ export function validateSenderControlBody(kind: MessageKind, body: Uint8Array): 
       decodePeerPathControl(body)
       return
     case MESSAGE_KIND.sessionTerminal:
-      validateSessionTerminal(body)
+      decodeSessionTerminalCode(body)
       return
     case MESSAGE_KIND.laneAttach:
       validateLaneGrant(body)
@@ -384,7 +383,7 @@ function validateOpenResult(value: unknown): void {
     throw new MessageError('Open result has an unknown outcome shape')
   }
   const code = requireUnsigned(item[2], 'revision failure code')
-  if (code < BigInt(REVISION_CODE_STALE) || code > BigInt(REVISION_CODE_BUSY)) {
+  if (code < REVISION_CODE_RANGE[0] || code > REVISION_CODE_RANGE[1]) {
     throw new MessageError('Revision failure code is outside its scope')
   }
   const retryable = requireBoolean(item[3], 'revision failure retryable')
@@ -529,7 +528,9 @@ function requireUint16(value: unknown, label: string): number {
   return Number(decoded)
 }
 
-function validateSessionTerminal(body: Uint8Array): void {
+export const SENDER_STOPPED_CODE = 0x1008n
+
+export function decodeSessionTerminalCode(body: Uint8Array): bigint {
   const fields = requireNumericMap(
     decodeCanonicalCbor(body, MAXIMUM_PLAINTEXT_BYTES, 'session terminal'),
     [0, 1, 2],
@@ -537,10 +538,11 @@ function validateSessionTerminal(body: Uint8Array): void {
   )
   requireSchema(fields.get(0), 'session terminal')
   const code = requireUnsigned(fields.get(1), 'session terminal code')
-  if (code < 0x1001n || code > 0x1008n) {
+  if (code < 0x1001n || code > SENDER_STOPPED_CODE) {
     throw new MessageError('Session terminal code is outside its registry')
   }
   requireBoundedMessage(fields.get(2), 'session terminal message')
+  return code
 }
 
 function requireBoundedMessage(value: unknown, label: string): string {

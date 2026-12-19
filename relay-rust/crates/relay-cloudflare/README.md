@@ -10,12 +10,16 @@ digest on the socket; admission checks current credential status for every fresh
 Committed registrations retain principal and credential attribution. RESUME and signed STOP
 keep independent authority, and frame forwarding performs no account lookup. Revocation can
 also queue durable termination of the credential's existing shares, preventing later RESUME.
+The share object retires stale credential mappings asynchronously after a failed registration,
+STOP, or grace expiry. Each storage lifetime has a distinct epoch so delayed cleanup
+cannot retire a later registration.
 
-Share storage retains endpoint identity, connection allocation, session watermark, and
-authority. Attachments retain established connection state and delivery ledgers through
-hibernation; unestablished handshakes reconnect cleanly on cold wake, and opaque payloads
-never enter SQLite. Alarms enforce original deadlines and durable STOP barriers.
-Each share has eight business slots and a separate eight-socket control reserve.
+A new socket alone creates no share table. Registration persists the endpoint identity
+and connection allocator before consulting Access. Session watermarks and established
+socket attachments survive hibernation. Opaque payloads never enter SQLite.
+Alarms expire STOP receipts and reclaim idle storage once sockets, authority and
+registration cleanup are gone. Administrative revocation fences remain durable.
+Each share has two sender slots (active owner plus replacement overlap), seven receiver slots, and a separate eight-socket control reserve.
 Do not delete storage to update code.
 
 ## Deployment and local validation

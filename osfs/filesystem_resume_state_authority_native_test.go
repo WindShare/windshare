@@ -18,7 +18,7 @@ import (
 
 func TestRecoveryAuthorityListsAbsentOrdinaryStateWithoutMutation(t *testing.T) {
 	root := t.TempDir()
-	authority := NewRecoveryAuthority(root)
+	authority := NewRecoveryAuthority(RecoveryConfig{RootPath: root})
 	inventory, err := authority.List(context.Background())
 	if err != nil || inventory.Status() != RecoveryListReady ||
 		len(inventory.Summaries()) != 0 || inventory.UnknownEntries() {
@@ -28,7 +28,7 @@ func TestRecoveryAuthorityListsAbsentOrdinaryStateWithoutMutation(t *testing.T) 
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("read-only resume list created control state: %v", err)
 	}
-	if _, err := NewRecoveryAuthority("relative").List(context.Background()); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
+	if _, err := NewRecoveryAuthority(RecoveryConfig{RootPath: "relative"}).List(context.Background()); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
 		t.Fatalf("relative resume root error = %v", err)
 	}
 }
@@ -43,7 +43,7 @@ func openPublicOrdinaryOperation(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := authority.BindDestination(context.Background()); err != nil {
+	if err := authority.PrepareDestination(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	rules, err := transfer.NewSelectionRules(true, nil)
@@ -81,7 +81,7 @@ func openPublicOrdinaryOperation(
 
 func TestOutputAuthorityLifecycleAndNilGuards(t *testing.T) {
 	var nilAuthority *OutputAuthority
-	if err := nilAuthority.BindDestination(context.Background()); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
+	if err := nilAuthority.PrepareDestination(context.Background()); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
 		t.Fatalf("nil bind error = %v", err)
 	}
 	if _, err := nilAuthority.SelectOperation(
@@ -122,7 +122,7 @@ func TestRecoveryAuthorityListsAndDiscardsActiveOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	recoveryAuthority := NewRecoveryAuthority(root)
+	recoveryAuthority := NewRecoveryAuthority(RecoveryConfig{RootPath: root})
 	inventory, err := recoveryAuthority.List(context.Background())
 	summaries := inventory.Summaries()
 	if err != nil || inventory.Status() != RecoveryListReady ||
@@ -133,7 +133,7 @@ func TestRecoveryAuthorityListsAndDiscardsActiveOperation(t *testing.T) {
 		t.Fatalf("owned inventory = (%+v, %v)", inventory, err)
 	}
 
-	discarded, err := recoveryAuthority.Discard(context.Background(), intent.OperationID())
+	discarded, err := recoveryAuthority.Discard(context.Background(), intent.OperationID(), receivecontract.DiscardAllowProgressLoss)
 	if err != nil || discarded.State() != RecoveryOperationDiscarded ||
 		discarded.OperationID() != intent.OperationID() {
 		t.Fatalf("zero-file discard = (%+v, %v)", discarded, err)
@@ -156,7 +156,7 @@ func TestRecoveryAuthorityExposesStableBusyStateAndError(t *testing.T) {
 			_ = authority.Close()
 		}
 	})
-	recoveryAuthority := NewRecoveryAuthority(root)
+	recoveryAuthority := NewRecoveryAuthority(RecoveryConfig{RootPath: root})
 	inventory, err := recoveryAuthority.List(context.Background())
 	summaries := inventory.Summaries()
 	if err != nil || len(summaries) != 1 || !summaries[0].Busy() ||
@@ -164,7 +164,7 @@ func TestRecoveryAuthorityExposesStableBusyStateAndError(t *testing.T) {
 		t.Fatalf("busy inventory = (%+v, %v)", inventory, err)
 	}
 	if _, err := recoveryAuthority.Discard(
-		context.Background(), intent.OperationID(),
+		context.Background(), intent.OperationID(), receivecontract.DiscardAllowProgressLoss,
 	); !errors.Is(err, ErrOutputBusy) {
 		t.Fatalf("busy discard error = %v", err)
 	}
@@ -207,7 +207,7 @@ func TestRecoveryAuthorityDoesNotRetainCompletedEmptyDirectoryHistory(t *testing
 		t.Fatal(err)
 	}
 	settlement, err := session.FinalizeTree(
-		context.Background(), transfer.DirectTreeOutcomeSuccess,
+		context.Background(), transfer.TreeFinalization{Outcome: transfer.DirectTreeOutcomeSuccess},
 	)
 	if err != nil || settlement.Kind() != transfer.DirectTreeSettlementSuccess {
 		t.Fatalf("empty tree settlement = (%d, %v)", settlement.Kind(), err)
@@ -216,7 +216,7 @@ func TestRecoveryAuthorityDoesNotRetainCompletedEmptyDirectoryHistory(t *testing
 		t.Fatal(err)
 	}
 
-	recoveryAuthority := NewRecoveryAuthority(root)
+	recoveryAuthority := NewRecoveryAuthority(RecoveryConfig{RootPath: root})
 	inventory, err := recoveryAuthority.List(context.Background())
 	if err != nil || len(inventory.Summaries()) != 0 {
 		t.Fatalf("completed operation retained terminal history = (%+v, %v)", inventory, err)

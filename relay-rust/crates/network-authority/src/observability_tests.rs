@@ -11,7 +11,7 @@ use std::{
 use tracing::{
     Event, Level, Metadata, Subscriber, level_filters::LevelFilter, span, subscriber::Interest,
 };
-use windshare_relay_access::restrictions::Restriction;
+use windshare_relay_access::blocks::BlockEntry;
 
 type RecordedEvent = (Level, Value);
 type CaptureBuffer = Arc<Mutex<Vec<RecordedEvent>>>;
@@ -305,7 +305,6 @@ fn registration_traces_record_attempt_fingerprint_and_rate_limit_escalation() {
 #[test]
 fn email_registration_and_recovery_traces_record_mode_and_attempt() {
     let mut authority = fixture();
-    authority.environment.registration_email_configured = true;
     save(
         &mut authority.store,
         "settings",
@@ -416,7 +415,7 @@ fn ticket_auth_refusals_and_node_status_batches_emit_structured_traces() {
         assert!(authority.refresh(&sibling_secret).is_err());
         assert!(authority.refresh(&orphan_secret).is_err());
         authority
-            .set_restriction(Restriction::Account(session.account), true)
+            .set_block(BlockEntry::Account(session.account), true)
             .unwrap();
         assert!(authority.refresh(&secret).is_err());
         let _ = status(&mut authority, &status_batch);
@@ -481,9 +480,6 @@ fn ticket_issuance_and_governance_traces_expose_expiry_and_target_fields() {
                 },
             )
             .unwrap();
-        authority
-            .report("source", share, "abuse report".into())
-            .unwrap();
     });
 
     let refreshed_entitlement = refreshed_entitlement.unwrap();
@@ -508,11 +504,6 @@ fn ticket_issuance_and_governance_traces_expose_expiry_and_target_fields() {
     assert!(blocks[1]["fields"].get("account").is_some());
     assert!(blocks[1]["fields"].get("share").is_none());
     assert_eq!(blocks[1]["fields"]["blocked"], true);
-
-    let reported = events_named(&events, "share_reported");
-    assert_eq!(reported.len(), 1);
-    assert!(reported[0]["fields"].get("share").is_some());
-    assert!(reported[0]["fields"].get("report").is_some());
 }
 
 #[test]

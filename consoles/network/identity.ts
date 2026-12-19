@@ -1,4 +1,4 @@
-import type { Restrictions, Target } from './model'
+import type { Blocks, Target } from './model'
 import { message, MessageError } from '../ui/locale'
 import { identityErrors } from './locales/identity'
 
@@ -30,8 +30,8 @@ export function requireIdentity(text: string, kind: IdentityKind): number[] {
   return bytes
 }
 
-export function directlyRestricted(restrictions: Restrictions, target: Target) {
-  const entries = target.kind === 'account' ? restrictions.accounts : restrictions.shares
+export function directlyBlocked(blocks: Blocks, target: Target) {
+  const entries = target.kind === 'account' ? blocks.accounts : blocks.shares
   const id = encode(target.id)
   return entries.some(value => encode(value) === id)
 }

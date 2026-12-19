@@ -141,7 +141,7 @@ func TestAcknowledgedDiskFailureCanBeCancelledAndCancellationCanResume(t *testin
 			return response(200, map[string]bool{"ok": true})
 		case "/api/enrollments/cancel":
 			cancellationRequests++
-			if !confirmed || store.saved.Pending.phase.stage() != (cancelling{}).stage() {
+			if !confirmed || store.saved.Pending != nil || len(store.saved.revocations) != 1 {
 				t.Fatal("cancellation lost acknowledgement or durable cancellation fence")
 			}
 			return response(200, map[string]bool{"ok": true})
@@ -162,7 +162,7 @@ func TestAcknowledgedDiskFailureCanBeCancelledAndCancellationCanResume(t *testin
 	if _, err := New(dependencies).Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile}, nil); !errors.Is(err, ErrSetupSuperseded) {
 		t.Fatal(err)
 	}
-	if cancellationRequests != 2 || store.saved.Pending != nil || !slices.Equal(store.saved.Profiles, prior().Profiles) {
+	if cancellationRequests != 2 || store.saved.Pending != nil || len(store.saved.revocations) != 0 || !slices.Equal(store.saved.Profiles, prior().Profiles) {
 		t.Fatal("abandoned installation changed settings or remained blocking")
 	}
 }
@@ -182,6 +182,65 @@ func TestAnotherServiceCancelsWhileAcknowledgementIsInFlight(t *testing.T) {
 	_, err := New(dependencies).Run(context.Background(), Request{URL: "https://private.example", Operation: AddProfile}, nil)
 	if !errors.Is(err, ErrSetupSuperseded) || store.saved.Pending != nil || !slices.Equal(store.saved.Profiles, prior().Profiles) {
 		t.Fatalf("late acknowledgement resurrected cancelled installation: %v", err)
+	}
+	if errors.Is(err, ErrRevocationPending) || setupRecovery(t, err).Action != RecoveryRestart {
+		t.Fatalf("completed revocation still requires cleanup: %v", err)
+	}
+}
+
+func TestSupersededInstallationRetainsRevocationReceipt(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		offline      bool
+		otherPairing bool
+	}{
+		{name: "late acknowledgement"},
+		{name: "offline retry", offline: true},
+		{name: "another relay pairing", otherPairing: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			store := &memoryStore{saved: pendingCredential(now)}
+			original := store.saved.Pending
+			offline := errors.New("offline")
+			canceller := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				return nil, offline
+			})})
+			confirm := fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != "/api/enrollments/installed" {
+					t.Fatalf("unexpected request: %s", req.URL)
+				}
+				if err := canceller.Cancel(t.Context(), original.RelayURL); !errors.Is(err, ErrRevocationPending) {
+					t.Fatal(err)
+				}
+				if scenario.otherPairing {
+					other := expiredPending(now)
+					other.OperationID, other.RelayURL = "second", "https://other.example"
+					setExpiry(other, now.Add(time.Minute).UnixMilli())
+					store.saved.Pending = other
+				}
+				if scenario.offline {
+					return nil, offline
+				}
+				return response(http.StatusOK, struct{}{})
+			})
+			installer := New(Dependencies{
+				Store: store, HTTP: confirm,
+				Wait: func(context.Context, time.Duration) error { return nil },
+			})
+
+			_, err := installer.Run(t.Context(), Request{URL: original.RelayURL, Operation: AddProfile}, nil)
+			want := Recovery{Action: RecoveryRevoke, OperationID: original.OperationID, RelayURL: original.RelayURL}
+			if got := setupRecovery(t, err); got != want {
+				t.Fatalf("recovery = %+v, want %+v", got, want)
+			}
+			if !errors.Is(err, ErrRevocationPending) || !errors.Is(err, ErrSetupSuperseded) {
+				t.Fatalf("expected superseded setup with pending revocation, got %v", err)
+			}
+			if err.Error() != ErrRevocationPending.Error() {
+				t.Fatalf("ambiguous cancellation outcome: %v", err)
+			}
+		})
 	}
 }
 

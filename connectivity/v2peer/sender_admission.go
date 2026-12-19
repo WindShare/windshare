@@ -222,28 +222,6 @@ func (sink *senderCallbackSink) receiveDataChannel(raw *pion.DataChannel) {
 	sink.push(attemptEvent{kind: attemptDataChannel, channel: channel})
 }
 
-// The attempt has already shut down the peer before abandoning queued channels.
-// A queued remote terminal may still be behind ordinary frames; with no lane
-// consumer, disposal must drain those frames while joining graceful Close.
-func discardUnadoptedPeerChannel(channel PeerDataChannel) {
-	closed := make(chan struct{})
-	go func() {
-		defer close(closed)
-		_ = channel.Close()
-	}()
-	for {
-		select {
-		case <-closed:
-			return
-		case _, ok := <-channel.Recv():
-			if !ok {
-				<-closed
-				return
-			}
-		}
-	}
-}
-
 func (execution *attemptExecution) startDataChannel(channel PeerDataChannel) error {
 	if channel == nil {
 		return errors.Join(errChannelAdmission, errors.New("peer delivered a nil DataChannel"))

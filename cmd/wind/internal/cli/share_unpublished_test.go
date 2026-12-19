@@ -265,10 +265,12 @@ func TestShareFailsFastWhenLocalAccountStoreIsInvalid(t *testing.T) {
 
 	for _, scenario := range []struct {
 		name  string
+		kind  account.StorageKind
 		setup func(*testing.T, string)
 	}{
 		{
 			name: "invalid json",
+			kind: account.StorageInvalid,
 			setup: func(t *testing.T, path string) {
 				if err := os.WriteFile(path, []byte("{corrupt"), 0o600); err != nil {
 					t.Fatal(err)
@@ -277,6 +279,7 @@ func TestShareFailsFastWhenLocalAccountStoreIsInvalid(t *testing.T) {
 		},
 		{
 			name: "non-regular file",
+			kind: account.StorageWrongType,
 			setup: func(t *testing.T, path string) {
 				if err := os.Mkdir(path, 0o700); err != nil {
 					t.Fatal(err)
@@ -336,14 +339,34 @@ func TestShareFailsFastWhenLocalAccountStoreIsInvalid(t *testing.T) {
 			if code != ExitFailure || stdout.Len() != 0 {
 				t.Fatalf("exit=%d want=%d stdout=%q stderr=%q", code, ExitFailure, stdout.String(), stderr.String())
 			}
-			for _, want := range []string{"local account file", "--relay"} {
+			for _, want := range []string{"local account file", accountPath, "--relay"} {
 				if !strings.Contains(stderr.String(), want) {
 					t.Fatalf("stderr=%q missing %q", stderr.String(), want)
 				}
 			}
+			records := trace.recorded()
+			encoded, err := json.Marshal(records)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(encoded, []byte(filepath.Base(accountPath))) {
+				t.Error("account file path escaped into the share trace")
+			}
 			var failures int
-			for _, rec := range trace.recorded() {
-				if rec.Event == "command_failed" {
+			var classified bool
+			for _, rec := range records {
+				switch rec.Event {
+				case "relay_registration_attempt":
+					var attempt struct {
+						State string              `json:"authorization_state"`
+						Code  account.FailureCode `json:"error_code"`
+						Kind  account.StorageKind `json:"storage_kind"`
+					}
+					decodeRecordPayload(t, rec.Payload, &attempt)
+					if attempt.State == serviceauthority.AdmissionUserActionRequired.Name() && attempt.Code == account.FailureStorage && attempt.Kind == scenario.kind {
+						classified = true
+					}
+				case "command_failed":
 					failures++
 					var p struct {
 						Failure struct {
@@ -355,6 +378,9 @@ func TestShareFailsFastWhenLocalAccountStoreIsInvalid(t *testing.T) {
 						t.Fatalf("failure code = %q, want account storage error", p.Failure.Code)
 					}
 				}
+			}
+			if !classified {
+				t.Errorf("missing relay registration diagnosis for %s", scenario.kind)
 			}
 			if failures != 1 {
 				t.Fatalf("command failures = %d, want 1", failures)

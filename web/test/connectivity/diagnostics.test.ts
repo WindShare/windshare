@@ -51,6 +51,7 @@ describe('connectivity diagnostics vocabulary', () => {
       'turn_demand_sent', 'turn_grants_received', 'turn_refresh_requested', 'turn_path_admitted', 'turn_path_closed',
       'parallelism',
       'wave-started',
+      'ice-preparation',
       'retry-decided',
       'backoff-scheduled',
       'attempt-replaced',

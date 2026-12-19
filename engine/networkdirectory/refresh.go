@@ -20,6 +20,9 @@ type refreshCycle struct {
 // RefreshAliases joins the current pass, including startup maintenance, and
 // asks it to continue past usable snapshots that still lack these aliases.
 func (directory *Directory) RefreshAliases(ctx context.Context, aliases []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return directory.requestRefresh(ctx, false, aliases)
 }
 
@@ -32,16 +35,19 @@ func (directory *Directory) requestRefresh(ctx context.Context, scheduled bool, 
 	cycle := directory.refreshing
 	now := directory.config.Now()
 	if cycle == nil {
-		if scheduled {
-			if now.Before(directory.nextRefresh) {
-				directory.mu.Unlock()
-				return nil
-			}
-		} else if directory.failures > 0 && now.Before(directory.explicitRetryAt) {
+		if scheduled && now.Before(directory.nextRefresh) {
+			directory.mu.Unlock()
+			return nil
+		}
+		if !scheduled && !directory.retryAtLocked(now).IsZero() {
 			err := directory.unavailableLocked(now)
 			directory.mu.Unlock()
 			directory.emitRefreshDeferred(now, err)
 			return err
+		}
+		if !scheduled && directory.aliasMiss.covers(aliases, now) {
+			directory.mu.Unlock()
+			return nil
 		}
 		triggered := scheduled && directory.triggerPending
 		directory.triggerPending = false
@@ -85,6 +91,9 @@ func (directory *Directory) finishLocked(cycle *refreshCycle, err error) {
 		triggerCooldown := min(MinimumBackoff<<directory.unchangedTriggers, MaximumTriggerBackoff)
 		directory.nextRefresh = now.Add(RefreshInterval)
 		directory.earliestTrigger = now.Add(triggerCooldown)
+		if cycle.networkGeneration == directory.networkGeneration {
+			directory.recordAliasMissLocked(cycle.targets, now)
+		}
 		directory.explicitRetryAt = time.Time{}
 	case cycle.networkGeneration != directory.networkGeneration:
 		// A network transition occurred while this pass was in flight, so its

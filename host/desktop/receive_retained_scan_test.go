@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"testing"
 
+	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/recovery"
 )
 
@@ -44,7 +45,14 @@ func TestRetainedScanNoticeTracksOnlyCurrentScan(t *testing.T) {
 		t.Fatal("only a completed retry should clear the previous failure")
 	}
 	refresh(denied)
-	if _, empty := refresh(fs.ErrNotExist); empty.RetainedScanError != nil {
+	missingRootCause, ok := output.SealFailure(fs.ErrNotExist, output.FailureDiagnostic{
+		Stage:              output.FailureDestinationBinding,
+		DestinationBinding: output.DestinationBindingNotFound,
+	})
+	if !ok {
+		t.Fatal("seal missing root diagnostic")
+	}
+	if _, empty := refresh(recovery.DestinationFailure(missingRootCause)); empty.RetainedScanError != nil {
 		t.Fatal("a missing directory represents an empty inventory")
 	}
 	refresh(denied)

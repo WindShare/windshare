@@ -14,7 +14,7 @@ import type {
   TransferOutputFile,
   TransferOutputSession,
 } from '../../transfer/output-port'
-import { transitionReceiveState, type SafeRenamedSummary } from '../../transfer/state'
+import type { SafeRenamedSummary } from '../../transfer/state'
 import { emitOutputTrace, type OutputDiagnosticsPorts } from '../diagnostics'
 import type { ReceiveStore } from '../store/database'
 import { acquireTaskLock, withFSAReservationLock, type TaskLock } from '../store/tab-lock'
@@ -27,6 +27,7 @@ import {
   type ReceiveTaskRecord,
 } from '../store/types'
 import {
+  beginDownloadAttempt,
   loadLockedReopenableTask,
   mergeSourceOmittedEntries,
   restoreReopenedTaskRecord,
@@ -35,15 +36,14 @@ import {
   type StartBackendTaskInput,
 } from './contract'
 import {
-  cleanupFSATaskEntries, isFSATypeMismatch, isMissingFSAEntry, isUncommittedEmptyPlaceholder,
-  matchesFSADiskFingerprint, readFSADiskFingerprint, sameFSAEntry, settleFSATerminalCleanup,
+  cleanupFSATaskEntries, isFSATypeMismatch, isMissingFSAEntry, matchesFSADiskFingerprint, sameFSAEntry, settleFSATerminalCleanup,
 } from './fsa-cleanup'
-import { destinationChanged, FSAOutputFile, verifyExistingFSAFile, type FSAFileOrigin } from './fsa-file'
+import { destinationChanged, FSAOutputFile, readDestinationFingerprint, verifyExistingFSAFile, type FSAFileOrigin } from './fsa-file'
 import { FSAFileRecords } from './fsa-records'
 import {
-  buildFSATargetRecord, collectFSATopLevelClaims, ensureFSAPermission, openFSADirectory, openFSAFile,
-  openOrCreateFSAFile, reopenFSARootDirectory, reserveFSATarget, retainsFSAReservationClaim,
-  rollbackFSATaskTarget, rollbackReservedTarget, type FSADirectory,
+  buildFSATargetRecord, canReclaimFSAPlaceholder, collectFSATopLevelClaims, ensureFSAPermission, isEmptyFSAPlaceholder,
+  openFSADirectory, openFSAFile, openOrCreateFSAFile, reopenFSARootDirectory, reserveFSATarget,
+  retainsFSAReservationClaim, rollbackFSATaskTarget, rollbackReservedTarget, type FSADirectory, type FSAFileEntry,
 } from './fsa-reservation'
 import { nextFSALifecycle } from './fsa-settlement'
 import {
@@ -96,18 +96,17 @@ export async function openNewFSASession(input: Readonly<{
         const display = input.task.display === undefined
           ? undefined
           : Object.freeze({ ...input.task.display, destinationLabel: input.parentHandle.name })
-        const downloading = transitionReceiveState(input.task.lifecycle, { kind: 'downloading' })
-        const record: FSATaskRecord = Object.freeze({
+        const record = beginDownloadAttempt({
           taskId: input.task.taskId,
           shareInstance: input.task.selection.shareInstance,
+          ...(input.task.recoveryScope === undefined ? {} : { recoveryScope: input.task.recoveryScope }),
           selectionKey: input.task.selectionKey,
           selection: input.task.selection,
           artifact: input.task.artifact,
           backend: 'fsa',
-          lifecycle: downloading,
+          lifecycle: input.task.lifecycle,
           target,
           ...(display === undefined ? {} : { display }),
-          updatedAt: Date.now(),
         })
         // Persist inside the reservation lock so concurrent opens observe freshly claimed names
         // and failed writes roll back before another tab can claim the same slot.
@@ -169,8 +168,7 @@ export async function reopenFSASession(input: Readonly<{
     const rootHandle = target.singleFile
       ? target.parentHandle
       : await reopenFSARootDirectory(target.parentHandle, target.reservedName)
-    const downloading = transitionReceiveState(current.lifecycle, { kind: 'downloading' })
-    const updated: FSATaskRecord = Object.freeze({ ...current, target, lifecycle: downloading, updatedAt: Date.now() })
+    const updated = beginDownloadAttempt(current)
     const priorFiles = await input.store.listTaskFiles(updated.taskId)
     input.signal?.throwIfAborted()
     await input.store.putTask(updated)
@@ -282,6 +280,7 @@ class FSASessionHandle implements OutputSessionHandle {
     this.#files = new FSAFileRecords(store, priorFiles, reopenedAtMs !== undefined && !record.target.singleFile)
     this.transferOutput = Object.freeze({
       sessionId: record.taskId,
+      hasUnfinishedCheckpoints: () => this.#files.hasUnfinishedCheckpoints(),
       capabilities: Object.freeze({
         // FileSystemWritableFileStream has no in-place flush; reopening with
         // keepExistingData copies the full file prefix on non-CoW filesystems,
@@ -379,6 +378,9 @@ class FSASessionHandle implements OutputSessionHandle {
       task_id: this.taskId,
       job_status: result.status,
       lifecycle: nextRecord.lifecycle.kind,
+      ...(nextLifecycle.kind === 'paused' && {
+        pause_reason: nextLifecycle.reason, retained_bytes: String(nextLifecycle.retainedBytes),
+      }),
       completed_files: String(stored.completedFiles),
       failed_files: String(result.failedFiles + result.failedDirectories),
       ...(sourceOmittedEntries === undefined ? {} : { source_omitted_entries: String(sourceOmittedEntries) }),
@@ -441,7 +443,7 @@ class FSASessionHandle implements OutputSessionHandle {
     signal.throwIfAborted()
     const opened = locatedHandle !== undefined && knownRecord !== undefined
       ? { kind: 'recorded' as const, handle: locatedHandle, record: knownRecord }
-      : await this.#openUnrecordedFile(parent, request, leaf, Date.now())
+      : await this.#openUnrecordedFile(parent, request, leaf)
     const physicalPath = [...parent.physicalPath, opened.handle.name]
     const displayPath = this.#displayPath(physicalPath)
     const origin: FSAFileOrigin = opened.kind === 'recorded'
@@ -458,7 +460,6 @@ class FSASessionHandle implements OutputSessionHandle {
     parent: FSADirectory,
     request: TransferFileRequest,
     leaf: string,
-    openedAtMs: number,
   ): Promise<
     | Readonly<{ kind: 'recorded'; handle: FileSystemFileHandle; record: ReceiveFileRecord }>
     | Readonly<{ kind: 'placeholder'; handle: FileSystemFileHandle; origin: Exclude<FSAFileOrigin, { kind: 'recorded' }> }>
@@ -470,11 +471,20 @@ class FSASessionHandle implements OutputSessionHandle {
     const physicalPath = [...parent.physicalPath, entry.handle.name]
     const candidatePath = this.#displayPath(physicalPath)
     const releaseReserved = () => { this.#reservedPlaceholderActive = false }
-    if (entry.created) {
-      if (!target.singleFile) {
-        return { kind: 'placeholder', handle: entry.handle, origin: { kind: 'fresh-placeholder', openedAtMs } }
+    if (entry.kind === 'create-requested') {
+      if (target.singleFile && entry.handle.name !== target.reservedName) throw destinationChanged(candidatePath)
+      const fingerprint = await readDestinationFingerprint(entry.handle, candidatePath)
+      if (!isEmptyFSAPlaceholder(fingerprint)) {
+        emitOutputTrace(this.#diagnostics?.trace, 'output_reservation', {
+          backend: 'file_system_access', task_id: this.taskId, file_id: request.fileId,
+          transition: 'placeholder_conflict', reason: 'nonempty',
+        })
+        throw destinationChanged(candidatePath)
       }
-      const fingerprint = await this.#refreshReservedFile(entry.handle, candidatePath)
+      if (!target.singleFile) {
+        return { kind: 'placeholder', handle: entry.handle, origin: { kind: 'fresh-placeholder', fingerprint } }
+      }
+      await this.#refreshReservedFile({ handle: entry.handle, fingerprint })
       this.#reservedPlaceholderActive = true
       return {
         kind: 'placeholder',
@@ -508,9 +518,9 @@ class FSASessionHandle implements OutputSessionHandle {
     parent: FileSystemDirectoryHandle,
     reservedName: string,
     fileId: string,
-  ): Promise<{ handle: FileSystemFileHandle; created: boolean }> {
+  ): Promise<FSAFileEntry> {
     try {
-      return { handle: await parent.getFileHandle(reservedName), created: false }
+      return { kind: 'existing', handle: await parent.getFileHandle(reservedName) }
     } catch (error) {
       if (isFSATypeMismatch(error)) throw this.#singleFileTypeMismatch(reservedName, fileId, error)
       if (!isMissingFSAEntry(error)) throw error
@@ -567,10 +577,8 @@ class FSASessionHandle implements OutputSessionHandle {
     if (this.#reopenedAtMs === undefined) return Promise.reject(destinationChanged(displayPath))
     const reopenedAtMs = this.#reopenedAtMs
     return this.#serializePlaceholderClaim(async () => {
-      const disk = await readFSADiskFingerprint(handle).catch((cause: unknown) => {
-        throw destinationChanged(displayPath, cause)
-      })
-      if (!isUncommittedEmptyPlaceholder(disk, reservedAtMs, reopenedAtMs)) {
+      const disk = await readDestinationFingerprint(handle, displayPath)
+      if (!canReclaimFSAPlaceholder(disk, { reservedAtMs, reopenedAtMs })) {
         throw destinationChanged(displayPath)
       }
       const ownerKind = await this.#files.findOwnerKind(handle, physicalPath).catch((cause: unknown) => {
@@ -614,31 +622,20 @@ class FSASessionHandle implements OutputSessionHandle {
     displayPath: string,
   ): Promise<boolean> {
     if (!await sameFSAEntry(handle, reserved.handle)) return false
-    const disk = await readFSADiskFingerprint(handle).catch((cause: unknown) => {
-      throw destinationChanged(displayPath, cause)
-    })
+    const disk = await readDestinationFingerprint(handle, displayPath)
     return matchesFSADiskFingerprint(disk, reserved.fingerprint)
   }
 
-  async #refreshReservedFile(handle: FileSystemFileHandle, displayPath: string): Promise<FSADiskFingerprint> {
+  async #refreshReservedFile(reservedFile: FSAReservedFile): Promise<void> {
     const target = this.#record.target
     if (!target.singleFile) throw new TypeError('Cannot refresh reserved file on a directory FSA task')
-    if (handle.name !== target.reservedName) throw destinationChanged(displayPath)
-    const fingerprint = await readFSADiskFingerprint(handle).catch((cause: unknown) => {
-      throw destinationChanged(displayPath, cause)
-    })
-    if (fingerprint.size !== 0) throw destinationChanged(displayPath)
     const nextRecord: FSATaskRecord = Object.freeze({
       ...this.#record,
-      target: Object.freeze({
-        ...target,
-        reservedFile: Object.freeze({ handle, fingerprint }),
-      }),
+      target: Object.freeze({ ...target, reservedFile: Object.freeze(reservedFile) }),
       updatedAt: Date.now(),
     })
     await this.#store.putTask(nextRecord)
     this.#record = nextRecord
-    return fingerprint
   }
 
   async #locateRecordedFile(parent: FSADirectory, leaf: string, record: ReceiveFileRecord): Promise<FileSystemFileHandle | undefined> {

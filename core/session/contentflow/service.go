@@ -213,7 +213,7 @@ func (s *SenderService) Renew(leaseID content.LeaseID) (content.RevisionLease, e
 	lease, err := s.store.RenewLease(leaseID)
 	if err != nil {
 		switch {
-		case errors.Is(err, content.ErrRevisionDrift), errors.Is(err, content.ErrSourceDrift):
+		case content.IsRevisionInvalidated(err):
 			s.invalidateOwnedRevision(descriptor)
 		case errors.Is(err, content.ErrLeaseExpired), errors.Is(err, content.ErrLeaseLifetime), errors.Is(err, content.ErrInvalidLease):
 			s.detachLease(leaseID)
@@ -348,7 +348,7 @@ func (s *SenderService) blockPayload(
 	index uint64,
 ) (cachedBlock, error) {
 	if err := s.store.ValidateLease(leaseID, descriptor); err != nil {
-		if errors.Is(err, content.ErrRevisionDrift) || errors.Is(err, content.ErrSourceDrift) {
+		if content.IsRevisionInvalidated(err) {
 			s.invalidateOwnedRevision(descriptor)
 		} else if errors.Is(err, content.ErrLeaseExpired) || errors.Is(err, content.ErrInvalidLease) {
 			s.detachLease(leaseID)
@@ -366,7 +366,7 @@ func (s *SenderService) blockPayload(
 	object, err := s.cache.get(ctx, cacheKey, func(loadContext context.Context) ([]byte, error) {
 		return s.readAndEncodeBlock(loadContext, leaseID, descriptor, index, ref)
 	})
-	if errors.Is(err, content.ErrRevisionDrift) || errors.Is(err, content.ErrSourceDrift) {
+	if content.IsRevisionInvalidated(err) {
 		s.invalidateOwnedRevision(descriptor)
 		return object, errors.Join(errRevisionOperationScope, err)
 	}
@@ -540,6 +540,9 @@ func classifyRevisionError(err error) RevisionFailure {
 	}
 	code := RevisionCodeUnreadable
 	switch {
+	case content.IsRevisionUnavailable(err):
+		// Retain checkpoints without scheduling capacity retries ahead of sibling files.
+		code = RevisionCodeUnavailable
 	case errors.Is(err, content.ErrRevisionStale):
 		code = RevisionCodeStale
 	case errors.Is(err, content.ErrRevisionNotFound):
@@ -553,7 +556,7 @@ func classifyRevisionError(err error) RevisionFailure {
 		code = RevisionCodeUnsupportedStability
 	case errors.Is(err, content.ErrLeaseExpired), errors.Is(err, content.ErrLeaseLifetime):
 		code = RevisionCodeLeaseExpired
-	case errors.Is(err, content.ErrRevisionDrift), errors.Is(err, content.ErrSourceDrift):
+	case content.IsRevisionInvalidated(err):
 		code = RevisionCodeDrift
 	case errors.Is(err, content.ErrInvalidLease), errors.Is(err, content.ErrRenewTooEarly), errors.Is(err, ErrLeaseNotOwned):
 		code = RevisionCodeInvalidLease

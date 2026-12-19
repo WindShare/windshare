@@ -12,6 +12,7 @@ import {
 } from '../protocol/cbor'
 
 import {
+  REVISION_CODE_RANGE,
   REVISION_CODE_BUSY,
   REVISION_CODE_DRIFT,
   REVISION_CODE_INVALID_LEASE,
@@ -19,6 +20,7 @@ import {
   REVISION_CODE_NOT_FOUND,
   REVISION_CODE_QUOTA,
   REVISION_CODE_STALE,
+  REVISION_CODE_UNAVAILABLE,
   REVISION_CODE_UNREADABLE,
   REVISION_CODE_UNSUPPORTED_STABILITY,
 } from '../protocol/operation-codes'
@@ -31,6 +33,7 @@ export {
   REVISION_CODE_NOT_FOUND,
   REVISION_CODE_QUOTA,
   REVISION_CODE_STALE,
+  REVISION_CODE_UNAVAILABLE,
   REVISION_CODE_UNREADABLE,
   REVISION_CODE_UNSUPPORTED_STABILITY,
 }
@@ -268,7 +271,7 @@ export function decodeOpenResults(
   }
   const codeValue = requireUnsigned(item[2], 'revision failure code')
   const retryable = requireBoolean(item[3], 'revision failure retryable')
-  if (codeValue < BigInt(REVISION_CODE_STALE) || codeValue > BigInt(REVISION_CODE_BUSY)) {
+  if (codeValue < REVISION_CODE_RANGE[0] || codeValue > REVISION_CODE_RANGE[1]) {
     throw new CborError('Revision failure code is outside its scope')
   }
   const retry = item[4]
