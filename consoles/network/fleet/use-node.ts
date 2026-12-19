@@ -6,9 +6,13 @@ import { useMonitor } from './use-monitor'
 
 export function useNode(api: AuthorityClient, fleet: Fleet, id?: string) {
   const sample = id === undefined ? undefined : cachedNode(fleet.cache, id)
+  const directory = sample?.value?.directory
+  // A partial list can advance beyond an off-page detail. Show the cached
+  // node immediately, but recheck its membership without waiting a minute.
+  const refreshDue = fleet.cache.invalidated || (directory && directory.digest !== fleet.cache.list.directory.digest)
   const observation = useMonitor({
     scope: id, watching: id !== undefined,
-    receivedAt: fleet.cache.invalidated ? null : sample?.receivedAt ?? null,
+    receivedAt: refreshDue ? null : sample?.receivedAt ?? null,
     read: async signal => {
       const order = api.nextOrder()
       const value = await api.node(id ?? '', signal)
@@ -26,7 +30,7 @@ export function useNode(api: AuthorityClient, fleet: Fleet, id?: string) {
 
   if (id === undefined) return
   return {
-    id, api, directory: sample?.value?.directory, node: sample?.value && sample.value.node,
+    id, api, directory, node: sample?.value && sample.value.node,
     error: observation.error, refresh: observation.refresh, refreshing: observation.refreshing,
     policySaved: fleet.policySaved, managed,
   }

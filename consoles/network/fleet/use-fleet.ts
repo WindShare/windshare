@@ -3,7 +3,7 @@ import { useAction, type Feedback } from '../../ui/activity'
 import type { AuthorityClient } from '../api'
 import { networkCopy } from '../locales'
 import type { FleetAction, FleetSnapshot, NodeReceipt, NodeSnapshot } from '../model'
-import { committed, fleetObserved, fromFleet, nodeObserved, type Observation } from './cache'
+import { committed, fleetObserved, fromFleet, nodeObserved, pageObserved, type Observation } from './cache'
 import { readFleet } from './read'
 import { useMonitor } from './use-monitor'
 
@@ -17,8 +17,14 @@ export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching
   const paging = useAction()
   const pendingPage = useRef<AbortController | null>(null)
   const { list, invalidated } = cache
-  const newer = fleetObserved(cache, incoming)
-  if (newer !== cache) setCache(newer)
+
+  // Polling can advance the list independently of the console snapshot.
+  // Consume each console read once, even if its request started before a poll.
+  const [consoleOrder, setConsoleOrder] = useState(incoming.order)
+  if (incoming.order > consoleOrder) {
+    setConsoleOrder(incoming.order)
+    setCache(current => fleetObserved(current, incoming))
+  }
 
   useEffect(() => {
     if (!feedback) return
@@ -38,7 +44,7 @@ export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching
   useEffect(() => () => pendingPage.current?.abort(), [watching, invalidated, list.order])
 
   function loadMore() {
-    const { next_cursor: cursor, entries } = list.node_page
+    const { next_cursor: cursor } = list.node_page
     if (!cursor) return
     void paging.run(async () => {
       const controller = new AbortController()
@@ -47,11 +53,7 @@ export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching
         if (!controller.signal.aborted) throw error
       })
       if (!page || controller.signal.aborted) return
-      // Page cursors are only meaningful for the range that issued them.
-      setCache(current => current.list.order !== list.order || current.invalidated ? current : {
-        ...current, list: { ...current.list, nodePages: list.nodePages + 1,
-          node_page: { ...page, entries: [...entries, ...page.entries] } },
-      })
+      setCache(current => pageObserved(current, list.order, page))
     })
   }
 

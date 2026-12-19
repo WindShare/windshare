@@ -1,4 +1,4 @@
-import type { Delivery, DirectoryRevision, FleetSnapshot, NodeSnapshot, NodeReceipt } from '../model'
+import type { Delivery, DirectoryRevision, FleetSnapshot, NodeCommit, NodeDetails, NodePage, NodeReceipt, NodeSnapshot } from '../model'
 
 export interface Observation {
   value: NodeSnapshot | null
@@ -6,10 +6,14 @@ export interface Observation {
   order: number
 }
 
-type Sample = Observation | NodeReceipt
-// A late acknowledgement can fence earlier reads without replacing the
-// fresher observation the operator is already looking at.
-type CachedSample = Sample & { through: number }
+interface CachedSample {
+  value: NodeCommit | null
+  receivedAt: number
+  order: number
+  // A not-found response has no directory or policy version. Only a read
+  // started after this node's last confirmation can establish its absence.
+  ignoreMissingThrough: number
+}
 
 interface DeliveryReading {
   order: number
@@ -21,14 +25,13 @@ export interface FleetCache {
   // A detail observation belongs to one node. It cannot certify the rest of the list.
   changes: ReadonlyMap<string, CachedSample>
   delivery: ReadonlyMap<string, DeliveryReading>
-  committedThrough: number
   invalidated: boolean
 }
 
 export function fromFleet(list: FleetSnapshot): FleetCache {
   const { digest, kv_delivery } = list.directory
   const delivery = new Map([[digest, { order: list.order, delivery: kv_delivery }]])
-  return { list, delivery, changes: new Map(), committedThrough: 0, invalidated: false }
+  return { list, delivery, changes: new Map(), invalidated: false }
 }
 
 function fromList(list: FleetSnapshot, id: string): CachedSample | undefined {
@@ -36,7 +39,7 @@ function fromList(list: FleetSnapshot, id: string): CachedSample | undefined {
   if (!node) return
   const { generation, serial, digest, kv_delivery, keys } = list.directory
   const directory = { generation, serial, digest, kv_delivery, listed: keys.includes(id) }
-  return { value: { node, directory }, receivedAt: list.receivedAt, order: list.order, through: list.order }
+  return { value: { node, directory }, receivedAt: list.receivedAt, order: list.order, ignoreMissingThrough: list.order }
 }
 
 // A node's policy and a directory's delivery can advance independently.
@@ -70,34 +73,91 @@ function compareDirectory(a: DirectoryRevision, b: DirectoryRevision) {
   return a.generation - b.generation || a.serial - b.serial
 }
 
-// Changing canary to active need not change admission. Conversely, a policy
-// change need not republish the directory. No one counter orders both.
-function compare(a: Sample, b: Sample) {
-  if (!a.value || !b.value) return a.order - b.order
-  const revision = compareDirectory(a.value.directory, b.value.directory)
-  if (revision) return revision
-  // Removal of an already disabled node does not advance the signed head.
-  // Re-enrollment always publishes a new one.
-  if ('removed' in a.value) return 'removed' in b.value ? a.order - b.order : 1
-  if ('removed' in b.value) return -1
-  const left = a.value.node
-  const right = b.value.node
-  return left.policy_version - right.policy_version
-    || (left.report?.reported_at ?? 0) - (right.report?.reported_at ?? 0)
-    || a.order - b.order
+function compareNode(a: NodeDetails, b: NodeDetails) {
+  return a.policy_version - b.policy_version
+    || (a.report?.reported_at ?? 0) - (b.report?.reported_at ?? 0)
 }
 
-export function fleetObserved(cache: FleetCache, list: FleetSnapshot): FleetCache {
-  if (list.order <= Math.max(cache.list.order, cache.committedThrough)) return cache
-  if (compareDirectory(list.directory, cache.list.directory) < 0) return cache
+// Activation can leave policy unchanged, and a policy edit need not publish
+// a directory. Dispatch order only breaks ties between equivalent observations.
+function compare(a: CachedSample, b: CachedSample) {
+  if (!a.value || !b.value) return a.ignoreMissingThrough - b.ignoreMissingThrough
+  const revision = compareDirectory(a.value.directory, b.value.directory)
+  if (revision) return revision
+  // Removing a disabled node leaves the signed head unchanged. Re-enrollment
+  // always publishes a new one.
+  if ('removed' in a.value) return 'removed' in b.value ? a.order - b.order : 1
+  if ('removed' in b.value) return -1
+  return compareNode(a.value.node, b.value.node) || a.order - b.order
+}
+
+function reconcile(current: CachedSample, incoming: CachedSample): CachedSample {
+  const latest = compare(incoming, current) > 0 ? incoming : current
+  // A delayed acknowledgement still rules out earlier unversioned misses,
+  // even when a newer snapshot already supplies the visible node.
+  const ignoreMissingThrough = Math.max(current.ignoreMissingThrough, incoming.ignoreMissingThrough)
+  return latest.ignoreMissingThrough === ignoreMissingThrough ? latest : { ...latest, ignoreMissingThrough }
+}
+
+function acrossRefresh(sample: CachedSample, list: FleetSnapshot, id: string) {
+  const row = fromList(list, id)
+  if (row) {
+    const selected = reconcile(sample, row)
+    return selected === row ? undefined : selected
+  }
+  // A partial range cannot prove removal. A complete one can retire the
+  // receipt only when its directory has caught up with the node.
+  if (list.node_page.next_cursor) return sample
+  if (!sample.value) return sample.order > list.order ? sample : undefined
+  return compareDirectory(sample.value.directory, list.directory) > 0 ? sample : undefined
+}
+
+// Console reloads and fleet polls can overlap. On one signed head the
+// newer request owns the range and overview, but either can prove a newer
+// policy, heartbeat, or the removal of an already disabled node.
+function reconcileLists(current: FleetSnapshot, incoming: FleetSnapshot): FleetSnapshot {
+  const revision = compareDirectory(incoming.directory, current.directory)
+  if (revision !== 0) return revision > 0 ? incoming : current
+  if (incoming.order === current.order) return current
+  const [base, other] = incoming.order > current.order ? [incoming, current] : [current, incoming]
+  const rows = new Map(other.node_page.entries.map(node => [node.spec.node_key, node]))
+  const entries = base.node_page.entries.flatMap(node => {
+    const prior = rows.get(node.spec.node_key)
+    if (!prior && !other.node_page.next_cursor && node.state === 'disabled') return []
+    return prior && compareNode(prior, node) > 0 ? prior : node
+  })
+  return { ...base, node_page: { ...base.node_page, entries } }
+}
+
+export function fleetObserved(cache: FleetCache, incoming: FleetSnapshot): FleetCache {
+  const list = reconcileLists(cache.list, incoming)
+  return list === cache.list ? cache : replaceRange(cache, list)
+}
+
+// A cursor only extends the range that issued it. Newly covered rows must
+// reconcile with direct reads and receipts just like the first page.
+export function pageObserved(cache: FleetCache, order: number, page: NodePage): FleetCache {
+  const { list } = cache
+  if (list.order !== order || cache.invalidated || !list.node_page.next_cursor) return cache
+  const entries = [...list.node_page.entries, ...page.entries]
+  return replaceRange(cache, { ...list, nodePages: list.nodePages + 1, node_page: { ...page, entries } })
+}
+
+function replaceRange(cache: FleetCache, list: FleetSnapshot): FleetCache {
   let next = fromFleet(list)
   for (const [id, sample] of cache.changes) {
-    const incoming = fromList(list, id)
-    if (incoming ? compare(sample, incoming) > 0 : sample.order > list.order) next = retain(next, id, sample)
+    const retained = acrossRefresh(sample, list, id)
+    if (retained) next = retain(next, id, retained)
   }
+  // A list only reads delivery for its own digest. Keep the independent
+  // reading for every other directory still displayed by a retained node.
   const delivery = new Map(next.delivery)
-  for (const [digest, reading] of cache.delivery) {
-    if (reading.order > list.order) delivery.set(digest, reading)
+  const prior = cache.delivery.get(list.directory.digest)
+  if (prior && prior.order > list.order) delivery.set(list.directory.digest, prior)
+  for (const { value } of next.changes.values()) {
+    if (!value || delivery.has(value.directory.digest)) continue
+    const reading = cache.delivery.get(value.directory.digest)
+    if (reading) delivery.set(value.directory.digest, reading)
   }
   return { ...next, delivery }
 }
@@ -106,7 +166,7 @@ function retain(cache: FleetCache, id: string, sample: CachedSample): FleetCache
   const { list } = cache
   const { value } = sample
   const changed = value && 'node' in value
-    ? value.directory.digest !== list.directory.digest
+    ? compareDirectory(value.directory, list.directory) > 0
     : !!fromList(list, id)
   return {
     ...cache,
@@ -115,28 +175,39 @@ function retain(cache: FleetCache, id: string, sample: CachedSample): FleetCache
   }
 }
 
-export function nodeObserved(cache: FleetCache, id: string, sample: Observation): FleetCache {
+function supersededByList(list: FleetSnapshot, id: string, directory: DirectoryRevision) {
+  if (list.node_page.next_cursor) return false
+  const revision = compareDirectory(list.directory, directory)
+  return revision > 0 || (revision === 0 && !fromList(list, id))
+}
+
+function observe(cache: FleetCache, id: string, sample: Observation | NodeReceipt): FleetCache {
+  const { value, order, receivedAt } = sample
   const current = observation(cache, id)
-  if (sample.order <= (current?.through ?? cache.list.order)) return cache
-  if (current && compare(sample, current) <= 0) return cache
-  const next = sample.value ? observeDelivery(cache, sample.value.directory, sample.order) : cache
-  return retain(next, id, { ...sample, through: sample.order })
+  const ignoreMissingThrough = 'confirmedOrder' in sample ? sample.confirmedOrder : order
+  const incoming = { value, order, receivedAt, ignoreMissingThrough }
+  // A complete list can still rule out a delayed receipt after a removal
+  // has been retired. A bare not-found response cannot replace that proof.
+  if (!current?.value && value && supersededByList(cache.list, id, value.directory)) return cache
+  if (!value && current?.value && 'removed' in current.value) return cache
+  if (!value && !current && order <= cache.list.order) return cache
+  const selected = current ? reconcile(current, incoming) : incoming
+  // A losing write can confirm the operation but cannot refresh its stale
+  // delivery status. Reads of the same digest remain independent of policy.
+  const staleWrite = 'confirmedOrder' in sample && selected.order !== order
+  const next = !staleWrite && value && value.directory.digest === selected.value?.directory.digest
+    ? observeDelivery(cache, value.directory, order) : cache
+  return selected === current ? next : retain(next, id, selected)
+}
+
+export function nodeObserved(cache: FleetCache, id: string, sample: Observation): FleetCache {
+  return observe(cache, id, sample)
 }
 
 export function committed(cache: FleetCache, command: NodeReceipt): FleetCache {
-  const { value: receipt, confirmedOrder } = command
-  const id = 'removed' in receipt ? receipt.removed : receipt.node.spec.node_key
-  const current = observation(cache, id)
-  const revision = compareDirectory(receipt.directory, current?.value?.directory ?? cache.list.directory)
-  if (revision < 0) return cache
-  // A complete list already proves absence at this revision, even after the
-  // explicit removal receipt has been retired by a successful list refresh.
-  if (!current && !cache.list.node_page.next_cursor && revision === 0 && 'node' in receipt) return cache
-  const acknowledged = { ...cache, committedThrough: Math.max(cache.committedThrough, confirmedOrder) }
-  const through = Math.max(current?.through ?? 0, confirmedOrder)
-  if (current && compare(command, current) <= 0) return retain(acknowledged, id, { ...current, through })
-  const next = observeDelivery(acknowledged, receipt.directory, command.order)
-  return retain(next, id, { ...command, through })
+  const { value } = command
+  const id = 'removed' in value ? value.removed : value.node.spec.node_key
+  return observe(cache, id, command)
 }
 
 // Only rows backed by a newer observation change. Keep the overview's own

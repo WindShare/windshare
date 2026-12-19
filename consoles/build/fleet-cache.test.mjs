@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { cachedNode, committed, fleetObserved, fromFleet, nodeObserved, visibleFleet } from '../network/fleet/cache.ts'
+import { cachedNode, committed, fleetObserved, fromFleet, nodeObserved, pageObserved, visibleFleet } from '../network/fleet/cache.ts'
 
 const a = { spec: { node_key: 'A' }, state: 'canary', policy_version: 1, anonymous: true }
 const b = { ...a, spec: { node_key: 'B' } }
@@ -34,7 +34,9 @@ test('activation is visible before either refresh even when admission and policy
   assert.deepEqual(cachedNode(cache, 'B').value.node, b)
   assert.equal(cache.list.receivedAt, initial.list.receivedAt)
   assert.deepEqual(cachedNode(initial, 'A').value.node, a)
-  assert.equal(fleetObserved(cache, list(2)), cache)
+  const earlier = fleetObserved(cache, list(2))
+  assert.deepEqual(cachedNode(earlier, 'A').value, activated)
+  assert.equal(earlier.invalidated, true)
   assert.equal(nodeObserved(cache, 'A', sample(2, null)), cache)
 })
 
@@ -63,7 +65,58 @@ test('a late policy response cannot revive a disabled node or combine it with a 
   const updated = committed(initial, receipt(3, policy))
   assert.equal(updated.invalidated, false)
   assert.deepEqual(cachedNode(updated, 'A').value.node.anonymous, false)
-  assert.equal(fleetObserved(updated, list(2)), updated)
+  assert.deepEqual(cachedNode(fleetObserved(updated, list(2)), 'A').value, policy)
+})
+
+test('a newer disable wins on both sides of policy acknowledgement without waiting for another poll', () => {
+  const policy = { ...a, anonymous: false, policy_version: 2 }
+  const write = receipt(5, { node: policy, directory: { ...first, listed: true } }, 2)
+  const disabled = { node: { ...policy, state: 'disabled', policy_version: 3 }, directory: { ...second, listed: false } }
+  const read = sample(3, disabled)
+  for (const cache of [
+    committed(nodeObserved(initial, 'A', read), write),
+    nodeObserved(committed(initial, write), 'A', read),
+  ]) {
+    assert.deepEqual(cachedNode(cache, 'A').value, disabled)
+    assert.deepEqual(visibleFleet(cache).listed, ['B'])
+    assert.equal(cache.invalidated, true)
+    assert.deepEqual(cachedNode(nodeObserved(cache, 'A', sample(4, null)), 'A').value, disabled)
+  }
+})
+
+test('a policy save leaves the post-activation list free to confirm other nodes and the overview', () => {
+  const activeB = { ...b, state: 'active' }
+  const started = committed(initial, receipt(3, { ...activated, node: activeB }, 2))
+  const policy = { ...a, anonymous: false, policy_version: 2 }
+  const save = receipt(7, { node: policy, directory: activated.directory }, 5)
+  const heartbeat = { ...activeB, report: { reported_at: 45 } }
+  const refreshed = list(4, [a, heartbeat], second)
+  for (const cache of [
+    committed(fleetObserved(started, refreshed), save),
+    fleetObserved(committed(started, save), refreshed),
+  ]) {
+    assert.equal(cache.list.receivedAt, refreshed.receivedAt)
+    assert.equal(cache.list.directory.serial, second.serial)
+    assert.equal(cache.invalidated, false)
+    assert.deepEqual(cachedNode(cache, 'A').value.node, policy)
+    assert.deepEqual(cachedNode(cache, 'B').value.node, heartbeat)
+    assert.deepEqual(visibleFleet(cache).snapshot.node_page.entries, [policy, heartbeat])
+    assert.deepEqual(cachedNode(nodeObserved(cache, 'A', sample(6, null)), 'A').value.node, policy)
+  }
+})
+
+test('same-directory policy and heartbeat advances outrank dispatch order, unversioned misses do not', () => {
+  const policy = { ...a, anonymous: false, policy_version: 2 }
+  const write = receipt(6, { node: policy, directory: { ...first, listed: true } }, 3)
+  const newer = { ...write.value, node: { ...policy, policy_version: 3, anonymous: true } }
+  const heartbeat = { ...newer, node: { ...newer.node, report: { reported_at: 45 } } }
+  const saved = committed(initial, write)
+  const observed = nodeObserved(saved, 'A', sample(4, newer))
+  const latest = nodeObserved(observed, 'A', sample(2, heartbeat))
+  assert.deepEqual(cachedNode(observed, 'A').value, newer)
+  assert.deepEqual(cachedNode(latest, 'A').value, heartbeat)
+  assert.deepEqual(cachedNode(nodeObserved(latest, 'A', sample(5, null)), 'A').value, heartbeat)
+  assert.equal(cachedNode(nodeObserved(latest, 'A', sample(7, null)), 'A').value, null)
 })
 
 test('enrollment survives offline navigation, removal and subsequent re-enrollment use distinct revisions', () => {
@@ -78,10 +131,12 @@ test('enrollment survives offline navigation, removal and subsequent re-enrollme
   assert.deepEqual(cachedNode(removed, 'C').value, null)
   assert.deepEqual(visibleFleet(removed).snapshot.node_page.entries, [a, b])
   assert.equal(nodeObserved(removed, 'C', sample(4, disabled)), removed)
-  const latePolicy = committed(removed, receipt(6, disabled))
+  const missing = nodeObserved(removed, 'C', sample(6, null))
+  const latePolicy = committed(missing, receipt(7, disabled, 3))
   assert.equal(cachedNode(latePolicy, 'C').value, null)
   const confirmed = fleetObserved(removed, list(6, [a, b], withdrawn))
   assert.equal(cachedNode(committed(confirmed, receipt(7, disabled)), 'C'), undefined)
+  assert.equal(cachedNode(nodeObserved(confirmed, 'C', sample(4, disabled)), 'C'), undefined)
   const replacement = { ...added.node, policy_version: 3 }
   const refreshed = fleetObserved(removed, list(6, [a, b, replacement], { ...second, serial: 4, digest: 'replacement' }))
   assert.deepEqual(cachedNode(refreshed, 'C').value.node, replacement)
@@ -105,7 +160,9 @@ test('a delayed receipt cannot rewind delivery even with identical policy, membe
   const result = committed(observed, pending)
   assert.deepEqual(cachedNode(result, 'A').value, deliveredNode)
   assert.equal(nodeObserved(result, 'A', sample(4, null)), result)
-  assert.equal(fleetObserved(result, list(4)), result)
+  const lateList = fleetObserved(result, list(4))
+  assert.deepEqual(cachedNode(lateList, 'A').value, deliveredNode)
+  assert.equal(lateList.invalidated, true)
   assert.equal(cachedNode(nodeObserved(result, 'B', sample(4, null)), 'B').value, null)
 })
 
@@ -117,7 +174,10 @@ test('a saved policy and KV delivery are ordered independently on the same head'
   const result = committed(fresh, write)
   assert.deepEqual(cachedNode(result, 'A').value, { ...deliveredNode, node: policy })
   assert.equal(nodeObserved(result, 'A', sample(4, null)), result)
-  assert.equal(fleetObserved(result, list(4)), result)
+  const lateList = fleetObserved(result, list(4))
+  assert.deepEqual(cachedNode(lateList, 'A').value, { ...deliveredNode, node: policy })
+  const reversed = nodeObserved(committed(initial, write), 'A', sample(3, deliveredNode))
+  assert.deepEqual(cachedNode(reversed, 'A').value, cachedNode(lateList, 'A').value)
   const unavailable = { ...deliveredNode.directory, kv_delivery: { state: 'unavailable' } }
   const outage = nodeObserved(result, 'A', sample(6, { node: policy, directory: unavailable }))
   assert.deepEqual(cachedNode(outage, 'A').value.directory, unavailable)
@@ -146,4 +206,47 @@ test('direct node reads leave partial page coverage intact', () => {
   const observed = nodeObserved(fromFleet(partial), 'C', sample(2, outside))
   assert.deepEqual(visibleFleet(observed).snapshot.node_page, partial.node_page)
   assert.deepEqual(cachedNode(observed, 'C').value, outside)
+})
+
+test('overlapping lists keep newer rows without replacing the more recent overview or reviving removed nodes', () => {
+  const disabled = { ...a, spec: { node_key: 'C' }, state: 'disabled' }
+  const policy = { ...a, anonymous: false, policy_version: 2 }
+  const heartbeat = { ...b, report: { reported_at: 45 } }
+  const before = fromFleet(list(1, [a, b, disabled]))
+  const advanced = list(2, [policy, b])
+  const later = list(3, [a, heartbeat, disabled])
+  for (const cache of [
+    fleetObserved(fleetObserved(before, advanced), later),
+    fleetObserved(fleetObserved(before, later), advanced),
+  ]) {
+    assert.equal(cache.list.receivedAt, later.receivedAt)
+    assert.deepEqual(visibleFleet(cache).snapshot.node_page.entries, [policy, heartbeat])
+    assert.deepEqual(cachedNode(cache, 'A').value.node, policy)
+    assert.ok(!cachedNode(cache, 'C')?.value)
+  }
+})
+
+test('an enrollment survives a delayed list and stays available outside a refreshed partial range', () => {
+  const added = { node: { ...a, spec: { node_key: 'C' } }, directory: activated.directory }
+  const enrolled = committed(initial, receipt(5, added, 2))
+  const older = fleetObserved(enrolled, list(3))
+  assert.deepEqual(cachedNode(older, 'C').value, added)
+  assert.equal(older.invalidated, true)
+  const page = list(6, [a, b], second)
+  page.directory.keys.push('C')
+  page.node_page.next_cursor = 'B'
+  const partial = fleetObserved(older, page)
+  assert.deepEqual(cachedNode(partial, 'C').value, added)
+  assert.equal(partial.invalidated, false)
+  assert.deepEqual(visibleFleet(partial).snapshot.node_page, page.node_page)
+  const advancedPage = { ...page, order: 7, directory: { ...page.directory, serial: 3, digest: 'third' } }
+  const outside = fleetObserved(partial, advancedPage)
+  assert.equal(outside.invalidated, false)
+  assert.deepEqual(cachedNode(outside, 'C').value, added)
+  const next = { entries: [added.node], next_cursor: null }
+  assert.equal(pageObserved(outside, page.order, next), outside)
+  const complete = pageObserved(outside, advancedPage.order, next)
+  assert.equal(complete.changes.size, 0)
+  assert.equal(cachedNode(complete, 'C').value.directory.serial, advancedPage.directory.serial)
+  assert.equal(complete.list.nodePages, 2)
 })
