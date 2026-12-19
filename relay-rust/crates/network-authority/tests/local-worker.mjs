@@ -14,8 +14,11 @@ export function resolveTestBuild() {
   return resolve(crate, process.env.AUTHORITY_TEST_BUILD || DEFAULT_TEST_BUILD);
 }
 
-const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } =
-  createRequire(new URL('../../relay-cloudflare/package.json', import.meta.url))('miniflare');
+const require = createRequire(new URL('../../relay-cloudflare/package.json', import.meta.url));
+const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } = require('miniflare');
+const { unstable_readConfig } = require('wrangler');
+export const authorityBursts = unstable_readConfig({ config: join(crate, 'wrangler.toml') })
+  .ratelimits.find(binding => binding.name === 'AUTHORITY_BURSTS');
 
 const PASSWORD_DOMAINS = {
   account: 'windshare-account-password-v1:',
@@ -89,7 +92,7 @@ function directoryRelease(nodes) {
 export async function fixture(
   t,
   extra = {},
-  { activeNode = false, outbound = null, testControl = false, manualAlarm = false, burst = 240 } = {},
+  { activeNode = false, outbound = null, testControl = false, manualAlarm = false, burst = authorityBursts.simple.limit } = {},
 ) {
   const keys = await mkdtemp(join(tmpdir(), 'windshare-password-edge-test-'));
   t.after(() => rm(keys, { recursive: true, force: true }));
@@ -359,7 +362,9 @@ export async function fixture(
         if (url.href !== base + '/.well-known/windshare') throw Error('Unexpected outbound request ' + url.href);
         return Response.json(signedDescriptor(host, nodeKey, node, authority));
       },
-      ratelimits: { AUTHORITY_BURSTS: { namespace_id: '735102', simple: { limit: burst, period: 10 } } },
+      ratelimits: { AUTHORITY_BURSTS: {
+        namespace_id: authorityBursts.namespace_id, simple: { ...authorityBursts.simple, limit: burst },
+      } },
       kvNamespaces: ['DIRECTORY'],
       bindings: {
         API_ORIGIN: 'https://localhost',

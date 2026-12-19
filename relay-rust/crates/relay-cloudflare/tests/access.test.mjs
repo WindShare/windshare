@@ -9,9 +9,12 @@ import { createHash, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from 'miniflare';
+import { unstable_readConfig } from 'wrangler';
 
 const execFileAsync = promisify(execFile);
 const root = fileURLToPath(new URL('../', import.meta.url));
+const relayBursts = unstable_readConfig({ config: join(root, 'wrangler.toml') })
+  .ratelimits.find(binding => binding.name === 'RELAY_BURSTS');
 const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 const origin = 'https://localhost';
 const password = 'local-access-integration-password';
@@ -50,13 +53,15 @@ const claimant = () => {
   const secret = randomBytes(32);
   return { claim_secret: encode(secret), claim_digest: digest(secret) };
 };
-function options(ownerPassword = password, consoleOrigin = origin, relayOrigin = 'https://127.0.0.1', faults = false, turn = undefined, burst = 120) {
+function options(ownerPassword = password, consoleOrigin = origin, relayOrigin = 'https://127.0.0.1', faults = false, turn = undefined, burst = relayBursts.simple.limit) {
   const shared = { compatibilityDate: '2026-10-17',
     compatibilityFlags: ['web_socket_auto_reply_to_close'], modulesRoot: root };
   const module = (path, type = 'ESModule') => ({ type, path: root + path });
   return convertV4MiniflareOptions({ log: new Log(LogLevel.ERROR), workers: [
     { ...shared, name: 'relay', modules: [...(faults ? [module('tests/access-host.mjs')] : []), module('entry.mjs'), module('build/index.js'), module('build/index_bg.wasm', 'CompiledWasm')],
-      ratelimits: { RELAY_BURSTS: { namespace_id: '735101', simple: { limit: burst, period: 10 } } },
+      ratelimits: { RELAY_BURSTS: {
+        namespace_id: relayBursts.namespace_id, simple: { ...relayBursts.simple, limit: burst },
+      } },
       bindings: { OWNER_PASSWORD: ownerPassword, CONSOLE_ORIGIN: consoleOrigin, RELAY_URL: relayOrigin, FRONTEND_URL: relayOrigin,
         ...(turn ? { TURN_KEY: JSON.stringify({key_id:'fixture',api_token:'test-token'}) } : {}) },
       ...(turn ? { outboundService: turn } : {}),
@@ -115,7 +120,7 @@ test('edge rejects malformed credentials and separates TURN bursts from console 
   assert.equal((await issue(key)).status, 403);
   const limited = await issue(key);
   assert.equal(limited.status, 429);
-  assert.equal(limited.headers.get('Retry-After'), '10');
+  assert.equal(limited.headers.get('Retry-After'), String(relayBursts.simple.period));
   assert.equal(await fetches(), 1);
   const login = await relay.fetch(origin + '/api/login', {
     method: 'POST', headers: { ...headers, Origin: origin, 'Content-Type': 'application/json' },

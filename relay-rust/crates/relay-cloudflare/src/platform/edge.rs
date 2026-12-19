@@ -31,6 +31,13 @@ pub(super) async fn throttled(env: &Env, req: &Request, bucket: &str) -> Result<
     let host = req.url()?.origin().ascii_serialization();
     match limiter.limit(format!("{host}/{bucket}/{source}")).await {
         Ok(outcome) if !outcome.success => {
+            if js_sys::Math::random() < EDGE_SAMPLE_RATE {
+                worker::console_log!(
+                    "{}",
+                    json!({"event":"relay_edge_throttled","bucket":bucket,
+                        "retry_after_secs":WINDOW_SECONDS,"sample_rate":EDGE_SAMPLE_RATE})
+                );
+            }
             let mut response = access::reply_error(ConsoleError::too_many_requests(
                 "slow_down",
                 u64::from(WINDOW_SECONDS) * 1000,

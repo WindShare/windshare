@@ -1,5 +1,7 @@
 import { randomBytes } from 'node:crypto'
+import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { unstable_readConfig } from 'wrangler'
 import type { DonationsEnv } from '../src/env'
 import { handleWorkerFetch } from '../src/router'
 import { createInMemoryWallStore, createUnreachableSuperShareNamespace, createWallNamespaceFromStore } from './wall-harness'
@@ -27,7 +29,7 @@ function fixture() {
   function send(path: string, headers: Record<string, string> = {}, method = 'GET') {
     return handleWorkerFetch(new Request(origin + path, { headers, method }), env, { nowSec: () => now })
   }
-  return { send, buckets, calls: () => calls, store, now }
+  return { send, calls: () => calls, store, now }
 }
 
 it('revalidates wall reads after another Worker handles a private donation update', async () => {
@@ -67,6 +69,9 @@ it('discards unknown operations and invalid sessions before invoking the singlet
   expect((await send(session, headers)).status).toBe(401)
   const limited = await send(session, headers)
   expect(limited.status).toBe(429)
-  expect(limited.headers.get('Retry-After')).toBe('10')
+  const config = join(import.meta.dirname, '..', 'wrangler.toml')
+  const limits: { name: string, simple: { period: number } }[] = unstable_readConfig({ config }).ratelimits
+  const bursts = limits.find(binding => binding.name === 'DONATION_BURSTS')
+  expect(limited.headers.get('Retry-After')).toBe(String(bursts?.simple.period))
   expect(calls()).toBe(1)
 })

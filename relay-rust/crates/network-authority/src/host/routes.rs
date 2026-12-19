@@ -185,14 +185,8 @@ fn api_routes(
         ..
     } = context;
     let value = match api {
-        Api::DevicePreview | Api::DeviceApprove => {
-            return super::device_login::handle(
-                authority,
-                api == Api::DevicePreview,
-                &source,
-                &device_session,
-                bytes,
-            );
+        Api::Device(action) => {
+            return super::device_login::handle(authority, action, &source, &device_session, bytes);
         }
         Api::Register => {
             serde_json::to_value(authority.register(&source, parse::<Registration>(bytes)?)?)?

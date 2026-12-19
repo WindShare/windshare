@@ -1,5 +1,5 @@
 use super::{
-    endpoint::{Api, Endpoint, encoded_id},
+    endpoint::{Access, Api, Endpoint, encoded_id},
     routes,
 };
 use crate::Fault;
@@ -74,7 +74,7 @@ pub async fn fetch(request: Request, env: Env, _context: Context) -> Result<Resp
     if js_sys::Math::random() < EDGE_SAMPLE_RATE {
         tracing::info!(
             event = "authority_edge_request",
-            route = endpoint.map_or("unknown", Endpoint::bucket),
+            route = endpoint.map_or("unknown", |route| route.admission().bucket),
             status = response.status_code(),
             sample_rate = EDGE_SAMPLE_RATE
         );
@@ -90,15 +90,16 @@ pub async fn fetch(request: Request, env: Env, _context: Context) -> Result<Resp
 pub(super) const EDGE_SAMPLE_RATE: f64 = 0.01;
 const BURST_SECONDS: u64 = 10;
 
-fn reject(req: &Request, route: Endpoint, has_origin: bool) -> Result<Option<Response>> {
+fn reject(req: &Request, access: Access, has_origin: bool) -> Result<Option<Response>> {
+    if access == Access::Internal {
+        return Response::error("not found", 404).map(Some);
+    }
     let headers = req.headers();
     if req.method() != Method::Get {
-        if !has_origin
-            && (req.path().starts_with("/v1/admin/") || req.path().starts_with("/v1/device/"))
-        {
+        if !has_origin && matches!(access, Access::Browser | Access::AdminSession) {
             return Response::error("browser requests require an origin", 403).map(Some);
         }
-        if !route.node_report()
+        if access != Access::NodeReport
             && headers.get("Content-Type")?.is_none_or(|v| {
                 v.split(';')
                     .next()
@@ -108,7 +109,7 @@ fn reject(req: &Request, route: Endpoint, has_origin: bool) -> Result<Option<Res
             return Response::error("JSON required", 415).map(Some);
         }
     }
-    if route.requires_session() {
+    if access == Access::AdminSession {
         let cookie = headers.get("Cookie")?.unwrap_or_default();
         let session = routes::admin_session(&cookie);
         if !encoded_id::<32>(session) {
@@ -123,7 +124,7 @@ fn reject(req: &Request, route: Endpoint, has_origin: bool) -> Result<Option<Res
             }
         }
     }
-    if route.requires_bearer() && !encoded_id::<32>(&routes::bearer(req)?) {
+    if access == Access::Bearer && !encoded_id::<32>(&routes::bearer(req)?) {
         return routes::fault(&Fault::Denied {
             reason: "credentials".into(),
         })
@@ -134,7 +135,8 @@ fn reject(req: &Request, route: Endpoint, has_origin: bool) -> Result<Option<Res
 }
 
 async fn admit(request: Request, env: &Env, route: Endpoint, has_origin: bool) -> Result<Response> {
-    if let Some(response) = reject(&request, route, has_origin)? {
+    let policy = route.admission();
+    if let Some(response) = reject(&request, policy.access, has_origin)? {
         return Ok(response);
     }
     let length = request
@@ -145,10 +147,18 @@ async fn admit(request: Request, env: &Env, route: Endpoint, has_origin: bool) -
         return Response::error("request too large", 413);
     }
     let source = source_for_request(&request, env)?;
-    let bucket = route.bucket();
+    let bucket = policy.bucket;
     if let Ok(limiter) = env.rate_limiter("AUTHORITY_BURSTS") {
         match limiter.limit(format!("{bucket}/{source}")).await {
             Ok(outcome) if !outcome.success => {
+                if js_sys::Math::random() < EDGE_SAMPLE_RATE {
+                    tracing::info!(
+                        event = "authority_edge_throttled",
+                        bucket,
+                        retry_after_secs = BURST_SECONDS,
+                        sample_rate = EDGE_SAMPLE_RATE
+                    );
+                }
                 let mut response = routes::fault(&Fault::RateLimited {
                     retry_after: BURST_SECONDS,
                 })
@@ -233,8 +243,10 @@ pub(super) fn source_for_request(request: &Request, env: &Env) -> Result<String>
     let trusted = env
         .var("TRUSTED_PROXY_IPS")
         .map_or_else(|_| String::new(), |value| value.to_string());
-    crate::source::source_key(peer.as_deref(), forwarded.as_deref(), &trusted)
-        .map_err(super::failure)
+    crate::source::source_key(peer.as_deref(), forwarded.as_deref(), &trusted).map_err(|error| {
+        tracing::warn!(event = "authority_source_rejected", reason = %error);
+        super::failure(error)
+    })
 }
 async fn forward(
     mut request: Request,
