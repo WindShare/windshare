@@ -183,21 +183,47 @@ describe('public wall text', () => {
     for (const text of [
       '138  1234  5678', '138\u00A0\u00A01234\u3000 5678', '+86  138 ‑ 1234 – 5678',
       '138‐1234‑5678', '138–1234—5678', '１３８−１２３４−５６７８',
+      '138.1234.5678', '+86 138.1234.5678', '１３８．１２３４．５６７８', '138 . 1234 . 5678',
       'alice@example。com', 'bob@mail。example.cn', 'alice＠163。com',
+      'alice @example.com', 'alice@ example.com', 'alice @ example.net', 'alice @example. com',
+      'alice@example .com', 'alice @ 163 。 com', 'alice＠mail . example.com', 'a+b @ example . org',
+      'Alice @Example. Com!', 'contact @example. net thanks', 'alice @example. uk!', 'alice @example. uk thank you',
     ]) {
       expect(preparePublicSubmission(text, null), text).toMatchObject({ displayName: text, reviewReason: 'pii_detected' })
       expect(preparePublicSubmission(null, text), text).toMatchObject({ message: text, reviewReason: 'pii_detected' })
     }
   })
 
+  it('reviews line breaks around email separators after normal display cleanup', () => {
+    const raw = 'alice\n@\nexample.\r\ncom'
+    const visible = 'alice @ example. com'
+    expect(preparePublicSubmission(raw, null)).toMatchObject({ displayName: visible, reviewReason: 'pii_detected' })
+    expect(preparePublicSubmission(null, raw)).toMatchObject({ message: visible, reviewReason: 'pii_detected' })
+  })
+
+  it('keeps a sentence following a mention separate from an email domain', () => {
+    for (const text of ['Thanks @Alice. Great work!', 'Thanks @WindShare. Love it!', 'thanks @bob. well done!']) {
+      expect(classify(null, text), text).toEqual({ kind: 'published' })
+      expect(classify(text, null), text).toEqual({ kind: 'published' })
+    }
+    expect(classify(null, 'Thanks @Alice. Great work! bob @ example . com'))
+      .toEqual({ kind: 'pending_review', reason: 'pii_detected' })
+  })
+
   it('keeps phone grouping and email punctuation local to the contact', () => {
     for (const text of [
       '谢谢 WindShare。CN 用户也很流畅！', '订单号 9138  1234  5678', '订单号 138‑1234‑56789',
       '编号 13  81234  5678', '编号 138  1234  567',
+      '订单号 9138.1234.5678', '订单号 138.1234.56789', '13.81234.5678', '138.1234.567', '2026.12.19',
     ]) {
       expect(classify(null, text), text).toEqual({ kind: 'published' })
     }
-    for (const text of ['alice@example.com。t.me/group', 'alice@example。com。https://example.test']) {
+    for (const text of [
+      'alice@example.com。t.me/group', 'alice@example。com。https://example.test',
+      'alice @ example . com。t.me/group', 'alice @ example.com. https://example.test',
+      'Thanks @Alice. t.me', 'Thanks @Alice. example.org', 'Thanks @Alice. https://example.test',
+      'Thanks @Alice. t.me/group', '138.1234.5678 example.org',
+    ]) {
       expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     }
   })
@@ -309,6 +335,8 @@ describe('public wall text', () => {
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 12), contact: '138  1234  5678', shown: '138  1234  5' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 11), contact: '138‑1234‑5678', shown: '138‑1234‑56' },
       { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 13), contact: 'alice@example。com', shown: 'alice@example' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 11), contact: '138.1234.5678', shown: '138.1234.56' },
+      { prefix: '谢'.repeat(MAX_MESSAGE_CODEPOINTS - 15), contact: 'alice\n@ example . com', shown: 'alice @ example' },
     ]
     for (const [index, { prefix, contact, shown }] of samples.entries()) {
       const input = toAfdianCommitInput({
@@ -326,11 +354,18 @@ describe('public wall text', () => {
   })
 
   it('checks clipped names but does not hold messages for wholly discarded content', () => {
+    const prefix = '赞'.repeat(MAX_DISPLAY_NAME_CODEPOINTS - 3)
+    for (const contact of ['138.1234.5678', 'alice @ example . net', 'alice @mail. example.com']) {
+      expect(classify(prefix + contact, '谢谢')).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
+    }
     const name = '👩‍💻' + '赞'.repeat(19) + '13812345678'
     expect(classify(name, '谢谢')).toEqual({ kind: 'pending_review', reason: 'pii_detected' })
     expect(classify(name, 'example.com')).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     const visible = '谢'.repeat(MAX_MESSAGE_CODEPOINTS)
-    for (const tail of ['13812345678', '138  1234‑5678', 'bob@example.cn', 'bob@example。cn', 'https://example.com', '谢谢']) {
+    for (const tail of [
+      '13812345678', '138  1234‑5678', '138.1234.5678', 'bob@example.cn', 'bob@example。cn',
+      'bob @ example . cn', 'https://example.com', '谢谢',
+    ]) {
       expect(preparePublicSubmission(null, visible + tail)).toMatchObject({ message: visible, reviewReason: null })
     }
   })

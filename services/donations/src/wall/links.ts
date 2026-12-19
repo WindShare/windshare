@@ -28,6 +28,11 @@ const URL_SIGNALS = [
 const APPLICATIONS_DIRECTORY = /\/applications\/\S*$/i
 const BUNDLE_CONTENTS = /^\/Contents(?:\/|\s|$)/
 
+export function isKnownDomainSuffix(label: string): boolean {
+  const suffix = label.toLowerCase()
+  return BARE_SUFFIXES.has(suffix) || AMBIGUOUS_SUFFIXES.has(suffix)
+}
+
 export function containsExplicitLink(text: string): boolean {
   return LINK_PREFIX.test(text) || SHORT_LINK.test(text)
 }
