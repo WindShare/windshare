@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"slices"
 	"strings"
@@ -47,6 +49,7 @@ func (store *memoryStore) Save(config Snapshot) error {
 			return err
 		}
 	}
+	config.ConsoleApprovals = config.ConsoleApprovals.Retain(config.Config)
 	store.saved = clone(config)
 	return nil
 }
@@ -66,7 +69,16 @@ func (store *memoryStore) Update(ctx context.Context, change func(*Snapshot) err
 
 type fakeHTTP func(*http.Request) (*http.Response, error)
 
-func (client fakeHTTP) Do(request *http.Request) (*http.Response, error) { return client(request) }
+type testLocalConn struct{ net.Conn }
+
+func (testLocalConn) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+
+func (client fakeHTTP) Do(request *http.Request) (*http.Response, error) {
+	if trace := httptrace.ContextClientTrace(request.Context()); request.Method == http.MethodGet && trace != nil && trace.GotConn != nil {
+		trace.GotConn(httptrace.GotConnInfo{Conn: testLocalConn{}})
+	}
+	return client(request)
+}
 func response(status int, value any) (*http.Response, error) {
 	body, _ := json.Marshal(value)
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
@@ -129,6 +141,7 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 	store := &memoryStore{saved: prior(), failInstall: true}
 	now := time.Unix(100, 0)
 	claims, confirmations, requests, waits := 0, 0, 0, 0
+	loginReady := make(chan struct{})
 	var claimDigest string
 	client := fakeHTTP(func(req *http.Request) (*http.Response, error) {
 		var body map[string]string
@@ -182,6 +195,11 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 		},
 		Wait: func(_ context.Context, delay time.Duration) error {
 			waits++
+			select {
+			case <-loginReady:
+			case <-time.After(2 * time.Second):
+				t.Fatal("login not reported during polling")
+			}
 			if delay < 5*time.Second || delay > maximumRetry {
 				t.Fatal(delay)
 			}
@@ -193,6 +211,9 @@ func TestPrivateEnrollmentResumesClaimedInstallationWithoutChangingSelectionsEar
 	if _, err := New(dependencies).Run(t.Context(), request, func(event Progress) {
 		if event.Approval != nil {
 			login = event.Approval.ServiceLogin
+			if login.Status == LoginAvailable {
+				close(loginReady)
+			}
 		}
 	}); err == nil {
 		t.Fatal("disk failure was not surfaced")

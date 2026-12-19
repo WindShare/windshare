@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
@@ -51,21 +52,54 @@ func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
 	})
 }
 
-// A snapshot carries the user's current step, never a poll status. The
-// Rust client decodes this as a tagged enum and cannot mix the two prompts.
-type SetupStep struct {
-	Kind     string                          `json:"kind"`
-	Prompt   *relaysetup.ConsoleConfirmation `json:"prompt,omitempty"`
-	Approval *relaysetup.DeviceApproval      `json:"approval,omitempty"`
-}
+// Only the wire projection has optional fields. A live decision carries its
+// own tag, so polling cannot pair a new step with an old prompt.
+type SetupStep struct{ state setupStepState }
+
+type setupStepState interface{ kind() string }
+type setupStatus string
+type confirmConsoleStep relaysetup.ConsoleConfirmation
+type deviceApprovalStep relaysetup.DeviceApproval
 
 const (
-	stepDiscovering    = "discovering"
-	stepConfirmConsole = "confirm_console"
-	stepRequesting     = "requesting"
-	stepApproval       = "awaiting_approval"
-	stepGuest          = "guest"
+	stepDiscovering setupStatus = "discovering"
+	stepRequesting  setupStatus = "requesting"
+	stepGuest       setupStatus = "guest"
+	stepInstalling  setupStatus = relaysetup.StageInstalling
 )
+
+func (s setupStatus) kind() string      { return string(s) }
+func (confirmConsoleStep) kind() string { return "confirm_console" }
+func (deviceApprovalStep) kind() string { return "awaiting_approval" }
+
+func (step SetupStep) Kind() string {
+	if step.state == nil {
+		return ""
+	}
+	return step.state.kind()
+}
+
+func (step SetupStep) Prompt() *relaysetup.ConsoleConfirmation {
+	if prompt, ok := step.state.(confirmConsoleStep); ok {
+		return (*relaysetup.ConsoleConfirmation)(&prompt)
+	}
+	return nil
+}
+
+func (step SetupStep) Approval() *relaysetup.DeviceApproval {
+	if approval, ok := step.state.(deviceApprovalStep); ok {
+		return (*relaysetup.DeviceApproval)(&approval)
+	}
+	return nil
+}
+
+func (step SetupStep) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Kind     string                          `json:"kind"`
+		Prompt   *relaysetup.ConsoleConfirmation `json:"prompt,omitempty"`
+		Approval *relaysetup.DeviceApproval      `json:"approval,omitempty"`
+	}{step.Kind(), step.Prompt(), step.Approval()})
+}
 
 type SetupView struct {
 	Step           SetupStep `json:"step,omitzero"`
@@ -131,7 +165,7 @@ func (a *Application) configure(request Request) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.interruptSetup = cancel
 	a.setup = SetupView{
-		State: "running", ID: input.ID, OperationID: request.OperationID, Step: SetupStep{Kind: stepDiscovering},
+		State: "running", ID: input.ID, OperationID: request.OperationID, Step: SetupStep{stepDiscovering},
 		RelayURL: input.RelayURL, RelayOperation: input.RelayOperation,
 	}
 	a.setupRequests[input.ID] = setupCommand{input: *input, operationID: request.OperationID}
@@ -186,9 +220,9 @@ func (a *Application) reportSetupProgress(progress relaysetup.Progress) {
 	}
 	switch {
 	case progress.Approval != nil:
-		a.setup.Step = SetupStep{Kind: stepApproval, Approval: progress.Approval}
+		a.setup.Step = SetupStep{deviceApprovalStep(*progress.Approval)}
 	case progress.Stage == relaysetup.StageInstalling:
-		a.setup.Step = SetupStep{Kind: relaysetup.StageInstalling}
+		a.setup.Step = SetupStep{stepInstalling}
 	case progress.Stage != "frontend_saved":
 		return
 	}
@@ -205,7 +239,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	a.setup.guestRequested = false
 	ownerCommitted := err == nil && result.RelaySaved
 	if guestRequested && !ownerCommitted && !a.closing {
-		a.setup.State, a.setup.Step = "running", SetupStep{Kind: stepGuest}
+		a.setup.State, a.setup.Step = "running", SetupStep{stepGuest}
 		next, cancel := context.WithCancel(context.Background())
 		a.interruptSetup = cancel
 		a.work.Add(1)
@@ -271,9 +305,11 @@ func setupFailure(err error) *Failure {
 		return failure("setup_console_address", err)
 	case errors.Is(err, relaysetup.ErrDirectConsole):
 		return failure("setup_console_direct", err)
-	default:
-		return failure("setup_failed", err)
 	}
+	if problem := relaysetup.ConnectionProblemOf(err); problem != "" {
+		return failure("setup_"+string(problem), err)
+	}
+	return failure("setup_failed", err)
 }
 
 const setupCancellationTimeout = 20 * time.Second
@@ -290,14 +326,14 @@ func (a *Application) guestSetup(id string) error {
 	}
 	// Late, duplicate, or replayed guest opt-ins for a setup that already switched
 	// to guest access or left the running approval phase are idempotent no-ops.
-	if a.setup.State != "running" || a.setup.guestRequested || a.setup.Step.Kind == stepGuest {
+	if a.setup.State != "running" || a.setup.guestRequested || a.setup.Step.state == stepGuest {
 		return nil
 	}
-	if a.setup.Step.Approval == nil || !a.setup.Step.Approval.GuestAvailable {
+	if approval := a.setup.Step.Approval(); approval == nil || !approval.GuestAvailable {
 		return errors.New("no guest approval is pending")
 	}
 	a.setup.guestRequested = true
-	a.setup.Step = SetupStep{Kind: stepGuest}
+	a.setup.Step = SetupStep{stepGuest}
 	a.interruptSetup()
 	return nil
 }
@@ -396,7 +432,7 @@ func (a *Application) requestConsoleConfirmation(ctx context.Context, prompt rel
 	}
 	approved := make(chan struct{})
 	a.consoleApproval = approved
-	a.setup.Step = SetupStep{Kind: stepConfirmConsole, Prompt: &prompt}
+	a.setup.Step = SetupStep{confirmConsoleStep(prompt)}
 	a.snapshotLocked()
 	a.mu.Unlock()
 
@@ -420,13 +456,13 @@ func (a *Application) confirmConsole(id string) error {
 	if id == "" {
 		return errors.New("setup_id is required")
 	}
-	if a.setup.ID != id || a.setup.State != "running" || a.setup.Step.Prompt == nil || a.consoleApproval == nil {
+	if a.setup.ID != id || a.setup.State != "running" || a.setup.Step.Prompt() == nil || a.consoleApproval == nil {
 		if _, known := a.setupRequests[id]; known {
 			return nil
 		}
 		return errors.New("no console confirmation is pending")
 	}
-	a.setup.Step = SetupStep{Kind: stepRequesting}
+	a.setup.Step = SetupStep{stepRequesting}
 	close(a.consoleApproval)
 	a.consoleApproval = nil
 	return nil

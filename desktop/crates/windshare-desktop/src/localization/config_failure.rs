@@ -16,17 +16,16 @@ impl Language {
         }
         if self == Self::SimplifiedChinese {
             match failure.code.as_str() {
-                "setup_console_origin" => {
-                    return "配对需要 HTTPS。使用本地控制台时，请确保协议、主机名和端口与中转一致。"
-                        .into();
-                }
-                "setup_console_address" => {
-                    return "控制台未解析到公网地址。使用本地控制台时，请确保它与中转同源。".into();
-                }
-                "setup_console_direct" => {
-                    return "无法直接连接公网控制台。配对需要直连 HTTPS，不使用环境变量指定的代理。"
-                        .into();
-                }
+                "setup_console_origin" => return "请使用公网 HTTPS 控制台，或与中转同源的局域网控制台。本机回环地址可以使用不同端口，但协议须一致。".into(),
+                "setup_console_address" => return "控制台未解析到公网地址。使用局域网控制台时，请确保它与中转同源。".into(),
+                "setup_console_direct" => return "无法直连公网控制台。配对需要直连 HTTPS，无法使用环境变量指定的代理。".into(),
+                "setup_timeout" => return "连接超时，请稍后重试。".into(),
+                "setup_dns" => return "无法解析服务地址，请检查地址和 DNS 设置。".into(),
+                "setup_refused" => return "服务拒绝连接，请检查服务是否已启动以及端口是否正确。".into(),
+                "setup_certificate" => return "无法验证服务的 TLS 证书。".into(),
+                "setup_handshake" => return "与服务建立 TLS 连接失败。".into(),
+                "setup_interrupted" => return "接收响应时连接中断，请重试。".into(),
+                "setup_unreachable" => return "无法连接服务，请检查地址和网络连接。".into(),
                 _ => {}
             }
         }

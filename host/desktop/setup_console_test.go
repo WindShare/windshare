@@ -2,6 +2,8 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/windshare/windshare/engine/relaysetup"
@@ -23,7 +25,7 @@ func TestConsoleApprovalIsScopedToRunningSetup(t *testing.T) {
 			t.Fatal(reply.Error)
 		}
 		waitSnapshotCondition(t, app, func(s Snapshot) bool {
-			return s.Setup.Step.Prompt != nil && *s.Setup.Step.Prompt == prompt
+			return s.Setup.Step.Prompt() != nil && *s.Setup.Step.Prompt() == prompt
 		})
 	}
 	start("setup:1")
@@ -31,12 +33,12 @@ func TestConsoleApprovalIsScopedToRunningSetup(t *testing.T) {
 		t.Fatal(reply.Error)
 	}
 	app.work.Wait()
-	if view := app.snapshot().Setup; view.State != "cancelled" || view.Step.Prompt != nil {
+	if view := app.snapshot().Setup; view.State != "cancelled" || view.Step.Prompt() != nil {
 		t.Fatal(view)
 	}
 	start("setup:2")
 	app.execute(Request{Command: "confirm_console", SetupID: "setup:1"})
-	if app.snapshot().Setup.Step.Prompt == nil {
+	if app.snapshot().Setup.Step.Prompt() == nil {
 		t.Fatal("old command confirmed a new console")
 	}
 	confirm := Request{Command: "confirm_console", SetupID: "setup:2"}
@@ -47,7 +49,7 @@ func TestConsoleApprovalIsScopedToRunningSetup(t *testing.T) {
 	if reply := app.execute(confirm); reply.Error != nil {
 		t.Fatal(reply.Error)
 	}
-	if view := app.snapshot().Setup; view.State != "finished" || !view.RelaySaved || view.Step.Prompt != nil {
+	if view := app.snapshot().Setup; view.State != "finished" || !view.RelaySaved || view.Step.Prompt() != nil {
 		t.Fatal(view)
 	}
 }
@@ -58,12 +60,12 @@ func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 		approval := &relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew, UserCode: "PAIR", VerificationURL: "https://console.example/approve", GuestAvailable: true}
 		report(relaysetup.Progress{Approval: approval})
 		report(relaysetup.Progress{Stage: "authorization_pending"})
-		if step := app.snapshot().Setup.Step; step.Kind != stepApproval || step.Approval == nil || *step.Approval != *approval {
+		if step := app.snapshot().Setup.Step; step.Kind() != "awaiting_approval" || step.Approval() == nil || *step.Approval() != *approval {
 			t.Error("polling replaced a pending user decision", step)
 		}
 		report(relaysetup.Progress{Stage: relaysetup.StageInstalling})
 		report(relaysetup.Progress{Stage: "temporarily_unavailable"})
-		if step := app.snapshot().Setup.Step; step.Kind != relaysetup.StageInstalling || step.Approval != nil || step.Prompt != nil {
+		if step := app.snapshot().Setup.Step; step.Kind() != relaysetup.StageInstalling || step.Approval() != nil || step.Prompt() != nil {
 			t.Error("stale decision remained during installation", step)
 		}
 		return SetupResult{RelayURL: input.RelayURL, RelaySaved: true}, nil
@@ -76,5 +78,35 @@ func TestApprovalSurvivesPollingUntilInstallation(t *testing.T) {
 	app.work.Wait()
 	if view := app.snapshot().Setup; view.State != "finished" || view.Step != (SetupStep{}) {
 		t.Fatal(view)
+	}
+}
+
+// Rust decodes a tagged enum. Exercise the host projection, including omission
+// of a completed step, independently of the desktop UI.
+func TestSetupStepWireProjection(t *testing.T) {
+	prompt := relaysetup.ConsoleConfirmation{RelayOrigin: "https://relay.example", ConsoleOrigin: "https://console.example", DeviceName: "Laptop"}
+	approval := relaysetup.DeviceApproval{Source: relaysetup.ApprovalNew, UserCode: "PAIR", VerificationURL: "https://console.example/approve"}
+	type wireStep struct {
+		Kind     string
+		Prompt   *relaysetup.ConsoleConfirmation
+		Approval *relaysetup.DeviceApproval
+	}
+	for _, tc := range []struct {
+		step SetupStep
+		want *wireStep
+	}{
+		{SetupStep{confirmConsoleStep(prompt)}, &wireStep{Kind: "confirm_console", Prompt: &prompt}},
+		{SetupStep{deviceApprovalStep(approval)}, &wireStep{Kind: "awaiting_approval", Approval: &approval}},
+		{SetupStep{stepInstalling}, &wireStep{Kind: "installing"}},
+		{SetupStep{}, nil},
+	} {
+		data, err := json.Marshal(SetupView{Step: tc.step})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ Step *wireStep }
+		if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got.Step, tc.want) {
+			t.Fatalf("step %q projected as %s: %v", tc.step.Kind(), data, err)
+		}
 	}
 }

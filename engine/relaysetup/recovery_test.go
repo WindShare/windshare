@@ -10,7 +10,7 @@ import (
 
 func expiredPending(now time.Time) *PendingSetup {
 	return &PendingSetup{SettingsRevision: prior().SettingsRevision(),
-		OperationID: "operation", RelayURL: "https://private.example", ConsoleURL: "https://private.example",
+		DiscoveryRoute: routeLocal, OperationID: "operation", RelayURL: "https://private.example", ConsoleURL: "https://private.example",
 		DeviceName: "Laptop", ClaimSecret: encode(make([]byte, claimSecretBytes)), Operation: AddProfile,
 		phase: awaiting{Enrollment: enrollment{ID: "enrollment", UserCode: "ABCD-EFGH", VerificationURL: "https://private.example/",
 			IntervalMS: 5000, ExpiresAt: now.Add(-time.Minute).UnixMilli()}}}

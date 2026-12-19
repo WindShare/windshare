@@ -102,12 +102,13 @@ func TestExplicitConsoleConstraintPrecedesResumeAndRevocation(t *testing.T) {
 func TestInitialDialFailureReleasesSetupForManualImport(t *testing.T) {
 	const relay = "https://relay.example"
 	const console = "https://console.example"
+	offline := errors.New("offline")
 	for _, tc := range []struct {
 		name, ip string
 		want     error
 	}{
 		{"private address", "192.168.1.2", ErrPublicAddress},
-		{"direct connection unavailable", "1.1.1.1", ErrDirectConsole},
+		{"direct connection unavailable", "1.1.1.1", offline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &memoryStore{saved: prior()}
@@ -115,7 +116,7 @@ func TestInitialDialFailureReleasesSetupForManualImport(t *testing.T) {
 				Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
 					return []netip.Addr{netip.MustParseAddr(tc.ip)}, nil
 				},
-				Dial: func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("offline") },
+				Dial: func(context.Context, string, string) (net.Conn, error) { return nil, offline },
 			}
 			service := New(Dependencies{Store: store, PublicHTTP: public.Client(), HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Host != "relay.example" {
@@ -124,7 +125,7 @@ func TestInitialDialFailureReleasesSetupForManualImport(t *testing.T) {
 				return response(200, discovery{Version: 1, Access: "restricted", RelayURL: relay, ConsoleURL: console})
 			})})
 			_, err := service.Run(t.Context(), Request{URL: relay, Operation: AddProfile, DeviceName: "Laptop", TrustedConsoleOrigin: console}, nil)
-			if !errors.Is(err, tc.want) || store.saved.Pending != nil || setupRecovery(t, err).Action != RecoveryRestart {
+			if !errors.Is(err, tc.want) || errors.Is(err, ErrDirectConsole) || store.saved.Pending != nil || setupRecovery(t, err).Action != RecoveryRestart {
 				t.Fatal(err, store.saved.Pending)
 			}
 			_, err = service.Run(t.Context(), Request{URL: "https://another.example", Operation: AddProfile, AccessKey: "manual"}, nil)
@@ -160,28 +161,84 @@ func TestInvalidConsoleOnlyBlocksPairing(t *testing.T) {
 		t.Fatal(err)
 	}
 	profile := store.saved.Profiles[1]
-	if profile.AccessKey != request.AccessKey || profile.Node.NodeKey == "" || profile.ConsoleURL != "" || profile.ApprovedConsoleOrigin != "" {
+	if profile.AccessKey != request.AccessKey || profile.Node.NodeKey == "" || profile.ConsoleURL != "" {
 		t.Fatal("manual import lost node identity or kept an invalid console")
 	}
 }
 
-func TestOwnerCodePrecedesAccountLookup(t *testing.T) {
-	now := time.Unix(100, 0)
-	pending := expiredPending(now)
-	setExpiry(pending, now.Add(time.Minute).UnixMilli())
-	pending.AccountLoginPage = "https://accounts.example/device"
-	enrolled := pending.enrollment()
-	enrolled.Account = &accountOffer{Invitation: "aW52aXRl"}
-	pending.phase = awaiting{Enrollment: enrolled}
-	var updates []*DeviceApproval
-	service := New(Dependencies{LookupIP: func(_ context.Context, _, host string) ([]netip.Addr, error) {
-		if host != "accounts.example" || len(updates) != 1 || updates[0].UserCode != enrolled.UserCode || updates[0].ServiceLogin.Status != LoginChecking || updates[0].ServiceLogin.URL != "" {
-			t.Fatal("the owner code must be visible before checking the account destination")
-		}
-		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
-	}})
-	err := service.presentApproval(t.Context(), pending, ApprovalNew, func(p Progress) { updates = append(updates, p.Approval) })
-	if err != nil || len(updates) != 2 || updates[0].ServiceLogin.Status != LoginChecking || updates[1].ServiceLogin.Status != LoginAvailable || updates[1].ServiceLogin.URL != "https://accounts.example/device#invite=aW52aXRl" {
-		t.Fatal("expected an independent update with the checked destination", err)
+func TestOwnerClaimAndLoginLookupAreIndependent(t *testing.T) {
+	for _, winner := range []string{"owner", "login"} {
+		t.Run(winner, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			saved := prior()
+			pending := expiredPending(now)
+			saved.Pending = pending
+			setExpiry(pending, now.Add(2*time.Second).UnixMilli())
+			pending.AccountLoginPage = "https://accounts.example/device"
+			enrolled := pending.enrollment()
+			enrolled.Account = &accountOffer{Invitation: "aW52aXRl"}
+			pending.phase = awaiting{Enrollment: enrolled}
+			var updates []*DeviceApproval
+			checking := make(chan struct{})
+			checked := make(chan struct{})
+			stopped := make(chan struct{})
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			service := New(Dependencies{Store: &memoryStore{saved: saved}, Now: func() time.Time { return now },
+				LookupIP: func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+					defer close(stopped)
+					if host != "accounts.example" || len(updates) != 1 || updates[0].UserCode != enrolled.UserCode || updates[0].ServiceLogin.Status != LoginChecking || updates[0].ServiceLogin.URL != "" {
+						t.Error("owner code must precede DNS")
+					}
+					close(checking)
+					if winner == "owner" {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+				},
+				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == "/api/enrollments/installed" {
+						select {
+						case <-stopped:
+						default:
+							t.Error("unjoined account lookup")
+						}
+						return response(200, struct{}{})
+					}
+					if req.URL.Path != "/api/enrollments/claim" {
+						t.Fatal(req.URL)
+					}
+					started := checking
+					if winner == "login" {
+						started = checked
+					}
+					select {
+					case <-started:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return response(200, credentialResponse{ID: "id", AccessKey: "owner", Role: relayprofile.Owner})
+				})})
+			result, err := service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, func(p Progress) {
+				if p.Approval == nil {
+					return
+				}
+				updates = append(updates, p.Approval)
+				if p.Approval.ServiceLogin.Status == LoginAvailable {
+					close(checked)
+				}
+			})
+			if err != nil || result.CredentialID != "id" {
+				t.Fatal("owner claim blocked by lookup", err)
+			}
+			if winner == "owner" {
+				if len(updates) != 1 {
+					t.Fatal("stale login appeared after claim")
+				}
+			} else if len(updates) != 2 || updates[0].ServiceLogin.Status != LoginChecking || updates[1].ServiceLogin.URL != "https://accounts.example/device#invite=aW52aXRl" {
+				t.Fatal("missing checked login")
+			}
+		})
 	}
 }

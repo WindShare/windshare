@@ -57,14 +57,13 @@ type document struct {
 	ConfiguredOnly bool          `json:"configured_relays_only,omitempty"`
 }
 type savedRelay struct {
-	Node                  relayprofile.NodeIdentity   `json:"node,omitzero"`
-	Role                  relayprofile.CredentialRole `json:"credential_role,omitempty"`
-	ManagedTurn           bool                        `json:"managed_turn,omitempty"`
-	URL                   string                      `json:"url"`
-	ApprovedConsoleOrigin string                      `json:"approved_console_origin,omitempty"`
-	ConsoleURL            string                      `json:"console_url,omitempty"`
-	OfferedFrontend       string                      `json:"offered_frontend,omitempty"`
-	AccessKey             string                      `json:"access_key,omitempty"`
+	Node            relayprofile.NodeIdentity   `json:"node,omitzero"`
+	Role            relayprofile.CredentialRole `json:"credential_role,omitempty"`
+	ManagedTurn     bool                        `json:"managed_turn,omitempty"`
+	URL             string                      `json:"url"`
+	ConsoleURL      string                      `json:"console_url,omitempty"`
+	OfferedFrontend string                      `json:"offered_frontend,omitempty"`
+	AccessKey       string                      `json:"access_key,omitempty"`
 }
 
 func configurationPath() (path string, origin PathOrigin, err error) {
@@ -135,7 +134,7 @@ func Decode(reader io.Reader) (Config, error) {
 		result.Profiles = make([]relayprofile.Candidate, 0, len(disk.Profiles))
 	}
 	for _, profile := range disk.Profiles {
-		result.Profiles = append(result.Profiles, relayprofile.Candidate{Role: profile.Role, Node: profile.Node, ManagedTurn: profile.ManagedTurn, PublicURL: profile.URL, AccessKey: profile.AccessKey, ConsoleURL: profile.ConsoleURL, ApprovedConsoleOrigin: profile.ApprovedConsoleOrigin, OfferedFrontend: profile.OfferedFrontend})
+		result.Profiles = append(result.Profiles, relayprofile.Candidate{Role: profile.Role, Node: profile.Node, ManagedTurn: profile.ManagedTurn, PublicURL: profile.URL, AccessKey: profile.AccessKey, ConsoleURL: profile.ConsoleURL, OfferedFrontend: profile.OfferedFrontend})
 	}
 	if err := result.Validate(); err != nil {
 		return Config{}, err
@@ -217,31 +216,12 @@ func (config Config) validateFields() error {
 	return nil
 }
 
-func matchingConsoleOrigin(approved, consoleURL string) string {
-	if approved != "" {
-		origin, err := (publicdial.Policy{}).RelayOrigin(consoleURL)
-		if err == nil && origin.String() == approved {
-			return approved
-		}
-	}
-	return ""
-}
-
 func validateRelayMetadata(index int, profile relayprofile.Candidate) error {
 	for _, page := range []string{profile.ConsoleURL, profile.OfferedFrontend} {
 		if page != "" && ValidateFrontURL(page) != nil {
 			return configDiagnosticError{
 				detail: "invalid relay management or frontend address",
 				field:  fmt.Sprintf("profiles[%d]", index),
-				reason: ReasonInvalidRelayMetadataURL,
-			}
-		}
-	}
-	if profile.ApprovedConsoleOrigin != "" {
-		if matchingConsoleOrigin(profile.ApprovedConsoleOrigin, profile.ConsoleURL) == "" || profile.AccessKey == "" {
-			return configDiagnosticError{
-				detail: "approved console origin must match the paired console",
-				field:  fmt.Sprintf("profiles[%d].approved_console_origin", index),
 				reason: ReasonInvalidRelayMetadataURL,
 			}
 		}

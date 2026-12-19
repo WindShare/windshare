@@ -32,6 +32,24 @@ func claimant(pending *PendingSetup) map[string]string {
 	return map[string]string{"enrollment_id": pending.enrollment().ID, "claim_secret": pending.ClaimSecret}
 }
 
+func (run *workflow) resumeEnrollment(ctx context.Context, saved Snapshot, request Request, progress func(Progress)) (Result, error) {
+	pending := saved.Pending
+	if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
+		return Result{}, err
+	}
+	// Publish the takeover before sending anything. A failed original
+	// dial may only release the still-exclusive requesting phase.
+	if _, first := pending.phase.(requesting); first {
+		adopted, err := run.checkpoint(ctx, pending, func(*PendingSetup) setupPhase { return replaying{} })
+		if err != nil {
+			return Result{}, err
+		}
+		saved = adopted
+		run.dependencies.Log.Info("relay_enrollment_adopted", "operation_id", pending.OperationID)
+	}
+	return run.enroll(ctx, saved, ApprovalResumed, progress)
+}
+
 func (run *workflow) enroll(ctx context.Context, saved Snapshot, source ApprovalSource, progress func(Progress)) (result Result, resultErr error) {
 	pending := saved.Pending
 	defer func() {
@@ -43,7 +61,7 @@ func (run *workflow) enroll(ctx context.Context, saved Snapshot, source Approval
 	}()
 	if pending.enrollment().ID == "" {
 		var err error
-		saved, err = run.requestEnrollment(ctx, saved, source)
+		saved, err = run.requestEnrollment(ctx, saved)
 		if err != nil {
 			return Result{}, err
 		}
@@ -55,10 +73,7 @@ func (run *workflow) enroll(ctx context.Context, saved Snapshot, source Approval
 	if run.dependencies.Now().UnixMilli() >= pending.enrollment().ExpiresAt {
 		return Result{}, ErrExpired
 	}
-	if err := run.presentApproval(ctx, pending, source, progress); err != nil {
-		return Result{}, err
-	}
-	claimed, err := run.awaitCredential(ctx, pending, progress)
+	claimed, err := run.awaitApproval(ctx, pending, source, progress)
 	if err != nil {
 		return Result{}, err
 	}
@@ -96,6 +111,7 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 		next, err := pendingInstallation(*current, pending)
 		if err == nil {
 			current.Config, current.Pending = next, nil
+			current.ConsoleApprovals = current.ConsoleApprovals.With(pending.RelayURL, pending.ApprovedConsoleOrigin)
 		}
 		return err
 	})
@@ -110,7 +126,7 @@ func (run *workflow) confirm(ctx context.Context, saved Snapshot, progress func(
 	return installationResult(committed.Config, pending.RelayURL, pending.credential().ID), nil
 }
 
-func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot, source ApprovalSource) (Snapshot, error) {
+func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Snapshot, error) {
 	pending := saved.Pending
 	secret, err := base64.RawURLEncoding.DecodeString(pending.ClaimSecret)
 	if err != nil || len(secret) != claimSecretBytes {
@@ -123,7 +139,7 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot, sour
 		map[string]string{"device_name": pending.DeviceName, "claim_digest": encode(digest[:])}, &response); err != nil {
 		// A retry may follow a lost response. Even a certain pre-send failure
 		// on this attempt says nothing about earlier delivery.
-		if source == ApprovalNew && dial.unsent(err) {
+		if _, exclusive := pending.phase.(requesting); exclusive && dial.unsent(err) {
 			_, clearErr := run.clearPending(ctx, pending)
 			run.dependencies.Log.Info("relay_enrollment_unsent", "operation_id", pending.OperationID, "reason", err, "released", clearErr == nil)
 			return Snapshot{}, errors.Join(err, clearErr)

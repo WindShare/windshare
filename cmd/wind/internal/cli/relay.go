@@ -138,7 +138,7 @@ func newRelaySetupFlagSet(operation string) (*command.FlagSet, *relaySetupComman
 		})
 	}
 	flags.StringVar(&cmd.request.TrustedConsoleOrigin, "", command.Option{
-		Name: "trust-console", Placeholder: "origin", Usage: "require this exact HTTPS console origin for pairing, including retries",
+		Name: "trust-console", Placeholder: "origin", Usage: "require this exact console origin for pairing, including retries",
 	})
 	hostname, _ := os.Hostname()
 	flags.BoolVar(&cmd.noBrowser, false, command.Option{Name: "no-browser", Usage: "display the approval URL without opening a browser"})
@@ -174,7 +174,7 @@ func (app *App) parseRelaySetupRequest(operation string, args []string) (relaySe
 		}
 		origin, err := relaysetup.ParseConsoleOrigin(cmd.request.TrustedConsoleOrigin)
 		if err != nil {
-			app.writeCompleteLine("--trust-console requires a public HTTPS origin.")
+			app.writeCompleteLine("--trust-console requires a public HTTPS or loopback origin.")
 			return relaySetupCommand{}, requestParseUsageFailure
 		}
 		cmd.request.TrustedConsoleOrigin = origin

@@ -75,10 +75,7 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 	}
 	if pending := saved.Pending; pending != nil {
 		if !request.Anonymous && pending.matches(request) {
-			if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
-				return Result{}, err
-			}
-			return run.enroll(ctx, saved, ApprovalResumed, progress)
+			return run.resumeEnrollment(ctx, saved, request, progress)
 		}
 		saved, err = run.releaseForReplacement(ctx, pending, request)
 		if err != nil {
@@ -160,7 +157,6 @@ func (run *workflow) installManualKey(ctx context.Context, saved Snapshot, reque
 		profile.Node = capability.Node
 		profile.ManagedTurn = capability.ManagedTurn
 		profile.ConsoleURL = capability.ConsoleURL
-		profile.ApprovedConsoleOrigin = saved.ApprovedConsoleOrigin(profile.PublicURL, profile.ConsoleURL)
 		profile.OfferedFrontend = capability.OfferedFrontend
 	}
 	return run.install(ctx, saved.SettingsRevision(), profile, relayconfig.Config.ReplaceIdentity)
@@ -189,7 +185,7 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 	}
 	pending := &PendingSetup{
 		SettingsRevision: saved.SettingsRevision(), OperationID: encode(operation), Node: discovery.Node, GuestAvailable: discovery.Access == "open" && request.Operation == AddProfile, PublicRelay: discovery.PublicRelay,
-		PublicDiscovery: discovery.publicConnection, RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
+		DiscoveryRoute: discovery.route, RelayURL: discovery.RelayURL, ConsoleURL: discovery.ConsoleURL, ManagedTurn: discovery.ManagedTurn, OfferedFrontend: discovery.OfferedFrontend,
 		AccountLoginPage: discovery.AccountLoginPage, DeviceName: request.DeviceName, ClaimSecret: encode(secret), Operation: request.Operation, phase: requesting{}}
 
 	// Check capacity before asking the user to approve a new destination.

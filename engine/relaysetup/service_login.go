@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/publicdial"
@@ -86,41 +87,66 @@ func (pending *PendingSetup) serviceLogin(invitation string) (*ServiceLogin, err
 
 // Start owner approval immediately. A delegated account site is a second
 // choice only after the resolver has screened it. Each event is immutable.
-func (run *workflow) presentApproval(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) error {
+func (run *workflow) awaitApproval(ctx context.Context, pending *PendingSetup, source ApprovalSource, progress func(Progress)) (Snapshot, error) {
 	enrolled := pending.enrollment()
-	emit := func(login *ServiceLogin) {
-		run.emit(progress, Progress{
+	approval := func(login *ServiceLogin) Progress {
+		return Progress{
 			Stage: "approval_required", OperationID: pending.OperationID, EnrollmentID: enrolled.ID,
 			Approval: &DeviceApproval{
 				Source: source, VerificationURL: enrolled.VerificationURL, UserCode: enrolled.UserCode,
 				GuestAvailable: pending.GuestAvailable, ServiceLogin: login,
 			},
-		})
+		}
 	}
 	login, err := pending.offeredLogin(enrolled.Account)
 	if err != nil {
-		return err
+		return Snapshot{}, err
 	}
 	if login == nil || login.Status != LoginAvailable {
-		emit(login)
-		return nil
+		run.emit(progress, approval(login))
+		return run.awaitCredential(ctx, pending, progress)
 	}
 	d, err := resolveDestination(pending.RelayURL, pending.AccountLoginPage)
 	if err != nil {
-		return err
+		return Snapshot{}, err
 	}
-	if d.delegated() {
-		emit(&ServiceLogin{Status: LoginChecking})
+	if !d.delegated() {
+		run.emit(progress, approval(login))
+		return run.awaitCredential(ctx, pending, progress)
+	}
+
+	// Serialize callbacks even while polling and DNS are in flight together.
+	// Join the lookup before installing so it cannot resurrect an old approval.
+	lookup, cancel := context.WithCancel(ctx)
+	var mu sync.Mutex
+	report := func(event Progress) {
+		mu.Lock()
+		defer mu.Unlock()
+		if progress != nil && lookup.Err() == nil {
+			progress(event)
+		}
+	}
+	var checks sync.WaitGroup
+	defer func() {
+		cancel()
+		checks.Wait()
+	}()
+	run.emit(report, approval(&ServiceLogin{Status: LoginChecking}))
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
+	checks.Go(func() {
 		page, _ := url.Parse(d.origin)
-		available := run.loginAvailable(ctx, page.Hostname())
-		if err := ctx.Err(); err != nil {
-			return err
+		available := run.loginAvailable(lookup, page.Hostname())
+		if lookup.Err() != nil {
+			return
 		}
 		if !available {
 			run.dependencies.Log.Warn("relay_account_login_unavailable", "operation_id", pending.OperationID, "login_host", login.Host)
-			login = &ServiceLogin{Status: LoginUnavailable}
+			run.emit(report, approval(&ServiceLogin{Status: LoginUnavailable}))
+			return
 		}
-	}
-	emit(login)
-	return nil
+		run.emit(report, approval(login))
+	})
+	return run.awaitCredential(ctx, pending, report)
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/netip"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -24,7 +25,10 @@ func TestDestinationScope(t *testing.T) {
 		{"wss://NODE.example:443/mount", "https://node.example/console", true, false},
 		{"https://node.example", "https://console.example:8443/ui", true, true},
 		{"http://localhost:8040", "http://localhost:8040", true, false},
-		{"http://localhost:8040", "http://localhost:8041", false, false},
+		{"http://localhost:8040", "http://localhost:8041", true, true},
+		{"http://127.0.0.1:8787", "http://localhost:5174", true, true},
+		{"https://localhost", "http://localhost:5174", false, false},
+		{"http://127.0.0.1", "https://192.168.1.2", false, false},
 		{"https://192.168.1.50", "https://192.168.1.50/ui", true, false},
 		{"https://node.example", "http://127.0.0.1", false, false},
 		{"https://node.example", "https://localhost", false, false},
@@ -33,7 +37,7 @@ func TestDestinationScope(t *testing.T) {
 		{"https://node.example", "https://login.local/device", false, false},
 	} {
 		d, err := resolveDestination(tc.relay, tc.target)
-		if (err == nil) != tc.allowed || d.delegated() != tc.delegated || validLoginPage(tc.relay, tc.target) != tc.allowed {
+		if (err == nil) != tc.allowed || d.delegated() != tc.delegated || validLoginPage(tc.relay, tc.target) != (tc.allowed && !(tc.delegated && d.loopback)) {
 			t.Errorf("%s -> %s: %+v, %v", tc.relay, tc.target, d, err)
 		}
 	}
@@ -100,11 +104,24 @@ func TestConsoleConsentPrecedesPublicationAndFollowsPairedRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.saved.Config, err = relayconfig.Decode(bytes.NewReader(encoded))
+	if bytes.Contains(encoded, []byte("approved_console_origin")) {
+		t.Fatal("consent was exported")
+	}
+	imported, err := relayconfig.Decode(bytes.NewReader(encoded))
 	if err != nil {
 		t.Fatal(err)
 	}
 	request.Operation = AuthorizeDevice
+	other := FileStore{Settings: relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "settings.json")}}
+	if err := other.Settings.Save(imported); err != nil {
+		t.Fatal(err)
+	}
+	otherDeps := deps
+	otherDeps.Store = other
+	if _, err := New(otherDeps).Run(t.Context(), request, nil); !errors.Is(err, ErrConsoleConfirmation) || posted != 3 {
+		t.Fatal("import conferred local consent", err)
+	}
+	store.saved.Config = imported
 	if _, err := New(deps).Run(t.Context(), request, nil); err != nil || posted != 6 {
 		t.Fatalf("known console: %v, posts=%d", err, posted)
 	}
@@ -136,11 +153,14 @@ func TestResumedApprovalNeverRequestsBrowserLaunch(t *testing.T) {
 				Store: &memoryStore{saved: saved}, Now: func() time.Time { return now },
 				LookupIP: func(context.Context, string, string) ([]netip.Addr, error) { return tc.addresses, nil },
 				HTTP: fakeHTTP(func(r *http.Request) (*http.Response, error) {
-					t.Fatal("unexpected request", r.URL)
-					return nil, nil
+					if tc.addresses == nil || r.URL.Path != "/api/enrollments/claim" {
+						t.Fatal("unexpected request", r.URL)
+					}
+					<-r.Context().Done()
+					return nil, r.Context().Err()
 				}),
 			})
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			var event Progress
 			_, err := service.Run(ctx, Request{URL: pending.RelayURL, Operation: AddProfile}, func(progress Progress) {
@@ -240,5 +260,56 @@ func TestApprovedConsoleBoundToRecoveryAndCancellation(t *testing.T) {
 		})})
 	if err := service.Cancel(t.Context(), pending.RelayURL); err != nil || calls != 1 {
 		t.Fatal(err, calls)
+	}
+}
+
+func TestDiscoveryRouteConstrainsSameOriginPairing(t *testing.T) {
+	const relay = "https://node.example"
+	endpoint, err := discoveryBaseURL(relay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := resolveDestination(relay, relay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		hop  string
+		conn net.Conn
+		want discoveryRoute
+	}{
+		{"", nil, routeUnknown},
+		{"node.example:443", testLocalConn{}, routeLocal},
+		{"NODE.example:443", discoveryConn{}, routePublic},
+		{"127.0.0.1:8888", testLocalConn{}, routeProxy},
+	} {
+		var discovery discoveryTrace
+		trace := httptrace.ContextClientTrace(discovery.observe(t.Context(), endpoint))
+		if tc.hop != "" {
+			trace.GetConn(tc.hop)
+		}
+		trace.GotConn(httptrace.GotConnInfo{Conn: tc.conn})
+		if got := discovery.route(); got != tc.want || d.requiresPublicDial(got) != (tc.want != routeLocal) {
+			t.Fatalf("first hop %q: route=%q, want %q", tc.hop, got, tc.want)
+		}
+	}
+}
+
+func TestProxyHintPreservesSpecificConnectionProblems(t *testing.T) {
+	const relay = "https://node.example"
+	for _, tc := range []struct {
+		cause   error
+		problem ConnectionProblem
+		hint    bool
+	}{
+		{errors.New("offline"), problemUnreachable, true},
+		{context.DeadlineExceeded, problemTimeout, false},
+		{&net.DNSError{Err: "no such host"}, problemDNS, false},
+	} {
+		run := workflow{dependencies: Dependencies{PublicHTTP: fakeHTTP(func(*http.Request) (*http.Response, error) { return nil, tc.cause })}}
+		err := run.post(t.Context(), claimAuthority{RelayURL: relay, ConsoleURL: relay, DiscoveryRoute: routeProxy}, "", nil, nil)
+		if !errors.Is(err, tc.cause) || ConnectionProblemOf(err) != tc.problem || errors.Is(err, ErrDirectConsole) != tc.hint {
+			t.Fatal(tc.problem, err)
+		}
 	}
 }

@@ -17,8 +17,9 @@ import (
 // Snapshot is a setup transaction's view, never a configuration document.
 type Snapshot struct {
 	relayconfig.Config
-	Pending     *PendingSetup
-	revocations map[string]revocation
+	ConsoleApprovals relayconfig.ConsoleApprovals
+	Pending          *PendingSetup
+	revocations      map[string]revocation
 }
 
 type FileStore struct{ Settings relayconfig.FileStore }
@@ -30,6 +31,7 @@ func (store FileStore) Load() (Snapshot, error) {
 		if err != nil {
 			return err
 		}
+		current.ConsoleApprovals = current.ConsoleApprovals.Retain(settings)
 		result = current
 		return nil
 	})
@@ -41,7 +43,11 @@ func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snaps
 	if err != nil {
 		return Snapshot{}, err
 	}
-	snapshot := Snapshot{Config: settings}
+	approvals, err := relayconfig.ReadConsoleApprovals(tx)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snapshot := Snapshot{Config: settings, ConsoleApprovals: approvals}
 	for _, name := range names {
 		data, err := tx.Read(name)
 		if errors.Is(err, os.ErrNotExist) {
@@ -102,6 +108,10 @@ func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error)
 			return err
 		}
 		revision, before := current.SettingsRevision(), current.Pending
+		// Compare against the original file even when an external config edit
+		// has already invalidated a grant. Re-adding the mount must not revive it.
+		approvals := current.ConsoleApprovals
+		current.ConsoleApprovals = approvals.Retain(settings)
 		revocations := maps.Clone(current.revocations)
 		if before != nil {
 			copy := *before
@@ -121,6 +131,10 @@ func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error)
 			if _, err := relayconfig.ReconcileEligibility(tx, current.Config, observed); err != nil {
 				return err
 			}
+		}
+		current.ConsoleApprovals = current.ConsoleApprovals.Retain(current.Config)
+		if err := current.ConsoleApprovals.Stage(tx, approvals); err != nil {
+			return err
 		}
 		if err := stageCheckpoint(tx, before, current.Pending); err != nil {
 			return err

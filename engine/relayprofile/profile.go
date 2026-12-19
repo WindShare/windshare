@@ -23,14 +23,13 @@ type NodeIdentity struct {
 }
 
 type Candidate struct {
-	Node                  NodeIdentity   `json:"-"`
-	Role                  CredentialRole `json:"-"`
-	ManagedTurn           bool           `json:"managed_turn,omitempty"`
-	PublicURL             string
-	ApprovedConsoleOrigin string `json:"-"`
-	ConsoleURL            string `json:"-"`
-	OfferedFrontend       string `json:"-"`
-	AccessKey             string `json:"-"`
+	Node            NodeIdentity   `json:"-"`
+	Role            CredentialRole `json:"-"`
+	ManagedTurn     bool           `json:"managed_turn,omitempty"`
+	PublicURL       string
+	ConsoleURL      string `json:"-"`
+	OfferedFrontend string `json:"-"`
+	AccessKey       string `json:"-"`
 }
 
 func (candidate Candidate) Validate() error {

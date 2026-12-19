@@ -49,17 +49,17 @@ func TestShareCancellationJoinsSetupAndRetainsRetryableCleanup(t *testing.T) {
 		t.Fatal(reply.Error)
 	}
 	<-entered
-	if running := a.snapshot().Setup; running.Step.Approval == nil || running.Step.Approval.ServiceLogin == nil || running.Step.Approval.VerificationURL == "" || running.Step.Approval.UserCode == "" {
+	if running := a.snapshot().Setup; running.Step.Approval() == nil || running.Step.Approval().ServiceLogin == nil || running.Step.Approval().VerificationURL == "" || running.Step.Approval().UserCode == "" {
 		t.Fatalf("approval state was not populated before cancellation: %+v", running)
 	}
 	reply := a.execute(Request{Command: "cancel", OperationID: "operation"})
-	if reply.Snapshot.Shares[0].State != Finished || reply.Snapshot.Setup.Step.Approval != nil {
+	if reply.Snapshot.Shares[0].State != Finished || reply.Snapshot.Setup.Step.Approval() != nil {
 		t.Fatalf("cancellation did not fence admission and approval: %+v", reply.Snapshot.Setup)
 	}
 	a.work.Wait()
 	view := a.snapshot().Setup
 	if view.State != "cancel_failed" || !view.FrontendSaved || view.Error == nil || view.Recovery != relaysetup.RecoveryRetryCancel ||
-		view.Step.Approval != nil {
+		view.Step.Approval() != nil {
 		t.Fatalf("lost cancellation receipt: %+v", view)
 	}
 	retryReply := a.execute(Request{Command: "cancel_setup", SetupID: view.ID})
@@ -71,7 +71,7 @@ func TestShareCancellationJoinsSetupAndRetainsRetryableCleanup(t *testing.T) {
 	}
 	a.work.Wait()
 	settled := a.snapshot().Setup
-	if settled.State != "cancelled" || settled.Step.Approval != nil ||
+	if settled.State != "cancelled" || settled.Step.Approval() != nil ||
 		cancellations.Load() != 2 || starts.Load() != 0 {
 		t.Fatalf("retry did not clean up the original setup without admitting a share: %+v", settled)
 	}
@@ -126,7 +126,7 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _, _ := fixture(t)
 			receipt := tc.receipt
-			receipt.Step = SetupStep{Kind: stepApproval, Approval: &relaysetup.DeviceApproval{
+			receipt.Step = SetupStep{deviceApprovalStep{
 				Source: relaysetup.ApprovalNew, VerificationURL: "https://console.example/approve", UserCode: "ABCD-EFGH",
 				ServiceLogin: &relaysetup.ServiceLogin{Status: relaysetup.LoginAvailable, URL: "https://account.example/device#invite=token", Host: "account.example"},
 			}}
@@ -137,7 +137,7 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 			}
 			a.finishSetupCancellation(receipt.cleanupID(receipt.Recovery))
 			settled := a.snapshot().Setup
-			if settled.State != "cancelled" || settled.Recovery != "" || settled.Step.Approval != nil {
+			if settled.State != "cancelled" || settled.Recovery != "" || settled.Step.Approval() != nil {
 				t.Fatalf("finished setup did not settle cleanly: %+v", settled)
 			}
 		})
@@ -518,7 +518,7 @@ func TestGuestSetupIdempotencyAndGuardrails(t *testing.T) {
 			VerificationURL: "https://console.example/approve",
 			UserCode:        "ABCD-EFGH",
 		}})
-		if view := a.snapshot().Setup; view.Step.Approval != nil {
+		if view := a.snapshot().Setup; view.Step.Approval() != nil {
 			t.Fatalf("stale progress restored approval after guest_setup: %+v", view)
 		}
 		// Replay/double-click while guestRequested is set must succeed idempotently.

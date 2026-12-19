@@ -18,7 +18,6 @@ const relayBursts = unstable_readConfig({ config: join(root, 'wrangler.toml') })
 const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 const origin = 'https://localhost';
 const password = 'local-access-integration-password';
-const goConsoleOrigin = 'https://console.example';
 const GO_CLIENT_PACKAGE = './relay-rust/tests/_goclient';
 const GO_CLIENT_BUILD_TIMEOUT_MS = 180_000;
 const GO_CLIENT_RUN_TIMEOUT_MS = 45_000;
@@ -58,9 +57,8 @@ function options(ownerPassword = password, consoleOrigin = origin, relayOrigin =
   const shared = { compatibilityDate: '2026-10-17',
     compatibilityFlags: ['web_socket_auto_reply_to_close'], modulesRoot: root };
   const module = (path, type = 'ESModule') => ({ type, path: root + path });
-  const edge = consoleOrigin === goConsoleOrigin ? [module('tests/console-edge.mjs')] : [];
   return convertV4MiniflareOptions({ log: new Log(LogLevel.ERROR), workers: [
-    { ...shared, name: 'relay', modules: [...edge, ...(faults ? [module('tests/access-host.mjs')] : []), module('entry.mjs'), module('build/index.js'), module('build/index_bg.wasm', 'CompiledWasm')],
+    { ...shared, name: 'relay', modules: [...(faults ? [module('tests/access-host.mjs')] : []), module('entry.mjs'), module('build/index.js'), module('build/index_bg.wasm', 'CompiledWasm')],
       ratelimits: { RELAY_BURSTS: {
         namespace_id: relayBursts.namespace_id, simple: { ...relayBursts.simple, limit: burst },
       } },
@@ -407,9 +405,11 @@ test('production Go protocol clients observe revocation, managed TURN contract a
   t.after(() => mf.dispose());
   const address = await mf.ready;
   const relayOrigin = address.origin;
-  await mf.setOptions({ ...options(password, goConsoleOrigin, relayOrigin, false, provider), port: Number(address.port) });
+  const consoleAddress = new URL(relayOrigin);
+  consoleAddress.hostname = 'localhost';
+  await mf.setOptions({ ...options(password, consoleAddress.origin, relayOrigin, false, provider), port: Number(address.port) });
   const { stdout } = await execFileAsync(client.binary, [
-    '-endpoint', relayOrigin + '/v2/ws', '-access-console', goConsoleOrigin,
+    '-endpoint', relayOrigin + '/v2/ws', '-access-console', consoleAddress.origin,
   ], {
     cwd: repositoryRoot, timeout: GO_CLIENT_RUN_TIMEOUT_MS, windowsHide: true,
     env: { ...process.env, WINDSHARE_OWNER_PASSWORD: password }, maxBuffer: GO_CLIENT_MAX_BUFFER_BYTES,

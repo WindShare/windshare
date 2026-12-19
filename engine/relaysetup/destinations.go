@@ -4,12 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
 	"strings"
-	"sync/atomic"
 
 	"github.com/windshare/windshare/connectivity/publicdial"
 	"github.com/windshare/windshare/core/urlhost"
@@ -27,16 +24,19 @@ type ConfirmConsole func(context.Context, ConsoleConfirmation) error
 
 var (
 	ErrConsoleConfirmation = errors.New("confirm the relay's separate console before pairing")
-	ErrInvalidDestination  = errors.New("use a public HTTPS console or the same scheme, host and port as the relay for a local console")
-	ErrPublicAddress       = errors.New("the console did not resolve to a public address. For a local console, use the same origin as the relay")
+	ErrInvalidDestination  = errors.New("use a public HTTPS console, a same-origin console, or matching schemes on loopback")
+	ErrPublicAddress       = errors.New("the console did not resolve to a public address. For a LAN console, use the same origin as the relay")
 	ErrDirectConsole       = errors.New("public console pairing needs a direct HTTPS connection without an environment proxy")
-	errInvalidConsoleGrant = errors.New("an explicit console requires browser pairing and a public HTTPS origin")
+	errInvalidConsoleGrant = errors.New("an explicit console requires browser pairing and a public HTTPS or loopback origin")
 	ErrConsoleMismatch     = errors.New("relay console differs from the explicitly approved origin")
 )
 
 // ParseConsoleOrigin normalizes an explicit grant with the same rules as
 // the discovered console. A path would imply a narrower grant than we enforce.
 func ParseConsoleOrigin(raw string) (string, error) {
+	if u, err := url.Parse(raw); err == nil && loopbackHost(u.Hostname()) && secureEndpoint(raw) && (u.EscapedPath() == "" || u.EscapedPath() == "/") {
+		return urlhost.Origin(u)
+	}
 	origin, err := (publicdial.Policy{}).Origin(raw)
 	if err != nil {
 		return "", err
@@ -47,6 +47,7 @@ func ParseConsoleOrigin(raw string) (string, error) {
 type destination struct {
 	relayOrigin string
 	origin      string
+	loopback    bool
 }
 
 func (d destination) delegated() bool { return d.relayOrigin != d.origin }
@@ -58,8 +59,8 @@ func (d destination) requiredGrant() string {
 	return ""
 }
 
-// A private address is only in scope when the user selected that exact
-// origin. In particular, changing ports is a delegation even on localhost.
+// Local development can split the console and relay across loopback listeners.
+// It still requires consent, and a remote relay cannot opt into this exception.
 func resolveDestination(relay, target string) (destination, error) {
 	base, err := discoveryBaseURL(relay)
 	if err != nil || !secureEndpoint(base.String()) || !secureEndpoint(target) {
@@ -74,8 +75,8 @@ func resolveDestination(relay, target string) (destination, error) {
 	if err != nil {
 		return destination{}, ErrInvalidDestination
 	}
-	d := destination{relayOrigin: relayOrigin, origin: origin}
-	if d.delegated() {
+	d := destination{relayOrigin: relayOrigin, origin: origin, loopback: base.Scheme == u.Scheme && loopbackHost(base.Hostname()) && loopbackHost(u.Hostname())}
+	if d.delegated() && !d.loopback {
 		if _, err := (publicdial.Policy{}).RelayOrigin(target); err != nil {
 			return destination{}, ErrInvalidDestination
 		}
@@ -87,8 +88,8 @@ func validLoginPage(relay, page string) bool {
 	if page == "" {
 		return true
 	}
-	_, err := resolveDestination(relay, page)
-	return err == nil
+	d, err := resolveDestination(relay, page)
+	return err == nil && (!d.delegated() || !d.loopback)
 }
 
 // An explicit choice constrains this invocation, including work adopted from
@@ -113,6 +114,8 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 	if err != nil {
 		return err
 	}
+	run.dependencies.Log.Info("relay_console_route", "operation_id", pending.OperationID, "discovery_route", pending.DiscoveryRoute,
+		"delegated", d.delegated(), "public_dial", d.requiresPublicDial(pending.DiscoveryRoute))
 	if err := request.checkConsole(d); err != nil || !d.delegated() {
 		return err
 	}
@@ -120,7 +123,7 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 	switch {
 	case request.TrustedConsoleOrigin != "":
 		source = "explicit"
-	case saved.ApprovedConsoleOrigin(pending.RelayURL, pending.ConsoleURL) == d.origin:
+	case saved.ConsoleApprovals.Allows(pending.RelayURL, d.origin):
 		source = "remembered"
 	default:
 		source = "interactive"
@@ -142,20 +145,13 @@ func (run *workflow) authorizeConsole(ctx context.Context, saved Snapshot, pendi
 	return nil
 }
 
-// A public discovery must stay public across reconnects and process restarts.
-// Explicit local deployments retain the normal transport for their own origin.
-func traceDiscovery(ctx context.Context, public *atomic.Bool) context.Context {
-	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		if addr, ok := info.Conn.RemoteAddr().(*net.TCPAddr); ok && (publicdial.Policy{}).Permits(addr.AddrPort().Addr()) {
-			public.Store(true)
-		}
-	}})
-}
-
 func (authority claimAuthority) consoleDestination() (destination, error) {
 	d, err := resolveDestination(authority.RelayURL, authority.ConsoleURL)
 	if err != nil {
 		return destination{}, err
+	}
+	if !authority.DiscoveryRoute.valid() {
+		return destination{}, ErrInvalidDestination
 	}
 	if authority.ApprovedConsoleOrigin != d.requiredGrant() {
 		return destination{}, ErrConsoleConfirmation
@@ -171,15 +167,14 @@ func (run *workflow) post(ctx context.Context, authority claimAuthority, action 
 		return err
 	}
 	client := run.dependencies.HTTP
-	public := d.delegated() || authority.PublicDiscovery
+	public := d.requiresPublicDial(authority.DiscoveryRoute)
 	if public {
 		client = run.dependencies.PublicHTTP
 	}
 	address := strings.TrimRight(authority.ConsoleURL, "/") + "/api/enrollments" + action
 	err = call(ctx, client, http.MethodPost, address, body, out)
-	if transport, ok := errors.AsType[*transportError](err); public && ok && !transport.readingBody &&
-		!isTLSCertificateError(transport.cause) && !isTLSHandshakeError(transport.cause) {
-		return fmt.Errorf("%w (%w)", transport, ErrDirectConsole)
+	if public && authority.DiscoveryRoute == routeProxy && ConnectionProblemOf(err) == problemUnreachable {
+		return fmt.Errorf("%w (%w)", err, ErrDirectConsole)
 	}
 	return err
 }

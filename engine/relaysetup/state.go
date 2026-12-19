@@ -26,12 +26,12 @@ const (
 )
 
 type claimAuthority struct {
-	ApprovedConsoleOrigin string `json:"approved_console_origin,omitempty"`
-	PublicDiscovery       bool   `json:"public_discovery,omitempty"`
-	OperationID           string `json:"operation_id"`
-	RelayURL              string `json:"relay_url"`
-	ConsoleURL            string `json:"console_url"`
-	ClaimSecret           string `json:"claim_secret"`
+	ApprovedConsoleOrigin string         `json:"approved_console_origin,omitempty"`
+	DiscoveryRoute        discoveryRoute `json:"discovery_route,omitempty"`
+	OperationID           string         `json:"operation_id"`
+	RelayURL              string         `json:"relay_url"`
+	ConsoleURL            string         `json:"console_url"`
+	ClaimSecret           string         `json:"claim_secret"`
 }
 
 type setupIntent struct {
@@ -64,6 +64,9 @@ type credential struct {
 // Only an installation checkpoint can publish a credential.
 type setupPhase interface{ stage() string }
 type requesting struct{}
+
+// Once another runner takes over, any earlier attempt may have reached the console.
+type replaying struct{}
 type awaiting struct {
 	Enrollment enrollment `json:"enrollment"`
 }
@@ -73,6 +76,7 @@ type installing struct {
 }
 
 func (requesting) stage() string { return "requesting" }
+func (replaying) stage() string  { return "replaying" }
 func (awaiting) stage() string   { return "awaiting" }
 func (installing) stage() string { return "installing" }
 
@@ -133,7 +137,7 @@ func (pending *PendingSetup) validate() error {
 		return invalid
 	}
 	switch phase := pending.phase.(type) {
-	case requesting:
+	case requesting, replaying:
 		return nil
 	case installing:
 		if phase.Credential.ID == "" || phase.Credential.AccessKey == "" {
@@ -234,27 +238,29 @@ func (pending *PendingSetup) restore(disk checkpointDocument) error {
 		return errors.New("missing relay setup intent")
 	}
 	pending.setupIntent = *disk.Intent
+	var err error
 	switch disk.Stage {
-	case "requesting":
-		var value requesting
-		if err := strictDecode(disk.Data, &value); err != nil {
-			return err
-		}
-		pending.phase = value
-	case "awaiting":
-		var value awaiting
-		if err := strictDecode(disk.Data, &value); err != nil {
-			return err
-		}
-		pending.phase = value
-	case "installing":
-		var value installing
-		if err := strictDecode(disk.Data, &value); err != nil {
-			return err
-		}
-		pending.phase = value
+	case (requesting{}).stage():
+		pending.phase, err = restorePhase[requesting](disk.Data)
+	case (replaying{}).stage():
+		pending.phase, err = restorePhase[replaying](disk.Data)
+	case (awaiting{}).stage():
+		pending.phase, err = restorePhase[awaiting](disk.Data)
+	case (installing{}).stage():
+		pending.phase, err = restorePhase[installing](disk.Data)
 	default:
 		return errors.New("unknown setup checkpoint stage")
 	}
+	if err != nil {
+		return err
+	}
 	return pending.validate()
+}
+
+func restorePhase[T setupPhase](data []byte) (setupPhase, error) {
+	var value T
+	if err := strictDecode(data, &value); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
