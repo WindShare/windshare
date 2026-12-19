@@ -74,6 +74,7 @@ describe('public wall text', () => {
       'ASP.NET/React', 'asp.net/react', 'Socket.IO/React', 'Socket.IO/Svelte.js',
       'VB.NET/C++', 'ML.NET', 'JSON.NET', '感谢 ASP.NET/C# 团队！',
       'System.IO/C#', 'System.IO/ C#', 'ASP.NET/C#7', 'ASP.NET/React/Vue', 'Socket.IO/Vue.js/Node.js',
+      'System.IO/React/Vue.js', 'Akka.NET / F#', 'akka.net/f#',
     ]) {
       expect(classify(text, null), text).toEqual({ kind: 'published' })
       expect(classify(null, text), text).toEqual({ kind: 'published' })
@@ -105,6 +106,7 @@ describe('public wall text', () => {
       'asp.net/assets/index.html', 'socket.io/v4/client-api', 'paint.net/download',
       'https://Akka.NET', 'System.IO/React?ref=wall', 'docs.akka.net', 'System.IO/React，访问 example.com',
       'Akka.NET t.me/channel', 'System.IO/assets/main.js', 'Akka.NET/bundle.js',
+      'example.io/report.pdf', 'example.dev/theme/app.css', 'example.net/bundle.min.js',
     ]) {
       expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
     }

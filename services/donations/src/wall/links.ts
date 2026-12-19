@@ -18,9 +18,9 @@ const LANGUAGE_TERM = /^\/\s*[a-z](?:#|\+\+)\d*(?![\w?#%+-])/i
 const WEB_PATH_SIGNALS = [
   /^\/(?:docs|download|assets|static)\b/i,
   /^\/v\d+\//i,
-  /^\/[^\s?#]*\.html?\b/i,
+  /^\/[^\s?#]*\.(?:html?|php|css|pdf|zip|png|jpe?g|svg)\b/i,
   // A web entry point is stronger evidence than a .js suffix shared by frameworks.
-  /^\/(?:index|main|script|bundle)\.(?:[cm]?js|css)\b/i,
+  /^\/(?:index|main|script|bundle)(?:\.min)?\.[cm]?js\b/i,
   /^\/[^\s?#]*[?#][\w%]/,
 ]
 const APPLICATIONS_DIRECTORY = /\/applications\/\S*$/i
