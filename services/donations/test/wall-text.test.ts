@@ -88,13 +88,43 @@ describe('public wall text', () => {
     }
   })
 
-  it('ignores spacing around list separators for every ambiguous suffix', () => {
-    for (const name of ['System.IO', 'Akka.NET', 'Writer.app', 'Alice.Dev', 'Artist.me']) {
+  it('publishes technology lists regardless of term position or separator spacing', () => {
+    for (const name of ['System.IO', 'ASP.NET', 'Writer.app', 'Alice.Dev', 'Artist.me']) {
       for (const slash of ['/', ' / ', '/ ', ' /', '／']) {
-        const text = name + slash + 'React'
-        expect(classify(text, null), text).toEqual({ kind: 'published' })
-        expect(classify(null, text), text).toEqual({ kind: 'published' })
+        for (const terms of [['React'], ['React', 'C#12'], ['React', 'F#8'], ['C#12', 'React', 'F#8']]) {
+          const text = [name, ...terms].join(slash)
+          expect(classify(text, null), text).toEqual({ kind: 'published' })
+          expect(classify(null, text), text).toEqual({ kind: 'published' })
+        }
       }
+    }
+  })
+
+  it('allows questions after software names and lists without treating the next word as a query', () => {
+    for (const text of [
+      'WindShare.app？Mac 也能用吗', 'WindShare.app?Mac 也能用吗', 'System.IO/React？Windows 支持吗',
+      'WindShare.app？Mac&Windows 都能用吗', 'ＡＳＰ．ＮＥＴ／Ｒｅａｃｔ／Ｃ＃１２？Mac 呢',
+    ]) {
+      expect(classify(text, null), text).toEqual({ kind: 'published' })
+      expect(classify(null, text), text).toEqual({ kind: 'published' })
+    }
+  })
+
+  it('keeps URL and contact evidence in either field alongside versioned languages and questions', () => {
+    for (const text of [
+      'https://asp.net/React/C#12', 'WindShare.app？ref=wall', 'example.net/api#12',
+      'example.app?hello%20world', 'example.app?flag&ref=wall',
+      'ASP.NET/React/C#12?ref=wall', 'ASP.NET/C#12/chat#invite', 'ASP.NET/C#12/report.pdf',
+      'ASP.NET/React/C#12 example.org', 'ASP.NET/React/F#8 t.me/group',
+    ]) {
+      const pending = { kind: 'pending_review', reason: 'url_detected' }
+      expect(classify(text, null), text).toEqual(pending)
+      expect(classify(null, text), text).toEqual(pending)
+    }
+    for (const text of ['ASP.NET/React/C#12 a@b.org', 'WindShare.app？Mac 13812345678']) {
+      const pending = { kind: 'pending_review', reason: 'pii_detected' }
+      expect(classify(text, null), text).toEqual(pending)
+      expect(classify(null, text), text).toEqual(pending)
     }
   })
 

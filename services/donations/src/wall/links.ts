@@ -10,18 +10,18 @@ const BARE_SUFFIXES = new Set([
 // Names and software identifiers can look exactly like these domains. Require
 // evidence of a URL regardless of the spelling or popularity of the name.
 const AMBIGUOUS_SUFFIXES = new Set(['app', 'dev', 'io', 'me', 'net'])
-const URL_DETAILS = /^(?:[?#][\w%.-]|:\d)/
-// C#, F# and C++ can follow any ambiguous name. A trailing # is not a fragment.
-const LANGUAGE_TERM = /^\/\s*[a-z](?:#|\+\+)\d*(?![\w?#%+-])/i
-// A slash-separated list can have several items. Prefer publication unless
-// the path carries web-specific evidence independent of the separators.
-const WEB_PATH_SIGNALS = [
+const PORT = /^:\d/
+const URL_TAIL = /^[/?#]\S*/
+const LANGUAGE_SUFFIX = /(?<=\/[a-z])#\d*(?![\w%+-])/gi
+const URL_SIGNALS = [
+  // Width folding turns a prose question into '?'. Require an assignment or percent escape.
+  /\?[^?#]*(?:=|%[\da-f]{2})/i,
+  /#[\w%.-]/,
   /^\/(?:docs|download|assets|static)\b/i,
   /^\/v\d+\//i,
   /^\/[^\s?#]*\.(?:html?|php|css|pdf|zip|png|jpe?g|svg)\b/i,
   // A web entry point is stronger evidence than a .js suffix shared by frameworks.
   /^\/(?:index|main|script|bundle)(?:\.min)?\.[cm]?js\b/i,
-  /^\/[^\s?#]*[?#][\w%]/,
 ]
 const APPLICATIONS_DIRECTORY = /\/applications\/\S*$/i
 const BUNDLE_CONTENTS = /^\/Contents(?:\/|\s|$)/
@@ -33,9 +33,13 @@ export function containsExplicitLink(text: string): boolean {
 function hasLinkContext(host: string, suffix: string, following: string): boolean {
   if (BARE_SUFFIXES.has(suffix)) return true
   if (!AMBIGUOUS_SUFFIXES.has(suffix)) return false
-  if (host.indexOf('.') !== host.lastIndexOf('.') || URL_DETAILS.test(following)) return true
-  if (!following.startsWith('/') || LANGUAGE_TERM.test(following)) return false
-  return WEB_PATH_SIGNALS.some(pattern => pattern.test(following))
+  if (host.indexOf('.') !== host.lastIndexOf('.') || PORT.test(following)) return true
+
+  const tail = URL_TAIL.exec(following)?.[0]
+  if (!tail) return false
+  // Ignore the # in /C#12 at any depth without hiding later URL evidence in the same list.
+  const candidate = tail.replace(LANGUAGE_SUFFIX, '')
+  return URL_SIGNALS.some(pattern => pattern.test(candidate))
 }
 
 export function containsLikelyHost(text: string): boolean {
