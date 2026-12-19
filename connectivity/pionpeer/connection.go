@@ -19,6 +19,11 @@ import (
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
+// A limit of 30 gives each pair about six seconds at Pion's 200 ms cadence
+// without probing unreachable pairs for the entire ICE timeout. Trickled
+// candidates can trigger extra rounds and shorten that window.
+const directICEMaxBindingRequests uint16 = 30
+
 type MappedEndpoint struct {
 	Local    netip.AddrPort
 	External netip.AddrPort
@@ -119,6 +124,7 @@ func NewPeerConnection(configuration pion.Configuration, request AttemptConfig) 
 	}
 	var settings pion.SettingEngine
 	settings.SetICEUDPMux(mux)
+	settings.SetICEMaxBindingRequests(directICEMaxBindingRequests)
 	if request.allowLoopback {
 		settings.SetIncludeLoopbackCandidate(true)
 	}
