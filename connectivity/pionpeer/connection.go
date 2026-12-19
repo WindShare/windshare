@@ -19,8 +19,9 @@ import (
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
-// Allow direct pairs to survive brief packet loss. Trickle arrivals can
-// trigger extra checks, so this budget cannot guarantee a fixed duration.
+// A limit of 30 gives each pair about six seconds at Pion's 200 ms cadence
+// without probing unreachable pairs for the entire ICE timeout. Trickled
+// candidates can trigger extra rounds and shorten that window.
 const directICEMaxBindingRequests uint16 = 30
 
 type MappedEndpoint struct {

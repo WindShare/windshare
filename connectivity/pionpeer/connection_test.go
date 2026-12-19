@@ -56,7 +56,20 @@ func await[T any](t *testing.T, channel <-chan T) T {
 		return zero
 	}
 }
+
 func connectPayload(t *testing.T, left, right *Connection, filter func(pion.ICECandidateInit) bool) (*pion.DataChannel, <-chan string) {
+	t.Helper()
+	return beginPayloadHandshake(t, left, right, filter).verify(t)
+}
+
+type payloadHandshake struct {
+	sender   *Connection
+	channel  *pion.DataChannel
+	opened   <-chan struct{}
+	received <-chan string
+}
+
+func beginPayloadHandshake(t *testing.T, left, right *Connection, filter func(pion.ICECandidateInit) bool) payloadHandshake {
 	t.Helper()
 	opened := make(chan struct{}, 1)
 	received := make(chan string, 1)
@@ -126,20 +139,26 @@ func connectPayload(t *testing.T, left, right *Connection, filter func(pion.ICEC
 			}
 		}
 	}
-	await(t, opened)
+	return payloadHandshake{sender: left, channel: channel, opened: opened, received: received}
+}
+
+func (h payloadHandshake) verify(t *testing.T) (*pion.DataChannel, <-chan string) {
+	t.Helper()
+	await(t, h.opened)
 	const payload = "authenticated data on the leased physical endpoint"
-	if err = channel.SendText(payload); err != nil {
+	if err := h.channel.SendText(payload); err != nil {
 		t.Fatal(err)
 	}
-	if got := await(t, received); got != payload {
+	if got := await(t, h.received); got != payload {
 		t.Fatalf("payload=%q", got)
 	}
-	pair, ok := left.SelectedPair()
+	pair, ok := h.sender.SelectedPair()
 	if !ok || pair.RemoteType == "relay" {
 		t.Fatalf("pair=%+v,ok=%v", pair, ok)
 	}
-	return channel, received
+	return h.channel, h.received
 }
+
 func withoutCandidates(sdp string) string {
 	var lines []string
 	for line := range strings.SplitSeq(sdp, "\r\n") {
@@ -161,42 +180,90 @@ func udpCandidateOnly(t *testing.T) func(pion.ICECandidateInit) bool {
 	}
 }
 
-// Dropping the first eight probes in both directions exhausts Pion v4.4.8's
-// default per-pair checks without relying on a particular timer cadence.
-const lostInitialProbes = 8
+const (
+	unreachableHost = "127.0.0.2"
+	// A dozen separate arrivals can exhaust Pion's default eight probes
+	// before the next periodic check.
+	trickleCandidates = 12
+)
 
 type initialLossPacketConn struct {
 	net.PacketConn
-	probes atomic.Int32
+	recovered *atomic.Bool
+	firstDrop chan struct{}
+	checked   map[uint16]chan struct{}
 }
 
 func (c *initialLossPacketConn) WriteTo(payload []byte, destination net.Addr) (int, error) {
-	if stun.IsMessage(payload) && c.probes.Add(1) <= lostInitialProbes {
-		return len(payload), nil
+	addr := destination.(*net.UDPAddr)
+	var observed chan struct{}
+	switch {
+	case addr.IP.String() == unreachableHost:
+		// Synthetic endpoints stay unreachable even after the real path recovers.
+		observed = c.checked[uint16(addr.Port)]
+	case !c.recovered.Load() && stun.IsMessage(payload):
+		observed = c.firstDrop
+	default:
+		return c.PacketConn.WriteTo(payload, destination)
 	}
-	return c.PacketConn.WriteTo(payload, destination)
+	select {
+	case observed <- struct{}{}:
+	default:
+	}
+	return len(payload), nil
 }
 
 func TestDirectICEConnectsAfterInitialProbeLoss(t *testing.T) {
+	var recovered atomic.Bool
 	var sockets []*initialLossPacketConn
 	authority := socketauthority.New(socketauthority.Config{ListenPacket: func(network, address string) (net.PacketConn, error) {
 		conn, err := net.ListenPacket(network, address)
 		if err != nil {
 			return nil, err
 		}
-		socket := &initialLossPacketConn{PacketConn: conn}
+		socket := &initialLossPacketConn{
+			PacketConn: conn, recovered: &recovered,
+			firstDrop: make(chan struct{}, 1), checked: make(map[uint16]chan struct{}),
+		}
+		for port := uint16(1); port <= trickleCandidates; port++ {
+			socket.checked[port] = make(chan struct{}, 1)
+		}
 		sockets = append(sockets, socket)
 		return socket, nil
 	}})
 	t.Cleanup(func() { _ = authority.Close() })
 	left := testConnection(t, testLease(t, authority, 1, "127.0.0.1"), nil, nil)
 	right := testConnection(t, testLease(t, authority, 2, "127.0.0.1"), nil, nil)
-	connectPayload(t, left, right, udpCandidateOnly(t))
+	peers := []*Connection{left, right}
+	if len(sockets) != len(peers) {
+		t.Fatalf("expected one UDP socket per peer, got %d", len(sockets))
+	}
+	handshake := beginPayloadHandshake(t, left, right, udpCandidateOnly(t))
+
+	// AddICECandidate queues work asynchronously. Wait for both agents to
+	// probe the original pair before the other candidates can overtake it.
 	for _, socket := range sockets {
-		if probes := socket.probes.Load(); probes <= lostInitialProbes {
-			t.Fatalf("expected ICE traffic after initial loss, got %d STUN packets", probes)
+		await(t, socket.firstDrop)
+	}
+	for port := uint16(1); port <= trickleCandidates; port++ {
+		candidate := pion.ICECandidate{
+			Typ: pion.ICECandidateTypeHost, Protocol: pion.ICEProtocolUDP,
+			Address: unreachableHost, Port: port, Component: 1,
+		}
+		candidateInit := candidate.ToJSON()
+		for _, peer := range peers {
+			if err := peer.AddICECandidate(candidateInit); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Waiting for both agents to probe this candidate prevents Pion from
+		// coalescing the entire burst into a single connectivity check.
+		for _, socket := range sockets {
+			await(t, socket.checked[port])
 		}
 	}
+	recovered.Store(true)
+	handshake.verify(t)
 }
 
 func TestSocketCarriesSTUNGatherChecksPayloadAndFreshReplacement(t *testing.T) {
