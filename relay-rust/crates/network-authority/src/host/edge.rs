@@ -5,7 +5,7 @@ use super::{
 use crate::Fault;
 use serde_json::json;
 use std::cell::RefCell;
-use windshare_relay_access::bursts::RejectionCounts;
+use windshare_relay_access::bursts::{BurstRoute, RejectionCounts};
 use worker::{Context, Env, Method, Request, RequestInit, Response, Result, event};
 
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
@@ -74,9 +74,11 @@ pub async fn fetch(request: Request, env: Env, _context: Context) -> Result<Resp
         None => Response::error("not found", 404)?,
     };
     if js_sys::Math::random() < EDGE_SAMPLE_RATE {
+        let burst = endpoint.map(|route| route.admission().burst);
         tracing::info!(
             event = "authority_edge_request",
-            route = endpoint.map_or("unknown", |route| route.admission().bucket),
+            operation = burst.map_or("unknown", |route| route.operation),
+            bucket = burst.map(|route| route.bucket),
             status = response.status_code(),
             sample_rate = EDGE_SAMPLE_RATE
         );
@@ -153,16 +155,17 @@ async fn admit(request: Request, env: &Env, route: Endpoint, has_origin: bool) -
         return Response::error("request too large", 413);
     }
     let source = source_for_request(&request, env)?;
-    let bucket = policy.bucket;
+    let BurstRoute { operation, bucket } = policy.burst;
     if let Ok(limiter) = env.rate_limiter("AUTHORITY_BURSTS") {
         match limiter.limit(format!("{bucket}/{source}")).await {
             Ok(outcome) if !outcome.success => {
                 let window = worker::Date::now().as_millis() / 1000 / BURST_SECONDS;
                 if let Some(count) =
-                    REJECTIONS.with_borrow_mut(|counts| counts.record(bucket, window))
+                    REJECTIONS.with_borrow_mut(|counts| counts.record(policy.burst, window))
                 {
                     tracing::info!(
                         event = "authority_edge_throttled",
+                        operation,
                         bucket,
                         retry_after_secs = BURST_SECONDS,
                         rejected = count
@@ -177,11 +180,11 @@ async fn admit(request: Request, env: &Env, route: Endpoint, has_origin: bool) -
                     .set("Retry-After", &BURST_SECONDS.to_string())?;
                 return Ok(response);
             }
-            Err(error) => tracing::warn!(event="authority_limit_unavailable",bucket,%error),
+            Err(_) => tracing::warn!(event = "authority_limit_unavailable", operation, bucket),
             Ok(_) => {}
         }
     }
-    tracing::debug!(event = "authority_edge_admitted", bucket);
+    tracing::debug!(event = "authority_edge_admitted", operation, bucket);
     match route {
         Endpoint::Community => super::community::handle(&request, env).await,
         Endpoint::Discovery(action) => super::fleet::handle_edge(action, request, env).await,

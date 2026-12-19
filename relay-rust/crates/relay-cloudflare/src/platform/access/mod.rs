@@ -257,19 +257,17 @@ impl DurableObject for AccessObject {
     }
 }
 
-pub async fn fetch(env: &Env, req: Request) -> Result<Response> {
-    let operation = match req.path().as_str() {
-        "/internal/authorize" => "authorize",
-        "/internal/authorize-turn" => "turn",
-        "/internal/retire" => "retire",
-        _ => "console",
-    };
+pub(super) async fn fetch(
+    env: &Env,
+    req: Request,
+    operation: super::edge::Operation,
+) -> Result<Response> {
     let response = env
         .durable_object(NAMESPACE)?
         .id_from_name(OBJECT_NAME)?
         .get_stub()?
         .fetch_with_request(req)
         .await?;
-    super::edge::sample(operation, response.status_code());
+    operation.sample("access", response.status_code());
     Ok(response)
 }

@@ -54,7 +54,7 @@ import {
 import { requestSource } from '../source'
 import { BURST_SECONDS, sampleEdge, withinBurst } from '../edge-admission'
 import { handleSuperShareAdmin } from '../supershare/admin-routes'
-import { resolveAdminRoute, type Mutation } from './route'
+import { LOGIN_BURST, resolveAdminRoute, sessionBurst, type Mutation, type SessionBurst } from './route'
 import { readAdminJsonBody, adminCredentials, verifyAdminOriginGuard } from './guards'
 import { IDEMPOTENCY_KEY_HEADER } from '../idempotency'
 import { handleCreateManualDonation } from './manual'
@@ -126,12 +126,12 @@ async function authenticateAdmin(
   request: Request,
   env: DonationsEnv,
   adminPassword: string,
-  operation: 'admin' | 'logout',
+  burst: SessionBurst,
   nowSec: number,
 ): Promise<AuthenticatedSession | Response> {
   const credentials = adminCredentials(request, env)
   if (credentials instanceof Response) {
-    sampleEdge(operation, 'invalid_headers')
+    sampleEdge(burst, 'invalid_headers')
     return credentials
   }
   const source = requestSource(request, env.TRUSTED_PROXY_IPS)
@@ -139,9 +139,9 @@ async function authenticateAdmin(
     logRequestSourceRejected({ route: '/v1/admin/', reason: source.reason, status: source.status })
     return adminJsonResponse({ error: source.error }, source.status)
   }
-  if (!await withinBurst(env, source.key, operation, nowSec)) return throttled()
+  if (!await withinBurst(env, source.key, burst, nowSec)) return throttled()
   const sessionHash = deriveAdminSessionHash(adminPassword, credentials.token)
-  sampleEdge(operation, 'verify_session')
+  sampleEdge(burst, 'verify_session')
   const session = await getDonationWallStub(env).verifyAdminSession(sessionHash, nowSec)
   if (session === null) return adminJsonResponse({ error: 'unauthorized' }, 401)
   if (credentials.csrf !== null && !constantTimeEqual(credentials.csrf, session.csrfToken)) {
@@ -174,7 +174,7 @@ async function handleAdminLogin(
     })
     return adminJsonResponse({ error: source.error }, source.status)
   }
-  if (!await withinBurst(env, source.key, 'login', nowSec)) return throttled()
+  if (!await withinBurst(env, source.key, LOGIN_BURST, nowSec)) return throttled()
   const stub = getDonationWallStub(env)
   const limit = await stub.consumeAdminLoginRateLimit(source.key, nowSec)
   if (!limit.allowed) {
@@ -599,7 +599,7 @@ async function dispatchAdminApi(
 
   const route = resolveAdminRoute(request.method, url.pathname)
   if (route === null) {
-    sampleEdge('admin', 'unknown_route')
+    sampleEdge(null, 'unknown_route')
     return adminJsonResponse({ error: 'not_found' }, 404)
   }
   if (route.kind === 'login') {
@@ -607,9 +607,7 @@ async function dispatchAdminApi(
   }
 
   const nowSec = deps.nowSec()
-  // A busy dashboard must not spend the budget needed to end a session.
-  const operation = route.kind === 'logout' ? 'logout' : 'admin'
-  const session = await authenticateAdmin(request, env, adminPassword, operation, nowSec)
+  const session = await authenticateAdmin(request, env, adminPassword, sessionBurst(route), nowSec)
   if (session instanceof Response) return session
 
   if (route.kind === 'logout') {

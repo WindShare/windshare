@@ -105,7 +105,11 @@ test('console static assets and non-API routes bypass AccessObject and cache onl
 });
 
 test('edge rejects malformed credentials and isolates TURN, console and logout bursts', async t => {
-  const mf = new Miniflare(options(password, origin, 'https://127.0.0.1', true, () => Response.error(), 1));
+  const messages = [];
+  const mf = new Miniflare({
+    ...options(password, origin, 'https://127.0.0.1', true, () => Response.error(), 1),
+    handleStructuredLogs: ({ message }) => messages.push(message),
+  });
   t.after(() => mf.dispose());
   const relay = await mf.getWorker('relay');
   const authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
@@ -131,6 +135,10 @@ test('edge rejects malformed credentials and isolates TURN, console and logout b
   const read = () => relay.fetch(origin + '/api/session', { headers: session });
   assert.equal((await read()).status, 200);
   assert.equal((await read()).status, 429);
+  assert.equal((await relay.fetch(origin + '/api/turn/status', { headers: session })).status, 429);
+  assert.equal((await relay.fetch(origin + '/api/turn/toggle', {
+    method: 'POST', headers: { ...session, Origin: origin, 'Content-Type': 'application/json' }, body: '{}',
+  })).status, 429);
   const logout = () => relay.fetch(origin + '/api/logout', {
     method: 'POST', headers: { ...session, Origin: origin, 'Content-Type': 'application/json' }, body: '{}',
   });
@@ -138,6 +146,16 @@ test('edge rejects malformed credentials and isolates TURN, console and logout b
   assert.equal(signedOut.status, 200);
   assert.match(signedOut.headers.get('Set-Cookie'), /Max-Age=0/);
   assert.equal((await logout()).status, 429);
+  t.after(() => {
+    const rejections = messages.filter(line => line.includes('"relay_edge_throttled"')).map(line => JSON.parse(line));
+    assert.deepEqual(rejections.map(({ bucket, operation, rejected }) => [bucket, operation, rejected]), [
+      ['turn', 'issue_turn_credentials', 1],
+      ['console', 'admin_session', 1],
+      ['console', 'turn_status', 1],
+      ['console', 'turn_toggle', 1],
+      ['logout', 'admin_logout', 1],
+    ]);
+  });
 });
 
 test('SQLite access authority survives restart, approval retry, cancellation and password rotation', { timeout: 60_000 }, async () => {

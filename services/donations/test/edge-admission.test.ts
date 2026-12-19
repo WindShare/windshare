@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { unstable_readConfig } from 'wrangler'
 import type { DonationsEnv } from '../src/env'
 import { handleWorkerFetch } from '../src/router'
@@ -47,6 +47,30 @@ it('allows a verified logout even when dashboard requests are throttled', async 
   expect(logout.headers.get('Set-Cookie')).toContain('Max-Age=0')
   resetWindow()
   expect((await session()).status).toBe(401)
+})
+
+it('shares the admin budget but batches denials by operation without recording identifiers', async () => {
+  const { send, calls } = fixture()
+  const cookie = randomBytes(32).toString('base64url')
+  const headers = { Cookie: '__Host-windshare_donate_admin=' + cookie }
+  const batchId = '7a77e799-b684-44cc-8624-b66030c91614'
+  const messages: string[] = []
+  vi.spyOn(console, 'info').mockImplementation((line: string) => { messages.push(line) })
+
+  expect((await send('/v1/admin/session', headers)).status).toBe(401)
+  const list = () => send('/v1/admin/donations', headers)
+  for (let i = 0; i < 100; i++) expect((await list()).status).toBe(429)
+  expect((await send(`/v1/admin/supershare/batches/${batchId}/codes`, headers)).status).toBe(429)
+  expect((await list()).status).toBe(429)
+  expect(calls()).toBe(1)
+  const rejections = messages.map(line => JSON.parse(line)).filter(entry => entry.event === 'donation_edge_throttled')
+  expect(rejections.map(({ bucket, operation, rejected }) => [bucket, operation, rejected])).toEqual([
+    ['admin', 'list_donations', 1],
+    ['admin', 'list_supershare_codes', 1],
+    ['admin', 'list_donations', 100],
+  ])
+  expect(messages.join('')).not.toContain(batchId)
+  expect(messages.join('')).not.toContain(cookie)
 })
 
 it('revalidates wall reads after another Worker handles a private donation update', async () => {

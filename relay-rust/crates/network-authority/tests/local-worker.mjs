@@ -92,7 +92,10 @@ function directoryRelease(nodes) {
 export async function fixture(
   t,
   extra = {},
-  { activeNode = false, outbound = null, testControl = false, manualAlarm = false, burst = authorityBursts.simple.limit } = {},
+  {
+    activeNode = false, outbound = null, testControl = false, manualAlarm = false,
+    burst = authorityBursts.simple.limit, handleStructuredLogs,
+  } = {},
 ) {
   const keys = await mkdtemp(join(tmpdir(), 'windshare-password-edge-test-'));
   t.after(() => rm(keys, { recursive: true, force: true }));
@@ -341,6 +344,7 @@ export async function fixture(
     }` }] : [];
   const mf = new Miniflare(convertV4MiniflareOptions({
     log: new Log(LogLevel.ERROR),
+    handleStructuredLogs,
     workers: [{
       name: 'authority', compatibilityDate: '2026-09-28', compatibilityFlags: ['global_fetch_strictly_public'], modulesRoot: build,
       modules: [...bootstrap, { type: 'ESModule', path: join(build, 'index.js') },

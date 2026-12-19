@@ -1,5 +1,6 @@
 use super::{fleet, maintenance};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use windshare_relay_access::bursts::BurstRoute;
 use worker::{Method, Request};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,7 +74,7 @@ pub(super) enum Access {
 
 pub(super) struct Admission {
     pub(super) access: Access,
-    pub(super) bucket: &'static str,
+    pub(super) burst: BurstRoute,
 }
 
 impl Endpoint {
@@ -170,7 +171,56 @@ impl Endpoint {
                 (Access::Internal, "internal")
             }
         };
-        Admission { access, bucket }
+        Admission {
+            access,
+            burst: BurstRoute {
+                operation: self.operation(),
+                bucket,
+            },
+        }
+    }
+
+    const fn operation(self) -> &'static str {
+        match self {
+            Self::Api(Api::Device(DeviceAction::Preview)) => "device_preview",
+            Self::Api(Api::Device(DeviceAction::Approve)) => "device_approve",
+            Self::Api(Api::Register) => "account_register",
+            Self::Api(Api::Login) => "account_login",
+            Self::Api(Api::Password) => "account_set_password",
+            Self::Api(Api::Ticket) => "account_refresh_ticket",
+            Self::Api(Api::Nickname) => "account_set_nickname",
+            Self::Api(Api::VerifyEmail) => "account_verify_email",
+            Self::Api(Api::Revoke) => "account_revoke_credential",
+            Self::Api(Api::Usage) => "node_report_usage",
+            Self::Api(Api::NodeBlocks) => "node_sync_blocks",
+            Self::Api(Api::Revocations) => "node_sync_revocations",
+            Self::Api(Api::Prune) => "prune_revocations",
+            Self::Mail => "registration_send_email",
+            Self::ProfileMail => "profile_send_email",
+            Self::Admin(Admin::Initialize) => "admin_initialize",
+            Self::Admin(Admin::Login) => "admin_login",
+            Self::Admin(Admin::Logout) => "admin_logout",
+            Self::Admin(Admin::Password) => "admin_change_password",
+            Self::Admin(Admin::Console) => "admin_console",
+            Self::Admin(Admin::Settings) => "admin_update_settings",
+            Self::Admin(Admin::Accounts) => "admin_list_accounts",
+            Self::Admin(Admin::Lookup) => "admin_lookup_account",
+            Self::Admin(Admin::Account) => "admin_get_account",
+            Self::Admin(Admin::Nodes) => "admin_list_nodes",
+            Self::Admin(Admin::Node) => "admin_get_node",
+            Self::Admin(Admin::Policy) => "admin_set_node_policy",
+            Self::Admin(Admin::Blocks) => "admin_list_blocks",
+            Self::Admin(Admin::Block) => "admin_update_block",
+            Self::Admin(Admin::Dismiss) => "admin_dismiss_review",
+            Self::Admin(Admin::Seeds) => "community_seeds",
+            Self::Community => "admin_community",
+            Self::Discovery(Discovery::Preview) => "admin_preview_node",
+            Self::Discovery(Discovery::Enroll) => "admin_enroll_node",
+            Self::Fleet(fleet::Route::Manage) => "admin_manage_node",
+            Self::Fleet(fleet::Route::Prepare) => "fleet_prepare",
+            Self::Fleet(fleet::Route::Enroll) => "fleet_enroll",
+            Self::Fleet(fleet::Route::Tick) => "fleet_tick",
+        }
     }
 }
 

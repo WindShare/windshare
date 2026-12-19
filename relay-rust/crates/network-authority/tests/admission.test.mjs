@@ -41,7 +41,8 @@ test('route, session and body checks precede the authority and keep CORS on reje
 });
 
 test('an administrator can sign out after the console read budget is exhausted', async t => {
-  const { worker } = await fixture(t, {}, { burst: 1 });
+  const messages = [];
+  const { worker } = await fixture(t, {}, { burst: 1, handleStructuredLogs: ({ message }) => messages.push(message) });
   const origin = 'https://localhost';
   const headers = { Origin: origin, 'CF-Connecting-IP': '192.0.2.15', 'Content-Type': 'application/json' };
   const username = 'local-operator';
@@ -58,6 +59,7 @@ test('an administrator can sign out after the console read budget is exhausted',
   assert.equal(dashboard.status, 200);
   const { csrf } = await dashboard.json();
   assert.equal((await read()).status, 429);
+  assert.equal((await worker.fetch(origin + '/v1/admin/accounts', { headers: session })).status, 429);
   const logout = () => worker.fetch(origin + '/v1/admin/logout', {
     method: 'POST', headers: { ...session, 'X-CSRF-Token': csrf }, body: '{}',
   });
@@ -65,4 +67,13 @@ test('an administrator can sign out after the console read budget is exhausted',
   assert.equal(signedOut.status, 200);
   assert.match(signedOut.headers.get('Set-Cookie'), /Max-Age=0/);
   assert.equal((await logout()).status, 429);
+  // Check after the fixture drains the Worker log stream.
+  t.after(() => {
+    const rejections = messages.filter(line => line.includes('"authority_edge_throttled"')).map(line => JSON.parse(line).fields);
+    assert.deepEqual(rejections.map(({ bucket, operation, rejected }) => [bucket, operation, rejected]), [
+      ['admin', 'admin_console', 1],
+      ['admin', 'admin_list_accounts', 1],
+      ['admin_logout', 'admin_logout', 1],
+    ]);
+  });
 });

@@ -1,4 +1,5 @@
 use super::{reply_error, sessions};
+use windshare_relay_access::bursts::BurstRoute;
 use windshare_relay_console::{
     MAX_BODY_BYTES,
     http::{ConsoleError, STATUS_PAYLOAD_TOO_LARGE, check_mutation_headers},
@@ -24,7 +25,8 @@ pub(in crate::platform) enum Claim {
 #[derive(Clone, Copy)]
 pub(in crate::platform) enum Management {
     Session,
-    Turn,
+    TurnStatus,
+    TurnToggle,
     Logout,
     Credentials,
     History,
@@ -43,9 +45,8 @@ impl Route {
             (Method::Post, "/api/enrollments/installed") => Self::Claim(Claim::Install),
             (Method::Post, "/api/enrollments/cancel") => Self::Claim(Claim::Cancel),
             (Method::Get, "/api/session") => Self::Manage(Management::Session),
-            (Method::Get, "/api/turn/status") | (Method::Post, "/api/turn/toggle") => {
-                Self::Manage(Management::Turn)
-            }
+            (Method::Get, "/api/turn/status") => Self::Manage(Management::TurnStatus),
+            (Method::Post, "/api/turn/toggle") => Self::Manage(Management::TurnToggle),
             (Method::Post, "/api/logout") => Self::Manage(Management::Logout),
             (Method::Get, "/api/credentials") => Self::Manage(Management::Credentials),
             (Method::Get, "/api/credentials/revoked") => Self::Manage(Management::History),
@@ -57,13 +58,31 @@ impl Route {
         })
     }
 
-    pub(in crate::platform) const fn bucket(self) -> &'static str {
-        match self {
+    pub(in crate::platform) const fn burst(self) -> BurstRoute {
+        let bucket = match self {
             Self::Login => "login",
             Self::Claim(_) => "enrollment",
             Self::Manage(Management::Logout) => "logout",
             Self::Manage(_) => "console",
-        }
+        };
+        let operation = match self {
+            Self::Login => "admin_login",
+            Self::Claim(Claim::Enroll) => "enrollment_start",
+            Self::Claim(Claim::Poll) => "enrollment_poll",
+            Self::Claim(Claim::Install) => "enrollment_confirm_install",
+            Self::Claim(Claim::Cancel) => "enrollment_cancel",
+            Self::Manage(Management::Session) => "admin_session",
+            Self::Manage(Management::TurnStatus) => "turn_status",
+            Self::Manage(Management::TurnToggle) => "turn_toggle",
+            Self::Manage(Management::Logout) => "admin_logout",
+            Self::Manage(Management::Credentials) => "list_credentials",
+            Self::Manage(Management::History) => "list_revoked_credentials",
+            Self::Manage(Management::Create) => "create_credential",
+            Self::Manage(Management::Revoke) => "revoke_credential",
+            Self::Manage(Management::Enrollments) => "list_enrollments",
+            Self::Manage(Management::Approve) => "approve_enrollment",
+        };
+        BurstRoute { operation, bucket }
     }
 
     pub(in crate::platform) fn reject(
