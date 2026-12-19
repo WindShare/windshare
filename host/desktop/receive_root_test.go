@@ -161,7 +161,7 @@ func TestReceiveRecoveryLookupRejectsLateResults(t *testing.T) {
 			t.Cleanup(func() { _ = app.close() })
 			tr := &receiveTransferRecord{id: "live", state: ReceiveTransferPaused, destinationRoot: root, receiveOpID: id,
 				canRetry: true, retention: engine.ReceiveRetentionCheckpoints,
-				receiveProgress: receiveProgress{completedBytes: saved, restartReusableBytes: saved, checkpoint: checkpointPresent}}
+				completedBytes: saved, restartReusableBytes: saved, checkpoint: checkpointPresent}
 			app.mu.Lock()
 			app.discoveryRoot = t.TempDir()
 			app.receives[tr.id] = tr
@@ -227,7 +227,7 @@ func TestReceiveRecoveryLookupIsScopedAndPreservesUncertainProgress(t *testing.T
 			app.mu.Lock()
 			for _, op := range []receivecontract.OperationID{id, {6}} {
 				tr := &receiveTransferRecord{id: retainedViewID(root, op), destinationRoot: root, receiveOpID: op, state: ReceiveTransferPaused,
-					retention: engine.ReceiveRetentionCheckpoints, receiveProgress: receiveProgress{completedBytes: saved, checkpoint: checkpointUnknown}}
+					retention: engine.ReceiveRetentionCheckpoints, completedBytes: saved, checkpoint: checkpointUnknown}
 				app.receives[tr.id] = tr
 			}
 			app.reconcileRetainedOperationsLocked(root, receivecontract.OperationID{})

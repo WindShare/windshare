@@ -10,16 +10,10 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Check runner toolchains for the desktop host
+    - name: Check the runner C compiler for the desktop host
       id: host
       shell: pwsh
       run: |
-        # Prefer the newest cached Go that can build this module. A new patch
-        # release can precede the runner image update by several days.
-        $go = Select-String -Path go.mod -Pattern '^go\s+(\d+\.\d+(?:\.\d+)?)\s*$' -List
-        if (-not $go) { throw 'Missing Go version in go.mod' }
-        "minimum-go=$($go.Matches[0].Groups[1].Value)" >> $env:GITHUB_OUTPUT
-
         # Keep the same x64 UCRT ABI as the release toolchain.
         # -CommandType Application enumerates every matching executable on PATH
         # unless -TotalCount 1 bounds resolution to the first binary cgo invokes.
@@ -36,9 +30,8 @@ runs:
         "compiler=$compiler" >> $env:GITHUB_OUTPUT
         # A failed preprocessor probe selects MSYS2.
         exit 0
-    - uses: actions/setup-go@v7
+    - uses: ./.github/actions/setup-go
       with:
-        go-version: '>=${{ steps.host.outputs.minimum-go }}'
         # Normal Windows builds don't populate the Go cache for the c-shared host.
         cache-dependency-path: |
           go.sum

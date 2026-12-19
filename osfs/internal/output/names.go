@@ -196,11 +196,12 @@ func newNameMapper(
 		return nil, ErrInvalidNameMapping
 	}
 	mapper := &nameMapper{
-		opID:       opID.Bytes(),
-		nameLayout: nameLayout{reservation: reservation, mappings: make(map[string]NameMapping, len(existing))},
-		claims:     make(map[string]string, len(existing)),
-		persist:    persist,
-		trace:      trace,
+		opID:        opID.Bytes(),
+		reservation: reservation,
+		mappings:    make(map[string]NameMapping, len(existing)),
+		claims:      make(map[string]string, len(existing)),
+		persist:     persist,
+		trace:       trace,
 	}
 	for _, m := range existing {
 		mapper.mappings[m.LogicalPath] = m

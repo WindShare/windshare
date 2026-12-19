@@ -90,10 +90,7 @@ jobs:
           cache-dependency-path: relay-rust/crates/relay-cloudflare/package-lock.json
       - name: Check deployment lifecycle
         run: node --test 'scripts/deploy/cloudflare/**/*.test.mjs'
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
+      - uses: ./.github/actions/setup-go
       - name: Install Rust Wasm toolchain
         run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2

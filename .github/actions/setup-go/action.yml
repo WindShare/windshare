@@ -1,0 +1,26 @@
+name: Set up WindShare Go
+description: Use the latest patch of the supported Go release across Go and native builds.
+
+inputs:
+  cache:
+    description: Cache Go modules and build outputs.
+    default: 'true'
+  cache-dependency-path:
+    description: Files that invalidate the module and build caches.
+    default: go.sum
+
+outputs:
+  go-version:
+    description: Exact Go version used to compile cached tools.
+    value: ${{ steps.go.outputs.go-version }}
+
+runs:
+  using: composite
+  steps:
+    - id: go
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.27.x'
+        check-latest: true
+        cache: ${{ inputs.cache }}
+        cache-dependency-path: ${{ inputs.cache-dependency-path }}

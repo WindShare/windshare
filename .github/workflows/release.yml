@@ -115,10 +115,8 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: stable
-          check-latest: true
           cache: false
       - name: Prepare Rust native relay toolchain
         run: rustup toolchain install stable --profile minimal
@@ -177,10 +175,8 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) {
               throw "release checkout is not clean: $($status -join '; ')"
           }
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: stable
-          check-latest: true
           cache: false
       - name: Prepare Rust native relay toolchain
         run: rustup toolchain install stable --profile minimal
@@ -227,10 +223,8 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: stable
-          check-latest: true
           cache: false
       - name: Package multi-platform wind CLI archives and verified source bundle
         env:
@@ -341,10 +335,8 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: stable
-          check-latest: true
           cache: false
       - name: Prepare Rust native relay toolchain
         run: rustup toolchain install stable --profile minimal
@@ -434,9 +426,8 @@ jobs:
           --version "$RELEASE_VERSION"
           --commit "$RELEASE_COMMIT_SHA"
           --out "$WINDSHARE_RELEASE_ASSETS"
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
           cache: false
       - name: Install pinned Wrangler
         working-directory: relay-rust/crates/relay-cloudflare
@@ -498,10 +489,8 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) {
               throw "release checkout is not clean: $($status -join '; ')"
           }
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: stable
-          check-latest: true
           cache: false
       - id: msys2
         uses: msys2/setup-msys2@v2
@@ -587,10 +576,8 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: stable
-          check-latest: true
           cache: false
       - &macos-node
         uses: actions/setup-node@v7
@@ -735,10 +722,8 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: stable
-          check-latest: true
           cache: false
       - uses: actions/setup-node@v7
         with:
@@ -815,10 +800,8 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: true
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go
         with:
-          go-version: stable
-          check-latest: true
           cache: false
       - uses: actions/download-artifact@v8
         with:
