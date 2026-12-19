@@ -246,6 +246,8 @@ func failureCause(failure engine.Failure) string {
 		return "The relay rejected the request."
 	case engine.FailureRelayUnavailable:
 		return "The relay is unavailable."
+	case engine.FailureRelayAliasUnresolved:
+		return "Could not connect to the share."
 	case engine.FailureRelayNotFound:
 		return "The share is not currently available."
 	case engine.FailureRelayStopped:
@@ -293,6 +295,8 @@ func failureRecoveryAdvice(code engine.FailureCode) string {
 		return "Run wind account register or wind account login, then retry."
 	case engine.FailureAccountStorageError:
 		return "Check the file and its permissions. Back it up before making changes."
+	case engine.FailureRelayAliasUnresolved:
+		return "Try again later."
 	case engine.FailureRelayNotFound:
 		return "Retry the original link."
 	case engine.FailureOutputNoSpace:

@@ -82,7 +82,7 @@ func (r *Runtime) Resolve(capability link.Link) ([]string, relayset.CandidateDis
 		return known, nil, nil
 	}
 	if r.directory == nil {
-		failure := r.noCandidates(AliasUnavailable)
+		failure := unavailable(r.directoryError, networkdirectory.Unprovisioned)
 		if len(known) > 0 {
 			return known, func() ([]string, *relayset.PendingDiscovery) {
 				return nil, &relayset.PendingDiscovery{Cause: failure}
@@ -163,7 +163,7 @@ func (d *aliasDiscovery) snapshot() ([]string, *relayset.PendingDiscovery) {
 	pending := &relayset.PendingDiscovery{
 		Refresh: lookup.Refresh, Changed: lookup.Changed,
 		NetworkGeneration: lookup.NetworkGeneration,
-		Cause:             unavailable(nil, AliasUnavailable),
+		Cause:             ErrAliasUnresolved,
 	}
 	if lookup.Refresh != nil || lookup.RetryAfter > 0 {
 		pending.Schedule = relayset.ScheduleDiscovery(lookup.RetryAfter)

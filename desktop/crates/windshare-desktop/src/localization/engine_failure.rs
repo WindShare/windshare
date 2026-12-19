@@ -264,8 +264,9 @@ impl Language {
 
     fn engine_code_text(self, failure: &Failure) -> Option<&'static str> {
         let code = failure.engine_code.as_deref()?;
-        if failure.code == "receive_session_failed"
-            && matches!(code, "relay_unavailable" | "relay_not_found")
+        if code == "relay_alias_unresolved"
+            || (failure.code == "receive_session_failed"
+                && matches!(code, "relay_unavailable" | "relay_not_found"))
         {
             let timed = failure
                 .retry_after_ms

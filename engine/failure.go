@@ -46,6 +46,7 @@ const (
 	FailureAccountStorageError           FailureCode = "account_storage_error"
 	FailureRelayRejected                 FailureCode = "relay_rejected"
 	FailureRelayUnavailable              FailureCode = "relay_unavailable"
+	FailureRelayAliasUnresolved          FailureCode = "relay_alias_unresolved"
 	FailureRelayNotFound                 FailureCode = "relay_not_found"
 	FailureRelayStopped                  FailureCode = "relay_stopped"
 	FailureRelayAccessDenied             FailureCode = "relay_access_denied"
@@ -395,6 +396,8 @@ func classifyNetworkSentinelError(cause error) (Failure, bool) {
 	switch {
 	case errors.Is(cause, networkruntime.ErrUnavailable):
 		return Failure{Code: FailureNetworkUnavailable}, true
+	case errors.Is(cause, networkruntime.ErrAliasUnresolved):
+		return Failure{Code: FailureRelayAliasUnresolved}, true
 	case errors.Is(cause, relayset.ErrReceiverUnavailable):
 		return Failure{Code: FailureRelayNotFound}, true
 	case errors.Is(cause, relayset.ErrReceiverShareChanged), errors.Is(cause, relayset.ErrReceiverAuthentication):

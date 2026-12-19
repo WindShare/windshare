@@ -137,13 +137,12 @@ func (receiver *Receiver) expandCandidates(current receiverCandidates) {
 		if !receiver.waitForDiscovery(current, attempt) || !receiver.resumeJoin() {
 			return
 		}
-		next, err := receiver.updateCandidates(current)
-		if err != nil {
-			last = err
+		previous := current
+		current, last = receiver.updateCandidates(current)
+		if last != nil {
 			return
 		}
-		receiver.traceDiscoveryResumed(current, next)
-		current = next
+		receiver.traceDiscoveryResumed(previous, current)
 	}
 }
 
@@ -195,9 +194,6 @@ func (receiver *Receiver) refreshCandidates(before receiverCandidates) (receiver
 			return after, nil
 		}
 		if finished {
-			if refreshErr == nil {
-				refreshErr = after.pending.Cause
-			}
 			return after, refreshErr
 		}
 		before = after

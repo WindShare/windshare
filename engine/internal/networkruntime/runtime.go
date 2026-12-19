@@ -175,7 +175,7 @@ func (r *Runtime) Plan(ctx context.Context, intent relayprofile.Intent, frontend
 		return Selection{}, err
 	}
 	if len(plan.Configured)+len(plan.Network) == 0 {
-		return Selection{}, r.noCandidates(NoRelayCandidates)
+		return Selection{}, r.noCandidates()
 	}
 	if plan.Decision.CooldownFallback && r.directory != nil {
 		r.directory.TriggerRefresh()

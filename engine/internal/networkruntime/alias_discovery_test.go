@@ -276,6 +276,62 @@ func TestJoinResumesAliasSearchOnNewestNetwork(t *testing.T) {
 	}
 }
 
+func TestAliasCooldownPreservesLookupCause(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mirrorErr error
+		want      error
+	}{
+		{"directory offline", errors.New("mirror offline"), ErrUnavailable},
+		{"alias missing", nil, ErrAliasUnresolved},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				config, revisions := aliasRevisions(t, time.Now())
+				reads := 0
+				config.Fetch = func(*http.Request) ([]byte, error) {
+					reads++
+					if tc.mirrorErr != nil {
+						return nil, tc.mirrorErr
+					}
+					return revisions[0], nil
+				}
+				dir, err := networkdirectory.New(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dir.Close()
+				synctest.Wait()
+				r := &Runtime{directory: dir}
+				capability := link.Link{
+					ShareID:     base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, v2.ShareIDBytes)),
+					NodeAliases: []string{"b"},
+				}
+				// An unavailable directory cools down at startup. A healthy
+				// one records a miss only after a targeted search.
+				if err := dir.RefreshAliases(t.Context(), capability.NodeAliases, nil); !errors.Is(err, tc.mirrorErr) {
+					t.Fatalf("seeding cooldown: %v", err)
+				}
+				before := reads
+				_, discover, err := r.Resolve(capability)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recovery, err := relayset.NewReceiverRecovery(relayset.ReceiverRecoveryOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = recovery.Join(t.Context(), relayset.ReceiverConfig{
+					Receiver: liveshare.ReceiverConfig{Capability: capability}, Discovery: discover,
+				})
+				if !errors.Is(err, relayset.ErrReceiverUnavailable) || !errors.Is(err, tc.want) || reads != before {
+					t.Fatalf("join during cooldown: err=%v extra reads=%d", err, reads-before)
+				}
+			})
+		})
+	}
+}
+
 func TestDiscoveryRechecksAliasCooldownAfterSharedPass(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

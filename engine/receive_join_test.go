@@ -63,6 +63,35 @@ func TestReceiveJoinFailureAdvice(t *testing.T) {
 	}
 }
 
+func TestReceiveJoinDuringDirectoryCooldown(t *testing.T) {
+	const known = "https://known.example"
+	offline := &engine.NetworkUnavailableError{Reason: engine.NetworkDirectoryUnavailable}
+	dialErr := &relayv2.WebSocketDialError{}
+	for _, tc := range []struct {
+		name   string
+		relays []string
+		want   engine.FailureCode
+	}{
+		{"alias only", nil, engine.FailureNetworkUnavailable},
+		{"retryable relay", []string{known}, engine.FailureRelayUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recovery, config := failingRelays(t, tc.relays, map[string]error{known: dialErr})
+				config.Discovery = func() ([]string, *relayset.PendingDiscovery) {
+					return nil, &relayset.PendingDiscovery{Schedule: relayset.ScheduleDiscovery(time.Minute), Cause: offline}
+				}
+				start := time.Now()
+				_, err := recovery.Join(t.Context(), config)
+				f, _ := engine.DescribeFailure(err)
+				if !errors.Is(err, offline) || !engine.IsReceiveWaitExpired(err) || f.Code != tc.want || time.Since(start) != relayset.ReceiverInitialWait {
+					t.Fatalf("elapsed=%v failure=%+v err=%v", time.Since(start), f, err)
+				}
+			})
+		})
+	}
+}
+
 func TestReceiveJoinAdvicePreservesReplacementDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const a, b = "https://a.example", "https://b.example"

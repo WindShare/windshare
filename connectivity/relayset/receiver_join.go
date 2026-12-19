@@ -84,12 +84,12 @@ type receiverJoin struct {
 	discoveryErr error
 }
 
-func (join *receiverJoin) failure(endpoints []string) *ReceiverJoinFailure {
+func (join *receiverJoin) failure(candidates receiverCandidates) *ReceiverJoinFailure {
 	if join.discovering {
 		return nil
 	}
 	failure := &ReceiverJoinFailure{}
-	for _, endpoint := range endpoints {
+	for _, endpoint := range candidates.endpoints {
 		err, admitted := join.routes[endpoint]
 		if !admitted {
 			continue
@@ -102,8 +102,12 @@ func (join *receiverJoin) failure(endpoints []string) *ReceiverJoinFailure {
 			failure.retryable = append(failure.retryable, retryableRoute{endpoint: endpoint, cause: err})
 		}
 	}
+	// A cooldown may outlast the join without a refresh. Only the current
+	// snapshot can explain an unresolved alias after a passive wake.
 	if join.discoveryErr != nil {
 		failure.causes = append(failure.causes, join.discoveryErr)
+	} else if pending := candidates.pending; pending != nil && pending.Cause != nil {
+		failure.causes = append(failure.causes, pending.Cause)
 	}
 	return failure
 }
@@ -139,7 +143,7 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 	} else {
 		receiver.joining.routes[url] = err
 	}
-	failure := receiver.joining.failure(receiver.candidates.endpoints)
+	failure := receiver.joining.failure(receiver.candidates)
 	if failure == nil {
 		return
 	}

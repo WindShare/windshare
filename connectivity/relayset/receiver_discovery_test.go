@@ -47,6 +47,44 @@ func TestReceiverTraceExplainsWaveWithoutEligibleRoutes(t *testing.T) {
 	}
 }
 
+func TestReceiverDiscoveryUsesLatestSnapshotAfterFailedRefresh(t *testing.T) {
+	for _, resolved := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			offline := errors.New("previous network offline")
+			missing := errors.New("alias still unresolved")
+			changed := make(chan struct{})
+			refreshed := false
+			cfg := receiverUnavailableConfig()
+			cfg.Discovery = func() ([]string, *PendingDiscovery) {
+				if !refreshed {
+					return nil, &PendingDiscovery{Refresh: func(context.Context, <-chan struct{}) error {
+						refreshed = true
+						return offline
+					}}
+				}
+				select {
+				case <-changed:
+					if resolved {
+						return []string{"https://found.example"}, nil
+					}
+					return nil, &PendingDiscovery{Schedule: ScheduleDiscovery(time.Minute), Cause: missing}
+				default:
+					return nil, &PendingDiscovery{Changed: changed, Cause: offline}
+				}
+			}
+			recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.AfterFunc(time.Second, func() { close(changed) })
+			_, err = recovery.Join(t.Context(), cfg)
+			if !errors.Is(err, ErrReceiverUnavailable) || errors.Is(err, offline) || errors.Is(err, missing) == resolved {
+				t.Fatalf("resolved=%t, join retained the wrong discovery cause: %v", resolved, err)
+			}
+		})
+	}
+}
+
 func TestReceiverDiscoverySharesRetryWindow(t *testing.T) {
 	const known = "https://known.example"
 	const extra = "https://extra.example"
