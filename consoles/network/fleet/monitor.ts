@@ -2,7 +2,7 @@ const REFRESH_MS = 60_000
 const MAX_RETRY_MS = 5 * REFRESH_MS
 
 interface Observation<T> {
-  receivedAt: number
+  receivedAt: number | null
   read: (signal: AbortSignal) => Promise<T>
   accept: (result: T) => void
   failed: (reason: unknown) => void
@@ -56,12 +56,17 @@ export function monitor<T>({ receivedAt, read, accept, failed }: Observation<T>,
   }
 
   if (!visibility.hidden) {
-    const age = Math.max(0, Date.now() - receivedAt)
+    const age = receivedAt === null ? REFRESH_MS : Math.max(0, Date.now() - receivedAt)
     timer = setTimeout(refresh, Math.max(0, REFRESH_MS - age))
   }
   visibility.addEventListener('visibilitychange', visibilityChanged)
   return {
     refresh,
+    // A read started before a committed mutation cannot confirm its effect.
+    refreshAfterWrite() {
+      pause()
+      return refresh()
+    },
     stop() {
       stopped = true
       pause()

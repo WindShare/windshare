@@ -36,7 +36,9 @@ function listingToken(node: Pick<NodeDetails, 'state' | 'version'>): string {
   return `${node.state}:${node.version}`
 }
 
-export function FleetControls({ node, api, refresh }: { node: NodeDetails; api: AuthorityClient; refresh: () => Promise<void> }) {
+export function FleetControls({ node, api, managed }: {
+  node: NodeDetails; api: AuthorityClient; managed: (command: FleetAction) => Promise<void>
+}) {
   const t = useCopy(networkCopy)
   const action = useAction()
   const [pending, setPending] = useState<PendingAction | null>(null)
@@ -60,7 +62,7 @@ export function FleetControls({ node, api, refresh }: { node: NodeDetails; api: 
         throw error
       }
       if (command.kind === 'remove') location.hash = 'nodes'
-      await refresh()
+      await managed(command)
     })
   }
   const next = disabled ? 'remove' : 'disable'

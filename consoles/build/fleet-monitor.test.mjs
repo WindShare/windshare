@@ -10,14 +10,14 @@ function observe(t, read, age = 0) {
   const visibility = new EventTarget()
   const values = []
   const errors = []
-  const { stop, refresh } = monitor({
-    receivedAt: Date.now() - age, read,
+  const { stop, refresh, refreshAfterWrite } = monitor({
+    receivedAt: age === null ? null : Date.now() - age, read,
     accept: value => values.push(value),
     failed: reason => errors.push(reason),
   }, visibility)
   t.after(stop)
   return {
-    values, errors, stop, refresh,
+    values, errors, stop, refresh, refreshAfterWrite,
     async tick(ms) {
       t.mock.timers.tick(ms)
       // Settle both the read and its scheduling callback before moving the clock.
@@ -90,6 +90,24 @@ test('a manual read replaces the pending timer and is shared with another caller
   assert.equal(watch.values.length, 1)
   await watch.tick(1)
   assert.equal(watch.values.length, 2)
+})
+
+test('an invalidated sample refreshes immediately and a committed write supersedes that read', async t => {
+  const pending = Promise.withResolvers()
+  let initial
+  const watch = observe(t, signal => {
+    if (initial) return Promise.resolve('after write')
+    initial = signal
+    return pending.promise
+  }, null)
+  await watch.tick(0)
+  assert.ok(initial)
+  await watch.refreshAfterWrite()
+  assert.ok(initial.aborted)
+  pending.resolve('before write')
+  await watch.tick(0)
+  assert.deepEqual(watch.values, ['after write'])
+  assert.deepEqual(watch.errors, [])
 })
 
 test('refresh follows new page boundaries only as far as the operator loaded', async () => {

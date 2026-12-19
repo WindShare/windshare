@@ -158,7 +158,7 @@ export const en = {
   selectService: 'Select at least one service.',
   capacity: 'Capacity (Mbps)', provider: 'Provider', services: 'Services',
   states: { canary: 'Canary', active: 'Active', draining: 'Draining', disabled: 'Disabled' },
-  heartbeatOverdue: 'Heartbeat overdue', policySyncPending: 'Policy sync pending', kvSyncPending: 'KV sync pending',
+  heartbeatOverdue: 'Heartbeat overdue', policySyncPending: 'Policy sync pending', directorySyncPending: 'Directory sync pending',
   authorityMismatch: 'The node’s authority URL or issuer does not match this network.',
   relayBudget: 'Monthly relay budget', resetsDay: (day: number) => `resets on day ${day} UTC`,
   admissions: { accepting: 'Accepting shares', draining: 'Draining', disabled: 'Disabled' },

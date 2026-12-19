@@ -26,6 +26,6 @@ export async function readFleet(api: Pick<AuthorityClient, 'fleet' | 'nodes'>, p
     nodePages++
   }
   return {
-    node_page: { entries, next_cursor: cursor }, ...overview, nodePages, receivedAt: Date.now(),
+    node_page: { entries, next_cursor: cursor }, ...overview, nodePages, receivedAt: Date.now(), fleetInvalidated: false,
   } satisfies Partial<ReceivedSnapshot>
 }

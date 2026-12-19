@@ -1,18 +1,17 @@
-import { useCallback, useState, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { nodeHealth, servesRelay, summarizeNodes, type FleetSummary, type NodeIssue } from './fleet/health'
 import { FleetOverview, NodeFilters, NodeIssues } from './fleet/overview'
-import { useMonitor } from './fleet/use-monitor'
+import type { NodeView } from './fleet/use-node'
 import { FleetControls } from './fleet/operations'
 import { DeliveryStatus } from './fleet/service'
 import { MissingMetric, NodeEgress } from './fleet/metrics'
-import { useAction, useResource } from '../ui/activity'
+import { useAction } from '../ui/activity'
 import { message } from '../ui/locale'
 import { useCopy } from '../ui/use-locale'
 import { sharedCopy } from '../ui/locales'
 import { networkCopy } from './locales'
 import { BackLink, Badge, Bytes, DateStamp, EmptyState, Notice, ReadError } from '../ui/layout'
 import { Icon } from '../ui/Icon'
-import type { AuthorityClient } from './api'
 import type { DirectoryRevision, LoadReport, NodeBuild, NodeSnapshot, NodeSpec, NodeState, PoolLoad, PolicyChange, PublicConnectionLoad, Publication, ReceivedSnapshot, RelayNode } from './model'
 
 type BadgeTone = 'neutral' | 'good' | 'warning' | 'info'
@@ -134,10 +133,8 @@ function NodeTable({ rows, directory }: { rows: FleetSummary['rows']; directory:
   </div>
 }
 
-type NodeActions = { refresh: () => Promise<void>; api: AuthorityClient; saved: (next: NodeSnapshot) => void }
-
 export function Nodes({ snapshot, detail, stale, loading, loadMore }: {
-  snapshot: ReceivedSnapshot; detail?: NodeActions & { id: string; revision: number }
+  snapshot: ReceivedSnapshot; detail?: NodeView
   stale: boolean; loading: boolean; loadMore: () => void
 }) {
   const t = useCopy(networkCopy)
@@ -146,13 +143,7 @@ export function Nodes({ snapshot, detail, stale, loading, loadMore }: {
   const { entries: nodes, next_cursor: cursor } = page
   // Keep the operator's filter when stepping into a node and back.
   const [selected, select] = useState<NodeIssue | null>(null)
-  if (detail) {
-    const cached = nodes.find(entry => entry.spec.node_key === detail.id)
-    const actions = { ...detail, refreshing: loading }
-    return cached ? <NodeDetail key={detail.id} node={cached}
-      directory={{ ...directory, listed: directory.keys.includes(detail.id) }} {...actions} />
-      : <LookupNode key={detail.id + ':' + detail.revision} {...actions} />
-  }
+  if (detail) return <SelectedNode key={detail.id} {...detail} />
   const summary = summarizeNodes(nodes, directory.keys)
   const visible = selected ? summary.rows.filter(row => row.issues.includes(selected)) : summary.rows
   const enroll = <a className="button" href="#enroll"><Icon name="plus" size={17} />{t.enroll}</a>
@@ -176,21 +167,14 @@ export function Nodes({ snapshot, detail, stale, loading, loadMore }: {
   </div>
 }
 
-type NodeDetailActions = NodeActions & { refreshing: boolean }
-
-function LookupNode({ id, api, saved, refresh, refreshing }: NodeDetailActions & { id: string }) {
+function SelectedNode({ node, directory, error, refresh, refreshing, ...actions }: NodeView) {
   const t = useCopy(networkCopy)
-  const read = useCallback((signal: AbortSignal) => api.node(id, signal), [api, id])
-  const resource = useResource(read)
-  const snapshot = resource.value
-  if (snapshot) return <NodeDetail {...snapshot} api={api} refreshing={refreshing} refresh={refresh} saved={next => {
-    resource.update(() => next)
-    saved(next)
-  }} />
+  if (node && directory) return <NodeDetail node={node} directory={directory} {...actions} stale={!!error} />
   return <div className="view"><BackLink href="#nodes">{t.backToNodes}</BackLink><h1>{t.nodeDetails}</h1>
-    <ReadError error={resource.error} retry={resource.retry} />
-    {resource.busy && <p className="resource-loading" role="status"><Icon name="loader" />{t.loadingNode}</p>}
-    {snapshot === null && <div className="panel"><EmptyState icon="server" title={t.nodeNotFound} /></div>}
+    <ReadError error={error} retry={refresh} />
+    {(refreshing || (!error && node === undefined)) &&
+      <p className="resource-loading" role="status"><Icon name="loader" />{t.loadingNode}</p>}
+    {node === null && !refreshing && !error && <div className="panel"><EmptyState icon="server" title={t.nodeNotFound} /></div>}
   </div>
 }
 
@@ -205,26 +189,19 @@ function NodeSpecFacts({ spec }: { spec: NodeSpec }) {
   </>
 }
 
-function NodeDetail({ node, directory, api, saved, refresh, refreshing }: NodeDetailActions & NodeSnapshot) {
+type NodeDetailProps = NodeSnapshot & Pick<NodeView, 'api' | 'policySaved' | 'managed'> & { stale: boolean }
+
+function NodeDetail({ node, directory, api, policySaved, managed, stale }: NodeDetailProps) {
   const { report, spec } = node
   const t = useCopy(networkCopy)
   const action = useAction()
   const id = spec.node_key
-  const { stale } = useMonitor({
-    source: node, enabled: !refreshing && !action.busy,
-    read: signal => api.node(id, signal),
-    accept: next => {
-      // A new revision can change other entries too. Only merge delivery for the same head.
-      if (!next || next.directory.digest !== directory.digest || next.node.state !== node.state) void refresh()
-      else saved(next)
-    },
-  })
   const hasRelay = servesRelay(node)
   const { issues, limitedPools, egress, interval } = nodeHealth(node)
   const relayPolicy = relayPolicyStatus(node, t)
   function change(change: PolicyChange) {
     void action.run(async () => {
-      saved({ node: await api.policy(node.key, change), directory })
+      policySaved(await api.policy(node.key, change))
       return message(networkCopy, 'nodePolicySaved')
     })
   }
@@ -273,6 +250,6 @@ function NodeDetail({ node, directory, api, saved, refresh, refreshing }: NodeDe
           {node.anonymous ? t.requireAccount : t.allowAnonymous}</button></div>}
       <Notice feedback={action.feedback} />
     </section></div>
-    <FleetControls node={node} api={api} refresh={refresh} />
+    <FleetControls node={node} api={api} managed={managed} />
   </div>
 }

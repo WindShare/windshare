@@ -159,7 +159,7 @@ export const zhCN = {
   selectService: '请至少选择一项服务。',
   capacity: '容量（Mbps）', provider: '服务商', services: '服务',
   states: { canary: '灰度', active: '正式', draining: '排空中', disabled: '已停用' },
-  heartbeatOverdue: '心跳超时', policySyncPending: '策略同步中', kvSyncPending: 'KV 同步待完成',
+  heartbeatOverdue: '心跳超时', policySyncPending: '策略同步中', directorySyncPending: '目录同步待完成',
   authorityMismatch: '节点的 authority 地址或签发者与此网络不匹配。',
   relayBudget: '每月中转流量上限', resetsDay: (day: number) => `每月 ${day} 日 UTC 重置`,
   admissions: { accepting: '接受新分享', draining: '排空中', disabled: '已停用' },

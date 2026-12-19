@@ -205,5 +205,9 @@ export interface Snapshot extends PolicySnapshot, Overview {
   email_configured: boolean
   reviews: MilestoneReview[]
 }
-export interface ReceivedSnapshot extends Snapshot { receivedAt: number; nodePages: number }
+export interface ReceivedSnapshot extends Snapshot {
+  receivedAt: number
+  nodePages: number
+  fleetInvalidated: boolean
+}
 export const GIB = 1024 ** 3

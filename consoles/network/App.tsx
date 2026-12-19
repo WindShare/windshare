@@ -14,6 +14,7 @@ import { EnrollNode } from './onboarding'
 import type { Blocks, ReceivedSnapshot } from './model'
 import { Nodes } from './nodes'
 import { useFleet, type ConsoleResource } from './fleet/use-fleet'
+import { useNode } from './fleet/use-node'
 import { Community } from './community'
 import { useCommunity } from './community/use-community'
 import { Accounts } from './accounts'
@@ -53,18 +54,19 @@ function Dashboard({ api, snapshot: incoming, resource }: {
   const accounts = page === 'accounts' || page === 'account'
   const showingBlocks = page === 'restrictions'
   const [accountRevision, setAccountRevision] = useState({ list: 0, detail: 0 })
-  const [nodeRevision, setNodeRevision] = useState(0)
+
   const communityResource = useCommunity(api, community)
   const nodes = !community && !policy && !accounts && !showingBlocks
   const nodeList = nodes && page !== 'enroll' && page !== 'node'
   const fleet = useFleet(api, incoming, resource, nodeList)
+  const detail = useNode(api, incoming, resource, page === 'node' ? id ?? '' : undefined)
   const access = { api, blocks, acceptBlocks }
 
   function refreshCurrent(): Promise<void> {
+    if (detail) return detail.refresh()
     if (nodeList) return fleet.refresh()
     if (page === 'accounts') setAccountRevision(current => ({ ...current, list: current.list + 1 }))
     if (page === 'account') setAccountRevision(current => ({ ...current, detail: current.detail + 1 }))
-    if (page === 'node') setNodeRevision(current => current + 1)
     return nodes ? fleet.reload() : refresh()
   }
 
@@ -82,12 +84,11 @@ function Dashboard({ api, snapshot: incoming, resource }: {
   } else if (showingBlocks) {
     view = <BlocksView {...access} />
   } else {
-    view = <Nodes snapshot={snapshot} stale={fleet.stale} loading={refreshing} loadMore={fleet.loadMore}
-      detail={page === 'node' ? { id: id ?? '', revision: nodeRevision, api, saved: fleet.saved, refresh: refreshCurrent } : undefined} />
+    view = <Nodes snapshot={snapshot} stale={!!fleet.error} loading={refreshing} loadMore={fleet.loadMore} detail={detail} />
   }
   const refreshAction = community
     ? <WorkspaceRefreshAction busy={communityResource.busy} idleLabel={t.resample} busyLabel={t.sampling} onRefresh={communityResource.reload} />
-    : <WorkspaceRefreshAction busy={refreshing || fleet.refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
+    : <WorkspaceRefreshAction busy={refreshing || fleet.refreshing || !!detail?.refreshing} idleLabel={t.refreshSnapshot} busyLabel={t.refreshing} onRefresh={refreshCurrent} />
   return <div className="workspace">
     <WorkspaceNav label={t.management} destinations={[
       { href: '#nodes', label: t.nodes, icon: 'server', current: nodes },
