@@ -150,15 +150,19 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     expect(updatedWall.topSupporters.some(e => e.id === whale.record.id)).toBe(false)
   })
 
-  it('keeps all recent donations but ranks equivalent names once across incremental writes and rebuilds', () => {
+  // Each old rule merged a pair of names. The missing winner must come from the donation history.
+  it.each([
+    { first: '👩‍💻', second: '👩💻', fingerprint: 'proj-v1-3935bd84521ceecd' }, // v2
+    { first: '阿明²', second: '阿明2', fingerprint: 'proj-v1-a3ed7815b2cb454b' }, // v3
+  ])('keeps $first and $second distinct on writes and rebuilds', ({ first, second, fingerprint }) => {
     const { store, db } = createInMemoryWallStoreWithDb()
     const donations = [
       ['Alice', '第一次支持 👩‍💻'],
       ['Ａ\u034Flice', '再接再厉！'],
       ['Ali\u2063ce', 'Keep building'],
       ['Al\u200Dice', '谢谢 ❤️'],
-      ['👩‍💻', 'Joined emoji'],
-      ['👩💻', 'Separate emoji'],
+      [first, 'First message'],
+      [second, 'Second message'],
       ['Carol', '支持开源'],
     ] as const
     for (const [index, [displayName, message]] of donations.entries()) {
@@ -175,21 +179,19 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     const incremental = store.getPublicWallSnapshot()
     const wall = JSON.parse(incremental.json) as PublicWallResponse
     expect(wall.entries.map(({ displayName, message }) => [displayName, message])).toEqual(donations.toReversed())
-    expect(wall.topSupporters.map(entry => entry.displayName)).toEqual(['Alice', '👩‍💻', '👩💻'])
+    expect(wall.topSupporters.map(entry => entry.displayName)).toEqual(['Alice', first, second])
 
-    // Under v2 the two emoji names shared one slot. Only a rescan can recover the missing winner.
-    const v2Fingerprint = 'proj-v1-3935bd84521ceecd'
-    const v2Winners = wall.entries.toReversed().filter(entry =>
-      entry.displayName === 'Alice' || entry.displayName === '👩‍💻' || entry.displayName === 'Carol',
+    const previousWinners = wall.entries.toReversed().filter(entry =>
+      entry.displayName === 'Alice' || entry.displayName === first || entry.displayName === 'Carol',
     )
-    const v2Json = JSON.stringify({ ...wall, topSupporters: v2Winners })
-    const v2Etag = computePublicWallEtag(wall.version, v2Json)
+    const previousJson = JSON.stringify({ ...wall, topSupporters: previousWinners })
+    const previousEtag = computePublicWallEtag(wall.version, previousJson)
     db.prepare(`UPDATE public_wall_projection
       SET projection_fingerprint = ?, top_supporters_json = ?, snapshot_json = ?, etag = ?`)
-      .run(v2Fingerprint, JSON.stringify(v2Winners), v2Json, v2Etag)
+      .run(fingerprint, JSON.stringify(previousWinners), previousJson, previousEtag)
     const rebuilt = createWallStoreFromDb(db).getPublicWallSnapshot()
     expect(rebuilt).toEqual(incremental)
-    expect(rebuilt.etag).not.toBe(v2Etag)
+    expect(rebuilt.etag).not.toBe(previousEtag)
   })
 
   it('keeps wall_version and ETag stable on non-published writes and bumps only on published visibility changes', () => {

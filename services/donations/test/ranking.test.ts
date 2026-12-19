@@ -72,7 +72,7 @@ describe('top supporters ranking semantics', () => {
     expect(computeComparableUsdScore(10_000, 'NZD', 2)).toBe(590_000_000_000n)
   })
 
-  it('deduplicates named supporters by NFKC case-insensitive key keeping highest single order while keeping anonymous independent', () => {
+  it('keeps the highest single donation per name and ranks anonymous donations independently', () => {
     expect(normalizeSupporterNameKey('  Ａｌｉｃｅ  ')).toBe('alice')
 
     const entries: PublicWallEntry[] = [
@@ -108,6 +108,21 @@ describe('top supporters ranking semantics', () => {
     expect(normalizeSupporterNameKey('Ada \u2062  Lovelace')).toBe('ada lovelace')
     expect(normalizeSupporterNameKey('\u2063\u034F')).toBeNull()
     expect(normalizeSupporterNameKey('A\u034F\u0301lice')).toBe(normalizeSupporterNameKey('Álice'))
+  })
+
+  it('folds width and composes accents without erasing distinct letters or symbols', () => {
+    const key = normalizeSupporterNameKey
+    expect(key('ＡＬＩＣＥ')).toBe(key('Alice'))
+    expect(key('Ａ\u0301lice')).toBe(key('Álice'))
+    expect(key('ﾊﾟﾝﾀﾞ')).toBe(key('パンダ'))
+    expect(key('ﾡￂ')).toBe(key('ㄱㅏ'))
+    expect(key('ﾡￂ')).not.toBe(key('가'))
+    expect(key('￣')).toBe(key('¯'))
+    expect(key('阿明２')).toBe(key('阿明2'))
+    expect(key('阿明²')).not.toBe(key('阿明2'))
+    expect(key('🉐')).not.toBe(key('得'))
+    expect(key('Ａ①')).not.toBe(key('A1'))
+    expect(key('𝐀𝐥𝐢𝐜𝐞')).not.toBe(key('Alice'))
   })
 
   it('distinguishes complete emoji sequences and meaningful changes in presentation', () => {

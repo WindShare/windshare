@@ -6,7 +6,7 @@ import {
 } from '../model'
 
 const MAX_RANKABLE_MINOR_DIGITS = 4
-const RANKING_RULE_VERSION = 3
+const RANKING_RULE_VERSION = 4
 
 // Fixed reference micro-USD per 1 major currency unit, used solely to establish a
 // stable cross-currency ordering for Top Supporters without rewriting original amounts.
@@ -88,13 +88,33 @@ const SUPPORTER_NAME_PARTS = new RegExp([
   String.raw`\P{Default_Ignorable_Code_Point}`,
 ].join('|'), 'gv')
 
+const WIDTH_FORMS = /[\uFF01-\uFFEE]/gu
+// Halfwidth jamo have gaps in code point order, but their width counterparts are contiguous.
+const HALFWIDTH_JAMO = 'ﾡﾢﾣﾤﾥﾦﾧﾨﾩﾪﾫﾬﾭﾮﾯﾰﾱﾲﾳﾴﾵﾶﾷﾸﾹﾺﾻﾼﾽﾾￂￃￄￅￆￇￊￋￌￍￎￏￒￓￔￕￖￗￚￛￜ'
+const FIRST_COMPATIBILITY_JAMO = 0x3131
+
+function foldWidth(form: string): string {
+  // NFKC recursively decomposes the spacing macron and turns standalone jamo
+  // into joining letters. Stop at the width mapping to preserve those distinctions.
+  if (form === '￣') return '¯'
+  const index = HALFWIDTH_JAMO.indexOf(form)
+  if (index >= 0) return String.fromCharCode(FIRST_COMPATIBILITY_JAMO + index)
+  return form.normalize('NFKC')
+}
+
 export function normalizeSupporterNameKey(displayName: string | null): string | null {
   if (displayName === null) return null
   const name = HAS_IGNORABLE.test(displayName)
     ? displayName.match(SUPPORTER_NAME_PARTS)?.join('') ?? ''
     : displayName
-  // Strip stray marks before composition so they cannot separate a letter from its accent.
-  const key = name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
+  // Compose across width boundaries (e.g. a fullwidth letter and its accent)
+  // without collapsing superscripts or enclosed symbols elsewhere in the name.
+  const key = name
+    .replace(WIDTH_FORMS, foldWidth)
+    .normalize('NFC')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
   return key.length === 0 ? null : key
 }
 
