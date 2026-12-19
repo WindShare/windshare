@@ -1,6 +1,7 @@
 package contentflow
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"errors"
@@ -50,11 +51,11 @@ func NewBlockCacheKey(descriptor content.FileRevisionDescriptor, index uint64) (
 }
 
 // cachedBlock holds an immutable encoded block payload alongside the RecordID
-// committed when that payload entered the cache. Storing payload as a string
-// makes cache hits and inflight fan-out zero-copy while preventing in-package
-// callers from mutating shared bytes.
+// committed when that payload entered the cache. payload is read-only after
+// entering the cache; in-package callers share the backing slice without
+// copying and must never mutate it, while exported Get clones on exit.
 type cachedBlock struct {
-	payload  string
+	payload  []byte
 	recordID records.RecordID
 }
 
@@ -111,14 +112,24 @@ func NewSharedBlockCache(share catalog.ShareInstance, maxBytes uint64, process *
 }
 
 func (c *SharedBlockCache) Get(ctx context.Context, key BlockCacheKey, load func(context.Context) ([]byte, error)) ([]byte, error) {
-	block, err := c.get(ctx, key, load)
+	block, err := c.getWithOwnership(ctx, key, load, true)
 	if err != nil {
 		return nil, err
 	}
-	return []byte(block.payload), nil
+	return bytes.Clone(block.payload), nil
 }
 
 func (c *SharedBlockCache) get(ctx context.Context, key BlockCacheKey, load func(context.Context) ([]byte, error)) (cachedBlock, error) {
+	return c.getWithOwnership(ctx, key, load, true)
+}
+
+// getOwned avoids cloning the slice returned by load; callers must ensure load
+// returns a freshly allocated, unaliased slice that will never be mutated.
+func (c *SharedBlockCache) getOwned(ctx context.Context, key BlockCacheKey, load func(context.Context) ([]byte, error)) (cachedBlock, error) {
+	return c.getWithOwnership(ctx, key, load, false)
+}
+
+func (c *SharedBlockCache) getWithOwnership(ctx context.Context, key BlockCacheKey, load func(context.Context) ([]byte, error), cloneLoaded bool) (cachedBlock, error) {
 	if err := ctx.Err(); err != nil {
 		return cachedBlock{}, err
 	}
@@ -144,7 +155,7 @@ func (c *SharedBlockCache) get(ctx context.Context, key BlockCacheKey, load func
 		// Registration shares the closed-state lock so Close can never begin
 		// waiting while a newly admitted load is still able to increment the group.
 		c.loads.Add(1)
-		go c.runLoad(key, call, load)
+		go c.runLoad(key, call, load, cloneLoaded)
 	} else {
 		call.waiters++
 	}
@@ -204,7 +215,7 @@ func (c *SharedBlockCache) await(ctx context.Context, key BlockCacheKey, call *c
 	}
 }
 
-func (c *SharedBlockCache) runLoad(key BlockCacheKey, call *cacheCall, load func(context.Context) ([]byte, error)) {
+func (c *SharedBlockCache) runLoad(key BlockCacheKey, call *cacheCall, load func(context.Context) ([]byte, error), cloneLoaded bool) {
 	defer c.loads.Done()
 	payload, err := load(call.ctx)
 	var block cachedBlock
@@ -212,8 +223,11 @@ func (c *SharedBlockCache) runLoad(key BlockCacheKey, call *cacheCall, load func
 		if len(payload) == 0 {
 			err = errors.New("block loader returned an empty payload")
 		} else {
+			if cloneLoaded {
+				payload = bytes.Clone(payload)
+			}
 			block.recordID = records.RecordIDFromObject(payload)
-			block.payload = string(payload)
+			block.payload = payload
 		}
 	}
 	c.mu.Lock()

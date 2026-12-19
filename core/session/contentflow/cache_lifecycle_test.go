@@ -168,7 +168,7 @@ func TestBlockCacheIsolatesLoaderAndPublicGetPayloads(t *testing.T) {
 	exported[0] ^= 1
 
 	second, err := cache.get(t.Context(), key, load)
-	if err != nil || loads != 1 || second.recordID != first.recordID || second.payload != "committed" {
+	if err != nil || loads != 1 || second.recordID != first.recordID || string(second.payload) != "committed" {
 		t.Fatalf("cached hit loads=%d payload=%q id=%x err=%v", loads, second.payload, second.recordID, err)
 	}
 }
@@ -270,7 +270,7 @@ func TestSharedBlockCacheRetireRevisionReleasesBudgetAndSuppressesInFlightCachin
 		if err := <-inFlightErr; err != nil {
 			t.Fatalf("retired in-flight load failed: %v", err)
 		}
-		if block := <-inFlightDone; block.payload != "in-flight" {
+		if block := <-inFlightDone; string(block.payload) != "in-flight" {
 			t.Fatalf("retired in-flight payload=%q", block.payload)
 		}
 		if cache.UsedBytes() != 8 {
@@ -283,4 +283,44 @@ func TestSharedBlockCacheRetireRevisionReleasesBudgetAndSuppressesInFlightCachin
 			t.Fatalf("post-retire drift watch cause=%v", context.Cause(watchCtx))
 		}
 	})
+}
+
+func TestSharedBlockCacheGetOwnedSharesBufferAndExportedGetClones(t *testing.T) {
+	descriptor := flowDescriptor(t, uint64(catalog.MinChunkSize))
+	process, err := NewProcessCacheBudget(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := NewSharedBlockCache(descriptor.ShareInstance(), 64, process)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	key, err := NewBlockCacheKey(descriptor, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded := []byte("owned-block-bytes")
+	block, err := cache.getOwned(t.Context(), key, func(context.Context) ([]byte, error) {
+		return loaded, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &block.payload[0] != &loaded[0] {
+		t.Fatal("getOwned unexpectedly copied the freshly loaded payload")
+	}
+
+	exported, err := cache.Get(t.Context(), key, func(context.Context) ([]byte, error) {
+		t.Fatal("unexpected cache miss on exported Get")
+		return nil, nil
+	})
+	if err != nil || string(exported) != "owned-block-bytes" {
+		t.Fatalf("exported Get = %q, err=%v", exported, err)
+	}
+	exported[0] ^= 0xff
+	if string(block.payload) != "owned-block-bytes" {
+		t.Fatal("mutating exported Get result mutated cached payload")
+	}
 }

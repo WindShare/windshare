@@ -30,6 +30,8 @@ const (
 	maximumAtomicRequestedRangeSize = uint64(defaultFileReadWindowBlocks * catalog.MaxChunkSize)
 )
 
+// RangeSink receives verified plaintext slices in offset order. Implementations
+// must not mutate data or retain it after WriteRange returns.
 type RangeSink interface {
 	WriteRange(context.Context, uint64, []byte) error
 }
@@ -241,7 +243,7 @@ func (b *BlockBroker) ReadRange(
 	launch := func(index uint64) {
 		go func() {
 			consumer := b.rangeConsumer(index, &admission)
-			block, err := b.getBlock(readContext, leaseID, descriptor, index, consumer)
+			block, err := b.getBlock(readContext, leaseID, descriptor, index, consumer, false)
 			results <- rangeBlockResult{index: index, block: block, err: err}
 		}()
 	}

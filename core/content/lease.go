@@ -80,6 +80,13 @@ func (s *RevisionSession) ReadBlock(ctx context.Context, leaseID LeaseID, ref Bl
 	return s.store.ReadBlock(ctx, leaseID, ref)
 }
 
+func (s *RevisionSession) ReadBlockInto(ctx context.Context, leaseID LeaseID, ref BlockRef, dst []byte) error {
+	if s == nil || s.store == nil {
+		return errors.New("revision session is unavailable")
+	}
+	return s.store.ReadBlockInto(ctx, leaseID, ref, dst)
+}
+
 func (s *RevisionStore) OpenRevisions(ctx context.Context, requests []OpenRevisionRequest, session *RevisionSession) ([]OpenRevisionResult, error) {
 	if len(requests) > MaxOpenRevisionBatch {
 		return nil, ErrOpenBatchLimit
@@ -322,6 +329,17 @@ func releaseAllSessionHandlesLocked(revision *revisionState) {
 }
 
 func (s *RevisionStore) ReadBlock(ctx context.Context, leaseID LeaseID, ref BlockRef) ([]byte, error) {
+	return s.readBlock(ctx, leaseID, ref, nil, false)
+}
+
+// ReadBlockInto reads the exact plaintext of ref into dst, which must have
+// length equal to the block's plaintext length.
+func (s *RevisionStore) ReadBlockInto(ctx context.Context, leaseID LeaseID, ref BlockRef, dst []byte) error {
+	_, err := s.readBlock(ctx, leaseID, ref, dst, true)
+	return err
+}
+
+func (s *RevisionStore) readBlock(ctx context.Context, leaseID LeaseID, ref BlockRef, dst []byte, useDst bool) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -353,6 +371,10 @@ func (s *RevisionStore) ReadBlock(ctx context.Context, leaseID LeaseID, ref Bloc
 	}
 	offset, _ := descriptor.Geometry().BlockOffset(ref.LocalBlockIndex())
 	plainLength, _ := descriptor.Geometry().BlockPlainLength(ref.LocalBlockIndex())
+	if useDst && uint64(len(dst)) != uint64(plainLength) {
+		s.pool.mu.Unlock()
+		return nil, fmt.Errorf("%w: destination has %d bytes, expected %d", ErrInvalidBlockRef, len(dst), plainLength)
+	}
 	revision := lease.revision
 	revision.readers++
 	s.readingRevisions[revision] = struct{}{}
@@ -360,7 +382,10 @@ func (s *RevisionStore) ReadBlock(ctx context.Context, leaseID LeaseID, ref Bloc
 	s.pool.mu.Unlock()
 	defer s.readWG.Done()
 
-	destination := make([]byte, plainLength)
+	destination := dst
+	if !useDst {
+		destination = make([]byte, plainLength)
+	}
 	comparison, readErr := readStableBlock(ctx, revision.source, destination, offset)
 	drifted, cleanups, retire, invalidate := s.finishRead(revision, comparison)
 	for _, cleanup := range cleanups {

@@ -32,6 +32,14 @@ type RecordEncoder interface {
 	EncodeBlock(records.BlockRecord) ([]byte, error)
 }
 
+type directBlockReader interface {
+	ReadBlockInto(context.Context, content.LeaseID, content.BlockRef, []byte) error
+}
+
+type directBlockEncoder interface {
+	PrepareBlockBuffer(content.FileRevisionDescriptor, uint64) ([]byte, []byte, error)
+}
+
 // TransferActivity observes sender-side content delivery without coupling
 // protocol flow to host power management or session lifetime.
 type TransferActivity interface {
@@ -363,7 +371,7 @@ func (s *SenderService) blockPayload(
 	if err != nil {
 		return cachedBlock{}, err
 	}
-	object, err := s.cache.get(ctx, cacheKey, func(loadContext context.Context) ([]byte, error) {
+	object, err := s.cache.getOwned(ctx, cacheKey, func(loadContext context.Context) ([]byte, error) {
 		return s.readAndEncodeBlock(loadContext, leaseID, descriptor, index, ref)
 	})
 	if content.IsRevisionInvalidated(err) {
@@ -380,6 +388,21 @@ func (s *SenderService) readAndEncodeBlock(
 	index uint64,
 	ref content.BlockRef,
 ) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(errRevisionOperationScope, err)
+	}
+	reader, canReadInto := s.store.(directBlockReader)
+	encoder, canPrepare := s.encoder.(directBlockEncoder)
+	if canReadInto && canPrepare {
+		encoded, payload, err := encoder.PrepareBlockBuffer(descriptor, index)
+		if err != nil {
+			return nil, errors.Join(errRevisionOperationScope, err)
+		}
+		if err := reader.ReadBlockInto(ctx, leaseID, ref, payload); err != nil {
+			return nil, errors.Join(errRevisionOperationScope, err)
+		}
+		return encoded, nil
+	}
 	plaintext, err := s.store.ReadBlock(ctx, leaseID, ref)
 	if err != nil {
 		return nil, errors.Join(errRevisionOperationScope, err)

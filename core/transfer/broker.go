@@ -40,6 +40,9 @@ func NewPlaintextBudget(limit uint64) (*PlaintextBudget, error) {
 	return bufferbudget.New(limit)
 }
 
+// deliveredBlock carries an admitted plaintext block alongside its budget
+// reservation. data is read-only when shared with an inflight blockCall;
+// exported GetBlock requests an owned clone before returning to callers.
 type deliveredBlock struct {
 	data        []byte
 	route       downloadmetrics.Route
@@ -149,7 +152,7 @@ func (b *BlockBroker) GetBlock(ctx context.Context, leaseID content.LeaseID, des
 		return nil, ErrBrokerClosed
 	}
 	defer b.readers.Done()
-	block, err := b.getBlock(ctx, leaseID, descriptor, index, nil)
+	block, err := b.getBlock(ctx, leaseID, descriptor, index, nil, true)
 	defer block.close()
 	return block.data, err
 }
@@ -159,6 +162,7 @@ func (b *BlockBroker) getBlock(
 	descriptor content.FileRevisionDescriptor,
 	index uint64,
 	consumer *blockConsumer,
+	cloneDelivery bool,
 ) (deliveredBlock, error) {
 	if err := ctx.Err(); err != nil {
 		return deliveredBlock{}, err
@@ -211,7 +215,7 @@ func (b *BlockBroker) getBlock(
 			call.consumers[consumer] = struct{}{}
 		}
 		b.mu.Unlock()
-		return b.await(ctx, key, call, consumer)
+		return b.await(ctx, key, call, consumer, cloneDelivery)
 	}
 }
 
@@ -265,17 +269,17 @@ func (b *BlockBroker) waitCapacity(ctx context.Context, changed <-chan struct{})
 	}
 }
 
-func (b *BlockBroker) await(ctx context.Context, key blockKey, call *blockCall, consumer *blockConsumer) (deliveredBlock, error) {
+func (b *BlockBroker) await(ctx context.Context, key blockKey, call *blockCall, consumer *blockConsumer, cloneDelivery bool) (deliveredBlock, error) {
 	defer b.leaveCall(key, call, consumer)
 	select {
 	case <-call.done:
-		return b.deliverCall(ctx, call, consumer)
+		return b.deliverCall(ctx, call, consumer, cloneDelivery)
 	case <-ctx.Done():
 		return deliveredBlock{}, ctx.Err()
 	}
 }
 
-func (b *BlockBroker) deliverCall(ctx context.Context, call *blockCall, consumer *blockConsumer) (deliveredBlock, error) {
+func (b *BlockBroker) deliverCall(ctx context.Context, call *blockCall, consumer *blockConsumer, cloneDelivery bool) (deliveredBlock, error) {
 	for {
 		changed := b.process.Changes()
 		b.mu.Lock()
@@ -303,7 +307,11 @@ func (b *BlockBroker) deliverCall(ctx context.Context, call *blockCall, consumer
 		}
 		if reserved {
 			consumer.admitted()
-			block := deliveredBlock{data: slices.Clone(call.data), route: call.route, reservation: reservation}
+			data := call.data
+			if cloneDelivery {
+				data = slices.Clone(data)
+			}
+			block := deliveredBlock{data: data, route: call.route, reservation: reservation}
 			b.mu.Unlock()
 			return block, nil
 		}
@@ -419,7 +427,7 @@ func (b *BlockBroker) runLoad(call *blockCall, demand transferlanes.Demand) {
 		}})
 	var data []byte
 	if err == nil {
-		data = record.Data()
+		data = record.TakeData()
 	}
 	b.mu.Lock()
 	call.workerDone = true

@@ -478,3 +478,59 @@ func TestOpenRevisionsPreservesOrderAndPerItemFailure(t *testing.T) {
 		t.Fatalf("request initial-range limit = %v", err)
 	}
 }
+
+func TestRevisionReadBlockIntoMatchesReadBlockAndValidatesLength(t *testing.T) {
+	payload := make([]byte, catalog.MinChunkSize+37)
+	for i := range payload {
+		payload[i] = byte(i*17 + 3)
+	}
+	fileID, record := fileRecord(t, uint64(len(payload)))
+	source := &testRevisionSource{files: []*testStableFile{{data: payload}}}
+	clock := &testClock{now: time.Unix(1_700_000_000, 0)}
+	store := newRevisionStore(t, source, clock, nil, fileID, record)
+	session := limitedSession(t, store, "session-read-into", CapacityLimits{StableHandles: 100, ActiveLeases: 100})
+
+	results, err := session.OpenRevisions(t.Context(), []OpenRevisionRequest{{FileID: fileID}})
+	if err != nil || len(results) != 1 || results[0].Err != nil {
+		t.Fatalf("open revisions: %+v, err=%v", results, err)
+	}
+	lease := results[0].Lease
+	ref0, err := NewBlockRef(fileID, lease.Descriptor().FileRevision(), 0, lease.Descriptor().Geometry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref1, err := NewBlockRef(fileID, lease.Descriptor().FileRevision(), 1, lease.Descriptor().Geometry())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want0, err := session.ReadBlock(t.Context(), lease.ID(), ref0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got0 := make([]byte, len(want0))
+	if err := session.ReadBlockInto(t.Context(), lease.ID(), ref0, got0); err != nil {
+		t.Fatalf("ReadBlockInto(0): %v", err)
+	}
+	if string(got0) != string(want0) {
+		t.Fatal("ReadBlockInto(0) bytes differ from ReadBlock(0)")
+	}
+
+	got1 := make([]byte, 37)
+	if err := store.ReadBlockInto(t.Context(), lease.ID(), ref1, got1); err != nil {
+		t.Fatalf("ReadBlockInto(1): %v", err)
+	}
+	if string(got1) != string(payload[catalog.MinChunkSize:]) {
+		t.Fatal("ReadBlockInto(1) tail bytes differ from source")
+	}
+
+	if err := session.ReadBlockInto(t.Context(), lease.ID(), ref1, nil); !errors.Is(err, ErrInvalidBlockRef) {
+		t.Fatalf("nil dst error = %v, want ErrInvalidBlockRef", err)
+	}
+	if err := session.ReadBlockInto(t.Context(), lease.ID(), ref1, make([]byte, 36)); !errors.Is(err, ErrInvalidBlockRef) {
+		t.Fatalf("short dst error = %v, want ErrInvalidBlockRef", err)
+	}
+	if err := session.ReadBlockInto(t.Context(), lease.ID(), ref1, make([]byte, 38)); !errors.Is(err, ErrInvalidBlockRef) {
+		t.Fatalf("long dst error = %v, want ErrInvalidBlockRef", err)
+	}
+}

@@ -52,21 +52,44 @@ type BlockRecord struct {
 	data       []byte
 }
 
-func NewBlockRecord(descriptor content.FileRevisionDescriptor, index uint64, data []byte) (BlockRecord, error) {
+func validateBlockRecord(descriptor content.FileRevisionDescriptor, index uint64, dataLen int) error {
 	if descriptor.ShareInstance().IsZero() || descriptor.FileID().IsZero() || descriptor.FileRevision().IsZero() {
-		return BlockRecord{}, ErrInvalidRecord
+		return ErrInvalidRecord
 	}
 	expected, err := descriptor.Geometry().BlockPlainLength(index)
 	if err != nil {
-		return BlockRecord{}, fmt.Errorf("%w: %w", ErrInvalidRecord, err)
+		return fmt.Errorf("%w: %w", ErrInvalidRecord, err)
 	}
-	if uint64(len(data)) != uint64(expected) {
-		return BlockRecord{}, fmt.Errorf("%w: block %d has %d bytes, expected %d", ErrInvalidRecord, index, len(data), expected)
+	if uint64(dataLen) != uint64(expected) {
+		return fmt.Errorf("%w: block %d has %d bytes, expected %d", ErrInvalidRecord, index, dataLen, expected)
+	}
+	return nil
+}
+
+func NewBlockRecord(descriptor content.FileRevisionDescriptor, index uint64, data []byte) (BlockRecord, error) {
+	if err := validateBlockRecord(descriptor, index, len(data)); err != nil {
+		return BlockRecord{}, err
 	}
 	return BlockRecord{descriptor: descriptor, index: index, data: append([]byte(nil), data...)}, nil
+}
+
+func newOwnedBlockRecord(descriptor content.FileRevisionDescriptor, index uint64, data []byte) (BlockRecord, error) {
+	if err := validateBlockRecord(descriptor, index, len(data)); err != nil {
+		return BlockRecord{}, err
+	}
+	return BlockRecord{descriptor: descriptor, index: index, data: data[:len(data):len(data)]}, nil
 }
 
 func (r BlockRecord) Descriptor() content.FileRevisionDescriptor { return r.descriptor }
 func (r BlockRecord) LocalBlockIndex() uint64                    { return r.index }
 func (r BlockRecord) DataLength() int                            { return len(r.data) }
 func (r BlockRecord) Data() []byte                               { return append([]byte(nil), r.data...) }
+
+// TakeData transfers ownership of the block's plaintext bytes to the caller and
+// clears the receiver's reference. Callers must not mutate the returned slice
+// if this BlockRecord value was copied and shared with another owner.
+func (r *BlockRecord) TakeData() []byte {
+	data := r.data
+	r.data = nil
+	return data
+}

@@ -636,8 +636,16 @@ func (operation *receiverBlockOperation) acceptBlockFragment(
 	if result.Status != contentflow.RecordComplete {
 		return current, progressed, nil
 	}
+	if owned, ok := operation.lane.decoder.(ownedBlockDecoder); ok {
+		record, err := owned.DecodeBlockOwned(demand.Descriptor, demand.Index, result.Object)
+		return record, progressed, err
+	}
 	record, err := operation.lane.decoder.DecodeBlock(demand.Descriptor, demand.Index, result.Object)
 	return record, progressed, err
+}
+
+type ownedBlockDecoder interface {
+	DecodeBlockOwned(content.FileRevisionDescriptor, uint64, []byte) (records.BlockRecord, error)
 }
 
 func (lane *receiverBlockLane) blockFragmentInactivityTimeout() time.Duration {

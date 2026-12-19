@@ -143,14 +143,43 @@ func encodeBlock(record BlockRecord) ([]byte, error) {
 	return slices.Concat(prefix, record.data), nil
 }
 
+func prepareBlockBuffer(descriptor content.FileRevisionDescriptor, index uint64) ([]byte, []byte, error) {
+	if descriptor.ShareInstance().IsZero() || descriptor.FileID().IsZero() || descriptor.FileRevision().IsZero() {
+		return nil, nil, ErrInvalidRecord
+	}
+	plainLength, err := descriptor.Geometry().BlockPlainLength(index)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidRecord, err)
+	}
+	if plainLength == 0 {
+		return nil, nil, ErrInvalidRecord
+	}
+	var prefixBuf [maxBlockPrefixBytes]byte
+	prefix := appendBlockPrefix(prefixBuf[:0], descriptor, index, plainLength)
+	object := make([]byte, len(prefix)+int(plainLength))
+	copy(object, prefix)
+	return object, object[len(prefix):], nil
+}
+
 func decodeBlock(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
+	return decodeBlockWithOwnership(plaintext, expected, index, false)
+}
+
+func decodeBlockWithOwnership(plaintext []byte, expected content.FileRevisionDescriptor, index uint64, owned bool) (BlockRecord, error) {
 	if data, ok := matchCanonicalBlockPayload(plaintext, expected, index); ok {
+		if owned {
+			return newOwnedBlockRecord(expected, index, data)
+		}
 		return NewBlockRecord(expected, index, data)
 	}
-	return decodeBlockGeneral(plaintext, expected, index)
+	return decodeBlockGeneralWithOwnership(plaintext, expected, index, owned)
 }
 
 func decodeBlockGeneral(plaintext []byte, expected content.FileRevisionDescriptor, index uint64) (BlockRecord, error) {
+	return decodeBlockGeneralWithOwnership(plaintext, expected, index, false)
+}
+
+func decodeBlockGeneralWithOwnership(plaintext []byte, expected content.FileRevisionDescriptor, index uint64, owned bool) (BlockRecord, error) {
 	fields, err := decodeMap(plaintext, 6)
 	if err != nil {
 		return BlockRecord{}, err
@@ -181,6 +210,9 @@ func decodeBlockGeneral(plaintext []byte, expected content.FileRevisionDescripto
 	data, err := decodeBytes(fields[blockPayloadKey])
 	if err != nil {
 		return BlockRecord{}, ErrInvalidRecord
+	}
+	if owned {
+		return newOwnedBlockRecord(expected, index, data)
 	}
 	return NewBlockRecord(expected, index, data)
 }

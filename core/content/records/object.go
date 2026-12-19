@@ -23,6 +23,14 @@ func (Encoder) EncodeBlock(record BlockRecord) ([]byte, error) {
 	return encodeBlock(record)
 }
 
+// PrepareBlockBuffer allocates a single buffer sized for the canonical CBOR
+// block record of (descriptor, index) with its deterministic prefix already
+// populated. Callers fill payload with the block plaintext and then treat
+// object as the complete encoded block record.
+func (Encoder) PrepareBlockBuffer(descriptor content.FileRevisionDescriptor, index uint64) (object []byte, payload []byte, err error) {
+	return prepareBlockBuffer(descriptor, index)
+}
+
 // Decoder interprets payloads delivered by the authenticated operation. The
 // request and lease still determine which identities and sizes are admissible.
 type Decoder struct {
@@ -37,11 +45,22 @@ func (d Decoder) DecodeRevision(file catalog.FileID, chunkSize uint32, payload [
 }
 
 func (d Decoder) DecodeBlock(descriptor content.FileRevisionDescriptor, index uint64, payload []byte) (BlockRecord, error) {
+	return d.decodeBlock(descriptor, index, payload, false)
+}
+
+// DecodeBlockOwned decodes a block record while taking ownership of payload so
+// canonical records avoid copying the block plaintext. Callers must not retain
+// or mutate payload after calling DecodeBlockOwned.
+func (d Decoder) DecodeBlockOwned(descriptor content.FileRevisionDescriptor, index uint64, payload []byte) (BlockRecord, error) {
+	return d.decodeBlock(descriptor, index, payload, true)
+}
+
+func (d Decoder) decodeBlock(descriptor content.FileRevisionDescriptor, index uint64, payload []byte, owned bool) (BlockRecord, error) {
 	if descriptor.ShareInstance() != d.ShareInstance {
 		return BlockRecord{}, ErrObjectIdentity
 	}
 	if len(payload) > MaxBlockRecordObjectBytes {
 		return BlockRecord{}, ErrObjectTooLarge
 	}
-	return decodeBlock(payload, descriptor, index)
+	return decodeBlockWithOwnership(payload, descriptor, index, owned)
 }

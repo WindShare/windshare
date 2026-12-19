@@ -191,3 +191,75 @@ func flowBytes(value byte) []byte {
 	result[0] = value
 	return result
 }
+
+func TestPrepareBlockBufferDecodeBlockOwnedAndTakeData(t *testing.T) {
+	fixture := newRecordFixture(t, uint64(catalog.MinChunkSize)+19)
+	encoder := Encoder{}
+	decoder := Decoder{ShareInstance: fixture.share}
+
+	for _, index := range []uint64{0, 1} {
+		length, err := fixture.descriptor.Geometry().BlockPlainLength(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain := make([]byte, length)
+		for i := range plain {
+			plain[i] = byte(i*13 + int(index)*7 + 1)
+		}
+
+		// PrepareBlockBuffer must produce the exact same canonical CBOR bytes as NewBlockRecord+EncodeBlock.
+		record, err := NewBlockRecord(fixture.descriptor, index, plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantEncoded, err := encoder.EncodeBlock(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotEncoded, payloadSlot, err := encoder.PrepareBlockBuffer(fixture.descriptor, index)
+		if err != nil {
+			t.Fatalf("PrepareBlockBuffer(%d): %v", index, err)
+		}
+		copy(payloadSlot, plain)
+		if !bytes.Equal(gotEncoded, wantEncoded) {
+			t.Fatalf("PrepareBlockBuffer(%d) mismatch", index)
+		}
+
+		// DecodeBlock must still copy input bytes so caller mutation cannot affect the record.
+		copiedInput := bytes.Clone(gotEncoded)
+		decodedCopy, err := decoder.DecodeBlock(fixture.descriptor, index, copiedInput)
+		if err != nil {
+			t.Fatalf("DecodeBlock(%d): %v", index, err)
+		}
+		copiedInput[len(copiedInput)-1] ^= 0xff
+		if !bytes.Equal(decodedCopy.Data(), plain) {
+			t.Fatalf("DecodeBlock(%d) aliased caller input", index)
+		}
+
+		// DecodeBlockOwned must decode without copying and TakeData transfers the slice cleanly.
+		decodedOwned, err := decoder.DecodeBlockOwned(fixture.descriptor, index, gotEncoded)
+		if err != nil {
+			t.Fatalf("DecodeBlockOwned(%d): %v", index, err)
+		}
+		if decodedOwned.DataLength() != len(plain) {
+			t.Fatalf("DecodeBlockOwned(%d) len = %d, want %d", index, decodedOwned.DataLength(), len(plain))
+		}
+		taken := decodedOwned.TakeData()
+		if !bytes.Equal(taken, plain) {
+			t.Fatalf("TakeData(%d) payload mismatch", index)
+		}
+		if decodedOwned.DataLength() != 0 || decodedOwned.Data() != nil {
+			t.Fatalf("TakeData(%d) did not clear receiver", index)
+		}
+	}
+
+	if _, _, err := encoder.PrepareBlockBuffer(content.FileRevisionDescriptor{}, 0); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("zero descriptor PrepareBlockBuffer error = %v", err)
+	}
+	if _, _, err := encoder.PrepareBlockBuffer(fixture.descriptor, 99); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("out-of-range PrepareBlockBuffer error = %v", err)
+	}
+	if _, err := decoder.DecodeBlockOwned(fixture.descriptor, 0, []byte{0xa0}); err == nil {
+		t.Fatal("DecodeBlockOwned accepted malformed block")
+	}
+}

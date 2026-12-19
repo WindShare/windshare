@@ -73,3 +73,41 @@ func TestBrokerCloseReportsAnUnreturnedReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBlockBrokerGetBlockOwnsSliceWhileReadRangeSharesImmutableCallData(t *testing.T) {
+	descriptor := transferDescriptor(t, 1)
+	expected := transferRecord(t, descriptor, 0)
+	want := expected.Data()
+	lane := &countingLane{records: map[uint64]records.BlockRecord{0: expected}}
+	limit := uint64(catalog.MinChunkSize) * 4
+	broker, lanes, _, lease, budget := newBrokerFixture(t, 1, lane, limit, limit)
+	defer lanes.Close()
+
+	got, err := broker.GetBlock(t.Context(), lease, descriptor, 0)
+	if err != nil {
+		t.Fatalf("GetBlock: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Fatal("GetBlock returned unexpected bytes")
+	}
+	// Mutating the slice returned by GetBlock must not corrupt cached bytes.
+	got[0] ^= 0xff
+
+	var readOut []byte
+	if err := broker.ReadRange(t.Context(), lease, descriptor, content.Range{End: descriptor.ExactSize()},
+		RangeSinkFunc(func(_ context.Context, _ uint64, data []byte) error {
+			readOut = append(readOut, data...)
+			return nil
+		})); err != nil {
+		t.Fatalf("ReadRange: %v", err)
+	}
+	if string(readOut) != string(want) {
+		t.Fatal("mutating GetBlock result corrupted subsequent ReadRange")
+	}
+	if err := broker.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := budget.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
