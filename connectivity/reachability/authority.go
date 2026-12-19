@@ -173,10 +173,8 @@ func (a *Authority) Facts() []Fact {
 //
 // When onLeaseReady is non-nil, it is invoked outside the state lock as soon as
 // a lease is created or changes its external endpoint, without waiting for
-// slower sibling gateways in the same pass. Reconcile returns true when at
-// least one still-needed resource failed a gateway step and has another
-// fallback gateway ready to try immediately.
-func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) bool {
+// slower sibling gateways in the same pass.
+func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) ReconcileResult {
 	a.maintenance.Lock()
 	defer a.maintenance.Unlock()
 	a.mu.Lock()
@@ -197,17 +195,17 @@ func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) bool
 		keys = append(keys, key)
 	}
 	a.mu.Unlock()
-	var moreFallback atomic.Bool
+	var fallbackPending atomic.Bool
 	var workers sync.WaitGroup
 	for _, key := range keys {
 		workers.Go(func() {
 			if a.reconcileResource(ctx, key, onLeaseReady) {
-				moreFallback.Store(true)
+				fallbackPending.Store(true)
 			}
 		})
 	}
 	workers.Wait()
-	return moreFallback.Load()
+	return ReconcileResult{FallbackPending: fallbackPending.Load()}
 }
 func (a *Authority) reconcileResource(ctx context.Context, key resourceKey, onLeaseReady func(Fact)) bool {
 	a.mu.Lock()

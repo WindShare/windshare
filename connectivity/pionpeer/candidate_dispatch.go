@@ -22,6 +22,7 @@ type candidateDispatch struct {
 	supplementalStopped  bool
 	refreshQueued        bool
 	hosts                map[hostEndpoint]pion.ICECandidate
+	hostsComplete        bool
 	supplementalSeen     map[MappedEndpoint]bool
 	admittedMappings     []MappedEndpoint
 }
@@ -131,6 +132,7 @@ func (d *candidateDispatch) close() {
 	d.supplementalStopped = true
 	d.supplementalCallback = nil
 	d.hosts = nil
+	d.hostsComplete = false
 	d.supplementalSeen = nil
 	d.refreshQueued = false
 	d.mu.Unlock()

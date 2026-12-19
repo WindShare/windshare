@@ -194,7 +194,7 @@ func (n *NativePeerConnectivity) SetDemand(session [16]byte, path v2signal.PeerP
 		if !resources.direct {
 			resources.refreshMappingsLocked()
 		}
-		n.wakeMaintenanceLocked()
+		n.wakeMaintenance()
 	}
 	return resources.changes, nil
 }
@@ -332,18 +332,18 @@ func (n *NativePeerConnectivity) refreshUnavailable() {
 	}
 }
 
-func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) bool {
+func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) reachability.ReconcileResult {
 	n.mu.Lock()
 	authority := n.config.Reachability
 	n.mu.Unlock()
-	moreFallback := false
+	var result reachability.ReconcileResult
 	if authority != nil {
-		moreFallback = authority.Reconcile(ctx, n.mappingAvailable)
+		result = authority.Reconcile(ctx, n.mappingAvailable)
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed {
-		return false
+		return reachability.ReconcileResult{}
 	}
 	for key, path := range n.paths {
 		mapped := n.hasMappingLocked(path)
@@ -352,7 +352,7 @@ func (n *NativePeerConnectivity) reconcileReachability(ctx context.Context) bool
 		}
 		path.mapped = mapped
 	}
-	return moreFallback
+	return result
 }
 func notify(path *pathResources, change Change) {
 	select {

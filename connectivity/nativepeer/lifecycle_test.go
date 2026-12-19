@@ -659,7 +659,7 @@ func TestNetworkChangeCancelsInFlightAttemptWhileGatewayReconcileBlocks(t *testi
 
 	// Trigger gateway reconciliation immediately without waiting for the 1s tick.
 	native.mu.Lock()
-	native.wakeMaintenanceLocked()
+	native.wakeMaintenance()
 	native.mu.Unlock()
 
 	select {
@@ -750,7 +750,7 @@ func TestRetainMaintenanceReconcilesMappingAsynchronously(t *testing.T) {
 	release := native.RetainMaintenance()
 	defer release()
 	native.mu.Lock()
-	native.wakeMaintenanceLocked()
+	native.wakeMaintenance()
 	native.mu.Unlock()
 
 	select {

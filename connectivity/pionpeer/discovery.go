@@ -35,6 +35,9 @@ func (s *candidateSubscription) handle(event candidateEvent) {
 		s.recordProbe(event.probe)
 	case pionGatheringEnded:
 		s.pionEnded = true
+		// Mark gathered host sockets complete before reconciling mappings so
+		// earlier mid-gathering refreshes do not misreport pending sockets.
+		s.connection.markSupplementalHostsComplete()
 		// Cover a gateway reply before callback installation or before its
 		// matching host arrived, without waiting on any outstanding STUN probe.
 		s.connection.refreshMappings()

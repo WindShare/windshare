@@ -191,7 +191,7 @@ func TestMaintenanceAdvancesMultiGatewayFallbackWithoutTickerDelay(t *testing.T)
 	stopMaint := h.native.RetainMaintenance()
 	defer stopMaint()
 	start := time.Now()
-	h.native.wakeMaintenanceLocked()
+	h.native.wakeMaintenance()
 	select {
 	case change := <-changes:
 		if !change.MappingReady {

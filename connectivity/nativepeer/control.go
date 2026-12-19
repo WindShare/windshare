@@ -59,7 +59,7 @@ func (n *NativePeerConnectivity) ApplyControl(session [16]byte, body []byte) (pr
 			if !path.direct {
 				path.refreshMappingsLocked()
 			}
-			n.wakeMaintenanceLocked()
+			n.wakeMaintenance()
 		}
 	case protocolsession.PeerPathRevoke:
 		path.remoteDemand = true
@@ -236,8 +236,8 @@ func (n *NativePeerConnectivity) runReachabilityReconciler(ctx context.Context, 
 			// Advance multi-gateway fallback (e.g. PCP -> NAT-PMP -> UPnP)
 			// through the maintenance loop without waiting an idle ticker
 			// interval between failed gateway probes.
-			if n.reconcileReachability(ctx) && ctx.Err() == nil {
-				n.wakeMaintenanceLocked()
+			if n.reconcileReachability(ctx).FallbackPending && ctx.Err() == nil {
+				n.wakeMaintenance()
 			}
 		}
 	}
@@ -254,7 +254,7 @@ func (n *NativePeerConnectivity) hasActiveMaintenance() bool {
 	return false
 }
 
-func (n *NativePeerConnectivity) wakeMaintenanceLocked() {
+func (n *NativePeerConnectivity) wakeMaintenance() {
 	select {
 	case n.maintWake <- struct{}{}:
 	default:

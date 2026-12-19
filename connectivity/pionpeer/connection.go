@@ -117,6 +117,7 @@ type Connection struct {
 	mux         hoststun.Binding
 	candidateMu sync.Mutex
 	candidates  candidateDispatch
+	tcpDisabled bool
 	closed      bool
 	closeOnce   sync.Once
 	closeErr    error
@@ -171,7 +172,7 @@ func NewPeerConnection(configuration pion.Configuration, request AttemptConfig) 
 	// Pion opens separate ephemeral sockets for discovery URLs. The leased mux owns STUN.
 	configuration.ICEServers = nil
 	configuration.ICETransportPolicy = pion.ICETransportPolicyAll
-	connection := &Connection{lease: lease, release: release, request: request, mapped: mapped, mux: mux}
+	connection := &Connection{lease: lease, release: release, request: request, mapped: mapped, mux: mux, tcpDisabled: len(tcpEndpoints) == 0}
 	settings.LoggerFactory = providerLoggerFactory{LoggerFactory: logging.NewDefaultLoggerFactory(), observe: connection.observeDiagnostic}
 	pc, err := pion.NewAPI(pion.WithSettingEngine(settings)).NewPeerConnection(configuration)
 	if err != nil {
@@ -241,7 +242,7 @@ func localEndpointFilter(endpoints []netip.AddrPort) func(net.IP) bool {
 func (c *Connection) LocalDescription() *pion.SessionDescription {
 	description := c.PeerConnection.LocalDescription()
 	hasSTUN := c.mux != nil && len(c.request.ICE.DiscoveryServers()) != 0
-	if description == nil || (len(c.mapped) == 0 && !hasSTUN && c.request.CurrentMappings == nil) {
+	if description == nil || (len(c.mapped) == 0 && !hasSTUN && !c.hasSupplementalConsumer()) {
 		return description
 	}
 	return &pion.SessionDescription{

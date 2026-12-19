@@ -283,3 +283,145 @@ func TestSupplementalCallbackInstalledAfterGatheringReceivesReadyMappings(t *tes
 		}
 	})
 }
+
+func TestMidGatheringRefreshDefersPendingHostsAndSkipsDisabledTCP(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := lifecyclePeer(t, nil)
+		udp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: netip.MustParseAddrPort("203.0.113.1:4000"), Protocol: "udp"}
+		tcp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2001"), External: netip.MustParseAddrPort("203.0.113.1:5000"), Protocol: "tcp"}
+		peer.request.CurrentMappings = func() []MappedEndpoint { return []MappedEndpoint{udp, tcp} }
+		var rejected int
+		peer.request.Observe = func(e Event) {
+			if e.Milestone == SupplementalMappingRejected {
+				rejected++
+			}
+		}
+		var got []uint16
+		peer.OnICECandidate(func(*pion.ICECandidate) {})
+		peer.OnSupplementalCandidate(func(c *pion.ICECandidate) { got = append(got, c.Port) })
+
+		// Only the UDP host has arrived; refreshing now must emit UDP immediately
+		// without falsely rejecting the pending passive TCP host.
+		peer.candidates.receive(lifecycleHost(2000))
+		synctest.Wait()
+		peer.RefreshMappings()
+		synctest.Wait()
+		if !slices.Equal(got, []uint16{4000}) || rejected != 0 {
+			t.Fatalf("mid-gathering refresh misbehaved: got=%v rejected=%d", got, rejected)
+		}
+
+		// Once the passive TCP host arrives and gathering ends, TCP is delivered cleanly.
+		listener := lifecycleHost(2001)
+		listener.Protocol, listener.TCPType = pion.ICEProtocolTCP, "passive"
+		peer.candidates.receive(listener)
+		peer.candidates.receive(nil)
+		synctest.Wait()
+		if !slices.Equal(got, []uint16{4000, 5000}) || rejected != 0 {
+			t.Fatalf("post-gathering reconciliation failed: got=%v rejected=%d", got, rejected)
+		}
+
+		// Disabled TCP skips supplemental TCP mappings without emitting rejections.
+		tcpOff := lifecyclePeer(t, nil)
+		tcpOff.tcpDisabled = true
+		tcpOff.request.CurrentMappings = func() []MappedEndpoint { return []MappedEndpoint{tcp} }
+		var tcpOffRejected, tcpOffGot int
+		tcpOff.request.Observe = func(e Event) {
+			if e.Milestone == SupplementalMappingRejected {
+				tcpOffRejected++
+			}
+		}
+		tcpOff.OnICECandidate(func(*pion.ICECandidate) {})
+		tcpOff.OnSupplementalCandidate(func(*pion.ICECandidate) { tcpOffGot++ })
+		tcpOff.candidates.receive(lifecycleHost(2000))
+		tcpOff.candidates.receive(nil)
+		synctest.Wait()
+		if tcpOffGot != 0 || tcpOffRejected != 0 {
+			t.Fatalf("disabled TCP emitted or rejected supplemental TCP mapping: got=%d rejected=%d", tcpOffGot, tcpOffRejected)
+		}
+	})
+}
+
+func TestLocalDescriptionRequiresSupplementalConsumerToStripEndOfCandidates(t *testing.T) {
+	authority := socketauthority.New(socketauthority.Config{})
+	t.Cleanup(func() { _ = authority.Close() })
+	lease := testLease(t, authority, 1, "127.0.0.1")
+	conn, err := NewPeerConnection(pion.Configuration{}, AttemptConfig{
+		ProtocolSessionID:   lease.SessionID(),
+		NetworkGenerationID: lease.GenerationID(),
+		PeerPathID:          lease.PathID(),
+		SocketLease:         lease,
+		allowLoopback:       true,
+		CurrentMappings:     func() []MappedEndpoint { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.CreateDataChannel("sdp", nil); err != nil {
+		t.Fatal(err)
+	}
+	offer, err := conn.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := pion.GatheringCompletePromise(conn.PeerConnection)
+	if err := conn.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	await(t, gathered)
+	if !strings.Contains(conn.LocalDescription().SDP, "a=end-of-candidates") {
+		t.Fatal("LocalDescription stripped a=end-of-candidates without a supplemental consumer")
+	}
+	conn.OnSupplementalCandidate(func(*pion.ICECandidate) {})
+	if strings.Contains(conn.LocalDescription().SDP, "a=end-of-candidates") {
+		t.Fatal("LocalDescription kept a=end-of-candidates with an active supplemental consumer")
+	}
+	conn.stopSupplementalMappings(supplementalStopReasonSelectedPair)
+	if !strings.Contains(conn.LocalDescription().SDP, "a=end-of-candidates") {
+		t.Fatal("LocalDescription stripped a=end-of-candidates after supplemental mappings stopped")
+	}
+}
+
+func TestStopDuringSupplementalObservationSuppressesCallbackAndOrdersProviderClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := lifecyclePeer(t, nil)
+		udp := MappedEndpoint{Local: netip.MustParseAddrPort("192.0.2.2:2000"), External: netip.MustParseAddrPort("203.0.113.1:4000"), Protocol: "udp"}
+		peer.request.CurrentMappings = func() []MappedEndpoint { return []MappedEndpoint{udp} }
+		var milestones []string
+		peer.request.Observe = func(e Event) {
+			milestones = append(milestones, e.Milestone)
+			if e.Milestone == "candidate" && e.Candidate != nil && e.Candidate.Origin == "mapped" {
+				// Stop supplemental delivery and close while observing the mapped candidate:
+				// ProviderClosed must wait until the active observation unwinds.
+				peer.stopSupplementalMappings(supplementalStopReasonSelectedPair)
+				_ = peer.Close()
+			}
+		}
+		var delivered int
+		peer.OnICECandidate(func(*pion.ICECandidate) {})
+		peer.OnSupplementalCandidate(func(*pion.ICECandidate) { delivered++ })
+		peer.candidates.receive(lifecycleHost(2000))
+		peer.candidates.receive(nil)
+		synctest.Wait()
+		if delivered != 0 {
+			t.Fatalf("supplemental callback fired after stop during observation: %d", delivered)
+		}
+		closedIdx := slices.Index(milestones, SupplementalMappingClosed)
+		providerClosedIdx := slices.Index(milestones, ProviderClosed)
+		if closedIdx < 0 || providerClosedIdx < 0 || providerClosedIdx < closedIdx {
+			t.Fatalf("unexpected terminal milestone order: %v", milestones)
+		}
+		// Stopped connection must never admit further mappings into admittedMappings.
+		extra := MappedEndpoint{Local: udp.Local, External: netip.MustParseAddrPort("203.0.113.1:4001"), Protocol: "udp"}
+		cand, ok := synthesizeMappedCandidate(extra, "", 0)
+		if !ok {
+			t.Fatal("failed to synthesize candidate")
+		}
+		if peer.deliverSupplementalMapping(extra, cand) {
+			t.Fatal("deliverSupplementalMapping succeeded after stop")
+		}
+		if peer.IsMappedCandidate(cand.ToJSON().Candidate) {
+			t.Fatal("unobserved mapping leaked into admittedMappings after stop")
+		}
+	})
+}

@@ -72,6 +72,28 @@ func (c *Connection) recordSupplementalHost(key hostEndpoint, host pion.ICECandi
 	d.mu.Unlock()
 }
 
+func (c *Connection) markSupplementalHostsComplete() {
+	if c.request.CurrentMappings == nil {
+		return
+	}
+	d := &c.candidates
+	d.mu.Lock()
+	if !d.supplementalStopped {
+		d.hostsComplete = true
+	}
+	d.mu.Unlock()
+}
+
+func (c *Connection) hasSupplementalConsumer() bool {
+	if c.request.CurrentMappings == nil {
+		return false
+	}
+	d := &c.candidates
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.current != nil && !d.supplementalStopped && d.supplementalCallback != nil
+}
+
 // claimInitialMapping prevents an initial or STUN-discovered mapping from
 // duplicating an already-emitted supplemental mapping, and records it so a
 // later gateway refresh will not re-emit the same translation.
@@ -118,6 +140,11 @@ func (c *Connection) refreshMappings() {
 			}
 			continue
 		}
+		// Match mapAttemptEndpoints: optional passive TCP may be disabled on
+		// this connection even when the path lease carries TCP endpoints.
+		if normalized.Protocol == "tcp" && c.tcpDisabled {
+			continue
+		}
 		if reason, stopped := c.supplementalStopReason(); stopped {
 			c.stopSupplementalMappings(reason)
 			return
@@ -136,12 +163,8 @@ func (c *Connection) refreshMappings() {
 		if !ok {
 			continue
 		}
-		callback, admitted := c.admitSupplementalMapping(normalized)
-		if !admitted {
+		if !c.deliverSupplementalMapping(normalized, candidate) {
 			return
-		}
-		if c.candidates.observeSupplemental(func() { c.observeCandidate(candidate) }) {
-			callback(candidate)
 		}
 	}
 }
@@ -162,7 +185,9 @@ func (c *Connection) prepareSupplementalEmission(mapping MappedEndpoint) (pion.I
 	}
 	host, ok := d.hosts[hostEndpoint{mapping.Local, mapping.Protocol}]
 	if !ok {
-		return pion.ICECandidate{}, false, true
+		// While Pion is still gathering host candidates, a sibling socket may
+		// simply not have arrived yet; pionGatheringEnded reconciles once complete.
+		return pion.ICECandidate{}, false, d.hostsComplete
 	}
 	if d.alreadyEmittedMappingLocked(mapping) {
 		return pion.ICECandidate{}, false, false
@@ -170,12 +195,19 @@ func (c *Connection) prepareSupplementalEmission(mapping MappedEndpoint) (pion.I
 	return host, true, false
 }
 
-func (c *Connection) admitSupplementalMapping(mapping MappedEndpoint) (func(*pion.ICECandidate), bool) {
+// deliverSupplementalMapping commits mapped provenance and reserves observation
+// ownership under one lock so stopSupplementalMappings/Close cannot leave an
+// unobserved mapping recorded in admittedMappings.
+func (c *Connection) deliverSupplementalMapping(mapping MappedEndpoint, candidate *pion.ICECandidate) bool {
 	d := &c.candidates
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.current == nil || d.supplementalStopped || d.supplementalCallback == nil || d.alreadyEmittedMappingLocked(mapping) {
-		return nil, false
+	if d.current == nil || d.supplementalStopped || d.supplementalCallback == nil {
+		d.mu.Unlock()
+		return false
+	}
+	if d.alreadyEmittedMappingLocked(mapping) {
+		d.mu.Unlock()
+		return true
 	}
 	if d.supplementalSeen == nil {
 		d.supplementalSeen = make(map[MappedEndpoint]bool)
@@ -184,7 +216,23 @@ func (c *Connection) admitSupplementalMapping(mapping MappedEndpoint) (func(*pio
 	// Retain admitted mappings for the lifetime of Connection so IsMappedCandidate
 	// stays consistent after nomination, matching initial MappedEndpoints.
 	d.admittedMappings = append(d.admittedMappings, mapping)
-	return d.supplementalCallback, true
+	callback := d.supplementalCallback
+	d.observing++
+	d.mu.Unlock()
+
+	c.observeCandidate(candidate)
+
+	d.mu.Lock()
+	active := d.current != nil && !d.supplementalStopped
+	after := d.finishObservationLocked()
+	d.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	if active {
+		callback(candidate)
+	}
+	return active
 }
 
 func (c *Connection) supplementalStopReason() (string, bool) {
@@ -221,6 +269,7 @@ func (c *Connection) stopSupplementalMappings(reason string) {
 	d.supplementalStopped = true
 	d.supplementalCallback = nil
 	d.hosts = nil
+	d.hostsComplete = false
 	d.supplementalSeen = nil
 	d.refreshQueued = false
 	d.observing++

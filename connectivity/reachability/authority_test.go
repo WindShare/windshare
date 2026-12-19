@@ -177,13 +177,13 @@ func TestInvalidLeaseFallbackAndDemandLimits(t *testing.T) {
 	}
 	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
-	if !a.Reconcile(context.Background(), nil) {
+	if !a.Reconcile(context.Background(), nil).FallbackPending {
 		t.Fatal("failed gateway with remaining fallback did not report follow-up work")
 	}
 	if bad.deletes != 1 || good.creates != 0 {
 		t.Fatal("fallback monopolized a maintenance pass")
 	}
-	if a.Reconcile(context.Background(), nil) {
+	if a.Reconcile(context.Background(), nil).FallbackPending {
 		t.Fatal("settled resource requested another immediate fallback pass")
 	}
 	if good.creates != 1 {
