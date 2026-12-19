@@ -139,25 +139,39 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     /// # Errors
-    /// The delivered code must match the current challenge for this account and address,
-    /// and the canonical mailbox cannot already belong to another account.
+    /// A change requires a supported recipient, a current proof for this account
+    /// and address, and a mailbox that does not belong to another account.
     pub fn confirm_email(
         &mut self,
         secret: &str,
-        address: Mailbox,
+        address: &str,
         challenge: &str,
         code: &str,
+        extra_domains: &[String],
     ) -> Result<Profile> {
         let (credential, mut account) = self.authenticate(secret)?;
-        let address = address.into_address();
+        let recipient = mailbox::Recipient::parse(address)?;
+        let address = recipient.address();
+        // A retry after a lost response only reads the committed profile. An alias
+        // with the same owner still changes the delivery address and needs a proof.
         if account
             .profile
             .email
             .as_ref()
             .is_some_and(|bound| bound.as_str() == address)
         {
+            tracing::debug!(event = "profile_email_already_bound", account = ?account.id,
+                credential = ?credential.id, revision = account.profile.revision);
             return Ok(account.profile.into());
         }
+        // Do not release the old recovery address for an unsupported replacement.
+        // Leave the code usable if support returns before it expires.
+        recipient
+            .require_supported(extra_domains)
+            .inspect_err(|_| {
+                tracing::debug!(event = "profile_email_domain_unsupported", account = ?account.id,
+                credential = ?credential.id, revision = account.profile.revision);
+            })?;
         // Verify ownership of the mailbox before checking uniqueness so unverified
         // callers cannot probe whether an address is bound to another account.
         let verified =

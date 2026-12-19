@@ -159,54 +159,54 @@ fn only_the_current_code_for_the_target_account_and_new_mailbox_can_replace_emai
     let other = setup_secret(2);
     authority.register("one", registration(1)).unwrap();
     authority.register("two", registration(2)).unwrap();
-    let original = || Mailbox::parse("alice@qq.com").unwrap();
-    let next = || Mailbox::parse("alice@163.com").unwrap();
-    let send = |authority: &mut Authority<Memory, Clock>, source: &str, email: Mailbox| {
+    let original = Mailbox::parse("alice@qq.com").unwrap();
+    let next = Mailbox::parse("alice@163.com").unwrap();
+    let send = |authority: &mut Authority<Memory, Clock>, source: &str, email: &Mailbox| {
         authority
-            .deliver_email(source, profile_email(&first), &email)
+            .deliver_email(source, profile_email(&first), email)
             .unwrap()
     };
-    let code = send(&mut authority, "one", original());
+    let code = send(&mut authority, "one", &original);
     assert!(
         authority
-            .confirm_email(&other, original(), &code.0.id, &code.1)
+            .confirm_email(&other, original.as_str(), &code.0.id, &code.1, &[])
             .is_err()
     );
     assert!(
         authority
-            .confirm_email(&first, next(), &code.0.id, &code.1)
+            .confirm_email(&first, next.as_str(), &code.0.id, &code.1, &[])
             .is_err()
     );
     let verified = authority
-        .confirm_email(&first, original(), &code.0.id, &code.1)
+        .confirm_email(&first, original.as_str(), &code.0.id, &code.1, &[])
         .unwrap();
     assert_eq!(verified.email.as_deref(), Some("alice@qq.com"));
     assert_eq!(
         authority
-            .confirm_email(&first, original(), &code.0.id, &code.1)
+            .confirm_email(&first, original.as_str(), &code.0.id, &code.1, &[])
             .unwrap(),
         verified
     );
-    let stale = send(&mut authority, "one", next());
-    let fresh = send(&mut authority, "one", next());
+    let stale = send(&mut authority, "one", &next);
+    let fresh = send(&mut authority, "one", &next);
     assert!(stale.0.delivery_revision.unwrap() > code.0.delivery_revision.unwrap());
     assert!(fresh.0.delivery_revision.unwrap() > stale.0.delivery_revision.unwrap());
     assert!(matches!(
         authority
-            .confirm_email(&first, next(), &stale.0.id, &stale.1)
+            .confirm_email(&first, next.as_str(), &stale.0.id, &stale.1, &[])
             .unwrap_err()
             .downcast_ref::<Fault>(),
         Some(Fault::EmailCodeRejected)
     ));
     assert_eq!(authority.refresh(&first).unwrap().profile, verified);
     let changed = authority
-        .confirm_email(&first, next(), &fresh.0.id, &fresh.1)
+        .confirm_email(&first, next.as_str(), &fresh.0.id, &fresh.1, &[])
         .unwrap();
     assert_eq!(changed.email.as_deref(), Some("alice@163.com"));
     assert_eq!(changed.revision, verified.revision + 1);
     assert!(
         authority
-            .confirm_email(&first, original(), &code.0.id, &code.1)
+            .confirm_email(&first, original.as_str(), &code.0.id, &code.1, &[])
             .is_err()
     );
     assert!(authority.refresh(&other).unwrap().profile.email.is_none());
@@ -280,11 +280,11 @@ fn registration_codes_cannot_edit_profiles_and_expired_or_exhausted_codes_cannot
     let mut authority = fixture();
     let secret = setup_secret(1);
     authority.register("one", registration(1)).unwrap();
-    let address = || Mailbox::parse("alice@gmail.com").unwrap();
+    let address = Mailbox::parse("alice@gmail.com").unwrap();
     // Registration mail is refused until the active registration mode requires email.
     assert!(matches!(
         authority
-            .deliver_email("one", registration_email(&registration(2)), &address())
+            .deliver_email("one", registration_email(&registration(2)), &address)
             .unwrap_err()
             .downcast_ref::<Fault>(),
         Some(Fault::Denied { reason }) if reason == "email_registration_disabled"
@@ -295,36 +295,42 @@ fn registration_codes_cannot_edit_profiles_and_expired_or_exhausted_codes_cannot
     // An already-registered setup secret cannot request registration mail.
     assert!(matches!(
         authority
-            .deliver_email("one", registration_email(&registration(1)), &address())
+            .deliver_email("one", registration_email(&registration(1)), &address)
             .unwrap_err()
             .downcast_ref::<Fault>(),
         Some(Fault::RegistrationIssued)
     ));
     let admission = authority
-        .deliver_email("one", registration_email(&registration(2)), &address())
+        .deliver_email("one", registration_email(&registration(2)), &address)
         .unwrap();
     assert_eq!(admission.1.len(), 6);
     assert!(admission.1.bytes().all(|byte| byte.is_ascii_digit()));
     assert!(
         authority
-            .confirm_email(&secret, address(), &admission.0.id, &admission.1)
+            .confirm_email(
+                &secret,
+                address.as_str(),
+                &admission.0.id,
+                &admission.1,
+                &[]
+            )
             .is_err()
     );
     let expired = authority
-        .deliver_email("one", profile_email(&secret), &address())
+        .deliver_email("one", profile_email(&secret), &address)
         .unwrap();
     authority.environment.now = expired.0.expires_at;
     assert!(
         authority
-            .confirm_email(&secret, address(), &expired.0.id, &expired.1)
+            .confirm_email(&secret, address.as_str(), &expired.0.id, &expired.1, &[])
             .is_err()
     );
     let code = authority
-        .deliver_email("one", profile_email(&secret), &address())
+        .deliver_email("one", profile_email(&secret), &address)
         .unwrap();
     for attempt in 1..=ATTEMPT_LIMIT {
         let fault = authority
-            .confirm_email(&secret, address(), &code.0.id, "wrong")
+            .confirm_email(&secret, address.as_str(), &code.0.id, "wrong", &[])
             .unwrap_err()
             .downcast::<Fault>()
             .unwrap();
@@ -336,14 +342,14 @@ fn registration_codes_cannot_edit_profiles_and_expired_or_exhausted_codes_cannot
     }
     assert!(
         authority
-            .confirm_email(&secret, address(), &code.0.id, &code.1)
+            .confirm_email(&secret, address.as_str(), &code.0.id, &code.1, &[])
             .is_err()
     );
     let id = authority.refresh(&secret).unwrap().credential;
     authority.revoke_credential("source", &secret, id).unwrap();
     assert!(
         authority
-            .deliver_email("one", profile_email(&secret), &address())
+            .deliver_email("one", profile_email(&secret), &address)
             .is_err()
     );
     assert!(authority.set_nickname(&secret, "wind").is_err());
@@ -494,7 +500,13 @@ fn canonical_email_uniqueness_protects_profiles_and_releases_moved_addresses() {
         .deliver_email("one", profile_email(&first), &gmail)
         .unwrap();
     authority
-        .confirm_email(&first, gmail, &challenge.id, &format!("  {code}\n"))
+        .confirm_email(
+            &first,
+            gmail.as_str(),
+            &challenge.id,
+            &format!("  {code}\n"),
+            &[],
+        )
         .unwrap();
 
     // Account 2 cannot enumerate or claim an alias of Account 1's canonical mailbox.
@@ -504,14 +516,14 @@ fn canonical_email_uniqueness_protects_profiles_and_releases_moved_addresses() {
         .unwrap();
     assert!(matches!(
         authority
-            .confirm_email(&second, alias.clone(), &dup_challenge.id, "000000")
+            .confirm_email(&second, alias.as_str(), &dup_challenge.id, "000000", &[])
             .unwrap_err()
             .downcast_ref::<Fault>(),
         Some(Fault::EmailCodeIncorrect)
     ));
     assert!(matches!(
         authority
-            .confirm_email(&second, alias, &dup_challenge.id, &dup_code)
+            .confirm_email(&second, alias.as_str(), &dup_challenge.id, &dup_code, &[])
             .unwrap_err()
             .downcast_ref::<Fault>(),
         Some(Fault::Denied { reason }) if reason == "email_taken"
@@ -524,7 +536,13 @@ fn canonical_email_uniqueness_protects_profiles_and_releases_moved_addresses() {
         .deliver_email("one", profile_email(&first), &self_variant)
         .unwrap();
     let updated = authority
-        .confirm_email(&first, self_variant, &var_challenge.id, &var_code)
+        .confirm_email(
+            &first,
+            self_variant.as_str(),
+            &var_challenge.id,
+            &var_code,
+            &[],
+        )
         .unwrap();
     assert_eq!(updated.email.as_deref(), Some("Alice+desk@gmail.com"));
 
@@ -533,7 +551,7 @@ fn canonical_email_uniqueness_protects_profiles_and_releases_moved_addresses() {
         .deliver_email("one", profile_email(&first), &moved)
         .unwrap();
     authority
-        .confirm_email(&first, moved, &move_challenge.id, &move_code)
+        .confirm_email(&first, moved.as_str(), &move_challenge.id, &move_code, &[])
         .unwrap();
     authority.environment.now += 600;
     let reclaim = Mailbox::parse("alice@gmail.com").unwrap();
@@ -541,7 +559,13 @@ fn canonical_email_uniqueness_protects_profiles_and_releases_moved_addresses() {
         .deliver_email("two", profile_email(&second), &reclaim)
         .unwrap();
     let claimed = authority
-        .confirm_email(&second, reclaim, &reclaim_challenge.id, &reclaim_code)
+        .confirm_email(
+            &second,
+            reclaim.as_str(),
+            &reclaim_challenge.id,
+            &reclaim_code,
+            &[],
+        )
         .unwrap();
     assert_eq!(claimed.email.as_deref(), Some("alice@gmail.com"));
 }
@@ -577,6 +601,61 @@ fn verified_email_registration(
         challenge: challenge.id,
         solution: format!(" {code} "),
     }
+}
+
+#[test]
+fn domain_removal_preserves_recovery_and_only_allows_exact_binding_retries() {
+    let mut authority = email_registration_authority();
+    let secret = setup_secret(1);
+    let old = "alice@qq.com";
+    let registration = verified_email_registration(&mut authority, "home", 1, old, &[]);
+    let original = authority.register("home", registration).unwrap();
+
+    let domains = Mailbox::parse_extra_domains("pm.me");
+    let next = "Alice+work@pm.me";
+    let (_, delivery) = authority
+        .prepare_email("office", profile_email(&secret), next, &domains)
+        .unwrap();
+    let code = delivery.code().to_owned();
+    let proof = delivery
+        .accepted(&mut authority.store, authority.environment.now())
+        .unwrap();
+    assert!(matches!(
+        authority
+            .confirm_email(&secret, next, &proof.id, &code, &[])
+            .unwrap_err()
+            .downcast_ref::<Fault>(),
+        Some(Fault::UnsupportedEmail)
+    ));
+    assert_eq!(
+        authority.refresh(&secret).unwrap().profile,
+        original.profile
+    );
+    let recovery = verified_email_registration(&mut authority, "phone", 2, old, &[]);
+    assert_eq!(
+        authority.register("phone", recovery).unwrap().account,
+        original.account
+    );
+
+    let updated = authority
+        .confirm_email(&secret, next, &proof.id, &code, &domains)
+        .unwrap();
+    assert_eq!(updated.revision, original.profile.revision + 1);
+    assert_eq!(
+        authority
+            .confirm_email(&secret, " Alice+work@PM.ME ", &proof.id, &code, &[])
+            .unwrap(),
+        updated
+    );
+    // The alias has the same ownership key but would replace the delivery address.
+    assert!(matches!(
+        authority
+            .confirm_email(&secret, "alice@pm.me", &proof.id, &code, &[])
+            .unwrap_err()
+            .downcast_ref::<Fault>(),
+        Some(Fault::UnsupportedEmail)
+    ));
+    assert_eq!(authority.refresh(&secret).unwrap().profile, updated);
 }
 
 #[test]
@@ -642,7 +721,7 @@ fn optional_proton_domains_keep_separate_accounts_and_recipient_limits() {
         .deliver_email("office", profile_email(&secret), &next)
         .unwrap();
     authority
-        .confirm_email(&secret, next, &challenge.id, &code)
+        .confirm_email(&secret, next.as_str(), &challenge.id, &code, &[])
         .unwrap();
     let mailbox = |address: &str| Mailbox::parse_with_extra_domains(address, &extra).unwrap();
     assert_eq!(
@@ -678,7 +757,7 @@ fn configured_domains_keep_distinct_recovery_addresses_and_release_the_exact_bin
         .deliver_email("office", profile_email(&secret), &next)
         .unwrap();
     authority
-        .confirm_email(&secret, next, &challenge.id, &code)
+        .confirm_email(&secret, next.as_str(), &challenge.id, &code, &[])
         .unwrap();
     let mailbox = |address: &str| Mailbox::parse_with_extra_domains(address, &extra).unwrap();
     assert_eq!(authority.email_owner(&mailbox(tagged)).unwrap(), None);
@@ -740,7 +819,7 @@ fn changing_email_releases_the_identity_recorded_at_verification() {
         .deliver_email("office", profile_email(&secret), &next)
         .unwrap();
     authority
-        .confirm_email(&secret, next, &challenge.id, &code)
+        .confirm_email(&secret, next.as_str(), &challenge.id, &code, &[])
         .unwrap();
 
     let released = verified_email_registration(&mut authority, "phone", 2, base, &extra);

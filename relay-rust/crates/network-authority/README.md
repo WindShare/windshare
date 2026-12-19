@@ -48,7 +48,9 @@ can apply source limits to original clients.
 
 Profile codes only require a configured sender. Registration codes require a fresh inbox check after switching senders or a confirmed plan, domain, sender or account block. **Policy** shows the active block separately from the last check and send failure. Delivery policy refusals, address suppressions, timeouts and temporary limits allow a retry without revalidation. Existing user codes remain valid.
 
-Registration and profile changes share the [recipient allowlist](src/profile/mailbox.rs) and delivery limits. Extend the list with comma-separated `EXTRA_EMAIL_DOMAINS`. Six-digit codes expire after 15 minutes. Verifying a known mailbox at registration restores its account on the new device, preserving allowance and blocks.
+Registration and profile changes share the [recipient allowlist](src/profile/mailbox.rs) and delivery limits. Extend the list with comma-separated `EXTRA_EMAIL_DOMAINS`. Removing a domain blocks new codes and pending email changes to that domain. Existing registration codes and retries of completed changes still work.
+
+Six-digit codes expire after 15 minutes. Verifying a known mailbox at registration restores its account on the new device, preserving allowance and blocks.
 
 Delivery preserves the local part as entered. Recovery and recipient limits ignore ASCII case. Built-in domains and explicitly enabled `pm.me` and `protonmail.ch` ignore `+tags`. Gmail and Googlemail share one domain and ignore dots. Proton ignores `.`, `-` and `_` within each domain. On other added domains, tags and punctuation distinguish accounts and delivery limits.
 

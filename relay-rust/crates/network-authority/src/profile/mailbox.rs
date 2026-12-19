@@ -11,17 +11,6 @@ enum DomainAdmission {
     OptIn,
 }
 
-impl DomainAdmission {
-    fn allows<S: AsRef<str>>(self, domain: &str, extra_domains: &[S]) -> bool {
-        match self {
-            Self::BuiltIn => true,
-            Self::OptIn => extra_domains
-                .iter()
-                .any(|extra| extra.as_ref().trim().eq_ignore_ascii_case(domain)),
-        }
-    }
-}
-
 enum IdentityRule {
     CaseInsensitive,
     PlusAlias,
@@ -68,6 +57,46 @@ impl IdentityRule {
     }
 }
 
+// An exact delivery address can identify a completed edit even when its domain
+// no longer accepts new bindings. Only issuance needs to derive an ownership key.
+pub(super) struct Recipient<'a> {
+    local: &'a str,
+    domain: String,
+    admission: DomainAdmission,
+    identity: IdentityRule,
+}
+
+impl<'a> Recipient<'a> {
+    pub(super) fn parse(input: &'a str) -> Result<Self, Fault> {
+        let (local, domain) = parse_syntax(input)?;
+        let (admission, identity) = domain_policy(&domain);
+        Ok(Self {
+            local,
+            domain,
+            admission,
+            identity,
+        })
+    }
+
+    pub(super) fn address(&self) -> String {
+        format!("{}@{}", self.local, self.domain)
+    }
+
+    pub(super) fn require_supported<S: AsRef<str>>(
+        &self,
+        extra_domains: &[S],
+    ) -> Result<(), Fault> {
+        match self.admission {
+            DomainAdmission::BuiltIn => Ok(()),
+            DomainAdmission::OptIn => extra_domains
+                .iter()
+                .any(|extra| extra.as_ref().trim().eq_ignore_ascii_case(&self.domain))
+                .then_some(())
+                .ok_or(Fault::UnsupportedEmail),
+        }
+    }
+}
+
 // Keep the identity used at verification with its delivery address. A later rule
 // change must not redirect cleanup to a different account index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,15 +119,13 @@ impl Mailbox {
         input: &str,
         extra_domains: &[S],
     ) -> Result<Self, Fault> {
-        let (local, domain) = parse_syntax(input)?;
-        let (admission, identity) = domain_policy(&domain);
-        if !admission.allows(&domain, extra_domains) {
-            return Err(Fault::UnsupportedEmail);
-        }
-        let canonical = identity.canonicalize(local, &domain);
+        let recipient = Recipient::parse(input)?;
+        recipient.require_supported(extra_domains)?;
         Ok(Self {
-            address: format!("{local}@{domain}"),
-            canonical,
+            address: recipient.address(),
+            canonical: recipient
+                .identity
+                .canonicalize(recipient.local, &recipient.domain),
         })
     }
 
