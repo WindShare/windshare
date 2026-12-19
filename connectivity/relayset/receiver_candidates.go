@@ -80,6 +80,10 @@ func (c receiverCandidates) canRefresh() bool {
 	return c.pending != nil && c.pending.Refresh != nil
 }
 
+func (c receiverCandidates) refreshDue() bool {
+	return c.canRefresh() && c.retryAt.IsZero()
+}
+
 // Other links can displace the last targeted directory result. Keep our
 // own deadline until it elapses or a new network or snapshot invalidates it.
 func (c receiverCandidates) nextWave(config ReceiverConfig) (receiverCandidates, error) {
@@ -102,10 +106,57 @@ func (receiver *Receiver) candidateSnapshot() receiverCandidates {
 	return receiver.candidates
 }
 
-func (receiver *Receiver) expandCandidates(before receiverCandidates) {
-	defer receiver.workers.Done()
-	// One refresh may serve many links and publish several snapshots. Keep
-	// one slot in the race until this link is complete or the pass ends.
+func (receiver *Receiver) expandCandidates(current receiverCandidates) {
+	if current.refreshDue() {
+		current = receiver.refreshCandidates(current)
+	}
+	for current.canRefresh() && receiver.waitForDiscovery(current) {
+		receiver.traceDiscoveryResumed(current)
+		next, err := receiver.updateCandidates(current)
+		if next.refreshDue() {
+			next = receiver.refreshCandidates(next)
+		} else {
+			receiver.finishInitial("", err)
+		}
+		current = next
+	}
+}
+
+// Only active discovery owns a slot. During backoff the last failed dial
+// must be free to end the wave and retry on its own schedule.
+func (receiver *Receiver) waitForDiscovery(current receiverCandidates) bool {
+	clock := receiver.config.Clock
+	if current.retryAt.IsZero() {
+		if current.pending.Changed == nil {
+			return false
+		}
+		// Another link may already be refreshing. Without an explicit retry
+		// deadline only a change can justify another lookup in this wave.
+		select {
+		case <-receiver.initialCtx.Done():
+			return false
+		case <-current.pending.Changed:
+		}
+	} else if err := clock.Wait(receiver.initialCtx, max(0, current.retryAt.Sub(clock.Now())), current.pending.Changed); err != nil {
+		return false
+	}
+
+	receiver.mu.Lock()
+	defer receiver.mu.Unlock()
+	select {
+	case <-receiver.ready:
+		return false
+	case <-receiver.initialCtx.Done():
+		return false
+	default:
+		receiver.remaining++
+		return true
+	}
+}
+
+func (receiver *Receiver) refreshCandidates(before receiverCandidates) receiverCandidates {
+	// A shared pass can publish several snapshots. Each batch can race the
+	// other dials immediately, even if another link keeps the pass alive.
 	ctx, cancel := context.WithCancel(receiver.ctx)
 	defer cancel()
 	done := make(chan error, 1)
@@ -121,30 +172,33 @@ func (receiver *Receiver) expandCandidates(before receiverCandidates) {
 		case <-before.pending.Changed:
 		case <-ctx.Done():
 			receiver.finishInitial("", ctx.Err())
-			return
+			return receiverCandidates{}
 		}
-		after, err := receiver.config.candidates()
+		after, err := receiver.updateCandidates(before)
 		if err != nil {
 			receiver.finishInitial("", errors.Join(refreshErr, err))
-			return
+			return receiverCandidates{}
 		}
-		receiver.admitNewCandidates(before, after)
 		if after.pending == nil {
 			receiver.finishInitial("", nil)
-			return
+			return after
 		}
 		if finished {
 			if refreshErr == nil {
 				refreshErr = after.pending.Cause
 			}
 			receiver.finishInitial("", refreshErr)
-			return
+			return after
 		}
 		before = after
 	}
 }
 
-func (receiver *Receiver) admitNewCandidates(before, after receiverCandidates) {
+func (receiver *Receiver) updateCandidates(before receiverCandidates) (receiverCandidates, error) {
+	after, err := receiver.config.candidates()
+	if err != nil {
+		return receiverCandidates{}, err
+	}
 	receiver.mu.Lock()
 	defer receiver.mu.Unlock()
 	receiver.candidates = after
@@ -158,6 +212,7 @@ func (receiver *Receiver) admitNewCandidates(before, after receiverCandidates) {
 		receiver.workers.Add(1)
 		go receiver.run(endpoint)
 	}
+	return after, nil
 }
 
 // Park only retries, preserving initial races and every admitted lane. Network

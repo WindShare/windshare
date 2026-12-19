@@ -167,10 +167,10 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	if config.recovery == nil {
 		config.recovery, _ = NewReceiverRecovery(ReceiverRecoveryOptions{Clock: config.Clock})
 	}
-	expand := candidates.canRefresh() && candidates.retryAt.IsZero()
+	refreshDue := candidates.refreshDue()
 	eligible, waveID, err := config.recovery.startWave(candidates)
 	receiver := &Receiver{config: config, shareID: share, waveID: waveID, candidates: candidates}
-	if err != nil && (!expand || isShareWideJoinTerminal(err)) {
+	if err != nil && (!refreshDue || isShareWideJoinTerminal(err)) {
 		receiver.traceSelection(false)
 		if candidates.pending != nil {
 			err = errors.Join(candidates.pending.Cause, err)
@@ -181,10 +181,11 @@ func newReceiver(ctx context.Context, config ReceiverConfig, candidates receiver
 	receiver.initialCtx, receiver.cancelInitial = context.WithCancelCause(receiver.ctx)
 	receiver.remaining = len(eligible)
 	receiver.ready = make(chan struct{})
-	if expand {
+	if refreshDue {
 		receiver.remaining++
-		receiver.workers.Add(1)
-		go receiver.expandCandidates(candidates)
+	}
+	if candidates.canRefresh() {
+		receiver.workers.Go(func() { receiver.expandCandidates(candidates) })
 	}
 	for _, url := range eligible {
 		receiver.workers.Add(1)
@@ -631,6 +632,7 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 	}
 	if receiver.remaining == 0 {
 		close(receiver.ready)
+		receiver.cancelInitial(nil)
 	}
 }
 

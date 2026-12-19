@@ -221,6 +221,71 @@ func TestIncompleteAliasSearchRetriesIndependentlyAndUsesNewSnapshot(t *testing.
 	})
 }
 
+func TestDeferredAliasJoinsMaintenanceWithoutExtendingItsDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		latency   time.Duration
+		wantReads int
+	}{
+		{"still cooling", time.Second / 2, 1},
+		{"deadline during maintenance", time.Second, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := signing()
+				old, fresh := f.aliasUpdate(t, "new")
+				start := time.Now()
+				cfg := f.config()
+				cfg.Now = func() time.Time { return f.now.Add(time.Since(start)) }
+				cfg.Mirrors = []string{"https://one.example", "https://two.example"}
+				maintenance := false
+				reads := 0
+				cfg.Fetch = func(req *http.Request) ([]byte, error) {
+					if !maintenance {
+						if req.URL.Host == "two.example" {
+							return nil, errors.New("offline")
+						}
+						return old, nil
+					}
+					reads++
+					if req.URL.Host == "one.example" {
+						time.Sleep(tc.latency)
+						return old, nil
+					}
+					return fresh, nil
+				}
+				d, err := New(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.Close()
+				synctest.Wait()
+				aliases := []string{"new"}
+				if err := d.RefreshAliases(t.Context(), aliases); err != nil {
+					t.Fatal(err)
+				}
+
+				// An unchanged revision leaves the deadline as the only reason to continue.
+				maintenance = true
+				done := make(chan error, 1)
+				go func() { done <- d.Refresh(t.Context()) }()
+				synctest.Wait()
+				if err := d.RefreshAliases(t.Context(), aliases); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				lookup := d.LookupAliases(aliases)
+				_, found := lookup.Snapshot.Resolve("new")
+				if reads != tc.wantReads || found != (tc.latency >= time.Second) || lookup.RetryAfter != time.Second-tc.latency {
+					t.Fatalf("reads=%d resolved=%v retry=%v", reads, found, lookup.RetryAfter)
+				}
+			})
+		})
+	}
+}
+
 func TestAliasRetryResetsWhenMirrorCoverageChanges(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := signing()

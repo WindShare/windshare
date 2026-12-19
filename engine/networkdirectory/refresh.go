@@ -47,8 +47,8 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 	}
 	now := directory.config.Now()
 	// Installation can race the gap between a link lookup and its refresh.
-	due, retryAfter := directory.planAliasesLocked(aliases, now)
-	if len(aliases) > 0 && len(due) == 0 && retryAfter == 0 {
+	plan := directory.planAliasesLocked(aliases, now)
+	if len(aliases) > 0 && len(plan.unresolved) == 0 {
 		directory.mu.Unlock()
 		return nil
 	}
@@ -65,7 +65,7 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 			directory.emitRefreshDeferred(now, err)
 			return err
 		}
-		if retryAfter > 0 {
+		if plan.retryAfter > 0 {
 			directory.mu.Unlock()
 			return nil
 		}
@@ -84,7 +84,7 @@ func (directory *Directory) requestRefresh(ctx context.Context, origin refreshOr
 		directory.refreshing = cycle
 		go directory.refresh(cycle)
 	}
-	for _, alias := range due {
+	for _, alias := range plan.unresolved {
 		cycle.targets[alias] = struct{}{}
 	}
 	var changed <-chan struct{}
@@ -173,15 +173,21 @@ func resolvesAll(snapshot nodedirectory.Snapshot, aliases []string) bool {
 	return true
 }
 
-func (directory *Directory) finishIfResolved(cycle *refreshCycle, snapshot nodedirectory.Snapshot) bool {
+func (directory *Directory) finishIfIdle(cycle *refreshCycle, snapshot nodedirectory.Snapshot) bool {
 	directory.mu.Lock()
 	defer directory.mu.Unlock()
+	// A read can outlast a deadline or install a revision that clears it.
+	// Never hold the shared pass open just to wait for a future deadline.
+	now := directory.config.Now()
+	due := false
 	for alias := range cycle.targets {
 		if _, ok := snapshot.Resolve(alias); ok {
 			delete(cycle.targets, alias)
+		} else if directory.aliasDelayLocked(alias, now) == 0 {
+			due = true
 		}
 	}
-	if len(cycle.targets) != 0 {
+	if due {
 		return false
 	}
 	directory.finishLocked(cycle, nil)

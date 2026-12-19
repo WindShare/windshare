@@ -61,6 +61,24 @@ func (recovery *ReceiverRecovery) traceCooldownLocked(endpoint string, delay tim
 	sink.Emit(diagnostics.New(relayEligibilityEvent, fields))
 }
 
+func (receiver *Receiver) traceDiscoveryResumed(current receiverCandidates) {
+	sink := receiver.config.recovery.options.Diagnostics
+	if !sink.Enabled() {
+		return
+	}
+	now := receiver.config.Clock.Now()
+	trigger := "directory_changed"
+	if !current.retryAt.IsZero() && !now.Before(current.retryAt) {
+		trigger = "retry_due"
+	}
+	sink.Emit(diagnostics.New("receive.discovery_resumed", diagnostics.Fields{
+		"share_id":   diagnostics.Text(receiver.config.Receiver.Capability.ShareID),
+		"round":      diagnostics.Uint(receiver.waveID),
+		"trigger":    diagnostics.Text(trigger),
+		"candidates": diagnostics.Uint(uint64(len(current.endpoints))),
+	}).At(now))
+}
+
 // Capture one decision per wave. A connected generation invalidates earlier
 // receipts, so neither a stale report nor a late lane failure proves a stop.
 func (receiver *Receiver) traceSelection(confirmed bool) {

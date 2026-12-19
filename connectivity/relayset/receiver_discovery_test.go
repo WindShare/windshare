@@ -63,9 +63,11 @@ func TestReceiverDiscoverySharesRetryWindow(t *testing.T) {
 		{"ordinary retries respect discovery cooldown", []string{known}, v2.ErrorNotFound, time.Minute, true},
 		{"join expires before retry", nil, 0, ReceiverInitialWait, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			start := time.Unix(1, 0)
-			clock := &receiverFakeClock{now: start}
+		// Discovery and the relay can wait concurrently. Advancing a fake
+		// clock on each Wait would skip over the other worker's deadline.
+		run := func(t *testing.T) {
+			clock := SystemClock{}
+			start := clock.Now()
 			recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{
 				Clock: clock, WaitTimeout: tc.window,
 				Jitter: func(d time.Duration) time.Duration { return d },
@@ -102,7 +104,9 @@ func TestReceiverDiscoverySharesRetryWindow(t *testing.T) {
 			cfg.Dial = func(_ context.Context, dial relayv2.ReceiverConfig) (ReceiverConnection, error) {
 				switch dial.RelayBaseURL {
 				case known:
-					knownDials.Add(1)
+					if knownDials.Add(1) == 2 && tc.knownFailure == v2.ErrorNotFound && clock.Now().Sub(start) != receiverRetryDelay {
+						t.Errorf("alias backoff held the relay retry until %v", clock.Now().Sub(start))
+					}
 					if clock.Now().Before(start.Add(cooldown)) {
 						return nil, &relayv2.RelayError{Code: tc.knownFailure}
 					}
@@ -127,7 +131,8 @@ func TestReceiverDiscoverySharesRetryWindow(t *testing.T) {
 			if tc.knownFailure == v2.ErrorStopped && knownDials.Load() != 2 {
 				t.Fatalf("known stop was probed %d times", knownDials.Load())
 			}
-		})
+		}
+		t.Run(tc.name, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 
@@ -170,6 +175,51 @@ func TestReceiverDiscoveryWakesOnSnapshotAndCancellation(t *testing.T) {
 			if err := <-result; !errors.Is(err, want) || time.Since(start) != 0 {
 				t.Fatalf("cancel=%t elapsed=%s err=%v", cancelJoin, time.Since(start), err)
 			}
+		})
+	}
+}
+
+func TestStalledRelayAdmitsSharedSnapshotWithoutAnotherRead(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Minute} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const known, extra = "https://known.example", "https://extra.example"
+				cfg := receiverUnavailableConfig(known)
+				changed := make(chan struct{})
+				var reads atomic.Int32
+				cfg.Discovery = func() ([]string, *PendingDiscovery) {
+					select {
+					case <-changed:
+						return []string{extra}, nil
+					default:
+						return nil, &PendingDiscovery{Changed: changed, RetryAfter: delay, Refresh: func(context.Context) error {
+							reads.Add(1)
+							return nil
+						}}
+					}
+				}
+				dialed := make(chan string, 3)
+				cfg.Dial = func(ctx context.Context, dial relayv2.ReceiverConfig) (ReceiverConnection, error) {
+					dialed <- dial.RelayBaseURL
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				set, err := NewReceiver(t.Context(), cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer set.Close()
+				synctest.Wait()
+				close(changed)
+				synctest.Wait()
+				wantReads := int32(0)
+				if delay == 0 {
+					wantReads = 1
+				}
+				if len(dialed) != 2 || <-dialed != known || <-dialed != extra || reads.Load() != wantReads {
+					t.Fatalf("shared snapshot missed or queried again, reads=%d", reads.Load())
+				}
+			})
 		})
 	}
 }
@@ -230,12 +280,78 @@ func TestDiscoveryAdmitsEachBatchOnceAndStopsWaitingWhenComplete(t *testing.T) {
 	})
 }
 
+func liveDiscoveryConfig(t *testing.T, known, extra string) ReceiverConfig {
+	t.Helper()
+	sender, factory := newInMemoryLiveSender(t, known, extra)
+	config := ReceiverConfig{Receiver: liveshare.ReceiverConfig{Capacity: testReceiveCapacity(t), Capability: sender.Capability()}}
+	config.Receiver.Capability.Relays = []string{known}
+	var workers sync.WaitGroup
+	t.Cleanup(workers.Wait)
+	config.Dial = func(_ context.Context, cfg relayv2.ReceiverConfig) (ReceiverConnection, error) {
+		endpoint, err := v2.NormalizeRelayEndpoint(cfg.RelayBaseURL)
+		if err != nil {
+			return nil, err
+		}
+		left, right := newMemoryPipe()
+		workers.Go(func() {
+			admission, err := factory.AdmitChannel(context.Background(), left)
+			if err != nil {
+				_ = left.Close()
+				return
+			}
+			if admission.Session != nil {
+				<-admission.Session.Done()
+				admission.Session.Close()
+			}
+		})
+		return &stagedCloseReceiverConnection{descriptor: sender.Registration().Descriptor, channel: right, endpoint: endpoint, done: make(chan struct{})}, nil
+	}
+	return config
+}
+
+func TestDiscoveryBackoffEndsWithJoin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const a = "http://127.0.0.1:18090"
+		const b = "http://127.0.0.1:18091"
+		config := liveDiscoveryConfig(t, a, b)
+		start := time.Now()
+		changed := make(chan struct{})
+		var lookups atomic.Int32
+		config.Discovery = func() ([]string, *PendingDiscovery) {
+			lookups.Add(1)
+			return nil, &PendingDiscovery{
+				RetryAfter: time.Second, Changed: changed,
+				Refresh: func(context.Context) error {
+					t.Error("successful join started another mirror search")
+					return nil
+				},
+			}
+		}
+		recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		set, err := recovery.Join(t.Context(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer set.Close()
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("known relay waited for discovery: %s", elapsed)
+		}
+		close(changed)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if lookups.Load() != 1 {
+			t.Fatalf("directory polling continued after join: %d lookups", lookups.Load())
+		}
+	})
+}
+
 func TestReceiverDiscoveryCanResumeAfterKnownPathWon(t *testing.T) {
 	const a = "http://127.0.0.1:18090"
 	const b = "http://127.0.0.1:18091"
-	sender, factory := newInMemoryLiveSender(t, a, b)
-	config := ReceiverConfig{Receiver: liveshare.ReceiverConfig{Capacity: testReceiveCapacity(t), Capability: sender.Capability()}}
-	config.Receiver.Capability.Relays = []string{a}
+	config := liveDiscoveryConfig(t, a, b)
 	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{WaitTimeout: time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -260,8 +376,7 @@ func TestReceiverDiscoveryCanResumeAfterKnownPathWon(t *testing.T) {
 			}
 		}}
 	}
-	var workers sync.WaitGroup
-	defer workers.Wait()
+	dial := config.Dial
 	config.Dial = func(ctx context.Context, cfg relayv2.ReceiverConfig) (ReceiverConnection, error) {
 		if cfg.RelayBaseURL == a {
 			if attempt := aDials.Add(1); attempt > 1 {
@@ -278,23 +393,7 @@ func TestReceiverDiscoveryCanResumeAfterKnownPathWon(t *testing.T) {
 		} else {
 			bDials.Add(1)
 		}
-		endpoint, err := v2.NormalizeRelayEndpoint(cfg.RelayBaseURL)
-		if err != nil {
-			return nil, err
-		}
-		left, right := newMemoryPipe()
-		workers.Go(func() {
-			admission, err := factory.AdmitChannel(context.Background(), left)
-			if err != nil {
-				_ = left.Close()
-				return
-			}
-			if admission.Session != nil {
-				<-admission.Session.Done()
-				admission.Session.Close()
-			}
-		})
-		return &stagedCloseReceiverConnection{descriptor: sender.Registration().Descriptor, channel: right, endpoint: endpoint, done: make(chan struct{})}, nil
+		return dial(ctx, cfg)
 	}
 	first, err := recovery.Join(t.Context(), config)
 	if err != nil {

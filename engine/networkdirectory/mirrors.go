@@ -127,7 +127,7 @@ func (directory *Directory) probe(ctx context.Context, cycle *refreshCycle, pass
 	}
 	cursor := snapshot.Cursor()
 	pass.committed = &cursor
-	return directory.finishIfResolved(cycle, snapshot)
+	return directory.finishIfIdle(cycle, snapshot)
 }
 
 func (directory *Directory) fetchMirror(ctx context.Context, read mirrorRead, committed *nodedirectory.Cursor) (nodedirectory.Snapshot, error) {

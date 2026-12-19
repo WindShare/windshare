@@ -1,0 +1,167 @@
+package networkruntime
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
+	"net/http"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/liveshare"
+	"github.com/windshare/windshare/core/nodedirectory"
+	"github.com/windshare/windshare/engine/networkdirectory"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
+)
+
+func aliasRevisions(t *testing.T, now time.Time) (networkdirectory.Config, [][]byte) {
+	t.Helper()
+	root := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	online := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize))
+	key := base64.RawURLEncoding.EncodeToString(online.Public().(ed25519.PublicKey))
+	config := networkdirectory.Config{
+		Network: "test", Roots: []nodedirectory.Root{{ID: "root", Key: root.Public().(ed25519.PublicKey)}},
+		Mirrors: []string{"https://one.example", "https://two.example"},
+		Order:   func(int) []int { return []int{0, 1} },
+	}
+	cert, err := nodedirectory.Certify(nodedirectory.Certificate{
+		Format: 1, Network: config.Network, Generation: 1, Key: key,
+		NotBefore: now.Add(-time.Hour), ExpiresAt: now.Add(24 * time.Hour),
+	}, "root", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nodes []nodedirectory.Node
+	for _, alias := range []string{"a", "b"} {
+		nodes = append(nodes, nodedirectory.Node{
+			Alias: alias, NodeKey: key, Relay: "https://" + alias + ".example", Roles: []string{"relay"},
+			Zone: "global", Region: "jp", Provider: "provider", Operator: "operator", CapacityMbps: 50, Status: nodedirectory.Active,
+		})
+	}
+	var revisions [][]byte
+	for count := 0; count <= len(nodes); count++ {
+		data, err := nodedirectory.Sign(nodedirectory.Payload{
+			Format: 1, Network: config.Network, Generation: 1, Serial: uint64(count + 1),
+			IssuedAt: now, ExpiresAt: now.Add(time.Hour), Nodes: nodes[:count],
+		}, cert, online, config.Roots)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revisions = append(revisions, data)
+	}
+	return config, revisions
+}
+
+func TestJoinDiscoversAliasesWhileFirstRelayStalls(t *testing.T) {
+	const slow = 1200 * time.Millisecond
+	const fast = 100 * time.Millisecond
+	for _, tc := range []struct {
+		name         string
+		cached       int
+		seedBackoff  bool
+		firstLatency time.Duration
+		wantReads    []time.Duration
+		wantB        time.Duration
+	}{
+		{"deadline during read", 0, true, slow, []time.Duration{0, slow}, slow + fast},
+		{"new revision before deadline", 0, true, fast, []time.Duration{0, fast}, fast + fast},
+		{"known route during backoff", 1, true, 0, []time.Duration{time.Second, time.Second}, time.Second + fast},
+		{"first search incomplete", 1, false, 0, []time.Duration{0, 0, time.Second, time.Second}, time.Second + fast},
+		{"fully cached", 2, false, 0, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				config, revisions := aliasRevisions(t, start)
+				var reads []time.Duration
+				joining := false
+				config.Fetch = func(req *http.Request) ([]byte, error) {
+					if joining {
+						reads = append(reads, time.Since(start))
+					}
+					if req.URL.Host == "one.example" {
+						if !joining {
+							return revisions[tc.cached], nil
+						}
+						time.Sleep(tc.firstLatency)
+						return revisions[1], nil
+					}
+					if !joining || !tc.seedBackoff && time.Since(start) < time.Second {
+						return nil, errors.New("mirror offline")
+					}
+					time.Sleep(fast)
+					return revisions[2], nil
+				}
+				directory, err := networkdirectory.New(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer directory.Close()
+				synctest.Wait()
+				if tc.seedBackoff {
+					if err := directory.RefreshAliases(t.Context(), []string{"b"}); err != nil {
+						t.Fatal(err)
+					}
+					if retry := directory.LookupAliases([]string{"b"}).RetryAfter; retry != time.Second {
+						t.Fatalf("initial backoff = %v", retry)
+					}
+				}
+				joining = true
+				r := &Runtime{directory: directory}
+				capability := link.Link{
+					ShareID:     base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, v2.ShareIDBytes)),
+					NodeAliases: []string{"a", "b"},
+				}
+				known, discovery, err := r.Resolve(capability)
+				if err != nil {
+					t.Fatal(err)
+				}
+				capability.Relays = known
+				recovery, err := relayset.NewReceiverRecovery(relayset.ReceiverRecoveryOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var a, b []time.Duration
+				done := make(chan error, 1)
+				go func() {
+					_, err := recovery.Join(ctx, relayset.ReceiverConfig{
+						Receiver: liveshare.ReceiverConfig{Capability: capability}, Discovery: discovery,
+						Dial: func(ctx context.Context, cfg relayv2.ReceiverConfig) (relayset.ReceiverConnection, error) {
+							switch cfg.RelayBaseURL {
+							case "https://a.example":
+								a = append(a, time.Since(start))
+							case "https://b.example":
+								b = append(b, time.Since(start))
+							default:
+								t.Errorf("unexpected dial %s", cfg.RelayBaseURL)
+							}
+							<-ctx.Done()
+							return nil, ctx.Err()
+						},
+					})
+					done <- err
+				}()
+				// Both dials stay pending so neither can advance the recovery wave.
+				time.Sleep(tc.wantB)
+				synctest.Wait()
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if !slices.Equal(a, []time.Duration{tc.firstLatency}) || !slices.Equal(b, []time.Duration{tc.wantB}) || !slices.Equal(reads, tc.wantReads) {
+					t.Fatalf("A=%v B=%v reads=%v, want A=%v B=%v reads=%v", a, b, reads, tc.firstLatency, tc.wantB, tc.wantReads)
+				}
+			})
+		})
+	}
+}

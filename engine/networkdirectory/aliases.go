@@ -34,7 +34,7 @@ func (directory *Directory) LookupAliases(aliases []string) AliasLookup {
 			lookup.Failure = directory.unavailableLocked(now)
 			lookup.RetryAfter = retry.Sub(now)
 		} else if len(directory.aliasRetries) > 0 {
-			_, lookup.RetryAfter = directory.planAliasesLocked(aliases, now)
+			lookup.RetryAfter = directory.planAliasesLocked(aliases, now).retryAfter
 		}
 	}
 	return lookup
@@ -72,32 +72,38 @@ func (previous aliasRetry) next(result aliasSearchResult, now time.Time) aliasRe
 	return aliasRetry{result: result, until: now.Add(delay), delay: delay}
 }
 
-// Only due targets may extend a shared refresh. A mixed link can still use
-// every resolved endpoint and wake at the first outstanding deadline.
-func (directory *Directory) planAliasesLocked(aliases []string, now time.Time) (due []string, retryAfter time.Duration) {
+// Backoff controls whether a search can spend another mirror read. A link
+// still needs every unresolved alias if a new revision invalidates backoff.
+type aliasPlan struct {
+	unresolved []string
+	retryAfter time.Duration
+}
+
+func (directory *Directory) planAliasesLocked(aliases []string, now time.Time) aliasPlan {
+	var plan aliasPlan
 	usable := directory.current.Usable(now, nodedirectory.DefaultGrace)
 	for _, alias := range aliases {
 		if _, ok := directory.current.Resolve(alias); usable && ok {
 			continue
 		}
-		remaining := directory.aliasRetries[alias].until.Sub(now)
-		if remaining <= 0 {
-			due = append(due, alias)
-		} else if retryAfter == 0 || remaining < retryAfter {
-			retryAfter = remaining
+		delay := directory.aliasDelayLocked(alias, now)
+		if len(plan.unresolved) == 0 || delay < plan.retryAfter {
+			plan.retryAfter = delay
 		}
+		plan.unresolved = append(plan.unresolved, alias)
 	}
-	if len(due) > 0 {
-		return due, 0
-	}
-	return nil, retryAfter
+	return plan
+}
+
+func (directory *Directory) aliasDelayLocked(alias string, now time.Time) time.Duration {
+	return max(0, directory.aliasRetries[alias].until.Sub(now))
 }
 
 func (directory *Directory) recordAliasRetriesLocked(targets map[string]struct{}, result aliasSearchResult, now time.Time) {
 	var earliest time.Time
 	count := 0
 	for alias := range targets {
-		if _, ok := directory.current.Resolve(alias); ok {
+		if _, ok := directory.current.Resolve(alias); ok || directory.aliasDelayLocked(alias, now) > 0 {
 			continue
 		}
 		retry := directory.aliasRetries[alias].next(result, now)
