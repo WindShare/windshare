@@ -72,6 +72,7 @@ impl Environment for WorkerEnvironment {
     }
 }
 struct Instance {
+    observations: fleet::Observations,
     work_issuance: RefCell<WorkIssuance>,
     activity: RefCell<Activity>,
 }
@@ -100,8 +101,7 @@ pub struct NetworkAuthority {
     peppers: OnceCell<PepperRing>,
     instance: Rc<Instance>,
     schema_ready: Cell<bool>,
-    publishing: futures_util::lock::Mutex<()>,
-    kv_alarm_deadline: Cell<Option<u64>>,
+    delivery: Rc<fleet::DeliveryQueue>,
 }
 impl NetworkAuthority {
     pub(super) fn database(&self) -> anyhow::Result<Database> {
@@ -180,10 +180,12 @@ impl NetworkAuthority {
                 .map_err(|reason| *reason),
             peppers,
         };
-        storage::transaction(&self.state, move || {
-            let mut authority =
-                Authority::with_sends(database, environment, signing, registration_sends)?;
-            action(&mut authority, &env)
+        self.instance.observations.transaction(|| {
+            storage::transaction(&self.state, move || {
+                let mut authority =
+                    Authority::with_sends(database, environment, signing, registration_sends)?;
+                action(&mut authority, &env)
+            })
         })
     }
 
@@ -247,12 +249,12 @@ impl DurableObject for NetworkAuthority {
             signing: OnceCell::new(),
             peppers: OnceCell::new(),
             instance: Rc::new(Instance {
+                observations: fleet::Observations::default(),
                 work_issuance: RefCell::default(),
                 activity: RefCell::new(Activity::new(now_seconds())),
             }),
             schema_ready: Cell::new(false),
-            publishing: futures_util::lock::Mutex::new(()),
-            kv_alarm_deadline: Cell::new(None),
+            delivery: Rc::default(),
         }
     }
     async fn fetch(&self, request: Request) -> Result<Response> {
@@ -282,9 +284,6 @@ impl DurableObject for NetworkAuthority {
     }
 
     async fn alarm(&self) -> Result<Response> {
-        // Clear the cached deadline before awaiting the publishing lock so any
-        // concurrent request re-arms from authoritative alarm storage.
-        self.kv_alarm_deadline.set(None);
         self.reconcile_alarm().await.map_err(failure)?;
         // Return Ok once reconciliation and any required re-arm succeed so the
         // Workers runtime does not layer its own retries on top of RETRY_BACKOFF_MS;

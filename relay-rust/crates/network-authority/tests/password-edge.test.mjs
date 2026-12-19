@@ -183,10 +183,10 @@ test('the Worker verifies client-derived password verifiers atomically inside th
   assert.equal(requests.length, 0);
   const discovered = (await call('/v1/admin/nodes/discover', { url: enrollment.url }, { admin: true })).value;
   assert.equal(discovered.node_key, enrollment.node_key);
-  const enrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
+  const enrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value.node;
   assert.equal(enrolled.state, 'canary');
   await call('/v1/admin/nodes/manage', { node_key: enrollment.node_key, expected_state: enrolled.state,
-    expected_policy_version: enrolled.version, action: { kind: 'disable', early_cutoff: true } }, { admin: true });
+    expected_policy_version: enrolled.policy_version, action: { kind: 'disable', early_cutoff: true } }, { admin: true });
   const signInvitation = (targetNode, targetKey, origin) => {
     const invitePayload = Buffer.from(JSON.stringify({
       node: targetNode, issuer: [...Buffer.from(trust.root, 'base64url')],

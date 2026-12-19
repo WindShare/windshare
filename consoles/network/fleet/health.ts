@@ -42,6 +42,17 @@ function relayEgress(node: NodeDetails, bps: number): RelayEgress {
   return { bps, capacityMbps, utilization: bps / (capacityMbps * BITS_PER_MEGABIT) }
 }
 
+// The relay reports zero until it has applied its first policy. A saved
+// revision alone cannot confirm application, including after a disable.
+export function reportedPolicyVersion(node: NodeDetails): number | null {
+  const version = node.report?.load.applied_policy_version
+  return version ? version : null
+}
+
+export function policyConfirmed(node: NodeDetails): boolean {
+  return reportedPolicyVersion(node) === node.policy_version
+}
+
 export function nodeHealth(node: NodeDetails): Health {
   // Only the authority can judge heartbeat freshness on its receipt clock.
   const inactive = { currentReport: null, policySynced: false, interval: null, egress: null, limitedPools: [] }
@@ -57,7 +68,7 @@ export function nodeHealth(node: NodeDetails): Health {
   const issues: NodeIssue[] = []
   if (limitedPools.length) issues.push('connectionPressure')
   if (interval && interval.admission_refusals > 0) issues.push('recentRefusals')
-  const policySynced = load.applied_policy_version === node.version
+  const policySynced = policyConfirmed(node)
   if (!policySynced) issues.push('policySyncPending')
   return { currentReport: node.report, policySynced, interval, egress, issues, limitedPools }
 }

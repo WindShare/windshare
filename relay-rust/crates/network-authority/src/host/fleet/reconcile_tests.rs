@@ -4,8 +4,8 @@
 )]
 use super::*;
 use crate::directory_reconcile::{
-    AUDIT_SETTLE_MS, Delivery, DirectoryMirror, RETRY_BACKOFF_MS, ReconcileMode, ReconcileOutcome,
-    WRITE_COOLDOWN_MS, delivery, reconcile,
+    AUDIT_SETTLE_MS, Delivery, DirectoryMirror, FastRetries, MirrorFailures, RETRY_BACKOFF_MS,
+    ReconcileMode, ReconcileOutcome, WRITE_COOLDOWN_MS, console_delivery, reconcile,
 };
 use anyhow::anyhow;
 use std::{
@@ -173,6 +173,21 @@ fn bootstrap_store() -> (SharedStore, Publisher, String) {
     (store, signer, body)
 }
 
+fn current_digest(store: &SharedStore) -> String {
+    crate::fleet::publication::current(store)
+        .unwrap()
+        .revision()
+        .unwrap()
+        .digest
+}
+
+fn mirror_failures(consecutive: u8, fast_retries: FastRetries) -> MirrorFailures {
+    MirrorFailures {
+        consecutive: consecutive.try_into().unwrap(),
+        fast_retries,
+    }
+}
+
 fn advance_head(store: &mut SharedStore, signer: &Publisher, now: u64) -> String {
     let mut head = crate::fleet::publication::current(store).unwrap();
     assert!(head.renew(signer, now).unwrap());
@@ -181,14 +196,32 @@ fn advance_head(store: &mut SharedStore, signer: &Publisher, now: u64) -> String
 }
 
 #[test]
+fn malformed_delivery_record_is_unavailable_to_the_console_and_blocks_publication() {
+    let (mut store, _, _) = bootstrap_store();
+    store.put("directory/kv-delivery", "{").unwrap();
+    assert_eq!(console_delivery(&store, "revision"), Delivery::Unavailable);
+
+    let mirror = FakeMirror::default();
+    let result = block_on(reconcile(
+        &mut store,
+        &mirror,
+        ReconcileMode::PendingOnly,
+        || 0,
+    ));
+    assert!(result.is_err());
+    assert_eq!(mirror.0.borrow().writes, Vec::<String>::new());
+}
+
+#[test]
 fn pending_only_publishes_new_head_and_skips_kv_audit_on_unchanged_head() {
     let (mut store, _signer, h1) = bootstrap_store();
-    let digest = crate::fleet::publication::current(&store)
-        .unwrap()
-        .revision()
-        .unwrap()
-        .digest;
-    assert_eq!(delivery(&store, &digest).unwrap(), Delivery::Pending);
+    let digest = current_digest(&store);
+    assert_eq!(
+        console_delivery(&store, &digest),
+        Delivery::Pending {
+            mirror_failures: None
+        }
+    );
     let mirror = FakeMirror::default();
     let clock = TestClock::new(10_000);
 
@@ -203,14 +236,16 @@ fn pending_only_publishes_new_head_and_skips_kv_audit_on_unchanged_head() {
         ReconcileOutcome::Published
     );
     assert_eq!(
-        delivery(&store, &digest).unwrap(),
+        console_delivery(&store, &digest),
         Delivery::Delivered {
             delivered_at_ms: clock.now()
         }
     );
     assert_eq!(
-        delivery(&store, "next revision").unwrap(),
-        Delivery::Pending
+        console_delivery(&store, "next revision"),
+        Delivery::Pending {
+            mirror_failures: None
+        }
     );
     assert_eq!(ReconcileOutcome::Published.retry_after_ms(), None);
     assert_eq!(mirror.0.borrow().reads, 0);
@@ -505,16 +540,83 @@ fn audit_kv_matching_read_leaves_concurrent_head_pending_for_next_reconcile() {
 }
 
 #[test]
+fn in_flight_failure_belongs_to_the_attempted_revision_but_backoff_follows_the_key() {
+    let (mut writer, signer, _) = bootstrap_store();
+    let mut store = writer.clone();
+    let original = current_digest(&store);
+    let mirror = FakeMirror::default();
+    let clock = TestClock::new(10_000);
+    mirror.0.borrow_mut().write_paused = true;
+    mirror.0.borrow_mut().fail_next_write = true;
+    let mut first = pin!(reconcile(
+        &mut writer,
+        &mirror,
+        ReconcileMode::PendingOnly,
+        clock.reader(),
+    ));
+    assert!(poll_once(first.as_mut()).is_pending());
+
+    let latest = advance_head(&mut store, &signer, 4 * 86_400);
+    let current = current_digest(&store);
+    mirror.0.borrow_mut().write_paused = false;
+    assert!(matches!(
+        poll_once(first.as_mut()),
+        Poll::Ready(Ok(ReconcileOutcome::RetryPending { attempts: 1, .. }))
+    ));
+    let failures = mirror_failures(1, FastRetries::Available);
+    assert_eq!(
+        console_delivery(&store, &original),
+        Delivery::Failed {
+            mirror_failures: failures
+        }
+    );
+    assert_eq!(
+        console_delivery(&store, &current),
+        Delivery::Pending {
+            mirror_failures: Some(failures)
+        }
+    );
+
+    let retry = |store: &mut SharedStore| {
+        block_on(reconcile(
+            store,
+            &mirror,
+            ReconcileMode::PendingOnly,
+            clock.reader(),
+        ))
+        .unwrap()
+    };
+    mirror.0.borrow_mut().fail_next_write = true;
+    assert_eq!(
+        retry(&mut store),
+        ReconcileOutcome::RetryPending {
+            attempts: 2,
+            retry_after_ms: Some(RETRY_BACKOFF_MS[1])
+        }
+    );
+    assert_eq!(
+        console_delivery(&store, &current),
+        Delivery::Failed {
+            mirror_failures: mirror_failures(2, FastRetries::Available)
+        }
+    );
+    assert_eq!(retry(&mut store), ReconcileOutcome::Published);
+    assert_eq!(mirror.0.borrow().writes, vec![latest]);
+    assert_eq!(
+        console_delivery(&store, &current),
+        Delivery::Delivered {
+            delivered_at_ms: clock.now()
+        }
+    );
+}
+
+#[test]
 fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
     let (mut store, signer, h1) = bootstrap_store();
     let mirror = FakeMirror::default();
     let clock = TestClock::new(10_000);
 
-    let digest = crate::fleet::publication::current(&store)
-        .unwrap()
-        .revision()
-        .unwrap()
-        .digest;
+    let digest = current_digest(&store);
     for (index, expected_delay) in RETRY_BACKOFF_MS.into_iter().enumerate() {
         mirror.0.borrow_mut().fail_next_write = true;
         assert_eq!(
@@ -531,9 +633,12 @@ fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
             }
         );
         assert_eq!(
-            delivery(&store, &digest).unwrap(),
-            Delivery::RetryAvailable {
-                failed_attempts: u8::try_from(index + 1).unwrap(),
+            console_delivery(&store, &digest),
+            Delivery::Failed {
+                mirror_failures: mirror_failures(
+                    u8::try_from(index + 1).unwrap(),
+                    FastRetries::Available
+                ),
             }
         );
     }
@@ -555,10 +660,20 @@ fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
     );
     assert_eq!(mirror.0.borrow().writes, Vec::<String>::new());
 
+    let exhausted = mirror_failures(
+        u8::try_from(RETRY_BACKOFF_MS.len() + 1).unwrap(),
+        FastRetries::Exhausted,
+    );
     assert_eq!(
-        delivery(&store, &digest).unwrap(),
-        Delivery::RetriesExhausted {
-            failed_attempts: u8::try_from(RETRY_BACKOFF_MS.len() + 1).unwrap(),
+        console_delivery(&store, &digest),
+        Delivery::Failed {
+            mirror_failures: exhausted
+        }
+    );
+    assert_eq!(
+        console_delivery(&store, "next revision"),
+        Delivery::Pending {
+            mirror_failures: Some(exhausted)
         }
     );
 
@@ -575,7 +690,7 @@ fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
     );
     assert_eq!(mirror.0.borrow().writes, vec![h1]);
     assert_eq!(
-        delivery(&store, &digest).unwrap(),
+        console_delivery(&store, &digest),
         Delivery::Delivered {
             delivered_at_ms: clock.now()
         }

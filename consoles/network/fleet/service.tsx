@@ -1,7 +1,7 @@
 import { Badge, DateStamp } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import type { Activity, Delivery, Publication } from '../model'
+import type { Activity, DirectoryRevision, Publication } from '../model'
 import { ActivityPanel } from './activity-panel'
 
 const PERCENT_DIGITS = 2
@@ -15,25 +15,31 @@ function errorRate({ requests, server_errors }: Activity['total'], locale: strin
   return tiny ? '<' + percent : percent
 }
 
-function DeliveryStatus({ delivery }: { delivery: Delivery }) {
+export function DirectoryBadges({ head }: { head: DirectoryRevision }) {
   const t = useCopy(networkCopy)
-  if (delivery.state === 'delivered') return null
-  if (delivery.state === 'pending') return <Badge>{t.kvSyncPending}</Badge>
-  const exhausted = delivery.state === 'retries_exhausted'
-  return <Badge tone={exhausted ? 'danger' : 'warning'}>
-    {t.kvFailures(delivery.failed_attempts)} · {exhausted ? t.kvRetriesExhausted : t.kvRetryAvailable}
-  </Badge>
-}
-
-export function PublicationAlerts({ directory }: { directory: Publication }) {
-  const t = useCopy(networkCopy)
-  const expired = directory.validity === 'expired'
+  const label = t.networkDirectory(head.generation, head.serial)
+  const delivery = head.kv_delivery
+  if (delivery.state === 'delivered') return <Badge>{label}</Badge>
+  if (delivery.state === 'unavailable') return <Badge tone="warning">{label} · {t.kvSyncUnavailable}</Badge>
+  const failed = delivery.state === 'failed'
+  const failures = delivery.mirror_failures
+  const exhausted = failures?.fast_retries === 'exhausted'
   return <>
-    <DeliveryStatus delivery={directory.kv_delivery} />
-    {directory.validity !== 'current' && <Badge tone={expired ? 'danger' : 'warning'}>
-      {expired ? t.directoryExpired : t.directoryExpires} · <DateStamp millis={directory.expires * 1000} />
+    <Badge tone={failed ? 'warning' : 'neutral'}>{label} · {failed ? t.kvWriteFailed : t.kvWritePending}</Badge>
+    {failures && <Badge tone={exhausted ? 'danger' : 'warning'}>
+      {t.kvMirrorFailures(failures.consecutive)} · {exhausted ? t.kvRetriesExhausted : t.kvRetryAvailable}
     </Badge>}
   </>
+}
+
+export function DirectoryExpiry({ directory }: { directory: Publication }) {
+  const t = useCopy(networkCopy)
+  if (directory.validity === 'current') return null
+  const expired = directory.validity === 'expired'
+  return <Badge tone={expired ? 'danger' : 'warning'}>
+    {t.directoryVersion(directory.generation, directory.serial)} · {expired ? t.directoryExpired : t.directoryExpires}
+    <DateStamp millis={directory.expires * 1000} />
+  </Badge>
 }
 
 function ActivityBreakdown({ activity }: { activity: Activity }) {
@@ -61,12 +67,14 @@ function ActivityBreakdown({ activity }: { activity: Activity }) {
   </table>
 }
 
-export function ServiceActivity({ activity, directory }: { activity: Activity; directory: Publication }) {
+export function ServiceActivity({ activity, directory, head }: {
+  activity: Activity; directory: Publication; head: DirectoryRevision
+}) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { total } = activity
   const rate = errorRate(total, locale)
-  const delivery = directory.kv_delivery
+  const delivery = head.kv_delivery
   const summary = <>
     <span>{t.requests} <strong>{total.requests.toLocaleString(locale)}</strong></span>
     <span data-errors={total.server_errors > 0} title={t.serverErrorScope}>{t.serverErrors}{' '}
@@ -79,8 +87,12 @@ export function ServiceActivity({ activity, directory }: { activity: Activity; d
     <ActivityBreakdown activity={activity} />
     <small>{t.activityScope} {t.serverErrorScope}</small>
     <div className="activity-directory">
-      {directory.validity === 'current' && <span>{t.directoryExpires} <DateStamp millis={directory.expires * 1000} /></span>}
-      {delivery.state === 'delivered' && <span>{t.kvDelivered} <DateStamp millis={delivery.delivered_at_ms} seconds /></span>}
+      {directory.validity === 'current' && <span>
+        {t.directoryVersion(directory.generation, directory.serial)} · {t.directoryExpires} <DateStamp millis={directory.expires * 1000} />
+      </span>}
+      {delivery.state === 'delivered' && <span>
+        {t.directoryVersion(head.generation, head.serial)} · {t.kvDelivered} <DateStamp millis={delivery.delivered_at_ms} seconds />
+      </span>}
     </div>
   </ActivityPanel>
 }

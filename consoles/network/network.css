@@ -1,6 +1,12 @@
 .editor { max-width: 44rem; }
-.view > .back-link + h1 { margin-top: .7rem; }
+.view > .back-link + :is(h1, .section-title) { margin-top: .7rem; }
 .workspace > .read-error { margin-bottom: 1.25rem; }
+/* Keep the confirmation in view without moving controls under the pointer. */
+.workspace > .notice.success {
+  position: fixed; z-index: 1; inset-inline: var(--gutter); bottom: max(1rem, env(safe-area-inset-bottom));
+  width: fit-content; max-width: calc(100% - 2 * var(--gutter)); margin-inline: auto;
+  border: 1px solid var(--line); pointer-events: none; overflow-wrap: anywhere;
+}
 .node-overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding-block: 1.25rem; }
 .node-overview > div { display: grid; align-content: start; padding-inline: clamp(1.15rem, 2.6vw, 2rem); }
 .node-overview > div + div { border-inline-start: 1px solid var(--line); }

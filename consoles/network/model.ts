@@ -14,7 +14,7 @@ export interface RelayNode {
   state: NodeState
   admission: Admission
   anonymous: boolean
-  version: number
+  policy_version: number
 }
 export type PolicyChange = { field: 'anonymous_sharing'; value: boolean }
 
@@ -133,18 +133,42 @@ export interface AccountDetails extends AccountSummary {
 }
 
 export interface NodeSetup { url: string; issuer: string; certificate: string }
+interface MirrorFailures {
+  consecutive: number
+  fast_retries: 'available' | 'exhausted'
+}
 export type Delivery =
   | { state: 'delivered'; delivered_at_ms: number }
-  | { state: 'pending' }
-  | { state: 'retry_available' | 'retries_exhausted'; failed_attempts: number }
-export interface Publication {
+  | { state: 'pending'; mirror_failures?: MirrorFailures }
+  | { state: 'failed'; mirror_failures: MirrorFailures }
+  | { state: 'unavailable' }
+export interface DirectoryRevision {
   generation: number
   serial: number
+  digest: string
+  kv_delivery: Delivery
+}
+export interface NodeSnapshot {
+  node: NodeDetails
+  directory: DirectoryRevision & { listed: boolean }
+}
+export interface NodeRemoval {
+  removed: string
+  directory: DirectoryRevision & { listed: false }
+}
+export type NodeCommit = NodeSnapshot | NodeRemoval
+export interface FleetObservation {
+  observation: number
+}
+export interface NodeReading<T extends NodeCommit | null = NodeSnapshot | null> extends FleetObservation {
+  value: T
+  receivedAt: number
+}
+export type NodeReceipt<T extends NodeCommit = NodeCommit> = NodeReading<T>
+export interface Publication extends DirectoryRevision {
   expires: number
   validity: 'current' | 'expiring' | 'expired'
   keys: string[]
-  digest: string
-  kv_delivery: Delivery
   expiring_certificates: { ticket: number | null; directory: number | null }
   setup?: NodeSetup
 }
@@ -224,7 +248,7 @@ export interface DailyRelayUsage {
   bytes: string
   accounts: number
 }
-export interface Overview {
+export interface Overview extends FleetObservation {
   daily_relay_usage: DailyRelayUsage[] | null
   directory: Publication
   activity: Activity
@@ -237,5 +261,10 @@ export interface Snapshot extends PolicySnapshot, Overview {
   blocks: Blocks
   reviews: MilestoneReview[]
 }
-export interface ReceivedSnapshot extends Snapshot { receivedAt: number; nodePages: number }
+export interface FleetSnapshot extends Overview {
+  node_page: NodePage
+  nodePages: number
+  receivedAt: number
+}
+export type ReceivedSnapshot = Snapshot & FleetSnapshot
 export const GIB = 1024 ** 3

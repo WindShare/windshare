@@ -118,14 +118,17 @@ test('the local Worker preserves account and node policy across signed reports a
   const second = (await call('/v1/accounts/login', { username, password_verifier: accountVerifier })).value;
   assert.deepEqual(second.account, first.account);
   assert.notDeepEqual(second.credential, first.credential);
-  const enrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
-  assert(enrolled.admission === 'accepting' && !enrolled.anonymous && enrolled.version === 1);
+  const enrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value.node;
+  assert(enrolled.admission === 'accepting' && !enrolled.anonymous && enrolled.policy_version === 1);
   const update = (field, value) => call('/v1/admin/nodes/policy', { key: node, change: { field, value } }, { admin: true, method: 'PUT' });
-  await update('anonymous_sharing', true);
+  const policy = (await update('anonymous_sharing', true)).value;
+  assert.equal(policy.node.anonymous, true);
+  assert.equal(policy.node.policy_version, enrolled.policy_version + 1);
+  assert.equal(policy.directory.listed, true);
   await call('/v1/admin/nodes/policy', { key: node, change: { field: 'admission', value: 'accepting' } }, { admin: true, method: 'PUT', status: 400 });
-  const existing = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
+  const existing = (await call('/v1/admin/nodes', enrollment, { admin: true })).value.node;
   assert.equal(existing.spec.zone, 'cn');
-  assert(existing.admission === 'accepting' && existing.anonymous && existing.version === 2);
+  assert(existing.admission === 'accepting' && existing.anonymous && existing.policy_version === 2);
   const build = { release: 'v0.1.7', commit: '0123456789abcdef0123456789abcdef01234567' };
   const initialLoad = {
     applied_policy_version: 2, resident_shares: 0, active_sessions: 0,
@@ -174,7 +177,8 @@ test('the local Worker preserves account and node policy across signed reports a
   const encodedNodeKey = Buffer.from(node).toString('base64url');
   await call(nodesEndpoint, undefined, { method: 'GET', status: 403 });
   const { value: fleet } = await call(nodesEndpoint, undefined, adminGet);
-  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'activity', 'daily_relay_usage', 'directory', 'entries', 'next_cursor']);
+  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'activity', 'daily_relay_usage', 'directory', 'entries', 'next_cursor', 'observation']);
+  assert.ok(fleet.observation > consoleState.observation);
   assert.equal(fleet.daily_relay_usage.length, 7);
   assert.ok(fleet.daily_relay_usage.every(row => row.accounts === 0 && row.bytes === '0'));
   assert.equal(fleet.activity.accounts_created, 1, 'a registration retry must not count twice');
@@ -195,9 +199,14 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.deepEqual(fleet.entries.find(entry => entry.spec.node_key === encodedNodeKey).report.load, initialLoad);
   const nodeDetail = nodesEndpoint + '/' + encodedNodeKey;
   await call(nodeDetail, undefined, { method: 'GET', status: 403 });
-  const { value: inspected } = await call(nodeDetail, undefined, adminGet);
+  const { value: { node: inspected, directory, observation } } = await call(nodeDetail, undefined, adminGet);
+  assert.ok(observation > fleet.observation);
+  assert.equal(directory.digest, fleet.directory.digest);
+  assert.equal(policy.directory.digest, directory.digest);
+  assert.equal(directory.listed, true);
+  assert.deepEqual(directory.kv_delivery, fleet.directory.kv_delivery);
   assert.deepEqual(inspected.key, node);
-  assert.equal(inspected.version, existing.version);
+  assert.equal(inspected.policy_version, existing.policy_version);
   assert.deepEqual(inspected.report.build, build);
   assert.deepEqual(inspected.report.load, initialLoad);
   const liveLoad = { ...initialLoad, active_sessions: 3 };
@@ -207,7 +216,7 @@ test('the local Worker preserves account and node policy across signed reports a
     created_at: batch.created_at + 1,
     body: { kind: 'status', resident_accounts: [first.account], build, load: liveLoad },
   });
-  const reenrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value;
+  const reenrolled = (await call('/v1/admin/nodes', enrollment, { admin: true })).value.node;
   assert.deepEqual(reenrolled.report.load, liveLoad);
   const { value: nextNodes } = await call(nodesEndpoint + '?after=' + encodedNodeKey, undefined, adminGet);
   assert(!nextNodes.entries.some(item => Buffer.from(item.key).equals(Buffer.from(node))));
@@ -218,6 +227,8 @@ test('the local Worker preserves account and node policy across signed reports a
   const { value: missingNode } = await call(nodesEndpoint + '/' + Buffer.from(randomBytes(32)).toString('base64url'),
     undefined, { ...adminGet, status: 404 });
   assert.equal(missingNode.kind, 'node_not_found');
+  assert.ok(nextNodes.observation > observation);
+  assert.ok(missingNode.observation > nextNodes.observation);
   const allowance = initial.entitlements[0].entitlement;
   const day = Math.floor(batch.created_at / 86400);
   const report = {
@@ -246,7 +257,7 @@ test('the local Worker preserves account and node policy across signed reports a
   });
   assert.equal(lookup.kind, 'entitlements');
   assert.equal(lookup.entitlements[0].entitlement.remaining_priority_seconds, allowance.remaining_priority_seconds - 2);
-  assert.deepEqual((await call(nodeDetail, undefined, adminGet)).value.report, reenrolled.report);
+  assert.deepEqual((await call(nodeDetail, undefined, adminGet)).value.node.report, reenrolled.report);
   const afterFirst = await status();
   assert.equal(afterFirst.acknowledged_seq, 1);
   const remaining = afterFirst.entitlements[0].entitlement.remaining_bytes;

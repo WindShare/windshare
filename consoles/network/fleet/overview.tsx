@@ -3,12 +3,12 @@ import { Icon, type IconName } from '../../ui/Icon'
 import { Badge, DateStamp } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import type { LoadInterval, ReceivedSnapshot } from '../model'
+import type { DirectoryRevision, LoadInterval, FleetSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric } from './metrics'
 import { RelayUsage } from './relay-usage'
 import { RelayActivity } from './relay-activity'
-import { PublicationAlerts, ServiceActivity } from './service'
+import { DirectoryBadges, DirectoryExpiry, ServiceActivity } from './service'
 import { ZoneCoverage } from './zone-coverage'
 
 const issueTones = {
@@ -45,8 +45,8 @@ export function NodeFilters({ summary, selected, select }: {
   </div>
 }
 
-export function FleetOverview({ summary, snapshot }: {
-  summary: FleetSummary; snapshot: ReceivedSnapshot
+export function FleetOverview({ summary, snapshot, head }: {
+  summary: FleetSummary; snapshot: FleetSnapshot; head: DirectoryRevision
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
@@ -71,13 +71,13 @@ export function FleetOverview({ summary, snapshot }: {
         {complete ? t.enrolledCount : t.loadedNodes} {node_page.entries.length.toLocaleString(locale)}
         {' · '}{complete ? t.listedCount : t.loadedListed} {summary.listedCount.toLocaleString(locale)}
       </small> : <small>{t.registeredAccounts} {account_count.toLocaleString(locale)}</small>}
-      <Badge>{t.directoryVersion(directory.generation, directory.serial)}</Badge>
+      <DirectoryBadges head={head} />
       {!complete && <Badge tone="info">{t.loadedOnly}</Badge>}
       {complete && node_page.entries.length > 0 && !relays && <Badge>{t.noRelays}</Badge>}
       {reportingRelays < relays && <Badge>{t.relayCoverage(reportingRelays, relays)}</Badge>}
       {intervals && intervals.sampledRelays < reportingRelays && <Badge>{t.egressCoverage(intervals.sampledRelays, relays)}</Badge>}
       {versionCount > 1 && <Badge tone="info">{complete ? t.multipleVersions(versionCount) : t.multipleLoadedVersions(versionCount)}</Badge>}
-      <PublicationAlerts directory={directory} />
+      <DirectoryExpiry directory={directory} />
       {expiry.directory !== null && <Badge tone="warning">{t.directoryCertExpiry} · <DateStamp millis={expiry.directory * 1000} /></Badge>}
       {expiry.ticket !== null && <Badge tone="warning">{t.ticketCertExpiry} · <DateStamp millis={expiry.ticket * 1000} /></Badge>}
     </div>
@@ -90,7 +90,7 @@ export function FleetOverview({ summary, snapshot }: {
       </dl>}
       {relays > 0 && <ZoneCoverage zones={summary.zones} complete={complete} />}
       <RelayActivity activity={activity} relays={relays} />
-      <ServiceActivity activity={activity} directory={directory} />
+      <ServiceActivity activity={activity} directory={directory} head={head} />
       <RelayUsage days={snapshot.daily_relay_usage} />
     </div>
   </>

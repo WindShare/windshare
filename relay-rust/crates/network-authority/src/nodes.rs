@@ -141,9 +141,22 @@ impl Node {
     }
 }
 
+// Preserve the stored record while making the scope of the counter explicit
+// to administrators. Heartbeats and directory revisions advance independently.
+#[derive(Serialize)]
+#[serde(remote = "Node")]
+struct ConsoleNode {
+    key: [u8; 32],
+    spec: Spec,
+    state: NodeState,
+    anonymous: bool,
+    #[serde(rename = "policy_version")]
+    version: u64,
+}
+
 #[derive(Serialize)]
 pub struct NodeDetails {
-    #[serde(flatten)]
+    #[serde(flatten, with = "ConsoleNode")]
     pub node: Node,
     pub admission: Admission,
     pub report: Option<NodeLoadReport>,

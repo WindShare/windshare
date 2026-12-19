@@ -92,6 +92,9 @@ mod activity;
 #[path = "host/fleet/reconcile.rs"]
 mod directory_reconcile;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "host/fleet/observation.rs"]
+mod fleet_observation;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "host/fleet/route.rs"]
 mod fleet_route;
 #[cfg(all(test, not(target_arch = "wasm32")))]
