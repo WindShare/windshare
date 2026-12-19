@@ -51,6 +51,28 @@ pub(super) enum NodeAdmission {
     ContributionDisabled,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SchedulingPolicy {
+    Fixed(Class),
+    Account {
+        issuer: Issuer,
+        account: AccountId,
+        quota: Option<Quota>,
+    },
+}
+
+impl SchedulingPolicy {
+    pub(super) fn class(self, now: u64) -> (Class, Option<Allowance>) {
+        match self {
+            Self::Fixed(class) => (class, None),
+            Self::Account { quota, .. } => {
+                let allowance = quota.map_or(Allowance::Stale, |snapshot| snapshot.allowance(now));
+                (Entitlement::class(allowance), Some(allowance))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Service {
     // Read-mostly access checks (including concurrent frame submission) share
@@ -213,16 +235,14 @@ impl Service {
         self.read().owner(attribution)
     }
 
-    pub(super) fn classifier(
-        &self,
-        now: u64,
-    ) -> impl Fn(Attribution) -> (Class, Option<Allowance>) + '_ {
+    pub(super) fn classifier(&self) -> impl Fn(Attribution) -> SchedulingPolicy + '_ {
         let state = self.read();
-        move |attribution| state.class(attribution, now)
+        move |attribution| state.scheduling_policy(attribution)
     }
 
+    #[cfg(test)]
     pub fn class(&self, attribution: Attribution, now: u64) -> (Class, Option<Allowance>) {
-        self.read().class(attribution, now)
+        self.classifier()(attribution).class(now)
     }
 
     pub(crate) fn allowance(&self, issuer: Issuer, account: AccountId, now: u64) -> Allowance {
@@ -336,17 +356,20 @@ impl State {
                 .map_or(self.policy.anonymous, |p| p.anonymous)
     }
 
-    pub(super) fn class(&self, attribution: Attribution, now: u64) -> (Class, Option<Allowance>) {
+    fn scheduling_policy(&self, attribution: Attribution) -> SchedulingPolicy {
         match attribution {
-            Attribution::Credential { .. } if self.owner(attribution) => (Class::Owner, None),
-            Attribution::Credential { .. } => (Class::Priority, None),
-            Attribution::Anonymous => (Class::Lowest, None),
+            Attribution::Credential { .. } if self.owner(attribution) => {
+                SchedulingPolicy::Fixed(Class::Owner)
+            }
+            Attribution::Credential { .. } => SchedulingPolicy::Fixed(Class::Priority),
+            Attribution::Anonymous => SchedulingPolicy::Fixed(Class::Lowest),
             Attribution::Account {
                 issuer, account, ..
-            } => {
-                let allowance = self.quotas.allowance((issuer, account), now);
-                (Entitlement::class(allowance), Some(allowance))
-            }
+            } => SchedulingPolicy::Account {
+                issuer,
+                account,
+                quota: self.quotas.snapshot((issuer, account)),
+            },
         }
     }
 

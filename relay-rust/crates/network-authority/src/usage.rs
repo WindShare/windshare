@@ -432,7 +432,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
             let mut usage = load::<DailyUsageRecord>(&self.store, &usage_key)?.unwrap_or_default();
             let previous_ms = usage.priority_ms;
             let previous_bytes = usage.bytes;
-            if usage.charge(bytes, intervals)? {
+            let charge = usage.charge(bytes, intervals)?;
+            if charge.changed {
                 save(&mut self.store, &usage_key, &usage)?;
             }
             if reported_ms > 0 {
@@ -443,6 +444,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     ?account,
                     day,
                     reported_ms,
+                    closed_history_gaps = charge.closed_gaps,
+                    unbilled_history_gap_ms = charge.closed_gap_ms,
                     merged_delta_ms = usage.priority_ms.saturating_sub(previous_ms),
                     total_priority_ms = usage.priority_ms,
                     remaining_priority_seconds = limits.daily_priority_seconds.saturating_sub(usage.priority_seconds()),

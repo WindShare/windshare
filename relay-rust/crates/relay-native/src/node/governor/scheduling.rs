@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::{
-    Attribution, Issuer,
+    AccountId, Attribution, Issuer,
     entitlement::Class,
     governor::{Demand, Scheduler},
 };
@@ -58,7 +58,9 @@ pub(super) struct State {
     classified: u64,
     class_revision: u64,
     candidates: Candidates,
-    episodes: Episodes,
+    granted_priority: Vec<AccountId>,
+    pub(super) episodes: Episodes,
+    pub(super) pending_priority: Vec<PrioritySpan>,
 }
 
 impl State {
@@ -74,7 +76,9 @@ impl State {
             classified: 0,
             class_revision: 0,
             candidates: Candidates::default(),
+            granted_priority: Vec::new(),
             episodes: Episodes::default(),
+            pending_priority: Vec::new(),
         }
     }
 
@@ -120,17 +124,24 @@ impl State {
         second: u64,
     ) -> Vec<Reclassification> {
         let revision = access.class_revision();
-        if self.classified == second && self.class_revision == revision {
+        if !self.episodes.limits.take_change()
+            && self.classified == second
+            && self.class_revision == revision
+        {
             return Vec::new();
         }
         if self.classified != second {
             access.expire_quotas(second);
+            self.episodes.limits.expire(second);
         }
         let mut reclassified = Vec::new();
-        let classify = access.classifier(second);
+        let classify = access.classifier();
         for lane in self.lanes.values_mut() {
             let principal = lane.attribution.principal(lane.session.0);
-            let (to, allowance) = classify(lane.attribution);
+            let (to, allowance) = self
+                .episodes
+                .limits
+                .classify(classify(lane.attribution), second);
             lane.class = to;
             if let Some(from) = self.scheduler.reclassify(principal, to) {
                 reclassified.push(Reclassification {
@@ -211,6 +222,7 @@ impl State {
         now: Instant,
         meter: Option<(Issuer, Sample)>,
     ) -> Vec<PrioritySpan> {
+        self.granted_priority.clear();
         let available = self.pacing.replenish(now);
         let mut remaining = available;
         let pressure = loop {
@@ -265,6 +277,15 @@ impl State {
                     .get_mut(&lane.writer)
                     .expect("live destination");
                 writer.grant(id, bytes, now);
+                if let Some((reporting, _)) = meter
+                    && lane.class == Class::Priority
+                    && let Attribution::Account {
+                        issuer, account, ..
+                    } = lane.attribution
+                    && issuer == reporting
+                {
+                    self.granted_priority.push(account);
+                }
                 if caller != Some(lane.writer) {
                     writer.wake.notify_one();
                 }
@@ -277,12 +298,15 @@ impl State {
         let Some((issuer, at)) = meter else {
             return Vec::new();
         };
-        if !self.episodes.needs_candidates(pressure, at.monotonic) {
-            return self.episodes.observe(at, pressure, &[]);
-        }
-        self.collect_candidates(issuer, now);
+        let accounts = if self.episodes.needs_candidates(pressure, at.monotonic) {
+            self.collect_candidates(issuer, now);
+            self.candidates.accounts()
+        } else {
+            &[]
+        };
+        self.granted_priority.sort_unstable();
         self.episodes
-            .observe(at, pressure, self.candidates.accounts())
+            .schedule(at, pressure, accounts, &self.granted_priority)
     }
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
@@ -304,7 +328,7 @@ impl State {
     }
 
     pub(super) fn close_contention(&mut self, at: Sample) -> Vec<PrioritySpan> {
-        self.episodes.observe(at, Pressure::Idle, &[])
+        self.episodes.schedule(at, Pressure::Idle, &[], &[])
     }
 
     pub(super) fn take(&mut self, writer: WriterId) -> Option<(u64, WritePermit)> {

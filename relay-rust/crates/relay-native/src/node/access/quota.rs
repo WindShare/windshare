@@ -57,7 +57,7 @@ impl Quota {
         }
     }
 
-    fn allowance(self, now: u64) -> Allowance {
+    pub(super) fn allowance(self, now: u64) -> Allowance {
         self.balance.map_or(Allowance::Stale, |balance| {
             Entitlement {
                 day: self.day,
@@ -79,10 +79,15 @@ pub(super) struct Quotas {
 }
 
 impl Quotas {
-    pub(super) fn allowance(&self, key: AccountKey, now: u64) -> Allowance {
+    pub(super) fn snapshot(&self, key: AccountKey) -> Option<Quota> {
         self.accounts
             .get(&key)
+            .copied()
             .filter(|quota| quota.day >= self.day_floor)
+    }
+
+    pub(super) fn allowance(&self, key: AccountKey, now: u64) -> Allowance {
+        self.snapshot(key)
             .map_or(Allowance::Stale, |quota| quota.allowance(now))
     }
 

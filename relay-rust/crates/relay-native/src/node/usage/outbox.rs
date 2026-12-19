@@ -74,6 +74,7 @@ impl Reporter {
         reference_now: u64,
         clock: impl FnOnce() -> i64,
     ) -> Result<bool> {
+        self.node.governor.checkpoint_priority();
         let records = match mode {
             FlushMode::All => self.node.usage.drain_all(),
             FlushMode::Due => {

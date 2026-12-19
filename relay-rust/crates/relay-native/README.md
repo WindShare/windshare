@@ -67,13 +67,15 @@ Owners preempt public traffic. During congestion the governor shares public band
 between Priority, Standard and Lowest at a 30:5:1 ratio, then fairly across principals
 and sessions. Local service keys receive Priority. Idle capacity is shared.
 
-Official accounts spend priority time only when competing with another principal for
-saturated bandwidth. A burst qualifies after 150 ms of competition. Gaps shorter
-than one second preserve progress but cost nothing. The authority counts the union of
-qualifying millisecond intervals across nodes per UTC day, including the first 150 ms.
-Spending the daily priority time moves an account to Standard. Spending its relay data,
-or waiting for a fresh allowance, moves it to Lowest. Completed socket writes count
-toward daily relay data. Admin blocks and credential revocations independently control access.
+Official accounts spend priority time only during saturated competition with another
+principal. A send grant confirms service for that refill and continuing contention
+for up to one second. Waiting alone is free. After 150 ms of service, the entire
+burst counts. Gaps under one second preserve progress without spending time.
+
+The governor moves an account to Standard when its local estimate runs out. Reports
+include all qualified service through the checkpoint. Newer authority revisions
+reconcile usage across nodes. Exhausted data or a stale allowance gives Lowest.
+Completed socket writes count toward daily data. Blocks and revocations govern access.
 
 REGISTER acknowledgements follow committed SQLite receipts. STOP intent survives restart through cleanup.
 The relay retains the final receipt for 24 hours and reclaims expired rows in batches.

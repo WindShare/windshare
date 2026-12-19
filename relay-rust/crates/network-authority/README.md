@@ -81,12 +81,15 @@ Use **Accounts** to find an account by ID or username and inspect its daily usag
 **Restrictions** manages active account and share restrictions.
 
 Tickets last 12 hours. Entitlements last five minutes and apply to one UTC day.
-Accounts receive 10 minutes of priority time by default. Overlapping contention counts
-once. Only the daily total is rounded down to whole seconds. Spending this time
-moves the account to Standard. Exhausted data or stale entitlements give it Lowest.
-These soft limits take effect as nodes refresh. To estimate propagation delay, match
-`account_allowance_exhausted.observed_at` to `governor_principal_reclassified.applied_at`
-by issuer, account, UTC day and allowance, excluding stale snapshots.
+Accounts receive 10 minutes of priority time by default. Overlapping service counts
+once per UTC day. Only the daily total is rounded down to whole seconds. Dense
+days keep the latest two report cycles exact. Older gaps may be compacted, so
+late service in those gaps is free. Compaction never charges idle time.
+
+Nodes can move to Standard on local exhaustion before the next refresh. Exhausted
+data or stale entitlements give Lowest. Compare `governor_priority_estimate_exhausted`
+(`estimated_at_ms`), `account_allowance_exhausted` (`observed_at`, seconds) and
+`governor_principal_reclassified` (`applied_at`, seconds) by issuer, account and day.
 Usage retries preserve batch IDs and accounting days across restarts.
 Revocations and blocks persist until an explicit newer decision.
 

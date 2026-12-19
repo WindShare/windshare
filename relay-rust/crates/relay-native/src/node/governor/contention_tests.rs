@@ -73,3 +73,90 @@ fn continuous_service_stays_compact_under_clock_read_jitter() {
     );
     assert!(spans.len() <= 5);
 }
+
+#[test]
+fn fractional_service_is_independent_of_submillisecond_phase() {
+    for phase in [0, 900] {
+        let start = Instant::now();
+        let sample = |us| Sample {
+            monotonic: start + Duration::from_micros(us),
+            utc: Duration::from_micros(phase + us),
+        };
+        let mut tracker = Episodes::default();
+        let mut spans = Vec::new();
+        for i in 0..1_000 {
+            let at = i * 5_000;
+            spans.extend(tracker.observe(sample(at), Pressure::Saturated, &[ACCOUNT]));
+            spans.extend(tracker.observe(sample(at + 200), Pressure::Idle, &[]));
+            if i < 749 {
+                assert_eq!(spans, []);
+            }
+        }
+        assert_eq!(duration_ms(&spans), 200);
+        assert!(
+            spans
+                .windows(2)
+                .all(|pair| pair[0].end_ms <= pair[1].start_ms)
+        );
+    }
+}
+
+#[test]
+fn a_checkpoint_preserves_grace_and_publishes_a_busy_tail_exactly_once() {
+    let start = Instant::now();
+    let sample = |ms| Sample {
+        monotonic: start + Duration::from_millis(ms),
+        utc: Duration::from_millis(ms),
+    };
+    let mut tracker = Episodes::default();
+    let mut emitted = Vec::new();
+    for ms in (0..600_000).step_by(25) {
+        emitted.extend(tracker.schedule(sample(ms), Pressure::Saturated, &[ACCOUNT], &[ACCOUNT]));
+        if ms == 100 {
+            assert_eq!(tracker.checkpoint(sample(ms)), []);
+        }
+    }
+    emitted.extend(tracker.checkpoint(sample(600_000)));
+    assert_eq!(duration_ms(&emitted), 600_000);
+    assert_eq!(tracker.checkpoint(sample(600_000)), []);
+    assert_eq!(
+        duration_ms(&tracker.schedule(sample(600_005), Pressure::Idle, &[], &[])),
+        5
+    );
+}
+
+#[test]
+fn a_prior_grant_cannot_pay_for_a_new_wait_during_the_quiet_period() {
+    let start = Instant::now();
+    let sample = |ms| Sample {
+        monotonic: start + Duration::from_millis(ms),
+        utc: Duration::from_millis(ms),
+    };
+    let mut tracker = Episodes::default();
+    let mut emitted = Vec::new();
+    for ms in (0..200).step_by(5) {
+        emitted.extend(tracker.schedule(sample(ms), Pressure::Saturated, &[ACCOUNT], &[ACCOUNT]));
+    }
+    emitted.extend(tracker.schedule(sample(200), Pressure::Idle, &[], &[]));
+    for ms in (250..500).step_by(5) {
+        emitted.extend(tracker.schedule(sample(ms), Pressure::Saturated, &[ACCOUNT], &[]));
+    }
+    emitted.extend(tracker.checkpoint(sample(500)));
+    assert_eq!(duration_ms(&emitted), 200);
+}
+
+#[test]
+fn one_grant_cannot_authorize_an_indefinite_wait_on_a_saturated_lane() {
+    let start = Instant::now();
+    let mut tracker = Episodes::default();
+    let mut spans = Vec::new();
+    for ms in (0..=2_000).step_by(5) {
+        let at = Sample {
+            monotonic: start + Duration::from_millis(ms),
+            utc: Duration::from_millis(ms),
+        };
+        let grants: &[AccountId] = if ms == 0 { &[ACCOUNT] } else { &[] };
+        spans.extend(tracker.schedule(at, Pressure::Saturated, &[ACCOUNT], grants));
+    }
+    assert_eq!(duration_ms(&spans), 1_000);
+}

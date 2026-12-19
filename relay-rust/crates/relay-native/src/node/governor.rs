@@ -1,6 +1,7 @@
 //! Node-wide pacing, with one fair scheduling identity for both session directions.
 mod contention;
 mod handoff;
+mod limits;
 mod pacing;
 mod preemption;
 mod scheduling;
@@ -75,13 +76,6 @@ struct Reclassification {
     applied_at: u64,
 }
 
-#[must_use]
-#[derive(Default)]
-struct ScheduleEffects {
-    emitted: Vec<PrioritySpan>,
-    reclassified: Vec<Reclassification>,
-}
-
 impl Governor {
     pub fn new(access: Service, usage: Collector) -> Self {
         Self {
@@ -118,16 +112,12 @@ impl Governor {
             let effects = if change.governed {
                 self.schedule_locked(&mut state, None, Sample::now(now), |_| {})
             } else {
-                let emitted = if self.usage.is_configured() {
-                    state.close_contention(Sample::now(now))
-                } else {
-                    Vec::new()
-                };
-                state.reset();
-                ScheduleEffects {
-                    emitted,
-                    reclassified: Vec::new(),
+                if self.usage.is_configured() {
+                    let tail = state.close_contention(Sample::now(now));
+                    state.pending_priority.extend(tail);
                 }
+                state.reset();
+                Vec::new()
             };
             self.paced.store(change.governed, Ordering::Release);
             self.preempting.store(change.preempting, Ordering::Release);
@@ -136,10 +126,10 @@ impl Governor {
             }
             effects
         } else {
-            ScheduleEffects::default()
+            Vec::new()
         };
         drop(state);
-        self.finish_schedule(effects);
+        log_reclassifications(effects);
         if change.changed {
             tracing::info!(
                 event = "governor_capacity_changed",
@@ -185,9 +175,11 @@ impl Governor {
         window: Arc<WriteWindow>,
     ) -> Option<LaneLease> {
         let mut state = self.state.lock().expect("governor");
-        let class = self
-            .access
-            .class(attribution, super::now().unsigned_abs())
+        let policy = self.access.classifier()(attribution);
+        let class = state
+            .episodes
+            .limits
+            .classify(policy, super::now().unsigned_abs())
             .0;
         let id = state.register(Key::from(flow.session()), attribution, class, wake, window)?;
         drop(state);
@@ -240,7 +232,7 @@ impl Governor {
             self.wake.notify_one();
         }
         drop(state);
-        self.finish_schedule(effects);
+        log_reclassifications(effects);
         log_preemption(preemption);
         grant
     }
@@ -253,28 +245,29 @@ impl Governor {
         caller: Option<WriterId>,
         sample: Sample,
         before_grant: impl FnOnce(&mut State),
-    ) -> ScheduleEffects {
+    ) -> Vec<Reclassification> {
+        let meter = self.usage.reporting_issuer().map(|issuer| {
+            state.episodes.limits.bind(issuer);
+            (issuer, sample)
+        });
         let reclassified = state.refresh_classes(&self.access, sample.utc.as_secs());
         before_grant(state);
-        let emitted = state.grant_pending(caller, sample.monotonic, self.meter(sample));
-        ScheduleEffects {
-            emitted,
-            reclassified,
-        }
+        let emitted = state.grant_pending(caller, sample.monotonic, meter);
+        state.pending_priority.extend(emitted);
+        reclassified
     }
 
-    fn finish_schedule(&self, effects: ScheduleEffects) {
-        self.collect(&effects.emitted);
-        log_reclassifications(effects.reclassified);
-    }
-
-    fn meter(&self, sample: Sample) -> Option<(windshare_relay_access::Issuer, Sample)> {
-        self.usage.reporting_issuer().map(|issuer| (issuer, sample))
-    }
-
-    fn collect(&self, emitted: &[PrioritySpan]) {
-        if !emitted.is_empty() {
-            self.usage.record_priority(emitted);
+    pub(super) fn checkpoint_priority(&self) {
+        // Transfer ownership at the same lock boundary as each scheduling decision.
+        // Publishing after unlocking on every grant lets a report overtake its tail.
+        let spans = {
+            let mut state = self.state.lock().expect("governor");
+            let tail = state.episodes.checkpoint(Sample::now(Instant::now()));
+            state.pending_priority.extend(tail);
+            std::mem::take(&mut state.pending_priority)
+        };
+        if !spans.is_empty() {
+            self.usage.record_priority(&spans);
         }
     }
 
@@ -298,7 +291,7 @@ impl Governor {
         let effects = self.schedule_locked(&mut state, None, sample, |_| {});
         let waiting = state.waiting();
         drop(state);
-        self.finish_schedule(effects);
+        log_reclassifications(effects);
         log_preemption(preemption);
         waiting
     }
@@ -362,10 +355,10 @@ impl Drop for LaneLease {
             self.governor
                 .schedule_locked(&mut state, None, Sample::now(Instant::now()), |_| {})
         } else {
-            ScheduleEffects::default()
+            Vec::new()
         };
         drop(state);
-        self.governor.finish_schedule(effects);
+        log_reclassifications(effects);
     }
 }
 
@@ -376,3 +369,7 @@ mod saturation_tests;
 #[cfg(test)]
 #[path = "governor/governor_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "governor/service_tests.rs"]
+mod service_tests;

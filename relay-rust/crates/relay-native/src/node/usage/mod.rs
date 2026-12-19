@@ -48,7 +48,7 @@ pub(super) struct PendingUsage {
 
 impl PendingUsage {
     fn add_interval(&mut self, interval: DayIntervalMs) {
-        // Two governor callers can publish out of order after releasing the lock.
+        // Wall-clock corrections can place a later publication before an earlier one.
         match self.priority_intervals.last_mut() {
             Some(last) if last.0 > interval.0 => {
                 self.priority_intervals.push(interval);
@@ -125,7 +125,9 @@ impl Collector {
         let Some(issuer) = self.reporting_issuer() else {
             return;
         };
-        let mut records = self.records.lock().expect("usage collector");
+        // A fragmented minute can contain thousands of spans. Split and coalesce
+        // them before taking the lock shared with completed socket writes.
+        let mut records = BTreeMap::new();
         for &PrioritySpan {
             account,
             mut start_ms,
@@ -154,7 +156,7 @@ impl Collector {
                 start_ms = end;
             }
         }
-        drop(records);
+        self.restore(records);
     }
 
     pub(crate) fn take_entitlement_requests(&self) -> Vec<AccountId> {
@@ -195,12 +197,14 @@ impl Collector {
 
     fn restore(&self, records: BTreeMap<Key, PendingUsage>) {
         let mut pending = self.records.lock().expect("usage collector");
-        for (key, restored) in records {
+        for (key, mut restored) in records {
             pending
                 .entry(key)
                 .and_modify(|entry| {
                     entry.bytes = entry.bytes.saturating_add(restored.bytes);
-                    if !restored.priority_intervals.is_empty() {
+                    if entry.priority_intervals.is_empty() {
+                        entry.priority_intervals = std::mem::take(&mut restored.priority_intervals);
+                    } else if !restored.priority_intervals.is_empty() {
                         entry.priority_intervals =
                             union(&entry.priority_intervals, &restored.priority_intervals);
                     }
