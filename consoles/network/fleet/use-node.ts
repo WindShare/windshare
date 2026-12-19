@@ -29,7 +29,7 @@ export function useNode(api: AuthorityClient, fleet: Fleet, id?: string) {
 
   if (id === undefined) return
   return {
-    id, api, directory, node: key === undefined ? null : sample?.value && sample.value.node,
+    id, api, snapshot: key === undefined ? null : sample?.value,
     error: observation.error, refresh: observation.refresh, refreshing: observation.refreshing,
     recheck: async () => (await observation.recheck())?.value?.directory,
     policySaved: fleet.policySaved, managed,

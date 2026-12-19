@@ -145,7 +145,7 @@ export function Nodes({ fleet, detail }: { fleet: Fleet; detail?: NodeView }) {
   // Keep the operator's filter when stepping into a node and back.
   const [selected, select] = useState<NodeIssue | null>(null)
   const head = directoryHead(fleet.cache)
-  if (detail) return <SelectedNode key={detail.id} head={head} {...detail} />
+  if (detail) return <SelectedNode key={detail.id} head={head} detail={detail} />
   const { cache, loadMore, loading, error, pagingError } = fleet
   const { snapshot, listed, directoryFor } = visibleFleet(cache)
   const { entries: nodes, next_cursor: cursor } = snapshot.node_page
@@ -159,7 +159,7 @@ export function Nodes({ fleet, detail }: { fleet: Fleet; detail?: NodeView }) {
         : <>{t.snapshotReceived} <DateStamp millis={snapshot.receivedAt} seconds /></>}</small>
     </div>
     {nodes.length > 0 && enroll}</div>
-    {error && <Notice feedback={{ kind: 'warning', message: message(networkCopy, 'snapshotStale') }} />}
+    {error && <StaleSnapshot />}
     <FleetOverview summary={summary} snapshot={snapshot} head={head} />
     {nodes.length === 0 ? <div className="panel"><EmptyState icon="network" title={t.noNodes}>
       <p>{t.registerHint}</p>{enroll}</EmptyState></div>
@@ -174,14 +174,26 @@ export function Nodes({ fleet, detail }: { fleet: Fleet; detail?: NodeView }) {
   </div>
 }
 
-function SelectedNode({ node, directory, error, refresh, refreshing, ...actions }: NodeView & { head: DirectoryRevision }) {
+function StaleSnapshot() {
+  return <Notice feedback={{ kind: 'warning', message: message(networkCopy, 'snapshotStale') }} />
+}
+
+function SelectedNode({ detail, head }: { detail: NodeView; head: DirectoryRevision }) {
   const t = useCopy(networkCopy)
-  if (node && directory) return <NodeDetail node={node} directory={directory} {...actions} stale={!!error} />
-  return <div className="view"><BackLink href="#nodes">{t.backToNodes}</BackLink><h1>{t.nodeDetails}</h1>
-    <ReadError error={error} retry={refresh} />
-    {(refreshing || (!error && node === undefined)) &&
-      <p className="resource-loading" role="status"><Icon name="loader" />{t.loadingNode}</p>}
-    {node === null && !refreshing && !error && <div className="panel"><EmptyState icon="server" title={t.nodeNotFound} /></div>}
+  const { snapshot, error, refresh, refreshing, api, policySaved, managed } = detail
+  // A confirmed absence is a snapshot too. Only an unresolved lookup needs a blocking loader.
+  const unresolved = snapshot === undefined
+  return <div className="view"><BackLink href="#nodes">{t.backToNodes}</BackLink>
+    <div className="section-title">
+      <h1>{snapshot?.node.spec.alias ?? t.nodeDetails}</h1>
+      {snapshot && head.kv_delivery.state !== 'delivered' && <div className="actions"><DirectoryBadges head={head} /></div>}
+    </div>
+    {unresolved && (error && !refreshing
+      ? <ReadError error={error} retry={refresh} />
+      : <p className="resource-loading" role="status"><Icon name="loader" />{t.loadingNode}</p>)}
+    {!unresolved && error && <StaleSnapshot />}
+    {snapshot === null && <div className="panel"><EmptyState icon="server" title={t.nodeNotFound} /></div>}
+    {snapshot && <NodeDetail {...snapshot} api={api} policySaved={policySaved} managed={managed} />}
   </div>
 }
 
@@ -196,12 +208,9 @@ function NodeSpecFacts({ spec }: { spec: NodeSpec }) {
   </>
 }
 
-type NodeDetailProps = NodeSnapshot & Pick<NodeView, 'api' | 'policySaved' | 'managed'> & {
-  head: DirectoryRevision
-  stale: boolean
-}
+type NodeDetailProps = NodeSnapshot & Pick<NodeView, 'api' | 'policySaved' | 'managed'>
 
-function NodeDetail({ node, directory, head, api, policySaved, managed, stale }: NodeDetailProps) {
+function NodeDetail({ node, directory, api, policySaved, managed }: NodeDetailProps) {
   const { report, spec } = node
   const applied = reportedPolicyVersion(node)
   const t = useCopy(networkCopy)
@@ -216,12 +225,7 @@ function NodeDetail({ node, directory, head, api, policySaved, managed, stale }:
       return message(networkCopy, 'nodePolicySaved')
     })
   }
-  return <div className="view"><BackLink href="#nodes">{t.backToNodes}</BackLink>
-    <div className="section-title">
-      <h1>{spec.alias}</h1>
-      {head.kv_delivery.state !== 'delivered' && <div className="actions"><DirectoryBadges head={head} /></div>}
-    </div>
-    {stale && <Notice feedback={{ kind: 'warning', message: message(networkCopy, 'snapshotStale') }} />}
+  return <>
     <div className="node-detail-grid"><section className="panel padded"><h2>{t.nodeDetails}</h2>
       <dl className="facts"><NodeSpecFacts spec={spec} />
         <dt>{t.region}</dt><dd>{spec.region}</dd><dt>{t.zone}</dt><dd>{t.zones[spec.zone]}</dd><dt>{t.publicKey}</dt><dd><code>{id}</code></dd>
@@ -262,5 +266,5 @@ function NodeDetail({ node, directory, head, api, policySaved, managed, stale }:
       <Notice feedback={action.feedback} />
     </section></div>
     <FleetControls node={node} api={api} managed={managed} />
-  </div>
+  </>
 }
