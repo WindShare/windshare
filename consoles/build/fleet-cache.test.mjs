@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   cachedNode, committed, directoryHead, fleetObserved, fromFleet, nodeObserved, pageObserved, visibleFleet,
 } from '../network/fleet/cache.ts'
+import { monitor } from '../network/fleet/monitor.ts'
 
 const a = { spec: { node_key: 'A' }, state: 'canary', policy_version: 1, anonymous: true }
 const b = { ...a, spec: { node_key: 'B' } }
@@ -142,7 +143,56 @@ test('same-directory policy and heartbeat advances outrank dispatch order, unver
   assert.equal(cachedNode(nodeObserved(latest, 'A', sample(7, null)), 'A').value, null)
 })
 
-test('enrollment survives offline navigation, removal and subsequent re-enrollment use distinct revisions', () => {
+test('a confirmed enrollment survives both refresh failures until detail and list recover independently', async t => {
+  const added = { node: a, directory: { ...second, listed: true } }
+  const reported = { ...a, report: { reported_at: 45 } }
+  const recovered = { ...second, kv_delivery: delivered }
+  const before = list(1, [])
+  let cache = committed(fromFleet(before), receipt(3, added, 2))
+
+  const offline = new Error('offline')
+  const failures = {}
+  let online = false
+  async function read(value) {
+    if (!online) throw offline
+    return value
+  }
+
+  const visibility = new EventTarget()
+  const fleet = monitor({
+    watching: false, receivedAt: before.receivedAt,
+    read: () => read(list(7, [reported], recovered)),
+    accept: result => { cache = fleetObserved(cache, result) },
+    failed: error => { failures.list = error },
+  }, visibility)
+  t.after(fleet.stop)
+  const detail = monitor({
+    receivedAt: null,
+    read: () => read(sample(6, { node: reported, directory: { ...recovered, listed: true } })),
+    accept: result => { cache = nodeObserved(cache, 'A', result) },
+    failed: error => { failures.detail = error },
+  }, visibility)
+  t.after(detail.stop)
+
+  await Promise.all([fleet.refreshAfterWrite(), detail.refresh()])
+  assert.deepEqual(failures, { list: offline, detail: offline })
+  assert.deepEqual(cachedNode(cache, 'A').value, added)
+  assert.deepEqual(visibleFleet(cache).snapshot.node_page.entries, [a])
+  assert.equal(visibleFleet(cache).snapshot.receivedAt, before.receivedAt)
+  assert.equal(cache.invalidated, true)
+
+  online = true
+  await detail.refresh()
+  assert.deepEqual(cachedNode(cache, 'A').value.node, reported)
+  assert.deepEqual(directoryHead(cache).kv_delivery, delivered)
+  assert.equal(cache.invalidated, true)
+
+  await fleet.refresh()
+  assert.deepEqual(visibleFleet(cache).snapshot.node_page.entries, [reported])
+  assert.equal(cache.invalidated, false)
+})
+
+test('removal and subsequent re-enrollment use distinct revisions', () => {
   const added = { node: { ...a, spec: { node_key: 'C' } }, directory: { ...second, listed: true } }
   const cache = committed(initial, receipt(2, added))
   assert.deepEqual(cachedNode(cache, 'C').value, added)
