@@ -50,7 +50,7 @@ function ActivityBreakdown({ activity }: { activity: Activity }) {
     ['challenges', t.challenges + ' (428)'],
     ['other_4xx', t.other4xx],
   ] as const
-  return <table className="activity-table" aria-label={t.serviceActivity}>
+  return <table className="breakdown-table activity-table" aria-label={t.serviceActivity}>
     <thead><tr>
       <th scope="col">{t.apiGroup}</th>
       {columns.map(([key, label]) => <th key={key} scope="col">{label}</th>)}
@@ -74,9 +74,9 @@ export function ServiceActivity({ activity, directory }: { activity: Activity; d
     : t.activityWindow(window_seconds / SECONDS_PER_MINUTE)
   const rate = errorRate(total, locale)
   const delivery = directory.kv_delivery
-  return <details className="service-activity" onToggle={event => setExpanded(event.currentTarget.open)}>
+  return <details className="fleet-breakdown" onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>
-      <span className="activity-title"><strong>{t.serviceActivity}</strong> {coverage}</span>
+      <span className="breakdown-title"><strong>{t.serviceActivity}</strong> {coverage}</span>
       <span>{t.requests} <strong>{total.requests.toLocaleString(locale)}</strong></span>
       <span data-errors={total.server_errors > 0} title={t.serverErrorScope}>{t.serverErrors}{' '}
         <strong>{total.server_errors.toLocaleString(locale)}</strong>{rate && ` (${rate})`}
@@ -85,7 +85,7 @@ export function ServiceActivity({ activity, directory }: { activity: Activity; d
       <span>{t.accountsCreated} <strong>{activity.accounts_created.toLocaleString(locale)}</strong></span>
       <Icon name="down" size={16} />
     </summary>
-    <div className="activity-body">
+    <div className="breakdown-body">
       {expanded && total.requests > 0 && <ActivityTrends minutes={activity.minutes} />}
       <ActivityBreakdown activity={activity} />
       <small>{t.activityScope} {t.serverErrorScope}</small>

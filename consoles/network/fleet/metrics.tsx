@@ -1,6 +1,6 @@
 import { useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
-import { BITS_PER_MEGABIT, type FleetSummary, type RelayEgress } from './health'
+import { BITS_PER_MEGABIT, type RelayEgress } from './health'
 
 const MEGABITS_PER_GIGABIT = 1_000
 const RATE_SIGNIFICANT_DIGITS = 3
@@ -16,10 +16,10 @@ export function MissingMetric({ label }: { label: string }) {
   return <span title={label}><span aria-hidden="true">—</span><span className="sr-only">{label}</span></span>
 }
 
-export function FleetEgress({ bandwidth }: { bandwidth: FleetSummary['bandwidth'] }) {
+export function FleetEgress({ bps }: { bps?: number }) {
   const { locale } = useLocale()
-  if (!bandwidth) return <MissingMetric label={networkCopy[locale].noEgressData} />
-  const mbps = bandwidth.bps / BITS_PER_MEGABIT
+  if (bps === undefined) return <MissingMetric label={networkCopy[locale].noEgressData} />
+  const mbps = bps / BITS_PER_MEGABIT
   const gigabits = mbps >= MEGABITS_PER_GIGABIT
   const value = gigabits ? mbps / MEGABITS_PER_GIGABIT : mbps
   return <>{formatRate(value, locale)} <span className="egress-unit">{gigabits ? 'Gbps' : 'Mbps'}</span></>
