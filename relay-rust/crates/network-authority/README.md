@@ -86,8 +86,9 @@ once per UTC day. Only the daily total is rounded down to whole seconds. Dense
 days keep the latest two report cycles exact. Older gaps may be compacted, so
 late service in those gaps is free. Compaction never charges idle time.
 
-Nodes can move to Standard on local exhaustion before the next refresh. Exhausted
-data or stale entitlements give Lowest. Compare `governor_priority_estimate_exhausted`
+Nodes move to Standard on local exhaustion. Only a status balance covering a
+confirmed usage batch settles its local debit. Exhausted data or stale entitlements
+give Lowest. Compare `governor_priority_estimate_exhausted`
 (`estimated_at_ms`), `account_allowance_exhausted` (`observed_at`, seconds) and
 `governor_principal_reclassified` (`applied_at`, seconds) by issuer, account and day.
 Usage retries preserve batch IDs and accounting days across restarts.

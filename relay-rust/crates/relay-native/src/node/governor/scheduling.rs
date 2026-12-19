@@ -1,5 +1,6 @@
 use super::contention::{Candidates, Episodes, Pressure, Sample};
 use super::handoff::{Destination, WriterId};
+use super::limits::Limits;
 use super::{
     Bandwidth, Key, MAX_FRAME, MAX_SESSIONS, PrioritySpan, Reclassification, Service, WritePermit,
     WriteWindow,
@@ -58,8 +59,9 @@ pub(super) struct State {
     classified: u64,
     class_revision: u64,
     candidates: Candidates,
-    granted_priority: Vec<AccountId>,
-    pub(super) episodes: Episodes,
+    granted_priority: Vec<(AccountId, u64)>,
+    episodes: Episodes,
+    pub(super) limits: Limits,
     pub(super) pending_priority: Vec<PrioritySpan>,
 }
 
@@ -78,6 +80,7 @@ impl State {
             candidates: Candidates::default(),
             granted_priority: Vec::new(),
             episodes: Episodes::default(),
+            limits: Limits::default(),
             pending_priority: Vec::new(),
         }
     }
@@ -124,7 +127,7 @@ impl State {
         second: u64,
     ) -> Vec<Reclassification> {
         let revision = access.class_revision();
-        if !self.episodes.limits.take_change()
+        if !self.limits.take_change()
             && self.classified == second
             && self.class_revision == revision
         {
@@ -132,16 +135,13 @@ impl State {
         }
         if self.classified != second {
             access.expire_quotas(second);
-            self.episodes.limits.expire(second);
+            self.limits.expire(second);
         }
         let mut reclassified = Vec::new();
         let classify = access.classifier();
         for lane in self.lanes.values_mut() {
             let principal = lane.attribution.principal(lane.session.0);
-            let (to, allowance) = self
-                .episodes
-                .limits
-                .classify(classify(lane.attribution), second);
+            let (to, allowance) = self.limits.classify(classify(lane.attribution), second);
             lane.class = to;
             if let Some(from) = self.scheduler.reclassify(principal, to) {
                 reclassified.push(Reclassification {
@@ -284,7 +284,7 @@ impl State {
                     } = lane.attribution
                     && issuer == reporting
                 {
-                    self.granted_priority.push(account);
+                    self.granted_priority.push((account, bytes));
                 }
                 if caller != Some(lane.writer) {
                     writer.wake.notify_one();
@@ -304,9 +304,27 @@ impl State {
         } else {
             &[]
         };
-        self.granted_priority.sort_unstable();
-        self.episodes
-            .schedule(at, pressure, accounts, &self.granted_priority)
+        let grants = &mut self.granted_priority;
+        grants.sort_unstable_by_key(|&(account, _)| account);
+        grants.dedup_by(|next, previous| {
+            if next.0 != previous.0 {
+                return false;
+            }
+            previous.1 += next.1;
+            true
+        });
+        self.episodes.schedule(
+            at,
+            pressure,
+            accounts,
+            |id| {
+                grants
+                    .binary_search_by_key(&id, |&(account, _)| account)
+                    .ok()
+                    .map(|index| self.pacing.refill_time(grants[index].1))
+            },
+            |span| self.limits.debit(span),
+        )
     }
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
@@ -328,7 +346,19 @@ impl State {
     }
 
     pub(super) fn close_contention(&mut self, at: Sample) -> Vec<PrioritySpan> {
-        self.episodes.schedule(at, Pressure::Idle, &[], &[])
+        self.episodes.schedule(
+            at,
+            Pressure::Idle,
+            &[],
+            |_| None,
+            |span| self.limits.debit(span),
+        )
+    }
+
+    pub(super) fn checkpoint_priority(&mut self, at: Sample) -> Vec<PrioritySpan> {
+        let tail = self.episodes.checkpoint(at, |span| self.limits.debit(span));
+        self.pending_priority.extend(tail);
+        std::mem::take(&mut self.pending_priority)
     }
 
     pub(super) fn take(&mut self, writer: WriterId) -> Option<(u64, WritePermit)> {

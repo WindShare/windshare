@@ -11,6 +11,74 @@ use windshare_relay_access::{
 };
 
 #[tokio::test]
+async fn only_a_local_receipt_and_following_status_can_clear_local_service() {
+    use windshare_relay_access::entitlement::{Class, DEFAULT_DAILY_PRIORITY_SECONDS};
+    use windshare_relay_core::identifiers::ShareId;
+
+    let now = crate::node::now().unsigned_abs();
+    let state = Arc::new(Mutex::new(FakeAuthority::new(now, 1_024, false)));
+    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reporter, store, attribution) =
+        cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
+    let Attribution::Account {
+        issuer, account, ..
+    } = attribution
+    else {
+        unreachable!()
+    };
+    let _resident = reporter
+        .node
+        .access
+        .reserve(ShareId::new([7; 12]).unwrap(), attribution)
+        .unwrap();
+    let governor = &reporter.node.governor;
+    let day = now / DAY_SECONDS;
+    let duration_ms = DEFAULT_DAILY_PRIORITY_SECONDS * MILLIS_PER_SECOND;
+    let node = reporter.signing_key.verifying_key().to_bytes();
+    // An earlier process left an unacknowledged report for the same account.
+    store
+        .enqueue_usage(
+            issuer,
+            node,
+            now + DEFAULT_DAILY_PRIORITY_SECONDS,
+            &[vec![UsageRecord {
+                account,
+                day,
+                bytes: 0,
+                priority_intervals: vec![DayIntervalMs(0, u32::try_from(duration_ms).unwrap())],
+            }]],
+        )
+        .unwrap();
+    reporter.refresh().await.unwrap();
+    assert_eq!(governor.test_class(attribution, now), Class::Priority);
+    governor.test_record_service(PrioritySpan {
+        account,
+        start_ms: day * DAY_MILLIS,
+        end_ms: day * DAY_MILLIS + duration_ms,
+    });
+    reporter
+        .flush(FlushMode::Due, now, crate::node::now)
+        .await
+        .unwrap();
+    reporter.retry().await.unwrap();
+    reporter.refresh().await.unwrap();
+    assert_eq!(governor.test_class(attribution, now), Class::Standard);
+
+    state.lock().unwrap().fail_usage = true;
+    assert!(reporter.retry().await.is_err());
+    reporter.refresh().await.unwrap();
+    assert_eq!(governor.test_class(attribution, now), Class::Standard);
+    state.lock().unwrap().fail_usage = false;
+    reporter.retry().await.unwrap();
+    assert_eq!(governor.test_class(attribution, now), Class::Standard);
+    // The authority kept the same balance, as for fully overlapping service.
+    reporter.refresh().await.unwrap();
+    assert_eq!(governor.test_class(attribution, now), Class::Priority);
+    server.abort();
+}
+
+#[tokio::test]
 async fn interval_only_flush_survives_clock_rollback_and_restore_unions_concurrent_work() {
     let now = crate::node::now().unsigned_abs();
     let authority = FakeAuthority::new(now, 1024, false);

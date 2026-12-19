@@ -170,8 +170,13 @@ fn episodes_publish_qualified_time_and_tail_before_sleep_without_counting_pauses
         sample(301, Pressure::Idle),
         [span(1, midnight_ms, midnight_ms + 151)]
     );
+    // The new grant is within the same burst. Only the writer handoff can
+    // count before the long pause, regardless of when the next wake arrives.
     assert_eq!(sample(1200, Pressure::Saturated), []);
-    assert_eq!(sample(40_000, Pressure::Idle), []);
+    assert_eq!(
+        sample(40_000, Pressure::Idle),
+        [span(1, midnight_ms + 1_050, midnight_ms + 1_055),]
+    );
 }
 
 #[test]

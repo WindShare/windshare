@@ -68,13 +68,13 @@ between Priority, Standard and Lowest at a 30:5:1 ratio, then fairly across prin
 and sessions. Local service keys receive Priority. Idle capacity is shared.
 
 Official accounts spend priority time only during saturated competition with another
-principal. A send grant confirms service for that refill and continuing contention
-for up to one second. Waiting alone is free. After 150 ms of service, the entire
-burst counts. Gaps under one second preserve progress without spending time.
+principal. A grant covers at most the preceding frame refill or 25 ms of scheduler
+catch-up, whichever is longer, plus up to 5 ms for writer handoff. Queueing alone
+is free. After 150 ms of service the entire burst counts. A quiet second ends it.
 
-The governor moves an account to Standard when its local estimate runs out. Reports
-include all qualified service through the checkpoint. Newer authority revisions
-reconcile usage across nodes. Exhausted data or a stale allowance gives Lowest.
+Local exhaustion moves an account to Standard. Debits stay local until a usage
+receipt and a status balance covering that receipt arrive. Other quota revisions
+cannot clear them. Exhausted data or a stale allowance gives Lowest.
 Completed socket writes count toward daily data. Blocks and revocations govern access.
 
 REGISTER acknowledgements follow committed SQLite receipts. STOP intent survives restart through cleanup.

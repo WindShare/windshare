@@ -2,6 +2,28 @@ use super::*;
 
 const ACCOUNT: AccountId = [1; 16];
 
+impl Episodes {
+    fn sample_grants(
+        &mut self,
+        at: Sample,
+        pressure: Pressure,
+        accounts: &[AccountId],
+        grants: &[AccountId],
+    ) -> Vec<PrioritySpan> {
+        self.schedule(
+            at,
+            pressure,
+            accounts,
+            |id| grants.contains(&id).then_some(TICK),
+            |_| {},
+        )
+    }
+
+    fn report(&mut self, at: Sample) -> Vec<PrioritySpan> {
+        self.checkpoint(at, |_| {})
+    }
+}
+
 fn measure(origin_ms: u64, ranges: &[(u64, u64)]) -> Vec<PrioritySpan> {
     let start = Instant::now();
     let sample = |ms| Sample {
@@ -111,16 +133,27 @@ fn a_checkpoint_preserves_grace_and_publishes_a_busy_tail_exactly_once() {
     let mut tracker = Episodes::default();
     let mut emitted = Vec::new();
     for ms in (0..600_000).step_by(25) {
-        emitted.extend(tracker.schedule(sample(ms), Pressure::Saturated, &[ACCOUNT], &[ACCOUNT]));
+        emitted.extend(tracker.sample_grants(
+            sample(ms),
+            Pressure::Saturated,
+            &[ACCOUNT],
+            &[ACCOUNT],
+        ));
         if ms == 100 {
-            assert_eq!(tracker.checkpoint(sample(ms)), []);
+            assert_eq!(tracker.report(sample(ms)), []);
         }
     }
-    emitted.extend(tracker.checkpoint(sample(600_000)));
+    emitted.extend(tracker.sample_grants(
+        sample(600_000),
+        Pressure::Saturated,
+        &[ACCOUNT],
+        &[ACCOUNT],
+    ));
+    emitted.extend(tracker.report(sample(600_000)));
     assert_eq!(duration_ms(&emitted), 600_000);
-    assert_eq!(tracker.checkpoint(sample(600_000)), []);
+    assert_eq!(tracker.report(sample(600_000)), []);
     assert_eq!(
-        duration_ms(&tracker.schedule(sample(600_005), Pressure::Idle, &[], &[])),
+        duration_ms(&tracker.sample_grants(sample(600_005), Pressure::Idle, &[], &[])),
         5
     );
 }
@@ -135,18 +168,50 @@ fn a_prior_grant_cannot_pay_for_a_new_wait_during_the_quiet_period() {
     let mut tracker = Episodes::default();
     let mut emitted = Vec::new();
     for ms in (0..200).step_by(5) {
-        emitted.extend(tracker.schedule(sample(ms), Pressure::Saturated, &[ACCOUNT], &[ACCOUNT]));
+        emitted.extend(tracker.sample_grants(
+            sample(ms),
+            Pressure::Saturated,
+            &[ACCOUNT],
+            &[ACCOUNT],
+        ));
     }
-    emitted.extend(tracker.schedule(sample(200), Pressure::Idle, &[], &[]));
+    emitted.extend(tracker.sample_grants(sample(200), Pressure::Idle, &[], &[]));
     for ms in (250..500).step_by(5) {
-        emitted.extend(tracker.schedule(sample(ms), Pressure::Saturated, &[ACCOUNT], &[]));
+        emitted.extend(tracker.sample_grants(sample(ms), Pressure::Saturated, &[ACCOUNT], &[]));
     }
-    emitted.extend(tracker.checkpoint(sample(500)));
+    emitted.extend(tracker.report(sample(500)));
     assert_eq!(duration_ms(&emitted), 200);
 }
 
 #[test]
-fn one_grant_cannot_authorize_an_indefinite_wait_on_a_saturated_lane() {
+fn reporting_during_refill_cannot_change_qualification() {
+    let start = Instant::now();
+    let sample = |us| Sample {
+        monotonic: start + Duration::from_micros(us),
+        utc: Duration::from_micros(us),
+    };
+    for checkpoint in [false, true] {
+        let mut tracker = Episodes::default();
+        let mut spans = Vec::new();
+        for n in 0..30 {
+            let us = n * 20_000;
+            spans.extend(tracker.sample_grants(sample(us), Pressure::Saturated, &[ACCOUNT], &[]));
+            if checkpoint && n == 29 {
+                spans.extend(tracker.report(sample(us + 4_900)));
+            }
+            spans.extend(tracker.sample_grants(
+                sample(us + 5_000),
+                Pressure::Idle,
+                &[],
+                &[ACCOUNT],
+            ));
+        }
+        assert_eq!(duration_ms(&spans), 150);
+    }
+}
+
+#[test]
+fn an_isolated_grant_followed_by_queueing_does_not_qualify() {
     let start = Instant::now();
     let mut tracker = Episodes::default();
     let mut spans = Vec::new();
@@ -156,7 +221,11 @@ fn one_grant_cannot_authorize_an_indefinite_wait_on_a_saturated_lane() {
             utc: Duration::from_millis(ms),
         };
         let grants: &[AccountId] = if ms == 0 { &[ACCOUNT] } else { &[] };
-        spans.extend(tracker.schedule(at, Pressure::Saturated, &[ACCOUNT], grants));
+        spans.extend(tracker.sample_grants(at, Pressure::Saturated, &[ACCOUNT], grants));
     }
-    assert_eq!(duration_ms(&spans), 1_000);
+    spans.extend(tracker.report(Sample {
+        monotonic: start + Duration::from_secs(2),
+        utc: Duration::from_secs(2),
+    }));
+    assert_eq!(spans, []);
 }

@@ -25,8 +25,9 @@ use std::{
 };
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::{
-    Attribution, Principal,
+    AccountId, Attribution, Issuer, Principal,
     entitlement::{Allowance, Class, DAY_SECONDS},
+    usage::UsageRecord,
 };
 use windshare_relay_core::{flow::FlowKey, sessions::SessionKey};
 
@@ -176,11 +177,7 @@ impl Governor {
     ) -> Option<LaneLease> {
         let mut state = self.state.lock().expect("governor");
         let policy = self.access.classifier()(attribution);
-        let class = state
-            .episodes
-            .limits
-            .classify(policy, super::now().unsigned_abs())
-            .0;
+        let class = state.limits.classify(policy, super::now().unsigned_abs()).0;
         let id = state.register(Key::from(flow.session()), attribution, class, wake, window)?;
         drop(state);
         Some(LaneLease {
@@ -247,7 +244,7 @@ impl Governor {
         before_grant: impl FnOnce(&mut State),
     ) -> Vec<Reclassification> {
         let meter = self.usage.reporting_issuer().map(|issuer| {
-            state.episodes.limits.bind(issuer);
+            state.limits.bind(issuer);
             (issuer, sample)
         });
         let reclassified = state.refresh_classes(&self.access, sample.utc.as_secs());
@@ -262,13 +259,54 @@ impl Governor {
         // Publishing after unlocking on every grant lets a report overtake its tail.
         let spans = {
             let mut state = self.state.lock().expect("governor");
-            let tail = state.episodes.checkpoint(Sample::now(Instant::now()));
-            state.pending_priority.extend(tail);
-            std::mem::take(&mut state.pending_priority)
+            state.checkpoint_priority(Sample::now(Instant::now()))
         };
         if !spans.is_empty() {
             self.usage.record_priority(&spans);
         }
+    }
+
+    pub(super) fn usage_received(&self, issuer: Issuer, seq: u64, records: &[UsageRecord]) {
+        // Reduce fragmented reports outside the lock shared with frame scheduling.
+        let durations: Vec<_> = records
+            .iter()
+            .filter(|record| !record.priority_intervals.is_empty())
+            .map(|record| {
+                (
+                    record.account,
+                    record.day,
+                    record
+                        .priority_intervals
+                        .iter()
+                        .map(|span| span.duration_ms())
+                        .sum(),
+                )
+            })
+            .collect();
+        if !durations.is_empty() {
+            self.state
+                .lock()
+                .expect("governor")
+                .limits
+                .received(issuer, seq, &durations);
+        }
+    }
+
+    pub(super) fn apply_status(
+        &self,
+        update: super::access::AccessUpdate,
+        now: u64,
+        acknowledged_seq: u64,
+        balances: &[(AccountId, u64)],
+    ) -> anyhow::Result<()> {
+        // The scheduler must never see a newly reduced balance with the same
+        // service still subtracted locally. Persistence already completed.
+        let issuer = update.authority.generation.issuer;
+        let mut state = self.state.lock().expect("governor");
+        self.access.apply_access_update(update, now)?;
+        state.limits.reconcile(issuer, acknowledged_seq, balances);
+        drop(state);
+        Ok(())
     }
 
     pub async fn run(&self) {

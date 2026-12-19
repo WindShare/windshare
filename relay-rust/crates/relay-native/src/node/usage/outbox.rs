@@ -133,16 +133,17 @@ impl Reporter {
             return Ok(false);
         }
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
+        let first = tokio::task::spawn_blocking(move || {
             let chunks = crate::storage::usage_batch::Budget::new(issuer, node, created_at)?.split(records)?;
-            store.enqueue_usage(issuer, node, created_at, &chunks)?;
+            let first = store.enqueue_usage(issuer, node, created_at, &chunks)?;
             for record in chunks.iter().flatten().filter(|r| !r.priority_intervals.is_empty()) {
                 tracing::debug!(event = "priority_intervals_flushed", ?node, account = ?record.account,
                     day = record.day, intervals = record.priority_intervals.len(),
                     duration_ms = record.priority_intervals.iter().map(|i| i.duration_ms()).sum::<u64>());
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(first)
         }).await??;
+        self.first_local_slot.get_or_init(|| first);
         Ok(true)
     }
 
@@ -241,6 +242,16 @@ impl Reporter {
                     store.acknowledge_usage(issuer, slot, acknowledged_seq)
                 })
                 .await??;
+                if self
+                    .first_local_slot
+                    .get()
+                    .is_some_and(|&first| slot >= first)
+                    && let ReportBody::Usage { records, .. } = &pending.batch.body
+                {
+                    self.node
+                        .governor
+                        .usage_received(issuer, acknowledged_seq, records);
+                }
                 tracing::info!(
                     event = "usage_batch_acknowledged",
                     batch = ?pending.batch.id,
