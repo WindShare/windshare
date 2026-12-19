@@ -25,8 +25,17 @@ func (service *Service) Cancel(ctx context.Context, address string) error {
 	if err != nil {
 		return err
 	}
+	service.logIsolated(saved.isolated, "")
 	if work, ok := saved.revocationFor(address); ok {
 		return service.revoke(ctx, work)
+	}
+	if saved.Pending != nil && sameRelay(saved.Pending.RelayURL, address) {
+		return service.cancelPending(ctx, saved.Pending)
+	}
+	// A damaged document cannot establish which relay the user meant.
+	// Never direct them to cancel a different, healthy pairing.
+	if interrupted == nothingRunning && len(saved.isolated) != 0 {
+		return ErrDamagedSetup
 	}
 	if saved.Pending == nil {
 		service.dependencies.Log.Info("relay_cancel_without_pending", "address", address, "interruption", interrupted.String())
@@ -43,10 +52,7 @@ func (service *Service) Cancel(ctx context.Context, address string) error {
 			return ErrNoPendingSetup
 		}
 	}
-	if !sameRelay(saved.Pending.RelayURL, address) {
-		return ErrPendingSetup
-	}
-	return service.cancelPending(ctx, saved.Pending)
+	return ErrPendingSetup
 }
 
 // CancelOperation is for owners that have joined their Run. A delayed cleanup
@@ -59,10 +65,14 @@ func (service *Service) CancelOperation(ctx context.Context, operationID string)
 	if err != nil {
 		return err
 	}
+	service.logIsolated(saved.isolated, operationID)
 	if work, ok := saved.revocations[operationID]; ok {
 		return service.revoke(ctx, work)
 	}
 	if saved.Pending == nil || saved.Pending.OperationID != operationID {
+		if saved.isolatedOperation(operationID) {
+			return ErrDamagedSetup
+		}
 		return ErrNoPendingSetup
 	}
 	return service.cancelPending(ctx, saved.Pending)

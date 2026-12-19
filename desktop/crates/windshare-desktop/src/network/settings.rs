@@ -299,6 +299,19 @@ impl Desktop {
         if prefs.at_capacity {
             card = card.child(theme.caption(locale.text(Text::RelaySlotsFull)));
         }
+        if let Runtime::Native(session) = &self.runtime
+            && session
+                .model(cx)
+                .setup
+                .context()
+                .is_some_and(|setup| setup.isolated_records > 0)
+        {
+            card = card.child(
+                theme
+                    .caption(locale.text(Text::DamagedPairingRecord))
+                    .text_color(Tone::Peach.text(theme)),
+            );
+        }
         if let Some(progress) = self.inline_setup_banner(theme, cx) {
             card = card.child(progress);
         }

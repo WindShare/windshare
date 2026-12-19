@@ -97,6 +97,8 @@ pub struct SetupContext {
     pub relay_saved: bool,
     #[serde(default)]
     pub relay_removed: bool,
+    #[serde(default)]
+    pub isolated_records: usize,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]

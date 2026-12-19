@@ -42,7 +42,8 @@ func (snapshot Snapshot) revocationFor(address string) (revocation, bool) {
 
 // Replace the installation checkpoint at the same path in one atomic write.
 // A crash leaves either the original installation or a non-installable receipt.
-func stageRevocations(tx *statefile.Transaction, before, after map[string]revocation) error {
+func stageRevocations(tx *statefile.Transaction, original Snapshot, after map[string]revocation) error {
+	before := original.revocations
 	for id := range before {
 		if _, kept := after[id]; !kept {
 			if err := tx.Delete(recordName(id)); err != nil {
@@ -53,6 +54,9 @@ func stageRevocations(tx *statefile.Transaction, before, after map[string]revoca
 	for id, work := range after {
 		if before[id] == work {
 			continue
+		}
+		if original.isolatedOperation(id) {
+			return ErrDamagedSetup
 		}
 		if id != work.OperationID || !work.valid() {
 			return errors.New("invalid credential revocation record")

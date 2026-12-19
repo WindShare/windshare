@@ -16,6 +16,13 @@ type workflow struct {
 	dependencies Dependencies
 }
 
+func (run *workflow) logIsolated(issues []RecordIssue, operationID string) {
+	for _, issue := range issues {
+		run.dependencies.Log.Warn("relay_setup_record_isolated", "operation_id", operationID,
+			"record", issue.Path, "reason", issue.Reason)
+	}
+}
+
 func (run *workflow) emit(progress func(Progress), event Progress) {
 	var source ApprovalSource
 	var login LoginStatus

@@ -26,11 +26,12 @@ type SetupInput struct {
 }
 
 type SetupResult struct {
-	receiptID     string
-	FrontendSaved bool
-	RelayURL      string
-	RelaySaved    bool
-	RelayRemoved  bool
+	receiptID       string
+	IsolatedRecords int
+	FrontendSaved   bool
+	RelayURL        string
+	RelaySaved      bool
+	RelayRemoved    bool
 }
 
 func (result SetupResult) affectsAdmission(explicitRelays []string) bool {
@@ -102,19 +103,20 @@ func (step SetupStep) MarshalJSON() ([]byte, error) {
 }
 
 type SetupView struct {
-	Step           SetupStep `json:"step,omitzero"`
-	guestRequested bool
-	receiptID      string
-	State          string                    `json:"state"`
-	ID             string                    `json:"id,omitempty"`
-	OperationID    string                    `json:"operation_id,omitempty"`
-	RelayURL       string                    `json:"relay_url,omitempty"`
-	RelayOperation relaysetup.Operation      `json:"relay_operation,omitempty"`
-	FrontendSaved  bool                      `json:"frontend_saved"`
-	RelaySaved     bool                      `json:"relay_saved"`
-	RelayRemoved   bool                      `json:"relay_removed"`
-	Recovery       relaysetup.RecoveryAction `json:"recovery,omitempty"`
-	Error          *Failure                  `json:"error,omitempty"`
+	Step            SetupStep `json:"step,omitzero"`
+	guestRequested  bool
+	receiptID       string
+	State           string                    `json:"state"`
+	ID              string                    `json:"id,omitempty"`
+	OperationID     string                    `json:"operation_id,omitempty"`
+	RelayURL        string                    `json:"relay_url,omitempty"`
+	RelayOperation  relaysetup.Operation      `json:"relay_operation,omitempty"`
+	FrontendSaved   bool                      `json:"frontend_saved"`
+	RelaySaved      bool                      `json:"relay_saved"`
+	RelayRemoved    bool                      `json:"relay_removed"`
+	IsolatedRecords int                       `json:"isolated_records,omitempty"`
+	Recovery        relaysetup.RecoveryAction `json:"recovery,omitempty"`
+	Error           *Failure                  `json:"error,omitempty"`
 }
 
 func (view SetupView) busy() bool { return view.State == "running" || view.State == "cancelling" }
@@ -254,6 +256,7 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 	}
 	a.setup.FrontendSaved, a.setup.RelaySaved, a.setup.RelayRemoved = a.setup.FrontendSaved || result.FrontendSaved, result.RelaySaved, result.RelayRemoved
 	a.setup.RelayURL = result.RelayURL
+	a.setup.IsolatedRecords = result.IsolatedRecords
 	a.setup.receiptID = result.receiptID
 	// guestSetup interrupts ctx to switch to anonymous access, not to cancel
 	// setup. If owner approval already committed before the interrupt took
@@ -299,6 +302,8 @@ func (a *Application) runSetup(ctx context.Context, input SetupInput) {
 
 func setupFailure(err error) *Failure {
 	switch {
+	case errors.Is(err, relaysetup.ErrDamagedSetup):
+		return failure("setup_damaged_record", err)
 	case errors.Is(err, relaysetup.ErrInvalidDestination):
 		return failure("setup_console_origin", err)
 	case errors.Is(err, relaysetup.ErrPublicAddress):
@@ -409,6 +414,11 @@ func (a *Application) finishSetupCancellation(operationID string) {
 	switch {
 	case err == nil:
 		a.setup.State = "cancelled"
+	case errors.Is(err, relaysetup.ErrDamagedSetup):
+		// Retrying cleanup cannot restore missing authority. Keep other relays usable.
+		a.setup.State = "failed"
+		a.setup.Recovery = relaysetup.RecoveryRestart
+		a.setup.Error = setupFailure(err)
 	case errors.Is(err, relaysetup.ErrRevocationPending):
 		a.setup.State = "failed"
 		a.setup.Recovery = relaysetup.RecoveryRevoke

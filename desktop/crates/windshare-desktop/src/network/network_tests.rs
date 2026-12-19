@@ -22,6 +22,7 @@ fn global_context(id: &str) -> SetupContext {
         relay_operation: Some(RelayOperation::AddProfile),
         relay_saved: false,
         relay_removed: false,
+        isolated_records: 0,
     }
 }
 

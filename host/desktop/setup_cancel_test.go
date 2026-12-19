@@ -144,6 +144,18 @@ func TestSetupCleanupDoesNotCancelUnacquiredOrCommittedApproval(t *testing.T) {
 	}
 }
 
+func TestDamagedPairingDoesNotTrapDesktopInCancellation(t *testing.T) {
+	a, _, _ := fixture(t)
+	a.setup = SetupView{ID: "damaged", State: "cancelling", receiptID: "operation"}
+	a.deps.cancelSetup = func(context.Context, string) error { return relaysetup.ErrDamagedSetup }
+	a.finishSetupCancellation(a.setup.receiptID)
+	settled := a.snapshot().Setup
+	if settled.State != "failed" || settled.Recovery != relaysetup.RecoveryRestart ||
+		settled.Error == nil || settled.cleanupID(settled.Recovery) != "" {
+		t.Fatalf("damaged receipt still requires cleanup or appeared cancelled: %+v", settled)
+	}
+}
+
 func TestStaleSetupCancellationCannotCancelNewSetup(t *testing.T) {
 	a, _, _ := fixture(t)
 	a.deps.setup = func(context.Context, SetupInput, func(relaysetup.Progress)) (SetupResult, error) {

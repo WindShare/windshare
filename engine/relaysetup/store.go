@@ -7,6 +7,8 @@ import (
 	"errors"
 	"maps"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/internal/statefile"
@@ -20,6 +22,7 @@ type Snapshot struct {
 	ConsoleApprovals relayconfig.ConsoleApprovals
 	Pending          *PendingSetup
 	revocations      map[string]revocation
+	isolated         []RecordIssue
 }
 
 type FileStore struct{ Settings relayconfig.FileStore }
@@ -49,15 +52,7 @@ func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snaps
 	}
 	snapshot := Snapshot{Config: settings, ConsoleApprovals: approvals}
 	for _, name := range names {
-		data, err := tx.Read(name)
-		if errors.Is(err, os.ErrNotExist) {
-			// A lock-free reader may race a completed operation's removal.
-			continue
-		}
-		if err != nil {
-			return Snapshot{}, err
-		}
-		if err := snapshot.restoreRecord(name, data); err != nil {
+		if err := snapshot.loadRecord(tx, name); err != nil {
 			return Snapshot{}, err
 		}
 	}
@@ -66,59 +61,105 @@ func loadSnapshot(tx *statefile.Transaction, settings relayconfig.Config) (Snaps
 
 func recordName(operationID string) string { return "setup/" + operationID + ".json" }
 
-func (snapshot *Snapshot) restoreRecord(name string, data []byte) error {
+// RecordIssue identifies a file for manual review. Decoder messages and partially
+// decoded fields can contain credentials, so only local classifications escape.
+type RecordIssue struct {
+	Path   string
+	Reason string
+}
+
+var errConflictingSetups = errors.New("multiple valid relay pairings found in the setup directory. Back up the records and review the devices in their relay consoles before keeping one pairing")
+
+func (snapshot *Snapshot) loadRecord(tx *statefile.Transaction, name string) error {
+	// Keep the original bytes in place. A damaged installation or cancellation
+	// may be the only remaining evidence of a credential on the relay.
+	isolate := func(reason string) {
+		snapshot.isolated = append(snapshot.isolated, RecordIssue{
+			Path: filepath.Join(statefile.StateDirectory(tx.SettingsPath()), name), Reason: reason,
+		})
+	}
+	data, err := tx.Read(name)
 	var disk checkpointDocument
-	if err := disk.decode(data); err != nil {
-		return err
-	}
-	mismatch := errors.New("setup record identity mismatch")
-	if disk.Stage == revocationStage {
-		var work revocation
-		if err := strictDecode(disk.Data, &work); err != nil {
-			return err
-		}
-		if disk.Intent != nil || !work.valid() {
-			return errors.New("invalid credential revocation record")
-		}
-		if name != recordName(work.OperationID) {
-			return mismatch
-		}
-		snapshot.trackRevocation(work)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		// A lock-free reader may race a completed operation's removal.
 		return nil
-	}
-	if snapshot.Pending != nil {
-		return ErrPendingSetup
-	}
-	var pending PendingSetup
-	if err := pending.restore(disk); err != nil {
+	case errors.Is(err, statefile.ErrRecordTooLarge), len(data) > maximumCheckpointBytes:
+		isolate("record too large")
+	case errors.Is(err, statefile.ErrNotRegularFile):
+		isolate("not a regular file")
+	case err != nil:
+		// A transient I/O failure cannot establish that the pairing is invalid.
 		return err
+	case disk.decode(data) != nil:
+		isolate("invalid checkpoint document")
+	case disk.Stage == revocationStage:
+		var work revocation
+		switch {
+		case disk.Intent != nil || strictDecode(disk.Data, &work) != nil || !work.valid():
+			isolate("invalid revocation")
+		case name != recordName(work.OperationID):
+			isolate("revocation identity mismatch")
+		default:
+			snapshot.trackRevocation(work)
+		}
+	default:
+		var pending PendingSetup
+		switch {
+		case pending.restore(disk) != nil:
+			isolate("invalid pairing")
+		case name != recordName(pending.OperationID):
+			isolate("pairing identity mismatch")
+		case snapshot.Pending != nil:
+			// Only fully validated records compete for the single pairing slot.
+			return errConflictingSetups
+		default:
+			snapshot.Pending = &pending
+		}
 	}
-	if name != recordName(pending.OperationID) {
-		return mismatch
-	}
-	snapshot.Pending = &pending
 	return nil
+}
+
+func (snapshot Snapshot) isolatedOperation(id string) bool {
+	// A validated exact match owns its original file even if a broken copy
+	// with different casing coexists on a case-sensitive filesystem.
+	if len(snapshot.isolated) == 0 || (snapshot.Pending != nil && snapshot.Pending.OperationID == id) {
+		return false
+	}
+	if _, ok := snapshot.revocations[id]; ok {
+		return false
+	}
+	for _, issue := range snapshot.isolated {
+		// The same path may be writable under a different case on Windows.
+		if strings.EqualFold(filepath.Base(issue.Path), id+".json") {
+			return true
+		}
+	}
+	return false
 }
 
 func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error) (Snapshot, error) {
 	var result Snapshot
 	err := store.Settings.Transact(ctx, func(tx *statefile.Transaction, settings relayconfig.Config) error {
-		current, err := loadSnapshot(tx, settings)
+		original, err := loadSnapshot(tx, settings)
 		if err != nil {
 			return err
 		}
-		revision, before := current.SettingsRevision(), current.Pending
+		current := original
+		revision, before := original.SettingsRevision(), original.Pending
 		// Compare against the original file even when an external config edit
 		// has already invalidated a grant. Re-adding the mount must not revive it.
-		approvals := current.ConsoleApprovals
-		current.ConsoleApprovals = approvals.Retain(settings)
-		revocations := maps.Clone(current.revocations)
+		current.ConsoleApprovals = original.ConsoleApprovals.Retain(settings)
+		current.revocations = maps.Clone(original.revocations)
 		if before != nil {
 			copy := *before
 			current.Pending = &copy
 		}
 		if err := change(&current); err != nil {
 			return err
+		}
+		if current.Pending != nil && original.isolatedOperation(current.Pending.OperationID) {
+			return ErrDamagedSetup
 		}
 		if err := stageSettings(tx, revision, current.Config); err != nil {
 			return err
@@ -133,13 +174,13 @@ func (store FileStore) Update(ctx context.Context, change func(*Snapshot) error)
 			}
 		}
 		current.ConsoleApprovals = current.ConsoleApprovals.Retain(current.Config)
-		if err := current.ConsoleApprovals.Stage(tx, approvals); err != nil {
+		if err := current.ConsoleApprovals.Stage(tx, original.ConsoleApprovals); err != nil {
 			return err
 		}
 		if err := stageCheckpoint(tx, before, current.Pending); err != nil {
 			return err
 		}
-		if err := stageRevocations(tx, revocations, current.revocations); err != nil {
+		if err := stageRevocations(tx, original, current.revocations); err != nil {
 			return err
 		}
 		result = current

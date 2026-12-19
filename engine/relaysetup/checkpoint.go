@@ -11,6 +11,9 @@ func ownsPending(current Snapshot, pending *PendingSetup) error {
 	if work, ok := current.revocations[pending.OperationID]; ok {
 		return work.failure(ErrSetupSuperseded)
 	}
+	if current.isolatedOperation(pending.OperationID) {
+		return ErrDamagedSetup
+	}
 	return ErrSetupSuperseded
 }
 

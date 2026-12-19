@@ -224,6 +224,12 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 	if err != nil {
 		return app.writeRelaySetupFailure(err)
 	}
+	if issues := result.Value.IsolatedRecords; len(issues) != 0 {
+		for _, issue := range issues {
+			app.writeCompleteLine("Skipped pairing record %s (%s).", issue.Path, issue.Reason)
+		}
+		app.writeCompleteLine("Check your relay consoles and revoke unused device credentials. After review, move the listed files to a private backup outside the setup directory.")
+	}
 	if result.Err != nil {
 		code := app.writeRelaySetupFailure(result.Err)
 		// A concrete input error takes precedence over cancellation: retrying

@@ -51,8 +51,9 @@ func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 	if err := os.WriteFile(journal, []byte("broken checkpoint"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Load(); err == nil {
-		t.Fatal("corrupt checkpoint accepted")
+	snapshot, err = store.Load()
+	if err != nil || snapshot.Pending != nil || len(snapshot.isolated) != 1 || snapshot.isolated[0].Path != journal {
+		t.Fatal("corrupt checkpoint was not isolated", err, snapshot.isolated)
 	}
 	if config, err := settings.Load(); err != nil || config.SettingsRevision() != imported.SettingsRevision() {
 		t.Fatal("workflow corruption blocked sharing settings", err)
@@ -144,18 +145,17 @@ func TestSetupStorePreservesEnvOriginOpAndWrapsTransactionFailures(t *testing.T)
 		t.Fatalf("setup Load(missing) unexpectedly created directory or lock: %v", statErr)
 	}
 
-	// Storage failures inside setup snapshot reads (for example, an oversized
-	// pending checkpoint record) must keep OpLoad, point at the failing sidecar
-	// record, and never misreport config.json as exceeding the 64 KiB limit.
+	// Losing access to the whole directory leaves the active pairing unknown.
+	// Both readers and writers must surface the underlying storage error.
 	brokenSetupCfg := filepath.Join(root, "broken-setup.json")
 	if err := os.WriteFile(brokenSetupCfg, []byte(`{"profiles":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	setupRecord := filepath.Join(statefile.StateDirectory(brokenSetupCfg), "setup", "oversized.json")
-	if err := os.MkdirAll(filepath.Dir(setupRecord), 0o700); err != nil {
+	setupDir := filepath.Join(statefile.StateDirectory(brokenSetupCfg), "setup")
+	if err := os.MkdirAll(filepath.Dir(setupDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(setupRecord, []byte(strings.Repeat("x", 300*1024)), 0o600); err != nil {
+	if err := os.WriteFile(setupDir, []byte("file"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(relayconfig.ConfigFileEnvironment, brokenSetupCfg)
@@ -171,14 +171,8 @@ func TestSetupStorePreservesEnvOriginOpAndWrapsTransactionFailures(t *testing.T)
 	} {
 		err = invoke.run()
 		desc, ok = relayconfig.DescribeError(err)
-		if !ok || desc.Op != relayconfig.OpLoad || desc.Kind != relayconfig.FailureStorageIO || desc.Origin != relayconfig.OriginEnvironment {
-			t.Fatalf("setup %s(oversized checkpoint) = %v (desc=%+v ok=%v)", invoke.name, err, desc, ok)
-		}
-		if desc.TargetPath() != setupRecord || desc.UserPath() != setupRecord {
-			t.Fatalf("setup %s(oversized checkpoint) blamed wrong path: target=%q user=%q want=%q", invoke.name, desc.TargetPath(), desc.UserPath(), setupRecord)
-		}
-		if relayconfig.IsUsageError(err) || strings.Contains(err.Error(), "64 KiB") {
-			t.Fatalf("setup %s(oversized checkpoint) falsely reported config 64 KiB usage error: %q", invoke.name, err.Error())
+		if !ok || desc.Op != relayconfig.OpLoad || desc.Origin != relayconfig.OriginEnvironment || desc.TargetPath() != setupDir {
+			t.Fatalf("setup %s(invalid setup directory) = %v (desc=%+v ok=%v)", invoke.name, err, desc, ok)
 		}
 	}
 

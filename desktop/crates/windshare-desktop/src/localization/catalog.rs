@@ -262,6 +262,7 @@ messages! {
     SaveSettings => ("Save", "保存"),
     RelayConnected => ("Relay connected and enabled", "中转已连接并启用"),
     RelaySaved => ("Relay saved", "中转已保存"),
+    DamagedPairingRecord => ("A pairing record is damaged. Check your relay consoles and revoke unused device credentials.", "配对记录已损坏。请在中转控制台核对设备，撤销不再使用的设备凭据。"),
     RelaySavedInactive => ("Relay saved. Turn it on to use it for sharing.", "中转已保存，启用后即可用于分享。"),
     RelayAddress => ("Relay URL", "中转地址"),
     UseSavedSettings => ("Use saved settings", "使用已保存设置"),

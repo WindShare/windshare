@@ -76,6 +76,7 @@ func (setup nativeSetup) run(ctx context.Context, input SetupInput, progress fun
 		}
 	}
 	settled, err := current.Wait(context.Background())
+	result.IsolatedRecords = len(settled.Value.IsolatedRecords)
 	if err == nil {
 		err = settled.Err
 	}

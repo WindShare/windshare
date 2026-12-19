@@ -28,6 +28,7 @@ var (
 	ErrRevocationPending = errors.New("setup cancelled locally, credential revocation still pending")
 	ErrPendingSetup      = errors.New("another relay setup is pending; finish or cancel it first")
 	ErrNoPendingSetup    = errors.New("no relay setup is pending; nothing was cancelled")
+	ErrDamagedSetup      = errors.New("cannot verify a damaged pairing record. Check the relay console and revoke any unused device credentials")
 	ErrSetupRunning      = errors.New("relay setup is already running; finish or cancel it first")
 	ErrSettingsChanged   = errors.New("sharing settings changed during relay setup")
 	ErrSetupSuperseded   = errors.New("relay setup was completed, cancelled or replaced")
@@ -72,6 +73,8 @@ type Request struct {
 	Operation            Operation
 }
 type Result struct {
+	// Report skipped files separately from the requested relay's outcome.
+	IsolatedRecords                  []RecordIssue
 	RelayURL, CredentialID, FrontURL string
 	ActiveRelays                     []string
 	Enabled, ConfiguredOnly          bool
@@ -163,6 +166,8 @@ func (service *Service) Run(ctx context.Context, request Request, progress func(
 	dependencies.Store = store
 	run := workflow{dependencies: dependencies}
 	result, resultErr = run.execute(ctx, request, progress)
+	result.IsolatedRecords = store.isolated
+	service.logIsolated(store.isolated, store.ownedID)
 	if resultErr != nil {
 		failure, ok := errors.AsType[*SetupError](resultErr)
 		if !ok {

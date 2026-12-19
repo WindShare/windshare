@@ -14,6 +14,9 @@ impl Language {
         if let Some(config) = failure.config_failure.as_deref() {
             return self.config_failure_error(config);
         }
+        if failure.code == "setup_damaged_record" {
+            return self.text(super::Text::DamagedPairingRecord).into();
+        }
         if self == Self::SimplifiedChinese {
             match failure.code.as_str() {
                 "setup_console_origin" => return "请使用公网 HTTPS 控制台，或与中转同源的局域网控制台。本机回环地址可以使用不同端口，但协议须一致。".into(),
