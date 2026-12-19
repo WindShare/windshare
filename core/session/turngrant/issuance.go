@@ -28,7 +28,7 @@ type Credential struct {
 // uses the normal bounded backoff when the issuer supplied no delay.
 type QuotaDenied struct{ Until time.Time }
 
-func (QuotaDenied) Error() string { return "TURN issuer rate limited" }
+func (*QuotaDenied) Error() string { return "TURN issuer rate limited" }
 
 type FetchCredential func() (Credential, error)
 

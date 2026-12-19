@@ -49,7 +49,7 @@ func (r *Resolver) issueWhenAvailable(ctx context.Context, target source, trace 
 			if r.options.Now().Before(window.until) {
 				until := window.until
 				r.mu.Unlock()
-				return turngrant.Credential{}, turngrant.QuotaDenied{Until: until}
+				return turngrant.Credential{}, &turngrant.QuotaDenied{Until: until}
 			}
 			if done := window.checking; done != nil {
 				r.mu.Unlock()
@@ -71,7 +71,7 @@ func (r *Resolver) issueWhenAvailable(ctx context.Context, target source, trace 
 				delete(r.cooldowns, id)
 			}
 		}
-		if limit, ok := errors.AsType[turngrant.QuotaDenied](err); ok && !limit.Until.IsZero() {
+		if limit, ok := errors.AsType[*turngrant.QuotaDenied](err); ok && limit != nil && !limit.Until.IsZero() {
 			if existing := r.cooldowns[id]; existing == nil || existing.until.Before(limit.Until) {
 				r.cooldowns[id] = &cooldown{until: limit.Until}
 			}
