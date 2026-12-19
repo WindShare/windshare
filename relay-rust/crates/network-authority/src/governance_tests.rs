@@ -300,8 +300,7 @@ fn node_details_and_load_remain_reachable_beyond_the_console_page() {
     save(
         &mut authority.store,
         &key("node-load", &last),
-        &NodeLoadReport {
-            interval: None,
+        &NodeHeartbeat {
             created_at: now - 1,
             reported_at: now,
             build: None,
@@ -321,10 +320,13 @@ fn node_details_and_load_remain_reachable_beyond_the_console_page() {
     let detail = authority.node_by_key(&admin, &last).unwrap();
     let report = detail.report.unwrap();
     assert_eq!(detail.node.spec.zone, Zone::Cn);
-    assert_eq!(report.created_at, now - 1);
-    assert_eq!(report.reported_at, now);
-    assert_eq!(report.load.forwarded_bytes, load.forwarded_bytes);
-    assert_eq!(row.report.as_ref().unwrap().reported_at, report.reported_at);
+    assert_eq!(report.heartbeat.created_at, now - 1);
+    assert_eq!(report.heartbeat.reported_at, now);
+    assert_eq!(report.heartbeat.load.forwarded_bytes, load.forwarded_bytes);
+    assert_eq!(
+        row.report.as_ref().unwrap().heartbeat.reported_at,
+        report.heartbeat.reported_at
+    );
     assert!(authority.nodes("", None).is_err());
     assert!(authority.node_by_key("", &last).is_err());
     assert!(matches!(

@@ -140,6 +140,22 @@ fn usage_batch_validation_enforces_non_empty_records_and_sequence_range() {
 }
 
 #[test]
+fn drain_confirmation_requires_explicit_policy_and_resident_count() {
+    let status = serde_json::to_value(sample_status(None)).unwrap();
+    for field in ["applied_policy_version", "resident_shares"] {
+        let mut incomplete = status.clone();
+        incomplete["body"]["load"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(
+            serde_json::from_value::<Batch>(incomplete).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn status_batch_checks_optional_build_and_omits_absent_build_on_wire() {
     let mut batch = sample_status(None);
     let encoded_without_build = serde_json::to_string(&batch).unwrap();

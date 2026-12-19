@@ -37,7 +37,8 @@ pub use governance::{
 };
 pub use model::*;
 pub use nodes::{
-    LoadInterval, Node, NodeDetails, NodeLoadReport, NodePage, NodePolicyChange, Zone,
+    LoadInterval, Node, NodeDetails, NodeHeartbeat, NodeLoadReport, NodePage, NodePolicyChange,
+    Zone,
 };
 pub use password::{PASSWORD_SALT_BYTES, PasswordVerifier, PepperRing, StoredPassword};
 pub use profile::{EmailVerification, Mailbox};

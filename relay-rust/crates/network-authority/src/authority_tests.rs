@@ -546,6 +546,7 @@ fn late_reports_charge_the_original_day_and_restart_retries_do_not_double_charge
             .unwrap()
             .report
             .unwrap()
+            .heartbeat
             .reported_at,
         authority.environment.now
     );

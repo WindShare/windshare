@@ -237,6 +237,19 @@ fn graceful_disable_and_remove_succeed_after_fresh_zero_resident_heartbeat() {
     assert_conflict(auth.manage(&admin, &disable, &signer), "drain_pending");
 
     report_status(&mut auth, &signing_key, drain_policy.version, 0);
+    let record = key("node-load", &node.key);
+    let mut row: serde_json::Value = load(&auth.store, &record).unwrap().unwrap();
+    row["interval"] = serde_json::json!("damaged");
+    row["load"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resident_shares");
+    save(&mut auth.store, &record, &row).unwrap();
+    assert!(auth.manage(&admin, &disable, &signer).is_err());
+
+    row["load"]["resident_shares"] = serde_json::json!(0);
+    save(&mut auth.store, &record, &row).unwrap();
+    assert!(auth.node_by_key(&admin, &node.key).unwrap().cutoff_ready);
     auth.manage(&admin, &disable, &signer).unwrap();
     let disabled = auth.node_by_key(&admin, &node.key).unwrap().node;
     assert_eq!(disabled.state(), NodeState::Disabled);
