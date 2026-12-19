@@ -115,7 +115,9 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 		}
 	}
 	recovery.mu.Unlock()
-	runtime := receiver.current()
+	receiver.mu.Lock()
+	runtime, failure := receiver.runtime, receiver.failure
+	receiver.mu.Unlock()
 	fields := diagnostics.Fields{
 		"share_id":       diagnostics.Text(receiver.config.Receiver.Capability.ShareID),
 		"round":          diagnostics.Uint(round),
@@ -128,6 +130,10 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 		"cooling":        diagnostics.Uint(cooling),
 		"disabled":       diagnostics.Uint(disabled),
 		"confirmed_stop": diagnostics.Bool(confirmed),
+	}
+	if join, ok := errors.AsType[*ReceiverJoinFailure](failure); ok && join != nil {
+		fields["retryable"] = diagnostics.Uint(uint64(len(join.retryable)))
+		fields["retry_after_ms"] = diagnostics.Millis(join.RetryAfter())
 	}
 	if candidates.pending != nil {
 		switch {

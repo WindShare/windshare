@@ -26,24 +26,6 @@ const receiverRetryDelay = 250 * time.Millisecond
 
 var ErrReceiverAuthentication = errors.New("receiver relay authentication failed")
 
-// ReceiverJoinFailure retains endpoint authority boundaries. A terminal
-// response from one endpoint cannot veto recovery through an independently failed relay.
-type ReceiverJoinFailure struct {
-	causes         []error
-	retryEndpoints []string
-}
-
-func (failure *ReceiverJoinFailure) Error() string {
-	if cause := errors.Join(failure.causes...); cause != nil {
-		return cause.Error()
-	}
-	return "receiver could not join any relay endpoint"
-}
-func (failure *ReceiverJoinFailure) Unwrap() []error { return append([]error(nil), failure.causes...) }
-func (failure *ReceiverJoinFailure) RetryEndpoints() []string {
-	return append([]string(nil), failure.retryEndpoints...)
-}
-
 // errInitialHandshakeSuperseded reports that another relay published the
 // session while this endpoint was racing its initial handshake. The endpoint
 // itself is healthy and transitions to demand-driven lane attachment.

@@ -264,6 +264,19 @@ impl Language {
 
     fn engine_code_text(self, failure: &Failure) -> Option<&'static str> {
         let code = failure.engine_code.as_deref()?;
+        if failure.code == "receive_session_failed"
+            && matches!(code, "relay_unavailable" | "relay_not_found")
+        {
+            let timed = failure
+                .retry_after_ms
+                .is_some_and(|ms| ms >= MIN_HUMAN_RETRY_AFTER_MS);
+            return Some(match (self, timed) {
+                (Self::English, true) => "Could not connect to the share.",
+                (Self::English, false) => "Could not connect to the share. Try again later.",
+                (Self::SimplifiedChinese, true) => "暂时无法连接到分享。",
+                (Self::SimplifiedChinese, false) => "暂时无法连接到分享，请稍后重试。",
+            });
+        }
         if code == "destination_binding_failed" {
             return Some(self.destination_binding_text(failure.destination_binding.as_deref()));
         }

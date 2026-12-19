@@ -33,6 +33,49 @@ func (receiver *Receiver) waitInitial(delay time.Duration, wake <-chan struct{})
 	return receiver.initialCtx.Err()
 }
 
+// ReceiverJoinFailure keeps all diagnostic evidence, including refusals
+// that no longer explain why the remaining routes could not connect.
+type ReceiverJoinFailure struct {
+	causes    []error
+	retryable []retryableRoute
+	receiverRetryDeadline
+}
+
+type retryableRoute struct {
+	endpoint string
+	cause    error
+}
+
+func (failure *ReceiverJoinFailure) Error() string {
+	if cause := errors.Join(failure.causes...); cause != nil {
+		return cause.Error()
+	}
+	return "receiver could not join any relay endpoint"
+}
+
+func (failure *ReceiverJoinFailure) Unwrap() []error { return append([]error(nil), failure.causes...) }
+
+func (failure *ReceiverJoinFailure) RetryEndpoints() []string {
+	endpoints := make([]string, len(failure.retryable))
+	for i, route := range failure.retryable {
+		endpoints[i] = route.endpoint
+	}
+	return endpoints
+}
+
+// RetryCause limits recovery advice to routes that could still admit this
+// receiver. A nil cause leaves the original refusal or discovery error in charge.
+func (failure *ReceiverJoinFailure) RetryCause() error {
+	if len(failure.retryable) == 1 {
+		return failure.retryable[0].cause
+	}
+	causes := make([]error, len(failure.retryable))
+	for i, route := range failure.retryable {
+		causes[i] = route.cause
+	}
+	return errors.Join(causes...)
+}
+
 // A route is absent until admitted, nil while dialing or waiting, and
 // otherwise holds only its most recent failure, even during long outages.
 type receiverJoin struct {
@@ -56,7 +99,7 @@ func (join *receiverJoin) failure(endpoints []string) *ReceiverJoinFailure {
 		}
 		failure.causes = append(failure.causes, err)
 		if receiverEndpointRetryable(err) {
-			failure.retryEndpoints = append(failure.retryEndpoints, endpoint)
+			failure.retryable = append(failure.retryable, retryableRoute{endpoint: endpoint, cause: err})
 		}
 	}
 	if join.discoveryErr != nil {
@@ -100,7 +143,7 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 	if failure == nil {
 		return
 	}
-	if receiver.initialCtx.Err() == nil && receiver.candidates.pending == nil && len(failure.retryEndpoints) == 0 {
+	if receiver.initialCtx.Err() == nil && receiver.candidates.pending == nil && len(failure.retryable) == 0 {
 		recheck := recovery.recheckStopsLocked(receiver.candidates.endpoints, receiver.waveID)
 		for _, endpoint := range recheck {
 			receiver.startRoute(endpoint)
@@ -109,6 +152,12 @@ func (receiver *Receiver) finishInitial(url string, err error) {
 			return
 		}
 	}
+	failure.receiverRetryDeadline = receiver.candidates.retryDeadline(receiver.config.Clock, func(endpoint string) time.Time {
+		if route := recovery.routes[endpoint]; route != nil {
+			return route.backoff.until
+		}
+		return time.Time{}
+	})
 	receiver.failure = failure
 	close(receiver.ready)
 	receiver.cancelInitial(nil)

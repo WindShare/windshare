@@ -190,9 +190,19 @@ func failureMessage(failure engine.Failure) string {
 	return appendFailureSourcePath(message, failure)
 }
 
+func receiveFailureMessage(failure engine.Failure) string {
+	if failure.Code == engine.FailureRelayUnavailable && failure.RetryAfter < minHumanRetryAfter {
+		return "Could not connect to the share. Try again later."
+	}
+	return failureMessage(failure)
+}
+
 func commandFailureMessage(command CommandKind, failure engine.Failure) string {
 	if failure.Code == engine.FailureDestinationBinding {
 		return destinationBindingMessage(failure, command == CommandResumeRetry)
+	}
+	if command == CommandGet || command == CommandResumeRetry {
+		return receiveFailureMessage(failure)
 	}
 	message := failureMessage(failure)
 	if command == CommandShare && (failure.Code == engine.FailureNetworkUnavailable || failure.Code == engine.FailureAccountStorageError) {
