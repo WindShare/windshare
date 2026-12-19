@@ -60,7 +60,9 @@ func TestReceiverCooldownAdviceRequiresCompleteCoverage(t *testing.T) {
 	}
 	recovery.recordFailure(busy, &framechannel.BandwidthWaitError{RetryAfter: time.Second})
 	config := receiverUnavailableConfig(busy)
-	config.Discovery = func() ([]string, *PendingDiscovery) { return nil, &PendingDiscovery{RetryAfter: time.Second} }
+	config.Discovery = func() ([]string, *PendingDiscovery) {
+		return nil, &PendingDiscovery{Schedule: ScheduleDiscovery(time.Second)}
+	}
 	if delay := recovery.Cooldowns(config).RetryAfter(); delay != 0 {
 		t.Fatalf("unresolved alias reported as cooling for %v", delay)
 	}

@@ -47,6 +47,14 @@ func (options DialOptions) dial(ctx context.Context, target, relayBaseURL string
 		socket, err := options.SocketDialer(ctx, target, options.Header.Clone())
 		return socket, dialFailure(relayBaseURL, nil, err)
 	}
+	socket, err := options.upgrade(ctx, target, relayBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	return &BufferedSocket{Conn: socket}, nil
+}
+
+func (options DialOptions) upgrade(ctx context.Context, target, relayBaseURL string) (*websocket.Conn, error) {
 	// coder/websocket owns the handshake response body on every outcome, so
 	// closing it here would violate the dialer's transport ownership contract.
 	socket, response, err := websocket.Dial(ctx, target, &websocket.DialOptions{ //nolint:bodyclose
@@ -55,7 +63,7 @@ func (options DialOptions) dial(ctx context.Context, target, relayBaseURL string
 	if err != nil {
 		return nil, dialFailure(relayBaseURL, response, err)
 	}
-	return &BufferedSocket{Conn: socket}, nil
+	return socket, nil
 }
 
 type RegistrationStats struct {

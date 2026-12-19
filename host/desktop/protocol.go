@@ -200,6 +200,9 @@ const (
 )
 
 type ReceiveView struct {
+	// Redownload can stop at a confirmation or cleanup error before starting the engine.
+	StartedAttempt       uint64                   `json:"started_attempt,omitempty"`
+	Attempt              uint64                   `json:"attempt,omitempty"`
 	DiscardPrompt        *DiscardPrompt           `json:"discard_prompt,omitempty"`
 	OperationID          string                   `json:"operation_id"`
 	ReceiveOperationID   string                   `json:"receive_operation_id,omitempty"`
@@ -372,6 +375,7 @@ type Snapshot struct {
 	SenderTrace          SenderTraceState        `json:"sender_trace"`
 	Account              *AccountView            `json:"account,omitempty"`
 	ReceiveSession       *ReceiveSessionView     `json:"receive_session,omitempty"`
+	RetainedScanError    *Failure                `json:"retained_scan_error,omitempty"`
 	Receives             []ReceiveView           `json:"receives"`
 }
 
@@ -398,8 +402,18 @@ func (s Snapshot) active() bool {
 	return false
 }
 
+// A rejection identifies the blocking row as it was at the decision, even
+// when the client receives a newer snapshot before a replayed reply.
+type ReceiveBlocker struct {
+	ReceiveOperationID string `json:"receive_operation_id,omitempty"`
+	TransferID         string `json:"transfer_id"`
+	StartedAttempt     uint64 `json:"started_attempt"`
+	Revision           uint64 `json:"revision"`
+}
+
 // A rejected control request has no asynchronous operation receipt.
 type requestError struct {
+	blocker    *ReceiveBlocker
 	code       string
 	engineCode engine.FailureCode
 	err        error
@@ -409,11 +423,14 @@ func (e requestError) Error() string { return e.err.Error() }
 func (e requestError) Unwrap() error { return e.err }
 
 type Message struct {
-	ConflictPage []ReceiveItemFailureView `json:"conflict_page,omitempty"`
-	Version      int                      `json:"version"`
-	ID           string                   `json:"id,omitempty"`
-	Snapshot     *Snapshot                `json:"snapshot,omitempty"`
-	Error        *Failure                 `json:"error,omitempty"`
+	ConflictPage   []ReceiveItemFailureView `json:"conflict_page,omitempty"`
+	Version        int                      `json:"version"`
+	ID             string                   `json:"id,omitempty"`
+	Snapshot       *Snapshot                `json:"snapshot,omitempty"`
+	Error          *Failure                 `json:"error,omitempty"`
+	ReceiveBlocker *ReceiveBlocker          `json:"receive_blocker,omitempty"`
+	// A new download request can resume a different, already visible transfer.
+	DownloadTransferID string `json:"download_transfer_id,omitempty"`
 }
 
 // failure builds a host/control-layer error without engine domain classification

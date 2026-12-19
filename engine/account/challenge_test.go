@@ -60,7 +60,7 @@ func TestFreshChallengesSurviveLocalClockBehindAuthority(t *testing.T) {
 		t.Fatal("delivered code missing from account snapshot")
 	}
 	service.mu.Lock()
-	proof := service.record.Proof
+	proof := service.record.Registration
 	service.mu.Unlock()
 	if proof == nil || proof.Challenge.ID != "email-challenge" {
 		t.Fatalf("email challenge was not saved: %+v", proof)
@@ -88,7 +88,7 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 			original := Challenge{ID: "original", Mode: "email", DeliveryRevision: 1, ExpiresAt: now + 1}
 			prompt := Challenge{Mode: "email", ExpiresAt: now + uint64(authorityChallengeLifetime.Seconds()) + 2}
 			newEmail := Challenge{ID: "new-email", Mode: "email", DeliveryRevision: 2, ExpiresAt: prompt.ExpiresAt}
-			config.Store = &MemoryStore{record: Record{SetupSecret: session.Secret, Proof: &Proof{Challenge: original}}}
+			config.Store = &MemoryStore{record: Record{SetupSecret: session.Secret, Registration: &RegistrationStep{Challenge: original}}}
 			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 				var input struct {
 					Secret    string `json:"client_secret"`
@@ -104,7 +104,7 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 				}
 				if test.superseded {
 					if _, err := config.Store.Update(request.Context(), func(record Record) (Record, error) {
-						record.Proof = &Proof{Challenge: newEmail}
+						record.Registration = &RegistrationStep{Challenge: newEmail}
 						return record, nil
 					}); err != nil {
 						return nil, err
@@ -131,12 +131,12 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 				t.Fatal(err)
 			}
 			if test.want == nil {
-				if snapshot, _ := service.Snapshot(); snapshot.State != Ready || record.Credential == nil || record.Proof != nil {
+				if snapshot, _ := service.Snapshot(); snapshot.State != Ready || record.Credential == nil || record.Registration != nil {
 					t.Fatalf("verification returned before installing the account: state=%s", snapshot.State)
 				}
 				return
 			}
-			wantProof := Proof{Challenge: prompt}
+			wantProof := RegistrationStep{Challenge: prompt}
 			if test.superseded {
 				wantProof.Challenge = newEmail
 				snapshot, _ := service.Snapshot()
@@ -144,7 +144,7 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 					t.Fatal("the editor did not receive the replacement challenge")
 				}
 			}
-			if record.Proof == nil || *record.Proof != wantProof || record.Credential != nil {
+			if record.Registration == nil || *record.Registration != wantProof || record.Credential != nil {
 				t.Fatal("rejected verification left the wrong challenge")
 			}
 		})
@@ -205,7 +205,7 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 			if test.prompt != nil {
 				prompt = test.prompt(delivered)
 			}
-			config.Store = &MemoryStore{record: Record{SetupSecret: session.Secret, Proof: &Proof{Challenge: delivered}}}
+			config.Store = &MemoryStore{record: Record{SetupSecret: session.Secret, Registration: &RegistrationStep{Challenge: delivered}}}
 			var submitted []string
 			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 				var input struct{ Challenge, Solution string }
@@ -227,12 +227,12 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantProof := Proof{Challenge: prompt}
+			wantProof := RegistrationStep{Challenge: prompt}
 			if test.want == errInvalidRegistrationChallenge {
 				wantProof.Challenge = delivered
 			}
-			if record.Proof == nil || *record.Proof != wantProof {
-				t.Fatalf("saved proof = %+v, want %+v", record.Proof, wantProof)
+			if record.Registration == nil || *record.Registration != wantProof {
+				t.Fatalf("saved proof = %+v, want %+v", record.Registration, wantProof)
 			}
 			if snapshot, _ := service.Snapshot(); snapshot.State != EmailRequired || snapshot.EmailCodePending != test.pending {
 				t.Fatalf("after a mistyped code: %+v", snapshot)

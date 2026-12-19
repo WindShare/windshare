@@ -1,0 +1,262 @@
+use super::*;
+use crate::{LoadInterval, RelaySample};
+
+#[test]
+fn completed_requests_are_separated_by_service_and_outcome() {
+    let mut activity = Activity::new(90);
+    activity.record(100, Service::Registration, Outcome::Response(428));
+    activity.record(100, Service::Registration, Outcome::AccountCreated);
+    activity.record(100, Service::Registration, Outcome::Response(200));
+    activity.record(100, Service::Login, Outcome::Response(403));
+    activity.record(100, Service::Login, Outcome::Response(429));
+    activity.record(100, Service::Accounts, Outcome::Response(503));
+    activity.record(101, Service::Tickets, Outcome::HandlerError);
+    activity.record(101, Service::Devices, Outcome::Response(400));
+    activity.record(102, Service::Nodes, Outcome::Response(200));
+    let report = activity.report(102);
+    assert_eq!(report.covered_seconds, 12);
+    assert_eq!(report.accounts_created, 1);
+    assert_eq!(
+        report.total,
+        Counts {
+            requests: 9,
+            server_errors: 2,
+            rate_limited: 1,
+            challenges: 1,
+            other_4xx: 2,
+        }
+    );
+    for row in &report.services {
+        let counts = row.counts;
+        match row.service {
+            Service::Registration => assert_eq!((counts.requests, counts.challenges), (3, 1)),
+            Service::Login => assert_eq!((counts.rate_limited, counts.other_4xx), (1, 1)),
+            Service::Accounts | Service::Tickets => assert_eq!(counts.server_errors, 1),
+            Service::Devices => assert_eq!(counts.other_4xx, 1),
+            Service::Nodes => assert_eq!(counts.requests, 1),
+        }
+    }
+}
+
+#[test]
+fn rolling_window_expires_idle_slots_and_resets_on_reuse_and_restart() {
+    let mut activity = Activity::new(1_000);
+    let window = WINDOW_SECONDS as u64;
+    activity.record(1_000, Service::Registration, Outcome::AccountCreated);
+    activity.record(1_001, Service::Tickets, Outcome::Response(500));
+    let last = 1_000 + window;
+    assert_eq!(activity.report(last - 1).total.requests, 2);
+    let report = activity.report(last);
+    assert_eq!(report.covered_seconds, window);
+    assert_eq!(report.total.requests, 1);
+    assert_eq!(report.accounts_created, 0);
+    activity.record(last, Service::Login, Outcome::Response(429));
+    let report = activity.report(last + 1);
+    assert_eq!(report.total.requests, 1);
+    assert_eq!(report.total.server_errors, 0);
+    assert_eq!(report.accounts_created, 0);
+    assert_eq!(activity.report(last + 10 * window).total, Counts::default());
+
+    let restarted = Activity::new(last).report(last);
+    assert_eq!(restarted.covered_seconds, 0);
+    assert_eq!(restarted.total, Counts::default());
+    assert!(
+        restarted.minutes[..WINDOW_MINUTES - 1]
+            .iter()
+            .all(Option::is_none)
+    );
+    assert_eq!(
+        restarted.minutes[WINDOW_MINUTES - 1],
+        Some(Minute {
+            first_second: last,
+            last_second: last,
+            ..Minute::default()
+        })
+    );
+}
+
+#[test]
+fn startup_second_and_idle_time_are_distinct_from_missing_history() {
+    let mut activity = Activity::new(10);
+    activity.record(10, Service::Registration, Outcome::AccountCreated);
+    let startup = activity.report(10);
+    assert_eq!(startup.covered_seconds, 0);
+    assert_eq!(startup.minutes[WINDOW_MINUTES - 1].unwrap().requests, 1);
+
+    let report = activity.report(130);
+    let observed: Vec<_> = report.minutes.into_iter().flatten().collect();
+    assert_eq!(
+        observed,
+        [
+            Minute {
+                first_second: 10,
+                last_second: 10,
+                requests: 1,
+                accounts_created: 1,
+                ..Minute::default()
+            },
+            Minute {
+                first_second: 11,
+                last_second: 70,
+                ..Minute::default()
+            },
+            Minute {
+                first_second: 71,
+                last_second: 130,
+                ..Minute::default()
+            },
+        ]
+    );
+}
+
+#[test]
+fn rolling_minutes_partition_the_same_seconds_as_the_summary() {
+    let mut activity = Activity::new(1_000);
+    let now = 2_033;
+    activity.record(now - 900, Service::Registration, Outcome::AccountCreated);
+    activity.record(now - 899, Service::Tickets, Outcome::HandlerError);
+    activity.record(now - 60, Service::Registration, Outcome::AccountCreated);
+    activity.record(now - 59, Service::Login, Outcome::Response(429));
+    activity.record(now, Service::Accounts, Outcome::Response(500));
+    activity.record(now, Service::Devices, Outcome::Response(428));
+    let report = activity.report(now);
+    let minutes = report.minutes.map(Option::unwrap);
+    assert_eq!(minutes[0].first_second, now - 899);
+    assert_eq!(minutes[0].server_errors, 1);
+    assert_eq!(minutes[WINDOW_MINUTES - 2].accounts_created, 1);
+    assert_eq!(
+        minutes[WINDOW_MINUTES - 1],
+        Minute {
+            first_second: now - 59,
+            last_second: now,
+            relay: None,
+            requests: 3,
+            server_errors: 1,
+            rate_limited: 1,
+            accounts_created: 0,
+        }
+    );
+    let sum = |field: fn(&Minute) -> u32| minutes.iter().map(field).sum::<u32>();
+    assert_eq!(sum(|m| m.requests), report.total.requests);
+    assert_eq!(sum(|m| m.server_errors), report.total.server_errors);
+    assert_eq!(sum(|m| m.rate_limited), report.total.rate_limited);
+    assert_eq!(sum(|m| m.accounts_created), report.accounts_created);
+    assert_eq!(report.total.requests, 5);
+    assert_eq!(report.accounts_created, 1);
+}
+
+fn relay(node: u8, at: u64, sessions: u64, rates: Option<(u64, u64)>) -> RelaySample {
+    RelaySample {
+        node: [node; 32],
+        created_at: at + 120,
+        reported_at: at,
+        active_sessions: sessions,
+        interval: rates.map(|(bps, refusals)| LoadInterval {
+            seconds: 30,
+            average_egress_bps: bps,
+            admission_refusals: refusals,
+        }),
+    }
+}
+
+fn observe(activity: &mut Activity, sample: RelaySample) {
+    activity.record(
+        sample.reported_at,
+        Service::Nodes,
+        Outcome::RelayStatus(sample),
+    );
+}
+
+fn latest(activity: &Activity, now: u64) -> Minute {
+    activity.report(now).minutes[WINDOW_MINUTES - 1].unwrap()
+}
+
+#[test]
+fn relay_gauges_use_each_nodes_last_sample_but_refusals_are_deltas() {
+    let mut activity = Activity::new(1_000);
+    for sample in [
+        relay(1, 1_000, 1, None),
+        relay(1, 1_060, 2, Some((50, 3))),
+        relay(2, 1_067, 4, Some((25, 7))),
+        relay(1, 1_090, 3, Some((70, 1))),
+        relay(3, 1_095, 5, None),
+    ] {
+        observe(&mut activity, sample);
+    }
+    let report = activity.report(1_117);
+    assert_eq!(report.total.requests, 5);
+    let first = report.minutes[WINDOW_MINUTES - 2].unwrap().relay.unwrap();
+    assert_eq!((first.reporting_relays, first.active_sessions), (1, 1));
+    assert_eq!(first.intervals, None);
+    let last = report.minutes[WINDOW_MINUTES - 1].unwrap().relay.unwrap();
+    assert_eq!((last.reporting_relays, last.active_sessions), (3, 12));
+    let rates = last.intervals.unwrap();
+    assert_eq!(
+        (
+            rates.sampled_relays,
+            rates.egress_bps,
+            rates.admission_refusals
+        ),
+        (2, 95, 11)
+    );
+    assert_eq!(activity.report(1_117).minutes, report.minutes);
+}
+
+#[test]
+fn relay_receipts_expire_with_api_minutes_and_keep_missing_distinct_from_zero() {
+    let mut activity = Activity::new(1_000);
+    observe(&mut activity, relay(1, 1_001, 0, Some((0, 0))));
+    let report = activity.report(1_900);
+    let first = report.minutes[0].unwrap();
+    assert_eq!(first.requests, 1);
+    let idle = first.relay.unwrap();
+    assert_eq!(idle.active_sessions, 0);
+    assert_eq!(idle.intervals.unwrap().egress_bps, 0);
+    assert_eq!(idle.intervals.unwrap().admission_refusals, 0);
+    assert_eq!(latest(&activity, 1_900).relay, None);
+    assert!(
+        activity
+            .report(1_901)
+            .minutes
+            .iter()
+            .flatten()
+            .all(|m| m.relay.is_none())
+    );
+    observe(&mut activity, relay(1, 1_901, 7, None));
+    assert_eq!(latest(&activity, 1_901).relay.unwrap().active_sessions, 7);
+    assert_eq!(latest(&Activity::new(1_901), 1_901).relay, None);
+}
+
+#[test]
+fn repeated_or_overlapping_heartbeats_do_not_inflate_refusals() {
+    let mut activity = Activity::new(500);
+    let first = relay(1, 510, 1, Some((10, 5)));
+    observe(&mut activity, first);
+    observe(
+        &mut activity,
+        RelaySample {
+            reported_at: 520,
+            ..first
+        },
+    );
+    observe(
+        &mut activity,
+        RelaySample {
+            reported_at: 525,
+            ..relay(1, 500, 2, None)
+        },
+    );
+    observe(
+        &mut activity,
+        RelaySample {
+            reported_at: 555,
+            ..relay(1, 530, 3, Some((30, 6)))
+        },
+    );
+    let minute = latest(&activity, 559);
+    assert_eq!(minute.requests, 4);
+    let total = minute.relay.unwrap();
+    assert_eq!(total.active_sessions, 3);
+    assert_eq!(total.intervals.unwrap().egress_bps, 10);
+    assert_eq!(total.intervals.unwrap().admission_refusals, 5);
+}

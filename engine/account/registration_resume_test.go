@@ -104,7 +104,7 @@ func TestContinueIssuedRegistrationAfterRestart(t *testing.T) {
 			stored, loadErr := disk.Load(ctx)
 			if err != nil || loadErr != nil || snap.State != Ready || snap.Profile.Email != issued.Profile.Email ||
 				stored.Credential == nil || stored.Credential.ID != issued.Credential ||
-				stored.Credential.Secret != original.SetupSecret || stored.SetupSecret != "" || stored.Proof != nil {
+				stored.Credential.Secret != original.SetupSecret || stored.SetupSecret != "" || stored.Registration != nil {
 				t.Fatalf("recovery failed: command=%v load=%v state=%s", err, loadErr, snap.State)
 			}
 		})
@@ -153,7 +153,7 @@ func TestRegistrationEmailLookupFailures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, issued := accountFixture(t)
 			prompt := Challenge{Mode: emailChallenge, ID: "old", DeliveryRevision: 1, ExpiresAt: uint64(cfg.Now().Unix()) + 60}
-			cfg.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: prompt}}}
+			cfg.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: prompt}}}
 			calls := 0
 			cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
@@ -185,7 +185,7 @@ func TestRestoredDeliveryRemainsUsableUntilIssuance(t *testing.T) {
 		cfg, issued := accountFixture(t)
 		ctx := t.Context()
 		code := Challenge{ID: "live", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(cfg.Now().Unix()) + 120}
-		cfg.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: code}}}
+		cfg.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: code}}}
 		var paths []string
 		cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
 			paths = append(paths, req.URL.Path)

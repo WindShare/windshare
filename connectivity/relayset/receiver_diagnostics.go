@@ -61,6 +61,30 @@ func (recovery *ReceiverRecovery) traceCooldownLocked(endpoint string, delay tim
 	sink.Emit(diagnostics.New(relayEligibilityEvent, fields))
 }
 
+func (receiver *Receiver) traceDiscoveryResumed(previous, current receiverCandidates) {
+	sink := receiver.config.recovery.options.Diagnostics
+	if !sink.Enabled() {
+		return
+	}
+	now := receiver.config.Clock.Now()
+	trigger := "directory_changed"
+	switch {
+	case current.pending != nil && previous.pending.NetworkGeneration != current.pending.NetworkGeneration:
+		trigger = "network_changed"
+	case previous.refreshDue() && current.searchRequested():
+		trigger = "search_due"
+	case !previous.retryAt.IsZero() && !now.Before(previous.retryAt):
+		trigger = "retry_due"
+	}
+	sink.Emit(diagnostics.New("receive.discovery_resumed", diagnostics.Fields{
+		"share_id":           diagnostics.Text(receiver.config.Receiver.Capability.ShareID),
+		"round":              diagnostics.Uint(receiver.round()),
+		"trigger":            diagnostics.Text(trigger),
+		"network_generation": diagnostics.Uint(previous.pending.NetworkGeneration),
+		"candidates":         diagnostics.Uint(uint64(len(current.endpoints))),
+	}).At(now))
+}
+
 // Capture one decision per wave. A connected generation invalidates earlier
 // receipts, so neither a stale report nor a late lane failure proves a stop.
 func (receiver *Receiver) traceSelection(confirmed bool) {
@@ -72,13 +96,14 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 	candidates := receiver.candidateSnapshot()
 	var current, cached, cooling, rechecked, disabled uint64
 	recovery.mu.Lock()
+	round := receiver.waveID
 	now := recovery.options.Clock.Now()
 	for _, endpoint := range candidates.endpoints {
 		route := recovery.routes[endpoint]
 		if route == nil {
 			continue
 		}
-		if route.recheckedIn == receiver.waveID {
+		if route.recheckedIn == round {
 			rechecked++
 		}
 		switch {
@@ -93,10 +118,12 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 		}
 	}
 	recovery.mu.Unlock()
-	runtime := receiver.current()
+	receiver.mu.Lock()
+	runtime, failure := receiver.runtime, receiver.failure
+	receiver.mu.Unlock()
 	fields := diagnostics.Fields{
 		"share_id":       diagnostics.Text(receiver.config.Receiver.Capability.ShareID),
-		"round":          diagnostics.Uint(receiver.waveID),
+		"round":          diagnostics.Uint(round),
 		"candidates":     diagnostics.Uint(uint64(len(candidates.endpoints))),
 		"complete":       diagnostics.Bool(candidates.pending == nil),
 		"connected":      diagnostics.Bool(runtime != nil),
@@ -107,9 +134,13 @@ func (receiver *Receiver) traceSelection(confirmed bool) {
 		"disabled":       diagnostics.Uint(disabled),
 		"confirmed_stop": diagnostics.Bool(confirmed),
 	}
+	if join, ok := errors.AsType[*ReceiverJoinFailure](failure); ok && join != nil {
+		fields["retryable"] = diagnostics.Uint(uint64(len(join.retryable)))
+		fields["retry_after_ms"] = diagnostics.Millis(join.RetryAfter())
+	}
 	if candidates.pending != nil {
 		switch {
-		case !candidates.canRefresh():
+		case !candidates.discoveryPending():
 			fields["discovery"] = diagnostics.Text("unavailable")
 		case candidates.retryAt.After(now):
 			fields["discovery"] = diagnostics.Text("backoff")

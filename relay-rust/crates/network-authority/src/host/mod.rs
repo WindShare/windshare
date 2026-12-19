@@ -2,17 +2,24 @@
     clippy::future_not_send,
     reason = "Workers run JS futures on one isolate thread"
 )]
+mod activity;
+mod api;
 mod community;
 mod device_login;
 mod edge;
+mod endpoint;
 mod fetch;
 mod fleet;
+mod limits;
 mod mail;
 mod maintenance;
 mod routes;
 mod storage;
 mod telemetry;
-use crate::{Authority, Environment, Fault, PepperRing, Signing, WorkIssuance};
+use crate::{Authority, Environment, Fault, MailDisabled, PepperRing, Signing, WorkIssuance};
+use activity::{Activity, Outcome};
+use api::Reply;
+use endpoint::Endpoint;
 use futures_util::StreamExt;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
@@ -37,18 +44,22 @@ async fn read_body(request: &mut Request) -> Result<Option<Vec<u8>>> {
     }
     Ok(Some(bytes))
 }
-#[derive(Clone)]
+
+fn now_seconds() -> u64 {
+    worker::Date::now().as_millis() / 1000
+}
+
 struct WorkerEnvironment {
-    email_delivery_configured: bool,
+    mail_sender: std::result::Result<Rc<str>, MailDisabled>,
     peppers: PepperRing,
 }
 
 impl Environment for WorkerEnvironment {
     fn now(&self) -> u64 {
-        worker::Date::now().as_millis() / 1000
+        now_seconds()
     }
-    fn email_delivery_configured(&self) -> bool {
-        self.email_delivery_configured
+    fn mail_sender(&self) -> std::result::Result<&str, MailDisabled> {
+        self.mail_sender.as_deref().map_err(|reason| *reason)
     }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
@@ -60,13 +71,26 @@ impl Environment for WorkerEnvironment {
         Ok(bytes)
     }
 }
+struct Instance {
+    work_issuance: RefCell<WorkIssuance>,
+    activity: RefCell<Activity>,
+}
+
+impl Instance {
+    fn report(&self) -> serde_json::Value {
+        serde_json::json!(self.activity.borrow().report(now_seconds()))
+    }
+}
+
 #[durable_object]
 pub struct NetworkAuthority {
     state: State,
     env: Env,
+    mailer: std::result::Result<mail::VerificationMailer, MailDisabled>,
+    registration_sends: crate::RegistrationSends,
     signing: OnceCell<Signing>,
     peppers: OnceCell<PepperRing>,
-    work_issuance: Rc<RefCell<WorkIssuance>>,
+    instance: Rc<Instance>,
     schema_ready: Cell<bool>,
     publishing: futures_util::lock::Mutex<()>,
     kv_alarm_deadline: Cell<Option<u64>>,
@@ -78,6 +102,18 @@ impl NetworkAuthority {
             // Run table and index DDL once per DO instance outside rollbackable
             // transactions so online requests never run DDL or lose schema setup on abort.
             database.ensure_schema()?;
+            // Bindings are immutable for this instance. Observe a rotation even
+            // if the first request under the new sender never asks for email.
+            if let Ok(mailer) = &self.mailer {
+                let sender = mailer.sender();
+                let mut db = database.clone();
+                if let Err(error) = storage::transaction(&self.state, move || {
+                    crate::governance::public_mail::ActiveSender::observe(&mut db, &sender)
+                }) {
+                    // Mail operations recheck storage. Login and tickets don't depend on it.
+                    tracing::warn!(event = "mail_sender_activation_failed", %error);
+                }
+            }
             self.schema_ready.set(true);
             tracing::debug!(event = "authority_schema_ready");
         }
@@ -114,27 +150,78 @@ impl NetworkAuthority {
         Ok(self.peppers.get_or_init(|| peppers).clone())
     }
 
-    fn environment(&self, email_delivery_configured: bool) -> anyhow::Result<WorkerEnvironment> {
-        Ok(WorkerEnvironment {
-            email_delivery_configured,
-            peppers: self.peppers()?,
-        })
-    }
-
     fn transact<T: 'static>(
         &self,
-        email_delivery_configured: bool,
         action: impl FnOnce(&mut Authority<Database, WorkerEnvironment>, &Env) -> anyhow::Result<T>
         + 'static,
     ) -> anyhow::Result<T> {
+        let registration_sends = self.registration_sends.clone();
         let signing = self.signing()?;
-        let environment = self.environment(email_delivery_configured)?;
+        let peppers = self.peppers()?;
         let database = self.database()?;
         let env = self.env.clone();
+        let environment = WorkerEnvironment {
+            mail_sender: self
+                .mailer
+                .as_ref()
+                .map(mail::VerificationMailer::sender)
+                .map_err(|reason| *reason),
+            peppers,
+        };
         storage::transaction(&self.state, move || {
-            let mut authority = Authority::new(database, environment, signing)?;
+            let mut authority =
+                Authority::with_sends(database, environment, signing, registration_sends)?;
             action(&mut authority, &env)
         })
+    }
+
+    async fn handle(&self, mut request: Request, endpoint: Endpoint) -> Result<Reply> {
+        let bytes = if request.method() == Method::Get {
+            Vec::new()
+        } else if let Some(bytes) = read_body(&mut request).await? {
+            bytes
+        } else {
+            return Response::error("request too large", 413).map(Reply::Standard);
+        };
+        match endpoint {
+            Endpoint::Mail(route) => {
+                let context = routes::Context::new(&request, &self.env, endpoint)?;
+                return self
+                    .email(route, context, &bytes)
+                    .await
+                    .map(Reply::Standard);
+            }
+            Endpoint::Fleet(route) => {
+                return self
+                    .fleet(route, &request, &bytes)
+                    .await
+                    .map(Reply::Standard);
+            }
+            Endpoint::Discovery(_) | Endpoint::Community => {
+                return Response::error("not found", 404).map(Reply::Standard);
+            }
+            Endpoint::Admin(_) | Endpoint::Api(_) => {}
+        }
+        let context = routes::Context::new(&request, &self.env, endpoint)?;
+        let instance = Rc::clone(&self.instance);
+        match self.transact(move |authority, _| {
+            match routes::dispatch(endpoint, authority, context, &bytes, &instance) {
+                Ok(response) => Ok(response),
+                Err(error) => {
+                    if let Some(fault) = error.downcast_ref::<Fault>() {
+                        return routes::fault(fault).map(Reply::Standard);
+                    }
+                    Err(error)
+                }
+            }
+        }) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                tracing::error!(event = "authority_request_failed", operation = endpoint.operation(), %error,
+                    ray_id = ?request.headers().get("CF-Ray").ok().flatten());
+                Response::error("authority temporarily unavailable", 503).map(Reply::Standard)
+            }
+        }
     }
 }
 impl DurableObject for NetworkAuthority {
@@ -142,55 +229,44 @@ impl DurableObject for NetworkAuthority {
         telemetry::install(&env);
         Self {
             state,
+            mailer: mail::VerificationMailer::from_env(&env),
             env,
+            registration_sends: crate::RegistrationSends::default(),
             signing: OnceCell::new(),
             peppers: OnceCell::new(),
-            work_issuance: Rc::default(),
+            instance: Rc::new(Instance {
+                work_issuance: RefCell::default(),
+                activity: RefCell::new(Activity::new(now_seconds())),
+            }),
             schema_ready: Cell::new(false),
             publishing: futures_util::lock::Mutex::new(()),
             kv_alarm_deadline: Cell::new(None),
         }
     }
-    async fn fetch(&self, mut request: Request) -> Result<Response> {
-        let bytes = if request.method() == Method::Get {
-            Vec::new()
-        } else if let Some(bytes) = read_body(&mut request).await? {
-            bytes
-        } else {
-            return Response::error("request too large", 413);
+    async fn fetch(&self, request: Request) -> Result<Response> {
+        let Some(endpoint) = Endpoint::parse(&request) else {
+            return Response::error("not found", 404);
         };
-        if let Some(route) = fleet::Route::parse(&request.path()) {
-            return self.fleet(route, &request, &bytes).await;
+        let result = self.handle(request, endpoint).await;
+        // Only observe committed results. A successful transaction callback
+        // can still roll back, and email delivery may suspend between requests.
+        if let Some(service) = endpoint.service() {
+            let outcome = match &result {
+                Ok(Reply::AccountCreated(_)) => Outcome::AccountCreated,
+                Ok(Reply::RelayStatus(_, sample)) => Outcome::RelayStatus(*sample),
+                Ok(Reply::Standard(response)) => Outcome::Response(response.status_code()),
+                Err(_) => Outcome::HandlerError,
+            };
+            self.instance
+                .activity
+                .borrow_mut()
+                .record(now_seconds(), service, outcome);
         }
-        match request.path().as_str() {
-            "/v1/accounts/email" => return self.email(&request, &bytes, None).await,
-            "/v1/accounts/profile/email" => {
-                let bearer = routes::bearer(&request)?;
-                return self.email(&request, &bytes, Some(bearer)).await;
-            }
-            _ => {}
-        }
-        let context = routes::Context::new(&request, &self.env)?;
-        let work_issuance = Rc::clone(&self.work_issuance);
-        let email_delivery_configured = mail::Webhook::configured(&self.env).is_some();
-        match self.transact(
-            email_delivery_configured,
-            move |authority, _| match routes::dispatch(authority, context, &bytes, &work_issuance) {
-                Ok(response) => Ok(response),
-                Err(error) => {
-                    if let Some(fault) = error.downcast_ref::<Fault>() {
-                        return routes::fault(fault);
-                    }
-                    Err(error)
-                }
-            },
-        ) {
-            Ok(response) => Ok(response),
-            Err(error) => {
-                tracing::error!(event = "authority_request_failed", %error);
-                Response::error("authority temporarily unavailable", 503)
-            }
-        }
+        result.map(|reply| match reply {
+            Reply::Standard(response)
+            | Reply::AccountCreated(response)
+            | Reply::RelayStatus(response, _) => response,
+        })
     }
 
     async fn alarm(&self) -> Result<Response> {

@@ -28,17 +28,28 @@ use anyhow::Result;
 pub use challenges::EmailDelivery;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub use device_login::DeviceApproval;
-pub use governance::{Block, MilestoneReview};
+pub use governance::{
+    Block, MilestoneReview, PolicySnapshot,
+    public_mail::{
+        ConfigurationFault, MailDisabled, MailFailure, MailFailureReason, MailReadiness,
+        PublicDelivery,
+    },
+};
 pub use model::*;
 pub use nodes::{
-    LoadInterval, Node, NodeDetails, NodeLoadReport, NodePage, NodePolicyChange, Zone,
+    LoadInterval, Node, NodeDetails, NodeHeartbeat, NodeLoadReport, NodePage, NodePolicyChange,
+    Zone,
 };
 pub use password::{PASSWORD_SALT_BYTES, PasswordVerifier, PepperRing, StoredPassword};
 pub use profile::{EmailVerification, Mailbox};
 pub use signing::Signing;
 pub use store::{Environment, Store};
+pub use usage::{RelaySample, UsageOutcome};
+
+use registration::delivery::RegistrationSends;
 
 pub struct Authority<R, E> {
+    registration_sends: RegistrationSends,
     pub store: R,
     pub environment: E,
     pub signing: Signing,
@@ -46,9 +57,19 @@ pub struct Authority<R, E> {
 impl<R: Store, E: Environment> Authority<R, E> {
     /// # Errors
     /// Configuration cannot move the certified signing generation backwards.
-    pub fn new(mut store: R, environment: E, signing: Signing) -> Result<Self> {
+    pub fn new(store: R, environment: E, signing: Signing) -> Result<Self> {
+        Self::with_sends(store, environment, signing, RegistrationSends::default())
+    }
+
+    fn with_sends(
+        mut store: R,
+        environment: E,
+        signing: Signing,
+        registration_sends: RegistrationSends,
+    ) -> Result<Self> {
         signing.activate(&mut store, environment.now())?;
         Ok(Self {
+            registration_sends,
             store,
             environment,
             signing,
@@ -64,6 +85,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
 mod host;
 #[cfg(target_arch = "wasm32")]
 pub use host::NetworkAuthority;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "host/activity.rs"]
+mod activity;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "host/fleet/reconcile.rs"]
 mod directory_reconcile;

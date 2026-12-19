@@ -21,7 +21,7 @@ func TestReloadSelectionAdoptsSharedLogin(t *testing.T) {
 	_, err := config.Store.Update(t.Context(), func(Record) (Record, error) {
 		return Record{
 			SetupSecret: issued.Secret,
-			Proof: &Proof{Challenge: Challenge{
+			Registration: &RegistrationStep{Challenge: Challenge{
 				ID: "email-code", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Add(time.Minute).Unix()),
 			}},
 		}, nil
@@ -165,9 +165,9 @@ func TestDenialSurvivesFailedWriteAndCacheReload(t *testing.T) {
 func TestRefreshOnceReportsDenialWithCachedSetupChallenge(t *testing.T) {
 	config, response := accountFixture(t)
 	config.Store = &MemoryStore{record: Record{
-		SetupSecret: response.Secret,
-		Denial:      "account_blocked",
-		Proof:       &Proof{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: uint64(config.Now().Add(time.Minute).Unix())}},
+		SetupSecret:  response.Secret,
+		Denial:       "account_blocked",
+		Registration: &RegistrationStep{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: uint64(config.Now().Add(time.Minute).Unix())}},
 	}}
 	calls := 0
 	config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {

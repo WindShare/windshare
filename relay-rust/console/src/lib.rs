@@ -41,19 +41,29 @@ pub fn text_id(bytes: &[u8]) -> String {
 }
 
 pub fn parse_id<const N: usize>(text: &str) -> Option<[u8; N]> {
-    URL_SAFE_NO_PAD.decode(text).ok()?.try_into().ok()
+    let mut bytes = [0; N];
+    (URL_SAFE_NO_PAD.decode_slice(text, &mut bytes).ok()? == N).then_some(bytes)
+}
+
+const ACCESS_KEY_PREFIX: &str = "wsak_";
+
+pub fn valid_access_key_format(value: &str) -> bool {
+    value
+        .strip_prefix(ACCESS_KEY_PREFIX)
+        .and_then(parse_id::<32>)
+        .is_some()
 }
 
 // A claimant can recover the same key after a lost response. Only its digest is persisted.
 pub fn claimed_key(secret: &[u8; 32]) -> String {
     format!(
-        "wsak_{}",
+        "{ACCESS_KEY_PREFIX}{}",
         text_id(&Digest::of(&[KEY_DOMAIN, secret].concat()).0)
     )
 }
 
 pub fn new_access_key(entropy: [u8; 32]) -> String {
-    format!("wsak_{}", text_id(&entropy))
+    format!("{ACCESS_KEY_PREFIX}{}", text_id(&entropy))
 }
 
 pub fn user_code(entropy: [u8; 8]) -> String {

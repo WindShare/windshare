@@ -1,11 +1,12 @@
 use super::host_store::{HostChange, HostStore, host_share_state};
 use crate::{
     desktop::Desktop,
+    feedback::ToastAction,
     flow_state::ShareRun,
     localization::{Text, language},
     model::{Overlay, Page, ShareSource},
 };
-use gpui::{App, AppContext, Context, Div, Entity, Subscription, Window, prelude::*, px};
+use gpui::{App, AppContext, Context, Entity, Subscription, Window};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -13,10 +14,10 @@ use std::{
 };
 use windshare_host::{
     AccountProfile, AccountState, AccountStatus, AccountView, Allowance, Connection, Controller,
-    Model, Nickname, RelayMode, RelayPreferences, SavedRelay, ShareState as HostShareState,
-    StopOutcome,
+    Model, Nickname, ReceiveTransitions, RelayMode, RelayPreferences, SavedRelay,
+    ShareState as HostShareState, StopOutcome,
 };
-use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, row};
+use windshare_ui::Icon;
 
 pub const PREVIEW_DEFAULT_FRONTEND: &str = "https://windshare.top";
 // Smallest byte count >= 1.8 * 1024^3 so compact floor formatting renders "1.8 GB".
@@ -29,7 +30,7 @@ pub struct PreviewRuntime {
     pub account: AccountView,
 }
 
-fn share_operation_id(shares: &[crate::model::Share], id: usize) -> Option<&str> {
+pub(super) fn share_operation_id(shares: &[crate::model::Share], id: usize) -> Option<&str> {
     shares
         .iter()
         .find(|share| share.id == id)
@@ -40,12 +41,6 @@ fn share_operation_id(shares: &[crate::model::Share], id: usize) -> Option<&str>
                 None
             }
         })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RuntimeNotice {
-    pub message: String,
-    pub dismissible: bool,
 }
 
 pub enum Runtime {
@@ -193,23 +188,6 @@ impl Runtime {
         }
     }
 
-    pub fn notices(
-        &self,
-        rendered_config: Option<&windshare_host::ConfigFailure>,
-        cx: &App,
-    ) -> Vec<RuntimeNotice> {
-        let Self::Native(session) = self else {
-            return Vec::new();
-        };
-        let model = session.model(cx);
-        select_runtime_notices(
-            model.command_error.as_ref(),
-            &model.connection,
-            rendered_config,
-            language(cx),
-        )
-    }
-
     pub fn setup_cancellation_error(&self, cx: &App) -> Option<String> {
         if let Self::Native(session) = self
             && let windshare_host::Setup::CancelFailed { error, .. } = &session.model(cx).setup
@@ -284,14 +262,16 @@ impl Desktop {
             let _ = weak.update(cx, |this, cx| this.request_quit(window, cx));
             false
         });
-        HostStore::observe_in(host, window, cx, |this, change, window, cx| {
-            this.on_host_changed(change, window, cx);
+        let mut transitions = ReceiveTransitions::default();
+        HostStore::observe_in(host, window, cx, move |this, change, window, cx| {
+            this.on_host_changed(change, &mut transitions, window, cx);
         })
     }
 
     fn on_host_changed(
         &mut self,
         change: &HostChange,
+        transitions: &mut ReceiveTransitions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -322,19 +302,20 @@ impl Desktop {
         self.network_ui.prune_expanded(&model.preferences);
         self.project_native_shares(model);
         self.sync_native_receive_state(previous_model, model, window, cx);
+        self.apply_command_feedback(previous_model, model, cx);
         if previous_model.connection != Connection::Connected
             && model.connection == Connection::Connected
         {
             self.refresh_retained_receives(cx);
         }
-        self.notify_receive_transitions(previous_model, model, window, cx);
+        self.notify_receive_transitions(transitions, previous_model, model, window, cx);
         if self
             .account_ui
             .background_login_changed(previous_model, model)
         {
             self.notify_with_action(
                 Text::AccountLoginAttention,
-                Some((
+                Some(ToastAction::Dispatch(
                     Text::ViewAccount,
                     Icon::User,
                     crate::model::Action::SettingsSection(crate::model::SettingsSection::Account),
@@ -370,97 +351,16 @@ impl Desktop {
         cx.notify();
     }
 
-    pub fn refresh_retained_receives(&self, cx: &mut Context<Self>) {
+    pub fn refresh_retained_receives(&self, cx: &mut Context<Self>) -> bool {
         let Runtime::Native(session) = &self.runtime else {
-            return;
+            return false;
         };
         let Some(destination) = retained_destination_path("runtime", cx) else {
-            return;
+            return false;
         };
-        let host = session.host.clone();
-        host.update(cx, |store, cx| {
-            store.receive_refresh_retained(destination, cx);
-        });
-    }
-
-    fn notify_receive_transitions(
-        &mut self,
-        previous: &Model,
-        current: &Model,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        for transfer in &current.receives {
-            let prior = previous
-                .receives
-                .iter()
-                .find(|old| old.operation_id == transfer.operation_id);
-            if let Some(prompt) = &transfer.discard_prompt
-                && prior.and_then(|old| old.discard_prompt.as_ref()) != Some(prompt)
-            {
-                self.prompt_refused_discard(transfer, prompt, window, cx);
-                continue;
-            }
-            let was_active = prior.is_some_and(windshare_host::ReceiveTransfer::is_active);
-            if !was_active || transfer.is_active() {
-                continue;
-            }
-            let viewing_inline = self.page == Page::Receive
-                && self.overlays.is_empty()
-                && current.receive_session.as_ref().is_some_and(|session| {
-                    session.single_file.is_some()
-                        && self
-                            .find_inline_single_file_transfer(current, session)
-                            .is_some_and(|inline| inline.operation_id == transfer.operation_id)
-                });
-            let viewing_receive_dock = self.page == Page::Receive
-                && self.overlays.is_empty()
-                && current.receive_session.as_ref().is_some_and(|session| {
-                    session.single_file.is_none()
-                        && !session.share_instance.is_empty()
-                        && session.share_instance == transfer.share_instance
-                        && !transfer.retained
-                        && !self
-                            .receive_ui
-                            .is_dock_transfer_dismissed(&transfer.operation_id)
-                });
-            let handled_in_page = viewing_inline || viewing_receive_dock;
-            if transfer.state == windshare_host::ReceiveTransferState::Completed {
-                self.last_completed_receive_path = Some(transfer.reveal_target().to_owned());
-                if self.page != Page::Transfers && !handled_in_page {
-                    self.notify_with_action(
-                        Text::DownloadCompletedToast,
-                        Some((
-                            Text::OpenFolder,
-                            windshare_ui::Icon::Folder,
-                            crate::model::Action::RevealLastReceived,
-                        )),
-                        cx,
-                    );
-                }
-            } else if matches!(
-                transfer.state,
-                windshare_host::ReceiveTransferState::Failed
-                    | windshare_host::ReceiveTransferState::Partial
-            ) && self.page != Page::Transfers
-                && !handled_in_page
-            {
-                let message = if transfer.state == windshare_host::ReceiveTransferState::Partial {
-                    Text::DownloadPartialToast
-                } else {
-                    Text::DownloadFailedToast
-                };
-                self.notify_with_action(
-                    message,
-                    Some((
-                        Text::ViewTransfers,
-                        windshare_ui::Icon::Activity,
-                        crate::model::Action::Navigate(Page::Transfers),
-                    )),
-                    cx,
-                );
-            }
-        }
+        session.host.update(cx, |store, cx| {
+            store.receive_refresh_retained(destination, cx)
+        })
     }
 
     fn should_close_unblocked_account_overlay(
@@ -571,46 +471,6 @@ impl Desktop {
         })
     }
 
-    pub(crate) fn dismiss_runtime_notice(&self, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &self.runtime {
-            let host = session.host.clone();
-            host.update(cx, HostStore::clear_command_error);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn runtime_notice_card(
-        theme: Theme,
-        notice: RuntimeNotice,
-        cx: &Context<Self>,
-    ) -> Div {
-        let locale = language(cx);
-        theme.card().px(px(18.)).py(px(14.)).child(
-            row()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    theme
-                        .label(notice.message, 15.)
-                        .text_color(Tone::Rose.text(theme))
-                        .flex_1()
-                        .min_w_0(),
-                )
-                .when(notice.dismissible, |el| {
-                    el.child(
-                        Button::new("dismiss-runtime-notice", "")
-                            .icon(Icon::Close)
-                            .style(ButtonStyle::Ghost)
-                            .compact()
-                            .tooltip(locale.text(Text::CloseNotice))
-                            .on_press(cx.listener(|this, (), _, cx| {
-                                this.dismiss_runtime_notice(cx);
-                            })),
-                    )
-                }),
-        )
-    }
-
     pub fn stop_native_share(&self, id: usize, cx: &mut App) -> StopOutcome {
         let Runtime::Native(session) = &self.runtime else {
             return StopOutcome::AlreadyEnded;
@@ -636,38 +496,3 @@ impl Desktop {
             .update(cx, |store, cx| store.stop_operation(operation_id, cx))
     }
 }
-
-fn select_runtime_notices(
-    command_error: Option<&windshare_host::Failure>,
-    connection: &Connection,
-    rendered_config: Option<&windshare_host::ConfigFailure>,
-    locale: crate::localization::Language,
-) -> Vec<RuntimeNotice> {
-    let mut notices = Vec::new();
-    // Surface fatal host termination ahead of any transient command error so a
-    // retained command failure can never mask a closed host engine.
-    if let Connection::Closed(Err(error)) = connection {
-        notices.push(RuntimeNotice {
-            message: error.to_string(),
-            dismissible: false,
-        });
-    }
-    if let Some(error) = command_error {
-        // Suppress the global command banner when the active page card already
-        // renders the exact same ConfigFailure (for example, EmptyEnvPath on
-        // Official Account settings or a blocked share card).
-        let duplicated =
-            rendered_config.is_some() && error.config_failure.as_deref() == rendered_config;
-        if !duplicated {
-            notices.push(RuntimeNotice {
-                message: locale.failure_message(error),
-                dismissible: true,
-            });
-        }
-    }
-    notices
-}
-
-#[cfg(test)]
-#[path = "session_tests.rs"]
-mod tests;

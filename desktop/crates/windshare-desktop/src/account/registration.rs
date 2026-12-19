@@ -13,6 +13,7 @@ use windshare_ui::{Button, Icon, Theme, Tone, column, row};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegistrationIntent {
     Create,
+    Retry,
     Check,
     Finish,
 }
@@ -22,6 +23,7 @@ impl RegistrationIntent {
         match view.status.recovery {
             Some(AccountRecovery::CheckRegistration) => Self::Check,
             Some(AccountRecovery::ResumeRegistration) => Self::Finish,
+            _ if matches!(view.status.state, AccountState::RegistrationPaused) => Self::Retry,
             _ => Self::Create,
         }
     }
@@ -42,6 +44,7 @@ impl RegistrationIntent {
     pub(super) const fn detail(self) -> Text {
         match self {
             Self::Create => Text::AccountRegistrationDetail,
+            Self::Retry => Text::EmailRegistrationUnavailable,
             Self::Check => Text::RegistrationPending,
             Self::Finish => Text::RegistrationUnsaved,
         }
@@ -51,6 +54,7 @@ impl RegistrationIntent {
         match self {
             Self::Check => Text::CheckRegistration,
             Self::Finish => Text::FinishRegistration,
+            Self::Retry => Text::Retry,
             Self::Create if retry => Text::RetryConnection,
             Self::Create => Text::CreateAccount,
         }
@@ -59,7 +63,7 @@ impl RegistrationIntent {
     pub(super) const fn command(self) -> AccountCommand {
         match self {
             Self::Check | Self::Finish => AccountCommand::Resume,
-            Self::Create => AccountCommand::Register,
+            Self::Create | Self::Retry => AccountCommand::Register,
         }
     }
 }
@@ -117,7 +121,7 @@ pub(super) fn registration_panel_view(
             AccountState::TemporarilyUnavailable | AccountState::Denied
         ) {
         Some(account_status_summary(view, locale))
-    } else if intent.is_lookup() && feedback.is_some() {
+    } else if (intent.is_lookup() || intent == RegistrationIntent::Retry) && feedback.is_some() {
         None
     } else {
         Some(locale.text(intent.detail()).to_owned())

@@ -115,6 +115,117 @@ func TestLoggedInShareSkipsNodeDiscovery(t *testing.T) {
 	})
 }
 
+func TestAutomaticRegistrationDoesNotWaitForNodeDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config, issued := accountFixture(t)
+		config.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret}}
+		issue := make(chan struct{})
+		var registrations, probes atomic.Int32
+		config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case registrationPath:
+				registrations.Add(1)
+				select {
+				case <-issue:
+					return accountReply(t, http.StatusOK, issued), nil
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			case "/.well-known/windshare":
+				probes.Add(1)
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			default:
+				t.Errorf("unexpected request %s", req.URL.Path)
+				return nil, ErrNotConfigured
+			}
+		})
+		service := testService(t, config)
+		share := service.NewShareAuthorization(t.Context())
+		defer share.Close()
+		source := share.Source("https://node.example")
+		source.ReserveRegistrationAuthorization()
+		synctest.Wait()
+		close(issue)
+		synctest.Wait()
+		requireBearer(t, source, issued.Ticket)
+		if registrations.Load() != 1 || probes.Load() != 1 {
+			t.Fatalf("registration requests = %d, probes = %d", registrations.Load(), probes.Load())
+		}
+	})
+}
+
+func TestRegistrationPromptsAllowLateAnonymousAdmission(t *testing.T) {
+	_, key, descriptor := loadNodeDiscoveryFixture(t)
+	base, issued := accountFixture(t)
+	work := Challenge{Mode: workChallenge, ID: "work", Bits: 4, ExpiresAt: uint64(base.Now().Add(authorityChallengeLifetime).Unix())}
+	for _, test := range []struct {
+		name   string
+		record Record
+	}{
+		{"proof of work", Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: work}}},
+		{"email address", registrationWithEmailPrompt(base, issued)},
+		{"email code", registrationWithCode(base, issued)},
+		{"restart", Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Stage: awaitApplication}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				config := base
+				config.Store = &MemoryStore{record: test.record}
+				config.ResolveNode = func(string) (Node, bool) { return Node{Key: key}, true }
+				release := make(chan struct{})
+				var probes atomic.Int32
+				config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path != "/.well-known/windshare" {
+						t.Errorf("share retried registration: %s", req.URL.Path)
+						return nil, ErrNotConfigured
+					}
+					probes.Add(1)
+					if req.URL.Host == "slow.example" {
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					}
+					select {
+					case <-release:
+						return accountReply(t, http.StatusOK, descriptor), nil
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+				})
+				service := testService(t, config)
+				share := service.NewShareAuthorization(t.Context())
+				defer share.Close()
+				slow := share.Source("https://slow.example")
+				late := share.Source("https://node.example")
+				synctest.Wait()
+
+				// A premature user-action result on both routes cancels CLI publication.
+				first := slow.ReserveRegistrationAuthorization()
+				waiting := late.ReserveRegistrationAuthorization()
+				if first.State != serviceauthority.AdmissionPendingSetup || waiting.State != serviceauthority.AdmissionPendingSetup {
+					t.Fatalf("before discovery: slow=%s late=%s", first.State.Name(), waiting.State.Name())
+				}
+				synctest.Wait()
+				if probes.Load() != 2 {
+					t.Fatalf("concurrent probes = %d, want 2", probes.Load())
+				}
+				close(release)
+				synctest.Wait()
+				select {
+				case <-waiting.Changed:
+				default:
+					t.Fatal("anonymous admission did not wake the waiting share")
+				}
+				auth := late.ReserveRegistrationAuthorization()
+				if auth.State != serviceauthority.AdmissionReady || !auth.Anonymous || auth.Bearer != "" {
+					t.Fatalf("late anonymous admission: %s", auth.State.Name())
+				}
+				auth.Reservation.Finish(serviceauthority.RegistrationMayHaveBeenSent)
+			})
+		})
+	}
+}
+
 func TestNodeDiscoveryStopsOnAttributionCommitAndSuppressesUnchangedBroadcasts(t *testing.T) {
 	nowUnix, key, rawDescriptor := loadNodeDiscoveryFixture(t)
 	synctest.Test(t, func(t *testing.T) {

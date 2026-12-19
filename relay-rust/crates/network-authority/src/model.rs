@@ -1,4 +1,4 @@
-use crate::StoredPassword;
+use crate::{StoredPassword, profile::StoredProfile};
 use serde::{Deserialize, Deserializer, Serialize};
 use windshare_relay_access::{
     AccountId, CredentialId,
@@ -8,7 +8,7 @@ use windshare_relay_access::{
 // Approximately 16 seconds at the native client's measured 16M attempts/s.
 const DEFAULT_POW_BITS: u8 = 28;
 const AUTOMATIC_ACCOUNT_LIMIT: u64 = 1_000;
-const WORK_ACCOUNT_LIMIT: u64 = 4_000;
+pub const EMAIL_REGISTRATION_THRESHOLD: u64 = 4_000;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -29,21 +29,24 @@ pub enum RegistrationPolicy {
 
 impl RegistrationPolicy {
     pub(crate) const fn is_milestone(count: u64) -> bool {
-        matches!(count, AUTOMATIC_ACCOUNT_LIMIT | WORK_ACCOUNT_LIMIT)
+        matches!(
+            count,
+            AUTOMATIC_ACCOUNT_LIMIT | EMAIL_REGISTRATION_THRESHOLD
+        )
     }
 
-    pub(crate) const fn mode(self, account_count: u64, email_configured: bool) -> RegistrationMode {
+    pub(crate) const fn mode(self, account_count: u64) -> RegistrationMode {
         match self {
             Self::ByAccountCount if account_count < AUTOMATIC_ACCOUNT_LIMIT => {
                 RegistrationMode::Automatic
             }
-            Self::ByAccountCount if account_count >= WORK_ACCOUNT_LIMIT && email_configured => {
-                RegistrationMode::Email
+            Self::ByAccountCount if account_count < EMAIL_REGISTRATION_THRESHOLD => {
+                RegistrationMode::ProofOfWork
             }
-            // A deployment without email can still accept new accounts at the final milestone.
-            Self::ByAccountCount | Self::ProofOfWork => RegistrationMode::ProofOfWork,
+            // Changing senders must never change which proof a registration requires.
+            Self::ByAccountCount | Self::Email => RegistrationMode::Email,
             Self::Automatic => RegistrationMode::Automatic,
-            Self::Email => RegistrationMode::Email,
+            Self::ProofOfWork => RegistrationMode::ProofOfWork,
         }
     }
 }
@@ -149,9 +152,9 @@ pub struct Account {
     pub created_at: u64,
     pub username: Option<String>,
     pub password: Option<StoredPassword>,
-    #[serde(default)]
-    pub profile: Profile,
+    pub(crate) profile: StoredProfile,
 }
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub revision: u64,
@@ -181,12 +184,47 @@ pub struct Challenge {
     pub expires_at: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Registration {
-    pub client_secret: String,
-    pub challenge: Option<String>,
-    pub solution: Option<String>,
+#[serde(tag = "intent", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Registration {
+    Inspect {
+        client_secret: String,
+    },
+    Apply {
+        client_secret: String,
+    },
+    Verify {
+        client_secret: String,
+        challenge: String,
+        solution: String,
+    },
 }
+
+impl Registration {
+    pub(crate) fn into_client_secret(self) -> String {
+        match self {
+            Self::Inspect { client_secret }
+            | Self::Apply { client_secret }
+            | Self::Verify { client_secret, .. } => client_secret,
+        }
+    }
+
+    pub(crate) fn client_secret(&self) -> &str {
+        match self {
+            Self::Inspect { client_secret }
+            | Self::Apply { client_secret }
+            | Self::Verify { client_secret, .. } => client_secret,
+        }
+    }
+}
+
+/// Only the session crosses the wire. Retries and mailbox recovery can both
+/// succeed without increasing the number of registered accounts.
+#[derive(Debug)]
+pub enum RegistrationOutcome {
+    Created(Session),
+    Existing(Session),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub account: AccountId,
@@ -268,8 +306,15 @@ pub enum Fault {
     InvalidEmail,
     EmailCodeIncorrect,
     EmailCodeRejected,
+    PublicMailRequired,
+    EmailDeliveryRefused,
     EmailDeliveryUnavailable,
+    EmailDeliveryTimeout,
+    RegistrationUnavailable,
     RegistrationIssued,
+    RegistrationAvailable,
+    RegistrationSending,
+    RegistrationChanged,
     NicknameCooldown {
         profile: Profile,
     },

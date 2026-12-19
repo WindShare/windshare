@@ -164,9 +164,9 @@ func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAut
 	if renderer.verbose {
 		return false
 	}
-	// Startup internal attribution coordination and anonymous-share node exclusions
-	// are non-actionable for ordinary users; keep them in -v and --trace.
-	if isInternalRelayAuthorization(event.State) && event.Generation == 0 {
+	// Only the aggregate startup result can ask for action. A single official
+	// route may still be waiting when an independent relay publishes the link.
+	if event.Generation == 0 && (isInternalRelayAuthorization(event.State) || event.State == serviceauthority.AdmissionUserActionRequired) {
 		return true
 	}
 	// Shared official-service states are observed once per relay goroutine;
@@ -278,7 +278,12 @@ func (renderer *Renderer) RenderFallback(event engine.Fallback) {
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
 	caps := renderer.capabilities.Snapshot()
-	renderer.insert(formatFallback(event, SelectSymbols(caps.Unicode)))
+	symbols := SelectSymbols(caps.Unicode)
+	if renderer.verbose && event.From == engine.TransportWebRTC && event.To == engine.TransportRelay && event.Failure.Code == engine.FailureDirectUnavailable {
+		renderer.insert(statusLine(symbols.Warning, "Direct transfer stopped. Data is continuing over a relay.", terminalcanvas.StyleWarning))
+		return
+	}
+	renderer.insert(formatFallback(event, symbols))
 }
 
 func (renderer *Renderer) RenderProgress(event engine.TransferProgress) {
@@ -366,6 +371,10 @@ func (renderer *Renderer) RenderDiagnostic(record diagnostics.Record) {
 	}
 	symbols := SelectSymbols(renderer.capabilities.Snapshot().Unicode)
 	switch record.Name() {
+	case "receive_admission_decision", "native_connectivity":
+		if line, ok := connectionEvidence(record, symbols); ok {
+			renderer.insert(line)
+		}
 	case "peer_attempt":
 		renderer.insert(formatPeerAttempt(record, symbols))
 	case "receiver_termination":

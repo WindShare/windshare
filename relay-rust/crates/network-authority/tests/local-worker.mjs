@@ -17,8 +17,7 @@ export function resolveTestBuild() {
 const requireWorkerTool = createRequire(new URL('../../relay-cloudflare/package.json', import.meta.url));
 const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } = requireWorkerTool('miniflare');
 const { unstable_readConfig } = requireWorkerTool('wrangler');
-const registrationBinding = unstable_readConfig({ config: join(crate, 'wrangler.toml') })
-  .ratelimits.find(binding => binding.name === 'REGISTRATION_REQUESTS');
+const { ratelimits } = unstable_readConfig({ config: join(crate, 'wrangler.toml') });
 
 const PASSWORD_DOMAINS = {
   account: 'windshare-account-password-v1:',
@@ -89,15 +88,21 @@ function directoryRelease(nodes) {
     DIRECTORY_CERTIFICATE: JSON.stringify(certificate), DIRECTORY_SIGNING_SEED: online.privateKey.export({ format: 'jwk' }).d } };
 }
 
-export function registrationLimits(limit = registrationBinding.simple.limit) {
-  const { name, namespace_id, simple } = registrationBinding;
-  return { [name]: { namespace_id, simple: { limit, period: simple.period } } };
+export function edgeLimits(overrides = {}) {
+  return Object.fromEntries(ratelimits
+    .filter(({ name }) => overrides[name] !== null)
+    .map(({ name, namespace_id, simple }) => [
+      name, { namespace_id, simple: { ...simple, limit: overrides[name] ?? simple.limit } },
+    ]));
 }
 
 export async function fixture(
   t,
   extra = {},
-  { activeNode = false, outbound = null, testControl = false, manualAlarm = false, registrationLimit } = {},
+  {
+    activeNode = false, outbound = null, testControl = false, manualAlarm = false,
+    limits, handleStructuredLogs,
+  } = {},
 ) {
   const keys = await mkdtemp(join(tmpdir(), 'windshare-password-edge-test-'));
   t.after(() => rm(keys, { recursive: true, force: true }));
@@ -123,6 +128,7 @@ export async function fixture(
     export class AuthorityFixture {
       constructor(state, env) {
         this.state = state;
+        this.forwarded = 0;
         this.kvFailCount = 0;
         this.alarmSetFailCount = 0;
         this.alarmDeleteFailCount = 0;
@@ -334,6 +340,8 @@ export async function fixture(
             ddlInTransaction: this.ddlInTransaction,
           });
         }
+        if (path === '/__test/forwarded') return Response.json(this.forwarded);
+        this.forwarded++;
         return this.authority.fetch(request);
       }
       alarm(...args) {
@@ -343,6 +351,7 @@ export async function fixture(
     }` }] : [];
   const mf = new Miniflare(convertV4MiniflareOptions({
     log: new Log(LogLevel.ERROR),
+    handleStructuredLogs,
     workers: [{
       name: 'authority', compatibilityDate: '2026-09-28', compatibilityFlags: ['global_fetch_strictly_public'], modulesRoot: build,
       modules: [...bootstrap, { type: 'ESModule', path: join(build, 'index.js') },
@@ -375,7 +384,7 @@ export async function fixture(
         ...bindings,
         ...extra,
       },
-      ratelimits: registrationLimit === null ? {} : registrationLimits(registrationLimit),
+      ratelimits: edgeLimits(limits),
       durableObjects: { AUTHORITY: { className: useWrapper ? 'AuthorityFixture' : 'NetworkAuthority', useSQLite: true } },
     }],
   }));

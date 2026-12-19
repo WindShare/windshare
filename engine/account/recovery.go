@@ -77,7 +77,7 @@ func (s Snapshot) recovery(issuance issuanceState, denial string) RecoveryAction
 		if s.Active && !s.RetryAt.IsZero() {
 			return WaitForRetry
 		}
-	case Denied, StorageError:
+	case RegistrationPaused, Denied, StorageError:
 	default:
 		return ""
 	}
@@ -224,6 +224,12 @@ func (current Snapshot) recoveryForFailure(receipt CommandFailure) RecoveryActio
 		}
 		return current.Recovery
 	}
+	if op == CommandEmail && receipt.Code == FailureEmailRegistrationDisabled {
+		if current.State == EmailRequired || current.State == Denied {
+			return current.Recovery
+		}
+		return RestartRegistration
+	}
 	if receipt.Code == FailureSetupChanged && (current.State == EmailRequired || current.State == Denied) {
 		// Another process may already have delivered the code we need.
 		return current.Recovery
@@ -269,7 +275,7 @@ func (s Snapshot) failureRecovery(issue Failure) RecoveryAction {
 		return RequestEmailCode
 	case FailureSetupChanged, FailureSetupExpired:
 		return RestartRegistration
-	case FailureRateLimited, FailureTimeout, FailureOperation:
+	case FailureRateLimited, FailureTimeout, FailureOperation, FailureRegistrationUnavailable:
 		return RetryLater
 	case FailureServiceResponse:
 		if issue.ResponseIssue != ResponseExpired {
@@ -329,6 +335,19 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 		return receipt
 	}
 	op := receipt.Attempt.Operation
+	// A paused registration may be reported by admission, verification or
+	// delivery. All three answers refer to the same original delivery.
+	if receipt.Code == FailureRegistrationUnavailable {
+		return receipt.refusedDelivery(current, RetryLater)
+	}
+	if op == CommandEmail || op == CommandRequestProfileEmail {
+		switch receipt.Code {
+		case FailureEmailDeliveryUnavailable:
+			return receipt.refusedDelivery(current, RetryLater)
+		case FailureEmailDeliveryRefused, FailureEmailDeliveryTimeout:
+			return receipt.refusedDelivery(current, RequestEmailCode)
+		}
+	}
 	switch receipt.Recovery {
 	case EnterEmailCode, UseSessionCode, RequestEmailCode, CheckDelivery, CheckRegistration, ResumeRegistration:
 		return receipt.reconcileVerification(current)
@@ -346,6 +365,34 @@ func (receipt CommandFailure) reconcileAdvice(current Snapshot) CommandFailure {
 		if current.Recovery != WaitForRetry || !current.Failure.sameCause(receipt.Failure) {
 			return receipt.withdraw()
 		}
+	}
+	return receipt
+}
+
+// A refusal rules out this send only. A prior send whose reply was lost
+// may have replaced the saved code. Only verification can settle that.
+func (receipt CommandFailure) refusedDelivery(current Snapshot, withoutCode RecoveryAction) CommandFailure {
+	op := receipt.Attempt.Operation
+	if receipt.deliveryReplaced(current) {
+		return receipt.withdraw()
+	}
+	if receipt.Code == FailureRegistrationUnavailable {
+		// A successful policy check can reopen delivery without issuing a code
+		// or advancing the revision. The pause no longer explains that prompt.
+		if current.State == RegistrationPaused {
+			receipt.Recovery = RetryLater
+			return receipt
+		}
+		if !current.EmailCodePending {
+			return receipt.withdraw()
+		}
+	}
+	if !current.acceptsEmailAdvice(op) {
+		return receipt.withdraw()
+	}
+	receipt.Recovery = current.deliveryAdvice(op)
+	if receipt.Recovery == RequestEmailCode {
+		receipt.Recovery = withoutCode
 	}
 	return receipt
 }

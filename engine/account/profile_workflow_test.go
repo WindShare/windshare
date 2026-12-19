@@ -157,7 +157,7 @@ func TestCodeExpiryWakesIdleObserversOnlyForActiveDelivery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg.Now = time.Now
 		challenge := Challenge{ID: "initial", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(time.Now().Unix()) + 10}
-		store := &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}}
+		store := &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: challenge}}}
 		cfg.Store = store
 		s := testService(t, cfg)
 		synctest.Wait()
@@ -166,7 +166,7 @@ func TestCodeExpiryWakesIdleObserversOnlyForActiveDelivery(t *testing.T) {
 		challenge.DeliveryRevision++
 		challenge.ExpiresAt += 10
 		if _, err := store.Update(t.Context(), func(r Record) (Record, error) {
-			r.Proof = &Proof{Challenge: challenge}
+			r.Registration = &RegistrationStep{Challenge: challenge}
 			return r, nil
 		}); err != nil {
 			t.Fatal(err)

@@ -23,6 +23,10 @@ mod password_flow;
 mod priority;
 #[path = "profile_tests.rs"]
 mod profile;
+#[path = "governance/public_mail_tests.rs"]
+mod public_mail;
+#[path = "registration_policy_tests.rs"]
+mod registration_policy;
 #[path = "revocation_tests.rs"]
 mod revocations;
 #[path = "work_registration_tests.rs"]
@@ -143,7 +147,7 @@ struct Clock {
     now: u64,
     now_count: Cell<usize>,
     next: u64,
-    email_delivery_configured: bool,
+    mail_sender: Option<&'static str>,
     peppers: PepperRing,
     work_issuance: WorkIssuance,
 }
@@ -161,8 +165,8 @@ impl Environment for Clock {
         self.now_count.set(self.now_count.get() + 1);
         self.now
     }
-    fn email_delivery_configured(&self) -> bool {
-        self.email_delivery_configured
+    fn mail_sender(&self) -> Result<&str, MailDisabled> {
+        self.mail_sender.ok_or(MailDisabled::MissingSender)
     }
     fn password_peppers(&self) -> &PepperRing {
         &self.peppers
@@ -202,7 +206,11 @@ impl Authority<Memory, Clock> {
         let mut issuance = std::mem::take(&mut self.environment.work_issuance);
         let outcome = self.register_account(source, request, &mut issuance);
         self.environment.work_issuance = issuance;
-        outcome
+        outcome.map(|result| match result {
+            RegistrationOutcome::Created(session) | RegistrationOutcome::Existing(session) => {
+                session
+            }
+        })
     }
 
     fn seed_node(&mut self, id: [u8; 32], zone: Zone, region: &str) -> Node {
@@ -240,14 +248,19 @@ fn test_verifier(label: &str) -> PasswordVerifier {
     PasswordVerifier::from_bytes(crate::registration::digest(label))
 }
 
+const TEST_SENDER: &str = "noreply@windshare.test";
+
 fn fixture() -> Authority<Memory, Clock> {
+    let mut store = Memory::default();
+    crate::governance::public_mail::save_check(&mut store, TEST_SENDER, DAY_SECONDS).unwrap();
+    store.put_count = 0;
     Authority::new(
-        Memory::default(),
+        store,
         Clock {
             now: DAY_SECONDS * 2,
             now_count: Cell::new(0),
             next: 10,
-            email_delivery_configured: true,
+            mail_sender: Some(TEST_SENDER),
             peppers: test_peppers(),
             work_issuance: WorkIssuance::default(),
         },
@@ -255,17 +268,42 @@ fn fixture() -> Authority<Memory, Clock> {
     )
     .unwrap()
 }
+fn setup_secret(secret: u8) -> String {
+    URL_SAFE_NO_PAD.encode([secret; 32])
+}
+
 fn registration(secret: u8) -> Registration {
-    Registration {
-        client_secret: URL_SAFE_NO_PAD.encode([secret; 32]),
-        challenge: None,
-        solution: None,
+    Registration::Apply {
+        client_secret: setup_secret(secret),
+    }
+}
+
+fn inspection(secret: u8) -> Registration {
+    Registration::Inspect {
+        client_secret: setup_secret(secret),
+    }
+}
+
+impl Registration {
+    fn answer(&mut self, challenge: String, solution: String) {
+        *self = Self::Verify {
+            client_secret: self.client_secret().to_owned(),
+            challenge,
+            solution,
+        };
+    }
+
+    fn change_solution(&mut self, next: String) {
+        let Self::Verify { solution, .. } = self else {
+            panic!("expected a verification request")
+        };
+        *solution = next;
     }
 }
 
 fn registration_email(request: &Registration) -> EmailVerification {
     EmailVerification::Registration {
-        client_secret: request.client_secret.clone(),
+        client_secret: request.client_secret().to_owned(),
     }
 }
 
@@ -307,7 +345,7 @@ impl Authority<Memory, Clock> {
         name: &str,
         password: &str,
     ) -> Result<Session> {
-        let secret = request.client_secret.clone();
+        let secret = request.client_secret().to_owned();
         self.register(source, request)?;
         self.set_password(source, &secret, name, &test_verifier(password))
     }
@@ -368,7 +406,7 @@ fn status_batch(
     trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&batch).unwrap(), node)
 }
 fn reply(authority: &mut Authority<Memory, Clock>, bytes: &[u8]) -> ReportResult {
-    let response = authority.usage(bytes).unwrap();
+    let response = authority.usage(bytes).unwrap().reply;
     let body = URL_SAFE_NO_PAD.decode(response.body).unwrap();
     serde_json::from_slice::<Reply<ReportResult>>(
         trust::verify(RESPONSE_DOMAIN, &body, &authority.signing.generation.key).unwrap(),
@@ -508,6 +546,7 @@ fn late_reports_charge_the_original_day_and_restart_retries_do_not_double_charge
             .unwrap()
             .report
             .unwrap()
+            .heartbeat
             .reported_at,
         authority.environment.now
     );
@@ -697,9 +736,22 @@ fn new_account_requirements_follow_milestones_and_available_email_delivery() {
     assert_eq!(authority.account_count().unwrap(), 1_000);
 
     save(&mut authority.store, "account-count", &4_000u64).unwrap();
-    authority.environment.email_delivery_configured = false;
-    attempt(RegistrationMode::ProofOfWork, &mut authority);
-    authority.environment.email_delivery_configured = true;
+    for sender in [None, Some("new@windshare.test")] {
+        authority.environment.mail_sender = sender;
+        let failure = authority.register("source", registration(2)).unwrap_err();
+        assert!(matches!(
+            failure.downcast_ref::<Fault>(),
+            Some(Fault::RegistrationUnavailable)
+        ));
+    }
+    authority.environment.mail_sender = Some(TEST_SENDER);
+    assert!(authority.registration_sender().unwrap().is_none());
+    crate::governance::public_mail::save_check(
+        &mut authority.store,
+        TEST_SENDER,
+        authority.environment.now,
+    )
+    .unwrap();
     attempt(RegistrationMode::Email, &mut authority);
     assert_eq!(authority.account_count().unwrap(), 4_000);
 

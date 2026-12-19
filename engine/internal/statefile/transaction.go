@@ -82,6 +82,19 @@ func Read(ctx context.Context, path string, action func(*Transaction) error) err
 	})
 }
 
+// InspectSettings never replays a pending transaction. A diagnostic must fail
+// closed instead of writing state or probing a partially committed relay list.
+func InspectSettings(path string) ([]byte, error) {
+	_, err := os.Stat(filepath.Join(StateDirectory(path), commitName))
+	if err == nil {
+		return nil, errors.New("settings transaction pending")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return (&Transaction{path: path}).Read(Settings)
+}
+
 // ReadSettings needs no writable directory in the ordinary sharing path. A
 // pending multi-file commit is recovered first; otherwise atomic replacement
 // guarantees that a concurrent writer exposes either complete settings version.

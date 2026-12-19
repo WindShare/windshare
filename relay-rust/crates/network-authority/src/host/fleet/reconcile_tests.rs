@@ -4,8 +4,8 @@
 )]
 use super::*;
 use crate::directory_reconcile::{
-    AUDIT_SETTLE_MS, DirectoryMirror, RETRY_BACKOFF_MS, ReconcileMode, ReconcileOutcome,
-    WRITE_COOLDOWN_MS, reconcile,
+    AUDIT_SETTLE_MS, Delivery, DirectoryMirror, RETRY_BACKOFF_MS, ReconcileMode, ReconcileOutcome,
+    WRITE_COOLDOWN_MS, delivery, reconcile,
 };
 use anyhow::anyhow;
 use std::{
@@ -188,7 +188,7 @@ fn pending_only_publishes_new_head_and_skips_kv_audit_on_unchanged_head() {
         .revision()
         .unwrap()
         .digest;
-    assert!(crate::directory_reconcile::sync_pending(&store, &digest).unwrap());
+    assert_eq!(delivery(&store, &digest).unwrap(), Delivery::Pending);
     let mirror = FakeMirror::default();
     let clock = TestClock::new(10_000);
 
@@ -202,7 +202,16 @@ fn pending_only_publishes_new_head_and_skips_kv_audit_on_unchanged_head() {
         .unwrap(),
         ReconcileOutcome::Published
     );
-    assert!(!crate::directory_reconcile::sync_pending(&store, &digest).unwrap());
+    assert_eq!(
+        delivery(&store, &digest).unwrap(),
+        Delivery::Delivered {
+            delivered_at_ms: clock.now()
+        }
+    );
+    assert_eq!(
+        delivery(&store, "next revision").unwrap(),
+        Delivery::Pending
+    );
     assert_eq!(ReconcileOutcome::Published.retry_after_ms(), None);
     assert_eq!(mirror.0.borrow().reads, 0);
     assert_eq!(mirror.0.borrow().writes, vec![h1.clone()]);
@@ -501,6 +510,11 @@ fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
     let mirror = FakeMirror::default();
     let clock = TestClock::new(10_000);
 
+    let digest = crate::fleet::publication::current(&store)
+        .unwrap()
+        .revision()
+        .unwrap()
+        .digest;
     for (index, expected_delay) in RETRY_BACKOFF_MS.into_iter().enumerate() {
         mirror.0.borrow_mut().fail_next_write = true;
         assert_eq!(
@@ -514,6 +528,12 @@ fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
             ReconcileOutcome::RetryPending {
                 retry_after_ms: Some(expected_delay),
                 attempts: u8::try_from(index + 1).unwrap(),
+            }
+        );
+        assert_eq!(
+            delivery(&store, &digest).unwrap(),
+            Delivery::RetryAvailable {
+                failed_attempts: u8::try_from(index + 1).unwrap(),
             }
         );
     }
@@ -535,6 +555,13 @@ fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
     );
     assert_eq!(mirror.0.borrow().writes, Vec::<String>::new());
 
+    assert_eq!(
+        delivery(&store, &digest).unwrap(),
+        Delivery::RetriesExhausted {
+            failed_attempts: u8::try_from(RETRY_BACKOFF_MS.len() + 1).unwrap(),
+        }
+    );
+
     // A subsequent write succeeds and resets the retry budget for future failures.
     assert_eq!(
         block_on(reconcile(
@@ -547,6 +574,12 @@ fn failed_write_uses_bounded_backoff_and_resets_after_recovery() {
         ReconcileOutcome::Published
     );
     assert_eq!(mirror.0.borrow().writes, vec![h1]);
+    assert_eq!(
+        delivery(&store, &digest).unwrap(),
+        Delivery::Delivered {
+            delivered_at_ms: clock.now()
+        }
+    );
 
     let _h2 = advance_head(&mut store, &signer, 4 * 86_400);
     clock.advance(WRITE_COOLDOWN_MS);

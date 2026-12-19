@@ -101,6 +101,10 @@ export interface CopyCatalog {
   readonly savingSettings: string
   readonly discard: string
   readonly settingsSaved: string
+  readonly signingOut: string
+  readonly signOutFailed: string
+  readonly sessionChanged: string
+  readonly refreshSession: string
   readonly signedOut: string
   readonly approvedNotice: string
   readonly hiddenNotice: string
@@ -252,6 +256,10 @@ const en: CopyCatalog = {
   savingSettings: 'Saving…',
   discard: 'Discard',
   settingsSaved: 'Settings saved.',
+  signingOut: 'Signing out…',
+  signOutFailed: 'Could not confirm sign-out',
+  sessionChanged: 'Your session has changed.',
+  refreshSession: 'Refresh session',
   signedOut: 'Signed out.',
   approvedNotice: 'Approved and published to the public wall.',
   hiddenNotice: 'Hidden from the public wall.',
@@ -406,6 +414,10 @@ const zhCN: CopyCatalog = {
   savingSettings: '正在保存…',
   discard: '放弃更改',
   settingsSaved: '设置已保存。',
+  signingOut: '正在退出登录…',
+  signOutFailed: '无法确认是否已退出登录',
+  sessionChanged: '登录会话已变更。',
+  refreshSession: '刷新会话',
   signedOut: '已退出登录。',
   approvedNotice: '已批准并展示到公开致谢墙。',
   hiddenNotice: '已从公开致谢墙隐藏。',

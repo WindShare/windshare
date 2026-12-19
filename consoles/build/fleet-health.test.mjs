@@ -2,9 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { nodeHealth, summarizeNodes } from '../network/fleet/health.ts'
 
-function node({ key = 'relay', state = 'active', roles = ['relay'], stale = false, anonymous = true, load = {}, build, bps, refusals = 0, capacity = 200 } = {}) {
+function node({
+  key = 'relay', zone = 'global', state = 'active', admission = 'accepting', roles = ['relay'],
+  stale = false, anonymous = true, load = {}, build, bps, refusals = 0, capacity = 200,
+} = {}) {
   return {
-    spec: { node_key: key, roles, capacity_mbps: capacity }, state, anonymous, version: 3, report_stale: stale,
+    spec: { node_key: key, zone, roles, capacity_mbps: capacity }, state, admission, anonymous, version: 3, report_stale: stale,
     report: load === null ? null : {
       build, interval: bps === undefined ? undefined : { average_egress_bps: bps, seconds: 60, admission_refusals: refusals },
       load: { applied_policy_version: 3, active_sessions: 2, resident_shares: 4, ...load },
@@ -29,8 +32,7 @@ test('only fresh relays contribute load, including draining and dual-role nodes'
   assert.equal(summary.enabled, 5)
   assert.equal(summary.fresh, 3)
   assert.equal(summary.relays, 4)
-  assert.equal(summary.reportingRelays, 2)
-  assert.deepEqual(summary.load, { sessions: 4, residentShares: 8 })
+  assert.deepEqual(summary.load, { reportingRelays: 2, sessions: 4, residentShares: 8 })
   assert.deepEqual(summary.counts, { heartbeatOverdue: 1, awaitingReport: 1, recentRefusals: 0, connectionPressure: 0, policySyncPending: 0 })
 })
 
@@ -38,7 +40,7 @@ test('unknown relay load is distinct from a reported zero', () => {
   assert.equal(summarizeNodes([], []).load, null)
   assert.equal(summarizeNodes([node({ roles: ['stun'] }), node({ stale: true })], []).load, null)
   const idle = node({ load: { active_sessions: 0, resident_shares: 0 } })
-  assert.deepEqual(summarizeNodes([idle], []).load, { sessions: 0, residentShares: 0 })
+  assert.deepEqual(summarizeNodes([idle], []).load, { reportingRelays: 1, sessions: 0, residentShares: 0 })
 })
 
 test('bandwidth has its own coverage and only includes fresh relay samples', () => {
@@ -52,16 +54,74 @@ test('bandwidth has its own coverage and only includes fresh relay samples', () 
     node({ bps: 3, stale: true }),
   ], [])
   assert.equal(summary.relays, 5)
-  assert.equal(summary.reportingRelays, 4)
-  assert.deepEqual(summary.bandwidth, { bps: 386_000_000, sampledRelays: 3 })
+  assert.equal(summary.load.reportingRelays, 4)
+  assert.deepEqual(summary.intervals, { bps: 386_000_000, sampledRelays: 3, refusals: 0 })
   assert.deepEqual(summary.rows.map(row => row.egress?.utilization ?? null), [0.93, 0.24, 0.08, null, null, null, null])
 })
 
 test('an absent sample, idle, low traffic and rates above capacity remain distinct', () => {
-  assert.equal(summarizeNodes([node()], []).bandwidth, null)
-  assert.deepEqual(summarizeNodes([node({ bps: 0 })], []).bandwidth, { bps: 0, sampledRelays: 1 })
-  assert.deepEqual(summarizeNodes([node({ bps: 1 }), node({ bps: 2 })], []).bandwidth, { bps: 3, sampledRelays: 2 })
+  assert.equal(summarizeNodes([node()], []).intervals, null)
+  assert.deepEqual(summarizeNodes([node({ bps: 0 })], []).intervals, { bps: 0, sampledRelays: 1, refusals: 0 })
+  assert.deepEqual(summarizeNodes([node({ bps: 1 }), node({ bps: 2 })], []).intervals, { bps: 3, sampledRelays: 2, refusals: 0 })
   assert.equal(nodeHealth(node({ bps: 250_000_000 })).egress.utilization, 1.25)
+})
+
+test('a draining zone loses primary admission even with every heartbeat fresh', () => {
+  const summary = summarizeNodes([
+    node({ key: 'one', state: 'draining', zone: 'cn', bps: 32_000_000, load: { active_sessions: 12 } }),
+    node({ key: 'two', bps: 107_000_000, refusals: 3 }),
+    node({ key: 'three', bps: 20_000_000 }),
+    node({ key: 'four', zone: 'cn', state: 'canary', roles: ['stun', 'relay'], bps: 0, load: { active_sessions: 0 } }),
+  ], ['one', 'two', 'three', 'four'])
+  assert.equal(summary.fresh, summary.enabled)
+  const [cn, global] = summary.zones
+  assert.equal(cn.zone, 'cn')
+  assert.deepEqual(cn.primary, { total: 1, confirmed: 0, missing: 0 })
+  assert.deepEqual(cn.canary, { total: 1, confirmed: 1, missing: 0 })
+  assert.equal(cn.load.sessions, 12)
+  assert.deepEqual(cn.intervals, { sampledRelays: 2, bps: 32_000_000, refusals: 0 })
+  assert.equal(global.zone, 'global')
+  assert.deepEqual(global.primary, { total: 2, confirmed: 2, missing: 0 })
+  assert.deepEqual(global.intervals, { sampledRelays: 2, bps: 127_000_000, refusals: 3 })
+  assert.equal(summary.intervals.bps, cn.intervals.bps + global.intervals.bps)
+})
+
+test('both tiers require directory membership, acceptance and a fresh matching policy', () => {
+  for (const state of ['active', 'canary']) {
+    const relay = (key, options) => node({ key, state, ...options })
+    const { zones, counts } = summarizeNodes([
+      relay('ready', { anonymous: false, bps: 0, refusals: 2 }),
+      relay('unlisted', { bps: 1, refusals: 3 }),
+      relay('closed', { admission: 'draining' }),
+      relay('behind', { load: { applied_policy_version: 2 } }),
+      relay('ahead', { load: { applied_policy_version: 4 } }),
+      relay('silent', { load: null }),
+      relay('stale', { stale: true, bps: 100, refusals: 10 }),
+      relay('stun', { roles: ['stun'] }),
+      node({ key: 'disabled', state: 'disabled' }),
+    ], ['ready', 'closed', 'behind', 'ahead', 'silent', 'stale', 'stun', 'disabled'])
+    const zone = zones.find(row => row.zone === 'global')
+    assert.deepEqual(state === 'active' ? zone.primary : zone.canary, { total: 7, confirmed: 1, missing: 2 })
+    assert.equal(counts.policySyncPending, 2)
+    assert.equal(zone.relays, 7)
+    assert.equal(zone.load.reportingRelays, 5)
+    assert.deepEqual(zone.intervals, { sampledRelays: 2, bps: 1, refusals: 5 })
+  }
+})
+
+test('zone load and interval samples distinguish silence, first reports and measured zeros', () => {
+  const { zones: [cn, global] } = summarizeNodes([
+    node({ key: 'silent', zone: 'cn', stale: true, bps: 12 }),
+    node({ key: 'first', load: { active_sessions: 0, admission_refusals: 50 } }),
+  ], ['silent', 'first'])
+  assert.deepEqual(cn.primary, { total: 1, confirmed: 0, missing: 1 })
+  assert.equal(cn.load, null)
+  assert.equal(cn.intervals, null)
+  assert.equal(global.load.sessions, 0)
+  assert.equal(global.intervals, null)
+  assert.equal(global.primary.confirmed, 1)
+  const { zones: [idle] } = summarizeNodes([node({ zone: 'cn', bps: 0, load: { admission_refusals: 50 } })], [])
+  assert.deepEqual(idle.intervals, { sampledRelays: 1, bps: 0, refusals: 0 })
 })
 
 test('simultaneous limits count once per relay and can coexist with pending policy', () => {

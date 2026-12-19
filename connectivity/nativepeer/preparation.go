@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/hostaddress"
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/icepolicy"
 	"github.com/windshare/windshare/connectivity/networkstate"
@@ -90,7 +91,7 @@ func (n *NativePeerConnectivity) PrepareAttemptWithin(ctx context.Context, reque
 	// Selection needs only local facts. No sockets, mappings, DNS or STUN traffic
 	// are created until the exact immutable endpoint cost has been admitted.
 	profile := n.selectProfileLocked(snapshot, path, request.Binding.AttemptSequence, n.config.Now())
-	sockets, err := n.config.Sockets.Request(key.session, snapshot.GenerationID(), [16]byte(key.path), selectAddresses(snapshot.Addresses(), snapshot.Routes()))
+	sockets, err := n.config.Sockets.Request(key.session, snapshot.GenerationID(), [16]byte(key.path), hostaddress.Select(snapshot.Addresses(), snapshot.Routes()))
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err

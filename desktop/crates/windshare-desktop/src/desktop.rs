@@ -45,7 +45,6 @@ pub struct Desktop {
     pub receive_flow: ReceiveFlow,
     pub receive_ui: crate::receiving::ReceiveUiState,
     pub expanded_transfer: crate::transfers::TransferDetailsExpansion,
-    pub last_completed_receive_path: Option<String>,
     pub copy_feedback: CopyFeedback,
     pub primary_focus: FocusHandle,
     pub operation_sequence: usize,
@@ -176,7 +175,6 @@ impl Desktop {
             receive_flow: ReceiveFlow::default(),
             receive_ui,
             expanded_transfer: crate::transfers::TransferDetailsExpansion::default(),
-            last_completed_receive_path: None,
             copy_feedback: CopyFeedback::Idle,
             primary_focus,
             operation_sequence: if preview { 3 } else { 0 },
@@ -244,7 +242,7 @@ impl Desktop {
         }
         let previous_page = self.page;
         self.page = page;
-        self.clear_error_on_navigate(previous_page, page, cx);
+        self.clear_feedback_on_navigate(previous_page, page, cx);
         self.clear_modal_receive_preview_on_navigate(window, cx);
         self.overlays.clear();
         self.network_ui.clear_transient();
@@ -518,7 +516,7 @@ impl Desktop {
         rendered_config: Option<&windshare_host::ConfigFailure>,
         cx: &Context<Self>,
     ) -> Vec<gpui::Div> {
-        let mut notices = Vec::new();
+        let mut notices = self.runtime_notices(theme, rendered_config, cx);
         if let Some(error) = self.runtime.setup_cancellation_error(cx) {
             notices.push(self.setup_cancellation_notice(theme, &error, cx));
         }
@@ -527,9 +525,6 @@ impl Desktop {
         }
         if let Some(notice) = self.account_notice(theme, cx) {
             notices.push(notice);
-        }
-        for notice in self.runtime.notices(rendered_config, cx) {
-            notices.push(Self::runtime_notice_card(theme, notice, cx));
         }
         notices
     }

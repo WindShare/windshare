@@ -4,6 +4,8 @@ import (
 	"net/netip"
 
 	pion "github.com/pion/webrtc/v4"
+
+	"github.com/windshare/windshare/connectivity/hoststun"
 )
 
 type hostProbeResult struct {
@@ -78,7 +80,7 @@ func (s *candidateSubscription) startProbes(local netip.AddrPort, host *pion.ICE
 	for _, server := range c.request.ICE.DiscoveryServers() {
 		s.pending++
 		s.probes.Go(func() {
-			external, err := discoverHostSTUN(s.ctx, c.mux, local, server, c.request.allowLoopback)
+			external, err := hoststun.Discover(s.ctx, c.mux, local, server, c.request.allowLoopback)
 			result := &hostProbeResult{host: host, mapping: MappedEndpoint{Local: local, External: external, Protocol: "udp"}, found: err == nil}
 			d.mu.Lock()
 			if d.current == s {
@@ -90,7 +92,7 @@ func (s *candidateSubscription) startProbes(local netip.AddrPort, host *pion.ICE
 }
 
 func (s *candidateSubscription) recordProbe(result *hostProbeResult) {
-	family := hostSTUNFamily(result.mapping.Local.Addr())
+	family := hoststun.Family(result.mapping.Local.Addr())
 	if !result.found {
 		s.observe(func() { s.connection.observe("stun_host_port_failed", family) })
 		return

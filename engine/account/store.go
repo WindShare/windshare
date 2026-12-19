@@ -215,9 +215,9 @@ func cloneRecord(value Record) Record {
 		credential := *value.Credential
 		value.Credential = &credential
 	}
-	if value.Proof != nil {
-		proof := *value.Proof
-		value.Proof = &proof
+	if value.Registration != nil {
+		step := *value.Registration
+		value.Registration = &step
 	}
 	return value
 }

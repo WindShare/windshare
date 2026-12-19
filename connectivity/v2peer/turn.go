@@ -19,18 +19,18 @@ type turnPeerConnection interface {
 
 type turnPeerFactory func(context.Context, nativepeer.AttemptRequest, p.TURNGrant) (turnPeerConnection, error)
 
-func openTURNPeer(ctx context.Context, request nativepeer.AttemptRequest, g p.TURNGrant) (turnPeerConnection, error) {
-	relay, err := iceconfig.NewTURNRelay(g.URLs, g.Username, g.Password)
-	if err != nil {
-		return nil, err
+func newTURNPeerFactory(native *nativepeer.NativePeerConnectivity) turnPeerFactory {
+	return func(ctx context.Context, request nativepeer.AttemptRequest, g p.TURNGrant) (turnPeerConnection, error) {
+		relay, err := iceconfig.NewTURNRelay(g.URLs, g.Username, g.Password)
+		if err != nil {
+			return nil, err
+		}
+		peer, err := pionpeer.NewTURNPeerConnection(ctx, request.Configuration, relay, native.TURNAttemptConfig(request))
+		if err != nil {
+			return nil, err
+		}
+		return peer, nil
 	}
-	peer, err := pionpeer.NewTURNPeerConnection(ctx, request.Configuration, relay, pionpeer.AttemptConfig{
-		ProtocolSessionID: request.ProtocolSessionID, PeerPathID: request.Binding.PeerPathID, AttemptID: request.Binding.AttemptID,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return peer, nil
 }
 
 func (a *peerAttempt) openTURN(ctx context.Context, request nativepeer.AttemptRequest, grant turnsession.OfferGrant) (PeerConnection, error) {

@@ -254,17 +254,18 @@ func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snap
 		remainingPrioritySeconds = service.record.Entitlement.RemainingPrioritySeconds
 		resetAt = service.record.Entitlement.ResetAt()
 	}
+	state, issue := service.registrationStatusLocked(state, now)
 	value := Snapshot{Selection: service.selection, setup: service.record.registrationKey(), Active: service.refreshDemandLocked().active(), State: state, Allowance: allowance,
 		RemainingBytes: remainingBytes, RemainingPrioritySeconds: remainingPrioritySeconds, ResetAt: resetAt,
 		ValidUntil: validUntil, RetryAt: service.retryAt,
-		RegistrationPermille: service.registrationPermille, Failure: service.issue, StorageErr: service.storageErr}
+		RegistrationPermille: service.registrationPermille, Failure: issue, StorageErr: service.storageErr}
 	if value.State == Denied && value.Failure.Code == FailureDenied {
 		value.PolicyReason = service.record.Denial
 	}
 	value.delivery = verificationOf(service.record).deliveryKey()
 	value.deliverySource = service.workflow.verification.source(value.delivery)
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
-	if proof := service.record.Proof; proof != nil && service.record.allowsRegistrationEmail() {
+	if proof := service.record.Registration; proof != nil && service.record.allowsRegistrationEmail() {
 		value.EmailCodePending = proof.Challenge.HasEmailCode(now)
 		if value.EmailCodePending {
 			value.registrationCodeID = proof.Challenge.ID
@@ -292,8 +293,8 @@ func (service *Service) transition(ctx context.Context, record Record, state Sta
 	service.mu.Lock()
 	// A local read can replace the selection or the prompt while a request is
 	// in flight. A late result belongs to the command, not the new prompt.
-	stalePrompt := record.Credential == nil && service.state != Registering &&
-		service.record.registrationChallenge() != record.registrationChallenge()
+	stalePrompt := record.Credential == nil && (service.state != Registering || state == RegistrationPaused) &&
+		!service.record.sameRegistrationStep(record)
 	var superseded string
 	switch {
 	case !service.record.sameSessionSource(record):
@@ -324,6 +325,17 @@ func (service *Service) transition(ctx context.Context, record Record, state Sta
 			retry = time.Time{}
 		}
 		state = Denied
+	} else if state == RegistrationPaused {
+		service.workflow.mailPause = issue
+		state, issue = service.cachedState(record)
+		if service.config.Diagnostics.Enabled() {
+			proof := service.record.registrationChallenge()
+			service.emitCommandEvent(ctx, "account_registration_mail_paused", diagnostics.Fields{
+				"delivery_revision": diagnostics.Uint(verificationOf(service.record).revision()),
+				"can_verify":        diagnostics.Bool(proof.HasEmailCode(service.config.Now())),
+				"intent":            diagnostics.Text(string(record.Registration.refreshIntent())),
+			})
+		}
 	}
 	service.state, service.issue, service.retryAt = state, issue, retry
 	if state != Registering {

@@ -1,11 +1,13 @@
 mod application;
 mod blocking;
+mod command_feedback;
 #[cfg(any(target_os = "macos", test))]
 mod dock;
 mod host_store;
 mod presentation;
 mod projection;
 mod quit;
+mod receive_feedback;
 mod selection;
 mod session;
 

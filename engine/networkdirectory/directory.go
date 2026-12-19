@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"slices"
 	"sync"
@@ -43,7 +44,7 @@ type Config struct {
 	Mirrors         []string
 	FallbackMirrors []string
 	Cache           Cache
-	Fetch           func(context.Context, string) ([]byte, error)
+	Fetch           func(*http.Request) ([]byte, error)
 	Now             func() time.Time
 	Order           func(int) []int
 	Diagnostics     diagnostics.Sink
@@ -55,13 +56,14 @@ type Directory struct {
 	current           nodedirectory.Snapshot
 	highest           nodedirectory.Cursor
 	refreshing        *refreshCycle
+	refreshID         uint64
 	nextRefresh       time.Time
 	earliestTrigger   time.Time
 	explicitRetryAt   time.Time
 	networkGeneration uint64
 	scheduleChanged   chan struct{}
-	aliasChanged      chan struct{}
-	aliasMiss         aliasMiss
+	changed           chan struct{}
+	aliasRetries      map[string]aliasRetry
 	failures          uint
 	unchangedTriggers uint
 	triggerPending    bool
@@ -77,6 +79,72 @@ func validMirrorURL(raw string) bool {
 }
 
 func New(config Config) (*Directory, error) {
+	directory, err := openDirectory(context.Background(), config)
+	if err != nil {
+		return nil, err
+	}
+	go directory.run()
+	return directory, nil
+}
+
+type ProbePolicy uint8
+
+const (
+	LocalOnly ProbePolicy = iota
+	RefreshIfNeeded
+)
+
+// ProbeSnapshot reads the same signed history as a transfer. Neither accepting
+// the embedded snapshot nor refreshing expired data may advance the on-disk
+// rollback cursor for a diagnostic invocation.
+func ProbeSnapshot(ctx context.Context, config Config, policy ProbePolicy) (nodedirectory.Snapshot, error) {
+	memory := &MemoryCache{}
+	if config.Cache != nil {
+		record, err := config.Cache.Load(ctx)
+		if err != nil {
+			return nodedirectory.Snapshot{}, blocked(TrustStateUnreadable, err)
+		}
+		memory.record = record.clone()
+	}
+	config.Cache = memory
+	directory, err := openDirectory(ctx, config)
+	if err != nil {
+		return nodedirectory.Snapshot{}, err
+	}
+	// There is no maintenance loop. Close still has to join a refresh if
+	// the caller cancels while a mirror request is in flight.
+	close(directory.done)
+	defer directory.Close()
+	snapshot, usable := directory.Snapshot()
+	if usable {
+		return snapshot, nil
+	}
+	if policy != RefreshIfNeeded || len(config.Mirrors)+len(config.FallbackMirrors) == 0 {
+		// A clock behind the issue date also makes a snapshot unusable.
+		if snapshot.Cursor().Generation == 0 || directory.config.Now().Before(snapshot.TrustedUntil(nodedirectory.DefaultGrace)) {
+			return nodedirectory.Snapshot{}, blocked(SnapshotUnavailable, nil)
+		}
+		return nodedirectory.Snapshot{}, nodedirectory.ErrExpired
+	}
+	// Mirror exhaustion includes ErrExpired even when all requests failed.
+	// Preserve the refresh phase separately from local trust and freshness.
+	if err := directory.Refresh(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nodedirectory.Snapshot{}, ctx.Err()
+		}
+		if problem, ok := errors.AsType[*UnavailableError](err); ok && problem.Reason == SnapshotUnavailable {
+			err = problem.Cause
+		}
+		return nodedirectory.Snapshot{}, blocked(RefreshFailed, err)
+	}
+	snapshot, usable = directory.Snapshot()
+	if !usable {
+		return nodedirectory.Snapshot{}, nodedirectory.ErrExpired
+	}
+	return snapshot, nil
+}
+
+func openDirectory(parent context.Context, config Config) (*Directory, error) {
 	if config.Network == "" || len(config.Mirrors)+len(config.FallbackMirrors) > MaximumMirrors {
 		return nil, blocked(InvalidConfiguration, nodedirectory.ErrFormat)
 	}
@@ -109,10 +177,11 @@ func New(config Config) (*Directory, error) {
 	if config.Order == nil {
 		config.Order = rand.Perm
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	directory := &Directory{
 		config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}),
-		scheduleChanged: make(chan struct{}, 1), aliasChanged: make(chan struct{}),
+		scheduleChanged: make(chan struct{}, 1), changed: make(chan struct{}),
+		aliasRetries: make(map[string]aliasRetry),
 	}
 	record, err := config.Cache.Load(ctx)
 	if err != nil {
@@ -143,8 +212,23 @@ func New(config Config) (*Directory, error) {
 			return nil, err
 		}
 	}
-	go directory.run()
 	return directory, nil
+}
+
+// Changed closes on a new snapshot, a network change or shutdown. Subscribe
+// before inspecting the snapshot so an install cannot race the wait.
+func (directory *Directory) Changed() <-chan struct{} {
+	directory.mu.Lock()
+	defer directory.mu.Unlock()
+	return directory.changed
+}
+
+// Both newly installed nodes and a network change can invalidate a previous
+// search. Reset the lookup backoff before waking alias and bootstrap waiters.
+func (directory *Directory) notifyChangeLocked() {
+	clear(directory.aliasRetries)
+	close(directory.changed)
+	directory.changed = make(chan struct{})
 }
 
 func (directory *Directory) Snapshot() (nodedirectory.Snapshot, bool) {
@@ -186,16 +270,17 @@ func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snaps
 		return err
 	}
 	if directory.highest != record.Cursor {
-		directory.invalidateAliasesLocked()
+		directory.notifyChangeLocked()
 	}
 	directory.current, directory.highest = next, record.Cursor
 	return nil
 }
 
-// Refresh coalesces user retries, unknown-alias resolution and periodic refresh.
+// Refresh starts an active read or joins the pass already in flight.
+// A release snapshot remains a fallback when no live mirror is reachable.
 // Caller cancellation stops waiting, not an update another task also needs.
 func (directory *Directory) Refresh(ctx context.Context) error {
-	return directory.requestRefresh(ctx, false, nil)
+	return directory.requestRefresh(ctx, explicitRefresh, aliasDemand{})
 }
 
 // TriggerRefresh advances periodic maintenance after an all-cooled plan or
@@ -221,7 +306,7 @@ func (directory *Directory) NetworkChanged() {
 		return
 	}
 	directory.networkGeneration++
-	directory.invalidateAliasesLocked()
+	directory.notifyChangeLocked()
 	now := directory.config.Now()
 	directory.unchangedTriggers = 0
 	if earliest := now.Add(MinimumBackoff); directory.earliestTrigger.After(earliest) {
@@ -288,6 +373,8 @@ func (directory *Directory) emitRefreshCompleted(now time.Time, cursor nodedirec
 		"serial":       diagnostics.Uint(cursor.Serial),
 		"failures":     diagnostics.Uint(uint64(failures)),
 		"next_refresh": diagnostics.Text(nextRefresh.UTC().Format(time.RFC3339Nano)),
+		"refresh_id":   diagnostics.Uint(directory.refreshID),
+		"origin":       diagnostics.Text(string(directory.refreshing.origin)),
 	}
 	if err == nil && unchangedTriggers > 0 {
 		fields["unchanged_triggers"] = diagnostics.Uint(uint64(unchangedTriggers))
@@ -302,19 +389,21 @@ func (directory *Directory) emitRefreshCompleted(now time.Time, cursor nodedirec
 	directory.config.Diagnostics.Emit(diagnostics.New("network_directory_refresh_completed", fields).At(now))
 }
 
-func (directory *Directory) emitMirrorAttempt(now time.Time, mirror, tier, stage string, snapshot nodedirectory.Snapshot, duration time.Duration, err error) {
+func (directory *Directory) emitMirrorAttempt(now time.Time, read mirrorRead, stage string, snapshot nodedirectory.Snapshot, duration time.Duration, err error) {
 	if !directory.config.Diagnostics.Enabled() {
 		return
 	}
 	cursor := snapshot.Cursor()
 	fields := diagnostics.Fields{
-		"network":     diagnostics.Text(directory.config.Network),
-		"mirror":      diagnostics.Text(mirror),
-		"tier":        diagnostics.Text(tier),
-		"stage":       diagnostics.Text(stage),
-		"generation":  diagnostics.Uint(cursor.Generation),
-		"serial":      diagnostics.Uint(cursor.Serial),
-		"duration_ms": diagnostics.Millis(max(duration, 0)),
+		"network":       diagnostics.Text(directory.config.Network),
+		"mirror":        diagnostics.Text(read.address),
+		"tier":          diagnostics.Text(read.tier),
+		"refresh_id":    diagnostics.Uint(directory.refreshID),
+		"http_no_cache": diagnostics.Bool(read.noCache),
+		"stage":         diagnostics.Text(stage),
+		"generation":    diagnostics.Uint(cursor.Generation),
+		"serial":        diagnostics.Uint(cursor.Serial),
+		"duration_ms":   diagnostics.Millis(max(duration, 0)),
 	}
 	if trustedUntil := snapshot.TrustedUntil(nodedirectory.DefaultGrace); !trustedUntil.IsZero() {
 		fields["trusted_until"] = diagnostics.Text(trustedUntil.UTC().Format(time.RFC3339Nano))
@@ -336,7 +425,7 @@ func (directory *Directory) run() {
 		case <-timer.C:
 		case <-directory.scheduleChanged:
 		}
-		_ = directory.requestRefresh(directory.ctx, true, nil)
+		_ = directory.requestRefresh(directory.ctx, periodicRefresh, aliasDemand{})
 		directory.mu.Lock()
 		// Reading the schedule consumes all changes published before this lock.
 		select {
@@ -352,7 +441,7 @@ func (directory *Directory) run() {
 func (directory *Directory) Close() {
 	directory.mu.Lock()
 	directory.cancel()
-	directory.invalidateAliasesLocked()
+	directory.notifyChangeLocked()
 	refreshing := directory.refreshing
 	directory.mu.Unlock()
 	<-directory.done

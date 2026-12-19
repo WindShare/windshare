@@ -6,6 +6,9 @@ import { networkCopy } from '../locales'
 import type { LoadInterval, ReceivedSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric } from './metrics'
+import { RelayActivity } from './relay-activity'
+import { PublicationAlerts, ServiceActivity } from './service'
+import { ZoneCoverage } from './zone-coverage'
 
 const issueTones = {
   heartbeatOverdue: 'danger',
@@ -46,8 +49,9 @@ export function FleetOverview({ summary, snapshot }: {
 }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
-  const { directory, account_count, node_page } = snapshot
-  const { enabled, fresh, load, bandwidth, versionCount, reportingRelays, relays } = summary
+  const { directory, activity, account_count, node_page } = snapshot
+  const { enabled, fresh, load, intervals, versionCount, relays } = summary
+  const reportingRelays = load?.reportingRelays ?? 0
   const complete = node_page.next_cursor === null
   const expiry = directory.expiring_certificates
   const missing = <MissingMetric label={t.noRelayData} />
@@ -55,7 +59,7 @@ export function FleetOverview({ summary, snapshot }: {
     { icon: 'server', label: t.healthyHeartbeats, title: t.heartbeatScope,
       value: enabled ? <>{fresh.toLocaleString(locale)} <span className="heartbeat-total">/ {enabled.toLocaleString(locale)}</span></> : '—' },
     { icon: 'network', label: t.activeRelaySessions, value: load ? load.sessions.toLocaleString(locale) : missing },
-    { icon: 'globe', label: t.relayEgress, title: t.egressScope, value: <FleetEgress bandwidth={bandwidth} /> },
+    { icon: 'globe', label: t.relayEgress, title: t.egressScope, value: <FleetEgress bps={intervals?.bps} /> },
     { icon: 'book', label: t.residentRecords, title: t.residentScope, value: load ? load.residentShares.toLocaleString(locale) : missing },
     { icon: 'user', label: t.registeredAccounts, value: account_count.toLocaleString(locale) },
   ]
@@ -68,18 +72,24 @@ export function FleetOverview({ summary, snapshot }: {
       </small> : <small>{t.registeredAccounts} {account_count.toLocaleString(locale)}</small>}
       <Badge>{t.directoryVersion(directory.generation, directory.serial)}</Badge>
       {!complete && <Badge tone="info">{t.loadedOnly}</Badge>}
+      {complete && node_page.entries.length > 0 && !relays && <Badge>{t.noRelays}</Badge>}
       {reportingRelays < relays && <Badge>{t.relayCoverage(reportingRelays, relays)}</Badge>}
-      {bandwidth && bandwidth.sampledRelays < reportingRelays && <Badge>{t.egressCoverage(bandwidth.sampledRelays, relays)}</Badge>}
+      {intervals && intervals.sampledRelays < reportingRelays && <Badge>{t.egressCoverage(intervals.sampledRelays, relays)}</Badge>}
       {versionCount > 1 && <Badge tone="info">{complete ? t.multipleVersions(versionCount) : t.multipleLoadedVersions(versionCount)}</Badge>}
-      {directory.kv_sync_pending && <Badge tone="warning">{t.kvSyncPending}</Badge>}
+      <PublicationAlerts directory={directory} />
       {expiry.directory !== null && <Badge tone="warning">{t.directoryCertExpiry} · <DateStamp millis={expiry.directory * 1000} /></Badge>}
       {expiry.ticket !== null && <Badge tone="warning">{t.ticketCertExpiry} · <DateStamp millis={expiry.ticket * 1000} /></Badge>}
     </div>
-    {node_page.entries.length > 0 && <dl className="panel node-overview fleet-overview" aria-label={t.networkOverview}>
-      {metrics.map(metric => <div key={metric.icon} title={metric.title}>
-        <dt><span className="metric-icon"><Icon name={metric.icon} /></span>{metric.label}</dt>
-        <dd>{metric.value}</dd>
-      </div>)}
-    </dl>}
+    <div className="panel">
+      {node_page.entries.length > 0 && <dl className="node-overview fleet-overview" aria-label={t.networkOverview}>
+        {metrics.map(metric => <div key={metric.icon} title={metric.title}>
+          <dt><span className="metric-icon"><Icon name={metric.icon} /></span>{metric.label}</dt>
+          <dd>{metric.value}</dd>
+        </div>)}
+      </dl>}
+      {relays > 0 && <ZoneCoverage zones={summary.zones} complete={complete} />}
+      <RelayActivity activity={activity} relays={relays} />
+      <ServiceActivity activity={activity} directory={directory} />
+    </div>
   </>
 }

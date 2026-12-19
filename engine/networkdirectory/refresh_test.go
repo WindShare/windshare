@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,25 +17,122 @@ import (
 	"github.com/windshare/windshare/core/nodedirectory"
 )
 
+func (f signingFixture) aliasUpdate(t *testing.T, alias string) ([]byte, []byte) {
+	t.Helper()
+	stale := f.envelope(t, 1, 1, 0)
+	prior, err := nodedirectory.Verify(stale, "fixture", f.roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := prior.Payload()
+	updated.Serial++
+	updated.Nodes[0].Alias = alias
+	var envelope nodedirectory.Envelope
+	if err := json.Unmarshal(stale, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := nodedirectory.Sign(updated, envelope.Certificate, f.online, f.roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stale, fresh
+}
+
+func TestRefreshJoiningMaintenance(t *testing.T) {
+	const a = "https://one.example/directory"
+	const b = "https://two.example/directory"
+	const c = "https://three.example/directory"
+	for _, test := range []struct {
+		name          string
+		alias         string
+		mirrors, want []string
+		freshAt       string
+	}{
+		{"explicit shares current read", "", []string{a}, []string{a}, ""},
+		{"alias already resolved", "jp1", []string{a, b}, []string{a}, ""},
+		{"one live source is not polled twice", "new", []string{a}, []string{a}, ""},
+		{"third live source has update", "new", []string{a, b, c}, []string{a, b, c}, c},
+		{"retry after alternative failed", "new", []string{a, b}, []string{a, b, a}, a},
+		{"partial outage", "new", []string{a, b}, []string{a, b, a}, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := signing()
+				old, fresh := f.aliasUpdate(t, "new")
+				config := f.config()
+				started := time.Now()
+				config.Now = func() time.Time { return f.now.Add(time.Since(started)) }
+				config.Mirrors = test.mirrors
+				entered, release := make(chan struct{}), make(chan struct{})
+				var calls []string
+				config.Fetch = func(req *http.Request) ([]byte, error) {
+					address := req.URL.String()
+					calls = append(calls, address)
+					if len(calls) == 1 {
+						close(entered)
+						<-release
+						return old, nil
+					}
+					if address == test.freshAt {
+						return fresh, nil
+					}
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				d, err := New(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.Close()
+				<-entered
+				const waiters = 8
+				done := make(chan error, waiters)
+				for range waiters {
+					go func() {
+						if test.alias == "" {
+							done <- d.Refresh(t.Context())
+						} else {
+							done <- d.RefreshAliases(t.Context(), []string{test.alias}, nil)
+						}
+					}()
+				}
+				synctest.Wait()
+				close(release)
+				for range waiters {
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !slices.Equal(calls, test.want) {
+					t.Fatalf("mirror calls = %v, want %v", calls, test.want)
+				}
+				snapshot, usable := d.Snapshot()
+				if !usable || d.Unavailability() != nil || !d.RetryAt().IsZero() {
+					t.Fatal("a follow-up failure poisoned directory availability")
+				}
+				if test.alias != "" {
+					_, found := snapshot.Resolve(test.alias)
+					if found != (test.alias == "jp1" || test.freshAt != "") {
+						t.Fatalf("unexpected resolution for %q: %t", test.alias, found)
+					}
+				}
+				if len(calls) > 1 && test.freshAt == "" {
+					for alias, want := range map[string]time.Duration{test.alias: time.Second, "unrelated": 0} {
+						lookup := d.LookupAliases([]string{alias})
+						if lookup.Failure != nil || lookup.RetryAfter != want {
+							t.Fatalf("incomplete search for %s: failure=%v retry=%v", alias, lookup.Failure, lookup.RetryAfter)
+						}
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestTargetedWaiterContinuesStartupPassAndPreservesAvailability(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := signing()
-		stale := f.envelope(t, 1, 1, 0)
-		prior, err := nodedirectory.Verify(stale, "fixture", f.roots)
-		if err != nil {
-			t.Fatal(err)
-		}
-		updated := prior.Payload()
-		updated.Serial++
-		updated.Nodes[0].Alias = "new"
-		var envelope nodedirectory.Envelope
-		if err := json.Unmarshal(stale, &envelope); err != nil {
-			t.Fatal(err)
-		}
-		fresh, err := nodedirectory.Sign(updated, envelope.Certificate, f.online, f.roots)
-		if err != nil {
-			t.Fatal(err)
-		}
+		stale, fresh := f.aliasUpdate(t, "new")
 		const cold = "https://release-asset.example/directory"
 		const primary = "https://ws.ourworld.top/directory"
 		const backup = "https://windshare.cc/directory"
@@ -49,8 +147,16 @@ func TestTargetedWaiterContinuesStartupPassAndPreservesAvailability(t *testing.T
 		began, unblock := make(chan struct{}), make(chan struct{})
 		var calls []string
 		var liveDown atomic.Bool
-		config.Fetch = func(_ context.Context, address string) ([]byte, error) {
+		config.Fetch = func(req *http.Request) ([]byte, error) {
+			address := req.URL.String()
 			calls = append(calls, address)
+			want := "no-cache"
+			if len(calls) == 1 || address == cold {
+				want = ""
+			}
+			if got := req.Header.Get("Cache-Control"); got != want {
+				t.Errorf("mirror %s cache control = %q, want %q", address, got, want)
+			}
 			if len(calls) == 1 {
 				close(began)
 				<-unblock
@@ -67,7 +173,7 @@ func TestTargetedWaiterContinuesStartupPassAndPreservesAvailability(t *testing.T
 		}
 		<-began
 		done := make(chan error, 1)
-		go func() { done <- directory.RefreshAliases(t.Context(), []string{"new"}) }()
+		go func() { done <- directory.RefreshAliases(t.Context(), []string{"new"}, nil) }()
 		synctest.Wait()
 		close(unblock)
 		if err := <-done; err != nil {
@@ -76,8 +182,10 @@ func TestTargetedWaiterContinuesStartupPassAndPreservesAvailability(t *testing.T
 		if !slices.Equal(calls, []string{primary, backup}) {
 			t.Fatalf("startup used %v", calls)
 		}
-		// Missing aliases must stop after live mirrors succeed without probing cold fallbacks.
-		if err := directory.RefreshAliases(t.Context(), []string{"nonexistent"}); err != nil {
+		// Resolving the first alias can precede completion of its shared pass.
+		// Finish that pass before measuring independent live and fallback reads.
+		synctest.Wait()
+		if err := directory.RefreshAliases(t.Context(), []string{"nonexistent"}, nil); err != nil {
 			t.Fatal(err)
 		}
 		if !slices.Equal(calls[2:], []string{primary, backup}) {
@@ -136,7 +244,8 @@ func TestEqualCursorLiveMirrorsAvoidRedundantWritesAndSkipFallback(t *testing.T)
 	config.Mirrors = []string{primary, backup}
 	config.FallbackMirrors = []string{cold}
 	var calls []string
-	config.Fetch = func(_ context.Context, address string) ([]byte, error) {
+	config.Fetch = func(req *http.Request) ([]byte, error) {
+		address := req.URL.String()
 		calls = append(calls, address)
 		return snapshot, nil
 	}
@@ -159,7 +268,7 @@ func TestEqualCursorLiveMirrorsAvoidRedundantWritesAndSkipFallback(t *testing.T)
 	}
 	calls = nil
 	cache.updates.Store(0)
-	if err := directory.RefreshAliases(t.Context(), []string{"missing"}); err != nil {
+	if err := directory.RefreshAliases(t.Context(), []string{"missing"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(calls, []string{primary, backup}) {
@@ -198,22 +307,7 @@ func TestMirrorTierConfigurationValidation(t *testing.T) {
 func TestExplicitAliasRefreshCapsCooldownWithoutShorteningBackgroundBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := signing()
-		stale := f.envelope(t, 1, 1, 0)
-		prior, err := nodedirectory.Verify(stale, "fixture", f.roots)
-		if err != nil {
-			t.Fatal(err)
-		}
-		updated := prior.Payload()
-		updated.Serial++
-		updated.Nodes[0].Alias = "new"
-		var envelope nodedirectory.Envelope
-		if err := json.Unmarshal(stale, &envelope); err != nil {
-			t.Fatal(err)
-		}
-		fresh, err := nodedirectory.Sign(updated, envelope.Certificate, f.online, f.roots)
-		if err != nil {
-			t.Fatal(err)
-		}
+		stale, fresh := f.aliasUpdate(t, "new")
 
 		start := time.Now()
 		config := f.config()
@@ -222,7 +316,7 @@ func TestExplicitAliasRefreshCapsCooldownWithoutShorteningBackgroundBackoff(t *t
 		config.Now = func() time.Time { return f.now.Add(time.Since(start)) }
 		var calls atomic.Int32
 		var online atomic.Bool
-		config.Fetch = func(context.Context, string) ([]byte, error) {
+		config.Fetch = func(*http.Request) ([]byte, error) {
 			calls.Add(1)
 			if !online.Load() {
 				return nil, errors.New("offline")
@@ -257,7 +351,7 @@ func TestExplicitAliasRefreshCapsCooldownWithoutShorteningBackgroundBackoff(t *t
 			t.Fatalf("RetryAt = %v, want explicit cap %v", got, now.Add(ExplicitRetryCooldown))
 		}
 		var failure *UnavailableError
-		if err := directory.RefreshAliases(t.Context(), []string{"new"}); !errors.As(err, &failure) || !failure.RetryAt.Equal(now.Add(ExplicitRetryCooldown)) {
+		if err := directory.RefreshAliases(t.Context(), []string{"new"}, nil); !errors.As(err, &failure) || !failure.RetryAt.Equal(now.Add(ExplicitRetryCooldown)) {
 			t.Fatalf("immediate explicit alias refresh = %v, want explicit cooldown", err)
 		}
 		if calls.Load() != 7 {
@@ -273,7 +367,7 @@ func TestExplicitAliasRefreshCapsCooldownWithoutShorteningBackgroundBackoff(t *t
 		if !directory.RetryAt().IsZero() {
 			t.Fatalf("expired explicit cooldown remained active: %v", directory.RetryAt())
 		}
-		if err := directory.RefreshAliases(t.Context(), []string{"new"}); !errors.As(err, &failure) || !failure.RetryAt.Equal(config.Now().Add(ExplicitRetryCooldown)) {
+		if err := directory.RefreshAliases(t.Context(), []string{"new"}, nil); !errors.As(err, &failure) || !failure.RetryAt.Equal(config.Now().Add(ExplicitRetryCooldown)) {
 			t.Fatalf("explicit retry after cooldown = %v, want new %v cooldown", err, ExplicitRetryCooldown)
 		}
 		if calls.Load() != 8 {
@@ -287,7 +381,7 @@ func TestExplicitAliasRefreshCapsCooldownWithoutShorteningBackgroundBackoff(t *t
 			t.Fatalf("background refresh ran before MaximumBackoff: calls=%d", calls.Load())
 		}
 		online.Store(true)
-		if err := directory.RefreshAliases(t.Context(), []string{"new"}); err != nil {
+		if err := directory.RefreshAliases(t.Context(), []string{"new"}, nil); err != nil {
 			t.Fatalf("explicit alias refresh after recovery failed: %v", err)
 		}
 		snapshot, usable := directory.Snapshot()
@@ -315,7 +409,7 @@ func TestNetworkChangedResetsBackoffAndSupersedesInFlightFailure(t *testing.T) {
 		var online atomic.Bool
 		var holdNext atomic.Bool
 		entered, release := make(chan struct{}), make(chan struct{})
-		config.Fetch = func(context.Context, string) ([]byte, error) {
+		config.Fetch = func(*http.Request) ([]byte, error) {
 			calls.Add(1)
 			if holdNext.Swap(false) {
 				close(entered)
@@ -405,7 +499,7 @@ func TestTriggeredRefreshBacksOffWhenCursorIsUnchangedAndResetsOnAdvance(t *test
 
 		var calls atomic.Int32
 		var publishFresh atomic.Bool
-		config.Fetch = func(context.Context, string) ([]byte, error) {
+		config.Fetch = func(*http.Request) ([]byte, error) {
 			calls.Add(1)
 			if publishFresh.Load() {
 				return fresh, nil

@@ -128,9 +128,9 @@ pub struct ConnectionLoad {
 pub struct Load {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_budget: Option<MonthlyBudget>,
-    #[serde(default)]
+    // Drain requires explicit evidence. An omitted resident count cannot
+    // acknowledge that all shares have left the node.
     pub applied_policy_version: u64,
-    #[serde(default)]
     pub resident_shares: u64,
     pub active_sessions: u64,
     pub wire_bytes: u64,

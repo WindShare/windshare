@@ -1,12 +1,17 @@
-use super::{WorkerEnvironment, failure, storage::Database};
+use super::{
+    Instance, WorkerEnvironment,
+    api::Reply,
+    endpoint::{Admin, Api, Endpoint},
+    failure,
+    storage::Database,
+};
 use crate::{
-    Authority, Block, Fault, Mailbox, NodePolicyChange, PasswordVerifier, Registration,
-    SettingsChanges, WorkIssuance,
+    Authority, Block, Fault, NodePolicyChange, PasswordVerifier, Registration, RegistrationOutcome,
+    SettingsChanges,
 };
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
-use std::cell::RefCell;
 use worker::{Env, Method, Request, Response};
 
 pub struct Context {
@@ -22,16 +27,18 @@ pub struct Context {
     pub(super) csrf: String,
     pub(super) initialization: String,
     env: Env,
-    extra_email_domains: Vec<String>,
 }
+pub(super) fn admin_session(cookie: &str) -> &str {
+    cookie
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("authority_session="))
+        .unwrap_or_default()
+}
+
 impl Context {
-    pub fn new(request: &Request, env: &Env) -> worker::Result<Self> {
+    pub fn new(request: &Request, env: &Env, endpoint: Endpoint) -> worker::Result<Self> {
         let cookie = request.headers().get("Cookie")?.unwrap_or_default();
-        let session = cookie
-            .split(';')
-            .find_map(|part| part.trim().strip_prefix("authority_session="))
-            .unwrap_or_default()
-            .to_owned();
+        let session = admin_session(&cookie).to_owned();
         let path = request.path();
         let parameter = |name: &str| -> worker::Result<Option<String>> {
             Ok(request
@@ -39,16 +46,16 @@ impl Context {
                 .query_pairs()
                 .find_map(|(key, value)| (key == name).then(|| value.into_owned())))
         };
-        let admin_after = match path.as_str() {
-            "/v1/admin/nodes" | "/v1/admin/accounts" => parameter("after")?,
+        let admin_after = match endpoint {
+            Endpoint::Admin(Admin::Nodes | Admin::Accounts) => parameter("after")?,
             _ => None,
         };
-        let account_query = if path == "/v1/admin/accounts/lookup" {
+        let account_query = if endpoint == Endpoint::Admin(Admin::Lookup) {
             parameter("q")?
         } else {
             None
         };
-        let known_block_version = if path == "/v1/admin/blocks" {
+        let known_block_version = if endpoint == Endpoint::Admin(Admin::Blocks) {
             parameter("version")?
         } else {
             None
@@ -75,7 +82,6 @@ impl Context {
                 .secret("INITIALIZATION_TOKEN")
                 .map_or_else(|_| String::new(), |value| value.to_string()),
             env: env.clone(),
-            extra_email_domains: super::mail::extra_email_domains(env),
         })
     }
 }
@@ -139,111 +145,123 @@ pub(super) fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 pub fn csrf(session: &str) -> String {
     URL_SAFE_NO_PAD.encode(crate::registration::digest(&format!("csrf/{session}")))
 }
-pub(super) fn verify_admin_csrf(session: &str, provided: &str) -> Result<()> {
-    ensure!(!session.is_empty(), Fault::administrator_session_required());
-    ensure!(
-        provided == csrf(session),
-        Fault::Denied {
-            reason: "csrf".into()
-        }
-    );
+pub(super) fn verify_admin_csrf(session: &str, provided: &str) -> Result<(), Fault> {
+    if session.is_empty() {
+        return Err(Fault::administrator_session_required());
+    }
+    if provided != csrf(session) {
+        return Err(Fault::Denied {
+            reason: "csrf".into(),
+        });
+    }
     Ok(())
 }
 
 pub fn dispatch(
+    endpoint: Endpoint,
     authority: &mut Authority<Database, WorkerEnvironment>,
     context: Context,
     bytes: &[u8],
-    issuance: &RefCell<WorkIssuance>,
-) -> Result<Response> {
-    if context.method == Method::Get && context.path == "/internal/community/seeds" {
-        let seeds = authority.community_seeds(&context.session)?;
-        return Response::from_json(&seeds).map_err(|error| anyhow::anyhow!("{error}"));
-    }
-    if context.path.starts_with("/v1/admin/") {
-        return admin_routes(authority, context, bytes);
-    }
-    api_routes(authority, context, bytes, issuance)
-}
-
-fn api_routes(
-    authority: &mut Authority<Database, WorkerEnvironment>,
-    context: Context,
-    bytes: &[u8],
-    issuance: &RefCell<WorkIssuance>,
-) -> Result<Response> {
+    instance: &Instance,
+) -> Result<Reply> {
+    let api = match endpoint {
+        Endpoint::Admin(admin) => {
+            return admin_routes(admin, authority, context, bytes, instance).map(Reply::Standard);
+        }
+        Endpoint::Api(api) => api,
+        _ => return Err(Fault::Invalid.into()),
+    };
     let Context {
-        method,
-        path,
         source,
         bearer,
         device_session,
-        extra_email_domains,
+        env,
         ..
-    } = context;
-    let value = match (method, path.as_str()) {
-        (Method::Post, "/v1/device/preview" | "/v1/device/approve") => {
-            return super::device_login::handle(authority, &path, &source, &device_session, bytes);
-        }
-        (Method::Post, "/v1/accounts") => serde_json::to_value(authority.register_account(
-            &source,
-            parse::<Registration>(bytes)?,
-            &mut issuance.borrow_mut(),
-        )?)?,
-        (Method::Post, "/v1/accounts/login") => {
-            let input: PasswordLoginRequest = parse(bytes)?;
-            serde_json::to_value(authority.login(
-                &source,
-                &input.username,
-                &input.password_verifier,
-            )?)?
-        }
-        (Method::Post, "/v1/accounts/password") => {
-            let input: PasswordLoginRequest = parse(bytes)?;
-            serde_json::to_value(authority.set_password(
-                &source,
-                &bearer,
-                &input.username,
-                &input.password_verifier,
-            )?)?
-        }
-        (Method::Post, "/v1/accounts/ticket") => serde_json::to_value(authority.refresh(&bearer)?)?,
-        (Method::Post, "/v1/accounts/profile/nickname") => {
-            let input: SetNickname = parse(bytes)?;
-            serde_json::to_value(authority.set_nickname(&bearer, &input.nickname)?)?
-        }
-        (Method::Post, "/v1/accounts/profile/email/verify") => {
-            let input: ConfirmEmail = parse(bytes)?;
-            serde_json::to_value(authority.confirm_email(
-                &bearer,
-                Mailbox::parse_with_extra_domains(&input.email, &extra_email_domains)?,
-                &input.challenge,
-                &input.code,
-            )?)?
-        }
-        (Method::Post, "/v1/accounts/credentials/revoke") => {
-            let value: Revoke = parse(bytes)?;
-            authority.revoke_credential(&source, &bearer, value.credential)?;
-            serde_json::json!({})
-        }
-        (Method::Post, super::maintenance::PRUNE_PATH) => {
+    } = &context;
+    let value = match api {
+        Api::Prune => {
             authority.prune_revocation_log()?;
             serde_json::json!({})
         }
-        (Method::Post, "/v1/node/revocations") => {
-            serde_json::to_value(authority.revocations(bytes)?)?
+        Api::Device(action) => {
+            return super::device_login::handle(authority, action, source, device_session, bytes)
+                .map(Reply::Standard);
         }
-        (Method::Post, "/v1/node/usage") => serde_json::to_value(authority.usage(bytes)?)?,
-        (Method::Post, "/v1/node/blocks") => serde_json::to_value(authority.block_page(bytes)?)?,
-        _ => return Response::error("not found", 404).map_err(|error| anyhow::anyhow!("{error}")),
+        Api::Register => {
+            let result = authority.register_account(
+                source,
+                parse::<Registration>(bytes)?,
+                &mut instance.work_issuance.borrow_mut(),
+            )?;
+            return match result {
+                RegistrationOutcome::Created(session) => {
+                    Response::from_json(&session).map(Reply::AccountCreated)
+                }
+                RegistrationOutcome::Existing(session) => {
+                    Response::from_json(&session).map(Reply::Standard)
+                }
+            }
+            .map_err(|error| anyhow::anyhow!("{error}"));
+        }
+        Api::Login => {
+            let input: PasswordLoginRequest = parse(bytes)?;
+            serde_json::to_value(authority.login(
+                source,
+                &input.username,
+                &input.password_verifier,
+            )?)?
+        }
+        Api::Password => {
+            let input: PasswordLoginRequest = parse(bytes)?;
+            serde_json::to_value(authority.set_password(
+                source,
+                bearer,
+                &input.username,
+                &input.password_verifier,
+            )?)?
+        }
+        Api::Ticket => serde_json::to_value(authority.refresh(bearer)?)?,
+        Api::Nickname => {
+            let input: SetNickname = parse(bytes)?;
+            serde_json::to_value(authority.set_nickname(bearer, &input.nickname)?)?
+        }
+        Api::VerifyEmail => {
+            let input: ConfirmEmail = parse(bytes)?;
+            serde_json::to_value(authority.confirm_email(
+                bearer,
+                &input.email,
+                &input.challenge,
+                &input.code,
+                &super::mail::extra_email_domains(env),
+            )?)?
+        }
+        Api::Revoke => {
+            let value: Revoke = parse(bytes)?;
+            authority.revoke_credential(source, bearer, value.credential)?;
+            serde_json::json!({})
+        }
+        Api::Revocations => serde_json::to_value(authority.revocations(bytes)?)?,
+        Api::Usage => {
+            let outcome = authority.usage(bytes)?;
+            let response = Response::from_json(&outcome.reply).map_err(failure)?;
+            return Ok(match outcome.relay {
+                Some(sample) => Reply::RelayStatus(response, sample),
+                None => Reply::Standard(response),
+            });
+        }
+        Api::NodeBlocks => serde_json::to_value(authority.block_page(bytes)?)?,
     };
-    Response::from_json(&value).map_err(|error| anyhow::anyhow!("{error}"))
+    Ok(Reply::Standard(
+        Response::from_json(&value).map_err(failure)?,
+    ))
 }
 
 fn admin_routes(
+    admin: Admin,
     authority: &mut Authority<Database, WorkerEnvironment>,
     context: Context,
     bytes: &[u8],
+    instance: &Instance,
 ) -> Result<Response> {
     let Context {
         path,
@@ -258,37 +276,36 @@ fn admin_routes(
         env,
         ..
     } = context;
-    if method == Method::Post {
-        match path.as_str() {
-            "/v1/admin/initialize" => {
-                let input: AdminInitializeRequest = parse(bytes)?;
-                return signed_in(&authority.initialize_admin(
-                    &input.token,
-                    &initialization,
-                    &input.username,
-                    &input.password_verifier,
-                )?);
-            }
-            "/v1/admin/login" => {
-                let input: PasswordLoginRequest = parse(bytes)?;
-                return signed_in(&authority.admin_login(
-                    &source,
-                    &input.username,
-                    &input.password_verifier,
-                )?);
-            }
-            _ => {}
-        }
-    }
-    if method != Method::Get {
+    if method != Method::Get && !matches!(admin, Admin::Initialize | Admin::Login) {
         verify_admin_csrf(&session, &provided)?;
     }
-    let value = match (method, path.as_str()) {
-        (Method::Post, "/v1/admin/logout") => {
+    let value = match admin {
+        Admin::Seeds => {
+            return Response::from_json(&authority.community_seeds(&session)?)
+                .map_err(|error| anyhow::anyhow!("{error}"));
+        }
+        Admin::Initialize => {
+            let input: AdminInitializeRequest = parse(bytes)?;
+            return signed_in(&authority.initialize_admin(
+                &input.token,
+                &initialization,
+                &input.username,
+                &input.password_verifier,
+            )?);
+        }
+        Admin::Login => {
+            let input: PasswordLoginRequest = parse(bytes)?;
+            return signed_in(&authority.admin_login(
+                &source,
+                &input.username,
+                &input.password_verifier,
+            )?);
+        }
+        Admin::Logout => {
             authority.logout(&session)?;
             return signed_in("");
         }
-        (Method::Post, "/v1/admin/password") => {
+        Admin::Password => {
             let input: AdminPasswordChangeRequest = parse(bytes)?;
             return signed_in(&authority.change_admin_password(
                 &source,
@@ -297,41 +314,47 @@ fn admin_routes(
                 &input.new_password_verifier,
             )?);
         }
-        (Method::Get, "/v1/admin/console") => {
+        Admin::Console => {
             authority.require_admin(&session)?;
             let directory = super::fleet::console(authority, &env)?;
             let mut value = authority.console(&session)?;
             value["csrf"] = csrf(&session).into();
             value["directory"] = directory;
+            value["activity"] = instance.report();
             value
         }
-        (Method::Patch, "/v1/admin/settings") => {
-            let (settings, mode) =
-                authority.update_settings(&session, &parse::<SettingsChanges>(bytes)?)?;
-            serde_json::json!({"settings": settings, "registration_mode": mode})
+        Admin::VerifyPublicMail => {
+            let input: ConfirmEmail = parse(bytes)?;
+            serde_json::to_value(authority.confirm_public_mail(
+                &session,
+                &input.email,
+                &input.challenge,
+                &input.code,
+            )?)?
         }
-        (Method::Get, "/v1/admin/accounts") => {
+        Admin::Settings => serde_json::to_value(
+            authority.update_settings(&session, &parse::<SettingsChanges>(bytes)?)?,
+        )?,
+        Admin::Accounts => {
             serde_json::to_value(authority.accounts(&session, admin_after.as_deref())?)?
         }
-        (Method::Get, "/v1/admin/accounts/lookup") => serde_json::to_value(
+        Admin::Lookup => serde_json::to_value(
             authority.lookup_account(&session, account_query.as_deref().unwrap_or_default())?,
         )?,
-        (Method::Get, path) if path.starts_with("/v1/admin/accounts/") => serde_json::to_value(
-            authority.account_by_id(&session, &path["/v1/admin/accounts/".len()..])?,
+        Admin::Account => serde_json::to_value(
+            authority.account_by_id(&session, path.rsplit('/').next().unwrap_or_default())?,
         )?,
-        (Method::Get, "/v1/admin/nodes") => {
-            admin_nodes(authority, &env, &session, admin_after.as_deref())?
-        }
-        (Method::Get, path) if path.starts_with("/v1/admin/nodes/") => {
-            let key = node_key(&path["/v1/admin/nodes/".len()..])?;
+        Admin::Nodes => admin_nodes(authority, &env, &session, admin_after.as_deref(), instance)?,
+        Admin::Node => {
+            let key = node_key(path.rsplit('/').next().unwrap_or_default())?;
             serde_json::to_value(authority.node_by_key(&session, &key)?)?
         }
-        (Method::Put, "/v1/admin/nodes/policy") => {
+        Admin::Policy => {
             let update = parse::<NodePolicyRequest>(bytes)?;
             let node = authority.set_node_policy(&session, &update.key, update.change)?;
             serde_json::to_value(authority.node_details(node)?)?
         }
-        (Method::Get, "/v1/admin/blocks") => {
+        Admin::Blocks => {
             authority.require_admin(&session)?;
             let known = known_block_version
                 .map(|version| version.parse::<u64>())
@@ -343,15 +366,14 @@ fn admin_routes(
                 serde_json::to_value(authority.blocks()?)?
             }
         }
-        (Method::Post, "/v1/admin/blocks") => {
+        Admin::Block => {
             authority.block(&session, parse::<Block>(bytes)?)?;
             serde_json::to_value(authority.blocks()?)?
         }
-        (Method::Post, "/v1/admin/reviews/dismiss") => {
+        Admin::Dismiss => {
             let input: DismissReview = parse(bytes)?;
             serde_json::to_value(authority.dismiss_review(&session, input.count)?)?
         }
-        _ => return Response::error("not found", 404).map_err(|error| anyhow::anyhow!("{error}")),
     };
     Response::from_json(&value).map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -360,6 +382,7 @@ fn admin_nodes(
     env: &Env,
     session: &str,
     after: Option<&str>,
+    instance: &Instance,
 ) -> Result<serde_json::Value> {
     if let Some(cursor) = after {
         return Ok(serde_json::to_value(
@@ -372,6 +395,7 @@ fn admin_nodes(
     let directory = super::fleet::console(authority, env)?;
     let mut page = serde_json::to_value(authority.node_page(None)?)?;
     page["directory"] = directory;
+    page["activity"] = instance.report();
     page["account_count"] = authority.account_count()?.into();
     Ok(page)
 }
@@ -402,15 +426,21 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         | Fault::InvalidNickname
         | Fault::InvalidEmail
         | Fault::UnsupportedEmail
+        | Fault::EmailDeliveryRefused
+        | Fault::PublicMailRequired
         | Fault::EmailCodeIncorrect
         | Fault::EmailCodeRejected => 400,
-        Fault::Conflict { .. } | Fault::RegistrationIssued => 409,
+        Fault::Conflict { .. }
+        | Fault::RegistrationIssued
+        | Fault::RegistrationChanged
+        | Fault::RegistrationSending => 409,
         Fault::Denied { .. } => 403,
         Fault::NodeDiscovery { failure } => failure.http_status(),
         Fault::NodeNotFound | Fault::AccountNotFound => 404,
         Fault::RateLimited { .. } | Fault::NicknameCooldown { .. } => 429,
-        Fault::Verification { .. } => 428,
-        Fault::EmailDeliveryUnavailable => 503,
+        Fault::Verification { .. } | Fault::RegistrationAvailable => 428,
+        Fault::EmailDeliveryUnavailable | Fault::RegistrationUnavailable => 503,
+        Fault::EmailDeliveryTimeout => 504,
     };
     let mut response = Response::from_json(fault)
         .map_err(failure)?

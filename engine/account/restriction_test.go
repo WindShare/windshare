@@ -12,7 +12,7 @@ import (
 )
 
 func registrationWithCode(cfg Config, issued session) Record {
-	return Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: Challenge{
+	return Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: Challenge{
 		Mode: emailChallenge, ID: "delivery", DeliveryRevision: 1, ExpiresAt: uint64(cfg.Now().Unix()) + 120,
 	}}}
 }
@@ -82,7 +82,7 @@ func TestBlockedRegistrationChecksOriginalIssuance(t *testing.T) {
 			after, _ := s.Snapshot()
 			saved, loadErr := store.Load(t.Context())
 			if err != nil || loadErr != nil || calls != before+1 || after.State != Ready || saved.Denial != "" ||
-				saved.Credential == nil || saved.Credential.Secret != start.SetupSecret || saved.Proof != nil {
+				saved.Credential == nil || saved.Credential.Secret != start.SetupSecret || saved.Registration != nil {
 				t.Fatalf("did not recover original registration: %v, %v, calls=%d state=%s", err, loadErr, calls, after.State)
 			}
 			select {
@@ -114,7 +114,7 @@ func TestBlockedUnissuedEmailRequiresFreshVerification(t *testing.T) {
 			if req.URL.Path != "/v1/accounts/email" {
 				t.Fatal("missing explicit delivery")
 			}
-			next := start.Proof.Challenge
+			next := start.Registration.Challenge
 			next.ID, next.DeliveryRevision = "new", 2
 			return accountReply(t, http.StatusOK, next), nil
 		case 4:

@@ -14,6 +14,7 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
 	pion "github.com/pion/webrtc/v4"
+	"github.com/windshare/windshare/connectivity/hoststun"
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
@@ -71,7 +72,7 @@ type Connection struct {
 	release     func()
 	request     AttemptConfig
 	mapped      []MappedEndpoint
-	mux         hostPortDiscovery
+	mux         hoststun.Binding
 	candidateMu sync.Mutex
 	candidates  candidateDispatch
 	closed      bool
@@ -274,17 +275,21 @@ type PairFacts struct {
 	RoundTripTime time.Duration
 }
 
+func candidatePairFacts(pair *pion.ICECandidatePair) PairFacts {
+	return PairFacts{
+		LocalType: pair.Local.Typ.String(), RemoteType: pair.Remote.Typ.String(),
+		Protocol: pair.Local.Protocol.String(), LocalAddress: pair.Local.Address, RemoteAddress: pair.Remote.Address,
+		LocalPort: pair.Local.Port, RemotePort: pair.Remote.Port,
+	}
+}
+
 func (c *Connection) SelectedPair() (PairFacts, bool) {
 	transport := c.SCTP().Transport().ICETransport()
 	pair, err := transport.GetSelectedCandidatePair()
 	if err != nil || pair == nil {
 		return PairFacts{}, false
 	}
-	facts := PairFacts{
-		LocalType: pair.Local.Typ.String(), RemoteType: pair.Remote.Typ.String(),
-		Protocol: pair.Local.Protocol.String(), LocalAddress: pair.Local.Address, RemoteAddress: pair.Remote.Address,
-		LocalPort: pair.Local.Port, RemotePort: pair.Remote.Port,
-	}
+	facts := candidatePairFacts(pair)
 	if stats, ok := transport.GetSelectedCandidatePairStats(); ok {
 		facts.RoundTripTime = time.Duration(stats.CurrentRoundTripTime * float64(time.Second))
 	}

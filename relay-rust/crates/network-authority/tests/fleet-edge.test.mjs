@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, createPublicKey, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import test from 'node:test';
 import { derivePasswordVerifier, fixture, signedDescriptor } from './local-worker.mjs';
 
@@ -293,7 +293,7 @@ test('discover_node enforces SSRF, DNS, redirect, size, and role/identity guards
 
 test('enrolling and managing a canary publishes signed revisions and coalesces KV updates', async t => {
   // Blank optional AUTHORITY_ORIGIN binding must be ignored rather than failing URL parsing with 500.
-  const { worker, mf, enrollment } = await fixture(
+  const { worker, mf, enrollment, node, nodeKey, trust } = await fixture(
     t,
     { AUTHORITY_ORIGIN: '   ' },
     { testControl: true, manualAlarm: true },
@@ -330,23 +330,26 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal(enrolled.state, 'canary');
   assert.equal(enrolled.report_stale, false);
   const head = await directory();
-  assert.equal(head.kv_sync_pending, false);
+  assert.equal(head.kv_delivery.state, 'delivered');
+  assert.ok(head.kv_delivery.delivered_at_ms > 0);
+  assert.equal(head.validity, 'current');
   const command = { node_key: enrollment.node_key, expected_state: enrolled.state,
     expected_policy_version: enrolled.version, action: { kind: 'activate' } };
   await call('/v1/admin/nodes/manage', command, { adminAuth: true });
   const updated = await directory();
   assert.equal(updated.serial, head.serial + 1);
-  assert.equal(updated.kv_sync_pending, true);
+  assert.deepEqual(updated.kv_delivery, { state: 'pending' });
   assert.equal(directoryDigest(JSON.parse(await kv.get(KV_DIRECTORY_KEY))), head.digest);
+  const publicURL = 'https://localhost/.well-known/windshare-network';
+  assert.equal(directoryDigest(await (await worker.fetch(publicURL)).json()), head.digest);
   assert.ok((await getAlarm()) !== null, 'write cooldown must arm a DO alarm for the deferred KV update');
   await authority.fetch('https://authority/__test/age-delivery', { method: 'POST', body: JSON.stringify({ ms: 120_000 }) });
   const alarmResponse = await authority.fetch('https://authority/__test/run-alarm', { method: 'POST' });
   assert.equal(alarmResponse.status, 200);
   assert.equal(directoryDigest(JSON.parse(await kv.get(KV_DIRECTORY_KEY))), updated.digest);
-  assert.equal((await directory()).kv_sync_pending, false);
+  assert.equal((await directory()).kv_delivery.state, 'delivered');
   assert.equal(await getAlarm(), null, 'flushed KV update must leave no DO alarm armed');
 
-  const publicURL = 'https://localhost/.well-known/windshare-network';
   const publicHead = await worker.fetch(publicURL);
   assert.equal(publicHead.status, 200);
   assert.equal(directoryDigest(await publicHead.json()), updated.digest);
@@ -364,7 +367,8 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal(method.status, 405);
   for (const bad of ['{corrupt', ' '.repeat(MAX_DIRECTORY_BYTES + 1)]) {
     await kv.put(KV_DIRECTORY_KEY, bad);
-    assert.equal((await worker.fetch(publicURL)).status, 200);
+    const fallback = await worker.fetch(publicURL, { headers: { 'Cache-Control': 'max-age=0' } });
+    assert.equal(directoryDigest(await fallback.json()), updated.digest);
   }
 
   // Post-commit KV and alarm-arming failures stay non-fatal on HTTP fleet mutations.
@@ -379,12 +383,18 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   }, { adminAuth: true });
   const drained = await directory();
   assert.equal(drained.serial, updated.serial + 1);
-  assert.equal(drained.kv_sync_pending, true);
+  assert.deepEqual(drained.kv_delivery, { state: 'retry_available', failed_attempts: 1 });
   assert.equal(await getAlarm(), null);
   const drainedFlush = await authority.fetch('https://authority/__test/run-alarm', { method: 'POST' });
   assert.equal(drainedFlush.status, 200);
   assert.equal(directoryDigest(JSON.parse(await kv.get(KV_DIRECTORY_KEY))), drained.digest);
-  assert.equal((await directory()).kv_sync_pending, false);
+  assert.equal((await directory()).kv_delivery.state, 'delivered');
+
+  // A transaction can be rolled back after registration produced a session.
+  await authority.fetch('https://authority/__test/tx-commit-fail', {
+    method: 'POST', body: JSON.stringify({ count: 1 }),
+  });
+  await call('/v1/accounts', { intent: 'apply', client_secret: randomBytes(32).toString('base64url') }, { status: 503 });
 
   // All partial indexes exist upfront from ensure_schema(), WITHOUT ROWID removes the
   // redundant TEXT PRIMARY KEY autoindex, and neither challenge issuance nor rate-limit pruning runs DDL.
@@ -408,19 +418,24 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   const resetSqlWrites = () => authority.fetch('https://authority/__test/sql-writes/reset', { method: 'POST' });
   const sqlWrites = async () => (await authority.fetch('https://authority/__test/sql-writes')).json();
   await resetSqlWrites();
-  const attempt = { client_secret: randomBytes(32).toString('base64url') };
+  const attempt = { intent: 'apply', client_secret: randomBytes(32).toString('base64url') };
   const powChallenge = (await call('/v1/accounts', attempt, { status: 428 })).value;
   assert.equal(powChallenge.kind, 'verification');
   // Four fresh offers share one network budget across independent DO requests.
   for (let i = 1; i <= 3; i++) {
-    await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') },
+    await call('/v1/accounts', { intent: 'apply', client_secret: randomBytes(32).toString('base64url') },
       { status: 428, headers: { 'CF-Connecting-IP': '203.0.113.' + i } });
   }
-  const limited = await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 429 });
+  const limited = await call('/v1/accounts', { intent: 'apply', client_secret: randomBytes(32).toString('base64url') }, { status: 429 });
   assert.equal(limited.value.kind, 'rate_limited');
   assert.ok(limited.value.retry_after > 0 && limited.value.retry_after <= 30);
   assert.equal(limited.response.headers.get('Retry-After'), String(limited.value.retry_after));
   assert.deepEqual(await sqlWrites(), { queries: 0, rowsWritten: 0 }, 'work discovery must not modify durable state');
+  const { value: overview } = await call('/v1/admin/nodes', undefined, { method: 'GET', adminAuth: true });
+  assert.equal(overview.activity.accounts_created, 0);
+  assert.deepEqual(overview.activity.total, {
+    requests: 6, server_errors: 1, challenges: 4, rate_limited: 1, other_4xx: 0,
+  });
   const afterOnlineQueries = await (await authority.fetch('https://authority/__test/schema-audit')).json();
   assert.deepEqual(afterOnlineQueries, {
     indexes: expectedIndexes,
@@ -457,7 +472,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     drainedNode,
   );
   assert.equal((await directory()).serial, drained.serial);
-  assert.equal((await directory()).kv_sync_pending, false);
+  assert.equal((await directory()).kv_delivery.state, 'delivered');
   assert.equal(await getAlarm(), null);
 
   await resetSqlWrites();
@@ -474,6 +489,34 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   // A retry after rollback can recover its offer even at the issuance limit.
   const stillPow = (await call('/v1/accounts', attempt, { status: 428 })).value;
   assert.deepEqual(stillPow, powChallenge);
+
+  // A signed reply can be ready even if the transaction rolls back. Only
+  // the committed retry may contribute to the relay trend.
+  const heartbeat = Buffer.from(JSON.stringify({
+    id: [...randomBytes(16)], node, issuer: [...Buffer.from(trust.root, 'base64url')],
+    created_at: Math.floor(Date.now() / 1000),
+    body: { kind: 'status', resident_accounts: [], load: {
+      applied_policy_version: drainedNode.version, resident_shares: 1, active_sessions: 5,
+      wire_bytes: 0, forwarded_bytes: 0, admission_refusals: 0,
+    } },
+  }));
+  const signature = sign(null, Buffer.concat([Buffer.from('windshare/node-usage/v2\0'), heartbeat]), nodeKey);
+  const report = () => worker.fetch('https://localhost/v1/node/usage', {
+    method: 'POST', body: Buffer.concat([heartbeat, signature]),
+  });
+  const relayMinutes = async () => {
+    const { value } = await call('/v1/admin/console', undefined, { method: 'GET', adminAuth: true });
+    return value.activity.minutes.flatMap(minute => minute?.relay ?? []);
+  };
+  await authority.fetch('https://authority/__test/tx-commit-fail', {
+    method: 'POST', body: JSON.stringify({ count: 1 }),
+  });
+  assert.equal((await report()).status, 503);
+  assert.deepEqual(await relayMinutes(), []);
+  await resetSqlWrites();
+  assert.equal((await report()).status, 200);
+  assert.deepEqual(await relayMinutes(), [{ reporting_relays: 1, active_sessions: 5, intervals: null }]);
+  assert.deepEqual(await sqlWrites(), { queries: 1, rowsWritten: 1 });
 });
 
 test('directory KV publish failures retry via bounded Durable Object alarms and recover cleanly', async t => {
@@ -495,6 +538,12 @@ test('directory KV publish failures retry via bounded Durable Object alarms and 
     assert.equal(response.status, 200);
   };
 
+  const admin = await initAdmin(worker);
+  const delivery = async () => {
+    const response = await worker.fetch('https://localhost/v1/admin/console', { headers: { Cookie: admin.cookie } });
+    assert.equal(response.status, 200);
+    return (await response.json()).directory.kv_delivery;
+  };
   // A transient KV 429 during publish arms a ~2 s DO alarm and recovers on alarm execution.
   await failKvPuts(1);
   requests.length = 0;
@@ -532,11 +581,13 @@ test('directory KV publish failures retry via bounded Durable Object alarms and 
   }
   await runAlarm();
   assert.equal(await getAlarm(), null, 'exhausted retries must stop arming DO alarms');
+  assert.deepEqual(await delivery(), { state: 'retries_exhausted', failed_attempts: delays.length + 1 });
   assert.equal(await kv.get(KV_DIRECTORY_KEY), null);
 
   // Once KV recovers, the next scheduled tick repairs KV and leaves no alarm armed.
   const recovered = await worker.scheduled({ cron: '0 * * * *' });
   assert.equal(recovered.outcome, 'ok');
+  assert.equal((await delivery()).state, 'delivered');
   assert.equal(await kv.get(KV_DIRECTORY_KEY), published);
   assert.equal(await getAlarm(), null);
 

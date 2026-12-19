@@ -207,7 +207,6 @@ impl Controller {
             paths,
             state,
         });
-        model.command_error = None;
         drop(slot);
         self.shared.notify();
         if submitted {

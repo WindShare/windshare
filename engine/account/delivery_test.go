@@ -18,7 +18,7 @@ func TestRegistrationDeliverySurvivesConcurrentPrompt(t *testing.T) {
 			now := uint64(cfg.Now().Unix())
 			initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(cfg.Root[:]), SetupSecret: issued.Secret}
 			if mode == "expired" {
-				initial.Proof = &Proof{Challenge: Challenge{Mode: emailChallenge, ID: "expired", ExpiresAt: now, DeliveryRevision: 7}}
+				initial.Registration = &RegistrationStep{Challenge: Challenge{Mode: emailChallenge, ID: "expired", ExpiresAt: now, DeliveryRevision: 7}}
 			}
 			disk := FileStore{Path: filepath.Join(t.TempDir(), "account.json")}
 			if _, err := disk.Update(ctx, func(Record) (Record, error) { return initial, nil }); err != nil {
@@ -239,7 +239,7 @@ func TestDeliveryRevisionIsBoundToItsOriginalSetup(t *testing.T) {
 	cfg, issued := accountFixture(t)
 	ctx := t.Context()
 	original := Challenge{ID: "original", Mode: emailChallenge, DeliveryRevision: 5, ExpiresAt: uint64(cfg.Now().Unix()) + 120}
-	cfg.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: original}}}
+	cfg.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: original}}}
 	reply := original
 	reply.ID = "different"
 	cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {

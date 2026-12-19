@@ -3,6 +3,7 @@ package networkdirectory
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -28,7 +29,7 @@ func TestUnavailableRefreshPublishesBackoffAndRetainsUsableSnapshot(t *testing.T
 			var online atomic.Bool
 			data := f.envelope(t, 1, 2, 0)
 			cause := errors.New("offline")
-			config.Fetch = func(context.Context, string) ([]byte, error) {
+			config.Fetch = func(*http.Request) ([]byte, error) {
 				calls.Add(1)
 				if !online.Load() {
 					return nil, cause

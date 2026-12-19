@@ -117,7 +117,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     return Ok(());
                 }
                 ensure!(
-                    early_cutoff || self.node_details(node.clone())?.cutoff_ready,
+                    early_cutoff || self.cutoff_ready(&node)?,
                     Fault::Conflict {
                         reason: "drain_pending".into()
                     }
