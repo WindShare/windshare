@@ -1,6 +1,9 @@
 package content
 
-import "bytes"
+import (
+	"bytes"
+	"slices"
+)
 
 // Plaintext is a read-only view of file bytes. Copies and subranges share
 // storage, so concurrent readers cannot overwrite each other's verified data.
@@ -11,7 +14,7 @@ type Plaintext struct {
 // BorrowPlaintext requires the owner to keep data unchanged while any view is
 // in use. Only the original owner can reach the writable backing slice.
 func BorrowPlaintext(data []byte) Plaintext {
-	return Plaintext{data: data[:len(data):len(data)]}
+	return Plaintext{data: slices.Clip(data)}
 }
 
 func (p Plaintext) Len() int { return len(p.data) }

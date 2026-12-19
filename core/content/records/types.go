@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
@@ -85,7 +86,7 @@ func newOwnedBlockRecord(descriptor content.FileRevisionDescriptor, index uint64
 	if err := validateBlockRecord(descriptor, index, len(data)); err != nil {
 		return BlockRecord{}, err
 	}
-	return BlockRecord{descriptor: descriptor, index: index, data: data[:len(data):len(data)]}, nil
+	return BlockRecord{descriptor: descriptor, index: index, data: slices.Clip(data)}, nil
 }
 
 func (r BlockRecord) Descriptor() content.FileRevisionDescriptor { return r.descriptor }
