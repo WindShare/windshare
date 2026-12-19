@@ -123,6 +123,30 @@ func TestCancellationDuringAdmissionRemainsQueryableAndCancelsLateTask(t *testin
 	}
 }
 
+func TestShutdownWithdrawsLateAdmissionBeforeEngineClose(t *testing.T) {
+	a, task, _ := fixture(t)
+	entered := make(chan struct{})
+	a.deps.start = func(ctx context.Context, _ engine.ShareRequest) (shareTask, error) {
+		close(entered)
+		// A concurrent engine start may still return a handle after cancellation.
+		<-ctx.Done()
+		return task, nil
+	}
+	a.execute(createRequest())
+	<-entered
+	a.beginShutdown()
+	a.work.Wait()
+	if task.Snapshot().State != engine.TaskStopping {
+		t.Fatal("late share survived shutdown until engine close")
+	}
+	if err := a.close(); err != nil {
+		t.Fatal(err)
+	}
+	if reason := task.Snapshot().Result.StopReason; reason != engine.ApplicationClosed {
+		t.Fatalf("late share stopped with reason %v", reason)
+	}
+}
+
 func TestShutdownWithdrawsLiveSharesBeforeRevokingEnrollment(t *testing.T) {
 	a, task, _ := fixture(t)
 	entered := make(chan struct{})
