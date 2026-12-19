@@ -173,7 +173,10 @@ func (a *Authority) Facts() []Fact {
 //
 // When onLeaseReady is non-nil, it is invoked outside the state lock as soon as
 // a lease is created or changes its external endpoint, without waiting for
-// slower sibling gateways in the same pass.
+// slower sibling gateways in the same pass. Because resources reconcile
+// concurrently before Reconcile releases its pass serialization, onLeaseReady
+// may be called concurrently across resources; callers must make it
+// concurrency-safe and must not reenter Reconcile or Close.
 func (a *Authority) Reconcile(ctx context.Context, onLeaseReady func(Fact)) ReconcileResult {
 	a.maintenance.Lock()
 	defer a.maintenance.Unlock()
