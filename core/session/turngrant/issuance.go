@@ -37,6 +37,9 @@ type IssueRequest struct {
 	Mode       p.TURNMode
 	ServiceIDs []string
 	Session    SessionCredentials
+	// Full demands share the session's issuer schedule across modes.
+	// A targeted renewal already has a single retry owner at the receiver.
+	Retries *IssuerRetries
 }
 
 func (r IssueRequest) CanReuse(service string) bool {
@@ -48,9 +51,10 @@ type Recheck struct {
 }
 
 type IssueResult struct {
-	Recheck     Recheck
-	Retained    []string
-	Status      p.TURNStatus
+	Recheck  Recheck
+	Retained []string
+	Status   p.TURNStatus
+	// A confirmed fallback is currently eligible for selection or reuse.
 	HasFallback bool
 	Credentials []Credential
 }

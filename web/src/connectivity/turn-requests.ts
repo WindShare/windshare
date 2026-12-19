@@ -24,16 +24,16 @@ export class TURNRequestPlan {
 
   begin(mode: TURNMode, now: number): FullRequest | undefined {
     const owner = this[mode]
-    // Allow one quota check without refilling the budget of a failing sibling.
-    const quotaDue = now >= owner.recheck || now >= this.parallel.recheck
-    if (!quotaDue && (owner.complete || now < owner.due)) return
+    // Sender deadlines survive exhaustion of the control exchange retries.
+    const recheckDue = now >= owner.recheck || now >= this.parallel.recheck
+    if (!recheckDue && (owner.complete || now < owner.due)) return
     if (owner.complete) {
       owner.complete = false
       owner.failures = owner.due = 0
     }
     if (now >= owner.recheck) owner.recheck = Infinity
     if (mode === 'all') {
-      // Escalation supersedes transient parallel retries, not quota wakeups.
+      // Escalation supersedes control retries but keeps parallel deadlines.
       this.parallel.complete = true
       if (now >= this.parallel.recheck) this.parallel.recheck = Infinity
     }
@@ -42,7 +42,10 @@ export class TURNRequestPlan {
 
   observe(mode: TURNMode, now: number, windows: TURNRecheck): void {
     this.parallel.recheck = deadline(now, windows.parallelMs)
-    if (mode === 'all') this.all.recheck = deadline(now, windows.fallbackMs)
+    // A parallel issuer may now require slow delivery before another probe.
+    // Only an all response sees every outstanding fallback deadline.
+    const fallback = deadline(now, windows.fallbackMs)
+    this.all.recheck = mode === 'all' ? fallback : Math.min(this.all.recheck, fallback)
   }
 
   vacant(cooldown: ServiceCooldown): void {

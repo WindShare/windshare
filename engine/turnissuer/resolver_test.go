@@ -114,9 +114,9 @@ func TestManagedDiscoveryFailureAndRevocation(t *testing.T) {
 	if issue(p.TURNParallel).Status != p.TURNRetryLater {
 		t.Fatal("unknown capability is retryable")
 	}
-	r.awaitDiscovery(t.Context(), r.sources[0])
+	r.awaitProbe(t.Context(), turngrant.IssueRequest{}, r.sources[0], r.discover(r.sources[0]))
 	state.Store(1)
-	r.awaitDiscovery(t.Context(), r.sources[0])
+	r.awaitProbe(t.Context(), turngrant.IssueRequest{}, r.sources[0], r.discover(r.sources[0]))
 	if g := issue(p.TURNParallel); g.Status != p.TURNOK || !g.HasFallback || len(g.Credentials) != 0 || issued.Load() != 0 {
 		t.Fatal("fallback charged during parallel demand")
 	}

@@ -37,8 +37,8 @@ func (f *turnRequestPlan) needed(now time.Time, mode p.TURNMode) bool {
 
 func (f *turnRequestPlan) begin(now time.Time, mode p.TURNMode) {
 	b := f.batch(mode)
-	// A quota wakeup permits one check even after transient failures.
-	// It must not refill the retry budget of an unrelated failing issuer.
+	// The receiver retries incomplete control exchanges. The sender owns
+	// individual issuers, so a scheduled recheck survives a lost exchange.
 	if b.complete {
 		b.retry = turnRetry{}
 		b.complete = false
@@ -47,8 +47,7 @@ func (f *turnRequestPlan) begin(now time.Time, mode p.TURNMode) {
 		b.recheck = time.Time{}
 	}
 	if mode == p.TURNAll {
-		// Escalation takes over transient retries. A parallel issuer's own
-		// quota deadline survives even if delivery improves during escalation.
+		// Escalation supersedes control retries but keeps parallel deadlines.
 		f.parallel.complete = true
 		if f.parallel.due(now) {
 			f.parallel.recheck = time.Time{}
@@ -57,13 +56,16 @@ func (f *turnRequestPlan) begin(now time.Time, mode p.TURNMode) {
 }
 
 func (f *turnRequestPlan) observe(now time.Time, mode p.TURNMode, delays p.TURNRecheck) {
-	f.parallel.recheck = quotaDeadline(now, delays.ParallelMS)
-	if mode == p.TURNAll {
-		f.all.recheck = quotaDeadline(now, delays.FallbackMS)
+	f.parallel.recheck = recheckDeadline(now, delays.ParallelMS)
+	fallback := recheckDeadline(now, delays.FallbackMS)
+	// Parallel requests can defer an exhausted issuer to slow transfers.
+	// Only an all response sees every outstanding fallback deadline.
+	if mode == p.TURNAll || (!fallback.IsZero() && (f.all.recheck.IsZero() || fallback.Before(f.all.recheck))) {
+		f.all.recheck = fallback
 	}
 }
 
-func quotaDeadline(now time.Time, ms uint64) time.Time {
+func recheckDeadline(now time.Time, ms uint64) time.Time {
 	if ms == 0 {
 		return time.Time{}
 	}
@@ -78,9 +80,9 @@ type turnCooldown struct {
 // Targeted requests select one service and therefore one quota window.
 func serviceCooldown(now time.Time, delays p.TURNRecheck) turnCooldown {
 	if delays.ParallelMS > 0 {
-		return turnCooldown{p.TURNParallel, quotaDeadline(now, delays.ParallelMS)}
+		return turnCooldown{p.TURNParallel, recheckDeadline(now, delays.ParallelMS)}
 	}
-	return turnCooldown{p.TURNAll, quotaDeadline(now, delays.FallbackMS)}
+	return turnCooldown{p.TURNAll, recheckDeadline(now, delays.FallbackMS)}
 }
 
 func (f *turnRequestPlan) vacant(c turnCooldown) {

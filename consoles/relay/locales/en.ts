@@ -38,7 +38,7 @@ export const en = {
   turnHourly: 'Hourly limit',
   turnDaily: 'Daily limit',
   turnUsed: (n: number) => `${n.toLocaleString('en')} used`,
-  turnLimitHint: (count: number) => `Each device key also allows ${count} requests per minute. Failed requests count. Existing credentials can still incur charges.`,
+  turnLimitHint: (count: number) => `Each device key also allows ${count} requests per minute. Failed upstream attempts count toward the limit. Requests rejected for exceeding the limit do not. Existing credentials can still incur charges.`,
   managedTURNBilling: 'View usage in Cloudflare Billing',
   title: 'Node console',
   owner: 'Node owner',

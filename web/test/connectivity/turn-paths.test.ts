@@ -129,6 +129,20 @@ it('does not restart transient retries every time a sibling reaches its recheck 
   expect(f.requests).toHaveLength(7)
 })
 
+it.each([0n, 600_000n])('reserves a delayed issuer probe for renewed pressure (prior deadline %s)', (prior) => {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', [], 0n, undefined, { parallelMs: 5000n, fallbackMs: 0n })
+  f.step(3000)
+  f.reply('ok', [], 0n, undefined, { parallelMs: 2000n, fallbackMs: prior })
+  f.step(2000, { ...network, usefulBytes: 10 * MiB })
+  f.reply('ok', [], 0n, undefined, { parallelMs: 0n, fallbackMs: 300_000n })
+  f.step(300_000, { ...network, usefulBytes: 610 * MiB })
+  expect(f.requests.map(r => r.mode)).toEqual(['parallel', 'all', 'parallel'])
+  f.step(3000, { ...network, usefulBytes: 610 * MiB })
+  expect(f.requests.map(r => r.mode)).toEqual(['parallel', 'all', 'parallel', 'all'])
+})
+
 it('rechecks parallel quota after escalation without spending a quiet fallback budget', () => {
   const f = fixture()
   f.step(0)

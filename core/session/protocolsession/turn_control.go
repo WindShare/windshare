@@ -79,7 +79,8 @@ type TURNDemand struct {
 	ServiceIDs []string
 }
 
-// Independent windows let a parallel issuer recover without requesting fallback.
+// Each window is the next sender deadline for a level of demand. A slow
+// probe for an exhausted parallel issuer requires fallback pressure too.
 type TURNRecheck struct {
 	_          struct{} `cbor:",toarray"`
 	ParallelMS uint64
@@ -90,7 +91,7 @@ type TURNGrants struct {
 	RequestID   uint64
 	Status      TURNStatus
 	HasFallback bool
-	// A quota recheck is independent of failures on other services.
+	// An OK response can have no grants while all issuers are deferred.
 	Recheck TURNRecheck
 	Grants  []TURNGrant
 }

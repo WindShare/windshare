@@ -228,6 +228,30 @@ func TestExhaustedTURNServiceFreesItsPlaceForNewlyDiscoveredFallback(t *testing.
 	})
 }
 
+func TestParallelFailureDefersProbeUntilDeliverySlows(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		respond := func(sec int, mode p.TURNMode, delays p.TURNRecheck) {
+			d := f.request(mode, "")
+			f.manager.accept(f.origin.Add(time.Duration(sec)*time.Second), p.TURNGrants{
+				RequestID: d.RequestID, Status: p.TURNOK, Recheck: delays,
+			})
+		}
+		f.step(0, turnPressure(0))
+		respond(0, p.TURNParallel, p.TURNRecheck{ParallelMS: 5000})
+		f.step(3*time.Second, turnPressure(0))
+		respond(3, p.TURNAll, p.TURNRecheck{ParallelMS: 2000, FallbackMS: 600_000})
+		f.step(5*time.Second, turnPressure(10<<20))
+		respond(5, p.TURNParallel, p.TURNRecheck{FallbackMS: 300_000})
+		f.step(305*time.Second, turnPressure(610<<20))
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("slow probe interrupted fast delivery")
+		}
+		f.step(308*time.Second, turnPressure(610<<20))
+		f.request(p.TURNAll, "")
+	})
+}
+
 func TestParallelQuotaSurvivesFallbackEscalation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newTURNFixture(t)

@@ -40,7 +40,7 @@ export const zhCN = {
   turnHourly: '每小时上限',
   turnDaily: '每日上限',
   turnUsed: (n: number) => `已用 ${n.toLocaleString('zh-CN')} 次`,
-  turnLimitHint: (count: number) => `每个设备密钥另限每分钟 ${count} 次。申请失败也会计次，已有凭据仍可能产生费用。`,
+  turnLimitHint: (count: number) => `每个设备密钥另限每分钟 ${count} 次。上游签发失败仍会计次，超限拒绝不计次。已有凭据仍可能产生费用。`,
   managedTURNBilling: '在 Cloudflare Billing 查看用量',
   title: '节点管理台',
   owner: '节点所有者',

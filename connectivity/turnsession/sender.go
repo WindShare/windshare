@@ -19,6 +19,7 @@ type Sender struct {
 	provider Provider
 	trace    turngrant.Trace
 	grants   *grantRegistry
+	retries  turngrant.IssuerRetries
 	full     map[p.TURNMode][]uint64
 	active   int
 	closed   bool
@@ -143,6 +144,9 @@ func (s *Sender) resolve(ctx context.Context, d p.TURNDemand) p.TURNGrants {
 	if !admitted {
 		reply.Status = p.TURNRetryLater
 		return reply
+	}
+	if len(d.ServiceIDs) == 0 {
+		request.Retries = &s.retries
 	}
 	result := s.provider.Issue(ctx, request)
 	return s.grants.publish(d, prior, result)

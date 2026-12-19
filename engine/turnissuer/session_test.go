@@ -73,14 +73,19 @@ func TestManagedRecoveryReauthorizesWithoutSpendingAnotherCredential(t *testing.
 		denied := <-requestGrants(t, other, 1)
 		close(release)
 		a, b := <-targeted, <-full
-		if attempts.Load() != 3 || denied.Status != p.TURNRetryLater || len(denied.Grants) != 0 {
+		if attempts.Load() != 3 || denied.Status != p.TURNOK || denied.Recheck.FallbackMS != 2_000 || len(denied.Grants) != 0 {
 			t.Fatal("overlapping requests must share one issuance only within the same session")
 		}
 		if len(a.Grants) != 1 || len(b.Grants) != 1 || a.Grants[0].GrantID != b.Grants[0].GrantID ||
 			a.Grants[0].GrantID == recovery.GrantID || a.Grants[0].ValidForMS != 60_000 {
 			t.Fatal("concurrent renewal did not publish exactly one fresh grant")
 		}
-		if got := <-requestGrants(t, other, 2); got.Status != p.TURNOK || attempts.Load() != 4 {
+		// A 429 without a deadline uses this session's transient retry budget.
+		if got := <-requestGrants(t, other, 2); got.Recheck.FallbackMS != 2_000 || attempts.Load() != 3 {
+			t.Fatal("duplicate full demand bypassed issuer backoff")
+		}
+		time.Sleep(2 * time.Second)
+		if got := <-requestGrants(t, other, 3); got.Status != p.TURNOK || len(got.Grants) != 1 || attempts.Load() != 4 {
 			t.Fatal("a rejected attempt poisoned recovery")
 		}
 	})

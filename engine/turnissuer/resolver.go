@@ -116,14 +116,20 @@ func (r *Resolver) discover(s source) <-chan struct{} {
 type outcome struct {
 	target     source
 	retained   bool
-	limited    bool
 	credential turngrant.Credential
+}
+
+func (o outcome) unfilled() bool {
+	return !o.retained && o.credential.ServiceID == ""
 }
 
 func (r *Resolver) Issue(ctx context.Context, request turngrant.IssueRequest) turngrant.IssueResult {
 	ctx, cancel := context.WithTimeout(ctx, issueTimeout)
 	defer cancel()
-	view := r.availability(request)
+	// A sibling can take longer than a short retry delay. Keep the selection
+	// cutoff stable so an elapsed deadline still reaches the receiver.
+	started := r.options.Now()
+	view := r.availability(request, started)
 	available, unknown := view.sources, view.unknown
 	targets := activeServices(available, unknown, request)
 	ready := readyTargets(request, targets, unknown)
@@ -147,11 +153,12 @@ func (r *Resolver) Issue(ctx context.Context, request turngrant.IssueRequest) tu
 	missingFallback := false
 	if len(ready) < len(targets) {
 		for _, probe := range r.probeUnknown(available, unknown) {
-			if r.awaitProbe(ctx, probe.target, probe.done) {
-				issue(probe.target, false)
-				if count == len(targets) {
-					break
-				}
+			if !r.awaitProbe(ctx, request, probe.target, probe.done) {
+				continue
+			}
+			issue(probe.target, false)
+			if count == len(targets) {
+				break
 			}
 		}
 		if count == len(ready) && !unknown[targets[count].ID] {
@@ -161,25 +168,25 @@ func (r *Resolver) Issue(ctx context.Context, request turngrant.IssueRequest) tu
 		}
 	}
 	wg.Wait()
-	view = r.availability(request)
+	view = r.availability(request, started)
 	// Fill newly vacant places once within the original request deadline.
-	if replacements := view.replacements(request, issued[:count]); len(replacements) > 0 {
-		count = len(slices.DeleteFunc(issued[:count], func(item outcome) bool { return item.limited }))
+	if replacements := view.replacements(request, issued[:count]); len(replacements) > 0 && ctx.Err() == nil {
+		count = len(slices.DeleteFunc(issued[:count], outcome.unfilled))
 		for _, target := range replacements {
 			issue(target, false)
 		}
 		wg.Wait()
-		view = r.availability(request)
+		view = r.availability(request, started)
 	}
 	return summarizeIssuance(request, issued[:count], view, missingFallback)
 }
 
 func (r *Resolver) issueSelected(ctx context.Context, request turngrant.IssueRequest, target source, needsProbe bool) outcome {
-	if needsProbe && !r.awaitDiscovery(ctx, target) {
+	if needsProbe && !r.awaitProbe(ctx, request, target, r.discover(target)) {
 		return outcome{target: target}
 	}
 	fetch := func() (turngrant.Credential, error) {
-		return r.issueWhenAvailable(ctx, target, request.Trace)
+		return r.fetchCredential(ctx, request, target)
 	}
 	var credential turngrant.Credential
 	var err error
@@ -190,13 +197,12 @@ func (r *Resolver) issueSelected(ctx context.Context, request turngrant.IssueReq
 	}
 	if limit, ok := errors.AsType[rateLimit](err); ok {
 		request.Trace.Event("turn_issuer_limited", target.ID, d.Fields{"kind": d.Text(target.Kind), "retry_after_ms": d.Millis(limit.until.Sub(r.options.Now()))})
-		return outcome{target: target, limited: true}
-	}
-	if err != nil {
+	} else if err != nil {
 		request.Trace.Event("turn_grant_failed", target.ID, d.Fields{"kind": d.Text(target.Kind), "role": d.Text(target.EffectiveRole()), "reason": d.Text("issuer_unavailable")})
-		return outcome{target: target}
+	} else {
+		return outcome{target: target, credential: credential}
 	}
-	return outcome{target: target, credential: credential}
+	return outcome{target: target}
 }
 
 func summarizeIssuance(request turngrant.IssueRequest, issued []outcome, view availability, missingFallback bool) turngrant.IssueResult {
@@ -262,11 +268,7 @@ func (r *Resolver) probeUnknown(available []source, unknown map[string]bool) []c
 	return probes
 }
 
-func (r *Resolver) awaitDiscovery(ctx context.Context, s source) bool {
-	return r.awaitProbe(ctx, s, r.discover(s))
-}
-
-func (r *Resolver) awaitProbe(ctx context.Context, s source, done <-chan struct{}) bool {
+func (r *Resolver) awaitProbe(ctx context.Context, request turngrant.IssueRequest, s source, done <-chan struct{}) bool {
 	if done != nil {
 		select {
 		case <-ctx.Done():
@@ -275,6 +277,12 @@ func (r *Resolver) awaitProbe(ctx context.Context, s source, done <-chan struct{
 		}
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.known[s.ID]
+	enabled, known := r.known[s.ID]
+	r.mu.Unlock()
+	// A negative capability is permanent for this share. Only an unknown
+	// capability needs another probe.
+	if !known && request.Retries != nil {
+		r.deferFailure(request, s, "discovery")
+	}
+	return enabled
 }

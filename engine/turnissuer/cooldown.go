@@ -100,7 +100,7 @@ func (v availability) replacements(request turngrant.IssueRequest, issued []outc
 	}
 	places := 0
 	for _, item := range issued {
-		if item.limited {
+		if item.unfilled() {
 			places++
 		}
 	}
@@ -114,15 +114,16 @@ func (v availability) replacements(request turngrant.IssueRequest, issued []outc
 	return candidates[:min(places, len(candidates))]
 }
 
-func (v *availability) deferIssuer(request turngrant.IssueRequest, s source, until time.Time) {
+func (v *availability) deferIssuer(request turngrant.IssueRequest, s source, until time.Time, slowProbe bool) {
 	if len(request.ServiceIDs) != 0 && !slices.Contains(request.ServiceIDs, s.ID) {
 		return
 	}
+	fallback := s.EffectiveRole() == relayconfig.RoleFallback
+	if fallback && request.Mode != p.TURNAll {
+		return
+	}
 	deadline := &v.recheck.Parallel
-	if s.EffectiveRole() == relayconfig.RoleFallback {
-		if request.Mode != p.TURNAll {
-			return
-		}
+	if fallback || slowProbe {
 		deadline = &v.recheck.Fallback
 	}
 	if deadline.IsZero() || until.Before(*deadline) {
@@ -130,29 +131,32 @@ func (v *availability) deferIssuer(request turngrant.IssueRequest, s source, unt
 	}
 }
 
-func (r *Resolver) availability(request turngrant.IssueRequest) availability {
+func (r *Resolver) availability(request turngrant.IssueRequest, now time.Time) availability {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := r.options.Now()
 	view := availability{unknown: make(map[string]bool)}
 	var pending []source
 	for _, s := range r.sources {
-		if s.origin != "" {
-			enabled, known := r.known[s.ID]
-			if !known {
-				view.unknown[s.ID] = true
-				pending = append(pending, s)
-				view.configured = true
-				continue
+		enabled, known := r.known[s.ID]
+		if s.origin != "" && known && !enabled {
+			continue
+		}
+		view.configured = true
+		// Both gates constrain a new issuance. Neither can withdraw a usable
+		// credential or make a different service eligible for an early retry.
+		if !request.CanReuse(s.ID) {
+			until, slow := request.Retries.Deferred(s.ID, request.Mode, now)
+			if window := r.cooldowns[s.ID]; window != nil && now.Before(window.until) && until.Before(window.until) {
+				until = window.until
 			}
-			if !enabled {
+			if !until.IsZero() {
+				view.deferIssuer(request, s, until, slow)
 				continue
 			}
 		}
-		view.configured = true
-		// An issuance quota cannot withdraw a credential already held by this session.
-		if window := r.cooldowns[s.ID]; window != nil && now.Before(window.until) && !request.CanReuse(s.ID) {
-			view.deferIssuer(request, s, window.until)
+		if s.origin != "" && !known {
+			view.unknown[s.ID] = true
+			pending = append(pending, s)
 			continue
 		}
 		view.sources = append(view.sources, s)
