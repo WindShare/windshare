@@ -161,6 +161,44 @@ func udpCandidateOnly(t *testing.T) func(pion.ICECandidateInit) bool {
 	}
 }
 
+// Dropping the first eight probes in both directions exhausts Pion v4.4.8's
+// default per-pair checks without relying on a particular timer cadence.
+const lostInitialProbes = 8
+
+type initialLossPacketConn struct {
+	net.PacketConn
+	probes atomic.Int32
+}
+
+func (c *initialLossPacketConn) WriteTo(payload []byte, destination net.Addr) (int, error) {
+	if stun.IsMessage(payload) && c.probes.Add(1) <= lostInitialProbes {
+		return len(payload), nil
+	}
+	return c.PacketConn.WriteTo(payload, destination)
+}
+
+func TestDirectICEConnectsAfterInitialProbeLoss(t *testing.T) {
+	var sockets []*initialLossPacketConn
+	authority := socketauthority.New(socketauthority.Config{ListenPacket: func(network, address string) (net.PacketConn, error) {
+		conn, err := net.ListenPacket(network, address)
+		if err != nil {
+			return nil, err
+		}
+		socket := &initialLossPacketConn{PacketConn: conn}
+		sockets = append(sockets, socket)
+		return socket, nil
+	}})
+	t.Cleanup(func() { _ = authority.Close() })
+	left := testConnection(t, testLease(t, authority, 1, "127.0.0.1"), nil, nil)
+	right := testConnection(t, testLease(t, authority, 2, "127.0.0.1"), nil, nil)
+	connectPayload(t, left, right, udpCandidateOnly(t))
+	for _, socket := range sockets {
+		if probes := socket.probes.Load(); probes <= lostInitialProbes {
+			t.Fatalf("expected ICE traffic after initial loss, got %d STUN packets", probes)
+		}
+	}
+}
+
 func TestSocketCarriesSTUNGatherChecksPayloadAndFreshReplacement(t *testing.T) {
 	for _, address := range []string{"127.0.0.1", "::1"} {
 		t.Run(address, func(t *testing.T) {

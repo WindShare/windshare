@@ -19,6 +19,10 @@ import (
 	"github.com/windshare/windshare/connectivity/socketauthority"
 )
 
+// Allow direct pairs to survive brief packet loss. Trickle arrivals can
+// trigger extra checks, so this budget cannot guarantee a fixed duration.
+const directICEMaxBindingRequests uint16 = 30
+
 type MappedEndpoint struct {
 	Local    netip.AddrPort
 	External netip.AddrPort
@@ -119,6 +123,7 @@ func NewPeerConnection(configuration pion.Configuration, request AttemptConfig) 
 	}
 	var settings pion.SettingEngine
 	settings.SetICEUDPMux(mux)
+	settings.SetICEMaxBindingRequests(directICEMaxBindingRequests)
 	if request.allowLoopback {
 		settings.SetIncludeLoopbackCandidate(true)
 	}
