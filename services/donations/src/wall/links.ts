@@ -12,7 +12,9 @@ const BARE_SUFFIXES = new Set([
 const AMBIGUOUS_SUFFIXES = new Set(['app', 'dev', 'io', 'me', 'net'])
 const PORT = /^:\d/
 const URL_TAIL = /^[/?#]\S*/
-const LANGUAGE_SUFFIX = /(?<=\/[a-z])#\d*(?![\w%+-])/gi
+// A standalone letter can carry a language suffix (C#12) after any separator.
+// Keep fragments on longer words (api#12) and named fragments (C#invite) intact.
+const LANGUAGE_SUFFIX = /(?<=\b[a-z])#\d*(?![\w%-])/gi
 const URL_SIGNALS = [
   // Width folding turns a prose question into '?'. Require an assignment or percent escape.
   /\?[^?#]*(?:=|%[\da-f]{2})/i,
@@ -37,7 +39,7 @@ function hasLinkContext(host: string, suffix: string, following: string): boolea
 
   const tail = URL_TAIL.exec(following)?.[0]
   if (!tail) return false
-  // Ignore the # in /C#12 at any depth without hiding later URL evidence in the same list.
+  // Only the suffix is ambiguous. The same tail can still contain a web path, query or fragment.
   const candidate = tail.replace(LANGUAGE_SUFFIX, '')
   return URL_SIGNALS.some(pattern => pattern.test(candidate))
 }

@@ -100,6 +100,17 @@ describe('public wall text', () => {
     }
   })
 
+  it.each([
+    'ASP.NET/C#12+React',
+    'ASP.NET/React+C#12',
+    'ASP.NET / C#12 + React',
+    'System.IO/React+F#8/C#12',
+    'WindShare.app？C#12写的？',
+  ])('publishes language versions in mixed lists and questions: %s', text => {
+    expect(classify(text, null)).toEqual({ kind: 'published' })
+    expect(classify(null, text)).toEqual({ kind: 'published' })
+  })
+
   it('allows questions after software names and lists without treating the next word as a query', () => {
     for (const text of [
       'WindShare.app？Mac 也能用吗', 'WindShare.app?Mac 也能用吗', 'System.IO/React？Windows 支持吗',
@@ -116,12 +127,17 @@ describe('public wall text', () => {
       'example.app?hello%20world', 'example.app?flag&ref=wall',
       'ASP.NET/React/C#12?ref=wall', 'ASP.NET/C#12/chat#invite', 'ASP.NET/C#12/report.pdf',
       'ASP.NET/React/C#12 example.org', 'ASP.NET/React/F#8 t.me/group',
+      'ASP.NET/C#12+React example.org', 'ASP.NET/React+C#12?ref=wall',
+      'ASP.NET/C#12+React#invite', 'System.IO/React+F#8/report.pdf', 'example.net/React+C#invite',
     ]) {
       const pending = { kind: 'pending_review', reason: 'url_detected' }
       expect(classify(text, null), text).toEqual(pending)
       expect(classify(null, text), text).toEqual(pending)
     }
-    for (const text of ['ASP.NET/React/C#12 a@b.org', 'WindShare.app？Mac 13812345678']) {
+    for (const text of [
+      'ASP.NET/React/C#12 a@b.org', 'WindShare.app？Mac 13812345678',
+      'ASP.NET/C#12+React a@b.org', 'WindShare.app？C#12写的？ 13812345678',
+    ]) {
       const pending = { kind: 'pending_review', reason: 'pii_detected' }
       expect(classify(text, null), text).toEqual(pending)
       expect(classify(null, text), text).toEqual(pending)
