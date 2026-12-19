@@ -17,7 +17,7 @@ func TestFullGrantFreshnessPreservesOutstandingOffer(t *testing.T) {
 	now := time.Unix(100, 0)
 	issued := 0
 	provider := issueFunc(func(_ context.Context, request turngrant.IssueRequest) turngrant.IssueResult {
-		if request.Reusable["home"] {
+		if request.CanReuse("home") {
 			return turngrant.IssueResult{Status: p.TURNOK, Retained: []string{"home"}}
 		}
 		issued++
@@ -89,7 +89,7 @@ func TestGrantExpiryDuringIssuancePreservesUsableReplies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Unix(100, 0)
 			provider := issueFunc(func(_ context.Context, r turngrant.IssueRequest) turngrant.IssueResult {
-				if !r.Reusable["home"] {
+				if !r.CanReuse("home") {
 					return turngrant.IssueResult{Status: p.TURNOK, Credentials: []turngrant.Credential{testCredential("home", now.Add(time.Minute))}}
 				}
 				now = now.Add(time.Minute)
@@ -120,7 +120,7 @@ func TestSenderLifetimeConversionKeepsOnlyExplicitStaticCredentials(t *testing.T
 	sender := NewSender(turngrant.Trace{}, provider, func() time.Time { return now })
 	defer sender.Close()
 	got := sender.resolve(t.Context(), p.TURNDemand{RequestID: 1, Mode: p.TURNAll})
-	if got.Status != p.TURNPartialRetryable || len(got.Grants) != 1 || got.Grants[0].ServiceID != "static" || got.Grants[0].ValidForMS != 0 || len(sender.issued) != 1 {
+	if got.Status != p.TURNPartialRetryable || len(got.Grants) != 1 || got.Grants[0].ServiceID != "static" || got.Grants[0].ValidForMS != 0 || len(sender.grants.issued) != 1 {
 		t.Fatal("unrepresentable lifetime reached the wire or cache")
 	}
 	now = now.Add(48 * time.Hour)

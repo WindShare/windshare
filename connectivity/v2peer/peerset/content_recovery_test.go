@@ -14,6 +14,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/content/records"
+	"github.com/windshare/windshare/core/session/peerslot"
 	"github.com/windshare/windshare/core/session/protocolsession"
 
 	"github.com/windshare/windshare/core/session"
@@ -228,6 +229,11 @@ func TestExhaustedContentRecoversWithoutThroughputGrowth(t *testing.T) {
 }
 
 func TestExhaustedTURNContentRecoversAcrossRouteBlockedFetch(t *testing.T) {
+	t.Run("direct handoff", func(t *testing.T) { testRouteBlockedTURN(t, false) })
+	t.Run("quota then detached", func(t *testing.T) { testRouteBlockedTURN(t, true) })
+}
+
+func testRouteBlockedTURN(t *testing.T, limited bool) {
 	synctest.Test(t, func(t *testing.T) {
 		sessionID := protocolsession.ProtocolSessionID{9}
 		laneSet, err := transferlanes.New(transferlanes.Config{
@@ -302,7 +308,8 @@ func TestExhaustedTURNContentRecoversAcrossRouteBlockedFetch(t *testing.T) {
 		}
 
 		origin := owner.config.Clock.Now()
-		manager.acceptService(origin, turnGrant("home"), false)
+		manager.storeGrant(origin, turnGrant("home"), false)
+		manager.step(origin, true, transferlanes.SchedulingDemand{QueuedBytes: 1}, nil)
 		synctest.Wait()
 		first := receive(t, attempts)
 		admitTURN(first, true)
@@ -346,6 +353,29 @@ func TestExhaustedTURNContentRecoversAcrossRouteBlockedFetch(t *testing.T) {
 		req := receive(t, runtime.requests)
 		if req.Mode != protocolsession.TURNAll || len(req.ServiceIDs) != 1 || req.ServiceIDs[0] != "home" {
 			t.Fatalf("unexpected TURN recovery request: %+v", req)
+		}
+		if limited {
+			wait := 6 * time.Second
+			manager.accept(owner.config.Clock.Now(), protocolsession.TURNGrants{
+				RequestID: req.RequestID, Status: protocolsession.TURNOK,
+				Recheck: protocolsession.TURNRecheck{FallbackMS: uint64(wait.Milliseconds())},
+			})
+			runtime.attach(session.LaneIdentity{ID: 100})
+			runtime.DetachLane(first.lane)
+			laneSet.Remove(transferlanes.Identity(first.lane))
+			synctest.Wait()
+			receiver.observeTURNDemand(laneSet.SchedulingDemand(), receiver.recoverContentDemand(laneSet))
+			synctest.Wait()
+			if manager.pool.Available() != peerslot.Count || len(runtime.requests) != 0 {
+				t.Fatal("cooling service retained a slot or polled early")
+			}
+			time.Sleep(wait)
+			receiver.observeTURNDemand(laneSet.SchedulingDemand(), receiver.recoverContentDemand(laneSet))
+			synctest.Wait()
+			req = receive(t, runtime.requests)
+			if len(req.ServiceIDs) != 1 || req.ServiceIDs[0] != "home" {
+				t.Fatalf("lost service identity: %+v", req)
+			}
 		}
 		replyBody, err := protocolsession.EncodeTURNGrants(protocolsession.TURNGrants{
 			RequestID: req.RequestID, HasFallback: true, Status: protocolsession.TURNOK,

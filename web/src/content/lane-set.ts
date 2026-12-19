@@ -108,6 +108,7 @@ export interface LaneSetOptions {
 }
 
 interface PendingLane {
+  readonly work?: ContentWork
   readonly routes?: BlockRouteEligibility
   readonly resolve: () => void
   readonly reject: (reason: unknown) => void
@@ -238,6 +239,15 @@ export class LaneSet {
     remainingBytes: number; remainingKnown: boolean;
   } {
     const demand = this.#admissions.demand()
+    // A read waiting for a route has not entered admission yet. Keep it
+    // visible for recovery without escalating a bare activation or a sink wait.
+    for (const { work } of this.#waiters) {
+      if (!work || !work.routes.allows('turn')) continue
+      const bytes = demandBytes(work.demand)
+      demand.queuedBytes += bytes
+      demand.queuedBlocks++
+      if (work.capacity?.readiness() === 'consumer') demand.capacityWaitingBytes += bytes
+    }
     let inFlightBytes = 0, unfinishedBytes = 0
     for (const lane of this.#lanes.values()) {
       inFlightBytes += lane.performance.pendingBytes
@@ -397,7 +407,7 @@ export class LaneSet {
     return withAbortSignals([parent, this.#admissionLifetime.signal], async signal => {
       signal.throwIfAborted()
       while (!this.#availableLanes(work.routes).some(lane => attempts.allows(lane))) {
-        await this.#awaitReplacementOrThrow(failures, attempts, work.routes, signal)
+        await this.#awaitReplacementOrThrow(failures, attempts, work, signal)
       }
       const admission = await this.#admissions.request(work, signal, lane => attempts.allows(lane))
       if (signal.aborted) { admission.close('cancelled'); throw signal.reason }
@@ -549,6 +559,7 @@ export class LaneSet {
   #waitForContentAvailability(
     routes: BlockRouteEligibility | undefined,
     signal: AbortSignal | undefined,
+    work?: ContentWork,
   ): Promise<void> {
     if (this.#closed) return Promise.reject(new Error('LaneSet is closed'))
     signal?.throwIfAborted()
@@ -557,6 +568,7 @@ export class LaneSet {
     if (available !== undefined) return Promise.resolve()
     return new Promise<void>((resolve, reject) => {
       const waiter: PendingLane = {
+        ...(work && { work }),
         ...(routes === undefined ? {} : { routes }),
         resolve,
         reject,
@@ -582,12 +594,12 @@ export class LaneSet {
   async #awaitReplacementOrThrow(
     failures: readonly unknown[],
     attempts: BlockAttempts,
-    routes: BlockRouteEligibility,
+    work: ContentWork,
     signal: AbortSignal,
   ): Promise<void> {
-    const eligible = this.#availableLanes(routes)
+    const eligible = this.#availableLanes(work.routes)
     if (!attempts.exhausted && eligible.length === 0) {
-      await this.#waitForContentAvailability(routes, signal)
+      await this.#waitForContentAvailability(work.routes, signal, work)
       return
     }
     if (eligible.some(candidate => attempts.allows(candidate))) return

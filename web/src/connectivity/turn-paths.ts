@@ -1,22 +1,18 @@
 import type { TURNTraceStage } from './diagnostics'
 import { encodeBase64Url } from '../crypto/bytes'
-import { decodeTURNGrants, encodeTURNDemand, MAX_TURN_PATHS, type TURNGrant, type TURNMode } from '../protocol/turn-control'
+import { decodeTURNGrants, encodeTURNDemand, MAX_TURN_PATHS, type TURNGrant, type TURNGrants, type TURNMode } from '../protocol/turn-control'
 import { createPeerPathIdentityValue, equalDiagnosticIdentities, type PeerPathIdentity } from '../session/identities'
 import { PeerSlotPool, type PeerSlotLease, type PeerAttemptOrdinal } from '../session/peer-slots/slots'
 import type { ReceiverSessionRuntime } from '../session/runtime'
 import type { PeerAttemptHandle } from './peer-set/contract'
 import type { PeerAdmittedLane } from './peer-failure'
-import { TURNDeliveryPressure, type TURNContentDemand } from './turn-demand'
+import { canRecover, TURNDeliveryPressure, type TURNContentDemand, type TURNNeed } from './turn-demand'
+import { backoff, ReceivedTURNGrant, TURNRequestPlan, type FullRequest, type Retry } from './turn-requests'
 
-const BACKOFF_MS = [2000, 10_000, 30_000] as const
 const RESPONSE_MS = 8000
 const SETTLING_MS = 2000
-const MAXIMUM_TTL_MS = 86_400_000n
-const REFRESH_MARGIN_MS = 30_000
 
-interface Retry { failures: number; due: number }
-interface FullRequest extends Retry { mode: TURNMode; complete: boolean }
-interface Request { mode: TURNMode; owner: Service | FullRequest; until: number; cancel: AbortController }
+interface Request { mode: TURNMode; owner: Service | FullRequest; sent: number; cancel: AbortController }
 interface Leg {
   slot?: PeerSlotLease
   identity?: PeerPathIdentity
@@ -27,18 +23,27 @@ interface Leg {
   awaitingDelivery?: boolean
   refresh: number
 }
-interface Service extends Retry { id: string; current: Leg; replacement?: Leg; work?: Promise<void> }
+interface Service extends Retry {
+  readonly id: string
+  readonly role: TURNGrant['role']
+  recheck: number
+  grant?: ReceivedTURNGrant
+  current: Leg
+  replacement?: Leg
+  work?: Promise<void>
+}
 interface Options {
   session: Pick<ReceiverSessionRuntime, 'subscribeTURNControls' | 'sendTURNControl' | 'availableLaneIds' | 'laneEpoch' | 'retireLaneIfCovered'>
   slots: PeerSlotPool
   now(): number
+  demand(): TURNContentDemand
   identity(): Uint8Array
   hasDelivered(lane: PeerAdmittedLane): boolean
   start(grant: TURNGrant, identity: PeerPathIdentity, ordinal: PeerAttemptOrdinal): PeerAttemptHandle
   release(lane: PeerAdmittedLane, retirement?: Promise<void>): Promise<void>
   trace?(
     stage: TURNTraceStage,
-    detail: { serviceId?: string; grantId?: string; status?: string; mode?: string; reason?: 'owner_closed' | 'lane_lost' },
+    detail: { parallelRecheckMs?: number; fallbackRecheckMs?: number; serviceId?: string; grantId?: string; status?: string; mode?: string; reason?: 'owner_closed' | 'lane_lost' },
     path?: PeerPathIdentity,
     lane?: PeerAdmittedLane,
   ): void
@@ -51,6 +56,7 @@ function sameLane(a: PeerAdmittedLane | undefined, b: PeerAdmittedLane): boolean
 function closeSlot(leg: Leg): void {
   leg.slot?.close()
   delete leg.slot
+  delete leg.identity
 }
 
 export class TURNPaths {
@@ -61,7 +67,7 @@ export class TURNPaths {
   readonly #pressure = new TURNDeliveryPressure()
   #unsubscribe: (() => void) | undefined
   #next = 0n
-  #full: FullRequest | undefined
+  #plan = new TURNRequestPlan()
   #disabled = false
   #resetting: Promise<void> | undefined
   settlingUntil = 0
@@ -77,22 +83,55 @@ export class TURNPaths {
   step(demand: TURNContentDemand): void {
     if (this.#disabled || this.#resetting) return
     const now = this.#options.now()
-    for (const [id, request] of this.#requests) {
-      if (now < request.until) continue
-      this.#requests.delete(id)
-      request.cancel.abort()
-      this.#retry(request.owner)
-    }
+    const activation = this.#services
+    this.#expireRequests(now)
+    if (this.#services !== activation) return
     this.#observeDeliveries()
-    const mode = this.#pressure.observe(now, demand)
+    const need = this.#pressure.evaluate(now, demand)
+    const mode = this.#plan.next(need, now)
     if ((!mode && !this.#services.size) || !this.#options.session.availableLaneIds().length) return
-    if (mode && this.#hasRoom()) this.#considerFull(mode, now)
-    if (demand.unfinishedBytes === 0 && demand.networkWaitingBytes === 0) return
+    // Detached services claim open places first. Discovery can still run
+    // alongside live renewals, which have a predecessor to protect.
     for (const service of this.#services.values()) {
-      if (!service.work && now >= service.due && (!service.current.lane || now >= service.current.refresh)) {
-        this.#request('all', service)
-      }
+      if (!service.current.slot) this.#maintain(service, now, need)
     }
+    if (mode && this.#hasRoom()) this.#considerFull(mode)
+    for (const service of this.#services.values()) {
+      if (service.current.slot) this.#maintain(service, now, need)
+    }
+  }
+
+  #maintain(service: Service, now: number, need: TURNNeed): void {
+    if (service.work) return
+    const leg = service.current
+    if (leg.lane) {
+      if (now < leg.refresh) return
+      // A lane can become unavailable before its detach callback. It no longer
+      // qualifies for renewal, but may still have a useful replacement.
+      if (!canRecover(need, service.role) && !this.#available(leg.lane)) return
+    } else if (!this.#canAttach(service, now, need)) return
+
+    if (!need.networkWork || now < service.recheck || now < service.due) return
+    const grant = service.grant?.at(now)
+    delete service.grant
+    if (grant) this.#connectService(service, grant, now)
+    else this.#request(service)
+  }
+
+  #canAttach(service: Service, now: number, need: TURNNeed): boolean {
+    if (now < service.recheck) {
+      this.#releaseCoolingService(service)
+      return false
+    }
+    if (!canRecover(need, service.role)) {
+      if (service.role === 'fallback') closeSlot(service.current)
+      return false
+    }
+    return !!service.current.slot || (this.#hasRoom() && !this.#pendingFull())
+  }
+
+  #pendingFull(): boolean {
+    return [...this.#requests.values()].some(({ owner }) => !('id' in owner))
   }
 
   #observeDeliveries(): void {
@@ -105,21 +144,20 @@ export class TURNPaths {
     }
   }
 
-  #considerFull(mode: TURNMode, now: number): void {
-    if (this.#full?.mode === 'all' && mode === 'parallel') return
-    if ([...this.#requests.values()].some((request) => !('id' in request.owner))) return
-    // A quiet fallback must still be reachable after the parallel issuers exhausted their retries.
-    if (this.#full?.mode !== mode) this.#full = { mode, complete: false, failures: 0, due: 0 }
-    if (!this.#full.complete && now >= this.#full.due) this.#request(mode)
+  #considerFull(mode: TURNMode): void {
+    if ([...this.#requests.values()].some(({ owner }) => !('id' in owner) || !owner.current.slot)) return
+    this.#request(this.#plan.begin(mode))
   }
 
-  #request(mode: TURNMode, service?: Service): void {
-    const owner = service ?? this.#full
-    if (!owner || [...this.#requests.values()].some((r) => r.owner === owner)) return
+  #request(owner: Service | FullRequest): void {
+    const service = 'id' in owner ? owner : undefined
+    const mode = 'mode' in owner ? owner.mode : 'all'
+    if ([...this.#requests.values()].some((r) => r.owner === owner)) return
     this.#unsubscribe ??= this.#options.session.subscribeTURNControls((body) => this.#accept(body))
     const id = ++this.#next
     const cancel = new AbortController()
-    this.#requests.set(id, { mode, owner, until: this.#options.now() + RESPONSE_MS, cancel })
+    const request = { mode, owner, sent: this.#options.now(), cancel }
+    this.#requests.set(id, request)
     this.#options.trace?.(service ? 'turn_refresh_requested' : 'turn_demand_sent', {
       mode, ...(service && { serviceId: service.id }), ...(service?.current.grantId && { grantId: service.current.grantId }),
     }, service?.current.identity, service?.current.lane)
@@ -127,61 +165,115 @@ export class TURNPaths {
     void this.#options.session.sendTURNControl(encodeTURNDemand({
       requestId: id, mode, serviceIds: service ? [service.id] : [],
     }), { signal: cancel.signal }).catch(() => {
-      if (this.#requests.delete(id)) this.#retry(owner)
+      if (this.#requests.delete(id)) this.#missed(request, 'send_failed')
     })
+  }
+
+  #expireRequests(now: number): void {
+    for (const [id, request] of this.#requests) {
+      if (now - request.sent < RESPONSE_MS) continue
+      this.#requests.delete(id)
+      request.cancel.abort()
+      this.#missed(request, 'timeout')
+    }
+  }
+
+  #missed({ owner, mode, sent }: Request, status: 'timeout' | 'send_failed'): void {
+    if ('id' in owner) this.#retry(owner)
+    else if (this.#plan[mode] === owner) this.#plan.missed(mode, sent, this.#options.now())
+    this.#options.trace?.('turn_request_missed', { mode, status, ...('id' in owner && { serviceId: owner.id }) })
   }
 
   #accept(body: Uint8Array): void {
     const grants = decodeTURNGrants(body)
     const request = this.#requests.get(grants.requestId)
     if (!request) return
-    this.#requests.delete(grants.requestId)
-    const activation = this.#services
     const owner = request.owner
     const service = 'id' in owner ? owner : undefined
     const targetedGrant = service && grants.grants.find((grant) => grant.serviceId === service.id)
+    this.#traceResponse(grants, request, service, targetedGrant)
+    // Keep the recheck claimed while observers can resample demand or reset the activation.
+    if (!this.#requests.delete(grants.requestId)) return
+    this.#applyResponse(grants, owner, targetedGrant)
+  }
+
+  #traceResponse(grants: TURNGrants, request: Request, service?: Service, targetedGrant?: TURNGrant): void {
     this.#options.trace?.('turn_grants_received', {
-      status: grants.status, mode: request.mode, ...(service && { serviceId: service.id }),
+      status: grants.status, mode: request.mode,
+      ...(grants.recheck.parallelMs > 0n && { parallelRecheckMs: Number(grants.recheck.parallelMs) }),
+      ...(grants.recheck.fallbackMs > 0n && { fallbackRecheckMs: Number(grants.recheck.fallbackMs) }),
+      ...(service && { serviceId: service.id }),
       ...(targetedGrant && { grantId: encodeBase64Url(targetedGrant.grantId) }),
     }, service?.current.identity, service?.current.lane)
-    // A stronger request in this activation can still use these grants; a new activation cannot.
-    if (this.#services !== activation) return
+  }
+
+  #applyResponse(grants: TURNGrants, owner: Service | FullRequest, targetedGrant?: TURNGrant): void {
     if (grants.status === 'unconfigured') {
       this.#disabled = true
       this.#abortRequests()
       return
     }
-    if (grants.status === 'retry_later') {
-      this.#retry(owner)
+    const now = this.#options.now()
+    // An asynchronous reply may race a route change between throughput ticks.
+    const need = grants.grants.length && this.#options.session.availableLaneIds().length
+      ? this.#pressure.evaluate(now, this.#options.demand()) : undefined
+    if ('id' in owner) {
+      if (targetedGrant) this.#storeGrant(owner, targetedGrant, now, need)
+      else this.#deferService(owner, grants)
       return
     }
-    if (service) {
-      if (targetedGrant) this.#connectService(service, targetedGrant)
-      else this.#retry(service)
-      return
-    }
-    this.#admitNewServices(activation, grants.grants)
-    if (grants.status === 'partial_retryable') this.#retry(owner)
-    else if (!('id' in owner)) owner.complete = true
+    this.#plan.observe(owner.mode, now, grants)
+    this.#admitNewServices(this.#services, grants.grants, now, need)
   }
 
-  #admitNewServices(activation: Map<string, Service>, grants: readonly TURNGrant[]): void {
+  #storeGrant(service: Service, grant: TURNGrant, now: number, need: TURNNeed | undefined): void {
+    service.recheck = 0
+    service.grant = new ReceivedTURNGrant(grant, now)
+    if (need) this.#maintain(service, now, need)
+    if (service.grant) this.#options.trace?.('turn_grant_deferred', {
+      serviceId: service.id, grantId: encodeBase64Url(grant.grantId), mode: need?.recovery ?? 'none',
+    })
+  }
+
+  #deferService(service: Service, grants: TURNGrants): void {
+    const delay = Math.max(Number(grants.recheck.parallelMs), Number(grants.recheck.fallbackMs))
+    if (delay === 0) {
+      this.#retry(service)
+      return
+    }
+    // A detached fallback can lose its outstanding claim before it owns
+    // a slot. Extending the same cooldown must not restart discovery.
+    if (!service.current.slot && service.recheck === 0) this.#plan.backfill()
+    service.recheck = this.#options.now() + delay
+    this.#releaseCoolingService(service)
+  }
+
+  #admitNewServices(activation: Map<string, Service>, grants: readonly TURNGrant[], now: number, need: TURNNeed | undefined): void {
     for (const grant of grants) {
       if (this.#services !== activation) return
       if (this.#services.has(grant.serviceId)) continue
       if (!this.#hasRoom()) break
-      const service: Service = { id: grant.serviceId, current: { refresh: Infinity }, failures: 0, due: 0 }
+      const service: Service = { id: grant.serviceId, role: grant.role, recheck: 0, current: { refresh: Infinity }, failures: 0, due: 0 }
       this.#services.set(service.id, service)
-      this.#connectService(service, grant)
+      this.#storeGrant(service, grant, now, need)
     }
   }
 
+  #releaseCoolingService(service: Service): void {
+    if (!service.current.slot || service.current.lane || service.work || this.#options.now() >= service.recheck) return
+    closeSlot(service.current)
+    this.#plan.backfill()
+  }
+
   #hasRoom(): boolean {
-    let occupied = 0
+    let occupied = 0, claiming = 0
     for (const service of this.#services.values()) {
-      if (!this.#exhausted(service)) occupied++
+      if (service.current.slot || service.work) occupied++
     }
-    return occupied < MAX_TURN_PATHS
+    for (const { owner } of this.#requests.values()) {
+      if ('id' in owner && !owner.current.slot && !owner.work) claiming++
+    }
+    return occupied + claiming < MAX_TURN_PATHS && this.#options.slots.available > claiming
   }
 
   #exhausted(service: Service): boolean {
@@ -189,12 +281,11 @@ export class TURNPaths {
       (!service.current.lane || !this.#available(service.current.lane))
   }
 
-  #connectService(service: Service, grant: TURNGrant): void {
-    if (service.work) return
+  #connectService(service: Service, grant: TURNGrant, now: number): void {
     let finish!: () => void
     // Both starting a peer and withdrawing the previous lane can synchronously end the activation.
     service.work = new Promise<void>(resolve => { finish = resolve })
-    void this.#connect(service, grant).catch(() => this.#retry(service)).finally(() => {
+    void this.#connect(service, grant, now).catch(() => this.#retry(service)).finally(() => {
       delete service.work
       if (this.#services.get(service.id) === service && this.#exhausted(service)) closeSlot(service.current)
       finish()
@@ -206,9 +297,11 @@ export class TURNPaths {
       this.#options.session.laneEpoch(lane.laneId) === lane.laneEpoch
   }
 
-  async #connect(service: Service, grant: TURNGrant): Promise<void> {
+  async #connect(service: Service, grant: TURNGrant, now: number): Promise<void> {
     const old = service.current
     const predecessor = old.lane
+    // Waiting for the previous lane to drain must not extend the issuer's deadline.
+    const refresh = grant.renewAfterMs === 0n ? Infinity : now + Number(grant.renewAfterMs)
     const retirement = predecessor && this.#options.session.retireLaneIfCovered(predecessor)
     const leg: Leg = predecessor && !retirement ? { refresh: Infinity } : old
     if (leg !== old) service.replacement = leg
@@ -226,8 +319,7 @@ export class TURNPaths {
       const identity = this.#identities.get(ordinal.peerSlot) ?? createPeerPathIdentityValue(this.#options.identity())
       this.#identities.set(ordinal.peerSlot, identity)
       leg.identity = identity
-      const ttl = Number(grant.validForMs > MAXIMUM_TTL_MS ? MAXIMUM_TTL_MS : grant.validForMs)
-      leg.refresh = ttl === 0 ? Infinity : this.#options.now() + ttl - Math.min(REFRESH_MARGIN_MS, ttl / 4)
+      leg.refresh = refresh
       leg.handle = this.#options.start(grant, identity, ordinal)
       const result = await leg.handle.result
       if (result.type !== 'admitted') throw new Error('TURN negotiation ended before admission')
@@ -288,6 +380,7 @@ export class TURNPaths {
         if (!leg?.identity || !equalDiagnosticIdentities(leg.identity, path)) continue
         if (sameLane(leg.lane, lane)) {
           this.#closeLane(service, leg, lane, 'lane_lost')
+          this.#releaseCoolingService(service)
           this.#retry(service)
         } else if (leg.handle) {
           leg.detachedDuringAdmission = lane
@@ -296,19 +389,13 @@ export class TURNPaths {
     }
   }
 
-  #retry(retry: Service | FullRequest): void {
-    const service = 'id' in retry ? retry : undefined
-    if (service ? this.#services.get(service.id) !== retry : this.#full !== retry) return
-    retry.due = this.#options.now() + (BACKOFF_MS[retry.failures++] ?? Infinity)
-    if (service) {
-      // A failure while the current lane stays live belongs to its refresh or replacement;
-      // delivery on the outgoing lane must not forgive that backoff.
-      if (service.current.lane) delete service.current.awaitingDelivery
-      if (this.#exhausted(service)) {
-        // Keep the exhausted service in the activation, so another full grant cannot restart its retry budget.
-        closeSlot(service.current)
-      }
-    }
+  #retry(service: Service): void {
+    if (this.#services.get(service.id) !== service) return
+    backoff(service, this.#options.now())
+    // Delivery on the outgoing lane must not forgive a failed replacement.
+    if (service.current.lane) delete service.current.awaitingDelivery
+    // Keep exhausted services in this activation so full replies cannot restart them.
+    if (this.#exhausted(service)) closeSlot(service.current)
   }
 
   #closeLane(service: Service, leg: Leg, lane: PeerAdmittedLane, reason: 'owner_closed' | 'lane_lost'): void {
@@ -349,7 +436,7 @@ export class TURNPaths {
     this.#unsubscribe?.()
     this.#unsubscribe = undefined
     this.#pressure.reset()
-    this.#full = undefined
+    this.#plan = new TURNRequestPlan()
     this.settlingUntil = 0
     if (!services.length) return Promise.resolve()
     this.#resetting = Promise.resolve().then(async () => {

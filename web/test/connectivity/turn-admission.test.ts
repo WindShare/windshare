@@ -118,6 +118,7 @@ function createFakeSession(seed: number) {
         requestId: request.requestId,
         status: 'ok',
         hasFallback: false,
+        recheck: { parallelMs: 0n, fallbackMs: 0n },
         grants: serviceIds.map((serviceId) => ({
           serviceId,
           grantId: new Uint8Array(16).fill(++nextGrantByte),
@@ -125,6 +126,7 @@ function createFakeSession(seed: number) {
           username: 'u',
           password: 'p',
           validForMs: 60_000n,
+          renewAfterMs: 45_000n, role: 'parallel',
         })),
       }))
     },

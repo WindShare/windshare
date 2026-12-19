@@ -99,8 +99,9 @@ impl AccessObject {
         let mut store = CloudflareAccessStore::new(db, None);
         match route {
             Management::Session => reply(&json!({"authenticated": true}), 200),
-            Management::TurnStatus => Self::turn_status(db),
-            Management::TurnToggle => Self::toggle_turn(db, body),
+            Management::TurnStatus => Self::turn_status(db, now),
+            Management::TurnToggle => Self::toggle_turn(db, body, now),
+            Management::TurnLimits => Self::set_turn_limits(db, body, now),
             Management::Logout => Self::logout(db, req),
             Management::Credentials => finish(access::list_active_credentials(&store), |value| {
                 reply(&value, 200)

@@ -28,7 +28,7 @@ func TestDemandOnlySpendsFallbackOnUndersuppliedContent(t *testing.T) {
 			var mode p.TURNMode
 			for i := 0; i <= 5; i++ {
 				s.UsefulBytes = uint64(i) * tc.speed
-				mode = d.Observe(origin.Add(time.Duration(i)*time.Second), s)
+				mode = d.Observe(origin.Add(time.Duration(i)*time.Second), s).Discovery
 			}
 			if mode != tc.want {
 				t.Fatalf("got %v want %v", mode, tc.want)
@@ -37,7 +37,7 @@ func TestDemandOnlySpendsFallbackOnUndersuppliedContent(t *testing.T) {
 	}
 	var d Demand
 	short := lanes.SchedulingDemand{NetworkWaitingBytes: 1, RemainingBytes: 1 << 20}
-	if d.Observe(origin, short) != 0 || d.Observe(origin.Add(2*time.Second), short) != 0 {
+	if d.Observe(origin, short).Discovery != 0 || d.Observe(origin.Add(2*time.Second), short).Discovery != 0 {
 		t.Fatal("short download issued TURN")
 	}
 }
@@ -54,7 +54,7 @@ func TestDemandAveragesDeliveredBlocksAcrossSamplingTicks(t *testing.T) {
 		if tick >= 5 {
 			want = p.TURNAll
 		}
-		if got := d.Observe(origin.Add(time.Duration(tick)*time.Second), s); got != want {
+		if got := d.Observe(origin.Add(time.Duration(tick)*time.Second), s).Discovery; got != want {
 			t.Fatalf("at %ds: got %v, want %v", tick, got, want)
 		}
 	}
@@ -68,7 +68,7 @@ func TestDemandUsesElapsedPressureTimeAndIndependentStallClock(t *testing.T) {
 	observe := func(elapsed time.Duration, useful uint64, want p.TURNMode) {
 		t.Helper()
 		s.UsefulBytes = useful
-		if got := d.Observe(origin.Add(elapsed), s); got != want {
+		if got := d.Observe(origin.Add(elapsed), s).Discovery; got != want {
 			t.Fatalf("at %s with %d bytes: got %v, want %v", elapsed, useful, got, want)
 		}
 	}

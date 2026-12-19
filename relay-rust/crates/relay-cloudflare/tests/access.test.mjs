@@ -63,7 +63,8 @@ function options(ownerPassword = password, consoleOrigin = origin, relayOrigin =
         namespace_id: relayBursts.namespace_id, simple: { ...relayBursts.simple, limit: burst },
       } },
       bindings: { OWNER_PASSWORD: ownerPassword, CONSOLE_ORIGIN: consoleOrigin, RELAY_URL: relayOrigin, FRONTEND_URL: relayOrigin,
-        ...(turn ? { TURN_KEY: JSON.stringify({key_id:'fixture',api_token:'test-token'}) } : {}) },
+        ...(turn ? { TURN_KEY: JSON.stringify({key_id:'fixture',api_token:'test-token'}) } : {}),
+        ...(turn && faults ? { TURN_TEST_TIME: Date.UTC(2035, 0, 1, 12, 30) } : {}) },
       ...(turn ? { outboundService: turn } : {}),
       durableObjects: { SHARES: { className: 'ShareRelayObject', useSQLite: true },
         ACCESS: { className: 'AccessObject', useSQLite: true } } },
@@ -136,9 +137,11 @@ test('edge rejects malformed credentials and isolates TURN, console and logout b
   assert.equal((await read()).status, 200);
   assert.equal((await read()).status, 429);
   assert.equal((await relay.fetch(origin + '/api/turn/status', { headers: session })).status, 429);
-  assert.equal((await relay.fetch(origin + '/api/turn/toggle', {
-    method: 'POST', headers: { ...session, Origin: origin, 'Content-Type': 'application/json' }, body: '{}',
-  })).status, 429);
+  for (const action of ['toggle', 'limits']) {
+    assert.equal((await relay.fetch(origin + '/api/turn/' + action, {
+      method: 'POST', headers: { ...session, Origin: origin, 'Content-Type': 'application/json' }, body: '{}',
+    })).status, 429);
+  }
   const logout = () => relay.fetch(origin + '/api/logout', {
     method: 'POST', headers: { ...session, Origin: origin, 'Content-Type': 'application/json' }, body: '{}',
   });
@@ -153,6 +156,7 @@ test('edge rejects malformed credentials and isolates TURN, console and logout b
       ['console', 'admin_session', 1],
       ['console', 'turn_status', 1],
       ['console', 'turn_toggle', 1],
+      ['console', 'turn_limits', 1],
       ['logout', 'admin_logout', 1],
     ]);
   });
@@ -638,7 +642,7 @@ test('failed termination batches preserve retry responsibility without starving 
   } finally { await mf.dispose(); }
 });
 
-test('managed TURN authorizes read-only, pauses new grants and bounds issuance per credential', { timeout: 30_000 }, async t => {
+test('managed TURN reserves durable attempts across devices and pauses only new grants', { timeout: 30_000 }, async t => {
   const relayOrigin = 'https://127.0.0.1';
   const urls = ['turn:localhost:3478', 'turns:localhost:443?transport=tcp'];
   const grant = { urls, username: 'guest', password: 'ephemeral', ttl_seconds: 1800 };
@@ -649,7 +653,7 @@ test('managed TURN authorizes read-only, pauses new grants and bounds issuance p
     { urls: [...urls, 'turn:bad@example.org'], username: grant.username, credential: grant.password },
   ];
   let upstream = 0;
-  const mf = new Miniflare(options(password, origin, relayOrigin, true, async request => {
+  const configuration = options(password, origin, relayOrigin, true, async request => {
     assert.equal(request.url, 'https://rtc.live.cloudflare.com/v1/turn/keys/fixture/credentials/generate-ice-servers');
     assert.equal(request.headers.get('authorization'), 'Bearer test-token');
     assert.deepEqual(await request.json(), { ttl: 1800 });
@@ -667,10 +671,11 @@ test('managed TURN authorizes read-only, pauses new grants and bounds issuance p
       }), { status: 201 });
     }
     return Response.json({ iceServers }, { status: 201 });
-  }));
+  });
+  const mf = new Miniflare(configuration);
   t.after(() => mf.dispose());
-  const edge = await mf.getWorker('relay');
-  const ui = await mf.getWorker('console');
+  let edge = await mf.getWorker('relay');
+  let ui = await mf.getWorker('console');
   let cookie = '';
   const admin = (path, body) => ui.fetch(origin + '/api/' + path, {
     method: body ? 'POST' : 'GET',
@@ -686,8 +691,11 @@ test('managed TURN authorizes read-only, pauses new grants and bounds issuance p
     assert.deepEqual(await response.json(), { error });
   };
   const discovery = async () => (await (await edge.fetch(relayOrigin + '/.well-known/windshare')).json()).managed_turn;
-  const authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
+  let authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
   const changes = async () => (await authority.fetch('https://internal/__test/changes')).json();
+  const status = async () => (await admin('turn/status')).json();
+  const limits = { hourly: 21, daily: 22 };
+  assert.equal((await admin('turn/limits', limits)).status, 401);
   assert.equal(await discovery(), true);
   const empty = await changes();
   await refusal('invalid', 403, 'access_denied');
@@ -708,7 +716,10 @@ test('managed TURN authorizes read-only, pauses new grants and bounds issuance p
   assert.equal(upstream, 0);
 
   assert.equal((await admin('turn/toggle', { enabled: true })).status, 200);
-  const before = await changes();
+  for (const invalid of [{}, { daily: null }, { monthly: 1 }, { hourly: 0, daily: 1 }, { hourly: 1, daily: -1 }, { hourly: 0.5, daily: 1 }]) {
+    assert.equal((await admin('turn/limits', invalid)).status, 400);
+  }
+  assert.equal((await admin('turn/limits', limits)).status, 200);
   await refusal(key, 503, 'turn_unavailable');
   for (let i = 1; i < 20; i++) {
     const response = await issue(key);
@@ -716,11 +727,44 @@ test('managed TURN authorizes read-only, pauses new grants and bounds issuance p
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.deepEqual(await response.json(), grant);
   }
+  // Recreate the Worker and both object instances with the same SQLite storage.
+  await mf.setOptions(configuration);
+  edge = await mf.getWorker('relay');
+  ui = await mf.getWorker('console');
+  authority = (await mf.getBindings('relay')).ACCESS.getByName('authority');
+  assert.deepEqual(await status(), { enabled: true, limits, device_per_minute: 20, used: { hourly: 20, daily: 20 } });
+  const before = await changes();
   const limited = await issue(key);
   assert.equal(limited.status, 429);
-  assert.equal(limited.headers.get('retry-after'), '60');
+  const delay = (await limited.json()).retry_after_ms;
+  assert.equal(delay, 60_000);
+  assert.equal(Number(limited.headers.get('retry-after')), Math.ceil(delay / 1000));
   assert.deepEqual(await changes(), before);
   assert.equal(upstream, 20);
+
+  const other = (await (await admin('credentials', { name: 'second device' })).json()).configuration.access_key;
+  const responses = await Promise.all([issue(other), issue(other)]);
+  assert.deepEqual(responses.map(r => r.status).sort(), [200, 429]);
+  const hourly = responses.find(r => r.status === 429);
+  assert.equal(hourly.headers.get('retry-after'), '60');
+  assert.equal((await hourly.json()).retry_after_ms, 60_000);
+  assert.equal(upstream, 21);
+  assert.equal((await admin('turn/toggle', { enabled: false })).status, 200);
+  assert.equal((await admin('turn/toggle', { enabled: true })).status, 200);
+  assert.equal((await issue(other)).status, 429);
+  assert.equal((await admin('turn/limits', { daily: 21 })).status, 200);
+  const updated = await (await admin('turn/limits', { hourly: 23 })).json();
+  assert.deepEqual(updated.limits, { hourly: 23, daily: 21 });
+  assert.deepEqual(updated.used, { hourly: 21, daily: 21 });
+  assert.equal((await issue(other)).status, 429);
+  assert.equal((await admin('turn/limits', { daily: 22 })).status, 200);
+  assert.equal((await issue(other)).status, 200);
+  const daily = await issue(other);
+  assert.equal(daily.status, 429);
+  assert.equal(daily.headers.get('retry-after'), '60');
+  assert.equal((await daily.json()).retry_after_ms, 60_000);
+  assert.deepEqual((await status()).used, { hourly: 22, daily: 22 });
+  assert.equal(upstream, 22);
 
   assert.equal((await admin('credentials/revoke', { credential_id: created.credential.credential_id, terminate_shares: false })).status, 200);
   await refusal(key, 403, 'access_denied');

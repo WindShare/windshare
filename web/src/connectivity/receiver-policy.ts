@@ -205,6 +205,7 @@ export class ReceiverConnectivity {
     const clock = this.#peerRecoveryOptions.clock ?? browserPeerRecoveryClock
     this.#turn = new TURNPaths({
       session: this.#session, slots: this.#slots, now: () => clock.now(),
+      demand: () => this.#lanes.schedulingDemand(),
       identity: () => createPeerPathIdentity(this.#randomBytes),
       hasDelivered: lane => this.#lanes.hasDelivered(lane.laneId, lane.laneEpoch),
       start: (grant, identity, ordinal) => new BrowserPeerAttemptExecutor({

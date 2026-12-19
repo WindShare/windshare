@@ -28,7 +28,7 @@ export const BROWSER_CONNECTIVITY_ATTEMPT_STAGES = Object.freeze([
   'failed',
 ] as const)
 
-export const TURN_TRACE_STAGES = ['turn_demand_sent', 'turn_grants_received', 'turn_refresh_requested', 'turn_path_admitted', 'turn_path_closed'] as const
+export const TURN_TRACE_STAGES = ['turn_demand_sent', 'turn_request_missed', 'turn_grants_received', 'turn_grant_deferred', 'turn_refresh_requested', 'turn_path_admitted', 'turn_path_closed'] as const
 export type TURNTraceStage = typeof TURN_TRACE_STAGES[number]
 
 export const BROWSER_CONNECTIVITY_RECOVERY_STAGES = Object.freeze([
@@ -197,6 +197,8 @@ type TURNTraceEvent = Readonly<{
   eventName: 'peer_recovery'
   correlation: ProtocolCorrelation & Readonly<{ protocolSessionId: ProtocolSessionIdentity }>
   stage: TURNTraceStage
+  parallelRecheckMs?: number
+  fallbackRecheckMs?: number
   serviceId?: string
   grantId?: string
   status?: string

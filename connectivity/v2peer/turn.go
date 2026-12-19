@@ -2,6 +2,7 @@ package v2peer
 
 import (
 	"context"
+	"errors"
 
 	"github.com/windshare/windshare/connectivity/iceconfig"
 	"github.com/windshare/windshare/connectivity/nativepeer"
@@ -44,6 +45,24 @@ func (a *peerAttempt) openTURN(ctx context.Context, request nativepeer.AttemptRe
 	}
 	return a.config.factory.turnPeers(ctx, request, g)
 }
+
+func (handler *senderHandler) observeTURNNegotiation(a *peerAttempt, result error) {
+	// Preparation also owns the wait for local capacity. Only a failed
+	// connection or expiry during ICE checking implicates the credential.
+	id := a.config.offer.TURNGrantID
+	if a.admitted() {
+		handler.turn.RecordNegotiation(id, true)
+		return
+	}
+	if a.phases.admissionBegan() || a.operationCancelRequested.Load() {
+		return
+	}
+	phase, _ := a.phases.expiredNegotiationPhase()
+	if errors.Is(result, errPeerConnectionFailed) || (phase == PeerAttemptPhaseChecking && errors.Is(result, ErrPeerNegotiationTimeout)) {
+		handler.turn.RecordNegotiation(id, false)
+	}
+}
+
 func (f *ReceiverFactory) StartTURNBinding(ctx context.Context, signaling ReceiverSignaling, lanes ReceiverLaneSession, binding v2signal.Binding, g p.TURNGrant) (*ReceiverAttempt, error) {
 	if f == nil || binding.Purpose != v2signal.TURNRelay || !g.Valid() {
 		return nil, ErrConfig

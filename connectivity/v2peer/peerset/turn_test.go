@@ -28,6 +28,7 @@ type turnTestRuntime struct {
 	handler  func(context.Context, []byte) error
 }
 
+func (r *turnTestRuntime) HasUsableLanes() bool                                        { return true }
 func (r *turnTestRuntime) SetTURNControlHandler(h func(context.Context, []byte) error) { r.handler = h }
 func (r *turnTestRuntime) SendTURNControl(_ context.Context, body []byte) error {
 	demand, err := p.DecodeTURNDemand(body)
@@ -173,8 +174,17 @@ func turnGrant(id string) p.TURNGrant {
 	return grant
 }
 
+// Lane lifecycle tests exercise handoff independently of the scheduling clock.
+func (f *turnFixture) connect(grant p.TURNGrant, refresh bool) {
+	f.t.Helper()
+	f.manager.storeGrant(f.origin, grant, refresh)
+	if !f.manager.activateGrant(f.origin, f.manager.services[grant.ServiceID]) {
+		f.t.Fatal("unusable fixture grant")
+	}
+}
+
 func (f *turnFixture) start(refresh bool) *testTURNAttempt {
-	f.manager.acceptService(f.origin, turnGrant("home"), refresh)
+	f.connect(turnGrant("home"), refresh)
 	synctest.Wait()
 	return receive(f.t, f.attempts)
 }
@@ -184,6 +194,8 @@ func (f *turnFixture) admit(a *testTURNAttempt) {
 	synctest.Wait()
 }
 func (f *turnFixture) step(elapsed time.Duration, demand lanes.SchedulingDemand, failed ...lanes.Identity) {
+	// The control handler timestamps grant arrival on this same virtual clock.
+	time.Sleep(elapsed - time.Since(f.origin))
 	f.manager.step(f.origin.Add(elapsed), true, demand, failed)
 	synctest.Wait()
 }
@@ -200,6 +212,11 @@ func (f *turnFixture) reply(d p.TURNDemand, status p.TURNStatus, services ...str
 	for _, id := range services {
 		response.Grants = append(response.Grants, turnGrant(id))
 	}
+	f.respond(response)
+}
+
+func (f *turnFixture) respond(response p.TURNGrants) {
+	f.t.Helper()
 	body, err := p.EncodeTURNGrants(response)
 	if err != nil {
 		f.t.Fatal(err)
@@ -461,8 +478,8 @@ func TestStalledLastTURNChannelDetachesWhenRecoveryBlocked(t *testing.T) {
 	t.Run("disabled TURN detaches stalled lane but preserves healthy lane", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			f := newTURNFixture(t)
-			f.manager.acceptService(f.origin, turnGrant("stalled"), false)
-			f.manager.acceptService(f.origin, turnGrant("healthy"), false)
+			f.connect(turnGrant("stalled"), false)
+			f.connect(turnGrant("healthy"), false)
 			synctest.Wait()
 			a, b := receive(t, f.attempts), receive(t, f.attempts)
 			stalledLeg, healthyLeg := a, b

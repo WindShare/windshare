@@ -28,12 +28,12 @@ it('round trips the direction-bound Go demand and grant vectors', () => {
 
 it('rejects duplicate identities, invalid ICE authorities, and oversized controls', () => {
   const id = new Uint8Array(16).fill(1)
-  const row = (grantId: Uint8Array, url: string) => ['home', grantId, [url], 'user', 'password', 0]
-  const grants = (...rows: unknown[][]) => [1, 2, 1, 1, false, rows]
+  const row = (grantId: Uint8Array, url: string) => ['home', grantId, [url], 'user', 'password', 0, 0, 0]
+  const grants = (...rows: unknown[][]) => [3, 2, 1, 1, false, [0, 0], rows]
   const valid = row(id, 'turn:localhost')
   for (const wire of [
-    [1, 1, 1, 1, ['home', 'home']],
-    [1, 3, 1, 1, []],
+    [3, 1, 1, 1, ['home', 'home']],
+    [3, 3, 1, 1, []],
     grants(valid, valid),
     grants(row(new Uint8Array(16), 'turn:localhost')),
     ...['turn:[::::]', 'turns:bad_host:443', 'turn:u@host', 'turn:host:65536'].map((url) => grants(row(id, url))),

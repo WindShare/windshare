@@ -216,8 +216,8 @@ function projectPeerRecoveryPayload(
   event: Extract<ConnectivityTraceEvent, { readonly eventName: 'peer_recovery' }>,
 ): Readonly<Record<string, unknown>> {
   switch (event.stage) {
-    case 'turn_demand_sent': case 'turn_refresh_requested': case 'turn_grants_received':
-    case 'turn_path_admitted': case 'turn_path_closed':
+    case 'turn_demand_sent': case 'turn_request_missed': case 'turn_refresh_requested': case 'turn_grants_received':
+    case 'turn_grant_deferred': case 'turn_path_admitted': case 'turn_path_closed':
       return Object.fromEntries(Object.entries({
         stage: event.stage,
         service_id: event.serviceId,

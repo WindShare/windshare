@@ -25,15 +25,56 @@ type deliverySample struct {
 // Delivery clocks advance only while more network supply can help. A sink
 // blocked on disk must not spend fallback quota even if its download is large.
 type Demand struct {
+	pressure           deliveryPressure
+	tailSince          time.Time
+	unfinished, useful uint64
+}
+
+type Need struct {
+	Discovery   p.TURNMode
+	Recovery    p.TURNMode
+	NetworkWork bool
+}
+
+func (n Need) Recover(role p.TURNRole) bool {
+	return n.Recovery == p.TURNAll || (n.Recovery == p.TURNParallel && role == p.TURNRoleParallel)
+}
+
+// A queued read with no eligible route needs a replacement immediately.
+// In the tail there is no new work to schedule, so watch fragment progress
+// before authorizing a replacement. Neither condition initiates discovery.
+func (d *Demand) Observe(now time.Time, s lanes.SchedulingDemand) Need {
+	mode := d.pressure.observe(now, s)
+	need := Need{Discovery: mode, Recovery: mode, NetworkWork: s.UnfinishedBytes > 0 || s.NetworkWaitingBytes > 0 || s.QueuedBytes > s.CapacityWaitingBytes}
+	switch {
+	case s.QueuedBytes > s.CapacityWaitingBytes+s.NetworkWaitingBytes:
+		need.Recovery = p.TURNAll
+	case s.NetworkWaitingBytes > 0:
+		need.Recovery = max(mode, p.TURNParallel)
+	case s.UnfinishedBytes > 0 && s.CapacityWaitingBytes == 0 && s.RemainingBytes <= s.InFlightBytes:
+		if d.tailSince.IsZero() || s.UnfinishedBytes < d.unfinished || s.UsefulBytes > d.useful {
+			d.tailSince = now
+		}
+		d.unfinished, d.useful = s.UnfinishedBytes, s.UsefulBytes
+		if now.Sub(d.tailSince) >= stallWindow {
+			need.Recovery = p.TURNAll
+		}
+		return need
+	}
+	d.tailSince = time.Time{}
+	return need
+}
+
+type deliveryPressure struct {
 	started, progress time.Time
 	last              deliverySample
 	window            []deliverySample
 }
 
-func (d *Demand) Observe(now time.Time, s lanes.SchedulingDemand) p.TURNMode {
+func (d *deliveryPressure) observe(now time.Time, s lanes.SchedulingDemand) p.TURNMode {
 	waiting := s.NetworkWaitingBytes > 0 || (s.QueuedBytes == 0 && s.InFlightBytes > 0 && s.RemainingBytes > s.InFlightBytes && s.CapacityWaitingBytes == 0)
 	if !waiting {
-		*d = Demand{}
+		*d = deliveryPressure{}
 		return 0
 	}
 	sample := deliverySample{at: now, bytes: s.UsefulBytes}

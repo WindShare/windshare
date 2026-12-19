@@ -37,6 +37,20 @@ type Lease struct {
 	slot uint8
 }
 
+// Available lets demand owners avoid requesting credentials when there is
+// no place for another path. Acquire remains authoritative across races.
+func (p *Pool) Available() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	free := 0
+	for _, slot := range p.slots {
+		if slot.owner == nil && slot.sequence != ^uint64(0) {
+			free++
+		}
+	}
+	return free
+}
+
 func (p *Pool) Acquire() (*Lease, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
