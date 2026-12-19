@@ -35,6 +35,8 @@ func Describe(value account.Snapshot) string {
 		return "Official-service access needs renewal. Run wind account refresh to renew now."
 	case account.Refreshing:
 		return "Refreshing account access…"
+	case account.RegistrationPaused:
+		return describeFailure(value.Failure) + " Sign in with " + loginCommand + " or retry later."
 	case account.Unavailable, account.StorageError, account.Denied:
 		return withRecovery(describeFailure(value.Failure), value.Recovery, value.RetryAt)
 	case account.Ready:

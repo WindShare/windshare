@@ -66,18 +66,21 @@ impl Desktop {
         if let Some(view) = account.filter(|view| view.status.state == AccountState::StorageError) {
             return Self::account_storage_error_share(theme, share, view, cx);
         }
-        let (label, action) = match (official, account) {
-            (_, Some(view)) => {
-                let entry = AccountEntry::for_view(view);
-                (entry.label(), Action::OpenAccount(entry))
-            }
-            (true, None) => (Text::ChooseRelays, Action::ChooseShareRelays(share.id)),
-            (false, None) => (Text::ApproveDevice, Action::ConfigureShare(share.id)),
-        };
-        let actions = row()
-            .gap(px(10.))
-            .flex_wrap()
-            .child(Self::button(
+        let paused =
+            account.is_some_and(|view| view.status.state == AccountState::RegistrationPaused);
+        let actions = row().gap(px(10.)).flex_wrap();
+        let actions = if paused {
+            actions.children(self.paused_registration_actions(cx))
+        } else {
+            let (label, action) = match (official, account) {
+                (_, Some(view)) => {
+                    let entry = AccountEntry::for_view(view);
+                    (entry.label(), Action::OpenAccount(entry))
+                }
+                (true, None) => (Text::ChooseRelays, Action::ChooseShareRelays(share.id)),
+                (false, None) => (Text::ApproveDevice, Action::ConfigureShare(share.id)),
+            };
+            actions.child(Self::button(
                 "authorize-share",
                 locale.text(label),
                 Icon::Shield,
@@ -85,16 +88,17 @@ impl Desktop {
                 action,
                 cx,
             ))
-            .when(account.is_some(), |row| {
-                row.child(Self::button(
-                    "other-relays",
-                    locale.text(Text::ChooseRelays),
-                    Icon::Sliders,
-                    ButtonStyle::Secondary,
-                    Action::ChooseShareRelays(share.id),
-                    cx,
-                ))
-            });
+        }
+        .when(account.is_some(), |row| {
+            row.child(Self::button(
+                "other-relays",
+                locale.text(Text::ChooseRelays),
+                Icon::Sliders,
+                ButtonStyle::Secondary,
+                Action::ChooseShareRelays(share.id),
+                cx,
+            ))
+        });
         column().w_full().items_center().py(px(24.)).child(
             theme
                 .card()
@@ -105,7 +109,11 @@ impl Desktop {
                 .child(theme.heading(locale.text(Text::AuthorizationRequired), 24.))
                 .child(theme.label(share.display_name(), 16.))
                 .when(official, |card| {
-                    card.child(theme.caption(locale.text(Text::OfficialAuthorizationRequired)))
+                    card.child(theme.caption(locale.text(if paused {
+                        Text::EmailRegistrationUnavailable
+                    } else {
+                        Text::OfficialAuthorizationRequired
+                    })))
                 })
                 .child(actions.child(Self::button(
                     "cancel-authorization",

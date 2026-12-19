@@ -134,7 +134,7 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 	schedule.storeFailures = 0
 	// A different process can still install a new credential. Restricted
 	// setups require an explicit check, never another automatic registration.
-	if !record.allowsBackgroundRefresh() {
+	if !record.allowsBackgroundRefresh() || service.registrationPaused() {
 		*schedule = refreshSchedule{retry: MinimumRetry}
 		return
 	}
@@ -169,6 +169,14 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 	service.scheduleNextRefresh(schedule, record, err)
 }
 
+// Keep polling the local store so a login or a new proof from another process
+// can unblock the share without submitting the same registration again.
+func (service *Service) registrationPaused() bool {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	return service.state == RegistrationPaused
+}
+
 func (service *Service) handleLocalPollFailure(schedule *refreshSchedule, record Record, err error) {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		schedule.storeFailures = 0
@@ -194,6 +202,11 @@ func (service *Service) scheduleNextRefresh(schedule *refreshSchedule, record Re
 	// schedule. A rejected request can also have written a denial.
 	if err != nil && (remoteOutcome(err) != Confirmed || !writeApplied(err)) {
 		issue := DescribeFailure(err)
+		if record.Credential == nil && issue.Code == FailureRegistrationUnavailable {
+			// Submission already published the pause, possibly after retiring a proof.
+			*schedule = refreshSchedule{retry: MinimumRetry}
+			return
+		}
 		refusal := authorityDenial(err)
 		if issue.Code == FailureCredentialRevoked || record.Credential == nil && refusal != nil {
 			*schedule = refreshSchedule{retry: MinimumRetry}

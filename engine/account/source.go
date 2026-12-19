@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -205,6 +206,12 @@ func (share *ShareAuthorization) beginOfficialUse() {
 		service.officialShares = make(map[*ShareAuthorization]struct{})
 	}
 	service.officialShares[share] = struct{}{}
+	// A new share may recheck the policy. Extra routes on an existing share
+	// and periodic local reads must never restart a paused registration.
+	if service.state == RegistrationPaused && share.credential == nil {
+		service.state, service.issue = Pending, Failure{}
+		service.emitStateChanged(service.ctx, RegistrationPaused, Pending, Failure{}, time.Time{}, nil)
+	}
 	service.refreshDemandChangedLocked()
 }
 
@@ -375,7 +382,7 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 		identity = share.reservation.identity
 	}
 	if identity == attributionAnonymous {
-		if source.permitsAnonymousLocked(node) {
+		if source.anonymousPolicyLocked(node) == nodeAnonymousPermitted {
 			return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Anonymous: true}
 		}
 		// Only an anonymous-capable node can join this reservation. A ticket
@@ -385,8 +392,13 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 	if service.validTicket(record) && service.currentGenerationLocked(record) {
 		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Bearer: record.Ticket}
 	}
-	if identity == attributionPending && share.allowsAnonymousFallbackLocked(record) && source.permitsAnonymousLocked(node) {
-		return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Anonymous: true}
+	if identity == attributionPending && share.allowsAnonymousFallbackLocked(record) {
+		switch source.anonymousPolicyLocked(node) {
+		case nodeAnonymousPermitted:
+			return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionReady, Anonymous: true}
+		case nodeAnonymousDiscovering:
+			return serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: service.changed}
+		}
 	}
 	authorization := serviceauthority.RegistrationAuthorization{State: serviceauthority.AdmissionPendingSetup, Changed: service.changed}
 	switch {
@@ -395,7 +407,7 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 			service.refreshCredentialLocked(share.credential)
 		}
 		authorization.State = serviceauthority.AdmissionExpired
-	case service.state == StorageError:
+	case service.state == StorageError || service.state == RegistrationPaused:
 		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, &admissionFailure{Failure: service.issue}
 	case service.state == Unavailable:
 		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, &admissionFailure{Failure: service.issue}
@@ -450,20 +462,22 @@ func (source *Source) EligibleForShare() bool {
 	return true
 }
 
-func (source *Source) permitsAnonymousLocked(node Node) bool {
+func (source *Source) anonymousPolicyLocked(node Node) nodeAnonymousPolicy {
 	// Never re-issue an anonymous attempt on a relay that already refused
 	// anonymous admission during this share; this prevents tight retry loops if
 	// a proxy serves a stale descriptor and ensures account fallback proceeds.
 	if source.share.rejectedAnonymousLocked(source.address) {
-		return false
+		return nodeAnonymousDisallowed
 	}
-	if source.share.service.nodes.permitsAnonymous(source.address, node) {
-		return true
-	}
-	if source.discover {
+	service := source.share.service
+	policy := service.nodes.policy(source.address, node)
+	if source.discover && policy != nodeAnonymousPermitted {
 		source.share.retainNodeLocked(source.address)
+		if service.state == RegistrationPaused && policy == nodeAnonymousUnknown {
+			return service.nodes.initialPolicy(source.address, node)
+		}
 	}
-	return false
+	return policy
 }
 
 func deniedAuthorization(reason string) serviceauthority.RegistrationAuthorization {

@@ -44,6 +44,7 @@ const (
 	FailureSelectionCollision            FailureCode = "selection_collision"
 	FailurePublication                   FailureCode = "capability_publication"
 	FailureAccountStorageError           FailureCode = "account_storage_error"
+	FailureAccountRegistrationPaused     FailureCode = "account_registration_paused"
 	FailureRelayRejected                 FailureCode = "relay_rejected"
 	FailureRelayUnavailable              FailureCode = "relay_unavailable"
 	FailureRelayNotFound                 FailureCode = "relay_not_found"

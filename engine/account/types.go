@@ -71,6 +71,7 @@ type State string
 const (
 	Pending              State = "pending_setup"
 	RegistrationRequired State = "registration_required"
+	RegistrationPaused   State = "registration_paused"
 	Registering          State = "registering"
 	EmailRequired        State = "email_required"
 	Ready                State = "ready"

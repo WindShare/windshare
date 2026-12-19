@@ -35,7 +35,7 @@ var failureMessages = map[account.FailureCode]string{
 	account.FailureEmailRegistrationDisabled: "Email registration is currently disabled.",
 	account.FailureInvalidEmail:              "Enter a valid email address.",
 	account.FailureUnsupportedEmail:          "This email domain is unsupported. Try another provider.",
-	account.FailureRegistrationUnavailable:   "Email registration is temporarily unavailable.",
+	account.FailureRegistrationUnavailable:   humanoutput.EmailRegistrationUnavailable,
 	account.FailureEmailDeliveryUnavailable:  "The verification email could not be sent. Try again later.",
 	account.FailureEmailDeliveryTimeout:      "Sending timed out. Ignore any code from this request.",
 	account.FailureEmailCodeIncorrect:        "The code is incorrect.",

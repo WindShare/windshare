@@ -164,11 +164,10 @@ func (service *Service) Register(ctx context.Context) (err error) {
 				service.mu.Unlock()
 				return
 			}
-			if issue := DescribeFailure(err); issue.Code == FailureRegistrationUnavailable {
-				service.transition(ctx, record, Unavailable, issue, time.Time{})
-				return
+			// A pause is published by submitRegistration against the surviving setup.
+			if DescribeFailure(err).Code != FailureRegistrationUnavailable {
+				service.transition(ctx, record, RegistrationRequired, Failure{}, time.Time{})
 			}
-			service.transition(ctx, record, RegistrationRequired, Failure{}, time.Time{})
 		}
 	}()
 	pending, err := service.pendingRegistration(ctx, record, service.config.Now())
@@ -345,13 +344,18 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 	failure, ok := errors.AsType[*fault](err)
 	// The authority checks a submitted code before reporting that no new
 	// delivery is possible. Retire only that rejected step, never a concurrent resend.
-	if ok && failure.code() == FailureRegistrationUnavailable && record.Proof != nil {
-		retired := retireVerification(record)
-		writeErr := service.saveVerification(ctx, record, retired)
-		if writeErr == nil || writeApplied(writeErr) {
-			service.transition(ctx, retired.apply(record), Unavailable, DescribeFailure(err), time.Time{})
+	if ok && failure.code() == FailureRegistrationUnavailable {
+		if record.Proof != nil {
+			retired := retireVerification(record)
+			writeErr := service.saveVerification(ctx, record, retired)
+			if writeErr != nil && !writeApplied(writeErr) {
+				return nil, errors.Join(err, writeErr)
+			}
+			record = retired.apply(record)
+			err = errors.Join(err, writeErr)
 		}
-		return nil, errors.Join(err, writeErr)
+		service.transition(ctx, record, RegistrationPaused, DescribeFailure(err), time.Time{})
+		return nil, err
 	}
 	if !ok || failure.Kind != "verification" {
 		return nil, err

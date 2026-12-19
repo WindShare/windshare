@@ -52,9 +52,9 @@ const fn should_show_account_notice(
         AccountState::Ready => matches!(status.allowance, Allowance::Spent),
         // Anonymous or independent relays may already publish the share; only
         // surface a registration or email prompt while a share is blocked on it.
-        AccountState::RegistrationRequired | AccountState::EmailRequired => {
-            demand.official_auth_wait
-        }
+        AccountState::RegistrationRequired
+        | AccountState::RegistrationPaused
+        | AccountState::EmailRequired => demand.official_auth_wait,
         AccountState::Registering { .. } => demand.preparing,
         AccountState::TemporarilyUnavailable => {
             !matches!(status.recovery, Some(AccountRecovery::WaitForRetry))
@@ -93,6 +93,7 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
         AccountState::PendingSetup | AccountState::RegistrationRequired => Text::AccountDormant,
         AccountState::Registering { .. } => Text::AccountSetup,
         AccountState::EmailRequired => Text::AccountEmailNeeded,
+        AccountState::RegistrationPaused => Text::EmailRegistrationUnavailable,
         AccountState::RefreshRequired => Text::AccountRefreshRequired,
         AccountState::Refreshing => Text::AccountRefreshing,
         AccountState::TemporarilyUnavailable => Text::AccountUnavailable,
@@ -115,6 +116,32 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
 }
 
 impl Desktop {
+    pub(crate) fn paused_registration_actions(&self, cx: &Context<Self>) -> [Button; 2] {
+        let busy = self.account_busy(cx);
+        let login = Self::account_modal_button(
+            "share-login",
+            Text::LoginExisting,
+            Icon::Lock,
+            ButtonStyle::Primary,
+            AccountPage::Login,
+            cx,
+        )
+        .disabled(busy);
+        let retry = Button::new("retry-registration", language(cx).text(Text::Retry))
+            .icon(Icon::Refresh)
+            .style(ButtonStyle::Secondary)
+            .disabled(busy)
+            .on_press(cx.listener(|this, (), _, cx| {
+                // A concurrent login or a new challenge can replace the offer before dispatch.
+                if this.account_view(cx).is_some_and(|view| {
+                    AccountEntry::Registration(RegistrationIntent::Retry).available(view)
+                }) {
+                    this.register_account(cx);
+                }
+            }));
+        [login, retry]
+    }
+
     pub(super) fn account_recovery_button(
         view: &AccountView,
         busy: bool,

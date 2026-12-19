@@ -77,7 +77,7 @@ func (s Snapshot) recovery(issuance issuanceState, denial string) RecoveryAction
 		if s.Active && !s.RetryAt.IsZero() {
 			return WaitForRetry
 		}
-	case Denied, StorageError:
+	case RegistrationPaused, Denied, StorageError:
 	default:
 		return ""
 	}

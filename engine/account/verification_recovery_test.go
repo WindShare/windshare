@@ -97,7 +97,7 @@ func TestRegistrationUnavailableDoesNotPromptForUndeliverableMail(t *testing.T) 
 		}
 		current, _ := s.Snapshot()
 		receipt := ResolveCommandFailure(err, current)
-		if current.EmailCodePending || current.State != Unavailable || receipt.Code != FailureRegistrationUnavailable ||
+		if current.EmailCodePending || current.State != RegistrationPaused || receipt.Code != FailureRegistrationUnavailable ||
 			receipt.Recovery != RetryLater || receipt.Attempt.Outcome != Rejected {
 			t.Fatalf("submitted=%t state=%s pending=%v receipt=%+v", submitted, current.State, current.EmailCodePending, receipt)
 		}

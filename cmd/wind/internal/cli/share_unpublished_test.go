@@ -131,19 +131,32 @@ func TestShareFailsFastWhenOfficialAccountActionIsRequired(t *testing.T) {
 	}
 
 	for _, scenario := range []struct {
-		name      string
-		challenge account.Challenge
-		wantHint  string
+		name     string
+		status   int
+		fault    map[string]any
+		wantHint string
+		wantCode engine.FailureCode
 	}{
 		{
-			name:      "proof of work",
-			challenge: account.Challenge{ID: "pow-1", Mode: "proof_of_work", Bits: 4, ExpiresAt: uint64(directoryFixture.Now.Unix()) + 300},
-			wantHint:  "wind account register",
+			name:     "proof of work",
+			status:   http.StatusPreconditionRequired,
+			fault:    map[string]any{"kind": "verification", "challenge": account.Challenge{ID: "pow-1", Mode: "proof_of_work", Bits: 4, ExpiresAt: uint64(directoryFixture.Now.Unix()) + 300}},
+			wantCode: engine.FailureRelayAccessDenied,
+			wantHint: "wind account register",
 		},
 		{
-			name:      "email verification",
-			challenge: account.Challenge{Mode: "email", ExpiresAt: uint64(directoryFixture.Now.Unix()) + 300},
-			wantHint:  "wind account email <address>",
+			name:     "email verification",
+			status:   http.StatusPreconditionRequired,
+			fault:    map[string]any{"kind": "verification", "challenge": account.Challenge{Mode: "email", ExpiresAt: uint64(directoryFixture.Now.Unix()) + 300}},
+			wantCode: engine.FailureRelayAccessDenied,
+			wantHint: "wind account email <address>",
+		},
+		{
+			name:     "registration paused",
+			status:   http.StatusServiceUnavailable,
+			fault:    map[string]any{"kind": "registration_unavailable"},
+			wantCode: engine.FailureAccountRegistrationPaused,
+			wantHint: "wind account login <username>",
 		},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -154,7 +167,7 @@ func TestShareFailsFastWhenOfficialAccountActionIsRequired(t *testing.T) {
 			if err := os.WriteFile(file, []byte("needs account action"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			body, err := json.Marshal(map[string]any{"kind": "verification", "challenge": scenario.challenge})
+			body, err := json.Marshal(scenario.fault)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -183,7 +196,7 @@ func TestShareFailsFastWhenOfficialAccountActionIsRequired(t *testing.T) {
 							Client: staticAccountClient(func(request *http.Request) (*http.Response, error) {
 								if request.URL.Path == "/v1/accounts" {
 									return &http.Response{
-										StatusCode: http.StatusPreconditionRequired,
+										StatusCode: scenario.status,
 										Body:       io.NopCloser(bytes.NewReader(body)),
 									}, nil
 								}
@@ -219,8 +232,8 @@ func TestShareFailsFastWhenOfficialAccountActionIsRequired(t *testing.T) {
 						} `json:"failure"`
 					}
 					decodeRecordPayload(t, rec.Payload, &p)
-					if p.Failure.Code != string(engine.FailureRelayAccessDenied) {
-						t.Fatalf("failure code = %q, want relay access denied", p.Failure.Code)
+					if p.Failure.Code != string(scenario.wantCode) {
+						t.Fatalf("failure code = %q, want %q", p.Failure.Code, scenario.wantCode)
 					}
 				}
 			}

@@ -40,7 +40,7 @@ func TestFailureMessagesCoverClosedVocabulary(t *testing.T) {
 		engine.FailureUnexpected, engine.FailureCanceled, engine.FailureDeadline,
 		engine.FailureInvalidInput, engine.FailureNetworkUnavailable, engine.FailureCapabilityInvalid,
 		engine.FailureSelectionMissing, engine.FailureSelectionCollision, engine.FailurePublication,
-		engine.FailureAccountStorageError, engine.FailureRelayRejected, engine.FailureRelayUnavailable,
+		engine.FailureAccountStorageError, engine.FailureAccountRegistrationPaused, engine.FailureRelayRejected, engine.FailureRelayUnavailable,
 		engine.FailureRelayNotFound, engine.FailureRelayStopped, engine.FailureRelayAccessDenied,
 		engine.FailureRelayAnonymousDisallowed,
 		engine.FailureRelayRouteNotFound, engine.FailureShareNotReady, engine.FailureShareStopped, engine.FailureDirectUnavailable,
@@ -157,7 +157,7 @@ func TestFailureMessagesCoverClosedVocabulary(t *testing.T) {
 
 func TestShareFailureGuidancePrefersRelayAddOverConfigImport(t *testing.T) {
 	t.Parallel()
-	for _, code := range []engine.FailureCode{engine.FailureNetworkUnavailable, engine.FailureAccountStorageError} {
+	for _, code := range []engine.FailureCode{engine.FailureNetworkUnavailable, engine.FailureAccountStorageError, engine.FailureAccountRegistrationPaused} {
 		got := commandFailureMessage(CommandShare, engine.Failure{Code: code})
 		if !strings.Contains(got, "wind relay add <url>") || !strings.Contains(got, "--relay") || strings.Contains(got, "config import") {
 			t.Errorf("CommandShare(%v) = %q", code, got)
