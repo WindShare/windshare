@@ -26,10 +26,10 @@ func TestExpiredDemandDoesNotStartFallback(t *testing.T) {
 	if err := a.SetDemand(d); err != nil {
 		t.Fatal(err)
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
 	for range 4 {
-		a.Reconcile(context.Background())
+		a.Reconcile(context.Background(), nil)
 	}
 	if g.creates != 1 {
 		t.Fatalf("expired demand started %d probes", g.creates)
@@ -63,9 +63,9 @@ func TestEquivalentDemandDeadlineAndWithdrawal(t *testing.T) {
 	if err := a.SetDemand(second); err != nil {
 		t.Fatal(err)
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	g.create = func(ctx context.Context, request Request) (Lease, error) {
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > time.Second {
@@ -73,7 +73,7 @@ func TestEquivalentDemandDeadlineAndWithdrawal(t *testing.T) {
 		}
 		return testLease(request), nil
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if g.creates != 2 || len(a.Facts()) != 1 {
 		t.Fatal("shortening a shared demand abandoned the remaining owner")
 	}
@@ -104,9 +104,9 @@ func TestLateLeaseCleanupSurvivesDemandAndParentExpiry(t *testing.T) {
 	if err := a.SetDemand(d); err != nil {
 		t.Fatal(err)
 	}
-	a.Reconcile(parent)
+	a.Reconcile(parent, nil)
 	now = now.Add(DefaultHeadStart)
-	a.Reconcile(parent)
+	a.Reconcile(parent, nil)
 	if g.deletes != 1 || len(a.Facts()) != 0 {
 		t.Fatal("late lease leaked")
 	}
@@ -147,9 +147,9 @@ func TestSlowDiscoveryDoesNotBlockRenewalOrRevocation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	third := first
 	third.ID = "probing"
 	third.Endpoint.Local = netip.MustParseAddrPort("192.168.1.5:4002")
@@ -157,10 +157,10 @@ func TestSlowDiscoveryDoesNotBlockRenewalOrRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.Withdraw(second.ID)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(10 * time.Second)
 	done := make(chan struct{})
-	go func() { a.Reconcile(context.Background()); close(done) }()
+	go func() { a.Reconcile(context.Background(), nil); close(done) }()
 	defer func() { close(release); <-done; a.Close(context.Background()) }()
 	for _, milestone := range []<-chan struct{}{probing, renewed, revoked} {
 		select {

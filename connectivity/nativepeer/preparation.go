@@ -34,6 +34,8 @@ type PreparedAttempt struct {
 	stop                  func()
 	done                  chan struct{}
 	finishOnce            sync.Once
+	// Protected by native.mu. Only the provider can admit a mapping to ICE.
+	refreshMappings func()
 }
 
 func (p *PreparedAttempt) Matches(session [16]byte, binding v2signal.Binding) bool {
@@ -169,6 +171,7 @@ func (p *PreparedAttempt) finish() {
 		p.release()
 		p.cancel()
 		p.native.mu.Lock()
+		p.refreshMappings = nil
 		delete(p.path.attempts, p)
 		p.native.mu.Unlock()
 		close(p.done)
@@ -247,8 +250,10 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 		_ = staleLease.Close()
 		return nil, err
 	}
+	allocation := path.lease
 	config := pionpeer.AttemptConfig{ProtocolSessionID: p.key.session, PeerPathID: [16]byte(p.key.path), AttemptID: [16]byte(p.request.Binding.AttemptID),
-		NetworkGenerationID: path.generation, ICEProfileID: p.profile.ID(), ICE: iceConfiguration, SocketLease: path.lease, MappedEndpoints: n.mappedLocked(path)}
+		NetworkGenerationID: path.generation, ICEProfileID: p.profile.ID(), ICE: iceConfiguration, SocketLease: path.lease, MappedEndpoints: n.mappedLocked(path),
+		CurrentMappings: func() []pionpeer.MappedEndpoint { return p.currentMappings(allocation) }}
 	// Release admission capacity synchronously inside Connection.Close so an
 	// immediate retry never observes stale concurrency/active-time accounting
 	// while a candidate observation or concurrent Close is still in flight.
@@ -267,7 +272,7 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	}
 	n.refreshDemandLocked(p.key, path)
 	if leaseInstalled && path.content {
-		n.wakeMaintenanceLocked()
+		n.wakeMaintenance()
 	}
 	n.mu.Unlock()
 	_ = staleLease.Close()
@@ -284,9 +289,13 @@ func (p *PreparedAttempt) connect(ctx context.Context) (*pionpeer.Connection, er
 	if connection == nil {
 		return nil, errors.New("native provider returned no connection")
 	}
-	if ctx.Err() != nil || p.ctx.Err() != nil {
+	n.mu.Lock()
+	if ctx.Err() != nil || p.ctx.Err() != nil || n.closed || n.paths[p.key] != p.path || p.path.retired {
+		n.mu.Unlock()
 		_ = connection.Close()
 		return nil, errors.Join(ErrAdmission, ctx.Err(), p.ctx.Err())
 	}
+	p.refreshMappings = connection.RefreshMappings
+	n.mu.Unlock()
 	return connection, nil
 }

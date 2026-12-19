@@ -201,18 +201,20 @@ func (session *testPeerSession) AdmitPeerChannel(
 }
 
 type testPeerConnection struct {
-	mu          sync.Mutex
-	onCandidate func(*pion.ICECandidate)
-	onState     func(pion.PeerConnectionState)
-	onData      func(*pion.DataChannel)
-	remote      chan pion.SessionDescription
-	added       chan pion.ICECandidateInit
-	closed      chan struct{}
-	closeOnce   sync.Once
-	closeCalls  atomic.Int32
-	answer      pion.SessionDescription
-	local       *pion.SessionDescription
-	localSDP    string
+	mu             sync.Mutex
+	onCandidate    func(*pion.ICECandidate)
+	onSupplemental func(*pion.ICECandidate)
+	mapped         map[string]bool
+	onState        func(pion.PeerConnectionState)
+	onData         func(*pion.DataChannel)
+	remote         chan pion.SessionDescription
+	added          chan pion.ICECandidateInit
+	closed         chan struct{}
+	closeOnce      sync.Once
+	closeCalls     atomic.Int32
+	answer         pion.SessionDescription
+	local          *pion.SessionDescription
+	localSDP       string
 }
 
 func newTestPeerConnection() *testPeerConnection {
@@ -227,6 +229,16 @@ func (peer *testPeerConnection) OnICECandidate(callback func(*pion.ICECandidate)
 	peer.mu.Lock()
 	peer.onCandidate = callback
 	peer.mu.Unlock()
+}
+func (peer *testPeerConnection) OnSupplementalCandidate(callback func(*pion.ICECandidate)) {
+	peer.mu.Lock()
+	peer.onSupplemental = callback
+	peer.mu.Unlock()
+}
+func (peer *testPeerConnection) IsMappedCandidate(raw string) bool {
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	return peer.mapped[raw]
 }
 func (peer *testPeerConnection) OnConnectionStateChange(callback func(pion.PeerConnectionState)) {
 	peer.mu.Lock()
@@ -277,6 +289,20 @@ func (peer *testPeerConnection) emitCandidate(candidate *pion.ICECandidate) {
 	callback := peer.onCandidate
 	peer.mu.Unlock()
 	callback(candidate)
+}
+func (peer *testPeerConnection) emitSupplementalCandidate(candidate *pion.ICECandidate, mapped bool) {
+	peer.mu.Lock()
+	if mapped && candidate != nil {
+		if peer.mapped == nil {
+			peer.mapped = make(map[string]bool)
+		}
+		peer.mapped[candidate.ToJSON().Candidate] = true
+	}
+	callback := peer.onSupplemental
+	peer.mu.Unlock()
+	if callback != nil {
+		callback(candidate)
+	}
 }
 func (peer *testPeerConnection) emitDataChannel(channel *pion.DataChannel) {
 	peer.mu.Lock()

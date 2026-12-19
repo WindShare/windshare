@@ -58,7 +58,9 @@ func (n *NativePeerConnectivity) scheduleCleanupLocked(authority *reachability.A
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			authority.Reconcile(ctx)
+			if authority.Reconcile(ctx, n.mappingAvailable).FallbackPending && ctx.Err() == nil {
+				n.wakeMaintenance()
+			}
 		}
 	})
 }

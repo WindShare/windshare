@@ -59,12 +59,12 @@ func TestDemandLeaseLifecycle(t *testing.T) {
 	if err := a.SetDemand(d); err != nil {
 		t.Fatal(err)
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if gateway.creates != 0 {
 		t.Fatal("ordinary ICE did not get head start")
 	}
 	now = now.Add(DefaultHeadStart)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if gateway.creates != 1 || len(a.Facts()) != 1 || a.Facts()[0].External.Port() != 55000 {
 		t.Fatalf("missing actual tuple: %+v", a.Facts())
 	}
@@ -74,7 +74,7 @@ func TestDemandLeaseLifecycle(t *testing.T) {
 		t.Fatal("mutable facts")
 	}
 	now = now.Add(10 * time.Second)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if gateway.renews != 1 {
 		t.Fatal("no renewal")
 	}
@@ -85,17 +85,17 @@ func TestDemandLeaseLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = now.Add(10 * time.Second)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if gateway.renews != 2 {
 		t.Fatal("admitted lane lost lease")
 	}
 	a.Withdraw(d.ID)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if len(a.Facts()) != 0 || gateway.deletes != 0 {
 		t.Fatal("grace/publication")
 	}
 	now = now.Add(DefaultGrace)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if gateway.deletes != 1 {
 		t.Fatal("lease not revoked")
 	}
@@ -119,14 +119,14 @@ func TestEquivalentDemandsAndDistinctScopes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if g.creates != 1 {
 		t.Fatal("equivalent demands duplicated mapping")
 	}
 	a.Withdraw(first.ID)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if g.deletes != 0 || len(a.Facts()) != 1 {
 		t.Fatal("other path lost retained mapping")
 	}
@@ -136,14 +136,14 @@ func TestEquivalentDemandsAndDistinctScopes(t *testing.T) {
 	if err := a.SetDemand(third); err != nil {
 		t.Fatal(err)
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if g.creates != 2 || len(a.Facts()) != 2 {
 		t.Fatal("restricted scope incorrectly merged")
 	}
 	a.Retire(1)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if g.deletes != 2 || len(a.Facts()) != 0 {
 		t.Fatal("retired generation retained facts")
 	}
@@ -175,20 +175,24 @@ func TestInvalidLeaseFallbackAndDemandLimits(t *testing.T) {
 	if err := a.SetDemand(badDemand); !errors.Is(err, ErrInvalid) {
 		t.Fatal("browse mapping")
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
-	a.Reconcile(context.Background())
+	if !a.Reconcile(context.Background(), nil).FallbackPending {
+		t.Fatal("failed gateway with remaining fallback did not report follow-up work")
+	}
 	if bad.deletes != 1 || good.creates != 0 {
 		t.Fatal("fallback monopolized a maintenance pass")
 	}
-	a.Reconcile(context.Background())
+	if a.Reconcile(context.Background(), nil).FallbackPending {
+		t.Fatal("settled resource requested another immediate fallback pass")
+	}
 	if good.creates != 1 {
 		t.Fatal("bad/private result not cleaned before fallback")
 	}
 	now = now.Add(time.Minute)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultGrace)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if good.deletes != 1 {
 		t.Fatal("unbounded demand TTL")
 	}
@@ -206,10 +210,10 @@ func TestLateCompletionAfterWithdrawRevoked(t *testing.T) {
 	if err := a.SetDemand(testDemand(now)); err != nil {
 		t.Fatal(err)
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
 	done := make(chan struct{})
-	go func() { defer close(done); a.Reconcile(context.Background()) }()
+	go func() { defer close(done); a.Reconcile(context.Background(), nil) }()
 	<-started
 	a.Withdraw("session/path")
 	close(release)
@@ -227,14 +231,14 @@ func TestRenewFailureExpiryAndIPv6(t *testing.T) {
 	if err := a.SetDemand(d); err != nil {
 		t.Fatal(err)
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if len(a.Facts()) != 1 {
 		t.Fatal("native IPv6 missing")
 	}
 	now = now.Add(DefaultHeadStart)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(10 * time.Second)
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	if len(a.Facts()) != 1 {
 		t.Fatal("expired mapping retained")
 	}
@@ -259,11 +263,11 @@ func TestConcurrentReconcileCreatesOnce(t *testing.T) {
 	if err := a.SetDemand(testDemand(now)); err != nil {
 		t.Fatal(err)
 	}
-	a.Reconcile(context.Background())
+	a.Reconcile(context.Background(), nil)
 	now = now.Add(DefaultHeadStart)
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Go(func() { a.Reconcile(context.Background()) })
+		wg.Go(func() { a.Reconcile(context.Background(), nil) })
 	}
 	wg.Wait()
 	if g.creates != 1 {
@@ -290,5 +294,85 @@ func TestDefaultCapacityFitsDualProtocolMultiPathDemands(t *testing.T) {
 	overflow.ID = "demand/overflow"
 	if err := a.SetDemand(overflow); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("demand past DefaultCapacity=%d accepted: %v", DefaultCapacity, err)
+	}
+}
+
+func TestReconcileReportsLeaseReadyFactsIncrementally(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var mu sync.Mutex
+	port := uint16(55000)
+	releaseTCP := make(chan struct{})
+	g := &fakeGateway{
+		create: func(ctx context.Context, r Request) (Lease, error) {
+			if r.Endpoint.Protocol == TCP {
+				select {
+				case <-ctx.Done():
+					return Lease{}, ctx.Err()
+				case <-releaseTCP:
+				}
+			}
+			mu.Lock()
+			p := port
+			port++
+			mu.Unlock()
+			return Lease{
+				External:   netip.AddrPortFrom(netip.MustParseAddr("8.8.8.8"), p),
+				Lifetime:   r.Lifetime,
+				GatewayID:  "router",
+				ResourceID: "mapping",
+				Kind:       "ipv4-mapping",
+			}, nil
+		},
+		renew: func(_ context.Context, r Request, current Lease) (Lease, error) {
+			return current, nil
+		},
+	}
+	a := New(Config{Now: func() time.Time { return now }, Gateways: []Gateway{g}, LeaseTTL: 20 * time.Second})
+	defer a.Close(context.Background())
+	udp := testDemand(now)
+	tcp := udp
+	tcp.ID = "session/path/tcp"
+	tcp.Endpoint.Protocol = TCP
+	if err := a.SetDemand(udp); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SetDemand(tcp); err != nil {
+		t.Fatal(err)
+	}
+	a.Reconcile(context.Background(), nil)
+	now = now.Add(DefaultHeadStart)
+	ready := make(chan Fact, 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.Reconcile(context.Background(), func(f Fact) { ready <- f })
+	}()
+	select {
+	case got := <-ready:
+		if got.Endpoint.Protocol != UDP || got.External != netip.MustParseAddrPort("8.8.8.8:55000") || got.GatewayID != "router" {
+			t.Fatalf("unexpected early lease fact: %+v", got)
+		}
+	case <-done:
+		t.Fatal("UDP fact waited for blocked TCP sibling")
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for UDP lease fact")
+	}
+	close(releaseTCP)
+	<-done
+	select {
+	case got := <-ready:
+		if got.Endpoint.Protocol != TCP || got.External != netip.MustParseAddrPort("8.8.8.8:55001") {
+			t.Fatalf("unexpected TCP lease fact: %+v", got)
+		}
+	default:
+		t.Fatal("missing TCP lease fact")
+	}
+	// Unchanged renewal must not re-fire onLeaseReady.
+	now = now.Add(10 * time.Second)
+	a.Reconcile(context.Background(), func(f Fact) { ready <- f })
+	select {
+	case got := <-ready:
+		t.Fatalf("unchanged renewal reported duplicate lease fact: %+v", got)
+	default:
 	}
 }

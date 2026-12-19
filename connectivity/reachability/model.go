@@ -96,6 +96,13 @@ type Event struct {
 	ServerEpoch     uint32
 	ServerRestarted bool
 }
+
+// ReconcileResult reports follow-up scheduling facts from one Reconcile pass.
+type ReconcileResult struct {
+	// FallbackPending is true when at least one still-needed resource failed a
+	// gateway step and has another fallback gateway ready to try immediately.
+	FallbackPending bool
+}
 type Config struct {
 	Now              func() time.Time
 	Gateways         []Gateway

@@ -292,6 +292,8 @@ func (operation *receiverTestOperation) bindReceiverSignalingOperation(
 type receiverTestPeerConnection struct {
 	mu             sync.Mutex
 	onCandidate    func(*pion.ICECandidate)
+	onSupplemental func(*pion.ICECandidate)
+	mapped         map[string]bool
 	onState        func(pion.PeerConnectionState)
 	onData         func(*pion.DataChannel)
 	local          *pion.SessionDescription
@@ -308,6 +310,18 @@ type receiverTestPeerConnection struct {
 
 func (*receiverTestPeerConnection) SelectedPeerRoute() (transferlanes.Route, bool) {
 	return transferlanes.RouteDirect, true
+}
+
+func (peer *receiverTestPeerConnection) OnSupplementalCandidate(callback func(*pion.ICECandidate)) {
+	peer.mu.Lock()
+	peer.onSupplemental = callback
+	peer.mu.Unlock()
+}
+
+func (peer *receiverTestPeerConnection) IsMappedCandidate(raw string) bool {
+	peer.mu.Lock()
+	defer peer.mu.Unlock()
+	return peer.mapped[raw]
 }
 
 func newReceiverTestPeerConnection() *receiverTestPeerConnection {
@@ -388,6 +402,21 @@ func (peer *receiverTestPeerConnection) emitCandidate(candidate *pion.ICECandida
 	callback := peer.onCandidate
 	peer.mu.Unlock()
 	callback(candidate)
+}
+
+func (peer *receiverTestPeerConnection) emitSupplementalCandidate(candidate *pion.ICECandidate, mapped bool) {
+	peer.mu.Lock()
+	if mapped && candidate != nil {
+		if peer.mapped == nil {
+			peer.mapped = make(map[string]bool)
+		}
+		peer.mapped[candidate.ToJSON().Candidate] = true
+	}
+	callback := peer.onSupplemental
+	peer.mu.Unlock()
+	if callback != nil {
+		callback(candidate)
+	}
 }
 
 func (peer *receiverTestPeerConnection) emitUnexpectedDataChannel(channel *pion.DataChannel) {
