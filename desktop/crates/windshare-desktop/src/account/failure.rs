@@ -68,7 +68,10 @@ const fn primary_text(failure: AccountIssue, page: AccountPage) -> Text {
         Code::NicknameCooldown => Text::NicknameInterval,
         Code::InvalidEmail => Text::InvalidEmail,
         Code::UnsupportedEmail => Text::UnsupportedEmail,
+        Code::RegistrationUnavailable => Text::EmailRegistrationUnavailable,
+        Code::EmailDeliveryRefused => Text::EmailDeliveryRefused,
         Code::EmailDeliveryUnavailable => Text::EmailDeliveryUnavailable,
+        Code::EmailDeliveryTimeout => Text::EmailDeliveryTimeout,
         Code::AccountDenied => Text::AccountDenied,
         Code::AccountChanged => Text::AccountChanged,
         Code::EmailCodeIncorrect => Text::EmailCodeIncorrect,
@@ -153,6 +156,14 @@ fn command_issue_text(receipt: &AccountFailure, page: AccountPage) -> Text {
         Code::AccountBlocked if matches!(attempt, Some(Attempt::Rejected(Action::Login))) => {
             Text::AccountLoginBlocked
         }
+        Code::EmailDeliveryTimeout if code_available => Text::EmailResendTimeout,
+        Code::RegistrationUnavailable
+        | Code::EmailDeliveryUnavailable
+        | Code::EmailDeliveryRefused
+            if code_available =>
+        {
+            Text::EmailResendUnavailable
+        }
         Code::AccountSetupChanged if editing_address && code_available => {
             Text::AccountDeliveryAvailable
         }
@@ -207,7 +218,10 @@ fn format_issue_message(
     } else if let Some(action) = recovery {
         // The address editor already offers the existing code as an alternative.
         // It may belong to a different mailbox than the current draft.
-        if matches!(page, AccountPage::Email(..)) && action == Recovery::EnterEmailCode {
+        if matches!(page, AccountPage::Email(..))
+            && (action == Recovery::EnterEmailCode
+                || issue.code == Code::EmailDeliveryRefused && action == Recovery::RequestEmailCode)
+        {
             return message;
         }
         message.push(' ');
@@ -322,6 +336,9 @@ pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
             return None;
         }
         Some(Attempt::Unconfirmed(Action::Register | Action::Verify)) => Text::RegistrationPending,
+        Some(Attempt::Unconfirmed(Action::Email | Action::RequestProfileEmail)) => {
+            Text::AccountEmailUnconfirmed
+        }
         Some(Attempt::Unconfirmed(_)) => Text::AccountChangeUnconfirmed,
         Some(Attempt::NotSubmitted(Action::Email | Action::RequestProfileEmail)) => {
             Text::AccountEmailNotSent

@@ -40,11 +40,15 @@ Mainland DNS points to trusted API ingress hosts; use the
 [DNS-01 certificate renewal](../../../deploy/network/operations.md#certificate-renewal). Pass their outbound IPs in `--trusted-proxy-ips` so the Worker
 can apply source limits to original clients.
 
-For email registration and account email changes, set variable `EMAIL_WEBHOOK_URL` and secret `EMAIL_WEBHOOK_TOKEN` in the same environment.
-Both use the same [consumer mailbox domain allowlist](src/profile.rs), optionally extended via comma-separated `EXTRA_EMAIL_DOMAINS`, and issue 6-digit verification codes with per-source, per-recipient, and global delivery limits.
-Each canonical email address maps to one account: passwordless email verification recovers the existing account with a new device credential while preserving its allowance and block status.
-The HTTPS webhook receives bearer-authenticated JSON `{to,subject,text}`; a 2xx
-response confirms acceptance. Its timeout is 15 seconds.
+### Verification email
+
+1. [Onboard a sending domain](https://developers.cloudflare.com/email-service/get-started/send-emails/) in Cloudflare Email Sending. Public registration requires Workers Paid. Free accounts can send only to verified destinations.
+2. Set the `network-authority` environment variable `EMAIL_FROM` (e.g. `noreply@windshare.cc`) and run **Deploy network authority**. This creates the native `EMAIL` binding restricted to that sender. Leave the variable unset to deploy without email.
+3. Under **Policy → Test public delivery**, enter a supported inbox that accepts plus tags (e.g. Gmail). Confirm the code sent to a fresh alias. This verifies the current sender without changing an account.
+
+Profile codes only require a configured sender. Registration codes require a fresh inbox check after switching senders or a confirmed plan, domain, sender or account block. **Policy** shows the active block separately from the last check and send failure. Delivery policy refusals, address suppressions, timeouts and temporary limits allow a retry without revalidation. Existing user codes remain valid.
+
+Registration and profile changes share the [recipient domain allowlist](src/profile.rs) (extend via comma-separated `EXTRA_EMAIL_DOMAINS`) and delivery limits. Six-digit codes expire after 15 minutes. Verifying a known address at registration restores its account on the new device, preserving allowance and blocks.
 
 ## Enroll and publish
 
@@ -69,9 +73,9 @@ Signed status v4 requires matching authority and relay builds. Nodes pull versio
 The console controls registration policy, PoW difficulty,
 daily data and contention priority limits, node admission, and share/account blocks. Under the default
 `by_account_count` policy, new accounts switch from automatic to proof of work
-after 1,000 accounts and to email verification after 4,000 when mail delivery
-is configured (otherwise staying on proof of work); selecting a fixed mode keeps
-it unchanged. Both milestones prompt a capacity review.
+after 1,000 accounts and to email verification after 4,000. Both milestones prompt a capacity review.
+If email is required and the sender is missing or unverified, new registrations pause.
+Policy changes preserve existing logins and unexpired codes. A verified mailbox still recovers its account. Select **Proof of work** to admit new accounts without email.
 Use **Community** to sample community nodes currently observed by enrolled official Gossip seeds (read-only, on demand, without Durable Object writes).
 Use **Accounts** to find an account by ID or username and inspect its daily usage.
 **Restrictions** manages active account and share restrictions.

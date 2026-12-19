@@ -49,6 +49,7 @@ const PROVIDER_DOMAINS: &[&str] = &[
 pub enum EmailVerification {
     Registration { client_secret: String },
     Profile { bearer: String },
+    PublicTest { session: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,7 +104,7 @@ impl Mailbox {
     }
 }
 
-fn parse_syntax(input: &str) -> Result<(String, String), Fault> {
+pub fn parse_syntax(input: &str) -> Result<(String, String), Fault> {
     let input = input.trim();
     let (local, domain) = input.split_once('@').ok_or(Fault::InvalidEmail)?;
     let valid_local = !local.is_empty()
@@ -240,13 +241,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
         address: &str,
         extra_domains: &[String],
     ) -> Result<(String, EmailDelivery)> {
-        let configured = self.environment.email_delivery_configured();
-        let recipient = || -> Result<Mailbox> {
-            let mailbox = Mailbox::parse_with_extra_domains(address, extra_domains)?;
-            ensure!(configured, Fault::EmailDeliveryUnavailable);
-            Ok(mailbox)
-        };
-        let (owner, mailbox) = match verification {
+        let recipient = || Mailbox::parse_with_extra_domains(address, extra_domains);
+        let (owner, mailbox, active) = match verification {
             EmailVerification::Registration { client_secret } => {
                 let attempt = RegistrationAttempt::from_secret(&client_secret)?;
                 // The device may retry a failed local save after the provider
@@ -256,25 +252,36 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     return Err(Fault::RegistrationIssued.into());
                 }
                 let mailbox = recipient()?;
-                let mode = self
-                    .settings()?
-                    .registration
-                    .mode(self.account_count()?, configured);
+                let mode = self.settings()?.registration.mode(self.account_count()?);
                 ensure!(
                     mode == RegistrationMode::Email,
                     Fault::Denied {
                         reason: "email_registration_disabled".into()
                     }
                 );
-                (EmailOwner::Registration(attempt), mailbox)
+                let active = self
+                    .registration_sender()?
+                    .ok_or(Fault::RegistrationUnavailable)?;
+                (
+                    EmailOwner::Registration(self.registration_sends.begin(attempt)),
+                    mailbox,
+                    active,
+                )
             }
             EmailVerification::Profile { bearer } => {
                 let mailbox = recipient()?;
+                let active = self.active_sender()?;
                 let account = self.authenticate(&bearer)?.1.id;
-                (EmailOwner::Account(account), mailbox)
+                (EmailOwner::Account(account), mailbox, active)
+            }
+            EmailVerification::PublicTest { session } => {
+                self.require_admin(&session)?;
+                let active = self.active_sender()?;
+                let mailbox = self.public_mail_probe(address, extra_domains)?;
+                (EmailOwner::PublicTest(active.generation), mailbox, active)
             }
         };
-        let delivery = self.issue_email_code(source, owner, &mailbox)?;
+        let delivery = self.issue_email_code(source, owner, &mailbox, active.generation)?;
         Ok((mailbox.into_address(), delivery))
     }
 
@@ -294,7 +301,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
         }
         // Verify ownership of the mailbox before checking uniqueness so unverified
         // callers cannot probe whether an address is bound to another account.
-        self.verify_mailbox(account.id, address.as_str(), challenge, code)?;
+        self.verify_mailbox(
+            &EmailOwner::Account(account.id),
+            address.as_str(),
+            challenge,
+            code,
+        )?;
         self.ensure_email_available(address.canonical(), Some(account.id))?;
         if let Some(previous) = account
             .profile

@@ -31,7 +31,7 @@ func TestSharedRegistrationCompletion(t *testing.T) {
 			ctx := t.Context()
 			initial := Record{SetupSecret: issued.Secret}
 			if timing != "during register" {
-				initial.Proof = &Proof{Challenge: Challenge{ID: "sent", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}}
+				initial.Registration = &RegistrationStep{Challenge: Challenge{ID: "sent", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}}
 			}
 			config.Store = FileStore{Path: filepath.Join(t.TempDir(), "account.json")}
 			if _, err := config.Store.Update(ctx, func(Record) (Record, error) { return initial, nil }); err != nil {
@@ -170,7 +170,7 @@ func TestSharedRegistrationChallengeFollowsSetup(t *testing.T) {
 	expires := uint64(config.Now().Unix()) + 120
 	work := Challenge{Mode: workChallenge, ID: "work", Bits: 8, ExpiresAt: expires}
 	email := Challenge{Mode: emailChallenge, DeliveryRevision: 1, ID: "first", ExpiresAt: expires}
-	shared := &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: work}}}
+	shared := &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: work}}}
 	config.Store = shared
 	requests := 0
 	config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
@@ -184,7 +184,10 @@ func TestSharedRegistrationChallengeFollowsSetup(t *testing.T) {
 	desktop := testService(t, config)
 	replace := func(challenge Challenge) {
 		t.Helper()
-		if _, err := shared.Update(ctx, func(r Record) (Record, error) { r.Proof = &Proof{Challenge: challenge}; return r, nil }); err != nil {
+		if _, err := shared.Update(ctx, func(r Record) (Record, error) {
+			r.Registration = &RegistrationStep{Challenge: challenge}
+			return r, nil
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}

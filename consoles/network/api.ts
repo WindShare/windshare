@@ -1,9 +1,13 @@
 import { message, MessageError, type Message } from '../ui/locale'
 import { networkCopy } from './locales'
-import { request, RequestError, type FaultMessage } from '../ui/request'
+import { request, RequestError, type FaultMessage, type RequestOptions } from '../ui/request'
 import { decode, encode } from './identity'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
 import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
+
+// The authority can spend 15 seconds waiting for the provider before replying.
+const PUBLIC_MAIL_SEND_TIMEOUT_MS = 20_000
+type WriteOptions = Pick<RequestOptions, 'method' | 'messages' | 'timeoutMs'>
 
 function nodeHttpStatus(fault: Readonly<Record<string, unknown>>): Message {
   const status = typeof fault.status === 'number' && Number.isInteger(fault.status) ? fault.status : null
@@ -33,6 +37,13 @@ const messages: Readonly<Record<string, FaultMessage>> = {
   credentials: message(networkCopy, 'invalidCredentials'),
   initialization_consumed: message(networkCopy, 'setupLinkUsed'),
   rate_limited: message(networkCopy, 'rateLimited'),
+  invalid_email: message(networkCopy, 'invalidTestMailbox'),
+  unsupported_email: message(networkCopy, 'invalidTestMailbox'),
+  public_mail_required: message(networkCopy, 'publicMailRequired'),
+  email_delivery_unavailable: message(networkCopy, 'mailUnavailable'),
+  email_delivery_timeout: message(networkCopy, 'mailTimedOut'),
+  email_code_incorrect: message(networkCopy, 'wrongMailCode'),
+  email_code_rejected: message(networkCopy, 'expiredMailCode'),
   account_not_found: message(networkCopy, 'accountNotFound'),
   invalid: message(networkCopy, 'invalidValues'),
   csrf: message(networkCopy, 'sessionChanged'),
@@ -115,10 +126,10 @@ export class AuthorityClient {
     }
   }
 
-  private async write<T>(route: string, data: unknown, method = 'POST', overrides?: Readonly<Record<string, FaultMessage>>) {
+  private async write<T>(route: string, data: unknown, options: WriteOptions = {}) {
     try {
       return await request<T>('/v1/admin/' + route, {
-        method, data, messages: overrides ? { ...messages, ...overrides } : messages,
+        ...options, data, messages: options.messages ? { ...messages, ...options.messages } : messages,
         headers: { 'X-CSRF-Token': this.csrf },
       })
     } catch (error) {
@@ -139,7 +150,7 @@ export class AuthorityClient {
     const result = await this.write<{ csrf: string }>('password', {
       current_password_verifier,
       new_password_verifier,
-    }, 'POST', { credentials: message(networkCopy, 'invalidCurrentPassword') })
+    }, { messages: { credentials: message(networkCopy, 'invalidCurrentPassword') } })
     this.csrf = result.csrf
   }
   discover = (url: string) => this.write<Discovery>('nodes/discover', { url })
@@ -147,8 +158,25 @@ export class AuthorityClient {
     node_key: node.spec.node_key, expected_state: node.state, expected_policy_version: node.version, action,
   })
   enroll = (node: Enrollment) => this.write<NodeDetails>('nodes', node)
-  policy = (key: number[], change: PolicyChange) => this.write<NodeDetails>('nodes/policy', { key, change }, 'PUT')
-  updateSettings = (changes: SettingsChanges) => this.write<PolicySnapshot>('settings', changes, 'PATCH')
+  policy = (key: number[], change: PolicyChange) => this.write<NodeDetails>('nodes/policy', { key, change }, { method: 'PUT' })
+  async testPublicMail(email: string) {
+    try {
+      const delivery = await this.write<{ address: string; challenge: { id: string } }>(
+        'public-mail', { email }, { timeoutMs: PUBLIC_MAIL_SEND_TIMEOUT_MS },
+      )
+      const id = delivery?.challenge?.id
+      if (typeof delivery?.address === 'string' && delivery.address && typeof id === 'string' && id) return delivery
+    } catch (error) {
+      if (error instanceof RequestError && (error.code === 'administrator_session' || Object.hasOwn(messages, error.code))) {
+        throw error
+      }
+    }
+    // A lost reply can follow a successful send. Only the returned challenge can verify that email.
+    throw new MessageError(message(networkCopy, 'mailUnconfirmed'))
+  }
+  confirmPublicMail = (email: string, challenge: string, code: string) =>
+    this.write<PolicySnapshot>('public-mail/verify', { email, challenge, code })
+  updateSettings = (changes: SettingsChanges) => this.write<PolicySnapshot>('settings', changes, { method: 'PATCH' })
   dismissReview = (count: number) => this.write<MilestoneReview[]>('reviews/dismiss', { count })
   setBlock = (target: Target, blocked: boolean) => this.write<Blocks>('blocks', { ...target, blocked })
 }

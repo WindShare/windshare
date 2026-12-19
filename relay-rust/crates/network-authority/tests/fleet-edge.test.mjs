@@ -392,7 +392,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   await authority.fetch('https://authority/__test/tx-commit-fail', {
     method: 'POST', body: JSON.stringify({ count: 1 }),
   });
-  await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 503 });
+  await call('/v1/accounts', { intent: 'apply', client_secret: randomBytes(32).toString('base64url') }, { status: 503 });
 
   // All partial indexes exist upfront from ensure_schema(), WITHOUT ROWID removes the
   // redundant TEXT PRIMARY KEY autoindex, and neither challenge issuance nor rate-limit pruning runs DDL.
@@ -416,15 +416,15 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   const resetSqlWrites = () => authority.fetch('https://authority/__test/sql-writes/reset', { method: 'POST' });
   const sqlWrites = async () => (await authority.fetch('https://authority/__test/sql-writes')).json();
   await resetSqlWrites();
-  const attempt = { client_secret: randomBytes(32).toString('base64url') };
+  const attempt = { intent: 'apply', client_secret: randomBytes(32).toString('base64url') };
   const powChallenge = (await call('/v1/accounts', attempt, { status: 428 })).value;
   assert.equal(powChallenge.kind, 'verification');
   // Four fresh offers share one network budget across independent DO requests.
   for (let i = 1; i <= 3; i++) {
-    await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') },
+    await call('/v1/accounts', { intent: 'apply', client_secret: randomBytes(32).toString('base64url') },
       { status: 428, headers: { 'CF-Connecting-IP': '203.0.113.' + i } });
   }
-  const limited = await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 429 });
+  const limited = await call('/v1/accounts', { intent: 'apply', client_secret: randomBytes(32).toString('base64url') }, { status: 429 });
   assert.equal(limited.value.kind, 'rate_limited');
   assert.ok(limited.value.retry_after > 0 && limited.value.retry_after <= 30);
   assert.equal(limited.response.headers.get('Retry-After'), String(limited.value.retry_after));

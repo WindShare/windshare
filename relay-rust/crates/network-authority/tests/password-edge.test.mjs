@@ -127,15 +127,15 @@ test('the Worker verifies client-derived password verifiers atomically inside th
   const firstVerifier = derivePasswordVerifier('account', 'alice', 'Correct-Horse-Battery-1');
   const secondVerifier = derivePasswordVerifier('account', 'alice', 'Correct-Horse-Battery-2');
   const wrongAccountVerifier = derivePasswordVerifier('account', 'alice', 'wrong-password-attempt');
-  await call('/v1/accounts', { client_secret: secret, username: 'alice' }, { status: 400 });
-  await call('/v1/accounts', { client_secret: secret, username: 'alice', password: 'plaintext-rejected' }, { status: 400 });
+  await call('/v1/accounts', { intent: 'apply', client_secret: secret, username: 'alice' }, { status: 400 });
+  await call('/v1/accounts', { intent: 'apply', client_secret: secret, username: 'alice', password: 'plaintext-rejected' }, { status: 400 });
   await call('/v1/accounts', {
-    client_secret: secret, username: 'alice', password_verifier: firstVerifier,
+    intent: 'apply', client_secret: secret, username: 'alice', password_verifier: firstVerifier,
   }, { status: 400, source: '198.51.100.10' });
-  const created = (await call('/v1/accounts', { client_secret: secret }, {
+  const created = (await call('/v1/accounts', { intent: 'apply', client_secret: secret }, {
     source: '198.51.100.10',
   })).value;
-  const retried = (await call('/v1/accounts', { client_secret: secret }, {
+  const retried = (await call('/v1/accounts', { intent: 'apply', client_secret: secret }, {
     source: '198.51.100.10',
   })).value;
   assert.deepEqual(retried.account, created.account);
@@ -146,7 +146,7 @@ test('the Worker verifies client-derived password verifiers atomically inside th
   // Unauthenticated /v1/accounts rejects credential fields identically for existing and unknown usernames.
   for (const probeName of ['alice', 'nonexistent-probe']) {
     const probe = await call('/v1/accounts', {
-      client_secret: randomBytes(32).toString('base64url'),
+      intent: 'apply', client_secret: randomBytes(32).toString('base64url'),
       username: probeName,
       password_verifier: firstVerifier,
     }, { status: 400, source: '198.51.100.99' });

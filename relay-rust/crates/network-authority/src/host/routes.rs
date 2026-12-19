@@ -26,7 +26,6 @@ pub struct Context {
     pub(super) csrf: String,
     pub(super) initialization: String,
     env: Env,
-    extra_email_domains: Vec<String>,
 }
 impl Context {
     pub fn new(request: &Request, env: &Env) -> worker::Result<Self> {
@@ -79,7 +78,6 @@ impl Context {
                 .secret("INITIALIZATION_TOKEN")
                 .map_or_else(|_| String::new(), |value| value.to_string()),
             env: env.clone(),
-            extra_email_domains: super::mail::extra_email_domains(env),
         })
     }
 }
@@ -166,7 +164,7 @@ pub fn dispatch(
         source,
         bearer,
         device_session,
-        extra_email_domains,
+        env,
         ..
     } = &context;
     let value = match action {
@@ -226,7 +224,10 @@ pub fn dispatch(
             let input: ConfirmEmail = parse(bytes)?;
             serde_json::to_value(authority.confirm_email(
                 bearer,
-                Mailbox::parse_with_extra_domains(&input.email, extra_email_domains)?,
+                Mailbox::parse_with_extra_domains(
+                    &input.email,
+                    &super::mail::extra_email_domains(env),
+                )?,
                 &input.challenge,
                 &input.code,
             )?)?
@@ -312,11 +313,18 @@ fn admin_routes(
             value["activity"] = instance.report();
             value
         }
-        (Method::Patch, "/v1/admin/settings") => {
-            let (settings, mode) =
-                authority.update_settings(&session, &parse::<SettingsChanges>(bytes)?)?;
-            serde_json::json!({"settings": settings, "registration_mode": mode})
+        (Method::Post, "/v1/admin/public-mail/verify") => {
+            let input: ConfirmEmail = parse(bytes)?;
+            serde_json::to_value(authority.confirm_public_mail(
+                &session,
+                &input.email,
+                &input.challenge,
+                &input.code,
+            )?)?
         }
+        (Method::Patch, "/v1/admin/settings") => serde_json::to_value(
+            authority.update_settings(&session, &parse::<SettingsChanges>(bytes)?)?,
+        )?,
         (Method::Get, "/v1/admin/accounts") => {
             serde_json::to_value(authority.accounts(&session, admin_after.as_deref())?)?
         }
@@ -411,15 +419,21 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         | Fault::InvalidNickname
         | Fault::InvalidEmail
         | Fault::UnsupportedEmail
+        | Fault::EmailDeliveryRefused
+        | Fault::PublicMailRequired
         | Fault::EmailCodeIncorrect
         | Fault::EmailCodeRejected => 400,
-        Fault::Conflict { .. } | Fault::RegistrationIssued => 409,
+        Fault::Conflict { .. }
+        | Fault::RegistrationIssued
+        | Fault::RegistrationChanged
+        | Fault::RegistrationSending => 409,
         Fault::Denied { .. } => 403,
         Fault::NodeDiscovery { failure } => failure.http_status(),
         Fault::NodeNotFound | Fault::AccountNotFound => 404,
         Fault::RateLimited { .. } | Fault::NicknameCooldown { .. } => 429,
-        Fault::Verification { .. } => 428,
-        Fault::EmailDeliveryUnavailable => 503,
+        Fault::Verification { .. } | Fault::RegistrationAvailable => 428,
+        Fault::EmailDeliveryUnavailable | Fault::RegistrationUnavailable => 503,
+        Fault::EmailDeliveryTimeout => 504,
     };
     let mut response = Response::from_json(fault)
         .map_err(failure)?

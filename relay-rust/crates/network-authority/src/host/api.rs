@@ -1,4 +1,4 @@
-use super::{activity::Service, fleet, maintenance};
+use super::{activity::Service, fleet, mail, maintenance};
 use worker::{Method, Response};
 
 pub(super) enum Reply {
@@ -8,8 +8,7 @@ pub(super) enum Reply {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Route {
-    RegistrationEmail,
-    ProfileEmail,
+    Email(mail::Route),
     Transaction(Action),
     Fleet(fleet::Route),
     PostRequired,
@@ -39,10 +38,14 @@ impl Route {
         if let Some(route) = fleet::Route::parse(path) {
             return Self::Fleet(route);
         }
+        if let Some(route) = mail::Route::parse(path) {
+            return if *method == Method::Post {
+                Self::Email(route)
+            } else {
+                Self::PostRequired
+            };
+        }
         Self::Transaction(match (method, path) {
-            (Method::Post, "/v1/accounts/email") => return Self::RegistrationEmail,
-            (Method::Post, "/v1/accounts/profile/email") => return Self::ProfileEmail,
-            (_, "/v1/accounts/email" | "/v1/accounts/profile/email") => return Self::PostRequired,
             (Method::Get, "/internal/community/seeds") => Action::CommunitySeeds,
             (Method::Post, maintenance::PRUNE_PATH) => Action::Prune,
             (_, path) if path.starts_with("/v1/admin/") => Action::Admin,
@@ -65,10 +68,12 @@ impl Route {
     // caller-supplied paths or let admin refreshes generate their own traffic.
     pub const fn service(self) -> Option<Service> {
         Some(match self {
-            Self::RegistrationEmail | Self::Transaction(Action::Register) => Service::Registration,
+            Self::Email(mail::Route::Registration) | Self::Transaction(Action::Register) => {
+                Service::Registration
+            }
             Self::Transaction(Action::Login) => Service::Login,
             Self::Transaction(Action::Ticket) => Service::Tickets,
-            Self::ProfileEmail
+            Self::Email(mail::Route::Profile)
             | Self::Transaction(
                 Action::Password | Action::Nickname | Action::VerifyEmail | Action::Revoke,
             ) => Service::Accounts,
@@ -77,6 +82,7 @@ impl Route {
                 Service::Nodes
             }
             Self::Transaction(Action::Admin | Action::CommunitySeeds | Action::Prune)
+            | Self::Email(mail::Route::PublicTest)
             | Self::Fleet(_)
             | Self::NotFound
             | Self::PostRequired => return None,

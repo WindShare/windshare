@@ -17,7 +17,10 @@ const (
 // Only an installed device can renew in the background after a refusal.
 // With just a setup secret, automatic admission could start a new account.
 func (record Record) allowsBackgroundRefresh() bool {
-	return record.Denial == "" || record.Credential != nil && record.Denial != denialCredentialRevoked
+	if record.Credential != nil {
+		return record.Denial != denialCredentialRevoked
+	}
+	return record.Denial == "" && !record.Registration.awaitsApplication()
 }
 
 func (record Record) allowsRegistrationEmail() bool {
@@ -113,16 +116,19 @@ func (service *Service) withDenialLocked(record Record) Record {
 }
 
 func (record Record) registrationChallenge() Challenge {
-	if record.Proof == nil {
+	if record.Registration == nil {
 		return Challenge{}
 	}
-	return record.Proof.Challenge
+	return record.Registration.Challenge
 }
 
 // The snapshot of an earlier command remains independent of these live options.
 type accountWorkflow struct {
-	profile      profileWorkflow
-	issuance     registrationIssuance
+	profile  profileWorkflow
+	issuance registrationIssuance
+	// Delivery availability is local to this step. Cached prompts and code
+	// retries provide no evidence that the authority can send mail again.
+	mailPause    Failure
 	verification verificationWorkflow
 	// The selected record remains the durable baseline for an unsaved rename.
 	confirmedUsername string
@@ -135,6 +141,7 @@ func (service *Service) replaceRecordLocked(record Record) {
 	workflow := &service.workflow
 	if !previous.sameRegistrationStep(record) {
 		workflow.issuance = registrationIssuance{}
+		workflow.mailPause = Failure{}
 	}
 	if !previous.sameDevice(record) {
 		workflow.profile = profileWorkflow{}
@@ -173,7 +180,7 @@ func (service *Service) adoptLocked(record Record) {
 	// identity. Saving work during an explicit solve must keep its progress.
 	challenge := record.registrationChallenge()
 	preserveProgress := service.state == Registering && challenge.Mode == workChallenge
-	promptChanged := record.Credential == nil && challenge != service.record.registrationChallenge() && !preserveProgress
+	promptChanged := record.Credential == nil && !record.sameRegistrationStep(service.record) && !preserveProgress
 	service.replaceRecordLocked(record)
 	if sourceChanged || service.state == "" || recoveredStorage || promptChanged {
 		// Progress and retry deadlines belong to the previous selection or local store failure.
@@ -234,8 +241,8 @@ func (service *Service) cachedState(record Record) (State, Failure) {
 			return Ready, Failure{}
 		}
 		return RefreshRequired, Failure{}
-	case record.Proof != nil:
-		return requiredState(record.Proof.Challenge), Failure{}
+	case record.Registration != nil:
+		return record.Registration.requiredState(), Failure{}
 	default:
 		return Pending, Failure{}
 	}

@@ -3,7 +3,6 @@ use crate::{
     Profile, Rate, Registration, RegistrationOutcome, RegistrationPolicy, Session, Store,
     StoredPassword,
     admission::{ThrottleTarget, WorkIssuance},
-    challenges::Answer,
     password::invalid_credentials,
     profile::email_owner_key,
     store::{key, load, save},
@@ -43,7 +42,9 @@ const PASSWORD_CHANGE_GLOBAL_RATE: Rate = Rate {
     refill_seconds: 1,
 };
 
-#[derive(Clone, Copy)]
+pub mod delivery;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RegistrationAttempt([u8; 32]);
 
 impl RegistrationAttempt {
@@ -119,12 +120,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
         request: Registration,
         issuance: &mut WorkIssuance,
     ) -> Result<RegistrationOutcome> {
-        let attempt = RegistrationAttempt::from_secret(&request.client_secret)?;
+        let attempt = RegistrationAttempt::from_secret(request.client_secret())?;
         // Persisted client entropy makes a lost setup response safe to retry without
         // creating another principal or spending another registration slot.
         if attempt.is_issued(&self.store)? {
             return self
-                .refresh(&request.client_secret)
+                .refresh(request.client_secret())
                 .map(RegistrationOutcome::Existing);
         }
         let settings = self.settings()?;
@@ -132,7 +133,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let admission = self.admit_registration(
             source,
             attempt,
-            Answer::parse(request.challenge.as_deref(), request.solution.as_deref())?,
+            &request,
             &settings,
             account_count,
             issuance,
@@ -158,7 +159,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 ?mode,
             );
             return self
-                .new_credential(account.id, request.client_secret)
+                .new_credential(account.id, request.into_client_secret())
                 .map(RegistrationOutcome::Existing);
         }
         let source_bucket = admission.source_bucket().to_owned();
@@ -193,9 +194,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 &format!("review/{count}"),
                 &self.environment.now(),
             )?;
-            let email_configured = self.environment.email_delivery_configured();
             tracing::info!(event = "account_registration_milestone", count, policy = ?settings.registration,
-                next_mode = ?settings.registration.mode(count, email_configured), email_configured);
+                next_mode = ?settings.registration.mode(count));
         }
         tracing::info!(
             event = "account_created",
@@ -205,7 +205,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             ?mode,
             count,
         );
-        self.new_credential(id, request.client_secret)
+        self.new_credential(id, request.into_client_secret())
             .map(RegistrationOutcome::Created)
     }
 

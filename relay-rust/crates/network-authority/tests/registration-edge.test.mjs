@@ -6,7 +6,7 @@ import { fixture, registrationLimits } from './local-worker.mjs';
 test('registration ingress isolates normalized sources and preserves retry advice', async t => {
   const { worker } = await fixture(t, {}, { registrationLimit: 1 });
   const secret = randomBytes(32).toString('base64url');
-  const body = JSON.stringify({ client_secret: secret });
+  const body = JSON.stringify({ intent: 'apply', client_secret: secret });
   const register = source => worker.fetch('https://localhost/v1/accounts', {
     method: 'POST', body,
     headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': source },
@@ -33,7 +33,7 @@ test('registration ingress isolates normalized sources and preserves retry advic
 
 test('an unavailable edge limiter still permits idempotent registration at the authority', async t => {
   const { worker } = await fixture(t, {}, { registrationLimit: null });
-  const body = JSON.stringify({ client_secret: randomBytes(32).toString('base64url') });
+  const body = JSON.stringify({ intent: 'apply', client_secret: randomBytes(32).toString('base64url') });
   const register = async () => {
     const response = await worker.fetch('https://localhost/v1/accounts', {
       method: 'POST', body, headers: { 'Content-Type': 'application/json' },

@@ -39,16 +39,16 @@ fn invalid_callers_and_targets_spend_only_source_credit() {
     }
     assert!(
         service
-            .revoke_credential("a", &caller.client_secret, [0; 16])
+            .revoke_credential("a", caller.client_secret(), [0; 16])
             .is_err()
     );
     assert!(
         service
-            .revoke_credential("a", &caller.client_secret, other.credential)
+            .revoke_credential("a", caller.client_secret(), other.credential)
             .is_err()
     );
     limited(
-        service.revoke_credential("a", &caller.client_secret, id),
+        service.revoke_credential("a", caller.client_secret(), id),
         60,
     );
     assert_eq!(
@@ -64,7 +64,7 @@ fn invalid_callers_and_targets_spend_only_source_credit() {
     );
     assert_eq!(service.revocation_seq().unwrap(), 0);
     service
-        .revoke_credential("b", &caller.client_secret, id)
+        .revoke_credential("b", caller.client_secret(), id)
         .unwrap();
 }
 
@@ -79,8 +79,11 @@ fn changing_sources_cannot_bypass_account_or_global_budgets() {
             let mut id = [user; 16];
             id[0] = device + 100;
             sibling(&mut service, account, id);
-            let result =
-                service.revoke_credential(&format!("{source}-{device}"), &caller.client_secret, id);
+            let result = service.revoke_credential(
+                &format!("{source}-{device}"),
+                caller.client_secret(),
+                id,
+            );
             if user == 7 {
                 limited(result, 1);
                 break;
@@ -103,7 +106,7 @@ fn replay_is_read_only_even_when_history_has_expired() {
     let secret = sibling(&mut service, account, id);
     let revoke = |service: &mut Service| {
         service
-            .revoke_credential("a", &caller.client_secret, id)
+            .revoke_credential("a", caller.client_secret(), id)
             .unwrap();
     };
     revoke(&mut service);
@@ -123,7 +126,7 @@ fn replay_is_read_only_even_when_history_has_expired() {
         service.prune_revocation_log().unwrap();
     }
     assert!(service.refresh(&secret).is_err());
-    assert!(service.refresh(&caller.client_secret).is_ok());
+    assert!(service.refresh(caller.client_secret()).is_ok());
     assert_eq!(
         pull(&service, 0),
         RevocationResult::Gap {
@@ -134,7 +137,7 @@ fn replay_is_read_only_even_when_history_has_expired() {
     let mut credentials = vec![
         id,
         [99; 16],
-        service.refresh(&caller.client_secret).unwrap().credential,
+        service.refresh(caller.client_secret()).unwrap().credential,
     ];
     credentials.sort_unstable();
     assert_eq!(
@@ -223,7 +226,7 @@ fn self_revocation_retries_cannot_authorize_sibling_changes() {
     let id = [77; 16];
     let secret = sibling(&mut service, session.account, id);
     let revoke = |service: &mut Service, target| {
-        service.revoke_credential("a", &caller.client_secret, target)
+        service.revoke_credential("a", caller.client_secret(), target)
     };
     revoke(&mut service, session.credential).unwrap();
     let writes = service.store.put_count;
@@ -233,5 +236,5 @@ fn self_revocation_retries_cannot_authorize_sibling_changes() {
     assert_eq!(service.store.put_count, writes + 1);
     assert_eq!(service.revocation_seq().unwrap(), 1);
     assert!(service.refresh(&secret).is_ok());
-    assert!(service.refresh(&caller.client_secret).is_err());
+    assert!(service.refresh(caller.client_secret()).is_err());
 }

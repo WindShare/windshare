@@ -19,9 +19,16 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
-const registrationEmailPath = "/v1/accounts/email"
+const (
+	registrationPath      = "/v1/accounts"
+	registrationEmailPath = registrationPath + "/email"
+)
 
-var errRegistrationIssued = errors.New("registration credential already issued")
+var (
+	errRegistrationSending   = errors.New("registration email in flight")
+	errRegistrationAvailable = errors.New("automatic registration available")
+	errRegistrationIssued    = errors.New("registration credential already issued")
+)
 
 // Only a decoded authority refusal is evidence about access. A cached fault
 // or an error from the transport cannot establish a new denial.
@@ -59,7 +66,10 @@ var authorityFaults = map[string]struct {
 	"verification":               {http.StatusPreconditionRequired, FailureServiceResponse},
 	"rate_limited":               {http.StatusTooManyRequests, FailureRateLimited},
 	"nickname_cooldown":          {http.StatusTooManyRequests, FailureNicknameCooldown},
+	"registration_unavailable":   {http.StatusServiceUnavailable, FailureRegistrationUnavailable},
+	"email_delivery_refused":     {http.StatusBadRequest, FailureEmailDeliveryRefused},
 	"email_delivery_unavailable": {http.StatusServiceUnavailable, FailureEmailDeliveryUnavailable},
+	"email_delivery_timeout":     {http.StatusGatewayTimeout, FailureEmailDeliveryTimeout},
 }
 
 // Keep the original cause available to errors.As, while snapshots and logs
@@ -133,6 +143,16 @@ func decodeAuthorityFault(route string, status int, data []byte) error {
 	var failure fault
 	if json.Unmarshal(data, &failure) != nil {
 		return Unconfirmed.failure(HTTPStatusError(status))
+	}
+	if route == registrationPath && status == http.StatusPreconditionRequired && failure.Kind == "registration_available" {
+		return Rejected.failure(errRegistrationAvailable)
+	}
+	if route == registrationPath && status == http.StatusConflict && failure.Kind == "registration_sending" {
+		return Rejected.failure(errRegistrationSending)
+	}
+	// Only the registration endpoint can retire an answer as obsolete.
+	if route == registrationPath && status == http.StatusConflict && failure.Kind == "registration_changed" {
+		return Rejected.failure(errSetupChanged)
 	}
 	// This conflict concerns a setup, never a profile email or a login.
 	if route == registrationEmailPath && status == http.StatusConflict && failure.Kind == "registration_issued" {

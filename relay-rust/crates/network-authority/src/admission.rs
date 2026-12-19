@@ -2,7 +2,8 @@ mod issuance;
 pub use issuance::WorkIssuance;
 
 use crate::{
-    Authority, Challenge, Environment, Fault, Rate, RegistrationMode, Settings, Store,
+    Authority, Challenge, Environment, Fault, Rate, Registration, RegistrationMode, Settings,
+    Store,
     challenges::{
         AcceptedEmail, Answer, CHALLENGE_SECONDS, EmailCheck, EmailRecipient, fingerprint, work,
     },
@@ -173,6 +174,14 @@ struct RegistrationContext<'a> {
     now: u64,
 }
 
+impl RegistrationContext<'_> {
+    fn changed(&self) -> anyhow::Error {
+        tracing::debug!(event = "registration_answer_obsolete",
+            attempt = %self.attempt.fingerprint(), source_bucket = self.source_bucket, required = ?self.mode);
+        Fault::RegistrationChanged.into()
+    }
+}
+
 impl<R: Store, E: Environment> Authority<R, E> {
     fn daily_digest(&self, domain: &[u8], identity: &[u8], now: u64) -> [u8; 32] {
         // Key source buckets and logs with the active PASSWORD_PEPPER plus the UTC day
@@ -281,46 +290,97 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(())
     }
 
+    // A request started before delivery cannot know its revision. Resolve that
+    // race in the same transaction as issuance, even for an already solved PoW.
+    fn protect_registration_email(&self, ctx: &RegistrationContext<'_>) -> Result<()> {
+        if let Some(challenge) = self.live_registration_email(ctx.attempt, ctx.now)? {
+            return Err(verification_required(ctx, challenge));
+        }
+        if self.registration_sends.contains(ctx.attempt) {
+            tracing::debug!(event = "registration_email_in_flight",
+                attempt = %ctx.attempt.fingerprint(), source_bucket = ctx.source_bucket);
+            return Err(Fault::RegistrationSending.into());
+        }
+        Ok(())
+    }
+
     fn authorize_registration(
         &mut self,
         ctx: &RegistrationContext<'_>,
-        answer: Option<Answer<'_>>,
+        request: &Registration,
         settings: &Settings,
         issuance: &mut WorkIssuance,
     ) -> Result<Authorization> {
+        if let Registration::Verify {
+            challenge,
+            solution,
+            ..
+        } = request
+        {
+            let answer = Answer::new(challenge, solution)?;
+            if answer.is_registration_email() {
+                // A delivered code still identifies its mailbox after a policy change.
+                match self.check_registration_email(ctx.attempt, answer)? {
+                    EmailCheck::Accepted(email) => return Ok(Authorization::Email(email)),
+                    EmailCheck::Retry(challenge) => {
+                        return Err(verification_required(ctx, challenge));
+                    }
+                    EmailCheck::Unavailable if ctx.mode != RegistrationMode::Email => {
+                        return Err(ctx.changed());
+                    }
+                    EmailCheck::Unavailable => {}
+                }
+            } else if ctx.mode != RegistrationMode::Email {
+                self.protect_registration_email(ctx)?;
+                let checked = work::verify(
+                    self.environment.password_peppers(),
+                    ctx.attempt,
+                    ctx.now,
+                    answer,
+                );
+                tracing::debug!(
+                    event = "registration_work_checked",
+                    attempt = %ctx.attempt.fingerprint(),
+                    source_bucket = ctx.source_bucket,
+                    challenge_fingerprint = %fingerprint(answer.id),
+                    configured_bits = settings.pow_bits,
+                    issued_bits = checked.as_ref().ok().map(|terms| terms.bits),
+                    rejection = ?checked.as_ref().err(),
+                    accepted = checked.is_ok(),
+                );
+                if checked.is_ok() {
+                    return Ok(Authorization::Work);
+                }
+                // A stale answer is never consent to automatic registration.
+                if ctx.mode == RegistrationMode::Automatic {
+                    return Err(ctx.changed());
+                }
+            }
+        } else {
+            self.protect_registration_email(ctx)?;
+        }
         let challenge = match ctx.mode {
+            RegistrationMode::Automatic if matches!(request, Registration::Inspect { .. }) => {
+                return Err(Fault::RegistrationAvailable.into());
+            }
             RegistrationMode::Automatic => return Ok(Authorization::Automatic),
             RegistrationMode::ProofOfWork => {
-                let peppers = self.environment.password_peppers();
-                if let Some(answer) = answer {
-                    let checked = work::verify(peppers, ctx.attempt, ctx.now, answer);
-                    tracing::debug!(
-                        event = "registration_work_checked",
-                        attempt = %ctx.attempt.fingerprint(),
-                        source_bucket = ctx.source_bucket,
-                        challenge_fingerprint = %fingerprint(answer.id),
-                        configured_bits = settings.pow_bits,
-                        issued_bits = checked.as_ref().ok().map(|terms| terms.bits),
-                        rejection = ?checked.as_ref().err(),
-                        accepted = checked.is_ok(),
-                    );
-                    if checked.is_ok() {
-                        return Ok(Authorization::Work);
-                    }
-                }
-                issuance.challenge(ctx, settings, peppers)?
+                issuance.challenge(ctx, settings, self.environment.password_peppers())?
             }
-            RegistrationMode::Email => match self.check_registration_email(ctx.attempt, answer)? {
-                EmailCheck::Accepted(email) => return Ok(Authorization::Email(email)),
-                EmailCheck::Retry(challenge) => challenge,
-                EmailCheck::Unavailable => Challenge {
+            RegistrationMode::Email => {
+                if self.registration_sender()?.is_none() {
+                    tracing::debug!(event = "registration_mail_not_ready",
+                        attempt = %ctx.attempt.fingerprint(), source_bucket = ctx.source_bucket);
+                    return Err(Fault::RegistrationUnavailable.into());
+                }
+                Challenge {
                     id: String::new(),
                     delivery_revision: None,
                     mode: ctx.mode,
                     bits: 0,
                     expires_at: ctx.now + CHALLENGE_SECONDS,
-                },
-            },
+                }
+            }
         };
         Err(verification_required(ctx, challenge))
     }
@@ -329,7 +389,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         &mut self,
         source: &str,
         attempt: RegistrationAttempt,
-        answer: Option<Answer<'_>>,
+        request: &Registration,
         settings: &Settings,
         account_count: u64,
         issuance: &mut WorkIssuance,
@@ -355,9 +415,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         if local.bucket.credit == settings.source_rate.burst {
             local.bursts = 0;
         }
-        let policy_mode = settings
-            .registration
-            .mode(account_count, self.environment.email_delivery_configured());
+        let policy_mode = settings.registration.mode(account_count);
         let local_wait = local.bucket.retry_after(&settings.source_rate, now);
         let global_wait = global.retry_after(&settings.global_rate, now);
         let retry_after = local_wait.max(global_wait);
@@ -400,8 +458,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
             global_credit: global.credit,
             now,
         };
-        let authorization = self.authorize_registration(&ctx, answer, settings, issuance)?;
-        Ok(RegistrationAdmission {
+        let authorization = self.authorize_registration(&ctx, request, settings, issuance)?;
+        let admission = RegistrationAdmission {
             source_key,
             source_bucket,
             source: local,
@@ -410,7 +468,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
             global_rate: settings.global_rate.clone(),
             now,
             authorization,
-        })
+        };
+        if admission.mode() != mode {
+            tracing::info!(event = "registration_proof_honored",
+                attempt = %attempt.fingerprint(), source_bucket = admission.source_bucket(),
+                required = ?mode, verified = ?admission.mode());
+        }
+        Ok(admission)
     }
 }
 
@@ -427,8 +491,10 @@ fn verification_required(ctx: &RegistrationContext<'_>, challenge: Challenge) ->
         event = "registration_verification_required",
         attempt = %ctx.attempt.fingerprint(),
         source_bucket = ctx.source_bucket,
-        mode = ?ctx.mode,
-        reason = if ctx.escalated { "source_burst" } else { "policy" },
+        mode = ?challenge.mode,
+        required = ?ctx.mode,
+        reason = if challenge.delivery_revision.is_some() { "email_retry" }
+            else if ctx.escalated { "source_burst" } else { "policy" },
     );
     Fault::Verification { challenge }.into()
 }

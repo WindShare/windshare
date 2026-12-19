@@ -20,15 +20,14 @@ pub struct Answer<'a> {
 }
 
 impl<'a> Answer<'a> {
-    pub(crate) fn parse(id: Option<&'a str>, solution: Option<&'a str>) -> Result<Option<Self>> {
-        let (Some(id), Some(solution)) = (id, solution) else {
-            return Ok(None);
-        };
+    pub(crate) fn new(id: &'a str, solution: &'a str) -> Result<Self> {
         ensure!(
-            id.len() <= MAX_CHALLENGE_ID_BYTES && solution.len() <= MAX_SOLUTION_BYTES,
+            !id.is_empty()
+                && id.len() <= MAX_CHALLENGE_ID_BYTES
+                && solution.len() <= MAX_SOLUTION_BYTES,
             Fault::Invalid
         );
-        Ok(Some(Self { id, solution }))
+        Ok(Self { id, solution })
     }
 }
 

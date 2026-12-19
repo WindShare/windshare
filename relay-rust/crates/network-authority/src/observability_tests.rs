@@ -207,7 +207,7 @@ fn registration_traces_record_attempt_fingerprint_and_rate_limit_escalation() {
     save(&mut authority.store, "settings", &settings).unwrap();
 
     let first_request = registration(1);
-    let raw_secret = first_request.client_secret.clone();
+    let raw_secret = first_request.client_secret().to_owned();
     let raw_digest = URL_SAFE_NO_PAD.encode(crate::registration::digest(&raw_secret));
 
     let events = capture_events(|| {
@@ -322,10 +322,10 @@ fn email_registration_and_recovery_traces_record_mode_and_attempt() {
     authority
         .register(
             "src-email",
-            Registration {
-                challenge: Some(challenge.id),
-                solution: Some(code),
-                ..first
+            Registration::Verify {
+                client_secret: first.client_secret().to_owned(),
+                challenge: challenge.id,
+                solution: code,
             },
         )
         .unwrap();
@@ -339,10 +339,10 @@ fn email_registration_and_recovery_traces_record_mode_and_attempt() {
         authority
             .register(
                 "src-email",
-                Registration {
-                    challenge: Some(challenge.id),
-                    solution: Some(code),
-                    ..recovery
+                Registration::Verify {
+                    client_secret: recovery.client_secret().to_owned(),
+                    challenge: challenge.id,
+                    solution: code,
                 },
             )
             .unwrap();

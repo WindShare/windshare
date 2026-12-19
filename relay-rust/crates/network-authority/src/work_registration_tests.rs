@@ -55,10 +55,37 @@ fn solved(secret: u8, challenge: Challenge) -> Registration {
             hash[0].leading_zeros() >= u32::from(challenge.bits)
         })
         .unwrap();
-    Registration {
-        challenge: Some(challenge.id),
-        solution: Some(solution),
-        ..registration(secret)
+    Registration::Verify {
+        client_secret: setup_secret(secret),
+        challenge: challenge.id,
+        solution,
+    }
+}
+
+#[test]
+fn work_can_finish_after_relaxation_but_cannot_replace_required_email() {
+    for next in [RegistrationPolicy::Email, RegistrationPolicy::Automatic] {
+        let mut authority = work_authority(2, 10);
+        let answer = solved(1, work_challenge(&mut authority, "source", 1));
+        let mut settings = authority.settings().unwrap();
+        settings.registration = next;
+        save(&mut authority.store, "settings", &settings).unwrap();
+        if next == RegistrationPolicy::Email {
+            assert!(
+                matches!(registration_fault(&mut authority, "source", answer),
+                Fault::Verification { challenge } if challenge.mode == RegistrationMode::Email && challenge.id.is_empty())
+            );
+            assert_eq!(authority.account_count().unwrap(), 0);
+        } else {
+            assert!(
+                authority
+                    .register("source", answer)
+                    .unwrap()
+                    .profile
+                    .email
+                    .is_none()
+            );
+        }
     }
 }
 
@@ -223,7 +250,9 @@ fn completed_work_survives_cold_start_and_network_change_and_redeems_once() {
     authority.environment.work_issuance = WorkIssuance::default();
     authority.environment.now += 1;
     let replacement = work_challenge(&mut authority, "mobile", 1);
-    assert_ne!(Some(&replacement.id), answer.challenge.as_ref());
+    assert!(
+        matches!(&answer, Registration::Verify { challenge, .. } if *challenge != replacement.id)
+    );
     let created = authority.register("mobile", answer.clone()).unwrap();
     let retried = authority.register("wifi", answer).unwrap();
     assert_eq!(created.credential, retried.credential);
@@ -270,8 +299,7 @@ fn work_is_bound_to_the_attempt_difficulty_and_authenticated_expiry() {
     let first = work_challenge(&mut authority, "shared", 1);
     let expired_at = first.expires_at;
     let answer = solved(1, first.clone());
-    let mut wrong_attempt = answer.clone();
-    wrong_attempt.client_secret = registration(2).client_secret;
+    let wrong_attempt = solved(2, first.clone());
     authority.environment.now += 1;
     let mut altered_expiry = first.clone();
     let mut bytes = URL_SAFE_NO_PAD.decode(&first.id).unwrap();
@@ -287,9 +315,10 @@ fn work_is_bound_to_the_attempt_difficulty_and_authenticated_expiry() {
         wrong_attempt,
         solved(1, altered_expiry),
         solved(1, altered_difficulty),
-        Registration {
-            challenge: Some("invalid".into()),
-            ..answer.clone()
+        Registration::Verify {
+            client_secret: setup_secret(1),
+            challenge: "invalid".into(),
+            solution: "incorrect".into(),
         },
     ];
     let writes = authority.store.put_count;
@@ -319,13 +348,12 @@ fn rejected_work_keeps_the_live_challenge_without_writing_attempts() {
     let first = work_challenge(&mut authority, "wifi", 1);
     let writes = authority.store.put_count;
     let mut request = registration(1);
-    request.challenge = Some(first.id.clone());
-    request.solution = Some("incorrect".to_owned());
+    request.answer(first.id.clone(), "incorrect".to_owned());
     assert!(matches!(
         registration_fault(&mut authority, "wifi", request.clone()),
         Fault::Verification { challenge } if challenge.id == first.id
     ));
-    request.solution = Some("x".repeat(129));
+    request.change_solution("x".repeat(129));
     assert!(matches!(
         registration_fault(&mut authority, "wifi", request),
         Fault::Invalid
@@ -471,5 +499,50 @@ fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
     assert_eq!(
         authority.store.scan("throttle/probe/", None).unwrap().len(),
         1
+    );
+}
+
+#[test]
+fn previously_solved_work_cannot_claim_a_setup_with_a_live_email() {
+    let mut authority = work_authority(2, 10);
+    let work = solved(1, work_challenge(&mut authority, "source", 1));
+    let mut settings = authority.settings().unwrap();
+    settings.registration = RegistrationPolicy::Email;
+    save(&mut authority.store, "settings", &settings).unwrap();
+    let (_, mail) = authority
+        .prepare_email("source", registration_email(&work), "alice@qq.com", &[])
+        .unwrap();
+    settings.registration = RegistrationPolicy::Automatic;
+    save(&mut authority.store, "settings", &settings).unwrap();
+    assert!(matches!(
+        registration_fault(&mut authority, "source", work.clone()),
+        Fault::RegistrationSending
+    ));
+    let code = mail.code().to_owned();
+    let delivery = mail
+        .accepted(&mut authority.store, authority.environment.now())
+        .unwrap();
+    for policy in [
+        RegistrationPolicy::ProofOfWork,
+        RegistrationPolicy::Automatic,
+    ] {
+        settings.registration = policy;
+        save(&mut authority.store, "settings", &settings).unwrap();
+        assert!(
+            matches!(registration_fault(&mut authority, "source", work.clone()),
+            Fault::Verification {challenge} if challenge == delivery)
+        );
+        assert_eq!(authority.account_count().unwrap(), 0);
+    }
+    let mut answer = registration(1);
+    answer.answer(delivery.id, code);
+    assert_eq!(
+        authority
+            .register("source", answer)
+            .unwrap()
+            .profile
+            .email
+            .as_deref(),
+        Some("alice@qq.com")
     );
 }

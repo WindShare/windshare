@@ -5,10 +5,8 @@ use sha2::{Digest, Sha256};
 fn account_contract_vectors_match_go_and_browser() {
     let mut authority = fixture();
     let session = authority.register("vector", registration(90)).unwrap();
-    authority
-        .set_nickname(&registration(90).client_secret, "春风")
-        .unwrap();
-    let refreshed = authority.refresh(&registration(90).client_secret).unwrap();
+    authority.set_nickname(&setup_secret(90), "春风").unwrap();
+    let refreshed = authority.refresh(&setup_secret(90)).unwrap();
     let root = SigningKey::from_bytes(&[41; 32]);
     let node = SigningKey::from_bytes(&[43; 32]);
     let generation = Generation {
@@ -78,10 +76,9 @@ fn email_requires_delivered_secret_and_password_setup_keeps_account_identity() {
         )
         .unwrap();
     let mut proof = request.clone();
-    proof.challenge = Some(challenge.id);
-    proof.solution = Some("anything".into());
+    proof.answer(challenge.id, "anything".into());
     assert!(authority.register("source", proof.clone()).is_err());
-    proof.solution = Some(secret);
+    proof.change_solution(secret);
     let session = authority.register("source", proof).unwrap();
     assert_eq!(session.profile.email.as_deref(), Some("alice@qq.com"));
     // A device may lose the final local write after its code has been consumed.
@@ -98,12 +95,12 @@ fn email_requires_delivered_secret_and_password_setup_keeps_account_identity() {
             Some(Fault::RegistrationIssued)
         ));
     }
-    let resumed = authority.refresh(&request.client_secret).unwrap();
+    let resumed = authority.refresh(request.client_secret()).unwrap();
     assert_eq!(resumed.credential, session.credential);
     assert_eq!(resumed.account, session.account);
     let verifier = test_verifier("correct horse battery");
     let updated = authority
-        .set_password("source", &request.client_secret, "Alice", &verifier)
+        .set_password("source", request.client_secret(), "Alice", &verifier)
         .unwrap();
     assert_eq!(updated.account, session.account);
     let sibling = authority.login("source", "alice", &verifier).unwrap();
@@ -151,8 +148,7 @@ fn mistyped_registration_email_code_keeps_its_challenge_until_attempts_run_out()
     let (delivered, code) = authority
         .deliver_email("source", registration_email(&proof), &address)
         .unwrap();
-    proof.challenge = Some(delivered.id.clone());
-    proof.solution = Some("mistyped".into());
+    proof.answer(delivered.id.clone(), "mistyped".into());
     let prompt = |authority: &mut Authority<Memory, Clock>, proof: &Registration| match authority
         .register("source", proof.clone())
         .unwrap_err()
@@ -177,28 +173,26 @@ fn mistyped_registration_email_code_keeps_its_challenge_until_attempts_run_out()
     let used = prompt(&mut authority, &proof);
     assert!(used.delivery_revision.is_none());
     assert!(used.id.is_empty() && used.mode == RegistrationMode::Email);
-    proof.solution = Some(code);
+    proof.change_solution(code);
     assert_eq!(prompt(&mut authority, &proof).id, "");
 
     // Unknown ids and expired challenges keep the id-less prompt too.
     let (delivered, code) = authority
         .deliver_email("source", registration_email(&proof), &address)
         .unwrap();
-    proof.challenge = Some("unknown".into());
-    proof.solution = Some("mistyped".into());
+    proof.answer("unknown".into(), "mistyped".into());
     assert_eq!(prompt(&mut authority, &proof).id, "");
-    proof.challenge = Some(delivered.id.clone());
+    proof.answer(delivered.id.clone(), "mistyped".into());
     assert_eq!(prompt(&mut authority, &proof), delivered);
-    proof.solution = Some(code);
+    proof.change_solution(code);
     let session = authority.register("source", proof.clone()).unwrap();
     assert_eq!(session.profile.email.as_deref(), Some("alice@qq.com"));
 
-    proof.client_secret = registration(9).client_secret;
+    proof = registration(9);
     let (delivered, _) = authority
         .deliver_email("other-source", registration_email(&proof), &address)
         .unwrap();
-    proof.challenge = Some(delivered.id.clone());
-    proof.solution = Some("mistyped".into());
+    proof.answer(delivered.id.clone(), "mistyped".into());
     authority.environment.now = delivered.expires_at;
     let expired = authority
         .register("other-source", proof)
@@ -236,8 +230,7 @@ fn the_last_work_registration_reuses_its_challenge_and_creates_a_profile_without
             hash[0].leading_zeros() >= u32::from(challenge.bits)
         })
         .unwrap();
-    request.challenge = Some(challenge.id);
-    request.solution = Some(solution);
+    request.answer(challenge.id, solution);
     let registered = authority.register("source", request).unwrap();
     assert_eq!(registered.profile, Profile::default());
     assert_eq!(authority.account_count().unwrap(), 4_000);
