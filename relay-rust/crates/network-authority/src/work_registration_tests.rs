@@ -166,20 +166,49 @@ fn network_backpressure_precedes_work_and_spares_retries_and_redemption() {
 }
 
 #[test]
-fn network_offer_burst_only_counts_slots_available_before_expiry() {
-    let mut authority = work_authority(2, 2);
+fn passive_discovery_leaves_room_for_registration_without_granting_an_extra_slot() {
+    const HOURLY_REFILL_SECONDS: u64 = 60 * 60;
+    let mut authority = work_authority(1, 1);
+    let mut settings = authority.settings().unwrap();
+    settings.global_rate.refill_seconds = HOURLY_REFILL_SECONDS;
+    save(&mut authority.store, "settings", &settings).unwrap();
+
+    let passive = work_challenge(&mut authority, "passive", 1);
+    let active = work_challenge(&mut authority, "active", 2);
+    assert!(matches!(
+        registration_fault(&mut authority, "third", registration(3)),
+        Fault::RateLimited {
+            retry_after: challenges::CHALLENGE_SECONDS
+        }
+    ));
+    assert_eq!(authority.account_count().unwrap(), 0);
+
+    authority.register("active", solved(2, active)).unwrap();
+    assert!(matches!(
+        registration_fault(&mut authority, "passive", solved(1, passive)),
+        Fault::RateLimited {
+            retry_after: HOURLY_REFILL_SECONDS
+        }
+    ));
+    assert_eq!(authority.account_count().unwrap(), 1);
+}
+
+#[test]
+fn network_offer_burst_excludes_refills_at_expiry() {
+    let mut authority = work_authority(2, 3);
     let mut settings = authority.settings().unwrap();
     settings.global_rate.refill_seconds = challenges::CHALLENGE_SECONDS;
     settings.registration = RegistrationPolicy::Automatic;
     save(&mut authority.store, "settings", &settings).unwrap();
     authority.register("first", registration(1)).unwrap();
 
-    // One slot remains. The next one arrives exactly when the offer expires.
+    // Two slots remain. The next one arrives exactly when the offers expire.
     settings.registration = RegistrationPolicy::ProofOfWork;
     save(&mut authority.store, "settings", &settings).unwrap();
     let first = work_challenge(&mut authority, "second", 2);
+    work_challenge(&mut authority, "third", 3);
     assert!(matches!(
-        registration_fault(&mut authority, "third", registration(3)),
+        registration_fault(&mut authority, "fourth", registration(4)),
         Fault::RateLimited { retry_after: 225 }
     ));
     authority.register("second", solved(2, first)).unwrap();

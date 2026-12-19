@@ -7,6 +7,7 @@ use anyhow::Result;
 use hashlink::LruCache;
 
 const WORK_ISSUANCE_HEADROOM: u64 = 4;
+const MIN_GLOBAL_OFFER_BURST: u64 = 2;
 // Eviction bounds memory independently of the configured rates.
 const TRACKED_SOURCES: usize = 8192;
 const RECENT_ATTEMPTS: usize = 8192;
@@ -94,11 +95,14 @@ impl WorkIssuance {
 }
 
 fn global_issuance_rate(rate: &Rate, available: u64) -> Rate {
-    // Avoid sending a burst of clients to do more work than could be redeemed
-    // before expiry. This is a pacing hint, never a reservation of durable slots.
     let refills = (CHALLENGE_SECONDS - 1) / rate.refill_seconds;
+    let estimated_slots = available.saturating_add(refills);
     let mut offers = issuance_rate(rate);
-    offers.burst = offers.burst.min(available.saturating_add(refills));
+    // First-share discovery can fetch work before the user opts in. Allow one
+    // abandoned offer even when only one registration can finish before expiry.
+    offers.burst = offers
+        .burst
+        .min(estimated_slots.max(MIN_GLOBAL_OFFER_BURST));
     offers.refill_seconds = offers.refill_seconds.min(CHALLENGE_SECONDS);
     offers
 }
