@@ -13,7 +13,7 @@ fn seed_password_account(
     verifier: &PasswordVerifier,
 ) -> (AccountId, String) {
     let request = registration(secret_byte);
-    let secret = request.client_secret.clone();
+    let secret = request.client_secret().to_owned();
     let source = format!("seed-{secret_byte}");
     let session = authority.register(&source, request).unwrap();
     authority
@@ -110,7 +110,7 @@ fn shared_password_verifier_vectors_parse_and_verify_with_domain_separation() {
         .initialize_admin("init", "init", username, &admin_verifier)
         .unwrap();
     let req = registration(40);
-    let secret = req.client_secret.clone();
+    let secret = req.client_secret().to_owned();
     authority.register("vector-ip", req).unwrap();
     authority
         .set_password("vector-ip", &secret, username, &account_verifier)
@@ -158,7 +158,7 @@ fn independent_random_salts_prevent_cookie_resurrection() {
     let mut authority = fixture();
     let original = test_verifier("correct horse battery");
     let replacement = test_verifier("another valid password");
-    let secret = registration(1).client_secret;
+    let secret = setup_secret(1);
     let session = authority
         .register_with_password("source", registration(1), "alice", "correct horse battery")
         .unwrap();
@@ -254,7 +254,7 @@ fn password_change_limits_atomically_without_burning_global_on_invalid_input() {
     let mut spent = 5;
     for acct_idx in 3..=20u8 {
         let req = registration(acct_idx);
-        let secret = req.client_secret.clone();
+        let secret = req.client_secret().to_owned();
         authority
             .register(&format!("seed-{acct_idx}"), req)
             .unwrap();
@@ -481,7 +481,7 @@ fn registration_rejects_credential_fields_and_consumes_pow_proof_atomically() {
     save(&mut authority.store, "settings", &settings).unwrap();
 
     let mut request = registration(4);
-    let secret = request.client_secret.clone();
+    let secret = request.client_secret().to_owned();
     let verifier = test_verifier("correct horse battery");
     let challenge = match fault_of(authority.register("src", request.clone())) {
         Fault::Verification { challenge } => challenge,
@@ -497,8 +497,7 @@ fn registration_rejects_credential_fields_and_consumes_pow_proof_atomically() {
             digest[0].leading_zeros() >= u32::from(challenge.bits)
         })
         .unwrap();
-    request.challenge = Some(challenge.id);
-    request.solution = Some(solution);
+    request.answer(challenge.id, solution);
 
     let created = authority.register("src", request.clone()).unwrap();
     let retried = authority.register("src", request).unwrap();
@@ -512,7 +511,8 @@ fn registration_rejects_credential_fields_and_consumes_pow_proof_atomically() {
     // Registration rejects credential fields at deserialization so POST /v1/accounts
     // cannot be abused as an unauthenticated username enumeration oracle.
     let probe = serde_json::json!({
-        "client_secret": registration(5).client_secret,
+        "client_secret": setup_secret(5),
+        "intent": "apply",
         "username": "carol",
         "password_verifier": String::from(verifier),
     });

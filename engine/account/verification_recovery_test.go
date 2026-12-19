@@ -32,7 +32,7 @@ func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
 				config, issued := accountFixture(t)
 				challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
 				const address = "target@example.test"
-				initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
+				initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: challenge}}
 				if mode == "profile" {
 					initial = cachedRecord(issued)
 					initial.PendingEmail = PendingEmail{Address: address, Challenge: challenge}
@@ -169,7 +169,7 @@ func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			config, issued := accountFixture(t)
 			challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
-			initial := Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
+			initial := Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: challenge}}
 			store := &toggleWriteStore{Store: &MemoryStore{record: initial}, full: true}
 			config.Store = store
 			calls := 0
@@ -225,7 +225,7 @@ func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
 				t.Fatalf("recovery: %v, calls=%d", err, calls)
 			}
 			saved, err := store.Load(t.Context())
-			if err != nil || saved.Proof != nil || saved.SetupSecret != "" || saved.Credential == nil ||
+			if err != nil || saved.Registration != nil || saved.SetupSecret != "" || saved.Credential == nil ||
 				saved.Credential.Secret != initial.SetupSecret || saved.Credential.ID != issued.Credential {
 				t.Fatal("issued credential was not durably installed")
 			}
@@ -235,8 +235,8 @@ func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
 
 func TestResumeBeforeIssuancePreservesDeliveredCode(t *testing.T) {
 	config, issued := accountFixture(t)
-	proof := &Proof{Challenge: Challenge{ID: "live", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}}
-	config.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: proof}}
+	proof := &RegistrationStep{Challenge: Challenge{ID: "live", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}}
+	config.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: proof}}
 	config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 		if request.URL.Path != ticketPath {
 			t.Fatal("resume started a new registration")
@@ -250,7 +250,7 @@ func TestResumeBeforeIssuancePreservesDeliveredCode(t *testing.T) {
 		t.Fatalf("unissued setup: %+v", got)
 	}
 	current, err := config.Store.Load(t.Context())
-	if err != nil || current.Denial != "" || current.Proof == nil || *current.Proof != *proof {
+	if err != nil || current.Denial != "" || current.Registration == nil || *current.Registration != *proof {
 		t.Fatal("resume disrupted a live verification")
 	}
 }

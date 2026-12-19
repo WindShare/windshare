@@ -164,7 +164,7 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 	if needsTicket && renewal.appliesTo(record) {
 		err = service.renewFromLookup(ctx, record, renewal)
 	} else {
-		_, err = service.refreshRecord(ctx, record, record.liveProof(now))
+		_, err = service.refreshRecord(ctx, record, record.liveStep(now))
 	}
 	service.scheduleNextRefresh(schedule, record, err)
 }
@@ -251,7 +251,7 @@ func (service *Service) observeRefresh(schedule *refreshSchedule, record Record,
 		schedule.next, schedule.backoffUntil, schedule.retry = time.Time{}, time.Time{}, MinimumRetry
 	}
 	if record.Credential == nil {
-		if !reflect.DeepEqual(previous.Proof, record.Proof) {
+		if !reflect.DeepEqual(previous.Registration, record.Registration) {
 			schedule.next, schedule.backoffUntil = time.Time{}, time.Time{}
 		}
 		return
@@ -369,10 +369,10 @@ func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome
 		}
 		return RefreshSucceeded, nil
 	}
-	var cached *Proof
+	var cached *RegistrationStep
 	if record.Credential == nil {
 		op = CommandRegister
-		cached = record.proofForRetry(service.config.Now())
+		cached = record.stepForRetry(service.config.Now())
 		// Only a new admission request can resolve an earlier submission.
 		if cached == nil {
 			ctx = service.withRegistrationOrigin(ctx, record)
@@ -394,23 +394,29 @@ func (service *Service) loadOrInitialize(ctx context.Context) (Record, error) {
 	return record, err
 }
 
-func (service *Service) refreshRecord(ctx context.Context, record Record, cached *Proof) (RefreshOutcome, error) {
+func (service *Service) refreshRecord(ctx context.Context, record Record, cached *RegistrationStep) (RefreshOutcome, error) {
 	if record.Credential != nil {
 		if err := service.requestTicket(ctx, record); err != nil {
 			return "", err
 		}
 		return RefreshSucceeded, nil
 	}
-	proof, err := service.pendingRegistration(ctx, record, cached)
+	// Initial setup may complete in one request. Rechecking a saved prompt
+	// never grants permission to create an unrelated account.
+	intent := applyRegistration
+	if record.Registration != nil {
+		intent = inspectRegistration
+	}
+	step, err := service.pendingRegistration(ctx, record, intent, cached)
 	if err != nil {
 		return "", err
 	}
-	if proof == nil {
+	if step == nil {
 		return RefreshSucceeded, nil
 	}
-	service.transitionPrompt(ctx, record, proof.Challenge)
-	if proof.Challenge.Mode == emailChallenge {
-		if proof.Challenge.HasEmailCode(service.config.Now()) {
+	service.transitionRegistration(ctx, record, step)
+	if step.Challenge.Mode == emailChallenge {
+		if step.Challenge.HasEmailCode(service.config.Now()) {
 			return RefreshNeedsEmailCode, nil
 		}
 		return RefreshNeedsEmail, nil

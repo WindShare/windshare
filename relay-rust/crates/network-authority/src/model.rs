@@ -184,12 +184,39 @@ pub struct Challenge {
     pub expires_at: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Registration {
-    pub client_secret: String,
-    pub challenge: Option<String>,
-    pub solution: Option<String>,
+#[serde(tag = "intent", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Registration {
+    Inspect {
+        client_secret: String,
+    },
+    Apply {
+        client_secret: String,
+    },
+    Verify {
+        client_secret: String,
+        challenge: String,
+        solution: String,
+    },
 }
+
+impl Registration {
+    pub(crate) fn into_client_secret(self) -> String {
+        match self {
+            Self::Inspect { client_secret }
+            | Self::Apply { client_secret }
+            | Self::Verify { client_secret, .. } => client_secret,
+        }
+    }
+
+    pub(crate) fn client_secret(&self) -> &str {
+        match self {
+            Self::Inspect { client_secret }
+            | Self::Apply { client_secret }
+            | Self::Verify { client_secret, .. } => client_secret,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub account: AccountId,
@@ -276,6 +303,8 @@ pub enum Fault {
     EmailDeliveryTimeout,
     RegistrationUnavailable,
     RegistrationIssued,
+    RegistrationAvailable,
+    RegistrationSending,
     RegistrationChanged,
     NicknameCooldown {
         profile: Profile,

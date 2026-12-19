@@ -154,7 +154,7 @@ func TestAccountFailureReceipts(t *testing.T) {
 	check("email_checkpoint", fresh, err)
 	delivered := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60}
 	pending := setup
-	pending.Proof = &Proof{Challenge: delivered}
+	pending.Registration = &RegistrationStep{Challenge: delivered}
 	verifying := config
 	verifying.Store = &MemoryStore{record: pending}
 	waiting := testService(t, verifying)

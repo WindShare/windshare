@@ -59,7 +59,7 @@ impl ProofKind {
 }
 
 pub enum EmailOwner {
-    Registration(RegistrationAttempt),
+    Registration(crate::registration::delivery::RegistrationSend),
     Account(AccountId),
     PublicTest(u64),
 }
@@ -67,7 +67,7 @@ pub enum EmailOwner {
 impl EmailOwner {
     pub(crate) fn key(&self) -> String {
         match self {
-            Self::Registration(attempt) => ProofKind::Email.registration_key(*attempt),
+            Self::Registration(send) => ProofKind::Email.registration_key(send.attempt),
             Self::Account(id) => account_email_key(id),
             Self::PublicTest(generation) => key("public-mail-test", &generation.to_be_bytes()),
         }
@@ -171,18 +171,14 @@ pub struct Answer<'a> {
 }
 
 impl<'a> Answer<'a> {
-    pub(crate) fn parse(id: Option<&'a str>, solution: Option<&'a str>) -> Result<Option<Self>> {
-        match (id, solution) {
-            (None, None) => Ok(None),
-            (Some(id), Some(solution))
-                if !id.is_empty()
-                    && id.len() <= MAX_CHALLENGE_ID_BYTES
-                    && solution.len() <= MAX_SOLUTION_BYTES =>
-            {
-                Ok(Some(Self { id, solution }))
-            }
-            _ => Err(Fault::Invalid.into()),
-        }
+    pub(crate) fn new(id: &'a str, solution: &'a str) -> Result<Self> {
+        anyhow::ensure!(
+            !id.is_empty()
+                && id.len() <= MAX_CHALLENGE_ID_BYTES
+                && solution.len() <= MAX_SOLUTION_BYTES,
+            Fault::Invalid
+        );
+        Ok(Self { id, solution })
     }
 }
 
@@ -255,7 +251,9 @@ impl EmailDelivery {
                 Fault::EmailCodeRejected
             );
         }
-        if matches!(self.owner, EmailOwner::Registration(_)) {
+        if let EmailOwner::Registration(send) = &self.owner {
+            // An earlier code may have recovered this device during a resend.
+            anyhow::ensure!(!send.attempt.is_issued(store)?, Fault::RegistrationIssued);
             store.prune_registration_proofs(ProofKind::Email, now)?;
         }
         // Provider calls can finish out of order. Allocate in the same transaction
@@ -375,6 +373,18 @@ impl<R: Store, E: Environment> Authority<R, E> {
             proof,
             code,
         })
+    }
+
+    pub(crate) fn live_registration_email(
+        &self,
+        attempt: RegistrationAttempt,
+        now: u64,
+    ) -> Result<Option<Challenge>> {
+        Ok(
+            load::<Proof>(&self.store, &ProofKind::Email.registration_key(attempt))?
+                .filter(|proof| proof.live(now))
+                .map(Proof::into_challenge),
+        )
     }
 
     pub(crate) fn check_registration_answer(

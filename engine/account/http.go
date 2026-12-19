@@ -24,7 +24,11 @@ const (
 	registrationEmailPath = registrationPath + "/email"
 )
 
-var errRegistrationIssued = errors.New("registration credential already issued")
+var (
+	errRegistrationSending   = errors.New("registration email in flight")
+	errRegistrationAvailable = errors.New("automatic registration available")
+	errRegistrationIssued    = errors.New("registration credential already issued")
+)
 
 // Only a decoded authority refusal is evidence about access. A cached fault
 // or an error from the transport cannot establish a new denial.
@@ -138,6 +142,12 @@ func decodeAuthorityFault(route string, status int, data []byte) error {
 	var failure fault
 	if json.Unmarshal(data, &failure) != nil {
 		return Unconfirmed.failure(HTTPStatusError(status))
+	}
+	if route == registrationPath && status == http.StatusPreconditionRequired && failure.Kind == "registration_available" {
+		return Rejected.failure(errRegistrationAvailable)
+	}
+	if route == registrationPath && status == http.StatusConflict && failure.Kind == "registration_sending" {
+		return Rejected.failure(errRegistrationSending)
 	}
 	// Only the registration endpoint can retire an answer as obsolete.
 	if route == registrationPath && status == http.StatusConflict && failure.Kind == "registration_changed" {

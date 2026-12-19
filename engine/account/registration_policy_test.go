@@ -11,7 +11,7 @@ import (
 )
 
 func registrationWithEmailPrompt(cfg Config, issued session) Record {
-	return Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: Challenge{
+	return Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: Challenge{
 		Mode: emailChallenge, ExpiresAt: uint64(cfg.Now().Add(authorityChallengeLifetime).Unix()),
 	}}}
 }
@@ -47,7 +47,7 @@ func TestRetryRechecksEmailPromptBeforeExpiry(t *testing.T) {
 					t.Fatalf("refresh returned %s, %v", outcome, err)
 				}
 				saved, err := cfg.Store.Load(ctx)
-				if err != nil || saved.registrationChallenge() != work || saved.Proof.Solution != "" {
+				if err != nil || saved.registrationChallenge() != work || saved.Registration.WorkSolution != "" {
 					t.Fatal("refresh must save the new work without solving it")
 				}
 			} else {
@@ -109,7 +109,7 @@ func TestPromptRetryPreservesConcurrentDelivery(t *testing.T) {
 			t.Fatal("unexpected request during prompt retry")
 		}
 		if _, err := cfg.Store.Update(ctx, func(current Record) (Record, error) {
-			current.Proof = &Proof{Challenge: delivery}
+			current.Registration = &RegistrationStep{Challenge: delivery}
 			return current, nil
 		}); err != nil {
 			t.Fatal(err)
@@ -212,7 +212,7 @@ func TestObsoleteRegistrationAnswerRequiresANewRequest(t *testing.T) {
 				}
 				if concurrent {
 					if _, err := cfg.Store.Update(ctx, func(r Record) (Record, error) {
-						r.Proof = &Proof{Challenge: newer}
+						r.Registration = &RegistrationStep{Challenge: newer}
 						return r, nil
 					}); err != nil {
 						t.Fatal(err)

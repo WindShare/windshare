@@ -55,10 +55,10 @@ fn solved(secret: u8, challenge: Challenge) -> Registration {
             hash[0].leading_zeros() >= u32::from(challenge.bits)
         })
         .unwrap();
-    Registration {
-        challenge: Some(challenge.id),
-        solution: Some(solution),
-        ..registration(secret)
+    Registration::Verify {
+        client_secret: setup_secret(secret),
+        challenge: challenge.id,
+        solution,
     }
 }
 
@@ -272,5 +272,50 @@ fn rate_limit_buckets_prune_expired_records_on_subsequent_writes() {
     assert_eq!(
         authority.store.scan("throttle/probe/", None).unwrap().len(),
         1
+    );
+}
+
+#[test]
+fn previously_solved_work_cannot_claim_a_setup_with_a_live_email() {
+    let mut authority = work_authority(2, 10);
+    let work = solved(1, work_challenge(&mut authority, "source", 1));
+    let mut settings = authority.settings().unwrap();
+    settings.registration = RegistrationPolicy::Email;
+    save(&mut authority.store, "settings", &settings).unwrap();
+    let (_, mail) = authority
+        .prepare_email("source", registration_email(&work), "alice@qq.com", &[])
+        .unwrap();
+    settings.registration = RegistrationPolicy::Automatic;
+    save(&mut authority.store, "settings", &settings).unwrap();
+    assert!(matches!(
+        registration_fault(&mut authority, "source", work.clone()),
+        Fault::RegistrationSending
+    ));
+    let code = mail.code().to_owned();
+    let delivery = mail
+        .accepted(&mut authority.store, authority.environment.now())
+        .unwrap();
+    for policy in [
+        RegistrationPolicy::ProofOfWork,
+        RegistrationPolicy::Automatic,
+    ] {
+        settings.registration = policy;
+        save(&mut authority.store, "settings", &settings).unwrap();
+        assert!(
+            matches!(registration_fault(&mut authority, "source", work.clone()),
+            Fault::Verification {challenge} if challenge == delivery)
+        );
+        assert_eq!(authority.account_count().unwrap(), 0);
+    }
+    let mut answer = registration(1);
+    answer.answer(delivery.id, code);
+    assert_eq!(
+        authority
+            .register("source", answer)
+            .unwrap()
+            .profile
+            .email
+            .as_deref(),
+        Some("alice@qq.com")
     );
 }

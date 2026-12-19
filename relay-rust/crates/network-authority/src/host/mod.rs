@@ -71,6 +71,7 @@ pub struct NetworkAuthority {
     state: State,
     env: Env,
     mailer: std::result::Result<mail::VerificationMailer, MailDisabled>,
+    registration_sends: crate::RegistrationSends,
     signing: OnceCell<Signing>,
     peppers: OnceCell<PepperRing>,
     schema_ready: Cell<bool>,
@@ -137,6 +138,7 @@ impl NetworkAuthority {
         action: impl FnOnce(&mut Authority<Database, WorkerEnvironment>, &Env) -> anyhow::Result<T>
         + 'static,
     ) -> anyhow::Result<T> {
+        let registration_sends = self.registration_sends.clone();
         let signing = self.signing()?;
         let peppers = self.peppers()?;
         let database = self.database()?;
@@ -150,7 +152,8 @@ impl NetworkAuthority {
             peppers,
         };
         storage::transaction(&self.state, move || {
-            let mut authority = Authority::new(database, environment, signing)?;
+            let mut authority =
+                Authority::with_sends(database, environment, signing, registration_sends)?;
             action(&mut authority, &env)
         })
     }
@@ -162,6 +165,7 @@ impl DurableObject for NetworkAuthority {
             state,
             mailer: mail::VerificationMailer::from_env(&env),
             env,
+            registration_sends: crate::RegistrationSends::default(),
             signing: OnceCell::new(),
             peppers: OnceCell::new(),
             schema_ready: Cell::new(false),

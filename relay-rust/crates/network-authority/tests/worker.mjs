@@ -94,8 +94,8 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(consoleState.restrictions, undefined);
   await call('/v1/admin/settings', { registration: 'automatic' }, { admin: true, method: 'PATCH' });
   const secret = randomBytes(32).toString('base64url');
-  const first = (await call('/v1/accounts', { client_secret: secret })).value;
-  const repeated = (await call('/v1/accounts', { client_secret: secret })).value;
+  const first = (await call('/v1/accounts', { intent: 'apply', client_secret: secret })).value;
+  const repeated = (await call('/v1/accounts', { intent: 'apply', client_secret: secret })).value;
   assert.deepEqual(repeated.account, first.account);
   assert.deepEqual(repeated.credential, first.credential);
   const refreshed = (await call('/v1/accounts/ticket', {}, { secret })).value;

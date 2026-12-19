@@ -83,9 +83,13 @@ const (
 )
 
 type Challenge = challenge.Descriptor
-type Proof struct {
-	Challenge Challenge `json:"challenge"`
-	Solution  string    `json:"solution"`
+
+// A nil step permits automatic setup. A saved step with no challenge waits
+// for an explicit application, including across restarts. Only solved work
+// may persist a solution. Email codes stay in the submitting command.
+type RegistrationStep struct {
+	Challenge    Challenge `json:"challenge,omitzero"`
+	WorkSolution string    `json:"work_solution,omitempty"`
 }
 type Snapshot struct {
 	Selection                SelectionState             `json:"selection"`
@@ -168,7 +172,7 @@ type Record struct {
 	Ticket       string                       `json:"ticket,omitempty"`
 	Entitlement  serviceauthority.Entitlement `json:"entitlement"`
 	Denial       string                       `json:"denial,omitempty"`
-	Proof        *Proof                       `json:"proof,omitempty"`
+	Registration *RegistrationStep            `json:"registration,omitempty"`
 	// A delayed reply can arrive after the newer delivery has been consumed.
 	RetiredDeliveryRevision uint64 `json:"retired_delivery_revision,omitempty"`
 }

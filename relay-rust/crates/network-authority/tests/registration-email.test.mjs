@@ -38,7 +38,9 @@ test('the Worker isolates registration email challenges while tracking retries',
   const otherSecret = randomBytes(32).toString('base64url');
   const thirdSecret = randomBytes(32).toString('base64url');
   const register = async (challenge, solution, { status, source, clientSecret = secret } = {}) =>
-    (await call('/v1/accounts', { client_secret: clientSecret, challenge, solution }, { status, source })).value;
+    (await call('/v1/accounts', { client_secret: clientSecret, intent: challenge === undefined ? 'apply' : 'verify', challenge, solution }, { status, source })).value;
+  const inspection = await call('/v1/accounts', { intent: 'inspect', client_secret: secret }, { status: 428 });
+  assert.deepEqual(inspection.value, { kind: 'registration_available' });
   const email = async (body, options) => {
     const challenge = (await call('/v1/accounts/email', body, options)).value;
     const [local, domain] = body.email.split('@');
@@ -133,6 +135,10 @@ test('the Worker isolates registration email challenges while tracking retries',
   );
   // A policy change must not reinterpret delivery answers as new registrations.
   await patchSettings({ registration: 'automatic' });
+  for (const intent of ['inspect', 'apply']) {
+    const late = await call('/v1/accounts', { intent, client_secret: thirdSecret }, verificationRequired);
+    assert.deepEqual(late.value, { kind: 'verification', challenge: recoveredCode.challenge });
+  }
   const stale = await register(first.challenge.id, first.code, { clientSecret: thirdSecret, status: 409 });
   assert.deepEqual(stale, { kind: 'registration_changed' });
   const retryCode = await register(recoveredCode.challenge.id, 'typo', { clientSecret: thirdSecret, status: 428 });

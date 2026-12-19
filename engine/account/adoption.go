@@ -20,7 +20,7 @@ func (record Record) allowsBackgroundRefresh() bool {
 	if record.Credential != nil {
 		return record.Denial != denialCredentialRevoked
 	}
-	return record.Denial == "" && record.registrationChallenge().Mode != restartPrompt
+	return record.Denial == "" && !record.Registration.awaitsApplication()
 }
 
 func (record Record) allowsRegistrationEmail() bool {
@@ -116,10 +116,10 @@ func (service *Service) withDenialLocked(record Record) Record {
 }
 
 func (record Record) registrationChallenge() Challenge {
-	if record.Proof == nil {
+	if record.Registration == nil {
 		return Challenge{}
 	}
-	return record.Proof.Challenge
+	return record.Registration.Challenge
 }
 
 // The snapshot of an earlier command remains independent of these live options.
@@ -176,7 +176,7 @@ func (service *Service) adoptLocked(record Record) {
 	// identity. Saving work during an explicit solve must keep its progress.
 	challenge := record.registrationChallenge()
 	preserveProgress := service.state == Registering && challenge.Mode == workChallenge
-	promptChanged := record.Credential == nil && challenge != service.record.registrationChallenge() && !preserveProgress
+	promptChanged := record.Credential == nil && !record.sameRegistrationStep(service.record) && !preserveProgress
 	service.replaceRecordLocked(record)
 	if sourceChanged || service.state == "" || recoveredStorage || promptChanged {
 		// Progress and retry deadlines belong to the previous selection or local store failure.
@@ -237,8 +237,8 @@ func (service *Service) cachedState(record Record) (State, Failure) {
 			return Ready, Failure{}
 		}
 		return RefreshRequired, Failure{}
-	case record.Proof != nil:
-		return requiredState(record.Proof.Challenge), Failure{}
+	case record.Registration != nil:
+		return record.Registration.requiredState(), Failure{}
 	default:
 		return Pending, Failure{}
 	}

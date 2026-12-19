@@ -21,7 +21,7 @@ func deliveredMail(op Operation, pending PendingEmail) verification {
 	if op == CommandRequestProfileEmail || op == CommandConfirmProfileEmail {
 		return verification{pending: pending}
 	}
-	return verification{proof: &Proof{Challenge: pending.Challenge}}
+	return verification{registration: &RegistrationStep{Challenge: pending.Challenge}}
 }
 
 func retryDelivery(ctx context.Context, s *Service, op Operation, mail PendingEmail) error {
@@ -232,14 +232,14 @@ func TestRegistrationDeliveryAfterFileRestore(t *testing.T) {
 	base := deliveryOwner(config, issued, CommandEmail)
 	mail := profileDelivery(config, "current", 2)
 	saved := deliveredMail(CommandEmail, mail).apply(base)
-	prompt := &Proof{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: mail.Challenge.ExpiresAt}}
+	prompt := &RegistrationStep{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: mail.Challenge.ExpiresAt}}
 	for _, tc := range []struct {
 		name  string
 		prior verification
 	}{
 		{"setup", verification{}},
-		{"email prompt", verification{proof: prompt}},
-		{"older retirement", verification{proof: prompt, retired: 1}},
+		{"email prompt", verification{registration: prompt}},
+		{"older retirement", verification{registration: prompt, retired: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -331,7 +331,7 @@ func TestResendCheckpointDefersToConcurrentDelivery(t *testing.T) {
 			if _, err := cfg.Store.Update(ctx, func(r Record) (Record, error) {
 				next := retireVerification(r)
 				if op == CommandEmail {
-					next.proof = &Proof{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: latest.challenge().ExpiresAt}}
+					next.registration = &RegistrationStep{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: latest.challenge().ExpiresAt}}
 				}
 				return next.apply(r), nil
 			}); err != nil {
@@ -411,7 +411,7 @@ func TestDeliveryReadbackAfterConcurrentSend(t *testing.T) {
 					wantID, wantRecovery = "", RequestEmailCode
 					r := retireVerification(withMail(initial, sent)).apply(initial)
 					if !profile {
-						r.Proof = &Proof{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: sent.Challenge.ExpiresAt}}
+						r.Registration = &RegistrationStep{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: sent.Challenge.ExpiresAt}}
 					}
 					write(r)
 				case "newer":

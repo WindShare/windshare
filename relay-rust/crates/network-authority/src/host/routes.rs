@@ -388,12 +388,15 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         | Fault::PublicMailRequired
         | Fault::EmailCodeIncorrect
         | Fault::EmailCodeRejected => 400,
-        Fault::Conflict { .. } | Fault::RegistrationIssued | Fault::RegistrationChanged => 409,
+        Fault::Conflict { .. }
+        | Fault::RegistrationIssued
+        | Fault::RegistrationChanged
+        | Fault::RegistrationSending => 409,
         Fault::Denied { .. } => 403,
         Fault::NodeDiscovery { failure } => failure.http_status(),
         Fault::NodeNotFound | Fault::AccountNotFound => 404,
         Fault::RateLimited { .. } | Fault::NicknameCooldown { .. } => 429,
-        Fault::Verification { .. } => 428,
+        Fault::Verification { .. } | Fault::RegistrationAvailable => 428,
         Fault::EmailDeliveryUnavailable | Fault::RegistrationUnavailable => 503,
         Fault::EmailDeliveryTimeout => 504,
     };

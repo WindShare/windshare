@@ -88,8 +88,8 @@ func TestRegisterNegotiatesFromSettingsAndRenewsExpiredWork(t *testing.T) {
 		config, issued := accountFixture(t)
 		now := uint64(config.Now().Unix())
 		if expired {
-			config.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{
-				Challenge: Challenge{ID: "old", Mode: workChallenge, Bits: 4, ExpiresAt: now}, Solution: "old-solution",
+			config.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{
+				Challenge: Challenge{ID: "old", Mode: workChallenge, Bits: 4, ExpiresAt: now}, WorkSolution: "old-solution",
 			}}}
 		}
 		requests := 0

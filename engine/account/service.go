@@ -264,7 +264,7 @@ func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snap
 	value.delivery = verificationOf(service.record).deliveryKey()
 	value.deliverySource = service.workflow.verification.source(value.delivery)
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
-	if proof := service.record.Proof; proof != nil && service.record.allowsRegistrationEmail() {
+	if proof := service.record.Registration; proof != nil && service.record.allowsRegistrationEmail() {
 		value.EmailCodePending = proof.Challenge.HasEmailCode(now)
 		if value.EmailCodePending {
 			value.registrationCodeID = proof.Challenge.ID
@@ -293,7 +293,7 @@ func (service *Service) transition(ctx context.Context, record Record, state Sta
 	// A local read can replace the selection or the prompt while a request is
 	// in flight. A late result belongs to the command, not the new prompt.
 	stalePrompt := record.Credential == nil && service.state != Registering &&
-		service.record.registrationChallenge() != record.registrationChallenge()
+		!service.record.sameRegistrationStep(record)
 	var superseded string
 	switch {
 	case !service.record.sameSessionSource(record):

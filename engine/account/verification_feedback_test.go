@@ -118,8 +118,8 @@ func TestVerificationFeedbackWhileRequestPending(t *testing.T) {
 	cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
 		calls++
 		if _, err := cfg.Store.Update(ctx, func(r Record) (Record, error) {
-			r.Proof.Challenge.ID = "other"
-			r.Proof.Challenge.DeliveryRevision++
+			r.Registration.Challenge.ID = "other"
+			r.Registration.Challenge.DeliveryRevision++
 			return r, nil
 		}); err != nil {
 			t.Fatal(err)

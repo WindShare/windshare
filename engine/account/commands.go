@@ -183,12 +183,12 @@ func (service *Service) RequestEmail(ctx context.Context, email string) (op Oper
 		}
 		return CommandEmail, err
 	}
-	next := verification{proof: &Proof{Challenge: challenge}}
+	next := verification{registration: &RegistrationStep{Challenge: challenge}}
 	if err := service.saveDelivery(ctx, previous, next); err != nil {
 		return CommandEmail, err
 	}
 	service.setIssuance(ctx, next.apply(previous), issuancePendingVerification)
-	service.transitionPrompt(ctx, previous, challenge)
+	service.transitionRegistration(ctx, previous, next.registration)
 	return CommandEmail, nil
 }
 
@@ -224,7 +224,7 @@ func (service *Service) verifyEmailCode(ctx context.Context, revision *uint64, c
 		return &fault{Kind: "denied", Reason: previous.Denial}
 	}
 	prompt := previous.registrationChallenge()
-	if prompt.Mode == workChallenge || prompt.Mode == restartPrompt {
+	if prompt.Mode == workChallenge || previous.Registration.awaitsApplication() {
 		return errSetupChanged
 	}
 	if !prompt.IsDelivery() {
@@ -249,22 +249,21 @@ func (service *Service) verifyEmailCode(ctx context.Context, revision *uint64, c
 	}
 	// The setup secret makes retries idempotent, so the submitted email code
 	// can stay in memory while we wait for the authority's decision.
-	proof := *previous.Proof
-	proof.Solution = code
-	challenge, err := service.submitRegistration(ctx, previous, &proof)
+	next, err := service.submitRegistration(ctx, previous, registrationAnswer(prompt, code))
 	err = service.resolveRegistration(ctx, previous, err)
-	if err != nil || challenge == nil {
+	if err != nil || next == nil {
 		return err
 	}
-	if *challenge != proof.Challenge && service.config.Diagnostics.Enabled() {
+	challenge := next.Challenge
+	if challenge != prompt && service.config.Diagnostics.Enabled() {
 		service.emitCommandEvent(ctx, "account_email_verification_challenge_replaced", diagnostics.Fields{
-			"delivery_revision": diagnostics.Uint(proof.Challenge.DeliveryRevision),
+			"delivery_revision": diagnostics.Uint(prompt.DeliveryRevision),
 			"next_mode":         diagnostics.Text(challenge.Mode),
 		})
 	}
 	service.setIssuance(ctx, previous, issuancePendingVerification)
-	service.transitionPrompt(ctx, previous, *challenge)
-	return Rejected.failure(service.verificationResult(proof.Challenge, *challenge))
+	service.transitionRegistration(ctx, previous, next)
+	return Rejected.failure(service.verificationResult(prompt, challenge))
 }
 
 func (service *Service) RevokeCredential(ctx context.Context, accountID string, credential [16]byte) error {

@@ -59,8 +59,7 @@ fn global_refusal_preserves_the_policy_and_issued_codes_but_requires_a_fresh_pub
             &Mailbox::parse("user@qq.com").unwrap(),
         )
         .unwrap();
-    issued.challenge = Some(challenge.id);
-    issued.solution = Some(code);
+    issued.answer(challenge.id, code);
 
     let plan = MailFailureReason::Configuration(ConfigurationFault::Plan);
     record(&mut authority, generation, plan);

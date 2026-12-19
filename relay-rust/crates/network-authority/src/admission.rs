@@ -1,5 +1,6 @@
 use crate::{
-    Authority, Challenge, Environment, Fault, Rate, RegistrationMode, Settings, Store,
+    Authority, Challenge, Environment, Fault, Rate, Registration, RegistrationMode, Settings,
+    Store,
     challenges::{AcceptedProof, Answer, CHALLENGE_SECONDS, ProofCheck, ProofKind, VerifiedEmail},
     registration::RegistrationAttempt,
     store::{key, load, save},
@@ -277,15 +278,38 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(())
     }
 
+    // A request started before delivery cannot know its revision. Resolve that
+    // race in the same transaction as issuance, even for an already solved PoW.
+    fn protect_registration_email(&self, ctx: &CreationContext<'_>) -> Result<()> {
+        if let Some(challenge) = self.live_registration_email(ctx.attempt, ctx.now)? {
+            return Err(verification_required(ctx, challenge));
+        }
+        if self.registration_sends.contains(ctx.attempt) {
+            tracing::debug!(event = "registration_email_in_flight",
+                attempt = %ctx.attempt.fingerprint(), source_bucket = ctx.source_bucket);
+            return Err(Fault::RegistrationSending.into());
+        }
+        Ok(())
+    }
+
     fn authorize_registration(
         &mut self,
         ctx: &CreationContext<'_>,
-        answer: Option<Answer<'_>>,
+        request: &Registration,
         settings: &Settings,
     ) -> Result<Option<AcceptedProof>> {
-        if let Some(answer) = answer {
+        if let Registration::Verify {
+            challenge,
+            solution,
+            ..
+        } = request
+        {
+            let answer = Answer::new(challenge, solution)?;
             match self.check_registration_answer(ctx.attempt, answer, ctx.eligible_proofs())? {
                 ProofCheck::Accepted(proof) => {
+                    if proof.mode() == RegistrationMode::ProofOfWork {
+                        self.protect_registration_email(ctx)?;
+                    }
                     if proof.mode() != ctx.mode {
                         tracing::info!(event = "registration_proof_honored",
                             attempt = %ctx.attempt.fingerprint(), source_bucket = ctx.source_bucket,
@@ -306,8 +330,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 }
                 ProofCheck::Retry(_) | ProofCheck::Unavailable => {}
             }
+        } else {
+            self.protect_registration_email(ctx)?;
         }
         let challenge = match ctx.mode {
+            RegistrationMode::Automatic if matches!(request, Registration::Inspect { .. }) => {
+                return Err(Fault::RegistrationAvailable.into());
+            }
             RegistrationMode::Automatic => return Ok(None),
             RegistrationMode::ProofOfWork => {
                 self.work_challenge(ctx.attempt, ctx.source_id, ctx.source_bucket, settings)?
@@ -334,7 +363,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         &mut self,
         source: &str,
         attempt: RegistrationAttempt,
-        answer: Option<Answer<'_>>,
+        request: &Registration,
         settings: &Settings,
         account_count: u64,
     ) -> Result<CreationAdmission> {
@@ -392,7 +421,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             escalated,
             now,
         };
-        let proof = self.authorize_registration(&ctx, answer, settings)?;
+        let proof = self.authorize_registration(&ctx, request, settings)?;
         Ok(CreationAdmission {
             source_key,
             source_bucket,

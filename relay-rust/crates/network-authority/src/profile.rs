@@ -264,7 +264,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     active.permits_registration(),
                     Fault::EmailDeliveryUnavailable
                 );
-                (EmailOwner::Registration(attempt), mailbox, active)
+                (
+                    EmailOwner::Registration(self.registration_sends.begin(attempt)),
+                    mailbox,
+                    active,
+                )
             }
             EmailVerification::Profile { bearer } => {
                 let mailbox = recipient()?;

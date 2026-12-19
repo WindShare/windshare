@@ -177,7 +177,7 @@ func TestVerifyOnlyRequestsAnotherEmailWhenNeeded(t *testing.T) {
 	} {
 		store := &account.MemoryStore{}
 		_, err := store.Update(t.Context(), func(account.Record) (account.Record, error) {
-			return account.Record{Proof: &account.Proof{Challenge: account.Challenge{Mode: "email", DeliveryRevision: 1, ID: "test-challenge"}}}, nil
+			return account.Record{Registration: &account.RegistrationStep{Challenge: account.Challenge{Mode: "email", DeliveryRevision: 1, ID: "test-challenge"}}}, nil
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -385,7 +385,7 @@ func TestResumeIssuedAccountFromANewInvocation(t *testing.T) {
 	}
 	store := &account.MemoryStore{}
 	if _, err := store.Update(t.Context(), func(account.Record) (account.Record, error) {
-		return account.Record{SetupSecret: issued.Secret, Proof: &account.Proof{Challenge: account.Challenge{
+		return account.Record{SetupSecret: issued.Secret, Registration: &account.RegistrationStep{Challenge: account.Challenge{
 			Mode: "email", DeliveryRevision: 1, ID: "delivered", ExpiresAt: uint64(vector.Now) + 60,
 		}}}, nil
 	}); err != nil {
@@ -417,7 +417,7 @@ func TestResumeIssuedAccountFromANewInvocation(t *testing.T) {
 		t.Fatal("missing recovery command after successful verification")
 	}
 	run(store, "/v1/accounts/ticket", command.ExitOK, "resume")
-	if record, err := store.Load(t.Context()); err != nil || record.Credential == nil || record.Proof != nil {
+	if record, err := store.Load(t.Context()); err != nil || record.Credential == nil || record.Registration != nil {
 		t.Fatal("resume did not persist the issued account")
 	}
 }

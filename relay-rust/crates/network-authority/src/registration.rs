@@ -2,7 +2,6 @@ use crate::{
     Account, Authority, Credential, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier,
     Profile, Rate, Registration, RegistrationPolicy, Session, Store, StoredPassword,
     admission::ThrottleTarget,
-    challenges::Answer,
     password::invalid_credentials,
     profile::email_owner_key,
     store::{key, load, save},
@@ -42,7 +41,9 @@ const PASSWORD_CHANGE_GLOBAL_RATE: Rate = Rate {
     refill_seconds: 1,
 };
 
-#[derive(Clone, Copy)]
+pub mod delivery;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RegistrationAttempt([u8; 32]);
 
 impl RegistrationAttempt {
@@ -113,21 +114,16 @@ impl<R: Store, E: Environment> Authority<R, E> {
     /// # Errors
     /// Refuses invalid or restricted creation requests; retries preserve existing credentials.
     pub fn register(&mut self, source: &str, request: Registration) -> Result<Session> {
-        let attempt = RegistrationAttempt::from_secret(&request.client_secret)?;
+        let attempt = RegistrationAttempt::from_secret(request.client_secret())?;
         // Persisted client entropy makes a lost setup response safe to retry without
         // creating another principal or spending another creation-rate token.
         if attempt.is_issued(&self.store)? {
-            return self.refresh(&request.client_secret);
+            return self.refresh(request.client_secret());
         }
         let settings = self.settings()?;
         let account_count = self.account_count()?;
-        let admission = self.creation_admission(
-            source,
-            attempt,
-            Answer::parse(request.challenge.as_deref(), request.solution.as_deref())?,
-            &settings,
-            account_count,
-        )?;
+        let admission =
+            self.creation_admission(source, attempt, &request, &settings, account_count)?;
         let mode = admission.mode();
         let existing_owner = admission
             .verified_email()
@@ -148,7 +144,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 source_bucket = %source_bucket,
                 ?mode,
             );
-            return self.new_credential(account.id, request.client_secret);
+            return self.new_credential(account.id, request.into_client_secret());
         }
         let source_bucket = admission.source_bucket().to_owned();
         let verified_email = admission.consume(&mut self.store)?;
@@ -193,7 +189,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             ?mode,
             count,
         );
-        self.new_credential(id, request.client_secret)
+        self.new_credential(id, request.into_client_secret())
     }
 
     /// Enforces login rate limits, verifies the client-derived password verifier,

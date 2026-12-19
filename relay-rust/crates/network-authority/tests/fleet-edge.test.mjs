@@ -405,7 +405,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   });
   await call('/v1/admin/settings', { registration: 'proof_of_work' }, { method: 'PATCH', adminAuth: true });
   const powChallenge = (
-    await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 428 })
+    await call('/v1/accounts', { intent: 'apply', client_secret: randomBytes(32).toString('base64url') }, { status: 428 })
   ).value;
   assert.equal(powChallenge.kind, 'verification');
   const afterOnlineQueries = await (await authority.fetch('https://authority/__test/schema-audit')).json();
@@ -461,7 +461,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     `expected settings mutation write before rollback, got ${JSON.stringify(settingsRollbackWrites)}`,
   );
   const stillPow = (
-    await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 428 })
+    await call('/v1/accounts', { intent: 'apply', client_secret: randomBytes(32).toString('base64url') }, { status: 428 })
   ).value;
   assert.equal(stillPow.kind, 'verification');
 });

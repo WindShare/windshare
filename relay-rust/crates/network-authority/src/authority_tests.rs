@@ -255,17 +255,42 @@ fn fixture() -> Authority<Memory, Clock> {
     )
     .unwrap()
 }
+fn setup_secret(secret: u8) -> String {
+    URL_SAFE_NO_PAD.encode([secret; 32])
+}
+
 fn registration(secret: u8) -> Registration {
-    Registration {
-        client_secret: URL_SAFE_NO_PAD.encode([secret; 32]),
-        challenge: None,
-        solution: None,
+    Registration::Apply {
+        client_secret: setup_secret(secret),
+    }
+}
+
+fn inspection(secret: u8) -> Registration {
+    Registration::Inspect {
+        client_secret: setup_secret(secret),
+    }
+}
+
+impl Registration {
+    fn answer(&mut self, challenge: String, solution: String) {
+        *self = Self::Verify {
+            client_secret: self.client_secret().to_owned(),
+            challenge,
+            solution,
+        };
+    }
+
+    fn change_solution(&mut self, next: String) {
+        let Self::Verify { solution, .. } = self else {
+            panic!("expected a verification request")
+        };
+        *solution = next;
     }
 }
 
 fn registration_email(request: &Registration) -> EmailVerification {
     EmailVerification::Registration {
-        client_secret: request.client_secret.clone(),
+        client_secret: request.client_secret().to_owned(),
     }
 }
 
@@ -307,7 +332,7 @@ impl Authority<Memory, Clock> {
         name: &str,
         password: &str,
     ) -> Result<Session> {
-        let secret = request.client_secret.clone();
+        let secret = request.client_secret().to_owned();
         self.register(source, request)?;
         self.set_password(source, &secret, name, &test_verifier(password))
     }

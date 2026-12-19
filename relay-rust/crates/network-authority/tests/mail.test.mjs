@@ -22,8 +22,8 @@ test('the Worker changes email only after the provider accepts delivery and the 
     assert.equal(response.status, status, JSON.stringify(value));
     return value;
   }
-  await call('', { client_secret: secret });
-  await call('', { client_secret: otherSecret }, 200, otherSecret);
+  await call('', { intent: 'apply', client_secret: secret });
+  await call('', { intent: 'apply', client_secret: otherSecret }, 200, otherSecret);
   const email = 'alice@qq.com';
   const { challenge, address } = await call('/profile/email', { email: 'alice@QQ.COM' });
   assert.equal(address, email);
