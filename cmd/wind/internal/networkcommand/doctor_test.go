@@ -4,22 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"testing"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
-	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/engine/networkdoctor"
-	"github.com/windshare/windshare/engine/relayconfig"
+	"github.com/windshare/windshare/internal/firewall"
 	"github.com/windshare/windshare/internal/platformsetup"
 )
-
-type offlineHost struct{}
-
-func (offlineHost) Snapshot(context.Context) (networkstate.State, error) {
-	return networkstate.State{}, nil
-}
 
 func TestDoctorProbeIsExplicitAndNeverConfiguresTheHost(t *testing.T) {
 	for _, tc := range []struct {
@@ -39,11 +31,15 @@ func TestDoctorProbeIsExplicitAndNeverConfiguresTheHost(t *testing.T) {
 		var human recordedLines
 		service := &fakeService{supportsSetup: true}
 		loads := 0
-		runner := Runner{Setup: service, Output: &human, JSONOutput: &output, Doctor: networkdoctor.Doctor{
-			Source: offlineHost{}, Settings: func() (relayconfig.Config, error) {
+		runner := Runner{Setup: service, Output: &human, JSONOutput: &output, Diagnose: func(_ context.Context, active bool) networkdoctor.Report {
+			r := networkdoctor.Report{Active: active}
+			if active {
 				loads++
-				return relayconfig.Config{}, nil
-			},
+				r.Checks = []networkdoctor.Check{{Kind: networkdoctor.Relay, Status: networkdoctor.Failed, Reason: networkdoctor.TimedOut}}
+			}
+			return r
+		}, InspectManagers: func(context.Context) []firewall.Manager {
+			return []firewall.Manager{{Name: firewall.UFW, State: "active"}}
 		}, InspectRules: func(context.Context) *platformsetup.Report { return nil }}
 		code := runner.Run(t.Context(), tc.operation, tc.args)
 		if code != tc.code || loads != tc.reads || service.setups+service.skips != 0 {
@@ -66,13 +62,29 @@ func TestDoctorProbeIsExplicitAndNeverConfiguresTheHost(t *testing.T) {
 	}
 }
 
-func TestDoctorProbeFailsBeforeNetworkOnUnreadableSettings(t *testing.T) {
-	var output bytes.Buffer
-	runner := Runner{JSONOutput: &output, Doctor: networkdoctor.Doctor{
-		Source: offlineHost{}, Settings: func() (relayconfig.Config, error) { return relayconfig.Config{}, errors.New("private path") },
-	}}
-	code := runner.Run(t.Context(), "doctor", []string{"network", "--probe", "--json"})
-	if code != command.ExitFailure || !json.Valid(output.Bytes()) || bytes.Contains(output.Bytes(), []byte("private path")) {
-		t.Fatal(code, output.String())
+func TestDoctorExitStatusPreservesIndependentChecks(t *testing.T) {
+	for _, tc := range []struct {
+		status networkdoctor.Status
+		reason networkdoctor.Reason
+		code   command.ExitCode
+	}{
+		{networkdoctor.InspectionError, networkdoctor.TrustStateInvalid, command.ExitFailure},
+		{networkdoctor.InspectionError, networkdoctor.TrustStateUnreadable, command.ExitFailure},
+		{networkdoctor.Failed, networkdoctor.DirectoryRefreshFailed, command.ExitOK},
+	} {
+		var output bytes.Buffer
+		runner := Runner{JSONOutput: &output, Diagnose: func(context.Context, bool) networkdoctor.Report {
+			return networkdoctor.Report{Active: true, Checks: []networkdoctor.Check{
+				{Kind: networkdoctor.Directory, Status: tc.status, Reason: tc.reason},
+				{Kind: networkdoctor.UDP, Status: networkdoctor.Passed},
+			}}
+		}}
+		code := runner.Run(t.Context(), "doctor", []string{"network", "--probe", "--json"})
+		var result struct {
+			Network networkdoctor.Report `json:"network"`
+		}
+		if code != tc.code || json.Unmarshal(output.Bytes(), &result) != nil || len(result.Network.Checks) != 2 || result.Network.Checks[0].Reason != tc.reason {
+			t.Fatal(tc, code, output.String())
+		}
 	}
 }

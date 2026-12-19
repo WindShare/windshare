@@ -2,6 +2,7 @@ package networkdoctor
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"time"
 
@@ -10,72 +11,130 @@ import (
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/engine/networkdirectory"
 	"github.com/windshare/windshare/engine/relayconfig"
-	"github.com/windshare/windshare/engine/relayprofile"
 )
 
 const directoryTimeout = 3 * time.Second
 
 type probePlan struct {
-	pool            icepolicy.ICEEndpointPool
-	relays          []relayplan.Candidate
-	directoryFailed bool
+	pool        icepolicy.ICEEndpointPool
+	stunBlocked Reason
+	relays      []relayTarget
+	checks      []Check
 }
 
-// Use only enabled saved endpoints and trusted release data. Starting the live
-// runtime would also enroll accounts, sample community nodes and update health.
-func (d Doctor) plan(ctx context.Context) (probePlan, error) {
+type relayTarget struct {
+	address       string
+	source        Source
+	profileNumber int
+}
+
+// A diagnostic can inspect sockets even when settings cannot be trusted.
+// Never reinterpret an unreadable selection as permission to use public hosts.
+func (d Doctor) plan(ctx context.Context) probePlan {
 	if d.Settings == nil {
-		return probePlan{}, relayconfig.ErrConfig
+		return unavailableSettings(SettingsUnavailable)
 	}
 	settings, err := d.Settings()
 	if err != nil {
-		return probePlan{}, err
+		if errors.Is(err, relayconfig.ErrConfig) {
+			return unavailableSettings(SettingsInvalid)
+		}
+		return unavailableSettings(SettingsUnavailable)
 	}
-	intent, err := relayconfig.ShareIntent(settings, nil)
-	if err != nil {
-		return probePlan{}, err
+	if settings.Validate() != nil {
+		return unavailableSettings(SettingsInvalid)
 	}
-	only := intent.Mode() != relayprofile.Planned
-	candidates := intent.Candidates()
-	configured := make([]string, len(candidates))
-	for i, c := range candidates {
-		configured[i] = c.PublicURL
+
+	// Selected mode restricts relay registration. The same local signed STUN
+	// catalog is still useful without authorizing a mirror refresh.
+	policy := networkdirectory.RefreshIfNeeded
+	if settings.ConfiguredOnly {
+		policy = networkdirectory.LocalOnly
 	}
-	directory, err := d.directory(ctx, only)
-	if err != nil {
-		return probePlan{}, err
+	directory, globalPair, check := d.directory(ctx, policy)
+	var p probePlan
+	if check.Kind != "" {
+		p.checks = append(p.checks, check)
 	}
+	if check.Status == InspectionError {
+		p.stunBlocked = check.Reason
+	} else {
+		p.pool = icepolicy.DirectoryPool(directory)
+	}
+
+	// ShareIntent additionally requires at least one selected relay to publish a
+	// link. An empty selection is itself a useful result here.
 	now := time.Now()
 	plan, err := relayplan.Build(relayplan.Input{
-		Directory: directory.payload, Configured: configured, Now: now,
+		Directory: directory, Configured: settings.ActiveRelays, Now: now,
 		SelectionSeed: strconv.FormatInt(now.UnixNano(), 10),
-		Policy:        relayplan.Policy{ConfiguredOnly: only, GlobalPairCoversMainland: directory.globalPair},
+		Policy:        relayplan.Policy{ConfiguredOnly: settings.ConfiguredOnly, GlobalPairCoversMainland: globalPair},
 	})
 	if err != nil {
-		return probePlan{}, err
+		p.checks = append(p.checks, inspectionError(Relay, SettingsInvalid))
+		return p
 	}
-	return probePlan{pool: icepolicy.DirectoryPool(directory.payload), relays: append(plan.Configured, plan.Network...), directoryFailed: directory.unavailable}, nil
+	for _, c := range plan.Configured {
+		p.relays = append(p.relays, relayTarget{address: c.URL, source: SavedRelay, profileNumber: settings.ProfileNumber(c.URL)})
+	}
+	for _, c := range plan.Network {
+		p.relays = append(p.relays, relayTarget{address: c.URL, source: OfficialRelay})
+	}
+	if len(p.relays) == 0 {
+		reason := NoRelay
+		if settings.ConfiguredOnly {
+			reason = NoEnabledRelay
+		}
+		p.checks = append(p.checks, skipped(Relay, reason))
+	}
+	return p
 }
 
-type directorySelection struct {
-	payload     nodedirectory.Payload
-	globalPair  bool
-	unavailable bool
+func unavailableSettings(reason Reason) probePlan {
+	return probePlan{stunBlocked: reason, checks: []Check{inspectionError(Settings, reason), skipped(Relay, reason)}}
 }
 
-func (d Doctor) directory(ctx context.Context, configuredOnly bool) (directorySelection, error) {
-	if configuredOnly || d.Network == nil {
-		return directorySelection{}, nil
+func (d Doctor) directory(ctx context.Context, policy networkdirectory.ProbePolicy) (nodedirectory.Payload, bool, Check) {
+	if d.Network == nil {
+		return nodedirectory.Payload{}, false, Check{}
 	}
 	network, err := d.Network()
-	if err != nil || network == nil || len(network.Directory.Roots) == 0 {
-		return directorySelection{}, err
+	if err != nil {
+		return nodedirectory.Payload{}, false, inspectionError(Directory, NetworkInvalid)
+	}
+	if network == nil || len(network.Directory.Roots) == 0 {
+		return nodedirectory.Payload{}, false, Check{}
 	}
 	ctx, cancel := context.WithTimeout(ctx, directoryTimeout)
 	defer cancel()
-	snapshot, err := networkdirectory.ProbeSnapshot(ctx, network.Directory)
+	snapshot, err := networkdirectory.ProbeSnapshot(ctx, network.Directory, policy)
 	if err != nil {
-		return directorySelection{unavailable: true}, nil
+		return nodedirectory.Payload{}, false, directoryFailure(err)
 	}
-	return directorySelection{payload: snapshot.Payload(), globalPair: network.GlobalPairCoversMainland}, nil
+	return snapshot.Payload(), network.GlobalPairCoversMainland, Check{Kind: Directory, Status: Passed}
+}
+
+func directoryFailure(err error) Check {
+	check := Check{Kind: Directory, Status: Failed, Reason: DirectoryUnavailable}
+	if problem, ok := errors.AsType[*networkdirectory.UnavailableError](err); ok {
+		switch problem.Reason {
+		case networkdirectory.TrustStateUnreadable:
+			return inspectionError(Directory, TrustStateUnreadable)
+		case networkdirectory.TrustStateInvalid:
+			return inspectionError(Directory, TrustStateInvalid)
+		case networkdirectory.InvalidConfiguration:
+			return inspectionError(Directory, NetworkInvalid)
+		case networkdirectory.RefreshFailed:
+			check.Reason = DirectoryRefreshFailed
+			if errors.Is(err, nodedirectory.ErrRollback) || errors.Is(err, nodedirectory.ErrSignature) ||
+				errors.Is(err, nodedirectory.ErrFormat) || errors.Is(err, nodedirectory.ErrAliasReassigned) {
+				check.Reason = DirectoryRejected
+			}
+		}
+	} else if errors.Is(err, nodedirectory.ErrExpired) {
+		check.Reason = DirectoryExpired
+	} else {
+		return inspectionError(Directory, TrustStateInvalid)
+	}
+	return check
 }

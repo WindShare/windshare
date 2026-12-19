@@ -15,6 +15,7 @@ import (
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/engine/networkdoctor"
+	"github.com/windshare/windshare/internal/firewall"
 	"github.com/windshare/windshare/internal/platformsetup"
 )
 
@@ -27,12 +28,13 @@ type SetupService interface {
 }
 
 type Runner struct {
-	Setup        SetupService
-	InspectRules func(context.Context) *platformsetup.Report
-	Doctor       networkdoctor.Doctor
-	Output       command.LineOutput
-	JSONOutput   io.Writer
-	Interactive  func() bool
+	Setup           SetupService
+	InspectRules    func(context.Context) *platformsetup.Report
+	InspectManagers func(context.Context) []firewall.Manager
+	Diagnose        func(context.Context, bool) networkdoctor.Report
+	Output          command.LineOutput
+	JSONOutput      io.Writer
+	Interactive     func() bool
 }
 
 var (

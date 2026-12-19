@@ -85,10 +85,17 @@ func New(config Config) (*Directory, error) {
 	return directory, nil
 }
 
+type ProbePolicy uint8
+
+const (
+	LocalOnly ProbePolicy = iota
+	RefreshIfNeeded
+)
+
 // ProbeSnapshot reads the same signed history as a transfer. Neither accepting
 // the embedded snapshot nor refreshing expired data may advance the on-disk
 // rollback cursor for a diagnostic invocation.
-func ProbeSnapshot(ctx context.Context, config Config) (nodedirectory.Snapshot, error) {
+func ProbeSnapshot(ctx context.Context, config Config, policy ProbePolicy) (nodedirectory.Snapshot, error) {
 	memory := &MemoryCache{}
 	if config.Cache != nil {
 		record, err := config.Cache.Load(ctx)
@@ -103,13 +110,23 @@ func ProbeSnapshot(ctx context.Context, config Config) (nodedirectory.Snapshot, 
 		return nodedirectory.Snapshot{}, err
 	}
 	defer directory.cancel()
-	if snapshot, usable := directory.Snapshot(); usable {
+	snapshot, usable := directory.Snapshot()
+	if usable {
 		return snapshot, nil
 	}
-	if err := directory.tryMirrors(ctx, &refreshCycle{done: make(chan struct{})}); err != nil {
-		return nodedirectory.Snapshot{}, err
+	if policy != RefreshIfNeeded || len(config.Mirrors)+len(config.FallbackMirrors) == 0 {
+		// A clock behind the issue date also makes a snapshot unusable.
+		if snapshot.Cursor().Generation == 0 || directory.config.Now().Before(snapshot.TrustedUntil(nodedirectory.DefaultGrace)) {
+			return nodedirectory.Snapshot{}, blocked(SnapshotUnavailable, nil)
+		}
+		return nodedirectory.Snapshot{}, nodedirectory.ErrExpired
 	}
-	snapshot, usable := directory.Snapshot()
+	// Mirror exhaustion includes ErrExpired even when all requests failed.
+	// Preserve the refresh phase separately from local trust and freshness.
+	if err := directory.tryMirrors(ctx, &refreshCycle{done: make(chan struct{})}); err != nil {
+		return nodedirectory.Snapshot{}, blocked(RefreshFailed, err)
+	}
+	snapshot, usable = directory.Snapshot()
 	if !usable {
 		return nodedirectory.Snapshot{}, nodedirectory.ErrExpired
 	}

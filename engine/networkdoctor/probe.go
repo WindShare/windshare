@@ -18,7 +18,7 @@ import (
 	"github.com/windshare/windshare/transport/relayv2"
 )
 
-func (p probePlan) run(ctx context.Context, addresses []Address) []Check {
+func (p probePlan) run(ctx context.Context, addresses []Address, snapshotErr error) []Check {
 	ctx, cancel := context.WithTimeout(ctx, hoststun.Timeout+time.Second)
 	defer cancel()
 	// Keep output stable regardless of which service replies first. Both lists
@@ -26,22 +26,25 @@ func (p probePlan) run(ctx context.Context, addresses []Address) []Check {
 	relays := make([]Check, len(p.relays))
 	var wg sync.WaitGroup
 	for i, candidate := range p.relays {
-		wg.Go(func() { relays[i] = probeRelay(ctx, candidate.URL) })
+		wg.Go(func() { relays[i] = probeRelay(ctx, candidate) })
 	}
-	results := p.probeSockets(ctx, addresses, socketauthority.Config{})
+	var results []Check
+	if snapshotErr != nil {
+		results = skippedSockets(SnapshotUnavailable)
+	} else {
+		results = p.probeSockets(ctx, addresses, socketauthority.Config{})
+	}
 	wg.Wait()
-	if p.directoryFailed {
-		results = append(results, Check{Kind: Directory, Status: Failed, Reason: "directory_unavailable"})
-	}
-	if len(relays) == 0 {
-		return append(results, Check{Kind: Relay, Status: Skipped, Reason: "no_relay"})
-	}
+	results = append(results, p.checks...)
 	return append(results, relays...)
 }
 
 func (p probePlan) probeSockets(ctx context.Context, addresses []Address, config socketauthority.Config) []Check {
-	if len(addresses) == 0 || ctx.Err() != nil {
-		return skippedSockets("no_candidate")
+	if err := ctx.Err(); err != nil {
+		return skippedSockets(failure(err))
+	}
+	if len(addresses) == 0 {
+		return skippedSockets(NoCandidate)
 	}
 	ips := make([]netip.Addr, len(addresses))
 	for i, addr := range addresses {
@@ -54,12 +57,15 @@ func (p probePlan) probeSockets(ctx context.Context, addresses []Address, config
 	const localID = 1
 	lease, err := authority.Acquire([16]byte{localID}, localID, [16]byte{localID}, ips)
 	if err != nil {
-		checks := skippedSockets("udp_unavailable")
+		checks := skippedSockets(UDPUnavailable)
 		checks[0] = result(UDP, err)
 		return checks
 	}
 	defer lease.Close()
 	checks := []Check{result(UDP, nil), result(TCP, lease.PrepareTCP())}
+	if p.stunBlocked != "" {
+		return append(checks, skipped(STUN, p.stunBlocked))
+	}
 	mux, release, err := lease.Claim()
 	if err != nil {
 		return append(checks, result(STUN, err))
@@ -68,63 +74,86 @@ func (p probePlan) probeSockets(ctx context.Context, addresses []Address, config
 	return append(checks, probeSTUN(ctx, mux, lease.Endpoints(), p.pool)...)
 }
 
-func skippedSockets(reason string) []Check {
-	return []Check{{Kind: UDP, Status: Skipped, Reason: reason}, {Kind: TCP, Status: Skipped, Reason: reason}, {Kind: STUN, Status: Skipped, Reason: reason}}
+func skippedSockets(reason Reason) []Check {
+	return []Check{skipped(UDP, reason), skipped(TCP, reason), skipped(STUN, reason)}
 }
 
 func probeSTUN(ctx context.Context, mux hoststun.Binding, endpoints []netip.AddrPort, pool icepolicy.ICEEndpointPool) []Check {
-	// Sample the first selected socket of each family, not every address on
-	// multihomed hosts. Each result identifies exactly which source was tested.
+	// Sample one socket per family from the same bounded first attempt. Selecting
+	// twice can spend two waves' worth of distinct endpoints on a dual-stack host.
+	var locals [2]netip.AddrPort
+	var ips []netip.Addr
+	for _, local := range endpoints {
+		slot := 0
+		if local.Addr().Is6() {
+			slot = 1
+		}
+		if !locals[slot].IsValid() {
+			locals[slot] = local
+			ips = append(ips, local.Addr())
+		}
+	}
+	now := time.Now()
+	request := icepolicy.NewSelectionRequest(1, now, 1, now, ips)
+	profile := icepolicy.SelectAttemptProfile(pool, request, icepolicy.GenerationFacts{})
+	connection, err := iceconfig.NewDirect(profile.URLs())
+	if err != nil {
+		return []Check{inspectionError(STUN, NetworkInvalid)}
+	}
+	servers := connection.DiscoveryServers()
+	selected := profile.Endpoints()
+	// Allocate the backing array before starting workers so writes to individual
+	// results cannot race a slice growth or reorder the report.
+	checks := make([]Check, len(locals)*max(1, len(servers)))
+	count := 0
 	var wg sync.WaitGroup
-	var groups [2][]Check
-	for i := range groups {
-		for _, local := range endpoints {
-			if local.Addr().Is4() != (i == 0) {
+	for _, local := range locals {
+		if !local.IsValid() {
+			continue
+		}
+		start := count
+		for i, server := range servers {
+			endpoint := selected[i]
+			if !endpoint.SupportsFamilies(local.Addr().Is4(), local.Addr().Is6()) {
 				continue
 			}
-			wg.Go(func() { groups[i] = probeFamily(ctx, mux, local, pool) })
-			break
+			slot := count
+			count++
+			wg.Go(func() { checks[slot] = probeSTUNServer(ctx, mux, local, server, endpoint.Origin) })
+		}
+		if count == start {
+			checks[count] = skipped(STUN, NoSTUN)
+			checks[count].Local = local.Addr().String()
+			count++
 		}
 	}
 	wg.Wait()
-	return append(groups[0], groups[1]...)
+	return checks[:count]
 }
 
-func probeFamily(ctx context.Context, mux hoststun.Binding, local netip.AddrPort, pool icepolicy.ICEEndpointPool) []Check {
-	now := time.Now()
-	profile := icepolicy.SelectAttemptProfile(pool, icepolicy.SelectionRequest{
-		NetworkGenerationID: "1", WaveID: strconv.FormatInt(now.UnixNano(), 10), Sequence: 1, Now: now,
-		IPv4: local.Addr().Is4(), IPv6: local.Addr().Is6(),
-	}, icepolicy.GenerationFacts{})
-	connection, err := iceconfig.NewDirect(profile.URLs())
-	servers := connection.DiscoveryServers()
-	if err != nil || len(servers) == 0 {
-		return []Check{{Kind: STUN, Local: local.Addr().String(), Status: Skipped, Reason: "no_stun"}}
+func probeSTUNServer(ctx context.Context, mux hoststun.Binding, local netip.AddrPort, server iceconfig.STUNServer, origin icepolicy.Origin) Check {
+	started := time.Now()
+	_, err := hoststun.Discover(ctx, mux, local, server, false)
+	check := result(STUN, err)
+	check.DurationMS = time.Since(started).Milliseconds()
+	check.Local = local.Addr().String()
+	check.Target = net.JoinHostPort(server.Host, strconv.Itoa(int(server.Port)))
+	switch origin {
+	case icepolicy.OriginDirectory:
+		check.Source = DirectorySTUN
+	case icepolicy.OriginBuiltin:
+		check.Source = BuiltinSTUN
 	}
-	checks := make([]Check, len(servers))
-	var wg sync.WaitGroup
-	for i, server := range servers {
-		wg.Go(func() {
-			started := time.Now()
-			_, err := hoststun.Discover(ctx, mux, local, server, false)
-			check := result(STUN, err)
-			check.DurationMS = time.Since(started).Milliseconds()
-			check.Local = local.Addr().String()
-			check.Target = net.JoinHostPort(server.Host, strconv.Itoa(int(server.Port)))
-			checks[i] = check
-		})
-	}
-	wg.Wait()
-	return checks
+	return check
 }
 
-func probeRelay(ctx context.Context, address string) Check {
+func probeRelay(ctx context.Context, target relayTarget) Check {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, hoststun.Timeout)
 	defer cancel()
 	var mu sync.Mutex
 	var stage string
-	err := relayv2.ProbeWebSocket(ctx, address, func(event relayv2.DialStage) {
+	err := relayv2.ProbeWebSocket(ctx, target.address, func(event relayv2.DialStage) {
 		if event.Failure != nil {
 			mu.Lock()
 			stage = event.Stage
@@ -132,45 +161,55 @@ func probeRelay(ctx context.Context, address string) Check {
 		}
 	})
 	check := result(Relay, err)
+	check.Source, check.ProfileNumber = target.source, target.profileNumber
 	check.DurationMS = time.Since(started).Milliseconds()
 	// An endpoint can contain a signed path or query. Never echo either, or
 	// errors from the dialer that may contain the complete URL.
-	if u, err := url.Parse(address); err == nil {
+	if u, err := url.Parse(target.address); err == nil {
 		check.Target = u.Host
 	}
-	if check.Reason == "unreachable" {
-		mu.Lock()
-		defer mu.Unlock()
+	if check.Reason == Unreachable {
 		if dial, ok := errors.AsType[*relayv2.WebSocketDialError](err); ok && dial.StatusCode != 0 {
-			check.Reason = "websocket_rejected"
-		} else if stage != "" {
-			check.Reason = stage + "_failed"
+			check.HTTPStatus = dial.StatusCode
+			check.Reason = WebSocketRejected
+			if _, ok := errors.AsType[*relayv2.WebSocketRouteError](err); ok {
+				check.Reason = WebSocketRouteMissing
+			}
 		} else {
-			check.Reason = "websocket_failed"
+			mu.Lock()
+			switch stage {
+			case "tcp":
+				check.Reason = TCPFailed
+			case "tls":
+				check.Reason = TLSFailed
+			default:
+				check.Reason = WebSocketFailed
+			}
+			mu.Unlock()
 		}
 	}
 	return check
 }
 
-func result(kind string, err error) Check {
+func result(kind Kind, err error) Check {
 	if err != nil {
 		return Check{Kind: kind, Status: Failed, Reason: failure(err)}
 	}
 	return Check{Kind: kind, Status: Passed}
 }
 
-func failure(err error) string {
+func failure(err error) Reason {
 	if errors.Is(err, context.Canceled) {
-		return "canceled"
+		return Canceled
 	}
 	if timeout, ok := errors.AsType[net.Error](err); ok && timeout.Timeout() {
-		return "timeout"
+		return TimedOut
 	}
 	if _, ok := errors.AsType[*net.DNSError](err); ok {
-		return "dns_failed"
+		return DNSFailed
 	}
 	if errors.Is(err, os.ErrPermission) {
-		return "permission_denied"
+		return PermissionDenied
 	}
-	return "unreachable"
+	return Unreachable
 }

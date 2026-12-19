@@ -9,8 +9,8 @@ import (
 )
 
 // ProbeWebSocket exercises the normal upgrade route with a fresh routing hint.
-// It neither registers a share nor sends a JOIN, credentials or application data.
-// Do not forward a configured URL's admission query through a redirect.
+// The configured path and query may carry routing credentials. Send them only
+// to the original endpoint. No account headers, REGISTER or JOIN are added.
 func ProbeWebSocket(ctx context.Context, address string, observe func(DialStage)) error {
 	var hint v2.ShareID
 	rand.Read(hint[:])

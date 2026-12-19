@@ -106,16 +106,23 @@ On Windows, Linux and macOS the default check stays local and never elevates.
 Linux reports UFW and firewalld state when readable. Missing tools or permission
 do not establish whether incoming traffic is allowed.
 
-`--probe` opens temporary UDP/TCP sockets and contacts trusted STUN services and
-enabled relays. Automatic mode may refresh the signed node directory in memory.
-The OS may prompt about listening sockets. No share, account or gateway mapping
-is created. The probe checks neither sharing authorization nor peer reachability.
-Use `-v` during a transfer for connection policy, selected ICE pairs and actual
-content paths. Automatic mode allows direct and relay traffic in parallel.
+`--probe` opens temporary UDP/TCP sockets. The OS may prompt about listening.
+The probe can contact public STUN services in either relay mode. Selected mode
+uses the local signed directory and built-in STUN fallbacks, and checks only
+enabled saved relays. Automatic mode may refresh the directory in memory and
+check official relays.
 
-Add `--json` for all candidate addresses and individual results on stdout.
-A completed check can report failed or skipped probes with exit code zero.
-Inspection, configuration and output errors fail the command.
+The WebSocket handshake sends the configured relay path and query, without
+adding account credentials. The probe creates no share or gateway mapping.
+A successful handshake leaves sharing authorization and peer reachability
+untested. Use `-v` during a transfer to check the actual path to a peer.
+Automatic mode allows direct and relay traffic in parallel.
+
+`--json` includes local IPs and per-check results on stdout. Relay paths and
+queries are omitted. `profile_number` counts from 1 in `wind relay list` order,
+including disabled entries. A rejected upgrade can include `http_status`.
+Failed or skipped probes allow exit code 0. Inspection errors
+(`network.checks[].status` of `error`) and output errors fail the command.
 
 ## Windows CLI network setup
 

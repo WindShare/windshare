@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net/netip"
 	"slices"
 	"sort"
 	"strconv"
@@ -26,6 +27,16 @@ const (
 
 var ErrConfiguration = errors.New("invalid trusted ICE endpoint configuration")
 
+// Origin is assigned by the catalog builder. A local JSON catalog cannot
+// claim its entries came from a verified directory.
+type Origin uint8
+
+const (
+	OriginUnspecified Origin = iota
+	OriginBuiltin
+	OriginDirectory
+)
+
 type Endpoint struct {
 	ID            string `json:"id"`
 	URL           string `json:"url"`
@@ -36,6 +47,20 @@ type Endpoint struct {
 	Trust         string `json:"trust"`
 	Priority      int    `json:"priority"`
 	Enabled       bool   `json:"enabled"`
+	Origin        Origin `json:"-"`
+}
+
+func (e Endpoint) SupportsFamilies(ipv4, ipv6 bool) bool {
+	switch e.Family {
+	case "ipv4":
+		return ipv4
+	case "ipv6":
+		return ipv6
+	case "any":
+		return ipv4 || ipv6
+	default:
+		return false
+	}
 }
 
 // ICEEndpointPool keeps catalog entries separate from enabled trusted endpoints.
@@ -72,9 +97,7 @@ func validateEndpoint(endpoint Endpoint) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	switch endpoint.Family {
-	case "ipv4", "ipv6", "any":
-	default:
+	if !endpoint.SupportsFamilies(true, true) {
 		return "", false
 	}
 	switch endpoint.Trust {
@@ -99,6 +122,19 @@ type SelectionRequest struct {
 	UsedFailureDomains  []string
 	IPv4                bool
 	IPv6                bool
+}
+
+// Both families share a single wave and endpoint budget on a dual-stack host.
+func NewSelectionRequest(generation uint64, waveStarted time.Time, sequence uint64, now time.Time, addresses []netip.Addr) SelectionRequest {
+	request := SelectionRequest{
+		NetworkGenerationID: strconv.FormatUint(generation, 10), WaveID: strconv.FormatInt(waveStarted.UnixNano(), 10),
+		Sequence: sequence, Now: now,
+	}
+	for _, ip := range addresses {
+		request.IPv4 = request.IPv4 || ip.Is4()
+		request.IPv6 = request.IPv6 || ip.Is6()
+	}
+	return request
 }
 
 type EndpointFact struct {
@@ -126,6 +162,7 @@ type AttemptICEProfile struct {
 
 func (p AttemptICEProfile) ID() string                  { return p.id }
 func (p AttemptICEProfile) NetworkGenerationID() string { return p.generation }
+func (p AttemptICEProfile) Endpoints() []Endpoint       { return slices.Clone(p.endpoints) }
 func (p AttemptICEProfile) EndpointIDs() []string {
 	out := make([]string, len(p.endpoints))
 	for i, e := range p.endpoints {
@@ -208,7 +245,7 @@ func SelectAttemptProfile(pool ICEEndpointPool, request SelectionRequest, facts 
 }
 
 func endpointEligible(endpoint Endpoint, request SelectionRequest, facts GenerationFacts, used, domains map[string]bool) bool {
-	if !endpoint.Enabled || used[endpoint.ID] || (endpoint.Family == "ipv4" && !request.IPv4) || (endpoint.Family == "ipv6" && !request.IPv6) || (!request.IPv4 && !request.IPv6) {
+	if !endpoint.Enabled || used[endpoint.ID] || !endpoint.SupportsFamilies(request.IPv4, request.IPv6) {
 		return false
 	}
 	// A backup explores a new failure domain when that fact is known.

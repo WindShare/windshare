@@ -16,7 +16,7 @@ import (
 const Timeout = 10 * time.Second
 
 type Doctor struct {
-	Source   networkstate.Source
+	source   networkstate.Source
 	Network  func() (*networkconfig.Config, error)
 	Settings func() (relayconfig.Config, error)
 }
@@ -28,58 +28,22 @@ type Address struct {
 	DefaultRoute bool       `json:"default_route"`
 }
 
-type Report struct {
-	Addresses []Address `json:"addresses"`
-	Active    bool      `json:"active"`
-	Checks    []Check   `json:"checks,omitempty"`
-	Error     string    `json:"error,omitempty"`
-}
-
-type Status string
-
-const (
-	Passed  Status = "passed"
-	Failed  Status = "failed"
-	Skipped Status = "skipped"
-)
-
-type Check struct {
-	Kind       string `json:"kind"`
-	Status     Status `json:"status"`
-	Reason     string `json:"reason,omitempty"`
-	Target     string `json:"target,omitempty"`
-	Local      string `json:"local,omitempty"`
-	DurationMS int64  `json:"duration_ms,omitempty"`
-}
-
-const (
-	UDP       = "udp_bind"
-	TCP       = "tcp_listen"
-	STUN      = "stun"
-	Relay     = "relay_websocket"
-	Directory = "directory"
-)
-
 func (d Doctor) Run(ctx context.Context, active bool) Report {
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
 	report := Report{Active: active, Addresses: []Address{}}
-	snapshot, _, err := networkstate.NewMonitor(d.Source, 0).Poll(ctx, time.Now())
-	if err != nil {
-		report.Error = "snapshot_unavailable"
-	} else {
+	snapshot, _, err := networkstate.NewMonitor(d.source, 0).Poll(ctx, time.Now())
+	if err == nil {
 		report.Addresses = addresses(snapshot)
+	} else if ctx.Err() == nil {
+		report.Checks = append(report.Checks, inspectionError(Interfaces, SnapshotUnavailable))
 	}
 	if active && ctx.Err() == nil {
-		plan, err := d.plan(ctx)
-		if err != nil {
-			report.Error = "configuration_unavailable"
-		} else {
-			report.Checks = plan.run(ctx, report.Addresses)
-		}
+		plan := d.plan(ctx)
+		report.Checks = append(report.Checks, plan.run(ctx, report.Addresses, err)...)
 	}
-	if ctx.Err() != nil {
-		report.Error = failure(ctx.Err())
+	if err := ctx.Err(); err != nil {
+		report.Checks = append(report.Checks, inspectionError(Inspection, failure(err)))
 	}
 	return report
 }

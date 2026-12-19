@@ -27,6 +27,7 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relaysetup"
 	"github.com/windshare/windshare/internal/buildinfo"
+	"github.com/windshare/windshare/internal/firewall"
 	"github.com/windshare/windshare/internal/platformsetup"
 	"github.com/windshare/windshare/internal/powerinhibit"
 )
@@ -124,6 +125,7 @@ type App struct {
 	engineConfig            engine.Config
 	getOutputFactory        engine.OutputFactory
 	networkSetup            *platformsetup.Service
+	inspectShareConfig      func() (relayconfig.Config, error)
 	loadShareConfig         func() (relayconfig.Config, error)
 	saveShareConfig         func(relayconfig.Config) error
 	openBrowser             func(context.Context, string) error
@@ -134,15 +136,16 @@ type App struct {
 // SIGHUP 都是"停止分享"/"中断下载"语义,§6.9)。
 func Main() int {
 	app := &App{
-		engineConfig:    engine.Config{SleepInhibitor: powerinhibit.New()},
-		Stdout:          os.Stdout,
-		Stderr:          os.Stderr,
-		Stdin:           os.Stdin,
-		networkSetup:    platformsetup.New(),
-		loadShareConfig: relayconfig.Load,
-		saveShareConfig: relayconfig.Save,
-		openBrowser:     openRelayBrowser,
-		loadNetwork:     loadBuiltinNetwork,
+		engineConfig:       engine.Config{SleepInhibitor: powerinhibit.New()},
+		Stdout:             os.Stdout,
+		Stderr:             os.Stderr,
+		Stdin:              os.Stdin,
+		networkSetup:       platformsetup.New(),
+		loadShareConfig:    relayconfig.Load,
+		inspectShareConfig: relayconfig.Inspect,
+		saveShareConfig:    relayconfig.Save,
+		openBrowser:        openRelayBrowser,
+		loadNetwork:        loadBuiltinNetwork,
 	}
 	interrupts := make(chan os.Signal, interruptSignalBuffer)
 	defer notifyTerminationSignals(interrupts, signal.Ignored)()
@@ -254,11 +257,12 @@ func (a *App) networkRunner() networkcommand.Runner {
 		service = platformsetup.New()
 	}
 	return networkcommand.Runner{
-		Setup:        service,
-		InspectRules: service.InspectRules,
-		Doctor:       networkdoctor.Doctor{Network: a.ensureNetwork, Settings: relayconfig.Inspect},
-		Output:       a.stderrLines(),
-		JSONOutput:   a.Stdout,
+		Setup:           service,
+		InspectRules:    service.InspectRules,
+		InspectManagers: firewall.Inspect,
+		Diagnose:        networkdoctor.Doctor{Network: a.ensureNetwork, Settings: a.inspectShareConfig}.Run,
+		Output:          a.stderrLines(),
+		JSONOutput:      a.Stdout,
 		Interactive: func() bool {
 			return networkcommand.IsInteractive(a.Stdin, a.Stderr)
 		},

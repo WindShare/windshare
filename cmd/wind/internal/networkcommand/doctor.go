@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -13,7 +14,7 @@ import (
 	"github.com/windshare/windshare/internal/platformsetup"
 )
 
-const DoctorHelp = "Local inspection only. --probe opens temporary UDP/TCP sockets and contacts trusted directory, STUN and relay services."
+const DoctorHelp = "Local by default. --probe opens temporary UDP/TCP sockets and contacts relays and STUN services, including public STUN in selected mode. Automatic mode may refresh the node directory."
 
 type doctorReport struct {
 	Network  networkdoctor.Report `json:"network"`
@@ -25,12 +26,15 @@ func (runner Runner) runDoctor(ctx context.Context, options networkOptions) comm
 	ctx, cancel := context.WithTimeout(ctx, networkdoctor.Timeout)
 	defer cancel()
 	if options.probe && !options.jsonOutput {
-		runner.writeLine("Opening temporary UDP/TCP sockets and checking trusted directory, STUN and relay services. No share will be created.")
+		runner.writeLine("Checking temporary sockets, STUN and relay connections. Public STUN may be used in selected mode. No share will be created.")
 	}
 	// Windows rule enumeration can be slow even when disconnected. Let network
 	// checks use their own budget and join both before writing a single report.
 	done := make(chan networkdoctor.Report, 1)
-	go func() { done <- runner.Doctor.Run(ctx, options.probe) }()
+	if runner.Diagnose == nil {
+		runner.Diagnose = networkdoctor.Doctor{}.Run
+	}
+	go func() { done <- runner.Diagnose(ctx, options.probe) }()
 	var rules *platformsetup.Report
 	if runner.InspectRules != nil {
 		rules = runner.InspectRules(ctx)
@@ -39,8 +43,8 @@ func (runner Runner) runDoctor(ctx context.Context, options networkOptions) comm
 	if rules != nil {
 		windows := newJSONReport(*rules, nil)
 		report.jsonReport = &windows
-	} else {
-		report.Managers = firewall.Inspect(ctx)
+	} else if runner.InspectManagers != nil {
+		report.Managers = runner.InspectManagers(ctx)
 	}
 	report.Network = <-done
 	if options.jsonOutput {
@@ -52,7 +56,7 @@ func (runner Runner) runDoctor(ctx context.Context, options networkOptions) comm
 		runner.displayReport(report, rules)
 	}
 	// An unreachable service is evidence, not a failure to run the command.
-	if report.Network.Error != "" || ctx.Err() != nil || rules != nil && (rules.InspectionError != "" || rules.PreferenceError != "") {
+	if report.Network.HasErrors() || ctx.Err() != nil || rules != nil && (rules.InspectionError != "" || rules.PreferenceError != "") {
 		return command.ExitFailure
 	}
 	return command.ExitOK
@@ -65,7 +69,7 @@ func (runner Runner) displayReport(report doctorReport, rules *platformsetup.Rep
 		runner.displayRules(*rules)
 	}
 	for _, manager := range report.Managers {
-		state := readable(manager.State)
+		state := managerState(manager.State)
 		if manager.Incoming != "" {
 			state += ", default incoming policy: " + manager.Incoming
 		}
@@ -79,10 +83,9 @@ func (runner Runner) displayReport(report doctorReport, rules *platformsetup.Rep
 
 func (runner Runner) displayNetwork(report networkdoctor.Report) {
 	runner.writeLine("Network")
-	if report.Error != "" {
-		runner.writeLine("  Inspection: %s", readable(report.Error))
-	}
-	if len(report.Addresses) == 0 && report.Error == "" {
+	if len(report.Addresses) == 0 && !slices.ContainsFunc(report.Checks, func(c networkdoctor.Check) bool {
+		return c.Kind == networkdoctor.Interfaces || c.Kind == networkdoctor.Inspection
+	}) {
 		runner.writeLine("  No eligible direct connection addresses.")
 	}
 	seen := map[bool]bool{}
@@ -108,17 +111,29 @@ func (runner Runner) displayNetwork(report networkdoctor.Report) {
 	if len(report.Checks) == 0 {
 		return
 	}
-	runner.writeLine("\nConnectivity")
+	if report.Active {
+		runner.writeLine("\nConnectivity")
+	}
+	var probedRelay bool
 	for _, check := range report.Checks {
+		probedRelay = probedRelay || check.Kind == networkdoctor.Relay && check.Target != ""
 		label, info := formatCheck(check)
 		runner.writeLine("  %-18s %s", label, info)
 	}
-	runner.writeLine("  Relay checks cover the WebSocket handshake only. Sharing authorization is untested.")
+	if probedRelay {
+		runner.writeLine("  Relay checks cover the WebSocket handshake only. Sharing authorization is untested.")
+	}
 }
 
 func formatCheck(check networkdoctor.Check) (string, string) {
 	var label, success string
 	switch check.Kind {
+	case networkdoctor.Inspection:
+		label = "Inspection"
+	case networkdoctor.Interfaces:
+		label = "Interfaces"
+	case networkdoctor.Settings:
+		label = "Relay settings"
 	case networkdoctor.UDP:
 		label, success = "UDP binding", "available"
 	case networkdoctor.TCP:
@@ -131,16 +146,30 @@ func formatCheck(check networkdoctor.Check) (string, string) {
 			label += " " + family(ip)
 		}
 	case networkdoctor.Directory:
-		label = "Node directory"
+		label, success = "Node directory", "verified"
 	}
 	info := success
 	if check.Status != networkdoctor.Passed {
-		info = string(check.Status) + " (" + readable(check.Reason) + ")"
+		reason := readable(check.Reason)
+		if check.HTTPStatus != 0 {
+			reason = fmt.Sprintf("HTTP %d, %s", check.HTTPStatus, reason)
+		}
+		info = string(check.Status) + " (" + reason + ")"
 	} else if check.Target != "" {
 		info += fmt.Sprintf(" (%d ms)", check.DurationMS)
 	}
 	if check.Target != "" {
 		info += "  " + safeLabel(check.Target)
+	}
+	switch check.Source {
+	case networkdoctor.SavedRelay:
+		info += fmt.Sprintf("  [saved #%d]", check.ProfileNumber)
+	case networkdoctor.OfficialRelay:
+		info += "  [official]"
+	case networkdoctor.DirectorySTUN:
+		info += "  [directory]"
+	case networkdoctor.BuiltinSTUN:
+		info += "  [built-in]"
 	}
 	return label, info
 }
@@ -161,20 +190,49 @@ func safeLabel(s string) string {
 	}, s)
 }
 
-func readable(reason string) string {
+func readable(reason networkdoctor.Reason) string {
 	switch reason {
-	case "no_candidate":
+	case networkdoctor.NoCandidate:
 		return "no eligible address"
-	case "no_stun":
+	case networkdoctor.NoSTUN:
 		return "no suitable STUN endpoint"
-	case "no_relay":
+	case networkdoctor.NoRelay:
 		return "no eligible relay"
-	case "udp_unavailable":
+	case networkdoctor.NoEnabledRelay:
+		return "no saved relay enabled, check " + command.Name + " relay list"
+	case networkdoctor.UDPUnavailable:
 		return "UDP socket unavailable"
-	case "configuration_unavailable":
-		return "could not load trusted settings or select relays"
-	case "directory_unavailable":
+	case networkdoctor.SnapshotUnavailable:
+		return "could not inspect interfaces or routes"
+	case networkdoctor.SettingsUnavailable:
+		return "could not read saved settings"
+	case networkdoctor.SettingsInvalid:
+		return "invalid saved settings"
+	case networkdoctor.NetworkInvalid:
+		return "invalid network configuration"
+	case networkdoctor.TrustStateUnreadable:
+		return "could not read the local directory cache"
+	case networkdoctor.TrustStateInvalid:
+		return "invalid local directory history"
+	case networkdoctor.DirectoryExpired:
+		return "local directory expired"
+	case networkdoctor.DirectoryRefreshFailed:
+		return "directory refresh failed"
+	case networkdoctor.DirectoryRejected:
+		return "directory update rejected"
+	case networkdoctor.DirectoryUnavailable:
 		return "no usable signed directory"
+	case networkdoctor.WebSocketRouteMissing:
+		return "check the advertised relay base URL"
+	case networkdoctor.WebSocketRejected:
+		return "WebSocket upgrade rejected"
+	default:
+		return strings.ReplaceAll(string(reason), "_", " ")
+	}
+}
+
+func managerState(reason string) string {
+	switch reason {
 	case "not_found":
 		return "not found, system policy unknown"
 	case "unsupported":
