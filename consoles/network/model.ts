@@ -192,8 +192,17 @@ interface RequestCounts {
   challenges: number
   other_4xx: number
 }
+export interface ActivityMinute {
+  first_second: number
+  last_second: number
+  requests: number
+  server_errors: number
+  rate_limited: number
+  accounts_created: number
+}
 export interface Activity {
   sampled_at: number
+  minutes: (ActivityMinute | null)[]
   window_seconds: number
   covered_seconds: number
   accounts_created: number

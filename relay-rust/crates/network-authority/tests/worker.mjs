@@ -92,6 +92,9 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(consoleState.username, administrator.username);
   assert.equal(consoleState.activity.total.requests, 0, 'operator activity must not count as API traffic');
   assert.equal(consoleState.activity.window_seconds, 900);
+  assert.equal(consoleState.activity.minutes.length, 15);
+  assert.equal(consoleState.activity.minutes.at(-1).last_second, consoleState.activity.sampled_at);
+  assert.equal(consoleState.activity.minutes.at(-1).requests, 0);
   assert.ok(consoleState.activity.covered_seconds < consoleState.activity.window_seconds);
   assert.deepEqual(consoleState.blocks, { version: 0, shares: [], accounts: [] });
   assert.equal(consoleState.restrictions, undefined);
@@ -168,6 +171,11 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'activity', 'directory', 'entries', 'next_cursor']);
   assert.equal(fleet.activity.accounts_created, 1, 'a registration retry must not count twice');
   assert.equal(fleet.activity.total.requests, 6);
+  const minutes = fleet.activity.minutes.filter(Boolean);
+  for (const key of ['requests', 'server_errors', 'rate_limited', 'accounts_created']) {
+    const total = key === 'accounts_created' ? fleet.activity.accounts_created : fleet.activity.total[key];
+    assert.equal(minutes.reduce((sum, minute) => sum + minute[key], 0), total);
+  }
   assert.deepEqual(Object.fromEntries(fleet.activity.services.map(row => [row.service, row.requests])), {
     registration: 2, login: 1, tickets: 1, accounts: 1, devices: 0, nodes: 1,
   });

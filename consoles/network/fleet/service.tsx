@@ -1,8 +1,10 @@
+import { useState } from 'react'
 import { Icon } from '../../ui/Icon'
 import { Badge, DateStamp } from '../../ui/layout'
 import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { Activity, Delivery, Publication } from '../model'
+import { ActivityTrends } from './activity-trends'
 
 const SECONDS_PER_MINUTE = 60
 const PERCENT_DIGITS = 2
@@ -65,13 +67,14 @@ function ActivityBreakdown({ activity }: { activity: Activity }) {
 export function ServiceActivity({ activity, directory }: { activity: Activity; directory: Publication }) {
   const { locale } = useLocale()
   const t = networkCopy[locale]
+  const [expanded, setExpanded] = useState(false)
   const { total, window_seconds, covered_seconds } = activity
   const coverage = covered_seconds < window_seconds
     ? t.sinceStart(Math.floor(covered_seconds / SECONDS_PER_MINUTE), covered_seconds % SECONDS_PER_MINUTE)
     : t.activityWindow(window_seconds / SECONDS_PER_MINUTE)
   const rate = errorRate(total, locale)
   const delivery = directory.kv_delivery
-  return <details className="service-activity">
+  return <details className="service-activity" onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary>
       <span className="activity-title"><strong>{t.serviceActivity}</strong> {coverage}</span>
       <span>{t.requests} <strong>{total.requests.toLocaleString(locale)}</strong></span>
@@ -83,6 +86,7 @@ export function ServiceActivity({ activity, directory }: { activity: Activity; d
       <Icon name="down" size={16} />
     </summary>
     <div className="activity-body">
+      {expanded && total.requests > 0 && <ActivityTrends minutes={activity.minutes} />}
       <ActivityBreakdown activity={activity} />
       <small>{t.activityScope} {t.serverErrorScope}</small>
       <div className="activity-directory">
