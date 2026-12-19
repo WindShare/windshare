@@ -12,10 +12,15 @@
 .node-overview dd small { display: block; margin-top: .5rem; font-size: .84rem; font-weight: 500; }
 .fleet-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: .22rem 1rem; }
 .view > .fleet-meta { margin-top: .7rem; }
-.fleet-overview { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.fleet-overview > div { align-content: end; padding-inline: clamp(1rem, 2vw, 1.7rem); }
+.fleet-overview { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.fleet-overview > div { align-content: end; padding-inline: clamp(.8rem, 1.4vw, 1.25rem); }
 .fleet-overview dd { overflow-wrap: anywhere; }
 .heartbeat-total { font-size: .7em; color: var(--muted); }
+.egress-unit { font-size: .52em; font-weight: 500; color: var(--muted); }
+.node-egress { font-variant-numeric: tabular-nums; }
+.node-egress > span { color: var(--muted); font-size: .9em; }
+.node-egress small { display: flex; align-items: center; gap: .45rem; margin-top: .22rem; font-size: .79rem; }
+.node-egress svg { width: 4.5rem; height: .34rem; border-radius: 1rem; background: var(--line); fill: var(--accent); }
 .node-issues { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; }
 .node-issues:not(:first-child) { margin-top: .35rem; }
 .node-filters { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; margin-bottom: .75rem; }
@@ -33,7 +38,7 @@
 .table-wrap { container-type: inline-size; max-height: 74vh; overflow: auto; }
 table { width: 100%; border-spacing: 0; text-align: start; font-size: .9rem; }
 th, td { padding: 1.08rem 1.25rem; text-align: start; vertical-align: middle; }
-.nodes-table th, .nodes-table td { padding: 1rem .95rem; }
+.nodes-table th, .nodes-table td { padding: 1rem clamp(.55rem, 1.2cqw, .95rem); }
 thead th { position: sticky; top: 0; z-index: 1; background: var(--surface-muted); color: var(--muted); font-size: .79rem; font-weight: 580; }
 tbody tr + tr > * { border-top: 1px solid var(--line); }
 tbody th { max-width: 18rem; font-weight: 610; overflow-wrap: anywhere; }
@@ -94,13 +99,17 @@ fieldset legend { font-size: 1.15rem; font-weight: 610; margin-bottom: 1rem; pad
   tbody td { display: grid; grid-template-columns: minmax(5rem, .85fr) minmax(0, 1.4fr); align-items: baseline; gap: .75rem; padding: .4rem 0; }
   tbody td::before { content: attr(data-label); color: var(--muted); font-size: .81rem; }
 }
-@media (max-width: 64rem) {
+@media (max-width: 73rem) {
   .fleet-overview .metric-icon { display: none; }
   .fleet-overview dd { padding: 0; margin-top: .25rem; font-size: 1.75rem; }
 }
 @media (max-width: 48rem) {
   .fleet-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 1rem; }
-  .fleet-overview > :nth-child(3) { border-inline-start: 0; }
+  .fleet-overview > :nth-child(3), .fleet-overview > :nth-child(4) { border-inline-start: 0; }
+  .fleet-overview > :nth-child(3) {
+    grid-column: 1/-1; order: 1; display: flex; gap: .8rem; align-items: baseline;
+    border-top: 1px solid var(--line); padding-top: .55rem;
+  }
   .node-filters:lang(en) { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); }
   .node-filters button { min-height: 2.75rem; font-size: .8rem; padding-inline: .45rem; gap: .35rem; text-align: start; }
 }

@@ -2,6 +2,7 @@ import { useCallback, useState, type ReactNode } from 'react'
 import { nodeHealth, servesRelay, summarizeNodes, type FleetSummary, type NodeIssue } from './fleet/health'
 import { FleetOverview, NodeFilters, NodeIssues } from './fleet/overview'
 import { FleetControls } from './fleet/operations'
+import { NodeEgress } from './fleet/metrics'
 import { useAction, useResource } from '../ui/activity'
 import { message } from '../ui/locale'
 import { useCopy } from '../ui/use-locale'
@@ -111,14 +112,15 @@ function NodeTable({ rows, directory }: { rows: FleetSummary['rows']; directory:
   const t = useCopy(networkCopy)
   return <div className="table-wrap panel" role="region" aria-labelledby="node-heading" tabIndex={0}>
     <table className="nodes-table"><caption className="sr-only">{t.nodeTable}</caption>
-      <thead><tr>{[t.nodeDetails, t.savedRelayPolicy, t.lastReport, t.directory, t.version].map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
-      <tbody>{rows.map(({ node, listed, currentReport, issues }) => {
+      <thead><tr>{[t.nodeDetails, t.savedRelayPolicy, t.averageEgress, t.lastReport, t.directory, t.version].map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
+      <tbody>{rows.map(({ node, listed, currentReport, egress, issues }) => {
         const id = node.spec.node_key
         return <tr key={id}>
           <th scope="row"><a className="node-link" href={'#node/' + id}>
             <span className="row-icon"><Icon name="server" size={19} /></span>
             <span>{node.spec.alias}<small>{t.zones[node.spec.zone]} · <code>{id.slice(0, 8)}</code></small></span></a></th>
           <td data-label={t.savedRelayPolicy}><div><RelayPolicyCell node={node} /></div></td>
+          <td data-label={t.averageEgress}><NodeEgress egress={egress} /></td>
           <td data-label={t.lastReport}><div><Latest report={node.report} issues={issues}>
             {currentReport && servesRelay(node) && <small>{t.sessions(currentReport.load.active_sessions)} · {t.relayed} <Bytes value={currentReport.load.forwarded_bytes} /></small>}
           </Latest></div></td>
@@ -204,7 +206,7 @@ function NodeDetail({ node, directory, api, saved, refresh }: NodeDetailActions 
   const action = useAction()
   const id = spec.node_key
   const hasRelay = servesRelay(node)
-  const { issues, limitedPools } = nodeHealth(node)
+  const { issues, limitedPools, egress } = nodeHealth(node)
   const relayPolicy = relayPolicyStatus(node, t)
   function change(change: PolicyChange) {
     void action.run(async () => {
@@ -219,6 +221,7 @@ function NodeDetail({ node, directory, api, saved, refresh }: NodeDetailActions 
         <dt>{t.region}</dt><dd>{spec.region}</dd><dt>{t.zone}</dt><dd>{t.zones[spec.zone]}</dd><dt>{t.publicKey}</dt><dd><code>{id}</code></dd>
         <dt>{t.directory}</dt><dd><DirectoryStatus directory={directory} listed={directory.keys.includes(id)} state={node.state} /></dd>
         <dt>{t.lastReport}</dt><dd><Latest report={report} issues={issues} /></dd>
+        {hasRelay && <><dt>{t.averageEgress}</dt><dd><NodeEgress egress={egress} /></dd></>}
         {report && <><dt>{t.runningVersion}</dt><dd><NodeVersionDetail build={report.build} /></dd>
           {report.load.relay_budget && <><dt>{t.relayBudget}</dt><dd><Bytes value={report.load.relay_budget.bytes} /> · {t.resetsDay(report.load.relay_budget.reset_day_utc)}</dd></>}
           <dt>{t.appliedPolicy}</dt><dd>v{report.load.applied_policy_version} / v{node.version}</dd>

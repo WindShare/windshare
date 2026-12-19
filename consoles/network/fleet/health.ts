@@ -25,20 +25,31 @@ function findLimitedPools(connections: ConnectionLoad, anonymous: boolean): Pool
 }
 
 export type NodeIssue = 'heartbeatOverdue' | 'connectionPressure' | 'awaitingReport' | 'policySyncPending'
-type Health = { currentReport: LoadReport | null; issues: NodeIssue[]; limitedPools: Pool[] }
+export const BITS_PER_MEGABIT = 1_000_000
+export type RelayEgress = { bps: number; capacityMbps: number; utilization: number }
+type Health = { currentReport: LoadReport | null; egress: RelayEgress | null; issues: NodeIssue[]; limitedPools: Pool[] }
+
+function relayEgress(node: NodeDetails, report: LoadReport): RelayEgress | null {
+  const bps = report.average_egress_bps
+  if (!servesRelay(node) || bps === undefined) return null
+  const capacityMbps = node.spec.capacity_mbps
+  // Enrollment records sustainable capacity, not a hard ceiling.
+  return { bps, capacityMbps, utilization: bps / (capacityMbps * BITS_PER_MEGABIT) }
+}
 
 export function nodeHealth(node: NodeDetails): Health {
   // Only the authority can judge heartbeat freshness on its receipt clock.
-  if (node.state === 'disabled') return { currentReport: null, issues: [], limitedPools: [] }
-  if (!node.report) return { currentReport: null, issues: ['awaitingReport'], limitedPools: [] }
-  if (node.report_stale) return { currentReport: null, issues: ['heartbeatOverdue'], limitedPools: [] }
+  const inactive = { currentReport: null, egress: null, limitedPools: [] }
+  if (node.state === 'disabled') return { ...inactive, issues: [] }
+  if (!node.report) return { ...inactive, issues: ['awaitingReport'] }
+  if (node.report_stale) return { ...inactive, issues: ['heartbeatOverdue'] }
 
   const { load } = node.report
   const limitedPools = servesRelay(node) && load.connections ? findLimitedPools(load.connections, node.anonymous) : []
   const issues: NodeIssue[] = []
   if (limitedPools.length) issues.push('connectionPressure')
   if (load.applied_policy_version < node.version) issues.push('policySyncPending')
-  return { currentReport: node.report, issues, limitedPools }
+  return { currentReport: node.report, egress: relayEgress(node, node.report), issues, limitedPools }
 }
 
 function runningVersionKey(build: NodeBuild): string {
@@ -54,10 +65,11 @@ export function summarizeNodes(nodes: NodeDetails[], directoryKeys: string[]) {
   let fresh = 0
   let relays = 0
   let reportingRelays = 0
+  let bandwidth: { bps: number; sampledRelays: number } | null = null
   let totals: { sessions: number; residentShares: number } | null = null
   const rows = nodes.map(node => ({ node, listed: published.has(node.spec.node_key), ...nodeHealth(node) }))
   const listedCount = rows.filter(row => row.listed).length
-  for (const { node, currentReport, issues } of rows) {
+  for (const { node, currentReport, issues, egress } of rows) {
     if (node.state === 'disabled') continue
     enabled++
     const relay = servesRelay(node)
@@ -74,10 +86,16 @@ export function summarizeNodes(nodes: NodeDetails[], directoryKeys: string[]) {
       totals.sessions += load.active_sessions
       totals.residentShares += load.resident_shares
     }
+    // A first heartbeat reports current sessions but cannot establish a rate.
+    if (egress) {
+      bandwidth ??= { bps: 0, sampledRelays: 0 }
+      bandwidth.bps += egress.bps
+      bandwidth.sampledRelays++
+    }
   }
   return {
     rows, counts, listedCount, enabled, fresh, relays, reportingRelays, versionCount: versions.size,
-    load: totals,
+    load: totals, bandwidth,
   }
 }
 

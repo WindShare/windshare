@@ -48,6 +48,7 @@ export interface ConnectionLoad {
 export interface LoadReport {
   created_at: number
   reported_at: number
+  average_egress_bps?: number
   build?: NodeBuild
   load: {
     resident_shares: number

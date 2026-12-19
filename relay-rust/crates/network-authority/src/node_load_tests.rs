@@ -63,24 +63,35 @@ fn sign_status(
     applied_policy_version: u64,
     resident_shares: u64,
 ) -> Vec<u8> {
-    sign_status_with_build(
+    sign_load(
         auth,
         node,
         id,
         created_at,
-        applied_policy_version,
-        resident_shares,
+        status_load(applied_policy_version, resident_shares),
         None,
     )
 }
 
-fn sign_status_with_build(
+fn status_load(applied_policy_version: u64, resident_shares: u64) -> Load {
+    Load {
+        relay_budget: None,
+        applied_policy_version,
+        resident_shares,
+        active_sessions: 0,
+        wire_bytes: 0,
+        forwarded_bytes: 0,
+        admission_refusals: 0,
+        connections: Some(Box::new(pool_snapshot())),
+    }
+}
+
+fn sign_load(
     auth: &Authority<Memory, Clock>,
     node: &SigningKey,
     id: u8,
     created_at: u64,
-    applied_policy_version: u64,
-    resident_shares: u64,
+    load: Load,
     build: Option<windshare_relay_access::build::NodeBuild>,
 ) -> Vec<u8> {
     let report = Batch {
@@ -91,16 +102,7 @@ fn sign_status_with_build(
         body: ReportBody::Status {
             resident_accounts: vec![],
             build,
-            load: Load {
-                relay_budget: None,
-                applied_policy_version,
-                resident_shares,
-                active_sessions: 0,
-                wire_bytes: 0,
-                forwarded_bytes: 0,
-                admission_refusals: 0,
-                connections: Some(Box::new(pool_snapshot())),
-            },
+            load,
         },
     };
     trust::sign(USAGE_DOMAIN, &serde_json::to_vec(&report).unwrap(), node)
@@ -193,6 +195,7 @@ fn skewed_node_clocks_confirm_drain_on_receipt_time_and_survive_ntp_step_back() 
         &mut authority.store,
         &key("node-load", &disabled_key),
         &NodeLoadReport {
+            average_egress_bps: None,
             created_at: slow_created,
             reported_at: slow_receipt,
             build: None,
@@ -378,6 +381,10 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
         let detail = authority.node_by_key(&admin, &node_key).unwrap();
         assert_eq!(detail.report.as_ref().unwrap().reported_at, now);
         assert_eq!(
+            detail.report.as_ref().unwrap().average_egress_bps,
+            (step > 1).then_some(0)
+        );
+        assert_eq!(
             detail.report.as_ref().unwrap().load.connections.as_deref(),
             Some(&pool_snapshot())
         );
@@ -393,6 +400,75 @@ fn status_heartbeats_persist_across_authority_restarts_for_liveness_and_drain_cu
     );
     assert!(!page.entries[0].report_stale);
     assert!(page.entries[0].cutoff_ready);
+}
+
+#[test]
+fn status_egress_uses_adjacent_wire_counters_and_node_sample_times() {
+    let mut authority = fixture();
+    let admin = authority
+        .initialize("once", "once", "admin", "correct horse battery")
+        .unwrap();
+    let node = SigningKey::from_bytes(&[31; 32]);
+    let node_key = node.verifying_key().to_bytes();
+    save(
+        &mut authority.store,
+        &key("node", &node_key),
+        &draining_node(node_key),
+    )
+    .unwrap();
+
+    let start = authority.environment.now;
+    // A steady node clock offset and small changes in delivery latency must
+    // not skew the estimate. Invalid intervals still advance the baseline.
+    for (id, sent, received, wire_bytes, expected) in [
+        (1, 0, 0, 100, None),
+        (2, 60, 63, 1_395_000_100, Some(186_000_000)),
+        (3, 120, 120, 50, None),
+        (4, 180, 180, 50, Some(0)),
+        (5, 180, 181, 50, None),
+        (6, 185, 186, 500_000, None),
+        (7, 215, 246, 600_000, None),
+        (8, 455, 486, 700_000, None),
+        (9, 515, 546, 700_001, Some(1)),
+    ] {
+        authority.environment.now = start + received;
+        let load = Load {
+            wire_bytes,
+            ..status_load(2, 0)
+        };
+        let signed = sign_load(&authority, &node, id, start - 120 + sent, load, None);
+        let _ = status(&mut authority, &signed);
+        let page = authority.nodes(&admin, None).unwrap();
+        let row = &page.entries[0];
+        assert!(row.cutoff_ready);
+        let report = row.report.as_ref().unwrap();
+        assert_eq!(report.average_egress_bps, expected, "heartbeat {id}");
+        assert_eq!(report.load.wire_bytes, wire_bytes);
+    }
+}
+
+#[test]
+fn egress_handles_wide_deltas_and_restarts_that_already_recovered_wire_bytes() {
+    let previous = NodeLoadReport {
+        created_at: 0,
+        reported_at: 0,
+        build: None,
+        average_egress_bps: None,
+        load: Load {
+            forwarded_bytes: 1,
+            admission_refusals: 1,
+            ..status_load(2, 0)
+        },
+    };
+    let mut load = previous.load.clone();
+    load.wire_bytes = u64::MAX;
+    let sample = |load: &Load| previous.egress_bps_until(64, 64, None, load);
+    assert_eq!(sample(&load), Some(1 << 61));
+    load.forwarded_bytes = 0;
+    assert_eq!(sample(&load), None);
+    load.forwarded_bytes = 1;
+    load.admission_refusals = 0;
+    assert_eq!(sample(&load), None);
 }
 
 #[test]
@@ -423,8 +499,14 @@ fn status_heartbeats_persist_node_build_and_trace_transitions() {
         NodeBuild::from_parts(None, "fedcba9876543210fedcba9876543210fedcba98", true).unwrap();
 
     let now = authority.environment.now;
-    let first_signed =
-        sign_status_with_build(&authority, &node, 1, now, 2, 0, Some(first_build.clone()));
+    let first_signed = sign_load(
+        &authority,
+        &node,
+        1,
+        now,
+        status_load(2, 0),
+        Some(first_build.clone()),
+    );
     let events = observability::capture_events(|| {
         let _ = status(&mut authority, &first_signed);
     });
@@ -473,13 +555,12 @@ fn status_heartbeats_persist_node_build_and_trace_transitions() {
 
     // Repeating the same build does not re-emit node_build_changed; upgrading to a new build does.
     authority.environment.now += REPORT_INTERVAL_SECONDS;
-    let same_signed = sign_status_with_build(
+    let same_signed = sign_load(
         &authority,
         &node,
         3,
         authority.environment.now,
-        2,
-        0,
+        status_load(2, 0),
         Some(first_build.clone()),
     );
     let same_events = observability::capture_events(|| {
@@ -491,18 +572,23 @@ fn status_heartbeats_persist_node_build_and_trace_transitions() {
     );
 
     authority.environment.now += REPORT_INTERVAL_SECONDS;
-    let upgrade_signed = sign_status_with_build(
+    let upgrade_signed = sign_load(
         &authority,
         &node,
         4,
         authority.environment.now,
-        2,
-        0,
+        status_load(2, 0),
         Some(next_build.clone()),
     );
     let upgrade_events = observability::capture_events(|| {
         let _ = status(&mut authority, &upgrade_signed);
     });
+    let upgraded = authority
+        .node_by_key(&admin, &node_key)
+        .unwrap()
+        .report
+        .unwrap();
+    assert_eq!(upgraded.average_egress_bps, None);
     let upgrade_changed = observability::events_named(&upgrade_events, "node_build_changed");
     assert_eq!(upgrade_changed.len(), 1);
     assert_eq!(
@@ -574,13 +660,12 @@ fn status_heartbeats_read_legacy_rows_and_reject_invalid_builds() {
         false,
     )
     .unwrap();
-    let release_signed = sign_status_with_build(
+    let release_signed = sign_load(
         &authority,
         &node,
         4,
         authority.environment.now,
-        2,
-        0,
+        status_load(2, 0),
         Some(release.clone()),
     );
     let _ = status(&mut authority, &release_signed);

@@ -16,6 +16,10 @@ use windshare_relay_access::{
 };
 
 const REPORT_STALE_SECONDS: u64 = 3 * REPORT_INTERVAL_SECONDS;
+// Early retries are poor samples with second-resolution clocks.
+const MIN_SAMPLE_SECONDS: u64 = REPORT_INTERVAL_SECONDS / 2;
+// Allow one native report timeout (8 s) plus rounding of the two timestamps.
+const MAX_SAMPLE_DRIFT_SECONDS: u64 = 10;
 const NODE_PAGE_SIZE: usize = 1000;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -162,6 +166,8 @@ pub struct NodeLoadReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<NodeBuild>,
     pub load: Load,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_egress_bps: Option<u64>,
 }
 
 impl NodeDetails {
@@ -186,6 +192,39 @@ impl NodeDetails {
 }
 
 impl NodeLoadReport {
+    pub(crate) fn egress_bps_until(
+        &self,
+        created_at: u64,
+        received_at: u64,
+        build: Option<&NodeBuild>,
+        load: &Load,
+    ) -> Option<u64> {
+        // Wire bytes are sampled on the node. Check elapsed time on both clocks
+        // without requiring their absolute timestamps to agree.
+        let elapsed = created_at.checked_sub(self.created_at)?;
+        let receipts = received_at.checked_sub(self.reported_at)?;
+        let window = MIN_SAMPLE_SECONDS..=REPORT_STALE_SECONDS;
+        if !window.contains(&elapsed)
+            || !window.contains(&receipts)
+            || elapsed.abs_diff(receipts) > MAX_SAMPLE_DRIFT_SECONDS
+        {
+            return None;
+        }
+
+        // All three counters share the process lifetime. A reset in any of
+        // them can reveal a restart even if wire traffic already caught up.
+        if build != self.build.as_ref()
+            || load.forwarded_bytes < self.load.forwarded_bytes
+            || load.admission_refusals < self.load.admission_refusals
+        {
+            return None;
+        }
+        let bytes = load.wire_bytes.checked_sub(self.load.wire_bytes)?;
+        // Keep zero exclusive to idle intervals, even below one bit per second.
+        let bits = u128::from(bytes) * u128::from(u8::BITS);
+        u64::try_from(bits.div_ceil(u128::from(elapsed))).ok()
+    }
+
     pub(crate) const fn confirms(&self, policy_version: u64, now: u64) -> bool {
         // Measure confirmation freshness on the authority receipt clock rather than
         // comparing the node's local wall clock against `now`.

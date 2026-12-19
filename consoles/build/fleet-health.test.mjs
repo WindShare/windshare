@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { nodeHealth, summarizeNodes } from '../network/fleet/health.ts'
 
-function node({ key = 'relay', state = 'active', roles = ['relay'], stale = false, anonymous = true, load = {}, build } = {}) {
+function node({ key = 'relay', state = 'active', roles = ['relay'], stale = false, anonymous = true, load = {}, build, bps, capacity = 200 } = {}) {
   return {
-    spec: { node_key: key, roles }, state, anonymous, version: 3, report_stale: stale,
+    spec: { node_key: key, roles, capacity_mbps: capacity }, state, anonymous, version: 3, report_stale: stale,
     report: load === null ? null : {
-      build, load: { applied_policy_version: 3, active_sessions: 2, resident_shares: 4, ...load },
+      build, average_egress_bps: bps, load: { applied_policy_version: 3, active_sessions: 2, resident_shares: 4, ...load },
     },
   }
 }
@@ -38,6 +38,29 @@ test('unknown relay load is distinct from a reported zero', () => {
   assert.equal(summarizeNodes([node({ roles: ['stun'] }), node({ stale: true })], []).load, null)
   const idle = node({ load: { active_sessions: 0, resident_shares: 0 } })
   assert.deepEqual(summarizeNodes([idle], []).load, { sessions: 0, residentShares: 0 })
+})
+
+test('bandwidth has its own coverage and only includes fresh relay samples', () => {
+  const summary = summarizeNodes([
+    node({ bps: 186_000_000, roles: ['relay', 'stun'] }),
+    node({ bps: 120_000_000, state: 'draining', capacity: 500 }),
+    node({ bps: 80_000_000, state: 'canary', capacity: 1_000 }),
+    node(),
+    node({ bps: 1, roles: ['stun'] }),
+    node({ bps: 2, state: 'disabled' }),
+    node({ bps: 3, stale: true }),
+  ], [])
+  assert.equal(summary.relays, 5)
+  assert.equal(summary.reportingRelays, 4)
+  assert.deepEqual(summary.bandwidth, { bps: 386_000_000, sampledRelays: 3 })
+  assert.deepEqual(summary.rows.map(row => row.egress?.utilization ?? null), [0.93, 0.24, 0.08, null, null, null, null])
+})
+
+test('an absent sample, idle, low traffic and rates above capacity remain distinct', () => {
+  assert.equal(summarizeNodes([node()], []).bandwidth, null)
+  assert.deepEqual(summarizeNodes([node({ bps: 0 })], []).bandwidth, { bps: 0, sampledRelays: 1 })
+  assert.deepEqual(summarizeNodes([node({ bps: 1 }), node({ bps: 2 })], []).bandwidth, { bps: 3, sampledRelays: 2 })
+  assert.equal(nodeHealth(node({ bps: 250_000_000 })).egress.utilization, 1.25)
 })
 
 test('simultaneous limits count once per relay and can coexist with pending policy', () => {

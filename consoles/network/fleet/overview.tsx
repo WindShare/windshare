@@ -5,6 +5,7 @@ import { useCopy, useLocale } from '../../ui/use-locale'
 import { networkCopy } from '../locales'
 import type { ReceivedSnapshot } from '../model'
 import type { FleetSummary, NodeIssue } from './health'
+import { FleetEgress, MissingMetric } from './metrics'
 
 const issueTones = {
   heartbeatOverdue: 'danger',
@@ -44,14 +45,15 @@ export function FleetOverview({ summary, snapshot }: {
   const { locale } = useLocale()
   const t = networkCopy[locale]
   const { directory, account_count, node_page } = snapshot
-  const { enabled, fresh, load, versionCount, reportingRelays, relays } = summary
+  const { enabled, fresh, load, bandwidth, versionCount, reportingRelays, relays } = summary
   const complete = node_page.next_cursor === null
   const expiry = directory.expiring_certificates
-  const missing = <span title={t.noRelayData}><span aria-hidden="true">—</span><span className="sr-only">{t.noRelayData}</span></span>
+  const missing = <MissingMetric label={t.noRelayData} />
   const metrics: { icon: IconName; label: string; title?: string; value: ReactNode }[] = [
     { icon: 'server', label: t.healthyHeartbeats, title: t.heartbeatScope,
       value: enabled ? <>{fresh.toLocaleString(locale)} <span className="heartbeat-total">/ {enabled.toLocaleString(locale)}</span></> : '—' },
     { icon: 'network', label: t.activeRelaySessions, value: load ? load.sessions.toLocaleString(locale) : missing },
+    { icon: 'globe', label: t.relayEgress, title: t.egressScope, value: <FleetEgress bandwidth={bandwidth} /> },
     { icon: 'book', label: t.residentRecords, title: t.residentScope, value: load ? load.residentShares.toLocaleString(locale) : missing },
     { icon: 'user', label: t.registeredAccounts, value: account_count.toLocaleString(locale) },
   ]
@@ -65,6 +67,7 @@ export function FleetOverview({ summary, snapshot }: {
       <Badge>{t.directoryVersion(directory.generation, directory.serial)}</Badge>
       {!complete && <Badge tone="info">{t.loadedOnly}</Badge>}
       {reportingRelays < relays && <Badge>{t.relayCoverage(reportingRelays, relays)}</Badge>}
+      {bandwidth && bandwidth.sampledRelays < reportingRelays && <Badge>{t.egressCoverage(bandwidth.sampledRelays, relays)}</Badge>}
       {versionCount > 1 && <Badge tone="info">{complete ? t.multipleVersions(versionCount) : t.multipleLoadedVersions(versionCount)}</Badge>}
       {directory.kv_sync_pending && <Badge tone="warning">{t.kvSyncPending}</Badge>}
       {expiry.directory !== null && <Badge tone="warning">{t.directoryCertExpiry} · <DateStamp millis={expiry.directory * 1000} /></Badge>}
