@@ -20,6 +20,15 @@ fn localize_with(
     error: &(dyn Error + 'static),
     language: impl FnOnce() -> Language,
 ) -> Option<String> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if let Some(reason @ windshare_activation::MissingReceipt::Share) = error.downcast_ref() {
+        return Some(match language() {
+            Language::English => reason.to_string(),
+            Language::SimplifiedChinese => {
+                "未能确认分享请求。重试前，请先查看 WindShare 中是否已有该分享。".to_owned()
+            }
+        });
+    }
     #[cfg(windows)]
     if let Some(reason) = error.downcast_ref::<AcquisitionError>() {
         return Some(language().acquisition_error(*reason));

@@ -725,8 +725,8 @@ fn lost_share_receipt_prevents_handoff_when_the_original_owner_stops_accepting()
         };
         let result = deliver_without_backoff(&transport, &share);
         assert_eq!(
-            result.unwrap_err().to_string(),
-            delivery_error(&share, DeliveryFailure::AcceptanceUnconfirmed)
+            result.unwrap_err().downcast_ref::<MissingReceipt>(),
+            Some(&MissingReceipt::Share)
         );
         let state = transport.state.lock().unwrap();
         assert_eq!(state.accepted, [(original, share)]);
@@ -1011,12 +1011,58 @@ fn rejection_of_a_retry_cannot_disprove_earlier_acceptance() {
         if lost_receipts == 0 {
             assert!(matches!(result, Err(DeliveryError::Rejected(_))));
         } else {
-            assert!(matches!(result, Err(DeliveryError::Unconfirmed(_))));
+            assert!(matches!(
+                result,
+                Err(DeliveryError::Unconfirmed(MissingReceipt::Share))
+            ));
         }
         let state = transport.state.lock().unwrap();
         assert_eq!(state.accepted.len(), lost_receipts as usize);
         assert_eq!(state.spawned_launches, vec![]);
         drop(state);
+    }
+}
+
+#[test]
+fn lost_receipt_timeout_preserves_the_recovery_action_at_launch() {
+    for (activation, expected) in [
+        (
+            share_activation(EntrySource::CommandLine),
+            MissingReceipt::Share,
+        ),
+        (
+            share_activation(EntrySource::FileManager),
+            MissingReceipt::Share,
+        ),
+        (
+            share_activation(EntrySource::ShareTarget),
+            MissingReceipt::Share,
+        ),
+        (Activation::ShowWindow, MissingReceipt::Window),
+    ] {
+        let transport = FakeTransport {
+            state: Arc::new(Mutex::new(FakeState {
+                lost_receipts: 1,
+                ..base_state(true)
+            })),
+        };
+        // Exhaust the budget at the first backoff without sleeping or stopping the owner.
+        let budget = Duration::from_secs(1);
+        let error = deliver_with_options(
+            &transport,
+            &activation,
+            None,
+            OwnerLaunch::new(Path::new("windshare")),
+            &ConfigRequirement::Unspecified,
+            budget,
+            budget,
+        )
+        .unwrap_err();
+        let presented: &dyn std::error::Error = error.as_ref();
+        assert_eq!(presented.downcast_ref::<MissingReceipt>(), Some(&expected));
+        let state = transport.state.lock().unwrap();
+        assert!(state.owner_running);
+        assert_eq!(state.accepted, [(state.instance, activation)]);
     }
 }
 

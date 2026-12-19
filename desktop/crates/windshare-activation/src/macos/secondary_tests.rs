@@ -26,6 +26,33 @@ fn rejected_selection_is_reported_without_activating_the_window() {
 }
 
 #[test]
+fn missing_share_receipt_takes_priority_without_skipping_later_selections() {
+    let selection = || {
+        Ok(ShareIntent::new(
+            EntrySource::FileManager,
+            vec!["/one".into()],
+        ))
+    };
+    let mut sent = 0;
+    let error = forward(
+        vec![Err(SelectionUrlError::NonLocal), selection(), selection()],
+        |_| {
+            sent += 1;
+            if sent == 1 {
+                return Err(MissingReceipt::Share.into());
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(sent, 2);
+    assert_eq!(
+        error.downcast_ref::<MissingReceipt>(),
+        Some(&MissingReceipt::Share)
+    );
+}
+
+#[test]
 fn independent_selections_keep_their_ids_and_report_a_failed_handoff() {
     let first = ShareIntent::new(EntrySource::FileManager, vec!["/one".into(), "/two".into()]);
     let second = ShareIntent::new(EntrySource::FileManager, vec!["/three".into()]);

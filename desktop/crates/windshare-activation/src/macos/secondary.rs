@@ -1,5 +1,5 @@
 use super::SelectionUrlError;
-use crate::{Activation, ShareIntent};
+use crate::{Activation, MissingReceipt, ShareIntent};
 
 #[cfg(target_os = "macos")]
 mod appkit;
@@ -39,7 +39,7 @@ fn forward(
     }
     // A rejected selection is still an explicit request. Only an absence of
     // document events means "show window". Preserve separate requests and
-    // report the first failure even when later events succeed.
+    // report the first failure unless another share could be duplicated.
     let mut result = Ok(());
     for selection in selections {
         let delivery = match selection {
@@ -65,7 +65,11 @@ fn forward(
                 Err(error.into())
             }
         };
-        result = result.and(delivery);
+        if let Err(error) = delivery
+            && (result.is_ok() || matches!(error.downcast_ref(), Some(MissingReceipt::Share)))
+        {
+            result = Err(error);
+        }
     }
     result
 }

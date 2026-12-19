@@ -52,7 +52,7 @@ fn mixed_receipts_preserve_successes_and_prioritize_duplicate_prevention() {
     );
     report.fail(Failure::Submission(SubmissionError::TooManyRequests));
     report.record(Err(DeliveryError::Unconfirmed(
-        std::io::Error::other("lost receipt").into(),
+        windshare_activation::MissingReceipt::Share,
     )));
     report.record(Err(DeliveryError::Rejected("queue full".into())));
     report.record(Ok(()));
