@@ -7,7 +7,7 @@ import { directoryHead, visibleFleet } from './fleet/cache'
 import type { Fleet } from './fleet/use-fleet'
 import type { NodeView } from './fleet/use-node'
 import { FleetControls } from './fleet/operations'
-import { DirectoryBadge } from './fleet/service'
+import { DirectoryBadges } from './fleet/service'
 import { MissingMetric, NodeEgress } from './fleet/metrics'
 import { useAction } from '../ui/activity'
 import { message } from '../ui/locale'
@@ -219,7 +219,7 @@ function NodeDetail({ node, directory, head, api, policySaved, managed, stale }:
   return <div className="view"><BackLink href="#nodes">{t.backToNodes}</BackLink>
     <div className="section-title">
       <h1>{spec.alias}</h1>
-      {head.kv_delivery.state !== 'delivered' && <DirectoryBadge head={head} />}
+      {head.kv_delivery.state !== 'delivered' && <div className="actions"><DirectoryBadges head={head} /></div>}
     </div>
     {stale && <Notice feedback={{ kind: 'warning', message: message(networkCopy, 'snapshotStale') }} />}
     <div className="node-detail-grid"><section className="panel padded"><h2>{t.nodeDetails}</h2>

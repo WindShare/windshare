@@ -8,7 +8,7 @@ import type { FleetSummary, NodeIssue } from './health'
 import { FleetEgress, MissingMetric } from './metrics'
 import { RelayUsage } from './relay-usage'
 import { RelayActivity } from './relay-activity'
-import { DirectoryBadge, DirectoryExpiry, ServiceActivity } from './service'
+import { DirectoryBadges, DirectoryExpiry, ServiceActivity } from './service'
 import { ZoneCoverage } from './zone-coverage'
 
 const issueTones = {
@@ -71,7 +71,7 @@ export function FleetOverview({ summary, snapshot, head }: {
         {complete ? t.enrolledCount : t.loadedNodes} {node_page.entries.length.toLocaleString(locale)}
         {' · '}{complete ? t.listedCount : t.loadedListed} {summary.listedCount.toLocaleString(locale)}
       </small> : <small>{t.registeredAccounts} {account_count.toLocaleString(locale)}</small>}
-      <DirectoryBadge head={head} />
+      <DirectoryBadges head={head} />
       {!complete && <Badge tone="info">{t.loadedOnly}</Badge>}
       {complete && node_page.entries.length > 0 && !relays && <Badge>{t.noRelays}</Badge>}
       {reportingRelays < relays && <Badge>{t.relayCoverage(reportingRelays, relays)}</Badge>}

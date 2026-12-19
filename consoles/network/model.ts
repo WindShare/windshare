@@ -133,11 +133,15 @@ export interface AccountDetails extends AccountSummary {
 }
 
 export interface NodeSetup { url: string; issuer: string; certificate: string }
+interface MirrorFailures {
+  consecutive: number
+  fast_retries: 'available' | 'exhausted'
+}
 export type Delivery =
   | { state: 'delivered'; delivered_at_ms: number }
-  | { state: 'pending' }
+  | { state: 'pending'; mirror_failures?: MirrorFailures }
+  | { state: 'failed'; mirror_failures: MirrorFailures }
   | { state: 'unavailable' }
-  | { state: 'retry_available' | 'retries_exhausted'; failed_attempts: number }
 export interface DirectoryRevision {
   generation: number
   serial: number

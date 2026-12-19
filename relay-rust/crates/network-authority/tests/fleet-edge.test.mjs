@@ -334,17 +334,30 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     assert.equal(response.status, 200);
   }
 
+  // A failed bootstrap write must not count as a failed first attempt for the enrollment.
+  await authority.fetch('https://authority/__test/kv-fail', { method: 'POST', body: JSON.stringify({ count: 1 }) });
+  assert.equal((await worker.scheduled({ cron: '0 * * * *' })).outcome, 'ok');
+  const bootstrap = await directory();
+  const failures = { consecutive: 1, fast_retries: 'available' };
+  assert.deepEqual(bootstrap.kv_delivery, { state: 'failed', mirror_failures: failures });
+
   // Hold the mirror write until the transaction receipt has reached the operator.
   await authority.fetch('https://authority/__test/hold-kv');
   const { node: enrolled, directory: committed } = (await call('/v1/admin/nodes', enrollment, { adminAuth: true })).value;
-  assert.equal(committed.listed, true);
-  assert.equal(committed.kv_delivery.state, 'pending');
-  assert.equal(enrolled.state, 'canary');
-  assert.equal(enrolled.report_stale, false);
-  assert.deepEqual(await detail(), { node: enrolled, directory: committed });
-  await finishDelivery();
+  try {
+    assert.notEqual(committed.digest, bootstrap.digest);
+    assert.equal(committed.listed, true);
+    assert.deepEqual(committed.kv_delivery, { state: 'pending', mirror_failures: failures });
+    assert.equal(enrolled.state, 'canary');
+    assert.equal(enrolled.report_stale, false);
+    assert.deepEqual(await detail(), { node: enrolled, directory: committed });
+    assert.deepEqual((await directory()).kv_delivery, committed.kv_delivery);
+  } finally {
+    await finishDelivery();
+  }
   const head = await directory();
   assert.equal(head.kv_delivery.state, 'delivered');
+  assert.equal(head.kv_delivery.mirror_failures, undefined);
   assert.equal(head.digest, committed.digest);
   assert.ok(head.kv_delivery.delivered_at_ms > 0);
   assert.equal(head.validity, 'current');
@@ -417,7 +430,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   await finishDelivery();
   const drained = await directory();
   assert.equal(drained.serial, updated.serial + 1);
-  assert.deepEqual(drained.kv_delivery, { state: 'retry_available', failed_attempts: 1 });
+  assert.deepEqual(drained.kv_delivery, { state: 'failed', mirror_failures: failures });
   assert.equal(await getAlarm(), null);
   const drainedFlush = await authority.fetch('https://authority/__test/run-alarm', { method: 'POST' });
   assert.equal(drainedFlush.status, 200);
@@ -651,7 +664,7 @@ test('directory KV publish failures retry via bounded Durable Object alarms and 
   await runAlarm();
   assert.equal(await getAlarm(), null, 'exhausted retries must stop arming DO alarms');
   assert.deepEqual((await overview('console')).directory.kv_delivery, {
-    state: 'retries_exhausted', failed_attempts: delays.length + 1,
+    state: 'failed', mirror_failures: { consecutive: delays.length + 1, fast_retries: 'exhausted' },
   });
   assert.equal(await kv.get(KV_DIRECTORY_KEY), null);
 

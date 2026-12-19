@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::future::Future;
+use std::{future::Future, num::NonZeroU8};
 
 const DELIVERY_STATE: &str = "directory/kv-delivery";
 
@@ -74,16 +74,35 @@ struct DeliveryRecord {
 struct DeliveryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivered: Option<DeliveryRecord>,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    failed_attempts: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failures: Option<FailureStreak>,
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if passes a reference to the field"
-)]
-const fn is_zero(value: &u8) -> bool {
-    *value == 0
+// All revisions write the same key. Only the last attempt identifies a failed
+// revision, while the entire streak determines the remaining retry budget.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FailureStreak {
+    last_digest: String,
+    consecutive: NonZeroU8,
+}
+
+impl FailureStreak {
+    fn retry_delay(&self) -> Option<u64> {
+        RETRY_BACKOFF_MS
+            .get(usize::from(self.consecutive.get()) - 1)
+            .copied()
+    }
+
+    fn summary(&self) -> MirrorFailures {
+        MirrorFailures {
+            consecutive: self.consecutive,
+            fast_retries: if self.retry_delay().is_some() {
+                FastRetries::Available
+            } else {
+                FastRetries::Exhausted
+            },
+        }
+    }
 }
 
 impl DeliveryState {
@@ -93,6 +112,16 @@ impl DeliveryState {
 
     fn save(&self, store: &mut impl Store) -> Result<()> {
         save(store, DELIVERY_STATE, self)
+    }
+
+    fn record_failure(&mut self, digest: &str) -> &FailureStreak {
+        let consecutive = self.failures.as_ref().map_or(NonZeroU8::MIN, |streak| {
+            streak.consecutive.saturating_add(1)
+        });
+        self.failures.insert(FailureStreak {
+            last_digest: digest.to_owned(),
+            consecutive,
+        })
     }
 
     fn matches(&self, digest: &str) -> bool {
@@ -122,16 +151,29 @@ impl DeliveryState {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Delivery {
     Unavailable,
-    Delivered { delivered_at_ms: u64 },
-    Pending,
-    RetryAvailable { failed_attempts: u8 },
-    RetriesExhausted { failed_attempts: u8 },
+    Delivered {
+        delivered_at_ms: u64,
+    },
+    Pending {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mirror_failures: Option<MirrorFailures>,
+    },
+    Failed {
+        mirror_failures: MirrorFailures,
+    },
 }
 
-fn retry_delay(failed_attempts: u8) -> Option<u64> {
-    RETRY_BACKOFF_MS
-        .get(usize::from(failed_attempts.checked_sub(1)?))
-        .copied()
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct MirrorFailures {
+    pub consecutive: NonZeroU8,
+    pub fast_retries: FastRetries,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastRetries {
+    Available,
+    Exhausted,
 }
 
 // The ledger tracks consecutive write failures across revisions. It cannot
@@ -150,19 +192,20 @@ pub fn console_delivery(store: &impl Store, digest: &str) -> Delivery {
             return Delivery::Unavailable;
         }
     };
-    let failed_attempts = state.failed_attempts;
-    if failed_attempts > 0 {
-        return if retry_delay(failed_attempts).is_some() {
-            Delivery::RetryAvailable { failed_attempts }
-        } else {
-            Delivery::RetriesExhausted { failed_attempts }
+    if let Some(record) = state.delivered
+        && record.digest == digest
+    {
+        return Delivery::Delivered {
+            delivered_at_ms: record.delivered_at_ms,
         };
     }
-    match state.delivered {
-        Some(record) if record.digest == digest => Delivery::Delivered {
-            delivered_at_ms: record.delivered_at_ms,
+    match state.failures {
+        Some(streak) if streak.last_digest == digest => Delivery::Failed {
+            mirror_failures: streak.summary(),
         },
-        _ => Delivery::Pending,
+        failures => Delivery::Pending {
+            mirror_failures: failures.as_ref().map(FailureStreak::summary),
+        },
     }
 }
 
@@ -275,7 +318,7 @@ async fn publish_snapshot<S: Store, M: DirectoryMirror>(
             digest: snapshot.digest.clone(),
             delivered_at_ms,
         }),
-        failed_attempts: 0,
+        failures: None,
     };
     state.save(store)?;
     let revision = snapshot.head.revision()?;
@@ -303,8 +346,10 @@ fn record_write_failure<S: Store>(
         // PendingOnly alarm retries actually write KV instead of short-circuiting.
         state.delivered = None;
     }
-    state.failed_attempts = state.failed_attempts.saturating_add(1);
-    let retry_after_ms = retry_delay(state.failed_attempts);
+    // The head may have advanced while KV was writing this snapshot.
+    let streak = state.record_failure(&snapshot.digest);
+    let attempts = streak.consecutive.get();
+    let retry_after_ms = streak.retry_delay();
     state.save(store)?;
     if let Some(delay_ms) = retry_after_ms {
         tracing::warn!(
@@ -312,7 +357,7 @@ fn record_write_failure<S: Store>(
             operation_id = %snapshot.digest,
             mode = ?context.mode,
             reason = context.reason,
-            attempts = state.failed_attempts,
+            attempts,
             retry_after_ms = delay_ms,
             %error
         );
@@ -322,12 +367,12 @@ fn record_write_failure<S: Store>(
             operation_id = %snapshot.digest,
             mode = ?context.mode,
             reason = context.reason,
-            attempts = state.failed_attempts,
+            attempts,
             %error
         );
     }
     Ok(ReconcileOutcome::RetryPending {
         retry_after_ms,
-        attempts: state.failed_attempts,
+        attempts,
     })
 }

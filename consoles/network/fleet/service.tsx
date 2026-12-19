@@ -15,17 +15,21 @@ function errorRate({ requests, server_errors }: Activity['total'], locale: strin
   return tiny ? '<' + percent : percent
 }
 
-export function DirectoryBadge({ head }: { head: DirectoryRevision }) {
+export function DirectoryBadges({ head }: { head: DirectoryRevision }) {
   const t = useCopy(networkCopy)
   const label = t.networkDirectory(head.generation, head.serial)
   const delivery = head.kv_delivery
   if (delivery.state === 'delivered') return <Badge>{label}</Badge>
-  if (delivery.state === 'pending') return <Badge>{label} · {t.kvWritePending}</Badge>
   if (delivery.state === 'unavailable') return <Badge tone="warning">{label} · {t.kvSyncUnavailable}</Badge>
-  const exhausted = delivery.state === 'retries_exhausted'
-  return <Badge tone={exhausted ? 'danger' : 'warning'}>
-    {label} · {t.kvFailures(delivery.failed_attempts)} · {exhausted ? t.kvRetriesExhausted : t.kvRetryAvailable}
-  </Badge>
+  const failed = delivery.state === 'failed'
+  const failures = delivery.mirror_failures
+  const exhausted = failures?.fast_retries === 'exhausted'
+  return <>
+    <Badge tone={failed ? 'warning' : 'neutral'}>{label} · {failed ? t.kvWriteFailed : t.kvWritePending}</Badge>
+    {failures && <Badge tone={exhausted ? 'danger' : 'warning'}>
+      {t.kvMirrorFailures(failures.consecutive)} · {exhausted ? t.kvRetriesExhausted : t.kvRetryAvailable}
+    </Badge>}
+  </>
 }
 
 export function DirectoryExpiry({ directory }: { directory: Publication }) {
