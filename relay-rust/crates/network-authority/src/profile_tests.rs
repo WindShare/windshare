@@ -86,7 +86,7 @@ fn provider_policy_matches_the_whole_domain_and_canonicalizes_aliases() {
         Mailbox::parse_with_extra_domains("User+lab@EXAMPLE.EDU", &extra)
             .unwrap()
             .canonical(),
-        "user@example.edu"
+        "user+lab@example.edu"
     );
     assert!(matches!(
         Mailbox::parse_with_extra_domains("user@other.edu", &extra),
@@ -109,6 +109,36 @@ fn provider_policy_matches_the_whole_domain_and_canonicalizes_aliases() {
         "a\nb@qq.com",
     ] {
         assert!(Mailbox::parse(address).is_err(), "{address}");
+    }
+}
+
+#[test]
+fn proton_punctuation_is_transparent_only_within_each_proton_domain() {
+    for domain in ["proton.me", "protonmail.com"] {
+        let address = format!("A.l-i_ce+Work@{domain}");
+        let mailbox = Mailbox::parse(&address).unwrap();
+        assert_eq!(mailbox.as_str(), address);
+        assert_eq!(mailbox.canonical(), format!("alice@{domain}"));
+        assert_eq!(
+            Mailbox::parse_with_extra_domains(&address, &[domain]).unwrap(),
+            mailbox
+        );
+    }
+    // Punctuation alone must never create a shared, empty local part.
+    assert_ne!(
+        Mailbox::parse("-@proton.me").unwrap().canonical(),
+        Mailbox::parse("_@proton.me").unwrap().canonical(),
+    );
+    for domain in [
+        "icloud.com",
+        "me.com",
+        "mac.com",
+        "qq.com",
+        "vip.qq.com",
+        "foxmail.com",
+    ] {
+        let address = format!("a.l-i_ce@{domain}");
+        assert_eq!(Mailbox::parse(&address).unwrap().canonical(), address);
     }
 }
 
@@ -482,22 +512,96 @@ fn canonical_email_uniqueness_protects_profiles_and_releases_moved_addresses() {
     assert_eq!(claimed.email.as_deref(), Some("alice@gmail.com"));
 }
 
+fn email_registration_authority() -> Authority<Memory, Clock> {
+    let mut authority = fixture();
+    let settings = Settings {
+        registration: RegistrationPolicy::Email,
+        ..Settings::default()
+    };
+    save(&mut authority.store, "settings", &settings).unwrap();
+    authority
+}
+
 fn verified_email_registration(
     authority: &mut Authority<Memory, Clock>,
     source: &str,
     secret_byte: u8,
     address: &str,
+    extra_domains: &[String],
 ) -> Registration {
     let request = registration(secret_byte);
-    let mailbox = Mailbox::parse(address).unwrap();
-    let (challenge, code) = authority
-        .deliver_email(source, registration_email(&request), &mailbox)
+    let (to, delivery) = authority
+        .prepare_email(source, registration_email(&request), address, extra_domains)
+        .unwrap();
+    assert_eq!(to, address);
+    let code = delivery.code().to_owned();
+    let challenge = delivery
+        .accepted(&mut authority.store, authority.environment.now())
         .unwrap();
     Registration {
         challenge: Some(challenge.id),
         solution: Some(format!(" {code} ")),
         ..request
     }
+}
+
+#[test]
+fn proton_aliases_recover_one_account_and_share_the_recipient_limit() {
+    let mut authority = email_registration_authority();
+    let original = "A.li-ce+Work@proton.me";
+    let first = verified_email_registration(&mut authority, "home", 1, original, &[]);
+    let session = authority.register("home", first).unwrap();
+    for (source, secret, alias) in [
+        ("phone", 2, "ali_ce@proton.me"),
+        ("laptop", 3, "alice@proton.me"),
+    ] {
+        let request = verified_email_registration(&mut authority, source, secret, alias, &[]);
+        let recovered = authority.register(source, request).unwrap();
+        assert_eq!(recovered.account, session.account);
+        assert_eq!(recovered.profile.email.as_deref(), Some(original));
+    }
+    assert_eq!(authority.account_count().unwrap(), 1);
+    let denied = authority
+        .deliver_email(
+            "desktop",
+            registration_email(&registration(4)),
+            &Mailbox::parse("al.ice+new@proton.me").unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        denied.downcast_ref::<Fault>(),
+        Some(Fault::RateLimited { .. })
+    ));
+}
+
+#[test]
+fn configured_domains_keep_distinct_recovery_addresses_and_release_the_exact_binding() {
+    let mut authority = email_registration_authority();
+    let extra = Mailbox::parse_extra_domains("partner.edu");
+    let mut register = |secret, address: &str| {
+        let request = verified_email_registration(&mut authority, "home", secret, address, &extra);
+        authority.register("home", request).unwrap()
+    };
+    let tagged = "alice+work@partner.edu";
+    let first = register(1, tagged);
+    let other = register(2, "alice@partner.edu");
+    assert_ne!(first.account, other.account);
+    assert_eq!(register(3, tagged).account, first.account);
+
+    // An operator may remove the partner domain before a user changes their email.
+    let secret = registration(1).client_secret;
+    let next = Mailbox::parse("alice@protonmail.com").unwrap();
+    let (challenge, code) = authority
+        .deliver_email("office", profile_email(&secret), &next)
+        .unwrap();
+    authority
+        .confirm_email(&secret, next, &challenge.id, &code)
+        .unwrap();
+    assert_eq!(authority.email_owner(tagged).unwrap(), None);
+    assert_eq!(
+        authority.email_owner("alice@partner.edu").unwrap(),
+        Some(other.account)
+    );
 }
 
 #[test]
@@ -510,7 +614,8 @@ fn email_registration_recovers_existing_accounts_and_blocks_evasion() {
     settings.registration = RegistrationPolicy::Email;
     save(&mut authority.store, "settings", &settings).unwrap();
 
-    let first_request = verified_email_registration(&mut authority, "home", 1, "alice@gmail.com");
+    let first_request =
+        verified_email_registration(&mut authority, "home", 1, "alice@gmail.com", &[]);
     let first_session = authority.register("home", first_request.clone()).unwrap();
     authority
         .set_nickname(&first_request.client_secret, "Alice")
@@ -522,6 +627,7 @@ fn email_registration_recovers_existing_accounts_and_blocks_evasion() {
         "laptop",
         3,
         "a.l.i.c.e+laptop@googlemail.com",
+        &[],
     );
     let recovered = authority.register("laptop", rec_request).unwrap();
     assert_eq!(recovered.account, first_session.account);
@@ -550,8 +656,13 @@ fn email_registration_recovers_existing_accounts_and_blocks_evasion() {
         )
         .unwrap();
     authority.environment.now += 600;
-    let evade =
-        verified_email_registration(&mut authority, "evade-ip", 5, "a.l.i.c.e+evade@gmail.com");
+    let evade = verified_email_registration(
+        &mut authority,
+        "evade-ip",
+        5,
+        "a.l.i.c.e+evade@gmail.com",
+        &[],
+    );
     assert!(matches!(
         authority
             .register("evade-ip", evade.clone())

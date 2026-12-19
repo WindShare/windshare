@@ -148,24 +148,26 @@ fn domain_allowed<S: AsRef<str>>(domain: &str, extra_domains: &[S]) -> bool {
 }
 
 fn canonicalize_email(local: &str, domain: &str) -> String {
-    let domain = match domain {
-        "googlemail.com" => "gmail.com",
-        other => other,
-    };
     let lower_local = local.to_ascii_lowercase();
-    // Strip +tag subaddressing when a non-empty base mailbox exists so aliases
-    // collapse onto the same account identity and recipient rate-limit bucket.
+    // This key authorizes passwordless recovery. Allowing delivery to an operator's
+    // domain gives us no assurance that '+' is a subaddress separator there.
+    if !PROVIDER_DOMAINS.contains(&domain) {
+        return format!("{lower_local}@{domain}");
+    }
     let base = match lower_local.split_once('+') {
         Some((prefix, _)) if !prefix.is_empty() => prefix,
         _ => lower_local.as_str(),
     };
-    if domain == "gmail.com" {
-        let compact: String = base.chars().filter(|&ch| ch != '.').collect();
-        if !compact.is_empty() {
-            return format!("{compact}@{domain}");
-        }
-    }
-    format!("{base}@{domain}")
+    let (identity_domain, compact) = match domain {
+        "gmail.com" | "googlemail.com" => ("gmail.com", base.replace('.', "")),
+        // Proton reserves punctuation variants of a username, but does not
+        // activate both domains for every mailbox. Keep the verified domain.
+        // https://proton.me/support/change-username
+        "proton.me" | "protonmail.com" => (domain, base.replace(['.', '-', '_'], "")),
+        _ => return format!("{base}@{domain}"),
+    };
+    let identity = if compact.is_empty() { base } else { &compact };
+    format!("{identity}@{identity_domain}")
 }
 
 fn canonicalize_stored(address: &str) -> Option<String> {
