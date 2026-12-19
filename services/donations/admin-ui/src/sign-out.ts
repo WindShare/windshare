@@ -1,3 +1,5 @@
+import type { AdminApiClient, ApiFailure } from './api'
+
 export type SignOutGuard = 'none' | 'generating_codes' | 'unsaved_codes'
 export type SignOutConfirmationReason = Exclude<SignOutGuard, 'none'>
 
@@ -12,7 +14,8 @@ export interface ManualSignOutOptions {
   readonly hasUnsavedCodes: () => boolean
   readonly confirm: (reason: SignOutConfirmationReason) => boolean
   readonly beginSignOut: () => void
-  readonly logout: () => Promise<void>
+  readonly logout: AdminApiClient['logout']
+  readonly signOutFailed: (failure: ApiFailure) => void
   readonly finishSignOut: () => void
 }
 
@@ -37,10 +40,13 @@ export async function performManualSignOut(options: ManualSignOutOptions): Promi
     return false
   }
   options.beginSignOut()
-  try {
-    await options.logout()
-  } finally {
-    options.finishSignOut()
+  const result = await options.logout()
+  // A retry may find that a previous request succeeded but its reply was lost.
+  const alreadySignedOut = !result.ok && result.status === 401 && result.error === 'unauthorized'
+  if (!result.ok && !alreadySignedOut) {
+    options.signOutFailed(result)
+    return false
   }
+  options.finishSignOut()
   return true
 }

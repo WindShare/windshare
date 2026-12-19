@@ -56,8 +56,6 @@ import {
 
 const SEARCH_DEBOUNCE_MS = 260
 
-type SignOutReason = 'expired' | 'manual' | 'initial'
-
 class DonationsAdminApp {
   private readonly state: AppState = createInitialState()
   private readonly api: AdminApiClient
@@ -89,11 +87,13 @@ class DonationsAdminApp {
       this.syncDeliveredCodesMount()
     })
     this.sessionExpiry = new SessionExpiryCoordinator({
-      isActiveSession: () => this.state.phase === 'signed_in' && !this.state.signingOut,
+      isActiveSession: () => this.state.phase === 'signed_in',
       isGeneratingCodes: () => this.codes?.generating === true,
       clearCredentials: () => this.api.clearCsrf(),
-      expireSession: () =>
-        this.transitionToSignedOut({ kind: 'warning', format: t => t.sessionExpired }, 'expired'),
+      expireSession: () => {
+        this.leaveWorkspace('expired')
+        this.transitionToSignedOut({ kind: 'warning', format: t => t.sessionExpired })
+      },
     })
     this.api = new AdminApiClient(() => {
       this.sessionExpiry.notifyExpired()
@@ -142,9 +142,12 @@ class DonationsAdminApp {
     this.codes?.syncTopSlot()
   }
 
-  private transitionToSignedOut(feedback: FeedbackNotice | null, reason: SignOutReason): void {
+  private leaveWorkspace(reason: 'expired' | 'manual'): void {
     this.sessionExpiry.cancel()
-    this.api.clearCsrf()
+    if (this.searchTimer !== null) {
+      window.clearTimeout(this.searchTimer)
+      this.searchTimer = null
+    }
     this.codes?.dispose()
     this.codes = null
     if (reason === 'expired') {
@@ -157,6 +160,10 @@ class DonationsAdminApp {
     this.activeDialog?.close()
     this.activeDialog?.remove()
     this.activeDialog = null
+  }
+
+  private transitionToSignedOut(feedback: FeedbackNotice | null): void {
+    this.api.clearCsrf()
     clearSignedOutState(this.state, feedback)
     this.render()
   }
@@ -197,7 +204,6 @@ class DonationsAdminApp {
   }
 
   private activeTabRefreshDisabled(): boolean {
-    if (this.state.signingOut) return true
     if (this.state.activeTab === 'codes') return this.codes?.busy === true
     if (this.state.activeTab === 'settings') return this.state.settingsSaving
     return this.state.syncingAfdian
@@ -238,7 +244,6 @@ class DonationsAdminApp {
         locale: this.state.locale,
         appearance: this.state.appearance,
         authenticated: this.state.phase === 'signed_in',
-        signingOut: this.state.signingOut,
         t,
         onSelectLocale: next => {
           this.state.locale = next
@@ -321,10 +326,15 @@ class DonationsAdminApp {
     const t = getCopy(this.state.locale)
     this.renderMastheadAndChrome()
 
-    if (this.state.phase === 'checking') {
-      this.mountedPhase = 'checking'
+    if (this.state.phase === 'checking' || this.state.phase === 'signing_out') {
+      this.mountedPhase = this.state.phase
       this.mountedTab = null
-      this.mainEl.replaceChildren(renderSessionWait(this.state.sessionError, t, () => void this.probeSession()))
+      const error = this.state.sessionError
+      const signingOut = this.state.phase === 'signing_out'
+      const pending = signingOut ? t.signingOut : t.opening
+      const failed = signingOut ? t.signOutFailed : t.openFailed
+      const retry = signingOut ? () => void this.handleSignOut() : () => void this.probeSession()
+      this.mainEl.replaceChildren(renderSessionWait(error ? failed : pending, error, t, retry))
       return
     }
     if (this.state.phase === 'signed_out') {
@@ -342,11 +352,11 @@ class DonationsAdminApp {
       )
       return
     }
-    if (this.state.signingOut) return
     this.renderSignedInWorkspace()
   }
 
   private async loadDonations(reset: boolean): Promise<boolean> {
+    if (this.state.phase !== 'signed_in') return false
     if (reset) {
       this.listAbort?.abort()
       this.listAbort = new AbortController()
@@ -371,6 +381,7 @@ class DonationsAdminApp {
     if (reset) this.state.listLoading = false
     else this.state.loadingMore = false
 
+    if (this.state.phase !== 'signed_in') return false
     if (res === null) {
       this.render()
       return false
@@ -579,7 +590,7 @@ class DonationsAdminApp {
 
   private async handleSignOut(): Promise<void> {
     await performManualSignOut({
-      isSigningOut: () => this.state.signingOut,
+      isSigningOut: () => this.state.phase === 'signing_out' && this.state.sessionError === null,
       isGeneratingCodes: () => this.codes?.generating === true,
       hasUnsavedCodes: () => this.deliveredCodes.hasUnsaved(),
       confirm: reason => {
@@ -591,20 +602,19 @@ class DonationsAdminApp {
         )
       },
       beginSignOut: () => {
-        this.sessionExpiry.cancel()
-        // Freeze the active codes session before awaiting /logout while keeping workspace DOM
-        // mounted until transitionToSignedOut swaps cleanly to the login screen.
-        this.codes?.cancelSession()
-        this.state.signingOut = true
+        // Hide private content immediately, but keep the CSRF token until
+        // revocation is acknowledged so a failed request can be retried.
+        if (this.state.phase === 'signed_in') this.leaveWorkspace('manual')
+        this.state.phase = 'signing_out'
+        this.state.sessionError = null
         this.render()
       },
-      logout: async () => {
-        await this.api.logout()
+      logout: () => this.api.logout(),
+      signOutFailed: failure => {
+        this.state.sessionError = t => formatApiError(failure, t)
+        this.render()
       },
-      finishSignOut: () => {
-        this.api.clearCsrf()
-        this.transitionToSignedOut({ kind: 'success', format: t => t.signedOut }, 'manual')
-      },
+      finishSignOut: () => this.transitionToSignedOut({ kind: 'success', format: t => t.signedOut }),
     })
   }
 
@@ -625,11 +635,11 @@ class DonationsAdminApp {
       return
     }
     if (res.status === 401) {
-      this.transitionToSignedOut(null, 'initial')
+      this.transitionToSignedOut(null)
       return
     }
     if (res.error === 'admin_not_configured') {
-      this.transitionToSignedOut({ kind: 'error', format: t => formatApiError(res, t) }, 'initial')
+      this.transitionToSignedOut({ kind: 'error', format: t => formatApiError(res, t) })
       return
     }
     this.state.sessionError = t => formatApiError(res, t)

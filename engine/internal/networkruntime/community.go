@@ -421,23 +421,32 @@ func (r *Runtime) bootstrap(ctx context.Context, scope community.Scope, settings
 		pending++
 		go func() { r.community.Refresh(ctx, scope, r.seeds(settings)); results <- nil }()
 	}
+	var changed <-chan struct{}
 	if r.directory != nil {
+		// An overlapping maintenance read can publish usable nodes before
+		// the explicit refresh has finished revalidating the directory.
+		changed = r.directory.Changed()
+		if plan, err := build(); err != nil || len(plan.Network)+len(plan.Configured) > 0 {
+			return plan, err
+		}
 		pending++
 		go func() { results <- r.directory.Refresh(ctx) }()
 	}
 	var last error
-	for range pending {
+	for pending > 0 {
 		select {
 		case <-ctx.Done():
 			return relayplan.Plan{}, ctx.Err()
+		case <-changed:
+			changed = r.directory.Changed()
 		case err := <-results:
+			pending--
 			if err != nil {
 				last = err
 			}
-			plan, err := build()
-			if err != nil || len(plan.Network)+len(plan.Configured) > 0 {
-				return plan, err
-			}
+		}
+		if plan, err := build(); err != nil || len(plan.Network)+len(plan.Configured) > 0 {
+			return plan, err
 		}
 	}
 	if last != nil {

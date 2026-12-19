@@ -1,6 +1,8 @@
 use super::access;
 use crate::config::Route;
 use serde_json::json;
+use std::cell::RefCell;
+use windshare_relay_access::bursts::RejectionCounts;
 use windshare_relay_access::{Digest, source::normalize_ip_header};
 use windshare_relay_console::http::ConsoleError;
 use worker::{Context, Env, Method, Request, Response, Result, event};
@@ -8,6 +10,10 @@ use worker::{Context, Env, Method, Request, Response, Result, event};
 pub const NAMESPACE: &str = "SHARES";
 
 const WINDOW_SECONDS: u16 = 10;
+
+thread_local! {
+    static REJECTIONS: RefCell<RejectionCounts> = RefCell::default();
+}
 
 pub(super) fn bearer(req: &Request) -> Result<Option<String>> {
     Ok(req.headers().get("Authorization")?.and_then(|header| {
@@ -20,7 +26,11 @@ pub(super) fn bearer(req: &Request) -> Result<Option<String>> {
 
 // The platform's local burst guard only sheds load. Credentials, revocation and
 // issuance budgets are always checked by Access, including in unbound previews.
-pub(super) async fn throttled(env: &Env, req: &Request, bucket: &str) -> Result<Option<Response>> {
+pub(super) async fn throttled(
+    env: &Env,
+    req: &Request,
+    bucket: &'static str,
+) -> Result<Option<Response>> {
     let Ok(limiter) = env.rate_limiter("RELAY_BURSTS") else {
         return Ok(None);
     };
@@ -31,11 +41,13 @@ pub(super) async fn throttled(env: &Env, req: &Request, bucket: &str) -> Result<
     let host = req.url()?.origin().ascii_serialization();
     match limiter.limit(format!("{host}/{bucket}/{source}")).await {
         Ok(outcome) if !outcome.success => {
-            if js_sys::Math::random() < EDGE_SAMPLE_RATE {
+            let window = worker::Date::now().as_millis() / 1000 / u64::from(WINDOW_SECONDS);
+            if let Some(count) = REJECTIONS.with_borrow_mut(|counts| counts.record(bucket, window))
+            {
                 worker::console_log!(
                     "{}",
                     json!({"event":"relay_edge_throttled","bucket":bucket,
-                        "retry_after_secs":WINDOW_SECONDS,"sample_rate":EDGE_SAMPLE_RATE})
+                        "retry_after_secs":WINDOW_SECONDS,"rejected":count})
                 );
             }
             let mut response = access::reply_error(ConsoleError::too_many_requests(

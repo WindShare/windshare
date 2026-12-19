@@ -126,11 +126,12 @@ async function authenticateAdmin(
   request: Request,
   env: DonationsEnv,
   adminPassword: string,
+  operation: 'admin' | 'logout',
   nowSec: number,
 ): Promise<AuthenticatedSession | Response> {
   const credentials = adminCredentials(request, env)
   if (credentials instanceof Response) {
-    sampleEdge('admin', 'invalid_headers')
+    sampleEdge(operation, 'invalid_headers')
     return credentials
   }
   const source = requestSource(request, env.TRUSTED_PROXY_IPS)
@@ -138,9 +139,9 @@ async function authenticateAdmin(
     logRequestSourceRejected({ route: '/v1/admin/', reason: source.reason, status: source.status })
     return adminJsonResponse({ error: source.error }, source.status)
   }
-  if (!await withinBurst(env, source.key, 'admin')) return throttled()
+  if (!await withinBurst(env, source.key, operation, nowSec)) return throttled()
   const sessionHash = deriveAdminSessionHash(adminPassword, credentials.token)
-  sampleEdge('admin', 'verify_session')
+  sampleEdge(operation, 'verify_session')
   const session = await getDonationWallStub(env).verifyAdminSession(sessionHash, nowSec)
   if (session === null) return adminJsonResponse({ error: 'unauthorized' }, 401)
   if (credentials.csrf !== null && !constantTimeEqual(credentials.csrf, session.csrfToken)) {
@@ -173,7 +174,7 @@ async function handleAdminLogin(
     })
     return adminJsonResponse({ error: source.error }, source.status)
   }
-  if (!await withinBurst(env, source.key, 'login')) return throttled()
+  if (!await withinBurst(env, source.key, 'login', nowSec)) return throttled()
   const stub = getDonationWallStub(env)
   const limit = await stub.consumeAdminLoginRateLimit(source.key, nowSec)
   if (!limit.allowed) {
@@ -545,14 +546,10 @@ async function handleAuthenticatedAdminMutation(
   request: Request,
   env: DonationsEnv,
   action: Mutation,
-  session: AuthenticatedSession,
   deps: RuntimeDeps,
 ): Promise<Response> {
   switch (action.kind) {
     case 'settings': return handleAdminConfigPatch(request, env)
-    case 'logout':
-      await getDonationWallStub(env).revokeAdminSession(session.sessionHash)
-      return adminJsonResponse({ ok: true }, 200, { 'Set-Cookie': buildSessionCookie('', 0) })
     case 'manual': return handleManualDonationPost(request, env, deps)
     case 'sync': return handleSyncAfdian(env, deps)
     case 'visibility':
@@ -610,8 +607,15 @@ async function dispatchAdminApi(
   }
 
   const nowSec = deps.nowSec()
-  const session = await authenticateAdmin(request, env, adminPassword, nowSec)
+  // A busy dashboard must not spend the budget needed to end a session.
+  const operation = route.kind === 'logout' ? 'logout' : 'admin'
+  const session = await authenticateAdmin(request, env, adminPassword, operation, nowSec)
   if (session instanceof Response) return session
+
+  if (route.kind === 'logout') {
+    await getDonationWallStub(env).revokeAdminSession(session.sessionHash)
+    return adminJsonResponse({ ok: true }, 200, { 'Set-Cookie': buildSessionCookie('', 0) })
+  }
 
   if (route.kind === 'supershare') return handleSuperShareAdmin(route.action, request, env, deps.nowSec)
 
@@ -630,7 +634,7 @@ async function dispatchAdminApi(
     return handleAdminDonationsList(env, url.searchParams)
   }
 
-  return handleAuthenticatedAdminMutation(request, env, route.action, session, deps)
+  return handleAuthenticatedAdminMutation(request, env, route.action, deps)
 }
 
 export async function handleAdminApi(

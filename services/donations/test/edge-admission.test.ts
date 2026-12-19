@@ -11,7 +11,7 @@ function fixture() {
   const store = createInMemoryWallStore()
   let calls = 0
   const now = 1_700_000_000
-  const buckets: string[] = []
+  const buckets = new Set<string>()
   const env: DonationsEnv = {
     DONATION_WALL: createWallNamespaceFromStore(store, { onCall: () => { calls++ } }),
     SUPERSHARE_CODES: createUnreachableSuperShareNamespace(),
@@ -21,16 +21,33 @@ function fixture() {
     DONATE_ADMIN_PASSWORD: randomBytes(32).toString('hex'),
     DONATION_BURSTS: {
       async limit({ key }) {
-        buckets.push(key)
-        return { success: buckets.length === 1 }
+        const success = !buckets.has(key)
+        buckets.add(key)
+        return { success }
       },
     },
   }
-  function send(path: string, headers: Record<string, string> = {}, method = 'GET') {
-    return handleWorkerFetch(new Request(origin + path, { headers, method }), env, { nowSec: () => now })
+  function send(path: string, headers: Record<string, string> = {}, method = 'GET', body: string | null = null) {
+    return handleWorkerFetch(new Request(origin + path, { headers, method, body }), env, { nowSec: () => now })
   }
-  return { send, calls: () => calls, store, now }
+  return { send, calls: () => calls, store, now, password: env.DONATE_ADMIN_PASSWORD, resetWindow: () => buckets.clear() }
 }
+
+it('allows a verified logout even when dashboard requests are throttled', async () => {
+  const { send, password, resetWindow } = fixture()
+  const login = await send('/v1/admin/login', { Origin: origin, 'Content-Type': 'application/json' }, 'POST', JSON.stringify({ password }))
+  expect(login.status).toBe(200)
+  const cookie = login.headers.get('Set-Cookie')!.split(';')[0]!
+  const { csrfToken } = await login.json() as { csrfToken: string }
+  const session = () => send('/v1/admin/session', { Cookie: cookie })
+  expect((await session()).status).toBe(200)
+  expect((await session()).status).toBe(429)
+  const logout = await send('/v1/admin/logout', { Cookie: cookie, Origin: origin, 'X-CSRF-Token': csrfToken }, 'POST')
+  expect(logout.status).toBe(200)
+  expect(logout.headers.get('Set-Cookie')).toContain('Max-Age=0')
+  resetWindow()
+  expect((await session()).status).toBe(401)
+})
 
 it('revalidates wall reads after another Worker handles a private donation update', async () => {
   const { send, store, now } = fixture()

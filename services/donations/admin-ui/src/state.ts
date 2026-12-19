@@ -16,7 +16,7 @@ import {
 } from './preferences'
 import { configToDraft, type SettingsDraft } from './settings-view'
 
-export type AuthPhase = 'checking' | 'signed_out' | 'signed_in'
+export type AuthPhase = 'checking' | 'signed_out' | 'signed_in' | 'signing_out'
 export type ActiveTab = 'donations' | 'settings' | 'codes'
 
 export interface AppState {
@@ -27,7 +27,6 @@ export interface AppState {
   sessionError: LocalizedText | null
   loginBusy: boolean
   loginFeedback: FeedbackNotice | null
-  signingOut: boolean
   afdianSyncConfigured: boolean
   config: DonationConfig
   settingsDraft: SettingsDraft
@@ -63,7 +62,6 @@ export function createInitialState(): AppState {
     sessionError: null,
     loginBusy: false,
     loginFeedback: null,
-    signingOut: false,
     afdianSyncConfigured: true,
     config: initialConfig,
     settingsDraft: configToDraft(initialConfig),
@@ -92,7 +90,7 @@ export function clearSignedOutState(state: AppState, feedback: FeedbackNotice | 
   state.counts = emptyVisibilityCounts()
   state.busyIds.clear()
   state.loginBusy = false
-  state.signingOut = false
+  state.sessionError = null
   state.settingsRefreshing = false
   state.loginFeedback = feedback
 }

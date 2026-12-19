@@ -61,7 +61,7 @@ type Directory struct {
 	explicitRetryAt   time.Time
 	networkGeneration uint64
 	scheduleChanged   chan struct{}
-	aliasChanged      chan struct{}
+	changed           chan struct{}
 	aliasMiss         aliasMiss
 	failures          uint
 	unchangedTriggers uint
@@ -113,7 +113,7 @@ func New(config Config) (*Directory, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	directory := &Directory{
 		config: config, ctx: ctx, cancel: cancel, done: make(chan struct{}),
-		scheduleChanged: make(chan struct{}, 1), aliasChanged: make(chan struct{}),
+		scheduleChanged: make(chan struct{}, 1), changed: make(chan struct{}),
 	}
 	record, err := config.Cache.Load(ctx)
 	if err != nil {
@@ -146,6 +146,22 @@ func New(config Config) (*Directory, error) {
 	}
 	go directory.run()
 	return directory, nil
+}
+
+// Changed closes on a new snapshot, a network change or shutdown. Subscribe
+// before inspecting the snapshot so an install cannot race the wait.
+func (directory *Directory) Changed() <-chan struct{} {
+	directory.mu.Lock()
+	defer directory.mu.Unlock()
+	return directory.changed
+}
+
+// Both newly installed nodes and a network change can invalidate a previous
+// miss. Reset the lookup backoff before waking alias and bootstrap waiters.
+func (directory *Directory) notifyChangeLocked() {
+	directory.aliasMiss = aliasMiss{}
+	close(directory.changed)
+	directory.changed = make(chan struct{})
 }
 
 func (directory *Directory) Snapshot() (nodedirectory.Snapshot, bool) {
@@ -187,16 +203,17 @@ func (directory *Directory) commit(ctx context.Context, next nodedirectory.Snaps
 		return err
 	}
 	if directory.highest != record.Cursor {
-		directory.invalidateAliasesLocked()
+		directory.notifyChangeLocked()
 	}
 	directory.current, directory.highest = next, record.Cursor
 	return nil
 }
 
-// Refresh coalesces user retries, unknown-alias resolution and periodic refresh.
+// Refresh asks live mirrors to revalidate, even when joining maintenance.
+// A release snapshot remains a fallback when no live mirror is reachable.
 // Caller cancellation stops waiting, not an update another task also needs.
 func (directory *Directory) Refresh(ctx context.Context) error {
-	return directory.requestRefresh(ctx, false, nil)
+	return directory.requestRefresh(ctx, revalidateDirectory, nil)
 }
 
 // TriggerRefresh advances periodic maintenance after an all-cooled plan or
@@ -222,7 +239,7 @@ func (directory *Directory) NetworkChanged() {
 		return
 	}
 	directory.networkGeneration++
-	directory.invalidateAliasesLocked()
+	directory.notifyChangeLocked()
 	now := directory.config.Now()
 	directory.unchangedTriggers = 0
 	if earliest := now.Add(MinimumBackoff); directory.earliestTrigger.After(earliest) {
@@ -303,15 +320,16 @@ func (directory *Directory) emitRefreshCompleted(now time.Time, cursor nodedirec
 	directory.config.Diagnostics.Emit(diagnostics.New("network_directory_refresh_completed", fields).At(now))
 }
 
-func (directory *Directory) emitMirrorAttempt(now time.Time, mirror, tier, stage string, snapshot nodedirectory.Snapshot, duration time.Duration, err error) {
+func (directory *Directory) emitMirrorAttempt(now time.Time, read mirrorRead, stage string, snapshot nodedirectory.Snapshot, duration time.Duration, err error) {
 	if !directory.config.Diagnostics.Enabled() {
 		return
 	}
 	cursor := snapshot.Cursor()
 	fields := diagnostics.Fields{
 		"network":     diagnostics.Text(directory.config.Network),
-		"mirror":      diagnostics.Text(mirror),
-		"tier":        diagnostics.Text(tier),
+		"mirror":      diagnostics.Text(read.address),
+		"tier":        diagnostics.Text(read.tier),
+		"revalidate":  diagnostics.Bool(read.revalidate),
 		"stage":       diagnostics.Text(stage),
 		"generation":  diagnostics.Uint(cursor.Generation),
 		"serial":      diagnostics.Uint(cursor.Serial),
@@ -337,7 +355,7 @@ func (directory *Directory) run() {
 		case <-timer.C:
 		case <-directory.scheduleChanged:
 		}
-		_ = directory.requestRefresh(directory.ctx, true, nil)
+		_ = directory.requestRefresh(directory.ctx, maintainDirectory, nil)
 		directory.mu.Lock()
 		// Reading the schedule consumes all changes published before this lock.
 		select {
@@ -353,7 +371,7 @@ func (directory *Directory) run() {
 func (directory *Directory) Close() {
 	directory.mu.Lock()
 	directory.cancel()
-	directory.invalidateAliasesLocked()
+	directory.notifyChangeLocked()
 	refreshing := directory.refreshing
 	directory.mu.Unlock()
 	<-directory.done

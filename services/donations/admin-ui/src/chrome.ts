@@ -29,7 +29,6 @@ export interface MastheadOptions {
   readonly locale: Locale
   readonly appearance: Appearance
   readonly authenticated: boolean
-  readonly signingOut: boolean
   readonly t: CopyCatalog
   readonly onSelectLocale: (locale: Locale) => void
   readonly onSelectAppearance: (appearance: Appearance) => void
@@ -90,8 +89,7 @@ function buildAppearanceControl(options: MastheadOptions): HTMLElement {
 }
 
 export function renderMasthead(options: MastheadOptions): HTMLElement {
-  const { authenticated, signingOut, t, onSignOut } = options
-  const signOutIcon = icon(signingOut ? 'loader' : 'logout', 16)
+  const { authenticated, t, onSignOut } = options
   const accountTools = authenticated
     ? h(
       'div',
@@ -104,11 +102,10 @@ export function renderMasthead(options: MastheadOptions): HTMLElement {
           attrs: {
             type: 'button',
             'aria-label': t.signOut,
-            disabled: signingOut,
           },
           on: { click: onSignOut },
         },
-        signOutIcon,
+        icon('logout', 16),
         h('span', null, t.signOut),
       ),
     )
@@ -327,6 +324,7 @@ export function renderReadError(
 }
 
 export function renderSessionWait(
+  title: string,
   error: LocalizedText | null,
   t: CopyCatalog,
   onRetry: () => void,
@@ -347,7 +345,7 @@ export function renderSessionWait(
           h('span', { className: 'context-icon' }, icon(isError ? 'alert' : 'loader', 19)),
           t.adminRole,
         ),
-        h('h1', null, isError ? t.openFailed : t.opening),
+        h('h1', null, title),
       ),
       h('div', { className: 'focus-body' }, renderReadError(error, t, onRetry)),
     ),

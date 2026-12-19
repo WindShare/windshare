@@ -4,11 +4,11 @@ import { superShareRoute, type SuperShareRoute } from '../supershare/admin-route
 const VISIBILITY_PATH = /^\/v1\/admin\/donations\/([A-Za-z0-9_-]{16})\/visibility$/
 
 export type Mutation =
-  | { kind: 'settings' | 'logout' | 'manual' | 'sync' }
+  | { kind: 'settings' | 'manual' | 'sync' }
   | { kind: 'visibility'; donationId: string }
 
 type AdminRoute =
-  | { kind: 'login' } | { kind: 'session' } | { kind: 'donations' }
+  | { kind: 'login' } | { kind: 'logout' } | { kind: 'session' } | { kind: 'donations' }
   | { kind: 'supershare'; action: SuperShareRoute }
   | { kind: 'mutation'; action: Mutation }
 
@@ -20,7 +20,7 @@ export function resolveAdminRoute(method: string, path: string): AdminRoute | nu
     case 'GET /v1/admin/session': return { kind: 'session' }
     case 'GET /v1/admin/donations': return { kind: 'donations' }
     case 'PATCH /v1/admin/donations/config': return { kind: 'mutation', action: { kind: 'settings' } }
-    case 'POST /v1/admin/logout': return { kind: 'mutation', action: { kind: 'logout' } }
+    case 'POST /v1/admin/logout': return { kind: 'logout' }
     case 'POST /v1/admin/donations': return { kind: 'mutation', action: { kind: 'manual' } }
     case 'POST /v1/admin/donations/sync-afdian': return { kind: 'mutation', action: { kind: 'sync' } }
   }

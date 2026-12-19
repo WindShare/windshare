@@ -434,12 +434,13 @@ function createSignOutHarness(apiOverrides: Partial<CodeApi> = {}) {
   const confirmReasons: SignOutConfirmationReason[] = []
   let nextConfirm = true
   let logoutImpl: () => Promise<void> = async () => {}
-  const logout = vi.fn(() => logoutImpl())
+  const logout = vi.fn(async () => {
+    await logoutImpl()
+    return { ok: true, status: 200, data: { ok: true } } as const
+  })
   const finishSignOut = vi.fn(() => {
     activeSession = false
     signingOut = false
-    controller.dispose()
-    deliveredHarness.delivered.discard()
   })
 
   return {
@@ -468,10 +469,12 @@ function createSignOutHarness(apiOverrides: Partial<CodeApi> = {}) {
         },
         beginSignOut: () => {
           coordinator.cancel()
-          controller.cancelSession()
+          controller.dispose()
+          deliveredHarness.delivered.discard()
           signingOut = true
         },
         logout,
+        signOutFailed: vi.fn(),
         finishSignOut,
       }),
   }

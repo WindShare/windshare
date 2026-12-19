@@ -38,40 +38,93 @@ func (f signingFixture) aliasUpdate(t *testing.T, alias string) ([]byte, []byte)
 	return stale, fresh
 }
 
-func TestJoinedAliasRevalidatesOnlyLiveMirrorBeforeNegativeCaching(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := signing()
-		const alias = "new"
-		old, fresh := f.aliasUpdate(t, alias)
-		config := f.config()
-		config.Mirrors = []string{"https://one.example/directory"}
-		entered, release := make(chan struct{}), make(chan struct{})
-		config.Fetch = func(req *http.Request) ([]byte, error) {
-			if req.Header.Get("Cache-Control") == "no-cache" {
-				return fresh, nil
-			}
-			close(entered)
-			<-release
-			return old, nil
-		}
-		d, err := New(config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer d.Close()
-		<-entered
-		done := make(chan error, 1)
-		go func() { done <- d.RefreshAliases(t.Context(), []string{alias}) }()
-		synctest.Wait()
-		close(release)
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
-		lookup := d.LookupAliases([]string{alias})
-		if _, ok := lookup.Snapshot.Resolve(alias); !ok || lookup.RetryAfter > 0 {
-			t.Fatal("a stale maintenance response suppressed alias discovery")
-		}
-	})
+func TestRefreshJoiningMaintenance(t *testing.T) {
+	const primary = "https://one.example/directory"
+	const backup = "https://two.example/directory"
+	const third = "https://three.example/directory"
+	for _, test := range []struct {
+		name          string
+		alias         string
+		mirrors, want []string
+		offline       bool
+	}{
+		{"explicit", "", []string{primary}, []string{primary, primary}, false},
+		{"alias already resolved", "jp1", []string{primary}, []string{primary}, false},
+		{"unknown alias", "new", []string{primary}, []string{primary, primary}, false},
+		{"reserve final attempt", "new", []string{primary, backup, third}, []string{primary, backup, primary}, false},
+		{"outage after cached response", "new", []string{primary}, []string{primary, primary}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := signing()
+				old, fresh := f.aliasUpdate(t, "new")
+				config := f.config()
+				config.Mirrors = test.mirrors
+				entered, release := make(chan struct{}), make(chan struct{})
+				var calls []string
+				config.Fetch = func(req *http.Request) ([]byte, error) {
+					address := req.URL.String()
+					calls = append(calls, address)
+					if len(calls) == 1 {
+						close(entered)
+						<-release
+						return old, nil
+					}
+					if req.Header.Get("Cache-Control") != "no-cache" {
+						t.Error("joined refresh did not revalidate")
+					}
+					if test.offline || address != primary {
+						return nil, errors.New("offline")
+					}
+					return fresh, nil
+				}
+				d, err := New(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.Close()
+				<-entered
+				done := make(chan error, 1)
+				go func() {
+					if test.alias == "" {
+						done <- d.Refresh(t.Context())
+					} else {
+						done <- d.RefreshAliases(t.Context(), []string{test.alias})
+					}
+				}()
+				synctest.Wait()
+				close(release)
+				err = <-done
+				if !slices.Equal(calls, test.want) {
+					t.Fatalf("mirror calls = %v, want %v", calls, test.want)
+				}
+				snapshot, usable := d.Snapshot()
+				if !usable {
+					t.Fatal("lost usable maintenance snapshot")
+				}
+				if test.offline {
+					lookup := d.LookupAliases([]string{test.alias})
+					if !errors.Is(err, errRevalidationIncomplete) || d.Unavailability() != nil || lookup.Failure == nil {
+						t.Fatalf("failed revalidation should not imply missing aliases or unavailability: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if test.alias == "" {
+					if snapshot.Cursor().Serial != 2 {
+						t.Fatal("explicit refresh accepted a stale maintenance response")
+					}
+					return
+				}
+				lookup := d.LookupAliases([]string{test.alias})
+				if _, ok := lookup.Snapshot.Resolve(test.alias); !ok || lookup.RetryAfter > 0 {
+					t.Fatalf("targeted refresh failed to resolve %q", test.alias)
+				}
+			})
+		})
+	}
 }
 
 func TestTargetedWaiterContinuesStartupPassAndPreservesAvailability(t *testing.T) {

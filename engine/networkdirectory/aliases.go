@@ -28,7 +28,7 @@ func (directory *Directory) LookupAliases(aliases []string) AliasLookup {
 		lookup.Failure = blocked(Unprovisioned, directory.ctx.Err())
 		return lookup
 	}
-	lookup.Changed = directory.aliasChanged
+	lookup.Changed = directory.changed
 	if directory.refreshing == nil {
 		if retry := directory.retryAtLocked(now); !retry.IsZero() {
 			lookup.Failure = directory.unavailableLocked(now)
@@ -91,10 +91,4 @@ func (directory *Directory) recordAliasMissLocked(targets map[string]struct{}, n
 			"retry_at":   diagnostics.Text(until.UTC().Format(time.RFC3339Nano)),
 		}).At(now))
 	}
-}
-
-func (directory *Directory) invalidateAliasesLocked() {
-	directory.aliasMiss = aliasMiss{}
-	close(directory.aliasChanged)
-	directory.aliasChanged = make(chan struct{})
 }

@@ -4,6 +4,8 @@ use super::{
 };
 use crate::Fault;
 use serde_json::json;
+use std::cell::RefCell;
+use windshare_relay_access::bursts::RejectionCounts;
 use worker::{Context, Env, Method, Request, RequestInit, Response, Result, event};
 
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
@@ -90,6 +92,10 @@ pub async fn fetch(request: Request, env: Env, _context: Context) -> Result<Resp
 pub(super) const EDGE_SAMPLE_RATE: f64 = 0.01;
 const BURST_SECONDS: u64 = 10;
 
+thread_local! {
+    static REJECTIONS: RefCell<RejectionCounts> = RefCell::default();
+}
+
 fn reject(req: &Request, access: Access, has_origin: bool) -> Result<Option<Response>> {
     if access == Access::Internal {
         return Response::error("not found", 404).map(Some);
@@ -151,12 +157,15 @@ async fn admit(request: Request, env: &Env, route: Endpoint, has_origin: bool) -
     if let Ok(limiter) = env.rate_limiter("AUTHORITY_BURSTS") {
         match limiter.limit(format!("{bucket}/{source}")).await {
             Ok(outcome) if !outcome.success => {
-                if js_sys::Math::random() < EDGE_SAMPLE_RATE {
+                let window = worker::Date::now().as_millis() / 1000 / BURST_SECONDS;
+                if let Some(count) =
+                    REJECTIONS.with_borrow_mut(|counts| counts.record(bucket, window))
+                {
                     tracing::info!(
                         event = "authority_edge_throttled",
                         bucket,
                         retry_after_secs = BURST_SECONDS,
-                        sample_rate = EDGE_SAMPLE_RATE
+                        rejected = count
                     );
                 }
                 let mut response = routes::fault(&Fault::RateLimited {

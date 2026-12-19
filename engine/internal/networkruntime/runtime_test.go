@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/networkstate"
@@ -26,12 +27,14 @@ import (
 	"github.com/windshare/windshare/core/nodedirectory"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/account"
+	"github.com/windshare/windshare/engine/internal/community"
 	"github.com/windshare/windshare/engine/networkconfig"
 	"github.com/windshare/windshare/engine/networkdirectory"
+	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
-func fixtureRuntime(t *testing.T) *Runtime {
+func fixtureDirectory(t *testing.T) networkdirectory.Config {
 	t.Helper()
 	data, err := os.ReadFile("../../../testdata/network/directory.json")
 	if err != nil {
@@ -46,18 +49,85 @@ func fixtureRuntime(t *testing.T) *Runtime {
 		t.Fatal(err)
 	}
 	key, _ := base64.RawURLEncoding.DecodeString(fixture.Roots[0].Key)
-	r, err := New(nil, func() time.Time { return fixture.Now }, "", diagnostics.Sink{}, nil)
+	return networkdirectory.Config{
+		Network:  "test",
+		Roots:    []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(key)}},
+		Embedded: fixture.Entries[0].Envelope,
+		Now:      func() time.Time { return fixture.Now },
+	}
+}
+
+func fixtureRuntime(t *testing.T) *Runtime {
+	t.Helper()
+	config := fixtureDirectory(t)
+	r, err := New(nil, config.Now, "", diagnostics.Sink{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.directory, err = networkdirectory.New(networkdirectory.Config{Network: "test", Roots: []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(key)}},
-		Embedded: fixture.Entries[0].Envelope, Now: r.now})
+	r.directory, err = networkdirectory.New(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.config.LinkHost, r.config.BackupEntry = "https://front.example", "https://backup.example"
 	t.Cleanup(r.Close)
 	return r
+}
+
+func TestBootstrapUsesAvailableNodesWhileRevalidationIsPending(t *testing.T) {
+	config := fixtureDirectory(t)
+	snapshot := config.Embedded
+	config.Embedded = nil
+	config.Mirrors = []string{"https://mirror.example/network"}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		revalidating := make(chan struct{})
+		config.Fetch = func(req *http.Request) ([]byte, error) {
+			if req.Header.Get("Cache-Control") == "no-cache" {
+				close(revalidating)
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			<-release
+			return snapshot, nil
+		}
+		directory, err := networkdirectory.New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer directory.Close()
+		synctest.Wait()
+		r := &Runtime{directory: directory}
+		done := make(chan error, 1)
+		go func() {
+			plan, err := r.bootstrap(t.Context(), community.Scope{}, relayconfig.Config{}, false, func() (relayplan.Plan, error) {
+				var plan relayplan.Plan
+				if _, usable := directory.Snapshot(); usable {
+					plan.Network = []relayplan.Candidate{{URL: "https://node.example"}}
+				}
+				return plan, nil
+			})
+			if err == nil && len(plan.Network) == 0 {
+				err = errors.New("no usable nodes")
+			}
+			done <- err
+		}()
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		select {
+		case <-revalidating:
+		default:
+			t.Fatal("explicit read did not start")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("bootstrap blocked behind revalidation")
+		}
+	})
 }
 
 func TestPlanningPreservesExplicitIntentAndFrontendAuthority(t *testing.T) {
