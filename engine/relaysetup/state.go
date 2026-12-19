@@ -63,10 +63,11 @@ type credential struct {
 
 // Only an installation checkpoint can publish a credential.
 type setupPhase interface{ stage() string }
-type requesting struct{}
-
-// Once another runner takes over, any earlier attempt may have reached the console.
-type replaying struct{}
+type requesting struct {
+	// A retry may reach the console even if the original dial fails. Both
+	// responses can still advance this request until one is committed.
+	RetryStarted bool `json:"retry_started,omitempty"`
+}
 type awaiting struct {
 	Enrollment enrollment `json:"enrollment"`
 }
@@ -76,13 +77,17 @@ type installing struct {
 }
 
 func (requesting) stage() string { return "requesting" }
-func (replaying) stage() string  { return "replaying" }
 func (awaiting) stage() string   { return "awaiting" }
 func (installing) stage() string { return "installing" }
 
 type PendingSetup struct {
 	setupIntent
 	phase setupPhase
+}
+
+func (pending *PendingSetup) isInitialRequest() bool {
+	request, ok := pending.phase.(requesting)
+	return ok && !request.RetryStarted
 }
 
 func (pending *PendingSetup) matches(request Request) bool {
@@ -137,7 +142,7 @@ func (pending *PendingSetup) validate() error {
 		return invalid
 	}
 	switch phase := pending.phase.(type) {
-	case requesting, replaying:
+	case requesting:
 		return nil
 	case installing:
 		if phase.Credential.ID == "" || phase.Credential.AccessKey == "" {
@@ -242,8 +247,6 @@ func (pending *PendingSetup) restore(disk checkpointDocument) error {
 	switch disk.Stage {
 	case (requesting{}).stage():
 		pending.phase, err = restorePhase[requesting](disk.Data)
-	case (replaying{}).stage():
-		pending.phase, err = restorePhase[replaying](disk.Data)
 	case (awaiting{}).stage():
 		pending.phase, err = restorePhase[awaiting](disk.Data)
 	case (installing{}).stage():

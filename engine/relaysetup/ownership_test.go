@@ -45,15 +45,16 @@ func TestFirstDialCannotDiscardAdoptedEnrollment(t *testing.T) {
 		}
 		return nil, first
 	})
-	if _, err := New(Dependencies{Store: store, HTTP: client}).Run(t.Context(), request, nil); !errors.Is(err, first) {
-		t.Fatal(err)
+	_, err := New(Dependencies{Store: store, HTTP: client}).Run(t.Context(), request, nil)
+	if !errors.Is(err, first) || errors.Is(err, ErrSetupSuperseded) || setupRecovery(t, err).Action != RecoveryContinue {
+		t.Fatal("shared request should remain resumable", err)
 	}
 	saved, err := store.Load()
 	if err != nil || attempts != 2 || saved.Pending == nil || saved.Pending.OperationID != operation {
 		t.Fatal("lost shared receipt", err)
 	}
-	if _, ok := saved.Pending.phase.(replaying); !ok {
-		t.Fatal("takeover was not durable")
+	if phase, ok := saved.Pending.phase.(requesting); !ok || !phase.RetryStarted {
+		t.Fatal("retry was not recorded on the pending request")
 	}
 }
 

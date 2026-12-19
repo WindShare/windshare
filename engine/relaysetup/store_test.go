@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +62,8 @@ func TestCheckpointDoesNotRewriteSettingsAndCorruptionIsIsolated(t *testing.T) {
 func TestCheckpointDecoderRejectsIllegalStagePayloads(t *testing.T) {
 	pending := expiredPending(time.Now())
 	for _, stage := range []setupPhase{
-		requesting{}, replaying{}, pending.phase, installing{Enrollment: pending.enrollment(), Credential: credential{ID: "credential", AccessKey: "key"}},
+		requesting{}, requesting{RetryStarted: true}, pending.phase,
+		installing{Enrollment: pending.enrollment(), Credential: credential{ID: "credential", AccessKey: "key"}},
 	} {
 		value := pending.withPhase(stage)
 		encoded, err := json.Marshal(value)
@@ -69,7 +71,7 @@ func TestCheckpointDecoderRejectsIllegalStagePayloads(t *testing.T) {
 			t.Fatal(err)
 		}
 		var restored PendingSetup
-		if err := json.Unmarshal(encoded, &restored); err != nil || restored.phase.stage() != stage.stage() {
+		if err := json.Unmarshal(encoded, &restored); err != nil || !reflect.DeepEqual(restored.phase, stage) {
 			t.Fatal("checkpoint did not round-trip", err)
 		}
 	}

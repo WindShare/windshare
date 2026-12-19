@@ -14,40 +14,56 @@ func ownsPending(current Snapshot, pending *PendingSetup) error {
 	return ErrSetupSuperseded
 }
 
+func ownsPhase(current Snapshot, pending *PendingSetup) error {
+	if err := ownsPending(current, pending); err != nil {
+		return err
+	}
+	if current.Pending.phase.stage() != pending.phase.stage() {
+		return ErrSetupSuperseded
+	}
+	return nil
+}
+
 func (run *workflow) currentPending(pending *PendingSetup) (Snapshot, error) {
 	current, err := run.dependencies.Store.Load()
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if err := ownsPending(current, pending); err != nil {
+	if err := ownsPhase(current, pending); err != nil {
 		return Snapshot{}, err
-	}
-	if current.Pending.phase.stage() != pending.phase.stage() {
-		return Snapshot{}, ErrSetupSuperseded
 	}
 	return current, nil
 }
 
 func (run *workflow) checkpoint(ctx context.Context, pending *PendingSetup, change func(*PendingSetup) setupPhase) (Snapshot, error) {
 	return run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
-		if err := ownsPending(*current, pending); err != nil {
+		if err := ownsPhase(*current, pending); err != nil {
 			return err
-		}
-		if current.Pending.phase.stage() != pending.phase.stage() {
-			return ErrSetupSuperseded
 		}
 		current.Pending = current.Pending.withPhase(change(current.Pending))
 		return nil
 	})
 }
 
-func (run *workflow) clearPending(ctx context.Context, pending *PendingSetup) (Snapshot, error) {
-	return run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+func (run *workflow) releaseUnsent(ctx context.Context, pending *PendingSetup) (bool, error) {
+	saved, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		if err := ownsPending(*current, pending); err != nil {
 			return err
 		}
-		if current.Pending.phase.stage() != pending.phase.stage() {
-			return ErrSetupSuperseded
+		// The dial only rules out delivery of this attempt. A retry may have
+		// started or even advanced the same operation while it was connecting.
+		if current.Pending.isInitialRequest() {
+			current.Pending = nil
+		}
+		return nil
+	})
+	return err == nil && saved.Pending == nil, err
+}
+
+func (run *workflow) clearPending(ctx context.Context, pending *PendingSetup) (Snapshot, error) {
+	return run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+		if err := ownsPhase(*current, pending); err != nil {
+			return err
 		}
 		current.Pending = nil
 		return nil

@@ -37,29 +37,23 @@ func (run *workflow) resumeEnrollment(ctx context.Context, saved Snapshot, reque
 	if err := request.checkSavedConsole(pending.claimAuthority); err != nil {
 		return Result{}, err
 	}
-	// Publish the takeover before sending anything. A failed original
-	// dial may only release the still-exclusive requesting phase.
-	if _, first := pending.phase.(requesting); first {
-		adopted, err := run.checkpoint(ctx, pending, func(*PendingSetup) setupPhase { return replaying{} })
+	// Persist the retry before sending so an unsent first attempt cannot discard it.
+	if pending.isInitialRequest() {
+		retry, err := run.checkpoint(ctx, pending, func(*PendingSetup) setupPhase {
+			return requesting{RetryStarted: true}
+		})
 		if err != nil {
 			return Result{}, err
 		}
-		saved = adopted
-		run.dependencies.Log.Info("relay_enrollment_adopted", "operation_id", pending.OperationID)
+		saved = retry
+		run.dependencies.Log.Info("relay_enrollment_retry_started", "operation_id", pending.OperationID)
 	}
 	return run.enroll(ctx, saved, ApprovalResumed, progress)
 }
 
 func (run *workflow) enroll(ctx context.Context, saved Snapshot, source ApprovalSource, progress func(Progress)) (result Result, resultErr error) {
 	pending := saved.Pending
-	defer func() {
-		if errors.Is(resultErr, ErrExpired) {
-			run.emit(progress, Progress{Stage: "expired", OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID})
-			_, clearErr := run.clearPending(ctx, pending)
-			resultErr = errors.Join(resultErr, clearErr)
-		}
-	}()
-	if pending.enrollment().ID == "" {
+	if _, ok := pending.phase.(requesting); ok {
 		var err error
 		saved, err = run.requestEnrollment(ctx, saved)
 		if err != nil {
@@ -67,6 +61,14 @@ func (run *workflow) enroll(ctx context.Context, saved Snapshot, source Approval
 		}
 		pending = saved.Pending
 	}
+	// Until an enrollment ID is recorded, another request can still supply a valid response.
+	defer func() {
+		if errors.Is(resultErr, ErrExpired) {
+			run.emit(progress, Progress{Stage: "expired", OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID})
+			_, clearErr := run.clearPending(ctx, pending)
+			resultErr = errors.Join(resultErr, clearErr)
+		}
+	}()
 	if pending.phase.stage() == (installing{}).stage() {
 		return run.confirm(ctx, saved, progress)
 	}
@@ -137,11 +139,9 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Sna
 	var dial enrollmentDial
 	if err := run.post(dial.observe(ctx), pending.claimAuthority, "",
 		map[string]string{"device_name": pending.DeviceName, "claim_digest": encode(digest[:])}, &response); err != nil {
-		// A retry may follow a lost response. Even a certain pre-send failure
-		// on this attempt says nothing about earlier delivery.
-		if _, exclusive := pending.phase.(requesting); exclusive && dial.unsent(err) {
-			_, clearErr := run.clearPending(ctx, pending)
-			run.dependencies.Log.Info("relay_enrollment_unsent", "operation_id", pending.OperationID, "reason", err, "released", clearErr == nil)
+		if pending.isInitialRequest() && dial.unsent(err) {
+			released, clearErr := run.releaseUnsent(ctx, pending)
+			run.dependencies.Log.Info("relay_enrollment_unsent", "operation_id", pending.OperationID, "reason", err, "released", released)
 			return Snapshot{}, errors.Join(err, clearErr)
 		}
 		return Snapshot{}, err
