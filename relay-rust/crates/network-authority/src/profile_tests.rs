@@ -124,6 +124,16 @@ fn proton_punctuation_is_transparent_only_within_each_proton_domain() {
             mailbox
         );
     }
+    for domain in ["pm.me", "protonmail.ch"] {
+        let address = format!("A.l-i_ce+Work@{domain}");
+        assert!(matches!(
+            Mailbox::parse(&address),
+            Err(Fault::UnsupportedEmail)
+        ));
+        let mailbox = Mailbox::parse_with_extra_domains(&address, &[domain]).unwrap();
+        assert_eq!(mailbox.as_str(), address);
+        assert_eq!(mailbox.canonical(), format!("alice@{domain}"));
+    }
     // Punctuation alone must never create a shared, empty local part.
     assert_ne!(
         Mailbox::parse("-@proton.me").unwrap().canonical(),
@@ -575,6 +585,49 @@ fn proton_aliases_recover_one_account_and_share_the_recipient_limit() {
 }
 
 #[test]
+fn optional_proton_domains_keep_separate_accounts_and_recipient_limits() {
+    let mut authority = email_registration_authority();
+    let extra = Mailbox::parse_extra_domains("PM.ME, protonmail.ch");
+    let mut register = |source, secret, address: &str| {
+        let request = verified_email_registration(&mut authority, source, secret, address, &extra);
+        authority.register(source, request).unwrap().account
+    };
+    let first = register("home", 1, "A.li-ce+Work@pm.me");
+    assert_eq!(register("phone", 2, "alice@pm.me"), first);
+    assert_eq!(register("laptop", 3, "ali_ce@pm.me"), first);
+    let other = register("home", 4, "alice@protonmail.ch");
+    assert_ne!(first, other);
+    assert_eq!(register("phone", 5, "ali.ce+work@protonmail.ch"), other);
+    let Err(denied) = authority.prepare_email(
+        "desktop",
+        registration_email(&registration(6)),
+        "alice+new@pm.me",
+        &extra,
+    ) else {
+        panic!("Proton aliases must share the recipient limit");
+    };
+    assert!(matches!(
+        denied.downcast_ref::<Fault>(),
+        Some(Fault::RateLimited { .. })
+    ));
+
+    // Removing a domain from the allowlist must not strand a prior binding.
+    let secret = registration(1).client_secret;
+    let next = Mailbox::parse("alice@proton.me").unwrap();
+    let (challenge, code) = authority
+        .deliver_email("office", profile_email(&secret), &next)
+        .unwrap();
+    authority
+        .confirm_email(&secret, next, &challenge.id, &code)
+        .unwrap();
+    assert_eq!(authority.email_owner("alice@pm.me").unwrap(), None);
+    assert_eq!(
+        authority.email_owner("alice@protonmail.ch").unwrap(),
+        Some(other)
+    );
+}
+
+#[test]
 fn configured_domains_keep_distinct_recovery_addresses_and_release_the_exact_binding() {
     let mut authority = email_registration_authority();
     let extra = Mailbox::parse_extra_domains("partner.edu");
@@ -586,7 +639,7 @@ fn configured_domains_keep_distinct_recovery_addresses_and_release_the_exact_bin
     let first = register(1, tagged);
     let other = register(2, "alice@partner.edu");
     assert_ne!(first.account, other.account);
-    assert_eq!(register(3, tagged).account, first.account);
+    assert_eq!(register(3, "ALICE+WORK@partner.edu").account, first.account);
 
     // An operator may remove the partner domain before a user changes their email.
     let secret = registration(1).client_secret;

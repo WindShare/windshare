@@ -1,3 +1,5 @@
+mod mailbox;
+
 use crate::{
     Account, Authority, EmailDelivery, Environment, Fault, Nickname, Profile, RegistrationMode,
     Store,
@@ -6,173 +8,15 @@ use crate::{
     store::{key, load, save},
 };
 use anyhow::{Result, anyhow, ensure};
+pub use mailbox::Mailbox;
 use windshare_relay_access::{AccountId, entitlement::DAY_SECONDS};
 
 const NICKNAME_INTERVAL: u64 = 30 * DAY_SECONDS;
 const MAX_NICKNAME_CHARS: usize = 32;
-const MAX_MAILBOX_BYTES: usize = 254;
-const MAX_LOCAL_PART_BYTES: usize = 64;
-const MAX_DOMAIN_LABEL_BYTES: usize = 63;
-const PROVIDER_DOMAINS: &[&str] = &[
-    "qq.com",
-    "vip.qq.com",
-    "foxmail.com",
-    "163.com",
-    "vip.163.com",
-    "126.com",
-    "188.com",
-    "yeah.net",
-    "sina.com",
-    "sina.cn",
-    "sohu.com",
-    "139.com",
-    "189.cn",
-    "aliyun.com",
-    "gmail.com",
-    "googlemail.com",
-    "outlook.com",
-    "hotmail.com",
-    "live.com",
-    "live.cn",
-    "msn.com",
-    "icloud.com",
-    "me.com",
-    "mac.com",
-    "yahoo.com",
-    "yahoo.co.jp",
-    "aol.com",
-    "proton.me",
-    "protonmail.com",
-    "fastmail.com",
-];
 
 pub enum EmailVerification {
     Registration { client_secret: String },
     Profile { bearer: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mailbox {
-    address: String,
-    canonical: String,
-}
-
-impl Mailbox {
-    /// # Errors
-    /// Only consumer mailboxes on the supported provider domains can receive verification codes.
-    pub fn parse(input: &str) -> Result<Self, Fault> {
-        Self::parse_with_extra_domains(input, &[] as &[&str])
-    }
-
-    /// # Errors
-    /// Rejects malformed addresses and domains outside the default provider allowlist
-    /// and any operator-configured extra domains.
-    pub fn parse_with_extra_domains<S: AsRef<str>>(
-        input: &str,
-        extra_domains: &[S],
-    ) -> Result<Self, Fault> {
-        let (local, domain) = parse_syntax(input)?;
-        if !domain_allowed(&domain, extra_domains) {
-            return Err(Fault::UnsupportedEmail);
-        }
-        let canonical = canonicalize_email(&local, &domain);
-        Ok(Self {
-            address: format!("{local}@{domain}"),
-            canonical,
-        })
-    }
-
-    /// Parses comma-separated operator-configured extra domains, ignoring blank or invalid entries.
-    pub fn parse_extra_domains(raw: &str) -> Vec<String> {
-        raw.split(',')
-            .map(|entry| entry.trim().to_ascii_lowercase())
-            .filter(|domain| valid_domain_name(domain))
-            .collect()
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.address
-    }
-
-    pub fn canonical(&self) -> &str {
-        &self.canonical
-    }
-
-    pub(crate) fn into_address(self) -> String {
-        self.address
-    }
-}
-
-fn parse_syntax(input: &str) -> Result<(String, String), Fault> {
-    let input = input.trim();
-    let (local, domain) = input.split_once('@').ok_or(Fault::InvalidEmail)?;
-    let valid_local = !local.is_empty()
-        && local.len() <= MAX_LOCAL_PART_BYTES
-        && !local.starts_with('.')
-        && !local.ends_with('.')
-        && !local.contains("..")
-        && local
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b));
-    let domain = domain.to_ascii_lowercase();
-    if input.len() > MAX_MAILBOX_BYTES || !valid_local || !valid_domain_name(&domain) {
-        return Err(Fault::InvalidEmail);
-    }
-    Ok((local.to_owned(), domain))
-}
-
-fn valid_domain_name(domain: &str) -> bool {
-    !domain.is_empty()
-        && domain.len() <= MAX_MAILBOX_BYTES
-        && domain.contains('.')
-        && domain
-            .rsplit('.')
-            .next()
-            .is_some_and(|tld| tld.as_bytes().first().is_some_and(u8::is_ascii_alphabetic))
-        && domain.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= MAX_DOMAIN_LABEL_BYTES
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-}
-
-fn domain_allowed<S: AsRef<str>>(domain: &str, extra_domains: &[S]) -> bool {
-    PROVIDER_DOMAINS.contains(&domain)
-        || extra_domains
-            .iter()
-            .any(|extra| extra.as_ref().trim().eq_ignore_ascii_case(domain))
-}
-
-fn canonicalize_email(local: &str, domain: &str) -> String {
-    let lower_local = local.to_ascii_lowercase();
-    // This key authorizes passwordless recovery. Allowing delivery to an operator's
-    // domain gives us no assurance that '+' is a subaddress separator there.
-    if !PROVIDER_DOMAINS.contains(&domain) {
-        return format!("{lower_local}@{domain}");
-    }
-    let base = match lower_local.split_once('+') {
-        Some((prefix, _)) if !prefix.is_empty() => prefix,
-        _ => lower_local.as_str(),
-    };
-    let (identity_domain, compact) = match domain {
-        "gmail.com" | "googlemail.com" => ("gmail.com", base.replace('.', "")),
-        // Proton reserves punctuation variants of a username, but does not
-        // activate both domains for every mailbox. Keep the verified domain.
-        // https://proton.me/support/change-username
-        "proton.me" | "protonmail.com" => (domain, base.replace(['.', '-', '_'], "")),
-        _ => return format!("{base}@{domain}"),
-    };
-    let identity = if compact.is_empty() { base } else { &compact };
-    format!("{identity}@{identity_domain}")
-}
-
-fn canonicalize_stored(address: &str) -> Option<String> {
-    let (local, domain) = parse_syntax(address).ok()?;
-    Some(canonicalize_email(&local, &domain))
 }
 
 pub fn email_owner_key(canonical: &str) -> String {
@@ -302,7 +146,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             .profile
             .email
             .as_deref()
-            .and_then(canonicalize_stored)
+            .and_then(Mailbox::stored_identity)
             && previous != address.canonical()
         {
             let previous_key = email_owner_key(&previous);

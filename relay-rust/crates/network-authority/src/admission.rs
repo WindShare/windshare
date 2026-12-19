@@ -2,7 +2,7 @@ mod issuance;
 pub use issuance::WorkIssuance;
 
 use crate::{
-    Authority, Challenge, Environment, Fault, Rate, RegistrationMode, Settings, Store,
+    Authority, Challenge, Environment, Fault, Mailbox, Rate, RegistrationMode, Settings, Store,
     challenges::{
         AcceptedEmail, Answer, CHALLENGE_SECONDS, EmailCheck, EmailRecipient, fingerprint, work,
     },
@@ -30,9 +30,9 @@ const SOURCE_LOG_DIGEST_BYTES: usize = 16;
 pub enum ThrottleTarget<'a> {
     /// Caller IP or `/64` source: rotates daily with the active pepper for IPv4 privacy.
     Source(&'a str),
-    /// Canonical email recipient: keyed with the active pepper without UTC day rollover
-    /// so unregistered addresses resist offline inversion without resetting cooldowns at midnight.
-    Recipient(&'a str),
+    /// Aliases of one mailbox share a delivery budget. The pepper protects unregistered
+    /// addresses without resetting the recipient cooldown at midnight.
+    Recipient(&'a Mailbox),
     /// Internal random 128-bit account ID: stable across day rollover and pepper rotation.
     Account(&'a AccountId),
     /// Singleton global budget: stable across day rollover and pepper rotation.
@@ -141,7 +141,7 @@ impl RegistrationAdmission {
         &self.source_bucket
     }
 
-    pub(crate) const fn verified_email(&self) -> Option<(&str, &str)> {
+    pub(crate) const fn verified_email(&self) -> Option<&EmailRecipient> {
         match &self.authorization {
             Authorization::Email(email) => Some(email.mailbox()),
             Authorization::Automatic | Authorization::Work => None,
@@ -193,11 +193,15 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 &format!("throttle/{scope}"),
                 &self.daily_digest(THROTTLE_BUCKET_DOMAIN, source.as_bytes(), now),
             ),
-            ThrottleTarget::Recipient(canonical) => key(
+            ThrottleTarget::Recipient(mailbox) => key(
                 &format!("throttle/{scope}"),
                 &hmac_sha256(
                     self.environment.password_peppers().active_key(),
-                    &[RECIPIENT_BUCKET_DOMAIN, b"\0", canonical.as_bytes()],
+                    &[
+                        RECIPIENT_BUCKET_DOMAIN,
+                        b"\0",
+                        mailbox.canonical().as_bytes(),
+                    ],
                 ),
             ),
             ThrottleTarget::Account(account) => key(&format!("throttle/{scope}"), account),

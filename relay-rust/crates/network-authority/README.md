@@ -41,8 +41,9 @@ Mainland DNS points to trusted API ingress hosts; use the
 can apply source limits to original clients.
 
 For email registration and account email changes, set variable `EMAIL_WEBHOOK_URL` and secret `EMAIL_WEBHOOK_TOKEN` in the same environment.
-Both use the same [consumer mailbox domain allowlist](src/profile.rs), optionally extended via comma-separated `EXTRA_EMAIL_DOMAINS`, and issue 6-digit verification codes with per-source, per-recipient, and global delivery limits.
-Delivery keeps the supplied local part. Identity matching ignores ASCII case and strips `+tags` only on built-in domains. Gmail and Googlemail share one domain and ignore dots. Proton ignores `.`, `-` and `_` within each domain.
+Both issue 6-digit codes with per-source, per-recipient and global limits. Extend the [default domains](src/profile/mailbox.rs) with comma-separated `EXTRA_EMAIL_DOMAINS`.
+Delivery preserves the supplied local part. Recovery and recipient limits ignore ASCII case and strip `+tags` for built-in domains and explicitly enabled `pm.me` and `protonmail.ch`. Other added domains keep tags and punctuation.
+Gmail and Googlemail share one domain and ignore dots. Proton ignores `.`, `-` and `_` within each domain.
 Verifying a known mailbox during registration restores its account with a new device credential and preserves its allowance and block status.
 The HTTPS webhook receives bearer-authenticated JSON `{to,subject,text}`; a 2xx
 response confirms acceptance. Its timeout is 15 seconds.

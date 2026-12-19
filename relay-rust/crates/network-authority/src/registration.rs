@@ -137,7 +137,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let mode = admission.mode();
         let existing_owner = admission
             .verified_email()
-            .map(|(_, canonical)| self.email_owner(canonical))
+            .map(|email| self.email_owner(&email.canonical))
             .transpose()?
             .flatten();
         if let Some(existing_id) = existing_owner {

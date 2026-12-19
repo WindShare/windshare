@@ -101,9 +101,8 @@ pub struct AcceptedEmail {
 }
 
 impl AcceptedEmail {
-    pub(crate) const fn mailbox(&self) -> (&str, &str) {
-        let mailbox = &self.proof.mailbox;
-        (mailbox.address.as_str(), mailbox.canonical.as_str())
+    pub(crate) const fn mailbox(&self) -> &EmailRecipient {
+        &self.proof.mailbox
     }
 
     pub(crate) fn consume(self, store: &mut impl Store) -> Result<EmailRecipient> {
@@ -183,7 +182,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         );
         let recipient_limit = (
             "email-recipient",
-            ThrottleTarget::Recipient(address.canonical()),
+            ThrottleTarget::Recipient(address),
             EMAIL_RECIPIENT_RATE,
         );
         let global_limit = ("email-global", ThrottleTarget::Global, EMAIL_GLOBAL_RATE);
