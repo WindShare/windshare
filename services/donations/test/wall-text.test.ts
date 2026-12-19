@@ -42,6 +42,34 @@ describe('public wall text', () => {
     }
   })
 
+  it('treats slashes in technology lists like spaced separators in either field', () => {
+    for (const text of [
+      'ASP.NET/C#', 'ASP.NET / C#', 'ASP.NET/ C#', 'ASP.NET /C#', 'ＡＳＰ．ＮＥＴ／Ｃ＃',
+      'ASP.NET/React', 'asp.net/react', 'Socket.IO/React', 'Socket.IO/Svelte.js',
+      'VB.NET/C++', 'ML.NET', 'JSON.NET', '感谢 ASP.NET/C# 团队！',
+      'System.IO/C#', 'System.IO/ C#', 'ASP.NET/C#7', 'ASP.NET/React/Vue', 'Socket.IO/Vue.js/Node.js',
+    ]) {
+      expect(classify(text, null), text).toEqual({ kind: 'published' })
+      expect(classify(null, text), text).toEqual({ kind: 'published' })
+    }
+  })
+
+  it('still reviews independent links, URL details and contacts alongside technology names', () => {
+    for (const text of [
+      'https://asp.net/C#', 'www.socket.io/React', 'ASP.NET/C# 和 example.net',
+      'Socket.IO/React t.me/channel', 'asp.net/React?ref=wall', 'socket.io/chat#invite',
+      'example.com/C#', 'promo.asp.net', 'ASP.NET:8080', 'example.me#-deal',
+      'asp.net/assets/index.html', 'socket.io/v4/client-api', 'paint.net/download',
+    ]) {
+      expect(classify(null, text), text).toEqual({ kind: 'pending_review', reason: 'url_detected' })
+    }
+    const contact = { kind: 'pending_review', reason: 'pii_detected' }
+    expect(classify('ASP.NET/C#', 'alice@example.org')).toEqual(contact)
+    expect(classify(null, 'ASP.NET/C# 13812345678')).toEqual(contact)
+    const prefix = 'ASP.NET/C#'.padEnd(MAX_MESSAGE_CODEPOINTS - 5, '谢')
+    expect(classify(null, prefix + 'bob@example.org')).toEqual(contact)
+  })
+
   it('preserves phone boundaries before compatibility normalization and detects full-width contacts', () => {
     for (const text of [
       '联系电话①138 1234 5678', '手机：＋８６13812345678', '13812345678②',

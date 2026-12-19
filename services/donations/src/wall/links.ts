@@ -8,28 +8,35 @@ const BARE_SUFFIXES = new Set([
   'online', 'org', 'shop', 'site', 'top', 'vip', 'xyz',
 ])
 const AMBIGUOUS_SUFFIXES = new Set(['app', 'dev', 'io', 'me'])
-const TECHNOLOGY_NAMES = new Set([
-  'ado.net', 'asp.net', 'paint.net', 'system.net', 'vb.net', 'socket.io', 'node.js', 'vue.js',
+// Only names that collide with a reviewed host need disambiguation. A list
+// separator can introduce any technology, including ones we have never seen.
+const SOFTWARE_HOSTS = new Set([
+  'ado.net', 'asp.net', 'json.net', 'ml.net', 'paint.net', 'system.net', 'vb.net', 'socket.io',
 ])
-const URL_CONTINUATION = /^(?:\/|[?#][\w%.-]|:\d)/
+const URL_DETAILS = /^(?:[?#][\w%.-]|:\d)/
+// C#, F# and C++ can follow any ambiguous name. A trailing # is not a fragment.
+const LANGUAGE_TERM = /^\/\s*[a-z](?:#|\+\+)\d*(?![\w?#%+-])/i
+// A slash-separated list can have several items. Prefer publication unless
+// the path carries web-specific evidence independent of the separators.
+const WEB_PATH_SIGNALS = [
+  /^\/(?:docs|download)\b/i,
+  /^\/v\d+\//i,
+  /^\/[^\s?#]*\.html?\b/i,
+  /^\/[^\s?#]*[?#][\w%]/,
+]
 const APPLICATIONS_DIRECTORY = /\/applications\/\S*$/i
 const BUNDLE_CONTENTS = /^\/Contents(?:\/|\s|$)/
-const NEXT_DOTTED_TERM = /^\/([a-z0-9-]+\.[a-z]+)(?![\w-]|\.\w)/i
 
 export function containsExplicitLink(text: string): boolean {
   return LINK_PREFIX.test(text) || SHORT_LINK.test(text)
 }
 
 function hasLinkContext(host: string, suffix: string, following: string): boolean {
-  const technology = TECHNOLOGY_NAMES.has(host)
-  const ambiguous = AMBIGUOUS_SUFFIXES.has(suffix) || (suffix === 'net' && technology)
-  if (!ambiguous) return BARE_SUFFIXES.has(suffix)
-  // A slash between two known technologies often separates items in a list.
-  if (technology) {
-    const nextTerm = NEXT_DOTTED_TERM.exec(following)?.[1]
-    if (nextTerm && TECHNOLOGY_NAMES.has(nextTerm.toLowerCase())) return false
-  }
-  return host.indexOf('.') !== host.lastIndexOf('.') || URL_CONTINUATION.test(following)
+  const software = SOFTWARE_HOSTS.has(host)
+  if (!software && !AMBIGUOUS_SUFFIXES.has(suffix)) return BARE_SUFFIXES.has(suffix)
+  if (host.indexOf('.') !== host.lastIndexOf('.') || URL_DETAILS.test(following)) return true
+  if (!following.startsWith('/') || LANGUAGE_TERM.test(following)) return false
+  return !software || WEB_PATH_SIGNALS.some(pattern => pattern.test(following))
 }
 
 export function containsLikelyHost(text: string): boolean {
