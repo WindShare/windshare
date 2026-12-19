@@ -73,7 +73,7 @@ type turnResponse struct {
 type requestState struct {
 	mode    p.TURNMode
 	service string
-	until   time.Time
+	sent    time.Time
 }
 type turnManager struct {
 	owner     *ReceiverSession
@@ -163,9 +163,16 @@ func (m *turnManager) step(now time.Time, active bool, d lanes.SchedulingDemand,
 	}
 drained:
 	for id, r := range m.wait {
-		if !now.Before(r.until) {
+		if now.Sub(r.sent) >= grantResponseTimeout {
 			delete(m.wait, id)
-			m.failed(now, r)
+			if r.service == "" {
+				m.full.missed(r.mode, r.sent, now)
+			} else if s := m.services[r.service]; s != nil {
+				s.retry.failed(now)
+			}
+			m.trace.Event("turn_request_missed", r.service, diag.Fields{
+				"request_id": diag.Uint(id), "mode": diag.Uint(uint64(r.mode)), "status": diag.Text("timeout"),
+			})
 		}
 	}
 	need := m.policy.Observe(now, d)
@@ -379,17 +386,10 @@ func (m *turnManager) pending(id string) bool {
 	}
 	return false
 }
-func (m *turnManager) failed(now time.Time, r requestState) {
-	if r.service == "" {
-		m.full.batch(r.mode).retry.failed(now)
-	} else if s := m.services[r.service]; s != nil {
-		s.retry.failed(now)
-	}
-}
 
 func (m *turnManager) request(now time.Time, mode p.TURNMode, service, reason string) {
 	if service == "" {
-		m.full.begin(now, mode)
+		m.full.begin(mode)
 	}
 	m.serial++
 	d := p.TURNDemand{RequestID: m.serial, Mode: mode}
@@ -402,7 +402,7 @@ func (m *turnManager) request(now time.Time, mode p.TURNMode, service, reason st
 		m.trace.Event("turn_refresh_requested", service, fields)
 	}
 	body, _ := p.EncodeTURNDemand(d)
-	m.wait[d.RequestID] = requestState{mode, service, now.Add(grantResponseTimeout)}
+	m.wait[d.RequestID] = requestState{mode, service, now}
 	m.trace.Event("turn_demand_sent", service, diag.Fields{"request_id": diag.Uint(d.RequestID), "mode": diag.Uint(uint64(mode))})
 	m.owner.work.Go(func() {
 		ctx, cancel := context.WithTimeout(m.owner.ctx, grantResponseTimeout)
@@ -426,8 +426,17 @@ func (m *turnManager) accept(now time.Time, g p.TURNGrants) {
 		return
 	}
 	if r.service == "" {
-		m.full.observe(now, r.mode, g.Recheck)
-	} else if s := m.services[r.service]; s != nil && len(g.Grants) == 0 && g.Recheck != (p.TURNRecheck{}) {
+		m.full.observe(now, r.mode, g)
+		for _, grant := range g.Grants {
+			m.storeGrant(now, grant, false)
+		}
+		return
+	}
+	s := m.services[r.service]
+	if s == nil {
+		return
+	}
+	if len(g.Grants) == 0 && g.Recheck != (p.TURNRecheck{}) {
 		// An idle fallback may already have released its slot. Only the
 		// first deferral frees its outstanding claim for discovery.
 		if s.current.slot == nil && s.recheck.IsZero() {
@@ -436,26 +445,13 @@ func (m *turnManager) accept(now time.Time, g p.TURNGrants) {
 		s.recheck = recheckDeadline(now, max(g.Recheck.ParallelMS, g.Recheck.FallbackMS))
 		return
 	}
-	if g.Status == p.TURNRetryLater {
-		m.failed(now, r)
-		return
-	}
-	matched := false
 	for _, grant := range g.Grants {
-		if r.service == "" || r.service == grant.ServiceID {
-			m.storeGrant(now, grant, r.service != "")
-			matched = true
+		if r.service == grant.ServiceID {
+			m.storeGrant(now, grant, true)
+			return
 		}
 	}
-	if r.service == "" {
-		if g.Status == p.TURNPartialRetryable {
-			m.full.batch(r.mode).retry.failed(now)
-		} else {
-			m.full.batch(r.mode).complete = true
-		}
-	} else if !matched {
-		m.failed(now, r)
-	}
+	s.retry.failed(now)
 }
 
 // Replies can outlive the pressure or lane that triggered them. Only

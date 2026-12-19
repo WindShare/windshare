@@ -130,6 +130,87 @@ it('rechecks initial fallback quota only after tail fragments stop advancing', a
   await f.manager.reset()
 })
 
+it('retries a lost fallback recheck only once the tail stalls again', async () => {
+  const f = deferredInitialFallback()
+  f.step(3000, tail)
+  f.step(3000, tail)
+  const lost = f.requests.at(-1)!
+  f.step(8000, tail)
+  f.step(1999, tail)
+  const progress = { ...tail, unfinishedBytes: tail.unfinishedBytes - 128 }
+  f.step(1, progress)
+  f.reply('ok', [], 0n, lost)
+  f.step(2999, progress)
+  expect(f.requests).toHaveLength(3)
+  f.step(1, progress)
+  expect(f.requests.map(r => r.mode)).toEqual(['parallel', 'all', 'all', 'all'])
+  f.reply('ok', [])
+  f.step(60_000, progress)
+  expect(f.requests).toHaveLength(4)
+  await f.manager.reset()
+})
+
+it('bounds retries of a lost parallel recheck while waiting for a route', async () => {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', [], 0n, undefined, { parallelMs: 6000n, fallbackMs: 0n })
+  f.step(6000, blocked)
+  expect(f.requests).toHaveLength(2)
+  for (const delay of [2000, 10_000, 30_000]) {
+    const count = f.requests.length
+    f.step(8000, blocked)
+    f.step(delay - 1, blocked)
+    expect(f.requests).toHaveLength(count)
+    f.step(1, blocked)
+    expect(f.requests).toHaveLength(count + 1)
+    expect(f.requests.at(-1)).toMatchObject({ mode: 'parallel', serviceIds: [] })
+  }
+  f.step(8000, blocked)
+  f.step(3_600_000, blocked)
+  expect(f.requests).toHaveLength(5)
+  await f.manager.reset()
+})
+
+it.each([[6000n, 2000], [7000n, 0]] as const)(
+  'charges a lost joint request only for deadlines due at send (parallel %i ms)', async (parallelMs, wait) => {
+    const f = fixture()
+    f.step(0)
+    f.reply('ok', [])
+    f.step(3000)
+    f.reply('ok', [], 0n, undefined, { parallelMs, fallbackMs: 6000n })
+    f.step(6000, blocked)
+    const parallelOnly = { ...network, remainingBytes: 1 }
+    f.step(8000, parallelOnly)
+    if (wait) expect(f.requests).toHaveLength(3)
+    f.step(wait, parallelOnly)
+    expect(f.requests.map(r => r.mode)).toEqual(['parallel', 'all', 'all', 'parallel'])
+    await f.manager.reset()
+  },
+)
+
+it('keeps the recheck claimed while a reply observer samples demand', async () => {
+  const f = fixture(undefined, stage => {
+    if (stage === 'turn_grants_received' && f.requests.length === 2) f.step(0, blocked)
+  })
+  f.step(0)
+  f.reply('ok', [], 0n, undefined, { parallelMs: 6000n, fallbackMs: 0n })
+  f.step(6000, blocked)
+  f.reply('ok', [])
+  f.step(60_000, blocked)
+  expect(f.requests).toHaveLength(2)
+  await f.manager.reset()
+})
+
+it('stops sampling when a timeout observer ends the download', async () => {
+  const f = fixture(undefined, stage => {
+    if (stage === 'turn_request_missed') void f.manager.reset()
+  })
+  f.step(0)
+  f.step(8000)
+  expect(f.requests).toHaveLength(1)
+  await f.manager.reset()
+})
+
 it('holds the initial fallback recheck until an eligible read needs a route', async () => {
   const f = deferredInitialFallback()
   f.step(5999, blocked)

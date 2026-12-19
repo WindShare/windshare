@@ -12,9 +12,9 @@ type turnRequestPlan struct {
 }
 
 type turnBatch struct {
-	complete bool
-	recheck  time.Time
-	retry    turnRetry
+	complete  bool
+	discovery turnRetry
+	recheck   turnRetry
 }
 
 func (f *turnRequestPlan) batch(mode p.TURNMode) *turnBatch {
@@ -24,53 +24,64 @@ func (f *turnRequestPlan) batch(mode p.TURNMode) *turnBatch {
 	return &f.all
 }
 
-func (b *turnBatch) due(now time.Time) bool {
-	return !b.recheck.IsZero() && !now.Before(b.recheck)
+func (b *turnBatch) recheckDue(now time.Time) bool {
+	return !b.recheck.due.IsZero() && b.recheck.ready(now)
 }
 
 func (b *turnBatch) ready(now time.Time) bool {
-	return !b.complete && b.retry.ready(now)
+	return !b.complete && b.discovery.ready(now)
 }
 
 // Discovery can start a new batch. Recovery can only revisit a scheduled one.
 // A parallel deadline alone must not reissue abandoned fallback credentials.
 func (f *turnRequestPlan) next(now time.Time, need turnsession.Need) p.TURNMode {
-	if (need.Discovery == p.TURNAll && f.all.ready(now)) || (need.Recover(p.TURNRoleFallback) && f.all.due(now)) {
+	if (need.Discovery == p.TURNAll && f.all.ready(now)) || (need.Recover(p.TURNRoleFallback) && f.all.recheckDue(now)) {
 		return p.TURNAll
 	}
-	if (need.Discovery != 0 && f.parallel.ready(now)) || (need.Recover(p.TURNRoleParallel) && f.parallel.due(now)) {
+	if (need.Discovery != 0 && f.parallel.ready(now)) || (need.Recover(p.TURNRoleParallel) && f.parallel.recheckDue(now)) {
 		return p.TURNParallel
 	}
 	return 0
 }
 
-func (f *turnRequestPlan) begin(now time.Time, mode p.TURNMode) {
+func (f *turnRequestPlan) begin(mode p.TURNMode) {
 	b := f.batch(mode)
-	// The receiver retries incomplete control exchanges. The sender owns
-	// individual issuers, so a scheduled recheck survives a lost exchange.
 	if b.complete {
-		b.retry = turnRetry{}
+		b.discovery = turnRetry{}
 		b.complete = false
 	}
-	if b.due(now) {
-		b.recheck = time.Time{}
-	}
 	if mode == p.TURNAll {
-		// Escalation supersedes control retries but keeps parallel deadlines.
 		f.parallel.complete = true
-		if f.parallel.due(now) {
-			f.parallel.recheck = time.Time{}
-		}
 	}
 }
 
-func (f *turnRequestPlan) observe(now time.Time, mode p.TURNMode, delays p.TURNRecheck) {
-	f.parallel.recheck = recheckDeadline(now, delays.ParallelMS)
-	fallback := recheckDeadline(now, delays.FallbackMS)
+// Only a reply replaces the sender's schedule. An unanswered request backs
+// off the deadlines it covered, never one that opened while it was in flight.
+func (f *turnRequestPlan) missed(mode p.TURNMode, sent, now time.Time) {
+	f.batch(mode).discovery.failed(now)
+	if f.parallel.recheckDue(sent) {
+		f.parallel.recheck.failed(now)
+	}
+	if mode == p.TURNAll && f.all.recheckDue(sent) {
+		f.all.recheck.failed(now)
+	}
+}
+
+func (f *turnRequestPlan) observe(now time.Time, mode p.TURNMode, reply p.TURNGrants) {
+	b := f.batch(mode)
+	if reply.Status == p.TURNRetryLater || reply.Status == p.TURNPartialRetryable {
+		b.discovery.failed(now)
+	} else {
+		b.complete = true
+	}
+
+	f.parallel.recheck = turnRetry{due: recheckDeadline(now, reply.Recheck.ParallelMS)}
+	fallback := recheckDeadline(now, reply.Recheck.FallbackMS)
 	// Parallel requests can defer an exhausted issuer to slow transfers.
 	// Only an all response sees every outstanding fallback deadline.
-	if mode == p.TURNAll || (!fallback.IsZero() && (f.all.recheck.IsZero() || fallback.Before(f.all.recheck))) {
-		f.all.recheck = fallback
+	previous := f.all.recheck
+	if mode == p.TURNAll || (!fallback.IsZero() && (previous.due.IsZero() || previous.exhausted() || fallback.Before(previous.due))) {
+		f.all.recheck = turnRetry{due: fallback}
 	}
 }
 

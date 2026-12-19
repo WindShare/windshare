@@ -67,6 +67,103 @@ func TestTURNInitialQuotaWaitsForTailStall(t *testing.T) {
 	})
 }
 
+func TestTURNLostFallbackRecheckWaitsForRenewedTailStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		f.deferInitialFallback()
+		tail := lanes.SchedulingDemand{UnfinishedBytes: 4096, InFlightBytes: 4096, RemainingBytes: 4096}
+		f.step(6*time.Second, tail)
+		f.step(9*time.Second, tail)
+		lost := f.request(p.TURNAll, "")
+		f.step(17*time.Second, tail)
+		f.step(19*time.Second-time.Millisecond, tail)
+		tail.UnfinishedBytes -= 128
+		f.step(19*time.Second, tail)
+		f.reply(lost, p.TURNOK)
+		f.step(22*time.Second-time.Millisecond, tail)
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("retried during backoff or while tail fragments advanced")
+		}
+		f.step(22*time.Second, tail)
+		if len(f.runtime.requests) != 1 {
+			t.Fatal("lost fallback recheck after a control timeout")
+		}
+		f.reply(f.request(p.TURNAll, ""), p.TURNOK)
+		f.step(23*time.Second, tail)
+		f.step(time.Minute, tail)
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("retried an answered recheck")
+		}
+	})
+}
+
+func TestTURNLostParallelRecheckUsesBoundedBackoffWithoutRoute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTURNFixture(t)
+		f.step(0, turnPressure(0))
+		f.respond(p.TURNGrants{
+			RequestID: f.request(p.TURNParallel, "").RequestID,
+			Status:    p.TURNOK, Recheck: p.TURNRecheck{ParallelMS: 6000},
+		})
+		blocked := lanes.SchedulingDemand{QueuedBytes: 1, RemainingBytes: 1}
+		at := 6 * time.Second
+		f.step(at, blocked)
+		f.request(p.TURNParallel, "")
+		for _, delay := range turnBackoff {
+			at += grantResponseTimeout
+			f.step(at, blocked)
+			at += delay
+			f.step(at-time.Millisecond, blocked)
+			if len(f.runtime.requests) != 0 {
+				t.Fatal("recheck skipped backoff")
+			}
+			f.step(at, blocked)
+			if len(f.runtime.requests) != 1 {
+				t.Fatalf("missing parallel recheck at %s", at)
+			}
+			f.request(p.TURNParallel, "")
+		}
+		f.step(at+grantResponseTimeout, blocked)
+		f.step(at+time.Hour, blocked)
+		if len(f.runtime.requests) != 0 {
+			t.Fatal("lost replies restarted the retry budget")
+		}
+	})
+}
+
+func TestTURNLostEscalationOnlyBacksOffCoveredRechecks(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		parallelMS uint64
+		wait       time.Duration
+	}{
+		{"due at send", 6000, 2 * time.Second},
+		{"due in flight", 7000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newTURNFixture(t)
+				f.step(0, turnPressure(0))
+				f.reply(f.request(p.TURNParallel, ""), p.TURNOK)
+				f.step(3*time.Second, turnPressure(0))
+				f.respond(p.TURNGrants{
+					RequestID: f.request(p.TURNAll, "").RequestID, Status: p.TURNOK,
+					Recheck: p.TURNRecheck{ParallelMS: tc.parallelMS, FallbackMS: 6000},
+				})
+				f.step(9*time.Second, lanes.SchedulingDemand{QueuedBytes: 1, RemainingBytes: 1})
+				f.request(p.TURNAll, "")
+				parallelOnly := lanes.SchedulingDemand{QueuedBytes: 1, NetworkWaitingBytes: 1, RemainingBytes: 1}
+				f.step(17*time.Second, parallelOnly)
+				if tc.wait > 0 && len(f.runtime.requests) != 0 {
+					t.Fatal("parallel recheck bypassed the lost joint request's backoff")
+				}
+				f.step(17*time.Second+tc.wait, parallelOnly)
+				f.request(p.TURNParallel, "")
+			})
+		})
+	}
+}
+
 func TestTURNInitialQuotaRequiresEligibleRouteDemand(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newTURNFixture(t)
