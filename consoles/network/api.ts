@@ -1,9 +1,13 @@
 import { message, MessageError, type Message } from '../ui/locale'
 import { networkCopy } from './locales'
-import { request, RequestError, type FaultMessage } from '../ui/request'
+import { request, RequestError, type FaultMessage, type RequestOptions } from '../ui/request'
 import { decode, encode } from './identity'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
 import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
+
+// The authority can spend 15 seconds waiting for the provider before replying.
+const PUBLIC_MAIL_SEND_TIMEOUT_MS = 20_000
+type WriteOptions = Pick<RequestOptions, 'method' | 'messages' | 'timeoutMs'>
 
 function nodeHttpStatus(fault: Readonly<Record<string, unknown>>): Message {
   const status = typeof fault.status === 'number' && Number.isInteger(fault.status) ? fault.status : null
@@ -120,10 +124,10 @@ export class AuthorityClient {
     }
   }
 
-  private async write<T>(route: string, data: unknown, method = 'POST', overrides?: Readonly<Record<string, FaultMessage>>) {
+  private async write<T>(route: string, data: unknown, options: WriteOptions = {}) {
     try {
       return await request<T>('/v1/admin/' + route, {
-        method, data, messages: overrides ? { ...messages, ...overrides } : messages,
+        ...options, data, messages: options.messages ? { ...messages, ...options.messages } : messages,
         headers: { 'X-CSRF-Token': this.csrf },
       })
     } catch (error) {
@@ -144,7 +148,7 @@ export class AuthorityClient {
     const result = await this.write<{ csrf: string }>('password', {
       current_password_verifier,
       new_password_verifier,
-    }, 'POST', { credentials: message(networkCopy, 'invalidCurrentPassword') })
+    }, { messages: { credentials: message(networkCopy, 'invalidCurrentPassword') } })
     this.csrf = result.csrf
   }
   discover = (url: string) => this.write<Discovery>('nodes/discover', { url })
@@ -152,21 +156,25 @@ export class AuthorityClient {
     node_key: node.spec.node_key, expected_state: node.state, expected_policy_version: node.version, action,
   })
   enroll = (node: Enrollment) => this.write<NodeDetails>('nodes', node)
-  policy = (key: number[], change: PolicyChange) => this.write<NodeDetails>('nodes/policy', { key, change }, 'PUT')
+  policy = (key: number[], change: PolicyChange) => this.write<NodeDetails>('nodes/policy', { key, change }, { method: 'PUT' })
   async testPublicMail(email: string) {
     try {
-      return await this.write<{ address: string; challenge: { id: string } }>('public-mail', { email })
+      const delivery = await this.write<{ address: string; challenge: { id: string } }>(
+        'public-mail', { email }, { timeoutMs: PUBLIC_MAIL_SEND_TIMEOUT_MS },
+      )
+      const id = delivery?.challenge?.id
+      if (typeof delivery?.address === 'string' && delivery.address && typeof id === 'string' && id) return delivery
     } catch (error) {
-      // Without the returned challenge the console cannot verify a late test email.
-      if (error instanceof DOMException && error.name === 'TimeoutError') {
-        throw new MessageError(message(networkCopy, 'mailTimedOut'))
+      if (error instanceof RequestError && (error.code === 'administrator_session' || Object.hasOwn(messages, error.code))) {
+        throw error
       }
-      throw error
     }
+    // A lost reply can follow a successful send. Only the returned challenge can verify that email.
+    throw new MessageError(message(networkCopy, 'mailUnconfirmed'))
   }
   confirmPublicMail = (email: string, challenge: string, code: string) =>
     this.write<PolicySnapshot>('public-mail/verify', { email, challenge, code })
-  updateSettings = (changes: SettingsChanges) => this.write<PolicySnapshot>('settings', changes, 'PATCH')
+  updateSettings = (changes: SettingsChanges) => this.write<PolicySnapshot>('settings', changes, { method: 'PATCH' })
   dismissReview = (count: number) => this.write<MilestoneReview[]>('reviews/dismiss', { count })
   setBlock = (target: Target, blocked: boolean) => this.write<Blocks>('blocks', { ...target, blocked })
 }

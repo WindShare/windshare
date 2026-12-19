@@ -2,7 +2,7 @@ import { message, MessageError, type Message } from './locale'
 import { sharedCopy } from './locales'
 
 const requestFailed = message(sharedCopy, 'requestFailed')
-const REQUEST_TIMEOUT_MS = 15_000
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 
 export class RequestError extends MessageError {
   constructor(readonly status: number, readonly code: string, description: Message) {
@@ -12,8 +12,9 @@ export class RequestError extends MessageError {
 
 export type FaultMessage = Message | ((fault: Readonly<Record<string, unknown>>) => Message)
 
-interface RequestOptions extends RequestInit {
+export interface RequestOptions extends RequestInit {
   data?: unknown
+  timeoutMs?: number
   messages?: Readonly<Record<string, FaultMessage>>
 }
 
@@ -30,8 +31,8 @@ function resolveFaultMessage(
 }
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { data, messages, signal, headers, ...init } = options
-  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  const { data, messages, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal, headers, ...init } = options
+  const timeout = AbortSignal.timeout(timeoutMs)
   const response = await fetch(path, {
     credentials: 'same-origin',
     ...init,

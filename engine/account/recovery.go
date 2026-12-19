@@ -237,8 +237,8 @@ func (current Snapshot) recoveryForFailure(receipt CommandFailure) RecoveryActio
 	if op == CommandResume && (receipt.Code == FailureUnreachable || receipt.Code == FailureTimeout) {
 		return CheckRegistration
 	}
-	// Only an explicit refusal leaves the previous delivery in place.
-	// A lost reply takes the unconfirmed path in commandRecovery instead.
+	// A refusal rules out this send only. An earlier send whose reply was
+	// lost may have replaced the stored code. Only verification can settle that.
 	if (op == CommandEmail || op == CommandRequestProfileEmail) &&
 		(receipt.Code == FailureEmailDeliveryTimeout || receipt.Code == FailureEmailDeliveryUnavailable) {
 		return current.deliveryAdvice(op)

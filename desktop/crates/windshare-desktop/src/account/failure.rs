@@ -300,6 +300,9 @@ pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
             return None;
         }
         Some(Attempt::Unconfirmed(Action::Register | Action::Verify)) => Text::RegistrationPending,
+        Some(Attempt::Unconfirmed(Action::Email | Action::RequestProfileEmail)) => {
+            Text::AccountEmailUnconfirmed
+        }
         Some(Attempt::Unconfirmed(_)) => Text::AccountChangeUnconfirmed,
         Some(Attempt::NotSubmitted(Action::Email | Action::RequestProfileEmail)) => {
             Text::AccountEmailNotSent

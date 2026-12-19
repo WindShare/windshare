@@ -1,6 +1,7 @@
 package account
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,14 @@ import (
 	"syscall"
 	"testing"
 )
+
+func checkSubmittedChallenge(t *testing.T, req *http.Request, want Challenge) {
+	t.Helper()
+	var input struct{ Challenge string }
+	if err := json.NewDecoder(req.Body).Decode(&input); err != nil || input.Challenge != want.ID {
+		t.Fatal("verification must stay bound to the last locally confirmed delivery")
+	}
+}
 
 func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
 	for _, failure := range []struct {
@@ -36,10 +45,7 @@ func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
 					case "/v1/accounts/email", "/v1/accounts/profile/email":
 						return accountReply(t, failure.status, fault{Kind: failure.kind}), nil
 					}
-					var input struct{ Challenge string }
-					if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.Challenge != challenge.ID {
-						t.Fatal("failed resend lost the delivered code")
-					}
+					checkSubmittedChallenge(t, request, challenge)
 					if mode == "profile" {
 						return accountReply(t, http.StatusOK, Profile{Revision: 2, Email: address}), nil
 					}
@@ -71,6 +77,60 @@ func checkRefusedDeliveryAdvice(t *testing.T, service *Service, err error) {
 	receipt := ResolveCommandFailure(err, current)
 	if receipt.Attempt.Outcome != Rejected || receipt.Recovery != EnterEmailCode {
 		t.Fatalf("refused send lost previous delivery: %+v", receipt)
+	}
+}
+
+func TestResendRefusalAfterLostReplyCannotRestoreReplacedCode(t *testing.T) {
+	for _, tc := range []struct {
+		send, verify Operation
+		status       int
+		kind         string
+		code         FailureCode
+	}{
+		{CommandEmail, CommandVerify, http.StatusGatewayTimeout, "email_delivery_timeout", FailureEmailDeliveryTimeout},
+		{CommandRequestProfileEmail, CommandConfirmProfileEmail, http.StatusServiceUnavailable, "email_delivery_unavailable", FailureEmailDeliveryUnavailable},
+	} {
+		t.Run(string(tc.send), func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			original := profileDelivery(cfg, "original", 1)
+			owner := deliveryOwner(cfg, issued, tc.send)
+			cfg.Store = &MemoryStore{record: deliveredMail(tc.send, original).apply(owner)}
+			requests := 0
+			cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+				requests++
+				switch requests {
+				case 1:
+					// The authority committed the replacement, but its ID never reached this device.
+					return nil, context.DeadlineExceeded
+				case 2:
+					return accountReply(t, tc.status, fault{Kind: tc.kind}), nil
+				default:
+					checkSubmittedChallenge(t, req, original.Challenge)
+					if tc.verify == CommandVerify {
+						prompt := Challenge{Mode: emailChallenge, ExpiresAt: original.Challenge.ExpiresAt}
+						return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: prompt}), nil
+					}
+					return accountReply(t, http.StatusBadRequest, fault{Kind: "email_code_rejected"}), nil
+				}
+			})
+			service := testService(t, cfg)
+			check := func(op Operation, outcome RemoteOutcome, code FailureCode, advice RecoveryAction, count int) {
+				t.Helper()
+				err := retryDelivery(t.Context(), service, op, original)
+				current, _ := service.Snapshot()
+				got := ResolveCommandFailure(err, current)
+				if got.Attempt != (Attempt{op, outcome}) || got.Code != code || got.Recovery != advice || requests != count {
+					t.Fatalf("step %d: %+v, requests=%d", count, got, requests)
+				}
+			}
+			check(tc.send, Unconfirmed, FailureUnreachable, CheckDelivery, 1)
+			if tc.send == CommandEmail {
+				// One-shot commands share only the saved challenge.
+				service = testService(t, cfg)
+			}
+			check(tc.send, Rejected, tc.code, EnterEmailCode, 2)
+			check(tc.verify, Rejected, FailureEmailCodeRejected, RequestEmailCode, 3)
+		})
 	}
 }
 

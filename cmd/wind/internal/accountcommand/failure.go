@@ -18,9 +18,10 @@ type localMessage string
 func (message localMessage) Error() string { return string(message) }
 
 const (
-	requestCode  = "Run " + command.Name + " account email <address> to request a new code."
-	loginCommand = command.Name + " account login <username>"
-	checkAccount = "Run " + command.Name + " account status to check the active account."
+	requestCode   = "Run " + command.Name + " account email <address> to request a new code."
+	verifyCommand = command.Name + " account verify <code>"
+	loginCommand  = command.Name + " account login <username>"
+	checkAccount  = "Run " + command.Name + " account status to check the active account."
 )
 
 var failureMessages = map[account.FailureCode]string{
@@ -36,7 +37,7 @@ var failureMessages = map[account.FailureCode]string{
 	account.FailureInvalidEmail:              "Enter a valid email address.",
 	account.FailureUnsupportedEmail:          "This email domain is unsupported. Try another provider.",
 	account.FailureRegistrationUnavailable:   humanoutput.EmailRegistrationUnavailable,
-	account.FailureEmailDeliveryUnavailable:  "The verification email could not be sent. Try again later.",
+	account.FailureEmailDeliveryUnavailable:  "The verification email could not be sent.",
 	account.FailureEmailDeliveryTimeout:      "Sending timed out. Ignore any code from this request.",
 	account.FailureEmailCodeIncorrect:        "The code is incorrect.",
 	account.FailureEmailCodeRejected:         "The code is invalid or has expired.",
@@ -57,6 +58,9 @@ func outcomeMessage(attempt account.Attempt) string {
 		return ""
 	}
 	if attempt.Outcome == account.Unconfirmed {
+		if attempt.Operation == account.CommandEmail || attempt.Operation == account.CommandRequestProfileEmail {
+			return "Could not confirm whether the verification email was sent."
+		}
 		return "Could not confirm whether the request took effect."
 	}
 	if attempt.Outcome != account.Confirmed {
@@ -92,14 +96,6 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 		return withRecovery("Use the latest verification email.", snapshot.Recovery, snapshot.RetryAt)
 	}
 	message := describeFailure(receipt.Failure)
-	if receipt.Recovery == account.EnterEmailCode {
-		switch receipt.Code {
-		case account.FailureEmailDeliveryTimeout:
-			message = "The resend timed out. Use the previous code, even if another email arrives."
-		case account.FailureEmailDeliveryUnavailable:
-			message = "The new email could not be sent. You can still use the previous code."
-		}
-	}
 	if receipt.Effect == account.LoginNotSaved && !receipt.SelectionChanged {
 		message += " " + unsavedLoginMessage(snapshot)
 	}
@@ -113,6 +109,10 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 	}
 	if receipt.Recovery == account.RetryLater && receipt.RetryAfterSeconds > 0 {
 		return message + " Try again in " + formatDuration(receipt.RetryAfterSeconds) + "."
+	}
+	if receipt.Recovery == account.EnterEmailCode &&
+		(receipt.Code == account.FailureEmailDeliveryTimeout || receipt.Code == account.FailureEmailDeliveryUnavailable) {
+		return message + " Try your previous code with " + verifyCommand + "."
 	}
 	return withRecovery(message, receipt.Recovery, snapshot.RetryAt)
 }
@@ -140,10 +140,10 @@ var recoveryMessages = map[account.RecoveryAction]string{
 	account.CheckChange:        "Refresh the account and check the updated profile before trying again.",
 	account.CheckDevice:        "Run " + command.Name + " account refresh to check this device's access.",
 	account.RetryRevocation:    "Run " + command.Name + " account revoke <credential> again with the same credential ID. You do not need access to the other device.",
-	account.CheckDelivery:      "If you cannot use the code, request another with " + command.Name + " account email <address>.",
+	account.CheckDelivery:      "If you cannot use a previous code, request a new one with " + command.Name + " account email <address>.",
 	// A new CLI invocation cannot access this process's in-memory delivery.
 	account.UseSessionCode:      "After fixing storage, request a new code with " + command.Name + " account email <address>.",
-	account.EnterEmailCode:      "Enter the code with " + command.Name + " account verify <code>.",
+	account.EnterEmailCode:      "Enter the code with " + verifyCommand + ".",
 	account.RequestEmailCode:    requestCode,
 	account.CheckRegistration:   "Run " + command.Name + " account resume to check whether registration is complete.",
 	account.RestartRegistration: "Run " + command.Name + " account register again.",
