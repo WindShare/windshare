@@ -158,6 +158,32 @@ describe('PublicWallProjectionStore materialized snapshots and incremental ranki
     expect(updatedWall.topSupporters.some(e => e.id === whale.record.id)).toBe(false)
   })
 
+  it('keeps all recent donations but ranks equivalent names once across incremental writes and rebuilds', () => {
+    const { store, db } = createInMemoryWallStoreWithDb()
+    const names = ['Alice', 'Ａ\u034Flice', 'Ali\u2063ce', 'Bob', 'Carol']
+    for (const [index, displayName] of names.entries()) {
+      store.commitDonation({
+        provider: 'kofi',
+        externalId: String(index),
+        displayName,
+        amountMinor: 5000 - index * 500,
+        currency: 'USD',
+        minorDigits: 2,
+        message: null,
+        isPublic: true,
+        donatedAt: 100 + index,
+      }, 100 + index)
+    }
+    const incremental = store.getPublicWallSnapshot()
+    const wall = JSON.parse(incremental.json) as PublicWallResponse
+    expect(wall.entries.map(entry => entry.displayName)).toEqual(names.toReversed())
+    expect(wall.topSupporters.map(entry => entry.displayName)).toEqual(['Alice', 'Bob', 'Carol'])
+
+    // A cold deployment with old cached rules must compute the same winners from the stored names.
+    db.prepare("UPDATE public_wall_projection SET projection_fingerprint = 'old-rules'").run()
+    expect(createWallStoreFromDb(db).getPublicWallSnapshot()).toEqual(incremental)
+  })
+
   it('keeps wall_version and ETag stable on non-published writes and bumps only on published visibility changes', () => {
     const { store, db } = createInMemoryWallStoreWithDb()
     store.commitDonation({

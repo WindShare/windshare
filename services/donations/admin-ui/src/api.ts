@@ -152,7 +152,7 @@ function isDonationConfig(value: unknown): value is DonationConfig {
   return isPlainObject(value)
     && isFiniteNumber(value.minPublicCnyMinor)
     && isFiniteNumber(value.minPublicUsdMinor)
-    && typeof value.moderationEnabled === 'boolean'
+    && typeof value.requireManualReview === 'boolean'
     && typeof value.cryptoCheckoutPaused === 'boolean'
 }
 

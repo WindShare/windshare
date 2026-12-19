@@ -3,10 +3,11 @@ import {
   isKnownCurrency,
   type KnownCurrency,
   type PublicWallEntry,
-} from './model'
+} from '../model'
+import { normalizeWallTextForMatching } from './text'
 
 const MAX_RANKABLE_MINOR_DIGITS = 4
-const RANKING_RULE_VERSION = 1
+const RANKING_RULE_VERSION = 2
 
 // Fixed reference micro-USD per 1 major currency unit, used solely to establish a
 // stable cross-currency ordering for Top Supporters without rewriting original amounts.
@@ -32,7 +33,7 @@ function compareCodeUnitStrings(a: string, b: string): number {
 }
 
 // Canonical rule signature embedded into the persisted wall projection fingerprint so
-// FX-rate updates, newly added currencies, or limit changes trigger automatic rebuilds.
+// changes to name matching, FX rates, or the limit trigger automatic rebuilds.
 export const RANKING_RULE_SIGNATURE = [
   `v${RANKING_RULE_VERSION}`,
   `limit=${TOP_SUPPORTERS_LIMIT}`,
@@ -73,20 +74,17 @@ export function computeComparableUsdScore(
   return BigInt(amountMinor) * microUsdPerMajor * scale
 }
 
-export function normalizeDonorDedupKey(displayName: string): string {
-  return displayName.normalize('NFKC').trim().toLowerCase()
+export function normalizeSupporterNameKey(displayName: string | null): string | null {
+  if (displayName === null) return null
+  // Names render with collapsed spaces. Old records may contain only invisible characters.
+  const key = normalizeWallTextForMatching(displayName).replace(/\s+/g, ' ').toLowerCase()
+  return key.length === 0 ? null : key
 }
 
 interface ScoredSupporter<T extends RankableSupporterEntry> {
   readonly entry: T
   readonly score: bigint
-  readonly dedupKey: string | null
-}
-
-function extractNamedDedupKey(displayName: string | null): string | null {
-  if (displayName === null) return null
-  const dedupKey = normalizeDonorDedupKey(displayName)
-  return dedupKey.length > 0 ? dedupKey : null
+  readonly nameKey: string | null
 }
 
 function compareScoredSupporters<T extends RankableSupporterEntry>(
@@ -103,10 +101,8 @@ function compareScoredSupporters<T extends RankableSupporterEntry>(
   return a.entry.id < b.entry.id ? -1 : 1
 }
 
-// Single-pass bounded Top-K accumulator with named-donor deduplication.
-// Because deduplication keeps each named donor's highest single donation (never summing),
-// once K distinct-key (or anonymous) entries outrank a candidate, that candidate can never
-// enter Top-K regardless of what entries arrive later.
+// The highest single donation represents each display name. Once K distinct names or
+// anonymous entries outrank a candidate, later donations can never bring it back into Top-K.
 export class TopSupportersAccumulator<T extends RankableSupporterEntry = PublicWallEntry> {
   private readonly limit: number
   private readonly best: ScoredSupporter<T>[] = []
@@ -125,7 +121,7 @@ export class TopSupportersAccumulator<T extends RankableSupporterEntry = PublicW
     this.insertCandidate({
       entry,
       score,
-      dedupKey: extractNamedDedupKey(entry.displayName),
+      nameKey: normalizeSupporterNameKey(entry.displayName),
     })
   }
 
@@ -134,8 +130,8 @@ export class TopSupportersAccumulator<T extends RankableSupporterEntry = PublicW
   }
 
   private insertCandidate(candidate: ScoredSupporter<T>): void {
-    if (candidate.dedupKey !== null) {
-      const existingIndex = this.best.findIndex(item => item.dedupKey === candidate.dedupKey)
+    if (candidate.nameKey !== null) {
+      const existingIndex = this.best.findIndex(item => item.nameKey === candidate.nameKey)
       if (existingIndex !== -1) {
         const existing = this.best[existingIndex]
         if (existing !== undefined && compareScoredSupporters(candidate, existing) < 0) {

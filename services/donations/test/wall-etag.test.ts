@@ -58,7 +58,7 @@ describe('public wall strong ETag representation binding', () => {
     expect(coldStarted.json).toBe(afterCommit.json)
 
     // Config updates do not change the public wall representation or ETag.
-    store.patchConfig({ moderationEnabled: true })
+    store.patchConfig({ requireManualReview: true })
     expect(store.getPublicWallSnapshot().etag).toBe(afterCommit.etag)
     expect(createWallStoreFromDb(db).getPublicWallSnapshot().etag).toBe(afterCommit.etag)
   })

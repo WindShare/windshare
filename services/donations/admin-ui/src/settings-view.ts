@@ -8,7 +8,7 @@ import type { CopyCatalog } from './locales'
 export interface SettingsDraft {
   readonly cnyText: string
   readonly usdText: string
-  readonly moderationEnabled: boolean
+  readonly requireManualReview: boolean
   readonly cryptoCheckoutPaused: boolean
 }
 
@@ -36,7 +36,7 @@ export function configToDraft(config: DonationConfig): SettingsDraft {
   return {
     cnyText: formatMinorDecimal(config.minPublicCnyMinor, 2),
     usdText: formatMinorDecimal(config.minPublicUsdMinor, 2),
-    moderationEnabled: config.moderationEnabled,
+    requireManualReview: config.requireManualReview,
     cryptoCheckoutPaused: config.cryptoCheckoutPaused,
   }
 }
@@ -54,7 +54,7 @@ export function buildConfigPatch(
   const patch: {
     minPublicCnyMinor?: number
     minPublicUsdMinor?: number
-    moderationEnabled?: boolean
+    requireManualReview?: boolean
     cryptoCheckoutPaused?: boolean
   } = {}
   let dirty = false
@@ -67,8 +67,8 @@ export function buildConfigPatch(
     patch.minPublicUsdMinor = usdMinor
     dirty = true
   }
-  if (draft.moderationEnabled !== saved.moderationEnabled) {
-    patch.moderationEnabled = draft.moderationEnabled
+  if (draft.requireManualReview !== saved.requireManualReview) {
+    patch.requireManualReview = draft.requireManualReview
     dirty = true
   }
   if (draft.cryptoCheckoutPaused !== saved.cryptoCheckoutPaused) {
@@ -160,7 +160,7 @@ export function createSettingsView(
     callbacks.onDraftChange({
       cnyText: cnyField.input.value,
       usdText: usdField.input.value,
-      moderationEnabled: moderationRow.input.checked,
+      requireManualReview: moderationRow.input.checked,
       cryptoCheckoutPaused: cryptoRow.input.checked,
     })
   }
@@ -242,9 +242,9 @@ export function createSettingsView(
     usdField.error.hidden = !usdInvalid
 
     moderationRow.title.textContent = t.moderationLabel
-    moderationRow.input.checked = draft.moderationEnabled
-    moderationRow.badge.className = draft.moderationEnabled ? 'badge warning' : 'badge'
-    moderationRow.badge.textContent = draft.moderationEnabled ? t.switchOn : t.switchOff
+    moderationRow.input.checked = draft.requireManualReview
+    moderationRow.badge.className = draft.requireManualReview ? 'badge warning' : 'badge'
+    moderationRow.badge.textContent = draft.requireManualReview ? t.switchOn : t.switchOff
 
     cryptoRow.title.textContent = t.cryptoPauseLabel
     cryptoRow.input.checked = draft.cryptoCheckoutPaused

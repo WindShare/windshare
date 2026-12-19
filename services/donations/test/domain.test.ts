@@ -22,9 +22,6 @@ import {
 } from '../src/providers'
 import { handleWorkerFetch } from '../src/router'
 import {
-  containsContactPii,
-  containsExternalUrl,
-  determineInitialVisibility,
   formatUsdMinorForInvoice,
   parseCryptoUsdAmount,
   parseFixedPointAmount,
@@ -46,6 +43,8 @@ import {
   verifyKofiWebhookToken,
   verifyNowPaymentsIpn,
 } from '../src/verify'
+import { wallTextReviewReason } from '../src/wall/text'
+import { determineInitialVisibility } from '../src/wall/visibility'
 import { computePublicWallEtag, matchesIfNoneMatch } from '../src/wall-store'
 import {
   createInMemoryWallStore,
@@ -125,16 +124,16 @@ describe('sanitization, fixed-point money, and visibility classification', () =>
   })
 
   it('detects external URLs and contact PII without flagging normal blessings', () => {
-    expect(containsExternalUrl('Check https://spam.example now')).toBe(true)
-    expect(containsExternalUrl('Visit www.casino.example')).toBe(true)
-    expect(containsExternalUrl('Join t.me/promo_channel')).toBe(true)
-    expect(containsExternalUrl('Thanks for building WindShare v1.0!')).toBe(false)
+    expect(wallTextReviewReason(null, 'Check https://spam.example now')).toBe('url_detected')
+    expect(wallTextReviewReason(null, 'Visit www.casino.example')).toBe('url_detected')
+    expect(wallTextReviewReason(null, 'Join t.me/promo_channel')).toBe('url_detected')
+    expect(wallTextReviewReason(null, 'Thanks for building WindShare v1.0!')).toBeNull()
 
-    expect(containsContactPii('Contact me at alice@example.com')).toBe(true)
-    expect(containsContactPii('我的手机 13812345678 请联系')).toBe(true)
-    expect(containsContactPii('Phone 138-1234-5678')).toBe(true)
-    expect(containsContactPii('Order 20261121138123456789')).toBe(false)
-    expect(containsContactPii('Keep up the great work!')).toBe(false)
+    expect(wallTextReviewReason(null, 'Contact me at alice@example.com')).toBe('pii_detected')
+    expect(wallTextReviewReason(null, '我的手机 13812345678 请联系')).toBe('pii_detected')
+    expect(wallTextReviewReason(null, 'Phone 138-1234-5678')).toBe('pii_detected')
+    expect(wallTextReviewReason(null, 'Order 20261121138123456789')).toBeNull()
+    expect(wallTextReviewReason(null, 'Keep up the great work!')).toBeNull()
   })
 
   it('classifies initial visibility with strict precedence', () => {
@@ -191,7 +190,7 @@ describe('sanitization, fixed-point money, and visibility classification', () =>
       displayName: 'Carol',
       message: 'Love it!',
       isPublic: true,
-      config: { ...config, moderationEnabled: true },
+      config: { ...config, requireManualReview: true },
     })).toEqual({ kind: 'pending_review', reason: 'moderation_mode' })
 
     expect(determineInitialVisibility({
@@ -594,11 +593,11 @@ describe('WallStore SQLite persistence, caching, rate limiting, and pagination',
     const afterFirst = store.getPublicWallSnapshot()
     expect(afterFirst.version).toBe(1)
     expect(afterFirst.etag).toBe(computePublicWallEtag(1, afterFirst.json))
-    expect(JSON.parse(afterFirst.json)).not.toHaveProperty('moderationEnabled')
+    expect(JSON.parse(afterFirst.json)).not.toHaveProperty('requireManualReview')
 
-    store.patchConfig({ moderationEnabled: true })
+    store.patchConfig({ requireManualReview: true })
     expect(store.getPublicWallSnapshot().etag).toBe(afterFirst.etag)
-    store.patchConfig({ moderationEnabled: false })
+    store.patchConfig({ requireManualReview: false })
 
     for (let i = 2; i <= PUBLIC_WALL_LIMIT + 5; i += 1) {
       store.commitDonation({

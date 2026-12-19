@@ -80,7 +80,7 @@ function logCommitResult(result: CommitDonationResult): void {
     externalId: result.record.externalId,
     currency: result.record.currency,
     amountMinor: result.record.amountMinor,
-    visibility: result.record.visibility.kind,
+    visibility: result.record.visibility,
     outcome: result.outcome,
     ...(result.outcome === 'redacted_private'
       ? { previousVisibility: result.previousVisibility }

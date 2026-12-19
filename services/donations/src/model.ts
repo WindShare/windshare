@@ -147,16 +147,11 @@ export interface CreateAdminSessionInput {
 export interface DonationConfig {
   readonly minPublicCnyMinor: number
   readonly minPublicUsdMinor: number
-  readonly moderationEnabled: boolean
+  readonly requireManualReview: boolean
   readonly cryptoCheckoutPaused: boolean
 }
 
-export interface AdminConfigPatch {
-  readonly minPublicCnyMinor?: number
-  readonly minPublicUsdMinor?: number
-  readonly moderationEnabled?: boolean
-  readonly cryptoCheckoutPaused?: boolean
-}
+export type AdminConfigPatch = Partial<DonationConfig>
 
 export type AdminVisibilityCommand =
   | { readonly action: 'approve' }
@@ -286,7 +281,7 @@ export function defaultDonationConfig(): DonationConfig {
   return {
     minPublicCnyMinor: MIN_PUBLIC_CNY_MINOR,
     minPublicUsdMinor: MIN_PUBLIC_USD_MINOR,
-    moderationEnabled: false,
+    requireManualReview: false,
     cryptoCheckoutPaused: false,
   }
 }

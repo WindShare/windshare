@@ -30,6 +30,12 @@ function parseManualProvider(raw: unknown): DonationProvider | null {
     : null
 }
 
+function parseManualExternalId(raw: unknown) {
+  // Join controls can shape donor text. In transaction IDs they must not split the same order.
+  const id = typeof raw === 'string' ? raw.replace(/\p{Join_Control}/gu, '') : raw
+  return parseOptionalBoundedText(id, MAX_MANUAL_EXTERNAL_ID_CODEPOINTS)
+}
+
 function parseOptionalDonatedAt(
   raw: unknown,
 ): { readonly ok: true; readonly value: number | null } | { readonly ok: false } {
@@ -71,7 +77,7 @@ export function parseManualDonationInput(
 
   const displayName = parseOptionalBoundedText(data.displayName, MAX_DISPLAY_NAME_CODEPOINTS)
   const message = parseOptionalBoundedText(data.message, MAX_MESSAGE_CODEPOINTS)
-  const externalId = parseOptionalBoundedText(data.externalId, MAX_MANUAL_EXTERNAL_ID_CODEPOINTS)
+  const externalId = parseManualExternalId(data.externalId)
   const donatedAt = parseOptionalDonatedAt(data.donatedAt)
   if (!displayName.ok || !message.ok || !externalId.ok || !donatedAt.ok) {
     return { ok: false, code: 'invalid_manual_donation' }

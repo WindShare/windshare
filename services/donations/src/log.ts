@@ -3,6 +3,7 @@ import type {
   CommitDonationOutcome,
   DonationProvider,
   NonPrivateVisibilityKind,
+  WallVisibility,
 } from './model'
 import type { RequestSourceRejectionReason } from './source'
 
@@ -145,7 +146,7 @@ export function logDonationCommitted(fields: {
   readonly externalId: string
   readonly currency: string
   readonly amountMinor: number
-  readonly visibility: string
+  readonly visibility: WallVisibility
   readonly outcome: CommitDonationOutcome
   readonly previousVisibility?: NonPrivateVisibilityKind
 }): void {
@@ -155,8 +156,11 @@ export function logDonationCommitted(fields: {
     external_id: fields.externalId,
     currency: fields.currency,
     amount_minor: fields.amountMinor,
-    visibility: fields.visibility,
+    visibility: fields.visibility.kind,
     outcome: fields.outcome,
+  }
+  if (fields.visibility.kind === 'pending_review') {
+    payload.review_reason = fields.visibility.reason
   }
   if (fields.previousVisibility !== undefined) {
     payload.previous_visibility = fields.previousVisibility
@@ -247,8 +251,8 @@ export function logAdminConfigUpdated(patch: AdminConfigPatch): void {
   if (patch.minPublicUsdMinor !== undefined) {
     fields.min_public_usd_minor = patch.minPublicUsdMinor
   }
-  if (patch.moderationEnabled !== undefined) {
-    fields.moderation_enabled = patch.moderationEnabled
+  if (patch.requireManualReview !== undefined) {
+    fields.require_manual_review = patch.requireManualReview
   }
   if (patch.cryptoCheckoutPaused !== undefined) {
     fields.crypto_checkout_paused = patch.cryptoCheckoutPaused

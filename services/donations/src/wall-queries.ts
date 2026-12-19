@@ -13,7 +13,7 @@ import {
   type VisibilityKind,
   type WallVisibility,
 } from './model'
-import type { RankableSupporterEntry } from './ranking'
+import type { RankableSupporterEntry } from './wall/ranking'
 
 const DEFAULT_ADMIN_PAGE_LIMIT = 50
 const MAX_ADMIN_PAGE_LIMIT = 100

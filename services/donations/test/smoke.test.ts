@@ -15,9 +15,6 @@ import {
 } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
 import {
-  containsContactPii,
-  containsExternalUrl,
-  determineInitialVisibility,
   parseFixedPointAmount,
   parseOptionalBoundedText,
   sanitizeAndTruncatePlainText,
@@ -30,6 +27,8 @@ import {
   hmacSha512Hex,
   md5Hex,
 } from '../src/verify'
+import { wallTextReviewReason } from '../src/wall/text'
+import { determineInitialVisibility } from '../src/wall/visibility'
 import { computePublicWallEtag } from '../src/wall-store'
 import { createUnreachableSuperShareNamespace } from './wall-harness'
 
@@ -123,11 +122,11 @@ describe('donations worker scaffold', () => {
     expect(bidiPhone).toBe('13812345678')
     expect(separatorPhone).toBe('138 1234 5678')
 
-    expect(containsExternalUrl(bidiUrl)).toBe(true)
-    expect(containsExternalUrl(softHyphenUrl)).toBe(true)
-    expect(containsContactPii(bidiEmail)).toBe(true)
-    expect(containsContactPii(bidiPhone)).toBe(true)
-    expect(containsContactPii(separatorPhone)).toBe(true)
+    expect(wallTextReviewReason(null, bidiUrl)).toBe('url_detected')
+    expect(wallTextReviewReason(null, softHyphenUrl)).toBe('url_detected')
+    expect(wallTextReviewReason(null, bidiEmail)).toBe('pii_detected')
+    expect(wallTextReviewReason(null, bidiPhone)).toBe('pii_detected')
+    expect(wallTextReviewReason(null, separatorPhone)).toBe('pii_detected')
 
     const config = defaultDonationConfig()
     expect(determineInitialVisibility({

@@ -217,7 +217,7 @@ function parseConfigPatch(data: Record<string, unknown>): AdminConfigPatch | nul
   const patch: {
     minPublicCnyMinor?: number
     minPublicUsdMinor?: number
-    moderationEnabled?: boolean
+    requireManualReview?: boolean
     cryptoCheckoutPaused?: boolean
   } = {}
   let changed = false
@@ -234,9 +234,9 @@ function parseConfigPatch(data: Record<string, unknown>): AdminConfigPatch | nul
     patch.minPublicUsdMinor = parsed
     changed = true
   }
-  if ('moderationEnabled' in data) {
-    if (typeof data.moderationEnabled !== 'boolean') return null
-    patch.moderationEnabled = data.moderationEnabled
+  if ('requireManualReview' in data) {
+    if (typeof data.requireManualReview !== 'boolean') return null
+    patch.requireManualReview = data.requireManualReview
     changed = true
   }
   if ('cryptoCheckoutPaused' in data) {

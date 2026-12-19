@@ -608,7 +608,7 @@ describe('windshare-donations Worker + SQLite DO HTTP integration', () => {
         'X-CSRF-Token': loginData.csrfToken,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ cryptoCheckoutPaused: true, moderationEnabled: true }),
+      body: JSON.stringify({ cryptoCheckoutPaused: true, requireManualReview: true }),
     })
     expect(patchRes.status).toBe(200)
 

@@ -15,9 +15,9 @@ import {
   REFERENCE_MICRO_USD_PER_MAJOR,
   TopSupportersAccumulator,
   computeComparableUsdScore,
-  normalizeDonorDedupKey,
+  normalizeSupporterNameKey,
   selectTopSupporters,
-} from '../src/ranking'
+} from '../src/wall/ranking'
 import { computePublicWallProjectionFingerprint } from '../src/wall-projection'
 import { createInMemoryWallStore } from './wall-harness'
 
@@ -72,10 +72,10 @@ describe('top supporters ranking semantics', () => {
   })
 
   it('deduplicates named supporters by NFKC case-insensitive key keeping highest single order while keeping anonymous independent', () => {
-    expect(normalizeDonorDedupKey('  Ａｌｉｃｅ  ')).toBe('alice')
+    expect(normalizeSupporterNameKey('  Ａｌｉｃｅ  ')).toBe('alice')
 
     const entries: PublicWallEntry[] = [
-      // Same person with case + full-width variants: keep only $200, never sum to $350.
+      // Case and width variants represent the same name. Keep only $200, never sum to $350.
       makeEntry({ id: 'alice-small', displayName: 'alice', amountMinor: 15_000, currency: 'USD', donatedAt: 100 }),
       makeEntry({ id: 'alice-big', displayName: 'Ａｌｉｃｅ', amountMinor: 20_000, currency: 'USD', donatedAt: 200 }),
       // Earlier tie at $200 wins over later $200.
@@ -92,6 +92,21 @@ describe('top supporters ranking semantics', () => {
 
     const top5 = selectTopSupporters(entries, 5)
     expect(top5.map(e => e.id)).toEqual(['bob-earlier', 'alice-big', 'anon-1', 'anon-2'])
+  })
+
+  it('groups equivalent display names without changing the winning entry or folding visible diacritics', () => {
+    const winner = makeEntry({ id: 'winner', displayName: 'Ａｌ\u2061ｉｃｅ', amountMinor: 4000 })
+    const other = makeEntry({ id: 'other', displayName: 'Álice' })
+    const top = selectTopSupporters([
+      makeEntry({ id: 'first', displayName: 'Alice', amountMinor: 3000 }),
+      winner,
+      makeEntry({ id: 'last', displayName: 'A\u034Flice\u2064', amountMinor: 2000 }),
+      other,
+    ])
+    expect(top).toEqual([winner, other])
+    expect(normalizeSupporterNameKey('Ada \u2062  Lovelace')).toBe('ada lovelace')
+    expect(normalizeSupporterNameKey('\u2063\u034F')).toBeNull()
+    expect(normalizeSupporterNameKey('A\u034F\u0301lice')).toBe(normalizeSupporterNameKey('Álice'))
   })
 
   it('breaks exact amount and timestamp ties deterministically by id ASC', () => {
@@ -122,8 +137,8 @@ describe('top supporters ranking semantics', () => {
       const seenNamed = new Set<string>()
       const result: PublicWallEntry[] = []
       for (const { entry } of scored) {
-        const key = entry.displayName === null ? '' : normalizeDonorDedupKey(entry.displayName)
-        if (key.length > 0) {
+        const key = normalizeSupporterNameKey(entry.displayName)
+        if (key !== null) {
           if (seenNamed.has(key)) continue
           seenNamed.add(key)
         }
@@ -270,6 +285,19 @@ describe('WallStore long-term Top 3 persistence and manual donations', () => {
       'Founding Patron',
       'Recent 10',
     ])
+  })
+
+  it('keeps joining marks in public text without changing manual transaction identity', () => {
+    expect(parseManualDonationInput({
+      amount: '10',
+      currency: 'USD',
+      externalId: '0xabc\u200D123',
+      displayName: '👩‍💻',
+      message: '👨‍👩‍👧‍👦',
+    })).toMatchObject({
+      ok: true,
+      input: { externalId: '0xabc123', displayName: '👩‍💻', message: '👨‍👩‍👧‍👦' },
+    })
   })
 
   it('validates manual donation payloads strictly', () => {

@@ -2,10 +2,9 @@ import { randomBytes } from 'node:crypto'
 import {
   ADMIN_SESSION_TTL_SECONDS,
   CRYPTO_INTENT_TTL_SECONDS,
-  MIN_PUBLIC_CNY_MINOR,
-  MIN_PUBLIC_USD_MINOR,
   applyVisibilityCommand,
   clampDonatedAt,
+  defaultDonationConfig,
   encodeAdminCursor,
   type AdminConfigPatch,
   type AdminDonationsCursor,
@@ -30,7 +29,7 @@ import {
 } from './model'
 import { firstRow, type SqlStoragePort } from './sqlite'
 import { consumeRateLimitInTx, type RateLimitDecision, type RateLimitScope } from './rate-limit'
-import { determineInitialVisibility } from './sanitize'
+import { determineInitialVisibility } from './wall/visibility'
 import {
   PublicWallProjectionStore,
   commitResultToPublicWallDelta,
@@ -110,6 +109,7 @@ export class WallStore {
       for (const statement of WALL_SCHEMA_STATEMENTS) {
         this.sql.exec(statement)
       }
+      const defaults = defaultDonationConfig()
       this.sql.exec(
         `INSERT OR IGNORE INTO donation_config (
           singleton_id,
@@ -118,9 +118,11 @@ export class WallStore {
           moderation_enabled,
           crypto_checkout_paused,
           wall_version
-        ) VALUES (1, ?, ?, 0, 0, 0)`,
-        MIN_PUBLIC_CNY_MINOR,
-        MIN_PUBLIC_USD_MINOR,
+        ) VALUES (1, ?, ?, ?, ?, 0)`,
+        defaults.minPublicCnyMinor,
+        defaults.minPublicUsdMinor,
+        Number(defaults.requireManualReview),
+        Number(defaults.cryptoCheckoutPaused),
       )
       this.wallProjection.seedEmptyProjectionInTx()
     })
@@ -139,7 +141,7 @@ export class WallStore {
       config: {
         minPublicCnyMinor: Number(row.min_public_cny_minor),
         minPublicUsdMinor: Number(row.min_public_usd_minor),
-        moderationEnabled: Number(row.moderation_enabled) === 1,
+        requireManualReview: Number(row.moderation_enabled) === 1,
         cryptoCheckoutPaused: Number(row.crypto_checkout_paused) === 1,
       },
       wallVersion: Number(row.wall_version),
@@ -156,7 +158,7 @@ export class WallStore {
       const next: DonationConfig = {
         minPublicCnyMinor: patch.minPublicCnyMinor ?? config.minPublicCnyMinor,
         minPublicUsdMinor: patch.minPublicUsdMinor ?? config.minPublicUsdMinor,
-        moderationEnabled: patch.moderationEnabled ?? config.moderationEnabled,
+        requireManualReview: patch.requireManualReview ?? config.requireManualReview,
         cryptoCheckoutPaused: patch.cryptoCheckoutPaused ?? config.cryptoCheckoutPaused,
       }
       // Config governs future intake and checkout admission only; it is not projected into the public wall.
@@ -169,7 +171,7 @@ export class WallStore {
          WHERE singleton_id = 1`,
         next.minPublicCnyMinor,
         next.minPublicUsdMinor,
-        next.moderationEnabled ? 1 : 0,
+        next.requireManualReview ? 1 : 0,
         next.cryptoCheckoutPaused ? 1 : 0,
       )
       return next

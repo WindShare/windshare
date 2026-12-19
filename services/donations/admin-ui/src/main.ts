@@ -209,7 +209,7 @@ class DonationsAdminApp {
       activeTab: this.state.activeTab,
       pendingCount: this.state.counts.pending_review,
       settingsAttention:
-        this.state.config.moderationEnabled || this.state.config.cryptoCheckoutPaused,
+        this.state.config.requireManualReview || this.state.config.cryptoCheckoutPaused,
       afdianSyncConfigured: this.state.afdianSyncConfigured,
       syncing: this.state.activeTab === 'donations' && this.state.syncingAfdian,
       refreshing: this.activeTabRefreshing(),

@@ -23,6 +23,17 @@ async function blockedSpecifiers(
   return specifiers.filter((_, index) => blockedLines.has(index * 2 + 1))
 }
 
+describe('ESLint wall policy import boundary', () => {
+  it('keeps both root and nested domain modules independent of the worker runtime', async () => {
+    const eslint = new ESLint({ cwd: SERVICE_ROOT })
+    for (const [file, prefix] of [['src/sanitize.ts', './'], ['src/wall/visibility.ts', '../']] as const) {
+      const blocked = ['cloudflare:workers', ...['worker', 'router', 'wall-do', 'admin/routes', 'supershare/codes-do']
+        .map(name => prefix + name)]
+      expect(await blockedSpecifiers(eslint, file, [...blocked, prefix + 'model'])).toEqual(blocked)
+    }
+  })
+})
+
 describe('ESLint admin-ui import boundary', () => {
   it('allows only src/model imports and blocks server modules at every nesting depth', async () => {
     const eslint = new ESLint({ cwd: SERVICE_ROOT })
