@@ -12,6 +12,16 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use windshare_relay_access::AccountId;
 
+// Once an email proof is consumed or pruned, its stale answers must remain
+// distinguishable from rejected stateless work. Work IDs are unpadded base64url.
+const REGISTRATION_EMAIL_ID_PREFIX: &str = "email.";
+
+impl Answer<'_> {
+    pub(crate) fn is_registration_email(self) -> bool {
+        self.id.starts_with(REGISTRATION_EMAIL_ID_PREFIX)
+    }
+}
+
 const MAX_ATTEMPTS: u8 = 5;
 const DELIVERY_REVISION_KEY: &str = "email-delivery-revision";
 const EMAIL_CODE_MODULUS: u128 = 1_000_000;
@@ -33,14 +43,16 @@ const EMAIL_GLOBAL_RATE: Rate = Rate {
 };
 
 pub enum EmailOwner {
-    Registration(RegistrationAttempt),
+    Registration(crate::registration::delivery::RegistrationSend),
     Account(AccountId),
+    PublicTest(u64),
 }
 
 impl EmailOwner {
-    fn key(&self) -> String {
+    pub(crate) fn key(&self) -> String {
         match self {
-            Self::Registration(attempt) => key(REGISTRATION_EMAIL_PREFIX, attempt.digest()),
+            Self::Registration(send) => key(REGISTRATION_EMAIL_PREFIX, send.attempt.digest()),
+            Self::PublicTest(generation) => key("public-mail-test", &generation.to_be_bytes()),
             Self::Account(id) => account_email_key(id),
         }
     }
@@ -49,6 +61,7 @@ impl EmailOwner {
         match self {
             Self::Registration(_) => "registration",
             Self::Account(_) => "account",
+            Self::PublicTest(_) => "public_mail_test",
         }
     }
 }
@@ -118,6 +131,7 @@ impl AcceptedEmail {
 
 pub struct EmailDelivery {
     owner: EmailOwner,
+    pub(crate) mail_generation: u64,
     id: String,
     expires_at: u64,
     mailbox: EmailRecipient,
@@ -138,7 +152,16 @@ impl EmailDelivery {
     /// # Errors
     /// Propagates errors while pruning expired proofs or saving the delivered proof.
     pub fn accepted(self, store: &mut impl Store, now: u64) -> Result<Challenge> {
-        if matches!(self.owner, EmailOwner::Registration(_)) {
+        if matches!(self.owner, EmailOwner::PublicTest(_)) {
+            // A test still in flight during a configuration failure cannot clear it.
+            anyhow::ensure!(
+                crate::governance::public_mail::is_current(store, self.mail_generation)?,
+                Fault::EmailCodeRejected
+            );
+        }
+        if let EmailOwner::Registration(send) = &self.owner {
+            // An earlier code may have recovered this device during a resend.
+            anyhow::ensure!(!send.attempt.is_issued(store)?, Fault::RegistrationIssued);
             store.prune_registration_emails(now)?;
         }
         // Provider calls can finish out of order. Allocate in the same transaction
@@ -174,6 +197,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         source: &str,
         owner: EmailOwner,
         address: &Mailbox,
+        mail_generation: u64,
     ) -> Result<EmailDelivery> {
         let source_limit = (
             "email-source",
@@ -187,7 +211,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         );
         let global_limit = ("email-global", ThrottleTarget::Global, EMAIL_GLOBAL_RATE);
         match &owner {
-            EmailOwner::Registration(_) => {
+            EmailOwner::Registration(_) | EmailOwner::PublicTest(_) => {
                 self.throttle_all([source_limit, recipient_limit, global_limit])?;
             }
             EmailOwner::Account(id) => {
@@ -206,9 +230,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
             "{:06}",
             u128::from_be_bytes(self.environment.random::<16>()?) % EMAIL_CODE_MODULUS
         );
+        let mut id = URL_SAFE_NO_PAD.encode(self.environment.random::<32>()?);
+        if matches!(owner, EmailOwner::Registration(_)) {
+            id.insert_str(0, REGISTRATION_EMAIL_ID_PREFIX);
+        }
         let delivery = EmailDelivery {
             owner,
-            id: URL_SAFE_NO_PAD.encode(self.environment.random::<32>()?),
+            mail_generation,
+            id,
             expires_at: self.environment.now() + CHALLENGE_SECONDS,
             mailbox: EmailRecipient {
                 address: address.as_str().into(),
@@ -224,16 +253,26 @@ impl<R: Store, E: Environment> Authority<R, E> {
         Ok(delivery)
     }
 
+    pub(crate) fn live_registration_email(
+        &self,
+        attempt: RegistrationAttempt,
+        now: u64,
+    ) -> Result<Option<Challenge>> {
+        Ok(load::<EmailProof>(
+            &self.store,
+            &key(REGISTRATION_EMAIL_PREFIX, attempt.digest()),
+        )?
+        .filter(|proof| proof.live(now))
+        .map(EmailProof::into_challenge))
+    }
+
     pub(crate) fn check_registration_email(
         &mut self,
         attempt: RegistrationAttempt,
-        answer: Option<Answer<'_>>,
+        answer: Answer<'_>,
     ) -> Result<EmailCheck> {
-        let Some(answer) = answer else {
-            return Ok(EmailCheck::Unavailable);
-        };
         self.check_proof(
-            EmailOwner::Registration(attempt).key(),
+            key(REGISTRATION_EMAIL_PREFIX, attempt.digest()),
             answer.solution,
             |proof| proof.id == answer.id,
         )
@@ -241,12 +280,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
 
     pub(crate) fn verify_mailbox(
         &mut self,
-        account: AccountId,
+        owner: &EmailOwner,
         address: &str,
         id: &str,
         code: &str,
     ) -> Result<()> {
-        let checked = self.check_proof(account_email_key(&account), code, |proof| {
+        let checked = self.check_proof(owner.key(), code, |proof| {
             proof.id == id && proof.mailbox.address == address
         })?;
         let proof = match checked {

@@ -90,12 +90,15 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(missingCookie.value.reason, 'administrator_session');
   const consoleState = (await call('/v1/admin/console', undefined, { admin: true, method: 'GET' })).value;
   assert.equal(consoleState.username, administrator.username);
+  assert.equal(consoleState.activity.total.requests, 0, 'operator activity must not count as API traffic');
+  assert.equal(consoleState.activity.window_seconds, 900);
+  assert.ok(consoleState.activity.covered_seconds < consoleState.activity.window_seconds);
   assert.deepEqual(consoleState.blocks, { version: 0, shares: [], accounts: [] });
   assert.equal(consoleState.restrictions, undefined);
   await call('/v1/admin/settings', { registration: 'automatic' }, { admin: true, method: 'PATCH' });
   const secret = randomBytes(32).toString('base64url');
-  const first = (await call('/v1/accounts', { client_secret: secret })).value;
-  const repeated = (await call('/v1/accounts', { client_secret: secret })).value;
+  const first = (await call('/v1/accounts', { intent: 'apply', client_secret: secret })).value;
+  const repeated = (await call('/v1/accounts', { intent: 'apply', client_secret: secret })).value;
   assert.deepEqual(repeated.account, first.account);
   assert.deepEqual(repeated.credential, first.credential);
   const refreshed = (await call('/v1/accounts/ticket', {}, { secret })).value;
@@ -162,7 +165,12 @@ test('the local Worker preserves account and node policy across signed reports a
   const encodedNodeKey = Buffer.from(node).toString('base64url');
   await call(nodesEndpoint, undefined, { method: 'GET', status: 403 });
   const { value: fleet } = await call(nodesEndpoint, undefined, adminGet);
-  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'directory', 'entries', 'next_cursor']);
+  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'activity', 'directory', 'entries', 'next_cursor']);
+  assert.equal(fleet.activity.accounts_created, 1, 'a registration retry must not count twice');
+  assert.equal(fleet.activity.total.requests, 6);
+  assert.deepEqual(Object.fromEntries(fleet.activity.services.map(row => [row.service, row.requests])), {
+    registration: 2, login: 1, tickets: 1, accounts: 1, devices: 0, nodes: 1,
+  });
   assert.equal(fleet.account_count, consoleState.account_count + 1);
   assert(fleet.directory.keys.includes(encodedNodeKey));
   assert.deepEqual(fleet.entries.find(entry => entry.spec.node_key === encodedNodeKey).report.load, initialLoad);
@@ -185,6 +193,7 @@ test('the local Worker preserves account and node policy across signed reports a
   const { value: nextNodes } = await call(nodesEndpoint + '?after=' + encodedNodeKey, undefined, adminGet);
   assert(!nextNodes.entries.some(item => Buffer.from(item.key).equals(Buffer.from(node))));
   assert.equal(nextNodes.directory, undefined);
+  assert.equal(nextNodes.activity, undefined);
   await call(nodesEndpoint + '?after=invalid', undefined, { ...adminGet, status: 400 });
   const { value: missingNode } = await call(nodesEndpoint + '/' + Buffer.from(randomBytes(32)).toString('base64url'),
     undefined, { ...adminGet, status: 404 });

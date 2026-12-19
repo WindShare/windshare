@@ -79,6 +79,9 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 			switch snapshot.State {
 			case account.RegistrationRequired, account.EmailRequired:
 				detail = accountcommand.Describe(snapshot)
+			case account.RegistrationPaused:
+				runtime.StageCommandFailure(ExitNetwork, engine.Failure{Code: engine.FailureAccountRegistrationPaused})
+				return ExitNetwork
 			case account.StorageError:
 				detail = accountcommand.Describe(snapshot) + " Alternatively, " + humanoutput.ConfigureRelaysGuidance + "."
 				runtime.StageCommandFailureWithOverride(ExitFailure, engine.Failure{Code: engine.FailureAccountStorageError}, detail)
@@ -121,7 +124,7 @@ func (a *App) startupAuthorizationDetail(authorization *engine.ShareAuthorizatio
 		return ""
 	}
 	switch snapshot.State {
-	case account.RegistrationRequired, account.EmailRequired:
+	case account.RegistrationRequired, account.EmailRequired, account.RegistrationPaused:
 		return accountcommand.Describe(snapshot)
 	default:
 		if snapshot.Account != "" {

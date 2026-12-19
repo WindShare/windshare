@@ -127,7 +127,8 @@ impl Mailbox {
     }
 }
 
-fn parse_syntax(input: &str) -> Result<(&str, String), Fault> {
+// The configured sender needs syntax validation without recipient admission or alias rules.
+pub(crate) fn parse_syntax(input: &str) -> Result<(&str, String), Fault> {
     let input = input.trim();
     let (local, domain) = input.split_once('@').ok_or(Fault::InvalidEmail)?;
     let valid_local = !local.is_empty()

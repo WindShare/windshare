@@ -93,6 +93,8 @@ func statusLine(symbol, text string, style terminalcanvas.Style) terminalcanvas.
 	)
 }
 
+const EmailRegistrationUnavailable = "Email registration is temporarily unavailable."
+
 const ConfigureRelaysGuidance = "add a relay with " + command.Name + " relay add <url>, or pass --relay for this share"
 
 // ReceiveWaitTimeoutMessage leaves recovery instructions to the existing
@@ -195,8 +197,11 @@ func commandFailureMessage(command CommandKind, failure engine.Failure) string {
 		return destinationBindingMessage(failure, command == CommandResumeRetry)
 	}
 	message := failureMessage(failure)
-	if command == CommandShare && (failure.Code == engine.FailureNetworkUnavailable || failure.Code == engine.FailureAccountStorageError) {
-		message += " Alternatively, " + ConfigureRelaysGuidance + "."
+	if command == CommandShare {
+		switch failure.Code {
+		case engine.FailureNetworkUnavailable, engine.FailureAccountStorageError, engine.FailureAccountRegistrationPaused:
+			message += " Alternatively, " + ConfigureRelaysGuidance + "."
+		}
 	}
 	return message
 }
@@ -230,6 +235,8 @@ func failureCause(failure engine.Failure) string {
 		return "Relay access was denied."
 	case engine.FailureRelayAnonymousDisallowed:
 		return "Anonymous shares are not available on these official relays."
+	case engine.FailureAccountRegistrationPaused:
+		return EmailRegistrationUnavailable
 	case engine.FailureAccountStorageError:
 		return "The local account file cannot be read or is invalid."
 	case engine.FailureRelayRejected:
@@ -281,6 +288,8 @@ func failureRecoveryAdvice(code engine.FailureCode) string {
 		return "Check your account or relay authorization."
 	case engine.FailureRelayAnonymousDisallowed:
 		return "Run wind account register or wind account login, then retry."
+	case engine.FailureAccountRegistrationPaused:
+		return "Sign in with " + command.Name + " account login <username> or retry later."
 	case engine.FailureAccountStorageError:
 		return "Check the file and its permissions. Back it up before making changes."
 	case engine.FailureRelayNotFound:

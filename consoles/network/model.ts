@@ -133,8 +133,19 @@ export interface AccountDetails extends AccountSummary {
 }
 
 export interface NodeSetup { url: string; issuer: string; certificate: string }
+export type Delivery =
+  | { state: 'delivered'; delivered_at_ms: number }
+  | { state: 'pending' }
+  | { state: 'retry_available' | 'retries_exhausted'; failed_attempts: number }
 export interface Publication {
-  generation: number; serial: number; expires: number; keys: string[]; digest: string; kv_sync_pending: boolean; expiring_certificates: { ticket: number | null; directory: number | null }
+  generation: number
+  serial: number
+  expires: number
+  validity: 'current' | 'expiring' | 'expired'
+  keys: string[]
+  digest: string
+  kv_delivery: Delivery
+  expiring_certificates: { ticket: number | null; directory: number | null }
   setup?: NodeSetup
 }
 export type RegistrationMode = 'automatic' | 'proof_of_work' | 'email'
@@ -151,21 +162,54 @@ export type SettingsChanges = Partial<Pick<Settings, 'registration' | 'pow_bits'
   source_rate?: Partial<Rate>
   global_rate?: Partial<Rate>
 }
+type MailConfigurationFault = 'sender' | 'domain_unavailable' | 'domain_not_configured' | 'account_suspended' | 'plan'
+type MailFailureReason = MailConfigurationFault | 'timeout' | 'not_ready' | 'rate_limit' | 'daily_limit'
+  | 'delivery_not_allowed' | 'address_suppressed' | 'service_unavailable' | 'rejected'
+type PublicDelivery =
+  | { state: 'needs_test' | 'ready' }
+  | { state: 'blocked'; at: number; reason: MailConfigurationFault }
+
+export type MailReadiness =
+  | { state: 'disabled'; reason: 'missing_sender' | 'invalid_sender' | 'invalid_binding' }
+  | { state: 'configured'; sender: string; verified_at: number | null; delivery: PublicDelivery }
+
 export interface PolicySnapshot {
   settings: Settings
+  account_count: number
   registration_mode: RegistrationMode
+  email_threshold: number
+  mail: MailReadiness
+  last_mail_failure: { at: number; reason: MailFailureReason } | null
 }
 export type Target = { kind: 'share' | 'account'; id: number[] }
 export interface Blocks { version: number; shares: number[][]; accounts: number[][] }
 export interface MilestoneReview { count: number; reached_at: number }
-export interface Snapshot extends PolicySnapshot {
+type Service = 'registration' | 'login' | 'tickets' | 'accounts' | 'devices' | 'nodes'
+interface RequestCounts {
+  requests: number
+  server_errors: number
+  rate_limited: number
+  challenges: number
+  other_4xx: number
+}
+export interface Activity {
+  sampled_at: number
+  window_seconds: number
+  covered_seconds: number
+  accounts_created: number
+  total: RequestCounts
+  services: (RequestCounts & { service: Service })[]
+}
+export interface Overview {
+  directory: Publication
+  activity: Activity
+  account_count: number
+}
+export interface Snapshot extends PolicySnapshot, Overview {
   username: string | null
   csrf: string
   node_page: NodePage
-  directory: Publication
   blocks: Blocks
-  email_configured: boolean
-  account_count: number
   reviews: MilestoneReview[]
 }
 export interface ReceivedSnapshot extends Snapshot { receivedAt: number; nodePages: number }

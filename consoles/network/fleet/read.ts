@@ -15,7 +15,7 @@ export function mergeNodeEntries(current: NodeDetails[], received: NodeDetails[]
 // Start at the head so deleted nodes disappear and insertions can shift page
 // boundaries. Publish only after the whole previously requested range succeeds.
 export async function readFleet(api: Pick<AuthorityClient, 'fleet' | 'nodes'>, pages: number, signal: AbortSignal) {
-  const { directory, account_count, entries, next_cursor } = await api.fleet(signal)
+  const { entries, next_cursor, ...overview } = await api.fleet(signal)
   let cursor = next_cursor
   let nodePages = 1
   while (cursor && nodePages < pages) {
@@ -26,6 +26,6 @@ export async function readFleet(api: Pick<AuthorityClient, 'fleet' | 'nodes'>, p
     nodePages++
   }
   return {
-    node_page: { entries, next_cursor: cursor }, directory, account_count, nodePages, receivedAt: Date.now(),
+    node_page: { entries, next_cursor: cursor }, ...overview, nodePages, receivedAt: Date.now(),
   } satisfies Partial<ReceivedSnapshot>
 }

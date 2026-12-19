@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn nickname_deadline_follows_the_account_across_logins_and_restarts() {
     let mut authority = fixture();
-    let secret = registration(1).client_secret;
+    let secret = setup_secret(1);
     let first = authority.register("source", registration(1)).unwrap();
     for invalid in ["   ", "line\nbreak", &"春".repeat(33)] {
         assert!(matches!(
@@ -155,8 +155,8 @@ fn proton_punctuation_is_transparent_only_within_each_proton_domain() {
 #[test]
 fn only_the_current_code_for_the_target_account_and_new_mailbox_can_replace_email() {
     let mut authority = fixture();
-    let first = registration(1).client_secret;
-    let other = registration(2).client_secret;
+    let first = setup_secret(1);
+    let other = setup_secret(2);
     authority.register("one", registration(1)).unwrap();
     authority.register("two", registration(2)).unwrap();
     let original = || Mailbox::parse("alice@qq.com").unwrap();
@@ -213,6 +213,31 @@ fn only_the_current_code_for_the_target_account_and_new_mailbox_can_replace_emai
 }
 
 #[test]
+fn sender_rotation_preserves_count_based_registration_and_recovery() {
+    let mut authority = fixture();
+    save(&mut authority.store, "account-count", &4_000u64).unwrap();
+    let address = Mailbox::parse("returning@qq.com").unwrap();
+    let mut owner = None;
+    for (id, sender) in [(1, Some("new@windshare.test")), (2, None)] {
+        authority.environment.mail_sender = Some(TEST_SENDER);
+        let mut request = registration(id);
+        let (challenge, code) = authority
+            .deliver_email("source", registration_email(&request), &address)
+            .unwrap();
+        authority.environment.mail_sender = sender;
+        request.answer(challenge.id.clone(), "typo".into());
+        let error = authority.register("source", request.clone()).unwrap_err();
+        assert!(matches!(error.downcast_ref::<Fault>(),
+            Some(Fault::Verification { challenge: retry }) if retry.id == challenge.id));
+        request.change_solution(code);
+        let session = authority.register("source", request).unwrap();
+        assert_eq!(session.profile.email.as_deref(), Some(address.as_str()));
+        assert_eq!(session.account, *owner.get_or_insert(session.account));
+        assert_eq!(authority.account_count().unwrap(), 4_001);
+    }
+}
+
+#[test]
 fn unavailable_delivery_preserves_the_last_code_and_spends_no_email_credit() {
     let mut authority = fixture();
     let settings = Settings {
@@ -226,19 +251,18 @@ fn unavailable_delivery_preserves_the_last_code_and_spends_no_email_credit() {
         .deliver_email("source", registration_email(&request), &address)
         .unwrap();
 
-    authority.environment.email_delivery_configured = false;
+    authority.environment.mail_sender = None;
     let writes = authority.store.put_count;
     let error = authority
         .deliver_email("source", registration_email(&request), &address)
         .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<Fault>(),
-        Some(Fault::EmailDeliveryUnavailable)
+        Some(Fault::RegistrationUnavailable)
     ));
     assert_eq!(authority.store.put_count, writes);
 
-    request.challenge = Some(challenge.id);
-    request.solution = Some(code);
+    request.answer(challenge.id, code);
     let session = authority.register("source", request.clone()).unwrap();
     assert_eq!(session.profile.email.as_deref(), Some(address.as_str()));
     let retry = authority
@@ -254,7 +278,7 @@ fn unavailable_delivery_preserves_the_last_code_and_spends_no_email_credit() {
 fn registration_codes_cannot_edit_profiles_and_expired_or_exhausted_codes_cannot_be_redeemed() {
     const ATTEMPT_LIMIT: u8 = 5;
     let mut authority = fixture();
-    let secret = registration(1).client_secret;
+    let secret = setup_secret(1);
     authority.register("one", registration(1)).unwrap();
     let address = || Mailbox::parse("alice@gmail.com").unwrap();
     // Registration mail is refused until the active registration mode requires email.
@@ -402,7 +426,7 @@ fn email_delivery_throttles_atomically_by_recipient_account_and_global_buckets()
     // Account profile delivery throttles one account rotating across IPs and addresses.
     settings.registration = RegistrationPolicy::Automatic;
     save(&mut authority.store, "settings", &settings).unwrap();
-    let secret = registration(30).client_secret;
+    let secret = setup_secret(30);
     authority.register("acct-seed", registration(30)).unwrap();
     for idx in 0..3u8 {
         let address = Mailbox::parse(&format!("acct{idx}@163.com")).unwrap();
@@ -459,8 +483,8 @@ fn email_delivery_throttles_atomically_by_recipient_account_and_global_buckets()
 #[test]
 fn canonical_email_uniqueness_protects_profiles_and_releases_moved_addresses() {
     let mut authority = fixture();
-    let first = registration(1).client_secret;
-    let second = registration(2).client_secret;
+    let first = setup_secret(1);
+    let second = setup_secret(2);
     authority.register("one", registration(1)).unwrap();
     authority.register("two", registration(2)).unwrap();
 
@@ -548,10 +572,10 @@ fn verified_email_registration(
     let challenge = delivery
         .accepted(&mut authority.store, authority.environment.now())
         .unwrap();
-    Registration {
-        challenge: Some(challenge.id),
-        solution: Some(format!(" {code} ")),
-        ..request
+    Registration::Verify {
+        client_secret: request.client_secret().to_owned(),
+        challenge: challenge.id,
+        solution: format!(" {code} "),
     }
 }
 
@@ -612,7 +636,7 @@ fn optional_proton_domains_keep_separate_accounts_and_recipient_limits() {
     ));
 
     // Removing a domain from the allowlist must not strand a prior binding.
-    let secret = registration(1).client_secret;
+    let secret = setup_secret(1);
     let next = Mailbox::parse("alice@proton.me").unwrap();
     let (challenge, code) = authority
         .deliver_email("office", profile_email(&secret), &next)
@@ -642,7 +666,7 @@ fn configured_domains_keep_distinct_recovery_addresses_and_release_the_exact_bin
     assert_eq!(register(3, "ALICE+WORK@partner.edu").account, first.account);
 
     // An operator may remove the partner domain before a user changes their email.
-    let secret = registration(1).client_secret;
+    let secret = setup_secret(1);
     let next = Mailbox::parse("alice@protonmail.com").unwrap();
     let (challenge, code) = authority
         .deliver_email("office", profile_email(&secret), &next)
@@ -671,7 +695,7 @@ fn email_registration_recovers_existing_accounts_and_blocks_evasion() {
         verified_email_registration(&mut authority, "home", 1, "alice@gmail.com", &[]);
     let first_session = authority.register("home", first_request.clone()).unwrap();
     authority
-        .set_nickname(&first_request.client_secret, "Alice")
+        .set_nickname(first_request.client_secret(), "Alice")
         .unwrap();
 
     // Passwordless registration with a canonical alias recovers Account 1 with a sibling credential.
@@ -773,7 +797,7 @@ fn email_recipient_account_and_global_throttles_survive_utc_day_rollover() {
     // Exhaust email-account (3).
     settings.registration = RegistrationPolicy::Automatic;
     save(&mut authority.store, "settings", &settings).unwrap();
-    let secret = registration(10).client_secret;
+    let secret = setup_secret(10);
     authority.register("acct-seed", registration(10)).unwrap();
     for idx in 0..3u8 {
         let mailbox = Mailbox::parse(&format!("acct{idx}@163.com")).unwrap();

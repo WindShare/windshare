@@ -70,8 +70,8 @@ function Dashboard({ api, snapshot: incoming, resource }: {
 
   let view
   if (policy) {
-    view = <PolicySettings api={api} snapshot={snapshot} editor={editor}
-      saved={({ settings, registration_mode }) => resource.update(current => current && { ...current, settings, registration_mode })}
+    view = <PolicySettings api={api} snapshot={snapshot} editor={editor} refresh={refresh}
+      saved={policy => resource.update(current => current && { ...current, ...policy })}
       reviewsSaved={reviews => resource.update(current => current && { ...current, reviews })} />
   } else if (page === 'enroll') {
     view = <EnrollNode api={api} saved={fleet.enrolled} refresh={fleet.reload} setup={directory.setup} />

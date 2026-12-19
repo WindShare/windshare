@@ -16,6 +16,47 @@
 .fleet-overview > div { align-content: end; padding-inline: clamp(.8rem, 1.4vw, 1.25rem); }
 .fleet-overview dd { overflow-wrap: anywhere; }
 .heartbeat-total { font-size: .7em; color: var(--muted); }
+.service-activity {
+  --inset: clamp(.8rem, 1.6vw, 1.25rem);
+  font-size: .84rem; font-variant-numeric: tabular-nums;
+}
+.fleet-overview + .service-activity { border-top: 1px solid var(--line); }
+.service-activity summary {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: .45rem clamp(1rem, 3vw, 2rem);
+  min-height: 2.8rem; padding: .75rem var(--inset); color: var(--muted); cursor: pointer;
+  list-style: none; border-radius: var(--radius); transition: background-color .15s var(--ease);
+}
+.service-activity summary::-webkit-details-marker { display: none; }
+.service-activity summary:hover { background: var(--surface-hover); }
+.service-activity summary:focus-visible { outline-offset: -2px; }
+.service-activity summary strong { margin-inline-start: .18rem; font-weight: 610; color: var(--ink); }
+.service-activity .activity-title { margin-inline-end: auto; }
+.service-activity .activity-title strong { margin-inline: 0 .45rem; }
+.service-activity .icon { align-self: center; transition: transform .15s var(--ease); }
+.service-activity[open] .icon { transform: rotate(180deg); }
+.service-activity [data-errors="true"], .service-activity [data-errors="true"] strong { color: var(--error-ink); font-weight: 610; }
+.activity-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: .65rem; padding: 0 var(--inset) 1rem; }
+.activity-table :is(td, th) { padding: .45rem .75rem; text-align: end; font-size: .82rem; overflow-wrap: anywhere; }
+.activity-table th:first-child { text-align: start; }
+.activity-table thead th:first-child { border-start-start-radius: .55rem; }
+.activity-table thead th:last-child { border-start-end-radius: .55rem; }
+.activity-directory:empty { display: none; }
+.activity-directory { display: flex; flex-wrap: wrap; gap: .4rem 1.6rem; border-top: 1px solid var(--line); padding-top: .8rem; color: var(--muted); }
+.activity-directory time { color: var(--ink); margin-inline-start: .3rem; }
+@media (max-width: 52rem) {
+  .service-activity summary { display: grid; grid-template-columns: 1fr 1fr; gap: .28rem .75rem; font-size: .8rem; }
+  .service-activity .activity-title { grid-column: 1/-1; grid-row: 1; margin-inline-end: 1.4rem; }
+  .service-activity .icon { grid-row: 1; grid-column: 2; justify-self: end; }
+}
+@media (max-width: 46rem) {
+  .activity-table, .activity-table tbody { display: block; }
+  .activity-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .activity-table tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .18rem .75rem; border-top: 1px solid var(--line); padding-block: .55rem; }
+  .activity-table :is(th, td) { border: 0; padding: 0; text-align: start; font-size: .79rem; }
+  .activity-table td:nth-child(2) { text-align: end; }
+  .activity-table td[data-empty="true"] { display: none; }
+  .activity-table td::before { content: attr(data-label); margin-inline-end: .35rem; color: var(--muted); font-weight: 400; }
+}
 .egress-unit { font-size: .52em; font-weight: 500; color: var(--muted); }
 .node-egress { font-variant-numeric: tabular-nums; }
 .node-egress > span { color: var(--muted); font-size: .9em; }
@@ -59,6 +100,12 @@ td > div { min-width: 0; overflow-wrap: anywhere; }
 .milestone { display: flex; align-items: center; justify-content: space-between; gap: .8rem; flex-wrap: wrap; background: var(--sand); color: var(--sand-ink); padding: .7rem 1rem; border-radius: .65rem; font-size: .9rem; }
 .milestone-body { display: flex; align-items: center; gap: .6rem; min-width: 0; flex: 1; }
 .milestone button.quiet { color: inherit; min-height: 2.2rem; padding: .3rem .65rem; }
+.mail-test { overflow-wrap: anywhere; }
+.mail-test summary { cursor: pointer; font-weight: 600; }
+.mail-test summary span { font-weight: 400; margin-inline-start: .6rem; }
+.mail-test > p { margin-top: .45rem; font-size: .9rem; }
+.mail-test summary:hover { color: var(--muted); }
+.mail-test form { margin-top: 1rem; max-width: 34rem; }
 .policy-fields { display: grid; grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); gap: 1.6rem 2.5rem; align-items: start; }
 fieldset legend { font-size: 1.15rem; font-weight: 610; margin-bottom: 1rem; padding: 0; }
 .rate-grid, .setup-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 1rem; }

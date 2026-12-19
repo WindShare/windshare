@@ -1,5 +1,5 @@
 use crate::{
-    Authority, Environment, Fault, Node, NodeLoadReport, Store,
+    Authority, Environment, Fault, Node, NodeHeartbeat, Store,
     accounts::DailyUsageRecord,
     store::{key, load, save},
 };
@@ -14,11 +14,10 @@ use std::{
 use windshare_relay_access::{
     AccountId, Issuer,
     blocks::{self, PageRequest},
-    build::NodeBuild,
     revocations::{REVOCATIONS_REQUEST_DOMAIN, REVOCATIONS_RESPONSE_DOMAIN, RevocationRequest},
     trust,
     usage::{
-        AccountEntitlement, Batch, Load, MAX_REPORT_BYTES, NodePolicy, RESPONSE_DOMAIN, Reply,
+        AccountEntitlement, Batch, MAX_REPORT_BYTES, NodePolicy, RESPONSE_DOMAIN, Reply,
         ReportBody, ReportResult, SignedReply, SyncWatermarks, USAGE_DOMAIN, UsageRecord,
     },
 };
@@ -117,12 +116,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
             }
         };
 
-        let result = match &batch.body {
+        let result = match batch.body {
             ReportBody::EntitlementLookup { accounts } => {
-                self.entitlement_lookup(batch.node, batch.id, accounts, now)?
+                self.entitlement_lookup(batch.node, batch.id, &accounts, now)?
             }
             ReportBody::Usage { seq, records } => {
-                self.charge_usage(batch.node, batch.id, *seq, records, signed)?
+                self.charge_usage(batch.node, batch.id, seq, &records, signed)?
             }
             ReportBody::Status {
                 resident_accounts,
@@ -133,14 +132,22 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 let status = self.status(
                     batch.node,
                     batch.id,
-                    resident_accounts,
+                    &resident_accounts,
                     policy,
                     acknowledged_seq,
                     now,
                 )?;
                 // Queued accounting batches can outlive several policy revisions.
                 // Only the signed status round trip can acknowledge a drain.
-                self.record_load(batch.node, batch.created_at, build.as_ref(), load, now)?;
+                self.record_heartbeat(
+                    batch.node,
+                    NodeHeartbeat {
+                        created_at: batch.created_at,
+                        reported_at: now,
+                        build,
+                        load,
+                    },
+                )?;
                 status
             }
         };
@@ -536,57 +543,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
             }
         }
         Ok(entitlements)
-    }
-
-    fn record_load(
-        &mut self,
-        node: [u8; 32],
-        created_at: u64,
-        build: Option<&NodeBuild>,
-        load_snapshot: &Load,
-        now: u64,
-    ) -> Result<()> {
-        let load_key = key("node-load", &node);
-        let previous = load::<NodeLoadReport>(&self.store, &load_key)?;
-        let previous_build = previous.as_ref().and_then(|entry| entry.build.as_ref());
-        // Only live status heartbeats reach this path; trust receipt order rather
-        // than node wall clocks so backward NTP steps never hide drain progress,
-        // and persist every heartbeat so Durable Object eviction never reverts
-        // liveness or drain confirmation to a stale snapshot.
-        let next = NodeLoadReport {
-            created_at,
-            reported_at: previous
-                .as_ref()
-                .map_or(now, |entry| now.max(entry.reported_at)),
-            build: build.cloned(),
-            load: load_snapshot.clone(),
-            interval: previous
-                .as_ref()
-                .and_then(|entry| entry.interval_until(created_at, now, build, load_snapshot)),
-        };
-        save(&mut self.store, &load_key, &next)?;
-        if previous_build != next.build.as_ref() {
-            tracing::info!(
-                event = "node_build_changed",
-                ?node,
-                previous = previous_build.map(ToString::to_string),
-                current = next.build.as_ref().map(ToString::to_string),
-            );
-        }
-        tracing::debug!(
-            event = "node_load_recorded",
-            ?node,
-            created_at = next.created_at,
-            reported_at = next.reported_at,
-            previous_created_at = previous.as_ref().map(|r| r.created_at),
-            previous_reported_at = previous.as_ref().map(|r| r.reported_at),
-            wire_bytes = load_snapshot.wire_bytes,
-            interval_seconds = next.interval.map(|s| s.seconds),
-            average_egress_bps = next.interval.map(|s| s.average_egress_bps),
-            interval_refusals = next.interval.map(|s| s.admission_refusals),
-            build = next.build.as_ref().map(ToString::to_string)
-        );
-        Ok(())
     }
 }
 

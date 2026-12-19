@@ -105,7 +105,8 @@ pub(super) fn console(authority: &mut Service, env: &Env) -> Result<Value> {
     let revision = publication.revision()?;
     let now = authority.environment.now();
     let mut value = serde_json::to_value(&revision)?;
-    value["kv_sync_pending"] = json!(reconcile::sync_pending(&authority.store, &revision.digest)?);
+    value["kv_delivery"] = json!(reconcile::delivery(&authority.store, &revision.digest)?);
+    value["validity"] = json!(revision.validity(i64::try_from(now)?));
     let ticket_expiry = authority.signing.generation.expires_at;
     let alert_time = now + EXPIRY_ALERT_SECONDS;
     value["expiring_certificates"] = json!({
@@ -131,9 +132,7 @@ impl NetworkAuthority {
         let bytes = bytes.to_vec();
         // A rejected fleet command rolls back the whole transaction, including
         // bootstrap and projection writes. Network reads and KV writes run outside it.
-        let result = self.transact(false, move |service, env| {
-            dispatch(service, env, route, &ctx, &bytes)
-        });
+        let result = self.transact(move |service, env| dispatch(service, env, route, &ctx, &bytes));
         // A failed renewal transaction cannot strand the last committed head in SQLite.
         let reconcile_mode = match route.reconcile_policy() {
             PostCommitReconcile::AlwaysAudit => Some(ReconcileMode::AuditKv),

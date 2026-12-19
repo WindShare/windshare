@@ -164,9 +164,9 @@ func (renderer *Renderer) suppressRelayAuthorizationLocked(event engine.RelayAut
 	if renderer.verbose {
 		return false
 	}
-	// Startup internal attribution coordination and anonymous-share node exclusions
-	// are non-actionable for ordinary users; keep them in -v and --trace.
-	if isInternalRelayAuthorization(event.State) && event.Generation == 0 {
+	// Only the aggregate startup result can ask for action. A single official
+	// route may still be waiting when an independent relay publishes the link.
+	if event.Generation == 0 && (isInternalRelayAuthorization(event.State) || event.State == serviceauthority.AdmissionUserActionRequired) {
 		return true
 	}
 	// Shared official-service states are observed once per relay goroutine;

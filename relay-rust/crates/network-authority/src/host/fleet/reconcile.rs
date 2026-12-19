@@ -118,9 +118,41 @@ impl DeliveryState {
     }
 }
 
-pub fn sync_pending(store: &impl Store, digest: &str) -> Result<bool> {
-    let state = DeliveryState::load(store)?;
-    Ok(!state.matches(digest) || state.failed_attempts > 0)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Delivery {
+    Delivered { delivered_at_ms: u64 },
+    Pending,
+    RetryAvailable { failed_attempts: u8 },
+    RetriesExhausted { failed_attempts: u8 },
+}
+
+fn retry_delay(failed_attempts: u8) -> Option<u64> {
+    RETRY_BACKOFF_MS
+        .get(usize::from(failed_attempts.checked_sub(1)?))
+        .copied()
+}
+
+// The ledger tracks consecutive write failures across revisions. It cannot
+// attest that an alarm was armed or that every edge cache has propagated.
+pub fn delivery(store: &impl Store, digest: &str) -> Result<Delivery> {
+    let DeliveryState {
+        delivered,
+        failed_attempts,
+    } = DeliveryState::load(store)?;
+    if failed_attempts > 0 {
+        return Ok(if retry_delay(failed_attempts).is_some() {
+            Delivery::RetryAvailable { failed_attempts }
+        } else {
+            Delivery::RetriesExhausted { failed_attempts }
+        });
+    }
+    Ok(match delivered {
+        Some(record) if record.digest == digest => Delivery::Delivered {
+            delivered_at_ms: record.delivered_at_ms,
+        },
+        _ => Delivery::Pending,
+    })
 }
 
 struct Snapshot {
@@ -260,10 +292,8 @@ fn record_write_failure<S: Store>(
         // PendingOnly alarm retries actually write KV instead of short-circuiting.
         state.delivered = None;
     }
-    let retry_after_ms = RETRY_BACKOFF_MS
-        .get(usize::from(state.failed_attempts))
-        .copied();
     state.failed_attempts = state.failed_attempts.saturating_add(1);
+    let retry_after_ms = retry_delay(state.failed_attempts);
     state.save(store)?;
     if let Some(delay_ms) = retry_after_ms {
         tracing::warn!(

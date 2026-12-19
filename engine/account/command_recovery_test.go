@@ -195,7 +195,7 @@ func TestRegistrationFormRejectsReplacedDeliveryOnTheExistingRead(t *testing.T) 
 	cfg, issued := accountFixture(t)
 	ctx := t.Context()
 	first := Challenge{ID: "first", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(cfg.Now().Unix()) + 120}
-	shared := &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: first}}}
+	shared := &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: first}}}
 	store := &selectionCountingStore{Store: shared}
 	cfg.Store = store
 	requests := 0
@@ -213,7 +213,7 @@ func TestRegistrationFormRejectsReplacedDeliveryOnTheExistingRead(t *testing.T) 
 		next := first
 		next.ID = "second"
 		next.DeliveryRevision++
-		record.Proof = &Proof{Challenge: next}
+		record.Registration = &RegistrationStep{Challenge: next}
 		return record, nil
 	}); err != nil {
 		t.Fatal(err)
@@ -239,7 +239,7 @@ func TestReadbackDistinguishesStoredAndUnsavedDelivery(t *testing.T) {
 			initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(cfg.Root[:]), SetupSecret: issued.Secret}
 			hasPrior := mode == "stored over prior" || mode == "unsaved over prior"
 			if hasPrior {
-				initial.Proof = &Proof{Challenge: Challenge{ID: "prior", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: now + 120}}
+				initial.Registration = &RegistrationStep{Challenge: Challenge{ID: "prior", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: now + 120}}
 			}
 			store := publicationFixture(t, initial)
 			cfg.Store = store
@@ -298,7 +298,7 @@ func TestDelayedRegistrationReadbackNeverReplaysTheCode(t *testing.T) {
 	for _, installed := range []bool{true, false} {
 		cfg, issued := accountFixture(t)
 		challenge := Challenge{ID: "first", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(cfg.Now().Unix()) + 120}
-		store := publicationFixture(t, Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}})
+		store := publicationFixture(t, Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: challenge}})
 		store.failReadback(installed)
 		cfg.Store = store
 		requests := 0

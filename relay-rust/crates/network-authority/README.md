@@ -40,13 +40,17 @@ Mainland DNS points to trusted API ingress hosts; use the
 [DNS-01 certificate renewal](../../../deploy/network/operations.md#certificate-renewal). Pass their outbound IPs in `--trusted-proxy-ips` so the Worker
 can apply source limits to original clients.
 
-For email registration and account email changes, set variable `EMAIL_WEBHOOK_URL` and secret `EMAIL_WEBHOOK_TOKEN` in the same environment.
-Both issue 6-digit codes with per-source, per-recipient and global limits. Extend the [default domains](src/profile/mailbox.rs) with comma-separated `EXTRA_EMAIL_DOMAINS`.
-Delivery preserves the supplied local part. Recovery and recipient limits ignore ASCII case and strip `+tags` for built-in domains and explicitly enabled `pm.me` and `protonmail.ch`. Other added domains keep tags and punctuation.
-Gmail and Googlemail share one domain and ignore dots. Proton ignores `.`, `-` and `_` within each domain.
-Verifying a known mailbox during registration restores its account with a new device credential and preserves its allowance and block status.
-The HTTPS webhook receives bearer-authenticated JSON `{to,subject,text}`; a 2xx
-response confirms acceptance. Its timeout is 15 seconds.
+### Verification email
+
+1. [Onboard a sending domain](https://developers.cloudflare.com/email-service/get-started/send-emails/) in Cloudflare Email Sending. Public registration requires Workers Paid. Free accounts can send only to verified destinations.
+2. Set the `network-authority` environment variable `EMAIL_FROM` (e.g. `noreply@windshare.cc`) and run **Deploy network authority**. This creates the native `EMAIL` binding restricted to that sender. Leave the variable unset to deploy without email.
+3. Under **Policy → Test public delivery**, enter a supported inbox that accepts plus tags (e.g. Gmail). Confirm the code sent to a fresh alias. This verifies the current sender without changing an account.
+
+Profile codes only require a configured sender. Registration codes require a fresh inbox check after switching senders or a confirmed plan, domain, sender or account block. **Policy** shows the active block separately from the last check and send failure. Delivery policy refusals, address suppressions, timeouts and temporary limits allow a retry without revalidation. Existing user codes remain valid.
+
+Registration and profile changes share the [recipient allowlist](src/profile/mailbox.rs) and delivery limits. Extend the list with comma-separated `EXTRA_EMAIL_DOMAINS`. Six-digit codes expire after 15 minutes. Verifying a known mailbox at registration restores its account on the new device, preserving allowance and blocks.
+
+Delivery preserves the local part as entered. Recovery and recipient limits ignore ASCII case. Built-in domains and explicitly enabled `pm.me` and `protonmail.ch` ignore `+tags`. Gmail and Googlemail share one domain and ignore dots. Proton ignores `.`, `-` and `_` within each domain. On other added domains, tags and punctuation distinguish accounts and delivery limits.
 
 ## Enroll and publish
 
@@ -54,11 +58,13 @@ response confirms acceptance. Its timeout is 15 seconds.
 2. Inspect the signed descriptor, confirm the alias, location, roles and capacity, and enroll. The authority verifies the issuer and authority origin, binds the alias permanently and signs the directory with the new node listed as **Canary**. Submitting the same settings again preserves its state and directory revision.
 3. Wait for a heartbeat confirming the policy, [test the advertised services](../../../deploy/network/operations.md#test-a-new-node), then choose **Activate**. A Canary can fill a vacant registration slot or take over when all initial Active candidates fail before link publication.
 
-The authority serves the signed head at `/.well-known/windshare-network`. A transaction records directory changes before delivery to KV. The console shows the signed generation and serial, pending KV delivery and certificate expiry. Alarms retry pending writes, and an hourly pass reconciles KV and renews the 90-day directory near expiry. See the [directory export guide](../../../deploy/network/README.md) for Git history and embedded releases.
+The authority serves the signed head at `/.well-known/windshare-network`. A transaction records directory changes before delivery to KV. The console shows directory and certificate expiry, the current revision’s KV write time or pending delivery, and consecutive write failures. Once fast retries run out, the hourly reconciliation still repairs KV and renews the 90-day directory near expiry. See the [directory export guide](../../../deploy/network/README.md) for Git history and embedded releases.
 
 ## Fleet operations
 
 **Drain** stops fresh relay registrations while existing shares can resume and accept receivers. **Disable** withdraws all advertised services. **Remove** retires a disabled node and retains its policy version and permanent alias. Disable and removal require a fresh confirmation of the current policy and zero resident shares, or an explicit early cutoff. Activate can restore a Canary, draining or disabled node. STUN-only nodes always refuse new relay registrations.
+
+**Nodes → Service API** covers the last 15 minutes of account, device and node requests handled by this Durable Object. Counts reset on restart and exclude admin traffic and edge rejections. New accounts exclude retries and recovery.
 
 Visible node views refresh every minute. The console flags heartbeats older than three minutes and policies awaiting application. **Recent refusals** counts rejected admissions between the last two valid heartbeats. **Pool pressure** indicates current occupancy at a limit. For binary updates, follow the [host upgrade procedure](../../../deploy/network/operations.md#official-node-upgrades).
 
@@ -69,9 +75,9 @@ Signed status v4 requires matching authority and relay builds. Nodes pull versio
 The console controls registration policy, PoW difficulty,
 daily data and contention priority limits, node admission, and share/account blocks. Under the default
 `by_account_count` policy, new accounts switch from automatic to proof of work
-after 1,000 accounts and to email verification after 4,000 when mail delivery
-is configured (otherwise staying on proof of work); selecting a fixed mode keeps
-it unchanged. Both milestones prompt a capacity review.
+after 1,000 accounts and to email verification after 4,000. Both milestones prompt a capacity review.
+If email is required and the sender is missing or unverified, new registrations pause.
+Policy changes preserve existing logins and unexpired codes. A verified mailbox still recovers its account. Select **Proof of work** to admit new accounts without email.
 Use **Community** to sample community nodes currently observed by enrolled official Gossip seeds (read-only, on demand, without Durable Object writes).
 Use **Accounts** to find an account by ID or username and inspect its daily usage.
 **Restrictions** manages active account and share restrictions.

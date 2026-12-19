@@ -33,7 +33,7 @@ func TestVerificationChecksLostIssuanceWithoutReplayingCode(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			config, issued := accountFixture(t)
 			challenge := Challenge{ID: "delivery", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60}
-			setup := Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
+			setup := Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: challenge}}
 			store := &toggleWriteStore{Store: &MemoryStore{record: setup}, full: name == "storage_full"}
 			config.Store = store
 			ctx, cancel := context.WithCancel(t.Context())
@@ -76,7 +76,7 @@ func TestVerificationChecksLostIssuanceWithoutReplayingCode(t *testing.T) {
 			switch name {
 			case "issued":
 				if err != nil || status.State != Ready || saved.Credential == nil || saved.Credential.Secret != setup.SetupSecret ||
-					saved.SetupSecret != "" || saved.Proof != nil {
+					saved.SetupSecret != "" || saved.Registration != nil {
 					t.Fatalf("issuance not recovered: %v, state=%s", err, status.State)
 				}
 			case "storage_full":
@@ -92,7 +92,7 @@ func TestVerificationChecksLostIssuanceWithoutReplayingCode(t *testing.T) {
 			default:
 				if !errors.Is(err, context.DeadlineExceeded) || receipt.Attempt != (Attempt{CommandVerify, Unconfirmed}) ||
 					receipt.Recovery != CheckRegistration || status.Recovery != CheckRegistration || !status.EmailCodePending || saved.Denial != "" ||
-					saved.SetupSecret != setup.SetupSecret || saved.Proof == nil || *saved.Proof != *setup.Proof {
+					saved.SetupSecret != setup.SetupSecret || saved.Registration == nil || *saved.Registration != *setup.Registration {
 					t.Fatalf("lookup displaced the original result or proof: %+v", receipt)
 				}
 			}
@@ -216,7 +216,7 @@ func TestPendingRegistrationCheckFollowsOnlyTheSubmittedDelivery(t *testing.T) {
 		config, issued := accountFixture(t)
 		ctx := t.Context()
 		challenge := Challenge{ID: "original", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60}
-		store := &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}}
+		store := &MemoryStore{record: Record{SetupSecret: issued.Secret, Registration: &RegistrationStep{Challenge: challenge}}}
 		config.Store = store
 		calls := 0
 		config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
@@ -245,7 +245,7 @@ func TestPendingRegistrationCheckFollowsOnlyTheSubmittedDelivery(t *testing.T) {
 			challenge.ID = "replacement"
 			challenge.DeliveryRevision++
 			if _, err := store.Update(ctx, func(r Record) (Record, error) {
-				r.Proof = &Proof{Challenge: challenge}
+				r.Registration = &RegistrationStep{Challenge: challenge}
 				return r, nil
 			}); err != nil {
 				t.Fatal(err)
