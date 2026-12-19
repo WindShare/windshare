@@ -60,3 +60,26 @@ func TestSOAPHTTPDoesNotFollowRedirectOrUseProxy(t *testing.T) {
 		t.Fatal("redirect accepted")
 	}
 }
+
+func TestDatagramExchangeCancelWithFutureDeadline(t *testing.T) {
+	silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	serverAddr := silent.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	time.AfterFunc(25*time.Millisecond, cancel)
+
+	start := time.Now()
+	_, err = DatagramExchange(ctx, netip.MustParseAddr("127.0.0.1"), serverAddr, []byte{1, 2, 3})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected cancellation error")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("DatagramExchange blocked for %v after cancellation", elapsed)
+	}
+}

@@ -62,11 +62,13 @@ func (p *NATPMP) mapping(ctx context.Context, request r.Request, previous r.Leas
 	body := make([]byte, 12)
 	body[1] = opcode
 	binary.BigEndian.PutUint16(body[4:6], request.Endpoint.Local.Port())
-	port := request.Endpoint.Local.Port()
-	if previous.External.IsValid() {
-		port = previous.External.Port()
+	if !deleting {
+		port := request.Endpoint.Local.Port()
+		if previous.External.IsValid() {
+			port = previous.External.Port()
+		}
+		binary.BigEndian.PutUint16(body[6:8], port)
 	}
-	binary.BigEndian.PutUint16(body[6:8], port)
 	binary.BigEndian.PutUint32(body[8:12], uint32(request.Lifetime/time.Second))
 	if err := ctx.Err(); err != nil {
 		return r.Lease{}, err

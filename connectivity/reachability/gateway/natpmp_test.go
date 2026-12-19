@@ -113,3 +113,36 @@ func TestNATPMPErrors(t *testing.T) {
 		t.Fatal("restriction")
 	}
 }
+
+func TestNATPMPDeleteZeroesSuggestedExternalPort(t *testing.T) {
+	for _, protocol := range []r.Protocol{r.UDP, r.TCP} {
+		req := request()
+		req.Endpoint.Protocol = protocol
+		var bodies [][]byte
+		p := &NATPMP{Egress: "7", Server: netip.MustParseAddrPort("192.168.1.1:5351"), Exchange: func(_ context.Context, _ netip.Addr, _ netip.AddrPort, body []byte) ([]byte, error) {
+			bodies = append(bodies, append([]byte(nil), body...))
+			return pmpResponse(body), nil
+		}}
+		lease, err := p.Create(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = p.Delete(context.Background(), req, lease); err != nil {
+			t.Fatal(err)
+		}
+		if len(bodies) != 3 {
+			t.Fatalf("expected 3 NAT-PMP packets, got %d", len(bodies))
+		}
+		del := bodies[2]
+		if gotInternal := binary.BigEndian.Uint16(del[4:6]); gotInternal != req.Endpoint.Local.Port() {
+			t.Fatalf("Delete internal port = %d, want %d", gotInternal, req.Endpoint.Local.Port())
+		}
+		// RFC 6886 §3.4: Suggested External Port MUST be 0 on mapping deletion.
+		if gotExternal := binary.BigEndian.Uint16(del[6:8]); gotExternal != 0 {
+			t.Fatalf("Delete suggested external port = %d, want 0", gotExternal)
+		}
+		if gotLifetime := binary.BigEndian.Uint32(del[8:12]); gotLifetime != 0 {
+			t.Fatalf("Delete lifetime = %d, want 0", gotLifetime)
+		}
+	}
+}

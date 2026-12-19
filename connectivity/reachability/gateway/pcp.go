@@ -64,12 +64,21 @@ func (p *PCP) mapping(ctx context.Context, request r.Request, previous r.Lease, 
 	copy(body[24:36], token.Nonce[:])
 	body[36] = byte(request.Endpoint.Protocol)
 	binary.BigEndian.PutUint16(body[40:42], request.Endpoint.Local.Port())
-	if previous.External.IsValid() {
-		binary.BigEndian.PutUint16(body[42:44], previous.External.Port())
-		external := previous.External.Addr().As16()
-		copy(body[44:60], external[:])
+	if !deleting {
+		if previous.External.IsValid() {
+			binary.BigEndian.PutUint16(body[42:44], previous.External.Port())
+			external := previous.External.Addr().As16()
+			copy(body[44:60], external[:])
+		} else if request.Endpoint.Local.Addr().Is4() {
+			// RFC 6887 §5 & §11.1: IPv4 MAP requests without a known external
+			// address must send the IPv4 all-zeros address (::ffff:0.0.0.0).
+			external := netip.IPv4Unspecified().As16()
+			copy(body[44:60], external[:])
+		}
 	}
-	if request.Scope.Remote.IsValid() {
+	// RFC 6887 §13.3: MAP deletion requests (lifetime 0) must not include the
+	// FILTER option; servers return MALFORMED_OPTION if present.
+	if !deleting && request.Scope.Remote.IsValid() {
 		// FILTER is optional code 3 and precisely preserves the remote restriction.
 		filter := make([]byte, 24)
 		filter[0] = 3

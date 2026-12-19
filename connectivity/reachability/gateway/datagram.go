@@ -26,10 +26,13 @@ func DatagramExchange(ctx context.Context, local netip.Addr, server netip.AddrPo
 		return nil, err
 	}
 	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
-	defer stop()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if _, err = conn.Write(request); err != nil {
 		return nil, err
