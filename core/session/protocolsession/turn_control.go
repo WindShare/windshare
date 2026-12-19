@@ -21,7 +21,7 @@ const (
 	MaxTURNBodyBytes       = 16 << 10
 	MaxTURNServiceIDBytes  = 128
 	MaxTURNRecheckMS       = 24 * 60 * 60 * 1000
-	turnSchema             = 2
+	turnSchema             = 3
 	turnDemandKind         = 1
 	turnGrantsKind         = 2
 )
@@ -61,6 +61,15 @@ func ValidTURNURL(value string) bool {
 }
 
 type TURNGrantID [IdentityBytes]byte
+
+// A mixed TURNAll response cannot assign recovery policy by request mode.
+type TURNRole uint8
+
+const (
+	TURNRoleParallel TURNRole = iota
+	TURNRoleFallback
+)
+
 type TURNGrant struct {
 	_          struct{} `cbor:",toarray"`
 	ServiceID  string
@@ -71,6 +80,7 @@ type TURNGrant struct {
 	ValidForMS uint64
 	// Rebinding can shorten the remaining lifetime without moving renewal.
 	RenewAfterMS uint64
+	Role         TURNRole
 }
 
 type TURNDemand struct {
@@ -88,8 +98,10 @@ type TURNRecheck struct {
 }
 
 type TURNGrants struct {
-	RequestID   uint64
-	Status      TURNStatus
+	RequestID uint64
+	Status    TURNStatus
+	// A confirmed fallback is eligible in this session's issuer snapshot.
+	// It may still fail to issue, and does not imply a connected lane.
 	HasFallback bool
 	// An OK response can have no grants while all issuers are deferred.
 	Recheck TURNRecheck
@@ -106,7 +118,7 @@ func ValidTURNCredential(value string) bool {
 }
 
 func (g TURNGrant) Valid() bool {
-	if !ValidTURNServiceID(g.ServiceID) || g.GrantID == (TURNGrantID{}) || len(g.URLs) == 0 || len(g.URLs) > MaxURLsPerGrant {
+	if g.Role > TURNRoleFallback || !ValidTURNServiceID(g.ServiceID) || g.GrantID == (TURNGrantID{}) || len(g.URLs) == 0 || len(g.URLs) > MaxURLsPerGrant {
 		return false
 	}
 	for _, v := range []string{g.Username, g.Password} {

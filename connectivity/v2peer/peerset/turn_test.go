@@ -28,6 +28,7 @@ type turnTestRuntime struct {
 	handler  func(context.Context, []byte) error
 }
 
+func (r *turnTestRuntime) HasUsableLanes() bool                                        { return true }
 func (r *turnTestRuntime) SetTURNControlHandler(h func(context.Context, []byte) error) { r.handler = h }
 func (r *turnTestRuntime) SendTURNControl(_ context.Context, body []byte) error {
 	demand, err := p.DecodeTURNDemand(body)

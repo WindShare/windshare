@@ -162,3 +162,59 @@ func TestEarlyReplacementFailureDoesNotRepeatBeforeRenewal(t *testing.T) {
 		}
 	})
 }
+
+func TestEarlyReplacementSurvivesQuotaDenial(t *testing.T) {
+	for _, body := range []string{`{"retry_after_ms":6000}`, ""} {
+		t.Run("429"+body, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int32
+				r := managedTestResolver(t, func(*http.Request) (*http.Response, error) {
+					n := calls.Add(1)
+					if n == 2 {
+						return issuerReply(http.StatusTooManyRequests, body), nil
+					}
+					return temporaryCredential(n), nil
+				})
+				s := turnsession.NewSender(turngrant.Trace{}, r, time.Now)
+				defer s.Close()
+				first := (<-requestGrants(t, s, 1)).Grants[0]
+				s.RecordNegotiation(first.GrantID, false)
+				time.Sleep(2 * time.Second)
+				second := (<-requestGrants(t, s, 2, first.ServiceID)).Grants[0]
+				s.RecordNegotiation(second.GrantID, false)
+				time.Sleep(10 * time.Second)
+				denied := <-requestGrants(t, s, 3, first.ServiceID)
+				if len(denied.Grants) != 0 || calls.Load() != 2 {
+					t.Fatal("expected exactly one denied rotation")
+				}
+				if body != "" {
+					if denied.Recheck.FallbackMS != 6000 {
+						t.Fatal("lost rotation deadline")
+					}
+					time.Sleep(3 * time.Second)
+					early := <-requestGrants(t, s, 4, first.ServiceID)
+					if len(early.Grants) != 0 || early.Recheck.FallbackMS != 3000 || calls.Load() != 2 {
+						t.Fatal("rebound suspect credential in cooldown")
+					}
+				}
+				time.Sleep(3 * time.Second)
+				recovered := <-requestGrants(t, s, 5, first.ServiceID)
+				if len(recovered.Grants) != 1 || calls.Load() != 3 || recovered.Grants[0].Username == first.Username {
+					t.Fatal("explicit refusal suppressed early rotation")
+				}
+				g := recovered.Grants[0]
+				if first.Role != p.TURNRoleFallback || second.Role != first.Role || g.Role != first.Role {
+					t.Fatal("lost managed fallback role during rebind or rotation")
+				}
+				for _, id := range []uint64{6, 7} {
+					s.RecordNegotiation(g.GrantID, false)
+					time.Sleep(2 * time.Second)
+					g = (<-requestGrants(t, s, id, g.ServiceID)).Grants[0]
+				}
+				if calls.Load() != 3 {
+					t.Fatal("rotation bypassed the renewal-window guard")
+				}
+			})
+		})
+	}
+}

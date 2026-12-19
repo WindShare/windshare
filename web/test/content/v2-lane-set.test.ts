@@ -422,8 +422,13 @@ describe('v2 receiver LaneSet', () => {
 
   it('waits without polling until content policy admits a lane', async () => {
     const lanes = new LaneSet()
+    const activation = lanes.waitForContentAdmission(ALL_ROUTES)
+    expect(lanes.schedulingDemand().queuedBytes).toBe(0)
     const waiting = lanes.fetch(demand(0n), ALL_ROUTES, new AbortController().signal)
+    await Promise.resolve()
+    expect(lanes.schedulingDemand()).toMatchObject({ queuedBytes: 1, networkWaitingBytes: 0, capacityWaitingBytes: 0 })
     lanes.add(new ImmediateLane(7), 'application-relay')
+    await activation
     await expect(waiting).resolves.toMatchObject({ data: Uint8Array.of(7) })
     lanes.close()
   })

@@ -12,7 +12,9 @@ type negotiationHistory struct {
 	replaceAfter    time.Time
 }
 
-func (h *negotiationHistory) resetFailures() {
+// A successful negotiation or an ambiguous issuance ends the suspicion,
+// but cannot move the one-rotation-per-renewal-window guard.
+func (h *negotiationHistory) clearSuspicion() {
 	h.failed, h.replace = p.TURNGrantID{}, p.TURNGrantID{}
 }
 
@@ -32,7 +34,7 @@ func (s *Sender) RecordNegotiation(id p.TURNGrantID, admitted bool) {
 	}
 	h := &state.negotiation
 	if admitted {
-		h.resetFailures()
+		h.clearSuspicion()
 		return
 	}
 	now := r.now()

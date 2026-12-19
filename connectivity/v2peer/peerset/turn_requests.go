@@ -72,24 +72,7 @@ func recheckDeadline(now time.Time, ms uint64) time.Time {
 	return now.Add(time.Duration(ms) * time.Millisecond)
 }
 
-type turnCooldown struct {
-	mode  p.TURNMode
-	until time.Time
-}
-
-// Targeted requests select one service and therefore one quota window.
-func serviceCooldown(now time.Time, delays p.TURNRecheck) turnCooldown {
-	if delays.ParallelMS > 0 {
-		return turnCooldown{p.TURNParallel, recheckDeadline(now, delays.ParallelMS)}
-	}
-	return turnCooldown{p.TURNAll, recheckDeadline(now, delays.FallbackMS)}
-}
-
-func (f *turnRequestPlan) vacant(c turnCooldown) {
-	b := f.batch(c.mode)
-	if b.recheck.IsZero() || c.until.Before(b.recheck) {
-		b.recheck = c.until
-	}
-	// Backfill only within the current level of network demand.
+// Backfill does not own the deadline for a targeted recovery.
+func (f *turnRequestPlan) backfill() {
 	f.parallel.complete, f.all.complete = false, false
 }

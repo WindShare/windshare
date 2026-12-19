@@ -2,6 +2,7 @@ package turnsession
 
 import (
 	"context"
+	"errors"
 
 	"github.com/windshare/windshare/core/session/turngrant"
 )
@@ -51,7 +52,9 @@ func (b issueBatch) Acquire(ctx context.Context, service string, fetch turngrant
 		state.pending = nil
 		// A timeout may already have cost one upstream attempt. Fall back to
 		// rebinding until normal renewal instead of forcing another issuance.
-		state.negotiation.resetFailures()
+		if _, denied := errors.AsType[turngrant.QuotaDenied](call.err); !denied {
+			state.negotiation.clearSuspicion()
+		}
 	}
 	close(call.done)
 	s.mu.Unlock()

@@ -37,6 +37,7 @@ func turnControlCases(t *testing.T) []any {
 	}
 	home := p.TURNGrant{ServiceID: "home", GrantID: p.TURNGrantID{1}, URLs: []string{"turn:localhost:3478", "turns:example.org:443?transport=tcp"}, Username: "guest", Password: "fixture", ValidForMS: 1800000, RenewAfterMS: 1770000}
 	rebound := home
+	rebound.Role = p.TURNRoleFallback
 	rebound.ValidForMS, rebound.RenewAfterMS = 31_000, 1_000
 	for _, g := range []p.TURNGrants{
 		{RequestID: 1, Status: p.TURNOK, HasFallback: true},
@@ -60,23 +61,26 @@ func turnControlCases(t *testing.T) []any {
 		}
 		cases = append(cases, map[string]any{"name": name, "sender": sender, "bodyB64": b64(body), "valid": false})
 	}
-	reject("unknown demand mode", false, []any{2, 1, 1, 3, []string{}})
+	reject("unknown demand mode", false, []any{3, 1, 1, 3, []string{}})
 	for _, id := range []string{"\u0085home", "home\u0085", "home\u00a0", "cafe\u0301"} {
-		reject("invalid service ID", false, []any{2, 1, 1, 2, []string{id}})
+		reject("invalid service ID", false, []any{3, 1, 1, 2, []string{id}})
 	}
-	reject("unknown grant status", true, []any{2, 2, 1, 5, false, p.TURNRecheck{}, []p.TURNGrant{}})
-	reject("partial without grants", true, []any{2, 2, 1, 4, true, p.TURNRecheck{}, []p.TURNGrant{}})
-	reject("retry with grants", true, []any{2, 2, 1, 3, true, p.TURNRecheck{}, []p.TURNGrant{home}})
-	reject("unconfigured with grants", true, []any{2, 2, 1, 2, false, p.TURNRecheck{}, []p.TURNGrant{home}})
-	reject("unconfigured with fallback", true, []any{2, 2, 1, 2, true, p.TURNRecheck{}, []p.TURNGrant{}})
-	reject("unconfigured with cooldown", true, []any{2, 2, 1, 2, false, p.TURNRecheck{ParallelMS: 1}, []p.TURNGrant{}})
+	badRole := home
+	badRole.Role = 2
+	reject("unknown service role", true, []any{3, 2, 1, 1, false, p.TURNRecheck{}, []p.TURNGrant{badRole}})
+	reject("unknown grant status", true, []any{3, 2, 1, 5, false, p.TURNRecheck{}, []p.TURNGrant{}})
+	reject("partial without grants", true, []any{3, 2, 1, 4, true, p.TURNRecheck{}, []p.TURNGrant{}})
+	reject("retry with grants", true, []any{3, 2, 1, 3, true, p.TURNRecheck{}, []p.TURNGrant{home}})
+	reject("unconfigured with grants", true, []any{3, 2, 1, 2, false, p.TURNRecheck{}, []p.TURNGrant{home}})
+	reject("unconfigured with fallback", true, []any{3, 2, 1, 2, true, p.TURNRecheck{}, []p.TURNGrant{}})
+	reject("unconfigured with cooldown", true, []any{3, 2, 1, 2, false, p.TURNRecheck{ParallelMS: 1}, []p.TURNGrant{}})
 	for _, delays := range [][]uint64{{0}, {0, 0, 0}, {p.MaxTURNRecheckMS + 1, 0}, {0, p.MaxTURNRecheckMS + 1}} {
-		reject("invalid recheck windows", true, []any{2, 2, 1, 1, false, delays, []p.TURNGrant{}})
+		reject("invalid recheck windows", true, []any{3, 2, 1, 1, false, delays, []p.TURNGrant{}})
 	}
 	for _, times := range [][2]uint64{{1, 2}, {0, 1}, {1, 0}} {
 		invalid := home
 		invalid.ValidForMS, invalid.RenewAfterMS = times[0], times[1]
-		reject("invalid renewal", true, []any{2, 2, 1, 1, false, p.TURNRecheck{}, []p.TURNGrant{invalid}})
+		reject("invalid renewal", true, []any{3, 2, 1, 1, false, p.TURNRecheck{}, []p.TURNGrant{invalid}})
 	}
 	return cases
 }
@@ -84,12 +88,12 @@ func turnControlCases(t *testing.T) []any {
 func TestTURNRejectsAmbiguousWireValues(t *testing.T) {
 	id := p.TURNGrantID{1}
 	row := func(grantID p.TURNGrantID, endpoint string) []any {
-		return []any{"home", grantID, []string{endpoint}, "user", "password", 0, 0}
+		return []any{"home", grantID, []string{endpoint}, "user", "password", 0, 0, p.TURNRoleParallel}
 	}
-	grants := func(rows ...[]any) []any { return []any{2, 2, 1, 1, false, p.TURNRecheck{}, rows} }
+	grants := func(rows ...[]any) []any { return []any{3, 2, 1, 1, false, p.TURNRecheck{}, rows} }
 	valid := row(id, "turn:localhost")
 	for _, invalid := range []any{
-		[]any{2, 1, 1, 1, []string{"home", "home"}}, []any{2, 3, 1, 1, []string{}},
+		[]any{3, 1, 1, 1, []string{"home", "home"}}, []any{3, 3, 1, 1, []string{}},
 		grants(valid, valid), grants(row(p.TURNGrantID{}, "turn:localhost")),
 		grants(row(id, "turn:[::::]")), grants(row(id, "turns:bad_host:443")),
 		grants(row(id, "turn:u@host")), grants(row(id, "turn:host:65536")),

@@ -174,7 +174,7 @@ func (s *grantRegistry) authorize(offer OfferGrant) (p.TURNGrant, bool) {
 	s.issued[grant.GrantID] = offer
 	state.refresh = now.Add(refreshInterval)
 	if !reused {
-		state.negotiation.resetFailures()
+		state.negotiation.clearSuspicion()
 	}
 	// Recovery just before renewal must not throttle the scheduled refresh.
 	if !offer.renewAt.IsZero() && offer.renewAt.Before(state.refresh) {

@@ -84,15 +84,133 @@ function fixture(
     available: (...ids: number[]) => { activeLanes = new Set(ids) },
     deliver: (lane: PeerAdmittedLane) => { delivered.add(laneKey(lane)) },
     reply: (status: TURNStatus = 'ok', services = status === 'ok' ? ['home'] : [], ttl = 60_000n,
-      request = requests.at(-1)!, recheck = { parallelMs: 0n, fallbackMs: 0n }, renewAfterMs = ttl - ttl / 4n) =>
+      request = requests.at(-1)!, recheck = { parallelMs: 0n, fallbackMs: 0n }, renewAfterMs = ttl - ttl / 4n,
+      fallback: readonly string[] = []) =>
       listener!(encodeTURNGrants({ requestId: request.requestId, status, hasFallback: true, recheck,
         grants: services.map(serviceId => ({
-          serviceId, grantId: new Uint8Array(16).fill(++value), urls: ['turn:localhost'],
+          serviceId, role: fallback.includes(serviceId) ? 'fallback' : 'parallel', grantId: new Uint8Array(16).fill(++value), urls: ['turn:localhost'],
           username: 'u', password: 'p', validForMs: ttl, renewAfterMs,
         })),
       })),
   }
 }
+
+const tail = { ...network, queuedBytes: 0, queuedBlocks: 0, inFlightBytes: 4096, remainingBytes: 4096,
+  unfinishedBytes: 4096, networkWaitingBytes: 0 }
+const blocked = { ...network, networkWaitingBytes: 0, remainingBytes: 1 }
+const cooldown = { parallelMs: 0n, fallbackMs: 6000n }
+
+async function activeFallback() {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', [])
+  f.step(3000)
+  f.reply('ok', ['backup'], 31_000n, undefined, undefined, 1000n, ['backup'])
+  const lane = { laneId: 2, laneEpoch: 1 }
+  f.attempts[0]!.finish({ type: 'admitted', lane })
+  await settle()
+  const lose = () => {
+    f.available(1)
+    f.manager.detached(f.attempts[0]!.path, lane)
+  }
+  return { f, lose }
+}
+
+it.each(['quota-first', 'loss-first'])('recovers a detached service on a stalled tail only (%s)', async order => {
+  const { f, lose } = await activeFallback()
+  f.step(0, tail)
+  if (order === 'loss-first') lose()
+  f.step(3000, tail)
+  expect(f.requests.at(-1)?.serviceIds).toEqual(['backup'])
+  f.reply('ok', [], 0n, undefined, cooldown)
+  if (order === 'quota-first') lose()
+  expect(f.slots.available).toBe(8)
+  const start = f.requests.length
+  let unfinishedBytes = tail.unfinishedBytes
+  for (let i = 0; i < 7; i++) {
+    unfinishedBytes -= 128
+    f.step(1000, { ...tail, unfinishedBytes })
+  }
+  f.step(2999, { ...tail, unfinishedBytes })
+  expect(f.requests).toHaveLength(start)
+  f.step(1, { ...tail, unfinishedBytes })
+  expect(f.requests).toHaveLength(start + 1)
+  expect(f.requests.at(-1)?.serviceIds).toEqual(['backup'])
+  f.reply('ok', ['backup'], 0n, undefined, undefined, 0n, ['backup'])
+  expect(f.attempts).toHaveLength(2)
+  await f.manager.reset()
+})
+
+it('recovers a route-blocked read after cooling, without polling during a sink wait or a control outage', async () => {
+  const { f, lose } = await activeFallback()
+  f.step(1000, blocked)
+  expect(f.requests.at(-1)?.serviceIds).toEqual(['backup'])
+  f.reply('ok', [], 0n, undefined, cooldown)
+  lose()
+  const start = f.requests.length
+  f.step(5999, blocked)
+  f.step(1, { ...blocked, capacityWaitingBytes: 1 })
+  f.available()
+  f.step(5000, blocked)
+  f.available(1)
+  const leases = Array.from({ length: 8 }, () => f.slots.acquire())
+  f.step(5000, blocked)
+  expect(f.requests).toHaveLength(start)
+  leases.forEach(lease => lease.close())
+  f.step(1000, blocked)
+  expect(f.requests).toHaveLength(start + 1)
+  expect(f.requests.at(-1)?.serviceIds).toEqual(['backup'])
+  await f.manager.reset()
+  f.step(10_000, blocked)
+  expect(f.requests).toHaveLength(start + 1)
+})
+
+it('keeps parallel recovery independent from idle fallback after mixed admission', async () => {
+  const f = fixture()
+  f.step(0)
+  f.reply('ok', [])
+  f.step(3000)
+  f.reply('ok', ['backup', 'fast'], 0n, undefined, undefined, 0n, ['backup'])
+  for (const [index, attempt] of f.attempts.entries()) {
+    const lane = { laneId: index + 2, laneEpoch: 1 }
+    attempt.finish({ type: 'admitted', lane })
+    await settle()
+    f.manager.detached(attempt.path, lane)
+  }
+  f.available(1)
+  const fast = { ...network, usefulBytes: 20 * MiB }
+  f.step(2000, fast)
+  expect(f.requests.slice(2).map(r => r.serviceIds)).toEqual([['fast']])
+  f.reply('ok', ['fast'], 0n)
+  f.step(3000, fast)
+  expect(f.requests.at(-1)?.serviceIds).toEqual(['backup'])
+  f.reply('ok', [], 0n, undefined, cooldown)
+  f.step(1000, fast)
+  expect(f.requests.at(-1)).toMatchObject({ mode: 'all', serviceIds: [] })
+  f.reply('ok', ['extra'], 0n)
+  expect(f.attempts).toHaveLength(4)
+  await f.manager.reset()
+})
+
+it('keeps all four healthy replacements when a detached service becomes eligible again', async () => {
+  const { f, lose } = await activeFallback()
+  f.step(1000, blocked)
+  f.reply('ok', [], 0n, undefined, cooldown)
+  lose()
+  f.step(1)
+  expect(f.requests.at(-1)?.serviceIds).toEqual([])
+  f.reply('ok', ['a', 'b', 'c', 'd'], 0n)
+  for (const [index, attempt] of f.attempts.slice(1).entries()) {
+    attempt.finish({ type: 'admitted', lane: { laneId: index + 3, laneEpoch: 1 } })
+  }
+  await settle()
+  const start = f.requests.length
+  f.step(8000, blocked)
+  expect(f.requests).toHaveLength(start)
+  expect(f.released).toEqual([])
+  expect(f.slots.available).toBe(4)
+  await f.manager.reset()
+})
 
 it('rechecks deferred capacity only when the quota window reopens and delivery still needs it', async () => {
   const f = fixture()

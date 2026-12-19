@@ -2,16 +2,9 @@ import type { TURNMode, TURNRecheck } from '../protocol/turn-control'
 
 export interface Retry { failures: number; due: number }
 export interface FullRequest extends Retry { mode: TURNMode; complete: boolean; recheck: number }
-export interface ServiceCooldown { mode: TURNMode; until: number }
 
 function deadline(now: number, delay: bigint): number {
   return delay === 0n ? Infinity : now + Number(delay)
-}
-
-// A targeted demand selects exactly one role.
-export function serviceCooldown(now: number, windows: TURNRecheck): ServiceCooldown | undefined {
-  if (windows.parallelMs) return { mode: 'parallel', until: deadline(now, windows.parallelMs) }
-  if (windows.fallbackMs) return { mode: 'all', until: deadline(now, windows.fallbackMs) }
 }
 
 function batch(mode: TURNMode): FullRequest {
@@ -48,9 +41,7 @@ export class TURNRequestPlan {
     this.all.recheck = mode === 'all' ? fallback : Math.min(this.all.recheck, fallback)
   }
 
-  vacant(cooldown: ServiceCooldown): void {
-    const owner = this[cooldown.mode]
-    owner.recheck = Math.min(owner.recheck, cooldown.until)
+  backfill(): void {
     this.parallel.complete = this.all.complete = false
   }
 }

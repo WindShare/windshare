@@ -84,7 +84,7 @@ After the handshake, every lane frame is an AES-256-GCM `OperationEnvelope` boun
 demand, revocation, mapping-ready, and network-change notices. Its body schema
 version evolves independently.
 
-TURN control v2 grants carry the remaining milliseconds to expiry and to renewal. Both are zero for static credentials. Rebinding changes the grant ID and preserves both deadlines. Accepted offers remain authorized until expiry across rotations. Ship matching sender and receiver builds together, since an incompatible control body terminates the session.
+TURN control v3 grants identify each service as `parallel` or `fallback` and carry the remaining milliseconds to expiry and renewal. Both times are zero for static credentials. Rebinding changes the grant ID and preserves both deadlines. Accepted offers remain authorized until expiry across rotations. Ship matching sender and receiver builds together, since an incompatible control body terminates the session.
 
 The sender tracks issuer failures per session and quota cooldowns per share. Recheck delays `[parallel_ms, fallback_ms]` give the earliest retry for each demand level. Zero means none. An `ok` batch may be empty while issuers wait. After three fast retries, further probes require slow or stalled delivery and a free place.
 

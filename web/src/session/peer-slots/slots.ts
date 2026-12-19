@@ -23,6 +23,10 @@ export class PeerSlotPool {
   readonly #slots = Array.from({ length: PEER_CONTINUATION_SLOTS },
     () => ({ sequence: 0n, occupied: false }))
 
+  get available(): number {
+    return this.#slots.filter(slot => !slot.occupied && slot.sequence < MAXIMUM_SEQUENCE).length
+  }
+
   acquire(): PeerSlotLease {
     const lease = this.tryAcquire()
     if (!lease) throw new RangeError('Peer negotiation slots are occupied')

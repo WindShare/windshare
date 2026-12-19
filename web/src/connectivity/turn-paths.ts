@@ -6,8 +6,8 @@ import { PeerSlotPool, type PeerSlotLease, type PeerAttemptOrdinal } from '../se
 import type { ReceiverSessionRuntime } from '../session/runtime'
 import type { PeerAttemptHandle } from './peer-set/contract'
 import type { PeerAdmittedLane } from './peer-failure'
-import { TURNDeliveryPressure, type TURNContentDemand } from './turn-demand'
-import { TURNRequestPlan, serviceCooldown, type FullRequest, type Retry, type ServiceCooldown } from './turn-requests'
+import { TURNDeliveryPressure, type TURNContentDemand, type TURNNeed } from './turn-demand'
+import { TURNRequestPlan, type FullRequest, type Retry } from './turn-requests'
 
 const BACKOFF_MS = [2000, 10_000, 30_000] as const
 const RESPONSE_MS = 8000
@@ -25,7 +25,14 @@ interface Leg {
   awaitingDelivery?: boolean
   refresh: number
 }
-interface Service extends Retry { id: string; cooldown?: ServiceCooldown; current: Leg; replacement?: Leg; work?: Promise<void> }
+interface Service extends Retry {
+  readonly id: string
+  readonly role: TURNGrant['role']
+  recheck: number
+  current: Leg
+  replacement?: Leg
+  work?: Promise<void>
+}
 interface Options {
   session: Pick<ReceiverSessionRuntime, 'subscribeTURNControls' | 'sendTURNControl' | 'availableLaneIds' | 'laneEpoch' | 'retireLaneIfCovered'>
   slots: PeerSlotPool
@@ -49,6 +56,7 @@ function sameLane(a: PeerAdmittedLane | undefined, b: PeerAdmittedLane): boolean
 function closeSlot(leg: Leg): void {
   leg.slot?.close()
   delete leg.slot
+  delete leg.identity
 }
 
 export class TURNPaths {
@@ -82,15 +90,38 @@ export class TURNPaths {
       this.#retry(request.owner)
     }
     this.#observeDeliveries()
-    const mode = this.#pressure.observe(now, demand)
-    if ((!mode && !this.#services.size) || !this.#options.session.availableLaneIds().length) return
-    if (mode && this.#hasRoom()) this.#considerFull(mode, now)
-    if (demand.unfinishedBytes === 0 && demand.networkWaitingBytes === 0) return
+    const need = this.#pressure.evaluate(now, demand)
+    if ((!need.discovery && !this.#services.size) || !this.#options.session.availableLaneIds().length) return
+    // Detached services claim open places first. Discovery can still run
+    // alongside live renewals, which have a predecessor to protect.
     for (const service of this.#services.values()) {
-      if (!service.work && now >= (service.cooldown?.until ?? 0) && now >= service.due && (!service.current.lane || now >= service.current.refresh)) {
-        this.#request(service)
-      }
+      if (!service.current.slot) this.#maintain(service, now, need)
     }
+    if (need.discovery && this.#hasRoom()) this.#considerFull(need.discovery, now)
+    for (const service of this.#services.values()) {
+      if (service.current.slot) this.#maintain(service, now, need)
+    }
+  }
+
+  #maintain(service: Service, now: number, need: TURNNeed): void {
+    if (service.work) return
+    const leg = service.current
+    if (!leg.lane) {
+      if (now < service.recheck) {
+        this.#releaseCoolingService(service)
+        return
+      }
+      if (service.role === 'fallback' && need.recovery !== 'all') {
+        closeSlot(leg)
+        return
+      }
+      if (!need.recovery || (!leg.slot && (!this.#hasRoom() || this.#pendingFull()))) return
+    } else if (!need.networkWork || now < leg.refresh) return
+    if (now >= service.recheck && now >= service.due) this.#request(service)
+  }
+
+  #pendingFull(): boolean {
+    return [...this.#requests.values()].some(({ owner }) => !('id' in owner))
   }
 
   #observeDeliveries(): void {
@@ -104,7 +135,7 @@ export class TURNPaths {
   }
 
   #considerFull(mode: TURNMode, now: number): void {
-    if ([...this.#requests.values()].some((request) => !('id' in request.owner))) return
+    if ([...this.#requests.values()].some(({ owner }) => !('id' in owner) || !owner.current.slot)) return
     const owner = this.#plan.begin(mode, now)
     if (owner) this.#request(owner)
   }
@@ -159,23 +190,13 @@ export class TURNPaths {
       this.#abortRequests()
       return
     }
-    const now = this.#options.now()
-    if (!('id' in owner)) this.#plan.observe(owner.mode, now, grants.recheck)
-    else if (!targetedGrant) {
-      const cooldown = serviceCooldown(now, grants.recheck)
-      if (cooldown) {
-        owner.cooldown = cooldown
-        this.#releaseCoolingService(owner)
-        return
-      }
-    }
-    if (grants.status === 'retry_later') {
-      this.#retry(owner)
+    if ('id' in owner) {
+      this.#applyServiceResponse(owner, grants, targetedGrant)
       return
     }
-    if ('id' in owner) {
-      if (targetedGrant) this.#connectService(owner, targetedGrant)
-      else this.#retry(owner)
+    this.#plan.observe(owner.mode, this.#options.now(), grants.recheck)
+    if (grants.status === 'retry_later') {
+      this.#retry(owner)
       return
     }
     this.#admitNewServices(this.#services, grants.grants)
@@ -183,31 +204,49 @@ export class TURNPaths {
     else owner.complete = true
   }
 
+  #applyServiceResponse(service: Service, grants: TURNGrants, grant?: TURNGrant): void {
+    if (grant) {
+      if (service.current.slot || this.#hasRoom()) this.#connectService(service, grant)
+      return
+    }
+    const delay = Math.max(Number(grants.recheck.parallelMs), Number(grants.recheck.fallbackMs))
+    if (delay === 0) {
+      this.#retry(service)
+      return
+    }
+    // A detached fallback can lose its outstanding claim before it owns
+    // a slot. Extending the same cooldown must not restart discovery.
+    if (!service.current.slot && service.recheck === 0) this.#plan.backfill()
+    service.recheck = this.#options.now() + delay
+    this.#releaseCoolingService(service)
+  }
+
   #admitNewServices(activation: Map<string, Service>, grants: readonly TURNGrant[]): void {
     for (const grant of grants) {
       if (this.#services !== activation) return
       if (this.#services.has(grant.serviceId)) continue
       if (!this.#hasRoom()) break
-      const service: Service = { id: grant.serviceId, current: { refresh: Infinity }, failures: 0, due: 0 }
+      const service: Service = { id: grant.serviceId, role: grant.role, recheck: 0, current: { refresh: Infinity }, failures: 0, due: 0 }
       this.#services.set(service.id, service)
       this.#connectService(service, grant)
     }
   }
 
   #releaseCoolingService(service: Service): void {
-    if (!service.cooldown || service.current.lane || service.work || this.#options.now() >= service.cooldown.until) return
-    // Keep live lanes until they detach. Only the freed slot can be backfilled.
+    if (!service.current.slot || service.current.lane || service.work || this.#options.now() >= service.recheck) return
     closeSlot(service.current)
-    this.#services.delete(service.id)
-    this.#plan.vacant(service.cooldown)
+    this.#plan.backfill()
   }
 
   #hasRoom(): boolean {
-    let occupied = 0
+    let occupied = 0, claiming = 0
     for (const service of this.#services.values()) {
-      if (!this.#exhausted(service)) occupied++
+      if (service.current.slot || service.work) occupied++
     }
-    return occupied < MAX_TURN_PATHS
+    for (const { owner } of this.#requests.values()) {
+      if ('id' in owner && !owner.current.slot && !owner.work) claiming++
+    }
+    return occupied + claiming < MAX_TURN_PATHS && this.#options.slots.available > claiming
   }
 
   #exhausted(service: Service): boolean {
@@ -217,6 +256,7 @@ export class TURNPaths {
 
   #connectService(service: Service, grant: TURNGrant): void {
     if (service.work) return
+    service.recheck = 0
     let finish!: () => void
     // Both starting a peer and withdrawing the previous lane can synchronously end the activation.
     service.work = new Promise<void>(resolve => { finish = resolve })

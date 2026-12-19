@@ -13,14 +13,44 @@ const SLOW_BYTES_PER_SECOND = 1024 * 1024
 interface Sample { at: number; useful: number }
 interface Pressure { started: number; progress: number; latest: Sample; samples: Sample[] }
 
+export interface TURNNeed {
+  discovery: TURNMode | undefined
+  recovery: TURNMode | undefined
+  networkWork: boolean
+}
+
 export class TURNDeliveryPressure {
+  #tail: { since: number; unfinished: number; useful: number } | undefined
+
+  evaluate(now: number, demand: TURNContentDemand): TURNNeed {
+    const discovery = this.observe(now, demand)
+    const { queuedBytes, capacityWaitingBytes, networkWaitingBytes, unfinishedBytes, usefulBytes } = demand
+    const networkWork = unfinishedBytes > 0 || networkWaitingBytes > 0 || queuedBytes > capacityWaitingBytes
+    const need = { discovery, recovery: discovery, networkWork }
+    if (queuedBytes > capacityWaitingBytes + networkWaitingBytes) {
+      need.recovery = 'all'
+    } else if (networkWaitingBytes > 0) {
+      need.recovery ??= 'parallel'
+    } else if (unfinishedBytes > 0 && capacityWaitingBytes === 0 && demand.remainingBytes <= demand.inFlightBytes) {
+      // Tail fragments can still advance between whole-block completions.
+      const previous = this.#tail
+      const progress = !previous || unfinishedBytes < previous.unfinished || usefulBytes > previous.useful
+      const since = progress ? now : previous.since
+      this.#tail = { since, unfinished: unfinishedBytes, useful: usefulBytes }
+      if (now - since >= STALL_MS) need.recovery = 'all'
+      return need
+    }
+    this.#tail = undefined
+    return need
+  }
+
   #pressure: Pressure | undefined
 
   observe(now: number, demand: TURNContentDemand): TURNMode | undefined {
     const fullWindow = demand.queuedBytes === 0 && demand.inFlightBytes > 0 &&
       demand.remainingBytes > demand.inFlightBytes && demand.capacityWaitingBytes === 0
     if (!fullWindow && demand.networkWaitingBytes === 0) {
-      this.reset()
+      this.#pressure = undefined
       return
     }
 
@@ -44,5 +74,8 @@ export class TURNDeliveryPressure {
     return latest.at - pressure.progress >= STALL_MS || undersupplied ? 'all' : 'parallel'
   }
 
-  reset(): void { this.#pressure = undefined }
+  reset(): void {
+    this.#pressure = undefined
+    this.#tail = undefined
+  }
 }

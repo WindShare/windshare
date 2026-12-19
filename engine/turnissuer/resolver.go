@@ -195,8 +195,8 @@ func (r *Resolver) issueSelected(ctx context.Context, request turngrant.IssueReq
 	} else {
 		credential, err = fetch()
 	}
-	if limit, ok := errors.AsType[rateLimit](err); ok {
-		request.Trace.Event("turn_issuer_limited", target.ID, d.Fields{"kind": d.Text(target.Kind), "retry_after_ms": d.Millis(limit.until.Sub(r.options.Now()))})
+	if limit, ok := errors.AsType[turngrant.QuotaDenied](err); ok && !limit.Until.IsZero() {
+		request.Trace.Event("turn_issuer_limited", target.ID, d.Fields{"kind": d.Text(target.Kind), "retry_after_ms": d.Millis(limit.Until.Sub(r.options.Now()))})
 	} else if err != nil {
 		request.Trace.Event("turn_grant_failed", target.ID, d.Fields{"kind": d.Text(target.Kind), "role": d.Text(target.EffectiveRole()), "reason": d.Text("issuer_unavailable")})
 	} else {

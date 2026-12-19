@@ -126,7 +126,7 @@ function createFakeSession(seed: number) {
           username: 'u',
           password: 'p',
           validForMs: 60_000n,
-          renewAfterMs: 45_000n,
+          renewAfterMs: 45_000n, role: 'parallel',
         })),
       }))
     },

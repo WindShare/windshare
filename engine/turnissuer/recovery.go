@@ -23,8 +23,8 @@ func (r *Resolver) fetchCredential(ctx context.Context, request turngrant.IssueR
 		request.Retries.Succeeded(target.ID)
 		return credential, nil
 	}
-	_, limited := errors.AsType[rateLimit](err)
-	if !limited && !errors.Is(err, errDisabled) && !errors.Is(ctx.Err(), context.Canceled) {
+	limit, limited := errors.AsType[turngrant.QuotaDenied](err)
+	if (!limited || limit.Until.IsZero()) && !errors.Is(err, errDisabled) && !errors.Is(ctx.Err(), context.Canceled) {
 		r.deferFailure(request, target, "issuance")
 	}
 	return credential, err

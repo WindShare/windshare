@@ -11,7 +11,7 @@ import {
 } from './cbor'
 
 export const MAX_TURN_PATHS = 4
-const TURN_SCHEMA = 2
+const TURN_SCHEMA = 3
 const MAX_RECHECK_MS = 86_400_000n
 const MAX_BODY = 16 * 1024
 const MAX_ID_BYTES = 128
@@ -28,7 +28,9 @@ export interface TURNDemand {
   readonly mode: TURNMode
   readonly serviceIds: readonly string[]
 }
+const roles = ['parallel', 'fallback'] as const
 export interface TURNGrant {
+  readonly role: (typeof roles)[number]
   readonly serviceId: string
   readonly grantId: Uint8Array<ArrayBuffer>
   readonly urls: readonly string[]
@@ -99,8 +101,10 @@ function turnURL(value: unknown): string {
   return url
 }
 function grant(value: unknown): TURNGrant {
-  const fields = requireArray(value, 7, 'TURN grant')
-  if (fields.length !== 7) throw new CborError('Invalid TURN grant')
+  const fields = requireArray(value, 8, 'TURN grant')
+  if (fields.length !== 8) throw new CborError('Invalid TURN grant')
+  const role = roles[Number(requireUnsigned(fields[7], 'TURN role'))]
+  if (!role) throw new CborError('Invalid TURN role')
   const validForMs = requireUnsigned(fields[5], 'TURN lifetime')
   const renewAfterMs = requireUnsigned(fields[6], 'TURN renewal')
   if (renewAfterMs > validForMs || (validForMs > 0n && renewAfterMs === 0n))
@@ -113,7 +117,7 @@ function grant(value: unknown): TURNGrant {
     urls,
     username: text(fields[3], MAX_CREDENTIAL_BYTES),
     password: text(fields[4], MAX_CREDENTIAL_BYTES),
-    validForMs, renewAfterMs,
+    validForMs, renewAfterMs, role,
   }
 }
 export function decodeTURNGrants(body: Uint8Array): TURNGrants {
@@ -143,7 +147,7 @@ export function encodeTURNGrants(value: TURNGrants): Uint8Array<ArrayBuffer> {
     statuses.indexOf(value.status) + 1,
     value.hasFallback,
     [value.recheck.parallelMs, value.recheck.fallbackMs],
-    value.grants.map((g) => [g.serviceId, g.grantId, g.urls, g.username, g.password, g.validForMs, g.renewAfterMs]),
+    value.grants.map((g) => [g.serviceId, g.grantId, g.urls, g.username, g.password, g.validForMs, g.renewAfterMs, roles.indexOf(g.role)]),
   ])
   decodeTURNGrants(body)
   return body

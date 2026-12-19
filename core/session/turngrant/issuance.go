@@ -16,12 +16,19 @@ func RenewalLead(lifetime time.Duration) time.Duration {
 
 type Credential struct {
 	ServiceID          string
+	Role               p.TURNRole
 	URLs               []string
 	Username, Password string
 	// The issuer owns expiry. Waiting for sibling issuers cannot extend a credential.
 	// A zero deadline is reserved for explicitly static credentials.
 	ExpiresAt time.Time
 }
+
+// A quota rejection leaves an early rotation outstanding. A zero deadline
+// uses the normal bounded backoff when the issuer supplied no delay.
+type QuotaDenied struct{ Until time.Time }
+
+func (QuotaDenied) Error() string { return "TURN issuer rate limited" }
 
 type FetchCredential func() (Credential, error)
 

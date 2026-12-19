@@ -84,9 +84,7 @@ func (r *Resolver) request(ctx context.Context, method, address, token string, b
 		return errUnavailable
 	}
 	if resp.StatusCode == http.StatusTooManyRequests && method == http.MethodPost {
-		if until := retryDeadline(r.options.Now(), resp.Header.Get("Retry-After"), data); !until.IsZero() {
-			return rateLimit{until}
-		}
+		return turngrant.QuotaDenied{Until: retryDeadline(r.options.Now(), resp.Header.Get("Retry-After"), data)}
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		var e struct{ Error string }
@@ -103,6 +101,9 @@ func (r *Resolver) request(ctx context.Context, method, address, token string, b
 
 func (r *Resolver) issue(ctx context.Context, s source, trace turngrant.Trace) (turngrant.Credential, error) {
 	c := turngrant.Credential{ServiceID: s.ID, URLs: slices.Clone(s.URLs)}
+	if s.EffectiveRole() == relayconfig.RoleFallback {
+		c.Role = p.TURNRoleFallback
+	}
 	switch s.Kind {
 	case relayconfig.TURNStatic:
 		c.Username, c.Password = s.Username, s.Password

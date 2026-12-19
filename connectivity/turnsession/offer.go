@@ -46,7 +46,7 @@ func (g OfferGrant) validAt(now time.Time) bool {
 func (g OfferGrant) grant(remainingMS uint64) p.TURNGrant {
 	c := g.credential
 	return p.TURNGrant{
-		GrantID: g.id, ServiceID: c.ServiceID, URLs: c.URLs,
+		GrantID: g.id, ServiceID: c.ServiceID, Role: c.Role, URLs: c.URLs,
 		Username: c.Username, Password: c.Password, ValidForMS: remainingMS,
 	}
 }

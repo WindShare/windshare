@@ -31,6 +31,7 @@ const (
 var turnBackoff = [...]time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}
 
 type turnRuntime interface {
+	HasUsableLanes() bool
 	DetachLane(session.LaneIdentity) bool
 	SetTURNControlHandler(func(context.Context, []byte) error)
 	SendTURNControl(context.Context, []byte) error
@@ -59,7 +60,8 @@ type turnService struct {
 	current, next    *turnLeg
 	retry            turnRetry
 	awaitingDelivery bool
-	cooldown         turnCooldown
+	role             p.TURNRole
+	recheck          time.Time
 }
 
 type requestState struct {
@@ -159,19 +161,46 @@ drained:
 			m.failed(now, r)
 		}
 	}
-	if !m.disabled {
-		mode := m.policy.Observe(now, d)
-		if len(m.services) < p.MaxGrantsPerMessage && !m.pending("") && m.full.needed(now, mode) {
-			m.request(now, mode, "", "")
+	need := m.policy.Observe(now, d)
+	if m.disabled || !m.runtime.HasUsableLanes() {
+		need = turnsession.Need{}
+	}
+	for id, service := range m.services {
+		if service.current.slot == nil {
+			m.maintainService(now, id, service, need, failedLanes)
 		}
 	}
-	// Route-blocked reads (CapacityRoute) stay out of NetworkWaitingBytes so
-	// suspended lanes do not trigger escalation, yet active TURN services must
-	// still recover whenever queued work is not blocked on consumer backpressure.
-	networkDemand := d.UnfinishedBytes > 0 || d.NetworkWaitingBytes > 0 || d.QueuedBytes > d.CapacityWaitingBytes
-	for id, service := range m.services {
-		m.maintainService(now, id, service, networkDemand, failedLanes)
+	if m.full.needed(now, need.Discovery) && !m.pending("") && m.hasRoom() && m.claimingSlots() == 0 {
+		m.request(now, need.Discovery, "", "")
 	}
+	for id, service := range m.services {
+		if service.current.slot != nil {
+			m.maintainService(now, id, service, need, failedLanes)
+		}
+	}
+}
+
+// Detached services retain their retry history without reserving a place.
+// An outstanding targeted request counts once until its reply can claim a slot.
+func (m *turnManager) hasRoom() bool {
+	claimed := m.claimingSlots()
+	occupied := claimed
+	for _, s := range m.services {
+		if s.current.slot != nil || s.next != nil {
+			occupied++
+		}
+	}
+	return occupied < p.MaxGrantsPerMessage && m.pool.Available() > claimed
+}
+
+func (m *turnManager) claimingSlots() int {
+	claimed := 0
+	for _, r := range m.wait {
+		if s := m.services[r.service]; s != nil && s.current.slot == nil {
+			claimed++
+		}
+	}
+	return claimed
 }
 
 func (m *turnManager) laneDelivered(id session.LaneIdentity) bool {
@@ -280,22 +309,20 @@ func (m *turnManager) maintainService(
 	now time.Time,
 	id string,
 	s *turnService,
-	networkDemand bool,
+	need turnsession.Need,
 	failedLanes []lanes.Identity,
 ) {
 	m.settleReplacement(now, s)
 	m.observeLegLifecycle(now, s)
 	stalledNow := m.observeStalledLeg(now, s, failedLanes)
 	l := s.current
-	if now.Before(s.cooldown.until) {
-		// A live predecessor may still deliver. A lost lane must not reserve
-		// one of the four places while another issuer can cover it.
-		if l.stop == nil && s.next == nil {
-			l.close()
-			delete(m.services, id)
-			m.full.vacant(s.cooldown)
+	// A healthy predecessor may still deliver while issuance is blocked.
+	// Once lost, it must not reserve space for an idle or cooling service.
+	if l.stop == nil && s.next == nil && l.slot != nil && (now.Before(s.recheck) || (s.role == p.TURNRoleFallback && !need.Recover(s.role))) {
+		l.close()
+		if now.Before(s.recheck) {
+			m.full.backfill()
 		}
-		return
 	}
 	if (l.stop == nil || l.stalled) && s.next == nil && (s.retry.exhausted() || m.disabled) && !m.pending(id) {
 		if l.stalled && l.stop != nil {
@@ -311,9 +338,20 @@ func (m *turnManager) maintainService(
 	if s.next != nil || (l.stop != nil && !signalled(l.ready)) {
 		return
 	}
-	if reason := m.refreshReason(now, s); reason != "" && (networkDemand || stalledNow) && !m.disabled && s.retry.ready(now) && !m.pending(id) {
-		m.request(now, p.TURNAll, id, reason)
+	if now.Before(s.recheck) || !s.retry.ready(now) || m.pending(id) || m.disabled {
+		return
 	}
+	reason := m.refreshReason(now, s)
+	if reason == "" || !need.NetworkWork {
+		return
+	}
+	if reason != turnReasonCredentialRefresh && !need.Recover(s.role) && !stalledNow {
+		return
+	}
+	if l.slot == nil && (!m.hasRoom() || m.pending("")) {
+		return
+	}
+	m.request(now, p.TURNAll, id, reason)
 }
 
 func (m *turnManager) pending(id string) bool {
@@ -373,7 +411,12 @@ func (m *turnManager) accept(now time.Time, g p.TURNGrants) {
 	if r.service == "" {
 		m.full.observe(now, r.mode, g.Recheck)
 	} else if s := m.services[r.service]; s != nil && len(g.Grants) == 0 && g.Recheck != (p.TURNRecheck{}) {
-		s.cooldown = serviceCooldown(now, g.Recheck)
+		// An idle fallback may already have released its slot. Only the
+		// first deferral frees its outstanding claim for discovery.
+		if s.current.slot == nil && s.recheck.IsZero() {
+			m.full.backfill()
+		}
+		s.recheck = recheckDeadline(now, max(g.Recheck.ParallelMS, g.Recheck.FallbackMS))
 		return
 	}
 	if g.Status == p.TURNRetryLater {
@@ -401,15 +444,19 @@ func (m *turnManager) accept(now time.Time, g p.TURNGrants) {
 func (m *turnManager) acceptService(now time.Time, grant p.TURNGrant, refresh bool) {
 	s := m.services[grant.ServiceID]
 	if s == nil {
-		if _, spent := m.exhausted[grant.ServiceID]; spent || refresh || len(m.services) >= p.MaxGrantsPerMessage {
+		if _, spent := m.exhausted[grant.ServiceID]; spent || refresh || !m.hasRoom() {
 			return
 		}
-		s = &turnService{current: &turnLeg{}}
+		s = &turnService{current: &turnLeg{}, role: grant.Role}
 		m.services[grant.ServiceID] = s
 	} else if !refresh || s.next != nil {
 		// Full responses can replay live grants and must not renew their lanes.
 		return
 	}
+	if refresh && s.current.slot == nil && !m.hasRoom() {
+		return
+	}
+	s.recheck = time.Time{}
 	target := s.current
 	protect := target.stop != nil && signalled(target.ready) && !signalled(target.done) &&
 		!m.retireIfCovered(target, nil)
