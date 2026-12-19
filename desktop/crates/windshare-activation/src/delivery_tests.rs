@@ -279,6 +279,52 @@ fn base_state(owner_running: bool) -> FakeState {
 }
 
 #[test]
+fn one_session_preserves_separate_drop_receipts_and_a_shared_deadline() {
+    let transport = FakeTransport {
+        state: Arc::new(Mutex::new(FakeState {
+            make_running_after_spawn: true,
+            ..base_state(false)
+        })),
+    };
+    let mut session = DeliverySession::new(Instant::now() + Duration::from_secs(1), Duration::ZERO);
+    let requests = [
+        sample_activation(),
+        sample_activation(),
+        Activation::ShowWindow,
+    ];
+    let launch = OwnerLaunch::new(Path::new("windshare"));
+    for request in &requests {
+        session
+            .deliver(
+                &transport,
+                request,
+                None,
+                launch,
+                &ConfigRequirement::Unspecified,
+            )
+            .unwrap();
+    }
+    session.deadline = Instant::now();
+    assert!(
+        session
+            .deliver(
+                &transport,
+                &sample_activation(),
+                None,
+                launch,
+                &ConfigRequirement::Unspecified
+            )
+            .is_err()
+    );
+    let state = transport.state.lock().unwrap();
+    assert_eq!(state.spawned_launches.len(), 1);
+    assert_eq!(
+        state.accepted,
+        requests.map(|request| (state.instance, request))
+    );
+}
+
+#[test]
 fn failed_cold_start_bails_immediately_instead_of_respawning_until_timeout() {
     let state = Arc::new(Mutex::new(FakeState {
         spawn_outcomes: VecDeque::from([VecDeque::from([Some(ExitOutcome::Failed(Some(1)))])]),

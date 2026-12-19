@@ -15,6 +15,16 @@ pub fn activation_failure(error: &(dyn std::error::Error + 'static)) -> String {
 }
 
 impl Language {
+    #[cfg(target_os = "macos")]
+    pub const fn dock_handoff_unconfirmed(self) -> &'static str {
+        match self {
+            Self::English => {
+                "Couldn’t confirm every Dock request. Check WindShare before trying again."
+            }
+            Self::SimplifiedChinese => "部分来自程序坞的操作未能确认。重试前，请先查看 WindShare。",
+        }
+    }
+
     pub const fn selection_url_error(self, error: SelectionUrlError) -> &'static str {
         match (self, error) {
             (Self::English, SelectionUrlError::Empty) => {

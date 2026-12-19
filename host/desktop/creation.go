@@ -96,7 +96,7 @@ func (a *Application) admit(op *operation) {
 }
 
 func (a *Application) admitAfter(op *operation, previous <-chan struct{}) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 	op.phase, op.cancel = admission{}, cancel
 	// The admission intent fixes the capture interval. A queued or retried
 	// connection cannot join a later recording by keeping an old sink.
@@ -181,8 +181,10 @@ func (a *Application) completeAdmission(ctx context.Context, op *operation, phas
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	op.phase = phase
+	// The first cancellation wins even if shutdown overlaps a user cancellation.
+	shutdown := errors.Is(context.Cause(ctx), engine.ErrApplicationClosed)
 	if current, ok := phase.(running); ok {
-		if a.closing {
+		if shutdown {
 			current.task.StopForShutdown()
 		} else if ctx.Err() != nil {
 			current.task.Cancel()
@@ -191,10 +193,14 @@ func (a *Application) completeAdmission(ctx context.Context, op *operation, phas
 		a.readers.Add(1)
 		go a.observe(op.id, current.task)
 	} else {
-		if a.closing || ctx.Err() != nil {
-			op.phase = terminal{result: Completion{Outcome: OutcomeCancelled, StopReason: Cancelled}}
+		if ctx.Err() != nil {
+			reason := Cancelled
+			if shutdown {
+				reason = ApplicationClosed
+			}
+			op.phase = terminal{result: Completion{Outcome: OutcomeCancelled, StopReason: reason}}
 		}
-		op.cancel()
+		op.cancel(nil)
 		op.cancel = nil
 	}
 	a.snapshotLocked()
@@ -285,7 +291,7 @@ func (a *Application) switchRelay(id, relayURL string, loaded *relayconfig.Prefe
 		if !active.task.CancelBeforeReady() {
 			return nil
 		}
-		op.cancel()
+		op.cancel(nil)
 		previousTaskID = string(active.task.ID())
 		previousDone = active.task.Done()
 	}

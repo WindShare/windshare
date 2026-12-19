@@ -4,9 +4,13 @@ pub use config::{ConfigConflict, ConfigRequirement};
 #[cfg(target_os = "macos")]
 mod exit_watch;
 #[cfg(target_os = "macos")]
+mod handoff;
+#[cfg(target_os = "macos")]
 mod launch_services;
 #[cfg(target_os = "macos")]
-pub use launch_services::{HANDOFF_LIMIT, handoff_during_shutdown};
+pub use handoff::DockHandoff;
+#[cfg(target_os = "macos")]
+pub use notify::report_handoff_failure;
 #[cfg(target_os = "macos")]
 pub(crate) mod notify;
 #[cfg(target_os = "macos")]
@@ -42,8 +46,7 @@ fn short_runtime_directory() -> std::path::PathBuf {
     std::path::Path::new("/private/tmp").join(format!("windshare-runtime-{uid}"))
 }
 
-/// A Dock event is handed to Launch Services as received. The next owner
-/// creates the share intent after accepting the document event.
+/// Each drop keeps its original selection boundary until delivery.
 #[derive(Debug, PartialEq, Eq)]
 pub enum DockRequest {
     Reopen,

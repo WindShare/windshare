@@ -110,7 +110,7 @@ type operation struct {
 	explicitRelays          []string
 	createdAt               time.Time
 	phase                   operationPhase
-	cancel                  context.CancelFunc
+	cancel                  context.CancelCauseFunc
 	officialFailureGrant    officialAuthorizationGrant
 	officialFailureRecorded bool
 }
@@ -321,7 +321,7 @@ func (a *Application) cancel(id string) error {
 		a.cancelSetupLocked()
 	}
 	if op.cancel != nil {
-		op.cancel()
+		op.cancel(nil)
 	}
 	switch current := op.phase.(type) {
 	case running:
@@ -352,7 +352,7 @@ func (a *Application) beginShutdown() {
 			runningShares++
 		case admission:
 			if op.cancel != nil {
-				op.cancel()
+				op.cancel(engine.ErrApplicationClosed)
 				admissions++
 			}
 		}

@@ -463,11 +463,22 @@ impl<Owner: ShareOwner> Application<Owner> {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn is_closing(&self) -> bool {
+        matches!(
+            self.state.lock().expect("activation state").lifetime,
+            Lifetime::Closing
+        )
+    }
+
     pub fn begin_shutdown(&self) {
         self.close_locked(&mut self.state.lock().expect("activation state"));
     }
 
     fn close_locked(&self, state: &mut State<Owner>) {
+        if matches!(state.lifetime, Lifetime::Closing) {
+            return;
+        }
         if let Ok(controller) = state.lifetime.local_owner() {
             controller.begin_shutdown();
         }

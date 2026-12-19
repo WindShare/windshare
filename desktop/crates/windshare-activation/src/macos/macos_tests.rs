@@ -180,6 +180,53 @@ fn sample_finder_urls(dir: &Path) -> (PathBuf, PathBuf, String, String) {
 }
 
 #[test]
+fn dock_handoff_requires_an_owner_receipt_and_never_splits_a_drop() {
+    let (dir, scope) = isolated_scope();
+    let _owner = scope.elect().unwrap().unwrap();
+    let instance = IntentId::new();
+    let (sent, received) = std::sync::mpsc::channel();
+    let _server = Server::start(scope.clone(), move |request| match request {
+        Request::Probe => Reply::Status {
+            instance,
+            phase: Phase::Running,
+        },
+        Request::Activate {
+            activation: Activation::ShowWindow,
+            ..
+        } => Reply::Rejected {
+            message: "busy".into(),
+        },
+        Request::Activate {
+            activation: Activation::ShareSelection(intent),
+            ..
+        } => {
+            sent.send(intent).unwrap();
+            Reply::Accepted { instance }
+        }
+    })
+    .unwrap();
+    let (file, folder, url, folder_url) = sample_finder_urls(dir.path());
+    let mut handoff =
+        DockHandoff::new(scope, false, Instant::now() + Duration::from_secs(2)).unwrap();
+    assert!(handoff.deliver(DockRequest::Reopen).is_err());
+    let invalid = DockRequest::OpenUrls(vec![url.clone(), "https://example.com/a".into()]);
+    assert_eq!(
+        handoff
+            .deliver(invalid)
+            .unwrap_err()
+            .downcast_ref::<SelectionUrlError>(),
+        Some(&SelectionUrlError::NonLocal)
+    );
+    handoff
+        .deliver(DockRequest::OpenUrls(vec![url, folder_url]))
+        .unwrap();
+    let intent = received.try_recv().unwrap();
+    assert_eq!(intent.source, EntrySource::FileManager);
+    assert_eq!(intent.roots, [file, folder]);
+    assert!(received.try_recv().is_err());
+}
+
+#[test]
 fn open_urls_resolves_local_and_file_reference_urls_and_categorizes_rejections() {
     let dir = tempfile::tempdir().unwrap();
     let (canonical_file, canonical_folder, ref_str, folder_str) = sample_finder_urls(dir.path());

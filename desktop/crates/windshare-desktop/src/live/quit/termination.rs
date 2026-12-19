@@ -64,7 +64,7 @@ impl Termination {
         }
     }
 
-    pub(super) const fn begin_join(&mut self) -> bool {
+    pub(super) const fn window_closed(&mut self) -> bool {
         let completion = match self {
             Self::Running => Completion::Quit,
             Self::Requested(_) | Self::Cancelling => Completion::Reply,

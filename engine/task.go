@@ -20,6 +20,9 @@ type TaskSettlement = task.Settlement
 type TaskCompletion[T any] = task.Completion[T]
 type TaskResult[T any] = task.Result[T]
 
+// ErrApplicationClosed lets a host signal shutdown before it receives a task handle.
+var ErrApplicationClosed = task.ErrApplicationClosed
+
 var ErrInvalidTaskSettlement = task.ErrInvalidSettlement
 
 const (

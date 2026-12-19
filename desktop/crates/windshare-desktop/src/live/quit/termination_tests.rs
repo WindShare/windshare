@@ -4,7 +4,7 @@ use super::*;
 fn startup_never_defers_to_an_unbound_window() {
     let mut state = Termination::default();
     assert_eq!(state.request(0), Request::Cancel);
-    assert!(!state.begin_join());
+    assert!(!state.window_closed());
 }
 
 #[test]
@@ -12,7 +12,7 @@ fn window_quit_takes_over_an_unsent_native_cancellation() {
     let mut state = Termination::Running;
     assert_eq!(state.request(1), Request::Notify);
     assert!(state.cancel(1));
-    assert!(state.begin_join());
+    assert!(state.window_closed());
     assert!(!state.finish_cancel());
     assert_eq!(state.finish_join(), Some(Completion::Reply));
 }
@@ -34,13 +34,13 @@ fn native_requests_share_one_decision_and_can_be_cancelled() {
 }
 
 #[test]
-fn native_confirmation_commits_one_join_before_replying() {
+fn losing_the_window_during_confirmation_joins_once_before_replying() {
     let mut state = Termination::Running;
     assert_eq!(state.request(1), Request::Notify);
     assert_eq!(state.finish_join(), None);
-    assert!(state.begin_join());
+    assert!(state.window_closed());
     assert!(!state.cancel(1));
-    assert!(!state.begin_join());
+    assert!(!state.window_closed());
     assert_eq!(state.request(1), Request::Defer);
     assert_eq!(state.finish_join(), Some(Completion::Reply));
     assert_eq!(state.finish_join(), None);
@@ -50,11 +50,11 @@ fn native_confirmation_commits_one_join_before_replying() {
 #[test]
 fn window_quit_only_initiates_termination_if_appkit_is_not_already_waiting() {
     let mut window = Termination::Running;
-    assert!(window.begin_join());
+    assert!(window.window_closed());
     let mut overlapping = window;
     assert_eq!(window.finish_join(), Some(Completion::Quit));
     assert_eq!(window.request(0), Request::Allow);
     assert_eq!(overlapping.request(0), Request::Defer);
     assert_eq!(overlapping.finish_join(), Some(Completion::Reply));
-    assert!(!overlapping.begin_join());
+    assert!(!overlapping.window_closed());
 }

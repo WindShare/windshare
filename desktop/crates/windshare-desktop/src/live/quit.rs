@@ -1,5 +1,3 @@
-#[cfg(any(target_os = "macos", test))]
-mod handoffs;
 #[cfg(target_os = "macos")]
 pub(super) mod macos;
 #[cfg(any(target_os = "macos", test))]
@@ -42,8 +40,6 @@ impl Desktop {
             session
                 .host
                 .update(cx, |host, cx| host.set_exiting(true, cx));
-            #[cfg(target_os = "macos")]
-            macos::join_host(session.controller(cx).clone(), cx);
         }
         tracing::info!(
             event = "desktop.window_close_requested",
@@ -117,7 +113,7 @@ impl Desktop {
             cx,
         );
         #[cfg(target_os = "macos")]
-        let termination = cx.global::<macos::AppTermination>().clone();
+        let app = cx.to_async();
         cx.spawn_in(window, async move |view, cx| {
             let confirmed = answer.await == Ok(CONFIRM_QUIT);
             if let Err(error) = view.update_in(cx, |this, window, cx| {
@@ -146,7 +142,7 @@ impl Desktop {
                     %error
                 );
                 #[cfg(target_os = "macos")]
-                termination.window_unavailable(generation);
+                app.update(macos::window_closed);
             }
         })
         .detach();

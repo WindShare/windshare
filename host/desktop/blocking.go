@@ -74,7 +74,7 @@ func (a *Application) retainFailedSelectionLocked(op *operation, current running
 		return false
 	}
 	if op.cancel != nil {
-		op.cancel()
+		op.cancel(nil)
 		op.cancel = nil
 	}
 	op.phase = awaitingNetwork{

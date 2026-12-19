@@ -1,5 +1,7 @@
 mod application;
 mod blocking;
+#[cfg(any(target_os = "macos", test))]
+mod dock;
 mod host_store;
 mod presentation;
 mod projection;
@@ -153,17 +155,21 @@ fn apply_startup_activation_token(
 
 fn run_owner(
     scope: Scope,
-    _owner: InstanceOwner,
+    owner: InstanceOwner,
     activation: Activation,
     activation_token: Option<&ActivationToken>,
     compact: bool,
 ) -> Result<(), RunError> {
     let application = application::Application::new();
-    let _server = {
+    #[cfg(target_os = "macos")]
+    let dock_scope = scope.clone();
+    let server = {
         let receiver = application.clone();
         windshare_activation::Server::start(scope, move |request| receiver.receive(request))
             .map_err(|error| RunError::Launch(format!("{error:#}")))?
     };
+    #[cfg(not(target_os = "macos"))]
+    let _instance = (server, owner);
     let controller = Controller::start().map_err(|error| RunError::Launch(error.to_string()))?;
     application.attach_owner(controller.clone());
     // Cold-start `ShowWindow` opens the initial window directly via `cx.open_window`
@@ -196,7 +202,9 @@ fn run_owner(
         activation_token,
     );
     #[cfg(target_os = "macos")]
-    termination.register_activations(&app, &application, compact);
+    let dock = dock::Dock::register(&app, &application, dock_scope, server, owner, compact);
+    #[cfg(target_os = "macos")]
+    let shutdown_controller = controller.clone();
     app.run(move |cx| {
         // GPUI preserves a Windows-granted package identity and applies this
         // fallback only to unpackaged processes, including Explorer cold starts.
@@ -270,7 +278,7 @@ fn run_owner(
             })
             .expect("open WindShare window");
         #[cfg(target_os = "macos")]
-        termination.bind(window, cx);
+        termination.bind(window, shutdown_controller, dock, cx);
         #[cfg(not(target_os = "macos"))]
         let _ = window;
         // Activates the `NSApplication` on macOS; GPUI's Windows and Linux backends
