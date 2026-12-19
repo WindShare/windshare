@@ -2,7 +2,7 @@
 use super::SubmissionError;
 use std::collections::VecDeque;
 use windshare_activation::{
-    DeliveryError,
+    DeliveryError, SelectionError,
     macos::{DockRequest, SelectionUrlError},
     protocol::{EncodeError, PRESENTATION_CAPACITY},
 };
@@ -10,6 +10,10 @@ use windshare_activation::{
 #[derive(Debug, PartialEq, Eq)]
 enum Failure {
     Selection(SelectionUrlError),
+    InvalidSelection {
+        request: usize,
+        error: SelectionError,
+    },
     TooLarge,
     Submission(SubmissionError),
     Rejected(String),
@@ -17,11 +21,12 @@ enum Failure {
     Unconfirmed,
 }
 
-impl From<DeliveryError> for Failure {
-    fn from(error: DeliveryError) -> Self {
+impl Failure {
+    fn from_delivery(request: usize, error: DeliveryError) -> Self {
         match error {
             DeliveryError::Unconfirmed(_) => Self::Unconfirmed,
             DeliveryError::Rejected(message) => Self::Rejected(message),
+            DeliveryError::InvalidSelection(error) => Self::InvalidSelection { request, error },
             DeliveryError::NotSubmitted(error) => {
                 match (
                     error.downcast_ref::<SelectionUrlError>(),
@@ -48,12 +53,16 @@ impl Report {
         match result {
             Ok(()) => self.accepted += 1,
             Err(error) => {
+                // Receipts arrive in order. The request number identifies the failed
+                // selection without exposing its paths in the system notice.
+                let request = self.accepted + self.failed + 1;
                 tracing::warn!(
                     event = "activation.macos_handoff_failed",
                     session = std::process::id(),
+                    request,
                     ?error
                 );
-                self.fail(error.into());
+                self.fail(Failure::from_delivery(request, error));
             }
         }
     }

@@ -32,6 +32,14 @@ impl Language {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn dock_selection_failure(self, request: usize, reason: &str) -> String {
+        match self {
+            Self::English => format!("Request {request} couldn’t start a share. {reason}"),
+            Self::SimplifiedChinese => format!("第 {request} 次请求未能创建分享。{reason}"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub const fn dock_handoff_not_submitted(self) -> &'static str {
         match self {
             Self::English => "Couldn’t send the Dock request. Reopen WindShare and try again.",

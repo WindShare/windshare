@@ -48,7 +48,8 @@ pub struct ShareIntent {
 }
 
 /// Categorized validation error for a [`ShareIntent`]'s selected paths.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum IntentValidationError {
     Empty,
     TooManyRoots,
@@ -79,6 +80,39 @@ impl std::fmt::Display for IntentValidationError {
 }
 
 impl std::error::Error for IntentValidationError {}
+
+/// Repeating these paths cannot succeed. No share operation owns them.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionError {
+    Intent(IntentValidationError),
+    NonUnicodePath,
+    RequestTooLarge,
+}
+
+impl SelectionError {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Intent(error) => error.reason(),
+            Self::NonUnicodePath => "non_unicode_path",
+            Self::RequestTooLarge => "share_selection_too_large",
+        }
+    }
+}
+
+impl std::fmt::Display for SelectionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Intent(error) => error.fmt(formatter),
+            Self::NonUnicodePath => formatter.write_str(
+                "A selected path cannot be represented as Unicode. Rename the file or folder and try again.",
+            ),
+            Self::RequestTooLarge => formatter.write_str(
+                "The share request is too large. Select fewer files or folders and try again.",
+            ),
+        }
+    }
+}
 
 impl ShareIntent {
     pub fn new(source: EntrySource, roots: Vec<PathBuf>) -> Self {

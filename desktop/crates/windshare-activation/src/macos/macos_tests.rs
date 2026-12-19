@@ -198,8 +198,13 @@ fn dock_handoff_requires_an_owner_receipt_and_never_splits_a_drop() {
         },
         Request::Activate {
             activation: Activation::ShareSelection(intent),
+            selection_feedback,
             ..
         } => {
+            assert_eq!(
+                selection_feedback,
+                crate::protocol::SelectionFeedback::Sender
+            );
             sent.send(intent).unwrap();
             Reply::Accepted { instance }
         }

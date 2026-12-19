@@ -2,6 +2,7 @@ use super::{DockRequest, Scope, parse_open_urls, scope::OwnerHandle};
 use crate::{
     Activation, ConfigRequirement, EntrySource, OwnerLaunch, ShareIntent,
     delivery::{DeliveryError, DeliverySession, RETRY_INTERVAL},
+    protocol::SelectionFeedback,
 };
 use std::{path::PathBuf, time::Instant};
 
@@ -24,7 +25,7 @@ impl DockHandoff {
             executable: std::env::current_exe()?,
             compact,
             config: ConfigRequirement::current()?,
-            session: DeliverySession::new(deadline, RETRY_INTERVAL),
+            session: DeliverySession::new(deadline, RETRY_INTERVAL, SelectionFeedback::Sender),
         })
     }
 

@@ -198,8 +198,19 @@ impl Dock {
             return;
         };
         drop(inbox);
+        let selection_message;
         let message = match failure {
             Failure::Selection(reason) => language.selection_url_error(reason),
+            Failure::InvalidSelection { request, error } => {
+                let reason = language
+                    .admission_error(windshare_host::AdmissionError::InvalidSelection(error));
+                if accepted + failed > 1 {
+                    selection_message = language.dock_selection_failure(request, reason);
+                    &selection_message
+                } else {
+                    reason
+                }
+            }
             Failure::TooLarge => language.share_selection_too_large_text(),
             Failure::Submission(reason) => language.submission_error(reason),
             Failure::Rejected(ref message) => message,

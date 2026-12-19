@@ -1,7 +1,7 @@
 use crate::{
     Activation, ActivationToken, ConfigRequirement, EntrySource, ForegroundPresentation, IntentId,
     OwnerLaunch, Phase, Reply, Request,
-    protocol::{self, EncodeError},
+    protocol::{self, EncodeError, SelectionFeedback},
     server::{ExchangeFailure, exchange},
     transport::{OwnerProcess, Transport},
 };
@@ -46,18 +46,22 @@ fn deliver_with_options<T: Transport>(
     timeout: Duration,
     retry_interval: Duration,
 ) -> anyhow::Result<()> {
-    DeliverySession::new(Instant::now() + timeout, retry_interval)
-        .deliver(transport, activation, activation_token, launch, config)
-        .map_err(DeliveryError::into_launch_error)
+    DeliverySession::new(
+        Instant::now() + timeout,
+        retry_interval,
+        SelectionFeedback::Window,
+    )
+    .deliver(transport, activation, activation_token, launch, config)
+    .map_err(DeliveryError::into_launch_error)
 }
 
-/// Success transfers responsibility for presentation to the owner, even
-/// when it presents a selection error. Only unresolved submissions need to
-/// warn the caller against blindly repeating a share.
+/// Only unresolved submissions need to warn the caller against blindly
+/// repeating a share. Selection failures return to the sender when it owns feedback.
 #[derive(Debug)]
 pub enum DeliveryError {
     NotSubmitted(anyhow::Error),
     Rejected(String),
+    InvalidSelection(crate::SelectionError),
     Unconfirmed(MissingReceipt),
 }
 
@@ -67,6 +71,7 @@ impl DeliveryError {
             // Selection and encoding errors already have their own localized recovery.
             Self::NotSubmitted(error) => error,
             Self::Rejected(message) => anyhow::Error::msg(message),
+            Self::InvalidSelection(error) => anyhow::Error::msg(error),
             Self::Unconfirmed(receipt) => receipt.into(),
         }
     }
@@ -101,15 +106,21 @@ impl std::error::Error for MissingReceipt {}
 pub struct DeliverySession<P> {
     deadline: Instant,
     retry_interval: Duration,
+    selection_feedback: SelectionFeedback,
     child: Option<P>,
     launches: u32,
 }
 
 impl<P: OwnerProcess> DeliverySession<P> {
-    pub(crate) const fn new(deadline: Instant, retry_interval: Duration) -> Self {
+    pub(crate) const fn new(
+        deadline: Instant,
+        retry_interval: Duration,
+        selection_feedback: SelectionFeedback,
+    ) -> Self {
         Self {
             deadline,
             retry_interval,
+            selection_feedback,
             child: None,
             launches: 0,
         }
@@ -128,6 +139,7 @@ impl<P: OwnerProcess> DeliverySession<P> {
         let mut pending = PendingActivation {
             activation,
             config,
+            selection_feedback: self.selection_feedback,
             target: DeliveryTarget::Discovering,
         };
         let mut foreground = ForegroundPresentation::from_token(activation_token);
@@ -188,7 +200,16 @@ impl<P: OwnerProcess> DeliverySession<P> {
                     }
                     pending.target = DeliveryTarget::Discovering;
                 }
-                Ok(Reply::Rejected { message }) => return Err(pending.rejected(message)),
+                // Rejecting a retry cannot settle an earlier lost receipt.
+                Ok(reply @ (Reply::Rejected { .. } | Reply::InvalidSelection { .. }))
+                    if matches!(pending.target, DeliveryTarget::Unconfirmed(_)) =>
+                {
+                    return Err(pending.unconfirmed(format_args!("{reply:?}")));
+                }
+                Ok(Reply::InvalidSelection { error }) => {
+                    return Err(DeliveryError::InvalidSelection(error));
+                }
+                Ok(Reply::Rejected { message }) => return Err(DeliveryError::Rejected(message)),
                 Err(failure) => {
                     handle_exchange_failure(
                         transport,
@@ -214,6 +235,7 @@ struct PendingActivation<'a> {
     target: DeliveryTarget,
     activation: &'a Activation,
     config: &'a ConfigRequirement,
+    selection_feedback: SelectionFeedback,
 }
 
 impl PendingActivation<'_> {
@@ -268,22 +290,13 @@ impl PendingActivation<'_> {
         )))
     }
 
-    fn rejected(&self, message: String) -> DeliveryError {
-        // A rejection can refer to a retry sent after losing the first receipt.
-        // It cannot prove that the original owner didn't accept that request.
-        if matches!(self.target, DeliveryTarget::Unconfirmed(_)) {
-            self.unconfirmed(message)
-        } else {
-            DeliveryError::Rejected(message)
-        }
-    }
-
     fn request(&self, instance: IntentId, foreground: &ForegroundPresentation) -> Request {
         Request::Activate {
             instance,
             activation: self.activation.clone(),
             config: self.config.clone(),
             foreground: foreground.clone(),
+            selection_feedback: self.selection_feedback,
         }
     }
 

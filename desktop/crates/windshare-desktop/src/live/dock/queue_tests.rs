@@ -40,6 +40,27 @@ fn overflow_does_not_evict_an_earlier_drop_or_consume_a_reopen() {
 }
 
 #[test]
+fn later_acceptance_does_not_hide_a_rejected_selection() {
+    for earlier in [0, 1] {
+        let mut report = Report::default();
+        for _ in 0..earlier {
+            report.record(Ok(()));
+        }
+        let error = SelectionError::RequestTooLarge;
+        report.record(Err(DeliveryError::InvalidSelection(error)));
+        report.record(Ok(()));
+        assert_eq!((report.accepted, report.failed), (earlier + 1, 1));
+        assert_eq!(
+            report.failure,
+            Some(Failure::InvalidSelection {
+                request: earlier + 1,
+                error
+            })
+        );
+    }
+}
+
+#[test]
 fn mixed_receipts_preserve_successes_and_prioritize_duplicate_prevention() {
     let mut report = Report::default();
     report.record(Ok(()));
@@ -68,24 +89,26 @@ fn invalid_selections_are_distinct_from_unsent_or_rejected_requests() {
         SelectionUrlError::Unresolvable,
     ] {
         assert_eq!(
-            Failure::from(DeliveryError::NotSubmitted(reason.into())),
+            Failure::from_delivery(1, DeliveryError::NotSubmitted(reason.into())),
             Failure::Selection(reason)
         );
     }
     assert_eq!(
-        Failure::from(DeliveryError::NotSubmitted(
-            EncodeError::TooLarge { bytes: usize::MAX }.into()
-        )),
+        Failure::from_delivery(
+            1,
+            DeliveryError::NotSubmitted(EncodeError::TooLarge { bytes: usize::MAX }.into())
+        ),
         Failure::TooLarge
     );
     assert_eq!(
-        Failure::from(DeliveryError::Rejected("limit".into())),
+        Failure::from_delivery(1, DeliveryError::Rejected("limit".into())),
         Failure::Rejected("limit".into())
     );
     assert_eq!(
-        Failure::from(DeliveryError::NotSubmitted(
-            std::io::Error::other("launch").into()
-        )),
+        Failure::from_delivery(
+            1,
+            DeliveryError::NotSubmitted(std::io::Error::other("launch").into())
+        ),
         Failure::NotSubmitted
     );
 }

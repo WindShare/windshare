@@ -9,7 +9,8 @@ pub use account::{
     EmailCodeDelivery, Nickname, PendingProfileReview, SelectedDevice,
 };
 mod admission;
-pub use admission::{AdmissionError, RepeatError, SelectionError};
+pub use admission::{AdmissionError, RepeatError};
+pub use windshare_activation::SelectionError;
 mod config_failure;
 mod connection;
 mod model;

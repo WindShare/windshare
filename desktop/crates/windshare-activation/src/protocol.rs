@@ -155,6 +155,26 @@ impl ForegroundPresentation {
     }
 }
 
+/// Only one side should present a rejected selection. A sender forwarding
+/// independent requests can aggregate failures even if the next share succeeds.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionFeedback {
+    #[default]
+    Window,
+    Sender,
+}
+
+impl SelectionFeedback {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde borrows fields for skip_serializing_if"
+    )]
+    const fn is_window(&self) -> bool {
+        matches!(self, Self::Window)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -169,6 +189,8 @@ pub enum Request {
         config: crate::ConfigRequirement,
         #[serde(default)]
         foreground: ForegroundPresentation,
+        #[serde(default, skip_serializing_if = "SelectionFeedback::is_window")]
+        selection_feedback: SelectionFeedback,
     },
 }
 
@@ -179,6 +201,7 @@ pub enum Reply {
     Accepted { instance: IntentId },
     Closing,
     Starting,
+    InvalidSelection { error: crate::SelectionError },
     Rejected { message: String },
 }
 
