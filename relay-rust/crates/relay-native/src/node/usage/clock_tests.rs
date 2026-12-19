@@ -379,11 +379,61 @@ async fn healthy_housekeeping_and_status_stay_phase_aligned_despite_http_latency
     server.abort();
 }
 
+const REPORT_CYCLES: usize = 3;
+
 #[tokio::test]
 async fn healthy_delivery_clears_each_bursty_minute_before_the_next_flush() {
-    // Replay the batch pressure of 128 priority accounts bursting every 40 ms
-    // without building hundreds of thousands of intervals in the local suite.
+    // The previous burst workload produced eight batches per minute. Keep
+    // testing this drain capacity even as continuous records get smaller.
     const BATCHES: usize = 8;
+    let delivered = healthy_delivery(|reporter, store, account, at| {
+        enqueue_batches(store, reporter, [9; 16], at, BATCHES - 1);
+        reporter.node.usage.record(
+            account,
+            usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
+            at,
+        );
+    })
+    .await;
+    assert_eq!(
+        delivered.lock().unwrap().seen_seqs.len(),
+        REPORT_CYCLES * BATCHES
+    );
+}
+
+#[tokio::test]
+async fn sustained_competition_reports_all_service_before_the_next_flush() {
+    // Repeat a short real rotation across each reporting period. Partial
+    // rounds at replay boundaries deliberately put extra pressure on batching.
+    const SAMPLE_MS: u64 = 1_200;
+    let sample = crate::node::governor::Governor::test_saturated_sample(SAMPLE_MS);
+    let mut expected = BTreeMap::<AccountId, u64>::new();
+    let delivered = healthy_delivery(|reporter, _, _, at| {
+        let start = (at - REPORT_INTERVAL_SECONDS) * MILLIS_PER_SECOND;
+        let end = at * MILLIS_PER_SECOND;
+        let mut spans = Vec::new();
+        for base in (start..end).step_by(usize::try_from(SAMPLE_MS).unwrap()) {
+            for part in &sample {
+                let span = PrioritySpan {
+                    account: part.account,
+                    start_ms: base + part.start_ms,
+                    end_ms: (base + part.end_ms).min(end),
+                };
+                if span.start_ms < span.end_ms {
+                    *expected.entry(span.account).or_default() += span.end_ms - span.start_ms;
+                    spans.push(span);
+                }
+            }
+        }
+        reporter.node.usage.record_priority(&spans);
+    })
+    .await;
+    assert_eq!(delivered.lock().unwrap().received_priority_ms, expected);
+}
+
+async fn healthy_delivery(
+    mut produce: impl FnMut(&Reporter, &Database, Attribution, u64),
+) -> Arc<Mutex<FakeAuthority>> {
     const ACK_LATENCY: Duration = Duration::from_secs(2);
     let wall = crate::node::now().unsigned_abs();
     let start = Instant::now();
@@ -404,32 +454,25 @@ async fn healthy_delivery_clears_each_bursty_minute_before_the_next_flush() {
     let signals = sync::SyncSignals::default();
     let mut schedule = ReportSchedule::new(start);
 
-    for minute in 0..3 {
-        let beat = minute * REPORT_INTERVAL_SECONDS;
-        // The last batch must wake an idle schedule through the real periodic flush.
-        enqueue_batches(&store, &reporter, [9; 16], wall + beat, BATCHES - 1);
-        reporter.node.usage.record(
-            account,
-            usize::try_from(MICRO_USAGE_FLUSH_BYTES).unwrap(),
-            wall + beat,
-        );
+    for cycle in 0..REPORT_CYCLES {
+        let beat = u64::try_from(cycle).unwrap() * REPORT_INTERVAL_SECONDS;
+        produce(&reporter, &store, account, wall + beat);
         let boundary = clock.at(Duration::from_secs(beat + REPORT_INTERVAL_SECONDS));
-        for _ in 0..BATCHES {
+        while schedule.next_deadline() < boundary {
             let due = schedule.next_deadline();
-            assert!(due >= clock.instant() && due < boundary);
+            assert!(due >= clock.instant());
             clock.set_elapsed(due - start);
             reporter.step_reports(&mut schedule, &signals, &clock).await;
+            assert!(schedule.next_deadline() > due, "reporting stalled");
         }
         assert!(clock.instant() < boundary);
         assert!(!store.has_pending_usage(issuer).unwrap());
         assert_eq!(schedule.next_usage(), None);
         assert_eq!(schedule.next_deadline(), boundary);
     }
-    let delivered = state.lock().unwrap();
-    assert_eq!(delivered.seen_seqs.len(), 3 * BATCHES);
-    assert_eq!(delivered.status_builds.len(), 3);
-    drop(delivered);
+    assert_eq!(state.lock().unwrap().status_builds.len(), REPORT_CYCLES);
     server.abort();
+    state
 }
 
 #[tokio::test]

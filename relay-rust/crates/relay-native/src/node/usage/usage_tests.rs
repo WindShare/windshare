@@ -382,6 +382,7 @@ struct FakeAuthority {
     fail_lookup: Option<hyper::StatusCode>,
     block_version: u64,
     used_bytes: u64,
+    received_priority_ms: BTreeMap<AccountId, u64>,
     entitlement_version: u64,
     acknowledged_seq: u64,
     last_digest: Option<[u8; 32]>,
@@ -424,6 +425,7 @@ impl FakeAuthority {
             fail_lookup: None,
             block_version: 3,
             used_bytes: 0,
+            received_priority_ms: BTreeMap::new(),
             entitlement_version: 0,
             acknowledged_seq: 0,
             last_digest: None,
@@ -559,6 +561,10 @@ impl FakeAuthority {
                 } else if seq.get() == self.acknowledged_seq + 1 {
                     for record in records {
                         self.used_bytes = self.used_bytes.saturating_add(record.bytes);
+                        for interval in &record.priority_intervals {
+                            *self.received_priority_ms.entry(record.account).or_default() +=
+                                interval.duration_ms();
+                        }
                     }
                     self.acknowledged_seq = seq.get();
                     self.last_digest = Some(digest);

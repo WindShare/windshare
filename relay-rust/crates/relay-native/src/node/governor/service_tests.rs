@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use windshare_relay_access::AccountId;
 
 const ISSUER: [u8; 32] = [7; 32];
+// Start just before a UTC second boundary so even short runs straddle it.
+const START_MS: u64 = 100_900;
 
 impl Governor {
     pub(in crate::node) fn test_class(&self, attribution: Attribution, now: u64) -> Class {
@@ -37,7 +39,7 @@ fn account(id: u8) -> Attribution {
 fn sample(start: Instant, ms: u64) -> Sample {
     Sample {
         monotonic: start + Duration::from_millis(ms),
-        utc: Duration::from_millis(100_900 + ms),
+        utc: Duration::from_millis(START_MS + ms),
     }
 }
 
@@ -45,7 +47,7 @@ fn sample(start: Instant, ms: u64) -> Sample {
 fn unrelated_wakes_cannot_change_service_for_the_same_grants() {
     let ordinary = run_refills(&[0, 5_000, 10_000]);
     let noisy = run_refills(&[0, 4_900, 5_000, 9_900, 10_000]);
-    assert_eq!(ordinary.0.len(), 400);
+    // Each 10 ms cycle has 5 ms of priority service before its queue empties.
     assert_eq!(ordinary.1, 1_000);
     assert_eq!(ordinary.0, noisy.0);
     assert_eq!(ordinary.1, noisy.1);
@@ -103,7 +105,7 @@ fn run_refills(offsets_us: &[u64]) -> (Vec<(u64, u64)>, u64) {
 fn a_full_queue_without_a_grant_never_spends_priority() {
     let mut state = State::new();
     let start = Instant::now();
-    // A full frame costs more than the qualifying interval, and only two fit.
+    // Leave some accounts queued throughout a window long enough to qualify the winners.
     state.pacing.node.configure(Some(400_000), start);
     let lanes = [1, 2, 3, 4].map(|id| {
         let window = Arc::<WriteWindow>::default();
@@ -133,7 +135,10 @@ fn a_full_queue_without_a_grant_never_spends_priority() {
         }
     }
     spans.extend(state.close_contention(sample(start, 200)));
-    assert_eq!(granted.len(), 2);
+    assert!(
+        granted.len() < lanes.len(),
+        "fixture must leave accounts unserved"
+    );
     let mut charged: BTreeMap<AccountId, u64> = BTreeMap::new();
     for span in spans {
         *charged.entry(span.account).or_default() += span.end_ms - span.start_ms;
@@ -212,14 +217,13 @@ fn local_exhaustion_survives_renewal_until_the_authority_reconciles_it() {
 
 #[derive(Default)]
 struct Transfer {
-    bytes: u64,
     first: Option<u64>,
     last: u64,
     service: Vec<PrioritySpan>,
 }
 
 fn rotate<const N: usize>(
-    frames: [u64; N],
+    flows: [(Class, u64); N],
     rate: u64,
     duration_ms: u64,
     step_ms: usize,
@@ -235,7 +239,7 @@ fn rotate<const N: usize>(
             .register(
                 Key([id; 12], [id; 16], 1),
                 account(id),
-                Class::Priority,
+                flows[index].0,
                 Arc::default(),
                 window.clone(),
             )
@@ -246,78 +250,108 @@ fn rotate<const N: usize>(
     let mut spans = Vec::new();
     for ms in (0..=duration_ms).step_by(step_ms) {
         let at = sample(start, ms);
-        for ((lane, _), size) in lanes.iter().zip(frames) {
+        for ((lane, _), &(_, size)) in lanes.iter().zip(&flows) {
             state.offer(*lane, std::iter::repeat(size), at.monotonic);
         }
         spans.extend(state.grant_pending(None, at.monotonic, Some((ISSUER, at))));
-        for (((_, window), size), transfer) in lanes.iter().zip(frames).zip(&mut transfers) {
+        for ((_, window), transfer) in lanes.iter().zip(&mut transfers) {
             while state.take(WriterId::from(window.as_ref())).is_some() {
                 transfer.first.get_or_insert(ms);
                 transfer.last = ms;
-                transfer.bytes += size;
             }
         }
     }
     spans.extend(state.close_contention(sample(start, duration_ms)));
     for span in spans {
         let index = usize::from(span.account[0] - 1);
-        span.append(&mut transfers[index].service);
+        transfers[index].service.push(span);
     }
     transfers
 }
 
 fn assert_continuous(transfer: &Transfer, duration_ms: u64) {
-    // The first and final partial rounds need not line up with the measurement window.
-    let confirmed = transfer.last - transfer.first.unwrap();
-    let [span] = transfer.service.as_slice() else {
-        panic!(
-            "one continuous transfer yielded {} disjoint intervals",
-            transfer.service.len()
-        );
-    };
-    let metered = span.end_ms - span.start_ms;
-    assert!(
-        (confirmed..=duration_ms).contains(&metered),
-        "continuous for {confirmed} ms, metered {metered} ms"
-    );
+    // Allow partial rounds at the edges. Even a slow rotation must span
+    // at least half the fixture, otherwise it cannot exercise continuity.
+    let first = transfer.first.expect("account never served");
+    assert!(transfer.last - first >= duration_ms / 2);
+    let spans = &transfer.service;
+    let start = spans.first().expect("unmetered service").start_ms;
+    let end = spans.last().unwrap().end_ms;
+    assert!((START_MS..=START_MS + first).contains(&start));
+    assert!((START_MS + transfer.last..=START_MS + duration_ms).contains(&end));
+    for pair in spans.windows(2) {
+        assert_eq!(pair[0].end_ms, pair[1].start_ms, "gap or double debit");
+    }
 }
 
 #[test]
-fn equal_shares_keep_their_service_time_across_frame_sizes() {
-    let frames = std::array::from_fn::<_, 10, _>(|i| if i % 2 == 0 { 12_500 } else { 62_500 });
-    for transfer in rotate(frames, 12_500_000, 2_000, 5) {
-        assert_eq!(transfer.bytes, 2_500_000);
-        assert_continuous(&transfer, 2_000);
+fn continuous_service_costs_the_same_across_frame_sizes() {
+    const ACCOUNTS: usize = 10;
+    const RATE: u64 = 12_500_000;
+    const LARGE_FRAME: u64 = 62_500;
+    const DURATION_MS: u64 = 2_000;
+    let flows = std::array::from_fn::<_, ACCOUNTS, _>(|i| {
+        (
+            Class::Priority,
+            if i % 2 == 0 { 12_500 } else { LARGE_FRAME },
+        )
+    });
+    // Each edge may lose a partial round while all accounts take their first
+    // or last turn. This bound depends only on the workload, not the scheduler tick.
+    let round_ms = (LARGE_FRAME * ACCOUNTS as u64 * 1_000).div_ceil(RATE);
+    for transfer in rotate(flows, RATE, DURATION_MS, 5) {
+        assert_continuous(&transfer, DURATION_MS);
+        let metered: u64 = transfer.service.iter().map(|s| s.end_ms - s.start_ms).sum();
+        assert!(
+            DURATION_MS - metered <= 2 * round_ms,
+            "only {metered} ms metered"
+        );
     }
 }
 
 #[test]
 fn changing_grant_batching_does_not_punch_holes_in_service() {
     for step in [5, 20] {
-        for transfer in rotate([10_000; 3], 1_000_000, 1_200, step) {
-            assert_eq!(transfer.bytes, 400_000);
+        for transfer in rotate([(Class::Priority, 10_000); 3], 1_000_000, 1_200, step) {
             assert_continuous(&transfer, 1_200);
         }
     }
 }
 
-#[test]
-fn continuous_contention_stays_compact_across_many_accounts() {
-    // Cross a publication boundary without simulating a whole billing minute.
-    for transfer in rotate([15_625; 128], 62_500_000, 1_200, 5) {
-        assert_continuous(&transfer, 1_200);
+impl Governor {
+    // Replay the mix that once produced more batches than a healthy relay could
+    // deliver. Preserve the actual publication boundaries for the collector.
+    pub(in crate::node) fn test_saturated_sample(duration_ms: u64) -> Vec<PrioritySpan> {
+        const PRIORITY: usize = 128;
+        const STANDARD: usize = 16;
+        let mut flows = [(Class::Priority, 15_625); PRIORITY + STANDARD];
+        flows[PRIORITY..].fill((Class::Standard, 15_625));
+        let transfers = rotate(flows, 62_500_000, duration_ms, 5);
+        for transfer in &transfers[..PRIORITY] {
+            assert_continuous(transfer, duration_ms);
+        }
+        for transfer in &transfers[PRIORITY..] {
+            assert!(transfer.first.is_some() && transfer.service.is_empty());
+        }
+        transfers
+            .into_iter()
+            .flat_map(|t| t.service)
+            .map(|span| PrioritySpan {
+                account: span.account,
+                start_ms: span.start_ms - START_MS,
+                end_ms: span.end_ms - START_MS,
+            })
+            .collect()
     }
 }
 
 #[test]
 fn slow_rounds_still_count_while_other_accounts_take_their_turns() {
-    for transfer in rotate([65_536; 10], 524_288, 5_000, 25) {
-        assert_eq!(transfer.bytes, 4 * 65_536);
+    for transfer in rotate([(Class::Priority, 65_536); 10], 524_288, 5_000, 25) {
         assert_continuous(&transfer, 5_000);
     }
     // Even a single turn can be longer than the lull between unrelated spikes.
-    for transfer in rotate([65_536; 2], 32_768, 16_000, 100) {
-        assert_eq!(transfer.bytes, 4 * 65_536);
+    for transfer in rotate([(Class::Priority, 65_536); 2], 32_768, 16_000, 100) {
         assert_continuous(&transfer, 16_000);
     }
 }

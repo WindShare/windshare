@@ -1,168 +1,234 @@
 use super::*;
+use crate::node::access::Residency;
+use std::ops::Range;
 use windshare_relay_access::entitlement::Class;
 use windshare_relay_core::identifiers::ShareId;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Scenario {
-    LostReceipt,
-    Rejoin,
-    ClockRollback,
-    InFlight,
-    PeerFirst,
-}
+const LIMIT_MS: u64 = 90_000;
+const FIRST_MS: u64 = 50_000;
+const REMAINING_SECONDS: u64 = (LIMIT_MS - FIRST_MS) / MILLIS_PER_SECOND;
 
 #[tokio::test]
 async fn a_status_covering_a_lost_receipt_never_charges_twice() {
-    exercise(Scenario::LostReceipt).await;
+    let (fixture, _share) = Settlement::with_share().await;
+    fixture.lose_first_receipt().await;
+    fixture.reporter.refresh().await.unwrap();
+    assert_eq!(fixture.class(), Class::Priority);
+    fixture.retry_and_check_balance().await;
+}
+
+#[tokio::test]
+async fn a_retry_can_settle_a_lost_receipt_before_the_next_status() {
+    let (fixture, _share) = Settlement::with_share().await;
+    fixture.lose_first_receipt().await;
+    fixture.retry_and_check_balance().await;
 }
 
 #[tokio::test]
 async fn a_stopped_share_settles_without_a_resident_heartbeat() {
-    exercise(Scenario::Rejoin).await;
+    let (fixture, share) = Settlement::with_share().await;
+    fixture.spend_ms(0..FIRST_MS);
+    drop(share);
+    fixture.flush_first_batch().await;
+    fixture.acknowledge().await;
+
+    // A stopped account is absent from status. The persisted snapshot must
+    // already reflect the receipt before a restart or a new share can use it.
+    let restored = fixture
+        .reporter
+        .store
+        .initialize_control(fixture.now)
+        .unwrap();
+    let quota = restored
+        .quotas
+        .iter()
+        .find(|(key, _)| *key == (fixture.issuer, fixture.account))
+        .unwrap()
+        .1;
+    assert_eq!(
+        quota.balance.unwrap().remaining_priority_seconds,
+        REMAINING_SECONDS
+    );
+    assert_eq!(fixture.class(), Class::Priority);
+    fixture.reporter.refresh().await.unwrap();
+    let _new_share = fixture.reserve(8);
+    fixture.reporter.lookup(&[fixture.account]).await.unwrap();
+    fixture.spend_ms(FIRST_MS..LIMIT_MS - 1);
+    fixture.assert_last_millisecond();
 }
 
 #[tokio::test]
 async fn overlapping_service_does_not_leave_a_phantom_debit() {
-    exercise(Scenario::ClockRollback).await;
+    let (fixture, _share) = Settlement::with_share().await;
+    fixture.spend_ms(0..30_000);
+    fixture.spend_ms(22_000..FIRST_MS);
+    fixture.flush_first_batch().await;
+    fixture.acknowledge().await;
+    fixture.reporter.refresh().await.unwrap();
+    fixture.spend_ms(FIRST_MS..LIMIT_MS - 1);
+    fixture.assert_last_millisecond();
 }
 
 #[tokio::test]
 async fn a_receipt_cannot_forgive_service_earned_after_flush() {
-    exercise(Scenario::InFlight).await;
+    let (fixture, _share) = Settlement::with_share().await;
+    fixture.spend_ms(0..FIRST_MS);
+    fixture.flush_first_batch().await;
+    fixture.spend_ms(FIRST_MS..LIMIT_MS);
+    fixture.acknowledge().await;
+    assert_eq!(fixture.class(), Class::Standard);
+    fixture.reporter.refresh().await.unwrap();
+    assert_eq!(fixture.class(), Class::Standard);
 }
 
 #[tokio::test]
 async fn a_peer_balance_before_dispatch_preserves_later_debits() {
-    exercise(Scenario::PeerFirst).await;
+    let (fixture, _share) = Settlement::with_share().await;
+    fixture.spend_ms(0..FIRST_MS);
+    fixture.flush_first_batch().await;
+    // The other node already reported the same 50s. This status covers
+    // none of our outbox, even though its balance reflects that service.
+    fixture.reporter.refresh().await.unwrap();
+    assert_eq!(fixture.authority.lock().unwrap().acknowledged_seq, 0);
+    assert_eq!(fixture.class(), Class::Priority);
+    fixture.spend_ms(FIRST_MS..LIMIT_MS - 1);
+    fixture.acknowledge().await;
+    fixture.reporter.refresh().await.unwrap();
+    fixture.assert_last_millisecond();
 }
 
-async fn exercise(scenario: Scenario) {
-    let now = crate::node::now().unsigned_abs();
-    let mut authority = FakeAuthority::new(now, 1_024, false);
-    authority.priority_seconds = 90;
-    authority.lose_receipt = scenario == Scenario::LostReceipt;
-    let state = Arc::new(Mutex::new(authority));
-    let (url, server) = spawn_fake_authority(Arc::clone(&state)).await;
-    let dir = tempfile::tempdir().unwrap();
-    let (reporter, store, attribution) =
-        cycle_reporter(dir.path(), &state.lock().unwrap(), url, None);
-    let Attribution::Account {
-        issuer, account, ..
-    } = attribution
-    else {
-        unreachable!()
-    };
-    let governor = &reporter.node.governor;
-    let reserve = |id| {
-        reporter
-            .node
-            .access
-            .reserve(ShareId::new([id; 12]).unwrap(), attribution)
-            .unwrap()
-    };
-    let mut resident = Some(reserve(7));
-    reporter.refresh().await.unwrap();
-    let class = || governor.test_class(attribution, now);
-    assert_eq!(class(), Class::Priority);
-    let midnight = now / DAY_SECONDS * DAY_MILLIS;
-    let spend = |start_ms: u64, end_ms: u64| {
-        governor.test_record_service(PrioritySpan {
-            account,
-            start_ms: midnight + start_ms,
-            end_ms: midnight + end_ms,
-        });
-    };
-    if scenario == Scenario::ClockRollback {
-        spend(0, 30_000);
-        spend(22_000, 50_000);
-    } else {
-        spend(0, 50_000);
-    }
-    if scenario == Scenario::Rejoin {
-        drop(resident.take());
-    }
-    reporter
-        .flush(FlushMode::Due, now, crate::node::now)
-        .await
-        .unwrap();
-    let node = reporter.signing_key.verifying_key().to_bytes();
-    assert_first_batch(&store, issuer, node);
-    if scenario == Scenario::InFlight {
-        spend(50_000, 90_000);
-    }
-    state.lock().unwrap().priority_seconds = 40;
-    if scenario == Scenario::PeerFirst {
-        // The other node already reported the same 50s. This status covers
-        // none of our outbox, even though its balance reflects that service.
-        reporter.refresh().await.unwrap();
-        assert_eq!(state.lock().unwrap().acknowledged_seq, 0);
-        assert_eq!(class(), Class::Priority);
-        spend(50_000, 89_999);
-    }
-    let result = reporter.retry().await;
-    assert_eq!(result.is_err(), scenario == Scenario::LostReceipt);
-    assert_eq!(state.lock().unwrap().acknowledged_seq, 1);
-    if scenario == Scenario::Rejoin {
-        assert_stopped_share_settled(&store, issuer, node, account, now);
-        assert_eq!(class(), Class::Priority);
-    }
-    reporter.refresh().await.unwrap();
-    let expected = match scenario {
-        Scenario::Rejoin => {
-            resident = Some(reserve(8));
-            reporter.lookup(&[account]).await.unwrap();
-            Class::Priority
-        }
-        Scenario::LostReceipt => {
-            assert_eq!(class(), Class::Priority);
-            reporter.retry().await.unwrap();
-            Class::Priority
-        }
-        Scenario::PeerFirst => {
-            assert_eq!(class(), Class::Priority);
-            spend(89_999, 90_000);
-            Class::Standard
-        }
-        Scenario::ClockRollback => {
-            spend(50_000, 82_000);
-            Class::Priority
-        }
-        Scenario::InFlight => Class::Standard,
-    };
-    assert_eq!(class(), expected);
-    drop(resident);
-    server.abort();
-}
-
-fn assert_first_batch(store: &Database, issuer: Issuer, node: [u8; 32]) {
-    let NextUsageBatch::Ready(pending) = store.next_usage_batch(issuer, node).unwrap() else {
-        panic!()
-    };
-    let ReportBody::Usage { records, .. } = &pending.batch.body else {
-        panic!()
-    };
-    assert_eq!(records[0].priority_intervals, [DayIntervalMs(0, 50_000)]);
-}
-
-fn assert_stopped_share_settled(
-    store: &Database,
+struct Settlement {
+    reporter: Reporter,
+    authority: Arc<Mutex<FakeAuthority>>,
+    attribution: Attribution,
     issuer: Issuer,
-    node: [u8; 32],
     account: AccountId,
     now: u64,
-) {
-    // A stopped account won't appear in the next heartbeat. Restart must
-    // already have the covering balance once its outbox row is gone.
-    let restored = store.initialize_control(now).unwrap();
-    let quota = restored
-        .quotas
-        .iter()
-        .find(|(key, _)| *key == (issuer, account))
-        .unwrap()
-        .1;
-    assert_eq!(quota.balance.unwrap().remaining_priority_seconds, 40);
-    assert_eq!(
-        store.next_usage_batch(issuer, node).unwrap(),
-        NextUsageBatch::Empty
-    );
+    server: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Settlement {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Settlement {
+    async fn with_share() -> (Self, Residency) {
+        let now = crate::node::now().unsigned_abs();
+        let mut authority = FakeAuthority::new(now, 1_024, false);
+        authority.priority_seconds = LIMIT_MS / MILLIS_PER_SECOND;
+        let authority = Arc::new(Mutex::new(authority));
+        let (url, server) = spawn_fake_authority(Arc::clone(&authority)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (reporter, _, attribution) =
+            cycle_reporter(dir.path(), &authority.lock().unwrap(), url, None);
+        let Attribution::Account {
+            issuer, account, ..
+        } = attribution
+        else {
+            unreachable!()
+        };
+        let fixture = Self {
+            reporter,
+            authority,
+            attribution,
+            issuer,
+            account,
+            now,
+            server,
+            _dir: dir,
+        };
+        let share = fixture.reserve(7);
+        fixture.reporter.refresh().await.unwrap();
+        assert_eq!(fixture.class(), Class::Priority);
+        (fixture, share)
+    }
+
+    fn reserve(&self, id: u8) -> Residency {
+        self.reporter
+            .node
+            .access
+            .reserve(ShareId::new([id; 12]).unwrap(), self.attribution)
+            .unwrap()
+    }
+
+    fn class(&self) -> Class {
+        self.reporter
+            .node
+            .governor
+            .test_class(self.attribution, self.now)
+    }
+
+    fn spend_ms(&self, range: Range<u64>) {
+        let midnight = self.now / DAY_SECONDS * DAY_MILLIS;
+        self.reporter
+            .node
+            .governor
+            .test_record_service(PrioritySpan {
+                account: self.account,
+                start_ms: midnight + range.start,
+                end_ms: midnight + range.end,
+            });
+    }
+
+    async fn flush_first_batch(&self) {
+        self.reporter
+            .flush(FlushMode::Due, self.now, crate::node::now)
+            .await
+            .unwrap();
+        let node = self.reporter.signing_key.verifying_key().to_bytes();
+        let NextUsageBatch::Ready(pending) = self
+            .reporter
+            .store
+            .next_usage_batch(self.issuer, node)
+            .unwrap()
+        else {
+            panic!("missing priority report")
+        };
+        let ReportBody::Usage { records, .. } = &pending.batch.body else {
+            unreachable!()
+        };
+        assert_eq!(
+            records[0].priority_intervals,
+            [DayIntervalMs(0, u32::try_from(FIRST_MS).unwrap())]
+        );
+        self.authority.lock().unwrap().priority_seconds = REMAINING_SECONDS;
+    }
+
+    async fn acknowledge(&self) {
+        assert!(matches!(
+            self.reporter.retry().await.unwrap(),
+            outbox::BatchDelivery::Acknowledged { has_more: false }
+        ));
+        assert!(!self.reporter.store.has_pending_usage(self.issuer).unwrap());
+        let authority = self.authority.lock().unwrap();
+        assert_eq!(authority.acknowledged_seq, 1);
+        assert_eq!(authority.received_priority_ms[&self.account], FIRST_MS);
+    }
+
+    async fn lose_first_receipt(&self) {
+        self.spend_ms(0..FIRST_MS);
+        self.flush_first_batch().await;
+        self.authority.lock().unwrap().lose_receipt = true;
+        assert!(self.reporter.retry().await.is_err());
+        assert_eq!(self.authority.lock().unwrap().acknowledged_seq, 1);
+        // Retrying the first report must preserve service earned in the meantime.
+        self.spend_ms(FIRST_MS..LIMIT_MS - 1);
+    }
+
+    async fn retry_and_check_balance(&self) {
+        self.acknowledge().await;
+        assert_eq!(self.authority.lock().unwrap().seen_seqs, [1, 1]);
+        self.assert_last_millisecond();
+        self.reporter.refresh().await.unwrap();
+        assert_eq!(self.class(), Class::Standard);
+    }
+
+    fn assert_last_millisecond(&self) {
+        assert_eq!(self.class(), Class::Priority);
+        self.spend_ms(LIMIT_MS - 1..LIMIT_MS);
+        assert_eq!(self.class(), Class::Standard);
+    }
 }
