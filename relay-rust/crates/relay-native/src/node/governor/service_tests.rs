@@ -204,3 +204,101 @@ fn local_exhaustion_survives_renewal_until_the_authority_reconciles_it() {
     state.refresh_classes(&access, 200);
     assert_eq!(state.lane_class(priority), Class::Standard);
 }
+
+#[derive(Default)]
+struct Transfer {
+    bytes: u64,
+    first: Option<u64>,
+    last: u64,
+    metered: u64,
+}
+
+fn rotate<const N: usize>(
+    frames: [u64; N],
+    rate: u64,
+    duration_ms: u64,
+    step_ms: usize,
+) -> [Transfer; N] {
+    let mut state = State::new();
+    let start = Instant::now();
+    state.pacing.node.configure(Some(rate), start);
+    state.pacing.node.charge(MAX_FRAME);
+    let lanes: [_; N] = std::array::from_fn(|index| {
+        let id = u8::try_from(index + 1).unwrap();
+        let window = Arc::<WriteWindow>::default();
+        let lane = state
+            .register(
+                Key([id; 12], [id; 16], 1),
+                account(id),
+                Class::Priority,
+                Arc::default(),
+                window.clone(),
+            )
+            .unwrap();
+        (lane, window)
+    });
+    let mut transfers: [Transfer; N] = std::array::from_fn(|_| Transfer::default());
+    let mut spans = Vec::new();
+    for ms in (0..=duration_ms).step_by(step_ms) {
+        let at = sample(start, ms);
+        for ((lane, _), size) in lanes.iter().zip(frames) {
+            state.offer(*lane, std::iter::repeat(size), at.monotonic);
+        }
+        spans.extend(state.grant_pending(None, at.monotonic, Some((ISSUER, at))));
+        for (((_, window), size), transfer) in lanes.iter().zip(frames).zip(&mut transfers) {
+            while state.take(WriterId::from(window.as_ref())).is_some() {
+                transfer.first.get_or_insert(ms);
+                transfer.last = ms;
+                transfer.bytes += size;
+            }
+        }
+    }
+    spans.extend(state.close_contention(sample(start, duration_ms)));
+    for span in spans {
+        let index = usize::from(span.account[0] - 1);
+        transfers[index].metered += span.end_ms - span.start_ms;
+    }
+    transfers
+}
+
+fn assert_continuous(transfer: &Transfer, duration_ms: u64) {
+    // The first and final partial rounds need not line up with the measurement window.
+    let confirmed = transfer.last - transfer.first.unwrap();
+    assert!(
+        (confirmed..=duration_ms).contains(&transfer.metered),
+        "continuous for {confirmed} ms, metered {} ms",
+        transfer.metered
+    );
+}
+
+#[test]
+fn equal_shares_keep_their_service_time_across_frame_sizes() {
+    let frames = std::array::from_fn::<_, 10, _>(|i| if i % 2 == 0 { 12_500 } else { 62_500 });
+    for transfer in rotate(frames, 12_500_000, 2_000, 5) {
+        assert_eq!(transfer.bytes, 2_500_000);
+        assert_continuous(&transfer, 2_000);
+    }
+}
+
+#[test]
+fn changing_grant_batching_does_not_punch_holes_in_service() {
+    for step in [5, 20] {
+        for transfer in rotate([10_000; 3], 1_000_000, 1_200, step) {
+            assert_eq!(transfer.bytes, 400_000);
+            assert_continuous(&transfer, 1_200);
+        }
+    }
+}
+
+#[test]
+fn slow_rounds_still_count_while_other_accounts_take_their_turns() {
+    for transfer in rotate([65_536; 10], 524_288, 5_000, 25) {
+        assert_eq!(transfer.bytes, 4 * 65_536);
+        assert_continuous(&transfer, 5_000);
+    }
+    // Even a single turn can be longer than the lull between unrelated spikes.
+    for transfer in rotate([65_536; 2], 32_768, 16_000, 100) {
+        assert_eq!(transfer.bytes, 4 * 65_536);
+        assert_continuous(&transfer, 16_000);
+    }
+}

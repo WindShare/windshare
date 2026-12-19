@@ -1,14 +1,19 @@
-use super::{PrioritySpan, TICK, pacing::CATCH_UP_WINDOW};
+use super::{PrioritySpan, TICK};
 use std::{
     collections::BTreeMap,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::Instant;
-use windshare_relay_access::{AccountId, Issuer, Principal, entitlement::Class};
+use windshare_relay_access::{AccountId, Attribution, Issuer, Principal, entitlement::Class};
 
 #[path = "episode.rs"]
 mod episode;
-use episode::{Episode, Output};
+use episode::{Episode, Output, Turn};
+
+// After an unobserved outage, fresh grants cannot attest to earlier competition.
+const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(1);
+// Ignore wall-clock read jitter when projecting adjacent monotonic intervals.
+const CLOCK_DRIFT_TOLERANCE: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy)]
 pub(super) struct Sample {
@@ -74,6 +79,58 @@ impl Candidates {
     }
 }
 
+// Even a turn that serves only Standard or Lowest is evidence that a
+// backlogged Priority account is rotating through a working public queue.
+#[derive(Default)]
+pub(super) struct Grants {
+    public: bool,
+    priority: Vec<AccountId>,
+}
+
+impl Grants {
+    pub(super) fn clear(&mut self) {
+        self.public = false;
+        self.priority.clear();
+    }
+
+    pub(super) fn record(&mut self, class: Class, attribution: Attribution, reporting: Issuer) {
+        self.public |= class != Class::Owner;
+        if class == Class::Priority
+            && let Attribution::Account {
+                issuer, account, ..
+            } = attribution
+            && issuer == reporting
+        {
+            self.priority.push(account);
+        }
+    }
+
+    pub(super) fn finish(&mut self) -> PublicTurn<'_> {
+        if !self.public {
+            return PublicTurn::Waiting;
+        }
+        self.priority.sort_unstable();
+        self.priority.dedup();
+        PublicTurn::Granted(&self.priority)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PublicTurn<'a> {
+    Waiting,
+    Granted(&'a [AccountId]),
+}
+
+impl PublicTurn<'_> {
+    fn for_account(self, account: AccountId) -> Turn {
+        match self {
+            Self::Waiting => Turn::Waiting,
+            Self::Granted(accounts) if accounts.binary_search(&account).is_ok() => Turn::Granted,
+            Self::Granted(_) => Turn::Peer,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Episodes {
     anchor: Option<Sample>,
@@ -89,6 +146,15 @@ impl Episodes {
             .filter(|&deadline| now < deadline)
     }
 
+    fn confirmed_until(&self, now: Instant) -> Instant {
+        if let Some(last) = self.last_saturated
+            && now.duration_since(last) >= OBSERVATION_TIMEOUT
+        {
+            return last + TICK;
+        }
+        self.handoff_until.map_or(now, |deadline| deadline.min(now))
+    }
+
     pub(super) fn needs_candidates(&self, pressure: Pressure, now: Instant) -> bool {
         match pressure {
             Pressure::Saturated => true,
@@ -102,7 +168,7 @@ impl Episodes {
     fn project(&mut self, at: Sample) -> Sample {
         let anchor = self.anchor.get_or_insert(at);
         let utc = anchor.utc + at.monotonic.saturating_duration_since(anchor.monotonic);
-        if utc.abs_diff(at.utc) <= CATCH_UP_WINDOW {
+        if utc.abs_diff(at.utc) <= CLOCK_DRIFT_TOLERANCE {
             Sample { utc, ..at }
         } else {
             *anchor = at;
@@ -115,14 +181,12 @@ impl Episodes {
         at: Sample,
         pressure: Pressure,
         accounts: &[AccountId],
-        refill: impl Fn(AccountId) -> Option<Duration>,
+        turn: PublicTurn<'_>,
         debit: impl FnMut(PrioritySpan),
     ) -> Vec<PrioritySpan> {
         let at = self.project(at);
-        let end = self
-            .handoff_until
-            .take()
-            .map_or(at.monotonic, |t| t.min(at.monotonic));
+        let end = self.confirmed_until(at.monotonic);
+        self.handoff_until = None;
         match pressure {
             Pressure::Saturated if !accounts.is_empty() => self.last_saturated = Some(at.monotonic),
             Pressure::Handoff if !accounts.is_empty() => {
@@ -135,25 +199,20 @@ impl Episodes {
             debit,
         };
         self.accounts.retain(|&account, episode| {
-            let grant = refill(account);
-            episode.confirm(account, at, end, grant, &mut output);
+            let service = turn.for_account(account);
+            episode.confirm(account, at, end, service, &mut output);
             let competing = match pressure {
                 Pressure::Saturated => true,
                 Pressure::Handoff => self.handoff_until.is_some() && episode.active(),
                 Pressure::Idle => false,
             } && accounts.binary_search(&account).is_ok();
-            episode.update(
-                at.monotonic,
-                competing,
-                grant.is_some(),
-                &mut output.emitted,
-            )
+            episode.update(at.monotonic, competing, service, &mut output.emitted)
         });
         if pressure == Pressure::Saturated {
             for &account in accounts {
                 self.accounts
                     .entry(account)
-                    .or_insert_with(|| Episode::start(at.monotonic, refill(account).is_some()));
+                    .or_insert_with(|| Episode::start(at.monotonic, turn.for_account(account)));
             }
         }
         output.emitted
@@ -165,15 +224,13 @@ impl Episodes {
         debit: impl FnMut(PrioritySpan),
     ) -> Vec<PrioritySpan> {
         let at = self.project(at);
-        let end = self
-            .handoff_until
-            .map_or(at.monotonic, |t| t.min(at.monotonic));
+        let end = self.confirmed_until(at.monotonic);
         let mut output = Output {
             emitted: Vec::new(),
             debit,
         };
         for (&account, episode) in &mut self.accounts {
-            episode.confirm(account, at, end, None, &mut output);
+            episode.confirm(account, at, end, Turn::Waiting, &mut output);
             episode.publish(&mut output.emitted);
         }
         output.emitted
@@ -186,13 +243,7 @@ impl Episodes {
         pressure: Pressure,
         served: &[AccountId],
     ) -> Vec<PrioritySpan> {
-        self.schedule(
-            at,
-            pressure,
-            served,
-            |id| served.contains(&id).then_some(TICK),
-            |_| {},
-        )
+        self.schedule(at, pressure, served, PublicTurn::Granted(served), |_| {})
     }
 
     #[cfg(test)]

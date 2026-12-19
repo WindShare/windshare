@@ -8,7 +8,7 @@ use windshare_relay_access::entitlement::Class;
 
 // A delayed wake can span several governor ticks. Leave room for the bytes
 // earned during that delay plus any leftover credit smaller than a frame.
-pub(super) const CATCH_UP_WINDOW: Duration = Duration::from_millis(25);
+const CATCH_UP_WINDOW: Duration = Duration::from_millis(25);
 const CREDIT_PER_BYTE: u128 = Duration::from_secs(1).as_nanos();
 const FRAME_CREDIT: u128 = MAX_FRAME as u128 * CREDIT_PER_BYTE;
 
@@ -93,18 +93,6 @@ impl Bandwidth {
         let outcome = self.preemption.sample(wire, now)?;
         self.public.apply_preemption(outcome.pacing, now);
         outcome.transition
-    }
-
-    /// A grant consumed credit from both buckets. Only the slower one limits
-    /// how much of the preceding competition can belong to this refill.
-    pub(super) fn refill_time(&self, bytes: u64) -> Duration {
-        let rate = match (self.node.capacity(), self.public.capacity()) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(rate), None) | (None, Some(rate)) => rate,
-            (None, None) => return Duration::ZERO,
-        };
-        let nanos = (u128::from(bytes) * CREDIT_PER_BYTE).div_ceil(u128::from(rate.max(1)));
-        Duration::from_nanos(u64::try_from(nanos).expect("bounded frame grant"))
     }
 
     pub(super) fn replenish(&mut self, now: Instant) -> Credit {

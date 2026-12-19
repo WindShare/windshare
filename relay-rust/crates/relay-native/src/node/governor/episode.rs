@@ -1,4 +1,4 @@
-use super::{CATCH_UP_WINDOW, PrioritySpan, Sample, TICK};
+use super::{PrioritySpan, Sample, TICK};
 use std::time::Duration;
 use tokio::time::Instant;
 use windshare_relay_access::AccountId;
@@ -9,45 +9,76 @@ const QUALIFY_MS: u64 = 150;
 // Amortize handoff of continuous service. Reports always drain the qualified tail.
 const PUBLISH_MS: u64 = 1_000;
 
-// Each account tracks its own continuous competition. Polling another lane or
-// flushing a report cannot move the start of an unserved refill.
-struct Competition {
-    uncovered: Instant,
-    handoff_end: Instant,
+#[derive(Clone, Copy)]
+pub(super) enum Turn {
+    Waiting,
+    Peer,
+    Granted,
+}
+
+enum Competition {
+    Opening {
+        since: Instant,
+    },
+    Queued,
+    Serving {
+        through: Instant,
+        handoff_end: Instant,
+        intervening_turn: bool,
+    },
 }
 
 impl Competition {
-    fn new(now: Instant, granted: bool) -> Self {
-        Self {
-            uncovered: now,
-            handoff_end: if granted { now + TICK } else { now },
+    fn new(now: Instant, turn: Turn) -> Self {
+        match turn {
+            Turn::Granted => Self::Serving {
+                through: now,
+                handoff_end: now + TICK,
+                intervening_turn: false,
+            },
+            Turn::Waiting | Turn::Peer => Self::Opening { since: now },
         }
     }
 
-    fn confirm(
-        &mut self,
-        end: Instant,
-        refill: Option<Duration>,
-        mut record: impl FnMut(Instant, Instant),
-    ) {
-        // A writer may take its reserved frame on the following tick. Anything
-        // beyond that handoff needs another grant, even if the queue stays full.
-        let tail = self.handoff_end.min(end);
-        if self.uncovered < tail {
-            record(self.uncovered, tail);
-            self.uncovered = tail;
-        }
-        if let Some(refill) = refill {
-            // The pacer can release a delayed refill in one pass. A slow frame
-            // may require more credit than the ordinary catch-up window.
-            let horizon = refill.max(CATCH_UP_WINDOW);
-            let elapsed = end.saturating_duration_since(self.uncovered).min(horizon);
-            if !elapsed.is_zero() {
-                record(end - elapsed, end);
-                self.uncovered = end;
+    fn confirm(&mut self, end: Instant, turn: Turn) -> Option<(Instant, Instant)> {
+        let granted = matches!(turn, Turn::Granted);
+        let interval = match self {
+            // Only the account that wins the opening turn can claim it.
+            // A later first grant cannot backfill time spent behind peers.
+            Self::Opening { since } => match turn {
+                Turn::Waiting => None,
+                Turn::Peer => {
+                    *self = Self::Queued;
+                    None
+                }
+                Turn::Granted => {
+                    (end.duration_since(*since) < QUIET_PERIOD).then_some((*since, end))
+                }
+            },
+            Self::Queued => None,
+            Self::Serving {
+                through,
+                handoff_end,
+                intervening_turn,
+            } => {
+                // A sparse pair alone cannot prove service throughout a long
+                // silence. Keep the boundary until a further grant confirms
+                // rotation, even if this account wins consecutive turns.
+                let continuous =
+                    *intervening_turn || end.duration_since(*handoff_end) < QUIET_PERIOD;
+                if !granted || !continuous {
+                    *intervening_turn |= !matches!(turn, Turn::Waiting);
+                    let start = *through;
+                    *through = end.min(*handoff_end);
+                    return (start < *through).then_some((start, *through));
+                }
+                Some((*through, end))
             }
-            self.handoff_end = end + TICK;
+        };
+        if granted {
+            *self = Self::new(end, turn);
         }
+        interval.filter(|(start, finish)| start < finish)
     }
 }
 
@@ -86,7 +117,7 @@ impl Burst {
         output: &mut Output<impl FnMut(PrioritySpan)>,
     ) {
         // Only a gap between confirmed intervals separates bursts. A checkpoint
-        // inside a refill cannot decide whether the next grant will bridge it.
+        // inside a rotation cannot decide whether the next grant will bridge it.
         if self.last_service.is_some() && self.expired(start) {
             self.publish(&mut output.emitted);
             *self = Self::default();
@@ -96,7 +127,7 @@ impl Burst {
             .utc
             .saturating_sub(at.monotonic.saturating_duration_since(end));
         let total = self.remainder + (end - start).min(wall_end);
-        let millis = u64::try_from(total.as_millis()).expect("bounded refill");
+        let millis = u64::try_from(total.as_millis()).expect("bounded service interval");
         self.remainder = total.saturating_sub(Duration::from_millis(millis));
         if millis == 0 {
             return;
@@ -146,9 +177,9 @@ impl Burst {
 }
 
 impl Episode {
-    pub(super) fn start(now: Instant, granted: bool) -> Self {
+    pub(super) fn start(now: Instant, turn: Turn) -> Self {
         Self {
-            competition: Some(Competition::new(now, granted)),
+            competition: Some(Competition::new(now, turn)),
             burst: Burst::default(),
         }
     }
@@ -162,15 +193,20 @@ impl Episode {
         account: AccountId,
         at: Sample,
         end: Instant,
-        refill: Option<Duration>,
+        turn: Turn,
         output: &mut Output<impl FnMut(PrioritySpan)>,
     ) {
         if let Some(active) = &mut self.competition {
             // A grant after an expired handoff belongs to a new competition.
-            active.confirm(end, refill.filter(|_| end == at.monotonic), |from, to| {
+            let turn = if end == at.monotonic {
+                turn
+            } else {
+                Turn::Waiting
+            };
+            if let Some((from, to)) = active.confirm(end, turn) {
                 self.burst.record(account, at, from, to, output);
                 self.burst.qualify(output);
-            });
+            }
             if end < at.monotonic {
                 self.competition = None;
             }
@@ -181,12 +217,12 @@ impl Episode {
         &mut self,
         now: Instant,
         competing: bool,
-        granted: bool,
+        turn: Turn,
         emitted: &mut Vec<PrioritySpan>,
     ) -> bool {
         if competing {
             self.competition
-                .get_or_insert_with(|| Competition::new(now, granted));
+                .get_or_insert_with(|| Competition::new(now, turn));
         } else {
             self.competition = None;
         }

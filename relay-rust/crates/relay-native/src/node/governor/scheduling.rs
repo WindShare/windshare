@@ -1,4 +1,4 @@
-use super::contention::{Candidates, Episodes, Pressure, Sample};
+use super::contention::{Candidates, Episodes, Grants, Pressure, PublicTurn, Sample};
 use super::handoff::{Destination, WriterId};
 use super::limits::Limits;
 use super::{
@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::{
-    AccountId, Attribution, Issuer,
+    Attribution, Issuer,
     entitlement::Class,
     governor::{Demand, Scheduler},
 };
@@ -59,7 +59,7 @@ pub(super) struct State {
     classified: u64,
     class_revision: u64,
     candidates: Candidates,
-    granted_priority: Vec<(AccountId, u64)>,
+    grants: Grants,
     episodes: Episodes,
     pub(super) limits: Limits,
     pub(super) pending_priority: Vec<PrioritySpan>,
@@ -78,7 +78,7 @@ impl State {
             classified: 0,
             class_revision: 0,
             candidates: Candidates::default(),
-            granted_priority: Vec::new(),
+            grants: Grants::default(),
             episodes: Episodes::default(),
             limits: Limits::default(),
             pending_priority: Vec::new(),
@@ -222,7 +222,7 @@ impl State {
         now: Instant,
         meter: Option<(Issuer, Sample)>,
     ) -> Vec<PrioritySpan> {
-        self.granted_priority.clear();
+        self.grants.clear();
         let available = self.pacing.replenish(now);
         let mut remaining = available;
         let pressure = loop {
@@ -277,14 +277,8 @@ impl State {
                     .get_mut(&lane.writer)
                     .expect("live destination");
                 writer.grant(id, bytes, now);
-                if let Some((reporting, _)) = meter
-                    && lane.class == Class::Priority
-                    && let Attribution::Account {
-                        issuer, account, ..
-                    } = lane.attribution
-                    && issuer == reporting
-                {
-                    self.granted_priority.push((account, bytes));
+                if let Some((reporting, _)) = meter {
+                    self.grants.record(lane.class, lane.attribution, reporting);
                 }
                 if caller != Some(lane.writer) {
                     writer.wake.notify_one();
@@ -304,27 +298,10 @@ impl State {
         } else {
             &[]
         };
-        let grants = &mut self.granted_priority;
-        grants.sort_unstable_by_key(|&(account, _)| account);
-        grants.dedup_by(|next, previous| {
-            if next.0 != previous.0 {
-                return false;
-            }
-            previous.1 += next.1;
-            true
-        });
-        self.episodes.schedule(
-            at,
-            pressure,
-            accounts,
-            |id| {
-                grants
-                    .binary_search_by_key(&id, |&(account, _)| account)
-                    .ok()
-                    .map(|index| self.pacing.refill_time(grants[index].1))
-            },
-            |span| self.limits.debit(span),
-        )
+        self.episodes
+            .schedule(at, pressure, accounts, self.grants.finish(), |span| {
+                self.limits.debit(span);
+            })
     }
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
@@ -346,13 +323,10 @@ impl State {
     }
 
     pub(super) fn close_contention(&mut self, at: Sample) -> Vec<PrioritySpan> {
-        self.episodes.schedule(
-            at,
-            Pressure::Idle,
-            &[],
-            |_| None,
-            |span| self.limits.debit(span),
-        )
+        self.episodes
+            .schedule(at, Pressure::Idle, &[], PublicTurn::Waiting, |span| {
+                self.limits.debit(span);
+            })
     }
 
     pub(super) fn checkpoint_priority(&mut self, at: Sample) -> Vec<PrioritySpan> {

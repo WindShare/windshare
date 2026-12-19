@@ -14,7 +14,11 @@ impl Episodes {
             at,
             pressure,
             accounts,
-            |id| grants.contains(&id).then_some(TICK),
+            if grants.is_empty() {
+                PublicTurn::Waiting
+            } else {
+                PublicTurn::Granted(grants)
+            },
             |_| {},
         )
     }
@@ -228,4 +232,93 @@ fn an_isolated_grant_followed_by_queueing_does_not_qualify() {
         utc: Duration::from_secs(2),
     }));
     assert_eq!(spans, []);
+}
+
+#[test]
+fn a_stalled_scheduler_cannot_bridge_to_a_later_rotation() {
+    let start = Instant::now();
+    let sample = |ms| Sample {
+        monotonic: start + Duration::from_millis(ms),
+        utc: Duration::from_millis(ms),
+    };
+    let mut tracker = Episodes::default();
+    let mut spans = Vec::new();
+    for ms in (0..=200).step_by(5) {
+        spans.extend(tracker.observe(sample(ms), Pressure::Saturated, &[ACCOUNT]));
+    }
+    // Another account is the first to make progress after resuming.
+    spans.extend(tracker.schedule(
+        sample(30_000),
+        Pressure::Saturated,
+        &[ACCOUNT],
+        PublicTurn::Granted(&[]),
+        |_| {},
+    ));
+    for ms in (30_005..=30_205).step_by(5) {
+        spans.extend(tracker.observe(sample(ms), Pressure::Saturated, &[ACCOUNT]));
+    }
+    spans.extend(tracker.report(sample(30_205)));
+    assert!(
+        spans
+            .iter()
+            .all(|span| span.end_ms <= 205 || span.start_ms >= 30_000)
+    );
+    assert!((400..=410).contains(&duration_ms(&spans)));
+}
+
+#[test]
+fn first_grant_after_others_turns_cannot_retroactively_charge_the_queue() {
+    let start = Instant::now();
+    let mut tracker = Episodes::default();
+    let mut spans = Vec::new();
+    let mut debit_ms = 0;
+    let at = |ms| Sample {
+        monotonic: start + Duration::from_millis(ms),
+        utc: Duration::from_millis(ms),
+    };
+    for ms in (0..=3_500).step_by(100) {
+        let served: &[AccountId] = if ms == 2_000 || ms == 3_500 {
+            &[ACCOUNT]
+        } else {
+            &[]
+        };
+        spans.extend(tracker.schedule(
+            at(ms),
+            Pressure::Saturated,
+            &[ACCOUNT],
+            PublicTurn::Granted(served),
+            |span| debit_ms += span.end_ms - span.start_ms,
+        ));
+        if ms == 3_200 {
+            spans
+                .extend(tracker.checkpoint(at(ms), |span| debit_ms += span.end_ms - span.start_ms));
+            assert_eq!(debit_ms, 0);
+            assert_eq!(spans, []);
+        }
+    }
+    spans.extend(tracker.report(at(3_500)));
+    assert_eq!(debit_ms, 1_500);
+    assert_eq!(duration_ms(&spans), debit_ms);
+    assert_eq!(spans[0].start_ms, 2_000);
+}
+
+#[test]
+fn consecutive_slow_grants_need_evidence_of_sustained_service() {
+    let start = Instant::now();
+    let mut tracker = Episodes::default();
+    let mut spans = Vec::new();
+    let at = |ms| Sample {
+        monotonic: start + Duration::from_millis(ms),
+        utc: Duration::from_millis(ms),
+    };
+    for ms in (0..=4_000).step_by(100) {
+        let grants: &[AccountId] = if ms % 2_000 == 0 { &[ACCOUNT] } else { &[] };
+        spans.extend(tracker.sample_grants(at(ms), Pressure::Saturated, &[ACCOUNT], grants));
+        if ms == 2_500 {
+            spans.extend(tracker.report(at(ms)));
+            assert_eq!(spans, []);
+        }
+    }
+    spans.extend(tracker.report(at(4_000)));
+    assert_eq!(duration_ms(&spans), 4_000);
 }

@@ -68,9 +68,10 @@ between Priority, Standard and Lowest at a 30:5:1 ratio, then fairly across prin
 and sessions. Local service keys receive Priority. Idle capacity is shared.
 
 Official accounts spend priority time only during saturated competition with another
-principal. A grant covers at most the preceding frame refill or 25 ms of scheduler
-catch-up, whichever is longer, plus up to 5 ms for writer handoff. Queueing alone
-is free. After 150 ms of service the entire burst counts. A quiet second ends it.
+principal. A grant confirms the opening turn or continuous service since the account's
+previous grant, including peers' turns while the account stayed writable. Queueing
+alone is free. Losing contention, blocking or a scheduler outage breaks continuity.
+After 150 ms of service the entire burst counts. A quiet second separates bursts.
 
 Local exhaustion moves an account to Standard. Debits stay local until a usage
 receipt and a status balance covering that receipt arrive. Other quota revisions
