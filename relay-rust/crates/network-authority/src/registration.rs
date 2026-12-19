@@ -111,7 +111,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     /// # Errors
-    /// Refuses invalid or restricted creation requests; retries preserve existing credentials.
+    /// Refuses invalid or restricted registrations; retries preserve existing credentials.
     pub fn register_account(
         &mut self,
         source: &str,
@@ -120,13 +120,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
     ) -> Result<Session> {
         let attempt = RegistrationAttempt::from_secret(&request.client_secret)?;
         // Persisted client entropy makes a lost setup response safe to retry without
-        // creating another principal or spending another creation-rate token.
+        // creating another principal or spending another registration slot.
         if attempt.is_issued(&self.store)? {
             return self.refresh(&request.client_secret);
         }
         let settings = self.settings()?;
         let account_count = self.account_count()?;
-        let admission = self.creation_admission(
+        let admission = self.admit_registration(
             source,
             attempt,
             Answer::parse(request.challenge.as_deref(), request.solution.as_deref())?,

@@ -1,4 +1,4 @@
-use super::{CreationContext, TokenBucket};
+use super::{RegistrationContext, TokenBucket};
 use crate::{
     Challenge, Fault, PepperRing, Rate, Settings,
     challenges::{CHALLENGE_SECONDS, fingerprint, work},
@@ -7,14 +7,14 @@ use anyhow::Result;
 use hashlink::LruCache;
 
 const WORK_ISSUANCE_HEADROOM: u64 = 4;
-// These bound memory, not admission. A new source may replace an idle one without
-// waiting for an unrelated registration to complete or for a global refill.
+// Eviction bounds memory independently of the configured rates.
 const TRACKED_SOURCES: usize = 8192;
 const RECENT_ATTEMPTS: usize = 8192;
 
 /// Shared by requests to a single authority instance. Eviction can cost a retry
 /// its free reissue, but never invalidates a token or grants account creation.
 pub struct WorkIssuance {
+    global: Option<TokenBucket>,
     sources: LruCache<[u8; 32], TokenBucket>,
     retries: LruCache<[u8; 32], work::Terms>,
 }
@@ -22,6 +22,7 @@ pub struct WorkIssuance {
 impl Default for WorkIssuance {
     fn default() -> Self {
         Self {
+            global: None,
             sources: LruCache::new(TRACKED_SOURCES),
             retries: LruCache::new(RECENT_ATTEMPTS),
         }
@@ -31,7 +32,7 @@ impl Default for WorkIssuance {
 impl WorkIssuance {
     pub(super) fn challenge(
         &mut self,
-        ctx: &CreationContext<'_>,
+        ctx: &RegistrationContext<'_>,
         settings: &Settings,
         peppers: &PepperRing,
     ) -> Result<Challenge> {
@@ -43,28 +44,7 @@ impl WorkIssuance {
             return Ok(terms.issue(peppers, ctx.attempt));
         }
 
-        let rate = issuance_rate(&settings.source_rate);
-        let mut bucket = self
-            .sources
-            .remove(ctx.source_id)
-            .unwrap_or_else(|| TokenBucket::new(&rate, ctx.now));
-        bucket.refill(&rate, ctx.now);
-        let retry_after = bucket.retry_after(&rate, ctx.now);
-        if retry_after == 0 {
-            bucket.credit -= 1;
-            bucket.mark_expiry(&rate);
-        }
-        self.sources.insert(*ctx.source_id, bucket);
-        if retry_after > 0 {
-            tracing::debug!(
-                event = "registration_work_issuance_limited",
-                attempt = %ctx.attempt.fingerprint(),
-                source_bucket = ctx.source_bucket,
-                retry_after,
-            );
-            return Err(Fault::RateLimited { retry_after }.into());
-        }
-
+        self.charge(ctx, settings)?;
         let expires_at = ctx.now + CHALLENGE_SECONDS;
         let terms = work::Terms { bits, expires_at };
         self.retries.insert(*ctx.attempt.digest(), terms);
@@ -79,6 +59,48 @@ impl WorkIssuance {
         );
         Ok(challenge)
     }
+
+    fn charge(&mut self, ctx: &RegistrationContext<'_>, settings: &Settings) -> Result<()> {
+        let source_rate = issuance_rate(&settings.source_rate);
+        let global_rate = global_issuance_rate(&settings.global_rate, ctx.global_credit);
+        let mut source = TokenBucket::restore(
+            self.sources.get(ctx.source_id).copied(),
+            &source_rate,
+            ctx.now,
+        );
+        let mut global = TokenBucket::restore(self.global, &global_rate, ctx.now);
+        let source_wait = source.retry_after(&source_rate, ctx.now);
+        let global_wait = global.retry_after(&global_rate, ctx.now);
+        let retry_after = source_wait.max(global_wait);
+        if retry_after > 0 {
+            tracing::debug!(
+                event = "registration_work_issuance_limited",
+                attempt = %ctx.attempt.fingerprint(),
+                source_bucket = ctx.source_bucket,
+                source_wait,
+                global_wait,
+                retry_after,
+            );
+            return Err(Fault::RateLimited { retry_after }.into());
+        }
+
+        // A refusal must neither spend the other budget nor evict a tracked source.
+        source.spend(&source_rate);
+        global.spend(&global_rate);
+        self.sources.insert(*ctx.source_id, source);
+        self.global = Some(global);
+        Ok(())
+    }
+}
+
+fn global_issuance_rate(rate: &Rate, available: u64) -> Rate {
+    // Avoid sending a burst of clients to do more work than could be redeemed
+    // before expiry. This is a pacing hint, never a reservation of durable slots.
+    let refills = (CHALLENGE_SECONDS - 1) / rate.refill_seconds;
+    let mut offers = issuance_rate(rate);
+    offers.burst = offers.burst.min(available.saturating_add(refills));
+    offers.refill_seconds = offers.refill_seconds.min(CHALLENGE_SECONDS);
+    offers
 }
 
 const fn issuance_rate(rate: &Rate) -> Rate {

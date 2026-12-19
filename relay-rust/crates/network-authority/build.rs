@@ -24,7 +24,10 @@ fn registration_window(output: &Path) {
 
 fn main() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    registration_window(&output);
+    // Build scripts run on the host even when targeting the Worker.
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        registration_window(&output);
+    }
     // Include removed aliases as well as the release head. The publisher verifies
     // each signature before treating these bytes as permanent bindings.
     // Read CARGO_MANIFEST_DIR at runtime so a build script binary reused across

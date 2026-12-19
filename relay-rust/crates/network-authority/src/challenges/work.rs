@@ -68,14 +68,12 @@ fn authentication_tag(
 pub enum Rejection {
     InvalidToken,
     Expired,
-    DifficultyRaised,
     IncorrectSolution,
 }
 
 pub fn verify(
     peppers: &PepperRing,
     attempt: RegistrationAttempt,
-    minimum_bits: u8,
     now: u64,
     answer: Answer<'_>,
 ) -> Result<Terms, Rejection> {
@@ -95,11 +93,8 @@ pub fn verify(
     if !issued.live(now) {
         return Err(Rejection::Expired);
     }
-    // A lower minimum must not strand completed work. The client still owes
-    // the difficulty it was issued, even if a new offer would be cheaper.
-    if issued.bits < minimum_bits {
-        return Err(Rejection::DifficultyRaised);
-    }
+    // A registration can outlast a policy edit. The authenticated offer fixes
+    // the work owed until its own deadline, even after a different offer.
     if !matches_difficulty(answer, issued.bits) {
         return Err(Rejection::IncorrectSolution);
     }

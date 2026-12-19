@@ -402,14 +402,24 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     ddlCount: expectedDdlCount,
     ddlInTransaction: 0,
   });
-  await call('/v1/admin/settings', { registration: 'proof_of_work' }, { method: 'PATCH', adminAuth: true });
+  await call('/v1/admin/settings', {
+    registration: 'proof_of_work', global_rate: { burst: 1, refill_seconds: 120 },
+  }, { method: 'PATCH', adminAuth: true });
   const resetSqlWrites = () => authority.fetch('https://authority/__test/sql-writes/reset', { method: 'POST' });
   const sqlWrites = async () => (await authority.fetch('https://authority/__test/sql-writes')).json();
   await resetSqlWrites();
-  const powChallenge = (
-    await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 428 })
-  ).value;
+  const attempt = { client_secret: randomBytes(32).toString('base64url') };
+  const powChallenge = (await call('/v1/accounts', attempt, { status: 428 })).value;
   assert.equal(powChallenge.kind, 'verification');
+  // Four fresh offers share one network budget across independent DO requests.
+  for (let i = 1; i <= 3; i++) {
+    await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') },
+      { status: 428, headers: { 'CF-Connecting-IP': '203.0.113.' + i } });
+  }
+  const limited = await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 429 });
+  assert.equal(limited.value.kind, 'rate_limited');
+  assert.ok(limited.value.retry_after > 0 && limited.value.retry_after <= 30);
+  assert.equal(limited.response.headers.get('Retry-After'), String(limited.value.retry_after));
   assert.deepEqual(await sqlWrites(), { queries: 0, rowsWritten: 0 }, 'work discovery must not modify durable state');
   const afterOnlineQueries = await (await authority.fetch('https://authority/__test/schema-audit')).json();
   assert.deepEqual(afterOnlineQueries, {
@@ -461,10 +471,9 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     settingsRollbackWrites.queries > 0 && settingsRollbackWrites.rowsWritten > 0,
     `expected settings mutation write before rollback, got ${JSON.stringify(settingsRollbackWrites)}`,
   );
-  const stillPow = (
-    await call('/v1/accounts', { client_secret: randomBytes(32).toString('base64url') }, { status: 428 })
-  ).value;
-  assert.equal(stillPow.kind, 'verification');
+  // A retry after rollback can recover its offer even at the issuance limit.
+  const stillPow = (await call('/v1/accounts', attempt, { status: 428 })).value;
+  assert.deepEqual(stillPow, powChallenge);
 });
 
 test('directory KV publish failures retry via bounded Durable Object alarms and recover cleanly', async t => {

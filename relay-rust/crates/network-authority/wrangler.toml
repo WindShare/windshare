@@ -12,7 +12,7 @@ name = "AUTHORITY"
 class_name = "NetworkAuthority"
 
 # Allow discovery, submission and a retry for an entire default source burst.
-# The authority owns the durable creation limits across locations.
+# The authority owns the durable registration and recovery limits across locations.
 [[ratelimits]]
 name = "REGISTRATION_REQUESTS"
 namespace_id = "713001"

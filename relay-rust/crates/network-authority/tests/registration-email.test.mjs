@@ -136,17 +136,26 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.equal((await register(other.challenge.id, other.code, { clientSecret: otherSecret })).profile.email, bob.email);
 
   // Re-verifying Alice's canonical mailbox from a fresh device recovers her account instead of minting a new one.
+  await patchSettings({ source_rate: { burst: 1, refill_seconds: 600 } });
+  const recoverySource = '198.51.100.31';
   const recoveredCode = await email(
     { email: 'Alice+reinstall@QQ.COM', client_secret: thirdSecret },
-    { source: '198.51.100.31' },
+    { source: recoverySource },
   );
   const recovered = await register(recoveredCode.challenge.id, recoveredCode.code, {
-    clientSecret: thirdSecret, source: '198.51.100.31',
+    clientSecret: thirdSecret, source: recoverySource,
   });
   assert.deepEqual(recovered.account, completed.account);
   assert.notDeepEqual(recovered.credential, completed.credential);
   const afterRecovery = (await call('/v1/admin/console', undefined, { method: 'GET', admin: true })).value;
   assert.equal(afterRecovery.account_count, 2);
+  // Recovery spends a registration slot, but the issued device can still retry.
+  const limited = await register(undefined, undefined, {
+    clientSecret: randomBytes(32).toString('base64url'), source: recoverySource, status: 429,
+  });
+  assert.equal(limited.kind, 'rate_limited');
+  const repeated = await register(undefined, undefined, { clientSecret: thirdSecret, source: recoverySource });
+  assert.deepEqual(repeated.credential, recovered.credential);
 
   // Rotating IPs targeting the same canonical Gmail mailbox hits the per-recipient limit after burst 3.
   for (const [idx, alias] of ['target@gmail.com', 'T.a.r.g.e.t+1@googlemail.com', 'target+2@gmail.com'].entries()) {
