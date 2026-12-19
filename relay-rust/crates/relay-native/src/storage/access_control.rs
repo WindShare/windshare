@@ -33,6 +33,28 @@ pub struct SavedAccessReport {
     pub usage_cursor: Option<UsageCursorUpdate>,
 }
 
+pub(super) fn save_update(
+    db: &Connection,
+    authority: AuthorityState,
+    snapshots: Vec<AccountEntitlement>,
+    now: u64,
+) -> Result<AccessUpdate> {
+    let authority = save_authority(db, authority)?;
+    let quota_day_floor = quotas::day_floor(db)?;
+    let quotas = quotas::save_batch(
+        db,
+        authority.generation.issuer,
+        snapshots,
+        quota_day_floor,
+        now,
+    )?;
+    Ok(AccessUpdate {
+        authority,
+        quotas,
+        quota_day_floor,
+    })
+}
+
 impl Database {
     pub(crate) fn save_authority(&self, generation: Generation) -> Result<AuthorityState> {
         let connection = self
@@ -70,23 +92,16 @@ impl Database {
                 )?),
             ),
         };
-        let authority = save_authority(&transaction, AuthorityState { generation, policy })?;
-        let quota_day_floor = quotas::day_floor(&transaction)?;
-        let quotas = quotas::save_batch(
+        let update = save_update(
             &transaction,
-            authority.generation.issuer,
+            AuthorityState { generation, policy },
             snapshots,
-            quota_day_floor,
             now,
         )?;
         transaction.commit()?;
         drop(connection);
         Ok(SavedAccessReport {
-            update: AccessUpdate {
-                authority,
-                quotas,
-                quota_day_floor,
-            },
+            update,
             usage_cursor,
         })
     }

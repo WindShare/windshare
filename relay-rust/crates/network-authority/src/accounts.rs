@@ -9,7 +9,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use windshare_relay_access::{
     AccountId, CredentialId,
     blocks::BlockEntry,
-    entitlement::{DAY_SECONDS, ENTITLEMENT_LIFETIME, Entitlement},
+    entitlement::{DAY_SECONDS, Entitlement, expires_at as entitlement_expiry},
     ticket::{TICKET_LIFETIME, Ticket},
 };
 
@@ -167,13 +167,17 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     pub(crate) fn entitlement_policy(&self, now: u64) -> Result<EntitlementPolicy> {
-        let day = now / DAY_SECONDS;
-        let settings = self.settings()?;
+        self.entitlement_policy_for(now, &self.settings()?)
+    }
+
+    pub(crate) fn entitlement_policy_for(
+        &self,
+        now: u64,
+        settings: &crate::Settings,
+    ) -> Result<EntitlementPolicy> {
         Ok(EntitlementPolicy {
-            day,
-            valid_until: now
-                .saturating_add(ENTITLEMENT_LIFETIME)
-                .min(day.saturating_add(1).saturating_mul(DAY_SECONDS)),
+            day: now / DAY_SECONDS,
+            valid_until: entitlement_expiry(now),
             daily_bytes: settings.daily_bytes,
             daily_priority_seconds: settings.daily_priority_seconds,
             allowance_policy_version: self.allowance_policy_version()?,

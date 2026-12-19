@@ -266,30 +266,41 @@ impl Governor {
         }
     }
 
-    pub(super) fn usage_received(&self, issuer: Issuer, seq: u64, records: &[UsageRecord]) {
-        // Reduce fragmented reports outside the lock shared with frame scheduling.
-        let durations: Vec<_> = records
-            .iter()
-            .filter(|record| !record.priority_intervals.is_empty())
-            .map(|record| {
-                (
-                    record.account,
-                    record.day,
-                    record
-                        .priority_intervals
-                        .iter()
-                        .map(|span| span.duration_ms())
-                        .sum(),
-                )
-            })
-            .collect();
-        if !durations.is_empty() {
-            self.state
-                .lock()
-                .expect("governor")
-                .limits
-                .received(issuer, seq, &durations);
-        }
+    pub(super) fn dispatch_usage(
+        &self,
+        issuer: Issuer,
+        slot: i64,
+        seq: u64,
+        records: &[UsageRecord],
+    ) {
+        let batch = limits::Dispatch::from_records(slot, seq, records);
+        self.state
+            .lock()
+            .expect("governor")
+            .limits
+            .dispatch(issuer, batch);
+    }
+
+    pub(super) fn finish_usage(&self, issuer: Issuer, slot: i64) {
+        self.state
+            .lock()
+            .expect("governor")
+            .limits
+            .finish(issuer, slot);
+    }
+
+    pub(super) fn apply_settlement(
+        &self,
+        update: super::access::AccessUpdate,
+        now: u64,
+        slot: i64,
+    ) -> anyhow::Result<()> {
+        let issuer = update.authority.generation.issuer;
+        let mut state = self.state.lock().expect("governor");
+        self.access.apply_access_update(update, now)?;
+        state.limits.finish(issuer, slot);
+        drop(state);
+        Ok(())
     }
 
     pub(super) fn apply_status(
@@ -304,7 +315,9 @@ impl Governor {
         let issuer = update.authority.generation.issuer;
         let mut state = self.state.lock().expect("governor");
         self.access.apply_access_update(update, now)?;
-        state.limits.reconcile(issuer, acknowledged_seq, balances);
+        state
+            .limits
+            .observe_status(issuer, acknowledged_seq, balances);
         drop(state);
         Ok(())
     }

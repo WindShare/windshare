@@ -2,8 +2,10 @@ use super::{Key, PendingUsage, Reporter, backoff::AuthorityError};
 use crate::storage::node_control::{NextUsageBatch, USAGE_SEQUENCE_CONFLICT_REASON};
 use anyhow::Result;
 use std::collections::BTreeMap;
+use windshare_relay_access::trust::Generation;
 use windshare_relay_access::usage::{
-    Batch, Load, ReportBody, ReportResult, STATUS_BATCH_ENTRIES, SyncWatermarks, UsageRecord,
+    AccountEntitlement, Batch, Load, ReportBody, ReportResult, STATUS_BATCH_ENTRIES,
+    SettlementBalance, SyncWatermarks, UsageRecord, priority_accounts,
 };
 
 const _: () = assert!(crate::config::MAX_RESIDENT_SHARES <= STATUS_BATCH_ENTRIES);
@@ -211,6 +213,25 @@ impl Reporter {
         })
     }
 
+    async fn settle(
+        &self,
+        generation: Generation,
+        slot: i64,
+        seq: u64,
+        snapshots: Vec<AccountEntitlement>,
+    ) -> Result<bool> {
+        let node = self.node.clone();
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let _writer = node.lock_control()?;
+            let now = super::super::now().unsigned_abs();
+            let (update, has_more) = store.settle_usage(generation, slot, seq, snapshots, now)?;
+            node.governor.apply_settlement(update, now, slot)?;
+            Ok(has_more)
+        })
+        .await?
+    }
+
     pub(super) async fn retry(&self) -> Result<BatchDelivery, AuthorityError> {
         let store = self.store.clone();
         let issuer = self.authority.issuer()?;
@@ -223,35 +244,48 @@ impl Reporter {
                 NextUsageBatch::WaitingForCursor => return Ok(BatchDelivery::WaitingForCursor),
                 NextUsageBatch::Empty => return Ok(BatchDelivery::Idle),
             };
-        let (generation, reply, _) = self.report(&pending.batch).await?;
-        let record_count = match &pending.batch.body {
-            ReportBody::Usage { records, .. } => records.len(),
-            ReportBody::EntitlementLookup { .. } | ReportBody::Status { .. } => 0,
+        let ReportBody::Usage { records, .. } = &pending.batch.body else {
+            unreachable!("only usage batches are queued")
         };
+        let slot = pending.slot;
+        let record_count = records.len();
+        let local_priority = self
+            .first_local_slot
+            .get()
+            .is_some_and(|&first| slot >= first)
+            && records.iter().any(|r| !r.priority_intervals.is_empty());
+        if local_priority {
+            self.node
+                .governor
+                .dispatch_usage(issuer, slot, pending.seq.get(), records);
+        }
+        let (generation, reply, _) = self.report(&pending.batch).await?;
         match reply.result {
-            ReportResult::UsageReceived { acknowledged_seq } => {
+            ReportResult::UsageReceived { acknowledged_seq }
+            | ReportResult::UsageSettled {
+                acknowledged_seq, ..
+            } => {
                 if acknowledged_seq != pending.seq.get() {
                     return Err(AuthorityError::transient(anyhow::anyhow!(
                         "unexpected usage acknowledgement"
                     )));
                 }
-                self.persist_generation(generation).await?;
-                let store = self.store.clone();
-                let slot = pending.slot;
-                let has_more = tokio::task::spawn_blocking(move || {
-                    store.acknowledge_usage(issuer, slot, acknowledged_seq)
-                })
-                .await??;
-                if self
-                    .first_local_slot
-                    .get()
-                    .is_some_and(|&first| slot >= first)
-                    && let ReportBody::Usage { records, .. } = &pending.batch.body
-                {
-                    self.node
-                        .governor
-                        .usage_received(issuer, acknowledged_seq, records);
-                }
+                let has_more = if let ReportResult::UsageSettled { balances, .. } = reply.result {
+                    let snapshots = settlement_snapshots(records, reply.issued_at, balances)?;
+                    self.settle(generation, slot, acknowledged_seq, snapshots)
+                        .await?
+                } else {
+                    self.persist_generation(generation).await?;
+                    let store = self.store.clone();
+                    let has_more = tokio::task::spawn_blocking(move || {
+                        store.acknowledge_usage(issuer, slot, acknowledged_seq)
+                    })
+                    .await??;
+                    if local_priority {
+                        self.node.governor.finish_usage(issuer, slot);
+                    }
+                    has_more
+                };
                 tracing::info!(
                     event = "usage_batch_acknowledged",
                     batch = ?pending.batch.id,
@@ -276,6 +310,9 @@ impl Reporter {
                     store.quarantine_conflicting_usage(issuer, slot, seq)
                 })
                 .await??;
+                if local_priority {
+                    self.node.governor.finish_usage(issuer, slot);
+                }
                 if outcome.quarantined {
                     tracing::error!(
                         event = "usage_batch_quarantined",
@@ -300,4 +337,31 @@ impl Reporter {
             ),
         }
     }
+}
+
+fn settlement_snapshots(
+    records: &[UsageRecord],
+    issued_at: u64,
+    balances: Vec<SettlementBalance>,
+) -> Result<Vec<AccountEntitlement>> {
+    let accounts = priority_accounts(records, issued_at);
+    anyhow::ensure!(
+        !accounts.is_empty() && balances.len() == accounts.len(),
+        "incomplete priority settlement"
+    );
+    accounts
+        .into_iter()
+        .zip(balances)
+        .map(|(account, balance)| {
+            let entitlement = balance.entitlement(issued_at);
+            anyhow::ensure!(
+                entitlement.valid_snapshot(issued_at),
+                "invalid settlement snapshot"
+            );
+            Ok(AccountEntitlement {
+                account,
+                entitlement,
+            })
+        })
+        .collect()
 }

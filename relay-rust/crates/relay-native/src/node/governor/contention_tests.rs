@@ -19,12 +19,12 @@ impl Episodes {
             } else {
                 PublicTurn::Granted(grants)
             },
-            |_| {},
+            PrioritySpan::append,
         )
     }
 
     fn report(&mut self, at: Sample) -> Vec<PrioritySpan> {
-        self.checkpoint(at, |_| {})
+        self.checkpoint(at, PrioritySpan::append)
     }
 }
 
@@ -252,7 +252,7 @@ fn a_stalled_scheduler_cannot_bridge_to_a_later_rotation() {
         Pressure::Saturated,
         &[ACCOUNT],
         PublicTurn::Granted(&[]),
-        |_| {},
+        PrioritySpan::append,
     ));
     for ms in (30_005..=30_205).step_by(5) {
         spans.extend(tracker.observe(sample(ms), Pressure::Saturated, &[ACCOUNT]));
@@ -287,11 +287,16 @@ fn first_grant_after_others_turns_cannot_retroactively_charge_the_queue() {
             Pressure::Saturated,
             &[ACCOUNT],
             PublicTurn::Granted(served),
-            |span| debit_ms += span.end_ms - span.start_ms,
+            |span, output| {
+                debit_ms += span.end_ms - span.start_ms;
+                span.append(output);
+            },
         ));
         if ms == 3_200 {
-            spans
-                .extend(tracker.checkpoint(at(ms), |span| debit_ms += span.end_ms - span.start_ms));
+            spans.extend(tracker.checkpoint(at(ms), |span, output| {
+                debit_ms += span.end_ms - span.start_ms;
+                span.append(output);
+            }));
             assert_eq!(debit_ms, 0);
             assert_eq!(spans, []);
         }

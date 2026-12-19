@@ -298,10 +298,15 @@ impl State {
         } else {
             &[]
         };
-        self.episodes
-            .schedule(at, pressure, accounts, self.grants.finish(), |span| {
-                self.limits.debit(span);
-            })
+        self.episodes.schedule(
+            at,
+            pressure,
+            accounts,
+            self.grants.finish(),
+            |span, output| {
+                self.limits.debit(span, output);
+            },
+        )
     }
 
     fn collect_candidates(&mut self, issuer: Issuer, now: Instant) {
@@ -323,14 +328,21 @@ impl State {
     }
 
     pub(super) fn close_contention(&mut self, at: Sample) -> Vec<PrioritySpan> {
-        self.episodes
-            .schedule(at, Pressure::Idle, &[], PublicTurn::Waiting, |span| {
-                self.limits.debit(span);
-            })
+        self.episodes.schedule(
+            at,
+            Pressure::Idle,
+            &[],
+            PublicTurn::Waiting,
+            |span, output| {
+                self.limits.debit(span, output);
+            },
+        )
     }
 
     pub(super) fn checkpoint_priority(&mut self, at: Sample) -> Vec<PrioritySpan> {
-        let tail = self.episodes.checkpoint(at, |span| self.limits.debit(span));
+        let tail = self
+            .episodes
+            .checkpoint(at, |span, output| self.limits.debit(span, output));
         self.pending_priority.extend(tail);
         std::mem::take(&mut self.pending_priority)
     }

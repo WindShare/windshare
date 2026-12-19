@@ -358,3 +358,30 @@ fn connection_load_round_trips_with_optional_public_ceiling_and_rate_refusals() 
         capped
     );
 }
+
+#[test]
+fn worst_case_settlement_fits_a_signed_reply() {
+    const ENVELOPE_BUDGET: usize = 4096;
+    let reply = Reply {
+        request: [255; 16],
+        node: [255; 32],
+        issuer: [255; 32],
+        generation: u64::MAX,
+        issued_at: u64::MAX,
+        result: ReportResult::UsageSettled {
+            acknowledged_seq: MAX_USAGE_SEQ,
+            balances: vec![
+                SettlementBalance {
+                    version: u64::MAX,
+                    remaining_bytes: u64::MAX,
+                    remaining_priority_seconds: crate::entitlement::DAY_SECONDS,
+                };
+                MAX_REPORT_RECORDS
+            ],
+        },
+    };
+    let body = serde_json::to_vec(&reply).unwrap();
+    // The certificate, signature and JSON envelope fit comfortably in the
+    // remaining space after the signed body has been base64url encoded.
+    assert!(body.len().div_ceil(3) * 4 + ENVELOPE_BUDGET < MAX_REPORT_BYTES);
+}

@@ -209,7 +209,15 @@ test('the local Worker preserves account and node policy across signed reports a
     id: [...randomBytes(16)],
     body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345 }], build },
   }, { status: 400 });
-  assert.deepEqual(await usage(report), { kind: 'usage_received', acknowledged_seq: 1 });
+  const settlement = {
+    kind: 'usage_settled', acknowledged_seq: 1,
+    balances: [{
+      version: allowance.version + 1,
+      bytes: allowance.remaining_bytes - 12345,
+      seconds: allowance.remaining_priority_seconds - 2,
+    }],
+  };
+  assert.deepEqual(await usage(report), settlement);
   const lookup = await usage({
     ...batch,
     id: [...randomBytes(16)],
@@ -222,7 +230,7 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.equal(afterFirst.acknowledged_seq, 1);
   const remaining = afterFirst.entitlements[0].entitlement.remaining_bytes;
   assert.equal(remaining, allowance.remaining_bytes - 12345);
-  assert.deepEqual(await usage(report), { kind: 'usage_received', acknowledged_seq: 1 });
+  assert.deepEqual(await usage(report), settlement);
   assert.deepEqual(
     await usage({
       ...batch,

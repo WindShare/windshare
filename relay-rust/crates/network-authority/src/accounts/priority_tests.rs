@@ -410,3 +410,71 @@ fn historical_rows_keep_the_allowance_revision_when_priority_policy_changes() {
         Some(18)
     );
 }
+
+#[test]
+fn settlement_matches_split_accounts_and_retries_return_fresh_balances_without_writes() {
+    let mut authority = fixture();
+    let mut accounts = [1, 2].map(|id| {
+        authority
+            .register("source", registration(id))
+            .unwrap()
+            .account
+    });
+    accounts.sort_unstable();
+    let [a, b] = accounts;
+    let [first, second] = [3, 4].map(|seed| SigningKey::from_bytes(&[seed; 32]));
+    for node in [&first, &second] {
+        authority.seed_node(node.verifying_key().to_bytes(), Zone::Global, "relay");
+    }
+    let now = authority.environment.now;
+    let day = now / DAY_SECONDS;
+    let record = |account, day, start, end| UsageRecord {
+        account,
+        day,
+        bytes: 0,
+        priority_intervals: vec![DayIntervalMs(start, end)],
+    };
+    let report = |records| ReportBody::Usage {
+        seq: NonZeroU64::MIN,
+        records,
+    };
+    let request = signed(
+        &authority,
+        &first,
+        report(vec![
+            record(b, day, 0, 1_000),
+            record(a, day, 0, 2_000),
+            record(b, day - 1, 0, 3_000),
+            record(a, day, 2_000, 3_000),
+        ]),
+        now,
+    );
+    let result = reply(&mut authority, &request);
+    let policy = authority.entitlement_policy(now).unwrap();
+    let expected = |authority: &Authority<Memory, Clock>| ReportResult::UsageSettled {
+        acknowledged_seq: 1,
+        balances: accounts
+            .iter()
+            .map(|id| {
+                policy
+                    .evaluate(&authority.daily_usage(id, day).unwrap())
+                    .unwrap()
+                    .into()
+            })
+            .collect(),
+    };
+    assert_eq!(result, expected(&authority));
+    let other = signed(
+        &authority,
+        &second,
+        report(vec![record(a, day, 1_000, 4_000)]),
+        now,
+    );
+    reply(&mut authority, &other);
+    let writes = authority.store.put_count;
+    let retry = reply(&mut authority, &request);
+    assert_ne!(retry, result);
+    assert_eq!(retry, expected(&authority));
+    assert_eq!(authority.store.put_count, writes);
+    assert_eq!(authority.daily_usage(&a, day).unwrap().priority_ms, 4_000);
+}

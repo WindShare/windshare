@@ -39,6 +39,38 @@ pub(super) struct PrioritySpan {
     pub end_ms: u64,
 }
 
+impl PrioritySpan {
+    // A grant can qualify across midnight. Reservation and reporting must
+    // partition that exact span identically, even after a wall-clock step.
+    pub(super) fn intervals(mut self) -> impl Iterator<Item = (u64, DayIntervalMs)> {
+        std::iter::from_fn(move || {
+            if self.start_ms >= self.end_ms {
+                return None;
+            }
+            let day = self.start_ms / DAY_MILLIS;
+            let offset = day * DAY_MILLIS;
+            let end = self.end_ms.min(offset.saturating_add(DAY_MILLIS));
+            let interval = DayIntervalMs(
+                u32::try_from(self.start_ms - offset).expect("UTC millisecond"),
+                u32::try_from(end - offset).expect("UTC millisecond"),
+            );
+            self.start_ms = end;
+            Some((day, interval))
+        })
+    }
+
+    pub(super) fn append(self, spans: &mut Vec<Self>) {
+        if let Some(last) = spans.last_mut()
+            && last.account == self.account
+            && last.end_ms == self.start_ms
+        {
+            last.end_ms = self.end_ms;
+        } else {
+            spans.push(self);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PendingUsage {
     pub bytes: u64,
@@ -128,24 +160,11 @@ impl Collector {
         // A fragmented minute can contain thousands of spans. Split and coalesce
         // them before taking the lock shared with completed socket writes.
         let mut records = BTreeMap::new();
-        for &PrioritySpan {
-            account,
-            mut start_ms,
-            end_ms,
-        } in spans
-        {
-            // Qualification can span midnight. Only the ledger has a UTC day boundary.
-            while start_ms < end_ms {
-                let day = start_ms / DAY_MILLIS;
-                let offset = day * DAY_MILLIS;
-                let end = end_ms.min(offset.saturating_add(DAY_MILLIS));
-                let interval = DayIntervalMs(
-                    u32::try_from(start_ms - offset).expect("UTC millisecond"),
-                    u32::try_from(end - offset).expect("UTC millisecond"),
-                );
-                let timestamp = start_ms / MILLIS_PER_SECOND;
+        for span in spans {
+            for (day, interval) in span.intervals() {
+                let timestamp = day * DAY_SECONDS + u64::from(interval.0) / MILLIS_PER_SECOND;
                 let entry = records
-                    .entry((issuer, account, day))
+                    .entry((issuer, span.account, day))
                     .or_insert_with(|| PendingUsage {
                         bytes: 0,
                         priority_intervals: Vec::new(),
@@ -153,7 +172,6 @@ impl Collector {
                     });
                 entry.first_recorded_at = entry.first_recorded_at.min(timestamp);
                 entry.add_interval(interval);
-                start_ms = end;
             }
         }
         self.restore(records);

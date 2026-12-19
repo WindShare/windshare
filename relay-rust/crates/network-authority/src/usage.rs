@@ -18,7 +18,8 @@ use windshare_relay_access::{
     trust,
     usage::{
         AccountEntitlement, Batch, MAX_REPORT_BYTES, NodePolicy, RESPONSE_DOMAIN, Reply,
-        ReportBody, ReportResult, SignedReply, SyncWatermarks, USAGE_DOMAIN, UsageRecord,
+        ReportBody, ReportResult, SettlementBalance, SignedReply, SyncWatermarks, USAGE_DOMAIN,
+        UsageRecord, priority_accounts,
     },
 };
 
@@ -376,6 +377,26 @@ impl<R: Store, E: Environment> Authority<R, E> {
         })
     }
 
+    fn retry_receipt(
+        &self,
+        acknowledged: u64,
+        records: &[UsageRecord],
+        observed_at: u64,
+    ) -> Result<ReportResult> {
+        // A retry can follow a lost response or a restart. Re-read the
+        // current balances without replaying the charge or retaining receipts.
+        let accounts = priority_accounts(records, observed_at);
+        let mut balances = Vec::with_capacity(accounts.len());
+        if !accounts.is_empty() {
+            let policy = self.entitlement_policy(observed_at)?;
+            for account in accounts {
+                let usage = self.daily_usage(&account, policy.day)?;
+                balances.push(policy.evaluate(&usage)?.into());
+            }
+        }
+        Ok(receipt(acknowledged, balances))
+    }
+
     fn charge_usage(
         &mut self,
         node: [u8; 32],
@@ -399,9 +420,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                         records = records.len(),
                         duplicate = true,
                     );
-                    return Ok(ReportResult::UsageReceived {
-                        acknowledged_seq: acknowledged,
-                    });
+                    return self.retry_receipt(acknowledged, records, observed_at);
                 }
                 CursorTransition::Advance { cursor_key, cursor } => (cursor_key, cursor),
             };
@@ -426,6 +445,15 @@ impl<R: Store, E: Environment> Authority<R, E> {
         }
 
         let limits = self.settings()?;
+        // Byte-only traffic has no priority reservations to settle. Keep its
+        // read budget independent of the allowance revision.
+        let today = observed_at / windshare_relay_access::entitlement::DAY_SECONDS;
+        let policy = charges
+            .iter()
+            .any(|((_, day), (_, intervals))| *day == today && !intervals.is_empty())
+            .then(|| self.entitlement_policy_for(observed_at, &limits))
+            .transpose()?;
+        let mut balances = Vec::new();
         for ((account, day), (bytes, intervals)) in charges {
             let reported_ms: u64 = intervals.iter().map(|i| i.duration_ms()).sum();
             let usage_key = format!("{}/{day}", key("usage", &account));
@@ -437,6 +465,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 save(&mut self.store, &usage_key, &usage)?;
             }
             if reported_ms > 0 {
+                // BTreeMap order matches priority_accounts, even for split records.
+                if let Some(policy) = policy
+                    && day == policy.day
+                {
+                    balances.push(policy.evaluate(&usage)?.into());
+                }
                 tracing::info!(
                     event = "account_priority_debited",
                     ?node,
@@ -478,9 +512,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             records = records.len(),
             duplicate = false,
         );
-        Ok(ReportResult::UsageReceived {
-            acknowledged_seq: cursor.seq,
-        })
+        Ok(receipt(cursor.seq, balances))
     }
 
     fn entitlement_lookup(
@@ -555,6 +587,17 @@ impl<R: Store, E: Environment> Authority<R, E> {
             }
         }
         Ok(entitlements)
+    }
+}
+
+fn receipt(acknowledged_seq: u64, balances: Vec<SettlementBalance>) -> ReportResult {
+    if balances.is_empty() {
+        ReportResult::UsageReceived { acknowledged_seq }
+    } else {
+        ReportResult::UsageSettled {
+            acknowledged_seq,
+            balances,
+        }
     }
 }
 

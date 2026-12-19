@@ -86,16 +86,17 @@ once per UTC day. Only the daily total is rounded down to whole seconds. Dense
 days keep the latest two report cycles exact. Older gaps may be compacted, so
 late service in those gaps is free. Compaction never charges idle time.
 
-Nodes move to Standard on local exhaustion. Only a status balance covering a
-confirmed usage batch settles its local debit. Exhausted data or stale entitlements
+Nodes move to Standard on local exhaustion. Priority receipts return current-day
+balances in account order, including on retries. Exhausted data or stale entitlements
 give Lowest. Compare `governor_priority_estimate_exhausted`
 (`estimated_at_ms`), `account_allowance_exhausted` (`observed_at`, seconds) and
 `governor_principal_reclassified` (`applied_at`, seconds) by issuer, account and day.
 Usage retries preserve batch IDs and accounting days across restarts.
 Revocations and blocks persist until an explicit newer decision.
 
-Deploy matching relay and authority builds for `priority_intervals_ms`. Drain old usage
-outboxes first. The millisecond ledger requires fresh daily usage records.
+Deploy matching relay and authority builds for `priority_intervals_ms` and
+`usage_settled`. Drain old usage outboxes first. The millisecond ledger requires
+fresh daily usage records.
 
 New registrations and account recovery by email share the console's per-source
 and network-wide quotas. Retries for an issued device use no additional slot.

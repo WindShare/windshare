@@ -182,7 +182,7 @@ impl Episodes {
         pressure: Pressure,
         accounts: &[AccountId],
         turn: PublicTurn<'_>,
-        debit: impl FnMut(PrioritySpan),
+        debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
     ) -> Vec<PrioritySpan> {
         let at = self.project(at);
         let end = self.confirmed_until(at.monotonic);
@@ -221,7 +221,7 @@ impl Episodes {
     pub(super) fn checkpoint(
         &mut self,
         at: Sample,
-        debit: impl FnMut(PrioritySpan),
+        debit: impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>),
     ) -> Vec<PrioritySpan> {
         let at = self.project(at);
         let end = self.confirmed_until(at.monotonic);
@@ -243,7 +243,13 @@ impl Episodes {
         pressure: Pressure,
         served: &[AccountId],
     ) -> Vec<PrioritySpan> {
-        self.schedule(at, pressure, served, PublicTurn::Granted(served), |_| {})
+        self.schedule(
+            at,
+            pressure,
+            served,
+            PublicTurn::Granted(served),
+            PrioritySpan::append,
+        )
     }
 
     #[cfg(test)]

@@ -15,6 +15,8 @@ use windshare_relay_access::{
 mod clock;
 #[path = "priority_tests.rs"]
 mod priority;
+#[path = "settlement_tests.rs"]
+mod settlement;
 
 fn usage_store(path: &Path) -> Database {
     let relay = Endpoint::parse("ws://localhost:8787/v2/ws")
@@ -374,6 +376,8 @@ struct FakeAuthority {
     certificate: String,
     daily_limit: u64,
     fail_usage: bool,
+    lose_receipt: bool,
+    priority_seconds: u64,
     fail_status: Option<hyper::StatusCode>,
     fail_lookup: Option<hyper::StatusCode>,
     block_version: u64,
@@ -414,6 +418,8 @@ impl FakeAuthority {
             certificate,
             daily_limit,
             fail_usage,
+            lose_receipt: false,
+            priority_seconds: 600,
             fail_status: None,
             fail_lookup: None,
             block_version: 3,
@@ -454,11 +460,35 @@ impl FakeAuthority {
                             .saturating_add(ENTITLEMENT_LIFETIME)
                             .min((day + 1) * DAY_SECONDS),
                         remaining_bytes: remaining,
-                        remaining_priority_seconds: 600,
+                        remaining_priority_seconds: self.priority_seconds,
                     },
                 }
             })
             .collect()
+    }
+
+    fn receipt(
+        &mut self,
+        records: &[UsageRecord],
+        now: u64,
+    ) -> windshare_relay_access::usage::ReportResult {
+        use windshare_relay_access::usage::{ReportResult, priority_accounts};
+        let accounts = priority_accounts(records, now)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let acknowledged_seq = self.acknowledged_seq;
+        if accounts.is_empty() {
+            ReportResult::UsageReceived { acknowledged_seq }
+        } else {
+            ReportResult::UsageSettled {
+                acknowledged_seq,
+                balances: self
+                    .entitlements(&accounts, now)
+                    .into_iter()
+                    .map(|e| e.entitlement.into())
+                    .collect(),
+            }
+        }
     }
 
     fn handle(&mut self, body: &[u8], now: u64) -> FakeResponse {
@@ -521,9 +551,7 @@ impl FakeAuthority {
                 }
                 let digest: [u8; 32] = Sha256::digest(body).into();
                 if seq.get() == self.acknowledged_seq && self.last_digest == Some(digest) {
-                    ReportResult::UsageReceived {
-                        acknowledged_seq: self.acknowledged_seq,
-                    }
+                    self.receipt(records, now)
                 } else if seq.get() == self.acknowledged_seq {
                     ReportResult::UsageConflict {
                         acknowledged_seq: self.acknowledged_seq,
@@ -534,9 +562,10 @@ impl FakeAuthority {
                     }
                     self.acknowledged_seq = seq.get();
                     self.last_digest = Some(digest);
-                    ReportResult::UsageReceived {
-                        acknowledged_seq: self.acknowledged_seq,
+                    if std::mem::take(&mut self.lose_receipt) {
+                        return FakeResponse::Status(hyper::StatusCode::BAD_GATEWAY);
                     }
+                    self.receipt(records, now)
                 } else {
                     return FakeResponse::Status(hyper::StatusCode::INTERNAL_SERVER_ERROR);
                 }

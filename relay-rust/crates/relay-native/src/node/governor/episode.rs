@@ -114,7 +114,7 @@ impl Burst {
         at: Sample,
         start: Instant,
         end: Instant,
-        output: &mut Output<impl FnMut(PrioritySpan)>,
+        output: &mut Output<impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
     ) {
         // Only a gap between confirmed intervals separates bursts. A checkpoint
         // inside a rotation cannot decide whether the next grant will bridge it.
@@ -147,24 +147,19 @@ impl Burst {
         };
         self.pending_ms += millis;
         if self.qualified {
-            (output.debit)(span);
-        }
-        if let Some(last) = self.pending.last_mut()
-            && last.end_ms == span.start_ms
-        {
-            last.end_ms = end_ms;
+            (output.debit)(span, &mut self.pending);
         } else {
-            self.pending.push(span);
+            span.append(&mut self.pending);
         }
     }
 
-    fn qualify(&mut self, output: &mut Output<impl FnMut(PrioritySpan)>) {
+    fn qualify(&mut self, output: &mut Output<impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>) {
         if !self.qualified && self.pending_ms >= QUALIFY_MS {
             self.qualified = true;
-            for &span in &self.pending {
-                (output.debit)(span);
+            for span in self.pending.drain(..) {
+                (output.debit)(span, &mut output.emitted);
             }
-            self.publish(&mut output.emitted);
+            self.pending_ms = 0;
         }
     }
 
@@ -194,7 +189,7 @@ impl Episode {
         at: Sample,
         end: Instant,
         turn: Turn,
-        output: &mut Output<impl FnMut(PrioritySpan)>,
+        output: &mut Output<impl FnMut(PrioritySpan, &mut Vec<PrioritySpan>)>,
     ) {
         if let Some(active) = &mut self.competition {
             // A grant after an expired handoff belongs to a new competition.

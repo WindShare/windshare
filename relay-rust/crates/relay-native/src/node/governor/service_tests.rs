@@ -16,8 +16,13 @@ impl Governor {
 
     pub(in crate::node) fn test_record_service(&self, span: PrioritySpan) {
         let mut state = self.state.lock().unwrap();
-        state.limits.debit(span);
-        state.pending_priority.push(span);
+        let State {
+            limits,
+            pending_priority,
+            ..
+        } = &mut *state;
+        limits.debit(span, pending_priority);
+        drop(state);
     }
 }
 

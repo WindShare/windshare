@@ -1,6 +1,10 @@
-use super::{Database, access_control::save_authority, budget::BudgetRecords};
+use super::{
+    Database,
+    access_control::{save_authority, save_update},
+    budget::BudgetRecords,
+};
 use crate::node::{
-    access::{AccessSnapshot, AuthorityState},
+    access::{AccessSnapshot, AccessUpdate, AuthorityState},
     contribution::Policy as ContributionPolicy,
 };
 use anyhow::{Result, anyhow, ensure};
@@ -9,7 +13,9 @@ use std::num::NonZeroU64;
 use windshare_relay_access::{
     Issuer,
     trust::Generation,
-    usage::{Batch, MAX_REPORT_RECORDS, MAX_USAGE_SEQ, ReportBody, UsageRecord},
+    usage::{
+        AccountEntitlement, Batch, MAX_REPORT_RECORDS, MAX_USAGE_SEQ, ReportBody, UsageRecord,
+    },
 };
 
 const NEXT_USAGE_BATCH_SQL: &str = "SELECT slot,node,created_at,records,seq,batch_id FROM usage_outbox WHERE issuer=?1 ORDER BY slot LIMIT 1";
@@ -291,6 +297,29 @@ impl Database {
         }
     }
 
+    pub(crate) fn settle_usage(
+        &self,
+        generation: Generation,
+        slot: i64,
+        seq: u64,
+        balances: Vec<AccountEntitlement>,
+        now: u64,
+    ) -> Result<(AccessUpdate, bool)> {
+        let mut connection = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| anyhow!("database lock"))?;
+        let transaction = connection.transaction()?;
+        // Restart must restore the new balances whenever it can no longer
+        // replay the signed request that earned them.
+        let update = save_update(&transaction, generation.into(), balances, now)?;
+        let has_more = acknowledge(&transaction, generation.issuer, slot, seq)?;
+        transaction.commit()?;
+        drop(connection);
+        Ok((update, has_more))
+    }
+
     pub(crate) fn acknowledge_usage(
         &self,
         issuer: Issuer,
@@ -303,12 +332,7 @@ impl Database {
             .lock()
             .map_err(|_| anyhow!("database lock"))?;
         let transaction = connection.transaction()?;
-        transaction.execute(
-            "DELETE FROM usage_outbox WHERE slot=?1 AND issuer=?2",
-            params![slot, issuer.as_slice()],
-        )?;
-        write_usage_cursor(&transaction, issuer, acknowledged_seq)?;
-        let has_more = has_pending_usage(&transaction, issuer)?;
+        let has_more = acknowledge(&transaction, issuer, slot, acknowledged_seq)?;
         transaction.commit()?;
         drop(connection);
         Ok(has_more)
@@ -358,6 +382,15 @@ impl Database {
             has_more,
         })
     }
+}
+
+fn acknowledge(db: &Connection, issuer: Issuer, slot: i64, acknowledged_seq: u64) -> Result<bool> {
+    db.execute(
+        "DELETE FROM usage_outbox WHERE slot=?1 AND issuer=?2",
+        params![slot, issuer.as_slice()],
+    )?;
+    write_usage_cursor(db, issuer, acknowledged_seq)?;
+    has_pending_usage(db, issuer)
 }
 
 pub(super) fn write_usage_cursor(

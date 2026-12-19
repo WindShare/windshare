@@ -73,10 +73,11 @@ previous grant, including peers' turns while the account stayed writable. Queuei
 alone is free. Losing contention, blocking or a scheduler outage breaks continuity.
 After 150 ms of service the entire burst counts. A quiet second separates bursts.
 
-Local exhaustion moves an account to Standard. Debits stay local until a usage
-receipt and a status balance covering that receipt arrive. Other quota revisions
-cannot clear them. Exhausted data or a stale allowance gives Lowest.
-Completed socket writes count toward daily data. Blocks and revocations govern access.
+Local exhaustion moves an account to Standard. A receipt settles only its batch
+and carries updated balances even after a share stops. A covering status prevents
+double counting while a lost receipt is retried. Exhausted data or a stale allowance
+gives Lowest. Completed socket writes count toward daily data. Blocks and revocations
+govern access.
 
 REGISTER acknowledgements follow committed SQLite receipts. STOP intent survives restart through cleanup.
 The relay retains the final receipt for 24 hours and reclaims expired rows in batches.

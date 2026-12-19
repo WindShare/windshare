@@ -11,7 +11,7 @@ use windshare_relay_access::{
 };
 
 #[tokio::test]
-async fn only_a_local_receipt_and_following_status_can_clear_local_service() {
+async fn only_a_local_receipt_can_clear_local_service_without_a_status() {
     use windshare_relay_access::entitlement::{Class, DEFAULT_DAILY_PRIORITY_SECONDS};
     use windshare_relay_core::identifiers::ShareId;
 
@@ -71,8 +71,8 @@ async fn only_a_local_receipt_and_following_status_can_clear_local_service() {
     assert_eq!(governor.test_class(attribution, now), Class::Standard);
     state.lock().unwrap().fail_usage = false;
     reporter.retry().await.unwrap();
-    assert_eq!(governor.test_class(attribution, now), Class::Standard);
     // The authority kept the same balance, as for fully overlapping service.
+    assert_eq!(governor.test_class(attribution, now), Class::Priority);
     reporter.refresh().await.unwrap();
     assert_eq!(governor.test_class(attribution, now), Class::Priority);
     server.abort();
