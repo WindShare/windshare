@@ -214,6 +214,7 @@ impl Dock {
             Failure::TooLarge => language.share_selection_too_large_text(),
             Failure::Submission(reason) => language.submission_error(reason),
             Failure::Rejected(ref message) => message,
+            Failure::Startup(ref failure) => language.dock_startup_failure(failure),
             Failure::NotSubmitted => language.dock_handoff_not_submitted(),
             Failure::Unconfirmed => language.dock_handoff_unconfirmed(),
         };

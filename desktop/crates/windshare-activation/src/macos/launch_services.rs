@@ -1,10 +1,6 @@
-use super::{
-    bundle::LaunchServicesRequest,
-    exit_watch::ExitWatch,
-    startup::{FailureEndpoint, FailureInbox},
-};
+use super::{bundle::LaunchServicesRequest, exit_watch::ExitWatch, startup::FailureInbox};
 use crate::{
-    launch::LaunchOrigin,
+    launch::{LaunchOrigin, StartupFailure},
     transport::{ExitOutcome, OwnerProcess},
 };
 use anyhow::Context as _;
@@ -56,6 +52,7 @@ impl BundleLaunch {
                 session = std::process::id(),
                 bundle = %request.bundle.display(),
                 origin = ?request.origin,
+                startup_feedback = ?request.startup_feedback,
                 prompts_user_if_needed = config.promptsUserIfNeeded(),
                 compact = request.compact
             );
@@ -74,16 +71,8 @@ impl BundleLaunch {
 
 impl OwnerProcess for BundleLaunch {
     fn poll_exit(&mut self) -> anyhow::Result<Option<ExitOutcome>> {
-        // Read after observing exit: an app can send its cause and exit between
-        // polls, or report before Launch Services has even returned a PID.
         let observation = self.poll_launch();
-        if let Some(message) = self.failures.as_ref().and_then(FailureInbox::receive) {
-            tracing::warn!(
-                event = "activation.macos_startup_failure_received",
-                session = std::process::id()
-            );
-            anyhow::bail!("{message}");
-        }
+        FailureInbox::check(self.failures.as_ref())?;
         observation
     }
 }
@@ -125,11 +114,12 @@ fn launch_result(
             code = error.code(),
             message = %description
         );
-        anyhow::bail!(
+        return Err(StartupFailure::Application(format!(
             "macOS could not open WindShare: {description} ({} {})",
             error.domain(),
             error.code()
-        );
+        ))
+        .into());
     }
     let Some(app) = app else {
         tracing::warn!(event = "activation.macos_launch_result_missing");
@@ -158,32 +148,20 @@ fn configuration(
     request: &LaunchServicesRequest,
 ) -> anyhow::Result<(Retained<NSWorkspaceOpenConfiguration>, Option<FailureInbox>)> {
     let config = NSWorkspaceOpenConfiguration::configuration();
-    let mut arguments = Vec::new();
-    let failures = if matches!(request.origin, LaunchOrigin::InstalledCli(_)) {
-        // Neither AppKit nor the new owner should wait for an alert dismissal.
-        // Keep the launcher's reporting role even if only exit tracking works.
-        config.setPromptsUserIfNeeded(false);
-        let launcher = FailureEndpoint::new();
-        arguments.push(NSString::from_str(&launcher.argument()));
-        FailureInbox::open(launcher)
-            .inspect_err(|error| {
-                tracing::warn!(
-                    event = "activation.macos_startup_inbox_unavailable",
-                    session = std::process::id(),
-                    %error
-                );
-            })
-            .ok()
-    } else {
+    match request.origin {
+        LaunchOrigin::InstalledCli(_) => config.setPromptsUserIfNeeded(false),
         // A forwarding or retiring desktop cannot be its own successor.
-        config.setCreatesNewApplicationInstance(true);
-        None
-    };
+        LaunchOrigin::Desktop => config.setCreatesNewApplicationInstance(true),
+    }
+    let (arguments, failures) = request
+        .startup_feedback
+        .arguments(request.compact, FailureInbox::open);
+    let arguments: Vec<_> = arguments
+        .iter()
+        .map(|arg| NSString::from_str(arg))
+        .collect();
     // Reuse the selected bundle, never an identically named installation elsewhere.
     config.setAllowsRunningApplicationSubstitution(false);
-    if request.compact {
-        arguments.push(NSString::from_str(crate::launch::COMPACT_FLAG));
-    }
     config.setArguments(&NSArray::from_retained_slice(&arguments));
     let variables = NSMutableDictionary::<NSString, NSString>::new();
     for (key, value) in &request.environment {

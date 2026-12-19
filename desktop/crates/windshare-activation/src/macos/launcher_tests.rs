@@ -1,7 +1,7 @@
-use super::{Scope, bundle::CLI_LAUNCH_ENV, exit_watch::ExitWatch};
+use super::{DockHandoff, DockRequest, Scope, bundle::CLI_LAUNCH_ENV, exit_watch::ExitWatch};
 use crate::{
-    Activation, EntrySource, InstallChannel, IntentId, Phase, Reply, Request, Server,
-    transport::Channel, unix::socket::Connection,
+    Activation, DeliveryError, EntrySource, InstallChannel, IntentId, Phase, Reply, Request,
+    Server, launch::StartupFailure, transport::Channel, unix::socket::Connection,
 };
 use block2::RcBlock;
 use objc2::rc::autoreleasepool;
@@ -186,6 +186,24 @@ fn verify_startup_failure(app: &StagedApp, scope: &Scope, root: &Path) {
     assert!(
         message.contains(&*scope.socket.to_string_lossy()),
         "{message}"
+    );
+
+    // Use the same broken listener for a retiring desktop. An exit or timeout
+    // alone would not prove that the successor returned the actual cause.
+    let mut dock = DockHandoff::for_executable(
+        scope.clone(),
+        app.0.join("Contents/MacOS/windshare"),
+        true,
+        Instant::now() + EARLY_EXIT_LIMIT,
+    )
+    .unwrap();
+    let Err(DeliveryError::NotSubmitted(error)) = dock.deliver(DockRequest::Reopen) else {
+        panic!("the successor cannot accept requests without a listener");
+    };
+    assert!(
+        matches!(error.downcast_ref(), Some(StartupFailure::Listener(detail))
+        if detail.contains(&*scope.socket.to_string_lossy())),
+        "{error:#}"
     );
 
     // Receiving the cause alone is insufficient if the app still waits on a modal.

@@ -46,7 +46,7 @@ fn cold_start_claims_owner_in_place_without_forwarding_and_propagates_launch_err
         },
         |scope, owner, received_activation, received_token| {
             captured = Some((scope, owner, received_activation, received_token));
-            Err(RunError::Launch("listener bind failed".into()))
+            Err(RunError::launch("listener bind failed"))
         },
     );
 
@@ -58,7 +58,7 @@ fn cold_start_claims_owner_in_place_without_forwarding_and_propagates_launch_err
         captured,
         Some(("scope-a", "owner-lock", activation, Some(token)))
     );
-    assert_eq!(result, Err(RunError::Launch("listener bind failed".into())));
+    assert_eq!(result, Err(RunError::launch("listener bind failed")));
 }
 
 #[test]
@@ -110,10 +110,7 @@ fn election_and_forwarding_errors_surface_as_launch_errors() {
     );
     assert!(!forwarded);
     assert!(!owner_started);
-    assert_eq!(
-        elect_error,
-        Err(RunError::Launch("mutex open denied".into()))
-    );
+    assert_eq!(elect_error, Err(RunError::launch("mutex open denied")));
 
     let forward_error = run_or_deliver(
         LaunchOrigin::Desktop,
@@ -124,10 +121,7 @@ fn election_and_forwarding_errors_surface_as_launch_errors() {
         |_, _, _| -> Result<(), &str> { Err("owner timed out") },
         |_, (), _, _| panic!("owner must not run when election fails"),
     );
-    assert_eq!(
-        forward_error,
-        Err(RunError::Launch("owner timed out".into()))
-    );
+    assert_eq!(forward_error, Err(RunError::launch("owner timed out")));
 }
 
 #[test]
@@ -176,7 +170,7 @@ fn failed_bundle_handoff_surfaces_as_a_launch_error() {
         |(), _, _| Err("app exited"),
         |(), (), _, _| panic!("unexpected owner"),
     );
-    assert_eq!(result, Err(RunError::Launch("app exited".into())));
+    assert_eq!(result, Err(RunError::launch("app exited")));
 }
 
 #[test]

@@ -20,7 +20,7 @@ use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px,
 use windshare_activation::windows::TaskbarIdentity;
 use windshare_activation::{
     Activation, ActivationToken, InstanceOwner, OwnerLaunch, Scope,
-    launch::{Invocation, LaunchOrigin},
+    launch::{Invocation, LaunchOrigin, StartupFailure},
 };
 use windshare_host::Controller;
 
@@ -30,12 +30,18 @@ mod tests;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RunError {
-    Launch(String),
+    Launch(StartupFailure),
     Shutdown(String),
 }
 
+impl RunError {
+    pub fn launch(error: impl std::fmt::Display) -> Self {
+        Self::Launch(StartupFailure::Application(error.to_string()))
+    }
+}
+
 pub fn run(invocation: Invocation, activation: Activation, compact: bool) -> Result<(), RunError> {
-    let scope = Scope::current().map_err(|error| RunError::Launch(error.to_string()))?;
+    let scope = Scope::current().map_err(RunError::launch)?;
     run_in_scope(
         invocation,
         scope,
@@ -72,11 +78,7 @@ pub fn run_in_scope(
                     compact
                 );
             }
-            let launch = OwnerLaunch {
-                executable: &executable,
-                origin,
-                compact,
-            };
+            let launch = OwnerLaunch::from_invocation(&executable, origin).with_compact(compact);
             // Launch Services sends documents independently of argv. Only a secondary
             // bundle without an explicit request needs AppKit to disambiguate startup.
             #[cfg(target_os = "macos")]
@@ -113,7 +115,7 @@ where
     RunOwner: FnOnce(S, Owner, Activation, Option<ActivationToken>) -> Result<(), RunError>,
 {
     if origin == LaunchOrigin::Desktop {
-        if let Some(owner) = elect(&scope).map_err(|error| RunError::Launch(error.to_string()))? {
+        if let Some(owner) = elect(&scope).map_err(RunError::launch)? {
             tracing::info!(
                 event = "activation.claimed_in_place_owner",
                 source = ?activation.source(),
@@ -127,8 +129,7 @@ where
             has_token = activation_token.is_some()
         );
     }
-    deliver(&scope, &activation, activation_token)
-        .map_err(|error| RunError::Launch(error.to_string()))
+    deliver(&scope, &activation, activation_token).map_err(RunError::launch)
 }
 
 // On Linux this configures `GraphicalEnvironment` for Wayland startup activation;
@@ -166,11 +167,12 @@ fn run_owner(
     let server = {
         let receiver = application.clone();
         windshare_activation::Server::start(scope, move |request| receiver.receive(request))
-            .map_err(|error| RunError::Launch(format!("{error:#}")))?
+            .map_err(|error| RunError::Launch(StartupFailure::Listener(format!("{error:#}"))))?
     };
     #[cfg(not(target_os = "macos"))]
     let _instance = (server, owner);
-    let controller = Controller::start().map_err(|error| RunError::Launch(error.to_string()))?;
+    let controller = Controller::start()
+        .map_err(|error| RunError::Launch(StartupFailure::Controller(error.to_string())))?;
     application.attach_owner(controller.clone());
     // Cold-start `ShowWindow` opens the initial window directly via `cx.open_window`
     // (which also consumes Wayland's `XDG_ACTIVATION_TOKEN` on Linux). Only an
@@ -180,7 +182,7 @@ fn run_owner(
     {
         application.begin_shutdown();
         let _ = controller.join();
-        return Err(RunError::Launch(error.to_string()));
+        return Err(RunError::launch(error));
     }
     let quit = std::rc::Rc::new(quit::QuitCoordinator::default());
     #[cfg(target_os = "macos")]

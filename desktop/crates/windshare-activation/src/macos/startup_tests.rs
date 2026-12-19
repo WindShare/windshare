@@ -1,4 +1,4 @@
-use super::FailureEndpoint;
+use super::{FailureEndpoint, MAX_FAILURE_BYTES, StartupFailure, StartupFeedback};
 use crate::{
     Activation,
     launch::{self, Launch, LaunchKind, LaunchOrigin, StartupMode, StartupReporter},
@@ -30,6 +30,57 @@ fn bundle_reports_to_its_launcher_without_changing_the_window_request() {
                 if actual == compact
         ));
     }
+}
+
+#[test]
+fn unavailable_inbox_keeps_the_launcher_responsible_for_the_fallback() {
+    let (args, inbox) = StartupFeedback::Launcher.arguments(true, |_| {
+        Err::<(), _>(anyhow::anyhow!("runtime directory unavailable"))
+    });
+    assert!(inbox.is_none());
+    let StartupMode::Standard(arguments) = launch::inspect(args.into_iter().map(OsString::from))
+    else {
+        panic!("expected a desktop launch");
+    };
+    assert!(matches!(
+        arguments.reporter(LaunchOrigin::Desktop),
+        StartupReporter::Launcher(_)
+    ));
+    assert!(matches!(
+        arguments.parse(Path::new("/")).unwrap(),
+        Launch::Application {
+            activation: Activation::ShowWindow,
+            compact: true
+        }
+    ));
+    let (args, inbox) = StartupFeedback::Application.arguments(false, |_| -> anyhow::Result<()> {
+        panic!("an ordinary launch must not open an inbox")
+    });
+    assert!(args.is_empty() && inbox.is_none());
+}
+
+#[test]
+fn startup_diagnostics_keep_their_stage_and_bound_multibyte_errors() {
+    for failure in [
+        StartupFailure::Application("configuration".into()),
+        StartupFailure::Listener("socket".into()),
+        StartupFailure::Controller("worker".into()),
+    ] {
+        assert_eq!(
+            StartupFailure::from_datagram(&failure.datagram()),
+            Some(failure)
+        );
+    }
+    let message = "错误".repeat(MAX_FAILURE_BYTES);
+    let bytes = StartupFailure::Listener(message.clone()).datagram();
+    assert!(bytes.len() <= MAX_FAILURE_BYTES);
+    let Some(StartupFailure::Listener(received)) = StartupFailure::from_datagram(&bytes) else {
+        panic!("the diagnostic must remain valid UTF-8");
+    };
+    assert!(message.starts_with(&received));
+    assert!(bytes.len() + "错".len() > MAX_FAILURE_BYTES);
+    assert_eq!(StartupFailure::from_datagram(&[]), None);
+    assert_eq!(StartupFailure::from_datagram(&[u8::MAX]), None);
 }
 
 #[test]

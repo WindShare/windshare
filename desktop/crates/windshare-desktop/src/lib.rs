@@ -117,11 +117,7 @@ pub fn run_desktop() -> std::process::ExitCode {
             let reporter = arguments.reporter(origin);
             #[cfg(target_os = "macos")]
             if let Err(error) = invocation.prepare_cli(&arguments) {
-                return finish_launch(
-                    reporter,
-                    kind,
-                    Err(live::RunError::Launch(error.to_string())),
-                );
+                return finish_launch(reporter, kind, Err(live::RunError::launch(error)));
             }
             let _logs = logging::start();
             finish_launch(reporter, kind, run(invocation, arguments))
@@ -158,7 +154,7 @@ fn report_main_error(error: &MainError) -> std::process::ExitCode {
             eprintln!("windshare: {message}");
         }
         MainError::Run {
-            error: live::RunError::Launch(message),
+            error: live::RunError::Launch(failure),
             reporter,
             kind,
         } => {
@@ -170,17 +166,17 @@ fn report_main_error(error: &MainError) -> std::process::ExitCode {
                 show_dialog,
                 stderr_is_terminal,
                 running_in_ci,
-                error = %message
+                error = %failure
             );
             match reporter {
                 StartupReporter::Local(_) => {
-                    eprintln!("windshare: {message}");
+                    eprintln!("windshare: {failure}");
                     if show_dialog {
-                        windshare_activation::show_failure_before_exit(message);
+                        windshare_activation::show_failure_before_exit(failure.message());
                     }
                 }
                 #[cfg(target_os = "macos")]
-                StartupReporter::Launcher(endpoint) => endpoint.report(message),
+                StartupReporter::Launcher(endpoint) => endpoint.report(failure),
             }
         }
         MainError::Run {
@@ -216,24 +212,20 @@ fn run(
         && let Some(status) = windshare_activation::windows::share_target::handle_activation(
             localization::localize_failure,
         )
-        .map_err(|error| live::RunError::Launch(error.to_string()))?
+        .map_err(live::RunError::launch)?
     {
         return Ok(status);
     }
-    let cwd = std::env::current_dir().map_err(|error| live::RunError::Launch(error.to_string()))?;
-    match arguments
-        .parse(&cwd)
-        .map_err(|error| live::RunError::Launch(error.message))?
-    {
+    let cwd = std::env::current_dir().map_err(live::RunError::launch)?;
+    match arguments.parse(&cwd).map_err(live::RunError::launch)? {
         Launch::HostCheck => {
             // Exercise the pinned GPUI delegate in the actual packaged binary.
             #[cfg(target_os = "macos")]
             windshare_activation::macos::termination::install(|| {
                 windshare_activation::macos::termination::Decision::Allow
             })
-            .map_err(|error| live::RunError::Launch(error.to_string()))?;
-            windshare_host::check_host()
-                .map_err(|error| live::RunError::Launch(error.to_string()))?;
+            .map_err(live::RunError::launch)?;
+            windshare_host::check_host().map_err(live::RunError::launch)?;
             #[cfg(all(windows, feature = "windows-installer"))]
             report_host_identity();
             Ok(())
@@ -241,12 +233,11 @@ fn run(
         Launch::IdentityCheck => {
             #[cfg(windows)]
             {
-                windshare_activation::windows::identity_check()
-                    .map_err(|error| live::RunError::Launch(error.to_string()))
+                windshare_activation::windows::identity_check().map_err(live::RunError::launch)
             }
             #[cfg(not(windows))]
-            Err(live::RunError::Launch(
-                "Package identity is only supported on Windows".into(),
+            Err(live::RunError::launch(
+                "Package identity is only supported on Windows",
             ))
         }
         Launch::Application {

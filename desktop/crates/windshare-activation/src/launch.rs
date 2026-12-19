@@ -7,14 +7,48 @@ use std::{
 mod invocation;
 pub use invocation::{Invocation, LaunchOrigin};
 
-/// Opening the bundle on behalf of a command changes who reports startup
-/// errors, while the new process still participates in desktop election.
+/// Chosen before spawning, even if the diagnostic inbox cannot be opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFeedback {
+    Application,
+    Launcher,
+}
+
+/// The launcher can report a failure without changing the new application's
+/// eligibility to become the desktop owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartupReporter {
     Local(LaunchOrigin),
     #[cfg(any(target_os = "macos", test))]
     Launcher(crate::macos::FailureEndpoint),
 }
+
+/// A desktop notice can describe the failed step without exposing paths from
+/// the diagnostic that the CLI and logs need.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartupFailure {
+    Application(String),
+    Listener(String),
+    Controller(String),
+}
+
+impl StartupFailure {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Application(message) | Self::Listener(message) | Self::Controller(message) => {
+                message
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for StartupFailure {}
 
 pub enum Launch {
     Application {

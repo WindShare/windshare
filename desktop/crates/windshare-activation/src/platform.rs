@@ -1,4 +1,7 @@
-use crate::{Activation, ActivationToken, DispatchEnvelope, Reply, Request, launch::LaunchOrigin};
+use crate::{
+    Activation, ActivationToken, DispatchEnvelope, Reply, Request,
+    launch::{LaunchOrigin, StartupFeedback},
+};
 #[cfg(feature = "window")]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::path::Path;
@@ -82,15 +85,24 @@ pub fn startup_activation_token() -> Option<ActivationToken> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerLaunch<'a> {
     pub executable: &'a Path,
-    pub origin: LaunchOrigin,
+    pub(crate) origin: LaunchOrigin,
+    pub(crate) startup_feedback: StartupFeedback,
     pub compact: bool,
 }
 
 impl<'a> OwnerLaunch<'a> {
     pub const fn new(executable: &'a Path) -> Self {
+        Self::from_invocation(executable, LaunchOrigin::Desktop)
+    }
+
+    pub const fn from_invocation(executable: &'a Path, origin: LaunchOrigin) -> Self {
         Self {
             executable,
-            origin: LaunchOrigin::Desktop,
+            origin,
+            startup_feedback: match origin {
+                LaunchOrigin::Desktop => StartupFeedback::Application,
+                LaunchOrigin::InstalledCli(_) => StartupFeedback::Launcher,
+            },
             compact: false,
         }
     }

@@ -1,17 +1,31 @@
 use super::*;
-use crate::macos::bundle::CliLauncher;
+use crate::{
+    OwnerLaunch,
+    macos::{
+        FailureEndpoint,
+        bundle::{CliLauncher, OwnerLaunchSpec, build_owner_launch_spec},
+    },
+};
 use std::{
+    path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
 
 fn request(origin: LaunchOrigin) -> LaunchServicesRequest {
-    LaunchServicesRequest {
-        bundle: "/Applications/WindShare.app".into(),
-        origin,
-        compact: false,
-        environment: vec![],
-    }
+    bundle_request(OwnerLaunch::from_invocation(executable(), origin))
+}
+
+fn executable() -> &'static Path {
+    Path::new("/Applications/WindShare.app/Contents/MacOS/windshare")
+}
+
+fn bundle_request(launch: OwnerLaunch<'_>) -> LaunchServicesRequest {
+    let OwnerLaunchSpec::LaunchServices(request) = build_owner_launch_spec(launch, None, |_| None)
+    else {
+        panic!("expected bundle launch");
+    };
+    request
 }
 
 #[test]
@@ -27,6 +41,13 @@ fn only_installed_commands_suppress_launch_services_prompts() {
     assert!(desktop.promptsUserIfNeeded());
     assert!(desktop.createsNewApplicationInstance());
     assert!(!desktop.allowsRunningApplicationSubstitution());
+
+    let dock = bundle_request(OwnerLaunch::dock_handoff(executable()));
+    let (config, failures) = configuration(&dock).unwrap();
+    assert!(failures.is_some());
+    assert!(config.promptsUserIfNeeded());
+    assert!(config.createsNewApplicationInstance());
+    assert!(!config.allowsRunningApplicationSubstitution());
 }
 
 #[test]
@@ -83,6 +104,10 @@ fn launch_error_reaches_the_cli_with_its_original_domain_and_code() {
     let error = unsafe { NSError::errorWithDomain_code_userInfo(&domain, 42, None) };
     tx.send(launch_result(None, Some(&error), 0.0)).unwrap();
     let failure = launch.poll_exit().unwrap_err();
+    assert!(matches!(
+        failure.downcast_ref(),
+        Some(StartupFailure::Application(_))
+    ));
     assert!(
         failure.to_string().contains("WindShareTest 42"),
         "{failure:#}"
@@ -91,33 +116,37 @@ fn launch_error_reaches_the_cli_with_its_original_domain_and_code() {
 
 #[test]
 fn explicit_failure_wins_before_the_launch_callback_and_after_exit() {
-    for exited in [false, true] {
-        let (config, failures) =
-            configuration(&request(LaunchOrigin::InstalledCli(CliLauncher::Wrapper))).unwrap();
-        let args = config
-            .arguments()
-            .iter()
-            .map(|arg| arg.to_string().into())
-            .collect::<Vec<_>>();
-        let (launcher, _) = FailureEndpoint::parse(&args).unwrap();
-        let (tx, rx) = mpsc::channel();
-        let mut launch = BundleLaunch {
-            state: LaunchState::Pending(rx),
-            failures,
-        };
-        assert_eq!(launch.poll_exit().unwrap(), None);
-        launcher.report("listener unavailable");
-        if exited {
-            tx.send(Ok(LaunchObservation::Instance {
-                watch: ExitWatch::Exited,
-                preexisting: false,
-            }))
-            .unwrap();
+    for request in [
+        request(LaunchOrigin::InstalledCli(CliLauncher::Wrapper)),
+        bundle_request(OwnerLaunch::dock_handoff(executable())),
+    ] {
+        for exited in [false, true] {
+            let (config, failures) = configuration(&request).unwrap();
+            let args = config
+                .arguments()
+                .iter()
+                .map(|arg| arg.to_string().into())
+                .collect::<Vec<_>>();
+            let (launcher, _) = FailureEndpoint::parse(&args).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let mut launch = BundleLaunch {
+                state: LaunchState::Pending(rx),
+                failures,
+            };
+            assert_eq!(launch.poll_exit().unwrap(), None);
+            let failure = StartupFailure::Listener("listener unavailable".into());
+            launcher.report(&failure);
+            if exited {
+                tx.send(Ok(LaunchObservation::Instance {
+                    watch: ExitWatch::Exited,
+                    preexisting: false,
+                }))
+                .unwrap();
+            }
+            let error = launch.poll_exit().unwrap_err();
+            assert_eq!(error.to_string(), failure.message());
+            assert_eq!(error.downcast_ref::<StartupFailure>(), Some(&failure));
         }
-        assert_eq!(
-            launch.poll_exit().unwrap_err().to_string(),
-            "listener unavailable"
-        );
     }
 }
 

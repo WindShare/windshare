@@ -1,17 +1,14 @@
-use super::FailureEndpoint;
+use super::{FailureEndpoint, MAX_FAILURE_BYTES, StartupFailure};
 use std::{
     fs, io,
     os::unix::net::UnixDatagram,
     path::{Path, PathBuf},
 };
 
-// Keep a diagnostic in one small datagram, even for an unbounded OS error.
-const MAX_FAILURE_BYTES: usize = 1024;
-
 /// The desktop listener itself may fail to bind. A separate, nonblocking
 /// datagram lets the app report that failure before exiting, with no success
 /// handshake or dependency on the lifetime of the terminal.
-pub(in crate::macos) struct FailureInbox {
+pub struct FailureInbox {
     socket: UnixDatagram,
     path: PathBuf,
 }
@@ -32,10 +29,25 @@ impl FailureInbox {
         Ok(inbox)
     }
 
-    pub(in crate::macos) fn receive(&self) -> Option<String> {
+    // Read after observing exit. A failure can arrive between two polls,
+    // even before Launch Services has returned a PID.
+    #[cfg(target_os = "macos")]
+    pub(in crate::macos) fn check(failures: Option<&Self>) -> anyhow::Result<()> {
+        if let Some(failure) = failures.and_then(Self::receive) {
+            tracing::warn!(
+                event = "activation.macos_startup_failure_received",
+                session = std::process::id(),
+                ?failure
+            );
+            return Err(failure.into());
+        }
+        Ok(())
+    }
+
+    fn receive(&self) -> Option<StartupFailure> {
         let mut bytes = [0; MAX_FAILURE_BYTES];
         match self.socket.recv(&mut bytes) {
-            Ok(len) => Some(String::from_utf8_lossy(&bytes[..len]).into_owned()),
+            Ok(len) => StartupFailure::from_datagram(&bytes[..len]),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
             Err(error) => {
                 tracing::warn!(
@@ -61,12 +73,12 @@ impl FailureEndpoint {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn report(self, message: &str) {
+    pub fn report(self, failure: &StartupFailure) {
         use crate::unix::scope::{current_euid, verify_private_dir};
         let directory = crate::macos::short_runtime_directory();
-        // A closed terminal must never turn a headless failure back into a dialog.
+        // The launcher may already have timed out and shown its own notice.
         if let Err(error) = verify_private_dir(&directory, current_euid())
-            .and_then(|()| Ok(self.send(&directory, message)?))
+            .and_then(|()| Ok(self.send(&directory, failure)?))
         {
             tracing::warn!(
                 event = "activation.macos_startup_report_failed",
@@ -76,11 +88,10 @@ impl FailureEndpoint {
         }
     }
 
-    fn send(self, directory: &Path, message: &str) -> io::Result<()> {
+    fn send(self, directory: &Path, failure: &StartupFailure) -> io::Result<()> {
         let socket = UnixDatagram::unbound()?;
         socket.set_nonblocking(true)?;
-        let end = message.floor_char_boundary(MAX_FAILURE_BYTES);
-        socket.send_to(&message.as_bytes()[..end], self.path(directory))?;
+        socket.send_to(&failure.datagram(), self.path(directory))?;
         Ok(())
     }
 }

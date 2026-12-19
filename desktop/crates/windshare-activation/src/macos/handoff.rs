@@ -20,9 +20,18 @@ impl DockHandoff {
     /// # Errors
     /// Returns any error locating the current executable or configuration.
     pub fn new(scope: Scope, compact: bool, deadline: Instant) -> anyhow::Result<Self> {
+        Self::for_executable(scope, std::env::current_exe()?, compact, deadline)
+    }
+
+    pub(super) fn for_executable(
+        scope: Scope,
+        executable: PathBuf,
+        compact: bool,
+        deadline: Instant,
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             scope,
-            executable: std::env::current_exe()?,
+            executable,
             compact,
             config: ConfigRequirement::current()?,
             session: DeliverySession::new(deadline, RETRY_INTERVAL, SelectionFeedback::Sender),
@@ -44,7 +53,7 @@ impl DockHandoff {
             &self.scope,
             &activation,
             None,
-            OwnerLaunch::new(&self.executable).with_compact(self.compact),
+            OwnerLaunch::dock_handoff(&self.executable).with_compact(self.compact),
             &self.config,
         )
     }

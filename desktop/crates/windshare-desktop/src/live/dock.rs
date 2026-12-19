@@ -3,6 +3,7 @@ use super::SubmissionError;
 use std::collections::VecDeque;
 use windshare_activation::{
     DeliveryError, SelectionError,
+    launch::StartupFailure,
     macos::{DockRequest, SelectionUrlError},
     protocol::{EncodeError, PRESENTATION_CAPACITY},
 };
@@ -17,6 +18,7 @@ enum Failure {
     TooLarge,
     Submission(SubmissionError),
     Rejected(String),
+    Startup(StartupFailure),
     NotSubmitted,
     Unconfirmed,
 }
@@ -34,7 +36,9 @@ impl Failure {
                 ) {
                     (Some(reason), _) => Self::Selection(*reason),
                     (_, Some(EncodeError::TooLarge { .. })) => Self::TooLarge,
-                    _ => Self::NotSubmitted,
+                    _ => error
+                        .downcast::<StartupFailure>()
+                        .map_or(Self::NotSubmitted, Self::Startup),
                 }
             }
         }

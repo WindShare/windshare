@@ -1,4 +1,7 @@
-use crate::{OwnerLaunch, launch::LaunchOrigin};
+use crate::{
+    OwnerLaunch,
+    launch::{LaunchOrigin, StartupFeedback},
+};
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -40,6 +43,18 @@ impl CliLauncher {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl<'a> OwnerLaunch<'a> {
+    // The retiring desktop still needs a fresh GUI instance, but owns the
+    // entire burst's feedback, including failures before the listener binds.
+    pub(super) const fn dock_handoff(executable: &'a Path) -> Self {
+        Self {
+            startup_feedback: StartupFeedback::Launcher,
+            ..Self::new(executable)
+        }
+    }
+}
+
 /// Concrete owner spawn plan for macOS cold starts and closing-owner handoffs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerLaunchSpec {
@@ -47,13 +62,18 @@ pub enum OwnerLaunchSpec {
     /// keep working after the terminal closes.
     LaunchServices(LaunchServicesRequest),
     /// Directly spawn an unbundled executable (for example `cargo run` or test harnesses).
-    DirectExecutable { executable: PathBuf, compact: bool },
+    DirectExecutable {
+        executable: PathBuf,
+        startup_feedback: StartupFeedback,
+        compact: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchServicesRequest {
     pub bundle: PathBuf,
     pub origin: LaunchOrigin,
+    pub startup_feedback: StartupFeedback,
     pub compact: bool,
     pub environment: Vec<(&'static str, OsString)>,
 }
@@ -105,6 +125,7 @@ pub fn build_owner_launch_spec(
     let Some(bundle) = app_bundle_root(launch.executable) else {
         return OwnerLaunchSpec::DirectExecutable {
             executable: launch.executable.to_path_buf(),
+            startup_feedback: launch.startup_feedback,
             compact: launch.compact,
         };
     };
@@ -119,6 +140,7 @@ pub fn build_owner_launch_spec(
     OwnerLaunchSpec::LaunchServices(LaunchServicesRequest {
         bundle,
         origin: launch.origin,
+        startup_feedback: launch.startup_feedback,
         compact: launch.compact,
         environment,
     })

@@ -83,6 +83,20 @@ fn mixed_receipts_preserve_successes_and_prioritize_duplicate_prevention() {
 }
 
 #[test]
+fn successor_failure_survives_later_success_but_never_overrides_a_missing_receipt() {
+    let mut report = Report::default();
+    let failure = || StartupFailure::Listener("failed to bind local listener".into());
+    report.record(Err(DeliveryError::NotSubmitted(failure().into())));
+    report.record(Ok(()));
+    assert_eq!(report.failure, Some(Failure::Startup(failure())));
+    report.record(Err(DeliveryError::Unconfirmed(
+        windshare_activation::MissingReceipt::Share,
+    )));
+    assert_eq!(report.failure, Some(Failure::Unconfirmed));
+    assert_eq!((report.accepted, report.failed), (1, 2));
+}
+
+#[test]
 fn invalid_selections_are_distinct_from_unsent_or_rejected_requests() {
     for reason in [
         SelectionUrlError::TooManyItems,

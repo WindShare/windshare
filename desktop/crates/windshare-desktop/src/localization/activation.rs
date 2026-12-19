@@ -40,6 +40,34 @@ impl Language {
     }
 
     #[cfg(target_os = "macos")]
+    pub const fn dock_startup_failure(
+        self,
+        failure: &windshare_activation::launch::StartupFailure,
+    ) -> &'static str {
+        use windshare_activation::launch::StartupFailure;
+        match (self, failure) {
+            (Self::English, StartupFailure::Listener(_)) => {
+                "WindShare couldn’t set up local communication. Reopen the app and try again."
+            }
+            (Self::SimplifiedChinese, StartupFailure::Listener(_)) => {
+                "WindShare 无法建立本地通信。请重新打开应用后重试。"
+            }
+            (Self::English, StartupFailure::Controller(_)) => {
+                "WindShare couldn’t start its background service. Reopen the app and try again."
+            }
+            (Self::SimplifiedChinese, StartupFailure::Controller(_)) => {
+                "WindShare 无法启动后台服务。请重新打开应用后重试。"
+            }
+            (Self::English, StartupFailure::Application(_)) => {
+                "WindShare couldn’t start. Open it in Finder and try again."
+            }
+            (Self::SimplifiedChinese, StartupFailure::Application(_)) => {
+                "WindShare 启动失败。请从访达打开应用后重试。"
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub const fn dock_handoff_not_submitted(self) -> &'static str {
         match self {
             Self::English => "Couldn’t send the Dock request. Reopen WindShare and try again.",
