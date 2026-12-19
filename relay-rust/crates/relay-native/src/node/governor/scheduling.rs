@@ -1,6 +1,9 @@
 use super::contention::{Candidates, Episodes, Pressure, Sample};
 use super::handoff::{Destination, WriterId};
-use super::{Bandwidth, Key, MAX_FRAME, MAX_SESSIONS, Service, WritePermit, WriteWindow};
+use super::{
+    Bandwidth, Key, MAX_FRAME, MAX_SESSIONS, PrioritySpan, Reclassification, Service, WritePermit,
+    WriteWindow,
+};
 use crate::config::SUBMITTED_DATA_FRAMES;
 use std::sync::atomic::Ordering;
 use std::{
@@ -9,7 +12,7 @@ use std::{
 };
 use tokio::{sync::Notify, time::Instant};
 use windshare_relay_access::{
-    AccountId, Attribution, Issuer, Principal,
+    Attribution, Issuer,
     entitlement::Class,
     governor::{Demand, Scheduler},
 };
@@ -115,7 +118,7 @@ impl State {
         &mut self,
         access: &Service,
         second: u64,
-    ) -> Vec<(Principal, Class, Class)> {
+    ) -> Vec<Reclassification> {
         let revision = access.class_revision();
         if self.classified == second && self.class_revision == revision {
             return Vec::new();
@@ -127,10 +130,16 @@ impl State {
         let classify = access.classifier(second);
         for lane in self.lanes.values_mut() {
             let principal = lane.attribution.principal(lane.session.0);
-            let to = classify(lane.attribution);
+            let (to, allowance) = classify(lane.attribution);
             lane.class = to;
             if let Some(from) = self.scheduler.reclassify(principal, to) {
-                reclassified.push((principal, from, to));
+                reclassified.push(Reclassification {
+                    principal,
+                    from,
+                    to,
+                    allowance,
+                    applied_at: second,
+                });
             }
         }
         self.class_revision = revision;
@@ -201,7 +210,7 @@ impl State {
         caller: Option<WriterId>,
         now: Instant,
         meter: Option<(Issuer, Sample)>,
-    ) -> Vec<(AccountId, u64)> {
+    ) -> Vec<PrioritySpan> {
         let available = self.pacing.replenish(now);
         let mut remaining = available;
         let pressure = loop {
@@ -294,7 +303,7 @@ impl State {
         }
     }
 
-    pub(super) fn close_contention(&mut self, at: Sample) -> Vec<(AccountId, u64)> {
+    pub(super) fn close_contention(&mut self, at: Sample) -> Vec<PrioritySpan> {
         self.episodes.observe(at, Pressure::Idle, &[])
     }
 
@@ -385,7 +394,7 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(super) fn is_episode_active(&self, account: AccountId) -> bool {
+    pub(super) fn is_episode_active(&self, account: windshare_relay_access::AccountId) -> bool {
         self.episodes.is_active(account)
     }
 

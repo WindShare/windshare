@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use windshare_relay_access::{
     entitlement::{Allowance, DAY_SECONDS},
-    usage::{DayInterval, MAX_REPORT_BYTES, MAX_USAGE_SEQ, USAGE_BATCH_ENTRIES},
+    usage::{DayIntervalMs, MAX_REPORT_BYTES, MAX_USAGE_SEQ, USAGE_BATCH_ENTRIES},
 };
 
 #[tokio::test]
@@ -25,14 +25,19 @@ async fn interval_only_flush_survives_clock_rollback_and_restore_unions_concurre
     };
     let collector = &reporter.node.usage;
     let midnight = DAY_SECONDS * (now / DAY_SECONDS);
-    collector.record_priority(&[
-        (account, midnight - 1),
-        (account, midnight),
-        (account, midnight + 1),
-    ]);
+    let span = |start_ms, end_ms| PrioritySpan {
+        account,
+        start_ms,
+        end_ms,
+    };
+    let boundary = midnight * 1_000;
+    collector.record_priority(&[span(boundary - 125, boundary + 1_250)]);
     let drained = collector.drain_due(midnight).ready;
     assert_eq!(drained.len(), 2);
-    collector.record_priority(&[(account, midnight + 2), (account, midnight + 1)]);
+    collector.record_priority(&[
+        span(boundary + 2_000, boundary + 2_750),
+        span(boundary + 1_000, boundary + 2_250),
+    ]);
     collector.restore(drained);
     reporter
         .flush(FlushMode::Due, midnight - 30, || {
@@ -51,8 +56,11 @@ async fn interval_only_flush_survives_clock_rollback_and_restore_unions_concurre
     let ReportBody::Usage { records, .. } = batch.body else {
         unreachable!()
     };
-    assert_eq!(records[0].priority_intervals, [DayInterval(86399, 86400)]);
-    assert_eq!(records[1].priority_intervals, [DayInterval(0, 3)]);
+    assert_eq!(
+        records[0].priority_intervals,
+        [DayIntervalMs(86_399_875, 86_400_000)]
+    );
+    assert_eq!(records[1].priority_intervals, [DayIntervalMs(0, 2_750)]);
     assert!(records.iter().all(|r| r.bytes == 0));
 }
 
@@ -62,7 +70,9 @@ fn oversized_account_days_fit_after_worst_case_outbox_stamping() {
     let store = usage_store(&directory.path().join("usage.db"));
     let issuer = [254; 32];
     let node = [255; 32];
-    let intervals: Vec<_> = (0..43_200).map(|i| DayInterval(2 * i, 2 * i + 1)).collect();
+    let intervals: Vec<_> = (0..43_200)
+        .map(|i| DayIntervalMs(i * 2_000, i * 2_000 + 1_000))
+        .collect();
     let record = UsageRecord {
         account: [255; 16],
         day: 0,

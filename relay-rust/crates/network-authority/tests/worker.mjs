@@ -202,7 +202,7 @@ test('the local Worker preserves account and node policy across signed reports a
   const day = Math.floor(batch.created_at / 86400);
   const report = {
     ...batch,
-    body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345, priority_intervals: [[0, 2]] }] },
+    body: { kind: 'usage', seq: 1, records: [{ account: first.account, day, bytes: 12345, priority_intervals_ms: [[0, 2000]] }] },
   };
   await usage({
     ...batch,

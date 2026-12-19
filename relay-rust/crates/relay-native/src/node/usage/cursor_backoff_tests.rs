@@ -1,7 +1,7 @@
 use super::*;
 use crate::storage::node_control::{NextUsageBatch, OVERSIZED_USAGE_BATCH_REASON};
 use windshare_relay_access::usage::{
-    DayInterval, MAX_RECORD_INTERVALS, MAX_REPORT_BYTES, USAGE_DOMAIN, UsageRecord,
+    DayIntervalMs, MAX_RECORD_INTERVALS, MAX_REPORT_BYTES, USAGE_DOMAIN, UsageRecord,
 };
 
 fn enqueue_batches(harness: &TestHarness, count: usize) {
@@ -267,7 +267,7 @@ async fn usage_conflict_wakes_backed_off_status_heartbeat() {
 
 fn oversized_valid_records(wall_now: u64) -> Vec<UsageRecord> {
     let intervals: Vec<_> = (0..u32::try_from(MAX_RECORD_INTERVALS).unwrap())
-        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .map(|i| DayIntervalMs(2 * i, 2 * i + 1))
         .collect();
     let day = (wall_now / DAY_SECONDS).saturating_sub(1);
     let records: Vec<_> = (1u8..=12)

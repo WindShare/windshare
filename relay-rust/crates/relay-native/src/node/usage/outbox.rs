@@ -96,15 +96,12 @@ impl Reporter {
         let created_at = records.iter().fold(
             clock().max(0).cast_unsigned(),
             |latest, ((_, _, day), usage)| {
-                let start = day.saturating_mul(super::DAY_SECONDS);
-                latest.max(
-                    start.saturating_add(
-                        usage
-                            .priority_intervals
-                            .last()
-                            .map_or(0, |i| u64::from(i.1)),
-                    ),
-                )
+                let end = usage
+                    .priority_intervals
+                    .last()
+                    .and_then(|interval| interval.absolute_end_seconds(*day))
+                    .unwrap_or_else(|| day.saturating_mul(super::DAY_SECONDS));
+                latest.max(end)
             },
         );
         let result = self.persist(&records, created_at).await;
@@ -141,7 +138,7 @@ impl Reporter {
             for record in chunks.iter().flatten().filter(|r| !r.priority_intervals.is_empty()) {
                 tracing::debug!(event = "priority_intervals_flushed", ?node, account = ?record.account,
                     day = record.day, intervals = record.priority_intervals.len(),
-                    seconds = record.priority_intervals.iter().map(|i| i.seconds()).sum::<u64>());
+                    duration_ms = record.priority_intervals.iter().map(|i| i.duration_ms()).sum::<u64>());
             }
             Ok::<_, anyhow::Error>(())
         }).await??;

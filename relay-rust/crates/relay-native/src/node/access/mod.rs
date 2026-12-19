@@ -213,9 +213,12 @@ impl Service {
         self.read().owner(attribution)
     }
 
-    pub(super) fn classifier(&self, now: u64) -> impl Fn(Attribution) -> Class + '_ {
+    pub(super) fn classifier(
+        &self,
+        now: u64,
+    ) -> impl Fn(Attribution) -> (Class, Option<Allowance>) + '_ {
         let state = self.read();
-        move |attribution| state.class(attribution, now).0
+        move |attribution| state.class(attribution, now)
     }
 
     pub fn class(&self, attribution: Attribution, now: u64) -> (Class, Option<Allowance>) {

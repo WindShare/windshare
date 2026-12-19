@@ -9,7 +9,10 @@ use crate::connection::{WritePermit, WriteWindow};
 use handoff::WriterId;
 use scheduling::State;
 
-use super::{access::Service, usage::Collector};
+use super::{
+    access::Service,
+    usage::{Collector, PrioritySpan},
+};
 use contention::Sample;
 use pacing::Bandwidth;
 use std::{
@@ -20,7 +23,10 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::Notify, time::Instant};
-use windshare_relay_access::{AccountId, Attribution, Principal, entitlement::Class};
+use windshare_relay_access::{
+    Attribution, Principal,
+    entitlement::{Allowance, Class, DAY_SECONDS},
+};
 use windshare_relay_core::{flow::FlowKey, sessions::SessionKey};
 
 const TICK: Duration = Duration::from_millis(5);
@@ -60,11 +66,20 @@ pub struct LaneLease {
     governor: Governor,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct Reclassification {
+    principal: Principal,
+    from: Class,
+    to: Class,
+    allowance: Option<Allowance>,
+    applied_at: u64,
+}
+
 #[must_use]
 #[derive(Default)]
 struct ScheduleEffects {
-    emitted: Vec<(AccountId, u64)>,
-    reclassified: Vec<(Principal, Class, Class)>,
+    emitted: Vec<PrioritySpan>,
+    reclassified: Vec<Reclassification>,
 }
 
 impl Governor {
@@ -142,10 +157,7 @@ impl Governor {
         let mut state = self.state.lock().unwrap();
         let initial = state.pacing.replenish(Instant::now());
         let mut remaining = initial;
-        assert!(remaining.reserve(
-            windshare_relay_access::entitlement::Class::Lowest,
-            MAX_FRAME
-        ));
+        assert!(remaining.reserve(Class::Lowest, MAX_FRAME));
         state.pacing.charge(&initial, &remaining);
     }
 
@@ -260,7 +272,7 @@ impl Governor {
         self.usage.reporting_issuer().map(|issuer| (issuer, sample))
     }
 
-    fn collect(&self, emitted: &[(AccountId, u64)]) {
+    fn collect(&self, emitted: &[PrioritySpan]) {
         if !emitted.is_empty() {
             self.usage.record_priority(emitted);
         }
@@ -307,14 +319,35 @@ fn log_preemption(transition: Option<preemption::Transition>) {
     }
 }
 
-fn log_reclassifications(reclassified: Vec<(Principal, Class, Class)>) {
-    for (principal, from, to) in reclassified {
-        tracing::info!(
-            event = "governor_principal_reclassified",
-            ?principal,
-            ?from,
-            ?to,
-        );
+fn log_reclassifications(reclassified: Vec<Reclassification>) {
+    for Reclassification {
+        principal,
+        from,
+        to,
+        allowance,
+        applied_at,
+    } in reclassified
+    {
+        if let Principal::Account { issuer, account } = principal {
+            tracing::info!(
+                event = "governor_principal_reclassified",
+                ?issuer,
+                ?account,
+                day = applied_at / DAY_SECONDS,
+                applied_at,
+                ?from,
+                ?to,
+                ?allowance,
+            );
+        } else {
+            tracing::info!(
+                event = "governor_principal_reclassified",
+                ?principal,
+                ?from,
+                ?to,
+                applied_at,
+            );
+        }
     }
 }
 

@@ -18,7 +18,9 @@ use std::{
 use windshare_relay_access::{
     AccountId, Attribution, Issuer,
     entitlement::DAY_SECONDS,
-    usage::{DayInterval, REPORT_INTERVAL_SECONDS, canonicalize, union},
+    usage::{
+        DAY_MILLIS, DayIntervalMs, MILLIS_PER_SECOND, REPORT_INTERVAL_SECONDS, canonicalize, union,
+    },
 };
 
 /// Micro-usage below this threshold stays coalesced in memory up to
@@ -30,14 +32,35 @@ const MICRO_USAGE_MAX_AGE_SECONDS: u64 = 5 * REPORT_INTERVAL_SECONDS;
 
 type Key = (Issuer, AccountId, u64);
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct PrioritySpan {
+    pub account: AccountId,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PendingUsage {
     pub bytes: u64,
-    pub priority_intervals: Vec<DayInterval>,
+    pub priority_intervals: Vec<DayIntervalMs>,
     pub first_recorded_at: u64,
 }
 
 impl PendingUsage {
+    fn add_interval(&mut self, interval: DayIntervalMs) {
+        // Two governor callers can publish out of order after releasing the lock.
+        match self.priority_intervals.last_mut() {
+            Some(last) if last.0 > interval.0 => {
+                self.priority_intervals.push(interval);
+                canonicalize(&mut self.priority_intervals);
+            }
+            Some(last) if last.1 >= interval.0 => {
+                last.1 = last.1.max(interval.1);
+            }
+            _ => self.priority_intervals.push(interval),
+        }
+    }
+
     const fn is_due(&self, day: u64, now: u64) -> bool {
         !self.priority_intervals.is_empty()
             || self.bytes >= MICRO_USAGE_FLUSH_BYTES
@@ -98,33 +121,37 @@ impl Collector {
         self.issuer.get().copied()
     }
 
-    pub(super) fn record_priority(&self, seconds: &[(AccountId, u64)]) {
+    pub(super) fn record_priority(&self, spans: &[PrioritySpan]) {
         let Some(issuer) = self.reporting_issuer() else {
             return;
         };
-        if seconds.is_empty() {
-            return;
-        }
         let mut records = self.records.lock().expect("usage collector");
-        for &(account, timestamp) in seconds {
-            let start = u32::try_from(timestamp % DAY_SECONDS).expect("UTC second");
-            let entry = records
-                .entry((issuer, account, timestamp / DAY_SECONDS))
-                .or_insert_with(|| PendingUsage {
-                    bytes: 0,
-                    priority_intervals: Vec::new(),
-                    first_recorded_at: timestamp,
-                });
-            entry.first_recorded_at = entry.first_recorded_at.min(timestamp);
-            let interval = DayInterval(start, start + 1);
-            // Usually extends the last interval. Two governor callers can publish out of order.
-            match entry.priority_intervals.last_mut() {
-                Some(last) if last.1 == start => last.1 = interval.1,
-                Some(last) if last.1 > start => {
-                    entry.priority_intervals.push(interval);
-                    canonicalize(&mut entry.priority_intervals);
-                }
-                _ => entry.priority_intervals.push(interval),
+        for &PrioritySpan {
+            account,
+            mut start_ms,
+            end_ms,
+        } in spans
+        {
+            // Qualification can span midnight. Only the ledger has a UTC day boundary.
+            while start_ms < end_ms {
+                let day = start_ms / DAY_MILLIS;
+                let offset = day * DAY_MILLIS;
+                let end = end_ms.min(offset.saturating_add(DAY_MILLIS));
+                let interval = DayIntervalMs(
+                    u32::try_from(start_ms - offset).expect("UTC millisecond"),
+                    u32::try_from(end - offset).expect("UTC millisecond"),
+                );
+                let timestamp = start_ms / MILLIS_PER_SECOND;
+                let entry = records
+                    .entry((issuer, account, day))
+                    .or_insert_with(|| PendingUsage {
+                        bytes: 0,
+                        priority_intervals: Vec::new(),
+                        first_recorded_at: timestamp,
+                    });
+                entry.first_recorded_at = entry.first_recorded_at.min(timestamp);
+                entry.add_interval(interval);
+                start_ms = end;
             }
         }
         drop(records);

@@ -1,5 +1,5 @@
 use super::*;
-use windshare_relay_access::usage::{Admission, DayInterval, NodePolicy};
+use windshare_relay_access::usage::{Admission, DayIntervalMs, NodePolicy};
 
 fn signed(
     authority: &Authority<Memory, Clock>,
@@ -34,7 +34,7 @@ fn overlapping_nodes_and_late_reports_charge_the_wall_clock_union_once() {
         account,
         day,
         bytes,
-        priority_intervals: vec![DayInterval(start, end)],
+        priority_intervals: vec![DayIntervalMs(start, end)],
     };
     let mut submit = |node: usize, seq, records| {
         let request = signed(
@@ -56,11 +56,8 @@ fn overlapping_nodes_and_late_reports_charge_the_wall_clock_union_once() {
     assert_eq!(submit(0, 2, vec![record(0, 40, 60)]), 1);
     assert_eq!(submit(0, 2, vec![record(0, 40, 60)]), 0);
     let daily = authority.daily_usage(&account, day).unwrap();
-    assert_eq!(daily.priority_intervals, [DayInterval(0, 80)]);
-    assert_eq!(
-        (daily.bytes, daily.priority_seconds, daily.version),
-        (30, 80, 2)
-    );
+    assert_eq!(daily.priority_intervals, [DayIntervalMs(0, 80)]);
+    assert_eq!((daily.bytes, daily.priority_ms, daily.version), (30, 80, 2));
     assert_eq!(
         authority.daily_usage(&account, day + 1).unwrap(),
         DailyUsageRecord::default()
@@ -68,18 +65,95 @@ fn overlapping_nodes_and_late_reports_charge_the_wall_clock_union_once() {
 }
 
 #[test]
+fn fractional_overlap_survives_reports_until_the_last_millisecond() {
+    let authority = fixture();
+    let policy = authority
+        .entitlement_policy(authority.environment.now)
+        .unwrap();
+    let mut usage = DailyUsageRecord::default();
+    let limit_ms = u32::try_from(policy.daily_priority_seconds * 1_000).unwrap();
+    assert!(
+        usage
+            .charge(1, vec![DayIntervalMs(0, limit_ms - 601)])
+            .unwrap()
+    );
+    assert!(
+        usage
+            .charge(2, vec![DayIntervalMs(limit_ms - 800, limit_ms - 1)])
+            .unwrap()
+    );
+    assert_eq!(usage.priority_ms, u64::from(limit_ms - 1));
+    assert_eq!(
+        policy.evaluate(&usage).unwrap().remaining_priority_seconds,
+        1
+    );
+    let last = DayIntervalMs(limit_ms - 1, limit_ms);
+    assert!(usage.charge(0, vec![last]).unwrap());
+    assert!(!usage.charge(0, vec![last]).unwrap());
+    assert_eq!(
+        policy.evaluate(&usage).unwrap().remaining_priority_seconds,
+        0
+    );
+    assert_eq!((usage.bytes, usage.version), (3, 3));
+}
+
+#[test]
+fn exhaustion_is_observed_once_per_limit_even_on_retry() {
+    let mut authority = fixture();
+    let session = authority.register("source", registration(1)).unwrap();
+    let node = SigningKey::from_bytes(&[7; 32]);
+    authority.seed_node(node.verifying_key().to_bytes(), Zone::Global, "relay");
+    let limit_ms = u32::try_from(session.entitlement.remaining_priority_seconds * 1_000).unwrap();
+    authority.environment.now += session.entitlement.remaining_priority_seconds + 10;
+    let now = authority.environment.now;
+    let events = observability::capture_events(|| {
+        for (seq, bytes, priority_intervals) in [
+            (1, 10, vec![DayIntervalMs(0, limit_ms + 150)]),
+            (2, session.entitlement.remaining_bytes, vec![]),
+            (3, 1, vec![]),
+        ] {
+            let request = signed(
+                &authority,
+                &node,
+                ReportBody::Usage {
+                    seq: NonZeroU64::new(seq).unwrap(),
+                    records: vec![UsageRecord {
+                        account: session.account,
+                        day: now / DAY_SECONDS,
+                        bytes,
+                        priority_intervals,
+                    }],
+                },
+                now,
+            );
+            reply(&mut authority, &request);
+            reply(&mut authority, &request);
+        }
+    });
+    let exhausted = observability::events_named(&events, "account_allowance_exhausted");
+    assert_eq!(exhausted.len(), 2);
+    assert_eq!(exhausted[0]["fields"]["observed_at"], now);
+    assert_eq!(exhausted[0]["fields"]["priority_spent"], true);
+    assert_eq!(exhausted[0]["fields"]["excess_priority_ms"], 150);
+    assert_eq!(exhausted[1]["fields"]["data_spent"], true);
+    assert_eq!(exhausted[1]["fields"]["excess_bytes"], 10);
+}
+
+#[test]
 fn fragmented_day_coalesces_the_smallest_gap_and_keeps_accepting_reports() {
     let mut usage = DailyUsageRecord::default();
-    let mut intervals: Vec<_> = (0..4096).map(|n| DayInterval(n * 4, n * 4 + 1)).collect();
-    intervals.push(DayInterval(2, 3));
+    let mut intervals: Vec<_> = (0..4096).map(|n| DayIntervalMs(n * 4, n * 4 + 1)).collect();
+    intervals.push(DayIntervalMs(2, 3));
     assert!(usage.charge(0, intervals).unwrap());
     assert_eq!(usage.priority_intervals.len(), 4096);
     assert_eq!(
         usage.priority_intervals[..2],
-        [DayInterval(0, 3), DayInterval(4, 5)]
+        [DayIntervalMs(0, 3), DayIntervalMs(4, 5)]
     );
-    assert_eq!(usage.priority_seconds, 4098);
-    assert!(!usage.charge(0, vec![DayInterval(1, 2)]).unwrap());
+    assert_eq!(usage.priority_ms, 4097);
+    assert!(!usage.charge(0, vec![DayIntervalMs(1, 2)]).unwrap());
+    assert!(usage.charge(0, vec![DayIntervalMs(5, 6)]).unwrap());
+    assert_eq!(usage.priority_ms, 4098);
     assert!(usage.charge(10, Vec::new()).unwrap());
 }
 
@@ -164,7 +238,7 @@ fn entitlement_lookups_are_read_only_fresh_and_private_to_enrolled_nodes() {
 }
 
 #[test]
-fn corrupted_priority_seconds_recomputes_without_underflowing_trace_delta() {
+fn corrupted_priority_ms_recomputes_without_underflowing_trace_delta() {
     let mut authority = fixture();
     let account = authority
         .register("source", registration(1))
@@ -181,7 +255,7 @@ fn corrupted_priority_seconds_recomputes_without_underflowing_trace_delta() {
             bytes: 0,
             version: 1,
             priority_intervals: Vec::new(),
-            priority_seconds: 500,
+            priority_ms: 500,
         },
     )
     .unwrap();
@@ -194,7 +268,7 @@ fn corrupted_priority_seconds_recomputes_without_underflowing_trace_delta() {
                 account,
                 day,
                 bytes: 0,
-                priority_intervals: vec![DayInterval(10, 20)],
+                priority_intervals: vec![DayIntervalMs(10, 20)],
             }],
         },
         now,
@@ -203,13 +277,13 @@ fn corrupted_priority_seconds_recomputes_without_underflowing_trace_delta() {
         reply(&mut authority, &request);
     });
     let daily = authority.daily_usage(&account, day).unwrap();
-    assert_eq!(daily.priority_seconds, 10);
-    assert_eq!(daily.priority_intervals, [DayInterval(10, 20)]);
+    assert_eq!(daily.priority_ms, 10);
+    assert_eq!(daily.priority_intervals, [DayIntervalMs(10, 20)]);
     let debited = observability::events_named(&events, "account_priority_debited");
     assert_eq!(debited.len(), 1);
-    assert_eq!(debited[0]["fields"]["reported_seconds"], 10);
-    assert_eq!(debited[0]["fields"]["merged_delta_seconds"], 0);
-    assert_eq!(debited[0]["fields"]["total_priority_seconds"], 10);
+    assert_eq!(debited[0]["fields"]["reported_ms"], 10);
+    assert_eq!(debited[0]["fields"]["merged_delta_ms"], 0);
+    assert_eq!(debited[0]["fields"]["total_priority_ms"], 10);
 }
 
 #[test]
@@ -228,7 +302,7 @@ fn historical_rows_keep_the_allowance_revision_when_priority_policy_changes() {
     assert!(
         serde_json::to_value(&usage)
             .unwrap()
-            .get("priority_intervals")
+            .get("priority_intervals_ms")
             .is_none()
     );
     let policy = authority
@@ -262,7 +336,7 @@ fn historical_rows_keep_the_allowance_revision_when_priority_policy_changes() {
         )
         .unwrap();
     let mut used = usage;
-    used.charge(0, vec![DayInterval(10, 90)]).unwrap();
+    used.charge(0, vec![DayIntervalMs(10_000, 90_000)]).unwrap();
     let after = authority
         .entitlement_policy(authority.environment.now)
         .unwrap()

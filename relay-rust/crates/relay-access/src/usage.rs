@@ -3,7 +3,9 @@ mod intervals;
 use crate::{AccountId, Issuer, build::NodeBuild, entitlement::Entitlement};
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::num::NonZeroU64;
-pub use intervals::{DayInterval, MAX_RECORD_INTERVALS, canonicalize, union};
+pub use intervals::{
+    DAY_MILLIS, DayIntervalMs, MAX_RECORD_INTERVALS, MILLIS_PER_SECOND, canonicalize, union,
+};
 use serde::{Deserialize, Serialize};
 
 pub const REPORT_INTERVAL_SECONDS: u64 = 60;
@@ -24,8 +26,12 @@ pub struct UsageRecord {
     pub account: AccountId,
     pub day: u64,
     pub bytes: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub priority_intervals: Vec<DayInterval>,
+    #[serde(
+        rename = "priority_intervals_ms",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub priority_intervals: Vec<DayIntervalMs>,
 }
 
 impl UsageRecord {

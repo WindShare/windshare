@@ -11,7 +11,7 @@ use windshare_relay_core::identifiers::ShareId;
 
 #[test]
 fn governor_reclassification_updates_class_once_per_transition() {
-    const NO_CHANGES: &[(Principal, Class, Class)] = &[];
+    const NO_CHANGES: &[Reclassification] = &[];
     let access = Service::default();
     let now = super::super::now().unsigned_abs();
     let issuer = [8; 32];
@@ -60,10 +60,24 @@ fn governor_reclassification_updates_class_once_per_transition() {
     state.offer(id, std::iter::once(1_000), Instant::now());
     assert_eq!(state.refresh_classes(&access, now), NO_CHANGES);
 
-    for (version, bytes, seconds, from, to) in [
-        (2, 100, 0, Class::Priority, Class::Standard),
-        (3, 0, 300, Class::Standard, Class::Lowest),
-        (4, 100, 300, Class::Lowest, Class::Priority),
+    for (version, bytes, seconds, from, to, allowance) in [
+        (
+            2,
+            100,
+            0,
+            Class::Priority,
+            Class::Standard,
+            Allowance::PrioritySpent,
+        ),
+        (3, 0, 300, Class::Standard, Class::Lowest, Allowance::Spent),
+        (
+            4,
+            100,
+            300,
+            Class::Lowest,
+            Class::Priority,
+            Allowance::Available,
+        ),
     ] {
         assert!(access.refresh(
             issuer,
@@ -78,7 +92,16 @@ fn governor_reclassification_updates_class_once_per_transition() {
             now
         ));
         let reclassified = state.refresh_classes(&access, now);
-        assert_eq!(reclassified, [(attribution.principal(key.0), from, to)]);
+        assert_eq!(
+            reclassified,
+            [Reclassification {
+                principal: attribution.principal(key.0),
+                from,
+                to,
+                allowance: Some(allowance),
+                applied_at: now
+            }]
+        );
         log_reclassifications(reclassified);
         assert_eq!(state.refresh_classes(&access, now), NO_CHANGES);
     }
@@ -87,7 +110,7 @@ fn governor_reclassification_updates_class_once_per_transition() {
 
 #[test]
 fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_actors() {
-    const NO_CHANGES: &[(Principal, Class, Class)] = &[];
+    const NO_CHANGES: &[Reclassification] = &[];
     let now = super::super::now().unsigned_abs();
     let day = now / DAY_SECONDS;
     let root = SigningKey::from_bytes(&[1; 32]);
@@ -168,7 +191,13 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
         .unwrap();
     assert_eq!(
         state.refresh_classes(&access, now),
-        [(principal, Class::Lowest, Class::Priority)]
+        [Reclassification {
+            principal,
+            from: Class::Lowest,
+            to: Class::Priority,
+            allowance: Some(Allowance::Available),
+            applied_at: now
+        }]
     );
     assert_eq!(state.refresh_classes(&access, now), NO_CHANGES);
 
@@ -200,7 +229,13 @@ fn ticket_admission_reclassifies_existing_lanes_in_same_second_without_waking_ac
     assert!(!changes.has_changed().unwrap());
     assert_eq!(
         state.refresh_classes(&access, now + 1),
-        [(principal, Class::Priority, Class::Standard)]
+        [Reclassification {
+            principal,
+            from: Class::Priority,
+            to: Class::Standard,
+            allowance: Some(Allowance::PrioritySpent),
+            applied_at: now + 1
+        }]
     );
     drop(state);
 }

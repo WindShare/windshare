@@ -68,7 +68,9 @@ between Priority, Standard and Lowest at a 30:5:1 ratio, then fairly across prin
 and sessions. Local service keys receive Priority. Idle capacity is shared.
 
 Official accounts spend priority time only when competing with another principal for
-saturated bandwidth. The authority unions usage intervals across nodes by UTC day.
+saturated bandwidth. A burst qualifies after 150 ms of competition. Gaps shorter
+than one second preserve progress but cost nothing. The authority counts the union of
+qualifying millisecond intervals across nodes per UTC day, including the first 150 ms.
 Spending the daily priority time moves an account to Standard. Spending its relay data,
 or waiting for a fresh allowance, moves it to Lowest. Completed socket writes count
 toward daily relay data. Admin blocks and credential revocations independently control access.

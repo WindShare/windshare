@@ -3,7 +3,7 @@ use crate::Endpoint;
 use std::path::Path;
 use windshare_relay_access::{
     entitlement::DAY_SECONDS,
-    usage::{DayInterval, MAX_RECORD_INTERVALS, MAX_REPORT_BYTES, UsageRecord},
+    usage::{DayIntervalMs, MAX_RECORD_INTERVALS, MAX_REPORT_BYTES, UsageRecord},
 };
 
 const ISSUER_A: Issuer = [1; 32];
@@ -308,7 +308,7 @@ fn quarantine_conflicting_usage_moves_matching_stamped_row_and_advances_cursor()
 
 fn oversized_valid_records(created_at: u64) -> Vec<UsageRecord> {
     let intervals: Vec<_> = (0..u32::try_from(MAX_RECORD_INTERVALS).unwrap())
-        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .map(|i| DayIntervalMs(2 * i, 2 * i + 1))
         .collect();
     let records: Vec<_> = (1u8..=12)
         .map(|account| UsageRecord {
@@ -439,7 +439,7 @@ fn boundary_stamped_and_non_compact_outbox_rows_within_wire_limit_are_not_quaran
     let id = [1u8; 16];
     let seq = NonZeroU64::new(1).unwrap();
     let full_intervals: Vec<_> = (0..u32::try_from(MAX_RECORD_INTERVALS).unwrap())
-        .map(|i| DayInterval(2 * i, 2 * i + 1))
+        .map(|i| DayIntervalMs(2 * i, 2 * i + 1))
         .collect();
     let day = (created_at / DAY_SECONDS).saturating_sub(1);
     let mut boundary_records: Vec<_> = (1u8..=10)

@@ -10,6 +10,14 @@ use windshare_relay_access::{
 const ISSUER: Issuer = [7; 32];
 const FRAME: u64 = 16 * 1024;
 
+fn span(id: u8, start_ms: u64, end_ms: u64) -> PrioritySpan {
+    PrioritySpan {
+        account: [id; 16],
+        start_ms,
+        end_ms,
+    }
+}
+
 fn account(id: u8) -> Attribution {
     Attribution::Account {
         issuer: ISSUER,
@@ -23,7 +31,7 @@ fn served(
     peers: [Attribution; 2],
     stalled: Option<usize>,
     priority_spent: bool,
-) -> Vec<(AccountId, u64)> {
+) -> Vec<AccountId> {
     let access = Service::default();
     let mut state = State::new();
     let start = Instant::now();
@@ -79,21 +87,24 @@ fn served(
             }
         }
     }
-    emitted.sort_unstable();
-    emitted
+    let mut accounts: Vec<_> = emitted.into_iter().map(|span| span.account).collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    accounts
 }
 
 #[test]
 fn only_distinct_writable_principals_on_saturated_nodes_spend_time() {
+    const NONE: &[AccountId] = &[];
     for rate in [625_000, 1_250_000, 12_500_000, 37_500_000] {
         assert_eq!(
             served(Some(rate), [account(1), account(2)], None, false),
-            [([1; 16], 100), ([2; 16], 100)],
+            [[1; 16], [2; 16]],
             "rate {rate}"
         );
         assert_eq!(
             served(Some(rate), [account(1), account(2)], None, true),
-            [([1; 16], 100)]
+            [[1; 16]]
         );
         assert_eq!(
             served(
@@ -102,11 +113,11 @@ fn only_distinct_writable_principals_on_saturated_nodes_spend_time() {
                 None,
                 false
             ),
-            [([1; 16], 100)]
+            [[1; 16]]
         );
         assert_eq!(
             served(Some(rate), [account(1), account(1)], None, false),
-            []
+            NONE
         );
         for stalled in [0, 1] {
             assert_eq!(
@@ -116,19 +127,19 @@ fn only_distinct_writable_principals_on_saturated_nodes_spend_time() {
                     Some(stalled),
                     false
                 ),
-                []
+                NONE
             );
         }
     }
     assert_eq!(
         served(Some(1_000_000_000), [account(1), account(2)], None, false),
-        []
+        NONE
     );
-    assert_eq!(served(None, [account(1), account(2)], None, false), []);
+    assert_eq!(served(None, [account(1), account(2)], None, false), NONE);
 }
 
 #[test]
-fn episodes_emit_before_sleep_split_midnight_and_clamp_process_pauses() {
+fn episodes_publish_qualified_time_and_tail_before_sleep_without_counting_pauses() {
     let start = Instant::now();
     let mut tracker = Episodes::default();
     let mut peers = Candidates::default();
@@ -153,11 +164,12 @@ fn episodes_emit_before_sleep_split_midnight_and_clamp_process_pauses() {
         };
         emitted.extend(sample(ms, pressure));
     }
+    let midnight_ms = DAY_SECONDS * 1_000;
+    assert_eq!(emitted, [span(1, midnight_ms - 150, midnight_ms)]);
     assert_eq!(
-        emitted,
-        [([1; 16], DAY_SECONDS - 1), ([1; 16], DAY_SECONDS)]
+        sample(301, Pressure::Idle),
+        [span(1, midnight_ms, midnight_ms + 151)]
     );
-    assert_eq!(sample(301, Pressure::Idle), []);
     assert_eq!(sample(1200, Pressure::Saturated), []);
     assert_eq!(sample(40_000, Pressure::Idle), []);
 }
@@ -178,11 +190,11 @@ fn a_new_account_cannot_start_an_episode_during_another_accounts_handoff() {
             emitted.extend(tracker.observe(at, Pressure::Handoff, &[[1; 16], [2; 16]]));
         }
     }
-    assert_eq!(emitted, [([1; 16], 100)]);
+    assert_eq!(emitted, [span(1, 100_000, 100_150)]);
 }
 
 #[test]
-fn same_second_inactive_episodes_preserve_threshold_dedup_and_block_handoff_restart() {
+fn pauses_preserve_pending_spans_but_cannot_restart_from_handoff() {
     let start = Instant::now();
     let mut tracker = Episodes::default();
     let sample = |ms| Sample {
@@ -207,14 +219,21 @@ fn same_second_inactive_episodes_preserve_threshold_dedup_and_block_handoff_rest
         emitted.extend(tracker.observe(sample(ms), Pressure::Saturated, &[b]));
         emitted.extend(tracker.observe(sample(ms + 2), Pressure::Handoff, &[a, b]));
     }
-    assert_eq!(emitted, [(b, 100)]);
+    assert_eq!(emitted, [span(2, 100_110, 100_260)]);
 
-    // Returning under actual saturation accumulates the remaining 50ms once, without double-billing.
+    // Only the two competing ranges count. Waiting for the other principal is free.
     emitted.clear();
     for ms in (270..=500).step_by(5) {
         emitted.extend(tracker.observe(sample(ms), Pressure::Saturated, &[a]));
     }
-    assert_eq!(emitted, [(a, 100)]);
+    assert_eq!(
+        emitted,
+        [
+            span(2, 100_260, 100_265),
+            span(1, 100_000, 100_105),
+            span(1, 100_270, 100_315)
+        ]
+    );
 }
 
 #[test]
@@ -303,7 +322,7 @@ fn one_grant_per_refill(
     }
     assert_eq!(
         emitted,
-        [([1; 16], 100)],
+        [span(1, 100_000, 100_000 + duration_ms)],
         "rate {rate}, step {step_ms}, lookahead {lookahead}, competitor {competitor:?}"
     );
 }
@@ -445,7 +464,7 @@ fn recent_competitor_grant_bridges_handoff_when_both_windows_are_full() {
         }
     }
     assert_eq!(both_full_handoffs, 1);
-    assert_eq!(emitted, [([1; 16], 100)]);
+    assert_eq!(emitted, [span(1, 100_000, 100_150)]);
 }
 
 #[test]
@@ -532,11 +551,11 @@ fn episodes_need_candidates_only_during_saturation_or_handoff_bridge() {
     assert!(!tracker.needs_candidates(Pressure::Idle, start + Duration::from_millis(146)));
 
     // Bridge within TICK, then let the handoff window expire with an empty candidate slice:
-    // the pending episode still accrues up to its handoff deadline and emits the second.
+    // the pending episode still accrues up to its handoff deadline and publishes the qualified interval.
     emitted.extend(tracker.observe(sample(148), Pressure::Handoff, &[[1; 16]]));
     assert_eq!(emitted, []);
     emitted.extend(tracker.observe(sample(152), Pressure::Handoff, &[]));
-    assert_eq!(emitted, [([1; 16], 100)]);
+    assert_eq!(emitted, [span(1, 100_000, 100_150)]);
     assert!(!tracker.needs_candidates(Pressure::Handoff, start + Duration::from_millis(153)));
 }
 

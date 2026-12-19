@@ -121,7 +121,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 self.entitlement_lookup(batch.node, batch.id, &accounts, now)?
             }
             ReportBody::Usage { seq, records } => {
-                self.charge_usage(batch.node, batch.id, seq, &records, signed)?
+                self.charge_usage(batch.node, batch.id, seq, &records, signed, now)?
             }
             ReportBody::Status {
                 resident_accounts,
@@ -383,6 +383,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         seq: NonZeroU64,
         records: &[UsageRecord],
         signed: &[u8],
+        observed_at: u64,
     ) -> Result<ReportResult> {
         let (cursor_key, cursor) =
             match self.check_usage_cursor(node, batch_id, seq, signed, false)? {
@@ -424,34 +425,42 @@ impl<R: Store, E: Environment> Authority<R, E> {
             );
         }
 
-        let limits = if records.iter().any(|r| !r.priority_intervals.is_empty()) {
-            Some(self.settings()?)
-        } else {
-            None
-        };
+        let limits = self.settings()?;
         for ((account, day), (bytes, intervals)) in charges {
-            let reported_seconds: u64 = intervals.iter().map(|i| i.seconds()).sum();
+            let reported_ms: u64 = intervals.iter().map(|i| i.duration_ms()).sum();
             let usage_key = format!("{}/{day}", key("usage", &account));
             let mut usage = load::<DailyUsageRecord>(&self.store, &usage_key)?.unwrap_or_default();
-            let previous = usage.priority_seconds;
+            let previous_ms = usage.priority_ms;
+            let previous_bytes = usage.bytes;
             if usage.charge(bytes, intervals)? {
                 save(&mut self.store, &usage_key, &usage)?;
             }
-            if reported_seconds > 0
-                && let Some(policy) = &limits
-            {
+            if reported_ms > 0 {
                 tracing::info!(
                     event = "account_priority_debited",
                     ?node,
                     batch = ?batch_id,
                     ?account,
                     day,
-                    reported_seconds,
-                    merged_delta_seconds = usage.priority_seconds.saturating_sub(previous),
-                    total_priority_seconds = usage.priority_seconds,
-                    remaining_priority_seconds = policy
-                        .daily_priority_seconds
-                        .saturating_sub(usage.priority_seconds),
+                    reported_ms,
+                    merged_delta_ms = usage.priority_ms.saturating_sub(previous_ms),
+                    total_priority_ms = usage.priority_ms,
+                    remaining_priority_seconds = limits.daily_priority_seconds.saturating_sub(usage.priority_seconds()),
+                );
+            }
+            let priority_limit_ms =
+                limits.daily_priority_seconds * windshare_relay_access::usage::MILLIS_PER_SECOND;
+            let priority_spent =
+                previous_ms < priority_limit_ms && usage.priority_ms >= priority_limit_ms;
+            let data_spent =
+                previous_bytes < limits.daily_bytes && usage.bytes >= limits.daily_bytes;
+            if priority_spent || data_spent {
+                tracing::info!(
+                    event = "account_allowance_exhausted",
+                    issuer = ?self.signing.generation.issuer, ?node, batch = ?batch_id, ?account, day,
+                    observed_at, priority_spent, data_spent,
+                    excess_priority_ms = usage.priority_ms.saturating_sub(priority_limit_ms),
+                    excess_bytes = usage.bytes.saturating_sub(limits.daily_bytes),
                 );
             }
         }

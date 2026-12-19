@@ -81,11 +81,17 @@ Use **Accounts** to find an account by ID or username and inspect its daily usag
 **Restrictions** manages active account and share restrictions.
 
 Tickets last 12 hours. Entitlements last five minutes and apply to one UTC day.
-Accounts receive 10 minutes of priority time by default. Concurrent contention on
-multiple official nodes counts once. Spending this time moves the account to
-standard priority. Exhausted data or stale entitlements give it lowest priority.
+Accounts receive 10 minutes of priority time by default. Overlapping contention counts
+once. Only the daily total is rounded down to whole seconds. Spending this time
+moves the account to Standard. Exhausted data or stale entitlements give it Lowest.
+These soft limits take effect as nodes refresh. To estimate propagation delay, match
+`account_allowance_exhausted.observed_at` to `governor_principal_reclassified.applied_at`
+by issuer, account, UTC day and allowance, excluding stale snapshots.
 Usage retries preserve batch IDs and accounting days across restarts.
 Revocations and blocks persist until an explicit newer decision.
+
+Deploy matching relay and authority builds for `priority_intervals_ms`. Drain old usage
+outboxes first. The millisecond ledger requires fresh daily usage records.
 
 New registrations and account recovery by email share the console's per-source
 and network-wide quotas. Retries for an issued device use no additional slot.

@@ -1,4 +1,4 @@
-use super::TICK;
+use super::{PrioritySpan, TICK};
 use std::{
     collections::BTreeMap,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -6,7 +6,11 @@ use std::{
 use tokio::time::Instant;
 use windshare_relay_access::{AccountId, Issuer, Principal, entitlement::Class};
 
-const CHARGE_THRESHOLD: Duration = Duration::from_millis(150);
+// One quiet second separates unrelated spikes, independent of UTC second boundaries.
+const QUIET_PERIOD: Duration = Duration::from_secs(1);
+const QUALIFY_MS: u64 = 150;
+// Batch sustained service outside the governor lock without losing the tail on idle.
+const PUBLISH_MS: u64 = 1_000;
 // A descheduled process cannot vouch for contention while its scheduler was stopped.
 const MAX_STEP: Duration = Duration::from_millis(25);
 
@@ -74,36 +78,56 @@ impl Candidates {
     }
 }
 
-#[derive(Default)]
 struct AccountEpisode {
     active: bool,
-    second: u64,
-    accumulated: Duration,
+    last_active: Instant,
+    qualified: bool,
+    pending_ms: u64,
+    pending: Vec<PrioritySpan>,
 }
 
 impl AccountEpisode {
-    fn accrue(
-        &mut self,
-        second: u64,
-        duration: Duration,
-        account: AccountId,
-        emitted: &mut Vec<(AccountId, u64)>,
-    ) {
-        if self.second != second {
-            self.second = second;
-            self.accumulated = Duration::ZERO;
+    const fn new(now: Instant) -> Self {
+        Self {
+            active: true,
+            last_active: now,
+            qualified: false,
+            pending_ms: 0,
+            pending: Vec::new(),
         }
-        let previous = self.accumulated;
-        self.accumulated += duration;
-        if previous < CHARGE_THRESHOLD && self.accumulated >= CHARGE_THRESHOLD {
-            emitted.push((account, second));
+    }
+
+    fn accrue(&mut self, span: PrioritySpan) {
+        if span.start_ms >= span.end_ms {
+            return;
         }
+        self.pending_ms += span.end_ms - span.start_ms;
+        if let Some(last) = self.pending.last_mut()
+            && last.end_ms == span.start_ms
+        {
+            last.end_ms = span.end_ms;
+        } else {
+            self.pending.push(span);
+        }
+    }
+
+    fn publish(&mut self, emitted: &mut Vec<PrioritySpan>) {
+        if !self.qualified {
+            if self.pending_ms < QUALIFY_MS {
+                return;
+            }
+            self.qualified = true;
+        } else if self.active && self.pending_ms < PUBLISH_MS {
+            return;
+        }
+        emitted.append(&mut self.pending);
+        self.pending_ms = 0;
     }
 }
 
 #[derive(Default)]
 pub(super) struct Episodes {
-    previous: Option<Instant>,
+    previous: Option<Sample>,
     handoff_until: Option<Instant>,
     last_saturated: Option<Instant>,
     accounts: BTreeMap<AccountId, AccountEpisode>,
@@ -132,18 +156,29 @@ impl Episodes {
         at: Sample,
         pressure: Pressure,
         accounts: &[AccountId],
-    ) -> Vec<(AccountId, u64)> {
+    ) -> Vec<PrioritySpan> {
         let mut emitted = Vec::new();
-        let previous = self.previous.replace(at.monotonic).unwrap_or(at.monotonic);
+        let previous = self.previous.unwrap_or(at);
+        // Project wall time from one monotonic anchor so tiny clock-read jitter cannot
+        // fragment a continuous transfer into thousands of disconnected intervals.
+        let projected = previous.utc + at.monotonic.saturating_duration_since(previous.monotonic);
+        let utc = if projected.abs_diff(at.utc) <= MAX_STEP {
+            projected
+        } else {
+            at.utc
+        };
+        self.previous = Some(Sample { utc, ..at });
         let end = self
             .handoff_until
             .take()
             .map_or(at.monotonic, |deadline| deadline.min(at.monotonic));
-        let elapsed = end.saturating_duration_since(previous).min(MAX_STEP);
-        let wall_end = at
-            .utc
-            .saturating_sub(at.monotonic.saturating_duration_since(end));
+        let elapsed = end
+            .saturating_duration_since(previous.monotonic)
+            .min(MAX_STEP);
+        let wall_end = utc.saturating_sub(at.monotonic.saturating_duration_since(end));
         let wall_start = wall_end.saturating_sub(elapsed);
+        let start_ms = u64::try_from(wall_start.as_millis()).unwrap_or(u64::MAX);
+        let end_ms = u64::try_from(wall_end.as_millis()).unwrap_or(u64::MAX);
         self.handoff_until = match (pressure, !accounts.is_empty()) {
             (Pressure::Saturated, true) => {
                 self.last_saturated = Some(at.monotonic);
@@ -157,23 +192,18 @@ impl Episodes {
         };
         let handoff_active = self.handoff_until.is_some();
         self.accounts.retain(|&account, episode| {
-            if episode.active && !elapsed.is_zero() {
-                let boundary = Duration::from_secs(wall_start.as_secs().saturating_add(1));
-                let split = boundary.min(wall_end);
-                episode.accrue(
-                    wall_start.as_secs(),
-                    split.saturating_sub(wall_start),
+            if at.monotonic.saturating_duration_since(episode.last_active) >= QUIET_PERIOD {
+                episode.active = false;
+                episode.publish(&mut emitted);
+                return false;
+            }
+            if episode.active {
+                episode.last_active = end;
+                episode.accrue(PrioritySpan {
                     account,
-                    &mut emitted,
-                );
-                if split < wall_end {
-                    episode.accrue(
-                        split.as_secs(),
-                        wall_end.saturating_sub(split),
-                        account,
-                        &mut emitted,
-                    );
-                }
+                    start_ms,
+                    end_ms,
+                });
             }
             // Saturation renews competing accounts directly; handoff only bridges
             // an already-active episode within `TICK` of the last saturation sample.
@@ -184,15 +214,17 @@ impl Episodes {
                 }
                 Pressure::Idle => false,
             };
-            episode.active || episode.second == at.utc.as_secs()
+            if episode.active {
+                episode.last_active = at.monotonic;
+            }
+            episode.publish(&mut emitted);
+            true
         });
         if pressure == Pressure::Saturated {
             for &account in accounts {
-                self.accounts.entry(account).or_insert(AccountEpisode {
-                    active: true,
-                    second: 0,
-                    accumulated: Duration::ZERO,
-                });
+                self.accounts
+                    .entry(account)
+                    .or_insert_with(|| AccountEpisode::new(at.monotonic));
             }
         }
         emitted
@@ -203,3 +235,7 @@ impl Episodes {
         self.accounts.get(&account).is_some_and(|e| e.active)
     }
 }
+
+#[cfg(test)]
+#[path = "contention_tests.rs"]
+mod tests;

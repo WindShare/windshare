@@ -45,7 +45,7 @@ impl EntitlementPolicy {
             remaining_bytes: self.daily_bytes.saturating_sub(usage.bytes),
             remaining_priority_seconds: self
                 .daily_priority_seconds
-                .saturating_sub(usage.priority_seconds),
+                .saturating_sub(usage.priority_seconds()),
         })
     }
 }
