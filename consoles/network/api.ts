@@ -1,9 +1,9 @@
 import { message, MessageError, type Message } from '../ui/locale'
 import { networkCopy } from './locales'
 import { request, RequestError, type FaultMessage, type RequestOptions } from '../ui/request'
-import { decode, encode } from './identity'
+import { encode } from './identity'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
-import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, NodeCommit, NodeReceipt, NodeSnapshot, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
+import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, NodeCommit, NodeReading, NodeReceipt, NodeSnapshot, FleetObservation, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
 
 // The authority can spend 15 seconds waiting for the provider before replying.
 const PUBLIC_MAIL_SEND_TIMEOUT_MS = 20_000
@@ -64,19 +64,14 @@ export class AuthorityClient {
   private username: string | null = null
   constructor(private readonly expired: () => void) {}
 
-  // Order reads at dispatch and commits at acknowledgement, independently of wall-clock precision.
-  private order = 0
-  nextOrder = () => ++this.order
-
   snapshot = async (signal: AbortSignal) => {
-    const order = this.nextOrder()
     try {
       const snapshot = await request<Snapshot>('/v1/admin/console', { signal, messages })
       if (!signal.aborted) {
         this.csrf = snapshot.csrf
         this.username = snapshot.username
       }
-      return { ...snapshot, receivedAt: Date.now(), nodePages: 1, order }
+      return { ...snapshot, receivedAt: Date.now(), nodePages: 1 }
     } catch (error) {
       if (error instanceof RequestError && error.code === 'administrator_session') return null
       throw error
@@ -107,15 +102,20 @@ export class AuthorityClient {
   fleet = (signal: AbortSignal) =>
     this.read<NodePage & Overview>('nodes', signal)
   nodes = (after: string, signal: AbortSignal) =>
-    this.read<NodePage>('nodes?after=' + encodeURIComponent(after), signal)
+    this.read<NodePage & FleetObservation>('nodes?after=' + encodeURIComponent(after), signal)
   community = (signal: AbortSignal) =>
     this.read<CommunitySnapshot>('community', signal)
-  node = async (id: string, signal: AbortSignal) => {
-    if (!decode(id, 'node')) return null
+  node = async (id: string, signal: AbortSignal): Promise<NodeReading> => {
     try {
-      return await this.read<NodeSnapshot>('nodes/' + encodeURIComponent(id.trim()), signal)
+      const { observation, ...value } = await this.read<NodeSnapshot & FleetObservation>('nodes/' + encodeURIComponent(id), signal)
+      return { value, observation, receivedAt: Date.now() }
     } catch (error) {
-      if (error instanceof RequestError && error.code === 'node_not_found') return null
+      if (error instanceof RequestError && error.status === 404 && error.code === 'node_not_found') {
+        const { observation } = error.fault
+        if (typeof observation === 'number' && Number.isSafeInteger(observation) && observation > 0) {
+          return { value: null, observation, receivedAt: Date.now() }
+        }
+      }
       throw error
     }
   }
@@ -176,12 +176,9 @@ export class AuthorityClient {
     }, { messages: { credentials: message(networkCopy, 'invalidCurrentPassword') } })
     this.csrf = result.csrf
   }
-  // Request order breaks ties between observations. Confirmation only fences
-  // reads that may still reflect the world before this transaction.
   private async nodeCommand<T extends NodeCommit>(route: string, data: unknown, options: WriteOptions = {}): Promise<NodeReceipt<T>> {
-    const order = this.nextOrder()
-    const value = await this.write<T>(route, data, options)
-    return { value, order, confirmedOrder: this.nextOrder(), receivedAt: Date.now() }
+    const value = await this.write<T & FleetObservation>(route, data, options)
+    return { value, observation: value.observation, receivedAt: Date.now() }
   }
   discover = (url: string) => this.write<Discovery>('nodes/discover', { url })
   manage = (node: NodeDetails, action: FleetAction) => this.nodeCommand<NodeCommit>('nodes/manage', {

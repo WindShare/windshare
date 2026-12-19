@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { useAction, type Feedback } from '../../ui/activity'
 import type { AuthorityClient } from '../api'
 import { networkCopy } from '../locales'
-import type { FleetAction, FleetSnapshot, NodeReceipt, NodeSnapshot } from '../model'
-import { committed, fleetObserved, fromFleet, nodeObserved, pageObserved, type Observation } from './cache'
+import type { FleetAction, FleetSnapshot, NodeReading, NodeReceipt, NodeSnapshot } from '../model'
+import { committed, fleetObserved, fromFleet, nodeObserved, pageObserved } from './cache'
 import { readFleet } from './read'
 import { useMonitor } from './use-monitor'
 
@@ -18,11 +18,8 @@ export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching
   const pendingPage = useRef<AbortController | null>(null)
   const { list, invalidated } = cache
 
-  // Polling can advance the list independently of the console snapshot.
-  // Consume each console read once, even if its request started before a poll.
-  const [consoleOrder, setConsoleOrder] = useState(incoming.order)
-  if (incoming.order > consoleOrder) {
-    setConsoleOrder(incoming.order)
+  // Local console edits retain their observation, and a poll may already be newer.
+  if (incoming.observation > list.observation) {
     setCache(current => fleetObserved(current, incoming))
   }
 
@@ -41,7 +38,7 @@ export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching
     },
   })
 
-  useEffect(() => () => pendingPage.current?.abort(), [watching, invalidated, list.order])
+  useEffect(() => () => pendingPage.current?.abort(), [watching, invalidated, list.observation])
 
   function loadMore() {
     const { next_cursor: cursor } = list.node_page
@@ -53,11 +50,11 @@ export function useFleet(api: AuthorityClient, incoming: FleetSnapshot, watching
         if (!controller.signal.aborted) throw error
       })
       if (!page || controller.signal.aborted) return
-      setCache(current => pageObserved(current, list.order, page))
+      setCache(current => pageObserved(current, list.observation, page))
     })
   }
 
-  function observed(id: string, sample: Observation) {
+  function observed(id: string, sample: NodeReading) {
     setCache(current => nodeObserved(current, id, sample))
   }
 

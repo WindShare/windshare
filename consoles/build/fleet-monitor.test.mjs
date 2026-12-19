@@ -115,8 +115,7 @@ test('an invalidated sample refreshes immediately and a committed write supersed
 test('refresh follows new page boundaries only as far as the operator loaded', async () => {
   const cursors = []
   const api = {
-    nextOrder: () => 1,
-    fleet: async () => ({ directory: {}, activity: { accounts_created: 2 }, account_count: 21, entries: ['A'], next_cursor: 'A' }),
+    fleet: async () => ({ observation: 7, directory: {}, activity: { accounts_created: 2 }, account_count: 21, entries: ['A'], next_cursor: 'A' }),
     nodes: async after => {
       cursors.push(after)
       return { entries: ['B'], next_cursor: 'B' }
@@ -128,6 +127,7 @@ test('refresh follows new page boundaries only as far as the operator loaded', a
   const both = await readFleet(api, 2, signal)
   assert.deepEqual(cursors, ['A'])
   assert.deepEqual(both.node_page, { entries: ['A', 'B'], next_cursor: 'B' })
+  assert.equal(both.observation, 7)
   assert.equal(both.account_count, 21)
   assert.equal(both.activity.accounts_created, 2)
   api.nodes = async () => { throw new Error('page unavailable') }

@@ -1,25 +1,24 @@
 import type { AuthorityClient } from '../api'
+import { decode } from '../identity'
 import type { FleetAction, NodeReceipt } from '../model'
 import { cachedNode } from './cache'
 import type { Fleet } from './use-fleet'
 import { useMonitor } from './use-monitor'
 
 export function useNode(api: AuthorityClient, fleet: Fleet, id?: string) {
-  const sample = id === undefined ? undefined : cachedNode(fleet.cache, id)
+  const key = id && decode(id, 'node') ? id.trim() : undefined
+  const sample = key === undefined ? undefined : cachedNode(fleet.cache, key)
   const directory = sample?.value?.directory
   // A partial list can advance beyond an off-page detail. Show the cached
   // node immediately, but recheck its membership without waiting a minute.
   const refreshDue = fleet.cache.invalidated || (directory && directory.digest !== fleet.cache.list.directory.digest)
   const observation = useMonitor({
-    scope: id, watching: id !== undefined,
-    receivedAt: refreshDue ? null : sample?.receivedAt ?? null,
-    read: async signal => {
-      const order = api.nextOrder()
-      const value = await api.node(id ?? '', signal)
-      return { order, value, receivedAt: Date.now() }
-    },
+    scope: key, watching: key !== undefined,
+    // A bookmarked node may have been enrolled since the last complete list.
+    receivedAt: refreshDue || !sample?.value ? null : sample.receivedAt,
+    read: signal => api.node(key ?? '', signal),
     accept: result => {
-      if (id !== undefined) fleet.observed(id, result)
+      if (key !== undefined) fleet.observed(key, result)
     },
   })
 
@@ -30,7 +29,7 @@ export function useNode(api: AuthorityClient, fleet: Fleet, id?: string) {
 
   if (id === undefined) return
   return {
-    id, api, directory, node: sample?.value && sample.value.node,
+    id, api, directory, node: key === undefined ? null : sample?.value && sample.value.node,
     error: observation.error, refresh: observation.refresh, refreshing: observation.refreshing,
     policySaved: fleet.policySaved, managed,
   }

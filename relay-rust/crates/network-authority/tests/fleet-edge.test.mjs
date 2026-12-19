@@ -343,14 +343,19 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
 
   // Hold the mirror write until the transaction receipt has reached the operator.
   await authority.fetch('https://authority/__test/hold-kv');
-  const { node: enrolled, directory: committed } = (await call('/v1/admin/nodes', enrollment, { adminAuth: true })).value;
+  const receipt = (await call('/v1/admin/nodes', enrollment, { adminAuth: true })).value;
+  const { node: enrolled, directory: committed } = receipt;
   try {
     assert.notEqual(committed.digest, bootstrap.digest);
     assert.equal(committed.listed, true);
     assert.deepEqual(committed.kv_delivery, { state: 'pending', mirror_failures: failures });
     assert.equal(enrolled.state, 'canary');
     assert.equal(enrolled.report_stale, false);
-    assert.deepEqual(await detail(), { node: enrolled, directory: committed });
+    const pendingDetail = await detail();
+    assert.ok(Number.isSafeInteger(receipt.observation) && receipt.observation > 0);
+    assert.ok(pendingDetail.observation > receipt.observation);
+    assert.deepEqual(pendingDetail.node, enrolled);
+    assert.deepEqual(pendingDetail.directory, committed);
     assert.deepEqual((await directory()).kv_delivery, committed.kv_delivery);
   } finally {
     await finishDelivery();
@@ -364,6 +369,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   const command = { node_key: enrollment.node_key, expected_state: enrolled.state,
     expected_policy_version: enrolled.policy_version, action: { kind: 'activate' } };
   const activation = (await call('/v1/admin/nodes/manage', command, { adminAuth: true })).value;
+  assert.ok(activation.observation > receipt.observation);
   assert.equal(activation.node.policy_version, enrolled.policy_version);
   assert.equal(activation.node.state, 'active');
   await finishDelivery();
@@ -380,6 +386,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   // that revision visible through a ledger outage and subsequent delivery.
   await authority.fetch('https://authority/__test/alarm-faults', { method: 'POST', body: JSON.stringify({ deliverySql: 1 }) });
   const unavailable = await detail();
+  assert.ok(unavailable.observation > activation.observation);
   assert.equal(unavailable.node.state, 'active');
   assert.deepEqual(unavailable.directory, {
     generation: updated.generation, serial: updated.serial, digest: updated.digest,
@@ -512,7 +519,10 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     fleetRollbackWrites.queries > 0 && fleetRollbackWrites.rowsWritten > 0,
     `expected fleet mutation write before rollback, got ${JSON.stringify(fleetRollbackWrites)}`,
   );
-  assert.deepEqual(await detail(), drainedSnapshot);
+  const afterRollback = await detail();
+  assert.ok(afterRollback.observation > drainedSnapshot.observation);
+  assert.deepEqual(afterRollback.node, drainedSnapshot.node);
+  assert.deepEqual(afterRollback.directory, drainedSnapshot.directory);
   assert.equal((await directory()).serial, drained.serial);
   assert.equal((await directory()).kv_delivery.state, 'delivered');
   assert.equal(await getAlarm(), null);
@@ -598,7 +608,10 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal(removal.removed, enrollment.node_key);
   assert.equal(removal.directory.digest, disabled.directory.digest);
   assert.equal(removal.directory.listed, false);
-  await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true, status: 404 });
+  const { value: missing } = await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true, status: 404 });
+  assert.ok(saved.observation > disabled.observation);
+  assert.ok(removal.observation > saved.observation);
+  assert.ok(missing.observation > removal.observation);
 });
 
 test('directory KV publish failures retry via bounded Durable Object alarms and recover cleanly', async t => {

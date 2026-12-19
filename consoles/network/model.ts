@@ -157,12 +157,14 @@ export interface NodeRemoval {
   directory: DirectoryRevision & { listed: false }
 }
 export type NodeCommit = NodeSnapshot | NodeRemoval
-export interface NodeReceipt<T extends NodeCommit = NodeCommit> {
+export interface FleetObservation {
+  observation: number
+}
+export interface NodeReading<T extends NodeCommit | null = NodeSnapshot | null> extends FleetObservation {
   value: T
-  order: number
-  confirmedOrder: number
   receivedAt: number
 }
+export type NodeReceipt<T extends NodeCommit = NodeCommit> = NodeReading<T>
 export interface Publication extends DirectoryRevision {
   expires: number
   validity: 'current' | 'expiring' | 'expired'
@@ -246,7 +248,7 @@ export interface DailyRelayUsage {
   bytes: string
   accounts: number
 }
-export interface Overview {
+export interface Overview extends FleetObservation {
   daily_relay_usage: DailyRelayUsage[] | null
   directory: Publication
   activity: Activity
@@ -263,7 +265,6 @@ export interface FleetSnapshot extends Overview {
   node_page: NodePage
   nodePages: number
   receivedAt: number
-  order: number
 }
 export type ReceivedSnapshot = Snapshot & FleetSnapshot
 export const GIB = 1024 ** 3

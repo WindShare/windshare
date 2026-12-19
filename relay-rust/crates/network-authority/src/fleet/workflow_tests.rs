@@ -88,6 +88,8 @@ fn importing_seeds_listed_nodes_alias_bindings_and_renews_only_once() {
 
 #[path = "../host/fleet/route_tests.rs"]
 mod fleet_route;
+#[path = "../host/fleet/observation_tests.rs"]
+mod observation;
 #[path = "operations_tests.rs"]
 mod operations;
 #[path = "../host/fleet/public_directory_tests.rs"]

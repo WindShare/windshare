@@ -1,5 +1,6 @@
 mod delivery;
 mod edge;
+mod observation;
 mod public_directory;
 mod public_dns;
 mod reconcile;
@@ -20,6 +21,7 @@ use crate::{
 use anyhow::Result;
 pub(super) use delivery::DeliveryQueue;
 pub(super) use edge::handle_edge;
+pub(super) use observation::Observations;
 pub(super) use public_directory::serve as public_directory;
 use reconcile::ReconcileMode;
 use route::PostCommitReconcile;
@@ -118,7 +120,16 @@ impl NetworkAuthority {
         let bytes = bytes.to_vec();
         // A rejected fleet command rolls back the whole transaction, including
         // bootstrap and projection writes. Network reads and KV writes run outside it.
-        let result = self.transact(move |service, env| dispatch(service, env, route, &ctx, &bytes));
+        let instance = self.instance.clone();
+        let result = self.transact(move |service, env| {
+            let mut receipt = dispatch(service, env, route, &ctx, &bytes)?;
+            if matches!(route, Route::Enroll | Route::Manage) {
+                instance
+                    .observations
+                    .stamp(&mut service.store, &mut receipt)?;
+            }
+            Ok(receipt)
+        });
         // A failed renewal transaction cannot strand the last committed head in SQLite.
         match route.reconcile_policy() {
             PostCommitReconcile::AlwaysAudit => {

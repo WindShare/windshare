@@ -72,6 +72,7 @@ impl Environment for WorkerEnvironment {
     }
 }
 struct Instance {
+    observations: fleet::Observations,
     work_issuance: RefCell<WorkIssuance>,
     activity: RefCell<Activity>,
 }
@@ -179,10 +180,12 @@ impl NetworkAuthority {
                 .map_err(|reason| *reason),
             peppers,
         };
-        storage::transaction(&self.state, move || {
-            let mut authority =
-                Authority::with_sends(database, environment, signing, registration_sends)?;
-            action(&mut authority, &env)
+        self.instance.observations.transaction(|| {
+            storage::transaction(&self.state, move || {
+                let mut authority =
+                    Authority::with_sends(database, environment, signing, registration_sends)?;
+                action(&mut authority, &env)
+            })
         })
     }
 
@@ -246,6 +249,7 @@ impl DurableObject for NetworkAuthority {
             signing: OnceCell::new(),
             peppers: OnceCell::new(),
             instance: Rc::new(Instance {
+                observations: fleet::Observations::default(),
                 work_issuance: RefCell::default(),
                 activity: RefCell::new(Activity::new(now_seconds())),
             }),

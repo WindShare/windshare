@@ -279,7 +279,7 @@ fn admin_routes(
     if method != Method::Get && !matches!(admin, Admin::Initialize | Admin::Login) {
         verify_admin_csrf(&session, &provided)?;
     }
-    let value = match admin {
+    let mut value = match admin {
         Admin::Seeds => {
             return Response::from_json(&authority.community_seeds(&session)?)
                 .map_err(|error| anyhow::anyhow!("{error}"));
@@ -347,8 +347,23 @@ fn admin_routes(
         Admin::Nodes => admin_nodes(authority, &env, &session, admin_after.as_deref(), instance)?,
         Admin::Node => {
             let key = node_key(path.rsplit('/').next().unwrap_or_default())?;
-            let details = authority.node_by_key(&session, &key)?;
-            super::fleet::node_snapshot(authority, &env, &details)?
+            match authority.node_by_key(&session, &key) {
+                Ok(details) => super::fleet::node_snapshot(authority, &env, &details)?,
+                Err(error)
+                    if matches!(error.downcast_ref::<Fault>(), Some(Fault::NodeNotFound)) =>
+                {
+                    // A missing node is a successful observation of absence. An old
+                    // miss must not erase a later enrollment of the same key.
+                    let mut missing = serde_json::to_value(Fault::NodeNotFound)?;
+                    instance
+                        .observations
+                        .stamp(&mut authority.store, &mut missing)?;
+                    return Ok(Response::from_json(&missing)
+                        .map_err(failure)?
+                        .with_status(404));
+                }
+                Err(error) => return Err(error),
+            }
         }
         Admin::Policy => {
             let update = parse::<NodePolicyRequest>(bytes)?;
@@ -377,6 +392,14 @@ fn admin_routes(
             serde_json::to_value(authority.dismiss_review(&session, input.count)?)?
         }
     };
+    if matches!(
+        admin,
+        Admin::Console | Admin::Nodes | Admin::Node | Admin::Policy
+    ) {
+        instance
+            .observations
+            .stamp(&mut authority.store, &mut value)?;
+    }
     Response::from_json(&value).map_err(|error| anyhow::anyhow!("{error}"))
 }
 fn admin_nodes(

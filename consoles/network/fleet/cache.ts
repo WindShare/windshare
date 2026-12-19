@@ -1,55 +1,38 @@
-import type { Delivery, DirectoryRevision, FleetSnapshot, NodeCommit, NodeDetails, NodePage, NodeReceipt, NodeSnapshot } from '../model'
-
-export interface Observation {
-  value: NodeSnapshot | null
-  receivedAt: number
-  order: number
-}
-
-interface CachedSample {
-  value: NodeCommit | null
-  receivedAt: number
-  order: number
-  // A not-found response has no directory or policy version. Only a read
-  // started after this node's last confirmation can establish its absence.
-  ignoreMissingThrough: number
-}
+import type { Delivery, DirectoryRevision, FleetSnapshot, NodePage, NodeReading, NodeReceipt } from '../model'
 
 interface DeliveryReading {
-  order: number
+  observation: number
   delivery: Delivery
 }
 
 export interface FleetCache {
   list: FleetSnapshot
-  // A detail observation belongs to one node. It cannot certify the rest of the list.
-  changes: ReadonlyMap<string, CachedSample>
+  // A detail can prove a newer head without certifying other rows or expiry.
+  head: DirectoryRevision
+  changes: ReadonlyMap<string, NodeReading>
   delivery: ReadonlyMap<string, DeliveryReading>
   invalidated: boolean
 }
 
 export function fromFleet(list: FleetSnapshot): FleetCache {
-  const { digest, kv_delivery } = list.directory
-  const delivery = new Map([[digest, { order: list.order, delivery: kv_delivery }]])
-  return { list, delivery, changes: new Map(), invalidated: false }
+  const { directory: head, observation } = list
+  const delivery = new Map([[head.digest, { observation, delivery: head.kv_delivery }]])
+  return { list, head, delivery, changes: new Map(), invalidated: false }
 }
 
-function fromList(list: FleetSnapshot, id: string): CachedSample | undefined {
-  const node = list.node_page.entries.find(entry => entry.spec.node_key === id)
-  if (!node) return
-  const { generation, serial, digest, kv_delivery, keys } = list.directory
-  const directory = { generation, serial, digest, kv_delivery, listed: keys.includes(id) }
-  return { value: { node, directory }, receivedAt: list.receivedAt, order: list.order, ignoreMissingThrough: list.order }
+function compareDirectory(a: DirectoryRevision, b: DirectoryRevision) {
+  return a.generation - b.generation || a.serial - b.serial
 }
 
-// A node's policy and a directory's delivery can advance independently.
-// A receipt may confirm a newer policy but predate a different node's KV read.
-function observeDelivery(cache: FleetCache, revision: DirectoryRevision, order: number): FleetCache {
+// Delivery can fail again after a successful write (for example, during
+// drift repair). Only the authority's observation orders readings of one digest.
+function observeDirectory(cache: FleetCache, revision: DirectoryRevision, observation: number): FleetCache {
   const { digest, kv_delivery } = revision
   const prior = cache.delivery.get(digest)
-  if (prior && prior.order >= order) return cache
-  const delivery = new Map(cache.delivery).set(digest, { order, delivery: kv_delivery })
-  return { ...cache, delivery }
+  if (prior && prior.observation >= observation) return cache
+  const delivery = new Map(cache.delivery).set(digest, { observation, delivery: kv_delivery })
+  const head = compareDirectory(revision, cache.head) >= 0 ? revision : cache.head
+  return { ...cache, delivery, head, invalidated: cache.invalidated || head.digest !== cache.list.directory.digest }
 }
 
 function withDelivery<T extends DirectoryRevision>(cache: FleetCache, directory: T): T {
@@ -57,167 +40,77 @@ function withDelivery<T extends DirectoryRevision>(cache: FleetCache, directory:
   return latest ? { ...directory, kv_delivery: latest.delivery } : directory
 }
 
-function observation(cache: FleetCache, id: string) {
-  return cache.changes.get(id) ?? fromList(cache.list, id)
+export function directoryHead(cache: FleetCache): DirectoryRevision {
+  return cache.head
 }
 
-export function cachedNode(cache: FleetCache, id: string) {
-  const sample = observation(cache, id)
-  if (!sample) return
-  if (!sample.value || 'removed' in sample.value) return { ...sample, value: null }
+function fromList(list: FleetSnapshot, id: string): NodeReading | undefined {
+  const node = list.node_page.entries.find(entry => entry.spec.node_key === id)
+  const { receivedAt, observation } = list
+  if (!node) return list.node_page.next_cursor ? undefined : { value: null, receivedAt, observation }
+  const { generation, serial, digest, kv_delivery, keys } = list.directory
+  const directory = { generation, serial, digest, kv_delivery, listed: keys.includes(id) }
+  return { value: { node, directory }, receivedAt, observation }
+}
+
+export function cachedNode(cache: FleetCache, id: string): NodeReading | undefined {
+  const sample = cache.changes.get(id) ?? fromList(cache.list, id)
+  if (!sample?.value) return sample
   const { node, directory } = sample.value
   return { ...sample, value: { node, directory: withDelivery(cache, directory) } }
 }
 
-function compareDirectory(a: DirectoryRevision, b: DirectoryRevision) {
-  return a.generation - b.generation || a.serial - b.serial
+// State, applied policy, heartbeat and cutoff readiness are evaluated together
+// in one transaction. Combining fields from two responses can invent a node
+// that never existed, even when the policy version and heartbeat time match.
+function observeNode(cache: FleetCache, id: string, reading: NodeReading): FleetCache {
+  const current = cache.changes.get(id) ?? fromList(cache.list, id)
+  if (current && current.observation >= reading.observation) return cache
+  const changes = new Map(cache.changes).set(id, reading)
+  const missing = reading.value === null && !!current?.value
+  return { ...cache, changes, invalidated: cache.invalidated || missing }
 }
 
-// A node can prove a newer signed head before the next list supplies its
-// membership and expiry. Only the KV reading for that same digest applies.
-export function directoryHead(cache: FleetCache): DirectoryRevision {
-  let head: DirectoryRevision = cache.list.directory
-  for (const { value } of cache.changes.values()) {
-    if (value && compareDirectory(value.directory, head) > 0) head = value.directory
-  }
-  return withDelivery(cache, head)
+export function nodeObserved(cache: FleetCache, id: string, reading: NodeReading): FleetCache {
+  const next = reading.value ? observeDirectory(cache, reading.value.directory, reading.observation) : cache
+  return observeNode(next, id, reading)
 }
 
-function compareNode(a: NodeDetails, b: NodeDetails) {
-  return a.policy_version - b.policy_version
-    || (a.report?.reported_at ?? 0) - (b.report?.reported_at ?? 0)
-}
-
-// Activation can leave policy unchanged, and a policy edit need not publish
-// a directory. Dispatch order only breaks ties between equivalent observations.
-function compare(a: CachedSample, b: CachedSample) {
-  if (!a.value || !b.value) return a.ignoreMissingThrough - b.ignoreMissingThrough
-  const revision = compareDirectory(a.value.directory, b.value.directory)
-  if (revision) return revision
-  // Removing a disabled node leaves the signed head unchanged. Re-enrollment
-  // always publishes a new one.
-  if ('removed' in a.value) return 'removed' in b.value ? a.order - b.order : 1
-  if ('removed' in b.value) return -1
-  return compareNode(a.value.node, b.value.node) || a.order - b.order
-}
-
-function reconcile(current: CachedSample, incoming: CachedSample): CachedSample {
-  const latest = compare(incoming, current) > 0 ? incoming : current
-  // A delayed acknowledgement still rules out earlier unversioned misses,
-  // even when a newer snapshot already supplies the visible node.
-  const ignoreMissingThrough = Math.max(current.ignoreMissingThrough, incoming.ignoreMissingThrough)
-  return latest.ignoreMissingThrough === ignoreMissingThrough ? latest : { ...latest, ignoreMissingThrough }
-}
-
-function acrossRefresh(sample: CachedSample, list: FleetSnapshot, id: string) {
-  const row = fromList(list, id)
-  if (row) {
-    const selected = reconcile(sample, row)
-    return selected === row ? undefined : selected
-  }
-  // A partial range cannot prove removal. A complete one can retire the
-  // receipt only when its directory has caught up with the node.
-  if (list.node_page.next_cursor) return sample
-  if (!sample.value) return sample.order > list.order ? sample : undefined
-  return compareDirectory(sample.value.directory, list.directory) > 0 ? sample : undefined
-}
-
-// Console reloads and fleet polls can overlap. On one signed head the
-// newer request owns the range and overview, but either can prove a newer
-// policy, heartbeat, or the removal of an already disabled node.
-function reconcileLists(current: FleetSnapshot, incoming: FleetSnapshot): FleetSnapshot {
-  const revision = compareDirectory(incoming.directory, current.directory)
-  if (revision !== 0) return revision > 0 ? incoming : current
-  if (incoming.order === current.order) return current
-  const [base, other] = incoming.order > current.order ? [incoming, current] : [current, incoming]
-  const rows = new Map(other.node_page.entries.map(node => [node.spec.node_key, node]))
-  const entries = base.node_page.entries.flatMap(node => {
-    const prior = rows.get(node.spec.node_key)
-    if (!prior && !other.node_page.next_cursor && node.state === 'disabled') return []
-    return prior && compareNode(prior, node) > 0 ? prior : node
-  })
-  return { ...base, node_page: { ...base.node_page, entries } }
+export function committed(cache: FleetCache, receipt: NodeReceipt): FleetCache {
+  const { value, observation, receivedAt } = receipt
+  const next = observeDirectory(cache, value.directory, observation)
+  if ('removed' in value) return observeNode(next, value.removed, { value: null, observation, receivedAt })
+  return observeNode(next, value.node.spec.node_key, { value, observation, receivedAt })
 }
 
 export function fleetObserved(cache: FleetCache, incoming: FleetSnapshot): FleetCache {
-  const list = reconcileLists(cache.list, incoming)
-  return list === cache.list ? cache : replaceRange(cache, list)
+  if (incoming.observation <= cache.list.observation) return cache
+  return replaceRange(observeDirectory(cache, incoming.directory, incoming.observation), incoming)
 }
 
-// A cursor only extends the range that issued it. Newly covered rows must
-// reconcile with direct reads and receipts just like the first page.
-export function pageObserved(cache: FleetCache, order: number, page: NodePage): FleetCache {
+// A cursor only extends the range that issued it. A late page cannot certify
+// a newer overview or displace a more recent detail on its own.
+export function pageObserved(cache: FleetCache, observation: number, page: NodePage): FleetCache {
   const { list } = cache
-  if (list.order !== order || cache.invalidated || !list.node_page.next_cursor) return cache
+  if (list.observation !== observation || cache.invalidated || !list.node_page.next_cursor) return cache
   const entries = [...list.node_page.entries, ...page.entries]
   return replaceRange(cache, { ...list, nodePages: list.nodePages + 1, node_page: { ...page, entries } })
 }
 
 function replaceRange(cache: FleetCache, list: FleetSnapshot): FleetCache {
-  let next = fromFleet(list)
-  for (const [id, sample] of cache.changes) {
-    const retained = acrossRefresh(sample, list, id)
-    if (retained) next = retain(next, id, retained)
+  const covered = new Set(list.node_page.entries.map(node => node.spec.node_key))
+  const changes = new Map<string, NodeReading>()
+  const digests = new Set([list.directory.digest, cache.head.digest])
+  let invalidated = cache.head.digest !== list.directory.digest
+  for (const [id, reading] of cache.changes) {
+    // A partial range cannot prove an off-page node's absence.
+    if (list.observation >= reading.observation && (covered.has(id) || !list.node_page.next_cursor)) continue
+    changes.set(id, reading)
+    if (reading.value) digests.add(reading.value.directory.digest)
+    else if (covered.has(id)) invalidated = true
   }
-  // A list only reads delivery for its own digest. Keep the independent
-  // reading for every other directory still displayed by a retained node.
-  const delivery = new Map(next.delivery)
-  const prior = cache.delivery.get(list.directory.digest)
-  if (prior && prior.order > list.order) delivery.set(list.directory.digest, prior)
-  for (const { value } of next.changes.values()) {
-    if (!value || delivery.has(value.directory.digest)) continue
-    const reading = cache.delivery.get(value.directory.digest)
-    if (reading) delivery.set(value.directory.digest, reading)
-  }
-  return { ...next, delivery }
-}
-
-function retain(cache: FleetCache, id: string, sample: CachedSample): FleetCache {
-  const { list } = cache
-  const { value } = sample
-  const changed = value && 'node' in value
-    ? compareDirectory(value.directory, list.directory) > 0
-    : !!fromList(list, id)
-  return {
-    ...cache,
-    changes: new Map(cache.changes).set(id, sample),
-    invalidated: cache.invalidated || changed,
-  }
-}
-
-function supersededByList(list: FleetSnapshot, id: string, directory: DirectoryRevision) {
-  if (list.node_page.next_cursor) return false
-  const revision = compareDirectory(list.directory, directory)
-  return revision > 0 || (revision === 0 && !fromList(list, id))
-}
-
-function observe(cache: FleetCache, id: string, sample: Observation | NodeReceipt): FleetCache {
-  const { value, order, receivedAt } = sample
-  const current = observation(cache, id)
-  const ignoreMissingThrough = 'confirmedOrder' in sample ? sample.confirmedOrder : order
-  const incoming = { value, order, receivedAt, ignoreMissingThrough }
-  // A complete list can still rule out a delayed receipt after a removal
-  // has been retired. A bare not-found response cannot replace that proof.
-  if (!current?.value && value && supersededByList(cache.list, id, value.directory)) return cache
-  if (!value && current?.value && 'removed' in current.value) return cache
-  if (!value && !current && order <= cache.list.order) return cache
-  const selected = current ? reconcile(current, incoming) : incoming
-  // A losing write can confirm the operation but cannot refresh its stale
-  // delivery status. Reads of the same digest remain independent of policy.
-  const staleWrite = 'confirmedOrder' in sample && selected.order !== order
-  const next = !staleWrite && value && value.directory.digest === selected.value?.directory.digest
-    ? observeDelivery(cache, value.directory, order) : cache
-  return selected === current ? next : retain(next, id, selected)
-}
-
-export function nodeObserved(cache: FleetCache, id: string, sample: Observation): FleetCache {
-  return observe(cache, id, sample)
-}
-
-export function committed(cache: FleetCache, command: NodeReceipt): FleetCache {
-  const { value } = command
-  const id = 'removed' in value ? value.removed : value.node.spec.node_key
-  return observe(cache, id, command)
+  const delivery = new Map([...cache.delivery].filter(([digest]) => digests.has(digest)))
+  return { list, head: cache.head, changes, delivery, invalidated }
 }
 
 // Only rows backed by a newer observation change. Keep the overview's own
@@ -228,7 +121,7 @@ export function visibleFleet(cache: FleetCache) {
   const listed = new Set(list.directory.keys)
   for (const [id, { value }] of changes) {
     if (list.node_page.next_cursor && !entries.has(id)) continue
-    if (value && 'node' in value) entries.set(id, value.node)
+    if (value) entries.set(id, value.node)
     else entries.delete(id)
     if (value?.directory.listed) listed.add(id)
     else listed.delete(id)

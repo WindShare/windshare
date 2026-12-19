@@ -177,7 +177,8 @@ test('the local Worker preserves account and node policy across signed reports a
   const encodedNodeKey = Buffer.from(node).toString('base64url');
   await call(nodesEndpoint, undefined, { method: 'GET', status: 403 });
   const { value: fleet } = await call(nodesEndpoint, undefined, adminGet);
-  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'activity', 'daily_relay_usage', 'directory', 'entries', 'next_cursor']);
+  assert.deepEqual(Object.keys(fleet).sort(), ['account_count', 'activity', 'daily_relay_usage', 'directory', 'entries', 'next_cursor', 'observation']);
+  assert.ok(fleet.observation > consoleState.observation);
   assert.equal(fleet.daily_relay_usage.length, 7);
   assert.ok(fleet.daily_relay_usage.every(row => row.accounts === 0 && row.bytes === '0'));
   assert.equal(fleet.activity.accounts_created, 1, 'a registration retry must not count twice');
@@ -198,7 +199,8 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.deepEqual(fleet.entries.find(entry => entry.spec.node_key === encodedNodeKey).report.load, initialLoad);
   const nodeDetail = nodesEndpoint + '/' + encodedNodeKey;
   await call(nodeDetail, undefined, { method: 'GET', status: 403 });
-  const { value: { node: inspected, directory } } = await call(nodeDetail, undefined, adminGet);
+  const { value: { node: inspected, directory, observation } } = await call(nodeDetail, undefined, adminGet);
+  assert.ok(observation > fleet.observation);
   assert.equal(directory.digest, fleet.directory.digest);
   assert.equal(policy.directory.digest, directory.digest);
   assert.equal(directory.listed, true);
@@ -225,6 +227,8 @@ test('the local Worker preserves account and node policy across signed reports a
   const { value: missingNode } = await call(nodesEndpoint + '/' + Buffer.from(randomBytes(32)).toString('base64url'),
     undefined, { ...adminGet, status: 404 });
   assert.equal(missingNode.kind, 'node_not_found');
+  assert.ok(nextNodes.observation > observation);
+  assert.ok(missingNode.observation > nextNodes.observation);
   const allowance = initial.entitlements[0].entitlement;
   const day = Math.floor(batch.created_at / 86400);
   const report = {
