@@ -3,6 +3,7 @@ import { nodeHealth, servesRelay, summarizeNodes, type FleetSummary, type NodeIs
 import { FleetOverview, NodeFilters, NodeIssues } from './fleet/overview'
 import { useMonitor } from './fleet/use-monitor'
 import { FleetControls } from './fleet/operations'
+import { DeliveryStatus } from './fleet/service'
 import { MissingMetric, NodeEgress } from './fleet/metrics'
 import { useAction, useResource } from '../ui/activity'
 import { message } from '../ui/locale'
@@ -12,7 +13,7 @@ import { networkCopy } from './locales'
 import { BackLink, Badge, Bytes, DateStamp, EmptyState, Notice, ReadError } from '../ui/layout'
 import { Icon } from '../ui/Icon'
 import type { AuthorityClient } from './api'
-import type { LoadReport, NodeBuild, NodeDetails, NodeSpec, NodeState, PoolLoad, PolicyChange, PublicConnectionLoad, Publication, ReceivedSnapshot, RelayNode } from './model'
+import type { DirectoryRevision, LoadReport, NodeBuild, NodeSnapshot, NodeSpec, NodeState, PoolLoad, PolicyChange, PublicConnectionLoad, Publication, ReceivedSnapshot, RelayNode } from './model'
 
 type BadgeTone = 'neutral' | 'good' | 'warning' | 'info'
 
@@ -93,7 +94,7 @@ function RelayPolicyCell({ node }: { node: RelayNode }) {
     <small>{servesRelay(node) ? `${access} · v${node.version}` : `v${node.version}`}</small></>
 }
 
-function DirectoryStatus({ directory, listed, state }: { directory: Publication; listed: boolean; state: NodeState }) {
+function DirectoryStatus({ directory, listed, state }: { directory: DirectoryRevision; listed: boolean; state: NodeState }) {
   const t = useCopy(networkCopy)
   const version = listed ? t.directoryVersion(directory.generation, directory.serial) : t.notListed
   return <><Badge tone={STATE_TONES[state]}>{t.states[state]}</Badge>
@@ -133,7 +134,7 @@ function NodeTable({ rows, directory }: { rows: FleetSummary['rows']; directory:
   </div>
 }
 
-type NodeActions = { refresh: () => Promise<void>; api: AuthorityClient; saved: (node: NodeDetails) => void }
+type NodeActions = { refresh: () => Promise<void>; api: AuthorityClient; saved: (next: NodeSnapshot) => void }
 
 export function Nodes({ snapshot, detail, stale, loading, loadMore }: {
   snapshot: ReceivedSnapshot; detail?: NodeActions & { id: string; revision: number }
@@ -147,8 +148,9 @@ export function Nodes({ snapshot, detail, stale, loading, loadMore }: {
   const [selected, select] = useState<NodeIssue | null>(null)
   if (detail) {
     const cached = nodes.find(entry => entry.spec.node_key === detail.id)
-    const actions = { ...detail, directory, refreshing: loading }
-    return cached ? <NodeDetail key={detail.id} node={cached} {...actions} />
+    const actions = { ...detail, refreshing: loading }
+    return cached ? <NodeDetail key={detail.id} node={cached}
+      directory={{ ...directory, listed: directory.keys.includes(detail.id) }} {...actions} />
       : <LookupNode key={detail.id + ':' + detail.revision} {...actions} />
   }
   const summary = summarizeNodes(nodes, directory.keys)
@@ -174,21 +176,21 @@ export function Nodes({ snapshot, detail, stale, loading, loadMore }: {
   </div>
 }
 
-type NodeDetailActions = NodeActions & { directory: Publication; refreshing: boolean }
+type NodeDetailActions = NodeActions & { refreshing: boolean }
 
-function LookupNode({ id, api, directory, saved, refresh, refreshing }: NodeDetailActions & { id: string }) {
+function LookupNode({ id, api, saved, refresh, refreshing }: NodeDetailActions & { id: string }) {
   const t = useCopy(networkCopy)
   const read = useCallback((signal: AbortSignal) => api.node(id, signal), [api, id])
   const resource = useResource(read)
-  const node = resource.value
-  if (node) return <NodeDetail node={node} api={api} directory={directory} refreshing={refreshing} refresh={refresh} saved={next => {
+  const snapshot = resource.value
+  if (snapshot) return <NodeDetail {...snapshot} api={api} refreshing={refreshing} refresh={refresh} saved={next => {
     resource.update(() => next)
     saved(next)
   }} />
   return <div className="view"><BackLink href="#nodes">{t.backToNodes}</BackLink><h1>{t.nodeDetails}</h1>
     <ReadError error={resource.error} retry={resource.retry} />
     {resource.busy && <p className="resource-loading" role="status"><Icon name="loader" />{t.loadingNode}</p>}
-    {node === null && <div className="panel"><EmptyState icon="server" title={t.nodeNotFound} /></div>}
+    {snapshot === null && <div className="panel"><EmptyState icon="server" title={t.nodeNotFound} /></div>}
   </div>
 }
 
@@ -203,7 +205,7 @@ function NodeSpecFacts({ spec }: { spec: NodeSpec }) {
   </>
 }
 
-function NodeDetail({ node, directory, api, saved, refresh, refreshing }: NodeDetailActions & { node: NodeDetails }) {
+function NodeDetail({ node, directory, api, saved, refresh, refreshing }: NodeDetailActions & NodeSnapshot) {
   const { report, spec } = node
   const t = useCopy(networkCopy)
   const action = useAction()
@@ -212,8 +214,8 @@ function NodeDetail({ node, directory, api, saved, refresh, refreshing }: NodeDe
     source: node, enabled: !refreshing && !action.busy,
     read: signal => api.node(id, signal),
     accept: next => {
-      // A removed or relisted node also invalidates its cached directory entry.
-      if (!next || next.state !== node.state) void refresh()
+      // A new revision can change other entries too. Only merge delivery for the same head.
+      if (!next || next.directory.digest !== directory.digest || next.node.state !== node.state) void refresh()
       else saved(next)
     },
   })
@@ -222,7 +224,7 @@ function NodeDetail({ node, directory, api, saved, refresh, refreshing }: NodeDe
   const relayPolicy = relayPolicyStatus(node, t)
   function change(change: PolicyChange) {
     void action.run(async () => {
-      saved(await api.policy(node.key, change))
+      saved({ node: await api.policy(node.key, change), directory })
       return message(networkCopy, 'nodePolicySaved')
     })
   }
@@ -232,7 +234,10 @@ function NodeDetail({ node, directory, api, saved, refresh, refreshing }: NodeDe
     <div className="node-detail-grid"><section className="panel padded"><h2>{t.nodeDetails}</h2>
       <dl className="facts"><NodeSpecFacts spec={spec} />
         <dt>{t.region}</dt><dd>{spec.region}</dd><dt>{t.zone}</dt><dd>{t.zones[spec.zone]}</dd><dt>{t.publicKey}</dt><dd><code>{id}</code></dd>
-        <dt>{t.directory}</dt><dd><DirectoryStatus directory={directory} listed={directory.keys.includes(id)} state={node.state} /></dd>
+        <dt>{t.directory}</dt><dd>
+          <DirectoryStatus directory={directory} listed={directory.listed} state={node.state} />
+          <DeliveryStatus delivery={directory.kv_delivery} />
+        </dd>
         <dt>{t.lastReport}</dt><dd><Latest report={report} issues={issues.filter(issue => issue !== 'recentRefusals')} /></dd>
         {hasRelay && <>
           <dt>{t.averageEgress}</dt><dd><NodeEgress egress={egress} /></dd>

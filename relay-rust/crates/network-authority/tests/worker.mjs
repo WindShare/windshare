@@ -176,7 +176,10 @@ test('the local Worker preserves account and node policy across signed reports a
   assert.deepEqual(fleet.entries.find(entry => entry.spec.node_key === encodedNodeKey).report.load, initialLoad);
   const nodeDetail = nodesEndpoint + '/' + encodedNodeKey;
   await call(nodeDetail, undefined, { method: 'GET', status: 403 });
-  const { value: inspected } = await call(nodeDetail, undefined, adminGet);
+  const { value: { node: inspected, directory } } = await call(nodeDetail, undefined, adminGet);
+  assert.equal(directory.digest, fleet.directory.digest);
+  assert.equal(directory.listed, true);
+  assert.deepEqual(directory.kv_delivery, fleet.directory.kv_delivery);
   assert.deepEqual(inspected.key, node);
   assert.equal(inspected.version, existing.version);
   assert.deepEqual(inspected.report.build, build);
@@ -217,7 +220,7 @@ test('the local Worker preserves account and node policy across signed reports a
   });
   assert.equal(lookup.kind, 'entitlements');
   assert.equal(lookup.entitlements[0].entitlement.remaining_priority_seconds, allowance.remaining_priority_seconds - 2);
-  assert.deepEqual((await call(nodeDetail, undefined, adminGet)).value.report, reenrolled.report);
+  assert.deepEqual((await call(nodeDetail, undefined, adminGet)).value.node.report, reenrolled.report);
   const afterFirst = await status();
   assert.equal(afterFirst.acknowledged_seq, 1);
   const remaining = afterFirst.entitlements[0].entitlement.remaining_bytes;

@@ -3,7 +3,7 @@ import { networkCopy } from './locales'
 import { request, RequestError, type FaultMessage } from '../ui/request'
 import { decode, encode } from './identity'
 import { derivePasswordVerifier, isValidLoginPassword, isValidNewPassword, normalizeUsername } from './auth/password'
-import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
+import type { AccountDetails, AccountPage, AccountSummary, Blocks, CommunitySnapshot, Discovery, Enrollment, MilestoneReview, NodeDetails, NodePage, NodeSnapshot, Overview, FleetAction, PolicyChange, PolicySnapshot, SettingsChanges, Snapshot, Target } from './model'
 
 function nodeHttpStatus(fault: Readonly<Record<string, unknown>>): Message {
   const status = typeof fault.status === 'number' && Number.isInteger(fault.status) ? fault.status : null
@@ -87,7 +87,7 @@ export class AuthorityClient {
   node = async (id: string, signal: AbortSignal) => {
     if (!decode(id, 'node')) return null
     try {
-      return await this.read<NodeDetails>('nodes/' + encodeURIComponent(id.trim()), signal)
+      return await this.read<NodeSnapshot>('nodes/' + encodeURIComponent(id.trim()), signal)
     } catch (error) {
       if (error instanceof RequestError && error.code === 'node_not_found') return null
       throw error

@@ -16,7 +16,7 @@ function errorRate({ requests, server_errors }: Activity['total'], locale: strin
   return tiny ? '<' + percent : percent
 }
 
-function DeliveryStatus({ delivery }: { delivery: Delivery }) {
+export function DeliveryStatus({ delivery }: { delivery: Delivery }) {
   const t = useCopy(networkCopy)
   if (delivery.state === 'delivered') return null
   if (delivery.state === 'pending') return <Badge>{t.kvSyncPending}</Badge>

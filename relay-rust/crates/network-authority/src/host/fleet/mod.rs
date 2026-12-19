@@ -12,7 +12,7 @@ use super::{
 use crate::{
     Authority, Environment, Fault,
     fleet::{
-        publication::{KV_KEY, Publication, Publisher, Release},
+        publication::{KV_KEY, Publication, Publisher, Release, Revision},
         topology::Spec,
     },
 };
@@ -100,15 +100,29 @@ fn signer(env: &Env) -> Result<Publisher> {
     )
 }
 type Service = Authority<Database, WorkerEnvironment>;
+fn console_revision(authority: &mut Service, env: &Env) -> Result<(Revision, reconcile::Delivery)> {
+    let revision = directory(&mut authority.store, env)?.revision()?;
+    let delivery = reconcile::console_delivery(&authority.store, &revision.digest);
+    Ok((revision, delivery))
+}
+
+pub(super) fn node_directory(authority: &mut Service, env: &Env, key: &str) -> Result<Value> {
+    // A detail refresh only needs this node's membership, even in a large fleet.
+    let (revision, delivery) = console_revision(authority, env)?;
+    Ok(json!({
+        "generation": revision.generation,
+        "serial": revision.serial,
+        "digest": revision.digest,
+        "listed": revision.keys.iter().any(|listed| listed == key),
+        "kv_delivery": delivery,
+    }))
+}
+
 pub(super) fn console(authority: &mut Service, env: &Env) -> Result<Value> {
-    let publication = directory(&mut authority.store, env)?;
-    let revision = publication.revision()?;
+    let (revision, delivery) = console_revision(authority, env)?;
     let now = authority.environment.now();
     let mut value = serde_json::to_value(&revision)?;
-    value["kv_delivery"] = json!(reconcile::console_delivery(
-        &authority.store,
-        &revision.digest
-    ));
+    value["kv_delivery"] = json!(delivery);
     value["validity"] = json!(revision.validity(i64::try_from(now)?));
     let ticket_expiry = authority.signing.generation.expires_at;
     let alert_time = now + EXPIRY_ALERT_SECONDS;

@@ -138,14 +138,20 @@ export type Delivery =
   | { state: 'pending' }
   | { state: 'unavailable' }
   | { state: 'retry_available' | 'retries_exhausted'; failed_attempts: number }
-export interface Publication {
+export interface DirectoryRevision {
   generation: number
   serial: number
+  digest: string
+  kv_delivery: Delivery
+}
+export interface NodeSnapshot {
+  node: NodeDetails
+  directory: DirectoryRevision & { listed: boolean }
+}
+export interface Publication extends DirectoryRevision {
   expires: number
   validity: 'current' | 'expiring' | 'expired'
   keys: string[]
-  digest: string
-  kv_delivery: Delivery
   expiring_certificates: { ticket: number | null; directory: number | null }
   setup?: NodeSetup
 }

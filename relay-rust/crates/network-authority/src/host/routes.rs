@@ -331,7 +331,10 @@ fn admin_routes(
         }
         (Method::Get, path) if path.starts_with("/v1/admin/nodes/") => {
             let key = node_key(&path["/v1/admin/nodes/".len()..])?;
-            serde_json::to_value(authority.node_by_key(&session, &key)?)?
+            let details = authority.node_by_key(&session, &key)?;
+            let directory =
+                super::fleet::node_directory(authority, &env, &details.node.spec.node_key)?;
+            serde_json::json!({ "node": details, "directory": directory })
         }
         (Method::Put, "/v1/admin/nodes/policy") => {
             let update = parse::<NodePolicyRequest>(bytes)?;

@@ -1,6 +1,6 @@
 import type { useResource } from '../../ui/activity'
 import type { AuthorityClient } from '../api'
-import type { NodeDetails, ReceivedSnapshot } from '../model'
+import type { NodeDetails, NodeSnapshot, ReceivedSnapshot } from '../model'
 import { mergeNodeEntries, readFleet } from './read'
 import { useMonitor } from './use-monitor'
 
@@ -29,20 +29,26 @@ export function useFleet(api: AuthorityClient, snapshot: ReceivedSnapshot, resou
     }, (_, next) => next)
   }
 
-  function updateEntries(merge: (entries: NodeDetails[]) => NodeDetails[]) {
-    resource.update(current => current && { ...current, node_page: {
-      ...current.node_page, entries: merge(current.node_page.entries),
-    } })
-  }
-
-  function saved(next: NodeDetails) {
-    // A direct node URL can point outside the loaded range.
-    updateEntries(entries => entries.map(entry =>
-      entry.spec.node_key === next.spec.node_key && next.version >= entry.version ? next : entry))
+  function saved({ node, directory }: NodeSnapshot) {
+    resource.update(current => {
+      if (!current || current.directory.digest !== directory.digest) return current
+      // A direct node URL can point outside the loaded range. Its delivery
+      // observation still applies, but the rest of the fleet hasn't been sampled.
+      const entries = current.node_page.entries.map(entry =>
+        entry.spec.node_key === node.spec.node_key && node.version >= entry.version ? node : entry)
+      // A policy save can finish after a manual refresh of the same revision.
+      // Its node version is still useful, but its delivery observation is older.
+      const publication = current.directory === snapshot.directory
+        ? { ...current.directory, kv_delivery: directory.kv_delivery }
+        : current.directory
+      return { ...current, directory: publication, node_page: { ...current.node_page, entries } }
+    })
   }
 
   function enrolled(next: NodeDetails) {
-    updateEntries(entries => mergeNodeEntries(entries, [next]))
+    resource.update(current => current && { ...current, node_page: {
+      ...current.node_page, entries: mergeNodeEntries(current.node_page.entries, [next]),
+    } })
   }
 
   return { ...observation, reload, loadMore, saved, enrolled }

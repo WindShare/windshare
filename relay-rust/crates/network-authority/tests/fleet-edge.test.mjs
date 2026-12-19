@@ -325,6 +325,10 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   const getAlarm = async () => (await (await authority.fetch('https://authority/__test/alarm')).json()).alarm;
   const directory = async () => (await call('/v1/admin/console', undefined, { method: 'GET', adminAuth: true })).value.directory;
 
+  const detail = async () => (
+    await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true })
+  ).value;
+
   // Keep enroll -> manage adjacent so the second mutation lands inside the 2 s KV write cooldown.
   const enrolled = (await call('/v1/admin/nodes', enrollment, { adminAuth: true })).value;
   assert.equal(enrolled.state, 'canary');
@@ -341,11 +345,24 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.deepEqual(updated.kv_delivery, { state: 'pending' });
   assert.equal(directoryDigest(JSON.parse(await kv.get(KV_DIRECTORY_KEY))), head.digest);
   assert.ok((await getAlarm()) !== null, 'write cooldown must arm a DO alarm for the deferred KV update');
+
+  // A listing can commit before it reaches the mirror. Detail polls must keep
+  // that revision visible through a ledger outage and subsequent delivery.
+  await authority.fetch('https://authority/__test/alarm-faults', { method: 'POST', body: JSON.stringify({ deliverySql: 1 }) });
+  const unavailable = await detail();
+  assert.equal(unavailable.node.state, 'active');
+  assert.deepEqual(unavailable.directory, {
+    generation: updated.generation, serial: updated.serial, digest: updated.digest,
+    listed: true, kv_delivery: { state: 'unavailable' },
+  });
+  assert.deepEqual((await detail()).directory, { ...unavailable.directory, kv_delivery: updated.kv_delivery });
   await authority.fetch('https://authority/__test/age-delivery', { method: 'POST', body: JSON.stringify({ ms: 120_000 }) });
   const alarmResponse = await authority.fetch('https://authority/__test/run-alarm', { method: 'POST' });
   assert.equal(alarmResponse.status, 200);
   assert.equal(directoryDigest(JSON.parse(await kv.get(KV_DIRECTORY_KEY))), updated.digest);
-  assert.equal((await directory()).kv_delivery.state, 'delivered');
+  const delivered = (await directory()).kv_delivery;
+  assert.equal(delivered.state, 'delivered');
+  assert.deepEqual((await detail()).directory, { ...unavailable.directory, kv_delivery: delivered });
   assert.equal(await getAlarm(), null, 'flushed KV update must leave no DO alarm armed');
 
   const publicURL = 'https://localhost/.well-known/windshare-network';
@@ -446,9 +463,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
 
   // A transactionSync failure at commit must surface as 503 rather than returning 200
   // for an uncommitted write on both fleet and standard DO routes.
-  const drainedNode = (
-    await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true })
-  ).value;
+  const drainedSnapshot = await detail();
   await resetSqlWrites();
   await authority.fetch('https://authority/__test/tx-commit-fail', {
     method: 'POST',
@@ -456,8 +471,8 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   });
   await call('/v1/admin/nodes/manage', {
     node_key: enrollment.node_key,
-    expected_state: drainedNode.state,
-    expected_policy_version: drainedNode.version,
+    expected_state: drainedSnapshot.node.state,
+    expected_policy_version: drainedSnapshot.node.version,
     action: { kind: 'activate' },
   }, { adminAuth: true, status: 503 });
   const fleetRollbackWrites = await sqlWrites();
@@ -465,13 +480,26 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
     fleetRollbackWrites.queries > 0 && fleetRollbackWrites.rowsWritten > 0,
     `expected fleet mutation write before rollback, got ${JSON.stringify(fleetRollbackWrites)}`,
   );
-  assert.deepEqual(
-    (await call('/v1/admin/nodes/' + enrollment.node_key, undefined, { method: 'GET', adminAuth: true })).value,
-    drainedNode,
-  );
+  assert.deepEqual(await detail(), drainedSnapshot);
   assert.equal((await directory()).serial, drained.serial);
   assert.equal((await directory()).kv_delivery.state, 'delivered');
   assert.equal(await getAlarm(), null);
+
+  // Removal from the signed head is visible even when both reconciliation and the next read fail.
+  await authority.fetch('https://authority/__test/alarm-faults', { method: 'POST', body: JSON.stringify({ deliverySql: 2 }) });
+  await call('/v1/admin/nodes/manage', {
+    node_key: enrollment.node_key,
+    expected_state: drainedSnapshot.node.state,
+    expected_policy_version: drainedSnapshot.node.version,
+    action: { kind: 'disable', early_cutoff: true },
+  }, { adminAuth: true });
+  const disabled = await detail();
+  assert.equal(disabled.node.state, 'disabled');
+  assert.equal(disabled.directory.listed, false);
+  assert.equal(disabled.directory.serial, drained.serial + 1);
+  assert.deepEqual(disabled.directory.kv_delivery, { state: 'unavailable' });
+  assert.equal(directoryDigest(JSON.parse(await kv.get(KV_DIRECTORY_KEY))), drained.digest);
+  assert.deepEqual((await detail()).directory.kv_delivery, { state: 'pending' });
 
   await resetSqlWrites();
   await authority.fetch('https://authority/__test/tx-commit-fail', {
