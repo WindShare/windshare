@@ -88,6 +88,10 @@ func TestReceiveDownloadDeduplicatesRunningAndPausedTransfers(t *testing.T) {
 	activeSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferDownloading
 	})
+	firstAttempt := activeSnap.Receives[0].Attempt
+	if firstAttempt == 0 {
+		t.Fatal("live transfer is missing its attempt")
+	}
 	if activeSnap.Receives[0].TargetPath != "report.pdf" {
 		t.Fatalf("expected target_path report.pdf, got %q", activeSnap.Receives[0].TargetPath)
 	}
@@ -102,6 +106,9 @@ func TestReceiveDownloadDeduplicatesRunningAndPausedTransfers(t *testing.T) {
 	mu.Lock()
 	runningCount := len(requests)
 	mu.Unlock()
+	if got := app.snapshot().Receives[0].Attempt; got != firstAttempt {
+		t.Fatalf("joining the running download changed attempt from %d to %d", firstAttempt, got)
+	}
 	if runningCount != 1 || len(app.snapshot().Receives) != 1 {
 		t.Fatalf("duplicate running trigger spawned extra task: requests=%d receives=%d", runningCount, len(app.snapshot().Receives))
 	}
@@ -127,6 +134,9 @@ func TestReceiveDownloadDeduplicatesRunningAndPausedTransfers(t *testing.T) {
 		defer mu.Unlock()
 		return len(requests) == 2 && len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferDownloading
 	})
+	if got := resumedSnap.Receives[0].Attempt; got != firstAttempt+1 {
+		t.Fatalf("resuming should advance the attempt once, got %d after %d", got, firstAttempt)
+	}
 	if resumedSnap.Receives[0].OperationID != "dl-1" {
 		t.Fatalf("expected in-place resume of dl-1, got %q", resumedSnap.Receives[0].OperationID)
 	}

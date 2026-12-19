@@ -200,6 +200,7 @@ const (
 )
 
 type ReceiveView struct {
+	Attempt              uint64                   `json:"attempt,omitempty"`
 	DiscardPrompt        *DiscardPrompt           `json:"discard_prompt,omitempty"`
 	OperationID          string                   `json:"operation_id"`
 	ReceiveOperationID   string                   `json:"receive_operation_id,omitempty"`

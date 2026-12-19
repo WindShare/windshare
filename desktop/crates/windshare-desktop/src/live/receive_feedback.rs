@@ -26,16 +26,19 @@ fn transfer_notice(
     accepted: bool,
 ) -> Option<TransferNotice> {
     let was_active = prior.is_some_and(ReceiveTransfer::is_active);
-    if transfer.retained || transfer.external_running {
+    // A refused discard restores the previous terminal state while the user
+    // reviews the prompt. That state is not the outcome of a new download.
+    if transfer.retained || transfer.external_running || transfer.discard_prompt.is_some() {
         return None;
     }
     if transfer.is_active() {
         return (accepted && !was_active && transfer.state != ReceiveTransferState::Pausing)
             .then_some(TransferNotice::Started);
     }
-    // A small transfer can finish before the observer gets its first active snapshot.
-    // A replay acknowledging unchanged history must not re-announce it.
-    if !was_active && (!accepted || prior.is_some_and(|old| old.state == transfer.state)) {
+    // A retry can settle between snapshots, even back into the same failure.
+    // A receipt for a row we already saw never re-announces that attempt.
+    let new_attempt = prior.map_or(accepted, |old| transfer.attempt > old.attempt);
+    if !was_active && !new_attempt {
         return None;
     }
     match transfer.state {
@@ -84,9 +87,6 @@ impl Desktop {
             ) else {
                 continue;
             };
-            if notice == TransferNotice::Completed {
-                self.last_completed_receive_path = Some(transfer.reveal_target().to_owned());
-            }
             if self.page == Page::Transfers {
                 continue;
             }
@@ -121,11 +121,15 @@ impl Desktop {
                 continue;
             }
             match notice {
-                TransferNotice::Completed => self.notify_with_action(
-                    Text::DownloadCompletedToast,
-                    Some((Text::OpenFolder, Icon::Folder, Action::RevealLastReceived)),
-                    cx,
-                ),
+                TransferNotice::Completed => {
+                    // An inline completion must not retarget an existing toast.
+                    self.last_completed_receive_path = Some(transfer.reveal_target().to_owned());
+                    self.notify_with_action(
+                        Text::DownloadCompletedToast,
+                        Some((Text::OpenFolder, Icon::Folder, Action::RevealLastReceived)),
+                        cx,
+                    );
+                }
                 TransferNotice::Partial => {
                     self.notify_transfer_action(Text::DownloadPartialToast, cx);
                 }

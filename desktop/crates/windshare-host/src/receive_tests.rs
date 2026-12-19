@@ -46,6 +46,7 @@ fn paused_transfer(operation_id: &str, share_instance: &str, target_path: &str) 
         destination: "/tmp/file.bin".into(),
         destination_root: "/tmp".into(),
         destination_adjusted: false,
+        attempt: 1,
         created_at_ms: 0,
         state: ReceiveTransferState::Paused,
         content_path: None,

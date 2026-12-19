@@ -404,6 +404,9 @@ pub enum ReceiveCheckpointProgress {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveTransfer {
     pub operation_id: String,
+    /// Increments for each real launch on this row. Retained inventory has no local attempt.
+    #[serde(default)]
+    pub attempt: u64,
     #[serde(default)]
     pub receive_operation_id: String,
     #[serde(default)]

@@ -106,6 +106,28 @@ impl Language {
         }
     }
 
+    pub fn command_failure(
+        self,
+        action: &windshare_host::HostAction,
+        failure: &windshare_host::Failure,
+        count: usize,
+    ) -> String {
+        let detail = self.failure_message(failure);
+        if matches!(action, windshare_host::HostAction::Download { .. }) {
+            return match (self, count) {
+                (Self::English, 1) => format!("Download didn’t start. {detail}"),
+                (Self::SimplifiedChinese, 1) => format!("下载未启动。{detail}"),
+                (Self::English, _) => format!("{count} downloads didn’t start. {detail}"),
+                (Self::SimplifiedChinese, _) => format!("{count} 项下载未启动。{detail}"),
+            };
+        }
+        match (self, count) {
+            (_, 1) => detail,
+            (Self::English, _) => format!("{count} operations failed. {detail}"),
+            (Self::SimplifiedChinese, _) => format!("{count} 项操作失败。{detail}"),
+        }
+    }
+
     pub fn error_message(self, error: &ErrorMessage) -> String {
         match error {
             ErrorMessage::SelectionUrl(error) => self.selection_url_error(*error).to_owned(),
@@ -115,18 +137,6 @@ impl Language {
             ErrorMessage::Submission(error) => self.submission_error(*error).to_owned(),
             ErrorMessage::Repeat(error) => self.repeat_error(*error).to_owned(),
             ErrorMessage::Text(text) => self.text(*text).to_owned(),
-            ErrorMessage::Host(failures) => {
-                let Some((_, failure)) = failures.last() else {
-                    return String::new();
-                };
-                let detail = self.failure_message(failure);
-                let count = failures.len();
-                match (self, count) {
-                    (_, 1) => detail,
-                    (Self::English, _) => format!("{count} operations failed. {detail}"),
-                    (Self::SimplifiedChinese, _) => format!("{count} 项操作失败。{detail}"),
-                }
-            }
             ErrorMessage::Raw(message) => message.clone(),
         }
     }

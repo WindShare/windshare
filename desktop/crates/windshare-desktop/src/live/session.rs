@@ -29,7 +29,7 @@ pub struct PreviewRuntime {
     pub account: AccountView,
 }
 
-fn share_operation_id(shares: &[crate::model::Share], id: usize) -> Option<&str> {
+pub(super) fn share_operation_id(shares: &[crate::model::Share], id: usize) -> Option<&str> {
     shares
         .iter()
         .find(|share| share.id == id)
@@ -354,17 +354,16 @@ impl Desktop {
         cx.notify();
     }
 
-    pub fn refresh_retained_receives(&self, cx: &mut Context<Self>) {
+    pub fn refresh_retained_receives(&self, cx: &mut Context<Self>) -> bool {
         let Runtime::Native(session) = &self.runtime else {
-            return;
+            return false;
         };
         let Some(destination) = retained_destination_path("runtime", cx) else {
-            return;
+            return false;
         };
-        let host = session.host.clone();
-        host.update(cx, |store, cx| {
-            store.receive_refresh_retained(destination, cx);
-        });
+        session.host.update(cx, |store, cx| {
+            store.receive_refresh_retained(destination, cx)
+        })
     }
 
     fn should_close_unblocked_account_overlay(

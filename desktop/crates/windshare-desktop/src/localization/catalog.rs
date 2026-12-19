@@ -511,6 +511,7 @@ messages! {
     ShareEndedDetail => ("The sender stopped sharing these files.", "分享者已停止分享。"),
     ConnectionFailed => ("Could not connect to share", "无法连接到分享"),
     DirectoryLoadFailed => ("Couldn’t load this folder.", "无法加载该文件夹。"),
+    RetainedScanRequested => ("Requested another check for unfinished downloads", "已请求重新检查未完成的下载"),
     DownloadStartedToast => ("Download started", "已开始下载"),
     DownloadCompletedToast => ("Download complete", "下载完成"),
     DownloadFailedToast => ("Download failed", "下载失败"),

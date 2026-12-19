@@ -185,6 +185,7 @@ impl Desktop {
             .presentations
             .entry(operation_id.into())
             .or_insert_with(|| ShareRun::new(id, Instant::now(), perch, animation));
+        self.feedback.focus_share(Some(operation_id));
         self.clear_error_for(ErrorScope::Share, "share_presented", cx);
         self.link_disclosure = LinkDisclosure::Summary;
         self.navigate(Page::Share, window, cx);

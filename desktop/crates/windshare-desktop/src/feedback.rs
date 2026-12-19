@@ -52,7 +52,6 @@ pub enum ErrorMessage {
     IntentValidation(windshare_activation::IntentValidationError),
     Submission(SubmissionError),
     Repeat(windshare_host::RepeatError),
-    Host(Vec<(windshare_host::HostAction, Box<windshare_host::Failure>)>),
     Text(Text),
     Raw(String),
 }
@@ -64,14 +63,13 @@ impl ErrorMessage {
             Self::IntentValidation(error) => Some(error.reason()),
             Self::Submission(error) => Some(error.reason()),
             Self::Repeat(error) => Some(error.reason()),
-            Self::Host(_) | Self::Text(_) | Self::Raw(_) => None,
+            Self::Text(_) | Self::Raw(_) => None,
         }
     }
 
     fn is_empty(&self) -> bool {
         match self {
             Self::Raw(message) => message.trim().is_empty(),
-            Self::Host(failures) => failures.is_empty(),
             Self::SelectionUrl(_)
             | Self::IntentValidation(_)
             | Self::Submission(_)
@@ -130,7 +128,6 @@ impl From<crate::live::ActivationError> for ErrorMessage {
 /// page navigation and recovery actions clear only matching stale errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorScope {
-    Host,
     Share,
     DownloadDirectory,
     ReceiveSelection,
@@ -149,8 +146,7 @@ impl ErrorScope {
             return true;
         }
         match self {
-            Self::Host
-            | Self::Share
+            Self::Share
             | Self::ReceiveSelection
             | Self::ClipboardPaste
             | Self::OpenDownloadDirectory
@@ -174,22 +170,23 @@ pub struct ErrorAlert {
 pub struct ShellFeedback {
     next_sequence: usize,
     toast: Option<Toast>,
-    error: Option<ErrorAlert>,
+    local_error: Option<ErrorAlert>,
+    host_failures: Vec<host::HostFailure>,
     muted_refreshes: BTreeSet<RefreshSource>,
 }
 
 impl ShellFeedback {
     #[cfg(test)]
     pub const fn is_empty(&self) -> bool {
-        self.toast.is_none() && self.error.is_none()
+        self.toast.is_none() && self.local_error.is_none() && self.host_failures.is_empty()
     }
 
     pub const fn toast(&self) -> Option<Toast> {
         self.toast
     }
 
-    pub const fn error(&self) -> Option<&ErrorAlert> {
-        self.error.as_ref()
+    const fn local_error(&self) -> Option<&ErrorAlert> {
+        self.local_error.as_ref()
     }
 
     pub const fn show_toast(
@@ -242,12 +239,15 @@ impl ShellFeedback {
         }
         self.next_sequence += 1;
         let id = self.next_sequence;
-        self.error = Some(ErrorAlert { id, scope, message });
+        self.local_error = Some(ErrorAlert { id, scope, message });
         Some(id)
     }
 
     pub fn dismiss_error(&mut self, id: usize) -> bool {
-        if self.error.as_ref().is_some_and(|current| current.id == id) {
+        if self
+            .visible_error()
+            .is_some_and(|current| current.id() == id)
+        {
             self.dismiss_active_error();
             true
         } else {
@@ -255,36 +255,25 @@ impl ShellFeedback {
         }
     }
 
-    pub fn dismiss_active_error(&mut self) -> Option<usize> {
-        let id = self.error.as_ref()?.id;
-        if let Some(ErrorAlert {
-            message: ErrorMessage::Host(failures),
-            ..
-        }) = &mut self.error
-            && failures.len() > 1
-        {
-            failures.pop();
-            self.renew_alert_id();
-        } else {
-            self.error = None;
-        }
-        Some(id)
-    }
-
     pub fn clear_error_for(&mut self, scope: ErrorScope) -> Option<usize> {
-        let alert = self.error.as_ref()?;
+        let alert = self.local_error.as_ref()?;
         if alert.scope != scope {
             return None;
         }
-        self.error.take().map(|cleared| cleared.id)
+        self.local_error.take().map(|cleared| cleared.id)
     }
 
     pub fn clear_error_on_navigate(&mut self, from: Page, to: Page) -> Option<(usize, ErrorScope)> {
-        let alert = self.error.as_ref()?;
+        if from != to {
+            self.leave_page(to);
+        }
+        let alert = self.local_error.as_ref()?;
         if alert.scope.survives_navigation(from, to) {
             return None;
         }
-        self.error.take().map(|cleared| (cleared.id, cleared.scope))
+        self.local_error
+            .take()
+            .map(|cleared| (cleared.id, cleared.scope))
     }
 }
 
@@ -332,7 +321,7 @@ impl Desktop {
         let Some(id) = self.feedback.show_error(scope, message) else {
             return;
         };
-        if let Some(alert) = self.feedback.error() {
+        if let Some(alert) = self.feedback.local_error() {
             let detail = Language::English.error_message(&alert.message);
             tracing::warn!(
                 event = "desktop.error_alert_shown",
@@ -533,6 +522,7 @@ impl Desktop {
         let has_action = toast.action.is_some();
         let symbol = match toast.message {
             Text::DownloadFailedToast | Text::DownloadPartialToast => Icon::Alert,
+            Text::RetainedScanRequested => Icon::Refresh,
             _ => Icon::Check,
         };
         let reduce_motion = cx.reduce_motion();
@@ -608,16 +598,16 @@ impl Desktop {
         theme: Theme,
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let alert = self.feedback.error()?;
+        let alert = self.feedback.visible_error()?;
         let locale = language(cx);
-        let id = alert.id;
+        let id = alert.id();
         let reveal_ms = if cx.reduce_motion() {
             1
         } else {
             FEEDBACK_REVEAL_MS
         };
         let message = theme
-            .label(locale.error_message(&alert.message), 14.)
+            .label(alert.message(locale), 14.)
             .line_height(px(ERROR_ALERT_LINE_HEIGHT))
             .text_color(Tone::Rose.text(theme))
             .min_w_0()

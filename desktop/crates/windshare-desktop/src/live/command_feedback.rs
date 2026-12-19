@@ -31,6 +31,16 @@ impl Desktop {
         if current.action_events.sequence() == previous.action_events.sequence() {
             return;
         }
+        // A reply for the previous share may arrive after the next one opens.
+        if self.page == Page::Share && self.overlays.is_empty() {
+            let focused = match self.share_flow {
+                crate::flow_state::ShareFlow::Running(run) => {
+                    super::session::share_operation_id(&self.shares, run.share_id)
+                }
+                crate::flow_state::ShareFlow::Choose => None,
+            };
+            self.feedback.focus_share(focused);
+        }
         for event in current
             .action_events
             .since(&previous.action_events)
@@ -137,7 +147,13 @@ impl Desktop {
                 Button::new("retry-retained-scan", locale.text(Text::Retry))
                     .style(ButtonStyle::Quiet)
                     .compact()
-                    .on_press(cx.listener(|this, (), _, cx| this.refresh_retained_receives(cx))),
+                    .on_press(cx.listener(|this, (), _, cx| {
+                        // Identical scan failures intentionally produce no new snapshot.
+                        // Acknowledge only the request and leave the last result in place.
+                        if this.refresh_retained_receives(cx) {
+                            this.notify(Text::RetainedScanRequested, cx);
+                        }
+                    })),
             )
             .child(
                 Button::new("dismiss-retained-scan", "")

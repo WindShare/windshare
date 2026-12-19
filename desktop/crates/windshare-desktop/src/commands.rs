@@ -81,6 +81,7 @@ impl Desktop {
                     self.choose_return_sequence += 1;
                 }
                 self.share_flow = ShareFlow::Choose;
+                self.feedback.focus_share(None);
                 self.clear_error_for(ErrorScope::Share, "new_share_started", cx);
                 self.navigate(Page::Share, window, cx);
             }

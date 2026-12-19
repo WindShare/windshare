@@ -108,6 +108,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	}
 	view := ReceiveView{
 		OperationID:          tr.id,
+		Attempt:              tr.attempt,
 		DiscardPrompt:        tr.discardPrompt,
 		SessionID:            tr.sessionID,
 		Retained:             tr.retainedOrigin,

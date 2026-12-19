@@ -176,7 +176,6 @@ impl Desktop {
         });
         if session_unavailable {
             self.receive_ui.clear_selection();
-            self.feedback.selection_edited();
         }
         if session_changed || location_changed || session_unavailable {
             self.clear_error_for(ErrorScope::ReceiveSelection, "receive_page_changed", cx);
@@ -413,14 +412,14 @@ impl Desktop {
             return;
         }
         self.clear_error_for(ErrorScope::ReceiveSelection, "selection_updated", cx);
-        self.feedback.selection_edited();
+        self.feedback.selection_edited(self.receive_ui.session_id());
         cx.notify();
     }
 
     pub(super) fn clear_receive_selection(&mut self, cx: &mut Context<Self>) {
         self.receive_ui.clear_selection();
         self.clear_error_for(ErrorScope::ReceiveSelection, "selection_cleared", cx);
-        self.feedback.selection_edited();
+        self.feedback.selection_edited(self.receive_ui.session_id());
         cx.notify();
     }
 

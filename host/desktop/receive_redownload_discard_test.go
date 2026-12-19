@@ -164,7 +164,7 @@ func TestReceiveRedownloadHaltsOnGenericDiscardFailureWithoutStrandingCheckpoint
 					},
 				},
 			})
-			waitSnapshotCondition(t, app, func(s Snapshot) bool {
+			initial := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				return len(s.Receives) == 1 && s.Receives[0].OperationID == "dl-rd-err" && s.Receives[0].CanRedownload
 			})
 
@@ -178,6 +178,9 @@ func TestReceiveRedownloadHaltsOnGenericDiscardFailureWithoutStrandingCheckpoint
 					s.Receives[0].CleanupError.Code == receiveDiscardFailedCode
 			})
 			rx := snap.Receives[0]
+			if rx.Attempt != initial.Receives[0].Attempt+1 {
+				t.Fatalf("pre-launch discard failure did not advance attempt: %d", rx.Attempt)
+			}
 			if rx.State != tc.wantState {
 				t.Fatalf("state after discard error = %q, want %q (view=%+v)", rx.State, tc.wantState, rx)
 			}
@@ -213,12 +216,15 @@ func TestReceiveRedownloadHaltsOnGenericDiscardFailureWithoutStrandingCheckpoint
 			if res := app.execute(Request{ID: "3", Command: "receive_redownload", OperationID: "dl-rd-err"}); res.Error != nil {
 				t.Fatalf("retry redownload: %+v", res.Error)
 			}
-			waitSnapshotCondition(t, app, func(s Snapshot) bool {
+			retry := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				mu.Lock()
 				calls := startCalls
 				mu.Unlock()
 				return calls == 2 && len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferDownloading
 			})
+			if got := retry.Receives[0].Attempt; got != rx.Attempt+1 {
+				t.Fatalf("discard and launch must share one attempt: %d after %d", got, rx.Attempt)
+			}
 			secondTask.finish(engine.TaskResult[engine.ReceiveResult]{
 				Outcome: engine.OutcomeSuccess,
 				Value: engine.ReceiveResult{

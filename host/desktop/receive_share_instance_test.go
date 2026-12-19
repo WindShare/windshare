@@ -152,11 +152,14 @@ func TestRawURLDownloadBackfillsShareInstanceForDedupStopAndReattach(t *testing.
 	session.signalLocked()
 	session.mu.Unlock()
 
+	// Discard is disabled as soon as cleanup starts. Dismiss becomes
+	// available only after the host has retired the checkpoint.
 	stoppedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		return len(s.Receives) == 1 &&
 			s.Receives[0].Continuation == ReceiveContinuationShareStopped &&
 			!s.Receives[0].CanResume &&
-			!s.Receives[0].CanDiscard
+			!s.Receives[0].CanDiscard &&
+			s.Receives[0].CanDismiss
 	})
 	if stoppedSnap.Receives[0].State != ReceiveTransferFailed {
 		t.Fatalf("expected paused zero-published raw download to settle Failed on ShareStopped, got %+v", stoppedSnap.Receives[0])

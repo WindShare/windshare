@@ -22,6 +22,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         destination: String::new(),
         destination_root: "C:/Downloads".into(),
         destination_adjusted: false,
+        attempt: 1,
         created_at_ms: 0,
         state,
         content_path: None,

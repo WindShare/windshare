@@ -271,6 +271,10 @@ impl ReceiveUiState {
             reconcile_inline_single_file_op(self.inline_transfer_op.as_deref(), previous, current);
     }
 
+    pub(super) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     pub fn sync_session(&mut self, session_id: Option<&str>) -> bool {
         let next = session_id.unwrap_or_default();
         if self.session_id != next {
