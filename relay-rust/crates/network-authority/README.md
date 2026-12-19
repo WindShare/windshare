@@ -64,7 +64,7 @@ Signed status v4 requires matching authority and relay builds. Nodes pull versio
 
 ## Operations
 
-The console controls registration policy/difficulty, source/global creation rates,
+The console controls registration policy, PoW difficulty,
 daily data and contention priority limits, node admission, and share/account blocks. Under the default
 `by_account_count` policy, new accounts switch from automatic to proof of work
 after 1,000 accounts and to email verification after 4,000 when mail delivery
@@ -80,6 +80,17 @@ multiple official nodes counts once. Spending this time moves the account to
 standard priority. Exhausted data or stale entitlements give it lowest priority.
 Usage retries preserve batch IDs and accounting days across restarts.
 Revocations and blocks persist until an explicit newer decision.
+
+New registrations and account recovery by email share the console's per-source
+and network-wide quotas. Retries for an issued device use no additional slot.
+The edge separately limits all `POST /v1/accounts` requests per source and
+location. The `REGISTRATION_REQUESTS` period sets its `Retry-After` header.
+
+PoW difficulty changes apply to new challenges. Each challenge keeps its issued
+difficulty for 15 minutes, including across network changes and restarts, while
+PoW is required and the signing pepper is retained. Verification is stateless.
+In-memory source and network limits pace new challenges without reserving
+registration slots. Restarting clears these counters and retry hints.
 
 PoW defaults to 28 bits, about 16 seconds at 16M attempts/s. Calibrate with
 `go test ./engine/account -run '^$' -bench BenchmarkProofAttempt`; difficulty

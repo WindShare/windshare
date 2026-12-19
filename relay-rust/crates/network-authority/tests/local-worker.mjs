@@ -14,8 +14,11 @@ export function resolveTestBuild() {
   return resolve(crate, process.env.AUTHORITY_TEST_BUILD || DEFAULT_TEST_BUILD);
 }
 
-const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } =
-  createRequire(new URL('../../relay-cloudflare/package.json', import.meta.url))('miniflare');
+const requireWorkerTool = createRequire(new URL('../../relay-cloudflare/package.json', import.meta.url));
+const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } = requireWorkerTool('miniflare');
+const { unstable_readConfig } = requireWorkerTool('wrangler');
+const registrationBinding = unstable_readConfig({ config: join(crate, 'wrangler.toml') })
+  .ratelimits.find(binding => binding.name === 'REGISTRATION_REQUESTS');
 
 const PASSWORD_DOMAINS = {
   account: 'windshare-account-password-v1:',
@@ -86,10 +89,15 @@ function directoryRelease(nodes) {
     DIRECTORY_CERTIFICATE: JSON.stringify(certificate), DIRECTORY_SIGNING_SEED: online.privateKey.export({ format: 'jwk' }).d } };
 }
 
+export function registrationLimits(limit = registrationBinding.simple.limit) {
+  const { name, namespace_id, simple } = registrationBinding;
+  return { [name]: { namespace_id, simple: { limit, period: simple.period } } };
+}
+
 export async function fixture(
   t,
   extra = {},
-  { activeNode = false, outbound = null, testControl = false, manualAlarm = false } = {},
+  { activeNode = false, outbound = null, testControl = false, manualAlarm = false, registrationLimit } = {},
 ) {
   const keys = await mkdtemp(join(tmpdir(), 'windshare-password-edge-test-'));
   t.after(() => rm(keys, { recursive: true, force: true }));
@@ -367,6 +375,7 @@ export async function fixture(
         ...bindings,
         ...extra,
       },
+      ratelimits: registrationLimit === null ? {} : registrationLimits(registrationLimit),
       durableObjects: { AUTHORITY: { className: useWrapper ? 'AuthorityFixture' : 'NetworkAuthority', useSQLite: true } },
     }],
   }));

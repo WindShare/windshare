@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { TEST_PASSWORD_PEPPER, resolveTestBuild } from './local-worker.mjs';
+import { TEST_PASSWORD_PEPPER, registrationLimits, resolveTestBuild } from './local-worker.mjs';
 
 const crate = fileURLToPath(new URL('../', import.meta.url));
 const { Miniflare, Log, LogLevel, convertV4MiniflareOptions } =
@@ -32,6 +32,7 @@ test('the Worker changes email only after the provider accepts delivery and the 
         EMAIL_WEBHOOK_URL: 'https://mail.test/send', EMAIL_WEBHOOK_TOKEN: 'local-mail-token',
         EXTRA_EMAIL_DOMAINS: 'partner.edu',
         PASSWORD_PEPPER: TEST_PASSWORD_PEPPER },
+      ratelimits: registrationLimits(),
       durableObjects: { AUTHORITY: { className: 'NetworkAuthority', useSQLite: true } },
       outboundService: async request => {
         assert.equal(request.url, 'https://mail.test/send');

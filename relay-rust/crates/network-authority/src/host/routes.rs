@@ -1,11 +1,12 @@
 use super::{WorkerEnvironment, failure, storage::Database};
 use crate::{
     Authority, Block, Fault, Mailbox, NodePolicyChange, PasswordVerifier, Registration,
-    SettingsChanges,
+    SettingsChanges, WorkIssuance,
 };
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
+use std::cell::RefCell;
 use worker::{Env, Method, Request, Response};
 
 pub struct Context {
@@ -153,6 +154,7 @@ pub fn dispatch(
     authority: &mut Authority<Database, WorkerEnvironment>,
     context: Context,
     bytes: &[u8],
+    issuance: &RefCell<WorkIssuance>,
 ) -> Result<Response> {
     if context.method == Method::Get && context.path == "/internal/community/seeds" {
         let seeds = authority.community_seeds(&context.session)?;
@@ -161,13 +163,14 @@ pub fn dispatch(
     if context.path.starts_with("/v1/admin/") {
         return admin_routes(authority, context, bytes);
     }
-    api_routes(authority, context, bytes)
+    api_routes(authority, context, bytes, issuance)
 }
 
 fn api_routes(
     authority: &mut Authority<Database, WorkerEnvironment>,
     context: Context,
     bytes: &[u8],
+    issuance: &RefCell<WorkIssuance>,
 ) -> Result<Response> {
     let Context {
         method,
@@ -182,9 +185,11 @@ fn api_routes(
         (Method::Post, "/v1/device/preview" | "/v1/device/approve") => {
             return super::device_login::handle(authority, &path, &source, &device_session, bytes);
         }
-        (Method::Post, "/v1/accounts") => {
-            serde_json::to_value(authority.register(&source, parse::<Registration>(bytes)?)?)?
-        }
+        (Method::Post, "/v1/accounts") => serde_json::to_value(authority.register_account(
+            &source,
+            parse::<Registration>(bytes)?,
+            &mut issuance.borrow_mut(),
+        )?)?,
         (Method::Post, "/v1/accounts/login") => {
             let input: PasswordLoginRequest = parse(bytes)?;
             serde_json::to_value(authority.login(
@@ -387,7 +392,14 @@ pub fn fault(fault: &Fault) -> Result<Response> {
         Fault::Verification { .. } => 428,
         Fault::EmailDeliveryUnavailable => 503,
     };
-    Response::from_json(fault)
-        .map(|response| response.with_status(status))
-        .map_err(|error| anyhow::anyhow!("{error}"))
+    let mut response = Response::from_json(fault)
+        .map_err(failure)?
+        .with_status(status);
+    if let Fault::RateLimited { retry_after } = fault {
+        response
+            .headers_mut()
+            .set("Retry-After", &retry_after.to_string())
+            .map_err(failure)?;
+    }
+    Ok(response)
 }

@@ -233,6 +233,7 @@ messages! {
     EmailTaken => ("This email address is already linked to another account.", "这个邮箱已绑定其他账号，请换一个。"),
     EmailCodeRejected => ("The code is invalid or has expired.", "验证码无效或已过期。"),
     EmailCodeIncorrect => ("The code is incorrect.", "验证码不正确。"),
+    AccountRegistrationLimited => ("Registration is temporarily limited.", "注册暂时受限。"),
     AccountRateLimited => ("Too many attempts.", "尝试次数过多。"),
     InvalidAccountInput => ("Check the details you entered and try again.", "请检查填写的信息后重试。"),
     AccountSignedIn => ("Signed in", "已登录"),
