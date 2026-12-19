@@ -42,6 +42,28 @@ const EMAIL_GLOBAL_RATE: Rate = Rate {
     refill_seconds: 10,
 };
 
+pub enum DeliveryTarget {
+    Direct(Mailbox),
+    PublicProbe {
+        inbox: Mailbox,
+        destination: Mailbox,
+    },
+}
+
+impl DeliveryTarget {
+    const fn quota_mailbox(&self) -> &Mailbox {
+        match self {
+            Self::Direct(inbox) | Self::PublicProbe { inbox, .. } => inbox,
+        }
+    }
+
+    fn into_destination(self) -> Mailbox {
+        match self {
+            Self::Direct(destination) | Self::PublicProbe { destination, .. } => destination,
+        }
+    }
+}
+
 pub enum EmailOwner {
     Registration(crate::registration::delivery::RegistrationSend),
     Account(AccountId),
@@ -190,9 +212,9 @@ impl<R: Store, E: Environment> Authority<R, E> {
         &mut self,
         source: &str,
         owner: EmailOwner,
-        mailbox: Mailbox,
+        target: DeliveryTarget,
         mail_generation: u64,
-    ) -> Result<EmailDelivery> {
+    ) -> Result<(String, EmailDelivery)> {
         let source_limit = (
             "email-source",
             ThrottleTarget::Source(source),
@@ -200,7 +222,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         );
         let recipient_limit = (
             "email-recipient",
-            ThrottleTarget::Recipient(&mailbox),
+            ThrottleTarget::Recipient(target.quota_mailbox()),
             EMAIL_RECIPIENT_RATE,
         );
         let global_limit = ("email-global", ThrottleTarget::Global, EMAIL_GLOBAL_RATE);
@@ -233,7 +255,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             mail_generation,
             id,
             expires_at: self.environment.now() + CHALLENGE_SECONDS,
-            mailbox,
+            mailbox: target.into_destination(),
             code,
         };
         tracing::info!(
@@ -241,7 +263,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             binding = delivery.owner.binding(),
             challenge_fingerprint = %delivery.challenge_fingerprint(),
         );
-        Ok(delivery)
+        Ok((delivery.mailbox.as_str().to_owned(), delivery))
     }
 
     pub(crate) fn live_registration_email(

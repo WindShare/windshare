@@ -50,6 +50,44 @@ fn record(
 }
 
 #[test]
+fn public_probes_share_the_custom_inbox_limit_but_verify_the_exact_destination() {
+    let (mut authority, admin) = setup();
+    let extra = Mailbox::parse_extra_domains("partner.edu");
+    let inbox = "Operator@partner.edu";
+    let probe = || EmailVerification::PublicTest {
+        session: admin.clone(),
+    };
+    let mut destinations = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let (address, delivery) = authority
+            .prepare_email("office", probe(), inbox, &extra)
+            .unwrap();
+        assert_ne!(address, inbox);
+        assert!(destinations.insert(address.clone()));
+        let code = delivery.code().to_owned();
+        let challenge = delivery
+            .accepted(&mut authority.store, authority.environment.now)
+            .unwrap();
+        assert!(
+            authority
+                .confirm_public_mail(&admin, inbox, &challenge.id, &code)
+                .is_err()
+        );
+        authority
+            .confirm_public_mail(&admin, &address, &challenge.id, &code)
+            .unwrap();
+    }
+
+    // A fresh source isolates the shared inbox budget from the source limit.
+    for purpose in [probe(), registration_email(&registration(1))] {
+        assert!(matches!(
+            authority.prepare_email("home", purpose, "operator@partner.edu", &extra),
+            Err(error) if matches!(error.downcast_ref::<Fault>(), Some(Fault::RateLimited { .. }))
+        ));
+    }
+}
+
+#[test]
 fn global_refusal_preserves_the_policy_and_issued_codes_but_requires_a_fresh_public_test() {
     let (mut authority, admin) = setup();
     let (old_inbox, old_test, old_code) = test_code(&mut authority, &admin);

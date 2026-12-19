@@ -2,7 +2,7 @@ mod email;
 pub mod work;
 
 pub use email::EmailDelivery;
-pub use email::{AcceptedEmail, EmailCheck, EmailOwner};
+pub use email::{AcceptedEmail, DeliveryTarget, EmailCheck, EmailOwner};
 
 use crate::{Fault, registration::digest};
 use anyhow::{Result, ensure};

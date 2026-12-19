@@ -3,12 +3,14 @@ mod mailbox;
 use crate::{
     Account, Authority, EmailDelivery, Environment, Fault, Nickname, Profile, RegistrationMode,
     Store,
-    challenges::EmailOwner,
+    challenges::{DeliveryTarget, EmailOwner},
     registration::{RegistrationAttempt, digest},
     store::{key, load, save},
 };
 use anyhow::{Result, anyhow, ensure};
-pub use mailbox::{Mailbox, parse_syntax};
+pub use mailbox::Mailbox;
+#[cfg(target_arch = "wasm32")]
+pub use mailbox::parse_syntax;
 use serde::{Deserialize, Serialize};
 use windshare_relay_access::{AccountId, entitlement::DAY_SECONDS};
 
@@ -91,8 +93,10 @@ impl<R: Store, E: Environment> Authority<R, E> {
         address: &str,
         extra_domains: &[String],
     ) -> Result<(String, EmailDelivery)> {
-        let recipient = || Mailbox::parse_with_extra_domains(address, extra_domains);
-        let (owner, mailbox, active) = match verification {
+        let direct = || {
+            Mailbox::parse_with_extra_domains(address, extra_domains).map(DeliveryTarget::Direct)
+        };
+        let (owner, target, active) = match verification {
             EmailVerification::Registration { client_secret } => {
                 let attempt = RegistrationAttempt::from_secret(&client_secret)?;
                 // The device may retry a failed local save after the provider
@@ -101,7 +105,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     tracing::info!(event = "registration_email_already_issued", attempt = %attempt.fingerprint());
                     return Err(Fault::RegistrationIssued.into());
                 }
-                let mailbox = recipient()?;
+                let target = direct()?;
                 let mode = self.settings()?.registration.mode(self.account_count()?);
                 ensure!(
                     mode == RegistrationMode::Email,
@@ -114,26 +118,24 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     .ok_or(Fault::RegistrationUnavailable)?;
                 (
                     EmailOwner::Registration(self.registration_sends.begin(attempt)),
-                    mailbox,
+                    target,
                     active,
                 )
             }
             EmailVerification::Profile { bearer } => {
-                let mailbox = recipient()?;
+                let target = direct()?;
                 let active = self.active_sender()?;
                 let account = self.authenticate(&bearer)?.1.id;
-                (EmailOwner::Account(account), mailbox, active)
+                (EmailOwner::Account(account), target, active)
             }
             EmailVerification::PublicTest { session } => {
                 self.require_admin(&session)?;
                 let active = self.active_sender()?;
-                let mailbox = self.public_mail_probe(address, extra_domains)?;
-                (EmailOwner::PublicTest(active.generation), mailbox, active)
+                let target = self.public_mail_probe(address, extra_domains)?;
+                (EmailOwner::PublicTest(active.generation), target, active)
             }
         };
-        let recipient = mailbox.as_str().to_owned();
-        let delivery = self.issue_email_code(source, owner, mailbox, active.generation)?;
-        Ok((recipient, delivery))
+        self.issue_email_code(source, owner, target, active.generation)
     }
 
     /// # Errors
