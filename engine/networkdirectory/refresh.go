@@ -14,6 +14,7 @@ type refreshCycle struct {
 	networkGeneration uint64
 	initialCursor     nodedirectory.Cursor
 	triggered         bool
+	revalidate        bool
 	err               error
 }
 
@@ -60,6 +61,9 @@ func (directory *Directory) requestRefresh(ctx context.Context, scheduled bool, 
 		}
 		directory.refreshing = cycle
 		go directory.refresh(cycle)
+	}
+	if !scheduled || cycle.triggered {
+		cycle.revalidate = true
 	}
 	for _, alias := range aliases {
 		cycle.targets[alias] = struct{}{}
@@ -159,6 +163,17 @@ func (directory *Directory) orderedTier(mirrors []string) ([]string, error) {
 	return ordered, nil
 }
 
+type mirrorRead struct {
+	address, tier string
+	revalidate    bool
+}
+
+func (directory *Directory) nextRead(cycle *refreshCycle, address, tier string) mirrorRead {
+	directory.mu.Lock()
+	defer directory.mu.Unlock()
+	return mirrorRead{address: address, tier: tier, revalidate: tier == mirrorTierLive && cycle.revalidate}
+}
+
 func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle) error {
 	if len(directory.config.Roots) == 0 {
 		return blocked(Unprovisioned, nil)
@@ -171,6 +186,7 @@ func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle)
 	var failures []error
 	seen := make(map[string]struct{}, MirrorsPerRefresh)
 	attempts := 0
+	var warmMirror string
 	tryTier := func(mirrors []string, tier string) bool {
 		for _, mirror := range mirrors {
 			if attempts >= MirrorsPerRefresh || ctx.Err() != nil {
@@ -181,12 +197,16 @@ func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle)
 			}
 			seen[mirror] = struct{}{}
 			attempts++
-			snapshot, err := directory.fetchMirror(ctx, mirror, tier, committed)
+			read := directory.nextRead(cycle, mirror, tier)
+			snapshot, err := directory.fetchMirror(ctx, read, committed)
 			if err == nil {
 				cursor := snapshot.Cursor()
 				committed = &cursor
 				if directory.finishIfResolved(cycle, snapshot) {
 					return true
+				}
+				if tier == mirrorTierLive && !read.revalidate {
+					warmMirror = mirror
 				}
 				continue
 			}
@@ -196,6 +216,14 @@ func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle)
 	}
 	if tryTier(live, mirrorTierLive) {
 		return nil
+	}
+	// A target joined after a maintenance request was sent. Give that mirror
+	// one fresh read within the same attempt budget before caching an alias miss.
+	if warmMirror != "" {
+		delete(seen, warmMirror)
+		if tryTier([]string{warmMirror}, mirrorTierLive) {
+			return nil
+		}
 	}
 	// Cold fallback mirrors carry static release snapshots and cannot advertise
 	// newer aliases than a reachable live mirror; use them only when all live
@@ -218,11 +246,11 @@ func (directory *Directory) tryMirrors(ctx context.Context, cycle *refreshCycle)
 	return errors.Join(append(failures, nodedirectory.ErrExpired)...)
 }
 
-func (directory *Directory) fetchMirror(ctx context.Context, mirror, tier string, committed *nodedirectory.Cursor) (nodedirectory.Snapshot, error) {
+func (directory *Directory) fetchMirror(ctx context.Context, read mirrorRead, committed *nodedirectory.Cursor) (nodedirectory.Snapshot, error) {
 	request, cancel := context.WithTimeout(ctx, MirrorTimeout)
 	started := directory.config.Now()
 	stage := refreshStageFetch
-	data, err := directory.config.Fetch(request, mirror)
+	data, err := directory.readMirror(request, read)
 	cancel()
 	var snapshot nodedirectory.Snapshot
 	if err == nil {
@@ -245,6 +273,6 @@ func (directory *Directory) fetchMirror(ctx context.Context, mirror, tier string
 		stage = refreshStageAccepted
 	}
 	finished := directory.config.Now()
-	directory.emitMirrorAttempt(finished, mirror, tier, stage, snapshot, finished.Sub(started), err)
+	directory.emitMirrorAttempt(finished, read.address, read.tier, stage, snapshot, finished.Sub(started), err)
 	return snapshot, err
 }

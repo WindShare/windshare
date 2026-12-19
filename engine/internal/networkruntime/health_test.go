@@ -448,7 +448,7 @@ func TestObserverTriggersDirectoryRefreshOnlyWhileFailedNodeIsSchedulable(t *tes
 			Embedded: byName["valid"],
 			Mirrors:  []string{"https://mirror.example/directory"},
 			Now:      now,
-			Fetch: func(context.Context, string) ([]byte, error) {
+			Fetch: func(*http.Request) ([]byte, error) {
 				calls.Add(1)
 				return nextEnvelope.Load().([]byte), nil
 			},

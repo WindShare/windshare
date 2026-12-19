@@ -10,7 +10,7 @@ use {
     crate::fleet::publication::KV_KEY,
     anyhow::Context as _,
     std::{cell::RefCell, sync::OnceLock},
-    worker::{Env, Method, Response},
+    worker::{Env, Method, Request, Response},
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -235,13 +235,37 @@ fn now_seconds() -> worker::Result<i64> {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn directory(env: &Env) -> worker::Result<Option<(Rc<VerifiedDirectory>, i64)>> {
+fn requires_revalidation(request: &Request) -> worker::Result<bool> {
+    let headers = request.headers();
+    let control = headers.get("Cache-Control")?.unwrap_or_default();
+    Ok(control.split(',').map(str::trim).any(|directive| {
+        directive.eq_ignore_ascii_case("no-cache")
+            || directive.eq_ignore_ascii_case("no-store")
+            || directive.split_once('=').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case("max-age") && value.trim() == "0"
+            })
+    }) || headers
+        .get("Pragma")?
+        .is_some_and(|v| v.eq_ignore_ascii_case("no-cache")))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn directory(
+    request: &Request,
+    env: &Env,
+) -> worker::Result<Option<(Rc<VerifiedDirectory>, i64)>> {
     let now = now_seconds()?;
-    let recent = CACHE.with_borrow(|cache| cache.recent(now));
+    let revalidate = requires_revalidation(request)?;
+    let recent = if revalidate {
+        None
+    } else {
+        CACHE.with_borrow(|cache| cache.recent(now))
+    };
     let sample_rate = crate::host::edge::EDGE_SAMPLE_RATE;
     if js_sys::Math::random() < sample_rate {
         tracing::info!(
             event = "directory_read",
+            revalidate,
             source = if recent.is_some() { "isolate" } else { "kv" },
             sample_rate
         );
@@ -273,14 +297,15 @@ async fn directory(env: &Env) -> worker::Result<Option<(Rc<VerifiedDirectory>, i
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn response(method: Method, env: &Env) -> worker::Result<Response> {
+async fn response(request: &Request, env: &Env) -> worker::Result<Response> {
+    let method = request.method();
     if method == Method::Options {
         return Ok(Response::empty()?.with_status(204));
     }
     if !matches!(method, Method::Get | Method::Head) {
         return Ok(Response::empty()?.with_status(405));
     }
-    let Some((copy, age)) = directory(env).await? else {
+    let Some((copy, age)) = directory(request, env).await? else {
         let mut response = Response::empty()?.with_status(503);
         response.headers_mut().set("Retry-After", "30")?;
         return Ok(response);
@@ -304,8 +329,8 @@ async fn response(method: Method, env: &Env) -> worker::Result<Response> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(in crate::host) async fn serve(method: Method, env: &Env) -> worker::Result<Response> {
-    let mut response = response(method, env).await?;
+pub(in crate::host) async fn serve(request: &Request, env: &Env) -> worker::Result<Response> {
+    let mut response = response(request, env).await?;
     if response.status_code() != 200 {
         response.headers_mut().set("Cache-Control", "no-store")?;
     }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"slices"
 	"sync"
@@ -43,7 +44,7 @@ type Config struct {
 	Mirrors         []string
 	FallbackMirrors []string
 	Cache           Cache
-	Fetch           func(context.Context, string) ([]byte, error)
+	Fetch           func(*http.Request) ([]byte, error)
 	Now             func() time.Time
 	Order           func(int) []int
 	Diagnostics     diagnostics.Sink

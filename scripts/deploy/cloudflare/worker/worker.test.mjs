@@ -288,22 +288,58 @@ test('directoryRevision enforces structural bounds and rejects mismatched KV net
   assert.deepEqual(warnings, []);
 });
 
-test('late KV responses cannot replace a newer cached snapshot', async t => {
+test('a directory retry revalidates a warm mirror and repairs subsequent reads', async t => {
+  const now = Date.parse(vectors.now);
+  t.mock.method(Date, 'now', () => now);
+  const baseline = signed('valid'), newer = signed('new_generation');
+  const url = 'https://windshare.cc/.well-known/windshare-network';
+  for (const init of [
+    { cache: 'no-store' },
+    { headers: { 'Cache-Control': 'no-cache' } },
+    { headers: { 'Cache-Control': 'private, No-Store' } },
+    { headers: { 'Cache-Control': 'max-age=0' } },
+    { headers: { Pragma: 'no-cache' } },
+  ]) {
+    let current = baseline, reads = 0;
+    const env = {
+      BUNDLED_DIRECTORY_REVISION: JSON.stringify(await directoryRevision(baseline)),
+      DIRECTORY: { get: async () => { reads++; return current; } },
+    };
+    const read = async options => (await serveDirectory(new Request(url, options), env)).text();
+    assert.equal(await read(), baseline);
+    current = newer;
+    assert.equal(await read(init), newer);
+    assert.equal(await read(), newer);
+    assert.equal(reads, 2);
+  }
+});
+
+test('concurrent directory reads never pin an older revision in either completion order', async t => {
   t.mock.method(Date, 'now', () => Date.parse(vectors.now));
   const baseline = signed('valid'), newer = signed('new_generation');
   const request = new Request('https://windshare.cc/.well-known/windshare-network');
-  const first = Promise.withResolvers();
-  let reads = 0;
-  const env = {
-    BUNDLED_DIRECTORY_REVISION: JSON.stringify(await directoryRevision(baseline)),
-    DIRECTORY: { get: async () => ++reads === 1 ? first.promise : newer },
-  };
-  const slow = serveDirectory(request, env);
-  assert.equal(await (await serveDirectory(request, env)).text(), newer);
-  first.resolve(baseline);
-  assert.equal(await (await slow).text(), baseline);
-  assert.equal(await (await serveDirectory(request, env)).text(), newer);
-  assert.equal(reads, 2);
+  for (const oldFirst of [true, false]) {
+    const oldRead = Promise.withResolvers(), newRead = Promise.withResolvers();
+    let reads = 0;
+    const env = {
+      BUNDLED_DIRECTORY_REVISION: JSON.stringify(await directoryRevision(baseline)),
+      DIRECTORY: { get: async () => [oldRead.promise, newRead.promise, newer][reads++] },
+    };
+    const oldResponse = serveDirectory(request, env);
+    const newResponse = serveDirectory(request, env);
+    if (oldFirst) {
+      oldRead.resolve(baseline);
+      assert.equal(await (await oldResponse).text(), baseline);
+    }
+    newRead.resolve(newer);
+    assert.equal(await (await newResponse).text(), newer);
+    if (!oldFirst) {
+      oldRead.resolve(baseline);
+      assert.equal(await (await oldResponse).text(), baseline);
+    }
+    assert.equal(await (await serveDirectory(request, env)).text(), newer);
+    assert.equal(reads, 2);
+  }
 });
 
 test('mirror isolates stalled ASSETS fetches across requests', async t => {

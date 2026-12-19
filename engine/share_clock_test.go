@@ -63,7 +63,7 @@ func TestSharesHonorNodeDeadlineOnEngineClock(t *testing.T) {
 		var fetches atomic.Int32
 		config := networkdirectory.Config{Network: "test", Roots: []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: key}},
 			Embedded: fixture.Entries[0].Envelope, Mirrors: []string{"https://mirror.example/network"},
-			Fetch: func(context.Context, string) ([]byte, error) {
+			Fetch: func(*http.Request) ([]byte, error) {
 				fetches.Add(1)
 				return fixture.Entries[0].Envelope, nil
 			},

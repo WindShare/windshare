@@ -9,11 +9,18 @@ import (
 	"github.com/windshare/windshare/core/nodedirectory"
 )
 
-func fetch(ctx context.Context, address string) ([]byte, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+func (directory *Directory) readMirror(ctx context.Context, read mirrorRead) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, read.address, nil)
 	if err != nil {
 		return nil, err
 	}
+	if read.revalidate {
+		request.Header.Set("Cache-Control", "no-cache")
+	}
+	return directory.config.Fetch(request)
+}
+
+func fetch(request *http.Request) ([]byte, error) {
 	client := &http.Client{Timeout: MirrorTimeout, CheckRedirect: func(request *http.Request, via []*http.Request) error {
 		if len(via) > 3 || request.URL.Scheme != "https" {
 			return fmt.Errorf("invalid directory mirror redirect")

@@ -414,7 +414,7 @@ func TestNetworkChangeResetsDirectoryBackoffForExplicitAliasResolve(t *testing.T
 			Network: "test",
 			Roots:   []nodedirectory.Root{{ID: fixture.Roots[0].ID, Key: ed25519.PublicKey(key)}},
 			Mirrors: []string{"https://mirror.example/directory"},
-			Fetch: func(context.Context, string) ([]byte, error) {
+			Fetch: func(*http.Request) ([]byte, error) {
 				if !online.Load() {
 					return nil, errors.New("offline")
 				}

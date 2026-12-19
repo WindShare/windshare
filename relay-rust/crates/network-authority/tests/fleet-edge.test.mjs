@@ -338,6 +338,8 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal(updated.serial, head.serial + 1);
   assert.equal(updated.kv_sync_pending, true);
   assert.equal(directoryDigest(JSON.parse(await kv.get(KV_DIRECTORY_KEY))), head.digest);
+  const publicURL = 'https://localhost/.well-known/windshare-network';
+  assert.equal(directoryDigest(await (await worker.fetch(publicURL)).json()), head.digest);
   assert.ok((await getAlarm()) !== null, 'write cooldown must arm a DO alarm for the deferred KV update');
   await authority.fetch('https://authority/__test/age-delivery', { method: 'POST', body: JSON.stringify({ ms: 120_000 }) });
   const alarmResponse = await authority.fetch('https://authority/__test/run-alarm', { method: 'POST' });
@@ -346,8 +348,7 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal((await directory()).kv_sync_pending, false);
   assert.equal(await getAlarm(), null, 'flushed KV update must leave no DO alarm armed');
 
-  const publicURL = 'https://localhost/.well-known/windshare-network';
-  const publicHead = await worker.fetch(publicURL);
+  const publicHead = await worker.fetch(publicURL, { headers: { 'Cache-Control': 'no-cache' } });
   assert.equal(publicHead.status, 200);
   assert.equal(directoryDigest(await publicHead.json()), updated.digest);
   const badManageCsrf = await call('/v1/admin/nodes/manage', command, {
@@ -364,7 +365,8 @@ test('enrolling and managing a canary publishes signed revisions and coalesces K
   assert.equal(method.status, 405);
   for (const bad of ['{corrupt', ' '.repeat(MAX_DIRECTORY_BYTES + 1)]) {
     await kv.put(KV_DIRECTORY_KEY, bad);
-    assert.equal((await worker.fetch(publicURL)).status, 200);
+    const fallback = await worker.fetch(publicURL, { headers: { 'Cache-Control': 'max-age=0' } });
+    assert.equal(directoryDigest(await fallback.json()), updated.digest);
   }
 
   // Post-commit KV and alarm-arming failures stay non-fatal on HTTP fleet mutations.

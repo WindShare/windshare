@@ -45,6 +45,14 @@ async function asset(request, env) {
   return response.text();
 }
 
+function requiresRevalidation(request) {
+  // Browsers translate a no-store fetch into HTTP cache directives.
+  if (request.cache === 'no-store' || request.cache === 'no-cache' || request.cache === 'reload') return true;
+  const control = request.headers.get('Cache-Control') ?? '';
+  return control.split(',').some(value => /^(?:no-cache|no-store|max-age\s*=\s*0)$/i.test(value.trim()))
+    || request.headers.get('Pragma')?.toLowerCase() === 'no-cache';
+}
+
 async function readKv(env) {
   if (!env.DIRECTORY) return null;
   try {
@@ -106,10 +114,11 @@ export async function serveDirectory(request, env) {
   const started = Date.now();
   const previous = state.kv;
   const readAt = previous?.readAt;
+  const revalidate = requiresRevalidation(request);
   const hit = readAt != null && started >= readAt && started - readAt < REUSE_MS
-    && usable(previous.copy.revision, started);
+    && usable(previous.copy.revision, started) && !revalidate;
   if (Math.random() < SAMPLE_RATE) {
-    console.info('directory_read', { source: hit ? 'isolate' : env.DIRECTORY ? 'kv' : 'asset', sampleRate: SAMPLE_RATE });
+    console.info('directory_read', { revalidate, source: hit ? 'isolate' : env.DIRECTORY ? 'kv' : 'asset', sampleRate: SAMPLE_RATE });
   }
   const [raw, bundle] = await Promise.all([
     hit ? null : readKv(env),
@@ -120,10 +129,14 @@ export async function serveDirectory(request, env) {
   const now = Date.now();
   const floor = bundle && bundle.start <= now ? bundle : null;
   const useRemote = Boolean(remote && usable(remote.revision, now) && atLeast(remote.revision, floor));
-  // Recheck the floor and signed validity on hits. Publish the body and read
-  // time together so a late response cannot replace a concurrent refresh.
-  if (!hit && state.kv === previous) {
-    state.kv = evaluated && { ...evaluated, readAt: useRemote ? started : null };
+  // Compare revisions only for overlapping reads. A later independent KV
+  // read must still be able to replace a bad high revision with a repaired one.
+  if (!hit) {
+    const current = state.kv;
+    const concurrent = current !== previous && current?.readAt != null;
+    if (!concurrent || (useRemote && compare(remote.revision, current.copy.revision) > 0)) {
+      state.kv = evaluated && { ...evaluated, readAt: useRemote ? started : null };
+    }
   }
   const useBundle = !useRemote && usable(bundle, now);
   const revision = useRemote ? remote.revision : useBundle ? bundle : null;

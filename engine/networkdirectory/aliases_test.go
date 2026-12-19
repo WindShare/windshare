@@ -2,6 +2,7 @@ package networkdirectory
 
 import (
 	"context"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -18,7 +19,7 @@ func TestMissingAliasCooldownIsSharedAndScoped(t *testing.T) {
 		cfg.Mirrors = []string{"https://one.example/directory", "https://two.example/directory"}
 		var calls atomic.Int32
 		var advance atomic.Bool
-		cfg.Fetch = func(context.Context, string) ([]byte, error) {
+		cfg.Fetch = func(*http.Request) ([]byte, error) {
 			calls.Add(1)
 			if advance.Load() {
 				return next, nil

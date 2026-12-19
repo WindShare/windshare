@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,25 +17,67 @@ import (
 	"github.com/windshare/windshare/core/nodedirectory"
 )
 
+func (f signingFixture) aliasUpdate(t *testing.T, alias string) ([]byte, []byte) {
+	t.Helper()
+	stale := f.envelope(t, 1, 1, 0)
+	prior, err := nodedirectory.Verify(stale, "fixture", f.roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := prior.Payload()
+	updated.Serial++
+	updated.Nodes[0].Alias = alias
+	var envelope nodedirectory.Envelope
+	if err := json.Unmarshal(stale, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := nodedirectory.Sign(updated, envelope.Certificate, f.online, f.roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stale, fresh
+}
+
+func TestJoinedAliasRevalidatesOnlyLiveMirrorBeforeNegativeCaching(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := signing()
+		const alias = "new"
+		old, fresh := f.aliasUpdate(t, alias)
+		config := f.config()
+		config.Mirrors = []string{"https://one.example/directory"}
+		entered, release := make(chan struct{}), make(chan struct{})
+		config.Fetch = func(req *http.Request) ([]byte, error) {
+			if req.Header.Get("Cache-Control") == "no-cache" {
+				return fresh, nil
+			}
+			close(entered)
+			<-release
+			return old, nil
+		}
+		d, err := New(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		<-entered
+		done := make(chan error, 1)
+		go func() { done <- d.RefreshAliases(t.Context(), []string{alias}) }()
+		synctest.Wait()
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		lookup := d.LookupAliases([]string{alias})
+		if _, ok := lookup.Snapshot.Resolve(alias); !ok || lookup.RetryAfter > 0 {
+			t.Fatal("a stale maintenance response suppressed alias discovery")
+		}
+	})
+}
+
 func TestTargetedWaiterContinuesStartupPassAndPreservesAvailability(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := signing()
-		stale := f.envelope(t, 1, 1, 0)
-		prior, err := nodedirectory.Verify(stale, "fixture", f.roots)
-		if err != nil {
-			t.Fatal(err)
-		}
-		updated := prior.Payload()
-		updated.Serial++
-		updated.Nodes[0].Alias = "new"
-		var envelope nodedirectory.Envelope
-		if err := json.Unmarshal(stale, &envelope); err != nil {
-			t.Fatal(err)
-		}
-		fresh, err := nodedirectory.Sign(updated, envelope.Certificate, f.online, f.roots)
-		if err != nil {
-			t.Fatal(err)
-		}
+		stale, fresh := f.aliasUpdate(t, "new")
 		const cold = "https://release-asset.example/directory"
 		const primary = "https://ws.ourworld.top/directory"
 		const backup = "https://windshare.cc/directory"
@@ -49,8 +92,16 @@ func TestTargetedWaiterContinuesStartupPassAndPreservesAvailability(t *testing.T
 		began, unblock := make(chan struct{}), make(chan struct{})
 		var calls []string
 		var liveDown atomic.Bool
-		config.Fetch = func(_ context.Context, address string) ([]byte, error) {
+		config.Fetch = func(req *http.Request) ([]byte, error) {
+			address := req.URL.String()
 			calls = append(calls, address)
+			want := "no-cache"
+			if len(calls) == 1 || address == cold {
+				want = ""
+			}
+			if got := req.Header.Get("Cache-Control"); got != want {
+				t.Errorf("mirror %s cache control = %q, want %q", address, got, want)
+			}
 			if len(calls) == 1 {
 				close(began)
 				<-unblock
@@ -136,7 +187,8 @@ func TestEqualCursorLiveMirrorsAvoidRedundantWritesAndSkipFallback(t *testing.T)
 	config.Mirrors = []string{primary, backup}
 	config.FallbackMirrors = []string{cold}
 	var calls []string
-	config.Fetch = func(_ context.Context, address string) ([]byte, error) {
+	config.Fetch = func(req *http.Request) ([]byte, error) {
+		address := req.URL.String()
 		calls = append(calls, address)
 		return snapshot, nil
 	}
@@ -198,22 +250,7 @@ func TestMirrorTierConfigurationValidation(t *testing.T) {
 func TestExplicitAliasRefreshCapsCooldownWithoutShorteningBackgroundBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := signing()
-		stale := f.envelope(t, 1, 1, 0)
-		prior, err := nodedirectory.Verify(stale, "fixture", f.roots)
-		if err != nil {
-			t.Fatal(err)
-		}
-		updated := prior.Payload()
-		updated.Serial++
-		updated.Nodes[0].Alias = "new"
-		var envelope nodedirectory.Envelope
-		if err := json.Unmarshal(stale, &envelope); err != nil {
-			t.Fatal(err)
-		}
-		fresh, err := nodedirectory.Sign(updated, envelope.Certificate, f.online, f.roots)
-		if err != nil {
-			t.Fatal(err)
-		}
+		stale, fresh := f.aliasUpdate(t, "new")
 
 		start := time.Now()
 		config := f.config()
@@ -222,7 +259,7 @@ func TestExplicitAliasRefreshCapsCooldownWithoutShorteningBackgroundBackoff(t *t
 		config.Now = func() time.Time { return f.now.Add(time.Since(start)) }
 		var calls atomic.Int32
 		var online atomic.Bool
-		config.Fetch = func(context.Context, string) ([]byte, error) {
+		config.Fetch = func(*http.Request) ([]byte, error) {
 			calls.Add(1)
 			if !online.Load() {
 				return nil, errors.New("offline")
@@ -315,7 +352,7 @@ func TestNetworkChangedResetsBackoffAndSupersedesInFlightFailure(t *testing.T) {
 		var online atomic.Bool
 		var holdNext atomic.Bool
 		entered, release := make(chan struct{}), make(chan struct{})
-		config.Fetch = func(context.Context, string) ([]byte, error) {
+		config.Fetch = func(*http.Request) ([]byte, error) {
 			calls.Add(1)
 			if holdNext.Swap(false) {
 				close(entered)
@@ -405,7 +442,7 @@ func TestTriggeredRefreshBacksOffWhenCursorIsUnchangedAndResetsOnAdvance(t *test
 
 		var calls atomic.Int32
 		var publishFresh atomic.Bool
-		config.Fetch = func(context.Context, string) ([]byte, error) {
+		config.Fetch = func(*http.Request) ([]byte, error) {
 			calls.Add(1)
 			if publishFresh.Load() {
 				return fresh, nil
